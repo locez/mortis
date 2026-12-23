@@ -1,21 +1,32 @@
-//! mortis-plan (L0): versioned serde wire contract between plan sources
-//! (Portage probe, files, future resolver) and executors (fetch engine).
+//! mortis-plan (L0): versioned serde wire contract between plan sources,
+//! resolvers, and executors (fetch engine).
 
 use std::fmt;
 
 mod manifest;
 mod report;
+mod resolve;
 
 pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
+pub use resolve::{
+    ActionKind, BlockerKind, ChangeKind, ConflictReason, ConflictReport, PlannedAction,
+    PlannedBlocker, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, UseFlagState,
+};
 
-/// Wire schema version of [`FetchManifest`] and [`FetchReport`].
+/// Wire schema version of [`FetchManifest`], [`FetchReport`], and [`ResolvePlan`].
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Seam: anything that can produce a [`FetchManifest`].
 pub trait PlanSource {
     /// Produces the manifest.
     fn load(&self) -> Result<FetchManifest, PlanError>;
+}
+
+/// Seam: anything that resolves Portage targets into a [`ResolvePlan`].
+pub trait Resolver: Send + Sync {
+    /// Computes the merge plan or structured UNSAT conflict for `request`.
+    fn resolve(&self, request: &ResolveRequest) -> Result<ResolvePlan, PlanError>;
 }
 
 /// Plan loading failure.
@@ -111,6 +122,94 @@ mod tests {
             serde_json::to_value(Outcome::Restricted).unwrap(),
             "restricted"
         );
+    }
+
+    #[test]
+    fn resolve_plan_and_request_round_trip() {
+        let req = ResolveRequest {
+            targets: vec!["@world".into()],
+            update: true,
+            deep: true,
+            newuse: true,
+            with_bdeps: Some(false),
+            ..ResolveRequest::default()
+        };
+        let req_again: ResolveRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(req, req_again);
+
+        let plan = ResolvePlan {
+            schema_version: SCHEMA_VERSION,
+            status: ResolveStatus::Resolved,
+            actions: vec![PlannedAction {
+                kind: ActionKind::Ebuild,
+                change: ChangeKind::SlotRebuild,
+                cpv: "dev-libs/foo-2.0".into(),
+                old_cpv: Some("dev-libs/foo-1.0".into()),
+                slot: "0".into(),
+                subslot: Some("2".into()),
+                repo: Some("gentoo".into()),
+                build_id: None,
+                use_flags: vec![UseFlagState {
+                    name: "ssl".into(),
+                    enabled: true,
+                    changed: true,
+                    added: false,
+                    removed: false,
+                    forced: false,
+                    masked: false,
+                }],
+                download_size: 4096,
+            }],
+            blockers: vec![PlannedBlocker {
+                kind: BlockerKind::Soft,
+                atom: "!<dev-libs/foo-2".into(),
+                owner: "dev-libs/bar-1".into(),
+                blocked: vec!["dev-libs/foo-1.0".into()],
+                resolved: true,
+            }],
+            warnings: Vec::new(),
+            conflict: None,
+            stats: ResolveStats {
+                load_ms: 120,
+                solve_ms: 45,
+                order_ms: 15,
+                vdb_pkgs: 1373,
+                repo_pkgs: 34000,
+            },
+        };
+        assert!(plan.is_resolved());
+        let json = serde_json::to_string(&plan).unwrap();
+        assert_eq!(ResolvePlan::from_json(&json).unwrap(), plan);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["status"], "resolved");
+        assert_eq!(v["actions"][0]["change"], "slot_rebuild");
+        assert_eq!(v["blockers"][0]["kind"], "soft");
+
+        let unsat = ResolvePlan {
+            schema_version: SCHEMA_VERSION,
+            status: ResolveStatus::Unsat,
+            actions: Vec::new(),
+            blockers: Vec::new(),
+            warnings: Vec::new(),
+            conflict: Some(ConflictReport {
+                reason: ConflictReason::UseConflict,
+                summary: "REQUIRED_USE unsatisfied".into(),
+                explanation: "foo requires either a or b".into(),
+                hints: vec!["enable +a".into()],
+            }),
+            stats: ResolveStats::default(),
+        };
+        assert!(!unsat.is_resolved());
+        assert_eq!(
+            ResolvePlan::from_json(&serde_json::to_string(&unsat).unwrap()).unwrap(),
+            unsat
+        );
+        let bad = json.replace("\"schema_version\":1", "\"schema_version\":9");
+        assert!(matches!(
+            ResolvePlan::from_json(&bad),
+            Err(PlanError::Schema { found: 9 })
+        ));
     }
 
     #[test]

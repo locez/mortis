@@ -17,10 +17,12 @@ mortis-pms = { path = "crates/mortis-pms" }
 mortis-plan = { path = "crates/mortis-plan" }
 mortis-store = { path = "crates/mortis-store" }
 mortis-fetch = { path = "crates/mortis-fetch" }
+mortis-solver = { path = "crates/mortis-solver" }
 
 serde = { version = "=1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 lexopt = { version = "=0.3.2", default-features = false }
+resolvo = { version = "=0.13.0", default-features = false }
 tokio = { version = "=1.54.1", default-features = false }
 hyper = { version = "=1.13.1", default-features = false }
 hyper-util = { version = "=0.1.21", default-features = false }
