@@ -1,0 +1,415 @@
+//! Integration tests: `!!` / `!` blockers, `--keep-going`, graceful signal
+//! cancellation, PSI + `MEGA` + `package.env` `-j1` admission gating, `--dry-run`,
+//! and `@world` / `--oneshot` finalization.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use mortis_exec::{
+    AdmissionConfig, HostMetrics, MemSnapshot, PsiSnapshot, Scheduler, TmpdirSnapshot, WorldTargets,
+};
+use mortis_kernel::Capabilities;
+use mortis_plan::{ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, PlannedDep};
+
+use common::{
+    GIB, MockMerger, MockRunner, StaticProbe, TraceState, action, ample_metrics, base_caps,
+    empty_solver_data, plan, rt,
+};
+
+#[test]
+fn hard_blocker_runs_build_then_uninstall_then_merge_and_protects_on_failure() {
+    let trace = TraceState::new();
+    let old = action(ActionKind::Uninstall, "app-misc/old-1.0");
+    let mut new = action(ActionKind::Ebuild, "app-misc/new-2.0");
+    new.deps.push(PlannedDep {
+        target_index: 0,
+        kind: DepEdgeKind::HardBlocker,
+        satisfied_by_vdb: false,
+    });
+    let caps = base_caps(
+        &trace,
+        MockRunner::new(Arc::clone(&trace)),
+        MockMerger::new(Arc::clone(&trace)),
+        StaticProbe::new(ample_metrics()),
+    );
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 2,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt()
+        .block_on(sched.run(
+            &empty_solver_data(),
+            &plan(vec![old.clone(), new.clone()]),
+            &caps,
+        ))
+        .unwrap();
+    assert!(report.is_success());
+    assert_eq!(report.summary.merged, 1);
+    assert_eq!(report.summary.unmerged, 1);
+    assert!(trace.pos("build_end:app-misc/new-2.0") < trace.pos("unmerge:app-misc/old-1.0"));
+    assert!(trace.pos("unmerge:app-misc/old-1.0") < trace.pos("merge_start:app-misc/new-2.0"));
+    assert_eq!(
+        trace
+            .active_builds_seen_during_merge
+            .lock()
+            .unwrap()
+            .get("app-misc/old-1.0"),
+        Some(&0)
+    );
+
+    // Build(new) failure must NEVER uninstall old.
+    let trace2 = TraceState::new();
+    let mut runner2 = MockRunner::new(Arc::clone(&trace2));
+    runner2
+        .fail_build
+        .insert("app-misc/new-2.0".into(), "compile error".into());
+    let caps2 = base_caps(
+        &trace2,
+        runner2,
+        MockMerger::new(Arc::clone(&trace2)),
+        StaticProbe::new(ample_metrics()),
+    );
+    let sched2 = Scheduler::new(
+        ExecOptions {
+            jobs: 2,
+            keep_going: true,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report2 = rt()
+        .block_on(sched2.run(&empty_solver_data(), &plan(vec![old, new]), &caps2))
+        .unwrap();
+    assert!(!report2.is_success());
+    assert_eq!(report2.items[0].outcome, ExecItemOutcome::Skipped);
+    assert_eq!(report2.items[1].outcome, ExecItemOutcome::Failed);
+    assert!(
+        !trace2
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.starts_with("unmerge:"))
+    );
+}
+
+#[test]
+fn soft_blocker_runs_merge_then_uninstall() {
+    let trace = TraceState::new();
+    let new = action(ActionKind::Ebuild, "app-misc/new-2.0");
+    let mut old = action(ActionKind::Uninstall, "app-misc/old-1.0");
+    old.deps.push(PlannedDep {
+        target_index: 0,
+        kind: DepEdgeKind::SoftBlocker,
+        satisfied_by_vdb: false,
+    });
+    let caps = base_caps(
+        &trace,
+        MockRunner::new(Arc::clone(&trace)),
+        MockMerger::new(Arc::clone(&trace)),
+        StaticProbe::new(ample_metrics()),
+    );
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 2,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt()
+        .block_on(sched.run(&empty_solver_data(), &plan(vec![new, old]), &caps))
+        .unwrap();
+    assert!(report.is_success());
+    assert!(trace.pos("merge_end:app-misc/new-2.0") < trace.pos("unmerge:app-misc/old-1.0"));
+}
+
+#[test]
+fn keep_going_cascades_skips_strictly_to_dependents() {
+    let trace = TraceState::new();
+    let a = action(ActionKind::Ebuild, "dev-libs/a-1.0");
+    let mut b = action(ActionKind::Ebuild, "dev-libs/b-1.0");
+    b.deps.push(PlannedDep {
+        target_index: 0,
+        kind: DepEdgeKind::Depend,
+        satisfied_by_vdb: false,
+    });
+    let mut c = action(ActionKind::Ebuild, "app-misc/c-1.0");
+    c.deps.push(PlannedDep {
+        target_index: 1,
+        kind: DepEdgeKind::Rdepend,
+        satisfied_by_vdb: false,
+    });
+    let d = action(ActionKind::Ebuild, "dev-libs/d-1.0");
+    let mut e = action(ActionKind::Ebuild, "app-misc/e-1.0");
+    e.deps.push(PlannedDep {
+        target_index: 3,
+        kind: DepEdgeKind::Depend,
+        satisfied_by_vdb: false,
+    });
+
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner
+        .fail_build
+        .insert("dev-libs/a-1.0".into(), "boom".into());
+    let caps = base_caps(
+        &trace,
+        runner,
+        MockMerger::new(Arc::clone(&trace)),
+        StaticProbe::new(ample_metrics()),
+    );
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 4,
+            keep_going: true,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt()
+        .block_on(sched.run(&empty_solver_data(), &plan(vec![a, b, c, d, e]), &caps))
+        .unwrap();
+    assert!(!report.is_success());
+    assert!(!report.aborted);
+    assert_eq!(report.items[0].outcome, ExecItemOutcome::Failed);
+    assert_eq!(report.items[1].outcome, ExecItemOutcome::Skipped);
+    assert_eq!(report.items[2].outcome, ExecItemOutcome::Skipped);
+    assert_eq!(report.items[3].outcome, ExecItemOutcome::Merged);
+    assert_eq!(report.items[4].outcome, ExecItemOutcome::Merged);
+}
+
+#[test]
+fn cancellation_lets_inflight_merge_finish_atomically() {
+    let trace = TraceState::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let a = action(ActionKind::Ebuild, "app-misc/a-1.0");
+    let b = action(ActionKind::Ebuild, "app-misc/b-1.0");
+    let mut c = action(ActionKind::Ebuild, "app-misc/c-1.0");
+    c.deps.push(PlannedDep {
+        target_index: 1,
+        kind: DepEdgeKind::Depend,
+        satisfied_by_vdb: false,
+    });
+
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner
+        .build_delays
+        .insert("app-misc/b-1.0".into(), Duration::from_secs(5));
+    let mut merger = MockMerger::new(Arc::clone(&trace));
+    merger
+        .merge_delays
+        .insert("app-misc/a-1.0".into(), Duration::from_millis(80));
+    let cancel_cb = Arc::clone(&cancel);
+    merger.on_merge_start = Some(Arc::new(move |cpv| {
+        if cpv == "app-misc/a-1.0" {
+            cancel_cb.store(true, Ordering::Relaxed);
+        }
+    }));
+
+    let caps = base_caps(&trace, runner, merger, StaticProbe::new(ample_metrics()));
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 2,
+            ..Default::default()
+        },
+        Arc::clone(&cancel),
+    );
+    let report = rt()
+        .block_on(sched.run(&empty_solver_data(), &plan(vec![a, b, c]), &caps))
+        .unwrap();
+    assert!(report.aborted);
+    assert_eq!(
+        report.items[0].outcome,
+        ExecItemOutcome::Merged,
+        "in-flight merge MUST finish atomically despite cancellation"
+    );
+    assert_eq!(report.items[2].outcome, ExecItemOutcome::Skipped);
+    assert!(
+        trace
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "merge_end:app-misc/a-1.0")
+    );
+    assert!(
+        trace
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "finalize_wave")
+    );
+}
+
+#[test]
+fn psi_mega_and_package_env_j1_caps_are_enforced_in_scheduler() {
+    let trace = TraceState::new();
+    let probe = StaticProbe::new(HostMetrics {
+        psi: Some(PsiSnapshot {
+            some_avg10: 12.0,
+            full_avg10: 0.0,
+        }),
+        mem: Some(MemSnapshot {
+            total_bytes: 32 * GIB,
+            available_bytes: 24 * GIB,
+        }),
+        tmpdir: Some(TmpdirSnapshot {
+            free_bytes: 20 * GIB,
+            is_tmpfs: true,
+        }),
+        load_avg_1m: Some(1.0),
+        total_cores: 8,
+    });
+
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner
+        .build_delays
+        .insert("llvm-core/llvm-19.1.0".into(), Duration::from_millis(80));
+    runner
+        .build_delays
+        .insert("dev-lang/rust-1.85.0".into(), Duration::from_millis(80));
+
+    let mut data = empty_solver_data();
+    data.config.vars.insert("MAKEOPTS".into(), "-j8".into());
+    data.config
+        .user_package_env
+        .push(("app-misc/serial".into(), vec!["single.conf".into()]));
+    let mut single = BTreeMap::new();
+    single.insert("MAKEOPTS".into(), "-j1".into());
+    data.config.env_files.insert("single.conf".into(), single);
+
+    let p = plan(vec![
+        action(ActionKind::Ebuild, "llvm-core/llvm-19.1.0"),
+        action(ActionKind::Ebuild, "dev-lang/rust-1.85.0"),
+        action(ActionKind::Ebuild, "app-misc/serial-1.0"),
+    ]);
+    let mut caps = base_caps(
+        &trace,
+        runner,
+        MockMerger::new(Arc::clone(&trace)),
+        Arc::clone(&probe),
+    );
+    caps.provide(AdmissionConfig {
+        max_jobs: 4,
+        ..AdmissionConfig::default()
+    })
+    .unwrap();
+
+    let probe_bg = Arc::clone(&probe);
+    let trace_bg = Arc::clone(&trace);
+    let report = rt().block_on(async move {
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                trace_bg.active_builds.load(Ordering::SeqCst),
+                0,
+                "PSI pressure must pause build admission"
+            );
+            let mut cool = probe_bg.0.lock().unwrap().clone();
+            cool.psi = Some(PsiSnapshot {
+                some_avg10: 0.0,
+                full_avg10: 0.0,
+            });
+            probe_bg.set(cool);
+        });
+        let sched = Scheduler::new(
+            ExecOptions {
+                jobs: 4,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        let res = sched.run(&data, &p, &caps).await.unwrap();
+        handle.await.unwrap();
+        res
+    });
+
+    assert!(report.is_success());
+    assert!(
+        trace.pos("build_end:llvm-core/llvm-19.1.0")
+            < trace.pos("build_start:dev-lang/rust-1.85.0")
+            || trace.pos("build_end:dev-lang/rust-1.85.0")
+                < trace.pos("build_start:llvm-core/llvm-19.1.0"),
+        "MEGA builds must not run concurrently under 24 GiB tmpfs headroom"
+    );
+    let envs = trace.build_envs.lock().unwrap();
+    let serial_env = &envs["app-misc/serial-1.0"];
+    assert_eq!(serial_env.parallel_jobs, 1);
+    assert!(serial_env.jobserver_fifo.is_none());
+    assert!(
+        serial_env
+            .env_vars
+            .contains(&("NINJAOPTS".into(), "-j1".into()))
+    );
+}
+
+#[test]
+fn dry_run_and_world_targets_work_cleanly() {
+    let mut sys_pkg = action(ActionKind::Ebuild, "sys-apps/coreutils-9.5");
+    sys_pkg.in_system = true;
+    let dep = action(ActionKind::Ebuild, "dev-libs/bar-1.0");
+    let mut app = action(ActionKind::Ebuild, "app-misc/foo-1.0");
+    app.deps.push(PlannedDep {
+        target_index: 1,
+        kind: DepEdgeKind::Depend,
+        satisfied_by_vdb: false,
+    });
+    let p = plan(vec![sys_pkg, dep, app]);
+
+    let dry_sched = Scheduler::new(
+        ExecOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let dry_rep = rt()
+        .block_on(dry_sched.run(&empty_solver_data(), &p, &Capabilities::default()))
+        .unwrap();
+    assert!(dry_rep.dry_run);
+    assert_eq!(dry_rep.summary.planned, 3);
+    assert!(dry_rep.items[0].barrier);
+    assert!(dry_rep.items[1].barrier);
+    assert!(!dry_rep.items[2].barrier);
+
+    for oneshot in [false, true] {
+        let trace = TraceState::new();
+        let mut caps = base_caps(
+            &trace,
+            MockRunner::new(Arc::clone(&trace)),
+            MockMerger::new(Arc::clone(&trace)),
+            StaticProbe::new(ample_metrics()),
+        );
+        caps.provide(WorldTargets(vec!["@world".into(), "app-misc/foo".into()]))
+            .unwrap();
+        let sched = Scheduler::new(
+            ExecOptions {
+                jobs: 2,
+                oneshot,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        let rep = rt()
+            .block_on(sched.run(&empty_solver_data(), &p, &caps))
+            .unwrap();
+        assert!(rep.is_success());
+        let fin = trace.finalized.lock().unwrap();
+        assert_eq!(fin.len(), 1);
+        let foo = fin[0].iter().find(|m| m.cpv == "app-misc/foo-1.0").unwrap();
+        let bar = fin[0].iter().find(|m| m.cpv == "dev-libs/bar-1.0").unwrap();
+        assert_eq!(foo.record_world, !oneshot);
+        assert_eq!(
+            foo.world_atom.as_deref(),
+            if oneshot { None } else { Some("app-misc/foo") }
+        );
+        assert!(!bar.record_world);
+    }
+}

@@ -1,0 +1,451 @@
+"""Audited Phase 3A Portage 3.0.83 serialized merge helper for mortis-exec.
+
+Protocol:
+  python3 -c <script> <merge-ebuild|merge-binpkg|unmerge|finalize-wave>
+  stdin:  JSON object with command parameters
+  stdout: single JSON object {"ok": bool, "notices": [str], "error": str?}
+
+All Portage console chatter is redirected to stderr before importing portage
+so stdout remains strictly machine-readable JSON.
+"""
+
+import json
+import os
+import shutil
+import sys
+
+
+def _setup_io():
+    """Reserve original stdout fd strictly for final JSON response."""
+    result_fd = os.dup(1)
+    os.dup2(2, 1)
+    return os.fdopen(result_fd, "w", encoding="utf-8")
+
+
+def _emit(out_stream, payload):
+    out_stream.write(json.dumps(payload) + "\n")
+    out_stream.flush()
+
+
+def _apply_roots(req):
+    config_root = req.get("config_root")
+    if config_root:
+        os.environ["PORTAGE_CONFIGROOT"] = config_root
+    root = req.get("root")
+    if root:
+        os.environ["ROOT"] = root
+
+
+def _import_portage():
+    import portage
+
+    portage._internal_caller = True
+    return portage
+
+
+def _ensure_repo_in_portdb(portage, ebuild_path):
+    ebuild = portage.normalize_path(os.path.abspath(ebuild_path))
+    ebuild_portdir = os.path.realpath(
+        os.path.dirname(os.path.dirname(os.path.dirname(ebuild)))
+    )
+    ebuild = os.path.join(ebuild_portdir, *ebuild.split(os.path.sep)[-3:])
+    if ebuild_portdir not in portage.portdb.porttrees:
+        import shlex
+
+        prev = portage.settings.get("PORTDIR_OVERLAY", "")
+        os.environ["PORTDIR_OVERLAY"] = (
+            f"{prev} {shlex.quote(ebuild_portdir)}".strip()
+        )
+        portage._reset_legacy_globals()
+    return ebuild, ebuild_portdir
+
+
+def _set_replacing_versions(portage, settings, vardb, cpv_str, slot):
+    from portage.eapi import eapi_exports_replace_vars
+
+    eapi = settings.get("EAPI", "0")
+    if not eapi_exports_replace_vars(eapi):
+        return
+    cat, pf = portage.catsplit(cpv_str)
+    ps = portage.catpkgsplit(cpv_str)
+    cp = f"{ps[0]}/{ps[1]}" if ps else f"{cat}/{pf}"
+    matches = list(vardb.match(f"={cpv_str}"))
+    if slot:
+        matches.extend(vardb.match(f"{cp}:{slot}"))
+    settings["REPLACING_VERSIONS"] = " ".join(
+        sorted({portage.versions.cpv_getversion(x) for x in matches})
+    )
+
+
+def _cmd_merge_ebuild(portage, req):
+    from _emerge.Package import Package
+    from _emerge.RootConfig import RootConfig
+
+    cpv_in = req["cpv"]
+    ebuild_in = req["ebuild_path"]
+    if not os.path.isfile(ebuild_in):
+        return False, [], f"ebuild does not exist: {ebuild_in}"
+
+    ebuild, ebuild_portdir = _ensure_repo_in_portdb(portage, ebuild_in)
+    eroot = portage.settings["EROOT"]
+    trees = portage.db[eroot]
+    portdb = trees["porttree"].dbapi
+    vartree = trees["vartree"]
+    myrepo = portdb.getRepositoryName(ebuild_portdir)
+
+    settings = portage.config(clone=portdb.doebuild_settings)
+    metadata = dict(
+        zip(
+            Package.metadata_keys,
+            portdb.aux_get(cpv_in, Package.metadata_keys, myrepo=myrepo),
+        )
+    )
+    root_config = RootConfig(portage.settings, trees, None)
+    cpv_obj = portage.versions._pkg_str(
+        cpv_in, metadata=metadata, settings=settings, db=portdb
+    )
+    pkg = Package(
+        built=False,
+        cpv=cpv_obj,
+        installed=False,
+        metadata=metadata,
+        root_config=root_config,
+        type_name="ebuild",
+    )
+    settings.setcpv(pkg)
+    portage.doebuild_environment(ebuild, "setup", settings=settings, db=portdb)
+
+    build_dir = req.get("build_dir") or settings["PORTAGE_BUILDDIR"]
+    pkgloc = req.get("image_dir") or settings["D"]
+    infloc = os.path.join(build_dir, "build-info")
+    if not os.path.isdir(pkgloc):
+        return False, [], f"staged image dir missing: {pkgloc}"
+    if not os.path.isdir(infloc):
+        return False, [], f"staged build-info dir missing: {infloc}"
+
+    if req.get("log_path"):
+        settings["PORTAGE_LOG_FILE"] = req["log_path"]
+    settings.configdict["pkg"]["EMERGE_FROM"] = "ebuild"
+    settings.configdict["pkg"]["MERGE_TYPE"] = "source"
+    _set_replacing_versions(portage, settings, vartree.dbapi, cpv_in, req.get("slot"))
+
+    cat, pf = portage.catsplit(cpv_in)
+    ldpath_mtimes = {}
+    ret = portage.merge(
+        cat,
+        pf,
+        pkgloc,
+        infloc,
+        settings=settings,
+        myebuild=ebuild,
+        mytree="porttree",
+        mydbapi=portdb,
+        vartree=vartree,
+        prev_mtimes=ldpath_mtimes,
+    )
+    notices = []
+    if ret == portage.const.RETURNCODE_POSTINST_FAILURE:
+        notices.append(f"pkg_postinst reported non-zero status for {cpv_in}")
+        return True, notices, None
+    if ret != os.EX_OK:
+        return False, notices, f"portage.merge returned exit code {ret}"
+    return True, notices, None
+
+
+def _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt):
+    from _emerge.Package import Package
+
+    raw = {}
+    if fmt == "gpkg":
+        meta_bytes = portage.gpkg.gpkg(settings, cpv_in, pkg_path).unpack_metadata()
+        for k, v in meta_bytes.items():
+            if isinstance(v, bytes):
+                raw[k] = v.decode("utf-8", errors="replace").strip()
+            else:
+                raw[k] = str(v).strip()
+    elif fmt == "xpak":
+        tbz = portage.xpak.tbz2(pkg_path)
+        for k in Package.metadata_keys:
+            val = tbz.getfile(k)
+            if val is not None:
+                raw[k] = (
+                    val.decode("utf-8", errors="replace").strip()
+                    if isinstance(val, bytes)
+                    else str(val).strip()
+                )
+    cat, pf = portage.catsplit(cpv_in)
+    raw.setdefault("CATEGORY", cat)
+    raw.setdefault("PF", pf)
+    raw.setdefault("EAPI", "0")
+    raw.setdefault("SLOT", "0")
+    return {k: raw.get(k, "") for k in Package.metadata_keys}
+
+
+def _cmd_merge_binpkg(portage, req):
+    from portage.binpkg import get_binpkg_format
+    from portage.util._async.SchedulerInterface import SchedulerInterface
+    from portage.util._eventloop.global_event_loop import global_event_loop
+    from _emerge.BinpkgEnvExtractor import BinpkgEnvExtractor
+    from _emerge.BinpkgExtractorAsync import BinpkgExtractorAsync
+    from _emerge.EbuildBuildDir import EbuildBuildDir
+    from _emerge.EbuildPhase import EbuildPhase
+    from _emerge.Package import Package
+    from _emerge.RootConfig import RootConfig
+
+    cpv_in = req["cpv"]
+    pkg_path = req["pkg_path"]
+    if not os.path.isfile(pkg_path):
+        return False, [], f"binpkg file does not exist: {pkg_path}"
+
+    eroot = portage.settings["EROOT"]
+    trees = portage.db[eroot]
+    bintree = trees["bintree"]
+    vartree = trees["vartree"]
+    settings = portage.config(clone=portage.settings)
+
+    fmt = get_binpkg_format(pkg_path)
+    if fmt not in ("gpkg", "xpak"):
+        return False, [], f"unsupported binary package format: {fmt}"
+
+    # Register in PKGDIR/Packages if archive lives under PKGDIR so native emerge sees it.
+    pkgdir_real = os.path.realpath(settings["PKGDIR"])
+    pkg_real = os.path.realpath(pkg_path)
+    if pkg_real.startswith(pkgdir_real + os.sep):
+        try:
+            bintree.inject(cpv_in, current_pkg_path=pkg_path)
+        except Exception:
+            pass
+
+    metadata = _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt)
+    root_config = RootConfig(portage.settings, trees, None)
+    cpv_obj = portage.versions._pkg_str(
+        cpv_in, metadata=metadata, settings=settings, db=bintree.dbapi
+    )
+    pkg = Package(
+        built=True,
+        cpv=cpv_obj,
+        installed=False,
+        metadata=metadata,
+        root_config=root_config,
+        type_name="binary",
+    )
+    settings.setcpv(pkg)
+
+    cat, pf = portage.catsplit(cpv_in)
+    dir_path = os.path.join(
+        os.path.realpath(settings["PORTAGE_TMPDIR"]), "portage", cat, pf
+    )
+    image_dir = os.path.join(dir_path, "image")
+    infloc = os.path.join(dir_path, "build-info")
+    ebuild_path = os.path.join(infloc, f"{pf}.ebuild")
+
+    settings["EBUILD"] = ebuild_path
+    settings["PORTAGE_BINPKG_FILE"] = pkg_path
+    settings.configdict["pkg"]["EMERGE_FROM"] = "binary"
+    settings.configdict["pkg"]["MERGE_TYPE"] = "binary"
+    portage.doebuild_environment(
+        ebuild_path, "setup", settings=settings, db=bintree.dbapi
+    )
+
+    loop = global_event_loop()
+    scheduler = SchedulerInterface(loop)
+    build_dir = EbuildBuildDir(scheduler=scheduler, settings=settings)
+    loop.run_until_complete(build_dir.async_lock())
+    try:
+        if os.path.isdir(dir_path):
+            shutil.rmtree(dir_path)
+        for d in (dir_path, image_dir, infloc):
+            portage.util.ensure_dirs(
+                d,
+                uid=portage.data.portage_uid,
+                gid=portage.data.portage_gid,
+                mode=0o755,
+            )
+        portage.prepare_build_dirs(settings["ROOT"], settings, 1)
+
+        if fmt == "gpkg":
+            g = portage.gpkg.gpkg(settings, cpv_in, pkg_path)
+            g.unpack_metadata(infloc)
+            g.decompress(image_dir)
+        else:
+            portage.xpak.tbz2(pkg_path).unpackinfo(infloc)
+            extractor = BinpkgExtractorAsync(
+                background=False,
+                env=settings.environ(),
+                features=settings.features,
+                image_dir=image_dir,
+                pkg=cpv_in,
+                pkg_path=pkg_path,
+                scheduler=scheduler,
+            )
+            extractor.start()
+            if extractor.wait() != os.EX_OK:
+                return False, [], f"failed to extract xpak archive: {pkg_path}"
+
+        for key, val in (("CATEGORY", cat), ("PF", pf)):
+            p = os.path.join(infloc, key)
+            if not os.path.exists(p):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(f"{val}\n")
+
+        md5sum = portage.checksum.perform_md5(pkg_path)
+        with open(os.path.join(infloc, "BINPKGMD5"), "w", encoding="utf-8") as f:
+            f.write(f"{md5sum}\n")
+
+        _set_replacing_versions(
+            portage, settings, vartree.dbapi, cpv_in, req.get("slot")
+        )
+
+        env_ext = BinpkgEnvExtractor(
+            background=False, scheduler=scheduler, settings=settings
+        )
+        env_ext.start()
+        if env_ext.wait() != os.EX_OK:
+            return False, [], f"failed to extract environment for {cpv_in}"
+
+        setup = EbuildPhase(
+            background=False, phase="setup", scheduler=scheduler, settings=settings
+        )
+        setup.start()
+        if setup.wait() != os.EX_OK:
+            return False, [], f"pkg_setup failed for binary {cpv_in}"
+
+        ldpath_mtimes = {}
+        ret = portage.merge(
+            cat,
+            pf,
+            image_dir,
+            infloc,
+            settings=settings,
+            myebuild=ebuild_path,
+            mytree="bintree",
+            mydbapi=bintree.dbapi,
+            vartree=vartree,
+            prev_mtimes=ldpath_mtimes,
+            scheduler=scheduler,
+        )
+        notices = []
+        if ret == portage.const.RETURNCODE_POSTINST_FAILURE:
+            notices.append(f"pkg_postinst reported non-zero status for {cpv_in}")
+            return True, notices, None
+        if ret != os.EX_OK:
+            return False, notices, f"portage.merge(bintree) returned {ret}"
+        return True, notices, None
+    finally:
+        try:
+            loop.run_until_complete(build_dir.async_unlock())
+        except Exception:
+            pass
+
+
+def _cmd_unmerge(portage, req):
+    cpv_in = req["cpv"]
+    eroot = portage.settings["EROOT"]
+    vartree = portage.db[eroot]["vartree"]
+    settings = portage.config(clone=portage.settings)
+    cat, pf = portage.catsplit(cpv_in)
+    ret = portage.unmerge(cat, pf, settings=settings, vartree=vartree)
+    if ret != os.EX_OK:
+        return False, [], f"portage.unmerge returned exit code {ret}"
+    return True, [], None
+
+
+def _cmd_finalize_wave(portage, req):
+    from portage._sets import load_default_config
+    from portage.util._dyn_libs.display_preserved_libs import display_preserved_libs
+    from _emerge._flush_elog_mod_echo import _flush_elog_mod_echo
+    from _emerge.chk_updated_cfg_files import chk_updated_cfg_files
+
+    eroot = portage.settings["EROOT"]
+    trees = portage.db[eroot]
+    vardb = trees["vartree"].dbapi
+    settings = portage.config(clone=portage.settings)
+    notices = []
+
+    portage.env_update(
+        makelinks=1,
+        target_root=settings["ROOT"],
+        env=settings,
+        vardbapi=vardb,
+    )
+
+    merged = req.get("merged") or []
+    to_record = [item for item in merged if item.get("record_world")]
+    if to_record:
+        setconfig = load_default_config(settings, trees)
+        world_set = setconfig.getSets().get("selected")
+        if world_set is not None:
+            locked = False
+            try:
+                if hasattr(world_set, "lock"):
+                    world_set.lock()
+                    locked = True
+                if hasattr(world_set, "load"):
+                    world_set.load()
+                for item in to_record:
+                    atom = item.get("world_atom")
+                    if not atom:
+                        ps = portage.catpkgsplit(item["cpv"])
+                        atom = f"{ps[0]}/{ps[1]}" if ps else item["cpv"]
+                    if hasattr(world_set, "add"):
+                        world_set.add(atom)
+                        notices.append(f"recorded {atom} in @world")
+            finally:
+                if locked:
+                    world_set.unlock()
+
+    _flush_elog_mod_echo()
+
+    if vardb._plib_registry is not None:
+        vardb._plib_registry.load()
+        if vardb._plib_registry.hasEntries():
+            display_preserved_libs(vardb, verbose=False)
+            notices.append(
+                "preserved libraries detected; run `emerge @preserved-rebuild`"
+            )
+
+    config_protect = settings.get("CONFIG_PROTECT", "").split()
+    chk_updated_cfg_files(settings["EROOT"], config_protect)
+    return True, notices, None
+
+
+def main():
+    out = _setup_io()
+    if len(sys.argv) < 2:
+        _emit(out, {"ok": False, "notices": [], "error": "missing command"})
+        return 2
+    cmd = sys.argv[1]
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+        _apply_roots(req)
+        portage = _import_portage()
+        handlers = {
+            "merge-ebuild": _cmd_merge_ebuild,
+            "merge-binpkg": _cmd_merge_binpkg,
+            "unmerge": _cmd_unmerge,
+            "finalize-wave": _cmd_finalize_wave,
+        }
+        handler = handlers.get(cmd)
+        if handler is None:
+            _emit(out, {"ok": False, "notices": [], "error": f"unknown cmd: {cmd}"})
+            return 2
+        ok, notices, err = handler(portage, req)
+        payload = {"ok": bool(ok), "notices": notices}
+        if err:
+            payload["error"] = err
+        _emit(out, payload)
+        return 0 if ok else 1
+    except Exception as exc:
+        _emit(out, {"ok": False, "notices": [], "error": f"{type(exc).__name__}: {exc}"})
+        return 1
+    finally:
+        try:
+            from portage.util._eventloop.global_event_loop import global_event_loop
+
+            global_event_loop().close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

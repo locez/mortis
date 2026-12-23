@@ -1,0 +1,508 @@
+//! Shared hermetic test harness for `mortis-exec` integration tests.
+//!
+//! Uses in-process mock `BuildRunner`, `MergeProvider`, `HostProbe`, and a
+//! loopback `tokio::net::TcpListener` HTTP server driving the real
+//! `MortisFetcher<HttpTransport>` — zero host `/` or `/var/db/pkg` I/O.
+
+#![allow(dead_code, unreachable_pub)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mortis_kernel::Capabilities;
+use mortis_plan::{
+    ActionKind, ChangeKind, Digests, PlannedAction, ResolvePlan, ResolveStats, ResolveStatus,
+    SCHEMA_VERSION,
+};
+use mortis_solver::SolverData;
+use mortis_store::cache::RepoIndex;
+use mortis_store::config::PortageConfig;
+use mortis_store::digest::HashAlgo;
+use mortis_store::packages::BinpkgIndex;
+use mortis_store::vdb::VdbIndex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use mortis_exec::{
+    BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, ExecEvent,
+    ExecEventSink, HostMetrics, HostProbe, MemSnapshot, MergeOutcome, MergeProvider, MergedSummary,
+    PsiSnapshot, StagedBuild, TmpdirSnapshot,
+};
+
+pub const GIB: u64 = 1024 * 1024 * 1024;
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+pub fn empty_solver_data() -> SolverData {
+    SolverData {
+        config: PortageConfig::default(),
+        repos: RepoIndex::default(),
+        vdb: VdbIndex::default(),
+        binpkgs: BinpkgIndex::default(),
+    }
+}
+
+pub fn temp_dir(label: &str) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "mortis-exec-test-{label}-{}-{ts}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub fn action(kind: ActionKind, cpv: &str) -> PlannedAction {
+    PlannedAction {
+        kind,
+        change: if kind == ActionKind::Uninstall {
+            ChangeKind::Uninstall
+        } else {
+            ChangeKind::New
+        },
+        cpv: cpv.to_owned(),
+        old_cpv: None,
+        old_repo: None,
+        slot: "0".to_owned(),
+        subslot: None,
+        repo: Some("gentoo".to_owned()),
+        build_id: None,
+        use_flags: Vec::new(),
+        download_size: 0,
+        keyword_tag: None,
+        in_world: false,
+        in_system: false,
+        defined_phases: Vec::new(),
+        ebuild_path: (kind == ActionKind::Ebuild)
+            .then(|| PathBuf::from(format!("/repo/{cpv}.ebuild"))),
+        deps: Vec::new(),
+    }
+}
+
+pub fn plan(actions: Vec<PlannedAction>) -> ResolvePlan {
+    ResolvePlan {
+        schema_version: SCHEMA_VERSION,
+        status: ResolveStatus::Resolved,
+        actions,
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+        conflict: None,
+        stats: ResolveStats::default(),
+        skipped_updates: Vec::new(),
+        rebuild_causes: Vec::new(),
+        use_expand: Vec::new(),
+        use_expand_hidden: Vec::new(),
+    }
+}
+
+pub fn digests_of(data: &[u8]) -> Digests {
+    let mut map = Digests::new();
+    map.insert(
+        HashAlgo::Blake2b.portage_name().to_owned(),
+        HashAlgo::Blake2b.hex_digest(data),
+    );
+    map.insert(
+        HashAlgo::Sha512.portage_name().to_owned(),
+        HashAlgo::Sha512.hex_digest(data),
+    );
+    map
+}
+
+pub fn ample_metrics() -> HostMetrics {
+    HostMetrics {
+        psi: Some(PsiSnapshot {
+            some_avg10: 0.0,
+            full_avg10: 0.0,
+        }),
+        mem: Some(MemSnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 48 * GIB,
+        }),
+        tmpdir: Some(TmpdirSnapshot {
+            free_bytes: 40 * GIB,
+            is_tmpfs: false,
+        }),
+        load_avg_1m: Some(0.5),
+        total_cores: 8,
+    }
+}
+
+#[derive(Debug)]
+pub struct StaticProbe(pub Mutex<HostMetrics>);
+
+impl StaticProbe {
+    pub fn new(metrics: HostMetrics) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(metrics)))
+    }
+
+    pub fn set(&self, metrics: HostMetrics) {
+        *self.0.lock().unwrap() = metrics;
+    }
+}
+
+impl HostProbe for StaticProbe {
+    fn probe(&self, _tmpdir: &std::path::Path) -> HostMetrics {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[derive(Default)]
+pub struct TraceState {
+    pub log: Mutex<Vec<String>>,
+    pub pretend_calls: Mutex<Vec<String>>,
+    pub build_envs: Mutex<HashMap<String, BuildEnv>>,
+    pub binpkg_merged: Mutex<Vec<(String, PathBuf)>>,
+    pub finalized: Mutex<Vec<Vec<MergedSummary>>>,
+    pub events: Mutex<Vec<String>>,
+    pub active_builds: AtomicUsize,
+    pub max_active_builds: AtomicUsize,
+    pub active_merges: AtomicUsize,
+    pub max_active_merges: AtomicUsize,
+    pub active_builds_seen_during_merge: Mutex<HashMap<String, usize>>,
+}
+
+impl TraceState {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn push(&self, entry: impl Into<String>) {
+        self.log.lock().unwrap().push(entry.into());
+    }
+
+    pub fn pos(&self, needle: &str) -> usize {
+        let log = self.log.lock().unwrap();
+        log.iter()
+            .position(|s| s == needle)
+            .unwrap_or_else(|| panic!("expected {needle:?} in trace: {log:?}"))
+    }
+}
+
+pub struct TraceSink(pub Arc<TraceState>);
+
+impl ExecEventSink for TraceSink {
+    fn event(&self, event: &ExecEvent<'_>) {
+        let tag = match event {
+            ExecEvent::PretendStarted { count } => format!("pretend_start:{count}"),
+            ExecEvent::PretendFinished { .. } => "pretend_end".into(),
+            ExecEvent::FetchStarted { cpv } => format!("fetch_start:{cpv}"),
+            ExecEvent::FetchProgress { cpv, .. } => format!("fetch_prog:{cpv}"),
+            ExecEvent::FetchFinished { cpv, ok } => format!("fetch_end:{cpv}:{ok}"),
+            ExecEvent::BuildQueued { cpv } => format!("build_queued:{cpv}"),
+            ExecEvent::BuildStarted { cpv, .. } => format!("build_start:{cpv}"),
+            ExecEvent::BuildFinished { cpv, ok, .. } => format!("build_end:{cpv}:{ok}"),
+            ExecEvent::BarrierWaiting { cpv, active_builds } => {
+                format!("barrier_wait:{cpv}:{active_builds}")
+            }
+            ExecEvent::BarrierReleased { cpv } => format!("barrier_release:{cpv}"),
+            ExecEvent::MergeStarted { cpv } => format!("merge_start:{cpv}"),
+            ExecEvent::MergeFinished { item } => {
+                format!("merge_end:{}:{:?}", item.cpv, item.outcome)
+            }
+            ExecEvent::UnmergeFinished { item } => {
+                format!("unmerge_end:{}:{:?}", item.cpv, item.outcome)
+            }
+            ExecEvent::WaveSummary {
+                merged,
+                unmerged,
+                skipped,
+                failed,
+                ..
+            } => format!("summary:{merged}/{unmerged}/{skipped}/{failed}"),
+        };
+        self.0.events.lock().unwrap().push(tag);
+    }
+}
+
+pub struct MockRunner {
+    pub trace: Arc<TraceState>,
+    pub build_delays: HashMap<String, Duration>,
+    pub fail_build: HashMap<String, String>,
+    pub fail_pretend: HashMap<String, String>,
+}
+
+impl MockRunner {
+    pub fn new(trace: Arc<TraceState>) -> Self {
+        Self {
+            trace,
+            build_delays: HashMap::new(),
+            fail_build: HashMap::new(),
+            fail_pretend: HashMap::new(),
+        }
+    }
+}
+
+impl BuildRunner for MockRunner {
+    fn pretend<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async move {
+            self.trace
+                .pretend_calls
+                .lock()
+                .unwrap()
+                .push(task.cpv.clone());
+            self.trace.push(format!("pretend:{}", task.cpv));
+            if let Some(msg) = self.fail_pretend.get(&task.cpv) {
+                return Err(ExecError::Build {
+                    cpv: task.cpv.clone(),
+                    log_path: None,
+                    message: msg.clone(),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn build<'a>(
+        &'a self,
+        task: &'a BuildTask,
+        opts: &'a BuildEnv,
+    ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
+        Box::pin(async move {
+            self.trace
+                .build_envs
+                .lock()
+                .unwrap()
+                .insert(task.cpv.clone(), opts.clone());
+            let cur = self.trace.active_builds.fetch_add(1, Ordering::SeqCst) + 1;
+            self.trace
+                .max_active_builds
+                .fetch_max(cur, Ordering::SeqCst);
+            self.trace.push(format!("build_start:{}", task.cpv));
+
+            struct ActiveGuard(Arc<TraceState>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.active_builds.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = ActiveGuard(Arc::clone(&self.trace));
+
+            if let Some(&d) = self.build_delays.get(&task.cpv) {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(msg) = self.fail_build.get(&task.cpv) {
+                self.trace.push(format!("build_fail:{}", task.cpv));
+                return Err(ExecError::Build {
+                    cpv: task.cpv.clone(),
+                    log_path: Some(PathBuf::from(format!(
+                        "/tmp/{}.log",
+                        task.cpv.replace('/', ":")
+                    ))),
+                    message: msg.clone(),
+                });
+            }
+            self.trace.push(format!("build_end:{}", task.cpv));
+            Ok(StagedBuild {
+                cpv: task.cpv.clone(),
+                slot: task.slot.clone(),
+                ebuild_path: task.ebuild_path.clone(),
+                image_dir: Some(PathBuf::from("/tmp/mock-image")),
+                build_dir: Some(PathBuf::from("/tmp/mock-builddir")),
+                log_path: None,
+                elapsed_ms: 1,
+            })
+        })
+    }
+
+    fn clean<'a>(&'a self, _task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub type MergeStartHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct MockMerger {
+    pub trace: Arc<TraceState>,
+    pub merge_delays: HashMap<String, Duration>,
+    pub on_merge_start: Option<MergeStartHook>,
+}
+
+impl MockMerger {
+    pub fn new(trace: Arc<TraceState>) -> Self {
+        Self {
+            trace,
+            merge_delays: HashMap::new(),
+            on_merge_start: None,
+        }
+    }
+}
+
+impl MergeProvider for MockMerger {
+    fn merge_ebuild<'a>(
+        &'a self,
+        staged: &'a StagedBuild,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        Box::pin(async move {
+            let conc = self.trace.active_merges.fetch_add(1, Ordering::SeqCst) + 1;
+            self.trace
+                .max_active_merges
+                .fetch_max(conc, Ordering::SeqCst);
+            let active_b = self.trace.active_builds.load(Ordering::SeqCst);
+            self.trace
+                .active_builds_seen_during_merge
+                .lock()
+                .unwrap()
+                .insert(staged.cpv.clone(), active_b);
+            self.trace.push(format!("merge_start:{}", staged.cpv));
+            if let Some(cb) = &self.on_merge_start {
+                cb(&staged.cpv);
+            }
+            if let Some(&d) = self.merge_delays.get(&staged.cpv) {
+                tokio::time::sleep(d).await;
+            }
+            let active_b_end = self.trace.active_builds.load(Ordering::SeqCst);
+            self.trace
+                .active_builds_seen_during_merge
+                .lock()
+                .unwrap()
+                .entry(staged.cpv.clone())
+                .and_modify(|v| *v = (*v).max(active_b_end));
+            self.trace.push(format!("merge_end:{}", staged.cpv));
+            self.trace.active_merges.fetch_sub(1, Ordering::SeqCst);
+            Ok(MergeOutcome {
+                elapsed_ms: 1,
+                notices: Vec::new(),
+            })
+        })
+    }
+
+    fn merge_binpkg<'a>(
+        &'a self,
+        task: &'a BinpkgMergeTask,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        Box::pin(async move {
+            let conc = self.trace.active_merges.fetch_add(1, Ordering::SeqCst) + 1;
+            self.trace
+                .max_active_merges
+                .fetch_max(conc, Ordering::SeqCst);
+            self.trace
+                .binpkg_merged
+                .lock()
+                .unwrap()
+                .push((task.cpv.clone(), task.pkg_path.clone()));
+            self.trace.push(format!("merge_binpkg:{}", task.cpv));
+            if let Some(&d) = self.merge_delays.get(&task.cpv) {
+                tokio::time::sleep(d).await;
+            }
+            self.trace.active_merges.fetch_sub(1, Ordering::SeqCst);
+            Ok(MergeOutcome {
+                elapsed_ms: 1,
+                notices: Vec::new(),
+            })
+        })
+    }
+
+    fn unmerge<'a>(
+        &'a self,
+        cpv: &'a str,
+        _reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async move {
+            let conc = self.trace.active_merges.fetch_add(1, Ordering::SeqCst) + 1;
+            self.trace
+                .max_active_merges
+                .fetch_max(conc, Ordering::SeqCst);
+            let active_b = self.trace.active_builds.load(Ordering::SeqCst);
+            self.trace
+                .active_builds_seen_during_merge
+                .lock()
+                .unwrap()
+                .insert(cpv.to_owned(), active_b);
+            self.trace.push(format!("unmerge:{cpv}"));
+            self.trace.active_merges.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn finalize_wave<'a>(
+        &'a self,
+        merged: &'a [MergedSummary],
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async move {
+            self.trace.finalized.lock().unwrap().push(merged.to_vec());
+            self.trace.push("finalize_wave");
+            Ok(())
+        })
+    }
+}
+
+/// Spawns a tiny in-process loopback HTTP/1.1 server serving `(path -> (body, delay))`.
+pub async fn spawn_mock_http(
+    routes: HashMap<String, (Vec<u8>, Duration)>,
+    trace: Arc<TraceState>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes = Arc::new(routes);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let routes = Arc::clone(&routes);
+            let trace = Arc::clone(&trace);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_owned();
+                if let Some((body, delay)) = routes.get(&path) {
+                    trace.push(format!("http_start:{path}"));
+                    if !delay.is_zero() {
+                        tokio::time::sleep(*delay).await;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.shutdown().await;
+                    trace.push(format!("http_end:{path}"));
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+pub fn base_caps(
+    trace: &Arc<TraceState>,
+    runner: MockRunner,
+    merger: MockMerger,
+    probe: Arc<StaticProbe>,
+) -> Capabilities {
+    let mut caps = Capabilities::default();
+    caps.provide(Arc::new(runner) as Arc<dyn BuildRunner>)
+        .unwrap();
+    caps.provide(Arc::new(merger) as Arc<dyn MergeProvider>)
+        .unwrap();
+    caps.provide(Arc::new(TraceSink(Arc::clone(trace))) as Arc<dyn ExecEventSink>)
+        .unwrap();
+    caps.provide(probe as Arc<dyn HostProbe>).unwrap();
+    caps
+}
+
+pub fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}

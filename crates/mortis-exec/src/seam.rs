@@ -7,8 +7,11 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
-use mortis_plan::ExecItemReport;
+use mortis_fetch::{Engine as FetchEngine, EngineOptions, Transport};
+use mortis_kernel::Capabilities;
+use mortis_plan::{ExecItemReport, FetchManifest, FetchReport};
 
 /// Dyn-safe boxed future returned by async execution seams.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -305,4 +308,57 @@ pub enum ExecEvent<'a> {
 pub trait ExecEventSink: Send + Sync {
     /// Receives one progress event.
     fn event(&self, event: &ExecEvent<'_>);
+}
+
+/// Optional capability carrying explicit non-set CLI target atoms to record in
+/// `@world` when `ExecOptions::oneshot` is false.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorldTargets(pub Vec<String>);
+
+/// Seam: dyn-safe per-action fetcher wrapping `mortis-fetch::Engine<T>`.
+///
+/// Provided in [`Capabilities`] as `Arc<dyn ActionFetcher>` (optional: the
+/// scheduler defaults to [`MortisFetcher`] backed by `HttpTransport`).
+pub trait ActionFetcher: Send + Sync {
+    /// Fetches all distfiles and binpkgs described by `manifest`.
+    fn fetch<'a>(
+        &'a self,
+        manifest: &'a FetchManifest,
+        caps: &'a Capabilities,
+    ) -> BoxFuture<'a, Result<FetchReport, ExecError>>;
+}
+
+/// Concrete [`ActionFetcher`] delegating to [`mortis_fetch::Engine`] over any
+/// [`Transport`] (e.g. `HttpTransport` in production or a mock in tests).
+#[derive(Debug)]
+pub struct MortisFetcher<T> {
+    engine: Arc<FetchEngine<T>>,
+}
+
+impl<T: Transport + 'static> MortisFetcher<T> {
+    /// Wraps `transport` and `options` in a reusable [`mortis_fetch::Engine`].
+    pub fn new(transport: T, options: EngineOptions) -> Self {
+        Self {
+            engine: Arc::new(FetchEngine::new(transport, options)),
+        }
+    }
+}
+
+impl<T: Transport + 'static> ActionFetcher for MortisFetcher<T> {
+    fn fetch<'a>(
+        &'a self,
+        manifest: &'a FetchManifest,
+        caps: &'a Capabilities,
+    ) -> BoxFuture<'a, Result<FetchReport, ExecError>> {
+        let engine = Arc::clone(&self.engine);
+        Box::pin(async move {
+            engine
+                .run(manifest, caps)
+                .await
+                .map_err(|coll| ExecError::Fetch {
+                    cpv: "manifest".to_owned(),
+                    message: coll.to_string(),
+                })
+        })
+    }
 }

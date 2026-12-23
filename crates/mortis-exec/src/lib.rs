@@ -1,46 +1,44 @@
 //! mortis-exec (L3): hybrid pipelined fetch, parallel `ebuild` build, and
 //! serialized merge scheduler for `mortis weave` (Phase 3A).
 //!
-//! Owner: `exec` worker. Seams and `Scheduler` entry point are the handoff
-//! contract; internal modules and bodies are implemented by `@exec`.
+//! Architecture:
+//! - [`seam`]: dyn-safe Cordis execution seams ([`BuildRunner`],
+//!   [`MergeProvider`], [`ExecEventSink`], [`ActionFetcher`], [`MortisFetcher`],
+//!   [`WorldTargets`]).
+//! - [`admission`]: 4-gate OOM-proof admission controller (PSI, predictive RAM
+//!   with `tmpfs` `PORTAGE_TMPDIR`, `MEGA`-class gating, `--load-average`, and
+//!   build-system parallelism strictly respecting existing `-j` caps and
+//!   `package.env`).
+//! - [`jobserver`]: pure-Rust Linux FIFO jobserver (`MAKEFLAGS` +
+//!   `SANDBOX_WRITE` + RAII & Cordis `Journal` teardown).
+//! - [`portage_runner`]: Phase 3A Portage 3.0.83 [`PortageBuildRunner`]
+//!   (`ebuild clean..install`, never `merge`/`qmerge`) and
+//!   [`PortageMergeProvider`] (serialized `dblink.merge`, binpkg, unmerge, and
+//!   coalesced `finalize_wave`).
+//! - [`scheduler`]: pipelined fetch + parallel build + `merge-wait` barrier +
+//!   serialized merge orchestrator sharing its planner with `--dry-run`.
 
+pub mod admission;
+pub mod jobserver;
+mod plan_dag;
+pub mod portage_runner;
+pub mod scheduler;
 pub mod seam;
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
-use mortis_kernel::Capabilities;
-use mortis_plan::{ExecOptions, ExecReport, ResolvePlan};
-use mortis_solver::SolverData;
-
-pub use seam::{
-    BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, ExecEvent,
-    ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, StagedBuild,
+pub use admission::{
+    ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
+    ExistingCaps, HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PackageClass, PackageHint,
+    PsiSnapshot, TmpdirSnapshot,
 };
-
-/// Pipelined DAG execution scheduler combining `mortis-fetch`, a
-/// [`BuildRunner`], and a serialized [`MergeProvider`].
-#[derive(Debug)]
-pub struct Scheduler {
-    options: ExecOptions,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Scheduler {
-    /// Creates a scheduler with `options` and a cancellation flag (wired to
-    /// `SIGINT`/`SIGTERM` by the CLI).
-    pub fn new(options: ExecOptions, cancel: Arc<AtomicBool>) -> Self {
-        Self { options, cancel }
-    }
-
-    /// Runs (or dry-run plans) `plan` using providers supplied via `caps`.
-    pub async fn run(
-        &self,
-        _data: &SolverData,
-        _plan: &ResolvePlan,
-        _caps: &Capabilities,
-    ) -> Result<ExecReport, ExecError> {
-        let _ = (&self.options, &self.cancel);
-        todo!("exec: pipelined fetch + 4-gate admission + parallel build + barrier merge")
-    }
-}
+pub use jobserver::FifoJobserver;
+pub use plan_dag::{is_toolchain_cpv, needs_merge_wait};
+pub use portage_runner::{
+    PortageBuildRunner, PortageMergeConfig, PortageMergeProvider, PortageRunnerConfig,
+    build_phase_args,
+};
+pub use scheduler::Scheduler;
+pub use seam::{
+    ActionFetcher, BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError,
+    ExecEvent, ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, MortisFetcher,
+    StagedBuild, WorldTargets,
+};

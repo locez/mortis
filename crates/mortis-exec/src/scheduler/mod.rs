@@ -1,0 +1,770 @@
+//! Pipelined DAG execution orchestrator:
+//! - Upfront `pkg_pretend` batch ONLY for ebuilds declaring `"pretend"`.
+//! - Per-package concurrent fetch (`mortis-fetch` via [`ActionFetcher`]) overlapped
+//!   with parallel source builds ([`BuildRunner`]) and strictly serialized merges
+//!   ([`MergeProvider`] under a global merge mutex).
+//! - 4-Gate OOM-Proof [`AdmissionController`] + pure-Rust Linux [`FifoJobserver`].
+//! - `merge-wait` drain barrier (`active_builds == 0`) for `in_system`, toolchains,
+//!   actions with downstream dependents, and `!!` hard blockers
+//!   (`Build(new) → Uninstall(old) → Merge(new)`).
+//! - Graceful `SIGINT`/`SIGTERM` shutdown letting any in-flight merge finish
+//!   atomically while terminating active builds and cleaning up temp FIFO state.
+//! - `--keep-going` cascading skips strictly to transitive dependents.
+//! - `--dry-run` sharing the exact same DAG/barrier planner (DRY).
+
+mod state;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use mortis_fetch::EngineOptions;
+use mortis_fetch::http::HttpTransport;
+use mortis_kernel::{Capabilities, Journal};
+use mortis_plan::{
+    ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary,
+    FetchManifest, ResolvePlan, SCHEMA_VERSION,
+};
+use mortis_solver::SolverData;
+use mortis_store::signature::SignatureVerifier;
+use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::admission::{
+    ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
+    HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg, parse_jobs_flag,
+    portage_tmpdir_for_pkg, scan_ebuild_checkreqs_memory,
+};
+use crate::jobserver::FifoJobserver;
+use crate::plan_dag::{CompiledWave, compile_wave};
+use crate::seam::{
+    ActionFetcher, BuildRunner, ExecError, ExecEvent, ExecEventSink, MergeProvider, MortisFetcher,
+    WorldTargets,
+};
+
+use state::{
+    ActionPhase, ActiveBuildMeta, BuildTaskResult, LoopEvent, MergeTaskResult, WaveState,
+    build_merged_summaries, build_task_for, collect_build_candidates, emit, handle_build_result,
+    handle_fetch_result, handle_merge_result, select_merge_candidate, spawn_fetch_unit,
+    spawn_merge_or_unmerge,
+};
+
+const TICK_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Pipelined DAG execution scheduler combining `mortis-fetch`, a
+/// [`BuildRunner`], and a serialized [`MergeProvider`].
+#[derive(Debug)]
+pub struct Scheduler {
+    options: ExecOptions,
+    cancel: Arc<AtomicBool>,
+}
+
+struct WaveServices<'a> {
+    runner: Arc<dyn BuildRunner>,
+    merger: Arc<dyn MergeProvider>,
+    fetcher: Arc<dyn ActionFetcher>,
+    verifier: Option<Arc<dyn SignatureVerifier>>,
+    sink: Option<Arc<dyn ExecEventSink>>,
+    host_probe: Arc<dyn HostProbe>,
+    admission: AdmissionController,
+    jobserver: Option<&'a FifoJobserver>,
+    world_targets: &'a [String],
+}
+
+impl Scheduler {
+    /// Creates a scheduler with `options` and a cancellation flag (wired to
+    /// `SIGINT`/`SIGTERM` by the CLI).
+    pub fn new(options: ExecOptions, cancel: Arc<AtomicBool>) -> Self {
+        Self { options, cancel }
+    }
+
+    /// Runs (or `--dry-run` plans) `plan` using providers supplied via `caps`.
+    ///
+    /// Capabilities consumed from `caps`:
+    /// - Required on live runs (optional on `--dry-run`): `Arc<dyn BuildRunner>`,
+    ///   `Arc<dyn MergeProvider>`.
+    /// - Optional: `Arc<dyn ExecEventSink>`, `Arc<dyn ActionFetcher>` (defaults
+    ///   to `MortisFetcher<HttpTransport>`), `Arc<dyn SignatureVerifier>`,
+    ///   `Arc<dyn HostProbe>` (defaults to `LinuxHostProbe`), `AdmissionConfig`,
+    ///   `FetchManifest`, `WorldTargets`.
+    pub async fn run(
+        &self,
+        data: &SolverData,
+        plan: &ResolvePlan,
+        caps: &Capabilities,
+    ) -> Result<ExecReport, ExecError> {
+        let wave_start = Instant::now();
+        if !plan.is_resolved() {
+            return Err(ExecError::Aborted(
+                "cannot execute an unresolved dependency plan".to_owned(),
+            ));
+        }
+
+        let sink = caps.optional::<Arc<dyn ExecEventSink>>().cloned();
+        let manifest = if self.options.dry_run {
+            None
+        } else {
+            resolve_fetch_manifest(data, plan, caps)?
+        };
+        let wave = compile_wave(data, plan, manifest.as_ref())?;
+
+        if self.options.dry_run {
+            return Ok(self.finish_dry_run(&wave, sink.as_deref(), wave_start));
+        }
+
+        if wave.nodes.is_empty() {
+            let elapsed_ms = wave_start.elapsed().as_millis() as u64;
+            emit(
+                sink.as_deref(),
+                &ExecEvent::WaveSummary {
+                    merged: 0,
+                    unmerged: 0,
+                    skipped: 0,
+                    failed: 0,
+                    elapsed_ms,
+                },
+            );
+            return Ok(ExecReport {
+                schema_version: SCHEMA_VERSION,
+                dry_run: false,
+                items: Vec::new(),
+                summary: ExecSummary {
+                    elapsed_ms,
+                    ..ExecSummary::default()
+                },
+                aborted: false,
+            });
+        }
+
+        let runner = caps
+            .inject::<Arc<dyn BuildRunner>>("mortis-exec::Scheduler")
+            .map_err(|e| ExecError::Aborted(e.to_string()))?
+            .clone();
+        let merger = caps
+            .inject::<Arc<dyn MergeProvider>>("mortis-exec::Scheduler")
+            .map_err(|e| ExecError::Aborted(e.to_string()))?
+            .clone();
+        let fetcher: Arc<dyn ActionFetcher> = caps
+            .optional::<Arc<dyn ActionFetcher>>()
+            .cloned()
+            .unwrap_or_else(|| {
+                Arc::new(MortisFetcher::new(
+                    HttpTransport::new(),
+                    EngineOptions {
+                        jobs: self.options.fetch_jobs.max(1),
+                        per_host: self.options.per_host.max(1),
+                        retries: 2,
+                        dry_run: false,
+                    },
+                ))
+            });
+        let verifier = caps.optional::<Arc<dyn SignatureVerifier>>().cloned();
+        let host_probe: Arc<dyn HostProbe> = caps
+            .optional::<Arc<dyn HostProbe>>()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(LinuxHostProbe));
+        let world_targets = caps
+            .optional::<WorldTargets>()
+            .map(|w| w.0.as_slice())
+            .unwrap_or(&[]);
+
+        let admission_cfg = caps
+            .optional::<AdmissionConfig>()
+            .cloned()
+            .unwrap_or_else(|| default_admission_config(&self.options, data));
+        let admission = AdmissionController::new(admission_cfg);
+
+        // Create pure-Rust Linux FIFO jobserver + register cleanup in Cordis Journal.
+        let mut journal = Journal::default();
+        let js_capacity = jobserver_capacity(&self.options, data);
+        let jobserver = FifoJobserver::new(js_capacity).ok();
+        if let Some(js) = &jobserver {
+            js.register_in_journal(&mut journal);
+        }
+
+        let run_result = self
+            .execute_wave(
+                data,
+                &wave,
+                WaveServices {
+                    runner,
+                    merger,
+                    fetcher,
+                    verifier,
+                    sink: sink.clone(),
+                    host_probe,
+                    admission,
+                    jobserver: jobserver.as_ref(),
+                    world_targets,
+                },
+                wave_start,
+            )
+            .await;
+
+        match &run_result {
+            Ok(report) if !report.aborted => {
+                let _ = journal.commit();
+            }
+            _ => {
+                let _ = journal.rollback();
+            }
+        }
+        drop(jobserver);
+
+        run_result
+    }
+
+    fn finish_dry_run(
+        &self,
+        wave: &CompiledWave,
+        sink: Option<&dyn ExecEventSink>,
+        wave_start: Instant,
+    ) -> ExecReport {
+        let items: Vec<ExecItemReport> = wave
+            .nodes
+            .iter()
+            .map(|node| {
+                let message = if !node.hard_blocker_owners.is_empty() {
+                    Some("hard-blocker uninstall after replacement build (merge-wait)".to_owned())
+                } else if node.barrier {
+                    Some("merge-wait drain barrier".to_owned())
+                } else {
+                    None
+                };
+                ExecItemReport {
+                    kind: node.action.kind,
+                    cpv: node.action.cpv.clone(),
+                    slot: node.action.slot.clone(),
+                    outcome: ExecItemOutcome::Planned,
+                    barrier: node.barrier,
+                    log_path: None,
+                    elapsed_ms: 0,
+                    message,
+                }
+            })
+            .collect();
+        let elapsed_ms = wave_start.elapsed().as_millis() as u64;
+        emit(
+            sink,
+            &ExecEvent::WaveSummary {
+                merged: 0,
+                unmerged: 0,
+                skipped: 0,
+                failed: 0,
+                elapsed_ms,
+            },
+        );
+        ExecReport {
+            schema_version: SCHEMA_VERSION,
+            dry_run: true,
+            summary: ExecSummary {
+                planned: items.len(),
+                elapsed_ms,
+                ..ExecSummary::default()
+            },
+            items,
+            aborted: false,
+        }
+    }
+
+    async fn execute_wave(
+        &self,
+        data: &SolverData,
+        wave: &CompiledWave,
+        svc: WaveServices<'_>,
+        wave_start: Instant,
+    ) -> Result<ExecReport, ExecError> {
+        let n = wave.nodes.len();
+        let mut state = WaveState::new(wave);
+
+        // Phase 1: Batch upfront pkg_pretend ONLY for ebuilds declaring "pretend".
+        if self.run_pretend_batch(wave, &mut state, &svc).await {
+            return Ok(state.into_report(wave, true, wave_start, svc.sink.as_deref()));
+        }
+
+        // Phase 2: Spawn concurrent per-item fetch tasks immediately for all
+        // active actions so each package starts building the instant its own
+        // distfiles/binpkg land and its BDEPEND/DEPEND are merged.
+        let (tx, mut rx) = mpsc::unbounded_channel::<LoopEvent>();
+        let fetch_sem = Arc::new(Semaphore::new(self.options.fetch_jobs.max(1)));
+        let mut fetch_handles: BTreeMap<usize, JoinHandle<()>> = BTreeMap::new();
+        let mut fetch_started = vec![false; n];
+        for (unit_idx, unit) in wave.fetch_units.iter().enumerate() {
+            let live_owners: Vec<usize> = unit
+                .owners
+                .iter()
+                .copied()
+                .filter(|&idx| state.phase[idx] == ActionPhase::PendingFetch)
+                .collect();
+            if live_owners.is_empty() {
+                continue;
+            }
+            for &idx in &live_owners {
+                if !fetch_started[idx] {
+                    fetch_started[idx] = true;
+                    emit(
+                        svc.sink.as_deref(),
+                        &ExecEvent::FetchStarted {
+                            cpv: &wave.nodes[idx].action.cpv,
+                        },
+                    );
+                }
+            }
+            let handle = spawn_fetch_unit(
+                unit_idx,
+                tx.clone(),
+                Arc::clone(&fetch_sem),
+                Arc::clone(&svc.fetcher),
+                svc.verifier.clone(),
+                svc.sink.clone(),
+                wave,
+                unit.clone(),
+                live_owners,
+            );
+            fetch_handles.insert(unit_idx, handle);
+        }
+
+        for node in &wave.nodes {
+            if node.action.kind == ActionKind::Ebuild
+                && state.phase[node.index] == ActionPhase::Fetched
+            {
+                emit(
+                    svc.sink.as_deref(),
+                    &ExecEvent::BuildQueued {
+                        cpv: &node.action.cpv,
+                    },
+                );
+            }
+        }
+
+        let merge_mutex = Arc::new(Mutex::new(()));
+        let mut build_handles: BTreeMap<usize, JoinHandle<()>> = BTreeMap::new();
+        let mut merge_handle: Option<JoinHandle<MergeTaskResult>> = None;
+        let mut active_builds = ActiveBuilds::default();
+        let mut active_meta: BTreeMap<usize, ActiveBuildMeta> = BTreeMap::new();
+        let mut barrier_waiting: Option<usize> = None;
+        let mut fatal_stop = false;
+        let mut aborted = false;
+
+        loop {
+            let cancelled = self.cancel.load(Ordering::Relaxed);
+            if cancelled || fatal_stop {
+                aborted = true;
+                for h in fetch_handles.values() {
+                    h.abort();
+                }
+                for h in build_handles.values() {
+                    h.abort();
+                }
+                // NEVER abort an in-flight merge! Let it finish atomically.
+                if let Some(handle) = merge_handle.take()
+                    && let Ok(res) = handle.await
+                {
+                    handle_merge_result(
+                        wave,
+                        &mut state,
+                        &mut barrier_waiting,
+                        res,
+                        svc.sink.as_deref(),
+                        self.options.keep_going,
+                        &mut fatal_stop,
+                    );
+                }
+                for (_, h) in std::mem::take(&mut fetch_handles) {
+                    let _ = h.await;
+                }
+                for (_, h) in std::mem::take(&mut build_handles) {
+                    let _ = h.await;
+                }
+                let reason = if cancelled {
+                    "aborted by signal"
+                } else {
+                    "aborted after failure"
+                };
+                state.skip_remaining(wave, reason);
+                break;
+            }
+
+            // 1. Check merge/unmerge queue (strictly serialized: at most 1 at a time).
+            if merge_handle.is_none()
+                && let Some(u) = select_merge_candidate(wave, &state, barrier_waiting)
+            {
+                let node = &wave.nodes[u];
+                if node.barrier {
+                    if barrier_waiting != Some(u) {
+                        barrier_waiting = Some(u);
+                        if !build_handles.is_empty() {
+                            emit(
+                                svc.sink.as_deref(),
+                                &ExecEvent::BarrierWaiting {
+                                    cpv: &node.action.cpv,
+                                    active_builds: build_handles.len(),
+                                },
+                            );
+                        }
+                    }
+                    if build_handles.is_empty() {
+                        merge_handle = Some(spawn_merge_or_unmerge(
+                            wave,
+                            &mut state,
+                            u,
+                            Arc::clone(&svc.merger),
+                            Arc::clone(&merge_mutex),
+                            tx.clone(),
+                            svc.sink.as_deref(),
+                        ));
+                    }
+                } else if barrier_waiting.is_none() {
+                    merge_handle = Some(spawn_merge_or_unmerge(
+                        wave,
+                        &mut state,
+                        u,
+                        Arc::clone(&svc.merger),
+                        Arc::clone(&merge_mutex),
+                        tx.clone(),
+                        svc.sink.as_deref(),
+                    ));
+                }
+            }
+
+            // 2. Admit parallel source builds (paused whenever a merge-wait barrier is active).
+            let mut deferred_by_gate = false;
+            if barrier_waiting.is_none() {
+                let candidates = collect_build_candidates(wave, &state);
+                if !candidates.is_empty() {
+                    let metrics = svc.host_probe.probe(&svc.admission.config().portage_tmpdir);
+                    let existing_makeflags = std::env::var("MAKEFLAGS").ok();
+                    let existing_sandbox = std::env::var("SANDBOX_WRITE").ok();
+
+                    for idx in candidates {
+                        let node = &wave.nodes[idx];
+                        let checkreqs = node
+                            .action
+                            .ebuild_path
+                            .as_deref()
+                            .and_then(scan_ebuild_checkreqs_memory);
+                        let hint = PackageHint {
+                            cpv: node.action.cpv.clone(),
+                            slot: node.action.slot.clone(),
+                            repo: node.action.repo.clone(),
+                            checkreqs_memory_bytes: checkreqs,
+                        };
+                        match svc.admission.evaluate(&hint, &active_builds, &metrics) {
+                            AdmissionDecision::Admit {
+                                parallel_jobs,
+                                ram_reservation_bytes,
+                                tmpfs_reservation_bytes,
+                                is_mega,
+                            } => {
+                                let caps_pkg = existing_caps_for_pkg(
+                                    &data.config,
+                                    &node.action.cpv,
+                                    &node.action.slot,
+                                    node.action.repo.as_deref(),
+                                );
+                                let build_env = svc.admission.build_env(
+                                    parallel_jobs,
+                                    &caps_pkg,
+                                    svc.jobserver,
+                                    existing_makeflags.as_deref(),
+                                    existing_sandbox.as_deref(),
+                                );
+                                let eff_jobs = build_env.parallel_jobs;
+                                active_builds.total += 1;
+                                if is_mega {
+                                    active_builds.mega_count += 1;
+                                }
+                                active_builds.allocated_cores += eff_jobs;
+                                active_builds.reserved_ram_bytes = active_builds
+                                    .reserved_ram_bytes
+                                    .saturating_add(ram_reservation_bytes);
+                                active_builds.reserved_tmpfs_bytes = active_builds
+                                    .reserved_tmpfs_bytes
+                                    .saturating_add(tmpfs_reservation_bytes);
+                                active_meta.insert(
+                                    idx,
+                                    ActiveBuildMeta {
+                                        parallel_jobs: eff_jobs,
+                                        ram_reservation_bytes,
+                                        tmpfs_reservation_bytes,
+                                        is_mega,
+                                    },
+                                );
+                                state.phase[idx] = ActionPhase::Building;
+                                emit(
+                                    svc.sink.as_deref(),
+                                    &ExecEvent::BuildStarted {
+                                        cpv: &node.action.cpv,
+                                        parallel_jobs: eff_jobs,
+                                    },
+                                );
+                                let task = build_task_for(node, self.options.run_tests);
+                                let runner = Arc::clone(&svc.runner);
+                                let btx = tx.clone();
+                                let handle = tokio::spawn(async move {
+                                    let t0 = Instant::now();
+                                    let result = runner.build(&task, &build_env).await;
+                                    let _ = btx.send(LoopEvent::Build(BuildTaskResult {
+                                        index: idx,
+                                        result,
+                                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                                    }));
+                                });
+                                build_handles.insert(idx, handle);
+                            }
+                            AdmissionDecision::Deny(
+                                AdmissionReason::ConcurrencyLimit
+                                | AdmissionReason::PsiPressure
+                                | AdmissionReason::LoadAverage,
+                            ) => {
+                                deferred_by_gate = true;
+                                break;
+                            }
+                            AdmissionDecision::Deny(
+                                AdmissionReason::MegaLimit
+                                | AdmissionReason::LowMemory
+                                | AdmissionReason::LowTmpdirSpace,
+                            ) => {
+                                deferred_by_gate = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Check termination / deadlock guard.
+            if state.all_done()
+                && merge_handle.is_none()
+                && build_handles.is_empty()
+                && fetch_handles.is_empty()
+            {
+                break;
+            }
+            if merge_handle.is_none()
+                && build_handles.is_empty()
+                && fetch_handles.is_empty()
+                && !deferred_by_gate
+            {
+                state.fail_stuck(wave, "unschedulable dependency cycle in execution DAG");
+                aborted = true;
+                break;
+            }
+
+            // 4. Wait for the next completion event or short control tick.
+            if let Ok(Some(first_ev)) = tokio::time::timeout(TICK_INTERVAL, rx.recv()).await {
+                let mut batch = vec![first_ev];
+                while let Ok(next_ev) = rx.try_recv() {
+                    batch.push(next_ev);
+                }
+                for ev in batch {
+                    let aborted_builds = match ev {
+                        LoopEvent::Fetch(res) => {
+                            fetch_handles.remove(&res.unit_idx);
+                            handle_fetch_result(
+                                wave,
+                                &mut state,
+                                res,
+                                svc.sink.as_deref(),
+                                self.options.keep_going,
+                                &mut fatal_stop,
+                            )
+                        }
+                        LoopEvent::Build(res) => {
+                            build_handles.remove(&res.index);
+                            release_active_build(res.index, &mut active_builds, &mut active_meta);
+                            handle_build_result(
+                                wave,
+                                &mut state,
+                                res,
+                                svc.sink.as_deref(),
+                                self.options.keep_going,
+                                &mut fatal_stop,
+                            )
+                        }
+                        LoopEvent::MergeReady => {
+                            if let Some(handle) = merge_handle.take() {
+                                match handle.await {
+                                    Ok(merge_res) => handle_merge_result(
+                                        wave,
+                                        &mut state,
+                                        &mut barrier_waiting,
+                                        merge_res,
+                                        svc.sink.as_deref(),
+                                        self.options.keep_going,
+                                        &mut fatal_stop,
+                                    ),
+                                    Err(_) => {
+                                        fatal_stop = true;
+                                        Vec::new()
+                                    }
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                    };
+                    for idx in aborted_builds {
+                        if let Some(h) = build_handles.remove(&idx) {
+                            h.abort();
+                        }
+                        release_active_build(idx, &mut active_builds, &mut active_meta);
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog).
+        let merged_summaries =
+            build_merged_summaries(wave, &state, self.options.oneshot, svc.world_targets);
+        if !merged_summaries.is_empty() {
+            let _guard = merge_mutex.lock().await;
+            svc.merger.finalize_wave(&merged_summaries).await?;
+        }
+
+        Ok(state.into_report(wave, aborted, wave_start, svc.sink.as_deref()))
+    }
+
+    /// Returns `true` when the wave should abort immediately after `pkg_pretend`.
+    async fn run_pretend_batch(
+        &self,
+        wave: &CompiledWave,
+        state: &mut WaveState,
+        svc: &WaveServices<'_>,
+    ) -> bool {
+        let pretend_indices: Vec<usize> = wave
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.action.kind == ActionKind::Ebuild
+                    && node.action.defined_phases.iter().any(|p| p == "pretend")
+            })
+            .map(|node| node.index)
+            .collect();
+        if pretend_indices.is_empty() {
+            return false;
+        }
+
+        let t0 = Instant::now();
+        emit(
+            svc.sink.as_deref(),
+            &ExecEvent::PretendStarted {
+                count: pretend_indices.len(),
+            },
+        );
+        let sem = Arc::new(Semaphore::new(self.options.jobs.max(1)));
+        let mut set: JoinSet<(usize, Result<(), ExecError>, u64)> = JoinSet::new();
+        for idx in pretend_indices {
+            if self.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let sem = Arc::clone(&sem);
+            let runner = Arc::clone(&svc.runner);
+            let task = build_task_for(&wave.nodes[idx], self.options.run_tests);
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let p0 = Instant::now();
+                let res = runner.pretend(&task).await;
+                (idx, res, p0.elapsed().as_millis() as u64)
+            });
+        }
+
+        let mut any_failed = false;
+        while let Some(joined) = set.join_next().await {
+            let Ok((idx, res, elapsed_ms)) = joined else {
+                any_failed = true;
+                continue;
+            };
+            if let Err(err) = res {
+                any_failed = true;
+                let log_path = match &err {
+                    ExecError::Build { log_path, .. } => log_path.clone(),
+                    _ => None,
+                };
+                state.mark_failed(wave, idx, log_path, elapsed_ms, err.to_string());
+                state.cascade_skip_dependents(wave, idx);
+            }
+        }
+        emit(
+            svc.sink.as_deref(),
+            &ExecEvent::PretendFinished {
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            },
+        );
+
+        if self.cancel.load(Ordering::Relaxed) {
+            state.skip_remaining(wave, "aborted by signal");
+            return true;
+        }
+        if any_failed && !self.options.keep_going {
+            state.skip_remaining(wave, "aborted after pkg_pretend failure");
+            return true;
+        }
+        false
+    }
+}
+
+fn release_active_build(
+    idx: usize,
+    active_builds: &mut ActiveBuilds,
+    active_meta: &mut BTreeMap<usize, ActiveBuildMeta>,
+) {
+    if let Some(meta) = active_meta.remove(&idx) {
+        active_builds.total = active_builds.total.saturating_sub(1);
+        if meta.is_mega {
+            active_builds.mega_count = active_builds.mega_count.saturating_sub(1);
+        }
+        active_builds.allocated_cores = active_builds
+            .allocated_cores
+            .saturating_sub(meta.parallel_jobs);
+        active_builds.reserved_ram_bytes = active_builds
+            .reserved_ram_bytes
+            .saturating_sub(meta.ram_reservation_bytes);
+        active_builds.reserved_tmpfs_bytes = active_builds
+            .reserved_tmpfs_bytes
+            .saturating_sub(meta.tmpfs_reservation_bytes);
+    }
+}
+
+fn default_admission_config(options: &ExecOptions, data: &SolverData) -> AdmissionConfig {
+    let portage_tmpdir = portage_tmpdir_for_pkg(&data.config, "", "0", None);
+    AdmissionConfig {
+        max_jobs: options.jobs.max(1),
+        load_average: options.load_average,
+        portage_tmpdir,
+        ..AdmissionConfig::default()
+    }
+}
+
+fn jobserver_capacity(options: &ExecOptions, data: &SolverData) -> usize {
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let makeopts_jobs = data
+        .config
+        .var("MAKEOPTS")
+        .and_then(parse_jobs_flag)
+        .unwrap_or(host_cores);
+    makeopts_jobs.max(options.jobs.max(1))
+}
+
+fn resolve_fetch_manifest(
+    data: &SolverData,
+    plan: &ResolvePlan,
+    caps: &Capabilities,
+) -> Result<Option<FetchManifest>, ExecError> {
+    if let Some(manifest) = caps.optional::<FetchManifest>() {
+        return Ok(Some(manifest.clone()));
+    }
+    if data.repos.is_empty() && data.binpkgs.is_empty() {
+        return Ok(None);
+    }
+    let manifest = mortis_solver::Engine::build_manifest_for_plan(data, plan).map_err(|e| {
+        ExecError::Fetch {
+            cpv: "manifest".to_owned(),
+            message: e.to_string(),
+        }
+    })?;
+    Ok(Some(manifest))
+}
