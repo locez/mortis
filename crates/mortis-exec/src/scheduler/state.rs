@@ -6,21 +6,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mortis_fetch::{Event as FetchEvent, EventSink as FetchEventSink};
-use mortis_kernel::Capabilities;
 use mortis_plan::{
-    ActionKind, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, Outcome as FetchOutcome,
-    PlannedAction, SCHEMA_VERSION,
+    ActionKind, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, PlannedAction,
+    SCHEMA_VERSION,
 };
 use mortis_pms::{Cpv, PackagePattern, Slot};
-use mortis_store::signature::SignatureVerifier;
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::plan_dag::{CompiledWave, ExecNode, FetchUnit};
+use crate::plan_dag::{CompiledWave, ExecNode};
 use crate::seam::{
-    ActionFetcher, BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeOutcome,
-    MergeProvider, MergedSummary, StagedBuild,
+    BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeOutcome, MergeProvider,
+    MergedSummary, StagedBuild,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +38,10 @@ pub(super) struct BarrierState {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ActiveBuildMeta {
-    pub(super) parallel_jobs: usize,
+    /// Core budget subtracted from `ActiveBuilds::allocated_cores` (`0` for
+    /// builds attached to the shared FIFO jobserver so sibling FIFO jobs never
+    /// starve each other down to `-j1`).
+    pub(super) counted_cores: usize,
     pub(super) ram_reservation_bytes: u64,
     pub(super) tmpfs_reservation_bytes: u64,
     pub(super) is_mega: bool,
@@ -81,22 +81,6 @@ pub(super) enum LoopEvent {
     Fetch(FetchTaskResult),
     Build(BuildTaskResult),
     MergeReady,
-}
-
-struct FetchEventBridge {
-    cpv: String,
-    sink: Arc<dyn ExecEventSink>,
-}
-
-impl FetchEventSink for FetchEventBridge {
-    fn event(&self, event: &FetchEvent<'_>) {
-        if let FetchEvent::Progress { bytes, .. } = *event {
-            self.sink.event(&ExecEvent::FetchProgress {
-                cpv: &self.cpv,
-                bytes,
-            });
-        }
-    }
 }
 
 pub(super) struct WaveState {
@@ -304,65 +288,6 @@ impl WaveState {
             aborted,
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_fetch_unit(
-    unit_idx: usize,
-    tx: mpsc::UnboundedSender<LoopEvent>,
-    sem: Arc<Semaphore>,
-    fetcher: Arc<dyn ActionFetcher>,
-    verifier: Option<Arc<dyn SignatureVerifier>>,
-    sink: Option<Arc<dyn ExecEventSink>>,
-    wave: &CompiledWave,
-    unit: FetchUnit,
-    live_owners: Vec<usize>,
-) -> JoinHandle<()> {
-    let primary_cpv = live_owners
-        .first()
-        .map(|&idx| wave.nodes[idx].action.cpv.clone())
-        .unwrap_or_else(|| unit.id.clone());
-    tokio::spawn(async move {
-        let _permit = sem.acquire_owned().await;
-        let mut fetch_caps = Capabilities::default();
-        if let Some(v) = verifier {
-            let _ = fetch_caps.provide(v);
-        }
-        if let Some(s) = sink {
-            let bridge: Arc<dyn FetchEventSink> = Arc::new(FetchEventBridge {
-                cpv: primary_cpv,
-                sink: s,
-            });
-            let _ = fetch_caps.provide(bridge);
-        }
-        let result = match fetcher.fetch(&unit.manifest, &fetch_caps).await {
-            Ok(report) => {
-                let bad: Vec<String> = report
-                    .items
-                    .iter()
-                    .filter(|item| {
-                        !matches!(item.outcome, FetchOutcome::Present | FetchOutcome::Fetched)
-                    })
-                    .map(|item| {
-                        let detail = item.message.as_deref().unwrap_or("fetch failed");
-                        format!("{} ({:?}): {detail}", item.name, item.outcome)
-                    })
-                    .collect();
-                if bad.is_empty() {
-                    Ok(())
-                } else {
-                    Err(bad.join("; "))
-                }
-            }
-            Err(err) => Err(err.to_string()),
-        };
-        let _ = tx.send(LoopEvent::Fetch(FetchTaskResult {
-            unit_idx,
-            owners: live_owners,
-            binpkg_dest: unit.binpkg_dest,
-            result,
-        }));
-    })
 }
 
 pub(super) fn handle_fetch_result(

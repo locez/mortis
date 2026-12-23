@@ -12,6 +12,7 @@
 //! - `--keep-going` cascading skips strictly to transitive dependents.
 //! - `--dry-run` sharing the exact same DAG/barrier planner (DRY).
 
+mod fetch_bridge;
 mod state;
 
 use std::collections::BTreeMap;
@@ -44,11 +45,12 @@ use crate::seam::{
     WorldTargets,
 };
 
+use fetch_bridge::spawn_fetch_unit;
 use state::{
     ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, LoopEvent, MergeTaskResult,
     WaveState, build_merged_summaries, build_task_for, collect_build_candidates, emit,
     handle_build_result, handle_fetch_result, handle_merge_result, select_merge_candidate,
-    spawn_fetch_unit, spawn_merge_or_unmerge,
+    spawn_merge_or_unmerge,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(25);
@@ -483,11 +485,13 @@ impl Scheduler {
                                     existing_sandbox.as_deref(),
                                 );
                                 let eff_jobs = build_env.parallel_jobs;
+                                let using_jobserver = build_env.jobserver_fifo.is_some();
+                                let counted_cores = if using_jobserver { 0 } else { eff_jobs };
                                 active_builds.total += 1;
                                 if is_mega {
                                     active_builds.mega_count += 1;
                                 }
-                                active_builds.allocated_cores += eff_jobs;
+                                active_builds.allocated_cores += counted_cores;
                                 active_builds.reserved_ram_bytes = active_builds
                                     .reserved_ram_bytes
                                     .saturating_add(ram_reservation_bytes);
@@ -497,7 +501,7 @@ impl Scheduler {
                                 active_meta.insert(
                                     idx,
                                     ActiveBuildMeta {
-                                        parallel_jobs: eff_jobs,
+                                        counted_cores,
                                         ram_reservation_bytes,
                                         tmpfs_reservation_bytes,
                                         is_mega,
@@ -509,6 +513,7 @@ impl Scheduler {
                                     &ExecEvent::BuildStarted {
                                         cpv: &node.action.cpv,
                                         parallel_jobs: eff_jobs,
+                                        using_jobserver,
                                     },
                                 );
                                 let task = build_task_for(node, self.options.run_tests);
@@ -729,7 +734,7 @@ fn release_active_build(
         }
         active_builds.allocated_cores = active_builds
             .allocated_cores
-            .saturating_sub(meta.parallel_jobs);
+            .saturating_sub(meta.counted_cores);
         active_builds.reserved_ram_bytes = active_builds
             .reserved_ram_bytes
             .saturating_sub(meta.ram_reservation_bytes);
@@ -758,7 +763,16 @@ fn jobserver_capacity(options: &ExecOptions, data: &SolverData) -> usize {
         .var("MAKEOPTS")
         .and_then(parse_jobs_flag)
         .unwrap_or(host_cores);
-    makeopts_jobs.max(options.jobs.max(1))
+    if data
+        .config
+        .var("MAKEOPTS")
+        .and_then(parse_jobs_flag)
+        .is_some()
+    {
+        makeopts_jobs.max(1)
+    } else {
+        host_cores.max(options.jobs.max(1))
+    }
 }
 
 fn resolve_fetch_manifest(

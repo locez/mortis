@@ -227,14 +227,20 @@ pub enum ExecEvent<'a> {
         /// Package CPV.
         cpv: &'a str,
     },
-    /// Per-package fetch progress (cumulative bytes).
+    /// Per-file fetch started, progressed, or finished.
     FetchProgress {
-        /// Package CPV.
+        /// Primary owning package CPV.
         cpv: &'a str,
-        /// Bytes transferred so far.
+        /// Distfile filename or binpkg name.
+        name: &'a str,
+        /// Bytes transferred so far for `name`.
         bytes: u64,
+        /// Expected total bytes for `name`, if known.
+        total: Option<u64>,
+        /// True once `name` finished fetching/verifying.
+        done: bool,
     },
-    /// Per-package fetch finished.
+    /// Per-package fetch finished (all distfiles/binpkg for `cpv` resolved).
     FetchFinished {
         /// Package CPV.
         cpv: &'a str,
@@ -252,6 +258,8 @@ pub enum ExecEvent<'a> {
         cpv: &'a str,
         /// Parallelism allocated to this build.
         parallel_jobs: usize,
+        /// True when attached to the shared FIFO jobserver pool.
+        using_jobserver: bool,
     },
     /// Parallel build finished.
     BuildFinished {

@@ -366,14 +366,15 @@ fn psi_mega_and_package_env_j1_caps_are_enforced_in_scheduler() {
 fn dry_run_and_world_targets_work_cleanly() {
     let mut sys_pkg = action(ActionKind::Ebuild, "sys-apps/coreutils-9.5");
     sys_pkg.in_system = true;
+    let toolchain = action(ActionKind::Ebuild, "sys-devel/gcc-14.2.0");
     let dep = action(ActionKind::Ebuild, "dev-libs/bar-1.0");
     let mut app = action(ActionKind::Ebuild, "app-misc/foo-1.0");
     app.deps.push(PlannedDep {
-        target_index: 1,
+        target_index: 2,
         kind: DepEdgeKind::Depend,
         satisfied_by_vdb: false,
     });
-    let p = plan(vec![sys_pkg, dep, app]);
+    let p = plan(vec![sys_pkg, toolchain, dep, app]);
 
     let dry_sched = Scheduler::new(
         ExecOptions {
@@ -386,10 +387,11 @@ fn dry_run_and_world_targets_work_cleanly() {
         .block_on(dry_sched.run(&empty_solver_data(), &p, &Capabilities::default()))
         .unwrap();
     assert!(dry_rep.dry_run);
-    assert_eq!(dry_rep.summary.planned, 3);
-    assert!(dry_rep.items[0].barrier);
-    assert!(dry_rep.items[1].barrier);
-    assert!(!dry_rep.items[2].barrier);
+    assert_eq!(dry_rep.summary.planned, 4);
+    assert!(dry_rep.items[0].barrier); // in_system
+    assert!(dry_rep.items[1].barrier); // toolchain
+    assert!(!dry_rep.items[2].barrier); // ordinary lib (no drain barrier!)
+    assert!(!dry_rep.items[3].barrier); // leaf
 
     for oneshot in [false, true] {
         let trace = TraceState::new();
@@ -523,5 +525,92 @@ fn package_env_notmpfs_override_probes_disk_tmpdir_for_mega_builds() {
         trace.max_active_builds.load(Ordering::SeqCst),
         2,
         "MEGA on disk notmpfs must not wrongly deduct 6 GiB tmpfs from RAM"
+    );
+}
+
+#[test]
+fn fifo_parallel_builds_do_not_starve_third_job_to_j1() {
+    let trace = TraceState::new();
+    let probe = StaticProbe::new(HostMetrics {
+        psi: Some(PsiSnapshot {
+            some_avg10: 0.0,
+            full_avg10: 0.0,
+        }),
+        mem: Some(MemSnapshot {
+            total_bytes: 96 * GIB,
+            available_bytes: 20 * GIB,
+        }),
+        tmpdir: Some(TmpdirSnapshot {
+            free_bytes: 40 * GIB,
+            is_tmpfs: false,
+        }),
+        load_avg_1m: Some(1.0),
+        total_cores: 32,
+    });
+
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    for cpv in [
+        "dev-libs/libmspack-1.12",
+        "app-crypt/libsecret-0.21.8.2",
+        "app-i18n/fcitx-5.1.23",
+        "app-i18n/opencc-1.4.2",
+    ] {
+        runner
+            .build_delays
+            .insert(cpv.into(), Duration::from_millis(80));
+    }
+
+    let mut data = empty_solver_data();
+    data.config
+        .vars
+        .insert("MAKEOPTS".into(), "--jobs 24 --load-average 28".into());
+
+    let p = plan(vec![
+        action(ActionKind::Ebuild, "dev-libs/libmspack-1.12"),
+        action(ActionKind::Ebuild, "app-crypt/libsecret-0.21.8.2"),
+        action(ActionKind::Ebuild, "app-i18n/fcitx-5.1.23"),
+        action(ActionKind::Ebuild, "app-i18n/opencc-1.4.2"),
+    ]);
+    let mut caps = base_caps(&trace, runner, MockMerger::new(Arc::clone(&trace)), probe);
+    caps.provide(AdmissionConfig {
+        max_jobs: 4,
+        ..AdmissionConfig::default()
+    })
+    .unwrap();
+
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 4,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt().block_on(sched.run(&data, &p, &caps)).unwrap();
+    assert!(report.is_success());
+    assert_eq!(trace.max_active_builds.load(Ordering::SeqCst), 4);
+
+    let envs = trace.build_envs.lock().unwrap();
+    for cpv in [
+        "dev-libs/libmspack-1.12",
+        "app-crypt/libsecret-0.21.8.2",
+        "app-i18n/fcitx-5.1.23",
+        "app-i18n/opencc-1.4.2",
+    ] {
+        let env = &envs[cpv];
+        assert!(
+            env.jobserver_fifo.is_some(),
+            "{cpv} must share the FIFO jobserver, not starve to -j1: {env:?}"
+        );
+        assert!(
+            env.parallel_jobs >= 2,
+            "{cpv} must not be clamped to -j1: {env:?}"
+        );
+    }
+    let events = trace.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("build_start:app-i18n/fcitx-5.1.23:") && e.ends_with(":js=true")),
+        "expected BuildStarted using_jobserver=true for fcitx: {events:?}"
     );
 }

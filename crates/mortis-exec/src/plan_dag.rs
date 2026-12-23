@@ -119,7 +119,6 @@ pub(crate) fn compile_wave(
             .map_err(|coll| ExecError::Aborted(coll.to_string()))?;
     }
 
-    let mut has_downstream = vec![false; n];
     let mut hard_blocker_pair = vec![false; n];
     let mut hard_blocker_owners: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut build_prereqs: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
@@ -137,7 +136,6 @@ pub(crate) fn compile_wave(
             let is_forward = v < u;
             match dep.kind {
                 DepEdgeKind::Bdepend | DepEdgeKind::Depend => {
-                    has_downstream[v] = true;
                     dependents[v].insert(u);
                     if is_forward || !dep.satisfied_by_vdb {
                         if action.kind == ActionKind::Ebuild {
@@ -149,21 +147,18 @@ pub(crate) fn compile_wave(
                     }
                 }
                 DepEdgeKind::Idepend => {
-                    has_downstream[v] = true;
                     dependents[v].insert(u);
                     if is_forward || !dep.satisfied_by_vdb {
                         merge_prereqs[u].insert(v);
                     }
                 }
                 DepEdgeKind::Rdepend => {
-                    has_downstream[v] = true;
                     dependents[v].insert(u);
                     if is_forward {
                         merge_prereqs[u].insert(v);
                     }
                 }
                 DepEdgeKind::Pdepend => {
-                    has_downstream[v] = true;
                     // PDEPEND does not block merging `u`, nor does failure of a
                     // post-dep skip `u`, though downstream ordering is tracked.
                     if is_forward {
@@ -199,7 +194,7 @@ pub(crate) fn compile_wave(
 
     let mut nodes = Vec::with_capacity(n);
     for (i, action) in plan.actions.iter().enumerate() {
-        let barrier = needs_merge_wait(action, has_downstream[i], hard_blocker_pair[i]);
+        let barrier = needs_merge_wait(action, hard_blocker_pair[i]);
         let (local_binpkg_path, binhost) = if action.kind == ActionKind::Binpkg {
             (
                 resolve_local_binpkg_path(data, action),
@@ -230,14 +225,15 @@ pub(crate) fn compile_wave(
     })
 }
 
-/// Returns `true` when an action must trigger a `merge-wait` drain barrier
+/// Returns `true` when an action must trigger a full `merge-wait` drain barrier
 /// (pausing new build admissions and waiting for `active_builds == 0`).
-pub fn needs_merge_wait(
-    action: &PlannedAction,
-    has_downstream_dep: bool,
-    is_hard_blocker: bool,
-) -> bool {
-    action.in_system || is_toolchain_cpv(&action.cpv) || has_downstream_dep || is_hard_blocker
+///
+/// Restricted strictly to globally visible system/toolchain/runtime packages
+/// and `!!` hard blockers. Ordinary libraries/apps with downstream dependents
+/// do NOT drain unrelated sibling builds because their own dependents are
+/// already gated on merge completion by `BDEPEND`/`DEPEND`/`IDEPEND` DAG edges.
+pub fn needs_merge_wait(action: &PlannedAction, is_hard_blocker: bool) -> bool {
+    action.in_system || is_toolchain_cpv(&action.cpv) || is_hard_blocker
 }
 
 /// Classifies critical toolchain / runtime infrastructure packages that must

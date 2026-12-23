@@ -100,6 +100,20 @@ fn pipelined_fetch_overlaps_with_build_and_merge() {
         "expected pipelined build overlap before slow fetch completed: {:?}",
         trace.log.lock().unwrap()
     );
+    let events = trace.events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("fetch_prog:app-misc/fast-1.0:fast.tar.gz:")
+                && e.ends_with(":false")),
+        "expected per-file FetchProgress start event: {events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |e| e.contains("fetch_prog:app-misc/fast-1.0:fast.tar.gz:") && e.ends_with(":true")
+        ),
+        "expected per-file FetchProgress done event: {events:?}"
+    );
     assert_eq!(trace.max_active_merges.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -339,5 +353,73 @@ fn merge_wait_drains_active_builds_to_zero_before_toolchain_merge() {
         events
             .iter()
             .any(|e| e == "barrier_release:sys-devel/gcc-14.2.0")
+    );
+}
+
+#[test]
+fn ordinary_library_merges_without_draining_unrelated_sibling_builds() {
+    let trace = TraceState::new();
+    let libmspack = action(ActionKind::Ebuild, "dev-libs/libmspack-1.12");
+    let fcitx = action(ActionKind::Ebuild, "app-i18n/fcitx-5.1.23");
+    let mut cabextract = action(ActionKind::Ebuild, "app-arch/cabextract-1.11");
+    cabextract.deps.push(PlannedDep {
+        target_index: 0,
+        kind: DepEdgeKind::Depend,
+        satisfied_by_vdb: false,
+    });
+
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner
+        .build_delays
+        .insert("dev-libs/libmspack-1.12".into(), Duration::from_millis(15));
+    runner
+        .build_delays
+        .insert("app-i18n/fcitx-5.1.23".into(), Duration::from_millis(160));
+
+    let caps = base_caps(
+        &trace,
+        runner,
+        MockMerger::new(Arc::clone(&trace)),
+        StaticProbe::new(ample_metrics()),
+    );
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 4,
+            ..ExecOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt()
+        .block_on(sched.run(
+            &empty_solver_data(),
+            &plan(vec![libmspack, fcitx, cabextract]),
+            &caps,
+        ))
+        .unwrap();
+    assert!(report.is_success());
+    assert!(
+        !report.items[0].barrier,
+        "ordinary lib must NOT trigger drain barrier"
+    );
+    // libmspack must merge while unrelated fcitx is STILL building!
+    assert!(
+        trace
+            .active_builds_seen_during_merge
+            .lock()
+            .unwrap()
+            .get("dev-libs/libmspack-1.12")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "libmspack should merge without draining unrelated sibling build fcitx"
+    );
+    assert!(
+        trace.pos("merge_end:dev-libs/libmspack-1.12")
+            < trace.pos("build_end:app-i18n/fcitx-5.1.23")
+    );
+    // cabextract MUST still wait until libmspack has merged before starting its own build!
+    assert!(
+        trace.pos("merge_end:dev-libs/libmspack-1.12")
+            < trace.pos("build_start:app-arch/cabextract-1.11")
     );
 }

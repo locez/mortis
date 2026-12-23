@@ -192,10 +192,20 @@ impl ExecEventSink for TraceSink {
             ExecEvent::PretendStarted { count } => format!("pretend_start:{count}"),
             ExecEvent::PretendFinished { .. } => "pretend_end".into(),
             ExecEvent::FetchStarted { cpv } => format!("fetch_start:{cpv}"),
-            ExecEvent::FetchProgress { cpv, .. } => format!("fetch_prog:{cpv}"),
+            ExecEvent::FetchProgress {
+                cpv,
+                name,
+                bytes,
+                total,
+                done,
+            } => format!("fetch_prog:{cpv}:{name}:{bytes}/{total:?}:{done}"),
             ExecEvent::FetchFinished { cpv, ok } => format!("fetch_end:{cpv}:{ok}"),
             ExecEvent::BuildQueued { cpv } => format!("build_queued:{cpv}"),
-            ExecEvent::BuildStarted { cpv, .. } => format!("build_start:{cpv}"),
+            ExecEvent::BuildStarted {
+                cpv,
+                parallel_jobs,
+                using_jobserver,
+            } => format!("build_start:{cpv}:j{parallel_jobs}:js={using_jobserver}"),
             ExecEvent::BuildFinished { cpv, ok, .. } => format!("build_end:{cpv}:{ok}"),
             ExecEvent::BarrierWaiting { cpv, active_builds } => {
                 format!("barrier_wait:{cpv}:{active_builds}")
