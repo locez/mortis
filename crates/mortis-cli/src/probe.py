@@ -43,11 +43,7 @@ def _parse_opts(args):
         raise ProbeError("usage", "invalid emerge arguments", err.getvalue())
 
 
-def _load_config(args):
-    """Mirror emerge_main(): env overrides, then EMERGE_DEFAULT_OPTS reparse."""
-    from _emerge.actions import load_emerge_config
-
-    action, opts, files = _parse_opts(args)
+def _apply_root_opts(opts):
     for opt, var in (
         ("--config-root", "PORTAGE_CONFIGROOT"),
         ("--root", "ROOT"),
@@ -58,6 +54,14 @@ def _load_config(args):
     ):
         if opt in opts:
             os.environ[var] = opts[opt]
+
+
+def _load_config(args):
+    """Mirror emerge_main(): env overrides, then EMERGE_DEFAULT_OPTS reparse."""
+    from _emerge.actions import load_emerge_config
+
+    action, opts, files = _parse_opts(args)
+    _apply_root_opts(opts)
     cfg = load_emerge_config(action=action, args=files, opts=opts)
     if "--ignore-default-opts" not in opts:
         defaults = cfg.target_config.settings.get("EMERGE_DEFAULT_OPTS", "")
@@ -179,9 +183,7 @@ def _file_uris(uris, restrict, features, thirdparty, custom, warnings):
 
 
 def _distfiles(pkg, fetchall, files, skipped, warnings, mirror_cache):
-    if "live" in pkg.properties:
-        skipped.append({"cpv": str(pkg.cpv), "reason": "live"})
-        return
+    is_live = "live" in pkg.properties
     settings = pkg.root_config.settings
     portdb = pkg.root_config.trees["porttree"].dbapi
     ebuild = portdb.findname(pkg.cpv, myrepo=pkg.repo)
@@ -191,6 +193,15 @@ def _distfiles(pkg, fetchall, files, skipped, warnings, mirror_cache):
     tree = os.path.dirname(os.path.dirname(pkgdir))
     use = None if fetchall else pkg.use.enabled
     uri_map = portdb.getFetchMap(pkg.cpv, useflags=use, mytree=tree)
+    if is_live:
+        reason = (
+            "live ebuild (VCS checkout happens at unpack)"
+            if uri_map
+            else "live ebuild, nothing to prefetch"
+        )
+        skipped.append({"cpv": str(pkg.cpv), "reason": reason})
+        if not uri_map:
+            return
     repo = settings.repositories.get_repo_for_location(tree)
     digests = repo.load_manifest(pkgdir, None).getTypeDigests("DIST")
     mirrors = mirror_cache.get(id(settings))
@@ -307,21 +318,24 @@ def _binpkg(pkg):
 
 def _settings(cfg, warnings):
     settings = cfg.target_config.settings
-    # fetch() tries /etc/portage/mirrors `local` entries before GENTOO_MIRRORS
-    # (both layout.conf-aware). Filesystem mirrors ("/path") are not
-    # transport URLs and are left to emerge.
-    mirrors = []
-    for m in _custom_mirrors(settings).get("local", []) + settings.get(
-        "GENTOO_MIRRORS", ""
-    ).split():
-        if "://" in m:
-            mirrors.append(m.rstrip("/"))
-        else:
-            warnings.append(f"ignoring filesystem mirror {m}")
+    # fetch() treats /etc/portage/mirrors `local` entries and GENTOO_MIRRORS
+    # separately: both are layout.conf-aware, but `local` is tried first and
+    # never skipped by RESTRICT=mirror or RESTRICT=fetch. Filesystem mirrors
+    # ("/path") are not transport URLs and are left to emerge.
+    def urls(raw):
+        out = []
+        for m in raw:
+            if "://" in m:
+                out.append(m.rstrip("/"))
+            else:
+                warnings.append(f"ignoring filesystem mirror {m}")
+        return list(dict.fromkeys(out))
+
     return {
         "distdir": settings["DISTDIR"],
         "pkgdir": settings["PKGDIR"],
-        "mirrors": list(dict.fromkeys(mirrors)),
+        "local_mirrors": urls(_custom_mirrors(settings).get("local", ())),
+        "mirrors": urls(settings.get("GENTOO_MIRRORS", "").split()),
         # gpkg.py verifies binpkg signatures against this GnuPG home.
         "gpg_dir": settings.get("BINPKG_GPG_VERIFY_GPG_HOME") or None,
     }
@@ -349,7 +363,7 @@ def plan(args):
         "binpkgs": binpkgs,
     }
     for s in skipped:
-        warnings.append(f"{s['cpv']}: {s['reason']} ebuild, nothing to prefetch")
+        warnings.append(f"{s['cpv']}: {s['reason']}")
     for w in dict.fromkeys(warnings):
         sys.stderr.write(f"mortis-probe: warning: {w}\n")
     return manifest
@@ -372,12 +386,15 @@ def _already_indexed(bintree, pkgindex, path):
     return False
 
 
-def inject(entries):
+def inject(entries, args=()):
     """Register binpkgs mortis landed in PKGDIR via bintree.inject(), which
     locks and rewrites $PKGDIR/Packages exactly like emerge's own fetch does
     (needed with FEATURES=pkgdir-index-trusted)."""
     from _emerge.actions import load_emerge_config
 
+    if args:
+        _, opts, _ = _parse_opts(args)
+        _apply_root_opts(opts)
     bintree = load_emerge_config().target_config.trees["bintree"]
     bintree.populate()
     pkgindex = bintree._load_pkgindex()
@@ -403,7 +420,7 @@ def main(argv):
         if argv[:1] == ["plan"]:
             result = plan(argv[1:])
         elif argv[:1] == ["inject"]:
-            result = inject(json.load(sys.stdin))
+            result = inject(json.load(sys.stdin), argv[1:])
         else:
             raise ProbeError("usage", "usage: probe.py plan|inject [args...]")
     except ProbeError as e:

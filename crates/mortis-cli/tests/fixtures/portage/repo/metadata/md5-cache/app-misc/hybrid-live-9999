@@ -1,0 +1,7 @@
+DEFINED_PHASES=-
+EAPI=8
+KEYWORDS=amd64
+PROPERTIES=live
+SLOT=0
+SRC_URI=https://h.example/hybrid-vendor-1.tar.gz
+_md5_=495a47c6639ba3b5f6084404dc904b7e

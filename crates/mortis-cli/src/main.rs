@@ -101,10 +101,14 @@ fn fetch(args: FetchArgs) -> Result<u8, String> {
     let report = runtime
         .block_on(engine.run(manifest, &caps))
         .map_err(|e| format!("conflicting fetch plan: {e}"))?;
+    let emerge_args = match &args.plan {
+        PlanInput::Probe(emerge_args) => emerge_args.as_slice(),
+        PlanInput::File(_) => &[],
+    };
     let rejected = if args.dry_run {
         Vec::new()
     } else {
-        register(&env, manifest, &report)?
+        register(&env, emerge_args, manifest, &report)?
     };
     output::finish(args.output, &report, &rejected);
     Ok(exit_code(&report, &rejected))
@@ -116,6 +120,7 @@ fn fetch(args: FetchArgs) -> Result<u8, String> {
 /// binrepos.conf `location` caches (absolute paths) need no index.
 fn register(
     env: &PortageEnv,
+    emerge_args: &[std::ffi::OsString],
     manifest: &FetchManifest,
     report: &FetchReport,
 ) -> Result<Vec<(PathBuf, String)>, String> {
@@ -138,7 +143,7 @@ fn register(
     let mut inject_env = env.clone();
     inject_env.pkgdir = Some(manifest.settings.pkgdir.clone());
     inject_env
-        .inject(&entries)
+        .inject(emerge_args, &entries)
         .map_err(|e| format!("registering binpkgs: {e}"))
 }
 

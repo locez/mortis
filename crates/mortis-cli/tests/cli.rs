@@ -248,4 +248,40 @@ fn fetch_verify_ndjson_present_and_invalid_exit_code() {
     let report: FetchReport = serde_json::from_slice(&bad.stdout).unwrap();
     assert_eq!(report.items[0].outcome, Outcome::Invalid);
     assert!(!tmp.0.join("bad.tar.gz").exists());
+
+    // 4. `--distdir` overrides the manifest's settings.distdir.
+    let override_dir = TempDir::new("distdir-override");
+    let overridden = run(
+        &[
+            "fetch",
+            "--plan",
+            "-",
+            "--distdir",
+            override_dir.0.to_str().unwrap(),
+            "--json",
+        ],
+        Some(ok_plan.as_bytes()),
+    );
+    assert_eq!(overridden.status.code(), Some(0));
+    let report: FetchReport = serde_json::from_slice(&overridden.stdout).unwrap();
+    assert_eq!(report.items[0].outcome, Outcome::Fetched);
+    assert_eq!(report.items[0].path, override_dir.0.join("ok.tar.gz"));
+    assert_eq!(fs::read(override_dir.0.join("ok.tar.gz")).unwrap(), payload);
+}
+
+#[test]
+fn json_mode_emits_structured_error_on_failure() {
+    let out = run(
+        &[
+            "fetch",
+            "--plan",
+            "/nonexistent/mortis-missing.json",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let msg = doc["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("mortis-missing.json"), "{doc}");
 }

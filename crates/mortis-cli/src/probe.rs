@@ -65,17 +65,23 @@ impl PortageEnv {
     }
 
     /// Registers binpkgs landed under PKGDIR in `$PKGDIR/Packages`, the
-    /// way emerge does after its own fetch; returns `(path, reason)` for
-    /// each package Portage rejected.
+    /// way emerge does after its own fetch; forwards `emerge_args` so
+    /// root/config-root flags passed there apply identically. Returns
+    /// `(path, reason)` for each package Portage rejected.
     pub(crate) fn inject(
         &self,
+        emerge_args: &[OsString],
         entries: &[(String, PathBuf)],
     ) -> Result<Vec<(PathBuf, String)>, PlanError> {
         let input: Vec<Value> = entries
             .iter()
             .map(|(cpv, path)| serde_json::json!({"cpv": cpv, "path": path}))
             .collect();
-        let out = self.run("inject", &[], Value::from(input).to_string().as_bytes())?;
+        let out = self.run(
+            "inject",
+            emerge_args,
+            Value::from(input).to_string().as_bytes(),
+        )?;
         let results = out["injected"].as_array().cloned().unwrap_or_default();
         Ok(results
             .into_iter()
@@ -217,14 +223,9 @@ mod tests {
         };
         let m = probe(&p, &["-1", "app-misc/alpha"], &[]).unwrap();
         assert_eq!(m.settings.distdir, p.0.join("var/cache/distfiles"));
-        // /etc/portage/mirrors `local` first; filesystem mirrors dropped.
-        assert_eq!(
-            m.settings.mirrors,
-            [
-                "https://local.example/mirror",
-                "https://mirror.example/gentoo"
-            ]
-        );
+        // /etc/portage/mirrors `local` is separate from GENTOO_MIRRORS; filesystem mirrors dropped.
+        assert_eq!(m.settings.local_mirrors, ["https://local.example/mirror"]);
+        assert_eq!(m.settings.mirrors, ["https://mirror.example/gentoo"]);
         let names: Vec<_> = m.distfiles.iter().map(|d| d.filename.as_str()).collect();
         // USE=-doc drops alpha-doc; the live ebuild contributes nothing.
         assert_eq!(
@@ -297,6 +298,21 @@ mod tests {
             m.distfiles
                 .iter()
                 .any(|d| d.filename == "alpha-doc-1.0.tar.gz")
+        );
+    }
+
+    #[test]
+    fn hybrid_live_ebuild_keeps_static_src_uri() {
+        let Some(p) = prefix("hybrid", false) else {
+            return;
+        };
+        let m = probe(&p, &["-1", "app-misc/hybrid-live"], &[]).unwrap();
+        assert_eq!(m.distfiles.len(), 1);
+        assert_eq!(m.distfiles[0].filename, "hybrid-vendor-1.tar.gz");
+        assert_eq!(m.distfiles[0].size, Some(9000));
+        assert_eq!(
+            m.distfiles[0].uris,
+            ["https://h.example/hybrid-vendor-1.tar.gz"]
         );
     }
 
@@ -411,13 +427,31 @@ with open(os.path.join(root, "binhost/Packages"), "w") as f:
             .status()
             .unwrap();
         assert!(st.success());
+        // Build an alternate PORTAGE_CONFIGROOT with its own PKGDIR so forwarding
+        // `--config-root` from emerge args into `inject` is directly exercised.
+        let alt_cr = p.0.join("alt-cr");
+        let alt_pkgdir = p.0.join("alt-pkgdir");
+        copy_tree(&p.0.join("etc/portage"), &alt_cr.join("etc/portage"));
+        fs::write(
+            alt_cr.join("etc/portage/make.conf"),
+            format!(
+                "DISTDIR=\"{}/var/cache/distfiles\"\nPKGDIR=\"{}\"\n\
+                 FEATURES=\"-news -sandbox -usersandbox -userpriv -userfetch binpkg-multi-instance pkgdir-index-trusted\"\n",
+                p.0.display(),
+                alt_pkgdir.display()
+            ),
+        )
+        .unwrap();
+        let alt_cr_str = alt_cr.to_str().unwrap();
+
         let uri = format!("file://{}/binhost", p.0.display());
         let before = probe(
             &p,
-            &["-1", "-G", "dev-libs/delta"],
+            &["-1", "-G", "--config-root", alt_cr_str, "dev-libs/delta"],
             &[("PORTAGE_BINHOST", uri.clone())],
         )
         .unwrap();
+        assert_eq!(before.settings.pkgdir, alt_pkgdir);
         assert_eq!(before.binpkgs.len(), 1);
         let b = &before.binpkgs[0];
         let dest = before.settings.pkgdir.join(&b.path);
@@ -442,7 +476,7 @@ with open(os.path.join(root, "binhost/Packages"), "w") as f:
         // Under FEATURES=pkgdir-index-trusted, an unindexed file is still remote.
         let unindexed = probe(
             &p,
-            &["-1", "-G", "dev-libs/delta"],
+            &["-1", "-G", "--config-root", alt_cr_str, "dev-libs/delta"],
             &[("PORTAGE_BINHOST", uri.clone())],
         )
         .unwrap();
@@ -452,14 +486,21 @@ with open(os.path.join(root, "binhost/Packages"), "w") as f:
         env.extra
             .push(("PORTAGE_OVERRIDE_EPREFIX".into(), p.0.clone().into()));
         let entries = vec![(b.cpv.clone(), dest.clone())];
-        assert!(env.inject(&entries).unwrap().is_empty());
+        // Forward `--config-root` from emerge args (without setting env.config_root/pkgdir).
+        let emerge_args = vec![
+            OsString::from("--config-root"),
+            OsString::from(alt_cr_str),
+            OsString::from("-G"),
+            OsString::from("dev-libs/delta"),
+        ];
+        assert!(env.inject(&emerge_args, &entries).unwrap().is_empty());
         // Second call hits the already-indexed fast path.
-        assert!(env.inject(&entries).unwrap().is_empty());
+        assert!(env.inject(&emerge_args, &entries).unwrap().is_empty());
 
         // Portage now resolves the local PKGDIR instance; no remote download needed.
         let after = probe(
             &p,
-            &["-1", "-G", "dev-libs/delta"],
+            &["-1", "-G", "--config-root", alt_cr_str, "dev-libs/delta"],
             &[("PORTAGE_BINHOST", uri)],
         )
         .unwrap();
@@ -467,7 +508,8 @@ with open(os.path.join(root, "binhost/Packages"), "w") as f:
             after.binpkgs.is_empty(),
             "expected local reuse, got {after:?}"
         );
-        assert!(before.settings.pkgdir.join("Packages").is_file());
+        assert!(alt_pkgdir.join("Packages").is_file());
+        assert!(!p.0.join("var/cache/binpkgs/Packages").exists());
     }
 
     #[test]
