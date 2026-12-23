@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use mortis_plan::{FetchManifest, FetchReport, Outcome, ResolvePlan, ResolveStatus};
+use mortis_plan::{
+    ExecItemOutcome, ExecReport, FetchManifest, FetchReport, Outcome, ResolvePlan, ResolveStatus,
+};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
@@ -395,7 +397,7 @@ fn native_resolve_and_unsat_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&human.stdout);
     assert!(
-        stdout.contains("[ebuild N   ] app-misc/alpha-1.0"),
+        stdout.contains("[ebuild  N   ] app-misc/alpha-1.0"),
         "{stdout}"
     );
     assert!(stdout.contains("Total: 4 packages (4 new)"), "{stdout}");
@@ -583,5 +585,141 @@ fn native_fetch_emit_plan_restricted_and_real_download() {
             .items
             .iter()
             .any(|i| i.name == "beta-2.0.zip" && i.outcome == Outcome::Restricted)
+    );
+}
+
+#[test]
+fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
+    let tmp = setup_native_fixture("weave-dry", None);
+    let root = tmp.0.to_str().unwrap();
+    let repo_ov = format!("test={}/repo", tmp.0.display());
+
+    // 1. Human dry-run shows both resolve preview (stdout) and execution plan (stderr).
+    let human = run(
+        &[
+            "weave",
+            "--dry-run",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/alpha",
+        ],
+        None,
+    );
+    assert_eq!(
+        human.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stdout.contains("[ebuild  N   ] app-misc/alpha-1.0"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("Execution plan (dry-run: 4 actions"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("[merge-wait]"), "{stderr}");
+
+    // 2. JSON dry-run emits valid ExecReport with Planned items and barriers.
+    let json_out = run(
+        &[
+            "weave",
+            "-p",
+            "--json",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/alpha",
+        ],
+        None,
+    );
+    assert_eq!(json_out.status.code(), Some(0));
+    let report = ExecReport::from_json(std::str::from_utf8(&json_out.stdout).unwrap()).unwrap();
+    assert!(report.dry_run && report.is_success());
+    assert_eq!(report.summary.planned, 4);
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|i| i.outcome == ExecItemOutcome::Planned)
+    );
+    // Downstream dependencies of alpha (beta/gamma/live) require merge-wait barriers.
+    assert!(report.items.iter().any(|i| i.barrier));
+
+    // 3. NDJSON dry-run streams events ending with the final report event.
+    let ndjson_out = run(
+        &[
+            "weave",
+            "--dry-run",
+            "--ndjson",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/alpha",
+        ],
+        None,
+    );
+    assert_eq!(ndjson_out.status.code(), Some(0));
+    let lines: Vec<Value> = String::from_utf8(ndjson_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.last().unwrap()["event"], "report");
+    assert_eq!(lines.last().unwrap()["report"]["summary"]["planned"], 4);
+
+    // 4. UNSAT under weave exits 1 with structured JSON ResolvePlan.
+    let unsat = run(
+        &[
+            "weave",
+            "--dry-run",
+            "--json",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/nope",
+        ],
+        None,
+    );
+    assert_eq!(unsat.status.code(), Some(1));
+    let plan = ResolvePlan::from_json(std::str::from_utf8(&unsat.stdout).unwrap()).unwrap();
+    assert_eq!(plan.status, ResolveStatus::Unsat);
+
+    // 5. `--ask` refuses to proceed without an interactive TTY.
+    let non_tty = run(
+        &[
+            "weave",
+            "--ask",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/alpha",
+        ],
+        None,
+    );
+    assert_eq!(non_tty.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&non_tty.stderr).contains("interactive terminal"),
+        "stderr: {}",
+        String::from_utf8_lossy(&non_tty.stderr)
     );
 }

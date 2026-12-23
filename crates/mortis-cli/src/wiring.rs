@@ -6,15 +6,20 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use mortis_exec::{
+    BuildRunner, ExecEventSink, MergeProvider, PortageBuildRunner, PortageMergeConfig,
+    PortageMergeProvider, PortageRunnerConfig, WorldTargets,
+};
 use mortis_fetch::EventSink;
 use mortis_kernel::{CapId, Capabilities, Fiber, weave};
 use mortis_plan::{FetchManifest, Resolver, SignaturePolicy};
 use mortis_solver::{Engine as SolverEngine, SolverConfig};
+use mortis_store::config::PortageConfig;
 use mortis_store::keyring::load_keyblocks;
 use mortis_store::signature::{PgpVerifier, SignatureVerifier};
 
 use crate::args::Output;
-use crate::output;
+use crate::{output, weave_out};
 
 /// Fiber error type.
 pub(crate) type WireError = Box<dyn Error + Send + Sync>;
@@ -37,6 +42,154 @@ pub(crate) fn resolve_capabilities(config: SolverConfig) -> Result<Capabilities,
     caps.provide(config)?;
     weave::<WireError>(&mut caps, &[&NativeResolver])?;
     Ok(caps)
+}
+
+/// Builds the execution scheduler's capability context (`BuildRunner`,
+/// `MergeProvider`, `WorldTargets`, plus optional `ExecEventSink` and
+/// `SignatureVerifier`) via `mortis_kernel::weave`.
+pub(crate) fn weave_capabilities(
+    config: &PortageConfig,
+    output: Output,
+    total_actions: usize,
+    needs_verifier: bool,
+    world_targets: Vec<String>,
+) -> Result<Capabilities, WireError> {
+    let mut caps = Capabilities::default();
+    caps.provide(output)?;
+    caps.provide(PortageRunnerConfig::from_config(config))?;
+    caps.provide(PortageMergeConfig::from_config(config))?;
+    caps.provide(WorldTargets(world_targets))?;
+    caps.provide(WeaveSpec {
+        total_actions,
+        gpg_dir: config.gpg_dir.clone(),
+        needs_verifier,
+    })?;
+    weave::<WireError>(
+        &mut caps,
+        &[
+            &WeaveProgress,
+            &WeaveKeyring,
+            &WeaveBuildRunner,
+            &WeaveMergeProvider,
+        ],
+    )?;
+    Ok(caps)
+}
+
+/// `PortageRunnerConfig` → `Arc<dyn BuildRunner>` (Phase 3A `ebuild` runner).
+struct WeaveBuildRunner;
+
+impl Fiber for WeaveBuildRunner {
+    type Error = WireError;
+
+    fn name(&self) -> &str {
+        "weave-build-runner"
+    }
+
+    fn provides(&self) -> Vec<CapId> {
+        vec![CapId::of::<Arc<dyn BuildRunner>>()]
+    }
+
+    fn requires(&self) -> Vec<CapId> {
+        vec![CapId::of::<PortageRunnerConfig>()]
+    }
+
+    fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
+        let cfg = caps.inject::<PortageRunnerConfig>(self.name())?.clone();
+        let runner: Arc<dyn BuildRunner> = Arc::new(PortageBuildRunner::new(cfg));
+        caps.provide(runner)?;
+        Ok(())
+    }
+}
+
+/// `PortageMergeConfig` → `Arc<dyn MergeProvider>` (serialized Portage `dblink`).
+struct WeaveMergeProvider;
+
+impl Fiber for WeaveMergeProvider {
+    type Error = WireError;
+
+    fn name(&self) -> &str {
+        "weave-merge-provider"
+    }
+
+    fn provides(&self) -> Vec<CapId> {
+        vec![CapId::of::<Arc<dyn MergeProvider>>()]
+    }
+
+    fn requires(&self) -> Vec<CapId> {
+        vec![CapId::of::<PortageMergeConfig>()]
+    }
+
+    fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
+        let cfg = caps.inject::<PortageMergeConfig>(self.name())?.clone();
+        let merger: Arc<dyn MergeProvider> = Arc::new(PortageMergeProvider::new(cfg));
+        caps.provide(merger)?;
+        Ok(())
+    }
+}
+
+struct WeaveSpec {
+    total_actions: usize,
+    gpg_dir: Option<std::path::PathBuf>,
+    needs_verifier: bool,
+}
+
+/// `Output` + action count → `Arc<dyn ExecEventSink>` (none for `--json`).
+struct WeaveProgress;
+
+impl Fiber for WeaveProgress {
+    type Error = WireError;
+
+    fn name(&self) -> &str {
+        "weave-progress"
+    }
+
+    fn provides(&self) -> Vec<CapId> {
+        vec![CapId::of::<Arc<dyn ExecEventSink>>()]
+    }
+
+    fn requires(&self) -> Vec<CapId> {
+        vec![CapId::of::<Output>(), CapId::of::<WeaveSpec>()]
+    }
+
+    fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
+        let output = *caps.inject::<Output>(self.name())?;
+        let total = caps.inject::<WeaveSpec>(self.name())?.total_actions;
+        if let Some(sink) = weave_out::sink(output, total) {
+            caps.provide(sink)?;
+        }
+        Ok(())
+    }
+}
+
+/// Optional `gpg_dir` → `Arc<dyn SignatureVerifier>` for binpkg verification.
+struct WeaveKeyring;
+
+impl Fiber for WeaveKeyring {
+    type Error = WireError;
+
+    fn name(&self) -> &str {
+        "weave-keyring"
+    }
+
+    fn provides(&self) -> Vec<CapId> {
+        vec![CapId::of::<Arc<dyn SignatureVerifier>>()]
+    }
+
+    fn requires(&self) -> Vec<CapId> {
+        vec![CapId::of::<WeaveSpec>()]
+    }
+
+    fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
+        let spec = caps.inject::<WeaveSpec>(self.name())?;
+        if !spec.needs_verifier {
+            return Ok(());
+        }
+        if let Some(v) = load_verifier(spec.gpg_dir.as_deref()) {
+            caps.provide(v)?;
+        }
+        Ok(())
+    }
 }
 
 /// `SolverConfig` → `Arc<dyn Resolver>` (pure-Rust `mortis-solver` provider).
@@ -126,7 +279,11 @@ fn verifier(manifest: &FetchManifest) -> Option<Arc<dyn SignatureVerifier>> {
     {
         return None;
     }
-    let Some(home) = manifest.settings.gpg_dir.as_deref() else {
+    load_verifier(manifest.settings.gpg_dir.as_deref())
+}
+
+fn load_verifier(gpg_dir: Option<&std::path::Path>) -> Option<Arc<dyn SignatureVerifier>> {
+    let Some(home) = gpg_dir else {
         eprintln!("mortis: warning: no gpg_dir; signed binpkgs cannot be verified");
         return None;
     };
@@ -178,5 +335,29 @@ mod tests {
         let caps = resolve_capabilities(SolverConfig::default()).unwrap();
         assert!(caps.optional::<Arc<dyn Resolver>>().is_some());
         assert!(caps.optional::<SolverConfig>().is_some());
+    }
+
+    #[test]
+    fn weave_capabilities_wires_runner_merger_targets_and_sink() {
+        let cfg = PortageConfig::default();
+        let caps = weave_capabilities(
+            &cfg,
+            Output::Ndjson,
+            3,
+            false,
+            vec!["app-misc/hello".into()],
+        )
+        .unwrap();
+        assert!(caps.optional::<Arc<dyn BuildRunner>>().is_some());
+        assert!(caps.optional::<Arc<dyn MergeProvider>>().is_some());
+        assert!(caps.optional::<Arc<dyn ExecEventSink>>().is_some());
+        assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
+        assert_eq!(
+            caps.optional::<WorldTargets>().unwrap().0,
+            ["app-misc/hello"]
+        );
+
+        let silent = weave_capabilities(&cfg, Output::Json, 1, false, Vec::new()).unwrap();
+        assert!(silent.optional::<Arc<dyn ExecEventSink>>().is_none());
     }
 }

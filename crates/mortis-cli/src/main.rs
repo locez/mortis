@@ -9,20 +9,26 @@ mod output;
 mod plan_file;
 mod probe;
 mod resolve_out;
+mod weave_out;
 mod wiring;
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use mortis_exec::Scheduler;
 use mortis_fetch::http::HttpTransport;
 use mortis_fetch::{Engine, EngineOptions};
-use mortis_plan::{FetchManifest, FetchReport, Outcome, PlanSource, Resolver};
-use mortis_solver::{NativePlanSource, SolverConfig};
+use mortis_plan::{
+    ActionKind, ExecReport, ExecSummary, FetchManifest, FetchReport, Outcome, PlanSource, Resolver,
+    SCHEMA_VERSION,
+};
+use mortis_solver::{Engine as SolverEngine, NativePlanSource, SolverConfig};
 
-use crate::args::{Command, FetchArgs, NativePaths, Output, PlanInput, ResolveArgs};
+use crate::args::{Command, FetchArgs, NativePaths, Output, PlanInput, ResolveArgs, WeaveArgs};
 use crate::output::Rejected;
 use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
@@ -41,6 +47,10 @@ fn main() -> ExitCode {
         Ok(Command::Resolve(args)) => {
             let json_err = args.json;
             resolve(args).unwrap_or_else(|err| report_error(&err, json_err))
+        }
+        Ok(Command::Weave(args)) => {
+            let json_err = args.output != Output::Human;
+            weave_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
         }
         Err(err) => {
             eprintln!("mortis: {err}\n(try `mortis --help`)");
@@ -93,6 +103,126 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
     let plan = resolver.resolve(&args.request).map_err(|e| e.to_string())?;
     resolve_out::render(&plan, args.json)?;
     Ok(if plan.is_resolved() { 0 } else { 1 })
+}
+
+/// Runs `mortis weave`: native resolve, optional `--ask` confirmation, then
+/// pipelined fetch + parallel build + serialized merge via `mortis-exec`.
+fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
+    let config = solver_config(&args.paths);
+    let solver = SolverEngine::new(config);
+    let (data, load_ms) = solver.load_data().map_err(|e| e.to_string())?;
+    let mut plan = SolverEngine::resolve_loaded(&data, &args.request);
+    plan.stats.load_ms = load_ms;
+    if !plan.is_resolved() {
+        resolve_out::render(&plan, args.output != Output::Human)?;
+        return Ok(1);
+    }
+    if args.output == Output::Human && (args.ask || args.exec.dry_run) {
+        resolve_out::render(&plan, false)?;
+    }
+    if plan.actions.is_empty() {
+        if args.output != Output::Human {
+            let report = ExecReport {
+                schema_version: SCHEMA_VERSION,
+                dry_run: args.exec.dry_run,
+                items: Vec::new(),
+                summary: ExecSummary::default(),
+                aborted: false,
+            };
+            weave_out::finish(args.output, &report)?;
+        } else if !args.ask && !args.exec.dry_run {
+            resolve_out::render(&plan, false)?;
+        }
+        return Ok(0);
+    }
+    if args.ask && !confirm_merge()? {
+        eprintln!("Quitting.");
+        return Ok(0);
+    }
+
+    args.exec.run_tests |= data.config.features.contains("test");
+    let needs_verifier = plan.actions.iter().any(|a| a.kind == ActionKind::Binpkg);
+    let world_targets = explicit_world_targets(&args.request.targets);
+    let caps = wiring::weave_capabilities(
+        &data.config,
+        args.output,
+        plan.actions.len(),
+        needs_verifier,
+        world_targets,
+    )
+    .map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let scheduler = Scheduler::new(args.exec, Arc::clone(&cancel));
+    let report = runtime
+        .block_on(async {
+            let sig_tasks = spawn_signal_handlers(Arc::clone(&cancel));
+            let res = scheduler.run(&data, &plan, &caps).await;
+            for task in sig_tasks {
+                task.abort();
+            }
+            res
+        })
+        .map_err(|e| e.to_string())?;
+    weave_out::finish(args.output, &report)?;
+    Ok(if report.is_success() { 0 } else { 1 })
+}
+
+fn explicit_world_targets(targets: &[String]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|t| !t.starts_with('@') && !matches!(t.as_str(), "world" | "system"))
+        .cloned()
+        .collect()
+}
+
+fn confirm_merge() -> Result<bool, String> {
+    if !io::stdin().is_terminal() {
+        return Err("--ask requires an interactive terminal".into());
+    }
+    let mut err = io::stderr().lock();
+    let _ = write!(err, "\nWould you like to merge these packages? [Yes/No] ");
+    let _ = err.flush();
+    drop(err);
+    let mut line = String::new();
+    if io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?
+        == 0
+    {
+        return Ok(false);
+    }
+    Ok(parse_confirm(&line))
+}
+
+fn parse_confirm(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+fn spawn_signal_handlers(cancel: Arc<AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::with_capacity(2);
+    let c1 = Arc::clone(&cancel);
+    handles.push(tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() && !c1.swap(true, Ordering::SeqCst) {
+            eprintln!("\nmortis weave: SIGINT received; finishing active merge and stopping...");
+        }
+    }));
+    if let Ok(mut sigterm) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        let c2 = cancel;
+        handles.push(tokio::spawn(async move {
+            if sigterm.recv().await.is_some() && !c2.swap(true, Ordering::SeqCst) {
+                eprintln!(
+                    "\nmortis weave: SIGTERM received; finishing active merge and stopping..."
+                );
+            }
+        }));
+    }
+    handles
 }
 
 /// Runs `mortis fetch`; returns the exit status.
@@ -289,5 +419,15 @@ mod tests {
         assert_eq!(merged.config_root, PathBuf::from("/cli-cr"));
         assert_eq!(merged.root, PathBuf::from("/env-root"));
         assert_eq!(merged.repo_overrides.len(), 1);
+    }
+
+    #[test]
+    fn confirm_prompt_matches_emerge_yes_no_defaults() {
+        for yes in ["", "\n", "y\n", "Y", "yes\n", "YES"] {
+            assert!(parse_confirm(yes), "{yes:?}");
+        }
+        for no in ["n", "no\n", "NO", "maybe"] {
+            assert!(!parse_confirm(no), "{no:?}");
+        }
     }
 }
