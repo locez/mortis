@@ -221,7 +221,6 @@ fn resolve_internal(
     }
 
     let provider = provider::PortageProvider::new(data, request);
-    let t_solve = Instant::now();
     let result = provider.solve_and_order();
     match result {
         Ok((ordered, solve_ms, order_ms)) => {
@@ -243,7 +242,6 @@ fn resolve_internal(
         Err((conflict, solve_ms, order_ms)) => {
             stats.solve_ms = solve_ms;
             stats.order_ms = order_ms;
-            let _ = t_solve;
             (
                 ResolvePlan {
                     schema_version: SCHEMA_VERSION,

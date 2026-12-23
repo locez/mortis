@@ -12,11 +12,14 @@ use mortis_solver::Engine;
 #[test]
 fn subslot_rebuild_cascade_and_orphaned_vdb_holdback() {
     let mut eco = EcoBuilder::new();
+    eco.repo("dev-build/uninstalled-tool-1.0");
     eco.vdb("dev-libs/icu-75.1").slot("0/75");
     eco.repo("dev-libs/icu-75.1").slot("0/75");
     eco.repo("dev-libs/icu-76.1").slot("0/76");
     eco.vdb("app-misc/app-1.0").rdepend("dev-libs/icu:0/75=");
-    eco.repo("app-misc/app-1.0").rdepend("dev-libs/icu:=");
+    eco.repo("app-misc/app-1.0")
+        .bdepend("dev-build/uninstalled-tool")
+        .rdepend("dev-libs/icu:=");
     eco.world(&["app-misc/app"]);
     let data = eco.build();
 
@@ -25,25 +28,47 @@ fn subslot_rebuild_cascade_and_orphaned_vdb_holdback() {
     r.deep = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
-    assert_eq!(cpvs(&plan), ["dev-libs/icu-76.1", "app-misc/app-1.0"]);
-    assert_eq!(plan.actions[0].change, ChangeKind::Upgrade);
-    assert_eq!(plan.actions[1].change, ChangeKind::SlotRebuild);
+    let names = cpvs(&plan);
+    assert_eq!(names.len(), 3, "{names:?}");
+    let pos = |c: &str| names.iter().position(|&x| x == c).unwrap();
+    assert!(pos("dev-libs/icu-76.1") < pos("app-misc/app-1.0"));
+    assert!(pos("dev-build/uninstalled-tool-1.0") < pos("app-misc/app-1.0"));
+    assert_eq!(
+        plan.actions[pos("dev-libs/icu-76.1")].change,
+        ChangeKind::Upgrade
+    );
+    assert_eq!(
+        plan.actions[pos("app-misc/app-1.0")].change,
+        ChangeKind::SlotRebuild
+    );
 
     // Single-target upgrade of icu also pulls installed reverse sub-slot dep `app-1.0`.
     let mut r2 = req(&["dev-libs/icu"]);
     r2.update = true;
     let plan2 = Engine::resolve_loaded(&data, &r2);
     assert!(plan2.is_resolved(), "{:?}", plan2.conflict);
-    assert_eq!(cpvs(&plan2), ["dev-libs/icu-76.1", "app-misc/app-1.0"]);
-    assert_eq!(plan2.actions[1].change, ChangeKind::SlotRebuild);
+    assert!(cpvs(&plan2).contains(&"app-misc/app-1.0"));
+    assert_eq!(
+        plan2
+            .actions
+            .iter()
+            .find(|a| a.cpv == "app-misc/app-1.0")
+            .unwrap()
+            .change,
+        ChangeKind::SlotRebuild
+    );
 
     // Orphaned VDB holdback: orphan has NO repo ebuild and pins icu:0/75=.
+    // Neither `app-1.0` NOR its uninstalled `BDEPEND` (`uninstalled-tool`) may leak!
     let mut eco2 = EcoBuilder::new();
+    eco2.repo("dev-build/uninstalled-tool-1.0");
     eco2.vdb("dev-libs/icu-75.1").slot("0/75");
     eco2.repo("dev-libs/icu-75.1").slot("0/75");
     eco2.repo("dev-libs/icu-76.1").slot("0/76");
     eco2.vdb("app-misc/app-1.0").rdepend("dev-libs/icu:0/75=");
-    eco2.repo("app-misc/app-1.0").rdepend("dev-libs/icu:=");
+    eco2.repo("app-misc/app-1.0")
+        .bdepend("dev-build/uninstalled-tool")
+        .rdepend("dev-libs/icu:=");
     eco2.vdb("app-misc/orphan-1.0")
         .rdepend("dev-libs/icu:0/75=");
     eco2.world(&["app-misc/app", "app-misc/orphan"]);
@@ -53,7 +78,7 @@ fn subslot_rebuild_cascade_and_orphaned_vdb_holdback() {
     assert!(plan_hold.is_resolved(), "{:?}", plan_hold.conflict);
     assert!(
         plan_hold.actions.is_empty(),
-        "expected icu held back at 0/75 with zero rebuilds, got {:?}",
+        "expected icu held back at 0/75 with zero rebuilds or leaked BDEPENDs, got {:?}",
         plan_hold.actions
     );
 
@@ -431,6 +456,39 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
     let ok = Engine::resolve_loaded(&data2, &rg);
     assert!(ok.is_resolved(), "{:?}", ok.conflict);
     assert_eq!(ok.actions[0].kind, ActionKind::Binpkg);
+
+    // Remote binhost priority takes precedence over newer build_time/build_id (bintree.py:1391).
+    let mut eco3 = EcoBuilder::new();
+    eco3.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "low".into(),
+            sync_uri: "https://low.example".into(),
+            location: None,
+            priority: 5,
+            verify_signature: None,
+            frozen: false,
+        });
+    eco3.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "high".into(),
+            sync_uri: "https://high.example".into(),
+            location: None,
+            priority: 20,
+            verify_signature: None,
+            frozen: false,
+        });
+    eco3.binpkg("app-misc/prio-1.0", 9)
+        .remote("low", "https://low.example", None);
+    eco3.binpkg("app-misc/prio-1.0", 1)
+        .remote("high", "https://high.example", None);
+    let mut r_prio = req(&["app-misc/prio"]);
+    r_prio.getbinpkg = true;
+    let p_prio = Engine::resolve_loaded(&eco3.build(), &r_prio);
+    assert!(p_prio.is_resolved(), "{:?}", p_prio.conflict);
+    assert_eq!(p_prio.actions[0].kind, ActionKind::Binpkg);
+    assert_eq!(p_prio.actions[0].build_id, Some(1));
 }
 
 #[test]
@@ -542,4 +600,77 @@ fn sets_preserved_rebuild_package_provided_and_changed_slot() {
         cpvs(&Engine::resolve_loaded(&data, &ri)),
         ["sys-apps/base-2.0"]
     );
+}
+
+#[test]
+fn stage_b_ignores_unselected_any_of_branches() {
+    // (a) Unselected `||` branch blocker `!app-misc/bar` must NOT uninstall `bar`.
+    let mut eco = EcoBuilder::new();
+    eco.vdb("app-misc/bar-1.0");
+    eco.vdb("app-misc/b-1.0");
+    eco.repo("app-misc/a-1.0");
+    eco.repo("app-misc/b-1.0");
+    eco.repo("app-misc/top-1.0")
+        .rdepend("|| ( ( !app-misc/bar app-misc/a ) app-misc/b )");
+    let plan = Engine::resolve_loaded(&eco.build(), &req(&["app-misc/top"]));
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    assert_eq!(cpvs(&plan), ["app-misc/top-1.0"]);
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+
+    // (b) Unselected `||` branch `BDEPEND="|| ( y z )"` satisfied by installed `z`
+    //     must NOT emit a false strict BDEPEND cycle against `y` (`DEPEND="x"`).
+    let mut eco2 = EcoBuilder::new();
+    eco2.vdb("app-misc/z-1.0");
+    eco2.repo("app-misc/z-1.0");
+    eco2.repo("app-misc/x-1.0")
+        .bdepend("|| ( app-misc/y app-misc/z )");
+    eco2.repo("app-misc/y-1.0").depend("app-misc/x");
+    let plan2 = Engine::resolve_loaded(&eco2.build(), &req(&["app-misc/x", "app-misc/y"]));
+    assert!(plan2.is_resolved(), "{:?}", plan2.conflict);
+    assert_eq!(cpvs(&plan2), ["app-misc/x-1.0", "app-misc/y-1.0"]);
+}
+
+#[test]
+fn reverse_vdb_blockers_ordering_and_uninstall() {
+    // (a) Installed `old-1.0` (`!!>=dev-libs/new-2.0`) upgrades to `old-2.0` alongside
+    //     `new-1.0 -> new-2.0`: `old-2.0` MUST merge BEFORE `new-2.0`!
+    let mut eco = EcoBuilder::new();
+    eco.vdb("app-misc/old-1.0").rdepend("!!>=dev-libs/new-2.0");
+    eco.repo("app-misc/old-2.0");
+    eco.vdb("dev-libs/new-1.0");
+    eco.repo("dev-libs/new-2.0");
+    eco.world(&["app-misc/old", "dev-libs/new"]);
+    let mut r = req(&["@world"]);
+    r.update = true;
+    let plan = Engine::resolve_loaded(&eco.build(), &r);
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    assert_eq!(cpvs(&plan), ["app-misc/old-2.0", "dev-libs/new-2.0"]);
+    assert_eq!(plan.blockers.len(), 1);
+    assert_eq!(plan.blockers[0].kind, BlockerKind::Hard);
+    assert!(plan.blockers[0].resolved);
+
+    // (b) Non-world installed `old-1.0` (`!!dev-libs/new`) absent from solved set:
+    //     merging `dev-libs/new` MUST emit Uninstall(old-1.0) BEFORE Merge(new-1.0)!
+    let mut eco2 = EcoBuilder::new();
+    eco2.vdb("app-misc/old-1.0").rdepend("!!dev-libs/new");
+    eco2.repo("dev-libs/new-1.0");
+    let plan2 = Engine::resolve_loaded(&eco2.build(), &req(&["dev-libs/new"]));
+    assert!(plan2.is_resolved(), "{:?}", plan2.conflict);
+    assert_eq!(cpvs(&plan2), ["app-misc/old-1.0", "dev-libs/new-1.0"]);
+    assert_eq!(plan2.actions[0].kind, ActionKind::Uninstall);
+    assert_eq!(plan2.blockers[0].kind, BlockerKind::Hard);
+}
+
+#[test]
+fn versioned_unslotted_target_does_not_force_rebuild_other_slots() {
+    let mut eco = EcoBuilder::new();
+    eco.vdb("sys-devel/gcc-13.3").slot("13");
+    eco.vdb("sys-devel/gcc-14.1").slot("14");
+    eco.repo("sys-devel/gcc-13.3").slot("13");
+    eco.repo("sys-devel/gcc-14.1").slot("14");
+    eco.repo("sys-devel/gcc-14.2").slot("14");
+    eco.repo("app-misc/foo-1.0").rdepend("sys-devel/gcc:13");
+    let plan = Engine::resolve_loaded(&eco.build(), &req(&["=sys-devel/gcc-14.2", "app-misc/foo"]));
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    assert_eq!(cpvs(&plan), ["app-misc/foo-1.0", "sys-devel/gcc-14.2"]);
 }

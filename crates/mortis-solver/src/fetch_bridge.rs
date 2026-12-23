@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use mortis_kernel::{Effect, EffectKey, EffectPlan};
@@ -357,8 +358,8 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
         // binrepos.conf `location`: absolute cache path `<location>/<PATH>`.
         loc.join(&pkg.path)
     } else {
-        // PORTAGE_BINHOST: relative to PKGDIR (caller registers via `inject`).
-        PathBuf::from(&pkg.path)
+        // PORTAGE_BINHOST: relative to PKGDIR (Portage `bintree._allocate_filename{,_multi}`).
+        allocate_pkgdir_path(config, pkg, &rel_str)
     };
 
     let signature = resolve_signature_policy(&config.features, pkg.verify_signature);
@@ -374,6 +375,64 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
         signature,
         mtime: pkg.mtime,
     })
+}
+
+/// Allocates a PKGDIR-relative destination path mirroring Portage's
+/// `bintree._allocate_filename{,_multi}` (`probe.py:_pkgdir_path`):
+/// - Without `FEATURES=binpkg-multi-instance`: `<cpv>.<tbz2|gpkg.tar>`.
+/// - With `FEATURES=binpkg-multi-instance`: `<cat>/<pkg>/<pf>-<build_id>.<xpak|gpkg.tar>`,
+///   idempotently reusing an existing file with matching `(SIZE, MTIME)` and
+///   bumping `build_id` past collisions.
+fn allocate_pkgdir_path(config: &PortageConfig, pkg: &BinpkgEntry, remote_rel: &str) -> PathBuf {
+    let is_xpak = remote_rel.ends_with(".tbz2") || remote_rel.ends_with(".xpak");
+    if !config.features.contains("binpkg-multi-instance") {
+        let ext = if is_xpak { ".tbz2" } else { ".gpkg.tar" };
+        return PathBuf::from(format!("{}{ext}", pkg.cpv));
+    }
+
+    let suffix = if is_xpak { "xpak" } else { "gpkg.tar" };
+    let is_free = |abs: &Path| -> bool {
+        match fs::metadata(abs) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+            Ok(meta) => pkg.size == Some(meta.len()) && pkg.mtime == Some(meta.mtime()),
+        }
+    };
+
+    let cp_dir = pkg.cpv.cp();
+    let pf = pkg.cpv.pf();
+    if let Some(bid) = pkg.build_id.filter(|&b| b > 0) {
+        let candidate = PathBuf::from(format!("{cp_dir}/{pf}-{bid}.{suffix}"));
+        if is_free(&config.pkgdir.join(&candidate)) {
+            return candidate;
+        }
+    }
+
+    let mut max_bid = pkg.build_id.unwrap_or(0);
+    let prefix = format!("{pf}-");
+    let dot_suffix = format!(".{suffix}");
+    if let Ok(rd) = fs::read_dir(config.pkgdir.join(&cp_dir)) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if let Some(mid) = s
+                .strip_prefix(&prefix)
+                .and_then(|r| r.strip_suffix(&dot_suffix))
+                && let Ok(n) = mid.parse::<u64>()
+            {
+                max_bid = max_bid.max(n);
+            }
+        }
+    }
+
+    let mut bid = max_bid + 1;
+    loop {
+        let candidate = PathBuf::from(format!("{cp_dir}/{pf}-{bid}.{suffix}"));
+        if is_free(&config.pkgdir.join(&candidate)) {
+            return candidate;
+        }
+        bid += 1;
+    }
 }
 
 /// Precedence matches Portage `gpkg.__init__` / `probe.py:_signature_policy`:

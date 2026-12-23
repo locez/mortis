@@ -23,8 +23,8 @@ use resolvo::{
 
 use mortis_plan::ResolveRequest;
 
-use crate::intern::{InternArena, SolvableEntry, VersionSetKey};
-use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
+use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
 
 /// Loaded Portage store snapshot passed into Stage A / Stage B / `NativePlanSource`.
 #[derive(Debug)]
@@ -81,6 +81,9 @@ pub(crate) struct SolveOutput {
     pub(crate) selected: Vec<SolvableId>,
     /// Effective USE & metadata per selected solvable.
     pub(crate) metas: HashMap<SolvableId, Rc<CandidateMeta>>,
+    /// Exact Stage-A-resolved dependencies (following ONLY chosen `AnyOf` branches)
+    /// for each selected merge solvable (`Ebuild`/`Binpkg`).
+    pub(crate) resolved_deps: HashMap<SolvableId, Vec<(DepClass, GroundedAtom)>>,
     /// `(Cpn, Slot)` pairs rebuilt due to a broken bound `:=` sub-slot dep.
     pub(crate) subslot_rebuilds: HashSet<(Cpn, String)>,
     /// Warnings collected during Stage A.
@@ -117,6 +120,9 @@ pub(super) struct ProviderState {
     pub(super) ranked_slots_cache: HashMap<Cpn, Vec<String>>,
     /// Best visible candidate's effective subslot per `(Cpn, Slot)` when upgrading.
     pub(super) preferred_subslot_cache: HashMap<(Cpn, String), Option<String>>,
+    /// Typed dependencies (`DepClass`, `BranchItem`) recorded during `get_dependencies`
+    /// for `Ebuild` and `Binpkg` solvables so Stage B follows ONLY chosen `AnyOf` branches.
+    pub(super) solvable_typed_deps: HashMap<SolvableId, Vec<(DepClass, BranchItem)>>,
     /// Non-fatal warnings collected while parsing/solving.
     pub(super) warnings: Vec<String>,
 }
@@ -215,6 +221,7 @@ impl<'a> PortageProvider<'a> {
                 known_slots,
                 ranked_slots_cache: HashMap::new(),
                 preferred_subslot_cache: HashMap::new(),
+                solvable_typed_deps: HashMap::new(),
                 warnings: Vec::new(),
             }),
         }
@@ -245,7 +252,7 @@ impl<'a> PortageProvider<'a> {
             if atom.blocker.is_blocker() || self.is_provided(atom) {
                 continue;
             }
-            let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+            let slots = self.matching_slots_for_atom(atom);
             for s in slots {
                 self.root_target_slots.insert((atom.cpn.clone(), s.clone()));
                 if *is_explicit {
@@ -361,6 +368,30 @@ impl<'a> PortageProvider<'a> {
             ) {
                 pinned_constraints = trial;
                 solution = better;
+            }
+        }
+
+        // Re-solve with unnecessary speculative sub-slot rebuilds pinned back to VDB
+        // so transitive BDEPEND/DEPEND pulled solely by the reverted Ebuild are pruned!
+        const MAX_SPECULATIVE_REVERT_PASSES: usize = 4;
+        for _ in 0..MAX_SPECULATIVE_REVERT_PASSES {
+            let revert_pins = solver
+                .provider()
+                .find_unneeded_speculative_rebuild_pins(&solution);
+            if revert_pins.is_empty() {
+                break;
+            }
+            let mut trial = pinned_constraints.clone();
+            trial.extend(revert_pins);
+            if let Ok(pruned) = solver.solve(
+                Problem::new()
+                    .requirements(reqs.clone())
+                    .constraints(trial.clone()),
+            ) {
+                pinned_constraints = trial;
+                solution = pruned;
+            } else {
+                break;
             }
         }
 
@@ -484,17 +515,89 @@ impl<'a> PortageProvider<'a> {
         None
     }
 
+    /// Finds any speculative sub-slot rebuilds whose bound `:=` deps turned out
+    /// satisfied in `solution` (e.g. dep held back by an orphan) and returns
+    /// constraints pinning those slots back to their installed `Vdb` solvable.
+    fn find_unneeded_speculative_rebuild_pins(&self, solution: &[SolvableId]) -> Vec<VersionSetId> {
+        let mut st = self.state.borrow_mut();
+        let mut solved_subslots: HashMap<(Cpn, String), String> = HashMap::new();
+        for &sid in solution {
+            if let Some(m) = st.meta.get(&sid) {
+                solved_subslots.insert(
+                    (m.cpv.cpn(), m.slot.slot.clone()),
+                    m.slot.effective_subslot().to_owned(),
+                );
+            }
+        }
+
+        let mut to_pin: Vec<(NameId, SolvableId)> = Vec::new();
+        for &sid in solution {
+            let Some(cur_meta) = st.meta.get(&sid) else {
+                continue;
+            };
+            if cur_meta.is_vdb {
+                continue;
+            }
+            let name_id = st.arena.solvables[sid.to_index()].name();
+            let vdb_sid_opt = st.slot_candidates.get(&name_id).and_then(|c| {
+                c.candidates
+                    .iter()
+                    .copied()
+                    .find(|s| matches!(st.arena.solvables[s.to_index()], SolvableEntry::Vdb { .. }))
+            });
+            let Some(vdb_sid) = vdb_sid_opt else {
+                continue;
+            };
+            let Some(vdb_meta) = st.meta.get(&vdb_sid) else {
+                continue;
+            };
+            let SolvableEntry::Vdb { vdb_idx, .. } = st.arena.solvables[vdb_sid.to_index()] else {
+                continue;
+            };
+            if !vdb_meta.speculative_subslot_rebuild
+                || vdb_meta.excluded.is_some()
+                || vdb_meta.same_ver_rebuild_preferred
+                || cur_meta.cpv != vdb_meta.cpv
+                || cur_meta.slot != vdb_meta.slot
+            {
+                continue;
+            }
+            let any_bound_broken = self.vdb_bindings_by_idx.get(&vdb_idx).is_some_and(|idxs| {
+                idxs.iter().any(|&bi| {
+                    let b = &self.subslot_bindings[bi];
+                    solved_subslots
+                        .get(&(b.dep_cpn.clone(), b.dep_slot.clone()))
+                        .is_some_and(|ss| ss != &b.bound_subslot)
+                })
+            });
+            if !any_bound_broken {
+                to_pin.push((name_id, vdb_sid));
+            }
+        }
+
+        to_pin
+            .into_iter()
+            .map(|(name, vdb_sid)| {
+                st.arena.intern_vs(VersionSetKey::PinBranches {
+                    name,
+                    allowed: vec![vdb_sid],
+                })
+            })
+            .collect()
+    }
+
     fn finalize_solution(&self, raw: Vec<SolvableId>) -> SolveOutput {
         let st = self.state.borrow();
-        let mut selected: Vec<SolvableId> = raw
-            .into_iter()
-            .filter(|sid| {
-                !matches!(
-                    st.arena.solvables[sid.to_index()],
-                    SolvableEntry::AnyOfBranch { .. }
-                )
-            })
-            .collect();
+        let mut chosen_branch: HashMap<u32, SolvableId> = HashMap::new();
+        let mut selected: Vec<SolvableId> = Vec::new();
+        for sid in raw {
+            match st.arena.solvables[sid.to_index()] {
+                SolvableEntry::AnyOfBranch { group_id, .. } => {
+                    chosen_branch.insert(group_id, sid);
+                }
+                _ => selected.push(sid),
+            }
+        }
 
         let mut solved_subslots: HashMap<(Cpn, String), String> = HashMap::new();
         for &sid in &selected {
@@ -507,8 +610,8 @@ impl<'a> PortageProvider<'a> {
         }
 
         let mut subslot_rebuilds: HashSet<(Cpn, String)> = HashSet::new();
-        for sid in &mut selected {
-            let Some(cur_meta) = st.meta.get(sid) else {
+        for &sid in &selected {
+            let Some(cur_meta) = st.meta.get(&sid) else {
                 continue;
             };
             if cur_meta.is_vdb {
@@ -544,27 +647,28 @@ impl<'a> PortageProvider<'a> {
 
             if any_bound_broken && cur_meta.cpv == vdb_meta.cpv {
                 subslot_rebuilds.insert((cpn, slot_name));
-            } else if vdb_meta.speculative_subslot_rebuild
-                && vdb_meta.excluded.is_none()
-                && !vdb_meta.same_ver_rebuild_preferred
-                && !any_bound_broken
-                && cur_meta.cpv == vdb_meta.cpv
-                && cur_meta.slot == vdb_meta.slot
-            {
-                *sid = vdb_sid;
             }
         }
 
         let mut metas = HashMap::with_capacity(selected.len());
+        let mut resolved_deps: HashMap<SolvableId, Vec<(DepClass, GroundedAtom)>> = HashMap::new();
         for &sid in &selected {
             if let Some(m) = st.meta.get(&sid) {
                 metas.insert(sid, Rc::clone(m));
+            }
+            if let Some(typed) = st.solvable_typed_deps.get(&sid) {
+                let mut flat = Vec::new();
+                for (class, item) in typed {
+                    expand_chosen_branch_item(&st.arena, &chosen_branch, *class, item, &mut flat);
+                }
+                resolved_deps.insert(sid, flat);
             }
         }
 
         SolveOutput {
             selected,
             metas,
+            resolved_deps,
             subslot_rebuilds,
             warnings: st.warnings.clone(),
         }
@@ -638,6 +742,28 @@ fn collect_subslot_bindings(
     }
 
     (bindings, by_idx)
+}
+
+fn expand_chosen_branch_item(
+    arena: &InternArena,
+    chosen: &HashMap<u32, SolvableId>,
+    class: DepClass,
+    item: &BranchItem,
+    out: &mut Vec<(DepClass, GroundedAtom)>,
+) {
+    match item {
+        BranchItem::Atom(a) => out.push((class, (**a).clone())),
+        BranchItem::AnyOf(gid) => {
+            if let Some(&branch_sid) = chosen.get(gid)
+                && let SolvableEntry::AnyOfBranch { items, .. } =
+                    &arena.solvables[branch_sid.to_index()]
+            {
+                for sub in items {
+                    expand_chosen_branch_item(arena, chosen, class, sub, out);
+                }
+            }
+        }
+    }
 }
 
 fn collect_bound_atoms_in_exprs(exprs: &[GroundedExpr], f: &mut impl FnMut(&GroundedAtom)) {

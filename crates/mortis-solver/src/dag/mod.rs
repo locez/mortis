@@ -131,7 +131,7 @@ pub(crate) fn order_plan(
     sorted_slots.sort();
 
     for key in &sorted_slots {
-        let (_, entry, meta) = &solved_by_slot[key];
+        let (sid, entry, meta) = &solved_by_slot[key];
         if meta.is_vdb {
             continue;
         }
@@ -164,7 +164,7 @@ pub(crate) fn order_plan(
         };
 
         let use_flags = compute_use_flag_states(meta, old_vdb);
-        let deps = extract_node_deps(provider, entry, &meta.eff_use.enabled);
+        let deps = solved.resolved_deps.get(sid).cloned().unwrap_or_default();
         let repo_opt = (!meta.repo.is_empty()).then(|| meta.repo.clone());
         let download_size =
             estimate_download_size(provider, entry, &meta.eff_use.enabled, &mut manifest_sizes);
@@ -249,35 +249,15 @@ pub(crate) fn order_plan(
                     };
                     blocker_edges.push((owner_idx, repl_node, edge_kind));
                 } else if !solved_by_slot.contains_key(&vdb_slot_key) {
-                    let uninst_idx = *uninstall_by_vdb.entry(vdb_idx).or_insert_with(|| {
-                        let uidx = nodes.len();
-                        nodes.push(ActionNode {
-                            action: PlannedAction {
-                                kind: ActionKind::Uninstall,
-                                change: ChangeKind::Uninstall,
-                                cpv: vdb.cpv.to_string(),
-                                old_cpv: Some(vdb.cpv.to_string()),
-                                slot: vdb.slot.slot.clone(),
-                                subslot: vdb.slot.subslot.clone(),
-                                repo: (!vdb.repo.is_empty()).then(|| vdb.repo.clone()),
-                                build_id: vdb.build_id,
-                                use_flags: Vec::new(),
-                                download_size: 0,
-                            },
-                            source: None,
-                            cpv: vdb.cpv.clone(),
-                            cpn: vdb.cpn.clone(),
-                            slot: vdb.slot.clone(),
-                            repo: vdb.repo.clone(),
-                            eff_use: vdb.use_enabled.clone(),
-                            iuse_effective: vdb_eff_iuse.clone(),
-                            deps: Vec::new(),
-                            hard_uninstall: bkind == BlockerKind::Hard,
-                        });
-                        uidx
-                    });
+                    let uninst_idx = ensure_uninstall_node(
+                        vdb_idx,
+                        vdb,
+                        &vdb_eff_iuse,
+                        bkind,
+                        &mut uninstall_by_vdb,
+                        &mut nodes,
+                    );
                     if bkind == BlockerKind::Hard {
-                        nodes[uninst_idx].hard_uninstall = true;
                         blocker_edges.push((owner_idx, uninst_idx, EdgeKind::HardBlocker));
                     } else {
                         blocker_edges.push((uninst_idx, owner_idx, EdgeKind::SoftBlocker));
@@ -290,6 +270,88 @@ pub(crate) fn order_plan(
                     kind: bkind,
                     atom: atom.to_string(),
                     owner: owner_cpv.clone(),
+                    blocked: blocked_cpvs,
+                    resolved: true,
+                });
+            }
+        }
+    }
+
+    // Reverse-blocker scan: installed VDB packages declaring runtime blockers
+    // (`RDEPEND`/`IDEPEND`/`PDEPEND`) against newly merged nodes (Portage bug #128809).
+    for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
+        if !vdb.rdepend.contains('!') && !vdb.idepend.contains('!') && !vdb.pdepend.contains('!') {
+            continue;
+        }
+        let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
+        let vdb_enabled: BTreeSet<String> = vdb
+            .use_enabled
+            .iter()
+            .filter(|f| vdb_eff_iuse.contains(*f))
+            .cloned()
+            .collect();
+        let vdb_slot_key = (vdb.cpn.clone(), vdb.slot.slot.clone());
+        let mut vdb_blockers = Vec::new();
+        for raw in [&vdb.rdepend, &vdb.idepend, &vdb.pdepend] {
+            if !raw.contains('!') {
+                continue;
+            }
+            if let Ok(expr) = parse_dep_expr(raw) {
+                let grounded = ground_dep_expr(&expr, &vdb_enabled);
+                collect_vdb_blocker_atoms(&grounded, &mut vdb_blockers);
+            }
+        }
+        for atom in vdb_blockers {
+            let bkind = match atom.blocker {
+                Blocker::Hard => BlockerKind::Hard,
+                Blocker::Soft => BlockerKind::Soft,
+                Blocker::None => continue,
+            };
+            let mut blocked_cpvs = Vec::new();
+            for target_idx in 0..merge_count {
+                let target = &nodes[target_idx];
+                if target.cpn == vdb.cpn && target.slot.slot == vdb.slot.slot {
+                    continue;
+                }
+                if !atom.matches_full(
+                    &target.cpv,
+                    &target.slot,
+                    (!target.repo.is_empty()).then_some(target.repo.as_str()),
+                    &target.iuse_effective,
+                    &target.eff_use,
+                ) {
+                    continue;
+                }
+                blocked_cpvs.push(target.cpv.to_string());
+                if let Some(&repl_node) = slot_to_node.get(&vdb_slot_key) {
+                    // `vdb` is being replaced by `repl_node`: merge `repl_node` before `target`.
+                    let edge_kind = match bkind {
+                        BlockerKind::Hard => EdgeKind::HardBlocker,
+                        BlockerKind::Soft => EdgeKind::SoftBlocker,
+                    };
+                    blocker_edges.push((target_idx, repl_node, edge_kind));
+                } else if !solved_by_slot.contains_key(&vdb_slot_key) {
+                    // Non-world VDB blocking a newly merged package: schedule Uninstall.
+                    let uninst_idx = ensure_uninstall_node(
+                        vdb_idx,
+                        vdb,
+                        &vdb_eff_iuse,
+                        bkind,
+                        &mut uninstall_by_vdb,
+                        &mut nodes,
+                    );
+                    if bkind == BlockerKind::Hard {
+                        blocker_edges.push((target_idx, uninst_idx, EdgeKind::HardBlocker));
+                    } else {
+                        blocker_edges.push((uninst_idx, target_idx, EdgeKind::SoftBlocker));
+                    }
+                }
+            }
+            if !blocked_cpvs.is_empty() {
+                blockers.push(PlannedBlocker {
+                    kind: bkind,
+                    atom: atom.to_string(),
+                    owner: vdb.cpv.to_string(),
                     blocked: blocked_cpvs,
                     resolved: true,
                 });
@@ -438,57 +500,55 @@ fn is_atom_vdb_satisfied(
     false
 }
 
-fn extract_node_deps(
-    provider: &PortageProvider<'_>,
-    entry: &SolvableEntry,
-    enabled: &BTreeSet<String>,
-) -> Vec<(DepClass, GroundedAtom)> {
-    let data = provider.data();
-    let pairs: Vec<(DepClass, &str)> = match *entry {
-        SolvableEntry::Ebuild { repo_idx, .. } => {
-            let p = &data.repos.packages[repo_idx];
-            vec![
-                (DepClass::Bdepend, p.bdepend.as_str()),
-                (DepClass::Depend, p.depend.as_str()),
-                (DepClass::Idepend, p.idepend.as_str()),
-                (DepClass::Rdepend, p.rdepend.as_str()),
-                (DepClass::Pdepend, p.pdepend.as_str()),
-            ]
-        }
-        SolvableEntry::Binpkg { binpkg_idx, .. } => {
-            let p = &data.binpkgs.packages[binpkg_idx];
-            vec![
-                (DepClass::Idepend, p.idepend.as_str()),
-                (DepClass::Rdepend, p.rdepend.as_str()),
-                (DepClass::Pdepend, p.pdepend.as_str()),
-            ]
-        }
-        SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => Vec::new(),
-    };
-    let mut out = Vec::new();
-    for (class, raw) in pairs {
-        if raw.trim().is_empty() {
-            continue;
-        }
-        if let Ok(expr) = parse_dep_expr(raw) {
-            let grounded = ground_dep_expr(&expr, enabled);
-            flatten_grounded_atoms(&grounded, class, &mut out);
-        }
+fn ensure_uninstall_node(
+    vdb_idx: usize,
+    vdb: &VdbPkg,
+    vdb_eff_iuse: &BTreeSet<String>,
+    bkind: BlockerKind,
+    uninstall_by_vdb: &mut HashMap<usize, usize>,
+    nodes: &mut Vec<ActionNode>,
+) -> usize {
+    let idx = *uninstall_by_vdb.entry(vdb_idx).or_insert_with(|| {
+        let uidx = nodes.len();
+        nodes.push(ActionNode {
+            action: PlannedAction {
+                kind: ActionKind::Uninstall,
+                change: ChangeKind::Uninstall,
+                cpv: vdb.cpv.to_string(),
+                old_cpv: Some(vdb.cpv.to_string()),
+                slot: vdb.slot.slot.clone(),
+                subslot: vdb.slot.subslot.clone(),
+                repo: (!vdb.repo.is_empty()).then(|| vdb.repo.clone()),
+                build_id: vdb.build_id,
+                use_flags: Vec::new(),
+                download_size: 0,
+            },
+            source: None,
+            cpv: vdb.cpv.clone(),
+            cpn: vdb.cpn.clone(),
+            slot: vdb.slot.clone(),
+            repo: vdb.repo.clone(),
+            eff_use: vdb.use_enabled.clone(),
+            iuse_effective: vdb_eff_iuse.clone(),
+            deps: Vec::new(),
+            hard_uninstall: bkind == BlockerKind::Hard,
+        });
+        uidx
+    });
+    if bkind == BlockerKind::Hard {
+        nodes[idx].hard_uninstall = true;
     }
-    out
+    idx
 }
 
-fn flatten_grounded_atoms(
-    exprs: &[GroundedExpr],
-    class: DepClass,
-    out: &mut Vec<(DepClass, GroundedAtom)>,
-) {
+/// Collects unconditional blocker atoms from a VDB package's grounded deps
+/// (blockers inside `|| ( )` are disallowed by PMS §8.2.6.2).
+fn collect_vdb_blocker_atoms(exprs: &[GroundedExpr], out: &mut Vec<GroundedAtom>) {
     for expr in exprs {
         match expr {
-            GroundedExpr::Atom(a) => out.push((class, (**a).clone())),
-            GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => {
-                flatten_grounded_atoms(v, class, out)
-            }
+            GroundedExpr::Atom(a) if a.blocker.is_blocker() => out.push((**a).clone()),
+            GroundedExpr::AllOf(v) => collect_vdb_blocker_atoms(v, out),
+            GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {}
         }
     }
 }

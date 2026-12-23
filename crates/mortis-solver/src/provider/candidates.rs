@@ -549,6 +549,13 @@ impl PortageProvider<'_> {
             .cmp(&a.cpv.version)
             .then_with(|| b.is_binpkg.cmp(&a.is_binpkg))
             .then_with(|| a.is_remote.cmp(&b.is_remote))
+            .then_with(|| {
+                if a.is_binpkg && b.is_binpkg {
+                    b.repo_priority.cmp(&a.repo_priority)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| b.build_time.cmp(&a.build_time))
             .then_with(|| b.build_id.cmp(&a.build_id))
             .then_with(|| {

@@ -10,7 +10,7 @@ use resolvo::{
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, OwnedDisplay, SolvableEntry, VersionSetKey};
-use crate::model::{ExclusionTag, GroundedExpr, ground_dep_expr};
+use crate::model::{DepClass, ExclusionTag, GroundedExpr, ground_dep_expr};
 
 impl Interner for PortageProvider<'_> {
     type NameId = NameId;
@@ -321,6 +321,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                     meta.as_deref(),
                                     &mut reqs,
                                     &mut constrains,
+                                    None,
                                 );
                             } else {
                                 self.encode_grounded_exprs(
@@ -329,6 +330,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                     meta.as_deref(),
                                     &mut reqs,
                                     &mut constrains,
+                                    None,
                                 );
                             }
                         }
@@ -349,46 +351,11 @@ impl DependencyProvider for PortageProvider<'_> {
                     .as_ref()
                     .map(|m| m.eff_use.enabled.clone())
                     .unwrap_or_else(|| pkg.use_enabled.clone());
-                for raw in [&pkg.idepend, &pkg.rdepend, &pkg.pdepend] {
-                    if raw.trim().is_empty() {
-                        continue;
-                    }
-                    match parse_dep_expr(raw) {
-                        Ok(expr) => {
-                            let grounded = ground_dep_expr(&expr, &enabled);
-                            self.encode_grounded_exprs(
-                                &grounded,
-                                solvable,
-                                meta.as_deref(),
-                                &mut reqs,
-                                &mut constrains,
-                            );
-                        }
-                        Err(e) => {
-                            let sid = self.state.borrow_mut().arena.intern_exclusion(
-                                ExclusionTag::InvalidMetadata {
-                                    detail: format!("binpkg {} deps: {e}", pkg.cpv),
-                                },
-                            );
-                            return Dependencies::Unknown(sid);
-                        }
-                    }
-                }
-            }
-            SolvableEntry::Ebuild { repo_idx, .. } => {
-                // Invariant 2: Source Ebuild requires all 5 dep classes!
-                let pkg = &self.data.repos.packages[repo_idx];
-                let meta = self.state.borrow().meta.get(&solvable).cloned();
-                let enabled = meta
-                    .as_ref()
-                    .map(|m| m.eff_use.enabled.clone())
-                    .unwrap_or_default();
-                for raw in [
-                    &pkg.bdepend,
-                    &pkg.depend,
-                    &pkg.idepend,
-                    &pkg.rdepend,
-                    &pkg.pdepend,
+                let mut typed = Vec::new();
+                for (class, raw) in [
+                    (DepClass::Idepend, pkg.idepend.as_str()),
+                    (DepClass::Rdepend, pkg.rdepend.as_str()),
+                    (DepClass::Pdepend, pkg.pdepend.as_str()),
                 ] {
                     if raw.trim().is_empty() {
                         continue;
@@ -402,6 +369,53 @@ impl DependencyProvider for PortageProvider<'_> {
                                 meta.as_deref(),
                                 &mut reqs,
                                 &mut constrains,
+                                Some((class, &mut typed)),
+                            );
+                        }
+                        Err(e) => {
+                            let sid = self.state.borrow_mut().arena.intern_exclusion(
+                                ExclusionTag::InvalidMetadata {
+                                    detail: format!("binpkg {} deps: {e}", pkg.cpv),
+                                },
+                            );
+                            return Dependencies::Unknown(sid);
+                        }
+                    }
+                }
+                self.state
+                    .borrow_mut()
+                    .solvable_typed_deps
+                    .insert(solvable, typed);
+            }
+            SolvableEntry::Ebuild { repo_idx, .. } => {
+                // Invariant 2: Source Ebuild requires all 5 dep classes!
+                let pkg = &self.data.repos.packages[repo_idx];
+                let meta = self.state.borrow().meta.get(&solvable).cloned();
+                let enabled = meta
+                    .as_ref()
+                    .map(|m| m.eff_use.enabled.clone())
+                    .unwrap_or_default();
+                let mut typed = Vec::new();
+                for (class, raw) in [
+                    (DepClass::Bdepend, pkg.bdepend.as_str()),
+                    (DepClass::Depend, pkg.depend.as_str()),
+                    (DepClass::Idepend, pkg.idepend.as_str()),
+                    (DepClass::Rdepend, pkg.rdepend.as_str()),
+                    (DepClass::Pdepend, pkg.pdepend.as_str()),
+                ] {
+                    if raw.trim().is_empty() {
+                        continue;
+                    }
+                    match parse_dep_expr(raw) {
+                        Ok(expr) => {
+                            let grounded = ground_dep_expr(&expr, &enabled);
+                            self.encode_grounded_exprs(
+                                &grounded,
+                                solvable,
+                                meta.as_deref(),
+                                &mut reqs,
+                                &mut constrains,
+                                Some((class, &mut typed)),
                             );
                         }
                         Err(e) => {
@@ -414,6 +428,10 @@ impl DependencyProvider for PortageProvider<'_> {
                         }
                     }
                 }
+                self.state
+                    .borrow_mut()
+                    .solvable_typed_deps
+                    .insert(solvable, typed);
             }
         }
 

@@ -197,6 +197,90 @@ fn native_plan_source_fetch_manifest_parity() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn portage_binhost_pkgdir_allocation_and_collisions() {
+    let tmp = std::env::temp_dir().join(format!("mortis-pkgdir-alloc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let pkgdir = tmp.join("pkgdir");
+    fs::create_dir_all(&pkgdir).unwrap();
+
+    let make_data = |multi: bool| {
+        let mut eco = EcoBuilder::new();
+        eco.config.pkgdir = pkgdir.clone();
+        if multi {
+            eco.config.features.insert("binpkg-multi-instance".into());
+        }
+        eco.config.binrepos.push(BinrepoConfig {
+            name: "hostbin".into(),
+            sync_uri: "https://binhost.example/amd64".into(),
+            location: None,
+            priority: 10,
+            verify_signature: None,
+            frozen: false,
+        });
+        eco.binpkg("dev-libs/delta-1.0", 3).remote(
+            "hostbin",
+            "https://binhost.example/amd64",
+            None,
+        );
+        eco.build()
+    };
+
+    let mut r = req(&["dev-libs/delta"]);
+    r.getbinpkg = true;
+
+    // (a) Without binpkg-multi-instance: flat `<cpv>.gpkg.tar`.
+    let m_flat = Engine::build_manifest_loaded(&make_data(false), &r).unwrap();
+    assert_eq!(
+        m_flat.binpkgs[0].path,
+        Path::new("dev-libs/delta-1.0.gpkg.tar")
+    );
+    assert_eq!(m_flat.binpkgs[0].signature, SignaturePolicy::IfPresent);
+
+    // (b) With binpkg-multi-instance and empty PKGDIR: `<cat>/<pkg>/<pf>-3.gpkg.tar`.
+    let data_multi = make_data(true);
+    let m_free = Engine::build_manifest_loaded(&data_multi, &r).unwrap();
+    let expected_rel = Path::new("dev-libs/delta/delta-1.0-3.gpkg.tar");
+    assert_eq!(m_free.binpkgs[0].path, expected_rel);
+
+    // (c) Colliding file at `-3.gpkg.tar` (different size/mtime) -> bumps to `-4.gpkg.tar`.
+    let slot3 = pkgdir.join(expected_rel);
+    fs::create_dir_all(slot3.parent().unwrap()).unwrap();
+    fs::write(&slot3, b"colliding-bytes").unwrap();
+    let m_bump = Engine::build_manifest_loaded(&data_multi, &r).unwrap();
+    assert_eq!(
+        m_bump.binpkgs[0].path,
+        Path::new("dev-libs/delta/delta-1.0-4.gpkg.tar")
+    );
+
+    // (d) Matching (size, mtime) at `-3.gpkg.tar` -> idempotent reuse of `-3.gpkg.tar`.
+    let matched_bytes = vec![0u8; 4096];
+    fs::write(&slot3, &matched_bytes).unwrap();
+    let mtime = std::fs::metadata(&slot3).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let mut eco_idem = EcoBuilder::new();
+    eco_idem.config.pkgdir = pkgdir.clone();
+    eco_idem
+        .config
+        .features
+        .insert("binpkg-multi-instance".into());
+    eco_idem.config.binrepos.push(BinrepoConfig {
+        name: "hostbin".into(),
+        sync_uri: "https://binhost.example/amd64".into(),
+        location: None,
+        priority: 10,
+        verify_signature: None,
+        frozen: false,
+    });
+    let mut bm = eco_idem.binpkg("dev-libs/delta-1.0", 3);
+    bm.remote("hostbin", "https://binhost.example/amd64", None);
+    bm.0.mtime = Some(mtime.mtime());
+    let m_idem = Engine::build_manifest_loaded(&eco_idem.build(), &r).unwrap();
+    assert_eq!(m_idem.binpkgs[0].path, expected_rel);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 fn write_disk_fixture(base: &Path) {
     let root = base.join("fs");
     let repo = root.join("var/db/repos/test");

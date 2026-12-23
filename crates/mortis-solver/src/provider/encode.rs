@@ -8,7 +8,7 @@ use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableI
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, VersionSetKey};
-use crate::model::{GroundedAtom, GroundedExpr};
+use crate::model::{DepClass, GroundedAtom, GroundedExpr};
 
 impl PortageProvider<'_> {
     pub(super) fn expand_set(
@@ -131,6 +131,43 @@ impl PortageProvider<'_> {
 
     pub(super) fn is_grounded_provided(&self, atom: &GroundedAtom) -> bool {
         self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
+    }
+
+    /// Returns slots for `atom` filtered to slots with at least one candidate
+    /// matching `atom`'s version/slot/repo (falling back to all matching slots
+    /// if none exist), preventing versioned unslotted targets like
+    /// `=sys-devel/gcc-14.2` from marking unrelated installed slots.
+    pub(super) fn matching_slots_for_atom(&self, atom: &DepAtom) -> Vec<String> {
+        let all = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+        if atom.slot.as_ref().and_then(SlotDep::slot).is_some()
+            || (atom.op.is_none() && atom.repo.is_none())
+        {
+            return all;
+        }
+        let filtered: Vec<String> = all
+            .iter()
+            .filter(|s| {
+                self.data.repos.get(&atom.cpn).any(|p| {
+                    p.slot.slot == **s && atom.matches_pkg(&p.cpv, Some(&p.slot), Some(&p.repo))
+                }) || self.data.binpkgs.get(&atom.cpn).any(|p| {
+                    p.slot.slot == **s
+                        && atom.matches_pkg(
+                            &p.cpv,
+                            Some(&p.slot),
+                            (!p.repo.is_empty()).then_some(p.repo.as_str()),
+                        )
+                }) || self.data.vdb.get(&atom.cpn).any(|p| {
+                    p.slot.slot == **s
+                        && atom.matches_pkg(
+                            &p.cpv,
+                            Some(&p.slot),
+                            (!p.repo.is_empty()).then_some(p.repo.as_str()),
+                        )
+                })
+            })
+            .cloned()
+            .collect();
+        if filtered.is_empty() { all } else { filtered }
     }
 
     pub(super) fn matching_slots_for_cpn(
@@ -269,10 +306,14 @@ impl PortageProvider<'_> {
         owner_meta: Option<&CandidateMeta>,
         reqs: &mut Vec<ConditionalRequirement>,
         constrains: &mut Vec<VersionSetId>,
+        mut typed_out: Option<(DepClass, &mut Vec<(DepClass, BranchItem)>)>,
     ) {
         for expr in exprs {
             match expr {
                 GroundedExpr::Atom(atom) => {
+                    if let Some((class, ref mut out)) = typed_out {
+                        out.push((class, BranchItem::Atom(atom.clone())));
+                    }
                     if atom.blocker.is_blocker() {
                         constrains.extend(self.encode_blocker_atom(atom, owner_sid, owner_meta));
                     } else if !self.is_grounded_provided(atom) {
@@ -282,10 +323,21 @@ impl PortageProvider<'_> {
                     }
                 }
                 GroundedExpr::AllOf(inner) => {
-                    self.encode_grounded_exprs(inner, owner_sid, owner_meta, reqs, constrains);
+                    let reborrowed = typed_out.as_mut().map(|(c, v)| (*c, &mut **v));
+                    self.encode_grounded_exprs(
+                        inner, owner_sid, owner_meta, reqs, constrains, reborrowed,
+                    );
                 }
                 GroundedExpr::AnyOf(branches) => {
                     if let Some(group_name) = self.intern_any_of_group(branches) {
+                        if let Some((class, ref mut out)) = typed_out {
+                            let NameKey::AnyOfGroup(gid) =
+                                self.state.borrow().arena.names[group_name.to_index()]
+                            else {
+                                unreachable!();
+                            };
+                            out.push((class, BranchItem::AnyOf(gid)));
+                        }
                         let vs = self
                             .state
                             .borrow_mut()
