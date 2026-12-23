@@ -1,0 +1,644 @@
+//! Low-level config file parsers (shell-style `make.conf`/`make.defaults`,
+//! INI `repos.conf`/`binrepos.conf`, Portage `grabfile` + recursive directory
+//! walker, and `/var/lib/portage/preserved_libs_registry` JSON).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::StoreError;
+
+/// One entry from `/var/lib/portage/preserved_libs_registry`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservedLib {
+    /// Registry key (`cat/pkg:slot`).
+    pub key: String,
+    /// Owning package CPV string.
+    pub cpv: String,
+    /// VDB counter string.
+    pub counter: String,
+    /// Preserved shared library paths.
+    pub paths: Vec<String>,
+}
+
+const VCS_DIRS: [&str; 8] = [
+    "CVS", "RCS", "SCCS", ".svn", ".git", ".hg", "_darcs", ".bzr",
+];
+
+fn basename_allowed(name: &str) -> bool {
+    !name.starts_with('.') && !name.ends_with('~')
+}
+
+/// Walks a Portage config path (regular file or directory) in exact Portage
+/// `_recursive_file_list` lexicographic DFS order, skipping dotfiles, `*~`
+/// backup files, VCS directories, and dangling symlinks.
+///
+/// Missing paths return `Ok(Vec::new())`.
+pub(crate) fn walk_config_files(path: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if meta.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(StoreError::Io { path: dir, source });
+            }
+        };
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if basename_allowed(&name) {
+                children.push((name, entry.path()));
+            }
+        }
+        // Sort in reverse so popping visits in ascending lexicographic order.
+        children.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, child) in children {
+            let Ok(st) = fs::metadata(&child) else {
+                continue;
+            };
+            if st.is_dir() {
+                if !VCS_DIRS.contains(&name.as_str()) {
+                    stack.push(child);
+                }
+            } else if st.is_file() {
+                out.push(child);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Reads all non-empty, `#`-comment-stripped logical lines from a file or
+/// directory (Portage `grabfile` semantics: whitespace normalized, tokens
+/// starting with `#` begin an inline comment).
+pub(crate) fn grab_file(path: &Path, recursive: bool) -> Result<Vec<String>, StoreError> {
+    let files = if recursive {
+        walk_config_files(path)?
+    } else if path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for file in files {
+        let text = read_lossy(&file)?;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut tokens = Vec::new();
+            for tok in trimmed.split_whitespace() {
+                if tok.starts_with('#') {
+                    break;
+                }
+                tokens.push(tok);
+            }
+            if !tokens.is_empty() {
+                out.push(tokens.join(" "));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Reads a file as UTF-8 (lossy, matching Portage `errors="replace"`).
+pub(crate) fn read_lossy(path: &Path) -> Result<String, StoreError> {
+    let bytes = fs::read(path).map_err(|source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parses shell-style Portage variable assignments (`make.globals`,
+/// `make.conf`, `make.defaults`, `/etc/portage/env/*`), resolving `$VAR` and
+/// `${VAR}` against `base` and earlier assignments in the same file, plus
+/// `source <path>` directives (with cycle guard).
+pub(crate) fn parse_shell_file(
+    path: &Path,
+    base: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut visited = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    parse_shell_file_inner(path, base, &mut out, &mut visited)?;
+    Ok(out)
+}
+
+fn parse_shell_file_inner(
+    path: &Path,
+    base: &BTreeMap<String, String>,
+    out: &mut BTreeMap<String, String>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), StoreError> {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let text = match fs::read(path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    parse_shell_str_inner(&text, Some(dir), base, out, visited)
+}
+
+/// Pure string variant of [`parse_shell_file`] (ignores `source` directives).
+#[cfg(test)]
+pub(crate) fn parse_shell_vars(
+    text: &str,
+    base: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    let _ = parse_shell_str_inner(text, None, base, &mut out, &mut visited);
+    out
+}
+
+fn parse_shell_str_inner(
+    text: &str,
+    base_dir: Option<&Path>,
+    base: &BTreeMap<String, String>,
+    out: &mut BTreeMap<String, String>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<(), StoreError> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip leading whitespace and newlines.
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Full-line comment.
+        if bytes[i] == b'#' {
+            skip_to_eol(bytes, &mut i);
+            continue;
+        }
+        // Optional `export ` or `source ` prefix.
+        let word_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let word = &text[word_start..i];
+        if word == "export" {
+            skip_hspaces(bytes, &mut i);
+            let kstart = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+                i += 1;
+            }
+            let key = &text[kstart..i];
+            if i < bytes.len() && bytes[i] == b'=' && is_shell_ident(key) {
+                i += 1;
+                let val = read_shell_value(text, &mut i, base, out);
+                out.insert(key.to_owned(), val);
+            } else {
+                skip_to_eol(bytes, &mut i);
+            }
+            continue;
+        }
+        if word == "source" || word == "." {
+            skip_hspaces(bytes, &mut i);
+            let target = read_shell_value(text, &mut i, base, out);
+            if let Some(dir) = base_dir
+                && !target.is_empty()
+            {
+                let p = if Path::new(&target).is_absolute() {
+                    PathBuf::from(&target)
+                } else {
+                    dir.join(&target)
+                };
+                let _ = parse_shell_file_inner(&p, base, out, visited);
+            }
+            continue;
+        }
+        if i < bytes.len() && bytes[i] == b'=' && is_shell_ident(word) {
+            i += 1;
+            let val = read_shell_value(text, &mut i, base, out);
+            out.insert(word.to_owned(), val);
+        } else {
+            skip_to_eol(bytes, &mut i);
+        }
+    }
+    Ok(())
+}
+
+fn is_shell_ident(s: &str) -> bool {
+    let mut b = s.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn skip_hspaces(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+        *i += 1;
+    }
+}
+
+fn skip_to_eol(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && bytes[*i] != b'\n' {
+        *i += 1;
+    }
+    if *i < bytes.len() {
+        *i += 1;
+    }
+}
+
+fn read_shell_value(
+    text: &str,
+    i: &mut usize,
+    base: &BTreeMap<String, String>,
+    local: &BTreeMap<String, String>,
+) -> String {
+    let bytes = text.as_bytes();
+    let mut val = String::new();
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\n' => {
+                *i += 1;
+                break;
+            }
+            b'\r' => {
+                *i += 1;
+            }
+            b'#' => {
+                // Unquoted `#` starts a trailing comment.
+                skip_to_eol(bytes, i);
+                break;
+            }
+            b' ' | b'\t' => {
+                // Skip trailing whitespace before `#` or EOL, otherwise preserve
+                // if unquoted words follow? Portage getconfig stops unquoted
+                // values at whitespace (except when followed by another token
+                // on the same line, which is rare); trim trailing spaces below.
+                let start = *i;
+                skip_hspaces(bytes, i);
+                if *i >= bytes.len() || matches!(bytes[*i], b'\n' | b'\r' | b'#') {
+                    if *i < bytes.len() && bytes[*i] == b'#' {
+                        skip_to_eol(bytes, i);
+                    } else if *i < bytes.len() && bytes[*i] == b'\n' {
+                        *i += 1;
+                    }
+                    break;
+                }
+                val.push_str(&text[start..*i]);
+            }
+            b'\'' => {
+                *i += 1;
+                let start = *i;
+                while *i < bytes.len() && bytes[*i] != b'\'' {
+                    *i += 1;
+                }
+                val.push_str(&text[start..*i]);
+                if *i < bytes.len() {
+                    *i += 1;
+                }
+            }
+            b'"' => {
+                *i += 1;
+                while *i < bytes.len() && bytes[*i] != b'"' {
+                    match bytes[*i] {
+                        b'\\' if *i + 1 < bytes.len() => {
+                            let next = bytes[*i + 1];
+                            if next == b'\n' {
+                                *i += 2;
+                            } else if next == b'\r' && bytes.get(*i + 2) == Some(&b'\n') {
+                                *i += 3;
+                            } else if matches!(next, b'"' | b'\\' | b'$' | b'`') {
+                                val.push(char::from(next));
+                                *i += 2;
+                            } else {
+                                val.push('\\');
+                                *i += 1;
+                            }
+                        }
+                        b'$' => expand_var(text, i, base, local, &mut val),
+                        b'\r' => *i += 1,
+                        _ => {
+                            let ch = text[*i..].chars().next().unwrap();
+                            val.push(ch);
+                            *i += ch.len_utf8();
+                        }
+                    }
+                }
+                if *i < bytes.len() {
+                    *i += 1;
+                }
+            }
+            b'\\' if *i + 1 < bytes.len() => {
+                let next = bytes[*i + 1];
+                if next == b'\n' {
+                    *i += 2;
+                } else if next == b'\r' && bytes.get(*i + 2) == Some(&b'\n') {
+                    *i += 3;
+                } else {
+                    val.push(char::from(next));
+                    *i += 2;
+                }
+            }
+            b'$' => expand_var(text, i, base, local, &mut val),
+            _ => {
+                let ch = text[*i..].chars().next().unwrap();
+                val.push(ch);
+                *i += ch.len_utf8();
+            }
+        }
+    }
+    val
+}
+
+fn expand_var(
+    text: &str,
+    i: &mut usize,
+    base: &BTreeMap<String, String>,
+    local: &BTreeMap<String, String>,
+    out: &mut String,
+) {
+    let bytes = text.as_bytes();
+    *i += 1; // consume `$`
+    if *i >= bytes.len() {
+        out.push('$');
+        return;
+    }
+    let name = if bytes[*i] == b'{' {
+        *i += 1;
+        let start = *i;
+        while *i < bytes.len() && bytes[*i] != b'}' {
+            *i += 1;
+        }
+        let n = &text[start..*i];
+        if *i < bytes.len() {
+            *i += 1;
+        }
+        n
+    } else if bytes[*i].is_ascii_alphabetic() || bytes[*i] == b'_' {
+        let start = *i;
+        while *i < bytes.len() && (bytes[*i].is_ascii_alphanumeric() || bytes[*i] == b'_') {
+            *i += 1;
+        }
+        &text[start..*i]
+    } else {
+        out.push('$');
+        return;
+    };
+    if let Some(v) = local.get(name).or_else(|| base.get(name)) {
+        out.push_str(v);
+    }
+}
+
+/// Merges an INI file (`repos.conf`, `binrepos.conf`, `sets.conf`) into `out`
+/// (`section -> lowercase_key -> value`), overriding prior values on collision.
+pub(crate) fn merge_ini(text: &str, out: &mut BTreeMap<String, BTreeMap<String, String>>) {
+    let mut section: Option<String> = None;
+    let mut last_key: Option<String> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let is_indented = raw.starts_with([' ', '\t']);
+        if is_indented
+            && let (Some(sec), Some(k)) = (&section, &last_key)
+            && let Some(val) = out.get_mut(sec).and_then(|m| m.get_mut(k))
+        {
+            if !val.is_empty() {
+                val.push('\n');
+            }
+            val.push_str(trimmed);
+            continue;
+        }
+        if let Some(name) = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            section = Some(name.to_owned());
+            out.entry(name.to_owned()).or_default();
+            last_key = None;
+            continue;
+        }
+        if let Some(sec) = &section
+            && let Some(pos) = trimmed.find(['=', ':'])
+        {
+            let key = trimmed[..pos].trim().to_ascii_lowercase();
+            let val = trimmed[pos + 1..].trim().to_owned();
+            if !key.is_empty() {
+                out.entry(sec.clone()).or_default().insert(key.clone(), val);
+                last_key = Some(key);
+            }
+        }
+    }
+}
+
+/// Parses `<repo>/metadata/layout.conf` (`key = value` lines without sections).
+pub(crate) fn parse_kv_file(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                map.insert(key, v.trim().to_owned());
+            }
+        }
+    }
+    map
+}
+
+/// Parses `/var/lib/portage/preserved_libs_registry` JSON
+/// (`{"cat/pkg:slot": ["cpv", "counter", ["/path", ...]]}`).
+pub(crate) fn parse_preserved_libs_json(text: &str) -> Result<Vec<PreservedLib>, StoreError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut p = JsonCursor::new(trimmed);
+    p.expect(b'{')?;
+    let mut out = Vec::new();
+    p.ws();
+    if p.eat(b'}') {
+        return Ok(out);
+    }
+    loop {
+        let key = p.string()?;
+        p.expect(b':')?;
+        p.expect(b'[')?;
+        let cpv = p.string()?;
+        p.expect(b',')?;
+        let counter = p.string_or_int()?;
+        p.expect(b',')?;
+        p.expect(b'[')?;
+        let mut paths = Vec::new();
+        p.ws();
+        if !p.eat(b']') {
+            loop {
+                paths.push(p.string()?);
+                p.ws();
+                if p.eat(b',') {
+                    continue;
+                }
+                p.expect(b']')?;
+                break;
+            }
+        }
+        p.expect(b']')?;
+        out.push(PreservedLib {
+            key,
+            cpv,
+            counter,
+            paths,
+        });
+        p.ws();
+        if p.eat(b',') {
+            continue;
+        }
+        p.expect(b'}')?;
+        break;
+    }
+    Ok(out)
+}
+
+struct JsonCursor<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            src: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn err(&self, reason: &str) -> StoreError {
+        StoreError::Parse {
+            what: "preserved_libs_registry".to_owned(),
+            line: None,
+            reason: format!("{reason} at byte {}", self.pos),
+        }
+    }
+
+    fn ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, b: u8) -> bool {
+        self.ws();
+        if self.src.get(self.pos) == Some(&b) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, b: u8) -> Result<(), StoreError> {
+        if self.eat(b) {
+            Ok(())
+        } else {
+            Err(self.err(&format!("expected '{}'", char::from(b))))
+        }
+    }
+
+    fn string_or_int(&mut self) -> Result<String, StoreError> {
+        self.ws();
+        if self.src.get(self.pos) == Some(&b'"') {
+            return self.string();
+        }
+        let start = self.pos;
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(self.err("expected string or integer"));
+        }
+        Ok(std::str::from_utf8(&self.src[start..self.pos])
+            .unwrap()
+            .to_owned())
+    }
+
+    fn string(&mut self) -> Result<String, StoreError> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *self
+                        .src
+                        .get(self.pos)
+                        .ok_or_else(|| self.err("truncated escape"))?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'u' => {
+                            let hex = self
+                                .src
+                                .get(self.pos..self.pos + 4)
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                                .and_then(char::from_u32)
+                                .ok_or_else(|| self.err("invalid \\u escape"))?;
+                            self.pos += 4;
+                            out.push(hex);
+                        }
+                        _ => return Err(self.err("unknown JSON escape")),
+                    }
+                }
+                _ => {
+                    // Advance full UTF-8 character starting at pos - 1.
+                    let s = std::str::from_utf8(&self.src[self.pos - 1..])
+                        .map_err(|_| self.err("invalid UTF-8"))?;
+                    let ch = s.chars().next().unwrap();
+                    out.push(ch);
+                    self.pos += ch.len_utf8() - 1;
+                }
+            }
+        }
+        Err(self.err("unterminated string"))
+    }
+}
