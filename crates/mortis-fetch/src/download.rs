@@ -1,0 +1,388 @@
+//! Per-item download: candidate failover with Portage's checksum-failure
+//! rules, per-URL retries with Range resume, throttling feedback to the
+//! host limiter, and streaming single-pass SIZE+digest verification into the
+//! Portage temp file.
+
+use std::collections::{HashSet, VecDeque};
+use std::io::{self, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mortis_plan::{Digests, ItemKind};
+use mortis_store::digest::MultiHasher;
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
+
+use crate::chunking::{self, Chunked};
+use crate::effect::{Candidate, FetchEffect};
+use crate::engine::Shared;
+use crate::events::{Event, Meter};
+use crate::land::{RESUME_MIN_SIZE, remove_if_exists};
+use crate::transport::{Body, ByteRange, Request, Response, Transport};
+
+/// Checksum failures after which upstream URIs are tried next (`fetch.py`
+/// `checksum_failure_primaryuri`).
+const CHECKSUM_FAILURE_PRIMARYURI: u32 = 2;
+/// Default `PORTAGE_FETCH_CHECKSUM_TRY_MIRRORS`.
+const CHECKSUM_FAILURE_MAX_TRIES: u32 = 5;
+const WRITE_BUFFER: usize = 256 * 1024;
+
+/// Why one candidate URL failed.
+#[derive(Debug)]
+pub(crate) enum AttemptError {
+    /// Size or digest mismatch (counts toward checksum-failure limits).
+    Checksum(String),
+    /// HTTP/network failure after retries.
+    Transfer(String),
+    /// Local filesystem failure: abort the item.
+    Local(io::Error),
+}
+
+impl From<io::Error> for AttemptError {
+    fn from(e: io::Error) -> Self {
+        Self::Local(e)
+    }
+}
+
+/// Why an item could not be downloaded.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// Every candidate failed; `invalid` when some delivered bad bytes.
+    Exhausted {
+        /// At least one checksum failure.
+        invalid: bool,
+        /// `<url>: <reason>` per failed candidate.
+        reasons: Vec<String>,
+    },
+    /// Local filesystem failure.
+    Local(io::Error),
+}
+
+/// Tries candidates in order until one yields a verified temp file; returns
+/// the winning URL.
+pub(crate) async fn fetch_candidates<T: Transport + 'static>(
+    shared: &Arc<Shared<T>>,
+    effect: &FetchEffect,
+    mut resume: u64,
+    meter: &Arc<Meter>,
+) -> Result<String, Failure> {
+    let temp = effect.temp_path();
+    let mut queue: VecDeque<Candidate> = effect.candidates.iter().cloned().collect();
+    let mut tried = HashSet::new();
+    let mut checksum_failures = 0;
+    let mut reasons = Vec::new();
+    while let Some(candidate) = queue.pop_front() {
+        let url = match candidate {
+            Candidate::Direct(url) => url,
+            Candidate::Mirror(base) => {
+                let digests = &effect.digests;
+                shared
+                    .layouts
+                    .url(&*shared.transport, &base, &effect.name, digests)
+                    .await
+            }
+        };
+        if !tried.insert(url.clone()) {
+            continue;
+        }
+        let reason = match fetch_url(shared, effect, &url, resume, meter).await {
+            Ok(()) => return Ok(url),
+            Err(AttemptError::Local(e)) => return Err(Failure::Local(e)),
+            Err(AttemptError::Checksum(reason)) => {
+                checksum_failures += 1;
+                remove_if_exists(&temp).map_err(Failure::Local)?;
+                reason
+            }
+            Err(AttemptError::Transfer(reason)) => reason,
+        };
+        shared.emit(&Event::Retry {
+            name: &effect.name,
+            uri: &url,
+            reason: &reason,
+        });
+        reasons.push(format!("{url}: {reason}"));
+        let len = tokio::fs::metadata(&temp).await.map_or(0, |m| m.len());
+        resume = if resumable(effect, len) { len } else { 0 };
+        if checksum_failures >= CHECKSUM_FAILURE_MAX_TRIES {
+            break;
+        }
+        if checksum_failures == CHECKSUM_FAILURE_PRIMARYURI {
+            // Portage switches to "primaryuri" mode: upstream URIs next.
+            let (direct, mirrors): (Vec<_>, Vec<_>) = queue
+                .drain(..)
+                .partition(|c| matches!(c, Candidate::Direct(_)));
+            queue.extend(direct.into_iter().chain(mirrors));
+        }
+    }
+    Err(Failure::Exhausted {
+        invalid: checksum_failures > 0,
+        reasons,
+    })
+}
+
+/// Portage resumes a distfile temp only when `RESUME_MIN_SIZE ≤ len < size`.
+pub(crate) fn resumable(effect: &FetchEffect, len: u64) -> bool {
+    effect.kind == ItemKind::Distfile
+        && len >= RESUME_MIN_SIZE
+        && effect.size.is_some_and(|size| len < size)
+}
+
+/// Downloads one URL into the temp file, retrying transient failures.
+async fn fetch_url<T: Transport + 'static>(
+    shared: &Arc<Shared<T>>,
+    effect: &FetchEffect,
+    url: &str,
+    resume: u64,
+    meter: &Arc<Meter>,
+) -> Result<(), AttemptError> {
+    let temp = effect.temp_path();
+    let host = shared.hosts.for_url(url);
+    let mut sink = Sink::open(&temp, resume, &effect.digests).await?;
+    let mut use_range = true;
+    let mut failures = 0;
+    loop {
+        let offset = sink.len;
+        let probe = offset == 0
+            && use_range
+            && shared.options.per_host > 1
+            && effect.size.is_some_and(|s| s >= chunking::MIN_SIZE);
+        let range = (offset > 0 || probe).then_some(ByteRange {
+            start: offset,
+            end: None,
+        });
+        let permit = host.acquire().await;
+        shared.emit(&Event::Started {
+            name: &effect.name,
+            uri: url,
+            total: effect.size,
+        });
+        let request = Request {
+            url: url.to_owned(),
+            range,
+            if_range: None,
+        };
+        let reason = match shared.transport.get(&request).await {
+            Err(e) => e.to_string(),
+            Ok(r) if r.status == 206 && !range_matches(&r, offset, effect.size) => {
+                if use_range {
+                    drop(permit);
+                    sink.restart().await?;
+                    use_range = false;
+                    shared.emit(&Event::Retry {
+                        name: &effect.name,
+                        uri: url,
+                        reason: "206 with unexpected Content-Range",
+                    });
+                    continue;
+                }
+                "206 with unexpected Content-Range".to_owned()
+            }
+            Ok(r) if r.status == 206 && probe && chunking::eligible(&r, effect.size) => {
+                drop(sink);
+                match chunking::download(shared, effect, url, r, permit, meter).await? {
+                    Chunked::Done => return Ok(()),
+                    Chunked::Fallback(reason) => {
+                        sink = Sink::open(&temp, 0, &effect.digests).await?;
+                        use_range = false;
+                        // A refused range is a protocol answer, not a failure.
+                        shared.emit(&Event::Retry {
+                            name: &effect.name,
+                            uri: url,
+                            reason: &reason,
+                        });
+                        continue;
+                    }
+                }
+            }
+            Ok(r)
+                if r.status == 200
+                    && r.content_length
+                        .zip(effect.size)
+                        .is_some_and(|(got, want)| got != want) =>
+            {
+                let got = r.content_length.unwrap_or_default();
+                let want = effect.size.unwrap_or_default();
+                return Err(AttemptError::Checksum(format!(
+                    "SIZE mismatch: expected {want}, got {got}"
+                )));
+            }
+            Ok(r) if matches!(r.status, 200 | 206) => {
+                if r.status == 200 && offset > 0 {
+                    sink.restart().await?;
+                }
+                meter.set_position(sink.len);
+                let cl = r.content_length;
+                match stream(&mut sink, r.body, cl, effect, meter, shared).await {
+                    Ok(()) => {
+                        host.success();
+                        drop(permit);
+                        return sink.verify(effect.size, &effect.digests).await;
+                    }
+                    Err(StreamError::Local(e)) => return Err(e.into()),
+                    Err(StreamError::WrongSize(msg)) => return Err(AttemptError::Checksum(msg)),
+                    Err(StreamError::Net(e)) => e,
+                }
+            }
+            Ok(r) if r.status == 416 && use_range => {
+                drop(permit);
+                sink.restart().await?;
+                use_range = false;
+                shared.emit(&Event::Retry {
+                    name: &effect.name,
+                    uri: url,
+                    reason: "416 Range Not Satisfiable",
+                });
+                continue;
+            }
+            Ok(r) if matches!(r.status, 429 | 503) => {
+                host.throttled(r.retry_after);
+                format!("HTTP {} (throttled)", r.status)
+            }
+            Ok(r) => {
+                let _ = sink.flush().await;
+                return Err(AttemptError::Transfer(format!("HTTP {}", r.status)));
+            }
+        };
+        drop(permit);
+        failures += 1;
+        if failures > shared.options.retries {
+            let _ = sink.flush().await;
+            return Err(AttemptError::Transfer(reason));
+        }
+        shared.emit(&Event::Retry {
+            name: &effect.name,
+            uri: url,
+            reason: &reason,
+        });
+        tokio::time::sleep(Duration::from_millis(250) * failures).await;
+    }
+}
+
+/// A 206 must resume exactly at `offset` and agree with the expected size.
+fn range_matches<B>(resp: &Response<B>, offset: u64, size: Option<u64>) -> bool {
+    resp.content_range.is_some_and(|cr| {
+        cr.start == offset && size.is_none_or(|s| cr.total.is_none_or(|t| t == s))
+    })
+}
+
+/// Failure while copying a response body.
+#[derive(Debug)]
+pub(crate) enum StreamError {
+    /// Connection cut, timeout or short body.
+    Net(String),
+    /// Server delivered a different length than `SIZE`.
+    WrongSize(String),
+    /// Local write failure.
+    Local(io::Error),
+}
+
+async fn stream<T: Transport, B: Body>(
+    sink: &mut Sink,
+    mut body: B,
+    content_length: Option<u64>,
+    effect: &FetchEffect,
+    meter: &Meter,
+    shared: &Shared<T>,
+) -> Result<(), StreamError> {
+    loop {
+        let chunk = match body.next_chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) => return Err(StreamError::Net(e.to_string())),
+        };
+        if effect
+            .size
+            .is_some_and(|s| sink.len + chunk.len() as u64 > s)
+        {
+            return Err(StreamError::WrongSize("more data than SIZE".into()));
+        }
+        sink.write(&chunk).await.map_err(StreamError::Local)?;
+        meter.add(chunk.len() as u64, &effect.name, shared.sink());
+    }
+    match effect.size {
+        Some(size) if sink.len < size && content_length.is_some() => Err(StreamError::WrongSize(
+            format!("SIZE mismatch: expected {size}, got {}", sink.len),
+        )),
+        Some(size) if sink.len < size => Err(StreamError::Net(format!(
+            "connection closed at {} of {size} bytes",
+            sink.len
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The temp file being written plus its running hash.
+struct Sink {
+    path: PathBuf,
+    file: BufWriter<File>,
+    hasher: MultiHasher,
+    digests: Digests,
+    len: u64,
+}
+
+impl Sink {
+    /// Opens `path` fresh, or continues a `resume`-byte prefix (hashed first).
+    async fn open(path: &Path, resume: u64, digests: &Digests) -> io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(resume == 0)
+            .open(path)
+            .await?;
+        let mut hasher = MultiHasher::for_digests(digests);
+        let mut len = 0;
+        if resume > 0 {
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                len += n as u64;
+            }
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            file: BufWriter::with_capacity(WRITE_BUFFER, file),
+            hasher,
+            digests: digests.clone(),
+            len,
+        })
+    }
+
+    async fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.hasher.update(data);
+        self.file.write_all(data).await?;
+        self.len += data.len() as u64;
+        Ok(())
+    }
+
+    /// Discards everything written (server ignored or rejected the range).
+    async fn restart(&mut self) -> io::Result<()> {
+        self.file.flush().await?;
+        let file = self.file.get_mut();
+        file.set_len(0).await?;
+        file.seek(SeekFrom::Start(0)).await?;
+        self.hasher = MultiHasher::for_digests(&self.digests);
+        self.len = 0;
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.file.flush().await
+    }
+
+    async fn verify(mut self, size: Option<u64>, digests: &Digests) -> Result<(), AttemptError> {
+        self.file.flush().await?;
+        drop(self.file);
+        self.hasher
+            .verify(size, digests)
+            .map_err(|e| AttemptError::Checksum(format!("{}: {e}", self.path.display())))
+    }
+}

@@ -1,28 +1,251 @@
 //! HTTP(S) provider of the [`Transport`] seam: hyper 1 (http1) over tokio,
 //! rustls with the `ring` provider and system roots (`rustls-native-certs`).
+//! One connection per request; redirects followed up to [`MAX_REDIRECTS`].
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Incoming;
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper::header::{self, HeaderMap};
+use hyper::{StatusCode, Uri};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 
-use crate::transport::{Body, Request, Response, Transport, TransportError};
+use crate::transport::{Body, ContentRange, Request, Response, Transport, TransportError};
+
+/// Redirect hops followed before giving up.
+pub const MAX_REDIRECTS: usize = 10;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const USER_AGENT: &str = concat!("mortis/", env!("CARGO_PKG_VERSION"));
 
 /// Production transport.
-#[derive(Debug, Default)]
-pub struct HttpTransport {}
+#[derive(Clone)]
+pub struct HttpTransport {
+    tls: TlsConnector,
+}
 
-/// Streaming hyper body.
-#[derive(Debug)]
-pub struct HttpBody {}
+impl std::fmt::Debug for HttpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransport").finish_non_exhaustive()
+    }
+}
+
+impl Default for HttpTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpTransport {
+    /// Builds a transport trusting the system certificate store. Unreadable
+    /// certificates are skipped; with no roots, HTTPS handshakes fail cleanly.
+    pub fn new() -> Self {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        // Hard rule #3 mandates rustls with `ring` (no aws-lc-rs/cmake);
+        // rustls 0.23.48 deprecated `ring::default_provider` for lacking PQ.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self {
+            tls: TlsConnector::from(Arc::new(config)),
+        }
+    }
+
+    async fn send(
+        &self,
+        uri: &Uri,
+        request: &Request,
+    ) -> Result<(SendRequest<Empty<Bytes>>, hyper::Response<Incoming>), TransportError> {
+        let unsupported = || TransportError::Unsupported(uri.to_string());
+        let https = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err(unsupported()),
+        };
+        let authority = uri.authority().ok_or_else(unsupported)?;
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
+        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+            .map_err(net)?;
+        let _ = tcp.set_nodelay(true);
+        if https {
+            let name = ServerName::try_from(host.to_owned()).map_err(|_| unsupported())?;
+            let tls = timeout(CONNECT_TIMEOUT, self.tls.connect(name, tcp))
+                .await
+                .map_err(|_| TransportError::Timeout)?
+                .map_err(net)?;
+            exchange(tls, uri, authority.as_str(), request).await
+        } else {
+            exchange(tcp, uri, authority.as_str(), request).await
+        }
+    }
+}
+
+fn net(e: impl std::fmt::Display) -> TransportError {
+    TransportError::Network(e.to_string())
+}
+
+async fn exchange<S>(
+    io: S,
+    uri: &Uri,
+    authority: &str,
+    request: &Request,
+) -> Result<(SendRequest<Empty<Bytes>>, hyper::Response<Incoming>), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut sender, conn) = http1::handshake(TokioIo::new(io)).await.map_err(net)?;
+    tokio::spawn(conn);
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    let mut builder = hyper::Request::get(path)
+        .header(header::HOST, authority)
+        .header(header::USER_AGENT, USER_AGENT)
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(range) = request.range {
+        builder = builder.header(header::RANGE, range.to_string());
+        if let Some(tag) = &request.if_range {
+            builder = builder.header(header::IF_RANGE, tag);
+        }
+    }
+    let req = builder.body(Empty::new()).map_err(net)?;
+    let resp = timeout(IDLE_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(net)?;
+    Ok((sender, resp))
+}
+
+/// Resolves a `Location` header against the request URI.
+fn resolve_location(base: &Uri, location: &str) -> String {
+    if location.contains("://") {
+        return location.to_owned();
+    }
+    let scheme = base.scheme_str().unwrap_or("http");
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("{scheme}://{rest}");
+    }
+    let authority = base.authority().map_or("", |a| a.as_str());
+    if location.starts_with('/') {
+        return format!("{scheme}://{authority}{location}");
+    }
+    let dir = base.path().rsplit_once('/').map_or("", |(d, _)| d);
+    format!("{scheme}://{authority}{dir}/{location}")
+}
+
+fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Streaming hyper body with an idle timeout per chunk.
+pub struct HttpBody {
+    inner: Incoming,
+    _sender: SendRequest<Empty<Bytes>>,
+}
+
+impl std::fmt::Debug for HttpBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpBody").finish_non_exhaustive()
+    }
+}
 
 impl Body for HttpBody {
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
-        todo!("fetch")
+        loop {
+            let frame = timeout(IDLE_TIMEOUT, self.inner.frame())
+                .await
+                .map_err(|_| TransportError::Timeout)?;
+            match frame {
+                None => return Ok(None),
+                Some(Err(e)) => return Err(net(e)),
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data));
+                    }
+                }
+            }
+        }
     }
 }
 
 impl Transport for HttpTransport {
     type Body = HttpBody;
 
-    async fn get(&self, _request: &Request) -> Result<Response<HttpBody>, TransportError> {
-        todo!("fetch: hyper client, redirects, Range, timeouts")
+    async fn get(&self, request: &Request) -> Result<Response<HttpBody>, TransportError> {
+        let mut url = request.url.clone();
+        for _ in 0..=MAX_REDIRECTS {
+            let uri: Uri = url
+                .parse()
+                .map_err(|_| TransportError::Unsupported(url.clone()))?;
+            let (sender, resp) = self.send(&uri, request).await?;
+            let headers = resp.headers();
+            let status = resp.status();
+            if status.is_redirection()
+                && status != StatusCode::NOT_MODIFIED
+                && let Some(location) = header_str(headers, header::LOCATION)
+            {
+                url = resolve_location(&uri, location);
+                continue;
+            }
+            let content_range =
+                header_str(headers, header::CONTENT_RANGE).and_then(ContentRange::parse);
+            let response = Response {
+                status: status.as_u16(),
+                content_length: header_str(headers, header::CONTENT_LENGTH)
+                    .and_then(|v| v.trim().parse().ok()),
+                content_range,
+                accept_ranges: header_str(headers, header::ACCEPT_RANGES)
+                    .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("bytes"))),
+                etag: header_str(headers, header::ETAG).map(str::to_owned),
+                retry_after: header_str(headers, header::RETRY_AFTER)
+                    .and_then(|v| v.trim().parse().ok())
+                    .map(Duration::from_secs),
+                body: HttpBody {
+                    inner: resp.into_body(),
+                    _sender: sender,
+                },
+            };
+            return Ok(response);
+        }
+        Err(TransportError::Network(format!(
+            "more than {MAX_REDIRECTS} redirects"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_locations_resolve_like_browsers() {
+        let base: Uri = "https://h.example:8443/a/b/file.tar?x=1".parse().unwrap();
+        let cases = [
+            ("http://o/x", "http://o/x"),
+            ("//cdn/x", "https://cdn/x"),
+            ("/root/x", "https://h.example:8443/root/x"),
+            ("sib.tar", "https://h.example:8443/a/b/sib.tar"),
+        ];
+        for (loc, want) in cases {
+            assert_eq!(resolve_location(&base, loc), want, "{loc}");
+        }
     }
 }
