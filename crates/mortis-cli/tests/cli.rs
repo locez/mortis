@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use mortis_plan::{FetchManifest, FetchReport, Outcome};
+use mortis_plan::{FetchManifest, FetchReport, Outcome, ResolvePlan, ResolveStatus};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
@@ -292,4 +292,270 @@ fn json_mode_emits_structured_error_on_failure() {
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     let msg = doc["error"]["message"].as_str().unwrap();
     assert!(msg.contains("mortis-missing.json"), "{doc}");
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &dest);
+        } else {
+            fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+/// Builds a self-contained Portage tree in a temp dir (no host config/VDB).
+fn setup_native_fixture(tag: &str, extra_src_uri: Option<(&str, &[u8])>) -> TempDir {
+    let tmp = TempDir::new(tag);
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portage");
+    copy_tree(&src, &tmp.0);
+    // Remove remote mirrors so dry-run/native tests stay 100% offline.
+    let _ = fs::remove_file(tmp.0.join("etc/portage/mirrors"));
+    fs::write(
+        tmp.0.join("etc/portage/make.conf"),
+        format!(
+            "DISTDIR=\"{}/distfiles\"\nPKGDIR=\"{}/binpkgs\"\nGENTOO_MIRRORS=\"\"\n",
+            tmp.0.display(),
+            tmp.0.display()
+        ),
+    )
+    .unwrap();
+    let repos_conf = tmp.0.join("etc/portage/repos.conf");
+    fs::create_dir_all(&repos_conf).unwrap();
+    fs::write(
+        repos_conf.join("test.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = test\n[test]\nlocation = {}/repo\n",
+            tmp.0.display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(tmp.0.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(tmp.0.join("var/lib/portage")).unwrap();
+    if let Some((url, body)) = extra_src_uri {
+        let pkg = tmp.0.join("repo/dev-libs/delta");
+        let b2 = mortis_store::digest::HashAlgo::Blake2b.hex_digest(body);
+        let s5 = mortis_store::digest::HashAlgo::Sha512.hex_digest(body);
+        fs::write(
+            pkg.join("Manifest"),
+            format!(
+                "DIST delta-1.0.tar.gz {} BLAKE2B {b2} SHA512 {s5}\n",
+                body.len()
+            ),
+        )
+        .unwrap();
+        let ebuild = format!("EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\nSRC_URI=\"{url}\"\n");
+        fs::write(pkg.join("delta-1.0.ebuild"), &ebuild).unwrap();
+        let md5 = mortis_store::digest::HashAlgo::Md5.hex_digest(ebuild.as_bytes());
+        fs::write(
+            tmp.0.join("repo/metadata/md5-cache/dev-libs/delta-1.0"),
+            format!(
+                "DEFINED_PHASES=-\nEAPI=8\nKEYWORDS=amd64\nSLOT=0\nSRC_URI={url}\n_md5_={md5}\n"
+            ),
+        )
+        .unwrap();
+    }
+    tmp
+}
+
+#[test]
+fn native_resolve_and_unsat_end_to_end() {
+    let tmp = setup_native_fixture("resolve", None);
+    let root = tmp.0.to_str().unwrap();
+    let repo_ov = format!("test={}/repo", tmp.0.display());
+
+    // Human -pv output for app-misc/alpha (pulls beta, gamma, live).
+    let human = run(
+        &[
+            "resolve",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/alpha",
+        ],
+        None,
+    );
+    assert_eq!(
+        human.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("[ebuild N   ] app-misc/alpha-1.0"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Total: 4 packages (4 new)"), "{stdout}");
+    assert!(stdout.contains("Resolved in "), "{stdout}");
+
+    // JSON output round-trips ResolvePlan and orders deps before alpha.
+    let json_out = run(
+        &[
+            "resolve",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "--json",
+            "app-misc/alpha",
+        ],
+        None,
+    );
+    assert_eq!(json_out.status.code(), Some(0));
+    let plan = ResolvePlan::from_json(std::str::from_utf8(&json_out.stdout).unwrap()).unwrap();
+    assert!(plan.is_resolved());
+    assert_eq!(plan.actions.len(), 4);
+    assert_eq!(plan.actions.last().unwrap().cpv, "app-misc/alpha-1.0");
+
+    // UNSAT returns exit 1 with structured conflict in --json and human stderr.
+    let unsat_human = run(
+        &[
+            "resolve",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/nope",
+        ],
+        None,
+    );
+    assert_eq!(unsat_human.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&unsat_human.stderr).contains("!!! [missing]"),
+        "stderr: {}",
+        String::from_utf8_lossy(&unsat_human.stderr)
+    );
+
+    let unsat_json = run(
+        &[
+            "resolve",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "--json",
+            "app-misc/nope",
+        ],
+        None,
+    );
+    assert_eq!(unsat_json.status.code(), Some(1));
+    let unsat = ResolvePlan::from_json(std::str::from_utf8(&unsat_json.stdout).unwrap()).unwrap();
+    assert_eq!(unsat.status, ResolveStatus::Unsat);
+    assert!(unsat.conflict.is_some());
+}
+
+#[test]
+fn native_fetch_emit_plan_restricted_and_real_download() {
+    let payload = b"native solver end-to-end payload\n";
+    let mut routes = HashMap::new();
+    routes.insert("/delta-1.0.tar.gz".into(), payload.to_vec());
+    let server = Server::start(routes);
+    let url = format!("{}/delta-1.0.tar.gz", server.base);
+
+    let tmp = setup_native_fixture("native-fetch", Some((&url, payload)));
+    let root = tmp.0.to_str().unwrap();
+    let repo_ov = format!("test={}/repo", tmp.0.display());
+
+    // 1. `--native --emit-plan` emits a valid FetchManifest directly from Rust.
+    let emitted = run(
+        &[
+            "fetch",
+            "--native",
+            "--emit-plan",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "--",
+            "-1",
+            "dev-libs/delta",
+        ],
+        None,
+    );
+    assert_eq!(
+        emitted.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let m = FetchManifest::from_json(std::str::from_utf8(&emitted.stdout).unwrap()).unwrap();
+    assert_eq!(m.distfiles.len(), 1);
+    assert_eq!(m.distfiles[0].filename, "delta-1.0.tar.gz");
+    assert_eq!(m.distfiles[0].uris, [url]);
+
+    // 2. Full pure-Rust solve -> download -> verify into temp --distdir.
+    let distdir = TempDir::new("native-distdir");
+    let fetched = run(
+        &[
+            "fetch",
+            "--solver=native",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "--distdir",
+            distdir.0.to_str().unwrap(),
+            "--json",
+            "--",
+            "-1",
+            "dev-libs/delta",
+        ],
+        None,
+    );
+    assert_eq!(
+        fetched.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let report: FetchReport = serde_json::from_slice(&fetched.stdout).unwrap();
+    assert_eq!(report.items[0].outcome, Outcome::Fetched);
+    assert_eq!(
+        fs::read(distdir.0.join("delta-1.0.tar.gz")).unwrap(),
+        payload
+    );
+
+    // 3. RESTRICT=fetch missing distfile via `--native --dry-run` -> exit 3.
+    let restricted = run(
+        &[
+            "fetch",
+            "--native",
+            "--dry-run",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "--json",
+            "--",
+            "app-misc/alpha",
+        ],
+        None,
+    );
+    assert_eq!(restricted.status.code(), Some(3));
+    let report: FetchReport = serde_json::from_slice(&restricted.stdout).unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.name == "beta-2.0.zip" && i.outcome == Outcome::Restricted)
+    );
 }

@@ -189,30 +189,48 @@ fn format_blocker(b: &PlannedBlocker, style: Style) -> String {
     format!("{tag} {} (from {}){blocked}{state}", b.atom, b.owner)
 }
 
-fn change_plural(c: ChangeKind) -> &'static str {
-    match c {
-        ChangeKind::New => "new",
-        ChangeKind::Upgrade => "upgrades",
-        ChangeKind::Downgrade => "downgrades",
-        ChangeKind::Reinstall => "reinstalls",
-        ChangeKind::NewSlot => "in new slots",
-        ChangeKind::SlotRebuild => "slot rebuilds",
-        ChangeKind::Uninstall => "uninstalls",
+fn change_label(c: ChangeKind, count: usize) -> &'static str {
+    match (c, count == 1) {
+        (ChangeKind::New, _) => "new",
+        (ChangeKind::Upgrade, true) => "upgrade",
+        (ChangeKind::Upgrade, false) => "upgrades",
+        (ChangeKind::Downgrade, true) => "downgrade",
+        (ChangeKind::Downgrade, false) => "downgrades",
+        (ChangeKind::Reinstall, true) => "reinstall",
+        (ChangeKind::Reinstall, false) => "reinstalls",
+        (ChangeKind::NewSlot, true) => "in new slot",
+        (ChangeKind::NewSlot, false) => "in new slots",
+        (ChangeKind::SlotRebuild, true) => "slot rebuild",
+        (ChangeKind::SlotRebuild, false) => "slot rebuilds",
+        (ChangeKind::Uninstall, true) => "uninstall",
+        (ChangeKind::Uninstall, false) => "uninstalls",
     }
 }
 
 fn format_totals(actions: &[PlannedAction]) -> String {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut counts: BTreeMap<u8, (ChangeKind, usize)> = BTreeMap::new();
     let mut binaries = 0usize;
     let mut bytes = 0u64;
     for a in actions {
-        *counts.entry(change_plural(a.change)).or_default() += 1;
+        let key = match a.change {
+            ChangeKind::Upgrade => 0,
+            ChangeKind::Downgrade => 1,
+            ChangeKind::New => 2,
+            ChangeKind::NewSlot => 3,
+            ChangeKind::SlotRebuild => 4,
+            ChangeKind::Reinstall => 5,
+            ChangeKind::Uninstall => 6,
+        };
+        counts.entry(key).or_insert((a.change, 0)).1 += 1;
         if a.kind == ActionKind::Binpkg {
             binaries += 1;
         }
         bytes = bytes.saturating_add(a.download_size);
     }
-    let mut parts: Vec<String> = counts.iter().map(|(k, v)| format!("{v} {k}")).collect();
+    let mut parts: Vec<String> = counts
+        .values()
+        .map(|&(kind, n)| format!("{n} {}", change_label(kind, n)))
+        .collect();
     if binaries > 0 {
         parts.push(format!("{binaries} binary"));
     }
@@ -380,7 +398,9 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Total: 2 packages (1 slot rebuilds, 1 upgrades, 1 binary), Size of downloads: 3.0 MiB"),
+            text.contains(
+                "Total: 2 packages (1 upgrade, 1 slot rebuild, 1 binary), Size of downloads: 3.0 MiB"
+            ),
             "{text}"
         );
         assert!(
