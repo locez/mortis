@@ -1,5 +1,5 @@
 //! Portage `CONFIG_PROTECT`, `CONFIG_PROTECT_MASK`, 3-way MD5/symlink check,
-//! `/var/cache/edb/config` (`confmem`), and `._cfgNNNN_` filename allocation.
+//! `/var/lib/portage/config` (`confmem`), and `._cfgNNNN_` filename allocation.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -70,7 +70,7 @@ pub enum ProtectDecision {
     SkipConfMem,
 }
 
-/// Portage `<EROOT>/var/cache/edb/config` (`confmem`) digest cache.
+/// Portage `<EROOT>/var/lib/portage/config` (`confmem`) digest cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfMem {
     /// Map of image-relative absolute path -> last merged protected MD5.

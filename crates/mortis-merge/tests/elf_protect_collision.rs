@@ -198,6 +198,14 @@ fn sym(path: &str, target: &str) -> ContentsEntry {
     }
 }
 
+fn elf64_so(soname: &str, needed: &[&str]) -> Vec<u8> {
+    build_minimal_elf(true, true, 3, 62, Some(soname), needed, None)
+}
+
+fn elf64_bin(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
+    build_minimal_elf(true, true, 2, 62, None, needed, runpath)
+}
+
 #[test]
 fn elf32_elf64_le_be_scanner_and_needed_elf_2_roundtrip() {
     let dir = fresh_tmp("elf-scan");
@@ -207,29 +215,13 @@ fn elf32_elf64_le_be_scanner_and_needed_elf_2_roundtrip() {
         true,
         true,
         3,
-        62, // EM_X86_64
+        62,
         Some("libfoo.so.1"),
         &["libbar.so.2", "libc.so.6"],
         Some("$ORIGIN:/usr/lib64/custom"),
     );
-    let elf32_le = build_minimal_elf(
-        false,
-        true,
-        3,
-        3, // EM_386
-        Some("libfoo.so.1"),
-        &["libc.so.6"],
-        None,
-    );
-    let elf64_be = build_minimal_elf(
-        true,
-        false,
-        2,
-        21, // EM_PPC64 big-endian
-        None,
-        &["libc.so.6"],
-        None,
-    );
+    let elf32_le = build_minimal_elf(false, true, 3, 3, Some("libfoo.so.1"), &["libc.so.6"], None);
+    let elf64_be = build_minimal_elf(true, false, 2, 21, None, &["libc.so.6"], None);
     let et_rel = build_minimal_elf(true, true, 1, 62, None, &[], None);
 
     write_file(&img.join("usr/lib64/libfoo.so.1.0"), &elf64_le);
@@ -274,17 +266,9 @@ fn linkage_map_and_preserved_libs_full_preserve_and_prune_lifecycle() {
     let reg_path = root.join("var/lib/portage/preserved_libs_registry");
 
     // Live ELF files on disk: libfoo.so.1.0 (needs libdep.so.1), libdep.so.1.0, and consumer.
-    let libdep_bytes = build_minimal_elf(true, true, 3, 62, Some("libdep.so.1"), &[], None);
-    let libfoo_bytes = build_minimal_elf(
-        true,
-        true,
-        3,
-        62,
-        Some("libfoo.so.1"),
-        &["libdep.so.1"],
-        None,
-    );
-    let consumer_bytes = build_minimal_elf(true, true, 2, 62, None, &["libfoo.so.1"], None);
+    let libdep_bytes = elf64_so("libdep.so.1", &[]);
+    let libfoo_bytes = elf64_so("libfoo.so.1", &["libdep.so.1"]);
+    let consumer_bytes = elf64_bin(&["libfoo.so.1"], None);
     write_file(&root.join("usr/lib64/libdep.so.1.0"), &libdep_bytes);
     write_file(&root.join("usr/lib64/libfoo.so.1.0"), &libfoo_bytes);
     symlink("libfoo.so.1.0", root.join("usr/lib64/libfoo.so.1")).unwrap();
@@ -307,16 +291,16 @@ fn linkage_map_and_preserved_libs_full_preserve_and_prune_lifecycle() {
     let lmap = LinkageMap::from_vdb(&vdb).unwrap();
     assert_eq!(lmap.by_cpv.len(), 3);
 
-    // (1) SONAME bump on foo-1.0 -> foo-2.0 preserves BOTH libfoo.so.1.0 and symlink libfoo.so.1!
+    // (1) SONAME bump on foo-1.0 -> foo-2.0 preserves ONLY libfoo.so.1.0 and its
+    //     `basename == soname` symlink (`libfoo.so.1`), never unversioned `.so` or minor links!
     let old_foo = vec![
         obj("/usr/lib64/libfoo.so.1.0", md5_hex(&libfoo_bytes)),
         sym("/usr/lib64/libfoo.so.1", "libfoo.so.1.0"),
+        sym("/usr/lib64/libfoo.so.1.0.0", "libfoo.so.1.0"),
+        sym("/usr/lib64/libfoo.so", "libfoo.so.1.0"),
     ];
     let new_foo = vec![
-        obj(
-            "/usr/lib64/libfoo.so.2.0",
-            "00000000000000000000000000000000",
-        ),
+        obj("/usr/lib64/libfoo.so.2.0", "0".repeat(32)),
         sym("/usr/lib64/libfoo.so.2", "libfoo.so.2.0"),
     ];
     let preserved =
@@ -328,17 +312,11 @@ fn linkage_map_and_preserved_libs_full_preserve_and_prune_lifecycle() {
 
     // (2) Same-SONAME patch upgrade on bar-1.0 -> bar-1.1 (keeps libbar.so.1) preserves NOTHING!
     let old_bar = vec![
-        obj(
-            "/usr/lib64/libbar.so.1.0",
-            "11111111111111111111111111111111",
-        ),
+        obj("/usr/lib64/libbar.so.1.0", "1".repeat(32)),
         sym("/usr/lib64/libbar.so.1", "libbar.so.1.0"),
     ];
     let new_bar = vec![
-        obj(
-            "/usr/lib64/libbar.so.1.1",
-            "22222222222222222222222222222222",
-        ),
+        obj("/usr/lib64/libbar.so.1.1", "2".repeat(32)),
         sym("/usr/lib64/libbar.so.1", "libbar.so.1.1"),
     ];
     assert!(
@@ -431,7 +409,7 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
     assert!(is_protected(&cp, &root.join("etc/env.d/special.conf")));
     assert!(!is_protected(&cp, &root.join("var/lib/data")));
 
-    let confmem_path = root.join("var/cache/edb/config");
+    let confmem_path = root.join("var/lib/portage/config");
     let mut confmem = ConfMem::load(&confmem_path).unwrap();
     assert!(confmem.entries.is_empty());
 
@@ -640,12 +618,11 @@ fn collision_merged_usr_ignore_protect_and_preserved_lib_handoff() {
     // (1) ProtectOwned: blocks foreign + sym-over-dir, allows unowned stray + replacing + ignored + protected,
     //     and routes preserved library into `preserved_lib_handoffs`!
     let rep_po = run(CollisionPolicy::ProtectOwned);
+    fn paths(r: &mortis_merge::collision::CollisionReport) -> Vec<&PathBuf> {
+        r.collisions.iter().map(|c| &c.path).collect()
+    }
     assert_eq!(
-        rep_po
-            .collisions
-            .iter()
-            .map(|c| &c.path)
-            .collect::<Vec<_>>(),
+        paths(&rep_po),
         [
             &root.join("usr/bin/dir_target"),
             &root.join("usr/lib64/libforeign.so")
@@ -670,11 +647,7 @@ fn collision_merged_usr_ignore_protect_and_preserved_lib_handoff() {
     // (2) CollisionProtect: ALSO blocks the unowned stray file (`owner_cpv == None`)!
     let rep_cp = run(CollisionPolicy::CollisionProtect);
     assert_eq!(
-        rep_cp
-            .collisions
-            .iter()
-            .map(|c| &c.path)
-            .collect::<Vec<_>>(),
+        paths(&rep_cp),
         [
             &root.join("usr/bin/dir_target"),
             &root.join("usr/bin/stray"),
@@ -689,4 +662,121 @@ fn collision_merged_usr_ignore_protect_and_preserved_lib_handoff() {
     assert!(rep_none.collisions.is_empty() && rep_none.preserved_lib_handoffs.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn linkage_map_honors_ld_so_conf_includes_runpath_and_merged_usr() {
+    let root = fresh_tmp("ld-so-conf");
+    let vdb = root.join("var/db/pkg");
+
+    // Merged-usr `/lib64 -> usr/lib64`, with `/etc/ld.so.conf` including `ld.so.conf.d/*.conf`.
+    fs::create_dir_all(root.join("usr/lib64")).unwrap();
+    symlink("usr/lib64", root.join("lib64")).unwrap();
+    write_file(
+        &root.join("etc/ld.so.conf"),
+        b"include ld.so.conf.d/*.conf\n",
+    );
+    write_file(&root.join("etc/ld.so.conf.d/00-lib64.conf"), b"/lib64\n");
+
+    let libhidden = elf64_so("libhidden.so.1", &[]);
+    let libint = elf64_so("libint.so.1", &[]);
+    let libsys = elf64_so("libsys.so.1", &["libint.so.1"]);
+    let libpriv = elf64_so("libpriv.so.1", &[]);
+    let app = elf64_bin(&["libhidden.so.1", "libsys.so.1"], None);
+    let tool = elf64_bin(&["libpriv.so.1"], Some("$ORIGIN/../lib"));
+
+    write_file(&root.join("opt/hidden/lib/libhidden.so.1.0"), &libhidden);
+    write_file(&root.join("usr/lib64/libint.so.1.0"), &libint);
+    symlink("libint.so.1.0", root.join("usr/lib64/libint.so.1")).unwrap();
+    write_file(&root.join("usr/lib64/libsys.so.1.0"), &libsys);
+    symlink("libsys.so.1.0", root.join("usr/lib64/libsys.so.1")).unwrap();
+    write_file(&root.join("opt/app/lib/libpriv.so.1.0"), &libpriv);
+    symlink("libpriv.so.1.0", root.join("opt/app/lib/libpriv.so.1")).unwrap();
+    write_file(&root.join("usr/bin/app"), &app);
+    write_file(&root.join("opt/app/bin/tool"), &tool);
+
+    write_file(
+        &vdb.join("dev-libs/bundle-1.0/NEEDED.ELF.2"),
+        concat!(
+            "X86_64;/opt/hidden/lib/libhidden.so.1.0;libhidden.so.1;;;x86_64\n",
+            "X86_64;/usr/lib64/libint.so.1.0;libint.so.1;;;x86_64\n",
+            "X86_64;/usr/lib64/libsys.so.1.0;libsys.so.1;;libint.so.1;x86_64\n",
+            "X86_64;/opt/app/lib/libpriv.so.1.0;libpriv.so.1;;;x86_64\n",
+        )
+        .as_bytes(),
+    );
+    write_file(
+        &vdb.join("app-misc/app-1.0/NEEDED.ELF.2"),
+        b"X86_64;/usr/bin/app;;;libhidden.so.1,libsys.so.1;x86_64\n",
+    );
+    write_file(
+        &vdb.join("app-misc/tool-1.0/NEEDED.ELF.2"),
+        b"X86_64;/opt/app/bin/tool;;$ORIGIN/../lib;libpriv.so.1;x86_64\n",
+    );
+
+    let lmap = LinkageMap::from_vdb(&vdb).unwrap();
+    let old_bundle = vec![
+        obj("/opt/hidden/lib/libhidden.so.1.0", md5_hex(&libhidden)),
+        obj("/usr/lib64/libint.so.1.0", md5_hex(&libint)),
+        sym("/usr/lib64/libint.so.1", "libint.so.1.0"),
+        sym("/usr/lib64/libint.so", "libint.so.1.0"),
+        obj("/usr/lib64/libsys.so.1.0", md5_hex(&libsys)),
+        sym("/usr/lib64/libsys.so.1", "libsys.so.1.0"),
+        sym("/usr/lib64/libsys.so", "libsys.so.1.0"),
+        obj("/opt/app/lib/libpriv.so.1.0", md5_hex(&libpriv)),
+        sym("/opt/app/lib/libpriv.so.1", "libpriv.so.1.0"),
+        sym("/opt/app/lib/libpriv.so", "libpriv.so.1.0"),
+    ];
+    let preserved =
+        lmap.find_preserved_libs(&root, &["dev-libs/bundle-1.0".into()], &old_bundle, &[]);
+    // `/opt/hidden/lib` is NOT in `ld.so.conf` or any consumer RUNPATH -> omitted;
+    // `/usr/lib64` matches `/lib64` in `ld.so.conf` via merged-usr (and `libsys` transitively
+    // pulls intra-pkg `libint`); `/opt/app/lib` matches `tool`'s `$ORIGIN/../lib` RUNPATH;
+    // unversioned `.so` symlinks are NEVER preserved!
+    assert_eq!(
+        preserved,
+        [
+            "/opt/app/lib/libpriv.so.1",
+            "/opt/app/lib/libpriv.so.1.0",
+            "/usr/lib64/libint.so.1",
+            "/usr/lib64/libint.so.1.0",
+            "/usr/lib64/libsys.so.1",
+            "/usr/lib64/libsys.so.1.0",
+        ]
+    );
+
+    let mut reg = PreservedLibRegistry::default();
+    reg.register(
+        "dev-libs/bundle:0".into(),
+        PreservedLibEntry {
+            cpv: "dev-libs/bundle-1.0".into(),
+            counter: 1,
+            paths: vec![
+                "/opt/hidden/lib/libhidden.so.1.0".into(),
+                "/opt/app/lib/libpriv.so.1.0".into(),
+                "/opt/app/lib/libpriv.so.1".into(),
+            ],
+        },
+    );
+    let mut lmap_post = lmap.clone();
+    lmap_post.by_cpv.remove("dev-libs/bundle-1.0");
+    // `libhidden` is outside `app`'s search paths -> unused immediately; `libpriv` still used by `tool`!
+    let unused_now = lmap_post.find_unused_preserved_libs(&reg, &root, &[]);
+    assert_eq!(
+        unused_now.get("dev-libs/bundle-1.0").unwrap(),
+        &vec!["/opt/hidden/lib/libhidden.so.1.0".to_owned()]
+    );
+    // Removing `tool` makes `libpriv` (and its SONAME symlink) unused too.
+    let unused_after =
+        lmap_post.find_unused_preserved_libs(&reg, &root, &["app-misc/tool-1.0".into()]);
+    assert_eq!(
+        unused_after.get("dev-libs/bundle-1.0").unwrap(),
+        &vec![
+            "/opt/app/lib/libpriv.so.1".to_owned(),
+            "/opt/app/lib/libpriv.so.1.0".to_owned(),
+            "/opt/hidden/lib/libhidden.so.1.0".to_owned(),
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

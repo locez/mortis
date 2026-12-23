@@ -440,7 +440,7 @@ fn build_ignore_patterns(config: &MergeConfig) -> Vec<String> {
 
 /// Fnmatch-compatible glob matcher supporting `*`, `?`, and `[...]` / `[!...]`
 /// character classes (matches Python `fnmatch.fnmatch` used by `COLLISION_IGNORE`).
-fn glob_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     glob_match_slice(&pat, &txt)
