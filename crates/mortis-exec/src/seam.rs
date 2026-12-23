@@ -1,0 +1,308 @@
+//! Cordis execution seams: `BuildRunner`, `MergeProvider`, and `ExecEventSink`.
+//!
+//! Owner: `exec` worker. Signatures are the Phase 3A handoff contract;
+//! `BoxFuture` keeps the async seams dyn-compatible for `mortis_kernel::Capabilities`.
+
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use mortis_plan::ExecItemReport;
+
+/// Dyn-safe boxed future returned by async execution seams.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Execution failure returned by build, merge, or orchestration steps.
+#[derive(Debug)]
+pub enum ExecError {
+    /// Subprocess or build phase failed.
+    Build {
+        /// Package CPV.
+        cpv: String,
+        /// Per-package build log path, if captured.
+        log_path: Option<PathBuf>,
+        /// Failure summary (including log tail when available).
+        message: String,
+    },
+    /// Serialized merge, unmerge, or wave finalization failed.
+    Merge {
+        /// Package CPV or `"wave"`.
+        cpv: String,
+        /// Failure summary.
+        message: String,
+    },
+    /// Fetch failure for an action's distfiles or binpkg.
+    Fetch {
+        /// Package CPV.
+        cpv: String,
+        /// Failure summary.
+        message: String,
+    },
+    /// Host I/O or OS error.
+    Io(std::io::Error),
+    /// Execution aborted (signal or invalid state).
+    Aborted(String),
+}
+
+impl fmt::Display for ExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Build {
+                cpv,
+                log_path,
+                message,
+            } => match log_path {
+                Some(p) => write!(
+                    f,
+                    "build failed for {cpv} (log: {}): {message}",
+                    p.display()
+                ),
+                None => write!(f, "build failed for {cpv}: {message}"),
+            },
+            Self::Merge { cpv, message } => write!(f, "merge failed for {cpv}: {message}"),
+            Self::Fetch { cpv, message } => write!(f, "fetch failed for {cpv}: {message}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Aborted(msg) => write!(f, "execution aborted: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ExecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Source ebuild build input for [`BuildRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildTask {
+    /// Package `category/package-version`.
+    pub cpv: String,
+    /// Target `SLOT`.
+    pub slot: String,
+    /// Absolute `.ebuild` path.
+    pub ebuild_path: PathBuf,
+    /// Repository name.
+    pub repo: Option<String>,
+    /// Ebuild `DEFINED_PHASES`.
+    pub defined_phases: Vec<String>,
+    /// Whether `src_test` should run for this package.
+    pub run_tests: bool,
+}
+
+/// Per-job environment overrides computed by the admission controller and FIFO
+/// jobserver.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildEnv {
+    /// Bounded parallelism computed for this build job (respecting existing caps).
+    pub parallel_jobs: usize,
+    /// Path to the FIFO jobserver pipe, if active.
+    pub jobserver_fifo: Option<PathBuf>,
+    /// Extra environment variables to inject into the `ebuild` subprocess.
+    pub env_vars: Vec<(String, String)>,
+}
+
+/// Output of a completed `ebuild ... clean..install` staged build (`${D}` +
+/// `build-info/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedBuild {
+    /// Package CPV.
+    pub cpv: String,
+    /// Target `SLOT`.
+    pub slot: String,
+    /// Absolute `.ebuild` path.
+    pub ebuild_path: PathBuf,
+    /// Staged image directory (`${D}`), if resolved by the runner.
+    pub image_dir: Option<PathBuf>,
+    /// Portage build work directory (`PORTAGE_BUILDDIR`), if resolved.
+    pub build_dir: Option<PathBuf>,
+    /// Per-package build log file path.
+    pub log_path: Option<PathBuf>,
+    /// Build duration in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Input to merge a verified binary package (`.gpkg.tar` / `.tbz2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinpkgMergeTask {
+    /// Package CPV.
+    pub cpv: String,
+    /// Target `SLOT`.
+    pub slot: String,
+    /// Local path to the verified binary package archive.
+    pub pkg_path: PathBuf,
+    /// Binary package `BUILD_ID`, if known.
+    pub build_id: Option<u64>,
+    /// Repository or binhost name.
+    pub repo: Option<String>,
+}
+
+/// Result of merging one ebuild or binpkg.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeOutcome {
+    /// Merge duration in milliseconds.
+    pub elapsed_ms: u64,
+    /// Non-fatal elog/config-protect notices emitted during merge.
+    pub notices: Vec<String>,
+}
+
+/// Summary of a merged package handed to [`MergeProvider::finalize_wave`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedSummary {
+    /// Merged CPV.
+    pub cpv: String,
+    /// Target `SLOT`.
+    pub slot: String,
+    /// Whether this target should be recorded in `@world` (false under `-1`).
+    pub record_world: bool,
+    /// Original target atom string, when explicitly requested.
+    pub world_atom: Option<String>,
+}
+
+/// Seam: source ebuild builder (`ebuild clean..install` in Phase 3A; never
+/// `ebuild merge` / `qmerge`).
+pub trait BuildRunner: Send + Sync {
+    /// Runs `pkg_pretend` for `task`.
+    fn pretend<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>>;
+
+    /// Runs `clean setup unpack prepare configure compile [test] install`.
+    fn build<'a>(
+        &'a self,
+        task: &'a BuildTask,
+        opts: &'a BuildEnv,
+    ) -> BoxFuture<'a, Result<StagedBuild, ExecError>>;
+
+    /// Cleans temporary build state for `task`.
+    fn clean<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>>;
+}
+
+/// Seam: serialized merge/unmerge/wave-finalization provider (Portage `dblink`
+/// helper in Phase 3A; drop-in replaceable by pure-Rust `mortis-merge` in 3B).
+pub trait MergeProvider: Send + Sync {
+    /// Merges a staged source build from `${D}` + `build-info/`.
+    fn merge_ebuild<'a>(
+        &'a self,
+        staged: &'a StagedBuild,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>>;
+
+    /// Merges a verified binary package archive.
+    fn merge_binpkg<'a>(
+        &'a self,
+        task: &'a BinpkgMergeTask,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>>;
+
+    /// Unmerges an installed package (e.g. resolving a blocker).
+    fn unmerge<'a>(&'a self, cpv: &'a str, reason: &'a str)
+    -> BoxFuture<'a, Result<(), ExecError>>;
+
+    /// Runs coalesced post-wave tasks (`env-update`, `ldconfig`, `@world`, `elog`).
+    fn finalize_wave<'a>(
+        &'a self,
+        merged: &'a [MergedSummary],
+    ) -> BoxFuture<'a, Result<(), ExecError>>;
+}
+
+/// Streaming execution progress event for [`ExecEventSink`].
+#[derive(Debug, Clone)]
+pub enum ExecEvent<'a> {
+    /// Upfront `pkg_pretend` batch started for `count` ebuilds.
+    PretendStarted {
+        /// Number of ebuilds declaring `pretend`.
+        count: usize,
+    },
+    /// Upfront `pkg_pretend` batch finished.
+    PretendFinished {
+        /// Elapsed milliseconds.
+        elapsed_ms: u64,
+    },
+    /// Per-package fetch started.
+    FetchStarted {
+        /// Package CPV.
+        cpv: &'a str,
+    },
+    /// Per-package fetch progress (cumulative bytes).
+    FetchProgress {
+        /// Package CPV.
+        cpv: &'a str,
+        /// Bytes transferred so far.
+        bytes: u64,
+    },
+    /// Per-package fetch finished.
+    FetchFinished {
+        /// Package CPV.
+        cpv: &'a str,
+        /// Whether fetch succeeded.
+        ok: bool,
+    },
+    /// Package queued waiting for admission gates or dependencies.
+    BuildQueued {
+        /// Package CPV.
+        cpv: &'a str,
+    },
+    /// Parallel build started.
+    BuildStarted {
+        /// Package CPV.
+        cpv: &'a str,
+        /// Parallelism allocated to this build.
+        parallel_jobs: usize,
+    },
+    /// Parallel build finished.
+    BuildFinished {
+        /// Package CPV.
+        cpv: &'a str,
+        /// Whether build succeeded.
+        ok: bool,
+        /// Elapsed milliseconds.
+        elapsed_ms: u64,
+    },
+    /// Waiting for active builds to drain to 0 before a barrier merge.
+    BarrierWaiting {
+        /// Barrier package CPV.
+        cpv: &'a str,
+        /// Number of in-flight builds being drained.
+        active_builds: usize,
+    },
+    /// Drain barrier completed; normal admissions resuming.
+    BarrierReleased {
+        /// Barrier package CPV.
+        cpv: &'a str,
+    },
+    /// Serialized merge started.
+    MergeStarted {
+        /// Package CPV.
+        cpv: &'a str,
+    },
+    /// Serialized merge finished.
+    MergeFinished {
+        /// Item outcome report.
+        item: &'a ExecItemReport,
+    },
+    /// Package unmerge finished.
+    UnmergeFinished {
+        /// Item outcome report.
+        item: &'a ExecItemReport,
+    },
+    /// Whole wave summary.
+    WaveSummary {
+        /// Merged count.
+        merged: usize,
+        /// Unmerged count.
+        unmerged: usize,
+        /// Skipped count.
+        skipped: usize,
+        /// Failed count.
+        failed: usize,
+        /// Total wave elapsed milliseconds.
+        elapsed_ms: u64,
+    },
+}
+
+/// Seam: consumer of live execution progress events (TTY status, NDJSON, silent).
+pub trait ExecEventSink: Send + Sync {
+    /// Receives one progress event.
+    fn event(&self, event: &ExecEvent<'_>);
+}

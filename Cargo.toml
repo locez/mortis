@@ -18,6 +18,7 @@ mortis-plan = { path = "crates/mortis-plan" }
 mortis-store = { path = "crates/mortis-store" }
 mortis-fetch = { path = "crates/mortis-fetch" }
 mortis-solver = { path = "crates/mortis-solver" }
+mortis-exec = { path = "crates/mortis-exec" }
 
 serde = { version = "=1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }

@@ -3,18 +3,22 @@
 
 use std::fmt;
 
+mod exec;
 mod manifest;
 mod report;
 mod resolve;
 
+pub use exec::{ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary};
 pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
 pub use resolve::{
-    ActionKind, BlockerKind, ChangeKind, ConflictReason, ConflictReport, PlannedAction,
-    PlannedBlocker, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, UseFlagState,
+    ActionKind, BlockerKind, ChangeKind, ConflictReason, ConflictReport, DepEdgeKind, KeywordTag,
+    PlannedAction, PlannedBlocker, PlannedDep, RebuildCause, ResolvePlan, ResolveRequest,
+    ResolveStats, ResolveStatus, SkippedUpdate, UseFlagState,
 };
 
-/// Wire schema version of [`FetchManifest`], [`FetchReport`], and [`ResolvePlan`].
+/// Wire schema version of [`FetchManifest`], [`FetchReport`], [`ResolvePlan`],
+/// and [`ExecReport`].
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Seam: anything that can produce a [`FetchManifest`].
@@ -146,6 +150,7 @@ mod tests {
                 change: ChangeKind::SlotRebuild,
                 cpv: "dev-libs/foo-2.0".into(),
                 old_cpv: Some("dev-libs/foo-1.0".into()),
+                old_repo: Some("gentoo".into()),
                 slot: "0".into(),
                 subslot: Some("2".into()),
                 repo: Some("gentoo".into()),
@@ -160,6 +165,16 @@ mod tests {
                     masked: false,
                 }],
                 download_size: 4096,
+                keyword_tag: Some(KeywordTag::Testing),
+                in_world: true,
+                in_system: false,
+                defined_phases: vec!["compile".into(), "install".into()],
+                ebuild_path: Some("/var/db/repos/gentoo/dev-libs/foo/foo-2.0.ebuild".into()),
+                deps: vec![PlannedDep {
+                    target_index: 0,
+                    kind: DepEdgeKind::Rdepend,
+                    satisfied_by_vdb: true,
+                }],
             }],
             blockers: vec![PlannedBlocker {
                 kind: BlockerKind::Soft,
@@ -177,6 +192,21 @@ mod tests {
                 vdb_pkgs: 1373,
                 repo_pkgs: 34000,
             },
+            skipped_updates: vec![SkippedUpdate {
+                cp_slot: "app-i18n/librime-lua:0".into(),
+                selected: "app-i18n/librime-lua-20250707183812".into(),
+                skipped: "app-i18n/librime-lua-20261129110132".into(),
+                reason: "unsatisfied dependencies".into(),
+                required_atom: Some(">=app-i18n/librime-1.18:0=".into()),
+                candidates: vec!["app-i18n/librime-1.18.0::gentoo (masked by: ~amd64)".into()],
+            }],
+            rebuild_causes: vec![RebuildCause {
+                trigger_cpv: "app-i18n/opencc-1.4.2".into(),
+                trigger_slot: "0/1.4".into(),
+                rebuilt: vec!["app-i18n/librime-1.16.1-r1".into()],
+            }],
+            use_expand: vec!["L10N".into(), "PYTHON_TARGETS".into()],
+            use_expand_hidden: vec!["ABI_X86".into()],
         };
         assert!(plan.is_resolved());
         let json = serde_json::to_string(&plan).unwrap();
@@ -184,6 +214,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["status"], "resolved");
         assert_eq!(v["actions"][0]["change"], "slot_rebuild");
+        assert_eq!(v["actions"][0]["keyword_tag"], "testing");
+        assert_eq!(v["actions"][0]["deps"][0]["kind"], "rdepend");
         assert_eq!(v["blockers"][0]["kind"], "soft");
 
         let unsat = ResolvePlan {
@@ -199,6 +231,10 @@ mod tests {
                 hints: vec!["enable +a".into()],
             }),
             stats: ResolveStats::default(),
+            skipped_updates: Vec::new(),
+            rebuild_causes: Vec::new(),
+            use_expand: Vec::new(),
+            use_expand_hidden: Vec::new(),
         };
         assert!(!unsat.is_resolved());
         assert_eq!(
@@ -209,6 +245,57 @@ mod tests {
         assert!(matches!(
             ResolvePlan::from_json(&bad),
             Err(PlanError::Schema { found: 9 })
+        ));
+    }
+
+    #[test]
+    fn exec_options_and_report_round_trip() {
+        let opts = ExecOptions {
+            jobs: 4,
+            load_average: Some(12.5),
+            keep_going: true,
+            ..ExecOptions::default()
+        };
+        let opts_again: ExecOptions =
+            serde_json::from_str(&serde_json::to_string(&opts).unwrap()).unwrap();
+        assert_eq!(opts, opts_again);
+
+        let ok = ExecReport {
+            schema_version: SCHEMA_VERSION,
+            dry_run: false,
+            items: vec![ExecItemReport {
+                kind: ActionKind::Ebuild,
+                cpv: "app-misc/hello-2.12.3".into(),
+                slot: "0".into(),
+                outcome: ExecItemOutcome::Merged,
+                barrier: false,
+                log_path: Some("/var/tmp/mortis/hello.log".into()),
+                elapsed_ms: 850,
+                message: None,
+            }],
+            summary: ExecSummary {
+                planned: 0,
+                merged: 1,
+                unmerged: 0,
+                skipped: 0,
+                failed: 0,
+                elapsed_ms: 900,
+            },
+            aborted: false,
+        };
+        assert!(ok.is_success());
+        let json = serde_json::to_string(&ok).unwrap();
+        assert_eq!(ExecReport::from_json(&json).unwrap(), ok);
+        let mut failed = ok.clone();
+        failed.aborted = true;
+        assert!(!failed.is_success());
+        failed.aborted = false;
+        failed.items[0].outcome = ExecItemOutcome::Failed;
+        assert!(!failed.is_success());
+        let bad = json.replace("\"schema_version\":1", "\"schema_version\":3");
+        assert!(matches!(
+            ExecReport::from_json(&bad),
+            Err(PlanError::Schema { found: 3 })
         ));
     }
 

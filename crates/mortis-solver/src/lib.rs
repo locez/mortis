@@ -209,6 +209,10 @@ fn resolve_internal(
                 warnings: base_warnings,
                 conflict: None,
                 stats,
+                skipped_updates: Vec::new(),
+                rebuild_causes: Vec::new(),
+                use_expand: Vec::new(),
+                use_expand_hidden: Vec::new(),
             },
             Some(dag::OrderedPlan {
                 actions: Vec::new(),
@@ -236,6 +240,10 @@ fn resolve_internal(
                 warnings,
                 conflict: None,
                 stats,
+                skipped_updates: Vec::new(),
+                rebuild_causes: Vec::new(),
+                use_expand: Vec::new(),
+                use_expand_hidden: Vec::new(),
             };
             (plan, Some(ordered))
         }
@@ -251,6 +259,10 @@ fn resolve_internal(
                     warnings: base_warnings,
                     conflict: Some(conflict),
                     stats,
+                    skipped_updates: Vec::new(),
+                    rebuild_causes: Vec::new(),
+                    use_expand: Vec::new(),
+                    use_expand_hidden: Vec::new(),
                 },
                 None,
             )

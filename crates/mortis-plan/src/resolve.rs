@@ -1,5 +1,7 @@
 //! `ResolveRequest` / `ResolvePlan`: Phase 2 wire contract for `mortis resolve`.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{PlanError, SCHEMA_VERSION};
@@ -117,6 +119,51 @@ pub struct UseFlagState {
     pub masked: bool,
 }
 
+/// Portage keyword/unmask badge rendered in the action bracket (`~`/`#`/`*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeywordTag {
+    /// Accepted via testing keyword (`~arch`), rendered as `~`.
+    Testing,
+    /// Matched `package.mask` and explicitly unmasked, rendered as `#`.
+    Unmasked,
+    /// Accepted via `**` (missing keyword), rendered as `*`.
+    MissingKeyword,
+}
+
+/// Dependency or blocker class on a [`PlannedDep`] edge in the solved DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DepEdgeKind {
+    /// Build-time host dependency (`BDEPEND`).
+    Bdepend,
+    /// Build-time target dependency (`DEPEND`).
+    Depend,
+    /// Install-time host dependency (`IDEPEND`).
+    Idepend,
+    /// Runtime dependency (`RDEPEND`).
+    Rdepend,
+    /// Post-merge dependency (`PDEPEND`).
+    Pdepend,
+    /// Hard blocker (`!!`).
+    HardBlocker,
+    /// Soft blocker (`!`).
+    SoftBlocker,
+}
+
+/// One typed dependency/blocker edge from an action to another action in
+/// [`ResolvePlan::actions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedDep {
+    /// Index of the target action inside [`ResolvePlan::actions`].
+    pub target_index: usize,
+    /// Portage dependency or blocker class.
+    pub kind: DepEdgeKind,
+    /// Whether an already-installed VDB package currently satisfies this edge.
+    #[serde(default)]
+    pub satisfied_by_vdb: bool,
+}
+
 /// One action in topological execution order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedAction {
@@ -129,6 +176,9 @@ pub struct PlannedAction {
     /// Replaced installed CPV, if any.
     #[serde(default)]
     pub old_cpv: Option<String>,
+    /// Replaced installed package's repository, if any.
+    #[serde(default)]
+    pub old_repo: Option<String>,
     /// Target `SLOT`.
     pub slot: String,
     /// Target `SUBSLOT`, when present.
@@ -146,6 +196,25 @@ pub struct PlannedAction {
     /// Estimated download size in bytes.
     #[serde(default)]
     pub download_size: u64,
+    /// Keyword/unmask badge (`~`, `#`, `*`) matching Portage's action column.
+    #[serde(default)]
+    pub keyword_tag: Option<KeywordTag>,
+    /// True if the package is in `@world` (`@selected ∪ @system ∪ @profile`) or
+    /// an explicit target.
+    #[serde(default)]
+    pub in_world: bool,
+    /// True if the package is in `@system` (also drives Phase 3A `merge-wait`).
+    #[serde(default)]
+    pub in_system: bool,
+    /// Ebuild `DEFINED_PHASES` (e.g. `["pretend", "compile", "install"]`).
+    #[serde(default)]
+    pub defined_phases: Vec<String>,
+    /// Absolute `.ebuild` path for source builds (`ebuild <path> ...`).
+    #[serde(default)]
+    pub ebuild_path: Option<PathBuf>,
+    /// Solved 5-class dependency and blocker edges into [`ResolvePlan::actions`].
+    #[serde(default)]
+    pub deps: Vec<PlannedDep>,
 }
 
 /// Severity of a Portage blocker atom.
@@ -233,6 +302,39 @@ pub struct ResolveStats {
     pub repo_pkgs: usize,
 }
 
+/// A higher visible version that was skipped during `-u` because its
+/// dependencies could not be satisfied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedUpdate {
+    /// `category/package:slot` whose update was skipped.
+    pub cp_slot: String,
+    /// Currently selected (installed) CPV.
+    pub selected: String,
+    /// Higher visible CPV that was skipped.
+    pub skipped: String,
+    /// Concise summary reason (e.g. `"unsatisfied dependencies"`).
+    pub reason: String,
+    /// Failing dependency atom string, if identified.
+    #[serde(default)]
+    pub required_atom: Option<String>,
+    /// Candidate rejection details (e.g. masked by keyword/mask/license).
+    #[serde(default)]
+    pub candidates: Vec<String>,
+}
+
+/// Upstream sub-slot change that triggered one or more [`ChangeKind::SlotRebuild`]
+/// actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildCause {
+    /// Triggering upstream CPV (e.g. `app-i18n/opencc-1.4.2`).
+    pub trigger_cpv: String,
+    /// Triggering `slot/subslot` (e.g. `0/1.4`).
+    pub trigger_slot: String,
+    /// Rebuilt consumer CPVs.
+    #[serde(default)]
+    pub rebuilt: Vec<String>,
+}
+
 /// Result of one `mortis resolve` run (`schema_version = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvePlan {
@@ -255,6 +357,19 @@ pub struct ResolvePlan {
     /// Timing and scale statistics.
     #[serde(default)]
     pub stats: ResolveStats,
+    /// Higher visible updates skipped due to unsatisfied dependencies.
+    #[serde(default)]
+    pub skipped_updates: Vec<SkippedUpdate>,
+    /// Upstream sub-slot changes causing [`ChangeKind::SlotRebuild`] actions.
+    #[serde(default)]
+    pub rebuild_causes: Vec<RebuildCause>,
+    /// Active `USE_EXPAND` variable names (e.g. `L10N`, `PYTHON_TARGETS`) for
+    /// Portage-style grouped USE rendering.
+    #[serde(default)]
+    pub use_expand: Vec<String>,
+    /// Active `USE_EXPAND_HIDDEN` variable names (hidden unless a flag changed).
+    #[serde(default)]
+    pub use_expand_hidden: Vec<String>,
 }
 
 impl ResolvePlan {

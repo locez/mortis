@@ -1,2 +1,3 @@
 /target
 /.cooldown-cache.json
+__pycache__/
