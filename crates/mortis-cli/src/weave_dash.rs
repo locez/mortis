@@ -1,5 +1,5 @@
-//! 4-line live ANSI TTY dashboard state, speed estimation, and width-safe
-//! truncation for `mortis weave` (zero external deps, zero `unsafe`).
+//! Multi-line vertical-tree live ANSI TTY dashboard state, speed estimation,
+//! and width-safe truncation for `mortis weave` (zero external deps, zero `unsafe`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -247,7 +247,7 @@ pub(crate) fn clear_dashboard(out: &mut impl Write, rendered: &mut usize) {
     *rendered = 0;
 }
 
-/// Redraws the 4-line dashboard cleanly below any permanent milestone lines.
+/// Redraws the live dashboard cleanly below any permanent milestone lines.
 pub(crate) fn draw_dashboard(
     out: &mut impl Write,
     s: &mut LiveState,
@@ -268,20 +268,25 @@ pub(crate) fn draw_dashboard(
     s.last_draw = Some(now);
 }
 
-/// Formats all 4 width-clipped live dashboard lines (pure function for tests).
+/// Formats all width-clipped live dashboard lines (dynamic vertical tree for
+/// active fetches & parallel builds; pure function for tests).
 pub(crate) fn dashboard_lines(
     s: &LiveState,
     now: Instant,
     style: Style,
     cols: usize,
-) -> [String; 4] {
+) -> Vec<String> {
     let limit = cols.saturating_sub(1);
-    [
-        clip_ansi(&progress_line(s, now, style), limit),
-        clip_ansi(&fetch_line(s, now, style), limit),
-        clip_ansi(&build_line(s, now, style), limit),
-        clip_ansi(&merge_line(s, now, style), limit),
-    ]
+    let mut lines = Vec::with_capacity(4 + s.active_files.len() + s.building.len());
+    lines.push(clip_ansi(&progress_line(s, now, style), limit));
+    push_fetch_lines(&mut lines, s, now, style, limit);
+    push_build_lines(&mut lines, s, now, style, limit);
+    lines.push(clip_ansi(&merge_line(s, now, style), limit));
+    lines
+}
+
+fn tree_branch(is_last: bool, style: Style) -> String {
+    style.paint("2", if is_last { "  └─ " } else { "  ├─ " })
 }
 
 fn row_label(name: &str, code: &str, style: Style) -> String {
@@ -343,68 +348,128 @@ fn progress_line(s: &LiveState, now: Instant, style: Style) -> String {
     )
 }
 
-fn fetch_line(s: &LiveState, now: Instant, style: Style) -> String {
+fn push_fetch_lines(
+    out: &mut Vec<String>,
+    s: &LiveState,
+    now: Instant,
+    style: Style,
+    limit: usize,
+) {
     let pfx = row_label("Fetch", "36;1", style);
     if s.active_files.is_empty() {
-        if s.fetched_files.is_empty() {
-            return format!("{pfx}{}", style.paint("2", "idle"));
-        }
-        let n = s.fetched_files.len();
-        let noun = if n == 1 { "file" } else { "files" };
-        return format!("{pfx}{}", style.paint("32", &format!("done ({n} {noun})")));
+        let status = if s.fetched_files.is_empty() {
+            style.paint("2", "idle")
+        } else {
+            let n = s.fetched_files.len();
+            let noun = if n == 1 { "file" } else { "files" };
+            style.paint("32", &format!("done ({n} {noun})"))
+        };
+        out.push(clip_ansi(&format!("{pfx}{status}"), limit));
+        return;
     }
     let badge = style.paint("36;1", &format!("[{} active]", s.active_files.len()));
-    let mut items: Vec<String> = s
-        .active_files
-        .iter()
-        .take(3)
-        .map(|(name, f)| {
-            let short = short_filename(name, 30);
-            let xfer = format_transfer(f.bytes, f.total);
-            let rate = f.effective_rate(now);
-            if rate >= 1024.0 {
-                format!(
-                    "{short} {} {}",
-                    style.paint("36", &xfer),
-                    style.paint("2", &format!("({}/s)", human_bytes(rate as u64)))
-                )
-            } else {
-                format!("{short} {}", style.paint("36", &xfer))
-            }
-        })
-        .collect();
-    let extra = s.active_files.len().saturating_sub(3);
-    if extra > 0 {
-        items.push(style.paint("2", &format!("+{extra}")));
-    }
-    format!("{pfx}{badge}  {}", items.join(&style.paint("2", " | ")))
-}
+    out.push(clip_ansi(&format!("{pfx}{badge}"), limit));
 
-fn build_line(s: &LiveState, now: Instant, style: Style) -> String {
-    let pfx = row_label("Build", "36;1", style);
-    let badge_text = format!("[{}/{} jobs]", s.building.len(), s.max_jobs);
-    if s.building.is_empty() {
-        return format!(
-            "{pfx}{}  {}",
-            style.paint("2", &badge_text),
-            style.paint("2", "idle")
-        );
-    }
-    let badge = style.paint("36;1", &badge_text);
-    let mut active: Vec<(&String, &ActiveBuild)> = s.building.iter().collect();
-    active.sort_by(|(ca, ba), (cb, bb)| ba.started_at.cmp(&bb.started_at).then_with(|| ca.cmp(cb)));
-    let jobs: Vec<String> = active
-        .into_iter()
-        .map(|(cpv, b)| {
-            let elapsed = format_secs_short(now.saturating_duration_since(b.started_at));
+    const MAX_SHOWN: usize = 6;
+    let shown: Vec<(&String, &ActiveFile)> = s.active_files.iter().take(MAX_SHOWN).collect();
+    let extra = s.active_files.len().saturating_sub(shown.len());
+    let max_name = limit.saturating_sub(34).max(16);
+    let col_w = shown
+        .iter()
+        .map(|(n, _)| n.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(max_name)
+        .max(24.min(max_name));
+
+    for (idx, (name, f)) in shown.iter().enumerate() {
+        let is_last = extra == 0 && idx + 1 == shown.len();
+        let short = short_filename(name, col_w);
+        let pad = " ".repeat(col_w.saturating_sub(short.chars().count()) + 2);
+        let xfer = format_transfer(f.bytes, f.total);
+        let rate = f.effective_rate(now);
+        let detail = if rate >= 1024.0 {
             format!(
                 "{} {}",
-                style.paint("32", short_pkg(cpv)),
-                style.paint("2", &format!("({elapsed})"))
+                style.paint("36", &xfer),
+                style.paint("2", &format!("({}/s)", human_bytes(rate as u64)))
             )
-        })
+        } else {
+            style.paint("36", &xfer)
+        };
+        out.push(clip_ansi(
+            &format!("{}{short}{pad}{detail}", tree_branch(is_last, style)),
+            limit,
+        ));
+    }
+    if extra > 0 {
+        out.push(clip_ansi(
+            &format!(
+                "{}{}",
+                tree_branch(true, style),
+                style.paint("2", &format!("+{extra} more"))
+            ),
+            limit,
+        ));
+    }
+}
+
+fn push_build_lines(
+    out: &mut Vec<String>,
+    s: &LiveState,
+    now: Instant,
+    style: Style,
+    limit: usize,
+) {
+    let pfx = row_label("Build", "36;1", style);
+    if s.building.is_empty() {
+        out.push(clip_ansi(
+            &format!("{pfx}{}", style.paint("2", "idle")),
+            limit,
+        ));
+        return;
+    }
+    let badge = style.paint(
+        "36;1",
+        &format!("[{}/{} jobs]", s.building.len(), s.max_jobs),
+    );
+    out.push(clip_ansi(&format!("{pfx}{badge}"), limit));
+
+    let mut active: Vec<(&String, &ActiveBuild)> = s.building.iter().collect();
+    active.sort_by(|(ca, ba), (cb, bb)| ba.started_at.cmp(&bb.started_at).then_with(|| ca.cmp(cb)));
+    let elapsed_strs: Vec<String> = active
+        .iter()
+        .map(|(_, b)| format_secs_short(now.saturating_duration_since(b.started_at)))
         .collect();
-    format!("{pfx}{badge}  {}", jobs.join(&style.paint("2", " | ")))
+    let time_w = elapsed_strs
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(3)
+        .max(3);
+    let max_name = limit.saturating_sub(7 + time_w).max(16);
+    let col_w = active
+        .iter()
+        .map(|(c, _)| c.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(max_name)
+        .max(32.min(max_name));
+
+    for (idx, ((cpv, _), elapsed)) in active.iter().zip(&elapsed_strs).enumerate() {
+        let is_last = idx + 1 == active.len();
+        let name = short_filename(cpv, col_w);
+        let pad = " ".repeat(col_w.saturating_sub(name.chars().count()) + 2);
+        out.push(clip_ansi(
+            &format!(
+                "{}{}{pad}{}",
+                tree_branch(is_last, style),
+                style.paint("32", &name),
+                style.paint("2", &format!("{elapsed:>time_w$}"))
+            ),
+            limit,
+        ));
+    }
 }
 
 fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
@@ -428,10 +493,6 @@ fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
         );
     }
     format!("{pfx}{}", style.paint("2", "idle"))
-}
-
-fn short_pkg(cpv: &str) -> &str {
-    cpv.rsplit_once('/').map_or(cpv, |(_, pf)| pf)
 }
 
 fn short_filename(name: &str, max_chars: usize) -> String {

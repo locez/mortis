@@ -1,4 +1,4 @@
-//! Output rendering for `mortis weave`: `ExecEventSink` providers (4-line
+//! Output rendering for `mortis weave`: `ExecEventSink` providers (vertical-tree
 //! live ANSI TTY dashboard on stderr with 250ms ticker, plain lines when
 //! non-TTY, NDJSON event stream on stdout) and final `ExecReport` rendering
 //! (including dry-run barrier plan and per-package failure log path + tail).
@@ -26,7 +26,7 @@ const REDRAW: Duration = Duration::from_millis(100);
 /// Background ticker interval so elapsed times and download speeds tick smoothly.
 const TICK: Duration = Duration::from_millis(250);
 
-/// Capability handle controlling the live 4-line TTY dashboard and 250ms ticker.
+/// Capability handle controlling the live vertical-tree TTY dashboard and 250ms ticker.
 #[derive(Clone)]
 pub(crate) struct LiveDashboard(Arc<Human>);
 

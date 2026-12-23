@@ -11,15 +11,15 @@ const PLAIN: Style = Style::new(false);
 const ANSI: Style = Style::new(true);
 
 #[test]
-fn four_line_dashboard_shows_progress_fetch_speed_parallel_builds_and_merge() {
+fn vertical_tree_dashboard_shows_progress_fetch_tree_build_tree_and_merge() {
     let t0 = Instant::now();
-    let mut s = LiveState::new(32, 4, t0);
+    let mut s = LiveState::new(16, 4, t0);
 
-    // 2 merged packages
-    for cpv in ["sys-devel/autoconf-2.72", "sys-devel/automake-1.18"] {
+    // 6 merged packages
+    for i in 0..6 {
         let item = ExecItemReport {
             kind: ActionKind::Ebuild,
-            cpv: cpv.into(),
+            cpv: format!("sys-devel/pkg-{i}-1.0"),
             slot: "0".into(),
             outcome: ExecItemOutcome::Merged,
             barrier: false,
@@ -31,7 +31,7 @@ fn four_line_dashboard_shows_progress_fetch_speed_parallel_builds_and_merge() {
     }
 
     // 2 active downloads with streaming speed (5s window ending at `now`)
-    let now = t0 + Duration::from_secs(12);
+    let now = t0 + Duration::from_secs(54);
     let mib = 1024 * 1024;
     s.apply(
         &ExecEvent::FetchProgress {
@@ -64,12 +64,12 @@ fn four_line_dashboard_shows_progress_fetch_speed_parallel_builds_and_merge() {
         now,
     );
 
-    // 4 parallel builds started at staggered times
+    // 4 parallel builds started at staggered times (oldest first in tree)
     for (cpv, age) in [
-        ("app-i18n/fcitx-5.1.23", 12),
-        ("app-i18n/opencc-1.4.2", 8),
-        ("net-fs/samba-4.24.11", 4),
-        ("app-containers/runc-1.5.3", 2),
+        ("app-text/doxygen-1.16.1", 54),
+        ("app-shells/atuin-18.29.0", 51),
+        ("sci-ml/llama-cpp-0_pre13269", 25),
+        ("net-fs/cifs-utils-7.9", 10),
     ] {
         s.apply(
             &ExecEvent::BuildStarted {
@@ -87,41 +87,71 @@ fn four_line_dashboard_shows_progress_fetch_speed_parallel_builds_and_merge() {
         now - Duration::from_millis(1200),
     );
 
-    let plain = dashboard_lines(&s, now, PLAIN, 140);
+    // 4 section lines + 2 fetch children + 4 build children = 10 lines
+    let plain = dashboard_lines(&s, now, PLAIN, 120);
+    assert_eq!(plain.len(), 10, "{plain:#?}");
     for line in &plain {
         assert!(!line.contains('\x1b'), "plain must omit ANSI: {line}");
-        assert!(visible_len(line) < 140, "line exceeded width: {line}");
+        assert!(visible_len(line) < 120, "line exceeded width: {line}");
     }
     assert!(plain[0].starts_with("Progress ["), "{}", plain[0]);
-    assert!(plain[0].contains("2/32 merged"), "{}", plain[0]);
+    assert!(plain[0].contains("6/16 merged"), "{}", plain[0]);
     assert!(plain[0].contains("0 failed"), "{}", plain[0]);
-    assert!(plain[0].contains("12s"), "{}", plain[0]);
+    assert!(plain[0].contains("54s"), "{}", plain[0]);
 
-    assert!(plain[1].contains("Fetch    [2 active]"), "{}", plain[1]);
+    assert_eq!(plain[1], "Fetch    [2 active]");
     assert!(
-        plain[1].contains("NVIDIA-Linux.run 142/328 MiB (28.4 MiB/s)"),
-        "{}",
-        plain[1]
-    );
-    assert!(
-        plain[1].contains("firefox-bin.tar.xz 41/89 MiB"),
-        "{}",
-        plain[1]
-    );
-
-    assert!(plain[2].contains("Build    [4/4 jobs]"), "{}", plain[2]);
-    assert!(
-        plain[2].contains(
-            "fcitx-5.1.23 (12s) | opencc-1.4.2 (8s) | samba-4.24.11 (4s) | runc-1.5.3 (2s)"
-        ),
+        plain[2].starts_with("  ├─ NVIDIA-Linux.run"),
         "{}",
         plain[2]
     );
+    assert!(
+        plain[2].contains("142/328 MiB (28.4 MiB/s)"),
+        "{}",
+        plain[2]
+    );
+    assert!(
+        plain[3].starts_with("  └─ firefox-bin.tar.xz"),
+        "{}",
+        plain[3]
+    );
+    assert!(plain[3].contains("41/89 MiB"), "{}", plain[3]);
 
-    assert_eq!(plain[3], "Merge    merging dev-libs/libmspack-1.12 (1.2s)");
+    assert_eq!(plain[4], "Build    [4/4 jobs]");
+    assert!(
+        plain[5].starts_with("  ├─ app-text/doxygen-1.16.1") && plain[5].ends_with("54s"),
+        "{}",
+        plain[5]
+    );
+    assert!(
+        plain[6].starts_with("  ├─ app-shells/atuin-18.29.0") && plain[6].ends_with("51s"),
+        "{}",
+        plain[6]
+    );
+    assert!(
+        plain[7].starts_with("  ├─ sci-ml/llama-cpp-0_pre13269") && plain[7].ends_with("25s"),
+        "{}",
+        plain[7]
+    );
+    assert!(
+        plain[8].starts_with("  └─ net-fs/cifs-utils-7.9") && plain[8].ends_with("10s"),
+        "{}",
+        plain[8]
+    );
+    // Elapsed columns align vertically across all 4 parallel build rows.
+    let col = plain[5].len();
+    assert_eq!(plain[6].len(), col);
+    assert_eq!(plain[7].len(), col);
+    assert_eq!(plain[8].len(), col);
 
-    // Colored mode wraps bar/badges/labels in ANSI and still respects width
-    let colored = dashboard_lines(&s, now, ANSI, 140);
+    assert_eq!(plain[9], "Merge    merging dev-libs/libmspack-1.12 (1.2s)");
+
+    // Colored mode wraps bar/badges/tree branches/labels in ANSI and still respects width
+    let colored = dashboard_lines(&s, now, ANSI, 120);
+    assert_eq!(colored.len(), 10);
+    for line in &colored {
+        assert!(visible_len(line) < 120, "colored exceeded width: {line}");
+    }
     assert!(colored[0].contains("\x1b[32;1m"), "{}", colored[0]);
     assert!(
         colored[1].contains("\x1b[36;1m[2 active]\x1b[0m"),
@@ -129,37 +159,39 @@ fn four_line_dashboard_shows_progress_fetch_speed_parallel_builds_and_merge() {
         colored[1]
     );
     assert!(
-        colored[2].contains("\x1b[36;1m[4/4 jobs]\x1b[0m"),
+        colored[4].contains("\x1b[36;1m[4/4 jobs]\x1b[0m"),
         "{}",
-        colored[2]
+        colored[4]
     );
+    assert!(colored[5].contains("\x1b[2m  ├─ \x1b[0m"), "{}", colored[5]);
+    assert!(colored[8].contains("\x1b[2m  └─ \x1b[0m"), "{}", colored[8]);
     assert!(
-        colored[3].contains("\x1b[32;1mmerging\x1b[0m"),
+        colored[9].contains("\x1b[32;1mmerging\x1b[0m"),
         "{}",
-        colored[3]
+        colored[9]
     );
 
-    // Finish downloads, clear merge, show barrier + `done (2 files)`
-    s.apply(
-        &ExecEvent::FetchProgress {
-            cpv: "x11-drivers/nvidia-drivers-595",
-            name: "NVIDIA-Linux.run",
-            bytes: 328 * mib,
-            total: Some(328 * mib),
-            done: true,
-        },
-        now,
-    );
-    s.apply(
-        &ExecEvent::FetchProgress {
-            cpv: "www-client/firefox-bin-136",
-            name: "firefox-bin.tar.xz",
-            bytes: 89 * mib,
-            total: Some(89 * mib),
-            done: true,
-        },
-        now,
-    );
+    // Finish downloads, clear builds/merge -> shrinks cleanly to 4 lines (`done` + `idle`)
+    for (cpv, name, sz) in [
+        (
+            "x11-drivers/nvidia-drivers-595",
+            "NVIDIA-Linux.run",
+            328 * mib,
+        ),
+        ("www-client/firefox-bin-136", "firefox-bin.tar.xz", 89 * mib),
+    ] {
+        s.apply(
+            &ExecEvent::FetchProgress {
+                cpv,
+                name,
+                bytes: sz,
+                total: Some(sz),
+                done: true,
+            },
+            now,
+        );
+    }
+    s.building.clear();
     s.merging = None;
     s.apply(
         &ExecEvent::BarrierWaiting {
@@ -168,8 +200,10 @@ fn four_line_dashboard_shows_progress_fetch_speed_parallel_builds_and_merge() {
         },
         now,
     );
-    let after = dashboard_lines(&s, now, PLAIN, 140);
+    let after = dashboard_lines(&s, now, PLAIN, 120);
+    assert_eq!(after.len(), 4, "{after:#?}");
     assert_eq!(after[1], "Fetch    done (2 files)");
+    assert_eq!(after[2], "Build    idle");
     assert_eq!(
         after[3],
         "Merge    barrier dev-build/autoconf-2.72 (draining 2 builds)"
@@ -177,11 +211,11 @@ fn four_line_dashboard_shows_progress_fetch_speed_parallel_builds_and_merge() {
 }
 
 #[test]
-fn ansi_truncation_and_cursor_redraw_protocol_are_width_and_vt100_safe() {
+fn ansi_truncation_and_dynamic_height_redraw_protocol_are_vt100_safe() {
     let styled = format!(
         "{} {} {}",
         ANSI.paint("36;1", "Build    [4/4 jobs]"),
-        ANSI.paint("32", "fcitx-5.1.23"),
+        ANSI.paint("32", "app-i18n/fcitx-5.1.23"),
         ANSI.paint("2", "very-long-package-name-that-would-wrap")
     );
     for cols in [20, 40, 60] {
@@ -189,12 +223,12 @@ fn ansi_truncation_and_cursor_redraw_protocol_are_width_and_vt100_safe() {
         assert!(visible_len(&clipped) <= cols, "cols={cols} got {clipped:?}");
         assert!(clipped.ends_with("…\x1b[0m"), "cols={cols} got {clipped:?}");
     }
-    let plain_short = clip_ansi("hello", 10);
-    assert_eq!(plain_short, "hello");
+    assert_eq!(clip_ansi("hello", 10), "hello");
 
-    // Verify draw/clear cursor protocol never emits `\x1b[0A`.
+    // Verify dynamic height transitions (4 -> 8 -> 5 -> 4) emit exact cursor-up
+    // (`\x1b[{prev-1}A\r\x1b[J`) and NEVER `\x1b[0A`.
     let now = Instant::now();
-    let mut s = LiveState::new(4, 2, now);
+    let mut s = LiveState::new(8, 4, now);
     let mut buf = Vec::new();
     draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
     assert_eq!(s.rendered_lines, 4);
@@ -202,11 +236,57 @@ fn ansi_truncation_and_cursor_redraw_protocol_are_width_and_vt100_safe() {
     assert!(!first.contains("\x1b["), "first draw shouldn't move up");
     assert_eq!(first.matches('\n').count(), 3);
 
+    // Grow 4 -> 8 (4 active builds)
+    for cpv in ["a/b-1", "a/c-1", "a/d-1", "a/e-1"] {
+        s.apply(
+            &ExecEvent::BuildStarted {
+                cpv,
+                parallel_jobs: 32,
+                using_jobserver: true,
+            },
+            now,
+        );
+    }
     buf.clear();
     draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
-    let redraw = String::from_utf8(buf.clone()).unwrap();
-    assert!(redraw.starts_with("\x1b[3A\r\x1b[J"), "{redraw:?}");
-    assert!(!redraw.contains("\x1b[0A"), "{redraw:?}");
+    assert_eq!(s.rendered_lines, 8);
+    let grow = String::from_utf8(buf.clone()).unwrap();
+    assert!(grow.starts_with("\x1b[3A\r\x1b[J"), "{grow:?}");
+    assert_eq!(grow.matches('\n').count(), 7);
+
+    // Shrink 8 -> 5 (1 active build remaining)
+    for cpv in ["a/b-1", "a/c-1", "a/d-1"] {
+        s.apply(
+            &ExecEvent::BuildFinished {
+                cpv,
+                ok: true,
+                elapsed_ms: 1000,
+            },
+            now,
+        );
+    }
+    buf.clear();
+    draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
+    assert_eq!(s.rendered_lines, 5);
+    let shrink = String::from_utf8(buf.clone()).unwrap();
+    assert!(shrink.starts_with("\x1b[7A\r\x1b[J"), "{shrink:?}");
+    assert_eq!(shrink.matches('\n').count(), 4);
+
+    // Shrink 5 -> 4 (back to idle)
+    s.apply(
+        &ExecEvent::BuildFinished {
+            cpv: "a/e-1",
+            ok: true,
+            elapsed_ms: 1000,
+        },
+        now,
+    );
+    buf.clear();
+    draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
+    assert_eq!(s.rendered_lines, 4);
+    let back = String::from_utf8(buf.clone()).unwrap();
+    assert!(back.starts_with("\x1b[4A\r\x1b[J"), "{back:?}");
+    assert!(!back.contains("\x1b[0A"), "{back:?}");
 
     buf.clear();
     s.rendered_lines = 1;
