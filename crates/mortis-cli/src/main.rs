@@ -5,6 +5,7 @@
 //! maps results to exit status. No globals.
 
 mod args;
+mod default_opts;
 mod output;
 mod plan_file;
 mod probe;
@@ -28,6 +29,7 @@ use mortis_plan::{
     SCHEMA_VERSION,
 };
 use mortis_solver::{Engine as SolverEngine, NativePlanSource, SolverConfig};
+use mortis_store::config::{LoadOptions, PortageConfig};
 
 use crate::args::{Command, FetchArgs, NativePaths, Output, PlanInput, ResolveArgs, WeaveArgs};
 use crate::output::{Rejected, Style};
@@ -94,9 +96,25 @@ fn solver_config_with(paths: &NativePaths, env: impl Fn(&str) -> Option<OsString
     }
 }
 
+fn load_portage_config(cfg: &SolverConfig) -> Option<PortageConfig> {
+    let opts = LoadOptions {
+        config_root: cfg.config_root.clone(),
+        root: cfg.root.clone(),
+        repo_overrides: cfg.repo_overrides.clone(),
+        env_overrides: Default::default(),
+    }
+    .with_host_env();
+    PortageConfig::load(&opts).ok()
+}
+
 /// Runs `mortis resolve`; returns 0 on resolved, 1 on UNSAT/error.
-fn resolve(args: ResolveArgs) -> Result<u8, String> {
+fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
     let config = solver_config(&args.paths);
+    if !args.explicit.ignore_default_opts
+        && let Some(pcfg) = load_portage_config(&config)
+    {
+        default_opts::apply_solver_defaults(&pcfg, &mut args.request, &args.explicit);
+    }
     let caps = wiring::resolve_capabilities(config).map_err(|e| e.to_string())?;
     let resolver = caps
         .inject::<Arc<dyn Resolver>>("resolve")
@@ -106,12 +124,22 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
     Ok(if plan.is_resolved() { 0 } else { 1 })
 }
 
-/// Runs `mortis weave`: native resolve, optional `--ask` confirmation, then
-/// pipelined fetch + parallel build + serialized merge via `mortis-exec`.
+/// Runs `mortis weave` / `mortis upgrade`: native resolve, optional `--ask`
+/// confirmation, then pipelined fetch + parallel build + serialized merge.
 fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     let config = solver_config(&args.paths);
     let solver = SolverEngine::new(config);
     let (data, load_ms) = solver.load_data().map_err(|e| e.to_string())?;
+    if !args.explicit.ignore_default_opts {
+        default_opts::apply_weave_defaults(
+            &data.config,
+            &mut args.request,
+            &mut args.exec,
+            &mut args.ask,
+            args.output,
+            &args.explicit,
+        );
+    }
     let mut plan = SolverEngine::resolve_loaded(&data, &args.request);
     plan.stats.load_ms = load_ms;
     if !plan.is_resolved() {
@@ -291,8 +319,19 @@ fn fetch(args: FetchArgs) -> Result<u8, String> {
             env: env.clone(),
             args: emerge_args.clone(),
         }),
-        PlanInput::Native { paths, request } => {
-            Box::new(NativePlanSource::new(solver_config(paths), request.clone()))
+        PlanInput::Native {
+            paths,
+            request,
+            explicit,
+        } => {
+            let cfg = solver_config(paths);
+            let mut req = request.clone();
+            if !explicit.ignore_default_opts
+                && let Some(pcfg) = load_portage_config(&cfg)
+            {
+                default_opts::apply_solver_defaults(&pcfg, &mut req, explicit);
+            }
+            Box::new(NativePlanSource::new(cfg, req))
         }
     };
     let mut manifest = source.load().map_err(|e| e.to_string())?;

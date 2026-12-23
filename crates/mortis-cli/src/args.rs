@@ -1,12 +1,16 @@
 //! Argument parsing (`lexopt`).
 //!
-//! - `mortis resolve [OPTIONS] [--] <targets...>`: pure-Rust `resolvo` SAT
+//! - `mortis upgrade [OPTIONS] [targets...]`: shorthand for `weave -uDN`
+//!   (defaults target to `@world` when omitted).
+//! - `mortis weave [OPTIONS] <targets...>`: native resolve + pipelined fetch,
+//!   parallel build, and serialized merge.
+//! - `mortis resolve [OPTIONS] <targets...>`: pure-Rust `resolvo` SAT
 //!   dependency resolution (accepts familiar emerge solver flags).
-//! - `mortis fetch [OPTIONS] [--] <emerge-args...>`: mortis options come first;
-//!   the first token that is not a mortis option (or everything after `--`)
-//!   starts the emerge arguments (passed to Portage verbatim, or parsed
-//!   upfront as native solver arguments when `--solver=native` / `--native`
-//!   is set).
+//! - `mortis fetch [OPTIONS] <targets...>`: concurrently prefetch distfiles and
+//!   remote binpkgs (defaults to native pure-Rust solver; `--solver=portage`
+//!   falls back to the embedded Portage probe).
+//! - Top-level emerge muscle memory: `mortis -pvuDN @world` or
+//!   `mortis -auDN @world` dispatches directly to `weave`.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -14,19 +18,24 @@ use std::path::PathBuf;
 use lexopt::prelude::*;
 use mortis_plan::{ExecOptions, ResolveRequest};
 
+use crate::default_opts::ExplicitFlags;
+
 /// Top-level usage text.
 pub(crate) const USAGE: &str = "\
-Usage: mortis resolve [OPTIONS] [--] <targets...>
-       mortis weave [OPTIONS] [--] <targets...>
-       mortis fetch [OPTIONS] [--] <emerge-args...>
+Usage: mortis upgrade [OPTIONS] [targets...]
+       mortis weave [OPTIONS] <targets...>
+       mortis resolve [OPTIONS] <targets...>
+       mortis fetch [OPTIONS] <targets...>
        mortis fetch [OPTIONS] --plan <file.json|->
+       mortis -pvuDN <targets...>    (emerge shorthand -> weave)
 
 Subcommands:
-  resolve               Resolve dependencies natively (read-only -pv plan)
+  upgrade               Shorthand for `weave -uDN` (default target: @world)
   weave                 Resolve, prefetch, parallel-build, and serially merge
+  resolve               Resolve dependencies natively (read-only -pv plan)
   fetch                 Concurrently prefetch distfiles and remote binpkgs
 
-Resolve / Weave solver options:
+Resolve / Weave solver options (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):
   -u, --update              Update packages to best available versions
   -D, --deep                Traverse entire dependency tree
   -N, --newuse              Rebuild packages whose USE flags changed
@@ -41,25 +50,26 @@ Resolve / Weave solver options:
       --changed-slot        Rebuild on slot/subslot changes
       --with-bdeps=y|n      Include build-time dependencies for installed pkgs
       --binpkg-respect-use=y|n  Require binpkg USE flags to match
+      --ignore-default-opts Ignore EMERGE_DEFAULT_OPTS from make.conf / env
       --config-root <DIR>   Alternate PORTAGE_CONFIGROOT
       --root <DIR>          Alternate target ROOT (VDB + world)
       --repo-override <NAME>=<PATH>  Override repository path (repeatable)
       --json                Print structured JSON report on stdout
   -p, --pretend, -v, --verbose  Preview only (resolve: silent; weave: dry-run)
 
-Weave execution options:
-  -a, --ask                 Show resolve preview and prompt before merging
+Weave / Upgrade execution options:
+  -a, --ask[=y|n]           Show resolve preview and prompt before merging
       --dry-run             Plan pipelined fetch/build/barrier schedule only
-  -j, --jobs <N>            Concurrent source builds [default: 1]
+  -j, --jobs <N>            Concurrent source builds [default: EMERGE_DEFAULT_OPTS or 1]
       --fetch-jobs <N>      Concurrent downloads [default: 8]
       --per-host <M>        Concurrent downloads per host [default: 4]
-      --load-average <F>    Pause new builds above 1-min load average
+  -l, --load-average <F>    Pause new builds above 1-min load average
       --keep-going[=y|n]    Continue independent branches on failure
       --ndjson              Stream live execution events and report as NDJSON
 
 Fetch options:
-      --solver <portage|native>  Plan solver backend [default: portage]
-      --native              Shorthand for --solver=native
+      --solver <native|portage>  Plan solver backend [default: native]
+      --native              Alias for --solver=native
       --plan <FILE>         Consume a FetchManifest JSON file ('-' = stdin)
       --emit-plan           Print the FetchManifest and exit (no download)
       --dry-run             Report what would be fetched, download nothing
@@ -67,6 +77,7 @@ Fetch options:
       --per-host <M>        Concurrent downloads per host [default: 3]
       --distdir <DIR>       Override DISTDIR
       --pkgdir <DIR>        Override PKGDIR
+      --ignore-default-opts Ignore EMERGE_DEFAULT_OPTS from make.conf / env
       --config-root <DIR>   Alternate PORTAGE_CONFIGROOT
       --root <DIR>          Alternate target ROOT
       --repo-override <NAME>=<PATH>  Override repository path (native solver, repeatable)
@@ -96,9 +107,9 @@ pub(crate) struct NativePaths {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum SolverBackend {
     /// Embedded Portage Python API probe (`probe.py`).
-    #[default]
     Portage,
-    /// Pure-Rust `mortis-solver` (`NativePlanSource`).
+    /// Pure-Rust `mortis-solver` (`NativePlanSource`, default).
+    #[default]
     Native,
 }
 
@@ -113,6 +124,8 @@ pub(crate) enum PlanInput {
         paths: NativePaths,
         /// Parsed solver request.
         request: ResolveRequest,
+        /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
+        explicit: ExplicitFlags,
     },
     /// Read a `FetchManifest` JSON file (`-` = stdin).
     File(PathBuf),
@@ -161,11 +174,13 @@ pub(crate) struct ResolveArgs {
     pub(crate) paths: NativePaths,
     /// Solver request parameters and targets.
     pub(crate) request: ResolveRequest,
+    /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
+    pub(crate) explicit: ExplicitFlags,
     /// Emit `ResolvePlan` as JSON on stdout.
     pub(crate) json: bool,
 }
 
-/// `mortis weave` options.
+/// `mortis weave` / `mortis upgrade` options.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WeaveArgs {
     /// Explicit path and repository overrides.
@@ -178,6 +193,8 @@ pub(crate) struct WeaveArgs {
     pub(crate) ask: bool,
     /// Output mode (`Human`, `Json`, `Ndjson`).
     pub(crate) output: Output,
+    /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
+    pub(crate) explicit: ExplicitFlags,
 }
 
 /// Parsed command.
@@ -206,6 +223,7 @@ const FETCH_LONG_OPTIONS: &[&str] = &[
     "per-host",
     "distdir",
     "pkgdir",
+    "ignore-default-opts",
     "config-root",
     "root",
     "repo-override",
@@ -288,24 +306,42 @@ fn set_output(output: &mut Output, wanted: Output) -> Result<(), lexopt::Error> 
 
 /// Parses `mortis` arguments (without the binary name).
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, lexopt::Error> {
-    let mut parser = lexopt::Parser::from_args(args);
-    match parser.next()? {
-        Some(Short('h') | Long("help")) => Ok(Command::Help),
-        Some(Short('V') | Long("version")) => Ok(Command::Version),
-        Some(Value(cmd)) if cmd == "fetch" => parse_fetch(parser),
-        Some(Value(cmd)) if cmd == "resolve" => parse_resolve(parser),
-        Some(Value(cmd)) if cmd == "weave" => parse_weave(parser),
-        Some(other) => Err(other.unexpected()),
-        None => Err("missing command (try `mortis --help`)".into()),
+    let raw: Vec<OsString> = args.into_iter().collect();
+    let Some(first) = raw.first() else {
+        return Err("missing command (try `mortis --help`)".into());
+    };
+    if first == "-h" || first == "--help" {
+        return Ok(Command::Help);
     }
+    if first == "-V" || first == "--version" {
+        return Ok(Command::Version);
+    }
+    if first == "fetch" {
+        return parse_fetch(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
+    if first == "resolve" {
+        return parse_resolve(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
+    if first == "weave" {
+        return parse_weave(lexopt::Parser::from_args(raw.into_iter().skip(1)), false);
+    }
+    if first == "upgrade" {
+        return parse_weave(lexopt::Parser::from_args(raw.into_iter().skip(1)), true);
+    }
+    if first.to_str().is_some_and(|s| s.starts_with('-')) {
+        // Top-level emerge muscle memory (e.g. `mortis -pvuDN @world`, `mortis -auDN @world`).
+        return parse_weave(lexopt::Parser::from_args(raw), false);
+    }
+    Err(format!("unexpected argument {:?}", first).into())
 }
 
 fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut plan_file = None;
     let mut emerge_args = Vec::new();
     let mut output = Output::Human;
-    let mut solver = SolverBackend::Portage;
+    let mut solver = SolverBackend::Native;
     let mut solver_explicit = false;
+    let mut ignore_default_opts = false;
     let mut repo_overrides = Vec::new();
     let mut args = FetchArgs {
         config_root: None,
@@ -352,6 +388,7 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             Long("plan") => plan_file = Some(PathBuf::from(parser.value()?)),
             Long("emit-plan") => args.emit_plan = true,
             Long("dry-run") => args.dry_run = true,
+            Long("ignore-default-opts") => ignore_default_opts = true,
             Short('j') | Long("jobs") => args.jobs = count(&mut parser, "jobs")?,
             Long("per-host") => args.per_host = count(&mut parser, "per-host")?,
             Long("distdir") => args.distdir = Some(parser.value()?.into()),
@@ -378,14 +415,21 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     if plan_file.is_some() && solver_explicit {
         return Err("--plan cannot be combined with --solver/--native".into());
     }
-    if !repo_overrides.is_empty() && solver != SolverBackend::Native {
-        return Err("--repo-override requires --native or --solver=native".into());
+    if !repo_overrides.is_empty() && (plan_file.is_some() || solver != SolverBackend::Native) {
+        return Err(
+            "--repo-override requires native solver (not --plan or --solver=portage)".into(),
+        );
     }
     args.plan = match (plan_file, emerge_args.is_empty(), solver) {
         (Some(path), true, _) => PlanInput::File(path),
         (Some(_), false, _) => return Err("--plan cannot be combined with emerge arguments".into()),
         (None, true, _) => return Err("nothing to fetch: give emerge arguments or --plan".into()),
-        (None, false, SolverBackend::Portage) => PlanInput::Probe(emerge_args),
+        (None, false, SolverBackend::Portage) => {
+            if ignore_default_opts {
+                emerge_args.insert(0, OsString::from("--ignore-default-opts"));
+            }
+            PlanInput::Probe(emerge_args)
+        }
         (None, false, SolverBackend::Native) => {
             let base = NativePaths {
                 config_root: args.config_root.clone(),
@@ -394,10 +438,14 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             };
             let parser = lexopt::Parser::from_args(emerge_args);
             match parse_solver_tokens(parser, base, SolverMode::NativeFetch)? {
-                SolverParse::Ready(r) => PlanInput::Native {
-                    paths: r.paths,
-                    request: r.request,
-                },
+                SolverParse::Ready(mut r) => {
+                    r.explicit.ignore_default_opts |= ignore_default_opts;
+                    PlanInput::Native {
+                        paths: r.paths,
+                        request: r.request,
+                        explicit: r.explicit,
+                    }
+                }
                 SolverParse::Help | SolverParse::Version => {
                     return Err("unexpected --help/--version in native fetch arguments".into());
                 }
@@ -414,13 +462,19 @@ fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         SolverParse::Ready(r) => Ok(Command::Resolve(ResolveArgs {
             paths: r.paths,
             request: r.request,
+            explicit: r.explicit,
             json: r.output == Output::Json,
         })),
     }
 }
 
-fn parse_weave(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
-    match parse_solver_tokens(parser, NativePaths::default(), SolverMode::Weave)? {
+fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexopt::Error> {
+    let mode = if is_upgrade {
+        SolverMode::Upgrade
+    } else {
+        SolverMode::Weave
+    };
+    match parse_solver_tokens(parser, NativePaths::default(), mode)? {
         SolverParse::Help => Ok(Command::Help),
         SolverParse::Version => Ok(Command::Version),
         SolverParse::Ready(mut r) => {
@@ -437,6 +491,7 @@ fn parse_weave(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 exec: r.exec,
                 ask: r.ask,
                 output: r.output,
+                explicit: r.explicit,
             }))
         }
     }
@@ -447,6 +502,7 @@ enum SolverMode {
     Resolve,
     NativeFetch,
     Weave,
+    Upgrade,
 }
 
 struct ParsedSolver {
@@ -455,6 +511,7 @@ struct ParsedSolver {
     exec: ExecOptions,
     ask: bool,
     output: Output,
+    explicit: ExplicitFlags,
 }
 
 enum SolverParse {
@@ -468,17 +525,27 @@ fn parse_solver_tokens(
     mut paths: NativePaths,
     mut mode: SolverMode,
 ) -> Result<SolverParse, lexopt::Error> {
-    let started_as_weave = mode == SolverMode::Weave;
+    let started_as_upgrade = mode == SolverMode::Upgrade;
+    let started_as_weave = matches!(mode, SolverMode::Weave | SolverMode::Upgrade);
     let mut req = ResolveRequest::default();
     let mut exec = ExecOptions::default();
+    let mut explicit = ExplicitFlags::default();
+    if started_as_upgrade {
+        req.update = true;
+        req.deep = true;
+        req.newuse = true;
+        explicit.update = true;
+        explicit.deep = true;
+        explicit.newuse = true;
+    }
     let mut ask = false;
     let mut output = Output::Human;
     loop {
-        if mode == SolverMode::Weave
+        if matches!(mode, SolverMode::Weave | SolverMode::Upgrade)
             && let Some(mut raw) = parser.try_raw_args()
             && raw.next_if(|t| t == "--").is_some()
         {
-            // Allow `mortis weave --dry-run -- -uDN @world` (matching `mortis fetch --native -- ...`).
+            // Allow `mortis weave --dry-run -- -uDN @world` (matching `mortis fetch -- ...`).
             let rest: Vec<OsString> = raw.collect();
             parser = lexopt::Parser::from_args(rest);
             mode = SolverMode::NativeFetch;
@@ -486,54 +553,90 @@ fn parse_solver_tokens(
         }
         let Some(arg) = parser.next()? else { break };
         let allow_meta = mode != SolverMode::NativeFetch;
-        let is_weave = mode == SolverMode::Weave;
+        let is_weave = matches!(mode, SolverMode::Weave | SolverMode::Upgrade);
         match arg {
             Short('h') | Long("help") if allow_meta => return Ok(SolverParse::Help),
             Short('V') | Long("version") if allow_meta => return Ok(SolverParse::Version),
-            Short('u') | Long("update") => req.update = true,
-            Short('D') | Long("deep") => req.deep = true,
-            Short('N') | Long("newuse") => req.newuse = true,
-            Short('U') | Long("changed-use") => req.changed_use = true,
-            Short('1') | Long("oneshot") => req.oneshot = true,
+            Short('u') | Long("update") => {
+                req.update = true;
+                explicit.update = true;
+            }
+            Short('D') | Long("deep") => {
+                req.deep = true;
+                explicit.deep = true;
+            }
+            Short('N') | Long("newuse") => {
+                req.newuse = true;
+                explicit.newuse = true;
+            }
+            Short('U') | Long("changed-use") => {
+                req.changed_use = true;
+                explicit.changed_use = true;
+            }
+            Short('1') | Long("oneshot") => {
+                req.oneshot = true;
+                explicit.oneshot = true;
+            }
             Short('e') | Long("emptytree") => req.empty_tree = true,
-            Short('n') | Long("noreplace") => req.noreplace = true,
-            Long("changed-slot") => req.changed_slot = true,
-            Short('k') => req.usepkg = true,
-            Long("usepkg") => req.usepkg = opt_yes_no(&mut parser, "usepkg")?,
+            Short('n') | Long("noreplace") => {
+                req.noreplace = true;
+                explicit.noreplace = true;
+            }
+            Long("changed-slot") => {
+                req.changed_slot = true;
+                explicit.changed_slot = true;
+            }
+            Short('k') => {
+                req.usepkg = true;
+                explicit.usepkg = true;
+            }
+            Long("usepkg") => {
+                req.usepkg = opt_yes_no(&mut parser, "usepkg")?;
+                explicit.usepkg = true;
+            }
             Short('g') => {
                 req.getbinpkg = true;
                 req.usepkg = true;
+                explicit.getbinpkg = true;
             }
             Long("getbinpkg") => {
                 req.getbinpkg = opt_yes_no(&mut parser, "getbinpkg")?;
                 req.usepkg |= req.getbinpkg;
+                explicit.getbinpkg = true;
             }
             Short('K') => {
                 req.usepkgonly = true;
                 req.usepkg = true;
+                explicit.usepkgonly = true;
             }
             Long("usepkgonly") => {
                 req.usepkgonly = opt_yes_no(&mut parser, "usepkgonly")?;
                 req.usepkg |= req.usepkgonly;
+                explicit.usepkgonly = true;
             }
             Short('G') => {
                 req.usepkgonly = true;
                 req.getbinpkg = true;
                 req.usepkg = true;
+                explicit.getbinpkgonly = true;
             }
             Long("getbinpkgonly") => {
                 let on = opt_yes_no(&mut parser, "getbinpkgonly")?;
                 req.usepkgonly = on;
                 req.getbinpkg = on;
                 req.usepkg |= on;
+                explicit.getbinpkgonly = true;
             }
             Long("with-bdeps") => {
                 req.with_bdeps = Some(parse_yes_no(&parser.value()?, "with-bdeps")?);
+                explicit.with_bdeps = true;
             }
             Long("binpkg-respect-use") => {
                 req.binpkg_respect_use =
                     Some(parse_yes_no(&parser.value()?, "binpkg-respect-use")?);
+                explicit.binpkg_respect_use = true;
             }
+            Long("ignore-default-opts") => explicit.ignore_default_opts = true,
             Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
             Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
             Long("repo-override") => {
@@ -543,22 +646,38 @@ fn parse_solver_tokens(
             }
             Long("json") if allow_meta => set_output(&mut output, Output::Json)?,
             Long("ndjson") if is_weave => set_output(&mut output, Output::Ndjson)?,
-            Short('a') | Long("ask") if started_as_weave => ask = true,
-            Long("dry-run") if is_weave => exec.dry_run = true,
-            Short('j') | Long("jobs") if is_weave => exec.jobs = count(&mut parser, "jobs")?,
+            Short('a') if started_as_weave => {
+                ask = true;
+                explicit.ask = true;
+            }
+            Long("ask") if started_as_weave => {
+                ask = opt_yes_no(&mut parser, "ask")?;
+                explicit.ask = true;
+            }
+            Long("dry-run") if is_weave => {
+                exec.dry_run = true;
+                explicit.dry_run = true;
+            }
+            Short('j') | Long("jobs") if is_weave => {
+                exec.jobs = count(&mut parser, "jobs")?;
+                explicit.jobs = true;
+            }
             Long("fetch-jobs") if is_weave => {
                 exec.fetch_jobs = count(&mut parser, "fetch-jobs")?;
             }
             Long("per-host") if is_weave => exec.per_host = count(&mut parser, "per-host")?,
-            Long("load-average") if is_weave => {
+            Short('l') | Long("load-average") if is_weave => {
                 exec.load_average = Some(parse_load_average(&mut parser)?);
+                explicit.load_average = true;
             }
             Long("keep-going") if is_weave => {
                 exec.keep_going = opt_yes_no(&mut parser, "keep-going")?;
+                explicit.keep_going = true;
             }
             Short('p') | Long("pretend") => {
                 if started_as_weave {
                     exec.dry_run = true;
+                    explicit.dry_run = true;
                 }
             }
             Short('v' | 'q') | Long("verbose" | "quiet") => {}
@@ -572,8 +691,14 @@ fn parse_solver_tokens(
         }
     }
     if req.targets.is_empty() {
-        let noun = if started_as_weave { "weave" } else { "resolve" };
-        return Err(format!("nothing to {noun}: give package atoms or sets (e.g. @world)").into());
+        if started_as_upgrade {
+            req.targets.push("@world".to_owned());
+        } else {
+            let noun = if started_as_weave { "weave" } else { "resolve" };
+            return Err(
+                format!("nothing to {noun}: give package atoms or sets (e.g. @world)").into(),
+            );
+        }
     }
     Ok(SolverParse::Ready(ParsedSolver {
         paths,
@@ -581,6 +706,7 @@ fn parse_solver_tokens(
         exec,
         ask,
         output,
+        explicit,
     }))
 }
 

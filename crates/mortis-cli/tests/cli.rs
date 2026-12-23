@@ -103,7 +103,10 @@ impl Drop for Server {
 
 fn run(args: &[&str], stdin: Option<&[u8]>) -> Output {
     let mut cmd = Command::new(BIN);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .env_remove("EMERGE_DEFAULT_OPTS")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -131,7 +134,7 @@ fn help_version_and_usage_errors() {
     let help = run(&["--help"], None);
     assert_eq!(help.status.code(), Some(0));
     let usage = String::from_utf8_lossy(&help.stdout);
-    assert!(usage.contains("Usage: mortis resolve"), "{usage}");
+    assert!(usage.contains("Usage: mortis upgrade"), "{usage}");
     assert!(usage.contains("mortis fetch"), "{usage}");
 
     let ver = run(&["--version"], None);
@@ -150,7 +153,16 @@ fn help_version_and_usage_errors() {
     let bad_native_usage = run(&["fetch", "--native", "--", "--bogus-flag", "@world"], None);
     assert_eq!(bad_native_usage.status.code(), Some(2));
 
-    let bad_repo_ov = run(&["fetch", "--repo-override", "gentoo=/r", "@world"], None);
+    let bad_repo_ov = run(
+        &[
+            "fetch",
+            "--solver=portage",
+            "--repo-override",
+            "gentoo=/r",
+            "@world",
+        ],
+        None,
+    );
     assert_eq!(bad_repo_ov.status.code(), Some(2));
 }
 
@@ -497,11 +509,10 @@ fn native_fetch_emit_plan_restricted_and_real_download() {
     let root = tmp.0.to_str().unwrap();
     let repo_ov = format!("test={}/repo", tmp.0.display());
 
-    // 1. `--native --emit-plan` emits a valid FetchManifest directly from Rust.
+    // 1. Default `mortis fetch` uses native solver directly (no `--native` or `--`).
     let emitted = run(
         &[
             "fetch",
-            "--native",
             "--emit-plan",
             "--config-root",
             root,
@@ -509,7 +520,6 @@ fn native_fetch_emit_plan_restricted_and_real_download() {
             root,
             "--repo-override",
             &repo_ov,
-            "--",
             "-1",
             "dev-libs/delta",
         ],

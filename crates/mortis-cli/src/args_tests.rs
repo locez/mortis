@@ -31,14 +31,14 @@ fn probe(args: &[&str]) -> PlanInput {
 
 #[test]
 fn emerge_args_start_at_first_foreign_token() {
-    let a = fetch("fetch --jobs 4 --per-host=2 -uDN @world --dry-run").unwrap();
+    let a = fetch("fetch --solver=portage --jobs 4 --per-host=2 -uDN @world --dry-run").unwrap();
     assert_eq!((a.jobs, a.per_host, a.dry_run), (4, 2, false));
     assert_eq!(a.plan, probe(&["-uDN", "@world", "--dry-run"]));
 }
 
 #[test]
 fn double_dash_passes_mortis_lookalikes_to_emerge() {
-    let a = fetch("fetch --dry-run --json -- --jobs 2 app-misc/hello").unwrap();
+    let a = fetch("fetch --solver=portage --dry-run --json -- --jobs 2 app-misc/hello").unwrap();
     assert!(a.dry_run);
     assert_eq!(a.output, Output::Json);
     assert_eq!(a.plan, probe(&["--jobs", "2", "app-misc/hello"]));
@@ -57,11 +57,16 @@ fn plan_file_and_directory_overrides() {
 
 #[test]
 fn fetch_solver_backend_and_native_bridge() {
-    let a = fetch("fetch --native --dry-run --repo-override gentoo=/r -- -uDN --root /mnt @world")
-        .unwrap();
+    // Default fetch uses native solver without `--native` or `--`.
+    let a = fetch("fetch --dry-run --repo-override gentoo=/r -uDN --root /mnt @world").unwrap();
     assert!(a.dry_run);
-    let PlanInput::Native { paths, request } = a.plan else {
-        panic!("expected native plan input");
+    let PlanInput::Native {
+        paths,
+        request,
+        explicit,
+    } = a.plan
+    else {
+        panic!("expected native plan input by default");
     };
     assert_eq!(paths.root.as_deref(), Some("/mnt".as_ref()));
     assert_eq!(
@@ -69,17 +74,34 @@ fn fetch_solver_backend_and_native_bridge() {
         [("gentoo".to_owned(), PathBuf::from("/r"))]
     );
     assert!(request.update && request.deep && request.newuse);
+    assert!(explicit.update && explicit.deep && explicit.newuse);
     assert_eq!(request.targets, ["@world"]);
 
-    let b = fetch("fetch --solver=portage @system").unwrap();
-    assert_eq!(b.plan, probe(&["@system"]));
+    // `--native` and `--` remain accepted as backward-compatible forms.
+    let compat = fetch("fetch --native --ignore-default-opts -- -1 @system").unwrap();
+    let PlanInput::Native {
+        request: creq,
+        explicit: cexp,
+        ..
+    } = compat.plan
+    else {
+        panic!("expected native plan input");
+    };
+    assert!(creq.oneshot && cexp.ignore_default_opts);
+    assert_eq!(creq.targets, ["@system"]);
+
+    let b = fetch("fetch --solver=portage --ignore-default-opts @system").unwrap();
+    assert_eq!(b.plan, probe(&["--ignore-default-opts", "@system"]));
 }
 
 #[test]
 fn defaults() {
     let a = fetch("fetch @system").unwrap();
     assert_eq!((a.jobs, a.per_host, a.output), (8, 3, Output::Human));
-    assert_eq!(a.plan, probe(&["@system"]));
+    let PlanInput::Native { request, .. } = a.plan else {
+        panic!("expected native default");
+    };
+    assert_eq!(request.targets, ["@system"]);
     assert!(!a.emit_plan && !a.dry_run && a.distdir.is_none());
 }
 
@@ -134,15 +156,16 @@ fn rejects_bad_combinations() {
         ("fetch --plan x.json @world", "cannot be combined"),
         ("fetch --native --plan x.json", "cannot be combined"),
         (
-            "fetch --repo-override gentoo=/r @world",
-            "requires --native",
+            "fetch --solver=portage --repo-override gentoo=/r @world",
+            "requires native solver",
         ),
         (
             "fetch --plan x.json --repo-override gentoo=/r",
-            "requires --native",
+            "requires native solver",
         ),
         ("fetch --native -- -uDN", "nothing to resolve"),
         ("fetch --native -- --bogus @world", "bogus"),
+        ("fetch --bogus @world", "bogus"),
         (
             "fetch --solver=native --solver=portage @world",
             "conflicting",
@@ -202,6 +225,43 @@ fn weave_parses_solver_and_execution_flags() {
     let post_both = weave("weave -- -apv @world").unwrap();
     assert!(post_both.exec.dry_run && !post_both.ask);
 
+    // `--ask=y|n` and all `-j4`/`-j 4`/`--jobs=4`/`--jobs 4` forms work.
+    let ask_no = weave("weave --ask=n -j 6 --ignore-default-opts @world").unwrap();
+    assert!(!ask_no.ask && ask_no.explicit.ask && ask_no.explicit.ignore_default_opts);
+    assert_eq!(ask_no.exec.jobs, 6);
+    assert_eq!(weave("weave --jobs=5 @world").unwrap().exec.jobs, 5);
+    assert_eq!(weave("weave --jobs 7 @world").unwrap().exec.jobs, 7);
+
+    // `mortis upgrade` defaults to `-uDN @world` and accepts extra flags/targets.
+    let upg = weave("upgrade").unwrap();
+    assert!(upg.request.update && upg.request.deep && upg.request.newuse);
+    assert_eq!(upg.request.targets, ["@world"]);
+    assert!(!upg.exec.dry_run && !upg.ask);
+
+    let upg_g = weave("upgrade -p -G -j 8 @profile").unwrap();
+    assert!(
+        upg_g.exec.dry_run && !upg_g.ask && upg_g.request.usepkgonly && upg_g.request.getbinpkg
+    );
+    assert_eq!(upg_g.exec.jobs, 8);
+    assert_eq!(upg_g.request.targets, ["@profile"]);
+
+    // Top-level emerge muscle memory (`mortis -pvuDN @world`, `mortis -auDNG @world`).
+    let mm_pv = weave("-pvuDN @world").unwrap();
+    assert!(
+        mm_pv.exec.dry_run
+            && !mm_pv.ask
+            && mm_pv.request.update
+            && mm_pv.request.deep
+            && mm_pv.request.newuse
+    );
+    assert_eq!(mm_pv.request.targets, ["@world"]);
+
+    let mm_au = weave("-auDNG @world").unwrap();
+    assert!(
+        mm_au.ask && !mm_au.exec.dry_run && mm_au.request.usepkgonly && mm_au.request.getbinpkg
+    );
+    assert_eq!(mm_au.request.targets, ["@world"]);
+
     for (line, needle) in [
         ("weave", "nothing to weave"),
         ("weave -- -uDN", "nothing to weave"),
@@ -218,12 +278,14 @@ fn weave_parses_solver_and_execution_flags() {
 #[test]
 fn help_and_version() {
     assert_eq!(parse_line("--help").unwrap(), Command::Help);
+    assert_eq!(parse_line("-h").unwrap(), Command::Help);
     assert_eq!(parse_line("fetch -h").unwrap(), Command::Help);
     assert_eq!(parse_line("resolve -h").unwrap(), Command::Help);
     assert_eq!(parse_line("weave -h").unwrap(), Command::Help);
+    assert_eq!(parse_line("upgrade -h").unwrap(), Command::Help);
     assert_eq!(parse_line("-V").unwrap(), Command::Version);
     assert!(matches!(
-        parse_line("fetch @world -h").unwrap(),
+        parse_line("fetch --solver=portage @world -h").unwrap(),
         Command::Fetch(_)
     ));
 }
