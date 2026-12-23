@@ -16,6 +16,8 @@
 //! - [`portage_merge`]: persistent Portage 3.0.83 [`PortageMergeProvider`]
 //!   daemon (serialized `dblink.merge`, binpkg, unmerge, and coalesced
 //!   `finalize_wave`).
+//! - [`native_merge`]: pure-Rust [`NativeMergeProvider`] powered by
+//!   `mortis-merge` with lazy Portage daemon lifecycle hooks.
 //! - [`emerge_log`]: Portage-compatible `/var/log/emerge.log` writer for
 //!   `qlop` / `genlop` / `emlop` observability (injected as an optional Cordis
 //!   capability; disabled on `--dry-run`).
@@ -25,6 +27,7 @@
 pub mod admission;
 pub mod emerge_log;
 pub mod jobserver;
+pub mod native_merge;
 mod plan_dag;
 pub mod portage_merge;
 pub mod portage_runner;
@@ -38,6 +41,7 @@ pub use admission::{
 };
 pub use emerge_log::EmergeLog;
 pub use jobserver::FifoJobserver;
+pub use native_merge::NativeMergeProvider;
 pub use plan_dag::{is_toolchain_cpv, needs_merge_wait};
 pub use portage_merge::{PortageMergeConfig, PortageMergeProvider};
 pub use portage_runner::{PortageBuildRunner, PortageRunnerConfig, build_phase_args};

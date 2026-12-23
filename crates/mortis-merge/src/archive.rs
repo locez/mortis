@@ -9,7 +9,6 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use md5::{Digest as _, Md5};
@@ -49,6 +48,8 @@ pub struct ExtractedBinpkg {
     pub image_dir: PathBuf,
     /// Lowercase hex MD5 digest of the source binary package archive (`BINPKGMD5`).
     pub binpkg_md5: String,
+    /// Extracted `SCHILY.xattr.*` attributes from `image.tar.*` keyed by image-relative path.
+    pub image_xattrs: BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>,
 }
 
 /// Probes compression format from leading magic bytes.
@@ -180,19 +181,20 @@ pub fn extract_binpkg(pkg_path: &Path, work_dir: &Path) -> Result<ExtractedBinpk
 
     let mut file = File::open(pkg_path).at(pkg_path)?;
     if file.metadata().at(pkg_path)?.len() >= 16 {
-        let mut trailer = [0u8; 16];
+        let mut t = [0u8; 16];
         file.seek(SeekFrom::End(-16)).at(pkg_path)?;
-        file.read_exact(&mut trailer).at(pkg_path)?;
-        if &trailer[..8] == b"XPAKSTOP" && &trailer[12..] == b"STOP" {
+        file.read_exact(&mut t).at(pkg_path)?;
+        if &t[..8] == b"XPAKSTOP" && &t[12..] == b"STOP" {
             return Err(arch("unsupported legacy .tbz2/xpak format (use .gpkg.tar)"));
         }
     }
-    let prefix = extract_gpkg(&mut file, pkg_path, &metadata_dir, &image_dir)?;
+    let (prefix, image_xattrs) = extract_gpkg(&mut file, pkg_path, &metadata_dir, &image_dir)?;
     ensure_category_and_pf(&metadata_dir, pkg_path, &prefix)?;
     Ok(ExtractedBinpkg {
         metadata_dir,
         image_dir,
         binpkg_md5,
+        image_xattrs,
     })
 }
 
@@ -411,15 +413,7 @@ fn extract_tar_impl(
             }
             b'6' => {
                 ensure_parent_and_clear(&dest)?;
-                let m = format!("{:04o}", entry.mode);
-                let st = Command::new("mkfifo")
-                    .args(["-m", &m])
-                    .arg(&dest)
-                    .status()
-                    .at(&dest)?;
-                if !st.success() {
-                    return Err(arch("mkfifo failed"));
-                }
+                crate::sys_unix::mkfifo_path(&dest, entry.mode)?;
             }
             other => return Err(arch(format!("unsupported tar typeflag 0x{other:02x}"))),
         }
@@ -436,18 +430,21 @@ fn extract_tar_impl(
     Ok(xattr_map)
 }
 
+type XattrMap = BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>;
+
 fn extract_gpkg(
     file: &mut File,
     pkg_path: &Path,
     metadata_dir: &Path,
     image_dir: &Path,
-) -> Result<String, MergeError> {
+) -> Result<(String, XattrMap), MergeError> {
     match verify_gpkg(pkg_path, &IntegrityOnlyVerifier) {
         Ok(()) | Err(StoreError::Unsigned(_)) => {}
         Err(e) => return Err(MergeError::Store(e)),
     }
     file.seek(SeekFrom::Start(0)).at(pkg_path)?;
-    let (mut pax, mut prefix, mut seen) = (PaxState::default(), None, [false; 2]);
+    let (mut pax, mut prefix, mut seen, mut image_xattrs) =
+        (PaxState::default(), None, [false; 2], BTreeMap::new());
     while let Some(entry) = next_tar_entry(file, &mut pax)? {
         let (dir, base) = entry
             .path
@@ -479,17 +476,23 @@ fn extract_gpkg(
         file.read_exact(&mut magic[..n]).at(pkg_path)?;
         file.seek(SeekFrom::Start(start)).at(pkg_path)?;
         let comp = probe_compression(&magic[..n]);
-        extract_tar_impl(
+        let extracted = extract_tar_impl(
             &mut decompress_reader(comp, Box::new(file.take(entry.size)))?,
             dest,
             Some(strip),
         )?;
+        if idx == 1 {
+            image_xattrs = extracted;
+        }
         file.seek(SeekFrom::Start(start + padded)).at(pkg_path)?;
     }
     if seen != [true, true] {
         return Err(arch("gpkg missing metadata.tar* or image.tar*"));
     }
-    prefix.ok_or_else(|| arch("empty gpkg archive"))
+    Ok((
+        prefix.ok_or_else(|| arch("empty gpkg archive"))?,
+        image_xattrs,
+    ))
 }
 
 fn ensure_category_and_pf(meta: &Path, pkg: &Path, prefix: &str) -> Result<(), MergeError> {
@@ -500,19 +503,19 @@ fn ensure_category_and_pf(meta: &Path, pkg: &Path, prefix: &str) -> Result<(), M
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    let cat = read(&cat_p).or_else(|| pkg.parent()?.file_name()?.to_str().map(str::to_owned));
+    let Some(cat) = read(&cat_p).or_else(|| pkg.parent()?.file_name()?.to_str().map(str::to_owned))
+    else {
+        return Ok(());
+    };
     let bid = read(&meta.join("BUILD_ID"));
-    let pf = read(&pf_p).or_else(|| {
-        let s = bid
-            .as_deref()
+    let pf = read(&pf_p).unwrap_or_else(|| {
+        bid.as_deref()
             .and_then(|b| prefix.strip_suffix(&format!("-{b}")))
-            .unwrap_or(prefix);
-        Some(s.to_owned())
+            .unwrap_or(prefix)
+            .to_owned()
     });
-    if let (Some(c), Some(p)) = (cat, pf)
-        && format!("{c}/{p}").parse::<Cpv>().is_ok()
-    {
-        for (path, val) in [(&cat_p, c), (&pf_p, p)] {
+    if format!("{cat}/{pf}").parse::<Cpv>().is_ok() {
+        for (path, val) in [(&cat_p, cat), (&pf_p, pf)] {
             if !path.is_file() {
                 fs::write(path, format!("{val}\n")).at(path)?;
             }
@@ -621,12 +624,12 @@ fn parse_pax_mtime(raw: &str) -> Result<SystemTime, MergeError> {
     if raw.starts_with('-') {
         return Ok(UNIX_EPOCH);
     }
-    let (secs_s, frac_s) = raw.split_once('.').unwrap_or((raw, ""));
-    let secs: u64 = secs_s.parse().map_err(|_| arch("invalid PAX mtime"))?;
-    if !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+    let (s, f) = raw.split_once('.').unwrap_or((raw, ""));
+    let secs: u64 = s.parse().map_err(|_| arch("invalid PAX mtime"))?;
+    if !f.bytes().all(|b| b.is_ascii_digit()) {
         return Err(arch("invalid PAX mtime"));
     }
-    Ok(UNIX_EPOCH + Duration::new(secs, format!("{frac_s:0<9}")[..9].parse().unwrap_or(0)))
+    Ok(UNIX_EPOCH + Duration::new(secs, format!("{f:0<9}")[..9].parse().unwrap_or(0)))
 }
 
 fn verify_tar_header(hdr: &[u8; TAR_BLOCK]) -> Result<bool, MergeError> {
@@ -669,14 +672,12 @@ fn parse_octal(field: &[u8], allow_empty: bool) -> Result<u64, MergeError> {
 }
 
 fn discard_exact(reader: &mut dyn Read, n: u64) -> Result<(), MergeError> {
-    if n == 0 {
-        return Ok(());
+    if n > 0
+        && io::copy(&mut reader.take(n), &mut io::sink()).map_err(|e| arch(e.to_string()))? != n
+    {
+        return Err(arch("truncated tar payload"));
     }
-    let skipped =
-        io::copy(&mut reader.take(n), &mut io::sink()).map_err(|e| arch(e.to_string()))?;
-    (skipped == n)
-        .then_some(())
-        .ok_or_else(|| arch("truncated tar payload"))
+    Ok(())
 }
 
 fn arch(msg: impl Into<String>) -> MergeError {

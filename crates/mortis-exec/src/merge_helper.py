@@ -551,7 +551,7 @@ def _cmd_run_phase(portage, req):
     settings = portage.config(clone=portage.settings)
     meta_dir = (vdb_dir if (is_rm or phase == "postinst") else None) or (os.path.join(build_dir, "build-info") if build_dir else vdb_dir)
     metadata = _read_metadata_dir(portage, meta_dir, cpv_in)
-    if req.get("slot"):
+    if req.get("slot") and not metadata.get("SLOT"):
         metadata["SLOT"] = req["slot"]
     type_name = "installed" if is_rm else ("binary" if merge_type == "binary" else "ebuild")
     settings.setcpv(_make_pkg(portage, settings, trees, dbapi, cpv_in, metadata, type_name))
@@ -563,7 +563,8 @@ def _cmd_run_phase(portage, req):
     if build_dir:
         settings["PORTAGE_BUILDDIR"] = build_dir
         settings["T"] = os.path.join(build_dir, "temp")
-        portage.util.ensure_dirs(settings["T"])
+        settings["HOME"] = os.path.join(build_dir, "homedir")
+    portage.prepare_build_dirs(settings["ROOT"], settings, cleanup=False)
     if image_dir:
         settings["D"] = image_dir.rstrip(os.sep) + os.sep
         eprefix = settings.get("EPREFIX", "").lstrip(os.sep)

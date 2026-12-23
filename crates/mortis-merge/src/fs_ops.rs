@@ -4,21 +4,23 @@
 //!
 //! Owner: `exec` worker.
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsString};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata, Permissions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use md5::{Digest, Md5};
 use mortis_kernel::{EffectKey, Journal};
 
 use crate::protect::{ConfMem, ConfigProtect, ProtectDecision};
+use crate::sys_unix::{
+    copy_xattrs, lchown_best_effort, mkfifo_path, set_times_nofollow, set_xattr_entries,
+};
 use crate::vdb_write::ContentsEntry;
 use crate::{MergeConfig, MergeError};
 
@@ -186,9 +188,29 @@ pub fn install_image_tree(
     old_contents: Option<&[ContentsEntry]>,
     downgrade: bool,
 ) -> Result<InstallReport, MergeError> {
+    install_image_tree_with_xattrs(
+        config,
+        image_dir,
+        protect,
+        confmem,
+        old_contents,
+        downgrade,
+        None,
+    )
+}
+
+pub(crate) fn install_image_tree_with_xattrs(
+    config: &MergeConfig,
+    image_dir: &Path,
+    protect: &ConfigProtect,
+    confmem: &mut ConfMem,
+    old_contents: Option<&[ContentsEntry]>,
+    downgrade: bool,
+    extra_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
+) -> Result<InstallReport, MergeError> {
     if !image_dir.is_dir() {
         return Err(MergeError::InvalidInput(format!(
-            "image directory does not exist: {}",
+            "missing image dir: {}",
             image_dir.display()
         )));
     }
@@ -212,13 +234,13 @@ pub fn install_image_tree(
     };
     let mut deferred = Vec::new();
 
-    // Pass 1: directories, regular files, FIFOs, and symlinks whose targets exist.
     for (src, rel, meta) in items {
         let real_dest = format!("/{}", rel.to_string_lossy().trim_start_matches('/'));
         let dest = join_root(&config.root, &real_dest);
+        let xattrs = extra_xattrs.and_then(|m| m.get(&rel));
         let ft = meta.file_type();
         if ft.is_dir() {
-            ensure_dest_dir(&config.root, &rel, Some((&src, &meta)), config)?;
+            ensure_dest_dir(&config.root, &rel, Some((&src, &meta, xattrs)), config)?;
             ctx.record(ContentsEntry::Dir { path: real_dest }, None);
         } else if ft.is_file() {
             ensure_dest_dir(
@@ -235,7 +257,7 @@ pub fn install_image_tree(
                     .is_some_and(|n| n.starts_with(".keep"));
             let (prot, mtime_sec) =
                 ctx.place_with_protect(&dest, &real_dest, &md5, None, is_keep, &meta, |hl, d| {
-                    install_regular(&src, d, &meta, config, hl)
+                    install_regular(&src, d, &meta, xattrs, config, hl)
                 })?;
             ctx.report.total_size = ctx.report.total_size.saturating_add(meta.len());
             ctx.record(
@@ -257,7 +279,7 @@ pub fn install_image_tree(
                 fs::remove_file(&dest).map_err(|e| io_err(&dest, e))?;
             }
             mkfifo_path(&dest, meta.mode())?;
-            apply_attrs(&src, &dest, &meta, config)?;
+            apply_attrs(&src, &dest, &meta, xattrs, config)?;
             set_times_nofollow(&dest, &meta)?;
             ctx.record(ContentsEntry::Fif { path: real_dest }, None);
         } else if ft.is_symlink() {
@@ -269,8 +291,6 @@ pub fn install_image_tree(
             }
         }
     }
-
-    // Pass 2 (`secondhand`): install deferred symlinks once all files/dirs exist.
     for (rel, target, meta) in deferred {
         ctx.install_symlink_item(&rel, &target, &meta)?;
     }
@@ -391,12 +411,18 @@ fn collect_image_tree(
     Ok(())
 }
 
+type LeafAttr<'a> = (
+    &'a Path,
+    &'a Metadata,
+    Option<&'a BTreeMap<String, Vec<u8>>>,
+);
+
 /// Walks `rel_dir` under `root`, following existing directory symlinks
 /// (merged-usr `/bin -> usr/bin`, `/lib64 -> usr/lib64`) without replacing them.
 fn ensure_dest_dir(
     root: &Path,
     rel_dir: &Path,
-    leaf_src: Option<(&Path, &Metadata)>,
+    leaf_src: Option<LeafAttr<'_>>,
     config: &MergeConfig,
 ) -> Result<(), MergeError> {
     let (mut cur, mut created_leaf) = (root.to_path_buf(), false);
@@ -424,8 +450,8 @@ fn ensure_dest_dir(
             Err(e) => return Err(io_err(&cur, e)),
         }
     }
-    if created_leaf && let Some((src, meta)) = leaf_src {
-        apply_attrs(src, &cur, meta, config)?;
+    if created_leaf && let Some((src, meta, xattrs)) = leaf_src {
+        apply_attrs(src, &cur, meta, xattrs, config)?;
         set_times_nofollow(&cur, meta)?;
     }
     Ok(())
@@ -435,6 +461,7 @@ fn install_regular(
     src: &Path,
     dest: &Path,
     meta: &Metadata,
+    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
     config: &MergeConfig,
     hardlinks: &mut HashMap<(u64, u64), PathBuf>,
 ) -> Result<i64, MergeError> {
@@ -449,7 +476,7 @@ fn install_regular(
         let mut w = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
         io::copy(&mut r, &mut w).map_err(|e| io_err(&tmp, e))?;
         drop(w);
-        apply_attrs(src, &tmp, meta, config)?;
+        apply_attrs(src, &tmp, meta, extra_xattrs, config)?;
     }
     fs::rename(&tmp, dest).map_err(|e| io_err(dest, e))?;
     let _ = journal.commit();
@@ -476,6 +503,7 @@ fn apply_attrs(
     src: &Path,
     dest: &Path,
     meta: &Metadata,
+    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
     cfg: &MergeConfig,
 ) -> Result<(), MergeError> {
     lchown_best_effort(dest, meta.uid(), meta.gid())?;
@@ -483,6 +511,9 @@ fn apply_attrs(
         .map_err(|e| io_err(dest, e))?;
     if cfg.features.xattr {
         copy_xattrs(src, dest, &cfg.xattr_exclude)?;
+        if let Some(attrs) = extra_xattrs {
+            set_xattr_entries(dest, attrs, &cfg.xattr_exclude)?;
+        }
     }
     Ok(())
 }
@@ -532,147 +563,6 @@ fn alloc_temp_sibling(dest: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from(&n), |p| p.join(&n))
 }
 
-fn c_path(path: &Path) -> Result<CString, MergeError> {
-    let bad = |_| {
-        io_err(
-            path,
-            io::Error::new(io::ErrorKind::InvalidInput, "NUL byte"),
-        )
-    };
-    CString::new(path.as_os_str().as_bytes()).map_err(bad)
-}
-
-fn check_rc_ignore_eperm(path: &Path, rc: libc::c_int) -> Result<(), MergeError> {
-    if rc == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    (err.raw_os_error() == Some(libc::EPERM))
-        .then_some(())
-        .ok_or_else(|| io_err(path, err))
-}
-
-/// Narrowly scoped POSIX `lchown(2)`; silently ignores `EPERM` when unprivileged.
-#[allow(unsafe_code)]
-fn lchown_best_effort(path: &Path, uid: u32, gid: u32) -> Result<(), MergeError> {
-    let c = c_path(path)?;
-    // SAFETY: `c` is a valid NUL-terminated path; `lchown` does not follow symlinks.
-    let rc = unsafe { libc::lchown(c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
-    check_rc_ignore_eperm(path, rc)
-}
-
-/// Narrowly scoped POSIX `utimensat(2)` with `AT_SYMLINK_NOFOLLOW` (ns precision).
-#[allow(unsafe_code)]
-fn set_times_nofollow(path: &Path, meta: &Metadata) -> Result<(), MergeError> {
-    let c = c_path(path)?;
-    let ts = [
-        libc::timespec {
-            tv_sec: meta.atime() as _,
-            tv_nsec: meta.atime_nsec() as _,
-        },
-        libc::timespec {
-            tv_sec: meta.mtime() as _,
-            tv_nsec: meta.mtime_nsec() as _,
-        },
-    ];
-    // SAFETY: `c` is NUL-terminated and `ts` is a valid 2-element `timespec` array.
-    let rc = unsafe {
-        libc::utimensat(
-            libc::AT_FDCWD,
-            c.as_ptr(),
-            ts.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    check_rc_ignore_eperm(path, rc)
-}
-
-/// Narrowly scoped POSIX `mkfifo(3)`.
-#[allow(unsafe_code)]
-fn mkfifo_path(path: &Path, mode: u32) -> Result<(), MergeError> {
-    let c = c_path(path)?;
-    // SAFETY: `c` is a valid NUL-terminated path string.
-    let ok = unsafe { libc::mkfifo(c.as_ptr(), (mode & 0o7777) as libc::mode_t) } == 0;
-    ok.then_some(())
-        .ok_or_else(|| io_err(path, io::Error::last_os_error()))
-}
-
-/// Copies xattrs from `src` to `dest`, skipping `exclude` patterns and degrading
-/// gracefully on unsupported filesystems or `EPERM`.
-#[allow(unsafe_code)]
-fn copy_xattrs(src: &Path, dest: &Path, exclude: &[String]) -> Result<(), MergeError> {
-    let (c_src, c_dest) = (c_path(src)?, c_path(dest)?);
-    let (sp, dp) = (c_src.as_ptr(), c_dest.as_ptr());
-    // SAFETY: NULL buffer + len 0 queries required xattr list size.
-    let len = unsafe { libc::llistxattr(sp, ptr::null_mut(), 0) };
-    if len <= 0 {
-        return Ok(());
-    }
-    let mut names = vec![0u8; len as usize];
-    // SAFETY: `names` has `len` writable bytes matching the queried size.
-    let n = unsafe { libc::llistxattr(sp, names.as_mut_ptr().cast(), names.len()) };
-    if n <= 0 {
-        return Ok(());
-    }
-    for raw in names[..n as usize]
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-    {
-        if exclude.iter().any(|pat| glob_match(pat.as_bytes(), raw)) {
-            continue;
-        }
-        let Ok(c_name) = CString::new(raw) else {
-            continue;
-        };
-        let np = c_name.as_ptr();
-        // SAFETY: NULL buffer + len 0 queries attribute value size.
-        let vlen = unsafe { libc::lgetxattr(sp, np, ptr::null_mut(), 0) };
-        if vlen < 0 {
-            continue;
-        }
-        let mut val = vec![0u8; vlen as usize];
-        // SAFETY: `val` has `vlen` writable bytes (noop when vlen == 0).
-        let got = if vlen == 0 {
-            0
-        } else {
-            unsafe { libc::lgetxattr(sp, np, val.as_mut_ptr().cast(), val.len()) }
-        };
-        if got < 0 {
-            continue;
-        }
-        val.truncate(got as usize);
-        // SAFETY: `dp`, `np`, and `val` are valid pointers for `lsetxattr`.
-        let rc = unsafe { libc::lsetxattr(dp, np, val.as_ptr().cast(), val.len(), 0) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            let ign = matches!(
-                err.raw_os_error(),
-                Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EROFS | libc::ENODATA)
-            );
-            if !ign {
-                return Err(io_err(dest, err));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn glob_match(p: &[u8], t: &[u8]) -> bool {
-    let (mut pi, mut ti, mut sp, mut st) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            (pi, ti) = (pi + 1, ti + 1);
-        } else if pi < p.len() && p[pi] == b'*' {
-            (sp, st, pi) = (Some(pi), ti, pi + 1);
-        } else if let Some(s) = sp {
-            (pi, st, ti) = (s + 1, st + 1, st + 1);
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|&c| c == b'*')
-}
-
 fn hex_lower(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -686,15 +576,5 @@ fn io_err(path: &Path, source: io::Error) -> MergeError {
     MergeError::Io {
         path: path.to_path_buf(),
         source,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn glob_match_handles_xattr_exclude_patterns() {
-        assert!(super::glob_match(b"security.evm", b"security.evm"));
-        assert!(super::glob_match(b"user.pax.*", b"user.pax.flags"));
-        assert!(!super::glob_match(b"security.evm", b"security.capability"));
     }
 }

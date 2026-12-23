@@ -12,6 +12,7 @@ pub mod collision;
 pub mod elf;
 pub mod fs_ops;
 pub mod protect;
+mod sys_unix;
 pub mod transaction;
 pub mod vdb_write;
 

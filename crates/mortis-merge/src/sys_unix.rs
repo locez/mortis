@@ -1,0 +1,199 @@
+//! Narrowly scoped POSIX syscall wrappers (`lchown`, `utimensat`, `mkfifo`,
+//! `llistxattr`/`lgetxattr`/`lsetxattr`) isolated from safe merge logic.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs::Metadata;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::ptr;
+
+use crate::MergeError;
+
+fn io_err(path: &Path, source: io::Error) -> MergeError {
+    MergeError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn c_path(path: &Path) -> Result<CString, MergeError> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io_err(
+            path,
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL byte"),
+        )
+    })
+}
+
+fn check_rc_ignore_eperm(path: &Path, rc: libc::c_int) -> Result<(), MergeError> {
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    (err.raw_os_error() == Some(libc::EPERM))
+        .then_some(())
+        .ok_or_else(|| io_err(path, err))
+}
+
+/// Narrowly scoped POSIX `lchown(2)`; silently ignores `EPERM` when unprivileged.
+#[allow(unsafe_code)]
+pub(crate) fn lchown_best_effort(path: &Path, uid: u32, gid: u32) -> Result<(), MergeError> {
+    let c = c_path(path)?;
+    // SAFETY: `c` is a valid NUL-terminated path; `lchown` does not follow symlinks.
+    let rc = unsafe { libc::lchown(c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
+    check_rc_ignore_eperm(path, rc)
+}
+
+/// Narrowly scoped POSIX `utimensat(2)` with `AT_SYMLINK_NOFOLLOW` (ns precision).
+#[allow(unsafe_code)]
+pub(crate) fn set_times_nofollow(path: &Path, meta: &Metadata) -> Result<(), MergeError> {
+    let c = c_path(path)?;
+    let ts = [
+        libc::timespec {
+            tv_sec: meta.atime() as _,
+            tv_nsec: meta.atime_nsec() as _,
+        },
+        libc::timespec {
+            tv_sec: meta.mtime() as _,
+            tv_nsec: meta.mtime_nsec() as _,
+        },
+    ];
+    // SAFETY: `c` is NUL-terminated and `ts` is a valid 2-element `timespec` array.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            ts.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    check_rc_ignore_eperm(path, rc)
+}
+
+/// Narrowly scoped POSIX `mkfifo(3)`.
+#[allow(unsafe_code)]
+pub(crate) fn mkfifo_path(path: &Path, mode: u32) -> Result<(), MergeError> {
+    let c = c_path(path)?;
+    // SAFETY: `c` is a valid NUL-terminated path string.
+    let ok = unsafe { libc::mkfifo(c.as_ptr(), (mode & 0o7777) as libc::mode_t) } == 0;
+    ok.then_some(())
+        .ok_or_else(|| io_err(path, io::Error::last_os_error()))
+}
+
+/// Copies xattrs from `src` to `dest`, skipping `exclude` patterns and degrading
+/// gracefully on unsupported filesystems or `EPERM`.
+#[allow(unsafe_code)]
+pub(crate) fn copy_xattrs(src: &Path, dest: &Path, exclude: &[String]) -> Result<(), MergeError> {
+    let (c_src, c_dest) = (c_path(src)?, c_path(dest)?);
+    let (sp, dp) = (c_src.as_ptr(), c_dest.as_ptr());
+    // SAFETY: NULL buffer + len 0 queries required xattr list size.
+    let len = unsafe { libc::llistxattr(sp, ptr::null_mut(), 0) };
+    if len <= 0 {
+        return Ok(());
+    }
+    let mut names = vec![0u8; len as usize];
+    // SAFETY: `names` has `len` writable bytes matching the queried size.
+    let n = unsafe { libc::llistxattr(sp, names.as_mut_ptr().cast(), names.len()) };
+    if n <= 0 {
+        return Ok(());
+    }
+    for raw in names[..n as usize]
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+    {
+        if exclude.iter().any(|pat| glob_match(pat.as_bytes(), raw)) {
+            continue;
+        }
+        let Ok(c_name) = CString::new(raw) else {
+            continue;
+        };
+        let np = c_name.as_ptr();
+        // SAFETY: NULL buffer + len 0 queries attribute value size.
+        let vlen = unsafe { libc::lgetxattr(sp, np, ptr::null_mut(), 0) };
+        if vlen < 0 {
+            continue;
+        }
+        let mut val = vec![0u8; vlen as usize];
+        // SAFETY: `val` has `vlen` writable bytes (noop when vlen == 0).
+        let got = if vlen == 0 {
+            0
+        } else {
+            unsafe { libc::lgetxattr(sp, np, val.as_mut_ptr().cast(), val.len()) }
+        };
+        if got < 0 {
+            continue;
+        }
+        val.truncate(got as usize);
+        set_one_xattr(dest, dp, np, &val)?;
+    }
+    Ok(())
+}
+
+/// Applies PAX-extracted xattrs (`SCHILY.xattr.*`, e.g. `security.capability`).
+pub(crate) fn set_xattr_entries(
+    dest: &Path,
+    attrs: &BTreeMap<String, Vec<u8>>,
+    exclude: &[String],
+) -> Result<(), MergeError> {
+    let c_dest = c_path(dest)?;
+    for (name, val) in attrs {
+        let raw = name.as_bytes();
+        if exclude.iter().any(|pat| glob_match(pat.as_bytes(), raw)) {
+            continue;
+        }
+        let Ok(c_name) = CString::new(raw) else {
+            continue;
+        };
+        set_one_xattr(dest, c_dest.as_ptr(), c_name.as_ptr(), val)?;
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn set_one_xattr(
+    dest: &Path,
+    dp: *const libc::c_char,
+    np: *const libc::c_char,
+    val: &[u8],
+) -> Result<(), MergeError> {
+    // SAFETY: `dp`, `np`, and `val` are valid pointers for `lsetxattr`.
+    let rc = unsafe { libc::lsetxattr(dp, np, val.as_ptr().cast(), val.len(), 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    let ign = matches!(
+        err.raw_os_error(),
+        Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EROFS | libc::ENODATA)
+    );
+    if ign { Ok(()) } else { Err(io_err(dest, err)) }
+}
+
+fn glob_match(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti, mut sp, mut st) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            (pi, ti) = (pi + 1, ti + 1);
+        } else if pi < p.len() && p[pi] == b'*' {
+            (sp, st, pi) = (Some(pi), ti, pi + 1);
+        } else if let Some(s) = sp {
+            (pi, st, ti) = (s + 1, st + 1, st + 1);
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn glob_match_handles_xattr_exclude_patterns() {
+        assert!(super::glob_match(b"security.evm", b"security.evm"));
+        assert!(super::glob_match(b"user.pax.*", b"user.pax.flags"));
+        assert!(!super::glob_match(b"security.evm", b"security.capability"));
+    }
+}
