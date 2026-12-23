@@ -1,0 +1,24 @@
+# cpv	category	pn	version	revision (Portage catpkgsplit) or INVALID
+dev-libs/openssl-3.4.0-r1	dev-libs	openssl	3.4.0	r1
+sys-apps/portage-3.0.83	sys-apps	portage	3.0.83	r0
+app-misc/foo-1-2	INVALID
+app-misc/foo-bar-1.0	app-misc	foo-bar	1.0	r0
+x11-libs/gtk+-3.24.1	x11-libs	gtk+	3.24.1	r0
+dev-lang/python-3.14.0_rc1_p2-r3	dev-lang	python	3.14.0_rc1_p2	r3
+a/b-1-r2	a	b	1	r2
+media-libs/libv4l-1.0	media-libs	libv4l	1.0	r0
+net-misc/foo-2-r0	net-misc	foo	2	r0
+cat/pkg-1-1.0	INVALID
+cat/pkg-r1-1	cat	pkg-r1	1	r0
+cat/-pkg-1	INVALID
+cat/pkg_-1	cat	pkg_	1	r0
+cat/+pkg-1	INVALID
+cat/pkg	INVALID
+cat/pkg-1a2	INVALID
+cat/pkg-1.	INVALID
+nocat-1.0	null	nocat	1.0	r0
+cat/pkg-1.0-r	INVALID
+cat/pkg-1.0-r1-r2	INVALID
+.cat/pkg-1	INVALID
+cat.x/p.k-1	INVALID
+cat/pkg-1.0_beta-r1	cat	pkg	1.0_beta	r1

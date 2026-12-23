@@ -1,7 +1,5 @@
-//! mortis-pms (L0): minimal PMS atoms — package versions and CPVs.
-//!
-//! Owner: `store` worker. Signatures are the handoff contract; bodies are
-//! stubs to be implemented per PMS §3.2 (version syntax) and §3.3 (ordering).
+//! mortis-pms (L0): minimal PMS atoms — package versions (PMS §3.2 syntax,
+//! §3.3 ordering) and CPVs, verified against Portage `vercmp`/`catpkgsplit`.
 
 mod cpv;
 mod version;
