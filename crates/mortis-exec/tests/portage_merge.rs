@@ -241,3 +241,57 @@ fn crashed_worker_is_detected_and_subsequent_call_respawns_fresh_worker() {
     assert!(notices[0].starts_with("respawned-pid="), "{notices:?}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_phase_uses_warm_daemon_and_injects_roots() {
+    let dir = temp_dir("merge-run-phase");
+    let fake_py = dir.join("fake-py.sh");
+    let log_file = dir.join("phase.jsonl");
+    let script = format!(
+        "#!/bin/sh\n\
+         while IFS= read -r line; do\n\
+           printf '%s\\n' \"$line\" >> \"{}\"\n\
+           case \"$line\" in\n\
+             *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+             *) printf '{{\"ok\":true,\"notices\":[\"pid=%s\"]}}\\n' \"$$\" ;;\n\
+           esac\n\
+         done\n",
+        log_file.display()
+    );
+    write_exec_script(&fake_py, &script);
+
+    let cfg_root = dir.join("cfg");
+    let target_root = dir.join("root");
+    let provider = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: cfg_root.clone(),
+        root: target_root.clone(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+
+    let runtime = rt();
+    let n1 = runtime
+        .block_on(provider.run_phase(
+            serde_json::json!({
+                "phase": "postinst",
+                "cpv": "app-misc/demo-1.0",
+                "slot": "0",
+                "merge_type": "binary",
+            }),
+            "app-misc/demo-1.0",
+        ))
+        .unwrap();
+    let n2 = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    assert_eq!(n1, n2, "run_phase and finalize_wave must share daemon PID");
+
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["cmd"], "run-phase");
+    assert_eq!(lines[0]["phase"], "postinst");
+    assert_eq!(lines[0]["config_root"], cfg_root.to_string_lossy().as_ref());
+    assert_eq!(lines[0]["root"], target_root.to_string_lossy().as_ref());
+    let _ = fs::remove_dir_all(&dir);
+}

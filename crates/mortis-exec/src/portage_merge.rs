@@ -308,6 +308,22 @@ impl PortageMergeProvider {
         Self::new(PortageMergeConfig::from_config(config))
     }
 
+    /// Executes a single ebuild lifecycle phase (`setup`, `preinst`,
+    /// `postinst`, `prerm`, `postrm`) over the warm persistent daemon.
+    pub async fn run_phase(
+        &self,
+        mut req: serde_json::Value,
+        cpv_label: &str,
+    ) -> Result<Vec<String>, ExecError> {
+        if let Some(obj) = req.as_object_mut() {
+            obj.entry("config_root")
+                .or_insert_with(|| serde_json::json!(self.config.config_root));
+            obj.entry("root")
+                .or_insert_with(|| serde_json::json!(self.config.root));
+        }
+        self.invoke_helper("run-phase", cpv_label, req, false).await
+    }
+
     async fn invoke_helper(
         &self,
         subcommand: &str,
@@ -569,6 +585,8 @@ mod tests {
         assert!(MERGE_HELPER_PY.contains("def _cmd_merge_binpkg"));
         assert!(MERGE_HELPER_PY.contains("def _cmd_unmerge"));
         assert!(MERGE_HELPER_PY.contains("def _cmd_finalize_wave"));
+        assert!(MERGE_HELPER_PY.contains("def _cmd_run_phase"));
+        assert!(MERGE_HELPER_PY.contains("\"run-phase\": _cmd_run_phase"));
         assert!(MERGE_HELPER_PY.contains("def _run_daemon"));
         assert!(MERGE_HELPER_PY.contains("if cmd == \"daemon\":"));
         assert!(MERGE_HELPER_PY.contains("if cmd == \"quit\":"));

@@ -94,9 +94,36 @@ def _set_replacing_versions(portage, settings, vardb, cpv_str, slot):
     )
 
 
-def _cmd_merge_ebuild(portage, req):
+def _normalize_metadata(portage, cpv_in, raw):
+    from _emerge.Package import Package
+
+    cat, pf = portage.catsplit(cpv_in)
+    raw.setdefault("CATEGORY", cat)
+    raw.setdefault("PF", pf)
+    raw.setdefault("EAPI", "0")
+    raw.setdefault("SLOT", "0")
+    return {k: raw.get(k, "") for k in Package.metadata_keys}
+
+
+def _make_pkg(portage, settings, trees, dbapi, cpv_in, metadata, type_name):
     from _emerge.Package import Package
     from _emerge.RootConfig import RootConfig
+
+    cpv_obj = portage.versions._pkg_str(
+        cpv_in, metadata=metadata, settings=settings, db=dbapi
+    )
+    return Package(
+        built=(type_name in ("binary", "installed")),
+        cpv=cpv_obj,
+        installed=(type_name == "installed"),
+        metadata=metadata,
+        root_config=RootConfig(portage.settings, trees, None),
+        type_name=type_name,
+    )
+
+
+def _cmd_merge_ebuild(portage, req):
+    from _emerge.Package import Package
 
     cpv_in = req["cpv"]
     ebuild_in = req["ebuild_path"]
@@ -117,19 +144,9 @@ def _cmd_merge_ebuild(portage, req):
             portdb.aux_get(cpv_in, Package.metadata_keys, myrepo=myrepo),
         )
     )
-    root_config = RootConfig(portage.settings, trees, None)
-    cpv_obj = portage.versions._pkg_str(
-        cpv_in, metadata=metadata, settings=settings, db=portdb
+    settings.setcpv(
+        _make_pkg(portage, settings, trees, portdb, cpv_in, metadata, "ebuild")
     )
-    pkg = Package(
-        built=False,
-        cpv=cpv_obj,
-        installed=False,
-        metadata=metadata,
-        root_config=root_config,
-        type_name="ebuild",
-    )
-    settings.setcpv(pkg)
     portage.doebuild_environment(ebuild, "setup", settings=settings, db=portdb)
 
     req_build = req.get("build_dir")
@@ -224,12 +241,7 @@ def _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args):
                     if isinstance(val, bytes)
                     else str(val).strip()
                 )
-    cat, pf = portage.catsplit(cpv_in)
-    raw.setdefault("CATEGORY", cat)
-    raw.setdefault("PF", pf)
-    raw.setdefault("EAPI", "0")
-    raw.setdefault("SLOT", "0")
-    return {k: raw.get(k, "") for k in Package.metadata_keys}
+    return _normalize_metadata(portage, cpv_in, raw)
 
 
 def _cmd_merge_binpkg(portage, req):
@@ -241,8 +253,6 @@ def _cmd_merge_binpkg(portage, req):
     from _emerge.BinpkgExtractorAsync import BinpkgExtractorAsync
     from _emerge.EbuildBuildDir import EbuildBuildDir
     from _emerge.EbuildPhase import EbuildPhase
-    from _emerge.Package import Package
-    from _emerge.RootConfig import RootConfig
 
     cpv_in = req["cpv"]
     pkg_path = req["pkg_path"]
@@ -277,19 +287,9 @@ def _cmd_merge_binpkg(portage, req):
 
     gpkg_args = _resolve_gpkg_verify_signature(req, bintree, cpv_in)
     metadata = _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args)
-    root_config = RootConfig(portage.settings, trees, None)
-    cpv_obj = portage.versions._pkg_str(
-        cpv_in, metadata=metadata, settings=settings, db=bintree.dbapi
+    settings.setcpv(
+        _make_pkg(portage, settings, trees, bintree.dbapi, cpv_in, metadata, "binary")
     )
-    pkg = Package(
-        built=True,
-        cpv=cpv_obj,
-        installed=False,
-        metadata=metadata,
-        root_config=root_config,
-        type_name="binary",
-    )
-    settings.setcpv(pkg)
 
     cat, pf = portage.catsplit(cpv_in)
     dir_path = os.path.join(
@@ -508,24 +508,117 @@ def _count_cfg_updates(eroot, config_protect):
     return total
 
 
+def _read_metadata_dir(portage, meta_dir, cpv_in):
+    from _emerge.Package import Package
+
+    raw = {}
+    if meta_dir and os.path.isdir(meta_dir):
+        for key in Package.metadata_keys:
+            path = os.path.join(meta_dir, key)
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                        raw[key] = f.read().strip()
+                except OSError:
+                    pass
+    return _normalize_metadata(portage, cpv_in, raw)
+
+
+def _cmd_run_phase(portage, req):
+    from portage.util._async.SchedulerInterface import SchedulerInterface
+    from portage.util._eventloop.global_event_loop import global_event_loop
+    from _emerge.BinpkgEnvExtractor import BinpkgEnvExtractor
+    from _emerge.EbuildPhase import EbuildPhase
+
+    phase = req.get("phase")
+    if phase not in ("setup", "preinst", "postinst", "prerm", "postrm"):
+        return False, [], f"unsupported phase: {phase}"
+
+    cpv_in = req["cpv"]
+    _, pf = portage.catsplit(cpv_in)
+    merge_type = req.get("merge_type") or "binary"
+    build_dir, image_dir, vdb_dir = req.get("build_dir"), req.get("image_dir"), req.get("vdb_dir")
+    ebuild_path = req.get("ebuild_path")
+    if not ebuild_path:
+        bases = (vdb_dir, os.path.join(build_dir, "build-info") if build_dir else None)
+        ebuild_path = next((os.path.join(b, f"{pf}.ebuild") for b in bases if b and os.path.isfile(os.path.join(b, f"{pf}.ebuild"))), None)
+    if not ebuild_path or not os.path.isfile(ebuild_path):
+        return False, [], f"ebuild does not exist for {phase}: {ebuild_path}"
+
+    trees = portage.db[portage.settings["EROOT"]]
+    is_rm = phase in ("prerm", "postrm")
+    dbapi = trees["vartree"].dbapi if is_rm else (trees["bintree"].dbapi if merge_type == "binary" else trees["porttree"].dbapi)
+    settings = portage.config(clone=portage.settings)
+    meta_dir = (vdb_dir if (is_rm or phase == "postinst") else None) or (os.path.join(build_dir, "build-info") if build_dir else vdb_dir)
+    metadata = _read_metadata_dir(portage, meta_dir, cpv_in)
+    if req.get("slot"):
+        metadata["SLOT"] = req["slot"]
+    type_name = "installed" if is_rm else ("binary" if merge_type == "binary" else "ebuild")
+    settings.setcpv(_make_pkg(portage, settings, trees, dbapi, cpv_in, metadata, type_name))
+    settings["EBUILD"] = ebuild_path
+    settings.configdict["pkg"]["EMERGE_FROM"] = "binary" if merge_type == "binary" else "ebuild"
+    settings.configdict["pkg"]["MERGE_TYPE"] = merge_type
+    portage.doebuild_environment(ebuild_path, phase, settings=settings, db=dbapi)
+
+    if build_dir:
+        settings["PORTAGE_BUILDDIR"] = build_dir
+        settings["T"] = os.path.join(build_dir, "temp")
+        portage.util.ensure_dirs(settings["T"])
+    if image_dir:
+        settings["D"] = image_dir.rstrip(os.sep) + os.sep
+        eprefix = settings.get("EPREFIX", "").lstrip(os.sep)
+        settings["ED"] = os.path.join(image_dir, eprefix).rstrip(os.sep) + os.sep if eprefix else settings["D"]
+    if req.get("replacing_versions"):
+        settings["REPLACING_VERSIONS"] = str(req["replacing_versions"])
+    if req.get("replaced_by_version"):
+        settings["REPLACED_BY_VERSION"] = str(req["replaced_by_version"])
+    if phase == "postinst" and vdb_dir:
+        settings["PORTAGE_UPDATE_ENV"] = os.path.join(vdb_dir, "environment.bz2")
+
+    scheduler = SchedulerInterface(global_event_loop())
+    if not os.path.isfile(os.path.join(settings["T"], "environment")):
+        cands = (vdb_dir if is_rm else None, os.path.join(settings["PORTAGE_BUILDDIR"], "build-info"), vdb_dir)
+        env_bz2 = next((os.path.join(d, "environment.bz2") for d in cands if d and os.path.isfile(os.path.join(d, "environment.bz2"))), None)
+        if env_bz2:
+            infloc = os.path.join(settings["PORTAGE_BUILDDIR"], "build-info")
+            portage.util.ensure_dirs(infloc)
+            dst_bz2 = os.path.join(infloc, "environment.bz2")
+            if os.path.realpath(env_bz2) != os.path.realpath(dst_bz2):
+                shutil.copy2(env_bz2, dst_bz2)
+            ext = BinpkgEnvExtractor(background=False, scheduler=scheduler, settings=settings)
+            ext.start()
+            if ext.wait() != os.EX_OK:
+                return False, [], f"failed to extract environment for {phase} ({cpv_in})"
+
+    task = EbuildPhase(background=False, phase=phase, scheduler=scheduler, settings=settings)
+    task.start()
+    ret = task.wait()
+    import portage.elog
+
+    portage.elog.elog_process(cpv_in, settings)
+    if ret == os.EX_OK:
+        return True, [], None
+    if phase == "postinst":
+        return True, [f"pkg_postinst reported non-zero status {ret} for {cpv_in}"], None
+    return False, [], f"pkg_{phase} failed with exit code {ret} for {cpv_in}"
+
+
 def _handlers():
     return {
         "merge-ebuild": _cmd_merge_ebuild,
         "merge-binpkg": _cmd_merge_binpkg,
         "unmerge": _cmd_unmerge,
         "finalize-wave": _cmd_finalize_wave,
+        "run-phase": _cmd_run_phase,
     }
 
 
 def _flush_logs():
-    try:
-        sys.stdout.flush()
-    except Exception:
-        pass
-    try:
-        sys.stderr.flush()
-    except Exception:
-        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
 
 
 def _close_event_loop():
@@ -535,6 +628,21 @@ def _close_event_loop():
         global_event_loop().close()
     except Exception:
         pass
+
+
+def _dispatch_one(out, portage, handlers, cmd, req):
+    handler = handlers.get(cmd)
+    if handler is None:
+        _flush_logs()
+        _emit(out, {"ok": False, "notices": [], "error": f"unknown cmd: {cmd}"})
+        return False
+    ok, notices, err = handler(portage, req)
+    payload = {"ok": bool(ok), "notices": notices}
+    if err:
+        payload["error"] = err
+    _flush_logs()
+    _emit(out, payload)
+    return bool(ok)
 
 
 def _run_daemon(out):
@@ -554,30 +662,10 @@ def _run_daemon(out):
                 _flush_logs()
                 _emit(out, {"ok": True, "notices": []})
                 return 0
-            handler = handlers.get(cmd)
-            if handler is None:
-                _flush_logs()
-                _emit(
-                    out,
-                    {"ok": False, "notices": [], "error": f"unknown cmd: {cmd}"},
-                )
-                continue
-            ok, notices, err = handler(portage, req)
-            payload = {"ok": bool(ok), "notices": notices}
-            if err:
-                payload["error"] = err
-            _flush_logs()
-            _emit(out, payload)
+            _dispatch_one(out, portage, handlers, cmd, req)
         except Exception as exc:
             _flush_logs()
-            _emit(
-                out,
-                {
-                    "ok": False,
-                    "notices": [],
-                    "error": f"{type(exc).__name__}: {exc}",
-                },
-            )
+            _emit(out, {"ok": False, "notices": [], "error": f"{type(exc).__name__}: {exc}"})
 
 
 def main():
@@ -592,17 +680,7 @@ def main():
             return _run_daemon(out)
         req = json.loads(sys.stdin.read() or "{}")
         _apply_roots(req)
-        portage = _import_portage()
-        handler = _handlers().get(cmd)
-        if handler is None:
-            _emit(out, {"ok": False, "notices": [], "error": f"unknown cmd: {cmd}"})
-            return 2
-        ok, notices, err = handler(portage, req)
-        payload = {"ok": bool(ok), "notices": notices}
-        if err:
-            payload["error"] = err
-        _flush_logs()
-        _emit(out, payload)
+        ok = _dispatch_one(out, _import_portage(), _handlers(), cmd, req)
         return 0 if ok else 1
     except Exception as exc:
         _flush_logs()
