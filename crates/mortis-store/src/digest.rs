@@ -1,8 +1,15 @@
-//! Streaming multi-digest hashing and size+digest verification.
+//! Streaming multi-digest hashing and size+digest verification
+//! (Portage `checksum.py` `verify_all`: size first, then every digest).
 
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
+use blake2::Blake2b512;
+use md5::Md5;
 use mortis_plan::Digests;
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::StoreError;
 
@@ -22,47 +29,271 @@ pub enum HashAlgo {
 }
 
 impl HashAlgo {
-    /// Maps a Portage hash name (`"BLAKE2B"`); `None` if unsupported.
-    pub fn from_portage_name(_name: &str) -> Option<Self> {
-        todo!("store")
+    const ALL: [Self; 5] = [
+        Self::Blake2b,
+        Self::Sha512,
+        Self::Sha256,
+        Self::Sha1,
+        Self::Md5,
+    ];
+
+    /// Maps a Portage hash name (`"BLAKE2B"`, case-sensitive like Portage);
+    /// `None` if unsupported.
+    pub fn from_portage_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.portage_name() == name)
     }
 
     /// The Portage hash name.
     pub fn portage_name(self) -> &'static str {
-        todo!("store")
+        match self {
+            Self::Blake2b => "BLAKE2B",
+            Self::Sha512 => "SHA512",
+            Self::Sha256 => "SHA256",
+            Self::Sha1 => "SHA1",
+            Self::Md5 => "MD5",
+        }
+    }
+
+    /// Lowercase hex digest of `data` (Portage `checksum_str`).
+    pub fn hex_digest(self, data: &[u8]) -> String {
+        let mut state = State::new(self);
+        state.update(data);
+        state.finish_hex()
+    }
+}
+
+#[derive(Debug)]
+enum State {
+    Blake2b(Blake2b512),
+    Sha512(Sha512),
+    Sha256(Sha256),
+    Sha1(Sha1),
+    Md5(Md5),
+}
+
+impl State {
+    fn new(algo: HashAlgo) -> Self {
+        match algo {
+            HashAlgo::Blake2b => Self::Blake2b(Blake2b512::new()),
+            HashAlgo::Sha512 => Self::Sha512(Sha512::new()),
+            HashAlgo::Sha256 => Self::Sha256(Sha256::new()),
+            HashAlgo::Sha1 => Self::Sha1(Sha1::new()),
+            HashAlgo::Md5 => Self::Md5(Md5::new()),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Blake2b(h) => h.update(data),
+            Self::Sha512(h) => h.update(data),
+            Self::Sha256(h) => h.update(data),
+            Self::Sha1(h) => h.update(data),
+            Self::Md5(h) => h.update(data),
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        let bytes = match self {
+            Self::Blake2b(h) => h.finalize().to_vec(),
+            Self::Sha512(h) => h.finalize().to_vec(),
+            Self::Sha256(h) => h.finalize().to_vec(),
+            Self::Sha1(h) => h.finalize().to_vec(),
+            Self::Md5(h) => h.finalize().to_vec(),
+        };
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
 /// Incremental hasher computing several digests in one pass.
 #[derive(Debug)]
 pub struct MultiHasher {
-    algos: Vec<HashAlgo>,
+    states: Vec<(HashAlgo, State)>,
     size: u64,
 }
 
 impl MultiHasher {
-    /// Hasher for the supported algorithms named in `expected`.
-    pub fn for_digests(_expected: &Digests) -> Self {
-        todo!("store")
+    /// Hasher for the supported algorithms named in `expected`; unsupported
+    /// names (e.g. `SHA3_256`) are ignored.
+    pub fn for_digests(expected: &Digests) -> Self {
+        let states = expected
+            .keys()
+            .filter_map(|name| HashAlgo::from_portage_name(name))
+            .map(|algo| (algo, State::new(algo)))
+            .collect();
+        Self { states, size: 0 }
     }
 
     /// Feeds bytes.
-    pub fn update(&mut self, _data: &[u8]) {
-        todo!("store")
+    pub fn update(&mut self, data: &[u8]) {
+        self.size += data.len() as u64;
+        for (_, state) in &mut self.states {
+            state.update(data);
+        }
     }
 
-    /// Checks size and every computed digest against expectations.
-    pub fn verify(self, _size: Option<u64>, _expected: &Digests) -> Result<(), StoreError> {
-        let _ = (&self.algos, self.size);
-        todo!("store")
+    /// Checks `size` (if given) and then every computed digest against
+    /// `expected` (hex compared case-insensitively). Fails when no supported
+    /// digest is available, like Portage's "Insufficient data for checksum
+    /// verification".
+    pub fn verify(self, size: Option<u64>, expected: &Digests) -> Result<(), StoreError> {
+        check_size(size, self.size)?;
+        if self.states.is_empty() {
+            return Err(insufficient(expected));
+        }
+        for (algo, state) in self.states {
+            let name = algo.portage_name();
+            let actual = state.finish_hex();
+            let want = &expected[name];
+            if !want.eq_ignore_ascii_case(&actual) {
+                return Err(StoreError::Mismatch {
+                    field: name.to_owned(),
+                    expected: want.clone(),
+                    actual,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
-/// Verifies an existing file's size and digests.
-pub fn verify_file(
-    _path: &Path,
-    _size: Option<u64>,
-    _expected: &Digests,
-) -> Result<(), StoreError> {
-    todo!("store")
+fn check_size(expected: Option<u64>, actual: u64) -> Result<(), StoreError> {
+    match expected {
+        Some(want) if want != actual => Err(StoreError::Mismatch {
+            field: "SIZE".to_owned(),
+            expected: want.to_string(),
+            actual: actual.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn insufficient(expected: &Digests) -> StoreError {
+    let got: Vec<&str> = expected.keys().map(String::as_str).collect();
+    StoreError::Parse {
+        what: "digests".to_owned(),
+        line: None,
+        reason: format!(
+            "insufficient data for checksum verification (got [{}])",
+            got.join(" ")
+        ),
+    }
+}
+
+/// Verifies an existing file's size (checked first, from metadata, without
+/// hashing) and digests.
+pub fn verify_file(path: &Path, size: Option<u64>, expected: &Digests) -> Result<(), StoreError> {
+    let io_err = |source| StoreError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io_err)?;
+    check_size(size, file.metadata().map_err(io_err)?.len())?;
+    let mut hasher = MultiHasher::for_digests(expected);
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    hasher.verify(size, expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Reference values from Portage: `checksum_str(b"abc", "<ALGO>")`.
+    const ABC: [(&str, &str); 5] = [
+        (
+            "BLAKE2B",
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+        ),
+        (
+            "SHA512",
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        ),
+        (
+            "SHA256",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        ("SHA1", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+        ("MD5", "900150983cd24fb0d6963f7d28e17f72"),
+    ];
+
+    fn digests(pairs: &[(&str, &str)]) -> Digests {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn names_round_trip_and_are_case_sensitive() {
+        for algo in HashAlgo::ALL {
+            assert_eq!(HashAlgo::from_portage_name(algo.portage_name()), Some(algo));
+        }
+        assert_eq!(HashAlgo::from_portage_name("blake2b"), None);
+        assert_eq!(HashAlgo::from_portage_name("SHA3_256"), None);
+    }
+
+    #[test]
+    fn hex_digest_matches_portage() {
+        for (name, hex) in ABC {
+            let algo = HashAlgo::from_portage_name(name).unwrap();
+            assert_eq!(algo.hex_digest(b"abc"), hex, "{name}");
+        }
+    }
+
+    #[test]
+    fn verify_checks_all_supported_and_ignores_unknown() {
+        let mut expected = digests(&ABC);
+        expected.insert("SHA3_256".into(), "ignored".into());
+        let mut h = MultiHasher::for_digests(&expected);
+        h.update(b"a");
+        h.update(b"bc");
+        h.verify(Some(3), &expected).unwrap();
+    }
+
+    #[test]
+    fn verify_reports_size_before_digest() {
+        let expected = digests(&[("SHA1", "00")]);
+        let mut h = MultiHasher::for_digests(&expected);
+        h.update(b"abc");
+        let err = h.verify(Some(4), &expected).unwrap_err();
+        assert!(matches!(err, StoreError::Mismatch { ref field, .. } if field == "SIZE"));
+    }
+
+    #[test]
+    fn verify_rejects_digest_mismatch_and_missing_digests() {
+        let expected = digests(&[ABC[0], ("SHA1", "00")]);
+        let mut h = MultiHasher::for_digests(&expected);
+        h.update(b"abc");
+        let err = h.verify(None, &expected).unwrap_err();
+        assert!(matches!(err, StoreError::Mismatch { ref field, .. } if field == "SHA1"));
+
+        let only_unknown = digests(&[("WHIRLPOOL", "00")]);
+        let h = MultiHasher::for_digests(&only_unknown);
+        assert!(matches!(
+            h.verify(Some(0), &only_unknown),
+            Err(StoreError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn verify_file_reads_from_disk() {
+        let dir = std::env::temp_dir().join(format!("mortis-digest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("abc");
+        std::fs::write(&path, b"abc").unwrap();
+        verify_file(&path, Some(3), &digests(&ABC)).unwrap();
+        assert!(verify_file(&path, Some(2), &digests(&ABC)).is_err());
+        assert!(matches!(
+            verify_file(&dir.join("missing"), None, &digests(&ABC)),
+            Err(StoreError::Io { .. })
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

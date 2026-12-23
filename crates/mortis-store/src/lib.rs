@@ -48,6 +48,10 @@ pub enum StoreError {
     },
     /// OpenPGP verification failure.
     Signature(String),
+    /// The artifact carries no signature at all (e.g. an unsigned gpkg);
+    /// distinct from [`StoreError::Signature`] so callers can apply an
+    /// "if present" policy without string matching.
+    Unsigned(PathBuf),
 }
 
 impl fmt::Display for StoreError {
@@ -64,6 +68,7 @@ impl fmt::Display for StoreError {
                 actual,
             } => write!(f, "{field} mismatch: expected {expected}, got {actual}"),
             Self::Signature(msg) => write!(f, "signature: {msg}"),
+            Self::Unsigned(path) => write!(f, "{}: not signed", path.display()),
         }
     }
 }
