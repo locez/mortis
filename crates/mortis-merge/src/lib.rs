@@ -39,7 +39,7 @@ pub struct MergeFeatures {
     pub config_protect_if_modified: bool,
     /// `FEATURES=noclean`: retain temporary staging directories after merge.
     pub noclean: bool,
-    /// `NOCONFMEM` / `--noconfmem`: disable `/var/cache/edb/config` deduplication.
+    /// `NOCONFMEM` / `--noconfmem`: disable `/var/lib/portage/config` deduplication.
     pub noconfmem: bool,
 }
 

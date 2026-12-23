@@ -600,5 +600,8 @@ mod tests {
         assert!(MERGE_HELPER_PY.contains("bintree.populate()"));
         assert!(MERGE_HELPER_PY.contains("allocated_pkg_path=pkg_path"));
         assert!(MERGE_HELPER_PY.contains("verify_signature"));
+        assert!(MERGE_HELPER_PY.contains("tempfile.mkdtemp"));
+        assert!(MERGE_HELPER_PY.contains("\"mortis-phase\""));
+        assert!(MERGE_HELPER_PY.contains("shutil.rmtree(tmp_build_dir"));
     }
 }

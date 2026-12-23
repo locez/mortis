@@ -177,6 +177,7 @@ fn build_gpkg(
         ("SLOT", slot),
         ("EAPI", "8"),
         ("DEFINED_PHASES", defined_phases),
+        ("SIZE", "12345"),
     ] {
         meta_tar.file(&format!("metadata/{k}"), 0o644, format!("{v}\n").as_bytes());
     }
@@ -380,6 +381,11 @@ fn gpkg_fresh_install_zero_hook_fast_path_and_vdb_parity() {
     for f in ["CONTENTS", "SIZE", "COUNTER", "BINPKGMD5"] {
         assert!(vdb_pkg.join(f).is_file(), "missing {f}");
     }
+    // Pre-existing build-info/SIZE from archive must be preserved untouched (#253 #5).
+    assert_eq!(
+        fs::read_to_string(vdb_pkg.join("SIZE")).unwrap().trim(),
+        "12345"
+    );
     let meta = fs::read_to_string(vdb_pkg.join("metadata")).unwrap();
     assert!(meta.starts_with("#format=1\n") && meta.contains("#dir_mtime="));
     assert!(!cfg.vdb_dir.join("app-misc/-MERGING-demo-1.0").exists());
@@ -494,6 +500,9 @@ fn upgrade_config_protect_and_confmem_dedup() {
     assert_eq!(fs::read(&live_cfg).unwrap(), b"user-edit\n");
     assert_eq!(fs::read(&cfg0).unwrap(), b"v2\n");
     assert_eq!(r2.protected_files, vec![cfg0]);
+    // Portage CONFIG_MEMORY_FILE lives at var/lib/portage/config (#253 #4).
+    assert!(cfg.eroot.join("var/lib/portage/config").is_file());
+    assert!(!cfg.eroot.join("var/cache/edb/config").exists());
 
     let r2b = m("app-misc/cfg-2.0", b"v2\n").unwrap();
     assert!(r2b.protected_files.is_empty());
@@ -522,6 +531,7 @@ fn elf_soname_bump_preserves_and_prunes_shared_lib() {
     m("app-misc/bar-1.0", "0", &[("/usr/bin/bar", 0o755, &bin1)]);
     assert!(cfg.vdb_dir.join("app-misc/bar-1.0/NEEDED.ELF.2").is_file());
 
+    // Upgrade to SONAME 2 -> new foo-2.0 owns preserved libfoo.so.1 in CONTENTS & registry (#253 #6).
     let r_foo2 = m(
         "dev-libs/foo-2.0",
         "0/2",
@@ -534,14 +544,25 @@ fn elf_soname_bump_preserves_and_prunes_shared_lib() {
         vec![PathBuf::from("/usr/lib64/libfoo.so.1")]
     );
 
-    let reg_path = cfg.eroot.join("var/lib/portage/preserved_libs_registry");
-    assert!(
-        !PreservedLibRegistry::load(&cfg.root, &reg_path)
-            .unwrap()
-            .entries
-            .is_empty()
-    );
+    let foo2_vdb = cfg.vdb_dir.join("dev-libs/foo-2.0");
+    let foo2_contents = fs::read_to_string(foo2_vdb.join("CONTENTS")).unwrap();
+    assert!(foo2_contents.contains("obj /usr/lib64/libfoo.so.1 "));
+    let foo2_counter: u64 = fs::read_to_string(foo2_vdb.join("COUNTER"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
 
+    let reg_path = cfg.eroot.join("var/lib/portage/preserved_libs_registry");
+    let reg = PreservedLibRegistry::load(&cfg.root, &reg_path).unwrap();
+    let entry = reg
+        .entries
+        .get("dev-libs/foo:0")
+        .expect("registry entry for dev-libs/foo:0");
+    assert_eq!(entry.cpv, "dev-libs/foo-2.0");
+    assert_eq!(entry.counter, foo2_counter);
+
+    // Consumer upgrades -> libfoo.so.1 unlinked, dropped from foo-2.0 CONTENTS, metadata refreshed.
     m("app-misc/bar-2.0", "0", &[("/usr/bin/bar", 0o755, &bin2)]);
     assert!(!preserved.exists());
     assert!(
@@ -549,6 +570,51 @@ fn elf_soname_bump_preserves_and_prunes_shared_lib() {
             .unwrap()
             .entries
             .is_empty()
+    );
+    let foo2_contents_after = fs::read_to_string(foo2_vdb.join("CONTENTS")).unwrap();
+    assert!(!foo2_contents_after.contains("/usr/lib64/libfoo.so.1"));
+    assert!(foo2_contents_after.contains("/usr/lib64/libfoo.so.2"));
+    assert!(
+        load_vdb(&cfg.root)
+            .unwrap()
+            .find(&"dev-libs/foo-2.0".parse().unwrap())
+            .is_some()
+    );
+
+    // Cross-package preserved-lib handoff removes path from previous owner's VDB CONTENTS.
+    let lib3 = build_elf64_le(3, Some("libfoo.so.3"), &[]);
+    m(
+        "dev-libs/foo-3.0",
+        "0/3",
+        &[("/usr/lib64/libfoo.so.3", 0o755, &lib3)],
+    );
+    let foo3_vdb = cfg.vdb_dir.join("dev-libs/foo-3.0");
+    assert!(
+        fs::read_to_string(foo3_vdb.join("CONTENTS"))
+            .unwrap()
+            .contains("/usr/lib64/libfoo.so.2")
+    );
+    m(
+        "dev-libs/compat-foo-2.0",
+        "0",
+        &[("/usr/lib64/libfoo.so.2", 0o755, &lib2)],
+    );
+    assert!(
+        PreservedLibRegistry::load(&cfg.root, &reg_path)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        !fs::read_to_string(foo3_vdb.join("CONTENTS"))
+            .unwrap()
+            .contains("/usr/lib64/libfoo.so.2")
+    );
+    assert!(
+        load_vdb(&cfg.root)
+            .unwrap()
+            .find(&"dev-libs/foo-3.0".parse().unwrap())
+            .is_some()
     );
 }
 

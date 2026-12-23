@@ -20,6 +20,7 @@ import os
 import shutil
 import signal
 import sys
+import tempfile
 
 _bintree_populated = False
 
@@ -535,7 +536,7 @@ def _cmd_run_phase(portage, req):
         return False, [], f"unsupported phase: {phase}"
 
     cpv_in = req["cpv"]
-    _, pf = portage.catsplit(cpv_in)
+    cat, pf = portage.catsplit(cpv_in)
     merge_type = req.get("merge_type") or "binary"
     build_dir, image_dir, vdb_dir = req.get("build_dir"), req.get("image_dir"), req.get("vdb_dir")
     ebuild_path = req.get("ebuild_path")
@@ -560,48 +561,63 @@ def _cmd_run_phase(portage, req):
     settings.configdict["pkg"]["MERGE_TYPE"] = merge_type
     portage.doebuild_environment(ebuild_path, phase, settings=settings, db=dbapi)
 
-    if build_dir:
-        settings["PORTAGE_BUILDDIR"] = build_dir
-        settings["T"] = os.path.join(build_dir, "temp")
-        settings["HOME"] = os.path.join(build_dir, "homedir")
-    portage.prepare_build_dirs(settings["ROOT"], settings, cleanup=False)
-    if image_dir:
-        settings["D"] = image_dir.rstrip(os.sep) + os.sep
-        eprefix = settings.get("EPREFIX", "").lstrip(os.sep)
-        settings["ED"] = os.path.join(image_dir, eprefix).rstrip(os.sep) + os.sep if eprefix else settings["D"]
-    if req.get("replacing_versions"):
-        settings["REPLACING_VERSIONS"] = str(req["replacing_versions"])
-    if req.get("replaced_by_version"):
-        settings["REPLACED_BY_VERSION"] = str(req["replaced_by_version"])
-    if phase == "postinst" and vdb_dir:
-        settings["PORTAGE_UPDATE_ENV"] = os.path.join(vdb_dir, "environment.bz2")
+    tmp_build_dir = None
+    if is_rm or not build_dir:
+        tmp_base = os.path.join(os.path.realpath(settings["PORTAGE_TMPDIR"]), "mortis-phase", cat)
+        portage.util.ensure_dirs(tmp_base)
+        tmp_build_dir = tempfile.mkdtemp(prefix=f"{pf}-{phase}-", dir=tmp_base)
+        portage.util.apply_secpass_permissions(
+            tmp_build_dir, uid=portage.data.portage_uid, gid=portage.data.portage_gid, mode=0o755
+        )
+        eff_build_dir = tmp_build_dir
+    else:
+        eff_build_dir = build_dir
+    settings["PORTAGE_BUILDDIR"] = eff_build_dir
+    settings["T"] = os.path.join(eff_build_dir, "temp")
+    settings["HOME"] = os.path.join(eff_build_dir, "homedir")
+    settings["WORKDIR"] = os.path.join(eff_build_dir, "work")
+    try:
+        portage.prepare_build_dirs(settings["ROOT"], settings, cleanup=False)
+        if image_dir:
+            settings["D"] = image_dir.rstrip(os.sep) + os.sep
+            eprefix = settings.get("EPREFIX", "").lstrip(os.sep)
+            settings["ED"] = os.path.join(image_dir, eprefix).rstrip(os.sep) + os.sep if eprefix else settings["D"]
+        if req.get("replacing_versions"):
+            settings["REPLACING_VERSIONS"] = str(req["replacing_versions"])
+        if req.get("replaced_by_version"):
+            settings["REPLACED_BY_VERSION"] = str(req["replaced_by_version"])
+        if phase == "postinst" and vdb_dir:
+            settings["PORTAGE_UPDATE_ENV"] = os.path.join(vdb_dir, "environment.bz2")
 
-    scheduler = SchedulerInterface(global_event_loop())
-    if not os.path.isfile(os.path.join(settings["T"], "environment")):
-        cands = (vdb_dir if is_rm else None, os.path.join(settings["PORTAGE_BUILDDIR"], "build-info"), vdb_dir)
-        env_bz2 = next((os.path.join(d, "environment.bz2") for d in cands if d and os.path.isfile(os.path.join(d, "environment.bz2"))), None)
-        if env_bz2:
-            infloc = os.path.join(settings["PORTAGE_BUILDDIR"], "build-info")
-            portage.util.ensure_dirs(infloc)
-            dst_bz2 = os.path.join(infloc, "environment.bz2")
-            if os.path.realpath(env_bz2) != os.path.realpath(dst_bz2):
-                shutil.copy2(env_bz2, dst_bz2)
-            ext = BinpkgEnvExtractor(background=False, scheduler=scheduler, settings=settings)
-            ext.start()
-            if ext.wait() != os.EX_OK:
-                return False, [], f"failed to extract environment for {phase} ({cpv_in})"
+        scheduler = SchedulerInterface(global_event_loop())
+        if not os.path.isfile(os.path.join(settings["T"], "environment")):
+            cands = (vdb_dir,) if is_rm else (os.path.join(eff_build_dir, "build-info"), vdb_dir)
+            env_bz2 = next((os.path.join(d, "environment.bz2") for d in cands if d and os.path.isfile(os.path.join(d, "environment.bz2"))), None)
+            if env_bz2:
+                infloc = os.path.join(eff_build_dir, "build-info")
+                portage.util.ensure_dirs(infloc)
+                dst_bz2 = os.path.join(infloc, "environment.bz2")
+                if os.path.realpath(env_bz2) != os.path.realpath(dst_bz2):
+                    shutil.copy2(env_bz2, dst_bz2)
+                ext = BinpkgEnvExtractor(background=False, scheduler=scheduler, settings=settings)
+                ext.start()
+                if ext.wait() != os.EX_OK:
+                    return False, [], f"failed to extract environment for {phase} ({cpv_in})"
 
-    task = EbuildPhase(background=False, phase=phase, scheduler=scheduler, settings=settings)
-    task.start()
-    ret = task.wait()
-    import portage.elog
+        task = EbuildPhase(background=False, phase=phase, scheduler=scheduler, settings=settings)
+        task.start()
+        ret = task.wait()
+        import portage.elog
 
-    portage.elog.elog_process(cpv_in, settings)
-    if ret == os.EX_OK:
-        return True, [], None
-    if phase == "postinst":
-        return True, [f"pkg_postinst reported non-zero status {ret} for {cpv_in}"], None
-    return False, [], f"pkg_{phase} failed with exit code {ret} for {cpv_in}"
+        portage.elog.elog_process(cpv_in, settings)
+        if ret == os.EX_OK:
+            return True, [], None
+        if phase == "postinst":
+            return True, [f"pkg_postinst reported non-zero status {ret} for {cpv_in}"], None
+        return False, [], f"pkg_{phase} failed with exit code {ret} for {cpv_in}"
+    finally:
+        if tmp_build_dir:
+            shutil.rmtree(tmp_build_dir, ignore_errors=True)
 
 
 def _handlers():

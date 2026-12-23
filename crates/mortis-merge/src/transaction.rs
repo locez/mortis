@@ -3,7 +3,7 @@
 //!
 //! Owner: `exec` worker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -344,7 +344,7 @@ fn merge_core(
     }
 
     // 5. Merge image tree into ROOT with CONFIG_PROTECT + ConfMem.
-    let confmem_path = config.eroot.join("var/cache/edb/config");
+    let confmem_path = config.eroot.join("var/lib/portage/config");
     let mut confmem = ConfMem::load(&confmem_path)?;
     let protect = ConfigProtect::new(
         &config.root,
@@ -369,12 +369,11 @@ fn merge_core(
         confmem.store(&confmem_path)?;
     }
 
-    let contents_path = merging_dir.join("CONTENTS");
-    fs::write(&contents_path, format_contents(&install_rep.contents))
-        .map_err(|e| io_err(&contents_path, e))?;
     let size_path = merging_dir.join("SIZE");
-    fs::write(&size_path, format!("{}\n", install_rep.total_size))
-        .map_err(|e| io_err(&size_path, e))?;
+    if !size_path.is_file() {
+        fs::write(&size_path, format!("{}\n", install_rep.total_size))
+            .map_err(|e| io_err(&size_path, e))?;
+    }
 
     // 6. Compute preserved shared libraries for replaced slot instances.
     let pre_linkage = if config.features.preserve_libs && !replacing.is_empty() {
@@ -383,9 +382,11 @@ fn merge_core(
         None
     };
 
+    let keep_contents = install_rep.contents;
+    let mut final_contents = keep_contents.clone();
     let mut reg_dirty = false;
     let mut unmerged_old_cpvs = Vec::new();
-    let mut preserved_libs = Vec::new();
+    let mut slot_preserved = Vec::new();
     let new_ver = parsed.version.to_string();
 
     // 7. Unmerge replaced slot instances (`prerm` -> diff unlink -> `postrm` -> VDB cleanup).
@@ -393,12 +394,7 @@ fn merge_core(
         let old_preserve = pre_linkage
             .as_ref()
             .map(|lm| {
-                lm.find_preserved_libs(
-                    &config.root,
-                    &replacing_cpvs,
-                    &old.contents,
-                    &install_rep.contents,
-                )
+                lm.find_preserved_libs(&config.root, &replacing_cpvs, &old.contents, &keep_contents)
             })
             .unwrap_or_default();
         let old_preserve_paths: Vec<PathBuf> = old_preserve.iter().map(PathBuf::from).collect();
@@ -421,7 +417,7 @@ fn merge_core(
         let _ = unmerge_contents_diff(
             config,
             &old.contents,
-            &install_rep.contents,
+            &keep_contents,
             &old_preserve_paths,
             &protect,
         )?;
@@ -435,32 +431,59 @@ fn merge_core(
         }
 
         if !old_preserve.is_empty() {
-            preserved_libs.extend(old_preserve.iter().map(PathBuf::from));
-            let cp_slot = format!("{}/{}:{slot_base}", parsed.category, parsed.package);
-            preserved_reg.register(
-                cp_slot,
-                PreservedLibEntry {
-                    cpv: old.cpv.clone(),
-                    counter: old.counter,
-                    paths: old_preserve,
-                },
-            );
-            reg_dirty = true;
+            append_preserved_contents(&mut final_contents, &old.contents, &old_preserve);
+            slot_preserved.extend(old_preserve);
         }
     }
 
-    // Re-adopt any preserved-lib handoffs overwritten by the incoming package.
-    if !coll.preserved_lib_handoffs.is_empty() {
-        let handoff_rels: Vec<String> = coll
-            .preserved_lib_handoffs
+    // Re-adopt any preserved-lib handoffs or incoming-overwritten preserved paths.
+    if !preserved_reg.entries.is_empty() {
+        let mut handoffs_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut unregister: Vec<String> = keep_contents
             .iter()
-            .map(|c| strip_root_rel(&config.root, &c.path))
+            .filter(|e| !matches!(e, ContentsEntry::Dir { .. }))
+            .map(|e| e.path().to_owned())
             .collect();
-        preserved_reg.unregister_paths(&handoff_rels);
+        for item in &coll.preserved_lib_handoffs {
+            let rel = strip_root_rel(&config.root, &item.path);
+            if let Some(owner) = &item.preserved_lib_owner {
+                handoffs_by_owner
+                    .entry(owner.clone())
+                    .or_default()
+                    .push(rel.clone());
+            }
+            unregister.push(rel);
+        }
+        let before = preserved_reg.entries.clone();
+        preserved_reg.unregister_paths(&unregister);
+        reg_dirty |= preserved_reg.entries != before;
+        for (owner_cpv, paths) in handoffs_by_owner {
+            if owner_cpv != input.cpv && !replacing_cpvs.contains(&owner_cpv) {
+                remove_paths_from_vdb_contents(config, &owner_cpv, &paths)?;
+            }
+        }
+    }
+
+    slot_preserved.sort();
+    slot_preserved.dedup();
+    let preserved_libs: Vec<PathBuf> = slot_preserved.iter().map(PathBuf::from).collect();
+    if !slot_preserved.is_empty() {
+        let cp_slot = format!("{}/{}:{slot_base}", parsed.category, parsed.package);
+        preserved_reg.register(
+            cp_slot,
+            PreservedLibEntry {
+                cpv: input.cpv.to_owned(),
+                counter,
+                paths: slot_preserved,
+            },
+        );
         reg_dirty = true;
     }
 
-    // 8. Consolidate `#format=1` metadata as VERY LAST write in -MERGING-<pf>, then commit!
+    // 8. Write final CONTENTS (incl. preserved libs), consolidate `#format=1` metadata, commit!
+    let contents_path = merging_dir.join("CONTENTS");
+    fs::write(&contents_path, format_contents(&final_contents))
+        .map_err(|e| io_err(&contents_path, e))?;
     consolidate_metadata_file(&merging_dir)?;
     let final_vdb_dir = config.vdb_dir.join(&parsed.category).join(&pf);
     commit_vdb_dir(&merging_dir, &final_vdb_dir)?;
@@ -517,17 +540,76 @@ fn prune_unused_preserved(
         return Ok(false);
     }
     let mut all_unused = Vec::new();
-    for paths in unused.into_values() {
-        for rel in paths {
+    for (owner_cpv, paths) in unused {
+        for rel in &paths {
             let live = config.root.join(rel.trim_start_matches('/'));
             if fs::symlink_metadata(&live).is_ok_and(|m| !m.file_type().is_dir()) {
                 let _ = fs::remove_file(&live);
             }
-            all_unused.push(rel);
         }
+        remove_paths_from_vdb_contents(config, &owner_cpv, &paths)?;
+        all_unused.extend(paths);
     }
     reg.unregister_paths(&all_unused);
     Ok(true)
+}
+
+fn append_preserved_contents(
+    dest: &mut Vec<ContentsEntry>,
+    old_contents: &[ContentsEntry],
+    preserved_paths: &[String],
+) {
+    let preserve_set: HashSet<&str> = preserved_paths.iter().map(String::as_str).collect();
+    let mut seen: HashSet<String> = dest.iter().map(|e| e.path().to_owned()).collect();
+    for entry in old_contents
+        .iter()
+        .filter(|e| preserve_set.contains(e.path()))
+    {
+        let ancestors: Vec<String> = Path::new(entry.path())
+            .ancestors()
+            .skip(1)
+            .map(|p| p.to_string_lossy().into_owned())
+            .take_while(|s| !s.is_empty() && s != "/")
+            .collect();
+        for anc in ancestors.into_iter().rev() {
+            if seen.insert(anc.clone()) {
+                dest.push(ContentsEntry::Dir { path: anc });
+            }
+        }
+        if seen.insert(entry.path().to_owned()) {
+            dest.push(entry.clone());
+        }
+    }
+}
+
+fn remove_paths_from_vdb_contents(
+    config: &MergeConfig,
+    owner_cpv: &str,
+    remove_paths: &[String],
+) -> Result<(), MergeError> {
+    let Ok(parsed) = owner_cpv.parse::<Cpv>() else {
+        return Ok(());
+    };
+    let vdb_dir = config.vdb_dir.join(&parsed.category).join(parsed.pf());
+    if !vdb_dir.is_dir() {
+        return Ok(());
+    }
+    let orig = read_vdb_contents(&vdb_dir)?;
+    let rm_set: HashSet<String> = remove_paths
+        .iter()
+        .map(|p| format!("/{}", p.trim_start_matches('/')))
+        .collect();
+    let filtered: Vec<ContentsEntry> = orig
+        .iter()
+        .filter(|e| matches!(e, ContentsEntry::Dir { .. }) || !rm_set.contains(e.path()))
+        .cloned()
+        .collect();
+    if filtered.len() != orig.len() {
+        let p = vdb_dir.join("CONTENTS");
+        fs::write(&p, format_contents(&filtered)).map_err(|e| io_err(&p, e))?;
+        consolidate_metadata_file(&vdb_dir)?;
+    }
+    Ok(())
 }
 
 fn find_slot_instances(
