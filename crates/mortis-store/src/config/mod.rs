@@ -120,8 +120,9 @@ pub struct BinrepoConfig {
     pub location: Option<PathBuf>,
     /// Priority (higher preferred).
     pub priority: i32,
-    /// Whether signatures must be verified for this binhost.
-    pub verify_signature: bool,
+    /// Tri-state `verify-signature` (`Some(true)` = required, `Some(false)` = ignore,
+    /// `None` = unset / if-present, including `PORTAGE_BINHOST`).
+    pub verify_signature: Option<bool>,
     /// Whether remote index refresh is frozen.
     pub frozen: bool,
 }
@@ -323,6 +324,9 @@ impl PortageConfig {
                 defaults_scope.insert(k.clone(), v.clone());
             }
         }
+        // Prevent `USE="${USE} ..."` in make.conf from pulling a child
+        // profile's `-*` into the conf layer and wiping parent/pkginternal USE.
+        defaults_scope.remove("USE");
         let make_conf = load_make_conf(&opts.config_root, &etc_portage, &defaults_scope)?;
         let vars = merge_effective_vars(&make_globals, &profiles, &make_conf, &opts.env_overrides);
         let binrepos = load_binrepos_conf(opts, &etc_portage, &vars, &mut warnings)?;
@@ -669,7 +673,7 @@ mod tests {
         assert_eq!(cfg.local_mirrors, vec!["https://local.example"]);
         assert_eq!(cfg.gentoo_mirrors, vec!["https://m.example"]);
         assert_eq!(cfg.binrepos.len(), 1);
-        assert!(cfg.binrepos[0].verify_signature);
+        assert_eq!(cfg.binrepos[0].verify_signature, Some(true));
         assert_eq!(
             cfg.binrepos[0].location.as_deref(),
             Some(tmp.0.join("var/cache/binhost/gentoo").as_path())
@@ -689,5 +693,51 @@ mod tests {
         assert_eq!(cfg.user_package_use.len(), 1);
         assert_eq!(cfg.env_files["no-lto.conf"]["FEATURES"], "-test");
         assert_eq!(cfg.repo_rules[0].package_mask, vec!["=cat/broken-1"]);
+    }
+
+    #[test]
+    fn verify_signature_tristate_and_make_conf_use_isolation() {
+        let tmp = TempRoot::new("tristate");
+        let repo = tmp.0.join("repos/gentoo");
+        tmp.write(
+            "etc/portage/repos.conf",
+            &format!("[gentoo]\nlocation = {}\n", repo.display()),
+        );
+        tmp.write("repos/gentoo/profiles/p/eapi", "8\n");
+        tmp.write("repos/gentoo/profiles/p/make.defaults", "USE=\"-* bar\"\n");
+        std::os::unix::fs::symlink(
+            repo.join("profiles/p"),
+            tmp.0.join("etc/portage/make.profile"),
+        )
+        .unwrap();
+        tmp.write(
+            "etc/portage/make.conf",
+            "USE=\"${USE} foo\"\nPORTAGE_BINHOST=\"https://legacy.example/pkgs\"\n",
+        );
+        tmp.write(
+            "etc/portage/binrepos.conf",
+            "[DEFAULT]\nverify-signature = true\n[signed]\nsync-uri = https://s.example\n[unsigned]\nsync-uri = https://u.example\nverify-signature = false\n",
+        );
+
+        let cfg = PortageConfig::load(&LoadOptions {
+            config_root: tmp.0.clone(),
+            root: tmp.0.clone(),
+            repo_overrides: Vec::new(),
+            env_overrides: BTreeMap::new(),
+        })
+        .unwrap();
+
+        // make.conf USE must NOT inherit `-* bar` from profile defaults_scope.
+        assert_eq!(cfg.make_conf["USE"].trim(), "foo");
+
+        let by_uri: BTreeMap<&str, Option<bool>> = cfg
+            .binrepos
+            .iter()
+            .map(|b| (b.sync_uri.as_str(), b.verify_signature))
+            .collect();
+        assert_eq!(by_uri["https://s.example"], Some(true));
+        assert_eq!(by_uri["https://u.example"], Some(false));
+        // PORTAGE_BINHOST must NOT inherit [DEFAULT] verify-signature = true.
+        assert_eq!(by_uri["https://legacy.example/pkgs"], None);
     }
 }

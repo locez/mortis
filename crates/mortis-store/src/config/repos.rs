@@ -153,11 +153,10 @@ pub(super) fn load_binrepos_conf(
             .replace("%(EPREFIX)s", "")
             .replace("%(PORTAGE_CONFIGROOT)s", &cfg_str)
     };
-    let bool_opt = |m: &BTreeMap<String, String>, key: &str, default: bool| {
+    let opt_bool = |m: &BTreeMap<String, String>, key: &str| {
         m.get(key)
             .or_else(|| defaults.get(key))
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes"))
-            .unwrap_or(default)
     };
 
     let mut repos = Vec::new();
@@ -185,8 +184,8 @@ pub(super) fn load_binrepos_conf(
             sync_uri: uri,
             location,
             priority,
-            verify_signature: bool_opt(&map, "verify-signature", false),
-            frozen: bool_opt(&map, "frozen", false),
+            verify_signature: opt_bool(&map, "verify-signature"),
+            frozen: opt_bool(&map, "frozen").unwrap_or(false),
         });
     }
 
@@ -204,7 +203,8 @@ pub(super) fn load_binrepos_conf(
                 sync_uri: uri,
                 location: None,
                 priority: implicit_prio,
-                verify_signature: bool_opt(&BTreeMap::new(), "verify-signature", false),
+                // PORTAGE_BINHOST entries never inherit [DEFAULT] verify-signature.
+                verify_signature: None,
                 frozen: false,
             });
         }

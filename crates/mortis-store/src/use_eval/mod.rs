@@ -423,6 +423,12 @@ impl UseEvaluator {
                 }
                 "conf" => self.apply_var_map(&mut flags, &self.make_conf, &explicit_iuse),
                 "pkg" => {
+                    // Portage config.py:2052-2065: package.env applies inside the
+                    // pkg layer BEFORE package.use so package.use overrides package.env,
+                    // while process env_overrides still override package.use.
+                    for map in &env_maps {
+                        self.apply_var_map(&mut flags, map, &explicit_iuse);
+                    }
                     for tokens in self.profile_package_use.matches(pkg) {
                         apply_use_tokens(&mut flags, &expand_colon_syntax(tokens), &explicit_iuse);
                     }
@@ -431,9 +437,6 @@ impl UseEvaluator {
                     }
                 }
                 "env" => {
-                    for map in &env_maps {
-                        self.apply_var_map(&mut flags, map, &explicit_iuse);
-                    }
                     self.apply_var_map(&mut flags, &self.env_overrides, &explicit_iuse);
                 }
                 _ => {}

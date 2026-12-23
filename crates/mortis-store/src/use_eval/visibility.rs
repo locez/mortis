@@ -436,4 +436,47 @@ mod tests {
         };
         assert!(eval.check_keywords(&mix_pkg).is_ok());
     }
+
+    #[test]
+    fn package_use_overrides_package_env_and_process_env_overrides_both() {
+        let mut cfg = sample_config();
+        cfg.user_package_env
+            .push(("dev-libs/demo".into(), vec!["penv.conf".into()]));
+        cfg.env_files.insert(
+            "penv.conf".into(),
+            BTreeMap::from([("USE".into(), "from_penv -override_me".into())]),
+        );
+        cfg.user_package_use.push((
+            "dev-libs/demo".into(),
+            vec!["override_me".into(), "-proc_wins".into()],
+        ));
+        cfg.env_overrides.insert("USE".into(), "proc_wins".into());
+
+        let eval = UseEvaluator::new(&cfg);
+        let cpv: Cpv = "dev-libs/demo-1.0".parse().unwrap();
+        let slot: Slot = "0".parse().unwrap();
+        let kws = parse_keywords("amd64").unwrap();
+        let iuse = parse_iuse("from_penv override_me proc_wins").unwrap();
+        let pkg = PkgMeta {
+            cpv: &cpv,
+            slot: &slot,
+            repo: Some("gentoo"),
+            eapi: "8",
+            keywords: &kws,
+            iuse: &iuse,
+            restrict: "",
+            properties: "",
+            license: "",
+        };
+        let eff = eval.eval_use(&pkg);
+        assert!(eff.enabled.contains("from_penv"));
+        assert!(
+            eff.enabled.contains("override_me"),
+            "package.use must beat package.env"
+        );
+        assert!(
+            eff.enabled.contains("proc_wins"),
+            "process env must beat package.use"
+        );
+    }
 }

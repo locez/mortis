@@ -11,7 +11,7 @@ use mortis_plan::Digests;
 use mortis_pms::{Cpn, Cpv, IuseEntry, Keyword, Slot, parse_iuse, parse_keywords};
 
 use crate::StoreError;
-use crate::config::PortageConfig;
+use crate::config::{PortageConfig, join_under};
 use crate::digest::HashAlgo;
 
 const CLEARSIGN_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
@@ -70,8 +70,9 @@ pub struct BinpkgEntry {
     pub binhost: Option<String>,
     /// `true` for remote binhost entries, `false` for local `$PKGDIR`.
     pub is_remote: bool,
-    /// Whether the binhost requires signature verification.
-    pub verify_signature: bool,
+    /// Tri-state `verify-signature` policy from `binrepos.conf` (`Some(true)` =
+    /// required, `Some(false)` = ignore, `None` = unset / if-present).
+    pub verify_signature: Option<bool>,
     /// Source repository (`REPO` / `repository`).
     pub repo: String,
     /// EAPI string.
@@ -149,7 +150,12 @@ impl BinpkgIndex {
 }
 
 /// Loads binary package entries from local `$PKGDIR/Packages` and each
-/// configured binrepo's cached `<location>/Packages` file (no network I/O).
+/// configured binrepo's cached `Packages` index (no network I/O).
+///
+/// For remote binhosts (both `binrepos.conf` and `PORTAGE_BINHOST`), checks
+/// Portage's exact cache path `<root>/var/cache/edb/binhost/<host>/<path>/Packages`
+/// first (`bintree.py:1478-1485`), falling back to `<location>/Packages` if
+/// absent.
 pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
@@ -159,17 +165,27 @@ pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
         None,
         None,
         false,
-        false,
+        None,
         &mut entries,
         &mut warnings,
     )?;
 
     for binrepo in &config.binrepos {
-        let Some(loc) = &binrepo.location else {
+        let edb_cache = edb_binhost_packages_path(&config.root, &binrepo.sync_uri);
+        let index_path = if edb_cache.is_file() {
+            Some(edb_cache)
+        } else {
+            binrepo
+                .location
+                .as_ref()
+                .map(|loc| loc.join("Packages"))
+                .filter(|p| p.is_file())
+        };
+        let Some(path) = index_path else {
             continue;
         };
         load_packages_file(
-            &loc.join("Packages"),
+            &path,
             Some(&binrepo.name),
             Some(&binrepo.sync_uri),
             true,
@@ -184,12 +200,49 @@ pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
     Ok(idx)
 }
 
+/// Computes Portage's cached remote `Packages` path (`bintree.py:1478-1485`):
+/// `<root>/var/cache/edb/binhost/<hostname>/<url_path_lstrip_slash>/Packages`.
+pub fn edb_binhost_packages_path(root: &Path, sync_uri: &str) -> PathBuf {
+    let (host, url_path) = split_uri_host_path(sync_uri);
+    let mut p = join_under(root, "var/cache/edb/binhost");
+    if !host.is_empty() {
+        p.push(host);
+    }
+    let rel = url_path.trim_start_matches('/');
+    if !rel.is_empty() {
+        p.push(rel);
+    }
+    p.push("Packages");
+    p
+}
+
+fn split_uri_host_path(uri: &str) -> (String, &str) {
+    let without_frag = uri.split(['?', '#']).next().unwrap_or(uri);
+    let Some((_, after_scheme)) = without_frag.split_once("://") else {
+        return (String::new(), without_frag);
+    };
+    let (authority, path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    (host.to_ascii_lowercase(), path)
+}
+
 fn load_packages_file(
     path: &Path,
     binhost: Option<&str>,
     default_uri: Option<&str>,
     is_remote: bool,
-    verify_signature: bool,
+    verify_signature: Option<bool>,
     out: &mut Vec<BinpkgEntry>,
     warnings: &mut Vec<String>,
 ) -> Result<(), StoreError> {
@@ -544,39 +597,64 @@ mod tests {
     }
 
     #[test]
-    fn load_binpkgs_reads_local_pkgdir_and_cached_binrepos() {
+    fn load_binpkgs_reads_local_pkgdir_edb_binhost_and_location_fallback() {
         let dir = std::env::temp_dir().join(format!("mortis-binpkgs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let pkgdir = dir.join("pkgdir");
-        let binhost_dir = dir.join("binhost/gentoo");
+        let binhost_dir = dir.join("binhost/fallback");
+        let edb_cache = edb_binhost_packages_path(&dir, "https://User@Bin.Example:8443/amd64/v3");
+        assert_eq!(
+            edb_cache,
+            dir.join("var/cache/edb/binhost/bin.example/amd64/v3/Packages")
+        );
         fs::create_dir_all(&pkgdir).unwrap();
         fs::create_dir_all(&binhost_dir).unwrap();
+        fs::create_dir_all(edb_cache.parent().unwrap()).unwrap();
 
         fs::write(
             pkgdir.join("Packages"),
             "VERSION: 0\n\nCPV: app-misc/local-1.0\nSLOT: 0\nEAPI: 8\nBUILD_ID: 2\nSIZE: 100\nSHA1: aa\nUSE: ssl\nIDEPEND: app-misc/tool\n",
         )
         .unwrap();
-        fs::write(binhost_dir.join("Packages"), PLAIN).unwrap();
+        // Cached in Portage's var/cache/edb/binhost (even when location is None, i.e. PORTAGE_BINHOST).
+        fs::write(&edb_cache, PLAIN).unwrap();
+        // Fallback to <location>/Packages when edb/binhost entry is absent.
+        fs::write(
+            binhost_dir.join("Packages"),
+            "VERSION: 0\n\nCPV: app-misc/fallback-1.0\nSLOT: 0\nSIZE: 50\nSHA1: bb\n",
+        )
+        .unwrap();
 
         let cfg = PortageConfig {
+            root: dir.clone(),
             pkgdir,
-            binrepos: vec![crate::config::BinrepoConfig {
-                name: "gentoo".into(),
-                sync_uri: "https://fallback.example".into(),
-                location: Some(binhost_dir),
-                priority: 10,
-                verify_signature: true,
-                frozen: false,
-            }],
+            binrepos: vec![
+                crate::config::BinrepoConfig {
+                    name: "legacy-binhost".into(),
+                    sync_uri: "https://User@Bin.Example:8443/amd64/v3".into(),
+                    location: None,
+                    priority: 10,
+                    verify_signature: None,
+                    frozen: false,
+                },
+                crate::config::BinrepoConfig {
+                    name: "fallback".into(),
+                    sync_uri: "https://fallback.example/x".into(),
+                    location: Some(binhost_dir),
+                    priority: 5,
+                    verify_signature: Some(true),
+                    frozen: false,
+                },
+            ],
             ..Default::default()
         };
 
         let idx = load_binpkgs(&cfg).unwrap();
-        assert_eq!(idx.len(), 4);
+        assert_eq!(idx.len(), 5);
         let local: Vec<_> = idx.get(&"app-misc/local".parse().unwrap()).collect();
         assert_eq!(local.len(), 1);
         assert!(!local[0].is_remote);
+        assert_eq!(local[0].verify_signature, None);
         assert_eq!(local[0].build_id, Some(2));
         assert_eq!(local[0].idepend, "app-misc/tool");
         assert!(local[0].use_enabled.contains("ssl"));
@@ -584,13 +662,21 @@ mod tests {
         let remote: Vec<_> = idx.get(&"dev-libs/openssl".parse().unwrap()).collect();
         assert_eq!(remote.len(), 1);
         assert!(remote[0].is_remote);
-        assert!(remote[0].verify_signature);
-        assert_eq!(remote[0].binhost.as_deref(), Some("gentoo"));
+        assert_eq!(remote[0].verify_signature, None);
+        assert_eq!(remote[0].binhost.as_deref(), Some("legacy-binhost"));
         assert_eq!(
             remote[0].base_uri.as_deref(),
             Some("https://binhost.example/amd64")
         );
         assert_eq!(remote[0].mtime, Some(1700000100));
+
+        let fb: Vec<_> = idx.get(&"app-misc/fallback".parse().unwrap()).collect();
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].verify_signature, Some(true));
+        assert_eq!(
+            fb[0].base_uri.as_deref(),
+            Some("https://fallback.example/x")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
