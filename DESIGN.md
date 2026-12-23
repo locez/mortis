@@ -60,9 +60,9 @@ flowchart TD
 | Primitive | Kernel API | Use in mortis |
 | --- | --- | --- |
 | Revertible typed effects | `Effect`, `EffectKey`, `EffectPlan::insert` | One `FetchEffect` per destination path. Two packages referencing the same distfile with identical size/digests merge owners; differing digests abort the plan with `EffectCollision` before any I/O. The same plan feeds `--dry-run` and the real run. |
-| Revertible apply | `Journal::{record, commit, rollback}` | Undo actions (e.g. removing a just-renamed file whose post-checks failed) run LIFO on failure. |
+| Revertible apply | `Journal::{record, commit, rollback}` | Undo actions (e.g. restoring a set-aside existing file if no verified replacement lands) run LIFO on failure. |
 | Reactive coeffects | `Capabilities::{provide, inject, optional}`, `CapId`, `Fiber`, `weave` | The CLI wires fibers (e.g. keyring → `Arc<dyn SignatureVerifier>` only when a GnuPG home with keys exists; progress → `Arc<dyn EventSink>`) and `weave` runs them providers-first in a deterministic order, rejecting missing providers, duplicates and cycles before anything runs. The engine reads the context: absent verifier ⇒ `if_present` binpkgs degrade to digest-only, `required` binpkgs are `invalid`. |
-| Three-role seams | traits at module boundaries | `PlanSource` (plan) — probe / file / future resolver; `Transport` (fetch) — HTTP / test mock; `SignatureVerifier` (store) — rpgp / test mock. Consumers depend on the trait only. |
+| Three-role seams | traits at module boundaries | `PlanSource` (plan) — probe / file / future resolver; `Transport` (fetch) — HTTP / test mock; `EventSink` (fetch) — TTY progress / silent; `SignatureVerifier` (store) — rpgp / test mock. Consumers depend on the trait only. |
 
 ## 5. Phase 1 — `mortis fetch`
 
