@@ -248,6 +248,34 @@ fn upgrade_shorthand_top_level_emerge_dispatch_and_default_native_fetch() {
     let upg_out = String::from_utf8_lossy(&upg.stdout);
     assert!(upg_out.contains("dev-libs/delta-1.0"), "{upg_out}");
 
+    // 1b. `mortis weave --merge=native --dry-run --json` and `mortis upgrade --merge=native -p`.
+    let native_dry = run(&[
+        "weave",
+        "--merge=native",
+        "--dry-run",
+        "--json",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "--repo-override",
+        &repo_ov,
+        "dev-libs/delta",
+    ]);
+    assert_eq!(
+        native_dry.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&native_dry.stderr)
+    );
+    let native_rep =
+        ExecReport::from_json(std::str::from_utf8(&native_dry.stdout).unwrap()).unwrap();
+    assert_eq!(native_rep.summary.planned, 1);
+    assert_eq!(
+        run(&["weave", "--merge=bogus", "@world"]).status.code(),
+        Some(2)
+    );
+
     // 2. Top-level emerge muscle memory: `mortis -pvuDN @world`.
     let mm = run(&[
         "-pvuDN",
@@ -363,6 +391,10 @@ fn shell_completions_scripts_and_dynamic_engine() {
     ]);
     assert_eq!(bash_eq.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&bash_eq.stdout), "native\n");
+
+    let bash_merge = run(&["__complete", "bash", "mortis", "weave", "--merge", "=", "n"]);
+    assert_eq!(bash_merge.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&bash_merge.stdout), "native\n");
 
     // Per-subcommand `--help` renders focused help generated from `flag_spec`.
     for (sub, needle) in [

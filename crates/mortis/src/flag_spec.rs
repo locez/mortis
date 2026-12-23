@@ -67,8 +67,8 @@ pub(crate) enum ValueKind {
     BoolYn,
     /// Optional `=y|n` (`--ask[=y|n]`, `--usepkg[=y|n]`).
     OptBoolYn,
-    /// Fetch solver backend (`native` | `portage`).
-    Solver,
+    /// Fixed set of `(value, description)` choices (e.g. `--solver`, `--merge`).
+    Choices(&'static [(&'static str, &'static str)]),
     /// Directory path (shell completes directories).
     Dir,
     /// File path (shell completes files).
@@ -147,17 +147,23 @@ pub(crate) const SUBCOMMANDS: &[SubcommandSpec] = &[
     },
 ];
 
-/// Supported values for `ValueKind::Shell`.
+/// Supported values for `mortis completions <shell>`.
 pub(crate) const SHELL_VALUES: &[(&str, &str)] = &[
     ("bash", "GNU Bash completion script"),
     ("fish", "Fish shell completion script"),
     ("zsh", "Zsh completion script (#compdef)"),
 ];
 
-/// Supported values for `ValueKind::Solver`.
+/// Supported values for `--solver`.
 pub(crate) const SOLVER_VALUES: &[(&str, &str)] = &[
     ("native", "Pure-Rust resolvo solver (default)"),
     ("portage", "Embedded Portage Python API probe"),
+];
+
+/// Supported values for `--merge`.
+pub(crate) const MERGE_VALUES: &[(&str, &str)] = &[
+    ("native", "Pure-Rust mortis-merge engine"),
+    ("portage", "Persistent Portage Python daemon (default)"),
 ];
 
 /// Supported values for `ValueKind::BoolYn` / `OptBoolYn`.
@@ -430,6 +436,15 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     },
     FlagSpec {
         short: None,
+        long: "merge",
+        value_hint: Some("=<native|portage>"),
+        value_kind: ValueKind::Choices(MERGE_VALUES),
+        scopes: EXEC,
+        section: Section::Weave,
+        help: "Merge backend [default: portage]",
+    },
+    FlagSpec {
+        short: None,
         long: "ndjson",
         value_hint: None,
         value_kind: ValueKind::None,
@@ -442,7 +457,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         short: None,
         long: "solver",
         value_hint: Some("=<native|portage>"),
-        value_kind: ValueKind::Solver,
+        value_kind: ValueKind::Choices(SOLVER_VALUES),
         scopes: FETCH | FETCH_OWNED,
         section: Section::Fetch,
         help: "Plan solver backend [default: native]",

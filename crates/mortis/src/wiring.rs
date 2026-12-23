@@ -7,8 +7,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use mortis_exec::{
-    BuildRunner, EmergeLog, ExecEventSink, MergeProvider, PortageBuildRunner, PortageMergeConfig,
-    PortageMergeProvider, PortageRunnerConfig, WorldTargets,
+    BuildRunner, EmergeLog, ExecEventSink, MergeProvider, NativeMergeProvider, PortageBuildRunner,
+    PortageMergeConfig, PortageMergeProvider, PortageRunnerConfig, WorldTargets,
 };
 use mortis_fetch::EventSink;
 use mortis_kernel::{CapId, Capabilities, Fiber, weave};
@@ -18,7 +18,7 @@ use mortis_store::config::PortageConfig;
 use mortis_store::keyring::load_keyblocks;
 use mortis_store::signature::{PgpVerifier, SignatureVerifier};
 
-use crate::args::Output;
+use crate::args::{MergeBackend, Output};
 use crate::{output, weave_out};
 
 /// Fiber error type.
@@ -49,6 +49,7 @@ pub(crate) fn resolve_capabilities(config: SolverConfig) -> Result<Capabilities,
 /// `LiveDashboard`, and `SignatureVerifier`) via `mortis_kernel::weave`.
 pub(crate) fn weave_capabilities(
     config: &PortageConfig,
+    merge_backend: MergeBackend,
     output: Output,
     total_actions: usize,
     max_jobs: usize,
@@ -57,8 +58,9 @@ pub(crate) fn weave_capabilities(
 ) -> Result<Capabilities, WireError> {
     let mut caps = Capabilities::default();
     caps.provide(output)?;
+    caps.provide(merge_backend)?;
+    caps.provide(config.clone())?;
     caps.provide(PortageRunnerConfig::from_config(config))?;
-    caps.provide(PortageMergeConfig::from_config(config))?;
     caps.provide(WorldTargets(world_targets))?;
     caps.provide(Arc::new(EmergeLog::from_config(config)))?;
     caps.provide(WeaveSpec {
@@ -105,7 +107,8 @@ impl Fiber for WeaveBuildRunner {
     }
 }
 
-/// `PortageMergeConfig` → `Arc<dyn MergeProvider>` (serialized Portage `dblink`).
+/// `MergeBackend` + `PortageConfig` (+ optional `SignatureVerifier`) →
+/// `Arc<dyn MergeProvider>` (`PortageMergeProvider` or `NativeMergeProvider`).
 struct WeaveMergeProvider;
 
 impl Fiber for WeaveMergeProvider {
@@ -120,12 +123,25 @@ impl Fiber for WeaveMergeProvider {
     }
 
     fn requires(&self) -> Vec<CapId> {
-        vec![CapId::of::<PortageMergeConfig>()]
+        vec![CapId::of::<MergeBackend>(), CapId::of::<PortageConfig>()]
+    }
+
+    fn optional(&self) -> Vec<CapId> {
+        vec![CapId::of::<Arc<dyn SignatureVerifier>>()]
     }
 
     fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
-        let cfg = caps.inject::<PortageMergeConfig>(self.name())?.clone();
-        let merger: Arc<dyn MergeProvider> = Arc::new(PortageMergeProvider::new(cfg));
+        let backend = *caps.inject::<MergeBackend>(self.name())?;
+        let config = caps.inject::<PortageConfig>(self.name())?;
+        let merger: Arc<dyn MergeProvider> = match backend {
+            MergeBackend::Portage => Arc::new(PortageMergeProvider::new(
+                PortageMergeConfig::from_config(config),
+            )),
+            MergeBackend::Native => {
+                let verifier = caps.optional::<Arc<dyn SignatureVerifier>>().cloned();
+                Arc::new(NativeMergeProvider::from_config(config, verifier))
+            }
+        };
         caps.provide(merger)?;
         Ok(())
     }
@@ -354,6 +370,7 @@ mod tests {
         let cfg = PortageConfig::default();
         let caps = weave_capabilities(
             &cfg,
+            MergeBackend::Portage,
             Output::Ndjson,
             3,
             4,
@@ -363,6 +380,10 @@ mod tests {
         .unwrap();
         assert!(caps.optional::<Arc<dyn BuildRunner>>().is_some());
         assert!(caps.optional::<Arc<dyn MergeProvider>>().is_some());
+        assert_eq!(
+            caps.optional::<MergeBackend>(),
+            Some(&MergeBackend::Portage)
+        );
         assert!(caps.optional::<Arc<EmergeLog>>().is_some());
         assert!(caps.optional::<Arc<dyn ExecEventSink>>().is_some());
         assert!(caps.optional::<weave_out::LiveDashboard>().is_none());
@@ -372,8 +393,116 @@ mod tests {
             ["app-misc/hello"]
         );
 
-        let silent = weave_capabilities(&cfg, Output::Json, 1, 2, false, Vec::new()).unwrap();
+        let silent = weave_capabilities(
+            &cfg,
+            MergeBackend::Portage,
+            Output::Json,
+            1,
+            2,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
         assert!(silent.optional::<Arc<dyn ExecEventSink>>().is_none());
         assert!(silent.optional::<weave_out::LiveDashboard>().is_none());
+    }
+
+    #[test]
+    fn native_merge_provider_wires_backend_and_orders_after_verifier() {
+        use std::path::PathBuf;
+
+        use mortis_exec::{BinpkgMergeTask, StagedBuild};
+        use mortis_store::StoreError;
+
+        struct StubVerifier;
+        impl SignatureVerifier for StubVerifier {
+            fn verify_detached(
+                &self,
+                _data: &mut dyn std::io::Read,
+                _sig: &[u8],
+            ) -> Result<(), StoreError> {
+                Ok(())
+            }
+
+            fn verify_cleartext(&self, _doc: &[u8]) -> Result<Vec<u8>, StoreError> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct StubKeyring;
+        impl Fiber for StubKeyring {
+            type Error = WireError;
+            fn name(&self) -> &str {
+                "zzz-stub-keyring"
+            }
+            fn provides(&self) -> Vec<CapId> {
+                vec![CapId::of::<Arc<dyn SignatureVerifier>>()]
+            }
+            fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
+                let v: Arc<dyn SignatureVerifier> = Arc::new(StubVerifier);
+                caps.provide(v)?;
+                Ok(())
+            }
+        }
+
+        let mut cfg = PortageConfig::default();
+        cfg.features.insert("binpkg-request-signature".to_owned());
+
+        // 1. `weave_capabilities` with `MergeBackend::Native` wires `NativeMergeProvider`
+        //    (validated directly via its in-process `PORTAGE_BUILDDIR` guard, no Python).
+        let caps = weave_capabilities(
+            &cfg,
+            MergeBackend::Native,
+            Output::Json,
+            1,
+            1,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(caps.optional::<MergeBackend>(), Some(&MergeBackend::Native));
+        let merger = caps.inject::<Arc<dyn MergeProvider>>("test").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(merger.merge_ebuild(&StagedBuild {
+                cpv: "app-misc/hello-1.0".into(),
+                slot: "0".into(),
+                ebuild_path: PathBuf::from("/nonexistent.ebuild"),
+                image_dir: None,
+                build_dir: None,
+                log_path: None,
+                elapsed_ms: 0,
+            }))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("PORTAGE_BUILDDIR"),
+            "expected NativeMergeProvider guard, got: {err}"
+        );
+
+        // 2. Even when the keyring fiber sorts lexicographically AFTER `weave-merge-provider`
+        //    and appears second in the input slice, `WeaveMergeProvider::optional` guarantees
+        //    the verifier is injected before `NativeMergeProvider` is built.
+        let mut ordered = Capabilities::default();
+        ordered.provide(MergeBackend::Native).unwrap();
+        ordered.provide(cfg).unwrap();
+        weave::<WireError>(&mut ordered, &[&WeaveMergeProvider, &StubKeyring]).unwrap();
+        let merger_with_v = ordered.inject::<Arc<dyn MergeProvider>>("test").unwrap();
+        let bin_err = rt
+            .block_on(merger_with_v.merge_binpkg(&BinpkgMergeTask {
+                cpv: "app-misc/hello-1.0".into(),
+                slot: "0".into(),
+                pkg_path: PathBuf::from("/nonexistent/hello-1.0.gpkg.tar"),
+                build_id: None,
+                repo: None,
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !bin_err.contains("no OpenPGP keyring loaded"),
+            "NativeMergeProvider did not receive optional SignatureVerifier: {bin_err}"
+        );
     }
 }

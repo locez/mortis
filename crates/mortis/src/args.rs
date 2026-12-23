@@ -33,6 +33,16 @@ pub(crate) struct NativePaths {
     pub(crate) repo_overrides: Vec<(String, PathBuf)>,
 }
 
+/// Which merge backend installs/unmerges packages for `mortis weave`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MergeBackend {
+    /// Persistent Portage Python daemon (`PortageMergeProvider`, default).
+    #[default]
+    Portage,
+    /// Pure-Rust `mortis-merge` engine with lazy Portage hooks (`NativeMergeProvider`).
+    Native,
+}
+
 /// Which solver produces the `FetchManifest` for `mortis fetch`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum SolverBackend {
@@ -119,6 +129,8 @@ pub(crate) struct WeaveArgs {
     pub(crate) request: ResolveRequest,
     /// Scheduler execution options.
     pub(crate) exec: ExecOptions,
+    /// Merge backend (`--merge=portage|native`).
+    pub(crate) merge_backend: MergeBackend,
     /// Prompt before executing (`-a` / `--ask`, disabled by `-p`/`--dry-run`).
     pub(crate) ask: bool,
     /// Output mode (`Human`, `Json`, `Ndjson`).
@@ -229,6 +241,14 @@ fn parse_solver_backend(raw: &OsStr) -> Result<SolverBackend, lexopt::Error> {
         Some("portage") => Ok(SolverBackend::Portage),
         Some("native") => Ok(SolverBackend::Native),
         _ => Err("invalid value for --solver: expected portage or native".into()),
+    }
+}
+
+fn parse_merge_backend(raw: &OsStr) -> Result<MergeBackend, lexopt::Error> {
+    match raw.to_str() {
+        Some("portage") => Ok(MergeBackend::Portage),
+        Some("native") => Ok(MergeBackend::Native),
+        _ => Err("invalid value for --merge: expected native or portage".into()),
     }
 }
 
@@ -478,6 +498,7 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
                 paths: r.paths,
                 request: r.request,
                 exec: r.exec,
+                merge_backend: r.merge_backend,
                 ask: r.ask,
                 output: r.output,
                 explicit: r.explicit,
@@ -498,6 +519,7 @@ struct ParsedSolver {
     paths: NativePaths,
     request: ResolveRequest,
     exec: ExecOptions,
+    merge_backend: MergeBackend,
     ask: bool,
     output: Output,
     explicit: ExplicitFlags,
@@ -518,6 +540,7 @@ fn parse_solver_tokens(
     let started_as_weave = matches!(mode, SolverMode::Weave | SolverMode::Upgrade);
     let mut req = ResolveRequest::default();
     let mut exec = ExecOptions::default();
+    let mut merge_backend = MergeBackend::default();
     let mut explicit = ExplicitFlags::default();
     if started_as_upgrade {
         req.update = true;
@@ -663,6 +686,9 @@ fn parse_solver_tokens(
                 exec.keep_going = opt_yes_no(&mut parser, "keep-going")?;
                 explicit.keep_going = true;
             }
+            Long("merge") if is_weave => {
+                merge_backend = parse_merge_backend(&parser.value()?)?;
+            }
             Short('p') | Long("pretend") => {
                 if started_as_weave {
                     exec.dry_run = true;
@@ -693,6 +719,7 @@ fn parse_solver_tokens(
         paths,
         request: req,
         exec,
+        merge_backend,
         ask,
         output,
         explicit,

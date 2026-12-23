@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use crate::args::Shell;
 use crate::flag_spec::{
-    self, BOOL_YN_VALUES, COMPLETIONS, FETCH, FLAGS, RESOLVE, SHELL_VALUES, SOLVER_VALUES,
-    SUBCOMMANDS, UPGRADE, ValueKind, WEAVE,
+    self, BOOL_YN_VALUES, COMPLETIONS, FETCH, FLAGS, RESOLVE, SHELL_VALUES, SUBCOMMANDS, UPGRADE,
+    ValueKind, WEAVE,
 };
 
 /// Maximum dynamic atom completions emitted per invocation.
@@ -280,7 +280,7 @@ fn complete_inline_value(
         return Vec::new();
     };
     let choices: &[(&str, &str)] = match spec.value_kind {
-        ValueKind::Solver => SOLVER_VALUES,
+        ValueKind::Choices(choices) => choices,
         ValueKind::BoolYn | ValueKind::OptBoolYn => BOOL_YN_VALUES,
         // Path / numeric / custom-value options defer to native shell completion.
         ValueKind::None
@@ -303,7 +303,7 @@ fn complete_inline_value(
 fn complete_prev_value(scope: u8, prev: &str, cur: &str) -> Option<Vec<Candidate>> {
     let spec = flag_spec::find_token(scope, prev)?;
     match spec.value_kind {
-        ValueKind::Solver => Some(filter_pairs(SOLVER_VALUES, cur)),
+        ValueKind::Choices(choices) => Some(filter_pairs(choices, cur)),
         ValueKind::BoolYn => Some(filter_pairs(BOOL_YN_VALUES, cur)),
         ValueKind::Dir
         | ValueKind::File
@@ -320,7 +320,7 @@ fn complete_flags(scope: u8, cur: &str) -> Vec<Candidate> {
         if let Some(sh) = spec.short {
             map.insert(format!("-{sh}"), spec.help);
         }
-        let long = if matches!(spec.value_kind, ValueKind::BoolYn | ValueKind::Solver) {
+        let long = if matches!(spec.value_kind, ValueKind::BoolYn | ValueKind::Choices(_)) {
             format!("--{}=", spec.long)
         } else {
             format!("--{}", spec.long)
@@ -553,26 +553,38 @@ mod tests {
             assert!(root_vals.contains(&sub), "{root_vals:?}");
         }
 
-        // Context-aware flags: fetch gets --solver=, weave gets --ask, resolve omits both.
+        // Context-aware flags: fetch gets --solver=, weave gets --ask/--merge=, resolve omits both.
         let fetch_f = complete_words(&vec_s(&["mortis", "fetch", "--s"]), None);
         assert!(values(&fetch_f).contains(&"--solver="), "{fetch_f:?}");
         let weave_f = complete_words(&vec_s(&["mortis", "weave", "--a"]), None);
         assert!(values(&weave_f).contains(&"--ask"), "{weave_f:?}");
+        let weave_m = complete_words(&vec_s(&["mortis", "weave", "--m"]), None);
+        assert_eq!(values(&weave_m), ["--merge="]);
         let res_f = complete_words(&vec_s(&["mortis", "resolve", "--a"]), None);
         assert!(res_f.is_empty(), "{res_f:?}");
+        let res_m = complete_words(&vec_s(&["mortis", "resolve", "--m"]), None);
+        assert!(res_m.is_empty(), "{res_m:?}");
+        let fetch_m = complete_words(&vec_s(&["mortis", "fetch", "--m"]), None);
+        assert!(fetch_m.is_empty(), "{fetch_m:?}");
 
         // Top-level emerge shorthand completes weave/solver flags.
         let top_f = complete_words(&vec_s(&["mortis", "--lo"]), None);
         assert!(values(&top_f).contains(&"--load-average"), "{top_f:?}");
 
-        // Option values: --solver, --with-bdeps=, completions <shell>, and path deferral.
+        // Option values: --solver, --merge, --with-bdeps=, completions <shell>, and path deferral.
         let solver_v = complete_words(&vec_s(&["mortis", "fetch", "--solver", ""]), None);
         assert_eq!(values(&solver_v), ["native", "portage"]);
+        let merge_v = complete_words(&vec_s(&["mortis", "weave", "--merge", ""]), None);
+        assert_eq!(values(&merge_v), ["native", "portage"]);
+        let merge_inline = complete_words(&vec_s(&["mortis", "upgrade", "--merge="]), None);
+        assert_eq!(values(&merge_inline), ["--merge=native", "--merge=portage"]);
         let inline_v = complete_words(&vec_s(&["mortis", "weave", "--with-bdeps="]), None);
         assert_eq!(values(&inline_v), ["--with-bdeps=y", "--with-bdeps=n"]);
         // Bash COMP_WORDBREAKS splits `--opt=val` into `[..., "--opt", "=", "val"]`.
         let bash_eq = complete_words(&vec_s(&["mortis", "fetch", "--solver", "=", "n"]), None);
         assert_eq!(values(&bash_eq), ["native"]);
+        let bash_merge = complete_words(&vec_s(&["mortis", "weave", "--merge", "=", "p"]), None);
+        assert_eq!(values(&bash_merge), ["portage"]);
         let bash_yn = complete_words(&vec_s(&["mortis", "weave", "--with-bdeps", "=", ""]), None);
         assert_eq!(values(&bash_yn), ["y", "n"]);
         let bash_dir = complete_words(

@@ -166,6 +166,7 @@ fn rejects_bad_combinations() {
         ("fetch --native -- -uDN", "nothing to resolve"),
         ("fetch --native -- --bogus @world", "bogus"),
         ("fetch --bogus @world", "bogus"),
+        ("fetch --merge=native @world", "merge"),
         (
             "fetch --solver=native --solver=portage @world",
             "conflicting",
@@ -185,6 +186,7 @@ fn rejects_bad_combinations() {
         ("resolve --with-bdeps=maybe @world", "expected y or n"),
         ("resolve --repo-override noequals @world", "<name>=<path>"),
         ("resolve --repo-override =/p @world", "non-empty"),
+        ("resolve --merge=native @world", "merge"),
     ] {
         let err = resolve(line).unwrap_err();
         assert!(err.contains(needle), "{line:?}: {err}");
@@ -199,6 +201,7 @@ fn weave_parses_solver_and_execution_flags() {
     )
     .unwrap();
     assert!(w.ask && !w.exec.dry_run && w.exec.keep_going && w.exec.oneshot);
+    assert_eq!(w.merge_backend, MergeBackend::Portage);
     assert_eq!(
         (w.exec.jobs, w.exec.fetch_jobs, w.exec.per_host),
         (4, 12, 2)
@@ -262,6 +265,30 @@ fn weave_parses_solver_and_execution_flags() {
     );
     assert_eq!(mm_au.request.targets, ["@world"]);
 
+    // `--merge=native|portage` (and space-separated `--merge native`) across weave, upgrade, shorthand.
+    assert_eq!(
+        weave("weave --merge=native @world").unwrap().merge_backend,
+        MergeBackend::Native
+    );
+    assert_eq!(
+        weave("weave --merge native @world").unwrap().merge_backend,
+        MergeBackend::Native
+    );
+    assert_eq!(
+        weave("upgrade --merge=native").unwrap().merge_backend,
+        MergeBackend::Native
+    );
+    assert_eq!(
+        weave("-pvuDN --merge=native @world").unwrap().merge_backend,
+        MergeBackend::Native
+    );
+    assert_eq!(
+        weave("weave --merge=native --merge=portage @world")
+            .unwrap()
+            .merge_backend,
+        MergeBackend::Portage
+    );
+
     for (line, needle) in [
         ("weave", "nothing to weave"),
         ("weave -- -uDN", "nothing to weave"),
@@ -269,6 +296,7 @@ fn weave_parses_solver_and_execution_flags() {
         ("weave --json --ndjson @world", "mutually exclusive"),
         ("weave --load-average 0 @world", "positive finite"),
         ("weave --jobs 0 @world", "at least 1"),
+        ("weave --merge=bogus @world", "expected native or portage"),
     ] {
         let err = weave(line).unwrap_err();
         assert!(err.contains(needle), "{line:?}: {err}");
@@ -343,7 +371,11 @@ fn help_and_version() {
         );
     }
     assert!(render_help(Some(HelpTopic::Fetch)).contains("--solver"));
+    assert!(!render_help(Some(HelpTopic::Fetch)).contains("--merge"));
+    assert!(render_help(Some(HelpTopic::Weave)).contains("--merge"));
+    assert!(render_help(Some(HelpTopic::Upgrade)).contains("--merge"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));
+    assert!(!render_help(Some(HelpTopic::Resolve)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Completions)).contains("fish"));
 
     // Drift-guard: every declared --long and -short flag in `flag_spec::FLAGS`
@@ -352,7 +384,7 @@ fn help_and_version() {
         match kind {
             ValueKind::None | ValueKind::OptBoolYn => None,
             ValueKind::BoolYn => Some("y"),
-            ValueKind::Solver => Some("native"),
+            ValueKind::Choices(choices) => Some(choices[0].0),
             ValueKind::Dir => Some("/tmp"),
             ValueKind::File => Some("plan.json"),
             ValueKind::Num => Some("4"),

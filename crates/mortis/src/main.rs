@@ -182,6 +182,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     let world_targets = explicit_world_targets(&args.request.targets);
     let caps = wiring::weave_capabilities(
         &data.config,
+        args.merge_backend,
         args.output,
         plan.actions.len(),
         args.exec.jobs,
