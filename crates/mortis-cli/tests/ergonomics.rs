@@ -290,3 +290,64 @@ fn upgrade_shorthand_top_level_emerge_dispatch_and_default_native_fetch() {
     let manifest = FetchManifest::from_json(std::str::from_utf8(&fetch.stdout).unwrap()).unwrap();
     assert_eq!(manifest.schema_version, 1);
 }
+
+#[test]
+fn shell_completions_scripts_and_dynamic_engine() {
+    for (shell, marker) in [
+        ("fish", "mortis __complete fish"),
+        ("zsh", "#compdef mortis"),
+        ("bash", "complete -F _mortis mortis"),
+    ] {
+        let out = run(&["completions", shell]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(marker), "{shell}: {text}");
+    }
+    assert_eq!(run(&["completions", "tcsh"]).status.code(), Some(2));
+
+    let tmp = setup_fixture("comp-e2e", "", &["dev-libs/delta"]);
+    let sets_dir = tmp.0.join("etc/portage/sets");
+    fs::create_dir_all(&sets_dir).unwrap();
+    fs::write(sets_dir.join("workstation"), "dev-libs/delta\n").unwrap();
+    let root = tmp.0.to_str().unwrap();
+
+    // Dynamic @sets completion honors --config-root and includes custom sets.
+    let sets = run(&[
+        "__complete",
+        "fish",
+        "mortis",
+        "weave",
+        "--config-root",
+        root,
+        "@",
+    ]);
+    assert_eq!(sets.status.code(), Some(0));
+    let sets_text = String::from_utf8_lossy(&sets.stdout);
+    assert!(sets_text.contains("@world\t"), "{sets_text}");
+    assert!(sets_text.contains("@workstation\t"), "{sets_text}");
+
+    // Dynamic cat/pkg completion resolves categories and packages from repos.conf.
+    let cats = run(&[
+        "__complete",
+        "bash",
+        "mortis",
+        "weave",
+        "--config-root",
+        root,
+        "app-",
+    ]);
+    assert_eq!(cats.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&cats.stdout), "app-misc/\n");
+
+    let pkgs = run(&[
+        "__complete",
+        "fish",
+        "mortis",
+        "resolve",
+        "--config-root",
+        root,
+        "dev-libs/del",
+    ]);
+    assert_eq!(pkgs.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&pkgs.stdout), "dev-libs/delta\n");
+}

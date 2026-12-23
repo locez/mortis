@@ -5,6 +5,7 @@
 //! maps results to exit status. No globals.
 
 mod args;
+mod completions;
 mod default_opts;
 mod output;
 mod plan_file;
@@ -55,6 +56,8 @@ fn main() -> ExitCode {
             let json_err = args.output != Output::Human;
             weave_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
         }
+        Ok(Command::Completions(shell)) => completions::print_script(shell),
+        Ok(Command::Complete { shell, words }) => completions::run_complete(shell, &words),
         Err(err) => {
             eprintln!("mortis: {err}\n(try `mortis --help`)");
             2

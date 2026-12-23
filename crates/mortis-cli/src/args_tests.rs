@@ -283,6 +283,28 @@ fn help_and_version() {
     assert_eq!(parse_line("resolve -h").unwrap(), Command::Help);
     assert_eq!(parse_line("weave -h").unwrap(), Command::Help);
     assert_eq!(parse_line("upgrade -h").unwrap(), Command::Help);
+    assert_eq!(parse_line("completions -h").unwrap(), Command::Help);
+    assert_eq!(
+        parse_line("completions fish").unwrap(),
+        Command::Completions(Shell::Fish)
+    );
+    assert_eq!(
+        parse_line("completions zsh").unwrap(),
+        Command::Completions(Shell::Zsh)
+    );
+    assert_eq!(
+        parse_line("completions bash").unwrap(),
+        Command::Completions(Shell::Bash)
+    );
+    assert!(parse_line("completions").is_err());
+    assert!(parse_line("completions tcsh").is_err());
+    assert_eq!(
+        parse_line("__complete fish mortis weave @").unwrap(),
+        Command::Complete {
+            shell: Shell::Fish,
+            words: vec!["mortis".into(), "weave".into(), "@".into()],
+        }
+    );
     assert_eq!(parse_line("-V").unwrap(), Command::Version);
     assert!(matches!(
         parse_line("fetch --solver=portage @world -h").unwrap(),

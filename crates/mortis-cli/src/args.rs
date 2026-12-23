@@ -27,6 +27,7 @@ Usage: mortis upgrade [OPTIONS] [targets...]
        mortis resolve [OPTIONS] <targets...>
        mortis fetch [OPTIONS] <targets...>
        mortis fetch [OPTIONS] --plan <file.json|->
+       mortis completions <fish|zsh|bash>
        mortis -pvuDN <targets...>    (emerge shorthand -> weave)
 
 Subcommands:
@@ -34,6 +35,7 @@ Subcommands:
   weave                 Resolve, prefetch, parallel-build, and serially merge
   resolve               Resolve dependencies natively (read-only -pv plan)
   fetch                 Concurrently prefetch distfiles and remote binpkgs
+  completions           Print shell completion script for fish, zsh, or bash
 
 Resolve / Weave solver options (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):
   -u, --update              Update packages to best available versions
@@ -197,6 +199,28 @@ pub(crate) struct WeaveArgs {
     pub(crate) explicit: ExplicitFlags,
 }
 
+/// Supported shells for `mortis completions` and hidden `mortis __complete`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shell {
+    /// Fish shell.
+    Fish,
+    /// Zsh shell.
+    Zsh,
+    /// GNU Bash shell.
+    Bash,
+}
+
+impl Shell {
+    fn parse(raw: &OsStr) -> Result<Self, lexopt::Error> {
+        match raw.to_str() {
+            Some("fish") => Ok(Self::Fish),
+            Some("zsh") => Ok(Self::Zsh),
+            Some("bash") => Ok(Self::Bash),
+            _ => Err("invalid shell: expected fish, zsh, or bash".into()),
+        }
+    }
+}
+
 /// Parsed command.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
@@ -204,8 +228,17 @@ pub(crate) enum Command {
     Fetch(FetchArgs),
     /// `mortis resolve ...`
     Resolve(ResolveArgs),
-    /// `mortis weave ...`
+    /// `mortis weave ...` / `mortis upgrade ...`
     Weave(WeaveArgs),
+    /// `mortis completions <fish|zsh|bash>`
+    Completions(Shell),
+    /// Hidden dynamic completion engine: `mortis __complete <shell> [words...]`
+    Complete {
+        /// Target shell formatting protocol.
+        shell: Shell,
+        /// Command-line tokens up to and including the current token.
+        words: Vec<String>,
+    },
     /// `--help`
     Help,
     /// `--version`
@@ -328,11 +361,44 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     if first == "upgrade" {
         return parse_weave(lexopt::Parser::from_args(raw.into_iter().skip(1)), true);
     }
+    if first == "completions" {
+        return parse_completions(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
+    if first == "__complete" {
+        return parse_complete(raw.into_iter().skip(1));
+    }
     if first.to_str().is_some_and(|s| s.starts_with('-')) {
         // Top-level emerge muscle memory (e.g. `mortis -pvuDN @world`, `mortis -auDN @world`).
         return parse_weave(lexopt::Parser::from_args(raw), false);
     }
     Err(format!("unexpected argument {:?}", first).into())
+}
+
+fn parse_completions(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut shell = None;
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => return Ok(Command::Help),
+            Short('V') | Long("version") => return Ok(Command::Version),
+            Value(val) if shell.is_none() => shell = Some(Shell::parse(&val)?),
+            _ => return Err(arg.unexpected()),
+        }
+    }
+    let Some(shell) = shell else {
+        return Err("missing shell: expected fish, zsh, or bash".into());
+    };
+    Ok(Command::Completions(shell))
+}
+
+fn parse_complete(mut iter: impl Iterator<Item = OsString>) -> Result<Command, lexopt::Error> {
+    let Some(raw_shell) = iter.next() else {
+        return Err("missing shell for __complete: expected fish, zsh, or bash".into());
+    };
+    let shell = Shell::parse(&raw_shell)?;
+    let words = iter
+        .map(|w| w.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    Ok(Command::Complete { shell, words })
 }
 
 fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
