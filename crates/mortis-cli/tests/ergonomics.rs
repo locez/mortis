@@ -350,4 +350,31 @@ fn shell_completions_scripts_and_dynamic_engine() {
     ]);
     assert_eq!(pkgs.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&pkgs.stdout), "dev-libs/delta\n");
+
+    // Bash `COMP_WORDBREAKS` splits `--solver=n` into `["--solver", "=", "n"]`.
+    let bash_eq = run(&[
+        "__complete",
+        "bash",
+        "mortis",
+        "fetch",
+        "--solver",
+        "=",
+        "n",
+    ]);
+    assert_eq!(bash_eq.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&bash_eq.stdout), "native\n");
+
+    // Per-subcommand `--help` renders focused help generated from `flag_spec`.
+    for (sub, needle) in [
+        ("upgrade", "Usage: mortis upgrade"),
+        ("weave", "Usage: mortis weave"),
+        ("resolve", "Usage: mortis resolve"),
+        ("fetch", "Usage: mortis fetch"),
+        ("completions", "Usage: mortis completions"),
+    ] {
+        let out = run(&[sub, "--help"]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(needle), "{sub}: {text}");
+    }
 }

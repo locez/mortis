@@ -19,79 +19,7 @@ use lexopt::prelude::*;
 use mortis_plan::{ExecOptions, ResolveRequest};
 
 use crate::default_opts::ExplicitFlags;
-
-/// Top-level usage text.
-pub(crate) const USAGE: &str = "\
-Usage: mortis upgrade [OPTIONS] [targets...]
-       mortis weave [OPTIONS] <targets...>
-       mortis resolve [OPTIONS] <targets...>
-       mortis fetch [OPTIONS] <targets...>
-       mortis fetch [OPTIONS] --plan <file.json|->
-       mortis completions <fish|zsh|bash>
-       mortis -pvuDN <targets...>    (emerge shorthand -> weave)
-
-Subcommands:
-  upgrade               Shorthand for `weave -uDN` (default target: @world)
-  weave                 Resolve, prefetch, parallel-build, and serially merge
-  resolve               Resolve dependencies natively (read-only -pv plan)
-  fetch                 Concurrently prefetch distfiles and remote binpkgs
-  completions           Print shell completion script for fish, zsh, or bash
-
-Resolve / Weave solver options (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):
-  -u, --update              Update packages to best available versions
-  -D, --deep                Traverse entire dependency tree
-  -N, --newuse              Rebuild packages whose USE flags changed
-  -U, --changed-use         Rebuild on effective USE flag changes only
-  -k, --usepkg[=y|n]        Prefer local binary packages
-  -g, --getbinpkg[=y|n]     Fetch remote binary packages from binhosts
-  -K, --usepkgonly[=y|n]    Use binary packages only
-  -G, --getbinpkgonly[=y|n] Fetch and use remote binary packages only
-  -1, --oneshot             Do not add targets to @selected
-  -e, --emptytree           Assume no packages are installed
-  -n, --noreplace           Skip already-installed targets
-      --changed-slot        Rebuild on slot/subslot changes
-      --with-bdeps=y|n      Include build-time dependencies for installed pkgs
-      --binpkg-respect-use=y|n  Require binpkg USE flags to match
-      --ignore-default-opts Ignore EMERGE_DEFAULT_OPTS from make.conf / env
-      --config-root <DIR>   Alternate PORTAGE_CONFIGROOT
-      --root <DIR>          Alternate target ROOT (VDB + world)
-      --repo-override <NAME>=<PATH>  Override repository path (repeatable)
-      --json                Print structured JSON report on stdout
-  -p, --pretend, -v, --verbose  Preview only (resolve: silent; weave: dry-run)
-
-Weave / Upgrade execution options:
-  -a, --ask[=y|n]           Show resolve preview and prompt before merging
-      --dry-run             Plan pipelined fetch/build/barrier schedule only
-  -j, --jobs <N>            Concurrent source builds [default: EMERGE_DEFAULT_OPTS or 1]
-      --fetch-jobs <N>      Concurrent downloads [default: 8]
-      --per-host <M>        Concurrent downloads per host [default: 4]
-  -l, --load-average <F>    Pause new builds above 1-min load average
-      --keep-going[=y|n]    Continue independent branches on failure
-      --ndjson              Stream live execution events and report as NDJSON
-
-Fetch options:
-      --solver <native|portage>  Plan solver backend [default: native]
-      --native              Alias for --solver=native
-      --plan <FILE>         Consume a FetchManifest JSON file ('-' = stdin)
-      --emit-plan           Print the FetchManifest and exit (no download)
-      --dry-run             Report what would be fetched, download nothing
-  -j, --jobs <N>            Concurrent downloads [default: 8]
-      --per-host <M>        Concurrent downloads per host [default: 3]
-      --distdir <DIR>       Override DISTDIR
-      --pkgdir <DIR>        Override PKGDIR
-      --ignore-default-opts Ignore EMERGE_DEFAULT_OPTS from make.conf / env
-      --config-root <DIR>   Alternate PORTAGE_CONFIGROOT
-      --root <DIR>          Alternate target ROOT
-      --repo-override <NAME>=<PATH>  Override repository path (native solver, repeatable)
-      --json                Print the FetchReport as JSON
-      --ndjson              Stream progress events and the report as NDJSON
-
-Common:
-  -h, --help                Print help
-  -V, --version             Print version
-
-Exit status: 0 ok, 1 error/unsat, 2 usage, 3 manual fetch required
-(RESTRICT=fetch), 4 verification failure.";
+use crate::flag_spec::{self, HelpTopic};
 
 /// Explicit CLI path and repository overrides for the native solver.
 /// Unset roots fall back to `PORTAGE_CONFIGROOT` / `ROOT` env vars, then `/`.
@@ -239,42 +167,32 @@ pub(crate) enum Command {
         /// Command-line tokens up to and including the current token.
         words: Vec<String>,
     },
-    /// `--help`
-    Help,
+    /// `--help` (top-level `None` or per-subcommand `Some(topic)`)
+    Help(Option<HelpTopic>),
     /// `--version`
     Version,
 }
 
-/// Long options owned by `mortis fetch` (everything else goes to emerge/solver).
-const FETCH_LONG_OPTIONS: &[&str] = &[
-    "solver",
-    "native",
-    "plan",
-    "emit-plan",
-    "dry-run",
-    "jobs",
-    "per-host",
-    "distdir",
-    "pkgdir",
-    "ignore-default-opts",
-    "config-root",
-    "root",
-    "repo-override",
-    "json",
-    "ndjson",
-    "help",
-    "version",
-];
-
-/// True if `token` is a `mortis fetch` option rather than emerge args.
+/// True if `token` is a `mortis fetch`-owned option rather than solver/emerge args.
 fn is_fetch_option(token: &OsStr) -> bool {
     let Some(token) = token.to_str() else {
         return false;
     };
-    match token.strip_prefix("--") {
-        Some(long) => FETCH_LONG_OPTIONS.contains(&long.split_once('=').map_or(long, |(n, _)| n)),
-        None => matches!(token, "-h" | "-V") || token.starts_with("-j"),
+    if let Some(long) = token.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(n, _)| n);
+        return flag_spec::is_fetch_owned_long(name);
     }
+    if let Some(rest) = token.strip_prefix('-') {
+        let Some(first) = rest.chars().next() else {
+            return false;
+        };
+        return if first == 'j' {
+            true
+        } else {
+            rest.len() == 1 && flag_spec::is_fetch_owned_short(first)
+        };
+    }
+    false
 }
 
 fn count(parser: &mut lexopt::Parser, name: &str) -> Result<usize, lexopt::Error> {
@@ -344,7 +262,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         return Err("missing command (try `mortis --help`)".into());
     };
     if first == "-h" || first == "--help" {
-        return Ok(Command::Help);
+        return Ok(Command::Help(None));
     }
     if first == "-V" || first == "--version" {
         return Ok(Command::Version);
@@ -378,7 +296,7 @@ fn parse_completions(mut parser: lexopt::Parser) -> Result<Command, lexopt::Erro
     let mut shell = None;
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help),
+            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Completions))),
             Short('V') | Long("version") => return Ok(Command::Version),
             Value(val) if shell.is_none() => shell = Some(Shell::parse(&val)?),
             _ => return Err(arg.unexpected()),
@@ -434,7 +352,7 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         }
         let Some(arg) = parser.next()? else { break };
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help),
+            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Fetch))),
             Short('V') | Long("version") => return Ok(Command::Version),
             Long("solver") => {
                 let backend = parse_solver_backend(&parser.value()?)?;
@@ -523,7 +441,7 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
 
 fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     match parse_solver_tokens(parser, NativePaths::default(), SolverMode::Resolve)? {
-        SolverParse::Help => Ok(Command::Help),
+        SolverParse::Help => Ok(Command::Help(Some(HelpTopic::Resolve))),
         SolverParse::Version => Ok(Command::Version),
         SolverParse::Ready(r) => Ok(Command::Resolve(ResolveArgs {
             paths: r.paths,
@@ -540,8 +458,13 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
     } else {
         SolverMode::Weave
     };
+    let help_topic = if is_upgrade {
+        HelpTopic::Upgrade
+    } else {
+        HelpTopic::Weave
+    };
     match parse_solver_tokens(parser, NativePaths::default(), mode)? {
-        SolverParse::Help => Ok(Command::Help),
+        SolverParse::Help => Ok(Command::Help(Some(help_topic))),
         SolverParse::Version => Ok(Command::Version),
         SolverParse::Ready(mut r) => {
             r.exec.oneshot = r.request.oneshot;

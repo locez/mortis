@@ -52,4 +52,8 @@ _mortis() {
     fi
 }
 
-compdef _mortis mortis
+if [[ "${funcstack[1]}" == "_mortis" ]]; then
+    _mortis "$@"
+else
+    compdef _mortis mortis
+fi

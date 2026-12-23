@@ -7,6 +7,7 @@
 mod args;
 mod completions;
 mod default_opts;
+mod flag_spec;
 mod output;
 mod plan_file;
 mod probe;
@@ -42,7 +43,7 @@ const RETRIES: u32 = 2;
 
 fn main() -> ExitCode {
     let code = match args::parse(std::env::args_os().skip(1)) {
-        Ok(Command::Help) => print_stdout(args::USAGE),
+        Ok(Command::Help(topic)) => print_stdout(&flag_spec::render_help(topic)),
         Ok(Command::Version) => print_stdout(concat!("mortis ", env!("CARGO_PKG_VERSION"))),
         Ok(Command::Fetch(args)) => {
             let json_err = args.output != Output::Human;

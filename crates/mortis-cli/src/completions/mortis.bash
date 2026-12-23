@@ -7,6 +7,18 @@ _mortis() {
         prev="${COMP_WORDS[COMP_CWORD-1]}"
     fi
 
+    if [[ "$prev" == "=" ]] && (( COMP_CWORD >= 2 )); then
+        case "${COMP_WORDS[COMP_CWORD-2]}" in
+            --config-root|--root|--distdir|--pkgdir)
+                COMPREPLY=( $(compgen -d -- "$cur") )
+                return 0
+                ;;
+            --plan)
+                COMPREPLY=( $(compgen -f -- "$cur") )
+                return 0
+                ;;
+        esac
+    fi
     case "$prev" in
         --config-root|--root|--distdir|--pkgdir)
             COMPREPLY=( $(compgen -d -- "$cur") )

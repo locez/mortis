@@ -11,6 +11,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::args::Shell;
+use crate::flag_spec::{
+    self, BOOL_YN_VALUES, COMPLETIONS, FETCH, FLAGS, RESOLVE, SHELL_VALUES, SOLVER_VALUES,
+    SUBCOMMANDS, UPGRADE, ValueKind, WEAVE,
+};
 
 /// Maximum dynamic atom completions emitted per invocation.
 const MAX_ATOMS: usize = 256;
@@ -37,108 +41,6 @@ const BUILTIN_SETS: &[(&str, &str)] = &[
     ),
     ("@system", "Base system packages"),
     ("@world", "Selected packages + system + profile"),
-];
-
-/// Top-level subcommands with descriptions.
-const SUBCOMMANDS: &[(&str, &str)] = &[
-    (
-        "completions",
-        "Print shell completion script (fish, zsh, bash)",
-    ),
-    (
-        "fetch",
-        "Concurrently prefetch distfiles and remote binpkgs",
-    ),
-    ("resolve", "Resolve dependencies natively (read-only -pv)"),
-    ("upgrade", "Shorthand for `weave -uDN` (default: @world)"),
-    (
-        "weave",
-        "Resolve, prefetch, parallel-build, and serially merge",
-    ),
-];
-
-/// Supported shell names for `mortis completions <shell>`.
-const SHELLS: &[(&str, &str)] = &[
-    ("bash", "GNU Bash completion script"),
-    ("fish", "Fish shell completion script"),
-    ("zsh", "Zsh completion script (#compdef)"),
-];
-
-/// Shared solver flags accepted by `upgrade`, `weave`, `resolve`, and `fetch`.
-const SOLVER_FLAGS: &[(&str, &str)] = &[
-    ("-1", "Do not add targets to @selected"),
-    ("-D", "Traverse entire dependency tree"),
-    ("-G", "Fetch and use remote binary packages only"),
-    ("-K", "Use binary packages only"),
-    ("-N", "Rebuild packages whose USE flags changed"),
-    ("-U", "Rebuild on effective USE flag changes only"),
-    ("-e", "Assume no packages are installed"),
-    ("-g", "Fetch remote binary packages from binhosts"),
-    ("-h", "Print help"),
-    ("-k", "Prefer local binary packages"),
-    ("-n", "Skip already-installed targets"),
-    ("-p", "Preview only (dry-run on weave/upgrade)"),
-    ("-q", "Quiet output"),
-    ("-u", "Update packages to best available versions"),
-    ("-v", "Verbose output"),
-    ("-V", "Print version"),
-    ("--binpkg-respect-use=", "Require binpkg USE flags to match"),
-    ("--changed-slot", "Rebuild on slot/subslot changes"),
-    ("--changed-use", "Rebuild on effective USE flag changes"),
-    ("--config-root", "Alternate PORTAGE_CONFIGROOT directory"),
-    ("--deep", "Traverse entire dependency tree"),
-    ("--emptytree", "Assume no packages are installed"),
-    ("--getbinpkg", "Fetch remote binary packages"),
-    ("--getbinpkgonly", "Fetch and use remote binpkgs only"),
-    ("--help", "Print help"),
-    ("--ignore-default-opts", "Ignore EMERGE_DEFAULT_OPTS"),
-    ("--json", "Print structured JSON output on stdout"),
-    ("--newuse", "Rebuild packages whose USE flags changed"),
-    ("--noreplace", "Skip already-installed targets"),
-    ("--oneshot", "Do not add targets to @selected"),
-    ("--pretend", "Preview only (dry-run on weave/upgrade)"),
-    ("--quiet", "Quiet output"),
-    (
-        "--repo-override",
-        "Override repository path (<name>=<path>)",
-    ),
-    ("--root", "Alternate target ROOT directory"),
-    ("--update", "Update packages to best available versions"),
-    ("--usepkg", "Prefer local binary packages"),
-    ("--usepkgonly", "Use binary packages only"),
-    ("--verbose", "Verbose output"),
-    ("--version", "Print version"),
-    ("--with-bdeps=", "Include build deps for installed pkgs"),
-];
-
-/// Extra execution flags for `weave`, `upgrade`, and top-level emerge shorthand.
-const WEAVE_FLAGS: &[(&str, &str)] = &[
-    ("-a", "Prompt before merging"),
-    ("-j", "Concurrent source builds"),
-    ("-l", "Pause new builds above 1-min load average"),
-    ("--ask", "Prompt before merging (--ask[=y|n])"),
-    ("--dry-run", "Plan schedule without fetching or merging"),
-    ("--fetch-jobs", "Concurrent downloads"),
-    ("--jobs", "Concurrent source builds"),
-    ("--keep-going", "Continue independent branches on failure"),
-    ("--load-average", "Pause new builds above load average"),
-    ("--ndjson", "Stream live execution events as NDJSON"),
-    ("--per-host", "Concurrent downloads per host"),
-];
-
-/// Extra flags for `mortis fetch`.
-const FETCH_FLAGS: &[(&str, &str)] = &[
-    ("-j", "Concurrent downloads"),
-    ("--distdir", "Override DISTDIR directory"),
-    ("--dry-run", "Plan fetch without downloading"),
-    ("--emit-plan", "Print FetchManifest JSON and exit"),
-    ("--jobs", "Concurrent downloads"),
-    ("--native", "Alias for --solver=native"),
-    ("--ndjson", "Stream fetch events as NDJSON"),
-    ("--per-host", "Concurrent downloads per host"),
-    ("--pkgdir", "Override PKGDIR directory"),
-    ("--plan", "Consume a FetchManifest JSON file ('-' = stdin)"),
-    ("--solver=", "Plan solver backend (native or portage)"),
 ];
 
 /// Single completion candidate.
@@ -210,9 +112,22 @@ pub(crate) fn format_candidates(shell: Shell, items: &[Candidate]) -> String {
 enum Context {
     Root,
     Weave,
+    Upgrade,
     Resolve,
     Fetch,
     Completions,
+}
+
+impl Context {
+    const fn scope(self) -> u8 {
+        match self {
+            Self::Root | Self::Weave => WEAVE,
+            Self::Upgrade => UPGRADE,
+            Self::Resolve => RESOLVE,
+            Self::Fetch => FETCH,
+            Self::Completions => COMPLETIONS,
+        }
+    }
 }
 
 /// Computes completion candidates for `words` (pure over filesystem/config).
@@ -227,18 +142,27 @@ pub(crate) fn complete_words(words: &[String], env_config_root: Option<&Path>) -
     };
 
     let (ctx, sub_args) = detect_context(prev);
+    let scope = ctx.scope();
     let (config_root, repo_overrides) = extract_paths(prev, env_config_root);
 
-    // 1. Inline `--opt=val` completion (highest priority).
+    // 1. Inline `--opt=val` completion (Fish/Zsh/unbroken Bash token).
     if let Some((opt, val)) = cur.split_once('=')
-        && opt.starts_with("--")
+        && let Some(long) = opt.strip_prefix("--")
     {
-        return complete_inline_value(opt, val);
+        return complete_inline_value(scope, Some(opt), long, val);
+    }
+
+    // 1b. Bash `COMP_WORDBREAKS` splits `--opt=val` into `[..., "--opt", "=", "val"]`.
+    if prev.len() >= 2
+        && prev[prev.len() - 1] == "="
+        && let Some(long) = prev[prev.len() - 2].strip_prefix("--")
+    {
+        return complete_inline_value(scope, None, long, cur);
     }
 
     // 2. Previous token expects a separate value.
     if let Some(last) = prev.last().map(String::as_str)
-        && let Some(vals) = complete_prev_value(last, cur)
+        && let Some(vals) = complete_prev_value(scope, last, cur)
     {
         return vals;
     }
@@ -247,27 +171,33 @@ pub(crate) fn complete_words(words: &[String], env_config_root: Option<&Path>) -
     match ctx {
         Context::Root => {
             if cur.starts_with('-') {
-                return complete_flags(Context::Weave, cur);
+                return complete_flags(WEAVE, cur);
             }
-            return filter_pairs(SUBCOMMANDS, cur);
+            let mut subs: Vec<Candidate> = SUBCOMMANDS
+                .iter()
+                .filter(|s| s.name.starts_with(cur))
+                .map(|s| Candidate::new(s.name, s.help))
+                .collect();
+            subs.sort_by(|a, b| a.value.cmp(&b.value));
+            return subs;
         }
         Context::Completions => {
             if cur.starts_with('-') {
-                return filter_pairs(&[("-h", "Print help"), ("--help", "Print help")], cur);
+                return complete_flags(COMPLETIONS, cur);
             }
             let has_shell = sub_args.iter().any(|t| !t.starts_with('-'));
             return if has_shell {
                 Vec::new()
             } else {
-                filter_pairs(SHELLS, cur)
+                filter_pairs(SHELL_VALUES, cur)
             };
         }
-        Context::Weave | Context::Resolve | Context::Fetch => {}
+        Context::Weave | Context::Upgrade | Context::Resolve | Context::Fetch => {}
     }
 
     // 4. Flag completion when current token starts with `-`.
     if cur.starts_with('-') {
-        return complete_flags(ctx, cur);
+        return complete_flags(scope, cur);
     }
 
     // 5. Gentoo `@sets` completion.
@@ -284,7 +214,8 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         return (Context::Root, prev);
     };
     match first {
-        "upgrade" | "weave" => (Context::Weave, &prev[1..]),
+        "upgrade" => (Context::Upgrade, &prev[1..]),
+        "weave" => (Context::Weave, &prev[1..]),
         "resolve" => (Context::Resolve, &prev[1..]),
         "fetch" => (Context::Fetch, &prev[1..]),
         "completions" => (Context::Completions, &prev[1..]),
@@ -307,7 +238,12 @@ fn extract_paths(
                 config_root = Some(PathBuf::from(val));
             }
         } else if tok == "--config-root" {
-            if let Some(next) = prev.get(i + 1) {
+            if prev.get(i + 1).map(String::as_str) == Some("=") {
+                if let Some(val) = prev.get(i + 2) {
+                    config_root = Some(PathBuf::from(val));
+                    i += 2;
+                }
+            } else if let Some(next) = prev.get(i + 1) {
                 config_root = Some(PathBuf::from(next));
                 i += 1;
             }
@@ -334,68 +270,62 @@ fn extract_paths(
     (config_root.unwrap_or_else(|| PathBuf::from("/")), overrides)
 }
 
-fn complete_inline_value(opt: &str, val: &str) -> Vec<Candidate> {
-    let choices: &[(&str, &str)] = match opt {
-        "--solver" => &[
-            ("native", "Pure-Rust resolvo solver (default)"),
-            ("portage", "Embedded Portage Python API probe"),
-        ],
-        "--with-bdeps"
-        | "--binpkg-respect-use"
-        | "--ask"
-        | "--keep-going"
-        | "--usepkg"
-        | "--getbinpkg"
-        | "--usepkgonly"
-        | "--getbinpkgonly" => &[("y", "Enable"), ("n", "Disable")],
-        // Path options defer to the shell's native path completion.
-        _ => return Vec::new(),
+fn complete_inline_value(
+    scope: u8,
+    prefix_opt: Option<&str>,
+    long: &str,
+    val: &str,
+) -> Vec<Candidate> {
+    let Some(spec) = flag_spec::find_long(scope, long) else {
+        return Vec::new();
+    };
+    let choices: &[(&str, &str)] = match spec.value_kind {
+        ValueKind::Solver => SOLVER_VALUES,
+        ValueKind::BoolYn | ValueKind::OptBoolYn => BOOL_YN_VALUES,
+        // Path / numeric / custom-value options defer to native shell completion.
+        ValueKind::None
+        | ValueKind::Dir
+        | ValueKind::File
+        | ValueKind::Num
+        | ValueKind::Float
+        | ValueKind::RepoOverride => return Vec::new(),
     };
     choices
         .iter()
         .filter(|(c, _)| c.starts_with(val))
-        .map(|(c, desc)| Candidate::new(format!("{opt}={c}"), *desc))
+        .map(|(c, desc)| match prefix_opt {
+            Some(opt) => Candidate::new(format!("{opt}={c}"), *desc),
+            None => Candidate::new(*c, *desc),
+        })
         .collect()
 }
 
-fn complete_prev_value(prev: &str, cur: &str) -> Option<Vec<Candidate>> {
-    match prev {
-        "--solver" => Some(filter_pairs(
-            &[
-                ("native", "Pure-Rust resolvo solver (default)"),
-                ("portage", "Embedded Portage Python API probe"),
-            ],
-            cur,
-        )),
-        "--with-bdeps" | "--binpkg-respect-use" => {
-            Some(filter_pairs(&[("y", "Enable"), ("n", "Disable")], cur))
-        }
-        // Path / numeric / custom-value flags defer to shell or empty list.
-        "--config-root" | "--root" | "--distdir" | "--pkgdir" | "--plan" | "--repo-override"
-        | "--jobs" | "-j" | "--fetch-jobs" | "--per-host" | "--load-average" | "-l" => {
-            Some(Vec::new())
-        }
-        _ => None,
+fn complete_prev_value(scope: u8, prev: &str, cur: &str) -> Option<Vec<Candidate>> {
+    let spec = flag_spec::find_token(scope, prev)?;
+    match spec.value_kind {
+        ValueKind::Solver => Some(filter_pairs(SOLVER_VALUES, cur)),
+        ValueKind::BoolYn => Some(filter_pairs(BOOL_YN_VALUES, cur)),
+        ValueKind::Dir
+        | ValueKind::File
+        | ValueKind::Num
+        | ValueKind::Float
+        | ValueKind::RepoOverride => Some(Vec::new()),
+        ValueKind::None | ValueKind::OptBoolYn => None,
     }
 }
 
-fn complete_flags(ctx: Context, cur: &str) -> Vec<Candidate> {
-    let mut map: BTreeMap<&str, &str> = BTreeMap::new();
-    for &(flag, desc) in SOLVER_FLAGS {
-        map.insert(flag, desc);
-    }
-    match ctx {
-        Context::Weave | Context::Root => {
-            for &(flag, desc) in WEAVE_FLAGS {
-                map.insert(flag, desc);
-            }
+fn complete_flags(scope: u8, cur: &str) -> Vec<Candidate> {
+    let mut map: BTreeMap<String, &'static str> = BTreeMap::new();
+    for spec in FLAGS.iter().filter(|f| (f.scopes & scope) != 0) {
+        if let Some(sh) = spec.short {
+            map.insert(format!("-{sh}"), spec.help);
         }
-        Context::Fetch => {
-            for &(flag, desc) in FETCH_FLAGS {
-                map.insert(flag, desc);
-            }
-        }
-        Context::Resolve | Context::Completions => {}
+        let long = if matches!(spec.value_kind, ValueKind::BoolYn | ValueKind::Solver) {
+            format!("--{}=", spec.long)
+        } else {
+            format!("--{}", spec.long)
+        };
+        map.insert(long, spec.help);
     }
     map.into_iter()
         .filter(|(flag, _)| flag.starts_with(cur))
@@ -609,8 +539,10 @@ mod tests {
         assert!(script(Shell::Fish).contains("mortis __complete fish"));
         assert!(script(Shell::Zsh).starts_with("#compdef mortis"));
         assert!(script(Shell::Zsh).contains("mortis __complete zsh"));
+        assert!(script(Shell::Zsh).contains("if [[ \"${funcstack[1]}\" == \"_mortis\" ]]"));
         assert!(script(Shell::Bash).contains("complete -F _mortis mortis"));
         assert!(script(Shell::Bash).contains("mortis __complete bash"));
+        assert!(script(Shell::Bash).contains("[[ \"$prev\" == \"=\""));
     }
 
     #[test]
@@ -638,6 +570,16 @@ mod tests {
         assert_eq!(values(&solver_v), ["native", "portage"]);
         let inline_v = complete_words(&vec_s(&["mortis", "weave", "--with-bdeps="]), None);
         assert_eq!(values(&inline_v), ["--with-bdeps=y", "--with-bdeps=n"]);
+        // Bash COMP_WORDBREAKS splits `--opt=val` into `[..., "--opt", "=", "val"]`.
+        let bash_eq = complete_words(&vec_s(&["mortis", "fetch", "--solver", "=", "n"]), None);
+        assert_eq!(values(&bash_eq), ["native"]);
+        let bash_yn = complete_words(&vec_s(&["mortis", "weave", "--with-bdeps", "=", ""]), None);
+        assert_eq!(values(&bash_yn), ["y", "n"]);
+        let bash_dir = complete_words(
+            &vec_s(&["mortis", "weave", "--config-root", "=", "/t"]),
+            None,
+        );
+        assert!(bash_dir.is_empty());
         let shells = complete_words(&vec_s(&["mortis", "completions", ""]), None);
         assert_eq!(values(&shells), ["bash", "fish", "zsh"]);
         let path_def = complete_words(&vec_s(&["mortis", "weave", "--config-root", ""]), None);

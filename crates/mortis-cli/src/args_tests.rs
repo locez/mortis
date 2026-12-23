@@ -277,13 +277,33 @@ fn weave_parses_solver_and_execution_flags() {
 
 #[test]
 fn help_and_version() {
-    assert_eq!(parse_line("--help").unwrap(), Command::Help);
-    assert_eq!(parse_line("-h").unwrap(), Command::Help);
-    assert_eq!(parse_line("fetch -h").unwrap(), Command::Help);
-    assert_eq!(parse_line("resolve -h").unwrap(), Command::Help);
-    assert_eq!(parse_line("weave -h").unwrap(), Command::Help);
-    assert_eq!(parse_line("upgrade -h").unwrap(), Command::Help);
-    assert_eq!(parse_line("completions -h").unwrap(), Command::Help);
+    use crate::flag_spec::{
+        COMPLETIONS, FETCH, FLAGS, HelpTopic, RESOLVE, SUBCOMMANDS, UPGRADE, ValueKind, WEAVE,
+        render_help,
+    };
+
+    assert_eq!(parse_line("--help").unwrap(), Command::Help(None));
+    assert_eq!(parse_line("-h").unwrap(), Command::Help(None));
+    assert_eq!(
+        parse_line("fetch -h").unwrap(),
+        Command::Help(Some(HelpTopic::Fetch))
+    );
+    assert_eq!(
+        parse_line("resolve -h").unwrap(),
+        Command::Help(Some(HelpTopic::Resolve))
+    );
+    assert_eq!(
+        parse_line("weave -h").unwrap(),
+        Command::Help(Some(HelpTopic::Weave))
+    );
+    assert_eq!(
+        parse_line("upgrade -h").unwrap(),
+        Command::Help(Some(HelpTopic::Upgrade))
+    );
+    assert_eq!(
+        parse_line("completions -h").unwrap(),
+        Command::Help(Some(HelpTopic::Completions))
+    );
     assert_eq!(
         parse_line("completions fish").unwrap(),
         Command::Completions(Shell::Fish)
@@ -310,4 +330,62 @@ fn help_and_version() {
         parse_line("fetch --solver=portage @world -h").unwrap(),
         Command::Fetch(_)
     ));
+
+    // Generated top-level & per-subcommand help includes every declared subcommand and flag.
+    let top = render_help(None);
+    for sub in SUBCOMMANDS {
+        assert!(top.contains(sub.name), "top help missing {}", sub.name);
+        let sub_help = render_help(Some(sub.topic));
+        assert!(
+            sub_help.contains(&format!("Usage: mortis {}", sub.usage)),
+            "{}: {sub_help}",
+            sub.name
+        );
+    }
+    assert!(render_help(Some(HelpTopic::Fetch)).contains("--solver"));
+    assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));
+    assert!(render_help(Some(HelpTopic::Completions)).contains("fish"));
+
+    // Drift-guard: every declared --long and -short flag in `flag_spec::FLAGS`
+    // must be genuinely accepted by `args::parse` in every scope it declares.
+    let dummy_value = |kind: ValueKind| -> Option<&'static str> {
+        match kind {
+            ValueKind::None | ValueKind::OptBoolYn => None,
+            ValueKind::BoolYn => Some("y"),
+            ValueKind::Solver => Some("native"),
+            ValueKind::Dir => Some("/tmp"),
+            ValueKind::File => Some("plan.json"),
+            ValueKind::Num => Some("4"),
+            ValueKind::Float => Some("2.5"),
+            ValueKind::RepoOverride => Some("gentoo=/tmp/repo"),
+        }
+    };
+    for &(scope, subcmd, needs_target) in &[
+        (RESOLVE, "resolve", true),
+        (WEAVE, "weave", true),
+        (UPGRADE, "upgrade", false),
+        (FETCH, "fetch", true),
+        (COMPLETIONS, "completions", false),
+    ] {
+        for flag in FLAGS.iter().filter(|f| (f.scopes & scope) != 0) {
+            let mut tokens_to_test = vec![format!("--{}", flag.long)];
+            if let Some(sh) = flag.short {
+                tokens_to_test.push(format!("-{sh}"));
+            }
+            for tok in tokens_to_test {
+                let mut argv = vec![OsString::from(subcmd), OsString::from(&tok)];
+                if let Some(val) = dummy_value(flag.value_kind) {
+                    argv.push(OsString::from(val));
+                }
+                if needs_target && flag.long != "plan" {
+                    argv.push(OsString::from("@world"));
+                }
+                let res = parse(argv.clone());
+                assert!(
+                    res.is_ok(),
+                    "drift detected: `mortis {subcmd}` rejected declared flag `{tok}` (argv={argv:?}): {res:?}"
+                );
+            }
+        }
+    }
 }
