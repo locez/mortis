@@ -1,0 +1,28 @@
+[package]
+name = "mortis-merge"
+description = "Pure-Rust Gentoo Portage package merge, VDB writer, CONFIG_PROTECT, and preserved-libs engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["os::linux-apis"]
+
+[lints]
+workspace = true
+
+[dependencies]
+mortis-kernel.workspace = true
+mortis-pms.workspace = true
+mortis-plan.workspace = true
+mortis-store.workspace = true
+libc.workspace = true
+md-5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+ruzstd.workspace = true
+bzip2.workspace = true
+lzma-rs.workspace = true

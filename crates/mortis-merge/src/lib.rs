@@ -1,0 +1,427 @@
+//! `mortis-merge`: pure-Rust Gentoo Portage package merge, VDB writer,
+//! `CONFIG_PROTECT`, collision protection, ELF preserved-libs, and unmerge
+//! engine.
+//!
+//! Keeps 100% Portage 3.0.83 on-disk compatibility (`CONTENTS`, individual VDB
+//! files + `#format=1`/`#dir_mtime` `metadata`, `COUNTER`, `NEEDED.ELF.2`,
+//! `preserved_libs_registry`, merged-usr parent-inode matching) while exposing
+//! [`LifecycleHook`] as a Cordis seam for ebuild bash hooks.
+
+pub mod archive;
+pub mod collision;
+pub mod elf;
+pub mod fs_ops;
+pub mod protect;
+pub mod transaction;
+pub mod vdb_write;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use mortis_store::StoreError;
+use mortis_store::config::PortageConfig;
+
+pub use transaction::{BinpkgMergeInput, StagedMergeInput};
+
+/// Feature flags relevant to package merging and unmerging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeFeatures {
+    /// `FEATURES=preserve-libs`: preserve shared libraries still needed by consumers.
+    pub preserve_libs: bool,
+    /// `FEATURES=collision-protect`: reject overwriting any existing unowned/foreign file.
+    pub collision_protect: bool,
+    /// `FEATURES=protect-owned`: reject overwriting files owned by another package.
+    pub protect_owned: bool,
+    /// `FEATURES=xattr`: preserve extended attributes on merged files.
+    pub xattr: bool,
+    /// `FEATURES=config-protect-if-modified`: skip `._cfgNNNN_` when live file matches VDB.
+    pub config_protect_if_modified: bool,
+    /// `FEATURES=noclean`: retain temporary staging directories after merge.
+    pub noclean: bool,
+    /// `NOCONFMEM` / `--noconfmem`: disable `/var/cache/edb/config` deduplication.
+    pub noconfmem: bool,
+}
+
+impl Default for MergeFeatures {
+    fn default() -> Self {
+        Self {
+            preserve_libs: true,
+            collision_protect: false,
+            protect_owned: true,
+            xattr: true,
+            config_protect_if_modified: true,
+            noclean: false,
+            noconfmem: false,
+        }
+    }
+}
+
+/// Resolved host paths, protection lists, and feature toggles for merging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConfig {
+    /// Target filesystem root (`ROOT`, default `/`).
+    pub root: PathBuf,
+    /// Target root joined with `EPREFIX` (`EROOT`).
+    pub eroot: PathBuf,
+    /// Configuration root (`PORTAGE_CONFIGROOT`).
+    pub config_root: PathBuf,
+    /// Installed package database directory (`<EROOT>/var/db/pkg`).
+    pub vdb_dir: PathBuf,
+    /// Build/unpack staging parent directory (`PORTAGE_TMPDIR`).
+    pub tmpdir: PathBuf,
+    /// Resolved `CONFIG_PROTECT` paths.
+    pub config_protect: Vec<String>,
+    /// Resolved `CONFIG_PROTECT_MASK` paths.
+    pub config_protect_mask: Vec<String>,
+    /// `COLLISION_IGNORE` path/glob entries.
+    pub collision_ignore: Vec<String>,
+    /// `PORTAGE_XATTR_EXCLUDE` glob patterns.
+    pub xattr_exclude: Vec<String>,
+    /// Active merge feature flags.
+    pub features: MergeFeatures,
+}
+
+impl MergeConfig {
+    /// Builds a [`MergeConfig`] from a loaded [`PortageConfig`].
+    pub fn from_portage_config(config: &PortageConfig) -> Self {
+        let root = if config.root.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            config.root.clone()
+        };
+        let eprefix = config
+            .vars
+            .get("EPREFIX")
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let eroot = if eprefix.is_empty() {
+            root.clone()
+        } else {
+            root.join(eprefix)
+        };
+        let config_root = if config.config_root.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            config.config_root.clone()
+        };
+        let vdb_dir = eroot.join("var/db/pkg");
+        let tmpdir = config
+            .vars
+            .get("PORTAGE_TMPDIR")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"));
+
+        let config_protect = match config.vars.get("CONFIG_PROTECT") {
+            Some(raw) => resolve_incremental_tokens(raw),
+            None => vec!["/etc".to_owned()],
+        };
+        let config_protect_mask = config
+            .vars
+            .get("CONFIG_PROTECT_MASK")
+            .map(|raw| resolve_incremental_tokens(raw))
+            .unwrap_or_default();
+        let collision_ignore = config
+            .vars
+            .get("COLLISION_IGNORE")
+            .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let xattr_exclude = config
+            .vars
+            .get("PORTAGE_XATTR_EXCLUDE")
+            .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+
+        let has = |feat: &str| config.features.contains(feat);
+        let features = MergeFeatures {
+            preserve_libs: has("preserve-libs"),
+            collision_protect: has("collision-protect"),
+            protect_owned: has("protect-owned"),
+            xattr: has("xattr"),
+            config_protect_if_modified: has("config-protect-if-modified"),
+            noclean: has("noclean"),
+            noconfmem: config
+                .vars
+                .get("NOCONFMEM")
+                .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0"),
+        };
+
+        Self {
+            root,
+            eroot,
+            config_root,
+            vdb_dir,
+            tmpdir,
+            config_protect,
+            config_protect_mask,
+            collision_ignore,
+            xattr_exclude,
+            features,
+        }
+    }
+}
+
+fn resolve_incremental_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split_whitespace() {
+        if tok == "-*" {
+            out.clear();
+        } else if let Some(neg) = tok.strip_prefix('-') {
+            out.retain(|item| item != neg);
+        } else if !out.iter().any(|item| item == tok) {
+            out.push(tok.to_owned());
+        }
+    }
+    out
+}
+
+/// Errors produced during archive extraction, checking, merging, or unmerging.
+#[derive(Debug)]
+pub enum MergeError {
+    /// Host filesystem or syscall I/O failure.
+    Io {
+        /// File or directory involved.
+        path: PathBuf,
+        /// Underlying OS error.
+        source: std::io::Error,
+    },
+    /// Error propagated from `mortis-store`.
+    Store(StoreError),
+    /// Malformed or unsupported binary package archive or compression stream.
+    Archive(String),
+    /// Blocking file collision under `collision-protect` or `protect-owned`.
+    Collision {
+        /// Colliding paths reported to the user.
+        paths: Vec<PathBuf>,
+        /// Summary explanation.
+        message: String,
+    },
+    /// Ebuild lifecycle hook failure (`pkg_setup`, `pkg_preinst`, `pkg_prerm`, etc.).
+    Hook {
+        /// Phase name.
+        phase: &'static str,
+        /// Failure detail.
+        message: String,
+    },
+    /// VDB formatting, counter, or registry error.
+    Vdb(String),
+    /// Invalid caller input or missing required path.
+    InvalidInput(String),
+}
+
+impl fmt::Display for MergeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Store(e) => write!(f, "store error: {e}"),
+            Self::Archive(msg) => write!(f, "archive error: {msg}"),
+            Self::Collision { paths, message } => {
+                write!(f, "file collision ({} path(s)): {message}", paths.len())
+            }
+            Self::Hook { phase, message } => write!(f, "lifecycle hook {phase} failed: {message}"),
+            Self::Vdb(msg) => write!(f, "VDB error: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "invalid merge input: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for MergeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Store(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreError> for MergeError {
+    fn from(value: StoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+/// Summary produced by a completed merge transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeResult {
+    /// Merged `category/package-version`.
+    pub cpv: String,
+    /// Number of filesystem objects merged.
+    pub merged_files: usize,
+    /// `._cfgNNNN_*` paths created by `CONFIG_PROTECT`.
+    pub protected_files: Vec<PathBuf>,
+    /// Replaced same-slot CPVs unmerged during upgrade.
+    pub unmerged_old_cpvs: Vec<String>,
+    /// Shared library paths preserved in `preserved_libs_registry`.
+    pub preserved_libs: Vec<PathBuf>,
+    /// Non-fatal notices (elog output, `pkg_postinst` warnings, config-protect alerts).
+    pub notices: Vec<String>,
+}
+
+/// Ebuild bash lifecycle hook phases invoked around filesystem merges/unmerges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhaseKind {
+    /// `pkg_setup` (for binary packages prior to merge).
+    Setup,
+    /// `pkg_preinst` (before merging files into `ROOT`).
+    Preinst,
+    /// `pkg_postinst` (after VDB commit; non-fatal in Portage).
+    Postinst,
+    /// `pkg_prerm` (before unmerging files).
+    Prerm,
+    /// `pkg_postrm` (after unmerging files, before deleting old VDB dir).
+    Postrm,
+}
+
+impl PhaseKind {
+    /// Portage phase name matching `DEFINED_PHASES`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::Preinst => "preinst",
+            Self::Postinst => "postinst",
+            Self::Prerm => "prerm",
+            Self::Postrm => "postrm",
+        }
+    }
+}
+
+/// Context handed to [`LifecycleHook::run_phase`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhaseRequest {
+    /// Package `category/package-version`.
+    pub cpv: String,
+    /// Phase to execute.
+    pub phase: PhaseKind,
+    /// Ebuild path (repo or VDB `<pf>.ebuild`), when available.
+    pub ebuild_path: Option<PathBuf>,
+    /// `PORTAGE_BUILDDIR`, when merging a staged source or binpkg build.
+    pub build_dir: Option<PathBuf>,
+    /// Staged image directory (`D`), when applicable.
+    pub image_dir: Option<PathBuf>,
+    /// VDB entry directory (`<VDB>/<cat>/<pf>` or `-MERGING-<pf>`).
+    pub vdb_dir: Option<PathBuf>,
+    /// `REPLACING_VERSIONS` list for `preinst`/`postinst`.
+    pub replacing_versions: Vec<String>,
+    /// `REPLACED_BY_VERSION` for `prerm`/`postrm` during upgrades.
+    pub replaced_by_version: Option<String>,
+    /// True when merging a binary package (`EMERGE_FROM=binary`).
+    pub is_binpkg: bool,
+}
+
+/// Cordis seam: executes ebuild bash lifecycle hooks and environment updates
+/// (`env-update` / `ldconfig`). Production wires this to Portage's persistent
+/// helper daemon; tests inject [`NoopLifecycleHook`] or a recording mock.
+pub trait LifecycleHook: Send + Sync {
+    /// Runs a single ebuild lifecycle phase, returning any captured notices.
+    fn run_phase(&self, req: &PhaseRequest) -> Result<Vec<String>, MergeError>;
+
+    /// Updates environment/library caches (`env-update` / `ldconfig`) for `root`.
+    fn finalize_env(&self, root: &Path) -> Result<Vec<String>, MergeError>;
+}
+
+/// No-op [`LifecycleHook`] provider for hermetic pure-Rust tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopLifecycleHook;
+
+impl LifecycleHook for NoopLifecycleHook {
+    fn run_phase(&self, _req: &PhaseRequest) -> Result<Vec<String>, MergeError> {
+        Ok(Vec::new())
+    }
+
+    fn finalize_env(&self, _root: &Path) -> Result<Vec<String>, MergeError> {
+        Ok(Vec::new())
+    }
+}
+
+/// High-level pure-Rust merge engine combining a [`MergeConfig`] and a
+/// [`LifecycleHook`] provider.
+pub struct MergeEngine<'a> {
+    config: &'a MergeConfig,
+    hook: &'a dyn LifecycleHook,
+}
+
+impl fmt::Debug for MergeEngine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MergeEngine")
+            .field("config", self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> MergeEngine<'a> {
+    /// Creates a merge engine targeting `config` with lifecycle provider `hook`.
+    pub fn new(config: &'a MergeConfig, hook: &'a dyn LifecycleHook) -> Self {
+        Self { config, hook }
+    }
+
+    /// Returns the active [`MergeConfig`].
+    pub fn config(&self) -> &MergeConfig {
+        self.config
+    }
+
+    /// Returns the active [`LifecycleHook`] seam provider.
+    pub fn hook(&self) -> &dyn LifecycleHook {
+        self.hook
+    }
+
+    /// Merges a staged source build (`${D}` + `build-info/`).
+    pub fn merge_staged(&self, input: &StagedMergeInput) -> Result<MergeResult, MergeError> {
+        transaction::merge_staged(self, input)
+    }
+
+    /// Unpacks and merges a verified binary package archive (`.gpkg.tar` / `.tbz2`).
+    pub fn merge_binpkg(&self, input: &BinpkgMergeInput) -> Result<MergeResult, MergeError> {
+        transaction::merge_binpkg(self, input)
+    }
+
+    /// Unmerges an installed package from VDB and `ROOT`.
+    pub fn unmerge(&self, cpv: &str, reason: &str) -> Result<fs_ops::UnmergeReport, MergeError> {
+        transaction::unmerge(self, cpv, reason)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_config_derives_paths_incrementals_and_features() {
+        let mut cfg = PortageConfig {
+            config_root: PathBuf::from("/mnt/cfg"),
+            root: PathBuf::from("/mnt/root"),
+            ..PortageConfig::default()
+        };
+        cfg.vars.insert("PORTAGE_TMPDIR".into(), "/mnt/tmp".into());
+        cfg.vars.insert(
+            "CONFIG_PROTECT".into(),
+            "/etc /usr/share -/usr/share /var/lib".into(),
+        );
+        cfg.vars
+            .insert("CONFIG_PROTECT_MASK".into(), "/etc/env.d /etc/gconf".into());
+        cfg.vars.insert(
+            "COLLISION_IGNORE".into(),
+            "/lib/modules/* /usr/share/info/dir".into(),
+        );
+        cfg.vars.insert(
+            "PORTAGE_XATTR_EXCLUDE".into(),
+            "btrfs.* security.evm".into(),
+        );
+        cfg.features.insert("preserve-libs".into());
+        cfg.features.insert("collision-protect".into());
+        cfg.features.insert("xattr".into());
+
+        let m = MergeConfig::from_portage_config(&cfg);
+        assert_eq!(m.root, PathBuf::from("/mnt/root"));
+        assert_eq!(m.eroot, PathBuf::from("/mnt/root"));
+        assert_eq!(m.vdb_dir, PathBuf::from("/mnt/root/var/db/pkg"));
+        assert_eq!(m.tmpdir, PathBuf::from("/mnt/tmp"));
+        assert_eq!(m.config_protect, vec!["/etc", "/var/lib"]);
+        assert_eq!(m.config_protect_mask, vec!["/etc/env.d", "/etc/gconf"]);
+        assert_eq!(m.collision_ignore.len(), 2);
+        assert_eq!(m.xattr_exclude.len(), 2);
+        assert!(m.features.preserve_libs && m.features.collision_protect && m.features.xattr);
+        assert!(!m.features.protect_owned && !m.features.noconfmem);
+    }
+}
