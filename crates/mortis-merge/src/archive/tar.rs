@@ -1,0 +1,631 @@
+//! Streaming ustar/GNU/PAX tar reader, owner (`uid`/`gid`/`uname`/`gname`)
+//! resolution, and containment-checked filesystem extractor.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::MergeError;
+
+use super::{IoCtx, arch};
+
+const TAR_BLOCK: usize = 512;
+const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct PaxState {
+    path: Option<String>,
+    linkpath: Option<String>,
+    size: Option<u64>,
+    mtime: Option<SystemTime>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    uname: Option<String>,
+    gname: Option<String>,
+    xattrs: BTreeMap<String, Vec<u8>>,
+}
+
+impl PaxState {
+    fn is_empty(&self) -> bool {
+        self.path.is_none()
+            && self.linkpath.is_none()
+            && self.size.is_none()
+            && self.mtime.is_none()
+            && self.uid.is_none()
+            && self.gid.is_none()
+            && self.uname.is_none()
+            && self.gname.is_none()
+            && self.xattrs.is_empty()
+    }
+}
+
+pub(super) struct TarEntryMeta {
+    pub(super) typeflag: u8,
+    pub(super) path: String,
+    pub(super) linkpath: String,
+    pub(super) size: u64,
+    pub(super) mode: u32,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    pub(super) uname: String,
+    pub(super) gname: String,
+    pub(super) mtime: SystemTime,
+    pub(super) xattrs: BTreeMap<String, Vec<u8>>,
+}
+
+/// Cached `/etc/passwd` + `/etc/group` lookup matching Python `tarfile.chown`.
+struct OwnerTable {
+    users: BTreeMap<String, u32>,
+    groups: BTreeMap<String, u32>,
+}
+
+impl OwnerTable {
+    fn load_etc() -> Self {
+        Self::parse(
+            &fs::read_to_string("/etc/passwd").unwrap_or_default(),
+            &fs::read_to_string("/etc/group").unwrap_or_default(),
+        )
+    }
+
+    fn parse(passwd: &str, group: &str) -> Self {
+        Self {
+            users: parse_colon_id_map(passwd),
+            groups: parse_colon_id_map(group),
+        }
+    }
+
+    fn resolve(&self, uid: u32, gid: u32, uname: &str, gname: &str) -> (u32, u32) {
+        let u = (!uname.is_empty())
+            .then(|| self.users.get(uname).copied())
+            .flatten()
+            .unwrap_or(uid);
+        let g = (!gname.is_empty())
+            .then(|| self.groups.get(gname).copied())
+            .flatten()
+            .unwrap_or(gid);
+        (u, g)
+    }
+}
+
+fn parse_colon_id_map(text: &str) -> BTreeMap<String, u32> {
+    let mut out = BTreeMap::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(':');
+        if let (Some(name), Some(_), Some(id_s)) = (parts.next(), parts.next(), parts.next())
+            && !name.is_empty()
+            && let Ok(id) = id_s.parse::<u32>()
+        {
+            out.entry(name.to_owned()).or_insert(id);
+        }
+    }
+    out
+}
+
+pub(super) fn next_tar_entry(
+    reader: &mut dyn Read,
+    global_pax: &mut PaxState,
+) -> Result<Option<TarEntryMeta>, MergeError> {
+    let (mut next_pax, mut hdr) = (PaxState::default(), [0u8; TAR_BLOCK]);
+    loop {
+        let mut total = 0;
+        while total < TAR_BLOCK {
+            match reader.read(&mut hdr[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(arch(format!("tar read: {e}"))),
+            }
+        }
+        if total == 0 || (total == TAR_BLOCK && hdr.iter().all(|&b| b == 0)) {
+            if !next_pax.is_empty() {
+                return Err(arch("dangling tar ext header"));
+            }
+            return Ok(None);
+        }
+        if total < TAR_BLOCK {
+            return Err(arch("truncated tar header"));
+        }
+        let is_ustar = verify_tar_header(&hdr)?;
+        let raw_size = parse_tar_num(&hdr[124..136])?;
+        match hdr[156] {
+            b'L' | b'K' | b'x' | b'g' => {
+                if raw_size > MAX_CONTROL_BYTES {
+                    return Err(arch("tar ext header exceeds size limit"));
+                }
+                let mut bytes = vec![0u8; raw_size as usize];
+                reader
+                    .read_exact(&mut bytes)
+                    .map_err(|e| arch(e.to_string()))?;
+                discard_exact(reader, (512 - raw_size % 512) % 512)?;
+                match hdr[156] {
+                    b'L' => _ = next_pax.path.get_or_insert(cstr_utf8(&bytes)?.to_owned()),
+                    b'K' => {
+                        _ = next_pax
+                            .linkpath
+                            .get_or_insert(cstr_utf8(&bytes)?.to_owned())
+                    }
+                    b'x' => parse_pax_records(&bytes, &mut next_pax)?,
+                    b'g' => parse_pax_records(&bytes, global_pax)?,
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            b'3' | b'4' => return Err(arch("device file not allowed in package archive")),
+            _ => {}
+        }
+        let (n, p) = (
+            cstr_utf8(&hdr[0..100])?,
+            if is_ustar {
+                cstr_utf8(&hdr[345..500])?
+            } else {
+                ""
+            },
+        );
+        let def_path = if p.is_empty() {
+            n.to_owned()
+        } else {
+            format!("{p}/{n}")
+        };
+        let path = next_pax
+            .path
+            .or_else(|| global_pax.path.clone())
+            .unwrap_or(def_path);
+        let linkpath = next_pax
+            .linkpath
+            .or_else(|| global_pax.linkpath.clone())
+            .unwrap_or(cstr_utf8(&hdr[157..257])?.to_owned());
+        let size = next_pax.size.or(global_pax.size).unwrap_or(raw_size);
+        let mode = (parse_octal(&hdr[100..108], true)? as u32) & 0o7777;
+        let raw_uid =
+            u32::try_from(parse_tar_num(&hdr[108..116])?).map_err(|_| arch("tar uid overflow"))?;
+        let raw_gid =
+            u32::try_from(parse_tar_num(&hdr[116..124])?).map_err(|_| arch("tar gid overflow"))?;
+        let uid = next_pax.uid.or(global_pax.uid).unwrap_or(raw_uid);
+        let gid = next_pax.gid.or(global_pax.gid).unwrap_or(raw_gid);
+        let has_names = &hdr[257..265] != b"\0\0\0\0\0\0\0\0";
+        let uname = next_pax
+            .uname
+            .or_else(|| global_pax.uname.clone())
+            .unwrap_or(
+                if has_names {
+                    cstr_utf8(&hdr[265..297])?
+                } else {
+                    ""
+                }
+                .to_owned(),
+            );
+        let gname = next_pax
+            .gname
+            .or_else(|| global_pax.gname.clone())
+            .unwrap_or(
+                if has_names {
+                    cstr_utf8(&hdr[297..329])?
+                } else {
+                    ""
+                }
+                .to_owned(),
+            );
+        let raw_mtime = UNIX_EPOCH + Duration::from_secs(parse_octal(&hdr[136..148], true)?);
+        let mtime = next_pax.mtime.or(global_pax.mtime).unwrap_or(raw_mtime);
+        let mut xattrs = global_pax.xattrs.clone();
+        xattrs.extend(next_pax.xattrs);
+        let typeflag = if hdr[156] == 0 && path.ends_with('/') {
+            b'5'
+        } else {
+            hdr[156]
+        };
+        return Ok(Some(TarEntryMeta {
+            typeflag,
+            path,
+            linkpath,
+            size,
+            mode,
+            uid,
+            gid,
+            uname,
+            gname,
+            mtime,
+            xattrs,
+        }));
+    }
+}
+
+pub(super) fn extract_tar_impl(
+    reader: &mut dyn Read,
+    dest_dir: &Path,
+    strip_prefix: Option<&str>,
+) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
+    fs::create_dir_all(dest_dir).at(dest_dir)?;
+    let real_root = fs::canonicalize(dest_dir).at(dest_dir)?;
+    let owners = OwnerTable::load_etc();
+    let (mut global_pax, mut extracted, mut xattr_map) =
+        (PaxState::default(), BTreeSet::new(), BTreeMap::new());
+    let mut deferred_dirs: Vec<(PathBuf, u32, u32, u32, SystemTime)> = Vec::new();
+
+    while let Some(entry) = next_tar_entry(reader, &mut global_pax)? {
+        let padded = entry
+            .size
+            .checked_next_multiple_of(512)
+            .ok_or_else(|| arch("tar size"))?;
+        let Some(rel) = sanitize_tar_path(&entry.path, strip_prefix)? else {
+            discard_exact(reader, padded)?;
+            continue;
+        };
+        let dest = dest_dir.join(&rel);
+        verify_ancestors_contained(&real_root, dest_dir, &rel)?;
+        if !matches!(entry.typeflag, b'0' | 0) {
+            discard_exact(reader, padded)?;
+        }
+        let (uid, gid) = owners.resolve(entry.uid, entry.gid, &entry.uname, &entry.gname);
+        match entry.typeflag {
+            b'5' => {
+                fs::create_dir_all(&dest).at(&dest)?;
+                deferred_dirs.push((dest, entry.mode, uid, gid, entry.mtime));
+            }
+            b'0' | 0 => {
+                ensure_parent_and_clear(&dest)?;
+                let mut file = File::create(&dest).at(&dest)?;
+                let n = io::copy(&mut reader.take(entry.size), &mut file)
+                    .map_err(|e| arch(format!("tar payload: {e}")))?;
+                if n != entry.size {
+                    return Err(arch(format!("truncated tar entry '{}'", rel.display())));
+                }
+                discard_exact(reader, padded - entry.size)?;
+                let _ = file.set_modified(entry.mtime);
+                drop(file);
+                crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
+                fs::set_permissions(&dest, Permissions::from_mode(entry.mode)).at(&dest)?;
+            }
+            b'2' => {
+                if entry.linkpath.is_empty() || entry.linkpath.contains('\0') {
+                    return Err(arch("invalid symlink target"));
+                }
+                ensure_parent_and_clear(&dest)?;
+                symlink(&entry.linkpath, &dest).at(&dest)?;
+                crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
+            }
+            b'1' => {
+                let link_rel = sanitize_tar_path(&entry.linkpath, strip_prefix)?
+                    .filter(|p| extracted.contains(p))
+                    .ok_or_else(|| arch("invalid or unseen hardlink target"))?;
+                let src = dest_dir.join(&link_rel);
+                verify_ancestors_contained(&real_root, dest_dir, &link_rel)?;
+                if fs::symlink_metadata(&src)
+                    .at(&src)?
+                    .file_type()
+                    .is_symlink()
+                {
+                    let canon = fs::canonicalize(&src).map_err(|_| arch("hardlink escape"))?;
+                    if !canon.starts_with(&real_root) {
+                        return Err(arch("hardlink symlink escape"));
+                    }
+                }
+                ensure_parent_and_clear(&dest)?;
+                fs::hard_link(&src, &dest).at(&dest)?;
+            }
+            b'6' => {
+                ensure_parent_and_clear(&dest)?;
+                crate::sys_unix::mkfifo_path(&dest, entry.mode)?;
+                crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
+                fs::set_permissions(&dest, Permissions::from_mode(entry.mode)).at(&dest)?;
+            }
+            other => return Err(arch(format!("unsupported tar typeflag 0x{other:02x}"))),
+        }
+        if !entry.xattrs.is_empty() {
+            xattr_map.insert(rel.clone(), entry.xattrs);
+        }
+        extracted.insert(rel);
+    }
+    deferred_dirs.sort_by_key(|a| Reverse(a.0.components().count()));
+    for (dir, mode, uid, gid, mtime) in deferred_dirs {
+        let _ = File::open(&dir).and_then(|f| f.set_modified(mtime));
+        crate::sys_unix::lchown_best_effort(&dir, uid, gid)?;
+        fs::set_permissions(&dir, Permissions::from_mode(mode)).at(&dir)?;
+    }
+    Ok(xattr_map)
+}
+
+fn sanitize_tar_path(raw: &str, strip_prefix: Option<&str>) -> Result<Option<PathBuf>, MergeError> {
+    if raw.contains('\0') || raw.starts_with('/') {
+        return Err(arch(format!("invalid tar path: '{raw}'")));
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            return Err(arch(format!("path traversal in tar entry: '{raw}'")));
+        }
+        parts.push(seg);
+    }
+    if strip_prefix.is_some_and(|p| parts.first() == Some(&p)) {
+        parts.remove(0);
+    }
+    Ok((!parts.is_empty()).then(|| parts.into_iter().collect()))
+}
+
+fn verify_ancestors_contained(real_root: &Path, dest: &Path, rel: &Path) -> Result<(), MergeError> {
+    let mut cur = dest.to_path_buf();
+    for comp in rel.parent().into_iter().flat_map(Path::components) {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                let canon = fs::canonicalize(&cur).map_err(|_| arch("dangling symlink"))?;
+                if !canon.starts_with(real_root) {
+                    return Err(arch("symlink escape in tar parent path"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_parent_and_clear(dest: &Path) -> Result<(), MergeError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).at(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_dir() {
+            return Err(arch("cannot overwrite dir"));
+        }
+        fs::remove_file(dest).at(dest)?;
+    }
+    Ok(())
+}
+
+fn parse_pax_records(mut data: &[u8], state: &mut PaxState) -> Result<(), MergeError> {
+    while !data.is_empty() {
+        let sp = data
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or_else(|| arch("malformed PAX"))?;
+        let len: usize = std::str::from_utf8(&data[..sp])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| arch("invalid PAX length"))?;
+        if len < sp + 2 || len > data.len() || data[len - 1] != b'\n' {
+            return Err(arch("invalid PAX record length"));
+        }
+        let body = &data[sp + 1..len - 1];
+        if let Some(eq) = body.iter().position(|&b| b == b'=') {
+            let key = std::str::from_utf8(&body[..eq]).map_err(|_| arch("non-UTF-8 PAX key"))?;
+            let val = &body[eq + 1..];
+            if let Some(xattr) = key.strip_prefix("SCHILY.xattr.") {
+                state.xattrs.insert(xattr.to_owned(), val.to_vec());
+            } else if matches!(
+                key,
+                "path" | "linkpath" | "size" | "mtime" | "uid" | "gid" | "uname" | "gname"
+            ) {
+                let s = std::str::from_utf8(val).map_err(|_| arch("non-UTF-8 PAX value"))?;
+                let opt = (!s.is_empty()).then_some(s);
+                match key {
+                    "path" => state.path = opt.map(str::to_owned),
+                    "linkpath" => state.linkpath = opt.map(str::to_owned),
+                    "size" => {
+                        state.size = opt
+                            .map(|v| v.parse().map_err(|_| arch("PAX size")))
+                            .transpose()?
+                    }
+                    "mtime" => state.mtime = opt.map(parse_pax_mtime).transpose()?,
+                    "uid" => {
+                        state.uid = opt
+                            .map(|v| v.parse().map_err(|_| arch("PAX uid")))
+                            .transpose()?
+                    }
+                    "gid" => {
+                        state.gid = opt
+                            .map(|v| v.parse().map_err(|_| arch("PAX gid")))
+                            .transpose()?
+                    }
+                    "uname" => state.uname = opt.map(str::to_owned),
+                    "gname" => state.gname = opt.map(str::to_owned),
+                    _ => {}
+                }
+            }
+        }
+        data = &data[len..];
+    }
+    Ok(())
+}
+
+fn parse_pax_mtime(raw: &str) -> Result<SystemTime, MergeError> {
+    if raw.starts_with('-') {
+        return Ok(UNIX_EPOCH);
+    }
+    let (s, f) = raw.split_once('.').unwrap_or((raw, ""));
+    let secs: u64 = s.parse().map_err(|_| arch("invalid PAX mtime"))?;
+    if !f.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(arch("invalid PAX mtime"));
+    }
+    Ok(UNIX_EPOCH + Duration::new(secs, format!("{f:0<9}")[..9].parse().unwrap_or(0)))
+}
+
+fn verify_tar_header(hdr: &[u8; TAR_BLOCK]) -> Result<bool, MergeError> {
+    let expected = parse_octal(&hdr[148..156], false)?;
+    let sum: u64 = hdr
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| u64::from(if (148..156).contains(&i) { b' ' } else { b }))
+        .sum();
+    if sum != expected {
+        return Err(arch("tar header checksum mismatch"));
+    }
+    match &hdr[257..265] {
+        b"ustar\x0000" => Ok(true),
+        b"ustar  \0" | b"\0\0\0\0\0\0\0\0" => Ok(false),
+        _ => Err(arch("unsupported tar magic")),
+    }
+}
+
+fn cstr_utf8(field: &[u8]) -> Result<&str, MergeError> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end]).map_err(|_| arch("non-UTF-8 tar field"))
+}
+
+fn parse_tar_num(field: &[u8]) -> Result<u64, MergeError> {
+    if field.first() == Some(&0x80) {
+        let mut acc = 0u64;
+        for &b in &field[1..] {
+            if acc > (u64::MAX >> 8) {
+                return Err(arch("tar base-256 overflow"));
+            }
+            acc = (acc << 8) | u64::from(b);
+        }
+        return Ok(acc);
+    }
+    parse_octal(field, true)
+}
+
+fn parse_octal(field: &[u8], allow_empty: bool) -> Result<u64, MergeError> {
+    match cstr_utf8(field)?.trim_matches([' ', '\0']) {
+        "" if allow_empty => Ok(0),
+        "" => Err(arch("empty octal field")),
+        s => u64::from_str_radix(s, 8).map_err(|_| arch("invalid octal field")),
+    }
+}
+
+pub(super) fn discard_exact(reader: &mut dyn Read, n: u64) -> Result<(), MergeError> {
+    if n > 0
+        && io::copy(&mut reader.take(n), &mut io::sink()).map_err(|e| arch(e.to_string()))? != n
+    {
+        return Err(arch("truncated tar payload"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn mk_hdr(
+        name: &str,
+        typeflag: u8,
+        uid: &[u8; 8],
+        gid: &[u8; 8],
+        uname: &str,
+        gname: &str,
+        size: usize,
+    ) -> [u8; TAR_BLOCK] {
+        let mut h = [0u8; TAR_BLOCK];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0002755\0");
+        h[108..116].copy_from_slice(uid);
+        h[116..124].copy_from_slice(gid);
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = typeflag;
+        h[257..265].copy_from_slice(b"ustar\x0000");
+        h[265..265 + uname.len()].copy_from_slice(uname.as_bytes());
+        h[297..297 + gname.len()].copy_from_slice(gname.as_bytes());
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+
+    fn mk_pax(typeflag: u8, records: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for &(k, v) in records {
+            let tail = format!("{k}={v}\n");
+            let mut len = tail.len() + 2;
+            while format!("{len} {tail}").len() != len {
+                len = format!("{len} {tail}").len();
+            }
+            body.extend_from_slice(format!("{len} {tail}").as_bytes());
+        }
+        let mut out = mk_hdr(
+            "Pax/0",
+            typeflag,
+            b"0000000\0",
+            b"0000000\0",
+            "",
+            "",
+            body.len(),
+        )
+        .to_vec();
+        out.extend_from_slice(&body);
+        out.resize(out.len().next_multiple_of(TAR_BLOCK), 0);
+        out
+    }
+
+    #[test]
+    fn owner_table_resolves_names_and_falls_back_to_numeric_ids() {
+        let table = OwnerTable::parse(
+            "# comment\nroot:x:0:0:root:/root:/bin/bash\nportage:x:250:250::/var/tmp:/sbin/nologin\nportage:x:999:999:::\n",
+            "root:x:0:\nshadow:x:978:\nwheel:x:10:root\n",
+        );
+        // Host group `shadow` has GID 978, overriding binpkg numeric GID 42.
+        assert_eq!(table.resolve(0, 42, "root", "shadow"), (0, 978));
+        // First entry wins on duplicate user names.
+        assert_eq!(table.resolve(1, 2, "portage", "wheel"), (250, 10));
+        // Unknown or empty names fall back to numeric tar uid/gid.
+        assert_eq!(table.resolve(123, 456, "missing", "missing"), (123, 456));
+        assert_eq!(table.resolve(0, 42, "", ""), (0, 42));
+    }
+
+    #[test]
+    fn tar_and_pax_parse_ustar_base256_and_pax_ownership_fields() {
+        let mut stream = Vec::new();
+        // 1. Classic ustar shadow/chage entry: 0:42 root:shadow
+        stream.extend_from_slice(&mk_hdr(
+            "usr/bin/chage",
+            b'0',
+            b"0000000\0",
+            b"0000052\0",
+            "root",
+            "shadow",
+            0,
+        ));
+        // 2. GNU base-256 uid/gid (> 2097151)
+        let mut big_uid = [0u8; 8];
+        big_uid[0] = 0x80;
+        big_uid[4..8].copy_from_slice(&10_000_000u32.to_be_bytes());
+        let mut big_gid = [0u8; 8];
+        big_gid[0] = 0x80;
+        big_gid[4..8].copy_from_slice(&20_000_000u32.to_be_bytes());
+        stream.extend_from_slice(&mk_hdr("usr/bin/big", b'0', &big_uid, &big_gid, "", "", 0));
+        // 3. Global PAX sets gname=wheel/gid=10; per-entry PAX overrides uid/uname
+        stream.extend_from_slice(&mk_pax(b'g', &[("gid", "10"), ("gname", "wheel")]));
+        stream.extend_from_slice(&mk_pax(b'x', &[("uid", "250"), ("uname", "portage")]));
+        stream.extend_from_slice(&mk_hdr(
+            "usr/bin/pax",
+            b'0',
+            b"0000000\0",
+            b"0000000\0",
+            "root",
+            "root",
+            0,
+        ));
+        stream.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+
+        let mut cur = Cursor::new(stream);
+        let mut gpax = PaxState::default();
+
+        let e1 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
+        assert_eq!(
+            (e1.uid, e1.gid, e1.uname.as_str(), e1.gname.as_str()),
+            (0, 42, "root", "shadow")
+        );
+
+        let e2 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
+        assert_eq!(
+            (e2.uid, e2.gid, e2.uname.as_str(), e2.gname.as_str()),
+            (10_000_000, 20_000_000, "", "")
+        );
+
+        let e3 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
+        assert_eq!(
+            (e3.uid, e3.gid, e3.uname.as_str(), e3.gname.as_str()),
+            (250, 10, "portage", "wheel")
+        );
+
+        assert!(next_tar_entry(&mut cur, &mut gpax).unwrap().is_none());
+    }
+}

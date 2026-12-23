@@ -678,3 +678,77 @@ fn vdb_stage_consolidate_commit_matches_portage_format_1_and_loads_via_vdb_index
         2
     );
 }
+
+#[test]
+fn tar_extract_handles_ustar_and_pax_ownership_preserving_sgid_bits() {
+    let tmp = TempDir::new("tar-owner");
+    let mut tb = TarBuilder::default();
+
+    // Helper: stamp ustar uid/gid/uname/gname onto the last 512-byte header.
+    let set_ustar_owner = |buf: &mut [u8], uid: u32, gid: u32, uname: &str, gname: &str| {
+        let hdr = &mut buf[..TAR_BLOCK];
+        hdr[108..116].copy_from_slice(format!("{uid:07o}\0").as_bytes());
+        hdr[116..124].copy_from_slice(format!("{gid:07o}\0").as_bytes());
+        hdr[265..297].fill(0);
+        hdr[265..265 + uname.len()].copy_from_slice(uname.as_bytes());
+        hdr[297..329].fill(0);
+        hdr[297..297 + gname.len()].copy_from_slice(gname.as_bytes());
+        hdr[148..156].fill(b' ');
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    };
+
+    // 1. sys-apps/shadow chage-like SGID file (0:42 root:shadow, mode 02755)
+    let start = tb.0.len();
+    tb.file("usr/bin/chage", 0o2755, 1_700_000_000, b"elf");
+    set_ustar_owner(&mut tb.0[start..], 0, 42, "root", "shadow");
+
+    // 2. PAX uid/gid/uname/gname overrides on SGID dir, regular file, symlink, and FIFO
+    tb.pax(&[
+        ("uid", b"0"),
+        ("gid", b"42"),
+        ("uname", b"root"),
+        ("gname", b"shadow"),
+    ]);
+    tb.dir("var/spool/mail", 0o2755, 1_700_000_000);
+
+    tb.pax(&[
+        ("uid", b"65534"),
+        ("gid", b"65534"),
+        ("uname", b"nonexistent_user"),
+        ("gname", b"nonexistent_group"),
+    ]);
+    tb.file("var/spool/mail/helper", 0o2750, 1_700_000_000, b"ok");
+    tb.pax(&[("uid", b"0"), ("gid", b"42")]);
+    tb.symlink("usr/bin/chage-link", "chage");
+    tb.pax(&[("uid", b"0"), ("gid", b"42")]);
+    tb.raw_entry(
+        "run/ctl",
+        b'6',
+        (0o640, 1_700_000_000),
+        "",
+        b"",
+        USTAR_MAGIC,
+    );
+
+    let archive = tb.finish();
+    extract_tar_to_dir(&mut Cursor::new(&archive), &tmp.0).unwrap();
+
+    // lchown runs strictly BEFORE set_permissions, so SGID bits survive on both
+    // regular files and directories (even when lchown returns EPERM as non-root).
+    let chage_meta = fs::metadata(tmp.0.join("usr/bin/chage")).unwrap();
+    assert_eq!(chage_meta.permissions().mode() & 0o7777, 0o2755);
+    let dir_meta = fs::metadata(tmp.0.join("var/spool/mail")).unwrap();
+    assert_eq!(dir_meta.permissions().mode() & 0o7777, 0o2755);
+    let helper_meta = fs::metadata(tmp.0.join("var/spool/mail/helper")).unwrap();
+    assert_eq!(helper_meta.permissions().mode() & 0o7777, 0o2750);
+    assert!(
+        fs::symlink_metadata(tmp.0.join("usr/bin/chage-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let fifo_meta = fs::symlink_metadata(tmp.0.join("run/ctl")).unwrap();
+    assert!(fifo_meta.file_type().is_fifo());
+    assert_eq!(fifo_meta.permissions().mode() & 0o777, 0o640);
+}
