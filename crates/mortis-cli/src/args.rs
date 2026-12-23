@@ -4,15 +4,15 @@
 //!   dependency resolution (accepts familiar emerge solver flags).
 //! - `mortis fetch [OPTIONS] [--] <emerge-args...>`: mortis options come first;
 //!   the first token that is not a mortis option (or everything after `--`)
-//!   starts the emerge arguments (passed to Portage or parsed natively when
-//!   `--solver=native` / `--native` is set).
+//!   starts the emerge arguments (passed to Portage verbatim, or parsed
+//!   upfront as native solver arguments when `--solver=native` / `--native`
+//!   is set).
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use mortis_plan::ResolveRequest;
-use mortis_solver::SolverConfig;
 
 /// Top-level usage text.
 pub(crate) const USAGE: &str = "\
@@ -57,7 +57,7 @@ Fetch options:
       --pkgdir <DIR>        Override PKGDIR
       --config-root <DIR>   Alternate PORTAGE_CONFIGROOT
       --root <DIR>          Alternate target ROOT
-      --repo-override <NAME>=<PATH>  Override repository path (repeatable)
+      --repo-override <NAME>=<PATH>  Override repository path (native solver, repeatable)
       --json                Print the FetchReport as JSON
       --ndjson              Stream progress events and the report as NDJSON
 
@@ -68,9 +68,21 @@ Common:
 Exit status: 0 ok, 1 error/unsat, 2 usage, 3 manual fetch required
 (RESTRICT=fetch), 4 verification failure.";
 
+/// Explicit CLI path and repository overrides for the native solver.
+/// Unset roots fall back to `PORTAGE_CONFIGROOT` / `ROOT` env vars, then `/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NativePaths {
+    /// `--config-root` override.
+    pub(crate) config_root: Option<PathBuf>,
+    /// `--root` override.
+    pub(crate) root: Option<PathBuf>,
+    /// `--repo-override <name>=<path>` overrides.
+    pub(crate) repo_overrides: Vec<(String, PathBuf)>,
+}
+
 /// Which solver produces the `FetchManifest` for `mortis fetch`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum SolverBackend {
+enum SolverBackend {
     /// Embedded Portage Python API probe (`probe.py`).
     #[default]
     Portage,
@@ -81,8 +93,15 @@ pub(crate) enum SolverBackend {
 /// Where the fetch plan comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanInput {
-    /// Resolve these emerge arguments (via Portage probe or native solver).
+    /// Probe Portage with verbatim emerge arguments (e.g. `-uDN @world`).
     Probe(Vec<OsString>),
+    /// Resolve natively via `mortis-solver` (`NativePlanSource`).
+    Native {
+        /// Path and repository overrides (merged pre-`--` and post-`--`).
+        paths: NativePaths,
+        /// Parsed solver request.
+        request: ResolveRequest,
+    },
     /// Read a `FetchManifest` JSON file (`-` = stdin).
     File(PathBuf),
 }
@@ -105,10 +124,6 @@ pub(crate) struct FetchArgs {
     pub(crate) config_root: Option<PathBuf>,
     /// Alternate target root (`ROOT`).
     pub(crate) root: Option<PathBuf>,
-    /// Explicit repository location overrides (`name -> path`).
-    pub(crate) repo_overrides: Vec<(String, PathBuf)>,
-    /// Solver backend used for `PlanInput::Probe`.
-    pub(crate) solver: SolverBackend,
     /// Plan input.
     pub(crate) plan: PlanInput,
     /// Output mode.
@@ -130,8 +145,8 @@ pub(crate) struct FetchArgs {
 /// `mortis resolve` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolveArgs {
-    /// Host paths and repository overrides.
-    pub(crate) config: SolverConfig,
+    /// Explicit path and repository overrides.
+    pub(crate) paths: NativePaths,
     /// Solver request parameters and targets.
     pub(crate) request: ResolveRequest,
     /// Emit `ResolvePlan` as JSON on stdout.
@@ -236,12 +251,12 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut plan_file = None;
     let mut emerge_args = Vec::new();
     let mut output = Output::Human;
+    let mut solver = SolverBackend::Portage;
     let mut solver_explicit = false;
+    let mut repo_overrides = Vec::new();
     let mut args = FetchArgs {
         config_root: None,
         root: None,
-        repo_overrides: Vec::new(),
-        solver: SolverBackend::Portage,
         plan: PlanInput::Probe(Vec::new()),
         output,
         emit_plan: false,
@@ -268,17 +283,17 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             Short('V') | Long("version") => return Ok(Command::Version),
             Long("solver") => {
                 let backend = parse_solver_backend(&parser.value()?)?;
-                if solver_explicit && args.solver != backend {
+                if solver_explicit && solver != backend {
                     return Err("conflicting --solver/--native options".into());
                 }
-                args.solver = backend;
+                solver = backend;
                 solver_explicit = true;
             }
             Long("native") => {
-                if solver_explicit && args.solver != SolverBackend::Native {
+                if solver_explicit && solver != SolverBackend::Native {
                     return Err("conflicting --solver/--native options".into());
                 }
-                args.solver = SolverBackend::Native;
+                solver = SolverBackend::Native;
                 solver_explicit = true;
             }
             Long("plan") => plan_file = Some(PathBuf::from(parser.value()?)),
@@ -291,8 +306,7 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             Long("config-root") => args.config_root = Some(parser.value()?.into()),
             Long("root") => args.root = Some(parser.value()?.into()),
             Long("repo-override") => {
-                args.repo_overrides
-                    .push(parse_repo_override(parser.value()?)?);
+                repo_overrides.push(parse_repo_override(parser.value()?)?);
             }
             Long(mode @ ("json" | "ndjson")) => {
                 let wanted = if mode == "json" {
@@ -312,35 +326,41 @@ fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     if plan_file.is_some() && solver_explicit {
         return Err("--plan cannot be combined with --solver/--native".into());
     }
-    args.plan = match (plan_file, emerge_args.is_empty()) {
-        (Some(path), true) => PlanInput::File(path),
-        (Some(_), false) => return Err("--plan cannot be combined with emerge arguments".into()),
-        (None, false) => PlanInput::Probe(emerge_args),
-        (None, true) => return Err("nothing to fetch: give emerge arguments or --plan".into()),
+    if !repo_overrides.is_empty() && solver != SolverBackend::Native {
+        return Err("--repo-override requires --native or --solver=native".into());
+    }
+    args.plan = match (plan_file, emerge_args.is_empty(), solver) {
+        (Some(path), true, _) => PlanInput::File(path),
+        (Some(_), false, _) => return Err("--plan cannot be combined with emerge arguments".into()),
+        (None, true, _) => return Err("nothing to fetch: give emerge arguments or --plan".into()),
+        (None, false, SolverBackend::Portage) => PlanInput::Probe(emerge_args),
+        (None, false, SolverBackend::Native) => {
+            let base = NativePaths {
+                config_root: args.config_root.clone(),
+                root: args.root.clone(),
+                repo_overrides,
+            };
+            let parser = lexopt::Parser::from_args(emerge_args);
+            match parse_resolve_tokens(parser, base, false)? {
+                ResolveParse::Ready(r) => PlanInput::Native {
+                    paths: r.paths,
+                    request: r.request,
+                },
+                ResolveParse::Help | ResolveParse::Version => {
+                    return Err("unexpected --help/--version in native fetch arguments".into());
+                }
+            }
+        }
     };
     Ok(Command::Fetch(args))
 }
 
 fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
-    let parsed = parse_resolve_tokens(parser, SolverConfig::default(), true)?;
+    let parsed = parse_resolve_tokens(parser, NativePaths::default(), true)?;
     match parsed {
         ResolveParse::Help => Ok(Command::Help),
         ResolveParse::Version => Ok(Command::Version),
         ResolveParse::Ready(args) => Ok(Command::Resolve(args)),
-    }
-}
-
-/// Parses emerge-style solver args forwarded after `mortis fetch --native`.
-pub(crate) fn parse_native_fetch_args(
-    tokens: &[OsString],
-    base: SolverConfig,
-) -> Result<(SolverConfig, ResolveRequest), lexopt::Error> {
-    let parser = lexopt::Parser::from_args(tokens.iter().cloned());
-    match parse_resolve_tokens(parser, base, false)? {
-        ResolveParse::Ready(args) => Ok((args.config, args.request)),
-        ResolveParse::Help | ResolveParse::Version => {
-            Err("unexpected --help/--version in native fetch arguments".into())
-        }
     }
 }
 
@@ -352,7 +372,7 @@ enum ResolveParse {
 
 fn parse_resolve_tokens(
     mut parser: lexopt::Parser,
-    mut config: SolverConfig,
+    mut paths: NativePaths,
     allow_cli_meta: bool,
 ) -> Result<ResolveParse, lexopt::Error> {
     let mut req = ResolveRequest::default();
@@ -427,10 +447,10 @@ fn parse_resolve_tokens(
                 req.binpkg_respect_use =
                     Some(parse_yes_no(&parser.value()?, "binpkg-respect-use")?);
             }
-            Long("config-root") => config.config_root = PathBuf::from(parser.value()?),
-            Long("root") => config.root = PathBuf::from(parser.value()?),
+            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
+            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
             Long("repo-override") => {
-                config
+                paths
                     .repo_overrides
                     .push(parse_repo_override(parser.value()?)?);
             }
@@ -450,7 +470,7 @@ fn parse_resolve_tokens(
         return Err("nothing to resolve: give package atoms or sets (e.g. @world)".into());
     }
     Ok(ResolveParse::Ready(ResolveArgs {
-        config,
+        paths,
         request: req,
         json,
     }))
@@ -509,38 +529,30 @@ mod tests {
 
     #[test]
     fn fetch_solver_backend_and_native_bridge() {
-        let a = fetch("fetch --native --dry-run --repo-override gentoo=/r -- -uDN @world").unwrap();
-        assert_eq!(a.solver, SolverBackend::Native);
+        let a =
+            fetch("fetch --native --dry-run --repo-override gentoo=/r -- -uDN --root /mnt @world")
+                .unwrap();
         assert!(a.dry_run);
+        let PlanInput::Native { paths, request } = a.plan else {
+            panic!("expected native plan input");
+        };
+        assert_eq!(paths.root.as_deref(), Some("/mnt".as_ref()));
         assert_eq!(
-            a.repo_overrides,
+            paths.repo_overrides,
             [("gentoo".to_owned(), PathBuf::from("/r"))]
         );
-        assert_eq!(a.plan, probe(&["-uDN", "@world"]));
+        assert!(request.update && request.deep && request.newuse);
+        assert_eq!(request.targets, ["@world"]);
 
         let b = fetch("fetch --solver=portage @system").unwrap();
-        assert_eq!(b.solver, SolverBackend::Portage);
-
-        let PlanInput::Probe(tokens) = &a.plan else {
-            panic!("expected probe");
-        };
-        let base = SolverConfig {
-            repo_overrides: a.repo_overrides.clone(),
-            ..SolverConfig::default()
-        };
-        let (cfg, req) = parse_native_fetch_args(tokens, base).unwrap();
-        assert_eq!(cfg.repo_overrides.len(), 1);
-        assert!(req.update && req.deep && req.newuse);
-        assert_eq!(req.targets, ["@world"]);
+        assert_eq!(b.plan, probe(&["@system"]));
     }
 
     #[test]
     fn defaults() {
         let a = fetch("fetch @system").unwrap();
-        assert_eq!(
-            (a.jobs, a.per_host, a.output, a.solver),
-            (8, 3, Output::Human, SolverBackend::Portage)
-        );
+        assert_eq!((a.jobs, a.per_host, a.output), (8, 3, Output::Human));
+        assert_eq!(a.plan, probe(&["@system"]));
         assert!(!a.emit_plan && !a.dry_run && a.distdir.is_none());
     }
 
@@ -553,10 +565,10 @@ mod tests {
         )
         .unwrap();
         assert!(r.json);
-        assert_eq!(r.config.config_root, PathBuf::from("/cr"));
-        assert_eq!(r.config.root, PathBuf::from("/mnt"));
+        assert_eq!(r.paths.config_root.as_deref(), Some("/cr".as_ref()));
+        assert_eq!(r.paths.root.as_deref(), Some("/mnt".as_ref()));
         assert_eq!(
-            r.config.repo_overrides,
+            r.paths.repo_overrides,
             [
                 ("gentoo".to_owned(), PathBuf::from("/g")),
                 ("local".to_owned(), PathBuf::from("/l")),
@@ -583,6 +595,9 @@ mod tests {
 
         let k = resolve("resolve --usepkgonly --getbinpkg=n @system").unwrap();
         assert!(k.request.usepkgonly && k.request.usepkg && !k.request.getbinpkg);
+
+        let d = resolve("resolve @system").unwrap();
+        assert!(d.paths.config_root.is_none() && d.paths.root.is_none());
     }
 
     #[test]
@@ -591,6 +606,16 @@ mod tests {
             ("fetch", "nothing to fetch"),
             ("fetch --plan x.json @world", "cannot be combined"),
             ("fetch --native --plan x.json", "cannot be combined"),
+            (
+                "fetch --repo-override gentoo=/r @world",
+                "requires --native",
+            ),
+            (
+                "fetch --plan x.json --repo-override gentoo=/r",
+                "requires --native",
+            ),
+            ("fetch --native -- -uDN", "nothing to resolve"),
+            ("fetch --native -- --bogus @world", "bogus"),
             (
                 "fetch --solver=native --solver=portage @world",
                 "conflicting",

@@ -11,6 +11,7 @@ mod probe;
 mod resolve_out;
 mod wiring;
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,7 +22,7 @@ use mortis_fetch::{Engine, EngineOptions};
 use mortis_plan::{FetchManifest, FetchReport, Outcome, PlanSource, Resolver};
 use mortis_solver::{NativePlanSource, SolverConfig};
 
-use crate::args::{Command, FetchArgs, Output, PlanInput, ResolveArgs, SolverBackend};
+use crate::args::{Command, FetchArgs, NativePaths, Output, PlanInput, ResolveArgs};
 use crate::output::Rejected;
 use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
@@ -63,9 +64,29 @@ fn print_stdout(text: &str) -> u8 {
     0
 }
 
+/// Resolves `SolverConfig` from explicit CLI overrides, falling back to
+/// non-empty `PORTAGE_CONFIGROOT` / `ROOT` process env vars, then `/`.
+fn solver_config(paths: &NativePaths) -> SolverConfig {
+    solver_config_with(paths, |k| std::env::var_os(k))
+}
+
+fn solver_config_with(paths: &NativePaths, env: impl Fn(&str) -> Option<OsString>) -> SolverConfig {
+    let resolve_root = |cli: &Option<PathBuf>, var: &str| {
+        cli.clone()
+            .or_else(|| env(var).filter(|v| !v.is_empty()).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"))
+    };
+    SolverConfig {
+        config_root: resolve_root(&paths.config_root, "PORTAGE_CONFIGROOT"),
+        root: resolve_root(&paths.root, "ROOT"),
+        repo_overrides: paths.repo_overrides.clone(),
+    }
+}
+
 /// Runs `mortis resolve`; returns 0 on resolved, 1 on UNSAT/error.
 fn resolve(args: ResolveArgs) -> Result<u8, String> {
-    let caps = wiring::resolve_capabilities(args.config).map_err(|e| e.to_string())?;
+    let config = solver_config(&args.paths);
+    let caps = wiring::resolve_capabilities(config).map_err(|e| e.to_string())?;
     let resolver = caps
         .inject::<Arc<dyn Resolver>>("resolve")
         .map_err(|e| e.to_string())?;
@@ -76,33 +97,27 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
 
 /// Runs `mortis fetch`; returns the exit status.
 fn fetch(args: FetchArgs) -> Result<u8, String> {
+    let (config_root, root) = match &args.plan {
+        PlanInput::Native { paths, .. } => (paths.config_root.clone(), paths.root.clone()),
+        PlanInput::Probe(_) | PlanInput::File(_) => (args.config_root.clone(), args.root.clone()),
+    };
     let mut env = PortageEnv {
-        config_root: args.config_root.clone(),
+        config_root,
         distdir: args.distdir.clone(),
         pkgdir: args.pkgdir.clone(),
         extra: Vec::new(),
     };
-    if let Some(root) = &args.root {
-        env.extra.push(("ROOT".to_owned(), root.clone().into()));
+    if let Some(root) = root {
+        env.extra.push(("ROOT".to_owned(), root.into()));
     }
-    let source: Box<dyn PlanSource> = match (&args.plan, args.solver) {
-        (PlanInput::File(path), _) => Box::new(FilePlan(path.clone())),
-        (PlanInput::Probe(emerge_args), SolverBackend::Portage) => Box::new(PortageProbe {
+    let source: Box<dyn PlanSource> = match &args.plan {
+        PlanInput::File(path) => Box::new(FilePlan(path.clone())),
+        PlanInput::Probe(emerge_args) => Box::new(PortageProbe {
             env: env.clone(),
             args: emerge_args.clone(),
         }),
-        (PlanInput::Probe(emerge_args), SolverBackend::Native) => {
-            let base = SolverConfig {
-                config_root: args
-                    .config_root
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("/")),
-                root: args.root.clone().unwrap_or_else(|| PathBuf::from("/")),
-                repo_overrides: args.repo_overrides.clone(),
-            };
-            let (config, request) =
-                args::parse_native_fetch_args(emerge_args, base).map_err(|e| e.to_string())?;
-            Box::new(NativePlanSource::new(config, request))
+        PlanInput::Native { paths, request } => {
+            Box::new(NativePlanSource::new(solver_config(paths), request.clone()))
         }
     };
     let mut manifest = source.load().map_err(|e| e.to_string())?;
@@ -139,7 +154,7 @@ fn fetch(args: FetchArgs) -> Result<u8, String> {
         .map_err(|e| format!("conflicting fetch plan: {e}"))?;
     let emerge_args = match &args.plan {
         PlanInput::Probe(emerge_args) => emerge_args.as_slice(),
-        PlanInput::File(_) => &[],
+        PlanInput::Native { .. } | PlanInput::File(_) => &[],
     };
     let rejected = if args.dry_run {
         Vec::new()
@@ -156,7 +171,7 @@ fn fetch(args: FetchArgs) -> Result<u8, String> {
 /// binrepos.conf `location` caches (absolute paths) need no index.
 fn register(
     env: &PortageEnv,
-    emerge_args: &[std::ffi::OsString],
+    emerge_args: &[OsString],
     manifest: &FetchManifest,
     report: &FetchReport,
 ) -> Result<Vec<(PathBuf, String)>, String> {
@@ -244,5 +259,35 @@ mod tests {
             exit_code(&report(&[Outcome::Failed, Outcome::Invalid]), none),
             4
         );
+    }
+
+    #[test]
+    fn solver_config_honors_cli_then_non_empty_env_then_root() {
+        let empty = NativePaths::default();
+        let from_env = solver_config_with(&empty, |k| match k {
+            "PORTAGE_CONFIGROOT" => Some(OsString::from("/env-cr")),
+            "ROOT" => Some(OsString::from("/env-root")),
+            _ => None,
+        });
+        assert_eq!(from_env.config_root, PathBuf::from("/env-cr"));
+        assert_eq!(from_env.root, PathBuf::from("/env-root"));
+
+        let empty_env = solver_config_with(&empty, |_| Some(OsString::new()));
+        assert_eq!(empty_env.config_root, PathBuf::from("/"));
+        assert_eq!(empty_env.root, PathBuf::from("/"));
+
+        let cli = NativePaths {
+            config_root: Some(PathBuf::from("/cli-cr")),
+            root: None,
+            repo_overrides: vec![("r".into(), PathBuf::from("/repo"))],
+        };
+        let merged = solver_config_with(&cli, |k| match k {
+            "PORTAGE_CONFIGROOT" => Some(OsString::from("/env-cr")),
+            "ROOT" => Some(OsString::from("/env-root")),
+            _ => None,
+        });
+        assert_eq!(merged.config_root, PathBuf::from("/cli-cr"));
+        assert_eq!(merged.root, PathBuf::from("/env-root"));
+        assert_eq!(merged.repo_overrides.len(), 1);
     }
 }

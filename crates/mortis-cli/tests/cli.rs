@@ -144,6 +144,12 @@ fn help_version_and_usage_errors() {
 
     let bad_mix = run(&["fetch", "--native", "--plan", "x.json"], None);
     assert_eq!(bad_mix.status.code(), Some(2));
+
+    let bad_native_usage = run(&["fetch", "--native", "--", "--bogus-flag", "@world"], None);
+    assert_eq!(bad_native_usage.status.code(), Some(2));
+
+    let bad_repo_ov = run(&["fetch", "--repo-override", "gentoo=/r", "@world"], None);
+    assert_eq!(bad_repo_ov.status.code(), Some(2));
 }
 
 #[test]
@@ -455,6 +461,26 @@ fn native_resolve_and_unsat_end_to_end() {
     let unsat = ResolvePlan::from_json(std::str::from_utf8(&unsat_json.stdout).unwrap()).unwrap();
     assert_eq!(unsat.status, ResolveStatus::Unsat);
     assert!(unsat.conflict.is_some());
+
+    // PORTAGE_CONFIGROOT and ROOT env vars work when CLI flags are omitted.
+    let env_run = Command::new(BIN)
+        .args(["resolve", "--json", "dev-libs/delta"])
+        .env("PORTAGE_CONFIGROOT", root)
+        .env("ROOT", root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(
+        env_run.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_run.stderr)
+    );
+    let env_plan = ResolvePlan::from_json(std::str::from_utf8(&env_run.stdout).unwrap()).unwrap();
+    assert_eq!(env_plan.actions.len(), 1);
+    assert_eq!(env_plan.actions[0].cpv, "dev-libs/delta-1.0");
 }
 
 #[test]

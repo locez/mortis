@@ -126,7 +126,9 @@ fn format_action(a: &PlannedAction, style: Style) -> String {
         line.push_str("::");
         line.push_str(repo);
     }
-    if let Some(old) = &a.old_cpv {
+    if a.kind != ActionKind::Uninstall
+        && let Some(old) = &a.old_cpv
+    {
         line.push_str(&format!(" [{}]", style.paint("34", old)));
     }
     if !a.use_flags.is_empty() {
@@ -149,12 +151,11 @@ fn format_use_flag(f: &UseFlagState, style: Style) -> String {
     } else {
         "-"
     };
-    let suffix = if f.changed {
-        "*"
-    } else if f.added || f.removed {
-        "%"
-    } else {
-        ""
+    let suffix = match (f.added || f.removed, f.changed) {
+        (true, true) => "%*",
+        (true, false) => "%",
+        (false, true) => "*",
+        (false, false) => "",
     };
     let raw = format!("{prefix}{}{suffix}", f.name);
     let wrapped = if f.forced || f.masked {
@@ -344,6 +345,15 @@ mod tests {
                             forced: false,
                             masked: true,
                         },
+                        UseFlagState {
+                            name: "zstd".into(),
+                            enabled: true,
+                            changed: true,
+                            added: true,
+                            removed: false,
+                            forced: false,
+                            masked: false,
+                        },
                     ],
                     download_size: 2 * 1024 * 1024,
                 },
@@ -358,6 +368,18 @@ mod tests {
                     build_id: Some(2),
                     use_flags: Vec::new(),
                     download_size: 1024 * 1024,
+                },
+                PlannedAction {
+                    kind: ActionKind::Uninstall,
+                    change: ChangeKind::Uninstall,
+                    cpv: "dev-libs/old-0.9".into(),
+                    old_cpv: Some("dev-libs/old-0.9".into()),
+                    slot: "0".into(),
+                    subslot: None,
+                    repo: None,
+                    build_id: None,
+                    use_flags: Vec::new(),
+                    download_size: 0,
                 },
             ],
             blockers: vec![PlannedBlocker {
@@ -387,7 +409,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "[ebuild U   ] dev-libs/openssl-3.4.0:0/3::gentoo [dev-libs/openssl-3.3.2] USE=\"asm +quic* (-sslv3)\" 2.0 MiB"
+                "[ebuild U   ] dev-libs/openssl-3.4.0:0/3::gentoo [dev-libs/openssl-3.3.2] USE=\"asm +quic* (-sslv3) +zstd%*\" 2.0 MiB"
             ),
             "{text}"
         );
@@ -398,8 +420,12 @@ mod tests {
             "{text}"
         );
         assert!(
+            text.contains("[uninstall  ] dev-libs/old-0.9:0\n"),
+            "{text}"
+        );
+        assert!(
             text.contains(
-                "Total: 2 packages (1 upgrade, 1 slot rebuild, 1 binary), Size of downloads: 3.0 MiB"
+                "Total: 3 packages (1 upgrade, 1 slot rebuild, 1 uninstall, 1 binary), Size of downloads: 3.0 MiB"
             ),
             "{text}"
         );
