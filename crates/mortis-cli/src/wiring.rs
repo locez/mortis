@@ -7,7 +7,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use mortis_exec::{
-    BuildRunner, ExecEventSink, MergeProvider, PortageBuildRunner, PortageMergeConfig,
+    BuildRunner, EmergeLog, ExecEventSink, MergeProvider, PortageBuildRunner, PortageMergeConfig,
     PortageMergeProvider, PortageRunnerConfig, WorldTargets,
 };
 use mortis_fetch::EventSink;
@@ -45,8 +45,8 @@ pub(crate) fn resolve_capabilities(config: SolverConfig) -> Result<Capabilities,
 }
 
 /// Builds the execution scheduler's capability context (`BuildRunner`,
-/// `MergeProvider`, `WorldTargets`, plus optional `ExecEventSink` and
-/// `SignatureVerifier`) via `mortis_kernel::weave`.
+/// `MergeProvider`, `WorldTargets`, `EmergeLog`, plus optional `ExecEventSink`,
+/// `LiveDashboard`, and `SignatureVerifier`) via `mortis_kernel::weave`.
 pub(crate) fn weave_capabilities(
     config: &PortageConfig,
     output: Output,
@@ -60,6 +60,7 @@ pub(crate) fn weave_capabilities(
     caps.provide(PortageRunnerConfig::from_config(config))?;
     caps.provide(PortageMergeConfig::from_config(config))?;
     caps.provide(WorldTargets(world_targets))?;
+    caps.provide(Arc::new(EmergeLog::from_config(config)))?;
     caps.provide(WeaveSpec {
         total_actions,
         max_jobs,
@@ -362,6 +363,7 @@ mod tests {
         .unwrap();
         assert!(caps.optional::<Arc<dyn BuildRunner>>().is_some());
         assert!(caps.optional::<Arc<dyn MergeProvider>>().is_some());
+        assert!(caps.optional::<Arc<EmergeLog>>().is_some());
         assert!(caps.optional::<Arc<dyn ExecEventSink>>().is_some());
         assert!(caps.optional::<weave_out::LiveDashboard>().is_none());
         assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
