@@ -1,0 +1,258 @@
+# mortis — Architecture
+
+`mortis` is a standalone Gentoo Portage frontend in Rust built on a **hybrid**
+architecture: pure-Rust configuration, metadata loading, CDCL SAT dependency
+resolution, async prefetching, and pipelined DAG execution, paired with
+Portage's own `ebuild(1)` build phases (`clean..install`, never
+`ebuild merge`/`qmerge`) and serialized merge layer.
+
+Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
+`emerge` can inspect, resume, or take over at any time.
+
+## 1. Crate DAG & Layer Boundaries
+
+Dependencies flow strictly downward (`L0 -> L1 -> L2 -> L3 -> L4`). Crates
+within the same layer never import each other (`mortis-fetch` and
+`mortis-solver` stay decoupled through the `mortis-plan` wire contract).
+
+| Layer | Crate | Responsibility |
+| --- | --- | --- |
+| L0 | `mortis-kernel` | Domain-free Cordis primitives (`EffectPlan`, `Journal`, `Capabilities` + `Fiber` + `weave`). Zero external deps. |
+| L0 | `mortis-pms` | Pure-Rust PMS EAPI 0–8 grammar, AST, and version ordering (`Version`, `Cpv`, `Cpn`, `Slot`, `SlotDep`, `UseDep`, `DepAtom`, `PackagePattern`, `DepExpr`, `RequiredUseExpr`, `Keyword`, `IuseEntry`). Zero external deps. |
+| L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest`, `ResolvePlan`, `ConflictReport`, `ExecOptions`, `ExecReport`; `PlanSource` & `Resolver` seams. |
+| L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, parallel `md5-cache` + `/var/cache/edb/dep` loader, VDB reader, `USE_ORDER` & visibility evaluator, `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), and `gpkg-1` verification. |
+| L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
+| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
+| L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider`, `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; `EmergeLog`; Portage execution providers. |
+| L4 | `mortis-cli` | `mortis` binary (`upgrade`, `weave`, `resolve`, `fetch`, emerge shorthand): `lexopt` CLI, `EMERGE_DEFAULT_OPTS` inheritance, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboard. |
+
+```mermaid
+flowchart TD
+    cli["mortis-cli (L4 bin)"]
+    exec["mortis-exec (L3)"]
+    fetch["mortis-fetch (L2)"]
+    solver["mortis-solver (L2)"]
+    store["mortis-store (L1)"]
+    kernel["mortis-kernel (L0)"]
+    pms["mortis-pms (L0)"]
+    plan["mortis-plan (L0)"]
+
+    cli --> exec
+    cli --> fetch
+    cli --> solver
+    cli --> store
+    cli --> plan
+    cli --> kernel
+
+    exec --> fetch
+    exec --> solver
+    exec --> store
+    exec --> plan
+    exec --> pms
+    exec --> kernel
+
+    fetch --> store
+    fetch --> plan
+    fetch --> kernel
+
+    solver --> store
+    solver --> plan
+    solver --> pms
+    solver --> kernel
+
+    store --> pms
+    store --> plan
+```
+
+## 2. Cordis Primitives & Seams
+
+`mortis-kernel` keeps orchestration modular, testable, and free of hidden
+global state using four primitives:
+
+| Primitive | Kernel API | Role in `mortis` |
+| --- | --- | --- |
+| Keyed typed effects | `Effect`, `EffectKey`, `EffectPlan::insert` | Canonical key-ordered planning shared verbatim by `--dry-run` and real execution. Identical effects absorb metadata (e.g. unioning distfile owners); conflicting content on the same key fails fast with `EffectCollision` before any I/O (used in `mortis-fetch`, `mortis-solver`'s `FetchPlanner`, and `mortis-exec`'s DAG planner). |
+| Revertible apply | `Journal::{record, commit, rollback}` | LIFO undo on failure: restores a set-aside destination file in `mortis-fetch` if no verified replacement lands, and cleans up the temporary Linux FIFO jobserver pipe in `mortis-exec` on drop or abort. |
+| Reactive coeffects | `Capabilities::{provide, inject, optional}`, `CapId`, `Fiber`, `weave` | Typed `TypeId` capability context wired by fibers in deterministic, input-order-independent provider-first order (rejecting missing required providers, duplicates, and cycles up front). Optional capabilities degrade cleanly when absent (`SignatureVerifier`, `EventSink`, `ExecEventSink`, `EmergeLog`, `ActionFetcher`, `WorldTargets`). |
+| Three-role seams | Boundary traits | `PlanSource` (`NativePlanSource` / Portage probe / JSON file), `Resolver` (`mortis-solver::Engine` / mock), `Transport` (`HttpTransport` / mock), `SignatureVerifier` (`PgpVerifier` / mock), `EventSink` & `ExecEventSink` (TTY / plain / NDJSON / silent), `BuildRunner` & `MergeProvider` (Portage providers / future native merge / mocks), `HostProbe` (`/proc` + `statvfs` / mock). |
+
+## 3. Portage 3.0.83 On-Disk Compatibility Contracts
+
+All disk formats and lookup precedence rules mirror Portage 3.0.83:
+
+- **Configuration & cascading profiles (`mortis-store/src/config/`)**:
+  Loads `make.globals`, `repos.conf`, `metadata/layout.conf`, `binrepos.conf` +
+  `PORTAGE_BINHOST` (tri-state `verify-signature: Option<bool>`, without
+  inheriting `[DEFAULT]` onto `PORTAGE_BINHOST`), and `make.conf` (shell
+  quotes, comments, line continuations, `${VAR}` expansion, `source`, with
+  `USE` isolated from `defaults_scope` so child profile `-*` resets never leak
+  into `make.conf`). Walks recursive `make.profile` `parent` DAGs (relative
+  and cross-repo `repo:relpath` parents, diamond deduplication, EAPI 7+ bare
+  `@profile` atoms, `/etc/portage/profile`), `/etc/portage/{package.*,env,mirrors,sets,sets.conf}`,
+  `profiles/{license_groups,thirdpartymirrors}`, and sets (`@system`,
+  `@profile`, `@selected`, `@world`, `@installed`, `@preserved-rebuild`).
+  Honors `--config-root`, `--root`, repeatable `--repo-override <name>=<path>`,
+  `PORTAGE_CONFIGROOT`/`ROOT` env fallbacks, and `EMERGE_DEFAULT_OPTS`
+  inheritance (disabled by `--ignore-default-opts`).
+- **Parallel repository cache loading (`cache.rs`)**:
+  Uses `std::thread::scope` to read `<repo>/metadata/md5-cache/<cat>/<pf>`
+  when present. For overlays without an in-tree `metadata/md5-cache`, falls
+  back seamlessly to `<root>/var/cache/edb/dep/<repo_location_rel>/<cat>/<pf>`
+  (identical `KEY=VALUE` format) while verifying the corresponding `.ebuild`
+  still exists on disk so deleted overlay ebuilds never resurrect as ghosts.
+- **Parallel VDB reader (`vdb.rs`)**:
+  Uses `std::thread::scope` to read `<root>/var/db/pkg/<cat>/<pf>/metadata`
+  (`#format=1` + exact `#dir_mtime=<ns>`) in a single read when fresh, falling
+  back automatically to individual VDB files when absent or stale, while also
+  reading non-consolidated files (`IUSE_EFFECTIVE`, `SIZE`, `BINPKGMD5`) and
+  skipping `-MERGING-*` directories.
+- **Distfiles, mirrors & advisory locks (`layout.rs`, `lock.rs`, `mortis-fetch`)**:
+  Local `DISTDIR` is always flat; distfiles stream into
+  `DISTDIR/<file>.__download__` under `DISTDIR/.<file>.portage_lockfile`, and
+  binpkgs into `<dest>.partial` under `.<dest-name>.partial.portage_lockfile`.
+  Lock files use `0660` (`chgrp portage` when root), Linux OFD `fcntl` locks
+  (which conflict across processes with Portage's classic `fcntl.lockf`), and
+  unlink-on-release. Mirror paths follow each mirror's `distfiles/layout.conf`
+  (`flat`, `filename-hash`, `content-hash` with `url_quote`), trying
+  `local_mirrors` (`/etc/portage/mirrors` `local`, always allowed) before
+  `GENTOO_MIRRORS` (skipped under `RESTRICT=mirror`/`fetch`) and `uris`
+  (ordered before mirrors under `RESTRICT=primaryuri`; EAPI 8 `fetch+`/`mirror+`
+  overrides honored).
+- **Binary packages & pure-Rust OpenPGP (`packages.rs`, `keyring.rs`, `signature.rs`, `gpkg.rs`)**:
+  Reads `$PKGDIR/Packages` and remote binhost caches from
+  `<root>/var/cache/edb/binhost/<host>/<url_path_trimmed>/Packages` (falling
+  back to `<location>/Packages`). Reads trusted public keys from GnuPG
+  `pubring.kbx` (keybox blob type 2, stripping embedded GnuPG `Packet::Trust`
+  packets so signing subkeys are preserved by `pgp` 0.22) with legacy
+  `pubring.gpg` fallback. Verifies `gpkg-1` outer ustar/GNU/PAX containers via
+  inline clearsigned `Manifest` + single-pass streaming per-member `.sig` and
+  `MultiHasher` size+digest checks, returning typed `StoreError::Unsigned` when
+  valid but unsigned so `SignaturePolicy::{Ignore, IfPresent, Required}` stays
+  cleanly separated from container parsing. Landed binpkgs synchronize file
+  `mtime` to remote `_mtime_` and register `$PKGDIR` packages via Portage's
+  `bintree.inject()` for `FEATURES=pkgdir-index-trusted`.
+- **Observability (`mortis-exec/src/emerge_log.rs`)**:
+  Appends Portage-exact entries to `<ROOT>/var/log/emerge.log` (or
+  `EMERGE_LOG_DIR`) using lazy file opening, `File::lock()`, and `0660` +
+  `portage` group ownership, verified for full `qlop` (`-l`, `-m`, `-u`, `-t`)
+  compatibility.
+
+## 4. PMS & `resolvo` SAT Solver Invariants (`mortis-solver`)
+
+Dependency resolution runs in two stages: **Stage A** (`resolvo` lazy CDCL
+solving) and **Stage B** (5-class DAG ordering & cycle breaking), enforcing
+five PMS invariants unconditionally:
+
+1. **Fixed USE & upfront visibility filtering**:
+   USE flags are never free SAT variables. Effective USE per candidate is
+   precomputed via exact PMS `USE_ORDER` (`package.env` applied before
+   `package.use`, process `env` overriding both), dynamic `USE_EXPAND*`, and
+   normalized `IUSE_EFFECTIVE`. Candidates failing `REQUIRED_USE`,
+   `package.mask`/`unmask`, `ACCEPT_KEYWORDS` (`#`/`*`/`~` status),
+   `ACCEPT_LICENSE` (`@GROUP` expansion), or `--binpkg-respect-use` (matching
+   Portage `"auto"` semantics so mismatched GPKGs never pull unintended trees)
+   are recorded in `Candidates::excluded` with structured `ExclusionTag` so
+   `resolvo::Conflict` translates directly into actionable `ConflictReport`
+   trees.
+2. **`NameId = (Cpn, Slot)` & multi-variant `SolvableId`**:
+   Solvable names are keyed by `(cat/pkg, SLOT)` with `allow_multiple = false`,
+   allowing multi-slot packages (`python:3.12` + `3.13`, `gcc:14` + `15`,
+   `llvm:18` + `19`) to coexist while keeping intra-slot versions mutually
+   exclusive. Unslotted dependencies matching multiple slots encode as
+   `Requirement::Union`. Distinct `SolvableId` variants represent `Vdb(cpv)`,
+   `Binpkg(cpv, build_id)`, and `Ebuild(cpv, repo)`. Orphaned VDB packages
+   have only `Vdb`. `Ebuild` requires all 5 dep classes (honoring
+   `--with-bdeps`); `Binpkg` requires **`IDEPEND + RDEPEND + PDEPEND`** (never
+   dropping `IDEPEND`). Sub-slot `:=` rebuilds emerge naturally from bound VDB
+   `RDEPEND`, with bounded VDB-pin re-solving pruning transitive deps of any
+   reverted speculative rebuild.
+3. **Asymmetric nested `|| ( ( a b ) c )` groups**:
+   Encoded via synthetic `AnyOfGroup` `NameId`s whose branch solvables are
+   ranked in Portage preference order (VDB > targeted > binpkg when `-k`/`-g`
+   > viable > strict leftmost) with top branch `favored` plus a bounded
+   post-solve tightening pass against CDCL VSIDS drift. Stage B consumes only
+   Stage A's chosen branch dependencies.
+4. **Soft `!` vs hard `!!` blockers & optional non-root VDB**:
+   Blockers encode through `KnownDependencies::constrains` with self-block
+   exemption (`!<cat/A-2` never blocks `A-2`). Non-root VDB packages remain
+   favored/optional rather than hard SAT roots so obsolete blocked packages
+   uninstall cleanly. Stage B also scans installed VDB runtime blockers
+   against newly merged packages (Portage bug #128809).
+5. **Stage B 5-class DAG, VDB-relaxed Tarjan SCC & `FetchPlanner`**:
+   Builds a typed graph (`BDEPEND`, `DEPEND`, `IDEPEND`, `RDEPEND`, `PDEPEND`,
+   `HardBlocker`, `SoftBlocker`), relaxes edges already satisfied by installed
+   VDB (respecting `:=` sub-slot changes), and breaks remaining Tarjan SCCs in
+   tiered order (`PDEPEND`/`SoftBlocker` first, then `RDEPEND`; unbreakable
+   build/install/hard-blocker cycles report `ConflictReason::Cycle`). Exports
+   strictly acyclic `PlannedDep` indices (`target_index < action_index`),
+   `skipped_updates`, `rebuild_causes`, and `USE_EXPAND`/`USE_EXPAND_HIDDEN`
+   metadata. `NativePlanSource` (`FetchPlanner`) turns `(SolverData,
+   ResolvePlan)` directly into a `FetchManifest` without re-solving.
+
+## 5. Hybrid Execution Architecture (`mortis-exec`)
+
+`mortis-exec` executes the solved 5-class DAG by overlapping per-package
+fetching, bounded parallel source builds, and strictly serialized merges:
+
+- **Upfront `pkg_pretend` & delegated source builds (`portage_runner.rs`)**:
+  Batches `pkg_pretend` exclusively for ebuilds declaring `"pretend"` in
+  `defined_phases`. Source builds invoke only
+  `ebuild <path> clean setup unpack prepare configure compile [test] install`
+  — never `ebuild merge` or `qmerge` — capturing per-package logs and printing
+  log paths plus the last 40 lines on failure.
+- **Process-group isolation (`ProcessGroupGuard`)**:
+  Every `ebuild` subprocess runs in its own process group (`process_group(0)`).
+  On cancellation (`SIGINT`/`SIGTERM`), build failure, or `--keep-going` abort,
+  `ProcessGroupGuard` signals the entire process group (`SIGTERM` then
+  `SIGKILL`) so no orphan `sandbox`/`cargo`/`ninja`/`gcc` trees survive.
+- **4-gate OOM-proof admission & FIFO jobserver (`admission/`, `jobserver.rs`)**:
+  1. **PSI**: Reads `/proc/pressure/memory` and pauses new build admissions
+     when `some avg10 > 5.0` or `full avg10 > 2.0` (clean no-op if
+     unreadable).
+  2. **Predictive RAM, `tmpfs` & `MEGA` class**: Combines `/proc/meminfo`
+     (`MemAvailable`), `statvfs` + `/proc/mounts` `tmpfs` deduction for
+     `PORTAGE_TMPDIR`, `CHECKREQS_MEMORY`, optional `--load-average`, and
+     serialization of `MEGA`-class builds (`llvm`, `rust`, `gcc`, `chromium`,
+     `firefox`, `webkit-gtk`, `qtwebengine`, `libreoffice`) unless RAM
+     explicitly covers concurrent headroom.
+  3. **Build-system-aware parallelism**: Sets bounded `NINJAOPTS`,
+     `CMAKE_BUILD_PARALLEL_LEVEL`, and `CARGO_BUILD_JOBS` while strictly
+     respecting existing user `-j` caps (never overriding `-j1` from
+     `MAKEOPTS`/`NINJAOPTS`/`package.env`).
+  4. **Pure-Rust Linux FIFO jobserver**: Creates a private `libc::mkfifo`
+     with `N - 1` tokens, exports `MAKEFLAGS="--jobserver-auth=fifo:<path>"`,
+     whitelists the FIFO path in `SANDBOX_WRITE`, avoids `-j1` double-counting
+     for jobserver-managed builds, and cleans up via RAII + `Journal`.
+- **`merge-wait` drain barrier & non-barrier bypass (`scheduler/`)**:
+  A full drain to `active_builds == 0` triggers strictly for `@system`
+  (`in_system`), core toolchains/runtimes, and `!!` hard blockers
+  (`Build(new) -> Uninstall(old) -> Merge(new)`). Ordinary packages merge
+  under the global merge mutex without stalling unrelated sibling builds, and
+  ready non-barrier merges bypass a waiting barrier while slow builds finish
+  draining.
+- **Serialized `MergeProvider` & graceful shutdown (`merge_helper.py`)**:
+  Portage's native `dblink.merge()`, binpkg unpack/merge, `portage.unmerge()`,
+  and `finalize_wave()` (`env-update`, `ldconfig`, `@world` updates for
+  non-oneshot targets, preserved-libs and `CONFIG_PROTECT` notices) run
+  serially behind the `MergeProvider` seam. On `SIGINT`/`SIGTERM`, new
+  admissions stop, any in-flight merge finishes atomically, active build
+  process groups are terminated, and `finalize_wave()` still runs whenever at
+  least one package merged.
+- **Live TTY dashboard (`mortis-cli/src/weave_dash.rs`)**:
+  Renders a 4-section vertical-tree status display (`Progress`, `Fetch`,
+  `Build`, `Merge`) wrapped in single-buffer DEC Synchronized Output
+  (`\x1b[?2026h`..`\x1b[?2026l`) with `TIOCGWINSZ` width clipping, cursor
+  hide/restore, and live barrier drain counts.
+- **Native merge extensibility**:
+  Replacing the Python `dblink` merge helper with a future pure-Rust
+  `mortis-merge` crate requires implementing only the `MergeProvider` seam
+  (`merge_ebuild`, `merge_binpkg`, `unmerge`, `finalize_wave`) with zero
+  changes to the scheduler or CLI.
+
+## 6. Wire Contract (`mortis-plan`, `schema_version = 1`)
+
+All machine-readable JSON contracts (`FetchManifest`, `FetchReport`,
+`ResolveRequest`, `ResolvePlan`, `ExecOptions`, `ExecReport`) carry
+`schema_version = 1`, use `snake_case` enum variants, and mark additive
+optional fields `#[serde(default)]` for forward compatibility. Breaking
+changes increment `SCHEMA_VERSION`.

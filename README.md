@@ -139,7 +139,7 @@ flowchart LR
     merge --> state
 ```
 
-For full design details, Cordis mappings, PMS/SAT invariants, and the pure-Rust `mortis-merge` (Phase 3B) roadmap, see [DESIGN.md](DESIGN.md).
+For full design details, Cordis mappings, PMS/SAT invariants, Portage compatibility contracts, and the native merge roadmap, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Building & Testing
 
