@@ -66,16 +66,27 @@ class Client:
         hit = self.cache.get(key)
         if hit and self.now - parse_time(hit["checked_at"]) < self.max_age:
             return hit
-        delay = 1.0 - (time.monotonic() - self.last_request)
-        if delay > 0:
-            time.sleep(delay)
-        self.last_request = time.monotonic()
         request = urllib.request.Request(
             API.format(name=name, version=version),
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = json.load(response)["version"]
+        for attempt in range(4):
+            delay = 1.0 - (time.monotonic() - self.last_request)
+            if delay > 0:
+                time.sleep(delay)
+            self.last_request = time.monotonic()
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    data = json.load(response)["version"]
+                break
+            except urllib.error.HTTPError as e:
+                if e.code not in (429, 500, 502, 503, 504) or attempt == 3:
+                    raise
+                time.sleep(2.0 * (attempt + 1))
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if attempt == 3:
+                    raise
+                time.sleep(2.0 * (attempt + 1))
         entry = {
             "created_at": data["created_at"],
             "yanked": bool(data["yanked"]),
