@@ -267,4 +267,19 @@ mod tests {
         bad_size.insert("SIZE".into(), "not-a-number".into());
         assert!(package_digests(&bad_size).is_err());
     }
+
+    #[test]
+    fn keybox_verifies_clearsigned_packages_end_to_end() {
+        let kbx = include_bytes!("../tests/fixtures/keyring/pubring.kbx");
+        let keys = crate::keyring::parse_keybox(kbx).unwrap();
+        let verifier = crate::signature::PgpVerifier::from_keyblocks(keys).unwrap();
+        let verified =
+            crate::signature::SignatureVerifier::verify_cleartext(&verifier, SIGNED.as_bytes())
+                .unwrap();
+        let verified_str = std::str::from_utf8(&verified).unwrap();
+        assert_eq!(
+            parse_packages(verified_str).unwrap(),
+            parse_packages(PLAIN).unwrap()
+        );
+    }
 }

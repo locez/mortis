@@ -1,9 +1,9 @@
-//! mortis-store (L1): Portage-compatible on-disk readers.
+//! mortis-store (L1): Portage-compatible on-disk formats, lock protocol,
+//! GnuPG keybox/keyring reader, and OpenPGP/gpkg verification.
 //!
-//! Owner: `store` worker. Module signatures are the handoff contract;
-//! bodies are stubs. Reference: Portage 3.0.x `package/ebuild/fetch.py`
-//! (layouts), `manifest.py`, `getbinpkg.py`/`bintree.py` (`Packages`),
-//! `locks.py` (lockf-compatible locks), `gpkg.py`.
+//! Reference: Portage 3.0.83 `package/ebuild/fetch.py` (layouts), `manifest.py`,
+//! `getbinpkg.py`/`bintree.py` (`Packages`), `locks.py` (`lockf`-compatible locks),
+//! `gpkg.py`, and GnuPG `kbx/keybox-blob.c`.
 
 pub mod digest;
 pub mod gpkg;
