@@ -72,6 +72,8 @@ pub(crate) struct CandidateMeta {
     pub(crate) build_id: Option<u64>,
     /// `true` if remote binpkg, `false` if local.
     pub(crate) is_remote: bool,
+    /// Number of USE flags differing from current config (for binpkg tie-breaking).
+    pub(crate) binpkg_use_mismatch: usize,
 }
 
 /// Result of running Stage A SAT resolution.
@@ -482,6 +484,12 @@ impl<'a> PortageProvider<'a> {
         self.request
             .binpkg_respect_use
             .unwrap_or(!self.request.usepkgonly)
+    }
+
+    /// True when binary packages must match current USE config (Portage
+    /// `depgraph.py:8263-8302`: `reinstall_use or (not installed and respect_use)`).
+    pub(super) fn should_check_binpkg_use(&self) -> bool {
+        self.request.newuse || self.request.changed_use || self.binpkg_respect_use()
     }
 
     fn find_tightenable_any_of(

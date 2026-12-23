@@ -62,6 +62,7 @@ impl PortageProvider<'_> {
             build_time: vdb.build_time,
             build_id: vdb.build_id,
             is_remote: false,
+            binpkg_use_mismatch: 0,
         });
         self.state
             .borrow_mut()
@@ -120,6 +121,7 @@ impl PortageProvider<'_> {
             build_time: 0,
             build_id: None,
             is_remote: false,
+            binpkg_use_mismatch: 0,
         });
         self.state
             .borrow_mut()
@@ -149,17 +151,39 @@ impl PortageProvider<'_> {
         let norm_iuse = self.normalize_iuse(&explicit);
 
         let meta = PkgMeta::from(pkg);
-        let desired = self
-            .data
-            .repos
-            .find(
-                &pkg.cpv,
-                (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
-            )
-            .or_else(|| self.data.repos.find(&pkg.cpv, None))
-            .map(|eb| self.evaluator.eval_use(&PkgMeta::from(eb)))
-            .unwrap_or_else(|| self.evaluator.eval_use(&meta));
-        let desired_norm_iuse = self.normalize_iuse(&desired.iuse);
+        // Portage `depgraph.py:8305-8316`: under `--usepkgonly`, `porttree` is
+        // not consulted (`myeb is None`, `cur_iuse = pkg.iuse.all`), so evaluate
+        // desired USE from the binpkg's own metadata without failing on tree IUSE drift.
+        let (desired, desired_norm_iuse) = if self.request.usepkgonly {
+            (self.evaluator.eval_use(&meta), norm_iuse.clone())
+        } else {
+            let d = self
+                .data
+                .repos
+                .find(
+                    &pkg.cpv,
+                    (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
+                )
+                .or_else(|| self.data.repos.find(&pkg.cpv, None))
+                .map(|eb| self.evaluator.eval_use(&PkgMeta::from(eb)))
+                .unwrap_or_else(|| self.evaluator.eval_use(&meta));
+            let dn = self.normalize_iuse(&d.iuse);
+            (d, dn)
+        };
+
+        let forced_or_masked: BTreeSet<String> =
+            desired.forced.union(&desired.masked).cloned().collect();
+        let respect_use = self.binpkg_respect_use();
+        let newuse_mode = self.request.newuse || (respect_use && !self.request.changed_use);
+        let use_diff = reinstall_for_flags(
+            newuse_mode,
+            &forced_or_masked,
+            &enabled,
+            &norm_iuse,
+            &desired.enabled,
+            &desired_norm_iuse,
+        );
+        let binpkg_use_mismatch = use_diff.len();
 
         let excluded = if let Some(mask) = self.evaluator.check_mask(&meta) {
             Some(ExclusionTag::Masked { atom: mask.atom })
@@ -171,23 +195,8 @@ impl PortageProvider<'_> {
             Some(ExclusionTag::License {
                 missing: lic.missing_licenses,
             })
-        } else if self.binpkg_respect_use() {
-            let forced_or_masked: BTreeSet<String> =
-                desired.forced.union(&desired.masked).cloned().collect();
-            let newuse_mode = self.request.newuse || !self.request.changed_use;
-            let diff = reinstall_for_flags(
-                newuse_mode,
-                &forced_or_masked,
-                &enabled,
-                &norm_iuse,
-                &desired.enabled,
-                &desired_norm_iuse,
-            );
-            if diff.is_empty() {
-                None
-            } else {
-                Some(ExclusionTag::BinpkgUseMismatch { flags: diff })
-            }
+        } else if self.should_check_binpkg_use() && !use_diff.is_empty() {
+            Some(ExclusionTag::BinpkgUseMismatch { flags: use_diff })
         } else {
             None
         };
@@ -220,6 +229,7 @@ impl PortageProvider<'_> {
             build_time: pkg.build_time,
             build_id: pkg.build_id,
             is_remote: pkg.is_remote,
+            binpkg_use_mismatch,
         });
         self.state
             .borrow_mut()
@@ -551,7 +561,9 @@ impl PortageProvider<'_> {
             .then_with(|| a.is_remote.cmp(&b.is_remote))
             .then_with(|| {
                 if a.is_binpkg && b.is_binpkg {
-                    b.repo_priority.cmp(&a.repo_priority)
+                    b.repo_priority
+                        .cmp(&a.repo_priority)
+                        .then_with(|| a.binpkg_use_mismatch.cmp(&b.binpkg_use_mismatch))
                 } else {
                     std::cmp::Ordering::Equal
                 }

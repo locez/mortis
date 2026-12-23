@@ -674,3 +674,120 @@ fn versioned_unslotted_target_does_not_force_rebuild_other_slots() {
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(cpvs(&plan), ["app-misc/foo-1.0", "sys-devel/gcc-14.2"]);
 }
+
+#[test]
+fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
+    let mut eco = EcoBuilder::new();
+    eco.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "gentoobinhost".into(),
+            sync_uri: "https://binhost.example/amd64".into(),
+            location: None,
+            priority: 10,
+            verify_signature: None,
+            frozen: false,
+        });
+    // Headless server profile: `-X -selinux -nginx`.
+    eco.vdb("sys-apps/dbus-1.16.0").iuse("X selinux");
+    eco.vdb("app-misc/mime-types-2.1.50").iuse("nginx");
+    eco.vdb("app-misc/only-mismatch-0.9").iuse("X");
+
+    // Local ebuild tree adds an unrelated disabled IUSE flag (`doc`) to dbus-1.16.2;
+    // under `-uDNG`, Portage keeps `cur_iuse = pkg.iuse.all` so BUILD_ID=1 stays valid!
+    eco.repo("sys-apps/dbus-1.16.2")
+        .iuse("X selinux doc")
+        .rdepend("X? ( x11-libs/libX11 )");
+    eco.repo("app-misc/mime-types-2.1.50").iuse("nginx");
+    eco.repo("app-misc/only-mismatch-1.0")
+        .iuse("X")
+        .rdepend("X? ( x11-libs/libX11 )");
+    eco.repo("x11-libs/libX11-1.8.0");
+
+    // Binhost publishes older matching BUILD_ID=1 and newer desktop BUILD_ID=2.
+    eco.binpkg("sys-apps/dbus-1.16.2", 1)
+        .iuse("X selinux")
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+    eco.binpkg("sys-apps/dbus-1.16.2", 2)
+        .iuse("X selinux")
+        .use_flags(&["X", "selinux"])
+        .rdepend("x11-libs/libX11")
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+
+    eco.binpkg("app-misc/mime-types-2.1.50", 1)
+        .iuse("nginx")
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+    eco.binpkg("app-misc/mime-types-2.1.50", 2)
+        .iuse("nginx")
+        .use_flags(&["nginx"])
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+
+    eco.binpkg("app-misc/only-mismatch-1.0", 1)
+        .iuse("X")
+        .use_flags(&["X"])
+        .rdepend("x11-libs/libX11")
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+    eco.binpkg("x11-libs/libX11-1.8.0", 1).remote(
+        "gentoobinhost",
+        "https://binhost.example/amd64",
+        None,
+    );
+
+    eco.world(&[
+        "sys-apps/dbus",
+        "app-misc/mime-types",
+        "app-misc/only-mismatch",
+    ]);
+    let data = eco.build();
+
+    // (1) `-uDNG @world` (`binpkg_respect_use: None`): selects `dbus` BUILD_ID=1 (`-X`),
+    //     does NOT reinstall `mime-types` (+nginx), holds back mismatched `only-mismatch-1.0`,
+    //     and pulls ZERO X11 packages!
+    let mut r_udng = req(&["@world"]);
+    r_udng.update = true;
+    r_udng.deep = true;
+    r_udng.newuse = true;
+    r_udng.getbinpkg = true;
+    r_udng.usepkgonly = true;
+    let p_udng = Engine::resolve_loaded(&data, &r_udng);
+    assert!(p_udng.is_resolved(), "{:?}", p_udng.conflict);
+    assert_eq!(cpvs(&p_udng), ["sys-apps/dbus-1.16.2"]);
+    assert_eq!(p_udng.actions[0].kind, ActionKind::Binpkg);
+    assert_eq!(p_udng.actions[0].build_id, Some(1));
+
+    // (2) `-uDUG @world` (`--changed-use` + `-G`): same clean selection.
+    let mut r_udug = r_udng.clone();
+    r_udug.newuse = false;
+    r_udug.changed_use = true;
+    let p_udug = Engine::resolve_loaded(&data, &r_udug);
+    assert!(p_udug.is_resolved(), "{:?}", p_udug.conflict);
+    assert_eq!(cpvs(&p_udug), ["sys-apps/dbus-1.16.2"]);
+    assert_eq!(p_udug.actions[0].build_id, Some(1));
+
+    // (3) Plain `-gG` (no `-N`/`-U`, `binpkg_respect_use: None`):
+    //     - When only a mismatched BUILD_ID exists, still installs it (Portage `-gG`).
+    //     - When both matching and mismatched BUILD_IDs exist, prefers matching BUILD_ID=1.
+    let mut r_gg_only = req(&["app-misc/only-mismatch"]);
+    r_gg_only.getbinpkg = true;
+    r_gg_only.usepkgonly = true;
+    let p_gg_only = Engine::resolve_loaded(&data, &r_gg_only);
+    assert!(p_gg_only.is_resolved(), "{:?}", p_gg_only.conflict);
+    assert!(cpvs(&p_gg_only).contains(&"app-misc/only-mismatch-1.0"));
+
+    let mut r_gg_dbus = req(&["sys-apps/dbus"]);
+    r_gg_dbus.getbinpkg = true;
+    r_gg_dbus.usepkgonly = true;
+    let p_gg_dbus = Engine::resolve_loaded(&data, &r_gg_dbus);
+    assert!(p_gg_dbus.is_resolved(), "{:?}", p_gg_dbus.conflict);
+    assert_eq!(cpvs(&p_gg_dbus), ["sys-apps/dbus-1.16.2"]);
+    assert_eq!(p_gg_dbus.actions[0].build_id, Some(1));
+
+    // (4) `-g` (without `-G`, `binpkg_respect_use: None` -> "auto"):
+    //     rejects mismatched binpkg and falls back to source ebuild (no X11 pulled).
+    let mut r_g_only = req(&["app-misc/only-mismatch"]);
+    r_g_only.getbinpkg = true;
+    let p_g_only = Engine::resolve_loaded(&data, &r_g_only);
+    assert!(p_g_only.is_resolved(), "{:?}", p_g_only.conflict);
+    assert_eq!(cpvs(&p_g_only), ["app-misc/only-mismatch-1.0"]);
+    assert_eq!(p_g_only.actions[0].kind, ActionKind::Ebuild);
+}
