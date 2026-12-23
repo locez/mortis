@@ -201,7 +201,7 @@ fn weave_parses_solver_and_execution_flags() {
     )
     .unwrap();
     assert!(w.ask && !w.exec.dry_run && w.exec.keep_going && w.exec.oneshot);
-    assert_eq!(w.merge_backend, MergeBackend::Portage);
+    assert_eq!(w.merge_backend, MergeBackend::Native);
     assert_eq!(
         (w.exec.jobs, w.exec.fetch_jobs, w.exec.per_host),
         (4, 12, 2)
@@ -238,6 +238,7 @@ fn weave_parses_solver_and_execution_flags() {
     // `mortis upgrade` defaults to `-uDN @world` and accepts extra flags/targets.
     let upg = weave("upgrade").unwrap();
     assert!(upg.request.update && upg.request.deep && upg.request.newuse);
+    assert_eq!(upg.merge_backend, MergeBackend::Native);
     assert_eq!(upg.request.targets, ["@world"]);
     assert!(!upg.exec.dry_run && !upg.ask);
 
@@ -265,28 +266,30 @@ fn weave_parses_solver_and_execution_flags() {
     );
     assert_eq!(mm_au.request.targets, ["@world"]);
 
-    // `--merge=native|portage` (and space-separated `--merge native`) across weave, upgrade, shorthand.
+    // `--merge=native|portage` (and space-separated `--merge portage`) across weave, upgrade, shorthand.
     assert_eq!(
-        weave("weave --merge=native @world").unwrap().merge_backend,
-        MergeBackend::Native
+        weave("weave --merge=portage @world").unwrap().merge_backend,
+        MergeBackend::Portage
     );
     assert_eq!(
-        weave("weave --merge native @world").unwrap().merge_backend,
-        MergeBackend::Native
+        weave("weave --merge portage @world").unwrap().merge_backend,
+        MergeBackend::Portage
     );
     assert_eq!(
-        weave("upgrade --merge=native").unwrap().merge_backend,
-        MergeBackend::Native
+        weave("upgrade --merge=portage").unwrap().merge_backend,
+        MergeBackend::Portage
     );
     assert_eq!(
-        weave("-pvuDN --merge=native @world").unwrap().merge_backend,
-        MergeBackend::Native
-    );
-    assert_eq!(
-        weave("weave --merge=native --merge=portage @world")
+        weave("-pvuDN --merge=portage @world")
             .unwrap()
             .merge_backend,
         MergeBackend::Portage
+    );
+    assert_eq!(
+        weave("weave --merge=portage --merge=native @world")
+            .unwrap()
+            .merge_backend,
+        MergeBackend::Native
     );
 
     for (line, needle) in [
@@ -373,6 +376,7 @@ fn help_and_version() {
     assert!(render_help(Some(HelpTopic::Fetch)).contains("--solver"));
     assert!(!render_help(Some(HelpTopic::Fetch)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Weave)).contains("--merge"));
+    assert!(render_help(Some(HelpTopic::Weave)).contains("Merge backend [default: native]"));
     assert!(render_help(Some(HelpTopic::Upgrade)).contains("--merge"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--merge"));

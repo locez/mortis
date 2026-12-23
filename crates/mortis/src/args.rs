@@ -36,10 +36,10 @@ pub(crate) struct NativePaths {
 /// Which merge backend installs/unmerges packages for `mortis weave`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MergeBackend {
-    /// Persistent Portage Python daemon (`PortageMergeProvider`, default).
-    #[default]
+    /// Persistent Portage Python daemon (`PortageMergeProvider`).
     Portage,
-    /// Pure-Rust `mortis-merge` engine with lazy Portage hooks (`NativeMergeProvider`).
+    /// Pure-Rust `mortis-merge` engine with lazy Portage hooks (`NativeMergeProvider`, default).
+    #[default]
     Native,
 }
 
@@ -129,7 +129,7 @@ pub(crate) struct WeaveArgs {
     pub(crate) request: ResolveRequest,
     /// Scheduler execution options.
     pub(crate) exec: ExecOptions,
-    /// Merge backend (`--merge=portage|native`).
+    /// Merge backend (`--merge=native|portage`, default `native`).
     pub(crate) merge_backend: MergeBackend,
     /// Prompt before executing (`-a` / `--ask`, disabled by `-p`/`--dry-run`).
     pub(crate) ask: bool,

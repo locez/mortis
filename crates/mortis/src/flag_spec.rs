@@ -162,8 +162,8 @@ pub(crate) const SOLVER_VALUES: &[(&str, &str)] = &[
 
 /// Supported values for `--merge`.
 pub(crate) const MERGE_VALUES: &[(&str, &str)] = &[
-    ("native", "Pure-Rust mortis-merge engine"),
-    ("portage", "Persistent Portage Python daemon (default)"),
+    ("native", "Pure-Rust mortis-merge engine (default)"),
+    ("portage", "Persistent Portage Python daemon"),
 ];
 
 /// Supported values for `ValueKind::BoolYn` / `OptBoolYn`.
@@ -441,7 +441,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         value_kind: ValueKind::Choices(MERGE_VALUES),
         scopes: EXEC,
         section: Section::Weave,
-        help: "Merge backend [default: portage]",
+        help: "Merge backend [default: native]",
     },
     FlagSpec {
         short: None,

@@ -248,29 +248,32 @@ fn upgrade_shorthand_top_level_emerge_dispatch_and_default_native_fetch() {
     let upg_out = String::from_utf8_lossy(&upg.stdout);
     assert!(upg_out.contains("dev-libs/delta-1.0"), "{upg_out}");
 
-    // 1b. `mortis weave --merge=native --dry-run --json` and `mortis upgrade --merge=native -p`.
-    let native_dry = run(&[
-        "weave",
-        "--merge=native",
-        "--dry-run",
-        "--json",
-        "--config-root",
-        root,
-        "--root",
-        root,
-        "--repo-override",
-        &repo_ov,
-        "dev-libs/delta",
-    ]);
-    assert_eq!(
-        native_dry.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&native_dry.stderr)
-    );
-    let native_rep =
-        ExecReport::from_json(std::str::from_utf8(&native_dry.stdout).unwrap()).unwrap();
-    assert_eq!(native_rep.summary.planned, 1);
+    // 1b. Both explicit `--merge=native` (default) and `--merge=portage` fallback work.
+    for backend in ["native", "portage"] {
+        let flag = format!("--merge={backend}");
+        let merge_dry = run(&[
+            "weave",
+            &flag,
+            "--dry-run",
+            "--json",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "dev-libs/delta",
+        ]);
+        assert_eq!(
+            merge_dry.status.code(),
+            Some(0),
+            "{backend} stderr: {}",
+            String::from_utf8_lossy(&merge_dry.stderr)
+        );
+        let merge_rep =
+            ExecReport::from_json(std::str::from_utf8(&merge_dry.stdout).unwrap()).unwrap();
+        assert_eq!(merge_rep.summary.planned, 1);
+    }
     assert_eq!(
         run(&["weave", "--merge=bogus", "@world"]).status.code(),
         Some(2)
