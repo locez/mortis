@@ -1,7 +1,7 @@
 //! 4-Gate OOM-Proof Admission Controller for parallel ebuild builds.
 //!
 //! - **Gate 1 (PSI)**: Reads `/proc/pressure/memory` (`some avg10 > 5.0` or
-//!   `full avg10 > 0.0` pauses new admissions; clean no-op when unreadable).
+//!   `full avg10 > 2.0` pauses new admissions; clean no-op when unreadable).
 //! - **Gate 2 (Predictive RAM + `tmpfs` `PORTAGE_TMPDIR` + `MEGA`-class +
 //!   `--load-average`)**: Reads `/proc/meminfo`, `statvfs` + `/proc/mounts` on
 //!   `PORTAGE_TMPDIR`, deducts `tmpfs` build reservations from RAM headroom,
@@ -29,7 +29,7 @@ pub use caps::{
 };
 pub use probe::{
     HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PsiSnapshot, TmpdirSnapshot,
-    is_tmpfs_in_mounts, parse_loadavg_1m, parse_meminfo, parse_memory_psi,
+    is_tmpfs_in_mounts, parse_loadavg_1m, parse_meminfo, parse_memory_psi, stderr_terminal_cols,
 };
 
 pub(super) const MIB: u64 = 1024 * 1024;
@@ -160,7 +160,7 @@ pub struct AdmissionConfig {
     pub load_average: Option<f64>,
     /// Gate 1 PSI `some avg10` pause threshold (default `5.0`).
     pub psi_some_threshold: f64,
-    /// Gate 1 PSI `full avg10` pause threshold (default `0.0`).
+    /// Gate 1 PSI `full avg10` pause threshold (default `2.0`).
     pub psi_full_threshold: f64,
     /// RAM safety margin preserved free (bytes, default 2 GiB).
     pub safety_margin_bytes: u64,
@@ -176,7 +176,7 @@ impl Default for AdmissionConfig {
             max_jobs: 1,
             load_average: None,
             psi_some_threshold: 5.0,
-            psi_full_threshold: 0.0,
+            psi_full_threshold: 2.0,
             safety_margin_bytes: DEFAULT_RAM_SAFETY_MARGIN,
             per_thread_ram_bytes: DEFAULT_PER_THREAD_RAM_BYTES,
             portage_tmpdir: PathBuf::from("/var/tmp"),
@@ -409,10 +409,20 @@ mod tests {
             AdmissionDecision::Deny(AdmissionReason::PsiPressure)
         );
 
+        let mut full_reclaim = ok_metrics.clone();
+        full_reclaim.psi = Some(PsiSnapshot {
+            some_avg10: 0.2,
+            full_avg10: 1.60,
+        });
+        assert!(matches!(
+            ctrl.evaluate(&pkg, &active, &full_reclaim),
+            AdmissionDecision::Admit { .. }
+        ));
+
         let mut full_hot = ok_metrics;
         full_hot.psi = Some(PsiSnapshot {
             some_avg10: 0.2,
-            full_avg10: 0.05,
+            full_avg10: 2.05,
         });
         assert_eq!(
             ctrl.evaluate(&pkg, &active, &full_hot),

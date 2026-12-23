@@ -205,6 +205,22 @@ fn existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Queries the current terminal column width of `stderr` via `TIOCGWINSZ`,
+/// returning `None` when `stderr` is not a TTY or reports zero columns.
+#[allow(unsafe_code)]
+pub fn stderr_terminal_cols() -> Option<usize> {
+    let mut ws = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+    // SAFETY: `TIOCGWINSZ` writes a `libc::winsize` struct into the provided
+    // pointer when `ioctl` returns `0`.
+    let rc = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, ws.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `ioctl` succeeded (`rc == 0`), so `ws` is fully initialized.
+    let ws = unsafe { ws.assume_init() };
+    (ws.ws_col > 0).then_some(ws.ws_col as usize)
+}
+
 /// Narrowly scoped `unsafe` wrapper around POSIX `statvfs(3)`.
 #[allow(unsafe_code)]
 fn statvfs_available_bytes(path: &Path) -> Option<u64> {
@@ -256,5 +272,12 @@ mod tests {
             mounts
         ));
         assert!(!is_tmpfs_in_mounts(Path::new("/var/tmp"), mounts));
+    }
+
+    #[test]
+    fn stderr_terminal_cols_returns_none_or_positive_width() {
+        if let Some(cols) = stderr_terminal_cols() {
+            assert!(cols > 0);
+        }
     }
 }

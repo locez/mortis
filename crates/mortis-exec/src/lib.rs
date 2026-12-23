@@ -28,7 +28,7 @@ pub mod seam;
 pub use admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
     ExistingCaps, HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PackageClass, PackageHint,
-    PsiSnapshot, TmpdirSnapshot,
+    PsiSnapshot, TmpdirSnapshot, stderr_terminal_cols,
 };
 pub use jobserver::FifoJobserver;
 pub use plan_dag::{is_toolchain_cpv, needs_merge_wait};

@@ -38,6 +38,42 @@ pub const FAILURE_LOG_TAIL_LINES: usize = 40;
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// RAII guard terminating an entire child process group (`-pgid`) if a build
+/// future is dropped before `child.wait()` finishes (fatal failure,
+/// `--keep-going` dependent cancellation, or `SIGINT`/`SIGTERM`), preventing
+/// orphan `sandbox`/`cargo`/`ninja` descendants from outliving `mortis`.
+struct ProcessGroupGuard {
+    pgid: libc::pid_t,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: u32) -> Option<Self> {
+        let pgid = libc::pid_t::try_from(pid).ok()?;
+        (pgid > 1).then_some(Self { pgid, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.armed || self.pgid <= 1 {
+            return;
+        }
+        // SAFETY: `self.pgid > 1`, so `-self.pgid <= -2` (never 0 or -1) and
+        // targets strictly the child process group created via `.process_group(0)`
+        // before the direct child is reaped.
+        unsafe {
+            libc::kill(-self.pgid, libc::SIGTERM);
+            libc::kill(-self.pgid, libc::SIGKILL);
+        }
+    }
+}
+
 /// Configuration for [`PortageBuildRunner`].
 #[derive(Debug, Clone)]
 pub struct PortageRunnerConfig {
@@ -150,16 +186,32 @@ impl PortageBuildRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(stderr_file))
+            .process_group(0)
             .kill_on_drop(true);
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
 
-        let status = cmd.status().await.map_err(|e| ExecError::Build {
+        let mut child = cmd.spawn().map_err(|e| ExecError::Build {
             cpv: task.cpv.clone(),
             log_path: Some(log_path.clone()),
             message: format!("failed to spawn {}: {e}", self.config.ebuild_bin.display()),
         })?;
+        // Declared after `child` so on future drop/abort `pg_guard` signals
+        // `-pgid` before `child` is dropped/reaped (immune to PID recycling).
+        let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+
+        let status = child.wait().await.map_err(|e| ExecError::Build {
+            cpv: task.cpv.clone(),
+            log_path: Some(log_path.clone()),
+            message: format!(
+                "failed waiting on {}: {e}",
+                self.config.ebuild_bin.display()
+            ),
+        })?;
+        if let Some(guard) = pg_guard.as_mut() {
+            guard.disarm();
+        }
 
         if status.success() {
             Ok(log_path)

@@ -5,8 +5,7 @@
 //!   ([`MergeProvider`] under a global merge mutex).
 //! - 4-Gate OOM-Proof [`AdmissionController`] + pure-Rust Linux [`FifoJobserver`].
 //! - `merge-wait` drain barrier (`active_builds == 0`) for `in_system`, toolchains,
-//!   actions with downstream dependents, and `!!` hard blockers
-//!   (`Build(new) → Uninstall(old) → Merge(new)`).
+//!   and `!!` hard blockers (`Build(new) → Uninstall(old) → Merge(new)`).
 //! - Graceful `SIGINT`/`SIGTERM` shutdown letting any in-flight merge finish
 //!   atomically while terminating active builds and cleaning up temp FIFO state.
 //! - `--keep-going` cascading skips strictly to transitive dependents.
@@ -625,6 +624,7 @@ impl Scheduler {
                     for idx in aborted_builds {
                         if let Some(h) = build_handles.remove(&idx) {
                             h.abort();
+                            let _ = h.await;
                         }
                         release_active_build(idx, &mut active_builds, &mut active_meta);
                     }

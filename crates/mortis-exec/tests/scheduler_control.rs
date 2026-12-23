@@ -10,14 +10,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mortis_exec::{
-    AdmissionConfig, HostMetrics, MemSnapshot, PsiSnapshot, Scheduler, TmpdirSnapshot, WorldTargets,
+    AdmissionConfig, HostMetrics, MemSnapshot, PortageBuildRunner, PortageRunnerConfig,
+    PsiSnapshot, Scheduler, TmpdirSnapshot, WorldTargets,
 };
 use mortis_kernel::Capabilities;
 use mortis_plan::{ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, PlannedDep};
 
 use common::{
     GIB, MockMerger, MockRunner, StaticProbe, TraceState, action, ample_metrics, base_caps,
-    empty_solver_data, plan, rt,
+    empty_solver_data, plan, rt, temp_dir,
 };
 
 #[test]
@@ -624,5 +625,111 @@ fn fifo_parallel_builds_do_not_starve_third_job_to_j1() {
             .iter()
             .any(|e| e.starts_with("build_start:app-i18n/fcitx-5.1.23:") && e.ends_with(":js=true")),
         "expected BuildStarted using_jobserver=true for fcitx: {events:?}"
+    );
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    stat.rsplit_once(") ")
+        .and_then(|(_, rest)| rest.chars().next())
+        .is_some_and(|state| !matches!(state, 'Z' | 'X' | 'x'))
+}
+
+#[test]
+fn aborting_ebuild_terminates_entire_process_group_including_grandchildren() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("pgid-cleanup");
+    let pid_file = dir.join("grandchild.pid");
+    let pid_tmp = dir.join("grandchild.pid.tmp");
+    let fake_ebuild = dir.join("fake-ebuild.sh");
+    let script = format!(
+        "#!/bin/sh\nsleep 60 &\nGC_PID=$!\nprintf '%s\\n' \"$GC_PID\" > \"{}\"\nmv \"{}\" \"{}\"\nwait\n",
+        pid_tmp.display(),
+        pid_tmp.display(),
+        pid_file.display()
+    );
+    std::fs::write(&fake_ebuild, script).unwrap();
+    std::fs::set_permissions(&fake_ebuild, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runner = PortageBuildRunner::new(PortageRunnerConfig {
+        ebuild_bin: fake_ebuild,
+        config_root: dir.join("cfg"),
+        root: dir.join("root"),
+        portage_tmpdir: dir.join("tmp"),
+        log_dir: dir.join("logs"),
+        portage_config: None,
+    });
+
+    let trace = TraceState::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut pkg = action(ActionKind::Ebuild, "app-misc/orphan-test-1.0");
+    pkg.ebuild_path = Some(dir.join("orphan-test-1.0.ebuild"));
+    let p = plan(vec![pkg]);
+
+    let mut caps = Capabilities::default();
+    caps.provide(Arc::new(runner) as Arc<dyn mortis_exec::BuildRunner>)
+        .unwrap();
+    caps.provide(
+        Arc::new(MockMerger::new(Arc::clone(&trace))) as Arc<dyn mortis_exec::MergeProvider>
+    )
+    .unwrap();
+    caps.provide(StaticProbe::new(ample_metrics()) as Arc<dyn mortis_exec::HostProbe>)
+        .unwrap();
+
+    let pid_file_bg = pid_file.clone();
+    let cancel_bg = Arc::clone(&cancel);
+    let (report, grandchild_pid) = rt().block_on(async move {
+        let watcher = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file_bg)
+                    && let Ok(gpid) = text.trim().parse::<u32>()
+                {
+                    assert!(
+                        process_is_alive(gpid),
+                        "expected spawned grandchild sleep (PID {gpid}) to be running"
+                    );
+                    cancel_bg.store(true, Ordering::SeqCst);
+                    return gpid;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for fake ebuild grandchild PID"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let sched = Scheduler::new(
+            ExecOptions {
+                jobs: 2,
+                ..Default::default()
+            },
+            Arc::clone(&cancel),
+        );
+        let rep = sched.run(&empty_solver_data(), &p, &caps).await.unwrap();
+        let gpid = watcher.await.unwrap();
+        (rep, gpid)
+    });
+
+    assert!(report.aborted);
+
+    // Grandchild must be terminated within 500ms after Scheduler aborts the build.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while process_is_alive(grandchild_pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let still_alive = process_is_alive(grandchild_pid);
+    if still_alive {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &grandchild_pid.to_string()])
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !still_alive,
+        "grandchild PID {grandchild_pid} survived build abort (process-group leak!)"
     );
 }
