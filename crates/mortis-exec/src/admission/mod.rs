@@ -14,25 +14,26 @@
 //!   respecting any existing `-j` cap in `MAKEOPTS`/`NINJAOPTS`/`package.env`
 //!   (never overriding `-j1`)**.
 
+mod caps;
 mod probe;
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use mortis_pms::{Cpv, PackagePattern, Slot};
-use mortis_store::config::PortageConfig;
+use std::path::PathBuf;
 
 use crate::jobserver::FifoJobserver;
 use crate::seam::BuildEnv;
 
+use caps::apply_jobs_flag;
+pub use caps::{
+    ExistingCaps, existing_caps_for_pkg, is_mega_package, parse_checkreqs_memory, parse_jobs_flag,
+    portage_tmpdir_for_pkg, portage_tmpdir_override, scan_ebuild_checkreqs_memory, strip_jobs_flag,
+};
 pub use probe::{
     HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PsiSnapshot, TmpdirSnapshot,
     is_tmpfs_in_mounts, parse_loadavg_1m, parse_meminfo, parse_memory_psi,
 };
 
-const MIB: u64 = 1024 * 1024;
-const GIB: u64 = 1024 * MIB;
+pub(super) const MIB: u64 = 1024 * 1024;
+pub(super) const GIB: u64 = 1024 * MIB;
 
 /// Default RAM estimate for a `MEGA`-class package (8 GiB).
 pub const DEFAULT_MEGA_RAM_BYTES: u64 = 8 * GIB;
@@ -183,24 +184,6 @@ impl Default for AdmissionConfig {
     }
 }
 
-/// Existing user-configured parallelism caps extracted from `make.conf` and
-/// `/etc/portage/package.env` (never overridden upward).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExistingCaps {
-    /// Explicit `-j` cap in `MAKEOPTS`, if any.
-    pub make_jobs: Option<usize>,
-    /// Raw existing `MAKEOPTS` value (preserving non-`-j` flags like `-l`/`-O`).
-    pub raw_makeopts: Option<String>,
-    /// Explicit `-j` cap in `NINJAOPTS`, if any.
-    pub ninja_jobs: Option<usize>,
-    /// Raw existing `NINJAOPTS` value (preserving non-`-j` flags).
-    pub raw_ninjaopts: Option<String>,
-    /// Explicit `CMAKE_BUILD_PARALLEL_LEVEL`, if any.
-    pub cmake_jobs: Option<usize>,
-    /// Explicit `CARGO_BUILD_JOBS`, if any.
-    pub cargo_jobs: Option<usize>,
-}
-
 /// 4-Gate OOM-Proof admission controller.
 #[derive(Debug, Clone)]
 pub struct AdmissionController {
@@ -286,7 +269,6 @@ impl AdmissionController {
                     .saturating_sub(self.config.safety_margin_bytes),
             );
         } else if is_mega && active.mega_count >= 1 {
-            // Without /proc/meminfo telemetry, conservatively cap MEGA to 1.
             return AdmissionDecision::Deny(AdmissionReason::MegaLimit);
         }
 
@@ -336,17 +318,19 @@ impl AdmissionController {
         env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
         env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
 
-        // Never attach a multi-token FIFO jobserver when MAKEOPTS pins -j1.
-        // When attaching the FIFO jobserver, strip -jN/--jobs=N from MAKEOPTS so
-        // Gentoo's `emake` does not force `-jN` on make's argv (which causes GNU
-        // Make to reset jobserver mode), while passing `-j{base_k}` + FIFO auth
-        // via `MAKEFLAGS`.
-        let attach_jobserver = jobserver.filter(|_| caps.make_jobs != Some(1));
+        // GNU Make 4.4 ignores `-jN` when `--jobserver-auth=fifo:` is set and
+        // draws up to `js.capacity()` tokens. Attach the FIFO only when
+        // `base_k > 1` and any explicit `MAKEOPTS -j` cap is >= `js.capacity()`;
+        // otherwise omit the FIFO and tighten `MAKEOPTS` when `make_jobs != Some(base_k)`.
+        let attach_jobserver =
+            jobserver.filter(|js| base_k > 1 && caps.make_jobs.is_none_or(|m| m >= js.capacity()));
         if let Some(js) = attach_jobserver {
-            let sanitized_makeopts =
-                strip_jobs_flag(caps.raw_makeopts.as_deref().unwrap_or_default());
-            env_vars.push(("MAKEOPTS".to_owned(), sanitized_makeopts));
+            let sanitized = strip_jobs_flag(caps.raw_makeopts.as_deref().unwrap_or_default());
+            env_vars.push(("MAKEOPTS".to_owned(), sanitized));
             env_vars.extend(js.env_overrides(base_k, existing_makeflags, existing_sandbox_write));
+        } else if caps.make_jobs != Some(base_k) {
+            let bounded = apply_jobs_flag(caps.raw_makeopts.as_deref(), base_k);
+            env_vars.push(("MAKEOPTS".to_owned(), bounded));
         }
 
         BuildEnv {
@@ -355,258 +339,6 @@ impl AdmissionController {
             env_vars,
         }
     }
-}
-
-/// Resolves per-package existing parallelism caps from `PortageConfig`
-/// (`make.conf` / `vars` + matching `/etc/portage/package.env` entries).
-pub fn existing_caps_for_pkg(
-    config: &PortageConfig,
-    cpv_str: &str,
-    slot_str: &str,
-    repo: Option<&str>,
-) -> ExistingCaps {
-    let mut vars: BTreeMap<&str, &str> = BTreeMap::new();
-    for key in [
-        "MAKEOPTS",
-        "NINJAOPTS",
-        "CMAKE_BUILD_PARALLEL_LEVEL",
-        "CARGO_BUILD_JOBS",
-    ] {
-        if let Some(val) = config.var(key) {
-            vars.insert(key, val);
-        }
-    }
-
-    if let Ok(cpv) = cpv_str.parse::<Cpv>() {
-        let slot = slot_str.parse::<Slot>().ok();
-        for (pattern_str, env_names) in &config.user_package_env {
-            let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                continue;
-            };
-            if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
-                continue;
-            }
-            for env_name in env_names {
-                if let Some(env_map) = config.env_files.get(env_name) {
-                    for key in [
-                        "MAKEOPTS",
-                        "NINJAOPTS",
-                        "CMAKE_BUILD_PARALLEL_LEVEL",
-                        "CARGO_BUILD_JOBS",
-                    ] {
-                        if let Some(val) = env_map.get(key) {
-                            vars.insert(key, val.as_str());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    ExistingCaps {
-        make_jobs: vars.get("MAKEOPTS").and_then(|v| parse_jobs_flag(v)),
-        raw_makeopts: vars.get("MAKEOPTS").map(|v| (*v).to_owned()),
-        ninja_jobs: vars.get("NINJAOPTS").and_then(|v| parse_jobs_flag(v)),
-        raw_ninjaopts: vars.get("NINJAOPTS").map(|v| (*v).to_owned()),
-        cmake_jobs: vars
-            .get("CMAKE_BUILD_PARALLEL_LEVEL")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0),
-        cargo_jobs: vars
-            .get("CARGO_BUILD_JOBS")
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0),
-    }
-}
-
-/// Returns a per-package `PORTAGE_TMPDIR` override from `/etc/portage/package.env`,
-/// or `None` when no matching `package.env` entry overrides `PORTAGE_TMPDIR`.
-pub fn portage_tmpdir_override(
-    config: &PortageConfig,
-    cpv_str: &str,
-    slot_str: &str,
-    repo: Option<&str>,
-) -> Option<PathBuf> {
-    let cpv = cpv_str.parse::<Cpv>().ok()?;
-    let slot = slot_str.parse::<Slot>().ok();
-    let mut found: Option<&str> = None;
-    for (pattern_str, env_names) in &config.user_package_env {
-        let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-            continue;
-        };
-        if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
-            continue;
-        }
-        for env_name in env_names {
-            if let Some(val) = config
-                .env_files
-                .get(env_name)
-                .and_then(|m| m.get("PORTAGE_TMPDIR"))
-                .filter(|s| !s.is_empty())
-            {
-                found = Some(val.as_str());
-            }
-        }
-    }
-    found.map(PathBuf::from)
-}
-
-/// Resolves effective `PORTAGE_TMPDIR` for a package (honoring `package.env`).
-pub fn portage_tmpdir_for_pkg(
-    config: &PortageConfig,
-    cpv_str: &str,
-    slot_str: &str,
-    repo: Option<&str>,
-) -> PathBuf {
-    portage_tmpdir_override(config, cpv_str, slot_str, repo).unwrap_or_else(|| {
-        PathBuf::from(
-            config
-                .var("PORTAGE_TMPDIR")
-                .filter(|s| !s.is_empty())
-                .unwrap_or("/var/tmp"),
-        )
-    })
-}
-
-/// Returns `true` when `cpv` is a known `MEGA`-class package or declares
-/// `CHECKREQS_MEMORY >= 4 GiB`.
-pub fn is_mega_package(cpv_str: &str, checkreqs_memory_bytes: Option<u64>) -> bool {
-    if checkreqs_memory_bytes.is_some_and(|bytes| bytes >= MEGA_CHECKREQS_THRESHOLD) {
-        return true;
-    }
-    let cp = cpv_str
-        .parse::<Cpv>()
-        .map(|c| c.cp())
-        .unwrap_or_else(|_| cpv_str.to_owned());
-    if cp.starts_with("llvm-core/") {
-        return true;
-    }
-    matches!(
-        cp.as_str(),
-        "sys-devel/llvm"
-            | "dev-lang/rust"
-            | "sys-devel/gcc"
-            | "www-client/chromium"
-            | "www-client/firefox"
-            | "net-libs/webkit-gtk"
-            | "dev-qt/qtwebengine"
-            | "app-office/libreoffice"
-    )
-}
-
-/// Parses a `check-reqs.eclass` `CHECKREQS_MEMORY` value (e.g. `"8G"`,
-/// `"4096M"`, `"4096"`, `"1T"`) into bytes.
-pub fn parse_checkreqs_memory(raw: &str) -> Option<u64> {
-    let s = raw.trim().trim_matches(|c| c == '"' || c == '\'');
-    if s.is_empty() {
-        return None;
-    }
-    let last = s.as_bytes()[s.len() - 1];
-    let (num_str, mult) = match last {
-        b'T' | b't' => (&s[..s.len() - 1], 1024 * GIB),
-        b'G' | b'g' => (&s[..s.len() - 1], GIB),
-        b'M' | b'm' => (&s[..s.len() - 1], MIB),
-        b'K' | b'k' => (&s[..s.len() - 1], 1024),
-        b'0'..=b'9' => (s, MIB),
-        _ => return None,
-    };
-    let val: u64 = num_str.trim().parse().ok()?;
-    val.checked_mul(mult)
-}
-
-/// Scans an ebuild file for a simple top-level `CHECKREQS_MEMORY=...` hint.
-pub fn scan_ebuild_checkreqs_memory(ebuild_path: &Path) -> Option<u64> {
-    let text = fs::read_to_string(ebuild_path).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("CHECKREQS_MEMORY=") {
-            let token = rest.split('#').next().unwrap_or(rest).trim();
-            if let Some(bytes) = parse_checkreqs_memory(token) {
-                return Some(bytes);
-            }
-        }
-    }
-    None
-}
-
-/// Extracts an explicit `-jN`, `-j N`, `--jobs=N`, or `--jobs N` value from
-/// `MAKEOPTS` or `NINJAOPTS` (last occurrence wins, matching GNU Make / Ninja).
-pub fn parse_jobs_flag(flags: &str) -> Option<usize> {
-    let tokens: Vec<&str> = flags.split_whitespace().collect();
-    let mut found = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        if tok == "-j" || tok == "--jobs" {
-            if let Some(next) = tokens.get(i + 1)
-                && let Ok(n) = next.parse::<usize>()
-                && n > 0
-            {
-                found = Some(n);
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = tok.strip_prefix("-j") {
-            if let Ok(n) = rest.parse::<usize>()
-                && n > 0
-            {
-                found = Some(n);
-            }
-        } else if let Some(rest) = tok.strip_prefix("--jobs=")
-            && let Ok(n) = rest.parse::<usize>()
-            && n > 0
-        {
-            found = Some(n);
-        }
-        i += 1;
-    }
-    found
-}
-
-/// Strips `-jN`, `-j N`, `--jobs=N`, and `--jobs N` tokens from `MAKEOPTS` or
-/// `NINJAOPTS` while preserving unrelated flags (`-l`, `--load-average`, `-O`, etc.).
-pub fn strip_jobs_flag(flags: &str) -> String {
-    strip_jobs_tokens(flags).join(" ")
-}
-
-fn strip_jobs_tokens(raw: &str) -> Vec<&str> {
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        if tok == "-j" || tok == "--jobs" {
-            if tokens
-                .get(i + 1)
-                .is_some_and(|next| next.parse::<usize>().is_ok())
-            {
-                i += 2;
-                continue;
-            }
-        } else if tok
-            .strip_prefix("-j")
-            .is_some_and(|r| r.parse::<usize>().is_ok())
-            || tok
-                .strip_prefix("--jobs=")
-                .is_some_and(|r| r.parse::<usize>().is_ok())
-        {
-            i += 1;
-            continue;
-        }
-        out.push(tok);
-        i += 1;
-    }
-    out
-}
-
-fn apply_jobs_flag(existing: Option<&str>, k: usize) -> String {
-    let k_flag = format!("-j{k}");
-    let Some(raw) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
-        return k_flag;
-    };
-    let mut out = strip_jobs_tokens(raw);
-    out.push(&k_flag);
-    out.join(" ")
 }
 
 #[cfg(test)]
@@ -620,6 +352,13 @@ mod tests {
             repo: Some("gentoo".to_owned()),
             checkreqs_memory_bytes: None,
         }
+    }
+
+    fn get_env<'a>(env: &'a BuildEnv, k: &str) -> Option<&'a str> {
+        env.env_vars
+            .iter()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.as_str())
     }
 
     #[test]
@@ -719,31 +458,43 @@ mod tests {
     }
 
     #[test]
-    fn gate3_respects_existing_j1_and_sanitizes_makeopts_for_jobserver() {
+    fn gate3_respects_existing_caps_and_gnu_make_jobserver_rules() {
         let ctrl = AdmissionController::new(AdmissionConfig::default());
         let js = FifoJobserver::new(8).unwrap();
 
+        // 1. Explicit -j1: omit FIFO, leave MAKEOPTS untouched, cap all build systems to 1.
         let caps_j1 = ExistingCaps {
             make_jobs: Some(1),
             raw_makeopts: Some("-j1 -l 4".into()),
             ..ExistingCaps::default()
         };
         let env = ctrl.build_env(8, &caps_j1, Some(&js), None, None);
-        assert_eq!(env.parallel_jobs, 1);
-        assert!(env.jobserver_fifo.is_none());
-        assert!(env.env_vars.contains(&("NINJAOPTS".into(), "-j1".into())));
-        assert!(
-            env.env_vars
-                .contains(&("CMAKE_BUILD_PARALLEL_LEVEL".into(), "1".into()))
+        assert_eq!(
+            (env.parallel_jobs, env.jobserver_fifo.is_some()),
+            (1, false)
         );
-        assert!(
-            env.env_vars
-                .contains(&("CARGO_BUILD_JOBS".into(), "1".into()))
-        );
-        assert!(!env.env_vars.iter().any(|(k, _)| k == "MAKEFLAGS"));
-        assert!(!env.env_vars.iter().any(|(k, _)| k == "MAKEOPTS"));
+        assert_eq!(get_env(&env, "NINJAOPTS"), Some("-j1"));
+        assert_eq!(get_env(&env, "CMAKE_BUILD_PARALLEL_LEVEL"), Some("1"));
+        assert_eq!(get_env(&env, "CARGO_BUILD_JOBS"), Some("1"));
+        assert_eq!(get_env(&env, "MAKEFLAGS"), None);
+        assert_eq!(get_env(&env, "MAKEOPTS"), None);
 
-        let caps_ninja = ExistingCaps {
+        // 2. Explicit package.env -j2 (< FIFO capacity 8): omit FIFO so Make cannot grab 8 tokens.
+        let caps_j2 = ExistingCaps {
+            make_jobs: Some(2),
+            raw_makeopts: Some("-j2 -l 8".into()),
+            ..ExistingCaps::default()
+        };
+        let env_j2 = ctrl.build_env(6, &caps_j2, Some(&js), None, None);
+        assert_eq!(
+            (env_j2.parallel_jobs, env_j2.jobserver_fifo.is_some()),
+            (2, false)
+        );
+        assert_eq!(get_env(&env_j2, "MAKEOPTS"), None);
+        assert_eq!(get_env(&env_j2, "MAKEFLAGS"), None);
+
+        // 3. RAM-throttled allocated_jobs=1 with make.conf -j12: omit FIFO and tighten MAKEOPTS to -j1.
+        let caps_12 = ExistingCaps {
             make_jobs: Some(12),
             raw_makeopts: Some("--jobs 12 --load-average 28 -O".into()),
             ninja_jobs: Some(2),
@@ -751,48 +502,36 @@ mod tests {
             cmake_jobs: Some(3),
             cargo_jobs: None,
         };
-        let env2 = ctrl.build_env(6, &caps_ninja, Some(&js), None, Some("/dev/null"));
-        assert_eq!(env2.parallel_jobs, 6);
-        assert!(env2.jobserver_fifo.is_some());
-        assert!(
-            env2.env_vars
-                .contains(&("MAKEOPTS".into(), "--load-average 28 -O".into()))
-        );
-        assert!(env2.env_vars.contains(&(
-            "MAKEFLAGS".into(),
-            format!("-j6 --jobserver-auth=fifo:{}", js.path().display())
-        )));
-        assert!(
-            env2.env_vars
-                .contains(&("NINJAOPTS".into(), "-l 8 -j2".into()))
-        );
-        assert!(
-            env2.env_vars
-                .contains(&("CMAKE_BUILD_PARALLEL_LEVEL".into(), "3".into()))
-        );
-        assert!(
-            env2.env_vars
-                .contains(&("CARGO_BUILD_JOBS".into(), "6".into()))
-        );
-        assert!(
-            env2.env_vars
-                .iter()
-                .any(|(k, v)| k == "SANDBOX_WRITE" && v.contains(&js.path().display().to_string()))
-        );
-    }
-
-    #[test]
-    fn parsers_handle_checkreqs_and_jobs_flags() {
-        assert_eq!(parse_checkreqs_memory("\"8G\""), Some(8 * GIB));
-        assert_eq!(parse_checkreqs_memory("4096M"), Some(4 * GIB));
-        assert_eq!(parse_checkreqs_memory("2048"), Some(2 * GIB));
-        assert!(is_mega_package("app-misc/custom-1.0", Some(4 * GIB)));
-        assert!(!is_mega_package("app-misc/custom-1.0", Some(GIB)));
-        assert_eq!(parse_jobs_flag("--jobs 24 --load-average 28"), Some(24));
-        assert_eq!(parse_jobs_flag("-j1"), Some(1));
+        let env_throttled = ctrl.build_env(1, &caps_12, Some(&js), None, None);
         assert_eq!(
-            strip_jobs_flag("--jobs 24 --load-average 28 -O"),
-            "--load-average 28 -O"
+            (
+                env_throttled.parallel_jobs,
+                env_throttled.jobserver_fifo.is_some()
+            ),
+            (1, false)
+        );
+        assert_eq!(
+            get_env(&env_throttled, "MAKEOPTS"),
+            Some("--load-average 28 -O -j1")
+        );
+
+        // 4. Normal parallel build (make_jobs 12 >= FIFO 8, base_k=6): attach FIFO & strip -j from MAKEOPTS.
+        let env2 = ctrl.build_env(6, &caps_12, Some(&js), None, Some("/dev/null"));
+        assert_eq!(
+            (env2.parallel_jobs, env2.jobserver_fifo.is_some()),
+            (6, true)
+        );
+        assert_eq!(get_env(&env2, "MAKEOPTS"), Some("--load-average 28 -O"));
+        assert_eq!(
+            get_env(&env2, "MAKEFLAGS"),
+            Some(format!("-j6 --jobserver-auth=fifo:{}", js.path().display()).as_str())
+        );
+        assert_eq!(get_env(&env2, "NINJAOPTS"), Some("-l 8 -j2"));
+        assert_eq!(get_env(&env2, "CMAKE_BUILD_PARALLEL_LEVEL"), Some("3"));
+        assert_eq!(get_env(&env2, "CARGO_BUILD_JOBS"), Some("6"));
+        assert!(
+            get_env(&env2, "SANDBOX_WRITE")
+                .is_some_and(|v| v.contains(&js.path().display().to_string()))
         );
     }
 }

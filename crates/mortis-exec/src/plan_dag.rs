@@ -66,6 +66,9 @@ pub(crate) struct ExecNode {
     pub(crate) dependents: BTreeSet<usize>,
     /// Local path for an already-present local binpkg (no remote fetch needed).
     pub(crate) local_binpkg_path: Option<PathBuf>,
+    /// Originating `binrepos.conf` binhost name for binpkg actions (distinct
+    /// from the ebuild repository name in `action.repo`).
+    pub(crate) binhost: Option<String>,
 }
 
 /// Deduplicated fetch unit (one unique distfile or one unique remote binpkg)
@@ -197,10 +200,13 @@ pub(crate) fn compile_wave(
     let mut nodes = Vec::with_capacity(n);
     for (i, action) in plan.actions.iter().enumerate() {
         let barrier = needs_merge_wait(action, has_downstream[i], hard_blocker_pair[i]);
-        let local_binpkg_path = if action.kind == ActionKind::Binpkg {
-            resolve_local_binpkg_path(data, action)
+        let (local_binpkg_path, binhost) = if action.kind == ActionKind::Binpkg {
+            (
+                resolve_local_binpkg_path(data, action),
+                resolve_binhost_name(data, action, manifest),
+            )
         } else {
-            None
+            (None, None)
         };
         nodes.push(ExecNode {
             index: i,
@@ -211,6 +217,7 @@ pub(crate) fn compile_wave(
             hard_blocker_owners: std::mem::take(&mut hard_blocker_owners[i]),
             dependents: std::mem::take(&mut dependents[i]),
             local_binpkg_path,
+            binhost,
         });
     }
 
@@ -250,6 +257,36 @@ pub fn is_toolchain_cpv(cpv_str: &str) -> bool {
     cp.starts_with("dev-lang/python")
         || cp.starts_with("dev-lang/perl")
         || cp.starts_with("dev-lang/rust")
+}
+
+/// Resolves the originating `binrepos.conf` binhost name for a binpkg action
+/// (preferring `FetchManifest.binpkgs`, falling back to `SolverData.binpkgs`).
+fn resolve_binhost_name(
+    data: &SolverData,
+    action: &PlannedAction,
+    manifest: Option<&FetchManifest>,
+) -> Option<String> {
+    if let Some(m) = manifest
+        && let Some(bp) = m.binpkgs.iter().find(|bp| {
+            bp.cpv == action.cpv
+                && (bp.build_id.is_none()
+                    || action.build_id.is_none()
+                    || bp.build_id == action.build_id)
+        })
+        && !bp.binhost.is_empty()
+    {
+        return Some(bp.binhost.clone());
+    }
+    let cpv: Cpv = action.cpv.parse().ok()?;
+    data.binpkgs
+        .packages
+        .iter()
+        .find(|p| {
+            p.cpv == cpv
+                && p.slot.slot == action.slot
+                && (action.build_id.is_none() || p.build_id == action.build_id)
+        })
+        .and_then(|p| p.binhost.clone())
 }
 
 /// Resolves an already-local binpkg file path from `SolverData::binpkgs`.

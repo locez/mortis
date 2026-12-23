@@ -674,7 +674,7 @@ pub(super) fn spawn_merge_or_unmerge(
                 slot: node.action.slot.clone(),
                 pkg_path: state.binpkg_paths[idx].clone().unwrap_or_default(),
                 build_id: node.action.build_id,
-                repo: node.action.repo.clone(),
+                repo: node.binhost.clone().or_else(|| node.action.repo.clone()),
             };
             tokio::spawn(async move {
                 let _guard = merge_mutex.lock().await;

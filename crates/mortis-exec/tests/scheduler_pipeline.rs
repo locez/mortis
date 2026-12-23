@@ -209,7 +209,7 @@ fn bdepend_depend_and_binpkg_idepend_barriers_are_enforced() {
             binpkgs: vec![Binpkg {
                 cpv: "app-misc/binapp-1.0".into(),
                 build_id: None,
-                binhost: "mock".into(),
+                binhost: "local-unsigned".into(),
                 uris: vec![format!("{base}/app-misc/binapp-1.0.gpkg.tar")],
                 path: PathBuf::from("app-misc/binapp-1.0.gpkg.tar"),
                 size: Some(bin_bytes.len() as u64),
@@ -269,6 +269,8 @@ fn bdepend_depend_and_binpkg_idepend_barriers_are_enforced() {
         merged_bins[0].1,
         dir.join("binpkgs/app-misc/binapp-1.0.gpkg.tar")
     );
+    // BinpkgMergeTask.repo must carry binhost ("local-unsigned"), not ebuild repo ("gentoo").
+    assert_eq!(merged_bins[0].2.as_deref(), Some("local-unsigned"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
