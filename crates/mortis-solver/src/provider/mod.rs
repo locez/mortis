@@ -92,13 +92,13 @@ pub(crate) struct SolveOutput {
 
 /// Bound sub-slot dependency extracted from an installed VDB package.
 #[derive(Debug, Clone)]
-pub(super) struct VdbSubslotBinding {
-    pub(super) vdb_idx: usize,
-    pub(super) vdb_cpn: Cpn,
-    pub(super) vdb_slot: String,
-    pub(super) dep_cpn: Cpn,
-    pub(super) dep_slot: String,
-    pub(super) bound_subslot: String,
+pub(crate) struct VdbSubslotBinding {
+    pub(crate) vdb_idx: usize,
+    pub(crate) vdb_cpn: Cpn,
+    pub(crate) vdb_slot: String,
+    pub(crate) dep_cpn: Cpn,
+    pub(crate) dep_slot: String,
+    pub(crate) bound_subslot: String,
 }
 
 #[derive(Debug)]
@@ -131,7 +131,7 @@ pub(super) struct ProviderState {
 #[derive(Debug)]
 pub(crate) struct PortageProvider<'a> {
     pub(super) data: &'a SolverData,
-    pub(super) request: &'a ResolveRequest,
+    pub(crate) request: &'a ResolveRequest,
     pub(super) evaluator: UseEvaluator,
     pub(super) repo_priorities: HashMap<String, i32>,
     pub(super) binrepo_priorities: HashMap<String, i32>,
@@ -139,13 +139,13 @@ pub(crate) struct PortageProvider<'a> {
     /// `(Cpn, Slot)` pairs explicitly targeted as CLI atoms (not expanded sets).
     pub(super) explicit_target_slots: HashSet<(Cpn, String)>,
     /// `(Cpn, Slot)` pairs in root targets (sets + explicit atoms).
-    pub(super) root_target_slots: HashSet<(Cpn, String)>,
+    pub(crate) root_target_slots: HashSet<(Cpn, String)>,
     /// `(Cpn, Slot)` pairs forced by `@preserved-rebuild`.
     pub(super) preserved_slots: HashSet<(Cpn, String)>,
     /// Installed VDB bound sub-slot deps where repos contain another sub-slot.
-    pub(super) subslot_bindings: Vec<VdbSubslotBinding>,
+    pub(crate) subslot_bindings: Vec<VdbSubslotBinding>,
     /// Lookup from `vdb_idx` to indices in `subslot_bindings`.
-    pub(super) vdb_bindings_by_idx: HashMap<usize, Vec<usize>>,
+    pub(crate) vdb_bindings_by_idx: HashMap<usize, Vec<usize>>,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
 }

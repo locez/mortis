@@ -1,0 +1,743 @@
+//! Post-solve Phase 2.1 diagnostics and Portage metadata enrichment:
+//! - [`WorldMatcher`]: `@system` / `@world` (+ non-`--oneshot` explicit target)
+//!   membership matching Portage `_emerge/resolver/output.py:665-700`.
+//! - [`compute_keyword_tag`]: `#` / `*` / `~` priority badge via `mortis-store`.
+//! - [`compute_rebuild_causes`]: groups `ChangeKind::SlotRebuild` actions by
+//!   the upstream sub-slot change(s) that broke their VDB bound `:=` deps.
+//! - [`compute_skipped_updates`]: fast post-solve scan during `-u` explaining
+//!   why higher visible repo versions were skipped.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use mortis_plan::{KeywordTag, RebuildCause, SkippedUpdate};
+use mortis_pms::{Cpn, Cpv, DepAtom, Slot, parse_dep_expr};
+use mortis_store::use_eval::{KeywordStatus, PkgMeta};
+use resolvo::SolvableId;
+
+use crate::intern::SolvableEntry;
+use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
+
+const MAX_CANDIDATE_DETAILS: usize = 5;
+
+/// Matches packages against `@system`, `@world`, and explicit non-`--oneshot`
+/// CLI targets (Portage `_emerge/resolver/output.py:check_system_world`).
+#[derive(Debug)]
+pub(crate) struct WorldMatcher {
+    system_atoms: Vec<DepAtom>,
+    world_atoms: Vec<DepAtom>,
+    explicit_atoms: Vec<DepAtom>,
+    oneshot: bool,
+}
+
+impl WorldMatcher {
+    /// Builds a matcher from `provider`'s loaded sets and CLI targets.
+    pub(crate) fn new(provider: &PortageProvider<'_>) -> Self {
+        let sets = &provider.data().config.sets;
+        let system_atoms = sets
+            .system
+            .iter()
+            .filter_map(|raw| raw.parse::<DepAtom>().ok())
+            .collect();
+        let world_atoms = sets
+            .world_atoms()
+            .iter()
+            .filter_map(|raw| raw.parse::<DepAtom>().ok())
+            .collect();
+        let explicit_atoms = provider
+            .request
+            .targets
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty() && !t.starts_with('@'))
+            .filter_map(|t| provider.parse_target_atom(t).ok())
+            .collect();
+        Self {
+            system_atoms,
+            world_atoms,
+            explicit_atoms,
+            oneshot: provider.request.oneshot,
+        }
+    }
+
+    /// Returns `true` if `(cpv, slot, repo)` belongs to `@system`.
+    pub(crate) fn is_in_system(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
+        self.system_atoms
+            .iter()
+            .any(|a| a.matches_pkg(cpv, Some(slot), repo))
+    }
+
+    /// Returns `true` if `(cpv, slot, repo)` belongs to `@world` or (when
+    /// `!oneshot`) matches an explicit CLI target.
+    pub(crate) fn is_in_world(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
+        self.world_atoms
+            .iter()
+            .any(|a| a.matches_pkg(cpv, Some(slot), repo))
+            || (!self.oneshot
+                && self
+                    .explicit_atoms
+                    .iter()
+                    .any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+    }
+}
+
+/// Computes Portage's priority keyword/unmask badge (`#` -> `*` -> `~` -> none)
+/// for a mergeable solvable.
+pub(crate) fn compute_keyword_tag(
+    provider: &PortageProvider<'_>,
+    entry: &SolvableEntry,
+) -> Option<KeywordTag> {
+    let data = provider.data();
+    let status = match *entry {
+        SolvableEntry::Ebuild { repo_idx, .. } => {
+            let pkg = &data.repos.packages[repo_idx];
+            provider.evaluator().keyword_status(&PkgMeta::from(pkg))
+        }
+        SolvableEntry::Binpkg { binpkg_idx, .. } => {
+            let pkg = &data.binpkgs.packages[binpkg_idx];
+            if pkg.keywords.is_empty()
+                && let Some(eb) = data
+                    .repos
+                    .find(
+                        &pkg.cpv,
+                        (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
+                    )
+                    .or_else(|| data.repos.find(&pkg.cpv, None))
+            {
+                provider.evaluator().keyword_status(&PkgMeta::from(eb))
+            } else {
+                provider.evaluator().keyword_status(&PkgMeta::from(pkg))
+            }
+        }
+        SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => return None,
+    };
+    match status {
+        KeywordStatus::Accepted => None,
+        KeywordStatus::Testing => Some(KeywordTag::Testing),
+        KeywordStatus::MissingKeyword => Some(KeywordTag::MissingKeyword),
+        KeywordStatus::Unmasked => Some(KeywordTag::Unmasked),
+    }
+}
+
+/// Groups every `ChangeKind::SlotRebuild` action by the upstream sub-slot
+/// change(s) that invalidated its installed VDB bound `:=` dependency.
+pub(crate) fn compute_rebuild_causes(
+    provider: &PortageProvider<'_>,
+    solved: &SolveOutput,
+    solved_by_slot: &HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)>,
+) -> Vec<RebuildCause> {
+    if solved.subslot_rebuilds.is_empty() {
+        return Vec::new();
+    }
+    let data = provider.data();
+    let mut grouped: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+
+    for key in &solved.subslot_rebuilds {
+        let Some((_, _, rebuilt_meta)) = solved_by_slot.get(key) else {
+            continue;
+        };
+        let Some(vdb_idx) = data.vdb.by_cpn.get(&key.0).and_then(|idxs| {
+            idxs.iter()
+                .copied()
+                .find(|&i| data.vdb.packages[i].slot.slot == key.1)
+        }) else {
+            continue;
+        };
+        let Some(binding_idxs) = provider.vdb_bindings_by_idx.get(&vdb_idx) else {
+            continue;
+        };
+        let rebuilt_cpv = rebuilt_meta.cpv.to_string();
+        for &bi in binding_idxs {
+            let b = &provider.subslot_bindings[bi];
+            let Some((_, _, dep_meta)) =
+                solved_by_slot.get(&(b.dep_cpn.clone(), b.dep_slot.clone()))
+            else {
+                continue;
+            };
+            let new_ss = dep_meta.slot.effective_subslot();
+            if new_ss != b.bound_subslot {
+                let trigger_slot = format!("{}/{new_ss}", dep_meta.slot.slot);
+                grouped
+                    .entry((dep_meta.cpv.to_string(), trigger_slot))
+                    .or_default()
+                    .insert(rebuilt_cpv.clone());
+            }
+        }
+    }
+
+    grouped
+        .into_iter()
+        .map(|((trigger_cpv, trigger_slot), rebuilt)| RebuildCause {
+            trigger_cpv,
+            trigger_slot,
+            rebuilt: rebuilt.into_iter().collect(),
+        })
+        .collect()
+}
+
+/// Post-solve `-u` diagnostic pass: identifies installed/updated slots where a
+/// higher visible repo version existed but could not be selected, and pins down
+/// the failing dependency, blocker, or reverse constraint.
+pub(crate) fn compute_skipped_updates(
+    provider: &PortageProvider<'_>,
+    solved: &SolveOutput,
+    solved_by_slot: &HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)>,
+    sorted_slots: &[(Cpn, String)],
+) -> Vec<SkippedUpdate> {
+    if !provider.request.update || provider.request.usepkgonly {
+        return Vec::new();
+    }
+    let data = provider.data();
+
+    let explicit_atoms: Vec<DepAtom> = provider
+        .request
+        .targets
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty() && !t.starts_with('@'))
+        .filter_map(|t| provider.parse_target_atom(t).ok())
+        .collect();
+
+    let mut solved_by_cpn: HashMap<&Cpn, Vec<&CandidateMeta>> = HashMap::new();
+    for ((cpn, _), (_, _, meta)) in solved_by_slot {
+        solved_by_cpn.entry(cpn).or_default().push(*meta);
+    }
+
+    let mut out = Vec::new();
+    for key in sorted_slots {
+        let (_, _, cur_meta) = &solved_by_slot[key];
+        let in_upgrade_scope = if cur_meta.is_vdb {
+            cur_meta.upgrade_ver_preferred
+        } else {
+            provider.request.deep || provider.root_target_slots.contains(key)
+        };
+        if !in_upgrade_scope {
+            continue;
+        }
+        let Some(repo_idxs) = data.repos.by_cpn.get(&key.0) else {
+            continue;
+        };
+
+        let mut best_skipped: Option<(usize, std::rc::Rc<CandidateMeta>)> = None;
+        for &ri in repo_idxs {
+            let pkg = &data.repos.packages[ri];
+            if pkg.slot.slot != key.1 || pkg.cpv.version <= cur_meta.cpv.version {
+                continue;
+            }
+            let cm = provider.cached_repo_meta(ri);
+            if cm.excluded.is_some() {
+                continue;
+            }
+            if !cur_meta.is_vdb
+                && explicit_atoms.iter().any(|a| {
+                    a.cpn == key.0 && !a.matches_pkg(&pkg.cpv, Some(&pkg.slot), Some(&pkg.repo))
+                })
+            {
+                continue;
+            }
+            let better = best_skipped.as_ref().is_none_or(|(_, bm)| {
+                cm.cpv
+                    .version
+                    .cmp(&bm.cpv.version)
+                    .then_with(|| cm.repo_priority.cmp(&bm.repo_priority))
+                    .then_with(|| bm.repo.cmp(&cm.repo))
+                    .is_gt()
+            });
+            if better {
+                best_skipped = Some((ri, cm));
+            }
+        }
+
+        let Some((cand_ri, cand_meta)) = best_skipped else {
+            continue;
+        };
+        let diagnosis = diagnose_skipped_candidate(
+            provider,
+            solved,
+            solved_by_slot,
+            &solved_by_cpn,
+            cur_meta,
+            cand_ri,
+            &cand_meta,
+        );
+        out.push(SkippedUpdate {
+            cp_slot: format!("{}:{}", key.0, key.1),
+            selected: cur_meta.cpv.to_string(),
+            skipped: cand_meta.cpv.to_string(),
+            reason: diagnosis.reason,
+            required_atom: diagnosis.required_atom,
+            candidates: diagnosis.candidates,
+        });
+    }
+    out
+}
+
+struct SkipDiagnosis {
+    reason: String,
+    required_atom: Option<String>,
+    candidates: Vec<String>,
+}
+
+fn diagnose_skipped_candidate(
+    provider: &PortageProvider<'_>,
+    solved: &SolveOutput,
+    solved_by_slot: &HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)>,
+    solved_by_cpn: &HashMap<&Cpn, Vec<&CandidateMeta>>,
+    cur_meta: &CandidateMeta,
+    cand_ri: usize,
+    cand_meta: &CandidateMeta,
+) -> SkipDiagnosis {
+    let data = provider.data();
+    let cand_pkg = &data.repos.packages[cand_ri];
+
+    let mut blocker_hit: Option<SkipDiagnosis> = None;
+    let mut conflict_hit: Option<SkipDiagnosis> = None;
+
+    for raw in [
+        &cand_pkg.rdepend,
+        &cand_pkg.depend,
+        &cand_pkg.bdepend,
+        &cand_pkg.idepend,
+        &cand_pkg.pdepend,
+    ] {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(expr) = parse_dep_expr(raw) else {
+            continue;
+        };
+        let grounded = ground_dep_expr(&expr, &cand_meta.eff_use.enabled);
+        for item in &grounded {
+            if let Some(diag) = inspect_grounded_expr(
+                provider,
+                item,
+                cand_meta,
+                solved_by_cpn,
+                &mut blocker_hit,
+                &mut conflict_hit,
+                1,
+            ) {
+                return diag;
+            }
+        }
+    }
+
+    if let Some(diag) =
+        diagnose_reverse_constraints(provider, solved, solved_by_slot, cur_meta, cand_meta)
+    {
+        return diag;
+    }
+    if let Some(diag) = blocker_hit {
+        return diag;
+    }
+    if let Some(diag) = conflict_hit {
+        return diag;
+    }
+    SkipDiagnosis {
+        reason: "unsatisfied transitive dependency or slot conflict".to_owned(),
+        required_atom: None,
+        candidates: Vec::new(),
+    }
+}
+
+fn inspect_grounded_expr(
+    provider: &PortageProvider<'_>,
+    expr: &GroundedExpr,
+    cand_meta: &CandidateMeta,
+    solved_by_cpn: &HashMap<&Cpn, Vec<&CandidateMeta>>,
+    blocker_hit: &mut Option<SkipDiagnosis>,
+    conflict_hit: &mut Option<SkipDiagnosis>,
+    hops_left: u8,
+) -> Option<SkipDiagnosis> {
+    match expr {
+        GroundedExpr::AllOf(items) => {
+            for item in items {
+                if let Some(d) = inspect_grounded_expr(
+                    provider,
+                    item,
+                    cand_meta,
+                    solved_by_cpn,
+                    blocker_hit,
+                    conflict_hit,
+                    hops_left,
+                ) {
+                    return Some(d);
+                }
+            }
+            None
+        }
+        GroundedExpr::Atom(atom) => inspect_single_atom(
+            provider,
+            atom,
+            cand_meta,
+            solved_by_cpn,
+            blocker_hit,
+            conflict_hit,
+            hops_left,
+        ),
+        GroundedExpr::AnyOf(branches) => {
+            // If any branch has all positive atoms satisfied or satisfiable by visible
+            // repo packages, the AnyOf itself isn't immediately blocked.
+            let mut first_failure: Option<SkipDiagnosis> = None;
+            for branch in branches {
+                let mut b_blk = None;
+                let mut b_conf = None;
+                let fail = inspect_grounded_expr(
+                    provider,
+                    branch,
+                    cand_meta,
+                    solved_by_cpn,
+                    &mut b_blk,
+                    &mut b_conf,
+                    0,
+                );
+                if fail.is_none() && b_blk.is_none() {
+                    return None;
+                }
+                if first_failure.is_none() {
+                    first_failure = fail.or(b_blk);
+                }
+            }
+            first_failure
+        }
+    }
+}
+
+fn inspect_single_atom(
+    provider: &PortageProvider<'_>,
+    atom: &GroundedAtom,
+    cand_meta: &CandidateMeta,
+    solved_by_cpn: &HashMap<&Cpn, Vec<&CandidateMeta>>,
+    blocker_hit: &mut Option<SkipDiagnosis>,
+    conflict_hit: &mut Option<SkipDiagnosis>,
+    hops_left: u8,
+) -> Option<SkipDiagnosis> {
+    if provider.is_grounded_provided(atom) {
+        return None;
+    }
+    if atom.blocker.is_blocker() {
+        if blocker_hit.is_none()
+            && let Some(cands) = solved_by_cpn.get(&atom.cpn)
+            && let Some(hit) = cands.iter().find(|m| {
+                !(m.cpv.cpn() == cand_meta.cpv.cpn() && m.slot.slot == cand_meta.slot.slot)
+                    && meta_matches_atom(atom, m)
+            })
+        {
+            *blocker_hit = Some(SkipDiagnosis {
+                reason: "blocked by selected package".to_owned(),
+                required_atom: Some(atom.to_string()),
+                candidates: vec![format!("conflicts with {}", hit.cpv)],
+            });
+        }
+        return None;
+    }
+
+    if solved_by_cpn
+        .get(&atom.cpn)
+        .is_some_and(|list| list.iter().any(|m| meta_matches_atom(atom, m)))
+    {
+        return None;
+    }
+
+    // Not satisfied by solved universe: inspect repo candidates for `atom`.
+    let data = provider.data();
+    let mut visible_match: Option<(usize, std::rc::Rc<CandidateMeta>)> = None;
+    let mut rejected: Vec<(mortis_pms::Version, String)> = Vec::new();
+
+    if let Some(idxs) = data.repos.by_cpn.get(&atom.cpn) {
+        for &ri in idxs {
+            let p = &data.repos.packages[ri];
+            if !atom.matches_cpv(&p.cpv)
+                || !atom.matches_slot(&p.slot)
+                || !atom.matches_repo(Some(&p.repo))
+            {
+                continue;
+            }
+            let m = provider.cached_repo_meta(ri);
+            if let Some(tag) = &m.excluded {
+                let arch = data.config.var("ARCH");
+                rejected.push((
+                    p.cpv.version.clone(),
+                    format!(
+                        "{}::{} (masked by: {})",
+                        p.cpv,
+                        p.repo,
+                        format_short_exclusion(tag, arch)
+                    ),
+                ));
+            } else if !atom.matches_use(&m.eff_use.iuse_effective, &m.eff_use.enabled) {
+                rejected.push((
+                    p.cpv.version.clone(),
+                    format!("{}::{} (USE mismatch)", p.cpv, p.repo),
+                ));
+            } else if visible_match
+                .as_ref()
+                .is_none_or(|(_, bm)| p.cpv.version > bm.cpv.version)
+            {
+                visible_match = Some((ri, m));
+            }
+        }
+    }
+
+    if let Some((dep_ri, dep_meta)) = visible_match {
+        // A visible repo candidate satisfies `atom` — inspect 1 hop deeper or record conflict.
+        if hops_left > 0 {
+            let dep_pkg = &data.repos.packages[dep_ri];
+            for raw in [&dep_pkg.rdepend, &dep_pkg.depend, &dep_pkg.bdepend] {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(sub_expr) = parse_dep_expr(raw) {
+                    let sub_g = ground_dep_expr(&sub_expr, &dep_meta.eff_use.enabled);
+                    let mut sub_blk = None;
+                    let mut sub_conf = None;
+                    for sub in &sub_g {
+                        if let Some(sub_diag) = inspect_grounded_expr(
+                            provider,
+                            sub,
+                            &dep_meta,
+                            solved_by_cpn,
+                            &mut sub_blk,
+                            &mut sub_conf,
+                            hops_left - 1,
+                        ) {
+                            let mut cands = vec![format!(
+                                "via {}::{} requiring {}",
+                                dep_pkg.cpv,
+                                dep_pkg.repo,
+                                sub_diag.required_atom.as_deref().unwrap_or("dependency")
+                            )];
+                            cands.extend(sub_diag.candidates);
+                            return Some(SkipDiagnosis {
+                                reason: sub_diag.reason,
+                                required_atom: Some(atom.to_string()),
+                                candidates: cands,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if conflict_hit.is_none()
+            && let Some(selected) = solved_by_cpn.get(&atom.cpn).and_then(|v| v.first())
+        {
+            *conflict_hit = Some(SkipDiagnosis {
+                reason: "conflicts with selected version".to_owned(),
+                required_atom: Some(atom.to_string()),
+                candidates: vec![format!("selected {} does not satisfy {atom}", selected.cpv)],
+            });
+        }
+        return None;
+    }
+
+    // No visible repo candidate satisfies `atom`: crisp root cause!
+    rejected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut details: Vec<String> = Vec::new();
+    for (_, text) in rejected {
+        if !details.contains(&text) {
+            details.push(text);
+            if details.len() >= MAX_CANDIDATE_DETAILS {
+                break;
+            }
+        }
+    }
+    if details.is_empty() {
+        details.push("no matching ebuild in repositories".to_owned());
+    }
+    Some(SkipDiagnosis {
+        reason: "unsatisfied dependency".to_owned(),
+        required_atom: Some(atom.to_string()),
+        candidates: details,
+    })
+}
+
+fn diagnose_reverse_constraints(
+    provider: &PortageProvider<'_>,
+    solved: &SolveOutput,
+    solved_by_slot: &HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)>,
+    cur_meta: &CandidateMeta,
+    cand_meta: &CandidateMeta,
+) -> Option<SkipDiagnosis> {
+    let data = provider.data();
+    let cand_cpn = cand_meta.cpv.cpn();
+
+    // 1. Check installed VDB bound sub-slot holdbacks (e.g. orphaned VDB pinning old sub-slot).
+    for b in &provider.subslot_bindings {
+        if b.dep_cpn != cand_cpn || b.dep_slot != cand_meta.slot.slot {
+            continue;
+        }
+        if b.bound_subslot == cand_meta.slot.effective_subslot() {
+            continue;
+        }
+        let owner_key = (b.vdb_cpn.clone(), b.vdb_slot.clone());
+        if let Some((_, _, owner_meta)) = solved_by_slot.get(&owner_key)
+            && owner_meta.is_vdb
+        {
+            let vdb = &data.vdb.packages[b.vdb_idx];
+            return Some(SkipDiagnosis {
+                reason: "held back by installed sub-slot dependency".to_owned(),
+                required_atom: Some(format!("{}:{}/{}=", b.dep_cpn, b.dep_slot, b.bound_subslot)),
+                candidates: vec![format!(
+                    "installed {} binds sub-slot {}",
+                    vdb.cpv, b.bound_subslot
+                )],
+            });
+        }
+    }
+
+    // 2. Check resolved deps of selected actions pinning below `cand_meta` or blocking it.
+    for (sid, deps) in &solved.resolved_deps {
+        let Some(owner) = solved.metas.get(sid) else {
+            continue;
+        };
+        if owner.cpv.cpn() == cand_cpn && owner.slot.slot == cand_meta.slot.slot {
+            continue;
+        }
+        let owner_label = owner.cpv.to_string();
+        for (_, atom) in deps {
+            if let Some(diag) =
+                check_reverse_atom(atom, &cand_cpn, &owner_label, false, cur_meta, cand_meta)
+            {
+                return Some(diag);
+            }
+        }
+    }
+
+    // 3. Check installed VDB packages that stayed installed and declare a
+    //    version upper bound or blocker rejecting `cand_meta`.
+    for (_, _, owner) in solved_by_slot.values() {
+        if !owner.is_vdb {
+            continue;
+        }
+        if owner.cpv.cpn() == cand_cpn && owner.slot.slot == cand_meta.slot.slot {
+            continue;
+        }
+        let Some(vdb) = data.vdb.find(&owner.cpv) else {
+            continue;
+        };
+        let owner_label = vdb.cpv.to_string();
+        for raw in [&vdb.rdepend, &vdb.idepend, &vdb.pdepend] {
+            if !raw.contains(&cand_cpn.package) {
+                continue;
+            }
+            let Ok(expr) = parse_dep_expr(raw) else {
+                continue;
+            };
+            let grounded = ground_dep_expr(&expr, &owner.eff_use.enabled);
+            if let Some(diag) =
+                find_vdb_reverse_constraint(&grounded, &owner_label, &cand_cpn, cur_meta, cand_meta)
+            {
+                return Some(diag);
+            }
+        }
+    }
+    None
+}
+
+fn find_vdb_reverse_constraint(
+    exprs: &[GroundedExpr],
+    owner_label: &str,
+    cand_cpn: &Cpn,
+    cur_meta: &CandidateMeta,
+    cand_meta: &CandidateMeta,
+) -> Option<SkipDiagnosis> {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::AllOf(v) => {
+                if let Some(d) =
+                    find_vdb_reverse_constraint(v, owner_label, cand_cpn, cur_meta, cand_meta)
+                {
+                    return Some(d);
+                }
+            }
+            GroundedExpr::Atom(atom) => {
+                if let Some(d) =
+                    check_reverse_atom(atom, cand_cpn, owner_label, true, cur_meta, cand_meta)
+                {
+                    return Some(d);
+                }
+            }
+            GroundedExpr::AnyOf(_) => {}
+        }
+    }
+    None
+}
+
+fn meta_matches_atom(atom: &GroundedAtom, m: &CandidateMeta) -> bool {
+    atom.matches_full(
+        &m.cpv,
+        &m.slot,
+        (!m.repo.is_empty()).then_some(m.repo.as_str()),
+        &m.eff_use.iuse_effective,
+        &m.eff_use.enabled,
+    )
+}
+
+fn check_reverse_atom(
+    atom: &GroundedAtom,
+    cand_cpn: &Cpn,
+    owner_label: &str,
+    from_vdb: bool,
+    cur_meta: &CandidateMeta,
+    cand_meta: &CandidateMeta,
+) -> Option<SkipDiagnosis> {
+    if atom.cpn != *cand_cpn {
+        return None;
+    }
+    let scope = if from_vdb { "installed " } else { "" };
+    if atom.blocker.is_blocker() {
+        if meta_matches_atom(atom, cand_meta) {
+            return Some(SkipDiagnosis {
+                reason: if from_vdb {
+                    "blocked by installed package"
+                } else {
+                    "blocked by selected package"
+                }
+                .to_owned(),
+                required_atom: Some(atom.to_string()),
+                candidates: vec![format!("declared by {scope}{owner_label}")],
+            });
+        }
+    } else if meta_matches_atom(atom, cur_meta) && !meta_matches_atom(atom, cand_meta) {
+        return Some(SkipDiagnosis {
+            reason: if from_vdb {
+                "held back by installed dependency constraint"
+            } else {
+                "held back by dependency constraint"
+            }
+            .to_owned(),
+            required_atom: Some(atom.to_string()),
+            candidates: vec![format!("required by {scope}{owner_label}")],
+        });
+    }
+    None
+}
+
+fn format_short_exclusion(tag: &ExclusionTag, arch: Option<&str>) -> String {
+    match tag {
+        ExclusionTag::Keyword { missing } => {
+            if missing.iter().any(|k| k == "**") {
+                return "missing keyword".to_owned();
+            }
+            if let Some(arch) = arch.filter(|a| !a.is_empty()) {
+                let tilde = format!("~{arch}");
+                if missing.iter().any(|k| k == &tilde) {
+                    return format!("{tilde} keyword");
+                }
+                if missing.iter().any(|k| k == arch) {
+                    return format!("{arch} keyword");
+                }
+            }
+            format!("{} keyword", missing.join(", "))
+        }
+        ExclusionTag::Masked { atom } => format!("package.mask ({atom})"),
+        ExclusionTag::License { missing } => format!("{} license", missing.join(", ")),
+        ExclusionTag::RequiredUse { expr } => format!("REQUIRED_USE ({expr})"),
+        ExclusionTag::BinpkgUseMismatch { flags } => {
+            format!("binpkg USE mismatch ({})", flags.join(", "))
+        }
+        ExclusionTag::UsepkgOnly => "--usepkgonly".to_owned(),
+        ExclusionTag::ForceRebuild { why } => (*why).to_owned(),
+        ExclusionTag::InvalidMetadata { detail } => detail.clone(),
+    }
+}

@@ -8,8 +8,8 @@ use std::fs;
 use std::path::Path;
 
 use common::{EcoBuilder, req};
-use mortis_plan::{PlanSource, SignaturePolicy};
-use mortis_solver::{Engine, NativePlanSource, SolverConfig};
+use mortis_plan::{ActionKind, PlanSource, SignaturePolicy};
+use mortis_solver::{Engine, FetchPlanner, NativePlanSource, SolverConfig};
 use mortis_store::config::BinrepoConfig;
 
 #[test]
@@ -95,6 +95,47 @@ fn native_plan_source_fetch_manifest_parity() {
     let mut r = req(&["app-misc/alpha", "app-misc/hybrid-live"]);
     r.getbinpkg = true;
     let manifest = Engine::build_manifest_loaded(&data, &r).unwrap();
+
+    // Parity: building a FetchManifest from an already-resolved ResolvePlan via
+    // `Engine::build_manifest_for_plan` and `FetchPlanner` matches `build_manifest_loaded`.
+    let plan = Engine::resolve_loaded(&data, &r);
+    assert!(plan.is_resolved());
+    let from_plan = Engine::build_manifest_for_plan(&data, &plan).unwrap();
+    assert_eq!(from_plan, manifest);
+
+    // Per-action manifest via reusable `FetchPlanner` returns only that action's
+    // distfiles or remote binpkg.
+    let mut planner = FetchPlanner::new(&data);
+    let beta_action = plan
+        .actions
+        .iter()
+        .find(|a| a.cpv == "app-misc/beta-2.0")
+        .unwrap();
+    let beta_manifest = planner.manifest_for_action(beta_action).unwrap();
+    assert_eq!(beta_manifest.distfiles.len(), 2);
+    assert!(beta_manifest.binpkgs.is_empty());
+    assert!(
+        beta_manifest
+            .distfiles
+            .iter()
+            .all(|d| d.owners == ["app-misc/beta-2.0::gentoo"])
+    );
+
+    let delta_action = plan
+        .actions
+        .iter()
+        .find(|a| a.cpv == "dev-libs/delta-1.0" && a.kind == ActionKind::Binpkg)
+        .unwrap();
+    let delta_manifest = Engine::build_manifest_for_action(&data, delta_action).unwrap();
+    assert!(delta_manifest.distfiles.is_empty());
+    assert_eq!(delta_manifest.binpkgs.len(), 1);
+    assert_eq!(delta_manifest.binpkgs[0].cpv, "dev-libs/delta-1.0");
+    assert_eq!(delta_manifest.binpkgs[0].build_id, Some(3));
+
+    // Unsat plans fail cleanly in `build_manifest_for_plan`.
+    let unsat = Engine::resolve_loaded(&data, &req(&["app-misc/nonexistent"]));
+    assert!(!unsat.is_resolved());
+    assert!(Engine::build_manifest_for_plan(&data, &unsat).is_err());
 
     assert_eq!(
         manifest.settings.local_mirrors,

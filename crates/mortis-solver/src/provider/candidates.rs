@@ -70,7 +70,7 @@ impl PortageProvider<'_> {
         meta
     }
 
-    pub(super) fn cached_repo_meta(&self, repo_idx: usize) -> Rc<CandidateMeta> {
+    pub(crate) fn cached_repo_meta(&self, repo_idx: usize) -> Rc<CandidateMeta> {
         if let Some(m) = self.state.borrow().repo_meta_cache.get(&repo_idx) {
             return Rc::clone(m);
         }

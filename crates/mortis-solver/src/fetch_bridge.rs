@@ -12,14 +12,15 @@ use std::path::{Path, PathBuf};
 
 use mortis_kernel::{Effect, EffectKey, EffectPlan};
 use mortis_plan::{
-    Binpkg, Digests, Distfile, FetchManifest, PlanError, Restrict, SCHEMA_VERSION, Settings,
-    SignaturePolicy,
+    ActionKind, Binpkg, Digests, Distfile, FetchManifest, PlanError, PlannedAction, ResolvePlan,
+    Restrict, SCHEMA_VERSION, Settings, SignaturePolicy,
 };
-use mortis_pms::{Cpn, DepExpr, SrcUriEntry, SrcUriRestrict};
+use mortis_pms::{Cpn, Cpv, DepExpr, SrcUriEntry, SrcUriRestrict};
 use mortis_store::cache::RepoPkg;
 use mortis_store::config::{BinrepoConfig, PortageConfig};
 use mortis_store::manifest::parse_manifest;
 use mortis_store::packages::BinpkgEntry;
+use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 
 use crate::dag::OrderedPlan;
 use crate::intern::SolvableEntry;
@@ -86,6 +87,172 @@ pub(crate) fn collect_src_uri_filenames(
             }
         }
     }
+}
+
+/// Reusable planner that builds [`FetchManifest`]s for a whole [`ResolvePlan`]
+/// or individual [`PlannedAction`]s from already-loaded [`SolverData`] without
+/// re-reading Portage config or re-running SAT resolution.
+#[derive(Debug)]
+pub struct FetchPlanner<'a> {
+    data: &'a SolverData,
+    evaluator: UseEvaluator,
+    repo_locations: HashMap<&'a str, &'a Path>,
+    manifest_cache: ManifestCache,
+}
+
+impl<'a> FetchPlanner<'a> {
+    /// Creates a planner backed by `data` with a shared `Manifest` cache and
+    /// pre-indexed [`UseEvaluator`].
+    pub fn new(data: &'a SolverData) -> Self {
+        let evaluator = UseEvaluator::new(&data.config);
+        let repo_locations = data
+            .config
+            .repos
+            .iter()
+            .map(|r| (r.name.as_str(), r.location.as_path()))
+            .collect();
+        Self {
+            data,
+            evaluator,
+            repo_locations,
+            manifest_cache: HashMap::new(),
+        }
+    }
+
+    /// Builds a [`FetchManifest`] containing only the distfiles or remote
+    /// binpkg required for a single [`PlannedAction`].
+    pub fn manifest_for_action(
+        &mut self,
+        action: &PlannedAction,
+    ) -> Result<FetchManifest, PlanError> {
+        let mut distfile_plan: EffectPlan<DistfileEffect> = EffectPlan::default();
+        let mut binpkgs: Vec<Binpkg> = Vec::new();
+        self.collect_action(action, &mut distfile_plan, &mut binpkgs)?;
+        Ok(FetchManifest {
+            schema_version: SCHEMA_VERSION,
+            settings: build_settings(&self.data.config),
+            distfiles: distfile_plan
+                .into_effects()
+                .into_iter()
+                .map(|e| e.0)
+                .collect(),
+            binpkgs,
+        })
+    }
+
+    /// Builds one deduplicated [`FetchManifest`] across all actions in `plan`.
+    pub fn manifest_for_plan(&mut self, plan: &ResolvePlan) -> Result<FetchManifest, PlanError> {
+        if !plan.is_resolved() {
+            let detail = plan
+                .conflict
+                .as_ref()
+                .map(|c| format!("{}\n{}", c.summary, c.explanation))
+                .unwrap_or_else(|| "unsatisfiable dependencies".to_owned());
+            return Err(PlanError::Source(format!(
+                "dependency resolution failed: {detail}"
+            )));
+        }
+        let mut distfile_plan: EffectPlan<DistfileEffect> = EffectPlan::default();
+        let mut binpkgs: Vec<Binpkg> = Vec::new();
+        for action in &plan.actions {
+            self.collect_action(action, &mut distfile_plan, &mut binpkgs)?;
+        }
+        Ok(FetchManifest {
+            schema_version: SCHEMA_VERSION,
+            settings: build_settings(&self.data.config),
+            distfiles: distfile_plan
+                .into_effects()
+                .into_iter()
+                .map(|e| e.0)
+                .collect(),
+            binpkgs,
+        })
+    }
+
+    fn collect_action(
+        &mut self,
+        action: &PlannedAction,
+        distfile_plan: &mut EffectPlan<DistfileEffect>,
+        binpkgs: &mut Vec<Binpkg>,
+    ) -> Result<(), PlanError> {
+        match action.kind {
+            ActionKind::Uninstall => Ok(()),
+            ActionKind::Ebuild => {
+                let cpv: Cpv = action.cpv.parse().map_err(|e| {
+                    PlanError::Source(format!("invalid CPV '{}' in plan: {e}", action.cpv))
+                })?;
+                let pkg = self
+                    .data
+                    .repos
+                    .find(&cpv, action.repo.as_deref())
+                    .or_else(|| self.data.repos.find(&cpv, None))
+                    .ok_or_else(|| {
+                        PlanError::Source(format!(
+                            "ebuild {} not found in loaded repositories",
+                            action.cpv
+                        ))
+                    })?;
+                let enabled = self.evaluator.eval_use(&PkgMeta::from(pkg)).enabled;
+                collect_ebuild_distfiles(
+                    &self.data.config,
+                    pkg,
+                    &enabled,
+                    &self.repo_locations,
+                    &mut self.manifest_cache,
+                    distfile_plan,
+                )
+            }
+            ActionKind::Binpkg => {
+                let cpv: Cpv = action.cpv.parse().map_err(|e| {
+                    PlanError::Source(format!("invalid CPV '{}' in plan: {e}", action.cpv))
+                })?;
+                let pkg = find_binpkg_for_action(self.data, &cpv, action).ok_or_else(|| {
+                    PlanError::Source(format!(
+                        "binary package {} not found in loaded binpkg index",
+                        action.cpv
+                    ))
+                })?;
+                if pkg.is_remote {
+                    binpkgs.push(build_remote_binpkg(&self.data.config, pkg)?);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn find_binpkg_for_action<'a>(
+    data: &'a SolverData,
+    cpv: &Cpv,
+    action: &PlannedAction,
+) -> Option<&'a BinpkgEntry> {
+    let want_remote = action.download_size > 0;
+    let mut matches: Vec<&BinpkgEntry> = data
+        .binpkgs
+        .get(&cpv.cpn())
+        .filter(|p| {
+            p.cpv == *cpv
+                && p.slot.slot == action.slot
+                && p.build_id == action.build_id
+                && action
+                    .repo
+                    .as_deref()
+                    .is_none_or(|r| p.repo.is_empty() || p.repo == r)
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort_by_key(|p| {
+        let use_mismatch = action
+            .use_flags
+            .iter()
+            .any(|u| !u.removed && u.enabled != p.use_enabled.contains(&u.name));
+        let remote_mismatch = p.is_remote != want_remote;
+        let repo_mismatch = action.repo.as_deref().is_some_and(|r| p.repo != r);
+        (use_mismatch, remote_mismatch, repo_mismatch)
+    });
+    matches.into_iter().next()
 }
 
 /// Builds a [`FetchManifest`] from a resolved [`OrderedPlan`] and [`SolverData`].

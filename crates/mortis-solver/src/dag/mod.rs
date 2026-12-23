@@ -7,13 +7,16 @@ mod graph;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mortis_plan::{
-    ActionKind, BlockerKind, ChangeKind, ConflictReport, PlannedAction, PlannedBlocker,
-    UseFlagState,
+    ActionKind, BlockerKind, ChangeKind, ConflictReport, DepEdgeKind, PlannedAction,
+    PlannedBlocker, PlannedDep, RebuildCause, SkippedUpdate, UseFlagState,
 };
 use mortis_pms::{Blocker, Cpn, Cpv, Slot, parse_dep_expr};
 use mortis_store::vdb::VdbPkg;
 use resolvo::SolvableId;
 
+use crate::diagnostics::{
+    WorldMatcher, compute_keyword_tag, compute_rebuild_causes, compute_skipped_updates,
+};
 use crate::intern::SolvableEntry;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
@@ -27,6 +30,10 @@ pub(crate) struct OrderedPlan {
     pub(crate) blockers: Vec<PlannedBlocker>,
     /// Non-fatal warnings (e.g. broken `RDEPEND` cycles).
     pub(crate) warnings: Vec<String>,
+    /// Higher visible updates skipped during `-u`.
+    pub(crate) skipped_updates: Vec<SkippedUpdate>,
+    /// Upstream sub-slot changes triggering `ChangeKind::SlotRebuild` actions.
+    pub(crate) rebuild_causes: Vec<RebuildCause>,
     /// Backing `SolvableEntry` for each action index (`None` for `Uninstall`).
     pub(crate) action_sources: Vec<Option<SolvableEntry>>,
     /// Effective USE enabled set for each action index (for `NativePlanSource`).
@@ -74,6 +81,30 @@ impl EdgeKind {
             Self::Pdepend => "PDEPEND",
             Self::SoftBlocker => "!blocker",
         }
+    }
+
+    fn to_plan_dep_kind(self) -> DepEdgeKind {
+        match self {
+            Self::HardBlocker => DepEdgeKind::HardBlocker,
+            Self::Bdepend => DepEdgeKind::Bdepend,
+            Self::Depend => DepEdgeKind::Depend,
+            Self::Idepend => DepEdgeKind::Idepend,
+            Self::Rdepend | Self::RdependSlotOp => DepEdgeKind::Rdepend,
+            Self::Pdepend => DepEdgeKind::Pdepend,
+            Self::SoftBlocker => DepEdgeKind::SoftBlocker,
+        }
+    }
+}
+
+fn dep_edge_rank(kind: DepEdgeKind) -> u8 {
+    match kind {
+        DepEdgeKind::HardBlocker => 0,
+        DepEdgeKind::Bdepend => 1,
+        DepEdgeKind::Depend => 2,
+        DepEdgeKind::Idepend => 3,
+        DepEdgeKind::Rdepend => 4,
+        DepEdgeKind::Pdepend => 5,
+        DepEdgeKind::SoftBlocker => 6,
     }
 }
 
@@ -123,6 +154,7 @@ pub(crate) fn order_plan(
         );
     }
 
+    let world = WorldMatcher::new(provider);
     let mut nodes: Vec<ActionNode> = Vec::new();
     let mut slot_to_node: HashMap<(Cpn, String), usize> = HashMap::new();
     let mut manifest_sizes: HashMap<(String, Cpn), BTreeMap<String, u64>> = HashMap::new();
@@ -166,6 +198,24 @@ pub(crate) fn order_plan(
         let use_flags = compute_use_flag_states(meta, old_vdb);
         let deps = solved.resolved_deps.get(sid).cloned().unwrap_or_default();
         let repo_opt = (!meta.repo.is_empty()).then(|| meta.repo.clone());
+        let old_repo = old_vdb.and_then(|v| (!v.repo.is_empty()).then(|| v.repo.clone()));
+        let keyword_tag = compute_keyword_tag(provider, entry);
+        let in_world = world.is_in_world(&meta.cpv, &meta.slot, repo_opt.as_deref());
+        let in_system = world.is_in_system(&meta.cpv, &meta.slot, repo_opt.as_deref());
+        let (defined_phases, ebuild_path) = match *entry {
+            SolvableEntry::Ebuild { repo_idx, .. } => {
+                let pkg = &data.repos.packages[repo_idx];
+                (
+                    pkg.defined_phases.clone(),
+                    data.repos.ebuild_path(&data.config, pkg),
+                )
+            }
+            SolvableEntry::Binpkg { binpkg_idx, .. } => (
+                data.binpkgs.packages[binpkg_idx].defined_phases.clone(),
+                None,
+            ),
+            SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => (Vec::new(), None),
+        };
         let download_size =
             estimate_download_size(provider, entry, &meta.eff_use.enabled, &mut manifest_sizes);
 
@@ -174,18 +224,18 @@ pub(crate) fn order_plan(
             change,
             cpv: meta.cpv.to_string(),
             old_cpv: old_vdb.map(|v| v.cpv.to_string()),
-            old_repo: None,
+            old_repo,
             slot: meta.slot.slot.clone(),
             subslot: meta.slot.subslot.clone(),
             repo: repo_opt,
             build_id: meta.build_id,
             use_flags,
             download_size,
-            keyword_tag: None,
-            in_world: false,
-            in_system: false,
-            defined_phases: Vec::new(),
-            ebuild_path: None,
+            keyword_tag,
+            in_world,
+            in_system,
+            defined_phases,
+            ebuild_path,
             deps: Vec::new(),
         };
 
@@ -261,6 +311,7 @@ pub(crate) fn order_plan(
                         vdb,
                         &vdb_eff_iuse,
                         bkind,
+                        &world,
                         &mut uninstall_by_vdb,
                         &mut nodes,
                     );
@@ -344,6 +395,7 @@ pub(crate) fn order_plan(
                         vdb,
                         &vdb_eff_iuse,
                         bkind,
+                        &world,
                         &mut uninstall_by_vdb,
                         &mut nodes,
                     );
@@ -434,21 +486,52 @@ pub(crate) fn order_plan(
     graph::break_cycles(&nodes, &mut edges, &mut warnings)?;
     let order = graph::topo_sort_deterministic(&nodes, &edges);
 
+    let mut old_to_new = vec![0usize; n];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        old_to_new[old_idx] = new_idx;
+    }
+
     let mut actions = Vec::with_capacity(n);
     let mut action_sources = Vec::with_capacity(n);
     let mut action_enabled_use = Vec::with_capacity(n);
     let mut slots_vec: Vec<Option<ActionNode>> = nodes.into_iter().map(Some).collect();
-    for idx in order {
-        let node = slots_vec[idx].take().unwrap();
+    for old_idx in order {
+        let mut node = slots_vec[old_idx].take().unwrap();
+        let mut dep_map: BTreeMap<(usize, u8), (DepEdgeKind, bool)> = BTreeMap::new();
+        for e in &edges[old_idx] {
+            if !e.active {
+                continue;
+            }
+            let target_index = old_to_new[e.prereq];
+            let kind = e.kind.to_plan_dep_kind();
+            let key = (target_index, dep_edge_rank(kind));
+            dep_map
+                .entry(key)
+                .and_modify(|(_, sat)| *sat &= e.vdb_satisfied)
+                .or_insert((kind, e.vdb_satisfied));
+        }
+        node.action.deps = dep_map
+            .into_iter()
+            .map(|((target_index, _), (kind, satisfied_by_vdb))| PlannedDep {
+                target_index,
+                kind,
+                satisfied_by_vdb,
+            })
+            .collect();
         actions.push(node.action);
         action_sources.push(node.source);
         action_enabled_use.push(node.eff_use);
     }
 
+    let rebuild_causes = compute_rebuild_causes(provider, solved, &solved_by_slot);
+    let skipped_updates = compute_skipped_updates(provider, solved, &solved_by_slot, &sorted_slots);
+
     Ok(OrderedPlan {
         actions,
         blockers,
         warnings,
+        skipped_updates,
+        rebuild_causes,
         action_sources,
         action_enabled_use,
     })
@@ -512,28 +595,32 @@ fn ensure_uninstall_node(
     vdb: &VdbPkg,
     vdb_eff_iuse: &BTreeSet<String>,
     bkind: BlockerKind,
+    world: &WorldMatcher,
     uninstall_by_vdb: &mut HashMap<usize, usize>,
     nodes: &mut Vec<ActionNode>,
 ) -> usize {
     let idx = *uninstall_by_vdb.entry(vdb_idx).or_insert_with(|| {
         let uidx = nodes.len();
+        let repo_opt = (!vdb.repo.is_empty()).then(|| vdb.repo.clone());
+        let in_world = world.is_in_world(&vdb.cpv, &vdb.slot, repo_opt.as_deref());
+        let in_system = world.is_in_system(&vdb.cpv, &vdb.slot, repo_opt.as_deref());
         nodes.push(ActionNode {
             action: PlannedAction {
                 kind: ActionKind::Uninstall,
                 change: ChangeKind::Uninstall,
                 cpv: vdb.cpv.to_string(),
                 old_cpv: Some(vdb.cpv.to_string()),
-                old_repo: None,
+                old_repo: repo_opt.clone(),
                 slot: vdb.slot.slot.clone(),
                 subslot: vdb.slot.subslot.clone(),
-                repo: (!vdb.repo.is_empty()).then(|| vdb.repo.clone()),
+                repo: repo_opt,
                 build_id: vdb.build_id,
                 use_flags: Vec::new(),
                 download_size: 0,
                 keyword_tag: None,
-                in_world: false,
-                in_system: false,
-                defined_phases: Vec::new(),
+                in_world,
+                in_system,
+                defined_phases: vdb.defined_phases.clone(),
                 ebuild_path: None,
                 deps: Vec::new(),
             },
@@ -603,6 +690,7 @@ fn compute_use_flag_states(meta: &CandidateMeta, old_vdb: Option<&VdbPkg>) -> Ve
             masked: in_cur && meta.eff_use.masked.contains(name),
         });
     }
+    out.sort_by(|a, b| b.enabled.cmp(&a.enabled).then_with(|| a.name.cmp(&b.name)));
     out
 }
 

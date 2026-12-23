@@ -16,23 +16,26 @@
 
 mod conflict;
 mod dag;
+mod diagnostics;
 mod fetch_bridge;
 mod intern;
 mod model;
 mod provider;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use mortis_plan::{
-    FetchManifest, PlanError, PlanSource, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus,
-    Resolver, SCHEMA_VERSION,
+    FetchManifest, PlanError, PlanSource, PlannedAction, ResolvePlan, ResolveRequest, ResolveStats,
+    ResolveStatus, Resolver, SCHEMA_VERSION,
 };
 use mortis_store::cache::load_repos;
 use mortis_store::config::{LoadOptions, PortageConfig};
 use mortis_store::packages::load_binpkgs;
 use mortis_store::vdb::load_vdb;
 
+pub use fetch_bridge::FetchPlanner;
 pub use provider::SolverData;
 
 /// Host paths and repository overrides for native resolution.
@@ -137,6 +140,25 @@ impl Engine {
         let ordered = ordered.expect("resolved plan carries ordered actions");
         fetch_bridge::build_fetch_manifest(data, &ordered)
     }
+
+    /// Builds a deduplicated [`FetchManifest`] for an already-resolved
+    /// [`ResolvePlan`] using an already-loaded [`SolverData`] snapshot
+    /// (zero re-loading or re-solving).
+    pub fn build_manifest_for_plan(
+        data: &SolverData,
+        plan: &ResolvePlan,
+    ) -> Result<FetchManifest, PlanError> {
+        FetchPlanner::new(data).manifest_for_plan(plan)
+    }
+
+    /// Builds a [`FetchManifest`] for one [`PlannedAction`] using an
+    /// already-loaded [`SolverData`] snapshot.
+    pub fn build_manifest_for_action(
+        data: &SolverData,
+        action: &PlannedAction,
+    ) -> Result<FetchManifest, PlanError> {
+        FetchPlanner::new(data).manifest_for_action(action)
+    }
 }
 
 impl Resolver for Engine {
@@ -199,6 +221,9 @@ fn resolve_internal(
         repo_pkgs: data.repos.len() + data.binpkgs.len(),
     };
 
+    let use_expand = split_config_tokens(&data.config, "USE_EXPAND");
+    let use_expand_hidden = split_config_tokens(&data.config, "USE_EXPAND_HIDDEN");
+
     if request.targets.is_empty() {
         return (
             ResolvePlan {
@@ -211,13 +236,15 @@ fn resolve_internal(
                 stats,
                 skipped_updates: Vec::new(),
                 rebuild_causes: Vec::new(),
-                use_expand: Vec::new(),
-                use_expand_hidden: Vec::new(),
+                use_expand,
+                use_expand_hidden,
             },
             Some(dag::OrderedPlan {
                 actions: Vec::new(),
                 blockers: Vec::new(),
                 warnings: Vec::new(),
+                skipped_updates: Vec::new(),
+                rebuild_causes: Vec::new(),
                 action_sources: Vec::new(),
                 action_enabled_use: Vec::new(),
             }),
@@ -240,10 +267,10 @@ fn resolve_internal(
                 warnings,
                 conflict: None,
                 stats,
-                skipped_updates: Vec::new(),
-                rebuild_causes: Vec::new(),
-                use_expand: Vec::new(),
-                use_expand_hidden: Vec::new(),
+                skipped_updates: ordered.skipped_updates.clone(),
+                rebuild_causes: ordered.rebuild_causes.clone(),
+                use_expand,
+                use_expand_hidden,
             };
             (plan, Some(ordered))
         }
@@ -261,11 +288,24 @@ fn resolve_internal(
                     stats,
                     skipped_updates: Vec::new(),
                     rebuild_causes: Vec::new(),
-                    use_expand: Vec::new(),
-                    use_expand_hidden: Vec::new(),
+                    use_expand,
+                    use_expand_hidden,
                 },
                 None,
             )
         }
     }
+}
+
+fn split_config_tokens(config: &PortageConfig, key: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    if let Some(raw) = config.var(key) {
+        for tok in raw.split_whitespace() {
+            if seen.insert(tok) {
+                out.push(tok.to_owned());
+            }
+        }
+    }
+    out
 }

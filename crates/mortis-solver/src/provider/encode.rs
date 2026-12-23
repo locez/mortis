@@ -93,7 +93,7 @@ impl PortageProvider<'_> {
         Ok(())
     }
 
-    pub(super) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, String> {
+    pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, String> {
         if let Ok(atom) = raw.parse::<DepAtom>() {
             return Ok(atom);
         }
@@ -129,7 +129,7 @@ impl PortageProvider<'_> {
         self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
     }
 
-    pub(super) fn is_grounded_provided(&self, atom: &GroundedAtom) -> bool {
+    pub(crate) fn is_grounded_provided(&self, atom: &GroundedAtom) -> bool {
         self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
     }
 

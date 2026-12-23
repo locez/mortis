@@ -286,6 +286,10 @@ impl PkgMut<'_> {
         self.0.properties = s.into();
         self
     }
+    pub(crate) fn defined_phases(&mut self, phases: &[&str]) -> &mut Self {
+        self.0.defined_phases = phases.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
 }
 
 pub(crate) struct VdbMut<'a>(pub(crate) &'a mut VdbPkg);
@@ -320,6 +324,10 @@ impl VdbMut<'_> {
         self.0.bdepend = s.into();
         self
     }
+    pub(crate) fn defined_phases(&mut self, phases: &[&str]) -> &mut Self {
+        self.0.defined_phases = phases.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
 }
 
 pub(crate) struct BinpkgMut<'a>(pub(crate) &'a mut BinpkgEntry);
@@ -348,6 +356,10 @@ impl BinpkgMut<'_> {
     }
     pub(crate) fn bdepend(&mut self, s: &str) -> &mut Self {
         self.0.bdepend = s.into();
+        self
+    }
+    pub(crate) fn defined_phases(&mut self, phases: &[&str]) -> &mut Self {
+        self.0.defined_phases = phases.iter().map(|s| (*s).to_owned()).collect();
         self
     }
     pub(crate) fn remote(
