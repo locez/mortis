@@ -38,13 +38,29 @@ fn check_rc_ignore_eperm(path: &Path, rc: libc::c_int) -> Result<(), MergeError>
         .ok_or_else(|| io_err(path, err))
 }
 
-/// Narrowly scoped POSIX `lchown(2)`; silently ignores `EPERM` when unprivileged.
+fn check_lchown_err(path: &Path, err: io::Error) -> Result<(), MergeError> {
+    matches!(err.raw_os_error(), Some(libc::EPERM | libc::EINVAL))
+        .then_some(())
+        .ok_or_else(|| io_err(path, err))
+}
+
+/// Narrowly scoped POSIX `lchown(2)`; skips when unprivileged (`geteuid != 0`)
+/// and degrades cleanly on `EPERM`/`EINVAL` (e.g. unmapped UID/GID in user
+/// namespaces), matching Portage `tarfile.chown` + `apply_permissions`.
 #[allow(unsafe_code)]
 pub(crate) fn lchown_best_effort(path: &Path, uid: u32, gid: u32) -> Result<(), MergeError> {
+    // SAFETY: `geteuid(2)` takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
     let c = c_path(path)?;
     // SAFETY: `c` is a valid NUL-terminated path; `lchown` does not follow symlinks.
     let rc = unsafe { libc::lchown(c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t) };
-    check_rc_ignore_eperm(path, rc)
+    if rc == 0 {
+        Ok(())
+    } else {
+        check_lchown_err(path, io::Error::last_os_error())
+    }
 }
 
 /// Narrowly scoped POSIX `utimensat(2)` with `AT_SYMLINK_NOFOLLOW` (ns precision).
@@ -190,10 +206,36 @@ fn glob_match(p: &[u8], t: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
     #[test]
     fn glob_match_handles_xattr_exclude_patterns() {
         assert!(super::glob_match(b"security.evm", b"security.evm"));
         assert!(super::glob_match(b"user.pax.*", b"user.pax.flags"));
         assert!(!super::glob_match(b"security.evm", b"security.capability"));
+    }
+
+    #[test]
+    fn lchown_best_effort_degrades_on_unprivileged_and_userns_einval() {
+        let path = std::env::temp_dir().join(format!("mortis-lchown-test-{}", std::process::id()));
+        fs::write(&path, b"x").unwrap();
+        let res = super::lchown_best_effort(&path, u32::MAX - 1, u32::MAX - 1);
+        let _ = fs::remove_file(&path);
+        assert!(res.is_ok(), "unexpected lchown error: {res:?}");
+
+        assert!(
+            super::check_lchown_err(Path::new("/x"), io::Error::from_raw_os_error(libc::EPERM))
+                .is_ok()
+        );
+        assert!(
+            super::check_lchown_err(Path::new("/x"), io::Error::from_raw_os_error(libc::EINVAL))
+                .is_ok()
+        );
+        assert!(
+            super::check_lchown_err(Path::new("/x"), io::Error::from_raw_os_error(libc::ENOENT))
+                .is_err()
+        );
     }
 }
