@@ -1,0 +1,8 @@
+DEFINED_PHASES=-
+EAPI=8
+IUSE=doc
+KEYWORDS=amd64
+RDEPEND=app-misc/beta app-misc/gamma app-misc/live
+SLOT=0
+SRC_URI=https://a.example/alpha-1.0.tar.gz https://b.example/alpha-1.0.tar.gz doc? ( https://a.example/alpha-doc-1.0.tar.gz ) https://a.example/get?id=7 -> alpha-data-1.0.bin https://a.example/common-1.tar.gz
+_md5_=9a0a8a696a3bb6ceb5c8b2f4e9f61066

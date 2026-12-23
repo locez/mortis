@@ -1,0 +1,7 @@
+DEFINED_PHASES=-
+EAPI=8
+KEYWORDS=amd64
+RESTRICT=mirror primaryuri
+SLOT=0
+SRC_URI=https://g1.example/gamma-1.0.tar.gz mirror://gnu/gamma/gamma-1.0.tar.gz https://g2.example/common-1.tar.gz
+_md5_=66ed80d798732072d1217b7929cffc55

@@ -1,0 +1,6 @@
+DEFINED_PHASES=-
+EAPI=8
+KEYWORDS=amd64
+SLOT=0
+SRC_URI=https://d.example/delta-1.0.tar.gz
+_md5_=55984b5eabaa4c315d894543452266bc

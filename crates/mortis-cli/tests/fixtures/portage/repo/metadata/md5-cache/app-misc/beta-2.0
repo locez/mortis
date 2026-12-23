@@ -1,0 +1,7 @@
+DEFINED_PHASES=-
+EAPI=8
+KEYWORDS=amd64
+RESTRICT=fetch
+SLOT=0
+SRC_URI=beta-2.0.zip fetch+https://beta.example/beta-free-2.0.tar.gz
+_md5_=a330768e768c052b212ff83cd6401a57
