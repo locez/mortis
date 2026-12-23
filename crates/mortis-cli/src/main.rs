@@ -1,24 +1,27 @@
-//! `mortis` command-line entry point and composition root: picks the plan
-//! source (Portage probe or file), wires the capability context (event
-//! sink, signature verifier) and the HTTP transport into the fetch engine,
-//! registers landed PKGDIR binpkgs with Portage, and maps the report to an
-//! exit status. No globals: everything flows from `fetch()`.
+//! `mortis` command-line entry point and composition root: dispatches
+//! `mortis resolve` (native `resolvo` solver via Cordis `Resolver` seam) and
+//! `mortis fetch` (Portage probe, native `NativePlanSource`, or plan file via
+//! `PlanSource` seam), wires capabilities through `mortis_kernel::weave`, and
+//! maps results to exit status. No globals.
 
 mod args;
 mod output;
 mod plan_file;
 mod probe;
+mod resolve_out;
 mod wiring;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use mortis_fetch::http::HttpTransport;
 use mortis_fetch::{Engine, EngineOptions};
-use mortis_plan::{FetchManifest, FetchReport, Outcome, PlanSource};
+use mortis_plan::{FetchManifest, FetchReport, Outcome, PlanSource, Resolver};
+use mortis_solver::{NativePlanSource, SolverConfig};
 
-use crate::args::{Command, FetchArgs, Output, PlanInput};
+use crate::args::{Command, FetchArgs, Output, PlanInput, ResolveArgs, SolverBackend};
 use crate::output::Rejected;
 use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
@@ -31,15 +34,12 @@ fn main() -> ExitCode {
         Ok(Command::Help) => print_stdout(args::USAGE),
         Ok(Command::Version) => print_stdout(concat!("mortis ", env!("CARGO_PKG_VERSION"))),
         Ok(Command::Fetch(args)) => {
-            let output = args.output;
-            fetch(args).unwrap_or_else(|err| {
-                eprintln!("mortis: {err}");
-                if output != Output::Human {
-                    let doc = serde_json::json!({"error": {"message": err}});
-                    let _ = writeln!(io::stdout().lock(), "{doc}");
-                }
-                1
-            })
+            let json_err = args.output != Output::Human;
+            fetch(args).unwrap_or_else(|err| report_error(&err, json_err))
+        }
+        Ok(Command::Resolve(args)) => {
+            let json_err = args.json;
+            resolve(args).unwrap_or_else(|err| report_error(&err, json_err))
         }
         Err(err) => {
             eprintln!("mortis: {err}\n(try `mortis --help`)");
@@ -49,25 +49,61 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
+fn report_error(err: &str, json: bool) -> u8 {
+    eprintln!("mortis: {err}");
+    if json {
+        let doc = serde_json::json!({"error": {"message": err}});
+        let _ = writeln!(io::stdout().lock(), "{doc}");
+    }
+    1
+}
+
 fn print_stdout(text: &str) -> u8 {
     let _ = writeln!(io::stdout().lock(), "{text}");
     0
 }
 
+/// Runs `mortis resolve`; returns 0 on resolved, 1 on UNSAT/error.
+fn resolve(args: ResolveArgs) -> Result<u8, String> {
+    let caps = wiring::resolve_capabilities(args.config).map_err(|e| e.to_string())?;
+    let resolver = caps
+        .inject::<Arc<dyn Resolver>>("resolve")
+        .map_err(|e| e.to_string())?;
+    let plan = resolver.resolve(&args.request).map_err(|e| e.to_string())?;
+    resolve_out::render(&plan, args.json)?;
+    Ok(if plan.is_resolved() { 0 } else { 1 })
+}
+
 /// Runs `mortis fetch`; returns the exit status.
 fn fetch(args: FetchArgs) -> Result<u8, String> {
-    let env = PortageEnv {
+    let mut env = PortageEnv {
         config_root: args.config_root.clone(),
         distdir: args.distdir.clone(),
         pkgdir: args.pkgdir.clone(),
         extra: Vec::new(),
     };
-    let source: Box<dyn PlanSource> = match &args.plan {
-        PlanInput::Probe(emerge_args) => Box::new(PortageProbe {
+    if let Some(root) = &args.root {
+        env.extra.push(("ROOT".to_owned(), root.clone().into()));
+    }
+    let source: Box<dyn PlanSource> = match (&args.plan, args.solver) {
+        (PlanInput::File(path), _) => Box::new(FilePlan(path.clone())),
+        (PlanInput::Probe(emerge_args), SolverBackend::Portage) => Box::new(PortageProbe {
             env: env.clone(),
             args: emerge_args.clone(),
         }),
-        PlanInput::File(path) => Box::new(FilePlan(path.clone())),
+        (PlanInput::Probe(emerge_args), SolverBackend::Native) => {
+            let base = SolverConfig {
+                config_root: args
+                    .config_root
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("/")),
+                root: args.root.clone().unwrap_or_else(|| PathBuf::from("/")),
+                repo_overrides: args.repo_overrides.clone(),
+            };
+            let (config, request) =
+                args::parse_native_fetch_args(emerge_args, base).map_err(|e| e.to_string())?;
+            Box::new(NativePlanSource::new(config, request))
+        }
     };
     let mut manifest = source.load().map_err(|e| e.to_string())?;
     if let Some(distdir) = args.distdir {

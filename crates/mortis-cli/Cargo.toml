@@ -1,6 +1,6 @@
 [package]
 name = "mortis-cli"
-description = "mortis: modern Gentoo Portage frontend (fetch)"
+description = "mortis: modern Gentoo Portage frontend (resolve & fetch)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ mortis-kernel.workspace = true
 mortis-plan.workspace = true
 mortis-store.workspace = true
 mortis-fetch.workspace = true
+mortis-solver.workspace = true
 lexopt.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

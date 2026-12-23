@@ -1,15 +1,15 @@
-//! Coeffect wiring for the fetch run: fibers that turn the plan's settings
-//! and the chosen output mode into the engine's optional capabilities
-//! (`Arc<dyn EventSink>`, `Arc<dyn SignatureVerifier>`), woven by the
-//! kernel in deterministic order. A fiber that cannot provide simply skips
-//! (clean degradation: silent engine / unverifiable signatures).
+//! Coeffect wiring for `mortis fetch` and `mortis resolve`: fibers that
+//! materialize capabilities (`Arc<dyn EventSink>`, `Arc<dyn SignatureVerifier>`,
+//! `Arc<dyn Resolver>`) through `mortis_kernel::weave` in deterministic order.
+//! Optional fetch fibers that cannot provide simply skip (clean degradation).
 
 use std::error::Error;
 use std::sync::Arc;
 
 use mortis_fetch::EventSink;
 use mortis_kernel::{CapId, Capabilities, Fiber, weave};
-use mortis_plan::{FetchManifest, SignaturePolicy};
+use mortis_plan::{FetchManifest, Resolver, SignaturePolicy};
+use mortis_solver::{Engine as SolverEngine, SolverConfig};
 use mortis_store::keyring::load_keyblocks;
 use mortis_store::signature::{PgpVerifier, SignatureVerifier};
 
@@ -19,7 +19,7 @@ use crate::output;
 /// Fiber error type.
 pub(crate) type WireError = Box<dyn Error + Send + Sync>;
 
-/// Builds the engine's capability context from the plan and output mode.
+/// Builds the fetch engine's capability context from the plan and output mode.
 pub(crate) fn capabilities(
     manifest: FetchManifest,
     output: Output,
@@ -29,6 +29,40 @@ pub(crate) fn capabilities(
     caps.provide(output)?;
     weave::<WireError>(&mut caps, &[&Progress, &Keyring])?;
     Ok(caps)
+}
+
+/// Builds the resolver's capability context from `SolverConfig`.
+pub(crate) fn resolve_capabilities(config: SolverConfig) -> Result<Capabilities, WireError> {
+    let mut caps = Capabilities::default();
+    caps.provide(config)?;
+    weave::<WireError>(&mut caps, &[&NativeResolver])?;
+    Ok(caps)
+}
+
+/// `SolverConfig` → `Arc<dyn Resolver>` (pure-Rust `mortis-solver` provider).
+struct NativeResolver;
+
+impl Fiber for NativeResolver {
+    type Error = WireError;
+
+    fn name(&self) -> &str {
+        "native-resolver"
+    }
+
+    fn provides(&self) -> Vec<CapId> {
+        vec![CapId::of::<Arc<dyn Resolver>>()]
+    }
+
+    fn requires(&self) -> Vec<CapId> {
+        vec![CapId::of::<SolverConfig>()]
+    }
+
+    fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
+        let config = caps.inject::<SolverConfig>(self.name())?.clone();
+        let resolver: Arc<dyn Resolver> = Arc::new(SolverEngine::new(config));
+        caps.provide(resolver)?;
+        Ok(())
+    }
 }
 
 /// `Output` → event sink (none for `--json`).
@@ -137,5 +171,12 @@ mod tests {
         assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
         let caps = capabilities(manifest(SignaturePolicy::IfPresent, None), Output::Human).unwrap();
         assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
+    }
+
+    #[test]
+    fn resolve_capabilities_provides_native_resolver() {
+        let caps = resolve_capabilities(SolverConfig::default()).unwrap();
+        assert!(caps.optional::<Arc<dyn Resolver>>().is_some());
+        assert!(caps.optional::<SolverConfig>().is_some());
     }
 }

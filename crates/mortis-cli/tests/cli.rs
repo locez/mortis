@@ -128,14 +128,22 @@ fn plan_json(dir: &Path, distfiles: Value) -> String {
 fn help_version_and_usage_errors() {
     let help = run(&["--help"], None);
     assert_eq!(help.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: mortis fetch"));
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(usage.contains("Usage: mortis resolve"), "{usage}");
+    assert!(usage.contains("mortis fetch"), "{usage}");
 
     let ver = run(&["--version"], None);
     assert_eq!(ver.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&ver.stdout).starts_with("mortis "));
 
-    let bad = run(&["fetch"], None);
-    assert_eq!(bad.status.code(), Some(2));
+    let bad_fetch = run(&["fetch"], None);
+    assert_eq!(bad_fetch.status.code(), Some(2));
+
+    let bad_resolve = run(&["resolve"], None);
+    assert_eq!(bad_resolve.status.code(), Some(2));
+
+    let bad_mix = run(&["fetch", "--native", "--plan", "x.json"], None);
+    assert_eq!(bad_mix.status.code(), Some(2));
 }
 
 #[test]
