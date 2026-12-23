@@ -1,7 +1,18 @@
-//! Portage-compatible advisory locks (`<file>.portage_lockfile`, `lockf`).
+//! Portage-compatible advisory locks (`locks.py` `lockfile(path,
+//! wantnewlockfile=True)`): the lock lives in `<dir>/.<name>.portage_lockfile`,
+//! is created `0660` (group `portage` when it exists), held with an
+//! exclusive whole-file `fcntl` record lock, and unlinked on release.
+//!
+//! Linux open-file-description (OFD) locks are used: they conflict with the
+//! classic POSIX `lockf` locks Portage takes from other processes, and —
+//! unlike classic locks — also between two guards inside one process.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::StoreError;
 
@@ -13,14 +24,249 @@ pub struct LockGuard {
 }
 
 impl LockGuard {
-    /// Blocks until the Portage-compatible lock for `target` is held.
-    pub fn acquire(_target: &Path) -> Result<Self, StoreError> {
-        todo!("store: Portage locks.lockfile(wantnewlockfile=True) semantics")
+    /// Blocks until the Portage-compatible lock for `target` is held. This
+    /// blocks the calling thread (use `spawn_blocking` from async code).
+    pub fn acquire(target: &Path) -> Result<Self, StoreError> {
+        Self::lock(target, true).map(|guard| guard.expect("blocking lock always returns a guard"))
     }
 
-    /// Non-blocking variant; `Ok(None)` when another process holds it.
-    pub fn try_acquire(_target: &Path) -> Result<Option<Self>, StoreError> {
-        let _ = |g: Self| (g.path, g.file);
-        todo!("store")
+    /// Non-blocking variant; `Ok(None)` when another holder has it.
+    pub fn try_acquire(target: &Path) -> Result<Option<Self>, StoreError> {
+        Self::lock(target, false)
+    }
+
+    /// The lock file guarding `target`.
+    pub fn lock_path(target: &Path) -> PathBuf {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        target.with_file_name(format!(".{name}.portage_lockfile"))
+    }
+
+    fn lock(target: &Path, wait: bool) -> Result<Option<Self>, StoreError> {
+        let path = Self::lock_path(target);
+        let io_err = |source| StoreError::Io {
+            path: path.clone(),
+            source,
+        };
+        let parent = path.parent().unwrap_or(Path::new("."));
+        loop {
+            if !parent.is_dir() {
+                return Err(io_err(io::Error::new(
+                    ErrorKind::NotFound,
+                    "lock directory does not exist",
+                )));
+            }
+            let preexisting = path.exists();
+            let file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o660)
+                .open(&path)
+            {
+                Ok(file) => file,
+                // Raced with an unlinking holder (or NFS, bug 636798): retry.
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(e)),
+            };
+            if !preexisting {
+                // Portage creates under umask 0 and chgrps to `portage`;
+                // failures are only warnings there, so they are ignored here.
+                let _ = file.set_permissions(Permissions::from_mode(0o660));
+                if let Some(gid) = portage_gid() {
+                    let _ = fchown(&file, None, Some(gid));
+                }
+            }
+            let cmd = if wait {
+                libc::F_OFD_SETLKW
+            } else {
+                libc::F_OFD_SETLK
+            };
+            match set_lock(&file, cmd, libc::F_WRLCK) {
+                Ok(()) => {}
+                Err(e) if !wait && is_contended(&e) => return Ok(None),
+                Err(e) => return Err(io_err(e)),
+            }
+            // The previous holder may have unlinked the file while we waited
+            // (`_lockfile_was_removed`); then lock the new file instead.
+            let ours = file.metadata().map_err(io_err)?;
+            match std::fs::metadata(&path) {
+                Ok(m) if m.dev() == ours.dev() && m.ino() == ours.ino() => {
+                    return Ok(Some(Self { path, file }));
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+    }
+}
+
+impl Drop for LockGuard {
+    /// Unlinks the lock file while still holding the lock (waiters notice the
+    /// unlinked inode and retry, as in Portage), then releases it by closing.
+    fn drop(&mut self) {
+        if self.file.metadata().is_ok_and(|m| m.nlink() == 1) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn is_contended(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EACCES))
+}
+
+/// Whole-file `fcntl` record lock operation (`cmd` = `F_[OFD_]SETLK[W]`).
+#[allow(unsafe_code)]
+fn set_lock(file: &File, cmd: libc::c_int, kind: libc::c_int) -> io::Result<()> {
+    // SAFETY: `flock` is a plain C struct for which all-zero is valid
+    // (start = len = 0 means the whole file; pid must be 0 for OFD locks).
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = kind as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    loop {
+        // SAFETY: valid open fd and a properly initialised `flock`.
+        if unsafe { libc::fcntl(file.as_raw_fd(), cmd, &mut fl) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Gid of group `portage` from `/etc/group` (Portage `portage_gid`).
+fn portage_gid() -> Option<u32> {
+    static GID: OnceLock<Option<u32>> = OnceLock::new();
+    *GID.get_or_init(|| {
+        let groups = std::fs::read_to_string("/etc/group").ok()?;
+        groups.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            (fields.next()? == "portage")
+                .then(|| fields.nth(1)?.parse().ok())
+                .flatten()
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHILD_ENV: &str = "MORTIS_LOCKF_CHILD";
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mortis-lock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn lock_path_matches_portage_naming() {
+        assert_eq!(
+            LockGuard::lock_path(Path::new("/var/cache/distfiles/foo-1.tar.gz")),
+            Path::new("/var/cache/distfiles/.foo-1.tar.gz.portage_lockfile")
+        );
+    }
+
+    #[test]
+    fn guards_conflict_in_process_and_clean_up() {
+        let dir = tempdir("inproc");
+        let target = dir.join("f.tar");
+        let held = LockGuard::acquire(&target).unwrap();
+        let lockfile = LockGuard::lock_path(&target);
+        let mode = std::fs::metadata(&lockfile).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+        assert!(LockGuard::try_acquire(&target).unwrap().is_none());
+        drop(held);
+        assert!(!lockfile.exists(), "lock file unlinked on release");
+        assert!(LockGuard::try_acquire(&target).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_waiter_retries_after_holder_unlinks() {
+        let dir = tempdir("retry");
+        let target = dir.join("f.tar");
+        let held = LockGuard::acquire(&target).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let waiter = {
+            let target = target.clone();
+            std::thread::spawn(move || {
+                let guard = LockGuard::acquire(&target).unwrap();
+                tx.send(()).unwrap();
+                guard
+            })
+        };
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let guard = waiter.join().unwrap();
+        let on_disk = std::fs::metadata(LockGuard::lock_path(&target)).unwrap();
+        let held_inode = guard.file.metadata().unwrap();
+        assert_eq!(
+            on_disk.ino(),
+            held_inode.ino(),
+            "waiter holds the live file"
+        );
+        drop(guard);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_directory_is_an_error() {
+        let err = LockGuard::try_acquire(Path::new("/nonexistent/mortis/x")).unwrap_err();
+        assert!(matches!(err, StoreError::Io { .. }));
+    }
+
+    /// Cross-process interop: a child process holds a classic POSIX `lockf`
+    /// lock (what Portage's `fcntl.lockf` takes); our OFD lock must see it.
+    #[test]
+    fn conflicts_with_classic_lockf_in_other_process() {
+        let dir = tempdir("lockf");
+        let target = dir.join("f.tar");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lock::tests::lockf_child", "--nocapture"])
+            .env(CHILD_ENV, &target)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = lines.by_ref().map_while(Result::ok).any(|l| l == "locked");
+        assert!(ready, "child did not take the lock");
+        assert!(LockGuard::try_acquire(&target).unwrap().is_none());
+        drop(child.stdin.take());
+        lines.for_each(drop);
+        assert!(child.wait().unwrap().success());
+        assert!(LockGuard::try_acquire(&target).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Helper process for the interop test; a no-op in normal runs.
+    #[test]
+    fn lockf_child() {
+        let Some(target) = std::env::var_os(CHILD_ENV) else {
+            return;
+        };
+        let path = LockGuard::lock_path(Path::new(&target));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap();
+        set_lock(&file, libc::F_SETLKW, libc::F_WRLCK).unwrap();
+        writeln!(io::stdout(), "\nlocked").unwrap();
+        io::stdout().flush().unwrap();
+        let mut sink = String::new();
+        while io::stdin().read_line(&mut sink).unwrap() > 0 {}
     }
 }
