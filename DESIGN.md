@@ -90,15 +90,16 @@ flowchart TD
 
 ```
 mortis fetch [--config-root DIR] [--root DIR] [--repo-override NAME=PATH]...
-             [--plan FILE|-] [--solver portage|native | --native]
-             [--emit-plan] [--dry-run] [--jobs N] [--per-host N]
-             [--distdir DIR] [--pkgdir DIR] [--json | --ndjson] [--] [ATOM|@SET ...]
+             [--plan FILE|-] [--solver native|portage | --native]
+             [--ignore-default-opts] [--emit-plan] [--dry-run]
+             [--jobs N] [--per-host N] [--distdir DIR] [--pkgdir DIR]
+             [--json | --ndjson] [ATOM|@SET ...]
 ```
 
 1. **Plan.** Read a `FetchManifest` via any `PlanSource` provider: a JSON
-   file/stdin (`--plan`), the embedded Portage Python probe
-   (`--solver=portage`, honoring `PORTAGE_CONFIGROOT`), or the pure-Rust
-   `mortis_solver::NativePlanSource` (`--solver=native` / `--native`, §6).
+   file/stdin (`--plan`), the pure-Rust `mortis_solver::NativePlanSource`
+   (default `--solver=native` / `--native`, §6), or the embedded Portage
+   Python probe (`--solver=portage`, honoring `PORTAGE_CONFIGROOT`).
    The manifest carries settings (`DISTDIR`, `PKGDIR`, `GENTOO_MIRRORS`,
    `local` mirrors, GnuPG dir), distfiles (USE-evaluated `SRC_URI`, `->`
    renames resolved, `mirror://` third-party mirrors expanded, Manifest size
@@ -197,15 +198,21 @@ configuration, caches and VDB.
 ## 7. Phase 3A — `mortis weave` (Hybrid Pipelined Execution)
 
 ```
-mortis weave [-a|-p|--dry-run] [-j N] [--fetch-jobs N] [--per-host N]
-             [--load-average F] [--keep-going] [--json | --ndjson]
-             [RESOLVE_OPTIONS...] [--] [ATOM|@SET ...]
+mortis upgrade [WEAVE_OPTIONS...] [ATOM|@SET ...]    # shorthand for weave -uDN @world
+mortis weave [-a[=y|n]|-p|--dry-run] [-j N] [--fetch-jobs N] [--per-host N]
+             [-l|--load-average F] [--keep-going[=y|n]] [--ignore-default-opts]
+             [--json | --ndjson] [RESOLVE_OPTIONS...] [ATOM|@SET ...]
+mortis -pvuDN [ATOM|@SET ...]                        # emerge shorthand -> weave
 ```
 
 Phase 3A executes a `ResolvePlan`'s exported 5-class DAG (`PlannedAction.deps`)
 by overlapping per-package concurrent fetching (`mortis-fetch`), bounded
 parallel source builds (`BuildRunner`), and strictly serialized system
-merges (`MergeProvider`) under a global merge mutex:
+merges (`MergeProvider`) under a global merge mutex (inheriting
+`EMERGE_DEFAULT_OPTS` from `make.conf`/env unless `--ignore-default-opts` is
+set, while writing `qlop`-compatible `/var/log/emerge.log` via the optional
+`EmergeLog` capability and rendering a zero-flicker DEC 2026 vertical-tree
+TTY dashboard):
 
 - **Cordis execution seams (`mortis-exec/src/seam.rs`)**:
   - `BuildRunner`: `pretend`, `build` (`ebuild <path> clean setup unpack
@@ -222,7 +229,8 @@ merges (`MergeProvider`) under a global merge mutex:
   - `ExecEventSink`: live progress events (`Pretend*`, `Fetch*`, `Build*`,
     `Barrier*`, `Merge*`, `UnmergeFinished`, `WaveSummary`).
 - **4-gate OOM-proof admission (`admission.rs`)**:
-  1. Linux PSI (`/proc/pressure/memory`, clean no-op if unavailable);
+  1. Linux PSI (`/proc/pressure/memory`, pausing when `some avg10 > 5.0` or
+     `full avg10 > 2.0`; clean no-op if unavailable);
   2. Predictive `MemAvailable` + `PORTAGE_TMPDIR` `statvfs`/`tmpfs` headroom
      + `MEGA`-package serialization (max 1 concurrent `llvm`/`rust`/`gcc`/
      `chromium`/`firefox`/`webkit-gtk`/`qtwebengine`/`libreoffice` unless RAM
@@ -233,14 +241,18 @@ merges (`MergeProvider`) under a global merge mutex:
 - **Pure-Rust Linux FIFO jobserver (`jobserver.rs`)**: `libc::mkfifo` in a
   private temp dir with `N - 1` tokens, `MAKEFLAGS="--jobserver-auth=fifo:..."`,
   and `SANDBOX_WRITE` whitelisting, cleaned up via RAII / `kernel::Journal`.
-- **Pipelined scheduling & `merge-wait` drain barrier (`scheduler.rs`)**:
+  Each `ebuild` subprocess runs in its own process group (`process_group(0)`)
+  with a RAII `ProcessGroupGuard` so abort/cancellation terminates the entire
+  child tree cleanly with zero orphans.
+- **Pipelined scheduling & `merge-wait` drain barrier (`scheduler/`)**:
   - Source packages enter build as soon as their own distfiles verify and
     their `BDEPEND`/`DEPEND` are merged; binpkgs skip build and enter merge
     once fetched, signature-verified, and `IDEPEND`-satisfied.
-  - For `@system` (`in_system`), toolchains, packages with downstream
-    dependents, and `!!` hard blockers (`Build(new) → Uninstall(old) →
-    Merge(new)`), the scheduler pauses admissions, drains `active_builds` to
-    0, merges serially, and resumes.
+  - For `@system` (`in_system`), core toolchains/runtimes, and `!!` hard
+    blockers (`Build(new) → Uninstall(old) → Merge(new)`), the scheduler
+    pauses new build admissions, drains `active_builds` to 0 (while allowing
+    ready non-barrier merges to bypass the waiting barrier), merges serially,
+    and resumes.
   - `SIGINT`/`SIGTERM` triggers graceful cancellation: stops new admissions,
     lets any in-flight merge complete atomically, terminates active builds,
     cleans FIFO/temp state, and returns a structured `ExecReport`.
