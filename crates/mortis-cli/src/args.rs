@@ -588,19 +588,28 @@ fn parse_solver_tokens(
 mod tests {
     use super::*;
 
+    fn parse_line(line: &str) -> Result<Command, String> {
+        parse(line.split_whitespace().map(OsString::from)).map_err(|e| e.to_string())
+    }
+
     fn fetch(line: &str) -> Result<FetchArgs, String> {
-        match parse(line.split_whitespace().map(OsString::from)) {
-            Ok(Command::Fetch(a)) => Ok(a),
-            Ok(other) => Err(format!("{other:?}")),
-            Err(e) => Err(e.to_string()),
+        match parse_line(line)? {
+            Command::Fetch(a) => Ok(a),
+            other => Err(format!("{other:?}")),
         }
     }
 
     fn resolve(line: &str) -> Result<ResolveArgs, String> {
-        match parse(line.split_whitespace().map(OsString::from)) {
-            Ok(Command::Resolve(a)) => Ok(a),
-            Ok(other) => Err(format!("{other:?}")),
-            Err(e) => Err(e.to_string()),
+        match parse_line(line)? {
+            Command::Resolve(a) => Ok(a),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    fn weave(line: &str) -> Result<WeaveArgs, String> {
+        match parse_line(line)? {
+            Command::Weave(a) => Ok(a),
+            other => Err(format!("{other:?}")),
         }
     }
 
@@ -749,14 +758,6 @@ mod tests {
         }
     }
 
-    fn weave(line: &str) -> Result<WeaveArgs, String> {
-        match parse(line.split_whitespace().map(OsString::from)) {
-            Ok(Command::Weave(a)) => Ok(a),
-            Ok(other) => Err(format!("{other:?}")),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     #[test]
     fn weave_parses_solver_and_execution_flags() {
         let w = weave(
@@ -782,6 +783,7 @@ mod tests {
 
         for (line, needle) in [
             ("weave", "nothing to weave"),
+            ("weave -- -uDN", "nothing to weave"),
             ("weave --ask --json @world", "cannot be combined"),
             ("weave --json --ndjson @world", "mutually exclusive"),
             ("weave --load-average 0 @world", "positive finite"),
@@ -794,13 +796,14 @@ mod tests {
 
     #[test]
     fn help_and_version() {
-        let parse_line = |l: &str| parse(l.split_whitespace().map(OsString::from)).unwrap();
-        assert_eq!(parse_line("--help"), Command::Help);
-        assert_eq!(parse_line("fetch -h"), Command::Help);
-        assert_eq!(parse_line("resolve -h"), Command::Help);
-        assert_eq!(parse_line("weave -h"), Command::Help);
-        assert_eq!(parse_line("-V"), Command::Version);
-        // After emerge args begin, -h belongs to emerge.
-        assert!(matches!(parse_line("fetch @world -h"), Command::Fetch(_)));
+        assert_eq!(parse_line("--help").unwrap(), Command::Help);
+        assert_eq!(parse_line("fetch -h").unwrap(), Command::Help);
+        assert_eq!(parse_line("resolve -h").unwrap(), Command::Help);
+        assert_eq!(parse_line("weave -h").unwrap(), Command::Help);
+        assert_eq!(parse_line("-V").unwrap(), Command::Version);
+        assert!(matches!(
+            parse_line("fetch @world -h").unwrap(),
+            Command::Fetch(_)
+        ));
     }
 }
