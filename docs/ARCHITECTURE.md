@@ -2,9 +2,10 @@
 
 `mortis` is a standalone Gentoo Portage frontend in Rust built on a **hybrid**
 architecture: pure-Rust configuration, metadata loading, CDCL SAT dependency
-resolution, async prefetching, and pipelined DAG execution, paired with
-Portage's own `ebuild(1)` build phases (`clean..install`, never
-`ebuild merge`/`qmerge`) and serialized merge layer.
+resolution, async prefetching, pipelined DAG execution, and native package
+merging/VDB writing, paired with Portage's own `ebuild(1)` build phases
+(`clean..install`, never `ebuild merge`/`qmerge`) and persistent lifecycle hook
+helper.
 
 Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
 `emerge` can inspect, resume, or take over at any time.
@@ -12,8 +13,8 @@ Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
 ## 1. Crate DAG & Layer Boundaries
 
 Dependencies flow strictly downward (`L0 -> L1 -> L2 -> L3 -> L4`). Crates
-within the same layer never import each other (`mortis-fetch` and
-`mortis-solver` stay decoupled through the `mortis-plan` wire contract).
+within the same layer never import each other (`mortis-fetch`,
+`mortis-solver`, and `mortis-merge` stay decoupled at L2).
 
 | Layer | Crate | Responsibility |
 | --- | --- | --- |
@@ -23,8 +24,9 @@ within the same layer never import each other (`mortis-fetch` and
 | L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, parallel `md5-cache` + `/var/cache/edb/dep` loader, VDB reader, `USE_ORDER` & visibility evaluator, `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), and `gpkg-1` verification. |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
 | L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
-| L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider`, `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; `EmergeLog`; Portage execution providers. |
-| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `resolve`, `fetch`, `completions`, emerge shorthand): `lexopt` CLI, `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboard. |
+| L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar`/`.tbz2` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction, `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, and `LifecycleHook` seam. |
+| L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; `EmergeLog`. |
+| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `resolve`, `fetch`, `completions`, emerge shorthand): `lexopt` CLI, `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions, `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboard. |
 
 ```mermaid
 flowchart TD
@@ -32,6 +34,7 @@ flowchart TD
     exec["mortis-exec (L3)"]
     fetch["mortis-fetch (L2)"]
     solver["mortis-solver (L2)"]
+    merge["mortis-merge (L2)"]
     store["mortis-store (L1)"]
     kernel["mortis-kernel (L0)"]
     pms["mortis-pms (L0)"]
@@ -46,6 +49,7 @@ flowchart TD
 
     exec --> fetch
     exec --> solver
+    exec --> merge
     exec --> store
     exec --> plan
     exec --> pms
@@ -59,6 +63,11 @@ flowchart TD
     solver --> plan
     solver --> pms
     solver --> kernel
+
+    merge --> store
+    merge --> plan
+    merge --> pms
+    merge --> kernel
 
     store --> pms
     store --> plan
@@ -74,7 +83,7 @@ global state using four primitives:
 | Keyed typed effects | `Effect`, `EffectKey`, `EffectPlan::insert` | Canonical key-ordered planning shared verbatim by `--dry-run` and real execution. Identical effects absorb metadata (e.g. unioning distfile owners); conflicting content on the same key fails fast with `EffectCollision` before any I/O (used in `mortis-fetch`, `mortis-solver`'s `FetchPlanner`, and `mortis-exec`'s DAG planner). |
 | Revertible apply | `Journal::{record, commit, rollback}` | LIFO undo on failure: restores a set-aside destination file in `mortis-fetch` if no verified replacement lands, and cleans up the temporary Linux FIFO jobserver pipe in `mortis-exec` on drop or abort. |
 | Reactive coeffects | `Capabilities::{provide, inject, optional}`, `CapId`, `Fiber`, `weave` | Typed `TypeId` capability context wired by fibers in deterministic, input-order-independent provider-first order (rejecting missing required providers, duplicates, and cycles up front). Optional capabilities degrade cleanly when absent (`SignatureVerifier`, `EventSink`, `ExecEventSink`, `EmergeLog`, `ActionFetcher`, `WorldTargets`). |
-| Three-role seams | Boundary traits | `PlanSource` (`NativePlanSource` / Portage probe / JSON file), `Resolver` (`mortis-solver::Engine` / mock), `Transport` (`HttpTransport` / mock), `SignatureVerifier` (`PgpVerifier` / mock), `EventSink` & `ExecEventSink` (TTY / plain / NDJSON / silent), `BuildRunner` & `MergeProvider` (Portage providers / future native merge / mocks), `HostProbe` (`/proc` + `statvfs` / mock). |
+| Three-role seams | Boundary traits | `PlanSource` (`NativePlanSource` / Portage probe / JSON file), `Resolver` (`mortis-solver::Engine` / mock), `Transport` (`HttpTransport` / mock), `SignatureVerifier` (`PgpVerifier` / mock), `EventSink` & `ExecEventSink` (TTY / plain / NDJSON / silent), `BuildRunner` & `MergeProvider` (`NativeMergeProvider` / `PortageMergeProvider` / mocks), `LifecycleHook` (persistent `merge_helper.py` `run-phase` / `NoopLifecycleHook`), `HostProbe` (`/proc` + `statvfs` / mock). |
 
 ## 3. Portage 3.0.83 On-Disk Compatibility Contracts
 
@@ -230,24 +239,44 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   under the global merge mutex without stalling unrelated sibling builds, and
   ready non-barrier merges bypass a waiting barrier while slow builds finish
   draining.
-- **Serialized `MergeProvider` & graceful shutdown (`merge_helper.py`)**:
-  Portage's native `dblink.merge()`, binpkg unpack/merge, `portage.unmerge()`,
-  and `finalize_wave()` (`env-update`, `ldconfig`, `@world` updates for
-  non-oneshot targets, preserved-libs and `CONFIG_PROTECT` notices) run
-  serially behind the `MergeProvider` seam. On `SIGINT`/`SIGTERM`, new
-  admissions stop, any in-flight merge finishes atomically, active build
-  process groups are terminated, and `finalize_wave()` still runs whenever at
-  least one package merged.
+- **Serialized `MergeProvider` (`mortis-merge` default & persistent `merge_helper.py` daemon)**:
+  - **Native pure-Rust merge (`NativeMergeProvider`, default `--merge=native`)**:
+    Executes the entire merge/unmerge hot path in pure Rust via `mortis-merge`:
+    pure-Rust `.gpkg.tar`/`.tbz2` decompression (`ruzstd`, `lzma-rs`, `bzip2`/`libbz2-rs-sys`,
+    `flate2`/`zlib-rs`), tar/PAX extraction resolving `uid`/`gid`/`uname`/`gname`
+    with `lchown` strictly before `chmod` (preserving SUID/SGID safely and
+    degrading cleanly on `EPERM`/`EINVAL` in Linux user namespaces), two-pass
+    symlink merging, intra-package hardlinks, `xattr` copying, 3-way MD5
+    `CONFIG_PROTECT` + `CONFIG_PROTECT_MASK` + `var/lib/portage/config`
+    (`confmem`) + `._cfgNNNN_` deduplication, merged-usr parent-inode
+    (`(st_dev, st_ino, basename)`) collision & unmerge reconciliation, pure-Rust
+    ELF32/ELF64 `PT_DYNAMIC` `NEEDED.ELF.2` & `ld.so.conf`/`DT_RUNPATH`
+    `preserved_libs_registry` tracking (preserving SONAME-only symlinks,
+    recording preserved entries under the upgraded package's VDB `CONTENTS` and
+    new `COUNTER`, and pruning unused libs), and Portage 3.0.83 VDB staging
+    (preserving `build-info/SIZE`, writing individual files + `#format=1`
+    `metadata` stamped with `#dir_mtime` after the final directory write).
+    Ebuild bash hooks (`pkg_setup`/`pkg_preinst`/`pkg_postinst`/`pkg_prerm`/
+    `pkg_postrm`) are skipped completely when absent from `DEFINED_PHASES`
+    (>50% of packages) and otherwise dispatched through the warm persistent
+    `merge_helper.py` daemon (`run-phase`, isolated temp builddir for `prerm`/
+    `postrm`) behind the `LifecycleHook` seam.
+  - **Portage daemon fallback (`PortageMergeProvider`, `--merge=portage`)**:
+    Keeps one persistent `merge_helper.py daemon` process warm per wave
+    (single `portage` import, cached `bintree`, binary-safe bounded stderr ring
+    buffer, `process_group(0)` isolation, clean `quit` on `finalize_wave`,
+    transparent respawn on crash), serving both as the opt-in Portage backend
+    and as the differential test oracle.
+  - **Graceful shutdown**: On `SIGINT`/`SIGTERM`, new admissions stop, any
+    in-flight merge finishes atomically, active build process groups are
+    terminated, and `finalize_wave()` (`env-update`, `ldconfig`, `@world`,
+    preserved-libs & `CONFIG_PROTECT` notices) still runs whenever at least one
+    package merged.
 - **Live TTY dashboard (`mortis/src/weave_dash.rs`)**:
   Renders a 4-section vertical-tree status display (`Progress`, `Fetch`,
   `Build`, `Merge`) wrapped in single-buffer DEC Synchronized Output
   (`\x1b[?2026h`..`\x1b[?2026l`) with `TIOCGWINSZ` width clipping, cursor
   hide/restore, and live barrier drain counts.
-- **Native merge extensibility**:
-  Replacing the Python `dblink` merge helper with a future pure-Rust
-  `mortis-merge` crate requires implementing only the `MergeProvider` seam
-  (`merge_ebuild`, `merge_binpkg`, `unmerge`, `finalize_wave`) with zero
-  changes to the scheduler or CLI.
 
 ## 6. Wire Contract (`mortis-plan`, `schema_version = 1`)
 

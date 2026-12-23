@@ -2,24 +2,26 @@
 
 A fast, modern Gentoo Portage frontend in Rust — **100% compatible with native `emerge`**.
 
-`mortis` pairs a pure-Rust SAT resolver, concurrent prefetcher, and parallel scheduler with Portage's `ebuild(1)` and native on-disk formats, so `emerge` can always inspect, resume, or take over.
+`mortis` pairs a pure-Rust SAT resolver, concurrent prefetcher, parallel scheduler, and native package merge engine with Portage's `ebuild(1)` build phases and on-disk formats, so `emerge` can always inspect, resume, or take over.
 
 ## Features
 
 - **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output and `--json`
 - **Concurrent prefetcher**: Async downloads for source distfiles and `.gpkg.tar` binpkgs with resume and pure-Rust OpenPGP verification
-- **Hybrid parallel executor**: Overlaps fetching, resource-gated `ebuild` source builds, and serialized merges across source and binary packages
+- **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds, and pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback)
 - **Drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, and `/var/log/emerge.log` (`qlop`) support
 
 ## Benchmarks
 
-Read-only runs on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`):
+Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`):
 
-| Workload | `emerge` | `mortis` | Speedup |
+| Workload | `emerge` / Portage | `mortis` | Speedup |
 | --- | ---: | ---: | ---: |
 | `@world` resolve (`-uDN`, 1,373 installed) | 20.75 s | **0.59 s** | **35x** |
 | Prefetch dry-run (`-uDN @world`, 64 distfiles) | 21.98 s | **0.61 s** | **36x** |
 | Binpkg `@world` resolve (`-uDNG`, 217 pkgs, warm) | 23.10 s | **3.89 s** | **~6x** |
+| 43 zero-hook GPKG merges | 17.12 s | **2.13 s** | **8.1x** |
+| 72-pkg GPKG wave + 11 unmerges | 34.55 s | **10.96 s** | **3.2x** |
 
 ## Usage
 
@@ -48,7 +50,7 @@ flowchart LR
     fetch["Async Fetch (distfiles & GPKG)"]
     src["Parallel Source Builds (ebuild)"]
     bin["Verified Binpkgs (OpenPGP)"]
-    merge["Serialized Merge"]
+    merge["Native Rust Merge (or --merge=portage)"]
     vdb["Portage VDB & emerge.log"]
 
     resolve --> fetch
