@@ -92,7 +92,6 @@ pub(crate) fn sink_and_dashboard(
             let human = Arc::new(Human {
                 tty,
                 style: Style::stderr(),
-                cols: term_cols(),
                 state: Mutex::new(LiveState::new(total, max_jobs, Instant::now())),
             });
             let dash = tty.then(|| LiveDashboard(Arc::clone(&human)));
@@ -188,7 +187,6 @@ impl ExecEventSink for Ndjson {
 struct Human {
     tty: bool,
     style: Style,
-    cols: usize,
     state: Mutex<LiveState>,
 }
 
@@ -203,7 +201,7 @@ impl Human {
         }
         let now = Instant::now();
         let mut err = io::stderr().lock();
-        draw_dashboard(&mut err, &mut s, now, self.style, self.cols);
+        draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
         true
     }
 
@@ -215,7 +213,7 @@ impl Human {
         }
         let _ = writeln!(err, "{line}");
         if self.tty && !s.closed {
-            draw_dashboard(&mut err, &mut s, Instant::now(), self.style, self.cols);
+            draw_dashboard(&mut err, &mut s, Instant::now(), self.style, term_cols());
         }
     }
 
@@ -329,7 +327,7 @@ impl ExecEventSink for Human {
             return;
         }
         if self.tty && !s.closed && (force || s.last_draw.is_none_or(|t| t.elapsed() >= REDRAW)) {
-            draw_dashboard(&mut err, &mut s, now, self.style, self.cols);
+            draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
         }
     }
 }

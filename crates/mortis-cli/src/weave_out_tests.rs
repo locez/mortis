@@ -3,7 +3,7 @@
 
 use mortis_plan::{ExecSummary, SCHEMA_VERSION};
 
-use crate::weave_dash::{clip_ansi, dashboard_lines, visible_len};
+use crate::weave_dash::{clip_ansi, dashboard_lines, term_cols_with, visible_len};
 
 use super::*;
 
@@ -213,6 +213,15 @@ fn ansi_truncation_and_cursor_redraw_protocol_are_width_and_vt100_safe() {
     clear_dashboard(&mut buf, &mut s.rendered_lines);
     assert_eq!(s.rendered_lines, 0);
     assert_eq!(String::from_utf8(buf).unwrap(), "\r\x1b[J");
+
+    // `sudo` strips `COLUMNS`; fall back to stderr TIOCGWINSZ before default 100.
+    assert_eq!(term_cols_with(None, Some(180)), 180);
+    assert_eq!(term_cols_with(Some("120"), Some(180)), 120);
+    assert_eq!(term_cols_with(Some("bad"), Some(160)), 160);
+    assert_eq!(term_cols_with(Some("0"), Some(160)), 160);
+    assert_eq!(term_cols_with(None, None), 100);
+    assert_eq!(term_cols_with(None, Some(20)), 40);
+    assert_eq!(term_cols_with(None, Some(999)), 400);
 }
 
 #[test]
