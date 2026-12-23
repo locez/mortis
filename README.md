@@ -66,9 +66,23 @@ mortis fetch --solver=portage -uDN @world
 | `mortis weave [OPTS] <targets...>` | Native resolve + pipelined fetch, parallel build, and serialized merge |
 | `mortis resolve [OPTS] <targets...>` | Read-only pure-Rust `-pv` / `--json` dependency solver |
 | `mortis fetch [OPTS] <targets...>` | Concurrent distfile & `.gpkg.tar` prefetcher (defaults to `--solver=native`) |
+| `mortis completions <fish\|zsh\|bash>` | Generate dynamic shell completion scripts (`@sets`, flags, live `cat/pkg`) |
 | `mortis -<flags> <targets...>` | Top-level emerge shorthand dispatching directly to `weave` |
 
 Exit status: `0` success, `1` error or UNSAT conflict, `2` CLI usage error, `3` manual fetch required (`RESTRICT=fetch`), `4` digest or OpenPGP verification failure.
+
+### Shell Completions
+
+Dynamic completions (`< 5 ms`, completing flags, `@sets`, and live `category/package` atoms across configured repositories and overlays):
+
+```sh
+# Fish
+mortis completions fish > ~/.config/fish/completions/mortis.fish
+# Zsh
+mortis completions zsh > "${fpath[1]}/_mortis"
+# Bash
+mortis completions bash > ~/.local/share/bash-completion/completions/mortis
+```
 
 ## Architecture
 
