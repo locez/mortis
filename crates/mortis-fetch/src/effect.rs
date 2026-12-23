@@ -78,6 +78,7 @@ impl Effect for FetchEffect {
     }
 
     fn absorb(&mut self, duplicate: Self) {
+        self.fetch_restricted &= duplicate.fetch_restricted;
         for owner in duplicate.owners {
             if !self.owners.contains(&owner) {
                 self.owners.push(owner);
