@@ -24,7 +24,7 @@ within the same layer never import each other (`mortis-fetch`,
 | L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, parallel `md5-cache` + `/var/cache/edb/dep` loader, VDB reader, `USE_ORDER` & visibility evaluator, `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), and `gpkg-1` verification. |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
 | L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
-| L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar`/`.tbz2` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction, `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, and `LifecycleHook` seam. |
+| L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, and `LifecycleHook` seam. |
 | L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; `EmergeLog`. |
 | L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `resolve`, `fetch`, `completions`, emerge shorthand): `lexopt` CLI, `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions, `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboard. |
 
@@ -242,8 +242,9 @@ fetching, bounded parallel source builds, and strictly serialized merges:
 - **Serialized `MergeProvider` (`mortis-merge` default & persistent `merge_helper.py` daemon)**:
   - **Native pure-Rust merge (`NativeMergeProvider`, default `--merge=native`)**:
     Executes the entire merge/unmerge hot path in pure Rust via `mortis-merge`:
-    pure-Rust `.gpkg.tar`/`.tbz2` decompression (`ruzstd`, `lzma-rs`, `bzip2`/`libbz2-rs-sys`,
-    `flate2`/`zlib-rs`), tar/PAX extraction resolving `uid`/`gid`/`uname`/`gname`
+    pure-Rust `.gpkg.tar` decompression (`ruzstd`, `lzma-rs`, `bzip2`/`libbz2-rs-sys`,
+    `flate2`/`zlib-rs`, with transparent Portage fallback for legacy `.tbz2`/xpak),
+    tar/PAX extraction resolving `uid`/`gid`/`uname`/`gname`
     with `lchown` strictly before `chmod` (preserving SUID/SGID safely and
     degrading cleanly on `EPERM`/`EINVAL` in Linux user namespaces), two-pass
     symlink merging, intra-package hardlinks, `xattr` copying, 3-way MD5
