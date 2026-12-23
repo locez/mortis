@@ -320,6 +320,7 @@ pub(crate) fn manifest(
         settings: Settings {
             distdir: dir.distdir(),
             pkgdir: dir.pkgdir(),
+            local_mirrors: Vec::new(),
             mirrors,
             gpg_dir: None,
         },

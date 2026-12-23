@@ -280,7 +280,11 @@ async fn fetch<T: Transport + 'static>(
     let verdict = download_and_land(shared, effect, resume, meter).await;
     if matches!(verdict, Ok((Outcome::Fetched, ..))) {
         journal.commit();
-    } else if let Some((key, e)) = journal.rollback().into_iter().next() {
+    } else if let Some((key, e)) = blocking(move || Ok(journal.rollback()))
+        .await?
+        .into_iter()
+        .next()
+    {
         return Err(io::Error::other(format!("restoring {key}: {e}")));
     }
     verdict

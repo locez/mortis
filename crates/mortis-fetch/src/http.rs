@@ -82,6 +82,7 @@ impl HttpTransport {
             .trim_start_matches('[')
             .trim_end_matches(']');
         let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
+        let host_hdr = host_header(authority);
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
             .await
             .map_err(|_| TransportError::Timeout)?
@@ -93,9 +94,9 @@ impl HttpTransport {
                 .await
                 .map_err(|_| TransportError::Timeout)?
                 .map_err(net)?;
-            exchange(tls, uri, authority.as_str(), request).await
+            exchange(tls, uri, &host_hdr, request).await
         } else {
-            exchange(tcp, uri, authority.as_str(), request).await
+            exchange(tcp, uri, &host_hdr, request).await
         }
     }
 }
@@ -134,21 +135,39 @@ where
     Ok((sender, resp))
 }
 
+/// Formats `Host` without `userinfo@` (RFC 9110 §7.2).
+fn host_header(authority: &hyper::http::uri::Authority) -> String {
+    match authority.port_u16() {
+        Some(port) => format!("{}:{port}", authority.host()),
+        None => authority.host().to_owned(),
+    }
+}
+
+/// True when `s` begins with a valid RFC 3986 scheme followed by `"://"`.
+fn has_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 /// Resolves a `Location` header against the request URI.
 fn resolve_location(base: &Uri, location: &str) -> String {
-    if location.contains("://") {
+    if has_scheme(location) {
         return location.to_owned();
     }
     let scheme = base.scheme_str().unwrap_or("http");
     if let Some(rest) = location.strip_prefix("//") {
         return format!("{scheme}://{rest}");
     }
-    let authority = base.authority().map_or("", |a| a.as_str());
+    let host = base.authority().map(host_header).unwrap_or_default();
     if location.starts_with('/') {
-        return format!("{scheme}://{authority}{location}");
+        return format!("{scheme}://{host}{location}");
     }
     let dir = base.path().rsplit_once('/').map_or("", |(d, _)| d);
-    format!("{scheme}://{authority}{dir}/{location}")
+    format!("{scheme}://{host}{dir}/{location}")
 }
 
 fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
@@ -236,13 +255,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redirect_locations_resolve_like_browsers() {
-        let base: Uri = "https://h.example:8443/a/b/file.tar?x=1".parse().unwrap();
+    fn redirect_locations_and_host_headers_follow_rfc() {
+        let base: Uri = "https://u:p@h.example:8443/a/b/file.tar?x=1"
+            .parse()
+            .unwrap();
+        assert_eq!(host_header(base.authority().unwrap()), "h.example:8443");
+        let v6: Uri = "http://[::1]:8080/x".parse().unwrap();
+        assert_eq!(host_header(v6.authority().unwrap()), "[::1]:8080");
         let cases = [
             ("http://o/x", "http://o/x"),
             ("//cdn/x", "https://cdn/x"),
             ("/root/x", "https://h.example:8443/root/x"),
-            ("sib.tar", "https://h.example:8443/a/b/sib.tar"),
+            (
+                "/dl?next=https://x",
+                "https://h.example:8443/dl?next=https://x",
+            ),
+            (
+                "sib.tar?u=http://y",
+                "https://h.example:8443/a/b/sib.tar?u=http://y",
+            ),
         ];
         for (loc, want) in cases {
             assert_eq!(resolve_location(&base, loc), want, "{loc}");

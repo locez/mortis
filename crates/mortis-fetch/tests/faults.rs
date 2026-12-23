@@ -215,6 +215,99 @@ fn resume_handles_200_instead_of_206_and_416_fallback() {
 }
 
 #[test]
+fn corrupt_partial_prefix_restarts_from_zero_and_truncated_206_falls_back() {
+    run_async(async {
+        let data = pattern(400 * 1024, 53);
+
+        // Corrupt pre-existing .__download__ against a single healthy Range server:
+        // must retry the same URL from byte 0 instead of burning it.
+        let d1 = data.clone();
+        let srv_ok = MockServer::start(move |req, _| {
+            HttpReply::ranged(&d1, req.range.as_deref(), None, true)
+        })
+        .await;
+        let dir1 = TempDir::new("corrupt-partial");
+        fs::write(
+            dir1.distdir().join("c.bin.__download__"),
+            vec![0xAA; 360 * 1024],
+        )
+        .unwrap();
+        let m1 = manifest(
+            &dir1,
+            vec![],
+            vec![dist(
+                "c.bin",
+                &data,
+                vec![srv_ok.url("/c.bin")],
+                Restrict::default(),
+            )],
+            vec![],
+        );
+        let r1 = Engine::new(HttpTransport::new(), fast_opts())
+            .run(&m1, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.items[0].outcome, Outcome::Fetched);
+        assert_eq!(fs::read(dir1.distdir().join("c.bin")).unwrap(), data);
+        let reqs1 = srv_ok.requests();
+        assert_eq!(reqs1.len(), 2);
+        assert!(reqs1[0].range.is_some());
+        assert!(reqs1[1].range.is_none());
+
+        // Truncated 206 (Content-Range ends before total) must fall back to a plain GET.
+        let d2 = data.clone();
+        let srv_trunc = MockServer::start(move |req, _| {
+            if req.range.is_some() {
+                let start = 360 * 1024;
+                let end = start + 99;
+                HttpReply {
+                    status: 206,
+                    headers: vec![(
+                        "Content-Range".into(),
+                        format!("bytes {start}-{end}/{}", d2.len()),
+                    )],
+                    body: d2[start..=end].to_vec(),
+                    cut_after: None,
+                    chunked: false,
+                    delay: None,
+                }
+            } else {
+                HttpReply::ok(d2.clone())
+            }
+        })
+        .await;
+        let dir2 = TempDir::new("trunc-206");
+        fs::write(
+            dir2.distdir().join("t.bin.__download__"),
+            &data[..360 * 1024],
+        )
+        .unwrap();
+        let m2 = manifest(
+            &dir2,
+            vec![],
+            vec![dist(
+                "t.bin",
+                &data,
+                vec![srv_trunc.url("/t.bin")],
+                Restrict::default(),
+            )],
+            vec![],
+        );
+        let mut no_retry = fast_opts();
+        no_retry.retries = 0;
+        let r2 = Engine::new(HttpTransport::new(), no_retry)
+            .run(&m2, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.items[0].outcome, Outcome::Fetched);
+        assert_eq!(fs::read(dir2.distdir().join("t.bin")).unwrap(), data);
+        let reqs2 = srv_trunc.requests();
+        assert_eq!(reqs2.len(), 2);
+        assert!(reqs2[1].range.is_none());
+    });
+}
+
+#[test]
 fn large_file_chunks_with_strong_etag_and_falls_back_on_200_or_weak_etag() {
     run_async(async {
         let data = Arc::new(pattern(16 << 20, 41));

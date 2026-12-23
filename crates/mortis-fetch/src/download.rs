@@ -139,6 +139,7 @@ async fn fetch_url<T: Transport + 'static>(
     let temp = effect.temp_path();
     let host = shared.hosts.for_url(url);
     let mut sink = Sink::open(&temp, resume, &effect.digests).await?;
+    let mut resumed_prefix = resume > 0;
     let mut use_range = true;
     let mut failures = 0;
     loop {
@@ -168,6 +169,7 @@ async fn fetch_url<T: Transport + 'static>(
                 if use_range {
                     drop(permit);
                     sink.restart().await?;
+                    resumed_prefix = false;
                     use_range = false;
                     shared.emit(&Event::Retry {
                         name: &effect.name,
@@ -184,6 +186,7 @@ async fn fetch_url<T: Transport + 'static>(
                     Chunked::Done => return Ok(()),
                     Chunked::Fallback(reason) => {
                         sink = Sink::open(&temp, 0, &effect.digests).await?;
+                        resumed_prefix = false;
                         use_range = false;
                         // A refused range is a protocol answer, not a failure.
                         shared.emit(&Event::Retry {
@@ -210,6 +213,7 @@ async fn fetch_url<T: Transport + 'static>(
             Ok(r) if matches!(r.status, 200 | 206) => {
                 if r.status == 200 && offset > 0 {
                     sink.restart().await?;
+                    resumed_prefix = false;
                 }
                 meter.set_position(sink.len);
                 let cl = r.content_length;
@@ -217,9 +221,36 @@ async fn fetch_url<T: Transport + 'static>(
                     Ok(()) => {
                         host.success();
                         drop(permit);
-                        return sink.verify(effect.size, &effect.digests).await;
+                        match sink.verify(effect.size, &effect.digests).await {
+                            Ok(()) => return Ok(()),
+                            Err(AttemptError::Checksum(_)) if resumed_prefix => {
+                                // Pre-existing partial prefix may be corrupt; retry same URL from 0.
+                                sink.restart().await?;
+                                resumed_prefix = false;
+                                use_range = false;
+                                shared.emit(&Event::Retry {
+                                    name: &effect.name,
+                                    uri: url,
+                                    reason: "checksum mismatch after resume; refetching from byte 0",
+                                });
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     Err(StreamError::Local(e)) => return Err(e.into()),
+                    Err(StreamError::WrongSize(_)) if resumed_prefix => {
+                        drop(permit);
+                        sink.restart().await?;
+                        resumed_prefix = false;
+                        use_range = false;
+                        shared.emit(&Event::Retry {
+                            name: &effect.name,
+                            uri: url,
+                            reason: "size mismatch after resume; refetching from byte 0",
+                        });
+                        continue;
+                    }
                     Err(StreamError::WrongSize(msg)) => return Err(AttemptError::Checksum(msg)),
                     Err(StreamError::Net(e)) => e,
                 }
@@ -227,6 +258,7 @@ async fn fetch_url<T: Transport + 'static>(
             Ok(r) if r.status == 416 && use_range => {
                 drop(permit);
                 sink.restart().await?;
+                resumed_prefix = false;
                 use_range = false;
                 shared.emit(&Event::Retry {
                     name: &effect.name,
@@ -259,10 +291,13 @@ async fn fetch_url<T: Transport + 'static>(
     }
 }
 
-/// A 206 must resume exactly at `offset` and agree with the expected size.
+/// A 206 must resume at `offset` and run to the end of the file.
 fn range_matches<B>(resp: &Response<B>, offset: u64, size: Option<u64>) -> bool {
     resp.content_range.is_some_and(|cr| {
-        cr.start == offset && size.is_none_or(|s| cr.total.is_none_or(|t| t == s))
+        let after_end = cr.end.checked_add(1);
+        cr.start == offset
+            && cr.total.is_none_or(|t| after_end == Some(t))
+            && size.is_none_or(|s| after_end == Some(s) && cr.total.is_none_or(|t| t == s))
     })
 }
 
@@ -378,10 +413,10 @@ impl Sink {
         self.file.flush().await
     }
 
-    async fn verify(mut self, size: Option<u64>, digests: &Digests) -> Result<(), AttemptError> {
+    async fn verify(&mut self, size: Option<u64>, digests: &Digests) -> Result<(), AttemptError> {
         self.file.flush().await?;
-        drop(self.file);
-        self.hasher
+        let hasher = std::mem::replace(&mut self.hasher, MultiHasher::for_digests(&self.digests));
+        hasher
             .verify(size, digests)
             .map_err(|e| AttemptError::Checksum(format!("{}: {e}", self.path.display())))
     }
