@@ -1,5 +1,5 @@
-//! mortis-plan (L0): versioned serde wire contract between plan sources,
-//! resolvers, and executors (fetch engine).
+//! `mortis-plan`: versioned `serde` wire contracts and seam traits for
+//! `mortis` resolution, prefetching, and execution.
 
 use std::fmt;
 

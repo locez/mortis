@@ -1128,7 +1128,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mortis-cli"
+name = "mortis"
 version = "0.1.0"
 dependencies = [
  "lexopt",

@@ -22,7 +22,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("mortis-cli-{}-{tag}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mortis-e2e-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)

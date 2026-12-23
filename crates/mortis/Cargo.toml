@@ -1,11 +1,15 @@
 [package]
-name = "mortis-cli"
-description = "mortis: modern Gentoo Portage frontend (resolve & fetch)"
+name = "mortis"
+description = "A fast, modern Gentoo Portage frontend in Rust — 100% compatible with native emerge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true

@@ -1,11 +1,14 @@
 [package]
 name = "mortis-fetch"
-description = "Async concurrent distfile and binpkg prefetcher (L2)"
+description = "Async concurrent distfile and GPKG binary package prefetcher for mortis"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["os::linux-apis"]
 
 [lints]
 workspace = true

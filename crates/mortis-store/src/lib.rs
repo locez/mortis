@@ -1,4 +1,4 @@
-//! mortis-store (L1): Portage-compatible on-disk readers, configuration,
+//! `mortis-store`: Portage-compatible on-disk readers, configuration,
 //! parallel repository/VDB caches, USE/visibility evaluator, lock protocol,
 //! GnuPG keybox/keyring reader, and OpenPGP/gpkg verification.
 //!

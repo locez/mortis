@@ -1,4 +1,4 @@
-//! mortis-fetch (L2): async concurrent prefetch engine for distfiles and
+//! `mortis-fetch`: async concurrent prefetch engine for distfiles and
 //! binpkgs described by a [`mortis_plan::FetchManifest`].
 //!
 //! Seams: [`Transport`] (HTTP provider [`http::HttpTransport`], mocks in

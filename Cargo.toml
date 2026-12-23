@@ -7,18 +7,21 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-publish = false
+repository = "https://github.com/locez/mortis"
+homepage = "https://github.com/locez/mortis"
+readme = "README.md"
+keywords = ["gentoo", "portage", "emerge", "package-manager", "sat"]
+categories = ["command-line-utilities", "os::linux-apis"]
 
-# Every external version below is vetted by scripts/check-cooldown.py
-# (published >= 15 days before locking, not yanked). Ask @architect to add deps.
+# External dependency versions are vetted by scripts/check-cooldown.py.
 [workspace.dependencies]
-mortis-kernel = { path = "crates/mortis-kernel" }
-mortis-pms = { path = "crates/mortis-pms" }
-mortis-plan = { path = "crates/mortis-plan" }
-mortis-store = { path = "crates/mortis-store" }
-mortis-fetch = { path = "crates/mortis-fetch" }
-mortis-solver = { path = "crates/mortis-solver" }
-mortis-exec = { path = "crates/mortis-exec" }
+mortis-kernel = { version = "0.1.0", path = "crates/mortis-kernel" }
+mortis-pms = { version = "0.1.0", path = "crates/mortis-pms" }
+mortis-plan = { version = "0.1.0", path = "crates/mortis-plan" }
+mortis-store = { version = "0.1.0", path = "crates/mortis-store" }
+mortis-fetch = { version = "0.1.0", path = "crates/mortis-fetch" }
+mortis-solver = { version = "0.1.0", path = "crates/mortis-solver" }
+mortis-exec = { version = "0.1.0", path = "crates/mortis-exec" }
 
 serde = { version = "=1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }

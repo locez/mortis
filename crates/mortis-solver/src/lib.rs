@@ -1,8 +1,8 @@
-//! mortis-solver (L2): pure-Rust `resolvo` SAT dependency solver, 5-class DAG
+//! `mortis-solver`: pure-Rust `resolvo` SAT dependency solver, 5-class DAG
 //! merge-order scheduler, and native [`PlanSource`] bridge to `mortis-fetch`.
 //!
 //! Architecture:
-//! - Stage A (`provider`): lazy CDCL `resolvo` provider enforcing all 5 Day-1
+//! - Stage A (`provider`): lazy CDCL `resolvo` provider enforcing core
 //!   PMS invariants (fixed USE + upfront `REQUIRED_USE`/visibility,
 //!   `NameId=(Cpn, Slot)` + multi-variant `SolvableId`, asymmetric nested
 //!   `|| ( )` with Portage precedence & VSIDS tightening, soft/hard blockers

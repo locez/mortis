@@ -61,11 +61,14 @@ flowchart LR
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate DAG, Cordis architecture, SAT invariants, and Portage compatibility contracts.
 
-## Build
+## Install & Build
 
 Requires Rust 1.99+ (edition 2024).
 
 ```sh
+cargo install --locked mortis
+
+# Or build and test from source:
 cargo build --release --locked
 cargo test --workspace --locked
 ```

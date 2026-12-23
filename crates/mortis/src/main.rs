@@ -1,8 +1,7 @@
 //! `mortis` command-line entry point and composition root: dispatches
-//! `mortis resolve` (native `resolvo` solver via Cordis `Resolver` seam) and
-//! `mortis fetch` (Portage probe, native `NativePlanSource`, or plan file via
-//! `PlanSource` seam), wires capabilities through `mortis_kernel::weave`, and
-//! maps results to exit status. No globals.
+//! `mortis upgrade`, `mortis weave`, `mortis resolve`, `mortis fetch`, and
+//! `mortis completions`, wires capabilities through `mortis_kernel::weave`,
+//! and maps results to exit status. No globals.
 
 mod args;
 mod completions;

@@ -1,5 +1,5 @@
-//! mortis-exec (L3): hybrid pipelined fetch, parallel `ebuild` build, and
-//! serialized merge scheduler for `mortis weave` (Phase 3A).
+//! `mortis-exec`: hybrid pipelined fetch, parallel `ebuild` build, and
+//! serialized merge scheduler for `mortis weave`.
 //!
 //! Architecture:
 //! - [`seam`]: dyn-safe Cordis execution seams ([`BuildRunner`],

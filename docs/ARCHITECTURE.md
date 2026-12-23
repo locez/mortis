@@ -24,11 +24,11 @@ within the same layer never import each other (`mortis-fetch` and
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
 | L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
 | L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider`, `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; `EmergeLog`; Portage execution providers. |
-| L4 | `mortis-cli` | `mortis` binary (`upgrade`, `weave`, `resolve`, `fetch`, `completions`, emerge shorthand): `lexopt` CLI, `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboard. |
+| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `resolve`, `fetch`, `completions`, emerge shorthand): `lexopt` CLI, `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboard. |
 
 ```mermaid
 flowchart TD
-    cli["mortis-cli (L4 bin)"]
+    cli["mortis (L4 bin)"]
     exec["mortis-exec (L3)"]
     fetch["mortis-fetch (L2)"]
     solver["mortis-solver (L2)"]
@@ -238,7 +238,7 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   admissions stop, any in-flight merge finishes atomically, active build
   process groups are terminated, and `finalize_wave()` still runs whenever at
   least one package merged.
-- **Live TTY dashboard (`mortis-cli/src/weave_dash.rs`)**:
+- **Live TTY dashboard (`mortis/src/weave_dash.rs`)**:
   Renders a 4-section vertical-tree status display (`Progress`, `Fetch`,
   `Build`, `Merge`) wrapped in single-buffer DEC Synchronized Output
   (`\x1b[?2026h`..`\x1b[?2026l`) with `TIOCGWINSZ` width clipping, cursor

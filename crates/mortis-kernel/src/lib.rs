@@ -1,4 +1,4 @@
-//! mortis-kernel (L0): Cordis primitives shared by every higher layer.
+//! `mortis-kernel`: Cordis primitives shared across the `mortis` workspace.
 //!
 //! - [`EffectPlan`] / [`Effect`]: typed, canonically keyed effects with
 //!   fail-fast collision detection, shared by dry-run planning and apply.

@@ -1,4 +1,4 @@
-//! mortis-pms (L0): Gentoo Package Manager Specification (PMS EAPI 0–8)
+//! `mortis-pms`: Gentoo Package Manager Specification (PMS EAPI 0–8)
 //! grammar, AST types, version ordering, and matching helpers.
 //!
 //! Pure Rust, zero I/O, zero async, zero external dependencies.
