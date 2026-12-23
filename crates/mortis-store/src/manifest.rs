@@ -1,10 +1,9 @@
-//! Ebuild repository `Manifest` (`DIST` entries).
+//! Ebuild repository `Manifest` (`DIST` entries), parsed like Portage
+//! `manifest.py` `parseManifest2` + `Manifest._parseDigests`.
 
 use mortis_plan::Digests;
 
-use crate::StoreError;
-
-/// One `DIST <file> <size> <HASH> <hex>...` line.
+/// One `DIST <file> <size> <HASH> <hex>...` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistEntry {
     /// Distfile name.
@@ -15,7 +14,93 @@ pub struct DistEntry {
     pub digests: Digests,
 }
 
-/// Parses the `DIST` entries of a Manifest (other entry types ignored).
-pub fn parse_manifest(_text: &str) -> Result<Vec<DistEntry>, StoreError> {
-    todo!("store")
+/// Parses the `DIST` entries of a Manifest in first-seen order. Like Portage,
+/// lines not matching `^(AUX|MISC|DIST|EBUILD) (\S+)( \d+( \S+ \S+)+)$` are
+/// silently ignored, other entry types are skipped, and repeated names are
+/// merged (later size and digests win). Sizes beyond `u64` are ignored.
+pub fn parse_manifest(text: &str) -> Vec<DistEntry> {
+    let mut entries: Vec<DistEntry> = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split(' ').collect();
+        let well_formed = tokens.len() >= 5
+            && tokens.len() % 2 == 1
+            && tokens
+                .iter()
+                .all(|t| !t.is_empty() && !t.contains(char::is_whitespace));
+        let &["DIST", name, size, ref hashes @ ..] = tokens.as_slice() else {
+            continue;
+        };
+        let Some(size) = size
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| size.parse::<u64>().ok())
+            .flatten()
+            .filter(|_| well_formed)
+        else {
+            continue;
+        };
+        let pairs = hashes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[algo, hex]| (algo.to_owned(), hex.to_owned()));
+        match entries.iter_mut().find(|e| e.filename == name) {
+            Some(entry) => {
+                entry.size = size;
+                entry.digests.extend(pairs);
+            }
+            None => entries.push(DistEntry {
+                filename: name.to_owned(),
+                size,
+                digests: pairs.collect(),
+            }),
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `expected.tsv` is what Portage's `Manifest(...).fhashdict["DIST"]`
+    /// yields for the fixture (a real ::gentoo Manifest plus edge cases).
+    #[test]
+    fn matches_portage_parse() {
+        let manifest = include_str!("../tests/fixtures/manifest/Manifest");
+        let expected = include_str!("../tests/fixtures/manifest/expected.tsv");
+        let want: Vec<DistEntry> = expected
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|row| {
+                let [name, size, digests] = row.split('\t').collect::<Vec<_>>()[..] else {
+                    panic!("bad row {row}");
+                };
+                let digests: Vec<&str> = digests.split(' ').collect();
+                Some(DistEntry {
+                    filename: name.to_owned(),
+                    // Portage has unbounded ints; mortis skips u64 overflow.
+                    size: size.parse().ok()?,
+                    digests: digests
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[algo, hex]| (algo.to_owned(), hex.to_owned()))
+                        .collect(),
+                })
+            })
+            .collect();
+        assert_eq!(want.len(), 7);
+        assert_eq!(parse_manifest(manifest), want);
+    }
+
+    #[test]
+    fn ignores_non_dist_and_malformed_lines() {
+        let text =
+            "EBUILD a 1 BLAKE2B 00\nDIST b 1 BLAKE2B\nDIST c x BLAKE2B 00\nDIST d 2 SHA512 ff";
+        let entries = parse_manifest(text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filename, "d");
+        assert_eq!(entries[0].digests["SHA512"], "ff");
+    }
 }
