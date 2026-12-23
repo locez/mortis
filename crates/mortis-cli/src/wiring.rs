@@ -51,6 +51,7 @@ pub(crate) fn weave_capabilities(
     config: &PortageConfig,
     output: Output,
     total_actions: usize,
+    max_jobs: usize,
     needs_verifier: bool,
     world_targets: Vec<String>,
 ) -> Result<Capabilities, WireError> {
@@ -61,6 +62,7 @@ pub(crate) fn weave_capabilities(
     caps.provide(WorldTargets(world_targets))?;
     caps.provide(WeaveSpec {
         total_actions,
+        max_jobs,
         gpg_dir: config.gpg_dir.clone(),
         needs_verifier,
     })?;
@@ -130,11 +132,13 @@ impl Fiber for WeaveMergeProvider {
 
 struct WeaveSpec {
     total_actions: usize,
+    max_jobs: usize,
     gpg_dir: Option<std::path::PathBuf>,
     needs_verifier: bool,
 }
 
-/// `Output` + action count → `Arc<dyn ExecEventSink>` (none for `--json`).
+/// `Output` + action count + job limit → `Arc<dyn ExecEventSink>` + optional
+/// `LiveDashboard` (none for `--json`).
 struct WeaveProgress;
 
 impl Fiber for WeaveProgress {
@@ -145,7 +149,10 @@ impl Fiber for WeaveProgress {
     }
 
     fn provides(&self) -> Vec<CapId> {
-        vec![CapId::of::<Arc<dyn ExecEventSink>>()]
+        vec![
+            CapId::of::<Arc<dyn ExecEventSink>>(),
+            CapId::of::<weave_out::LiveDashboard>(),
+        ]
     }
 
     fn requires(&self) -> Vec<CapId> {
@@ -154,9 +161,13 @@ impl Fiber for WeaveProgress {
 
     fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
         let output = *caps.inject::<Output>(self.name())?;
-        let total = caps.inject::<WeaveSpec>(self.name())?.total_actions;
-        if let Some(sink) = weave_out::sink(output, total) {
+        let spec = caps.inject::<WeaveSpec>(self.name())?;
+        let (sink, dash) = weave_out::sink_and_dashboard(output, spec.total_actions, spec.max_jobs);
+        if let Some(sink) = sink {
             caps.provide(sink)?;
+        }
+        if let Some(dash) = dash {
+            caps.provide(dash)?;
         }
         Ok(())
     }
@@ -344,6 +355,7 @@ mod tests {
             &cfg,
             Output::Ndjson,
             3,
+            4,
             false,
             vec!["app-misc/hello".into()],
         )
@@ -351,13 +363,15 @@ mod tests {
         assert!(caps.optional::<Arc<dyn BuildRunner>>().is_some());
         assert!(caps.optional::<Arc<dyn MergeProvider>>().is_some());
         assert!(caps.optional::<Arc<dyn ExecEventSink>>().is_some());
+        assert!(caps.optional::<weave_out::LiveDashboard>().is_none());
         assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
         assert_eq!(
             caps.optional::<WorldTargets>().unwrap().0,
             ["app-misc/hello"]
         );
 
-        let silent = weave_capabilities(&cfg, Output::Json, 1, false, Vec::new()).unwrap();
+        let silent = weave_capabilities(&cfg, Output::Json, 1, 2, false, Vec::new()).unwrap();
         assert!(silent.optional::<Arc<dyn ExecEventSink>>().is_none());
+        assert!(silent.optional::<weave_out::LiveDashboard>().is_none());
     }
 }

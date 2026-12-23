@@ -9,6 +9,7 @@ mod output;
 mod plan_file;
 mod probe;
 mod resolve_out;
+mod weave_dash;
 mod weave_out;
 mod wiring;
 
@@ -152,26 +153,41 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
         &data.config,
         args.output,
         plan.actions.len(),
+        args.exec.jobs,
         needs_verifier,
         world_targets,
     )
     .map_err(|e| e.to_string())?;
+    let dashboard = caps.optional::<weave_out::LiveDashboard>().cloned();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
     let cancel = Arc::new(AtomicBool::new(false));
+    let dry_run = args.exec.dry_run;
     let scheduler = Scheduler::new(args.exec, Arc::clone(&cancel));
+    let ticker = if dry_run {
+        None
+    } else {
+        dashboard
+            .as_ref()
+            .map(weave_out::LiveDashboard::start_ticker)
+    };
     let report = runtime
         .block_on(async {
-            let sig_tasks = spawn_signal_handlers(Arc::clone(&cancel));
+            let sig_tasks = spawn_signal_handlers(Arc::clone(&cancel), dashboard.clone());
             let res = scheduler.run(&data, &plan, &caps).await;
             for task in sig_tasks {
                 task.abort();
             }
             res
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
+    drop(ticker);
+    if let Some(dash) = &dashboard {
+        dash.close();
+    }
+    let report = report?;
     weave_out::finish(args.output, &report)?;
     Ok(if report.is_success() { 0 } else { 1 })
 }
@@ -217,12 +233,28 @@ fn parse_confirm(input: &str) -> bool {
     matches!(input.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
 }
 
-fn spawn_signal_handlers(cancel: Arc<AtomicBool>) -> Vec<tokio::task::JoinHandle<()>> {
+fn emit_signal_notice(dash: &Option<weave_out::LiveDashboard>, sig: &str) {
+    let msg = format!(
+        "{} {sig} received; finishing active merge and stopping...",
+        Style::stderr().paint("33;1", "mortis weave:")
+    );
+    if let Some(d) = dash {
+        d.print_line(&msg);
+    } else {
+        eprintln!("\n{msg}");
+    }
+}
+
+fn spawn_signal_handlers(
+    cancel: Arc<AtomicBool>,
+    dash: Option<weave_out::LiveDashboard>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::with_capacity(2);
     let c1 = Arc::clone(&cancel);
+    let d1 = dash.clone();
     handles.push(tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() && !c1.swap(true, Ordering::SeqCst) {
-            eprintln!("\nmortis weave: SIGINT received; finishing active merge and stopping...");
+            emit_signal_notice(&d1, "SIGINT");
         }
     }));
     if let Ok(mut sigterm) =
@@ -231,9 +263,7 @@ fn spawn_signal_handlers(cancel: Arc<AtomicBool>) -> Vec<tokio::task::JoinHandle
         let c2 = cancel;
         handles.push(tokio::spawn(async move {
             if sigterm.recv().await.is_some() && !c2.swap(true, Ordering::SeqCst) {
-                eprintln!(
-                    "\nmortis weave: SIGTERM received; finishing active merge and stopping..."
-                );
+                emit_signal_notice(&dash, "SIGTERM");
             }
         }));
     }

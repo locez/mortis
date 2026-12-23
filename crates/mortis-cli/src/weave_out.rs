@@ -1,13 +1,14 @@
-//! Output rendering for `mortis weave`: `ExecEventSink` providers (live TTY
-//! status line on stderr, plain lines when non-TTY, NDJSON event stream on
-//! stdout) and final `ExecReport` rendering (including dry-run barrier plan
-//! and per-package failure log path + tail).
+//! Output rendering for `mortis weave`: `ExecEventSink` providers (4-line
+//! live ANSI TTY dashboard on stderr with 250ms ticker, plain lines when
+//! non-TTY, NDJSON event stream on stdout) and final `ExecReport` rendering
+//! (including dry-run barrier plan and per-package failure log path + tail).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use mortis_exec::{ExecEvent, ExecEventSink};
@@ -15,26 +16,88 @@ use mortis_plan::{ActionKind, ExecItemOutcome, ExecItemReport, ExecReport};
 use serde_json::{Value, json};
 
 use crate::args::Output;
-use crate::output::{Style, human_bytes};
+use crate::output::Style;
+use crate::weave_dash::{LiveState, clear_dashboard, draw_dashboard, term_cols};
 
 /// Lines of a failed build log printed on stderr when not already in `message`.
 const LOG_TAIL_LINES: usize = 40;
-/// Redraw the TTY status line at most this often.
+/// Redraw the TTY dashboard at most this often on streaming fetch progress.
 const REDRAW: Duration = Duration::from_millis(100);
+/// Background ticker interval so elapsed times and download speeds tick smoothly.
+const TICK: Duration = Duration::from_millis(250);
 
-/// Builds the execution event sink for `output` (`None` = silent for `--json`).
-pub(crate) fn sink(output: Output, total: usize) -> Option<Arc<dyn ExecEventSink>> {
+/// Capability handle controlling the live 4-line TTY dashboard and 250ms ticker.
+#[derive(Clone)]
+pub(crate) struct LiveDashboard(Arc<Human>);
+
+impl LiveDashboard {
+    /// Starts the 250ms background ticker; dropping the guard stops the thread
+    /// and clears the dashboard cleanly.
+    pub(crate) fn start_ticker(&self) -> TickerGuard {
+        let (tx, rx) = mpsc::channel();
+        let human = Arc::clone(&self.0);
+        let handle = thread::spawn(move || {
+            while rx.recv_timeout(TICK) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if !human.tick() {
+                    break;
+                }
+            }
+        });
+        TickerGuard {
+            tx: Some(tx),
+            handle: Some(handle),
+            human: Arc::clone(&self.0),
+        }
+    }
+
+    /// Prints a permanent line cleanly above the live dashboard (e.g. signal notice).
+    pub(crate) fn print_line(&self, line: &str) {
+        self.0.print_above(line);
+    }
+
+    /// Clears the live dashboard and stops any further redraws.
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+}
+
+/// RAII guard for the 250ms dashboard ticker thread.
+pub(crate) struct TickerGuard {
+    tx: Option<mpsc::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+    human: Arc<Human>,
+}
+
+impl Drop for TickerGuard {
+    fn drop(&mut self) {
+        self.human.close();
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Builds the execution event sink and optional TTY dashboard controller.
+pub(crate) fn sink_and_dashboard(
+    output: Output,
+    total: usize,
+    max_jobs: usize,
+) -> (Option<Arc<dyn ExecEventSink>>, Option<LiveDashboard>) {
     match output {
-        Output::Json => None,
-        Output::Ndjson => Some(Arc::new(Ndjson)),
-        Output::Human => Some(Arc::new(Human {
-            tty: io::stderr().is_terminal(),
-            style: Style::stderr(),
-            state: Mutex::new(LiveState {
-                total,
-                ..LiveState::default()
-            }),
-        })),
+        Output::Json => (None, None),
+        Output::Ndjson => (Some(Arc::new(Ndjson)), None),
+        Output::Human => {
+            let tty = io::stderr().is_terminal();
+            let human = Arc::new(Human {
+                tty,
+                style: Style::stderr(),
+                cols: term_cols(),
+                state: Mutex::new(LiveState::new(total, max_jobs, Instant::now())),
+            });
+            let dash = tty.then(|| LiveDashboard(Arc::clone(&human)));
+            (Some(human), dash)
+        }
     }
 }
 
@@ -57,16 +120,34 @@ impl ExecEventSink for Ndjson {
                 json!({"event": "pretend_finished", "elapsed_ms": elapsed_ms})
             }
             ExecEvent::FetchStarted { cpv } => json!({"event": "fetch_started", "cpv": cpv}),
-            ExecEvent::FetchProgress { cpv, bytes } => {
-                json!({"event": "fetch_progress", "cpv": cpv, "bytes": bytes})
-            }
+            ExecEvent::FetchProgress {
+                cpv,
+                name,
+                bytes,
+                total,
+                done,
+            } => json!({
+                "event": "fetch_progress",
+                "cpv": cpv,
+                "name": name,
+                "bytes": bytes,
+                "total": total,
+                "done": done
+            }),
             ExecEvent::FetchFinished { cpv, ok } => {
                 json!({"event": "fetch_finished", "cpv": cpv, "ok": ok})
             }
             ExecEvent::BuildQueued { cpv } => json!({"event": "build_queued", "cpv": cpv}),
-            ExecEvent::BuildStarted { cpv, parallel_jobs } => {
-                json!({"event": "build_started", "cpv": cpv, "parallel_jobs": parallel_jobs})
-            }
+            ExecEvent::BuildStarted {
+                cpv,
+                parallel_jobs,
+                using_jobserver,
+            } => json!({
+                "event": "build_started",
+                "cpv": cpv,
+                "parallel_jobs": parallel_jobs,
+                "using_jobserver": using_jobserver
+            }),
             ExecEvent::BuildFinished {
                 cpv,
                 ok,
@@ -85,6 +166,7 @@ impl ExecEventSink for Ndjson {
             ExecEvent::UnmergeFinished { item } => {
                 json!({"event": "unmerge_finished", "item": item})
             }
+            ExecEvent::Notice { message } => json!({"event": "notice", "message": message}),
             ExecEvent::WaveSummary {
                 merged,
                 unmerged,
@@ -103,85 +185,49 @@ impl ExecEventSink for Ndjson {
     }
 }
 
-#[derive(Debug, Default)]
-struct LiveState {
-    total: usize,
-    done: usize,
-    fetching: BTreeMap<String, u64>,
-    building: BTreeMap<String, Instant>,
-    barrier: Option<(String, usize)>,
-    merging: Option<String>,
-    finished: BTreeSet<String>,
-    last_draw: Option<Instant>,
-}
-
 struct Human {
     tty: bool,
     style: Style,
+    cols: usize,
     state: Mutex<LiveState>,
 }
 
 impl Human {
-    fn status_line(s: &LiveState, now: Instant, style: Style) -> String {
-        let mut parts = Vec::new();
-        if !s.fetching.is_empty() {
-            let bytes: u64 = s.fetching.values().sum();
-            let lbl = style.paint("36", "Fetching");
-            let detail = if bytes > 0 {
-                format!("{lbl} {} ({})", s.fetching.len(), human_bytes(bytes))
-            } else {
-                format!("{lbl} {}", s.fetching.len())
-            };
-            parts.push(detail);
+    fn tick(&self) -> bool {
+        if !self.tty {
+            return false;
         }
-        if !s.building.is_empty() {
-            let active: Vec<String> = s
-                .building
-                .iter()
-                .take(2)
-                .map(|(cpv, since)| {
-                    let secs = now.saturating_duration_since(*since).as_secs();
-                    format!("{cpv} {}", style.paint("2", &format!("({secs}s)")))
-                })
-                .collect();
-            let lbl = style.paint("36;1", "Building");
-            let extra = s.building.len().saturating_sub(2);
-            if extra > 0 {
-                parts.push(format!("{lbl} {} +{extra}", active.join(", ")));
-            } else {
-                parts.push(format!("{lbl} {}", active.join(", ")));
-            }
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
         }
-        if let Some((cpv, active)) = &s.barrier {
-            parts.push(format!(
-                "{} {cpv} {}",
-                style.paint("33;1", "Barrier"),
-                style.paint("2", &format!("(draining {active})"))
-            ));
-        }
-        if let Some(cpv) = &s.merging {
-            parts.push(format!("{} {cpv}", style.paint("32;1", "Merging")));
-        }
-        let header = style.paint("33;1", &format!("[{}/{}]", s.done, s.total));
-        if parts.is_empty() {
-            header
-        } else {
-            format!("{header} {}", parts.join(" | "))
-        }
+        let now = Instant::now();
+        let mut err = io::stderr().lock();
+        draw_dashboard(&mut err, &mut s, now, self.style, self.cols);
+        true
     }
-}
 
-impl EventLine for Human {
-    fn emit_line(&self, err: &mut io::StderrLock<'_>, line: &str) {
+    fn print_above(&self, line: &str) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut err = io::stderr().lock();
         if self.tty {
-            let _ = write!(err, "\r\x1b[K");
+            clear_dashboard(&mut err, &mut s.rendered_lines);
         }
         let _ = writeln!(err, "{line}");
+        if self.tty && !s.closed {
+            draw_dashboard(&mut err, &mut s, Instant::now(), self.style, self.cols);
+        }
     }
-}
 
-trait EventLine {
-    fn emit_line(&self, err: &mut io::StderrLock<'_>, line: &str);
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        if self.tty {
+            let mut err = io::stderr().lock();
+            clear_dashboard(&mut err, &mut s.rendered_lines);
+            let _ = err.flush();
+        }
+    }
 }
 
 fn tag_col(label: &str, width: usize, code: &str, style: Style) -> String {
@@ -211,12 +257,22 @@ fn format_event_line(event: &ExecEvent<'_>, style: Style) -> Option<String> {
             style.paint("36", "fetch"),
             style.paint("31;1", cpv)
         )),
-        ExecEvent::BuildStarted { cpv, parallel_jobs } => Some(format!(
-            "{pfx} {} {} {}",
-            tag_col("build", 8, "36", style),
-            style.paint("32", cpv),
-            style.paint("2", &format!("(-j{parallel_jobs})"))
-        )),
+        ExecEvent::BuildStarted {
+            cpv,
+            parallel_jobs,
+            using_jobserver,
+        } => {
+            let jobs_tag = if using_jobserver {
+                style.paint("36", "[jobserver]")
+            } else {
+                style.paint("2", &format!("(-j{parallel_jobs})"))
+            };
+            Some(format!(
+                "{pfx} {} {} {jobs_tag}",
+                tag_col("build", 8, "36", style),
+                style.paint("32", cpv),
+            ))
+        }
         ExecEvent::BuildFinished {
             cpv,
             ok,
@@ -243,6 +299,11 @@ fn format_event_line(event: &ExecEvent<'_>, style: Style) -> Option<String> {
         ExecEvent::MergeFinished { item } | ExecEvent::UnmergeFinished { item } => {
             Some(item_line(item, style))
         }
+        ExecEvent::Notice { message } => Some(format!(
+            "{} {}",
+            style.paint("33;1", "!!!"),
+            style.paint("33", message)
+        )),
         _ => None,
     }
 }
@@ -252,63 +313,23 @@ impl ExecEventSink for Human {
         let now = Instant::now();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut err = io::stderr().lock();
-        let mut force = false;
-        match *event {
-            ExecEvent::FetchStarted { cpv } => {
-                s.fetching.insert(cpv.to_owned(), 0);
-            }
-            ExecEvent::FetchProgress { cpv, bytes } => {
-                s.fetching.insert(cpv.to_owned(), bytes);
-            }
-            ExecEvent::FetchFinished { cpv, .. } => {
-                s.fetching.remove(cpv);
-            }
-            ExecEvent::BuildStarted { cpv, .. } => {
-                s.building.insert(cpv.to_owned(), now);
-            }
-            ExecEvent::BuildFinished { cpv, .. } => {
-                s.building.remove(cpv);
-            }
-            ExecEvent::BarrierWaiting { cpv, active_builds } => {
-                s.barrier = Some((cpv.to_owned(), active_builds));
-            }
-            ExecEvent::BarrierReleased { cpv } => {
-                if s.barrier.as_ref().is_some_and(|(c, _)| c == cpv) {
-                    s.barrier = None;
-                }
-                force = true;
-            }
-            ExecEvent::MergeStarted { cpv } => {
-                s.merging = Some(cpv.to_owned());
-                force = true;
-            }
-            ExecEvent::MergeFinished { item } | ExecEvent::UnmergeFinished { item } => {
-                if s.merging.as_deref() == Some(item.cpv.as_str()) {
-                    s.merging = None;
-                }
-                if s.finished.insert(item.cpv.clone()) {
-                    s.done += 1;
-                }
-            }
-            ExecEvent::WaveSummary { .. } => {
-                s.fetching.clear();
-                s.building.clear();
-                s.barrier = None;
-                s.merging = None;
-                force = true;
-            }
-            ExecEvent::PretendStarted { .. }
-            | ExecEvent::PretendFinished { .. }
-            | ExecEvent::BuildQueued { .. } => {}
-        }
+        let mut force = s.apply(event, now);
         if let Some(line) = format_event_line(event, self.style) {
-            self.emit_line(&mut err, &line);
+            if self.tty {
+                clear_dashboard(&mut err, &mut s.rendered_lines);
+            }
+            let _ = writeln!(err, "{line}");
             force = true;
         }
-        if self.tty && (force || s.last_draw.is_none_or(|t| t.elapsed() >= REDRAW)) {
-            let _ = write!(err, "\r\x1b[K{}", Self::status_line(&s, now, self.style));
-            let _ = err.flush();
-            s.last_draw = Some(now);
+        if matches!(*event, ExecEvent::WaveSummary { .. }) {
+            if self.tty {
+                clear_dashboard(&mut err, &mut s.rendered_lines);
+                let _ = err.flush();
+            }
+            return;
+        }
+        if self.tty && !s.closed && (force || s.last_draw.is_none_or(|t| t.elapsed() >= REDRAW)) {
+            draw_dashboard(&mut err, &mut s, now, self.style, self.cols);
         }
     }
 }

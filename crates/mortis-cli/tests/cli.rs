@@ -622,10 +622,10 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
         "{stdout}"
     );
     assert!(
-        stderr.contains("Execution plan (dry-run: 4 actions"),
+        stderr.contains("Execution plan (dry-run: 4 actions, 0 merge-wait barriers):"),
         "{stderr}"
     );
-    assert!(stderr.contains("[merge-wait]"), "{stderr}");
+    assert!(!stderr.contains("[merge-wait]"), "{stderr}");
 
     // 2. JSON dry-run emits valid ExecReport with Planned items and barriers.
     let json_out = run(
@@ -653,8 +653,9 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
             .iter()
             .all(|i| i.outcome == ExecItemOutcome::Planned)
     );
-    // Downstream dependencies of alpha (beta/gamma/live) require merge-wait barriers.
-    assert!(report.items.iter().any(|i| i.barrier));
+    // Ordinary non-system/non-toolchain deps (beta/gamma/live) must not trigger
+    // global merge-wait drain barriers.
+    assert!(report.items.iter().all(|i| !i.barrier));
 
     // 3. NDJSON dry-run streams events ending with the final report event.
     let ndjson_out = run(
