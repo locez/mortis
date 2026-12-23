@@ -1,0 +1,650 @@
+//! Stage A: `resolvo` Lazy CDCL [`DependencyProvider`] + [`Interner`] enforcing
+//! all five Day-1 PMS invariants, plus post-solve VSIDS preference tightening
+//! and speculative-rebuild pruning.
+
+mod candidates;
+mod encode;
+mod resolvo_impl;
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, Slot, SlotDep, parse_dep_expr};
+use mortis_store::cache::RepoIndex;
+use mortis_store::config::PortageConfig;
+use mortis_store::packages::BinpkgIndex;
+use mortis_store::use_eval::{EffectiveUse, UseEvaluator};
+use mortis_store::vdb::VdbIndex;
+use resolvo::{
+    Candidates, Condition, ConditionalRequirement, DenseIndex, NameId, Problem, Requirement,
+    SolvableId, Solver, StringId, UnsolvableOrCancelled, VersionSetId,
+};
+
+use mortis_plan::ResolveRequest;
+
+use crate::intern::{InternArena, SolvableEntry, VersionSetKey};
+use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
+
+/// Loaded Portage store snapshot passed into Stage A / Stage B / `NativePlanSource`.
+#[derive(Debug)]
+pub struct SolverData {
+    /// Loaded Portage configuration, profiles, sets, mirrors, and user rules.
+    pub config: PortageConfig,
+    /// Repository ebuild metadata index (`md5-cache` + `/var/cache/edb/dep`).
+    pub repos: RepoIndex,
+    /// Installed `/var/db/pkg` VDB index.
+    pub vdb: VdbIndex,
+    /// Local `$PKGDIR` + cached remote binhost `Packages` index.
+    pub binpkgs: BinpkgIndex,
+}
+
+/// Pre-evaluated metadata cached per `SolvableId` (fixed USE, visibility, rank).
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateMeta {
+    /// Package CPV.
+    pub(crate) cpv: Cpv,
+    /// Full `SLOT[/SUBSLOT]`.
+    pub(crate) slot: Slot,
+    /// Owning repository name (or empty for unknown VDB repo).
+    pub(crate) repo: String,
+    /// Fixed effective USE flags (`enabled`, `iuse`, `iuse_effective`, `forced`, `masked`).
+    pub(crate) eff_use: EffectiveUse,
+    /// Explicit `IUSE` normalized against current profile `IUSE_EFFECTIVE` (for `-N`/`-U`).
+    pub(crate) norm_iuse: BTreeSet<String>,
+    /// Exclusion reason, if rejected upfront (`Candidates::excluded`).
+    pub(crate) excluded: Option<ExclusionTag>,
+    /// True if this is a VDB candidate.
+    pub(crate) is_vdb: bool,
+    /// True if this is a binary package candidate.
+    pub(crate) is_binpkg: bool,
+    /// True if VDB was demoted ONLY due to a speculative sub-slot trigger.
+    pub(crate) speculative_subslot_rebuild: bool,
+    /// True if VDB had a USE (`-N`/`-U`) or `--changed-slot` same-version rebuild trigger.
+    pub(crate) same_ver_rebuild_preferred: bool,
+    /// True if a strictly higher version is preferred over VDB (`-u`).
+    pub(crate) upgrade_ver_preferred: bool,
+    /// Repository priority (higher preferred).
+    pub(crate) repo_priority: i32,
+    /// `BUILD_TIME` (for binpkg tie-breaking).
+    pub(crate) build_time: u64,
+    /// `BUILD_ID` (for multi-instance binpkg tie-breaking).
+    pub(crate) build_id: Option<u64>,
+    /// `true` if remote binpkg, `false` if local.
+    pub(crate) is_remote: bool,
+}
+
+/// Result of running Stage A SAT resolution.
+#[derive(Debug)]
+pub(crate) struct SolveOutput {
+    /// Selected non-synthetic solvables (`Vdb`, `Binpkg`, `Ebuild`).
+    pub(crate) selected: Vec<SolvableId>,
+    /// Effective USE & metadata per selected solvable.
+    pub(crate) metas: HashMap<SolvableId, Rc<CandidateMeta>>,
+    /// `(Cpn, Slot)` pairs rebuilt due to a broken bound `:=` sub-slot dep.
+    pub(crate) subslot_rebuilds: HashSet<(Cpn, String)>,
+    /// Warnings collected during Stage A.
+    pub(crate) warnings: Vec<String>,
+}
+
+/// Bound sub-slot dependency extracted from an installed VDB package.
+#[derive(Debug, Clone)]
+pub(super) struct VdbSubslotBinding {
+    pub(super) vdb_idx: usize,
+    pub(super) vdb_cpn: Cpn,
+    pub(super) vdb_slot: String,
+    pub(super) dep_cpn: Cpn,
+    pub(super) dep_slot: String,
+    pub(super) bound_subslot: String,
+}
+
+#[derive(Debug)]
+pub(super) struct ProviderState {
+    pub(super) arena: InternArena,
+    /// Cached `get_candidates` results for `PkgSlot` names.
+    pub(super) slot_candidates: HashMap<NameId, Candidates<SolvableId>>,
+    /// Per-solvable evaluated metadata (`Vdb`, `Binpkg`, `Ebuild`).
+    pub(super) meta: HashMap<SolvableId, Rc<CandidateMeta>>,
+    /// Cached `CandidateMeta` by `repo_idx` (avoids re-evaluating USE/visibility).
+    pub(super) repo_meta_cache: HashMap<usize, Rc<CandidateMeta>>,
+    /// Cached `CandidateMeta` by `vdb_idx`.
+    pub(super) vdb_meta_cache: HashMap<usize, Rc<CandidateMeta>>,
+    /// Cached `CandidateMeta` by `binpkg_idx`.
+    pub(super) binpkg_meta_cache: HashMap<usize, Rc<CandidateMeta>>,
+    /// Known slots per `Cpn` across VDB, Repo, and Binpkg.
+    pub(super) known_slots: HashMap<Cpn, Vec<String>>,
+    /// Cached preference-ordered slots per `Cpn` for unslotted `Requirement::Union`.
+    pub(super) ranked_slots_cache: HashMap<Cpn, Vec<String>>,
+    /// Best visible candidate's effective subslot per `(Cpn, Slot)` when upgrading.
+    pub(super) preferred_subslot_cache: HashMap<(Cpn, String), Option<String>>,
+    /// Non-fatal warnings collected while parsing/solving.
+    pub(super) warnings: Vec<String>,
+}
+
+/// Lazy CDCL `resolvo` provider implementing all 5 Day-1 PMS invariants.
+#[derive(Debug)]
+pub(crate) struct PortageProvider<'a> {
+    pub(super) data: &'a SolverData,
+    pub(super) request: &'a ResolveRequest,
+    pub(super) evaluator: UseEvaluator,
+    pub(super) repo_priorities: HashMap<String, i32>,
+    pub(super) binrepo_priorities: HashMap<String, i32>,
+    pub(super) provided_cpvs: Vec<Cpv>,
+    /// `(Cpn, Slot)` pairs explicitly targeted as CLI atoms (not expanded sets).
+    pub(super) explicit_target_slots: HashSet<(Cpn, String)>,
+    /// `(Cpn, Slot)` pairs in root targets (sets + explicit atoms).
+    pub(super) root_target_slots: HashSet<(Cpn, String)>,
+    /// `(Cpn, Slot)` pairs forced by `@preserved-rebuild`.
+    pub(super) preserved_slots: HashSet<(Cpn, String)>,
+    /// Installed VDB bound sub-slot deps where repos contain another sub-slot.
+    pub(super) subslot_bindings: Vec<VdbSubslotBinding>,
+    /// Lookup from `vdb_idx` to indices in `subslot_bindings`.
+    pub(super) vdb_bindings_by_idx: HashMap<usize, Vec<usize>>,
+    /// Interior-mutable interning and evaluation caches (single-threaded solver).
+    pub(super) state: RefCell<ProviderState>,
+}
+
+impl<'a> PortageProvider<'a> {
+    /// Constructs a new lazy provider for `data` and `request`.
+    pub(crate) fn new(data: &'a SolverData, request: &'a ResolveRequest) -> Self {
+        let evaluator = UseEvaluator::new(&data.config);
+        let repo_priorities = data
+            .config
+            .repos
+            .iter()
+            .map(|r| (r.name.clone(), r.priority))
+            .collect();
+        let binrepo_priorities = data
+            .config
+            .binrepos
+            .iter()
+            .map(|b| (b.name.clone(), b.priority))
+            .collect();
+        let provided_cpvs = data
+            .config
+            .package_provided
+            .iter()
+            .filter_map(|s| s.parse::<Cpv>().ok())
+            .collect();
+
+        let mut slot_sets: HashMap<Cpn, BTreeSet<String>> = HashMap::new();
+        for p in &data.vdb.packages {
+            slot_sets
+                .entry(p.cpn.clone())
+                .or_default()
+                .insert(p.slot.slot.clone());
+        }
+        for p in &data.repos.packages {
+            slot_sets
+                .entry(p.cpn.clone())
+                .or_default()
+                .insert(p.slot.slot.clone());
+        }
+        for p in &data.binpkgs.packages {
+            slot_sets
+                .entry(p.cpn.clone())
+                .or_default()
+                .insert(p.slot.slot.clone());
+        }
+        let known_slots = slot_sets
+            .into_iter()
+            .map(|(cpn, set)| (cpn, set.into_iter().collect()))
+            .collect();
+
+        let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(data);
+
+        Self {
+            data,
+            request,
+            evaluator,
+            repo_priorities,
+            binrepo_priorities,
+            provided_cpvs,
+            explicit_target_slots: HashSet::new(),
+            root_target_slots: HashSet::new(),
+            preserved_slots: HashSet::new(),
+            subslot_bindings,
+            vdb_bindings_by_idx,
+            state: RefCell::new(ProviderState {
+                arena: InternArena::default(),
+                slot_candidates: HashMap::new(),
+                meta: HashMap::new(),
+                repo_meta_cache: HashMap::new(),
+                vdb_meta_cache: HashMap::new(),
+                binpkg_meta_cache: HashMap::new(),
+                known_slots,
+                ranked_slots_cache: HashMap::new(),
+                preferred_subslot_cache: HashMap::new(),
+                warnings: Vec::new(),
+            }),
+        }
+    }
+
+    /// Expands `request.targets` into root `resolvo` requirements + lazy
+    /// sub-slot `:=` rebuild triggers.
+    pub(crate) fn build_root_requirements(
+        &mut self,
+    ) -> Result<Vec<ConditionalRequirement>, String> {
+        let mut root_atoms: Vec<(DepAtom, bool)> = Vec::new();
+        let mut visited_sets: HashSet<String> = HashSet::new();
+
+        for raw in &self.request.targets {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(set_name) = trimmed.strip_prefix('@') {
+                self.expand_set(set_name, &mut visited_sets, &mut root_atoms)?;
+            } else {
+                let atom = self.parse_target_atom(trimmed)?;
+                root_atoms.push((atom, true));
+            }
+        }
+
+        for (atom, is_explicit) in &root_atoms {
+            if atom.blocker.is_blocker() || self.is_provided(atom) {
+                continue;
+            }
+            let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+            for s in slots {
+                self.root_target_slots.insert((atom.cpn.clone(), s.clone()));
+                if *is_explicit {
+                    self.explicit_target_slots.insert((atom.cpn.clone(), s));
+                }
+            }
+        }
+
+        let mut reqs = Vec::new();
+        let empty_use = BTreeSet::new();
+        for (atom, _) in &root_atoms {
+            if self.is_provided(atom) {
+                continue;
+            }
+            let grounded = GroundedAtom::from_dep_atom(atom, &empty_use);
+            if grounded.blocker.is_blocker() {
+                continue;
+            }
+            let req = self.encode_positive_atom(&grounded);
+            reqs.push(ConditionalRequirement::from(req));
+        }
+
+        // Lazy ConditionalRequirements for installed VDB packages whose bound `:=`
+        // sub-slot dep could break when a target upgrades its sub-slot.
+        let bindings = self.subslot_bindings.clone();
+        for b in bindings {
+            if self
+                .root_target_slots
+                .contains(&(b.vdb_cpn.clone(), b.vdb_slot.clone()))
+            {
+                continue;
+            }
+            if self.dep_blocks_vdb(&b.dep_cpn, &b.dep_slot, &b.bound_subslot, b.vdb_idx) {
+                continue;
+            }
+            let mut st = self.state.borrow_mut();
+            let dep_name = st
+                .arena
+                .intern_pkg_slot(b.dep_cpn.clone(), b.dep_slot.clone());
+            let vdb_name = st
+                .arena
+                .intern_pkg_slot(b.vdb_cpn.clone(), b.vdb_slot.clone());
+            let cond_vs = st.arena.intern_vs(VersionSetKey::NotSubslot {
+                name: dep_name,
+                excluded_subslot: b.bound_subslot.clone(),
+            });
+            let cond_id = st.arena.intern_condition(Condition::Requirement(cond_vs));
+            let target_vs = st
+                .arena
+                .intern_vs(VersionSetKey::AnyInSlot { name: vdb_name });
+            reqs.push(Requirement::Single(target_vs).with_condition(cond_id));
+        }
+
+        Ok(reqs)
+    }
+
+    /// Runs Stage A SAT solve (with VSIDS tightening & speculative-rebuild pruning)
+    /// followed by Stage B DAG ordering, returning `(OrderedPlan, solve_ms, order_ms)`.
+    pub(crate) fn solve_and_order(
+        mut self,
+    ) -> Result<(crate::dag::OrderedPlan, u64, u64), (mortis_plan::ConflictReport, u64, u64)> {
+        let t_solve = std::time::Instant::now();
+        let reqs = match self.build_root_requirements() {
+            Ok(r) => r,
+            Err(msg) => {
+                let report = mortis_plan::ConflictReport {
+                    reason: mortis_plan::ConflictReason::Missing,
+                    summary: msg.clone(),
+                    explanation: msg,
+                    hints: Vec::new(),
+                };
+                return Err((report, t_solve.elapsed().as_millis() as u64, 0));
+            }
+        };
+
+        let mut solver = Solver::new(self);
+        let initial = match solver.solve(Problem::new().requirements(reqs.clone())) {
+            Ok(sol) => sol,
+            Err(UnsolvableOrCancelled::Unsolvable(conflict)) => {
+                let report = crate::conflict::build_conflict_report(&conflict, &solver);
+                return Err((report, t_solve.elapsed().as_millis() as u64, 0));
+            }
+            Err(UnsolvableOrCancelled::Cancelled(_)) => {
+                let report = mortis_plan::ConflictReport {
+                    reason: mortis_plan::ConflictReason::Unsatisfiable,
+                    summary: "resolution cancelled".to_owned(),
+                    explanation: "dependency resolution was cancelled".to_owned(),
+                    hints: Vec::new(),
+                };
+                return Err((report, t_solve.elapsed().as_millis() as u64, 0));
+            }
+        };
+
+        // Invariant 3: bounded post-solve preference-tightening check against CDCL VSIDS drift.
+        let mut solution = initial;
+        let mut pinned_constraints: Vec<VersionSetId> = Vec::new();
+        let mut tried_groups: HashSet<u32> = HashSet::new();
+        const MAX_TIGHTEN_PASSES: usize = 8;
+        for _ in 0..MAX_TIGHTEN_PASSES {
+            let Some((gid, pin_vs)) = solver
+                .provider()
+                .find_tightenable_any_of(&solution, &tried_groups)
+            else {
+                break;
+            };
+            tried_groups.insert(gid);
+            let mut trial = pinned_constraints.clone();
+            trial.push(pin_vs);
+            if let Ok(better) = solver.solve(
+                Problem::new()
+                    .requirements(reqs.clone())
+                    .constraints(trial.clone()),
+            ) {
+                pinned_constraints = trial;
+                solution = better;
+            }
+        }
+
+        let solved = solver.provider().finalize_solution(solution);
+        let solve_ms = t_solve.elapsed().as_millis() as u64;
+
+        let t_order = std::time::Instant::now();
+        match crate::dag::order_plan(solver.provider(), &solved) {
+            Ok(ordered) => Ok((ordered, solve_ms, t_order.elapsed().as_millis() as u64)),
+            Err(cycle) => Err((cycle, solve_ms, t_order.elapsed().as_millis() as u64)),
+        }
+    }
+
+    /// Returns the structured [`ExclusionTag`] for a `StringId`, if any.
+    pub(crate) fn exclusion_tag(&self, id: StringId) -> Option<ExclusionTag> {
+        self.state
+            .borrow()
+            .arena
+            .exclusions
+            .get(id.to_index())
+            .map(|(t, _)| t.clone())
+    }
+
+    /// Returns a cloned [`VersionSetKey`] for conflict inspection.
+    pub(crate) fn version_set_key(&self, id: VersionSetId) -> Option<VersionSetKey> {
+        self.state
+            .borrow()
+            .arena
+            .version_sets
+            .get(id.to_index())
+            .cloned()
+    }
+
+    /// Returns the [`SolvableEntry`] for `id`.
+    pub(crate) fn solvable_entry(&self, id: SolvableId) -> SolvableEntry {
+        self.state.borrow().arena.solvables[id.to_index()].clone()
+    }
+
+    /// Returns `true` if `name` has at least one candidate matching `atom` when
+    /// USE dependencies are ignored (used to classify `UseConflict` vs `Missing`).
+    pub(crate) fn has_candidate_ignoring_use(&self, name: NameId, atom: &GroundedAtom) -> bool {
+        let st = self.state.borrow();
+        let Some(cands) = st.slot_candidates.get(&name) else {
+            return false;
+        };
+        cands.candidates.iter().any(|sid| {
+            st.meta.get(sid).is_some_and(|m| {
+                m.excluded.is_none()
+                    && atom.matches_cpv(&m.cpv)
+                    && atom.matches_slot(&m.slot)
+                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
+            })
+        })
+    }
+
+    /// Returns `true` if `name` has any non-excluded candidate at all.
+    pub(crate) fn has_candidate_in_slot(&self, name: NameId) -> bool {
+        let st = self.state.borrow();
+        st.slot_candidates.get(&name).is_some_and(|c| {
+            c.candidates
+                .iter()
+                .any(|sid| st.meta.get(sid).is_some_and(|m| m.excluded.is_none()))
+        })
+    }
+
+    /// Accesses the loaded `SolverData`.
+    pub(crate) fn data(&self) -> &'a SolverData {
+        self.data
+    }
+
+    /// Accesses the pre-indexed `UseEvaluator`.
+    pub(crate) fn evaluator(&self) -> &UseEvaluator {
+        &self.evaluator
+    }
+
+    pub(super) fn binpkgs_enabled(&self) -> bool {
+        self.request.usepkg
+            || self.request.getbinpkg
+            || self.request.usepkgonly
+            || self.data.config.features.contains("getbinpkg")
+    }
+
+    pub(super) fn remote_binpkgs_enabled(&self) -> bool {
+        self.request.getbinpkg || self.data.config.features.contains("getbinpkg")
+    }
+
+    pub(super) fn binpkg_respect_use(&self) -> bool {
+        self.request
+            .binpkg_respect_use
+            .unwrap_or(!self.request.usepkgonly)
+    }
+
+    fn find_tightenable_any_of(
+        &self,
+        solution: &[SolvableId],
+        tried_groups: &HashSet<u32>,
+    ) -> Option<(u32, VersionSetId)> {
+        let mut st = self.state.borrow_mut();
+        for &sid in solution {
+            let SolvableEntry::AnyOfBranch { group_id, .. } = st.arena.solvables[sid.to_index()]
+            else {
+                continue;
+            };
+            if tried_groups.contains(&group_id) {
+                continue;
+            }
+            let grp = &st.arena.any_of_groups[group_id as usize];
+            if grp.ranked.is_empty() {
+                continue;
+            }
+            let pos = grp.ranked.iter().position(|&b| b == sid).unwrap_or(0);
+            if pos > 0 {
+                let allowed = grp.ranked[..pos].to_vec();
+                let name = grp.name;
+                let vs = st
+                    .arena
+                    .intern_vs(VersionSetKey::PinBranches { name, allowed });
+                return Some((group_id, vs));
+            }
+        }
+        None
+    }
+
+    fn finalize_solution(&self, raw: Vec<SolvableId>) -> SolveOutput {
+        let st = self.state.borrow();
+        let mut selected: Vec<SolvableId> = raw
+            .into_iter()
+            .filter(|sid| {
+                !matches!(
+                    st.arena.solvables[sid.to_index()],
+                    SolvableEntry::AnyOfBranch { .. }
+                )
+            })
+            .collect();
+
+        let mut solved_subslots: HashMap<(Cpn, String), String> = HashMap::new();
+        for &sid in &selected {
+            if let Some(m) = st.meta.get(&sid) {
+                solved_subslots.insert(
+                    (m.cpv.cpn(), m.slot.slot.clone()),
+                    m.slot.effective_subslot().to_owned(),
+                );
+            }
+        }
+
+        let mut subslot_rebuilds: HashSet<(Cpn, String)> = HashSet::new();
+        for sid in &mut selected {
+            let Some(cur_meta) = st.meta.get(sid) else {
+                continue;
+            };
+            if cur_meta.is_vdb {
+                continue;
+            }
+            let cpn = cur_meta.cpv.cpn();
+            let slot_name = cur_meta.slot.slot.clone();
+            let name_id = st.arena.solvables[sid.to_index()].name();
+            let vdb_sid_opt = st.slot_candidates.get(&name_id).and_then(|c| {
+                c.candidates
+                    .iter()
+                    .copied()
+                    .find(|s| matches!(st.arena.solvables[s.to_index()], SolvableEntry::Vdb { .. }))
+            });
+            let Some(vdb_sid) = vdb_sid_opt else {
+                continue;
+            };
+            let Some(vdb_meta) = st.meta.get(&vdb_sid) else {
+                continue;
+            };
+            let SolvableEntry::Vdb { vdb_idx, .. } = st.arena.solvables[vdb_sid.to_index()] else {
+                continue;
+            };
+
+            let any_bound_broken = self.vdb_bindings_by_idx.get(&vdb_idx).is_some_and(|idxs| {
+                idxs.iter().any(|&bi| {
+                    let b = &self.subslot_bindings[bi];
+                    solved_subslots
+                        .get(&(b.dep_cpn.clone(), b.dep_slot.clone()))
+                        .is_some_and(|ss| ss != &b.bound_subslot)
+                })
+            });
+
+            if any_bound_broken && cur_meta.cpv == vdb_meta.cpv {
+                subslot_rebuilds.insert((cpn, slot_name));
+            } else if vdb_meta.speculative_subslot_rebuild
+                && vdb_meta.excluded.is_none()
+                && !vdb_meta.same_ver_rebuild_preferred
+                && !any_bound_broken
+                && cur_meta.cpv == vdb_meta.cpv
+                && cur_meta.slot == vdb_meta.slot
+            {
+                *sid = vdb_sid;
+            }
+        }
+
+        let mut metas = HashMap::with_capacity(selected.len());
+        for &sid in &selected {
+            if let Some(m) = st.meta.get(&sid) {
+                metas.insert(sid, Rc::clone(m));
+            }
+        }
+
+        SolveOutput {
+            selected,
+            metas,
+            subslot_rebuilds,
+            warnings: st.warnings.clone(),
+        }
+    }
+}
+
+/// Extracts bound `:=` sub-slot dependencies from installed VDB packages when
+/// repos or binpkgs contain at least one candidate with a different sub-slot.
+fn collect_subslot_bindings(
+    data: &SolverData,
+) -> (Vec<VdbSubslotBinding>, HashMap<usize, Vec<usize>>) {
+    let mut subslots_by_slot: HashMap<(Cpn, String), HashSet<String>> = HashMap::new();
+    for p in &data.vdb.packages {
+        subslots_by_slot
+            .entry((p.cpn.clone(), p.slot.slot.clone()))
+            .or_default()
+            .insert(p.slot.effective_subslot().to_owned());
+    }
+    for p in &data.repos.packages {
+        subslots_by_slot
+            .entry((p.cpn.clone(), p.slot.slot.clone()))
+            .or_default()
+            .insert(p.slot.effective_subslot().to_owned());
+    }
+    for p in &data.binpkgs.packages {
+        subslots_by_slot
+            .entry((p.cpn.clone(), p.slot.slot.clone()))
+            .or_default()
+            .insert(p.slot.effective_subslot().to_owned());
+    }
+
+    let mut bindings = Vec::new();
+    let mut by_idx: HashMap<usize, Vec<usize>> = HashMap::new();
+
+    for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
+        let mut seen: HashSet<(Cpn, String, String)> = HashSet::new();
+        for raw in [&vdb.rdepend, &vdb.depend, &vdb.bdepend, &vdb.idepend] {
+            if !raw.contains('=') || !raw.contains('/') {
+                continue;
+            }
+            let Ok(expr) = parse_dep_expr(raw) else {
+                continue;
+            };
+            let grounded = ground_dep_expr(&expr, &vdb.use_enabled);
+            collect_bound_atoms_in_exprs(&grounded, &mut |atom| {
+                if atom.blocker != Blocker::None {
+                    return;
+                }
+                if let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) = &atom.slot {
+                    let key = (atom.cpn.clone(), dep_slot.clone());
+                    let has_other_ss = subslots_by_slot
+                        .get(&key)
+                        .is_some_and(|set| set.iter().any(|s| s != bound_ss));
+                    if has_other_ss
+                        && seen.insert((atom.cpn.clone(), dep_slot.clone(), bound_ss.clone()))
+                    {
+                        let idx = bindings.len();
+                        bindings.push(VdbSubslotBinding {
+                            vdb_idx,
+                            vdb_cpn: vdb.cpn.clone(),
+                            vdb_slot: vdb.slot.slot.clone(),
+                            dep_cpn: atom.cpn.clone(),
+                            dep_slot: dep_slot.clone(),
+                            bound_subslot: bound_ss.clone(),
+                        });
+                        by_idx.entry(vdb_idx).or_default().push(idx);
+                    }
+                }
+            });
+        }
+    }
+
+    (bindings, by_idx)
+}
+
+fn collect_bound_atoms_in_exprs(exprs: &[GroundedExpr], f: &mut impl FnMut(&GroundedAtom)) {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) => f(a),
+            GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => collect_bound_atoms_in_exprs(v, f),
+        }
+    }
+}

@@ -1,0 +1,376 @@
+//! Shared synthetic Portage ecosystem fixture builder for `mortis-solver` tests.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use mortis_plan::{Digests, ResolvePlan, ResolveRequest};
+use mortis_pms::{Cpv, parse_iuse, parse_keywords};
+use mortis_solver::SolverData;
+use mortis_store::cache::{RepoIndex, RepoPkg};
+use mortis_store::config::{PortageConfig, ProfileNode, RepoConfig};
+use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
+use mortis_store::vdb::{VdbIndex, VdbPkg};
+
+pub(crate) struct EcoBuilder {
+    pub(crate) config: PortageConfig,
+    pub(crate) repos: Vec<RepoPkg>,
+    pub(crate) vdb: Vec<VdbPkg>,
+    pub(crate) binpkgs: Vec<BinpkgEntry>,
+}
+
+impl EcoBuilder {
+    pub(crate) fn new() -> Self {
+        let mut vars = BTreeMap::new();
+        vars.insert("ARCH".into(), "amd64".into());
+        vars.insert("ACCEPT_KEYWORDS".into(), "amd64".into());
+        vars.insert("ACCEPT_LICENSE".into(), "* -@EULA".into());
+        vars.insert("IUSE_IMPLICIT".into(), "abi_x86_64 prefix".into());
+        vars.insert("USE_EXPAND_IMPLICIT".into(), "ARCH KERNEL ELIBC".into());
+        vars.insert("USE_EXPAND_UNPREFIXED".into(), "ARCH".into());
+        vars.insert("USE_EXPAND".into(), "KERNEL ELIBC".into());
+        vars.insert("USE_EXPAND_VALUES_ARCH".into(), "amd64 arm64".into());
+        vars.insert("USE_EXPAND_VALUES_KERNEL".into(), "linux".into());
+        vars.insert("USE_EXPAND_VALUES_ELIBC".into(), "glibc".into());
+
+        let mut profile = ProfileNode {
+            eapi: "8".into(),
+            repo: Some("gentoo".into()),
+            ..Default::default()
+        };
+        profile.make_defaults.insert("ARCH".into(), "amd64".into());
+        profile
+            .make_defaults
+            .insert("KERNEL".into(), "linux".into());
+        profile.make_defaults.insert("ELIBC".into(), "glibc".into());
+        profile.make_defaults.insert("USE".into(), "amd64".into());
+
+        let mut license_groups = BTreeMap::new();
+        license_groups.insert("EULA".into(), vec!["Proprietary-EULA".into()]);
+
+        let config = PortageConfig {
+            main_repo: "gentoo".into(),
+            repos: vec![RepoConfig {
+                name: "gentoo".into(),
+                location: PathBuf::from("/nonexistent/repo/gentoo"),
+                priority: -1000,
+                masters: Vec::new(),
+                auto_sync: true,
+                profile_formats: Vec::new(),
+                profile_eapi_when_unspecified: None,
+            }],
+            vars,
+            profiles: vec![profile],
+            license_groups,
+            distdir: PathBuf::from("/nonexistent/distfiles"),
+            pkgdir: PathBuf::from("/nonexistent/binpkgs"),
+            ..Default::default()
+        };
+
+        Self {
+            config,
+            repos: Vec::new(),
+            vdb: Vec::new(),
+            binpkgs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_repo_cfg(
+        &mut self,
+        name: &str,
+        location: PathBuf,
+        priority: i32,
+    ) -> &mut Self {
+        if let Some(existing) = self.config.repos.iter_mut().find(|r| r.name == name) {
+            existing.location = location;
+            existing.priority = priority;
+        } else {
+            self.config.repos.push(RepoConfig {
+                name: name.into(),
+                location,
+                priority,
+                masters: vec!["gentoo".into()],
+                auto_sync: false,
+                profile_formats: Vec::new(),
+                profile_eapi_when_unspecified: None,
+            });
+        }
+        self
+    }
+
+    pub(crate) fn repo(&mut self, cpv_str: &str) -> PkgMut<'_> {
+        let cpv: Cpv = cpv_str.parse().unwrap();
+        let pkg = RepoPkg {
+            cpn: cpv.cpn(),
+            cpv,
+            repo: "gentoo".into(),
+            eapi: "8".into(),
+            slot: "0".parse().unwrap(),
+            keywords: parse_keywords("amd64").unwrap(),
+            iuse: Vec::new(),
+            depend: String::new(),
+            rdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            src_uri: String::new(),
+            license: "MIT".into(),
+            required_use: String::new(),
+            restrict: String::new(),
+            properties: String::new(),
+            defined_phases: Vec::new(),
+        };
+        self.repos.push(pkg);
+        PkgMut(self.repos.last_mut().unwrap())
+    }
+
+    pub(crate) fn vdb(&mut self, cpv_str: &str) -> VdbMut<'_> {
+        let cpv: Cpv = cpv_str.parse().unwrap();
+        let mut use_enabled = BTreeSet::new();
+        use_enabled.insert("amd64".into());
+        use_enabled.insert("kernel_linux".into());
+        use_enabled.insert("elibc_glibc".into());
+        let pkg = VdbPkg {
+            cpn: cpv.cpn(),
+            cpv,
+            slot: "0".parse().unwrap(),
+            eapi: "8".into(),
+            repo: "gentoo".into(),
+            depend: String::new(),
+            rdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            license: "MIT".into(),
+            keywords: parse_keywords("amd64").unwrap(),
+            use_enabled,
+            iuse: Vec::new(),
+            iuse_effective: None,
+            counter: 1,
+            build_time: 1_700_000_000,
+            build_id: None,
+            binpkg_md5: None,
+            size: 1024,
+            defined_phases: Vec::new(),
+            restrict: String::new(),
+            properties: String::new(),
+        };
+        self.vdb.push(pkg);
+        VdbMut(self.vdb.last_mut().unwrap())
+    }
+
+    pub(crate) fn binpkg(&mut self, cpv_str: &str, build_id: u64) -> BinpkgMut<'_> {
+        let cpv: Cpv = cpv_str.parse().unwrap();
+        let mut use_enabled = BTreeSet::new();
+        use_enabled.insert("amd64".into());
+        use_enabled.insert("kernel_linux".into());
+        use_enabled.insert("elibc_glibc".into());
+        let mut digests = Digests::new();
+        digests.insert("SHA1".into(), "deadbeef".into());
+        let rel = format!("{}/{}-{build_id}.gpkg.tar", cpv.cp(), cpv.pf());
+        let pkg = BinpkgEntry {
+            cpn: cpv.cpn(),
+            cpv,
+            slot: "0".parse().unwrap(),
+            build_id: Some(build_id),
+            build_time: 1_700_000_000 + build_id,
+            mtime: Some(1_765_000_000 + build_id as i64),
+            size: Some(4096),
+            digests,
+            path: PathBuf::from(rel),
+            base_uri: None,
+            binhost: None,
+            is_remote: false,
+            verify_signature: None,
+            repo: "gentoo".into(),
+            eapi: "8".into(),
+            keywords: parse_keywords("amd64").unwrap(),
+            iuse: Vec::new(),
+            iuse_effective: None,
+            use_enabled,
+            rdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            depend: String::new(),
+            bdepend: String::new(),
+            license: "MIT".into(),
+            restrict: String::new(),
+            properties: String::new(),
+            defined_phases: Vec::new(),
+        };
+        self.binpkgs.push(pkg);
+        BinpkgMut(self.binpkgs.last_mut().unwrap())
+    }
+
+    pub(crate) fn world(&mut self, atoms: &[&str]) -> &mut Self {
+        self.config
+            .sets
+            .selected
+            .extend(atoms.iter().map(|s| (*s).to_owned()));
+        self
+    }
+
+    pub(crate) fn make_use(&mut self, use_str: &str) -> &mut Self {
+        self.config
+            .make_conf
+            .insert("USE".into(), use_str.to_owned());
+        self
+    }
+
+    pub(crate) fn build(self) -> SolverData {
+        SolverData {
+            config: self.config,
+            repos: RepoIndex::from_packages(self.repos),
+            vdb: VdbIndex::from_packages(self.vdb),
+            binpkgs: BinpkgIndex::from_packages(self.binpkgs),
+        }
+    }
+}
+
+pub(crate) struct PkgMut<'a>(pub(crate) &'a mut RepoPkg);
+impl PkgMut<'_> {
+    pub(crate) fn slot(&mut self, s: &str) -> &mut Self {
+        self.0.slot = s.parse().unwrap();
+        self
+    }
+    pub(crate) fn repo_name(&mut self, r: &str) -> &mut Self {
+        self.0.repo = r.into();
+        self
+    }
+    pub(crate) fn keywords(&mut self, kw: &str) -> &mut Self {
+        self.0.keywords = parse_keywords(kw).unwrap();
+        self
+    }
+    pub(crate) fn iuse(&mut self, s: &str) -> &mut Self {
+        self.0.iuse = parse_iuse(s).unwrap();
+        self
+    }
+    pub(crate) fn rdepend(&mut self, s: &str) -> &mut Self {
+        self.0.rdepend = s.into();
+        self
+    }
+    pub(crate) fn depend(&mut self, s: &str) -> &mut Self {
+        self.0.depend = s.into();
+        self
+    }
+    pub(crate) fn bdepend(&mut self, s: &str) -> &mut Self {
+        self.0.bdepend = s.into();
+        self
+    }
+    pub(crate) fn idepend(&mut self, s: &str) -> &mut Self {
+        self.0.idepend = s.into();
+        self
+    }
+    pub(crate) fn pdepend(&mut self, s: &str) -> &mut Self {
+        self.0.pdepend = s.into();
+        self
+    }
+    pub(crate) fn required_use(&mut self, s: &str) -> &mut Self {
+        self.0.required_use = s.into();
+        self
+    }
+    pub(crate) fn license(&mut self, s: &str) -> &mut Self {
+        self.0.license = s.into();
+        self
+    }
+    pub(crate) fn src_uri(&mut self, s: &str) -> &mut Self {
+        self.0.src_uri = s.into();
+        self
+    }
+    pub(crate) fn restrict(&mut self, s: &str) -> &mut Self {
+        self.0.restrict = s.into();
+        self
+    }
+    pub(crate) fn properties(&mut self, s: &str) -> &mut Self {
+        self.0.properties = s.into();
+        self
+    }
+}
+
+pub(crate) struct VdbMut<'a>(pub(crate) &'a mut VdbPkg);
+impl VdbMut<'_> {
+    pub(crate) fn slot(&mut self, s: &str) -> &mut Self {
+        self.0.slot = s.parse().unwrap();
+        self
+    }
+    pub(crate) fn repo_name(&mut self, r: &str) -> &mut Self {
+        self.0.repo = r.into();
+        self
+    }
+    pub(crate) fn iuse(&mut self, s: &str) -> &mut Self {
+        self.0.iuse = parse_iuse(s).unwrap();
+        self
+    }
+    pub(crate) fn iuse_effective(&mut self, flags: &[&str]) -> &mut Self {
+        self.0.iuse_effective = Some(flags.iter().map(|s| (*s).to_owned()).collect());
+        self
+    }
+    pub(crate) fn use_flags(&mut self, flags: &[&str]) -> &mut Self {
+        for f in flags {
+            self.0.use_enabled.insert((*f).to_owned());
+        }
+        self
+    }
+    pub(crate) fn rdepend(&mut self, s: &str) -> &mut Self {
+        self.0.rdepend = s.into();
+        self
+    }
+    pub(crate) fn bdepend(&mut self, s: &str) -> &mut Self {
+        self.0.bdepend = s.into();
+        self
+    }
+}
+
+pub(crate) struct BinpkgMut<'a>(pub(crate) &'a mut BinpkgEntry);
+impl BinpkgMut<'_> {
+    pub(crate) fn iuse(&mut self, s: &str) -> &mut Self {
+        self.0.iuse = parse_iuse(s).unwrap();
+        self
+    }
+    pub(crate) fn use_flags(&mut self, flags: &[&str]) -> &mut Self {
+        for f in flags {
+            self.0.use_enabled.insert((*f).to_owned());
+        }
+        self
+    }
+    pub(crate) fn rdepend(&mut self, s: &str) -> &mut Self {
+        self.0.rdepend = s.into();
+        self
+    }
+    pub(crate) fn idepend(&mut self, s: &str) -> &mut Self {
+        self.0.idepend = s.into();
+        self
+    }
+    pub(crate) fn depend(&mut self, s: &str) -> &mut Self {
+        self.0.depend = s.into();
+        self
+    }
+    pub(crate) fn bdepend(&mut self, s: &str) -> &mut Self {
+        self.0.bdepend = s.into();
+        self
+    }
+    pub(crate) fn remote(
+        &mut self,
+        binhost: &str,
+        base_uri: &str,
+        verify_sig: Option<bool>,
+    ) -> &mut Self {
+        self.0.is_remote = true;
+        self.0.binhost = Some(binhost.into());
+        self.0.base_uri = Some(base_uri.into());
+        self.0.verify_signature = verify_sig;
+        self
+    }
+}
+
+pub(crate) fn req(targets: &[&str]) -> ResolveRequest {
+    ResolveRequest {
+        targets: targets.iter().map(|s| (*s).to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn cpvs(plan: &ResolvePlan) -> Vec<&str> {
+    plan.actions.iter().map(|a| a.cpv.as_str()).collect()
+}

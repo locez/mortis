@@ -1,0 +1,583 @@
+//! Stage B: 5-class dependency DAG, VDB-satisfaction relaxation, blocker
+//! resolution/uninstall planning, `UseFlagState` diffing, and deterministic
+//! topological merge-order emitter.
+
+mod graph;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use mortis_plan::{
+    ActionKind, BlockerKind, ChangeKind, ConflictReport, PlannedAction, PlannedBlocker,
+    UseFlagState,
+};
+use mortis_pms::{Blocker, Cpn, Cpv, Slot, parse_dep_expr};
+use mortis_store::vdb::VdbPkg;
+use resolvo::SolvableId;
+
+use crate::intern::SolvableEntry;
+use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
+
+/// Ordered merge/uninstall plan paired with metadata needed by `NativePlanSource`.
+#[derive(Debug)]
+pub(crate) struct OrderedPlan {
+    /// Final topologically ordered actions.
+    pub(crate) actions: Vec<PlannedAction>,
+    /// Blockers observed or resolved in the plan.
+    pub(crate) blockers: Vec<PlannedBlocker>,
+    /// Non-fatal warnings (e.g. broken `RDEPEND` cycles).
+    pub(crate) warnings: Vec<String>,
+    /// Backing `SolvableEntry` for each action index (`None` for `Uninstall`).
+    pub(crate) action_sources: Vec<Option<SolvableEntry>>,
+    /// Effective USE enabled set for each action index (for `NativePlanSource`).
+    pub(crate) action_enabled_use: Vec<BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EdgeKind {
+    HardBlocker,
+    Bdepend,
+    Depend,
+    Idepend,
+    RdependSlotOp,
+    Rdepend,
+    Pdepend,
+    SoftBlocker,
+}
+
+impl EdgeKind {
+    /// Relaxation tier for Tarjan SCC cycle breaking (lower = relaxed earlier).
+    /// `None` means strictly unbreakable (bootstrap cycle).
+    pub(super) fn relax_tier(self, vdb_satisfied: bool) -> Option<u8> {
+        if matches!(self, Self::HardBlocker) {
+            return None;
+        }
+        if vdb_satisfied {
+            return Some(1);
+        }
+        match self {
+            Self::Pdepend | Self::SoftBlocker => Some(2),
+            Self::Rdepend => Some(3),
+            Self::RdependSlotOp => Some(4),
+            Self::Bdepend | Self::Depend | Self::Idepend | Self::HardBlocker => None,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::HardBlocker => "!!blocker",
+            Self::Bdepend => "BDEPEND",
+            Self::Depend => "DEPEND",
+            Self::Idepend => "IDEPEND",
+            Self::RdependSlotOp => "RDEPEND(:=)",
+            Self::Rdepend => "RDEPEND",
+            Self::Pdepend => "PDEPEND",
+            Self::SoftBlocker => "!blocker",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DagEdge {
+    /// Prerequisite node index that must execute BEFORE `owner`.
+    pub(super) prereq: usize,
+    pub(super) kind: EdgeKind,
+    pub(super) vdb_satisfied: bool,
+    pub(super) active: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct ActionNode {
+    pub(super) action: PlannedAction,
+    pub(super) source: Option<SolvableEntry>,
+    pub(super) cpv: Cpv,
+    pub(super) cpn: Cpn,
+    pub(super) slot: Slot,
+    pub(super) repo: String,
+    pub(super) eff_use: BTreeSet<String>,
+    pub(super) iuse_effective: BTreeSet<String>,
+    pub(super) deps: Vec<(DepClass, GroundedAtom)>,
+    pub(super) hard_uninstall: bool,
+}
+
+/// Runs Stage B: classifies actions, identifies blocker uninstalls, builds the
+/// typed 5-class DAG, breaks cycles via VDB-satisfaction + Tarjan SCC tiers,
+/// and emits a deterministic topological order.
+pub(crate) fn order_plan(
+    provider: &PortageProvider<'_>,
+    solved: &SolveOutput,
+) -> Result<OrderedPlan, ConflictReport> {
+    let data = provider.data();
+    let mut warnings = solved.warnings.clone();
+
+    let mut solved_by_slot: HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)> =
+        HashMap::new();
+    for &sid in &solved.selected {
+        let Some(meta) = solved.metas.get(&sid) else {
+            continue;
+        };
+        let entry = provider.solvable_entry(sid);
+        solved_by_slot.insert(
+            (meta.cpv.cpn(), meta.slot.slot.clone()),
+            (sid, entry, meta.as_ref()),
+        );
+    }
+
+    let mut nodes: Vec<ActionNode> = Vec::new();
+    let mut slot_to_node: HashMap<(Cpn, String), usize> = HashMap::new();
+    let mut manifest_sizes: HashMap<(String, Cpn), BTreeMap<String, u64>> = HashMap::new();
+
+    let mut sorted_slots: Vec<(Cpn, String)> = solved_by_slot.keys().cloned().collect();
+    sorted_slots.sort();
+
+    for key in &sorted_slots {
+        let (_, entry, meta) = &solved_by_slot[key];
+        if meta.is_vdb {
+            continue;
+        }
+        let old_vdb = data
+            .vdb
+            .get(&meta.cpv.cpn())
+            .find(|v| v.slot.slot == meta.slot.slot);
+        let any_vdb_other_slot =
+            old_vdb.is_none() && data.vdb.get(&meta.cpv.cpn()).next().is_some();
+
+        let kind = if meta.is_binpkg {
+            ActionKind::Binpkg
+        } else {
+            ActionKind::Ebuild
+        };
+        let change = match old_vdb {
+            Some(old) => {
+                if meta.cpv.version > old.cpv.version {
+                    ChangeKind::Upgrade
+                } else if meta.cpv.version < old.cpv.version {
+                    ChangeKind::Downgrade
+                } else if solved.subslot_rebuilds.contains(key) {
+                    ChangeKind::SlotRebuild
+                } else {
+                    ChangeKind::Reinstall
+                }
+            }
+            None if any_vdb_other_slot => ChangeKind::NewSlot,
+            None => ChangeKind::New,
+        };
+
+        let use_flags = compute_use_flag_states(meta, old_vdb);
+        let deps = extract_node_deps(provider, entry, &meta.eff_use.enabled);
+        let repo_opt = (!meta.repo.is_empty()).then(|| meta.repo.clone());
+        let download_size =
+            estimate_download_size(provider, entry, &meta.eff_use.enabled, &mut manifest_sizes);
+
+        let action = PlannedAction {
+            kind,
+            change,
+            cpv: meta.cpv.to_string(),
+            old_cpv: old_vdb.map(|v| v.cpv.to_string()),
+            slot: meta.slot.slot.clone(),
+            subslot: meta.slot.subslot.clone(),
+            repo: repo_opt,
+            build_id: meta.build_id,
+            use_flags,
+            download_size,
+        };
+
+        let idx = nodes.len();
+        slot_to_node.insert(key.clone(), idx);
+        nodes.push(ActionNode {
+            action,
+            source: Some(entry.clone()),
+            cpv: meta.cpv.clone(),
+            cpn: meta.cpv.cpn(),
+            slot: meta.slot.clone(),
+            repo: meta.repo.clone(),
+            eff_use: meta.eff_use.enabled.clone(),
+            iuse_effective: meta.eff_use.iuse_effective.clone(),
+            deps,
+            hard_uninstall: false,
+        });
+    }
+
+    let mut blockers: Vec<PlannedBlocker> = Vec::new();
+    let mut uninstall_by_vdb: HashMap<usize, usize> = HashMap::new();
+    let mut blocker_edges: Vec<(usize, usize, EdgeKind)> = Vec::new();
+
+    let merge_count = nodes.len();
+    for owner_idx in 0..merge_count {
+        let owner_cpv = nodes[owner_idx].cpv.to_string();
+        let owner_cpn = nodes[owner_idx].cpn.clone();
+        let owner_slot = nodes[owner_idx].slot.slot.clone();
+        let blocker_atoms: Vec<GroundedAtom> = nodes[owner_idx]
+            .deps
+            .iter()
+            .filter(|(_, a)| a.blocker.is_blocker())
+            .map(|(_, a)| a.clone())
+            .collect();
+
+        for atom in blocker_atoms {
+            let bkind = match atom.blocker {
+                Blocker::Hard => BlockerKind::Hard,
+                Blocker::Soft => BlockerKind::Soft,
+                Blocker::None => continue,
+            };
+            let mut blocked_cpvs = Vec::new();
+            let Some(vdb_idxs) = data.vdb.by_cpn.get(&atom.cpn) else {
+                continue;
+            };
+            for &vdb_idx in vdb_idxs {
+                let vdb = &data.vdb.packages[vdb_idx];
+                let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
+                if !atom.matches_full(
+                    &vdb.cpv,
+                    &vdb.slot,
+                    (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+                    &vdb_eff_iuse,
+                    &vdb.use_enabled,
+                ) {
+                    continue;
+                }
+                if vdb.cpn == owner_cpn && vdb.slot.slot == owner_slot {
+                    continue;
+                }
+                blocked_cpvs.push(vdb.cpv.to_string());
+
+                let vdb_slot_key = (vdb.cpn.clone(), vdb.slot.slot.clone());
+                if let Some(&repl_node) = slot_to_node.get(&vdb_slot_key) {
+                    let edge_kind = match bkind {
+                        BlockerKind::Hard => EdgeKind::HardBlocker,
+                        BlockerKind::Soft => EdgeKind::SoftBlocker,
+                    };
+                    blocker_edges.push((owner_idx, repl_node, edge_kind));
+                } else if !solved_by_slot.contains_key(&vdb_slot_key) {
+                    let uninst_idx = *uninstall_by_vdb.entry(vdb_idx).or_insert_with(|| {
+                        let uidx = nodes.len();
+                        nodes.push(ActionNode {
+                            action: PlannedAction {
+                                kind: ActionKind::Uninstall,
+                                change: ChangeKind::Uninstall,
+                                cpv: vdb.cpv.to_string(),
+                                old_cpv: Some(vdb.cpv.to_string()),
+                                slot: vdb.slot.slot.clone(),
+                                subslot: vdb.slot.subslot.clone(),
+                                repo: (!vdb.repo.is_empty()).then(|| vdb.repo.clone()),
+                                build_id: vdb.build_id,
+                                use_flags: Vec::new(),
+                                download_size: 0,
+                            },
+                            source: None,
+                            cpv: vdb.cpv.clone(),
+                            cpn: vdb.cpn.clone(),
+                            slot: vdb.slot.clone(),
+                            repo: vdb.repo.clone(),
+                            eff_use: vdb.use_enabled.clone(),
+                            iuse_effective: vdb_eff_iuse.clone(),
+                            deps: Vec::new(),
+                            hard_uninstall: bkind == BlockerKind::Hard,
+                        });
+                        uidx
+                    });
+                    if bkind == BlockerKind::Hard {
+                        nodes[uninst_idx].hard_uninstall = true;
+                        blocker_edges.push((owner_idx, uninst_idx, EdgeKind::HardBlocker));
+                    } else {
+                        blocker_edges.push((uninst_idx, owner_idx, EdgeKind::SoftBlocker));
+                    }
+                }
+            }
+
+            if !blocked_cpvs.is_empty() {
+                blockers.push(PlannedBlocker {
+                    kind: bkind,
+                    atom: atom.to_string(),
+                    owner: owner_cpv.clone(),
+                    blocked: blocked_cpvs,
+                    resolved: true,
+                });
+            }
+        }
+    }
+
+    let n = nodes.len();
+    let mut edges: Vec<Vec<DagEdge>> = vec![Vec::new(); n];
+    let mut edge_seen: HashSet<(usize, usize, u8)> = HashSet::new();
+
+    for (u, prereq, kind) in blocker_edges {
+        if u != prereq && edge_seen.insert((u, prereq, kind as u8)) {
+            edges[u].push(DagEdge {
+                prereq,
+                kind,
+                vdb_satisfied: false,
+                active: true,
+            });
+        }
+    }
+
+    for u in 0..merge_count {
+        for (dep_class, atom) in &nodes[u].deps {
+            if atom.blocker.is_blocker() {
+                continue;
+            }
+            let is_slot_op = atom
+                .slot
+                .as_ref()
+                .is_some_and(|s| s.is_slot_operator_equal());
+            let kind = match dep_class {
+                DepClass::Bdepend => EdgeKind::Bdepend,
+                DepClass::Depend => EdgeKind::Depend,
+                DepClass::Idepend => EdgeKind::Idepend,
+                DepClass::Rdepend if is_slot_op => EdgeKind::RdependSlotOp,
+                DepClass::Rdepend => EdgeKind::Rdepend,
+                DepClass::Pdepend => EdgeKind::Pdepend,
+            };
+
+            for ((cpn, _), &v) in &slot_to_node {
+                if *cpn != atom.cpn || v == u {
+                    continue;
+                }
+                let target = &nodes[v];
+                if !atom.matches_full(
+                    &target.cpv,
+                    &target.slot,
+                    (!target.repo.is_empty()).then_some(target.repo.as_str()),
+                    &target.iuse_effective,
+                    &target.eff_use,
+                ) {
+                    continue;
+                }
+                let vdb_sat = is_atom_vdb_satisfied(
+                    provider,
+                    atom,
+                    is_slot_op.then_some(&target.slot),
+                    &uninstall_by_vdb,
+                );
+                if edge_seen.insert((u, v, kind as u8)) {
+                    edges[u].push(DagEdge {
+                        prereq: v,
+                        kind,
+                        vdb_satisfied: vdb_sat,
+                        active: true,
+                    });
+                }
+            }
+        }
+    }
+
+    graph::break_cycles(&nodes, &mut edges, &mut warnings)?;
+    let order = graph::topo_sort_deterministic(&nodes, &edges);
+
+    let mut actions = Vec::with_capacity(n);
+    let mut action_sources = Vec::with_capacity(n);
+    let mut action_enabled_use = Vec::with_capacity(n);
+    let mut slots_vec: Vec<Option<ActionNode>> = nodes.into_iter().map(Some).collect();
+    for idx in order {
+        let node = slots_vec[idx].take().unwrap();
+        actions.push(node.action);
+        action_sources.push(node.source);
+        action_enabled_use.push(node.eff_use);
+    }
+
+    Ok(OrderedPlan {
+        actions,
+        blockers,
+        warnings,
+        action_sources,
+        action_enabled_use,
+    })
+}
+
+fn vdb_effective_iuse(provider: &PortageProvider<'_>, vdb: &VdbPkg) -> BTreeSet<String> {
+    let mut eff = vdb.iuse_effective.clone().unwrap_or_else(|| {
+        let mut s: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
+        s.extend(
+            provider
+                .evaluator()
+                .profile_iuse_effective()
+                .iter()
+                .cloned(),
+        );
+        s
+    });
+    for e in &vdb.iuse {
+        eff.insert(e.flag.clone());
+    }
+    eff
+}
+
+fn is_atom_vdb_satisfied(
+    provider: &PortageProvider<'_>,
+    atom: &GroundedAtom,
+    require_target_slot: Option<&Slot>,
+    uninstall_by_vdb: &HashMap<usize, usize>,
+) -> bool {
+    let data = provider.data();
+    let Some(idxs) = data.vdb.by_cpn.get(&atom.cpn) else {
+        return false;
+    };
+    for &vdb_idx in idxs {
+        if uninstall_by_vdb.contains_key(&vdb_idx) {
+            continue;
+        }
+        let vdb = &data.vdb.packages[vdb_idx];
+        if let Some(target_slot) = require_target_slot
+            && (vdb.slot.slot != target_slot.slot
+                || vdb.slot.effective_subslot() != target_slot.effective_subslot())
+        {
+            continue;
+        }
+        let eff_iuse = vdb_effective_iuse(provider, vdb);
+        if atom.matches_full(
+            &vdb.cpv,
+            &vdb.slot,
+            (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+            &eff_iuse,
+            &vdb.use_enabled,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_node_deps(
+    provider: &PortageProvider<'_>,
+    entry: &SolvableEntry,
+    enabled: &BTreeSet<String>,
+) -> Vec<(DepClass, GroundedAtom)> {
+    let data = provider.data();
+    let pairs: Vec<(DepClass, &str)> = match *entry {
+        SolvableEntry::Ebuild { repo_idx, .. } => {
+            let p = &data.repos.packages[repo_idx];
+            vec![
+                (DepClass::Bdepend, p.bdepend.as_str()),
+                (DepClass::Depend, p.depend.as_str()),
+                (DepClass::Idepend, p.idepend.as_str()),
+                (DepClass::Rdepend, p.rdepend.as_str()),
+                (DepClass::Pdepend, p.pdepend.as_str()),
+            ]
+        }
+        SolvableEntry::Binpkg { binpkg_idx, .. } => {
+            let p = &data.binpkgs.packages[binpkg_idx];
+            vec![
+                (DepClass::Idepend, p.idepend.as_str()),
+                (DepClass::Rdepend, p.rdepend.as_str()),
+                (DepClass::Pdepend, p.pdepend.as_str()),
+            ]
+        }
+        SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for (class, raw) in pairs {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Ok(expr) = parse_dep_expr(raw) {
+            let grounded = ground_dep_expr(&expr, enabled);
+            flatten_grounded_atoms(&grounded, class, &mut out);
+        }
+    }
+    out
+}
+
+fn flatten_grounded_atoms(
+    exprs: &[GroundedExpr],
+    class: DepClass,
+    out: &mut Vec<(DepClass, GroundedAtom)>,
+) {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) => out.push((class, (**a).clone())),
+            GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => {
+                flatten_grounded_atoms(v, class, out)
+            }
+        }
+    }
+}
+
+fn compute_use_flag_states(meta: &CandidateMeta, old_vdb: Option<&VdbPkg>) -> Vec<UseFlagState> {
+    let old_iuse: BTreeSet<String> = old_vdb
+        .map(|v| v.iuse.iter().map(|e| e.flag.clone()).collect())
+        .unwrap_or_default();
+    let old_use: &BTreeSet<String> = match old_vdb {
+        Some(v) => &v.use_enabled,
+        None => {
+            static EMPTY: BTreeSet<String> = BTreeSet::new();
+            &EMPTY
+        }
+    };
+
+    let mut all_names: BTreeSet<&String> = meta.eff_use.iuse.iter().collect();
+    if old_vdb.is_some() {
+        all_names.extend(old_iuse.iter());
+    }
+
+    let mut out = Vec::with_capacity(all_names.len());
+    for name in all_names {
+        let in_cur = meta.eff_use.iuse.contains(name);
+        let in_old = old_iuse.contains(name);
+        let enabled = in_cur && meta.eff_use.enabled.contains(name);
+        let was_enabled = in_old && old_use.contains(name);
+        let added = old_vdb.is_some() && in_cur && !in_old;
+        let removed = old_vdb.is_some() && !in_cur && in_old;
+        let changed = old_vdb.is_some() && (enabled != was_enabled);
+        out.push(UseFlagState {
+            name: name.clone(),
+            enabled,
+            changed,
+            added,
+            removed,
+            forced: in_cur && meta.eff_use.forced.contains(name),
+            masked: in_cur && meta.eff_use.masked.contains(name),
+        });
+    }
+    out
+}
+
+fn estimate_download_size(
+    provider: &PortageProvider<'_>,
+    entry: &SolvableEntry,
+    enabled: &BTreeSet<String>,
+    manifest_sizes: &mut HashMap<(String, Cpn), BTreeMap<String, u64>>,
+) -> u64 {
+    let data = provider.data();
+    match *entry {
+        SolvableEntry::Binpkg { binpkg_idx, .. } => {
+            let p = &data.binpkgs.packages[binpkg_idx];
+            if p.is_remote { p.size.unwrap_or(0) } else { 0 }
+        }
+        SolvableEntry::Ebuild { repo_idx, .. } => {
+            let pkg = &data.repos.packages[repo_idx];
+            if pkg.src_uri.trim().is_empty() {
+                return 0;
+            }
+            let key = (pkg.repo.clone(), pkg.cpn.clone());
+            let sizes = manifest_sizes.entry(key).or_insert_with(|| {
+                let Some(repo_cfg) = data.config.repos.iter().find(|r| r.name == pkg.repo) else {
+                    return BTreeMap::new();
+                };
+                let path = repo_cfg
+                    .location
+                    .join(&pkg.cpn.category)
+                    .join(&pkg.cpn.package)
+                    .join("Manifest");
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return BTreeMap::new();
+                };
+                mortis_store::manifest::parse_manifest(&text)
+                    .into_iter()
+                    .map(|d| (d.filename, d.size))
+                    .collect()
+            });
+            let Ok(expr) = pkg.parse_src_uri() else {
+                return 0;
+            };
+            let mut filenames = BTreeSet::new();
+            crate::fetch_bridge::collect_src_uri_filenames(&expr, enabled, &mut filenames);
+            filenames
+                .into_iter()
+                .filter(|name| !data.config.distdir.join(name).is_file())
+                .filter_map(|name| sizes.get(&name).copied())
+                .sum()
+        }
+        SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => 0,
+    }
+}

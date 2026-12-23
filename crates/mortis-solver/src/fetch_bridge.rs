@@ -1,0 +1,396 @@
+//! Cordis [`PlanSource`] bridge: converts a solved [`OrderedPlan`] +
+//! [`SolverData`] into a `mortis_plan::FetchManifest` matching Portage
+//! `fetch()` / `probe.py` semantics (USE-evaluated `SRC_URI`, `->` renames,
+//! `mirror://` expansion, EAPI 8 `fetch+`/`mirror+` overrides, `RESTRICT`,
+//! Manifest digest verification via Cordis [`EffectPlan`], and remote GPKG
+//! paths/mtimes/digests/[`SignaturePolicy`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use mortis_kernel::{Effect, EffectKey, EffectPlan};
+use mortis_plan::{
+    Binpkg, Digests, Distfile, FetchManifest, PlanError, Restrict, SCHEMA_VERSION, Settings,
+    SignaturePolicy,
+};
+use mortis_pms::{Cpn, DepExpr, SrcUriEntry, SrcUriRestrict};
+use mortis_store::cache::RepoPkg;
+use mortis_store::config::{BinrepoConfig, PortageConfig};
+use mortis_store::manifest::parse_manifest;
+use mortis_store::packages::BinpkgEntry;
+
+use crate::dag::OrderedPlan;
+use crate::intern::SolvableEntry;
+use crate::model::eval_token_expr;
+use crate::provider::SolverData;
+
+type ManifestDistMap = BTreeMap<String, (u64, Digests)>;
+type ManifestCache = HashMap<(String, Cpn), ManifestDistMap>;
+
+#[derive(Debug)]
+struct DistfileEffect(Distfile);
+
+impl Effect for DistfileEffect {
+    fn key(&self) -> EffectKey {
+        EffectKey::new("distfile", &self.0.filename)
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        self.0.size == other.0.size && self.0.digests == other.0.digests
+    }
+
+    fn absorb(&mut self, duplicate: Self) {
+        for uri in duplicate.0.uris {
+            if !self.0.uris.contains(&uri) {
+                self.0.uris.push(uri);
+            }
+        }
+        for owner in duplicate.0.owners {
+            if !self.0.owners.contains(&owner) {
+                self.0.owners.push(owner);
+            }
+        }
+        // Most restrictive flag wins across shared distfile owners.
+        self.0.restrict.fetch |= duplicate.0.restrict.fetch;
+        self.0.restrict.mirror |= duplicate.0.restrict.mirror;
+        self.0.restrict.primaryuri |= duplicate.0.restrict.primaryuri;
+    }
+}
+
+/// Evaluates `SRC_URI` under `enabled` and collects all referenced local filenames.
+pub(crate) fn collect_src_uri_filenames(
+    expr: &DepExpr<SrcUriEntry>,
+    enabled: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        DepExpr::Item(entry) => {
+            out.insert(entry.filename().to_owned());
+        }
+        DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
+            for item in items {
+                collect_src_uri_filenames(item, enabled, out);
+            }
+        }
+        DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            if enabled.contains(flag) != *negated {
+                for item in body {
+                    collect_src_uri_filenames(item, enabled, out);
+                }
+            }
+        }
+    }
+}
+
+/// Builds a [`FetchManifest`] from a resolved [`OrderedPlan`] and [`SolverData`].
+pub(crate) fn build_fetch_manifest(
+    data: &SolverData,
+    plan: &OrderedPlan,
+) -> Result<FetchManifest, PlanError> {
+    let mut distfile_plan: EffectPlan<DistfileEffect> = EffectPlan::default();
+    let mut binpkgs: Vec<Binpkg> = Vec::new();
+    let mut manifest_cache: ManifestCache = HashMap::new();
+    let repo_locations: HashMap<&str, &Path> = data
+        .config
+        .repos
+        .iter()
+        .map(|r| (r.name.as_str(), r.location.as_path()))
+        .collect();
+
+    for (idx, source_opt) in plan.action_sources.iter().enumerate() {
+        let Some(source) = source_opt else {
+            continue;
+        };
+        let enabled = &plan.action_enabled_use[idx];
+        match *source {
+            SolvableEntry::Ebuild { repo_idx, .. } => {
+                let pkg = &data.repos.packages[repo_idx];
+                collect_ebuild_distfiles(
+                    &data.config,
+                    pkg,
+                    enabled,
+                    &repo_locations,
+                    &mut manifest_cache,
+                    &mut distfile_plan,
+                )?;
+            }
+            SolvableEntry::Binpkg { binpkg_idx, .. } => {
+                let pkg = &data.binpkgs.packages[binpkg_idx];
+                if pkg.is_remote {
+                    binpkgs.push(build_remote_binpkg(&data.config, pkg)?);
+                }
+            }
+            SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => {}
+        }
+    }
+
+    let distfiles: Vec<Distfile> = distfile_plan
+        .into_effects()
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+
+    Ok(FetchManifest {
+        schema_version: SCHEMA_VERSION,
+        settings: build_settings(&data.config),
+        distfiles,
+        binpkgs,
+    })
+}
+
+fn build_settings(config: &PortageConfig) -> Settings {
+    let filter_urls = |list: &[String]| -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for m in list {
+            if m.contains("://") {
+                let trimmed = m.trim_end_matches('/').to_owned();
+                if seen.insert(trimmed.clone()) {
+                    out.push(trimmed);
+                }
+            }
+        }
+        out
+    };
+    Settings {
+        distdir: config.distdir.clone(),
+        pkgdir: config.pkgdir.clone(),
+        mirrors: filter_urls(&config.gentoo_mirrors),
+        local_mirrors: filter_urls(&config.local_mirrors),
+        gpg_dir: config.gpg_dir.clone(),
+    }
+}
+
+fn collect_ebuild_distfiles(
+    config: &PortageConfig,
+    pkg: &RepoPkg,
+    enabled: &BTreeSet<String>,
+    repo_locations: &HashMap<&str, &Path>,
+    manifest_cache: &mut ManifestCache,
+    plan: &mut EffectPlan<DistfileEffect>,
+) -> Result<(), PlanError> {
+    if pkg.src_uri.trim().is_empty() {
+        return Ok(());
+    }
+    let expr = pkg
+        .parse_src_uri()
+        .map_err(|e| PlanError::Source(format!("invalid SRC_URI for {}: {e}", pkg.cpv)))?;
+    let mut by_file: Vec<(String, Vec<SrcUriEntry>)> = Vec::new();
+    let mut file_pos: HashMap<String, usize> = HashMap::new();
+    gather_src_uri_entries(&expr, enabled, &mut by_file, &mut file_pos);
+    if by_file.is_empty() {
+        return Ok(());
+    }
+
+    let cache_key = (pkg.repo.clone(), pkg.cpn.clone());
+    let digests_map = manifest_cache.entry(cache_key).or_insert_with(|| {
+        let Some(repo_loc) = repo_locations.get(pkg.repo.as_str()) else {
+            return BTreeMap::new();
+        };
+        let mpath = repo_loc
+            .join(&pkg.cpn.category)
+            .join(&pkg.cpn.package)
+            .join("Manifest");
+        let Ok(text) = fs::read_to_string(&mpath) else {
+            return BTreeMap::new();
+        };
+        parse_manifest(&text)
+            .into_iter()
+            .map(|d| (d.filename, (d.size, d.digests)))
+            .collect()
+    });
+
+    let restrict_tokens = eval_token_expr(&pkg.restrict, enabled);
+    let owner = format!("{}::{}", pkg.cpv, pkg.repo);
+
+    for (filename, entries) in by_file {
+        let (uris, restrict) = expand_file_uris(&entries, &restrict_tokens, config);
+        let (size, digests) = digests_map
+            .get(&filename)
+            .map(|(s, d)| (Some(*s), d.clone()))
+            .unwrap_or((None, Digests::new()));
+        let distfile = Distfile {
+            filename,
+            size,
+            digests,
+            uris,
+            restrict,
+            owners: vec![owner.clone()],
+        };
+        plan.insert(&owner, DistfileEffect(distfile))
+            .map_err(|coll| PlanError::Source(coll.to_string()))?;
+    }
+    Ok(())
+}
+
+fn gather_src_uri_entries(
+    expr: &DepExpr<SrcUriEntry>,
+    enabled: &BTreeSet<String>,
+    by_file: &mut Vec<(String, Vec<SrcUriEntry>)>,
+    file_pos: &mut HashMap<String, usize>,
+) {
+    match expr {
+        DepExpr::Item(entry) => {
+            let name = entry.filename().to_owned();
+            if let Some(&pos) = file_pos.get(&name) {
+                by_file[pos].1.push(entry.clone());
+            } else {
+                let pos = by_file.len();
+                file_pos.insert(name.clone(), pos);
+                by_file.push((name, vec![entry.clone()]));
+            }
+        }
+        DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
+            for item in items {
+                gather_src_uri_entries(item, enabled, by_file, file_pos);
+            }
+        }
+        DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            if enabled.contains(flag) != *negated {
+                for item in body {
+                    gather_src_uri_entries(item, enabled, by_file, file_pos);
+                }
+            }
+        }
+    }
+}
+
+/// Exact Portage `fetch()` / `probe.py:_file_uris` URI ordering & `RESTRICT`
+/// calculation for one distfile.
+fn expand_file_uris(
+    entries: &[SrcUriEntry],
+    restrict_tokens: &BTreeSet<String>,
+    config: &PortageConfig,
+) -> (Vec<String>, Restrict) {
+    let rfetch = restrict_tokens.contains("fetch");
+    let rmirror = restrict_tokens.contains("mirror") || restrict_tokens.contains("nomirror");
+    let override_mirror = entries
+        .first()
+        .is_some_and(|e| e.restrict == Some(SrcUriRestrict::Mirror));
+    let no_mirror = (rfetch || rmirror) && !override_mirror;
+    let force_mirror = config.features.contains("force-mirror") && !rmirror;
+
+    let mut expanded: Vec<String> = Vec::new();
+    let mut primary: Vec<String> = Vec::new();
+    let mut third: Vec<String> = Vec::new();
+    let mut fetch_override = false;
+
+    for entry in entries {
+        let has_override = entry.restrict.is_some();
+        if has_override {
+            fetch_override = true;
+        }
+        if let Some(rest) = entry.url.strip_prefix("mirror://") {
+            let Some((name, path)) = rest.split_once('/') else {
+                continue;
+            };
+            if let Some(custom) = config.custom_mirrors.get(name) {
+                for m in custom {
+                    expanded.push(format!("{}/{}", m.trim_end_matches('/'), path));
+                }
+            }
+            if let Some(tp) = config.thirdparty_mirrors.get(name) {
+                for m in tp {
+                    let url = format!("{}/{}", m.trim_end_matches('/'), path);
+                    expanded.push(url.clone());
+                    third.push(url);
+                }
+            }
+        } else if entry.url.contains("://") && !((rfetch && !has_override) || force_mirror) {
+            primary.push(entry.url.clone());
+        }
+    }
+
+    // Portage fetch() tries primary URIs in reverse SRC_URI order.
+    primary.reverse();
+    primary.extend(third);
+
+    let primaryuri = restrict_tokens.contains("primaryuri");
+    let raw_ordered = if primaryuri {
+        primary.into_iter().chain(expanded)
+    } else {
+        expanded.into_iter().chain(primary)
+    };
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for u in raw_ordered {
+        if seen.insert(u.clone()) {
+            ordered.push(u);
+        }
+    }
+
+    let restrict = Restrict {
+        fetch: rfetch && !fetch_override,
+        mirror: no_mirror,
+        primaryuri,
+    };
+    (ordered, restrict)
+}
+
+fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binpkg, PlanError> {
+    let base_uri = pkg
+        .base_uri
+        .as_deref()
+        .ok_or_else(|| PlanError::Source(format!("remote binpkg {} missing base URI", pkg.cpv)))?;
+    let rel_str = pkg.path.to_string_lossy();
+    let remote_uri = format!(
+        "{}/{}",
+        base_uri.trim_end_matches('/'),
+        rel_str.trim_start_matches('/')
+    );
+
+    let binrepo: Option<&BinrepoConfig> = pkg
+        .binhost
+        .as_deref()
+        .and_then(|name| config.binrepos.iter().find(|b| b.name == name));
+
+    let dest_path = if let Some(loc) = binrepo.and_then(|b| b.location.as_ref()) {
+        // binrepos.conf `location`: absolute cache path `<location>/<PATH>`.
+        loc.join(&pkg.path)
+    } else {
+        // PORTAGE_BINHOST: relative to PKGDIR (caller registers via `inject`).
+        PathBuf::from(&pkg.path)
+    };
+
+    let signature = resolve_signature_policy(&config.features, pkg.verify_signature);
+
+    Ok(Binpkg {
+        cpv: pkg.cpv.to_string(),
+        build_id: pkg.build_id,
+        binhost: pkg.binhost.clone().unwrap_or_else(|| "binhost".to_owned()),
+        uris: vec![remote_uri],
+        path: dest_path,
+        size: pkg.size,
+        digests: pkg.digests.clone(),
+        signature,
+        mtime: pkg.mtime,
+    })
+}
+
+/// Precedence matches Portage `gpkg.__init__` / `probe.py:_signature_policy`:
+/// `binpkg-request-signature` > `binpkg-ignore-signature` > binrepo `verify-signature`.
+fn resolve_signature_policy(
+    features: &BTreeSet<String>,
+    repo_verify: Option<bool>,
+) -> SignaturePolicy {
+    if features.contains("binpkg-request-signature") {
+        SignaturePolicy::Required
+    } else if features.contains("binpkg-ignore-signature") {
+        SignaturePolicy::Ignore
+    } else {
+        match repo_verify {
+            Some(true) => SignaturePolicy::Required,
+            Some(false) => SignaturePolicy::Ignore,
+            None => SignaturePolicy::IfPresent,
+        }
+    }
+}

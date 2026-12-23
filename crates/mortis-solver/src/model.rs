@@ -1,0 +1,488 @@
+//! Core grounded dependency model, exclusion reasons, and Portage USE/flag
+//! comparison helpers shared by Stage A (SAT) and Stage B (DAG).
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep, UseDep, VerOp, Version};
+
+/// Dependency class from PMS/Portage metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum DepClass {
+    /// `BDEPEND`: build-host build-time dependency.
+    Bdepend,
+    /// `DEPEND`: target-root build-time dependency.
+    Depend,
+    /// `IDEPEND`: install-time dependency (required for BOTH source and binpkg!).
+    Idepend,
+    /// `RDEPEND`: runtime dependency.
+    Rdepend,
+    /// `PDEPEND`: post-merge dependency (cycle-breaking hint).
+    Pdepend,
+}
+
+/// One USE dependency grounded against the parent's fixed effective USE state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GroundedUseDep {
+    /// Flag name on the target package.
+    pub(crate) flag: String,
+    /// Required state on the target (`None` when a conditional imposes no state
+    /// constraint, though presence in target `IUSE_EFFECTIVE` is still checked
+    /// unless `default` is `Some`).
+    pub(crate) required: Option<bool>,
+    /// Missing-flag default (`(+)` = `Some(true)`, `(-)` = `Some(false)`).
+    pub(crate) default: Option<bool>,
+}
+
+impl GroundedUseDep {
+    /// Grounds a PMS [`UseDep`] against the parent's fixed enabled USE set.
+    pub(crate) fn ground(dep: &UseDep, parent_enabled: &BTreeSet<String>) -> Self {
+        let parent_on = parent_enabled.contains(&dep.flag);
+        Self {
+            flag: dep.flag.clone(),
+            required: dep.required_state(parent_on),
+            default: dep.default,
+        }
+    }
+
+    /// Evaluates whether a target candidate with `(iuse_effective, enabled)`
+    /// satisfies this grounded USE constraint (PMS §8.2.6.4).
+    pub(crate) fn matches(
+        &self,
+        target_iuse_effective: &BTreeSet<String>,
+        target_enabled: &BTreeSet<String>,
+    ) -> bool {
+        let effective = if target_iuse_effective.contains(&self.flag) {
+            target_enabled.contains(&self.flag)
+        } else {
+            let Some(def) = self.default else {
+                return false;
+            };
+            def
+        };
+        self.required.is_none_or(|req| effective == req)
+    }
+}
+
+impl fmt::Display for GroundedUseDep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.required {
+            Some(true) => {}
+            Some(false) => f.write_str("-")?,
+            None => {}
+        }
+        f.write_str(&self.flag)?;
+        match self.default {
+            Some(true) => f.write_str("(+)")?,
+            Some(false) => f.write_str("(-)")?,
+            None => {}
+        }
+        if self.required.is_none() {
+            f.write_str("?")?;
+        }
+        Ok(())
+    }
+}
+
+/// A [`DepAtom`] with all conditional USE dependencies resolved against its
+/// parent's fixed effective USE state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GroundedAtom {
+    /// Blocker strength (`None`, `Soft`, `Hard`).
+    pub(crate) blocker: Blocker,
+    /// Version comparison operator.
+    pub(crate) op: Option<VerOp>,
+    /// Target `category/package`.
+    pub(crate) cpn: Cpn,
+    /// Target version.
+    pub(crate) version: Option<Version>,
+    /// Optional slot/subslot constraint.
+    pub(crate) slot: Option<SlotDep>,
+    /// Optional repository constraint (`::repo`).
+    pub(crate) repo: Option<String>,
+    /// Grounded USE dependencies.
+    pub(crate) use_deps: Vec<GroundedUseDep>,
+}
+
+impl GroundedAtom {
+    /// Grounds a [`DepAtom`] against the parent's fixed enabled USE set.
+    pub(crate) fn from_dep_atom(atom: &DepAtom, parent_enabled: &BTreeSet<String>) -> Self {
+        Self {
+            blocker: atom.blocker,
+            op: atom.op,
+            cpn: atom.cpn.clone(),
+            version: atom.version.clone(),
+            slot: atom.slot.clone(),
+            repo: atom.repo.clone(),
+            use_deps: atom
+                .use_deps
+                .iter()
+                .map(|u| GroundedUseDep::ground(u, parent_enabled))
+                .collect(),
+        }
+    }
+
+    /// Returns `true` if `cpv` satisfies this atom's category/package/version.
+    pub(crate) fn matches_cpv(&self, cpv: &Cpv) -> bool {
+        if self.cpn.category != cpv.category || self.cpn.package != cpv.package {
+            return false;
+        }
+        match (self.op, &self.version) {
+            (None, None) => true,
+            (Some(VerOp::Lt), Some(v)) => cpv.version < *v,
+            (Some(VerOp::Le), Some(v)) => cpv.version <= *v,
+            (Some(VerOp::Eq), Some(v)) => cpv.version == *v,
+            (Some(VerOp::Ge), Some(v)) => cpv.version >= *v,
+            (Some(VerOp::Gt), Some(v)) => cpv.version > *v,
+            (Some(VerOp::Tilde), Some(v)) => cpv.version.matches_tilde(v),
+            (Some(VerOp::EqGlob), Some(v)) => cpv.version.matches_glob(v),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `slot` satisfies this atom's slot constraint.
+    pub(crate) fn matches_slot(&self, slot: &Slot) -> bool {
+        self.slot.as_ref().is_none_or(|sd| sd.matches(slot))
+    }
+
+    /// Returns `true` if `repo` satisfies this atom's `::repo` constraint.
+    pub(crate) fn matches_repo(&self, repo: Option<&str>) -> bool {
+        match (&self.repo, repo) {
+            (Some(want), Some(have)) => want == have,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+
+    /// Returns `true` if `(iuse_effective, enabled)` satisfies all USE deps.
+    pub(crate) fn matches_use(
+        &self,
+        target_iuse_effective: &BTreeSet<String>,
+        target_enabled: &BTreeSet<String>,
+    ) -> bool {
+        self.use_deps
+            .iter()
+            .all(|u| u.matches(target_iuse_effective, target_enabled))
+    }
+
+    /// Full candidate match (CPV, slot, repo, and USE dependencies).
+    pub(crate) fn matches_full(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+        target_iuse_effective: &BTreeSet<String>,
+        target_enabled: &BTreeSet<String>,
+    ) -> bool {
+        self.matches_cpv(cpv)
+            && self.matches_slot(slot)
+            && self.matches_repo(repo)
+            && self.matches_use(target_iuse_effective, target_enabled)
+    }
+
+    /// Formats constraint details without repeating the `cat/pkg` name (for
+    /// `resolvo::Interner::display_version_set`).
+    pub(crate) fn display_constraint(&self) -> String {
+        let mut out = String::new();
+        match self.blocker {
+            Blocker::None => {}
+            Blocker::Soft => out.push('!'),
+            Blocker::Hard => out.push_str("!!"),
+        }
+        if let (Some(op), Some(ver)) = (self.op, &self.version) {
+            match op {
+                VerOp::Lt => out.push('<'),
+                VerOp::Le => out.push_str("<="),
+                VerOp::Eq | VerOp::EqGlob => out.push('='),
+                VerOp::Tilde => out.push('~'),
+                VerOp::Ge => out.push_str(">="),
+                VerOp::Gt => out.push('>'),
+            }
+            out.push_str(&ver.to_string());
+            if op == VerOp::EqGlob {
+                out.push('*');
+            }
+        }
+        if let Some(slot) = &self.slot {
+            out.push(':');
+            out.push_str(&slot.to_string());
+        }
+        if let Some(repo) = &self.repo {
+            out.push_str("::");
+            out.push_str(repo);
+        }
+        if !self.use_deps.is_empty() {
+            out.push('[');
+            for (i, u) in self.use_deps.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&u.to_string());
+            }
+            out.push(']');
+        }
+        if out.is_empty() { "*".to_owned() } else { out }
+    }
+}
+
+impl fmt::Display for GroundedAtom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.blocker {
+            Blocker::None => {}
+            Blocker::Soft => f.write_str("!")?,
+            Blocker::Hard => f.write_str("!!")?,
+        }
+        match self.op {
+            None => {}
+            Some(VerOp::Lt) => f.write_str("<")?,
+            Some(VerOp::Le) => f.write_str("<=")?,
+            Some(VerOp::Eq | VerOp::EqGlob) => f.write_str("=")?,
+            Some(VerOp::Tilde) => f.write_str("~")?,
+            Some(VerOp::Ge) => f.write_str(">=")?,
+            Some(VerOp::Gt) => f.write_str(">")?,
+        }
+        write!(f, "{}", self.cpn)?;
+        if let Some(ver) = &self.version {
+            write!(f, "-{ver}")?;
+            if self.op == Some(VerOp::EqGlob) {
+                f.write_str("*")?;
+            }
+        }
+        if let Some(slot) = &self.slot {
+            write!(f, ":{slot}")?;
+        }
+        if let Some(repo) = &self.repo {
+            write!(f, "::{repo}")?;
+        }
+        if !self.use_deps.is_empty() {
+            f.write_str("[")?;
+            for (i, u) in self.use_deps.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(",")?;
+                }
+                write!(f, "{u}")?;
+            }
+            f.write_str("]")?;
+        }
+        Ok(())
+    }
+}
+
+/// Reduced dependency AST with all `UseCond` nodes already evaluated against
+/// the parent's fixed effective USE set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GroundedExpr {
+    /// A single grounded atom.
+    Atom(Box<GroundedAtom>),
+    /// Conjunction of grounded expressions.
+    AllOf(Vec<Self>),
+    /// Disjunction (`|| ( ... )`) of grounded expressions (len >= 2).
+    AnyOf(Vec<Self>),
+}
+
+/// Evaluates `UseCond` nodes in `expr` against `parent_enabled` and flattens
+/// trivial wrappers into a canonical conjunction list.
+pub(crate) fn ground_dep_expr(
+    expr: &DepExpr<DepAtom>,
+    parent_enabled: &BTreeSet<String>,
+) -> Vec<GroundedExpr> {
+    let mut out = Vec::new();
+    ground_into(expr, parent_enabled, &mut out);
+    out
+}
+
+fn ground_into(
+    expr: &DepExpr<DepAtom>,
+    parent_enabled: &BTreeSet<String>,
+    out: &mut Vec<GroundedExpr>,
+) {
+    match expr {
+        DepExpr::Item(atom) => out.push(GroundedExpr::Atom(Box::new(GroundedAtom::from_dep_atom(
+            atom,
+            parent_enabled,
+        )))),
+        DepExpr::AllOf(items) => {
+            for item in items {
+                ground_into(item, parent_enabled, out);
+            }
+        }
+        DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            if parent_enabled.contains(flag) != *negated {
+                for item in body {
+                    ground_into(item, parent_enabled, out);
+                }
+            }
+        }
+        DepExpr::AnyOf(branches) => {
+            let mut reduced = Vec::new();
+            for b in branches {
+                let mut flat = Vec::new();
+                ground_into(b, parent_enabled, &mut flat);
+                match flat.len() {
+                    0 => {}
+                    1 => reduced.push(flat.pop().unwrap()),
+                    _ => reduced.push(GroundedExpr::AllOf(flat)),
+                }
+            }
+            match reduced.len() {
+                0 => {}
+                1 => match reduced.pop().unwrap() {
+                    GroundedExpr::AllOf(v) => out.extend(v),
+                    other => out.push(other),
+                },
+                _ => out.push(GroundedExpr::AnyOf(reduced)),
+            }
+        }
+    }
+}
+
+/// Structured reason why a candidate solvable was placed in `Candidates::excluded`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ExclusionTag {
+    /// Masked by `package.mask`.
+    Masked {
+        /// Matching mask atom text.
+        atom: String,
+    },
+    /// Rejected by `ACCEPT_KEYWORDS` / `package.accept_keywords`.
+    Keyword {
+        /// Missing/unaccepted keyword tokens.
+        missing: Vec<String>,
+    },
+    /// Rejected by `ACCEPT_LICENSE` / `package.license`.
+    License {
+        /// Unaccepted license names.
+        missing: Vec<String>,
+    },
+    /// Violated `REQUIRED_USE` under fixed effective USE.
+    RequiredUse {
+        /// Raw `REQUIRED_USE` expression.
+        expr: String,
+    },
+    /// Binary package USE flags differ from current config under `--binpkg-respect-use`.
+    BinpkgUseMismatch {
+        /// Flags that differed.
+        flags: Vec<String>,
+    },
+    /// Source ebuild excluded under `-G` / `--usepkgonly`.
+    UsepkgOnly,
+    /// Installed VDB excluded because rebuild was forced (`-e`, explicit target,
+    /// `-N`/`-U`, `--changed-slot`, or `@preserved-rebuild`).
+    ForceRebuild {
+        /// Concise reason.
+        why: &'static str,
+    },
+    /// Unparseable dependency metadata on the candidate.
+    InvalidMetadata {
+        /// Parse error description.
+        detail: String,
+    },
+}
+
+impl fmt::Display for ExclusionTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Masked { atom } => write!(f, "masked by package.mask ({atom})"),
+            Self::Keyword { missing } => {
+                write!(f, "missing keyword ({})", missing.join(", "))
+            }
+            Self::License { missing } => {
+                write!(f, "unaccepted license ({})", missing.join(", "))
+            }
+            Self::RequiredUse { expr } => {
+                write!(f, "REQUIRED_USE unsatisfied: {expr}")
+            }
+            Self::BinpkgUseMismatch { flags } => {
+                write!(
+                    f,
+                    "binpkg USE mismatch under --binpkg-respect-use ({})",
+                    flags.join(", ")
+                )
+            }
+            Self::UsepkgOnly => f.write_str("source ebuild disabled by --usepkgonly"),
+            Self::ForceRebuild { why } => write!(f, "installed package excluded ({why})"),
+            Self::InvalidMetadata { detail } => write!(f, "invalid metadata ({detail})"),
+        }
+    }
+}
+
+/// Exact Portage `_reinstall_for_flags` check (`_emerge/depgraph.py:3149-3175`).
+///
+/// Returns the sorted set of flags triggering a reinstall/mismatch, or empty
+/// if flags match.
+///
+/// - `newuse_mode == true` (`-N` / `--newuse`, or `--binpkg-respect-use` when
+///   `--changed-use` is not set): flags added/removed in normalized `IUSE`
+///   (excluding `forced_or_masked`) OR enabled-state flips trigger reinstall.
+/// - `newuse_mode == false` (`-U` / `--changed-use`): only enabled-state flips
+///   on flags present in `IUSE` trigger reinstall.
+pub(crate) fn reinstall_for_flags(
+    newuse_mode: bool,
+    forced_or_masked: &BTreeSet<String>,
+    orig_use: &BTreeSet<String>,
+    orig_iuse: &BTreeSet<String>,
+    cur_use: &BTreeSet<String>,
+    cur_iuse: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut diff = BTreeSet::new();
+    let orig_active: BTreeSet<&String> = orig_iuse.intersection(orig_use).collect();
+    let cur_active: BTreeSet<&String> = cur_iuse.intersection(cur_use).collect();
+    for &f in orig_active.symmetric_difference(&cur_active) {
+        diff.insert(f.clone());
+    }
+    if newuse_mode {
+        for f in orig_iuse.symmetric_difference(cur_iuse) {
+            if !forced_or_masked.contains(f) {
+                diff.insert(f.clone());
+            }
+        }
+    }
+    diff.into_iter().collect()
+}
+
+/// Evaluates USE-conditional token lists such as `RESTRICT` or `PROPERTIES`
+/// (e.g. `test? ( test ) !bindist? ( mirror )`) against `enabled`.
+pub(crate) fn eval_token_expr(raw: &str, enabled: &BTreeSet<String>) -> BTreeSet<String> {
+    let tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let mut pos = 0;
+    let mut out = BTreeSet::new();
+    eval_token_group(&tokens, &mut pos, enabled, true, &mut out);
+    out
+}
+
+fn eval_token_group(
+    tokens: &[&str],
+    pos: &mut usize,
+    enabled: &BTreeSet<String>,
+    active: bool,
+    out: &mut BTreeSet<String>,
+) {
+    while let Some(&tok) = tokens.get(*pos) {
+        *pos += 1;
+        match tok {
+            ")" => return,
+            "(" => eval_token_group(tokens, pos, enabled, active, out),
+            _ if tok.ends_with('?') => {
+                let cond_body = &tok[..tok.len() - 1];
+                let (neg, flag) = match cond_body.strip_prefix('!') {
+                    Some(f) => (true, f),
+                    None => (false, cond_body),
+                };
+                let holds = active && (enabled.contains(flag) != neg);
+                if tokens.get(*pos) == Some(&"(") {
+                    *pos += 1;
+                    eval_token_group(tokens, pos, enabled, holds, out);
+                }
+            }
+            _ => {
+                if active {
+                    out.insert(tok.to_owned());
+                }
+            }
+        }
+    }
+}

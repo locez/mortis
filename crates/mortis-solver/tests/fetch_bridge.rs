@@ -1,0 +1,243 @@
+//! Integration tests for the Cordis `NativePlanSource` -> `FetchManifest`
+//! bridge (Portage `fetch()` / `probe.py` parity + Cordis `EffectPlan`
+//! fail-fast digest collision detection).
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::{EcoBuilder, req};
+use mortis_plan::{PlanSource, SignaturePolicy};
+use mortis_solver::{Engine, NativePlanSource, SolverConfig};
+use mortis_store::config::BinrepoConfig;
+
+#[test]
+fn native_plan_source_fetch_manifest_parity() {
+    let tmp = std::env::temp_dir().join(format!("mortis-solver-bridge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo_dir = tmp.join("repo");
+    fs::create_dir_all(repo_dir.join("app-misc/alpha")).unwrap();
+    fs::create_dir_all(repo_dir.join("app-misc/beta")).unwrap();
+    fs::create_dir_all(repo_dir.join("app-misc/gamma")).unwrap();
+
+    fs::write(
+        repo_dir.join("app-misc/alpha/Manifest"),
+        "DIST alpha-1.0.tar.gz 1000 BLAKE2B aa11 SHA512 bb22\n\
+         DIST alpha-data.bin 3000 BLAKE2B cc33 SHA512 dd44\n\
+         DIST common-1.tar.gz 500 BLAKE2B ee55 SHA512 ff66\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("app-misc/beta/Manifest"),
+        "DIST beta-2.0.zip 2000 BLAKE2B 1122 SHA512 3344\n\
+         DIST beta-free.tar.gz 2500 BLAKE2B 5566 SHA512 7788\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("app-misc/gamma/Manifest"),
+        "DIST gamma-1.0.tar.gz 4000 BLAKE2B 99aa SHA512 bbcc\n\
+         DIST common-1.tar.gz 500 BLAKE2B ee55 SHA512 ff66\n",
+    )
+    .unwrap();
+
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("gentoo", repo_dir.clone(), -1000);
+    eco.config.distdir = tmp.join("distfiles");
+    eco.config.pkgdir = tmp.join("binpkgs");
+    eco.config.local_mirrors = vec!["https://local.example/mirror".into()];
+    eco.config.gentoo_mirrors = vec!["https://mirror.example/gentoo".into()];
+    eco.config.thirdparty_mirrors.insert(
+        "gnu".into(),
+        vec![
+            "https://ftp.example.org/gnu".into(),
+            "https://alt.example.net/gnu".into(),
+        ],
+    );
+    eco.config
+        .custom_mirrors
+        .insert("gnu".into(), vec!["https://custom.example/gnu".into()]);
+    eco.config.binrepos.push(BinrepoConfig {
+        name: "testbin".into(),
+        sync_uri: "https://binhost.example/amd64".into(),
+        location: Some(tmp.join("cache/binhost/testbin")),
+        priority: 10,
+        verify_signature: Some(true),
+        frozen: false,
+    });
+
+    eco.repo("app-misc/alpha-1.0")
+        .iuse("doc")
+        .src_uri(
+            "https://a.example/alpha-1.0.tar.gz https://b.example/alpha-1.0.tar.gz \
+             https://a.example/get?id=7 -> alpha-data.bin \
+             doc? ( https://a.example/alpha-doc.tar.gz ) \
+             https://a.example/common-1.tar.gz",
+        )
+        .rdepend("app-misc/beta app-misc/gamma dev-libs/delta");
+    eco.repo("app-misc/beta-2.0").restrict("fetch").src_uri(
+        "https://beta.example/beta-2.0.zip \
+             fetch+https://beta.example/beta-free.tar.gz",
+    );
+    eco.repo("app-misc/gamma-1.0")
+        .restrict("primaryuri mirror")
+        .src_uri("https://g1.example/gamma-1.0.tar.gz mirror://gnu/gamma/gamma-1.0.tar.gz https://g1.example/common-1.tar.gz");
+    eco.repo("app-misc/hybrid-live-9999")
+        .properties("live")
+        .src_uri("https://h.example/vendor.tar.gz");
+    eco.binpkg("dev-libs/delta-1.0", 3).remote(
+        "testbin",
+        "https://binhost.example/amd64",
+        Some(true),
+    );
+
+    let data = eco.build();
+    let mut r = req(&["app-misc/alpha", "app-misc/hybrid-live"]);
+    r.getbinpkg = true;
+    let manifest = Engine::build_manifest_loaded(&data, &r).unwrap();
+
+    assert_eq!(
+        manifest.settings.local_mirrors,
+        ["https://local.example/mirror"]
+    );
+    assert_eq!(manifest.settings.mirrors, ["https://mirror.example/gentoo"]);
+
+    let get = |name: &str| {
+        manifest
+            .distfiles
+            .iter()
+            .find(|d| d.filename == name)
+            .unwrap_or_else(|| panic!("missing distfile {name}"))
+    };
+    assert!(
+        !manifest
+            .distfiles
+            .iter()
+            .any(|d| d.filename == "alpha-doc.tar.gz")
+    );
+    assert_eq!(
+        get("alpha-1.0.tar.gz").uris,
+        [
+            "https://b.example/alpha-1.0.tar.gz",
+            "https://a.example/alpha-1.0.tar.gz"
+        ]
+    );
+    assert_eq!(get("alpha-data.bin").uris, ["https://a.example/get?id=7"]);
+    assert_eq!(get("alpha-data.bin").size, Some(3000));
+
+    let beta = get("beta-2.0.zip");
+    assert!(beta.restrict.fetch && beta.restrict.mirror && beta.uris.is_empty());
+    let beta_free = get("beta-free.tar.gz");
+    assert!(!beta_free.restrict.fetch && beta_free.restrict.mirror);
+    assert_eq!(beta_free.uris, ["https://beta.example/beta-free.tar.gz"]);
+
+    let gamma = get("gamma-1.0.tar.gz");
+    assert!(gamma.restrict.primaryuri && gamma.restrict.mirror);
+    assert_eq!(
+        gamma.uris,
+        [
+            "https://g1.example/gamma-1.0.tar.gz",
+            "https://ftp.example.org/gnu/gamma/gamma-1.0.tar.gz",
+            "https://alt.example.net/gnu/gamma/gamma-1.0.tar.gz",
+            "https://custom.example/gnu/gamma/gamma-1.0.tar.gz"
+        ]
+    );
+
+    let common = get("common-1.tar.gz");
+    assert_eq!(common.owners.len(), 2);
+    assert!(common.restrict.mirror && common.restrict.primaryuri);
+
+    assert_eq!(
+        get("vendor.tar.gz").uris,
+        ["https://h.example/vendor.tar.gz"]
+    );
+
+    assert_eq!(manifest.binpkgs.len(), 1);
+    let b = &manifest.binpkgs[0];
+    assert_eq!(b.cpv, "dev-libs/delta-1.0");
+    assert_eq!(b.build_id, Some(3));
+    assert_eq!(b.signature, SignaturePolicy::Required);
+    assert_eq!(
+        b.path,
+        tmp.join("cache/binhost/testbin/dev-libs/delta/delta-1.0-3.gpkg.tar")
+    );
+    assert_eq!(
+        b.uris,
+        ["https://binhost.example/amd64/dev-libs/delta/delta-1.0-3.gpkg.tar"]
+    );
+
+    // Cordis EffectPlan fail-fast on conflicting Manifest digests!
+    fs::write(
+        repo_dir.join("app-misc/gamma/Manifest"),
+        "DIST gamma-1.0.tar.gz 4000 BLAKE2B 99aa SHA512 bbcc\n\
+         DIST common-1.tar.gz 999 BLAKE2B 0000 SHA512 0000\n",
+    )
+    .unwrap();
+    let coll = Engine::build_manifest_loaded(&data, &r).unwrap_err();
+    assert!(
+        coll.to_string().contains("effect collision"),
+        "expected EffectCollision, got: {coll}"
+    );
+
+    // End-to-end on-disk `NativePlanSource::load` via `SolverConfig`.
+    write_disk_fixture(&tmp);
+    let nps = NativePlanSource::new(
+        SolverConfig {
+            config_root: tmp.join("fs"),
+            root: tmp.join("fs"),
+            repo_overrides: Vec::new(),
+        },
+        req(&["app-misc/diskpkg"]),
+    );
+    let disk_manifest = nps.load().unwrap();
+    assert_eq!(disk_manifest.distfiles.len(), 1);
+    assert_eq!(disk_manifest.distfiles[0].filename, "diskpkg-1.0.tar.xz");
+    assert_eq!(disk_manifest.distfiles[0].size, Some(1234));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn write_disk_fixture(base: &Path) {
+    let root = base.join("fs");
+    let repo = root.join("var/db/repos/test");
+    let prof = repo.join("profiles/default");
+    fs::create_dir_all(root.join("etc/portage/repos.conf")).unwrap();
+    fs::create_dir_all(&prof).unwrap();
+    fs::create_dir_all(repo.join("metadata/md5-cache/app-misc")).unwrap();
+    fs::create_dir_all(repo.join("app-misc/diskpkg")).unwrap();
+
+    fs::write(
+        root.join("etc/portage/repos.conf/test.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = test\n[test]\nlocation = {}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    fs::write(prof.join("eapi"), "8\n").unwrap();
+    fs::write(
+        prof.join("make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nACCEPT_LICENSE=\"*\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&prof, root.join("etc/portage/make.profile")).unwrap();
+    fs::write(
+        root.join("etc/portage/make.conf"),
+        format!(
+            "DISTDIR=\"{}\"\nPKGDIR=\"{}\"\n",
+            root.join("dist").display(),
+            root.join("pkg").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("metadata/md5-cache/app-misc/diskpkg-1.0"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nLICENSE=MIT\nSRC_URI=https://example.org/diskpkg-1.0.tar.xz\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("app-misc/diskpkg/Manifest"),
+        "DIST diskpkg-1.0.tar.xz 1234 BLAKE2B 1234abcd SHA512 5678ef01\n",
+    )
+    .unwrap();
+}
