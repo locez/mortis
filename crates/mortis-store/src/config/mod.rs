@@ -209,6 +209,10 @@ pub struct PackageSets {
     pub world_sets: Vec<String>,
     /// Entries from `/var/lib/portage/preserved_libs_registry`.
     pub preserved_rebuild: Vec<PreservedLib>,
+    /// Non-fatal read error (such as `PermissionDenied`) encountered while
+    /// reading `/var/lib/portage/preserved_libs_registry`, recorded here for
+    /// lazy reporting only when `@preserved-rebuild` is explicitly queried.
+    pub preserved_rebuild_error: Option<String>,
     /// Static file sets from `/etc/portage/sets/<name>`.
     pub custom: BTreeMap<String, Vec<String>>,
     /// Parsed `/etc/portage/sets.conf` sections.
@@ -513,10 +517,10 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TempRoot(PathBuf);
+    pub(super) struct TempRoot(pub(super) PathBuf);
 
     impl TempRoot {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "mortis-config-{tag}-{}-{}",
@@ -528,7 +532,7 @@ mod tests {
             Self(dir)
         }
 
-        fn write(&self, rel: &str, content: &str) {
+        pub(super) fn write(&self, rel: &str, content: &str) {
             let p = self.0.join(rel);
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).unwrap();
@@ -690,6 +694,7 @@ mod tests {
         assert_eq!(cfg.sets.sets_conf["smart-live"]["class"], "demo");
         assert_eq!(cfg.sets.preserved_rebuild.len(), 1);
         assert_eq!(cfg.sets.preserved_rebuild[0].cpv, "dev-libs/foo-1.0");
+        assert!(cfg.sets.preserved_rebuild_error.is_none());
         assert_eq!(cfg.user_package_use.len(), 1);
         assert_eq!(cfg.env_files["no-lto.conf"]["FEATURES"], "-test");
         assert_eq!(cfg.repo_rules[0].package_mask, vec!["=cat/broken-1"]);

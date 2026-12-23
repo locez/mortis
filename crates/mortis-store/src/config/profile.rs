@@ -395,12 +395,15 @@ pub(super) fn load_sets(
     }
 
     let preserved_path = var_portage.join("preserved_libs_registry");
+    let mut preserved_rebuild_error = None;
     let preserved_rebuild = match fs::read_to_string(&preserved_path) {
         Ok(text) => parse_preserved_libs_json(&text)?,
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
-            if e.kind() == ErrorKind::PermissionDenied {
-                warnings.push(format!("cannot read {}: {e}", preserved_path.display()));
-            }
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            preserved_rebuild_error = Some(format!(
+                "cannot read {}: {e} (run as root or join the 'portage' group to query @preserved-rebuild)",
+                preserved_path.display()
+            ));
             Vec::new()
         }
         Err(source) => {
@@ -417,6 +420,7 @@ pub(super) fn load_sets(
         selected,
         world_sets,
         preserved_rebuild,
+        preserved_rebuild_error,
         custom,
         sets_conf,
     })
@@ -433,5 +437,73 @@ fn grab_optional_list(path: &Path, warnings: &mut Vec<String>) -> Vec<String> {
             warnings.push(format!("ignoring {}: {e}", path.display()));
             Vec::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::super::tests::TempRoot;
+    use super::super::{LoadOptions, PortageConfig};
+
+    #[test]
+    fn preserved_libs_registry_permission_denied_is_deferred() {
+        let tmp = TempRoot::new("preserved-perm");
+        tmp.write(
+            "var/lib/portage/preserved_libs_registry",
+            r#"{"dev-libs/foo:0": ["dev-libs/foo-1.0", "42", ["/usr/lib64/libfoo.so.1"]]}"#,
+        );
+        let registry = tmp.0.join("var/lib/portage/preserved_libs_registry");
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Skip when the current process bypasses mode 000 (e.g., running as root).
+        let is_denied = matches!(
+            fs::read_to_string(&registry),
+            Err(ref e) if e.kind() == ErrorKind::PermissionDenied
+        );
+        if !is_denied {
+            let _ = fs::set_permissions(&registry, fs::Permissions::from_mode(0o644));
+            return;
+        }
+
+        let loaded = PortageConfig::load(&LoadOptions {
+            config_root: tmp.0.clone(),
+            root: tmp.0.clone(),
+            ..Default::default()
+        });
+        let _ = fs::set_permissions(&registry, fs::Permissions::from_mode(0o644));
+
+        let cfg = loaded.unwrap();
+        assert!(
+            cfg.warnings.is_empty(),
+            "unexpected eager warnings: {:?}",
+            cfg.warnings
+        );
+        assert!(cfg.sets.preserved_rebuild.is_empty());
+        let err = cfg
+            .sets
+            .preserved_rebuild_error
+            .as_deref()
+            .expect("preserved_rebuild_error should be recorded");
+        assert!(err.contains(&registry.display().to_string()), "{err}");
+        assert!(err.contains("'portage' group"), "{err}");
+        assert!(err.contains("@preserved-rebuild"), "{err}");
+    }
+
+    #[test]
+    fn preserved_libs_registry_missing_leaves_error_none() {
+        let tmp = TempRoot::new("preserved-missing");
+        let cfg = PortageConfig::load(&LoadOptions {
+            config_root: tmp.0.clone(),
+            root: tmp.0.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cfg.warnings.is_empty());
+        assert!(cfg.sets.preserved_rebuild.is_empty());
+        assert!(cfg.sets.preserved_rebuild_error.is_none());
     }
 }
