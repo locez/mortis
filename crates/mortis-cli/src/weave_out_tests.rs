@@ -3,7 +3,9 @@
 
 use mortis_plan::{ExecSummary, SCHEMA_VERSION};
 
-use crate::weave_dash::{clip_ansi, dashboard_lines, term_cols_with, visible_len};
+use crate::weave_dash::{
+    clip_ansi, dashboard_lines, emit_line_and_draw, term_cols_with, visible_len,
+};
 
 use super::*;
 
@@ -191,12 +193,51 @@ fn vertical_tree_dashboard_shows_progress_fetch_tree_build_tree_and_merge() {
             now,
         );
     }
-    s.building.clear();
+    // Barrier reflects live `s.building.len()` as parallel builds drain (2 -> 1 -> ready).
     s.merging = None;
+    s.building.clear();
+    for cpv in ["net-libs/nghttp2-1.65.0", "app-shells/atuin-18.25.1"] {
+        s.apply(
+            &ExecEvent::BuildStarted {
+                cpv,
+                parallel_jobs: 4,
+                using_jobserver: true,
+            },
+            now,
+        );
+    }
     s.apply(
         &ExecEvent::BarrierWaiting {
-            cpv: "dev-build/autoconf-2.72",
+            cpv: "net-misc/iputils-20250605-r4",
             active_builds: 2,
+        },
+        now,
+    );
+    let two_draining = dashboard_lines(&s, now, PLAIN, 120);
+    assert_eq!(
+        two_draining.last().unwrap(),
+        "Merge    barrier net-misc/iputils-20250605-r4 (draining 2 builds)"
+    );
+    // Finish nghttp2: draining count updates live from 2 -> 1 without another BarrierWaiting.
+    s.apply(
+        &ExecEvent::BuildFinished {
+            cpv: "net-libs/nghttp2-1.65.0",
+            ok: true,
+            elapsed_ms: 4000,
+        },
+        now,
+    );
+    let one_draining = dashboard_lines(&s, now, PLAIN, 120);
+    assert_eq!(
+        one_draining.last().unwrap(),
+        "Merge    barrier net-misc/iputils-20250605-r4 (draining 1 build)"
+    );
+    // Finish atuin: barrier transitions cleanly to (ready), Build returns to idle.
+    s.apply(
+        &ExecEvent::BuildFinished {
+            cpv: "app-shells/atuin-18.25.1",
+            ok: true,
+            elapsed_ms: 9000,
         },
         now,
     );
@@ -206,12 +247,12 @@ fn vertical_tree_dashboard_shows_progress_fetch_tree_build_tree_and_merge() {
     assert_eq!(after[2], "Build    idle");
     assert_eq!(
         after[3],
-        "Merge    barrier dev-build/autoconf-2.72 (draining 2 builds)"
+        "Merge    barrier net-misc/iputils-20250605-r4 (ready)"
     );
 }
 
 #[test]
-fn ansi_truncation_and_dynamic_height_redraw_protocol_are_vt100_safe() {
+fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe() {
     let styled = format!(
         "{} {} {}",
         ANSI.paint("36;1", "Build    [4/4 jobs]"),
@@ -225,18 +266,27 @@ fn ansi_truncation_and_dynamic_height_redraw_protocol_are_vt100_safe() {
     }
     assert_eq!(clip_ansi("hello", 10), "hello");
 
-    // Verify dynamic height transitions (4 -> 8 -> 5 -> 4) emit exact cursor-up
-    // (`\x1b[{prev-1}A\r\x1b[J`) and NEVER `\x1b[0A`.
+    // Verify DEC 2026 synchronized output, cursor hide/show, skip-unchanged,
+    // in-place \x1b[K without pre-wipe \x1b[J, and dynamic height (4 -> 8 -> 5 -> 4).
     let now = Instant::now();
     let mut s = LiveState::new(8, 4, now);
     let mut buf = Vec::new();
-    draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
-    assert_eq!(s.rendered_lines, 4);
+    assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
+    assert_eq!(s.last_lines.len(), 4);
+    assert!(s.cursor_hidden);
     let first = String::from_utf8(buf.clone()).unwrap();
-    assert!(!first.contains("\x1b["), "first draw shouldn't move up");
+    assert!(first.starts_with("\x1b[?2026h\x1b[?25l"), "{first:?}");
+    assert!(first.ends_with("\x1b[K\x1b[?2026l"), "{first:?}");
+    assert!(!first.contains("\x1b[J"), "initial draw must not emit ED");
+    assert!(!first.contains('A'), "first draw must not move cursor up");
     assert_eq!(first.matches('\n').count(), 3);
 
-    // Grow 4 -> 8 (4 active builds)
+    // Unchanged frame on tick is skipped completely (zero bytes written).
+    buf.clear();
+    assert!(!draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
+    assert!(buf.is_empty(), "unchanged tick should write nothing");
+
+    // Grow 4 -> 8 (4 active builds): in-place overwrite with \x1b[K, NO \x1b[J pre-wipe.
     for cpv in ["a/b-1", "a/c-1", "a/d-1", "a/e-1"] {
         s.apply(
             &ExecEvent::BuildStarted {
@@ -248,13 +298,15 @@ fn ansi_truncation_and_dynamic_height_redraw_protocol_are_vt100_safe() {
         );
     }
     buf.clear();
-    draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
-    assert_eq!(s.rendered_lines, 8);
+    assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
+    assert_eq!(s.last_lines.len(), 8);
     let grow = String::from_utf8(buf.clone()).unwrap();
-    assert!(grow.starts_with("\x1b[3A\r\x1b[J"), "{grow:?}");
+    assert!(grow.starts_with("\x1b[?2026h\x1b[3A\r"), "{grow:?}");
+    assert!(grow.ends_with("\x1b[K\x1b[?2026l"), "{grow:?}");
+    assert!(!grow.contains("\x1b[J"), "growing draw must not emit ED");
     assert_eq!(grow.matches('\n').count(), 7);
 
-    // Shrink 8 -> 5 (1 active build remaining)
+    // Shrink 8 -> 5 (1 active build remaining): \x1b[J emitted ONLY AFTER the last line.
     for cpv in ["a/b-1", "a/c-1", "a/d-1"] {
         s.apply(
             &ExecEvent::BuildFinished {
@@ -266,13 +318,37 @@ fn ansi_truncation_and_dynamic_height_redraw_protocol_are_vt100_safe() {
         );
     }
     buf.clear();
-    draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
-    assert_eq!(s.rendered_lines, 5);
+    assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
+    assert_eq!(s.last_lines.len(), 5);
     let shrink = String::from_utf8(buf.clone()).unwrap();
-    assert!(shrink.starts_with("\x1b[7A\r\x1b[J"), "{shrink:?}");
+    assert!(shrink.starts_with("\x1b[?2026h\x1b[7A\r"), "{shrink:?}");
+    assert!(shrink.ends_with("\x1b[K\x1b[J\x1b[?2026l"), "{shrink:?}");
+    assert_eq!(shrink.matches("\x1b[J").count(), 1, "{shrink:?}");
     assert_eq!(shrink.matches('\n').count(), 4);
 
-    // Shrink 5 -> 4 (back to idle)
+    // Atomic permanent milestone + shrink 8 -> 5 emits \x1b[J ONLY after the new last line.
+    s.last_lines = vec!["old".into(); 8];
+    buf.clear();
+    emit_line_and_draw(
+        &mut buf,
+        &mut s,
+        ">>> built    a/d-1 (1.0 s)",
+        now,
+        PLAIN,
+        80,
+    );
+    assert_eq!(s.last_lines.len(), 5);
+    let mile_shrink = String::from_utf8(buf.clone()).unwrap();
+    assert!(
+        mile_shrink.starts_with("\x1b[?2026h\x1b[7A\r>>> built    a/d-1 (1.0 s)\x1b[K\n"),
+        "{mile_shrink:?}"
+    );
+    assert!(
+        mile_shrink.ends_with("\x1b[K\x1b[J\x1b[?2026l"),
+        "{mile_shrink:?}"
+    );
+
+    // Atomic permanent milestone + 5 -> 4 (1 + 4 == 5, no trailing \x1b[J needed).
     s.apply(
         &ExecEvent::BuildFinished {
             cpv: "a/e-1",
@@ -282,17 +358,38 @@ fn ansi_truncation_and_dynamic_height_redraw_protocol_are_vt100_safe() {
         now,
     );
     buf.clear();
-    draw_dashboard(&mut buf, &mut s, now, PLAIN, 80);
-    assert_eq!(s.rendered_lines, 4);
-    let back = String::from_utf8(buf.clone()).unwrap();
-    assert!(back.starts_with("\x1b[4A\r\x1b[J"), "{back:?}");
-    assert!(!back.contains("\x1b[0A"), "{back:?}");
+    emit_line_and_draw(
+        &mut buf,
+        &mut s,
+        ">>> built    a/e-1 (1.0 s)",
+        now,
+        PLAIN,
+        80,
+    );
+    assert_eq!(s.last_lines.len(), 4);
+    let mile = String::from_utf8(buf.clone()).unwrap();
+    assert!(
+        mile.starts_with("\x1b[?2026h\x1b[4A\r>>> built    a/e-1 (1.0 s)\x1b[K\n"),
+        "{mile:?}"
+    );
+    assert!(mile.ends_with("\x1b[K\x1b[?2026l"), "{mile:?}");
+    assert!(!mile.contains("\x1b[J"), "{mile:?}");
+    assert!(!mile.contains("\x1b[0A"), "{mile:?}");
 
+    // Clear restores cursor (\x1b[?25h) inside synchronized output; 1-line never emits \x1b[0A.
     buf.clear();
-    s.rendered_lines = 1;
-    clear_dashboard(&mut buf, &mut s.rendered_lines);
-    assert_eq!(s.rendered_lines, 0);
-    assert_eq!(String::from_utf8(buf).unwrap(), "\r\x1b[J");
+    s.last_lines = vec!["single".into()];
+    clear_dashboard(&mut buf, &mut s);
+    assert!(s.last_lines.is_empty());
+    assert!(!s.cursor_hidden);
+    assert_eq!(
+        String::from_utf8(buf.clone()).unwrap(),
+        "\x1b[?2026h\r\x1b[J\x1b[?25h\x1b[?2026l"
+    );
+    // Repeated clear is a zero-byte no-op.
+    buf.clear();
+    clear_dashboard(&mut buf, &mut s);
+    assert!(buf.is_empty());
 
     // `sudo` strips `COLUMNS`; fall back to stderr TIOCGWINSZ before default 100.
     assert_eq!(term_cols_with(None, Some(180)), 180);

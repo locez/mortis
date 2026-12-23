@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 
 use crate::args::Output;
 use crate::output::Style;
-use crate::weave_dash::{LiveState, clear_dashboard, draw_dashboard, term_cols};
+use crate::weave_dash::{
+    LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
+};
 
 /// Lines of a failed build log printed on stderr when not already in `message`.
 const LOG_TAIL_LINES: usize = 40;
@@ -209,11 +211,16 @@ impl Human {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut err = io::stderr().lock();
         if self.tty {
-            clear_dashboard(&mut err, &mut s.rendered_lines);
-        }
-        let _ = writeln!(err, "{line}");
-        if self.tty && !s.closed {
-            draw_dashboard(&mut err, &mut s, Instant::now(), self.style, term_cols());
+            emit_line_and_draw(
+                &mut err,
+                &mut s,
+                line,
+                Instant::now(),
+                self.style,
+                term_cols(),
+            );
+        } else {
+            let _ = writeln!(err, "{line}");
         }
     }
 
@@ -222,9 +229,14 @@ impl Human {
         s.closed = true;
         if self.tty {
             let mut err = io::stderr().lock();
-            clear_dashboard(&mut err, &mut s.rendered_lines);
-            let _ = err.flush();
+            clear_dashboard(&mut err, &mut s);
         }
+    }
+}
+
+impl Drop for Human {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -311,18 +323,18 @@ impl ExecEventSink for Human {
         let now = Instant::now();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut err = io::stderr().lock();
-        let mut force = s.apply(event, now);
-        if let Some(line) = format_event_line(event, self.style) {
-            if self.tty {
-                clear_dashboard(&mut err, &mut s.rendered_lines);
-            }
-            let _ = writeln!(err, "{line}");
-            force = true;
-        }
+        let force = s.apply(event, now);
         if matches!(*event, ExecEvent::WaveSummary { .. }) {
             if self.tty {
-                clear_dashboard(&mut err, &mut s.rendered_lines);
-                let _ = err.flush();
+                clear_dashboard(&mut err, &mut s);
+            }
+            return;
+        }
+        if let Some(line) = format_event_line(event, self.style) {
+            if self.tty {
+                emit_line_and_draw(&mut err, &mut s, &line, now, self.style, term_cols());
+            } else {
+                let _ = writeln!(err, "{line}");
             }
             return;
         }

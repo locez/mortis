@@ -2,6 +2,7 @@
 //! and width-safe truncation for `mortis weave` (zero external deps, zero `unsafe`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -107,7 +108,7 @@ pub(crate) struct ActiveBuild {
     pub(crate) started_at: Instant,
 }
 
-/// Live state tracked for the 4-line TTY dashboard.
+/// Live state tracked for the vertical-tree TTY dashboard.
 #[derive(Debug)]
 pub(crate) struct LiveState {
     pub(crate) total: usize,
@@ -119,7 +120,8 @@ pub(crate) struct LiveState {
     pub(crate) building: BTreeMap<String, ActiveBuild>,
     pub(crate) barrier: Option<(String, usize)>,
     pub(crate) merging: Option<(String, Instant)>,
-    pub(crate) rendered_lines: usize,
+    pub(crate) last_lines: Vec<String>,
+    pub(crate) cursor_hidden: bool,
     pub(crate) last_draw: Option<Instant>,
     pub(crate) closed: bool,
 }
@@ -136,7 +138,8 @@ impl LiveState {
             building: BTreeMap::new(),
             barrier: None,
             merging: None,
-            rendered_lines: 0,
+            last_lines: Vec::new(),
+            cursor_hidden: false,
             last_draw: None,
             closed: false,
         }
@@ -184,6 +187,9 @@ impl LiveState {
             }
             ExecEvent::BuildFinished { cpv, ok, .. } => {
                 self.building.remove(cpv);
+                if let Some((_, remaining)) = &mut self.barrier {
+                    *remaining = self.building.len();
+                }
                 if !ok {
                     self.outcomes
                         .insert(cpv.to_owned(), ExecItemOutcome::Failed);
@@ -232,40 +238,134 @@ impl LiveState {
     }
 }
 
-/// Clears a previously drawn `rendered` multi-line dashboard from stderr.
-///
-/// Never emits `\x1b[0A` (which moves up 1 row on VT100/xterm).
-pub(crate) fn clear_dashboard(out: &mut impl Write, rendered: &mut usize) {
-    let n = *rendered;
-    if n == 0 {
-        return;
+/// DEC Synchronized Output start/end markers (silently ignored by legacy VT100).
+const SYNC_START: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
+const CURSOR_HIDE: &str = "\x1b[?25l";
+const CURSOR_SHOW: &str = "\x1b[?25h";
+
+fn push_rewind(buf: &mut String, prev: usize) {
+    if prev > 1 {
+        let _ = write!(buf, "\x1b[{}A\r", prev - 1);
+    } else if prev == 1 {
+        buf.push('\r');
     }
-    if n > 1 {
-        let _ = write!(out, "\x1b[{}A", n - 1);
-    }
-    let _ = write!(out, "\r\x1b[J");
-    *rendered = 0;
 }
 
-/// Redraws the live dashboard cleanly below any permanent milestone lines.
+/// Clears any rendered dashboard and restores the terminal cursor in one
+/// atomic synchronized write. Never emits `\x1b[0A`.
+pub(crate) fn clear_dashboard(out: &mut impl Write, s: &mut LiveState) {
+    let prev = s.last_lines.len();
+    if prev == 0 && !s.cursor_hidden {
+        return;
+    }
+    let mut buf = String::with_capacity(64);
+    buf.push_str(SYNC_START);
+    if prev > 0 {
+        push_rewind(&mut buf, prev);
+        buf.push_str("\x1b[J");
+        s.last_lines.clear();
+    }
+    if s.cursor_hidden {
+        buf.push_str(CURSOR_SHOW);
+        s.cursor_hidden = false;
+    }
+    buf.push_str(SYNC_END);
+    let _ = out.write_all(buf.as_bytes());
+    let _ = out.flush();
+}
+
+/// Redraws the live dashboard in-place inside a single atomic synchronized
+/// write (`\x1b[?2026h` ... `\x1b[?2026l`), skipping identical frames and only
+/// emitting `\x1b[J` after the last line when the dashboard shrinks.
 pub(crate) fn draw_dashboard(
     out: &mut impl Write,
     s: &mut LiveState,
     now: Instant,
     style: Style,
     cols: usize,
-) {
-    clear_dashboard(out, &mut s.rendered_lines);
+) -> bool {
     let lines = dashboard_lines(s, now, style, cols);
+    if !s.last_lines.is_empty() && lines == s.last_lines {
+        return false;
+    }
+    let prev = s.last_lines.len();
+    let mut buf = String::with_capacity(512);
+    buf.push_str(SYNC_START);
+    if !s.cursor_hidden {
+        buf.push_str(CURSOR_HIDE);
+        s.cursor_hidden = true;
+    }
+    push_rewind(&mut buf, prev);
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
-            let _ = writeln!(out);
+            buf.push('\n');
         }
-        let _ = write!(out, "{line}");
+        buf.push_str(line);
+        buf.push_str("\x1b[K");
     }
+    if lines.len() < prev {
+        buf.push_str("\x1b[J");
+    }
+    buf.push_str(SYNC_END);
+    let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
-    s.rendered_lines = lines.len();
+    s.last_lines = lines;
     s.last_draw = Some(now);
+    true
+}
+
+/// Prints a permanent milestone line above the dashboard and (unless closed)
+/// redraws the dashboard below in ONE atomic synchronized write (zero flicker).
+pub(crate) fn emit_line_and_draw(
+    out: &mut impl Write,
+    s: &mut LiveState,
+    milestone: &str,
+    now: Instant,
+    style: Style,
+    cols: usize,
+) {
+    let prev = s.last_lines.len();
+    let mut buf = String::with_capacity(512);
+    buf.push_str(SYNC_START);
+    push_rewind(&mut buf, prev);
+    let mut written = 0usize;
+    for part in milestone.split('\n') {
+        buf.push_str(part);
+        buf.push_str("\x1b[K\n");
+        written += 1;
+    }
+    if s.closed {
+        if written < prev {
+            buf.push_str("\x1b[J");
+        }
+        s.last_lines.clear();
+        if s.cursor_hidden {
+            buf.push_str(CURSOR_SHOW);
+            s.cursor_hidden = false;
+        }
+    } else {
+        if !s.cursor_hidden {
+            buf.push_str(CURSOR_HIDE);
+            s.cursor_hidden = true;
+        }
+        let lines = dashboard_lines(s, now, style, cols);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+            buf.push_str("\x1b[K");
+        }
+        if written + lines.len() < prev {
+            buf.push_str("\x1b[J");
+        }
+        s.last_lines = lines;
+        s.last_draw = Some(now);
+    }
+    buf.push_str(SYNC_END);
+    let _ = out.write_all(buf.as_bytes());
+    let _ = out.flush();
 }
 
 /// Formats all width-clipped live dashboard lines (dynamic vertical tree for
@@ -483,13 +583,23 @@ fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
             style.paint("2", &format!("({secs:.1}s)"))
         );
     }
-    if let Some((cpv, active)) = &s.barrier {
-        let noun = if *active == 1 { "build" } else { "builds" };
+    if let Some((cpv, snapshot)) = &s.barrier {
+        let active = if !s.building.is_empty() {
+            s.building.len()
+        } else {
+            *snapshot
+        };
+        let detail = if active > 0 {
+            let noun = if active == 1 { "build" } else { "builds" };
+            format!("(draining {active} {noun})")
+        } else {
+            "(ready)".to_owned()
+        };
         return format!(
             "{pfx}{} {} {}",
             style.paint("33;1", "barrier"),
             style.paint("33;1", cpv),
-            style.paint("2", &format!("(draining {active} {noun})"))
+            style.paint("2", &detail)
         );
     }
     format!("{pfx}{}", style.paint("2", "idle"))
