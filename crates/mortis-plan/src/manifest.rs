@@ -133,7 +133,8 @@ pub struct Binpkg {
     pub binhost: String,
     /// Absolute remote URLs in order.
     pub uris: Vec<String>,
-    /// Destination relative to `PKGDIR`.
+    /// Destination: relative to `PKGDIR`, or absolute (binrepos.conf
+    /// `location`); resolve with `pkgdir.join(path)`.
     pub path: PathBuf,
     /// Expected size from the `Packages` index.
     #[serde(default)]
@@ -144,4 +145,8 @@ pub struct Binpkg {
     /// Signature requirement.
     #[serde(default)]
     pub signature: SignaturePolicy,
+    /// Remote index `_mtime_` (seconds); the landed file's mtime must equal
+    /// it for Portage to reuse the local copy.
+    #[serde(default)]
+    pub mtime: Option<i64>,
 }

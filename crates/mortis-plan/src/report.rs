@@ -26,7 +26,9 @@ pub enum Outcome {
     Planned,
     /// `RESTRICT=fetch` and not present; user action required.
     Restricted,
-    /// Every candidate failed.
+    /// Every candidate failed size, digest or signature verification.
+    Invalid,
+    /// Every candidate failed (network / I/O).
     Failed,
 }
 
@@ -62,10 +64,13 @@ pub struct FetchReport {
 }
 
 impl FetchReport {
-    /// True when no item failed or is fetch-restricted and missing.
+    /// True when no item failed, is invalid, or is fetch-restricted and missing.
     pub fn is_success(&self) -> bool {
-        self.items
-            .iter()
-            .all(|i| !matches!(i.outcome, Outcome::Failed | Outcome::Restricted))
+        self.items.iter().all(|i| {
+            !matches!(
+                i.outcome,
+                Outcome::Failed | Outcome::Invalid | Outcome::Restricted
+            )
+        })
     }
 }
