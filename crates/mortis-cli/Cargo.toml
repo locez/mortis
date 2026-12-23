@@ -1,0 +1,24 @@
+[package]
+name = "mortis-cli"
+description = "mortis: modern Gentoo Portage frontend (fetch)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mortis-kernel.workspace = true
+mortis-plan.workspace = true
+mortis-store.workspace = true
+mortis-fetch.workspace = true
+lexopt.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[[bin]]
+name = "mortis"
+path = "src/main.rs"

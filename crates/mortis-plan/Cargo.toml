@@ -1,0 +1,15 @@
+[package]
+name = "mortis-plan"
+description = "Versioned fetch plan/report wire contract (L0)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
