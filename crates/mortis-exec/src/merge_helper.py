@@ -12,6 +12,7 @@ so stdout remains strictly machine-readable JSON.
 import json
 import os
 import shutil
+import signal
 import sys
 
 
@@ -20,6 +21,12 @@ def _setup_io():
     result_fd = os.dup(1)
     os.dup2(2, 1)
     return os.fdopen(result_fd, "w", encoding="utf-8")
+
+
+def _ignore_termination_signals():
+    """Keep serialized merge/unmerge/finalize atomic against terminal Ctrl-C."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
 def _emit(out_stream, payload):
@@ -115,8 +122,14 @@ def _cmd_merge_ebuild(portage, req):
     settings.setcpv(pkg)
     portage.doebuild_environment(ebuild, "setup", settings=settings, db=portdb)
 
-    build_dir = req.get("build_dir") or settings["PORTAGE_BUILDDIR"]
-    pkgloc = req.get("image_dir") or settings["D"]
+    req_build = req.get("build_dir")
+    build_dir = (
+        req_build
+        if (req_build and os.path.isdir(req_build))
+        else settings["PORTAGE_BUILDDIR"]
+    )
+    req_image = req.get("image_dir")
+    pkgloc = req_image if (req_image and os.path.isdir(req_image)) else settings["D"]
     infloc = os.path.join(build_dir, "build-info")
     if not os.path.isdir(pkgloc):
         return False, [], f"staged image dir missing: {pkgloc}"
@@ -144,20 +157,48 @@ def _cmd_merge_ebuild(portage, req):
         prev_mtimes=ldpath_mtimes,
     )
     notices = []
+    if ret in (os.EX_OK, portage.const.RETURNCODE_POSTINST_FAILURE):
+        import portage.elog
+
+        portage.elog.elog_process(cpv_in, settings)
     if ret == portage.const.RETURNCODE_POSTINST_FAILURE:
         notices.append(f"pkg_postinst reported non-zero status for {cpv_in}")
         return True, notices, None
     if ret != os.EX_OK:
         return False, notices, f"portage.merge returned exit code {ret}"
+    if "noclean" not in settings.features and os.path.isdir(build_dir):
+        portage.doebuild(
+            ebuild,
+            "clean",
+            settings=settings,
+            tree="porttree",
+            vartree=vartree,
+        )
+        if os.path.isdir(build_dir):
+            shutil.rmtree(build_dir, ignore_errors=True)
     return True, notices, None
 
 
-def _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt):
+def _resolve_gpkg_verify_signature(req, bintree, cpv_in):
+    if req.get("verify_signature") is not None:
+        return {"verify_signature": bool(req["verify_signature"])}
+    try:
+        repoconfig = bintree.get_local_repo(cpv_in)
+        if repoconfig is not None and repoconfig.verify_signature is not None:
+            return {"verify_signature": repoconfig.verify_signature}
+    except Exception:
+        pass
+    return {}
+
+
+def _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args):
     from _emerge.Package import Package
 
     raw = {}
     if fmt == "gpkg":
-        meta_bytes = portage.gpkg.gpkg(settings, cpv_in, pkg_path).unpack_metadata()
+        meta_bytes = portage.gpkg.gpkg(
+            settings, cpv_in, pkg_path, **gpkg_args
+        ).unpack_metadata()
         for k, v in meta_bytes.items():
             if isinstance(v, bytes):
                 raw[k] = v.decode("utf-8", errors="replace").strip()
@@ -212,11 +253,17 @@ def _cmd_merge_binpkg(portage, req):
     pkg_real = os.path.realpath(pkg_path)
     if pkg_real.startswith(pkgdir_real + os.sep):
         try:
-            bintree.inject(cpv_in, current_pkg_path=pkg_path)
+            bintree.populate()
+            bintree.inject(
+                cpv_in,
+                current_pkg_path=pkg_path,
+                allocated_pkg_path=pkg_path,
+            )
         except Exception:
             pass
 
-    metadata = _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt)
+    gpkg_args = _resolve_gpkg_verify_signature(req, bintree, cpv_in)
+    metadata = _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args)
     root_config = RootConfig(portage.settings, trees, None)
     cpv_obj = portage.versions._pkg_str(
         cpv_in, metadata=metadata, settings=settings, db=bintree.dbapi
@@ -264,7 +311,7 @@ def _cmd_merge_binpkg(portage, req):
         portage.prepare_build_dirs(settings["ROOT"], settings, 1)
 
         if fmt == "gpkg":
-            g = portage.gpkg.gpkg(settings, cpv_in, pkg_path)
+            g = portage.gpkg.gpkg(settings, cpv_in, pkg_path, **gpkg_args)
             g.unpack_metadata(infloc)
             g.decompress(image_dir)
         else:
@@ -325,11 +372,17 @@ def _cmd_merge_binpkg(portage, req):
             scheduler=scheduler,
         )
         notices = []
+        if ret in (os.EX_OK, portage.const.RETURNCODE_POSTINST_FAILURE):
+            import portage.elog
+
+            portage.elog.elog_process(cpv_in, settings)
         if ret == portage.const.RETURNCODE_POSTINST_FAILURE:
             notices.append(f"pkg_postinst reported non-zero status for {cpv_in}")
             return True, notices, None
         if ret != os.EX_OK:
             return False, notices, f"portage.merge(bintree) returned {ret}"
+        if "noclean" not in settings.features and os.path.isdir(dir_path):
+            shutil.rmtree(dir_path, ignore_errors=True)
         return True, notices, None
     finally:
         try:
@@ -411,6 +464,7 @@ def _cmd_finalize_wave(portage, req):
 
 def main():
     out = _setup_io()
+    _ignore_termination_signals()
     if len(sys.argv) < 2:
         _emit(out, {"ok": False, "notices": [], "error": "missing command"})
         return 2

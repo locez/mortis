@@ -256,7 +256,10 @@ pub fn is_toolchain_cpv(cpv_str: &str) -> bool {
 fn resolve_local_binpkg_path(data: &SolverData, action: &PlannedAction) -> Option<PathBuf> {
     let cpv: Cpv = action.cpv.parse().ok()?;
     let entry = data.binpkgs.packages.iter().find(|p| {
-        !p.is_remote && p.cpv == cpv && (action.build_id.is_none() || p.build_id == action.build_id)
+        !p.is_remote
+            && p.cpv == cpv
+            && p.slot.slot == action.slot
+            && (action.build_id.is_none() || p.build_id == action.build_id)
     })?;
     if entry.path.is_absolute() {
         return Some(entry.path.clone());

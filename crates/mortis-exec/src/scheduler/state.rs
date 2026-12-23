@@ -33,6 +33,12 @@ pub(super) enum ActionPhase {
     Done,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BarrierState {
+    pub(super) target: usize,
+    pub(super) waited: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ActiveBuildMeta {
     pub(super) parallel_jobs: usize,
@@ -477,7 +483,7 @@ pub(super) fn handle_build_result(
 pub(super) fn handle_merge_result(
     wave: &CompiledWave,
     state: &mut WaveState,
-    barrier_waiting: &mut Option<usize>,
+    barrier_waiting: &mut Option<BarrierState>,
     res: MergeTaskResult,
     sink: Option<&dyn ExecEventSink>,
     keep_going: bool,
@@ -551,14 +557,18 @@ pub(super) fn handle_merge_result(
         }
     }
 
-    if *barrier_waiting == Some(idx) {
+    if let Some(b) = *barrier_waiting
+        && b.target == idx
+    {
         *barrier_waiting = None;
-        emit(
-            sink,
-            &ExecEvent::BarrierReleased {
-                cpv: &node.action.cpv,
-            },
-        );
+        if b.waited {
+            emit(
+                sink,
+                &ExecEvent::BarrierReleased {
+                    cpv: &node.action.cpv,
+                },
+            );
+        }
     }
     to_abort
 }
@@ -595,12 +605,12 @@ pub(super) fn is_merge_ready(wave: &CompiledWave, state: &WaveState, idx: usize)
 pub(super) fn select_merge_candidate(
     wave: &CompiledWave,
     state: &WaveState,
-    barrier_waiting: Option<usize>,
+    barrier_waiting: Option<BarrierState>,
 ) -> Option<usize> {
     if let Some(b) = barrier_waiting
-        && is_merge_ready(wave, state, b)
+        && is_merge_ready(wave, state, b.target)
     {
-        return Some(b);
+        return Some(b.target);
     }
     (0..wave.nodes.len()).find(|&i| is_merge_ready(wave, state, i))
 }

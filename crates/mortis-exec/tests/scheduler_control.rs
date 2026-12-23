@@ -63,6 +63,18 @@ fn hard_blocker_runs_build_then_uninstall_then_merge_and_protects_on_failure() {
             .get("app-misc/old-1.0"),
         Some(&0)
     );
+    // BarrierWaiting/BarrierReleased must stay paired (never emit unpaired release when 0 active).
+    let events = trace.events.lock().unwrap();
+    let waits = events
+        .iter()
+        .filter(|e| e.starts_with("barrier_wait:"))
+        .count();
+    let releases = events
+        .iter()
+        .filter(|e| e.starts_with("barrier_release:"))
+        .count();
+    assert_eq!(waits, releases);
+    drop(events);
 
     // Build(new) failure must NEVER uninstall old.
     let trace2 = TraceState::new();
@@ -412,4 +424,104 @@ fn dry_run_and_world_targets_work_cleanly() {
         );
         assert!(!bar.record_world);
     }
+}
+
+#[derive(Debug)]
+struct PathAwareProbe {
+    probed: std::sync::Mutex<Vec<std::path::PathBuf>>,
+}
+
+impl mortis_exec::HostProbe for PathAwareProbe {
+    fn probe(&self, tmpdir: &std::path::Path) -> HostMetrics {
+        self.probed.lock().unwrap().push(tmpdir.to_path_buf());
+        let is_tmpfs = tmpdir != std::path::Path::new("/var/tmp/notmpfs");
+        HostMetrics {
+            psi: Some(PsiSnapshot {
+                some_avg10: 0.0,
+                full_avg10: 0.0,
+            }),
+            mem: Some(MemSnapshot {
+                total_bytes: 32 * GIB,
+                // 24 GiB available:
+                // - 1st MEGA on /var/tmp (tmpfs): reserves 8G RAM + 6G tmpfs = 14G; 10G left
+                // - 2nd MEGA on /var/tmp/notmpfs (disk): needs 8G RAM + 0G tmpfs + 2G margin = 10G -> ADMITTED!
+                //   (Whereas if wrongly probed as tmpfs, it would need 16G and be DENIED!)
+                available_bytes: 24 * GIB,
+            }),
+            tmpdir: Some(TmpdirSnapshot {
+                free_bytes: 40 * GIB,
+                is_tmpfs,
+            }),
+            load_avg_1m: Some(1.0),
+            total_cores: 8,
+        }
+    }
+}
+
+#[test]
+fn package_env_notmpfs_override_probes_disk_tmpdir_for_mega_builds() {
+    let trace = TraceState::new();
+    let probe = Arc::new(PathAwareProbe {
+        probed: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner
+        .build_delays
+        .insert("llvm-core/llvm-19.1.0".into(), Duration::from_millis(80));
+    runner
+        .build_delays
+        .insert("dev-lang/rust-1.85.0".into(), Duration::from_millis(80));
+
+    let mut data = empty_solver_data();
+    data.config
+        .vars
+        .insert("PORTAGE_TMPDIR".into(), "/var/tmp".into());
+    data.config
+        .user_package_env
+        .push(("dev-lang/rust".into(), vec!["notmpfs.conf".into()]));
+    let mut notmpfs = BTreeMap::new();
+    notmpfs.insert("PORTAGE_TMPDIR".into(), "/var/tmp/notmpfs".into());
+    data.config.env_files.insert("notmpfs.conf".into(), notmpfs);
+
+    let p = plan(vec![
+        action(ActionKind::Ebuild, "llvm-core/llvm-19.1.0"),
+        action(ActionKind::Ebuild, "dev-lang/rust-1.85.0"),
+    ]);
+
+    let mut caps = Capabilities::default();
+    caps.provide(Arc::new(runner) as Arc<dyn mortis_exec::BuildRunner>)
+        .unwrap();
+    caps.provide(
+        Arc::new(MockMerger::new(Arc::clone(&trace))) as Arc<dyn mortis_exec::MergeProvider>
+    )
+    .unwrap();
+    caps.provide(Arc::clone(&probe) as Arc<dyn mortis_exec::HostProbe>)
+        .unwrap();
+    caps.provide(AdmissionConfig {
+        max_jobs: 4,
+        portage_tmpdir: std::path::PathBuf::from("/var/tmp"),
+        ..AdmissionConfig::default()
+    })
+    .unwrap();
+
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 4,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt().block_on(sched.run(&data, &p, &caps)).unwrap();
+    assert!(report.is_success());
+
+    let probed = probe.probed.lock().unwrap();
+    assert!(probed.contains(&std::path::PathBuf::from("/var/tmp")));
+    assert!(probed.contains(&std::path::PathBuf::from("/var/tmp/notmpfs")));
+    // Because rust uses disk notmpfs (0 tmpfs deduction), both MEGA builds fit in 24 GiB RAM concurrently!
+    assert_eq!(
+        trace.max_active_builds.load(Ordering::SeqCst),
+        2,
+        "MEGA on disk notmpfs must not wrongly deduct 6 GiB tmpfs from RAM"
+    );
 }

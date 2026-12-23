@@ -15,6 +15,7 @@
 mod state;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -33,8 +34,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
-    HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg, parse_jobs_flag,
-    portage_tmpdir_for_pkg, scan_ebuild_checkreqs_memory,
+    HostMetrics, HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg, parse_jobs_flag,
+    portage_tmpdir_for_pkg, portage_tmpdir_override, scan_ebuild_checkreqs_memory,
 };
 use crate::jobserver::FifoJobserver;
 use crate::plan_dag::{CompiledWave, compile_wave};
@@ -44,10 +45,10 @@ use crate::seam::{
 };
 
 use state::{
-    ActionPhase, ActiveBuildMeta, BuildTaskResult, LoopEvent, MergeTaskResult, WaveState,
-    build_merged_summaries, build_task_for, collect_build_candidates, emit, handle_build_result,
-    handle_fetch_result, handle_merge_result, select_merge_candidate, spawn_fetch_unit,
-    spawn_merge_or_unmerge,
+    ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, LoopEvent, MergeTaskResult,
+    WaveState, build_merged_summaries, build_task_for, collect_build_candidates, emit,
+    handle_build_result, handle_fetch_result, handle_merge_result, select_merge_candidate,
+    spawn_fetch_unit, spawn_merge_or_unmerge,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(25);
@@ -343,7 +344,7 @@ impl Scheduler {
         let mut merge_handle: Option<JoinHandle<MergeTaskResult>> = None;
         let mut active_builds = ActiveBuilds::default();
         let mut active_meta: BTreeMap<usize, ActiveBuildMeta> = BTreeMap::new();
-        let mut barrier_waiting: Option<usize> = None;
+        let mut barrier_waiting: Option<BarrierState> = None;
         let mut fatal_stop = false;
         let mut aborted = false;
 
@@ -392,9 +393,10 @@ impl Scheduler {
             {
                 let node = &wave.nodes[u];
                 if node.barrier {
-                    if barrier_waiting != Some(u) {
-                        barrier_waiting = Some(u);
-                        if !build_handles.is_empty() {
+                    if barrier_waiting.map(|b| b.target) != Some(u) {
+                        let waited = !build_handles.is_empty();
+                        barrier_waiting = Some(BarrierState { target: u, waited });
+                        if waited {
                             emit(
                                 svc.sink.as_deref(),
                                 &ExecEvent::BarrierWaiting {
@@ -433,12 +435,22 @@ impl Scheduler {
             if barrier_waiting.is_none() {
                 let candidates = collect_build_candidates(wave, &state);
                 if !candidates.is_empty() {
-                    let metrics = svc.host_probe.probe(&svc.admission.config().portage_tmpdir);
+                    let mut metrics_cache: BTreeMap<PathBuf, HostMetrics> = BTreeMap::new();
                     let existing_makeflags = std::env::var("MAKEFLAGS").ok();
                     let existing_sandbox = std::env::var("SANDBOX_WRITE").ok();
 
                     for idx in candidates {
                         let node = &wave.nodes[idx];
+                        let pkg_tmpdir = portage_tmpdir_override(
+                            &data.config,
+                            &node.action.cpv,
+                            &node.action.slot,
+                            node.action.repo.as_deref(),
+                        )
+                        .unwrap_or_else(|| svc.admission.config().portage_tmpdir.clone());
+                        let metrics = metrics_cache
+                            .entry(pkg_tmpdir)
+                            .or_insert_with_key(|dir| svc.host_probe.probe(dir));
                         let checkreqs = node
                             .action
                             .ebuild_path
@@ -450,7 +462,7 @@ impl Scheduler {
                             repo: node.action.repo.clone(),
                             checkreqs_memory_bytes: checkreqs,
                         };
-                        match svc.admission.evaluate(&hint, &active_builds, &metrics) {
+                        match svc.admission.evaluate(&hint, &active_builds, metrics) {
                             AdmissionDecision::Admit {
                                 parallel_jobs,
                                 ram_reservation_bytes,

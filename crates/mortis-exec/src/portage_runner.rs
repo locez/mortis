@@ -11,6 +11,7 @@
 //!   calling Portage 3.0.83's native `portage.merge` (`dblink.merge`),
 //!   `portage.unmerge`, `portage.gpkg`, and `portage.env_update`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -268,15 +269,23 @@ pub struct PortageMergeConfig {
     pub config_root: PathBuf,
     /// Target `ROOT`.
     pub root: PathBuf,
+    /// Per-binhost `verify-signature` policy from `binrepos.conf` (`binhost -> policy`).
+    pub binrepo_verify_signature: BTreeMap<String, Option<bool>>,
 }
 
 impl PortageMergeConfig {
     /// Derives merge helper settings from a loaded [`PortageConfig`].
     pub fn from_config(config: &PortageConfig) -> Self {
+        let binrepo_verify_signature = config
+            .binrepos
+            .iter()
+            .map(|b| (b.name.clone(), b.verify_signature))
+            .collect();
         Self {
             python_bin: PathBuf::from("python3"),
             config_root: config.config_root.clone(),
             root: config.root.clone(),
+            binrepo_verify_signature,
         }
     }
 }
@@ -313,7 +322,10 @@ impl PortageMergeProvider {
             .env("ROOT", &self.config.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // Isolate helper into its own process group so terminal Ctrl-C
+            // (SIGINT) cannot interrupt dblink.merge/unmerge mid-transaction.
+            .process_group(0);
 
         let mut child = cmd.spawn().map_err(|e| ExecError::Merge {
             cpv: cpv_label.to_owned(),
@@ -408,12 +420,18 @@ impl MergeProvider for PortageMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
+            let verify_signature = task
+                .repo
+                .as_deref()
+                .and_then(|r| self.config.binrepo_verify_signature.get(r).copied())
+                .flatten();
             let payload = serde_json::json!({
                 "cpv": task.cpv,
                 "slot": task.slot,
                 "pkg_path": task.pkg_path,
                 "build_id": task.build_id,
                 "repo": task.repo,
+                "verify_signature": verify_signature,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });
@@ -532,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_merge_helper_is_valid_python_syntax() {
+    fn embedded_merge_helper_has_cleanup_elog_signal_and_binpkg_guards() {
         assert!(MERGE_HELPER_PY.contains("def _cmd_merge_ebuild"));
         assert!(MERGE_HELPER_PY.contains("def _cmd_merge_binpkg"));
         assert!(MERGE_HELPER_PY.contains("def _cmd_unmerge"));
@@ -540,6 +558,68 @@ mod tests {
         assert!(MERGE_HELPER_PY.contains("portage.merge("));
         assert!(MERGE_HELPER_PY.contains("portage.unmerge("));
         assert!(MERGE_HELPER_PY.contains("portage.env_update("));
+        assert!(MERGE_HELPER_PY.contains("signal.SIG_IGN"));
+        assert!(MERGE_HELPER_PY.contains("portage.elog.elog_process"));
+        assert!(MERGE_HELPER_PY.contains("\"noclean\" not in settings.features"));
+        assert!(MERGE_HELPER_PY.contains("bintree.populate()"));
+        assert!(MERGE_HELPER_PY.contains("allocated_pkg_path=pkg_path"));
+        assert!(MERGE_HELPER_PY.contains("verify_signature"));
+    }
+
+    #[test]
+    fn merge_provider_isolates_child_process_group_and_forwards_verify_signature() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mortis-merge-pgid-test-{}-{}",
+            std::process::id(),
+            LOG_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_py = dir.join("fake-py.sh");
+        let payload_out = dir.join("payload.json");
+        let script = format!(
+            "#!/bin/sh\ncat > \"{}\"\n\
+             PGID=$(ps -o pgid= -p $$ | tr -d ' ')\n\
+             printf '{{\"ok\":true,\"notices\":[\"pid=%s pgid=%s\"]}}\\n' \"$$\" \"$PGID\"\n",
+            payload_out.display()
+        );
+        fs::write(&fake_py, script).unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut verify_map = BTreeMap::new();
+        verify_map.insert("local-unsigned".to_owned(), Some(false));
+        let provider = PortageMergeProvider::new(PortageMergeConfig {
+            python_bin: fake_py,
+            config_root: dir.join("cfg"),
+            root: dir.join("root"),
+            binrepo_verify_signature: verify_map,
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt
+            .block_on(provider.merge_binpkg(&BinpkgMergeTask {
+                cpv: "app-misc/bin-1.0".into(),
+                slot: "0".into(),
+                pkg_path: dir.join("bin-1.0.gpkg.tar"),
+                build_id: Some(1),
+                repo: Some("local-unsigned".into()),
+            }))
+            .unwrap();
+        assert_eq!(outcome.notices.len(), 1);
+        let note = &outcome.notices[0];
+        let mut parts = note.split_whitespace();
+        let pid = parts.next().unwrap().strip_prefix("pid=").unwrap();
+        let pgid = parts.next().unwrap().strip_prefix("pgid=").unwrap();
+        assert_eq!(pid, pgid, "merge helper must run in its own process group");
+
+        let sent: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&payload_out).unwrap()).unwrap();
+        assert_eq!(sent["verify_signature"], serde_json::Value::Bool(false));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

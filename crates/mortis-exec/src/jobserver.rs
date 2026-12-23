@@ -122,17 +122,45 @@ impl FifoJobserver {
         (&self.handle).write_all(&[token])
     }
 
-    /// Builds the `MAKEFLAGS` value with `--jobserver-auth=fifo:<path>`,
-    /// stripping any prior `--jobserver-auth=...` flag.
-    pub fn makeflags_value(&self, existing: Option<&str>) -> String {
+    /// Builds the `MAKEFLAGS` value with `-j<jobs> --jobserver-auth=fifo:<path>`,
+    /// stripping any prior `--jobserver-auth=...` or `-j`/`--jobs` flags.
+    pub fn makeflags_value(&self, existing: Option<&str>, jobs: usize) -> String {
+        let j_flag = format!("-j{}", jobs.max(1));
         let auth = format!("--jobserver-auth=fifo:{}", self.fifo_path.display());
         let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
-            return auth;
+            return format!("{j_flag} {auth}");
         };
-        let mut parts: Vec<&str> = prev
-            .split_whitespace()
-            .filter(|tok| !tok.starts_with("--jobserver-auth="))
-            .collect();
+        let tokens: Vec<&str> = prev.split_whitespace().collect();
+        let mut parts: Vec<&str> = Vec::with_capacity(tokens.len() + 2);
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if tok.starts_with("--jobserver-auth=") {
+                i += 1;
+                continue;
+            }
+            if tok == "-j" || tok == "--jobs" {
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|next| next.parse::<usize>().is_ok())
+                {
+                    i += 2;
+                    continue;
+                }
+            } else if tok
+                .strip_prefix("-j")
+                .is_some_and(|r| r.parse::<usize>().is_ok())
+                || tok
+                    .strip_prefix("--jobs=")
+                    .is_some_and(|r| r.parse::<usize>().is_ok())
+            {
+                i += 1;
+                continue;
+            }
+            parts.push(tok);
+            i += 1;
+        }
+        parts.push(&j_flag);
         parts.push(&auth);
         parts.join(" ")
     }
@@ -155,13 +183,14 @@ impl FifoJobserver {
     /// into spawned build subprocesses.
     pub fn env_overrides(
         &self,
+        jobs: usize,
         existing_makeflags: Option<&str>,
         existing_sandbox_write: Option<&str>,
     ) -> Vec<(String, String)> {
         vec![
             (
                 "MAKEFLAGS".to_owned(),
-                self.makeflags_value(existing_makeflags),
+                self.makeflags_value(existing_makeflags, jobs),
             ),
             (
                 "SANDBOX_WRITE".to_owned(),
@@ -292,12 +321,12 @@ mod tests {
         let p = js.path().display().to_string();
 
         assert_eq!(
-            js.makeflags_value(None),
-            format!("--jobserver-auth=fifo:{p}")
+            js.makeflags_value(None, 4),
+            format!("-j4 --jobserver-auth=fifo:{p}")
         );
         assert_eq!(
-            js.makeflags_value(Some("-w --jobserver-auth=3,4 -s")),
-            format!("-w -s --jobserver-auth=fifo:{p}")
+            js.makeflags_value(Some("-w -j12 --jobserver-auth=3,4 -s"), 4),
+            format!("-w -s -j4 --jobserver-auth=fifo:{p}")
         );
 
         assert_eq!(js.sandbox_write_value(None), p);

@@ -225,3 +225,36 @@ fn statvfs_available_bytes(path: &Path) -> Option<u64> {
     };
     Some(vfs.f_bavail.saturating_mul(frsize))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_parsers_handle_psi_meminfo_and_mounts() {
+        let psi = parse_memory_psi(
+            "some avg10=1.25 avg60=0.50 avg300=0.10 total=100\n\
+             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        assert_eq!(psi.some_avg10, 1.25);
+        assert_eq!(psi.full_avg10, 0.0);
+
+        let mem = parse_meminfo("MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n").unwrap();
+        assert_eq!(mem.total_bytes, 16_384_000 * 1024);
+        assert_eq!(mem.available_bytes, 8_192_000 * 1024);
+
+        let mounts = "tmpfs /var/tmp/portage tmpfs rw,nosuid 0 0\n\
+                      /dev/nvme0n1 / ext4 rw 0 0\n\
+                      /dev/nvme0n2 /var/tmp/portage/notmpfs ext4 rw 0 0\n";
+        assert!(is_tmpfs_in_mounts(
+            Path::new("/var/tmp/portage/dev-libs"),
+            mounts
+        ));
+        assert!(!is_tmpfs_in_mounts(
+            Path::new("/var/tmp/portage/notmpfs/llvm"),
+            mounts
+        ));
+        assert!(!is_tmpfs_in_mounts(Path::new("/var/tmp"), mounts));
+    }
+}
