@@ -4,9 +4,47 @@
 //!
 //! Owner: `store` worker.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mortis_store::lock::LockGuard;
 
 use crate::MergeError;
+
+/// Exact 23 fields consolidated into Portage 3.0.83 `#format=1` `metadata`
+/// (`portage/dbapi/vartree.py` `_METADATA_FILE_FIELDS`, ASCII-sorted).
+const METADATA_FILE_FIELDS: [&str; 23] = [
+    "BDEPEND",
+    "BUILD_ID",
+    "BUILD_TIME",
+    "CHOST",
+    "COUNTER",
+    "DEFINED_PHASES",
+    "DEPEND",
+    "DESCRIPTION",
+    "EAPI",
+    "HOMEPAGE",
+    "IDEPEND",
+    "IUSE",
+    "KEYWORDS",
+    "LICENSE",
+    "PDEPEND",
+    "PROPERTIES",
+    "PROVIDES",
+    "RDEPEND",
+    "REQUIRES",
+    "RESTRICT",
+    "SLOT",
+    "USE",
+    "repository",
+];
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One parsed line of `/var/db/pkg/<cat>/<pf>/CONTENTS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,45 +92,345 @@ impl ContentsEntry {
 }
 
 /// Parses a Portage `CONTENTS` file (preserving spaces in paths/targets).
-pub fn parse_contents(_text: &str) -> Result<Vec<ContentsEntry>, MergeError> {
-    todo!("store: parse Portage CONTENTS lines")
+pub fn parse_contents(text: &str) -> Result<Vec<ContentsEntry>, MergeError> {
+    let mut entries = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains('\0') {
+            return Err(MergeError::Vdb(format!(
+                "CONTENTS line {line_no}: contains NUL byte"
+            )));
+        }
+        if let Some(rest) = line.strip_prefix("dir ") {
+            if rest.is_empty() {
+                return Err(MergeError::Vdb(format!(
+                    "CONTENTS line {line_no}: empty dir path"
+                )));
+            }
+            entries.push(ContentsEntry::Dir {
+                path: rest.to_owned(),
+            });
+        } else if let Some(rest) = line.strip_prefix("fif ") {
+            if rest.is_empty() {
+                return Err(MergeError::Vdb(format!(
+                    "CONTENTS line {line_no}: empty fif path"
+                )));
+            }
+            entries.push(ContentsEntry::Fif {
+                path: rest.to_owned(),
+            });
+        } else if let Some(rest) = line.strip_prefix("obj ") {
+            // Parse right-to-left so spaces in <path> are preserved.
+            let (before_mtime, mtime_str) = rest.rsplit_once(' ').ok_or_else(|| {
+                MergeError::Vdb(format!("CONTENTS line {line_no}: malformed obj entry"))
+            })?;
+            let (path, md5) = before_mtime.rsplit_once(' ').ok_or_else(|| {
+                MergeError::Vdb(format!("CONTENTS line {line_no}: malformed obj entry"))
+            })?;
+            if path.is_empty() || !is_md5_hex(md5) {
+                return Err(MergeError::Vdb(format!(
+                    "CONTENTS line {line_no}: invalid obj path or MD5"
+                )));
+            }
+            let mtime_sec = mtime_str.parse::<i64>().map_err(|_| {
+                MergeError::Vdb(format!("CONTENTS line {line_no}: invalid obj mtime"))
+            })?;
+            entries.push(ContentsEntry::Obj {
+                path: path.to_owned(),
+                md5: md5.to_ascii_lowercase(),
+                mtime_sec,
+            });
+        } else if let Some(rest) = line.strip_prefix("sym ") {
+            let (before_mtime, mtime_str) = rest.rsplit_once(' ').ok_or_else(|| {
+                MergeError::Vdb(format!("CONTENTS line {line_no}: malformed sym entry"))
+            })?;
+            let mtime_sec = mtime_str.parse::<i64>().map_err(|_| {
+                MergeError::Vdb(format!("CONTENTS line {line_no}: invalid sym mtime"))
+            })?;
+            // Match Portage's greedy `(sym) (.+) -> (.+) (\d+)` split.
+            let (path, target) = before_mtime.rsplit_once(" -> ").ok_or_else(|| {
+                MergeError::Vdb(format!("CONTENTS line {line_no}: missing ' -> ' in sym"))
+            })?;
+            if path.is_empty() || target.is_empty() {
+                return Err(MergeError::Vdb(format!(
+                    "CONTENTS line {line_no}: empty sym path or target"
+                )));
+            }
+            entries.push(ContentsEntry::Sym {
+                path: path.to_owned(),
+                target: target.to_owned(),
+                mtime_sec,
+            });
+        } else {
+            return Err(MergeError::Vdb(format!(
+                "CONTENTS line {line_no}: unrecognized entry '{line}'"
+            )));
+        }
+    }
+    Ok(entries)
 }
 
 /// Formats entries into exact Portage `CONTENTS` lines (`vartree.py:6024`).
-pub fn format_contents(_entries: &[ContentsEntry]) -> String {
-    todo!("store: format Portage CONTENTS lines")
+pub fn format_contents(entries: &[ContentsEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        match entry {
+            ContentsEntry::Dir { path } => {
+                let _ = writeln!(out, "dir {path}");
+            }
+            ContentsEntry::Obj {
+                path,
+                md5,
+                mtime_sec,
+            } => {
+                let _ = writeln!(out, "obj {path} {md5} {mtime_sec}");
+            }
+            ContentsEntry::Sym {
+                path,
+                target,
+                mtime_sec,
+            } => {
+                let _ = writeln!(out, "sym {path} -> {target} {mtime_sec}");
+            }
+            ContentsEntry::Fif { path } => {
+                let _ = writeln!(out, "fif {path}");
+            }
+        }
+    }
+    out
 }
 
 /// Atomically increments `<eroot>/var/cache/edb/counter` (with VDB fallback).
-pub fn next_counter(_eroot: &Path, _vdb_dir: &Path) -> Result<u64, MergeError> {
-    todo!("store: locked counter_tick matching Portage vartree.py")
+pub fn next_counter(eroot: &Path, vdb_dir: &Path) -> Result<u64, MergeError> {
+    let edb_dir = eroot.join("var/cache/edb");
+    fs::create_dir_all(&edb_dir).map_err(|e| io_err(&edb_dir, e))?;
+    let counter_path = edb_dir.join("counter");
+    let _guard = LockGuard::acquire(&counter_path)?;
+
+    let mut max_seen: Option<u64> = match fs::read_to_string(&counter_path) {
+        Ok(text) => text.trim().parse::<u64>().ok(),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(io_err(&counter_path, e)),
+    };
+
+    if let Some(vdb_max) = scan_vdb_max_counter(vdb_dir)? {
+        max_seen = Some(max_seen.map_or(vdb_max, |c| c.max(vdb_max)));
+    }
+
+    let next = max_seen.map_or(1, |c| c.saturating_add(1));
+    write_atomic_file(&counter_path, next.to_string().as_bytes(), 0o644)?;
+    Ok(next)
 }
 
 /// Consolidates the 23 `_METADATA_FILE_FIELDS` in `dbdir` into `#format=1`
 /// `metadata` and appends `#dir_mtime=<st_mtime_ns>` after the final rename.
-pub fn consolidate_metadata_file(_dbdir: &Path) -> Result<(), MergeError> {
-    todo!("store: _consolidate_to_metadata_file + _stamp_metadata_file")
+pub fn consolidate_metadata_file(dbdir: &Path) -> Result<(), MergeError> {
+    let mut data = BTreeMap::new();
+    for field in METADATA_FILE_FIELDS {
+        let fpath = dbdir.join(field);
+        match fs::read(&fpath) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                data.insert(field, normalized);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&fpath, e)),
+        }
+    }
+    if data.is_empty() {
+        return Ok(());
+    }
+
+    let mut body = String::from("#format=1\n");
+    for (k, v) in &data {
+        let _ = writeln!(body, "{k}={v}");
+    }
+
+    let meta_path = dbdir.join("metadata");
+    write_atomic_file(&meta_path, body.as_bytes(), 0o644)?;
+
+    // Stat dbdir AFTER the atomic rename so #dir_mtime matches dbdir's final
+    // st_mtime_ns. Appending does not mutate dbdir's directory mtime.
+    let st = fs::metadata(dbdir).map_err(|e| io_err(dbdir, e))?;
+    let mtime_ns = i128::from(st.mtime()) * 1_000_000_000 + i128::from(st.mtime_nsec());
+    let mut f = OpenOptions::new()
+        .append(true)
+        .open(&meta_path)
+        .map_err(|e| io_err(&meta_path, e))?;
+    writeln!(f, "#dir_mtime={mtime_ns}").map_err(|e| io_err(&meta_path, e))?;
+    Ok(())
 }
 
 /// Stages `<vdb_dir>/<category>/-MERGING-<pf>/`, copying `build_info_dir`
 /// files and writing `COUNTER`.
 pub fn stage_vdb_dir(
-    _vdb_dir: &Path,
-    _category: &str,
-    _pf: &str,
-    _build_info_dir: &Path,
-    _counter: u64,
+    vdb_dir: &Path,
+    category: &str,
+    pf: &str,
+    build_info_dir: &Path,
+    counter: u64,
 ) -> Result<PathBuf, MergeError> {
-    todo!("store: stage -MERGING-<pf> VDB directory")
+    validate_single_segment(category, "category")?;
+    validate_single_segment(pf, "PF")?;
+
+    let cat_dir = vdb_dir.join(category);
+    fs::create_dir_all(&cat_dir).map_err(|e| io_err(&cat_dir, e))?;
+
+    let staging = cat_dir.join(format!("-MERGING-{pf}"));
+    if fs::symlink_metadata(&staging).is_ok() {
+        fs::remove_dir_all(&staging).map_err(|e| io_err(&staging, e))?;
+    }
+    fs::create_dir(&staging).map_err(|e| io_err(&staging, e))?;
+    fs::set_permissions(&staging, Permissions::from_mode(0o755))
+        .map_err(|e| io_err(&staging, e))?;
+
+    for entry in fs::read_dir(build_info_dir).map_err(|e| io_err(build_info_dir, e))? {
+        let entry = entry.map_err(|e| io_err(build_info_dir, e))?;
+        let src = entry.path();
+        let meta = fs::symlink_metadata(&src).map_err(|e| io_err(&src, e))?;
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let dst = staging.join(entry.file_name());
+        fs::copy(&src, &dst).map_err(|e| io_err(&dst, e))?;
+        let mode = meta.permissions().mode() & 0o777;
+        fs::set_permissions(&dst, Permissions::from_mode(mode)).map_err(|e| io_err(&dst, e))?;
+    }
+
+    let counter_file = staging.join("COUNTER");
+    write_atomic_file(&counter_file, format!("{counter}\n").as_bytes(), 0o644)?;
+    Ok(staging)
 }
 
 /// Atomically replaces `final_dir` with `staging_dir` (preserving directory
 /// mtime so `metadata`'s `#dir_mtime` stays valid).
-pub fn commit_vdb_dir(_staging_dir: &Path, _final_dir: &Path) -> Result<(), MergeError> {
-    todo!("store: atomic VDB directory commit")
+pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeError> {
+    let parent = final_dir.parent().ok_or_else(|| {
+        MergeError::InvalidInput(format!(
+            "VDB final_dir has no parent: {}",
+            final_dir.display()
+        ))
+    })?;
+    fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+
+    if fs::symlink_metadata(final_dir).is_ok() {
+        let name = final_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pkg");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup = parent.join(format!(".mortis-old-{name}-{}-{seq}", std::process::id()));
+        fs::rename(final_dir, &backup).map_err(|e| io_err(final_dir, e))?;
+        if let Err(e) = fs::rename(staging_dir, final_dir) {
+            let _ = fs::rename(&backup, final_dir);
+            return Err(io_err(final_dir, e));
+        }
+        fs::remove_dir_all(&backup).map_err(|e| io_err(&backup, e))?;
+    } else {
+        fs::rename(staging_dir, final_dir).map_err(|e| io_err(final_dir, e))?;
+    }
+    Ok(())
 }
 
 /// Writes `BINPKGMD5` into a staged VDB directory.
-pub fn write_binpkg_md5(_vdb_dir: &Path, _md5_hex: &str) -> Result<(), MergeError> {
-    todo!("store: write BINPKGMD5")
+pub fn write_binpkg_md5(vdb_dir: &Path, md5_hex: &str) -> Result<(), MergeError> {
+    let trimmed = md5_hex.trim();
+    if !is_md5_hex(trimmed) {
+        return Err(MergeError::InvalidInput(format!(
+            "invalid BINPKGMD5 digest: '{md5_hex}'"
+        )));
+    }
+    let path = vdb_dir.join("BINPKGMD5");
+    write_atomic_file(
+        &path,
+        format!("{}\n", trimmed.to_ascii_lowercase()).as_bytes(),
+        0o644,
+    )
+}
+
+fn scan_vdb_max_counter(vdb_dir: &Path) -> Result<Option<u64>, MergeError> {
+    let cats = match fs::read_dir(vdb_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(vdb_dir, e)),
+    };
+    let mut max_val: Option<u64> = None;
+    for cat_entry in cats.flatten() {
+        let cat_name = cat_entry.file_name();
+        if cat_name.to_string_lossy().starts_with('.')
+            || !cat_entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let Ok(pkgs) = fs::read_dir(cat_entry.path()) else {
+            continue;
+        };
+        for pkg_entry in pkgs.flatten() {
+            let pkg_name = pkg_entry.file_name();
+            let s = pkg_name.to_string_lossy();
+            if s.starts_with('.')
+                || s.starts_with("-MERGING-")
+                || !pkg_entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(pkg_entry.path().join("COUNTER"))
+                && let Ok(val) = raw.trim().parse::<u64>()
+            {
+                max_val = Some(max_val.map_or(val, |m| m.max(val)));
+            }
+        }
+    }
+    Ok(max_val)
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MergeError> {
+    let parent = path.parent().ok_or_else(|| {
+        MergeError::InvalidInput(format!("path has no parent: {}", path.display()))
+    })?;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.mortis.{}.{seq}", std::process::id()));
+    let res = (|| -> Result<(), MergeError> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| io_err(&tmp, e))?;
+        f.write_all(bytes).map_err(|e| io_err(&tmp, e))?;
+        f.set_permissions(Permissions::from_mode(mode))
+            .map_err(|e| io_err(&tmp, e))?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|e| io_err(path, e))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn validate_single_segment(seg: &str, what: &str) -> Result<(), MergeError> {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\0') {
+        return Err(MergeError::InvalidInput(format!(
+            "invalid {what} segment: '{seg}'"
+        )));
+    }
+    Ok(())
+}
+
+fn is_md5_hex(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn io_err(path: &Path, source: std::io::Error) -> MergeError {
+    MergeError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
 }
