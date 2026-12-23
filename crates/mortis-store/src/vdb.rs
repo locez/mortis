@@ -1,0 +1,479 @@
+//! Parallel `/var/db/pkg` (VDB) reader honoring Portage 3.0.83 consolidated
+//! `metadata` (`#format=1` + `#dir_mtime=<ns>`) with automatic fallback to
+//! individual files when missing or stale.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use mortis_pms::{
+    Cpn, Cpv, DepAtom, DepExpr, IuseEntry, Keyword, ParseError, Slot, parse_dep_expr, parse_iuse,
+    parse_keywords, parse_license,
+};
+
+use crate::StoreError;
+use crate::config::join_under;
+
+const METADATA_FORMAT_1: &str = "#format=1";
+const DIR_MTIME_PREFIX: &str = "#dir_mtime=";
+
+/// One installed package entry from `/var/db/pkg/<cat>/<pf>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VdbPkg {
+    /// Category/package-version.
+    pub cpv: Cpv,
+    /// Category/package name.
+    pub cpn: Cpn,
+    /// Bound `SLOT[/SUBSLOT]`.
+    pub slot: Slot,
+    /// EAPI string (default `"0"`).
+    pub eapi: String,
+    /// Repository the package was installed from (`repository`).
+    pub repo: String,
+    /// Bound build-time `DEPEND`.
+    pub depend: String,
+    /// Bound build-time `RDEPEND` (including bound `:slot/subslot=` operators).
+    pub rdepend: String,
+    /// Bound `BDEPEND`.
+    pub bdepend: String,
+    /// Bound `IDEPEND`.
+    pub idepend: String,
+    /// Bound `PDEPEND`.
+    pub pdepend: String,
+    /// `LICENSE`.
+    pub license: String,
+    /// `KEYWORDS`.
+    pub keywords: Vec<Keyword>,
+    /// Enabled USE flags at build time (`USE`).
+    pub use_enabled: BTreeSet<String>,
+    /// Explicit `IUSE` entries at build time.
+    pub iuse: Vec<IuseEntry>,
+    /// `IUSE_EFFECTIVE` file contents when present (for accurate `-N`/`--newuse`).
+    pub iuse_effective: Option<BTreeSet<String>>,
+    /// VDB `COUNTER`.
+    pub counter: u64,
+    /// `BUILD_TIME` unix timestamp.
+    pub build_time: u64,
+    /// `BUILD_ID` when installed from a multi-instance binpkg.
+    pub build_id: Option<u64>,
+    /// `BINPKGMD5` when installed from a binpkg.
+    pub binpkg_md5: Option<String>,
+    /// Installed `SIZE` in bytes.
+    pub size: u64,
+    /// `DEFINED_PHASES`.
+    pub defined_phases: Vec<String>,
+    /// `RESTRICT`.
+    pub restrict: String,
+    /// `PROPERTIES`.
+    pub properties: String,
+}
+
+impl VdbPkg {
+    /// Parses bound `DEPEND`.
+    pub fn parse_depend(&self) -> Result<DepExpr<DepAtom>, ParseError> {
+        parse_dep_expr(&self.depend)
+    }
+
+    /// Parses bound `RDEPEND`.
+    pub fn parse_rdepend(&self) -> Result<DepExpr<DepAtom>, ParseError> {
+        parse_dep_expr(&self.rdepend)
+    }
+
+    /// Parses bound `BDEPEND`.
+    pub fn parse_bdepend(&self) -> Result<DepExpr<DepAtom>, ParseError> {
+        parse_dep_expr(&self.bdepend)
+    }
+
+    /// Parses bound `IDEPEND`.
+    pub fn parse_idepend(&self) -> Result<DepExpr<DepAtom>, ParseError> {
+        parse_dep_expr(&self.idepend)
+    }
+
+    /// Parses bound `PDEPEND`.
+    pub fn parse_pdepend(&self) -> Result<DepExpr<DepAtom>, ParseError> {
+        parse_dep_expr(&self.pdepend)
+    }
+
+    /// Parses `LICENSE`.
+    pub fn parse_license(&self) -> Result<DepExpr<String>, ParseError> {
+        parse_license(&self.license)
+    }
+}
+
+/// Indexed snapshot of installed packages under `<root>/var/db/pkg`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VdbIndex {
+    /// All installed packages in deterministic `(category, pf)` order.
+    pub packages: Vec<VdbPkg>,
+    /// Fast `Cpn -> indices into packages` lookup.
+    pub by_cpn: HashMap<Cpn, Vec<usize>>,
+    /// Non-fatal warnings encountered while scanning VDB.
+    pub warnings: Vec<String>,
+}
+
+impl VdbIndex {
+    /// Builds an index from an explicit vector of installed packages.
+    pub fn from_packages(packages: Vec<VdbPkg>) -> Self {
+        let mut by_cpn: HashMap<Cpn, Vec<usize>> = HashMap::with_capacity(packages.len());
+        for (idx, pkg) in packages.iter().enumerate() {
+            by_cpn.entry(pkg.cpn.clone()).or_default().push(idx);
+        }
+        Self {
+            packages,
+            by_cpn,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Iterates over installed packages matching `cpn`.
+    pub fn get(&self, cpn: &Cpn) -> impl Iterator<Item = &VdbPkg> {
+        self.by_cpn
+            .get(cpn)
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().map(|&i| &self.packages[i]))
+    }
+
+    /// Looks up a specific installed CPV.
+    pub fn find(&self, cpv: &Cpv) -> Option<&VdbPkg> {
+        self.get(&cpv.cpn()).find(|p| p.cpv == *cpv)
+    }
+
+    /// Number of installed packages.
+    pub fn len(&self) -> usize {
+        self.packages.len()
+    }
+
+    /// Whether no packages are installed.
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+}
+
+/// Loads all installed packages from `<root>/var/db/pkg` in parallel using
+/// `std::thread::scope`. Returns an empty index if `<root>/var/db/pkg` does
+/// not exist.
+pub fn load_vdb(root: &Path) -> Result<VdbIndex, StoreError> {
+    let vdb_root = join_under(root, "var/db/pkg");
+    let entries = match fs::read_dir(&vdb_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(VdbIndex::default()),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: vdb_root,
+                source,
+            });
+        }
+    };
+
+    let mut cats: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (!name.starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir()))
+                .then(|| (name, e.path()))
+        })
+        .collect();
+    cats.sort_by(|a, b| a.0.cmp(&b.0));
+
+    type VdbChunk = (String, Vec<VdbPkg>, Vec<String>);
+
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(cats.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let mut chunks: Vec<Vec<VdbChunk>> = (0..threads).map(|_| Vec::new()).collect();
+
+    std::thread::scope(|s| {
+        for slot in &mut chunks {
+            let cats = &cats;
+            let next_idx = &next_idx;
+            s.spawn(move || {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((cat, dir)) = cats.get(i) else {
+                        break;
+                    };
+                    let (pkgs, warns) = scan_vdb_category(cat, dir);
+                    slot.push((cat.clone(), pkgs, warns));
+                }
+            });
+        }
+    });
+
+    let mut collected: Vec<VdbChunk> = chunks.into_iter().flatten().collect();
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let total: usize = collected.iter().map(|c| c.1.len()).sum();
+    let mut packages = Vec::with_capacity(total);
+    let mut warnings = Vec::new();
+    for (_, mut pkgs, warns) in collected {
+        packages.append(&mut pkgs);
+        warnings.extend(warns);
+    }
+
+    let mut index = VdbIndex::from_packages(packages);
+    index.warnings = warnings;
+    Ok(index)
+}
+
+fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String>) {
+    let mut pkgs = Vec::new();
+    let mut warnings = Vec::new();
+    let Ok(entries) = fs::read_dir(cat_dir) else {
+        return (pkgs, warnings);
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (!name.starts_with('.')
+                && !name.starts_with("-MERGING-")
+                && e.file_type().is_ok_and(|t| t.is_dir()))
+            .then(|| (name, e.path()))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (pf, pkg_dir) in dirs {
+        let cpv_str = format!("{category}/{pf}");
+        let Ok(cpv) = cpv_str.parse::<Cpv>() else {
+            continue;
+        };
+        match read_vdb_pkg(&cpv, &pkg_dir) {
+            Ok(pkg) => pkgs.push(pkg),
+            Err(reason) => warnings.push(format!("skipping VDB {}: {reason}", pkg_dir.display())),
+        }
+    }
+    (pkgs, warnings)
+}
+
+fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path) -> Result<VdbPkg, String> {
+    let dir_st = fs::metadata(pkg_dir).map_err(|e| format!("stat failed: {e}"))?;
+    let dir_mtime_ns = i128::from(dir_st.mtime()) * 1_000_000_000 + i128::from(dir_st.mtime_nsec());
+
+    let fields = read_consolidated_metadata(&pkg_dir.join("metadata"), dir_mtime_ns)
+        .unwrap_or_else(|| read_individual_fields(pkg_dir));
+
+    let get = |k: &str| fields.get(k).map(String::as_str).unwrap_or("");
+    let eapi = match get("EAPI").trim() {
+        "" => "0".to_owned(),
+        s => s.to_owned(),
+    };
+    let slot_raw = get("SLOT").trim();
+    let slot: Slot = if slot_raw.is_empty() {
+        "0".parse().expect("slot 0 is valid")
+    } else {
+        slot_raw.parse().map_err(|e| format!("bad SLOT: {e}"))?
+    };
+    let keywords = parse_keywords(get("KEYWORDS")).unwrap_or_default();
+    let iuse = parse_iuse(get("IUSE")).unwrap_or_default();
+    let use_enabled = get("USE").split_whitespace().map(str::to_owned).collect();
+
+    // Non-consolidated VDB files (Portage _METADATA_FILE_FIELDS intentionally omits these).
+    let iuse_effective = read_opt_trimmed(&pkg_dir.join("IUSE_EFFECTIVE"))
+        .map(|s| s.split_whitespace().map(str::to_owned).collect());
+    let size = read_opt_trimmed(&pkg_dir.join("SIZE"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let binpkg_md5 = read_opt_trimmed(&pkg_dir.join("BINPKGMD5")).filter(|s| !s.is_empty());
+
+    Ok(VdbPkg {
+        cpn: cpv.cpn(),
+        cpv: cpv.clone(),
+        slot,
+        eapi,
+        repo: get("repository").trim().to_owned(),
+        depend: get("DEPEND").to_owned(),
+        rdepend: get("RDEPEND").to_owned(),
+        bdepend: get("BDEPEND").to_owned(),
+        idepend: get("IDEPEND").to_owned(),
+        pdepend: get("PDEPEND").to_owned(),
+        license: get("LICENSE").to_owned(),
+        keywords,
+        use_enabled,
+        iuse,
+        iuse_effective,
+        counter: get("COUNTER").trim().parse().unwrap_or(0),
+        build_time: get("BUILD_TIME").trim().parse().unwrap_or(0),
+        build_id: get("BUILD_ID").trim().parse().ok(),
+        binpkg_md5,
+        size,
+        defined_phases: get("DEFINED_PHASES")
+            .split_whitespace()
+            .filter(|&p| p != "-")
+            .map(str::to_owned)
+            .collect(),
+        restrict: get("RESTRICT").to_owned(),
+        properties: get("PROPERTIES").to_owned(),
+    })
+}
+
+/// Parses Portage 3.0.83 `metadata` file iff `#format=1` AND `#dir_mtime=`
+/// matches `dir_mtime_ns` (returns `None` on any mismatch or truncation so
+/// caller falls back to individual per-field files).
+fn read_consolidated_metadata(path: &Path, dir_mtime_ns: i128) -> Option<BTreeMap<String, String>> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut format_ok = false;
+    let mut mtime_ok = false;
+    let mut fields = BTreeMap::new();
+
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('#') {
+            if line == METADATA_FORMAT_1 {
+                format_ok = true;
+            } else if rest.starts_with("format=") {
+                return None;
+            } else if let Some(ns_str) = line.strip_prefix(DIR_MTIME_PREFIX) {
+                let recorded = ns_str.trim().parse::<i128>().ok()?;
+                if recorded != dir_mtime_ns {
+                    return None;
+                }
+                mtime_ok = true;
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            fields.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    (format_ok && mtime_ok).then_some(fields)
+}
+
+fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
+    const KEYS: [&str; 17] = [
+        "EAPI",
+        "SLOT",
+        "repository",
+        "DEPEND",
+        "RDEPEND",
+        "BDEPEND",
+        "IDEPEND",
+        "PDEPEND",
+        "LICENSE",
+        "KEYWORDS",
+        "USE",
+        "IUSE",
+        "COUNTER",
+        "BUILD_TIME",
+        "BUILD_ID",
+        "DEFINED_PHASES",
+        "RESTRICT",
+    ];
+    let mut map = BTreeMap::new();
+    for key in KEYS {
+        if let Some(v) = read_opt_trimmed(&pkg_dir.join(key)) {
+            map.insert(key.to_owned(), v);
+        }
+    }
+    if let Some(v) = read_opt_trimmed(&pkg_dir.join("PROPERTIES")) {
+        map.insert("PROPERTIES".to_owned(), v);
+    }
+    map
+}
+
+fn read_opt_trimmed(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct TempVdb(PathBuf);
+
+    impl TempVdb {
+        fn new(tag: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "mortis-vdb-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let p = self.0.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, content).unwrap();
+        }
+    }
+
+    impl Drop for TempVdb {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn honors_fresh_metadata_and_falls_back_when_stale_or_absent() {
+        let tmp = TempVdb::new("mixed");
+
+        // 1. Fresh consolidated metadata (#format=1 + exact #dir_mtime)
+        let fresh_dir = tmp.0.join("var/db/pkg/sys-libs/pam-1.7.4");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        tmp.write(
+            "var/db/pkg/sys-libs/pam-1.7.4/IUSE_EFFECTIVE",
+            "nls amd64\n",
+        );
+        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/SIZE", "123456\n");
+        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/BINPKGMD5", "deadbeef\n");
+        // Write individual SLOT that DIFFERS from metadata to prove fast path ran!
+        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/SLOT", "99\n");
+        let meta_path = fresh_dir.join("metadata");
+        fs::write(
+            &meta_path,
+            "#format=1\nEAPI=8\nSLOT=0/2\nUSE=nls amd64\nIUSE=nls\nRDEPEND=sys-libs/gdbm:0/6=\nCOUNTER=42\nBUILD_TIME=1700000000\nBUILD_ID=3\nrepository=gentoo\n",
+        )
+        .unwrap();
+        // Stamp #dir_mtime AFTER all directory mutations (just like Portage!).
+        let st = fs::metadata(&fresh_dir).unwrap();
+        let mtime_ns = i128::from(st.mtime()) * 1_000_000_000 + i128::from(st.mtime_nsec());
+        let mut meta = fs::read_to_string(&meta_path).unwrap();
+        meta.push_str(&format!("#dir_mtime={mtime_ns}\n"));
+        fs::write(&meta_path, meta).unwrap();
+
+        // 2. Stale metadata (#dir_mtime mismatch -> falls back to individual files)
+        tmp.write(
+            "var/db/pkg/dev-libs/stale-1.0/metadata",
+            "#format=1\nSLOT=wrong\n#dir_mtime=1\n",
+        );
+        tmp.write("var/db/pkg/dev-libs/stale-1.0/SLOT", "0/5\n");
+        tmp.write("var/db/pkg/dev-libs/stale-1.0/EAPI", "8\n");
+        tmp.write("var/db/pkg/dev-libs/stale-1.0/USE", "ssl\n");
+        tmp.write("var/db/pkg/dev-libs/stale-1.0/repository", "overlay\n");
+
+        // 3. -MERGING- directory must be skipped
+        tmp.write("var/db/pkg/dev-libs/-MERGING-tmp-1.0/SLOT", "0\n");
+
+        let idx = load_vdb(&tmp.0).unwrap();
+        assert_eq!(idx.len(), 2);
+
+        let pam = idx.find(&"sys-libs/pam-1.7.4".parse().unwrap()).unwrap();
+        assert_eq!(pam.slot.slot, "0");
+        assert_eq!(pam.slot.subslot.as_deref(), Some("2"));
+        assert_eq!(pam.counter, 42);
+        assert_eq!(pam.build_id, Some(3));
+        assert_eq!(pam.size, 123_456);
+        assert_eq!(pam.binpkg_md5.as_deref(), Some("deadbeef"));
+        assert!(pam.use_enabled.contains("nls"));
+        assert!(pam.iuse_effective.as_ref().unwrap().contains("amd64"));
+
+        let stale = idx.find(&"dev-libs/stale-1.0".parse().unwrap()).unwrap();
+        assert_eq!(stale.slot.subslot.as_deref(), Some("5"));
+        assert_eq!(stale.repo, "overlay");
+    }
+}

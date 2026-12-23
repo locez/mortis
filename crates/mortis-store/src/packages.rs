@@ -2,11 +2,16 @@
 //! `bintree.py` header inheritance), plus Portage's `BinpkgVerifier` digest
 //! presence rule.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use mortis_plan::Digests;
+use mortis_pms::{Cpn, Cpv, IuseEntry, Keyword, Slot, parse_iuse, parse_keywords};
 
 use crate::StoreError;
+use crate::config::PortageConfig;
 use crate::digest::HashAlgo;
 
 const CLEARSIGN_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
@@ -34,6 +39,261 @@ pub struct PackageDigests {
     pub size: u64,
     /// Supported cryptographic digests (`BLAKE2B`, `SHA512`, `SHA256`, `SHA1`, `MD5`).
     pub digests: Digests,
+}
+
+/// Typed binary package entry loaded from local `$PKGDIR/Packages` or a cached
+/// `binrepos.conf` `Packages` index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinpkgEntry {
+    /// Category/package-version.
+    pub cpv: Cpv,
+    /// Category/package name.
+    pub cpn: Cpn,
+    /// `SLOT[/SUBSLOT]`.
+    pub slot: Slot,
+    /// Multi-instance `BUILD_ID`, if present.
+    pub build_id: Option<u64>,
+    /// `BUILD_TIME` unix timestamp.
+    pub build_time: u64,
+    /// Remote/index `MTIME` (`_mtime_`).
+    pub mtime: Option<i64>,
+    /// Package archive byte size (`SIZE`).
+    pub size: Option<u64>,
+    /// Supported cryptographic digests from the index.
+    pub digests: Digests,
+    /// Relative path in index (`PATH`, or default `<cpv>.tbz2`), or destination
+    /// under local cache location.
+    pub path: PathBuf,
+    /// Remote base URI (`URI` header or binrepo `sync-uri`), `None` for local `$PKGDIR`.
+    pub base_uri: Option<String>,
+    /// Originating binhost name (`None` for local `$PKGDIR`).
+    pub binhost: Option<String>,
+    /// `true` for remote binhost entries, `false` for local `$PKGDIR`.
+    pub is_remote: bool,
+    /// Whether the binhost requires signature verification.
+    pub verify_signature: bool,
+    /// Source repository (`REPO` / `repository`).
+    pub repo: String,
+    /// EAPI string.
+    pub eapi: String,
+    /// Parsed `KEYWORDS`.
+    pub keywords: Vec<Keyword>,
+    /// Parsed explicit `IUSE`.
+    pub iuse: Vec<IuseEntry>,
+    /// Normalized `IUSE_EFFECTIVE` if present in the index.
+    pub iuse_effective: Option<BTreeSet<String>>,
+    /// Built-in enabled `USE` flags.
+    pub use_enabled: BTreeSet<String>,
+    /// Raw `RDEPEND`.
+    pub rdepend: String,
+    /// Raw `IDEPEND`.
+    pub idepend: String,
+    /// Raw `PDEPEND`.
+    pub pdepend: String,
+    /// Raw `DEPEND`.
+    pub depend: String,
+    /// Raw `BDEPEND`.
+    pub bdepend: String,
+    /// Raw `LICENSE`.
+    pub license: String,
+    /// Raw `RESTRICT`.
+    pub restrict: String,
+    /// Raw `PROPERTIES`.
+    pub properties: String,
+    /// `DEFINED_PHASES`.
+    pub defined_phases: Vec<String>,
+}
+
+/// Indexed local and cached remote binary packages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinpkgIndex {
+    /// All binary package entries.
+    pub packages: Vec<BinpkgEntry>,
+    /// Fast `Cpn -> indices into packages` lookup.
+    pub by_cpn: HashMap<Cpn, Vec<usize>>,
+    /// Non-fatal warnings encountered while reading `Packages` files.
+    pub warnings: Vec<String>,
+}
+
+impl BinpkgIndex {
+    /// Builds an index from an explicit vector of binpkg entries.
+    pub fn from_packages(packages: Vec<BinpkgEntry>) -> Self {
+        let mut by_cpn: HashMap<Cpn, Vec<usize>> = HashMap::with_capacity(packages.len());
+        for (idx, pkg) in packages.iter().enumerate() {
+            by_cpn.entry(pkg.cpn.clone()).or_default().push(idx);
+        }
+        Self {
+            packages,
+            by_cpn,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Iterates over binpkgs matching `cpn`.
+    pub fn get(&self, cpn: &Cpn) -> impl Iterator<Item = &BinpkgEntry> {
+        self.by_cpn
+            .get(cpn)
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().map(|&i| &self.packages[i]))
+    }
+
+    /// Number of loaded binary packages.
+    pub fn len(&self) -> usize {
+        self.packages.len()
+    }
+
+    /// Whether no binary packages were loaded.
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+}
+
+/// Loads binary package entries from local `$PKGDIR/Packages` and each
+/// configured binrepo's cached `<location>/Packages` file (no network I/O).
+pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+
+    load_packages_file(
+        &config.pkgdir.join("Packages"),
+        None,
+        None,
+        false,
+        false,
+        &mut entries,
+        &mut warnings,
+    )?;
+
+    for binrepo in &config.binrepos {
+        let Some(loc) = &binrepo.location else {
+            continue;
+        };
+        load_packages_file(
+            &loc.join("Packages"),
+            Some(&binrepo.name),
+            Some(&binrepo.sync_uri),
+            true,
+            binrepo.verify_signature,
+            &mut entries,
+            &mut warnings,
+        )?;
+    }
+
+    let mut idx = BinpkgIndex::from_packages(entries);
+    idx.warnings = warnings;
+    Ok(idx)
+}
+
+fn load_packages_file(
+    path: &Path,
+    binhost: Option<&str>,
+    default_uri: Option<&str>,
+    is_remote: bool,
+    verify_signature: bool,
+    out: &mut Vec<BinpkgEntry>,
+    warnings: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let parsed = match parse_packages(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            warnings.push(format!("ignoring {}: {e}", path.display()));
+            return Ok(());
+        }
+    };
+    let base_uri = if is_remote {
+        parsed
+            .header
+            .get("URI")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_owned())
+            .or_else(|| default_uri.map(|u| u.trim_end_matches('/').to_owned()))
+    } else {
+        None
+    };
+
+    for raw in parsed.packages {
+        let Some(cpv_str) = raw.get("CPV") else {
+            continue;
+        };
+        let Ok(cpv) = cpv_str.parse::<Cpv>() else {
+            warnings.push(format!("skipping invalid binpkg CPV {cpv_str:?}"));
+            continue;
+        };
+        let get = |k: &str| raw.get(k).map(String::as_str).unwrap_or("");
+        let slot: Slot = match get("SLOT").trim() {
+            "" => "0".parse().expect("slot 0 is valid"),
+            s => match s.parse() {
+                Ok(slot) => slot,
+                Err(_) => continue,
+            },
+        };
+        let rel_path = match get("PATH").trim() {
+            "" => PathBuf::from(format!("{cpv_str}.tbz2")),
+            p => PathBuf::from(p),
+        };
+        let digests: Digests = raw
+            .iter()
+            .filter(|(k, v)| !v.is_empty() && HashAlgo::from_portage_name(k).is_some())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let iuse_effective = raw
+            .get("IUSE_EFFECTIVE")
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split_whitespace().map(str::to_owned).collect());
+        out.push(BinpkgEntry {
+            cpn: cpv.cpn(),
+            cpv,
+            slot,
+            build_id: get("BUILD_ID").trim().parse().ok(),
+            build_time: get("BUILD_TIME").trim().parse().unwrap_or(0),
+            mtime: get("MTIME").trim().parse().ok(),
+            size: get("SIZE").trim().parse().ok(),
+            digests,
+            path: rel_path,
+            base_uri: base_uri.clone(),
+            binhost: binhost.map(str::to_owned),
+            is_remote,
+            verify_signature,
+            repo: raw
+                .get("REPO")
+                .or_else(|| raw.get("repository"))
+                .cloned()
+                .unwrap_or_default(),
+            eapi: match get("EAPI").trim() {
+                "" => "0".to_owned(),
+                s => s.to_owned(),
+            },
+            keywords: parse_keywords(get("KEYWORDS")).unwrap_or_default(),
+            iuse: parse_iuse(get("IUSE")).unwrap_or_default(),
+            iuse_effective,
+            use_enabled: get("USE").split_whitespace().map(str::to_owned).collect(),
+            rdepend: get("RDEPEND").to_owned(),
+            idepend: get("IDEPEND").to_owned(),
+            pdepend: get("PDEPEND").to_owned(),
+            depend: get("DEPEND").to_owned(),
+            bdepend: get("BDEPEND").to_owned(),
+            license: get("LICENSE").to_owned(),
+            restrict: get("RESTRICT").to_owned(),
+            properties: get("PROPERTIES").to_owned(),
+            defined_phases: get("DEFINED_PHASES")
+                .split_whitespace()
+                .filter(|&p| p != "-")
+                .map(str::to_owned)
+                .collect(),
+        });
+    }
+    Ok(())
 }
 
 /// Parses a `Packages` index (plain text or PGP-clearsigned armor), applying
@@ -281,5 +541,57 @@ mod tests {
             parse_packages(verified_str).unwrap(),
             parse_packages(PLAIN).unwrap()
         );
+    }
+
+    #[test]
+    fn load_binpkgs_reads_local_pkgdir_and_cached_binrepos() {
+        let dir = std::env::temp_dir().join(format!("mortis-binpkgs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pkgdir = dir.join("pkgdir");
+        let binhost_dir = dir.join("binhost/gentoo");
+        fs::create_dir_all(&pkgdir).unwrap();
+        fs::create_dir_all(&binhost_dir).unwrap();
+
+        fs::write(
+            pkgdir.join("Packages"),
+            "VERSION: 0\n\nCPV: app-misc/local-1.0\nSLOT: 0\nEAPI: 8\nBUILD_ID: 2\nSIZE: 100\nSHA1: aa\nUSE: ssl\nIDEPEND: app-misc/tool\n",
+        )
+        .unwrap();
+        fs::write(binhost_dir.join("Packages"), PLAIN).unwrap();
+
+        let cfg = PortageConfig {
+            pkgdir,
+            binrepos: vec![crate::config::BinrepoConfig {
+                name: "gentoo".into(),
+                sync_uri: "https://fallback.example".into(),
+                location: Some(binhost_dir),
+                priority: 10,
+                verify_signature: true,
+                frozen: false,
+            }],
+            ..Default::default()
+        };
+
+        let idx = load_binpkgs(&cfg).unwrap();
+        assert_eq!(idx.len(), 4);
+        let local: Vec<_> = idx.get(&"app-misc/local".parse().unwrap()).collect();
+        assert_eq!(local.len(), 1);
+        assert!(!local[0].is_remote);
+        assert_eq!(local[0].build_id, Some(2));
+        assert_eq!(local[0].idepend, "app-misc/tool");
+        assert!(local[0].use_enabled.contains("ssl"));
+
+        let remote: Vec<_> = idx.get(&"dev-libs/openssl".parse().unwrap()).collect();
+        assert_eq!(remote.len(), 1);
+        assert!(remote[0].is_remote);
+        assert!(remote[0].verify_signature);
+        assert_eq!(remote[0].binhost.as_deref(), Some("gentoo"));
+        assert_eq!(
+            remote[0].base_uri.as_deref(),
+            Some("https://binhost.example/amd64")
+        );
+        assert_eq!(remote[0].mtime, Some(1700000100));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
