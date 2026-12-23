@@ -1,10 +1,13 @@
-//! mortis-store (L1): Portage-compatible on-disk formats, lock protocol,
+//! mortis-store (L1): Portage-compatible on-disk readers, configuration,
+//! parallel repository/VDB caches, USE/visibility evaluator, lock protocol,
 //! GnuPG keybox/keyring reader, and OpenPGP/gpkg verification.
 //!
-//! Reference: Portage 3.0.83 `package/ebuild/fetch.py` (layouts), `manifest.py`,
-//! `getbinpkg.py`/`bintree.py` (`Packages`), `locks.py` (`lockf`-compatible locks),
-//! `gpkg.py`, and GnuPG `kbx/keybox-blob.c`.
+//! Reference: Portage 3.0.83 `package/ebuild/{fetch,config}.py`, `manifest.py`,
+//! `getbinpkg.py`/`bintree.py` (`Packages`), `dbapi/vartree.py` (`#format=1`),
+//! `locks.py` (`lockf`-compatible locks), `gpkg.py`, and GnuPG `kbx/keybox-blob.c`.
 
+pub mod cache;
+pub mod config;
 pub mod digest;
 pub mod gpkg;
 pub mod keyring;
@@ -13,6 +16,8 @@ pub mod lock;
 pub mod manifest;
 pub mod packages;
 pub mod signature;
+pub mod use_eval;
+pub mod vdb;
 
 use std::fmt;
 use std::io;
