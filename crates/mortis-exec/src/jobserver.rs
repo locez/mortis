@@ -9,10 +9,10 @@
 //! [`mortis_kernel::Journal`].
 
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,6 +50,13 @@ impl FifoJobserver {
         let fifo_path = dir.join("jobserver.fifo");
 
         if let Err(err) = create_fifo(&fifo_path) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+
+        if let Err(err) =
+            configure_userpriv_access(&dir, &fifo_path, is_root_euid(), lookup_portage_ids())
+        {
             let _ = fs::remove_dir_all(&dir);
             return Err(err);
         }
@@ -253,6 +260,72 @@ fn create_fifo(path: &Path) -> io::Result<()> {
     }
 }
 
+fn is_root_euid() -> bool {
+    fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+}
+
+fn lookup_portage_ids() -> Option<(Option<u32>, u32)> {
+    let group_text = fs::read_to_string("/etc/group").ok()?;
+    let gid = parse_group_gid(&group_text, "portage")?;
+    let uid = fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|text| parse_passwd_uid(&text, "portage"));
+    Some((uid, gid))
+}
+
+/// Parses a Unix `/etc/group` file and returns the GID for `group_name`.
+pub(crate) fn parse_group_gid(content: &str, group_name: &str) -> Option<u32> {
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        if fields.next() == Some(group_name) {
+            let _passwd = fields.next();
+            return fields.next()?.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// Parses a Unix `/etc/passwd` file and returns the UID for `user_name`.
+pub(crate) fn parse_passwd_uid(content: &str, user_name: &str) -> Option<u32> {
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        if fields.next() == Some(user_name) {
+            let _passwd = fields.next();
+            return fields.next()?.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// Ensures Portage `FEATURES=userpriv` (`portage:portage`) builds can traverse
+/// the jobserver directory and open the FIFO `O_RDWR` when `mortis` runs as
+/// `root`. Uses `0750` dir + `0660` FIFO owned by `portage` (falling back to
+/// `0755` / `0666` if the `portage` group is absent or `chown` fails). Non-root
+/// runs keep strict `0700` / `0600`.
+pub(crate) fn configure_userpriv_access(
+    dir: &Path,
+    fifo: &Path,
+    as_root: bool,
+    portage_ids: Option<(Option<u32>, u32)>,
+) -> io::Result<()> {
+    if !as_root {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        fs::set_permissions(fifo, Permissions::from_mode(0o600))?;
+        return Ok(());
+    }
+    if let Some((uid, gid)) = portage_ids
+        && chown(dir, uid, Some(gid)).is_ok()
+        && chown(fifo, uid, Some(gid)).is_ok()
+    {
+        fs::set_permissions(dir, Permissions::from_mode(0o750))?;
+        fs::set_permissions(fifo, Permissions::from_mode(0o660))?;
+        return Ok(());
+    }
+    fs::set_permissions(dir, Permissions::from_mode(0o755))?;
+    fs::set_permissions(fifo, Permissions::from_mode(0o666))?;
+    Ok(())
+}
+
 fn cleanup_paths(fifo: &Path, dir: &Path) -> io::Result<()> {
     match fs::remove_file(fifo) {
         Ok(()) => {}
@@ -354,5 +427,45 @@ mod tests {
         assert!(!dir.exists());
         // Dropping afterwards must remain idempotent.
         drop(js);
+    }
+
+    #[test]
+    fn userpriv_permissions_support_portage_group_and_fallback() {
+        assert_eq!(
+            parse_group_gid("root:x:0:\nportage:x:250:locez\n", "portage"),
+            Some(250)
+        );
+        assert_eq!(
+            parse_passwd_uid(
+                "root:x:0:0:root:/root:/bin/sh\nportage:x:250:250:portage:/var/lib/portage/home:/sbin/nologin\n",
+                "portage"
+            ),
+            Some(250)
+        );
+
+        let js = FifoJobserver::new(2).unwrap();
+        let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // Non-root stays strictly 0700 / 0600.
+        configure_userpriv_access(js.dir(), js.path(), false, Some((Some(250), 250))).unwrap();
+        assert_eq!(mode_of(js.dir()), 0o700);
+        assert_eq!(mode_of(js.path()), 0o600);
+
+        // Root with accessible chown target applies 0750 dir + 0660 FIFO.
+        let self_meta = fs::metadata(js.dir()).unwrap();
+        configure_userpriv_access(
+            js.dir(),
+            js.path(),
+            true,
+            Some((Some(self_meta.uid()), self_meta.gid())),
+        )
+        .unwrap();
+        assert_eq!(mode_of(js.dir()), 0o750);
+        assert_eq!(mode_of(js.path()), 0o660);
+
+        // Root without portage group falls back to 0755 dir + 0666 FIFO.
+        configure_userpriv_access(js.dir(), js.path(), true, None).unwrap();
+        assert_eq!(mode_of(js.dir()), 0o755);
+        assert_eq!(mode_of(js.path()), 0o666);
     }
 }

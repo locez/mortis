@@ -313,8 +313,6 @@ impl AdmissionController {
         let k_cargo = base_k.min(caps.cargo_jobs.unwrap_or(usize::MAX)).max(1);
 
         let mut env_vars = Vec::with_capacity(6);
-        let ninjaopts = apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja);
-        env_vars.push(("NINJAOPTS".to_owned(), ninjaopts));
         env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
         env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
 
@@ -328,9 +326,22 @@ impl AdmissionController {
             let sanitized = strip_jobs_flag(caps.raw_makeopts.as_deref().unwrap_or_default());
             env_vars.push(("MAKEOPTS".to_owned(), sanitized));
             env_vars.extend(js.env_overrides(base_k, existing_makeflags, existing_sandbox_write));
-        } else if caps.make_jobs != Some(base_k) {
-            let bounded = apply_jobs_flag(caps.raw_makeopts.as_deref(), base_k);
-            env_vars.push(("MAKEOPTS".to_owned(), bounded));
+            // Gentoo's `ninja-utils.eclass` connects Ninja 1.13+ to the shared
+            // FIFO jobserver only when `NINJAOPTS` omits `-j`; keep `-j` only
+            // when the user explicitly capped Ninja below FIFO capacity.
+            if caps.ninja_jobs.is_some_and(|n| n < js.capacity()) {
+                let ninjaopts = apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja);
+                env_vars.push(("NINJAOPTS".to_owned(), ninjaopts));
+            } else if let Some(raw_ninja) = caps.raw_ninjaopts.as_deref() {
+                env_vars.push(("NINJAOPTS".to_owned(), strip_jobs_flag(raw_ninja)));
+            }
+        } else {
+            let ninjaopts = apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja);
+            env_vars.push(("NINJAOPTS".to_owned(), ninjaopts));
+            if caps.make_jobs != Some(base_k) {
+                let bounded = apply_jobs_flag(caps.raw_makeopts.as_deref(), base_k);
+                env_vars.push(("MAKEOPTS".to_owned(), bounded));
+            }
         }
 
         BuildEnv {
@@ -533,5 +544,15 @@ mod tests {
             get_env(&env2, "SANDBOX_WRITE")
                 .is_some_and(|v| v.contains(&js.path().display().to_string()))
         );
+
+        // 5. Normal parallel build with no Ninja cap: omits NINJAOPTS -j so eninja joins FIFO.
+        let caps_default_ninja = ExistingCaps {
+            make_jobs: Some(12),
+            raw_makeopts: Some("-j12 -l28".into()),
+            ..ExistingCaps::default()
+        };
+        let env3 = ctrl.build_env(6, &caps_default_ninja, Some(&js), None, None);
+        assert!(env3.jobserver_fifo.is_some());
+        assert_eq!(get_env(&env3, "NINJAOPTS"), None);
     }
 }
