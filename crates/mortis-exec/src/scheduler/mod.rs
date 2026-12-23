@@ -37,6 +37,7 @@ use crate::admission::{
     HostMetrics, HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg, parse_jobs_flag,
     portage_tmpdir_for_pkg, portage_tmpdir_override, scan_ebuild_checkreqs_memory,
 };
+use crate::emerge_log::{EmergeLog, format_wave_args};
 use crate::jobserver::FifoJobserver;
 use crate::plan_dag::{CompiledWave, compile_wave};
 use crate::seam::{
@@ -71,6 +72,7 @@ struct WaveServices<'a> {
     host_probe: Arc<dyn HostProbe>,
     admission: AdmissionController,
     jobserver: Option<&'a FifoJobserver>,
+    emerge_log: Option<Arc<EmergeLog>>,
     world_targets: &'a [String],
 }
 
@@ -170,6 +172,7 @@ impl Scheduler {
             .optional::<WorldTargets>()
             .map(|w| w.0.as_slice())
             .unwrap_or(&[]);
+        let emerge_log = caps.optional::<Arc<EmergeLog>>().cloned();
 
         let admission_cfg = caps
             .optional::<AdmissionConfig>()
@@ -198,6 +201,7 @@ impl Scheduler {
                     host_probe,
                     admission,
                     jobserver: jobserver.as_ref(),
+                    emerge_log,
                     world_targets,
                 },
                 wave_start,
@@ -279,9 +283,16 @@ impl Scheduler {
     ) -> Result<ExecReport, ExecError> {
         let n = wave.nodes.len();
         let mut state = WaveState::new(wave);
+        let root = &data.config.root;
+        if let Some(log) = &svc.emerge_log {
+            log.log_wave_start(&format_wave_args(&self.options, svc.world_targets));
+        }
 
         // Phase 1: Batch upfront pkg_pretend ONLY for ebuilds declaring "pretend".
         if self.run_pretend_batch(wave, &mut state, &svc).await {
+            if let Some(log) = &svc.emerge_log {
+                log.log_wave_end(false);
+            }
             return Ok(state.into_report(wave, true, wave_start, svc.sink.as_deref()));
         }
 
@@ -369,6 +380,8 @@ impl Scheduler {
                         &mut barrier_waiting,
                         res,
                         svc.sink.as_deref(),
+                        svc.emerge_log.as_deref(),
+                        root,
                         self.options.keep_going,
                         &mut fatal_stop,
                     );
@@ -390,7 +403,8 @@ impl Scheduler {
 
             // 1. Check merge/unmerge queue (strictly serialized: at most 1 at a time).
             if merge_handle.is_none()
-                && let Some(u) = select_merge_candidate(wave, &state, barrier_waiting)
+                && let Some(u) =
+                    select_merge_candidate(wave, &state, barrier_waiting, build_handles.len())
             {
                 let node = &wave.nodes[u];
                 if node.barrier {
@@ -416,9 +430,11 @@ impl Scheduler {
                             Arc::clone(&merge_mutex),
                             tx.clone(),
                             svc.sink.as_deref(),
+                            svc.emerge_log.as_deref(),
+                            root,
                         ));
                     }
-                } else if barrier_waiting.is_none() {
+                } else {
                     merge_handle = Some(spawn_merge_or_unmerge(
                         wave,
                         &mut state,
@@ -427,6 +443,8 @@ impl Scheduler {
                         Arc::clone(&merge_mutex),
                         tx.clone(),
                         svc.sink.as_deref(),
+                        svc.emerge_log.as_deref(),
+                        root,
                     ));
                 }
             }
@@ -507,6 +525,15 @@ impl Scheduler {
                                     },
                                 );
                                 state.phase[idx] = ActionPhase::Building;
+                                let ord = state.assign_emerge_ordinal(idx);
+                                if let Some(log) = &svc.emerge_log {
+                                    log.log_pkg_start(
+                                        ord,
+                                        state.total_merges,
+                                        &node.action.cpv,
+                                        root,
+                                    );
+                                }
                                 emit(
                                     svc.sink.as_deref(),
                                     &ExecEvent::BuildStarted {
@@ -608,6 +635,8 @@ impl Scheduler {
                                         &mut barrier_waiting,
                                         merge_res,
                                         svc.sink.as_deref(),
+                                        svc.emerge_log.as_deref(),
+                                        root,
                                         self.options.keep_going,
                                         &mut fatal_stop,
                                     ),
@@ -637,15 +666,30 @@ impl Scheduler {
         // notices are always surfaced.
         let merged_summaries =
             build_merged_summaries(wave, &state, self.options.oneshot, svc.world_targets);
-        if !merged_summaries.is_empty() {
+        let finalize_res = if !merged_summaries.is_empty() {
             let _guard = merge_mutex.lock().await;
-            let notices = svc.merger.finalize_wave(&merged_summaries).await?;
-            for message in &notices {
-                emit(svc.sink.as_deref(), &ExecEvent::Notice { message });
+            svc.merger.finalize_wave(&merged_summaries).await
+        } else {
+            Ok(Vec::new())
+        };
+        match finalize_res {
+            Ok(notices) => {
+                for message in &notices {
+                    emit(svc.sink.as_deref(), &ExecEvent::Notice { message });
+                }
+                let report = state.into_report(wave, aborted, wave_start, svc.sink.as_deref());
+                if let Some(log) = &svc.emerge_log {
+                    log.log_wave_end(report.is_success());
+                }
+                Ok(report)
+            }
+            Err(err) => {
+                if let Some(log) = &svc.emerge_log {
+                    log.log_wave_end(false);
+                }
+                Err(err)
             }
         }
-
-        Ok(state.into_report(wave, aborted, wave_start, svc.sink.as_deref()))
     }
 
     /// Returns `true` when the wave should abort immediately after `pkg_pretend`.

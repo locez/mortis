@@ -260,11 +260,11 @@ fn create_fifo(path: &Path) -> io::Result<()> {
     }
 }
 
-fn is_root_euid() -> bool {
+pub(crate) fn is_root_euid() -> bool {
     fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
 
-fn lookup_portage_ids() -> Option<(Option<u32>, u32)> {
+pub(crate) fn lookup_portage_ids() -> Option<(Option<u32>, u32)> {
     let group_text = fs::read_to_string("/etc/group").ok()?;
     let gid = parse_group_gid(&group_text, "portage")?;
     let uid = fs::read_to_string("/etc/passwd")

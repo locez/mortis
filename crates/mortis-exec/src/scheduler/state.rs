@@ -2,7 +2,7 @@
 //! predicates, and `@world` summary builder for [`super::Scheduler`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::admission::ActiveBuilds;
+use crate::emerge_log::EmergeLog;
 use crate::plan_dag::{CompiledWave, ExecNode};
 use crate::seam::{
     BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeOutcome, MergeProvider,
@@ -90,6 +91,9 @@ pub(super) struct WaveState {
     pub(super) staged: Vec<Option<StagedBuild>>,
     pub(super) binpkg_paths: Vec<Option<PathBuf>>,
     pub(super) reports: Vec<Option<ExecItemReport>>,
+    pub(super) total_merges: usize,
+    next_ordinal: usize,
+    pub(super) emerge_ordinal: Vec<Option<usize>>,
 }
 
 impl WaveState {
@@ -97,11 +101,15 @@ impl WaveState {
         let n = wave.nodes.len();
         let mut phase = Vec::with_capacity(n);
         let mut binpkg_paths = Vec::with_capacity(n);
+        let mut total_merges = 0usize;
         for (i, node) in wave.nodes.iter().enumerate() {
             if wave.pending_fetches[i] > 0 {
                 phase.push(ActionPhase::PendingFetch);
             } else {
                 phase.push(ActionPhase::Fetched);
+            }
+            if node.action.kind != ActionKind::Uninstall {
+                total_merges += 1;
             }
             binpkg_paths.push(node.local_binpkg_path.clone());
         }
@@ -111,7 +119,22 @@ impl WaveState {
             staged: vec![None; n],
             binpkg_paths,
             reports: vec![None; n],
+            total_merges,
+            next_ordinal: 0,
+            emerge_ordinal: vec![None; n],
         }
+    }
+
+    /// Returns the stable 1-based emerge ordinal for `idx`, allocating one if
+    /// not yet assigned.
+    pub(super) fn assign_emerge_ordinal(&mut self, idx: usize) -> usize {
+        if let Some(ord) = self.emerge_ordinal[idx] {
+            return ord;
+        }
+        self.next_ordinal += 1;
+        let ord = self.next_ordinal;
+        self.emerge_ordinal[idx] = Some(ord);
+        ord
     }
 
     pub(super) fn is_completed_ok(&self, idx: usize) -> bool {
@@ -406,12 +429,15 @@ pub(super) fn handle_build_result(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_merge_result(
     wave: &CompiledWave,
     state: &mut WaveState,
     barrier_waiting: &mut Option<BarrierState>,
     res: MergeTaskResult,
     sink: Option<&dyn ExecEventSink>,
+    emerge_log: Option<&EmergeLog>,
+    root: &Path,
     keep_going: bool,
     fatal_stop: &mut bool,
 ) -> Vec<usize> {
@@ -460,8 +486,15 @@ pub(super) fn handle_merge_result(
                 message,
             };
             if is_unmerge {
+                if let Some(log) = emerge_log {
+                    log.log_unmerge_result(&node.action.cpv, true);
+                }
                 emit(sink, &ExecEvent::UnmergeFinished { item: &report });
             } else {
+                if let Some(log) = emerge_log {
+                    let ord = state.assign_emerge_ordinal(idx);
+                    log.log_pkg_complete(ord, state.total_merges, &node.action.cpv, root);
+                }
                 emit(sink, &ExecEvent::MergeFinished { item: &report });
             }
             state.reports[idx] = Some(report);
@@ -470,6 +503,9 @@ pub(super) fn handle_merge_result(
             state.mark_failed(wave, idx, log_path, elapsed_ms, err.to_string());
             if let Some(report) = state.reports[idx].as_ref() {
                 if is_unmerge {
+                    if let Some(log) = emerge_log {
+                        log.log_unmerge_result(&node.action.cpv, false);
+                    }
                     emit(sink, &ExecEvent::UnmergeFinished { item: report });
                 } else {
                     emit(sink, &ExecEvent::MergeFinished { item: report });
@@ -532,7 +568,16 @@ pub(super) fn select_merge_candidate(
     wave: &CompiledWave,
     state: &WaveState,
     barrier_waiting: Option<BarrierState>,
+    active_builds: usize,
 ) -> Option<usize> {
+    // Avoid head-of-line blocking ready non-barrier packages behind a barrier
+    // package that is waiting for active builds to drain to 0.
+    if active_builds > 0
+        && let Some(non_barrier) = (0..wave.nodes.len())
+            .find(|&i| !wave.nodes[i].barrier && is_merge_ready(wave, state, i))
+    {
+        return Some(non_barrier);
+    }
     if let Some(b) = barrier_waiting
         && is_merge_ready(wave, state, b.target)
     {
@@ -553,6 +598,7 @@ pub(super) fn collect_build_candidates(wave: &CompiledWave, state: &WaveState) -
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_merge_or_unmerge(
     wave: &CompiledWave,
     state: &mut WaveState,
@@ -561,9 +607,25 @@ pub(super) fn spawn_merge_or_unmerge(
     merge_mutex: Arc<Mutex<()>>,
     tx: mpsc::UnboundedSender<LoopEvent>,
     sink: Option<&dyn ExecEventSink>,
+    emerge_log: Option<&EmergeLog>,
+    root: &Path,
 ) -> JoinHandle<MergeTaskResult> {
     let node = &wave.nodes[idx];
     state.phase[idx] = ActionPhase::Merging;
+    match node.action.kind {
+        ActionKind::Binpkg => {
+            let ord = state.assign_emerge_ordinal(idx);
+            if let Some(log) = emerge_log {
+                log.log_pkg_start(ord, state.total_merges, &node.action.cpv, root);
+            }
+        }
+        ActionKind::Uninstall => {
+            if let Some(log) = emerge_log {
+                log.log_unmerge_start(&node.action.cpv);
+            }
+        }
+        ActionKind::Ebuild => {}
+    }
     emit(
         sink,
         &ExecEvent::MergeStarted {

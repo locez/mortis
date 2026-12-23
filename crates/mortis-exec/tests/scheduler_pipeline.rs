@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mortis_exec::Scheduler;
+use mortis_exec::{EmergeLog, Scheduler};
 use mortis_plan::{
     ActionKind, Binpkg, DepEdgeKind, Distfile, ExecItemOutcome, ExecOptions, FetchManifest,
     PlannedDep, Restrict, SCHEMA_VERSION, Settings, SignaturePolicy,
@@ -421,5 +421,193 @@ fn ordinary_library_merges_without_draining_unrelated_sibling_builds() {
     assert!(
         trace.pos("merge_end:dev-libs/libmspack-1.12")
             < trace.pos("build_start:app-arch/cabextract-1.11")
+    );
+}
+
+#[test]
+fn scheduler_writes_portage_compatible_emerge_log_and_skips_in_dry_run() {
+    let dir = temp_dir("emerge-log");
+    let log_path = dir.join("emerge.log");
+    let emerge_log = Arc::new(EmergeLog::open(&log_path));
+
+    let ebuild = action(ActionKind::Ebuild, "dev-libs/alpha-1.0");
+    let binpkg = action(ActionKind::Binpkg, "app-misc/beta-2.0");
+    let mut old = action(ActionKind::Uninstall, "app-misc/old-0.5");
+    old.deps.push(PlannedDep {
+        target_index: 1,
+        kind: DepEdgeKind::SoftBlocker,
+        satisfied_by_vdb: false,
+    });
+    let wave_plan = plan(vec![ebuild, binpkg, old]);
+
+    // Dry-run must NEVER create or write emerge.log even when capability is provided.
+    let mut dry_caps = mortis_kernel::Capabilities::default();
+    dry_caps.provide(Arc::clone(&emerge_log)).unwrap();
+    let dry_sched = Scheduler::new(
+        ExecOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let dry_rep = rt()
+        .block_on(dry_sched.run(&empty_solver_data(), &wave_plan, &dry_caps))
+        .unwrap();
+    assert!(dry_rep.dry_run);
+    assert!(
+        !log_path.exists(),
+        "dry-run must never create emerge.log: {}",
+        log_path.display()
+    );
+
+    // Live run writes Started / *** emerge / >>> emerge (k of 2) / ::: completed / Unmerging / terminating.
+    let trace = TraceState::new();
+    let mut caps = base_caps(
+        &trace,
+        MockRunner::new(Arc::clone(&trace)),
+        MockMerger::new(Arc::clone(&trace)),
+        StaticProbe::new(ample_metrics()),
+    );
+    caps.provide(emerge_log).unwrap();
+
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 2,
+            oneshot: true,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt()
+        .block_on(sched.run(&empty_solver_data(), &wave_plan, &caps))
+        .unwrap();
+    assert!(report.is_success());
+
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert!(content.contains(": Started emerge on: "), "{content}");
+    assert!(
+        content.contains(":  *** emerge --jobs=2 --oneshot"),
+        "{content}"
+    );
+    assert!(
+        content.contains(" >>> emerge (1 of 2) ") && content.contains(" >>> emerge (2 of 2) "),
+        "{content}"
+    );
+    assert!(
+        content.contains(" ::: completed emerge (")
+            && content.contains("dev-libs/alpha-1.0 to /")
+            && content.contains("app-misc/beta-2.0 to /"),
+        "{content}"
+    );
+    assert!(
+        content.contains(": === Unmerging... (app-misc/old-0.5)"),
+        "{content}"
+    );
+    assert!(
+        content.contains(":  >>> unmerge success: app-misc/old-0.5"),
+        "{content}"
+    );
+    assert!(
+        content.contains(":  *** exiting successfully."),
+        "{content}"
+    );
+    assert!(content.contains(":  *** terminating."), "{content}");
+
+    if let Ok(out) = std::process::Command::new("qlop")
+        .args(["-C", "-f"])
+        .arg(&log_path)
+        .args(["-l", "-m", "-u", "-t", "-v"])
+        .output()
+        && out.status.success()
+    {
+        let parsed = String::from_utf8_lossy(&out.stdout);
+        assert!(parsed.contains(">>> dev-libs/alpha-1.0:"), "{parsed}");
+        assert!(parsed.contains(">>> app-misc/beta-2.0:"), "{parsed}");
+        assert!(parsed.contains("<<< app-misc/old-0.5:"), "{parsed}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_barrier_merges_bypass_waiting_barrier_while_build_runs() {
+    let trace = TraceState::new();
+    let mut iputils = action(ActionKind::Ebuild, "net-misc/iputils-20250605-r4");
+    iputils.in_system = true;
+    let atuin = action(ActionKind::Ebuild, "app-shells/atuin-18.29.0");
+    let pciutils = action(ActionKind::Ebuild, "sys-apps/pciutils-3.15.0");
+    let nghttp2 = action(ActionKind::Ebuild, "net-libs/nghttp2-1.65.0");
+
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner.build_delays.insert(
+        "net-misc/iputils-20250605-r4".into(),
+        Duration::from_millis(15),
+    );
+    runner
+        .build_delays
+        .insert("sys-apps/pciutils-3.15.0".into(), Duration::from_millis(30));
+    runner
+        .build_delays
+        .insert("net-libs/nghttp2-1.65.0".into(), Duration::from_millis(60));
+    runner.build_delays.insert(
+        "app-shells/atuin-18.29.0".into(),
+        Duration::from_millis(180),
+    );
+
+    let caps = base_caps(
+        &trace,
+        runner,
+        MockMerger::new(Arc::clone(&trace)),
+        StaticProbe::new(ample_metrics()),
+    );
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 4,
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    // Barrier `iputils` (index 0) finishes building at 15ms and enters BarrierWaiting
+    // while `atuin` keeps compiling until 180ms. Ready non-barrier packages `pciutils`
+    // (30ms) and `nghttp2` (60ms) MUST bypass waiting `iputils` and merge immediately
+    // while `atuin` builds, whereas `iputils` waits until `active_builds == 0`!
+    let report = rt()
+        .block_on(sched.run(
+            &empty_solver_data(),
+            &plan(vec![iputils, atuin, pciutils, nghttp2]),
+            &caps,
+        ))
+        .unwrap();
+    assert!(report.is_success());
+    assert!(report.items[0].barrier);
+    assert!(!report.items[2].barrier);
+    assert!(!report.items[3].barrier);
+
+    assert!(
+        trace.pos("merge_end:sys-apps/pciutils-3.15.0")
+            < trace.pos("build_end:app-shells/atuin-18.29.0"),
+        "non-barrier pciutils must not stall behind waiting barrier iputils: {:?}",
+        trace.log.lock().unwrap()
+    );
+    assert!(
+        trace.pos("merge_end:net-libs/nghttp2-1.65.0")
+            < trace.pos("build_end:app-shells/atuin-18.29.0"),
+        "non-barrier nghttp2 must not stall behind waiting barrier iputils: {:?}",
+        trace.log.lock().unwrap()
+    );
+    assert!(
+        trace.pos("build_end:app-shells/atuin-18.29.0")
+            < trace.pos("merge_start:net-misc/iputils-20250605-r4"),
+        "barrier iputils must still drain active builds before merging: {:?}",
+        trace.log.lock().unwrap()
+    );
+    assert_eq!(
+        trace
+            .active_builds_seen_during_merge
+            .lock()
+            .unwrap()
+            .get("net-misc/iputils-20250605-r4"),
+        Some(&0),
+        "active_builds MUST be 0 when barrier iputils merges"
     );
 }

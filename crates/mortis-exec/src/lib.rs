@@ -15,10 +15,14 @@
 //!   (`ebuild clean..install`, never `merge`/`qmerge`) and
 //!   [`PortageMergeProvider`] (serialized `dblink.merge`, binpkg, unmerge, and
 //!   coalesced `finalize_wave`).
+//! - [`emerge_log`]: Portage-compatible `/var/log/emerge.log` writer for
+//!   `qlop` / `genlop` / `emlop` observability (injected as an optional Cordis
+//!   capability; disabled on `--dry-run`).
 //! - [`scheduler`]: pipelined fetch + parallel build + `merge-wait` barrier +
 //!   serialized merge orchestrator sharing its planner with `--dry-run`.
 
 pub mod admission;
+pub mod emerge_log;
 pub mod jobserver;
 mod plan_dag;
 pub mod portage_runner;
@@ -30,6 +34,7 @@ pub use admission::{
     ExistingCaps, HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PackageClass, PackageHint,
     PsiSnapshot, TmpdirSnapshot, stderr_terminal_cols,
 };
+pub use emerge_log::EmergeLog;
 pub use jobserver::FifoJobserver;
 pub use plan_dag::{is_toolchain_cpv, needs_merge_wait};
 pub use portage_runner::{

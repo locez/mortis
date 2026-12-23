@@ -1,0 +1,353 @@
+//! Portage-compatible `/var/log/emerge.log` writer for `qlop` / `genlop` /
+//! `emlop` observability.
+//!
+//! Matches Portage 3.0.83's `_emerge/emergelog.py`, `actions.py`,
+//! `MergeListItem.py`, `EbuildMerge.py`, `PackageUninstall.py`, and
+//! `post_emerge.py` line formats verbatim so Gentoo log analyzers report
+//! accurate per-package build/merge/unmerge durations, last-merge boundaries
+//! (`qlop -l`), and live running jobs (`qlop -r`).
+//!
+//! Injected as an optional Cordis capability (`Arc<EmergeLog>`): disabled in
+//! `--dry-run` and hermetic tests unless explicitly provided. All file I/O is
+//! lazy (zero disk touch until the first wave line) and best-effort (unwritable
+//! paths degrade silently without failing a wave).
+
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mortis_plan::ExecOptions;
+use mortis_store::config::PortageConfig;
+
+use crate::jobserver::{is_root_euid, lookup_portage_ids};
+
+/// Portage-compatible append-only `emerge.log` writer.
+#[derive(Debug)]
+pub struct EmergeLog {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl EmergeLog {
+    /// Creates a lazy writer targeting `path` (no filesystem I/O until first write).
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// Resolves `<EMERGE_LOG_DIR>/emerge.log` from `config` (defaulting to
+    /// `<ROOT>/var/log/emerge.log`, i.e. `/var/log/emerge.log` for `ROOT=/`).
+    pub fn from_config(config: &PortageConfig) -> Self {
+        let root = if config.root.as_os_str().is_empty() {
+            Path::new("/")
+        } else {
+            config.root.as_path()
+        };
+        let dir = config
+            .var("EMERGE_LOG_DIR")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("var/log"));
+        Self::open(dir.join("emerge.log"))
+    }
+
+    /// Target `emerge.log` path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Records the start of a wave (`Started emerge on:` + `*** emerge ...`).
+    pub fn log_wave_start(&self, args_summary: &str) {
+        self.log_wave_start_at(now_unix_secs(), args_summary);
+    }
+
+    /// Records the start of a package build (ebuild) or merge (binpkg).
+    pub fn log_pkg_start(&self, index: usize, total: usize, cpv: &str, root: &Path) {
+        self.log_pkg_start_at(now_unix_secs(), index, total, cpv, root);
+    }
+
+    /// Records successful completion of a package merge.
+    pub fn log_pkg_complete(&self, index: usize, total: usize, cpv: &str, root: &Path) {
+        self.log_pkg_complete_at(now_unix_secs(), index, total, cpv, root);
+    }
+
+    /// Records the start of a blocker unmerge.
+    pub fn log_unmerge_start(&self, cpv: &str) {
+        self.log_unmerge_start_at(now_unix_secs(), cpv);
+    }
+
+    /// Records the completion status of a blocker unmerge.
+    pub fn log_unmerge_result(&self, cpv: &str, ok: bool) {
+        self.log_unmerge_result_at(now_unix_secs(), cpv, ok);
+    }
+
+    /// Records wave exit status and termination marker.
+    pub fn log_wave_end(&self, success: bool) {
+        self.log_wave_end_at(now_unix_secs(), success);
+    }
+
+    fn log_wave_start_at(&self, ts: u64, args_summary: &str) {
+        let human = format_utc_timestamp(ts);
+        self.write_line(ts, &format!("Started emerge on: {human}"));
+        let summary = args_summary.trim();
+        let line = if summary.is_empty() {
+            " *** emerge".to_owned()
+        } else {
+            format!(" *** emerge {summary}")
+        };
+        self.write_line(ts, &line);
+    }
+
+    fn log_pkg_start_at(&self, ts: u64, index: usize, total: usize, cpv: &str, root: &Path) {
+        let root_str = format_root(root);
+        self.write_line(
+            ts,
+            &format!(" >>> emerge ({index} of {total}) {cpv} to {root_str}"),
+        );
+    }
+
+    fn log_pkg_complete_at(&self, ts: u64, index: usize, total: usize, cpv: &str, root: &Path) {
+        let root_str = format_root(root);
+        self.write_line(
+            ts,
+            &format!(" ::: completed emerge ({index} of {total}) {cpv} to {root_str}"),
+        );
+    }
+
+    fn log_unmerge_start_at(&self, ts: u64, cpv: &str) {
+        // Matches `_emerge/PackageUninstall.py:98` (single space after `:`,
+        // required by `qlop -u` to recognize unmerge start lines).
+        self.write_line(ts, &format!("=== Unmerging... ({cpv})"));
+    }
+
+    fn log_unmerge_result_at(&self, ts: u64, cpv: &str, ok: bool) {
+        if ok {
+            self.write_line(ts, &format!(" >>> unmerge success: {cpv}"));
+        } else {
+            self.write_line(ts, &format!(" !!! unmerge FAILURE: {cpv}"));
+        }
+    }
+
+    fn log_wave_end_at(&self, ts: u64, success: bool) {
+        if success {
+            self.write_line(ts, " *** exiting successfully.");
+        } else {
+            self.write_line(ts, " *** exiting unsuccessfully with status '1'.");
+        }
+        self.write_line(ts, " *** terminating.");
+    }
+
+    fn write_line(&self, ts: u64, msg: &str) {
+        let Ok(_guard) = self.lock.lock() else {
+            return;
+        };
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let existed = self.path.exists();
+        let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o660)
+            .open(&self.path)
+        else {
+            return;
+        };
+        if !existed && is_root_euid() {
+            if let Some((uid, gid)) = lookup_portage_ids() {
+                let _ = chown(&self.path, uid, Some(gid));
+            }
+            let _ = fs::set_permissions(&self.path, Permissions::from_mode(0o660));
+        }
+        let _ = file.lock();
+        let _ = writeln!(file, "{ts}: {msg}");
+        let _ = file.flush();
+    }
+}
+
+/// Formats `ExecOptions` + targets into a compact `*** emerge ...` summary.
+pub(crate) fn format_wave_args(options: &ExecOptions, targets: &[String]) -> String {
+    let mut parts = vec![format!("--jobs={}", options.jobs.max(1))];
+    if options.oneshot {
+        parts.push("--oneshot".to_owned());
+    }
+    if options.keep_going {
+        parts.push("--keep-going".to_owned());
+    }
+    for target in targets {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    parts.join(" ")
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn format_root(root: &Path) -> String {
+    let raw = root.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+/// Formats a UTC Unix timestamp as Portage's `Mon DD, YYYY HH:MM:SS`
+/// (Howard Hinnant's civil-from-days algorithm, zero external crates).
+fn format_utc_timestamp(unix_secs: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let mon = MONTHS[(m - 1) as usize];
+    format!("{mon} {d:02}, {year:04} {hour:02}:{min:02}:{sec:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn utc_timestamp_and_root_formatting_match_portage() {
+        assert_eq!(format_utc_timestamp(0), "Jan 01, 1970 00:00:00");
+        assert_eq!(format_utc_timestamp(1_709_210_096), "Feb 29, 2024 12:34:56");
+        assert_eq!(format_root(Path::new("/")), "/");
+        assert_eq!(format_root(Path::new("/mnt/gentoo")), "/mnt/gentoo/");
+        assert_eq!(format_root(Path::new("/mnt/gentoo/")), "/mnt/gentoo/");
+    }
+
+    #[test]
+    fn from_config_honors_emerge_log_dir_and_root_and_is_lazy() {
+        let mut cfg = PortageConfig::default();
+        assert_eq!(
+            EmergeLog::from_config(&cfg).path(),
+            Path::new("/var/log/emerge.log")
+        );
+        cfg.root = PathBuf::from("/mnt/target");
+        assert_eq!(
+            EmergeLog::from_config(&cfg).path(),
+            Path::new("/mnt/target/var/log/emerge.log")
+        );
+        cfg.vars
+            .insert("EMERGE_LOG_DIR".into(), "/custom/logs".into());
+        assert_eq!(
+            EmergeLog::from_config(&cfg).path(),
+            Path::new("/custom/logs/emerge.log")
+        );
+    }
+
+    #[test]
+    fn emerge_log_lines_match_portage_format_and_parse_with_qlop() {
+        let dir =
+            std::env::temp_dir().join(format!("mortis-emerge-log-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("emerge.log");
+        let log = EmergeLog::open(&log_path);
+
+        // Session 1
+        log.log_wave_start_at(1_735_000_000, "--jobs=4 @world");
+        log.log_pkg_start_at(1_735_000_001, 1, 1, "dev-libs/first-1.0", Path::new("/"));
+        log.log_pkg_complete_at(1_735_000_010, 1, 1, "dev-libs/first-1.0", Path::new("/"));
+        log.log_wave_end_at(1_735_000_011, true);
+
+        // Session 2 (parallel merge + blocker unmerge)
+        log.log_wave_start_at(1_735_000_100, "--jobs=4 --oneshot app-misc/bar");
+        log.log_pkg_start_at(1_735_000_101, 1, 2, "dev-libs/foo-1.0", Path::new("/"));
+        log.log_pkg_start_at(1_735_000_102, 2, 2, "app-misc/bar-2.0", Path::new("/"));
+        log.log_pkg_complete_at(1_735_000_111, 1, 2, "dev-libs/foo-1.0", Path::new("/"));
+        log.log_unmerge_start_at(1_735_000_115, "app-misc/old-0.9");
+        log.log_unmerge_result_at(1_735_000_117, "app-misc/old-0.9", true);
+        log.log_pkg_complete_at(1_735_000_122, 2, 2, "app-misc/bar-2.0", Path::new("/"));
+        log.log_wave_end_at(1_735_000_123, true);
+
+        let body = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines[0],
+            "1735000000: Started emerge on: Dec 24, 2024 00:26:40"
+        );
+        assert_eq!(lines[1], "1735000000:  *** emerge --jobs=4 @world");
+        assert_eq!(
+            lines[2],
+            "1735000001:  >>> emerge (1 of 1) dev-libs/first-1.0 to /"
+        );
+        assert_eq!(
+            lines[3],
+            "1735000010:  ::: completed emerge (1 of 1) dev-libs/first-1.0 to /"
+        );
+        assert_eq!(lines[4], "1735000011:  *** exiting successfully.");
+        assert_eq!(lines[5], "1735000011:  *** terminating.");
+        assert_eq!(lines[11], "1735000115: === Unmerging... (app-misc/old-0.9)");
+        assert_eq!(
+            lines[12],
+            "1735000117:  >>> unmerge success: app-misc/old-0.9"
+        );
+
+        // If `qlop` is installed on this host, verify live parsing of merges,
+        // unmerges, durations, and `-l` last-merge session boundary!
+        if let Ok(out) = Command::new("qlop")
+            .args(["-C", "-f"])
+            .arg(&log_path)
+            .args(["-l", "-m", "-u", "-t", "-v"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !text.contains("dev-libs/first-1.0"),
+                "qlop -l must isolate session 2: {text}"
+            );
+            assert!(
+                text.contains(">>> dev-libs/foo-1.0: 10s"),
+                "expected 10s merge for foo: {text}"
+            );
+            assert!(
+                text.contains("<<< app-misc/old-0.9: 2s"),
+                "expected 2s unmerge for old: {text}"
+            );
+            assert!(
+                text.contains(">>> app-misc/bar-2.0: 20s"),
+                "expected 20s merge for bar: {text}"
+            );
+        }
+
+        // Unwritable path must degrade silently without panicking.
+        let unwritable = EmergeLog::open("/proc/mortis-cannot-write/emerge.log");
+        unwritable.log_wave_start("--jobs=1");
+        unwritable.log_wave_end(false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
