@@ -1,7 +1,7 @@
 //! Per-wave state machine, task spawners, completion handlers, readiness
 //! predicates, and `@world` summary builder for [`super::Scheduler`].
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,6 +14,7 @@ use mortis_pms::{Cpv, PackagePattern, Slot};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::admission::ActiveBuilds;
 use crate::plan_dag::{CompiledWave, ExecNode};
 use crate::seam::{
     BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeOutcome, MergeProvider,
@@ -690,6 +691,28 @@ fn matching_world_atom(action: &PlannedAction, targets: &[String]) -> Option<Str
         }
     }
     None
+}
+
+pub(super) fn release_active_build(
+    idx: usize,
+    active_builds: &mut ActiveBuilds,
+    active_meta: &mut BTreeMap<usize, ActiveBuildMeta>,
+) {
+    if let Some(meta) = active_meta.remove(&idx) {
+        active_builds.total = active_builds.total.saturating_sub(1);
+        if meta.is_mega {
+            active_builds.mega_count = active_builds.mega_count.saturating_sub(1);
+        }
+        active_builds.allocated_cores = active_builds
+            .allocated_cores
+            .saturating_sub(meta.counted_cores);
+        active_builds.reserved_ram_bytes = active_builds
+            .reserved_ram_bytes
+            .saturating_sub(meta.ram_reservation_bytes);
+        active_builds.reserved_tmpfs_bytes = active_builds
+            .reserved_tmpfs_bytes
+            .saturating_sub(meta.tmpfs_reservation_bytes);
+    }
 }
 
 pub(super) fn emit(sink: Option<&dyn ExecEventSink>, event: &ExecEvent<'_>) {

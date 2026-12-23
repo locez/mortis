@@ -465,7 +465,7 @@ impl MergeProvider for PortageMergeProvider {
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
+    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
         Box::pin(async move {
             let items: Vec<serde_json::Value> = merged
                 .iter()
@@ -483,8 +483,7 @@ impl MergeProvider for PortageMergeProvider {
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });
-            let _ = self.invoke_helper("finalize-wave", "wave", payload).await?;
-            Ok(())
+            self.invoke_helper("finalize-wave", "wave", payload).await
         })
     }
 }

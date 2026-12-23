@@ -25,8 +25,8 @@ use mortis_fetch::EngineOptions;
 use mortis_fetch::http::HttpTransport;
 use mortis_kernel::{Capabilities, Journal};
 use mortis_plan::{
-    ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary,
-    FetchManifest, ResolvePlan, SCHEMA_VERSION,
+    ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary, ResolvePlan,
+    SCHEMA_VERSION,
 };
 use mortis_solver::SolverData;
 use mortis_store::signature::SignatureVerifier;
@@ -45,12 +45,12 @@ use crate::seam::{
     WorldTargets,
 };
 
-use fetch_bridge::spawn_fetch_unit;
+use fetch_bridge::{resolve_fetch_manifest, spawn_fetch_unit};
 use state::{
     ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, LoopEvent, MergeTaskResult,
     WaveState, build_merged_summaries, build_task_for, collect_build_candidates, emit,
-    handle_build_result, handle_fetch_result, handle_merge_result, select_merge_candidate,
-    spawn_merge_or_unmerge,
+    handle_build_result, handle_fetch_result, handle_merge_result, release_active_build,
+    select_merge_candidate, spawn_merge_or_unmerge,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(25);
@@ -632,12 +632,17 @@ impl Scheduler {
             }
         }
 
-        // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog).
+        // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog),
+        // running even when aborted if >= 1 package merged so preserved-libs / CONFIG_PROTECT
+        // notices are always surfaced.
         let merged_summaries =
             build_merged_summaries(wave, &state, self.options.oneshot, svc.world_targets);
         if !merged_summaries.is_empty() {
             let _guard = merge_mutex.lock().await;
-            svc.merger.finalize_wave(&merged_summaries).await?;
+            let notices = svc.merger.finalize_wave(&merged_summaries).await?;
+            for message in &notices {
+                emit(svc.sink.as_deref(), &ExecEvent::Notice { message });
+            }
         }
 
         Ok(state.into_report(wave, aborted, wave_start, svc.sink.as_deref()))
@@ -722,28 +727,6 @@ impl Scheduler {
     }
 }
 
-fn release_active_build(
-    idx: usize,
-    active_builds: &mut ActiveBuilds,
-    active_meta: &mut BTreeMap<usize, ActiveBuildMeta>,
-) {
-    if let Some(meta) = active_meta.remove(&idx) {
-        active_builds.total = active_builds.total.saturating_sub(1);
-        if meta.is_mega {
-            active_builds.mega_count = active_builds.mega_count.saturating_sub(1);
-        }
-        active_builds.allocated_cores = active_builds
-            .allocated_cores
-            .saturating_sub(meta.counted_cores);
-        active_builds.reserved_ram_bytes = active_builds
-            .reserved_ram_bytes
-            .saturating_sub(meta.ram_reservation_bytes);
-        active_builds.reserved_tmpfs_bytes = active_builds
-            .reserved_tmpfs_bytes
-            .saturating_sub(meta.tmpfs_reservation_bytes);
-    }
-}
-
 fn default_admission_config(options: &ExecOptions, data: &SolverData) -> AdmissionConfig {
     let portage_tmpdir = portage_tmpdir_for_pkg(&data.config, "", "0", None);
     AdmissionConfig {
@@ -758,39 +741,9 @@ fn jobserver_capacity(options: &ExecOptions, data: &SolverData) -> usize {
     let host_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let makeopts_jobs = data
-        .config
-        .var("MAKEOPTS")
-        .and_then(parse_jobs_flag)
-        .unwrap_or(host_cores);
-    if data
-        .config
-        .var("MAKEOPTS")
-        .and_then(parse_jobs_flag)
-        .is_some()
-    {
+    if let Some(makeopts_jobs) = data.config.var("MAKEOPTS").and_then(parse_jobs_flag) {
         makeopts_jobs.max(1)
     } else {
         host_cores.max(options.jobs.max(1))
     }
-}
-
-fn resolve_fetch_manifest(
-    data: &SolverData,
-    plan: &ResolvePlan,
-    caps: &Capabilities,
-) -> Result<Option<FetchManifest>, ExecError> {
-    if let Some(manifest) = caps.optional::<FetchManifest>() {
-        return Ok(Some(manifest.clone()));
-    }
-    if data.repos.is_empty() && data.binpkgs.is_empty() {
-        return Ok(None);
-    }
-    let manifest = mortis_solver::Engine::build_manifest_for_plan(data, plan).map_err(|e| {
-        ExecError::Fetch {
-            cpv: "manifest".to_owned(),
-            message: e.to_string(),
-        }
-    })?;
-    Ok(Some(manifest))
 }

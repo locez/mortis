@@ -453,13 +453,46 @@ def _cmd_finalize_wave(portage, req):
         vardb._plib_registry.load()
         if vardb._plib_registry.hasEntries():
             display_preserved_libs(vardb, verbose=False)
+            plib_map = vardb._plib_registry.getPreservedLibs()
+            owners = sorted(plib_map.keys())
+            summary = ", ".join(owners[:5])
+            if len(owners) > 5:
+                summary += f" (+{len(owners) - 5} more)"
             notices.append(
-                "preserved libraries detected; run `emerge @preserved-rebuild`"
+                f"preserved libraries detected ({summary}); run `emerge @preserved-rebuild`"
             )
 
     config_protect = settings.get("CONFIG_PROTECT", "").split()
     chk_updated_cfg_files(settings["EROOT"], config_protect)
+    cfg_count = _count_cfg_updates(settings["EROOT"], config_protect)
+    if cfg_count > 0:
+        notices.append(
+            f"{cfg_count} config file(s) need updating under CONFIG_PROTECT (run `etc-update` or `dispatch-conf`)"
+        )
     return True, notices, None
+
+
+def _count_cfg_updates(eroot, config_protect):
+    total = 0
+    seen = set()
+    for rel in config_protect:
+        if not rel or rel.startswith("-"):
+            continue
+        root_dir = os.path.join(eroot, rel.lstrip(os.sep))
+        if not os.path.isdir(root_dir):
+            continue
+        real = os.path.realpath(root_dir)
+        if real in seen:
+            continue
+        seen.add(real)
+        try:
+            for dirpath, _dirs, files in os.walk(real):
+                for fname in files:
+                    if fname.startswith("._cfg") and len(fname) > 10 and fname[9] == "_":
+                        total += 1
+        except OSError:
+            pass
+    return total
 
 
 def main():

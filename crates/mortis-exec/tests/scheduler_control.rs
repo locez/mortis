@@ -217,6 +217,9 @@ fn cancellation_lets_inflight_merge_finish_atomically() {
     merger
         .merge_delays
         .insert("app-misc/a-1.0".into(), Duration::from_millis(80));
+    merger.finalize_notices.push(
+        "preserved libraries detected (app-misc/a-1.0); run `emerge @preserved-rebuild`".into(),
+    );
     let cancel_cb = Arc::clone(&cancel);
     merger.on_merge_start = Some(Arc::new(move |cpv| {
         if cpv == "app-misc/a-1.0" {
@@ -257,6 +260,15 @@ fn cancellation_lets_inflight_merge_finish_atomically() {
             .unwrap()
             .iter()
             .any(|s| s == "finalize_wave")
+    );
+    assert!(
+        trace
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("notice:preserved libraries detected")),
+        "post-wave preserved-libs notice must be surfaced even on abort when >=1 merged"
     );
 }
 

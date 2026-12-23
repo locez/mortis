@@ -202,11 +202,13 @@ pub trait MergeProvider: Send + Sync {
     fn unmerge<'a>(&'a self, cpv: &'a str, reason: &'a str)
     -> BoxFuture<'a, Result<(), ExecError>>;
 
-    /// Runs coalesced post-wave tasks (`env-update`, `ldconfig`, `@world`, `elog`).
+    /// Runs coalesced post-wave tasks (`env-update`, `ldconfig`, `@world`, `elog`)
+    /// and returns human-readable post-wave notices (preserved libs, `CONFIG_PROTECT`,
+    /// `@world` updates).
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
-    ) -> BoxFuture<'a, Result<(), ExecError>>;
+    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>>;
 }
 
 /// Streaming execution progress event for [`ExecEventSink`].
@@ -296,6 +298,11 @@ pub enum ExecEvent<'a> {
     UnmergeFinished {
         /// Item outcome report.
         item: &'a ExecItemReport,
+    },
+    /// Post-wave or merge notice (e.g. preserved libs, `CONFIG_PROTECT`, elog).
+    Notice {
+        /// Human-readable notice text.
+        message: &'a str,
     },
     /// Whole wave summary.
     WaveSummary {

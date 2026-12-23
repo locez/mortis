@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use mortis_fetch::{Event as FetchEvent, EventSink as FetchEventSink};
 use mortis_kernel::Capabilities;
-use mortis_plan::Outcome as FetchOutcome;
+use mortis_plan::{FetchManifest, Outcome as FetchOutcome, ResolvePlan};
+use mortis_solver::SolverData;
 use mortis_store::signature::SignatureVerifier;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::plan_dag::{CompiledWave, FetchUnit};
-use crate::seam::{ActionFetcher, ExecEvent, ExecEventSink};
+use crate::seam::{ActionFetcher, ExecError, ExecEvent, ExecEventSink};
 
 use super::state::{FetchTaskResult, LoopEvent};
 
@@ -150,4 +151,24 @@ pub(super) fn spawn_fetch_unit(
             result,
         }));
     })
+}
+
+pub(super) fn resolve_fetch_manifest(
+    data: &SolverData,
+    plan: &ResolvePlan,
+    caps: &Capabilities,
+) -> Result<Option<FetchManifest>, ExecError> {
+    if let Some(manifest) = caps.optional::<FetchManifest>() {
+        return Ok(Some(manifest.clone()));
+    }
+    if data.repos.is_empty() && data.binpkgs.is_empty() {
+        return Ok(None);
+    }
+    let manifest = mortis_solver::Engine::build_manifest_for_plan(data, plan).map_err(|e| {
+        ExecError::Fetch {
+            cpv: "manifest".to_owned(),
+            message: e.to_string(),
+        }
+    })?;
+    Ok(Some(manifest))
 }

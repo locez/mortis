@@ -218,6 +218,7 @@ impl ExecEventSink for TraceSink {
             ExecEvent::UnmergeFinished { item } => {
                 format!("unmerge_end:{}:{:?}", item.cpv, item.outcome)
             }
+            ExecEvent::Notice { message } => format!("notice:{message}"),
             ExecEvent::WaveSummary {
                 merged,
                 unmerged,
@@ -331,6 +332,7 @@ pub struct MockMerger {
     pub trace: Arc<TraceState>,
     pub merge_delays: HashMap<String, Duration>,
     pub on_merge_start: Option<MergeStartHook>,
+    pub finalize_notices: Vec<String>,
 }
 
 impl MockMerger {
@@ -339,6 +341,7 @@ impl MockMerger {
             trace,
             merge_delays: HashMap::new(),
             on_merge_start: None,
+            finalize_notices: Vec::new(),
         }
     }
 }
@@ -433,11 +436,11 @@ impl MergeProvider for MockMerger {
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
+    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
         Box::pin(async move {
             self.trace.finalized.lock().unwrap().push(merged.to_vec());
             self.trace.push("finalize_wave");
-            Ok(())
+            Ok(self.finalize_notices.clone())
         })
     }
 }
