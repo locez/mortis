@@ -1125,6 +1125,7 @@ dependencies = [
  "mortis-fetch",
  "mortis-kernel",
  "mortis-plan",
+ "mortis-solver",
  "mortis-store",
  "serde_json",
  "tokio",
