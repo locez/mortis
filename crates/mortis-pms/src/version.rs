@@ -1,14 +1,15 @@
 //! PMS package version (`1.2.3b_alpha4_p5-r6`) with PMS §3.3 ordering,
-//! matching Portage `versions.vercmp`.
+//! matching Portage `versions.vercmp`, plus `~` and `=*` atom matching helpers.
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use crate::ParseError;
 
 /// Version suffix kinds in ascending PMS order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SuffixKind {
     Alpha,
     Beta,
@@ -28,8 +29,8 @@ impl SuffixKind {
     ];
 }
 
-/// A parsed package version; `Ord` follows the PMS comparison algorithm
-/// (so `1.0`, `1.00` and `1.0-r0` compare equal).
+/// A parsed package version; `Ord`, `Eq`, and `Hash` follow the PMS comparison
+/// algorithm (so `1.0`, `1.00` and `1.0-r0` compare equal and hash identically).
 #[derive(Debug, Clone)]
 pub struct Version {
     text: String,
@@ -49,6 +50,63 @@ impl Version {
     pub fn revision(&self) -> Option<&str> {
         self.revision.as_deref()
     }
+
+    /// The base version string without any `-rN` revision suffix.
+    pub fn without_revision(&self) -> &str {
+        self.text
+            .split_once('-')
+            .map_or(self.text.as_str(), |(base, _)| base)
+    }
+
+    /// Compares two versions according to PMS §3.3 while ignoring revisions.
+    pub fn cmp_without_revision(&self, other: &Self) -> Ordering {
+        let (a, b) = (&self.numbers, &other.numbers);
+        cmp_int(&a[0], &b[0])
+            .then_with(|| {
+                a[1..]
+                    .iter()
+                    .zip(&b[1..])
+                    .map(|(x, y)| cmp_component(x, y))
+                    .find(|o| o.is_ne())
+                    .unwrap_or_else(|| a.len().cmp(&b.len()))
+            })
+            .then_with(|| self.letter.cmp(&other.letter))
+            .then_with(|| cmp_suffixes(&self.suffixes, &other.suffixes))
+    }
+
+    /// Revision-insensitive match for the PMS `~` operator (`~cat/pkg-1.2`).
+    pub fn matches_tilde(&self, base: &Self) -> bool {
+        self.cmp_without_revision(base) == Ordering::Equal
+    }
+
+    /// Version-prefix glob match for the PMS `=*` operator (`=cat/pkg-1.2*`).
+    ///
+    /// Matches Portage `match_from_list` (incl. bug #560466 boundary rule so
+    /// `=cat/pkg-1*` does not match `10`, and `=cat/pkg-1.0_p*` does not match
+    /// `1.0_pre1`).
+    pub fn matches_glob(&self, prefix: &Self) -> bool {
+        let cand = norm_glob_str(&self.text);
+        let pat = norm_glob_str(&prefix.text);
+        let Some(rest) = cand.strip_prefix(pat) else {
+            return false;
+        };
+        let Some(&next) = rest.as_bytes().first() else {
+            return true;
+        };
+        let last = *pat.as_bytes().last().expect("version is non-empty");
+        matches!(next, b'.' | b'_' | b'-') || (last.is_ascii_digit() != next.is_ascii_digit())
+    }
+}
+
+/// Strips redundant leading zeros from the first numeric component while
+/// keeping at least one leading digit (e.g. `01.2` → `1.2`, `00.2` → `0.2`).
+fn norm_glob_str(s: &str) -> &str {
+    let trimmed = s.trim_start_matches('0');
+    if trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        trimmed
+    } else {
+        &s[s.len() - trimmed.len() - 1..]
+    }
 }
 
 fn is_digits(s: &str) -> bool {
@@ -59,10 +117,7 @@ impl FromStr for Version {
     type Err = ParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = |reason| ParseError {
-            input: s.to_owned(),
-            reason,
-        };
+        let err = |reason| ParseError::new(s, reason);
         let (main, revision) = match s.split_once('-') {
             Some((main, rev)) => {
                 let digits = rev.strip_prefix('r').filter(|d| is_digits(d));
@@ -146,22 +201,12 @@ fn cmp_suffixes(a: &[(SuffixKind, String)], b: &[(SuffixKind, String)]) -> Order
 
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
-        let (a, b) = (&self.numbers, &other.numbers);
-        cmp_int(&a[0], &b[0])
-            .then_with(|| {
-                a[1..]
-                    .iter()
-                    .zip(&b[1..])
-                    .map(|(x, y)| cmp_component(x, y))
-                    .find(|o| o.is_ne())
-                    .unwrap_or_else(|| a.len().cmp(&b.len()))
-            })
-            .then_with(|| self.letter.cmp(&other.letter))
-            .then_with(|| cmp_suffixes(&self.suffixes, &other.suffixes))
-            .then_with(|| {
-                let rev = |v: &Self| v.revision.clone().unwrap_or_default();
-                cmp_int(&rev(self), &rev(other))
-            })
+        self.cmp_without_revision(other).then_with(|| {
+            cmp_int(
+                self.revision.as_deref().unwrap_or(""),
+                other.revision.as_deref().unwrap_or(""),
+            )
+        })
     }
 }
 
@@ -179,12 +224,46 @@ impl PartialEq for Version {
 
 impl Eq for Version {}
 
+impl Hash for Version {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.numbers[0].trim_start_matches('0').hash(state);
+        self.numbers.len().hash(state);
+        for comp in &self.numbers[1..] {
+            if comp.starts_with('0') {
+                true.hash(state);
+                comp.trim_end_matches('0').hash(state);
+            } else {
+                false.hash(state);
+                comp.hash(state);
+            }
+        }
+        self.letter.hash(state);
+        self.suffixes.len().hash(state);
+        for (kind, num) in &self.suffixes {
+            kind.hash(state);
+            num.trim_start_matches('0').hash(state);
+        }
+        self.revision
+            .as_deref()
+            .unwrap_or("")
+            .trim_start_matches('0')
+            .hash(state);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::hash_map::DefaultHasher;
 
     fn v(s: &str) -> Version {
         s.parse().unwrap()
+    }
+
+    fn hash_of(ver: &Version) -> u64 {
+        let mut h = DefaultHasher::new();
+        ver.hash(&mut h);
+        h.finish()
     }
 
     /// `version-order.txt` is Portage's own `vercmp` sort of the versions,
@@ -203,6 +282,9 @@ mod tests {
                 for a in ci {
                     for b in cj {
                         assert_eq!(a.cmp(b), i.cmp(&j), "{a} vs {b}");
+                        if i == j {
+                            assert_eq!(hash_of(a), hash_of(b), "hash mismatch: {a} vs {b}");
+                        }
                     }
                 }
             }
@@ -225,6 +307,36 @@ mod tests {
         assert_eq!(ver.as_str(), "1.2.3b_alpha4_p5-r06");
         assert_eq!(ver.to_string(), "1.2.3b_alpha4_p5-r06");
         assert_eq!(ver.revision(), Some("06"));
+        assert_eq!(ver.without_revision(), "1.2.3b_alpha4_p5");
         assert_eq!(v("1").revision(), None);
+        assert_eq!(v("1").without_revision(), "1");
+    }
+
+    #[test]
+    fn tilde_and_glob_matching() {
+        assert!(v("1.0").matches_tilde(&v("1.0")));
+        assert!(v("1.0-r0").matches_tilde(&v("1.0")));
+        assert!(v("1.0-r15").matches_tilde(&v("1.0")));
+        assert!(!v("1.0.0").matches_tilde(&v("1.0")));
+        assert!(!v("1.0_p1").matches_tilde(&v("1.0")));
+        assert!(!v("1.1").matches_tilde(&v("1.0")));
+
+        assert!(v("3.13").matches_glob(&v("3.13")));
+        assert!(v("3.13.0").matches_glob(&v("3.13")));
+        assert!(v("3.13.1-r1").matches_glob(&v("3.13")));
+        assert!(v("3.13_rc1").matches_glob(&v("3.13")));
+        assert!(!v("3.130").matches_glob(&v("3.13")));
+        assert!(!v("3.12.9").matches_glob(&v("3.13")));
+
+        assert!(v("1.0_p").matches_glob(&v("1.0_p")));
+        assert!(v("1.0_p1").matches_glob(&v("1.0_p")));
+        assert!(!v("1.0_pre1").matches_glob(&v("1.0_p")));
+
+        assert!(v("1.2.3").matches_glob(&v("01.2")));
+        assert!(v("001.2.0").matches_glob(&v("01.2")));
+        assert!(!v("1.20").matches_glob(&v("01.2")));
+
+        assert!(v("1.0-r1").matches_glob(&v("1.0-r1")));
+        assert!(!v("1.0-r10").matches_glob(&v("1.0-r1")));
     }
 }

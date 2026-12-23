@@ -1,12 +1,13 @@
-//! `category/package-version` (CPV), parsed like Portage `catpkgsplit`.
+//! `category/package-version` (CPV), parsed like Portage `catpkgsplit`,
+//! plus shared PMS §3.1 identifier validators.
 
 use std::fmt;
 use std::str::FromStr;
 
-use crate::{ParseError, Version};
+use crate::{Cpn, ParseError, Version};
 
 /// A category/package/version triple, e.g. `dev-libs/openssl-3.4.0-r1`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cpv {
     /// Category, e.g. `dev-libs`.
     pub category: String,
@@ -22,6 +23,14 @@ impl Cpv {
         format!("{}/{}", self.category, self.package)
     }
 
+    /// Typed `category/package` (`Cpn`) for this CPV.
+    pub fn cpn(&self) -> Cpn {
+        Cpn {
+            category: self.category.clone(),
+            package: self.package.clone(),
+        }
+    }
+
     /// `package-version` (PMS `PF`), e.g. `openssl-3.4.0-r1`.
     pub fn pf(&self) -> String {
         format!("{}-{}", self.package, self.version)
@@ -29,22 +38,52 @@ impl Cpv {
 }
 
 /// PMS §3.1.1: `[A-Za-z0-9_][A-Za-z0-9+_.-]*`.
-fn valid_category(s: &str) -> bool {
-    valid_name(s, b"+_.-")
+pub(crate) fn valid_category(s: &str) -> bool {
+    valid_ident(s, true, b"+_.-")
 }
 
-/// PMS §3.1.2 charset: `[A-Za-z0-9_][A-Za-z0-9+_-]*`.
-fn valid_name(s: &str, extra: &[u8]) -> bool {
+/// PMS §3.1.2: `[A-Za-z0-9_][A-Za-z0-9+_-]*`, must not end in `-<version>`.
+pub(crate) fn valid_package_name(s: &str) -> bool {
+    let ends_in_version = split_pf(s).is_some_and(|(_, v)| v.parse::<Version>().is_ok());
+    valid_ident(s, true, b"+_-") && !ends_in_version
+}
+
+/// PMS §3.1.3: `[A-Za-z0-9_][A-Za-z0-9+_.-]*`.
+pub(crate) fn valid_slot_name(s: &str) -> bool {
+    valid_ident(s, true, b"+_.-")
+}
+
+/// PMS §3.1.4 / Portage `_useflag_re`: `[A-Za-z0-9][A-Za-z0-9+_@-]*`.
+pub(crate) fn valid_use_flag(s: &str) -> bool {
+    valid_ident(s, false, b"+_@-")
+}
+
+/// PMS §3.1.5 / Portage `_repo_name_re`: `[A-Za-z0-9_][A-Za-z0-9_-]*`.
+pub(crate) fn valid_repo_name(s: &str) -> bool {
+    valid_ident(s, true, b"_-")
+}
+
+/// PMS §3.1.6: `[A-Za-z0-9_][A-Za-z0-9+_.-]*`.
+pub(crate) fn valid_license_name(s: &str) -> bool {
+    valid_ident(s, true, b"+_.-")
+}
+
+/// PMS §3.1.7: `[A-Za-z0-9_][A-Za-z0-9_-]*`.
+pub(crate) fn valid_keyword_arch(s: &str) -> bool {
+    valid_ident(s, true, b"_-")
+}
+
+fn valid_ident(s: &str, allow_leading_underscore: bool, extra: &[u8]) -> bool {
     let mut bytes = s.bytes();
     bytes
         .next()
-        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        .is_some_and(|b| b.is_ascii_alphanumeric() || (allow_leading_underscore && b == b'_'))
         && bytes.all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }
 
 /// Splits `pf` into `(pn, version)`: the version is the last `-` token, plus
 /// the one before it when the last is `rN`.
-fn split_pf(pf: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_pf(pf: &str) -> Option<(&str, &str)> {
     let (rest, last) = pf.rsplit_once('-')?;
     let is_rev = |t: &str| {
         t.strip_prefix('r')
@@ -62,19 +101,14 @@ impl FromStr for Cpv {
     type Err = ParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = |reason| ParseError {
-            input: s.to_owned(),
-            reason,
-        };
+        let err = |reason| ParseError::new(s, reason);
         let (category, pf) = s.split_once('/').ok_or(err("missing category"))?;
         if !valid_category(category) {
             return Err(err("invalid category"));
         }
         let (package, version) = split_pf(pf).ok_or(err("missing version"))?;
         let version: Version = version.parse().map_err(|_| err("invalid version"))?;
-        // PMS §3.1.2: a name must not end in `-<something that is a version>`.
-        let ends_in_version = split_pf(package).is_some_and(|(_, v)| v.parse::<Version>().is_ok());
-        if !valid_name(package, b"+_-") || ends_in_version {
+        if !valid_package_name(package) {
             return Err(err("invalid package name"));
         }
         Ok(Self {
@@ -126,6 +160,7 @@ mod tests {
     fn cp_pf_and_ordering() {
         let a: Cpv = "dev-libs/openssl-3.4.0-r1".parse().unwrap();
         assert_eq!(a.cp(), "dev-libs/openssl");
+        assert_eq!(a.cpn(), "dev-libs/openssl".parse().unwrap());
         assert_eq!(a.pf(), "openssl-3.4.0-r1");
         let b: Cpv = "dev-libs/openssl-3.10".parse().unwrap();
         assert!(a < b);
