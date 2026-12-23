@@ -191,6 +191,17 @@ fn weave_parses_solver_and_execution_flags() {
     assert!(dry.request.update && dry.request.deep && dry.request.newuse);
     assert_eq!(dry.request.targets, ["@system"]);
 
+    // `-p` and `-a` after `--` must still be honored (never silently start a live merge!).
+    let post_pretend = weave("weave -- -pv @world").unwrap();
+    assert!(post_pretend.exec.dry_run && !post_pretend.ask);
+    assert_eq!(post_pretend.request.targets, ["@world"]);
+
+    let post_ask = weave("weave -- -auDN @world").unwrap();
+    assert!(post_ask.ask && !post_ask.exec.dry_run && post_ask.request.update);
+
+    let post_both = weave("weave -- -apv @world").unwrap();
+    assert!(post_both.exec.dry_run && !post_both.ask);
+
     for (line, needle) in [
         ("weave", "nothing to weave"),
         ("weave -- -uDN", "nothing to weave"),

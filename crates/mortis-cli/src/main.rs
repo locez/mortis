@@ -114,7 +114,11 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     let mut plan = SolverEngine::resolve_loaded(&data, &args.request);
     plan.stats.load_ms = load_ms;
     if !plan.is_resolved() {
-        resolve_out::render(&plan, args.output != Output::Human)?;
+        match args.output {
+            Output::Human => resolve_out::render(&plan, false)?,
+            Output::Json => resolve_out::render(&plan, true)?,
+            Output::Ndjson => weave_out::unsat_ndjson(&plan),
+        }
         return Ok(1);
     }
     if args.output == Output::Human && (args.ask || args.exec.dry_run) {
@@ -141,7 +145,8 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     }
 
     args.exec.run_tests |= data.config.features.contains("test");
-    let needs_verifier = plan.actions.iter().any(|a| a.kind == ActionKind::Binpkg);
+    let needs_verifier =
+        !args.exec.dry_run && plan.actions.iter().any(|a| a.kind == ActionKind::Binpkg);
     let world_targets = explicit_world_targets(&args.request.targets);
     let caps = wiring::weave_capabilities(
         &data.config,

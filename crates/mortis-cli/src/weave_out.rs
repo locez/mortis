@@ -409,6 +409,11 @@ fn format_summary(report: &ExecReport) -> String {
     )
 }
 
+/// Emits a single-line NDJSON UNSAT event on stdout.
+pub(crate) fn unsat_ndjson(plan: &mortis_plan::ResolvePlan) {
+    Ndjson::line(&json!({"event": "unsat", "plan": plan}));
+}
+
 fn format_failure(item: &ExecItemReport) -> String {
     let mut buf = format!("!!! FAILED: {}\n", item.cpv);
     if let Some(msg) = &item.message {
@@ -416,7 +421,12 @@ fn format_failure(item: &ExecItemReport) -> String {
     }
     if let Some(path) = &item.log_path {
         buf.push_str(&format!("    build log: {}\n", path.display()));
-        if let Some(tail) = read_log_tail(path, LOG_TAIL_LINES) {
+        let path_str = path.to_string_lossy();
+        let already_embedded = item
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("--- last ") || m.contains(path_str.as_ref()));
+        if !already_embedded && let Some(tail) = read_log_tail(path, LOG_TAIL_LINES) {
             buf.push_str("    --- last log lines ---\n");
             for line in tail {
                 buf.push_str("    | ");
@@ -524,13 +534,30 @@ mod tests {
             message: Some("compile phase exited 1".into()),
         };
         let text = format_failure(&failed);
-        let _ = fs::remove_file(&log);
         assert!(text.contains("!!! FAILED: app-misc/broken-1.0"), "{text}");
         assert!(
             text.contains("line-11") && text.contains("line-50"),
             "{text}"
         );
         assert!(!text.contains("line-10\n"), "{text}");
+
+        // When message already embeds the runner's log tail, do not duplicate it.
+        let mut embedded = failed.clone();
+        embedded.message = Some(format!(
+            "exit 1\n--- last 40 lines of {} ---\nline-50",
+            log.display()
+        ));
+        let embedded_text = format_failure(&embedded);
+        let _ = fs::remove_file(&log);
+        assert!(
+            !embedded_text.contains("--- last log lines ---"),
+            "{embedded_text}"
+        );
+        assert_eq!(
+            embedded_text.matches("line-50").count(),
+            1,
+            "{embedded_text}"
+        );
 
         let summary_report = ExecReport {
             schema_version: SCHEMA_VERSION,

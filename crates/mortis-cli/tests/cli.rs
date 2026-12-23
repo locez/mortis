@@ -701,6 +701,30 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
     let plan = ResolvePlan::from_json(std::str::from_utf8(&unsat.stdout).unwrap()).unwrap();
     assert_eq!(plan.status, ResolveStatus::Unsat);
 
+    // 4b. UNSAT under weave --ndjson emits a single valid NDJSON line.
+    let unsat_nd = run(
+        &[
+            "weave",
+            "--dry-run",
+            "--ndjson",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "app-misc/nope",
+        ],
+        None,
+    );
+    assert_eq!(unsat_nd.status.code(), Some(1));
+    let nd_text = String::from_utf8(unsat_nd.stdout).unwrap();
+    let nd_lines: Vec<&str> = nd_text.lines().collect();
+    assert_eq!(nd_lines.len(), 1, "expected 1 NDJSON line: {nd_text}");
+    let nd_val: Value = serde_json::from_str(nd_lines[0]).unwrap();
+    assert_eq!(nd_val["event"], "unsat");
+    assert_eq!(nd_val["plan"]["status"], "unsat");
+
     // 5. `--ask` refuses to proceed without an interactive TTY.
     let non_tty = run(
         &[

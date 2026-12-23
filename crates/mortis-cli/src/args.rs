@@ -543,7 +543,7 @@ fn parse_solver_tokens(
             }
             Long("json") if allow_meta => set_output(&mut output, Output::Json)?,
             Long("ndjson") if is_weave => set_output(&mut output, Output::Ndjson)?,
-            Short('a') | Long("ask") if is_weave => ask = true,
+            Short('a') | Long("ask") if started_as_weave => ask = true,
             Long("dry-run") if is_weave => exec.dry_run = true,
             Short('j') | Long("jobs") if is_weave => exec.jobs = count(&mut parser, "jobs")?,
             Long("fetch-jobs") if is_weave => {
@@ -557,7 +557,7 @@ fn parse_solver_tokens(
                 exec.keep_going = opt_yes_no(&mut parser, "keep-going")?;
             }
             Short('p') | Long("pretend") => {
-                if is_weave {
+                if started_as_weave {
                     exec.dry_run = true;
                 }
             }
