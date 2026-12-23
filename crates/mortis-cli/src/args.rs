@@ -466,15 +466,27 @@ enum SolverParse {
 fn parse_solver_tokens(
     mut parser: lexopt::Parser,
     mut paths: NativePaths,
-    mode: SolverMode,
+    mut mode: SolverMode,
 ) -> Result<SolverParse, lexopt::Error> {
-    let allow_meta = mode != SolverMode::NativeFetch;
-    let is_weave = mode == SolverMode::Weave;
+    let started_as_weave = mode == SolverMode::Weave;
     let mut req = ResolveRequest::default();
     let mut exec = ExecOptions::default();
     let mut ask = false;
     let mut output = Output::Human;
-    while let Some(arg) = parser.next()? {
+    loop {
+        if mode == SolverMode::Weave
+            && let Some(mut raw) = parser.try_raw_args()
+            && raw.next_if(|t| t == "--").is_some()
+        {
+            // Allow `mortis weave --dry-run -- -uDN @world` (matching `mortis fetch --native -- ...`).
+            let rest: Vec<OsString> = raw.collect();
+            parser = lexopt::Parser::from_args(rest);
+            mode = SolverMode::NativeFetch;
+            continue;
+        }
+        let Some(arg) = parser.next()? else { break };
+        let allow_meta = mode != SolverMode::NativeFetch;
+        let is_weave = mode == SolverMode::Weave;
         match arg {
             Short('h') | Long("help") if allow_meta => return Ok(SolverParse::Help),
             Short('V') | Long("version") if allow_meta => return Ok(SolverParse::Version),
@@ -560,7 +572,7 @@ fn parse_solver_tokens(
         }
     }
     if req.targets.is_empty() {
-        let noun = if is_weave { "weave" } else { "resolve" };
+        let noun = if started_as_weave { "weave" } else { "resolve" };
         return Err(format!("nothing to {noun}: give package atoms or sets (e.g. @world)").into());
     }
     Ok(SolverParse::Ready(ParsedSolver {
@@ -762,9 +774,11 @@ mod tests {
         assert!(w.request.update && w.request.deep && w.request.newuse);
         assert_eq!(w.request.targets, ["@world"]);
 
-        // `-p` / `--dry-run` disables `--ask`.
-        let dry = weave("weave -ap --ndjson @system").unwrap();
+        // `-p` / `--dry-run` disables `--ask`; `--` separates weave flags from emerge solver flags.
+        let dry = weave("weave -ap --ndjson -- -uDN @system").unwrap();
         assert!(dry.exec.dry_run && !dry.ask && dry.output == Output::Ndjson);
+        assert!(dry.request.update && dry.request.deep && dry.request.newuse);
+        assert_eq!(dry.request.targets, ["@system"]);
 
         for (line, needle) in [
             ("weave", "nothing to weave"),
