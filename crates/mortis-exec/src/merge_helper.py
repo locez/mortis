@@ -1,9 +1,15 @@
-"""Audited Phase 3A Portage 3.0.83 serialized merge helper for mortis-exec.
+"""Audited Portage 3.0.83 serialized merge helper for mortis-exec.
 
 Protocol:
-  python3 -c <script> <merge-ebuild|merge-binpkg|unmerge|finalize-wave>
-  stdin:  JSON object with command parameters
-  stdout: single JSON object {"ok": bool, "notices": [str], "error": str?}
+  Single-shot:
+    python3 -c <script> <merge-ebuild|merge-binpkg|unmerge|finalize-wave>
+    stdin:  JSON object with command parameters
+    stdout: single JSON object {"ok": bool, "notices": [str], "error": str?}
+
+  Persistent daemon (warm portage import + db + bintree across an entire wave):
+    python3 -c <script> daemon
+    stdin:  newline-delimited JSON objects {"cmd": "...", ...} ("quit" exits 0)
+    stdout: one JSON line per request {"ok": bool, "notices": [str], "error": str?}
 
 All Portage console chatter is redirected to stderr before importing portage
 so stdout remains strictly machine-readable JSON.
@@ -14,6 +20,8 @@ import os
 import shutil
 import signal
 import sys
+
+_bintree_populated = False
 
 
 def _setup_io():
@@ -51,6 +59,7 @@ def _import_portage():
 
 
 def _ensure_repo_in_portdb(portage, ebuild_path):
+    global _bintree_populated
     ebuild = portage.normalize_path(os.path.abspath(ebuild_path))
     ebuild_portdir = os.path.realpath(
         os.path.dirname(os.path.dirname(os.path.dirname(ebuild)))
@@ -64,6 +73,7 @@ def _ensure_repo_in_portdb(portage, ebuild_path):
             f"{prev} {shlex.quote(ebuild_portdir)}".strip()
         )
         portage._reset_legacy_globals()
+        _bintree_populated = False
     return ebuild, ebuild_portdir
 
 
@@ -223,6 +233,7 @@ def _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args):
 
 
 def _cmd_merge_binpkg(portage, req):
+    global _bintree_populated
     from portage.binpkg import get_binpkg_format
     from portage.util._async.SchedulerInterface import SchedulerInterface
     from portage.util._eventloop.global_event_loop import global_event_loop
@@ -253,7 +264,9 @@ def _cmd_merge_binpkg(portage, req):
     pkg_real = os.path.realpath(pkg_path)
     if pkg_real.startswith(pkgdir_real + os.sep):
         try:
-            bintree.populate()
+            if not _bintree_populated:
+                bintree.populate()
+                _bintree_populated = True
             bintree.inject(
                 cpv_in,
                 current_pkg_path=pkg_path,
@@ -495,6 +508,78 @@ def _count_cfg_updates(eroot, config_protect):
     return total
 
 
+def _handlers():
+    return {
+        "merge-ebuild": _cmd_merge_ebuild,
+        "merge-binpkg": _cmd_merge_binpkg,
+        "unmerge": _cmd_unmerge,
+        "finalize-wave": _cmd_finalize_wave,
+    }
+
+
+def _flush_logs():
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _close_event_loop():
+    try:
+        from portage.util._eventloop.global_event_loop import global_event_loop
+
+        global_event_loop().close()
+    except Exception:
+        pass
+
+
+def _run_daemon(out):
+    portage = _import_portage()
+    handlers = _handlers()
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            return 0
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            cmd = req.get("cmd")
+            if cmd == "quit":
+                _flush_logs()
+                _emit(out, {"ok": True, "notices": []})
+                return 0
+            handler = handlers.get(cmd)
+            if handler is None:
+                _flush_logs()
+                _emit(
+                    out,
+                    {"ok": False, "notices": [], "error": f"unknown cmd: {cmd}"},
+                )
+                continue
+            ok, notices, err = handler(portage, req)
+            payload = {"ok": bool(ok), "notices": notices}
+            if err:
+                payload["error"] = err
+            _flush_logs()
+            _emit(out, payload)
+        except Exception as exc:
+            _flush_logs()
+            _emit(
+                out,
+                {
+                    "ok": False,
+                    "notices": [],
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+
+
 def main():
     out = _setup_io()
     _ignore_termination_signals()
@@ -503,16 +588,12 @@ def main():
         return 2
     cmd = sys.argv[1]
     try:
+        if cmd == "daemon":
+            return _run_daemon(out)
         req = json.loads(sys.stdin.read() or "{}")
         _apply_roots(req)
         portage = _import_portage()
-        handlers = {
-            "merge-ebuild": _cmd_merge_ebuild,
-            "merge-binpkg": _cmd_merge_binpkg,
-            "unmerge": _cmd_unmerge,
-            "finalize-wave": _cmd_finalize_wave,
-        }
-        handler = handlers.get(cmd)
+        handler = _handlers().get(cmd)
         if handler is None:
             _emit(out, {"ok": False, "notices": [], "error": f"unknown cmd: {cmd}"})
             return 2
@@ -520,18 +601,15 @@ def main():
         payload = {"ok": bool(ok), "notices": notices}
         if err:
             payload["error"] = err
+        _flush_logs()
         _emit(out, payload)
         return 0 if ok else 1
     except Exception as exc:
+        _flush_logs()
         _emit(out, {"ok": False, "notices": [], "error": f"{type(exc).__name__}: {exc}"})
         return 1
     finally:
-        try:
-            from portage.util._eventloop.global_event_loop import global_event_loop
-
-            global_event_loop().close()
-        except Exception:
-            pass
+        _close_event_loop()
 
 
 if __name__ == "__main__":

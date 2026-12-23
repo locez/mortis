@@ -11,10 +11,11 @@
 //!   `package.env`).
 //! - [`jobserver`]: pure-Rust Linux FIFO jobserver (`MAKEFLAGS` +
 //!   `SANDBOX_WRITE` + RAII & Cordis `Journal` teardown).
-//! - [`portage_runner`]: Phase 3A Portage 3.0.83 [`PortageBuildRunner`]
-//!   (`ebuild clean..install`, never `merge`/`qmerge`) and
-//!   [`PortageMergeProvider`] (serialized `dblink.merge`, binpkg, unmerge, and
-//!   coalesced `finalize_wave`).
+//! - [`portage_runner`]: Portage 3.0.83 [`PortageBuildRunner`]
+//!   (`ebuild clean..install`, never `merge`/`qmerge`).
+//! - [`portage_merge`]: persistent Portage 3.0.83 [`PortageMergeProvider`]
+//!   daemon (serialized `dblink.merge`, binpkg, unmerge, and coalesced
+//!   `finalize_wave`).
 //! - [`emerge_log`]: Portage-compatible `/var/log/emerge.log` writer for
 //!   `qlop` / `genlop` / `emlop` observability (injected as an optional Cordis
 //!   capability; disabled on `--dry-run`).
@@ -25,6 +26,7 @@ pub mod admission;
 pub mod emerge_log;
 pub mod jobserver;
 mod plan_dag;
+pub mod portage_merge;
 pub mod portage_runner;
 pub mod scheduler;
 pub mod seam;
@@ -37,10 +39,8 @@ pub use admission::{
 pub use emerge_log::EmergeLog;
 pub use jobserver::FifoJobserver;
 pub use plan_dag::{is_toolchain_cpv, needs_merge_wait};
-pub use portage_runner::{
-    PortageBuildRunner, PortageMergeConfig, PortageMergeProvider, PortageRunnerConfig,
-    build_phase_args,
-};
+pub use portage_merge::{PortageMergeConfig, PortageMergeProvider};
+pub use portage_runner::{PortageBuildRunner, PortageRunnerConfig, build_phase_args};
 pub use scheduler::Scheduler;
 pub use seam::{
     ActionFetcher, BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError,

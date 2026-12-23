@@ -1,17 +1,14 @@
-//! Portage 3.0.83 Phase 3A providers for [`BuildRunner`] and [`MergeProvider`].
+//! Portage 3.0.83 [`BuildRunner`] invoking `ebuild` for phases up to `install`.
 //!
-//! - [`PortageBuildRunner`]: delegates upfront `pkg_pretend` (only when
-//!   `"pretend"` is in `defined_phases`) and parallel source builds to
-//!   `ebuild <path> clean setup unpack prepare configure compile [test] install`
-//!   (**never** `ebuild merge` / `qmerge`!), capturing stdout+stderr into a
-//!   per-package build log and reporting path + last 40 lines on failure.
-//! - [`PortageMergeProvider`]: delegates serialized `merge_ebuild`,
-//!   `merge_binpkg`, `unmerge`, and `finalize_wave` (`env-update`, `ldconfig`,
-//!   `@world`, `elog`) to an embedded, audited Python helper (`merge_helper.py`)
-//!   calling Portage 3.0.83's native `portage.merge` (`dblink.merge`),
-//!   `portage.unmerge`, `portage.gpkg`, and `portage.env_update`.
+//! Delegates upfront `pkg_pretend` (only when `"pretend"` is in
+//! `defined_phases`) and parallel source builds to
+//! `ebuild <path> clean setup unpack prepare configure compile [test] install`
+//! (**never** `ebuild merge` / `qmerge`!), capturing stdout+stderr into a
+//! per-package build log and reporting path + last 40 lines on failure.
+//!
+//! Serialized merge types ([`PortageMergeConfig`], [`PortageMergeProvider`])
+//! live in [`crate::portage_merge`] and are re-exported here for convenience.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,17 +18,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::admission::portage_tmpdir_for_pkg;
-use crate::seam::{
-    BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, MergeOutcome,
-    MergeProvider, MergedSummary, StagedBuild,
-};
-
-/// Embedded Phase 3A Portage 3.0.83 merge helper script.
-const MERGE_HELPER_PY: &str = include_str!("merge_helper.py");
+pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
+use crate::seam::{BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, StagedBuild};
 
 /// Number of trailing log lines included in [`ExecError::Build::message`].
 pub const FAILURE_LOG_TAIL_LINES: usize = 40;
@@ -312,234 +303,6 @@ impl BuildRunner for PortageBuildRunner {
     }
 }
 
-/// Configuration for [`PortageMergeProvider`].
-#[derive(Debug, Clone)]
-pub struct PortageMergeConfig {
-    /// Python 3 interpreter carrying the `portage` module (default `"python3"`).
-    pub python_bin: PathBuf,
-    /// `PORTAGE_CONFIGROOT`.
-    pub config_root: PathBuf,
-    /// Target `ROOT`.
-    pub root: PathBuf,
-    /// Per-binhost `verify-signature` policy from `binrepos.conf` (`binhost -> policy`).
-    pub binrepo_verify_signature: BTreeMap<String, Option<bool>>,
-}
-
-impl PortageMergeConfig {
-    /// Derives merge helper settings from a loaded [`PortageConfig`].
-    pub fn from_config(config: &PortageConfig) -> Self {
-        let binrepo_verify_signature = config
-            .binrepos
-            .iter()
-            .map(|b| (b.name.clone(), b.verify_signature))
-            .collect();
-        Self {
-            python_bin: PathBuf::from("python3"),
-            config_root: config.config_root.clone(),
-            root: config.root.clone(),
-            binrepo_verify_signature,
-        }
-    }
-}
-
-/// Phase 3A serialized [`MergeProvider`] backed by Portage 3.0.83's native
-/// `dblink.merge` / `gpkg` / `unmerge` / `env_update` via embedded Python helper.
-#[derive(Debug, Clone)]
-pub struct PortageMergeProvider {
-    config: PortageMergeConfig,
-}
-
-impl PortageMergeProvider {
-    /// Creates a merge provider from explicit [`PortageMergeConfig`].
-    pub fn new(config: PortageMergeConfig) -> Self {
-        Self { config }
-    }
-
-    /// Creates a merge provider from a loaded [`PortageConfig`].
-    pub fn from_config(config: &PortageConfig) -> Self {
-        Self::new(PortageMergeConfig::from_config(config))
-    }
-
-    async fn invoke_helper(
-        &self,
-        subcommand: &str,
-        cpv_label: &str,
-        payload: serde_json::Value,
-    ) -> Result<Vec<String>, ExecError> {
-        let mut cmd = Command::new(&self.config.python_bin);
-        cmd.arg("-c")
-            .arg(MERGE_HELPER_PY)
-            .arg(subcommand)
-            .env("PORTAGE_CONFIGROOT", &self.config.config_root)
-            .env("ROOT", &self.config.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Isolate helper into its own process group so terminal Ctrl-C
-            // (SIGINT) cannot interrupt dblink.merge/unmerge mid-transaction.
-            .process_group(0);
-
-        let mut child = cmd.spawn().map_err(|e| ExecError::Merge {
-            cpv: cpv_label.to_owned(),
-            message: format!(
-                "failed to spawn {} for {subcommand}: {e}",
-                self.config.python_bin.display()
-            ),
-        })?;
-
-        let body = serde_json::to_vec(&payload).map_err(|e| ExecError::Merge {
-            cpv: cpv_label.to_owned(),
-            message: format!("serialize helper request: {e}"),
-        })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&body).await.map_err(ExecError::Io)?;
-            drop(stdin);
-        }
-
-        let output = child.wait_with_output().await.map_err(ExecError::Io)?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(stdout.trim()).unwrap_or(serde_json::Value::Null);
-        let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-        let notices: Vec<String> = parsed
-            .get("notices")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if output.status.success() && ok {
-            Ok(notices)
-        } else {
-            let err_msg = parsed
-                .get("error")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    let tail = tail_str(&stderr, FAILURE_LOG_TAIL_LINES);
-                    if tail.is_empty() {
-                        format!(
-                            "merge_helper {subcommand} failed with status {:?}",
-                            output.status.code()
-                        )
-                    } else {
-                        format!("merge_helper {subcommand} failed:\n{tail}")
-                    }
-                });
-            Err(ExecError::Merge {
-                cpv: cpv_label.to_owned(),
-                message: err_msg,
-            })
-        }
-    }
-}
-
-impl MergeProvider for PortageMergeProvider {
-    fn merge_ebuild<'a>(
-        &'a self,
-        staged: &'a StagedBuild,
-    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
-        Box::pin(async move {
-            let t0 = Instant::now();
-            let payload = serde_json::json!({
-                "cpv": staged.cpv,
-                "slot": staged.slot,
-                "ebuild_path": staged.ebuild_path,
-                "image_dir": staged.image_dir,
-                "build_dir": staged.build_dir,
-                "log_path": staged.log_path,
-                "config_root": self.config.config_root,
-                "root": self.config.root,
-            });
-            let notices = self
-                .invoke_helper("merge-ebuild", &staged.cpv, payload)
-                .await?;
-            Ok(MergeOutcome {
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                notices,
-            })
-        })
-    }
-
-    fn merge_binpkg<'a>(
-        &'a self,
-        task: &'a BinpkgMergeTask,
-    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
-        Box::pin(async move {
-            let t0 = Instant::now();
-            let verify_signature = task
-                .repo
-                .as_deref()
-                .and_then(|r| self.config.binrepo_verify_signature.get(r).copied())
-                .flatten();
-            let payload = serde_json::json!({
-                "cpv": task.cpv,
-                "slot": task.slot,
-                "pkg_path": task.pkg_path,
-                "build_id": task.build_id,
-                "repo": task.repo,
-                "verify_signature": verify_signature,
-                "config_root": self.config.config_root,
-                "root": self.config.root,
-            });
-            let notices = self
-                .invoke_helper("merge-binpkg", &task.cpv, payload)
-                .await?;
-            Ok(MergeOutcome {
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                notices,
-            })
-        })
-    }
-
-    fn unmerge<'a>(
-        &'a self,
-        cpv: &'a str,
-        reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
-        Box::pin(async move {
-            let payload = serde_json::json!({
-                "cpv": cpv,
-                "reason": reason,
-                "config_root": self.config.config_root,
-                "root": self.config.root,
-            });
-            let _ = self.invoke_helper("unmerge", cpv, payload).await?;
-            Ok(())
-        })
-    }
-
-    fn finalize_wave<'a>(
-        &'a self,
-        merged: &'a [MergedSummary],
-    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
-        Box::pin(async move {
-            let items: Vec<serde_json::Value> = merged
-                .iter()
-                .map(|m| {
-                    serde_json::json!({
-                        "cpv": m.cpv,
-                        "slot": m.slot,
-                        "record_world": m.record_world,
-                        "world_atom": m.world_atom,
-                    })
-                })
-                .collect();
-            let payload = serde_json::json!({
-                "merged": items,
-                "config_root": self.config.config_root,
-                "root": self.config.root,
-            });
-            self.invoke_helper("finalize-wave", "wave", payload).await
-        })
-    }
-}
-
 /// Reads the last `max_lines` lines from a build log file.
 pub fn read_log_tail(path: &Path, max_lines: usize) -> String {
     let Ok(text) = fs::read_to_string(path) else {
@@ -598,79 +361,6 @@ mod tests {
         assert_eq!(lines.len(), 40);
         assert_eq!(lines[0], "line-21");
         assert_eq!(lines[39], "line-60");
-    }
-
-    #[test]
-    fn embedded_merge_helper_has_cleanup_elog_signal_and_binpkg_guards() {
-        assert!(MERGE_HELPER_PY.contains("def _cmd_merge_ebuild"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_merge_binpkg"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_unmerge"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_finalize_wave"));
-        assert!(MERGE_HELPER_PY.contains("portage.merge("));
-        assert!(MERGE_HELPER_PY.contains("portage.unmerge("));
-        assert!(MERGE_HELPER_PY.contains("portage.env_update("));
-        assert!(MERGE_HELPER_PY.contains("signal.SIG_IGN"));
-        assert!(MERGE_HELPER_PY.contains("portage.elog.elog_process"));
-        assert!(MERGE_HELPER_PY.contains("\"noclean\" not in settings.features"));
-        assert!(MERGE_HELPER_PY.contains("bintree.populate()"));
-        assert!(MERGE_HELPER_PY.contains("allocated_pkg_path=pkg_path"));
-        assert!(MERGE_HELPER_PY.contains("verify_signature"));
-    }
-
-    #[test]
-    fn merge_provider_isolates_child_process_group_and_forwards_verify_signature() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-merge-pgid-test-{}-{}",
-            std::process::id(),
-            LOG_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let fake_py = dir.join("fake-py.sh");
-        let payload_out = dir.join("payload.json");
-        let script = format!(
-            "#!/bin/sh\ncat > \"{}\"\n\
-             PGID=$(ps -o pgid= -p $$ | tr -d ' ')\n\
-             printf '{{\"ok\":true,\"notices\":[\"pid=%s pgid=%s\"]}}\\n' \"$$\" \"$PGID\"\n",
-            payload_out.display()
-        );
-        fs::write(&fake_py, script).unwrap();
-        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut verify_map = BTreeMap::new();
-        verify_map.insert("local-unsigned".to_owned(), Some(false));
-        let provider = PortageMergeProvider::new(PortageMergeConfig {
-            python_bin: fake_py,
-            config_root: dir.join("cfg"),
-            root: dir.join("root"),
-            binrepo_verify_signature: verify_map,
-        });
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let outcome = rt
-            .block_on(provider.merge_binpkg(&BinpkgMergeTask {
-                cpv: "app-misc/bin-1.0".into(),
-                slot: "0".into(),
-                pkg_path: dir.join("bin-1.0.gpkg.tar"),
-                build_id: Some(1),
-                repo: Some("local-unsigned".into()),
-            }))
-            .unwrap();
-        assert_eq!(outcome.notices.len(), 1);
-        let note = &outcome.notices[0];
-        let mut parts = note.split_whitespace();
-        let pid = parts.next().unwrap().strip_prefix("pid=").unwrap();
-        let pgid = parts.next().unwrap().strip_prefix("pgid=").unwrap();
-        assert_eq!(pid, pgid, "merge helper must run in its own process group");
-
-        let sent: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&payload_out).unwrap()).unwrap();
-        assert_eq!(sent["verify_signature"], serde_json::Value::Bool(false));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

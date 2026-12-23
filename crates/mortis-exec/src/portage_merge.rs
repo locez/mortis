@@ -1,0 +1,586 @@
+//! Persistent Portage 3.0.83 [`MergeProvider`] backed by an embedded Python
+//! daemon (`merge_helper.py daemon`).
+//!
+//! Lazily spawns a single process-group-isolated `python3 -c <helper> daemon`
+//! on the first merge/unmerge request so `portage`, `vartree`, `bintree`,
+//! `portdb`, and `global_event_loop()` stay warm across an entire wave instead
+//! of paying Python + Portage startup per package. Child `stderr` is drained
+//! continuously into a bounded ring buffer (preventing pipe deadlocks while
+//! preserving trailing diagnostic lines on failure), and the daemon is shut
+//! down cleanly via `{"cmd":"quit"}` after `finalize_wave` (or on drop).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use mortis_store::config::PortageConfig;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use crate::portage_runner::FAILURE_LOG_TAIL_LINES;
+use crate::seam::{
+    BinpkgMergeTask, BoxFuture, ExecError, MergeOutcome, MergeProvider, MergedSummary, StagedBuild,
+};
+
+/// Embedded Portage 3.0.83 merge helper script (supports single-shot & `daemon`).
+const MERGE_HELPER_PY: &str = include_str!("merge_helper.py");
+
+/// Maximum trailing child `stderr` lines retained per request in the ring buffer.
+const STDERR_RING_CAP: usize = 200;
+
+/// Grace period waiting for the daemon to exit cleanly after `{"cmd":"quit"}`.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configuration for [`PortageMergeProvider`].
+#[derive(Debug, Clone)]
+pub struct PortageMergeConfig {
+    /// Python 3 interpreter carrying the `portage` module (default `"python3"`).
+    pub python_bin: PathBuf,
+    /// `PORTAGE_CONFIGROOT`.
+    pub config_root: PathBuf,
+    /// Target `ROOT`.
+    pub root: PathBuf,
+    /// Per-binhost `verify-signature` policy from `binrepos.conf` (`binhost -> policy`).
+    pub binrepo_verify_signature: BTreeMap<String, Option<bool>>,
+}
+
+impl PortageMergeConfig {
+    /// Derives merge helper settings from a loaded [`PortageConfig`].
+    pub fn from_config(config: &PortageConfig) -> Self {
+        let binrepo_verify_signature = config
+            .binrepos
+            .iter()
+            .map(|b| (b.name.clone(), b.verify_signature))
+            .collect();
+        Self {
+            python_bin: PathBuf::from("python3"),
+            config_root: config.config_root.clone(),
+            root: config.root.clone(),
+            binrepo_verify_signature,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StderrRing {
+    lines: VecDeque<String>,
+    seq: u64,
+}
+
+impl StderrRing {
+    fn push(&mut self, line: String) {
+        if self.lines.len() >= STDERR_RING_CAP {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line);
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    fn tail(&self, max_lines: usize) -> String {
+        if max_lines == 0 || self.lines.is_empty() {
+            return String::new();
+        }
+        let skip = self.lines.len().saturating_sub(max_lines);
+        let mut out = String::new();
+        for (idx, line) in self.lines.iter().skip(skip).enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+struct MergeWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_buf: Arc<StdMutex<StderrRing>>,
+    stderr_task: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for MergeWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeWorker")
+            .field("pid", &self.child.id())
+            .finish()
+    }
+}
+
+impl Drop for MergeWorker {
+    fn drop(&mut self) {
+        // Closing stdin signals EOF to an idle daemon; `kill_on_drop(true)`
+        // ensures no orphan child process survives drop.
+        let _ = self.stdin.take();
+        self.stderr_task.abort();
+    }
+}
+
+impl MergeWorker {
+    fn spawn(
+        config: &PortageMergeConfig,
+        subcommand: &str,
+        cpv_label: &str,
+    ) -> Result<Self, ExecError> {
+        let mut cmd = Command::new(&config.python_bin);
+        cmd.arg("-c")
+            .arg(MERGE_HELPER_PY)
+            .arg("daemon")
+            .env("PORTAGE_CONFIGROOT", &config.config_root)
+            .env("ROOT", &config.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Isolate daemon into its own process group so terminal Ctrl-C
+            // (SIGINT) cannot interrupt dblink.merge/unmerge mid-transaction.
+            .process_group(0)
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| ExecError::Merge {
+            cpv: cpv_label.to_owned(),
+            message: format!(
+                "failed to spawn {} daemon for {subcommand}: {e}",
+                config.python_bin.display()
+            ),
+        })?;
+
+        let stdin = child.stdin.take().ok_or_else(|| ExecError::Merge {
+            cpv: cpv_label.to_owned(),
+            message: "merge daemon missing stdin pipe".to_owned(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| ExecError::Merge {
+            cpv: cpv_label.to_owned(),
+            message: "merge daemon missing stdout pipe".to_owned(),
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| ExecError::Merge {
+            cpv: cpv_label.to_owned(),
+            message: "merge daemon missing stderr pipe".to_owned(),
+        })?;
+
+        let stderr_buf = Arc::new(StdMutex::new(StderrRing::default()));
+        let bg_buf = Arc::clone(&stderr_buf);
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&raw)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_owned();
+                        if let Ok(mut ring) = bg_buf.lock() {
+                            ring.push(line);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            stderr_buf,
+            stderr_task,
+        })
+    }
+
+    fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    fn clear_stderr(&self) {
+        if let Ok(mut ring) = self.stderr_buf.lock() {
+            ring.clear();
+        }
+    }
+
+    fn stderr_seq(&self) -> u64 {
+        self.stderr_buf.lock().map(|r| r.seq).unwrap_or(0)
+    }
+
+    fn stderr_tail(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|r| r.tail(FAILURE_LOG_TAIL_LINES))
+            .unwrap_or_default()
+    }
+
+    /// Gives the background stderr drainer a brief window to consume any bytes
+    /// already flushed into the OS pipe before formatting a fallback error tail.
+    async fn settle_stderr_tail(&self) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let mut last_seq = self.stderr_seq();
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let cur_seq = self.stderr_seq();
+            if cur_seq == last_seq {
+                break;
+            }
+            last_seq = cur_seq;
+        }
+        self.stderr_tail()
+    }
+
+    async fn send_request_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "merge daemon stdin already closed",
+            ));
+        };
+        stdin.write_all(line).await?;
+        stdin.flush().await
+    }
+
+    async fn read_response_line(&mut self) -> std::io::Result<Option<String>> {
+        let mut raw = Vec::new();
+        let n = self.stdout.read_until(b'\n', &mut raw).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    /// Reaps a dead/crashed worker and awaits full stderr drain for diagnostics.
+    async fn reap_crashed(mut self) -> (Option<i32>, String) {
+        let _ = self.stdin.take();
+        let code = match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await {
+            Ok(Ok(st)) => st.code(),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+                None
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.stderr_task).await;
+        let tail = self.stderr_tail();
+        (code, tail)
+    }
+
+    /// Sends `{"cmd":"quit"}` and cleanly reaps the daemon process.
+    async fn shutdown(mut self) {
+        let _ = self.send_request_line(b"{\"cmd\":\"quit\"}\n").await;
+        let _ = self.stdin.take();
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr_task).await;
+    }
+}
+
+/// Serialized [`MergeProvider`] backed by Portage 3.0.83's native
+/// `dblink.merge` / `gpkg` / `unmerge` / `env_update` via a persistent
+/// embedded Python daemon.
+#[derive(Debug, Clone)]
+pub struct PortageMergeProvider {
+    config: PortageMergeConfig,
+    worker: Arc<Mutex<Option<MergeWorker>>>,
+}
+
+impl PortageMergeProvider {
+    /// Creates a merge provider from explicit [`PortageMergeConfig`].
+    pub fn new(config: PortageMergeConfig) -> Self {
+        Self {
+            config,
+            worker: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Creates a merge provider from a loaded [`PortageConfig`].
+    pub fn from_config(config: &PortageConfig) -> Self {
+        Self::new(PortageMergeConfig::from_config(config))
+    }
+
+    async fn invoke_helper(
+        &self,
+        subcommand: &str,
+        cpv_label: &str,
+        mut payload: serde_json::Value,
+        shutdown_after: bool,
+    ) -> Result<Vec<String>, ExecError> {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "cmd".to_owned(),
+                serde_json::Value::String(subcommand.to_owned()),
+            );
+        }
+        let mut body = serde_json::to_vec(&payload).map_err(|e| ExecError::Merge {
+            cpv: cpv_label.to_owned(),
+            message: format!("serialize helper request: {e}"),
+        })?;
+        body.push(b'\n');
+
+        let mut guard = self.worker.lock().await;
+        if guard.as_mut().is_some_and(MergeWorker::has_exited)
+            && let Some(dead) = guard.take()
+        {
+            let _ = dead.reap_crashed().await;
+        }
+        if guard.is_none() {
+            *guard = Some(MergeWorker::spawn(&self.config, subcommand, cpv_label)?);
+        }
+
+        let worker = guard.as_mut().expect("worker initialized above");
+        worker.clear_stderr();
+
+        if let Err(write_err) = worker.send_request_line(&body).await {
+            let dead = guard.take().expect("worker present");
+            let (code, tail) = dead.reap_crashed().await;
+            return Err(format_crash_error(
+                subcommand,
+                cpv_label,
+                code,
+                &tail,
+                Some(&write_err.to_string()),
+            ));
+        }
+
+        let resp_line = match worker.read_response_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                let dead = guard.take().expect("worker present");
+                let (code, tail) = dead.reap_crashed().await;
+                return Err(format_crash_error(subcommand, cpv_label, code, &tail, None));
+            }
+            Err(read_err) => {
+                let dead = guard.take().expect("worker present");
+                let (code, tail) = dead.reap_crashed().await;
+                return Err(format_crash_error(
+                    subcommand,
+                    cpv_label,
+                    code,
+                    &tail,
+                    Some(&read_err.to_string()),
+                ));
+            }
+        };
+
+        let parsed_res: Result<serde_json::Value, _> = serde_json::from_str(resp_line.trim());
+        let outcome = match parsed_res {
+            Ok(parsed) => {
+                let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let notices: Vec<String> = parsed
+                    .get("notices")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ok {
+                    Ok(notices)
+                } else {
+                    let err_msg = match parsed.get("error").and_then(|v| v.as_str()) {
+                        Some(msg) if !msg.is_empty() => msg.to_owned(),
+                        _ => {
+                            let tail = worker.settle_stderr_tail().await;
+                            if tail.is_empty() {
+                                format!("merge_helper {subcommand} returned ok=false")
+                            } else {
+                                format!("merge_helper {subcommand} failed:\n{tail}")
+                            }
+                        }
+                    };
+                    Err(ExecError::Merge {
+                        cpv: cpv_label.to_owned(),
+                        message: err_msg,
+                    })
+                }
+            }
+            Err(parse_err) => {
+                // Protocol desync: discard worker so subsequent requests respawn cleanly.
+                let tail = worker.settle_stderr_tail().await;
+                if let Some(bad) = guard.take() {
+                    bad.shutdown().await;
+                }
+                let message = if tail.is_empty() {
+                    format!("merge_helper {subcommand} returned invalid JSON: {parse_err}")
+                } else {
+                    format!(
+                        "merge_helper {subcommand} returned invalid JSON ({parse_err}):\n{tail}"
+                    )
+                };
+                Err(ExecError::Merge {
+                    cpv: cpv_label.to_owned(),
+                    message,
+                })
+            }
+        };
+
+        if shutdown_after && let Some(w) = guard.take() {
+            w.shutdown().await;
+        }
+        outcome
+    }
+}
+
+fn format_crash_error(
+    subcommand: &str,
+    cpv_label: &str,
+    code: Option<i32>,
+    tail: &str,
+    io_detail: Option<&str>,
+) -> ExecError {
+    let header = match (code, io_detail) {
+        (Some(c), _) => format!("merge_helper {subcommand} exited unexpectedly (status {c})"),
+        (None, Some(detail)) => {
+            format!("merge_helper {subcommand} terminated unexpectedly ({detail})")
+        }
+        (None, None) => format!("merge_helper {subcommand} terminated unexpectedly (EOF)"),
+    };
+    let message = if tail.is_empty() {
+        header
+    } else {
+        format!("{header}:\n{tail}")
+    };
+    ExecError::Merge {
+        cpv: cpv_label.to_owned(),
+        message,
+    }
+}
+
+impl MergeProvider for PortageMergeProvider {
+    fn merge_ebuild<'a>(
+        &'a self,
+        staged: &'a StagedBuild,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        Box::pin(async move {
+            let t0 = Instant::now();
+            let payload = serde_json::json!({
+                "cpv": staged.cpv,
+                "slot": staged.slot,
+                "ebuild_path": staged.ebuild_path,
+                "image_dir": staged.image_dir,
+                "build_dir": staged.build_dir,
+                "log_path": staged.log_path,
+                "config_root": self.config.config_root,
+                "root": self.config.root,
+            });
+            let notices = self
+                .invoke_helper("merge-ebuild", &staged.cpv, payload, false)
+                .await?;
+            Ok(MergeOutcome {
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                notices,
+            })
+        })
+    }
+
+    fn merge_binpkg<'a>(
+        &'a self,
+        task: &'a BinpkgMergeTask,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        Box::pin(async move {
+            let t0 = Instant::now();
+            let verify_signature = task
+                .repo
+                .as_deref()
+                .and_then(|r| self.config.binrepo_verify_signature.get(r).copied())
+                .flatten();
+            let payload = serde_json::json!({
+                "cpv": task.cpv,
+                "slot": task.slot,
+                "pkg_path": task.pkg_path,
+                "build_id": task.build_id,
+                "repo": task.repo,
+                "verify_signature": verify_signature,
+                "config_root": self.config.config_root,
+                "root": self.config.root,
+            });
+            let notices = self
+                .invoke_helper("merge-binpkg", &task.cpv, payload, false)
+                .await?;
+            Ok(MergeOutcome {
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                notices,
+            })
+        })
+    }
+
+    fn unmerge<'a>(
+        &'a self,
+        cpv: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async move {
+            let payload = serde_json::json!({
+                "cpv": cpv,
+                "reason": reason,
+                "config_root": self.config.config_root,
+                "root": self.config.root,
+            });
+            let _ = self.invoke_helper("unmerge", cpv, payload, false).await?;
+            Ok(())
+        })
+    }
+
+    fn finalize_wave<'a>(
+        &'a self,
+        merged: &'a [MergedSummary],
+    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
+        Box::pin(async move {
+            let items: Vec<serde_json::Value> = merged
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "cpv": m.cpv,
+                        "slot": m.slot,
+                        "record_world": m.record_world,
+                        "world_atom": m.world_atom,
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "merged": items,
+                "config_root": self.config.config_root,
+                "root": self.config.root,
+            });
+            self.invoke_helper("finalize-wave", "wave", payload, true)
+                .await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_merge_helper_has_daemon_cleanup_elog_signal_and_binpkg_guards() {
+        assert!(MERGE_HELPER_PY.contains("def _cmd_merge_ebuild"));
+        assert!(MERGE_HELPER_PY.contains("def _cmd_merge_binpkg"));
+        assert!(MERGE_HELPER_PY.contains("def _cmd_unmerge"));
+        assert!(MERGE_HELPER_PY.contains("def _cmd_finalize_wave"));
+        assert!(MERGE_HELPER_PY.contains("def _run_daemon"));
+        assert!(MERGE_HELPER_PY.contains("if cmd == \"daemon\":"));
+        assert!(MERGE_HELPER_PY.contains("if cmd == \"quit\":"));
+        assert!(MERGE_HELPER_PY.contains("_bintree_populated"));
+        assert!(MERGE_HELPER_PY.contains("portage.merge("));
+        assert!(MERGE_HELPER_PY.contains("portage.unmerge("));
+        assert!(MERGE_HELPER_PY.contains("portage.env_update("));
+        assert!(MERGE_HELPER_PY.contains("signal.SIG_IGN"));
+        assert!(MERGE_HELPER_PY.contains("portage.elog.elog_process"));
+        assert!(MERGE_HELPER_PY.contains("\"noclean\" not in settings.features"));
+        assert!(MERGE_HELPER_PY.contains("bintree.populate()"));
+        assert!(MERGE_HELPER_PY.contains("allocated_pkg_path=pkg_path"));
+        assert!(MERGE_HELPER_PY.contains("verify_signature"));
+    }
+}
