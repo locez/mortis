@@ -49,27 +49,9 @@ pub struct Settings {
     /// `GENTOO_MIRRORS`, in preference order (base URLs, without `/distfiles`).
     #[serde(default)]
     pub mirrors: Vec<String>,
-    /// Configured binary package hosts.
-    #[serde(default)]
-    pub binhosts: Vec<Binhost>,
     /// GnuPG home holding trusted binpkg signing keys (`PORTAGE_GPG_DIR`-like).
     #[serde(default)]
     pub gpg_dir: Option<PathBuf>,
-    /// Global binpkg signature verification (`binpkg-request-signature`).
-    #[serde(default)]
-    pub verify_signature: bool,
-}
-
-/// One binhost (`binrepos.conf` entry or `PORTAGE_BINHOST` URI).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Binhost {
-    /// Repository name.
-    pub name: String,
-    /// Base URI containing the `Packages` index.
-    pub uri: String,
-    /// Higher is preferred.
-    #[serde(default)]
-    pub priority: i32,
 }
 
 /// `RESTRICT` flags relevant to fetching.
@@ -129,7 +111,7 @@ pub struct Binpkg {
     /// `BUILD_ID`, when the binhost uses multi-instance layout.
     #[serde(default)]
     pub build_id: Option<u64>,
-    /// Name of the originating [`Binhost`].
+    /// Name of the originating binhost repository (informational).
     pub binhost: String,
     /// Absolute remote URLs in order.
     pub uris: Vec<String>,

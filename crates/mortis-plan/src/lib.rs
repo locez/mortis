@@ -6,9 +6,7 @@ use std::fmt;
 mod manifest;
 mod report;
 
-pub use manifest::{
-    Binhost, Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy,
-};
+pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
 
 /// Wire schema version of [`FetchManifest`] and [`FetchReport`].
@@ -76,9 +74,39 @@ mod tests {
         let m = FetchManifest::from_json(MINIMAL).unwrap();
         assert!(m.distfiles[0].restrict.mirror && !m.distfiles[0].restrict.fetch);
         assert_eq!(m.binpkgs[0].signature, SignaturePolicy::Required);
-        assert!(m.settings.mirrors.is_empty() && !m.settings.verify_signature);
+        assert!(m.settings.mirrors.is_empty() && m.settings.gpg_dir.is_none());
         let again = FetchManifest::from_json(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(m, again);
+    }
+
+    #[test]
+    fn report_success_and_outcome_wire_names() {
+        let item = |outcome| ItemReport {
+            kind: ItemKind::Binpkg,
+            name: "dev-libs/a-1".into(),
+            path: "/p/a.gpkg.tar".into(),
+            outcome,
+            bytes: 0,
+            uri: None,
+            message: None,
+        };
+        let report = |outcomes: &[Outcome]| FetchReport {
+            schema_version: SCHEMA_VERSION,
+            items: outcomes.iter().map(|&o| item(o)).collect(),
+        };
+        assert!(report(&[Outcome::Present, Outcome::Fetched, Outcome::Planned]).is_success());
+        for bad in [Outcome::Restricted, Outcome::Invalid, Outcome::Failed] {
+            assert!(!report(&[Outcome::Fetched, bad]).is_success());
+        }
+        let json = serde_json::to_value(item(Outcome::Invalid)).unwrap();
+        assert_eq!(
+            (json["kind"].as_str(), json["outcome"].as_str()),
+            (Some("binpkg"), Some("invalid"))
+        );
+        assert_eq!(
+            serde_json::to_value(Outcome::Restricted).unwrap(),
+            "restricted"
+        );
     }
 
     #[test]

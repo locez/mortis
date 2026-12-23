@@ -1,24 +1,43 @@
-//! Reactive coeffects: a typed capability context plus deterministic,
-//! order-independent fiber scheduling by declared capability names.
+//! Reactive coeffects: one typed capability context. Fibers declare which
+//! capabilities they provide, require and optionally use; [`weave`] runs
+//! them in a deterministic, input-order-independent order against the
+//! context, rejecting missing providers, duplicates and cycles up front.
 
 use std::any::{Any, TypeId, type_name};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+
+/// Identity of a capability: its Rust type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CapId {
+    id: TypeId,
+    name: &'static str,
+}
+
+impl CapId {
+    /// The capability carried by values of type `T`.
+    pub fn of<T: Any>() -> Self {
+        Self {
+            id: TypeId::of::<T>(),
+            name: type_name::<T>(),
+        }
+    }
+}
 
 /// Capability resolution failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoeffectError {
     /// A required capability has no provider.
     Missing {
-        /// Fiber (or type) that required it.
+        /// Fiber (or caller) that required it.
         consumer: String,
         /// The missing capability.
-        capability: String,
+        capability: &'static str,
     },
     /// Two providers claim the same capability.
     Duplicate {
         /// The contested capability.
-        capability: String,
+        capability: &'static str,
     },
     /// The fibers' requirements form a cycle (names in deterministic order).
     Cycle(Vec<String>),
@@ -56,13 +75,13 @@ impl fmt::Debug for Capabilities {
 impl Capabilities {
     /// Registers a capability; providing the same type twice is an error.
     pub fn provide<T: Any + Send + Sync>(&mut self, value: T) -> Result<(), CoeffectError> {
-        let name = type_name::<T>();
-        if self.map.contains_key(&TypeId::of::<T>()) {
+        let cap = CapId::of::<T>();
+        if self.has(cap) {
             return Err(CoeffectError::Duplicate {
-                capability: name.to_owned(),
+                capability: cap.name,
             });
         }
-        self.map.insert(TypeId::of::<T>(), (name, Box::new(value)));
+        self.map.insert(cap.id, (cap.name, Box::new(value)));
         Ok(())
     }
 
@@ -70,7 +89,7 @@ impl Capabilities {
     pub fn inject<T: Any + Send + Sync>(&self, consumer: &str) -> Result<&T, CoeffectError> {
         self.optional::<T>().ok_or_else(|| CoeffectError::Missing {
             consumer: consumer.to_owned(),
-            capability: type_name::<T>().to_owned(),
+            capability: type_name::<T>(),
         })
     }
 
@@ -80,75 +99,109 @@ impl Capabilities {
             .get(&TypeId::of::<T>())
             .and_then(|(_, v)| v.downcast_ref())
     }
+
+    fn has(&self, cap: CapId) -> bool {
+        self.map.contains_key(&cap.id)
+    }
 }
 
-/// A unit of work declaring the capabilities it provides and consumes.
+/// A wiring step that may provide capabilities from the ones it consumes.
+/// A fiber may skip providing a declared capability (degradation); consumers
+/// must then have declared it `optional`.
 pub trait Fiber {
+    /// Error type of [`Fiber::run`].
+    type Error;
     /// Stable name used for deterministic ordering and diagnostics.
     fn name(&self) -> &str;
-    /// Capabilities this fiber makes available.
-    fn provides(&self) -> &[&'static str] {
-        &[]
+    /// Capabilities this fiber may provide.
+    fn provides(&self) -> Vec<CapId> {
+        Vec::new()
     }
-    /// Capabilities that must be provided by another fiber.
-    fn requires(&self) -> &[&'static str] {
-        &[]
+    /// Capabilities that must exist before this fiber runs.
+    fn requires(&self) -> Vec<CapId> {
+        Vec::new()
     }
-    /// Capabilities used when present, skipped cleanly when absent.
-    fn optional(&self) -> &[&'static str] {
-        &[]
+    /// Capabilities used when present; ordering only, never an error.
+    fn optional(&self) -> Vec<CapId> {
+        Vec::new()
     }
+    /// Reads and extends the context.
+    fn run(&self, caps: &mut Capabilities) -> Result<(), Self::Error>;
 }
 
-/// Orders fibers so providers run before consumers. Independent of input
-/// order (ties break by name), rejects missing/duplicate providers and cycles.
-pub fn order_fibers<F: Fiber>(fibers: &[F]) -> Result<Vec<usize>, CoeffectError> {
-    let mut provider = BTreeMap::new();
+/// Orders fibers providers-first (ties by name) and runs them on `caps`.
+/// Capabilities already in `caps` satisfy requirements without a provider.
+pub fn weave<E: From<CoeffectError>>(
+    caps: &mut Capabilities,
+    fibers: &[&dyn Fiber<Error = E>],
+) -> Result<(), E> {
+    for i in order(caps, fibers)? {
+        let fiber = fibers[i];
+        for cap in fiber.requires() {
+            if !caps.has(cap) {
+                return Err(CoeffectError::Missing {
+                    consumer: fiber.name().to_owned(),
+                    capability: cap.name,
+                }
+                .into());
+            }
+        }
+        fiber.run(caps)?;
+    }
+    Ok(())
+}
+
+fn order<E>(
+    caps: &Capabilities,
+    fibers: &[&dyn Fiber<Error = E>],
+) -> Result<Vec<usize>, CoeffectError> {
+    let mut provider = HashMap::new();
     for (i, fiber) in fibers.iter().enumerate() {
         for cap in fiber.provides() {
-            if provider.insert(*cap, i).is_some() {
+            if caps.has(cap) || provider.insert(cap.id, i).is_some() {
                 return Err(CoeffectError::Duplicate {
-                    capability: (*cap).to_owned(),
+                    capability: cap.name,
                 });
             }
         }
     }
     let mut indegree = vec![0usize; fibers.len()];
-    let mut consumers = vec![Vec::new(); fibers.len()];
+    let mut consumers = vec![BTreeSet::new(); fibers.len()];
     for (i, fiber) in fibers.iter().enumerate() {
-        let required = fiber.requires().iter().map(|c| (c, true));
-        for (cap, mandatory) in required.chain(fiber.optional().iter().map(|c| (c, false))) {
-            match provider.get(cap) {
+        let required = fiber.requires().into_iter().map(|c| (c, true));
+        for (cap, mandatory) in required.chain(fiber.optional().into_iter().map(|c| (c, false))) {
+            match provider.get(&cap.id) {
                 Some(&p) if p != i => {
-                    indegree[i] += 1;
-                    consumers[p].push(i);
+                    if consumers[p].insert(i) {
+                        indegree[i] += 1;
+                    }
                 }
                 Some(_) => {}
-                None if mandatory => {
+                None if mandatory && !caps.has(cap) => {
                     return Err(CoeffectError::Missing {
                         consumer: fiber.name().to_owned(),
-                        capability: (*cap).to_owned(),
+                        capability: cap.name,
                     });
                 }
                 None => {}
             }
         }
     }
-    let mut ready: BTreeSet<(&str, usize)> = (0..fibers.len())
+    let mut ready: BTreeMap<(&str, usize), usize> = (0..fibers.len())
         .filter(|&i| indegree[i] == 0)
-        .map(|i| (fibers[i].name(), i))
+        .map(|i| ((fibers[i].name(), i), i))
         .collect();
-    let mut order = Vec::with_capacity(fibers.len());
+    let mut sorted = Vec::with_capacity(fibers.len());
     while let Some((_, i)) = ready.pop_first() {
-        order.push(i);
+        sorted.push(i);
         for &c in &consumers[i] {
             indegree[c] -= 1;
             if indegree[c] == 0 {
-                ready.insert((fibers[c].name(), c));
+                ready.insert((fibers[c].name(), c), c);
             }
         }
     }
-    if order.len() < fibers.len() {
+    if sorted.len() < fibers.len() {
         let mut stuck: Vec<String> = (0..fibers.len())
             .filter(|&i| indegree[i] > 0)
             .map(|i| fibers[i].name().to_owned())
@@ -156,64 +209,110 @@ pub fn order_fibers<F: Fiber>(fibers: &[F]) -> Result<Vec<usize>, CoeffectError>
         stuck.sort();
         return Err(CoeffectError::Cycle(stuck));
     }
-    Ok(order)
+    Ok(sorted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    struct F(
-        &'static str,
-        &'static [&'static str],
-        &'static [&'static str],
-        &'static [&'static str],
-    );
+    struct Transport;
+    struct Verifier;
+    struct Engine;
+
+    /// Test fiber: logs its run; `http`/`engine` provide, `keyring` degrades.
+    struct F {
+        name: &'static str,
+        provides: Vec<CapId>,
+        requires: Vec<CapId>,
+        optional: Vec<CapId>,
+        log: &'static Mutex<Vec<&'static str>>,
+    }
 
     impl Fiber for F {
+        type Error = CoeffectError;
         fn name(&self) -> &str {
-            self.0
+            self.name
         }
-        fn provides(&self) -> &[&'static str] {
-            self.1
+        fn provides(&self) -> Vec<CapId> {
+            self.provides.clone()
         }
-        fn requires(&self) -> &[&'static str] {
-            self.2
+        fn requires(&self) -> Vec<CapId> {
+            self.requires.clone()
         }
-        fn optional(&self) -> &[&'static str] {
-            self.3
+        fn optional(&self) -> Vec<CapId> {
+            self.optional.clone()
+        }
+        fn run(&self, caps: &mut Capabilities) -> Result<(), CoeffectError> {
+            self.log.lock().unwrap().push(self.name);
+            match self.name {
+                "http" => caps.provide(Transport),
+                "engine" => caps.provide(Engine),
+                _ => Ok(()), // "keyring" degrades: provides nothing
+            }
         }
     }
 
-    fn names(fibers: &[F]) -> Result<Vec<&str>, CoeffectError> {
-        Ok(order_fibers(fibers)?
-            .into_iter()
-            .map(|i| fibers[i].0)
-            .collect())
+    fn fiber(
+        name: &'static str,
+        log: &'static Mutex<Vec<&'static str>>,
+        caps: [Vec<CapId>; 3],
+    ) -> F {
+        let [provides, requires, optional] = caps;
+        F {
+            name,
+            provides,
+            requires,
+            optional,
+            log,
+        }
     }
 
     #[test]
-    fn order_is_input_independent_and_degrades_optional() {
-        let a = || F("engine", &[], &["transport"], &["verifier"]);
-        let b = || F("http", &["transport"], &[], &[]);
-        let c = || F("cache", &[], &[], &[]);
-        assert_eq!(
-            names(&[a(), b(), c()]).unwrap(),
-            ["cache", "http", "engine"]
+    fn weave_is_input_order_independent_and_degrades_optional() {
+        static LOG: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        let t = CapId::of::<Transport>;
+        let v = CapId::of::<Verifier>;
+        let engine = fiber(
+            "engine",
+            &LOG,
+            [vec![CapId::of::<Engine>()], vec![t()], vec![v()]],
         );
-        assert_eq!(
-            names(&[c(), a(), b()]).unwrap(),
-            ["cache", "http", "engine"]
-        );
+        let http = fiber("http", &LOG, [vec![t()], vec![], vec![]]);
+        let keyring = fiber("keyring", &LOG, [vec![v()], vec![], vec![]]);
+        for fibers in [[&engine, &http, &keyring], [&keyring, &engine, &http]] {
+            LOG.lock().unwrap().clear();
+            let mut caps = Capabilities::default();
+            let dyns: Vec<&dyn Fiber<Error = CoeffectError>> =
+                fibers.iter().map(|f| *f as &dyn Fiber<Error = _>).collect();
+            weave(&mut caps, &dyns).unwrap();
+            assert_eq!(*LOG.lock().unwrap(), ["http", "keyring", "engine"]);
+            assert!(caps.optional::<Engine>().is_some() && caps.optional::<Verifier>().is_none());
+        }
     }
 
     #[test]
-    fn rejects_missing_duplicate_and_cycle() {
-        let missing = names(&[F("engine", &[], &["transport"], &[])]);
+    fn weave_rejects_missing_duplicate_and_cycle() {
+        static LOG: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        let (t, v) = (CapId::of::<Transport>, CapId::of::<Verifier>);
+        let run = |fibers: &[&F], caps: &mut Capabilities| {
+            let dyns: Vec<&dyn Fiber<Error = CoeffectError>> =
+                fibers.iter().map(|f| *f as &dyn Fiber<Error = _>).collect();
+            weave(caps, &dyns)
+        };
+        let engine = fiber("engine", &LOG, [vec![], vec![t()], vec![]]);
+        let missing = run(&[&engine], &mut Capabilities::default());
         assert!(matches!(missing, Err(CoeffectError::Missing { .. })));
-        let dup = names(&[F("a", &["x"], &[], &[]), F("b", &["x"], &[], &[])]);
+        let mut preset = Capabilities::default();
+        preset.provide(Transport).unwrap();
+        assert_eq!(run(&[&engine], &mut preset), Ok(()));
+        let http = fiber("http", &LOG, [vec![t()], vec![], vec![]]);
+        let dup = run(&[&http], &mut preset);
         assert!(matches!(dup, Err(CoeffectError::Duplicate { .. })));
-        let cycle = names(&[F("b", &["y"], &["x"], &[]), F("a", &["x"], &[], &["y"])]);
+        let a = fiber("a", &LOG, [vec![t()], vec![], vec![v()]]);
+        let b = fiber("b", &LOG, [vec![v()], vec![t()], vec![]]);
+        let cycle = run(&[&b, &a], &mut Capabilities::default());
         assert_eq!(
             cycle,
             Err(CoeffectError::Cycle(vec!["a".into(), "b".into()]))

@@ -9,7 +9,8 @@ A modern Gentoo Portage frontend in Rust with a **hybrid** architecture:
 pure-Rust metadata, solving and fetching, while source builds stay delegated
 to Portage's own `ebuild(1)`. Every on-disk artifact stays 100 % Portage
 compatible (`/var/db/pkg`, `PKGDIR` `.gpkg.tar` + `Packages`, `DISTDIR` incl.
-mirror `layout.conf` `filename-hash`, `<file>.portage_lockfile` locks), so
+mirror `layout.conf` `filename-hash`/`content-hash`, `.<file>.portage_lockfile`
+locks), so
 native `emerge` can coexist with or take over from mortis at any time.
 
 ## 2. Hard rules
@@ -60,7 +61,7 @@ flowchart TD
 | --- | --- | --- |
 | Revertible typed effects | `Effect`, `EffectKey`, `EffectPlan::insert` | One `FetchEffect` per destination path. Two packages referencing the same distfile with identical size/digests merge owners; differing digests abort the plan with `EffectCollision` before any I/O. The same plan feeds `--dry-run` and the real run. |
 | Revertible apply | `Journal::{record, commit, rollback}` | Undo actions (e.g. removing a just-renamed file whose post-checks failed) run LIFO on failure. |
-| Reactive coeffects | `Capabilities::{provide, inject, optional}`, `Fiber`, `order_fibers` | The CLI provides `Transport`, settings and, only when a GnuPG home with keys exists, a `SignatureVerifier`. Absent verifier ⇒ `if_present` binpkgs degrade to digest-only, `required` binpkgs fail cleanly. Fiber ordering is deterministic and rejects missing providers, duplicates and cycles. |
+| Reactive coeffects | `Capabilities::{provide, inject, optional}`, `CapId`, `Fiber`, `weave` | The CLI wires fibers (e.g. keyring → `Arc<dyn SignatureVerifier>` only when a GnuPG home with keys exists; progress → `Arc<dyn EventSink>`) and `weave` runs them providers-first in a deterministic order, rejecting missing providers, duplicates and cycles before anything runs. The engine reads the context: absent verifier ⇒ `if_present` binpkgs degrade to digest-only, `required` binpkgs are `invalid`. |
 | Three-role seams | traits at module boundaries | `PlanSource` (plan) — probe / file / future resolver; `Transport` (fetch) — HTTP / test mock; `SignatureVerifier` (store) — rpgp / test mock. Consumers depend on the trait only. |
 
 ## 5. Phase 1 — `mortis fetch`
@@ -74,25 +75,36 @@ mortis fetch [--config-root DIR] [--plan FILE|-] [--emit-plan] [--dry-run]
    probe: an embedded Python script using the installed Portage API with
    `PORTAGE_CONFIGROOT` = `--config-root`. It computes the merge list for the
    given atoms like `emerge -p` (honoring binhost settings), then emits:
-   settings (`DISTDIR`, `PKGDIR`, `GENTOO_MIRRORS`, binhosts, GnuPG dir,
-   `binpkg-request-signature`), every distfile (USE-evaluated `SRC_URI`,
+   settings (`DISTDIR`, `PKGDIR`, `GENTOO_MIRRORS`, GnuPG dir), every distfile (USE-evaluated `SRC_URI`,
    `->` renames resolved, `mirror://` third-party mirrors expanded, Manifest
    size + digests, `RESTRICT` fetch/mirror/primaryuri, owning CPVs) and every
    binpkg to download (CPV, `BUILD_ID`, remote URIs, `PKGDIR`-relative path,
-   `Packages` size/MD5/SHA1/…, signature policy). `--emit-plan` prints it.
+   `Packages` size/MD5/SHA1/… and `_mtime_`, resolved signature policy). `--emit-plan` prints it.
 2. **Plan effects.** `mortis-fetch` folds the manifest into an
    `EffectPlan<FetchEffect>` keyed by absolute destination path. Candidate
-   URLs follow Portage order: `GENTOO_MIRRORS` (path from each mirror's
-   `distfiles/layout.conf`, default flat) then upstream URIs; reversed for
-   `RESTRICT=primaryuri`; no mirrors for `RESTRICT=mirror`; nothing for
-   `RESTRICT=fetch` (verify only, else report `restricted`).
+   URLs follow Portage `fetch()` order. `uris` already holds the upstream
+   URIs plus expanded third-party `mirror://` URIs and EAPI 8
+   `fetch+`/`mirror+` overrides, in Portage's order. Default: `GENTOO_MIRRORS`
+   first (`<mirror>/distfiles/<path>`, path from that mirror's
+   `distfiles/layout.conf`: flat, `filename-hash` or `content-hash`; flat on
+   error), then `uris`. `RESTRICT=primaryuri`: `uris` first, then
+   `GENTOO_MIRRORS`. `RESTRICT=mirror` or `fetch`: `GENTOO_MIRRORS` skipped
+   (third-party entries in `uris` are kept). For `RESTRICT=fetch`, `uris`
+   holds only override-allowed URIs (normally none): a missing file is
+   reported `restricted`.
 3. **Execute.** Bounded global and per-host concurrency; files already
-   present and verified are skipped (`present`). Downloads stream into the
-   destination's Portage-style partial name under the Portage-compatible
-   lock, hashing on the fly (`MultiHasher`), resume with `Range` when
-   possible, retry then fall back to the next candidate, and atomically
-   rename only after size + digest verification. Binpkgs requiring
-   signatures are verified with the gpkg verifier before rename.
+   present and verified are skipped (`present`). Local `DISTDIR` is always
+   flat. Distfiles stream into `DISTDIR/<file>.__download__` under the lock
+   `DISTDIR/.<file>.portage_lockfile`; binpkgs into `<dest>.partial` under
+   `.<dest-name>.partial.portage_lockfile` (Linux OFD `fcntl` locks, which
+   conflict with Portage's `lockf`). Hashing happens on the fly
+   (`MultiHasher`), `Range` resumes partial files, failures retry then fall
+   back to the next candidate (Portage's checksum-failure limits honored),
+   and the final rename happens only after size + digest checks. gpkg
+   signatures are verified before rename for `required` *and* `if_present`
+   binpkgs (`if_present` accepts an unsigned package). A landed binpkg's
+   mtime is set to the index `_mtime_` so Portage's bintree reuses it; the
+   CLI then registers it through Portage's own `bintree.inject`.
 4. **Report.** A `FetchReport` (`schema_version = 1`) — one `ItemReport`
    per effect: `present | fetched | planned | restricted | invalid | failed`, bytes,
    URI, message. Human summary on stderr, JSON on stdout with `--json`. Exit
