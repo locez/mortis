@@ -400,3 +400,59 @@ fn rebuild_causes_groups_slot_rebuilds_by_upstream_trigger() {
         ["app-i18n/fcitx-rime-5.1.0", "app-i18n/librime-1.16.1-r1"]
     );
 }
+
+#[test]
+fn preserved_rebuild_error_warns_lazily_only_when_set_queried() {
+    let err_msg = "cannot read /var/lib/portage/preserved_libs_registry: Permission denied \
+                   (run as root or join the 'portage' group to query @preserved-rebuild)";
+    let mut eco = EcoBuilder::new();
+    eco.repo("app-misc/hello-1.0");
+    eco.world(&["app-misc/hello"]);
+    eco.config.sets.preserved_rebuild_error = Some(err_msg.into());
+    eco.config
+        .sets
+        .custom
+        .insert("maint".into(), vec!["@preserved-rebuild".into()]);
+    let data = eco.build();
+
+    // Resolving `@world` does NOT query `@preserved-rebuild` -> zero warnings!
+    let world_plan = Engine::resolve_loaded(&data, &req(&["@world"]));
+    assert_eq!(world_plan.status, ResolveStatus::Resolved);
+    assert!(
+        world_plan.warnings.is_empty(),
+        "unexpected warnings on @world: {:?}",
+        world_plan.warnings
+    );
+
+    // Explicitly querying `@preserved-rebuild` emits the lazy warning.
+    let pres_plan = Engine::resolve_loaded(&data, &req(&["@preserved-rebuild"]));
+    assert_eq!(pres_plan.status, ResolveStatus::Resolved);
+    assert!(pres_plan.actions.is_empty());
+    assert_eq!(pres_plan.warnings, [err_msg]);
+
+    // Indirect expansion via custom set + duplicate target still warns once.
+    let indirect_plan = Engine::resolve_loaded(&data, &req(&["@maint", "@preserved-rebuild"]));
+    assert_eq!(indirect_plan.status, ResolveStatus::Resolved);
+    assert_eq!(indirect_plan.warnings, [err_msg]);
+
+    // When `preserved-rebuild` is listed in `world_sets`, `@world` and `@selected`
+    // both expand it and surface the lazy warning.
+    let mut eco_ws = EcoBuilder::new();
+    eco_ws.repo("app-misc/hello-1.0");
+    eco_ws.world(&["app-misc/hello"]);
+    eco_ws
+        .config
+        .sets
+        .world_sets
+        .push("preserved-rebuild".into());
+    eco_ws.config.sets.preserved_rebuild_error = Some(err_msg.into());
+    let ws_data = eco_ws.build();
+
+    let ws_world = Engine::resolve_loaded(&ws_data, &req(&["@world"]));
+    assert_eq!(ws_world.status, ResolveStatus::Resolved);
+    assert_eq!(ws_world.warnings, [err_msg]);
+
+    let ws_selected = Engine::resolve_loaded(&ws_data, &req(&["@selected"]));
+    assert_eq!(ws_selected.status, ResolveStatus::Resolved);
+    assert_eq!(ws_selected.warnings, [err_msg]);
+}

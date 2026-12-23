@@ -20,6 +20,13 @@ impl PortageProvider<'_> {
         if !visited.insert(name.to_owned()) {
             return Ok(());
         }
+        let has_world_preserved = self
+            .data
+            .config
+            .sets
+            .world_sets
+            .iter()
+            .any(|s| s == "preserved-rebuild");
         let sets = &self.data.config.sets;
         match name {
             "world" => {
@@ -27,6 +34,9 @@ impl PortageProvider<'_> {
                     if let Ok(atom) = raw.parse::<DepAtom>() {
                         out.push((atom, false));
                     }
+                }
+                if has_world_preserved {
+                    self.expand_set("preserved-rebuild", visited, out)?;
                 }
             }
             "system" => {
@@ -49,6 +59,9 @@ impl PortageProvider<'_> {
                         out.push((atom, false));
                     }
                 }
+                if has_world_preserved {
+                    self.expand_set("preserved-rebuild", visited, out)?;
+                }
             }
             "installed" => {
                 for pkg in &self.data.vdb.packages {
@@ -59,6 +72,9 @@ impl PortageProvider<'_> {
                 }
             }
             "preserved-rebuild" => {
+                if let Some(err) = &sets.preserved_rebuild_error {
+                    self.state.borrow_mut().warnings.push(err.clone());
+                }
                 for entry in &sets.preserved_rebuild {
                     if let Ok(cpv) = entry.cpv.parse::<Cpv>() {
                         let slot = self
