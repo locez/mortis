@@ -29,7 +29,7 @@ use mortis_plan::{
 use mortis_solver::{Engine as SolverEngine, NativePlanSource, SolverConfig};
 
 use crate::args::{Command, FetchArgs, NativePaths, Output, PlanInput, ResolveArgs, WeaveArgs};
-use crate::output::Rejected;
+use crate::output::{Rejected, Style};
 use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
 
@@ -184,12 +184,22 @@ fn explicit_world_targets(targets: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn format_confirm_prompt(style: Style) -> String {
+    format!(
+        "\n{} [{}/{}] ",
+        style.paint("1", "Would you like to merge these packages?"),
+        style.paint("32;1", "Yes"),
+        style.paint("31;1", "No"),
+    )
+}
+
 fn confirm_merge() -> Result<bool, String> {
     if !io::stdin().is_terminal() {
         return Err("--ask requires an interactive terminal".into());
     }
+    let prompt = format_confirm_prompt(Style::stderr());
     let mut err = io::stderr().lock();
-    let _ = write!(err, "\nWould you like to merge these packages? [Yes/No] ");
+    let _ = write!(err, "{prompt}");
     let _ = err.flush();
     drop(err);
     let mut line = String::new();
@@ -434,5 +444,11 @@ mod tests {
         for no in ["n", "no\n", "NO", "maybe"] {
             assert!(!parse_confirm(no), "{no:?}");
         }
+        let plain = format_confirm_prompt(Style::new(false));
+        assert_eq!(plain, "\nWould you like to merge these packages? [Yes/No] ");
+        assert!(!plain.contains('\x1b'));
+        let ansi = format_confirm_prompt(Style::new(true));
+        assert!(ansi.contains("\x1b[32;1mYes\x1b[0m"), "{ansi}");
+        assert!(ansi.contains("\x1b[31;1mNo\x1b[0m"), "{ansi}");
     }
 }

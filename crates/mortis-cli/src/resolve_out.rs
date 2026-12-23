@@ -5,7 +5,7 @@
 //! diagnostics, and `--json` wire serialization.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 
 use mortis_plan::{
     ActionKind, BlockerKind, ChangeKind, ConflictReason, ConflictReport, KeywordTag, PlannedAction,
@@ -13,29 +13,7 @@ use mortis_plan::{
     UseFlagState,
 };
 
-use crate::output::human_bytes;
-
-/// ANSI style helper (disabled when `color == false`).
-#[derive(Debug, Clone, Copy)]
-struct Style {
-    color: bool,
-}
-
-impl Style {
-    fn detect() -> Self {
-        Self {
-            color: io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
-        }
-    }
-
-    fn paint(&self, code: &str, text: &str) -> String {
-        if self.color {
-            format!("\x1b[{code}m{text}\x1b[0m")
-        } else {
-            text.to_owned()
-        }
-    }
-}
+use crate::output::{Style, human_bytes};
 
 /// Prints `plan` in JSON (stdout) or human `-pv` format (stdout + conflict
 /// details on stderr).
@@ -45,17 +23,22 @@ pub(crate) fn render(plan: &ResolvePlan, json: bool) -> Result<(), String> {
         let _ = writeln!(io::stdout().lock(), "{text}");
         return Ok(());
     }
-    let style = Style::detect();
     if plan.status == ResolveStatus::Unsat {
+        let style = Style::stderr();
         let mut err = io::stderr().lock();
         if let Some(conflict) = &plan.conflict {
             let _ = writeln!(err, "{}", format_conflict(conflict, style));
         } else {
-            let _ = writeln!(err, "!!! Dependency resolution failed (unsatisfiable).");
+            let _ = writeln!(
+                err,
+                "{} Dependency resolution failed (unsatisfiable).",
+                style.paint("31;1", "!!!")
+            );
         }
-        let _ = writeln!(err, "{}", format_timing(&plan.stats));
+        let _ = writeln!(err, "{}", format_timing(&plan.stats, style));
         return Ok(());
     }
+    let style = Style::stdout();
     let mut out = io::stdout().lock();
     let _ = write!(out, "{}", format_plan(plan, style));
     Ok(())
@@ -71,7 +54,7 @@ fn format_plan(plan: &ResolvePlan, style: Style) -> String {
     if plan.actions.is_empty() && plan.blockers.is_empty() {
         buf.push_str("Nothing to merge.\n");
         append_notices(&mut buf, plan, style);
-        buf.push_str(&format!("{}\n", format_timing(&plan.stats)));
+        buf.push_str(&format!("{}\n", format_timing(&plan.stats, style)));
         return buf;
     }
     for b in &plan.blockers {
@@ -83,10 +66,10 @@ fn format_plan(plan: &ResolvePlan, style: Style) -> String {
         buf.push('\n');
     }
     buf.push('\n');
-    buf.push_str(&format_totals(&plan.actions));
+    buf.push_str(&format_totals(&plan.actions, style));
     buf.push('\n');
     append_notices(&mut buf, plan, style);
-    buf.push_str(&format_timing(&plan.stats));
+    buf.push_str(&format_timing(&plan.stats, style));
     buf.push('\n');
     buf
 }
@@ -164,6 +147,18 @@ fn pkg_color(a: &PlannedAction) -> &'static str {
     }
 }
 
+fn format_change(change: ChangeKind, style: Style) -> String {
+    match change {
+        ChangeKind::New => format!(" {} ", style.paint("32;1", "N")),
+        ChangeKind::Upgrade => format!(" {} ", style.paint("34;1", "U")),
+        ChangeKind::Downgrade => format!(" {}", style.paint("33;1", "UD")),
+        ChangeKind::Reinstall => format!("  {}", style.paint("33;1", "R")),
+        ChangeKind::NewSlot => format!(" {}", style.paint("32;1", "NS")),
+        ChangeKind::SlotRebuild => format!(" {}", style.paint("33;1", "rR")),
+        ChangeKind::Uninstall => "   ".to_owned(),
+    }
+}
+
 fn action_badge(a: &PlannedAction, style: Style) -> String {
     let color = pkg_color(a);
     if a.kind == ActionKind::Uninstall {
@@ -174,15 +169,7 @@ fn action_badge(a: &PlannedAction, style: Style) -> String {
         ActionKind::Binpkg => "binary",
         ActionKind::Uninstall => unreachable!(),
     };
-    let change = match a.change {
-        ChangeKind::New => " N ",
-        ChangeKind::Upgrade => " U ",
-        ChangeKind::Downgrade => " UD",
-        ChangeKind::Reinstall => "  R",
-        ChangeKind::NewSlot => " NS",
-        ChangeKind::SlotRebuild => " rR",
-        ChangeKind::Uninstall => "   ",
-    };
+    let change = format_change(a.change, style);
     let kw = match a.keyword_tag {
         Some(KeywordTag::Testing) => style.paint("33;1", "~"),
         Some(KeywordTag::Unmasked) => style.paint("31;1", "#"),
@@ -247,7 +234,7 @@ fn format_action(a: &PlannedAction, expand: &ExpandLayout, style: Style) -> Stri
         line.push_str(repo);
     }
     if let Some(old_ref) = format_old_ref(a) {
-        line.push_str(&format!(" [{}]", style.paint("34", &old_ref)));
+        line.push_str(&format!(" [{}]", style.paint("34;1", &old_ref)));
     }
     let use_str = format_use_groups(&a.use_flags, expand, style);
     if !use_str.is_empty() {
@@ -331,7 +318,7 @@ fn format_use_flag(f: &UseFlagState, name: &str, style: Style) -> String {
     } else if f.enabled {
         "31;1"
     } else {
-        "34"
+        "34;1"
     };
     style.paint(code, &wrapped)
 }
@@ -347,8 +334,16 @@ fn format_blocker(b: &PlannedBlocker, style: Style) -> String {
     } else {
         format!(" (is blocking {})", b.blocked.join(", "))
     };
-    let state = if b.resolved { "" } else { " [UNRESOLVED]" };
-    format!("{tag} {} (from {}){blocked}{state}", b.atom, b.owner)
+    let state = if b.resolved {
+        String::new()
+    } else {
+        format!(" {}", style.paint("31;1", "[UNRESOLVED]"))
+    };
+    format!(
+        "{tag} {} (from {}){blocked}{state}",
+        style.paint(code, &b.atom),
+        b.owner
+    )
 }
 
 fn format_rebuild_causes(causes: &[RebuildCause], style: Style) -> String {
@@ -357,16 +352,36 @@ fn format_rebuild_causes(causes: &[RebuildCause], style: Style) -> String {
         style.paint("1", "The following packages are causing rebuilds:")
     );
     for c in causes {
+        let trigger = format!("{}:{}", c.trigger_cpv, c.trigger_slot);
         buf.push_str(&format!(
-            "  {}:{} causes rebuilds for:\n",
-            style.paint("32;1", &c.trigger_cpv),
-            c.trigger_slot
+            "  {} causes rebuilds for:\n",
+            style.paint("36;1", &trigger)
         ));
         for consumer in &c.rebuilt {
-            buf.push_str(&format!("    {consumer}\n"));
+            buf.push_str(&format!("    {}\n", style.paint("32", consumer)));
         }
     }
     buf
+}
+
+fn format_candidate(cand: &str, style: Style) -> String {
+    if let Some((pkg, rest)) = cand.split_once(" (masked by: ")
+        && let Some(mask) = rest.strip_suffix(')')
+    {
+        return format!(
+            "{} ({} {})",
+            style.paint("32", pkg),
+            style.paint("31;1", "masked by:"),
+            style.paint("33;1", mask)
+        );
+    }
+    if let Some(pkg) = cand.strip_prefix("required by installed ") {
+        return format!("required by installed {}", style.paint("35", pkg));
+    }
+    if cand.starts_with("All ebuilds") {
+        return style.paint("31;1", cand);
+    }
+    cand.to_owned()
 }
 
 fn format_skipped_updates(skipped: &[SkippedUpdate], style: Style) -> String {
@@ -375,16 +390,27 @@ fn format_skipped_updates(skipped: &[SkippedUpdate], style: Style) -> String {
     } else {
         "The following updates have been skipped due to unsatisfied dependencies:"
     };
-    let mut buf = format!("{} {header}\n\n", style.paint("33;1", "!!!"));
+    let mut buf = format!(
+        "{} {}\n\n",
+        style.paint("31;1", "!!!"),
+        style.paint("33;1", header)
+    );
     for s in skipped {
         buf.push_str(&format!("{}\n", style.paint("1", &s.cp_slot)));
-        buf.push_str(&format!("  selected: {}\n", s.selected));
-        buf.push_str(&format!("  skipped:  {} ({})\n", s.skipped, s.reason));
+        buf.push_str(&format!(
+            "  selected: {}\n",
+            style.paint("35;1", &s.selected)
+        ));
+        buf.push_str(&format!(
+            "  skipped:  {} ({})\n",
+            style.paint("32;1", &s.skipped),
+            style.paint("33", &s.reason)
+        ));
         if let Some(atom) = &s.required_atom {
-            buf.push_str(&format!("  required: {atom}\n"));
+            buf.push_str(&format!("  required: {}\n", style.paint("33;1", atom)));
         }
         for cand in &s.candidates {
-            buf.push_str(&format!("    - {cand}\n"));
+            buf.push_str(&format!("    - {}\n", format_candidate(cand, style)));
         }
         buf.push('\n');
     }
@@ -409,7 +435,7 @@ fn change_label(c: ChangeKind, count: usize) -> &'static str {
     }
 }
 
-fn format_totals(actions: &[PlannedAction]) -> String {
+fn format_totals(actions: &[PlannedAction], style: Style) -> String {
     let mut counts: BTreeMap<u8, (ChangeKind, usize)> = BTreeMap::new();
     let mut binaries = 0usize;
     let mut bytes = 0u64;
@@ -442,18 +468,22 @@ fn format_totals(actions: &[PlannedAction]) -> String {
         "packages"
     };
     format!(
-        "Total: {} {noun} ({}), Size of downloads: {}",
+        "{} {} {noun} ({}), Size of downloads: {}",
+        style.paint("1", "Total:"),
         actions.len(),
         parts.join(", "),
-        human_bytes(bytes)
+        style.paint("36;1", &human_bytes(bytes))
     )
 }
 
-fn format_timing(stats: &ResolveStats) -> String {
+fn format_timing(stats: &ResolveStats, style: Style) -> String {
     let total = stats.load_ms + stats.solve_ms + stats.order_ms;
-    format!(
-        "Resolved in {total} ms (load: {} ms, solve: {} ms, order: {} ms; {} VDB, {} repo)",
-        stats.load_ms, stats.solve_ms, stats.order_ms, stats.vdb_pkgs, stats.repo_pkgs
+    style.paint(
+        "2",
+        &format!(
+            "Resolved in {total} ms (load: {} ms, solve: {} ms, order: {} ms; {} VDB, {} repo)",
+            stats.load_ms, stats.solve_ms, stats.order_ms, stats.vdb_pkgs, stats.repo_pkgs
+        ),
     )
 }
 
@@ -471,19 +501,31 @@ fn reason_label(r: ConflictReason) -> &'static str {
     }
 }
 
+fn format_conflict_line(line: &str, style: Style) -> String {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    if trimmed.starts_with("All ebuilds") || trimmed.starts_with("!!!") {
+        return format!("{indent}{}", style.paint("31;1", trimmed));
+    }
+    if trimmed.contains(" (masked by: ") {
+        return format!("{indent}{}", format_candidate(trimmed, style));
+    }
+    line.to_owned()
+}
+
 /// Formats an UNSAT `ConflictReport` cleanly for stderr.
 fn format_conflict(c: &ConflictReport, style: Style) -> String {
     let mut buf = format!(
         "{} [{}] {}",
         style.paint("31;1", "!!!"),
-        reason_label(c.reason),
-        c.summary
+        style.paint("33;1", reason_label(c.reason)),
+        style.paint("1", &c.summary)
     );
     if !c.explanation.trim().is_empty() {
         buf.push('\n');
         for line in c.explanation.lines() {
             buf.push_str("  ");
-            buf.push_str(line);
+            buf.push_str(&format_conflict_line(line, style));
             buf.push('\n');
         }
     } else {
@@ -496,248 +538,5 @@ fn format_conflict(c: &ConflictReport, style: Style) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use mortis_plan::SCHEMA_VERSION;
-
-    use super::*;
-
-    const PLAIN: Style = Style { color: false };
-    const ANSI: Style = Style { color: true };
-
-    fn flag(name: &str, enabled: bool) -> UseFlagState {
-        UseFlagState {
-            name: name.into(),
-            enabled,
-            changed: false,
-            added: false,
-            removed: false,
-            forced: false,
-            masked: false,
-        }
-    }
-
-    #[test]
-    fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
-        let mut quic = flag("quic", true);
-        quic.changed = true;
-        let mut sslv3 = flag("sslv3", false);
-        sslv3.masked = true;
-        let mut zstd = flag("zstd", true);
-        zstd.changed = true;
-        zstd.added = true;
-        let mut abi_mips = flag("abi_mips_n32", false);
-        abi_mips.masked = true;
-
-        let plan = ResolvePlan {
-            schema_version: SCHEMA_VERSION,
-            status: ResolveStatus::Resolved,
-            actions: vec![
-                PlannedAction {
-                    kind: ActionKind::Ebuild,
-                    change: ChangeKind::Upgrade,
-                    cpv: "dev-libs/openssl-3.4.0".into(),
-                    old_cpv: Some("dev-libs/openssl-3.3.2".into()),
-                    old_repo: Some("gentoo".into()),
-                    slot: "0".into(),
-                    subslot: Some("3".into()),
-                    repo: Some("gentoo".into()),
-                    build_id: None,
-                    use_flags: vec![
-                        sslv3,
-                        flag("l10n_zh-CN", true),
-                        flag("l10n_ach", false),
-                        abi_mips,
-                        flag("abi_x86_64", true),
-                        flag("abi_x86_32", false),
-                        flag("asm", true),
-                        quic,
-                        zstd,
-                    ],
-                    download_size: 2 * 1024 * 1024,
-                    keyword_tag: Some(KeywordTag::Testing),
-                    in_world: true,
-                    in_system: true,
-                    defined_phases: Vec::new(),
-                    ebuild_path: None,
-                    deps: Vec::new(),
-                },
-                PlannedAction {
-                    kind: ActionKind::Binpkg,
-                    change: ChangeKind::SlotRebuild,
-                    cpv: "net-misc/curl-8.11.0".into(),
-                    old_cpv: Some("net-misc/curl-8.11.0".into()),
-                    old_repo: Some("gentoo".into()),
-                    slot: "0".into(),
-                    subslot: None,
-                    repo: Some("binhost".into()),
-                    build_id: Some(2),
-                    use_flags: Vec::new(),
-                    download_size: 1024 * 1024,
-                    keyword_tag: Some(KeywordTag::Unmasked),
-                    in_world: false,
-                    in_system: false,
-                    defined_phases: Vec::new(),
-                    ebuild_path: None,
-                    deps: Vec::new(),
-                },
-                PlannedAction {
-                    kind: ActionKind::Uninstall,
-                    change: ChangeKind::Uninstall,
-                    cpv: "dev-libs/old-0.9".into(),
-                    old_cpv: Some("dev-libs/old-0.9".into()),
-                    old_repo: None,
-                    slot: "0".into(),
-                    subslot: None,
-                    repo: None,
-                    build_id: None,
-                    use_flags: Vec::new(),
-                    download_size: 0,
-                    keyword_tag: None,
-                    in_world: false,
-                    in_system: false,
-                    defined_phases: Vec::new(),
-                    ebuild_path: None,
-                    deps: Vec::new(),
-                },
-            ],
-            blockers: vec![PlannedBlocker {
-                kind: BlockerKind::Soft,
-                atom: "!<dev-libs/old-1".into(),
-                owner: "dev-libs/openssl-3.4.0".into(),
-                blocked: vec!["dev-libs/old-0.9".into()],
-                resolved: true,
-            }],
-            warnings: vec!["overlay foo missing md5-cache".into()],
-            conflict: None,
-            stats: ResolveStats {
-                load_ms: 120,
-                solve_ms: 45,
-                order_ms: 15,
-                vdb_pkgs: 1373,
-                repo_pkgs: 33590,
-            },
-            skipped_updates: vec![SkippedUpdate {
-                cp_slot: "app-i18n/librime-lua:0".into(),
-                selected: "app-i18n/librime-lua-20250707183812".into(),
-                skipped: "app-i18n/librime-lua-20261129110132".into(),
-                reason: "unsatisfied dependencies".into(),
-                required_atom: Some(">=app-i18n/librime-1.18:0=".into()),
-                candidates: vec![
-                    "app-i18n/librime-1.18.0::gentoo (masked by: ~amd64 keyword)".into(),
-                ],
-            }],
-            rebuild_causes: vec![RebuildCause {
-                trigger_cpv: "app-i18n/opencc-1.4.2".into(),
-                trigger_slot: "0/1.4".into(),
-                rebuilt: vec!["app-i18n/librime-1.16.1-r1".into()],
-            }],
-            use_expand: vec!["ABI_MIPS".into(), "ABI_X86".into(), "L10N".into()],
-            use_expand_hidden: vec!["ABI_MIPS".into()],
-        };
-
-        let text = format_plan(&plan, PLAIN);
-        assert!(text.contains("!!! overlay foo missing md5-cache"), "{text}");
-        assert!(
-            text.contains(
-                "[blocks  b   ] !<dev-libs/old-1 (from dev-libs/openssl-3.4.0) (is blocking dev-libs/old-0.9)"
-            ),
-            "{text}"
-        );
-        // Compact [old_ver::old_repo], enabled-first USE, USE_EXPAND grouped, ABI_MIPS hidden.
-        assert!(
-            text.contains(
-                "[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2::gentoo] \
-                 USE=\"asm +quic* +zstd%* (-sslv3)\" ABI_X86=\"64 -32\" L10N=\"zh-CN -ach\" 2.0 MiB"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("ABI_MIPS"), "{text}");
-        assert!(
-            text.contains(
-                "[binary  rR #] net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] 1.0 MiB"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("[uninstall   ] dev-libs/old-0.9:0\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "Total: 3 packages (1 upgrade, 1 slot rebuild, 1 uninstall, 1 binary), Size of downloads: 3.0 MiB"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "app-i18n/opencc-1.4.2:0/1.4 causes rebuilds for:\n    app-i18n/librime-1.16.1-r1"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "!!! The following update has been skipped due to unsatisfied dependencies:"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("required: >=app-i18n/librime-1.18:0="),
-            "{text}"
-        );
-
-        // Bold system/world vs normal transitive dep coloring on TTY.
-        let colored = format_plan(&plan, ANSI);
-        assert!(
-            colored.contains("\x1b[36;1mdev-libs/openssl-3.4.0\x1b[0m"),
-            "{colored}"
-        );
-        assert!(
-            colored.contains("\x1b[35mnet-misc/curl-8.11.0-2\x1b[0m"),
-            "{colored}"
-        );
-    }
-
-    #[test]
-    fn hidden_use_expand_shown_when_flag_changed() {
-        let mut changed_hidden = flag("abi_mips_n32", true);
-        changed_hidden.changed = true;
-        let expand = ExpandLayout::new(&["ABI_MIPS".into()], &["ABI_MIPS".into()]);
-        assert_eq!(
-            format_use_groups(&[changed_hidden], &expand, PLAIN),
-            "ABI_MIPS=\"+n32*\""
-        );
-    }
-
-    #[test]
-    fn renders_empty_plan_and_unsat_conflict() {
-        let empty = ResolvePlan {
-            schema_version: SCHEMA_VERSION,
-            status: ResolveStatus::Resolved,
-            actions: Vec::new(),
-            blockers: Vec::new(),
-            warnings: Vec::new(),
-            conflict: None,
-            stats: ResolveStats::default(),
-            skipped_updates: Vec::new(),
-            rebuild_causes: Vec::new(),
-            use_expand: Vec::new(),
-            use_expand_hidden: Vec::new(),
-        };
-        assert!(format_plan(&empty, PLAIN).starts_with("Nothing to merge.\n"));
-
-        let conflict = ConflictReport {
-            reason: ConflictReason::Keyword,
-            summary: "app-misc/foo-2.0 is missing ~amd64 keyword".into(),
-            explanation: "root requires app-misc/foo >= 2.0\n  app-misc/foo-2.0 excluded (keyword)"
-                .into(),
-            hints: vec!["add `app-misc/foo ~amd64` to /etc/portage/package.accept_keywords".into()],
-        };
-        let text = format_conflict(&conflict, PLAIN);
-        assert!(text.contains("!!! [keyword] app-misc/foo-2.0"), "{text}");
-        assert!(
-            text.contains("  root requires app-misc/foo >= 2.0"),
-            "{text}"
-        );
-        assert!(text.contains("hint: add `app-misc/foo ~amd64`"), "{text}");
-    }
-}
+#[path = "resolve_out_tests.rs"]
+mod tests;

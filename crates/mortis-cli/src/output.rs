@@ -182,6 +182,38 @@ pub(crate) fn human_bytes(n: u64) -> String {
     }
 }
 
+/// ANSI SGR style helper (disabled when non-TTY or `NO_COLOR` is set).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Style {
+    color: bool,
+}
+
+impl Style {
+    /// Constructs a style with explicit color enablement (used by tests).
+    pub(crate) const fn new(color: bool) -> Self {
+        Self { color }
+    }
+
+    /// Detects color support for stdout.
+    pub(crate) fn stdout() -> Self {
+        Self::new(io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    }
+
+    /// Detects color support for stderr.
+    pub(crate) fn stderr() -> Self {
+        Self::new(io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    }
+
+    /// Wraps `text` in `\x1b[{code}m...\x1b[0m` when color is enabled.
+    pub(crate) fn paint(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+}
+
 /// Binpkgs Portage refused to index (`(path, reason)`).
 pub(crate) type Rejected = [(PathBuf, String)];
 
