@@ -10,15 +10,24 @@ use super::{
     KeywordMismatch, LicenseMismatch, MaskInfo, PkgMeta, RequiredUseFailure, UseEvaluator,
 };
 
+/// Portage `_emerge/resolver/output.py` mask/keyword status badge for a visible
+/// package (`#` → `*` → `~` → none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeywordStatus {
+    /// Accepted by global `ACCEPT_KEYWORDS` without unmasking.
+    Accepted,
+    /// Accepted via `package.accept_keywords` for a testing (`~arch`) keyword (`~`).
+    Testing,
+    /// Missing/foreign keyword accepted via `**` or `package.accept_keywords` (`*`).
+    MissingKeyword,
+    /// Matched `package.mask` and explicitly unmasked by `/etc/portage/package.unmask` (`#`).
+    Unmasked,
+}
+
 impl UseEvaluator {
-    /// Returns `Some(MaskInfo)` if `pkg` is masked by `package.mask` (repo,
-    /// profile, or user) and not cancelled by `-atom` / `package.unmask`.
-    pub fn check_mask(&self, pkg: &PkgMeta<'_>) -> Option<MaskInfo> {
-        if !self.user_package_unmask.matches(pkg).is_empty() {
-            return None;
-        }
+    fn raw_mask_atom(&self, pkg: &PkgMeta<'_>) -> Option<String> {
         if let Some(atom) = self.user_package_mask.matches(pkg).into_iter().last() {
-            return Some(MaskInfo { atom: atom.clone() });
+            return Some(atom.clone());
         }
         let mut active: Option<String> = None;
         for rt in self.repo_chain(pkg.repo) {
@@ -32,7 +41,67 @@ impl UseEvaluator {
         for entry in self.profile_package_mask.matches(pkg) {
             active = (!entry.negated).then(|| entry.raw.clone());
         }
-        active.map(|atom| MaskInfo { atom })
+        active
+    }
+
+    /// Returns `Some(MaskInfo)` if `pkg` is masked by `package.mask` (repo,
+    /// profile, or user) and not cancelled by `-atom` / `package.unmask`.
+    pub fn check_mask(&self, pkg: &PkgMeta<'_>) -> Option<MaskInfo> {
+        if !self.user_package_unmask.matches(pkg).is_empty() {
+            return None;
+        }
+        self.raw_mask_atom(pkg).map(|atom| MaskInfo { atom })
+    }
+
+    /// Returns `true` when `pkg` matched a `package.mask` entry and was
+    /// explicitly unmasked by `/etc/portage/package.unmask` (Portage `#` badge,
+    /// matching `_emerge/Package.py::isHardMasked` on an unmasked package).
+    pub fn was_unmasked(&self, pkg: &PkgMeta<'_>) -> bool {
+        self.check_mask(pkg).is_none() && self.raw_mask_atom(pkg).is_some()
+    }
+
+    /// Returns `true` when `pkg` lacks any matching `arch` or `~arch` keyword
+    /// under global `ACCEPT_KEYWORDS` (e.g. empty `KEYWORDS` accepted via `**`
+    /// or foreign arch; Portage `*` badge, matching `Package.get_keyword_mask() == "missing"`).
+    pub fn is_missing_keyword(&self, pkg: &PkgMeta<'_>) -> bool {
+        self.raw_keyword_badge(pkg) == KeywordStatus::MissingKeyword
+    }
+
+    /// Returns `true` when `pkg` is unaccepted under global `ACCEPT_KEYWORDS`
+    /// only because its matching keyword is testing (`~arch`), matching Portage
+    /// `Package.get_keyword_mask() == "unstable"` (`~` badge).
+    pub fn is_testing_keyword(&self, pkg: &PkgMeta<'_>) -> bool {
+        self.raw_keyword_badge(pkg) == KeywordStatus::Testing
+    }
+
+    /// Computes Portage's exact priority badge (`#` → `*` → `~` → `Accepted`)
+    /// matching `_emerge/resolver/output.py:132-147`.
+    pub fn keyword_status(&self, pkg: &PkgMeta<'_>) -> KeywordStatus {
+        if self.was_unmasked(pkg) {
+            KeywordStatus::Unmasked
+        } else {
+            self.raw_keyword_badge(pkg)
+        }
+    }
+
+    fn raw_keyword_badge(&self, pkg: &PkgMeta<'_>) -> KeywordStatus {
+        let global: BTreeSet<String> = self.global_accept_keywords.iter().cloned().collect();
+        let mygroups: Vec<String> = pkg.keywords.iter().map(ToString::to_string).collect();
+        let missing = missing_keywords(&global, &mygroups);
+        if missing.is_empty() {
+            return KeywordStatus::Accepted;
+        }
+        if missing.iter().any(|k| k == "**") {
+            return KeywordStatus::MissingKeyword;
+        }
+        if missing
+            .iter()
+            .any(|k| global.contains(k.trim_start_matches('~')))
+        {
+            KeywordStatus::Testing
+        } else {
+            KeywordStatus::MissingKeyword
+        }
     }
 
     /// Checks whether `pkg`'s `KEYWORDS` are accepted by `ACCEPT_KEYWORDS` +
@@ -478,5 +547,84 @@ mod tests {
             eff.enabled.contains("proc_wins"),
             "process env must beat package.use"
         );
+    }
+
+    #[test]
+    fn keyword_status_distinguishes_unmasked_missing_testing_and_accepted() {
+        let mut cfg = sample_config();
+        // Profile `-atom` unmask (like ::gentoo default/linux unmasking libseccomp) must NOT trigger `#`.
+        cfg.profiles[0]
+            .package_mask
+            .push("dev-libs/profile-cleared".into());
+        cfg.profiles[0]
+            .package_mask
+            .push("-dev-libs/profile-cleared".into());
+        cfg.user_package_keywords
+            .push(("dev-libs/live".into(), vec!["**".into()]));
+        cfg.user_package_keywords
+            .push(("dev-libs/foreign".into(), vec!["arm64".into()]));
+
+        let eval = UseEvaluator::new(&cfg);
+        let slot: Slot = "0".parse().unwrap();
+        let kw_stable = parse_keywords("amd64").unwrap();
+        let kw_testing = parse_keywords("~amd64").unwrap();
+        let kw_foreign = parse_keywords("arm64").unwrap();
+
+        let c_unmasked: Cpv = "dev-libs/demo-9.9".parse().unwrap();
+        let p_unmasked = PkgMeta {
+            cpv: &c_unmasked,
+            slot: &slot,
+            repo: Some("overlay"),
+            eapi: "8",
+            keywords: &kw_testing,
+            iuse: &[],
+            restrict: "",
+            properties: "",
+            license: "",
+        };
+        assert!(eval.was_unmasked(&p_unmasked));
+        assert_eq!(eval.keyword_status(&p_unmasked), KeywordStatus::Unmasked);
+
+        let c_testing: Cpv = "dev-libs/demo-2.0".parse().unwrap();
+        let p_testing = PkgMeta {
+            cpv: &c_testing,
+            ..p_unmasked
+        };
+        assert!(!eval.was_unmasked(&p_testing));
+        assert!(eval.is_testing_keyword(&p_testing));
+        assert!(!eval.is_missing_keyword(&p_testing));
+        assert_eq!(eval.keyword_status(&p_testing), KeywordStatus::Testing);
+
+        let c_live: Cpv = "dev-libs/live-9999".parse().unwrap();
+        let p_live = PkgMeta {
+            cpv: &c_live,
+            keywords: &[],
+            ..p_unmasked
+        };
+        assert!(eval.check_keywords(&p_live).is_ok());
+        assert!(eval.is_missing_keyword(&p_live));
+        assert_eq!(eval.keyword_status(&p_live), KeywordStatus::MissingKeyword);
+
+        let c_foreign: Cpv = "dev-libs/foreign-1.0".parse().unwrap();
+        let p_foreign = PkgMeta {
+            cpv: &c_foreign,
+            keywords: &kw_foreign,
+            ..p_unmasked
+        };
+        assert!(eval.check_keywords(&p_foreign).is_ok());
+        assert!(eval.is_missing_keyword(&p_foreign));
+        assert_eq!(
+            eval.keyword_status(&p_foreign),
+            KeywordStatus::MissingKeyword
+        );
+
+        let c_cleared: Cpv = "dev-libs/profile-cleared-1.0".parse().unwrap();
+        let p_cleared = PkgMeta {
+            cpv: &c_cleared,
+            keywords: &kw_stable,
+            ..p_unmasked
+        };
+        assert!(!eval.was_unmasked(&p_cleared));
+        assert_eq!(eval.keyword_status(&p_cleared), KeywordStatus::Accepted);
     }
 }

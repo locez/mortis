@@ -14,6 +14,8 @@ use crate::config::{DEFAULT_USE_ORDER, INCREMENTALS, PortageConfig};
 use crate::packages::BinpkgEntry;
 use crate::vdb::VdbPkg;
 
+pub use visibility::KeywordStatus;
+
 use rules::{
     MaskEntry, RepoUseTables, RuleTable, UseModifiers, apply_simple_incremental, apply_use_tokens,
     calc_profile_iuse_effective, eval_string_expr, expand_colon_syntax, insert_mask_rules,

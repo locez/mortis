@@ -142,6 +142,18 @@ impl RepoIndex {
             .find(|p| p.cpv == *cpv && repo.is_none_or(|r| p.repo == r))
     }
 
+    /// Returns `<repo.location>/<cat>/<pn>/<pf>.ebuild` when `pkg.repo` is
+    /// present in `config`.
+    pub fn ebuild_path(&self, config: &PortageConfig, pkg: &RepoPkg) -> Option<PathBuf> {
+        let repo = config.repo(&pkg.repo)?;
+        Some(
+            repo.location
+                .join(&pkg.cpv.category)
+                .join(&pkg.cpv.package)
+                .join(format!("{}.ebuild", pkg.cpv.pf())),
+        )
+    }
+
     /// Number of loaded ebuilds.
     pub fn len(&self) -> usize {
         self.packages.len()
@@ -504,6 +516,18 @@ mod tests {
             .find(&"app-misc/alive-1.0".parse().unwrap(), Some("overlay"))
             .unwrap();
         assert_eq!(alive.repo, "overlay");
+        assert_eq!(
+            idx.ebuild_path(&cfg, alive),
+            Some(
+                cfg.repo("overlay")
+                    .unwrap()
+                    .location
+                    .join("app-misc/alive/alive-1.0.ebuild")
+            )
+        );
+        let mut unknown = alive.clone();
+        unknown.repo = "nonexistent".into();
+        assert_eq!(idx.ebuild_path(&cfg, &unknown), None);
         assert!(
             idx.find(&"app-misc/ghost-2.0".parse().unwrap(), None)
                 .is_none()
