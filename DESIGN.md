@@ -75,7 +75,7 @@ mortis fetch [--config-root DIR] [--plan FILE|-] [--emit-plan] [--dry-run]
    probe: an embedded Python script using the installed Portage API with
    `PORTAGE_CONFIGROOT` = `--config-root`. It computes the merge list for the
    given atoms like `emerge -p` (honoring binhost settings), then emits:
-   settings (`DISTDIR`, `PKGDIR`, `GENTOO_MIRRORS`, GnuPG dir), every distfile (USE-evaluated `SRC_URI`,
+   settings (`DISTDIR`, `PKGDIR`, `GENTOO_MIRRORS`, `local` mirrors, GnuPG dir), every distfile (USE-evaluated `SRC_URI`,
    `->` renames resolved, `mirror://` third-party mirrors expanded, Manifest
    size + digests, `RESTRICT` fetch/mirror/primaryuri, owning CPVs) and every
    binpkg to download (CPV, `BUILD_ID`, remote URIs, `PKGDIR`-relative path,
@@ -84,14 +84,16 @@ mortis fetch [--config-root DIR] [--plan FILE|-] [--emit-plan] [--dry-run]
    `EffectPlan<FetchEffect>` keyed by absolute destination path. Candidate
    URLs follow Portage `fetch()` order. `uris` already holds the upstream
    URIs plus expanded third-party `mirror://` URIs and EAPI 8
-   `fetch+`/`mirror+` overrides, in Portage's order. Default: `GENTOO_MIRRORS`
-   first (`<mirror>/distfiles/<path>`, path from that mirror's
-   `distfiles/layout.conf`: flat, `filename-hash` or `content-hash`; flat on
-   error), then `uris`. `RESTRICT=primaryuri`: `uris` first, then
-   `GENTOO_MIRRORS`. `RESTRICT=mirror` or `fetch`: `GENTOO_MIRRORS` skipped
-   (third-party entries in `uris` are kept). For `RESTRICT=fetch`, `uris`
-   holds only override-allowed URIs (normally none): a missing file is
-   reported `restricted`.
+   `fetch+`/`mirror+` overrides, in Portage's order. Mirror lists use
+   `<mirror>/distfiles/<path>` (path from that mirror's `distfiles/layout.conf`:
+   flat, `filename-hash` or `content-hash`; flat on error). Default:
+   `local_mirrors` (`/etc/portage/mirrors` `local`, always allowed) then
+   `GENTOO_MIRRORS`, then `uris`. `RESTRICT=primaryuri`: `uris` first, then
+   `local_mirrors` and `GENTOO_MIRRORS`. `RESTRICT=mirror` or `fetch`:
+   `GENTOO_MIRRORS` skipped (`local_mirrors` and third-party/override entries
+   in `uris` are kept). For `RESTRICT=fetch`, `uris` holds only
+   override-allowed URIs: if neither `local_mirrors` nor `uris` yields the
+   file, a missing file is reported `restricted`.
 3. **Execute.** Bounded global and per-host concurrency; files already
    present and verified are skipped (`present`). Local `DISTDIR` is always
    flat. Distfiles stream into `DISTDIR/<file>.__download__` under the lock

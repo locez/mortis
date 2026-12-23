@@ -74,7 +74,11 @@ mod tests {
         let m = FetchManifest::from_json(MINIMAL).unwrap();
         assert!(m.distfiles[0].restrict.mirror && !m.distfiles[0].restrict.fetch);
         assert_eq!(m.binpkgs[0].signature, SignaturePolicy::Required);
-        assert!(m.settings.mirrors.is_empty() && m.settings.gpg_dir.is_none());
+        assert!(
+            m.settings.mirrors.is_empty()
+                && m.settings.local_mirrors.is_empty()
+                && m.settings.gpg_dir.is_none()
+        );
         let again = FetchManifest::from_json(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(m, again);
     }

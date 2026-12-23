@@ -49,6 +49,11 @@ pub struct Settings {
     /// `GENTOO_MIRRORS`, in preference order (base URLs, without `/distfiles`).
     #[serde(default)]
     pub mirrors: Vec<String>,
+    /// Local mirrors from `/etc/portage/mirrors` (`local`), in preference order
+    /// (base URLs, without `/distfiles`). Tried before `mirrors` and always
+    /// allowed even under `RESTRICT=mirror` or `RESTRICT=fetch`.
+    #[serde(default)]
+    pub local_mirrors: Vec<String>,
     /// GnuPG home holding trusted binpkg signing keys (`PORTAGE_GPG_DIR`-like).
     #[serde(default)]
     pub gpg_dir: Option<PathBuf>,
@@ -57,13 +62,14 @@ pub struct Settings {
 /// `RESTRICT` flags relevant to fetching.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Restrict {
-    /// `RESTRICT=fetch`: never download; only verify a user-provided file.
+    /// `RESTRICT=fetch`: skip `GENTOO_MIRRORS` and non-override upstream URIs
+    /// (`local_mirrors` and override-allowed `uris` remain eligible).
     #[serde(default)]
     pub fetch: bool,
-    /// `RESTRICT=mirror`: skip `GENTOO_MIRRORS`.
+    /// `RESTRICT=mirror`: skip `GENTOO_MIRRORS` (`local_mirrors` still tried).
     #[serde(default)]
     pub mirror: bool,
-    /// `RESTRICT=primaryuri`: try `uris` before `GENTOO_MIRRORS`.
+    /// `RESTRICT=primaryuri`: try `uris` before `local_mirrors` and `GENTOO_MIRRORS`.
     #[serde(default)]
     pub primaryuri: bool,
 }
