@@ -5,7 +5,7 @@ Runs read-only SAT checks against the host/container Portage tree and isolated
 merge parity checks inside temporary merged-usr roots under /tmp (never touches /).
 """
 
-import argparse, hashlib, io, json, os, re, shutil, stat, struct, subprocess, sys
+import argparse, grp, hashlib, io, json, os, pwd, re, shutil, stat, struct, subprocess, sys
 import tarfile, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 
@@ -127,7 +127,9 @@ def run_sat_suite(mortis_bin: Path, strict_overlays: bool) -> list[str]:
         pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags], env=env)
         t_m = time.monotonic() - t1
         if pe.returncode != pm.returncode:
-            msg = f"[{name}] exit code mismatch: emerge={pe.returncode} mortis={pm.returncode}"
+            e_tail = (pe.stderr or pe.stdout).strip().splitlines()[-3:]
+            m_tail = (pm.stderr or pm.stdout).strip().splitlines()[-3:]
+            msg = f"[{name}] exit code mismatch: emerge={pe.returncode} mortis={pm.returncode} (emerge={e_tail!r}, mortis={m_tail!r})"
             print(f"  [FAIL] {msg}")
             failures.append(msg)
             continue
@@ -542,13 +544,21 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
     write_packages_index(pkgdir, pkg_entries)
     packages_idx_snapshot = (pkgdir / "Packages").read_text()
 
+    nonroot_env = {}
+    if not is_root:
+        for k, fn in (("PORTAGE_USERNAME", lambda: pwd.getpwuid(os.getuid()).pw_name), ("PORTAGE_GRPNAME", lambda: grp.getgrgid(os.getgid()).gr_name)):
+            try:
+                nonroot_env[k] = fn()
+            except KeyError:
+                pass
+
     def merge_atoms(atoms, use_binpkg: bool):
         timings = {}
         for side, root in (("ref", root_ref), ("nat", root_nat)):
             (pkgdir / "Packages").write_text(packages_idx_snapshot)
             env = {
-                **os.environ, "PORTAGE_CONFIGROOT": str(cfg), "ROOT": str(root), "PORTAGE_TMPDIR": str(tmpdir),
-                "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
+                **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(cfg), "ROOT": str(root),
+                "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
             }
             if side == "ref" and is_root:
                 cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg), "--root", str(root), "-1", "--nodeps"]
@@ -581,23 +591,18 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
 
     diffs = diff_roots(root_ref, root_nat, check_ownership=is_root)
     for rel_chk, is_sym, label in (
-        ("etc/._cfg0000_parity.conf", False, "expected /etc/._cfg0000_parity.conf"),
+        ("etc/._cfg0000_parity.conf", False, "/etc/._cfg0000_parity.conf"),
         ("usr/lib64/libparity.so.1.0.0", False, "preserved libparity.so.1.0.0"),
         ("usr/lib64/libparity.so.1", True, "preserved SONAME symlink libparity.so.1"),
     ):
-        ok = (root_nat / rel_chk).is_symlink() if is_sym else (root_nat / rel_chk).is_file()
-        if not ok:
+        if not ((root_nat / rel_chk).is_symlink() if is_sym else (root_nat / rel_chk).is_file()):
             diffs.append(f"{label} missing in native root")
     if is_root:
-        for rel_bin, want_mode in (("usr/bin/chage", 0o2755), ("usr/bin/passwd", 0o4755)):
-            if (bp := root_nat / rel_bin).is_file() and stat.S_IMODE(bp.stat().st_mode) != want_mode:
-                diffs.append(f"{rel_bin} expected mode {oct(want_mode)}, got {oct(stat.S_IMODE(bp.stat().st_mode))}")
-
+        for rel_bin, want in (("usr/bin/chage", 0o2755), ("usr/bin/passwd", 0o4755)):
+            if (bp := root_nat / rel_bin).is_file() and stat.S_IMODE(bp.stat().st_mode) != want:
+                diffs.append(f"{rel_bin} expected {oct(want)}, got {oct(stat.S_IMODE(bp.stat().st_mode))}")
     if diffs:
-        for d in diffs[:30]:
-            print(f"  [DIFF] {d}")
-        if len(diffs) > 30:
-            print(f"  ... and {len(diffs) - 30} more diffs")
+        print("\n".join(f"  [DIFF] {d}" for d in diffs[:30]) + (f"\n  ... +{len(diffs) - 30} more" if len(diffs) > 30 else ""))
         return diffs
     print("  [OK] Merge parity: 0 filesystem diffs, 0 VDB diffs, 0 preserved-libs/CONFIG_PROTECT diffs!")
     return []
