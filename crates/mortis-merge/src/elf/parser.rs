@@ -17,6 +17,7 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const SHT_DYNAMIC: u32 = 6;
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -25,6 +26,8 @@ const DT_STRSZ: u64 = 10;
 const DT_SONAME: u64 = 14;
 const DT_RPATH: u64 = 15;
 const DT_RUNPATH: u64 = 29;
+const DT_FLAGS_1: u64 = 0x6fff_fffb;
+const DF_1_PIE: u64 = 0x0800_0000;
 
 /// Parses one ELF32/ELF64 binary at `path`, returning `Ok(None)` for non-ELF
 /// or non-dynamic (`ET_REL` / static) files.
@@ -156,6 +159,7 @@ fn parse_elf_bytes(bytes: &[u8], image_rel_path: &str) -> Option<NeededEntry> {
 
     let mut loads: Vec<(u64, u64, u64)> = Vec::new();
     let mut dyn_range: Option<(usize, usize)> = None;
+    let mut has_interp = false;
     if e_phoff > 0 && e_phentsize > 0 {
         for i in 0..e_phnum {
             let off = (e_phoff as usize).checked_add(i.checked_mul(e_phentsize)?)?;
@@ -173,6 +177,8 @@ fn parse_elf_bytes(bytes: &[u8], image_rel_path: &str) -> Option<NeededEntry> {
                 loads.push((p_vaddr, p_offset, p_filesz));
             } else if p_type == PT_DYNAMIC {
                 dyn_range = Some((p_offset as usize, p_filesz as usize));
+            } else if p_type == PT_INTERP {
+                has_interp = true;
             }
         }
     }
@@ -223,6 +229,7 @@ fn parse_elf_bytes(bytes: &[u8], image_rel_path: &str) -> Option<NeededEntry> {
     let mut needed_offs: Vec<usize> = Vec::new();
     let mut rpath_off: Option<usize> = None;
     let mut runpath_off: Option<usize> = None;
+    let mut is_pie = false;
 
     let mut pos = 0;
     while pos + step <= dyn_slice.len() {
@@ -243,6 +250,7 @@ fn parse_elf_bytes(bytes: &[u8], image_rel_path: &str) -> Option<NeededEntry> {
             DT_NEEDED => needed_offs.push(val as usize),
             DT_RPATH => rpath_off = Some(val as usize),
             DT_RUNPATH => runpath_off = Some(val as usize),
+            DT_FLAGS_1 if (val & DF_1_PIE) != 0 => is_pie = true,
             _ => {}
         }
     }
@@ -262,9 +270,18 @@ fn parse_elf_bytes(bytes: &[u8], image_rel_path: &str) -> Option<NeededEntry> {
         })
         .unwrap_or(&[]);
 
-    let soname = soname_off
-        .and_then(|o| read_cstr(strtab, o))
-        .unwrap_or_default();
+    let filename = normalize_rel_path(image_rel_path);
+    // Portage `misc-functions.sh:227` (bug #715162): infer implicit `soname = basename`
+    // for non-PIE `ET_DYN` shared objects lacking an explicit `DT_SONAME`.
+    let soname = match soname_off.and_then(|o| read_cstr(strtab, o)) {
+        Some(s) if !s.is_empty() => s,
+        _ if e_type == ET_DYN && !has_interp && !is_pie => Path::new(&filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    };
     let needed = needed_offs
         .into_iter()
         .filter_map(|o| read_cstr(strtab, o))
@@ -282,7 +299,7 @@ fn parse_elf_bytes(bytes: &[u8], image_rel_path: &str) -> Option<NeededEntry> {
 
     Some(NeededEntry {
         arch: elf_arch_label(e_machine),
-        filename: normalize_rel_path(image_rel_path),
+        filename,
         soname,
         runpaths,
         needed,

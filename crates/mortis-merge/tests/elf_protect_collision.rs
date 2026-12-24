@@ -46,18 +46,31 @@ fn md5_hex(data: &[u8]) -> String {
     s
 }
 
-/// Builds a minimal valid ELF32 or ELF64 (LE or BE) shared object/executable
-/// with `PT_LOAD`, `PT_DYNAMIC`, and `.dynstr` (`DT_STRTAB`/`DT_SONAME`/
-/// `DT_NEEDED`/`DT_RUNPATH`).
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ElfKind {
+    Rel,
+    Exec,
+    Dyn,
+    PieFlags,
+    PieInterp,
+}
+
+/// Builds a minimal valid ELF32/ELF64 (LE/BE) object with `PT_LOAD`,
+/// `PT_DYNAMIC` (plus optional `PT_INTERP` / `DF_1_PIE`), and `.dynstr`.
 fn build_minimal_elf(
     is_64: bool,
     is_le: bool,
-    e_type: u16,
+    kind: ElfKind,
     e_machine: u16,
     soname: Option<&str>,
     needed: &[&str],
     runpath: Option<&str>,
 ) -> Vec<u8> {
+    let e_type: u16 = match kind {
+        ElfKind::Rel => 1,
+        ElfKind::Exec => 2,
+        ElfKind::Dyn | ElfKind::PieFlags | ElfKind::PieInterp => 3,
+    };
     let mut strtab: Vec<u8> = vec![0];
     let mut add_str = |s: &str| -> u64 {
         let off = strtab.len() as u64;
@@ -71,18 +84,18 @@ fn build_minimal_elf(
 
     let ehdr_sz: usize = if is_64 { 64 } else { 52 };
     let phdr_sz: usize = if is_64 { 56 } else { 32 };
-    let phnum: usize = 2; // PT_LOAD + PT_DYNAMIC
+    let phnum: usize = if kind == ElfKind::PieInterp { 3 } else { 2 };
     let dyn_off = ehdr_sz + phnum * phdr_sz;
 
-    let mut dyn_entries: Vec<(u64, u64)> = Vec::new();
-    for off in needed_offs {
-        dyn_entries.push((1, off)); // DT_NEEDED
-    }
+    let mut dyn_entries: Vec<(u64, u64)> = needed_offs.into_iter().map(|o| (1, o)).collect();
     if let Some(off) = soname_off {
         dyn_entries.push((14, off)); // DT_SONAME
     }
     if let Some(off) = runpath_off {
         dyn_entries.push((29, off)); // DT_RUNPATH
+    }
+    if kind == ElfKind::PieFlags {
+        dyn_entries.push((0x6fff_fffb, 0x0800_0000)); // DT_FLAGS_1 = DF_1_PIE
     }
     let dyn_step = if is_64 { 16 } else { 8 };
     // +3 for DT_STRTAB, DT_STRSZ, DT_NULL
@@ -96,63 +109,46 @@ fn build_minimal_elf(
     dyn_entries.push((0, 0)); // DT_NULL
 
     let mut buf = vec![0u8; total_sz];
-    let w16 = |b: &mut [u8], o: usize, v: u16| {
-        b[o..o + 2].copy_from_slice(&if is_le {
+    let w_int = |b: &mut [u8], o: usize, v: u64, n: usize| {
+        let raw = if is_le {
             v.to_le_bytes()
         } else {
             v.to_be_bytes()
-        });
+        };
+        let src = if is_le { &raw[..n] } else { &raw[8 - n..] };
+        b[o..o + n].copy_from_slice(src);
     };
-    let w32 = |b: &mut [u8], o: usize, v: u32| {
-        b[o..o + 4].copy_from_slice(&if is_le {
-            v.to_le_bytes()
-        } else {
-            v.to_be_bytes()
-        });
-    };
-    let w_word = |b: &mut [u8], o: usize, v: u64| {
-        if is_64 {
-            b[o..o + 8].copy_from_slice(&if is_le {
-                v.to_le_bytes()
-            } else {
-                v.to_be_bytes()
-            });
-        } else {
-            w32(b, o, v as u32);
-        }
-    };
+    let w_sz = if is_64 { 8 } else { 4 };
 
     buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
     buf[4] = if is_64 { 2 } else { 1 };
     buf[5] = if is_le { 1 } else { 2 };
     buf[6] = 1;
-    w16(&mut buf, 16, e_type);
-    w16(&mut buf, 18, e_machine);
-    w32(&mut buf, 20, 1);
+    w_int(&mut buf, 16, u64::from(e_type), 2);
+    w_int(&mut buf, 18, u64::from(e_machine), 2);
+    w_int(&mut buf, 20, 1, 4);
 
     let (phoff_o, ehsz_o, phent_o, phnum_o) = if is_64 {
         (32, 52, 54, 56)
     } else {
         (28, 40, 42, 44)
     };
-    w_word(&mut buf, phoff_o, ehdr_sz as u64);
-    w16(&mut buf, ehsz_o, ehdr_sz as u16);
-    w16(&mut buf, phent_o, phdr_sz as u16);
-    w16(&mut buf, phnum_o, phnum as u16);
+    w_int(&mut buf, phoff_o, ehdr_sz as u64, w_sz);
+    w_int(&mut buf, ehsz_o, ehdr_sz as u64, 2);
+    w_int(&mut buf, phent_o, phdr_sz as u64, 2);
+    w_int(&mut buf, phnum_o, phnum as u64, 2);
 
     let write_phdr = |b: &mut [u8], base: usize, ptype: u32, off: u64, va: u64, sz: u64| {
-        w32(b, base, ptype);
-        if is_64 {
-            w_word(b, base + 8, off);
-            w_word(b, base + 16, va);
-            w_word(b, base + 32, sz);
-            w_word(b, base + 40, sz);
+        w_int(b, base, u64::from(ptype), 4);
+        let (o1, o2, o3, o4) = if is_64 {
+            (8, 16, 32, 40)
         } else {
-            w_word(b, base + 4, off);
-            w_word(b, base + 8, va);
-            w_word(b, base + 16, sz);
-            w_word(b, base + 20, sz);
-        }
+            (4, 8, 16, 20)
+        };
+        w_int(b, base + o1, off, w_sz);
+        w_int(b, base + o2, va, w_sz);
+        w_int(b, base + o3, sz, w_sz);
+        w_int(b, base + o4, sz, w_sz);
     };
     write_phdr(&mut buf, ehdr_sz, 1, 0, vaddr_base, total_sz as u64);
     write_phdr(
@@ -163,12 +159,15 @@ fn build_minimal_elf(
         vaddr_base + dyn_off as u64,
         dyn_sz as u64,
     );
+    if kind == ElfKind::PieInterp {
+        write_phdr(&mut buf, ehdr_sz + 2 * phdr_sz, 3, 0, vaddr_base, 0);
+    }
 
     let half = dyn_step / 2;
     for (i, (tag, val)) in dyn_entries.into_iter().enumerate() {
         let off = dyn_off + i * dyn_step;
-        w_word(&mut buf, off, tag);
-        w_word(&mut buf, off + half, val);
+        w_int(&mut buf, off, tag, w_sz);
+        w_int(&mut buf, off + half, val, w_sz);
     }
 
     buf[strtab_off..].copy_from_slice(&strtab);
@@ -198,12 +197,16 @@ fn sym(path: &str, target: &str) -> ContentsEntry {
     }
 }
 
+fn elf64(kind: ElfKind, soname: Option<&str>, needed: &[&str]) -> Vec<u8> {
+    build_minimal_elf(true, true, kind, 62, soname, needed, None)
+}
+
 fn elf64_so(soname: &str, needed: &[&str]) -> Vec<u8> {
-    build_minimal_elf(true, true, 3, 62, Some(soname), needed, None)
+    elf64(ElfKind::Dyn, Some(soname), needed)
 }
 
 fn elf64_bin(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
-    build_minimal_elf(true, true, 2, 62, None, needed, runpath)
+    build_minimal_elf(true, true, ElfKind::Exec, 62, None, needed, runpath)
 }
 
 #[test]
@@ -214,37 +217,62 @@ fn elf32_elf64_le_be_scanner_and_needed_elf_2_roundtrip() {
     let elf64_le = build_minimal_elf(
         true,
         true,
-        3,
+        ElfKind::Dyn,
         62,
         Some("libfoo.so.1"),
         &["libbar.so.2", "libc.so.6"],
         Some("$ORIGIN:/usr/lib64/custom"),
     );
-    let elf32_le = build_minimal_elf(false, true, 3, 3, Some("libfoo.so.1"), &["libc.so.6"], None);
-    let elf64_be = build_minimal_elf(true, false, 2, 21, None, &["libc.so.6"], None);
-    let et_rel = build_minimal_elf(true, true, 1, 62, None, &[], None);
+    let elf32_le = build_minimal_elf(
+        false,
+        true,
+        ElfKind::Dyn,
+        3,
+        Some("libfoo.so.1"),
+        &["libc.so.6"],
+        None,
+    );
+    let elf64_be = build_minimal_elf(true, false, ElfKind::Exec, 21, None, &["libc.so.6"], None);
 
     write_file(&img.join("usr/lib64/libfoo.so.1.0"), &elf64_le);
+    write_file(
+        &img.join("usr/lib64/libc.so.6"),
+        &elf64(ElfKind::PieInterp, Some("libc.so.6"), &[]),
+    );
+    write_file(
+        &img.join("usr/lib64/ext_mod.so"),
+        &elf64(ElfKind::Dyn, None, &["libc.so.6"]),
+    );
     write_file(&img.join("usr/lib/libfoo.so.1.0"), &elf32_le);
+    write_file(
+        &img.join("usr/bin/pie_flags"),
+        &elf64(ElfKind::PieFlags, None, &["libc.so.6"]),
+    );
+    write_file(
+        &img.join("usr/bin/pie_interp"),
+        &elf64(ElfKind::PieInterp, None, &["libc.so.6"]),
+    );
     write_file(&img.join("usr/bin/ppc64tool"), &elf64_be);
-    write_file(&img.join("usr/lib64/obj.o"), &et_rel);
+    write_file(
+        &img.join("usr/lib64/obj.o"),
+        &elf64(ElfKind::Rel, None, &[]),
+    );
     write_file(&img.join("usr/share/readme.txt"), b"not an elf");
     symlink("libfoo.so.1.0", img.join("usr/lib64/libfoo.so.1")).unwrap();
 
     // Non-ELF and ET_REL return Ok(None).
-    assert_eq!(
-        scan_elf_file(&img.join("usr/share/readme.txt"), "/usr/share/readme.txt").unwrap(),
-        None
-    );
-    assert_eq!(
-        scan_elf_file(&img.join("usr/lib64/obj.o"), "/usr/lib64/obj.o").unwrap(),
-        None
-    );
+    for rel in ["/usr/share/readme.txt", "/usr/lib64/obj.o"] {
+        assert_eq!(scan_elf_file(&img.join(&rel[1..]), rel).unwrap(), None);
+    }
 
     let scanned = scan_image_elfs(&img).unwrap();
     let expected = concat!(
+        "X86_64;/usr/bin/pie_flags;;;libc.so.6;x86_64\n",
+        "X86_64;/usr/bin/pie_interp;;;libc.so.6;x86_64\n",
         "PPC64;/usr/bin/ppc64tool;;;libc.so.6;ppc_64\n",
         "386;/usr/lib/libfoo.so.1.0;libfoo.so.1;;libc.so.6;x86_32\n",
+        "X86_64;/usr/lib64/ext_mod.so;ext_mod.so;;libc.so.6;x86_64\n",
+        "X86_64;/usr/lib64/libc.so.6;libc.so.6;;;x86_64\n",
         "X86_64;/usr/lib64/libfoo.so.1.0;libfoo.so.1;$ORIGIN:/usr/lib64/custom;libbar.so.2,libc.so.6;x86_64\n",
     );
     let text = format_needed_elf_2(&scanned);
@@ -413,33 +441,15 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
     let mut confmem = ConfMem::load(&confmem_path).unwrap();
     assert!(confmem.entries.is_empty());
 
-    let eval_f =
-        |cm: &mut ConfMem, ignore: bool, rel: &str, bytes: &[u8], inst: Option<&ContentsEntry>| {
-            let dst = root.join(rel.trim_start_matches('/'));
-            decide_protect(
-                &cp,
-                cm,
-                true,
-                ignore,
-                &dst,
-                rel,
-                &md5_hex(bytes),
-                None,
-                inst,
-            )
-            .unwrap()
-        };
+    let eval_f = |cm: &mut ConfMem, rel: &str, bytes: &[u8], inst: Option<&ContentsEntry>| {
+        let dst = root.join(rel.trim_start_matches('/'));
+        decide_protect(&cp, cm, true, false, &dst, rel, &md5_hex(bytes), None, inst).unwrap()
+    };
 
     // Zero-byte `.keep*` file is never protected.
     write_file(&root.join("etc/conf.d/.keep_app-misc_demo-0"), b"edited");
     assert_eq!(
-        eval_f(
-            &mut confmem,
-            false,
-            "/etc/conf.d/.keep_app-misc_demo-0",
-            b"",
-            None
-        ),
+        eval_f(&mut confmem, "/etc/conf.d/.keep_app-misc_demo-0", b"", None),
         ProtectDecision::Overwrite
     );
 
@@ -449,7 +459,7 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
     write_file(&dest, v1);
     let inst_v1 = obj("/etc/app.conf", md5_hex(v1));
     assert_eq!(
-        eval_f(&mut confmem, false, "/etc/app.conf", v2, Some(&inst_v1)),
+        eval_f(&mut confmem, "/etc/app.conf", v2, Some(&inst_v1)),
         ProtectDecision::Overwrite
     );
 
@@ -457,7 +467,7 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
     write_file(&dest, b"admin=custom\n");
     let cfg0 = root.join("etc/._cfg0000_app.conf");
     assert_eq!(
-        eval_f(&mut confmem, false, "/etc/app.conf", v2, Some(&inst_v1)),
+        eval_f(&mut confmem, "/etc/app.conf", v2, Some(&inst_v1)),
         ProtectDecision::Protect { dest: cfg0.clone() }
     );
     write_file(&cfg0, v2);
@@ -468,17 +478,26 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
 
     // (3) Identical update -> SkipConfMem; with `ignore_confmem=true` -> dedups to `._cfg0000_`!
     assert_eq!(
-        eval_f(&mut confmem2, false, "/etc/app.conf", v2, Some(&inst_v1)),
+        eval_f(&mut confmem2, "/etc/app.conf", v2, Some(&inst_v1)),
         ProtectDecision::SkipConfMem
     );
-    assert_eq!(
-        eval_f(&mut confmem2, true, "/etc/app.conf", v2, Some(&inst_v1)),
-        ProtectDecision::Protect { dest: cfg0.clone() }
-    );
+    let dedup = decide_protect(
+        &cp,
+        &mut confmem2,
+        true,
+        true,
+        &dest,
+        "/etc/app.conf",
+        &md5_hex(v2),
+        None,
+        Some(&inst_v1),
+    )
+    .unwrap();
+    assert_eq!(dedup, ProtectDecision::Protect { dest: cfg0.clone() });
 
     // (4) New content v3 -> allocates `._cfg0001_app.conf`!
     assert_eq!(
-        eval_f(&mut confmem2, false, "/etc/app.conf", v3, Some(&inst_v1)),
+        eval_f(&mut confmem2, "/etc/app.conf", v3, Some(&inst_v1)),
         ProtectDecision::Protect {
             dest: root.join("etc/._cfg0001_app.conf")
         }
@@ -487,13 +506,7 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
     // (5) Admin deleted previously installed config -> forces `._cfg0000_` (bug #523684)!
     let inst_del = obj("/etc/deleted.conf", md5_hex(v1));
     assert_eq!(
-        eval_f(
-            &mut confmem2,
-            false,
-            "/etc/deleted.conf",
-            v2,
-            Some(&inst_del)
-        ),
+        eval_f(&mut confmem2, "/etc/deleted.conf", v2, Some(&inst_del)),
         ProtectDecision::Protect {
             dest: root.join("etc/._cfg0000_deleted.conf")
         }
@@ -505,19 +518,20 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
     let inst_sym = sym("/etc/localtime", "/usr/share/zoneinfo/UTC");
     let sym_new = "/usr/share/zoneinfo/Etc/UTC";
     let sym_cfg0 = root.join("etc/._cfg0000_localtime");
+    let sym_dec = decide_protect(
+        &cp,
+        &mut confmem2,
+        true,
+        false,
+        &sym_dest,
+        "/etc/localtime",
+        &md5_hex(sym_new.as_bytes()),
+        Some(sym_new),
+        Some(&inst_sym),
+    )
+    .unwrap();
     assert_eq!(
-        decide_protect(
-            &cp,
-            &mut confmem2,
-            true,
-            false,
-            &sym_dest,
-            "/etc/localtime",
-            &md5_hex(sym_new.as_bytes()),
-            Some(sym_new),
-            Some(&inst_sym),
-        )
-        .unwrap(),
+        sym_dec,
         ProtectDecision::Protect {
             dest: sym_cfg0.clone()
         }
@@ -551,17 +565,25 @@ fn collision_merged_usr_ignore_protect_and_preserved_lib_handoff() {
         canonical_parent_key(&root.join("usr/lib64/libself.so")).unwrap()
     );
 
-    // Live files on ROOT:
-    write_file(&root.join("usr/lib64/libself.so"), b"old-self");
-    write_file(&root.join("usr/lib64/libforeign.so"), b"foreign");
-    write_file(&root.join("usr/lib64/libpreserved.so.1"), b"preserved");
-    write_file(&root.join("usr/bin/stray"), b"unowned");
-    write_file(&root.join("usr/share/ignored/cache.pyc"), b"pyc");
-    write_file(&root.join("etc/app.conf"), b"protected-cfg");
+    // Live files on ROOT & incoming image files:
+    for (base, rel, data) in [
+        (&root, "usr/lib64/libself.so", &b"old-self"[..]),
+        (&root, "usr/lib64/libforeign.so", b"foreign"),
+        (&root, "usr/lib64/libpreserved.so.1", b"preserved"),
+        (&root, "usr/bin/stray", b"unowned"),
+        (&root, "usr/share/ignored/cache.pyc", b"pyc"),
+        (&root, "etc/app.conf", b"protected-cfg"),
+        (&img, "usr/lib64/libself.so", b"new-self"),
+        (&img, "usr/lib64/libforeign.so", b"collide"),
+        (&img, "usr/lib64/libpreserved.so.1", b"re-adopt"),
+        (&img, "usr/bin/stray", b"collide-unowned"),
+        (&img, "usr/share/ignored/cache.pyc", b"new-pyc"),
+        (&img, "etc/app.conf", b"new-cfg"),
+    ] {
+        write_file(&base.join(rel), data);
+    }
 
-    // VDB records:
-    // - Replacing pkg owned `/lib64/libself.so` (pre-merged-usr path!)
-    // - Foreign pkg owned `/lib64/libforeign.so` (pre-merged-usr path!)
+    // VDB records (pre-merged-usr `/lib64/...` paths):
     write_file(
         &vdb.join("dev-libs/self-1.0/CONTENTS"),
         b"obj /lib64/libself.so 00000000000000000000000000000000 100\n",
@@ -570,14 +592,6 @@ fn collision_merged_usr_ignore_protect_and_preserved_lib_handoff() {
         &vdb.join("dev-libs/foreign-1.0/CONTENTS"),
         b"obj /lib64/libforeign.so 11111111111111111111111111111111 100\n",
     );
-
-    // Incoming image installs into `/usr/lib64/...` plus stray, ignored, protected, and sym-over-dir.
-    write_file(&img.join("usr/lib64/libself.so"), b"new-self");
-    write_file(&img.join("usr/lib64/libforeign.so"), b"collide");
-    write_file(&img.join("usr/lib64/libpreserved.so.1"), b"re-adopt");
-    write_file(&img.join("usr/bin/stray"), b"collide-unowned");
-    write_file(&img.join("usr/share/ignored/cache.pyc"), b"new-pyc");
-    write_file(&img.join("etc/app.conf"), b"new-cfg");
     fs::create_dir_all(img.join("usr/bin")).unwrap();
     symlink("something", img.join("usr/bin/dir_target")).unwrap();
 
@@ -618,42 +632,30 @@ fn collision_merged_usr_ignore_protect_and_preserved_lib_handoff() {
     // (1) ProtectOwned: blocks foreign + sym-over-dir, allows unowned stray + replacing + ignored + protected,
     //     and routes preserved library into `preserved_lib_handoffs`!
     let rep_po = run(CollisionPolicy::ProtectOwned);
-    fn paths(r: &mortis_merge::collision::CollisionReport) -> Vec<&PathBuf> {
-        r.collisions.iter().map(|c| &c.path).collect()
-    }
-    assert_eq!(
-        paths(&rep_po),
-        [
-            &root.join("usr/bin/dir_target"),
-            &root.join("usr/lib64/libforeign.so")
-        ]
+    let paths = |r: &mortis_merge::collision::CollisionReport| {
+        r.collisions
+            .iter()
+            .map(|c| c.path.clone())
+            .collect::<Vec<_>>()
+    };
+    let (p_dir, p_for, p_stray) = (
+        root.join("usr/bin/dir_target"),
+        root.join("usr/lib64/libforeign.so"),
+        root.join("usr/bin/stray"),
     );
+    assert_eq!(paths(&rep_po), [p_dir.clone(), p_for.clone()]);
     assert_eq!(
         rep_po.collisions[1].owner_cpv.as_deref(),
         Some("dev-libs/foreign-1.0")
     );
     assert_eq!(rep_po.preserved_lib_handoffs.len(), 1);
-    assert_eq!(
-        rep_po.preserved_lib_handoffs[0].path,
-        root.join("usr/lib64/libpreserved.so.1")
-    );
-    assert_eq!(
-        rep_po.preserved_lib_handoffs[0]
-            .preserved_lib_owner
-            .as_deref(),
-        Some("dev-libs/old-1.0")
-    );
+    let ho = &rep_po.preserved_lib_handoffs[0];
+    assert_eq!(ho.path, root.join("usr/lib64/libpreserved.so.1"));
+    assert_eq!(ho.preserved_lib_owner.as_deref(), Some("dev-libs/old-1.0"));
 
     // (2) CollisionProtect: ALSO blocks the unowned stray file (`owner_cpv == None`)!
     let rep_cp = run(CollisionPolicy::CollisionProtect);
-    assert_eq!(
-        paths(&rep_cp),
-        [
-            &root.join("usr/bin/dir_target"),
-            &root.join("usr/bin/stray"),
-            &root.join("usr/lib64/libforeign.so"),
-        ]
-    );
+    assert_eq!(paths(&rep_cp), [p_dir, p_stray, p_for]);
     assert_eq!(rep_cp.collisions[1].owner_cpv, None);
     assert_eq!(rep_cp.preserved_lib_handoffs.len(), 1);
 
