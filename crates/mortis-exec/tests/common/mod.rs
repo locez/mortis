@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,61 @@ use mortis_store::packages::BinpkgIndex;
 use mortis_store::vdb::VdbIndex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+/// Loss-free one-shot async gate for deterministic multi-task test choreography.
+#[derive(Default)]
+pub struct Gate {
+    opened: AtomicBool,
+    notify: Notify,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn open(&self) {
+        self.opened.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn wait(&self, label: &str) {
+        let fut = async {
+            loop {
+                let notified = self.notify.notified();
+                if self.opened.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .is_ok(),
+            "timed out waiting on deterministic test gate: {label}"
+        );
+    }
+}
+
+pub struct MockRoute {
+    pub body: Vec<u8>,
+    pub gate: Option<Arc<Gate>>,
+}
+
+impl MockRoute {
+    pub fn immediate(body: Vec<u8>) -> Self {
+        Self { body, gate: None }
+    }
+
+    pub fn gated(body: Vec<u8>, gate: Arc<Gate>) -> Self {
+        Self {
+            body,
+            gate: Some(gate),
+        }
+    }
+}
 
 use mortis_exec::{
     BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, ExecEvent,
@@ -184,7 +239,21 @@ impl TraceState {
     }
 }
 
-pub struct TraceSink(pub Arc<TraceState>);
+pub type EventHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct TraceSink {
+    pub trace: Arc<TraceState>,
+    pub on_event: Option<EventHook>,
+}
+
+impl TraceSink {
+    pub fn new(trace: Arc<TraceState>) -> Self {
+        Self {
+            trace,
+            on_event: None,
+        }
+    }
+}
 
 impl ExecEventSink for TraceSink {
     fn event(&self, event: &ExecEvent<'_>) {
@@ -227,13 +296,20 @@ impl ExecEventSink for TraceSink {
                 ..
             } => format!("summary:{merged}/{unmerged}/{skipped}/{failed}"),
         };
-        self.0.events.lock().unwrap().push(tag);
+        if let Some(cb) = &self.on_event {
+            cb(&tag);
+        }
+        self.trace.events.lock().unwrap().push(tag);
     }
 }
+
+pub type CpvHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct MockRunner {
     pub trace: Arc<TraceState>,
     pub build_delays: HashMap<String, Duration>,
+    pub build_gates: HashMap<String, Arc<Gate>>,
+    pub on_build_start: Option<CpvHook>,
     pub fail_build: HashMap<String, String>,
     pub fail_pretend: HashMap<String, String>,
 }
@@ -243,6 +319,8 @@ impl MockRunner {
         Self {
             trace,
             build_delays: HashMap::new(),
+            build_gates: HashMap::new(),
+            on_build_start: None,
             fail_build: HashMap::new(),
             fail_pretend: HashMap::new(),
         }
@@ -285,6 +363,9 @@ impl BuildRunner for MockRunner {
                 .max_active_builds
                 .fetch_max(cur, Ordering::SeqCst);
             self.trace.push(format!("build_start:{}", task.cpv));
+            if let Some(cb) = &self.on_build_start {
+                cb(&task.cpv);
+            }
 
             struct ActiveGuard(Arc<TraceState>);
             impl Drop for ActiveGuard {
@@ -294,6 +375,9 @@ impl BuildRunner for MockRunner {
             }
             let _guard = ActiveGuard(Arc::clone(&self.trace));
 
+            if let Some(gate) = self.build_gates.get(&task.cpv) {
+                gate.wait(&format!("build:{}", task.cpv)).await;
+            }
             if let Some(&d) = self.build_delays.get(&task.cpv) {
                 tokio::time::sleep(d).await;
             }
@@ -326,12 +410,11 @@ impl BuildRunner for MockRunner {
     }
 }
 
-pub type MergeStartHook = Arc<dyn Fn(&str) + Send + Sync>;
-
 pub struct MockMerger {
     pub trace: Arc<TraceState>,
     pub merge_delays: HashMap<String, Duration>,
-    pub on_merge_start: Option<MergeStartHook>,
+    pub on_merge_start: Option<CpvHook>,
+    pub on_merge_end: Option<CpvHook>,
     pub finalize_notices: Vec<String>,
 }
 
@@ -341,6 +424,7 @@ impl MockMerger {
             trace,
             merge_delays: HashMap::new(),
             on_merge_start: None,
+            on_merge_end: None,
             finalize_notices: Vec::new(),
         }
     }
@@ -378,6 +462,9 @@ impl MergeProvider for MockMerger {
                 .and_modify(|v| *v = (*v).max(active_b_end));
             self.trace.push(format!("merge_end:{}", staged.cpv));
             self.trace.active_merges.fetch_sub(1, Ordering::SeqCst);
+            if let Some(cb) = &self.on_merge_end {
+                cb(&staged.cpv);
+            }
             Ok(MergeOutcome {
                 elapsed_ms: 1,
                 notices: Vec::new(),
@@ -445,11 +532,8 @@ impl MergeProvider for MockMerger {
     }
 }
 
-/// Spawns a tiny in-process loopback HTTP/1.1 server serving `(path -> (body, delay))`.
-pub async fn spawn_mock_http(
-    routes: HashMap<String, (Vec<u8>, Duration)>,
-    trace: Arc<TraceState>,
-) -> String {
+/// Spawns a tiny in-process loopback HTTP/1.1 server serving `(path -> MockRoute)`.
+pub async fn spawn_mock_http(routes: HashMap<String, MockRoute>, trace: Arc<TraceState>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let routes = Arc::new(routes);
@@ -472,17 +556,17 @@ pub async fn spawn_mock_http(
                     .and_then(|l| l.split_whitespace().nth(1))
                     .unwrap_or("/")
                     .to_owned();
-                if let Some((body, delay)) = routes.get(&path) {
+                if let Some(route) = routes.get(&path) {
                     trace.push(format!("http_start:{path}"));
-                    if !delay.is_zero() {
-                        tokio::time::sleep(*delay).await;
+                    if let Some(gate) = &route.gate {
+                        gate.wait(&format!("http:{path}")).await;
                     }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
+                        route.body.len()
                     );
                     let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(body).await;
+                    let _ = stream.write_all(&route.body).await;
                     let _ = stream.shutdown().await;
                     trace.push(format!("http_end:{path}"));
                 } else {
@@ -496,10 +580,10 @@ pub async fn spawn_mock_http(
     format!("http://{addr}")
 }
 
-pub fn base_caps(
-    trace: &Arc<TraceState>,
+pub fn base_caps_with_sink(
     runner: MockRunner,
     merger: MockMerger,
+    sink: TraceSink,
     probe: Arc<StaticProbe>,
 ) -> Capabilities {
     let mut caps = Capabilities::default();
@@ -507,10 +591,19 @@ pub fn base_caps(
         .unwrap();
     caps.provide(Arc::new(merger) as Arc<dyn MergeProvider>)
         .unwrap();
-    caps.provide(Arc::new(TraceSink(Arc::clone(trace))) as Arc<dyn ExecEventSink>)
+    caps.provide(Arc::new(sink) as Arc<dyn ExecEventSink>)
         .unwrap();
     caps.provide(probe as Arc<dyn HostProbe>).unwrap();
     caps
+}
+
+pub fn base_caps(
+    trace: &Arc<TraceState>,
+    runner: MockRunner,
+    merger: MockMerger,
+    probe: Arc<StaticProbe>,
+) -> Capabilities {
+    base_caps_with_sink(runner, merger, TraceSink::new(Arc::clone(trace)), probe)
 }
 
 pub fn rt() -> tokio::runtime::Runtime {

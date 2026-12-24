@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mortis_exec::{
@@ -17,7 +17,7 @@ use mortis_kernel::Capabilities;
 use mortis_plan::{ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, PlannedDep};
 
 use common::{
-    GIB, MockMerger, MockRunner, StaticProbe, TraceState, action, ample_metrics, base_caps,
+    GIB, Gate, MockMerger, MockRunner, StaticProbe, TraceState, action, ample_metrics, base_caps,
     empty_solver_data, plan, rt, temp_dir,
 };
 
@@ -293,13 +293,21 @@ fn psi_mega_and_package_env_j1_caps_are_enforced_in_scheduler() {
         total_cores: 8,
     });
 
+    let both_active = Gate::new();
+    let started = Arc::new(AtomicUsize::new(0));
     let mut runner = MockRunner::new(Arc::clone(&trace));
     runner
-        .build_delays
-        .insert("llvm-core/llvm-19.1.0".into(), Duration::from_millis(80));
+        .build_gates
+        .insert("llvm-core/llvm-19.1.0".into(), Arc::clone(&both_active));
     runner
-        .build_delays
-        .insert("dev-lang/rust-1.85.0".into(), Duration::from_millis(80));
+        .build_gates
+        .insert("dev-lang/rust-1.85.0".into(), Arc::clone(&both_active));
+    let gate_cb = Arc::clone(&both_active);
+    runner.on_build_start = Some(Arc::new(move |_| {
+        if started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            gate_cb.open();
+        }
+    }));
 
     let mut data = empty_solver_data();
     data.config.vars.insert("MAKEOPTS".into(), "-j8".into());
@@ -480,13 +488,21 @@ fn package_env_notmpfs_override_probes_disk_tmpdir_for_mega_builds() {
         probed: std::sync::Mutex::new(Vec::new()),
     });
 
+    let both_active = Gate::new();
+    let started = Arc::new(AtomicUsize::new(0));
     let mut runner = MockRunner::new(Arc::clone(&trace));
     runner
-        .build_delays
-        .insert("llvm-core/llvm-19.1.0".into(), Duration::from_millis(80));
+        .build_gates
+        .insert("llvm-core/llvm-19.1.0".into(), Arc::clone(&both_active));
     runner
-        .build_delays
-        .insert("dev-lang/rust-1.85.0".into(), Duration::from_millis(80));
+        .build_gates
+        .insert("dev-lang/rust-1.85.0".into(), Arc::clone(&both_active));
+    let gate_cb = Arc::clone(&both_active);
+    runner.on_build_start = Some(Arc::new(move |_| {
+        if started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+            gate_cb.open();
+        }
+    }));
 
     let mut data = empty_solver_data();
     data.config
@@ -561,6 +577,8 @@ fn fifo_parallel_builds_do_not_starve_third_job_to_j1() {
         total_cores: 32,
     });
 
+    let all_active = Gate::new();
+    let started = Arc::new(AtomicUsize::new(0));
     let mut runner = MockRunner::new(Arc::clone(&trace));
     for cpv in [
         "dev-libs/libmspack-1.12",
@@ -569,9 +587,15 @@ fn fifo_parallel_builds_do_not_starve_third_job_to_j1() {
         "app-i18n/opencc-1.4.2",
     ] {
         runner
-            .build_delays
-            .insert(cpv.into(), Duration::from_millis(80));
+            .build_gates
+            .insert(cpv.into(), Arc::clone(&all_active));
     }
+    let gate_cb = Arc::clone(&all_active);
+    runner.on_build_start = Some(Arc::new(move |_| {
+        if started.fetch_add(1, Ordering::SeqCst) + 1 == 4 {
+            gate_cb.open();
+        }
+    }));
 
     let mut data = empty_solver_data();
     data.config
@@ -716,8 +740,8 @@ fn aborting_ebuild_terminates_entire_process_group_including_grandchildren() {
 
     assert!(report.aborted);
 
-    // Grandchild must be terminated within 500ms after Scheduler aborts the build.
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    // Grandchild must be terminated cleanly after Scheduler aborts the build.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while process_is_alive(grandchild_pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

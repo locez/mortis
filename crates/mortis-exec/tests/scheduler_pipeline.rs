@@ -6,7 +6,7 @@ mod common;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mortis_exec::{EmergeLog, Scheduler};
@@ -16,8 +16,9 @@ use mortis_plan::{
 };
 
 use common::{
-    MockMerger, MockRunner, StaticProbe, TraceState, action, ample_metrics, base_caps, digests_of,
-    empty_solver_data, plan, rt, spawn_mock_http, temp_dir,
+    Gate, MockMerger, MockRoute, MockRunner, StaticProbe, TraceSink, TraceState, action,
+    ample_metrics, base_caps, base_caps_with_sink, digests_of, empty_solver_data, plan, rt,
+    spawn_mock_http, temp_dir,
 };
 
 #[test]
@@ -27,14 +28,17 @@ fn pipelined_fetch_overlaps_with_build_and_merge() {
     let fast_bytes = b"fast-distfile-content".to_vec();
     let slow_bytes = b"slow-distfile-content".to_vec();
 
+    // Deterministic gate: `/slow.tar.gz` cannot finish until `app-misc/fast-1.0`
+    // has actually started building (proving fetch→build pipelining without sleeps).
+    let fast_build_started = Gate::new();
     let mut routes = HashMap::new();
     routes.insert(
         "/fast.tar.gz".to_owned(),
-        (fast_bytes.clone(), Duration::from_millis(5)),
+        MockRoute::immediate(fast_bytes.clone()),
     );
     routes.insert(
         "/slow.tar.gz".to_owned(),
-        (slow_bytes.clone(), Duration::from_millis(180)),
+        MockRoute::gated(slow_bytes.clone(), Arc::clone(&fast_build_started)),
     );
 
     let report = rt().block_on(async {
@@ -73,9 +77,16 @@ fn pipelined_fetch_overlaps_with_build_and_merge() {
             action(ActionKind::Ebuild, "app-misc/fast-1.0"),
             action(ActionKind::Ebuild, "app-misc/slow-1.0"),
         ]);
+        let mut runner = MockRunner::new(Arc::clone(&trace));
+        let gate_cb = Arc::clone(&fast_build_started);
+        runner.on_build_start = Some(Arc::new(move |cpv| {
+            if cpv == "app-misc/fast-1.0" {
+                gate_cb.open();
+            }
+        }));
         let mut caps = base_caps(
             &trace,
-            MockRunner::new(Arc::clone(&trace)),
+            runner,
             MockMerger::new(Arc::clone(&trace)),
             StaticProbe::new(ample_metrics()),
         );
@@ -183,7 +194,7 @@ fn bdepend_depend_and_binpkg_idepend_barriers_are_enforced() {
     let mut routes = HashMap::new();
     routes.insert(
         "/app-misc/binapp-1.0.gpkg.tar".to_owned(),
-        (bin_bytes.clone(), Duration::from_millis(5)),
+        MockRoute::immediate(bin_bytes.clone()),
     );
 
     let a = action(ActionKind::Ebuild, "dev-libs/bdep-1.0");
@@ -295,20 +306,37 @@ fn merge_wait_drains_active_builds_to_zero_before_toolchain_merge() {
     let leaf_slow = action(ActionKind::Ebuild, "app-misc/leaf-slow-1.0");
     let leaf_later = action(ActionKind::Ebuild, "app-misc/leaf-later-1.0");
 
+    let gcc_waiting = Gate::new();
+    let leaf_started = Gate::new();
+
     let mut runner = MockRunner::new(Arc::clone(&trace));
     runner
-        .build_delays
-        .insert("sys-devel/gcc-14.2.0".into(), Duration::from_millis(15));
+        .build_gates
+        .insert("sys-devel/gcc-14.2.0".into(), Arc::clone(&leaf_started));
     runner
-        .build_delays
-        .insert("app-misc/leaf-slow-1.0".into(), Duration::from_millis(120));
+        .build_gates
+        .insert("app-misc/leaf-slow-1.0".into(), Arc::clone(&gcc_waiting));
+    let leaf_cb = Arc::clone(&leaf_started);
+    runner.on_build_start = Some(Arc::new(move |cpv| {
+        if cpv == "app-misc/leaf-slow-1.0" {
+            leaf_cb.open();
+        }
+    }));
 
-    let mut merger = MockMerger::new(Arc::clone(&trace));
-    merger
-        .merge_delays
-        .insert("sys-devel/gcc-14.2.0".into(), Duration::from_millis(40));
+    let mut sink = TraceSink::new(Arc::clone(&trace));
+    let wait_cb = Arc::clone(&gcc_waiting);
+    sink.on_event = Some(Arc::new(move |tag| {
+        if tag.starts_with("barrier_wait:sys-devel/gcc-14.2.0:") {
+            wait_cb.open();
+        }
+    }));
 
-    let caps = base_caps(&trace, runner, merger, StaticProbe::new(ample_metrics()));
+    let caps = base_caps_with_sink(
+        runner,
+        MockMerger::new(Arc::clone(&trace)),
+        sink,
+        StaticProbe::new(ample_metrics()),
+    );
     let sched = Scheduler::new(
         ExecOptions {
             jobs: 2,
@@ -368,20 +396,32 @@ fn ordinary_library_merges_without_draining_unrelated_sibling_builds() {
         satisfied_by_vdb: false,
     });
 
+    let fcitx_started = Gate::new();
+    let mspack_merged = Gate::new();
+
     let mut runner = MockRunner::new(Arc::clone(&trace));
     runner
-        .build_delays
-        .insert("dev-libs/libmspack-1.12".into(), Duration::from_millis(15));
+        .build_gates
+        .insert("dev-libs/libmspack-1.12".into(), Arc::clone(&fcitx_started));
     runner
-        .build_delays
-        .insert("app-i18n/fcitx-5.1.23".into(), Duration::from_millis(160));
+        .build_gates
+        .insert("app-i18n/fcitx-5.1.23".into(), Arc::clone(&mspack_merged));
+    let fcitx_cb = Arc::clone(&fcitx_started);
+    runner.on_build_start = Some(Arc::new(move |cpv| {
+        if cpv == "app-i18n/fcitx-5.1.23" {
+            fcitx_cb.open();
+        }
+    }));
 
-    let caps = base_caps(
-        &trace,
-        runner,
-        MockMerger::new(Arc::clone(&trace)),
-        StaticProbe::new(ample_metrics()),
-    );
+    let mut merger = MockMerger::new(Arc::clone(&trace));
+    let merged_cb = Arc::clone(&mspack_merged);
+    merger.on_merge_end = Some(Arc::new(move |cpv| {
+        if cpv == "dev-libs/libmspack-1.12" {
+            merged_cb.open();
+        }
+    }));
+
+    let caps = base_caps(&trace, runner, merger, StaticProbe::new(ample_metrics()));
     let sched = Scheduler::new(
         ExecOptions {
             jobs: 4,
@@ -538,28 +578,55 @@ fn non_barrier_merges_bypass_waiting_barrier_while_build_runs() {
     let pciutils = action(ActionKind::Ebuild, "sys-apps/pciutils-3.15.0");
     let nghttp2 = action(ActionKind::Ebuild, "net-libs/nghttp2-1.65.0");
 
-    let mut runner = MockRunner::new(Arc::clone(&trace));
-    runner.build_delays.insert(
-        "net-misc/iputils-20250605-r4".into(),
-        Duration::from_millis(15),
-    );
-    runner
-        .build_delays
-        .insert("sys-apps/pciutils-3.15.0".into(), Duration::from_millis(30));
-    runner
-        .build_delays
-        .insert("net-libs/nghttp2-1.65.0".into(), Duration::from_millis(60));
-    runner.build_delays.insert(
-        "app-shells/atuin-18.29.0".into(),
-        Duration::from_millis(180),
-    );
+    let atuin_started = Gate::new();
+    let iputils_waiting = Gate::new();
+    let bypassed_done = Gate::new();
+    let bypassed_count = Arc::new(AtomicUsize::new(0));
 
-    let caps = base_caps(
-        &trace,
-        runner,
-        MockMerger::new(Arc::clone(&trace)),
-        StaticProbe::new(ample_metrics()),
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner.build_gates.insert(
+        "net-misc/iputils-20250605-r4".into(),
+        Arc::clone(&atuin_started),
     );
+    runner.build_gates.insert(
+        "sys-apps/pciutils-3.15.0".into(),
+        Arc::clone(&iputils_waiting),
+    );
+    runner.build_gates.insert(
+        "net-libs/nghttp2-1.65.0".into(),
+        Arc::clone(&iputils_waiting),
+    );
+    runner.build_gates.insert(
+        "app-shells/atuin-18.29.0".into(),
+        Arc::clone(&bypassed_done),
+    );
+    let atuin_cb = Arc::clone(&atuin_started);
+    runner.on_build_start = Some(Arc::new(move |cpv| {
+        if cpv == "app-shells/atuin-18.29.0" {
+            atuin_cb.open();
+        }
+    }));
+
+    let mut merger = MockMerger::new(Arc::clone(&trace));
+    let count_cb = Arc::clone(&bypassed_count);
+    let done_cb = Arc::clone(&bypassed_done);
+    merger.on_merge_end = Some(Arc::new(move |cpv| {
+        if matches!(cpv, "sys-apps/pciutils-3.15.0" | "net-libs/nghttp2-1.65.0")
+            && count_cb.fetch_add(1, Ordering::SeqCst) + 1 == 2
+        {
+            done_cb.open();
+        }
+    }));
+
+    let mut sink = TraceSink::new(Arc::clone(&trace));
+    let wait_cb = Arc::clone(&iputils_waiting);
+    sink.on_event = Some(Arc::new(move |tag| {
+        if tag.starts_with("barrier_wait:net-misc/iputils-20250605-r4:") {
+            wait_cb.open();
+        }
+    }));
+
+    let caps = base_caps_with_sink(runner, merger, sink, StaticProbe::new(ample_metrics()));
     let sched = Scheduler::new(
         ExecOptions {
             jobs: 4,
