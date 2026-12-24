@@ -343,6 +343,16 @@ pub fn unmerge_contents_diff(
         .iter()
         .filter_map(|e| parent_key(&join_root(&config.root, e.path())))
         .collect();
+    let keep_dir_inodes: HashSet<(u64, u64)> = keep_contents
+        .iter()
+        .filter(|e| matches!(e, ContentsEntry::Dir { .. }))
+        .filter_map(|e| {
+            fs::metadata(join_root(&config.root, e.path()))
+                .ok()
+                .filter(|m| m.is_dir())
+                .map(|m| (m.dev(), m.ino()))
+        })
+        .collect();
     let to_live = |p: &PathBuf| {
         if p.starts_with(&config.root) {
             p.clone()
@@ -388,15 +398,25 @@ pub fn unmerge_contents_diff(
         }
     }
 
-    // Prune empty directories bottom-up (longest paths first); never unlink symlinks.
+    // Prune empty directories bottom-up (longest paths first); never unlink symlinks
+    // or directories still owned by `keep_contents` (matching `vartree.py:3005-3078`).
     dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
     dirs.dedup();
     for dir_path in dirs {
+        if keep_paths.contains(dir_path) {
+            continue;
+        }
         let live = join_root(&config.root, dir_path);
-        if live != config.root
-            && fs::symlink_metadata(&live).is_ok_and(|m| m.file_type().is_dir())
-            && fs::remove_dir(&live).is_ok()
-        {
+        if live == config.root || parent_key(&live).is_some_and(|k| keep_keys.contains(&k)) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&live) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || keep_dir_inodes.contains(&(meta.dev(), meta.ino())) {
+            continue;
+        }
+        if fs::remove_dir(&live).is_ok() {
             report.removed_dirs += 1;
         }
     }

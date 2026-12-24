@@ -220,8 +220,9 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
     let dir = test_dir("unmerge");
     let root = dir.join("root");
 
-    // Merged-usr layout: /lib64 -> usr/lib64.
-    fs::create_dir_all(root.join("usr/lib64")).unwrap();
+    // Merged-usr layout: /lib64 -> usr/lib64, plus empty dirs owned by both old & new.
+    fs::create_dir_all(root.join("usr/lib64/kept-empty")).unwrap();
+    fs::create_dir_all(root.join("usr/src")).unwrap();
     fs::create_dir_all(root.join("usr/share/demo/sub")).unwrap();
     fs::create_dir_all(root.join("usr/share/nonempty")).unwrap();
     symlink("usr/lib64", root.join("lib64")).unwrap();
@@ -235,6 +236,12 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
     let old_contents = vec![
         ContentsEntry::Dir {
             path: "/lib64".into(),
+        },
+        ContentsEntry::Dir {
+            path: "/lib64/kept-empty".into(),
+        },
+        ContentsEntry::Dir {
+            path: "/usr/src".into(),
         },
         // Old package recorded `/lib64/libshared.so.2` while new package recorded `/usr/lib64/libshared.so.2`!
         ContentsEntry::Obj {
@@ -268,11 +275,19 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
         },
     ];
 
-    let keep_contents = vec![ContentsEntry::Obj {
-        path: "/usr/lib64/libshared.so.2".into(),
-        md5: "0".repeat(32),
-        mtime_sec: 2,
-    }];
+    let keep_contents = vec![
+        ContentsEntry::Dir {
+            path: "/usr/src".into(),
+        },
+        ContentsEntry::Dir {
+            path: "/usr/lib64/kept-empty".into(),
+        },
+        ContentsEntry::Obj {
+            path: "/usr/lib64/libshared.so.2".into(),
+            md5: "0".repeat(32),
+            mtime_sec: 2,
+        },
+    ];
     let preserve_paths = vec![PathBuf::from("/usr/lib64/libold.so.1")];
 
     let cfg = test_config(&root);
@@ -300,6 +315,9 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
             .file_type()
             .is_symlink()
     );
+    // Empty dirs still owned by `keep_contents` (exact path & merged-usr inode) must survive!
+    assert!(root.join("usr/src").is_dir());
+    assert!(root.join("usr/lib64/kept-empty").is_dir());
     // Obsolete files removed; empty dir chain /usr/share/demo/sub -> /usr/share/demo pruned bottom-up!
     assert!(!root.join("usr/share/demo/sub/obsolete.txt").exists());
     assert!(!root.join("usr/share/demo/sub").exists());
