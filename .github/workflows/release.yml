@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version label for dry-run artifact packaging (defaults to ref name)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    env:
+      CARGO_TERM_COLOR: always
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build static musl release binary
+        run: cargo build --release --locked --target "${TARGET}"
+
+      - name: Verify static linkage, strip, and package release archive
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/mortis"
+          file "${BIN}"
+          file "${BIN}" | grep -Eq "statically linked|static-pie linked"
+          ! readelf -l "${BIN}" | grep -q "INTERP"
+          strip "${BIN}"
+          "${BIN}" --version
+
+          ARCHIVE="mortis-${TAG}-${TARGET}"
+          STAGE="dist/${ARCHIVE}"
+          mkdir -p "${STAGE}/completions"
+          install -m 0755 "${BIN}" "${STAGE}/mortis"
+          cp README.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
+          "${BIN}" completions fish > "${STAGE}/completions/mortis.fish"
+          "${BIN}" completions zsh > "${STAGE}/completions/mortis.zsh"
+          "${BIN}" completions bash > "${STAGE}/completions/mortis.bash"
+
+          tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+          ls -lh "dist/${ARCHIVE}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mortis-${{ matrix.target }}
+          path: dist/mortis-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.tar.gz \
+            dist/SHA256SUMS \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
