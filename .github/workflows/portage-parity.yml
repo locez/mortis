@@ -1,0 +1,79 @@
+name: Portage Parity
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      binhost:
+        description: Gentoo binhost base URL for real .gpkg.tar parity checks
+        required: false
+        default: https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64
+  push:
+    branches: [main]
+    paths:
+      - crates/**
+      - scripts/portage-parity.py
+      - .github/workflows/portage-parity.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portage-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parity:
+    name: Gentoo stage3 Portage differential parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: gentoo/stage3:amd64-mergedusr
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_TOOLCHAIN: 1.99.1
+      BINHOST: ${{ inputs.binhost || 'https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Print Portage & Python versions
+        run: |
+          emerge --version
+          python3 --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /root/.rustup
+            /root/.cargo/bin
+            /root/.cargo/registry
+            /root/.cargo/git
+            target
+          key: gentoo-parity-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            gentoo-parity-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Ensure Rust toolchain is installed
+        run: |
+          if [ ! -x /root/.cargo/bin/cargo ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
+          fi
+          echo "/root/.cargo/bin" >> "${GITHUB_PATH}"
+          /root/.cargo/bin/rustc --version
+          /root/.cargo/bin/cargo --version
+
+      - name: Build mortis release binary
+        run: cargo build --release --locked
+
+      - name: Sync official Gentoo repository snapshot
+        run: emerge-webrsync --quiet
+
+      - name: Run SAT & native merge differential parity against live Portage
+        run: |
+          python3 scripts/portage-parity.py \
+            --mortis target/release/mortis \
+            --suite all \
+            --strict-overlays \
+            --binhost "${BINHOST}"
