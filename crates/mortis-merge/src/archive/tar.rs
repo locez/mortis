@@ -2,16 +2,16 @@
 //! resolution, and containment-checked filesystem extractor.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::MergeError;
 
-use super::{IoCtx, arch};
+use super::{IO_BUF_CAP, IoCtx, arch};
 
 const TAR_BLOCK: usize = 512;
 const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
@@ -245,39 +245,49 @@ pub(super) fn extract_tar_impl(
     fs::create_dir_all(dest_dir).at(dest_dir)?;
     let real_root = fs::canonicalize(dest_dir).at(dest_dir)?;
     let owners = OwnerTable::load_etc();
+    let mut br = BufReader::with_capacity(IO_BUF_CAP, reader);
+    let mut copy_buf = vec![0u8; IO_BUF_CAP];
     let (mut global_pax, mut extracted, mut xattr_map) =
         (PaxState::default(), BTreeSet::new(), BTreeMap::new());
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     let mut deferred_dirs: Vec<(PathBuf, u32, u32, u32, SystemTime)> = Vec::new();
 
-    while let Some(entry) = next_tar_entry(reader, &mut global_pax)? {
+    while let Some(entry) = next_tar_entry(&mut br, &mut global_pax)? {
         let padded = entry
             .size
             .checked_next_multiple_of(512)
             .ok_or_else(|| arch("tar size"))?;
         let Some(rel) = sanitize_tar_path(&entry.path, strip_prefix)? else {
-            discard_exact(reader, padded)?;
+            discard_exact(&mut br, padded)?;
             continue;
         };
         let dest = dest_dir.join(&rel);
-        verify_ancestors_contained(&real_root, dest_dir, &rel)?;
+        let parent_safe_real =
+            ensure_ancestors_contained(&real_root, dest_dir, &rel, &mut verified_dirs)?;
         if !matches!(entry.typeflag, b'0' | 0) {
-            discard_exact(reader, padded)?;
+            discard_exact(&mut br, padded)?;
         }
         let (uid, gid) = owners.resolve(entry.uid, entry.gid, &entry.uname, &entry.gname);
         match entry.typeflag {
             b'5' => {
-                fs::create_dir_all(&dest).at(&dest)?;
+                match fs::symlink_metadata(&dest) {
+                    Ok(m) if m.file_type().is_dir() => {}
+                    Ok(_) => return Err(arch("cannot overwrite non-dir with dir")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&dest).at(&dest)?;
+                    }
+                    Err(e) => return Err(io::Result::<()>::Err(e).at(&dest).unwrap_err()),
+                }
+                if parent_safe_real {
+                    verified_dirs.insert(rel.clone());
+                }
                 deferred_dirs.push((dest, entry.mode, uid, gid, entry.mtime));
             }
             b'0' | 0 => {
-                ensure_parent_and_clear(&dest)?;
+                clear_existing_non_dir(&dest)?;
                 let mut file = File::create(&dest).at(&dest)?;
-                let n = io::copy(&mut reader.take(entry.size), &mut file)
-                    .map_err(|e| arch(format!("tar payload: {e}")))?;
-                if n != entry.size {
-                    return Err(arch(format!("truncated tar entry '{}'", rel.display())));
-                }
-                discard_exact(reader, padded - entry.size)?;
+                copy_exact(&mut br, &mut file, entry.size, &mut copy_buf, &dest, &rel)?;
+                discard_exact(&mut br, padded - entry.size)?;
                 let _ = file.set_modified(entry.mtime);
                 drop(file);
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
@@ -287,7 +297,7 @@ pub(super) fn extract_tar_impl(
                 if entry.linkpath.is_empty() || entry.linkpath.contains('\0') {
                     return Err(arch("invalid symlink target"));
                 }
-                ensure_parent_and_clear(&dest)?;
+                clear_existing_non_dir(&dest)?;
                 symlink(&entry.linkpath, &dest).at(&dest)?;
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
             }
@@ -296,7 +306,7 @@ pub(super) fn extract_tar_impl(
                     .filter(|p| extracted.contains(p))
                     .ok_or_else(|| arch("invalid or unseen hardlink target"))?;
                 let src = dest_dir.join(&link_rel);
-                verify_ancestors_contained(&real_root, dest_dir, &link_rel)?;
+                ensure_ancestors_contained(&real_root, dest_dir, &link_rel, &mut verified_dirs)?;
                 if fs::symlink_metadata(&src)
                     .at(&src)?
                     .file_type()
@@ -307,11 +317,11 @@ pub(super) fn extract_tar_impl(
                         return Err(arch("hardlink symlink escape"));
                     }
                 }
-                ensure_parent_and_clear(&dest)?;
+                clear_existing_non_dir(&dest)?;
                 fs::hard_link(&src, &dest).at(&dest)?;
             }
             b'6' => {
-                ensure_parent_and_clear(&dest)?;
+                clear_existing_non_dir(&dest)?;
                 crate::sys_unix::mkfifo_path(&dest, entry.mode)?;
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
                 fs::set_permissions(&dest, Permissions::from_mode(entry.mode)).at(&dest)?;
@@ -332,6 +342,28 @@ pub(super) fn extract_tar_impl(
     Ok(xattr_map)
 }
 
+fn copy_exact(
+    reader: &mut dyn Read,
+    file: &mut File,
+    mut rem: u64,
+    buf: &mut [u8],
+    dest: &Path,
+    rel: &Path,
+) -> Result<(), MergeError> {
+    while rem > 0 {
+        let want = (rem as usize).min(buf.len());
+        let n = match reader.read(&mut buf[..want]) {
+            Ok(0) => return Err(arch(format!("truncated tar entry '{}'", rel.display()))),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(arch(format!("tar payload: {e}"))),
+        };
+        file.write_all(&buf[..n]).at(dest)?;
+        rem -= n as u64;
+    }
+    Ok(())
+}
+
 fn sanitize_tar_path(raw: &str, strip_prefix: Option<&str>) -> Result<Option<PathBuf>, MergeError> {
     if raw.contains('\0') || raw.starts_with('/') {
         return Err(arch(format!("invalid tar path: '{raw}'")));
@@ -349,26 +381,63 @@ fn sanitize_tar_path(raw: &str, strip_prefix: Option<&str>) -> Result<Option<Pat
     Ok((!parts.is_empty()).then(|| parts.into_iter().collect()))
 }
 
-fn verify_ancestors_contained(real_root: &Path, dest: &Path, rel: &Path) -> Result<(), MergeError> {
-    let mut cur = dest.to_path_buf();
-    for comp in rel.parent().into_iter().flat_map(Path::components) {
-        if let Component::Normal(seg) = comp {
-            cur.push(seg);
-            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                let canon = fs::canonicalize(&cur).map_err(|_| arch("dangling symlink"))?;
+/// Verifies every ancestor component of `rel` stays inside `real_root` and
+/// ensures the parent directory exists on disk. Returns `true` iff every
+/// ancestor was a real directory (not a symlink), allowing safe caching.
+fn ensure_ancestors_contained(
+    real_root: &Path,
+    dest: &Path,
+    rel: &Path,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> Result<bool, MergeError> {
+    let Some(parent_rel) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(true);
+    };
+    if verified_dirs.contains(parent_rel) {
+        return Ok(true);
+    }
+    let (mut cur_abs, mut cur_rel, mut all_real) = (dest.to_path_buf(), PathBuf::new(), true);
+    for comp in parent_rel.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur_abs.push(seg);
+        cur_rel.push(seg);
+        if all_real && verified_dirs.contains(&cur_rel) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur_abs) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                if all_real {
+                    verified_dirs.insert(cur_rel.clone());
+                }
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                all_real = false;
+                let canon = fs::canonicalize(&cur_abs).map_err(|_| arch("dangling symlink"))?;
                 if !canon.starts_with(real_root) {
                     return Err(arch("symlink escape in tar parent path"));
                 }
             }
+            Ok(_) => return Err(arch("non-directory ancestor in tar path")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur_abs).at(&cur_abs)?;
+                if all_real {
+                    verified_dirs.insert(cur_rel.clone());
+                }
+            }
+            Err(e) => {
+                return Err(MergeError::Io {
+                    path: cur_abs,
+                    source: e,
+                });
+            }
         }
     }
-    Ok(())
+    Ok(all_real)
 }
 
-fn ensure_parent_and_clear(dest: &Path) -> Result<(), MergeError> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).at(parent)?;
-    }
+fn clear_existing_non_dir(dest: &Path) -> Result<(), MergeError> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_dir() {
             return Err(arch("cannot overwrite dir"));

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use mortis_plan::Digests;
@@ -143,7 +143,7 @@ fn verify_member_stream(
     file.seek(SeekFrom::Start(entry.offset))
         .map_err(|source| io_err(path, source))?;
     let mut reader = HashingReader {
-        inner: file.take(entry.size),
+        inner: BufReader::with_capacity(128 * 1024, file.take(entry.size)),
         hasher: MultiHasher::for_digests(&record.digests),
     };
     if let Some(sig) = detached_sig {

@@ -1,5 +1,5 @@
-//! Binary package archive extraction (`.gpkg.tar`) and pure-Rust compression
-//! probing/decompression (gzip, bzip2, xz, zstd, none).
+//! Binary package archive extraction (`.gpkg.tar`) and compression
+//! probing/decompression (gzip, bzip2, xz incl. BCJ filters, zstd, none).
 //!
 //! Owner: `store` worker.
 
@@ -11,11 +11,15 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use md5::{Digest as _, Md5};
+use mortis_plan::Digests;
 use mortis_pms::Cpv;
-use mortis_store::{StoreError, gpkg::verify_gpkg, signature::SignatureVerifier};
+use mortis_store::digest::MultiHasher;
 
 use crate::MergeError;
 use tar::{PaxState, discard_exact, extract_tar_impl, next_tar_entry};
+
+const IO_BUF_CAP: usize = 128 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Detected archive compression format (matching Portage `compression_probe.py`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,18 +62,22 @@ pub fn probe_compression(magic: &[u8]) -> Compression {
     }
 }
 
-/// Wraps `reader` in the decompressor for `compression`.
+/// Wraps `reader` in the buffered decompressor for `compression`.
 pub fn decompress_reader<'a>(
     compression: Compression,
     reader: Box<dyn Read + 'a>,
 ) -> Result<Box<dyn Read + 'a>, MergeError> {
     match compression {
         Compression::None => Ok(reader),
-        Compression::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(reader))),
-        Compression::Bzip2 => Ok(Box::new(bzip2::read::MultiBzDecoder::new(reader))),
+        Compression::Gzip => Ok(Box::new(flate2::bufread::MultiGzDecoder::new(
+            BufReader::with_capacity(IO_BUF_CAP, reader),
+        ))),
+        Compression::Bzip2 => Ok(Box::new(bzip2::bufread::MultiBzDecoder::new(
+            BufReader::with_capacity(IO_BUF_CAP, reader),
+        ))),
         Compression::Zstd => {
             let mut decoder =
-                zstd::stream::read::Decoder::new(BufReader::with_capacity(128 * 1024, reader))
+                zstd::stream::read::Decoder::new(BufReader::with_capacity(IO_BUF_CAP, reader))
                     .map_err(|e| arch(format!("zstd init: {e}")))?;
             if usize::BITS >= 64 {
                 decoder
@@ -79,7 +87,7 @@ pub fn decompress_reader<'a>(
             Ok(Box::new(decoder))
         }
         Compression::Xz => Ok(Box::new(lzma_rust2::XzReader::new(
-            BufReader::with_capacity(128 * 1024, reader),
+            BufReader::with_capacity(IO_BUF_CAP, reader),
             true,
         ))),
     }
@@ -100,16 +108,18 @@ pub fn extract_tar_with_xattrs(
     extract_tar_impl(reader, dest_dir, None)
 }
 
-/// Extracts a `.gpkg.tar` archive into `work_dir`, populating `metadata_dir`,
-/// `image_dir`, and `binpkg_md5`. Returns an explicit error for legacy `.tbz2`/xpak.
+/// Extracts a `.gpkg.tar` archive into `work_dir` in a single sequential pass
+/// (computing `BINPKGMD5`, verifying `Manifest` sizes & digests, decompressing,
+/// and extracting `metadata.tar.*` and `image.tar.*`). Returns an explicit error
+/// for legacy `.tbz2`/xpak archives.
 pub fn extract_binpkg(pkg_path: &Path, work_dir: &Path) -> Result<ExtractedBinpkg, MergeError> {
-    let binpkg_md5 = compute_file_md5(pkg_path)?;
     let (metadata_dir, image_dir) = (work_dir.join("build-info"), work_dir.join("image"));
     fs::create_dir_all(&metadata_dir).at(&metadata_dir)?;
     fs::create_dir_all(&image_dir).at(&image_dir)?;
 
     let mut file = File::open(pkg_path).at(pkg_path)?;
-    if file.metadata().at(pkg_path)?.len() >= 16 {
+    let file_len = file.metadata().at(pkg_path)?.len();
+    if file_len >= 16 {
         let mut t = [0u8; 16];
         file.seek(SeekFrom::End(-16)).at(pkg_path)?;
         file.read_exact(&mut t).at(pkg_path)?;
@@ -117,7 +127,8 @@ pub fn extract_binpkg(pkg_path: &Path, work_dir: &Path) -> Result<ExtractedBinpk
             return Err(arch("unsupported legacy .tbz2/xpak format (use .gpkg.tar)"));
         }
     }
-    let (prefix, image_xattrs) = extract_gpkg(&mut file, pkg_path, &metadata_dir, &image_dir)?;
+    let (prefix, binpkg_md5, image_xattrs) =
+        extract_gpkg_single_pass(file, pkg_path, file_len, &metadata_dir, &image_dir)?;
     ensure_category_and_pf(&metadata_dir, pkg_path, &prefix)?;
     Ok(ExtractedBinpkg {
         metadata_dir,
@@ -127,99 +138,297 @@ pub fn extract_binpkg(pkg_path: &Path, work_dir: &Path) -> Result<ExtractedBinpk
     })
 }
 
-struct IntegrityOnlyVerifier;
+type XattrMap = BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>;
+type ManifestMap = BTreeMap<String, (u64, Digests)>;
 
-impl SignatureVerifier for IntegrityOnlyVerifier {
-    fn verify_detached(&self, _: &mut dyn Read, _: &[u8]) -> Result<(), StoreError> {
-        Ok(())
+/// Tee reader computing `BINPKGMD5` over every byte of the outer `.gpkg.tar`.
+struct Md5Reader<R> {
+    inner: R,
+    hasher: Md5,
+}
+
+impl<R> Md5Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Md5::new(),
+        }
     }
 
-    fn verify_cleartext(&self, signed: &[u8]) -> Result<Vec<u8>, StoreError> {
-        let pe = |r: &str| StoreError::Parse {
-            what: "gpkg Manifest".into(),
-            line: None,
-            reason: r.into(),
-        };
-        let text = std::str::from_utf8(signed).map_err(|_| pe("non-UTF-8 Manifest"))?;
-        let mut lines = text.lines();
-        if lines.next().map(str::trim) != Some("-----BEGIN PGP SIGNED MESSAGE-----") {
-            return Ok(signed.to_vec());
-        }
-        let mut out = String::new();
-        for l in lines.skip_while(|l| !l.trim().is_empty()).skip(1) {
-            if l.trim() == "-----BEGIN PGP SIGNATURE-----" {
-                return Ok(out.into_bytes());
-            }
-            out.push_str(l.strip_prefix("- ").unwrap_or(l));
-            out.push('\n');
-        }
-        Err(pe("truncated PGP clearsigned Manifest"))
+    fn finish_hex(self) -> String {
+        self.hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 }
 
-type XattrMap = BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>;
+impl<R: Read> Read for Md5Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
 
-fn extract_gpkg(
+/// Replays probed magic bytes before reading the rest of a member stream.
+struct PrefixReader<R> {
+    prefix: [u8; 16],
+    pos: usize,
+    len: usize,
+    inner: R,
+}
+
+impl<R: Read> Read for PrefixReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.len {
+            let n = (self.len - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Streams a single GPKG member through [`MultiHasher`] while decompressing.
+struct MemberHasher<R> {
+    inner: R,
+    hasher: MultiHasher,
+}
+
+impl<R: Read> Read for MemberHasher<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Lightweight outer-tar header index (~3 KiB read) validating GPKG container
+/// invariants and parsing `Manifest` before streaming payloads once.
+fn index_gpkg_manifest(
     file: &mut File,
     pkg_path: &Path,
-    metadata_dir: &Path,
-    image_dir: &Path,
-) -> Result<(String, XattrMap), MergeError> {
-    match verify_gpkg(pkg_path, &IntegrityOnlyVerifier) {
-        Ok(()) | Err(StoreError::Unsigned(_)) => {}
-        Err(e) => return Err(MergeError::Store(e)),
-    }
+    file_len: u64,
+) -> Result<(String, ManifestMap), MergeError> {
     file.seek(SeekFrom::Start(0)).at(pkg_path)?;
-    let (mut pax, mut prefix, mut seen, mut image_xattrs) =
-        (PaxState::default(), None, [false; 2], BTreeMap::new());
+    let (mut pax, mut prefix, mut members) = (PaxState::default(), None, BTreeMap::new());
     while let Some(entry) = next_tar_entry(file, &mut pax)? {
-        let (dir, base) = entry
-            .path
-            .split_once('/')
-            .ok_or_else(|| arch("bad gpkg path"))?;
-        prefix.get_or_insert_with(|| dir.to_owned());
+        if !matches!(entry.typeflag, b'0' | 0) {
+            return Err(arch(format!(
+                "unsupported gpkg outer tar typeflag 0x{:02x}",
+                entry.typeflag
+            )));
+        }
+        let offset = file.stream_position().at(pkg_path)?;
         let padded = entry
             .size
             .checked_next_multiple_of(512)
-            .ok_or_else(|| arch("size"))?;
-        let is_stem =
-            |s: &str| !base.ends_with(".sig") && (base == s || base.starts_with(&format!("{s}.")));
-        let slot = if is_stem("metadata.tar") {
-            Some((0, metadata_dir, "metadata"))
-        } else if is_stem("image.tar") {
-            Some((1, image_dir, "image"))
+            .ok_or_else(|| arch("gpkg member size overflow"))?;
+        let next = offset
+            .checked_add(padded)
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| arch("truncated gpkg member payload"))?;
+        let (dir, base) = split_gpkg_path(&entry.path)?;
+        match &prefix {
+            None => prefix = Some(dir.to_owned()),
+            Some(p) if p != dir => {
+                return Err(arch(format!("inconsistent gpkg prefix: '{p}' vs '{dir}'")));
+            }
+            Some(_) => {}
+        }
+        if members
+            .insert(base.to_owned(), (offset, entry.size))
+            .is_some()
+        {
+            return Err(arch(format!("duplicate gpkg member: '{}'", entry.path)));
+        }
+        file.seek(SeekFrom::Start(next)).at(pkg_path)?;
+    }
+    let prefix = prefix.ok_or_else(|| arch("empty gpkg archive"))?;
+    if !members.contains_key("gpkg-1") {
+        return Err(arch("missing gpkg-1 version marker"));
+    }
+    let &(m_off, m_sz) = members
+        .get("Manifest")
+        .ok_or_else(|| arch("Manifest not found in gpkg"))?;
+    if m_sz > MAX_MANIFEST_BYTES {
+        return Err(arch("gpkg Manifest exceeds size limit"));
+    }
+    file.seek(SeekFrom::Start(m_off)).at(pkg_path)?;
+    let mut raw = vec![0u8; m_sz as usize];
+    file.read_exact(&mut raw).at(pkg_path)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| arch("gpkg Manifest is not UTF-8"))?;
+    let expected = parse_gpkg_manifest(&strip_pgp_clearsign(text)?)?;
+
+    // Validate exact member set and sizes before extracting anything to disk.
+    let mut unmatched = expected.len();
+    let (mut got_meta, mut got_img) = (false, false);
+    for (name, &(_, size)) in &members {
+        if name == "Manifest" {
+            continue;
+        }
+        let &(exp_sz, _) = expected
+            .get(name)
+            .ok_or_else(|| arch(format!("extra gpkg member not in Manifest: {name}")))?;
+        if size != exp_sz {
+            return Err(arch(format!(
+                "gpkg member '{name}' size mismatch: expected {exp_sz}, got {size}"
+            )));
+        }
+        unmatched = unmatched
+            .checked_sub(1)
+            .ok_or_else(|| arch("duplicate gpkg member"))?;
+        if is_tar_stem(name, "metadata.tar") {
+            if std::mem::replace(&mut got_meta, true) {
+                return Err(arch("duplicate metadata.tar in gpkg"));
+            }
+        } else if is_tar_stem(name, "image.tar") && std::mem::replace(&mut got_img, true) {
+            return Err(arch("duplicate image.tar in gpkg"));
+        }
+    }
+    if unmatched != 0 {
+        return Err(arch("gpkg member listed in Manifest missing from archive"));
+    }
+    if !got_meta || !got_img {
+        return Err(arch("gpkg missing metadata.tar* or image.tar*"));
+    }
+    Ok((prefix, expected))
+}
+
+fn extract_gpkg_single_pass(
+    mut file: File,
+    pkg_path: &Path,
+    file_len: u64,
+    metadata_dir: &Path,
+    image_dir: &Path,
+) -> Result<(String, String, XattrMap), MergeError> {
+    let (prefix, expected) = index_gpkg_manifest(&mut file, pkg_path, file_len)?;
+    file.seek(SeekFrom::Start(0)).at(pkg_path)?;
+
+    let mut br = BufReader::with_capacity(IO_BUF_CAP, Md5Reader::new(file));
+    let (mut pax, mut image_xattrs) = (PaxState::default(), BTreeMap::new());
+    while let Some(entry) = next_tar_entry(&mut br, &mut pax)? {
+        let (_, base) = split_gpkg_path(&entry.path)?;
+        let padded = entry
+            .size
+            .checked_next_multiple_of(512)
+            .ok_or_else(|| arch("size overflow"))?;
+        if base == "Manifest" {
+            discard_exact(&mut br, padded)?;
+            continue;
+        }
+        let (exp_sz, digests) = &expected[base];
+        let target = if is_tar_stem(base, "metadata.tar") {
+            Some((metadata_dir, "metadata", false))
+        } else if is_tar_stem(base, "image.tar") {
+            Some((image_dir, "image", true))
         } else {
             None
         };
-        let Some((idx, dest, strip)) = slot else {
-            discard_exact(file, padded)?;
-            continue;
-        };
-        if std::mem::replace(&mut seen[idx], true) {
-            return Err(arch(format!("duplicate {strip}.tar in gpkg")));
+        if let Some((dest, strip, keep_xattrs)) = target {
+            let (mut magic, n) = ([0u8; 16], entry.size.min(16) as usize);
+            br.read_exact(&mut magic[..n]).at(pkg_path)?;
+            let comp = probe_compression(&magic[..n]);
+            let prefixed = PrefixReader {
+                prefix: magic,
+                pos: 0,
+                len: n,
+                inner: (&mut br).take(entry.size - n as u64),
+            };
+            let mut hashed = MemberHasher {
+                inner: prefixed,
+                hasher: MultiHasher::for_digests(digests),
+            };
+            let extract_res = decompress_reader(comp, Box::new(&mut hashed))
+                .and_then(|mut dec| extract_tar_impl(&mut dec, dest, Some(strip)));
+            // Always drain remaining member bytes and verify digest FIRST so a
+            // tampered archive reports a clean digest mismatch.
+            io::copy(&mut hashed, &mut io::sink()).at(pkg_path)?;
+            hashed.hasher.verify(Some(*exp_sz), digests)?;
+            let xattrs = extract_res?;
+            if keep_xattrs {
+                image_xattrs = xattrs;
+            }
+        } else {
+            let mut hashed = MemberHasher {
+                inner: (&mut br).take(entry.size),
+                hasher: MultiHasher::for_digests(digests),
+            };
+            io::copy(&mut hashed, &mut io::sink()).at(pkg_path)?;
+            hashed.hasher.verify(Some(*exp_sz), digests)?;
         }
-        let start = file.stream_position().at(pkg_path)?;
-        let (mut magic, n) = ([0u8; 16], entry.size.min(16) as usize);
-        file.read_exact(&mut magic[..n]).at(pkg_path)?;
-        file.seek(SeekFrom::Start(start)).at(pkg_path)?;
-        let comp = probe_compression(&magic[..n]);
-        let extracted = extract_tar_impl(
-            &mut decompress_reader(comp, Box::new(file.take(entry.size)))?,
-            dest,
-            Some(strip),
-        )?;
-        if idx == 1 {
-            image_xattrs = extracted;
+        discard_exact(&mut br, padded - entry.size)?;
+    }
+
+    // Drain trailing EOF zero blocks so BINPKGMD5 matches the entire file.
+    io::copy(&mut br, &mut io::sink()).at(pkg_path)?;
+    let binpkg_md5 = br.into_inner().finish_hex();
+    Ok((prefix, binpkg_md5, image_xattrs))
+}
+
+fn is_tar_stem(base: &str, stem: &str) -> bool {
+    !base.ends_with(".sig")
+        && (base == stem || base.strip_prefix(stem).is_some_and(|r| r.starts_with('.')))
+}
+
+fn split_gpkg_path(full_name: &str) -> Result<(&str, &str), MergeError> {
+    let (dir, base) = full_name
+        .split_once('/')
+        .ok_or_else(|| arch(format!("invalid gpkg member path: '{full_name}'")))?;
+    let bad = |s: &str| s.is_empty() || s == "." || s == "..";
+    if base.contains('/') || bad(dir) || bad(base) {
+        return Err(arch(format!("invalid gpkg member path: '{full_name}'")));
+    }
+    Ok((dir, base))
+}
+
+fn strip_pgp_clearsign(text: &str) -> Result<String, MergeError> {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("-----BEGIN PGP SIGNED MESSAGE-----") {
+        return Ok(text.to_owned());
+    }
+    let mut out = String::new();
+    for l in lines.skip_while(|l| !l.trim().is_empty()).skip(1) {
+        if l.trim() == "-----BEGIN PGP SIGNATURE-----" {
+            return Ok(out);
         }
-        file.seek(SeekFrom::Start(start + padded)).at(pkg_path)?;
+        out.push_str(l.strip_prefix("- ").unwrap_or(l));
+        out.push('\n');
     }
-    if seen != [true, true] {
-        return Err(arch("gpkg missing metadata.tar* or image.tar*"));
+    Err(arch("truncated PGP clearsigned gpkg Manifest"))
+}
+
+fn parse_gpkg_manifest(text: &str) -> Result<ManifestMap, MergeError> {
+    let mut out = BTreeMap::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut tok = line.split_ascii_whitespace();
+        if tok.next() != Some("DATA") {
+            return Err(arch(format!("invalid gpkg Manifest line: '{line}'")));
+        }
+        let name = tok
+            .next()
+            .ok_or_else(|| arch("gpkg Manifest missing filename"))?;
+        let size: u64 = tok
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| arch("gpkg Manifest invalid size"))?;
+        let mut digests = Digests::new();
+        while let Some(algo) = tok.next() {
+            let hex = tok
+                .next()
+                .ok_or_else(|| arch("gpkg Manifest dangling digest"))?;
+            if digests.insert(algo.to_owned(), hex.to_owned()).is_some() {
+                return Err(arch(format!("duplicate Manifest digest {algo}")));
+            }
+        }
+        if out.insert(name.to_owned(), (size, digests)).is_some() {
+            return Err(arch(format!("duplicate Manifest entry for {name}")));
+        }
     }
-    Ok((
-        prefix.ok_or_else(|| arch("empty gpkg archive"))?,
-        image_xattrs,
-    ))
+    Ok(out)
 }
 
 fn ensure_category_and_pf(meta: &Path, pkg: &Path, prefix: &str) -> Result<(), MergeError> {
@@ -249,16 +458,6 @@ fn ensure_category_and_pf(meta: &Path, pkg: &Path, prefix: &str) -> Result<(), M
         }
     }
     Ok(())
-}
-
-fn compute_file_md5(path: &Path) -> Result<String, MergeError> {
-    let (mut file, mut hasher, mut buf) =
-        (File::open(path).at(path)?, Md5::new(), [0u8; 64 * 1024]);
-    while let n @ 1.. = file.read(&mut buf).at(path)? {
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub(super) fn arch(msg: impl Into<String>) -> MergeError {

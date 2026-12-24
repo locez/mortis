@@ -172,23 +172,18 @@ fn decompress_all(comp: Compression, bytes: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn probe_and_decompress_all_five_codecs_including_multiframe() {
-    assert_eq!(probe_compression(b""), Compression::None);
-    assert_eq!(probe_compression(b"plain tar"), Compression::None);
-    assert_eq!(probe_compression(&[0x1f, 0x8b, 0x08]), Compression::Gzip);
-    assert_eq!(probe_compression(b"BZh91AY"), Compression::Bzip2);
-    assert_eq!(probe_compression(b"BZh"), Compression::Bzip2);
-    assert_eq!(
-        probe_compression(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x01]),
-        Compression::Xz
-    );
-    assert_eq!(
-        probe_compression(&[0x28, 0xb5, 0x2f, 0xfd, 0x00]),
-        Compression::Zstd
-    );
-    assert_eq!(
-        probe_compression(&[0x50, 0x2a, 0x4d, 0x18, 0x04, 0, 0, 0]),
-        Compression::Zstd
-    );
+    for (sample, want) in [
+        (&b""[..], Compression::None),
+        (b"plain tar", Compression::None),
+        (&[0x1f, 0x8b, 0x08], Compression::Gzip),
+        (b"BZh91AY", Compression::Bzip2),
+        (b"BZh", Compression::Bzip2),
+        (&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x01], Compression::Xz),
+        (&[0x28, 0xb5, 0x2f, 0xfd, 0x00], Compression::Zstd),
+        (&[0x50, 0x2a, 0x4d, 0x18, 0x04, 0, 0, 0], Compression::Zstd),
+    ] {
+        assert_eq!(probe_compression(sample), want);
+    }
 
     let part_a = b"mortis pure-rust decompression stream part A\n".repeat(64);
     let part_b = b"mortis pure-rust decompression stream part B\n".repeat(48);
@@ -380,24 +375,19 @@ fn tar_rejects_traversal_absolute_symlink_escape_hardlink_escape_and_devices() {
 
 #[test]
 fn extract_binpkg_handles_signed_xz_gpkg_unsigned_zstd_gpkg_tampering_and_xpak() {
+    let read_trim = |p: PathBuf| fs::read_to_string(p).unwrap().trim().to_string();
+
     // 1. Real Portage-signed .gpkg.tar fixture (clearsigned Manifest + .tar.xz).
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../mortis-store/tests/fixtures/gpkg/signed.gpkg.tar");
     let work1 = TempDir::new("gpkg-signed");
     let ext = extract_binpkg(&fixture, &work1.0).unwrap();
-    assert_eq!(ext.binpkg_md5.len(), 32);
     assert_eq!(
-        fs::read_to_string(ext.metadata_dir.join("CATEGORY"))
-            .unwrap()
-            .trim(),
-        "app-misc"
+        ext.binpkg_md5,
+        HashAlgo::Md5.hex_digest(&fs::read(&fixture).unwrap())
     );
-    assert_eq!(
-        fs::read_to_string(ext.metadata_dir.join("PF"))
-            .unwrap()
-            .trim(),
-        "mortis-test-1.0"
-    );
+    assert_eq!(read_trim(ext.metadata_dir.join("CATEGORY")), "app-misc");
+    assert_eq!(read_trim(ext.metadata_dir.join("PF")), "mortis-test-1.0");
     assert_eq!(
         fs::read_to_string(ext.image_dir.join("usr/share/mortis/hello")).unwrap(),
         "hello from mortis\n"
@@ -424,18 +414,8 @@ fn extract_binpkg_handles_signed_xz_gpkg_unsigned_zstd_gpkg_tampering_and_xpak()
     let pkg_path = pkg_dir.write("app-misc/demo-1.2-r1-2.gpkg.tar", &gpkg_bytes);
     let work2 = TempDir::new("gpkg-zstd-work");
     let ext2 = extract_binpkg(&pkg_path, &work2.0).unwrap();
-    assert_eq!(
-        fs::read_to_string(ext2.metadata_dir.join("CATEGORY"))
-            .unwrap()
-            .trim(),
-        "app-misc"
-    );
-    assert_eq!(
-        fs::read_to_string(ext2.metadata_dir.join("PF"))
-            .unwrap()
-            .trim(),
-        "demo-1.2-r1"
-    );
+    assert_eq!(read_trim(ext2.metadata_dir.join("CATEGORY")), "app-misc");
+    assert_eq!(read_trim(ext2.metadata_dir.join("PF")), "demo-1.2-r1");
     assert_eq!(
         fs::read(ext2.image_dir.join("usr/bin/demo")).unwrap(),
         b"ok"
@@ -540,27 +520,26 @@ fn vdb_stage_consolidate_commit_matches_portage_format_1_and_loads_via_vdb_index
     let vdb_dir = tmp.0.join("var/db/pkg");
     let build_info = tmp.0.join("work/build-info");
 
-    // Populate synthetic build-info including multi-line RDEPEND, empty BDEPEND,
-    // and non-consolidated files (SIZE, IUSE_EFFECTIVE, environment.bz2, ebuild).
-    tmp.write("work/build-info/EAPI", "8\n");
-    tmp.write("work/build-info/SLOT", "0/3\n");
-    tmp.write("work/build-info/USE", "amd64 ssl\n");
-    tmp.write("work/build-info/IUSE", "ssl +nls\n");
-    tmp.write("work/build-info/IUSE_EFFECTIVE", "amd64 ssl nls\n");
-    tmp.write("work/build-info/BDEPEND", "   \n");
-    tmp.write(
-        "work/build-info/RDEPEND",
-        "dev-libs/openssl:0/3=\n\tsys-libs/zlib\n",
-    );
-    tmp.write("work/build-info/DESCRIPTION", "Demo package\n");
-    tmp.write("work/build-info/KEYWORDS", "amd64 arm64\n");
-    tmp.write("work/build-info/LICENSE", "MIT\n");
-    tmp.write("work/build-info/BUILD_TIME", "1700000500\n");
-    tmp.write("work/build-info/BUILD_ID", "7\n");
-    tmp.write("work/build-info/DEFINED_PHASES", "install postinst\n");
-    tmp.write("work/build-info/repository", "gentoo\n");
-    tmp.write("work/build-info/SIZE", "4096\n");
-    tmp.write("work/build-info/demo-1.2.ebuild", "EAPI=8\n");
+    for (k, v) in [
+        ("EAPI", "8\n"),
+        ("SLOT", "0/3\n"),
+        ("USE", "amd64 ssl\n"),
+        ("IUSE", "ssl +nls\n"),
+        ("IUSE_EFFECTIVE", "amd64 ssl nls\n"),
+        ("BDEPEND", "   \n"),
+        ("RDEPEND", "dev-libs/openssl:0/3=\n\tsys-libs/zlib\n"),
+        ("DESCRIPTION", "Demo package\n"),
+        ("KEYWORDS", "amd64 arm64\n"),
+        ("LICENSE", "MIT\n"),
+        ("BUILD_TIME", "1700000500\n"),
+        ("BUILD_ID", "7\n"),
+        ("DEFINED_PHASES", "install postinst\n"),
+        ("repository", "gentoo\n"),
+        ("SIZE", "4096\n"),
+        ("demo-1.2.ebuild", "EAPI=8\n"),
+    ] {
+        tmp.write(&format!("work/build-info/{k}"), v);
+    }
     tmp.write("work/build-info/environment.bz2", b"BZh9dummy");
 
     // Leave a stale -MERGING- dir to confirm stage_vdb_dir replaces it cleanly.
@@ -736,13 +715,69 @@ fn tar_extract_handles_ustar_and_pax_ownership_preserving_sgid_bits() {
     assert_eq!(dir_meta.permissions().mode() & 0o7777, 0o2755);
     let helper_meta = fs::metadata(tmp.0.join("var/spool/mail/helper")).unwrap();
     assert_eq!(helper_meta.permissions().mode() & 0o7777, 0o2750);
-    assert!(
-        fs::symlink_metadata(tmp.0.join("usr/bin/chage-link"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    let sym_meta = fs::symlink_metadata(tmp.0.join("usr/bin/chage-link")).unwrap();
+    assert!(sym_meta.file_type().is_symlink());
     let fifo_meta = fs::symlink_metadata(tmp.0.join("run/ctl")).unwrap();
     assert!(fifo_meta.file_type().is_fifo());
     assert_eq!(fifo_meta.permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn xz_bcj_x86_arm64_and_single_pass_gpkg_md5_regression() {
+    // Payload with x86-64 E8/E9 relative CALL/JMP instructions so BCJ-x86
+    // filter (XZ filter ID 0x04) actively rewrites addresses during encoding.
+    let mut x86_blob = Vec::with_capacity(4096);
+    for i in 0u32..512 {
+        x86_blob.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0xe8]);
+        x86_blob.extend_from_slice(&i.to_le_bytes());
+        x86_blob.push(0xe9);
+        x86_blob.extend_from_slice(&(i.wrapping_mul(7)).to_le_bytes());
+    }
+
+    let encode_xz = |data: &[u8], filter: lzma_rust2::FilterType, check: lzma_rust2::CheckType| {
+        let mut opts = lzma_rust2::XzOptions::with_preset(1);
+        opts.prepend_pre_filter(filter, 0);
+        opts.set_check_sum_type(check);
+        let mut enc = lzma_rust2::XzWriter::new(Vec::new(), opts).unwrap();
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    };
+
+    // 1. Direct x86 BCJ (SHA-256) and ARM64 BCJ (CRC64) decompression round-trips.
+    use lzma_rust2::{CheckType, FilterType};
+    let bcj_x86_xz = encode_xz(&x86_blob, FilterType::BcjX86, CheckType::Sha256);
+    assert_eq!(probe_compression(&bcj_x86_xz), Compression::Xz);
+    assert_eq!(decompress_all(Compression::Xz, bcj_x86_xz), x86_blob);
+    let bcj_arm64_xz = encode_xz(&x86_blob, FilterType::BcjArm64, CheckType::Crc64);
+    assert_eq!(decompress_all(Compression::Xz, bcj_arm64_xz), x86_blob);
+
+    // 2. End-to-end GPKG with BCJ-x86 compressed image.tar.xz + exact BINPKGMD5 parity.
+    let mut meta_tar = TarBuilder::default();
+    meta_tar.file("metadata/CATEGORY", 0o644, 1_700_000_000, b"dev-libs\n");
+    meta_tar.file("metadata/PF", 0o644, 1_700_000_000, b"bcj-demo-1.0\n");
+    meta_tar.file("metadata/SLOT", 0o644, 1_700_000_000, b"0\n");
+    let meta_xz = encode_xz(&meta_tar.finish(), FilterType::BcjX86, CheckType::Crc64);
+
+    let mut img_tar = TarBuilder::default();
+    img_tar.dir("image", 0o755, 1_700_000_000);
+    img_tar.file("image/usr/lib64/libbcj.so", 0o755, 1_700_000_000, &x86_blob);
+    let img_xz = encode_xz(&img_tar.finish(), FilterType::BcjX86, CheckType::Sha256);
+
+    let gpkg_bytes = build_unsigned_gpkg(
+        "bcj-demo-1.0-1",
+        &[
+            ("gpkg-1", b""),
+            ("metadata.tar.xz", &meta_xz),
+            ("image.tar.xz", &img_xz),
+        ],
+    );
+    let tmp = TempDir::new("gpkg-bcj-x86");
+    let pkg_path = tmp.write("dev-libs/bcj-demo-1.0-1.gpkg.tar", &gpkg_bytes);
+    let work = TempDir::new("gpkg-bcj-work");
+    let ext = extract_binpkg(&pkg_path, &work.0).unwrap();
+    assert_eq!(ext.binpkg_md5, HashAlgo::Md5.hex_digest(&gpkg_bytes));
+    assert_eq!(
+        fs::read(ext.image_dir.join("usr/lib64/libbcj.so")).unwrap(),
+        x86_blob
+    );
 }
