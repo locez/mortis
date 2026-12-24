@@ -33,6 +33,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_TOOLCHAIN: 1.99.1
+      CARGO_HOME: /github/home/.cargo
+      RUSTUP_HOME: /github/home/.rustup
       BINHOST: ${{ inputs.binhost || 'https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64' }}
     steps:
       - uses: actions/checkout@v4
@@ -45,10 +47,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            /root/.rustup
-            /root/.cargo/bin
-            /root/.cargo/registry
-            /root/.cargo/git
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
             target
           key: gentoo-parity-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
@@ -56,16 +58,16 @@ jobs:
 
       - name: Ensure Rust toolchain is installed
         run: |
-          if [ ! -x /root/.cargo/bin/cargo ]; then
+          if [ ! -x "${CARGO_HOME}/bin/cargo" ]; then
             if command -v curl >/dev/null 2>&1; then
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
             else
               wget -qO- https://sh.rustup.rs
-            fi | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
+            fi | sh -s -- -y --no-modify-path --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
           fi
-          echo "/root/.cargo/bin" >> "${GITHUB_PATH}"
-          /root/.cargo/bin/rustc --version
-          /root/.cargo/bin/cargo --version
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+          "${CARGO_HOME}/bin/rustc" --version
+          "${CARGO_HOME}/bin/cargo" --version
 
       - name: Build mortis release binary
         run: cargo build --release --locked
