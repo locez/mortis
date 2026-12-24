@@ -43,9 +43,9 @@ md-5 = { version = "=0.10.6", default-features = false }
 pgp = { version = "=0.22.0", default-features = false }
 libc = { version = "=0.2.191", default-features = false }
 flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
-ruzstd = { version = "=0.9.1", default-features = false, features = ["std", "hash"] }
+zstd = { version = "=0.14.5", default-features = false }
 bzip2 = { version = "=0.6.1" }
-lzma-rs = { version = "=0.3.0", default-features = false, features = ["stream"] }
+lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std", "xz", "optimization"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

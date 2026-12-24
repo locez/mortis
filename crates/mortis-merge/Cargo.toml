@@ -23,6 +23,9 @@ md-5.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
-ruzstd.workspace = true
+zstd.workspace = true
 bzip2.workspace = true
-lzma-rs.workspace = true
+lzma-rust2.workspace = true
+
+[dev-dependencies]
+lzma-rust2 = { workspace = true, features = ["encoder"] }

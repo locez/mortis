@@ -222,25 +222,25 @@ fn probe_and_decompress_all_five_codecs_including_multiframe() {
 
     // 4. Multi-stream xz with 4-byte NUL stream padding
     let mut xz = Vec::new();
-    lzma_rs::xz_compress(&mut Cursor::new(&part_a), &mut xz).unwrap();
-    xz.extend_from_slice(&[0u8; 4]);
-    lzma_rs::xz_compress(&mut Cursor::new(&part_b), &mut xz).unwrap();
+    for (idx, part) in [&part_a, &part_b].into_iter().enumerate() {
+        if idx > 0 {
+            xz.extend_from_slice(&[0u8; 4]);
+        }
+        let mut enc =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::default()).unwrap();
+        enc.write_all(part).unwrap();
+        xz.extend_from_slice(&enc.finish().unwrap());
+    }
     assert_eq!(probe_compression(&xz), Compression::Xz);
     assert_eq!(decompress_all(Compression::Xz, xz), expected);
 
     // 5. Multi-frame zstd with an embedded RFC 8878 skippable frame
     let mut zst = Vec::new();
-    zst.extend_from_slice(&ruzstd::encoding::compress_to_vec(
-        Cursor::new(&part_a),
-        ruzstd::encoding::CompressionLevel::Fastest,
-    ));
+    zst.extend_from_slice(&zstd::stream::encode_all(Cursor::new(&part_a), 1).unwrap());
     zst.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18]); // skippable frame magic
     zst.extend_from_slice(&4u32.to_le_bytes());
     zst.extend_from_slice(b"SKIP");
-    zst.extend_from_slice(&ruzstd::encoding::compress_to_vec(
-        Cursor::new(&part_b),
-        ruzstd::encoding::CompressionLevel::Fastest,
-    ));
+    zst.extend_from_slice(&zstd::stream::encode_all(Cursor::new(&part_b), 1).unwrap());
     assert_eq!(probe_compression(&zst), Compression::Zstd);
     assert_eq!(decompress_all(Compression::Zstd, zst), expected);
 }
@@ -407,17 +407,11 @@ fn extract_binpkg_handles_signed_xz_gpkg_unsigned_zstd_gpkg_tampering_and_xpak()
     let mut meta_tar = TarBuilder::default();
     meta_tar.file("metadata/SLOT", 0o644, 1_700_000_000, b"0\n");
     meta_tar.file("metadata/BUILD_ID", 0o644, 1_700_000_000, b"2\n");
-    let meta_zst = ruzstd::encoding::compress_to_vec(
-        Cursor::new(meta_tar.finish()),
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
+    let meta_zst = zstd::stream::encode_all(Cursor::new(meta_tar.finish()), 1).unwrap();
     let mut img_tar = TarBuilder::default();
     img_tar.dir("image", 0o755, 1_700_000_000);
     img_tar.file("image/usr/bin/demo", 0o755, 1_700_000_000, b"ok");
-    let img_zst = ruzstd::encoding::compress_to_vec(
-        Cursor::new(img_tar.finish()),
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
+    let img_zst = zstd::stream::encode_all(Cursor::new(img_tar.finish()), 1).unwrap();
     let gpkg_bytes = build_unsigned_gpkg(
         "demo-1.2-r1-2",
         &[

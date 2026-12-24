@@ -242,8 +242,9 @@ fetching, bounded parallel source builds, and strictly serialized merges:
 - **Serialized `MergeProvider` (`mortis-merge` default & persistent `merge_helper.py` daemon)**:
   - **Native pure-Rust merge (`NativeMergeProvider`, default `--merge=native`)**:
     Executes the entire merge/unmerge hot path in pure Rust via `mortis-merge`:
-    pure-Rust `.gpkg.tar` decompression (`ruzstd`, `lzma-rs`, `bzip2`/`libbz2-rs-sys`,
-    `flate2`/`zlib-rs`, with transparent Portage fallback for legacy `.tbz2`/xpak),
+    pure-Rust/bundled `.gpkg.tar` decompression (`zstd`, `lzma-rust2` with BCJ
+    filters, `bzip2`/`libbz2-rs-sys`, `flate2`/`zlib-rs`, with transparent
+    Portage fallback for legacy `.tbz2`/xpak),
     tar/PAX extraction resolving `uid`/`gid`/`uname`/`gname`
     with `lchown` strictly before `chmod` (preserving SUID/SGID safely and
     degrading cleanly on `EPERM`/`EINVAL` in Linux user namespaces), two-pass

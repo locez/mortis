@@ -7,16 +7,12 @@ mod tar;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use md5::{Digest as _, Md5};
 use mortis_pms::Cpv;
 use mortis_store::{StoreError, gpkg::verify_gpkg, signature::SignatureVerifier};
-use ruzstd::decoding::{
-    BlockDecodingStrategy, FrameDecoder,
-    errors::{FrameDecoderError, ReadFrameHeaderError},
-};
 
 use crate::MergeError;
 use tar::{PaxState, discard_exact, extract_tar_impl, next_tar_entry};
@@ -62,7 +58,7 @@ pub fn probe_compression(magic: &[u8]) -> Compression {
     }
 }
 
-/// Wraps `reader` in the pure-Rust decompressor for `compression`.
+/// Wraps `reader` in the decompressor for `compression`.
 pub fn decompress_reader<'a>(
     compression: Compression,
     reader: Box<dyn Read + 'a>,
@@ -72,84 +68,20 @@ pub fn decompress_reader<'a>(
         Compression::Gzip => Ok(Box::new(flate2::read::MultiGzDecoder::new(reader))),
         Compression::Bzip2 => Ok(Box::new(bzip2::read::MultiBzDecoder::new(reader))),
         Compression::Zstd => {
-            let mut decoder = FrameDecoder::new();
-            decoder.set_max_window_size(if usize::BITS >= 64 { 1 << 31 } else { 1 << 27 });
-            Ok(Box::new(MultiZstdReader {
-                source: BufReader::new(reader),
-                decoder,
-                init: false,
-            }))
+            let mut decoder =
+                zstd::stream::read::Decoder::new(BufReader::with_capacity(128 * 1024, reader))
+                    .map_err(|e| arch(format!("zstd init: {e}")))?;
+            if usize::BITS >= 64 {
+                decoder
+                    .window_log_max(31)
+                    .map_err(|e| arch(format!("zstd window_log_max: {e}")))?;
+            }
+            Ok(Box::new(decoder))
         }
-        Compression::Xz => {
-            let (mut br, mut out, mut decoded) = (BufReader::new(reader), Vec::new(), false);
-            loop {
-                let mut nuls = 0usize;
-                loop {
-                    let buf = br.fill_buf().map_err(|e| arch(format!("xz read: {e}")))?;
-                    let z = buf.iter().take_while(|&&b| b == 0).count();
-                    if z == 0 {
-                        if nuls > 0 && (!decoded || !nuls.is_multiple_of(4)) {
-                            return Err(arch("invalid xz stream padding"));
-                        }
-                        if buf.is_empty() {
-                            return Ok(Box::new(Cursor::new(out)));
-                        }
-                        break;
-                    }
-                    br.consume(z);
-                    nuls += z;
-                }
-                match lzma_rs::xz_decompress(&mut br, &mut out) {
-                    Ok(()) => decoded = true,
-                    Err(lzma_rs::error::Error::XzError(ref m))
-                        if m == "Unexpected data after last XZ block" =>
-                    {
-                        decoded = true;
-                    }
-                    Err(e) => return Err(arch(format!("xz decompress: {e}"))),
-                }
-            }
-        }
-    }
-}
-
-struct MultiZstdReader<R: Read> {
-    source: BufReader<R>,
-    decoder: FrameDecoder,
-    init: bool,
-}
-
-impl<R: Read> Read for MultiZstdReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if !self.init || (self.decoder.is_finished() && self.decoder.can_collect() == 0) {
-                if self.source.fill_buf()?.is_empty() {
-                    return Ok(0);
-                }
-                match self.decoder.reset(&mut self.source) {
-                    Ok(()) => self.init = true,
-                    Err(FrameDecoderError::ReadFrameHeaderError(
-                        ReadFrameHeaderError::SkipFrame { length, .. },
-                    )) => {
-                        let skip = u64::from(length);
-                        if io::copy(&mut self.source.by_ref().take(skip), &mut io::sink())? < skip {
-                            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "zstd skip"));
-                        }
-                        self.init = false;
-                        continue;
-                    }
-                    Err(e) => return Err(io::Error::other(e)),
-                }
-            }
-            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
-                self.decoder
-                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
-                    .map_err(io::Error::other)?;
-            }
-            if self.decoder.can_collect() > 0 || buf.is_empty() {
-                return self.decoder.read(buf);
-            }
-        }
+        Compression::Xz => Ok(Box::new(lzma_rust2::XzReader::new(
+            BufReader::with_capacity(128 * 1024, reader),
+            true,
+        ))),
     }
 }
 
