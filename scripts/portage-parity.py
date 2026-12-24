@@ -12,8 +12,7 @@ from pathlib import Path
 DEFAULT_BINHOST = "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64"
 USER_AGENT = "mortis-portage-parity/1 (https://github.com/locez/mortis)"
 IGNORED_REL_PREFIXES = (
-    "var/cache/edb/counter", "var/cache/edb/mtimedb", "var/log/", "var/tmp/",
-    "var/lib/portage/config", "var/lib/portage/preserved_libs_registry",
+    "tmp/", "var/lib/gentoo/", "var/cache/edb/", "var/lib/portage/", "var/log/", "var/tmp/",
     "etc/ld.so.cache", "etc/profile.env", "etc/csh.env", "etc/env.d/00basic",
 )
 VDB_CHECK_KEYS = ("SIZE", "BINPKGMD5", "SLOT", "EAPI", "DEFINED_PHASES", "NEEDED.ELF.2", "CATEGORY", "PF")
@@ -516,8 +515,9 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
         if not (cands := by_cp.get(cp)):
             print(f"  [WARN] {cp} not found in binhost index, skipping")
             continue
-        ml = [c for c in cands if "abi_x86_32" in c.get("USE", "").split()] if cp in ("app-arch/zstd", "sys-libs/zlib") else []
-        chosen = ml[-1] if ml else cands[-1]
+        pool = [c for c in cands if "selinux" not in c.get("USE", "").split()] or cands
+        ml = [c for c in pool if "abi_x86_32" in c.get("USE", "").split()] if cp in ("app-arch/zstd", "sys-libs/zlib") else []
+        chosen = ml[-1] if ml else pool[-1]
         cpv, bid = chosen["CPV"], chosen.get("BUILD_ID", "1")
         rel_remote = chosen.get("PATH") or f"{cp}/{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
         if not rel_remote.endswith(".gpkg.tar"):
