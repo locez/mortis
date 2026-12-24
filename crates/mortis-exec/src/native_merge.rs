@@ -36,6 +36,7 @@ pub struct NativeMergeProvider {
     verifier: Option<Arc<dyn SignatureVerifier>>,
     binrepo_verify_signature: BTreeMap<String, Option<bool>>,
     binpkg_request_signature: bool,
+    binpkg_ignore_signature: bool,
 }
 
 impl std::fmt::Debug for NativeMergeProvider {
@@ -44,6 +45,7 @@ impl std::fmt::Debug for NativeMergeProvider {
             .field("merge_config", &self.merge_config)
             .field("has_verifier", &self.verifier.is_some())
             .field("binpkg_request_signature", &self.binpkg_request_signature)
+            .field("binpkg_ignore_signature", &self.binpkg_ignore_signature)
             .finish()
     }
 }
@@ -63,7 +65,14 @@ impl NativeMergeProvider {
             verifier,
             binrepo_verify_signature,
             binpkg_request_signature,
+            binpkg_ignore_signature: false,
         }
+    }
+
+    /// Configures `FEATURES=binpkg-ignore-signature` handling.
+    pub fn with_ignore_signature(mut self, ignore: bool) -> Self {
+        self.binpkg_ignore_signature = ignore;
+        self
     }
 
     /// Derives a [`NativeMergeProvider`] from a loaded [`PortageConfig`] and
@@ -76,6 +85,7 @@ impl NativeMergeProvider {
         let portage_cfg = PortageMergeConfig::from_config(config);
         let verify_map = portage_cfg.binrepo_verify_signature.clone();
         let req_sig = config.features.contains("binpkg-request-signature");
+        let ign_sig = config.features.contains("binpkg-ignore-signature");
         Self::new(
             merge_config,
             PortageMergeProvider::new(portage_cfg),
@@ -83,18 +93,26 @@ impl NativeMergeProvider {
             verify_map,
             req_sig,
         )
+        .with_ignore_signature(ign_sig)
     }
 
+    /// Enforces Portage's `binpkg-request-signature > binpkg-ignore-signature >
+    /// binrepos.conf verify-signature` policy, skipping the `verify_gpkg` pre-pass
+    /// whenever OpenPGP verification is inactive (because `archive::extract_binpkg`
+    /// already verifies full container structure and `Manifest` digests in one pass).
     fn verify_binpkg_signature(&self, task: &BinpkgMergeTask) -> Result<(), ExecError> {
         let repo_policy = task
             .repo
             .as_deref()
             .and_then(|r| self.binrepo_verify_signature.get(r).copied())
             .flatten();
-        if repo_policy == Some(false) {
+        let require_sig = if self.binpkg_request_signature {
+            true
+        } else if self.binpkg_ignore_signature || repo_policy == Some(false) {
             return Ok(());
-        }
-        let require_sig = repo_policy == Some(true) || self.binpkg_request_signature;
+        } else {
+            repo_policy == Some(true)
+        };
         let Some(verifier) = &self.verifier else {
             if require_sig {
                 return Err(ExecError::Merge {
@@ -105,6 +123,11 @@ impl NativeMergeProvider {
             }
             return Ok(());
         };
+        // For optional (`IfPresent`) policy, peek outer tar headers (~3 KiB) so
+        // unsigned archives skip the redundant full-archive `verify_gpkg` read.
+        if !require_sig && !gpkg_may_be_signed(&task.pkg_path) {
+            return Ok(());
+        }
         match verify_gpkg(&task.pkg_path, verifier.as_ref()) {
             Ok(()) => Ok(()),
             Err(StoreError::Unsigned(_)) if !require_sig => Ok(()),
@@ -294,6 +317,67 @@ impl MergeProvider for NativeMergeProvider {
     }
 }
 
+/// Lightweight O(headers) outer-tar peek returning `false` only when the
+/// `.gpkg.tar` definitively contains neither `*.sig` members nor a PGP-armored
+/// `Manifest` (safe to skip the `verify_gpkg` pre-pass under `IfPresent`).
+fn gpkg_may_be_signed(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return true;
+    };
+    let Ok(file_len) = f.metadata().map(|m| m.len()) else {
+        return true;
+    };
+    let (mut pos, mut hdr) = (0u64, [0u8; 512]);
+    while pos + 512 <= file_len {
+        if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut hdr).is_err() {
+            return true;
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            return false;
+        }
+        let typeflag = hdr[156];
+        if !matches!(typeflag, b'0' | 0) {
+            return true;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let Ok(name) = std::str::from_utf8(&hdr[..name_end]) else {
+            return true;
+        };
+        let sz_end = hdr[124..136].iter().position(|&b| b == 0).unwrap_or(12);
+        let Ok(sz_str) = std::str::from_utf8(&hdr[124..124 + sz_end]) else {
+            return true;
+        };
+        let Ok(size) = u64::from_str_radix(sz_str.trim(), 8) else {
+            return true;
+        };
+        let base = name.rsplit('/').next().unwrap_or(name);
+        if base.ends_with(".sig") {
+            return true;
+        }
+        if base == "Manifest" && size <= 64 * 1024 {
+            let mut buf = vec![0u8; size as usize];
+            if f.read_exact(&mut buf).is_err() {
+                return true;
+            }
+            if buf.windows(27).any(|w| w == b"-----BEGIN PGP SIGNED MESSA")
+                || buf
+                    .windows(29)
+                    .any(|w| w == b"-----BEGIN PGP SIGNATURE-----")
+            {
+                return true;
+            }
+        }
+        let Some(padded) = size.checked_next_multiple_of(512) else {
+            return true;
+        };
+        let Some(next) = pos.checked_add(512).and_then(|p| p.checked_add(padded)) else {
+            return true;
+        };
+        pos = next;
+    }
+    false
+}
+
 fn is_legacy_xpak(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|s| s.to_str())
         && (name.ends_with(".tbz2") || name.ends_with(".xpak"))
@@ -418,6 +502,104 @@ mod tests {
             .unwrap();
         assert!(!root.join("usr/bin/hello").exists());
         assert!(!root.join("var/db/pkg/app-misc/hello-1.0").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_binpkg_signature_skips_prepass_when_disabled_or_unsigned() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingVerifier(Arc<AtomicUsize>);
+        impl SignatureVerifier for CountingVerifier {
+            fn verify_detached(&self, _: &mut dyn Read, _: &[u8]) -> Result<(), StoreError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn verify_cleartext(&self, msg: &[u8]) -> Result<Vec<u8>, StoreError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(msg.to_vec())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mortis-native-sig-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // Minimal unsigned outer tar containing gpkg-1 + plain Manifest.
+        let mut tar = Vec::new();
+        for (name, data) in [
+            ("demo-1.0/gpkg-1", &b""[..]),
+            ("demo-1.0/Manifest", &b"DATA gpkg-1 0\n"[..]),
+        ] {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].fill(b' ');
+            hdr[156] = b'0';
+            hdr[257..265].copy_from_slice(b"ustar\x0000");
+            let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(data);
+            tar.resize(tar.len() + (512 - data.len() % 512) % 512, 0);
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        let pkg = dir.join("demo-1.0.gpkg.tar");
+        fs::write(&pkg, &tar).unwrap();
+        assert!(!gpkg_may_be_signed(&pkg));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier: Arc<dyn SignatureVerifier> = Arc::new(CountingVerifier(Arc::clone(&calls)));
+        let cfg = MergeConfig::from_portage_config(&PortageConfig::default());
+        let daemon = PortageMergeProvider::new(PortageMergeConfig {
+            python_bin: PathBuf::from("/nonexistent"),
+            config_root: dir.clone(),
+            root: dir.clone(),
+            binrepo_verify_signature: BTreeMap::new(),
+        });
+        let task = BinpkgMergeTask {
+            cpv: "app-misc/demo-1.0".into(),
+            slot: "0".into(),
+            pkg_path: pkg,
+            build_id: None,
+            repo: Some("local".into()),
+        };
+
+        // 1. Optional (`IfPresent`) with unsigned archive skips verify_gpkg completely.
+        let p_opt = NativeMergeProvider::new(
+            cfg.clone(),
+            daemon.clone(),
+            Some(Arc::clone(&verifier)),
+            BTreeMap::new(),
+            false,
+        );
+        p_opt.verify_binpkg_signature(&task).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2. `binpkg-ignore-signature` skips verify_gpkg even when repo has verify=true.
+        let mut req_map = BTreeMap::new();
+        req_map.insert("local".to_owned(), Some(true));
+        let p_ign = NativeMergeProvider::new(
+            cfg.clone(),
+            daemon.clone(),
+            Some(Arc::clone(&verifier)),
+            req_map.clone(),
+            false,
+        )
+        .with_ignore_signature(true);
+        p_ign.verify_binpkg_signature(&task).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 3. Required policy rejects unsigned archive cleanly.
+        let p_req = NativeMergeProvider::new(cfg, daemon, Some(verifier), req_map, false);
+        assert!(p_req.verify_binpkg_signature(&task).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

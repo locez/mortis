@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata, Permissions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +25,7 @@ use crate::vdb_write::ContentsEntry;
 use crate::{MergeConfig, MergeError};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const IO_BUF_CAP: usize = 128 * 1024;
 type ParentKey = (u64, u64, OsString);
 
 /// One merged item together with any allocated `._cfgNNNN_` path.
@@ -68,6 +69,7 @@ struct InstallCtx<'a> {
     old_by_path: HashMap<&'a str, &'a ContentsEntry>,
     old_by_key: HashMap<ParentKey, &'a ContentsEntry>,
     hardlinks: HashMap<(u64, u64), PathBuf>,
+    copy_buf: Vec<u8>,
     report: InstallReport,
 }
 
@@ -92,7 +94,11 @@ impl<'a> InstallCtx<'a> {
         src_link: Option<&str>,
         skip: bool,
         meta: &Metadata,
-        mut place: impl FnMut(&mut HashMap<(u64, u64), PathBuf>, &Path) -> Result<i64, MergeError>,
+        mut place: impl FnMut(
+            &mut HashMap<(u64, u64), PathBuf>,
+            &mut [u8],
+            &Path,
+        ) -> Result<i64, MergeError>,
     ) -> Result<(Option<PathBuf>, i64), MergeError> {
         let dec = if self.protect.protect.is_empty()
             || skip
@@ -120,9 +126,11 @@ impl<'a> InstallCtx<'a> {
         };
         match dec {
             ProtectDecision::SkipConfMem => Ok((None, read_mtime_sec(dest, meta))),
-            ProtectDecision::Overwrite => Ok((None, place(&mut self.hardlinks, dest)?)),
+            ProtectDecision::Overwrite => {
+                Ok((None, place(&mut self.hardlinks, &mut self.copy_buf, dest)?))
+            }
             ProtectDecision::Protect { dest: prot } => {
-                let sec = place(&mut self.hardlinks, &prot)?;
+                let sec = place(&mut self.hardlinks, &mut self.copy_buf, &prot)?;
                 Ok((Some(prot), sec))
             }
         }
@@ -151,7 +159,7 @@ impl<'a> InstallCtx<'a> {
             Some(&t_str),
             false,
             meta,
-            |_, d| install_symlink(d, target, meta),
+            |_, _, d| install_symlink(d, target, meta),
         )?;
         self.record(
             ContentsEntry::Sym {
@@ -167,10 +175,15 @@ impl<'a> InstallCtx<'a> {
 
 /// Computes the lowercase 32-character hex MD5 digest of `path`.
 pub fn compute_md5(path: &Path) -> Result<String, MergeError> {
+    let mut buf = vec![0u8; IO_BUF_CAP];
+    compute_md5_with_buf(path, &mut buf)
+}
+
+fn compute_md5_with_buf(path: &Path, buf: &mut [u8]) -> Result<String, MergeError> {
     let mut file = File::open(path).map_err(|e| io_err(path, e))?;
-    let (mut hasher, mut buf) = (Md5::new(), [0u8; 64 * 1024]);
+    let mut hasher = Md5::new();
     loop {
-        let n = file.read(&mut buf).map_err(|e| io_err(path, e))?;
+        let n = file.read(buf).map_err(|e| io_err(path, e))?;
         if n == 0 {
             return Ok(hex_lower(&hasher.finalize()));
         }
@@ -230,9 +243,11 @@ pub(crate) fn install_image_tree_with_xattrs(
             .filter_map(|e| parent_key(&join_root(&config.root, e.path())).map(|k| (k, e)))
             .collect(),
         hardlinks: HashMap::new(),
+        copy_buf: vec![0u8; IO_BUF_CAP],
         report: InstallReport::default(),
     };
     let mut deferred = Vec::new();
+    let mut deferred_ro_dirs = Vec::new();
 
     for (src, rel, meta) in items {
         let real_dest = format!("/{}", rel.to_string_lossy().trim_start_matches('/'));
@@ -240,7 +255,12 @@ pub(crate) fn install_image_tree_with_xattrs(
         let xattrs = extra_xattrs.and_then(|m| m.get(&rel));
         let ft = meta.file_type();
         if ft.is_dir() {
-            ensure_dest_dir(&config.root, &rel, Some((&src, &meta, xattrs)), config)?;
+            let defer_ro = (meta.mode() & 0o200) == 0;
+            let leaf = (!defer_ro).then_some((src.as_path(), &meta, xattrs));
+            let created = ensure_dest_dir(&config.root, &rel, leaf, config)?;
+            if created && defer_ro {
+                deferred_ro_dirs.push((dest, src, meta, xattrs));
+            }
             ctx.record(ContentsEntry::Dir { path: real_dest }, None);
         } else if ft.is_file() {
             ensure_dest_dir(
@@ -249,16 +269,21 @@ pub(crate) fn install_image_tree_with_xattrs(
                 None,
                 config,
             )?;
-            let md5 = compute_md5(&src)?;
+            let md5 = compute_md5_with_buf(&src, &mut ctx.copy_buf)?;
             let is_keep = meta.len() == 0
                 && dest
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with(".keep"));
-            let (prot, mtime_sec) =
-                ctx.place_with_protect(&dest, &real_dest, &md5, None, is_keep, &meta, |hl, d| {
-                    install_regular(&src, d, &meta, xattrs, config, hl)
-                })?;
+            let (prot, mtime_sec) = ctx.place_with_protect(
+                &dest,
+                &real_dest,
+                &md5,
+                None,
+                is_keep,
+                &meta,
+                |hl, buf, d| install_regular(&src, d, &meta, xattrs, config, hl, buf),
+            )?;
             ctx.report.total_size = ctx.report.total_size.saturating_add(meta.len());
             ctx.record(
                 ContentsEntry::Obj {
@@ -293,6 +318,12 @@ pub(crate) fn install_image_tree_with_xattrs(
     }
     for (rel, target, meta) in deferred {
         ctx.install_symlink_item(&rel, &target, &meta)?;
+    }
+    // Apply read-only directory modes bottom-up after children are installed.
+    deferred_ro_dirs.sort_by_key(|(p, _, _, _)| std::cmp::Reverse(p.components().count()));
+    for (dest_dir, src_dir, meta, xattrs) in deferred_ro_dirs {
+        apply_attrs(&src_dir, &dest_dir, &meta, xattrs, config)?;
+        set_times_nofollow(&dest_dir, &meta)?;
     }
     Ok(ctx.report)
 }
@@ -419,12 +450,13 @@ type LeafAttr<'a> = (
 
 /// Walks `rel_dir` under `root`, following existing directory symlinks
 /// (merged-usr `/bin -> usr/bin`, `/lib64 -> usr/lib64`) without replacing them.
+/// Returns `true` when the leaf directory was newly created.
 fn ensure_dest_dir(
     root: &Path,
     rel_dir: &Path,
     leaf_src: Option<LeafAttr<'_>>,
     config: &MergeConfig,
-) -> Result<(), MergeError> {
+) -> Result<bool, MergeError> {
     let (mut cur, mut created_leaf) = (root.to_path_buf(), false);
     for comp in rel_dir.components().filter_map(|c| match c {
         Component::Normal(s) => Some(s),
@@ -454,7 +486,7 @@ fn ensure_dest_dir(
         apply_attrs(src, &cur, meta, xattrs, config)?;
         set_times_nofollow(&cur, meta)?;
     }
-    Ok(())
+    Ok(created_leaf)
 }
 
 fn install_regular(
@@ -464,18 +496,49 @@ fn install_regular(
     extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
     config: &MergeConfig,
     hardlinks: &mut HashMap<(u64, u64), PathBuf>,
+    copy_buf: &mut [u8],
 ) -> Result<i64, MergeError> {
-    let (key, tmp) = ((meta.dev(), meta.ino()), alloc_temp_sibling(dest));
+    let key = (meta.dev(), meta.ino());
+    let same_fs = dest
+        .parent()
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.dev() == meta.dev());
+    let existing = (meta.nlink() > 1).then(|| hardlinks.get(&key)).flatten();
+    let existing_same_inode = existing.is_some_and(|p| {
+        fs::symlink_metadata(p).is_ok_and(|em| em.dev() == meta.dev() && em.ino() == meta.ino())
+    });
+
+    // Fast path: O(1) same-FS atomic `rename(2)` (matching Portage `movefile.py`),
+    // preserving intra-package hardlinks without copying bytes. Falls back cleanly
+    // on `EXDEV` (cross-mount) or read-only source staging dirs (`EACCES`/`EPERM`).
+    if same_fs && (existing.is_none() || existing_same_inode) {
+        if existing.is_none() {
+            apply_attrs_inplace(src, meta, extra_xattrs, config)?;
+        }
+        match fs::rename(src, dest) {
+            Ok(()) => {
+                set_times_nofollow(dest, meta)?;
+                if meta.nlink() > 1 && existing.is_none() {
+                    hardlinks.insert(key, dest.to_path_buf());
+                }
+                return Ok(read_mtime_sec(dest, meta));
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EXDEV | libc::EACCES | libc::EPERM | libc::EROFS)
+                ) => {}
+            Err(e) => return Err(io_err(dest, e)),
+        }
+    }
+
+    // Cross-FS (`EXDEV`) or read-only staging fallback: 128 KiB streaming copy
+    // (or intra-package `hard_link`) to sibling temp file -> atomic `rename`.
+    let tmp = alloc_temp_sibling(dest);
     let journal = temp_file_journal(&tmp);
-    let linked = meta.nlink() > 1
-        && hardlinks
-            .get(&key)
-            .is_some_and(|existing| fs::hard_link(existing, &tmp).is_ok());
+    let linked = existing.is_some_and(|ex| fs::hard_link(ex, &tmp).is_ok());
     if !linked {
-        let mut r = File::open(src).map_err(|e| io_err(src, e))?;
-        let mut w = File::create(&tmp).map_err(|e| io_err(&tmp, e))?;
-        io::copy(&mut r, &mut w).map_err(|e| io_err(&tmp, e))?;
-        drop(w);
+        copy_file_buffered(src, &tmp, copy_buf)?;
         apply_attrs(src, &tmp, meta, extra_xattrs, config)?;
     }
     fs::rename(&tmp, dest).map_err(|e| io_err(dest, e))?;
@@ -487,6 +550,18 @@ fn install_regular(
     Ok(read_mtime_sec(dest, meta))
 }
 
+fn copy_file_buffered(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<(), MergeError> {
+    let mut r = File::open(src).map_err(|e| io_err(src, e))?;
+    let mut w = File::create(dst).map_err(|e| io_err(dst, e))?;
+    loop {
+        let n = r.read(buf).map_err(|e| io_err(src, e))?;
+        if n == 0 {
+            return Ok(());
+        }
+        w.write_all(&buf[..n]).map_err(|e| io_err(dst, e))?;
+    }
+}
+
 fn install_symlink(dest: &Path, target: &Path, meta: &Metadata) -> Result<i64, MergeError> {
     let tmp = alloc_temp_sibling(dest);
     let journal = temp_file_journal(&tmp);
@@ -496,6 +571,24 @@ fn install_symlink(dest: &Path, target: &Path, meta: &Metadata) -> Result<i64, M
     let _ = journal.commit();
     set_times_nofollow(dest, meta)?;
     Ok(read_mtime_sec(dest, meta))
+}
+
+/// Applies `lchown` -> `chmod` -> PAX xattrs directly on `path` prior to same-FS `rename`.
+fn apply_attrs_inplace(
+    path: &Path,
+    meta: &Metadata,
+    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
+    cfg: &MergeConfig,
+) -> Result<(), MergeError> {
+    lchown_best_effort(path, meta.uid(), meta.gid())?;
+    fs::set_permissions(path, Permissions::from_mode(meta.mode() & 0o7777))
+        .map_err(|e| io_err(path, e))?;
+    if cfg.features.xattr
+        && let Some(attrs) = extra_xattrs
+    {
+        set_xattr_entries(path, attrs, &cfg.xattr_exclude)?;
+    }
+    Ok(())
 }
 
 /// Applies `lchown` -> `chmod` (strictly after `chown` to keep SUID/SGID) -> xattrs.

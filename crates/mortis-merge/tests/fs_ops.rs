@@ -95,10 +95,31 @@ fn install_preserves_merged_usr_symlinks_hardlinks_and_two_pass_symlinks() {
     fs::hard_link(&target_src, image.join("usr/bin/z-hard")).unwrap();
     symlink("z-target", image.join("usr/bin/a-link")).unwrap();
 
+    // Capture source inodes to verify O(1) same-FS `rename` preserves them.
+    let lib_orig = fs::symlink_metadata(&lib_src).unwrap();
+    let target_orig = fs::symlink_metadata(&target_src).unwrap();
+
+    // Also include a file inside a read-only 0555 staging dir to verify fallback
+    // works when same-FS `rename` returns EACCES as non-root.
+    let ro_dir = image.join("usr/share/ro-dir");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("ro.txt"), b"readonly-staged").unwrap();
+    fs::set_permissions(&ro_dir, Permissions::from_mode(0o555)).unwrap();
+
     let cfg = test_config(&root);
     let protect = empty_protect(&root);
     let mut confmem = ConfMem::default();
     let report = install_image_tree(&cfg, &image, &protect, &mut confmem, None, false).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(root.join("usr/share/ro-dir"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o555,
+        "deferred read-only dir must receive final 0555 mode after children install"
+    );
+    let _ = fs::set_permissions(&ro_dir, Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(root.join("usr/share/ro-dir"), Permissions::from_mode(0o755));
 
     // /lib64 MUST still be a symlink to usr/lib64, and libdemo.so.1 lands inside usr/lib64!
     assert!(
@@ -111,10 +132,23 @@ fn install_preserves_merged_usr_symlinks_hardlinks_and_two_pass_symlinks() {
         fs::read(root.join("usr/lib64/libdemo.so.1")).unwrap(),
         b"ELF-mock-lib-bytes"
     );
+    assert_eq!(
+        fs::read(root.join("usr/share/ro-dir/ro.txt")).unwrap(),
+        b"readonly-staged"
+    );
 
-    // Hardlink pair MUST share the exact same inode in ROOT.
+    // Same-FS rename preserves exact original inodes on both single files and hardlinks.
+    let m_lib = fs::symlink_metadata(root.join("usr/lib64/libdemo.so.1")).unwrap();
+    assert_eq!((m_lib.dev(), m_lib.ino()), (lib_orig.dev(), lib_orig.ino()));
+
+    // Hardlink pair MUST share the exact same original inode in ROOT.
     let m_target = fs::symlink_metadata(root.join("usr/bin/z-target")).unwrap();
     let m_hard = fs::symlink_metadata(root.join("usr/bin/z-hard")).unwrap();
+    assert_eq!(
+        (m_target.dev(), m_target.ino()),
+        (target_orig.dev(), target_orig.ino()),
+        "same-FS rename must preserve original hardlink inode"
+    );
     assert_eq!(
         m_target.ino(),
         m_hard.ino(),
