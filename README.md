@@ -14,14 +14,17 @@ A fast, modern Gentoo Portage frontend in Rust — **100% compatible with native
 ## Benchmarks
 
 Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`):
+- **Desktop**: AMD Ryzen 9 9950X3D (16C/32T)
+- **VPS**: 4 vCPU Intel Xeon E5-2690 v2 @ 3.00 GHz
 
-| Workload | `emerge` / Portage | `mortis` | Speedup |
-| --- | ---: | ---: | ---: |
-| `@world` resolve (`-uDN`, 1,373 installed) | 20.75 s | **0.59 s** | **35x** |
-| Prefetch dry-run (`-uDN @world`, 64 distfiles) | 21.98 s | **0.61 s** | **36x** |
-| Binpkg `@world` resolve (`-uDNG`, 217 pkgs, warm) | 23.10 s | **3.89 s** | **~6x** |
-| 43 zero-hook GPKG merges | 17.12 s | **2.13 s** | **8.1x** |
-| 72-pkg GPKG wave + 11 unmerges | 34.55 s | **10.96 s** | **3.2x** |
+| Host | Workload | `emerge` / Portage | `mortis` | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Desktop | `@world` resolve (`-uDN`, 1,373 installed) | 20.75 s | **0.59 s** | **35x** |
+| Desktop | Prefetch dry-run (`-uDN @world`, 64 distfiles) | 21.98 s | **0.61 s** | **36x** |
+| Desktop | 43 zero-hook GPKG merges (`--root`) | 17.12 s | **2.13 s** | **8.1x** |
+| Desktop | 72-pkg GPKG wave + 11 unmerges (`--root`) | 34.55 s | **10.96 s** | **3.2x** |
+| VPS | Binpkg `@world` resolve (`-uDNG`, 217 pkgs, warm) | 23.10 s | **3.89 s** | **~6x** |
+| VPS | 19-pkg real-root GPKG wave (`--root`) | 61.38 s | **7.39 s** | **8.3x** |
 
 ## Usage
 
