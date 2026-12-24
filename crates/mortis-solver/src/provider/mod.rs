@@ -23,8 +23,9 @@ use resolvo::{
 
 use mortis_plan::ResolveRequest;
 
+use self::encode::{collect_bound_atoms_in_exprs, expand_chosen_branch_item};
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::model::{DepClass, ExclusionTag, GroundedAtom, ground_dep_expr};
 
 /// Loaded Portage store snapshot passed into Stage A / Stage B / `NativePlanSource`.
 #[derive(Debug)]
@@ -127,7 +128,13 @@ pub(super) struct ProviderState {
     pub(super) solvable_typed_deps: HashMap<SolvableId, Vec<(DepClass, BranchItem)>>,
     /// Non-fatal warnings collected while parsing/solving.
     pub(super) warnings: Vec<String>,
+    /// Uncached overlay `Cpn`s touched during candidate/slot resolution (Stage 2).
+    pub(super) missed_uncached_cpns: BTreeSet<Cpn>,
 }
+
+/// Result of Stage A + Stage B resolution (`OrderedPlan` or `ConflictReport` plus timings).
+pub(crate) type SolveOutcome =
+    Result<(crate::dag::OrderedPlan, u64, u64), (mortis_plan::ConflictReport, u64, u64)>;
 
 /// Lazy CDCL `resolvo` provider implementing all 5 Day-1 PMS invariants.
 #[derive(Debug)]
@@ -225,6 +232,7 @@ impl<'a> PortageProvider<'a> {
                 preferred_subslot_cache: HashMap::new(),
                 solvable_typed_deps: HashMap::new(),
                 warnings: Vec::new(),
+                missed_uncached_cpns: BTreeSet::new(),
             }),
         }
     }
@@ -312,10 +320,9 @@ impl<'a> PortageProvider<'a> {
     }
 
     /// Runs Stage A SAT solve (with VSIDS tightening & speculative-rebuild pruning)
-    /// followed by Stage B DAG ordering, returning `(OrderedPlan, solve_ms, order_ms)`.
-    pub(crate) fn solve_and_order(
-        mut self,
-    ) -> Result<(crate::dag::OrderedPlan, u64, u64), (mortis_plan::ConflictReport, u64, u64)> {
+    /// followed by Stage B DAG ordering, returning the result paired with any
+    /// uncached overlay `Cpn`s touched during resolution (for Stage 2 hydration).
+    pub(crate) fn solve_and_order(mut self) -> (SolveOutcome, BTreeSet<Cpn>) {
         let t_solve = std::time::Instant::now();
         let reqs = match self.build_root_requirements() {
             Ok(r) => r,
@@ -326,7 +333,11 @@ impl<'a> PortageProvider<'a> {
                     explanation: msg,
                     hints: Vec::new(),
                 };
-                return Err((report, t_solve.elapsed().as_millis() as u64, 0));
+                let missed = self.take_missed_uncached();
+                return (
+                    Err((report, t_solve.elapsed().as_millis() as u64, 0)),
+                    missed,
+                );
             }
         };
 
@@ -335,7 +346,11 @@ impl<'a> PortageProvider<'a> {
             Ok(sol) => sol,
             Err(UnsolvableOrCancelled::Unsolvable(conflict)) => {
                 let report = crate::conflict::build_conflict_report(&conflict, &solver);
-                return Err((report, t_solve.elapsed().as_millis() as u64, 0));
+                let missed = solver.provider().take_missed_uncached();
+                return (
+                    Err((report, t_solve.elapsed().as_millis() as u64, 0)),
+                    missed,
+                );
             }
             Err(UnsolvableOrCancelled::Cancelled(_)) => {
                 let report = mortis_plan::ConflictReport {
@@ -344,7 +359,11 @@ impl<'a> PortageProvider<'a> {
                     explanation: "dependency resolution was cancelled".to_owned(),
                     hints: Vec::new(),
                 };
-                return Err((report, t_solve.elapsed().as_millis() as u64, 0));
+                let missed = solver.provider().take_missed_uncached();
+                return (
+                    Err((report, t_solve.elapsed().as_millis() as u64, 0)),
+                    missed,
+                );
             }
         };
 
@@ -401,10 +420,12 @@ impl<'a> PortageProvider<'a> {
         let solve_ms = t_solve.elapsed().as_millis() as u64;
 
         let t_order = std::time::Instant::now();
-        match crate::dag::order_plan(solver.provider(), &solved) {
+        let ordered_res = match crate::dag::order_plan(solver.provider(), &solved) {
             Ok(ordered) => Ok((ordered, solve_ms, t_order.elapsed().as_millis() as u64)),
             Err(cycle) => Err((cycle, solve_ms, t_order.elapsed().as_millis() as u64)),
-        }
+        };
+        let missed = solver.provider().take_missed_uncached();
+        (ordered_res, missed)
     }
 
     /// Returns the structured [`ExclusionTag`] for a `StringId`, if any.
@@ -750,35 +771,4 @@ fn collect_subslot_bindings(
     }
 
     (bindings, by_idx)
-}
-
-fn expand_chosen_branch_item(
-    arena: &InternArena,
-    chosen: &HashMap<u32, SolvableId>,
-    class: DepClass,
-    item: &BranchItem,
-    out: &mut Vec<(DepClass, GroundedAtom)>,
-) {
-    match item {
-        BranchItem::Atom(a) => out.push((class, (**a).clone())),
-        BranchItem::AnyOf(gid) => {
-            if let Some(&branch_sid) = chosen.get(gid)
-                && let SolvableEntry::AnyOfBranch { items, .. } =
-                    &arena.solvables[branch_sid.to_index()]
-            {
-                for sub in items {
-                    expand_chosen_branch_item(arena, chosen, class, sub, out);
-                }
-            }
-        }
-    }
-}
-
-fn collect_bound_atoms_in_exprs(exprs: &[GroundedExpr], f: &mut impl FnMut(&GroundedAtom)) {
-    for expr in exprs {
-        match expr {
-            GroundedExpr::Atom(a) => f(a),
-            GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => collect_bound_atoms_in_exprs(v, f),
-        }
-    }
 }

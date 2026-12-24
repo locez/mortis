@@ -137,6 +137,7 @@ impl DependencyProvider for PortageProvider<'_> {
         let key = self.state.borrow().arena.names[name.to_index()].clone();
         match key {
             NameKey::PkgSlot { cpn, slot } => {
+                self.record_missed_uncached(&cpn);
                 if let Some(cached) = self.state.borrow().slot_candidates.get(&name).cloned() {
                     return Some(cached);
                 }

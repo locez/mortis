@@ -18,19 +18,22 @@ mod conflict;
 mod dag;
 mod diagnostics;
 mod fetch_bridge;
+mod hydrate;
 mod intern;
 mod model;
 mod provider;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_plan::{
     FetchManifest, PlanError, PlanSource, PlannedAction, ResolvePlan, ResolveRequest, ResolveStats,
     ResolveStatus, Resolver, SCHEMA_VERSION,
 };
-use mortis_store::cache::load_repos;
+use mortis_pms::Cpn;
+use mortis_store::cache::{EbuildHydrator, PortageHydrator, load_repos};
 use mortis_store::config::{LoadOptions, PortageConfig};
 use mortis_store::packages::load_binpkgs;
 use mortis_store::vdb::load_vdb;
@@ -63,12 +66,23 @@ impl Default for SolverConfig {
 #[derive(Debug, Clone)]
 pub struct Engine {
     config: SolverConfig,
+    hydrator: Arc<dyn EbuildHydrator>,
 }
 
 impl Engine {
-    /// Creates a resolver targeting `config`.
+    /// Creates a resolver targeting `config` with the default [`PortageHydrator`].
     pub fn new(config: SolverConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            hydrator: Arc::new(PortageHydrator),
+        }
+    }
+
+    /// Overrides the Cordis [`EbuildHydrator`] used for demand-driven lazy
+    /// overlay hydration (e.g. injecting a zero-subprocess mock in tests).
+    pub fn with_hydrator(mut self, hydrator: Arc<dyn EbuildHydrator>) -> Self {
+        self.hydrator = hydrator;
+        self
     }
 
     /// Returns the active solver configuration.
@@ -117,8 +131,64 @@ impl Engine {
     /// Runs Stage A + Stage B against an already-loaded [`SolverData`] snapshot
     /// (zero disk I/O; ideal for synthetic tests and callers reusing loaded data).
     pub fn resolve_loaded(data: &SolverData, request: &ResolveRequest) -> ResolvePlan {
-        let (plan, _) = resolve_internal(data, request, 0);
+        let (plan, _, _) = resolve_internal(data, request, 0);
         plan
+    }
+
+    /// Runs demand-driven lazy overlay hydration against `data` followed by
+    /// Stage A + Stage B resolution (plus Stage 2 safety-net re-solve for deep
+    /// cached->uncached dependencies), mutating `data.repos` in place so
+    /// downstream callers (`FetchPlanner`, `Scheduler`) observe hydrated ebuilds.
+    pub fn resolve_with_hydration(
+        &self,
+        data: &mut SolverData,
+        request: &ResolveRequest,
+        load_ms: u64,
+    ) -> ResolvePlan {
+        self.resolve_with_hydration_internal(data, request, load_ms)
+            .0
+    }
+
+    fn resolve_with_hydration_internal(
+        &self,
+        data: &mut SolverData,
+        request: &ResolveRequest,
+        load_ms: u64,
+    ) -> (ResolvePlan, Option<dag::OrderedPlan>) {
+        if request.targets.is_empty() || data.repos.uncached_by_cpn.is_empty() {
+            let (plan, ordered, _) = resolve_internal(data, request, load_ms);
+            return (plan, ordered);
+        }
+
+        let mut total_load_ms = load_ms;
+        let t_stage1 = Instant::now();
+        let seeds = hydrate::collect_initial_seeds(data, request);
+        hydrate::hydrate_closure(data, self.hydrator.as_ref(), seeds);
+        total_load_ms = total_load_ms.saturating_add(t_stage1.elapsed().as_millis() as u64);
+
+        for pass in 0..=hydrate::MAX_RESOLVE_HYDRATE_PASSES {
+            let (mut plan, ordered, missed) = resolve_internal(data, request, total_load_ms);
+            if pass == hydrate::MAX_RESOLVE_HYDRATE_PASSES
+                || missed.is_empty()
+                || data.repos.uncached_by_cpn.is_empty()
+            {
+                return (plan, ordered);
+            }
+
+            let prev_warn_len = data.repos.warnings.len();
+            let t_stage2 = Instant::now();
+            let summary = hydrate::hydrate_closure(data, self.hydrator.as_ref(), missed);
+            total_load_ms = total_load_ms.saturating_add(t_stage2.elapsed().as_millis() as u64);
+            if summary.inserted == 0 {
+                plan.stats.load_ms = total_load_ms;
+                if summary.added_warnings {
+                    plan.warnings
+                        .extend(data.repos.warnings[prev_warn_len..].iter().cloned());
+                }
+                return (plan, ordered);
+            }
+        }
+        unreachable!("loop terminates on final pass")
     }
 
     /// Resolves `request` against an already-loaded [`SolverData`] snapshot and
@@ -127,7 +197,7 @@ impl Engine {
         data: &SolverData,
         request: &ResolveRequest,
     ) -> Result<FetchManifest, PlanError> {
-        let (plan, ordered) = resolve_internal(data, request, 0);
+        let (plan, ordered, _) = resolve_internal(data, request, 0);
         if !plan.is_resolved() {
             let detail = plan
                 .conflict
@@ -163,8 +233,8 @@ impl Engine {
 
 impl Resolver for Engine {
     fn resolve(&self, request: &ResolveRequest) -> Result<ResolvePlan, PlanError> {
-        let (data, load_ms) = self.load_data()?;
-        let (plan, _) = resolve_internal(&data, request, load_ms);
+        let (mut data, load_ms) = self.load_data()?;
+        let (plan, _) = self.resolve_with_hydration_internal(&mut data, request, load_ms);
         Ok(plan)
     }
 }
@@ -187,8 +257,9 @@ impl NativePlanSource {
 impl PlanSource for NativePlanSource {
     fn load(&self) -> Result<FetchManifest, PlanError> {
         let engine = Engine::new(self.config.clone());
-        let (data, load_ms) = engine.load_data()?;
-        let (plan, ordered) = resolve_internal(&data, &self.request, load_ms);
+        let (mut data, load_ms) = engine.load_data()?;
+        let (plan, ordered) =
+            engine.resolve_with_hydration_internal(&mut data, &self.request, load_ms);
         if !plan.is_resolved() {
             let detail = plan
                 .conflict
@@ -207,7 +278,7 @@ fn resolve_internal(
     data: &SolverData,
     request: &ResolveRequest,
     load_ms: u64,
-) -> (ResolvePlan, Option<dag::OrderedPlan>) {
+) -> (ResolvePlan, Option<dag::OrderedPlan>, BTreeSet<Cpn>) {
     let mut base_warnings = data.config.warnings.clone();
     base_warnings.extend(data.repos.warnings.iter().cloned());
     base_warnings.extend(data.vdb.warnings.iter().cloned());
@@ -248,11 +319,12 @@ fn resolve_internal(
                 action_sources: Vec::new(),
                 action_enabled_use: Vec::new(),
             }),
+            BTreeSet::new(),
         );
     }
 
     let provider = provider::PortageProvider::new(data, request);
-    let result = provider.solve_and_order();
+    let (result, missed) = provider.solve_and_order();
     match result {
         Ok((ordered, solve_ms, order_ms)) => {
             stats.solve_ms = solve_ms;
@@ -272,7 +344,7 @@ fn resolve_internal(
                 use_expand,
                 use_expand_hidden,
             };
-            (plan, Some(ordered))
+            (plan, Some(ordered), missed)
         }
         Err((conflict, solve_ms, order_ms)) => {
             stats.solve_ms = solve_ms;
@@ -292,6 +364,7 @@ fn resolve_internal(
                     use_expand_hidden,
                 },
                 None,
+                missed,
             )
         }
     }

@@ -132,7 +132,7 @@ fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
 fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     let config = solver_config(&args.paths);
     let solver = SolverEngine::new(config);
-    let (data, load_ms) = solver.load_data().map_err(|e| e.to_string())?;
+    let (mut data, load_ms) = solver.load_data().map_err(|e| e.to_string())?;
     if !args.explicit.ignore_default_opts {
         default_opts::apply_weave_defaults(
             &data.config,
@@ -143,8 +143,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
             &args.explicit,
         );
     }
-    let mut plan = SolverEngine::resolve_loaded(&data, &args.request);
-    plan.stats.load_ms = load_ms;
+    let plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
     if !plan.is_resolved() {
         match args.output {
             Output::Human => resolve_out::render(&plan, false)?,

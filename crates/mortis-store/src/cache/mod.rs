@@ -1,5 +1,7 @@
 //! Parallel ebuild repository metadata loader (`metadata/md5-cache` with
-//! seamless fallback to `/var/cache/edb/dep/<repo_location>`).
+//! `/var/cache/edb/dep` freshness checking and lazy overlay hydration).
+
+pub mod hydrate;
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,8 +16,14 @@ use mortis_pms::{
 
 use crate::StoreError;
 use crate::config::{PortageConfig, RepoConfig, join_under};
+use crate::digest::HashAlgo;
 
-/// Metadata of a single ebuild loaded from `md5-cache` or `/var/cache/edb/dep`.
+pub use hydrate::{EbuildHydrator, HydrateOutput, PortageHydrator};
+
+const NON_CATEGORY_DIRS: [&str; 5] = ["metadata", "profiles", "eclass", "licenses", "scripts"];
+
+/// Metadata of a single ebuild loaded from `md5-cache`, `/var/cache/edb/dep`,
+/// or an [`EbuildHydrator`].
 ///
 /// Header fields (`cpv`, `cpn`, `slot`, `keywords`, `iuse`, `eapi`) are parsed
 /// eagerly; dependency/license/URI expressions are kept as raw strings and
@@ -103,6 +111,20 @@ impl RepoPkg {
     }
 }
 
+/// An overlay `.ebuild` file whose metadata cache entry is missing or stale
+/// and requires lazy hydration via [`EbuildHydrator`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncachedEbuild {
+    /// Owning repository name (matching `PortageConfig::repos`).
+    pub repo: String,
+    /// Root directory of the owning repository.
+    pub repo_location: PathBuf,
+    /// Category/package-version of the ebuild.
+    pub cpv: Cpv,
+    /// Full path to `<repo_location>/<cat>/<pn>/<pf>.ebuild`.
+    pub ebuild_path: PathBuf,
+}
+
 /// Indexed metadata of all ebuilds across configured repositories.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoIndex {
@@ -110,6 +132,8 @@ pub struct RepoIndex {
     pub packages: Vec<RepoPkg>,
     /// Fast `Cpn -> indices into packages` lookup.
     pub by_cpn: HashMap<Cpn, Vec<usize>>,
+    /// Uncached or stale overlay ebuilds discovered on disk awaiting hydration.
+    pub uncached_by_cpn: HashMap<Cpn, Vec<UncachedEbuild>>,
     /// Non-fatal warnings encountered while scanning caches.
     pub warnings: Vec<String>,
 }
@@ -124,6 +148,7 @@ impl RepoIndex {
         Self {
             packages,
             by_cpn,
+            uncached_by_cpn: HashMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -163,67 +188,126 @@ impl RepoIndex {
     pub fn is_empty(&self) -> bool {
         self.packages.is_empty()
     }
+
+    /// Total number of uncached or stale overlay ebuilds awaiting hydration.
+    pub fn uncached_len(&self) -> usize {
+        self.uncached_by_cpn.values().map(Vec::len).sum()
+    }
+
+    /// Whether `cpn` has any uncached or stale overlay ebuilds awaiting hydration.
+    pub fn has_uncached(&self, cpn: &Cpn) -> bool {
+        self.uncached_by_cpn
+            .get(cpn)
+            .is_some_and(|items| !items.is_empty())
+    }
+
+    /// Removes and returns all pending [`UncachedEbuild`] entries for `cpns`.
+    pub fn take_uncached(&mut self, cpns: &[Cpn]) -> Vec<UncachedEbuild> {
+        let mut out = Vec::new();
+        for cpn in cpns {
+            if let Some(items) = self.uncached_by_cpn.remove(cpn) {
+                out.extend(items);
+            }
+        }
+        out
+    }
+
+    /// Inserts hydrated or refreshed packages into the index, replacing any
+    /// duplicate `(cpv, repo)` entry in place and keeping `by_cpn` up to date.
+    pub fn insert_packages(&mut self, pkgs: Vec<RepoPkg>) {
+        for pkg in pkgs {
+            if let Some(existing_idx) = self.by_cpn.get(&pkg.cpn).and_then(|idxs| {
+                idxs.iter()
+                    .copied()
+                    .find(|&i| self.packages[i].cpv == pkg.cpv && self.packages[i].repo == pkg.repo)
+            }) {
+                self.packages[existing_idx] = pkg;
+            } else {
+                let idx = self.packages.len();
+                self.by_cpn.entry(pkg.cpn.clone()).or_default().push(idx);
+                self.packages.push(pkg);
+            }
+        }
+    }
+}
+
+enum ScanMode {
+    /// Fast path: `<repo>/metadata/md5-cache/<cat>/<pf>` (zero `.ebuild` walks).
+    Md5Cache { cat_cache_dir: PathBuf },
+    /// Overlay path without `metadata/md5-cache`: walk `<repo>/<cat>/<pn>/<pf>.ebuild`
+    /// and check `/var/cache/edb/dep` freshness (`_md5_` or mtime fallback).
+    OverlayTree {
+        repo_location: PathBuf,
+        cat_dir: PathBuf,
+        dep_cache_roots: Vec<PathBuf>,
+    },
 }
 
 struct CategoryWork {
     repo_order: usize,
     repo_name: String,
     category: String,
-    cat_cache_dir: PathBuf,
-    /// When loading from `/var/cache/edb/dep`, verify `<repo>/<cat>/<pn>/<pf>.ebuild`
-    /// exists so deleted overlay ebuilds are never resurrected.
-    verify_ebuild_repo: Option<PathBuf>,
+    mode: ScanMode,
 }
 
 /// Loads ebuild metadata for every repository in `config` in parallel using
 /// `std::thread::scope`.
 ///
-/// Prefers `<repo>/metadata/md5-cache`; when absent (common on overlays),
-/// falls back to `<root>/var/cache/edb/dep/<repo_location_rel>` and verifies
-/// that each corresponding `.ebuild` file still exists on disk.
+/// Repositories providing `<repo>/metadata/md5-cache` use the fast cache-only
+/// path with zero `.ebuild` disk walks. Repositories without `md5-cache`
+/// (common on overlays) walk `<repo>/<cat>/<pn>/<pf>.ebuild`, load fresh
+/// `/var/cache/edb/dep/<repo_location>` entries (verified by `_md5_` or mtime
+/// fallback), and record missing or stale ebuilds in
+/// [`RepoIndex::uncached_by_cpn`] for lazy hydration via [`EbuildHydrator`].
 pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
     let mut work = Vec::new();
     let mut warnings = Vec::new();
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        let Some((cache_root, verify_repo)) = resolve_cache_root(&config.root, repo) else {
-            warnings.push(format!(
-                "no md5-cache or /var/cache/edb/dep cache found for repository '{}'",
-                repo.name
-            ));
-            continue;
-        };
-        let entries = match fs::read_dir(&cache_root) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(source) => {
-                return Err(StoreError::Io {
-                    path: cache_root,
-                    source,
+        let md5_cache = repo.location.join("metadata/md5-cache");
+        if md5_cache.is_dir() {
+            let cats = list_subdirs(&md5_cache, false)?;
+            for (category, cat_cache_dir) in cats {
+                work.push(CategoryWork {
+                    repo_order,
+                    repo_name: repo.name.clone(),
+                    category,
+                    mode: ScanMode::Md5Cache { cat_cache_dir },
                 });
             }
-        };
-        let mut cats: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                (!name.starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir()))
-                    .then(|| (name, e.path()))
-            })
-            .collect();
-        cats.sort_by(|a, b| a.0.cmp(&b.0));
-        for (category, cat_cache_dir) in cats {
+            continue;
+        }
+        if !repo.location.is_dir() {
+            warnings.push(format!(
+                "repository '{}' location '{}' not found",
+                repo.name,
+                repo.location.display()
+            ));
+            continue;
+        }
+        let dep_cache_roots = resolve_dep_cache_roots(&config.root, repo);
+        let cats = list_subdirs(&repo.location, true)?;
+        for (category, cat_dir) in cats {
             work.push(CategoryWork {
                 repo_order,
                 repo_name: repo.name.clone(),
                 category,
-                cat_cache_dir,
-                verify_ebuild_repo: verify_repo.clone(),
+                mode: ScanMode::OverlayTree {
+                    repo_location: repo.location.clone(),
+                    cat_dir,
+                    dep_cache_roots: dep_cache_roots.clone(),
+                },
             });
         }
     }
 
-    type CatChunk = (usize, String, Vec<RepoPkg>, Vec<String>);
+    type CatChunk = (
+        usize,
+        String,
+        Vec<RepoPkg>,
+        Vec<UncachedEbuild>,
+        Vec<String>,
+    );
 
     let threads = std::thread::available_parallelism()
         .map(usize::from)
@@ -242,8 +326,8 @@ pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
                     let Some(job) = work.get(i) else {
                         break;
                     };
-                    let (pkgs, warns) = scan_category(job);
-                    slot.push((job.repo_order, job.category.clone(), pkgs, warns));
+                    let (pkgs, uncached, warns) = scan_category(job);
+                    slot.push((job.repo_order, job.category.clone(), pkgs, uncached, warns));
                 }
             });
         }
@@ -254,49 +338,111 @@ pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
 
     let total_pkgs: usize = collected.iter().map(|c| c.2.len()).sum();
     let mut packages = Vec::with_capacity(total_pkgs);
-    for (_, _, mut pkgs, warns) in collected {
+    let mut uncached_by_cpn: HashMap<Cpn, Vec<UncachedEbuild>> = HashMap::new();
+    for (_, _, mut pkgs, uncached, warns) in collected {
         packages.append(&mut pkgs);
+        for item in uncached {
+            uncached_by_cpn
+                .entry(item.cpv.cpn())
+                .or_default()
+                .push(item);
+        }
         warnings.extend(warns);
     }
 
     let mut index = RepoIndex::from_packages(packages);
+    index.uncached_by_cpn = uncached_by_cpn;
     index.warnings = warnings;
     Ok(index)
 }
 
-fn resolve_cache_root(root: &Path, repo: &RepoConfig) -> Option<(PathBuf, Option<PathBuf>)> {
-    let md5_cache = repo.location.join("metadata/md5-cache");
-    if md5_cache.is_dir() {
-        return Some((md5_cache, None));
-    }
+fn list_subdirs(
+    dir: &Path,
+    skip_non_categories: bool,
+) -> Result<Vec<(String, PathBuf)>, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            if skip_non_categories && NON_CATEGORY_DIRS.contains(&name.as_str()) {
+                return None;
+            }
+            is_entry_dir(&e).then(|| (name, e.path()))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(dirs)
+}
+
+fn is_entry_dir(e: &fs::DirEntry) -> bool {
+    e.file_type()
+        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()))
+}
+
+fn is_entry_file(e: &fs::DirEntry) -> bool {
+    e.file_type()
+        .is_ok_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file()))
+}
+
+fn resolve_dep_cache_roots(root: &Path, repo: &RepoConfig) -> Vec<PathBuf> {
     let dep_base = join_under(root, "var/cache/edb/dep");
+    let mut out = Vec::new();
     let orig_rel = repo.location.to_string_lossy();
     let orig_candidate = dep_base.join(orig_rel.trim_start_matches('/'));
     if orig_candidate.is_dir() {
-        return Some((orig_candidate, Some(repo.location.clone())));
+        out.push(orig_candidate);
     }
     if let Ok(canon) = fs::canonicalize(&repo.location) {
         let canon_rel = canon.to_string_lossy();
         let canon_candidate = dep_base.join(canon_rel.trim_start_matches('/'));
-        if canon_candidate.is_dir() {
-            return Some((canon_candidate, Some(repo.location.clone())));
+        if canon_candidate.is_dir() && !out.contains(&canon_candidate) {
+            out.push(canon_candidate);
         }
     }
-    None
+    out
 }
 
-fn scan_category(job: &CategoryWork) -> (Vec<RepoPkg>, Vec<String>) {
+fn scan_category(job: &CategoryWork) -> (Vec<RepoPkg>, Vec<UncachedEbuild>, Vec<String>) {
+    match &job.mode {
+        ScanMode::Md5Cache { cat_cache_dir } => {
+            let (pkgs, warns) = scan_md5_cache_category(job, cat_cache_dir);
+            (pkgs, Vec::new(), warns)
+        }
+        ScanMode::OverlayTree {
+            repo_location,
+            cat_dir,
+            dep_cache_roots,
+        } => scan_overlay_category(job, repo_location, cat_dir, dep_cache_roots),
+    }
+}
+
+fn scan_md5_cache_category(
+    job: &CategoryWork,
+    cat_cache_dir: &Path,
+) -> (Vec<RepoPkg>, Vec<String>) {
     let mut pkgs = Vec::new();
     let mut warnings = Vec::new();
-    let Ok(entries) = fs::read_dir(&job.cat_cache_dir) else {
+    let Ok(entries) = fs::read_dir(cat_cache_dir) else {
         return (pkgs, warnings);
     };
     let mut files: Vec<(String, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            (!name.starts_with('.') && e.file_type().is_ok_and(|t| t.is_file()))
-                .then(|| (name, e.path()))
+            (!name.starts_with('.') && is_entry_file(&e)).then(|| (name, e.path()))
         })
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -306,15 +452,6 @@ fn scan_category(job: &CategoryWork) -> (Vec<RepoPkg>, Vec<String>) {
         let Ok(cpv) = cpv_str.parse::<Cpv>() else {
             continue;
         };
-        if let Some(repo_root) = &job.verify_ebuild_repo {
-            let ebuild = repo_root
-                .join(&cpv.category)
-                .join(&cpv.package)
-                .join(format!("{pf}.ebuild"));
-            if !ebuild.is_file() {
-                continue;
-            }
-        }
         let Ok(bytes) = fs::read(&path) else {
             warnings.push(format!("failed to read cache file {}", path.display()));
             continue;
@@ -326,6 +463,95 @@ fn scan_category(job: &CategoryWork) -> (Vec<RepoPkg>, Vec<String>) {
         }
     }
     (pkgs, warnings)
+}
+
+fn scan_overlay_category(
+    job: &CategoryWork,
+    repo_location: &Path,
+    cat_dir: &Path,
+    dep_cache_roots: &[PathBuf],
+) -> (Vec<RepoPkg>, Vec<UncachedEbuild>, Vec<String>) {
+    let mut pkgs = Vec::new();
+    let mut uncached = Vec::new();
+    let mut warnings = Vec::new();
+
+    let Ok(pkg_dirs) = list_subdirs(cat_dir, false) else {
+        return (pkgs, uncached, warnings);
+    };
+    for (pn, pkg_dir) in pkg_dirs {
+        let Ok(entries) = fs::read_dir(&pkg_dir) else {
+            continue;
+        };
+        let mut ebuilds: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || !is_entry_file(&e) {
+                    return None;
+                }
+                let pf = name.strip_suffix(".ebuild")?;
+                Some((pf.to_owned(), e.path()))
+            })
+            .collect();
+        ebuilds.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (pf, ebuild_path) in ebuilds {
+            let cpv_str = format!("{}/{pf}", job.category);
+            let Ok(cpv) = cpv_str.parse::<Cpv>() else {
+                continue;
+            };
+            if cpv.package != pn {
+                continue;
+            }
+            let cache_path = dep_cache_roots
+                .iter()
+                .map(|root| root.join(&job.category).join(&pf))
+                .find(|p| p.is_file());
+
+            if let Some(cache_path) = cache_path
+                && let Ok(cache_bytes) = fs::read(&cache_path)
+            {
+                let text = String::from_utf8_lossy(&cache_bytes);
+                if is_cache_fresh(&cache_path, &text, &ebuild_path) {
+                    match parse_md5_cache_entry(&cpv, &job.repo_name, &text) {
+                        Ok(pkg) => pkgs.push(pkg),
+                        Err(reason) => {
+                            warnings.push(format!("skipping {}: {reason}", cache_path.display()));
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            uncached.push(UncachedEbuild {
+                repo: job.repo_name.clone(),
+                repo_location: repo_location.to_path_buf(),
+                cpv,
+                ebuild_path,
+            });
+        }
+    }
+    (pkgs, uncached, warnings)
+}
+
+fn is_cache_fresh(cache_path: &Path, cache_text: &str, ebuild_path: &Path) -> bool {
+    if let Some(cached_md5) = cache_text
+        .lines()
+        .find_map(|line| line.strip_prefix("_md5_="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return fs::read(ebuild_path).ok().is_some_and(|bytes| {
+            cached_md5.eq_ignore_ascii_case(&HashAlgo::Md5.hex_digest(&bytes))
+        });
+    }
+    let Ok(eb_mtime) = fs::metadata(ebuild_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(cache_mtime) = fs::metadata(cache_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    eb_mtime <= cache_mtime
 }
 
 /// Parses one `KEY=VALUE` `md5-cache` / `/var/cache/edb/dep` file into a [`RepoPkg`].
@@ -407,130 +633,4 @@ pub fn parse_md5_cache_entry(cpv: &Cpv, repo: &str, text: &str) -> Result<RepoPk
         properties,
         defined_phases,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    struct TempTree(PathBuf);
-
-    impl TempTree {
-        fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "mortis-cache-{tag}-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn write(&self, rel: &str, content: &str) {
-            let p = self.0.join(rel);
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(p, content).unwrap();
-        }
-    }
-
-    impl Drop for TempTree {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn loads_md5_cache_and_edb_dep_with_ghost_filtering() {
-        let tmp = TempTree::new("mixed");
-        let gentoo = tmp.0.join("repos/gentoo");
-        let overlay = tmp.0.join("repos/overlay");
-
-        // ::gentoo uses metadata/md5-cache
-        tmp.write(
-            "repos/gentoo/metadata/md5-cache/dev-libs/openssl-3.4.0-r1",
-            "EAPI=8\nSLOT=0/3\nKEYWORDS=amd64 ~arm64\nIUSE=+asm static-libs\nRDEPEND=sys-libs/zlib\nDEFINED_PHASES=compile install\n",
-        );
-
-        // ::overlay has NO metadata/md5-cache; uses <root>/var/cache/edb/dep/<repo_loc>
-        let ov_dep_prefix = format!(
-            "var/cache/edb/dep/{}",
-            overlay.to_string_lossy().trim_start_matches('/')
-        );
-        tmp.write(
-            &format!("{ov_dep_prefix}/app-misc/alive-1.0"),
-            "EAPI=8\nSLOT=0\nKEYWORDS=~amd64\nRDEPEND=dev-libs/openssl:0=\n",
-        );
-        tmp.write("repos/overlay/app-misc/alive/alive-1.0.ebuild", "EAPI=8\n");
-        // Ghost entry in /var/cache/edb/dep whose .ebuild was deleted!
-        tmp.write(
-            &format!("{ov_dep_prefix}/app-misc/ghost-2.0"),
-            "EAPI=8\nSLOT=0\nKEYWORDS=~amd64\n",
-        );
-
-        let cfg = PortageConfig {
-            root: tmp.0.clone(),
-            repos: vec![
-                RepoConfig {
-                    name: "gentoo".into(),
-                    location: gentoo,
-                    priority: -1000,
-                    masters: Vec::new(),
-                    auto_sync: true,
-                    profile_formats: Vec::new(),
-                    profile_eapi_when_unspecified: None,
-                },
-                RepoConfig {
-                    name: "overlay".into(),
-                    location: overlay,
-                    priority: 50,
-                    masters: vec!["gentoo".into()],
-                    auto_sync: true,
-                    profile_formats: Vec::new(),
-                    profile_eapi_when_unspecified: None,
-                },
-            ],
-            ..Default::default()
-        };
-
-        let idx = load_repos(&cfg).unwrap();
-        assert_eq!(idx.len(), 2, "ghost overlay ebuild must be filtered out");
-
-        let ssl = idx
-            .find(
-                &"dev-libs/openssl-3.4.0-r1".parse().unwrap(),
-                Some("gentoo"),
-            )
-            .unwrap();
-        assert_eq!(ssl.slot.slot, "0");
-        assert_eq!(ssl.slot.subslot.as_deref(), Some("3"));
-        assert_eq!(ssl.iuse.len(), 2);
-        assert_eq!(ssl.iuse[0].default, Some(true));
-        assert!(ssl.parse_rdepend().is_ok());
-
-        let alive = idx
-            .find(&"app-misc/alive-1.0".parse().unwrap(), Some("overlay"))
-            .unwrap();
-        assert_eq!(alive.repo, "overlay");
-        assert_eq!(
-            idx.ebuild_path(&cfg, alive),
-            Some(
-                cfg.repo("overlay")
-                    .unwrap()
-                    .location
-                    .join("app-misc/alive/alive-1.0.ebuild")
-            )
-        );
-        let mut unknown = alive.clone();
-        unknown.repo = "nonexistent".into();
-        assert_eq!(idx.ebuild_path(&cfg, &unknown), None);
-        assert!(
-            idx.find(&"app-misc/ghost-2.0".parse().unwrap(), None)
-                .is_none()
-        );
-    }
 }

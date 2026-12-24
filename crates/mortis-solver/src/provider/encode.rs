@@ -1,13 +1,13 @@
 //! Target set expansion, slot resolution, and encoding of grounded PMS
 //! expressions into `resolvo` requirements, unions, blockers, and `AnyOf` groups.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mortis_pms::{Cpn, Cpv, DepAtom, SlotDep};
 use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableId, VersionSetId};
 
 use super::{CandidateMeta, PortageProvider};
-use crate::intern::{BranchItem, NameKey, VersionSetKey};
+use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr};
 
 impl PortageProvider<'_> {
@@ -186,11 +186,25 @@ impl PortageProvider<'_> {
         if filtered.is_empty() { all } else { filtered }
     }
 
+    pub(super) fn record_missed_uncached(&self, cpn: &Cpn) {
+        if self.data.repos.has_uncached(cpn) {
+            self.state
+                .borrow_mut()
+                .missed_uncached_cpns
+                .insert(cpn.clone());
+        }
+    }
+
+    pub(super) fn take_missed_uncached(&self) -> BTreeSet<Cpn> {
+        std::mem::take(&mut self.state.borrow_mut().missed_uncached_cpns)
+    }
+
     pub(super) fn matching_slots_for_cpn(
         &self,
         cpn: &Cpn,
         slot_dep: Option<&SlotDep>,
     ) -> Vec<String> {
+        self.record_missed_uncached(cpn);
         if let Some(exact_slot) = slot_dep.and_then(SlotDep::slot) {
             return vec![exact_slot.to_owned()];
         }
@@ -461,6 +475,40 @@ impl PortageProvider<'_> {
             }
             GroundedExpr::AllOf(v) => v.iter().all(|e| self.is_expr_satisfiable_hint(e)),
             GroundedExpr::AnyOf(v) => v.iter().any(|e| self.is_expr_satisfiable_hint(e)),
+        }
+    }
+}
+
+pub(super) fn expand_chosen_branch_item(
+    arena: &InternArena,
+    chosen: &HashMap<u32, SolvableId>,
+    class: DepClass,
+    item: &BranchItem,
+    out: &mut Vec<(DepClass, GroundedAtom)>,
+) {
+    match item {
+        BranchItem::Atom(a) => out.push((class, (**a).clone())),
+        BranchItem::AnyOf(gid) => {
+            if let Some(&branch_sid) = chosen.get(gid)
+                && let SolvableEntry::AnyOfBranch { items, .. } =
+                    &arena.solvables[branch_sid.to_index()]
+            {
+                for sub in items {
+                    expand_chosen_branch_item(arena, chosen, class, sub, out);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn collect_bound_atoms_in_exprs(
+    exprs: &[GroundedExpr],
+    f: &mut impl FnMut(&GroundedAtom),
+) {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) => f(a),
+            GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => collect_bound_atoms_in_exprs(v, f),
         }
     }
 }
