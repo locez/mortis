@@ -104,7 +104,73 @@ def is_uncached_overlay_cpv(cpv: str, repo: str | None, locs: dict) -> bool:
     )
 
 
-def run_sat_suite(mortis_bin: Path, strict_overlays: bool) -> list[str]:
+def portage_nonroot_env() -> dict:
+    if os.geteuid() == 0:
+        return {}
+    env = {"PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid())}
+    for k, fn in (("PORTAGE_USERNAME", lambda: pwd.getpwuid(os.getuid()).pw_name), ("PORTAGE_GRPNAME", lambda: grp.getgrgid(os.getgid()).gr_name)):
+        try:
+            env[k] = fn()
+        except KeyError:
+            pass
+    return env
+
+
+def run_uncached_overlay_sat(mortis_bin: Path, workdir: Path) -> list[str]:
+    base = workdir / "sat_h3"
+    ov, cfg, cfg_ov, root, tmp = base / "ov", base / "cfg", base / "cfg_ov", base / "root", base / "tmp"
+    for d in (ov / "profiles", ov / "metadata", ov / "app-portage/parity-dep", ov / "app-portage/parity-demo", root / "var/db/pkg", tmp):
+        d.mkdir(parents=True, exist_ok=True)
+    (ov / "profiles/repo_name").write_text("parity-uncached\n")
+    (ov / "profiles/categories").write_text("app-portage\n")
+    (ov / "metadata/layout.conf").write_text("masters = gentoo\nthin-manifests = true\n")
+    (ov / "app-portage/parity-dep/parity-dep-1.0.ebuild").write_text('EAPI=8\nDESCRIPTION="dep"\nSLOT="0"\nKEYWORDS="~amd64 ~arm64"\n')
+    (ov / "app-portage/parity-demo/parity-demo-0.2.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="demo"\nSLOT="0/2"\nKEYWORDS="~amd64 ~arm64"\nRDEPEND="app-portage/parity-dep"\n'
+    )
+    for cdir, with_ov in ((cfg, True), (cfg_ov, False)):
+        (cdir / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
+        (cdir / "etc/portage/package.accept_keywords").mkdir(parents=True, exist_ok=True)
+        os.symlink("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0", cdir / "etc/portage/make.profile")
+        repos = "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n"
+        if with_ov:
+            repos += f"\n[parity-uncached]\nlocation = {ov}\npriority = 50\n"
+        (cdir / "etc/portage/repos.conf/repos.conf").write_text(repos)
+        (cdir / "etc/portage/package.accept_keywords/ov").write_text("app-portage/parity-demo ~amd64 ~arm64\napp-portage/parity-dep ~amd64 ~arm64\n")
+        (cdir / "etc/portage/make.conf").write_text(f'PORTAGE_TMPDIR="{tmp}"\nFEATURES="-getbinpkg -news"\n')
+
+    env = {**os.environ, **portage_nonroot_env(), "PORTAGE_TMPDIR": str(tmp)}
+    pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", f"--config-root={cfg}", "app-portage/parity-demo"], env=env)
+    if pe.returncode != 0:
+        msg = f"[H3-uncached-overlay] emerge failed rc={pe.returncode}: {(pe.stderr or pe.stdout)[-400:]}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    e_map = parse_emerge_pv(pe.stdout)
+    failures = []
+    checks = [
+        ("H3-uncached-qualified", ["--config-root", str(cfg), "--root", str(root), "app-portage/parity-demo"]),
+        ("H3-uncached-bare", ["--config-root", str(cfg), "--root", str(root), "parity-demo"]),
+        ("H3-repo-override", ["--config-root", str(cfg_ov), "--root", str(root), "--repo-override", f"parity-uncached={ov}", "parity-demo"]),
+    ]
+    for label, extra in checks:
+        pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *extra], env=env)
+        if pm.returncode != 0:
+            msg = f"[{label}] mortis rc={pm.returncode}: {(pm.stderr or pm.stdout)[-400:]}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+            continue
+        m_map = {a["cpv"]: (a["slot"], a.get("repo")) for a in json.loads(pm.stdout).get("actions", [])}
+        e_norm = {c: (v["slot"], v["repo"]) for c, v in e_map.items()}
+        if m_map != e_norm:
+            msg = f"[{label}] mismatch emerge={e_norm} mortis={m_map}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            print(f"  [OK] {label}: {len(m_map)} uncached overlay actions exact match")
+    return failures
+
+
+def run_sat_suite(mortis_bin: Path, strict_overlays: bool, workdir: Path) -> list[str]:
     print("=== Suite 1: Live SAT Solver Parity (emerge -pv vs mortis resolve --json) ===")
     locs = repo_locations()
     scenarios = [
@@ -119,8 +185,9 @@ def run_sat_suite(mortis_bin: Path, strict_overlays: bool) -> list[str]:
     failures = []
     for name, flags, extra_env in scenarios:
         env = {**os.environ, **extra_env}
+        emerge_env = {**env, "FEATURES": f"{env.get('FEATURES', '')} -news".strip()}
         t0 = time.monotonic()
-        pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", *flags], env=env)
+        pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", *flags], env=emerge_env)
         t_e = time.monotonic() - t0
         t1 = time.monotonic()
         pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags], env=env)
@@ -164,6 +231,7 @@ def run_sat_suite(mortis_bin: Path, strict_overlays: bool) -> list[str]:
         else:
             sp = (t_e / t_m) if t_m > 0 else 0.0
             print(f"  [OK] {name}: {len(m_map)} actions exact match (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x){note}")
+    failures.extend(run_uncached_overlay_sat(mortis_bin, workdir))
     return failures
 
 
@@ -471,108 +539,142 @@ def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool) -> list[st
     return diffs
 
 
-def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
-    print(f"=== Suite 2: Live Native Merge Parity (binhost={binhost}) ===")
+def setup_hook_overlay(overlay: Path):
+    for d in (overlay / "profiles", overlay / "metadata", overlay / "app-misc/parity-hooks", overlay / "app-misc/parity-mask"):
+        d.mkdir(parents=True, exist_ok=True)
+    (overlay / "profiles/repo_name").write_text("parity-ov\n")
+    (overlay / "profiles/categories").write_text("app-misc\n")
+    (overlay / "metadata/layout.conf").write_text("masters = gentoo\nthin-manifests = true\n")
+    (overlay / "app-misc/parity-hooks/parity-hooks-1.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="H1 v1"\nSLOT="0"\nKEYWORDS="amd64 arm64"\nS="${WORKDIR}"\n'
+        'src_install() { mkdir -p "${ED}/usr/bin" || die; printf "v1\\n" > "${ED}/usr/bin/parity-hooks" || die; }\n'
+        'pkg_prerm() { printf "token-from-prerm-1.0" > "${T}/handoff.tok" || die; elog "h1-prerm-1.0"; }\n'
+        'pkg_postrm() { cat "${T}/handoff.tok" > "${EROOT}/usr/h1-handoff.txt" || die "missing T"; ewarn "h1-postrm-nonfatal"; die "nonfatal postrm"; }\n'
+    )
+    (overlay / "app-misc/parity-hooks/parity-hooks-2.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="H1 v2"\nSLOT="0"\nKEYWORDS="amd64 arm64"\nS="${WORKDIR}"\n'
+        'pkg_pretend() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "pretend RV=${REPLACING_VERSIONS}"; }\n'
+        'pkg_setup() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "setup RV=${REPLACING_VERSIONS}"; }\n'
+        'src_install() { mkdir -p "${ED}/usr/bin" || die; printf "v2\\n" > "${ED}/usr/bin/parity-hooks" || die; }\n'
+        'pkg_preinst() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "preinst RV=${REPLACING_VERSIONS}"; }\n'
+        'pkg_postinst() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "postinst RV=${REPLACING_VERSIONS}"; elog "h1-postinst-2.0-ok"; ewarn "h1-postinst-2.0-warn"; }\n'
+    )
+    (overlay / "app-misc/parity-mask/parity-mask-1.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="H2 mask+sfperms"\nSLOT="0"\nKEYWORDS="amd64 arm64"\nS="${WORKDIR}"\n'
+        'src_install() {\n'
+        '    mkdir -p "${ED}/usr/bin" "${ED}/usr/lib64" "${ED}/usr/share/doc/${PF}" || die\n'
+        '    printf "bin\\n" > "${ED}/usr/bin/suid-tool" && chmod 4755 "${ED}/usr/bin/suid-tool" || die\n'
+        '    printf "la\\n" > "${ED}/usr/lib64/libfoo.la" && printf "doc\\n" > "${ED}/usr/share/doc/${PF}/README" || die\n'
+        '}\n'
+    )
+
+
+def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpkgs: bool = False) -> list[str]:
+    print(f"=== Suite 2: Live Native Merge Parity (binhost={'disabled' if no_real_binpkgs else binhost}) ===")
     is_root = os.geteuid() == 0
     print(f"  running as {'root (reference=emerge -1)' if is_root else 'non-root (reference=mortis --merge=portage)'}")
 
-    cache_dir, pkgdir, cfg = workdir / "cache", workdir / "pkgdir", workdir / "cfg"
-    root_ref, root_nat, tmpdir = workdir / "root_ref", workdir / "root_nat", workdir / "tmp"
+    cache_dir, pkgdir, cfg, cfg_h2 = workdir / "cache", workdir / "pkgdir", workdir / "cfg", workdir / "cfg_h2"
+    root_ref, root_nat, tmpdir, overlay = workdir / "root_ref", workdir / "root_nat", workdir / "tmp", workdir / "parity_ov"
     shutil.rmtree(pkgdir, ignore_errors=True)
     for d in (cache_dir, pkgdir, workdir / "distfiles", tmpdir):
         d.mkdir(parents=True, exist_ok=True)
     for r in (root_ref, root_nat):
         shutil.rmtree(r, ignore_errors=True)
         init_merged_usr_root(r)
+    setup_hook_overlay(overlay)
 
     profile_target = Path("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0")
     if not profile_target.is_dir():
         return [f"missing Gentoo profile at {profile_target}"]
-    (cfg / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
-    mp = cfg / "etc/portage/make.profile"
-    mp.unlink(missing_ok=True)
-    os.symlink(profile_target, mp)
-    (cfg / "etc/portage/repos.conf/gentoo.conf").write_text("[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n")
-    (cfg / "etc/portage/make.conf").write_text(
-        f'DISTDIR="{workdir}/distfiles"\nPKGDIR="{pkgdir}"\nPORTAGE_TMPDIR="{tmpdir}"\n'
-        'ACCEPT_KEYWORDS="amd64 ~amd64"\nACCEPT_LICENSE="*"\n'
-        'CONFIG_PROTECT="/etc"\nCONFIG_PROTECT_MASK="/etc/env.d"\n'
-        'FEATURES="preserve-libs protect-owned xattr config-protect-if-modified pkgdir-index-trusted '
-        '-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox '
-        '-mount-sandbox -binpkg-request-signature binpkg-ignore-signature"\n'
+    repos_txt = f"[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n\n[parity-ov]\nlocation = {overlay}\npriority = 50\n"
+    base_feats = (
+        "preserve-libs protect-owned xattr config-protect-if-modified pkgdir-index-trusted "
+        "binpkg-docompress binpkg-dostrip -sandbox -usersandbox -userpriv -fakeroot "
+        "-ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -binpkg-request-signature binpkg-ignore-signature"
     )
-
-    idx_path = cache_dir / "Packages"
-    fetch_url(f"{binhost.rstrip('/')}/Packages", idx_path)
-    by_cp = {}
-    for st in parse_packages_index(idx_path.read_text(errors="replace")):
-        by_cp.setdefault(cpv_to_cp(st["CPV"]), []).append(st)
+    for cdir, extra_conf in (
+        (cfg, f'FEATURES="{base_feats}"\n'),
+        (cfg_h2, f'INSTALL_MASK="*.la"\nFEATURES="{base_feats} nodoc sfperms"\n'),
+    ):
+        (cdir / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
+        mp = cdir / "etc/portage/make.profile"
+        mp.unlink(missing_ok=True)
+        os.symlink(profile_target, mp)
+        (cdir / "etc/portage/repos.conf/repos.conf").write_text(repos_txt)
+        (cdir / "etc/portage/make.conf").write_text(
+            f'DISTDIR="{workdir}/distfiles"\nPKGDIR="{pkgdir}"\nPORTAGE_TMPDIR="{tmpdir}"\n'
+            'ACCEPT_KEYWORDS="amd64 ~amd64"\nACCEPT_LICENSE="*"\n'
+            'PORTAGE_ELOG_SYSTEM="echo"\nPORTAGE_ELOG_CLASSES="log warn error qa"\n'
+            f'CONFIG_PROTECT="/etc"\nCONFIG_PROTECT_MASK="/etc/env.d"\n{extra_conf}'
+        )
 
     pkg_entries, wave1_atoms, downloaded_libffi = [], [], None
-    for cp in REAL_BINPKGS:
-        if not (cands := by_cp.get(cp)):
-            print(f"  [WARN] {cp} not found in binhost index, skipping")
-            continue
-        pool = [c for c in cands if "selinux" not in c.get("USE", "").split()] or cands
-        ml = [c for c in pool if "abi_x86_32" in c.get("USE", "").split()] if cp in ("app-arch/zstd", "sys-libs/zlib") else []
-        chosen = ml[-1] if ml else pool[-1]
-        cpv, bid = chosen["CPV"], chosen.get("BUILD_ID", "1")
-        rel_remote = chosen.get("PATH") or f"{cp}/{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
-        if not rel_remote.endswith(".gpkg.tar"):
-            continue
-        cached = cache_dir / rel_remote
-        fetch_url(f"{binhost.rstrip('/')}/{rel_remote.lstrip('/')}", cached)
-        local_rel = Path(cp) / f"{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
-        local_dest = pkgdir / local_rel
-        local_dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(cached, local_dest)
-        pkg_entries.append((chosen, local_rel, local_dest))
-        wave1_atoms.append(f"={cpv}")
-        if cp == "dev-libs/libffi":
-            downloaded_libffi = local_dest
+    if not no_real_binpkgs:
+        idx_path = cache_dir / "Packages"
+        fetch_url(f"{binhost.rstrip('/')}/Packages", idx_path)
+        by_cp = {}
+        for st in parse_packages_index(idx_path.read_text(errors="replace")):
+            by_cp.setdefault(cpv_to_cp(st["CPV"]), []).append(st)
 
-    if downloaded_libffi is not None:
-        for codec, name in (("zst", "parity-zst-1.0"), ("xz_bcj", "parity-xz-bcj-1.0"), ("bz2", "parity-bz2-1.0"), ("gz", "parity-gz-1.0")):
-            rel = Path("dev-libs") / name.rsplit("-", 1)[0] / f"{name}-1.gpkg.tar"
-            dest = pkgdir / rel
-            repack_real_gpkg(downloaded_libffi, dest, "dev-libs", name, codec)
-            pkg_entries.append(({"CPV": f"dev-libs/{name}", "SLOT": "0", "BUILD_ID": "1", "DEFINED_PHASES": "-"}, rel, dest))
-            wave1_atoms.append(f"=dev-libs/{name}")
+        for cp in REAL_BINPKGS:
+            if not (cands := by_cp.get(cp)):
+                print(f"  [WARN] {cp} not found in binhost index, skipping")
+                continue
+            pool = [c for c in cands if "selinux" not in c.get("USE", "").split()] or cands
+            ml = [c for c in pool if "abi_x86_32" in c.get("USE", "").split()] if cp in ("app-arch/zstd", "sys-libs/zlib") else []
+            chosen = ml[-1] if ml else pool[-1]
+            cpv, bid = chosen["CPV"], chosen.get("BUILD_ID", "1")
+            rel_remote = chosen.get("PATH") or f"{cp}/{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
+            if not rel_remote.endswith(".gpkg.tar"):
+                continue
+            cached = cache_dir / rel_remote
+            fetch_url(f"{binhost.rstrip('/')}/{rel_remote.lstrip('/')}", cached)
+            local_rel = Path(cp) / f"{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
+            local_dest = pkgdir / local_rel
+            local_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cached, local_dest)
+            pkg_entries.append((chosen, local_rel, local_dest))
+            wave1_atoms.append(f"={cpv}")
+            if cp == "dev-libs/libffi":
+                downloaded_libffi = local_dest
+
+        if downloaded_libffi is not None:
+            for codec, name in (("zst", "parity-zst-1.0"), ("xz_bcj", "parity-xz-bcj-1.0"), ("bz2", "parity-bz2-1.0"), ("gz", "parity-gz-1.0")):
+                rel = Path("dev-libs") / name.rsplit("-", 1)[0] / f"{name}-1.gpkg.tar"
+                dest = pkgdir / rel
+                repack_real_gpkg(downloaded_libffi, dest, "dev-libs", name, codec)
+                pkg_entries.append(({"CPV": f"dev-libs/{name}", "SLOT": "0", "BUILD_ID": "1", "DEFINED_PHASES": "-"}, rel, dest))
+                wave1_atoms.append(f"=dev-libs/{name}")
 
     pkg_entries.extend(build_synthetic_parity_gpkgs(pkgdir))
     write_packages_index(pkgdir, pkg_entries)
     packages_idx_snapshot = (pkgdir / "Packages").read_text()
 
-    nonroot_env = {}
-    if not is_root:
-        for k, fn in (("PORTAGE_USERNAME", lambda: pwd.getpwuid(os.getuid()).pw_name), ("PORTAGE_GRPNAME", lambda: grp.getgrgid(os.getgid()).gr_name)):
-            try:
-                nonroot_env[k] = fn()
-            except KeyError:
-                pass
+    nonroot_env = portage_nonroot_env()
 
-    def merge_atoms(atoms, use_binpkg: bool):
-        timings = {}
+    def merge_atoms(atoms, use_binpkg: bool, cfg_dir: Path = cfg):
+        timings, outputs = {}, {}
         for side, root in (("ref", root_ref), ("nat", root_nat)):
             (pkgdir / "Packages").write_text(packages_idx_snapshot)
             env = {
-                **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(cfg), "ROOT": str(root),
+                **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(cfg_dir), "ROOT": str(root),
                 "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
             }
             if side == "ref" and is_root:
-                cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg), "--root", str(root), "-1", "--nodeps"]
+                cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg_dir), "--root", str(root), "-1", "--nodeps"]
             else:
                 backend = "portage" if side == "ref" else "native"
-                cmd = [str(mortis_bin), "weave", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root), "-1"]
+                cmd = [str(mortis_bin), "weave", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg_dir), "--root", str(root), "-1"]
             if use_binpkg:
                 cmd.extend(["-K", "--binpkg-respect-use=n"])
             t0 = time.monotonic()
-            run_cmd([*cmd, *atoms], env=env, check=True)
-            timings[side] = time.monotonic() - t0
-        return timings
+            proc = run_cmd([*cmd, *atoms], env=env, check=True)
+            timings[side], outputs[side] = time.monotonic() - t0, proc.stdout + "\n" + proc.stderr
+        return timings, outputs
 
-    t_a = merge_atoms([*wave1_atoms, "=dev-libs/mortis-parity-lib-1.0", "=app-misc/mortis-parity-app-1.0"], True)
-    print(f"  Phase A ({len(wave1_atoms) + 2} GPKGs incl. zst/BCJ-xz/bz2/gz): ref={t_a['ref']:.2f}s nat={t_a['nat']:.2f}s")
+    t_a, _ = merge_atoms([*wave1_atoms, "=dev-libs/mortis-parity-lib-1.0", "=app-misc/mortis-parity-app-1.0"], True)
+    print(f"  Phase A ({len(wave1_atoms) + 2} GPKGs): ref={t_a['ref']:.2f}s nat={t_a['nat']:.2f}s")
 
     for r in (root_ref, root_nat):
         (r / "etc/parity.conf").write_text("mode=user-edited\n")
@@ -582,11 +684,18 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
                 p.write_text(p.read_text() + "\n# parity user edit\n")
 
     reinstalls = [a for a in wave1_atoms if a.startswith(("=sys-apps/gawk-", "=sys-apps/less-"))]
-    t_b = merge_atoms(["=dev-libs/mortis-parity-lib-2.0", *reinstalls], True)
+    t_b, _ = merge_atoms(["=dev-libs/mortis-parity-lib-2.0", *reinstalls], True)
     print(f"  Phase B (preserved-libs + merged-usr + CONFIG_PROTECT): ref={t_b['ref']:.2f}s nat={t_b['nat']:.2f}s")
 
-    t_c = merge_atoms(["app-misc/editor-wrapper"], False)
+    t_c, _ = merge_atoms(["app-misc/editor-wrapper"], False)
     print(f"  Phase C (real source merge_ebuild editor-wrapper): ref={t_c['ref']:.2f}s nat={t_c['nat']:.2f}s")
+
+    t_h1a, _ = merge_atoms(["=app-misc/parity-hooks-1.0"], False)
+    t_h1b, out_h1 = merge_atoms(["=app-misc/parity-hooks-2.0"], False)
+    print(f"  Phase H1 (hooks + REPLACING_VERSIONS + T handoff + non-fatal postrm + elog): ref={t_h1a['ref']+t_h1b['ref']:.2f}s nat={t_h1a['nat']+t_h1b['nat']:.2f}s")
+
+    t_h2, _ = merge_atoms(["=app-misc/parity-mask-1.0"], False, cfg_dir=cfg_h2)
+    print(f"  Phase H2 (INSTALL_MASK + nodoc + sfperms): ref={t_h2['ref']:.2f}s nat={t_h2['nat']:.2f}s")
 
     diffs = diff_roots(root_ref, root_nat, check_ownership=is_root)
     for rel_chk, is_sym, label in (
@@ -596,6 +705,18 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
     ):
         if not ((root_nat / rel_chk).is_symlink() if is_sym else (root_nat / rel_chk).is_file()):
             diffs.append(f"{label} missing in native root")
+    handoff = root_nat / "usr/h1-handoff.txt"
+    if not handoff.is_file() or handoff.read_text() != "token-from-prerm-1.0":
+        diffs.append(f"H1 prerm->postrm T handoff mismatch: {handoff.read_text() if handoff.is_file() else 'missing'!r}")
+    for token in ("Messages for app-misc/parity-hooks-2.0:", "h1-postinst-2.0-ok", "h1-postinst-2.0-warn", "h1-prerm-1.0"):
+        if token not in out_h1["nat"]:
+            diffs.append(f"H1 elog token {token!r} missing from mortis output")
+    for masked in ("usr/share/doc/parity-mask-1.0/README", "usr/lib64/libfoo.la"):
+        if (root_nat / masked).exists():
+            diffs.append(f"H2 masked path still present: {masked}")
+    suid = root_nat / "usr/bin/suid-tool"
+    if not suid.is_file() or stat.S_IMODE(suid.stat().st_mode) != 0o4711:
+        diffs.append(f"H2 sfperms expected 0o4711, got {oct(stat.S_IMODE(suid.stat().st_mode)) if suid.is_file() else 'missing'}")
     if is_root:
         for rel_bin, want in (("usr/bin/chage", 0o2755), ("usr/bin/passwd", 0o4755)):
             if (bp := root_nat / rel_bin).is_file() and stat.S_IMODE(bp.stat().st_mode) != want:
@@ -603,7 +724,7 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
     if diffs:
         print("\n".join(f"  [DIFF] {d}" for d in diffs[:30]) + (f"\n  ... +{len(diffs) - 30} more" if len(diffs) > 30 else ""))
         return diffs
-    print("  [OK] Merge parity: 0 filesystem diffs, 0 VDB diffs, 0 preserved-libs/CONFIG_PROTECT diffs!")
+    print("  [OK] Merge parity: 0 filesystem/VDB/hook/mask/preserved-libs/CONFIG_PROTECT diffs!")
     return []
 
 
@@ -615,6 +736,7 @@ def main():
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--keep", action="store_true", help="keep workdir after completion")
     ap.add_argument("--strict-overlays", action="store_true", help="fail on uncached overlay ebuilds")
+    ap.add_argument("--no-real-binpkgs", action="store_true", help="skip downloading Gentoo binhost GPKGs")
     args = ap.parse_args()
     mortis_bin = args.mortis.resolve()
     if not mortis_bin.is_file():
@@ -626,9 +748,9 @@ def main():
     failures = []
     try:
         if args.suite in ("sat", "all"):
-            failures.extend(run_sat_suite(mortis_bin, args.strict_overlays))
+            failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir))
         if args.suite in ("merge", "all"):
-            failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir))
+            failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir, args.no_real_binpkgs))
     finally:
         if owned_tmp and not args.keep:
             shutil.rmtree(workdir, ignore_errors=True)
