@@ -65,14 +65,27 @@ impl Default for LoadOptions {
 impl LoadOptions {
     /// Populates `env_overrides` with standard Portage process-environment
     /// variables (`USE`, `ACCEPT_KEYWORDS`, `ACCEPT_LICENSE`, `FEATURES`,
-    /// `DISTDIR`, `PKGDIR`, `PORTAGE_BINHOST`, `PORTAGE_GPG_DIR`,
+    /// `INSTALL_MASK`, `PORTAGE_TMPDIR`, `CONFIG_PROTECT`, `CONFIG_PROTECT_MASK`,
+    /// `COLLISION_IGNORE`, `PORTAGE_XATTR_EXCLUDE`, `NOCONFMEM`, `DISTDIR`,
+    /// `PKGDIR`, `PORTAGE_BINHOST`, `PORTAGE_GPG_DIR`,
     /// `BINPKG_GPG_VERIFY_GPG_HOME`, `EMERGE_DEFAULT_OPTS`, `GENTOO_MIRRORS`).
-    pub fn with_host_env(mut self) -> Self {
-        const KEYS: [&str; 11] = [
+    pub fn with_host_env(self) -> Self {
+        self.with_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn with_env_lookup(mut self, mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        const KEYS: [&str; 18] = [
             "USE",
             "ACCEPT_KEYWORDS",
             "ACCEPT_LICENSE",
             "FEATURES",
+            "INSTALL_MASK",
+            "PORTAGE_TMPDIR",
+            "CONFIG_PROTECT",
+            "CONFIG_PROTECT_MASK",
+            "COLLISION_IGNORE",
+            "PORTAGE_XATTR_EXCLUDE",
+            "NOCONFMEM",
             "DISTDIR",
             "PKGDIR",
             "PORTAGE_BINHOST",
@@ -82,7 +95,7 @@ impl LoadOptions {
             "GENTOO_MIRRORS",
         ];
         for key in KEYS {
-            if let Ok(val) = std::env::var(key) {
+            if let Some(val) = lookup(key) {
                 self.env_overrides.insert(key.to_owned(), val);
             }
         }
@@ -312,12 +325,10 @@ impl PortageConfig {
         let mut warnings = Vec::new();
         let etc_portage = join_under(&opts.config_root, "etc/portage");
 
-        let globals_path = join_under(&opts.config_root, "usr/share/portage/config/make.globals");
-        let make_globals = if globals_path.is_file() {
-            parse_shell_file(&globals_path, &BTreeMap::new())?
-        } else {
-            BTreeMap::new()
-        };
+        let make_globals = load_make_globals(
+            &opts.config_root,
+            Path::new("/usr/share/portage/config/make.globals"),
+        )?;
 
         let (main_repo, repos) = load_repos_conf(opts, &etc_portage, &mut warnings)?;
         let profiles = load_profiles(opts, &etc_portage, &repos, &make_globals, &mut warnings)?;
@@ -460,6 +471,24 @@ pub(crate) fn join_under(root: &Path, rel: &str) -> PathBuf {
     root.join(rel.trim_start_matches('/'))
 }
 
+fn load_make_globals(
+    config_root: &Path,
+    host_fallback: &Path,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let local = join_under(config_root, "usr/share/portage/config/make.globals");
+    let path = if local.is_file() {
+        Some(local.as_path())
+    } else if host_fallback.is_file() {
+        Some(host_fallback)
+    } else {
+        None
+    };
+    match path {
+        Some(p) => parse_shell_file(p, &BTreeMap::new()),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 fn load_make_conf(
     config_root: &Path,
     etc_portage: &Path,
@@ -512,237 +541,4 @@ fn load_token_map(path: &Path, out: &mut BTreeMap<String, Vec<String>>) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    pub(super) struct TempRoot(pub(super) PathBuf);
-
-    impl TempRoot {
-        pub(super) fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "mortis-config-{tag}-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        pub(super) fn write(&self, rel: &str, content: &str) {
-            let p = self.0.join(rel);
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(p, content).unwrap();
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn parses_shell_quotes_continuations_and_var_expansion() {
-        let base = BTreeMap::from([("BASE".to_owned(), "foo".to_owned())]);
-        let text = concat!(
-            "# comment\n",
-            "COMMON=\"-O2 -pipe\"\n",
-            "CFLAGS=\"${COMMON} -march=native\"\n",
-            "FEATURES=\"a b\n",
-            "  c\"\n",
-            "FEATURES=\"${FEATURES} $BASE\"\n",
-            "SINGLE='${COMMON}' # inline comment\n",
-            "ESC=\"\\${LITERAL}\"\n",
-            "CONT=one\\\n",
-            "two\n",
-        );
-        let vars = parse::parse_shell_vars(text, &base);
-        assert_eq!(vars["CFLAGS"], "-O2 -pipe -march=native");
-        assert_eq!(vars["FEATURES"], "a b\n  c foo");
-        assert_eq!(vars["SINGLE"], "${COMMON}");
-        assert_eq!(vars["ESC"], "${LITERAL}");
-        assert_eq!(vars["CONT"], "onetwo");
-    }
-
-    #[test]
-    fn loads_cascading_cross_repo_profiles_sets_and_user_rules() {
-        let tmp = TempRoot::new("full");
-        let gentoo = tmp.0.join("repos/gentoo");
-        let overlay = tmp.0.join("repos/overlay");
-
-        tmp.write(
-            "etc/portage/repos.conf/00.conf",
-            &format!(
-                "[DEFAULT]\nmain-repo = gentoo\n[gentoo]\nlocation = {}\n[overlay]\nlocation = {}\npriority = 50\n",
-                gentoo.display(),
-                overlay.display()
-            ),
-        );
-        tmp.write("repos/gentoo/metadata/layout.conf", "masters =\n");
-        tmp.write(
-            "repos/overlay/metadata/layout.conf",
-            "masters = gentoo\nprofile_eapi_when_unspecified = 8\n",
-        );
-        tmp.write("repos/gentoo/profiles/license_groups", "FREE GPL-2 MIT\n");
-        tmp.write(
-            "repos/gentoo/profiles/thirdpartymirrors",
-            "gnu https://ftpmirror.gnu.org\n",
-        );
-        tmp.write("repos/gentoo/profiles/package.mask", "=cat/broken-1\n");
-
-        tmp.write("repos/gentoo/profiles/base/eapi", "8\n");
-        tmp.write(
-            "repos/gentoo/profiles/base/make.defaults",
-            "ARCH=\"amd64\"\nUSE=\"ssl nls\"\nUSE_EXPAND=\"VIDEO_CARDS\"\n",
-        );
-        tmp.write(
-            "repos/gentoo/profiles/base/packages",
-            "*sys-apps/baselayout\n*sys-apps/old\n",
-        );
-        tmp.write(
-            "repos/overlay/profiles/mixin/packages",
-            "app-misc/mixin-pkg\n",
-        );
-        tmp.write(
-            "repos/overlay/profiles/host/parent",
-            "gentoo:base\n:mixin\n",
-        );
-        tmp.write(
-            "repos/overlay/profiles/host/packages",
-            "-*sys-apps/old\napp-misc/host-pkg\n",
-        );
-        std::os::unix::fs::symlink(
-            overlay.join("profiles/host"),
-            tmp.0.join("etc/portage/make.profile"),
-        )
-        .unwrap();
-
-        tmp.write(
-            "usr/share/portage/config/make.globals",
-            "FEATURES=\"sandbox userpriv\"\nDISTDIR=\"/var/cache/distfiles\"\n",
-        );
-        tmp.write(
-            "etc/portage/make.conf",
-            "FEATURES=\"${FEATURES} -sandbox test\"\nACCEPT_LICENSE=\"@FREE\"\nGENTOO_MIRRORS=\"https://m.example/\"\n",
-        );
-        tmp.write(
-            "etc/portage/binrepos.conf",
-            "[DEFAULT]\nverify-signature = true\n[gentoo]\nsync-uri = https://bin.example/amd64/\npriority = 10\n",
-        );
-        tmp.write(
-            "etc/portage/mirrors",
-            "local https://local.example/\ngnu https://my-gnu.example\n",
-        );
-        tmp.write(
-            "etc/portage/package.use/00-base",
-            "dev-libs/openssl asm # inline comment\n",
-        );
-        tmp.write(
-            "etc/portage/package.use/.ignored",
-            "dev-libs/openssl -asm\n",
-        );
-        tmp.write("etc/portage/package.env/a", "cat/a no-lto.conf\n");
-        tmp.write("etc/portage/env/no-lto.conf", "FEATURES=\"-test\"\n");
-        tmp.write("etc/portage/sets/my-set", "app-misc/from-set\n");
-        tmp.write("etc/portage/sets.conf", "[smart-live]\nclass = demo\n");
-        tmp.write("var/lib/portage/world", "app-misc/hello\n");
-        tmp.write("var/lib/portage/world_sets", "@my-set\n");
-        tmp.write(
-            "var/lib/portage/preserved_libs_registry",
-            r#"{"dev-libs/foo:0": ["dev-libs/foo-1.0", "42", ["/usr/lib64/libfoo.so.1"]]}"#,
-        );
-
-        let cfg = PortageConfig::load(&LoadOptions {
-            config_root: tmp.0.clone(),
-            root: tmp.0.clone(),
-            repo_overrides: Vec::new(),
-            env_overrides: BTreeMap::new(),
-        })
-        .unwrap();
-
-        assert_eq!(cfg.main_repo, "gentoo");
-        assert_eq!(cfg.repos.len(), 2);
-        assert_eq!(cfg.profiles.len(), 3);
-        assert_eq!(cfg.profiles[0].repo.as_deref(), Some("gentoo"));
-        assert_eq!(cfg.profiles[1].eapi, "8");
-        assert!(cfg.features.contains("userpriv"));
-        assert!(cfg.features.contains("test"));
-        assert!(!cfg.features.contains("sandbox"));
-        assert_eq!(cfg.local_mirrors, vec!["https://local.example"]);
-        assert_eq!(cfg.gentoo_mirrors, vec!["https://m.example"]);
-        assert_eq!(cfg.binrepos.len(), 1);
-        assert_eq!(cfg.binrepos[0].verify_signature, Some(true));
-        assert_eq!(
-            cfg.binrepos[0].location.as_deref(),
-            Some(tmp.0.join("var/cache/binhost/gentoo").as_path())
-        );
-        assert_eq!(cfg.sets.system, vec!["sys-apps/baselayout"]);
-        assert_eq!(
-            cfg.sets.profile,
-            vec!["app-misc/mixin-pkg", "app-misc/host-pkg"]
-        );
-        assert_eq!(
-            cfg.sets.selected,
-            vec!["app-misc/hello", "app-misc/from-set"]
-        );
-        assert_eq!(cfg.sets.sets_conf["smart-live"]["class"], "demo");
-        assert_eq!(cfg.sets.preserved_rebuild.len(), 1);
-        assert_eq!(cfg.sets.preserved_rebuild[0].cpv, "dev-libs/foo-1.0");
-        assert!(cfg.sets.preserved_rebuild_error.is_none());
-        assert_eq!(cfg.user_package_use.len(), 1);
-        assert_eq!(cfg.env_files["no-lto.conf"]["FEATURES"], "-test");
-        assert_eq!(cfg.repo_rules[0].package_mask, vec!["=cat/broken-1"]);
-    }
-
-    #[test]
-    fn verify_signature_tristate_and_make_conf_use_isolation() {
-        let tmp = TempRoot::new("tristate");
-        let repo = tmp.0.join("repos/gentoo");
-        tmp.write(
-            "etc/portage/repos.conf",
-            &format!("[gentoo]\nlocation = {}\n", repo.display()),
-        );
-        tmp.write("repos/gentoo/profiles/p/eapi", "8\n");
-        tmp.write("repos/gentoo/profiles/p/make.defaults", "USE=\"-* bar\"\n");
-        std::os::unix::fs::symlink(
-            repo.join("profiles/p"),
-            tmp.0.join("etc/portage/make.profile"),
-        )
-        .unwrap();
-        tmp.write(
-            "etc/portage/make.conf",
-            "USE=\"${USE} foo\"\nPORTAGE_BINHOST=\"https://legacy.example/pkgs\"\n",
-        );
-        tmp.write(
-            "etc/portage/binrepos.conf",
-            "[DEFAULT]\nverify-signature = true\n[signed]\nsync-uri = https://s.example\n[unsigned]\nsync-uri = https://u.example\nverify-signature = false\n",
-        );
-
-        let cfg = PortageConfig::load(&LoadOptions {
-            config_root: tmp.0.clone(),
-            root: tmp.0.clone(),
-            repo_overrides: Vec::new(),
-            env_overrides: BTreeMap::new(),
-        })
-        .unwrap();
-
-        // make.conf USE must NOT inherit `-* bar` from profile defaults_scope.
-        assert_eq!(cfg.make_conf["USE"].trim(), "foo");
-
-        let by_uri: BTreeMap<&str, Option<bool>> = cfg
-            .binrepos
-            .iter()
-            .map(|b| (b.sync_uri.as_str(), b.verify_signature))
-            .collect();
-        assert_eq!(by_uri["https://s.example"], Some(true));
-        assert_eq!(by_uri["https://u.example"], Some(false));
-        // PORTAGE_BINHOST must NOT inherit [DEFAULT] verify-signature = true.
-        assert_eq!(by_uri["https://legacy.example/pkgs"], None);
-    }
-}
+mod tests;
