@@ -358,7 +358,7 @@ def write_packages_index(pkgdir: Path, entries):
         d.update({"PATH": rel.as_posix(), "SIZE": str(st.st_size), "MD5": hash_file(path, "md5"),
                   "SHA1": hash_file(path, "sha1"), "MTIME": str(int(st.st_mtime))})
         blocks.append("\n".join(f"{k}: {v}" for k, v in d.items() if v != "" or k in ("USE", "IUSE")))
-    (pkgdir / "Packages").write_text(f"TIMESTAMP: 1700000000\nPACKAGES: {len(entries)}\n\n" + "\n\n".join(blocks) + "\n")
+    (pkgdir / "Packages").write_text(f"VERSION: 0\nTIMESTAMP: 1700000000\nPACKAGES: {len(entries)}\n\n" + "\n\n".join(blocks) + "\n")
 
 
 def init_merged_usr_root(root: Path):
@@ -498,6 +498,7 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path) -> list[str]:
     (cfg / "etc/portage/repos.conf/gentoo.conf").write_text("[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n")
     (cfg / "etc/portage/make.conf").write_text(
         f'DISTDIR="{workdir}/distfiles"\nPKGDIR="{pkgdir}"\nPORTAGE_TMPDIR="{tmpdir}"\n'
+        'ACCEPT_KEYWORDS="amd64 ~amd64"\nACCEPT_LICENSE="*"\n'
         'CONFIG_PROTECT="/etc"\nCONFIG_PROTECT_MASK="/etc/env.d"\n'
         'FEATURES="preserve-libs protect-owned xattr config-protect-if-modified pkgdir-index-trusted '
         '-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox '
