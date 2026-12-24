@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -15,14 +15,14 @@ categories = ["command-line-utilities", "os::linux-apis"]
 
 # External dependency versions are vetted by scripts/check-cooldown.py.
 [workspace.dependencies]
-mortis-kernel = { version = "0.2.0", path = "crates/mortis-kernel" }
-mortis-pms = { version = "0.2.0", path = "crates/mortis-pms" }
-mortis-plan = { version = "0.2.0", path = "crates/mortis-plan" }
-mortis-store = { version = "0.2.0", path = "crates/mortis-store" }
-mortis-fetch = { version = "0.2.0", path = "crates/mortis-fetch" }
-mortis-solver = { version = "0.2.0", path = "crates/mortis-solver" }
-mortis-merge = { version = "0.2.0", path = "crates/mortis-merge" }
-mortis-exec = { version = "0.2.0", path = "crates/mortis-exec" }
+mortis-kernel = { version = "0.2.1", path = "crates/mortis-kernel" }
+mortis-pms = { version = "0.2.1", path = "crates/mortis-pms" }
+mortis-plan = { version = "0.2.1", path = "crates/mortis-plan" }
+mortis-store = { version = "0.2.1", path = "crates/mortis-store" }
+mortis-fetch = { version = "0.2.1", path = "crates/mortis-fetch" }
+mortis-solver = { version = "0.2.1", path = "crates/mortis-solver" }
+mortis-merge = { version = "0.2.1", path = "crates/mortis-merge" }
+mortis-exec = { version = "0.2.1", path = "crates/mortis-exec" }
 
 serde = { version = "=1.0.228", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
