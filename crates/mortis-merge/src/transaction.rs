@@ -495,10 +495,18 @@ fn merge_core(
 
     // 9. Run pkg_postinst ONLY if declared in DEFINED_PHASES (non-fatal on failure).
     if has_phase(input.defined_phases, "postinst") {
+        let ebuild_path = if input.is_binpkg {
+            find_ebuild_in(&final_vdb_dir, &pf).or(input.ebuild_path)
+        } else {
+            input
+                .ebuild_path
+                .filter(|p| p.is_file())
+                .or_else(|| find_ebuild_in(&final_vdb_dir, &pf))
+        };
         let req = PhaseRequest {
             cpv: input.cpv.to_owned(),
             phase: PhaseKind::Postinst,
-            ebuild_path: find_ebuild_in(&final_vdb_dir, &pf).or(input.ebuild_path),
+            ebuild_path,
             build_dir: Some(input.build_dir.to_path_buf()),
             image_dir: Some(input.image_dir.to_path_buf()),
             vdb_dir: Some(final_vdb_dir),

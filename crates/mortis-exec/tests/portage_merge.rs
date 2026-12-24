@@ -7,13 +7,14 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mortis_exec::{
-    BinpkgMergeTask, ExecError, MergeProvider, PortageMergeConfig, PortageMergeProvider,
-    StagedBuild,
+    BinpkgMergeTask, ExecError, MergeProvider, NativeMergeProvider, PortageMergeConfig,
+    PortageMergeProvider, StagedBuild,
 };
+use mortis_merge::{MergeConfig, MergeFeatures};
 
 use common::{rt, temp_dir};
 
@@ -293,5 +294,229 @@ fn run_phase_uses_warm_daemon_and_injects_roots() {
     assert_eq!(lines[0]["phase"], "postinst");
     assert_eq!(lines[0]["config_root"], cfg_root.to_string_lossy().as_ref());
     assert_eq!(lines[0]["root"], target_root.to_string_lossy().as_ref());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
+    // Only executes on hosts with Portage installed (skips cleanly on Ubuntu CI).
+    let has_portage = std::process::Command::new("python3")
+        .args(["-c", "import portage"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_portage {
+        return;
+    }
+
+    let dir = temp_dir("native-src-postinst");
+    let cfg_root = dir.join("cfg");
+    let root = dir.join("root");
+    let tmpdir = dir.join("tmp");
+    let overlay = dir.join("overlay");
+    fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
+    fs::create_dir_all(root.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(&tmpdir).unwrap();
+    fs::create_dir_all(overlay.join("profiles")).unwrap();
+    fs::create_dir_all(overlay.join("metadata")).unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    )
+    .unwrap();
+    fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/make.conf"),
+        format!(
+            "PORTAGE_TMPDIR=\"{}\"\n\
+             DISTDIR=\"{}\"\n\
+             PKGDIR=\"{}\"\n\
+             FEATURES=\"-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox\"\n",
+            tmpdir.display(),
+            dir.join("dist").display(),
+            dir.join("pkgs").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/repos.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = gentoo\n\n\
+             [gentoo]\nlocation = {}\n",
+            dir.join("main-repo").display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("main-repo/profiles")).unwrap();
+    fs::create_dir_all(dir.join("main-repo/metadata")).unwrap();
+    fs::write(dir.join("main-repo/profiles/repo_name"), "gentoo\n").unwrap();
+    fs::write(dir.join("main-repo/profiles/categories"), "app-misc\n").unwrap();
+    fs::write(
+        dir.join("main-repo/metadata/layout.conf"),
+        "masters =\nthin-manifests = true\n",
+    )
+    .unwrap();
+    fs::write(overlay.join("profiles/repo_name"), "mortis-test-overlay\n").unwrap();
+    fs::write(overlay.join("profiles/categories"), "app-misc\n").unwrap();
+    fs::write(
+        overlay.join("metadata/layout.conf"),
+        "masters = gentoo\nthin-manifests = true\n",
+    )
+    .unwrap();
+
+    let ebuild_src = |tag: &str| {
+        format!(
+            "EAPI=8\n\
+             DESCRIPTION=\"mortis source hook regression\"\n\
+             SLOT=\"0\"\n\
+             KEYWORDS=\"amd64 arm64\"\n\
+             pkg_preinst() {{\n\
+                 printf '%s\\n' \"preinst-{tag}\" > \"${{ROOT}}/preinst-{tag}.ran\" || die\n\
+             }}\n\
+             pkg_postinst() {{\n\
+                 printf '%s\\n' \"postinst-{tag}\" > \"${{ROOT}}/postinst-{tag}.ran\" || die\n\
+             }}\n"
+        )
+    };
+
+    let stage_source = |pf: &str, tag: &str| {
+        let build_dir = tmpdir.join(format!("work-{tag}"));
+        let image_dir = build_dir.join("image");
+        let build_info = build_dir.join("build-info");
+        fs::create_dir_all(image_dir.join("usr/bin")).unwrap();
+        fs::create_dir_all(&build_info).unwrap();
+        fs::write(image_dir.join("usr/bin/hooktest"), format!("{tag}\n")).unwrap();
+        for (k, v) in [
+            ("CATEGORY", "app-misc"),
+            ("PF", pf),
+            ("SLOT", "0"),
+            ("EAPI", "8"),
+            ("DEFINED_PHASES", "install preinst postinst"),
+        ] {
+            fs::write(build_info.join(k), format!("{v}\n")).unwrap();
+        }
+        fs::write(build_info.join(format!("{pf}.ebuild")), ebuild_src(tag)).unwrap();
+        (build_dir, image_dir)
+    };
+
+    let merge_cfg = MergeConfig {
+        root: root.clone(),
+        eroot: root.clone(),
+        config_root: cfg_root.clone(),
+        vdb_dir: root.join("var/db/pkg"),
+        tmpdir: tmpdir.clone(),
+        config_protect: vec!["/etc".into()],
+        config_protect_mask: Vec::new(),
+        collision_ignore: Vec::new(),
+        xattr_exclude: Vec::new(),
+        features: MergeFeatures::default(),
+    };
+    let daemon = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: PathBuf::from("python3"),
+        config_root: cfg_root,
+        root: root.clone(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let provider =
+        NativeMergeProvider::new(merge_cfg, daemon.clone(), None, BTreeMap::new(), false);
+    let runtime = rt();
+
+    // Case 1: Custom overlay repo ebuild path -> registers overlay via _ensure_repo_in_portdb
+    // and runs both pkg_preinst & pkg_postinst with 0 warnings / 0 KeyError.
+    let repo_ebuild = overlay.join("app-misc/hooktest/hooktest-1.0.ebuild");
+    fs::create_dir_all(repo_ebuild.parent().unwrap()).unwrap();
+    fs::write(&repo_ebuild, ebuild_src("repo")).unwrap();
+    let (b1, img1) = stage_source("hooktest-1.0", "repo");
+    let out1 = runtime
+        .block_on(provider.merge_ebuild(&StagedBuild {
+            cpv: "app-misc/hooktest-1.0".into(),
+            slot: "0".into(),
+            ebuild_path: repo_ebuild,
+            image_dir: Some(img1),
+            build_dir: Some(b1),
+            log_path: None,
+            elapsed_ms: 1,
+        }))
+        .unwrap();
+    assert!(
+        out1.notices.is_empty(),
+        "repo source merge must produce 0 postinst warnings: {:?}",
+        out1.notices
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("preinst-repo.ran"))
+            .unwrap()
+            .trim(),
+        "preinst-repo"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("postinst-repo.ran"))
+            .unwrap()
+            .trim(),
+        "postinst-repo"
+    );
+
+    // Case 2: Non-existent repo ebuild path -> falls back to build-info/VDB ebuild path
+    // under `<root>/var/db/pkg/...` without raising `KeyError: '/var/db/pkg'`.
+    let (b2, img2) = stage_source("hooktest-2.0", "vdb");
+    let out2 = runtime
+        .block_on(provider.merge_ebuild(&StagedBuild {
+            cpv: "app-misc/hooktest-2.0".into(),
+            slot: "0".into(),
+            ebuild_path: dir.join("missing/app-misc/hooktest/hooktest-2.0.ebuild"),
+            image_dir: Some(img2),
+            build_dir: Some(b2),
+            log_path: None,
+            elapsed_ms: 1,
+        }))
+        .unwrap();
+    assert!(
+        out2.notices.is_empty(),
+        "VDB-fallback source merge must produce 0 postinst warnings: {:?}",
+        out2.notices
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("preinst-vdb.ran"))
+            .unwrap()
+            .trim(),
+        "preinst-vdb"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("postinst-vdb.ran"))
+            .unwrap()
+            .trim(),
+        "postinst-vdb"
+    );
+
+    // Case 3: Direct run-phase(source, postinst) with explicit VDB ebuild_path
+    // (`<root>/var/db/pkg/...`) must never raise `KeyError: '/var/db/pkg'`.
+    fs::remove_file(root.join("postinst-vdb.ran")).unwrap();
+    let vdb_dir = root.join("var/db/pkg/app-misc/hooktest-2.0");
+    let vdb_ebuild = vdb_dir.join("hooktest-2.0.ebuild");
+    let direct_notices = runtime
+        .block_on(daemon.run_phase(
+            serde_json::json!({
+                "phase": "postinst",
+                "cpv": "app-misc/hooktest-2.0",
+                "slot": "0",
+                "ebuild_path": vdb_ebuild,
+                "vdb_dir": vdb_dir,
+                "merge_type": "source",
+            }),
+            "app-misc/hooktest-2.0",
+        ))
+        .unwrap();
+    assert!(
+        direct_notices.is_empty(),
+        "direct VDB source postinst must succeed cleanly: {direct_notices:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("postinst-vdb.ran"))
+            .unwrap()
+            .trim(),
+        "postinst-vdb"
+    );
+
+    // Cleanly shut down the warm daemon before cleaning temp dir.
+    let _ = runtime.block_on(provider.finalize_wave(&[]));
     let _ = fs::remove_dir_all(&dir);
 }

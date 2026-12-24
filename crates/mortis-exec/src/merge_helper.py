@@ -525,6 +525,13 @@ def _read_metadata_dir(portage, meta_dir, cpv_in):
     return _normalize_metadata(portage, cpv_in, raw)
 
 
+def _is_under_dir(path, base):
+    if not path or not base:
+        return False
+    rp, rb = os.path.realpath(path), os.path.realpath(base)
+    return rp == rb or rp.startswith(rb + os.sep)
+
+
 def _cmd_run_phase(portage, req):
     from portage.util._async.SchedulerInterface import SchedulerInterface
     from portage.util._eventloop.global_event_loop import global_event_loop
@@ -539,22 +546,47 @@ def _cmd_run_phase(portage, req):
     cat, pf = portage.catsplit(cpv_in)
     merge_type = req.get("merge_type") or "binary"
     build_dir, image_dir, vdb_dir = req.get("build_dir"), req.get("image_dir"), req.get("vdb_dir")
+    build_info_dir = os.path.join(build_dir, "build-info") if build_dir else None
     ebuild_path = req.get("ebuild_path")
-    if not ebuild_path:
-        bases = (vdb_dir, os.path.join(build_dir, "build-info") if build_dir else None)
+    if not ebuild_path or not os.path.isfile(ebuild_path):
+        bases = (vdb_dir, build_info_dir)
         ebuild_path = next((os.path.join(b, f"{pf}.ebuild") for b in bases if b and os.path.isfile(os.path.join(b, f"{pf}.ebuild"))), None)
     if not ebuild_path or not os.path.isfile(ebuild_path):
         return False, [], f"ebuild does not exist for {phase}: {ebuild_path}"
 
-    trees = portage.db[portage.settings["EROOT"]]
     is_rm = phase in ("prerm", "postrm")
-    dbapi = trees["vartree"].dbapi if is_rm else (trees["bintree"].dbapi if merge_type == "binary" else trees["porttree"].dbapi)
+    vdb_root = os.path.join(portage.settings["EROOT"], portage.const.VDB_PATH)
+    is_non_repo = (
+        _is_under_dir(ebuild_path, vdb_dir)
+        or _is_under_dir(ebuild_path, vdb_root)
+        or _is_under_dir(ebuild_path, build_info_dir)
+    )
+    use_portdb = False
+    if not is_rm and merge_type != "binary" and not is_non_repo:
+        cand_portdir = os.path.realpath(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(ebuild_path)))))
+        if os.path.isdir(os.path.join(cand_portdir, "profiles")) or os.path.isdir(os.path.join(cand_portdir, "metadata")):
+            ebuild_path, ebuild_portdir = _ensure_repo_in_portdb(portage, ebuild_path)
+            trees = portage.db[portage.settings["EROOT"]]
+            use_portdb = ebuild_portdir in trees["porttree"].dbapi.repositories.location_map
+        else:
+            trees = portage.db[portage.settings["EROOT"]]
+    else:
+        trees = portage.db[portage.settings["EROOT"]]
+
+    if is_rm:
+        dbapi = trees["vartree"].dbapi
+    elif merge_type == "binary":
+        dbapi = trees["bintree"].dbapi
+    elif use_portdb:
+        dbapi = trees["porttree"].dbapi
+    else:
+        dbapi = trees["vartree"].dbapi
     settings = portage.config(clone=portage.settings)
-    meta_dir = (vdb_dir if (is_rm or phase == "postinst") else None) or (os.path.join(build_dir, "build-info") if build_dir else vdb_dir)
+    meta_dir = (vdb_dir if (is_rm or phase == "postinst") else None) or build_info_dir or vdb_dir
     metadata = _read_metadata_dir(portage, meta_dir, cpv_in)
     if req.get("slot") and not metadata.get("SLOT"):
         metadata["SLOT"] = req["slot"]
-    type_name = "installed" if is_rm else ("binary" if merge_type == "binary" else "ebuild")
+    type_name = "installed" if dbapi is trees["vartree"].dbapi else ("binary" if merge_type == "binary" else "ebuild")
     settings.setcpv(_make_pkg(portage, settings, trees, dbapi, cpv_in, metadata, type_name))
     settings["EBUILD"] = ebuild_path
     settings.configdict["pkg"]["EMERGE_FROM"] = "binary" if merge_type == "binary" else "ebuild"

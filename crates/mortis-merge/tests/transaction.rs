@@ -65,6 +65,7 @@ impl Drop for TempDir {
 struct RecordedCall {
     cpv: String,
     phase: PhaseKind,
+    ebuild_path: Option<PathBuf>,
     replacing: Vec<String>,
     replaced_by: Option<String>,
     is_binpkg: bool,
@@ -87,6 +88,7 @@ impl LifecycleHook for RecordingHook {
         self.calls.lock().unwrap().push(RecordedCall {
             cpv: req.cpv.clone(),
             phase: req.phase,
+            ebuild_path: req.ebuild_path.clone(),
             replacing: req.replacing_versions.clone(),
             replaced_by: req.replaced_by_version.clone(),
             is_binpkg: req.is_binpkg,
@@ -734,4 +736,60 @@ fn standalone_unmerge_runs_hooks_preserves_modified_config_and_removes_vdb() {
     assert_eq!(fs::read(&conf).unwrap(), b"user-modified\n");
     assert_eq!(rep.preserved_files, vec![conf]);
     assert!(!cfg.vdb_dir.join("app-misc/rem-1.0").exists());
+}
+
+#[test]
+fn source_postinst_prefers_existing_repo_ebuild_and_falls_back_to_vdb() {
+    let tmp = TempDir::new("src-postinst-path");
+    let (cfg, hook) = (make_config(&tmp.0), RecordingHook::default());
+    let eng = MergeEngine::new(&cfg, &hook);
+    let make_staged = |tag: &str, pf: &str, ebuild_path: PathBuf| {
+        let bdir = tmp.0.join("staged").join(tag);
+        let (img, bi) = (bdir.join("image"), bdir.join("build-info"));
+        fs::create_dir_all(img.join("usr/bin")).unwrap();
+        fs::create_dir_all(&bi).unwrap();
+        fs::write(img.join("usr/bin/srcpkg"), tag.as_bytes()).unwrap();
+        for (k, v) in [
+            ("CATEGORY", "app-misc"),
+            ("PF", pf),
+            ("SLOT", "0"),
+            ("EAPI", "8"),
+            ("DEFINED_PHASES", "install postinst"),
+        ] {
+            fs::write(bi.join(k), format!("{v}\n")).unwrap();
+        }
+        fs::write(bi.join(format!("{pf}.ebuild")), "EAPI=8\nSLOT=0\n").unwrap();
+        StagedMergeInput {
+            cpv: format!("app-misc/{pf}"),
+            slot: "0".into(),
+            ebuild_path: Some(ebuild_path),
+            build_dir: bdir,
+            image_dir: img,
+            build_info_dir: bi,
+            defined_phases: vec!["install".into(), "postinst".into()],
+        }
+    };
+
+    // 1. Source merge with existing repo ebuild -> Postinst prefers repo ebuild over VDB copy.
+    let repo_ebuild = tmp.0.join("repo/app-misc/srcpkg/srcpkg-1.0.ebuild");
+    fs::create_dir_all(repo_ebuild.parent().unwrap()).unwrap();
+    fs::write(&repo_ebuild, "EAPI=8\nSLOT=0\n").unwrap();
+    eng.merge_staged(&make_staged("s1", "srcpkg-1.0", repo_ebuild.clone()))
+        .unwrap();
+    assert_eq!(hook.calls().len(), 1);
+    assert_eq!(hook.calls()[0].phase, PhaseKind::Postinst);
+    assert_eq!(hook.calls()[0].ebuild_path.as_ref(), Some(&repo_ebuild));
+
+    // 2. Source merge when input.ebuild_path is absent on disk -> falls back to VDB copy.
+    eng.merge_staged(&make_staged(
+        "s2",
+        "srcpkg-2.0",
+        tmp.0.join("missing/srcpkg-2.0.ebuild"),
+    ))
+    .unwrap();
+    let vdb_ebuild = cfg.vdb_dir.join("app-misc/srcpkg-2.0/srcpkg-2.0.ebuild");
+    assert_eq!(
+        hook.calls().last().unwrap().ebuild_path.as_ref(),
+        Some(&vdb_ebuild)
+    );
 }
