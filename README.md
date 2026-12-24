@@ -68,7 +68,17 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate DAG, Cordis archi
 
 ## Install & Build
 
-Requires Rust 1.99+ (edition 2024).
+### Gentoo Overlay ([`locez-overlay`](https://github.com/locez/locez-overlay))
+
+```sh
+eselect repository add locez git https://github.com/locez/locez-overlay.git
+emaint sync -r locez
+emerge -a app-portage/mortis          # build from source (or app-portage/mortis-bin for prebuilt)
+```
+
+### Prebuilt Static Binaries, crates.io, or Source
+
+Static `x86_64` / `aarch64` `musl` binaries are available on [GitHub Releases](https://github.com/locez/mortis/releases). Building from crates.io or source requires Rust 1.99+ (edition 2024):
 
 ```sh
 cargo install --locked mortis
