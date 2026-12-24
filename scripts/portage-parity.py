@@ -121,6 +121,7 @@ def run_uncached_overlay_sat(mortis_bin: Path, workdir: Path) -> list[str]:
     ov, cfg, cfg_ov, root, tmp = base / "ov", base / "cfg", base / "cfg_ov", base / "root", base / "tmp"
     for d in (ov / "profiles", ov / "metadata", ov / "app-portage/parity-dep", ov / "app-portage/parity-demo", root / "var/db/pkg", tmp):
         d.mkdir(parents=True, exist_ok=True)
+    os.chmod(tmp, 0o1777)
     (ov / "profiles/repo_name").write_text("parity-uncached\n")
     (ov / "profiles/categories").write_text("app-portage\n")
     (ov / "metadata/layout.conf").write_text("masters = gentoo\nthin-manifests = true\n")
@@ -140,27 +141,33 @@ def run_uncached_overlay_sat(mortis_bin: Path, workdir: Path) -> list[str]:
         (cdir / "etc/portage/make.conf").write_text(f'PORTAGE_TMPDIR="{tmp}"\nFEATURES="-getbinpkg -news"\n')
 
     env = {**os.environ, **portage_nonroot_env(), "PORTAGE_TMPDIR": str(tmp)}
-    pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", f"--config-root={cfg}", "app-portage/parity-demo"], env=env)
-    if pe.returncode != 0:
-        msg = f"[H3-uncached-overlay] emerge failed rc={pe.returncode}: {(pe.stderr or pe.stdout)[-400:]}"
-        print(f"  [FAIL] {msg}")
-        return [msg]
-    e_map = parse_emerge_pv(pe.stdout)
-    failures = []
+    failures, mortis_maps = [], []
     checks = [
         ("H3-uncached-qualified", ["--config-root", str(cfg), "--root", str(root), "app-portage/parity-demo"]),
         ("H3-uncached-bare", ["--config-root", str(cfg), "--root", str(root), "parity-demo"]),
         ("H3-repo-override", ["--config-root", str(cfg_ov), "--root", str(root), "--repo-override", f"parity-uncached={ov}", "parity-demo"]),
     ]
+    # Run mortis BEFORE emerge (wiping dep cache per check) so hydration is genuinely uncached.
     for label, extra in checks:
+        shutil.rmtree(root / "var/cache/edb/dep", ignore_errors=True)
         pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *extra], env=env)
         if pm.returncode != 0:
             msg = f"[{label}] mortis rc={pm.returncode}: {(pm.stderr or pm.stdout)[-400:]}"
             print(f"  [FAIL] {msg}")
             failures.append(msg)
-            continue
-        m_map = {a["cpv"]: (a["slot"], a.get("repo")) for a in json.loads(pm.stdout).get("actions", [])}
-        e_norm = {c: (v["slot"], v["repo"]) for c, v in e_map.items()}
+        else:
+            mortis_maps.append((label, {a["cpv"]: (a["slot"], a.get("repo")) for a in json.loads(pm.stdout).get("actions", [])}))
+    mp = Path("/etc/portage/make.profile")
+    emerge_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", f"--config-root={cfg}"]
+    if mp.exists() and mp.resolve().is_relative_to(Path("/var/db/repos/gentoo")):
+        emerge_cmd.append(f"--root={root}")
+    pe = run_cmd([*emerge_cmd, "app-portage/parity-demo"], env=env)
+    if pe.returncode != 0:
+        msg = f"[H3-uncached-overlay] emerge failed rc={pe.returncode}: {(pe.stderr or pe.stdout)[-400:]}"
+        print(f"  [FAIL] {msg}")
+        return [*failures, msg]
+    e_norm = {c: (v["slot"], v["repo"]) for c, v in parse_emerge_pv(pe.stdout).items()}
+    for label, m_map in mortis_maps:
         if m_map != e_norm:
             msg = f"[{label}] mismatch emerge={e_norm} mortis={m_map}"
             print(f"  [FAIL] {msg}")
@@ -745,6 +752,7 @@ def main():
     owned_tmp = args.workdir is None
     workdir = args.workdir or Path(tempfile.mkdtemp(prefix="mortis-portage-parity-"))
     workdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(workdir, 0o755)
     failures = []
     try:
         if args.suite in ("sat", "all"):
