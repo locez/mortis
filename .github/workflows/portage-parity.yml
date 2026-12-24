@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
-      image: gentoo/stage3:amd64-mergedusr
+      image: gentoo/stage3:latest
     env:
       CARGO_TERM_COLOR: always
       RUST_TOOLCHAIN: 1.99.1
@@ -57,8 +57,11 @@ jobs:
       - name: Ensure Rust toolchain is installed
         run: |
           if [ ! -x /root/.cargo/bin/cargo ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
+            else
+              wget -qO- https://sh.rustup.rs
+            fi | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
           fi
           echo "/root/.cargo/bin" >> "${GITHUB_PATH}"
           /root/.cargo/bin/rustc --version

@@ -75,6 +75,8 @@ cargo build --release --locked
 cargo test --workspace --locked
 ```
 
+To run live Portage differential parity checks safely inside `/tmp`, see `scripts/portage-parity.py` and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#7-portage-parity--ci).
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

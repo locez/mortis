@@ -287,3 +287,52 @@ All machine-readable JSON contracts (`FetchManifest`, `FetchReport`,
 `schema_version = 1`, use `snake_case` enum variants, and mark additive
 optional fields `#[serde(default)]` for forward compatibility. Breaking
 changes increment `SCHEMA_VERSION`.
+
+## 7. Portage Parity & CI
+
+Compatibility with live Gentoo Portage upgrades is enforced continuously by two
+GitHub Actions workflows and a standalone stdlib-only Python differential
+harness (`scripts/portage-parity.py`):
+
+- **`.github/workflows/ci.yml`** (`push` to `main` & `pull_request` on
+  `ubuntu-latest`): runs `cargo fmt --all --check`, `cargo clippy --workspace
+  --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc
+  --workspace --no-deps --locked`, `cargo test --workspace --locked`,
+  `cargo build --release --locked`, `py_compile` across all Python helpers and
+  scripts, and `scripts/check-cooldown.py`.
+- **`.github/workflows/portage-parity.yml`** (weekly `schedule` Mondays 03:00
+  UTC, `workflow_dispatch`, and `push` to `main` touching `crates/**` or the
+  parity harness): runs inside official **`gentoo/stage3:latest`** containers,
+  builds `mortis --release --locked`, syncs `::gentoo` via
+  `emerge-webrsync --quiet`, and executes `scripts/portage-parity.py --suite
+  all --strict-overlays` so upstream Portage changes are caught automatically.
+
+### Running Differential Parity Locally
+
+`scripts/portage-parity.py` is safe to run on any Gentoo host: `--suite sat` is
+strictly read-only against the host Portage tree, and `--suite merge` operates
+exclusively inside isolated temporary merged-usr roots under `/tmp` (never
+touching `/`, auto-cleaned on exit unless `--keep` or `--workdir` is set):
+
+```sh
+cargo build --release --locked
+python3 scripts/portage-parity.py --mortis target/release/mortis --suite all
+
+# Optional custom binhost mirror or single suite (`sat` | `merge` | `all`):
+python3 scripts/portage-parity.py --mortis target/release/mortis --suite all \
+  --binhost https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64
+```
+
+- **SAT suite (`--suite sat`)**: compares `emerge -pv --dynamic-deps=n` against
+  `mortis resolve --json` (`CPV`, `SLOT`, and effective `USE` flags) across
+  `@world` (`-uDN`, `-uD --changed-use`, `--with-bdeps=y|n`), leaf targets, and
+  env `USE` overrides.
+- **Merge suite (`--suite merge`)**: compares `emerge -1` (when run as root,
+  verifying `uid`/`gid`/SUID/SGID and `security.capability` xattrs) or
+  `mortis weave --merge=portage` (when non-root) against
+  `mortis weave --merge=native` across real Gentoo 23.0 `.gpkg.tar` packages
+  (incl. multilib `abi_x86_32`, hardlinks, `shadow`, `iputils`, `ca-certificates`),
+  repacked `zst` / `xz --x86 --lzma2` BCJ / `bz2` / `gz` codecs, ELF64
+  `preserved-libs` + merged-usr + `CONFIG_PROTECT`/`confmem` upgrades, and real
+  source ebuild `${D}` merges (`app-misc/editor-wrapper`), asserting 0 filesystem
+  and VDB diffs.
