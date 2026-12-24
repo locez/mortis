@@ -367,8 +367,6 @@ def init_merged_usr_root(root: Path):
         os.symlink(target, root / link)
     (root / "etc/env.d/00basic").write_text('LDPATH="/usr/lib64:/usr/lib"\n')
     (root / "etc/ld.so.conf").write_text("/usr/lib64\n/usr/lib\n")
-    (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
-    (root / "etc/group").write_text("root:x:0:\nshadow:x:42:\n")
 
 
 def snapshot_tree(root: Path, check_ownership: bool):
