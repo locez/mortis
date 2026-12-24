@@ -1,26 +1,18 @@
-//! Per-wave state machine, task spawners, completion handlers, readiness
-//! predicates, and `@world` summary builder for [`super::Scheduler`].
+//! Per-wave state machine, completion handlers, and readiness predicates for
+//! [`super::Scheduler`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_plan::{
-    ActionKind, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, PlannedAction,
-    SCHEMA_VERSION,
+    ActionKind, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, SCHEMA_VERSION,
 };
-use mortis_pms::{Cpv, PackagePattern, Slot};
-use tokio::sync::{Mutex, mpsc};
-use tokio::task::JoinHandle;
 
 use crate::admission::ActiveBuilds;
 use crate::emerge_log::EmergeLog;
-use crate::plan_dag::{CompiledWave, ExecNode};
-use crate::seam::{
-    BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeOutcome, MergeProvider,
-    MergedSummary, StagedBuild,
-};
+use crate::plan_dag::CompiledWave;
+use crate::seam::{ExecError, ExecEvent, ExecEventSink, MergeOutcome, StagedBuild};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActionPhase {
@@ -598,182 +590,25 @@ pub(super) fn collect_build_candidates(wave: &CompiledWave, state: &WaveState) -
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_merge_or_unmerge(
-    wave: &CompiledWave,
-    state: &mut WaveState,
-    idx: usize,
-    merger: Arc<dyn MergeProvider>,
-    merge_mutex: Arc<Mutex<()>>,
-    tx: mpsc::UnboundedSender<LoopEvent>,
-    sink: Option<&dyn ExecEventSink>,
-    emerge_log: Option<&EmergeLog>,
-    root: &Path,
-) -> JoinHandle<MergeTaskResult> {
-    let node = &wave.nodes[idx];
-    state.phase[idx] = ActionPhase::Merging;
-    match node.action.kind {
-        ActionKind::Binpkg => {
-            let ord = state.assign_emerge_ordinal(idx);
-            if let Some(log) = emerge_log {
-                log.log_pkg_start(ord, state.total_merges, &node.action.cpv, root);
-            }
-        }
-        ActionKind::Uninstall => {
-            if let Some(log) = emerge_log {
-                log.log_unmerge_start(&node.action.cpv);
-            }
-        }
-        ActionKind::Ebuild => {}
-    }
-    emit(
-        sink,
-        &ExecEvent::MergeStarted {
-            cpv: &node.action.cpv,
-        },
-    );
-
-    match node.action.kind {
-        ActionKind::Ebuild => {
-            let staged = state.staged[idx].clone().unwrap_or_else(|| StagedBuild {
-                cpv: node.action.cpv.clone(),
-                slot: node.action.slot.clone(),
-                ebuild_path: node.action.ebuild_path.clone().unwrap_or_default(),
-                image_dir: None,
-                build_dir: None,
-                log_path: None,
-                elapsed_ms: 0,
-            });
-            tokio::spawn(async move {
-                let _guard = merge_mutex.lock().await;
-                let t0 = Instant::now();
-                let result = merger.merge_ebuild(&staged).await;
-                let _ = tx.send(LoopEvent::MergeReady);
-                MergeTaskResult::Merged {
-                    index: idx,
-                    result,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                }
-            })
-        }
-        ActionKind::Binpkg => {
-            let task = BinpkgMergeTask {
-                cpv: node.action.cpv.clone(),
-                slot: node.action.slot.clone(),
-                pkg_path: state.binpkg_paths[idx].clone().unwrap_or_default(),
-                build_id: node.action.build_id,
-                repo: node.binhost.clone().or_else(|| node.action.repo.clone()),
-            };
-            tokio::spawn(async move {
-                let _guard = merge_mutex.lock().await;
-                let t0 = Instant::now();
-                let result = merger.merge_binpkg(&task).await;
-                let _ = tx.send(LoopEvent::MergeReady);
-                MergeTaskResult::Merged {
-                    index: idx,
-                    result,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                }
-            })
-        }
-        ActionKind::Uninstall => {
-            let cpv = node.action.cpv.clone();
-            let reason = if !node.hard_blocker_owners.is_empty() {
-                "hard blocker (!!)".to_owned()
-            } else {
-                "soft blocker (!)".to_owned()
-            };
-            tokio::spawn(async move {
-                let _guard = merge_mutex.lock().await;
-                let t0 = Instant::now();
-                let result = merger.unmerge(&cpv, &reason).await;
-                let _ = tx.send(LoopEvent::MergeReady);
-                MergeTaskResult::Unmerged {
-                    index: idx,
-                    result,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                }
-            })
-        }
-    }
-}
-
-pub(super) fn build_task_for(node: &ExecNode, run_tests: bool) -> BuildTask {
-    BuildTask {
-        cpv: node.action.cpv.clone(),
-        slot: node.action.slot.clone(),
-        ebuild_path: node.action.ebuild_path.clone().unwrap_or_default(),
-        repo: node.action.repo.clone(),
-        defined_phases: node.action.defined_phases.clone(),
-        run_tests,
-    }
-}
-
-pub(super) fn build_merged_summaries(
-    wave: &CompiledWave,
-    state: &WaveState,
-    oneshot: bool,
-    world_targets: &[String],
-) -> Vec<MergedSummary> {
-    let mut out = Vec::new();
-    for (i, node) in wave.nodes.iter().enumerate() {
-        let Some(report) = &state.reports[i] else {
-            continue;
-        };
-        if report.outcome != ExecItemOutcome::Merged {
-            continue;
-        }
-        let world_atom = if oneshot {
-            None
-        } else {
-            matching_world_atom(&node.action, world_targets)
-        };
-        out.push(MergedSummary {
-            cpv: node.action.cpv.clone(),
-            slot: node.action.slot.clone(),
-            record_world: !oneshot && world_atom.is_some(),
-            world_atom,
-        });
-    }
-    out
-}
-
-fn matching_world_atom(action: &PlannedAction, targets: &[String]) -> Option<String> {
-    let cpv: Cpv = action.cpv.parse().ok()?;
-    let slot = action.slot.parse::<Slot>().ok();
-    for target in targets {
-        let trimmed = target.trim();
-        if trimmed.is_empty() || trimmed.starts_with('@') {
-            continue;
-        }
-        if let Ok(pat) = trimmed.parse::<PackagePattern>()
-            && pat.matches_pkg(&cpv, slot.as_ref(), action.repo.as_deref())
-        {
-            return Some(trimmed.to_owned());
-        }
-    }
-    None
-}
-
 pub(super) fn release_active_build(
     idx: usize,
     active_builds: &mut ActiveBuilds,
     active_meta: &mut BTreeMap<usize, ActiveBuildMeta>,
 ) {
-    if let Some(meta) = active_meta.remove(&idx) {
+    if let Some(m) = active_meta.remove(&idx) {
         active_builds.total = active_builds.total.saturating_sub(1);
-        if meta.is_mega {
-            active_builds.mega_count = active_builds.mega_count.saturating_sub(1);
-        }
+        active_builds.mega_count = active_builds
+            .mega_count
+            .saturating_sub(usize::from(m.is_mega));
         active_builds.allocated_cores = active_builds
             .allocated_cores
-            .saturating_sub(meta.counted_cores);
+            .saturating_sub(m.counted_cores);
         active_builds.reserved_ram_bytes = active_builds
             .reserved_ram_bytes
-            .saturating_sub(meta.ram_reservation_bytes);
+            .saturating_sub(m.ram_reservation_bytes);
         active_builds.reserved_tmpfs_bytes = active_builds
             .reserved_tmpfs_bytes
-            .saturating_sub(meta.tmpfs_reservation_bytes);
+            .saturating_sub(m.tmpfs_reservation_bytes);
     }
 }
 

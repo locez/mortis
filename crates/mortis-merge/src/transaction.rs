@@ -3,10 +3,10 @@
 //!
 //! Owner: `exec` worker.
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, Permissions};
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,12 +18,19 @@ use crate::elf::{
     LinkageMap, PreservedLibEntry, PreservedLibRegistry, format_needed_elf_2, scan_image_elfs,
 };
 use crate::fs_ops::{UnmergeReport, install_image_tree_with_xattrs, unmerge_contents_diff};
+use crate::mask;
+use crate::preserved::{
+    append_preserved_contents, prune_unused_preserved, read_vdb_contents,
+    reconcile_preserved_handoffs, remove_dir_all_writable,
+};
 use crate::protect::{ConfMem, ConfigProtect};
 use crate::vdb_write::{
     ContentsEntry, commit_vdb_dir, consolidate_metadata_file, format_contents, next_counter,
-    parse_contents, stage_vdb_dir, write_binpkg_md5,
+    stage_vdb_dir, write_binpkg_md5,
 };
-use crate::{MergeConfig, MergeEngine, MergeError, MergeResult, PhaseKind, PhaseRequest};
+use crate::{
+    LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseKind, PhaseRequest,
+};
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -203,11 +210,14 @@ pub fn unmerge(
         Vec::new()
     };
     let preserve_paths: Vec<PathBuf> = preserve_strings.iter().map(PathBuf::from).collect();
+    let run_prerm = has_phase(&defined, "prerm") || config.has_user_bashrc;
+    let run_postrm = has_phase(&defined, "postrm") || config.has_user_bashrc;
+    let (rm_dir, _rm_guard) = maybe_alloc_unmerge_dir(config, &parsed, run_prerm || run_postrm)?;
     let rm_phase = |phase: PhaseKind| PhaseRequest {
         cpv: cpv.to_owned(),
         phase,
         ebuild_path: ebuild_path.clone(),
-        build_dir: None,
+        build_dir: rm_dir.clone(),
         image_dir: None,
         vdb_dir: Some(vdb_dir.clone()),
         replacing_versions: Vec::new(),
@@ -215,8 +225,9 @@ pub fn unmerge(
         is_binpkg: false,
     };
 
-    if has_phase(&defined, "prerm") {
-        let _ = engine.hook().run_phase(&rm_phase(PhaseKind::Prerm))?;
+    let mut notices = Vec::new();
+    if run_prerm {
+        run_nonfatal_phase(engine.hook(), &rm_phase(PhaseKind::Prerm), &mut notices);
     }
 
     let protect = ConfigProtect::new(
@@ -224,11 +235,12 @@ pub fn unmerge(
         &config.config_protect,
         &config.config_protect_mask,
     );
-    let report = unmerge_contents_diff(config, &contents, &[], &preserve_paths, &protect)?;
+    let mut report = unmerge_contents_diff(config, &contents, &[], &preserve_paths, &protect)?;
 
-    if has_phase(&defined, "postrm") {
-        let _ = engine.hook().run_phase(&rm_phase(PhaseKind::Postrm))?;
+    if run_postrm {
+        run_nonfatal_phase(engine.hook(), &rm_phase(PhaseKind::Postrm), &mut notices);
     }
+    report.notices = notices;
 
     remove_dir_all_writable(&vdb_dir)?;
 
@@ -272,6 +284,29 @@ fn merge_core(
     let replacing_versions = collect_replacing_versions(&replacing);
     let downgrade = replacing.iter().any(|r| r.parsed.version > parsed.version);
 
+    // 0. Ensure required VDB keys, run `instprep` if needed, and apply `INSTALL_MASK`
+    // before collision checks so masked paths never trigger false collisions.
+    ensure_required_meta(input.build_info_dir, &parsed, input.slot)?;
+    let mut notices = Vec::new();
+    if config.features.needs_instprep {
+        notices.extend(engine.hook().run_phase(&PhaseRequest {
+            cpv: input.cpv.to_owned(),
+            phase: PhaseKind::Instprep,
+            ebuild_path: input.ebuild_path.clone(),
+            build_dir: Some(input.build_dir.to_path_buf()),
+            image_dir: Some(input.image_dir.to_path_buf()),
+            vdb_dir: None,
+            replacing_versions: replacing_versions.clone(),
+            replaced_by_version: None,
+            is_binpkg: input.is_binpkg,
+        })?);
+    }
+    let eprefix = eprefix_for(config);
+    let effective_mask = effective_install_mask(config, &eprefix);
+    if !effective_mask.is_empty() {
+        mask::apply_install_mask(input.image_dir, &eprefix, &effective_mask)?;
+    }
+
     // 1. Load preserved_libs_registry & run collision check.
     let reg_path = preserved_registry_path(config);
     let mut preserved_reg = PreservedLibRegistry::load(&config.root, &reg_path)?;
@@ -297,13 +332,17 @@ fn merge_core(
         return Err(MergeError::Collision { paths, message });
     }
 
-    // 2. Ensure required VDB keys exist & run pkg_setup (binpkg) + pkg_preinst if declared.
-    ensure_required_meta(input.build_info_dir, &parsed, input.slot)?;
-    let mut notices = Vec::new();
-    for (phase_name, kind) in [("setup", PhaseKind::Setup), ("preinst", PhaseKind::Preinst)] {
-        if (kind == PhaseKind::Setup && !input.is_binpkg)
-            || !has_phase(input.defined_phases, phase_name)
-        {
+    // 2. Run binpkg `pkg_pretend`/`pkg_setup`, `pkg_preinst` (or `/etc/portage/bashrc`),
+    // and pure-Rust `sfperms` fallback when `pkg_preinst` did not execute.
+    let run_pretend = input.is_binpkg && has_phase(input.defined_phases, "pretend");
+    let run_setup = input.is_binpkg && has_phase(input.defined_phases, "setup");
+    let run_preinst = has_phase(input.defined_phases, "preinst") || config.has_user_bashrc;
+    for (enabled, kind) in [
+        (run_pretend, PhaseKind::Pretend),
+        (run_setup, PhaseKind::Setup),
+        (run_preinst, PhaseKind::Preinst),
+    ] {
+        if !enabled {
             continue;
         }
         notices.extend(engine.hook().run_phase(&PhaseRequest {
@@ -317,6 +356,9 @@ fn merge_core(
             replaced_by_version: None,
             is_binpkg: input.is_binpkg,
         })?);
+    }
+    if config.features.sfperms && !run_preinst {
+        mask::apply_sfperms(input.image_dir)?;
     }
 
     // 3. Ensure NEEDED.ELF.2 exists in build-info before staging VDB (after pkg_preinst).
@@ -399,11 +441,15 @@ fn merge_core(
             .unwrap_or_default();
         let old_preserve_paths: Vec<PathBuf> = old_preserve.iter().map(PathBuf::from).collect();
         let old_ebuild = find_ebuild_in(&old.vdb_dir, &old.parsed.pf());
+        let run_prerm = has_phase(&old.defined_phases, "prerm") || config.has_user_bashrc;
+        let run_postrm = has_phase(&old.defined_phases, "postrm") || config.has_user_bashrc;
+        let (rm_dir, _rm_guard) =
+            maybe_alloc_unmerge_dir(config, &old.parsed, run_prerm || run_postrm)?;
         let old_req = |phase: PhaseKind| PhaseRequest {
             cpv: old.cpv.clone(),
             phase,
             ebuild_path: old_ebuild.clone(),
-            build_dir: None,
+            build_dir: rm_dir.clone(),
             image_dir: None,
             vdb_dir: Some(old.vdb_dir.clone()),
             replacing_versions: Vec::new(),
@@ -411,8 +457,8 @@ fn merge_core(
             is_binpkg: false,
         };
 
-        if has_phase(&old.defined_phases, "prerm") {
-            notices.extend(engine.hook().run_phase(&old_req(PhaseKind::Prerm))?);
+        if run_prerm {
+            run_nonfatal_phase(engine.hook(), &old_req(PhaseKind::Prerm), &mut notices);
         }
         let _ = unmerge_contents_diff(
             config,
@@ -421,8 +467,8 @@ fn merge_core(
             &old_preserve_paths,
             &protect,
         )?;
-        if has_phase(&old.defined_phases, "postrm") {
-            notices.extend(engine.hook().run_phase(&old_req(PhaseKind::Postrm))?);
+        if run_postrm {
+            run_nonfatal_phase(engine.hook(), &old_req(PhaseKind::Postrm), &mut notices);
         }
 
         if old.cpv != input.cpv {
@@ -437,32 +483,14 @@ fn merge_core(
     }
 
     // Re-adopt any preserved-lib handoffs or incoming-overwritten preserved paths.
-    if !preserved_reg.entries.is_empty() {
-        let mut handoffs_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut unregister: Vec<String> = keep_contents
-            .iter()
-            .filter(|e| !matches!(e, ContentsEntry::Dir { .. }))
-            .map(|e| e.path().to_owned())
-            .collect();
-        for item in &coll.preserved_lib_handoffs {
-            let rel = strip_root_rel(&config.root, &item.path);
-            if let Some(owner) = &item.preserved_lib_owner {
-                handoffs_by_owner
-                    .entry(owner.clone())
-                    .or_default()
-                    .push(rel.clone());
-            }
-            unregister.push(rel);
-        }
-        let before = preserved_reg.entries.clone();
-        preserved_reg.unregister_paths(&unregister);
-        reg_dirty |= preserved_reg.entries != before;
-        for (owner_cpv, paths) in handoffs_by_owner {
-            if owner_cpv != input.cpv && !replacing_cpvs.contains(&owner_cpv) {
-                remove_paths_from_vdb_contents(config, &owner_cpv, &paths)?;
-            }
-        }
-    }
+    reg_dirty |= reconcile_preserved_handoffs(
+        config,
+        &mut preserved_reg,
+        &keep_contents,
+        &coll.preserved_lib_handoffs,
+        input.cpv,
+        &replacing_cpvs,
+    )?;
 
     slot_preserved.sort();
     slot_preserved.dedup();
@@ -493,8 +521,9 @@ fn merge_core(
         preserved_reg.store(&reg_path)?;
     }
 
-    // 9. Run pkg_postinst ONLY if declared in DEFINED_PHASES (non-fatal on failure).
-    if has_phase(input.defined_phases, "postinst") {
+    // 9. Run pkg_postinst if declared or `/etc/portage/bashrc` exists (non-fatal),
+    // refreshing consolidated `#dir_mtime` if `PORTAGE_UPDATE_ENV` touched VDB.
+    if has_phase(input.defined_phases, "postinst") || config.has_user_bashrc {
         let ebuild_path = if input.is_binpkg {
             find_ebuild_in(&final_vdb_dir, &pf).or(input.ebuild_path)
         } else {
@@ -509,14 +538,15 @@ fn merge_core(
             ebuild_path,
             build_dir: Some(input.build_dir.to_path_buf()),
             image_dir: Some(input.image_dir.to_path_buf()),
-            vdb_dir: Some(final_vdb_dir),
+            vdb_dir: Some(final_vdb_dir.clone()),
             replacing_versions,
             replaced_by_version: None,
             is_binpkg: input.is_binpkg,
         };
-        match engine.hook().run_phase(&req) {
-            Ok(post_notices) => notices.extend(post_notices),
-            Err(err) => notices.push(format!("pkg_postinst warning for {}: {err}", input.cpv)),
+        let pre_mtime = dir_mtime_ns(&final_vdb_dir);
+        run_nonfatal_phase(engine.hook(), &req, &mut notices);
+        if dir_mtime_ns(&final_vdb_dir) != pre_mtime {
+            consolidate_metadata_file(&final_vdb_dir)?;
         }
     }
 
@@ -538,86 +568,70 @@ fn merge_core(
     })
 }
 
-fn prune_unused_preserved(
+fn maybe_alloc_unmerge_dir(
     config: &MergeConfig,
-    reg: &mut PreservedLibRegistry,
-) -> Result<bool, MergeError> {
-    let linkage = LinkageMap::from_vdb(&config.vdb_dir)?;
-    let unused = linkage.find_unused_preserved_libs(reg, &config.root, &[]);
-    if unused.is_empty() {
-        return Ok(false);
+    parsed: &Cpv,
+    needed: bool,
+) -> Result<(Option<PathBuf>, Option<DirCleanupGuard>), MergeError> {
+    if !needed {
+        return Ok((None, None));
     }
-    let mut all_unused = Vec::new();
-    for (owner_cpv, paths) in unused {
-        for rel in &paths {
-            let live = config.root.join(rel.trim_start_matches('/'));
-            if fs::symlink_metadata(&live).is_ok_and(|m| !m.file_type().is_dir()) {
-                let _ = fs::remove_file(&live);
-            }
-        }
-        remove_paths_from_vdb_contents(config, &owner_cpv, &paths)?;
-        all_unused.extend(paths);
-    }
-    reg.unregister_paths(&all_unused);
-    Ok(true)
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rm_dir = config
+        .tmpdir
+        .join("mortis-unmerge")
+        .join(&parsed.category)
+        .join(format!("{}-{}-{seq}", parsed.pf(), std::process::id()));
+    fs::create_dir_all(&rm_dir).map_err(|e| io_err(&rm_dir, e))?;
+    let guard = DirCleanupGuard(rm_dir.clone(), !config.features.noclean);
+    Ok((Some(rm_dir), Some(guard)))
 }
 
-fn append_preserved_contents(
-    dest: &mut Vec<ContentsEntry>,
-    old_contents: &[ContentsEntry],
-    preserved_paths: &[String],
-) {
-    let preserve_set: HashSet<&str> = preserved_paths.iter().map(String::as_str).collect();
-    let mut seen: HashSet<String> = dest.iter().map(|e| e.path().to_owned()).collect();
-    for entry in old_contents
-        .iter()
-        .filter(|e| preserve_set.contains(e.path()))
-    {
-        let ancestors: Vec<String> = Path::new(entry.path())
-            .ancestors()
-            .skip(1)
-            .map(|p| p.to_string_lossy().into_owned())
-            .take_while(|s| !s.is_empty() && s != "/")
-            .collect();
-        for anc in ancestors.into_iter().rev() {
-            if seen.insert(anc.clone()) {
-                dest.push(ContentsEntry::Dir { path: anc });
-            }
-        }
-        if seen.insert(entry.path().to_owned()) {
-            dest.push(entry.clone());
-        }
+fn run_nonfatal_phase(hook: &dyn LifecycleHook, req: &PhaseRequest, notices: &mut Vec<String>) {
+    match hook.run_phase(req) {
+        Ok(phase_notices) => notices.extend(phase_notices),
+        Err(err) => notices.push(format!(
+            "pkg_{} warning for {}: {err}",
+            req.phase.as_str(),
+            req.cpv
+        )),
     }
 }
 
-fn remove_paths_from_vdb_contents(
-    config: &MergeConfig,
-    owner_cpv: &str,
-    remove_paths: &[String],
-) -> Result<(), MergeError> {
-    let Ok(parsed) = owner_cpv.parse::<Cpv>() else {
-        return Ok(());
-    };
-    let vdb_dir = config.vdb_dir.join(&parsed.category).join(parsed.pf());
-    if !vdb_dir.is_dir() {
-        return Ok(());
+fn dir_mtime_ns(dir: &Path) -> Option<(i64, i64)> {
+    fs::metadata(dir).ok().map(|m| (m.mtime(), m.mtime_nsec()))
+}
+
+fn eprefix_for(config: &MergeConfig) -> String {
+    config
+        .eroot
+        .strip_prefix(&config.root)
+        .ok()
+        .map(|p| p.to_string_lossy().trim_matches('/').to_owned())
+        .unwrap_or_default()
+}
+
+fn effective_install_mask(config: &MergeConfig, eprefix: &str) -> Vec<String> {
+    let mut patterns = config.install_mask.clone();
+    for (enabled, sub) in [
+        (config.features.noman, "man"),
+        (config.features.noinfo, "info"),
+        (config.features.nodoc, "doc"),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let plain = format!("/usr/share/{sub}");
+        let prefixed = if eprefix.is_empty() {
+            plain.clone()
+        } else {
+            format!("/{eprefix}{plain}")
+        };
+        if !patterns.iter().any(|p| p == &prefixed || p == &plain) {
+            patterns.push(prefixed);
+        }
     }
-    let orig = read_vdb_contents(&vdb_dir)?;
-    let rm_set: HashSet<String> = remove_paths
-        .iter()
-        .map(|p| format!("/{}", p.trim_start_matches('/')))
-        .collect();
-    let filtered: Vec<ContentsEntry> = orig
-        .iter()
-        .filter(|e| matches!(e, ContentsEntry::Dir { .. }) || !rm_set.contains(e.path()))
-        .cloned()
-        .collect();
-    if filtered.len() != orig.len() {
-        let p = vdb_dir.join("CONTENTS");
-        fs::write(&p, format_contents(&filtered)).map_err(|e| io_err(&p, e))?;
-        consolidate_metadata_file(&vdb_dir)?;
-    }
-    Ok(())
+    patterns
 }
 
 fn find_slot_instances(
@@ -683,15 +697,6 @@ fn ensure_required_meta(meta_dir: &Path, cpv: &Cpv, slot: &str) -> Result<(), Me
     Ok(())
 }
 
-fn read_vdb_contents(vdb_dir: &Path) -> Result<Vec<ContentsEntry>, MergeError> {
-    let p = vdb_dir.join("CONTENTS");
-    match fs::read_to_string(&p) {
-        Ok(text) => parse_contents(&text),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(io_err(&p, e)),
-    }
-}
-
 fn resolve_defined_phases(meta_dir: &Path, hint: &[String]) -> Vec<String> {
     if let Some(raw) = read_trimmed(&meta_dir.join("DEFINED_PHASES")) {
         let parsed: Vec<String> = raw
@@ -748,34 +753,6 @@ fn read_trimmed(path: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-}
-
-fn strip_root_rel(root: &Path, path: &Path) -> String {
-    format!(
-        "/{}",
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .trim_start_matches('/')
-    )
-}
-
-fn remove_dir_all_writable(dir: &Path) -> Result<(), MergeError> {
-    fn make_writable(p: &Path) {
-        let _ = fs::set_permissions(p, Permissions::from_mode(0o700));
-        if let Ok(rd) = fs::read_dir(p) {
-            for entry in rd.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    make_writable(&entry.path());
-                }
-            }
-        }
-    }
-    if fs::symlink_metadata(dir).is_err() {
-        return Ok(());
-    }
-    make_writable(dir);
-    fs::remove_dir_all(dir).map_err(|e| io_err(dir, e))
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> MergeError {

@@ -13,6 +13,7 @@
 
 mod fetch_bridge;
 mod state;
+mod tasks;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,8 +35,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
-    HostMetrics, HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg, parse_jobs_flag,
-    portage_tmpdir_for_pkg, portage_tmpdir_override, scan_ebuild_checkreqs_memory,
+    HostMetrics, HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg,
+    portage_tmpdir_override, scan_ebuild_checkreqs_memory,
 };
 use crate::emerge_log::{EmergeLog, format_wave_args};
 use crate::jobserver::FifoJobserver;
@@ -48,9 +49,12 @@ use crate::seam::{
 use fetch_bridge::{resolve_fetch_manifest, spawn_fetch_unit};
 use state::{
     ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, LoopEvent, MergeTaskResult,
-    WaveState, build_merged_summaries, build_task_for, collect_build_candidates, emit,
-    handle_build_result, handle_fetch_result, handle_merge_result, release_active_build,
-    select_merge_candidate, spawn_merge_or_unmerge,
+    WaveState, collect_build_candidates, emit, handle_build_result, handle_fetch_result,
+    handle_merge_result, release_active_build, select_merge_candidate,
+};
+use tasks::{
+    build_merged_summaries, build_task_for, default_admission_config, jobserver_capacity,
+    spawn_merge_or_unmerge,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(25);
@@ -289,7 +293,10 @@ impl Scheduler {
         }
 
         // Phase 1: Batch upfront pkg_pretend ONLY for ebuilds declaring "pretend".
-        if self.run_pretend_batch(wave, &mut state, &svc).await {
+        if self
+            .run_pretend_batch(wave, &data.vdb, &mut state, &svc)
+            .await
+        {
             if let Some(log) = &svc.emerge_log {
                 log.log_wave_end(false);
             }
@@ -542,7 +549,7 @@ impl Scheduler {
                                         using_jobserver,
                                     },
                                 );
-                                let task = build_task_for(node, self.options.run_tests);
+                                let task = build_task_for(node, &data.vdb, self.options.run_tests);
                                 let runner = Arc::clone(&svc.runner);
                                 let btx = tx.clone();
                                 let handle = tokio::spawn(async move {
@@ -662,11 +669,15 @@ impl Scheduler {
         }
 
         // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog),
-        // running even when aborted if >= 1 package merged so preserved-libs / CONFIG_PROTECT
-        // notices are always surfaced.
+        // running whenever >= 1 merge or unmerge finished so elog / preserved-libs /
+        // CONFIG_PROTECT notices are always surfaced.
         let merged_summaries =
             build_merged_summaries(wave, &state, self.options.oneshot, svc.world_targets);
-        let finalize_res = if !merged_summaries.is_empty() {
+        let any_unmerged = state
+            .reports
+            .iter()
+            .any(|r| matches!(r, Some(rep) if rep.outcome == ExecItemOutcome::Unmerged));
+        let finalize_res = if !merged_summaries.is_empty() || any_unmerged {
             let _guard = merge_mutex.lock().await;
             svc.merger.finalize_wave(&merged_summaries).await
         } else {
@@ -696,43 +707,44 @@ impl Scheduler {
     async fn run_pretend_batch(
         &self,
         wave: &CompiledWave,
+        vdb: &mortis_store::vdb::VdbIndex,
         state: &mut WaveState,
         svc: &WaveServices<'_>,
     ) -> bool {
         let pretend_indices: Vec<usize> = wave
             .nodes
             .iter()
-            .filter(|node| {
-                node.action.kind == ActionKind::Ebuild
-                    && node.action.defined_phases.iter().any(|p| p == "pretend")
+            .filter(|n| {
+                n.action.kind == ActionKind::Ebuild
+                    && n.action.defined_phases.iter().any(|p| p == "pretend")
             })
-            .map(|node| node.index)
+            .map(|n| n.index)
             .collect();
         if pretend_indices.is_empty() {
             return false;
         }
 
         let t0 = Instant::now();
-        emit(
-            svc.sink.as_deref(),
-            &ExecEvent::PretendStarted {
-                count: pretend_indices.len(),
-            },
-        );
+        let ev_start = ExecEvent::PretendStarted {
+            count: pretend_indices.len(),
+        };
+        emit(svc.sink.as_deref(), &ev_start);
         let sem = Arc::new(Semaphore::new(self.options.jobs.max(1)));
         let mut set: JoinSet<(usize, Result<(), ExecError>, u64)> = JoinSet::new();
         for idx in pretend_indices {
             if self.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let sem = Arc::clone(&sem);
-            let runner = Arc::clone(&svc.runner);
-            let task = build_task_for(&wave.nodes[idx], self.options.run_tests);
+            let (sem, runner) = (Arc::clone(&sem), Arc::clone(&svc.runner));
+            let task = build_task_for(&wave.nodes[idx], vdb, self.options.run_tests);
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await;
                 let p0 = Instant::now();
-                let res = runner.pretend(&task).await;
-                (idx, res, p0.elapsed().as_millis() as u64)
+                (
+                    idx,
+                    runner.pretend(&task).await,
+                    p0.elapsed().as_millis() as u64,
+                )
             });
         }
 
@@ -752,12 +764,10 @@ impl Scheduler {
                 state.cascade_skip_dependents(wave, idx);
             }
         }
-        emit(
-            svc.sink.as_deref(),
-            &ExecEvent::PretendFinished {
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-            },
-        );
+        let ev_done = ExecEvent::PretendFinished {
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        };
+        emit(svc.sink.as_deref(), &ev_done);
 
         if self.cancel.load(Ordering::Relaxed) {
             state.skip_remaining(wave, "aborted by signal");
@@ -768,26 +778,5 @@ impl Scheduler {
             return true;
         }
         false
-    }
-}
-
-fn default_admission_config(options: &ExecOptions, data: &SolverData) -> AdmissionConfig {
-    let portage_tmpdir = portage_tmpdir_for_pkg(&data.config, "", "0", None);
-    AdmissionConfig {
-        max_jobs: options.jobs.max(1),
-        load_average: options.load_average,
-        portage_tmpdir,
-        ..AdmissionConfig::default()
-    }
-}
-
-fn jobserver_capacity(options: &ExecOptions, data: &SolverData) -> usize {
-    let host_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if let Some(makeopts_jobs) = data.config.var("MAKEOPTS").and_then(parse_jobs_flag) {
-        makeopts_jobs.max(1)
-    } else {
-        host_cores.max(options.jobs.max(1))
     }
 }

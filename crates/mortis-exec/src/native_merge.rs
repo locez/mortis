@@ -453,6 +453,8 @@ mod tests {
             config_protect_mask: Vec::new(),
             collision_ignore: Vec::new(),
             xattr_exclude: Vec::new(),
+            install_mask: Vec::new(),
+            has_user_bashrc: false,
             features: mortis_merge::MergeFeatures::default(),
         };
         // Point python_bin to a non-existent binary: proves zero-hook merge NEVER spawns Python!

@@ -309,12 +309,65 @@ fn format_event_line(event: &ExecEvent<'_>, style: Style) -> Option<String> {
         ExecEvent::MergeFinished { item } | ExecEvent::UnmergeFinished { item } => {
             Some(item_line(item, style))
         }
-        ExecEvent::Notice { message } => Some(format!(
-            "{} {}",
-            style.paint("33;1", "!!!"),
-            style.paint("33", message)
-        )),
+        ExecEvent::Notice { message } => Some(format_notice(message, style)),
         _ => None,
+    }
+}
+
+fn format_notice(message: &str, style: Style) -> String {
+    if message.starts_with("Messages for ")
+        && let Some((header, body)) = message.split_once('\n')
+    {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "{} {}",
+            style.paint("32;1", ">>>"),
+            style.paint("1", header)
+        ));
+        for line in body.lines() {
+            lines.push(format_elog_body_line(line, style));
+        }
+        return lines.join("\n");
+    }
+    if message.starts_with("recorded ") && message.ends_with(" in @world") {
+        return format!(
+            "{} {}",
+            style.paint("32;1", ">>>"),
+            style.paint("32", message)
+        );
+    }
+    format!(
+        "{} {}",
+        style.paint("33;1", "!!!"),
+        style.paint("33", message)
+    )
+}
+
+fn format_elog_body_line(line: &str, style: Style) -> String {
+    let Some(after_star) = line.strip_prefix("  * ") else {
+        return line.to_owned();
+    };
+    let (tag, text) = match after_star.split_once(' ') {
+        Some((t, rest)) if t.starts_with('[') && t.ends_with(']') => (t, Some(rest)),
+        None if after_star.starts_with('[') && after_star.ends_with(']') => (after_star, None),
+        _ => return format!("  {} {after_star}", style.paint("32;1", "*")),
+    };
+    let (star_code, tag_code, text_code) = match tag {
+        "[WARN]" | "[QA]" => ("33;1", "33;1", Some("33")),
+        "[ERROR]" => ("31;1", "31;1", Some("31")),
+        _ => ("32;1", "2", None),
+    };
+    let star = style.paint(star_code, "*");
+    let styled_tag = style.paint(tag_code, tag);
+    match text {
+        Some(rest) => {
+            let styled_rest = match text_code {
+                Some(code) => style.paint(code, rest),
+                None => rest.to_owned(),
+            };
+            format!("  {star} {styled_tag} {styled_rest}")
+        }
+        None => format!("  {star} {styled_tag}"),
     }
 }
 

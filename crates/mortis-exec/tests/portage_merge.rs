@@ -408,6 +408,8 @@ fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
         config_protect_mask: Vec::new(),
         collision_ignore: Vec::new(),
         xattr_exclude: Vec::new(),
+        install_mask: Vec::new(),
+        has_user_bashrc: false,
         features: MergeFeatures::default(),
     };
     let daemon = PortageMergeProvider::new(PortageMergeConfig {

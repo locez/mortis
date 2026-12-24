@@ -11,6 +11,8 @@ pub mod archive;
 pub mod collision;
 pub mod elf;
 pub mod fs_ops;
+pub mod mask;
+mod preserved;
 pub mod protect;
 mod sys_unix;
 pub mod transaction;
@@ -41,6 +43,16 @@ pub struct MergeFeatures {
     pub noclean: bool,
     /// `NOCONFMEM` / `--noconfmem`: disable `/var/lib/portage/config` deduplication.
     pub noconfmem: bool,
+    /// `FEATURES=sfperms`: strip world/group read bits on SUID/SGID files.
+    pub sfperms: bool,
+    /// `FEATURES=nodoc`: mask `<EPREFIX>/usr/share/doc` before collision check.
+    pub nodoc: bool,
+    /// `FEATURES=noman`: mask `<EPREFIX>/usr/share/man` before collision check.
+    pub noman: bool,
+    /// `FEATURES=noinfo`: mask `<EPREFIX>/usr/share/info` before collision check.
+    pub noinfo: bool,
+    /// True when `!binpkg-docompress || !binpkg-dostrip` requires `instprep`.
+    pub needs_instprep: bool,
 }
 
 impl Default for MergeFeatures {
@@ -53,6 +65,11 @@ impl Default for MergeFeatures {
             config_protect_if_modified: true,
             noclean: false,
             noconfmem: false,
+            sfperms: false,
+            nodoc: false,
+            noman: false,
+            noinfo: false,
+            needs_instprep: false,
         }
     }
 }
@@ -78,6 +95,10 @@ pub struct MergeConfig {
     pub collision_ignore: Vec<String>,
     /// `PORTAGE_XATTR_EXCLUDE` glob patterns.
     pub xattr_exclude: Vec<String>,
+    /// Resolved `INSTALL_MASK` patterns (plus `nodoc`/`noman`/`noinfo` paths).
+    pub install_mask: Vec<String>,
+    /// True when `<config_root>/etc/portage/bashrc` exists and must fire hooks.
+    pub has_user_bashrc: bool,
     /// Active merge feature flags.
     pub features: MergeFeatures,
 }
@@ -135,6 +156,25 @@ impl MergeConfig {
             .unwrap_or_default();
 
         let has = |feat: &str| config.features.contains(feat);
+        let (nodoc, noman, noinfo) = (has("nodoc"), has("noman"), has("noinfo"));
+        let mut install_mask: Vec<String> = config
+            .vars
+            .get("INSTALL_MASK")
+            .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let eprefix_clean = eprefix.trim_matches('/');
+        for (enabled, sub) in [(noman, "man"), (noinfo, "info"), (nodoc, "doc")] {
+            if enabled {
+                let p = if eprefix_clean.is_empty() {
+                    format!("/usr/share/{sub}")
+                } else {
+                    format!("/{eprefix_clean}/usr/share/{sub}")
+                };
+                install_mask.push(p);
+            }
+        }
+        let has_user_bashrc = config_root.join("etc/portage/bashrc").is_file();
+
         let features = MergeFeatures {
             preserve_libs: has("preserve-libs"),
             collision_protect: has("collision-protect"),
@@ -146,6 +186,11 @@ impl MergeConfig {
                 .vars
                 .get("NOCONFMEM")
                 .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0"),
+            sfperms: has("sfperms"),
+            nodoc,
+            noman,
+            noinfo,
+            needs_instprep: !has("binpkg-docompress") || !has("binpkg-dostrip"),
         };
 
         Self {
@@ -158,6 +203,8 @@ impl MergeConfig {
             config_protect_mask,
             collision_ignore,
             xattr_exclude,
+            install_mask,
+            has_user_bashrc,
             features,
         }
     }
@@ -263,15 +310,19 @@ pub struct MergeResult {
 /// Ebuild bash lifecycle hook phases invoked around filesystem merges/unmerges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhaseKind {
+    /// `pkg_pretend` (binary package pre-merge validation before touching `/`).
+    Pretend,
+    /// `instprep` (compress/strip preparation when `!binpkg-docompress || !binpkg-dostrip`).
+    Instprep,
     /// `pkg_setup` (for binary packages prior to merge).
     Setup,
     /// `pkg_preinst` (before merging files into `ROOT`).
     Preinst,
     /// `pkg_postinst` (after VDB commit; non-fatal in Portage).
     Postinst,
-    /// `pkg_prerm` (before unmerging files).
+    /// `pkg_prerm` (before unmerging files; non-fatal in Portage).
     Prerm,
-    /// `pkg_postrm` (after unmerging files, before deleting old VDB dir).
+    /// `pkg_postrm` (after unmerging files, before deleting old VDB dir; non-fatal).
     Postrm,
 }
 
@@ -279,6 +330,8 @@ impl PhaseKind {
     /// Portage phase name matching `DEFINED_PHASES`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Pretend => "pretend",
+            Self::Instprep => "instprep",
             Self::Setup => "setup",
             Self::Preinst => "preinst",
             Self::Postinst => "postinst",
@@ -409,9 +462,13 @@ mod tests {
             "PORTAGE_XATTR_EXCLUDE".into(),
             "btrfs.* security.evm".into(),
         );
+        cfg.vars.insert("INSTALL_MASK".into(), "*.la".into());
         cfg.features.insert("preserve-libs".into());
         cfg.features.insert("collision-protect".into());
         cfg.features.insert("xattr".into());
+        cfg.features.insert("sfperms".into());
+        cfg.features.insert("nodoc".into());
+        cfg.features.insert("binpkg-docompress".into());
 
         let m = MergeConfig::from_portage_config(&cfg);
         assert_eq!(m.root, PathBuf::from("/mnt/root"));
@@ -422,7 +479,10 @@ mod tests {
         assert_eq!(m.config_protect_mask, vec!["/etc/env.d", "/etc/gconf"]);
         assert_eq!(m.collision_ignore.len(), 2);
         assert_eq!(m.xattr_exclude.len(), 2);
+        assert_eq!(m.install_mask, vec!["*.la", "/usr/share/doc"]);
+        assert!(!m.has_user_bashrc);
         assert!(m.features.preserve_libs && m.features.collision_protect && m.features.xattr);
-        assert!(!m.features.protect_owned && !m.features.noconfmem);
+        assert!(m.features.sfperms && m.features.nodoc && m.features.needs_instprep);
+        assert!(!m.features.protect_owned && !m.features.noconfmem && !m.features.noman);
     }
 }

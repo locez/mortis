@@ -615,6 +615,8 @@ fn collision_merged_usr_ignore_protect_and_preserved_lib_handoff() {
         config_protect_mask: Vec::new(),
         collision_ignore: vec!["*.py[co]".into(), "/usr/share/ignored".into()],
         xattr_exclude: Vec::new(),
+        install_mask: Vec::new(),
+        has_user_bashrc: false,
         features: MergeFeatures::default(),
     };
 

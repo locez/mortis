@@ -95,6 +95,8 @@ pub struct BuildTask {
     pub defined_phases: Vec<String>,
     /// Whether `src_test` should run for this package.
     pub run_tests: bool,
+    /// Installed versions in the same `(category/package, base_slot)` (`REPLACING_VERSIONS`).
+    pub replacing_versions: Vec<String>,
 }
 
 /// Per-job environment overrides computed by the admission controller and FIFO

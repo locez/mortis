@@ -1,0 +1,521 @@
+//! Lifecycle hook & elog integration tests for `mortis-exec`:
+//! - `BuildTask.replacing_versions` populated from VDB (same CPN + base slot)
+//!   and passed via `REPLACING_VERSIONS` env var to `ebuild` (`pretend` + `build`)
+//! - `Scheduler` calling `finalize_wave` for standalone unmerge waves
+//! - Real Portage 3.0.83: `prerm -> postrm` `${T}` handoff, non-fatal `postrm`,
+//!   `SANDBOX_LOG` under `${T}`, `elog`/`ewarn` drained into `finalize_wave`
+//!   notices (zero ANSI, no swallowed output), and standalone unmerge `elog`!
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use mortis_exec::admission::{AdmissionConfig, HostProbe};
+use mortis_exec::native_merge::NativeMergeProvider;
+use mortis_exec::portage_merge::{PortageMergeConfig, PortageMergeProvider};
+use mortis_exec::portage_runner::{PortageBuildRunner, PortageRunnerConfig};
+use mortis_exec::scheduler::Scheduler;
+use mortis_exec::seam::{
+    BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, ExecEvent,
+    ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, StagedBuild,
+};
+use mortis_kernel::Capabilities;
+use mortis_merge::{MergeConfig, MergeFeatures};
+use mortis_plan::{ActionKind, ExecOptions};
+use mortis_pms::{Cpn, Cpv, Slot};
+use mortis_store::vdb::{VdbIndex, VdbPkg};
+
+use common::{StaticProbe, action, ample_metrics, empty_solver_data, plan, rt, temp_dir};
+
+fn has_python_portage() -> bool {
+    Command::new("python3")
+        .args(["-c", "import portage"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn dummy_vdb_pkg(cpv: &str, slot: &str) -> VdbPkg {
+    let parsed: Cpv = cpv.parse().unwrap();
+    let cpn: Cpn = parsed.cpn();
+    let slot: Slot = slot.parse().unwrap();
+    VdbPkg {
+        cpv: parsed,
+        cpn,
+        slot,
+        eapi: "8".into(),
+        repo: "gentoo".into(),
+        depend: String::new(),
+        rdepend: String::new(),
+        bdepend: String::new(),
+        idepend: String::new(),
+        pdepend: String::new(),
+        license: String::new(),
+        keywords: Vec::new(),
+        use_enabled: BTreeSet::new(),
+        iuse: Vec::new(),
+        iuse_effective: None,
+        counter: 1,
+        build_time: 0,
+        build_id: None,
+        binpkg_md5: None,
+        size: 0,
+        defined_phases: Vec::new(),
+        restrict: String::new(),
+        properties: String::new(),
+    }
+}
+
+#[derive(Default)]
+struct RecordingRunner {
+    pretend_tasks: Mutex<Vec<BuildTask>>,
+    build_tasks: Mutex<Vec<BuildTask>>,
+}
+
+impl BuildRunner for RecordingRunner {
+    fn pretend<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async move {
+            self.pretend_tasks.lock().unwrap().push(task.clone());
+            Ok(())
+        })
+    }
+
+    fn build<'a>(
+        &'a self,
+        task: &'a BuildTask,
+        _opts: &'a BuildEnv,
+    ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
+        Box::pin(async move {
+            self.build_tasks.lock().unwrap().push(task.clone());
+            Ok(StagedBuild {
+                cpv: task.cpv.clone(),
+                slot: task.slot.clone(),
+                ebuild_path: task.ebuild_path.clone(),
+                image_dir: None,
+                build_dir: None,
+                log_path: None,
+                elapsed_ms: 1,
+            })
+        })
+    }
+
+    fn clean<'a>(&'a self, _task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct StubMerger {
+    finalize_calls: AtomicUsize,
+    finalize_notices: Vec<String>,
+}
+
+impl MergeProvider for StubMerger {
+    fn merge_ebuild<'a>(
+        &'a self,
+        _staged: &'a StagedBuild,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        Box::pin(async { Ok(MergeOutcome::default()) })
+    }
+
+    fn merge_binpkg<'a>(
+        &'a self,
+        _task: &'a BinpkgMergeTask,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        Box::pin(async { Ok(MergeOutcome::default()) })
+    }
+
+    fn unmerge<'a>(
+        &'a self,
+        _cpv: &'a str,
+        _reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), ExecError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn finalize_wave<'a>(
+        &'a self,
+        _merged: &'a [MergedSummary],
+    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
+        Box::pin(async move {
+            self.finalize_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.finalize_notices.clone())
+        })
+    }
+}
+
+#[derive(Default)]
+struct NoticeCollector(Mutex<Vec<String>>);
+
+impl ExecEventSink for NoticeCollector {
+    fn event(&self, event: &ExecEvent<'_>) {
+        if let ExecEvent::Notice { message } = event {
+            self.0.lock().unwrap().push((*message).to_owned());
+        }
+    }
+}
+
+fn scheduler_caps(
+    runner: Arc<dyn BuildRunner>,
+    merger: Arc<dyn MergeProvider>,
+    sink: Arc<dyn ExecEventSink>,
+) -> Capabilities {
+    let mut caps = Capabilities::default();
+    caps.provide(runner).unwrap();
+    caps.provide(merger).unwrap();
+    caps.provide(sink).unwrap();
+    caps.provide(StaticProbe::new(ample_metrics()) as Arc<dyn HostProbe>)
+        .unwrap();
+    caps.provide(AdmissionConfig::default()).unwrap();
+    caps
+}
+
+#[test]
+fn build_task_replacing_versions_populated_from_vdb_and_exported_to_ebuild() {
+    let dir = temp_dir("replacing-vers");
+    let ebuild = dir.join("up-1.5.ebuild");
+    fs::write(&ebuild, "EAPI=8\nSLOT=0/3\n").unwrap();
+
+    let mut data = empty_solver_data();
+    data.vdb = VdbIndex::from_packages(vec![
+        dummy_vdb_pkg("app-misc/up-1.1", "0/2"),
+        dummy_vdb_pkg("app-misc/up-1.0", "0/1"),
+        dummy_vdb_pkg("app-misc/up-2.0", "2"),
+    ]);
+
+    let mut act = action(ActionKind::Ebuild, "app-misc/up-1.5");
+    act.slot = "0/3".into();
+    act.ebuild_path = Some(ebuild);
+    act.defined_phases = vec!["pretend".into(), "install".into()];
+    let p = plan(vec![act]);
+
+    let runner = Arc::new(RecordingRunner::default());
+    let merger = Arc::new(StubMerger {
+        finalize_calls: AtomicUsize::new(0),
+        finalize_notices: Vec::new(),
+    });
+    let sink = Arc::new(NoticeCollector::default());
+    let caps = scheduler_caps(Arc::clone(&runner) as Arc<dyn BuildRunner>, merger, sink);
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 2,
+            fetch_jobs: 2,
+            ..ExecOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let report = rt().block_on(sched.run(&data, &p, &caps)).unwrap();
+    assert!(report.is_success());
+
+    let pretend = runner.pretend_tasks.lock().unwrap().clone();
+    let built = runner.build_tasks.lock().unwrap().clone();
+    assert_eq!(pretend.len(), 1);
+    assert_eq!(built.len(), 1);
+    assert_eq!(pretend[0].replacing_versions, vec!["1.0", "1.1"]);
+    assert_eq!(built[0].replacing_versions, vec!["1.0", "1.1"]);
+
+    // Verify PortageBuildRunner passes REPLACING_VERSIONS env var to fake `ebuild`.
+    let fake_bin = dir.join("fake-ebuild.sh");
+    let env_log = dir.join("env.log");
+    fs::write(
+        &fake_bin,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$2\" \"$REPLACING_VERSIONS\" >> \"{}\"\n",
+            env_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_bin, Permissions::from_mode(0o755)).unwrap();
+
+    let real_runner = PortageBuildRunner::new(PortageRunnerConfig {
+        ebuild_bin: fake_bin,
+        config_root: dir.join("cfg"),
+        root: dir.join("root"),
+        portage_tmpdir: dir.join("tmp"),
+        log_dir: dir.join("logs"),
+        portage_config: None,
+    });
+    let runtime = rt();
+    runtime.block_on(real_runner.pretend(&pretend[0])).unwrap();
+    runtime
+        .block_on(real_runner.build(&built[0], &BuildEnv::default()))
+        .unwrap();
+    let lines = fs::read_to_string(&env_log).unwrap();
+    assert!(lines.contains("pretend|1.0 1.1"), "got: {lines}");
+    assert!(lines.contains("clean|1.0 1.1"), "got: {lines}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scheduler_invokes_finalize_wave_for_standalone_unmerge() {
+    let p = plan(vec![action(ActionKind::Uninstall, "app-misc/old-1.0")]);
+    let runner = Arc::new(RecordingRunner::default());
+    let merger = Arc::new(StubMerger {
+        finalize_calls: AtomicUsize::new(0),
+        finalize_notices: vec!["Messages for app-misc/old-1.0:\n  * [LOG] unmerged!".into()],
+    });
+    let sink = Arc::new(NoticeCollector::default());
+    let caps = scheduler_caps(
+        runner,
+        Arc::clone(&merger) as Arc<dyn MergeProvider>,
+        Arc::clone(&sink) as Arc<dyn ExecEventSink>,
+    );
+    let sched = Scheduler::new(ExecOptions::default(), Arc::new(AtomicBool::new(false)));
+    let rep = rt()
+        .block_on(sched.run(&empty_solver_data(), &p, &caps))
+        .unwrap();
+    assert!(rep.is_success());
+    assert_eq!(merger.finalize_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("unmerged!"))
+    );
+}
+
+#[test]
+fn real_portage_prerm_postrm_t_handoff_elog_and_standalone_unmerge() {
+    if !has_python_portage() {
+        eprintln!("skipping real Portage lifecycle hook test (python3 portage not installed)");
+        return;
+    }
+
+    let dir = temp_dir("real-portage");
+    let cfg_root = dir.join("cfg");
+    let root = dir.join("root");
+    let tmpdir = dir.join("tmp");
+    let main_repo = dir.join("main-repo");
+    fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
+    fs::create_dir_all(root.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(&tmpdir).unwrap();
+    fs::create_dir_all(main_repo.join("profiles")).unwrap();
+    fs::create_dir_all(main_repo.join("metadata")).unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    )
+    .unwrap();
+    fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/make.conf"),
+        format!(
+            "PORTAGE_TMPDIR=\"{}\"\n\
+             DISTDIR=\"{}\"\n\
+             PKGDIR=\"{}\"\n\
+             PORTAGE_ELOG_SYSTEM=\"echo\"\n\
+             PORTAGE_ELOG_CLASSES=\"log warn error qa\"\n\
+             FEATURES=\"-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox\"\n",
+            tmpdir.display(),
+            dir.join("dist").display(),
+            dir.join("pkgs").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/repos.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = {}\n",
+            main_repo.display()
+        ),
+    )
+    .unwrap();
+    fs::write(main_repo.join("profiles/repo_name"), "gentoo\n").unwrap();
+    fs::write(main_repo.join("profiles/categories"), "app-misc\n").unwrap();
+    fs::write(
+        main_repo.join("metadata/layout.conf"),
+        "masters =\nthin-manifests = true\n",
+    )
+    .unwrap();
+
+    let stage_ebuild = |pf: &str, ebuild_body: &str, phases: &str| {
+        let pkg_dir = main_repo.join("app-misc/lifehook");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let repo_ebuild = pkg_dir.join(format!("{pf}.ebuild"));
+        fs::write(&repo_ebuild, ebuild_body).unwrap();
+
+        let bdir = tmpdir.join(format!("work-{pf}"));
+        let img = bdir.join("image");
+        let bi = bdir.join("build-info");
+        fs::create_dir_all(img.join("usr/bin")).unwrap();
+        fs::create_dir_all(&bi).unwrap();
+        fs::write(img.join("usr/bin/lifehook"), format!("{pf}\n")).unwrap();
+        for (k, v) in [
+            ("CATEGORY", "app-misc"),
+            ("PF", pf),
+            ("SLOT", "0"),
+            ("EAPI", "8"),
+            ("DEFINED_PHASES", phases),
+        ] {
+            fs::write(bi.join(k), format!("{v}\n")).unwrap();
+        }
+        fs::write(bi.join(format!("{pf}.ebuild")), ebuild_body).unwrap();
+        StagedBuild {
+            cpv: format!("app-misc/{pf}"),
+            slot: "0".into(),
+            ebuild_path: repo_ebuild,
+            image_dir: Some(img),
+            build_dir: Some(bdir),
+            log_path: None,
+            elapsed_ms: 1,
+        }
+    };
+
+    let merge_cfg = MergeConfig {
+        root: root.clone(),
+        eroot: root.clone(),
+        config_root: cfg_root.clone(),
+        vdb_dir: root.join("var/db/pkg"),
+        tmpdir: tmpdir.clone(),
+        config_protect: vec!["/etc".into()],
+        config_protect_mask: Vec::new(),
+        collision_ignore: Vec::new(),
+        xattr_exclude: Vec::new(),
+        install_mask: Vec::new(),
+        has_user_bashrc: false,
+        features: MergeFeatures::default(),
+    };
+    let daemon = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: PathBuf::from("python3"),
+        config_root: cfg_root,
+        root: root.clone(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let provider = Arc::new(NativeMergeProvider::new(
+        merge_cfg,
+        daemon,
+        None,
+        BTreeMap::new(),
+        false,
+    ));
+    let runtime = rt();
+
+    // 1. Fresh install v1.0: verify SANDBOX_LOG under ${T} + elog/ewarn drained in finalize_wave.
+    let ebuild_v1 = r#"EAPI=8
+DESCRIPTION="lifecycle hook parity test"
+SLOT="0"
+KEYWORDS="amd64 arm64"
+pkg_preinst() {
+    case "${SANDBOX_LOG}" in
+        "${T}"/*) printf 'sandbox-ok\n' > "${ROOT}/sandbox.check" ;;
+        *) die "SANDBOX_LOG not under T: ${SANDBOX_LOG}" ;;
+    esac
+}
+pkg_postinst() {
+    elog "postinst-hello-1.0"
+    ewarn "postinst-warn-1.0"
+}
+pkg_prerm() {
+    printf 'from-prerm-1.0' > "${T}/handoff.txt" || die
+    elog "prerm-1.0-ok"
+}
+pkg_postrm() {
+    cat "${T}/handoff.txt" > "${ROOT}/handoff.verified" || die "missing T handoff"
+    ewarn "postrm-nonfatal-warn"
+    die "intentional nonfatal postrm error"
+}
+"#;
+    let s1 = stage_ebuild("lifehook-1.0", ebuild_v1, "preinst postinst prerm postrm");
+    let out1 = runtime.block_on(provider.merge_ebuild(&s1)).unwrap();
+    assert!(
+        out1.notices.is_empty(),
+        "unexpected notices: {:?}",
+        out1.notices
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sandbox.check"))
+            .unwrap()
+            .trim(),
+        "sandbox-ok"
+    );
+
+    let wave1_notices = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let joined1 = wave1_notices.join("\n");
+    assert!(
+        joined1.contains("Messages for app-misc/lifehook-1.0:")
+            && joined1.contains("[LOG] postinst-hello-1.0")
+            && joined1.contains("[WARN] postinst-warn-1.0"),
+        "expected drained elog/ewarn notices, got: {joined1:?}"
+    );
+    assert!(
+        !joined1.contains("\x1b["),
+        "notices must not contain ANSI escapes"
+    );
+    // Second finalize_wave must NOT re-emit already drained messages.
+    let wave1_again = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    assert!(
+        !wave1_again.join("\n").contains("postinst-hello-1.0"),
+        "elog queue must be drained after finalize_wave"
+    );
+
+    // 2. Upgrade 1.0 -> 2.0: old prerm->postrm shares ${T}, failing postrm is non-fatal!
+    let ebuild_v2 = r#"EAPI=8
+DESCRIPTION="lifecycle hook parity test v2"
+SLOT="0"
+KEYWORDS="amd64 arm64"
+pkg_prerm() {
+    printf 'unmerge-2.0-ok' > "${T}/u.txt" || die
+}
+pkg_postrm() {
+    cat "${T}/u.txt" > "${ROOT}/unmerge-handoff.verified" || die
+    elog "standalone-unmerge-elog"
+}
+"#;
+    let s2 = stage_ebuild("lifehook-2.0", ebuild_v2, "prerm postrm");
+    let out2 = runtime.block_on(provider.merge_ebuild(&s2)).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("handoff.verified")).unwrap(),
+        "from-prerm-1.0"
+    );
+    assert!(
+        out2.notices
+            .iter()
+            .any(|n| n.contains("pkg_postrm") && n.contains("app-misc/lifehook-1.0")),
+        "expected non-fatal postrm notice, got: {:?}",
+        out2.notices
+    );
+    assert!(!root.join("var/db/pkg/app-misc/lifehook-1.0").exists());
+    assert!(
+        root.join("var/db/pkg/app-misc/lifehook-2.0/metadata")
+            .is_file()
+    );
+
+    let wave2_notices = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let joined2 = wave2_notices.join("\n");
+    assert!(
+        joined2.contains("prerm-1.0-ok") && joined2.contains("postrm-nonfatal-warn"),
+        "expected old prerm/postrm elogs in finalize_wave, got: {joined2:?}"
+    );
+
+    // 3. Standalone unmerge via Scheduler surfaces unmerge elog via finalize_wave.
+    let unmerge_plan = plan(vec![action(ActionKind::Uninstall, "app-misc/lifehook-2.0")]);
+    let sink = Arc::new(NoticeCollector::default());
+    let caps = scheduler_caps(
+        Arc::new(RecordingRunner::default()),
+        Arc::clone(&provider) as Arc<dyn MergeProvider>,
+        Arc::clone(&sink) as Arc<dyn ExecEventSink>,
+    );
+    let sched = Scheduler::new(ExecOptions::default(), Arc::new(AtomicBool::new(false)));
+    let urep = runtime
+        .block_on(sched.run(&empty_solver_data(), &unmerge_plan, &caps))
+        .unwrap();
+    assert!(urep.is_success());
+    assert_eq!(
+        fs::read_to_string(root.join("unmerge-handoff.verified")).unwrap(),
+        "unmerge-2.0-ok"
+    );
+    assert!(!root.join("var/db/pkg/app-misc/lifehook-2.0").exists());
+    let emitted = sink.0.lock().unwrap().join("\n");
+    assert!(
+        emitted.contains("standalone-unmerge-elog"),
+        "expected standalone unmerge elog in ExecEvent::Notice, got: {emitted:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

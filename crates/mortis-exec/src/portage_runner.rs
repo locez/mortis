@@ -179,6 +179,9 @@ impl PortageBuildRunner {
             .stderr(Stdio::from(stderr_file))
             .process_group(0)
             .kill_on_drop(true);
+        if !task.replacing_versions.is_empty() {
+            cmd.env("REPLACING_VERSIONS", task.replacing_versions.join(" "));
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -408,6 +411,7 @@ mod tests {
             repo: Some("gentoo".into()),
             defined_phases: vec!["compile".into(), "install".into()],
             run_tests: false,
+            replacing_versions: Vec::new(),
         };
         // Skips subprocess when "pretend" is absent.
         rt.block_on(runner.pretend(&task_no_pretend)).unwrap();

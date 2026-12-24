@@ -19,7 +19,8 @@ use mortis_kernel::{EffectKey, Journal};
 
 use crate::protect::{ConfMem, ConfigProtect, ProtectDecision};
 use crate::sys_unix::{
-    copy_xattrs, lchown_best_effort, mkfifo_path, set_times_nofollow, set_xattr_entries,
+    copy_xattrs, lchown_best_effort, mkfifo_path, read_xattrs, set_times_nofollow,
+    set_xattr_entries,
 };
 use crate::vdb_write::ContentsEntry;
 use crate::{MergeConfig, MergeError};
@@ -59,6 +60,8 @@ pub struct UnmergeReport {
     pub removed_dirs: usize,
     /// Files retained (modified protected configs or preserved shared libs).
     pub preserved_files: Vec<PathBuf>,
+    /// Non-fatal lifecycle notices (e.g. `pkg_prerm`/`pkg_postrm` warnings).
+    pub notices: Vec<String>,
 }
 
 struct InstallCtx<'a> {
@@ -593,25 +596,43 @@ fn install_symlink(dest: &Path, target: &Path, meta: &Metadata) -> Result<i64, M
     Ok(read_mtime_sec(dest, meta))
 }
 
-/// Applies `lchown` -> `chmod` -> PAX xattrs directly on `path` prior to same-FS `rename`.
+/// Applies only missing PAX xattrs (and mode if changed) directly on `path`
+/// prior to same-FS `rename`. Intentionally skips `lchown` because `path`
+/// already owns `meta.uid()`/`meta.gid()` and Linux `lchown(2)` strips
+/// `security.capability` (e.g. set by `pkg_preinst` / `fcaps.eclass`).
 fn apply_attrs_inplace(
     path: &Path,
     meta: &Metadata,
     extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
     cfg: &MergeConfig,
 ) -> Result<(), MergeError> {
-    lchown_best_effort(path, meta.uid(), meta.gid())?;
-    fs::set_permissions(path, Permissions::from_mode(meta.mode() & 0o7777))
-        .map_err(|e| io_err(path, e))?;
+    let target_mode = meta.mode() & 0o7777;
+    let cur_mode = fs::symlink_metadata(path)
+        .map_err(|e| io_err(path, e))?
+        .mode()
+        & 0o7777;
+    if cur_mode != target_mode {
+        fs::set_permissions(path, Permissions::from_mode(target_mode))
+            .map_err(|e| io_err(path, e))?;
+    }
     if cfg.features.xattr
         && let Some(attrs) = extra_xattrs
     {
-        set_xattr_entries(path, attrs, &cfg.xattr_exclude)?;
+        let live = read_xattrs(path, &cfg.xattr_exclude);
+        let missing: BTreeMap<String, Vec<u8>> = attrs
+            .iter()
+            .filter(|(k, _)| !live.contains_key(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !missing.is_empty() {
+            set_xattr_entries(path, &missing, &cfg.xattr_exclude)?;
+        }
     }
     Ok(())
 }
 
-/// Applies `lchown` -> `chmod` (strictly after `chown` to keep SUID/SGID) -> xattrs.
+/// Applies `lchown` -> `chmod` (strictly after `chown` to keep SUID/SGID) ->
+/// PAX xattrs first, then live `src` xattrs last so `pkg_preinst`/`fcaps` wins.
 fn apply_attrs(
     src: &Path,
     dest: &Path,
@@ -623,10 +644,10 @@ fn apply_attrs(
     fs::set_permissions(dest, Permissions::from_mode(meta.mode() & 0o7777))
         .map_err(|e| io_err(dest, e))?;
     if cfg.features.xattr {
-        copy_xattrs(src, dest, &cfg.xattr_exclude)?;
         if let Some(attrs) = extra_xattrs {
             set_xattr_entries(dest, attrs, &cfg.xattr_exclude)?;
         }
+        copy_xattrs(src, dest, &cfg.xattr_exclude)?;
     }
     Ok(())
 }
@@ -689,5 +710,66 @@ fn io_err(path: &Path, source: io::Error) -> MergeError {
     MergeError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_attrs_prefers_live_src_xattrs_over_stale_pax_xattrs() {
+        let dir = std::env::temp_dir().join(format!("mortis-xattr-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::write(&src, b"bin").unwrap();
+        fs::write(&dst, b"bin").unwrap();
+
+        let mut live = BTreeMap::new();
+        live.insert("user.fcaps".to_owned(), b"from-preinst".to_vec());
+        live.insert("user.liveonly".to_owned(), b"live-val".to_vec());
+        set_xattr_entries(&src, &live, &[]).unwrap();
+        // Skip only if filesystem does not support user.* xattrs (e.g. tmpfs without CONFIG_TMPFS_XATTR).
+        if read_xattrs(&src, &[]).get("user.fcaps").map(Vec::as_slice) != Some(b"from-preinst") {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut pax = BTreeMap::new();
+        pax.insert("user.fcaps".to_owned(), b"stale-archive".to_vec());
+        pax.insert("user.paxonly".to_owned(), b"from-archive".to_vec());
+        let cfg = MergeConfig {
+            root: dir.clone(),
+            eroot: dir.clone(),
+            config_root: dir.clone(),
+            vdb_dir: dir.join("vdb"),
+            tmpdir: dir.join("tmp"),
+            config_protect: Vec::new(),
+            config_protect_mask: Vec::new(),
+            collision_ignore: Vec::new(),
+            xattr_exclude: Vec::new(),
+            install_mask: Vec::new(),
+            has_user_bashrc: false,
+            features: crate::MergeFeatures::default(),
+        };
+        let meta = fs::symlink_metadata(&src).unwrap();
+        apply_attrs(&src, &dst, &meta, Some(&pax), &cfg).unwrap();
+
+        let got = read_xattrs(&dst, &[]);
+        assert_eq!(
+            got.get("user.fcaps").map(Vec::as_slice),
+            Some(&b"from-preinst"[..])
+        );
+        assert_eq!(
+            got.get("user.liveonly").map(Vec::as_slice),
+            Some(&b"live-val"[..])
+        );
+        assert_eq!(
+            got.get("user.paxonly").map(Vec::as_slice),
+            Some(&b"from-archive"[..])
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

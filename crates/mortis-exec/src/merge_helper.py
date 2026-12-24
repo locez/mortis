@@ -417,10 +417,30 @@ def _cmd_unmerge(portage, req):
     return True, [], None
 
 
+def _drain_elog_notices(portage):
+    from portage.elog import mod_echo
+
+    items = list(getattr(mod_echo, "_items", ()))
+    mod_echo._items = []
+    notices = []
+    for _root, key, logentries, _logfile, _binary in items:
+        lines = []
+        for phase in portage.const.EBUILD_PHASES:
+            for msgtype, msgcontent in logentries.get(phase, ()):
+                chunks = [msgcontent] if isinstance(msgcontent, str) else list(msgcontent)
+                for chunk in chunks:
+                    for part in str(chunk).splitlines():
+                        text = part.strip()
+                        if text:
+                            lines.append(f"  * [{msgtype}] {text}")
+        if lines:
+            notices.append(f"Messages for {key}:\n" + "\n".join(lines))
+    return notices
+
+
 def _cmd_finalize_wave(portage, req):
     from portage._sets import load_default_config
     from portage.util._dyn_libs.display_preserved_libs import display_preserved_libs
-    from _emerge._flush_elog_mod_echo import _flush_elog_mod_echo
     from _emerge.chk_updated_cfg_files import chk_updated_cfg_files
 
     eroot = portage.settings["EROOT"]
@@ -461,7 +481,7 @@ def _cmd_finalize_wave(portage, req):
                 if locked:
                     world_set.unlock()
 
-    _flush_elog_mod_echo()
+    notices.extend(_drain_elog_notices(portage))
 
     if vardb._plib_registry is not None:
         vardb._plib_registry.load()
@@ -539,7 +559,7 @@ def _cmd_run_phase(portage, req):
     from _emerge.EbuildPhase import EbuildPhase
 
     phase = req.get("phase")
-    if phase not in ("setup", "preinst", "postinst", "prerm", "postrm"):
+    if phase not in ("pretend", "setup", "instprep", "preinst", "postinst", "prerm", "postrm"):
         return False, [], f"unsupported phase: {phase}"
 
     cpv_in = req["cpv"]
@@ -594,7 +614,7 @@ def _cmd_run_phase(portage, req):
     portage.doebuild_environment(ebuild_path, phase, settings=settings, db=dbapi)
 
     tmp_build_dir = None
-    if is_rm or not build_dir:
+    if not build_dir:
         tmp_base = os.path.join(os.path.realpath(settings["PORTAGE_TMPDIR"]), "mortis-phase", cat)
         portage.util.ensure_dirs(tmp_base)
         tmp_build_dir = tempfile.mkdtemp(prefix=f"{pf}-{phase}-", dir=tmp_base)
@@ -603,11 +623,14 @@ def _cmd_run_phase(portage, req):
         )
         eff_build_dir = tmp_build_dir
     else:
+        portage.util.ensure_dirs(build_dir)
         eff_build_dir = build_dir
     settings["PORTAGE_BUILDDIR"] = eff_build_dir
     settings["T"] = os.path.join(eff_build_dir, "temp")
     settings["HOME"] = os.path.join(eff_build_dir, "homedir")
     settings["WORKDIR"] = os.path.join(eff_build_dir, "work")
+    settings["SANDBOX_LOG"] = os.path.join(settings["T"], "sandbox.log")
+    settings["FILESDIR"] = os.path.join(eff_build_dir, "files")
     try:
         portage.prepare_build_dirs(settings["ROOT"], settings, cleanup=False)
         if image_dir:
@@ -616,10 +639,13 @@ def _cmd_run_phase(portage, req):
             settings["ED"] = os.path.join(image_dir, eprefix).rstrip(os.sep) + os.sep if eprefix else settings["D"]
         if req.get("replacing_versions"):
             settings["REPLACING_VERSIONS"] = str(req["replacing_versions"])
+            settings.backup_changes("REPLACING_VERSIONS")
         if req.get("replaced_by_version"):
             settings["REPLACED_BY_VERSION"] = str(req["replaced_by_version"])
+            settings.backup_changes("REPLACED_BY_VERSION")
         if phase == "postinst" and vdb_dir:
             settings["PORTAGE_UPDATE_ENV"] = os.path.join(vdb_dir, "environment.bz2")
+            settings.backup_changes("PORTAGE_UPDATE_ENV")
 
         scheduler = SchedulerInterface(global_event_loop())
         if not os.path.isfile(os.path.join(settings["T"], "environment")):
@@ -644,8 +670,8 @@ def _cmd_run_phase(portage, req):
         portage.elog.elog_process(cpv_in, settings)
         if ret == os.EX_OK:
             return True, [], None
-        if phase == "postinst":
-            return True, [f"pkg_postinst reported non-zero status {ret} for {cpv_in}"], None
+        if phase in ("postinst", "prerm", "postrm"):
+            return True, [f"pkg_{phase} reported non-zero status {ret} for {cpv_in}"], None
         return False, [], f"pkg_{phase} failed with exit code {ret} for {cpv_in}"
     finally:
         if tmp_build_dir:

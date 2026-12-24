@@ -99,22 +99,25 @@ pub(crate) fn mkfifo_path(path: &Path, mode: u32) -> Result<(), MergeError> {
         .ok_or_else(|| io_err(path, io::Error::last_os_error()))
 }
 
-/// Copies xattrs from `src` to `dest`, skipping `exclude` patterns and degrading
-/// gracefully on unsupported filesystems or `EPERM`.
+/// Reads extended attributes from `path`, skipping `exclude` patterns and
+/// returning an empty map on unsupported filesystems or inaccessible paths.
 #[allow(unsafe_code)]
-pub(crate) fn copy_xattrs(src: &Path, dest: &Path, exclude: &[String]) -> Result<(), MergeError> {
-    let (c_src, c_dest) = (c_path(src)?, c_path(dest)?);
-    let (sp, dp) = (c_src.as_ptr(), c_dest.as_ptr());
+pub(crate) fn read_xattrs(path: &Path, exclude: &[String]) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let Ok(c_src) = c_path(path) else {
+        return out;
+    };
+    let sp = c_src.as_ptr();
     // SAFETY: NULL buffer + len 0 queries required xattr list size.
     let len = unsafe { libc::llistxattr(sp, ptr::null_mut(), 0) };
     if len <= 0 {
-        return Ok(());
+        return out;
     }
     let mut names = vec![0u8; len as usize];
     // SAFETY: `names` has `len` writable bytes matching the queried size.
     let n = unsafe { libc::llistxattr(sp, names.as_mut_ptr().cast(), names.len()) };
     if n <= 0 {
-        return Ok(());
+        return out;
     }
     for raw in names[..n as usize]
         .split(|&b| b == 0)
@@ -123,6 +126,9 @@ pub(crate) fn copy_xattrs(src: &Path, dest: &Path, exclude: &[String]) -> Result
         if exclude.iter().any(|pat| glob_match(pat.as_bytes(), raw)) {
             continue;
         }
+        let Ok(name_str) = std::str::from_utf8(raw) else {
+            continue;
+        };
         let Ok(c_name) = CString::new(raw) else {
             continue;
         };
@@ -143,9 +149,19 @@ pub(crate) fn copy_xattrs(src: &Path, dest: &Path, exclude: &[String]) -> Result
             continue;
         }
         val.truncate(got as usize);
-        set_one_xattr(dest, dp, np, &val)?;
+        out.insert(name_str.to_owned(), val);
     }
-    Ok(())
+    out
+}
+
+/// Copies xattrs from `src` to `dest`, skipping `exclude` patterns and degrading
+/// gracefully on unsupported filesystems or `EPERM`.
+pub(crate) fn copy_xattrs(src: &Path, dest: &Path, exclude: &[String]) -> Result<(), MergeError> {
+    let attrs = read_xattrs(src, exclude);
+    if attrs.is_empty() {
+        return Ok(());
+    }
+    set_xattr_entries(dest, &attrs, exclude)
 }
 
 /// Applies PAX-extracted xattrs (`SCHILY.xattr.*`, e.g. `security.capability`).

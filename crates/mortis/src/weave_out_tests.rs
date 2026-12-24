@@ -648,3 +648,92 @@ fn dry_run_and_failure_log_tail_formatting() {
         "{sum_ansi}"
     );
 }
+
+#[test]
+fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty() {
+    let elog = concat!(
+        "Messages for app-misc/demo-1.0:\n",
+        "  * [LOG] Enable demo.service after upgrade\n",
+        "  * [INFO] Optional plugin docs installed\n",
+        "  * [WARN] Legacy config syntax detected\n",
+        "  * [QA] Deprecated helper invoked\n",
+        "  * [ERROR] Postinst check reported failure",
+    );
+    let ev = ExecEvent::Notice { message: elog };
+
+    let plain = format_event_line(&ev, PLAIN).unwrap();
+    assert!(!plain.contains('\x1b'), "{plain}");
+    assert_eq!(
+        plain,
+        concat!(
+            ">>> Messages for app-misc/demo-1.0:\n",
+            "  * [LOG] Enable demo.service after upgrade\n",
+            "  * [INFO] Optional plugin docs installed\n",
+            "  * [WARN] Legacy config syntax detected\n",
+            "  * [QA] Deprecated helper invoked\n",
+            "  * [ERROR] Postinst check reported failure",
+        )
+    );
+
+    let colored = format_event_line(&ev, ANSI).unwrap();
+    let lines: Vec<&str> = colored.lines().collect();
+    assert_eq!(lines.len(), 6, "{colored}");
+    assert_eq!(
+        lines[0],
+        "\x1b[32;1m>>>\x1b[0m \x1b[1mMessages for app-misc/demo-1.0:\x1b[0m"
+    );
+    assert_eq!(
+        lines[1],
+        "  \x1b[32;1m*\x1b[0m \x1b[2m[LOG]\x1b[0m Enable demo.service after upgrade"
+    );
+    assert_eq!(
+        lines[2],
+        "  \x1b[32;1m*\x1b[0m \x1b[2m[INFO]\x1b[0m Optional plugin docs installed"
+    );
+    assert_eq!(
+        lines[3],
+        "  \x1b[33;1m*\x1b[0m \x1b[33;1m[WARN]\x1b[0m \x1b[33mLegacy config syntax detected\x1b[0m"
+    );
+    assert_eq!(
+        lines[4],
+        "  \x1b[33;1m*\x1b[0m \x1b[33;1m[QA]\x1b[0m \x1b[33mDeprecated helper invoked\x1b[0m"
+    );
+    assert_eq!(
+        lines[5],
+        "  \x1b[31;1m*\x1b[0m \x1b[31;1m[ERROR]\x1b[0m \x1b[31mPostinst check reported failure\x1b[0m"
+    );
+
+    // Informational `@world` recording uses green `>>>`, not warning `!!!`.
+    let world_ev = ExecEvent::Notice {
+        message: "recorded app-misc/demo in @world",
+    };
+    assert_eq!(
+        format_event_line(&world_ev, PLAIN).unwrap(),
+        ">>> recorded app-misc/demo in @world"
+    );
+    assert_eq!(
+        format_event_line(&world_ev, ANSI).unwrap(),
+        "\x1b[32;1m>>>\x1b[0m \x1b[32mrecorded app-misc/demo in @world\x1b[0m"
+    );
+
+    // Multi-line elog block printed above an active 4-line TTY dashboard redraws cleanly without drift.
+    let now = Instant::now();
+    let mut s = LiveState::new(1, 2, now);
+    let mut buf = Vec::new();
+    assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
+    assert_eq!(s.last_lines.len(), 4);
+    buf.clear();
+    emit_line_and_draw(&mut buf, &mut s, &plain, now, PLAIN, 80);
+    let out = String::from_utf8(buf).unwrap();
+    assert!(
+        out.starts_with("\x1b[?2026h\x1b[3A\r>>> Messages for app-misc/demo-1.0:\x1b[K\n"),
+        "{out:?}"
+    );
+    assert!(
+        out.contains("  * [ERROR] Postinst check reported failure\x1b[K\n"),
+        "{out:?}"
+    );
+    assert!(out.ends_with("\x1b[K\x1b[?2026l"), "{out:?}");
+    assert!(!out.contains("\x1b[0A"), "{out:?}");
+    assert_eq!(s.last_lines.len(), 4);
+}

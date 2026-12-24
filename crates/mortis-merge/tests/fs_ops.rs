@@ -43,6 +43,8 @@ fn test_config(root: &std::path::Path) -> MergeConfig {
         config_protect_mask: Vec::new(),
         collision_ignore: Vec::new(),
         xattr_exclude: vec!["security.evm".into(), "user.pax.*".into()],
+        install_mask: Vec::new(),
+        has_user_bashrc: false,
         features: MergeFeatures::default(),
     }
 }
