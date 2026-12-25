@@ -280,12 +280,13 @@ def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:
         'FEATURES="-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -news"\n'
     )
     world_file = root / "var/lib/portage/world"
-    world_file.write_text("app-misc/world-app\n")
+    world_file.write_text("app-misc/world-app\napp-misc/deselect-demo\n")
 
     _install_synthetic_vdb(root, "app-misc", "base-sys-1.0", counter=1)
     _install_synthetic_vdb(root, "app-misc", "shared-lib-1.0", counter=2)
     _install_synthetic_vdb(root, "app-misc", "world-app-1.0", rdepend="app-misc/shared-lib", counter=3)
     _install_synthetic_vdb(root, "app-misc", "orphan-pkg-1.0", counter=4)
+    _install_synthetic_vdb(root, "app-misc", "deselect-demo-1.0", counter=5)
 
     env = {
         **os.environ,
@@ -297,6 +298,7 @@ def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:
     base_args = [str(mortis_bin), "prune", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root)]
     vdb_of = lambda pf: root / "var/db/pkg/app-misc" / pf
     bin_of = lambda pn: root / "usr/bin" / pn
+    world_atoms = lambda: [ln.strip() for ln in world_file.read_text().splitlines() if ln.strip()]
 
     # 0. Unsafe -C refusal must exit 2 and leave root untouched.
     p0 = run_cmd([str(mortis_bin), "-C", "--config-root", str(cfg), "--root", str(root), "shared-lib"], env=env)
@@ -312,12 +314,38 @@ def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:
         print(f"  [FAIL] {msg}")
         return [msg]
 
-    # 2. Full prune removes ONLY orphan-pkg, keeping world-app, shared-lib, and base-sys.
+    # 1b. Standalone `mortis -p --deselect` is read-only; live `mortis --deselect` edits @world without unmerging.
+    ds_base = [str(mortis_bin), "--deselect", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root)]
+    pd_p = run_cmd([*ds_base, "-p", "deselect-demo"], env=env)
+    if (
+        pd_p.returncode != 0
+        or "Would deselect" not in pd_p.stdout
+        or "app-misc/deselect-demo" not in world_atoms()
+        or not vdb_of("deselect-demo-1.0").is_dir()
+    ):
+        msg = f"[H4b-1b-pretend] expected read-only deselect preview: rc={pd_p.returncode} out={pd_p.stdout!r} err={pd_p.stderr!r}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    pd_l = run_cmd([*ds_base, "deselect-demo"], env=env)
+    if (
+        pd_l.returncode != 0
+        or "app-misc/deselect-demo" in world_atoms()
+        or "app-misc/world-app" not in world_atoms()
+        or not vdb_of("deselect-demo-1.0").is_dir()
+        or not bin_of("deselect-demo").is_file()
+    ):
+        msg = f"[H4b-1b-live] standalone --deselect mismatch: rc={pd_l.returncode} world={world_atoms()!r} err={pd_l.stderr!r}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+
+    # 2. Full prune removes orphan-pkg AND newly deselected deselect-demo, keeping world-app, shared-lib, and base-sys.
     p2 = run_cmd(base_args, env=env)
     if (
         p2.returncode != 0
         or vdb_of("orphan-pkg-1.0").exists()
         or bin_of("orphan-pkg").exists()
+        or vdb_of("deselect-demo-1.0").exists()
+        or bin_of("deselect-demo").exists()
         or not vdb_of("world-app-1.0").is_dir()
         or not vdb_of("shared-lib-1.0").is_dir()
         or not vdb_of("base-sys-1.0").is_dir()
@@ -328,7 +356,7 @@ def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:
 
     # 3. Targeted prune of world-app removes it AND deselects it from @world.
     p3 = run_cmd([*base_args, "world-app"], env=env)
-    world_after = [ln.strip() for ln in world_file.read_text().splitlines() if ln.strip()]
+    world_after = world_atoms()
     if (
         p3.returncode != 0
         or vdb_of("world-app-1.0").exists()
@@ -353,5 +381,5 @@ def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:
         print(f"  [FAIL] {msg}")
         return [msg]
 
-    print("  [OK] H4b-depclean-live: -C refused, shared-lib protected, orphan pruned, world-app deselected, shared-lib cascade-pruned")
+    print("  [OK] H4b-depclean-live: -C refused, shared-lib protected, standalone --deselect verified, orphan+deselected pruned, world-app deselected, shared-lib cascade-pruned")
     return []
