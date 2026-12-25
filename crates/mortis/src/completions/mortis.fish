@@ -21,5 +21,5 @@ function __mortis_complete
 end
 
 complete -c mortis -e
-complete -c mortis -n 'not __mortis_needs_path' -f -a '(__mortis_complete)'
-complete -c mortis -n '__mortis_needs_path' -a '(__mortis_complete)'
+complete -c mortis -n 'not __mortis_needs_path' -f -k -a '(__mortis_complete)'
+complete -c mortis -n '__mortis_needs_path' -k -a '(__mortis_complete)'

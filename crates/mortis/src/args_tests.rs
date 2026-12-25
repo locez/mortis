@@ -25,6 +25,13 @@ fn weave(line: &str) -> Result<WeaveArgs, String> {
     }
 }
 
+fn prune(line: &str) -> Result<PruneArgs, String> {
+    match parse_line(line)? {
+        Command::Prune(a) => Ok(a),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn probe(args: &[&str]) -> PlanInput {
     PlanInput::Probe(args.iter().map(OsString::from).collect())
 }
@@ -307,10 +314,76 @@ fn weave_parses_solver_and_execution_flags() {
 }
 
 #[test]
+fn prune_depclean_shorthands_and_unmerge_refusal() {
+    // Bare `prune`, `-c`, `--depclean` allow empty targets (whole-system orphan cleanup).
+    let p = prune("prune").unwrap();
+    assert!(p.request.targets.is_empty() && p.request.deselect && p.request.with_bdeps.is_none());
+    assert!(!p.dry_run && !p.ask && p.merge_backend == MergeBackend::Native);
+
+    let pc = prune("-pc --with-bdeps=n --exclude dev-lang/rust --exclude=sys-apps/foo").unwrap();
+    assert!(pc.dry_run && !pc.ask && pc.request.with_bdeps == Some(false));
+    assert_eq!(pc.request.exclude, ["dev-lang/rust", "sys-apps/foo"]);
+
+    let pvc = prune("-pvc").unwrap();
+    assert!(pvc.dry_run && !pvc.ask);
+
+    let ac = prune("-ac --deselect=n --merge=portage --keep-going app-misc/foo").unwrap();
+    assert!(ac.ask && !ac.dry_run && !ac.request.deselect && ac.keep_going);
+    assert_eq!(ac.merge_backend, MergeBackend::Portage);
+    assert_eq!(ac.request.targets, ["app-misc/foo"]);
+
+    let avc = prune("-avc --config-root /cr --root /mnt app-misc/bar").unwrap();
+    assert!(avc.ask && !avc.dry_run);
+    assert_eq!(avc.paths.config_root.as_deref(), Some("/cr".as_ref()));
+    assert_eq!(avc.paths.root.as_deref(), Some("/mnt".as_ref()));
+    assert_eq!(avc.request.targets, ["app-misc/bar"]);
+
+    let dep = prune("--depclean --json --dry-run").unwrap();
+    assert!(dep.dry_run && dep.output == Output::Json);
+
+    // `-p` disables `-a` on prune just like weave.
+    let pa = prune("-apc").unwrap();
+    assert!(pa.dry_run && !pa.ask);
+
+    // `--config-root /tmp/-c` must NOT falsely trigger depclean mode.
+    let cr_weave = weave("--config-root /tmp/-c -pv @world").unwrap();
+    assert!(cr_weave.exec.dry_run);
+
+    // Intentional safe refusal of `-C` / `--unmerge` everywhere.
+    for bad in [
+        "-C app-misc/foo",
+        "-pC app-misc/foo",
+        "--unmerge app-misc/foo",
+        "prune -C app-misc/foo",
+        "prune --unmerge app-misc/foo",
+        "weave -C app-misc/foo",
+        "weave --unmerge app-misc/foo",
+        "upgrade --unmerge",
+        "resolve -C app-misc/foo",
+        "fetch -C app-misc/foo",
+    ] {
+        let err = parse_line(bad).unwrap_err();
+        assert!(
+            err.contains("intentionally omitted") && err.contains("mortis prune"),
+            "{bad:?}: {err}"
+        );
+    }
+
+    for (line, needle) in [
+        ("prune --ask --json", "cannot be combined"),
+        ("prune --json --ndjson", "mutually exclusive"),
+        ("prune --merge=bogus", "expected native or portage"),
+    ] {
+        let err = prune(line).unwrap_err();
+        assert!(err.contains(needle), "{line:?}: {err}");
+    }
+}
+
+#[test]
 fn help_and_version() {
     use crate::flag_spec::{
-        COMPLETIONS, FETCH, FLAGS, HelpTopic, RESOLVE, SUBCOMMANDS, UPGRADE, ValueKind, WEAVE,
-        render_help,
+        COMPLETIONS, FETCH, FLAGS, HelpTopic, PRUNE, RESOLVE, SUBCOMMANDS, UPGRADE, ValueKind,
+        WEAVE, render_help,
     };
 
     assert_eq!(parse_line("--help").unwrap(), Command::Help(None));
@@ -330,6 +403,14 @@ fn help_and_version() {
     assert_eq!(
         parse_line("upgrade -h").unwrap(),
         Command::Help(Some(HelpTopic::Upgrade))
+    );
+    assert_eq!(
+        parse_line("prune -h").unwrap(),
+        Command::Help(Some(HelpTopic::Prune))
+    );
+    assert_eq!(
+        parse_line("-c --help").unwrap(),
+        Command::Help(Some(HelpTopic::Prune))
     );
     assert_eq!(
         parse_line("completions -h").unwrap(),
@@ -378,6 +459,9 @@ fn help_and_version() {
     assert!(render_help(Some(HelpTopic::Weave)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Weave)).contains("Merge backend [default: native]"));
     assert!(render_help(Some(HelpTopic::Upgrade)).contains("--merge"));
+    assert!(render_help(Some(HelpTopic::Prune)).contains("--deselect"));
+    assert!(render_help(Some(HelpTopic::Prune)).contains("--exclude"));
+    assert!(top.contains("mortis -pc / -ac"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Completions)).contains("fish"));
@@ -394,12 +478,14 @@ fn help_and_version() {
             ValueKind::Num => Some("4"),
             ValueKind::Float => Some("2.5"),
             ValueKind::RepoOverride => Some("gentoo=/tmp/repo"),
+            ValueKind::Atom => Some("app-misc/hello"),
         }
     };
     for &(scope, subcmd, needs_target) in &[
         (RESOLVE, "resolve", true),
         (WEAVE, "weave", true),
         (UPGRADE, "upgrade", false),
+        (PRUNE, "prune", false),
         (FETCH, "fetch", true),
         (COMPLETIONS, "completions", false),
     ] {

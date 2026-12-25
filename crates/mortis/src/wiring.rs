@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use mortis_exec::{
     BuildRunner, EmergeLog, ExecEventSink, MergeProvider, NativeMergeProvider, PortageBuildRunner,
-    PortageMergeConfig, PortageMergeProvider, PortageRunnerConfig, WorldTargets,
+    PortageMergeConfig, PortageMergeProvider, PortageRunnerConfig, WorldDeselect, WorldTargets,
 };
 use mortis_fetch::EventSink;
 use mortis_kernel::{CapId, Capabilities, Fiber, weave};
@@ -45,8 +45,10 @@ pub(crate) fn resolve_capabilities(config: SolverConfig) -> Result<Capabilities,
 }
 
 /// Builds the execution scheduler's capability context (`BuildRunner`,
-/// `MergeProvider`, `WorldTargets`, `EmergeLog`, plus optional `ExecEventSink`,
-/// `LiveDashboard`, and `SignatureVerifier`) via `mortis_kernel::weave`.
+/// `MergeProvider`, `WorldTargets`, `WorldDeselect`, `EmergeLog`, plus optional
+/// `ExecEventSink`, `LiveDashboard`, and `SignatureVerifier`) via
+/// `mortis_kernel::weave`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn weave_capabilities(
     config: &PortageConfig,
     merge_backend: MergeBackend,
@@ -55,6 +57,7 @@ pub(crate) fn weave_capabilities(
     max_jobs: usize,
     needs_verifier: bool,
     world_targets: Vec<String>,
+    world_deselect: Vec<String>,
 ) -> Result<Capabilities, WireError> {
     let mut caps = Capabilities::default();
     caps.provide(output)?;
@@ -62,6 +65,9 @@ pub(crate) fn weave_capabilities(
     caps.provide(config.clone())?;
     caps.provide(PortageRunnerConfig::from_config(config))?;
     caps.provide(WorldTargets(world_targets))?;
+    if !world_deselect.is_empty() {
+        caps.provide(WorldDeselect(world_deselect))?;
+    }
     caps.provide(Arc::new(EmergeLog::from_config(config)))?;
     caps.provide(WeaveSpec {
         total_actions,
@@ -376,6 +382,7 @@ mod tests {
             4,
             false,
             vec!["app-misc/hello".into()],
+            vec!["app-misc/old".into()],
         )
         .unwrap();
         assert!(caps.optional::<Arc<dyn BuildRunner>>().is_some());
@@ -392,6 +399,10 @@ mod tests {
             caps.optional::<WorldTargets>().unwrap().0,
             ["app-misc/hello"]
         );
+        assert_eq!(
+            caps.optional::<WorldDeselect>().unwrap().0,
+            ["app-misc/old"]
+        );
 
         let silent = weave_capabilities(
             &cfg,
@@ -401,10 +412,12 @@ mod tests {
             2,
             false,
             Vec::new(),
+            Vec::new(),
         )
         .unwrap();
         assert!(silent.optional::<Arc<dyn ExecEventSink>>().is_none());
         assert!(silent.optional::<weave_out::LiveDashboard>().is_none());
+        assert!(silent.optional::<WorldDeselect>().is_none());
     }
 
     #[test]
@@ -457,6 +470,7 @@ mod tests {
             1,
             1,
             false,
+            Vec::new(),
             Vec::new(),
         )
         .unwrap();

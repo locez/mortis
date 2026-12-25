@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use mortis_plan::{ExecReport, FetchManifest, ResolvePlan};
+use mortis_plan::{DepcleanPlan, ExecReport, FetchManifest, ResolvePlan};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 
@@ -380,7 +380,23 @@ fn shell_completions_scripts_and_dynamic_engine() {
         "dev-libs/del",
     ]);
     assert_eq!(pkgs.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&pkgs.stdout), "dev-libs/delta\n");
+    assert_eq!(
+        String::from_utf8_lossy(&pkgs.stdout),
+        "dev-libs/delta\ttest\n"
+    );
+
+    // Bare package fuzzy completion (`del` -> `dev-libs/delta`) in Fish & Bash.
+    let fuzzy = run(&[
+        "__complete",
+        "bash",
+        "mortis",
+        "weave",
+        "--config-root",
+        root,
+        "del",
+    ]);
+    assert_eq!(fuzzy.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&fuzzy.stdout), "dev-libs/delta\n");
 
     // Bash `COMP_WORDBREAKS` splits `--solver=n` into `["--solver", "=", "n"]`.
     let bash_eq = run(&[
@@ -403,6 +419,7 @@ fn shell_completions_scripts_and_dynamic_engine() {
     for (sub, needle) in [
         ("upgrade", "Usage: mortis upgrade"),
         ("weave", "Usage: mortis weave"),
+        ("prune", "Usage: mortis prune"),
         ("resolve", "Usage: mortis resolve"),
         ("fetch", "Usage: mortis fetch"),
         ("completions", "Usage: mortis completions"),
@@ -412,4 +429,75 @@ fn shell_completions_scripts_and_dynamic_engine() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains(needle), "{sub}: {text}");
     }
+}
+
+#[test]
+fn prune_depclean_unmerge_refusal_and_vdb_completion_end_to_end() {
+    let tmp = setup_fixture("prune-e2e", "--ask", &["app-misc/kept"]);
+    let vdb = tmp.0.join("var/db/pkg");
+    for (cat, pf, rdep) in [
+        ("app-misc", "kept-1.0", "dev-libs/needed\n"),
+        ("dev-libs", "needed-1.0", "\n"),
+        ("dev-util", "orphan-2.0", "\n"),
+    ] {
+        let dir = vdb.join(cat).join(pf);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SLOT"), "0\n").unwrap();
+        fs::write(dir.join("EAPI"), "8\n").unwrap();
+        fs::write(dir.join("RDEPEND"), rdep).unwrap();
+        fs::write(dir.join("repository"), "test\n").unwrap();
+    }
+    let root = tmp.0.to_str().unwrap();
+
+    // 1. `-pc --json` previews orphan removal and suppresses inherited `--ask`.
+    let pc = run(&["-pc", "--json", "--config-root", root, "--root", root]);
+    assert_eq!(
+        pc.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pc.stderr)
+    );
+    let plan = DepcleanPlan::from_json(std::str::from_utf8(&pc.stdout).unwrap()).unwrap();
+    assert_eq!(plan.remove.len(), 1);
+    assert_eq!(plan.remove[0].cpv, "dev-util/orphan-2.0");
+
+    // 2. Live targeted removal of protected dependency exits 1 with `pulled in by:`.
+    let blocked = run(&[
+        "prune",
+        "--ignore-default-opts",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "dev-libs/needed",
+    ]);
+    assert_eq!(blocked.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&blocked.stdout);
+    assert!(out.contains("pulled in by:"), "{out}");
+    assert!(out.contains("app-misc/kept-1.0"), "{out}");
+
+    // 3. `-C` / `--unmerge` is intentionally refused with exit 2.
+    let refused = run(&["-C", "dev-libs/needed"]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("intentionally omitted"),
+        "stderr: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // 4. `-ac` triggers VDB-only completion honoring `--root`.
+    let vdb_comp = run(&[
+        "__complete",
+        "fish",
+        "mortis",
+        "-ac",
+        "--root",
+        root,
+        "orph",
+    ]);
+    assert_eq!(vdb_comp.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&vdb_comp.stdout),
+        "dev-util/orphan\tinstalled: 2.0\n"
+    );
 }

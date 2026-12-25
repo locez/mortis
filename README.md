@@ -32,12 +32,16 @@ Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`):
 mortis -pvuDN @world          # emerge-style preview
 sudo mortis upgrade           # upgrade @world (weave -uDN @world)
 sudo mortis upgrade -G        # upgrade @world using remote binpkgs only
+mortis -pc                    # safe depclean preview (alias: mortis prune -p)
+sudo mortis -ac <pkg>         # safely remove pkg & deselect from @world (alias: mortis prune -a <pkg>)
 mortis resolve -uDN @world    # read-only dependency plan (--json supported)
 mortis fetch -uDN @world      # concurrent distfile & binpkg prefetcher
 mortis --help                 # or `mortis <cmd> --help` for full options
 ```
 
 ## Shell Completions
+
+Includes sub-10ms dynamic `@sets`, fuzzy bare-package / partial-category completion (e.g. `mortis weave ripg<TAB>`, `mortis weave util/mag<TAB>`), and VDB-only `prune` (`-c`) completion:
 
 ```sh
 mortis completions fish > ~/.config/fish/completions/mortis.fish

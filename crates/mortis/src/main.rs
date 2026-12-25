@@ -10,6 +10,7 @@ mod flag_spec;
 mod output;
 mod plan_file;
 mod probe;
+mod prune_out;
 mod resolve_out;
 mod weave_dash;
 mod weave_out;
@@ -21,18 +22,25 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use mortis_exec::Scheduler;
 use mortis_fetch::http::HttpTransport;
 use mortis_fetch::{Engine, EngineOptions};
+use mortis_kernel::Capabilities;
 use mortis_plan::{
-    ActionKind, ExecReport, ExecSummary, FetchManifest, FetchReport, Outcome, PlanSource, Resolver,
-    SCHEMA_VERSION,
+    ActionKind, ExecOptions, ExecReport, ExecSummary, FetchManifest, FetchReport, Outcome,
+    PlanSource, ResolvePlan, Resolver, SCHEMA_VERSION,
 };
-use mortis_solver::{Engine as SolverEngine, NativePlanSource, SolverConfig};
+use mortis_solver::{Engine as SolverEngine, NativePlanSource, SolverConfig, SolverData};
+use mortis_store::cache::RepoIndex;
 use mortis_store::config::{LoadOptions, PortageConfig};
+use mortis_store::packages::BinpkgIndex;
+use mortis_store::vdb::load_vdb;
 
-use crate::args::{Command, FetchArgs, NativePaths, Output, PlanInput, ResolveArgs, WeaveArgs};
+use crate::args::{
+    Command, FetchArgs, NativePaths, Output, PlanInput, PruneArgs, ResolveArgs, WeaveArgs,
+};
 use crate::output::{Rejected, Style};
 use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
@@ -55,6 +63,10 @@ fn main() -> ExitCode {
         Ok(Command::Weave(args)) => {
             let json_err = args.output != Output::Human;
             weave_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
+        }
+        Ok(Command::Prune(args)) => {
+            let json_err = args.output != Output::Human;
+            prune_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
         }
         Ok(Command::Completions(shell)) => completions::print_script(shell),
         Ok(Command::Complete { shell, words }) => completions::run_complete(shell, &words),
@@ -170,7 +182,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
         }
         return Ok(0);
     }
-    if args.ask && !confirm_merge()? {
+    if args.ask && !confirm_prompt("Would you like to merge these packages?")? {
         eprintln!("Quitting.");
         return Ok(0);
     }
@@ -187,16 +199,123 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
         args.exec.jobs,
         needs_verifier,
         world_targets,
+        Vec::new(),
     )
     .map_err(|e| e.to_string())?;
+    run_scheduler(&data, &plan, args.exec, args.output, &caps)
+}
+
+/// Runs `mortis prune` (`-c` / `--depclean`): fast VDB-only safe reverse-dep
+/// analysis, optional `--ask` preview, serialized unmerge, and `@world` deselect.
+fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
+    let t0 = Instant::now();
+    let cfg = solver_config(&args.paths);
+    let opts = LoadOptions {
+        config_root: cfg.config_root.clone(),
+        root: cfg.root.clone(),
+        repo_overrides: cfg.repo_overrides.clone(),
+        env_overrides: Default::default(),
+    }
+    .with_host_env();
+    let config = PortageConfig::load(&opts).map_err(|e| format!("config: {e}"))?;
+    if !args.explicit.ignore_default_opts {
+        default_opts::apply_prune_defaults(
+            &config,
+            &mut args.request,
+            args.dry_run,
+            &mut args.keep_going,
+            &mut args.ask,
+            args.output,
+            &args.explicit,
+        );
+    }
+    let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
+    let mut plan =
+        SolverEngine::depclean_loaded(&config, &vdb, &args.request).map_err(|e| e.to_string())?;
+    plan.elapsed_ms = t0.elapsed().as_millis() as u64;
+
+    if args.dry_run {
+        match args.output {
+            Output::Human => prune_out::render(&plan, false)?,
+            Output::Json => prune_out::render(&plan, true)?,
+            Output::Ndjson => prune_out::plan_ndjson(&plan),
+        }
+        return Ok(0);
+    }
+    if plan.remove.is_empty() {
+        match args.output {
+            Output::Human => prune_out::render(&plan, false)?,
+            Output::Json => prune_out::render(&plan, true)?,
+            Output::Ndjson => {
+                prune_out::plan_ndjson(&plan);
+                let report = ExecReport {
+                    schema_version: SCHEMA_VERSION,
+                    dry_run: false,
+                    items: Vec::new(),
+                    summary: ExecSummary::default(),
+                    aborted: false,
+                };
+                weave_out::finish(Output::Ndjson, &report)?;
+            }
+        }
+        return Ok(if plan.protected.is_empty() { 0 } else { 1 });
+    }
+    if args.output == Output::Human {
+        if args.ask {
+            prune_out::render(&plan, false)?;
+            if !confirm_prompt("Would you like to unmerge these packages?")? {
+                eprintln!("Quitting.");
+                return Ok(0);
+            }
+        } else if !plan.protected.is_empty() {
+            prune_out::print_protected_stderr(&plan.protected);
+        }
+    } else if args.output == Output::Ndjson {
+        prune_out::plan_ndjson(&plan);
+    }
+
+    let resolve_plan = plan.to_uninstall_resolve_plan();
+    let caps = wiring::weave_capabilities(
+        &config,
+        args.merge_backend,
+        args.output,
+        resolve_plan.actions.len(),
+        1,
+        false,
+        Vec::new(),
+        plan.deselect_atoms,
+    )
+    .map_err(|e| e.to_string())?;
+    let data = SolverData {
+        config,
+        repos: RepoIndex::default(),
+        vdb,
+        binpkgs: BinpkgIndex::default(),
+    };
+    let exec = ExecOptions {
+        dry_run: false,
+        keep_going: args.keep_going,
+        oneshot: true,
+        ..ExecOptions::default()
+    };
+    run_scheduler(&data, &resolve_plan, exec, args.output, &caps)
+}
+
+fn run_scheduler(
+    data: &SolverData,
+    plan: &ResolvePlan,
+    exec: ExecOptions,
+    output: Output,
+    caps: &Capabilities,
+) -> Result<u8, String> {
     let dashboard = caps.optional::<weave_out::LiveDashboard>().cloned();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let dry_run = args.exec.dry_run;
-    let scheduler = Scheduler::new(args.exec, Arc::clone(&cancel));
+    let dry_run = exec.dry_run;
+    let scheduler = Scheduler::new(exec, Arc::clone(&cancel));
     let ticker = if dry_run {
         None
     } else {
@@ -207,7 +326,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     let report = runtime
         .block_on(async {
             let sig_tasks = spawn_signal_handlers(Arc::clone(&cancel), dashboard.clone());
-            let res = scheduler.run(&data, &plan, &caps).await;
+            let res = scheduler.run(data, plan, caps).await;
             for task in sig_tasks {
                 task.abort();
             }
@@ -219,7 +338,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
         dash.close();
     }
     let report = report?;
-    weave_out::finish(args.output, &report)?;
+    weave_out::finish(output, &report)?;
     Ok(if report.is_success() { 0 } else { 1 })
 }
 
@@ -231,20 +350,20 @@ fn explicit_world_targets(targets: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn format_confirm_prompt(style: Style) -> String {
+fn format_confirm_prompt(question: &str, style: Style) -> String {
     format!(
         "\n{} [{}/{}] ",
-        style.paint("1", "Would you like to merge these packages?"),
+        style.paint("1", question),
         style.paint("32;1", "Yes"),
         style.paint("31;1", "No"),
     )
 }
 
-fn confirm_merge() -> Result<bool, String> {
+fn confirm_prompt(question: &str) -> Result<bool, String> {
     if !io::stdin().is_terminal() {
         return Err("--ask requires an interactive terminal".into());
     }
-    let prompt = format_confirm_prompt(Style::stderr());
+    let prompt = format_confirm_prompt(question, Style::stderr());
     let mut err = io::stderr().lock();
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
@@ -516,10 +635,15 @@ mod tests {
         for no in ["n", "no\n", "NO", "maybe"] {
             assert!(!parse_confirm(no), "{no:?}");
         }
-        let plain = format_confirm_prompt(Style::new(false));
+        let plain =
+            format_confirm_prompt("Would you like to merge these packages?", Style::new(false));
         assert_eq!(plain, "\nWould you like to merge these packages? [Yes/No] ");
         assert!(!plain.contains('\x1b'));
-        let ansi = format_confirm_prompt(Style::new(true));
+        let ansi = format_confirm_prompt(
+            "Would you like to unmerge these packages?",
+            Style::new(true),
+        );
+        assert!(ansi.contains("unmerge these packages?"), "{ansi}");
         assert!(ansi.contains("\x1b[32;1mYes\x1b[0m"), "{ansi}");
         assert!(ansi.contains("\x1b[31;1mNo\x1b[0m"), "{ansi}");
     }

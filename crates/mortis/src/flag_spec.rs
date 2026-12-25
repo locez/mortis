@@ -12,8 +12,9 @@ pub(crate) const FETCH: u8 = 1 << 3;
 pub(crate) const COMPLETIONS: u8 = 1 << 4;
 /// Flag parsed directly by `parse_fetch` before handing off to the solver.
 pub(crate) const FETCH_OWNED: u8 = 1 << 5;
+pub(crate) const PRUNE: u8 = 1 << 6;
 
-pub(crate) const COMMON: u8 = RESOLVE | WEAVE | UPGRADE | FETCH | COMPLETIONS | FETCH_OWNED;
+pub(crate) const COMMON: u8 = RESOLVE | WEAVE | UPGRADE | FETCH | COMPLETIONS | FETCH_OWNED | PRUNE;
 pub(crate) const SOLVER: u8 = RESOLVE | WEAVE | UPGRADE | FETCH;
 pub(crate) const EXEC: u8 = WEAVE | UPGRADE;
 
@@ -24,6 +25,8 @@ pub(crate) enum HelpTopic {
     Upgrade,
     /// `mortis weave --help`
     Weave,
+    /// `mortis prune --help`
+    Prune,
     /// `mortis resolve --help`
     Resolve,
     /// `mortis fetch --help`
@@ -38,6 +41,7 @@ impl HelpTopic {
         match self {
             Self::Upgrade => UPGRADE,
             Self::Weave => WEAVE,
+            Self::Prune => PRUNE,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
             Self::Completions => COMPLETIONS,
@@ -50,8 +54,10 @@ impl HelpTopic {
 pub(crate) enum Section {
     /// Dependency solver options shared across `resolve`, `weave`, `upgrade`, `fetch`.
     Solver,
-    /// Execution options for `weave` and `upgrade`.
+    /// Execution options for `weave`, `upgrade`, and `prune`.
     Weave,
+    /// Safe depclean options for `prune` (`-c`/`--depclean`).
+    Prune,
     /// Fetch-specific options for `fetch`.
     Fetch,
     /// Universal `--help` / `--version` options.
@@ -79,6 +85,8 @@ pub(crate) enum ValueKind {
     Float,
     /// `<name>=<path>` repository override.
     RepoOverride,
+    /// Package atom or bare package name (`--exclude <ATOM>`).
+    Atom,
 }
 
 /// Subcommand specification.
@@ -126,6 +134,12 @@ pub(crate) const SUBCOMMANDS: &[SubcommandSpec] = &[
         topic: HelpTopic::Weave,
         usage: "weave [OPTIONS] <targets...>",
         help: "Resolve, prefetch, parallel-build, and serially merge",
+    },
+    SubcommandSpec {
+        name: "prune",
+        topic: HelpTopic::Prune,
+        usage: "prune [OPTIONS] [targets...]",
+        help: "Safely remove unused packages (-c/--depclean)",
     },
     SubcommandSpec {
         name: "resolve",
@@ -285,7 +299,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "with-bdeps",
         value_hint: Some("=y|n"),
         value_kind: ValueKind::BoolYn,
-        scopes: SOLVER,
+        scopes: SOLVER | PRUNE,
         section: Section::Solver,
         help: "Include build-time dependencies for installed pkgs",
     },
@@ -303,7 +317,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "ignore-default-opts",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | FETCH_OWNED,
+        scopes: SOLVER | FETCH_OWNED | PRUNE,
         section: Section::Solver,
         help: "Ignore EMERGE_DEFAULT_OPTS from make.conf / env",
     },
@@ -312,7 +326,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "config-root",
         value_hint: Some(" <DIR>"),
         value_kind: ValueKind::Dir,
-        scopes: SOLVER | FETCH_OWNED,
+        scopes: SOLVER | FETCH_OWNED | PRUNE,
         section: Section::Solver,
         help: "Alternate PORTAGE_CONFIGROOT directory",
     },
@@ -321,7 +335,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "root",
         value_hint: Some(" <DIR>"),
         value_kind: ValueKind::Dir,
-        scopes: SOLVER | FETCH_OWNED,
+        scopes: SOLVER | FETCH_OWNED | PRUNE,
         section: Section::Solver,
         help: "Alternate target ROOT (VDB + world)",
     },
@@ -339,7 +353,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "json",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | FETCH_OWNED,
+        scopes: SOLVER | FETCH_OWNED | PRUNE,
         section: Section::Solver,
         help: "Print structured JSON report on stdout",
     },
@@ -348,16 +362,16 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "pretend",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER,
+        scopes: SOLVER | PRUNE,
         section: Section::Solver,
-        help: "Preview only (resolve: silent; weave: dry-run)",
+        help: "Preview only (resolve: silent; weave/prune: dry-run)",
     },
     FlagSpec {
         short: Some('v'),
         long: "verbose",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER,
+        scopes: SOLVER | PRUNE,
         section: Section::Solver,
         help: "Verbose output (accepted for emerge compatibility)",
     },
@@ -366,28 +380,28 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "quiet",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER,
+        scopes: SOLVER | PRUNE,
         section: Section::Solver,
         help: "Quiet output (accepted for emerge compatibility)",
     },
-    // --- Weave / Upgrade execution options ---
+    // --- Weave / Upgrade / Prune execution options ---
     FlagSpec {
         short: Some('a'),
         long: "ask",
         value_hint: Some("[=y|n]"),
         value_kind: ValueKind::OptBoolYn,
-        scopes: EXEC,
+        scopes: EXEC | PRUNE,
         section: Section::Weave,
-        help: "Show resolve preview and prompt before merging",
+        help: "Show preview and prompt before merging/unmerging",
     },
     FlagSpec {
         short: None,
         long: "dry-run",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: EXEC,
+        scopes: EXEC | PRUNE,
         section: Section::Weave,
-        help: "Plan pipelined fetch/build/barrier schedule only",
+        help: "Plan execution / removal schedule only",
     },
     FlagSpec {
         short: Some('j'),
@@ -430,7 +444,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "keep-going",
         value_hint: Some("[=y|n]"),
         value_kind: ValueKind::OptBoolYn,
-        scopes: EXEC,
+        scopes: EXEC | PRUNE,
         section: Section::Weave,
         help: "Continue independent branches on failure",
     },
@@ -439,7 +453,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "merge",
         value_hint: Some("=<native|portage>"),
         value_kind: ValueKind::Choices(MERGE_VALUES),
-        scopes: EXEC,
+        scopes: EXEC | PRUNE,
         section: Section::Weave,
         help: "Merge backend [default: native]",
     },
@@ -448,9 +462,37 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "ndjson",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: EXEC,
+        scopes: EXEC | PRUNE,
         section: Section::Weave,
         help: "Stream live execution events and report as NDJSON",
+    },
+    // --- Prune / Depclean options ---
+    FlagSpec {
+        short: Some('c'),
+        long: "depclean",
+        value_hint: None,
+        value_kind: ValueKind::None,
+        scopes: PRUNE,
+        section: Section::Prune,
+        help: "Safe depclean mode (top-level shorthand: -pc / -ac)",
+    },
+    FlagSpec {
+        short: None,
+        long: "deselect",
+        value_hint: Some("[=y|n]"),
+        value_kind: ValueKind::OptBoolYn,
+        scopes: PRUNE,
+        section: Section::Prune,
+        help: "Remove targeted atoms from @world [default: y]",
+    },
+    FlagSpec {
+        short: None,
+        long: "exclude",
+        value_hint: Some(" <ATOM>"),
+        value_kind: ValueKind::Atom,
+        scopes: PRUNE,
+        section: Section::Prune,
+        help: "Protect matching package from removal (repeatable)",
     },
     // --- Fetch options ---
     FlagSpec {
@@ -620,7 +662,11 @@ pub(crate) fn render_help(topic: Option<HelpTopic>) -> String {
             }
             let _ = writeln!(
                 out,
-                "       mortis -pvuDN <targets...>    (emerge shorthand -> weave)\n"
+                "       mortis -pvuDN <targets...>    (emerge shorthand -> weave)"
+            );
+            let _ = writeln!(
+                out,
+                "       mortis -pc / -ac [targets...] (emerge shorthand -> prune)\n"
             );
             let _ = writeln!(out, "Subcommands:");
             for sub in SUBCOMMANDS {
@@ -634,8 +680,14 @@ pub(crate) fn render_help(topic: Option<HelpTopic>) -> String {
             );
             render_section(
                 &mut out,
-                "Weave / Upgrade execution options:",
+                "Weave / Upgrade / Prune execution options:",
                 Section::Weave,
+                u8::MAX,
+            );
+            render_section(
+                &mut out,
+                "Prune (-c/--depclean) options:",
+                Section::Prune,
                 u8::MAX,
             );
             render_section(&mut out, "Fetch options:", Section::Fetch, u8::MAX);
@@ -659,6 +711,16 @@ pub(crate) fn render_help(topic: Option<HelpTopic>) -> String {
                     render_section(
                         &mut out,
                         "Solver options (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):",
+                        Section::Solver,
+                        scope,
+                    );
+                }
+                HelpTopic::Prune => {
+                    render_section(&mut out, "Prune options:", Section::Prune, scope);
+                    render_section(&mut out, "Execution options:", Section::Weave, scope);
+                    render_section(
+                        &mut out,
+                        "Root / output options (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):",
                         Section::Solver,
                         scope,
                     );

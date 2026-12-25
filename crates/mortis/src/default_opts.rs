@@ -6,7 +6,7 @@
 //! inherited `--ask` is automatically suppressed under `--dry-run`, `-p`,
 //! `--json`, `--ndjson`, or explicit `--ask=n`.
 
-use mortis_plan::{ExecOptions, ResolveRequest};
+use mortis_plan::{DepcleanRequest, ExecOptions, ResolveRequest};
 use mortis_store::config::PortageConfig;
 
 use crate::args::Output;
@@ -160,6 +160,48 @@ pub(crate) fn apply_solver_defaults(
     }
     let tokens = config_tokens(config);
     apply_tokens(&tokens, req, None, None, Output::Human, explicit);
+}
+
+/// Applies prune-safe defaults from `EMERGE_DEFAULT_OPTS` (`--ask`,
+/// `--with-bdeps`, `--keep-going`, `--quiet`/`--verbose` ignored harmlessly).
+/// Leaves `req.with_bdeps` as `None` when unspecified so depclean uses
+/// Portage's `true` default.
+pub(crate) fn apply_prune_defaults(
+    config: &PortageConfig,
+    req: &mut DepcleanRequest,
+    dry_run: bool,
+    keep_going: &mut bool,
+    ask: &mut bool,
+    output: Output,
+    explicit: &ExplicitFlags,
+) {
+    if explicit.ignore_default_opts {
+        return;
+    }
+    let tokens = config_tokens(config);
+    let mut tmp_req = ResolveRequest::default();
+    let mut tmp_exec = ExecOptions {
+        dry_run,
+        keep_going: *keep_going,
+        ..ExecOptions::default()
+    };
+    apply_tokens(
+        &tokens,
+        &mut tmp_req,
+        Some(&mut tmp_exec),
+        Some(ask),
+        output,
+        explicit,
+    );
+    if !explicit.with_bdeps && tmp_req.with_bdeps.is_some() {
+        req.with_bdeps = tmp_req.with_bdeps;
+    }
+    if !explicit.keep_going {
+        *keep_going = tmp_exec.keep_going;
+    }
+    if dry_run || output != Output::Human {
+        *ask = false;
+    }
 }
 
 /// Applies solver + execution defaults from `EMERGE_DEFAULT_OPTS` (`weave`, `upgrade`).
@@ -622,5 +664,64 @@ mod tests {
         assert_eq!(exec_w.jobs, 6);
         assert_eq!(exec_w.load_average, Some(10.5));
         assert!(ask_w);
+    }
+
+    #[test]
+    fn prune_inherits_ask_with_bdeps_and_keep_going_preserving_none_default() {
+        // Without `--with-bdeps` in EMERGE_DEFAULT_OPTS, `req.with_bdeps` stays `None`.
+        let cfg = cfg_with("--jobs 4 --ask --verbose --keep-going=y");
+        let mut req = DepcleanRequest::default();
+        let mut keep_going = false;
+        let mut ask = false;
+        apply_prune_defaults(
+            &cfg,
+            &mut req,
+            false,
+            &mut keep_going,
+            &mut ask,
+            Output::Human,
+            &ExplicitFlags::default(),
+        );
+        assert_eq!(req.with_bdeps, None);
+        assert!(ask && keep_going);
+
+        // Explicit `--with-bdeps=n` in EMERGE_DEFAULT_OPTS is inherited unless overridden.
+        let cfg_nb = cfg_with("--with-bdeps=n --ask");
+        let mut req_nb = DepcleanRequest::default();
+        let mut kg = false;
+        let mut ask_nb = false;
+        apply_prune_defaults(
+            &cfg_nb,
+            &mut req_nb,
+            true,
+            &mut kg,
+            &mut ask_nb,
+            Output::Human,
+            &ExplicitFlags::default(),
+        );
+        assert_eq!(req_nb.with_bdeps, Some(false));
+        assert!(!ask_nb, "dry_run must suppress inherited --ask");
+
+        // Explicit CLI `--with-bdeps=y` takes precedence over EMERGE_DEFAULT_OPTS.
+        let mut req_ov = DepcleanRequest {
+            with_bdeps: Some(true),
+            ..DepcleanRequest::default()
+        };
+        let exp = ExplicitFlags {
+            with_bdeps: true,
+            ask: true,
+            ..ExplicitFlags::default()
+        };
+        apply_prune_defaults(
+            &cfg_nb,
+            &mut req_ov,
+            false,
+            &mut kg,
+            &mut ask_nb,
+            Output::Human,
+            &exp,
+        );
+        assert_eq!(req_ov.with_bdeps, Some(true));
+        assert!(!ask_nb);
     }
 }

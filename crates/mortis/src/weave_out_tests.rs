@@ -703,18 +703,21 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
         "  \x1b[31;1m*\x1b[0m \x1b[31;1m[ERROR]\x1b[0m \x1b[31mPostinst check reported failure\x1b[0m"
     );
 
-    // Informational `@world` recording uses green `>>>`, not warning `!!!`.
-    let world_ev = ExecEvent::Notice {
-        message: "recorded app-misc/demo in @world",
-    };
-    assert_eq!(
-        format_event_line(&world_ev, PLAIN).unwrap(),
-        ">>> recorded app-misc/demo in @world"
-    );
-    assert_eq!(
-        format_event_line(&world_ev, ANSI).unwrap(),
-        "\x1b[32;1m>>>\x1b[0m \x1b[32mrecorded app-misc/demo in @world\x1b[0m"
-    );
+    // Informational `@world` recording / deselecting uses green `>>>`, not warning `!!!`.
+    for msg in [
+        "recorded app-misc/demo in @world",
+        "deselected app-misc/demo from @world",
+    ] {
+        let world_ev = ExecEvent::Notice { message: msg };
+        assert_eq!(
+            format_event_line(&world_ev, PLAIN).unwrap(),
+            format!(">>> {msg}")
+        );
+        assert_eq!(
+            format_event_line(&world_ev, ANSI).unwrap(),
+            format!("\x1b[32;1m>>>\x1b[0m \x1b[32m{msg}\x1b[0m")
+        );
+    }
 
     // Multi-line elog block printed above an active 4-line TTY dashboard redraws cleanly without drift.
     let now = Instant::now();

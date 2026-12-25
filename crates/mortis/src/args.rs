@@ -12,6 +12,11 @@
 //! - Top-level emerge muscle memory: `mortis -pvuDN @world` or
 //!   `mortis -auDN @world` dispatches directly to `weave`.
 
+#[path = "args_prune.rs"]
+mod prune;
+
+pub(crate) use prune::{PruneArgs, has_depclean_flag_str};
+
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -170,6 +175,8 @@ pub(crate) enum Command {
     Resolve(ResolveArgs),
     /// `mortis weave ...` / `mortis upgrade ...`
     Weave(WeaveArgs),
+    /// `mortis prune ...` / `mortis -c ...` / `mortis --depclean ...`
+    Prune(PruneArgs),
     /// `mortis completions <fish|zsh|bash>`
     Completions(Shell),
     /// Hidden dynamic completion engine: `mortis __complete <shell> [words...]`
@@ -215,7 +222,7 @@ fn count(parser: &mut lexopt::Parser, name: &str) -> Result<usize, lexopt::Error
     Ok(n)
 }
 
-fn parse_yes_no(raw: &OsStr, flag: &str) -> Result<bool, lexopt::Error> {
+pub(crate) fn parse_yes_no(raw: &OsStr, flag: &str) -> Result<bool, lexopt::Error> {
     match raw.to_str() {
         Some("y" | "yes" | "true" | "1") => Ok(true),
         Some("n" | "no" | "false" | "0") => Ok(false),
@@ -244,7 +251,7 @@ fn parse_solver_backend(raw: &OsStr) -> Result<SolverBackend, lexopt::Error> {
     }
 }
 
-fn parse_merge_backend(raw: &OsStr) -> Result<MergeBackend, lexopt::Error> {
+pub(crate) fn parse_merge_backend(raw: &OsStr) -> Result<MergeBackend, lexopt::Error> {
     match raw.to_str() {
         Some("portage") => Ok(MergeBackend::Portage),
         Some("native") => Ok(MergeBackend::Native),
@@ -252,7 +259,7 @@ fn parse_merge_backend(raw: &OsStr) -> Result<MergeBackend, lexopt::Error> {
     }
 }
 
-fn opt_yes_no(parser: &mut lexopt::Parser, flag: &str) -> Result<bool, lexopt::Error> {
+pub(crate) fn opt_yes_no(parser: &mut lexopt::Parser, flag: &str) -> Result<bool, lexopt::Error> {
     match parser.optional_value() {
         Some(v) => parse_yes_no(&v, flag),
         None => Ok(true),
@@ -267,7 +274,7 @@ fn parse_load_average(parser: &mut lexopt::Parser) -> Result<f64, lexopt::Error>
     Ok(val)
 }
 
-fn set_output(output: &mut Output, wanted: Output) -> Result<(), lexopt::Error> {
+pub(crate) fn set_output(output: &mut Output, wanted: Output) -> Result<(), lexopt::Error> {
     if *output != Output::Human && *output != wanted {
         return Err("--json and --ndjson are mutually exclusive".into());
     }
@@ -299,6 +306,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     if first == "upgrade" {
         return parse_weave(lexopt::Parser::from_args(raw.into_iter().skip(1)), true);
     }
+    if first == "prune" {
+        return prune::parse_prune(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
     if first == "completions" {
         return parse_completions(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
@@ -306,7 +316,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         return parse_complete(raw.into_iter().skip(1));
     }
     if first.to_str().is_some_and(|s| s.starts_with('-')) {
-        // Top-level emerge muscle memory (e.g. `mortis -pvuDN @world`, `mortis -auDN @world`).
+        // Top-level emerge muscle memory: `-c`/`--depclean` -> `prune`, else -> `weave`.
+        if prune::has_depclean_flag(&raw) {
+            return prune::parse_prune(lexopt::Parser::from_args(raw));
+        }
         return parse_weave(lexopt::Parser::from_args(raw), false);
     }
     Err(format!("unexpected argument {:?}", first).into())
@@ -569,6 +582,7 @@ fn parse_solver_tokens(
         match arg {
             Short('h') | Long("help") if allow_meta => return Ok(SolverParse::Help),
             Short('V') | Long("version") if allow_meta => return Ok(SolverParse::Version),
+            Short('C') | Long("unmerge") => return Err(prune::UNMERGE_REFUSED.into()),
             Short('u') | Long("update") => {
                 req.update = true;
                 explicit.update = true;

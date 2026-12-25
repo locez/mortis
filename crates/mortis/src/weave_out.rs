@@ -329,7 +329,9 @@ fn format_notice(message: &str, style: Style) -> String {
         }
         return lines.join("\n");
     }
-    if message.starts_with("recorded ") && message.ends_with(" in @world") {
+    if (message.starts_with("recorded ") && message.ends_with(" in @world"))
+        || (message.starts_with("deselected ") && message.ends_with(" from @world"))
+    {
         return format!(
             "{} {}",
             style.paint("32;1", ">>>"),

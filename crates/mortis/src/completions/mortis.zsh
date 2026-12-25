@@ -28,27 +28,29 @@ _mortis() {
             ;;
     esac
 
-    local -a normal nospace
-    local val desc entry
+    local -a normal_vals normal_disp nospace_vals nospace_disp
+    local val desc disp
     while IFS=$'\t' read -r val desc; do
         [[ -z "$val" ]] && continue
         if [[ -n "$desc" ]]; then
-            entry="${val//:/\\:}:${desc}"
+            disp="${val} -- ${desc}"
         else
-            entry="${val//:/\\:}"
+            disp="${val}"
         fi
         if [[ "$val" == */ || "$val" == *= ]]; then
-            nospace+=("$entry")
+            nospace_vals+=("$val")
+            nospace_disp+=("$disp")
         else
-            normal+=("$entry")
+            normal_vals+=("$val")
+            normal_disp+=("$disp")
         fi
     done < <(mortis __complete zsh "${words[@]:0:$CURRENT}" 2>/dev/null)
 
-    if (( ${#nospace} > 0 )); then
-        _describe -t mortis-prefix 'mortis' nospace -S ''
+    if (( ${#nospace_vals} > 0 )); then
+        compadd -U -Q -V mortis-prefix -S '' -d nospace_disp -a nospace_vals
     fi
-    if (( ${#normal} > 0 )); then
-        _describe -t mortis 'mortis' normal
+    if (( ${#normal_vals} > 0 )); then
+        compadd -U -Q -V mortis -d normal_disp -a normal_vals
     fi
 }
 
