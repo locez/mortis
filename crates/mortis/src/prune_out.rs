@@ -101,7 +101,7 @@ fn format_protected(protected: &[ProtectedTarget], style: Style) -> String {
 fn format_entry(entry: &DepcleanEntry, style: Style) -> String {
     let mut line = format!(
         "[{}] {}{}",
-        style.paint("31;1", "uninstall"),
+        style.paint("31;1", "unmerge"),
         style.paint("31;1", &entry.cpv),
         style.paint("36", &format!(":{}", entry.slot)),
     );
@@ -219,12 +219,11 @@ mod tests {
             "{plain}"
         );
         assert!(
-            plain
-                .contains("[uninstall] dev-build/autoconf-2.72-r7:2.72::gentoo (omitted: 2.73-r2)"),
+            plain.contains("[unmerge] dev-build/autoconf-2.72-r7:2.72::gentoo (omitted: 2.73-r2)"),
             "{plain}"
         );
         assert!(
-            plain.contains("[uninstall] dev-util/orphan-1.0:0 (protected: 2.0)"),
+            plain.contains("[unmerge] dev-util/orphan-1.0:0 (protected: 2.0)"),
             "{plain}"
         );
         assert!(
@@ -238,7 +237,7 @@ mod tests {
         assert!(plain.contains("Calculated in 26 ms"), "{plain}");
 
         let colored = format_plan(&plan, ANSI);
-        assert!(colored.contains("\x1b[31;1muninstall\x1b[0m"), "{colored}");
+        assert!(colored.contains("\x1b[31;1munmerge\x1b[0m"), "{colored}");
         assert!(colored.contains("\x1b[36;1m@system\x1b[0m"), "{colored}");
         assert!(colored.contains("\x1b[33;1m>>>\x1b[0m"), "{colored}");
     }
