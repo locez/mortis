@@ -3,11 +3,13 @@
 
 use std::fmt;
 
+mod depclean;
 mod exec;
 mod manifest;
 mod report;
 mod resolve;
 
+pub use depclean::{DepcleanEntry, DepcleanPlan, DepcleanRequest, ProtectedTarget, ReverseDep};
 pub use exec::{ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary};
 pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
@@ -297,6 +299,71 @@ mod tests {
             ExecReport::from_json(&bad),
             Err(PlanError::Schema { found: 3 })
         ));
+    }
+
+    #[test]
+    fn depclean_plan_round_trip_and_uninstall_resolve_plan() {
+        let req_default: DepcleanRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(req_default, DepcleanRequest::default());
+        assert!(req_default.deselect);
+
+        let plan = DepcleanPlan {
+            schema_version: SCHEMA_VERSION,
+            remove: vec![
+                DepcleanEntry {
+                    cpv: "app-misc/top-1.0".into(),
+                    slot: "0".into(),
+                    repo: "gentoo".into(),
+                    protected_versions: Vec::new(),
+                    omitted_versions: Vec::new(),
+                },
+                DepcleanEntry {
+                    cpv: "dev-libs/lib-1.0".into(),
+                    slot: "1".into(),
+                    repo: "gentoo".into(),
+                    protected_versions: vec!["2.0".into()],
+                    omitted_versions: vec!["3.0".into()],
+                },
+            ],
+            protected: vec![ProtectedTarget {
+                cpv: "sys-libs/zlib-1.3".into(),
+                slot: "0".into(),
+                pulled_by: vec![ReverseDep {
+                    parent: "@system".into(),
+                    atom: "sys-libs/zlib".into(),
+                }],
+            }],
+            deselect_atoms: vec!["app-misc/top".into()],
+            installed_count: 10,
+            world_count: 2,
+            system_count: 3,
+            profile_count: 4,
+            required_count: 8,
+            warnings: vec!["note".into()],
+            elapsed_ms: 17,
+        };
+        let json = serde_json::to_string(&plan).unwrap();
+        assert_eq!(DepcleanPlan::from_json(&json).unwrap(), plan);
+        let bad = json.replace("\"schema_version\":1", "\"schema_version\":4");
+        assert!(matches!(
+            DepcleanPlan::from_json(&bad),
+            Err(PlanError::Schema { found: 4 })
+        ));
+
+        let rplan = plan.to_uninstall_resolve_plan();
+        assert!(rplan.is_resolved());
+        assert_eq!(rplan.actions.len(), 2);
+        assert_eq!(rplan.actions[0].kind, ActionKind::Uninstall);
+        assert_eq!(rplan.actions[0].change, ChangeKind::Uninstall);
+        assert!(rplan.actions[0].deps.is_empty());
+        assert_eq!(
+            rplan.actions[1].deps,
+            vec![PlannedDep {
+                target_index: 0,
+                kind: DepEdgeKind::Rdepend,
+                satisfied_by_vdb: false,
+            }]
+        );
     }
 
     #[test]

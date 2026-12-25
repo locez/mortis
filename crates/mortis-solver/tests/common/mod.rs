@@ -320,8 +320,20 @@ impl VdbMut<'_> {
         self.0.rdepend = s.into();
         self
     }
+    pub(crate) fn depend(&mut self, s: &str) -> &mut Self {
+        self.0.depend = s.into();
+        self
+    }
     pub(crate) fn bdepend(&mut self, s: &str) -> &mut Self {
         self.0.bdepend = s.into();
+        self
+    }
+    pub(crate) fn idepend(&mut self, s: &str) -> &mut Self {
+        self.0.idepend = s.into();
+        self
+    }
+    pub(crate) fn pdepend(&mut self, s: &str) -> &mut Self {
+        self.0.pdepend = s.into();
         self
     }
     pub(crate) fn defined_phases(&mut self, phases: &[&str]) -> &mut Self {

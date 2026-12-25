@@ -16,6 +16,7 @@
 
 mod conflict;
 mod dag;
+mod depclean;
 mod diagnostics;
 mod fetch_bridge;
 mod hydrate;
@@ -29,14 +30,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_plan::{
-    FetchManifest, PlanError, PlanSource, PlannedAction, ResolvePlan, ResolveRequest, ResolveStats,
-    ResolveStatus, Resolver, SCHEMA_VERSION,
+    DepcleanPlan, DepcleanRequest, FetchManifest, PlanError, PlanSource, PlannedAction,
+    ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, Resolver, SCHEMA_VERSION,
 };
 use mortis_pms::Cpn;
 use mortis_store::cache::{EbuildHydrator, PortageHydrator, load_repos};
 use mortis_store::config::{LoadOptions, PortageConfig};
 use mortis_store::packages::load_binpkgs;
-use mortis_store::vdb::load_vdb;
+use mortis_store::vdb::{VdbIndex, load_vdb};
 
 pub use fetch_bridge::FetchPlanner;
 pub use provider::SolverData;
@@ -228,6 +229,35 @@ impl Engine {
         action: &PlannedAction,
     ) -> Result<FetchManifest, PlanError> {
         FetchPlanner::new(data).manifest_for_action(action)
+    }
+
+    /// Computes a safe `depclean` plan by loading ONLY `PortageConfig` and VDB
+    /// (skipping repository `md5-cache` and binpkg indexes for `< 50 ms` speed).
+    pub fn depclean(&self, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError> {
+        let t0 = Instant::now();
+        let opts = LoadOptions {
+            config_root: self.config.config_root.clone(),
+            root: self.config.root.clone(),
+            repo_overrides: self.config.repo_overrides.clone(),
+            env_overrides: Default::default(),
+        }
+        .with_host_env();
+        let config =
+            PortageConfig::load(&opts).map_err(|e| PlanError::Source(format!("config: {e}")))?;
+        let vdb = load_vdb(&config.root).map_err(|e| PlanError::Source(format!("vdb: {e}")))?;
+        let mut plan = Self::depclean_loaded(&config, &vdb, req)?;
+        plan.elapsed_ms = t0.elapsed().as_millis() as u64;
+        Ok(plan)
+    }
+
+    /// Computes a safe `depclean` plan against an already-loaded
+    /// `(PortageConfig, VdbIndex)` snapshot (zero disk I/O).
+    pub fn depclean_loaded(
+        config: &PortageConfig,
+        vdb: &VdbIndex,
+        req: &DepcleanRequest,
+    ) -> Result<DepcleanPlan, PlanError> {
+        depclean::compute_depclean(config, vdb, req)
     }
 }
 
