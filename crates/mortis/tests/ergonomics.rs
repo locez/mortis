@@ -275,6 +275,122 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
     ]);
     assert_eq!(no_color.status.code(), Some(0));
     assert!(!String::from_utf8_lossy(&no_color.stdout).contains('\x1b'));
+
+    // 7. `CLICOLOR_FORCE=1` enables color on piped stdout under Auto; `NO_COLOR=1` and `TERM=dumb` override it.
+    let clicolor = Command::new(BIN)
+        .args([
+            "resolve",
+            "--ignore-default-opts",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "dev-libs/delta",
+        ])
+        .env_remove("EMERGE_DEFAULT_OPTS")
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color")
+        .env("CLICOLOR_FORCE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(clicolor.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&clicolor.stdout).contains('\x1b'),
+        "expected ANSI under CLICOLOR_FORCE=1"
+    );
+
+    let clicolor_blocked = Command::new(BIN)
+        .args([
+            "resolve",
+            "--ignore-default-opts",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "dev-libs/delta",
+        ])
+        .env_remove("EMERGE_DEFAULT_OPTS")
+        .env("TERM", "xterm-256color")
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR_FORCE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(clicolor_blocked.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&clicolor_blocked.stdout).contains('\x1b'));
+
+    let dumb_blocked = Command::new(BIN)
+        .args([
+            "resolve",
+            "--ignore-default-opts",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "dev-libs/delta",
+        ])
+        .env_remove("EMERGE_DEFAULT_OPTS")
+        .env_remove("NO_COLOR")
+        .env("TERM", "dumb")
+        .env("CLICOLOR_FORCE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(dumb_blocked.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&dumb_blocked.stdout).contains('\x1b'));
+
+    // 8. Q2 verbosity: Normal concise timing, `-v` full timing breakdown, `-q` omits timing.
+    let norm = run(&[
+        "resolve",
+        "--ignore-default-opts",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "--repo-override",
+        &repo_ov,
+        "dev-libs/delta",
+    ]);
+    let norm_out = String::from_utf8_lossy(&norm.stdout);
+    assert!(norm_out.contains("Resolved in "), "{norm_out}");
+    assert!(!norm_out.contains("(load:"), "{norm_out}");
+
+    let verb = run(&[
+        "resolve",
+        "-v",
+        "--ignore-default-opts",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "--repo-override",
+        &repo_ov,
+        "dev-libs/delta",
+    ]);
+    let verb_out = String::from_utf8_lossy(&verb.stdout);
+    assert!(verb_out.contains("(load:"), "{verb_out}");
+
+    let quiet = run(&[
+        "resolve",
+        "-q",
+        "--ignore-default-opts",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "--repo-override",
+        &repo_ov,
+        "dev-libs/delta",
+    ]);
+    let quiet_out = String::from_utf8_lossy(&quiet.stdout);
+    assert!(!quiet_out.contains("Resolved in "), "{quiet_out}");
 }
 
 #[test]

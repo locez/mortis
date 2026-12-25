@@ -1,5 +1,10 @@
-//! Multi-line vertical-tree live ANSI TTY dashboard state, speed estimation,
-//! and width-safe truncation for `mortis weave` (zero external deps, zero `unsafe`).
+//! Multi-line vertical-tree live ANSI TTY dashboard state, speed/ETA
+//! estimation, synchronized redraw protocol, and `OSC 9;4` / `xterm-title`
+//! support for `mortis weave`, `mortis prune`, and `mortis fetch` (zero
+//! external deps, zero `unsafe`).
+
+#[path = "weave_dash_render.rs"]
+mod render;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -7,18 +12,24 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use mortis_exec::ExecEvent;
-use mortis_plan::ExecItemOutcome;
+use mortis_fetch::Event as FetchEvent;
+use mortis_plan::{ExecItemOutcome, Outcome};
 
-use crate::output::{Style, human_bytes};
+use crate::output::Style;
+use crate::term::{OscProgress, osc_progress, osc_reset_all, osc_title};
 
-/// Progress bar width in display columns.
-const BAR_WIDTH: usize = 20;
+#[cfg(test)]
+pub(crate) use crate::term::{clip_ansi, visible_len};
+pub(crate) use render::dashboard_lines;
+
 /// Fallback terminal width when `COLUMNS` is unset or unparseable.
 const DEFAULT_COLS: usize = 100;
 /// Minimum clamped terminal width.
 const MIN_COLS: usize = 40;
 /// Maximum clamped terminal width.
 const MAX_COLS: usize = 400;
+/// Default maximum concurrent fetch file rows shown when height is unconstrained.
+pub(crate) const MAX_FETCH_SHOWN: usize = 6;
 /// Drop rate display to 0 if no progress arrived for this long.
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -39,6 +50,19 @@ pub(crate) fn term_cols_with(env_columns: Option<&str>, ioctl_cols: Option<usize
         .map_or(DEFAULT_COLS, |c| c.clamp(MIN_COLS, MAX_COLS))
 }
 
+/// Queries terminal height from stderr `TIOCGWINSZ` / `LINES` and returns the
+/// safe maximum dashboard row budget (`ws_row.saturating_sub(2)`).
+pub(crate) fn term_max_rows() -> Option<usize> {
+    term_max_rows_with(mortis_exec::stderr_terminal_rows())
+}
+
+/// Pure dashboard row-cap calculation (`ws_row.saturating_sub(2).max(1)`).
+pub(crate) fn term_max_rows_with(ws_rows: Option<usize>) -> Option<usize> {
+    ws_rows
+        .filter(|&r| r > 0)
+        .map(|r| r.saturating_sub(2).max(1))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveFile {
     pub(crate) cpv: String,
@@ -49,6 +73,8 @@ pub(crate) struct ActiveFile {
     pub(crate) last_sample_at: Instant,
     pub(crate) last_sample_bytes: u64,
     pub(crate) rate_bps: f64,
+    pub(crate) retries: u32,
+    pub(crate) retry_reason: Option<String>,
 }
 
 impl ActiveFile {
@@ -62,12 +88,15 @@ impl ActiveFile {
             last_sample_at: now,
             last_sample_bytes: bytes,
             rate_bps: 0.0,
+            retries: 0,
+            retry_reason: None,
         }
     }
 
     fn update(&mut self, bytes: u64, total: Option<u64>, now: Instant) {
         if bytes > self.bytes {
             self.last_progress_at = now;
+            self.retry_reason = None;
         }
         self.bytes = bytes;
         if total.is_some() {
@@ -94,7 +123,13 @@ impl ActiveFile {
         }
     }
 
-    fn effective_rate(&self, now: Instant) -> f64 {
+    fn mark_retry(&mut self, reason: &str, now: Instant) {
+        self.retries = self.retries.saturating_add(1);
+        self.retry_reason = Some(reason.to_owned());
+        self.last_progress_at = now;
+    }
+
+    pub(crate) fn effective_rate(&self, now: Instant) -> f64 {
         if now.saturating_duration_since(self.last_progress_at) > STALL_TIMEOUT {
             0.0
         } else {
@@ -106,60 +141,137 @@ impl ActiveFile {
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveBuild {
     pub(crate) started_at: Instant,
+    pub(crate) phase: Option<String>,
 }
 
-/// Live TTY dashboard layout mode (`Weave`: 4+ lines; `Prune`: 2 lines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PretendState {
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+    pub(crate) current: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmissionView {
+    pub(crate) reason: Option<String>,
+    pub(crate) waiting: usize,
+}
+
+/// Live TTY dashboard layout mode (`Weave`: 4+ lines; `Prune`: 2 lines; `Fetch`: 1+ lines).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum DashMode {
-    /// Full 4+ line dashboard (`Progress`, `Fetch`, `Build`, `Merge`).
+    /// Full 4+ line dashboard (`Progress`, optional `Pretend`, `Fetch`, `Build`, `Merge`/`Finalize`).
     #[default]
     Weave,
-    /// Compact 2-line dashboard (`Progress` unmerged count + `Unmerge` row).
+    /// Compact 2-line dashboard (`Progress` unmerged count + `Unmerge`/`Finalize` row).
     Prune,
+    /// Standalone concurrent fetcher (`Fetch` progress/rate/ETA + parallel file tree).
+    Fetch,
 }
 
 /// Live state tracked for the vertical-tree TTY dashboard.
 #[derive(Debug)]
 pub(crate) struct LiveState {
     pub(crate) mode: DashMode,
+    pub(crate) verb: &'static str,
     pub(crate) total: usize,
     pub(crate) max_jobs: usize,
+    pub(crate) max_rows: Option<usize>,
     pub(crate) started_at: Instant,
     pub(crate) outcomes: BTreeMap<String, ExecItemOutcome>,
+    pub(crate) pretend: Option<PretendState>,
+    pub(crate) admission: Option<AdmissionView>,
     pub(crate) active_files: BTreeMap<String, ActiveFile>,
     pub(crate) fetched_files: BTreeSet<String>,
+    pub(crate) fetch_total_bytes: u64,
+    pub(crate) fetch_done_bytes: u64,
+    pub(crate) fetch_done_count: usize,
+    pub(crate) fetch_failed_count: usize,
     pub(crate) building: BTreeMap<String, ActiveBuild>,
     pub(crate) barrier: Option<(String, usize)>,
     pub(crate) merging: Option<(String, Instant)>,
+    pub(crate) finalizing: Option<Instant>,
     pub(crate) last_lines: Vec<String>,
     pub(crate) cursor_hidden: bool,
     pub(crate) last_draw: Option<Instant>,
+    pub(crate) osc_enabled: bool,
+    pub(crate) last_osc_title: String,
+    pub(crate) last_osc_progress: Option<OscProgress>,
     pub(crate) closed: bool,
 }
 
 impl LiveState {
     pub(crate) fn new(total: usize, max_jobs: usize, mode: DashMode, now: Instant) -> Self {
+        let verb = match mode {
+            DashMode::Weave => "weave",
+            DashMode::Prune => "prune",
+            DashMode::Fetch => "fetch",
+        };
         Self {
             mode,
+            verb,
             total,
             max_jobs: max_jobs.max(1),
+            max_rows: None,
             started_at: now,
             outcomes: BTreeMap::new(),
+            pretend: None,
+            admission: None,
             active_files: BTreeMap::new(),
             fetched_files: BTreeSet::new(),
+            fetch_total_bytes: 0,
+            fetch_done_bytes: 0,
+            fetch_done_count: 0,
+            fetch_failed_count: 0,
             building: BTreeMap::new(),
             barrier: None,
             merging: None,
+            finalizing: None,
             last_lines: Vec::new(),
             cursor_hidden: false,
             last_draw: None,
+            osc_enabled: false,
+            last_osc_title: String::new(),
+            last_osc_progress: None,
             closed: false,
         }
     }
 
-    /// Updates state from `event`; returns `true` if a redraw should happen promptly.
+    /// Sets the command verb displayed in `xterm-title` (`"upgrade"`, `"weave"`, `"prune"`, `"fetch"`).
+    pub(crate) fn with_verb(mut self, verb: &'static str) -> Self {
+        self.verb = verb;
+        self
+    }
+
+    /// Enables or disables `xterm-title` (`OSC 0`) and progress bar (`OSC 9;4`) emission.
+    pub(crate) fn with_osc(mut self, enabled: bool) -> Self {
+        self.osc_enabled = enabled;
+        self
+    }
+
+    /// Updates state from an execution event; returns `true` if a redraw should happen promptly.
     pub(crate) fn apply(&mut self, event: &ExecEvent<'_>, now: Instant) -> bool {
         match *event {
+            ExecEvent::PretendStarted { count } if count > 0 => {
+                self.pretend = Some(PretendState {
+                    done: 0,
+                    total: count,
+                    current: None,
+                });
+                true
+            }
+            ExecEvent::PretendProgress { done, total, cpv } => {
+                self.pretend = Some(PretendState {
+                    done,
+                    total,
+                    current: Some(cpv.to_owned()),
+                });
+                true
+            }
+            ExecEvent::PretendFinished { .. } => {
+                self.pretend = None;
+                true
+            }
             ExecEvent::FetchProgress {
                 cpv,
                 name,
@@ -184,6 +296,16 @@ impl LiveState {
                 }
                 false
             }
+            ExecEvent::FetchRetry {
+                cpv, name, reason, ..
+            } => {
+                let entry = self
+                    .active_files
+                    .entry(name.to_owned())
+                    .or_insert_with(|| ActiveFile::new(cpv.to_owned(), 0, None, now));
+                entry.mark_retry(reason, now);
+                true
+            }
             ExecEvent::FetchFinished { cpv, ok } => {
                 self.active_files.retain(|_, f| f.cpv != cpv);
                 if !ok {
@@ -192,10 +314,40 @@ impl LiveState {
                 }
                 true
             }
+            ExecEvent::AdmissionStatus { reason, waiting } => {
+                let next = if reason.is_none() && waiting == 0 {
+                    None
+                } else {
+                    Some(AdmissionView {
+                        reason: reason.map(ToOwned::to_owned),
+                        waiting,
+                    })
+                };
+                if self.admission != next {
+                    self.admission = next;
+                    true
+                } else {
+                    false
+                }
+            }
             ExecEvent::BuildStarted { cpv, .. } => {
-                self.building
-                    .insert(cpv.to_owned(), ActiveBuild { started_at: now });
+                self.building.insert(
+                    cpv.to_owned(),
+                    ActiveBuild {
+                        started_at: now,
+                        phase: None,
+                    },
+                );
                 true
+            }
+            ExecEvent::BuildPhase { cpv, phase } => {
+                if let Some(build) = self.building.get_mut(cpv)
+                    && build.phase.as_deref() != Some(phase)
+                {
+                    build.phase = Some(phase.to_owned());
+                    return true;
+                }
+                false
             }
             ExecEvent::BuildFinished { cpv, ok, .. } => {
                 self.building.remove(cpv);
@@ -233,26 +385,170 @@ impl LiveState {
                 self.outcomes.insert(item.cpv.clone(), item.outcome);
                 true
             }
+            ExecEvent::FinalizeStarted => {
+                self.merging = None;
+                self.barrier = None;
+                self.admission = None;
+                self.finalizing = Some(now);
+                true
+            }
             ExecEvent::WaveSummary { .. } => {
+                self.pretend = None;
+                self.admission = None;
                 self.active_files.clear();
                 self.building.clear();
                 self.barrier = None;
                 self.merging = None;
+                self.finalizing = None;
                 self.closed = true;
                 true
             }
             ExecEvent::PretendStarted { .. }
-            | ExecEvent::PretendProgress { .. }
-            | ExecEvent::PretendFinished { .. }
             | ExecEvent::FetchStarted { .. }
-            | ExecEvent::FetchRetry { .. }
             | ExecEvent::BuildQueued { .. }
-            | ExecEvent::AdmissionStatus { .. }
-            | ExecEvent::BuildPhase { .. }
-            | ExecEvent::FinalizeStarted
             | ExecEvent::Notice { .. } => false,
         }
     }
+
+    /// Updates state from a standalone `mortis fetch` event; returns `true` on
+    /// structural state changes that warrant an immediate redraw.
+    pub(crate) fn apply_fetch(&mut self, event: &FetchEvent<'_>, now: Instant) -> bool {
+        match *event {
+            FetchEvent::Queued { size, .. } => {
+                self.total += 1;
+                if let Some(sz) = size {
+                    self.fetch_total_bytes = self.fetch_total_bytes.saturating_add(sz);
+                }
+                true
+            }
+            FetchEvent::Started { name, total, .. } => {
+                self.active_files
+                    .entry(name.to_owned())
+                    .and_modify(|e| {
+                        if total.is_some() {
+                            e.total = total;
+                        }
+                    })
+                    .or_insert_with(|| ActiveFile::new(String::new(), 0, total, now));
+                true
+            }
+            FetchEvent::Progress { name, bytes } => {
+                match self.active_files.get_mut(name) {
+                    Some(entry) => entry.update(bytes, None, now),
+                    None => {
+                        self.active_files.insert(
+                            name.to_owned(),
+                            ActiveFile::new(String::new(), bytes, None, now),
+                        );
+                        return true;
+                    }
+                }
+                false
+            }
+            FetchEvent::Retry { name, reason, .. } => {
+                let entry = self
+                    .active_files
+                    .entry(name.to_owned())
+                    .or_insert_with(|| ActiveFile::new(String::new(), 0, None, now));
+                entry.mark_retry(reason, now);
+                true
+            }
+            FetchEvent::Finished(item) => {
+                self.active_files.remove(&item.name);
+                self.fetched_files.insert(item.name.clone());
+                self.fetch_done_count += 1;
+                self.fetch_done_bytes = self.fetch_done_bytes.saturating_add(item.bytes);
+                if matches!(item.outcome, Outcome::Failed | Outcome::Invalid) {
+                    self.fetch_failed_count += 1;
+                }
+                true
+            }
+        }
+    }
+
+    fn osc_progress_state(&self) -> OscProgress {
+        if self.pretend.is_some() || self.finalizing.is_some() {
+            return OscProgress::Indeterminate;
+        }
+        if self.mode == DashMode::Fetch {
+            if self.fetch_total_bytes > 0 {
+                let active: u64 = self.active_files.values().map(|f| f.bytes).sum();
+                let done = self.fetch_done_bytes.saturating_add(active);
+                let pct = ((done.min(self.fetch_total_bytes) as u128 * 100)
+                    / self.fetch_total_bytes as u128) as u8;
+                return OscProgress::Normal(pct);
+            }
+            if let Some(pct) = (self.fetch_done_count.min(self.total) * 100).checked_div(self.total)
+            {
+                return OscProgress::Normal(pct as u8);
+            }
+            return OscProgress::Indeterminate;
+        }
+        let done = count_done(&self.outcomes).min(self.total);
+        match (done * 100).checked_div(self.total) {
+            Some(pct) => OscProgress::Normal(pct as u8),
+            None => OscProgress::Indeterminate,
+        }
+    }
+
+    fn osc_title_text(&self) -> String {
+        match self.mode {
+            DashMode::Fetch => {
+                if self.active_files.is_empty() {
+                    format!("mortis fetch: {}/{}", self.fetch_done_count, self.total)
+                } else {
+                    format!(
+                        "mortis fetch: {}/{} ({} active)",
+                        self.fetch_done_count,
+                        self.total,
+                        self.active_files.len()
+                    )
+                }
+            }
+            DashMode::Prune => {
+                if self.finalizing.is_some() {
+                    "mortis prune: finalizing...".to_owned()
+                } else {
+                    let done = count_done(&self.outcomes).min(self.total);
+                    format!("mortis prune: {done}/{}", self.total)
+                }
+            }
+            DashMode::Weave => {
+                if let Some(p) = &self.pretend {
+                    format!("mortis {}: pretend {}/{}", self.verb, p.done, p.total)
+                } else if self.finalizing.is_some() {
+                    format!("mortis {}: finalizing...", self.verb)
+                } else {
+                    let done = count_done(&self.outcomes).min(self.total);
+                    if self.building.is_empty() {
+                        format!("mortis {}: {done}/{}", self.verb, self.total)
+                    } else {
+                        format!(
+                            "mortis {}: {done}/{} ({} building)",
+                            self.verb,
+                            self.total,
+                            self.building.len()
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn count_done(outcomes: &BTreeMap<String, ExecItemOutcome>) -> usize {
+    outcomes
+        .values()
+        .filter(|o| {
+            matches!(
+                o,
+                ExecItemOutcome::Merged
+                    | ExecItemOutcome::Unmerged
+                    | ExecItemOutcome::Failed
+                    | ExecItemOutcome::Skipped
+            )
+        })
+        .count()
 }
 
 /// DEC Synchronized Output start/end markers (silently ignored by legacy VT100).
@@ -269,14 +565,39 @@ fn push_rewind(buf: &mut String, prev: usize) {
     }
 }
 
-/// Clears any rendered dashboard and restores the terminal cursor in one
-/// atomic synchronized write. Never emits `\x1b[0A`.
-pub(crate) fn clear_dashboard(out: &mut impl Write, s: &mut LiveState) {
-    let prev = s.last_lines.len();
-    if prev == 0 && !s.cursor_hidden {
+fn push_osc_updates(buf: &mut String, s: &mut LiveState) {
+    if !s.osc_enabled {
         return;
     }
-    let mut buf = String::with_capacity(64);
+    let prog = s.osc_progress_state();
+    if s.last_osc_progress != Some(prog) {
+        buf.push_str(&osc_progress(prog));
+        s.last_osc_progress = Some(prog);
+    }
+    let title = s.osc_title_text();
+    if s.last_osc_title != title {
+        buf.push_str(&osc_title(&title));
+        s.last_osc_title = title;
+    }
+}
+
+fn push_osc_reset(buf: &mut String, s: &mut LiveState) {
+    if s.osc_enabled && (s.last_osc_progress.is_some() || !s.last_osc_title.is_empty()) {
+        buf.push_str(&osc_reset_all());
+        s.last_osc_progress = None;
+        s.last_osc_title.clear();
+    }
+}
+
+/// Clears any rendered dashboard, resets `OSC 9;4` + `xterm-title`, and
+/// restores the terminal cursor in one atomic synchronized write. Never emits `\x1b[0A`.
+pub(crate) fn clear_dashboard(out: &mut impl Write, s: &mut LiveState) {
+    let prev = s.last_lines.len();
+    let has_osc = s.osc_enabled && (s.last_osc_progress.is_some() || !s.last_osc_title.is_empty());
+    if prev == 0 && !s.cursor_hidden && !has_osc {
+        return;
+    }
+    let mut buf = String::with_capacity(96);
     buf.push_str(SYNC_START);
     if prev > 0 {
         push_rewind(&mut buf, prev);
@@ -287,6 +608,7 @@ pub(crate) fn clear_dashboard(out: &mut impl Write, s: &mut LiveState) {
         buf.push_str(CURSOR_SHOW);
         s.cursor_hidden = false;
     }
+    push_osc_reset(&mut buf, s);
     buf.push_str(SYNC_END);
     let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
@@ -324,6 +646,7 @@ pub(crate) fn draw_dashboard(
     if lines.len() < prev {
         buf.push_str("\x1b[J");
     }
+    push_osc_updates(&mut buf, s);
     buf.push_str(SYNC_END);
     let _ = out.write_all(buf.as_bytes());
     let _ = out.flush();
@@ -361,6 +684,7 @@ pub(crate) fn emit_line_and_draw(
             buf.push_str(CURSOR_SHOW);
             s.cursor_hidden = false;
         }
+        push_osc_reset(&mut buf, s);
     } else {
         if !s.cursor_hidden {
             buf.push_str(CURSOR_HIDE);
@@ -377,6 +701,7 @@ pub(crate) fn emit_line_and_draw(
         if written + lines.len() < prev {
             buf.push_str("\x1b[J");
         }
+        push_osc_updates(&mut buf, s);
         s.last_lines = lines;
         s.last_draw = Some(now);
     }
@@ -385,376 +710,6 @@ pub(crate) fn emit_line_and_draw(
     let _ = out.flush();
 }
 
-/// Formats all width-clipped live dashboard lines (dynamic vertical tree for
-/// active fetches & parallel builds; pure function for tests).
-pub(crate) fn dashboard_lines(
-    s: &LiveState,
-    now: Instant,
-    style: Style,
-    cols: usize,
-) -> Vec<String> {
-    let limit = cols.saturating_sub(1);
-    if s.mode == DashMode::Prune {
-        return vec![
-            clip_ansi(&progress_line(s, now, style), limit),
-            clip_ansi(&merge_line(s, now, style), limit),
-        ];
-    }
-    let mut lines = Vec::with_capacity(4 + s.active_files.len() + s.building.len());
-    lines.push(clip_ansi(&progress_line(s, now, style), limit));
-    push_fetch_lines(&mut lines, s, now, style, limit);
-    push_build_lines(&mut lines, s, now, style, limit);
-    lines.push(clip_ansi(&merge_line(s, now, style), limit));
-    lines
-}
-
-fn tree_branch(is_last: bool, style: Style) -> String {
-    style.paint("2", if is_last { "  └─ " } else { "  ├─ " })
-}
-
-fn row_label(name: &str, code: &str, style: Style) -> String {
-    let pad = 9usize.saturating_sub(name.len());
-    format!("{}{}", style.paint(code, name), " ".repeat(pad))
-}
-
-fn progress_line(s: &LiveState, now: Instant, style: Style) -> String {
-    let mut merged = 0usize;
-    let mut unmerged = 0usize;
-    let mut failed = 0usize;
-    let mut skipped = 0usize;
-    for outcome in s.outcomes.values() {
-        match outcome {
-            ExecItemOutcome::Merged => merged += 1,
-            ExecItemOutcome::Unmerged => unmerged += 1,
-            ExecItemOutcome::Failed => failed += 1,
-            ExecItemOutcome::Skipped => skipped += 1,
-            _ => {}
-        }
-    }
-    let done = (merged + unmerged + failed + skipped).min(s.total);
-    let filled = (done * BAR_WIDTH).checked_div(s.total).unwrap_or(0);
-    let bar = format!(
-        "[{}{}]",
-        style.paint("32;1", &"█".repeat(filled)),
-        style.paint("2", &"░".repeat(BAR_WIDTH - filled))
-    );
-    let width = s.total.to_string().len().max(2);
-    let failed_text = format!("{failed} failed");
-    let failed_col = if failed > 0 {
-        style.paint("31;1", &failed_text)
-    } else {
-        style.paint("2", &failed_text)
-    };
-    let sep = style.paint("2", "  |  ");
-    let mut parts = if s.mode == DashMode::Prune {
-        let count_str = format!("{unmerged:>width$}/{} unmerged", s.total);
-        let unmerged_col = if unmerged > 0 {
-            style.paint("35;1", &count_str)
-        } else {
-            count_str
-        };
-        vec![unmerged_col]
-    } else {
-        let count_str = format!("{merged:>width$}/{} merged", s.total);
-        let merged_col = if merged > 0 {
-            style.paint("32;1", &count_str)
-        } else {
-            count_str
-        };
-        let mut p = vec![merged_col];
-        if unmerged > 0 {
-            p.push(style.paint("35;1", &format!("{unmerged} unmerged")));
-        }
-        p
-    };
-    if skipped > 0 {
-        parts.push(style.paint("33;1", &format!("{skipped} skipped")));
-    }
-    parts.push(failed_col);
-    parts.push(style.paint(
-        "36",
-        &format_secs_short(now.saturating_duration_since(s.started_at)),
-    ));
-    format!(
-        "{}{bar} {}",
-        row_label("Progress", "1", style),
-        parts.join(&sep)
-    )
-}
-
-fn push_fetch_lines(
-    out: &mut Vec<String>,
-    s: &LiveState,
-    now: Instant,
-    style: Style,
-    limit: usize,
-) {
-    let pfx = row_label("Fetch", "36;1", style);
-    if s.active_files.is_empty() {
-        let status = if s.fetched_files.is_empty() {
-            style.paint("2", "idle")
-        } else {
-            let n = s.fetched_files.len();
-            let noun = if n == 1 { "file" } else { "files" };
-            style.paint("32", &format!("done ({n} {noun})"))
-        };
-        out.push(clip_ansi(&format!("{pfx}{status}"), limit));
-        return;
-    }
-    let badge = style.paint("36;1", &format!("[{} active]", s.active_files.len()));
-    out.push(clip_ansi(&format!("{pfx}{badge}"), limit));
-
-    const MAX_SHOWN: usize = 6;
-    let shown: Vec<(&String, &ActiveFile)> = s.active_files.iter().take(MAX_SHOWN).collect();
-    let extra = s.active_files.len().saturating_sub(shown.len());
-    let max_name = limit.saturating_sub(34).max(16);
-    let col_w = shown
-        .iter()
-        .map(|(n, _)| n.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(max_name)
-        .max(24.min(max_name));
-
-    for (idx, (name, f)) in shown.iter().enumerate() {
-        let is_last = extra == 0 && idx + 1 == shown.len();
-        let short = short_filename(name, col_w);
-        let pad = " ".repeat(col_w.saturating_sub(short.chars().count()) + 2);
-        let xfer = format_transfer(f.bytes, f.total);
-        let rate = f.effective_rate(now);
-        let detail = if rate >= 1024.0 {
-            format!(
-                "{} {}",
-                style.paint("36", &xfer),
-                style.paint("2", &format!("({}/s)", human_bytes(rate as u64)))
-            )
-        } else {
-            style.paint("36", &xfer)
-        };
-        out.push(clip_ansi(
-            &format!("{}{short}{pad}{detail}", tree_branch(is_last, style)),
-            limit,
-        ));
-    }
-    if extra > 0 {
-        out.push(clip_ansi(
-            &format!(
-                "{}{}",
-                tree_branch(true, style),
-                style.paint("2", &format!("+{extra} more"))
-            ),
-            limit,
-        ));
-    }
-}
-
-fn push_build_lines(
-    out: &mut Vec<String>,
-    s: &LiveState,
-    now: Instant,
-    style: Style,
-    limit: usize,
-) {
-    let pfx = row_label("Build", "36;1", style);
-    if s.building.is_empty() {
-        out.push(clip_ansi(
-            &format!("{pfx}{}", style.paint("2", "idle")),
-            limit,
-        ));
-        return;
-    }
-    let badge = style.paint(
-        "36;1",
-        &format!("[{}/{} jobs]", s.building.len(), s.max_jobs),
-    );
-    out.push(clip_ansi(&format!("{pfx}{badge}"), limit));
-
-    let mut active: Vec<(&String, &ActiveBuild)> = s.building.iter().collect();
-    active.sort_by(|(ca, ba), (cb, bb)| ba.started_at.cmp(&bb.started_at).then_with(|| ca.cmp(cb)));
-    let elapsed_strs: Vec<String> = active
-        .iter()
-        .map(|(_, b)| format_secs_short(now.saturating_duration_since(b.started_at)))
-        .collect();
-    let time_w = elapsed_strs
-        .iter()
-        .map(String::len)
-        .max()
-        .unwrap_or(3)
-        .max(3);
-    let max_name = limit.saturating_sub(7 + time_w).max(16);
-    let col_w = active
-        .iter()
-        .map(|(c, _)| c.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(max_name)
-        .max(32.min(max_name));
-
-    for (idx, ((cpv, _), elapsed)) in active.iter().zip(&elapsed_strs).enumerate() {
-        let is_last = idx + 1 == active.len();
-        let name = short_filename(cpv, col_w);
-        let pad = " ".repeat(col_w.saturating_sub(name.chars().count()) + 2);
-        out.push(clip_ansi(
-            &format!(
-                "{}{}{pad}{}",
-                tree_branch(is_last, style),
-                style.paint("32", &name),
-                style.paint("2", &format!("{elapsed:>time_w$}"))
-            ),
-            limit,
-        ));
-    }
-}
-
-fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
-    let (pfx, verb, verb_code, cpv_code) = if s.mode == DashMode::Prune {
-        (
-            row_label("Unmerge", "35;1", style),
-            "unmerging",
-            "35;1",
-            "35",
-        )
-    } else {
-        (row_label("Merge", "32;1", style), "merging", "32;1", "32")
-    };
-    if let Some((cpv, since)) = &s.merging {
-        let secs = now.saturating_duration_since(*since).as_secs_f64();
-        return format!(
-            "{pfx}{} {} {}",
-            style.paint(verb_code, verb),
-            style.paint(cpv_code, cpv),
-            style.paint("2", &format!("({secs:.1}s)"))
-        );
-    }
-    if let Some((cpv, snapshot)) = &s.barrier {
-        let active = if !s.building.is_empty() {
-            s.building.len()
-        } else {
-            *snapshot
-        };
-        let detail = if active > 0 {
-            let noun = if active == 1 { "build" } else { "builds" };
-            format!("(draining {active} {noun})")
-        } else {
-            "(ready)".to_owned()
-        };
-        return format!(
-            "{pfx}{} {} {}",
-            style.paint("33;1", "barrier"),
-            style.paint("33;1", cpv),
-            style.paint("2", &detail)
-        );
-    }
-    format!("{pfx}{}", style.paint("2", "idle"))
-}
-
-fn short_filename(name: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max_chars || max_chars < 6 {
-        return name.to_owned();
-    }
-    let tail = 6usize.min(max_chars / 3);
-    let head = max_chars - tail - 1;
-    let mut out: String = chars[..head].iter().collect();
-    out.push('…');
-    out.extend(&chars[chars.len() - tail..]);
-    out
-}
-
-fn format_transfer(bytes: u64, total: Option<u64>) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let Some(t) = total.filter(|&t| t > 0) else {
-        return human_bytes(bytes);
-    };
-    if t as f64 >= GIB {
-        format!("{:.1}/{:.1} GiB", bytes as f64 / GIB, t as f64 / GIB)
-    } else if t >= 10 * 1024 * 1024 {
-        format!("{:.0}/{:.0} MiB", bytes as f64 / MIB, t as f64 / MIB)
-    } else if t >= 1024 * 1024 {
-        format!("{:.1}/{:.1} MiB", bytes as f64 / MIB, t as f64 / MIB)
-    } else if t >= 1024 {
-        format!("{:.0}/{:.0} KiB", bytes as f64 / KIB, t as f64 / KIB)
-    } else {
-        format!("{bytes}/{t} B")
-    }
-}
-
-fn format_secs_short(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs >= 3600 {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
-}
-
-/// Counts visible display characters, ignoring ANSI CSI escape sequences.
-pub(crate) fn visible_len(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut count = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            continue;
-        }
-        let ch = s[i..].chars().next().unwrap();
-        count += 1;
-        i += ch.len_utf8();
-    }
-    count
-}
-
-/// Truncates `s` to at most `max_cols` visible columns, preserving ANSI CSI
-/// escapes and appending `…` + `\x1b[0m` if clipped mid-string.
-pub(crate) fn clip_ansi(s: &str, max_cols: usize) -> String {
-    if visible_len(s) <= max_cols {
-        return s.to_owned();
-    }
-    if max_cols == 0 {
-        return String::new();
-    }
-    let keep = max_cols.saturating_sub(1);
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let mut vis = 0;
-    let mut saw_ansi = false;
-    let mut out = String::with_capacity(s.len());
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let start = i;
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            saw_ansi = true;
-            out.push_str(&s[start..i]);
-            continue;
-        }
-        if vis >= keep {
-            break;
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        vis += 1;
-        i += ch.len_utf8();
-    }
-    out.push('…');
-    if saw_ansi {
-        out.push_str("\x1b[0m");
-    }
-    out
-}
+#[cfg(test)]
+#[path = "weave_dash_tests.rs"]
+mod tests;

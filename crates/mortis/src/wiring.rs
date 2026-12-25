@@ -19,8 +19,8 @@ use mortis_store::config::PortageConfig;
 use mortis_store::keyring::load_keyblocks;
 use mortis_store::signature::{PgpVerifier, SignatureVerifier};
 
-use crate::args::{MergeBackend, Output, Verbosity};
-use crate::output::ColorChoice;
+use crate::args::{CommandKind, MergeBackend, Output, Verbosity};
+use crate::output::{ColorChoice, Style};
 use crate::weave_dash::DashMode;
 use crate::{output, weave_out};
 
@@ -60,6 +60,7 @@ pub(crate) fn weave_capabilities(
     config: &PortageConfig,
     merge_backend: MergeBackend,
     dash_mode: DashMode,
+    invoked_as: CommandKind,
     output: Output,
     verbosity: Verbosity,
     color: ColorChoice,
@@ -81,6 +82,7 @@ pub(crate) fn weave_capabilities(
     caps.provide(Arc::new(EmergeLog::from_config(config)))?;
     caps.provide(WeaveSpec {
         dash_mode,
+        invoked_as,
         verbosity,
         color,
         total_actions,
@@ -168,6 +170,7 @@ impl Fiber for WeaveMergeProvider {
 
 struct WeaveSpec {
     dash_mode: DashMode,
+    invoked_as: CommandKind,
     verbosity: Verbosity,
     color: ColorChoice,
     total_actions: usize,
@@ -204,6 +207,7 @@ impl Fiber for WeaveProgress {
         let (sink, dash) = weave_out::sink_and_dashboard(
             output,
             spec.dash_mode,
+            spec.invoked_as,
             spec.total_actions,
             spec.max_jobs,
             spec.verbosity,
@@ -242,7 +246,7 @@ impl Fiber for WeaveKeyring {
         if !spec.needs_verifier {
             return Ok(());
         }
-        if let Some(v) = load_verifier(spec.gpg_dir.as_deref()) {
+        if let Some(v) = load_verifier(spec.gpg_dir.as_deref(), spec.color) {
             caps.provide(v)?;
         }
         Ok(())
@@ -285,7 +289,10 @@ impl Fiber for Progress {
     }
 
     fn provides(&self) -> Vec<CapId> {
-        vec![CapId::of::<Arc<dyn EventSink>>()]
+        vec![
+            CapId::of::<Arc<dyn EventSink>>(),
+            CapId::of::<output::FetchDashboard>(),
+        ]
     }
 
     fn requires(&self) -> Vec<CapId> {
@@ -300,8 +307,12 @@ impl Fiber for Progress {
         let out = *caps.inject::<Output>(self.name())?;
         let verb = *caps.inject::<Verbosity>(self.name())?;
         let color = *caps.inject::<ColorChoice>(self.name())?;
-        if let Some(sink) = output::sink(out, verb, color) {
+        let (sink, dash) = output::sink_and_dashboard(out, verb, color);
+        if let Some(sink) = sink {
             caps.provide(sink)?;
+        }
+        if let Some(dash) = dash {
+            caps.provide(dash)?;
         }
         Ok(())
     }
@@ -323,18 +334,19 @@ impl Fiber for Keyring {
     }
 
     fn requires(&self) -> Vec<CapId> {
-        vec![CapId::of::<FetchManifest>()]
+        vec![CapId::of::<FetchManifest>(), CapId::of::<ColorChoice>()]
     }
 
     fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
-        if let Some(verifier) = verifier(caps.inject::<FetchManifest>(self.name())?) {
+        let color = *caps.inject::<ColorChoice>(self.name())?;
+        if let Some(verifier) = verifier(caps.inject::<FetchManifest>(self.name())?, color) {
             caps.provide(verifier)?;
         }
         Ok(())
     }
 }
 
-fn verifier(manifest: &FetchManifest) -> Option<Arc<dyn SignatureVerifier>> {
+fn verifier(manifest: &FetchManifest, color: ColorChoice) -> Option<Arc<dyn SignatureVerifier>> {
     if manifest
         .binpkgs
         .iter()
@@ -342,19 +354,23 @@ fn verifier(manifest: &FetchManifest) -> Option<Arc<dyn SignatureVerifier>> {
     {
         return None;
     }
-    load_verifier(manifest.settings.gpg_dir.as_deref())
+    load_verifier(manifest.settings.gpg_dir.as_deref(), color)
 }
 
-fn load_verifier(gpg_dir: Option<&std::path::Path>) -> Option<Arc<dyn SignatureVerifier>> {
+fn load_verifier(
+    gpg_dir: Option<&std::path::Path>,
+    color: ColorChoice,
+) -> Option<Arc<dyn SignatureVerifier>> {
+    let warn = Style::for_stderr(color).paint("33;1", "warning:");
     let Some(home) = gpg_dir else {
-        eprintln!("mortis: warning: no gpg_dir; signed binpkgs cannot be verified");
+        eprintln!("mortis: {warn} no gpg_dir; signed binpkgs cannot be verified");
         return None;
     };
     match load_keyblocks(home).and_then(PgpVerifier::from_keyblocks) {
         Ok(verifier) => Some(Arc::new(verifier)),
         Err(err) => {
             eprintln!(
-                "mortis: warning: binpkg signing keys unavailable in {}: {err}",
+                "mortis: {warn} binpkg signing keys unavailable in {}: {err}",
                 home.display()
             );
             None
@@ -418,6 +434,7 @@ mod tests {
             &cfg,
             MergeBackend::Portage,
             DashMode::Prune,
+            CommandKind::Prune,
             Output::Ndjson,
             Verbosity::Normal,
             ColorChoice::Auto,
@@ -451,6 +468,7 @@ mod tests {
             &cfg,
             MergeBackend::Portage,
             DashMode::Weave,
+            CommandKind::Weave,
             Output::Json,
             Verbosity::Normal,
             ColorChoice::Auto,
@@ -513,6 +531,7 @@ mod tests {
             &cfg,
             MergeBackend::Native,
             DashMode::Weave,
+            CommandKind::Weave,
             Output::Json,
             Verbosity::Normal,
             ColorChoice::Auto,

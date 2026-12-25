@@ -1,6 +1,7 @@
-//! Unit tests for `resolve_out` (plain + ANSI TTY formatting).
+//! Unit tests for `resolve_out` (Q2 verbosity, Q3 scanability polish, Q5
+//! unified dry-run preview, fixed conflict highlighter, and `ConfigFixHint`).
 
-use mortis_plan::SCHEMA_VERSION;
+use mortis_plan::{ExecItemOutcome, ExecItemReport, ExecSummary, SCHEMA_VERSION};
 
 use super::*;
 
@@ -19,8 +20,7 @@ fn flag(name: &str, enabled: bool) -> UseFlagState {
     }
 }
 
-#[test]
-fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
+fn sample_plan() -> ResolvePlan {
     let mut quic = flag("quic", true);
     quic.changed = true;
     let mut sslv3 = flag("sslv3", false);
@@ -31,7 +31,7 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
     let mut abi_mips = flag("abi_mips_n32", false);
     abi_mips.masked = true;
 
-    let plan = ResolvePlan {
+    ResolvePlan {
         schema_version: SCHEMA_VERSION,
         status: ResolveStatus::Resolved,
         actions: vec![
@@ -78,7 +78,7 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
                 binhost: None,
                 is_remote_binpkg: false,
                 build_id: Some(2),
-                use_flags: Vec::new(),
+                use_flags: vec![flag("http2", true), flag("ldap", false)],
                 download_size: 1024 * 1024,
                 keyword_tag: Some(KeywordTag::Unmasked),
                 in_world: false,
@@ -152,8 +152,12 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
         }],
         use_expand: vec!["ABI_MIPS".into(), "ABI_X86".into(), "L10N".into()],
         use_expand_hidden: vec!["ABI_MIPS".into()],
-    };
+    }
+}
 
+#[test]
+fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
+    let plan = sample_plan();
     let text = format_plan(&plan, PLAIN);
     assert!(text.contains("!!! overlay foo missing md5-cache"), "{text}");
     assert!(
@@ -168,41 +172,45 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
         ),
         "{text}"
     );
-    // Compact [old_ver::old_repo], enabled-first USE, USE_EXPAND grouped, ABI_MIPS hidden.
+    // Q3(a): unchanged `::gentoo` omitted in `[3.3.2]`; cross-repo `[8.11.0::gentoo]` kept.
     assert!(
         text.contains(
-            "[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2::gentoo] \
+            "[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] \
              USE=\"asm +quic* +zstd%* (-sslv3)\" ABI_X86=\"64 -32\" L10N=\"zh-CN -ach\" 2.0 MiB"
         ),
         "{text}"
     );
     assert!(!text.contains("ABI_MIPS"), "{text}");
     assert!(
-        text.contains("[binary  rR #] net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] 1.0 MiB"),
+        text.contains(
+            "[binary  rR #] net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] USE=\"http2 -ldap\" 1.0 MiB"
+        ),
         "{text}"
     );
     assert!(
         text.contains("[uninstall   ] dev-libs/old-0.9:0\n"),
         "{text}"
     );
+
+    // Q3(b): clear `1 binary, 1 ebuild` breakdown AND `Total:` placed BELOW causes & skipped.
+    let total_line = "Total: 3 packages (1 upgrade, 1 slot rebuild, 1 uninstall; 1 binary, 1 ebuild), Size of downloads: 3.0 MiB";
+    assert!(text.contains(total_line), "{text}");
+    let causes_pos = text
+        .find("The following packages are causing rebuilds:")
+        .unwrap();
+    let skipped_pos = text
+        .find("The following update has been skipped due to unsatisfied dependencies:")
+        .unwrap();
+    let total_pos = text.find(total_line).unwrap();
+    assert!(
+        causes_pos < skipped_pos && skipped_pos < total_pos,
+        "Total: must appear below rebuild_causes and skipped_updates:\n{text}"
+    );
+    // Verbose mode includes full timing breakdown.
     assert!(
         text.contains(
-            "Total: 3 packages (1 upgrade, 1 slot rebuild, 1 uninstall, 1 binary), Size of downloads: 3.0 MiB"
+            "Resolved in 180 ms (load: 120 ms, solve: 45 ms, order: 15 ms; 1373 VDB, 33590 repo)"
         ),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "app-i18n/opencc-1.4.2:0/1.4 causes rebuilds for:\n    app-i18n/librime-1.16.1-r1"
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains("!!! The following update has been skipped due to unsatisfied dependencies:"),
-        "{text}"
-    );
-    assert!(
-        text.contains("required: >=app-i18n/librime-1.18:0="),
         "{text}"
     );
     assert!(
@@ -210,11 +218,17 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
         "plain output must omit ANSI: {text}"
     );
 
-    // Bold system/world, colored change codes, blockers, rebuild causes, and skipped updates.
+    // Bold system/world, cyan :slot, dim ::repo, Gentoo USE palette, blockers & notices.
     let colored = format_plan(&plan, ANSI);
     for needle in [
         "\x1b[36;1mdev-libs/openssl-3.4.0\x1b[0m",
+        "\x1b[36m:0/3\x1b[0m",
+        "\x1b[2m::gentoo\x1b[0m",
         "\x1b[35mnet-misc/curl-8.11.0-2\x1b[0m",
+        "\x1b[31;1masm\x1b[0m",
+        "\x1b[32;1m+quic*\x1b[0m",
+        "\x1b[33;1m+zstd%*\x1b[0m",
+        "\x1b[34;1m-ldap\x1b[0m",
         "\x1b[34;1mU\x1b[0m",
         "\x1b[33;1mrR\x1b[0m",
         "\x1b[33;1m~\x1b[0m",
@@ -234,7 +248,6 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
         assert!(colored.contains(needle), "missing {needle:?} in {colored}");
     }
 
-    // Verify all ChangeKind codes color cleanly and stay ANSI-free when plain.
     for (change, expected) in [
         (ChangeKind::New, "\x1b[32;1mN\x1b[0m"),
         (ChangeKind::NewSlot, "\x1b[32;1mNS\x1b[0m"),
@@ -244,6 +257,117 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
         assert!(format_change(change, ANSI).contains(expected));
         assert!(!format_change(change, PLAIN).contains('\x1b'));
     }
+}
+
+#[test]
+fn verbosity_modes_implement_q2_diff_only_normal_verbose_and_quiet() {
+    let plan = sample_plan();
+
+    // Normal: diff-only USE flags (only `*` / `%` shown; curl has zero USE changes so USE omitted).
+    let normal = format_plan_with(&plan, Verbosity::Normal, PLAIN);
+    assert!(
+        normal.contains(
+            "[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] USE=\"+quic* +zstd%*\" 2.0 MiB"
+        ),
+        "{normal}"
+    );
+    assert!(
+        normal.contains(
+            "[binary  rR #] net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] 1.0 MiB\n"
+        ),
+        "packages without USE changes must omit USE=\"...\":\n{normal}"
+    );
+    assert!(!normal.contains("ABI_X86"), "{normal}");
+    assert!(!normal.contains("L10N"), "{normal}");
+    assert!(normal.contains("Resolved in 180 ms\n"), "{normal}");
+    assert!(!normal.contains("load: 120 ms"), "{normal}");
+
+    // Quiet: no USE flags at all, compact 1 line per package, no timing line.
+    let quiet = format_plan_with(&plan, Verbosity::Quiet, PLAIN);
+    assert!(!quiet.contains("USE="), "{quiet}");
+    assert!(
+        quiet.contains("[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] 2.0 MiB\n"),
+        "{quiet}"
+    );
+    assert!(!quiet.contains("Resolved in "), "{quiet}");
+}
+
+#[test]
+fn unified_dry_run_renders_inline_barrier_tags_and_barrier_summary() {
+    let plan = sample_plan();
+    let report = ExecReport {
+        schema_version: SCHEMA_VERSION,
+        dry_run: true,
+        items: vec![
+            ExecItemReport {
+                kind: ActionKind::Ebuild,
+                cpv: "dev-libs/openssl-3.4.0".into(),
+                slot: "0".into(),
+                outcome: ExecItemOutcome::Planned,
+                barrier: true,
+                log_path: None,
+                elapsed_ms: 0,
+                build_elapsed_ms: None,
+                message: Some("merge-wait drain barrier".into()),
+            },
+            ExecItemReport {
+                kind: ActionKind::Binpkg,
+                cpv: "net-misc/curl-8.11.0".into(),
+                slot: "0".into(),
+                outcome: ExecItemOutcome::Planned,
+                barrier: false,
+                log_path: None,
+                elapsed_ms: 0,
+                build_elapsed_ms: None,
+                message: None,
+            },
+            ExecItemReport {
+                kind: ActionKind::Uninstall,
+                cpv: "dev-libs/old-0.9".into(),
+                slot: "0".into(),
+                outcome: ExecItemOutcome::Planned,
+                barrier: false,
+                log_path: None,
+                elapsed_ms: 0,
+                build_elapsed_ms: None,
+                message: None,
+            },
+        ],
+        summary: ExecSummary {
+            planned: 3,
+            elapsed_ms: 14,
+            ..ExecSummary::default()
+        },
+        aborted: false,
+        elogs: Vec::new(),
+        protected_files: Vec::new(),
+        preserved_libs: Vec::new(),
+        world_notices: Vec::new(),
+    };
+    let dry = format_plan_dry_run(
+        &plan,
+        &report,
+        CommandKind::Upgrade,
+        Verbosity::Normal,
+        PLAIN,
+    );
+    assert!(
+        dry.contains("[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] [barrier]"),
+        "{dry}"
+    );
+    assert!(
+        !dry.contains("net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] [barrier]"),
+        "{dry}"
+    );
+    assert!(
+        dry.contains("mortis upgrade (dry-run): 3 actions planned, 1 merge-wait barrier (14 ms)"),
+        "{dry}"
+    );
+    let dry_ansi = format_plan_dry_run(&plan, &report, CommandKind::Weave, Verbosity::Normal, ANSI);
+    assert!(
+        dry_ansi.contains("\x1b[33;1m[barrier]\x1b[0m"),
+        "{dry_ansi}"
+    );
 }
 
 #[test]
@@ -258,7 +382,7 @@ fn hidden_use_expand_shown_when_flag_changed() {
 }
 
 #[test]
-fn renders_empty_plan_and_unsat_conflict() {
+fn renders_empty_plan_conflict_highlights_and_deduplicated_config_fixes() {
     let empty = ResolvePlan {
         schema_version: SCHEMA_VERSION,
         status: ResolveStatus::Resolved,
@@ -279,28 +403,58 @@ fn renders_empty_plan_and_unsat_conflict() {
     let conflict = ConflictReport {
         reason: ConflictReason::Keyword,
         summary: "app-misc/foo-2.0 is missing ~amd64 keyword".into(),
-        explanation: "All ebuilds that could satisfy app-misc/foo have been masked.\n  app-misc/foo-2.0::gentoo (masked by: ~amd64 keyword)".into(),
-        hints: vec!["add `app-misc/foo ~amd64` to /etc/portage/package.accept_keywords".into()],
-        config_fixes: Vec::new(),
+        explanation: concat!(
+            "All ebuilds that could satisfy app-misc/foo have been masked.\n",
+            "  app-misc/foo-2.0 is excluded because it is masked by package.mask (=app-misc/foo-2.0)\n",
+            "  app-misc/foo-2.1 is excluded because it has missing keyword (~amd64)\n",
+            "  app-misc/foo-2.2 is excluded because it has unaccepted license (FOO)\n",
+            "  app-misc/foo-2.3 is excluded because REQUIRED_USE unsatisfied: ^^ ( a b )\n",
+            "  did you mean: app-misc/food, app-misc/foot?",
+        )
+        .into(),
+        hints: vec![
+            // Duplicate of config_fixes below -> must be suppressed.
+            "Add '=app-misc/foo-2.1 ~amd64' to /etc/portage/package.accept_keywords/mortis".into(),
+            // Non-config hint -> must be preserved!
+            "Remove -G/--usepkgonly to allow building from source ebuilds".into(),
+        ],
+        config_fixes: vec![ConfigFixHint {
+            file: "/etc/portage/package.accept_keywords/mortis".into(),
+            line: "=app-misc/foo-2.1 ~amd64".into(),
+            note: Some("accept ~amd64 keyword".into()),
+        }],
     };
     let text = format_conflict(&conflict, PLAIN);
     assert!(!text.contains('\x1b'), "{text}");
     assert!(text.contains("!!! [keyword] app-misc/foo-2.0"), "{text}");
+    assert!(text.contains("Suggested Portage configuration:"), "{text}");
     assert!(
-        text.contains("  All ebuilds that could satisfy app-misc/foo"),
+        text.contains("  # /etc/portage/package.accept_keywords/mortis\n  =app-misc/foo-2.1 ~amd64  # accept ~amd64 keyword"),
         "{text}"
     );
-    assert!(text.contains("hint: add `app-misc/foo ~amd64`"), "{text}");
+    assert_eq!(
+        text.matches("=app-misc/foo-2.1 ~amd64").count(),
+        1,
+        "duplicate hint matching config_fixes must be suppressed:\n{text}"
+    );
+    assert!(
+        text.contains("hint: Remove -G/--usepkgonly to allow building from source ebuilds"),
+        "{text}"
+    );
 
     let colored = format_conflict(&conflict, ANSI);
-    assert!(colored.contains("\x1b[31;1m!!!\x1b[0m"), "{colored}");
-    assert!(colored.contains("\x1b[33;1mkeyword\x1b[0m"), "{colored}");
-    assert!(
-        colored.contains(
-            "\x1b[31;1mAll ebuilds that could satisfy app-misc/foo have been masked.\x1b[0m"
-        ),
-        "{colored}"
-    );
-    assert!(colored.contains("\x1b[31;1mmasked by:\x1b[0m"), "{colored}");
-    assert!(colored.contains("\x1b[33;1mhint:\x1b[0m"), "{colored}");
+    for needle in [
+        "\x1b[31;1m!!!\x1b[0m",
+        "\x1b[33;1mkeyword\x1b[0m",
+        "\x1b[31;1mmasked by package.mask\x1b[0m",
+        "\x1b[33;1mmissing keyword\x1b[0m",
+        "\x1b[33;1munaccepted license\x1b[0m",
+        "\x1b[31;1mREQUIRED_USE unsatisfied\x1b[0m",
+        "\x1b[36;1mdid you mean:\x1b[0m",
+        "\x1b[36;1mSuggested Portage configuration:\x1b[0m",
+        "\x1b[32;1m=app-misc/foo-2.1 ~amd64\x1b[0m",
+        "\x1b[36;1mhint:\x1b[0m",
+    ] {
+        assert!(colored.contains(needle), "missing {needle:?} in {colored}");
+    }
 }

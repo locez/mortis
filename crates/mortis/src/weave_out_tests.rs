@@ -1,5 +1,5 @@
-//! Unit tests for `weave_out` & `weave_dash` (4-line dashboard, ANSI/plain
-//! formatting, width-safe truncation, redraw cursor math, and failure logs).
+//! Unit tests for `weave_out` (event formatting, Q4 compact TTY scrollback,
+//! redraw cursor math, multiline elog notices, and unified End-of-Run Summary).
 
 use mortis_plan::{ExecSummary, SCHEMA_VERSION};
 
@@ -11,246 +11,6 @@ use super::*;
 
 const PLAIN: Style = Style::new(false);
 const ANSI: Style = Style::new(true);
-
-#[test]
-fn vertical_tree_dashboard_shows_progress_fetch_tree_build_tree_and_merge() {
-    let t0 = Instant::now();
-    let mut s = LiveState::new(16, 4, DashMode::Weave, t0);
-
-    // 6 merged packages
-    for i in 0..6 {
-        let item = ExecItemReport {
-            kind: ActionKind::Ebuild,
-            cpv: format!("sys-devel/pkg-{i}-1.0"),
-            slot: "0".into(),
-            outcome: ExecItemOutcome::Merged,
-            barrier: false,
-            log_path: None,
-            elapsed_ms: 1200,
-            build_elapsed_ms: None,
-            message: None,
-        };
-        s.apply(&ExecEvent::MergeFinished { item: &item }, t0);
-    }
-
-    // 2 active downloads with streaming speed (5s window ending at `now`)
-    let now = t0 + Duration::from_secs(54);
-    let mib = 1024 * 1024;
-    s.apply(
-        &ExecEvent::FetchProgress {
-            cpv: "x11-drivers/nvidia-drivers-595",
-            name: "NVIDIA-Linux.run",
-            bytes: 0,
-            total: Some(328 * mib),
-            done: false,
-        },
-        now - Duration::from_secs(5),
-    );
-    s.apply(
-        &ExecEvent::FetchProgress {
-            cpv: "x11-drivers/nvidia-drivers-595",
-            name: "NVIDIA-Linux.run",
-            bytes: 142 * mib,
-            total: Some(328 * mib),
-            done: false,
-        },
-        now,
-    );
-    s.apply(
-        &ExecEvent::FetchProgress {
-            cpv: "www-client/firefox-bin-136",
-            name: "firefox-bin.tar.xz",
-            bytes: 41 * mib,
-            total: Some(89 * mib),
-            done: false,
-        },
-        now,
-    );
-
-    // 4 parallel builds started at staggered times (oldest first in tree)
-    for (cpv, age) in [
-        ("app-text/doxygen-1.16.1", 54),
-        ("app-shells/atuin-18.29.0", 51),
-        ("sci-ml/llama-cpp-0_pre13269", 25),
-        ("net-fs/cifs-utils-7.9", 10),
-    ] {
-        s.apply(
-            &ExecEvent::BuildStarted {
-                cpv,
-                parallel_jobs: 32,
-                using_jobserver: true,
-            },
-            now - Duration::from_secs(age),
-        );
-    }
-    s.apply(
-        &ExecEvent::MergeStarted {
-            cpv: "dev-libs/libmspack-1.12",
-        },
-        now - Duration::from_millis(1200),
-    );
-
-    // 4 section lines + 2 fetch children + 4 build children = 10 lines
-    let plain = dashboard_lines(&s, now, PLAIN, 120);
-    assert_eq!(plain.len(), 10, "{plain:#?}");
-    for line in &plain {
-        assert!(!line.contains('\x1b'), "plain must omit ANSI: {line}");
-        assert!(visible_len(line) < 120, "line exceeded width: {line}");
-    }
-    assert!(plain[0].starts_with("Progress ["), "{}", plain[0]);
-    assert!(plain[0].contains("6/16 merged"), "{}", plain[0]);
-    assert!(plain[0].contains("0 failed"), "{}", plain[0]);
-    assert!(plain[0].contains("54s"), "{}", plain[0]);
-
-    assert_eq!(plain[1], "Fetch    [2 active]");
-    assert!(
-        plain[2].starts_with("  ├─ NVIDIA-Linux.run"),
-        "{}",
-        plain[2]
-    );
-    assert!(
-        plain[2].contains("142/328 MiB (28.4 MiB/s)"),
-        "{}",
-        plain[2]
-    );
-    assert!(
-        plain[3].starts_with("  └─ firefox-bin.tar.xz"),
-        "{}",
-        plain[3]
-    );
-    assert!(plain[3].contains("41/89 MiB"), "{}", plain[3]);
-
-    assert_eq!(plain[4], "Build    [4/4 jobs]");
-    assert!(
-        plain[5].starts_with("  ├─ app-text/doxygen-1.16.1") && plain[5].ends_with("54s"),
-        "{}",
-        plain[5]
-    );
-    assert!(
-        plain[6].starts_with("  ├─ app-shells/atuin-18.29.0") && plain[6].ends_with("51s"),
-        "{}",
-        plain[6]
-    );
-    assert!(
-        plain[7].starts_with("  ├─ sci-ml/llama-cpp-0_pre13269") && plain[7].ends_with("25s"),
-        "{}",
-        plain[7]
-    );
-    assert!(
-        plain[8].starts_with("  └─ net-fs/cifs-utils-7.9") && plain[8].ends_with("10s"),
-        "{}",
-        plain[8]
-    );
-    // Elapsed columns align vertically across all 4 parallel build rows.
-    let col = plain[5].len();
-    assert_eq!(plain[6].len(), col);
-    assert_eq!(plain[7].len(), col);
-    assert_eq!(plain[8].len(), col);
-
-    assert_eq!(plain[9], "Merge    merging dev-libs/libmspack-1.12 (1.2s)");
-
-    // Colored mode wraps bar/badges/tree branches/labels in ANSI and still respects width
-    let colored = dashboard_lines(&s, now, ANSI, 120);
-    assert_eq!(colored.len(), 10);
-    for line in &colored {
-        assert!(visible_len(line) < 120, "colored exceeded width: {line}");
-    }
-    assert!(colored[0].contains("\x1b[32;1m"), "{}", colored[0]);
-    assert!(
-        colored[1].contains("\x1b[36;1m[2 active]\x1b[0m"),
-        "{}",
-        colored[1]
-    );
-    assert!(
-        colored[4].contains("\x1b[36;1m[4/4 jobs]\x1b[0m"),
-        "{}",
-        colored[4]
-    );
-    assert!(colored[5].contains("\x1b[2m  ├─ \x1b[0m"), "{}", colored[5]);
-    assert!(colored[8].contains("\x1b[2m  └─ \x1b[0m"), "{}", colored[8]);
-    assert!(
-        colored[9].contains("\x1b[32;1mmerging\x1b[0m"),
-        "{}",
-        colored[9]
-    );
-
-    // Finish downloads, clear builds/merge -> shrinks cleanly to 4 lines (`done` + `idle`)
-    for (cpv, name, sz) in [
-        (
-            "x11-drivers/nvidia-drivers-595",
-            "NVIDIA-Linux.run",
-            328 * mib,
-        ),
-        ("www-client/firefox-bin-136", "firefox-bin.tar.xz", 89 * mib),
-    ] {
-        s.apply(
-            &ExecEvent::FetchProgress {
-                cpv,
-                name,
-                bytes: sz,
-                total: Some(sz),
-                done: true,
-            },
-            now,
-        );
-    }
-    // Barrier reflects live `s.building.len()` as parallel builds drain (2 -> 1 -> ready).
-    s.merging = None;
-    s.building.clear();
-    for cpv in ["net-libs/nghttp2-1.65.0", "app-shells/atuin-18.25.1"] {
-        s.apply(
-            &ExecEvent::BuildStarted {
-                cpv,
-                parallel_jobs: 4,
-                using_jobserver: true,
-            },
-            now,
-        );
-    }
-    s.apply(
-        &ExecEvent::BarrierWaiting {
-            cpv: "net-misc/iputils-20250605-r4",
-            active_builds: 2,
-        },
-        now,
-    );
-    let two_draining = dashboard_lines(&s, now, PLAIN, 120);
-    assert_eq!(
-        two_draining.last().unwrap(),
-        "Merge    barrier net-misc/iputils-20250605-r4 (draining 2 builds)"
-    );
-    // Finish nghttp2: draining count updates live from 2 -> 1 without another BarrierWaiting.
-    s.apply(
-        &ExecEvent::BuildFinished {
-            cpv: "net-libs/nghttp2-1.65.0",
-            ok: true,
-            elapsed_ms: 4000,
-        },
-        now,
-    );
-    let one_draining = dashboard_lines(&s, now, PLAIN, 120);
-    assert_eq!(
-        one_draining.last().unwrap(),
-        "Merge    barrier net-misc/iputils-20250605-r4 (draining 1 build)"
-    );
-    // Finish atuin: barrier transitions cleanly to (ready), Build returns to idle.
-    s.apply(
-        &ExecEvent::BuildFinished {
-            cpv: "app-shells/atuin-18.25.1",
-            ok: true,
-            elapsed_ms: 9000,
-        },
-        now,
-    );
-    let after = dashboard_lines(&s, now, PLAIN, 120);
-    assert_eq!(after.len(), 4, "{after:#?}");
-    assert_eq!(after[1], "Fetch    done (2 files)");
-    assert_eq!(after[2], "Build    idle");
-    assert_eq!(
-        after[3],
-        "Merge    barrier net-misc/iputils-20250605-r4 (ready)"
-    );
-}
 
 #[test]
 fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe() {
@@ -518,10 +278,10 @@ fn event_lines_render_ansi_when_enabled_and_plain_otherwise() {
         ),
     ];
     for (ev, expected_plain, ansi_needles) in cases {
-        let plain = format_event_line(&ev, PLAIN).unwrap();
+        let plain = format_event_line(&ev, false, PLAIN).unwrap();
         assert_eq!(plain, expected_plain);
         assert!(!plain.contains('\x1b'));
-        let colored = format_event_line(&ev, ANSI).unwrap();
+        let colored = format_event_line(&ev, false, ANSI).unwrap();
         for needle in ansi_needles {
             assert!(colored.contains(needle), "missing {needle:?} in {colored}");
         }
@@ -529,58 +289,144 @@ fn event_lines_render_ansi_when_enabled_and_plain_otherwise() {
 }
 
 #[test]
-fn dry_run_and_failure_log_tail_formatting() {
-    let report = ExecReport {
-        schema_version: SCHEMA_VERSION,
-        dry_run: true,
-        items: vec![
-            ExecItemReport {
-                kind: ActionKind::Ebuild,
-                cpv: "sys-libs/glibc-2.43".into(),
-                slot: "2.2".into(),
-                outcome: ExecItemOutcome::Planned,
-                barrier: true,
-                log_path: None,
-                elapsed_ms: 0,
-                build_elapsed_ms: None,
-                message: Some("system toolchain".into()),
+fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones() {
+    // Suppressed on compact TTY when !verbose: BuildStarted, ok BuildFinished, Pretend.
+    assert!(
+        format_event_line(
+            &ExecEvent::BuildStarted {
+                cpv: "dev-lang/rust-1.85.0",
+                parallel_jobs: 16,
+                using_jobserver: true,
             },
-            ExecItemReport {
-                kind: ActionKind::Binpkg,
-                cpv: "app-misc/hello-2.12.3".into(),
-                slot: "0".into(),
-                outcome: ExecItemOutcome::Planned,
-                barrier: false,
-                log_path: None,
-                elapsed_ms: 0,
-                build_elapsed_ms: None,
-                message: None,
+            true,
+            PLAIN,
+        )
+        .is_none()
+    );
+    assert!(
+        format_event_line(
+            &ExecEvent::BuildFinished {
+                cpv: "dev-lang/rust-1.85.0",
+                ok: true,
+                elapsed_ms: 11_800,
             },
-        ],
-        summary: ExecSummary {
-            planned: 2,
-            elapsed_ms: 42,
-            ..ExecSummary::default()
-        },
-        aborted: false,
-        elogs: Vec::new(),
-        protected_files: Vec::new(),
-        preserved_libs: Vec::new(),
-        world_notices: Vec::new(),
+            true,
+            PLAIN,
+        )
+        .is_none()
+    );
+    assert!(format_event_line(&ExecEvent::PretendStarted { count: 2 }, true, PLAIN).is_none());
+
+    // FAILED, barrier, and ad-hoc Notice always print immediately.
+    assert_eq!(
+        format_event_line(
+            &ExecEvent::BuildFinished {
+                cpv: "dev-lang/rust-1.85.0",
+                ok: false,
+                elapsed_ms: 800,
+            },
+            true,
+            PLAIN,
+        )
+        .unwrap(),
+        ">>> FAILED   dev-lang/rust-1.85.0 (800 ms)"
+    );
+    assert!(
+        format_event_line(
+            &ExecEvent::BarrierWaiting {
+                cpv: "sys-libs/glibc-2.43",
+                active_builds: 2,
+            },
+            true,
+            PLAIN,
+        )
+        .is_some()
+    );
+    assert!(
+        format_event_line(
+            &ExecEvent::Notice {
+                message: "ad-hoc note"
+            },
+            true,
+            PLAIN
+        )
+        .is_some()
+    );
+
+    // 1 milestone line per completed package: ebuild (with/without build_elapsed_ms), binary, uninstall.
+    let ebuild_with_build = ExecItemReport {
+        kind: ActionKind::Ebuild,
+        cpv: "dev-libs/openssl-3.4.0".into(),
+        slot: "0".into(),
+        outcome: ExecItemOutcome::Merged,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 400,
+        build_elapsed_ms: Some(11_800),
+        message: None,
     };
-    let dry = format_dry_run(&report, PLAIN);
-    assert!(!dry.contains('\x1b'), "{dry}");
-    assert!(dry.contains("2 actions, 1 merge-wait barrier"), "{dry}");
-    assert!(
-        dry.contains("[ebuild   ] sys-libs/glibc-2.43:2.2 [merge-wait]"),
-        "{dry}"
+    assert_eq!(
+        format_event_line(
+            &ExecEvent::MergeFinished {
+                item: &ebuild_with_build
+            },
+            true,
+            PLAIN
+        )
+        .unwrap(),
+        ">>> merged   dev-libs/openssl-3.4.0  (ebuild, build 11.8s · merge 0.4s)"
     );
-    assert!(dry.contains("2 planned in 42 ms"), "{dry}");
-    let dry_ansi = format_dry_run(&report, ANSI);
-    assert!(
-        dry_ansi.contains("\x1b[33;1m[merge-wait]\x1b[0m"),
-        "{dry_ansi}"
+
+    let mut ebuild_no_build = ebuild_with_build.clone();
+    ebuild_no_build.build_elapsed_ms = None;
+    assert_eq!(
+        format_event_line(
+            &ExecEvent::MergeFinished {
+                item: &ebuild_no_build
+            },
+            true,
+            PLAIN
+        )
+        .unwrap(),
+        ">>> merged   dev-libs/openssl-3.4.0  (ebuild, 0.4s)"
     );
+
+    let binpkg = ExecItemReport {
+        kind: ActionKind::Binpkg,
+        cpv: "net-misc/curl-8.11.0".into(),
+        slot: "0".into(),
+        outcome: ExecItemOutcome::Merged,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 200,
+        build_elapsed_ms: None,
+        message: None,
+    };
+    assert_eq!(
+        format_event_line(&ExecEvent::MergeFinished { item: &binpkg }, true, PLAIN).unwrap(),
+        ">>> merged   net-misc/curl-8.11.0  (binary, 0.2s)"
+    );
+
+    let unmerge = ExecItemReport {
+        kind: ActionKind::Uninstall,
+        cpv: "dev-util/old-1.0".into(),
+        slot: "0".into(),
+        outcome: ExecItemOutcome::Unmerged,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 100,
+        build_elapsed_ms: None,
+        message: None,
+    };
+    assert_eq!(
+        format_event_line(&ExecEvent::UnmergeFinished { item: &unmerge }, true, PLAIN).unwrap(),
+        ">>> unmerged dev-util/old-1.0  (0.1s)"
+    );
+}
+
+#[test]
+fn end_of_run_summary_orders_elogs_failures_actions_and_command_summary() {
+    use mortis_plan::PreservedLib;
 
     let log = std::env::temp_dir().join(format!("mortis-tail-{}.log", std::process::id()));
     let content: String = (1..=50).map(|i| format!("line-{i}\n")).collect();
@@ -593,70 +439,145 @@ fn dry_run_and_failure_log_tail_formatting() {
         barrier: false,
         log_path: Some(log.clone()),
         elapsed_ms: 1500,
-        build_elapsed_ms: None,
-        message: Some("compile phase exited 1".into()),
+        build_elapsed_ms: Some(1500),
+        message: Some("compile phase failed (exit 1): missing header".into()),
     };
-    let text = format_failure(&failed, PLAIN);
-    assert!(!text.contains('\x1b'), "{text}");
-    assert!(text.contains("!!! FAILED: app-misc/broken-1.0"), "{text}");
+
+    // Failure box: single `log:` path, max 25-line guttered tail (`line-26..=line-50`), retry hint.
+    let fail_text = format_failure(&failed, PLAIN);
+    assert!(!fail_text.contains('\x1b'), "{fail_text}");
     assert!(
-        text.contains("line-11") && text.contains("line-50"),
-        "{text}"
+        fail_text.contains("!!! FAILED: app-misc/broken-1.0"),
+        "{fail_text}"
     );
-    assert!(!text.contains("line-10\n"), "{text}");
+    assert!(
+        fail_text.contains("    error: compile phase failed (exit 1): missing header"),
+        "{fail_text}"
+    );
+    assert_eq!(
+        fail_text.matches(&log.display().to_string()).count(),
+        1,
+        "log path must appear exactly once:\n{fail_text}"
+    );
+    assert!(
+        fail_text.contains("    | line-26") && fail_text.contains("    | line-50"),
+        "{fail_text}"
+    );
+    assert!(
+        !fail_text.contains("line-25\n"),
+        "tail must be capped to 25 lines:\n{fail_text}"
+    );
+    assert!(
+        fail_text.contains("    hint:  retry with 'mortis weave -1 =app-misc/broken-1.0'"),
+        "{fail_text}"
+    );
     let fail_ansi = format_failure(&failed, ANSI);
     assert!(fail_ansi.contains("\x1b[31;1m!!!\x1b[0m"), "{fail_ansi}");
-    assert!(
-        fail_ansi.contains("\x1b[31;1mFAILED:\x1b[0m"),
-        "{fail_ansi}"
-    );
+    assert!(fail_ansi.contains("\x1b[36;1mhint:\x1b[0m"), "{fail_ansi}");
 
-    // When message already embeds the runner's log tail, do not duplicate it.
+    // Legacy embedded log tail is stripped cleanly without duplicating path or lines.
     let mut embedded = failed.clone();
     embedded.message = Some(format!(
         "exit 1\n--- last 40 lines of {} ---\nline-50",
         log.display()
     ));
     let embedded_text = format_failure(&embedded, PLAIN);
-    let _ = fs::remove_file(&log);
-    assert!(
-        !embedded_text.contains("--- last log lines ---"),
-        "{embedded_text}"
-    );
-    assert_eq!(
-        embedded_text.matches("line-50").count(),
-        1,
-        "{embedded_text}"
-    );
+    assert_eq!(embedded_text.matches(&log.display().to_string()).count(), 1);
+    assert_eq!(embedded_text.matches("line-50").count(), 1);
 
-    let summary_report = ExecReport {
+    // Unified End-of-Run Summary priority order:
+    // 1. Messages for <cpv>: -> 2. !!! FAILED: -> 3. @world & Action required: -> 4. final summary.
+    let mut items = vec![failed];
+    for i in 0..12 {
+        items.push(ExecItemReport {
+            kind: ActionKind::Ebuild,
+            cpv: format!("app-misc/dep-{i:02}-1.0"),
+            slot: "0".into(),
+            outcome: ExecItemOutcome::Skipped,
+            barrier: false,
+            log_path: None,
+            elapsed_ms: 0,
+            build_elapsed_ms: None,
+            message: Some("dependency failed".into()),
+        });
+    }
+    let report = ExecReport {
         schema_version: SCHEMA_VERSION,
         dry_run: false,
-        items: vec![failed],
+        items,
         summary: ExecSummary {
             merged: 2,
-            skipped: 1,
+            skipped: 12,
             failed: 1,
             elapsed_ms: 3500,
             ..ExecSummary::default()
         },
         aborted: true,
-        elogs: Vec::new(),
-        protected_files: Vec::new(),
-        preserved_libs: Vec::new(),
-        world_notices: Vec::new(),
+        elogs: vec![ElogEntry {
+            cpv: "app-misc/demo-1.0".into(),
+            messages: vec![
+                "  * [INFO] Enable demo.service".into(),
+                "  * [WARN] Deprecated option".into(),
+            ],
+        }],
+        protected_files: vec!["/etc/._cfg0000_demo.conf".into()],
+        preserved_libs: vec![PreservedLib {
+            cpv: "dev-libs/openssl-3.3.2".into(),
+            paths: vec!["/usr/lib64/libssl.so.3".into()],
+        }],
+        world_notices: vec!["recorded app-misc/demo in @world".into()],
     };
-    assert_eq!(
-        format_summary(&summary_report, PLAIN),
-        "mortis weave: 2 merged, 1 skipped, 1 failed in 3.5 s [ABORTED]"
-    );
-    let sum_ansi = format_summary(&summary_report, ANSI);
-    assert!(sum_ansi.contains("\x1b[32;1m2 merged\x1b[0m"), "{sum_ansi}");
+
+    let summary_text = format_end_of_run(&report, CommandKind::Upgrade, PLAIN);
+    let _ = fs::remove_file(&log);
+
+    let p_elog = summary_text
+        .find("Messages for app-misc/demo-1.0:")
+        .unwrap();
+    let p_fail = summary_text
+        .find("!!! FAILED: app-misc/broken-1.0")
+        .unwrap();
+    let p_world = summary_text
+        .find(">>> recorded app-misc/demo in @world")
+        .unwrap();
+    let p_act = summary_text.find(">>> Action required:").unwrap();
+    let p_sum = summary_text
+        .find("mortis upgrade: 2 merged, 12 skipped, 1 failed in 3.5 s [ABORTED]")
+        .unwrap();
     assert!(
-        sum_ansi.contains("\x1b[33;1m1 skipped\x1b[0m"),
-        "{sum_ansi}"
+        p_elog < p_fail && p_fail < p_world && p_world < p_act && p_act < p_sum,
+        "wrong End-of-Run section order:\n{summary_text}"
     );
-    assert!(sum_ansi.contains("\x1b[31;1m1 failed\x1b[0m"), "{sum_ansi}");
+    assert!(
+        summary_text.contains("CONFIG_PROTECT: (run 'dispatch-conf' or 'etc-update')"),
+        "{summary_text}"
+    );
+    assert!(
+        summary_text.contains("/etc/._cfg0000_demo.conf"),
+        "{summary_text}"
+    );
+    assert!(
+        summary_text.contains("Preserved libs: (run 'mortis weave @preserved-rebuild')"),
+        "{summary_text}"
+    );
+    assert!(
+        summary_text.contains("dev-libs/openssl-3.3.2: /usr/lib64/libssl.so.3"),
+        "{summary_text}"
+    );
+    assert!(summary_text.contains("Skipped (12):"), "{summary_text}");
+    assert!(summary_text.contains("... and 2 more"), "{summary_text}");
+
+    // Command-aware summary labels for weave and prune as well.
+    assert!(
+        format_summary(&report, CommandKind::Weave, PLAIN).starts_with("mortis weave:"),
+        "expected weave label"
+    );
+    assert!(
+        format_summary(&report, CommandKind::Prune, PLAIN).starts_with("mortis prune:"),
+        "expected prune label"
+    );
+    let sum_ansi = format_summary(&report, CommandKind::Upgrade, ANSI);
+    assert!(sum_ansi.contains("\x1b[32;1m2 merged\x1b[0m"), "{sum_ansi}");
     assert!(
         sum_ansi.contains("\x1b[31;1m[ABORTED]\x1b[0m"),
         "{sum_ansi}"
@@ -675,7 +596,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     );
     let ev = ExecEvent::Notice { message: elog };
 
-    let plain = format_event_line(&ev, PLAIN).unwrap();
+    let plain = format_event_line(&ev, false, PLAIN).unwrap();
     assert!(!plain.contains('\x1b'), "{plain}");
     assert_eq!(
         plain,
@@ -689,7 +610,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
         )
     );
 
-    let colored = format_event_line(&ev, ANSI).unwrap();
+    let colored = format_event_line(&ev, false, ANSI).unwrap();
     let lines: Vec<&str> = colored.lines().collect();
     assert_eq!(lines.len(), 6, "{colored}");
     assert_eq!(
@@ -724,11 +645,11 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     ] {
         let world_ev = ExecEvent::Notice { message: msg };
         assert_eq!(
-            format_event_line(&world_ev, PLAIN).unwrap(),
+            format_event_line(&world_ev, false, PLAIN).unwrap(),
             format!(">>> {msg}")
         );
         assert_eq!(
-            format_event_line(&world_ev, ANSI).unwrap(),
+            format_event_line(&world_ev, false, ANSI).unwrap(),
             format!("\x1b[32;1m>>>\x1b[0m \x1b[32m{msg}\x1b[0m")
         );
     }

@@ -5,7 +5,9 @@
 #[path = "flag_help.rs"]
 mod help;
 
+#[cfg(test)]
 pub(crate) use help::render_help;
+pub(crate) use help::render_help_with;
 
 /// Scope bitmask constants describing which subcommands accept a flag.
 pub(crate) const RESOLVE: u16 = 1 << 0;

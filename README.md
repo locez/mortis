@@ -6,10 +6,11 @@ A fast, modern Gentoo Portage frontend in Rust — **100% compatible with native
 
 ## Features
 
-- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output and `--json`
-- **Concurrent prefetcher**: Async downloads for source distfiles and `.gpkg.tar` binpkgs with resume and pure-Rust OpenPGP verification
-- **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds, and pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback)
-- **Drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, and `/var/log/emerge.log` (`qlop`) support
+- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output, diff-only default USE flags, copy-pasteable `/etc/portage` conflict hints, and `--json`
+- **Instant package queries**: Sub-50ms VDB-only `mortis why`, ranked `mortis search` (`-s`/`-S`), and instant `mortis show` package cards
+- **Concurrent prefetcher**: Async downloads for source distfiles and `.gpkg.tar` binpkgs with live vertical-tree progress/ETA, resume, and pure-Rust OpenPGP verification
+- **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds with live build-phase & admission telemetry, pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback), and a unified End-of-Run Summary
+- **Drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, `NO_COLOR`/`--color`, `OSC 9;4` progress, and `/var/log/emerge.log` (`qlop`) support
 
 ## Benchmarks
 
@@ -29,12 +30,15 @@ Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`):
 ## Usage
 
 ```sh
-mortis -pvuDN @world          # emerge-style preview
+mortis -pvuDN @world          # emerge-style preview (-v full USE; default diff-only)
 sudo mortis upgrade           # upgrade @world (weave -uDN @world)
 sudo mortis upgrade -G        # upgrade @world using remote binpkgs only
 mortis -pc                    # safe depclean preview (alias: mortis prune -p)
 sudo mortis -ac <pkg>         # safely remove pkg & deselect from @world (alias: mortis prune -a <pkg>)
 sudo mortis -a --deselect <pkg> # remove atom from @world without unmerging
+mortis search <query>         # fuzzy search packages (aliases: -s name, -S name+desc)
+mortis why <pkg>              # instant VDB-only reverse-dependency trace to @world
+mortis show <pkg>             # instant package card (versions, binpkgs, USE flags)
 mortis resolve -uDN @world    # read-only dependency plan (--json supported)
 mortis fetch -uDN @world      # concurrent distfile & binpkg prefetcher
 mortis --help                 # or `mortis <cmd> --help` for full options

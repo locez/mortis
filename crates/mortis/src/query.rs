@@ -27,6 +27,7 @@ use serde_json::json;
 use crate::args::{SearchArgs, SearchScope, Verbosity, WhyArgs};
 use crate::default_opts;
 use crate::output::Style;
+use crate::spinner::Spinner;
 
 fn load_config(cfg: &SolverConfig) -> Result<PortageConfig, String> {
     let opts = LoadOptions {
@@ -67,6 +68,11 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
         &args.explicit,
     );
 
+    let mut spin = Spinner::start(
+        "Searching repositories...",
+        !args.installed_only && !args.json && args.verbosity != Verbosity::Quiet,
+        args.color,
+    );
     let (repos, vdb, binpkgs) = if args.installed_only {
         let (vdb_res, bin_res) = std::thread::scope(|s| {
             let hv = s.spawn(|| load_vdb(&config.root));
@@ -98,6 +104,7 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
             bin_res.map_err(|e| format!("binpkgs: {e}"))?,
         )
     };
+    spin.stop();
 
     let hits = collect_search_hits(&config, &repos, &vdb, &binpkgs, &args);
     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -349,7 +356,7 @@ fn format_search(
         if !suggestions.is_empty() {
             out.push_str(&format!(
                 "{} did you mean: {}?\n",
-                style.paint("33;1", "hint:"),
+                style.paint("36;1", "hint:"),
                 suggestions.join(", ")
             ));
         }

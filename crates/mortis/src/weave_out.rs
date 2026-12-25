@@ -1,7 +1,7 @@
-//! Output rendering for `mortis weave`: `ExecEventSink` providers (vertical-tree
-//! live ANSI TTY dashboard on stderr with 250ms ticker, plain lines when
-//! non-TTY, NDJSON event stream on stdout) and final `ExecReport` rendering
-//! (including dry-run barrier plan and per-package failure log path + tail).
+//! Output rendering for `mortis weave` / `mortis upgrade` / `mortis prune`:
+//! `ExecEventSink` providers (vertical-tree live ANSI TTY dashboard on stderr
+//! with 250ms ticker and compact Q4 milestone scrollback, verbose/non-TTY full
+//! lines, NDJSON event stream on stdout) and the unified End-of-Run Summary.
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -12,17 +12,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mortis_exec::{ExecEvent, ExecEventSink};
-use mortis_plan::{ActionKind, ExecItemOutcome, ExecItemReport, ExecReport};
+use mortis_plan::{ActionKind, ElogEntry, ExecItemOutcome, ExecItemReport, ExecReport};
 use serde_json::{Value, json};
 
 use crate::args::{CommandKind, Output, Verbosity};
 use crate::output::{ColorChoice, Style};
+use crate::term::is_dumb_term;
 use crate::weave_dash::{
     DashMode, LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
+    term_max_rows,
 };
 
-/// Lines of a failed build log printed on stderr when not already in `message`.
-const LOG_TAIL_LINES: usize = 40;
+/// Maximum lines of a failed build log printed in the End-of-Run failure box.
+const LOG_TAIL_LINES: usize = 25;
+/// Maximum skipped packages listed under `>>> Action required:`.
+const MAX_SKIPPED_SHOWN: usize = 10;
 /// Redraw the TTY dashboard at most this often on streaming fetch progress.
 const REDRAW: Duration = Duration::from_millis(100);
 /// Background ticker interval so elapsed times and download speeds tick smoothly.
@@ -84,6 +88,7 @@ impl Drop for TickerGuard {
 pub(crate) fn sink_and_dashboard(
     output: Output,
     mode: DashMode,
+    invoked_as: CommandKind,
     total: usize,
     max_jobs: usize,
     verbosity: Verbosity,
@@ -93,12 +98,16 @@ pub(crate) fn sink_and_dashboard(
         Output::Json => (None, None),
         Output::Ndjson => (Some(Arc::new(Ndjson)), None),
         Output::Human => {
-            let _ = verbosity;
-            let tty = io::stderr().is_terminal();
+            let tty = io::stderr().is_terminal() && !is_dumb_term();
             let human = Arc::new(Human {
                 tty,
+                verbosity,
                 style: Style::for_stderr(color),
-                state: Mutex::new(LiveState::new(total, max_jobs, mode, Instant::now())),
+                state: Mutex::new(
+                    LiveState::new(total, max_jobs, mode, Instant::now())
+                        .with_verb(invoked_as.label())
+                        .with_osc(tty),
+                ),
             });
             let dash = tty.then(|| LiveDashboard(Arc::clone(&human)));
             (Some(human), dash)
@@ -214,11 +223,16 @@ impl ExecEventSink for Ndjson {
 
 struct Human {
     tty: bool,
+    verbosity: Verbosity,
     style: Style,
     state: Mutex<LiveState>,
 }
 
 impl Human {
+    fn compact_scrollback(&self) -> bool {
+        self.tty && self.verbosity != Verbosity::Verbose
+    }
+
     fn tick(&self) -> bool {
         if !self.tty {
             return false;
@@ -227,6 +241,7 @@ impl Human {
         if s.closed {
             return false;
         }
+        s.max_rows = term_max_rows();
         let now = Instant::now();
         let mut err = io::stderr().lock();
         draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
@@ -235,6 +250,7 @@ impl Human {
 
     fn print_above(&self, line: &str) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.max_rows = term_max_rows();
         let mut err = io::stderr().lock();
         if self.tty {
             emit_line_and_draw(
@@ -275,14 +291,23 @@ fn fmt_elapsed(ms: u64, style: Style) -> String {
     style.paint("2", &format!("({})", format_ms(ms)))
 }
 
-fn format_event_line(event: &ExecEvent<'_>, style: Style) -> Option<String> {
+fn fmt_compact_secs(ms: u64) -> String {
+    if ms >= 60_000 {
+        let total_s = ms / 1000;
+        format!("{}m{:02}s", total_s / 60, total_s % 60)
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+fn format_event_line(event: &ExecEvent<'_>, compact: bool, style: Style) -> Option<String> {
     let pfx = style.paint("32;1", ">>>");
     match *event {
-        ExecEvent::PretendStarted { count } if count > 0 => Some(format!(
+        ExecEvent::PretendStarted { count } if count > 0 && !compact => Some(format!(
             "{pfx} {} running pkg_pretend ({count})",
             tag_col("pretend", 8, "36", style)
         )),
-        ExecEvent::PretendFinished { elapsed_ms } => Some(format!(
+        ExecEvent::PretendFinished { elapsed_ms } if !compact => Some(format!(
             "{pfx} {} done {}",
             tag_col("pretend", 8, "36", style),
             fmt_elapsed(elapsed_ms, style)
@@ -298,6 +323,9 @@ fn format_event_line(event: &ExecEvent<'_>, style: Style) -> Option<String> {
             parallel_jobs,
             using_jobserver,
         } => {
+            if compact {
+                return None;
+            }
             let jobs_tag = if using_jobserver {
                 style.paint("36", "[jobserver]")
             } else {
@@ -314,6 +342,9 @@ fn format_event_line(event: &ExecEvent<'_>, style: Style) -> Option<String> {
             ok,
             elapsed_ms,
         } => {
+            if ok && compact {
+                return None;
+            }
             let (tag, tag_code, cpv_code) = if ok {
                 ("built", "32;1", "32")
             } else {
@@ -333,7 +364,11 @@ fn format_event_line(event: &ExecEvent<'_>, style: Style) -> Option<String> {
             style.paint("2", &format!("(draining {active_builds} active builds)"))
         )),
         ExecEvent::MergeFinished { item } | ExecEvent::UnmergeFinished { item } => {
-            Some(item_line(item, style))
+            Some(if compact {
+                compact_item_line(item, style)
+            } else {
+                item_line(item, style)
+            })
         }
         ExecEvent::Notice { message } => Some(format_notice(message, style)),
         _ => None,
@@ -371,6 +406,19 @@ fn format_notice(message: &str, style: Style) -> String {
     )
 }
 
+fn format_elog_entry(entry: &ElogEntry, style: Style) -> String {
+    let mut out = format!(
+        "{} {}\n",
+        style.paint("32;1", ">>>"),
+        style.paint("1", &format!("Messages for {}:", entry.cpv))
+    );
+    for line in &entry.messages {
+        out.push_str(&format_elog_body_line(line, style));
+        out.push('\n');
+    }
+    out
+}
+
 fn format_elog_body_line(line: &str, style: Style) -> String {
     let Some(after_star) = line.strip_prefix("  * ") else {
         return line.to_owned();
@@ -403,6 +451,7 @@ impl ExecEventSink for Human {
     fn event(&self, event: &ExecEvent<'_>) {
         let now = Instant::now();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.max_rows = term_max_rows();
         let mut err = io::stderr().lock();
         let force = s.apply(event, now);
         if matches!(*event, ExecEvent::WaveSummary { .. }) {
@@ -411,7 +460,7 @@ impl ExecEventSink for Human {
             }
             return;
         }
-        if let Some(line) = format_event_line(event, self.style) {
+        if let Some(line) = format_event_line(event, self.compact_scrollback(), self.style) {
             if self.tty {
                 emit_line_and_draw(&mut err, &mut s, &line, now, self.style, term_cols());
             } else {
@@ -447,19 +496,52 @@ fn outcome_color(outcome: ExecItemOutcome) -> &'static str {
     }
 }
 
-fn kind_label(kind: ActionKind) -> &'static str {
-    match kind {
-        ActionKind::Ebuild => "ebuild",
-        ActionKind::Binpkg => "binary",
-        ActionKind::Uninstall => "uninstall",
-    }
-}
-
-fn kind_color(kind: ActionKind) -> &'static str {
-    match kind {
-        ActionKind::Ebuild => "32",
-        ActionKind::Binpkg => "35",
-        ActionKind::Uninstall => "31;1",
+/// Compact Q4 Option A milestone line (1 line per completed package on TTY when `!verbose`).
+fn compact_item_line(item: &ExecItemReport, style: Style) -> String {
+    match item.outcome {
+        ExecItemOutcome::Merged => {
+            let mut line = format!(
+                "{} {} {}",
+                style.paint("32;1", ">>>"),
+                tag_col("merged", 8, "32;1", style),
+                style.paint("32;1", &item.cpv)
+            );
+            if item.barrier {
+                line.push(' ');
+                line.push_str(&style.paint("33;1", "[barrier]"));
+            }
+            let detail = match item.kind {
+                ActionKind::Ebuild => match item.build_elapsed_ms {
+                    Some(build_ms) => format!(
+                        "(ebuild, build {} · merge {})",
+                        fmt_compact_secs(build_ms),
+                        fmt_compact_secs(item.elapsed_ms)
+                    ),
+                    None => format!("(ebuild, {})", fmt_compact_secs(item.elapsed_ms)),
+                },
+                ActionKind::Binpkg => format!("(binary, {})", fmt_compact_secs(item.elapsed_ms)),
+                ActionKind::Uninstall => format!("({})", fmt_compact_secs(item.elapsed_ms)),
+            };
+            line.push_str("  ");
+            line.push_str(&style.paint("2", &detail));
+            line
+        }
+        ExecItemOutcome::Unmerged => {
+            let mut line = format!(
+                "{} {} {}",
+                style.paint("32;1", ">>>"),
+                tag_col("unmerged", 8, "35;1", style),
+                style.paint("35", &item.cpv)
+            );
+            if item.barrier {
+                line.push(' ');
+                line.push_str(&style.paint("33;1", "[barrier]"));
+            }
+            line.push_str("  ");
+            line.push_str(&style.paint("2", &format!("({})", fmt_compact_secs(item.elapsed_ms))));
+            line
+        }
+        _ => item_line(item, style),
     }
 }
 
@@ -504,15 +586,17 @@ fn format_ms(ms: u64) -> String {
     }
 }
 
-/// Prints the final execution report (JSON/NDJSON on stdout, or human summary
-/// + dry-run barrier schedule + failed build log tails on stderr/stdout).
+/// Prints the final execution report (JSON/NDJSON on stdout, or the unified
+/// End-of-Run Summary on stderr after the live dashboard has cleared).
+///
+/// Human dry-run previews are rendered once on stdout via `resolve_out::render_dry_run`
+/// to avoid duplicating the package list across stdout and stderr.
 pub(crate) fn finish(
     output: Output,
     report: &ExecReport,
     invoked_as: CommandKind,
     color: ColorChoice,
 ) -> Result<(), String> {
-    let _ = invoked_as;
     match output {
         Output::Json => {
             let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
@@ -524,68 +608,127 @@ pub(crate) fn finish(
             Ok(())
         }
         Output::Human => {
-            let style = Style::for_stderr(color);
-            let mut err = io::stderr().lock();
-            if io::stderr().is_terminal() {
-                let _ = write!(err, "\r\x1b[K");
-            }
             if report.dry_run {
-                let _ = write!(err, "{}", format_dry_run(report, style));
                 return Ok(());
             }
-            for item in report
-                .items
-                .iter()
-                .filter(|i| i.outcome == ExecItemOutcome::Failed)
-            {
-                let _ = write!(err, "{}", format_failure(item, style));
+            let style = Style::for_stderr(color);
+            let mut err = io::stderr().lock();
+            if io::stderr().is_terminal() && !is_dumb_term() {
+                let _ = write!(err, "\r\x1b[K");
             }
-            let _ = writeln!(err, "{}", format_summary(report, style));
+            let _ = write!(err, "{}", format_end_of_run(report, invoked_as, style));
             Ok(())
         }
     }
 }
 
-fn format_dry_run(report: &ExecReport, style: Style) -> String {
+/// Renders the unified End-of-Run Summary in strict priority order:
+/// 1. `Messages for <cpv>:` from `report.elogs`
+/// 2. `!!! FAILED: <cpv>` failure boxes
+/// 3. `@world` notices + `>>> Action required:` (`CONFIG_PROTECT`, `Preserved libs`, `Skipped`)
+/// 4. Final 1-line `<invoked_as>:` summary
+pub(crate) fn format_end_of_run(
+    report: &ExecReport,
+    invoked_as: CommandKind,
+    style: Style,
+) -> String {
     let mut buf = String::new();
-    let barriers = report.items.iter().filter(|i| i.barrier).count();
-    buf.push_str(&format!(
-        "{} (dry-run: {} actions, {} merge-wait barrier{}):\n",
-        style.paint("1", "Execution plan"),
-        report.items.len(),
-        barriers,
-        if barriers == 1 { "" } else { "s" }
-    ));
-    for (idx, item) in report.items.iter().enumerate() {
-        let barrier = if item.barrier {
-            format!(" {}", style.paint("33;1", "[merge-wait]"))
-        } else {
-            String::new()
-        };
-        let detail = match item.message.as_deref() {
-            Some("merge-wait drain barrier") if item.barrier => String::new(),
-            Some(m) => format!(" {}", style.paint("2", &format!("({m})"))),
-            None => String::new(),
-        };
-        let kc = kind_color(item.kind);
-        buf.push_str(&format!(
-            "  {:>3}. [{}] {}:{}{barrier}{detail}\n",
-            idx + 1,
-            tag_col(kind_label(item.kind), 9, kc, style),
-            style.paint(kc, &item.cpv),
-            item.slot
-        ));
+
+    // 1. Elog messages (`Messages for <cpv>:`).
+    for entry in &report.elogs {
+        if !entry.messages.is_empty() {
+            buf.push_str(&format_elog_entry(entry, style));
+        }
     }
-    buf.push_str(&format!(
-        "{} {} planned in {}\n",
-        style.paint("1", "mortis weave (dry-run):"),
-        style.paint("32;1", &report.summary.planned.to_string()),
-        style.paint("2", &format_ms(report.summary.elapsed_ms))
-    ));
+
+    // 2. Concise failure boxes (`!!! FAILED: <cpv>`).
+    for item in report
+        .items
+        .iter()
+        .filter(|i| i.outcome == ExecItemOutcome::Failed)
+    {
+        buf.push_str(&format_failure(item, style));
+    }
+
+    // 3. `@world` notices + `>>> Action required:`.
+    for notice in &report.world_notices {
+        buf.push_str(&format_notice(notice, style));
+        buf.push('\n');
+    }
+    let skipped: Vec<&ExecItemReport> = report
+        .items
+        .iter()
+        .filter(|i| i.outcome == ExecItemOutcome::Skipped)
+        .collect();
+    if !report.protected_files.is_empty()
+        || !report.preserved_libs.is_empty()
+        || !skipped.is_empty()
+    {
+        buf.push_str(&format!(
+            "{} {}\n",
+            style.paint("33;1", ">>>"),
+            style.paint("1", "Action required:")
+        ));
+        if !report.protected_files.is_empty() {
+            buf.push_str(&format!(
+                "  {} {}\n",
+                style.paint("33;1", "CONFIG_PROTECT:"),
+                style.paint("2", "(run 'dispatch-conf' or 'etc-update')")
+            ));
+            for path in &report.protected_files {
+                buf.push_str(&format!("    {}\n", style.paint("36", path)));
+            }
+        }
+        if !report.preserved_libs.is_empty() {
+            buf.push_str(&format!(
+                "  {} {}\n",
+                style.paint("33;1", "Preserved libs:"),
+                style.paint("2", "(run 'mortis weave @preserved-rebuild')")
+            ));
+            for plib in &report.preserved_libs {
+                if plib.paths.is_empty() {
+                    buf.push_str(&format!("    {}\n", style.paint("35", &plib.cpv)));
+                } else {
+                    buf.push_str(&format!(
+                        "    {}: {}\n",
+                        style.paint("35", &plib.cpv),
+                        plib.paths.join(", ")
+                    ));
+                }
+            }
+        }
+        if !skipped.is_empty() {
+            buf.push_str(&format!(
+                "  {}\n",
+                style.paint("33;1", &format!("Skipped ({}):", skipped.len()))
+            ));
+            for item in skipped.iter().take(MAX_SKIPPED_SHOWN) {
+                match &item.message {
+                    Some(reason) => buf.push_str(&format!(
+                        "    {} {}\n",
+                        style.paint("33", &item.cpv),
+                        style.paint("2", &format!("({reason})"))
+                    )),
+                    None => buf.push_str(&format!("    {}\n", style.paint("33", &item.cpv))),
+                }
+            }
+            let extra = skipped.len().saturating_sub(MAX_SKIPPED_SHOWN);
+            if extra > 0 {
+                buf.push_str(&format!(
+                    "    {}\n",
+                    style.paint("2", &format!("... and {extra} more"))
+                ));
+            }
+        }
+    }
+
+    // 4. Final 1-line command-aware summary.
+    buf.push_str(&format_summary(report, invoked_as, style));
+    buf.push('\n');
     buf
 }
 
-fn format_summary(report: &ExecReport, style: Style) -> String {
+fn format_summary(report: &ExecReport, invoked_as: CommandKind, style: Style) -> String {
     let s = &report.summary;
     let mut parts = Vec::new();
     if s.merged > 0 {
@@ -608,9 +751,10 @@ fn format_summary(report: &ExecReport, style: Style) -> String {
     } else {
         String::new()
     };
+    let prefix = format!("mortis {}:", invoked_as.label());
     format!(
         "{} {} in {}{aborted}",
-        style.paint("1", "mortis weave:"),
+        style.paint("1", &prefix),
         parts.join(", "),
         style.paint("36", &format_ms(s.elapsed_ms))
     )
@@ -628,32 +772,61 @@ fn format_failure(item: &ExecItemReport, style: Style) -> String {
         style.paint("31;1", "FAILED:"),
         style.paint("1", &item.cpv)
     );
+    let mut embedded_tail: Option<Vec<&str>> = None;
     if let Some(msg) = &item.message {
-        buf.push_str(&format!("    {} {msg}\n", style.paint("33;1", "reason:")));
+        let (reason, tail) = split_embedded_tail(msg);
+        if !reason.is_empty() {
+            buf.push_str(&format!("    {} {reason}\n", style.paint("31;1", "error:")));
+        }
+        embedded_tail = tail;
     }
+    let bar = style.paint("2", "|");
     if let Some(path) = &item.log_path {
         buf.push_str(&format!(
-            "    {} {}\n",
-            style.paint("36", "build log:"),
+            "    {}   {}\n",
+            style.paint("36", "log:"),
             path.display()
         ));
-        let path_str = path.to_string_lossy();
-        let already_embedded = item
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("--- last ") || m.contains(path_str.as_ref()));
-        if !already_embedded && let Some(tail) = read_log_tail(path, LOG_TAIL_LINES) {
-            buf.push_str(&format!(
-                "    {}\n",
-                style.paint("2", "--- last log lines ---")
-            ));
-            let bar = style.paint("2", "|");
+        if let Some(lines) = embedded_tail {
+            let start = lines.len().saturating_sub(LOG_TAIL_LINES);
+            for line in &lines[start..] {
+                buf.push_str(&format!("    {bar} {line}\n"));
+            }
+        } else if let Some(tail) = read_log_tail(path, LOG_TAIL_LINES) {
             for line in tail {
                 buf.push_str(&format!("    {bar} {line}\n"));
             }
         }
+    } else if let Some(lines) = embedded_tail {
+        let start = lines.len().saturating_sub(LOG_TAIL_LINES);
+        for line in &lines[start..] {
+            buf.push_str(&format!("    {bar} {line}\n"));
+        }
     }
+    let retry_cmd = if item.kind == ActionKind::Uninstall {
+        format!("mortis prune ={}", item.cpv)
+    } else {
+        format!("mortis weave -1 ={}", item.cpv)
+    };
+    buf.push_str(&format!(
+        "    {}  retry with '{retry_cmd}'\n",
+        style.paint("36;1", "hint:")
+    ));
     buf
+}
+
+fn split_embedded_tail(msg: &str) -> (&str, Option<Vec<&str>>) {
+    let Some(idx) = msg.find("\n--- last ") else {
+        return (msg.trim(), None);
+    };
+    let head = msg[..idx].trim();
+    let rest = &msg[idx + 1..];
+    let tail_lines: Vec<&str> = rest.lines().skip(1).collect();
+    if tail_lines.is_empty() {
+        (head, None)
+    } else {
+        (head, Some(tail_lines))
+    }
 }
 
 fn read_log_tail(path: &Path, max_lines: usize) -> Option<Vec<String>> {

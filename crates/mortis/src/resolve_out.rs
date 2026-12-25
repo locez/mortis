@@ -1,19 +1,20 @@
-//! Output rendering for `mortis resolve`: Portage `-pv`-style human merge
-//! lists (ANSI-colored on TTY unless `NO_COLOR` is set, `[ebuild  U  ~]`
-//! keyword tags, bold `@world`/`@system`, grouped & enabled-first `USE` +
-//! `USE_EXPAND`, `rebuild_causes`, `skipped_updates`), UNSAT `ConflictReport`
-//! diagnostics, and `--json` wire serialization.
+//! Output rendering for `mortis resolve` (and unified `weave --dry-run` preview):
+//! Portage `-pv`-style human merge lists (preserving `[ebuild  U  ~]` badges,
+//! bottom-up topological order, and Gentoo red/blue/green/yellow USE colors),
+//! honest `-v`/`-q` verbosity, scanability polish (`:slot` cyan, `::repo` dim,
+//! deduped `::old_repo`, clear `binary`/`ebuild` breakdown below notices),
+//! UNSAT `ConflictReport` diagnostics + `ConfigFixHint` blocks, and `--json`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 
 use mortis_plan::{
-    ActionKind, BlockerKind, ChangeKind, ConflictReason, ConflictReport, KeywordTag, PlannedAction,
-    PlannedBlocker, RebuildCause, ResolvePlan, ResolveStats, ResolveStatus, SkippedUpdate,
-    UseFlagState,
+    ActionKind, BlockerKind, ChangeKind, ConfigFixHint, ConflictReason, ConflictReport, ExecReport,
+    KeywordTag, PlannedAction, PlannedBlocker, RebuildCause, ResolvePlan, ResolveStats,
+    ResolveStatus, SkippedUpdate, UseFlagState,
 };
 
-use crate::args::Verbosity;
+use crate::args::{CommandKind, Verbosity};
 use crate::output::{ColorChoice, Style, human_bytes};
 
 /// Prints `plan` in JSON (stdout) or human `-pv` format (stdout + conflict
@@ -41,7 +42,9 @@ pub(crate) fn render(
                 style.paint("31;1", "!!!")
             );
         }
-        let _ = writeln!(err, "{}", format_timing(&plan.stats, style));
+        if verbosity != Verbosity::Quiet {
+            let _ = writeln!(err, "{}", format_timing(&plan.stats, verbosity, style));
+        }
         return Ok(());
     }
     let style = Style::for_stdout(color);
@@ -50,8 +53,48 @@ pub(crate) fn render(
     Ok(())
 }
 
+/// Prints a single unified `weave --dry-run` preview on stdout with inline
+/// `[barrier]` tags on barrier items and a concise barrier summary line.
+pub(crate) fn render_dry_run(
+    plan: &ResolvePlan,
+    report: &ExecReport,
+    invoked_as: CommandKind,
+    verbosity: Verbosity,
+    color: ColorChoice,
+) -> Result<(), String> {
+    let style = Style::for_stdout(color);
+    let mut out = io::stdout().lock();
+    let _ = write!(
+        out,
+        "{}",
+        format_plan_dry_run(plan, report, invoked_as, verbosity, style)
+    );
+    Ok(())
+}
+
 /// Formats a resolved plan in `-pv`-style text using `verbosity` (shared with `prompt`).
 pub(crate) fn format_plan_with(plan: &ResolvePlan, verbosity: Verbosity, style: Style) -> String {
+    format_plan_inner(plan, None, verbosity, style)
+}
+
+/// Formats a unified `weave --dry-run` plan with inline `[barrier]` tags and a
+/// barrier summary line (pure function for testing).
+pub(crate) fn format_plan_dry_run(
+    plan: &ResolvePlan,
+    report: &ExecReport,
+    invoked_as: CommandKind,
+    verbosity: Verbosity,
+    style: Style,
+) -> String {
+    format_plan_inner(plan, Some((report, invoked_as)), verbosity, style)
+}
+
+fn format_plan_inner(
+    plan: &ResolvePlan,
+    dry_run: Option<(&ExecReport, CommandKind)>,
+    verbosity: Verbosity,
+    style: Style,
+) -> String {
     let mut buf = String::new();
     for w in &plan.warnings {
         buf.push_str(&format!("{} {w}\n", style.paint("33;1", "!!!")));
@@ -60,24 +103,80 @@ pub(crate) fn format_plan_with(plan: &ResolvePlan, verbosity: Verbosity, style: 
     if plan.actions.is_empty() && plan.blockers.is_empty() {
         buf.push_str("Nothing to merge.\n");
         append_notices(&mut buf, plan, style);
-        buf.push_str(&format!("{}\n", format_timing(&plan.stats, style)));
+        if verbosity != Verbosity::Quiet {
+            buf.push_str(&format!(
+                "{}\n",
+                format_timing(&plan.stats, verbosity, style)
+            ));
+        }
         return buf;
     }
+    let kind_tag = |k: ActionKind| match k {
+        ActionKind::Ebuild => 0u8,
+        ActionKind::Binpkg => 1u8,
+        ActionKind::Uninstall => 2u8,
+    };
+    let barrier_keys: HashSet<(&str, u8)> = dry_run
+        .map(|(rep, _)| {
+            rep.items
+                .iter()
+                .filter(|i| i.barrier)
+                .map(|i| (i.cpv.as_str(), kind_tag(i.kind)))
+                .collect()
+        })
+        .unwrap_or_default();
+
     for b in &plan.blockers {
         buf.push_str(&format_blocker(b, style));
         buf.push('\n');
     }
     for a in &plan.actions {
-        buf.push_str(&format_action(a, &expand, verbosity, style));
+        let is_barrier = barrier_keys.contains(&(a.cpv.as_str(), kind_tag(a.kind)));
+        buf.push_str(&format_action(a, &expand, is_barrier, verbosity, style));
         buf.push('\n');
     }
-    buf.push('\n');
+    append_notices(&mut buf, plan, style);
+    if !buf.ends_with("\n\n") {
+        buf.push('\n');
+    }
     buf.push_str(&format_totals(&plan.actions, style));
     buf.push('\n');
-    append_notices(&mut buf, plan, style);
-    buf.push_str(&format_timing(&plan.stats, style));
-    buf.push('\n');
+    if let Some((rep, invoked_as)) = dry_run {
+        buf.push_str(&format_dry_run_summary(rep, invoked_as, style));
+        buf.push('\n');
+    }
+    if verbosity != Verbosity::Quiet {
+        buf.push_str(&format_timing(&plan.stats, verbosity, style));
+        buf.push('\n');
+    }
     buf
+}
+
+fn format_dry_run_summary(report: &ExecReport, invoked_as: CommandKind, style: Style) -> String {
+    let barriers = report.items.iter().filter(|i| i.barrier).count();
+    let noun = if report.summary.planned == 1 {
+        "action"
+    } else {
+        "actions"
+    };
+    let b_noun = if barriers == 1 { "barrier" } else { "barriers" };
+    let ms = report.summary.elapsed_ms;
+    let time_str = if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    };
+    let label = format!("mortis {} (dry-run):", invoked_as.label());
+    format!(
+        "{} {} {noun} planned, {} merge-wait {b_noun} {}",
+        style.paint("1", &label),
+        style.paint("32;1", &report.summary.planned.to_string()),
+        style.paint(
+            if barriers > 0 { "33;1" } else { "2" },
+            &barriers.to_string()
+        ),
+        style.paint("2", &format!("({time_str})"))
+    )
 }
 
 #[cfg(test)]
@@ -219,15 +318,17 @@ fn format_old_ref(a: &PlannedAction) -> Option<String> {
         (Some((cur_cp, _)), Some((old_cp, old_ver))) if cur_cp == old_cp => old_ver,
         _ => old,
     };
+    // Q3(a): omit redundant `::old_repo` when repository did not change.
     Some(match a.old_repo.as_deref() {
-        Some(repo) => format!("{base}::{repo}"),
-        None => base.to_owned(),
+        Some(old_repo) if a.repo.as_deref() != Some(old_repo) => format!("{base}::{old_repo}"),
+        _ => base.to_owned(),
     })
 }
 
 fn format_action(
     a: &PlannedAction,
     expand: &ExpandLayout,
+    is_barrier: bool,
     verbosity: Verbosity,
     style: Style,
 ) -> String {
@@ -238,19 +339,21 @@ fn format_action(
     }
     let mut line = format!("{badge} {}", style.paint(pkg_color(a), &name));
     if !a.slot.is_empty() {
-        line.push(':');
-        line.push_str(&a.slot);
+        let mut slot_str = format!(":{}", a.slot);
         if let Some(sub) = &a.subslot {
-            line.push('/');
-            line.push_str(sub);
+            slot_str.push('/');
+            slot_str.push_str(sub);
         }
+        line.push_str(&style.paint("36", &slot_str));
     }
     if let Some(repo) = &a.repo {
-        line.push_str("::");
-        line.push_str(repo);
+        line.push_str(&style.paint("2", &format!("::{repo}")));
     }
     if let Some(old_ref) = format_old_ref(a) {
         line.push_str(&format!(" [{}]", style.paint("34;1", &old_ref)));
+    }
+    if is_barrier {
+        line.push_str(&format!(" {}", style.paint("33;1", "[barrier]")));
     }
     let use_str = format_use_groups_with(&a.use_flags, expand, verbosity, style);
     if !use_str.is_empty() {
@@ -341,6 +444,7 @@ fn format_use_flag(f: &UseFlagState, name: &str, style: Style) -> String {
     } else {
         raw
     };
+    // Gentoo Portage USE color palette: red=enabled, blue=disabled, green=changed, yellow=added/removed.
     let code = if f.added || f.removed {
         "33;1"
     } else if f.changed {
@@ -425,7 +529,10 @@ fn format_skipped_updates(skipped: &[SkippedUpdate], style: Style) -> String {
         style.paint("31;1", "!!!"),
         style.paint("33;1", header)
     );
-    for s in skipped {
+    for (idx, s) in skipped.iter().enumerate() {
+        if idx > 0 {
+            buf.push('\n');
+        }
         buf.push_str(&format!("{}\n", style.paint("1", &s.cp_slot)));
         buf.push_str(&format!(
             "  selected: {}\n",
@@ -442,7 +549,6 @@ fn format_skipped_updates(skipped: &[SkippedUpdate], style: Style) -> String {
         for cand in &s.candidates {
             buf.push_str(&format!("    - {}\n", format_candidate(cand, style)));
         }
-        buf.push('\n');
     }
     buf
 }
@@ -468,6 +574,7 @@ fn change_label(c: ChangeKind, count: usize) -> &'static str {
 fn format_totals(actions: &[PlannedAction], style: Style) -> String {
     let mut counts: BTreeMap<u8, (ChangeKind, usize)> = BTreeMap::new();
     let mut binaries = 0usize;
+    let mut ebuilds = 0usize;
     let mut bytes = 0u64;
     for a in actions {
         let key = match a.change {
@@ -480,41 +587,55 @@ fn format_totals(actions: &[PlannedAction], style: Style) -> String {
             ChangeKind::Uninstall => 6,
         };
         counts.entry(key).or_insert((a.change, 0)).1 += 1;
-        if a.kind == ActionKind::Binpkg {
-            binaries += 1;
+        match a.kind {
+            ActionKind::Binpkg => binaries += 1,
+            ActionKind::Ebuild => ebuilds += 1,
+            ActionKind::Uninstall => {}
         }
         bytes = bytes.saturating_add(a.download_size);
     }
-    let mut parts: Vec<String> = counts
+    let change_parts: Vec<String> = counts
         .values()
         .map(|&(kind, n)| format!("{n} {}", change_label(kind, n)))
         .collect();
-    if binaries > 0 {
-        parts.push(format!("{binaries} binary"));
+    let mut source_parts = Vec::new();
+    if binaries > 0 || ebuilds > 0 {
+        if binaries > 0 {
+            source_parts.push(style.paint("35", &format!("{binaries} binary")));
+        }
+        if ebuilds > 0 {
+            source_parts.push(style.paint("32", &format!("{ebuilds} ebuild")));
+        }
     }
+    let breakdown = if source_parts.is_empty() {
+        change_parts.join(", ")
+    } else {
+        format!("{}; {}", change_parts.join(", "), source_parts.join(", "))
+    };
     let noun = if actions.len() == 1 {
         "package"
     } else {
         "packages"
     };
     format!(
-        "{} {} {noun} ({}), Size of downloads: {}",
+        "{} {} {noun} ({breakdown}), Size of downloads: {}",
         style.paint("1", "Total:"),
         actions.len(),
-        parts.join(", "),
         style.paint("36;1", &human_bytes(bytes))
     )
 }
 
-fn format_timing(stats: &ResolveStats, style: Style) -> String {
+fn format_timing(stats: &ResolveStats, verbosity: Verbosity, style: Style) -> String {
     let total = stats.load_ms + stats.solve_ms + stats.order_ms;
-    style.paint(
-        "2",
-        &format!(
+    let text = if verbosity == Verbosity::Verbose {
+        format!(
             "Resolved in {total} ms (load: {} ms, solve: {} ms, order: {} ms; {} VDB, {} repo)",
             stats.load_ms, stats.solve_ms, stats.order_ms, stats.vdb_pkgs, stats.repo_pkgs
-        ),
-    )
+        )
+    } else {
+        format!("Resolved in {total} ms")
+    };
+    style.paint("2", &text)
 }
 
 fn reason_label(r: ConflictReason) -> &'static str {
@@ -531,6 +652,13 @@ fn reason_label(r: ConflictReason) -> &'static str {
     }
 }
 
+fn highlight_first(text: &str, needle: &str, code: &str, style: Style) -> Option<String> {
+    let idx = text.find(needle)?;
+    let (before, rest) = text.split_at(idx);
+    let (matched, after) = rest.split_at(needle.len());
+    Some(format!("{before}{}{after}", style.paint(code, matched)))
+}
+
 fn format_conflict_line(line: &str, style: Style) -> String {
     let trimmed = line.trim_start();
     let indent = &line[..line.len() - trimmed.len()];
@@ -540,11 +668,35 @@ fn format_conflict_line(line: &str, style: Style) -> String {
     if trimmed.contains(" (masked by: ") {
         return format!("{indent}{}", format_candidate(trimmed, style));
     }
+    if let Some((before, after)) = trimmed.split_once("did you mean:") {
+        return format!(
+            "{indent}{before}{}{}",
+            style.paint("36;1", "did you mean:"),
+            style.paint("1", after)
+        );
+    }
+    for (needle, code) in [
+        ("masked by package.mask", "31;1"),
+        ("REQUIRED_USE unsatisfied", "31;1"),
+        ("missing keyword", "33;1"),
+        ("unaccepted license", "33;1"),
+    ] {
+        if let Some(highlighted) = highlight_first(trimmed, needle, code, style) {
+            return format!("{indent}{highlighted}");
+        }
+    }
     line.to_owned()
 }
 
-/// Formats an UNSAT `ConflictReport` cleanly for stderr.
-fn format_conflict(c: &ConflictReport, style: Style) -> String {
+fn hint_covered_by_config_fix(hint: &str, fixes: &[ConfigFixHint]) -> bool {
+    fixes
+        .iter()
+        .any(|fix| hint.contains(&fix.line) && hint.contains(&fix.file))
+}
+
+/// Formats an UNSAT `ConflictReport` cleanly for stderr (including copy-pasteable
+/// `/etc/portage/...` `config_fixes` and deduplicated `hints`).
+pub(crate) fn format_conflict(c: &ConflictReport, style: Style) -> String {
     let mut buf = format!(
         "{} [{}] {}",
         style.paint("31;1", "!!!"),
@@ -561,8 +713,37 @@ fn format_conflict(c: &ConflictReport, style: Style) -> String {
     } else {
         buf.push('\n');
     }
+    if !c.config_fixes.is_empty() {
+        let mut by_file: BTreeMap<&str, Vec<&ConfigFixHint>> = BTreeMap::new();
+        for fix in &c.config_fixes {
+            by_file.entry(fix.file.as_str()).or_default().push(fix);
+        }
+        buf.push_str(&format!(
+            "{}\n",
+            style.paint("36;1", "Suggested Portage configuration:")
+        ));
+        for (file, entries) in by_file {
+            buf.push_str(&format!(
+                "  {}\n",
+                style.paint("33;1", &format!("# {file}"))
+            ));
+            for fix in entries {
+                match &fix.note {
+                    Some(note) => buf.push_str(&format!(
+                        "  {}  {}\n",
+                        style.paint("32;1", &fix.line),
+                        style.paint("2", &format!("# {note}"))
+                    )),
+                    None => buf.push_str(&format!("  {}\n", style.paint("32;1", &fix.line))),
+                }
+            }
+        }
+    }
     for hint in &c.hints {
-        buf.push_str(&format!("{} {hint}\n", style.paint("33;1", "hint:")));
+        if hint_covered_by_config_fix(hint, &c.config_fixes) {
+            continue;
+        }
+        buf.push_str(&format!("{} {hint}\n", style.paint("36;1", "hint:")));
     }
     buf.trim_end().to_owned()
 }

@@ -15,6 +15,8 @@ mod prompt;
 mod prune_out;
 mod query;
 mod resolve_out;
+mod spinner;
+mod term;
 mod weave_dash;
 mod weave_out;
 mod wiring;
@@ -35,9 +37,7 @@ use mortis_plan::{
     ActionKind, DepcleanRequest, ExecOptions, ExecReport, ExecSummary, FetchManifest, FetchReport,
     Outcome, PlanSource, ResolvePlan, SCHEMA_VERSION,
 };
-use mortis_solver::{
-    Engine as SolverEngine, NativePlanSource, SolverConfig, SolverData, canonicalize_target,
-};
+use mortis_solver::{Engine as SolverEngine, SolverConfig, SolverData, canonicalize_target};
 use mortis_store::cache::RepoIndex;
 use mortis_store::config::{LoadOptions, PortageConfig};
 use mortis_store::lock::is_path_writable;
@@ -46,11 +46,12 @@ use mortis_store::vdb::load_vdb;
 
 use crate::args::{
     Command, CommandKind, DeselectArgs, FetchArgs, NativePaths, Output, PlanInput, PruneArgs,
-    ResolveArgs, WeaveArgs,
+    ResolveArgs, Verbosity, WeaveArgs,
 };
 use crate::output::{ColorChoice, Rejected, Style};
 use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
+use crate::spinner::Spinner;
 use crate::weave_dash::DashMode;
 
 /// Attempts per candidate URL before moving on.
@@ -59,58 +60,70 @@ const RETRIES: u32 = 2;
 fn main() -> ExitCode {
     let code = match args::parse(std::env::args_os().skip(1)) {
         Ok(Command::UsageHelp) => {
-            let _ = writeln!(io::stderr().lock(), "{}", flag_spec::render_help(None));
+            let text = flag_spec::render_help_with(None, Style::for_stderr(ColorChoice::Auto));
+            let _ = writeln!(io::stderr().lock(), "{text}");
             2
         }
-        Ok(Command::Help(topic)) => print_stdout(&flag_spec::render_help(topic)),
+        Ok(Command::Help(topic)) => {
+            let text = flag_spec::render_help_with(topic, Style::for_stdout(ColorChoice::Auto));
+            print_stdout(&text)
+        }
         Ok(Command::Version) => print_stdout(concat!("mortis ", env!("CARGO_PKG_VERSION"))),
         Ok(Command::Fetch(args)) => {
-            let json_err = args.output != Output::Human;
-            fetch(args).unwrap_or_else(|err| report_error(&err, json_err))
+            let (json_err, color) = (args.output != Output::Human, args.color);
+            fetch(args).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Resolve(args)) => {
-            let json_err = args.json;
-            resolve(args).unwrap_or_else(|err| report_error(&err, json_err))
+            let (json_err, color) = (args.json, args.color);
+            resolve(args).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Weave(args)) => {
-            let json_err = args.output != Output::Human;
-            weave_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
+            let (json_err, color) = (args.output != Output::Human, args.color);
+            weave_cmd(args).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Prune(args)) => {
-            let json_err = args.output != Output::Human;
-            prune_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
+            let (json_err, color) = (args.output != Output::Human, args.color);
+            prune_cmd(args).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Deselect(args)) => {
-            let json_err = args.json;
-            deselect_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
+            let (json_err, color) = (args.json, args.color);
+            deselect_cmd(args).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Search(args)) => {
-            let json_err = args.json;
+            let (json_err, color) = (args.json, args.color);
             let cfg = solver_config(&args.paths);
-            query::run_search(args, cfg).unwrap_or_else(|err| report_error(&err, json_err))
+            query::run_search(args, cfg).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Why(args)) => {
-            let json_err = args.json;
+            let (json_err, color) = (args.json, args.color);
             let cfg = solver_config(&args.paths);
-            query::run_why(args, cfg).unwrap_or_else(|err| report_error(&err, json_err))
+            query::run_why(args, cfg).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Show(args)) => {
-            let json_err = args.json;
+            let (json_err, color) = (args.json, args.color);
             let cfg = solver_config(&args.paths);
-            query::run_show(args, cfg).unwrap_or_else(|err| report_error(&err, json_err))
+            query::run_show(args, cfg).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Completions(shell)) => completions::print_script(shell),
         Ok(Command::Complete { shell, words }) => completions::run_complete(shell, &words),
         Err(err) => {
-            eprintln!("mortis: {err}\n(try `mortis --help`)");
+            let style = Style::for_stderr(ColorChoice::Auto);
+            eprintln!(
+                "{}\n{} try 'mortis --help'",
+                output::format_cli_error(&err.to_string(), style),
+                style.paint("36;1", "hint:")
+            );
             2
         }
     };
     ExitCode::from(code)
 }
 
-fn report_error(err: &str, json: bool) -> u8 {
-    eprintln!("mortis: {err}");
+fn report_error(err: &str, json: bool, color: ColorChoice) -> u8 {
+    eprintln!(
+        "{}",
+        output::format_cli_error(err, Style::for_stderr(color))
+    );
     if json {
         let doc = serde_json::json!({"error": {"message": err}});
         let _ = writeln!(io::stdout().lock(), "{doc}");
@@ -142,17 +155,6 @@ fn solver_config_with(paths: &NativePaths, env: impl Fn(&str) -> Option<OsString
     }
 }
 
-fn load_portage_config(cfg: &SolverConfig) -> Option<PortageConfig> {
-    let opts = LoadOptions {
-        config_root: cfg.config_root.clone(),
-        root: cfg.root.clone(),
-        repo_overrides: cfg.repo_overrides.clone(),
-        env_overrides: Default::default(),
-    }
-    .with_host_env();
-    PortageConfig::load(&opts).ok()
-}
-
 /// Runs `mortis resolve`; loads Portage config & indexes once and returns 0 on
 /// resolved, 1 on UNSAT/error.
 fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
@@ -161,6 +163,11 @@ fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
     let solver = caps
         .inject::<SolverEngine>("resolve")
         .map_err(|e| e.to_string())?;
+    let mut spin = Spinner::start(
+        "Loading repositories...",
+        !args.json && args.verbosity != Verbosity::Quiet,
+        args.color,
+    );
     let (mut data, load_ms) = solver.load_data().map_err(|e| e.to_string())?;
     if !args.explicit.ignore_default_opts {
         default_opts::apply_solver_defaults(
@@ -171,7 +178,13 @@ fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
             &args.explicit,
         );
     }
+    if args.verbosity == Verbosity::Quiet {
+        spin.stop();
+    } else {
+        spin.set_message("Resolving dependencies...");
+    }
     let plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
+    spin.stop();
     resolve_out::render(&plan, args.json, args.verbosity, args.color)?;
     Ok(if plan.is_resolved() { 0 } else { 1 })
 }
@@ -181,6 +194,11 @@ fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
 fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     let config = solver_config(&args.paths);
     let solver = SolverEngine::new(config);
+    let mut spin = Spinner::start(
+        "Loading repositories...",
+        args.output == Output::Human && args.verbosity != Verbosity::Quiet,
+        args.color,
+    );
     let (mut data, load_ms) = solver.load_data().map_err(|e| e.to_string())?;
     if !args.explicit.ignore_default_opts {
         default_opts::apply_weave_defaults(
@@ -195,10 +213,15 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
             &args.explicit,
         );
     }
+    if args.verbosity == Verbosity::Quiet {
+        spin.stop();
+    }
     if !args.pretend && !args.exec.dry_run {
         check_writable(&effective_eroot(&data.config).join("var/db/pkg"))?;
     }
+    spin.set_message("Resolving dependencies...");
     let plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
+    spin.stop();
     if !plan.is_resolved() {
         match args.output {
             Output::Human => resolve_out::render(&plan, false, args.verbosity, args.color)?,
@@ -220,14 +243,14 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
             Output::Ndjson => args.exec.dry_run = true,
         }
     }
-    if args.output == Output::Human && (args.ask || args.exec.dry_run) {
+    if args.output == Output::Human && args.ask {
         resolve_out::render(&plan, false, args.verbosity, args.color)?;
     }
     if plan.actions.is_empty() {
         if args.output != Output::Human {
             let report = empty_exec_report(args.exec.dry_run);
             weave_out::finish(args.output, &report, args.invoked_as, args.color)?;
-        } else if !args.ask && !args.exec.dry_run {
+        } else if !args.ask {
             resolve_out::render(&plan, false, args.verbosity, args.color)?;
         }
         return Ok(0);
@@ -252,6 +275,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
         &data.config,
         args.merge_backend,
         DashMode::Weave,
+        args.invoked_as,
         args.output,
         args.verbosity,
         args.color,
@@ -268,6 +292,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
         args.exec,
         args.output,
         args.invoked_as,
+        args.verbosity,
         args.color,
         &caps,
     )
@@ -335,7 +360,7 @@ fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
                 return Ok(0);
             }
         } else if !plan.protected.is_empty() {
-            prune_out::print_protected_stderr(&plan.protected, args.color);
+            prune_out::print_protected_stderr(&plan.protected, args.verbosity, args.color);
         }
     } else if args.output == Output::Ndjson {
         prune_out::plan_ndjson(&plan);
@@ -346,6 +371,7 @@ fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
         &config,
         args.merge_backend,
         DashMode::Prune,
+        CommandKind::Prune,
         args.output,
         args.verbosity,
         args.color,
@@ -374,6 +400,7 @@ fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
         exec,
         args.output,
         CommandKind::Prune,
+        args.verbosity,
         args.color,
         &caps,
     )
@@ -487,12 +514,14 @@ fn check_writable(target: &std::path::Path) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_scheduler(
     data: &SolverData,
     plan: &ResolvePlan,
     exec: ExecOptions,
     output: Output,
     invoked_as: CommandKind,
+    verbosity: Verbosity,
     color: ColorChoice,
     caps: &Capabilities,
 ) -> Result<u8, String> {
@@ -527,7 +556,11 @@ fn run_scheduler(
         dash.close();
     }
     let report = report?;
-    weave_out::finish(output, &report, invoked_as, color)?;
+    if output == Output::Human && report.dry_run {
+        resolve_out::render_dry_run(plan, &report, invoked_as, verbosity, color)?;
+    } else {
+        weave_out::finish(output, &report, invoked_as, color)?;
+    }
     Ok(if report.is_success() { 0 } else { 1 })
 }
 
@@ -610,34 +643,70 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
     if let Some(root) = root {
         env.extra.push(("ROOT".to_owned(), root.into()));
     }
-    let source: Box<dyn PlanSource> = match &args.plan {
-        PlanInput::File(path) => Box::new(FilePlan(path.clone())),
-        PlanInput::Probe(emerge_args) => Box::new(PortageProbe {
-            env: env.clone(),
-            args: emerge_args.clone(),
-        }),
+    let spin_ok =
+        args.output == Output::Human && !args.emit_plan && args.verbosity != Verbosity::Quiet;
+    let mut manifest = match &args.plan {
+        PlanInput::File(path) => FilePlan(path.clone()).load().map_err(|e| e.to_string())?,
+        PlanInput::Probe(emerge_args) => {
+            let mut spin = Spinner::start("Probing Portage...", spin_ok, args.color);
+            let res = PortageProbe {
+                env: env.clone(),
+                args: emerge_args.clone(),
+            }
+            .load()
+            .map_err(|e| e.to_string());
+            spin.stop();
+            res?
+        }
         PlanInput::Native {
             paths,
             request,
             explicit,
         } => {
             let cfg = solver_config(paths);
+            let solver = SolverEngine::new(cfg);
+            let mut spin = Spinner::start("Loading repositories...", spin_ok, args.color);
+            let (mut data, load_ms) = solver.load_data().map_err(|e| e.to_string())?;
             let mut req = request.clone();
-            if !explicit.ignore_default_opts
-                && let Some(pcfg) = load_portage_config(&cfg)
-            {
+            if !explicit.ignore_default_opts {
                 default_opts::apply_solver_defaults(
-                    &pcfg,
+                    &data.config,
                     &mut req,
                     &mut args.verbosity,
                     &mut args.color,
                     explicit,
                 );
             }
-            Box::new(NativePlanSource::new(cfg, req))
+            if args.verbosity == Verbosity::Quiet {
+                spin.stop();
+            } else {
+                spin.set_message("Resolving dependencies...");
+            }
+            let plan = solver.resolve_with_hydration(&mut data, &req, load_ms);
+            spin.stop();
+            if !plan.is_resolved() {
+                match args.output {
+                    Output::Human => {
+                        resolve_out::render(&plan, false, args.verbosity, args.color)?;
+                    }
+                    Output::Json => {
+                        let msg = plan.conflict.as_ref().map_or_else(
+                            || "dependency resolution failed".to_owned(),
+                            |c| resolve_out::format_conflict(c, Style::new(false)),
+                        );
+                        let doc = serde_json::json!({
+                            "error": {"message": msg},
+                            "plan": plan,
+                        });
+                        let _ = writeln!(io::stdout().lock(), "{doc}");
+                    }
+                    Output::Ndjson => weave_out::unsat_ndjson(&plan),
+                }
+                return Ok(1);
+            }
+            SolverEngine::build_manifest_for_plan(&data, &plan).map_err(|e| e.to_string())?
         }
     };
-    let mut manifest = source.load().map_err(|e| e.to_string())?;
     if let Some(distdir) = args.distdir {
         manifest.settings.distdir = distdir;
     }
@@ -654,6 +723,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
     let manifest = caps
         .inject::<FetchManifest>("fetch")
         .map_err(|e| e.to_string())?;
+    let dashboard = caps.optional::<output::FetchDashboard>().cloned();
     let engine = Engine::new(
         HttpTransport::new(),
         EngineOptions {
@@ -667,9 +737,19 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
+    let ticker = if args.dry_run {
+        None
+    } else {
+        dashboard.as_ref().map(output::FetchDashboard::start_ticker)
+    };
     let report = runtime
         .block_on(engine.run(manifest, &caps))
-        .map_err(|e| format!("conflicting fetch plan: {e}"))?;
+        .map_err(|e| format!("conflicting fetch plan: {e}"));
+    drop(ticker);
+    if let Some(dash) = &dashboard {
+        dash.close();
+    }
+    let report = report?;
     let emerge_args = match &args.plan {
         PlanInput::Probe(emerge_args) => emerge_args.as_slice(),
         PlanInput::Native { .. } | PlanInput::File(_) => &[],

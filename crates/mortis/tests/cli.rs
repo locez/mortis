@@ -448,7 +448,10 @@ fn native_resolve_and_unsat_end_to_end() {
         stdout.contains("[ebuild  N   ] app-misc/alpha-1.0"),
         "{stdout}"
     );
-    assert!(stdout.contains("Total: 4 packages (4 new)"), "{stdout}");
+    assert!(
+        stdout.contains("Total: 4 packages (4 new; 4 ebuild)"),
+        "{stdout}"
+    );
     assert!(stdout.contains("Resolved in "), "{stdout}");
 
     // JSON output round-trips ResolvePlan and orders deps before alpha.
@@ -665,6 +668,28 @@ fn native_fetch_emit_plan_restricted_and_real_download() {
             .iter()
             .any(|i| i.name == "beta-2.0.zip" && i.outcome == Outcome::Restricted)
     );
+
+    // 4. `mortis fetch` UNSAT routes through `resolve_out::format_conflict` (hints preserved).
+    let fetch_unsat = run(
+        &[
+            "fetch",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "dev-libs/delt",
+        ],
+        None,
+    );
+    assert_eq!(fetch_unsat.status.code(), Some(1));
+    let unsat_err = String::from_utf8_lossy(&fetch_unsat.stderr);
+    assert!(unsat_err.contains("!!! [missing]"), "{unsat_err}");
+    assert!(
+        unsat_err.contains("did you mean:") && unsat_err.contains("dev-libs/delta"),
+        "{unsat_err}"
+    );
 }
 
 #[test]
@@ -687,7 +712,7 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
         run(&args, None)
     };
 
-    // 1. Human dry-run shows both resolve preview (stdout) and execution plan (stderr).
+    // 1. Q5: Human dry-run renders ONE unified preview on stdout (no duplicate list on stderr).
     let human = run_w(&["--dry-run"], "app-misc/alpha");
     assert_eq!(
         human.status.code(),
@@ -701,13 +726,22 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
         stdout.contains("[ebuild  N   ] app-misc/alpha-1.0"),
         "{stdout}"
     );
-    assert!(
-        stderr.contains("Execution plan (dry-run: 4 actions, 0 merge-wait barriers):"),
-        "{stderr}"
+    assert_eq!(
+        stdout.matches("app-misc/alpha-1.0").count(),
+        1,
+        "unified dry-run must print each package only once:\n{stdout}"
     );
-    assert!(!stderr.contains("[merge-wait]"), "{stderr}");
+    assert!(
+        stdout.contains("mortis weave (dry-run): 4 actions planned, 0 merge-wait barriers"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("[barrier]"), "{stdout}");
+    assert!(
+        stderr.is_empty(),
+        "dry-run must not duplicate package list on stderr: {stderr}"
+    );
 
-    // 1b. `-p` / `--pretend` renders clean resolve preview without the execution-plan tail,
+    // 1b. `-p` / `--pretend` renders clean resolve preview without the dry-run barrier summary,
     //     and `-p --json` emits the ResolvePlan JSON directly.
     let pretend_human = run_w(&["-p"], "app-misc/alpha");
     assert_eq!(pretend_human.status.code(), Some(0));
@@ -717,7 +751,8 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
         p_out.contains("[ebuild  N   ] app-misc/alpha-1.0"),
         "{p_out}"
     );
-    assert!(!p_err.contains("Execution plan (dry-run:"), "{p_err}");
+    assert!(!p_out.contains("(dry-run):"), "{p_out}");
+    assert!(p_err.is_empty(), "{p_err}");
     let pretend_json = run_w(&["-p", "--json"], "app-misc/alpha");
     assert_eq!(pretend_json.status.code(), Some(0));
     let p_plan =

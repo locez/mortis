@@ -17,6 +17,7 @@ use crate::args::{ShowArgs, Verbosity};
 use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts;
 use crate::output::{Style, human_bytes};
+use crate::spinner::Spinner;
 
 struct ShowFilter {
     cat: String,
@@ -134,7 +135,13 @@ struct ShowCard {
 /// Runs `mortis show <pkg>` (VDB + repos + binpkgs + `UseEvaluator`, no SAT solve).
 pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, String> {
     let solver = SolverEngine::new(cfg);
+    let mut spin = Spinner::start(
+        "Loading repositories...",
+        !args.json && args.verbosity != Verbosity::Quiet,
+        args.color,
+    );
     let (data, _load_ms) = solver.load_data().map_err(|e| e.to_string())?;
+    spin.stop();
     default_opts::apply_display_defaults(
         &data.config,
         &mut args.verbosity,

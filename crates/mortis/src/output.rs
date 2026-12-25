@@ -1,11 +1,14 @@
-//! Output renderers: `EventSink` providers (TTY status line, plain lines,
-//! NDJSON) and the final report/summary. Human output goes to stderr so
-//! stdout stays machine-readable.
+//! Output renderers for `mortis fetch`, shared ANSI `Style`/`ColorChoice`
+//! resolution (`NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, `--color`), and CLI
+//! error formatting. Human output goes to stderr so stdout stays machine-readable.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use mortis_fetch::{Event, EventSink};
@@ -13,11 +16,22 @@ use mortis_plan::{FetchReport, ItemKind, ItemReport, Outcome};
 use serde_json::{Value, json};
 
 use crate::args::{Output, Verbosity};
+use crate::term::is_dumb_term;
+use crate::weave_dash::{
+    DashMode, LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
+    term_max_rows,
+};
+
+/// Redraw the fetch TTY dashboard at most this often on streaming progress.
+const REDRAW: Duration = Duration::from_millis(100);
+/// Background ticker interval so transfer rates and ETAs stay smooth.
+const TICK: Duration = Duration::from_millis(250);
 
 /// Terminal color preference (`--color=y|n|auto|always|never`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ColorChoice {
-    /// Emit ANSI colors only when writing to a TTY (respecting `NO_COLOR` & `TERM=dumb`).
+    /// Emit ANSI colors when writing to a TTY or under `CLICOLOR_FORCE`
+    /// (respecting non-empty `NO_COLOR` & `TERM=dumb`).
     #[default]
     Auto,
     /// Always emit ANSI colors (`--color=y` / `--color=always`).
@@ -38,36 +52,115 @@ impl ColorChoice {
     }
 
     fn resolve(self, is_tty: bool) -> bool {
-        match self {
-            Self::Always => true,
-            Self::Never => false,
-            Self::Auto => is_tty && !no_color_env() && !is_dumb_term(),
+        resolve_color(
+            self,
+            is_tty,
+            std::env::var_os("NO_COLOR").as_deref(),
+            std::env::var_os("CLICOLOR_FORCE").as_deref(),
+            std::env::var_os("TERM").as_deref(),
+        )
+    }
+}
+
+/// Pure color-resolution logic (spec-compliant non-empty `NO_COLOR`,
+/// `TERM=dumb`, `--color=y|n|auto|always|never`, and `CLICOLOR_FORCE`).
+pub(crate) fn resolve_color(
+    choice: ColorChoice,
+    is_tty: bool,
+    no_color: Option<&OsStr>,
+    clicolor_force: Option<&OsStr>,
+    term: Option<&OsStr>,
+) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => {
+            if no_color.is_some_and(|v| !v.is_empty()) {
+                return false;
+            }
+            if term.is_some_and(|v| v == "dumb") {
+                return false;
+            }
+            if clicolor_force.is_some_and(|v| !v.is_empty() && v != "0") {
+                return true;
+            }
+            is_tty
         }
     }
 }
 
-fn no_color_env() -> bool {
-    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+/// Capability handle controlling the live TTY dashboard for standalone `mortis fetch`.
+#[derive(Clone)]
+pub(crate) struct FetchDashboard(Arc<Human>);
+
+impl FetchDashboard {
+    /// Starts the 250ms background ticker; dropping the guard stops the thread
+    /// and clears the live dashboard cleanly.
+    pub(crate) fn start_ticker(&self) -> FetchTickerGuard {
+        let (tx, rx) = mpsc::channel();
+        let human = Arc::clone(&self.0);
+        let handle = thread::spawn(move || {
+            while rx.recv_timeout(TICK) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if !human.tick() {
+                    break;
+                }
+            }
+        });
+        FetchTickerGuard {
+            tx: Some(tx),
+            handle: Some(handle),
+            human: Arc::clone(&self.0),
+        }
+    }
+
+    /// Clears the live dashboard and resets `OSC 9;4` / `xterm-title`.
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
 }
 
-fn is_dumb_term() -> bool {
-    std::env::var_os("TERM").is_some_and(|v| v == "dumb")
+/// RAII guard for the standalone `mortis fetch` 250ms dashboard ticker.
+pub(crate) struct FetchTickerGuard {
+    tx: Option<mpsc::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+    human: Arc<Human>,
 }
 
-/// Builds the event sink for `output` (`None` = silent engine).
-pub(crate) fn sink(
+impl Drop for FetchTickerGuard {
+    fn drop(&mut self) {
+        self.human.close();
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Builds the fetch event sink and optional live TTY dashboard handle.
+pub(crate) fn sink_and_dashboard(
     output: Output,
     verbosity: Verbosity,
     color: ColorChoice,
-) -> Option<Arc<dyn EventSink>> {
-    let _ = (verbosity, color);
+) -> (Option<Arc<dyn EventSink>>, Option<FetchDashboard>) {
     match output {
-        Output::Json => None,
-        Output::Ndjson => Some(Arc::new(Ndjson)),
-        Output::Human => Some(Arc::new(Human {
-            tty: io::stderr().is_terminal(),
-            state: Mutex::default(),
-        })),
+        Output::Json => (None, None),
+        Output::Ndjson => (Some(Arc::new(Ndjson)), None),
+        Output::Human => {
+            let tty =
+                io::stderr().is_terminal() && verbosity != Verbosity::Quiet && !is_dumb_term();
+            let human = Arc::new(Human {
+                tty,
+                verbosity,
+                style: Style::for_stderr(color),
+                state: Mutex::new(
+                    LiveState::new(0, 1, DashMode::Fetch, Instant::now())
+                        .with_verb("fetch")
+                        .with_osc(tty),
+                ),
+            });
+            let dash = tty.then(|| FetchDashboard(Arc::clone(&human)));
+            (Some(human), dash)
+        }
     }
 }
 
@@ -108,79 +201,95 @@ impl EventSink for Ndjson {
     }
 }
 
-/// Aggregate progress for the human renderer.
-#[derive(Debug, Default)]
-struct Status {
-    queued: usize,
-    finished: usize,
-    /// Bytes per in-flight item (position, expected total).
-    active: BTreeMap<String, (u64, Option<u64>)>,
-    /// Bytes downloaded by finished items.
-    done_bytes: u64,
-    last_draw: Option<Instant>,
-}
-
-/// Redraw the status line at most this often.
-const REDRAW: Duration = Duration::from_millis(100);
-
-/// Status line on a TTY, otherwise one line per finished item (stderr).
+/// Live vertical-tree dashboard on TTY, otherwise clean plain lines (stderr).
 struct Human {
     tty: bool,
-    state: Mutex<Status>,
+    verbosity: Verbosity,
+    style: Style,
+    state: Mutex<LiveState>,
 }
 
 impl Human {
-    fn status_line(s: &Status) -> String {
-        let bytes = s.done_bytes + s.active.values().map(|(b, _)| b).sum::<u64>();
-        match s.active.keys().next() {
-            Some(current) => format!(
-                "[{}/{}] {} {current}",
-                s.finished,
-                s.queued,
-                human_bytes(bytes)
-            ),
-            None => format!("[{}/{}] {}", s.finished, s.queued, human_bytes(bytes)),
+    fn tick(&self) -> bool {
+        if !self.tty {
+            return false;
         }
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return false;
+        }
+        s.max_rows = term_max_rows();
+        let now = Instant::now();
+        let mut err = io::stderr().lock();
+        draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
+        true
+    }
+
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        if self.tty {
+            let mut err = io::stderr().lock();
+            clear_dashboard(&mut err, &mut s);
+        }
+    }
+}
+
+impl Drop for Human {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
 impl EventSink for Human {
     fn event(&self, event: &Event<'_>) {
+        let now = Instant::now();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut err = io::stderr().lock();
-        let mut force = false;
+        let force = s.apply_fetch(event, now);
+        s.max_rows = term_max_rows();
+
         match *event {
-            Event::Queued { .. } => s.queued += 1,
-            Event::Started { name, total, .. } => {
-                s.active.insert(name.to_owned(), (0, total));
-            }
-            Event::Progress { name, bytes } => {
-                if let Some(entry) = s.active.get_mut(name) {
-                    entry.0 = bytes;
-                }
-            }
             Event::Retry { name, uri, reason } => {
                 if self.tty {
-                    let _ = write!(err, "\r\x1b[K");
+                    if self.verbosity == Verbosity::Verbose {
+                        let line = format!(
+                            "{} {name}: {uri}: {reason}; retrying",
+                            self.style.paint("33;1", ">>>")
+                        );
+                        emit_line_and_draw(&mut err, &mut s, &line, now, self.style, term_cols());
+                    } else if !s.closed {
+                        draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
+                    }
+                } else if self.verbosity != Verbosity::Quiet {
+                    let _ = writeln!(err, ">>> {name}: {uri}: {reason}; retrying");
                 }
-                let _ = writeln!(err, ">>> {name}: {uri}: {reason}; retrying");
-                force = true;
             }
             Event::Finished(item) => {
-                s.active.remove(&item.name);
-                s.finished += 1;
-                s.done_bytes += item.bytes;
+                let is_problem = matches!(
+                    item.outcome,
+                    Outcome::Failed | Outcome::Invalid | Outcome::Restricted
+                );
+                let print_milestone = self.verbosity != Verbosity::Quiet || is_problem;
                 if self.tty {
-                    let _ = write!(err, "\r\x1b[K");
+                    if print_milestone {
+                        let line = item_line(item, self.style);
+                        emit_line_and_draw(&mut err, &mut s, &line, now, self.style, term_cols());
+                    } else if !s.closed {
+                        draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
+                    }
+                } else if print_milestone {
+                    let _ = writeln!(err, "{}", item_line(item, self.style));
                 }
-                let _ = writeln!(err, "{}", item_line(item));
-                force = true;
             }
-        }
-        if self.tty && (force || s.last_draw.is_none_or(|t| t.elapsed() >= REDRAW)) {
-            let _ = write!(err, "\r\x1b[K{}", Self::status_line(&s));
-            let _ = err.flush();
-            s.last_draw = Some(Instant::now());
+            Event::Queued { .. } | Event::Started { .. } | Event::Progress { .. } => {
+                if self.tty
+                    && !s.closed
+                    && (force || s.last_draw.is_none_or(|t| t.elapsed() >= REDRAW))
+                {
+                    draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
+                }
+            }
         }
     }
 }
@@ -196,14 +305,35 @@ fn outcome_name(outcome: Outcome) -> &'static str {
     }
 }
 
+fn outcome_color(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Present => "2",
+        Outcome::Fetched => "32;1",
+        Outcome::Planned => "36",
+        Outcome::Restricted => "33;1",
+        Outcome::Invalid | Outcome::Failed => "31;1",
+    }
+}
+
 /// `>>> fetched  foo-1.tar.gz (1.2 MiB) via https://...`.
-fn item_line(item: &ItemReport) -> String {
-    let mut line = format!(">>> {:<8} {}", outcome_name(item.outcome), item.name);
+fn item_line(item: &ItemReport, style: Style) -> String {
+    let label = outcome_name(item.outcome);
+    let pad = 8usize.saturating_sub(label.len());
+    let mut line = format!(
+        "{} {}{pad_s} {}",
+        style.paint("32;1", ">>>"),
+        style.paint(outcome_color(item.outcome), label),
+        item.name,
+        pad_s = " ".repeat(pad),
+    );
     if item.bytes > 0 {
-        line.push_str(&format!(" ({})", human_bytes(item.bytes)));
+        line.push_str(&format!(
+            " {}",
+            style.paint("2", &format!("({})", human_bytes(item.bytes)))
+        ));
     }
     if let Some(uri) = &item.uri {
-        line.push_str(&format!(" via {uri}"));
+        line.push_str(&format!(" {}", style.paint("2", &format!("via {uri}"))));
     }
     if let Some(message) = &item.message {
         line.push_str(&format!(": {message}"));
@@ -227,7 +357,25 @@ pub(crate) fn human_bytes(n: u64) -> String {
     }
 }
 
-/// ANSI SGR style helper (disabled when non-TTY, `TERM=dumb`, or non-empty `NO_COLOR`).
+/// Formats a CLI error string with styled `error:` (bold red) and any
+/// `hint:` lines in bold cyan.
+pub(crate) fn format_cli_error(err: &str, style: Style) -> String {
+    let mut lines = err.lines();
+    let first = lines.next().unwrap_or("");
+    let mut out = format!("{} {first}", style.paint("31;1", "error:"));
+    for line in lines {
+        out.push('\n');
+        if let Some(rest) = line.strip_prefix("hint:") {
+            out.push_str(&format!("{}{rest}", style.paint("36;1", "hint:")));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// ANSI SGR style helper (disabled when non-TTY without `CLICOLOR_FORCE`,
+/// `TERM=dumb`, or non-empty `NO_COLOR`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Style {
     color: bool,
@@ -270,7 +418,6 @@ pub(crate) fn finish(
     rejected: &Rejected,
     color: ColorChoice,
 ) {
-    let _ = color;
     let rejected_json: Vec<Value> = rejected
         .iter()
         .map(|(path, reason)| json!({"path": path, "reason": reason}))
@@ -291,15 +438,17 @@ pub(crate) fn finish(
             Ndjson::line(&doc);
         }
         Output::Human => {
+            let style = Style::for_stderr(color);
             let mut err = io::stderr().lock();
-            if io::stderr().is_terminal() {
+            if io::stderr().is_terminal() && !is_dumb_term() {
                 let _ = write!(err, "\r\x1b[K");
             }
-            let _ = writeln!(err, "{}", summary(report));
+            let _ = writeln!(err, "{}", summary(report, style));
             for (path, reason) in rejected {
                 let _ = writeln!(
                     err,
-                    "!!! {}: not registered in PKGDIR/Packages, emerge would re-download it: {reason}",
+                    "{} {}: not registered in PKGDIR/Packages, emerge would re-download it: {reason}",
+                    style.paint("31;1", "!!!"),
                     path.display()
                 );
             }
@@ -308,7 +457,7 @@ pub(crate) fn finish(
 }
 
 /// One-line totals plus manual-fetch instructions.
-fn summary(report: &FetchReport) -> String {
+fn summary(report: &FetchReport, style: Style) -> String {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut bytes = 0;
     for item in &report.items {
@@ -317,14 +466,15 @@ fn summary(report: &FetchReport) -> String {
     }
     let parts: Vec<String> = counts.iter().map(|(k, v)| format!("{v} {k}")).collect();
     let mut text = format!(
-        "mortis: {} items: {}; {} downloaded",
+        "{} {} items: {}; {} downloaded",
+        style.paint("1", "mortis:"),
         report.items.len(),
         if parts.is_empty() {
             "nothing to do".to_owned()
         } else {
             parts.join(", ")
         },
-        human_bytes(bytes)
+        style.paint("36", &human_bytes(bytes))
     );
     for item in report
         .items
@@ -332,7 +482,8 @@ fn summary(report: &FetchReport) -> String {
         .filter(|i| i.outcome == Outcome::Restricted)
     {
         text.push_str(&format!(
-            "\n!!! {} is fetch-restricted: download it manually into {}",
+            "\n{} {} is fetch-restricted: download it manually into {}",
+            style.paint("33;1", "!!!"),
             item.name,
             item.path
                 .parent()
@@ -345,6 +496,9 @@ fn summary(report: &FetchReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PLAIN: Style = Style::new(false);
+    const ANSI: Style = Style::new(true);
 
     fn item(name: &str, outcome: Outcome, bytes: u64) -> ItemReport {
         ItemReport {
@@ -367,6 +521,77 @@ mod tests {
     }
 
     #[test]
+    fn color_resolution_honors_no_color_term_dumb_clicolor_force_and_choice() {
+        fn s(v: &str) -> Option<&OsStr> {
+            Some(OsStr::new(v))
+        }
+        // Always / Never ignore env and TTY.
+        assert!(resolve_color(
+            ColorChoice::Always,
+            false,
+            s("1"),
+            None,
+            s("dumb")
+        ));
+        assert!(!resolve_color(
+            ColorChoice::Never,
+            true,
+            None,
+            s("1"),
+            s("xterm-256color")
+        ));
+        // Empty NO_COLOR is ignored per spec; non-empty disables color.
+        assert!(resolve_color(ColorChoice::Auto, true, s(""), None, None));
+        assert!(!resolve_color(
+            ColorChoice::Auto,
+            true,
+            s("1"),
+            s("1"),
+            None
+        ));
+        // TERM=dumb disables color under Auto.
+        assert!(!resolve_color(
+            ColorChoice::Auto,
+            true,
+            None,
+            s("1"),
+            s("dumb")
+        ));
+        // CLICOLOR_FORCE non-empty & != "0" enables color on non-TTY under Auto.
+        assert!(resolve_color(ColorChoice::Auto, false, None, s("1"), None));
+        assert!(resolve_color(
+            ColorChoice::Auto,
+            false,
+            None,
+            s("yes"),
+            None
+        ));
+        assert!(!resolve_color(ColorChoice::Auto, false, None, s("0"), None));
+        assert!(!resolve_color(ColorChoice::Auto, false, None, s(""), None));
+        // Normal TTY / piped fallback.
+        assert!(resolve_color(ColorChoice::Auto, true, None, None, None));
+        assert!(!resolve_color(ColorChoice::Auto, false, None, None, None));
+    }
+
+    #[test]
+    fn cli_error_styles_error_and_hint_prefixes() {
+        let msg = "no package matching 'ripgrp'\nhint: did you mean: sys-apps/ripgrep?";
+        assert_eq!(
+            format_cli_error(msg, PLAIN),
+            "error: no package matching 'ripgrp'\nhint: did you mean: sys-apps/ripgrep?"
+        );
+        let styled = format_cli_error(msg, ANSI);
+        assert!(
+            styled.starts_with("\x1b[31;1merror:\x1b[0m no package"),
+            "{styled}"
+        );
+        assert!(
+            styled.contains("\n\x1b[36;1mhint:\x1b[0m did you mean: sys-apps/ripgrep?"),
+            "{styled}"
+        );
+    }
+
+    #[test]
     fn summary_counts_outcomes_and_explains_manual_fetch() {
         let report = FetchReport {
             schema_version: 1,
@@ -376,7 +601,7 @@ mod tests {
                 item("c.zip", Outcome::Restricted, 0),
             ],
         };
-        let text = summary(&report);
+        let text = summary(&report, PLAIN);
         assert!(
             text.starts_with("mortis: 3 items: 1 fetched, 1 manual, 1 present; 2.0 KiB downloaded"),
             "{text}"
@@ -392,23 +617,14 @@ mod tests {
         let mut fetched = item("a.tar.gz", Outcome::Fetched, 1536);
         fetched.uri = Some("https://m/a.tar.gz".into());
         assert_eq!(
-            item_line(&fetched),
+            item_line(&fetched, PLAIN),
             ">>> fetched  a.tar.gz (1.5 KiB) via https://m/a.tar.gz"
         );
         let mut bad = item("b.tar.gz", Outcome::Invalid, 0);
         bad.message = Some("BLAKE2B mismatch".into());
-        assert_eq!(item_line(&bad), ">>> INVALID  b.tar.gz: BLAKE2B mismatch");
-    }
-
-    #[test]
-    fn status_line_aggregates_active_and_finished_bytes() {
-        let mut s = Status {
-            queued: 4,
-            finished: 1,
-            done_bytes: 1024,
-            ..Status::default()
-        };
-        s.active.insert("x.tar.gz".into(), (1024, Some(4096)));
-        assert_eq!(Human::status_line(&s), "[1/4] 2.0 KiB x.tar.gz");
+        assert_eq!(
+            item_line(&bad, PLAIN),
+            ">>> INVALID  b.tar.gz: BLAKE2B mismatch"
+        );
     }
 }

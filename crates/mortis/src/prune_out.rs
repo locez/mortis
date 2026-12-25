@@ -15,6 +15,9 @@ use crate::args::Verbosity;
 use crate::completions::{split_atom_op, split_pf};
 use crate::output::{ColorChoice, Style, human_bytes};
 
+/// Maximum `pulled in by:` reverse-dependency entries shown under `Normal`/`Quiet`.
+const MAX_PULLED_BY: usize = 10;
+
 /// Prints `plan` as pretty JSON (stdout) or Portage-style human preview (stdout).
 pub(crate) fn render(
     plan: &DepcleanPlan,
@@ -22,20 +25,27 @@ pub(crate) fn render(
     verbosity: Verbosity,
     color: ColorChoice,
 ) -> Result<(), String> {
-    let _ = verbosity;
     if json_mode {
         let text = serde_json::to_string_pretty(plan).map_err(|e| e.to_string())?;
         let _ = writeln!(io::stdout().lock(), "{text}");
         return Ok(());
     }
     let style = Style::for_stdout(color);
-    let _ = write!(io::stdout().lock(), "{}", format_plan(plan, style));
+    let _ = write!(
+        io::stdout().lock(),
+        "{}",
+        format_plan(plan, verbosity, style)
+    );
     Ok(())
 }
 
 /// Prints protected-target explanations to stderr (used on non-`--ask` live
 /// runs that remove some targets while keeping others due to reverse deps).
-pub(crate) fn print_protected_stderr(protected: &[ProtectedTarget], color: ColorChoice) {
+pub(crate) fn print_protected_stderr(
+    protected: &[ProtectedTarget],
+    verbosity: Verbosity,
+    color: ColorChoice,
+) {
     if protected.is_empty() {
         return;
     }
@@ -43,7 +53,7 @@ pub(crate) fn print_protected_stderr(protected: &[ProtectedTarget], color: Color
     let _ = write!(
         io::stderr().lock(),
         "{}",
-        format_protected(protected, style)
+        format_protected(protected, verbosity, style)
     );
 }
 
@@ -293,13 +303,13 @@ pub(crate) fn plan_ndjson(plan: &DepcleanPlan) {
 }
 
 /// Formats a `DepcleanPlan` for human output (pure function for testing).
-pub(crate) fn format_plan(plan: &DepcleanPlan, style: Style) -> String {
+pub(crate) fn format_plan(plan: &DepcleanPlan, verbosity: Verbosity, style: Style) -> String {
     let mut buf = String::new();
     for w in &plan.warnings {
         buf.push_str(&format!("{} {w}\n", style.paint("33;1", "!!!")));
     }
     if !plan.protected.is_empty() {
-        buf.push_str(&format_protected(&plan.protected, style));
+        buf.push_str(&format_protected(&plan.protected, verbosity, style));
     }
     if plan.remove.is_empty() {
         let msg = if plan.protected.is_empty() {
@@ -328,7 +338,7 @@ pub(crate) fn format_plan(plan: &DepcleanPlan, style: Style) -> String {
     buf
 }
 
-fn format_protected(protected: &[ProtectedTarget], style: Style) -> String {
+fn format_protected(protected: &[ProtectedTarget], verbosity: Verbosity, style: Style) -> String {
     let mut buf = String::new();
     for target in protected {
         buf.push_str(&format!(
@@ -338,11 +348,23 @@ fn format_protected(protected: &[ProtectedTarget], style: Style) -> String {
             style.paint("2", &format!("(slot {})", target.slot)),
             style.paint("1", "pulled in by"),
         ));
-        for rev in &target.pulled_by {
+        let limit = if verbosity == Verbosity::Verbose {
+            target.pulled_by.len()
+        } else {
+            MAX_PULLED_BY
+        };
+        for rev in target.pulled_by.iter().take(limit) {
             buf.push_str(&format!(
                 "    {} requires {}\n",
                 style.paint("36;1", &rev.parent),
                 style.paint("33", &rev.atom),
+            ));
+        }
+        let extra = target.pulled_by.len().saturating_sub(limit);
+        if extra > 0 {
+            buf.push_str(&format!(
+                "    {}\n",
+                style.paint("2", &format!("... and {extra} more (pass -v to show all)"))
             ));
         }
     }
@@ -472,7 +494,7 @@ mod tests {
             elapsed_ms: 26,
         };
 
-        let plain = format_plan(&plan, PLAIN);
+        let plain = format_plan(&plan, Verbosity::Normal, PLAIN);
         assert!(!plain.contains('\x1b'), "{plain}");
         assert!(
             plain.contains("!!! target 'app-misc/missing' is not installed"),
@@ -507,7 +529,7 @@ mod tests {
         );
         assert!(plain.contains("Calculated in 26 ms"), "{plain}");
 
-        let colored = format_plan(&plan, ANSI);
+        let colored = format_plan(&plan, Verbosity::Normal, ANSI);
         assert!(colored.contains("\x1b[31;1munmerge\x1b[0m"), "{colored}");
         assert!(
             colored.contains("\x1b[32;1m2.5 MiB freed\x1b[0m"),
@@ -533,7 +555,7 @@ mod tests {
             warnings: Vec::new(),
             elapsed_ms: 12,
         };
-        let p = format_plan(&empty, PLAIN);
+        let p = format_plan(&empty, Verbosity::Normal, PLAIN);
         assert!(p.contains("Nothing to clean."), "{p}");
         assert!(p.contains("Total: 0 packages to remove"), "{p}");
 
@@ -546,9 +568,37 @@ mod tests {
                 atom: "sys-apps/baselayout".into(),
             }],
         });
-        let b = format_plan(&blocked, PLAIN);
+        let b = format_plan(&blocked, Verbosity::Normal, PLAIN);
         assert!(b.contains("No packages selected for removal."), "{b}");
         assert!(b.contains("pulled in by:"), "{b}");
+
+        // Q3(c): > 10 reverse deps capped under Normal/Quiet, all shown under Verbose.
+        let many = DepcleanPlan {
+            protected: vec![ProtectedTarget {
+                cpv: "sys-libs/glibc-2.41".into(),
+                slot: "2.2".into(),
+                pulled_by: (0..14)
+                    .map(|i| ReverseDep {
+                        parent: format!("app-misc/pkg-{i:02}-1.0"),
+                        atom: "sys-libs/glibc".into(),
+                    })
+                    .collect(),
+            }],
+            ..blocked
+        };
+        for v in [Verbosity::Normal, Verbosity::Quiet] {
+            let capped = format_plan(&many, v, PLAIN);
+            assert!(capped.contains("pulled in by:"), "{capped}");
+            assert!(capped.contains("app-misc/pkg-09-1.0"), "{capped}");
+            assert!(!capped.contains("app-misc/pkg-10-1.0"), "{capped}");
+            assert!(
+                capped.contains("... and 4 more (pass -v to show all)"),
+                "{capped}"
+            );
+        }
+        let full = format_plan(&many, Verbosity::Verbose, PLAIN);
+        assert!(full.contains("app-misc/pkg-13-1.0"), "{full}");
+        assert!(!full.contains("pass -v to show all"), "{full}");
     }
 
     #[test]
