@@ -1,8 +1,8 @@
 # mortis
 
-A fast, modern Gentoo Portage frontend in Rust — **100% compatible with native `emerge`**.
+A fast, modern Gentoo Portage frontend in Rust — **100% compatible with Portage's on-disk state and formats**, with cleaner defaults and modern UX.
 
-`mortis` pairs a pure-Rust SAT resolver, concurrent prefetcher, parallel scheduler, and native package merge engine with Portage's `ebuild(1)` build phases and on-disk formats, so `emerge` can always inspect, resume, or take over.
+`mortis` pairs a pure-Rust SAT resolver, concurrent prefetcher, parallel scheduler, and native package merge engine with Portage's `ebuild(1)` build phases and on-disk formats, so `emerge` can always inspect, resume, or take over. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for compatibility guarantees and deliberate differences from `emerge`.
 
 ## Features
 
@@ -73,7 +73,7 @@ flowchart LR
     merge --> vdb
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate DAG, Cordis architecture, SAT invariants, and Portage compatibility contracts.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate DAG, Cordis architecture, and SAT invariants, and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for Portage on-disk guarantees, default options, and deliberate differences from `emerge`.
 
 ## Install & Build
 

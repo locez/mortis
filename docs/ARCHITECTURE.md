@@ -8,7 +8,9 @@ merging/VDB writing, paired with Portage's own `ebuild(1)` build phases
 helper.
 
 Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
-`emerge` can inspect, resume, or take over at any time.
+`emerge` can inspect, resume, or take over at any time (see
+[docs/COMPATIBILITY.md](COMPATIBILITY.md) for user-facing compatibility
+guarantees, default options, and deliberate differences from `emerge`).
 
 ## 1. Crate DAG & Layer Boundaries
 
