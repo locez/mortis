@@ -35,10 +35,10 @@ fn whole_system_orphan_removal_and_with_bdeps_toggle() {
         .rdepend("dev-libs/runtime")
         .bdepend("dev-build/tool")
         .depend("dev-libs/hdr");
-    eco.vdb("dev-libs/runtime-1.0");
-    eco.vdb("dev-build/tool-1.0");
-    eco.vdb("dev-libs/hdr-1.0");
-    eco.vdb("app-misc/orphan-1.0");
+    eco.vdb("dev-libs/runtime-1.0").size(10_000);
+    eco.vdb("dev-build/tool-1.0").size(20_000);
+    eco.vdb("dev-libs/hdr-1.0").size(30_000);
+    eco.vdb("app-misc/orphan-1.0").size(4_567);
     eco.world(&["app-misc/app"]);
     let data = eco.build();
 
@@ -49,6 +49,8 @@ fn whole_system_orphan_removal_and_with_bdeps_toggle() {
     assert_eq!(plan_y.installed_count, 5);
     assert_eq!(plan_y.world_count, 1);
     assert_eq!(plan_y.required_count, 4);
+    assert_eq!(plan_y.remove[0].size_bytes, 4_567);
+    assert_eq!(plan_y.total_size_bytes, 4_567);
 
     // `--with-bdeps=n` drops DEPEND and BDEPEND, removing tool + hdr + orphan.
     let plan_n = Engine::depclean_loaded(
@@ -71,6 +73,7 @@ fn whole_system_orphan_removal_and_with_bdeps_toggle() {
         ]
     );
     assert_eq!(plan_n.required_count, 2);
+    assert_eq!(plan_n.total_size_bytes, 54_567);
 }
 
 #[test]

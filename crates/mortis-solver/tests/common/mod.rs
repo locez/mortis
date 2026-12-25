@@ -340,6 +340,10 @@ impl VdbMut<'_> {
         self.0.defined_phases = phases.iter().map(|s| (*s).to_owned()).collect();
         self
     }
+    pub(crate) fn size(&mut self, bytes: u64) -> &mut Self {
+        self.0.size = bytes;
+        self
+    }
 }
 
 pub(crate) struct BinpkgMut<'a>(pub(crate) &'a mut BinpkgEntry);

@@ -317,6 +317,7 @@ mod tests {
                     repo: "gentoo".into(),
                     protected_versions: Vec::new(),
                     omitted_versions: Vec::new(),
+                    size_bytes: 4096,
                 },
                 DepcleanEntry {
                     cpv: "dev-libs/lib-1.0".into(),
@@ -324,6 +325,7 @@ mod tests {
                     repo: "gentoo".into(),
                     protected_versions: vec!["2.0".into()],
                     omitted_versions: vec!["3.0".into()],
+                    size_bytes: 8192,
                 },
             ],
             protected: vec![ProtectedTarget {
@@ -340,6 +342,7 @@ mod tests {
             system_count: 3,
             profile_count: 4,
             required_count: 8,
+            total_size_bytes: 12_288,
             warnings: vec!["note".into()],
             elapsed_ms: 17,
         };

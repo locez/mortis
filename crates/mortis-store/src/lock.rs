@@ -7,9 +7,11 @@
 //! classic POSIX `lockf` locks Portage takes from other processes, and —
 //! unlike classic locks — also between two guards inside one process.
 
+use std::ffi::CString;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -133,6 +135,40 @@ fn set_lock(file: &File, cmd: libc::c_int, kind: libc::c_int) -> io::Result<()> 
         if e.kind() != ErrorKind::Interrupted {
             return Err(e);
         }
+    }
+}
+
+/// Returns whether the current effective user/group can write to `path`
+/// (or, when `path` does not exist yet, its deepest existing ancestor)
+/// without writing to disk or altering directory mtimes.
+#[allow(unsafe_code)]
+pub fn is_path_writable(path: &Path) -> bool {
+    let Some(target) = path
+        .ancestors()
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            }
+        })
+        .find(|p| p.exists())
+    else {
+        return false;
+    };
+    let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path; `faccessat` with
+    // `AT_FDCWD` and `AT_EACCESS` performs a read-only effective permission
+    // check without modifying the filesystem.
+    unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::W_OK,
+            libc::AT_EACCESS,
+        ) == 0
     }
 }
 
@@ -268,5 +304,33 @@ mod tests {
         io::stdout().flush().unwrap();
         let mut sink = String::new();
         while io::stdin().read_line(&mut sink).unwrap() > 0 {}
+    }
+
+    #[test]
+    fn is_path_writable_checks_existing_ancestors_and_readonly_dirs() {
+        let dir = tempdir("writable");
+        assert!(is_path_writable(&dir));
+        assert!(is_path_writable(&dir.join("missing/nested/file")));
+
+        let ro = dir.join("readonly");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, Permissions::from_mode(0o555)).unwrap();
+
+        #[allow(unsafe_code)]
+        // SAFETY: `geteuid` has no preconditions and is always safe to call.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        let ro_writable = is_path_writable(&ro);
+        let ro_child_writable = is_path_writable(&ro.join("missing/child"));
+
+        std::fs::set_permissions(&ro, Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        if !is_root {
+            assert!(!ro_writable, "0555 directory must not report writable");
+            assert!(
+                !ro_child_writable,
+                "missing child under 0555 dir must not report writable"
+            );
+        }
     }
 }

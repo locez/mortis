@@ -64,6 +64,9 @@ pub struct DepcleanEntry {
     /// Other installed versions of the same `cat/pkg` kept by the graph.
     #[serde(default)]
     pub omitted_versions: Vec<String>,
+    /// Installed disk footprint in bytes recorded in VDB `SIZE` (`0` if unknown).
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 /// One reverse-dependency edge explaining why a targeted package is kept.
@@ -117,6 +120,9 @@ pub struct DepcleanPlan {
     /// Installed packages required by the dependency graph (`installed - remove`).
     #[serde(default)]
     pub required_count: usize,
+    /// Total installed bytes to be reclaimed across [`Self::remove`].
+    #[serde(default)]
+    pub total_size_bytes: u64,
     /// Non-fatal warnings emitted during loading or analysis.
     #[serde(default)]
     pub warnings: Vec<String>,

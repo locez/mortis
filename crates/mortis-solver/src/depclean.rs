@@ -214,6 +214,7 @@ pub(crate) fn compute_depclean(
                 repo: pkg.repo.clone(),
                 protected_versions,
                 omitted_versions,
+                size_bytes: pkg.size,
             }
         })
         .collect();
@@ -260,6 +261,10 @@ pub(crate) fn compute_depclean(
 
     let installed_count = vdb.len();
     let required_count = installed_count.saturating_sub(remove.len());
+    let total_size_bytes = remove
+        .iter()
+        .map(|e| e.size_bytes)
+        .fold(0u64, u64::saturating_add);
     Ok(DepcleanPlan {
         schema_version: SCHEMA_VERSION,
         remove,
@@ -270,6 +275,7 @@ pub(crate) fn compute_depclean(
         system_count: config.sets.system.len(),
         profile_count: config.sets.profile.len(),
         required_count,
+        total_size_bytes,
         warnings,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })

@@ -475,5 +475,6 @@ mod tests {
         let stale = idx.find(&"dev-libs/stale-1.0".parse().unwrap()).unwrap();
         assert_eq!(stale.slot.subslot.as_deref(), Some("5"));
         assert_eq!(stale.repo, "overlay");
+        assert_eq!(stale.size, 0);
     }
 }
