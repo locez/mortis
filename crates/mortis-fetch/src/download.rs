@@ -96,16 +96,18 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
             }
             Err(AttemptError::Transfer(reason)) => reason,
         };
-        shared.emit(&Event::Retry {
-            name: &effect.name,
-            uri: &url,
-            reason: &reason,
-        });
         reasons.push(format!("{url}: {reason}"));
         let len = tokio::fs::metadata(&temp).await.map_or(0, |m| m.len());
         resume = if resumable(effect, len) { len } else { 0 };
         if checksum_failures >= CHECKSUM_FAILURE_MAX_TRIES {
             break;
+        }
+        if !queue.is_empty() {
+            shared.emit(&Event::Retry {
+                name: &effect.name,
+                uri: &url,
+                reason: &reason,
+            });
         }
         if checksum_failures == CHECKSUM_FAILURE_PRIMARYURI {
             // Portage switches to "primaryuri" mode: upstream URIs next.
@@ -142,6 +144,7 @@ async fn fetch_url<T: Transport + 'static>(
     let mut resumed_prefix = resume > 0;
     let mut use_range = true;
     let mut failures = 0;
+    let mut known_total = effect.size;
     loop {
         let offset = sink.len;
         let probe = offset == 0
@@ -156,7 +159,7 @@ async fn fetch_url<T: Transport + 'static>(
         shared.emit(&Event::Started {
             name: &effect.name,
             uri: url,
-            total: effect.size,
+            total: known_total,
         });
         let request = Request {
             url: url.to_owned(),
@@ -215,7 +218,18 @@ async fn fetch_url<T: Transport + 'static>(
                     sink.restart().await?;
                     resumed_prefix = false;
                 }
-                meter.set_position(sink.len);
+                if effect.size.is_none()
+                    && let Some(total) = response_total(&r, sink.len)
+                    && known_total != Some(total)
+                {
+                    known_total = Some(total);
+                    shared.emit(&Event::Started {
+                        name: &effect.name,
+                        uri: url,
+                        total: Some(total),
+                    });
+                }
+                meter.set_position(sink.len, &effect.name, shared.sink());
                 let cl = r.content_length;
                 match stream(&mut sink, r.body, cl, effect, meter, shared).await {
                     Ok(()) => {
@@ -291,6 +305,18 @@ async fn fetch_url<T: Transport + 'static>(
     }
 }
 
+/// Full file length derived from HTTP `200`/`206` headers (including any
+/// resumed prefix at `offset`).
+fn response_total<B>(resp: &Response<B>, offset: u64) -> Option<u64> {
+    if resp.status == 206 {
+        resp.content_range
+            .and_then(|cr| cr.total)
+            .or_else(|| resp.content_length.and_then(|cl| offset.checked_add(cl)))
+    } else {
+        resp.content_length
+    }
+}
+
 /// A 206 must resume at `offset` and run to the end of the file.
 fn range_matches<B>(resp: &Response<B>, offset: u64, size: Option<u64>) -> bool {
     resp.content_range.is_some_and(|cr| {
@@ -343,7 +369,10 @@ async fn stream<T: Transport, B: Body>(
             "connection closed at {} of {size} bytes",
             sink.len
         ))),
-        _ => Ok(()),
+        _ => {
+            meter.finish(&effect.name, shared.sink());
+            Ok(())
+        }
     }
 }
 

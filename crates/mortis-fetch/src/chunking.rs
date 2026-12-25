@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use crate::download::{AttemptError, StreamError};
 use crate::effect::FetchEffect;
 use crate::engine::Shared;
-use crate::events::Meter;
+use crate::events::{Event, Meter};
 use crate::land::remove_if_exists;
 use crate::limiter::Permit;
 use crate::transport::{Body, ByteRange, Request, Response, Transport};
@@ -58,6 +58,12 @@ enum RangeError {
     Attempt(AttemptError),
 }
 
+#[derive(Debug)]
+enum RangeRequestError {
+    Retry(String),
+    Fallback(String),
+}
+
 /// Splits `size` bytes into `n` contiguous inclusive ranges.
 fn split(size: u64, n: u64) -> Vec<(u64, u64)> {
     (0..n)
@@ -88,7 +94,7 @@ pub(crate) async fn download<T: Transport + 'static>(
             .await?;
         file.set_len(size).await?;
         drop(file);
-        meter.set_position(0);
+        meter.set_position(0, &effect.name, shared.sink());
         let n = (size / CHUNK_TARGET).clamp(2, shared.options.per_host.max(2) as u64);
         let mut first = Some((probe.body, permit));
         let mut set = JoinSet::new();
@@ -117,6 +123,7 @@ pub(crate) async fn download<T: Transport + 'static>(
                 }
             }
         }
+        meter.finish(&effect.name, shared.sink());
         let (path, digests) = (temp.clone(), effect.digests.clone());
         let verified =
             tokio::task::spawn_blocking(move || verify_file(&path, Some(size), &digests))
@@ -180,23 +187,28 @@ impl<T: Transport + 'static> RangeJob<T> {
                     Err(StreamError::Net(e)) => e,
                     Err(StreamError::WrongSize(_)) => unreachable!("copy stops at range end"),
                 },
-                Err(Some(reason)) => reason,
-                Err(None) => {
-                    return Err(RangeError::Fallback(format!("range {pos}-{end} refused")));
+                Err(RangeRequestError::Retry(reason)) => reason,
+                Err(RangeRequestError::Fallback(reason)) => {
+                    return Err(RangeError::Fallback(reason));
                 }
             };
             failures += 1;
+            let detail = format!("range {pos}-{end}: {reason}");
             if failures > self.shared.options.retries {
-                let e = AttemptError::Transfer(format!("range {pos}-{end}: {reason}"));
+                let e = AttemptError::Transfer(detail);
                 return Err(RangeError::Attempt(e));
             }
+            self.shared.emit(&Event::Retry {
+                name: &self.name,
+                uri: &self.url,
+                reason: &detail,
+            });
             tokio::time::sleep(Duration::from_millis(250) * failures).await;
         }
     }
 
-    /// Requests `[pos, end]` under `If-Range`. `Err(Some)` = retryable,
-    /// `Err(None)` = fall back to a single stream.
-    async fn request(&self, pos: u64, end: u64) -> Result<(T::Body, Permit), Option<String>> {
+    /// Requests `[pos, end]` under `If-Range`.
+    async fn request(&self, pos: u64, end: u64) -> Result<(T::Body, Permit), RangeRequestError> {
         let host = self.shared.hosts.for_url(&self.url);
         let permit = host.acquire().await;
         let request = Request {
@@ -208,10 +220,13 @@ impl<T: Transport + 'static> RangeJob<T> {
             if_range: Some(self.etag.clone()),
         };
         match self.shared.transport.get(&request).await {
-            Err(e) => Err(Some(e.to_string())),
+            Err(e) => Err(RangeRequestError::Retry(e.to_string())),
             Ok(r) if matches!(r.status, 429 | 503) => {
                 host.throttled(r.retry_after);
-                Err(Some(format!("HTTP {} (throttled)", r.status)))
+                Err(RangeRequestError::Retry(format!(
+                    "HTTP {} (throttled)",
+                    r.status
+                )))
             }
             Ok(r)
                 if r.status == 206
@@ -221,7 +236,10 @@ impl<T: Transport + 'static> RangeJob<T> {
             {
                 Ok((r.body, permit))
             }
-            Ok(_) => Err(None),
+            Ok(r) => Err(RangeRequestError::Fallback(format!(
+                "range {pos}-{end} refused (HTTP {})",
+                r.status
+            ))),
         }
     }
 
