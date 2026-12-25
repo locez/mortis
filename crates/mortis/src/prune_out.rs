@@ -3,9 +3,12 @@
 //! protected targets, `@world` deselect summary, and JSON/NDJSON serialization.
 
 use std::collections::{BTreeSet, HashSet};
-use std::io::{self, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::Path;
 
 use mortis_plan::{DepcleanEntry, DepcleanPlan, ProtectedTarget};
+use mortis_store::lock::LockGuard;
 use serde_json::json;
 
 use crate::completions::{split_atom_op, split_pf};
@@ -138,6 +141,83 @@ fn parse_simple_atom(raw: &str) -> ParsedAtom<'_> {
             repo,
         },
     }
+}
+
+/// Atomically removes `remove_atoms` from a Portage `@world` file (`world_path`)
+/// under a Portage-compatible advisory lock (`LockGuard`), preserving file
+/// permissions, remaining line order, and trailing newline when non-empty.
+/// Returns the deduplicated list of atoms actually removed from disk.
+pub(crate) fn deselect_world_file(
+    world_path: &Path,
+    remove_atoms: &[String],
+) -> Result<Vec<String>, String> {
+    let targets: HashSet<&str> = remove_atoms
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parent = world_path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Ok(Vec::new());
+    }
+    let _guard = LockGuard::acquire(world_path)
+        .map_err(|e| format!("lock {}: {e}", world_path.display()))?;
+    let raw = match fs::read_to_string(world_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read {}: {e}", world_path.display())),
+    };
+    let perms = fs::metadata(world_path).ok().map(|m| m.permissions());
+
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    let mut seen_removed = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && targets.contains(trimmed) {
+            if seen_removed.insert(trimmed.to_owned()) {
+                removed.push(trimmed.to_owned());
+            }
+        } else {
+            kept.push(line);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let updated = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    let name = world_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("world");
+    let tmp_path = parent.join(format!(".{name}.mortis.{}.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        if let Some(p) = perms {
+            fs::set_permissions(&tmp_path, p)?;
+        }
+        fs::rename(&tmp_path, world_path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("update {}: {e}", world_path.display()));
+    }
+    Ok(removed)
 }
 
 /// Renders standalone `--deselect` preview or final outcome (JSON or human).
@@ -501,5 +581,55 @@ mod tests {
             err.contains("ambiguous") && err.contains("app-misc/foo"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn deselect_world_file_updates_atomically_preserves_mode_and_handles_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("mortis-world-deselect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let world = dir.join("world");
+
+        // Missing file is a clean no-op.
+        assert!(
+            deselect_world_file(&world, &["app-misc/foo".into()])
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::write(&world, "app-misc/alpha\ndev-libs/beta:2\nsys-apps/gamma\n").unwrap();
+        fs::set_permissions(&world, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let removed = deselect_world_file(
+            &world,
+            &["dev-libs/beta:2".into(), "app-misc/missing".into()],
+        )
+        .unwrap();
+        assert_eq!(removed, ["dev-libs/beta:2"]);
+        assert_eq!(
+            fs::read_to_string(&world).unwrap(),
+            "app-misc/alpha\nsys-apps/gamma\n"
+        );
+        assert_eq!(
+            fs::metadata(&world).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        // Lockfile & temp files are cleaned up.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["world"]);
+
+        // Removing the remaining atoms yields an empty file (no stray newline).
+        let rest = deselect_world_file(&world, &["app-misc/alpha".into(), "sys-apps/gamma".into()])
+            .unwrap();
+        assert_eq!(rest, ["app-misc/alpha", "sys-apps/gamma"]);
+        assert_eq!(fs::read_to_string(&world).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

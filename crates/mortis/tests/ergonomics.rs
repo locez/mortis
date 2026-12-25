@@ -613,6 +613,11 @@ fn standalone_deselect_preview_live_mutation_completion_and_permission_preflight
         "stderr: {}",
         String::from_utf8_lossy(&live.stderr)
     );
+    let live_out = String::from_utf8_lossy(&live.stdout);
+    assert!(
+        live_out.contains(">>> deselected dev-libs/delta from @world"),
+        "{live_out}"
+    );
     let world_after = fs::read_to_string(tmp.0.join("var/lib/portage/world")).unwrap();
     assert!(!world_after.contains("dev-libs/delta"), "{world_after}");
     assert!(world_after.contains("app-misc/kept"), "{world_after}");

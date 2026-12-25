@@ -24,9 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use mortis_exec::{
-    MergeProvider, NativeMergeProvider, PortageMergeConfig, PortageMergeProvider, Scheduler,
-};
+use mortis_exec::Scheduler;
 use mortis_fetch::http::HttpTransport;
 use mortis_fetch::{Engine, EngineOptions};
 use mortis_kernel::Capabilities;
@@ -42,8 +40,8 @@ use mortis_store::packages::BinpkgIndex;
 use mortis_store::vdb::load_vdb;
 
 use crate::args::{
-    Command, DeselectArgs, FetchArgs, MergeBackend, NativePaths, Output, PlanInput, PruneArgs,
-    ResolveArgs, WeaveArgs,
+    Command, DeselectArgs, FetchArgs, NativePaths, Output, PlanInput, PruneArgs, ResolveArgs,
+    WeaveArgs,
 };
 use crate::output::{Rejected, Style};
 use crate::plan_file::FilePlan;
@@ -362,11 +360,11 @@ fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
             &args.explicit,
         );
     }
+    let eroot = effective_eroot(&config);
+    let world_file = eroot.join("var/lib/portage/world");
     if !args.dry_run {
-        let eroot = effective_eroot(&config);
-        let world_file = eroot.join("var/lib/portage/world");
         let check_target = if world_file.exists() {
-            world_file
+            world_file.clone()
         } else {
             eroot.join("var/lib/portage")
         };
@@ -385,20 +383,13 @@ fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
             return Ok(0);
         }
     }
-    let merger: Box<dyn MergeProvider> = match args.merge_backend {
-        MergeBackend::Portage => Box::new(PortageMergeProvider::new(
-            PortageMergeConfig::from_config(&config),
-        )),
-        MergeBackend::Native => Box::new(NativeMergeProvider::from_config(&config, None)),
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("tokio runtime: {e}"))?;
-    let notices = runtime
-        .block_on(merger.finalize_wave(&[], &matched))
-        .map_err(|e| e.to_string())?;
-    prune_out::render_deselect(false, &matched, &warnings, &notices, args.json)?;
+    let _ = args.merge_backend;
+    let removed = prune_out::deselect_world_file(&world_file, &matched)?;
+    let notices: Vec<String> = removed
+        .iter()
+        .map(|a| format!("deselected {a} from @world"))
+        .collect();
+    prune_out::render_deselect(false, &removed, &warnings, &notices, args.json)?;
     Ok(0)
 }
 
