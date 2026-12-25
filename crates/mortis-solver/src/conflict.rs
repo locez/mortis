@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use mortis_plan::{ConfigFixHint, ConflictReason, ConflictReport};
-use mortis_pms::{Cpn, RequiredUseExpr, SlotDep, parse_required_use};
+use mortis_pms::{Blocker, Cpn, RequiredUseExpr, SlotDep, parse_required_use};
 use mortis_store::use_eval::EffectiveUse;
 use resolvo::conflict::{Conflict, ConflictCause, ConflictEdge, ConflictNode};
 use resolvo::runtime::NowOrNeverRuntime;
@@ -232,56 +232,70 @@ impl ConflictAcc {
         let mut classified = false;
         let mut missing_cpns: BTreeSet<Cpn> = BTreeSet::new();
         for vs_id in vs_ids {
-            let Some(VersionSetKey::Atom { name, atom }) = provider.version_set_key(vs_id) else {
-                continue;
-            };
-            if !atom.use_deps.is_empty() && provider.has_candidate_ignoring_use(name, &atom) {
-                self.saw_use = true;
-                self.reasons.insert(4);
-                let target_spec = use_fix_target_spec(provider, name, &atom);
-                self.summary_subjects.insert(atom.to_string());
-                let mut req_tokens = Vec::new();
-                for u in &atom.use_deps {
-                    match u.required {
-                        Some(true) => req_tokens.push(u.flag.clone()),
-                        Some(false) => req_tokens.push(format!("-{}", u.flag)),
-                        None => {}
+            match provider.version_set_key(vs_id) {
+                Some(VersionSetKey::ProtectedSlot { name, reason }) => {
+                    self.saw_blocker = true;
+                    self.reasons.insert(6);
+                    let pkg_name = provider.display_name(name).to_string();
+                    self.summary_subjects.insert(pkg_name.clone());
+                    self.hints.insert(format!(
+                        "Refusing to auto-uninstall installed {pkg_name} ({reason})"
+                    ));
+                    classified = true;
+                    continue;
+                }
+                Some(VersionSetKey::Atom { name, atom }) => {
+                    if !atom.use_deps.is_empty() && provider.has_candidate_ignoring_use(name, &atom)
+                    {
+                        self.saw_use = true;
+                        self.reasons.insert(4);
+                        let target_spec = use_fix_target_spec(provider, name, &atom);
+                        self.summary_subjects.insert(atom.to_string());
+                        let mut req_tokens = Vec::new();
+                        for u in &atom.use_deps {
+                            match u.required {
+                                Some(true) => req_tokens.push(u.flag.clone()),
+                                Some(false) => req_tokens.push(format!("-{}", u.flag)),
+                                None => {}
+                            }
+                        }
+                        if !req_tokens.is_empty() {
+                            let flags = req_tokens.join(" ");
+                            self.config_fixes.insert(ConfigFixHint {
+                                file: FILE_USE.to_owned(),
+                                line: format!("{target_spec} {flags}"),
+                                note: Some(format!("required by {atom}")),
+                            });
+                            self.hints.insert(format!(
+                                "Add '{target_spec} {flags}' to {FILE_USE} (required by {atom})"
+                            ));
+                        } else {
+                            let flags: Vec<String> =
+                                atom.use_deps.iter().map(ToString::to_string).collect();
+                            self.hints.insert(format!(
+                                "Enable/adjust USE [{}] for {target_spec} in {FILE_USE}",
+                                flags.join(", "),
+                            ));
+                        }
+                        classified = true;
+                    } else if atom.slot.as_ref().is_some_and(|s| s.subslot().is_some())
+                        && provider.has_candidate_in_slot(name)
+                    {
+                        self.saw_slot = true;
+                        self.reasons.insert(5);
+                        self.summary_subjects.insert(atom.to_string());
+                        self.hints.insert(format!(
+                            "Sub-slot mismatch on {atom}; check installed orphaned packages or rebuild reverse dependencies"
+                        ));
+                        classified = true;
+                    } else if !provider.has_any_candidate_for_cpn(&atom.cpn) {
+                        missing_cpns.insert(atom.cpn.clone());
+                        self.summary_subjects.insert(atom.cpn.to_string());
+                    } else {
+                        self.summary_subjects.insert(atom.to_string());
                     }
                 }
-                if !req_tokens.is_empty() {
-                    let flags = req_tokens.join(" ");
-                    self.config_fixes.insert(ConfigFixHint {
-                        file: FILE_USE.to_owned(),
-                        line: format!("{target_spec} {flags}"),
-                        note: Some(format!("required by {atom}")),
-                    });
-                    self.hints.insert(format!(
-                        "Add '{target_spec} {flags}' to {FILE_USE} (required by {atom})"
-                    ));
-                } else {
-                    let flags: Vec<String> =
-                        atom.use_deps.iter().map(ToString::to_string).collect();
-                    self.hints.insert(format!(
-                        "Enable/adjust USE [{}] for {target_spec} in {FILE_USE}",
-                        flags.join(", "),
-                    ));
-                }
-                classified = true;
-            } else if atom.slot.as_ref().is_some_and(|s| s.subslot().is_some())
-                && provider.has_candidate_in_slot(name)
-            {
-                self.saw_slot = true;
-                self.reasons.insert(5);
-                self.summary_subjects.insert(atom.to_string());
-                self.hints.insert(format!(
-                    "Sub-slot mismatch on {atom}; check installed orphaned packages or rebuild reverse dependencies"
-                ));
-                classified = true;
-            } else if !provider.has_any_candidate_for_cpn(&atom.cpn) {
-                missing_cpns.insert(atom.cpn.clone());
-                self.summary_subjects.insert(atom.cpn.to_string());
-            } else {
-                self.summary_subjects.insert(atom.to_string());
+                _ => continue,
             }
         }
         if !classified {
@@ -377,9 +391,40 @@ pub(crate) fn build_conflict_report(
                         acc.saw_blocker = true;
                         acc.reasons.insert(6);
                         acc.summary_subjects.insert(atom.to_string());
-                        acc.hints.insert(format!(
-                            "Resolve blocker {atom} by upgrading or removing the conflicting package"
-                        ));
+                        let mut specific = false;
+                        if let Some(vdb_idxs) = provider.data().vdb.by_cpn.get(&atom.cpn) {
+                            for &vdb_idx in vdb_idxs {
+                                let vdb = &provider.data().vdb.packages[vdb_idx];
+                                let m = provider.cached_vdb_meta(vdb_idx);
+                                if !atom.matches_full(
+                                    &m.cpv,
+                                    &m.slot,
+                                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
+                                    &m.eff_use.iuse_effective,
+                                    &m.eff_use.enabled,
+                                ) {
+                                    continue;
+                                }
+                                if let Some(set_label) = provider.vdb_protected_set_label(vdb_idx) {
+                                    acc.hints.insert(format!(
+                                        "Blocker {atom} conflicts with installed {} (protected by {set_label}); refusing to auto-uninstall",
+                                        vdb.cpv
+                                    ));
+                                    specific = true;
+                                } else if atom.blocker == Blocker::Hard {
+                                    acc.hints.insert(format!(
+                                        "Hard blocker {atom} cannot auto-uninstall installed {}; unmerge it manually or upgrade to an unblocked version",
+                                        vdb.cpv
+                                    ));
+                                    specific = true;
+                                }
+                            }
+                        }
+                        if !specific {
+                            acc.hints.insert(format!(
+                                "Resolve blocker {atom} by upgrading or removing the conflicting package"
+                            ));
+                        }
                     }
                     Some(VersionSetKey::Atom { atom, .. })
                         if atom.slot.as_ref().is_some_and(|s| s.subslot().is_some()) =>
@@ -409,6 +454,22 @@ pub(crate) fn build_conflict_report(
                 );
             }
             ConflictEdge::Requires(creq) => {
+                let vs_ids: Vec<_> = match creq.requirement {
+                    Requirement::Single(vs) => vec![vs],
+                    Requirement::Union(u) => provider.version_sets_in_union(u).collect(),
+                };
+                for vs_id in vs_ids {
+                    if let Some(VersionSetKey::ProtectedSlot { name, reason }) =
+                        provider.version_set_key(vs_id)
+                    {
+                        acc.saw_blocker = true;
+                        acc.reasons.insert(6);
+                        let pkg_name = provider.display_name(name).to_string();
+                        acc.hints.insert(format!(
+                            "Installed {pkg_name} cannot be auto-uninstalled ({reason})"
+                        ));
+                    }
+                }
                 if matches!(graph.graph[dst], ConflictNode::UnresolvedDependency) {
                     acc.classify_unresolved(provider, creq.requirement);
                 }

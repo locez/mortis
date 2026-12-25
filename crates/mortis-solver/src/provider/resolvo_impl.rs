@@ -120,7 +120,9 @@ impl DependencyProvider for PortageProvider<'_> {
                             })
                         }
                     }
-                    VersionSetKey::AnyOfAll { .. } | VersionSetKey::AnyInSlot { .. } => true,
+                    VersionSetKey::AnyOfAll { .. }
+                    | VersionSetKey::AnyInSlot { .. }
+                    | VersionSetKey::ProtectedSlot { .. } => true,
                     VersionSetKey::NotSubslot {
                         excluded_subslot, ..
                     } => st
@@ -259,7 +261,13 @@ impl DependencyProvider for PortageProvider<'_> {
                     match item {
                         BranchItem::Atom(atom) => {
                             if atom.blocker.is_blocker() {
-                                constrains.extend(self.encode_blocker_atom(atom, solvable, None));
+                                self.encode_blocker_with_protection(
+                                    atom,
+                                    solvable,
+                                    None,
+                                    &mut reqs,
+                                    &mut constrains,
+                                );
                             } else if !self.is_grounded_provided(atom) {
                                 reqs.push(ConditionalRequirement::from(
                                     self.encode_positive_atom(atom),
@@ -474,6 +482,9 @@ impl DependencyProvider for PortageProvider<'_> {
                         }
                     }
                 }
+                if let Some(m) = meta.as_deref() {
+                    self.encode_reverse_vdb_blockers(m, &mut reqs);
+                }
                 self.state
                     .borrow_mut()
                     .solvable_typed_deps
@@ -519,6 +530,9 @@ impl DependencyProvider for PortageProvider<'_> {
                             return Dependencies::Unknown(sid);
                         }
                     }
+                }
+                if let Some(m) = meta.as_deref() {
+                    self.encode_reverse_vdb_blockers(m, &mut reqs);
                 }
                 self.state
                     .borrow_mut()

@@ -7,10 +7,11 @@
 //! - [`compute_skipped_updates`]: fast post-solve scan during `-u` explaining
 //!   why higher visible repo versions were skipped.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mortis_plan::{KeywordTag, RebuildCause, SkippedUpdate};
 use mortis_pms::{Cpn, Cpv, DepAtom, Slot, parse_dep_expr};
+use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::{KeywordStatus, PkgMeta};
 use resolvo::SolvableId;
 
@@ -20,64 +21,194 @@ use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
 
 const MAX_CANDIDATE_DETAILS: usize = 5;
 
-/// Matches packages against `@system`, `@world`, and explicit non-`--oneshot`
-/// CLI targets (Portage `_emerge/resolver/output.py:check_system_world`).
+/// Matches packages against `@system`, `@profile`, `@world_sets`, `@selected`,
+/// and explicit non-`--oneshot` CLI targets (Portage `_emerge/resolver/output.py:check_system_world`).
 #[derive(Debug)]
 pub(crate) struct WorldMatcher {
-    system_atoms: Vec<DepAtom>,
-    world_atoms: Vec<DepAtom>,
-    explicit_atoms: Vec<DepAtom>,
+    system_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
+    profile_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
+    world_sets_by_cpn: HashMap<Cpn, Vec<(String, DepAtom)>>,
+    selected_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
+    explicit_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
     oneshot: bool,
 }
 
 impl WorldMatcher {
-    /// Builds a matcher from `provider`'s loaded sets and CLI targets.
-    pub(crate) fn new(provider: &PortageProvider<'_>) -> Self {
-        let sets = &provider.data().config.sets;
-        let system_atoms = sets
-            .system
-            .iter()
-            .filter_map(|raw| raw.parse::<DepAtom>().ok())
-            .collect();
-        let world_atoms = sets
-            .world_atoms()
-            .iter()
-            .filter_map(|raw| raw.parse::<DepAtom>().ok())
-            .collect();
-        let explicit_atoms = provider
-            .request
-            .targets
-            .iter()
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty() && !t.starts_with('@'))
-            .filter_map(|t| provider.parse_target_atom(t).ok())
-            .collect();
-        Self {
-            system_atoms,
-            world_atoms,
-            explicit_atoms,
-            oneshot: provider.request.oneshot,
+    /// Builds a matcher from loaded Portage sets (`@system`, `@profile`,
+    /// `@world_sets`, `@selected`). Explicit CLI targets are added via
+    /// [`Self::push_explicit`] once resolved.
+    pub(crate) fn from_config(config: &PortageConfig, oneshot: bool) -> Self {
+        let sets = &config.sets;
+        let mut system_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
+        for raw in &sets.system {
+            if let Ok(atom) = raw.parse::<DepAtom>() {
+                system_by_cpn
+                    .entry(atom.cpn.clone())
+                    .or_default()
+                    .push(atom);
+            }
         }
+        let mut profile_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
+        for raw in &sets.profile {
+            if let Ok(atom) = raw.parse::<DepAtom>() {
+                profile_by_cpn
+                    .entry(atom.cpn.clone())
+                    .or_default()
+                    .push(atom);
+            }
+        }
+        let mut world_sets_by_cpn: HashMap<Cpn, Vec<(String, DepAtom)>> = HashMap::new();
+        for set_name in &sets.world_sets {
+            let mut visited = HashSet::new();
+            let mut atoms = Vec::new();
+            collect_custom_set_atoms(config, set_name, &mut visited, &mut atoms);
+            for atom in atoms {
+                world_sets_by_cpn
+                    .entry(atom.cpn.clone())
+                    .or_default()
+                    .push((set_name.clone(), atom));
+            }
+        }
+        let mut selected_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
+        for raw in &sets.selected {
+            if let Ok(atom) = raw.parse::<DepAtom>() {
+                selected_by_cpn
+                    .entry(atom.cpn.clone())
+                    .or_default()
+                    .push(atom);
+            }
+        }
+        Self {
+            system_by_cpn,
+            profile_by_cpn,
+            world_sets_by_cpn,
+            selected_by_cpn,
+            explicit_by_cpn: HashMap::new(),
+            oneshot,
+        }
+    }
+
+    /// Registers an explicit CLI target atom (used for `in_world` when `!oneshot`).
+    pub(crate) fn push_explicit(&mut self, atom: DepAtom) {
+        self.explicit_by_cpn
+            .entry(atom.cpn.clone())
+            .or_default()
+            .push(atom);
     }
 
     /// Returns `true` if `(cpv, slot, repo)` belongs to `@system`.
     pub(crate) fn is_in_system(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
-        self.system_atoms
-            .iter()
-            .any(|a| a.matches_pkg(cpv, Some(slot), repo))
+        self.system_by_cpn
+            .get(&cpv.cpn())
+            .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+    }
+
+    /// Returns the owning protected set label (`@system`, `@profile`,
+    /// `@<world_set> (@world)`, or `@selected (@world)`) if `(cpv, slot, repo)`
+    /// is protected against blocker-induced auto-uninstall.
+    pub(crate) fn protected_set_label(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+    ) -> Option<String> {
+        let cpn = cpv.cpn();
+        if self
+            .system_by_cpn
+            .get(&cpn)
+            .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+        {
+            return Some("@system".to_owned());
+        }
+        if self
+            .profile_by_cpn
+            .get(&cpn)
+            .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+        {
+            return Some("@profile".to_owned());
+        }
+        if let Some((set_name, _)) = self.world_sets_by_cpn.get(&cpn).and_then(|atoms| {
+            atoms
+                .iter()
+                .find(|(_, a)| a.matches_pkg(cpv, Some(slot), repo))
+        }) {
+            return Some(format!("@{set_name} (@world)"));
+        }
+        if self
+            .selected_by_cpn
+            .get(&cpn)
+            .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+        {
+            return Some("@selected (@world)".to_owned());
+        }
+        None
     }
 
     /// Returns `true` if `(cpv, slot, repo)` belongs to `@world` or (when
     /// `!oneshot`) matches an explicit CLI target.
     pub(crate) fn is_in_world(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
-        self.world_atoms
-            .iter()
-            .any(|a| a.matches_pkg(cpv, Some(slot), repo))
-            || (!self.oneshot
-                && self
-                    .explicit_atoms
-                    .iter()
-                    .any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+        if self.protected_set_label(cpv, slot, repo).is_some() {
+            return true;
+        }
+        !self.oneshot
+            && self
+                .explicit_by_cpn
+                .get(&cpv.cpn())
+                .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+    }
+}
+
+fn collect_custom_set_atoms(
+    config: &PortageConfig,
+    name: &str,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<DepAtom>,
+) {
+    if !visited.insert(name.to_owned()) {
+        return;
+    }
+    let sets = &config.sets;
+    match name {
+        "system" => {
+            for raw in &sets.system {
+                if let Ok(atom) = raw.parse::<DepAtom>() {
+                    out.push(atom);
+                }
+            }
+        }
+        "profile" => {
+            for raw in &sets.profile {
+                if let Ok(atom) = raw.parse::<DepAtom>() {
+                    out.push(atom);
+                }
+            }
+        }
+        "selected" => {
+            for raw in &sets.selected {
+                if let Ok(atom) = raw.parse::<DepAtom>() {
+                    out.push(atom);
+                }
+            }
+        }
+        "world" => {
+            for raw in sets.world_atoms() {
+                if let Ok(atom) = raw.parse::<DepAtom>() {
+                    out.push(atom);
+                }
+            }
+        }
+        other => {
+            if let Some(entries) = sets.custom.get(other) {
+                for raw in entries {
+                    let t = raw.trim();
+                    if let Some(sub) = t.strip_prefix('@') {
+                        collect_custom_set_atoms(config, sub, visited, out);
+                    } else if let Ok(atom) = t.parse::<DepAtom>() {
+                        out.push(atom);
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -308,6 +308,7 @@ fn soft_vs_hard_blockers_self_block_exemption_and_non_root_vdb_uninstall() {
     assert_eq!(plan_soft.blockers[0].kind, BlockerKind::Soft);
     assert!(plan_soft.blockers[0].resolved);
 
+    // Hard blocker `!!` on an unreplaced installed orphan refuses auto-uninstall (Portage parity).
     let mut eco_hard = EcoBuilder::new();
     eco_hard.vdb("app-misc/old-1.0");
     eco_hard.repo("app-misc/old-1.0");
@@ -316,13 +317,8 @@ fn soft_vs_hard_blockers_self_block_exemption_and_non_root_vdb_uninstall() {
         .rdepend("!!app-misc/old");
     let data_hard = eco_hard.build();
     let plan_hard = Engine::resolve_loaded(&data_hard, &req(&["app-misc/modern"]));
-    assert!(plan_hard.is_resolved(), "{:?}", plan_hard.conflict);
-    assert_eq!(
-        cpvs(&plan_hard),
-        ["app-misc/old-1.0", "app-misc/modern-1.0"]
-    );
-    assert_eq!(plan_hard.actions[0].kind, ActionKind::Uninstall);
-    assert_eq!(plan_hard.blockers[0].kind, BlockerKind::Hard);
+    assert_eq!(plan_hard.status, ResolveStatus::Unsat);
+    assert_eq!(plan_hard.conflict.unwrap().reason, ConflictReason::Blocker);
 
     let plan_unsat = Engine::resolve_loaded(&data_hard, &req(&["app-misc/modern", "app-misc/old"]));
     assert_eq!(plan_unsat.status, ResolveStatus::Unsat);
@@ -649,16 +645,24 @@ fn reverse_vdb_blockers_ordering_and_uninstall() {
     assert_eq!(plan.blockers[0].kind, BlockerKind::Hard);
     assert!(plan.blockers[0].resolved);
 
-    // (b) Non-world installed `old-1.0` (`!!dev-libs/new`) absent from solved set:
-    //     merging `dev-libs/new` MUST emit Uninstall(old-1.0) BEFORE Merge(new-1.0)!
+    // (b) Reverse hard blocker (`!!dev-libs/new`) on unreplaced installed `old-1.0`
+    //     refuses auto-uninstall, whereas reverse soft blocker (`!dev-libs/new`) on an
+    //     orphan schedules Uninstall(old-1.0) after Merge(new-1.0).
     let mut eco2 = EcoBuilder::new();
     eco2.vdb("app-misc/old-1.0").rdepend("!!dev-libs/new");
     eco2.repo("dev-libs/new-1.0");
     let plan2 = Engine::resolve_loaded(&eco2.build(), &req(&["dev-libs/new"]));
-    assert!(plan2.is_resolved(), "{:?}", plan2.conflict);
-    assert_eq!(cpvs(&plan2), ["app-misc/old-1.0", "dev-libs/new-1.0"]);
-    assert_eq!(plan2.actions[0].kind, ActionKind::Uninstall);
-    assert_eq!(plan2.blockers[0].kind, BlockerKind::Hard);
+    assert_eq!(plan2.status, ResolveStatus::Unsat);
+    assert_eq!(plan2.conflict.unwrap().reason, ConflictReason::Blocker);
+
+    let mut eco3 = EcoBuilder::new();
+    eco3.vdb("app-misc/old-1.0").rdepend("!dev-libs/new");
+    eco3.repo("dev-libs/new-1.0");
+    let plan3 = Engine::resolve_loaded(&eco3.build(), &req(&["dev-libs/new"]));
+    assert!(plan3.is_resolved(), "{:?}", plan3.conflict);
+    assert_eq!(cpvs(&plan3), ["dev-libs/new-1.0", "app-misc/old-1.0"]);
+    assert_eq!(plan3.actions[1].kind, ActionKind::Uninstall);
+    assert_eq!(plan3.blockers[0].kind, BlockerKind::Soft);
 }
 
 #[test]

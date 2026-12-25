@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Cpn, Cpv, DepAtom, SlotDep};
+use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, SlotDep, parse_dep_expr};
+use mortis_store::use_eval::UseEvaluator;
 use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableId, VersionSetId};
 
-use super::{CandidateMeta, PortageProvider};
+use super::{CandidateMeta, PortageProvider, SolverData, VdbReverseBlocker};
+use crate::depclean_dynamic::substitute_live_pkg_deps;
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, GroundedAtom, GroundedExpr};
+use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::target::{TargetError, format_set_did_you_mean, resolve_solver_target};
 
 impl PortageProvider<'_> {
@@ -311,6 +313,123 @@ impl PortageProvider<'_> {
         out
     }
 
+    /// Encodes a blocker atom into `constrains` and, for non-VDB owners, emits
+    /// `ProtectedSlot` requirements for any matching installed VDB package that
+    /// is protected (`@system`/`@profile`/`@world_sets`/`@selected`) or matched
+    /// by a hard (`!!`) blocker, so SAT either replaces it in-slot or rejects
+    /// with UNSAT `ConflictReason::Blocker` instead of allowing silent uninstall.
+    pub(super) fn encode_blocker_with_protection(
+        &self,
+        atom: &GroundedAtom,
+        owner_sid: SolvableId,
+        owner_meta: Option<&CandidateMeta>,
+        reqs: &mut Vec<ConditionalRequirement>,
+        constrains: &mut Vec<VersionSetId>,
+    ) {
+        constrains.extend(self.encode_blocker_atom(atom, owner_sid, owner_meta));
+
+        let is_vdb_owner = matches!(
+            self.state.borrow().arena.solvables[owner_sid.to_index()],
+            SolvableEntry::Vdb { .. }
+        );
+        if is_vdb_owner {
+            return;
+        }
+        let Some(vdb_idxs) = self.data.vdb.by_cpn.get(&atom.cpn) else {
+            return;
+        };
+
+        let mut protected: Vec<(Cpn, String, String)> = Vec::new();
+        for &vdb_idx in vdb_idxs {
+            let m = self.cached_vdb_meta(vdb_idx);
+            if !atom.matches_full(
+                &m.cpv,
+                &m.slot,
+                (!m.repo.is_empty()).then_some(m.repo.as_str()),
+                &m.eff_use.iuse_effective,
+                &m.eff_use.enabled,
+            ) {
+                continue;
+            }
+            if owner_meta
+                .is_some_and(|om| om.cpv.cpn() == m.cpv.cpn() && om.slot.slot == m.slot.slot)
+            {
+                continue;
+            }
+            let reason = if let Some(set_label) = self.vdb_protected_set_label(vdb_idx) {
+                format!("protected by {set_label}")
+            } else if atom.blocker == Blocker::Hard {
+                "hard blocker cannot auto-uninstall".to_owned()
+            } else {
+                continue;
+            };
+            protected.push((m.cpv.cpn(), m.slot.slot.clone(), reason));
+        }
+
+        if protected.is_empty() {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        for (cpn, slot, reason) in protected {
+            let name = st.arena.intern_pkg_slot(cpn, slot);
+            let vs = st
+                .arena
+                .intern_vs(VersionSetKey::ProtectedSlot { name, reason });
+            reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
+        }
+    }
+
+    /// Emits `ProtectedSlot` requirements when a mergeable candidate (`Ebuild`
+    /// or `Binpkg`) is matched by a reverse runtime blocker from a protected or
+    /// hard-blocking installed VDB package, forcing SAT to upgrade/replace that
+    /// VDB slot or prove UNSAT `ConflictReason::Blocker`.
+    pub(super) fn encode_reverse_vdb_blockers(
+        &self,
+        owner_meta: &CandidateMeta,
+        reqs: &mut Vec<ConditionalRequirement>,
+    ) {
+        let owner_cpn = owner_meta.cpv.cpn();
+        let Some(revs) = self.vdb_reverse_blockers.get(&owner_cpn) else {
+            return;
+        };
+        let owner_repo = (!owner_meta.repo.is_empty()).then_some(owner_meta.repo.as_str());
+        let mut protected: Vec<(Cpn, String, String)> = Vec::new();
+        for rev in revs {
+            let vdb = &self.data.vdb.packages[rev.vdb_idx];
+            if vdb.cpn == owner_cpn && vdb.slot.slot == owner_meta.slot.slot {
+                continue;
+            }
+            if !rev.atom.matches_full(
+                &owner_meta.cpv,
+                &owner_meta.slot,
+                owner_repo,
+                &owner_meta.eff_use.iuse_effective,
+                &owner_meta.eff_use.enabled,
+            ) {
+                continue;
+            }
+            let reason = if let Some(set_label) = self.vdb_protected_set_label(rev.vdb_idx) {
+                format!("protected by {set_label}")
+            } else if rev.atom.blocker == Blocker::Hard {
+                "hard blocker cannot auto-uninstall".to_owned()
+            } else {
+                continue;
+            };
+            protected.push((vdb.cpn.clone(), vdb.slot.slot.clone(), reason));
+        }
+        if protected.is_empty() {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        for (cpn, slot, reason) in protected {
+            let name = st.arena.intern_pkg_slot(cpn, slot);
+            let vs = st
+                .arena
+                .intern_vs(VersionSetKey::ProtectedSlot { name, reason });
+            reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
+        }
+    }
+
     pub(super) fn encode_grounded_exprs(
         &self,
         exprs: &[GroundedExpr],
@@ -327,7 +446,9 @@ impl PortageProvider<'_> {
                         out.push((class, BranchItem::Atom(atom.clone())));
                     }
                     if atom.blocker.is_blocker() {
-                        constrains.extend(self.encode_blocker_atom(atom, owner_sid, owner_meta));
+                        self.encode_blocker_with_protection(
+                            atom, owner_sid, owner_meta, reqs, constrains,
+                        );
                     } else if !self.is_grounded_provided(atom) {
                         reqs.push(ConditionalRequirement::from(
                             self.encode_positive_atom(atom),
@@ -503,6 +624,99 @@ pub(super) fn collect_bound_atoms_in_exprs(
         match expr {
             GroundedExpr::Atom(a) => f(a),
             GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => collect_bound_atoms_in_exprs(v, f),
+        }
+    }
+}
+
+/// Collects unconditional runtime blocker atoms (`RDEPEND`/`IDEPEND`/`PDEPEND`)
+/// declared by installed VDB packages, indexed by the blocked `Cpn`.
+pub(super) fn collect_vdb_reverse_blockers(
+    data: &SolverData,
+    evaluator: &UseEvaluator,
+    dynamic_deps: bool,
+) -> HashMap<Cpn, Vec<VdbReverseBlocker>> {
+    let mut by_cpn: HashMap<Cpn, Vec<VdbReverseBlocker>> = HashMap::new();
+    let profile_iuse = evaluator.profile_iuse_effective();
+
+    for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
+        let has_vdb_bang =
+            vdb.rdepend.contains('!') || vdb.idepend.contains('!') || vdb.pdepend.contains('!');
+        let live_sub = if dynamic_deps {
+            data.repos
+                .find(
+                    &vdb.cpv,
+                    (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+                )
+                .filter(|live| {
+                    has_vdb_bang
+                        || live.rdepend.contains('!')
+                        || live.idepend.contains('!')
+                        || live.pdepend.contains('!')
+                })
+                .and_then(|live| substitute_live_pkg_deps(vdb, live))
+        } else {
+            None
+        };
+        let (rdepend, idepend, pdepend) = match &live_sub {
+            Some(sub) => (
+                sub.rdepend.as_str(),
+                sub.idepend.as_str(),
+                sub.pdepend.as_str(),
+            ),
+            None => (
+                vdb.rdepend.as_str(),
+                vdb.idepend.as_str(),
+                vdb.pdepend.as_str(),
+            ),
+        };
+        if !rdepend.contains('!') && !idepend.contains('!') && !pdepend.contains('!') {
+            continue;
+        }
+        let mut eff_iuse = vdb.iuse_effective.clone().unwrap_or_else(|| {
+            let mut s: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
+            s.extend(profile_iuse.iter().cloned());
+            s
+        });
+        for e in &vdb.iuse {
+            eff_iuse.insert(e.flag.clone());
+        }
+        let enabled: BTreeSet<String> = vdb
+            .use_enabled
+            .iter()
+            .filter(|f| eff_iuse.contains(*f))
+            .cloned()
+            .collect();
+        for raw in [rdepend, idepend, pdepend] {
+            if !raw.contains('!') {
+                continue;
+            }
+            if let Ok(expr) = parse_dep_expr(raw) {
+                let grounded = ground_dep_expr(&expr, &enabled);
+                collect_unconditional_vdb_blockers(&grounded, vdb_idx, &mut by_cpn);
+            }
+        }
+    }
+    by_cpn
+}
+
+fn collect_unconditional_vdb_blockers(
+    exprs: &[GroundedExpr],
+    vdb_idx: usize,
+    by_cpn: &mut HashMap<Cpn, Vec<VdbReverseBlocker>>,
+) {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) if a.blocker.is_blocker() => {
+                by_cpn
+                    .entry(a.cpn.clone())
+                    .or_default()
+                    .push(VdbReverseBlocker {
+                        vdb_idx,
+                        atom: (**a).clone(),
+                    });
+            }
+            GroundedExpr::AllOf(v) => collect_unconditional_vdb_blockers(v, vdb_idx, by_cpn),
+            GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {}
         }
     }
 }

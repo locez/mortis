@@ -21,7 +21,7 @@ impl PortageProvider<'_> {
         norm
     }
 
-    pub(super) fn cached_vdb_meta(&self, vdb_idx: usize) -> Rc<CandidateMeta> {
+    pub(crate) fn cached_vdb_meta(&self, vdb_idx: usize) -> Rc<CandidateMeta> {
         if let Some(m) = self.state.borrow().vdb_meta_cache.get(&vdb_idx) {
             return Rc::clone(m);
         }
@@ -585,14 +585,18 @@ impl PortageProvider<'_> {
     }
 
     /// Scores one `AnyOfBranch` by Portage precedence (lower tuple = preferred):
-    /// installed VDB > already targeted > binpkg (when `-k/-g`) > viable > leftmost.
+    /// installed VDB > root target > already unconditionally pulled in merge
+    /// graph > binpkg (when `-k/-g`) > viable > leftmost.
     pub(super) fn score_any_of_branch(
         &self,
         items: &[BranchItem],
         branch_idx: usize,
     ) -> (u8, usize) {
+        self.ensure_required_graph_slots();
+
         let mut all_vdb = true;
-        let mut all_targeted = true;
+        let mut all_root_targeted = true;
+        let mut all_in_graph = true;
         let mut all_binpkg = self.binpkgs_enabled();
         let mut all_viable = true;
 
@@ -618,15 +622,6 @@ impl PortageProvider<'_> {
                     if !vdb_hit {
                         all_vdb = false;
                     }
-                    let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
-                    let target_hit = vdb_hit
-                        || slots.iter().any(|s| {
-                            self.root_target_slots
-                                .contains(&(atom.cpn.clone(), s.clone()))
-                        });
-                    if !target_hit {
-                        all_targeted = false;
-                    }
                     let b_hit = self.binpkgs_enabled()
                         && self.data.binpkgs.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
                             idxs.iter().any(|&bi| {
@@ -644,11 +639,13 @@ impl PortageProvider<'_> {
                                 }
                             })
                         });
-                    if all_binpkg && !b_hit {
+                    if all_binpkg && !vdb_hit && !b_hit {
                         all_binpkg = false;
                     }
-                    if all_viable && !vdb_hit && !b_hit {
-                        let e_hit = !self.request.usepkgonly
+                    let e_hit = if vdb_hit || b_hit {
+                        true
+                    } else {
+                        !self.request.usepkgonly
                             && self.data.repos.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
                                 idxs.iter().any(|&ri| {
                                     let m = self.cached_repo_meta(ri);
@@ -661,10 +658,25 @@ impl PortageProvider<'_> {
                                             &m.eff_use.enabled,
                                         )
                                 })
-                            });
-                        if !e_hit {
-                            all_viable = false;
-                        }
+                            })
+                    };
+                    let viable = vdb_hit || b_hit || e_hit;
+                    if !viable {
+                        all_viable = false;
+                    }
+                    let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+                    let root_hit = vdb_hit
+                        || (viable
+                            && slots.iter().any(|s| {
+                                self.root_target_slots
+                                    .contains(&(atom.cpn.clone(), s.clone()))
+                            }));
+                    if !root_hit {
+                        all_root_targeted = false;
+                    }
+                    let graph_hit = root_hit || self.matches_required_graph_slot(atom, &slots);
+                    if !graph_hit {
+                        all_in_graph = false;
                     }
                 }
                 BranchItem::AnyOf(sub_gid) => {
@@ -685,17 +697,20 @@ impl PortageProvider<'_> {
                         .iter()
                         .map(|(it, bi)| self.score_any_of_branch(it, *bi).0)
                         .min()
-                        .unwrap_or(4);
+                        .unwrap_or(5);
                     if best_tier > 0 {
                         all_vdb = false;
                     }
                     if best_tier > 1 {
-                        all_targeted = false;
+                        all_root_targeted = false;
                     }
                     if best_tier > 2 {
-                        all_binpkg = false;
+                        all_in_graph = false;
                     }
                     if best_tier > 3 {
+                        all_binpkg = false;
+                    }
+                    if best_tier > 4 {
                         all_viable = false;
                     }
                 }
@@ -704,14 +719,16 @@ impl PortageProvider<'_> {
 
         let tier = if all_vdb {
             0
-        } else if all_targeted {
+        } else if all_root_targeted {
             1
-        } else if all_binpkg {
+        } else if all_in_graph {
             2
-        } else if all_viable {
+        } else if all_binpkg {
             3
-        } else {
+        } else if all_viable {
             4
+        } else {
+            5
         };
         (tier, branch_idx)
     }

@@ -1,0 +1,261 @@
+//! Defense-in-depth Stage B safety gates for blocker-induced uninstalls:
+//! refuses to auto-uninstall `@system`/`@profile`/`@world_sets`/`@selected`
+//! packages, refuses to auto-uninstall hard-blocked (`!!`) packages, and
+//! verifies that soft-blocker orphan uninstalls never break kept installed
+//! runtime dependencies.
+
+use std::collections::{BTreeSet, HashMap};
+
+use mortis_plan::{BlockerKind, ConflictReason, ConflictReport};
+use mortis_pms::{Cpn, parse_dep_expr};
+
+use super::{ActionNode, vdb_effective_iuse};
+use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::provider::PortageProvider;
+
+/// Defense-in-depth safety gate before emitting `ActionKind::Uninstall` for an
+/// unreplaced installed VDB package:
+/// 1. Refuses to auto-uninstall any package in `@system`, `@profile`,
+///    `@world_sets`, or `@selected` (`@world`).
+/// 2. Refuses to auto-uninstall any package matched by a hard (`!!`) blocker.
+pub(super) fn validate_blocker_uninstall(
+    provider: &PortageProvider<'_>,
+    vdb_idx: usize,
+    owner_cpv: &str,
+    atom: &GroundedAtom,
+    bkind: BlockerKind,
+) -> Result<(), ConflictReport> {
+    let vdb = &provider.data().vdb.packages[vdb_idx];
+    if let Some(set_label) = provider.vdb_protected_set_label(vdb_idx) {
+        return Err(ConflictReport {
+            reason: ConflictReason::Blocker,
+            summary: format!(
+                "blocker conflict: {atom} blocks installed {} ({set_label})",
+                vdb.cpv
+            ),
+            explanation: format!(
+                "{owner_cpv} declares blocker {atom}, which conflicts with installed {} protected by {set_label}",
+                vdb.cpv
+            ),
+            hints: vec![format!(
+                "Refusing to auto-uninstall {} because it belongs to {set_label}",
+                vdb.cpv
+            )],
+            config_fixes: Vec::new(),
+        });
+    }
+    if bkind == BlockerKind::Hard {
+        return Err(ConflictReport {
+            reason: ConflictReason::Blocker,
+            summary: format!(
+                "blocker conflict: hard blocker {atom} conflicts with installed {}",
+                vdb.cpv
+            ),
+            explanation: format!(
+                "{owner_cpv} declares hard blocker {atom}, which cannot auto-uninstall installed {}",
+                vdb.cpv
+            ),
+            hints: vec![format!(
+                "Unmerge {} manually or upgrade it to an unblocked version before installing {owner_cpv}",
+                vdb.cpv
+            )],
+            config_fixes: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+/// Verifies that soft-blocker auto-uninstalls do not break active runtime
+/// dependencies (`RDEPEND`/`IDEPEND`/`PDEPEND`) of any kept installed package.
+pub(super) fn verify_no_kept_vdb_broken(
+    provider: &PortageProvider<'_>,
+    merge_nodes: &[ActionNode],
+    slot_to_node: &HashMap<(Cpn, String), usize>,
+    uninstall_by_vdb: &HashMap<usize, usize>,
+    uninstall_causes: &HashMap<usize, (String, GroundedAtom)>,
+) -> Result<(), ConflictReport> {
+    let data = provider.data();
+    let uninstalled_pkgs: Vec<(usize, &str)> = uninstall_by_vdb
+        .keys()
+        .map(|&vi| (vi, data.vdb.packages[vi].cpn.package.as_str()))
+        .collect();
+
+    for (kept_idx, kept) in data.vdb.packages.iter().enumerate() {
+        if uninstall_by_vdb.contains_key(&kept_idx)
+            || slot_to_node.contains_key(&(kept.cpn.clone(), kept.slot.slot.clone()))
+        {
+            continue;
+        }
+        let live_sub = provider.dynamic_vdb_deps(kept);
+        let (rdepend, idepend, pdepend) = match &live_sub {
+            Some(sub) => (
+                sub.rdepend.as_str(),
+                sub.idepend.as_str(),
+                sub.pdepend.as_str(),
+            ),
+            None => (
+                kept.rdepend.as_str(),
+                kept.idepend.as_str(),
+                kept.pdepend.as_str(),
+            ),
+        };
+        let mentions_any = uninstalled_pkgs.iter().any(|(_, pkg)| {
+            rdepend.contains(pkg) || idepend.contains(pkg) || pdepend.contains(pkg)
+        });
+        if !mentions_any {
+            continue;
+        }
+        let eff_iuse = vdb_effective_iuse(provider, kept);
+        let enabled: BTreeSet<String> = kept
+            .use_enabled
+            .iter()
+            .filter(|f| eff_iuse.contains(*f))
+            .cloned()
+            .collect();
+        for raw in [rdepend, idepend, pdepend] {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let Ok(expr) = parse_dep_expr(raw) else {
+                continue;
+            };
+            let grounded = ground_dep_expr(&expr, &enabled);
+            for g in &grounded {
+                if expr_needs_uninstalled_vdb(
+                    provider,
+                    g,
+                    merge_nodes,
+                    slot_to_node,
+                    uninstall_by_vdb,
+                ) && let Some(broken_vi) =
+                    find_uninstalled_vdb_in_expr(provider, g, uninstall_by_vdb)
+                {
+                    let broken = &data.vdb.packages[broken_vi];
+                    let (owner_cpv, atom) = &uninstall_causes[&broken_vi];
+                    return Err(ConflictReport {
+                        reason: ConflictReason::Blocker,
+                        summary: format!(
+                            "blocker conflict: {atom} would break installed {}",
+                            kept.cpv
+                        ),
+                        explanation: format!(
+                            "{owner_cpv} declares blocker {atom}, but installed {} is required by kept package {}",
+                            broken.cpv, kept.cpv
+                        ),
+                        hints: vec![format!(
+                            "Refusing to auto-uninstall {} because {} depends on it",
+                            broken.cpv, kept.cpv
+                        )],
+                        config_fixes: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expr_needs_uninstalled_vdb(
+    provider: &PortageProvider<'_>,
+    expr: &GroundedExpr,
+    merge_nodes: &[ActionNode],
+    slot_to_node: &HashMap<(Cpn, String), usize>,
+    uninstall_by_vdb: &HashMap<usize, usize>,
+) -> bool {
+    let sat_now = expr_satisfied_post_plan(provider, expr, merge_nodes, slot_to_node, None);
+    let sat_after = expr_satisfied_post_plan(
+        provider,
+        expr,
+        merge_nodes,
+        slot_to_node,
+        Some(uninstall_by_vdb),
+    );
+    sat_now && !sat_after
+}
+
+fn expr_satisfied_post_plan(
+    provider: &PortageProvider<'_>,
+    expr: &GroundedExpr,
+    merge_nodes: &[ActionNode],
+    slot_to_node: &HashMap<(Cpn, String), usize>,
+    excluded_vdb: Option<&HashMap<usize, usize>>,
+) -> bool {
+    match expr {
+        GroundedExpr::Atom(atom) => {
+            if atom.blocker.is_blocker() || provider.is_grounded_provided(atom) {
+                return true;
+            }
+            if merge_nodes.iter().any(|n| {
+                n.cpn == atom.cpn
+                    && atom.matches_full(
+                        &n.cpv,
+                        &n.slot,
+                        (!n.repo.is_empty()).then_some(n.repo.as_str()),
+                        &n.iuse_effective,
+                        &n.eff_use,
+                    )
+            }) {
+                return true;
+            }
+            let data = provider.data();
+            let Some(idxs) = data.vdb.by_cpn.get(&atom.cpn) else {
+                return false;
+            };
+            idxs.iter().any(|&vi| {
+                if excluded_vdb.is_some_and(|ex| ex.contains_key(&vi)) {
+                    return false;
+                }
+                let v = &data.vdb.packages[vi];
+                if slot_to_node.contains_key(&(v.cpn.clone(), v.slot.slot.clone())) {
+                    return false;
+                }
+                let eff_iuse = vdb_effective_iuse(provider, v);
+                atom.matches_full(
+                    &v.cpv,
+                    &v.slot,
+                    (!v.repo.is_empty()).then_some(v.repo.as_str()),
+                    &eff_iuse,
+                    &v.use_enabled,
+                )
+            })
+        }
+        GroundedExpr::AllOf(v) => v.iter().all(|e| {
+            expr_satisfied_post_plan(provider, e, merge_nodes, slot_to_node, excluded_vdb)
+        }),
+        GroundedExpr::AnyOf(v) => v.iter().any(|e| {
+            expr_satisfied_post_plan(provider, e, merge_nodes, slot_to_node, excluded_vdb)
+        }),
+    }
+}
+
+fn find_uninstalled_vdb_in_expr(
+    provider: &PortageProvider<'_>,
+    expr: &GroundedExpr,
+    uninstall_by_vdb: &HashMap<usize, usize>,
+) -> Option<usize> {
+    match expr {
+        GroundedExpr::Atom(atom) => {
+            if atom.blocker.is_blocker() {
+                return None;
+            }
+            let data = provider.data();
+            data.vdb.by_cpn.get(&atom.cpn)?.iter().copied().find(|&vi| {
+                if !uninstall_by_vdb.contains_key(&vi) {
+                    return false;
+                }
+                let v = &data.vdb.packages[vi];
+                let eff_iuse = vdb_effective_iuse(provider, v);
+                atom.matches_full(
+                    &v.cpv,
+                    &v.slot,
+                    (!v.repo.is_empty()).then_some(v.repo.as_str()),
+                    &eff_iuse,
+                    &v.use_enabled,
+                )
+            })
+        }
+        GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => v
+            .iter()
+            .find_map(|e| find_uninstalled_vdb_in_expr(provider, e, uninstall_by_vdb)),
+    }
+}

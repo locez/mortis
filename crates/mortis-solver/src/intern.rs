@@ -145,6 +145,15 @@ pub(crate) enum VersionSetKey {
         /// Target `NameId` (`PkgSlot`).
         name: NameId,
     },
+    /// Requires an installed protected (`@system`/`@profile`/`@world`) or
+    /// hard-blocked (`!!`) `(Cpn, Slot)` to stay installed or be replaced in-slot
+    /// rather than silently uninstalled by a blocker.
+    ProtectedSlot {
+        /// Target `NameId` (`PkgSlot`).
+        name: NameId,
+        /// Human-readable protection/blocker reason for conflict diagnostics.
+        reason: String,
+    },
     /// Restricts a synthetic `AnyOfGroup` to a subset of preferred branches
     /// (used by post-solve VSIDS preference tightening).
     PinBranches {
@@ -164,6 +173,7 @@ impl VersionSetKey {
             | Self::AnyOfAll { name }
             | Self::NotSubslot { name, .. }
             | Self::AnyInSlot { name }
+            | Self::ProtectedSlot { name, .. }
             | Self::PinBranches { name, .. } => name,
         }
     }
@@ -325,6 +335,7 @@ impl InternArena {
                 excluded_subslot, ..
             } => format!("sub-slot changes from {excluded_subslot}"),
             VersionSetKey::AnyInSlot { .. } => "*".to_owned(),
+            VersionSetKey::ProtectedSlot { reason, .. } => format!("({reason})"),
             VersionSetKey::PinBranches { allowed, .. } => {
                 if allowed
                     .iter()

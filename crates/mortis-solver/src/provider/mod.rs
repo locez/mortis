@@ -4,6 +4,7 @@
 
 mod candidates;
 mod encode;
+mod graph_bfs;
 mod resolvo_impl;
 
 use std::cell::RefCell;
@@ -23,8 +24,11 @@ use resolvo::{
 
 use mortis_plan::ResolveRequest;
 
-use self::encode::{collect_bound_atoms_in_exprs, expand_chosen_branch_item};
+use self::encode::{
+    collect_bound_atoms_in_exprs, collect_vdb_reverse_blockers, expand_chosen_branch_item,
+};
 use crate::depclean_dynamic::{SubstitutedDeps, substitute_live_pkg_deps};
+use crate::diagnostics::WorldMatcher;
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, ExclusionTag, GroundedAtom, ground_dep_expr};
 use crate::target::TargetError;
@@ -106,6 +110,13 @@ pub(crate) struct VdbSubslotBinding {
     pub(crate) bound_subslot: String,
 }
 
+/// Unconditional runtime blocker declared by an installed VDB package.
+#[derive(Debug, Clone)]
+pub(crate) struct VdbReverseBlocker {
+    pub(crate) vdb_idx: usize,
+    pub(crate) atom: GroundedAtom,
+}
+
 #[derive(Debug)]
 pub(super) struct ProviderState {
     pub(super) arena: InternArena,
@@ -132,6 +143,10 @@ pub(super) struct ProviderState {
     pub(super) warnings: Vec<String>,
     /// Uncached overlay `Cpn`s touched during candidate/slot resolution (Stage 2).
     pub(super) missed_uncached_cpns: BTreeSet<Cpn>,
+    /// Lazily computed unconditional merge-graph slots and their preferred
+    /// candidate metadata (used by `score_any_of_branch` to prefer already-pulled
+    /// `|| ( ... )` alternatives under fresh installs and `--emptytree`).
+    pub(super) required_graph_slots: Option<HashMap<(Cpn, String), Rc<CandidateMeta>>>,
 }
 
 /// Result of Stage A + Stage B resolution (`OrderedPlan` or `ConflictReport` plus timings).
@@ -157,6 +172,10 @@ pub(crate) struct PortageProvider<'a> {
     pub(crate) subslot_bindings: Vec<VdbSubslotBinding>,
     /// Lookup from `vdb_idx` to indices in `subslot_bindings`.
     pub(crate) vdb_bindings_by_idx: HashMap<usize, Vec<usize>>,
+    /// Protected `@system`/`@profile`/`@world_sets`/`@selected` + explicit CLI matcher.
+    pub(crate) world: WorldMatcher,
+    /// Installed VDB unconditional runtime blockers indexed by blocked `Cpn`.
+    pub(crate) vdb_reverse_blockers: HashMap<Cpn, Vec<VdbReverseBlocker>>,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
 }
@@ -209,6 +228,9 @@ impl<'a> PortageProvider<'a> {
             .collect();
 
         let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(data);
+        let world = WorldMatcher::from_config(&data.config, request.oneshot);
+        let vdb_reverse_blockers =
+            collect_vdb_reverse_blockers(data, &evaluator, request.dynamic_deps);
         let mut arena = InternArena::default();
         arena.host_arch = host_arch_from_config(&data.config).map(str::to_owned);
 
@@ -224,6 +246,8 @@ impl<'a> PortageProvider<'a> {
             preserved_slots: HashSet::new(),
             subslot_bindings,
             vdb_bindings_by_idx,
+            world,
+            vdb_reverse_blockers,
             state: RefCell::new(ProviderState {
                 arena,
                 slot_candidates: HashMap::new(),
@@ -237,6 +261,7 @@ impl<'a> PortageProvider<'a> {
                 solvable_typed_deps: HashMap::new(),
                 warnings: Vec::new(),
                 missed_uncached_cpns: BTreeSet::new(),
+                required_graph_slots: None,
             }),
         }
     }
@@ -258,6 +283,7 @@ impl<'a> PortageProvider<'a> {
                 self.expand_set(set_name, &mut visited_sets, &mut root_atoms)?;
             } else {
                 let atom = self.parse_target_atom(trimmed)?;
+                self.world.push_explicit(atom.clone());
                 root_atoms.push((atom, true));
             }
         }
@@ -534,6 +560,23 @@ impl<'a> PortageProvider<'a> {
     /// Accesses the pre-indexed `UseEvaluator`.
     pub(crate) fn evaluator(&self) -> &UseEvaluator {
         &self.evaluator
+    }
+
+    /// Accesses the pre-indexed `@system`/`@profile`/`@world` matcher.
+    pub(crate) fn world(&self) -> &WorldMatcher {
+        &self.world
+    }
+
+    /// Returns the owning protected set label (`@system`, `@profile`,
+    /// `@<world_set> (@world)`, or `@selected (@world)`) if installed VDB
+    /// package `vdb_idx` belongs to a protected set.
+    pub(crate) fn vdb_protected_set_label(&self, vdb_idx: usize) -> Option<String> {
+        let vdb = &self.data.vdb.packages[vdb_idx];
+        self.world.protected_set_label(
+            &vdb.cpv,
+            &vdb.slot,
+            (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+        )
     }
 
     /// Lazily substitutes live repository cache dependencies onto `vdb` when
