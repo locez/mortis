@@ -59,6 +59,10 @@ pub struct RepoPkg {
     pub src_uri: String,
     /// Raw `LICENSE` string.
     pub license: String,
+    /// One-line package summary (`DESCRIPTION`).
+    pub description: String,
+    /// Upstream project URL(s) (`HOMEPAGE`).
+    pub homepage: String,
     /// Raw `REQUIRED_USE` string.
     pub required_use: String,
     /// Raw `RESTRICT` string.
@@ -665,6 +669,8 @@ pub fn parse_md5_cache_entry(cpv: &Cpv, repo: &str, text: &str) -> Result<RepoPk
     let mut pdepend = String::new();
     let mut src_uri = String::new();
     let mut license = String::new();
+    let mut description = String::new();
+    let mut homepage = String::new();
     let mut required_use = String::new();
     let mut restrict = String::new();
     let mut properties = String::new();
@@ -686,6 +692,8 @@ pub fn parse_md5_cache_entry(cpv: &Cpv, repo: &str, text: &str) -> Result<RepoPk
             "PDEPEND" => pdepend = v.to_owned(),
             "SRC_URI" => src_uri = v.to_owned(),
             "LICENSE" => license = v.to_owned(),
+            "DESCRIPTION" => description = v.trim().to_owned(),
+            "HOMEPAGE" => homepage = v.trim().to_owned(),
             "REQUIRED_USE" => required_use = v.to_owned(),
             "RESTRICT" => restrict = v.to_owned(),
             "PROPERTIES" => properties = v.to_owned(),
@@ -726,6 +734,8 @@ pub fn parse_md5_cache_entry(cpv: &Cpv, repo: &str, text: &str) -> Result<RepoPk
         pdepend,
         src_uri,
         license,
+        description,
+        homepage,
         required_use,
         restrict,
         properties,

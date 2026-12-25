@@ -93,7 +93,7 @@ fn loads_md5_cache_and_edb_dep_with_ghost_filtering_and_canonical_lookup() {
     // ::gentoo uses metadata/md5-cache (zero .ebuild walks).
     tmp.write(
         "repos/gentoo/metadata/md5-cache/dev-libs/openssl-3.4.0-r1",
-        "EAPI=8\nSLOT=0/3\nKEYWORDS=amd64 ~arm64\nIUSE=+asm static-libs\nRDEPEND=sys-libs/zlib\nDEFINED_PHASES=compile install\n",
+        "EAPI=8\nSLOT=0/3\nKEYWORDS=amd64 ~arm64\nIUSE=+asm static-libs\nDESCRIPTION=Full-strength general purpose cryptography library\nHOMEPAGE=https://www.openssl.org/\nRDEPEND=sys-libs/zlib\nDEFINED_PHASES=compile install\n",
     );
 
     // ::overlay has NO metadata/md5-cache; cache is stored under canonical path.
@@ -145,12 +145,19 @@ fn loads_md5_cache_and_edb_dep_with_ghost_filtering_and_canonical_lookup() {
     assert_eq!(ssl.slot.subslot.as_deref(), Some("3"));
     assert_eq!(ssl.iuse.len(), 2);
     assert_eq!(ssl.iuse[0].default, Some(true));
+    assert_eq!(
+        ssl.description,
+        "Full-strength general purpose cryptography library"
+    );
+    assert_eq!(ssl.homepage, "https://www.openssl.org/");
     assert!(ssl.parse_rdepend().is_ok());
 
     let alive = idx
         .find(&"app-misc/alive-1.0".parse().unwrap(), Some("overlay"))
         .unwrap();
     assert_eq!(alive.repo, "overlay");
+    assert!(alive.description.is_empty());
+    assert!(alive.homepage.is_empty());
     assert_eq!(
         idx.ebuild_path(&cfg, alive),
         Some(
@@ -417,6 +424,8 @@ fn real_portage_hydrator_hydrates_temp_minimal_overlay() {
     assert_eq!(pkg.slot.subslot.as_deref(), Some("1"));
     assert_eq!(pkg.keywords.len(), 2);
     assert_eq!(pkg.rdepend, "sys-libs/zlib foo? ( dev-libs/expat )");
+    assert_eq!(pkg.description, "Mortis hydrator smoke test");
+    assert_eq!(pkg.homepage, "https://example.invalid");
     assert_eq!(pkg.defined_phases, vec!["install", "postinst"]);
 }
 

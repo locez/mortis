@@ -60,6 +60,8 @@ KEYS = (
     "PDEPEND",
     "SRC_URI",
     "LICENSE",
+    "DESCRIPTION",
+    "HOMEPAGE",
     "REQUIRED_USE",
     "RESTRICT",
     "PROPERTIES",
@@ -276,6 +278,7 @@ mod tests {
         let raw = concat!(
             "OK\tcustom-ov\tapp-portage/mortis-0.2.0\n",
             "EAPI=8\nSLOT=0/2\nKEYWORDS=~amd64\nIUSE=+native\n",
+            "DESCRIPTION=Fast Portage frontend\nHOMEPAGE=https://github.com/locez/mortis\n",
             "RDEPEND=dev-libs/openssl\nDEFINED_PHASES=compile install\n\0",
             "ERR\tcustom-ov\tapp-misc/broken-1.0\tPortageKeyError: syntax error\0",
             "OK\tcustom-ov\tapp-misc/badslot-1.0\nSLOT=\x01bad\n\0",
@@ -289,6 +292,8 @@ mod tests {
         assert_eq!(pkg.slot.slot, "0");
         assert_eq!(pkg.slot.subslot.as_deref(), Some("2"));
         assert_eq!(pkg.rdepend, "dev-libs/openssl");
+        assert_eq!(pkg.description, "Fast Portage frontend");
+        assert_eq!(pkg.homepage, "https://github.com/locez/mortis");
         assert_eq!(pkg.defined_phases, vec!["compile", "install"]);
         assert_eq!(out.warnings.len(), 2);
         assert!(out.warnings[0].contains("app-misc/broken-1.0::custom-ov"));

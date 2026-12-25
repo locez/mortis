@@ -45,6 +45,10 @@ pub struct VdbPkg {
     pub pdepend: String,
     /// `LICENSE`.
     pub license: String,
+    /// One-line package summary (`DESCRIPTION`).
+    pub description: String,
+    /// Upstream project URL(s) (`HOMEPAGE`).
+    pub homepage: String,
     /// `KEYWORDS`.
     pub keywords: Vec<Keyword>,
     /// Enabled USE flags at build time (`USE`).
@@ -293,6 +297,8 @@ fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path) -> Result<VdbPkg, String> {
         idepend: get("IDEPEND").to_owned(),
         pdepend: get("PDEPEND").to_owned(),
         license: get("LICENSE").to_owned(),
+        description: get("DESCRIPTION").trim().to_owned(),
+        homepage: get("HOMEPAGE").trim().to_owned(),
         keywords,
         use_enabled,
         iuse,
@@ -345,7 +351,7 @@ fn read_consolidated_metadata(path: &Path, dir_mtime_ns: i128) -> Option<BTreeMa
 }
 
 fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
-    const KEYS: [&str; 17] = [
+    const KEYS: [&str; 20] = [
         "EAPI",
         "SLOT",
         "repository",
@@ -355,6 +361,8 @@ fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
         "IDEPEND",
         "PDEPEND",
         "LICENSE",
+        "DESCRIPTION",
+        "HOMEPAGE",
         "KEYWORDS",
         "USE",
         "IUSE",
@@ -363,15 +371,13 @@ fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
         "BUILD_ID",
         "DEFINED_PHASES",
         "RESTRICT",
+        "PROPERTIES",
     ];
     let mut map = BTreeMap::new();
     for key in KEYS {
         if let Some(v) = read_opt_trimmed(&pkg_dir.join(key)) {
             map.insert(key.to_owned(), v);
         }
-    }
-    if let Some(v) = read_opt_trimmed(&pkg_dir.join("PROPERTIES")) {
-        map.insert("PROPERTIES".to_owned(), v);
     }
     map
 }
@@ -436,7 +442,7 @@ mod tests {
         let meta_path = fresh_dir.join("metadata");
         fs::write(
             &meta_path,
-            "#format=1\nEAPI=8\nSLOT=0/2\nUSE=nls amd64\nIUSE=nls\nRDEPEND=sys-libs/gdbm:0/6=\nCOUNTER=42\nBUILD_TIME=1700000000\nBUILD_ID=3\nrepository=gentoo\n",
+            "#format=1\nEAPI=8\nSLOT=0/2\nUSE=nls amd64\nIUSE=nls\nRDEPEND=sys-libs/gdbm:0/6=\nDESCRIPTION=Linux-PAM (Pluggable Authentication Modules)\nHOMEPAGE=https://github.com/linux-pam/linux-pam\nCOUNTER=42\nBUILD_TIME=1700000000\nBUILD_ID=3\nrepository=gentoo\n",
         )
         .unwrap();
         // Stamp #dir_mtime AFTER all directory mutations (just like Portage!).
@@ -455,12 +461,23 @@ mod tests {
         tmp.write("var/db/pkg/dev-libs/stale-1.0/EAPI", "8\n");
         tmp.write("var/db/pkg/dev-libs/stale-1.0/USE", "ssl\n");
         tmp.write("var/db/pkg/dev-libs/stale-1.0/repository", "overlay\n");
+        tmp.write(
+            "var/db/pkg/dev-libs/stale-1.0/DESCRIPTION",
+            "Legacy standalone description\n",
+        );
+        tmp.write(
+            "var/db/pkg/dev-libs/stale-1.0/HOMEPAGE",
+            "https://example.invalid/stale\n",
+        );
 
-        // 3. -MERGING- directory must be skipped
+        // 3. Minimal entry with absent DESCRIPTION/HOMEPAGE defaults to empty strings
+        tmp.write("var/db/pkg/dev-libs/minimal-1.0/SLOT", "0\n");
+
+        // 4. -MERGING- directory must be skipped
         tmp.write("var/db/pkg/dev-libs/-MERGING-tmp-1.0/SLOT", "0\n");
 
         let idx = load_vdb(&tmp.0).unwrap();
-        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.len(), 3);
 
         let pam = idx.find(&"sys-libs/pam-1.7.4".parse().unwrap()).unwrap();
         assert_eq!(pam.slot.slot, "0");
@@ -469,12 +486,23 @@ mod tests {
         assert_eq!(pam.build_id, Some(3));
         assert_eq!(pam.size, 123_456);
         assert_eq!(pam.binpkg_md5.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            pam.description,
+            "Linux-PAM (Pluggable Authentication Modules)"
+        );
+        assert_eq!(pam.homepage, "https://github.com/linux-pam/linux-pam");
         assert!(pam.use_enabled.contains("nls"));
         assert!(pam.iuse_effective.as_ref().unwrap().contains("amd64"));
 
         let stale = idx.find(&"dev-libs/stale-1.0".parse().unwrap()).unwrap();
         assert_eq!(stale.slot.subslot.as_deref(), Some("5"));
         assert_eq!(stale.repo, "overlay");
+        assert_eq!(stale.description, "Legacy standalone description");
+        assert_eq!(stale.homepage, "https://example.invalid/stale");
         assert_eq!(stale.size, 0);
+
+        let minimal = idx.find(&"dev-libs/minimal-1.0".parse().unwrap()).unwrap();
+        assert!(minimal.description.is_empty());
+        assert!(minimal.homepage.is_empty());
     }
 }

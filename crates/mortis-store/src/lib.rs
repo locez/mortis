@@ -9,6 +9,7 @@
 pub mod cache;
 pub mod config;
 pub mod digest;
+pub mod fuzzy;
 pub mod gpkg;
 pub mod keyring;
 pub mod layout;
