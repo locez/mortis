@@ -12,7 +12,6 @@ mod spec;
 pub(crate) use atoms::{split_atom_op, split_pf};
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -21,19 +20,6 @@ use crate::flag_spec::{
     self, BOOL_YN_VALUES, COMPLETIONS, DESELECT, FETCH, FLAGS, PRUNE, RESOLVE, SEARCH,
     SHELL_VALUES, SHOW, SUBCOMMANDS, UPGRADE, ValueKind, WEAVE, WHY,
 };
-
-/// Built-in Gentoo package sets.
-const BUILTIN_SETS: &[(&str, &str)] = &[
-    ("@installed", "All installed packages"),
-    ("@preserved-rebuild", "Packages linking preserved libraries"),
-    ("@profile", "Profile system/default packages"),
-    (
-        "@selected",
-        "User-selected packages (/var/lib/portage/world)",
-    ),
-    ("@system", "Base system packages"),
-    ("@world", "Selected packages + system + profile"),
-];
 
 /// Single completion candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,30 +437,11 @@ fn filter_pairs(pairs: &[(&str, &str)], prefix: &str) -> Vec<Candidate> {
 }
 
 fn complete_sets(config_root: &Path, cur: &str) -> Vec<Candidate> {
-    let mut sets: BTreeMap<String, String> = BUILTIN_SETS
-        .iter()
-        .map(|(k, d)| ((*k).to_owned(), (*d).to_owned()))
-        .collect();
-    let sets_dir = config_root.join("etc/portage/sets");
-    if let Ok(entries) = fs::read_dir(&sets_dir) {
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if name.is_empty() || name.starts_with('.') {
-                continue;
-            }
-            sets.entry(format!("@{name}"))
-                .or_insert_with(|| "Custom Portage set".to_owned());
-        }
-    }
-    sets.into_iter()
-        .filter(|(name, _)| name.starts_with(cur))
-        .map(|(name, desc)| Candidate::new(name, desc))
+    let prefix = cur.strip_prefix('@').unwrap_or(cur);
+    mortis_store::config::discover_set_names(config_root)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, desc)| Candidate::new(format!("@{name}"), desc))
         .collect()
 }
 

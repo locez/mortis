@@ -24,6 +24,7 @@ mod hydrate;
 mod intern;
 mod model;
 mod provider;
+mod sets;
 mod target;
 mod why;
 
@@ -39,7 +40,7 @@ use mortis_plan::{
 };
 use mortis_pms::Cpn;
 use mortis_store::cache::{EbuildHydrator, PortageHydrator, load_repos};
-use mortis_store::config::{LoadOptions, PortageConfig};
+use mortis_store::config::{LoadOptions, PortageConfig, PortageSetExpander, SetPluginExpander};
 use mortis_store::packages::load_binpkgs;
 use mortis_store::vdb::{VdbIndex, load_vdb};
 
@@ -74,14 +75,17 @@ impl Default for SolverConfig {
 pub struct Engine {
     config: SolverConfig,
     hydrator: Arc<dyn EbuildHydrator>,
+    set_expander: Arc<dyn SetPluginExpander>,
 }
 
 impl Engine {
-    /// Creates a resolver targeting `config` with the default [`PortageHydrator`].
+    /// Creates a resolver targeting `config` with the default
+    /// [`PortageHydrator`] and [`PortageSetExpander`].
     pub fn new(config: SolverConfig) -> Self {
         Self {
             config,
             hydrator: Arc::new(PortageHydrator),
+            set_expander: Arc::new(PortageSetExpander),
         }
     }
 
@@ -89,6 +93,14 @@ impl Engine {
     /// overlay hydration (e.g. injecting a zero-subprocess mock in tests).
     pub fn with_hydrator(mut self, hydrator: Arc<dyn EbuildHydrator>) -> Self {
         self.hydrator = hydrator;
+        self
+    }
+
+    /// Overrides the Cordis [`SetPluginExpander`] used lazily for plugin-backed
+    /// Portage package sets such as `@smart-live-rebuild` (e.g. injecting a
+    /// deterministic mock without Python in tests).
+    pub fn with_set_expander(mut self, expander: Arc<dyn SetPluginExpander>) -> Self {
+        self.set_expander = expander;
         self
     }
 
@@ -138,7 +150,8 @@ impl Engine {
     /// Runs Stage A + Stage B against an already-loaded [`SolverData`] snapshot
     /// (zero disk I/O; ideal for synthetic tests and callers reusing loaded data).
     pub fn resolve_loaded(data: &SolverData, request: &ResolveRequest) -> ResolvePlan {
-        let (plan, _, _) = resolve_internal(data, request, 0);
+        let mut set_cache = sets::SetExpansionCache::new(&PortageSetExpander);
+        let (plan, _, _) = resolve_internal(data, request, 0, &mut set_cache);
         plan
     }
 
@@ -162,19 +175,21 @@ impl Engine {
         request: &ResolveRequest,
         load_ms: u64,
     ) -> (ResolvePlan, Option<dag::OrderedPlan>) {
+        let mut set_cache = sets::SetExpansionCache::new(self.set_expander.as_ref());
         if request.targets.is_empty() || data.repos.uncached_by_cpn.is_empty() {
-            let (plan, ordered, _) = resolve_internal(data, request, load_ms);
+            let (plan, ordered, _) = resolve_internal(data, request, load_ms, &mut set_cache);
             return (plan, ordered);
         }
 
         let mut total_load_ms = load_ms;
         let t_stage1 = Instant::now();
-        let seeds = hydrate::collect_initial_seeds(data, request);
+        let seeds = hydrate::collect_initial_seeds(data, request, &mut set_cache);
         hydrate::hydrate_closure(data, self.hydrator.as_ref(), seeds);
         total_load_ms = total_load_ms.saturating_add(t_stage1.elapsed().as_millis() as u64);
 
         for pass in 0..=hydrate::MAX_RESOLVE_HYDRATE_PASSES {
-            let (mut plan, ordered, missed) = resolve_internal(data, request, total_load_ms);
+            let (mut plan, ordered, missed) =
+                resolve_internal(data, request, total_load_ms, &mut set_cache);
             if pass == hydrate::MAX_RESOLVE_HYDRATE_PASSES
                 || missed.is_empty()
                 || data.repos.uncached_by_cpn.is_empty()
@@ -204,7 +219,8 @@ impl Engine {
         data: &SolverData,
         request: &ResolveRequest,
     ) -> Result<FetchManifest, PlanError> {
-        let (plan, ordered, _) = resolve_internal(data, request, 0);
+        let mut set_cache = sets::SetExpansionCache::new(&PortageSetExpander);
+        let (plan, ordered, _) = resolve_internal(data, request, 0, &mut set_cache);
         if !plan.is_resolved() {
             let detail = plan
                 .conflict
@@ -257,7 +273,7 @@ impl Engine {
     pub fn depclean(&self, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError> {
         let t0 = Instant::now();
         let (config, vdb) = self.load_config_and_vdb()?;
-        let mut plan = Self::depclean_loaded(&config, &vdb, req)?;
+        let mut plan = depclean::compute_depclean(&config, &vdb, req, self.set_expander.as_ref())?;
         plan.elapsed_ms = t0.elapsed().as_millis() as u64;
         Ok(plan)
     }
@@ -269,7 +285,7 @@ impl Engine {
         vdb: &VdbIndex,
         req: &DepcleanRequest,
     ) -> Result<DepcleanPlan, PlanError> {
-        depclean::compute_depclean(config, vdb, req)
+        depclean::compute_depclean(config, vdb, req, &PortageSetExpander)
     }
 
     /// Traces why an installed `target` package is kept on this host by loading
@@ -332,6 +348,7 @@ fn resolve_internal(
     data: &SolverData,
     request: &ResolveRequest,
     load_ms: u64,
+    set_cache: &mut sets::SetExpansionCache<'_>,
 ) -> (ResolvePlan, Option<dag::OrderedPlan>, BTreeSet<Cpn>) {
     let mut base_warnings = data.config.warnings.clone();
     base_warnings.extend(data.repos.warnings.iter().cloned());
@@ -378,7 +395,7 @@ fn resolve_internal(
     }
 
     let provider = provider::PortageProvider::new(data, request);
-    let (result, missed) = provider.solve_and_order();
+    let (result, missed) = provider.solve_and_order(set_cache);
     match result {
         Ok((ordered, solve_ms, order_ms)) => {
             stats.solve_ms = solve_ms;

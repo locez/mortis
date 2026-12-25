@@ -13,11 +13,13 @@ use mortis_plan::{KeywordTag, RebuildCause, SkippedUpdate};
 use mortis_pms::{Cpn, Cpv, DepAtom, Slot, parse_dep_expr};
 use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::{KeywordStatus, PkgMeta};
+use mortis_store::vdb::VdbIndex;
 use resolvo::SolvableId;
 
 use crate::intern::SolvableEntry;
 use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
+use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
 
 const MAX_CANDIDATE_DETAILS: usize = 5;
 
@@ -37,7 +39,7 @@ impl WorldMatcher {
     /// Builds a matcher from loaded Portage sets (`@system`, `@profile`,
     /// `@world_sets`, `@selected`). Explicit CLI targets are added via
     /// [`Self::push_explicit`] once resolved.
-    pub(crate) fn from_config(config: &PortageConfig, oneshot: bool) -> Self {
+    pub(crate) fn from_config(config: &PortageConfig, vdb: &VdbIndex, oneshot: bool) -> Self {
         let sets = &config.sets;
         let mut system_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in &sets.system {
@@ -58,15 +60,28 @@ impl WorldMatcher {
             }
         }
         let mut world_sets_by_cpn: HashMap<Cpn, Vec<(String, DepAtom)>> = HashMap::new();
-        for set_name in &sets.world_sets {
-            let mut visited = HashSet::new();
-            let mut atoms = Vec::new();
-            collect_custom_set_atoms(config, set_name, &mut visited, &mut atoms);
-            for atom in atoms {
-                world_sets_by_cpn
-                    .entry(atom.cpn.clone())
-                    .or_default()
-                    .push((set_name.clone(), atom));
+        if !sets.world_sets.is_empty() {
+            let mut native_cache = SetExpansionCache::native_only();
+            for set_name in &sets.world_sets {
+                let mut visited = HashSet::new();
+                let mut expanded = ExpandedSet::default();
+                if expand_set(
+                    config,
+                    vdb,
+                    set_name,
+                    &mut visited,
+                    &mut native_cache,
+                    &mut expanded,
+                )
+                .is_ok()
+                {
+                    for atom in expanded.atoms {
+                        world_sets_by_cpn
+                            .entry(atom.cpn.clone())
+                            .or_default()
+                            .push((set_name.clone(), atom));
+                    }
+                }
             }
         }
         let mut selected_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
@@ -155,60 +170,6 @@ impl WorldMatcher {
                 .explicit_by_cpn
                 .get(&cpv.cpn())
                 .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
-    }
-}
-
-fn collect_custom_set_atoms(
-    config: &PortageConfig,
-    name: &str,
-    visited: &mut HashSet<String>,
-    out: &mut Vec<DepAtom>,
-) {
-    if !visited.insert(name.to_owned()) {
-        return;
-    }
-    let sets = &config.sets;
-    match name {
-        "system" => {
-            for raw in &sets.system {
-                if let Ok(atom) = raw.parse::<DepAtom>() {
-                    out.push(atom);
-                }
-            }
-        }
-        "profile" => {
-            for raw in &sets.profile {
-                if let Ok(atom) = raw.parse::<DepAtom>() {
-                    out.push(atom);
-                }
-            }
-        }
-        "selected" => {
-            for raw in &sets.selected {
-                if let Ok(atom) = raw.parse::<DepAtom>() {
-                    out.push(atom);
-                }
-            }
-        }
-        "world" => {
-            for raw in sets.world_atoms() {
-                if let Ok(atom) = raw.parse::<DepAtom>() {
-                    out.push(atom);
-                }
-            }
-        }
-        other => {
-            if let Some(entries) = sets.custom.get(other) {
-                for raw in entries {
-                    let t = raw.trim();
-                    if let Some(sub) = t.strip_prefix('@') {
-                        collect_custom_set_atoms(config, sub, visited, out);
-                    } else if let Ok(atom) = t.parse::<DepAtom>() {
-                        out.push(atom);
-                    }
-                }
-            }
-        }
     }
 }
 

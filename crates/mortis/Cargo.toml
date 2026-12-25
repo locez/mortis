@@ -1,6 +1,6 @@
 [package]
 name = "mortis"
-description = "A fast, modern Gentoo Portage frontend in Rust — 100% compatible with native emerge"
+description = "A fast, modern Gentoo Portage frontend in Rust — 100% Portage state-compatible with cleaner defaults"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

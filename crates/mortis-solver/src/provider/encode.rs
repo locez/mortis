@@ -1,9 +1,9 @@
-//! Target set expansion, slot resolution, and encoding of grounded PMS
-//! expressions into `resolvo` requirements, unions, blockers, and `AnyOf` groups.
+//! Slot resolution and encoding of grounded PMS expressions into `resolvo`
+//! requirements, unions, blockers, and `AnyOf` groups.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
-use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, SlotDep, parse_dep_expr};
+use mortis_pms::{Blocker, Cpn, DepAtom, SlotDep, parse_dep_expr};
 use mortis_store::use_eval::UseEvaluator;
 use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableId, VersionSetId};
 
@@ -11,115 +11,9 @@ use super::{CandidateMeta, PortageProvider, SolverData, VdbReverseBlocker};
 use crate::depclean_dynamic::substitute_live_pkg_deps;
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
-use crate::target::{TargetError, format_set_did_you_mean, resolve_solver_target};
+use crate::target::{TargetError, resolve_solver_target};
 
 impl PortageProvider<'_> {
-    pub(super) fn expand_set(
-        &mut self,
-        name: &str,
-        visited: &mut HashSet<String>,
-        out: &mut Vec<(DepAtom, bool)>,
-    ) -> Result<(), TargetError> {
-        if !visited.insert(name.to_owned()) {
-            return Ok(());
-        }
-        let has_world_preserved = self
-            .data
-            .config
-            .sets
-            .world_sets
-            .iter()
-            .any(|s| s == "preserved-rebuild");
-        let sets = &self.data.config.sets;
-        match name {
-            "world" => {
-                for raw in sets.world_atoms() {
-                    if let Ok(atom) = raw.parse::<DepAtom>() {
-                        out.push((atom, false));
-                    }
-                }
-                if has_world_preserved {
-                    self.expand_set("preserved-rebuild", visited, out)?;
-                }
-            }
-            "system" => {
-                for raw in &sets.system {
-                    if let Ok(atom) = raw.parse::<DepAtom>() {
-                        out.push((atom, false));
-                    }
-                }
-            }
-            "profile" => {
-                for raw in &sets.profile {
-                    if let Ok(atom) = raw.parse::<DepAtom>() {
-                        out.push((atom, false));
-                    }
-                }
-            }
-            "selected" => {
-                for raw in &sets.selected {
-                    if let Ok(atom) = raw.parse::<DepAtom>() {
-                        out.push((atom, false));
-                    }
-                }
-                if has_world_preserved {
-                    self.expand_set("preserved-rebuild", visited, out)?;
-                }
-            }
-            "installed" => {
-                for pkg in &self.data.vdb.packages {
-                    let s = format!("{}:{}", pkg.cpn, pkg.slot.slot);
-                    if let Ok(atom) = s.parse::<DepAtom>() {
-                        out.push((atom, false));
-                    }
-                }
-            }
-            "preserved-rebuild" => {
-                if let Some(err) = &sets.preserved_rebuild_error {
-                    self.state.borrow_mut().warnings.push(err.clone());
-                }
-                for entry in &sets.preserved_rebuild {
-                    if let Ok(cpv) = entry.cpv.parse::<Cpv>() {
-                        let slot = self
-                            .data
-                            .vdb
-                            .find(&cpv)
-                            .map(|v| v.slot.slot.clone())
-                            .unwrap_or_else(|| "0".to_owned());
-                        self.preserved_slots.insert((cpv.cpn(), slot.clone()));
-                        let s = format!("{}:{slot}", cpv.cpn());
-                        if let Ok(atom) = s.parse::<DepAtom>() {
-                            out.push((atom, false));
-                        }
-                    }
-                }
-            }
-            other => {
-                if let Some(entries) = sets.custom.get(other).cloned() {
-                    for raw in entries {
-                        let t = raw.trim();
-                        if let Some(sub) = t.strip_prefix('@') {
-                            self.expand_set(sub, visited, out)?;
-                        } else if let Ok(atom) = t.parse::<DepAtom>() {
-                            out.push((atom, false));
-                        }
-                    }
-                } else {
-                    let mut hints = Vec::new();
-                    if let Some(dym) = format_set_did_you_mean(&self.data.config, other) {
-                        hints.push(dym);
-                    }
-                    return Err(TargetError {
-                        summary: format!("unknown package set '@{other}'"),
-                        explanation: String::new(),
-                        hints,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, TargetError> {
         let st = self.state.borrow();
         resolve_solver_target(self.data, st.known_slots.keys(), raw)

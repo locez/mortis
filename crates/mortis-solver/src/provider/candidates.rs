@@ -335,11 +335,12 @@ impl PortageProvider<'_> {
         let Some(binding_idxs) = self.vdb_bindings_by_idx.get(&vdb_idx) else {
             return false;
         };
+        let is_selective = self.is_selective();
         for &bi in binding_idxs {
             let b = &self.subslot_bindings[bi];
             let dep_key = (b.dep_cpn.clone(), b.dep_slot.clone());
             let dep_will_upgrade = self.request.empty_tree
-                || self.explicit_target_slots.contains(&dep_key)
+                || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
                 || (self.request.update
                     && (self.request.deep || self.root_target_slots.contains(&dep_key)));
             if !dep_will_upgrade {
@@ -468,7 +469,7 @@ impl PortageProvider<'_> {
 
         let slot_key = (cpn.clone(), slot.to_owned());
         let is_root = self.root_target_slots.contains(&slot_key);
-        let is_explicit = self.explicit_target_slots.contains(&slot_key);
+        let is_reinstall_target = self.reinstall_target_slots.contains(&slot_key);
         let is_preserved = self.preserved_slots.contains(&slot_key);
         let want_check = is_root || self.request.deep;
         let has_replacement = !visible_non_vdb.is_empty();
@@ -484,16 +485,9 @@ impl PortageProvider<'_> {
                 Some(ExclusionTag::ForceRebuild {
                     why: "@preserved-rebuild",
                 })
-            } else if is_explicit
-                && has_replacement
-                && !self.request.noreplace
-                && !self.request.update
-                && !self.request.newuse
-                && !self.request.changed_use
-                && !self.request.changed_slot
-            {
+            } else if is_reinstall_target && has_replacement && !self.is_selective() {
                 Some(ExclusionTag::ForceRebuild {
-                    why: "explicit target without --noreplace",
+                    why: "target without --noreplace",
                 })
             } else {
                 None

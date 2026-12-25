@@ -10,15 +10,14 @@ use mortis_plan::{
     SCHEMA_VERSION,
 };
 use mortis_pms::{Cpv, DepAtom, parse_dep_expr};
-use mortis_store::config::PortageConfig;
+use mortis_store::config::{PortageConfig, SetPluginExpander};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
-use crate::target::{
-    VdbTargetResult, format_did_you_mean, format_set_did_you_mean, resolve_vdb_target,
-};
+use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
+use crate::target::{VdbTargetResult, format_did_you_mean, resolve_vdb_target};
 
 /// Origin of a reverse-dependency protection edge in [`DepcleanCtx`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,6 +73,7 @@ pub(crate) fn compute_depclean(
     config: &PortageConfig,
     vdb: &VdbIndex,
     req: &DepcleanRequest,
+    expander: &dyn SetPluginExpander,
 ) -> Result<DepcleanPlan, PlanError> {
     let t0 = Instant::now();
     if config.sets.system.is_empty()
@@ -97,8 +97,16 @@ pub(crate) fn compute_depclean(
     warnings.extend(vdb.warnings.iter().cloned());
 
     let mut ctx = DepcleanCtx::new(config, vdb, req.with_bdeps.unwrap_or(true));
+    let mut set_cache = SetExpansionCache::new(expander);
 
-    let target_atoms = parse_atom_list(config, vdb, &req.targets, &mut warnings, "target")?;
+    let target_atoms = parse_atom_list(
+        config,
+        vdb,
+        &req.targets,
+        &mut set_cache,
+        &mut warnings,
+        "target",
+    )?;
     let empty_use = BTreeSet::new();
     for (raw, atom) in &target_atoms {
         let g = GroundedAtom::from_dep_atom(atom, &empty_use);
@@ -109,7 +117,14 @@ pub(crate) fn compute_depclean(
         ctx.targeted_vdb.extend(hits);
     }
 
-    let exclude_atoms = parse_atom_list(config, vdb, &req.exclude, &mut warnings, "exclude")?;
+    let exclude_atoms = parse_atom_list(
+        config,
+        vdb,
+        &req.exclude,
+        &mut set_cache,
+        &mut warnings,
+        "exclude",
+    )?;
     let mut excluded_vdb: HashSet<usize> = HashSet::new();
     for (_, atom) in &exclude_atoms {
         let g = GroundedAtom::from_dep_atom(atom, &empty_use);
@@ -289,12 +304,22 @@ impl<'a> DepcleanCtx<'a> {
                 self.protect_atom(&RevSource::Profile, &g);
             }
         }
+        let mut native_cache = SetExpansionCache::native_only();
         for set_name in &config.sets.world_sets {
             let mut visited = HashSet::new();
-            let mut set_atoms = Vec::new();
-            if expand_set_atoms(config, self.vdb, set_name, &mut visited, &mut set_atoms).is_ok() {
+            let mut expanded = ExpandedSet::default();
+            if expand_set(
+                config,
+                self.vdb,
+                set_name,
+                &mut visited,
+                &mut native_cache,
+                &mut expanded,
+            )
+            .is_ok()
+            {
                 let source = RevSource::WorldSet(set_name.clone());
-                for atom in set_atoms {
+                for atom in expanded.atoms {
                     let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
                     self.protect_atom(&source, &g);
                 }
@@ -621,6 +646,7 @@ fn parse_atom_list(
     config: &PortageConfig,
     vdb: &VdbIndex,
     raws: &[String],
+    set_cache: &mut SetExpansionCache<'_>,
     warnings: &mut Vec<String>,
     label: &str,
 ) -> Result<Vec<(String, DepAtom)>, PlanError> {
@@ -632,9 +658,18 @@ fn parse_atom_list(
         }
         if let Some(set_name) = trimmed.strip_prefix('@') {
             let mut visited = HashSet::new();
-            let mut atoms = Vec::new();
-            expand_set_atoms(config, vdb, set_name, &mut visited, &mut atoms)?;
-            for atom in atoms {
+            let mut expanded = ExpandedSet::default();
+            expand_set(
+                config,
+                vdb,
+                set_name,
+                &mut visited,
+                set_cache,
+                &mut expanded,
+            )
+            .map_err(|err| PlanError::Source(err.format_flat()))?;
+            warnings.extend(expanded.warnings);
+            for atom in expanded.atoms {
                 out.push((trimmed.to_owned(), atom));
             }
             continue;
@@ -654,79 +689,6 @@ fn parse_atom_list(
         }
     }
     Ok(out)
-}
-
-fn push_parsed_atoms<'a>(raws: impl IntoIterator<Item = &'a str>, out: &mut Vec<DepAtom>) {
-    for raw in raws {
-        if let Ok(atom) = raw.parse::<DepAtom>() {
-            out.push(atom);
-        }
-    }
-}
-
-fn expand_set_atoms(
-    config: &PortageConfig,
-    vdb: &VdbIndex,
-    name: &str,
-    visited: &mut HashSet<String>,
-    out: &mut Vec<DepAtom>,
-) -> Result<(), PlanError> {
-    if !visited.insert(name.to_owned()) {
-        return Ok(());
-    }
-    let sets = &config.sets;
-    let has_world_preserved = sets.world_sets.iter().any(|s| s == "preserved-rebuild");
-    match name {
-        "world" => {
-            let world = sets.world_atoms();
-            push_parsed_atoms(world.iter().map(String::as_str), out);
-            if has_world_preserved {
-                expand_set_atoms(config, vdb, "preserved-rebuild", visited, out)?;
-            }
-        }
-        "system" => push_parsed_atoms(sets.system.iter().map(String::as_str), out),
-        "profile" => push_parsed_atoms(sets.profile.iter().map(String::as_str), out),
-        "selected" => {
-            push_parsed_atoms(sets.selected.iter().map(String::as_str), out);
-            if has_world_preserved {
-                expand_set_atoms(config, vdb, "preserved-rebuild", visited, out)?;
-            }
-        }
-        "installed" => {
-            for pkg in &vdb.packages {
-                if let Ok(atom) = format!("={}", pkg.cpv).parse::<DepAtom>() {
-                    out.push(atom);
-                }
-            }
-        }
-        "preserved-rebuild" => {
-            for entry in &sets.preserved_rebuild {
-                if let Ok(cpv) = entry.cpv.parse::<Cpv>()
-                    && let Ok(atom) = format!("={cpv}").parse::<DepAtom>()
-                {
-                    out.push(atom);
-                }
-            }
-        }
-        other => {
-            let Some(entries) = sets.custom.get(other) else {
-                let msg = match format_set_did_you_mean(config, other) {
-                    Some(dym) => format!("unknown package set '@{other}' ({dym})"),
-                    None => format!("unknown package set '@{other}'"),
-                };
-                return Err(PlanError::Source(msg));
-            };
-            for raw in entries {
-                let t = raw.trim();
-                if let Some(sub) = t.strip_prefix('@') {
-                    expand_set_atoms(config, vdb, sub, visited, out)?;
-                } else if let Ok(atom) = t.parse::<DepAtom>() {
-                    out.push(atom);
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Topologically orders `clean_set` so dependents are unmerged BEFORE their

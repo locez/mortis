@@ -1,3 +1,5 @@
+use std::fs;
+
 use super::*;
 
 fn vec_s(items: &[&str]) -> Vec<String> {
@@ -591,6 +593,113 @@ fn completes_slots_versions_and_world_deselect_atoms() {
         Some(&dir),
     );
     assert!(world_miss.is_empty(), "{world_miss:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn completes_configured_sets_skips_multiset_and_keeps_deselect_clean() {
+    let dir = std::env::temp_dir().join(format!("mortis-comp-sets-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let global_sets = dir.join("usr/share/portage/config/sets");
+    let etc_portage = dir.join("etc/portage");
+    let user_sets = etc_portage.join("sets");
+    let world_dir = dir.join("var/lib/portage");
+    for d in [&global_sets, &user_sets, &world_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        global_sets.join("portage.conf"),
+        concat!(
+            "[DEFAULT]\n",
+            "world-candidate = False\n\n",
+            "[usersets]\n",
+            "class = portage.sets.files.StaticFileSet\n",
+            "multiset = true\n",
+            "directory = %(PORTAGE_CONFIGROOT)setc/portage/sets\n\n",
+            "[module-rebuild]\n",
+            "class = portage.sets.dbapi.OwnerSet\n",
+            "files = /lib/modules\n\n",
+            "[live-rebuild]\n",
+            "class = portage.sets.dbapi.VariableSet\n",
+            "variable = PROPERTIES\n",
+            "includes = live\n\n",
+            "[golang-rebuild]\n",
+            "class = portage.sets.dbapi.VariableSet\n",
+            "variable = BDEPEND\n",
+            "includes = dev-lang/go\n\n",
+            "[rust-rebuild]\n",
+            "class = portage.sets.dbapi.VariableSet\n",
+            "variable = BDEPEND\n",
+            "includes = dev-lang/rust dev-lang/rust-bin\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        global_sets.join("smart-live-rebuild.conf"),
+        "[smart-live-rebuild]\nclass = smartliverebuild.sets.SmartLiveRebuildSet\n",
+    )
+    .unwrap();
+    fs::write(
+        etc_portage.join("sets.conf"),
+        concat!(
+            "[custom-multi]\n",
+            "class = custom.MultiSet\n",
+            "multiset = yes\n\n",
+            "[my-plugin]\n",
+            "class = vendor.plugins.MyCustomSet\n",
+        ),
+    )
+    .unwrap();
+    fs::write(user_sets.join("desktop"), "app-misc/foo\n").unwrap();
+    fs::write(user_sets.join(".hidden"), "app-misc/ignored\n").unwrap();
+    fs::write(world_dir.join("world"), "app-misc/foo\n").unwrap();
+
+    let all_sets = complete_words(&vec_s(&["mortis", "weave", "@"]), Some(&dir), Some(&dir));
+    let svals = values(&all_sets);
+    for want in [
+        "@world",
+        "@selected-packages",
+        "@selected-sets",
+        "@module-rebuild",
+        "@live-rebuild",
+        "@golang-rebuild",
+        "@rust-rebuild",
+        "@smart-live-rebuild",
+        "@my-plugin",
+        "@desktop",
+    ] {
+        assert!(svals.contains(&want), "missing {want} in {svals:?}");
+    }
+    assert!(!svals.contains(&"@usersets"), "{svals:?}");
+    assert!(!svals.contains(&"@custom-multi"), "{svals:?}");
+    assert!(!svals.contains(&"@DEFAULT"), "{svals:?}");
+    assert!(!svals.contains(&"@.hidden"), "{svals:?}");
+
+    let mod_hits = complete_words(&vec_s(&["mortis", "weave", "@mod"]), Some(&dir), Some(&dir));
+    assert_eq!(values(&mod_hits), ["@module-rebuild"]);
+    assert!(mod_hits[0].desc.contains("/lib/modules"), "{mod_hits:?}");
+
+    let smart_hits = complete_words(
+        &vec_s(&["mortis", "weave", "@smart"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&smart_hits), ["@smart-live-rebuild"]);
+    assert!(smart_hits[0].desc.contains("VCS"), "{smart_hits:?}");
+
+    let plugin_hits = complete_words(&vec_s(&["mortis", "weave", "@my-"]), Some(&dir), Some(&dir));
+    assert_eq!(values(&plugin_hits), ["@my-plugin"]);
+    assert_eq!(plugin_hits[0].desc, "vendor.plugins.MyCustomSet");
+
+    // `--deselect @` stays clean (`@world`-only, never polluted by dynamic sets).
+    let des_sets = complete_words(
+        &vec_s(&["mortis", "--deselect", "@"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert!(des_sets.is_empty(), "{des_sets:?}");
 
     let _ = fs::remove_dir_all(&dir);
 }

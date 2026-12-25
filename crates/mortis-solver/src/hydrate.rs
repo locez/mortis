@@ -9,10 +9,11 @@
 use std::collections::{BTreeSet, HashSet};
 
 use mortis_plan::ResolveRequest;
-use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, parse_dep_expr};
+use mortis_pms::{Cpn, DepAtom, DepExpr, parse_dep_expr};
 use mortis_store::cache::EbuildHydrator;
 
 use crate::provider::SolverData;
+use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
 use crate::target::parse_bare_template;
 
 /// Maximum BFS expansion rounds per hydration closure call.
@@ -33,22 +34,41 @@ pub(crate) struct HydrateSummary {
 /// Stage 1: collects initial uncached seed [`Cpn`]s referenced by
 /// `request.targets` (sets, explicit atoms, bare package names) and, when
 /// upgrade/traversal flags are active, by installed VDB packages.
-pub(crate) fn collect_initial_seeds(data: &SolverData, request: &ResolveRequest) -> BTreeSet<Cpn> {
+pub(crate) fn collect_initial_seeds(
+    data: &SolverData,
+    request: &ResolveRequest,
+    set_cache: &mut SetExpansionCache<'_>,
+) -> BTreeSet<Cpn> {
     let mut seeds = BTreeSet::new();
     if data.repos.uncached_by_cpn.is_empty() {
         return seeds;
     }
 
     let mut visited_sets = HashSet::new();
+    let mut expanded = ExpandedSet::default();
     for raw in &request.targets {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some(set_name) = trimmed.strip_prefix('@') {
-            collect_set_seeds(data, set_name, &mut visited_sets, &mut seeds);
+            // Errors (unknown set or plugin failure) are cached and reported
+            // cleanly during Stage A `build_root_requirements`.
+            let _ = expand_set(
+                &data.config,
+                &data.vdb,
+                set_name,
+                &mut visited_sets,
+                set_cache,
+                &mut expanded,
+            );
         } else {
             add_atom_or_bare_seed(data, trimmed, &mut seeds);
+        }
+    }
+    for atom in expanded.atoms {
+        if data.repos.has_uncached(&atom.cpn) {
+            seeds.insert(atom.cpn);
         }
     }
 
@@ -125,76 +145,6 @@ pub(crate) fn hydrate_closure(
     }
 
     summary
-}
-
-fn collect_set_seeds(
-    data: &SolverData,
-    name: &str,
-    visited: &mut HashSet<String>,
-    seeds: &mut BTreeSet<Cpn>,
-) {
-    if !visited.insert(name.to_owned()) {
-        return;
-    }
-    let sets = &data.config.sets;
-    let has_world_preserved = sets.world_sets.iter().any(|s| s == "preserved-rebuild");
-    match name {
-        "world" => {
-            for raw in sets.world_atoms() {
-                add_atom_or_bare_seed(data, &raw, seeds);
-            }
-            if has_world_preserved {
-                collect_set_seeds(data, "preserved-rebuild", visited, seeds);
-            }
-        }
-        "system" => {
-            for raw in &sets.system {
-                add_atom_or_bare_seed(data, raw, seeds);
-            }
-        }
-        "profile" => {
-            for raw in &sets.profile {
-                add_atom_or_bare_seed(data, raw, seeds);
-            }
-        }
-        "selected" => {
-            for raw in &sets.selected {
-                add_atom_or_bare_seed(data, raw, seeds);
-            }
-            if has_world_preserved {
-                collect_set_seeds(data, "preserved-rebuild", visited, seeds);
-            }
-        }
-        "installed" => {
-            for pkg in &data.vdb.packages {
-                if data.repos.has_uncached(&pkg.cpn) {
-                    seeds.insert(pkg.cpn.clone());
-                }
-            }
-        }
-        "preserved-rebuild" => {
-            for entry in &sets.preserved_rebuild {
-                if let Ok(cpv) = entry.cpv.parse::<Cpv>() {
-                    let cpn = cpv.cpn();
-                    if data.repos.has_uncached(&cpn) {
-                        seeds.insert(cpn);
-                    }
-                }
-            }
-        }
-        other => {
-            if let Some(entries) = sets.custom.get(other) {
-                for raw in entries {
-                    let trimmed = raw.trim();
-                    if let Some(sub) = trimmed.strip_prefix('@') {
-                        collect_set_seeds(data, sub, visited, seeds);
-                    } else {
-                        add_atom_or_bare_seed(data, trimmed, seeds);
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn add_atom_or_bare_seed(data: &SolverData, raw: &str, seeds: &mut BTreeSet<Cpn>) {

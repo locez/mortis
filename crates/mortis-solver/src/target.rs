@@ -269,18 +269,8 @@ pub(crate) fn format_did_you_mean<'a>(
 
 /// Builds a `"did you mean: @...?"` suggestion string for an unknown package set.
 pub(crate) fn format_set_did_you_mean(config: &PortageConfig, query: &str) -> Option<String> {
-    let builtins = [
-        "world",
-        "system",
-        "profile",
-        "selected",
-        "installed",
-        "preserved-rebuild",
-    ];
-    let candidates = builtins
-        .into_iter()
-        .chain(config.sets.custom.keys().map(String::as_str));
-    let hits = suggest(query, candidates, MAX_SUGGESTIONS);
+    let known = crate::sets::known_set_names(config);
+    let hits = suggest(query, known.iter().map(String::as_str), MAX_SUGGESTIONS);
     if hits.is_empty() {
         return None;
     }

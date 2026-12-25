@@ -123,20 +123,14 @@ impl PortageProvider<'_> {
 
         let slot_key = (cpn.clone(), slot.to_owned());
         let is_root = self.root_target_slots.contains(&slot_key);
-        let is_explicit = self.explicit_target_slots.contains(&slot_key);
+        let is_reinstall_target = self.reinstall_target_slots.contains(&slot_key);
         let is_preserved = self.preserved_slots.contains(&slot_key);
         let want_check = is_root || self.request.deep;
 
         if !self.request.empty_tree
             && let Some((vdb_idx, vdb_meta)) = &vdb_opt
         {
-            let force_rebuild = is_preserved
-                || (is_explicit
-                    && !self.request.noreplace
-                    && !self.request.update
-                    && !self.request.newuse
-                    && !self.request.changed_use
-                    && !self.request.changed_slot);
+            let force_rebuild = is_preserved || (is_reinstall_target && !self.is_selective());
             if !force_rebuild && !(want_check && self.request.update) {
                 return Some(BfsCandidate::Vdb {
                     vdb_idx: *vdb_idx,

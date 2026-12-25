@@ -31,6 +31,7 @@ use crate::depclean_dynamic::{SubstitutedDeps, substitute_live_pkg_deps};
 use crate::diagnostics::WorldMatcher;
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, ExclusionTag, GroundedAtom, ground_dep_expr};
+use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, set_reinstalls_when_unselective};
 use crate::target::TargetError;
 
 /// Loaded Portage store snapshot passed into Stage A / Stage B / `NativePlanSource`.
@@ -164,8 +165,9 @@ pub(crate) struct PortageProvider<'a> {
     pub(super) repo_priorities: HashMap<String, i32>,
     pub(super) binrepo_priorities: HashMap<String, i32>,
     pub(super) provided_cpvs: Vec<Cpv>,
-    /// `(Cpn, Slot)` pairs explicitly targeted as CLI atoms (not expanded sets).
-    pub(super) explicit_target_slots: HashSet<(Cpn, String)>,
+    /// `(Cpn, Slot)` pairs from explicit CLI atoms or rebuild/dynamic/plugin
+    /// `@sets` that reinstall when Portage `selective` mode is off.
+    pub(super) reinstall_target_slots: HashSet<(Cpn, String)>,
     /// `(Cpn, Slot)` pairs in root targets (sets + explicit atoms).
     pub(crate) root_target_slots: HashSet<(Cpn, String)>,
     /// `(Cpn, Slot)` pairs forced by `@preserved-rebuild`.
@@ -232,7 +234,7 @@ impl<'a> PortageProvider<'a> {
             .collect();
 
         let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(data);
-        let world = WorldMatcher::from_config(&data.config, request.oneshot);
+        let world = WorldMatcher::from_config(&data.config, &data.vdb, request.oneshot);
         let vdb_reverse_blockers =
             collect_vdb_reverse_blockers(data, &evaluator, request.dynamic_deps);
         let libc_cpns = collect_installed_libc_cpns(&data.vdb);
@@ -246,7 +248,7 @@ impl<'a> PortageProvider<'a> {
             repo_priorities,
             binrepo_priorities,
             provided_cpvs,
-            explicit_target_slots: HashSet::new(),
+            reinstall_target_slots: HashSet::new(),
             root_target_slots: HashSet::new(),
             preserved_slots: HashSet::new(),
             subslot_bindings,
@@ -272,13 +274,25 @@ impl<'a> PortageProvider<'a> {
         }
     }
 
+    /// Returns `true` when Portage's `selective` mode is active (`-n`, `-u`,
+    /// `-N`, `-U`, or `--changed-slot`), suppressing unconditional same-version
+    /// reinstalls of already-installed root targets (both atoms and `@sets`).
+    pub(super) fn is_selective(&self) -> bool {
+        self.request.noreplace
+            || self.request.update
+            || self.request.newuse
+            || self.request.changed_use
+            || self.request.changed_slot
+    }
+
     /// Expands `request.targets` into root `resolvo` requirements + lazy
     /// sub-slot `:=` rebuild triggers.
     pub(crate) fn build_root_requirements(
         &mut self,
+        set_cache: &mut SetExpansionCache<'_>,
     ) -> Result<Vec<ConditionalRequirement>, TargetError> {
         let mut root_atoms: Vec<(DepAtom, bool)> = Vec::new();
-        let mut visited_sets: HashSet<String> = HashSet::new();
+        let mut seen_warnings: HashSet<String> = HashSet::new();
 
         for raw in &self.request.targets {
             let trimmed = raw.trim();
@@ -286,7 +300,26 @@ impl<'a> PortageProvider<'a> {
                 continue;
             }
             if let Some(set_name) = trimmed.strip_prefix('@') {
-                self.expand_set(set_name, &mut visited_sets, &mut root_atoms)?;
+                let mut visited = HashSet::new();
+                let mut expanded = ExpandedSet::default();
+                expand_set(
+                    &self.data.config,
+                    &self.data.vdb,
+                    set_name,
+                    &mut visited,
+                    set_cache,
+                    &mut expanded,
+                )?;
+                self.preserved_slots.extend(expanded.preserved_slots);
+                for w in expanded.warnings {
+                    if seen_warnings.insert(w.clone()) {
+                        self.state.borrow_mut().warnings.push(w);
+                    }
+                }
+                let reinstall = set_reinstalls_when_unselective(set_name);
+                for atom in expanded.atoms {
+                    root_atoms.push((atom, reinstall));
+                }
             } else {
                 let atom = self.parse_target_atom(trimmed)?;
                 self.world.push_explicit(atom.clone());
@@ -294,15 +327,15 @@ impl<'a> PortageProvider<'a> {
             }
         }
 
-        for (atom, is_explicit) in &root_atoms {
+        for (atom, reinstall) in &root_atoms {
             if atom.blocker.is_blocker() || self.is_provided(atom) {
                 continue;
             }
             let slots = self.matching_slots_for_atom(atom);
             for s in slots {
                 self.root_target_slots.insert((atom.cpn.clone(), s.clone()));
-                if *is_explicit {
-                    self.explicit_target_slots.insert((atom.cpn.clone(), s));
+                if *reinstall {
+                    self.reinstall_target_slots.insert((atom.cpn.clone(), s));
                 }
             }
         }
@@ -358,9 +391,12 @@ impl<'a> PortageProvider<'a> {
     /// Runs Stage A SAT solve (with VSIDS tightening & speculative-rebuild pruning)
     /// followed by Stage B DAG ordering, returning the result paired with any
     /// uncached overlay `Cpn`s touched during resolution (for Stage 2 hydration).
-    pub(crate) fn solve_and_order(mut self) -> (SolveOutcome, BTreeSet<Cpn>) {
+    pub(crate) fn solve_and_order(
+        mut self,
+        set_cache: &mut SetExpansionCache<'_>,
+    ) -> (SolveOutcome, BTreeSet<Cpn>) {
         let t_solve = std::time::Instant::now();
-        let reqs = match self.build_root_requirements() {
+        let reqs = match self.build_root_requirements(set_cache) {
             Ok(r) => r,
             Err(err) => {
                 let report = err.into_conflict_report();

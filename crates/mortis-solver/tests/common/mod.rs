@@ -356,6 +356,10 @@ impl VdbMut<'_> {
         self.0.description = s.into();
         self
     }
+    pub(crate) fn properties(&mut self, s: &str) -> &mut Self {
+        self.0.properties = s.into();
+        self
+    }
     pub(crate) fn build_time(&mut self, ts: u64) -> &mut Self {
         self.0.build_time = ts;
         self
