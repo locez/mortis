@@ -176,9 +176,14 @@ def run_depclean_sat_parity(mortis_bin: Path) -> list[str]:
     print("=== Suite H4a: Live Depclean Parity (emerge -pc vs mortis prune -p --json) ===")
     emerge_env = {**os.environ, "FEATURES": f"{os.environ.get('FEATURES', '')} -news".strip()}
     failures = []
-    for label, flags in (("H4a-depclean-default", []), ("H4a-depclean-with-bdeps-n", ["--with-bdeps=n"])):
+    cases = (
+        ("H4a-depclean-default", []),
+        ("H4a-depclean-no-dynamic-deps", ["--dynamic-deps=n"]),
+        ("H4a-depclean-no-bdeps", ["--with-bdeps=n"]),
+    )
+    for label, flags in cases:
         t0 = time.monotonic()
-        pe = run_cmd(["emerge", "-pc", "--dynamic-deps=n", "--color=n", "--ignore-default-opts", *flags], env=emerge_env)
+        pe = run_cmd(["emerge", "-pc", "--color=n", "--ignore-default-opts", *flags], env=emerge_env)
         t_e = time.monotonic() - t0
         t1 = time.monotonic()
         pm = run_cmd([str(mortis_bin), "prune", "-p", "--ignore-default-opts", "--json", *flags], env=os.environ)
