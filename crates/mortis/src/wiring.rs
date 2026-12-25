@@ -19,6 +19,7 @@ use mortis_store::keyring::load_keyblocks;
 use mortis_store::signature::{PgpVerifier, SignatureVerifier};
 
 use crate::args::{MergeBackend, Output};
+use crate::weave_dash::DashMode;
 use crate::{output, weave_out};
 
 /// Fiber error type.
@@ -52,6 +53,7 @@ pub(crate) fn resolve_capabilities(config: SolverConfig) -> Result<Capabilities,
 pub(crate) fn weave_capabilities(
     config: &PortageConfig,
     merge_backend: MergeBackend,
+    dash_mode: DashMode,
     output: Output,
     total_actions: usize,
     max_jobs: usize,
@@ -70,6 +72,7 @@ pub(crate) fn weave_capabilities(
     }
     caps.provide(Arc::new(EmergeLog::from_config(config)))?;
     caps.provide(WeaveSpec {
+        dash_mode,
         total_actions,
         max_jobs,
         gpg_dir: config.gpg_dir.clone(),
@@ -154,6 +157,7 @@ impl Fiber for WeaveMergeProvider {
 }
 
 struct WeaveSpec {
+    dash_mode: DashMode,
     total_actions: usize,
     max_jobs: usize,
     gpg_dir: Option<std::path::PathBuf>,
@@ -185,7 +189,12 @@ impl Fiber for WeaveProgress {
     fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
         let output = *caps.inject::<Output>(self.name())?;
         let spec = caps.inject::<WeaveSpec>(self.name())?;
-        let (sink, dash) = weave_out::sink_and_dashboard(output, spec.total_actions, spec.max_jobs);
+        let (sink, dash) = weave_out::sink_and_dashboard(
+            output,
+            spec.dash_mode,
+            spec.total_actions,
+            spec.max_jobs,
+        );
         if let Some(sink) = sink {
             caps.provide(sink)?;
         }
@@ -377,6 +386,7 @@ mod tests {
         let caps = weave_capabilities(
             &cfg,
             MergeBackend::Portage,
+            DashMode::Prune,
             Output::Ndjson,
             3,
             4,
@@ -407,6 +417,7 @@ mod tests {
         let silent = weave_capabilities(
             &cfg,
             MergeBackend::Portage,
+            DashMode::Weave,
             Output::Json,
             1,
             2,
@@ -466,6 +477,7 @@ mod tests {
         let caps = weave_capabilities(
             &cfg,
             MergeBackend::Native,
+            DashMode::Weave,
             Output::Json,
             1,
             1,

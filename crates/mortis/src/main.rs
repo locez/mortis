@@ -24,26 +24,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use mortis_exec::Scheduler;
+use mortis_exec::{
+    MergeProvider, NativeMergeProvider, PortageMergeConfig, PortageMergeProvider, Scheduler,
+};
 use mortis_fetch::http::HttpTransport;
 use mortis_fetch::{Engine, EngineOptions};
 use mortis_kernel::Capabilities;
 use mortis_plan::{
-    ActionKind, ExecOptions, ExecReport, ExecSummary, FetchManifest, FetchReport, Outcome,
-    PlanSource, ResolvePlan, Resolver, SCHEMA_VERSION,
+    ActionKind, DepcleanRequest, ExecOptions, ExecReport, ExecSummary, FetchManifest, FetchReport,
+    Outcome, PlanSource, ResolvePlan, Resolver, SCHEMA_VERSION,
 };
 use mortis_solver::{Engine as SolverEngine, NativePlanSource, SolverConfig, SolverData};
 use mortis_store::cache::RepoIndex;
 use mortis_store::config::{LoadOptions, PortageConfig};
+use mortis_store::lock::is_path_writable;
 use mortis_store::packages::BinpkgIndex;
 use mortis_store::vdb::load_vdb;
 
 use crate::args::{
-    Command, FetchArgs, NativePaths, Output, PlanInput, PruneArgs, ResolveArgs, WeaveArgs,
+    Command, DeselectArgs, FetchArgs, MergeBackend, NativePaths, Output, PlanInput, PruneArgs,
+    ResolveArgs, WeaveArgs,
 };
 use crate::output::{Rejected, Style};
 use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
+use crate::weave_dash::DashMode;
 
 /// Attempts per candidate URL before moving on.
 const RETRIES: u32 = 2;
@@ -67,6 +72,10 @@ fn main() -> ExitCode {
         Ok(Command::Prune(args)) => {
             let json_err = args.output != Output::Human;
             prune_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
+        }
+        Ok(Command::Deselect(args)) => {
+            let json_err = args.json;
+            deselect_cmd(args).unwrap_or_else(|err| report_error(&err, json_err))
         }
         Ok(Command::Completions(shell)) => completions::print_script(shell),
         Ok(Command::Complete { shell, words }) => completions::run_complete(shell, &words),
@@ -150,10 +159,14 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
             &data.config,
             &mut args.request,
             &mut args.exec,
+            args.pretend,
             &mut args.ask,
             args.output,
             &args.explicit,
         );
+    }
+    if !args.pretend && !args.exec.dry_run {
+        check_writable(&effective_eroot(&data.config).join("var/db/pkg"))?;
     }
     let plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
     if !plan.is_resolved() {
@@ -163,6 +176,19 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
             Output::Ndjson => weave_out::unsat_ndjson(&plan),
         }
         return Ok(1);
+    }
+    if args.pretend && !args.exec.dry_run {
+        match args.output {
+            Output::Human => {
+                resolve_out::render(&plan, false)?;
+                return Ok(0);
+            }
+            Output::Json => {
+                resolve_out::render(&plan, true)?;
+                return Ok(0);
+            }
+            Output::Ndjson => args.exec.dry_run = true,
+        }
     }
     if args.output == Output::Human && (args.ask || args.exec.dry_run) {
         resolve_out::render(&plan, false)?;
@@ -194,6 +220,7 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
     let caps = wiring::weave_capabilities(
         &data.config,
         args.merge_backend,
+        DashMode::Weave,
         args.output,
         plan.actions.len(),
         args.exec.jobs,
@@ -228,6 +255,9 @@ fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
             args.output,
             &args.explicit,
         );
+    }
+    if !args.dry_run {
+        check_writable(&effective_eroot(&config).join("var/db/pkg"))?;
     }
     let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
     let mut plan =
@@ -278,6 +308,7 @@ fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
     let caps = wiring::weave_capabilities(
         &config,
         args.merge_backend,
+        DashMode::Prune,
         args.output,
         resolve_plan.actions.len(),
         1,
@@ -299,6 +330,96 @@ fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
         ..ExecOptions::default()
     };
     run_scheduler(&data, &resolve_plan, exec, args.output, &caps)
+}
+
+/// Runs standalone `mortis --deselect [OPTIONS] <atoms...>`: matches atoms
+/// against `@world` (`/var/lib/portage/world`) and removes them cleanly.
+fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
+    let cfg = solver_config(&args.paths);
+    let opts = LoadOptions {
+        config_root: cfg.config_root.clone(),
+        root: cfg.root.clone(),
+        repo_overrides: cfg.repo_overrides.clone(),
+        env_overrides: Default::default(),
+    }
+    .with_host_env();
+    let config = PortageConfig::load(&opts).map_err(|e| format!("config: {e}"))?;
+    if !args.explicit.ignore_default_opts {
+        let mut dummy_req = DepcleanRequest::default();
+        let mut dummy_kg = false;
+        let out_mode = if args.json {
+            Output::Json
+        } else {
+            Output::Human
+        };
+        default_opts::apply_prune_defaults(
+            &config,
+            &mut dummy_req,
+            args.dry_run,
+            &mut dummy_kg,
+            &mut args.ask,
+            out_mode,
+            &args.explicit,
+        );
+    }
+    if !args.dry_run {
+        let eroot = effective_eroot(&config);
+        let world_file = eroot.join("var/lib/portage/world");
+        let check_target = if world_file.exists() {
+            world_file
+        } else {
+            eroot.join("var/lib/portage")
+        };
+        check_writable(&check_target)?;
+    }
+    let (matched, warnings) =
+        prune_out::match_deselect_targets(&config.sets.selected, &args.targets)?;
+    if args.dry_run || matched.is_empty() {
+        prune_out::render_deselect(args.dry_run, &matched, &warnings, &[], args.json)?;
+        return Ok(0);
+    }
+    if !args.json && args.ask {
+        prune_out::render_deselect(true, &matched, &warnings, &[], false)?;
+        if !confirm_prompt("Would you like to deselect these atoms from @world?")? {
+            eprintln!("Quitting.");
+            return Ok(0);
+        }
+    }
+    let merger: Box<dyn MergeProvider> = match args.merge_backend {
+        MergeBackend::Portage => Box::new(PortageMergeProvider::new(
+            PortageMergeConfig::from_config(&config),
+        )),
+        MergeBackend::Native => Box::new(NativeMergeProvider::from_config(&config, None)),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    let notices = runtime
+        .block_on(merger.finalize_wave(&[], &matched))
+        .map_err(|e| e.to_string())?;
+    prune_out::render_deselect(false, &matched, &warnings, &notices, args.json)?;
+    Ok(0)
+}
+
+fn effective_eroot(config: &PortageConfig) -> PathBuf {
+    let eprefix = config.var("EPREFIX").unwrap_or("").trim_start_matches('/');
+    if eprefix.is_empty() {
+        config.root.clone()
+    } else {
+        config.root.join(eprefix)
+    }
+}
+
+fn check_writable(target: &std::path::Path) -> Result<(), String> {
+    if is_path_writable(target) {
+        Ok(())
+    } else {
+        Err(format!(
+            "insufficient permissions to modify {} (try running with sudo or --pretend)",
+            target.display()
+        ))
+    }
 }
 
 fn run_scheduler(

@@ -16,8 +16,10 @@ pub(crate) const COMPLETIONS: u8 = 1 << 4;
 /// Flag parsed directly by `parse_fetch` before handing off to the solver.
 pub(crate) const FETCH_OWNED: u8 = 1 << 5;
 pub(crate) const PRUNE: u8 = 1 << 6;
+pub(crate) const DESELECT: u8 = 1 << 7;
 
-pub(crate) const COMMON: u8 = RESOLVE | WEAVE | UPGRADE | FETCH | COMPLETIONS | FETCH_OWNED | PRUNE;
+pub(crate) const COMMON: u8 =
+    RESOLVE | WEAVE | UPGRADE | FETCH | COMPLETIONS | FETCH_OWNED | PRUNE | DESELECT;
 pub(crate) const SOLVER: u8 = RESOLVE | WEAVE | UPGRADE | FETCH;
 pub(crate) const EXEC: u8 = WEAVE | UPGRADE;
 
@@ -30,6 +32,8 @@ pub(crate) enum HelpTopic {
     Weave,
     /// `mortis prune --help`
     Prune,
+    /// `mortis --deselect --help`
+    Deselect,
     /// `mortis resolve --help`
     Resolve,
     /// `mortis fetch --help`
@@ -45,6 +49,7 @@ impl HelpTopic {
             Self::Upgrade => UPGRADE,
             Self::Weave => WEAVE,
             Self::Prune => PRUNE,
+            Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
             Self::Completions => COMPLETIONS,
@@ -320,7 +325,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "ignore-default-opts",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | FETCH_OWNED | PRUNE,
+        scopes: SOLVER | FETCH_OWNED | PRUNE | DESELECT,
         section: Section::Solver,
         help: "Ignore EMERGE_DEFAULT_OPTS from make.conf / env",
     },
@@ -329,7 +334,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "config-root",
         value_hint: Some(" <DIR>"),
         value_kind: ValueKind::Dir,
-        scopes: SOLVER | FETCH_OWNED | PRUNE,
+        scopes: SOLVER | FETCH_OWNED | PRUNE | DESELECT,
         section: Section::Solver,
         help: "Alternate PORTAGE_CONFIGROOT directory",
     },
@@ -338,7 +343,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "root",
         value_hint: Some(" <DIR>"),
         value_kind: ValueKind::Dir,
-        scopes: SOLVER | FETCH_OWNED | PRUNE,
+        scopes: SOLVER | FETCH_OWNED | PRUNE | DESELECT,
         section: Section::Solver,
         help: "Alternate target ROOT (VDB + world)",
     },
@@ -356,7 +361,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "json",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | FETCH_OWNED | PRUNE,
+        scopes: SOLVER | FETCH_OWNED | PRUNE | DESELECT,
         section: Section::Solver,
         help: "Print structured JSON report on stdout",
     },
@@ -365,16 +370,16 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "pretend",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | PRUNE,
+        scopes: SOLVER | PRUNE | DESELECT,
         section: Section::Solver,
-        help: "Preview only (resolve: silent; weave/prune: dry-run)",
+        help: "Preview only (resolve/weave: clean -pv; prune/deselect: dry-run)",
     },
     FlagSpec {
         short: Some('v'),
         long: "verbose",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | PRUNE,
+        scopes: SOLVER | PRUNE | DESELECT,
         section: Section::Solver,
         help: "Verbose output (accepted for emerge compatibility)",
     },
@@ -383,7 +388,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "quiet",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | PRUNE,
+        scopes: SOLVER | PRUNE | DESELECT,
         section: Section::Solver,
         help: "Quiet output (accepted for emerge compatibility)",
     },
@@ -393,7 +398,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "ask",
         value_hint: Some("[=y|n]"),
         value_kind: ValueKind::OptBoolYn,
-        scopes: EXEC | PRUNE,
+        scopes: EXEC | PRUNE | DESELECT,
         section: Section::Weave,
         help: "Show preview and prompt before merging/unmerging",
     },
@@ -402,7 +407,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "dry-run",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: EXEC | PRUNE,
+        scopes: EXEC | PRUNE | DESELECT,
         section: Section::Weave,
         help: "Plan execution / removal schedule only",
     },
@@ -456,7 +461,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "merge",
         value_hint: Some("=<native|portage>"),
         value_kind: ValueKind::Choices(MERGE_VALUES),
-        scopes: EXEC | PRUNE,
+        scopes: EXEC | PRUNE | DESELECT,
         section: Section::Weave,
         help: "Merge backend [default: native]",
     },
@@ -484,9 +489,9 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "deselect",
         value_hint: Some("[=y|n]"),
         value_kind: ValueKind::OptBoolYn,
-        scopes: PRUNE,
+        scopes: PRUNE | DESELECT,
         section: Section::Prune,
-        help: "Remove targeted atoms from @world [default: y]",
+        help: "Remove targeted atoms from @world (or standalone: mortis --deselect <pkgs>)",
     },
     FlagSpec {
         short: None,

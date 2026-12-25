@@ -2,12 +2,14 @@
 //! safe removal preview, reverse-dependency `pulled in by:` explanations for
 //! protected targets, `@world` deselect summary, and JSON/NDJSON serialization.
 
+use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Write};
 
 use mortis_plan::{DepcleanEntry, DepcleanPlan, ProtectedTarget};
 use serde_json::json;
 
-use crate::output::Style;
+use crate::completions::{split_atom_op, split_pf};
+use crate::output::{Style, human_bytes};
 
 /// Prints `plan` as pretty JSON (stdout) or Portage-style human preview (stdout).
 pub(crate) fn render(plan: &DepcleanPlan, json_mode: bool) -> Result<(), String> {
@@ -33,6 +35,167 @@ pub(crate) fn print_protected_stderr(protected: &[ProtectedTarget]) {
         "{}",
         format_protected(protected, style)
     );
+}
+
+/// Matches standalone `--deselect` target specs (exact raw string, qualified
+/// `DepAtom`, or unambiguous bare package name) against `@world` (`selected`).
+/// Returns `(deduped_matched_raw_atoms, warnings)` or an ambiguity error.
+pub(crate) fn match_deselect_targets(
+    selected: &[String],
+    targets: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut matched = Vec::new();
+    let mut seen = HashSet::new();
+    let mut warnings = Vec::new();
+    let parsed_sel: Vec<(&String, ParsedAtom<'_>)> = selected
+        .iter()
+        .map(|raw| (raw, parse_simple_atom(raw)))
+        .collect();
+
+    for target in targets {
+        let mut hits: Vec<&str> = Vec::new();
+        for raw in selected {
+            if raw == target {
+                hits.push(raw.as_str());
+            }
+        }
+        if hits.is_empty() {
+            let t = parse_simple_atom(target);
+            if let Some(t_cat) = t.cat {
+                for (raw, s) in &parsed_sel {
+                    if s.cat == Some(t_cat)
+                        && s.pn == t.pn
+                        && (t.slot.is_none() || s.slot == t.slot)
+                        && (t.repo.is_none() || s.repo == t.repo)
+                    {
+                        hits.push(raw.as_str());
+                    }
+                }
+            } else {
+                let mut distinct_cpns = BTreeSet::new();
+                for (raw, s) in &parsed_sel {
+                    if s.pn == t.pn {
+                        if let Some(cat) = s.cat {
+                            distinct_cpns.insert(format!("{cat}/{}", s.pn));
+                        }
+                        hits.push(raw.as_str());
+                    }
+                }
+                if distinct_cpns.len() > 1 {
+                    let list: Vec<String> = distinct_cpns.into_iter().collect();
+                    return Err(format!(
+                        "ambiguous bare package name '{target}' in @world; specify one of: {}",
+                        list.join(", ")
+                    ));
+                }
+            }
+        }
+        if hits.is_empty() {
+            warnings.push(format!("target '{target}' is not in @world"));
+        } else {
+            for atom in hits {
+                if seen.insert(atom.to_owned()) {
+                    matched.push(atom.to_owned());
+                }
+            }
+        }
+    }
+    Ok((matched, warnings))
+}
+
+struct ParsedAtom<'a> {
+    cat: Option<&'a str>,
+    pn: &'a str,
+    slot: Option<&'a str>,
+    repo: Option<&'a str>,
+}
+
+fn parse_simple_atom(raw: &str) -> ParsedAtom<'_> {
+    let (_, rest) = split_atom_op(raw.trim());
+    let rest = rest.split('[').next().unwrap_or(rest);
+    let (rest, repo) = match rest.split_once("::") {
+        Some((head, r)) if !r.is_empty() => (head, Some(r)),
+        _ => (rest, None),
+    };
+    let (core, slot) = match rest.split_once(':') {
+        Some((head, s)) if !s.is_empty() => (head, Some(s.trim_end_matches(['=', '*']))),
+        _ => (rest, None),
+    };
+    match core.split_once('/') {
+        Some((cat, pkg)) => {
+            let pn = split_pf(pkg).map_or(pkg, |(p, _)| p);
+            ParsedAtom {
+                cat: Some(cat),
+                pn,
+                slot,
+                repo,
+            }
+        }
+        None => ParsedAtom {
+            cat: None,
+            pn: split_pf(core).map_or(core, |(p, _)| p),
+            slot,
+            repo,
+        },
+    }
+}
+
+/// Renders standalone `--deselect` preview or final outcome (JSON or human).
+pub(crate) fn render_deselect(
+    dry_run: bool,
+    matched: &[String],
+    warnings: &[String],
+    notices: &[String],
+    json_mode: bool,
+) -> Result<(), String> {
+    if json_mode {
+        let doc = json!({
+            "dry_run": dry_run,
+            "deselected": matched,
+            "warnings": warnings,
+            "notices": notices,
+        });
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        let _ = writeln!(io::stdout().lock(), "{text}");
+        return Ok(());
+    }
+    let style = Style::stdout();
+    let mut out = io::stdout().lock();
+    for w in warnings {
+        let _ = writeln!(out, "{} {w}", style.paint("33;1", "!!!"));
+    }
+    if matched.is_empty() {
+        let _ = writeln!(out, "Nothing to deselect from @world.");
+        return Ok(());
+    }
+    if dry_run {
+        let _ = writeln!(
+            out,
+            "{} {} {}",
+            style.paint("32;1", ">>>"),
+            style.paint("1", "Would deselect from @world:"),
+            style.paint("36", &matched.join(" ")),
+        );
+    } else if notices.is_empty() {
+        for atom in matched {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.paint("32;1", ">>>"),
+                style.paint("32", &format!("deselected {atom} from @world")),
+            );
+        }
+    } else {
+        for n in notices {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.paint("32;1", ">>>"),
+                style.paint("32", n),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Emits one NDJSON `depclean_plan` event on stdout.
@@ -122,6 +285,10 @@ fn format_entry(entry: &DepcleanEntry, style: Style) -> String {
         line.push(' ');
         line.push_str(&style.paint("2", &format!("({})", notes.join("; "))));
     }
+    if entry.size_bytes > 0 {
+        line.push_str("  ");
+        line.push_str(&style.paint("2", &human_bytes(entry.size_bytes)));
+    }
     line
 }
 
@@ -133,13 +300,24 @@ fn format_summary(plan: &DepcleanPlan, style: Style) -> String {
     } else {
         style.paint("32;1", "0 packages to remove")
     };
+    let freed_str = if plan.total_size_bytes > 0 {
+        format!(
+            ", {}",
+            style.paint(
+                "32;1",
+                &format!("{} freed", human_bytes(plan.total_size_bytes)),
+            )
+        )
+    } else {
+        String::new()
+    };
     let timing = if plan.elapsed_ms < 1000 {
         format!("{} ms", plan.elapsed_ms)
     } else {
         format!("{:.1} s", plan.elapsed_ms as f64 / 1000.0)
     };
     format!(
-        "{} {count_str} ({} installed, {} required; {} world, {} system, {} profile)\n{}",
+        "{} {count_str}{freed_str} ({} installed, {} required; {} world, {} system, {} profile)\n{}",
         style.paint("1", "Total:"),
         plan.installed_count,
         plan.required_count,
@@ -170,6 +348,7 @@ mod tests {
                     repo: "gentoo".into(),
                     protected_versions: Vec::new(),
                     omitted_versions: vec!["2.73-r2".into()],
+                    size_bytes: 2 * 1024 * 1024,
                 },
                 DepcleanEntry {
                     cpv: "dev-util/orphan-1.0".into(),
@@ -177,6 +356,7 @@ mod tests {
                     repo: String::new(),
                     protected_versions: vec!["2.0".into()],
                     omitted_versions: Vec::new(),
+                    size_bytes: 512 * 1024,
                 },
             ],
             protected: vec![ProtectedTarget {
@@ -199,6 +379,7 @@ mod tests {
             system_count: 50,
             profile_count: 122,
             required_count: 1379,
+            total_size_bytes: 2 * 1024 * 1024 + 512 * 1024,
             warnings: vec!["target 'app-misc/missing' is not installed".into()],
             elapsed_ms: 26,
         };
@@ -219,11 +400,13 @@ mod tests {
             "{plain}"
         );
         assert!(
-            plain.contains("[unmerge] dev-build/autoconf-2.72-r7:2.72::gentoo (omitted: 2.73-r2)"),
+            plain.contains(
+                "[unmerge] dev-build/autoconf-2.72-r7:2.72::gentoo (omitted: 2.73-r2)  2.0 MiB"
+            ),
             "{plain}"
         );
         assert!(
-            plain.contains("[unmerge] dev-util/orphan-1.0:0 (protected: 2.0)"),
+            plain.contains("[unmerge] dev-util/orphan-1.0:0 (protected: 2.0)  512.0 KiB"),
             "{plain}"
         );
         assert!(
@@ -231,13 +414,17 @@ mod tests {
             "{plain}"
         );
         assert!(
-            plain.contains("Total: 2 packages to remove (1381 installed, 1379 required; 5 world, 50 system, 122 profile)"),
+            plain.contains("Total: 2 packages to remove, 2.5 MiB freed (1381 installed, 1379 required; 5 world, 50 system, 122 profile)"),
             "{plain}"
         );
         assert!(plain.contains("Calculated in 26 ms"), "{plain}");
 
         let colored = format_plan(&plan, ANSI);
         assert!(colored.contains("\x1b[31;1munmerge\x1b[0m"), "{colored}");
+        assert!(
+            colored.contains("\x1b[32;1m2.5 MiB freed\x1b[0m"),
+            "{colored}"
+        );
         assert!(colored.contains("\x1b[36;1m@system\x1b[0m"), "{colored}");
         assert!(colored.contains("\x1b[33;1m>>>\x1b[0m"), "{colored}");
     }
@@ -254,6 +441,7 @@ mod tests {
             system_count: 20,
             profile_count: 10,
             required_count: 100,
+            total_size_bytes: 0,
             warnings: Vec::new(),
             elapsed_ms: 12,
         };
@@ -273,5 +461,45 @@ mod tests {
         let b = format_plan(&blocked, PLAIN);
         assert!(b.contains("No packages selected for removal."), "{b}");
         assert!(b.contains("pulled in by:"), "{b}");
+    }
+
+    #[test]
+    fn matches_deselect_targets_by_exact_qualified_slot_or_unambiguous_bare_name() {
+        let world: Vec<String> = [
+            "dev-util/magpie-bin",
+            "dev-build/autoconf:2.72",
+            "app-misc/foo",
+            "dev-libs/foo",
+            "app-portage/mortis-bin::locez",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let (matched, warns) = match_deselect_targets(
+            &world,
+            &[
+                "magpie-bin".into(),
+                "dev-build/autoconf:2.72".into(),
+                "=app-portage/mortis-bin-0.2.1".into(),
+                "app-misc/absent".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            matched,
+            [
+                "dev-util/magpie-bin",
+                "dev-build/autoconf:2.72",
+                "app-portage/mortis-bin::locez",
+            ]
+        );
+        assert_eq!(warns, ["target 'app-misc/absent' is not in @world"]);
+
+        let err = match_deselect_targets(&world, &["foo".into()]).unwrap_err();
+        assert!(
+            err.contains("ambiguous") && err.contains("app-misc/foo"),
+            "{err}"
+        );
     }
 }

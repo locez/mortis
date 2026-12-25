@@ -6,9 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::Candidate;
+use super::spec::{
+    complete_repo_slot, complete_repo_version, complete_vdb_slot, complete_vdb_version,
+};
 
 /// Maximum dynamic atom completions emitted per invocation.
-const MAX_ATOMS: usize = 256;
+pub(super) const MAX_ATOMS: usize = 256;
 
 /// Non-category top-level directories present in Gentoo ebuild repositories.
 const IGNORED_REPO_DIRS: &[&str] = &[
@@ -88,7 +91,7 @@ fn emit_bare(
     out
 }
 
-fn valid_slash_parts(cat_part: &str, pkg_part: &str) -> bool {
+pub(super) fn valid_slash_parts(cat_part: &str, pkg_part: &str) -> bool {
     !cat_part.is_empty()
         && cat_part != "."
         && cat_part != ".."
@@ -97,7 +100,7 @@ fn valid_slash_parts(cat_part: &str, pkg_part: &str) -> bool {
 }
 
 /// Splits a leading Gentoo version/blocker operator (`>=`, `=`, `~`, etc.).
-fn split_atom_op(cur: &str) -> (&str, &str) {
+pub(crate) fn split_atom_op(cur: &str) -> (&str, &str) {
     for op in ["!!", ">=", "<=", "=", ">", "<", "~", "!"] {
         if let Some(rest) = cur.strip_prefix(op) {
             return (op, rest);
@@ -108,7 +111,7 @@ fn split_atom_op(cur: &str) -> (&str, &str) {
 
 /// 5-tier case-insensitive matcher (`query_lower` must already be ASCII lowercase):
 /// 0 exact, 1 prefix, 2 `-`/`_` segment prefix, 3 substring, 4 subsequence (`len >= 2`).
-fn match_tier(haystack: &str, query_lower: &str) -> Option<u8> {
+pub(super) fn match_tier(haystack: &str, query_lower: &str) -> Option<u8> {
     if query_lower.is_empty() {
         return Some(0);
     }
@@ -149,7 +152,7 @@ fn is_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Splits a VDB `<pf>` directory name into `(pn, version)` per PMS 3.2.
-fn split_pf(pf: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_pf(pf: &str) -> Option<(&str, &str)> {
     for (idx, _) in pf.match_indices('-') {
         if idx > 0 && is_pms_version(&pf[idx + 1..]) {
             return Some((&pf[..idx], &pf[idx + 1..]));
@@ -202,7 +205,7 @@ fn is_pms_version(s: &str) -> bool {
 }
 
 /// Iterates non-hidden direct subdirectories of `dir` as `(name, path)`.
-fn dir_subdirs(dir: &Path) -> impl Iterator<Item = (String, PathBuf)> {
+pub(super) fn dir_subdirs(dir: &Path) -> impl Iterator<Item = (String, PathBuf)> {
     fs::read_dir(dir)
         .ok()
         .into_iter()
@@ -244,6 +247,20 @@ fn vdb_desc(versions: &[String]) -> String {
 /// Fast `< 2 ms` VDB-only completion for `mortis prune` / `-c` / `--depclean`.
 pub(super) fn complete_vdb_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
     let (op, atom) = split_atom_op(cur);
+    if let Some((cp, slot_pfx)) = atom.split_once(':')
+        && cp.contains('/')
+    {
+        return complete_vdb_slot(root, op, cp, slot_pfx);
+    }
+    if let Some((cat_part, pkg_part)) = atom.split_once('/')
+        && valid_slash_parts(cat_part, pkg_part)
+        && pkg_part.contains('-')
+    {
+        let vers = complete_vdb_version(root, op, cat_part, pkg_part);
+        if !vers.is_empty() {
+            return vers;
+        }
+    }
     let pkgs = scan_vdb_packages(root);
     if pkgs.is_empty() {
         return Vec::new();
@@ -326,6 +343,11 @@ pub(super) fn complete_repo_atoms(
     if repos.is_empty() {
         return Vec::new();
     }
+    if let Some((cp, slot_pfx)) = atom.split_once(':')
+        && cp.contains('/')
+    {
+        return complete_repo_slot(&repos, root, op, cp, slot_pfx);
+    }
     if atom.is_empty() {
         let cats: BTreeSet<String> = collect_category_dirs(&repos)
             .into_iter()
@@ -338,10 +360,17 @@ pub(super) fn complete_repo_atoms(
             .collect();
     }
 
-    let installed: HashSet<(String, String)> = scan_vdb_packages(root).into_keys().collect();
     if let Some((cat_part, pkg_part)) = atom.split_once('/') {
+        if valid_slash_parts(cat_part, pkg_part) && pkg_part.contains('-') {
+            let vers = complete_repo_version(&repos, root, op, cat_part, pkg_part);
+            if !vers.is_empty() {
+                return vers;
+            }
+        }
+        let installed: HashSet<(String, String)> = scan_vdb_packages(root).into_keys().collect();
         return complete_repo_with_slash(&repos, &installed, op, cat_part, pkg_part);
     }
+    let installed: HashSet<(String, String)> = scan_vdb_packages(root).into_keys().collect();
 
     let q = atom.to_ascii_lowercase();
     let cat_dirs = collect_category_dirs(&repos);

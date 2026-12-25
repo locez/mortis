@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::args::Output;
 use crate::output::Style;
 use crate::weave_dash::{
-    LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
+    DashMode, LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
 };
 
 /// Lines of a failed build log printed on stderr when not already in `message`.
@@ -83,6 +83,7 @@ impl Drop for TickerGuard {
 /// Builds the execution event sink and optional TTY dashboard controller.
 pub(crate) fn sink_and_dashboard(
     output: Output,
+    mode: DashMode,
     total: usize,
     max_jobs: usize,
 ) -> (Option<Arc<dyn ExecEventSink>>, Option<LiveDashboard>) {
@@ -94,7 +95,7 @@ pub(crate) fn sink_and_dashboard(
             let human = Arc::new(Human {
                 tty,
                 style: Style::stderr(),
-                state: Mutex::new(LiveState::new(total, max_jobs, Instant::now())),
+                state: Mutex::new(LiveState::new(total, max_jobs, mode, Instant::now())),
             });
             let dash = tty.then(|| LiveDashboard(Arc::clone(&human)));
             (Some(human), dash)

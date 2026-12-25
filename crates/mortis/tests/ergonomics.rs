@@ -246,7 +246,9 @@ fn upgrade_shorthand_top_level_emerge_dispatch_and_default_native_fetch() {
         String::from_utf8_lossy(&upg.stderr)
     );
     let upg_out = String::from_utf8_lossy(&upg.stdout);
+    let upg_err = String::from_utf8_lossy(&upg.stderr);
     assert!(upg_out.contains("dev-libs/delta-1.0"), "{upg_out}");
+    assert!(!upg_err.contains("Execution plan (dry-run:"), "{upg_err}");
 
     // 1b. Both explicit `--merge=native` (default) and `--merge=portage` fallback work.
     for backend in ["native", "portage"] {
@@ -297,7 +299,9 @@ fn upgrade_shorthand_top_level_emerge_dispatch_and_default_native_fetch() {
         String::from_utf8_lossy(&mm.stderr)
     );
     let mm_out = String::from_utf8_lossy(&mm.stdout);
+    let mm_err = String::from_utf8_lossy(&mm.stderr);
     assert!(mm_out.contains("dev-libs/delta-1.0"), "{mm_out}");
+    assert!(!mm_err.contains("Execution plan (dry-run:"), "{mm_err}");
 
     // 3. Default `mortis fetch` uses native solver directly without `--native` or `--`.
     let fetch = run(&[
@@ -500,4 +504,185 @@ fn prune_depclean_unmerge_refusal_and_vdb_completion_end_to_end() {
         String::from_utf8_lossy(&vdb_comp.stdout),
         "dev-util/orphan\tinstalled: 2.0\n"
     );
+
+    // 5. Slot & version completion via `__complete` honoring `--root`.
+    let slot_comp = run(&[
+        "__complete",
+        "bash",
+        "mortis",
+        "prune",
+        "--root",
+        root,
+        "dev-util/orphan:",
+    ]);
+    assert_eq!(slot_comp.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&slot_comp.stdout),
+        "dev-util/orphan:0\n"
+    );
+
+    let ver_comp = run(&[
+        "__complete",
+        "bash",
+        "mortis",
+        "prune",
+        "--root",
+        root,
+        "=dev-util/orphan-",
+    ]);
+    assert_eq!(ver_comp.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&ver_comp.stdout),
+        "=dev-util/orphan-2.0\n"
+    );
+}
+
+#[test]
+fn standalone_deselect_preview_live_mutation_completion_and_permission_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = setup_fixture(
+        "deselect-e2e",
+        "--ask",
+        &["dev-libs/delta", "app-misc/kept"],
+    );
+    let root = tmp.0.to_str().unwrap();
+    let repo_ov = format!("test={}/repo", tmp.0.display());
+
+    // 1. `--deselect -p --json` previews matched @world atoms, warns on unmatched, suppresses `--ask`.
+    let prev = run(&[
+        "--deselect",
+        "-p",
+        "--json",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "delta",
+        "app-misc/missing",
+    ]);
+    assert_eq!(
+        prev.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&prev.stderr)
+    );
+    let prev_json: serde_json::Value = serde_json::from_slice(&prev.stdout).unwrap();
+    assert_eq!(prev_json["dry_run"], true);
+    assert_eq!(
+        prev_json["deselected"],
+        serde_json::json!(["dev-libs/delta"])
+    );
+    assert_eq!(
+        prev_json["warnings"],
+        serde_json::json!(["target 'app-misc/missing' is not in @world"])
+    );
+    // Preview did not touch @world.
+    let world_before = fs::read_to_string(tmp.0.join("var/lib/portage/world")).unwrap();
+    assert!(world_before.contains("dev-libs/delta"), "{world_before}");
+
+    // 2. `--deselect` completion offers only `@world` atoms.
+    let des_comp = run(&[
+        "__complete",
+        "fish",
+        "mortis",
+        "--deselect",
+        "--root",
+        root,
+        "del",
+    ]);
+    assert_eq!(des_comp.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&des_comp.stdout),
+        "dev-libs/delta\t@world\n"
+    );
+
+    // 3. Live `--deselect` (with `--ignore-default-opts` to bypass `--ask`) removes only matched atom.
+    let live = run(&[
+        "--deselect",
+        "--ignore-default-opts",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "delta",
+    ]);
+    assert_eq!(
+        live.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let world_after = fs::read_to_string(tmp.0.join("var/lib/portage/world")).unwrap();
+    assert!(!world_after.contains("dev-libs/delta"), "{world_after}");
+    assert!(world_after.contains("app-misc/kept"), "{world_after}");
+
+    // 4. Upfront write-permission preflight fails fast BEFORE `--ask` when target is read-only
+    //    (skip only if running as root where DAC read-only bits are bypassed).
+    let ro_vdb = tmp.0.join("var/db/pkg");
+    let ro_world = tmp.0.join("var/lib/portage/world");
+    let ro_portage = tmp.0.join("var/lib/portage");
+    fs::set_permissions(&ro_vdb, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&ro_world, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&ro_portage, fs::Permissions::from_mode(0o555)).unwrap();
+    let is_unwritable = fs::OpenOptions::new().append(true).open(&ro_world).is_err();
+
+    if is_unwritable {
+        let w_ro = run(&[
+            "weave",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "dev-libs/delta",
+        ]);
+        assert_eq!(w_ro.status.code(), Some(1));
+        let w_err = String::from_utf8_lossy(&w_ro.stderr);
+        assert!(w_err.contains("insufficient permissions"), "{w_err}");
+        assert!(!w_err.contains("interactive terminal"), "{w_err}");
+
+        let p_ro = run(&["prune", "--config-root", root, "--root", root]);
+        assert_eq!(p_ro.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&p_ro.stderr).contains("insufficient permissions"),
+            "stderr: {}",
+            String::from_utf8_lossy(&p_ro.stderr)
+        );
+
+        let d_ro = run(&[
+            "--deselect",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "app-misc/kept",
+        ]);
+        assert_eq!(d_ro.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&d_ro.stderr).contains("insufficient permissions"),
+            "stderr: {}",
+            String::from_utf8_lossy(&d_ro.stderr)
+        );
+
+        // `-p` preview still succeeds cleanly on read-only root.
+        let p_ok = run(&[
+            "weave",
+            "-p",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "dev-libs/delta",
+        ]);
+        assert_eq!(p_ok.status.code(), Some(0));
+    }
+
+    // Restore permissions so TempDir Drop can clean up.
+    let _ = fs::set_permissions(&ro_portage, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&ro_world, fs::Permissions::from_mode(0o644));
+    let _ = fs::set_permissions(&ro_vdb, fs::Permissions::from_mode(0o755));
 }

@@ -27,7 +27,11 @@ pub(crate) fn render_help(topic: Option<HelpTopic>) -> String {
             );
             let _ = writeln!(
                 out,
-                "       mortis -pc / -ac [targets...] (emerge shorthand -> prune)\n"
+                "       mortis -pc / -ac [targets...] (emerge shorthand -> prune)"
+            );
+            let _ = writeln!(
+                out,
+                "       mortis --deselect <atoms...>  (remove atoms from @world)\n"
             );
             let _ = writeln!(out, "Subcommands:");
             for sub in SUBCOMMANDS {
@@ -57,6 +61,22 @@ pub(crate) fn render_help(topic: Option<HelpTopic>) -> String {
                 "\nExit status: 0 ok, 1 error/unsat, 2 usage, 3 manual fetch required\n\
                  (RESTRICT=fetch), 4 verification failure.",
             );
+        }
+        Some(HelpTopic::Deselect) => {
+            let _ = writeln!(out, "Usage: mortis --deselect [OPTIONS] <atoms...>");
+            let _ = writeln!(
+                out,
+                "\nRemove matching atoms from @world (/var/lib/portage/world) without unmerging"
+            );
+            let scope = HelpTopic::Deselect.scope();
+            render_section(&mut out, "Execution options:", Section::Weave, scope);
+            render_section(
+                &mut out,
+                "Root / output options (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):",
+                Section::Solver,
+                scope,
+            );
+            render_section(&mut out, "Common:", Section::Common, scope);
         }
         Some(t) => {
             let sub = SUBCOMMANDS.iter().find(|s| s.topic == t).unwrap();
@@ -103,6 +123,7 @@ pub(crate) fn render_help(topic: Option<HelpTopic>) -> String {
                         scope,
                     );
                 }
+                HelpTopic::Deselect => unreachable!("handled above"),
                 HelpTopic::Completions => {
                     let _ = writeln!(out, "\nShells:");
                     for &(name, desc) in SHELL_VALUES {

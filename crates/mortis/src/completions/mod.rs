@@ -7,16 +7,19 @@
 //! 5-tier fuzzy package-name ranking.
 
 mod atoms;
+mod spec;
+
+pub(crate) use atoms::{split_atom_op, split_pf};
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::args::{Shell, has_depclean_flag_str};
+use crate::args::{Shell, has_depclean_flag_str, has_standalone_deselect_str};
 use crate::flag_spec::{
-    self, BOOL_YN_VALUES, COMPLETIONS, FETCH, FLAGS, PRUNE, RESOLVE, SHELL_VALUES, SUBCOMMANDS,
-    UPGRADE, ValueKind, WEAVE,
+    self, BOOL_YN_VALUES, COMPLETIONS, DESELECT, FETCH, FLAGS, PRUNE, RESOLVE, SHELL_VALUES,
+    SUBCOMMANDS, UPGRADE, ValueKind, WEAVE,
 };
 
 /// Built-in Gentoo package sets.
@@ -106,6 +109,7 @@ enum Context {
     Weave,
     Upgrade,
     Prune,
+    Deselect,
     Resolve,
     Fetch,
     Completions,
@@ -117,6 +121,7 @@ impl Context {
             Self::Root | Self::Weave => WEAVE,
             Self::Upgrade => UPGRADE,
             Self::Prune => PRUNE,
+            Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
             Self::Completions => COMPLETIONS,
@@ -208,24 +213,36 @@ pub(crate) fn complete_words(
                 filter_pairs(SHELL_VALUES, cur)
             };
         }
-        Context::Weave | Context::Upgrade | Context::Prune | Context::Resolve | Context::Fetch => {}
+        Context::Weave
+        | Context::Upgrade
+        | Context::Prune
+        | Context::Deselect
+        | Context::Resolve
+        | Context::Fetch => {}
     }
 
     // 4. Flag completion when current token starts with `-`.
+    //    Top-level emerge shorthand (`mortis -a --des<TAB>`) offers prune/deselect flags too.
     if cur.starts_with('-') {
-        return complete_flags(scope, cur);
+        let flag_scope =
+            if ctx == Context::Weave && prev.first().is_some_and(|s| s.starts_with('-')) {
+                WEAVE | PRUNE
+            } else {
+                scope
+            };
+        return complete_flags(flag_scope, cur);
     }
 
-    // 5. Gentoo `@sets` completion.
-    if cur.starts_with('@') {
+    // 5. Gentoo `@sets` completion (except standalone `--deselect` which targets `@world` atoms).
+    if cur.starts_with('@') && ctx != Context::Deselect {
         return complete_sets(&config_root, cur);
     }
 
-    // 6. VDB-only atoms for `prune`/`-c`, or fuzzy repo atoms for other commands.
-    if ctx == Context::Prune {
-        atoms::complete_vdb_atoms(&root, cur)
-    } else {
-        atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur)
+    // 6. `@world` for `--deselect`, VDB-only for `prune`/`-c`, or fuzzy repo atoms otherwise.
+    match ctx {
+        Context::Deselect => spec::complete_world_atoms(&root, cur),
+        Context::Prune => atoms::complete_vdb_atoms(&root, cur),
+        _ => atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur),
     }
 }
 
@@ -243,6 +260,8 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         s if s.starts_with('-') => {
             if has_depclean_flag_str(prev) {
                 (Context::Prune, prev)
+            } else if has_standalone_deselect_str(prev) {
+                (Context::Deselect, prev)
             } else {
                 (Context::Weave, prev)
             }

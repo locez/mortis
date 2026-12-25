@@ -15,7 +15,9 @@
 #[path = "args_prune.rs"]
 mod prune;
 
-pub(crate) use prune::{PruneArgs, has_depclean_flag_str};
+pub(crate) use prune::{
+    DeselectArgs, PruneArgs, has_depclean_flag_str, has_standalone_deselect_str,
+};
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -134,6 +136,8 @@ pub(crate) struct WeaveArgs {
     pub(crate) request: ResolveRequest,
     /// Scheduler execution options.
     pub(crate) exec: ExecOptions,
+    /// Clean emerge `-pv` preview (`-p`/`--pretend`, distinct from `--dry-run`).
+    pub(crate) pretend: bool,
     /// Merge backend (`--merge=native|portage`, default `native`).
     pub(crate) merge_backend: MergeBackend,
     /// Prompt before executing (`-a` / `--ask`, disabled by `-p`/`--dry-run`).
@@ -177,6 +181,8 @@ pub(crate) enum Command {
     Weave(WeaveArgs),
     /// `mortis prune ...` / `mortis -c ...` / `mortis --depclean ...`
     Prune(PruneArgs),
+    /// Standalone `mortis --deselect [OPTIONS] <atoms...>`
+    Deselect(DeselectArgs),
     /// `mortis completions <fish|zsh|bash>`
     Completions(Shell),
     /// Hidden dynamic completion engine: `mortis __complete <shell> [words...]`
@@ -316,9 +322,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         return parse_complete(raw.into_iter().skip(1));
     }
     if first.to_str().is_some_and(|s| s.starts_with('-')) {
-        // Top-level emerge muscle memory: `-c`/`--depclean` -> `prune`, else -> `weave`.
+        // Top-level emerge muscle memory: `-c`/`--depclean` -> `prune`,
+        // standalone `--deselect` -> `deselect`, else -> `weave`.
         if prune::has_depclean_flag(&raw) {
             return prune::parse_prune(lexopt::Parser::from_args(raw));
+        }
+        if prune::has_standalone_deselect(&raw) {
+            return prune::parse_deselect(lexopt::Parser::from_args(raw));
         }
         return parse_weave(lexopt::Parser::from_args(raw), false);
     }
@@ -501,7 +511,7 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
         SolverParse::Version => Ok(Command::Version),
         SolverParse::Ready(mut r) => {
             r.exec.oneshot = r.request.oneshot;
-            if r.exec.dry_run {
+            if r.pretend || r.exec.dry_run {
                 r.ask = false;
             }
             if r.ask && r.output != Output::Human {
@@ -511,6 +521,7 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
                 paths: r.paths,
                 request: r.request,
                 exec: r.exec,
+                pretend: r.pretend,
                 merge_backend: r.merge_backend,
                 ask: r.ask,
                 output: r.output,
@@ -532,6 +543,7 @@ struct ParsedSolver {
     paths: NativePaths,
     request: ResolveRequest,
     exec: ExecOptions,
+    pretend: bool,
     merge_backend: MergeBackend,
     ask: bool,
     output: Output,
@@ -553,6 +565,7 @@ fn parse_solver_tokens(
     let started_as_weave = matches!(mode, SolverMode::Weave | SolverMode::Upgrade);
     let mut req = ResolveRequest::default();
     let mut exec = ExecOptions::default();
+    let mut pretend = false;
     let mut merge_backend = MergeBackend::default();
     let mut explicit = ExplicitFlags::default();
     if started_as_upgrade {
@@ -705,7 +718,7 @@ fn parse_solver_tokens(
             }
             Short('p') | Long("pretend") => {
                 if started_as_weave {
-                    exec.dry_run = true;
+                    pretend = true;
                     explicit.dry_run = true;
                 }
             }
@@ -733,6 +746,7 @@ fn parse_solver_tokens(
         paths,
         request: req,
         exec,
+        pretend,
         merge_backend,
         ask,
         output,

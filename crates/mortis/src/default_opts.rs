@@ -212,6 +212,7 @@ pub(crate) fn apply_weave_defaults(
     config: &PortageConfig,
     req: &mut ResolveRequest,
     exec: &mut ExecOptions,
+    pretend: bool,
     ask: &mut bool,
     output: Output,
     explicit: &ExplicitFlags,
@@ -222,7 +223,7 @@ pub(crate) fn apply_weave_defaults(
     let tokens = config_tokens(config);
     apply_tokens(&tokens, req, Some(exec), Some(ask), None, output, explicit);
     exec.oneshot = req.oneshot;
-    if exec.dry_run || output != Output::Human {
+    if pretend || exec.dry_run || output != Output::Human {
         *ask = false;
     }
 }
@@ -583,6 +584,7 @@ mod tests {
             &cfg,
             &mut req,
             &mut exec,
+            false,
             &mut ask,
             Output::Human,
             &ExplicitFlags::default(),
@@ -616,6 +618,7 @@ mod tests {
             &cfg,
             &mut req2,
             &mut exec2,
+            false,
             &mut ask2,
             Output::Human,
             &explicit,
@@ -641,7 +644,7 @@ mod tests {
                 dry_run: dry,
                 ..ExplicitFlags::default()
             };
-            apply_weave_defaults(&cfg, &mut req3, &mut exec3, &mut ask3, out, &exp3);
+            apply_weave_defaults(&cfg, &mut req3, &mut exec3, false, &mut ask3, out, &exp3);
             assert!(!ask3, "dry={dry} out={out:?}");
             assert_eq!(exec3.jobs, 4);
         }
@@ -654,7 +657,15 @@ mod tests {
             ignore_default_opts: true,
             ..ExplicitFlags::default()
         };
-        apply_weave_defaults(&cfg, &mut req4, &mut exec4, &mut ask4, Output::Human, &exp4);
+        apply_weave_defaults(
+            &cfg,
+            &mut req4,
+            &mut exec4,
+            false,
+            &mut ask4,
+            Output::Human,
+            &exp4,
+        );
         assert_eq!(exec4.jobs, 1);
         assert_eq!(exec4.load_average, None);
         assert!(!ask4 && !req4.getbinpkg);
@@ -675,6 +686,7 @@ mod tests {
             &cfg,
             &mut req_w,
             &mut exec_w,
+            false,
             &mut ask_w,
             Output::Human,
             &ExplicitFlags::default(),

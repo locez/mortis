@@ -38,66 +38,83 @@ pub(crate) struct PruneArgs {
     pub(crate) explicit: ExplicitFlags,
 }
 
+/// Standalone `mortis --deselect [OPTIONS] <atoms...>` options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeselectArgs {
+    /// Explicit path overrides (`--config-root`, `--root`).
+    pub(crate) paths: NativePaths,
+    /// Target atoms or bare package names to remove from `@world`.
+    pub(crate) targets: Vec<String>,
+    /// Preview only (`-p` / `--pretend` / `--dry-run`).
+    pub(crate) dry_run: bool,
+    /// Merge backend (`--merge=native|portage`, default `native`).
+    pub(crate) merge_backend: MergeBackend,
+    /// Prompt before deselecting (`-a` / `--ask`, disabled by `-p`/`--dry-run`).
+    pub(crate) ask: bool,
+    /// Emit structured JSON output.
+    pub(crate) json: bool,
+    /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
+    pub(crate) explicit: ExplicitFlags,
+}
+
+/// True if top-level tokens specify standalone `--deselect` (exact `"--deselect"`,
+/// no `=y`/`=n`, and no `-c`/`--depclean`) before any `--` separator.
+pub(crate) fn has_standalone_deselect(tokens: &[OsString]) -> bool {
+    !has_depclean_flag(tokens)
+        && scan_flag(tokens.iter().map(|s| s.to_str()), |t| t == "--deselect")
+}
+
+/// String-slice variant shared with `completions` for standalone `--deselect`.
+pub(crate) fn has_standalone_deselect_str(tokens: &[String]) -> bool {
+    !has_depclean_flag_str(tokens)
+        && scan_flag(tokens.iter().map(|s| Some(s.as_str())), |t| {
+            t == "--deselect"
+        })
+}
+
 /// True if top-level emerge-style tokens contain `-c` (standalone or clustered
 /// like `-pc`/`-pvc`/`-ac`/`-avc`) or `--depclean` before any `--` separator.
 pub(crate) fn has_depclean_flag(tokens: &[OsString]) -> bool {
+    scan_flag(tokens.iter().map(|s| s.to_str()), is_depclean_tok)
+}
+
+/// String-slice variant shared with `completions` for top-level `-c`/`--depclean`.
+pub(crate) fn has_depclean_flag_str(tokens: &[String]) -> bool {
+    scan_flag(tokens.iter().map(|s| Some(s.as_str())), is_depclean_tok)
+}
+
+fn scan_flag<'a>(
+    tokens: impl IntoIterator<Item = Option<&'a str>>,
+    pred: impl Fn(&str) -> bool,
+) -> bool {
     let mut skip_next = false;
     for raw in tokens {
         if skip_next {
             skip_next = false;
             continue;
         }
-        let Some(tok) = raw.to_str() else {
+        let Some(tok) = raw else {
             continue;
         };
         if tok == "--" {
             break;
         }
-        if tok == "--depclean" {
+        if pred(tok) {
             return true;
         }
         if takes_separate_value(tok) {
             skip_next = true;
-            continue;
-        }
-        if let Some(cluster) = tok.strip_prefix('-')
-            && !cluster.starts_with('-')
-            && !cluster.is_empty()
-            && short_cluster_has_depclean(cluster)
-        {
-            return true;
         }
     }
     false
 }
 
-/// String-slice variant shared with `completions` for top-level `-c`/`--depclean`.
-pub(crate) fn has_depclean_flag_str(tokens: &[String]) -> bool {
-    let mut skip_next = false;
-    for tok in tokens {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if tok == "--" {
-            break;
-        }
-        if tok == "--depclean" {
-            return true;
-        }
-        if takes_separate_value(tok) {
-            skip_next = true;
-            continue;
-        }
-        if let Some(cluster) = tok.strip_prefix('-')
-            && !cluster.starts_with('-')
-            && !cluster.is_empty()
-            && short_cluster_has_depclean(cluster)
-        {
-            return true;
-        }
+fn is_depclean_tok(tok: &str) -> bool {
+    if tok == "--depclean" {
+        return true;
     }
-    false
+    tok.strip_prefix('-')
+        .is_some_and(|c| !c.starts_with('-') && !c.is_empty() && short_cluster_has_depclean(c))
 }
 
 fn short_cluster_has_depclean(cluster: &str) -> bool {
@@ -219,6 +236,78 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
         merge_backend,
         ask,
         output,
+        explicit,
+    }))
+}
+
+pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut paths = NativePaths::default();
+    let mut targets = Vec::new();
+    let mut dry_run = false;
+    let mut merge_backend = MergeBackend::default();
+    let mut ask = false;
+    let mut json = false;
+    let mut explicit = ExplicitFlags::default();
+
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Deselect))),
+            Short('V') | Long("version") => return Ok(Command::Version),
+            Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
+            Long("deselect") => {
+                if parser.optional_value().is_some() {
+                    return Err(
+                        "standalone --deselect does not accept =y|n (use with -c/--depclean)"
+                            .into(),
+                    );
+                }
+            }
+            Long("ignore-default-opts") => explicit.ignore_default_opts = true,
+            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
+            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("json") => json = true,
+            Short('a') => {
+                ask = true;
+                explicit.ask = true;
+            }
+            Long("ask") => {
+                ask = opt_yes_no(&mut parser, "ask")?;
+                explicit.ask = true;
+            }
+            Short('p') | Long("pretend") | Long("dry-run") => {
+                dry_run = true;
+                explicit.dry_run = true;
+            }
+            Long("merge") => {
+                merge_backend = parse_merge_backend(&parser.value()?)?;
+            }
+            Short('v' | 'q') | Long("verbose" | "quiet") => {}
+            Value(target) => {
+                let target = target
+                    .into_string()
+                    .map_err(|_| lexopt::Error::from("target must be valid UTF-8"))?;
+                targets.push(target);
+            }
+            _ => return Err(arg.unexpected()),
+        }
+    }
+
+    if dry_run {
+        ask = false;
+    }
+    if ask && json {
+        return Err("--ask cannot be combined with --json/--ndjson".into());
+    }
+    if targets.is_empty() {
+        return Err("nothing to deselect: give package atoms from @world".into());
+    }
+    Ok(Command::Deselect(DeselectArgs {
+        paths,
+        targets,
+        dry_run,
+        merge_backend,
+        ask,
+        json,
         explicit,
     }))
 }

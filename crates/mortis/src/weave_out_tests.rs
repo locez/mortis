@@ -15,7 +15,7 @@ const ANSI: Style = Style::new(true);
 #[test]
 fn vertical_tree_dashboard_shows_progress_fetch_tree_build_tree_and_merge() {
     let t0 = Instant::now();
-    let mut s = LiveState::new(16, 4, t0);
+    let mut s = LiveState::new(16, 4, DashMode::Weave, t0);
 
     // 6 merged packages
     for i in 0..6 {
@@ -269,7 +269,7 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
     // Verify DEC 2026 synchronized output, cursor hide/show, skip-unchanged,
     // in-place \x1b[K without pre-wipe \x1b[J, and dynamic height (4 -> 8 -> 5 -> 4).
     let now = Instant::now();
-    let mut s = LiveState::new(8, 4, now);
+    let mut s = LiveState::new(8, 4, DashMode::Weave, now);
     let mut buf = Vec::new();
     assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
     assert_eq!(s.last_lines.len(), 4);
@@ -721,7 +721,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
 
     // Multi-line elog block printed above an active 4-line TTY dashboard redraws cleanly without drift.
     let now = Instant::now();
-    let mut s = LiveState::new(1, 2, now);
+    let mut s = LiveState::new(1, 2, DashMode::Weave, now);
     let mut buf = Vec::new();
     assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
     assert_eq!(s.last_lines.len(), 4);
@@ -739,4 +739,55 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     assert!(out.ends_with("\x1b[K\x1b[?2026l"), "{out:?}");
     assert!(!out.contains("\x1b[0A"), "{out:?}");
     assert_eq!(s.last_lines.len(), 4);
+}
+
+#[test]
+fn prune_mode_renders_compact_two_line_unmerge_dashboard() {
+    let t0 = Instant::now();
+    let mut s = LiveState::new(7, 1, DashMode::Prune, t0);
+    let item = ExecItemReport {
+        kind: ActionKind::Uninstall,
+        cpv: "dev-util/old-1.0".into(),
+        slot: "0".into(),
+        outcome: ExecItemOutcome::Unmerged,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 40,
+        message: None,
+    };
+    s.apply(&ExecEvent::UnmergeFinished { item: &item }, t0);
+    s.apply(
+        &ExecEvent::MergeStarted {
+            cpv: "dev-build/autoconf-2.72-r7",
+        },
+        t0 + Duration::from_secs(1),
+    );
+    let now = t0 + Duration::from_millis(1400);
+
+    let plain = dashboard_lines(&s, now, PLAIN, 100);
+    assert_eq!(plain.len(), 2, "{plain:#?}");
+    assert!(plain[0].contains(" 1/7 unmerged"), "{}", plain[0]);
+    assert!(!plain[0].contains(" merged"), "{}", plain[0]);
+    assert_eq!(
+        plain[1],
+        "Unmerge  unmerging dev-build/autoconf-2.72-r7 (0.4s)"
+    );
+
+    let colored = dashboard_lines(&s, now, ANSI, 100);
+    assert_eq!(colored.len(), 2);
+    assert!(
+        colored[0].contains("\x1b[35;1m 1/7 unmerged\x1b[0m"),
+        "{}",
+        colored[0]
+    );
+    assert!(
+        colored[1].contains("\x1b[35;1mUnmerge\x1b[0m"),
+        "{}",
+        colored[1]
+    );
+    assert!(
+        colored[1].contains("\x1b[35;1munmerging\x1b[0m"),
+        "{}",
+        colored[1]
+    );
 }

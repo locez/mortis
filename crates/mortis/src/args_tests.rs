@@ -32,6 +32,13 @@ fn prune(line: &str) -> Result<PruneArgs, String> {
     }
 }
 
+fn deselect(line: &str) -> Result<DeselectArgs, String> {
+    match parse_line(line)? {
+        Command::Deselect(a) => Ok(a),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn probe(args: &[&str]) -> PlanInput {
     PlanInput::Probe(args.iter().map(OsString::from).collect())
 }
@@ -218,22 +225,26 @@ fn weave_parses_solver_and_execution_flags() {
     assert!(w.request.update && w.request.deep && w.request.newuse);
     assert_eq!(w.request.targets, ["@world"]);
 
-    // `-p` / `--dry-run` disables `--ask`; `--` separates weave flags from emerge solver flags.
+    // `-p` / `--pretend` sets `pretend` (clean preview) without `exec.dry_run`,
+    // while `--dry-run` sets `exec.dry_run` (full execution schedule). Both disable `--ask`.
     let dry = weave("weave -ap --ndjson -- -uDN @system").unwrap();
-    assert!(dry.exec.dry_run && !dry.ask && dry.output == Output::Ndjson);
+    assert!(dry.pretend && !dry.exec.dry_run && !dry.ask && dry.output == Output::Ndjson);
     assert!(dry.request.update && dry.request.deep && dry.request.newuse);
     assert_eq!(dry.request.targets, ["@system"]);
 
+    let expl_dry = weave("weave -a --dry-run @world").unwrap();
+    assert!(expl_dry.exec.dry_run && !expl_dry.pretend && !expl_dry.ask);
+
     // `-p` and `-a` after `--` must still be honored (never silently start a live merge!).
     let post_pretend = weave("weave -- -pv @world").unwrap();
-    assert!(post_pretend.exec.dry_run && !post_pretend.ask);
+    assert!(post_pretend.pretend && !post_pretend.exec.dry_run && !post_pretend.ask);
     assert_eq!(post_pretend.request.targets, ["@world"]);
 
     let post_ask = weave("weave -- -auDN @world").unwrap();
-    assert!(post_ask.ask && !post_ask.exec.dry_run && post_ask.request.update);
+    assert!(post_ask.ask && !post_ask.pretend && !post_ask.exec.dry_run && post_ask.request.update);
 
     let post_both = weave("weave -- -apv @world").unwrap();
-    assert!(post_both.exec.dry_run && !post_both.ask);
+    assert!(post_both.pretend && !post_both.exec.dry_run && !post_both.ask);
 
     // `--ask=y|n` and all `-j4`/`-j 4`/`--jobs=4`/`--jobs 4` forms work.
     let ask_no = weave("weave --ask=n -j 6 --ignore-default-opts @world").unwrap();
@@ -247,11 +258,15 @@ fn weave_parses_solver_and_execution_flags() {
     assert!(upg.request.update && upg.request.deep && upg.request.newuse);
     assert_eq!(upg.merge_backend, MergeBackend::Native);
     assert_eq!(upg.request.targets, ["@world"]);
-    assert!(!upg.exec.dry_run && !upg.ask);
+    assert!(!upg.pretend && !upg.exec.dry_run && !upg.ask);
 
     let upg_g = weave("upgrade -p -G -j 8 @profile").unwrap();
     assert!(
-        upg_g.exec.dry_run && !upg_g.ask && upg_g.request.usepkgonly && upg_g.request.getbinpkg
+        upg_g.pretend
+            && !upg_g.exec.dry_run
+            && !upg_g.ask
+            && upg_g.request.usepkgonly
+            && upg_g.request.getbinpkg
     );
     assert_eq!(upg_g.exec.jobs, 8);
     assert_eq!(upg_g.request.targets, ["@profile"]);
@@ -259,7 +274,8 @@ fn weave_parses_solver_and_execution_flags() {
     // Top-level emerge muscle memory (`mortis -pvuDN @world`, `mortis -auDNG @world`).
     let mm_pv = weave("-pvuDN @world").unwrap();
     assert!(
-        mm_pv.exec.dry_run
+        mm_pv.pretend
+            && !mm_pv.exec.dry_run
             && !mm_pv.ask
             && mm_pv.request.update
             && mm_pv.request.deep
@@ -365,7 +381,7 @@ fn prune_depclean_shorthands_and_unmerge_refusal() {
 
     // `--config-root /tmp/-c` must NOT falsely trigger depclean mode.
     let cr_weave = weave("--config-root /tmp/-c -pv @world").unwrap();
-    assert!(cr_weave.exec.dry_run);
+    assert!(cr_weave.pretend && !cr_weave.exec.dry_run);
 
     // Intentional safe refusal of `-C` / `--unmerge` everywhere.
     for bad in [
@@ -399,10 +415,55 @@ fn prune_depclean_shorthands_and_unmerge_refusal() {
 }
 
 #[test]
+fn standalone_deselect_parses_options_and_rejects_invalid_forms() {
+    let basic = deselect("--deselect app-misc/foo").unwrap();
+    assert_eq!(basic.targets, ["app-misc/foo"]);
+    assert!(!basic.dry_run && !basic.ask && !basic.json);
+    assert_eq!(basic.merge_backend, MergeBackend::Native);
+
+    let ask_bare = deselect("-a --deselect --merge=portage magpie-bin dev-libs/bar").unwrap();
+    assert!(ask_bare.ask && !ask_bare.dry_run && ask_bare.explicit.ask);
+    assert_eq!(ask_bare.merge_backend, MergeBackend::Portage);
+    assert_eq!(ask_bare.targets, ["magpie-bin", "dev-libs/bar"]);
+
+    let preview =
+        deselect("-ap --deselect --json --root /mnt --config-root /cr app-misc/foo").unwrap();
+    assert!(preview.dry_run && !preview.ask && preview.json);
+    assert_eq!(preview.paths.root.as_deref(), Some("/mnt".as_ref()));
+    assert_eq!(preview.paths.config_root.as_deref(), Some("/cr".as_ref()));
+
+    assert_eq!(
+        parse_line("--deselect --help").unwrap(),
+        Command::Help(Some(HelpTopic::Deselect))
+    );
+
+    // `-c --deselect=n` stays `Command::Prune`, not `Command::Deselect`.
+    let pc_des = prune("-c --deselect=n app-misc/foo").unwrap();
+    assert!(!pc_des.request.deselect);
+    // `--config-root /tmp/--deselect` must NOT falsely trigger deselect mode.
+    let cr_w = weave("--config-root /tmp/--deselect -pv @world").unwrap();
+    assert!(cr_w.pretend);
+
+    for (line, needle) in [
+        ("--deselect", "nothing to deselect"),
+        ("--deselect --ask --json app-misc/foo", "cannot be combined"),
+        ("--deselect -C app-misc/foo", "intentionally omitted"),
+        ("--deselect=y app-misc/foo", "deselect"),
+        (
+            "--deselect --deselect=n app-misc/foo",
+            "does not accept =y|n",
+        ),
+    ] {
+        let err = parse_line(line).unwrap_err();
+        assert!(err.contains(needle), "{line:?}: {err}");
+    }
+}
+
+#[test]
 fn help_and_version() {
     use crate::flag_spec::{
-        COMPLETIONS, FETCH, FLAGS, HelpTopic, PRUNE, RESOLVE, SUBCOMMANDS, UPGRADE, ValueKind,
-        WEAVE, render_help,
+        COMPLETIONS, DESELECT, FETCH, FLAGS, HelpTopic, PRUNE, RESOLVE, SUBCOMMANDS, UPGRADE,
+        ValueKind, WEAVE, render_help,
     };
 
     assert_eq!(parse_line("--help").unwrap(), Command::Help(None));
@@ -482,6 +543,8 @@ fn help_and_version() {
     assert!(render_help(Some(HelpTopic::Prune)).contains("--dynamic-deps=y|n"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--exclude"));
     assert!(top.contains("mortis -pc / -ac"));
+    assert!(top.contains("mortis --deselect <atoms...>"));
+    assert!(render_help(Some(HelpTopic::Deselect)).contains("Usage: mortis --deselect"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Completions)).contains("fish"));
@@ -506,10 +569,14 @@ fn help_and_version() {
         (WEAVE, "weave", true),
         (UPGRADE, "upgrade", false),
         (PRUNE, "prune", false),
+        (DESELECT, "--deselect", true),
         (FETCH, "fetch", true),
         (COMPLETIONS, "completions", false),
     ] {
         for flag in FLAGS.iter().filter(|f| (f.scopes & scope) != 0) {
+            if scope == DESELECT && flag.long == "deselect" {
+                continue;
+            }
             let mut tokens_to_test = vec![format!("--{}", flag.long)];
             if let Some(sh) = flag.short {
                 tokens_to_test.push(format!("-{sh}"));

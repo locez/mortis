@@ -34,6 +34,7 @@ sudo mortis upgrade           # upgrade @world (weave -uDN @world)
 sudo mortis upgrade -G        # upgrade @world using remote binpkgs only
 mortis -pc                    # safe depclean preview (alias: mortis prune -p)
 sudo mortis -ac <pkg>         # safely remove pkg & deselect from @world (alias: mortis prune -a <pkg>)
+sudo mortis -a --deselect <pkg> # remove atom from @world without unmerging
 mortis resolve -uDN @world    # read-only dependency plan (--json supported)
 mortis fetch -uDN @world      # concurrent distfile & binpkg prefetcher
 mortis --help                 # or `mortis <cmd> --help` for full options

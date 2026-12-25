@@ -603,22 +603,23 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
     let tmp = setup_native_fixture("weave-dry", None);
     let root = tmp.0.to_str().unwrap();
     let repo_ov = format!("test={}/repo", tmp.0.display());
-
-    // 1. Human dry-run shows both resolve preview (stdout) and execution plan (stderr).
-    let human = run(
-        &[
-            "weave",
-            "--dry-run",
+    let run_w = |extra: &[&str], target: &str| {
+        let mut args = vec!["weave"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
             "--config-root",
             root,
             "--root",
             root,
             "--repo-override",
             &repo_ov,
-            "app-misc/alpha",
-        ],
-        None,
-    );
+            target,
+        ]);
+        run(&args, None)
+    };
+
+    // 1. Human dry-run shows both resolve preview (stdout) and execution plan (stderr).
+    let human = run_w(&["--dry-run"], "app-misc/alpha");
     assert_eq!(
         human.status.code(),
         Some(0),
@@ -637,22 +638,25 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
     );
     assert!(!stderr.contains("[merge-wait]"), "{stderr}");
 
-    // 2. JSON dry-run emits valid ExecReport with Planned items and barriers.
-    let json_out = run(
-        &[
-            "weave",
-            "-p",
-            "--json",
-            "--config-root",
-            root,
-            "--root",
-            root,
-            "--repo-override",
-            &repo_ov,
-            "app-misc/alpha",
-        ],
-        None,
+    // 1b. `-p` / `--pretend` renders clean resolve preview without the execution-plan tail,
+    //     and `-p --json` emits the ResolvePlan JSON directly.
+    let pretend_human = run_w(&["-p"], "app-misc/alpha");
+    assert_eq!(pretend_human.status.code(), Some(0));
+    let p_out = String::from_utf8_lossy(&pretend_human.stdout);
+    let p_err = String::from_utf8_lossy(&pretend_human.stderr);
+    assert!(
+        p_out.contains("[ebuild  N   ] app-misc/alpha-1.0"),
+        "{p_out}"
     );
+    assert!(!p_err.contains("Execution plan (dry-run:"), "{p_err}");
+    let pretend_json = run_w(&["-p", "--json"], "app-misc/alpha");
+    assert_eq!(pretend_json.status.code(), Some(0));
+    let p_plan =
+        ResolvePlan::from_json(std::str::from_utf8(&pretend_json.stdout).unwrap()).unwrap();
+    assert_eq!(p_plan.actions.len(), 4);
+
+    // 2. JSON dry-run emits valid ExecReport with Planned items and barriers.
+    let json_out = run_w(&["--dry-run", "--json"], "app-misc/alpha");
     assert_eq!(json_out.status.code(), Some(0));
     let report = ExecReport::from_json(std::str::from_utf8(&json_out.stdout).unwrap()).unwrap();
     assert!(report.dry_run && report.is_success());
@@ -668,21 +672,7 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
     assert!(report.items.iter().all(|i| !i.barrier));
 
     // 3. NDJSON dry-run streams events ending with the final report event.
-    let ndjson_out = run(
-        &[
-            "weave",
-            "--dry-run",
-            "--ndjson",
-            "--config-root",
-            root,
-            "--root",
-            root,
-            "--repo-override",
-            &repo_ov,
-            "app-misc/alpha",
-        ],
-        None,
-    );
+    let ndjson_out = run_w(&["--dry-run", "--ndjson"], "app-misc/alpha");
     assert_eq!(ndjson_out.status.code(), Some(0));
     let lines: Vec<Value> = String::from_utf8(ndjson_out.stdout)
         .unwrap()
@@ -693,41 +683,13 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
     assert_eq!(lines.last().unwrap()["report"]["summary"]["planned"], 4);
 
     // 4. UNSAT under weave exits 1 with structured JSON ResolvePlan.
-    let unsat = run(
-        &[
-            "weave",
-            "--dry-run",
-            "--json",
-            "--config-root",
-            root,
-            "--root",
-            root,
-            "--repo-override",
-            &repo_ov,
-            "app-misc/nope",
-        ],
-        None,
-    );
+    let unsat = run_w(&["--dry-run", "--json"], "app-misc/nope");
     assert_eq!(unsat.status.code(), Some(1));
     let plan = ResolvePlan::from_json(std::str::from_utf8(&unsat.stdout).unwrap()).unwrap();
     assert_eq!(plan.status, ResolveStatus::Unsat);
 
     // 4b. UNSAT under weave --ndjson emits a single valid NDJSON line.
-    let unsat_nd = run(
-        &[
-            "weave",
-            "--dry-run",
-            "--ndjson",
-            "--config-root",
-            root,
-            "--root",
-            root,
-            "--repo-override",
-            &repo_ov,
-            "app-misc/nope",
-        ],
-        None,
-    );
+    let unsat_nd = run_w(&["--dry-run", "--ndjson"], "app-misc/nope");
     assert_eq!(unsat_nd.status.code(), Some(1));
     let nd_text = String::from_utf8(unsat_nd.stdout).unwrap();
     let nd_lines: Vec<&str> = nd_text.lines().collect();
@@ -737,20 +699,7 @@ fn weave_dry_run_human_json_ndjson_unsat_and_ask_guard() {
     assert_eq!(nd_val["plan"]["status"], "unsat");
 
     // 5. `--ask` refuses to proceed without an interactive TTY.
-    let non_tty = run(
-        &[
-            "weave",
-            "--ask",
-            "--config-root",
-            root,
-            "--root",
-            root,
-            "--repo-override",
-            &repo_ov,
-            "app-misc/alpha",
-        ],
-        None,
-    );
+    let non_tty = run_w(&["--ask"], "app-misc/alpha");
     assert_eq!(non_tty.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&non_tty.stderr).contains("interactive terminal"),

@@ -108,9 +108,20 @@ pub(crate) struct ActiveBuild {
     pub(crate) started_at: Instant,
 }
 
+/// Live TTY dashboard layout mode (`Weave`: 4+ lines; `Prune`: 2 lines).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DashMode {
+    /// Full 4+ line dashboard (`Progress`, `Fetch`, `Build`, `Merge`).
+    #[default]
+    Weave,
+    /// Compact 2-line dashboard (`Progress` unmerged count + `Unmerge` row).
+    Prune,
+}
+
 /// Live state tracked for the vertical-tree TTY dashboard.
 #[derive(Debug)]
 pub(crate) struct LiveState {
+    pub(crate) mode: DashMode,
     pub(crate) total: usize,
     pub(crate) max_jobs: usize,
     pub(crate) started_at: Instant,
@@ -127,8 +138,9 @@ pub(crate) struct LiveState {
 }
 
 impl LiveState {
-    pub(crate) fn new(total: usize, max_jobs: usize, now: Instant) -> Self {
+    pub(crate) fn new(total: usize, max_jobs: usize, mode: DashMode, now: Instant) -> Self {
         Self {
+            mode,
             total,
             max_jobs: max_jobs.max(1),
             started_at: now,
@@ -377,6 +389,12 @@ pub(crate) fn dashboard_lines(
     cols: usize,
 ) -> Vec<String> {
     let limit = cols.saturating_sub(1);
+    if s.mode == DashMode::Prune {
+        return vec![
+            clip_ansi(&progress_line(s, now, style), limit),
+            clip_ansi(&merge_line(s, now, style), limit),
+        ];
+    }
     let mut lines = Vec::with_capacity(4 + s.active_files.len() + s.building.len());
     lines.push(clip_ansi(&progress_line(s, now, style), limit));
     push_fetch_lines(&mut lines, s, now, style, limit);
@@ -416,12 +434,6 @@ fn progress_line(s: &LiveState, now: Instant, style: Style) -> String {
         style.paint("2", &"░".repeat(BAR_WIDTH - filled))
     );
     let width = s.total.to_string().len().max(2);
-    let count_str = format!("{merged:>width$}/{} merged", s.total);
-    let merged_col = if merged > 0 {
-        style.paint("32;1", &count_str)
-    } else {
-        count_str
-    };
     let failed_text = format!("{failed} failed");
     let failed_col = if failed > 0 {
         style.paint("31;1", &failed_text)
@@ -429,10 +441,27 @@ fn progress_line(s: &LiveState, now: Instant, style: Style) -> String {
         style.paint("2", &failed_text)
     };
     let sep = style.paint("2", "  |  ");
-    let mut parts = vec![merged_col];
-    if unmerged > 0 {
-        parts.push(style.paint("35;1", &format!("{unmerged} unmerged")));
-    }
+    let mut parts = if s.mode == DashMode::Prune {
+        let count_str = format!("{unmerged:>width$}/{} unmerged", s.total);
+        let unmerged_col = if unmerged > 0 {
+            style.paint("35;1", &count_str)
+        } else {
+            count_str
+        };
+        vec![unmerged_col]
+    } else {
+        let count_str = format!("{merged:>width$}/{} merged", s.total);
+        let merged_col = if merged > 0 {
+            style.paint("32;1", &count_str)
+        } else {
+            count_str
+        };
+        let mut p = vec![merged_col];
+        if unmerged > 0 {
+            p.push(style.paint("35;1", &format!("{unmerged} unmerged")));
+        }
+        p
+    };
     if skipped > 0 {
         parts.push(style.paint("33;1", &format!("{skipped} skipped")));
     }
@@ -573,13 +602,22 @@ fn push_build_lines(
 }
 
 fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
-    let pfx = row_label("Merge", "32;1", style);
+    let (pfx, verb, verb_code, cpv_code) = if s.mode == DashMode::Prune {
+        (
+            row_label("Unmerge", "35;1", style),
+            "unmerging",
+            "35;1",
+            "35",
+        )
+    } else {
+        (row_label("Merge", "32;1", style), "merging", "32;1", "32")
+    };
     if let Some((cpv, since)) = &s.merging {
         let secs = now.saturating_duration_since(*since).as_secs_f64();
         return format!(
             "{pfx}{} {} {}",
-            style.paint("32;1", "merging"),
-            style.paint("32", cpv),
+            style.paint(verb_code, verb),
+            style.paint(cpv_code, cpv),
             style.paint("2", &format!("({secs:.1}s)"))
         );
     }

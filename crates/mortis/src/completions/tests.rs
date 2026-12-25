@@ -303,3 +303,207 @@ fn completes_fuzzy_repo_atoms_sets_and_vdb_prune_targets() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn completes_slots_versions_and_world_deselect_atoms() {
+    let dir = std::env::temp_dir().join(format!("mortis-comp-spec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let repos_dir = dir.join("etc/portage/repos.conf");
+    let repo_a = dir.join("repos/gentoo");
+    let repo_b = dir.join("repos/overlay");
+    let vdb = dir.join("var/db/pkg");
+    let world_dir = dir.join("var/lib/portage");
+    fs::create_dir_all(&repos_dir).unwrap();
+    fs::create_dir_all(&world_dir).unwrap();
+    fs::write(
+        repos_dir.join("repos.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = gentoo\n[gentoo]\nlocation = {}\n[overlay]\nlocation = {}\n",
+            repo_a.display(),
+            repo_b.display()
+        ),
+    )
+    .unwrap();
+
+    // Repo A: md5-cache for autoconf (2.72-r7 slot 2.72, 2.73-r2 slot 2.73) and zlib (1.3.1 slot 0/1)
+    // plus ebuild-only fallback for dev-libs/foo (1.0_rc1, 1.0, 1.0_p1).
+    let ac_dir = repo_a.join("dev-build/autoconf");
+    let ac_cache = repo_a.join("metadata/md5-cache/dev-build");
+    let zl_dir = repo_a.join("sys-libs/zlib");
+    let zl_cache = repo_a.join("metadata/md5-cache/sys-libs");
+    let foo_dir = repo_a.join("dev-libs/foo");
+    let mag_dir = repo_b.join("dev-util/magpie-bin");
+    for d in [&ac_dir, &ac_cache, &zl_dir, &zl_cache, &foo_dir, &mag_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(ac_dir.join("autoconf-2.72-r7.ebuild"), "SLOT=\"2.72\"\n").unwrap();
+    fs::write(ac_dir.join("autoconf-2.73-r2.ebuild"), "SLOT=\"2.73\"\n").unwrap();
+    fs::write(ac_cache.join("autoconf-2.72-r7"), "EAPI=8\nSLOT=2.72\n").unwrap();
+    fs::write(ac_cache.join("autoconf-2.73-r2"), "EAPI=8\nSLOT=2.73\n").unwrap();
+    fs::write(zl_dir.join("zlib-1.3.1.ebuild"), "SLOT=\"0/1\"\n").unwrap();
+    fs::write(zl_cache.join("zlib-1.3.1"), "EAPI=8\nSLOT=0/1\n").unwrap();
+    fs::write(foo_dir.join("foo-1.0_rc1.ebuild"), "SLOT='1'\n").unwrap();
+    fs::write(foo_dir.join("foo-1.0.ebuild"), "SLOT=\"2/2\"\n").unwrap();
+    fs::write(foo_dir.join("foo-1.0_p1.ebuild"), "SLOT=2/3\n").unwrap();
+    fs::write(mag_dir.join("magpie-bin-0.1.6465.ebuild"), "SLOT=\"0\"\n").unwrap();
+    fs::write(mag_dir.join("magpie-bin-0.2.0.ebuild"), "SLOT=\"0\"\n").unwrap();
+
+    // VDB entries (autoconf 2.72-r7 installed, magpie-bin 0.1.6465 installed, zlib 1.3.1 slot 0/1).
+    for (cat, pf, slot) in [
+        ("dev-build", "autoconf-2.72-r7", "2.72"),
+        ("dev-util", "magpie-bin-0.1.6465", "0"),
+        ("sys-libs", "zlib-1.3.1", "0/1"),
+    ] {
+        let p = vdb.join(cat).join(pf);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("SLOT"), format!("{slot}\n")).unwrap();
+    }
+
+    // @world contains only a subset of packages.
+    fs::write(
+        world_dir.join("world"),
+        "dev-util/magpie-bin\ndev-build/autoconf:2.72\nsys-apps/ripgrep\n",
+    )
+    .unwrap();
+
+    // 1. Slot completion on VDB (`prune` / `-ac`) and repos (`weave`).
+    let vdb_slots = complete_words(
+        &vec_s(&["mortis", "prune", "dev-build/autoconf:"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&vdb_slots), ["dev-build/autoconf:2.72"]);
+    assert_eq!(vdb_slots[0].desc, "installed: 2.72-r7");
+
+    let repo_slots = complete_words(
+        &vec_s(&["mortis", "weave", "dev-build/autoconf:2."]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(
+        values(&repo_slots),
+        ["dev-build/autoconf:2.73", "dev-build/autoconf:2.72"]
+    );
+    assert!(repo_slots[1].desc.contains("[installed]"), "{repo_slots:?}");
+
+    // Ebuild SLOT= fallback (no md5-cache for dev-libs/foo): main slots on `:`, subslots on `:2/`.
+    let ebuild_slots = complete_words(
+        &vec_s(&["mortis", "weave", "dev-libs/foo:"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&ebuild_slots), ["dev-libs/foo:2", "dev-libs/foo:1"]);
+    let ebuild_subslots = complete_words(
+        &vec_s(&["mortis", "weave", "dev-libs/foo:2/"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(
+        values(&ebuild_subslots),
+        ["dev-libs/foo:2/3", "dev-libs/foo:2/2"]
+    );
+
+    // Subslot prefix `sys-libs/zlib:0/`.
+    let subslot = complete_words(
+        &vec_s(&["mortis", "weave", "sys-libs/zlib:0/"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&subslot), ["sys-libs/zlib:0/1"]);
+
+    // 2. Version completion sorted newest PMS version first (VDB and repos).
+    let repo_vers = complete_words(
+        &vec_s(&["mortis", "weave", "=dev-libs/foo-"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(
+        values(&repo_vers),
+        [
+            "=dev-libs/foo-1.0_p1",
+            "=dev-libs/foo-1.0",
+            "=dev-libs/foo-1.0_rc1"
+        ]
+    );
+
+    let ac_vers = complete_words(
+        &vec_s(&["mortis", "weave", ">=dev-build/autoconf-2.7"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(
+        values(&ac_vers),
+        [
+            ">=dev-build/autoconf-2.73-r2",
+            ">=dev-build/autoconf-2.72-r7"
+        ]
+    );
+    assert!(ac_vers[1].desc.contains("[installed]"), "{ac_vers:?}");
+
+    let vdb_vers = complete_words(
+        &vec_s(&["mortis", "-ac", "=dev-util/magpie-bin-"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&vdb_vers), ["=dev-util/magpie-bin-0.1.6465"]);
+
+    // Disambiguation: `dev-util/magpie-` still completes package name, while `dev-util/magpie-bin-` completes versions.
+    let pkg_dash = complete_words(
+        &vec_s(&["mortis", "weave", "dev-util/magpie-"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&pkg_dash), ["dev-util/magpie-bin"]);
+    let ver_dash = complete_words(
+        &vec_s(&["mortis", "weave", "dev-util/magpie-bin-"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(
+        values(&ver_dash),
+        ["dev-util/magpie-bin-0.2.0", "dev-util/magpie-bin-0.1.6465"]
+    );
+
+    // 3. Standalone `--deselect` completes ONLY `@world` atoms (and top-level `-a --des` completes `--deselect`).
+    let top_des = complete_words(&vec_s(&["mortis", "-a", "--des"]), None, None);
+    assert_eq!(values(&top_des), ["--deselect"]);
+
+    let world_all = complete_words(
+        &vec_s(&["mortis", "--deselect", ""]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(
+        values(&world_all),
+        [
+            "dev-build/autoconf:2.72",
+            "dev-util/magpie-bin",
+            "sys-apps/ripgrep"
+        ]
+    );
+    assert_eq!(world_all[0].desc, "@world");
+
+    let world_mag = complete_words(
+        &vec_s(&["mortis", "-a", "--deselect", "mag"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&world_mag), ["dev-util/magpie-bin"]);
+
+    let world_part = complete_words(
+        &vec_s(&["mortis", "--deselect", "util/mag"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&world_part), ["dev-util/magpie-bin"]);
+
+    // Packages NOT in @world (like sys-libs/zlib) are NOT offered by `--deselect`.
+    let world_miss = complete_words(
+        &vec_s(&["mortis", "--deselect", "zlib"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert!(world_miss.is_empty(), "{world_miss:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
