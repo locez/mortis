@@ -9,7 +9,7 @@ use mortis_plan::{
     ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary,
     PlannedAction, SCHEMA_VERSION,
 };
-use mortis_pms::{Cpv, PackagePattern, Slot};
+use mortis_pms::{Cpv, DepAtom, PackagePattern, Slot, SlotDep};
 use mortis_solver::SolverData;
 use mortis_store::vdb::VdbIndex;
 use tokio::sync::{Mutex, mpsc};
@@ -188,16 +188,51 @@ fn matching_world_atom(action: &PlannedAction, targets: &[String]) -> Option<Str
     let slot = action.slot.parse::<Slot>().ok();
     for target in targets {
         let trimmed = target.trim();
-        if trimmed.is_empty() || trimmed.starts_with('@') {
+        if trimmed.is_empty() || trimmed.starts_with('@') || matches!(trimmed, "world" | "system") {
             continue;
         }
-        if let Ok(pat) = trimmed.parse::<PackagePattern>()
-            && pat.matches_pkg(&cpv, slot.as_ref(), action.repo.as_deref())
+        if let Ok(pat) = trimmed.parse::<PackagePattern>() {
+            if pat.matches_pkg(&cpv, slot.as_ref(), action.repo.as_deref()) {
+                let slot_dep = match &pat {
+                    PackagePattern::Exact(atom) => atom.slot.as_ref(),
+                    PackagePattern::Wildcard { slot, .. } => slot.as_ref(),
+                };
+                return Some(format_canonical_world_atom(&cpv, slot_dep));
+            }
+            continue;
+        }
+        if let Some(atom) = parse_bare_world_atom(trimmed, &cpv)
+            && atom.matches_pkg(&cpv, slot.as_ref(), action.repo.as_deref())
         {
-            return Some(trimmed.to_owned());
+            return Some(format_canonical_world_atom(&cpv, atom.slot.as_ref()));
         }
     }
     None
+}
+
+/// Parses a bare (category-less) target such as `ripgrep`, `python:3.13`,
+/// `mortis-bin::locez`, or `python:3.13::gentoo` against `cpv`'s category via
+/// `mortis-pms`'s authoritative `DepAtom` grammar.
+fn parse_bare_world_atom(trimmed: &str, cpv: &Cpv) -> Option<DepAtom> {
+    if trimmed.starts_with(['@', '!', '=', '<', '>', '~']) {
+        return None;
+    }
+    let split_at = trimmed.find([':', '[']).unwrap_or(trimmed.len());
+    let (pkg_name, suffix) = trimmed.split_at(split_at);
+    if pkg_name.is_empty() || pkg_name.contains('/') || pkg_name != cpv.package {
+        return None;
+    }
+    let candidate = format!("{}/{pkg_name}{suffix}", cpv.category);
+    let atom: DepAtom = candidate.parse().ok()?;
+    (atom.cpn.package == pkg_name).then_some(atom)
+}
+
+/// Formats the canonical `@world` atom (`cat/pkg` or `cat/pkg:slot`).
+fn format_canonical_world_atom(cpv: &Cpv, slot_dep: Option<&SlotDep>) -> String {
+    match slot_dep.and_then(SlotDep::slot) {
+        Some(slot) => format!("{}:{slot}", cpv.cp()),
+        None => cpv.cp(),
+    }
 }
 
 pub(super) fn default_admission_config(
@@ -237,6 +272,7 @@ pub(super) fn finish_dry_run(
                 barrier: node.barrier,
                 log_path: None,
                 elapsed_ms: 0,
+                build_elapsed_ms: None,
                 message,
             }
         })
@@ -262,6 +298,10 @@ pub(super) fn finish_dry_run(
         },
         items,
         aborted: false,
+        elogs: Vec::new(),
+        protected_files: Vec::new(),
+        preserved_libs: Vec::new(),
+        world_notices: Vec::new(),
     }
 }
 
@@ -273,5 +313,97 @@ pub(super) fn jobserver_capacity(options: &ExecOptions, data: &SolverData) -> us
         makeopts_jobs.max(1)
     } else {
         host_cores.max(options.jobs.max(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mortis_plan::ChangeKind;
+
+    fn sample_action(cpv: &str, slot: &str, repo: Option<&str>) -> PlannedAction {
+        PlannedAction {
+            kind: ActionKind::Ebuild,
+            change: ChangeKind::New,
+            cpv: cpv.to_owned(),
+            old_cpv: None,
+            old_repo: None,
+            slot: slot.to_owned(),
+            subslot: None,
+            repo: repo.map(str::to_owned),
+            binhost: None,
+            is_remote_binpkg: false,
+            build_id: None,
+            use_flags: Vec::new(),
+            download_size: 0,
+            keyword_tag: None,
+            in_world: false,
+            in_system: false,
+            defined_phases: Vec::new(),
+            ebuild_path: None,
+            deps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn matching_world_atom_handles_bare_names_slots_repos_and_sets() {
+        let rg = sample_action("sys-apps/ripgrep-14.1.1", "0", Some("gentoo"));
+        assert_eq!(
+            matching_world_atom(&rg, &["ripgrep".into()]).as_deref(),
+            Some("sys-apps/ripgrep")
+        );
+        assert_eq!(
+            matching_world_atom(&rg, &["ripgrep::gentoo".into()]).as_deref(),
+            Some("sys-apps/ripgrep")
+        );
+        assert_eq!(matching_world_atom(&rg, &["ripgrep::locez".into()]), None);
+
+        let py313 = sample_action("dev-lang/python-3.13.1", "3.13", Some("gentoo"));
+        let py312 = sample_action("dev-lang/python-3.12.8", "3.12", Some("gentoo"));
+        assert_eq!(
+            matching_world_atom(&py313, &["python:3.13".into()]).as_deref(),
+            Some("dev-lang/python:3.13")
+        );
+        assert_eq!(matching_world_atom(&py312, &["python:3.13".into()]), None);
+        assert_eq!(
+            matching_world_atom(&py313, &["python:3.13::gentoo".into()]).as_deref(),
+            Some("dev-lang/python:3.13")
+        );
+        assert_eq!(
+            matching_world_atom(&py313, &["python:3.13::locez".into()]),
+            None
+        );
+
+        let mortis_bin = sample_action("app-portage/mortis-bin-0.5.0", "0", Some("locez"));
+        assert_eq!(
+            matching_world_atom(&mortis_bin, &["mortis-bin::locez".into()]).as_deref(),
+            Some("app-portage/mortis-bin")
+        );
+        assert_eq!(
+            matching_world_atom(&mortis_bin, &["app-portage/mortis-bin::locez".into()]).as_deref(),
+            Some("app-portage/mortis-bin")
+        );
+
+        // Sets and bare "world"/"system" aliases must never be recorded as packages.
+        let world_pkg = sample_action("app-misc/world-1.0", "0", Some("gentoo"));
+        let sys_pkg = sample_action("app-misc/system-1.0", "0", Some("gentoo"));
+        let set_targets = vec![
+            "@world".into(),
+            "@system".into(),
+            "@custom".into(),
+            "world".into(),
+            "system".into(),
+        ];
+        assert_eq!(matching_world_atom(&world_pkg, &set_targets), None);
+        assert_eq!(matching_world_atom(&sys_pkg, &set_targets), None);
+        // Full `cat/pkg` atoms continue matching and canonicalizing cleanly.
+        assert_eq!(
+            matching_world_atom(&rg, &["=sys-apps/ripgrep-14.1.1".into()]).as_deref(),
+            Some("sys-apps/ripgrep")
+        );
+        assert_eq!(
+            matching_world_atom(&py313, &["dev-lang/python:3.13".into()]).as_deref(),
+            Some("dev-lang/python:3.13")
+        );
     }
 }

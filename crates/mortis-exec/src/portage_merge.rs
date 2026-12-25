@@ -15,6 +15,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use mortis_plan::{ElogEntry, PreservedLib};
 use mortis_store::config::PortageConfig;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -23,7 +24,8 @@ use tokio::task::JoinHandle;
 
 use crate::portage_runner::FAILURE_LOG_TAIL_LINES;
 use crate::seam::{
-    BinpkgMergeTask, BoxFuture, ExecError, MergeOutcome, MergeProvider, MergedSummary, StagedBuild,
+    BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
+    MergedSummary, StagedBuild,
 };
 
 /// Embedded Portage 3.0.83 merge helper script (supports single-shot & `daemon`).
@@ -285,6 +287,44 @@ impl MergeWorker {
     }
 }
 
+#[derive(Debug, Default)]
+struct HelperResponse {
+    notices: Vec<String>,
+    elogs: Vec<ElogEntry>,
+    protected_files: Vec<String>,
+    preserved_libs: Vec<PreservedLib>,
+    world_notices: Vec<String>,
+}
+
+fn parse_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
+    val.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
+    let elogs = parsed
+        .get("elogs")
+        .and_then(|v| serde_json::from_value::<Vec<ElogEntry>>(v.clone()).ok())
+        .unwrap_or_default();
+    let preserved_libs = parsed
+        .get("preserved_libs")
+        .and_then(|v| serde_json::from_value::<Vec<PreservedLib>>(v.clone()).ok())
+        .unwrap_or_default();
+    HelperResponse {
+        notices: parse_string_vec(parsed, "notices"),
+        elogs,
+        protected_files: parse_string_vec(parsed, "protected_files"),
+        preserved_libs,
+        world_notices: parse_string_vec(parsed, "world_notices"),
+    }
+}
+
 /// Serialized [`MergeProvider`] backed by Portage 3.0.83's native
 /// `dblink.merge` / `gpkg` / `unmerge` / `env_update` via a persistent
 /// embedded Python daemon.
@@ -321,7 +361,9 @@ impl PortageMergeProvider {
             obj.entry("root")
                 .or_insert_with(|| serde_json::json!(self.config.root));
         }
-        self.invoke_helper("run-phase", cpv_label, req, false).await
+        self.invoke_helper("run-phase", cpv_label, req, false)
+            .await
+            .map(|r| r.notices)
     }
 
     async fn invoke_helper(
@@ -330,7 +372,7 @@ impl PortageMergeProvider {
         cpv_label: &str,
         mut payload: serde_json::Value,
         shutdown_after: bool,
-    ) -> Result<Vec<String>, ExecError> {
+    ) -> Result<HelperResponse, ExecError> {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert(
                 "cmd".to_owned(),
@@ -392,17 +434,8 @@ impl PortageMergeProvider {
         let outcome = match parsed_res {
             Ok(parsed) => {
                 let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                let notices: Vec<String> = parsed
-                    .get("notices")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 if ok {
-                    Ok(notices)
+                    Ok(parse_helper_response(&parsed))
                 } else {
                     let err_msg = match parsed.get("error").and_then(|v| v.as_str()) {
                         Some(msg) if !msg.is_empty() => msg.to_owned(),
@@ -490,12 +523,14 @@ impl MergeProvider for PortageMergeProvider {
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });
-            let notices = self
+            let resp = self
                 .invoke_helper("merge-ebuild", &staged.cpv, payload, false)
                 .await?;
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
-                notices,
+                protected_files: resp.protected_files,
+                preserved_libs: resp.preserved_libs,
+                notices: resp.notices,
             })
         })
     }
@@ -521,12 +556,14 @@ impl MergeProvider for PortageMergeProvider {
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });
-            let notices = self
+            let resp = self
                 .invoke_helper("merge-binpkg", &task.cpv, payload, false)
                 .await?;
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
-                notices,
+                protected_files: resp.protected_files,
+                preserved_libs: resp.preserved_libs,
+                notices: resp.notices,
             })
         })
     }
@@ -544,10 +581,12 @@ impl MergeProvider for PortageMergeProvider {
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });
-            let notices = self.invoke_helper("unmerge", cpv, payload, false).await?;
+            let resp = self.invoke_helper("unmerge", cpv, payload, false).await?;
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
-                notices,
+                protected_files: resp.protected_files,
+                preserved_libs: resp.preserved_libs,
+                notices: resp.notices,
             })
         })
     }
@@ -556,7 +595,7 @@ impl MergeProvider for PortageMergeProvider {
         &'a self,
         merged: &'a [MergedSummary],
         deselect: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
+    ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
             let items: Vec<serde_json::Value> = merged
                 .iter()
@@ -575,8 +614,16 @@ impl MergeProvider for PortageMergeProvider {
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });
-            self.invoke_helper("finalize-wave", "wave", payload, true)
-                .await
+            let resp = self
+                .invoke_helper("finalize-wave", "wave", payload, true)
+                .await?;
+            Ok(FinalizeOutcome {
+                elogs: resp.elogs,
+                protected_files: resp.protected_files,
+                preserved_libs: resp.preserved_libs,
+                world_notices: resp.world_notices,
+                notices: resp.notices,
+            })
         })
     }
 }
@@ -609,5 +656,12 @@ mod tests {
         assert!(MERGE_HELPER_PY.contains("tempfile.mkdtemp"));
         assert!(MERGE_HELPER_PY.contains("\"mortis-phase\""));
         assert!(MERGE_HELPER_PY.contains("shutil.rmtree(tmp_build_dir"));
+        assert!(!MERGE_HELPER_PY.contains("emerge @preserved-rebuild"));
+        assert!(MERGE_HELPER_PY.contains("mortis weave @preserved-rebuild"));
+        assert!(MERGE_HELPER_PY.contains("\"elogs\""));
+        assert!(MERGE_HELPER_PY.contains("\"protected_files\""));
+        assert!(MERGE_HELPER_PY.contains("\"preserved_libs\""));
+        assert!(MERGE_HELPER_PY.contains("\"world_notices\""));
+        assert!(MERGE_HELPER_PY.contains("def _find_cfg_updates"));
     }
 }

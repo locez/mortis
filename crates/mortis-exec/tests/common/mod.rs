@@ -82,10 +82,11 @@ impl MockRoute {
 }
 
 use mortis_exec::{
-    BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, ExecEvent,
-    ExecEventSink, HostMetrics, HostProbe, MemSnapshot, MergeOutcome, MergeProvider, MergedSummary,
-    PsiSnapshot, StagedBuild, TmpdirSnapshot,
+    BinpkgMergeTask, BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError,
+    ExecEvent, ExecEventSink, FinalizeOutcome, HostMetrics, HostProbe, MemSnapshot, MergeOutcome,
+    MergeProvider, MergedSummary, PsiSnapshot, StagedBuild, TmpdirSnapshot,
 };
+use mortis_plan::PreservedLib;
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -127,6 +128,8 @@ pub fn action(kind: ActionKind, cpv: &str) -> PlannedAction {
         slot: "0".to_owned(),
         subslot: None,
         repo: Some("gentoo".to_owned()),
+        binhost: None,
+        is_remote_binpkg: false,
         build_id: None,
         use_flags: Vec::new(),
         download_size: 0,
@@ -260,6 +263,9 @@ impl ExecEventSink for TraceSink {
     fn event(&self, event: &ExecEvent<'_>) {
         let tag = match event {
             ExecEvent::PretendStarted { count } => format!("pretend_start:{count}"),
+            ExecEvent::PretendProgress { done, total, cpv } => {
+                format!("pretend_prog:{done}/{total}:{cpv}")
+            }
             ExecEvent::PretendFinished { .. } => "pretend_end".into(),
             ExecEvent::FetchStarted { cpv } => format!("fetch_start:{cpv}"),
             ExecEvent::FetchProgress {
@@ -269,13 +275,24 @@ impl ExecEventSink for TraceSink {
                 total,
                 done,
             } => format!("fetch_prog:{cpv}:{name}:{bytes}/{total:?}:{done}"),
+            ExecEvent::FetchRetry {
+                cpv,
+                name,
+                uri,
+                reason,
+            } => format!("fetch_retry:{cpv}:{name}:{uri}:{reason}"),
             ExecEvent::FetchFinished { cpv, ok } => format!("fetch_end:{cpv}:{ok}"),
             ExecEvent::BuildQueued { cpv } => format!("build_queued:{cpv}"),
+            ExecEvent::AdmissionStatus { reason, waiting } => match reason {
+                Some(r) => format!("admission:{r}:waiting={waiting}"),
+                None => format!("admission:clear:waiting={waiting}"),
+            },
             ExecEvent::BuildStarted {
                 cpv,
                 parallel_jobs,
                 using_jobserver,
             } => format!("build_start:{cpv}:j{parallel_jobs}:js={using_jobserver}"),
+            ExecEvent::BuildPhase { cpv, phase } => format!("build_phase:{cpv}:{phase}"),
             ExecEvent::BuildFinished { cpv, ok, .. } => format!("build_end:{cpv}:{ok}"),
             ExecEvent::BarrierWaiting { cpv, active_builds } => {
                 format!("barrier_wait:{cpv}:{active_builds}")
@@ -288,6 +305,7 @@ impl ExecEventSink for TraceSink {
             ExecEvent::UnmergeFinished { item } => {
                 format!("unmerge_end:{}:{:?}", item.cpv, item.outcome)
             }
+            ExecEvent::FinalizeStarted => "finalize_start".into(),
             ExecEvent::Notice { message } => format!("notice:{message}"),
             ExecEvent::WaveSummary {
                 merged,
@@ -309,6 +327,7 @@ pub type CpvHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub struct MockRunner {
     pub trace: Arc<TraceState>,
     pub build_delays: HashMap<String, Duration>,
+    pub build_elapsed_ms: HashMap<String, u64>,
     pub build_gates: HashMap<String, Arc<Gate>>,
     pub on_build_start: Option<CpvHook>,
     pub fail_build: HashMap<String, String>,
@@ -320,6 +339,7 @@ impl MockRunner {
         Self {
             trace,
             build_delays: HashMap::new(),
+            build_elapsed_ms: HashMap::new(),
             build_gates: HashMap::new(),
             on_build_start: None,
             fail_build: HashMap::new(),
@@ -338,11 +358,14 @@ impl BuildRunner for MockRunner {
                 .push(task.cpv.clone());
             self.trace.push(format!("pretend:{}", task.cpv));
             if let Some(msg) = self.fail_pretend.get(&task.cpv) {
-                return Err(ExecError::Build {
+                return Err(ExecError::Build(Box::new(BuildFailure {
                     cpv: task.cpv.clone(),
+                    phase: Some("pretend".into()),
+                    exit_code: Some(1),
+                    headline: Some(msg.clone()),
                     log_path: None,
                     message: msg.clone(),
-                });
+                })));
             }
             Ok(())
         })
@@ -352,6 +375,7 @@ impl BuildRunner for MockRunner {
         &'a self,
         task: &'a BuildTask,
         opts: &'a BuildEnv,
+        _sink: Option<Arc<dyn ExecEventSink>>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             self.trace
@@ -384,16 +408,20 @@ impl BuildRunner for MockRunner {
             }
             if let Some(msg) = self.fail_build.get(&task.cpv) {
                 self.trace.push(format!("build_fail:{}", task.cpv));
-                return Err(ExecError::Build {
+                return Err(ExecError::Build(Box::new(BuildFailure {
                     cpv: task.cpv.clone(),
+                    phase: Some("compile".into()),
+                    exit_code: Some(1),
+                    headline: Some(msg.clone()),
                     log_path: Some(PathBuf::from(format!(
                         "/tmp/{}.log",
                         task.cpv.replace('/', ":")
                     ))),
                     message: msg.clone(),
-                });
+                })));
             }
             self.trace.push(format!("build_end:{}", task.cpv));
+            let elapsed_ms = self.build_elapsed_ms.get(&task.cpv).copied().unwrap_or(1);
             Ok(StagedBuild {
                 cpv: task.cpv.clone(),
                 slot: task.slot.clone(),
@@ -401,7 +429,7 @@ impl BuildRunner for MockRunner {
                 image_dir: Some(PathBuf::from("/tmp/mock-image")),
                 build_dir: Some(PathBuf::from("/tmp/mock-builddir")),
                 log_path: None,
-                elapsed_ms: 1,
+                elapsed_ms,
             })
         })
     }
@@ -416,7 +444,9 @@ pub struct MockMerger {
     pub merge_delays: HashMap<String, Duration>,
     pub on_merge_start: Option<CpvHook>,
     pub on_merge_end: Option<CpvHook>,
-    pub finalize_notices: Vec<String>,
+    pub merge_protected_files: HashMap<String, Vec<String>>,
+    pub merge_preserved_libs: HashMap<String, Vec<PreservedLib>>,
+    pub finalize_outcome: FinalizeOutcome,
 }
 
 impl MockMerger {
@@ -426,7 +456,9 @@ impl MockMerger {
             merge_delays: HashMap::new(),
             on_merge_start: None,
             on_merge_end: None,
-            finalize_notices: Vec::new(),
+            merge_protected_files: HashMap::new(),
+            merge_preserved_libs: HashMap::new(),
+            finalize_outcome: FinalizeOutcome::default(),
         }
     }
 }
@@ -468,6 +500,16 @@ impl MergeProvider for MockMerger {
             }
             Ok(MergeOutcome {
                 elapsed_ms: 1,
+                protected_files: self
+                    .merge_protected_files
+                    .get(&staged.cpv)
+                    .cloned()
+                    .unwrap_or_default(),
+                preserved_libs: self
+                    .merge_preserved_libs
+                    .get(&staged.cpv)
+                    .cloned()
+                    .unwrap_or_default(),
                 notices: Vec::new(),
             })
         })
@@ -494,6 +536,16 @@ impl MergeProvider for MockMerger {
             self.trace.active_merges.fetch_sub(1, Ordering::SeqCst);
             Ok(MergeOutcome {
                 elapsed_ms: 1,
+                protected_files: self
+                    .merge_protected_files
+                    .get(&task.cpv)
+                    .cloned()
+                    .unwrap_or_default(),
+                preserved_libs: self
+                    .merge_preserved_libs
+                    .get(&task.cpv)
+                    .cloned()
+                    .unwrap_or_default(),
                 notices: Vec::new(),
             })
         })
@@ -519,6 +571,8 @@ impl MergeProvider for MockMerger {
             self.trace.active_merges.fetch_sub(1, Ordering::SeqCst);
             Ok(MergeOutcome {
                 elapsed_ms: 1,
+                protected_files: Vec::new(),
+                preserved_libs: Vec::new(),
                 notices: Vec::new(),
             })
         })
@@ -528,7 +582,7 @@ impl MergeProvider for MockMerger {
         &'a self,
         merged: &'a [MergedSummary],
         deselect: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
+    ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
             self.trace.finalized.lock().unwrap().push(merged.to_vec());
             self.trace
@@ -537,7 +591,7 @@ impl MergeProvider for MockMerger {
                 .unwrap()
                 .push(deselect.to_vec());
             self.trace.push("finalize_wave");
-            Ok(self.finalize_notices.clone())
+            Ok(self.finalize_outcome.clone())
         })
     }
 }

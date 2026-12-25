@@ -4,12 +4,14 @@ Protocol:
   Single-shot:
     python3 -c <script> <merge-ebuild|merge-binpkg|unmerge|finalize-wave>
     stdin:  JSON object with command parameters
-    stdout: single JSON object {"ok": bool, "notices": [str], "error": str?}
+    stdout: single JSON object {"ok": bool, "notices": [str], "error": str?,
+            "elogs": [...]?, "protected_files": [...]?, "preserved_libs": [...]?,
+            "world_notices": [...]?}
 
   Persistent daemon (warm portage import + db + bintree across an entire wave):
     python3 -c <script> daemon
     stdin:  newline-delimited JSON objects {"cmd": "...", ...} ("quit" exits 0)
-    stdout: one JSON line per request {"ok": bool, "notices": [str], "error": str?}
+    stdout: one JSON line per request with the same JSON object shape above.
 
 All Portage console chatter is redirected to stderr before importing portage
 so stdout remains strictly machine-readable JSON.
@@ -417,12 +419,13 @@ def _cmd_unmerge(portage, req):
     return True, [], None
 
 
-def _drain_elog_notices(portage):
+def _drain_elogs(portage):
     from portage.elog import mod_echo
 
     items = list(getattr(mod_echo, "_items", ()))
     mod_echo._items = []
-    notices = []
+    by_cpv = {}
+    order = []
     for _root, key, logentries, _logfile, _binary in items:
         lines = []
         for phase in portage.const.EBUILD_PHASES:
@@ -434,20 +437,24 @@ def _drain_elog_notices(portage):
                         if text:
                             lines.append(f"  * [{msgtype}] {text}")
         if lines:
-            notices.append(f"Messages for {key}:\n" + "\n".join(lines))
-    return notices
+            cpv = str(key)
+            if cpv not in by_cpv:
+                by_cpv[cpv] = []
+                order.append(cpv)
+            by_cpv[cpv].extend(lines)
+    return [{"cpv": cpv, "messages": by_cpv[cpv]} for cpv in order]
 
 
 def _cmd_finalize_wave(portage, req):
     from portage._sets import load_default_config
     from portage.util._dyn_libs.display_preserved_libs import display_preserved_libs
-    from _emerge.chk_updated_cfg_files import chk_updated_cfg_files
 
     eroot = portage.settings["EROOT"]
     trees = portage.db[eroot]
     vardb = trees["vartree"].dbapi
     settings = portage.config(clone=portage.settings)
     notices = []
+    world_notices = []
 
     portage.env_update(
         makelinks=1,
@@ -477,61 +484,93 @@ def _cmd_finalize_wave(portage, req):
                         atom = f"{ps[0]}/{ps[1]}" if ps else item["cpv"]
                     if hasattr(world_set, "add"):
                         world_set.add(atom)
-                        notices.append(f"recorded {atom} in @world")
+                        world_notices.append(f"recorded {atom} in @world")
                 for atom in deselect:
                     if atom in world_set and hasattr(world_set, "remove"):
                         world_set.remove(atom)
-                        notices.append(f"deselected {atom} from @world")
+                        world_notices.append(f"deselected {atom} from @world")
             finally:
                 if locked:
                     world_set.unlock()
 
-    notices.extend(_drain_elog_notices(portage))
+    elogs = _drain_elogs(portage)
 
+    # Structured preserved libraries (consumers run `mortis weave @preserved-rebuild`).
+    preserved_libs = []
     if vardb._plib_registry is not None:
         vardb._plib_registry.load()
         if vardb._plib_registry.hasEntries():
             display_preserved_libs(vardb, verbose=False)
             plib_map = vardb._plib_registry.getPreservedLibs()
-            owners = sorted(plib_map.keys())
-            summary = ", ".join(owners[:5])
-            if len(owners) > 5:
-                summary += f" (+{len(owners) - 5} more)"
-            notices.append(
-                f"preserved libraries detected ({summary}); run `emerge @preserved-rebuild`"
-            )
+            for owner in sorted(plib_map.keys()):
+                paths = sorted({str(p) for p in plib_map[owner] if p})
+                preserved_libs.append({"cpv": str(owner), "paths": paths})
 
     config_protect = settings.get("CONFIG_PROTECT", "").split()
-    chk_updated_cfg_files(settings["EROOT"], config_protect)
-    cfg_count = _count_cfg_updates(settings["EROOT"], config_protect)
-    if cfg_count > 0:
-        notices.append(
-            f"{cfg_count} config file(s) need updating under CONFIG_PROTECT (run `etc-update` or `dispatch-conf`)"
-        )
-    return True, notices, None
+    protected_files = _find_cfg_updates(settings["EROOT"], config_protect)
+    return True, notices, None, {
+        "elogs": elogs,
+        "protected_files": protected_files,
+        "preserved_libs": preserved_libs,
+        "world_notices": world_notices,
+    }
 
 
-def _count_cfg_updates(eroot, config_protect):
-    total = 0
-    seen = set()
-    for rel in config_protect:
-        if not rel or rel.startswith("-"):
+def _effective_config_protect(config_protect):
+    active = []
+    for tok in config_protect:
+        if not tok:
             continue
-        root_dir = os.path.join(eroot, rel.lstrip(os.sep))
-        if not os.path.isdir(root_dir):
-            continue
-        real = os.path.realpath(root_dir)
-        if real in seen:
-            continue
-        seen.add(real)
-        try:
-            for dirpath, _dirs, files in os.walk(real):
-                for fname in files:
-                    if fname.startswith("._cfg") and len(fname) > 10 and fname[9] == "_":
-                        total += 1
-        except OSError:
-            pass
-    return total
+        if tok == "-*":
+            active.clear()
+        elif tok.startswith("-"):
+            target = tok[1:].rstrip(os.sep) or os.sep
+            active = [p for p in active if (p.rstrip(os.sep) or os.sep) != target]
+        else:
+            active.append(tok)
+    return active
+
+
+def _is_cfg_update_file(fname):
+    return (
+        fname.startswith("._cfg")
+        and len(fname) > 10
+        and fname[9] == "_"
+        and not fname.endswith("~")
+        and not fname.lower().endswith(".bak")
+    )
+
+
+def _find_cfg_updates(eroot, config_protect):
+    found = set()
+    seen_dirs = set()
+    for rel in _effective_config_protect(config_protect):
+        target = os.path.join(eroot, rel.lstrip(os.sep))
+        if os.path.isdir(target):
+            real = os.path.realpath(target)
+            if real in seen_dirs:
+                continue
+            seen_dirs.add(real)
+            try:
+                for dirpath, dirs, files in os.walk(real):
+                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                    for fname in files:
+                        if _is_cfg_update_file(fname):
+                            found.add(os.path.join(dirpath, fname))
+            except OSError:
+                pass
+        else:
+            parent, base = os.path.split(target.rstrip(os.sep))
+            if base and os.path.isdir(parent):
+                real_parent = os.path.realpath(parent)
+                suffix = f"_{base}"
+                try:
+                    for fname in os.listdir(real_parent):
+                        if _is_cfg_update_file(fname) and fname[9:] == suffix:
+                            found.add(os.path.join(real_parent, fname))
+                except OSError:
+                    pass
+    return sorted(found)
 
 
 def _read_metadata_dir(portage, meta_dir, cpv_in):
@@ -716,8 +755,15 @@ def _dispatch_one(out, portage, handlers, cmd, req):
         _flush_logs()
         _emit(out, {"ok": False, "notices": [], "error": f"unknown cmd: {cmd}"})
         return False
-    ok, notices, err = handler(portage, req)
+    res = handler(portage, req)
+    if len(res) == 4:
+        ok, notices, err, extra = res
+    else:
+        ok, notices, err = res
+        extra = None
     payload = {"ok": bool(ok), "notices": notices}
+    if extra:
+        payload.update(extra)
     if err:
         payload["error"] = err
     _flush_logs()

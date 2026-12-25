@@ -11,23 +11,37 @@ use std::sync::Arc;
 
 use mortis_fetch::{Engine as FetchEngine, EngineOptions, Transport};
 use mortis_kernel::Capabilities;
-use mortis_plan::{ExecItemReport, FetchManifest, FetchReport};
+use mortis_plan::{ElogEntry, ExecItemReport, FetchManifest, FetchReport, PreservedLib};
 
 /// Dyn-safe boxed future returned by async execution seams.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Structured diagnostic payload for [`ExecError::Build`] (boxed so
+/// `Result<_, ExecError>` stays small on the stack).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildFailure {
+    /// Package CPV.
+    pub cpv: String,
+    /// Ebuild phase detected from the build log when available (e.g.
+    /// `"compile"`, `"configure"`, `"test"`, `"pretend"`).
+    pub phase: Option<String>,
+    /// Subprocess exit code, when terminated normally with non-zero status.
+    pub exit_code: Option<i32>,
+    /// Concise error headline extracted from the build log tail (e.g.
+    /// `ERROR:`, `die`, or compiler diagnostic), if found.
+    pub headline: Option<String>,
+    /// Per-package build log path, if captured.
+    pub log_path: Option<PathBuf>,
+    /// Concise single-line failure summary (never inlines raw log tails or
+    /// repeats `log_path`).
+    pub message: String,
+}
 
 /// Execution failure returned by build, merge, or orchestration steps.
 #[derive(Debug)]
 pub enum ExecError {
     /// Subprocess or build phase failed.
-    Build {
-        /// Package CPV.
-        cpv: String,
-        /// Per-package build log path, if captured.
-        log_path: Option<PathBuf>,
-        /// Failure summary (including log tail when available).
-        message: String,
-    },
+    Build(Box<BuildFailure>),
     /// Serialized merge, unmerge, or wave finalization failed.
     Merge {
         /// Package CPV or `"wave"`.
@@ -51,18 +65,7 @@ pub enum ExecError {
 impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Build {
-                cpv,
-                log_path,
-                message,
-            } => match log_path {
-                Some(p) => write!(
-                    f,
-                    "build failed for {cpv} (log: {}): {message}",
-                    p.display()
-                ),
-                None => write!(f, "build failed for {cpv}: {message}"),
-            },
+            Self::Build(fail) => write!(f, "build failed for {}: {}", fail.cpv, fail.message),
             Self::Merge { cpv, message } => write!(f, "merge failed for {cpv}: {message}"),
             Self::Fetch { cpv, message } => write!(f, "fetch failed for {cpv}: {message}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
@@ -146,12 +149,36 @@ pub struct BinpkgMergeTask {
     pub repo: Option<String>,
 }
 
-/// Result of merging one ebuild or binpkg.
+/// Result of merging or unmerging one ebuild or binpkg.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeOutcome {
     /// Merge duration in milliseconds.
     pub elapsed_ms: u64,
-    /// Non-fatal elog/config-protect notices emitted during merge.
+    /// Exact `CONFIG_PROTECT` (`._cfgNNNN_*`) paths created during this merge.
+    pub protected_files: Vec<String>,
+    /// Preserved shared libraries recorded during this merge (for
+    /// `mortis weave @preserved-rebuild`).
+    pub preserved_libs: Vec<PreservedLib>,
+    /// Ad-hoc non-fatal notices emitted during merge (e.g. non-fatal hook warnings).
+    pub notices: Vec<String>,
+}
+
+/// Structured post-wave finalization result returned by
+/// [`MergeProvider::finalize_wave`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinalizeOutcome {
+    /// Per-package `elog`/`ewarn`/`eerror` blocks collected across the wave.
+    pub elogs: Vec<ElogEntry>,
+    /// Exact `CONFIG_PROTECT` (`._cfgNNNN_*`) paths found under protected dirs.
+    pub protected_files: Vec<String>,
+    /// Preserved shared libraries recorded for `mortis weave @preserved-rebuild`.
+    pub preserved_libs: Vec<PreservedLib>,
+    /// `@world` recording and deselection notices.
+    pub world_notices: Vec<String>,
+    /// Non-structured ad-hoc notices emitted during wave finalization (forwarded
+    /// to [`ExecEvent::Notice`]; structured `elogs`, `protected_files`,
+    /// `preserved_libs`, and `world_notices` are populated on
+    /// [`mortis_plan::ExecReport`] instead to avoid duplicate rendering).
     pub notices: Vec<String>,
 }
 
@@ -175,10 +202,14 @@ pub trait BuildRunner: Send + Sync {
     fn pretend<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>>;
 
     /// Runs `clean setup unpack prepare configure compile [test] install`.
+    ///
+    /// When `sink` is `Some`, implementations may emit live telemetry such as
+    /// [`ExecEvent::BuildPhase`] while the build is in flight.
     fn build<'a>(
         &'a self,
         task: &'a BuildTask,
         opts: &'a BuildEnv,
+        sink: Option<Arc<dyn ExecEventSink>>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>>;
 
     /// Cleans temporary build state for `task`.
@@ -208,13 +239,14 @@ pub trait MergeProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>>;
 
     /// Runs coalesced post-wave tasks (`env-update`, `ldconfig`, `@world`
-    /// record/deselect, `elog`) and returns human-readable post-wave notices
-    /// (preserved libs, `CONFIG_PROTECT`, `@world` updates, `elog` blocks).
+    /// record/deselect, `elog`) and returns structured post-wave results
+    /// (`elogs`, `protected_files`, `preserved_libs`, `world_notices`) plus any
+    /// ad-hoc non-structured `notices`.
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
         deselect: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>>;
+    ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>>;
 }
 
 /// Streaming execution progress event for [`ExecEventSink`].
@@ -224,6 +256,15 @@ pub enum ExecEvent<'a> {
     PretendStarted {
         /// Number of ebuilds declaring `pretend`.
         count: usize,
+    },
+    /// One ebuild finished `pkg_pretend` within the upfront pretend batch.
+    PretendProgress {
+        /// Number of `pkg_pretend` checks completed so far (1..=total).
+        done: usize,
+        /// Total `pkg_pretend` checks in the batch.
+        total: usize,
+        /// Package CPV that just finished `pkg_pretend`.
+        cpv: &'a str,
     },
     /// Upfront `pkg_pretend` batch finished.
     PretendFinished {
@@ -248,6 +289,18 @@ pub enum ExecEvent<'a> {
         /// True once `name` finished fetching/verifying.
         done: bool,
     },
+    /// A download attempt failed and `mortis-fetch` is retrying or failing over
+    /// to another mirror/candidate.
+    FetchRetry {
+        /// Primary owning package CPV.
+        cpv: &'a str,
+        /// Distfile filename or binpkg name.
+        name: &'a str,
+        /// Candidate URI that failed.
+        uri: &'a str,
+        /// Failure/retry reason.
+        reason: &'a str,
+    },
     /// Per-package fetch finished (all distfiles/binpkg for `cpv` resolved).
     FetchFinished {
         /// Package CPV.
@@ -260,6 +313,16 @@ pub enum ExecEvent<'a> {
         /// Package CPV.
         cpv: &'a str,
     },
+    /// Admission controller throttle status changed (emitted strictly on state
+    /// transitions: entering/changing a throttle reason or clearing to `None`).
+    AdmissionStatus {
+        /// Concise throttle reason (e.g. `"RAM 2.1 GiB free"`, `"load 29.4 > 28.0"`,
+        /// `"PSI memory"`, `"MEGA limit"`, `"tmpfs 1.2 GiB free"`), or `None` when
+        /// throttling clears.
+        reason: Option<&'a str>,
+        /// Number of ready builds currently waiting on admission gates.
+        waiting: usize,
+    },
     /// Parallel build started.
     BuildStarted {
         /// Package CPV.
@@ -268,6 +331,14 @@ pub enum ExecEvent<'a> {
         parallel_jobs: usize,
         /// True when attached to the shared FIFO jobserver pool.
         using_jobserver: bool,
+    },
+    /// Active source ebuild transitioned to a new Portage build phase.
+    BuildPhase {
+        /// Package CPV.
+        cpv: &'a str,
+        /// Phase name (`"unpack"`, `"prepare"`, `"configure"`, `"compile"`,
+        /// `"test"`, `"install"`).
+        phase: &'a str,
     },
     /// Parallel build finished.
     BuildFinished {
@@ -305,7 +376,15 @@ pub enum ExecEvent<'a> {
         /// Item outcome report.
         item: &'a ExecItemReport,
     },
-    /// Post-wave or merge notice (e.g. preserved libs, `CONFIG_PROTECT`, elog).
+    /// Coalesced post-wave finalization (`env-update`, `ldconfig`, `@world`,
+    /// `elog`) started.
+    FinalizeStarted,
+    /// Ad-hoc non-structured post-wave notice.
+    ///
+    /// Structured post-wave summaries (`elogs`, `protected_files`,
+    /// `preserved_libs`, `world_notices`) are populated directly on
+    /// [`mortis_plan::ExecReport`] rather than emitted as `Notice` events so
+    /// UI renderers present one unified end-of-run summary without duplication.
     Notice {
         /// Human-readable notice text.
         message: &'a str,

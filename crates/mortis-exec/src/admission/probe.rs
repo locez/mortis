@@ -205,10 +205,9 @@ fn existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Queries the current terminal column width of `stderr` via `TIOCGWINSZ`,
-/// returning `None` when `stderr` is not a TTY or reports zero columns.
+/// Narrowly scoped `unsafe` wrapper around `TIOCGWINSZ` on `STDERR_FILENO`.
 #[allow(unsafe_code)]
-pub fn stderr_terminal_cols() -> Option<usize> {
+fn stderr_winsize() -> Option<libc::winsize> {
     let mut ws = std::mem::MaybeUninit::<libc::winsize>::zeroed();
     // SAFETY: `TIOCGWINSZ` writes a `libc::winsize` struct into the provided
     // pointer when `ioctl` returns `0`.
@@ -217,8 +216,28 @@ pub fn stderr_terminal_cols() -> Option<usize> {
         return None;
     }
     // SAFETY: `ioctl` succeeded (`rc == 0`), so `ws` is fully initialized.
-    let ws = unsafe { ws.assume_init() };
-    (ws.ws_col > 0).then_some(ws.ws_col as usize)
+    Some(unsafe { ws.assume_init() })
+}
+
+/// Queries the current terminal column width of `stderr` via `TIOCGWINSZ`,
+/// returning `None` when `stderr` is not a TTY or reports zero columns.
+pub fn stderr_terminal_cols() -> Option<usize> {
+    stderr_winsize().and_then(|ws| (ws.ws_col > 0).then_some(ws.ws_col as usize))
+}
+
+/// Queries the current terminal row height of `stderr` via `TIOCGWINSZ`,
+/// falling back to the `LINES` environment variable when `stderr` is not a
+/// TTY or reports zero rows.
+pub fn stderr_terminal_rows() -> Option<usize> {
+    if let Some(ws) = stderr_winsize()
+        && ws.ws_row > 0
+    {
+        return Some(ws.ws_row as usize);
+    }
+    std::env::var("LINES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Narrowly scoped `unsafe` wrapper around POSIX `statvfs(3)`.
@@ -275,9 +294,12 @@ mod tests {
     }
 
     #[test]
-    fn stderr_terminal_cols_returns_none_or_positive_width() {
+    fn stderr_terminal_cols_and_rows_return_none_or_positive_size() {
         if let Some(cols) = stderr_terminal_cols() {
             assert!(cols > 0);
+        }
+        if let Some(rows) = stderr_terminal_rows() {
+            assert!(rows > 0);
         }
     }
 }

@@ -4,15 +4,18 @@
 //! `defined_phases`) and parallel source builds to
 //! `ebuild <path> clean setup unpack prepare configure compile [test] install`
 //! (**never** `ebuild merge` / `qmerge`!), capturing stdout+stderr into a
-//! per-package build log and reporting path + last 40 lines on failure.
+//! per-package build log, streaming live [`crate::ExecEvent::BuildPhase`] updates, and
+//! reporting concise phase/exit/headline diagnostics on failure without
+//! inlining raw log tails.
 //!
 //! Serialized merge types ([`PortageMergeConfig`], [`PortageMergeProvider`])
 //! live in [`crate::portage_merge`] and are re-exported here for convenience.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,11 +24,13 @@ use mortis_store::config::PortageConfig;
 use tokio::process::Command;
 
 use crate::admission::portage_tmpdir_for_pkg;
+pub use crate::build_log::{FAILURE_LOG_TAIL_LINES, append_log_note, read_log_tail};
+use crate::build_log::{PhaseWatcherGuard, extract_failure_details, format_build_failure};
 pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
-use crate::seam::{BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, StagedBuild};
-
-/// Number of trailing log lines included in [`ExecError::Build::message`].
-pub const FAILURE_LOG_TAIL_LINES: usize = 40;
+use crate::seam::{
+    BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError, ExecEventSink,
+    StagedBuild,
+};
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -160,6 +165,7 @@ impl PortageBuildRunner {
         phase_tag: &str,
         phases: &[&str],
         extra_env: &[(String, String)],
+        sink: Option<Arc<dyn ExecEventSink>>,
     ) -> Result<PathBuf, ExecError> {
         let log_path = self
             .allocate_log_path(&task.cpv, phase_tag)
@@ -186,22 +192,40 @@ impl PortageBuildRunner {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().map_err(|e| ExecError::Build {
-            cpv: task.cpv.clone(),
-            log_path: Some(log_path.clone()),
-            message: format!("failed to spawn {}: {e}", self.config.ebuild_bin.display()),
+        let mut child = cmd.spawn().map_err(|e| {
+            ExecError::Build(Box::new(BuildFailure {
+                cpv: task.cpv.clone(),
+                phase: (phase_tag == "pretend").then(|| "pretend".to_owned()),
+                exit_code: None,
+                headline: None,
+                log_path: Some(log_path.clone()),
+                message: format!("failed to spawn {}: {e}", self.config.ebuild_bin.display()),
+            }))
         })?;
         // Declared after `child` so on future drop/abort `pg_guard` signals
         // `-pgid` before `child` is dropped/reaped (immune to PID recycling).
         let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+        let watcher = (phase_tag == "build")
+            .then_some(sink)
+            .flatten()
+            .map(|s| PhaseWatcherGuard::spawn(task.cpv.clone(), log_path.clone(), s));
 
-        let status = child.wait().await.map_err(|e| ExecError::Build {
-            cpv: task.cpv.clone(),
-            log_path: Some(log_path.clone()),
-            message: format!(
-                "failed waiting on {}: {e}",
-                self.config.ebuild_bin.display()
-            ),
+        let wait_res = child.wait().await;
+        if let Some(guard) = watcher {
+            guard.stop().await;
+        }
+        let status = wait_res.map_err(|e| {
+            ExecError::Build(Box::new(BuildFailure {
+                cpv: task.cpv.clone(),
+                phase: (phase_tag == "pretend").then(|| "pretend".to_owned()),
+                exit_code: None,
+                headline: None,
+                log_path: Some(log_path.clone()),
+                message: format!(
+                    "failed waiting on {}: {e}",
+                    self.config.ebuild_bin.display()
+                ),
+            }))
         })?;
         if let Some(guard) = pg_guard.as_mut() {
             guard.disarm();
@@ -210,24 +234,18 @@ impl PortageBuildRunner {
         if status.success() {
             Ok(log_path)
         } else {
-            let tail = read_log_tail(&log_path, FAILURE_LOG_TAIL_LINES);
-            let code = status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".to_owned());
-            let message = if tail.is_empty() {
-                format!("ebuild {phase_tag} exited with status {code}")
-            } else {
-                format!(
-                    "ebuild {phase_tag} exited with status {code}\n--- last {FAILURE_LOG_TAIL_LINES} lines of {} ---\n{tail}",
-                    log_path.display()
-                )
-            };
-            Err(ExecError::Build {
+            let exit_code = status.code();
+            let (phase, headline) = extract_failure_details(&log_path, phase_tag);
+            let message =
+                format_build_failure(phase.as_deref(), phase_tag, exit_code, headline.as_deref());
+            Err(ExecError::Build(Box::new(BuildFailure {
                 cpv: task.cpv.clone(),
+                phase,
+                exit_code,
+                headline,
                 log_path: Some(log_path),
                 message,
-            })
+            })))
         }
     }
 }
@@ -266,7 +284,7 @@ impl BuildRunner for PortageBuildRunner {
                 return Ok(());
             }
             let _ = self
-                .run_ebuild_logged(task, "pretend", &["pretend"], &[])
+                .run_ebuild_logged(task, "pretend", &["pretend"], &[], None)
                 .await?;
             Ok(())
         })
@@ -276,12 +294,13 @@ impl BuildRunner for PortageBuildRunner {
         &'a self,
         task: &'a BuildTask,
         opts: &'a BuildEnv,
+        sink: Option<Arc<dyn ExecEventSink>>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
             let phases = build_phase_args(task.run_tests);
             let log_path = self
-                .run_ebuild_logged(task, "build", &phases, &opts.env_vars)
+                .run_ebuild_logged(task, "build", &phases, &opts.env_vars, sink)
                 .await?;
             let (build_dir, image_dir) = self.staged_paths(task);
             Ok(StagedBuild {
@@ -299,47 +318,49 @@ impl BuildRunner for PortageBuildRunner {
     fn clean<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
         Box::pin(async move {
             let _ = self
-                .run_ebuild_logged(task, "clean", &["clean"], &[])
+                .run_ebuild_logged(task, "clean", &["clean"], &[], None)
                 .await?;
             Ok(())
         })
     }
 }
 
-/// Reads the last `max_lines` lines from a build log file.
-pub fn read_log_tail(path: &Path, max_lines: usize) -> String {
-    let Ok(text) = fs::read_to_string(path) else {
-        return String::new();
-    };
-    tail_str(&text, max_lines)
-}
-
-fn tail_str(text: &str, max_lines: usize) -> String {
-    if max_lines == 0 {
-        return String::new();
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    let mut out = String::new();
-    for (idx, line) in lines[start..].iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
-    }
-    out
-}
-
-/// Appends a diagnostic line to a per-package log file (best-effort helper).
-pub fn append_log_note(path: &Path, line: &str) {
-    if let Ok(mut f) = fs::OpenOptions::new().append(true).open(path) {
-        let _ = writeln!(f, "{line}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seam::ExecEvent;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    fn make_fake_runner(label: &str, script: &str) -> (PathBuf, PortageBuildRunner, BuildTask) {
+        let dir = std::env::temp_dir().join(format!(
+            "mortis-runner-{label}-{}-{}",
+            std::process::id(),
+            LOG_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_bin = dir.join("fake-ebuild.sh");
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = PortageBuildRunner::new(PortageRunnerConfig {
+            ebuild_bin: fake_bin,
+            config_root: dir.join("cfg"),
+            root: dir.join("root"),
+            portage_tmpdir: dir.join("tmp"),
+            log_dir: dir.join("logs"),
+            portage_config: None,
+        });
+        let task = BuildTask {
+            cpv: "app-misc/demo-1.0".into(),
+            slot: "0".into(),
+            ebuild_path: dir.join("demo-1.0.ebuild"),
+            repo: Some("gentoo".into()),
+            defined_phases: vec!["compile".into(), "install".into()],
+            run_tests: false,
+            replacing_versions: Vec::new(),
+        };
+        (dir, runner, task)
+    }
 
     #[test]
     fn build_phase_args_never_include_merge_or_qmerge() {
@@ -357,62 +378,34 @@ mod tests {
     }
 
     #[test]
-    fn log_tail_returns_at_most_40_lines() {
-        let body: String = (1..=60).map(|i| format!("line-{i}\n")).collect();
-        let tail = tail_str(&body, FAILURE_LOG_TAIL_LINES);
-        let lines: Vec<&str> = tail.lines().collect();
-        assert_eq!(lines.len(), 40);
-        assert_eq!(lines[0], "line-21");
-        assert_eq!(lines[39], "line-60");
-    }
-
-    #[test]
     fn portage_build_runner_logs_and_tails_on_failure_with_fake_ebuild() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-runner-test-{}-{}",
+        let args_dir = std::env::temp_dir().join(format!(
+            "mortis-runner-args-{}-{}",
             std::process::id(),
             LOG_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).unwrap();
-        let fake_bin = dir.join("fake-ebuild.sh");
-        let args_record = dir.join("args.txt");
+        fs::create_dir_all(&args_dir).unwrap();
+        let args_record = args_dir.join("args.txt");
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n\
              printf 'NINJA=%s CARGO=%s\\n' \"$NINJAOPTS\" \"$CARGO_BUILD_JOBS\"\n\
              if [ \"$FAIL_BUILD\" = \"1\" ]; then\n\
-               i=1; while [ $i -le 55 ]; do echo \"err-line-$i\"; i=$((i+1)); done\n\
+               echo '>>> Unpacking source...'\n\
+               echo '>>> Compiling source in /tmp/work ...'\n\
+               i=1; while [ $i -le 50 ]; do echo \"err-line-$i\"; i=$((i+1)); done\n\
+               echo 'src/main.c:12:5: fatal error: missing.h: No such file or directory'\n\
+               echo ' * ERROR: app-misc/demo-1.0::gentoo failed (compile phase):'\n\
+               echo ' *   emake failed'\n\
                exit 1\n\
              fi\nexit 0\n",
             args_record.display()
         );
-        fs::write(&fake_bin, script).unwrap();
-        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let runner = PortageBuildRunner::new(PortageRunnerConfig {
-            ebuild_bin: fake_bin,
-            config_root: dir.join("cfg"),
-            root: dir.join("root"),
-            portage_tmpdir: dir.join("tmp"),
-            log_dir: dir.join("logs"),
-            portage_config: None,
-        });
-
+        let (dir, runner, task_no_pretend) = make_fake_runner("fail", &script);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
 
-        let task_no_pretend = BuildTask {
-            cpv: "app-misc/demo-1.0".into(),
-            slot: "0".into(),
-            ebuild_path: dir.join("demo-1.0.ebuild"),
-            repo: Some("gentoo".into()),
-            defined_phases: vec!["compile".into(), "install".into()],
-            run_tests: false,
-            replacing_versions: Vec::new(),
-        };
         // Skips subprocess when "pretend" is absent.
         rt.block_on(runner.pretend(&task_no_pretend)).unwrap();
         assert!(!args_record.exists());
@@ -426,31 +419,93 @@ mod tests {
                 ("CARGO_BUILD_JOBS".into(), "3".into()),
             ],
         };
-        let staged = rt.block_on(runner.build(&task_no_pretend, &env)).unwrap();
+        let staged = rt
+            .block_on(runner.build(&task_no_pretend, &env, None))
+            .unwrap();
         let recorded = fs::read_to_string(&args_record).unwrap();
         assert!(recorded.contains("clean setup unpack prepare configure compile install"));
         assert!(!recorded.contains("merge"));
         let log_body = fs::read_to_string(staged.log_path.unwrap()).unwrap();
         assert!(log_body.contains("NINJA=-j3 CARGO=3"));
 
-        // Failure includes log path + last 40 lines (lines 16..55, excluding line 1).
+        // Failure captures concise phase + exit_code + headline + log_path without inlining raw tail.
         let mut fail_env = env;
         fail_env.env_vars.push(("FAIL_BUILD".into(), "1".into()));
         let err = rt
-            .block_on(runner.build(&task_no_pretend, &fail_env))
+            .block_on(runner.build(&task_no_pretend, &fail_env, None))
             .unwrap_err();
-        match err {
-            ExecError::Build {
-                log_path, message, ..
-            } => {
-                assert!(log_path.is_some());
-                assert!(message.contains("err-line-55"));
-                assert!(message.contains("err-line-16"));
-                assert!(!message.contains("err-line-1\n"));
+        match &err {
+            ExecError::Build(fail) => {
+                assert_eq!(fail.phase.as_deref(), Some("compile"));
+                assert_eq!(fail.exit_code, Some(1));
+                assert_eq!(
+                    fail.headline.as_deref(),
+                    Some("src/main.c:12:5: fatal error: missing.h: No such file or directory")
+                );
+                let lp = fail.log_path.as_ref().expect("log_path present");
+                assert!(!fail.message.contains("--- last "));
+                assert!(!fail.message.contains(&lp.display().to_string()));
+                assert!(!fail.message.contains('\n'));
+                assert!(fail.message.contains("compile phase failed (exit 1)"));
+                assert!(fail.message.contains("missing.h"));
+                assert!(!err.to_string().contains(&lp.display().to_string()));
+                let disk_tail = read_log_tail(lp, FAILURE_LOG_TAIL_LINES);
+                assert!(disk_tail.contains("err-line-50"));
+                assert!(!disk_tail.contains("err-line-1\n"));
             }
             other => panic!("expected Build error, got {other:?}"),
         }
 
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&args_dir);
+    }
+
+    #[test]
+    fn portage_build_runner_emits_live_build_phase_transitions() {
+        struct PhaseCollector(Mutex<Vec<(String, String)>>);
+        impl ExecEventSink for PhaseCollector {
+            fn event(&self, event: &ExecEvent<'_>) {
+                if let ExecEvent::BuildPhase { cpv, phase } = event {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(((*cpv).to_owned(), (*phase).to_owned()));
+                }
+            }
+        }
+
+        let script = "#!/bin/sh\n\
+            echo '>>> Unpacking source...'\n\
+            echo '>>> Unpacking demo-1.0.tar.xz to /work'\n\
+            sleep 0.38\n\
+            echo '>>> Compiling source in /work ...'\n\
+            sleep 0.38\n\
+            echo '>>> Install app-misc/demo-1.0 into /image'\n\
+            sleep 0.38\n";
+        let (dir, runner, task) = make_fake_runner("phases", script);
+        let collector = Arc::new(PhaseCollector(Mutex::new(Vec::new())));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(runner.build(
+            &task,
+            &BuildEnv::default(),
+            Some(Arc::clone(&collector) as Arc<dyn ExecEventSink>),
+        ))
+        .unwrap();
+
+        let seen: Vec<String> = collector
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(cpv, ph)| {
+                assert_eq!(cpv, "app-misc/demo-1.0");
+                ph.clone()
+            })
+            .collect();
+        assert_eq!(seen, vec!["unpack", "compile", "install"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

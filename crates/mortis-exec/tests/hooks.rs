@@ -23,11 +23,12 @@ use mortis_exec::portage_runner::{PortageBuildRunner, PortageRunnerConfig};
 use mortis_exec::scheduler::Scheduler;
 use mortis_exec::seam::{
     BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, ExecEvent,
-    ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, StagedBuild, WorldDeselect,
+    ExecEventSink, FinalizeOutcome, MergeOutcome, MergeProvider, MergedSummary, StagedBuild,
+    WorldDeselect,
 };
 use mortis_kernel::Capabilities;
 use mortis_merge::{MergeConfig, MergeFeatures};
-use mortis_plan::{ActionKind, ExecOptions};
+use mortis_plan::{ActionKind, ElogEntry, ExecOptions};
 use mortis_pms::{Cpn, Cpv, Slot};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
@@ -68,6 +69,8 @@ fn dummy_vdb_pkg(cpv: &str, slot: &str) -> VdbPkg {
         defined_phases: Vec::new(),
         restrict: String::new(),
         properties: String::new(),
+        description: String::new(),
+        homepage: String::new(),
     }
 }
 
@@ -89,6 +92,7 @@ impl BuildRunner for RecordingRunner {
         &'a self,
         task: &'a BuildTask,
         _opts: &'a BuildEnv,
+        _sink: Option<Arc<dyn ExecEventSink>>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             self.build_tasks.lock().unwrap().push(task.clone());
@@ -112,7 +116,7 @@ impl BuildRunner for RecordingRunner {
 #[derive(Default)]
 struct StubMerger {
     finalize_calls: AtomicUsize,
-    finalize_notices: Vec<String>,
+    finalize_outcome: FinalizeOutcome,
     deselect_seen: Mutex<Vec<Vec<String>>>,
     fail_unmerge: Option<String>,
     unmerge_notices: Vec<String>,
@@ -147,6 +151,8 @@ impl MergeProvider for StubMerger {
             }
             Ok(MergeOutcome {
                 elapsed_ms: 1,
+                protected_files: Vec::new(),
+                preserved_libs: Vec::new(),
                 notices: self.unmerge_notices.clone(),
             })
         })
@@ -156,11 +162,11 @@ impl MergeProvider for StubMerger {
         &'a self,
         _merged: &'a [MergedSummary],
         deselect: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
+    ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
             self.finalize_calls.fetch_add(1, Ordering::SeqCst);
             self.deselect_seen.lock().unwrap().push(deselect.to_vec());
-            Ok(self.finalize_notices.clone())
+            Ok(self.finalize_outcome.clone())
         })
     }
 }
@@ -256,7 +262,7 @@ fn build_task_replacing_versions_populated_from_vdb_and_exported_to_ebuild() {
     let runtime = rt();
     runtime.block_on(real_runner.pretend(&pretend[0])).unwrap();
     runtime
-        .block_on(real_runner.build(&built[0], &BuildEnv::default()))
+        .block_on(real_runner.build(&built[0], &BuildEnv::default(), None))
         .unwrap();
     let lines = fs::read_to_string(&env_log).unwrap();
     assert!(lines.contains("pretend|1.0 1.1"), "got: {lines}");
@@ -270,7 +276,14 @@ fn scheduler_invokes_finalize_wave_for_standalone_unmerge() {
     let p = plan(vec![action(ActionKind::Uninstall, "app-misc/old-1.0")]);
     let runner = Arc::new(RecordingRunner::default());
     let merger = Arc::new(StubMerger {
-        finalize_notices: vec!["Messages for app-misc/old-1.0:\n  * [LOG] unmerged!".into()],
+        finalize_outcome: FinalizeOutcome {
+            elogs: vec![ElogEntry {
+                cpv: "app-misc/old-1.0".into(),
+                messages: vec!["  * [LOG] unmerged!".into()],
+            }],
+            notices: vec!["ad-hoc finalize note".into()],
+            ..FinalizeOutcome::default()
+        },
         ..StubMerger::default()
     });
     let sink = Arc::new(NoticeCollector::default());
@@ -285,13 +298,11 @@ fn scheduler_invokes_finalize_wave_for_standalone_unmerge() {
         .unwrap();
     assert!(rep.is_success());
     assert_eq!(merger.finalize_calls.load(Ordering::SeqCst), 1);
-    assert!(
-        sink.0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|n| n.contains("unmerged!"))
-    );
+    assert_eq!(rep.elogs.len(), 1);
+    assert_eq!(rep.elogs[0].cpv, "app-misc/old-1.0");
+    assert_eq!(rep.elogs[0].messages, vec!["  * [LOG] unmerged!"]);
+    // Only ad-hoc notices flow through ExecEvent::Notice (no duplicate elog notice).
+    assert_eq!(*sink.0.lock().unwrap(), vec!["ad-hoc finalize note"]);
 }
 
 #[test]
@@ -523,23 +534,35 @@ pkg_postrm() {
         "sandbox-ok"
     );
 
-    let wave1_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
-    let joined1 = wave1_notices.join("\n");
+    let wave1 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     assert!(
-        joined1.contains("Messages for app-misc/lifehook-1.0:")
-            && joined1.contains("[LOG] postinst-hello-1.0")
+        wave1.notices.is_empty(),
+        "unexpected ad-hoc notices: {:?}",
+        wave1.notices
+    );
+    assert_eq!(
+        wave1.elogs.len(),
+        1,
+        "expected 1 elog block: {:?}",
+        wave1.elogs
+    );
+    assert_eq!(wave1.elogs[0].cpv, "app-misc/lifehook-1.0");
+    let joined1 = wave1.elogs[0].messages.join("\n");
+    assert!(
+        joined1.contains("[LOG] postinst-hello-1.0")
             && joined1.contains("[WARN] postinst-warn-1.0"),
-        "expected drained elog/ewarn notices, got: {joined1:?}"
+        "expected drained elog/ewarn entries, got: {joined1:?}"
     );
     assert!(
         !joined1.contains("\x1b["),
-        "notices must not contain ANSI escapes"
+        "elogs must not contain ANSI escapes"
     );
     // Second finalize_wave must NOT re-emit already drained messages.
     let wave1_again = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     assert!(
-        !wave1_again.join("\n").contains("postinst-hello-1.0"),
-        "elog queue must be drained after finalize_wave"
+        wave1_again.elogs.is_empty(),
+        "elog queue must be drained after finalize_wave: {:?}",
+        wave1_again.elogs
     );
 
     // 2. Upgrade 1.0 -> 2.0: old prerm->postrm shares ${T}, failing postrm is non-fatal!
@@ -575,8 +598,15 @@ pkg_postrm() {
             .is_file()
     );
 
-    let wave2_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
-    let joined2 = wave2_notices.join("\n");
+    let wave2 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(
+        wave2.elogs.len(),
+        1,
+        "expected 1 grouped elog entry: {:?}",
+        wave2.elogs
+    );
+    assert_eq!(wave2.elogs[0].cpv, "app-misc/lifehook-1.0");
+    let joined2 = wave2.elogs[0].messages.join("\n");
     assert!(
         joined2.contains("prerm-1.0-ok") && joined2.contains("postrm-nonfatal-warn"),
         "expected old prerm/postrm elogs in finalize_wave, got: {joined2:?}"
@@ -617,18 +647,24 @@ pkg_postrm() {
         "unmerge-2.0-ok"
     );
     assert!(!root.join("var/db/pkg/app-misc/lifehook-2.0").exists());
-    let emitted = sink.0.lock().unwrap().join("\n");
     assert!(
-        emitted.contains("standalone-unmerge-elog"),
-        "expected standalone unmerge elog in ExecEvent::Notice, got: {emitted:?}"
+        urep.elogs.iter().any(|e| {
+            e.cpv == "app-misc/lifehook-2.0"
+                && e.messages
+                    .iter()
+                    .any(|m| m.contains("standalone-unmerge-elog"))
+        }),
+        "expected standalone unmerge elog in ExecReport.elogs, got: {:?}",
+        urep.elogs
+    );
+    assert_eq!(
+        urep.world_notices,
+        vec!["deselected app-misc/lifehook from @world"],
+        "expected @world deselect notice in ExecReport.world_notices (and none for absent atom)"
     );
     assert!(
-        emitted.contains("deselected app-misc/lifehook from @world"),
-        "expected @world deselect notice, got: {emitted:?}"
-    );
-    assert!(
-        !emitted.contains("not-in-world"),
-        "must not emit deselect notice for absent atom: {emitted:?}"
+        sink.0.lock().unwrap().is_empty(),
+        "structured elogs/world_notices must not be duplicated onto ExecEvent::Notice"
     );
     let world_after = fs::read_to_string(&world_file).unwrap();
     assert_eq!(world_after.trim(), "app-misc/keep-me");

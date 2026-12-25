@@ -25,6 +25,7 @@
 //!   serialized merge orchestrator sharing its planner with `--dry-run`.
 
 pub mod admission;
+mod build_log;
 pub mod emerge_log;
 pub mod jobserver;
 pub mod native_merge;
@@ -37,7 +38,7 @@ pub mod seam;
 pub use admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
     ExistingCaps, HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PackageClass, PackageHint,
-    PsiSnapshot, TmpdirSnapshot, stderr_terminal_cols,
+    PsiSnapshot, TmpdirSnapshot, stderr_terminal_cols, stderr_terminal_rows,
 };
 pub use emerge_log::EmergeLog;
 pub use jobserver::FifoJobserver;
@@ -47,7 +48,7 @@ pub use portage_merge::{PortageMergeConfig, PortageMergeProvider};
 pub use portage_runner::{PortageBuildRunner, PortageRunnerConfig, build_phase_args};
 pub use scheduler::Scheduler;
 pub use seam::{
-    ActionFetcher, BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError,
-    ExecEvent, ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, MortisFetcher,
-    StagedBuild, WorldDeselect, WorldTargets,
+    ActionFetcher, BinpkgMergeTask, BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask,
+    ExecError, ExecEvent, ExecEventSink, FinalizeOutcome, MergeOutcome, MergeProvider,
+    MergedSummary, MortisFetcher, StagedBuild, WorldDeselect, WorldTargets,
 };

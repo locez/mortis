@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_merge::{
-    BinpkgMergeInput, LifecycleHook, MergeConfig, MergeEngine, MergeError, PhaseRequest,
-    StagedMergeInput,
+    BinpkgMergeInput, LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult,
+    PhaseRequest, StagedMergeInput,
 };
+use mortis_plan::PreservedLib;
 use mortis_store::StoreError;
 use mortis_store::config::PortageConfig;
 use mortis_store::gpkg::verify_gpkg;
@@ -22,7 +23,8 @@ use mortis_store::signature::SignatureVerifier;
 
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use crate::seam::{
-    BinpkgMergeTask, BoxFuture, ExecError, MergeOutcome, MergeProvider, MergedSummary, StagedBuild,
+    BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
+    MergedSummary, StagedBuild,
 };
 
 /// Pure-Rust native [`MergeProvider`] powered by `mortis-merge`, lazily
@@ -223,10 +225,10 @@ impl MergeProvider for NativeMergeProvider {
                 message: e.to_string(),
             })?;
 
-            Ok(MergeOutcome {
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                notices: res.notices,
-            })
+            Ok(merge_result_to_outcome(
+                res,
+                t0.elapsed().as_millis() as u64,
+            ))
         })
     }
 
@@ -271,10 +273,10 @@ impl MergeProvider for NativeMergeProvider {
                 message: e.to_string(),
             })?;
 
-            Ok(MergeOutcome {
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                notices: res.notices,
-            })
+            Ok(merge_result_to_outcome(
+                res,
+                t0.elapsed().as_millis() as u64,
+            ))
         })
     }
 
@@ -308,6 +310,8 @@ impl MergeProvider for NativeMergeProvider {
             })?;
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
+                protected_files: Vec::new(),
+                preserved_libs: Vec::new(),
                 notices: report.notices,
             })
         })
@@ -317,8 +321,39 @@ impl MergeProvider for NativeMergeProvider {
         &'a self,
         merged: &'a [MergedSummary],
         deselect: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
+    ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         self.portage_daemon.finalize_wave(merged, deselect)
+    }
+}
+
+fn merge_result_to_outcome(res: MergeResult, elapsed_ms: u64) -> MergeOutcome {
+    let mut protected_files: Vec<String> = res
+        .protected_files
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    protected_files.sort();
+    protected_files.dedup();
+    let preserved_libs = if res.preserved_libs.is_empty() {
+        Vec::new()
+    } else {
+        let mut paths: Vec<String> = res
+            .preserved_libs
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        vec![PreservedLib {
+            cpv: res.cpv,
+            paths,
+        }]
+    };
+    MergeOutcome {
+        elapsed_ms,
+        protected_files,
+        preserved_libs,
+        notices: res.notices,
     }
 }
 

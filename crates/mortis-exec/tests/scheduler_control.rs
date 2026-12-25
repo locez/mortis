@@ -14,7 +14,9 @@ use mortis_exec::{
     PsiSnapshot, Scheduler, TmpdirSnapshot, WorldTargets,
 };
 use mortis_kernel::Capabilities;
-use mortis_plan::{ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, PlannedDep};
+use mortis_plan::{
+    ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, PlannedDep, PreservedLib,
+};
 
 use common::{
     GIB, Gate, MockMerger, MockRunner, StaticProbe, TraceState, action, ample_metrics, base_caps,
@@ -218,9 +220,14 @@ fn cancellation_lets_inflight_merge_finish_atomically() {
     merger
         .merge_delays
         .insert("app-misc/a-1.0".into(), Duration::from_millis(80));
-    merger.finalize_notices.push(
-        "preserved libraries detected (app-misc/a-1.0); run `emerge @preserved-rebuild`".into(),
-    );
+    merger.finalize_outcome.preserved_libs.push(PreservedLib {
+        cpv: "app-misc/a-1.0".into(),
+        paths: vec!["/usr/lib64/liba.so.1".into()],
+    });
+    merger
+        .finalize_outcome
+        .notices
+        .push("ad-hoc abort finalization note".into());
     let cancel_cb = Arc::clone(&cancel);
     merger.on_merge_start = Some(Arc::new(move |cpv| {
         if cpv == "app-misc/a-1.0" {
@@ -262,14 +269,22 @@ fn cancellation_lets_inflight_merge_finish_atomically() {
             .iter()
             .any(|s| s == "finalize_wave")
     );
+    assert_eq!(
+        report.preserved_libs,
+        vec![PreservedLib {
+            cpv: "app-misc/a-1.0".into(),
+            paths: vec!["/usr/lib64/liba.so.1".into()],
+        }],
+        "post-wave preserved_libs must be populated on ExecReport even on abort when >=1 merged"
+    );
     assert!(
         trace
             .events
             .lock()
             .unwrap()
             .iter()
-            .any(|e| e.starts_with("notice:preserved libraries detected")),
-        "post-wave preserved-libs notice must be surfaced even on abort when >=1 merged"
+            .any(|e| e == "notice:ad-hoc abort finalization note"),
+        "ad-hoc post-wave notices must still be emitted via ExecEvent::Notice"
     );
 }
 

@@ -41,8 +41,8 @@ use crate::emerge_log::{EmergeLog, format_wave_args};
 use crate::jobserver::FifoJobserver;
 use crate::plan_dag::{CompiledWave, compile_wave};
 use crate::seam::{
-    ActionFetcher, BuildRunner, ExecError, ExecEvent, ExecEventSink, MergeProvider, MortisFetcher,
-    WorldDeselect, WorldTargets,
+    ActionFetcher, BuildRunner, ExecError, ExecEvent, ExecEventSink, FinalizeOutcome,
+    MergeProvider, MortisFetcher, WorldDeselect, WorldTargets,
 };
 
 use fetch_bridge::{resolve_fetch_manifest, spawn_fetch_unit};
@@ -142,6 +142,10 @@ impl Scheduler {
                     ..ExecSummary::default()
                 },
                 aborted: false,
+                elogs: Vec::new(),
+                protected_files: Vec::new(),
+                preserved_libs: Vec::new(),
+                world_notices: Vec::new(),
             });
         }
 
@@ -252,7 +256,13 @@ impl Scheduler {
             if let Some(log) = &svc.emerge_log {
                 log.log_wave_end(false);
             }
-            return Ok(state.into_report(wave, true, wave_start, svc.sink.as_deref()));
+            return Ok(state.into_report(
+                wave,
+                true,
+                wave_start,
+                svc.sink.as_deref(),
+                FinalizeOutcome::default(),
+            ));
         }
 
         // Phase 2: Spawn concurrent per-item fetch tasks immediately for all
@@ -316,6 +326,7 @@ impl Scheduler {
         let mut active_builds = ActiveBuilds::default();
         let mut active_meta: BTreeMap<usize, ActiveBuildMeta> = BTreeMap::new();
         let mut barrier_waiting: Option<BarrierState> = None;
+        let mut last_admission: Option<(AdmissionReason, usize)> = None;
         let mut fatal_stop = false;
         let mut aborted = false;
 
@@ -410,12 +421,14 @@ impl Scheduler {
 
             // 2. Admit parallel source builds (paused whenever a merge-wait barrier is active).
             let mut deferred_by_gate = false;
+            let mut cur_throttle: Option<(AdmissionReason, String, usize)> = None;
             if barrier_waiting.is_none() {
                 let candidates = collect_build_candidates(wave, &state);
                 if !candidates.is_empty() {
                     let mut metrics_cache: BTreeMap<PathBuf, HostMetrics> = BTreeMap::new();
                     let existing_makeflags = std::env::var("MAKEFLAGS").ok();
                     let existing_sandbox = std::env::var("SANDBOX_WRITE").ok();
+                    let mut waiting_count = candidates.len();
 
                     for idx in candidates {
                         let node = &wave.nodes[idx];
@@ -447,6 +460,7 @@ impl Scheduler {
                                 tmpfs_reservation_bytes,
                                 is_mega,
                             } => {
+                                waiting_count = waiting_count.saturating_sub(1);
                                 let caps_pkg = existing_caps_for_pkg(
                                     &data.config,
                                     &node.action.cpv,
@@ -503,10 +517,11 @@ impl Scheduler {
                                 );
                                 let task = build_task_for(node, &data.vdb, self.options.run_tests);
                                 let runner = Arc::clone(&svc.runner);
+                                let build_sink = svc.sink.clone();
                                 let btx = tx.clone();
                                 let handle = tokio::spawn(async move {
                                     let t0 = Instant::now();
-                                    let result = runner.build(&task, &build_env).await;
+                                    let result = runner.build(&task, &build_env, build_sink).await;
                                     let _ = btx.send(LoopEvent::Build(BuildTaskResult {
                                         index: idx,
                                         result,
@@ -515,23 +530,57 @@ impl Scheduler {
                                 });
                                 build_handles.insert(idx, handle);
                             }
-                            AdmissionDecision::Deny(
-                                AdmissionReason::ConcurrencyLimit
-                                | AdmissionReason::PsiPressure
-                                | AdmissionReason::LoadAverage,
-                            ) => {
+                            AdmissionDecision::Deny(reason) => {
                                 deferred_by_gate = true;
-                                break;
-                            }
-                            AdmissionDecision::Deny(
-                                AdmissionReason::MegaLimit
-                                | AdmissionReason::LowMemory
-                                | AdmissionReason::LowTmpdirSpace,
-                            ) => {
-                                deferred_by_gate = true;
-                                continue;
+                                if cur_throttle.is_none()
+                                    && let Some(text) = svc.admission.format_throttle_reason(
+                                        reason,
+                                        &active_builds,
+                                        metrics,
+                                    )
+                                {
+                                    cur_throttle = Some((reason, text, 0));
+                                }
+                                if matches!(
+                                    reason,
+                                    AdmissionReason::ConcurrencyLimit
+                                        | AdmissionReason::PsiPressure
+                                        | AdmissionReason::LoadAverage
+                                ) {
+                                    break;
+                                }
                             }
                         }
+                    }
+                    if let Some((_, _, ref mut waiting)) = cur_throttle
+                        && active_builds.total < svc.admission.config().max_jobs.max(1)
+                    {
+                        *waiting = waiting_count;
+                    }
+                }
+            }
+            match cur_throttle {
+                Some((reason, text, waiting)) if waiting > 0 => {
+                    if last_admission != Some((reason, waiting)) {
+                        last_admission = Some((reason, waiting));
+                        emit(
+                            svc.sink.as_deref(),
+                            &ExecEvent::AdmissionStatus {
+                                reason: Some(&text),
+                                waiting,
+                            },
+                        );
+                    }
+                }
+                _ => {
+                    if last_admission.take().is_some() {
+                        emit(
+                            svc.sink.as_deref(),
+                            &ExecEvent::AdmissionStatus {
+                                reason: None,
+                                waiting: 0,
+                            },
+                        );
                     }
                 }
             }
@@ -620,6 +669,16 @@ impl Scheduler {
             }
         }
 
+        if last_admission.take().is_some() {
+            emit(
+                svc.sink.as_deref(),
+                &ExecEvent::AdmissionStatus {
+                    reason: None,
+                    waiting: 0,
+                },
+            );
+        }
+
         // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog).
         // Deselect `@world` atoms ONLY when not aborted and all planned uninstalls succeeded.
         let merged_summaries =
@@ -641,17 +700,19 @@ impl Scheduler {
             &[]
         };
         let finalize_res = if !merged_summaries.is_empty() || any_unmerged || !deselect.is_empty() {
+            emit(svc.sink.as_deref(), &ExecEvent::FinalizeStarted);
             let _guard = merge_mutex.lock().await;
             svc.merger.finalize_wave(&merged_summaries, deselect).await
         } else {
-            Ok(Vec::new())
+            Ok(FinalizeOutcome::default())
         };
         match finalize_res {
-            Ok(notices) => {
-                for message in &notices {
+            Ok(finalize) => {
+                for message in &finalize.notices {
                     emit(svc.sink.as_deref(), &ExecEvent::Notice { message });
                 }
-                let report = state.into_report(wave, aborted, wave_start, svc.sink.as_deref());
+                let report =
+                    state.into_report(wave, aborted, wave_start, svc.sink.as_deref(), finalize);
                 if let Some(log) = &svc.emerge_log {
                     log.log_wave_end(report.is_success());
                 }
@@ -687,10 +748,9 @@ impl Scheduler {
             return false;
         }
 
+        let total = pretend_indices.len();
         let t0 = Instant::now();
-        let ev_start = ExecEvent::PretendStarted {
-            count: pretend_indices.len(),
-        };
+        let ev_start = ExecEvent::PretendStarted { count: total };
         emit(svc.sink.as_deref(), &ev_start);
         let sem = Arc::new(Semaphore::new(self.options.jobs.max(1)));
         let mut set: JoinSet<(usize, Result<(), ExecError>, u64)> = JoinSet::new();
@@ -711,19 +771,29 @@ impl Scheduler {
             });
         }
 
+        let mut done = 0usize;
         let mut any_failed = false;
         while let Some(joined) = set.join_next().await {
             let Ok((idx, res, elapsed_ms)) = joined else {
                 any_failed = true;
                 continue;
             };
+            done += 1;
+            emit(
+                svc.sink.as_deref(),
+                &ExecEvent::PretendProgress {
+                    done,
+                    total,
+                    cpv: &wave.nodes[idx].action.cpv,
+                },
+            );
             if let Err(err) = res {
                 any_failed = true;
-                let log_path = match &err {
-                    ExecError::Build { log_path, .. } => log_path.clone(),
-                    _ => None,
+                let (log_path, msg) = match &err {
+                    ExecError::Build(fail) => (fail.log_path.clone(), fail.message.clone()),
+                    _ => (None, err.to_string()),
                 };
-                state.mark_failed(wave, idx, log_path, elapsed_ms, err.to_string());
+                state.mark_failed(wave, idx, log_path, elapsed_ms, msg);
                 state.cascade_skip_dependents(wave, idx);
             }
         }

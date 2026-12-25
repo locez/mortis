@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mortis_plan::{
-    ActionKind, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, SCHEMA_VERSION,
+    ActionKind, ElogEntry, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, PreservedLib,
+    SCHEMA_VERSION,
 };
 
 use crate::admission::ActiveBuilds;
 use crate::emerge_log::EmergeLog;
 use crate::plan_dag::CompiledWave;
-use crate::seam::{ExecError, ExecEvent, ExecEventSink, MergeOutcome, StagedBuild};
+use crate::seam::{
+    ExecError, ExecEvent, ExecEventSink, FinalizeOutcome, MergeOutcome, StagedBuild,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActionPhase {
@@ -86,6 +89,8 @@ pub(super) struct WaveState {
     pub(super) total_merges: usize,
     next_ordinal: usize,
     pub(super) emerge_ordinal: Vec<Option<usize>>,
+    pub(super) protected_files: Vec<String>,
+    pub(super) preserved_libs: Vec<PreservedLib>,
 }
 
 impl WaveState {
@@ -114,6 +119,8 @@ impl WaveState {
             total_merges,
             next_ordinal: 0,
             emerge_ordinal: vec![None; n],
+            protected_files: Vec::new(),
+            preserved_libs: Vec::new(),
         }
     }
 
@@ -163,6 +170,7 @@ impl WaveState {
             barrier: node.barrier,
             log_path,
             elapsed_ms,
+            build_elapsed_ms: None,
             message: Some(message),
         });
     }
@@ -200,6 +208,7 @@ impl WaveState {
                     barrier: node.barrier,
                     log_path: None,
                     elapsed_ms: 0,
+                    build_elapsed_ms: None,
                     message: Some(format!("upstream dependency failed: {root_cpv}")),
                 });
             }
@@ -224,6 +233,7 @@ impl WaveState {
                     barrier: node.barrier,
                     log_path: None,
                     elapsed_ms: 0,
+                    build_elapsed_ms: None,
                     message: Some(reason.to_owned()),
                 });
             }
@@ -242,6 +252,7 @@ impl WaveState {
                     barrier: node.barrier,
                     log_path: None,
                     elapsed_ms: 0,
+                    build_elapsed_ms: None,
                     message: Some(reason.to_owned()),
                 });
             }
@@ -254,6 +265,7 @@ impl WaveState {
         aborted: bool,
         wave_start: Instant,
         sink: Option<&dyn ExecEventSink>,
+        finalize: FinalizeOutcome,
     ) -> ExecReport {
         let mut summary = ExecSummary::default();
         let items: Vec<ExecItemReport> = self
@@ -271,6 +283,7 @@ impl WaveState {
                         barrier: node.barrier,
                         log_path: None,
                         elapsed_ms: 0,
+                        build_elapsed_ms: None,
                         message: None,
                     }
                 });
@@ -286,6 +299,20 @@ impl WaveState {
             })
             .collect();
         summary.elapsed_ms = wave_start.elapsed().as_millis() as u64;
+
+        let elogs = dedup_elogs(finalize.elogs);
+        let protected_files = dedup_sorted(
+            self.protected_files
+                .into_iter()
+                .chain(finalize.protected_files),
+        );
+        let preserved_libs = merge_preserved_libs(
+            self.preserved_libs
+                .into_iter()
+                .chain(finalize.preserved_libs),
+        );
+        let world_notices = dedup_ordered(finalize.world_notices);
+
         emit(
             sink,
             &ExecEvent::WaveSummary {
@@ -302,8 +329,70 @@ impl WaveState {
             items,
             summary,
             aborted,
+            elogs,
+            protected_files,
+            preserved_libs,
+            world_notices,
         }
     }
+}
+
+fn dedup_elogs(entries: Vec<ElogEntry>) -> Vec<ElogEntry> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_cpv: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in entries {
+        if entry.messages.is_empty() {
+            continue;
+        }
+        if !by_cpv.contains_key(&entry.cpv) {
+            order.push(entry.cpv.clone());
+        }
+        by_cpv.entry(entry.cpv).or_default().extend(entry.messages);
+    }
+    order
+        .into_iter()
+        .filter_map(|cpv| {
+            let messages = by_cpv.remove(&cpv)?;
+            (!messages.is_empty()).then_some(ElogEntry { cpv, messages })
+        })
+        .collect()
+}
+
+fn dedup_sorted(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = items.into_iter().filter(|s| !s.is_empty()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn dedup_ordered(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if !item.is_empty() && seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn merge_preserved_libs(items: impl IntoIterator<Item = PreservedLib>) -> Vec<PreservedLib> {
+    let mut by_cpv: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in items {
+        let paths = by_cpv.entry(entry.cpv).or_default();
+        for p in entry.paths {
+            if !p.is_empty() {
+                paths.insert(p);
+            }
+        }
+    }
+    by_cpv
+        .into_iter()
+        .map(|(cpv, paths)| PreservedLib {
+            cpv,
+            paths: paths.into_iter().collect(),
+        })
+        .collect()
 }
 
 pub(super) fn handle_fetch_result(
@@ -406,11 +495,11 @@ pub(super) fn handle_build_result(
                     elapsed_ms: res.elapsed_ms,
                 },
             );
-            let log_path = match &err {
-                ExecError::Build { log_path, .. } => log_path.clone(),
-                _ => None,
+            let (log_path, msg) = match &err {
+                ExecError::Build(fail) => (fail.log_path.clone(), fail.message.clone()),
+                _ => (None, err.to_string()),
             };
-            state.mark_failed(wave, idx, log_path, res.elapsed_ms, err.to_string());
+            state.mark_failed(wave, idx, log_path, res.elapsed_ms, msg);
             if keep_going {
                 state.cascade_skip_dependents(wave, idx)
             } else {
@@ -433,27 +522,30 @@ pub(super) fn handle_merge_result(
     keep_going: bool,
     fatal_stop: &mut bool,
 ) -> Vec<usize> {
-    let fmt_notices = |res: Result<MergeOutcome, ExecError>| {
-        res.map(|out| (!out.notices.is_empty()).then(|| out.notices.join("; ")))
-    };
     let (idx, is_unmerge, ok_result, elapsed_ms) = match res {
         MergeTaskResult::Merged {
             index,
             result,
             elapsed_ms,
-        } => (index, false, fmt_notices(result), elapsed_ms),
+        } => (index, false, result, elapsed_ms),
         MergeTaskResult::Unmerged {
             index,
             result,
             elapsed_ms,
-        } => (index, true, fmt_notices(result), elapsed_ms),
+        } => (index, true, result, elapsed_ms),
     };
 
     let mut to_abort = Vec::new();
     let node = &wave.nodes[idx];
     let log_path = state.staged[idx].as_ref().and_then(|s| s.log_path.clone());
+    let build_elapsed_ms = (!is_unmerge && node.action.kind == ActionKind::Ebuild)
+        .then(|| state.staged[idx].as_ref().map(|s| s.elapsed_ms))
+        .flatten();
     match ok_result {
-        Ok(message) => {
+        Ok(outcome) => {
+            state.protected_files.extend(outcome.protected_files);
+            state.preserved_libs.extend(outcome.preserved_libs);
+            let message = (!outcome.notices.is_empty()).then(|| outcome.notices.join("; "));
             state.phase[idx] = ActionPhase::Done;
             let report = ExecItemReport {
                 kind: node.action.kind,
@@ -467,6 +559,7 @@ pub(super) fn handle_merge_result(
                 barrier: node.barrier,
                 log_path,
                 elapsed_ms,
+                build_elapsed_ms,
                 message,
             };
             if is_unmerge {

@@ -30,6 +30,7 @@ pub use caps::{
 pub use probe::{
     HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PsiSnapshot, TmpdirSnapshot,
     is_tmpfs_in_mounts, parse_loadavg_1m, parse_meminfo, parse_memory_psi, stderr_terminal_cols,
+    stderr_terminal_rows,
 };
 
 pub(super) const MIB: u64 = 1024 * 1024;
@@ -350,6 +351,52 @@ impl AdmissionController {
             env_vars,
         }
     }
+
+    /// Formats a concise human-readable live throttle reason for
+    /// [`crate::ExecEvent::AdmissionStatus`], returning `None` for normal
+    /// [`AdmissionReason::ConcurrencyLimit`] saturation.
+    pub(crate) fn format_throttle_reason(
+        &self,
+        reason: AdmissionReason,
+        active: &ActiveBuilds,
+        metrics: &HostMetrics,
+    ) -> Option<String> {
+        match reason {
+            AdmissionReason::ConcurrencyLimit => None,
+            AdmissionReason::PsiPressure => Some("PSI memory".to_owned()),
+            AdmissionReason::MegaLimit => Some("MEGA limit".to_owned()),
+            AdmissionReason::LoadAverage => match (metrics.load_avg_1m, self.config.load_average) {
+                (Some(load1), Some(limit)) => Some(format!("load {load1:.1} > {limit:.1}")),
+                _ => Some("load average".to_owned()),
+            },
+            AdmissionReason::LowMemory => match metrics.mem {
+                Some(mem) => {
+                    let reserved = active
+                        .reserved_ram_bytes
+                        .saturating_add(active.reserved_tmpfs_bytes);
+                    let avail = mem.available_bytes.saturating_sub(reserved);
+                    Some(format!("RAM {} free", format_bytes_short(avail)))
+                }
+                None => Some("low RAM".to_owned()),
+            },
+            AdmissionReason::LowTmpdirSpace => match metrics.tmpdir {
+                Some(tmp) => {
+                    let avail = tmp.free_bytes.saturating_sub(active.reserved_tmpfs_bytes);
+                    let label = if tmp.is_tmpfs { "tmpfs" } else { "tmpdir" };
+                    Some(format!("{label} {} free", format_bytes_short(avail)))
+                }
+                None => Some("low tmpdir space".to_owned()),
+            },
+        }
+    }
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{} MiB", bytes / MIB)
+    }
 }
 
 #[cfg(test)]
@@ -564,5 +611,68 @@ mod tests {
         let env3 = ctrl.build_env(6, &caps_default_ninja, Some(&js), None, None);
         assert!(env3.jobserver_fifo.is_some());
         assert_eq!(get_env(&env3, "NINJAOPTS"), None);
+    }
+
+    #[test]
+    fn format_throttle_reason_covers_all_gates() {
+        let ctrl = AdmissionController::new(AdmissionConfig {
+            max_jobs: 4,
+            load_average: Some(28.0),
+            ..Default::default()
+        });
+        let active = ActiveBuilds {
+            total: 1,
+            mega_count: 1,
+            allocated_cores: 4,
+            reserved_ram_bytes: GIB,
+            reserved_tmpfs_bytes: 512 * MIB,
+        };
+        let metrics = HostMetrics {
+            psi: Some(PsiSnapshot {
+                some_avg10: 8.0,
+                full_avg10: 0.0,
+            }),
+            mem: Some(MemSnapshot {
+                total_bytes: 32 * GIB,
+                // After deducting 1.5 GiB reserved -> ~2.1 GiB free
+                available_bytes: (36 * GIB) / 10,
+            }),
+            tmpdir: Some(TmpdirSnapshot {
+                // After deducting 0.5 GiB reserved -> ~1.2 GiB free
+                free_bytes: (17 * GIB) / 10,
+                is_tmpfs: true,
+            }),
+            load_avg_1m: Some(29.4),
+            total_cores: 16,
+        };
+        assert_eq!(
+            ctrl.format_throttle_reason(AdmissionReason::ConcurrencyLimit, &active, &metrics),
+            None
+        );
+        assert_eq!(
+            ctrl.format_throttle_reason(AdmissionReason::PsiPressure, &active, &metrics)
+                .as_deref(),
+            Some("PSI memory")
+        );
+        assert_eq!(
+            ctrl.format_throttle_reason(AdmissionReason::MegaLimit, &active, &metrics)
+                .as_deref(),
+            Some("MEGA limit")
+        );
+        assert_eq!(
+            ctrl.format_throttle_reason(AdmissionReason::LoadAverage, &active, &metrics)
+                .as_deref(),
+            Some("load 29.4 > 28.0")
+        );
+        assert_eq!(
+            ctrl.format_throttle_reason(AdmissionReason::LowMemory, &active, &metrics)
+                .as_deref(),
+            Some("RAM 2.1 GiB free")
+        );
+        assert_eq!(
+            ctrl.format_throttle_reason(AdmissionReason::LowTmpdirSpace, &active, &metrics)
+                .as_deref(),
+            Some("tmpfs 1.2 GiB free")
+        );
     }
 }

@@ -76,7 +76,7 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
     runtime
         .block_on(provider.unmerge("app-misc/old-0.1", "blocker"))
         .unwrap();
-    let fin_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    let fin = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
 
     let parse_pid_pgid = |note: &str| -> (String, String) {
         let mut parts = note.split_whitespace();
@@ -86,7 +86,7 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
     };
     let (pid1, pgid1) = parse_pid_pgid(&out1.notices[0]);
     let (pid2, pgid2) = parse_pid_pgid(&out2.notices[0]);
-    let (pid_fin, pgid_fin) = parse_pid_pgid(&fin_notices[0]);
+    let (pid_fin, pgid_fin) = parse_pid_pgid(&fin.notices[0]);
 
     assert_eq!(
         pid1, pgid1,
@@ -104,8 +104,8 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
     assert_eq!(pid_fin, pgid_fin);
 
     // After finalize_wave cleanly shuts down the daemon, a subsequent call spawns a new PID.
-    let next_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
-    let (pid_next, pgid_next) = parse_pid_pgid(&next_notices[0]);
+    let next_fin = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    let (pid_next, pgid_next) = parse_pid_pgid(&next_fin.notices[0]);
     assert_eq!(pid_next, pgid_next);
     assert_ne!(
         pid1, pid_next,
@@ -237,9 +237,13 @@ fn crashed_worker_is_detected_and_subsequent_call_respawns_fresh_worker() {
     }
 
     // Subsequent call must transparently spawn a fresh worker and succeed.
-    let notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
-    assert_eq!(notices.len(), 1);
-    assert!(notices[0].starts_with("respawned-pid="), "{notices:?}");
+    let fin = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(fin.notices.len(), 1);
+    assert!(
+        fin.notices[0].starts_with("respawned-pid="),
+        "{:?}",
+        fin.notices
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -282,8 +286,11 @@ fn run_phase_uses_warm_daemon_and_injects_roots() {
             "app-misc/demo-1.0",
         ))
         .unwrap();
-    let n2 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
-    assert_eq!(n1, n2, "run_phase and finalize_wave must share daemon PID");
+    let fin = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(
+        n1, fin.notices,
+        "run_phase and finalize_wave must share daemon PID"
+    );
 
     let lines: Vec<serde_json::Value> = fs::read_to_string(&log_file)
         .unwrap()
@@ -520,5 +527,47 @@ fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
 
     // Cleanly shut down the warm daemon before cleaning temp dir.
     let _ = runtime.block_on(provider.finalize_wave(&[], &[]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn portage_merge_provider_parses_structured_finalize_payload() {
+    use mortis_plan::{ElogEntry, PreservedLib};
+
+    let dir = temp_dir("merge-structured-finalize");
+    let fake_py = dir.join("fake-py.sh");
+    let script = "#!/bin/sh\n\
+        while IFS= read -r line; do\n\
+          case \"$line\" in\n\
+            *'\"cmd\":\"quit\"'*) printf '{\"ok\":true,\"notices\":[]}\\n'; exit 0 ;;\n\
+            *) printf '{\"ok\":true,\"notices\":[\"ad-hoc\"],\"elogs\":[{\"cpv\":\"app-misc/foo-1.0\",\"messages\":[\"  * [LOG] hi\"]}],\"protected_files\":[\"/etc/._cfg0000_foo\"],\"preserved_libs\":[{\"cpv\":\"dev-libs/bar-1.0\",\"paths\":[\"/usr/lib64/libbar.so.1\"]}],\"world_notices\":[\"recorded app-misc/foo in @world\"]}\\n' ;;\n\
+          esac\n\
+        done\n";
+    write_exec_script(&fake_py, script);
+
+    let provider = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: dir.join("cfg"),
+        root: dir.join("root"),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let fin = rt().block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(
+        fin.elogs,
+        vec![ElogEntry {
+            cpv: "app-misc/foo-1.0".into(),
+            messages: vec!["  * [LOG] hi".into()],
+        }]
+    );
+    assert_eq!(fin.protected_files, vec!["/etc/._cfg0000_foo"]);
+    assert_eq!(
+        fin.preserved_libs,
+        vec![PreservedLib {
+            cpv: "dev-libs/bar-1.0".into(),
+            paths: vec!["/usr/lib64/libbar.so.1".into()],
+        }]
+    );
+    assert_eq!(fin.world_notices, vec!["recorded app-misc/foo in @world"]);
+    assert_eq!(fin.notices, vec!["ad-hoc"]);
     let _ = fs::remove_dir_all(&dir);
 }

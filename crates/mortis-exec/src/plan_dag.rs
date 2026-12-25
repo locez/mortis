@@ -427,6 +427,8 @@ mod tests {
             slot: "0".to_owned(),
             subslot: None,
             repo: Some("gentoo".to_owned()),
+            binhost: None,
+            is_remote_binpkg: false,
             build_id: None,
             use_flags: Vec::new(),
             download_size: 0,

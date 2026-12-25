@@ -92,7 +92,14 @@ impl FetchEventSink for FetchEventBridge {
                     done: true,
                 });
             }
-            FetchEvent::Retry { .. } => {}
+            FetchEvent::Retry { name, uri, reason } => {
+                self.sink.event(&ExecEvent::FetchRetry {
+                    cpv: &self.cpv,
+                    name,
+                    uri,
+                    reason,
+                });
+            }
         }
     }
 }
