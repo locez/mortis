@@ -8,11 +8,12 @@ use lexopt::prelude::*;
 use mortis_plan::DepcleanRequest;
 
 use crate::args::{
-    Command, MergeBackend, NativePaths, Output, opt_yes_no, parse_merge_backend, parse_yes_no,
-    set_output,
+    Command, MergeBackend, NativePaths, Output, Verbosity, apply_verbosity_token,
+    match_verbosity_token, opt_yes_no, parse_color, parse_merge_backend, parse_yes_no, set_output,
 };
 use crate::default_opts::ExplicitFlags;
 use crate::flag_spec::HelpTopic;
+use crate::output::ColorChoice;
 
 /// Intentional refusal message when `-C` or `--unmerge` is passed.
 pub(crate) const UNMERGE_REFUSED: &str = "--unmerge (-C) is intentionally omitted to prevent dependency breakage; use 'mortis prune <pkg>' (-c/--depclean) for safe reverse-dependency-checked removal";
@@ -30,10 +31,14 @@ pub(crate) struct PruneArgs {
     pub(crate) keep_going: bool,
     /// Merge backend (`--merge=native|portage`, default `native`).
     pub(crate) merge_backend: MergeBackend,
-    /// Prompt before unmerging (`-a` / `--ask`, disabled by `-p`/`--dry-run`).
+    /// Prompt before unmerging (`-a` / `--ask`, disabled by `-p`/`--dry-run`/`-y`).
     pub(crate) ask: bool,
     /// Output mode (`Human`, `Json`, `Ndjson`).
     pub(crate) output: Output,
+    /// Human output verbosity (`-q` / normal / `-v`).
+    pub(crate) verbosity: Verbosity,
+    /// Terminal color preference.
+    pub(crate) color: ColorChoice,
     /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
     pub(crate) explicit: ExplicitFlags,
 }
@@ -47,29 +52,32 @@ pub(crate) struct DeselectArgs {
     pub(crate) targets: Vec<String>,
     /// Preview only (`-p` / `--pretend` / `--dry-run`).
     pub(crate) dry_run: bool,
-    /// Merge backend (`--merge=native|portage`, default `native`).
-    pub(crate) merge_backend: MergeBackend,
-    /// Prompt before deselecting (`-a` / `--ask`, disabled by `-p`/`--dry-run`).
+    /// Prompt before deselecting (`-a` / `--ask`, disabled by `-p`/`--dry-run`/`-y`).
     pub(crate) ask: bool,
     /// Emit structured JSON output.
     pub(crate) json: bool,
+    /// Human output verbosity (`-q` / normal / `-v`).
+    pub(crate) verbosity: Verbosity,
+    /// Terminal color preference.
+    pub(crate) color: ColorChoice,
     /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
     pub(crate) explicit: ExplicitFlags,
 }
 
-/// True if top-level tokens specify standalone `--deselect` (exact `"--deselect"`,
-/// no `=y`/`=n`, and no `-c`/`--depclean`) before any `--` separator.
+/// True if top-level tokens specify standalone `--deselect` (including
+/// `--deselect=y` / `--deselect=...`, without `-c`/`--depclean`) before `--`.
 pub(crate) fn has_standalone_deselect(tokens: &[OsString]) -> bool {
-    !has_depclean_flag(tokens)
-        && scan_flag(tokens.iter().map(|s| s.to_str()), |t| t == "--deselect")
+    !has_depclean_flag(tokens) && scan_flag(tokens.iter().map(|s| s.to_str()), is_deselect_tok)
 }
 
 /// String-slice variant shared with `completions` for standalone `--deselect`.
 pub(crate) fn has_standalone_deselect_str(tokens: &[String]) -> bool {
     !has_depclean_flag_str(tokens)
-        && scan_flag(tokens.iter().map(|s| Some(s.as_str())), |t| {
-            t == "--deselect"
-        })
+        && scan_flag(tokens.iter().map(|s| Some(s.as_str())), is_deselect_tok)
+}
+
+fn is_deselect_tok(tok: &str) -> bool {
+    tok == "--deselect" || tok.starts_with("--deselect=")
 }
 
 /// True if top-level emerge-style tokens contain `-c` (standalone or clustered
@@ -83,26 +91,38 @@ pub(crate) fn has_depclean_flag_str(tokens: &[String]) -> bool {
     scan_flag(tokens.iter().map(|s| Some(s.as_str())), is_depclean_tok)
 }
 
-fn scan_flag<'a>(
+/// Scans top-level flag tokens up to `--`, skipping separate-value option
+/// arguments (and skipping numeric args after bare `-j`/`--jobs`).
+pub(crate) fn scan_flag<'a>(
     tokens: impl IntoIterator<Item = Option<&'a str>>,
     pred: impl Fn(&str) -> bool,
 ) -> bool {
     let mut skip_next = false;
+    let mut skip_next_if_digits = false;
     for raw in tokens {
         if skip_next {
             skip_next = false;
             continue;
         }
         let Some(tok) = raw else {
+            skip_next_if_digits = false;
             continue;
         };
+        if skip_next_if_digits {
+            skip_next_if_digits = false;
+            if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+        }
         if tok == "--" {
             break;
         }
         if pred(tok) {
             return true;
         }
-        if takes_separate_value(tok) {
+        if matches!(tok, "-j" | "--jobs") {
+            skip_next_if_digits = true;
+        } else if takes_separate_value(tok) {
             skip_next = true;
         }
     }
@@ -139,10 +159,9 @@ fn takes_separate_value(tok: &str) -> bool {
             | "--exclude"
             | "--dynamic-deps"
             | "--merge"
+            | "--color"
             | "--with-bdeps"
             | "--binpkg-respect-use"
-            | "--jobs"
-            | "-j"
             | "--fetch-jobs"
             | "--per-host"
             | "--load-average"
@@ -158,6 +177,8 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
     let mut merge_backend = MergeBackend::default();
     let mut ask = false;
     let mut output = Output::Human;
+    let mut verbosity = Verbosity::Normal;
+    let mut color = ColorChoice::Auto;
     let mut explicit = ExplicitFlags::default();
 
     while let Some(arg) = parser.next()? {
@@ -200,6 +221,10 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                 ask = opt_yes_no(&mut parser, "ask")?;
                 explicit.ask = true;
             }
+            Short('y') | Long("yes") => {
+                ask = false;
+                explicit.ask = true;
+            }
             Short('p') | Long("pretend") | Long("dry-run") => {
                 dry_run = true;
                 explicit.dry_run = true;
@@ -211,14 +236,25 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             Long("merge") => {
                 merge_backend = parse_merge_backend(&parser.value()?)?;
             }
-            Short('v' | 'q') | Long("verbose" | "quiet") => {}
+            Long("color") => {
+                color = parse_color(&parser.value()?)?;
+                explicit.color = true;
+            }
             Value(target) => {
                 let target = target
                     .into_string()
                     .map_err(|_| lexopt::Error::from("target must be valid UTF-8"))?;
                 req.targets.push(target);
             }
-            _ => return Err(arg.unexpected()),
+            other => match match_verbosity_token(&other) {
+                Some(tok) => apply_verbosity_token(
+                    tok,
+                    &mut parser,
+                    &mut verbosity,
+                    &mut explicit.verbosity,
+                )?,
+                None => return Err(other.unexpected()),
+            },
         }
     }
 
@@ -236,6 +272,8 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
         merge_backend,
         ask,
         output,
+        verbosity,
+        color,
         explicit,
     }))
 }
@@ -244,9 +282,10 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
     let mut paths = NativePaths::default();
     let mut targets = Vec::new();
     let mut dry_run = false;
-    let mut merge_backend = MergeBackend::default();
     let mut ask = false;
     let mut json = false;
+    let mut verbosity = Verbosity::Normal;
+    let mut color = ColorChoice::Auto;
     let mut explicit = ExplicitFlags::default();
 
     while let Some(arg) = parser.next()? {
@@ -255,9 +294,11 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Long("deselect") => {
-                if parser.optional_value().is_some() {
+                if let Some(v) = parser.optional_value()
+                    && !parse_yes_no(&v, "deselect")?
+                {
                     return Err(
-                        "standalone --deselect does not accept =y|n (use with -c/--depclean)"
+                        "standalone --deselect=n is not supported (use --deselect=n with -c/--depclean)"
                             .into(),
                     );
                 }
@@ -274,21 +315,33 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
                 ask = opt_yes_no(&mut parser, "ask")?;
                 explicit.ask = true;
             }
+            Short('y') | Long("yes") => {
+                ask = false;
+                explicit.ask = true;
+            }
             Short('p') | Long("pretend") | Long("dry-run") => {
                 dry_run = true;
                 explicit.dry_run = true;
             }
-            Long("merge") => {
-                merge_backend = parse_merge_backend(&parser.value()?)?;
+            Long("color") => {
+                color = parse_color(&parser.value()?)?;
+                explicit.color = true;
             }
-            Short('v' | 'q') | Long("verbose" | "quiet") => {}
             Value(target) => {
                 let target = target
                     .into_string()
                     .map_err(|_| lexopt::Error::from("target must be valid UTF-8"))?;
                 targets.push(target);
             }
-            _ => return Err(arg.unexpected()),
+            other => match match_verbosity_token(&other) {
+                Some(tok) => apply_verbosity_token(
+                    tok,
+                    &mut parser,
+                    &mut verbosity,
+                    &mut explicit.verbosity,
+                )?,
+                None => return Err(other.unexpected()),
+            },
         }
     }
 
@@ -305,9 +358,10 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
         paths,
         targets,
         dry_run,
-        merge_backend,
         ask,
         json,
+        verbosity,
+        color,
         explicit,
     }))
 }

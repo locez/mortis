@@ -44,6 +44,8 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
                 slot: "0".into(),
                 subslot: Some("3".into()),
                 repo: Some("gentoo".into()),
+                binhost: None,
+                is_remote_binpkg: false,
                 build_id: None,
                 use_flags: vec![
                     sslv3,
@@ -73,6 +75,8 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
                 slot: "0".into(),
                 subslot: None,
                 repo: Some("binhost".into()),
+                binhost: None,
+                is_remote_binpkg: false,
                 build_id: Some(2),
                 use_flags: Vec::new(),
                 download_size: 1024 * 1024,
@@ -92,6 +96,8 @@ fn renders_actions_use_expand_keyword_tags_causes_and_skipped_updates() {
                 slot: "0".into(),
                 subslot: None,
                 repo: None,
+                binhost: None,
+                is_remote_binpkg: false,
                 build_id: None,
                 use_flags: Vec::new(),
                 download_size: 0,
@@ -275,6 +281,7 @@ fn renders_empty_plan_and_unsat_conflict() {
         summary: "app-misc/foo-2.0 is missing ~amd64 keyword".into(),
         explanation: "All ebuilds that could satisfy app-misc/foo have been masked.\n  app-misc/foo-2.0::gentoo (masked by: ~amd64 keyword)".into(),
         hints: vec!["add `app-misc/foo ~amd64` to /etc/portage/package.accept_keywords".into()],
+        config_fixes: Vec::new(),
     };
     let text = format_conflict(&conflict, PLAIN);
     assert!(!text.contains('\x1b'), "{text}");

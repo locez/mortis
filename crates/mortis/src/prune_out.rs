@@ -11,28 +11,35 @@ use mortis_plan::{DepcleanEntry, DepcleanPlan, ProtectedTarget};
 use mortis_store::lock::LockGuard;
 use serde_json::json;
 
+use crate::args::Verbosity;
 use crate::completions::{split_atom_op, split_pf};
-use crate::output::{Style, human_bytes};
+use crate::output::{ColorChoice, Style, human_bytes};
 
 /// Prints `plan` as pretty JSON (stdout) or Portage-style human preview (stdout).
-pub(crate) fn render(plan: &DepcleanPlan, json_mode: bool) -> Result<(), String> {
+pub(crate) fn render(
+    plan: &DepcleanPlan,
+    json_mode: bool,
+    verbosity: Verbosity,
+    color: ColorChoice,
+) -> Result<(), String> {
+    let _ = verbosity;
     if json_mode {
         let text = serde_json::to_string_pretty(plan).map_err(|e| e.to_string())?;
         let _ = writeln!(io::stdout().lock(), "{text}");
         return Ok(());
     }
-    let style = Style::stdout();
+    let style = Style::for_stdout(color);
     let _ = write!(io::stdout().lock(), "{}", format_plan(plan, style));
     Ok(())
 }
 
 /// Prints protected-target explanations to stderr (used on non-`--ask` live
 /// runs that remove some targets while keeping others due to reverse deps).
-pub(crate) fn print_protected_stderr(protected: &[ProtectedTarget]) {
+pub(crate) fn print_protected_stderr(protected: &[ProtectedTarget], color: ColorChoice) {
     if protected.is_empty() {
         return;
     }
-    let style = Style::stderr();
+    let style = Style::for_stderr(color);
     let _ = write!(
         io::stderr().lock(),
         "{}",
@@ -227,6 +234,7 @@ pub(crate) fn render_deselect(
     warnings: &[String],
     notices: &[String],
     json_mode: bool,
+    color: ColorChoice,
 ) -> Result<(), String> {
     if json_mode {
         let doc = json!({
@@ -239,7 +247,7 @@ pub(crate) fn render_deselect(
         let _ = writeln!(io::stdout().lock(), "{text}");
         return Ok(());
     }
-    let style = Style::stdout();
+    let style = Style::for_stdout(color);
     let mut out = io::stdout().lock();
     for w in warnings {
         let _ = writeln!(out, "{} {w}", style.paint("33;1", "!!!"));

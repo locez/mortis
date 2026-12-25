@@ -39,6 +39,27 @@ fn deselect(line: &str) -> Result<DeselectArgs, String> {
     }
 }
 
+fn search(line: &str) -> Result<SearchArgs, String> {
+    match parse_line(line)? {
+        Command::Search(a) => Ok(a),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+fn why_cmd(line: &str) -> Result<WhyArgs, String> {
+    match parse_line(line)? {
+        Command::Why(a) => Ok(a),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+fn show_cmd(line: &str) -> Result<ShowArgs, String> {
+    match parse_line(line)? {
+        Command::Show(a) => Ok(a),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn probe(args: &[&str]) -> PlanInput {
     PlanInput::Probe(args.iter().map(OsString::from).collect())
 }
@@ -111,12 +132,29 @@ fn fetch_solver_backend_and_native_bridge() {
 #[test]
 fn defaults() {
     let a = fetch("fetch @system").unwrap();
-    assert_eq!((a.jobs, a.per_host, a.output), (8, 3, Output::Human));
+    assert_eq!((a.jobs, a.per_host, a.output), (8, 4, Output::Human));
     let PlanInput::Native { request, .. } = a.plan else {
         panic!("expected native default");
     };
     assert_eq!(request.targets, ["@system"]);
     assert!(!a.emit_plan && !a.dry_run && a.distdir.is_none());
+    assert_eq!(a.verbosity, Verbosity::Normal);
+    assert_eq!(a.color, ColorChoice::Auto);
+}
+
+#[test]
+fn fetch_pretend_sets_dry_run_across_all_forms() {
+    for line in [
+        "fetch -p @world",
+        "fetch --pretend @world",
+        "fetch -pvuDN @world",
+        "fetch -- -p @world",
+        "fetch --solver=portage -p @world",
+        "fetch --solver=portage -pvuDN @world",
+    ] {
+        let a = fetch(line).unwrap();
+        assert!(a.dry_run, "expected dry_run=true for {line:?}");
+    }
 }
 
 #[test]
@@ -188,13 +226,25 @@ fn rejects_bad_combinations() {
         ("fetch --solver=bogus @world", "expected portage or native"),
         ("fetch --json --ndjson @world", "mutually exclusive"),
         ("fetch --jobs 0 @world", "at least 1"),
-        ("fetch --jobs x @world", "invalid digit"),
+        ("fetch --jobs=x @world", "invalid digit"),
         ("frobnicate", "frobnicate"),
-        ("", "missing command"),
+        ("upgarde", "did you mean 'upgrade'?"),
+        ("waeve", "did you mean 'weave'?"),
+        ("serch", "did you mean 'search'?"),
+        ("@world", "did you mean 'mortis weave @world'?"),
+        (
+            "app-misc/hello",
+            "did you mean 'mortis weave app-misc/hello'?",
+        ),
+        (
+            ">=dev-lang/rust-1.80",
+            "did you mean 'mortis weave >=dev-lang/rust-1.80'?",
+        ),
     ] {
         let err = fetch(line).unwrap_err();
         assert!(err.contains(needle), "{line:?}: {err}");
     }
+    assert_eq!(parse_line("").unwrap(), Command::UsageHelp);
     for (line, needle) in [
         ("resolve", "nothing to resolve"),
         ("resolve --with-bdeps=maybe @world", "expected y or n"),
@@ -255,10 +305,39 @@ fn weave_parses_solver_and_execution_flags() {
 
     // `mortis upgrade` defaults to `-uDN @world` and accepts extra flags/targets.
     let upg = weave("upgrade").unwrap();
+    assert_eq!(upg.invoked_as, CommandKind::Upgrade);
     assert!(upg.request.update && upg.request.deep && upg.request.newuse);
     assert_eq!(upg.merge_backend, MergeBackend::Native);
     assert_eq!(upg.request.targets, ["@world"]);
     assert!(!upg.pretend && !upg.exec.dry_run && !upg.ask);
+
+    // Bare `-j` / `--jobs` without numeric value defaults to CPU count, matching `emerge -j`.
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    assert_eq!(weave("upgrade -j").unwrap().exec.jobs, cpus);
+    assert_eq!(weave("weave -j @world").unwrap().exec.jobs, cpus);
+    assert_eq!(weave("weave --jobs @world").unwrap().exec.jobs, cpus);
+    assert_eq!(weave("weave -j -a @world").unwrap().exec.jobs, cpus);
+    assert_eq!(fetch("fetch -j @world").unwrap().jobs, cpus);
+    assert_eq!(fetch("fetch --jobs @world").unwrap().jobs, cpus);
+
+    // `-y` / `--yes` overrides `--ask` (sets explicit.ask = true, ask = false).
+    let yes_w = weave("upgrade -y").unwrap();
+    assert!(!yes_w.ask && yes_w.explicit.ask);
+    let yes_long = weave("weave --yes @world").unwrap();
+    assert!(!yes_long.ask && yes_long.explicit.ask);
+
+    // Verbosity & color flags wire through cleanly.
+    let vc = weave("weave -v --color=y @world").unwrap();
+    assert_eq!(vc.verbosity, Verbosity::Verbose);
+    assert_eq!(vc.color, ColorChoice::Always);
+    assert!(vc.explicit.verbosity && vc.explicit.color);
+    let qn = weave("weave -q --color=never @world").unwrap();
+    assert_eq!(qn.verbosity, Verbosity::Quiet);
+    assert_eq!(qn.color, ColorChoice::Never);
+    let vn = weave("weave --verbose=n --color=auto @world").unwrap();
+    assert_eq!(vn.verbosity, Verbosity::Normal);
+    assert_eq!(vn.color, ColorChoice::Auto);
+    assert!(vn.explicit.verbosity && vn.explicit.color);
 
     let upg_g = weave("upgrade -p -G -j 8 @profile").unwrap();
     assert!(
@@ -419,11 +498,13 @@ fn standalone_deselect_parses_options_and_rejects_invalid_forms() {
     let basic = deselect("--deselect app-misc/foo").unwrap();
     assert_eq!(basic.targets, ["app-misc/foo"]);
     assert!(!basic.dry_run && !basic.ask && !basic.json);
-    assert_eq!(basic.merge_backend, MergeBackend::Native);
 
-    let ask_bare = deselect("-a --deselect --merge=portage magpie-bin dev-libs/bar").unwrap();
+    let with_y = deselect("--deselect=y -y app-misc/foo").unwrap();
+    assert_eq!(with_y.targets, ["app-misc/foo"]);
+    assert!(!with_y.ask && with_y.explicit.ask);
+
+    let ask_bare = deselect("-a --deselect magpie-bin dev-libs/bar").unwrap();
     assert!(ask_bare.ask && !ask_bare.dry_run && ask_bare.explicit.ask);
-    assert_eq!(ask_bare.merge_backend, MergeBackend::Portage);
     assert_eq!(ask_bare.targets, ["magpie-bin", "dev-libs/bar"]);
 
     let preview =
@@ -448,11 +529,51 @@ fn standalone_deselect_parses_options_and_rejects_invalid_forms() {
         ("--deselect", "nothing to deselect"),
         ("--deselect --ask --json app-misc/foo", "cannot be combined"),
         ("--deselect -C app-misc/foo", "intentionally omitted"),
-        ("--deselect=y app-misc/foo", "deselect"),
-        (
-            "--deselect --deselect=n app-misc/foo",
-            "does not accept =y|n",
-        ),
+        ("--deselect --merge=portage app-misc/foo", "merge"),
+        ("--deselect=n app-misc/foo", "not supported"),
+        ("--deselect --deselect=n app-misc/foo", "not supported"),
+        ("--deselect=maybe app-misc/foo", "expected y or n"),
+    ] {
+        let err = parse_line(line).unwrap_err();
+        assert!(err.contains(needle), "{line:?}: {err}");
+    }
+}
+
+#[test]
+fn query_subcommands_and_emerge_search_shorthands_parse_cleanly() {
+    let s = search("search --installed -q --color=n ripgrep").unwrap();
+    assert_eq!(s.scope, SearchScope::NameAndDesc);
+    assert!(s.installed_only && s.verbosity == Verbosity::Quiet && s.color == ColorChoice::Never);
+    assert_eq!(s.queries, ["ripgrep"]);
+
+    let short_s = search("-s ripgrep").unwrap();
+    assert_eq!(short_s.scope, SearchScope::NameOnly);
+    assert_eq!(short_s.queries, ["ripgrep"]);
+
+    let short_big_s = search("-Sq fast grep").unwrap();
+    assert_eq!(short_big_s.scope, SearchScope::NameAndDesc);
+    assert_eq!(short_big_s.verbosity, Verbosity::Quiet);
+    assert_eq!(short_big_s.queries, ["fast", "grep"]);
+
+    let inst_all = search("search --installed").unwrap();
+    assert!(inst_all.installed_only && inst_all.queries.is_empty());
+
+    let w = why_cmd("why -v --json --root /mnt pcre2").unwrap();
+    assert_eq!(w.target, "pcre2");
+    assert!(w.json && w.verbosity == Verbosity::Verbose);
+    assert_eq!(w.paths.root.as_deref(), Some("/mnt".as_ref()));
+
+    let sh = show_cmd("show --color=always python:3.13").unwrap();
+    assert_eq!(sh.target, "python:3.13");
+    assert_eq!(sh.color, ColorChoice::Always);
+
+    for (line, needle) in [
+        ("search", "missing search query"),
+        ("-s", "missing search query"),
+        ("why", "missing package target"),
+        ("show", "missing package target"),
+        ("why -C pcre2", "intentionally omitted"),
+        ("show --color=rainbow ripgrep", "expected y, n, auto"),
     ] {
         let err = parse_line(line).unwrap_err();
         assert!(err.contains(needle), "{line:?}: {err}");
@@ -462,8 +583,8 @@ fn standalone_deselect_parses_options_and_rejects_invalid_forms() {
 #[test]
 fn help_and_version() {
     use crate::flag_spec::{
-        COMPLETIONS, DESELECT, FETCH, FLAGS, HelpTopic, PRUNE, RESOLVE, SUBCOMMANDS, UPGRADE,
-        ValueKind, WEAVE, render_help,
+        COMPLETIONS, DESELECT, FETCH, FLAGS, HelpTopic, PRUNE, RESOLVE, SEARCH, SHOW, SUBCOMMANDS,
+        UPGRADE, ValueKind, WEAVE, WHY, render_help,
     };
 
     assert_eq!(parse_line("--help").unwrap(), Command::Help(None));
@@ -491,6 +612,22 @@ fn help_and_version() {
     assert_eq!(
         parse_line("-c --help").unwrap(),
         Command::Help(Some(HelpTopic::Prune))
+    );
+    assert_eq!(
+        parse_line("search -h").unwrap(),
+        Command::Help(Some(HelpTopic::Search))
+    );
+    assert_eq!(
+        parse_line("-s --help").unwrap(),
+        Command::Help(Some(HelpTopic::Search))
+    );
+    assert_eq!(
+        parse_line("why -h").unwrap(),
+        Command::Help(Some(HelpTopic::Why))
+    );
+    assert_eq!(
+        parse_line("show -h").unwrap(),
+        Command::Help(Some(HelpTopic::Show))
     );
     assert_eq!(
         parse_line("completions -h").unwrap(),
@@ -523,8 +660,13 @@ fn help_and_version() {
         Command::Fetch(_)
     ));
 
-    // Generated top-level & per-subcommand help includes every declared subcommand and flag.
+    // Compact top-level help (~30 lines) lists all canonical subcommands & emerge shorthands.
     let top = render_help(None);
+    let top_lines = top.lines().count();
+    assert!(
+        (22..=38).contains(&top_lines),
+        "top-level help should be ~30 lines, got {top_lines}:\n{top}"
+    );
     for sub in SUBCOMMANDS {
         assert!(top.contains(sub.name), "top help missing {}", sub.name);
         let sub_help = render_help(Some(sub.topic));
@@ -533,7 +675,13 @@ fn help_and_version() {
             "{}: {sub_help}",
             sub.name
         );
+        assert!(
+            sub_help.contains("Common options:"),
+            "{}: missing Common options section",
+            sub.name
+        );
     }
+    assert!(render_help(Some(HelpTopic::Weave)).contains("Advanced / Plumbing"));
     assert!(render_help(Some(HelpTopic::Fetch)).contains("--solver"));
     assert!(!render_help(Some(HelpTopic::Fetch)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Weave)).contains("--merge"));
@@ -542,9 +690,11 @@ fn help_and_version() {
     assert!(render_help(Some(HelpTopic::Prune)).contains("--deselect"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--dynamic-deps=y|n"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--exclude"));
-    assert!(top.contains("mortis -pc / -ac"));
-    assert!(top.contains("mortis --deselect <atoms...>"));
+    assert!(top.contains("-pc / -ac"));
+    assert!(top.contains("--deselect <atoms...>"));
+    assert!(top.contains("-s / -S <query...>"));
     assert!(render_help(Some(HelpTopic::Deselect)).contains("Usage: mortis --deselect"));
+    assert!(!render_help(Some(HelpTopic::Deselect)).contains("--merge"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Completions)).contains("fish"));
@@ -553,7 +703,7 @@ fn help_and_version() {
     // must be genuinely accepted by `args::parse` in every scope it declares.
     let dummy_value = |kind: ValueKind| -> Option<&'static str> {
         match kind {
-            ValueKind::None | ValueKind::OptBoolYn => None,
+            ValueKind::None | ValueKind::OptBoolYn | ValueKind::OptNum => None,
             ValueKind::BoolYn => Some("y"),
             ValueKind::Choices(choices) => Some(choices[0].0),
             ValueKind::Dir => Some("/tmp"),
@@ -571,6 +721,9 @@ fn help_and_version() {
         (PRUNE, "prune", false),
         (DESELECT, "--deselect", true),
         (FETCH, "fetch", true),
+        (SEARCH, "search", true),
+        (WHY, "why", true),
+        (SHOW, "show", true),
         (COMPLETIONS, "completions", false),
     ] {
         for flag in FLAGS.iter().filter(|f| (f.scopes & scope) != 0) {

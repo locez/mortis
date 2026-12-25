@@ -12,10 +12,55 @@ use mortis_fetch::{Event, EventSink};
 use mortis_plan::{FetchReport, ItemKind, ItemReport, Outcome};
 use serde_json::{Value, json};
 
-use crate::args::Output;
+use crate::args::{Output, Verbosity};
+
+/// Terminal color preference (`--color=y|n|auto|always|never`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ColorChoice {
+    /// Emit ANSI colors only when writing to a TTY (respecting `NO_COLOR` & `TERM=dumb`).
+    #[default]
+    Auto,
+    /// Always emit ANSI colors (`--color=y` / `--color=always`).
+    Always,
+    /// Never emit ANSI colors (`--color=n` / `--color=never`).
+    Never,
+}
+
+impl ColorChoice {
+    /// Parses Portage/CLI `--color` values (`y|n|auto|always|never`).
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "y" | "yes" | "always" | "true" | "1" => Some(Self::Always),
+            "n" | "no" | "never" | "false" | "0" => Some(Self::Never),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    fn resolve(self, is_tty: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => is_tty && !no_color_env() && !is_dumb_term(),
+        }
+    }
+}
+
+fn no_color_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn is_dumb_term() -> bool {
+    std::env::var_os("TERM").is_some_and(|v| v == "dumb")
+}
 
 /// Builds the event sink for `output` (`None` = silent engine).
-pub(crate) fn sink(output: Output) -> Option<Arc<dyn EventSink>> {
+pub(crate) fn sink(
+    output: Output,
+    verbosity: Verbosity,
+    color: ColorChoice,
+) -> Option<Arc<dyn EventSink>> {
+    let _ = (verbosity, color);
     match output {
         Output::Json => None,
         Output::Ndjson => Some(Arc::new(Ndjson)),
@@ -182,7 +227,7 @@ pub(crate) fn human_bytes(n: u64) -> String {
     }
 }
 
-/// ANSI SGR style helper (disabled when non-TTY or `NO_COLOR` is set).
+/// ANSI SGR style helper (disabled when non-TTY, `TERM=dumb`, or non-empty `NO_COLOR`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Style {
     color: bool,
@@ -194,14 +239,14 @@ impl Style {
         Self { color }
     }
 
-    /// Detects color support for stdout.
-    pub(crate) fn stdout() -> Self {
-        Self::new(io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    /// Detects color support for stdout under `choice`.
+    pub(crate) fn for_stdout(choice: ColorChoice) -> Self {
+        Self::new(choice.resolve(io::stdout().is_terminal()))
     }
 
-    /// Detects color support for stderr.
-    pub(crate) fn stderr() -> Self {
-        Self::new(io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
+    /// Detects color support for stderr under `choice`.
+    pub(crate) fn for_stderr(choice: ColorChoice) -> Self {
+        Self::new(choice.resolve(io::stderr().is_terminal()))
     }
 
     /// Wraps `text` in `\x1b[{code}m...\x1b[0m` when color is enabled.
@@ -219,7 +264,13 @@ pub(crate) type Rejected = [(PathBuf, String)];
 
 /// Prints the final result: the report (json), a `report` event (ndjson)
 /// or a summary (human, stderr).
-pub(crate) fn finish(output: Output, report: &FetchReport, rejected: &Rejected) {
+pub(crate) fn finish(
+    output: Output,
+    report: &FetchReport,
+    rejected: &Rejected,
+    color: ColorChoice,
+) {
+    let _ = color;
     let rejected_json: Vec<Value> = rejected
         .iter()
         .map(|(path, reason)| json!({"path": path, "reason": reason}))

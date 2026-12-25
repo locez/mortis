@@ -9,7 +9,8 @@
 use mortis_plan::{DepcleanRequest, ExecOptions, ResolveRequest};
 use mortis_store::config::PortageConfig;
 
-use crate::args::Output;
+use crate::args::{Output, Verbosity};
+use crate::output::ColorChoice;
 
 /// Tracks which flags were explicitly set on the command line so
 /// `EMERGE_DEFAULT_OPTS` never overrides user-supplied CLI arguments.
@@ -49,12 +50,16 @@ pub(crate) struct ExplicitFlags {
     pub(crate) jobs: bool,
     /// `-l` / `--load-average`
     pub(crate) load_average: bool,
-    /// `-a` / `--ask`
+    /// `-a` / `--ask` or `-y` / `--yes`
     pub(crate) ask: bool,
     /// `--keep-going`
     pub(crate) keep_going: bool,
     /// `-p` / `--pretend` / `--dry-run`
     pub(crate) dry_run: bool,
+    /// `-v` / `--verbose` / `-q` / `--quiet`
+    pub(crate) verbosity: bool,
+    /// `--color`
+    pub(crate) color: bool,
 }
 
 /// Shell-quote-aware tokenization of an `EMERGE_DEFAULT_OPTS` string.
@@ -151,29 +156,66 @@ fn parse_pos_f64(val: &str) -> Option<f64> {
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// Applies solver-only defaults from `EMERGE_DEFAULT_OPTS` (`resolve`, native `fetch`).
-pub(crate) fn apply_solver_defaults(
+/// Applies display-only defaults (`--verbose`, `--quiet`, `--color`) from
+/// `EMERGE_DEFAULT_OPTS` for read-only query subcommands (`search`, `why`, `show`).
+pub(crate) fn apply_display_defaults(
     config: &PortageConfig,
-    req: &mut ResolveRequest,
+    verbosity: &mut Verbosity,
+    color: &mut ColorChoice,
     explicit: &ExplicitFlags,
 ) {
     if explicit.ignore_default_opts {
         return;
     }
     let tokens = config_tokens(config);
-    apply_tokens(&tokens, req, None, None, None, Output::Human, explicit);
+    let mut tmp_req = ResolveRequest::default();
+    let mut dst = ApplyTargets {
+        req: &mut tmp_req,
+        exec: None,
+        ask: None,
+        dynamic_deps: None,
+        verbosity: Some(verbosity),
+        color: Some(color),
+    };
+    apply_tokens(&tokens, &mut dst, Output::Human, explicit);
+}
+
+/// Applies solver + display defaults from `EMERGE_DEFAULT_OPTS` (`resolve`, native `fetch`).
+pub(crate) fn apply_solver_defaults(
+    config: &PortageConfig,
+    req: &mut ResolveRequest,
+    verbosity: &mut Verbosity,
+    color: &mut ColorChoice,
+    explicit: &ExplicitFlags,
+) {
+    if explicit.ignore_default_opts {
+        return;
+    }
+    let tokens = config_tokens(config);
+    let mut dst = ApplyTargets {
+        req,
+        exec: None,
+        ask: None,
+        dynamic_deps: None,
+        verbosity: Some(verbosity),
+        color: Some(color),
+    };
+    apply_tokens(&tokens, &mut dst, Output::Human, explicit);
 }
 
 /// Applies prune-safe defaults from `EMERGE_DEFAULT_OPTS` (`--ask`,
-/// `--with-bdeps`, `--dynamic-deps`, `--keep-going`, `--quiet`/`--verbose`
-/// ignored harmlessly). Leaves `req.with_bdeps` as `None` when unspecified so
-/// depclean uses Portage's `true` default.
+/// `--with-bdeps`, `--dynamic-deps`, `--keep-going`, `--verbose`/`--quiet`,
+/// `--color`). Leaves `req.with_bdeps` as `None` when unspecified so depclean
+/// uses Portage's `true` default.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_prune_defaults(
     config: &PortageConfig,
     req: &mut DepcleanRequest,
     dry_run: bool,
     keep_going: &mut bool,
     ask: &mut bool,
+    verbosity: &mut Verbosity,
+    color: &mut ColorChoice,
     output: Output,
     explicit: &ExplicitFlags,
 ) {
@@ -187,15 +229,15 @@ pub(crate) fn apply_prune_defaults(
         keep_going: *keep_going,
         ..ExecOptions::default()
     };
-    apply_tokens(
-        &tokens,
-        &mut tmp_req,
-        Some(&mut tmp_exec),
-        Some(ask),
-        Some(&mut req.dynamic_deps),
-        output,
-        explicit,
-    );
+    let mut dst = ApplyTargets {
+        req: &mut tmp_req,
+        exec: Some(&mut tmp_exec),
+        ask: Some(ask),
+        dynamic_deps: Some(&mut req.dynamic_deps),
+        verbosity: Some(verbosity),
+        color: Some(color),
+    };
+    apply_tokens(&tokens, &mut dst, output, explicit);
     if !explicit.with_bdeps && tmp_req.with_bdeps.is_some() {
         req.with_bdeps = tmp_req.with_bdeps;
     }
@@ -207,13 +249,16 @@ pub(crate) fn apply_prune_defaults(
     }
 }
 
-/// Applies solver + execution defaults from `EMERGE_DEFAULT_OPTS` (`weave`, `upgrade`).
+/// Applies solver + execution + display defaults from `EMERGE_DEFAULT_OPTS` (`weave`, `upgrade`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_weave_defaults(
     config: &PortageConfig,
     req: &mut ResolveRequest,
     exec: &mut ExecOptions,
     pretend: bool,
     ask: &mut bool,
+    verbosity: &mut Verbosity,
+    color: &mut ColorChoice,
     output: Output,
     explicit: &ExplicitFlags,
 ) {
@@ -221,22 +266,58 @@ pub(crate) fn apply_weave_defaults(
         return;
     }
     let tokens = config_tokens(config);
-    apply_tokens(&tokens, req, Some(exec), Some(ask), None, output, explicit);
+    let mut dst = ApplyTargets {
+        req,
+        exec: Some(exec),
+        ask: Some(ask),
+        dynamic_deps: None,
+        verbosity: Some(verbosity),
+        color: Some(color),
+    };
+    apply_tokens(&tokens, &mut dst, output, explicit);
     exec.oneshot = req.oneshot;
     if pretend || exec.dry_run || output != Output::Human {
         *ask = false;
     }
 }
 
+struct ApplyTargets<'a> {
+    req: &'a mut ResolveRequest,
+    exec: Option<&'a mut ExecOptions>,
+    ask: Option<&'a mut bool>,
+    dynamic_deps: Option<&'a mut bool>,
+    verbosity: Option<&'a mut Verbosity>,
+    color: Option<&'a mut ColorChoice>,
+}
+
+/// Snapshot of explicit CLI negations so `--usepkg=n` blocks inherited
+/// `-g`/`-K`/`-G` and `--getbinpkg=n` blocks inherited `-G`.
+#[derive(Clone, Copy)]
+struct BinpkgLocks {
+    no_usepkg: bool,
+    no_getbinpkg: bool,
+    no_usepkgonly: bool,
+    no_getbinpkgonly: bool,
+}
+
+impl BinpkgLocks {
+    fn from_state(req: &ResolveRequest, explicit: &ExplicitFlags) -> Self {
+        Self {
+            no_usepkg: explicit.usepkg && !req.usepkg,
+            no_getbinpkg: explicit.getbinpkg && !req.getbinpkg,
+            no_usepkgonly: explicit.usepkgonly && !req.usepkgonly,
+            no_getbinpkgonly: explicit.getbinpkgonly && !req.getbinpkg && !req.usepkgonly,
+        }
+    }
+}
+
 fn apply_tokens(
     tokens: &[String],
-    req: &mut ResolveRequest,
-    mut exec: Option<&mut ExecOptions>,
-    mut ask: Option<&mut bool>,
-    mut dynamic_deps: Option<&mut bool>,
+    dst: &mut ApplyTargets<'_>,
     output: Output,
     explicit: &ExplicitFlags,
 ) {
+    let locks = BinpkgLocks::from_state(dst.req, explicit);
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
@@ -246,31 +327,11 @@ fn apply_tokens(
                 Some((k, v)) => (k, Some(v)),
                 None => (long, None),
             };
-            apply_long(
-                name,
-                inline,
-                tokens,
-                &mut i,
-                req,
-                exec.as_deref_mut(),
-                ask.as_deref_mut(),
-                dynamic_deps.as_deref_mut(),
-                output,
-                explicit,
-            );
+            apply_long(name, inline, tokens, &mut i, dst, output, explicit, locks);
         } else if let Some(cluster) = tok.strip_prefix('-')
             && !cluster.is_empty()
         {
-            apply_short_cluster(
-                cluster,
-                tokens,
-                &mut i,
-                req,
-                exec.as_deref_mut(),
-                ask.as_deref_mut(),
-                output,
-                explicit,
-            );
+            apply_short_cluster(cluster, tokens, &mut i, dst, output, explicit, locks);
         }
         // Stray non-option tokens (e.g. arguments of ignored Portage display
         // options like `--backtrack 30`) are silently skipped.
@@ -283,12 +344,10 @@ fn apply_long(
     inline: Option<&str>,
     tokens: &[String],
     idx: &mut usize,
-    req: &mut ResolveRequest,
-    exec: Option<&mut ExecOptions>,
-    ask: Option<&mut bool>,
-    dynamic_deps: Option<&mut bool>,
+    dst: &mut ApplyTargets<'_>,
     output: Output,
     explicit: &ExplicitFlags,
+    locks: BinpkgLocks,
 ) {
     let opt_bool = |v: Option<&str>| v.map_or(Some(true), parse_bool);
     let next_opt_bool = |v: Option<&str>, tokens: &[String], idx: &mut usize| -> Option<bool> {
@@ -305,48 +364,69 @@ fn apply_long(
         Some(true)
     };
     match name {
-        "update" if !explicit.update => req.update = true,
-        "deep" if !explicit.deep => req.deep = true,
-        "newuse" if !explicit.newuse => req.newuse = true,
-        "changed-use" if !explicit.changed_use => req.changed_use = true,
-        "oneshot" if !explicit.oneshot => req.oneshot = true,
-        "noreplace" if !explicit.noreplace => req.noreplace = true,
-        "changed-slot" if !explicit.changed_slot => req.changed_slot = true,
+        "update" if !explicit.update => dst.req.update = true,
+        "deep" if !explicit.deep => dst.req.deep = true,
+        "newuse" if !explicit.newuse => dst.req.newuse = true,
+        "changed-use" if !explicit.changed_use => dst.req.changed_use = true,
+        "oneshot" if !explicit.oneshot => dst.req.oneshot = true,
+        "noreplace" if !explicit.noreplace => dst.req.noreplace = true,
+        "changed-slot" if !explicit.changed_slot => dst.req.changed_slot = true,
         "usepkg" if !explicit.usepkg => {
             if let Some(on) = opt_bool(inline) {
-                req.usepkg = on;
+                dst.req.usepkg = on;
+                if !on {
+                    if !explicit.getbinpkg {
+                        dst.req.getbinpkg = false;
+                    }
+                    if !explicit.usepkgonly {
+                        dst.req.usepkgonly = false;
+                    }
+                }
             }
         }
         "getbinpkg" => {
+            if locks.no_usepkg || locks.no_getbinpkgonly {
+                return;
+            }
             if let Some(on) = opt_bool(inline) {
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                    req.getbinpkg = on;
+                    dst.req.getbinpkg = on;
                 }
                 if on && !explicit.usepkg && !explicit.getbinpkgonly {
-                    req.usepkg = true;
+                    dst.req.usepkg = true;
                 }
             }
         }
         "usepkgonly" => {
+            if locks.no_usepkg || locks.no_usepkgonly || locks.no_getbinpkgonly {
+                return;
+            }
             if let Some(on) = opt_bool(inline) {
                 if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                    req.usepkgonly = on;
+                    dst.req.usepkgonly = on;
                 }
                 if on && !explicit.usepkg && !explicit.getbinpkgonly {
-                    req.usepkg = true;
+                    dst.req.usepkg = true;
                 }
             }
         }
         "getbinpkgonly" => {
+            if locks.no_usepkg
+                || locks.no_getbinpkg
+                || locks.no_usepkgonly
+                || locks.no_getbinpkgonly
+            {
+                return;
+            }
             if let Some(on) = opt_bool(inline) {
                 if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                    req.usepkgonly = on;
+                    dst.req.usepkgonly = on;
                 }
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                    req.getbinpkg = on;
+                    dst.req.getbinpkg = on;
                 }
                 if on && !explicit.usepkg && !explicit.getbinpkgonly {
-                    req.usepkg = true;
+                    dst.req.usepkg = true;
                 }
             }
         }
@@ -357,7 +437,7 @@ fn apply_long(
                 Some(n.as_str())
             });
             if let Some(b) = val.and_then(parse_bool) {
-                req.with_bdeps = Some(b);
+                dst.req.with_bdeps = Some(b);
             }
         }
         "dynamic-deps" => {
@@ -366,7 +446,7 @@ fn apply_long(
                 *idx += 1;
                 Some(n.as_str())
             });
-            if let (Some(dd), Some(b)) = (dynamic_deps, val.and_then(parse_bool))
+            if let (Some(dd), Some(b)) = (dst.dynamic_deps.as_deref_mut(), val.and_then(parse_bool))
                 && !explicit.dynamic_deps
             {
                 *dd = b;
@@ -379,7 +459,7 @@ fn apply_long(
                 Some(n.as_str())
             });
             if let Some(b) = val.and_then(parse_bool) {
-                req.binpkg_respect_use = Some(b);
+                dst.req.binpkg_respect_use = Some(b);
             }
         }
         "jobs" => {
@@ -392,7 +472,7 @@ fn apply_long(
                 // Bare `--jobs` in Portage means parallel up to available CPUs.
                 Some(std::thread::available_parallelism().map_or(1, usize::from))
             };
-            if let (Some(ex), Some(n)) = (exec, parsed)
+            if let (Some(ex), Some(n)) = (dst.exec.as_deref_mut(), parsed)
                 && !explicit.jobs
             {
                 ex.jobs = n;
@@ -407,7 +487,7 @@ fn apply_long(
             } else {
                 None
             };
-            if let (Some(ex), Some(v)) = (exec, parsed)
+            if let (Some(ex), Some(v)) = (dst.exec.as_deref_mut(), parsed)
                 && !explicit.load_average
             {
                 ex.load_average = Some(v);
@@ -415,7 +495,7 @@ fn apply_long(
         }
         "keep-going" => {
             if let Some(on) = next_opt_bool(inline, tokens, idx)
-                && let Some(ex) = exec
+                && let Some(ex) = dst.exec.as_deref_mut()
                 && !explicit.keep_going
             {
                 ex.keep_going = on;
@@ -423,12 +503,49 @@ fn apply_long(
         }
         "ask" => {
             if let Some(on) = next_opt_bool(inline, tokens, idx)
-                && let Some(ask_ref) = ask
+                && let Some(ask_ref) = dst.ask.as_deref_mut()
                 && !explicit.ask
                 && !explicit.dry_run
                 && output == Output::Human
             {
                 *ask_ref = on;
+            }
+        }
+        "verbose" => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx)
+                && let Some(verb) = dst.verbosity.as_deref_mut()
+                && !explicit.verbosity
+            {
+                *verb = if on {
+                    Verbosity::Verbose
+                } else {
+                    Verbosity::Normal
+                };
+            }
+        }
+        "quiet" => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx)
+                && let Some(verb) = dst.verbosity.as_deref_mut()
+                && !explicit.verbosity
+            {
+                *verb = if on {
+                    Verbosity::Quiet
+                } else {
+                    Verbosity::Normal
+                };
+            }
+        }
+        "color" => {
+            let val = inline.or_else(|| {
+                let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
+                *idx += 1;
+                Some(n.as_str())
+            });
+            if let (Some(c), Some(parsed)) =
+                (dst.color.as_deref_mut(), val.and_then(ColorChoice::parse))
+                && !explicit.color
+            {
+                *c = parsed;
             }
         }
         _ => {}
@@ -440,56 +557,82 @@ fn apply_short_cluster(
     cluster: &str,
     tokens: &[String],
     idx: &mut usize,
-    req: &mut ResolveRequest,
-    mut exec: Option<&mut ExecOptions>,
-    mut ask: Option<&mut bool>,
+    dst: &mut ApplyTargets<'_>,
     output: Output,
     explicit: &ExplicitFlags,
+    locks: BinpkgLocks,
 ) {
     let mut chars = cluster.char_indices().peekable();
     while let Some((pos, ch)) = chars.next() {
         match ch {
-            'u' if !explicit.update => req.update = true,
-            'D' if !explicit.deep => req.deep = true,
-            'N' if !explicit.newuse => req.newuse = true,
-            'U' if !explicit.changed_use => req.changed_use = true,
-            '1' if !explicit.oneshot => req.oneshot = true,
-            'n' if !explicit.noreplace => req.noreplace = true,
-            'k' if !explicit.usepkg => req.usepkg = true,
+            'u' if !explicit.update => dst.req.update = true,
+            'D' if !explicit.deep => dst.req.deep = true,
+            'N' if !explicit.newuse => dst.req.newuse = true,
+            'U' if !explicit.changed_use => dst.req.changed_use = true,
+            '1' if !explicit.oneshot => dst.req.oneshot = true,
+            'n' if !explicit.noreplace => dst.req.noreplace = true,
+            'k' if !explicit.usepkg => dst.req.usepkg = true,
             'g' => {
+                if locks.no_usepkg || locks.no_getbinpkgonly {
+                    continue;
+                }
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                    req.getbinpkg = true;
+                    dst.req.getbinpkg = true;
                 }
                 if !explicit.usepkg && !explicit.getbinpkgonly {
-                    req.usepkg = true;
+                    dst.req.usepkg = true;
                 }
             }
             'K' => {
+                if locks.no_usepkg || locks.no_usepkgonly || locks.no_getbinpkgonly {
+                    continue;
+                }
                 if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                    req.usepkgonly = true;
+                    dst.req.usepkgonly = true;
                 }
                 if !explicit.usepkg && !explicit.getbinpkgonly {
-                    req.usepkg = true;
+                    dst.req.usepkg = true;
                 }
             }
             'G' => {
+                if locks.no_usepkg
+                    || locks.no_getbinpkg
+                    || locks.no_usepkgonly
+                    || locks.no_getbinpkgonly
+                {
+                    continue;
+                }
                 if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                    req.usepkgonly = true;
+                    dst.req.usepkgonly = true;
                 }
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                    req.getbinpkg = true;
+                    dst.req.getbinpkg = true;
                 }
                 if !explicit.usepkg && !explicit.getbinpkgonly {
-                    req.usepkg = true;
+                    dst.req.usepkg = true;
                 }
             }
             'a' => {
-                if let Some(ask_ref) = ask.as_deref_mut()
+                if let Some(ask_ref) = dst.ask.as_deref_mut()
                     && !explicit.ask
                     && !explicit.dry_run
                     && output == Output::Human
                 {
                     *ask_ref = true;
+                }
+            }
+            'v' => {
+                if let Some(verb) = dst.verbosity.as_deref_mut()
+                    && !explicit.verbosity
+                {
+                    *verb = Verbosity::Verbose;
+                }
+            }
+            'q' => {
+                if let Some(verb) = dst.verbosity.as_deref_mut()
+                    && !explicit.verbosity
+                {
+                    *verb = Verbosity::Quiet;
                 }
             }
             'j' => {
@@ -507,7 +650,7 @@ fn apply_short_cluster(
                 } else {
                     Some(std::thread::available_parallelism().map_or(1, usize::from))
                 };
-                if let (Some(ex), Some(n)) = (exec.as_deref_mut(), parsed)
+                if let (Some(ex), Some(n)) = (dst.exec.as_deref_mut(), parsed)
                     && !explicit.jobs
                 {
                     ex.jobs = n;
@@ -527,250 +670,18 @@ fn apply_short_cluster(
                 } else {
                     None
                 };
-                if let (Some(ex), Some(v)) = (exec.as_deref_mut(), parsed)
+                if let (Some(ex), Some(v)) = (dst.exec.as_deref_mut(), parsed)
                     && !explicit.load_average
                 {
                     ex.load_average = Some(v);
                 }
             }
-            // Harmless Portage display/query flags (`-v`, `-q`, `-t`, etc.) are ignored.
+            // Harmless Portage display/query flags (`-t`, etc.) are ignored.
             _ => {}
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cfg_with(raw: &str) -> PortageConfig {
-        let mut cfg = PortageConfig::default();
-        cfg.vars
-            .insert("EMERGE_DEFAULT_OPTS".into(), raw.to_owned());
-        cfg
-    }
-
-    #[test]
-    fn shell_tokenizer_handles_quotes_and_escapes() {
-        let toks = tokenize_default_opts(
-            "--jobs 4 --load-average=28.0 --ask --exclude='dev-lang/rust' --msg \"a b\\\"c\" foo\\ bar",
-        );
-        assert_eq!(
-            toks,
-            [
-                "--jobs",
-                "4",
-                "--load-average=28.0",
-                "--ask",
-                "--exclude=dev-lang/rust",
-                "--msg",
-                "a b\"c",
-                "foo bar"
-            ]
-        );
-    }
-
-    #[test]
-    fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
-        let cfg = cfg_with(
-            "--jobs 4 --load-average=28.0 --ask --verbose --backtrack 30 \
-             --color=y --tree --autounmask=n --keep-going=y --with-bdeps=y -g",
-        );
-        // 1. Default weave inherits everything relevant and ignores harmless flags.
-        let mut req = ResolveRequest::default();
-        let mut exec = ExecOptions::default();
-        let mut ask = false;
-        apply_weave_defaults(
-            &cfg,
-            &mut req,
-            &mut exec,
-            false,
-            &mut ask,
-            Output::Human,
-            &ExplicitFlags::default(),
-        );
-        assert_eq!(exec.jobs, 4);
-        assert_eq!(exec.load_average, Some(28.0));
-        assert!(ask && exec.keep_going);
-        assert!(req.getbinpkg && req.usepkg && req.with_bdeps == Some(true));
-
-        // 2. Explicit CLI flags override EMERGE_DEFAULT_OPTS.
-        let mut req2 = ResolveRequest {
-            with_bdeps: Some(false),
-            ..ResolveRequest::default()
-        };
-        let mut exec2 = ExecOptions {
-            jobs: 8,
-            load_average: Some(12.0),
-            keep_going: false,
-            ..ExecOptions::default()
-        };
-        let mut ask2 = false;
-        let explicit = ExplicitFlags {
-            jobs: true,
-            load_average: true,
-            ask: true,
-            keep_going: true,
-            with_bdeps: true,
-            ..ExplicitFlags::default()
-        };
-        apply_weave_defaults(
-            &cfg,
-            &mut req2,
-            &mut exec2,
-            false,
-            &mut ask2,
-            Output::Human,
-            &explicit,
-        );
-        assert_eq!(exec2.jobs, 8);
-        assert_eq!(exec2.load_average, Some(12.0));
-        assert!(!ask2 && !exec2.keep_going);
-        assert_eq!(req2.with_bdeps, Some(false));
-
-        // 3. Inherited --ask is suppressed on --dry-run and --json/--ndjson.
-        for (dry, out) in [
-            (true, Output::Human),
-            (false, Output::Json),
-            (false, Output::Ndjson),
-        ] {
-            let mut req3 = ResolveRequest::default();
-            let mut exec3 = ExecOptions {
-                dry_run: dry,
-                ..ExecOptions::default()
-            };
-            let mut ask3 = false;
-            let exp3 = ExplicitFlags {
-                dry_run: dry,
-                ..ExplicitFlags::default()
-            };
-            apply_weave_defaults(&cfg, &mut req3, &mut exec3, false, &mut ask3, out, &exp3);
-            assert!(!ask3, "dry={dry} out={out:?}");
-            assert_eq!(exec3.jobs, 4);
-        }
-
-        // 4. --ignore-default-opts disables inheritance completely.
-        let mut req4 = ResolveRequest::default();
-        let mut exec4 = ExecOptions::default();
-        let mut ask4 = false;
-        let exp4 = ExplicitFlags {
-            ignore_default_opts: true,
-            ..ExplicitFlags::default()
-        };
-        apply_weave_defaults(
-            &cfg,
-            &mut req4,
-            &mut exec4,
-            false,
-            &mut ask4,
-            Output::Human,
-            &exp4,
-        );
-        assert_eq!(exec4.jobs, 1);
-        assert_eq!(exec4.load_average, None);
-        assert!(!ask4 && !req4.getbinpkg);
-    }
-
-    #[test]
-    fn resolve_inherits_solver_only_and_handles_short_clusters() {
-        let cfg = cfg_with("-uDNj6 -l 10.5 --ask --binpkg-respect-use=y");
-        let mut req = ResolveRequest::default();
-        apply_solver_defaults(&cfg, &mut req, &ExplicitFlags::default());
-        assert!(req.update && req.deep && req.newuse);
-        assert_eq!(req.binpkg_respect_use, Some(true));
-
-        let mut req_w = ResolveRequest::default();
-        let mut exec_w = ExecOptions::default();
-        let mut ask_w = false;
-        apply_weave_defaults(
-            &cfg,
-            &mut req_w,
-            &mut exec_w,
-            false,
-            &mut ask_w,
-            Output::Human,
-            &ExplicitFlags::default(),
-        );
-        assert_eq!(exec_w.jobs, 6);
-        assert_eq!(exec_w.load_average, Some(10.5));
-        assert!(ask_w);
-    }
-
-    #[test]
-    fn prune_inherits_ask_with_bdeps_and_keep_going_preserving_none_default() {
-        // Without `--with-bdeps` in EMERGE_DEFAULT_OPTS, `req.with_bdeps` stays `None`.
-        let cfg = cfg_with("--jobs 4 --ask --verbose --keep-going=y");
-        let mut req = DepcleanRequest::default();
-        let mut keep_going = false;
-        let mut ask = false;
-        apply_prune_defaults(
-            &cfg,
-            &mut req,
-            false,
-            &mut keep_going,
-            &mut ask,
-            Output::Human,
-            &ExplicitFlags::default(),
-        );
-        assert_eq!(req.with_bdeps, None);
-        assert!(req.dynamic_deps);
-        assert!(ask && keep_going);
-
-        // Explicit `--with-bdeps=n` & `--dynamic-deps=n` in EMERGE_DEFAULT_OPTS are inherited.
-        let cfg_nb = cfg_with("--with-bdeps=n --dynamic-deps=n --ask");
-        let mut req_nb = DepcleanRequest::default();
-        let mut kg = false;
-        let mut ask_nb = false;
-        apply_prune_defaults(
-            &cfg_nb,
-            &mut req_nb,
-            true,
-            &mut kg,
-            &mut ask_nb,
-            Output::Human,
-            &ExplicitFlags::default(),
-        );
-        assert_eq!(req_nb.with_bdeps, Some(false));
-        assert!(!req_nb.dynamic_deps);
-        assert!(!ask_nb, "dry_run must suppress inherited --ask");
-
-        // Space-separated `--dynamic-deps n` is also inherited cleanly.
-        let cfg_sp = cfg_with("--dynamic-deps n");
-        let mut req_sp = DepcleanRequest::default();
-        apply_prune_defaults(
-            &cfg_sp,
-            &mut req_sp,
-            false,
-            &mut kg,
-            &mut ask_nb,
-            Output::Human,
-            &ExplicitFlags::default(),
-        );
-        assert!(!req_sp.dynamic_deps);
-
-        // Explicit CLI `--with-bdeps=y --dynamic-deps=y` override EMERGE_DEFAULT_OPTS.
-        let mut req_ov = DepcleanRequest {
-            with_bdeps: Some(true),
-            dynamic_deps: true,
-            ..DepcleanRequest::default()
-        };
-        let exp = ExplicitFlags {
-            with_bdeps: true,
-            dynamic_deps: true,
-            ask: true,
-            ..ExplicitFlags::default()
-        };
-        apply_prune_defaults(
-            &cfg_nb,
-            &mut req_ov,
-            false,
-            &mut kg,
-            &mut ask_nb,
-            Output::Human,
-            &exp,
-        );
-        assert_eq!(req_ov.with_bdeps, Some(true));
-        assert!(req_ov.dynamic_deps);
-        assert!(!ask_nb);
-    }
-}
+#[path = "default_opts_tests.rs"]
+mod tests;

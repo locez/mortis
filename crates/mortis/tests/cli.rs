@@ -134,8 +134,44 @@ fn help_version_and_usage_errors() {
     let help = run(&["--help"], None);
     assert_eq!(help.status.code(), Some(0));
     let usage = String::from_utf8_lossy(&help.stdout);
-    assert!(usage.contains("Usage: mortis upgrade"), "{usage}");
-    assert!(usage.contains("mortis fetch"), "{usage}");
+    assert!(usage.contains("Usage: mortis <command>"), "{usage}");
+    for sub in [
+        "upgrade",
+        "weave",
+        "prune",
+        "resolve",
+        "fetch",
+        "search",
+        "why",
+        "show",
+        "completions",
+    ] {
+        assert!(usage.contains(sub), "missing {sub} in:\n{usage}");
+    }
+
+    // Bare `mortis` prints concise top-level help to stderr and exits 2.
+    let bare = run(&[], None);
+    assert_eq!(bare.status.code(), Some(2));
+    assert!(bare.stdout.is_empty());
+    let bare_err = String::from_utf8_lossy(&bare.stderr);
+    assert!(bare_err.contains("Usage: mortis <command>"), "{bare_err}");
+
+    // Smart typo and target hints on unknown bare arguments.
+    let typo = run(&["upgarde"], None);
+    assert_eq!(typo.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&typo.stderr).contains("did you mean 'upgrade'?"),
+        "{}",
+        String::from_utf8_lossy(&typo.stderr)
+    );
+    let target_hint = run(&["@world"], None);
+    assert_eq!(target_hint.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&target_hint.stderr)
+            .contains("did you mean 'mortis weave @world'?"),
+        "{}",
+        String::from_utf8_lossy(&target_hint.stderr)
+    );
 
     let ver = run(&["--version"], None);
     assert_eq!(ver.status.code(), Some(0));
@@ -536,7 +572,40 @@ fn native_fetch_emit_plan_restricted_and_real_download() {
     assert_eq!(m.distfiles[0].filename, "delta-1.0.tar.gz");
     assert_eq!(m.distfiles[0].uris, [url]);
 
-    // 2. Full pure-Rust solve -> download -> verify into temp --distdir.
+    // 2. `mortis fetch -p` / `--pretend` MUST never download files (reports Planned).
+    let pretend_dir = TempDir::new("native-pretend-distdir");
+    let pretend_fetch = run(
+        &[
+            "fetch",
+            "-p",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "--repo-override",
+            &repo_ov,
+            "--distdir",
+            pretend_dir.0.to_str().unwrap(),
+            "--json",
+            "-1",
+            "dev-libs/delta",
+        ],
+        None,
+    );
+    assert_eq!(
+        pretend_fetch.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pretend_fetch.stderr)
+    );
+    let pretend_report: FetchReport = serde_json::from_slice(&pretend_fetch.stdout).unwrap();
+    assert_eq!(pretend_report.items[0].outcome, Outcome::Planned);
+    assert!(
+        !pretend_dir.0.join("delta-1.0.tar.gz").exists(),
+        "fetch -p must never download distfiles"
+    );
+
+    // 3. Full pure-Rust solve -> download -> verify into temp --distdir.
     let distdir = TempDir::new("native-distdir");
     let fetched = run(
         &[

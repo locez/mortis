@@ -12,13 +12,15 @@ use mortis_exec::{
 };
 use mortis_fetch::EventSink;
 use mortis_kernel::{CapId, Capabilities, Fiber, weave};
-use mortis_plan::{FetchManifest, Resolver, SignaturePolicy};
+use mortis_plan::FetchManifest;
+use mortis_plan::SignaturePolicy;
 use mortis_solver::{Engine as SolverEngine, SolverConfig};
 use mortis_store::config::PortageConfig;
 use mortis_store::keyring::load_keyblocks;
 use mortis_store::signature::{PgpVerifier, SignatureVerifier};
 
-use crate::args::{MergeBackend, Output};
+use crate::args::{MergeBackend, Output, Verbosity};
+use crate::output::ColorChoice;
 use crate::weave_dash::DashMode;
 use crate::{output, weave_out};
 
@@ -29,10 +31,14 @@ pub(crate) type WireError = Box<dyn Error + Send + Sync>;
 pub(crate) fn capabilities(
     manifest: FetchManifest,
     output: Output,
+    verbosity: Verbosity,
+    color: ColorChoice,
 ) -> Result<Capabilities, WireError> {
     let mut caps = Capabilities::default();
     caps.provide(manifest)?;
     caps.provide(output)?;
+    caps.provide(verbosity)?;
+    caps.provide(color)?;
     weave::<WireError>(&mut caps, &[&Progress, &Keyring])?;
     Ok(caps)
 }
@@ -55,6 +61,8 @@ pub(crate) fn weave_capabilities(
     merge_backend: MergeBackend,
     dash_mode: DashMode,
     output: Output,
+    verbosity: Verbosity,
+    color: ColorChoice,
     total_actions: usize,
     max_jobs: usize,
     needs_verifier: bool,
@@ -73,6 +81,8 @@ pub(crate) fn weave_capabilities(
     caps.provide(Arc::new(EmergeLog::from_config(config)))?;
     caps.provide(WeaveSpec {
         dash_mode,
+        verbosity,
+        color,
         total_actions,
         max_jobs,
         gpg_dir: config.gpg_dir.clone(),
@@ -158,6 +168,8 @@ impl Fiber for WeaveMergeProvider {
 
 struct WeaveSpec {
     dash_mode: DashMode,
+    verbosity: Verbosity,
+    color: ColorChoice,
     total_actions: usize,
     max_jobs: usize,
     gpg_dir: Option<std::path::PathBuf>,
@@ -194,6 +206,8 @@ impl Fiber for WeaveProgress {
             spec.dash_mode,
             spec.total_actions,
             spec.max_jobs,
+            spec.verbosity,
+            spec.color,
         );
         if let Some(sink) = sink {
             caps.provide(sink)?;
@@ -235,7 +249,7 @@ impl Fiber for WeaveKeyring {
     }
 }
 
-/// `SolverConfig` → `Arc<dyn Resolver>` (pure-Rust `mortis-solver` provider).
+/// `SolverConfig` → `SolverEngine` (pure-Rust `mortis-solver` provider).
 struct NativeResolver;
 
 impl Fiber for NativeResolver {
@@ -246,7 +260,7 @@ impl Fiber for NativeResolver {
     }
 
     fn provides(&self) -> Vec<CapId> {
-        vec![CapId::of::<Arc<dyn Resolver>>()]
+        vec![CapId::of::<SolverEngine>()]
     }
 
     fn requires(&self) -> Vec<CapId> {
@@ -255,8 +269,7 @@ impl Fiber for NativeResolver {
 
     fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
         let config = caps.inject::<SolverConfig>(self.name())?.clone();
-        let resolver: Arc<dyn Resolver> = Arc::new(SolverEngine::new(config));
-        caps.provide(resolver)?;
+        caps.provide(SolverEngine::new(config))?;
         Ok(())
     }
 }
@@ -276,11 +289,18 @@ impl Fiber for Progress {
     }
 
     fn requires(&self) -> Vec<CapId> {
-        vec![CapId::of::<Output>()]
+        vec![
+            CapId::of::<Output>(),
+            CapId::of::<Verbosity>(),
+            CapId::of::<ColorChoice>(),
+        ]
     }
 
     fn run(&self, caps: &mut Capabilities) -> Result<(), WireError> {
-        if let Some(sink) = output::sink(*caps.inject::<Output>(self.name())?) {
+        let out = *caps.inject::<Output>(self.name())?;
+        let verb = *caps.inject::<Verbosity>(self.name())?;
+        let color = *caps.inject::<ColorChoice>(self.name())?;
+        if let Some(sink) = output::sink(out, verb, color) {
             caps.provide(sink)?;
         }
         Ok(())
@@ -356,8 +376,13 @@ mod tests {
 
     #[test]
     fn json_output_and_unsigned_plans_degrade_to_no_capabilities() {
-        let caps =
-            capabilities(manifest(SignaturePolicy::Ignore, Some("/x")), Output::Json).unwrap();
+        let caps = capabilities(
+            manifest(SignaturePolicy::Ignore, Some("/x")),
+            Output::Json,
+            Verbosity::Normal,
+            ColorChoice::Auto,
+        )
+        .unwrap();
         assert!(caps.optional::<Arc<dyn EventSink>>().is_none());
         assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
         assert!(caps.optional::<FetchManifest>().is_some());
@@ -366,17 +391,23 @@ mod tests {
     #[test]
     fn missing_keyring_degrades_and_progress_is_provided() {
         let m = manifest(SignaturePolicy::Required, Some("/nonexistent/mortis-gnupg"));
-        let caps = capabilities(m, Output::Ndjson).unwrap();
+        let caps = capabilities(m, Output::Ndjson, Verbosity::Normal, ColorChoice::Auto).unwrap();
         assert!(caps.optional::<Arc<dyn EventSink>>().is_some());
         assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
-        let caps = capabilities(manifest(SignaturePolicy::IfPresent, None), Output::Human).unwrap();
+        let caps = capabilities(
+            manifest(SignaturePolicy::IfPresent, None),
+            Output::Human,
+            Verbosity::Normal,
+            ColorChoice::Auto,
+        )
+        .unwrap();
         assert!(caps.optional::<Arc<dyn SignatureVerifier>>().is_none());
     }
 
     #[test]
     fn resolve_capabilities_provides_native_resolver() {
         let caps = resolve_capabilities(SolverConfig::default()).unwrap();
-        assert!(caps.optional::<Arc<dyn Resolver>>().is_some());
+        assert!(caps.optional::<SolverEngine>().is_some());
         assert!(caps.optional::<SolverConfig>().is_some());
     }
 
@@ -388,6 +419,8 @@ mod tests {
             MergeBackend::Portage,
             DashMode::Prune,
             Output::Ndjson,
+            Verbosity::Normal,
+            ColorChoice::Auto,
             3,
             4,
             false,
@@ -419,6 +452,8 @@ mod tests {
             MergeBackend::Portage,
             DashMode::Weave,
             Output::Json,
+            Verbosity::Normal,
+            ColorChoice::Auto,
             1,
             2,
             false,
@@ -479,6 +514,8 @@ mod tests {
             MergeBackend::Native,
             DashMode::Weave,
             Output::Json,
+            Verbosity::Normal,
+            ColorChoice::Auto,
             1,
             1,
             false,

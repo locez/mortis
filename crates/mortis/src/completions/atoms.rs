@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mortis_store::fuzzy::{MatchTier, match_tier};
+
 use super::Candidate;
 use super::spec::{
     complete_repo_slot, complete_repo_version, complete_vdb_slot, complete_vdb_version,
@@ -25,6 +27,7 @@ const IGNORED_REPO_DIRS: &[&str] = &[
 
 struct RankedHit {
     pkg_tier: u8,
+    installed_rank: u8,
     cat_tier: u8,
     len_key: usize,
     cat: String,
@@ -33,9 +36,10 @@ struct RankedHit {
 }
 
 impl RankedHit {
-    fn sort_key(&self) -> (u8, u8, usize, &str, &str) {
+    fn sort_key(&self) -> (u8, u8, u8, usize, &str, &str) {
         (
             self.pkg_tier,
+            self.installed_rank,
             self.cat_tier,
             self.len_key,
             &self.cat,
@@ -109,46 +113,9 @@ pub(crate) fn split_atom_op(cur: &str) -> (&str, &str) {
     ("", cur)
 }
 
-/// 5-tier case-insensitive matcher (`query_lower` must already be ASCII lowercase):
-/// 0 exact, 1 prefix, 2 `-`/`_` segment prefix, 3 substring, 4 subsequence (`len >= 2`).
-pub(super) fn match_tier(haystack: &str, query_lower: &str) -> Option<u8> {
-    if query_lower.is_empty() {
-        return Some(0);
-    }
-    let h = haystack.to_ascii_lowercase();
-    if h == query_lower {
-        return Some(0);
-    }
-    if h.starts_with(query_lower) {
-        return Some(1);
-    }
-    let hb = h.as_bytes();
-    for (i, &b) in hb.iter().enumerate() {
-        if (b == b'-' || b == b'_') && h[i + 1..].starts_with(query_lower) {
-            return Some(2);
-        }
-    }
-    if h.contains(query_lower) {
-        return Some(3);
-    }
-    if query_lower.len() >= 2 && is_subsequence(hb, query_lower.as_bytes()) {
-        return Some(4);
-    }
-    None
-}
-
-fn is_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
-    let mut hi = 0;
-    for &nb in needle {
-        while hi < haystack.len() && haystack[hi] != nb {
-            hi += 1;
-        }
-        if hi == haystack.len() {
-            return false;
-        }
-        hi += 1;
-    }
-    true
+/// Thin wrapper over [`mortis_store::fuzzy::match_tier`] returning `u8` rank (`0..=4`).
+pub(super) fn fuzzy_tier(haystack: &str, query: &str) -> Option<u8> {
+    match_tier(haystack, query).map(MatchTier::as_u8)
 }
 
 /// Splits a VDB `<pf>` directory name into `(pn, version)` per PMS 3.2.
@@ -277,13 +244,11 @@ pub(super) fn complete_vdb_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
             return Vec::new();
         }
         let exact_cat = pkgs.keys().any(|(c, _)| c == cat_part);
-        let cat_q = cat_part.to_ascii_lowercase();
-        let pkg_q = pkg_part.to_ascii_lowercase();
         let mut hits = Vec::new();
         for ((cat, pn), vers) in &pkgs {
             let cat_tier = if exact_cat {
                 if cat == cat_part { 0 } else { continue }
-            } else if let Some(t) = match_tier(cat, &cat_q) {
+            } else if let Some(t) = fuzzy_tier(cat, cat_part) {
                 t
             } else {
                 continue;
@@ -291,12 +256,13 @@ pub(super) fn complete_vdb_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
             let Some(pkg_tier) = (if pkg_part.is_empty() {
                 Some(0)
             } else {
-                match_tier(pn, &pkg_q)
+                fuzzy_tier(pn, pkg_part)
             }) else {
                 continue;
             };
             hits.push(RankedHit {
                 pkg_tier,
+                installed_rank: 0,
                 cat_tier,
                 len_key: if pkg_part.is_empty() { 0 } else { pn.len() },
                 cat: cat.clone(),
@@ -312,13 +278,14 @@ pub(super) fn complete_vdb_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
     for ((cat, pn), vers) in &pkgs {
         let make = |pkg_tier| RankedHit {
             pkg_tier,
+            installed_rank: 0,
             cat_tier: 0,
             len_key: pn.len(),
             cat: cat.clone(),
             pkg: pn.clone(),
             desc: vdb_desc(vers),
         };
-        match match_tier(pn, &q) {
+        match fuzzy_tier(pn, atom) {
             Some(t @ (0 | 1)) => t01.push(make(t)),
             Some(t @ (2 | 3)) => t23.push(make(t)),
             Some(4) => t4.push(make(4)),
@@ -331,12 +298,15 @@ pub(super) fn complete_vdb_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
     emit_bare(op, t01, mid, t23, t4)
 }
 
-/// Smart parallel repository atom completion for `weave`/`upgrade`/`resolve`/`fetch`.
+/// Smart parallel repository atom completion for `weave`/`upgrade`/`resolve`/`fetch`/`show`/`search`.
+/// When `prioritize_installed` is true (`upgrade`, `show`), VDB-installed packages rank ahead
+/// of uninstalled packages of the same match tier.
 pub(super) fn complete_repo_atoms(
     config_root: &Path,
     root: &Path,
     overrides: &[(String, PathBuf)],
     cur: &str,
+    prioritize_installed: bool,
 ) -> Vec<Candidate> {
     let (op, atom) = split_atom_op(cur);
     let repos = discover_repos(config_root, overrides);
@@ -368,7 +338,14 @@ pub(super) fn complete_repo_atoms(
             }
         }
         let installed: HashSet<(String, String)> = scan_vdb_packages(root).into_keys().collect();
-        return complete_repo_with_slash(&repos, &installed, op, cat_part, pkg_part);
+        return complete_repo_with_slash(
+            &repos,
+            &installed,
+            op,
+            cat_part,
+            pkg_part,
+            prioritize_installed,
+        );
     }
     let installed: HashSet<(String, String)> = scan_vdb_packages(root).into_keys().collect();
 
@@ -384,12 +361,18 @@ pub(super) fn complete_repo_atoms(
         .map(|cat| Candidate::new(format!("{op}{cat}/"), "category"))
         .collect();
 
-    let hits = parallel_scan_categories(&cat_dirs, |pkg| match_tier(pkg, &q));
+    let hits = parallel_scan_categories(&cat_dirs, |pkg| fuzzy_tier(pkg, atom));
     let (mut t01, mut t23, mut t4) = (Vec::new(), Vec::new(), Vec::new());
     for ((cat, pkg), (pkg_tier, repo)) in hits {
-        let desc = repo_pkg_desc(&repo, &installed, &cat, &pkg);
+        let is_inst = installed.contains(&(cat.clone(), pkg.clone()));
+        let desc = if is_inst {
+            format!("{repo} [installed]")
+        } else {
+            repo
+        };
         let hit = RankedHit {
             pkg_tier,
+            installed_rank: u8::from(!(prioritize_installed && is_inst)),
             cat_tier: 0,
             len_key: pkg.len(),
             cat,
@@ -405,25 +388,13 @@ pub(super) fn complete_repo_atoms(
     emit_bare(op, t01, mid, t23, t4)
 }
 
-fn repo_pkg_desc(
-    repo: &str,
-    installed: &HashSet<(String, String)>,
-    cat: &str,
-    pkg: &str,
-) -> String {
-    if installed.contains(&(cat.to_owned(), pkg.to_owned())) {
-        format!("{repo} [installed]")
-    } else {
-        repo.to_owned()
-    }
-}
-
 fn complete_repo_with_slash(
     repos: &[(String, PathBuf)],
     installed: &HashSet<(String, String)>,
     op: &str,
     cat_part: &str,
     pkg_part: &str,
+    prioritize_installed: bool,
 ) -> Vec<Candidate> {
     if !valid_slash_parts(cat_part, pkg_part) {
         return Vec::new();
@@ -441,10 +412,9 @@ fn complete_repo_with_slash(
     let dirs = if !exact_dirs.is_empty() {
         exact_dirs
     } else {
-        let cat_q = cat_part.to_ascii_lowercase();
         let mut matched = Vec::new();
         for (repo, cat, path) in collect_category_dirs(repos) {
-            if let Some(ct) = match_tier(&cat, &cat_q) {
+            if let Some(ct) = fuzzy_tier(&cat, cat_part) {
                 cat_tiers
                     .entry(cat.clone())
                     .and_modify(|e| *e = (*e).min(ct))
@@ -458,21 +428,26 @@ fn complete_repo_with_slash(
         return Vec::new();
     }
 
-    let pkg_q = pkg_part.to_ascii_lowercase();
     let hits = parallel_scan_categories(&dirs, |pkg| {
         if pkg_part.is_empty() {
             Some(0)
         } else {
-            match_tier(pkg, &pkg_q)
+            fuzzy_tier(pkg, pkg_part)
         }
     });
     let ranked = hits
         .into_iter()
         .map(|((cat, pkg), (pkg_tier, repo))| {
             let cat_tier = cat_tiers.get(&cat).copied().unwrap_or(0);
-            let desc = repo_pkg_desc(&repo, installed, &cat, &pkg);
+            let is_inst = installed.contains(&(cat.clone(), pkg.clone()));
+            let desc = if is_inst {
+                format!("{repo} [installed]")
+            } else {
+                repo
+            };
             RankedHit {
                 pkg_tier,
+                installed_rank: u8::from(!(prioritize_installed && is_inst)),
                 cat_tier,
                 len_key: if pkg_part.is_empty() { 0 } else { pkg.len() },
                 cat,

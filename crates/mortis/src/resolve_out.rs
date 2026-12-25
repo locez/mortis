@@ -13,18 +13,24 @@ use mortis_plan::{
     UseFlagState,
 };
 
-use crate::output::{Style, human_bytes};
+use crate::args::Verbosity;
+use crate::output::{ColorChoice, Style, human_bytes};
 
 /// Prints `plan` in JSON (stdout) or human `-pv` format (stdout + conflict
 /// details on stderr).
-pub(crate) fn render(plan: &ResolvePlan, json: bool) -> Result<(), String> {
+pub(crate) fn render(
+    plan: &ResolvePlan,
+    json: bool,
+    verbosity: Verbosity,
+    color: ColorChoice,
+) -> Result<(), String> {
     if json {
         let text = serde_json::to_string_pretty(plan).map_err(|e| e.to_string())?;
         let _ = writeln!(io::stdout().lock(), "{text}");
         return Ok(());
     }
     if plan.status == ResolveStatus::Unsat {
-        let style = Style::stderr();
+        let style = Style::for_stderr(color);
         let mut err = io::stderr().lock();
         if let Some(conflict) = &plan.conflict {
             let _ = writeln!(err, "{}", format_conflict(conflict, style));
@@ -38,14 +44,14 @@ pub(crate) fn render(plan: &ResolvePlan, json: bool) -> Result<(), String> {
         let _ = writeln!(err, "{}", format_timing(&plan.stats, style));
         return Ok(());
     }
-    let style = Style::stdout();
+    let style = Style::for_stdout(color);
     let mut out = io::stdout().lock();
-    let _ = write!(out, "{}", format_plan(plan, style));
+    let _ = write!(out, "{}", format_plan_with(plan, verbosity, style));
     Ok(())
 }
 
-/// Formats a resolved plan in `-pv`-style text (pure function for testing).
-fn format_plan(plan: &ResolvePlan, style: Style) -> String {
+/// Formats a resolved plan in `-pv`-style text using `verbosity` (shared with `prompt`).
+pub(crate) fn format_plan_with(plan: &ResolvePlan, verbosity: Verbosity, style: Style) -> String {
     let mut buf = String::new();
     for w in &plan.warnings {
         buf.push_str(&format!("{} {w}\n", style.paint("33;1", "!!!")));
@@ -62,7 +68,7 @@ fn format_plan(plan: &ResolvePlan, style: Style) -> String {
         buf.push('\n');
     }
     for a in &plan.actions {
-        buf.push_str(&format_action(a, &expand, style));
+        buf.push_str(&format_action(a, &expand, verbosity, style));
         buf.push('\n');
     }
     buf.push('\n');
@@ -72,6 +78,11 @@ fn format_plan(plan: &ResolvePlan, style: Style) -> String {
     buf.push_str(&format_timing(&plan.stats, style));
     buf.push('\n');
     buf
+}
+
+#[cfg(test)]
+fn format_plan(plan: &ResolvePlan, style: Style) -> String {
+    format_plan_with(plan, Verbosity::Verbose, style)
 }
 
 fn append_notices(buf: &mut String, plan: &ResolvePlan, style: Style) {
@@ -214,7 +225,12 @@ fn format_old_ref(a: &PlannedAction) -> Option<String> {
     })
 }
 
-fn format_action(a: &PlannedAction, expand: &ExpandLayout, style: Style) -> String {
+fn format_action(
+    a: &PlannedAction,
+    expand: &ExpandLayout,
+    verbosity: Verbosity,
+    style: Style,
+) -> String {
     let badge = action_badge(a, style);
     let mut name = a.cpv.clone();
     if let Some(bid) = a.build_id {
@@ -236,7 +252,7 @@ fn format_action(a: &PlannedAction, expand: &ExpandLayout, style: Style) -> Stri
     if let Some(old_ref) = format_old_ref(a) {
         line.push_str(&format!(" [{}]", style.paint("34;1", &old_ref)));
     }
-    let use_str = format_use_groups(&a.use_flags, expand, style);
+    let use_str = format_use_groups_with(&a.use_flags, expand, verbosity, style);
     if !use_str.is_empty() {
         line.push(' ');
         line.push_str(&use_str);
@@ -247,13 +263,27 @@ fn format_action(a: &PlannedAction, expand: &ExpandLayout, style: Style) -> Stri
     line
 }
 
+#[cfg(test)]
 fn format_use_groups(flags: &[UseFlagState], expand: &ExpandLayout, style: Style) -> String {
-    if flags.is_empty() {
+    format_use_groups_with(flags, expand, Verbosity::Verbose, style)
+}
+
+fn format_use_groups_with(
+    flags: &[UseFlagState],
+    expand: &ExpandLayout,
+    verbosity: Verbosity,
+    style: Style,
+) -> String {
+    if flags.is_empty() || verbosity == Verbosity::Quiet {
         return String::new();
     }
+    let diff_only = verbosity == Verbosity::Normal;
     let mut plain: Vec<(&UseFlagState, &str)> = Vec::new();
     let mut groups: BTreeMap<&str, Vec<(&UseFlagState, &str)>> = BTreeMap::new();
     for f in flags {
+        if diff_only && !f.changed && !f.added && !f.removed {
+            continue;
+        }
         match expand.split(&f.name) {
             Some((var, rest)) => groups.entry(var).or_default().push((f, rest)),
             None => plain.push((f, f.name.as_str())),

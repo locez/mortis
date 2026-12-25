@@ -242,9 +242,14 @@ impl LiveState {
                 true
             }
             ExecEvent::PretendStarted { .. }
+            | ExecEvent::PretendProgress { .. }
             | ExecEvent::PretendFinished { .. }
             | ExecEvent::FetchStarted { .. }
+            | ExecEvent::FetchRetry { .. }
             | ExecEvent::BuildQueued { .. }
+            | ExecEvent::AdmissionStatus { .. }
+            | ExecEvent::BuildPhase { .. }
+            | ExecEvent::FinalizeStarted
             | ExecEvent::Notice { .. } => false,
         }
     }

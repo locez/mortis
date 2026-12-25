@@ -32,10 +32,36 @@ fn completes_subcommands_flags_option_values_and_shells() {
         "prune",
         "resolve",
         "fetch",
+        "search",
+        "why",
+        "show",
         "completions",
     ] {
         assert!(root_vals.contains(&sub), "{root_vals:?}");
     }
+
+    // New flags: -y/--yes, --color=, -s/-S/--search/--searchdesc/--installed.
+    let top_yes = complete_words(&vec_s(&["mortis", "--y"]), None, None);
+    assert_eq!(values(&top_yes), ["--yes"]);
+    let top_s = complete_words(&vec_s(&["mortis", "-s"]), None, None);
+    assert_eq!(values(&top_s), ["-s"]);
+    let top_big_s = complete_words(&vec_s(&["mortis", "-S"]), None, None);
+    assert_eq!(values(&top_big_s), ["-S"]);
+    let color_inline = complete_words(&vec_s(&["mortis", "show", "--color="]), None, None);
+    assert_eq!(
+        values(&color_inline),
+        [
+            "--color=auto",
+            "--color=y",
+            "--color=n",
+            "--color=always",
+            "--color=never"
+        ]
+    );
+    let color_bash = complete_words(&vec_s(&["mortis", "why", "--color", "=", "a"]), None, None);
+    assert_eq!(values(&color_bash), ["auto", "always"]);
+    let search_inst = complete_words(&vec_s(&["mortis", "search", "--ins"]), None, None);
+    assert_eq!(values(&search_inst), ["--installed"]);
 
     // Context-aware flags: fetch gets --solver=, weave gets --ask/--merge=, prune gets --deselect/--exclude.
     let fetch_f = complete_words(&vec_s(&["mortis", "fetch", "--s"]), None, None);
@@ -300,6 +326,41 @@ fn completes_fuzzy_repo_atoms_sets_and_vdb_prune_targets() {
         Some(&dir),
     );
     assert_eq!(values(&excl_eq), ["--exclude=sys-apps/ripgrep"]);
+
+    // `why` completes strictly VDB-only (never uninstalled repo packages like opencc).
+    let why_all = complete_words(&vec_s(&["mortis", "why", ""]), Some(&dir), Some(&dir));
+    assert_eq!(
+        values(&why_all),
+        [
+            "dev-build/autoconf",
+            "dev-util/magpie-bin",
+            "sys-apps/ripgrep",
+            "sys-libs/libstdc++-v3"
+        ]
+    );
+    let why_uninst = complete_words(&vec_s(&["mortis", "why", "opencc"]), Some(&dir), Some(&dir));
+    assert!(why_uninst.is_empty(), "{why_uninst:?}");
+
+    // `show` and `upgrade` prioritize VDB-installed packages ahead of uninstalled peers in same tier.
+    // Both `app-portage/mortis-bin` (uninstalled) and `dev-util/magpie-bin` (installed) match `bin` at tier 2.
+    let show_bin = complete_words(&vec_s(&["mortis", "show", "bin"]), Some(&dir), Some(&dir));
+    assert_eq!(values(&show_bin)[0], "dev-util/magpie-bin");
+    let upg_bin = complete_words(
+        &vec_s(&["mortis", "upgrade", "bin"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&upg_bin)[0], "dev-util/magpie-bin");
+
+    // `search --installed` completes VDB-only, while `-s` completes repo packages.
+    let search_inst = complete_words(
+        &vec_s(&["mortis", "search", "--installed", "opencc"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert!(search_inst.is_empty(), "{search_inst:?}");
+    let search_repo = complete_words(&vec_s(&["mortis", "-s", "opencc"]), Some(&dir), Some(&dir));
+    assert_eq!(values(&search_repo), ["app-i18n/opencc"]);
 
     let _ = fs::remove_dir_all(&dir);
 }

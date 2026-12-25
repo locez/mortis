@@ -27,6 +27,7 @@ fn vertical_tree_dashboard_shows_progress_fetch_tree_build_tree_and_merge() {
             barrier: false,
             log_path: None,
             elapsed_ms: 1200,
+            build_elapsed_ms: None,
             message: None,
         };
         s.apply(&ExecEvent::MergeFinished { item: &item }, t0);
@@ -411,6 +412,7 @@ fn event_lines_render_ansi_when_enabled_and_plain_otherwise() {
         barrier: true,
         log_path: None,
         elapsed_ms: 3400,
+        build_elapsed_ms: None,
         message: None,
     };
     let skipped = ExecItemReport {
@@ -421,6 +423,7 @@ fn event_lines_render_ansi_when_enabled_and_plain_otherwise() {
         barrier: false,
         log_path: None,
         elapsed_ms: 0,
+        build_elapsed_ms: None,
         message: Some("dependency failed".into()),
     };
     let cases: Vec<(ExecEvent<'_>, &str, &[&str])> = vec![
@@ -539,6 +542,7 @@ fn dry_run_and_failure_log_tail_formatting() {
                 barrier: true,
                 log_path: None,
                 elapsed_ms: 0,
+                build_elapsed_ms: None,
                 message: Some("system toolchain".into()),
             },
             ExecItemReport {
@@ -549,6 +553,7 @@ fn dry_run_and_failure_log_tail_formatting() {
                 barrier: false,
                 log_path: None,
                 elapsed_ms: 0,
+                build_elapsed_ms: None,
                 message: None,
             },
         ],
@@ -558,6 +563,10 @@ fn dry_run_and_failure_log_tail_formatting() {
             ..ExecSummary::default()
         },
         aborted: false,
+        elogs: Vec::new(),
+        protected_files: Vec::new(),
+        preserved_libs: Vec::new(),
+        world_notices: Vec::new(),
     };
     let dry = format_dry_run(&report, PLAIN);
     assert!(!dry.contains('\x1b'), "{dry}");
@@ -584,6 +593,7 @@ fn dry_run_and_failure_log_tail_formatting() {
         barrier: false,
         log_path: Some(log.clone()),
         elapsed_ms: 1500,
+        build_elapsed_ms: None,
         message: Some("compile phase exited 1".into()),
     };
     let text = format_failure(&failed, PLAIN);
@@ -631,6 +641,10 @@ fn dry_run_and_failure_log_tail_formatting() {
             ..ExecSummary::default()
         },
         aborted: true,
+        elogs: Vec::new(),
+        protected_files: Vec::new(),
+        preserved_libs: Vec::new(),
+        world_notices: Vec::new(),
     };
     assert_eq!(
         format_summary(&summary_report, PLAIN),
@@ -753,6 +767,7 @@ fn prune_mode_renders_compact_two_line_unmerge_dashboard() {
         barrier: false,
         log_path: None,
         elapsed_ms: 40,
+        build_elapsed_ms: None,
         message: None,
     };
     s.apply(&ExecEvent::UnmergeFinished { item: &item }, t0);

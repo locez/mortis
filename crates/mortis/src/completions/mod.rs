@@ -16,10 +16,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::args::{Shell, has_depclean_flag_str, has_standalone_deselect_str};
+use crate::args::{Shell, has_depclean_flag_str, has_search_flag_str, has_standalone_deselect_str};
 use crate::flag_spec::{
-    self, BOOL_YN_VALUES, COMPLETIONS, DESELECT, FETCH, FLAGS, PRUNE, RESOLVE, SHELL_VALUES,
-    SUBCOMMANDS, UPGRADE, ValueKind, WEAVE,
+    self, BOOL_YN_VALUES, COMPLETIONS, DESELECT, FETCH, FLAGS, PRUNE, RESOLVE, SEARCH,
+    SHELL_VALUES, SHOW, SUBCOMMANDS, UPGRADE, ValueKind, WEAVE, WHY,
 };
 
 /// Built-in Gentoo package sets.
@@ -112,11 +112,14 @@ enum Context {
     Deselect,
     Resolve,
     Fetch,
+    Search,
+    Why,
+    Show,
     Completions,
 }
 
 impl Context {
-    const fn scope(self) -> u8 {
+    const fn scope(self) -> u16 {
         match self {
             Self::Root | Self::Weave => WEAVE,
             Self::Upgrade => UPGRADE,
@@ -124,6 +127,9 @@ impl Context {
             Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
+            Self::Search => SEARCH,
+            Self::Why => WHY,
+            Self::Show => SHOW,
             Self::Completions => COMPLETIONS,
         }
     }
@@ -192,7 +198,7 @@ pub(crate) fn complete_words(
     match ctx {
         Context::Root => {
             if cur.starts_with('-') {
-                return complete_flags(WEAVE | PRUNE, cur);
+                return complete_flags(WEAVE | PRUNE | SEARCH, cur);
             }
             let mut subs: Vec<Candidate> = SUBCOMMANDS
                 .iter()
@@ -218,31 +224,46 @@ pub(crate) fn complete_words(
         | Context::Prune
         | Context::Deselect
         | Context::Resolve
-        | Context::Fetch => {}
+        | Context::Fetch
+        | Context::Search
+        | Context::Why
+        | Context::Show => {}
     }
 
     // 4. Flag completion when current token starts with `-`.
-    //    Top-level emerge shorthand (`mortis -a --des<TAB>`) offers prune/deselect flags too.
+    //    Top-level emerge shorthand (`mortis -a --des<TAB>`) offers prune/deselect/search flags too.
     if cur.starts_with('-') {
         let flag_scope =
             if ctx == Context::Weave && prev.first().is_some_and(|s| s.starts_with('-')) {
-                WEAVE | PRUNE
+                WEAVE | PRUNE | SEARCH
             } else {
                 scope
             };
         return complete_flags(flag_scope, cur);
     }
 
-    // 5. Gentoo `@sets` completion (except standalone `--deselect` which targets `@world` atoms).
-    if cur.starts_with('@') && ctx != Context::Deselect {
+    // 5. Gentoo `@sets` completion (not for `--deselect`, `why`, `show`, `search`).
+    if cur.starts_with('@')
+        && !matches!(
+            ctx,
+            Context::Deselect | Context::Why | Context::Show | Context::Search
+        )
+    {
         return complete_sets(&config_root, cur);
     }
 
-    // 6. `@world` for `--deselect`, VDB-only for `prune`/`-c`, or fuzzy repo atoms otherwise.
+    // 6. `@world` for `--deselect`, VDB-only for `prune`/`why`/`search --installed`,
+    //    installed-prioritized repo atoms for `upgrade`/`show`, repo atoms otherwise.
     match ctx {
         Context::Deselect => spec::complete_world_atoms(&root, cur),
-        Context::Prune => atoms::complete_vdb_atoms(&root, cur),
-        _ => atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur),
+        Context::Prune | Context::Why => atoms::complete_vdb_atoms(&root, cur),
+        Context::Search if sub_args.iter().any(|a| a == "--installed") => {
+            atoms::complete_vdb_atoms(&root, cur)
+        }
+        Context::Upgrade | Context::Show => {
+            atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, true)
+        }
+        _ => atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, false),
     }
 }
 
@@ -256,12 +277,17 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         "prune" => (Context::Prune, &prev[1..]),
         "resolve" => (Context::Resolve, &prev[1..]),
         "fetch" => (Context::Fetch, &prev[1..]),
+        "search" => (Context::Search, &prev[1..]),
+        "why" => (Context::Why, &prev[1..]),
+        "show" => (Context::Show, &prev[1..]),
         "completions" => (Context::Completions, &prev[1..]),
         s if s.starts_with('-') => {
             if has_depclean_flag_str(prev) {
                 (Context::Prune, prev)
             } else if has_standalone_deselect_str(prev) {
                 (Context::Deselect, prev)
+            } else if has_search_flag_str(prev) {
+                (Context::Search, prev)
             } else {
                 (Context::Weave, prev)
             }
@@ -334,7 +360,7 @@ fn push_repo_override(raw: &str, out: &mut Vec<(String, PathBuf)>) {
 #[allow(clippy::too_many_arguments)]
 fn complete_inline_value(
     ctx: Context,
-    scope: u8,
+    scope: u16,
     prefix_opt: Option<&str>,
     long: &str,
     val: &str,
@@ -349,7 +375,7 @@ fn complete_inline_value(
         let items = if ctx == Context::Prune {
             atoms::complete_vdb_atoms(root, val)
         } else {
-            atoms::complete_repo_atoms(config_root, root, overrides, val)
+            atoms::complete_repo_atoms(config_root, root, overrides, val, false)
         };
         return match prefix_opt {
             Some(opt) => items
@@ -367,6 +393,7 @@ fn complete_inline_value(
         | ValueKind::Dir
         | ValueKind::File
         | ValueKind::Num
+        | ValueKind::OptNum
         | ValueKind::Float
         | ValueKind::RepoOverride
         | ValueKind::Atom => return Vec::new(),
@@ -381,7 +408,7 @@ fn complete_inline_value(
         .collect()
 }
 
-fn complete_prev_value(scope: u8, prev: &str, cur: &str) -> Option<Vec<Candidate>> {
+fn complete_prev_value(scope: u16, prev: &str, cur: &str) -> Option<Vec<Candidate>> {
     let spec = flag_spec::find_token(scope, prev)?;
     match spec.value_kind {
         ValueKind::Choices(choices) => Some(filter_pairs(choices, cur)),
@@ -391,12 +418,12 @@ fn complete_prev_value(scope: u8, prev: &str, cur: &str) -> Option<Vec<Candidate
         | ValueKind::Num
         | ValueKind::Float
         | ValueKind::RepoOverride => Some(Vec::new()),
-        // `Atom` falls through to step 5/6 so `--exclude <TAB>` completes packages.
-        ValueKind::None | ValueKind::OptBoolYn | ValueKind::Atom => None,
+        // `Atom` and optional values fall through so positional targets still complete.
+        ValueKind::None | ValueKind::OptBoolYn | ValueKind::OptNum | ValueKind::Atom => None,
     }
 }
 
-fn complete_flags(scope: u8, cur: &str) -> Vec<Candidate> {
+fn complete_flags(scope: u16, cur: &str) -> Vec<Candidate> {
     let mut map: BTreeMap<String, &'static str> = BTreeMap::new();
     for spec in FLAGS.iter().filter(|f| (f.scopes & scope) != 0) {
         if let Some(sh) = spec.short {

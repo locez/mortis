@@ -216,6 +216,65 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
         "dev-libs/delta",
     ]);
     assert_eq!(ignore_ok.status.code(), Some(0));
+
+    // 5. Explicit `--usepkg=n` clears inherited `-G` (`getbinpkgonly`) so ebuild resolves (exit 0),
+    //    and explicit `--getbinpkg=n` also clears inherited `-G`.
+    let big_g = setup_fixture("bigg", "-G --ask", &["dev-libs/delta"]);
+    let groot = big_g.0.to_str().unwrap();
+    let grepo = format!("test={}/repo", big_g.0.display());
+    for flag in ["--usepkg=n", "--getbinpkg=n"] {
+        let cleared = run(&[
+            "resolve",
+            "--json",
+            flag,
+            "--config-root",
+            groot,
+            "--root",
+            groot,
+            "--repo-override",
+            &grepo,
+            "dev-libs/delta",
+        ]);
+        assert_eq!(
+            cleared.status.code(),
+            Some(0),
+            "{flag} failed to clear inherited -G: {}",
+            String::from_utf8_lossy(&cleared.stderr)
+        );
+    }
+
+    // 6. `--color=y` forces ANSI even when piped; `--color=n` suppresses ANSI.
+    let forced_color = run(&[
+        "resolve",
+        "--color=y",
+        "--ignore-default-opts",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "--repo-override",
+        &repo_ov,
+        "dev-libs/delta",
+    ]);
+    assert_eq!(forced_color.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&forced_color.stdout).contains('\x1b'),
+        "expected ANSI under --color=y"
+    );
+    let no_color = run(&[
+        "resolve",
+        "--color=n",
+        "--ignore-default-opts",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "--repo-override",
+        &repo_ov,
+        "dev-libs/delta",
+    ]);
+    assert_eq!(no_color.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&no_color.stdout).contains('\x1b'));
 }
 
 #[test]
@@ -426,6 +485,9 @@ fn shell_completions_scripts_and_dynamic_engine() {
         ("prune", "Usage: mortis prune"),
         ("resolve", "Usage: mortis resolve"),
         ("fetch", "Usage: mortis fetch"),
+        ("search", "Usage: mortis search"),
+        ("why", "Usage: mortis why"),
+        ("show", "Usage: mortis show"),
         ("completions", "Usage: mortis completions"),
     ] {
         let out = run(&[sub, "--help"]);
@@ -597,10 +659,10 @@ fn standalone_deselect_preview_live_mutation_completion_and_permission_preflight
         "dev-libs/delta\t@world\n"
     );
 
-    // 3. Live `--deselect` (with `--ignore-default-opts` to bypass `--ask`) removes only matched atom.
+    // 3. Live `--deselect=y` with `-y` (bypasses EMERGE_DEFAULT_OPTS="--ask") removes matched atom.
     let live = run(&[
-        "--deselect",
-        "--ignore-default-opts",
+        "--deselect=y",
+        "-y",
         "--config-root",
         root,
         "--root",

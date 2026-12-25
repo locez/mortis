@@ -15,8 +15,8 @@ use mortis_exec::{ExecEvent, ExecEventSink};
 use mortis_plan::{ActionKind, ExecItemOutcome, ExecItemReport, ExecReport};
 use serde_json::{Value, json};
 
-use crate::args::Output;
-use crate::output::Style;
+use crate::args::{CommandKind, Output, Verbosity};
+use crate::output::{ColorChoice, Style};
 use crate::weave_dash::{
     DashMode, LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
 };
@@ -86,15 +86,18 @@ pub(crate) fn sink_and_dashboard(
     mode: DashMode,
     total: usize,
     max_jobs: usize,
+    verbosity: Verbosity,
+    color: ColorChoice,
 ) -> (Option<Arc<dyn ExecEventSink>>, Option<LiveDashboard>) {
     match output {
         Output::Json => (None, None),
         Output::Ndjson => (Some(Arc::new(Ndjson)), None),
         Output::Human => {
+            let _ = verbosity;
             let tty = io::stderr().is_terminal();
             let human = Arc::new(Human {
                 tty,
-                style: Style::stderr(),
+                style: Style::for_stderr(color),
                 state: Mutex::new(LiveState::new(total, max_jobs, mode, Instant::now())),
             });
             let dash = tty.then(|| LiveDashboard(Arc::clone(&human)));
@@ -118,6 +121,9 @@ impl ExecEventSink for Ndjson {
             ExecEvent::PretendStarted { count } => {
                 json!({"event": "pretend_started", "count": count})
             }
+            ExecEvent::PretendProgress { done, total, cpv } => json!({
+                "event": "pretend_progress", "done": done, "total": total, "cpv": cpv
+            }),
             ExecEvent::PretendFinished { elapsed_ms } => {
                 json!({"event": "pretend_finished", "elapsed_ms": elapsed_ms})
             }
@@ -136,10 +142,25 @@ impl ExecEventSink for Ndjson {
                 "total": total,
                 "done": done
             }),
+            ExecEvent::FetchRetry {
+                cpv,
+                name,
+                uri,
+                reason,
+            } => json!({
+                "event": "fetch_retry",
+                "cpv": cpv,
+                "name": name,
+                "uri": uri,
+                "reason": reason
+            }),
             ExecEvent::FetchFinished { cpv, ok } => {
                 json!({"event": "fetch_finished", "cpv": cpv, "ok": ok})
             }
             ExecEvent::BuildQueued { cpv } => json!({"event": "build_queued", "cpv": cpv}),
+            ExecEvent::AdmissionStatus { reason, waiting } => json!({
+                "event": "admission_status", "reason": reason, "waiting": waiting
+            }),
             ExecEvent::BuildStarted {
                 cpv,
                 parallel_jobs,
@@ -149,6 +170,9 @@ impl ExecEventSink for Ndjson {
                 "cpv": cpv,
                 "parallel_jobs": parallel_jobs,
                 "using_jobserver": using_jobserver
+            }),
+            ExecEvent::BuildPhase { cpv, phase } => json!({
+                "event": "build_phase", "cpv": cpv, "phase": phase
             }),
             ExecEvent::BuildFinished {
                 cpv,
@@ -168,6 +192,7 @@ impl ExecEventSink for Ndjson {
             ExecEvent::UnmergeFinished { item } => {
                 json!({"event": "unmerge_finished", "item": item})
             }
+            ExecEvent::FinalizeStarted => json!({"event": "finalize_started"}),
             ExecEvent::Notice { message } => json!({"event": "notice", "message": message}),
             ExecEvent::WaveSummary {
                 merged,
@@ -481,7 +506,13 @@ fn format_ms(ms: u64) -> String {
 
 /// Prints the final execution report (JSON/NDJSON on stdout, or human summary
 /// + dry-run barrier schedule + failed build log tails on stderr/stdout).
-pub(crate) fn finish(output: Output, report: &ExecReport) -> Result<(), String> {
+pub(crate) fn finish(
+    output: Output,
+    report: &ExecReport,
+    invoked_as: CommandKind,
+    color: ColorChoice,
+) -> Result<(), String> {
+    let _ = invoked_as;
     match output {
         Output::Json => {
             let text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
@@ -493,7 +524,7 @@ pub(crate) fn finish(output: Output, report: &ExecReport) -> Result<(), String> 
             Ok(())
         }
         Output::Human => {
-            let style = Style::stderr();
+            let style = Style::for_stderr(color);
             let mut err = io::stderr().lock();
             if io::stderr().is_terminal() {
                 let _ = write!(err, "\r\x1b[K");

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::Candidate;
 use super::atoms::{
-    MAX_ATOMS, dir_subdirs, match_tier, split_atom_op, split_pf, valid_slash_parts,
+    MAX_ATOMS, dir_subdirs, fuzzy_tier, split_atom_op, split_pf, valid_slash_parts,
 };
 
 /// Compares two PMS 3.2 version strings per PMS 3.3 (oldest < newest).
@@ -412,10 +412,9 @@ pub(super) fn complete_world_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
     }
 
     let (_, q_raw) = split_atom_op(cur);
-    let q = q_raw.to_ascii_lowercase();
     let mut ranked: Vec<(u8, usize, String)> = Vec::new();
     for atom in atoms {
-        let tier = match_world_atom(&atom, &q);
+        let tier = match_world_atom(&atom, q_raw);
         if let Some(t) = tier {
             ranked.push((t, atom.len(), atom));
         }
@@ -428,23 +427,23 @@ pub(super) fn complete_world_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
         .collect()
 }
 
-fn match_world_atom(raw: &str, q_lower: &str) -> Option<u8> {
+fn match_world_atom(raw: &str, q: &str) -> Option<u8> {
     let (_, rest) = split_atom_op(raw);
     let core = rest.split("::").next().unwrap_or(rest);
     let core = core.split(':').next().unwrap_or(core);
-    if let Some((cat_q, pkg_q)) = q_lower.split_once('/') {
+    if let Some((cat_q, pkg_q)) = q.split_once('/') {
         let (cat, pkg) = core.split_once('/')?;
         let pn = split_pf(pkg).map_or(pkg, |(p, _)| p);
-        let ct = match_tier(cat, cat_q)?;
+        let ct = fuzzy_tier(cat, cat_q)?;
         let pt = if pkg_q.is_empty() {
             0
         } else {
-            match_tier(pn, pkg_q).or_else(|| match_tier(pkg, pkg_q))?
+            fuzzy_tier(pn, pkg_q).or_else(|| fuzzy_tier(pkg, pkg_q))?
         };
         return Some(pt.max(ct));
     }
     let pn = core
         .split_once('/')
         .map_or(core, |(_, p)| split_pf(p).map_or(p, |(name, _)| name));
-    match_tier(pn, q_lower).or_else(|| match_tier(raw, q_lower))
+    fuzzy_tier(pn, q).or_else(|| fuzzy_tier(raw, q))
 }
