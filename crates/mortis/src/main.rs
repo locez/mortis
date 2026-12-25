@@ -40,7 +40,6 @@ use mortis_plan::{
 use mortis_solver::{Engine as SolverEngine, SolverConfig, SolverData, canonicalize_target};
 use mortis_store::cache::RepoIndex;
 use mortis_store::config::PortageConfig;
-use mortis_store::lock::is_path_writable;
 use mortis_store::packages::BinpkgIndex;
 use mortis_store::vdb::load_vdb;
 
@@ -208,8 +207,18 @@ fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
             &args.explicit,
         );
     }
-    if !args.pretend && !args.exec.dry_run {
-        check_writable(&effective_eroot(&config).join("var/db/pkg"))?;
+    if !args.pretend
+        && !args.exec.dry_run
+        && !prompt::preflight_writable(
+            &effective_eroot(&config).join("var/db/pkg"),
+            &mut args.pretend,
+            &mut args.ask,
+            args.output == Output::Human,
+            args.explicit.ask,
+            args.color,
+        )?
+    {
+        return Ok(1);
     }
     let mut spin = Spinner::start(
         "Loading repositories...",
@@ -322,8 +331,17 @@ fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
             &args.explicit,
         );
     }
-    if !args.dry_run {
-        check_writable(&effective_eroot(&config).join("var/db/pkg"))?;
+    if !args.dry_run
+        && !prompt::preflight_writable(
+            &effective_eroot(&config).join("var/db/pkg"),
+            &mut args.dry_run,
+            &mut args.ask,
+            args.output == Output::Human,
+            args.explicit.ask,
+            args.color,
+        )?
+    {
+        return Ok(1);
     }
     let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
     let mut plan =
@@ -443,7 +461,16 @@ fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
         } else {
             eroot.join("var/lib/portage")
         };
-        check_writable(&check_target)?;
+        if !prompt::preflight_writable(
+            &check_target,
+            &mut args.dry_run,
+            &mut args.ask,
+            !args.json,
+            args.explicit.ask,
+            args.color,
+        )? {
+            return Ok(1);
+        }
     }
     let (matched, warnings) =
         prune_out::match_deselect_targets(&config.sets.selected, &args.targets)?;
@@ -497,17 +524,6 @@ fn effective_eroot(config: &PortageConfig) -> PathBuf {
         config.root.clone()
     } else {
         config.root.join(eprefix)
-    }
-}
-
-fn check_writable(target: &std::path::Path) -> Result<(), String> {
-    if is_path_writable(target) {
-        Ok(())
-    } else {
-        Err(format!(
-            "insufficient permissions to modify {} (try running with sudo or --pretend)",
-            target.display()
-        ))
     }
 }
 

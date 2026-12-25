@@ -1,18 +1,123 @@
-//! Resilient interactive confirmation prompts (`-a` / `--ask`).
+//! Resilient interactive confirmation prompts (`-a` / `--ask`) and non-root
+//! `--pretend` fallback preflight.
 //!
 //! Preserves Gentoo `emerge` muscle memory (`[Yes/No]`, Enter/`y`/`yes` = Yes,
 //! `n`/`no`/EOF = No), re-prompts on unrecognized input instead of silently
-//! aborting, and on `weave`/`upgrade` prompts supports non-intrusive inline
-//! inspect keys (`v` toggle verbose USE, `t` show dependency tree, `?` help).
+//! aborting, offers the classic `emerge` interactive `--pretend` fallback when
+//! a live mutating command lacks write permissions on a TTY, and on
+//! `weave`/`upgrade` prompts supports non-intrusive inline inspect keys (`v`
+//! toggle verbose USE, `t` show dependency tree, `?` help).
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::Path;
 
 use mortis_plan::{ActionKind, DepEdgeKind, ResolvePlan};
+use mortis_store::lock::is_path_writable;
 
 use crate::args::Verbosity;
 use crate::output::{ColorChoice, Style};
 use crate::resolve_out;
+
+const SUPERUSER_NOTICE: &str = "This action requires superuser access...";
+const PRETEND_QUESTION: &str = "Would you like to add --pretend to options?";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WritePreflight {
+    Writable,
+    Pretend,
+    Aborted,
+}
+
+#[derive(Clone, Copy)]
+struct PreflightCtx {
+    writable: bool,
+    is_tty: bool,
+    human_output: bool,
+    explicit_no_ask: bool,
+}
+
+/// Checks upfront write permissions for `target` before a live mutating
+/// command (`weave`/`upgrade`, `prune`, `--deselect`).
+///
+/// - If `target` is writable, returns `Ok(true)`.
+/// - If `target` is read-only and an interactive TTY prompt is eligible
+///   (`stdin` & `stderr` are terminals, `human_output` is `true`, and neither
+///   `-y`/`--yes` nor `--ask=n` was passed), prompts to add `--pretend`:
+///   - `Yes` enables `*pretend`, disables `*ask`, and returns `Ok(true)`.
+///   - `No` / EOF prints `Quitting.` to stderr and returns `Ok(false)`.
+/// - Otherwise returns the permission error immediately.
+pub(crate) fn preflight_writable(
+    target: &Path,
+    pretend: &mut bool,
+    ask: &mut bool,
+    human_output: bool,
+    explicit_ask: bool,
+    color: ColorChoice,
+) -> Result<bool, String> {
+    if is_path_writable(target) {
+        return Ok(true);
+    }
+    let ctx = PreflightCtx {
+        writable: false,
+        is_tty: io::stdin().is_terminal() && io::stderr().is_terminal(),
+        human_output,
+        explicit_no_ask: explicit_ask && !*ask,
+    };
+    let mut stdin = io::stdin().lock();
+    let mut stderr = io::stderr().lock();
+    match run_write_preflight(
+        target,
+        ctx,
+        &mut stdin,
+        &mut stderr,
+        Style::for_stderr(color),
+    )? {
+        WritePreflight::Writable => Ok(true),
+        WritePreflight::Pretend => {
+            *pretend = true;
+            *ask = false;
+            Ok(true)
+        }
+        WritePreflight::Aborted => Ok(false),
+    }
+}
+
+fn run_write_preflight(
+    target: &Path,
+    ctx: PreflightCtx,
+    input: &mut impl BufRead,
+    err_out: &mut impl Write,
+    err_style: Style,
+) -> Result<WritePreflight, String> {
+    if ctx.writable {
+        return Ok(WritePreflight::Writable);
+    }
+    if !ctx.is_tty || !ctx.human_output || ctx.explicit_no_ask {
+        return Err(format!(
+            "insufficient permissions to modify {} (try running with sudo or --pretend)",
+            target.display()
+        ));
+    }
+    let _ = writeln!(err_out, "{}", err_style.paint("33;1", SUPERUSER_NOTICE));
+    let mut sink = io::sink();
+    if run_confirm(
+        PRETEND_QUESTION,
+        false,
+        None,
+        input,
+        err_out,
+        &mut sink,
+        err_style,
+        Style::new(false),
+    )? {
+        Ok(WritePreflight::Pretend)
+    } else {
+        let _ = writeln!(err_out, "Quitting.");
+        let _ = err_out.flush();
+        Ok(WritePreflight::Aborted)
+    }
+}
 
 /// Interactive confirmation prompt for operations without a merge plan
 /// (`prune`, `--deselect`).
@@ -28,6 +133,7 @@ pub(crate) fn confirm(question: &str, color: ColorChoice) -> Result<bool, String
     let mut stdout = io::stdout().lock();
     run_confirm(
         question,
+        true,
         None,
         &mut stdin,
         &mut stderr,
@@ -54,6 +160,7 @@ pub(crate) fn confirm_plan(
     let mut stdout = io::stdout().lock();
     run_confirm(
         question,
+        true,
         Some((plan, initial_verbosity)),
         &mut stdin,
         &mut stderr,
@@ -63,9 +170,10 @@ pub(crate) fn confirm_plan(
     )
 }
 
-fn format_prompt_line(question: &str, style: Style) -> String {
+fn format_prompt_line(question: &str, leading_newline: bool, style: Style) -> String {
+    let lead = if leading_newline { "\n" } else { "" };
     format!(
-        "\n{} [{}/{}] ",
+        "{lead}{} [{}/{}] ",
         style.paint("1", question),
         style.paint("32;1", "Yes"),
         style.paint("31;1", "No"),
@@ -93,8 +201,10 @@ fn classify_input(raw: &str, allow_inspect: bool) -> ParsedInput {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_confirm(
     question: &str,
+    leading_newline: bool,
     plan_ctx: Option<(&ResolvePlan, Verbosity)>,
     input: &mut impl BufRead,
     err_out: &mut impl Write,
@@ -102,7 +212,7 @@ fn run_confirm(
     err_style: Style,
     out_style: Style,
 ) -> Result<bool, String> {
-    let prompt = format_prompt_line(question, err_style);
+    let prompt = format_prompt_line(question, leading_newline, err_style);
     let allow_inspect = plan_ctx.is_some();
     let mut verbosity = plan_ctx.map_or(Verbosity::Normal, |(_, v)| v);
     let mut line = String::new();
@@ -399,10 +509,10 @@ mod tests {
 
     #[test]
     fn confirm_prompt_matches_emerge_defaults_and_reprompts_on_typos() {
-        let plain = format_prompt_line("Would you like to merge these packages?", PLAIN);
+        let plain = format_prompt_line("Would you like to merge these packages?", true, PLAIN);
         assert_eq!(plain, "\nWould you like to merge these packages? [Yes/No] ");
         assert!(!plain.contains('\x1b'));
-        let ansi = format_prompt_line("Would you like to unmerge these packages?", ANSI);
+        let ansi = format_prompt_line("Would you like to unmerge these packages?", true, ANSI);
         assert!(ansi.contains("\x1b[32;1mYes\x1b[0m"), "{ansi}");
         assert!(ansi.contains("\x1b[31;1mNo\x1b[0m"), "{ansi}");
 
@@ -412,7 +522,7 @@ mod tests {
             let mut out = Vec::new();
             assert!(
                 run_confirm(
-                    "Proceed?", None, &mut input, &mut err, &mut out, PLAIN, PLAIN
+                    "Proceed?", true, None, &mut input, &mut err, &mut out, PLAIN, PLAIN
                 )
                 .unwrap(),
                 "{yes:?}"
@@ -424,7 +534,7 @@ mod tests {
             let mut out = Vec::new();
             assert!(
                 !run_confirm(
-                    "Proceed?", None, &mut input, &mut err, &mut out, PLAIN, PLAIN
+                    "Proceed?", true, None, &mut input, &mut err, &mut out, PLAIN, PLAIN
                 )
                 .unwrap(),
                 "{no:?}"
@@ -436,7 +546,7 @@ mod tests {
         let mut err = Vec::new();
         let mut out = Vec::new();
         let ok = run_confirm(
-            "Proceed?", None, &mut input, &mut err, &mut out, PLAIN, PLAIN,
+            "Proceed?", true, None, &mut input, &mut err, &mut out, PLAIN, PLAIN,
         )
         .unwrap();
         assert!(ok);
@@ -454,6 +564,7 @@ mod tests {
         let mut out = Vec::new();
         let ok = run_confirm(
             "Would you like to merge these packages?",
+            true,
             Some((&plan, Verbosity::Normal)),
             &mut input,
             &mut err,
@@ -475,5 +586,127 @@ mod tests {
         assert!(out_s.contains("app-misc/alpha-1.0"), "{out_s}");
         assert!(out_s.contains("dev-libs/beta-2.0 (RDEPEND)"), "{out_s}");
         assert!(out_s.contains("dev-libs/gamma-1.0 (DEPEND)"), "{out_s}");
+    }
+
+    #[test]
+    fn write_preflight_offers_pretend_on_interactive_tty_and_honors_styling() {
+        let target = Path::new("/var/db/pkg");
+        let tty_ctx = PreflightCtx {
+            writable: false,
+            is_tty: true,
+            human_output: true,
+            explicit_no_ask: false,
+        };
+
+        // Writable path skips prompting and emits nothing.
+        let mut err = Vec::new();
+        let writable_ctx = PreflightCtx {
+            writable: true,
+            ..tty_ctx
+        };
+        assert_eq!(
+            run_write_preflight(target, writable_ctx, &mut Cursor::new(""), &mut err, PLAIN)
+                .unwrap(),
+            WritePreflight::Writable
+        );
+        assert!(err.is_empty());
+
+        // Enter / y / yes switch to Pretend with exact emerge wording and zero ANSI under PLAIN.
+        for reply in ["\n", "y\n", "yes\n", "YES\n"] {
+            let mut err = Vec::new();
+            let res =
+                run_write_preflight(target, tty_ctx, &mut Cursor::new(reply), &mut err, PLAIN)
+                    .unwrap();
+            assert_eq!(res, WritePreflight::Pretend, "reply={reply:?}");
+            let s = String::from_utf8(err).unwrap();
+            assert_eq!(
+                s,
+                "This action requires superuser access...\nWould you like to add --pretend to options? [Yes/No] "
+            );
+            assert!(!s.contains('\x1b'));
+        }
+
+        // ANSI style colors the notice and [Yes/No] choices cleanly.
+        let mut err_ansi = Vec::new();
+        assert_eq!(
+            run_write_preflight(
+                target,
+                tty_ctx,
+                &mut Cursor::new("y\n"),
+                &mut err_ansi,
+                ANSI
+            )
+            .unwrap(),
+            WritePreflight::Pretend
+        );
+        let ansi_s = String::from_utf8(err_ansi).unwrap();
+        assert!(
+            ansi_s.contains("\x1b[33;1mThis action requires superuser access...\x1b[0m\n"),
+            "{ansi_s:?}"
+        );
+        assert!(ansi_s.contains("\x1b[32;1mYes\x1b[0m"), "{ansi_s:?}");
+        assert!(ansi_s.contains("\x1b[31;1mNo\x1b[0m"), "{ansi_s:?}");
+
+        // Invalid input re-prompts without extra blank lines before accepting Yes.
+        let mut err_reprompt = Vec::new();
+        assert_eq!(
+            run_write_preflight(
+                target,
+                tty_ctx,
+                &mut Cursor::new("bogus\ny\n"),
+                &mut err_reprompt,
+                PLAIN
+            )
+            .unwrap(),
+            WritePreflight::Pretend
+        );
+        let rep = String::from_utf8(err_reprompt).unwrap();
+        assert!(rep.contains("response 'bogus' not understood"), "{rep}");
+        assert_eq!(rep.matches("[Yes/No]").count(), 2, "{rep}");
+
+        // n / no / EOF abort cleanly with Quitting.
+        for reply in ["n\n", "no\n", ""] {
+            let mut err_no = Vec::new();
+            let res =
+                run_write_preflight(target, tty_ctx, &mut Cursor::new(reply), &mut err_no, PLAIN)
+                    .unwrap();
+            assert_eq!(res, WritePreflight::Aborted, "reply={reply:?}");
+            let s = String::from_utf8(err_no).unwrap();
+            assert!(s.ends_with("Quitting.\n"), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn write_preflight_fails_fast_when_non_tty_json_or_explicit_no_ask() {
+        let target = Path::new("/var/db/pkg");
+        for ctx in [
+            PreflightCtx {
+                writable: false,
+                is_tty: false,
+                human_output: true,
+                explicit_no_ask: false,
+            },
+            PreflightCtx {
+                writable: false,
+                is_tty: true,
+                human_output: false,
+                explicit_no_ask: false,
+            },
+            PreflightCtx {
+                writable: false,
+                is_tty: true,
+                human_output: true,
+                explicit_no_ask: true,
+            },
+        ] {
+            let mut err = Vec::new();
+            let msg = run_write_preflight(target, ctx, &mut Cursor::new("y\n"), &mut err, PLAIN)
+                .unwrap_err();
+            assert!(
+                msg.contains("insufficient permissions to modify /var/db/pkg"),
+                "{msg}"
+            );
+            assert!(err.is_empty(), "must not print prompt when suppressed");
+        }
     }
 }
