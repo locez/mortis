@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PlanError, SCHEMA_VERSION};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Input parameters to a dependency resolution run (mirrors emerge flags).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveRequest {
@@ -184,9 +188,17 @@ pub struct PlannedAction {
     /// Target `SUBSLOT`, when present.
     #[serde(default)]
     pub subslot: Option<String>,
-    /// Repository or binhost name.
+    /// Source repository name.
     #[serde(default)]
     pub repo: Option<String>,
+    /// Originating binhost name for binary packages (`None` for ebuilds or
+    /// local `$PKGDIR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binhost: Option<String>,
+    /// True when this binary package comes from a remote binhost rather than
+    /// local `$PKGDIR`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_remote_binpkg: bool,
     /// Binary package `BUILD_ID`, when applicable.
     #[serde(default)]
     pub build_id: Option<u64>,
@@ -268,6 +280,19 @@ pub enum ConflictReason {
     Unsatisfiable,
 }
 
+/// A copy-pasteable Portage configuration entry suggested to resolve an UNSAT
+/// conflict (e.g. a line for `/etc/portage/package.accept_keywords`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ConfigFixHint {
+    /// Target Portage config path (e.g. `"/etc/portage/package.accept_keywords"`).
+    pub file: String,
+    /// Exact configuration line to append (e.g. `"=app-i18n/librime-1.18.0 ~amd64"`).
+    pub line: String,
+    /// Optional short explanation of why this entry resolves the conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Structured explanation of an UNSAT or unorderable resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictReport {
@@ -280,6 +305,9 @@ pub struct ConflictReport {
     /// Optional actionable hints.
     #[serde(default)]
     pub hints: Vec<String>,
+    /// Optional structured copy-pasteable Portage configuration fixes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_fixes: Vec<ConfigFixHint>,
 }
 
 /// Phase timing and dataset size telemetry.

@@ -10,13 +10,15 @@ mod report;
 mod resolve;
 
 pub use depclean::{DepcleanEntry, DepcleanPlan, DepcleanRequest, ProtectedTarget, ReverseDep};
-pub use exec::{ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary};
+pub use exec::{
+    ElogEntry, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary, PreservedLib,
+};
 pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
 pub use resolve::{
-    ActionKind, BlockerKind, ChangeKind, ConflictReason, ConflictReport, DepEdgeKind, KeywordTag,
-    PlannedAction, PlannedBlocker, PlannedDep, RebuildCause, ResolvePlan, ResolveRequest,
-    ResolveStats, ResolveStatus, SkippedUpdate, UseFlagState,
+    ActionKind, BlockerKind, ChangeKind, ConfigFixHint, ConflictReason, ConflictReport,
+    DepEdgeKind, KeywordTag, PlannedAction, PlannedBlocker, PlannedDep, RebuildCause, ResolvePlan,
+    ResolveRequest, ResolveStats, ResolveStatus, SkippedUpdate, UseFlagState,
 };
 
 /// Wire schema version of [`FetchManifest`], [`FetchReport`], [`ResolvePlan`],
@@ -156,6 +158,8 @@ mod tests {
                 slot: "0".into(),
                 subslot: Some("2".into()),
                 repo: Some("gentoo".into()),
+                binhost: None,
+                is_remote_binpkg: false,
                 build_id: None,
                 use_flags: vec![UseFlagState {
                     name: "ssl".into(),
@@ -231,6 +235,11 @@ mod tests {
                 summary: "REQUIRED_USE unsatisfied".into(),
                 explanation: "foo requires either a or b".into(),
                 hints: vec!["enable +a".into()],
+                config_fixes: vec![ConfigFixHint {
+                    file: "/etc/portage/package.use".into(),
+                    line: "=dev-libs/foo-2.0 a".into(),
+                    note: Some("satisfies ^^ ( a b )".into()),
+                }],
             }),
             stats: ResolveStats::default(),
             skipped_updates: Vec::new(),
@@ -273,6 +282,7 @@ mod tests {
                 barrier: false,
                 log_path: Some("/var/tmp/mortis/hello.log".into()),
                 elapsed_ms: 850,
+                build_elapsed_ms: Some(11_800),
                 message: None,
             }],
             summary: ExecSummary {
@@ -284,6 +294,16 @@ mod tests {
                 elapsed_ms: 900,
             },
             aborted: false,
+            elogs: vec![ElogEntry {
+                cpv: "app-misc/hello-2.12.3".into(),
+                messages: vec!["  * [LOG] hello installed".into()],
+            }],
+            protected_files: vec!["/etc/._cfg0000_hello.conf".into()],
+            preserved_libs: vec![PreservedLib {
+                cpv: "dev-libs/foo-1.0".into(),
+                paths: vec!["/usr/lib64/libfoo.so.1".into()],
+            }],
+            world_notices: vec!["recorded app-misc/hello in @world".into()],
         };
         assert!(ok.is_success());
         let json = serde_json::to_string(&ok).unwrap();
@@ -377,5 +397,142 @@ mod tests {
             FetchManifest::from_json(&text),
             Err(PlanError::Schema { found: 2 })
         ));
+    }
+
+    #[test]
+    fn resolve_plan_v1_backwards_compat_and_additive_fields() {
+        // Legacy v1 resolved plan JSON omitting `binhost` and `is_remote_binpkg`.
+        let legacy_resolved = r#"{
+            "schema_version": 1,
+            "status": "resolved",
+            "actions": [{
+                "kind": "binpkg",
+                "change": "upgrade",
+                "cpv": "app-misc/hello-2.12.3",
+                "slot": "0"
+            }]
+        }"#;
+        let parsed = ResolvePlan::from_json(legacy_resolved).unwrap();
+        assert_eq!(parsed.actions[0].binhost, None);
+        assert!(!parsed.actions[0].is_remote_binpkg);
+
+        // Default additive fields are omitted when re-serialized.
+        let v = serde_json::to_value(&parsed).unwrap();
+        assert!(v["actions"][0].get("binhost").is_none());
+        assert!(v["actions"][0].get("is_remote_binpkg").is_none());
+
+        // Populated remote binpkg provenance round-trips cleanly.
+        let mut remote = parsed;
+        remote.actions[0].binhost = Some("gentoo-binhost".into());
+        remote.actions[0].is_remote_binpkg = true;
+        let remote_json = serde_json::to_string(&remote).unwrap();
+        let remote_val: serde_json::Value = serde_json::from_str(&remote_json).unwrap();
+        assert_eq!(remote_val["actions"][0]["binhost"], "gentoo-binhost");
+        assert_eq!(remote_val["actions"][0]["is_remote_binpkg"], true);
+        assert_eq!(ResolvePlan::from_json(&remote_json).unwrap(), remote);
+
+        // Legacy v1 UNSAT plan JSON omitting `config_fixes`.
+        let legacy_unsat = r#"{
+            "schema_version": 1,
+            "status": "unsat",
+            "conflict": {
+                "reason": "keyword",
+                "summary": "missing ACCEPT_KEYWORDS",
+                "explanation": "app-i18n/librime-1.18.0 missing ~amd64",
+                "hints": ["Accept ~amd64"]
+            }
+        }"#;
+        let unsat = ResolvePlan::from_json(legacy_unsat).unwrap();
+        let conflict = unsat.conflict.as_ref().unwrap();
+        assert!(conflict.config_fixes.is_empty());
+        let unsat_val = serde_json::to_value(&unsat).unwrap();
+        assert!(unsat_val["conflict"].get("config_fixes").is_none());
+
+        // Populated `ConfigFixHint` with `note: None` omits `note` and round-trips.
+        let mut with_fix = unsat;
+        with_fix
+            .conflict
+            .as_mut()
+            .unwrap()
+            .config_fixes
+            .push(ConfigFixHint {
+                file: "/etc/portage/package.accept_keywords".into(),
+                line: "=app-i18n/librime-1.18.0 ~amd64".into(),
+                note: None,
+            });
+        let fix_val = serde_json::to_value(&with_fix).unwrap();
+        assert!(fix_val["conflict"]["config_fixes"][0].get("note").is_none());
+        assert_eq!(
+            ResolvePlan::from_json(&serde_json::to_string(&with_fix).unwrap()).unwrap(),
+            with_fix
+        );
+    }
+
+    #[test]
+    fn exec_report_v1_backwards_compat_and_additive_fields() {
+        // Legacy v1 ExecReport JSON omitting `build_elapsed_ms`, `elogs`,
+        // `protected_files`, `preserved_libs`, and `world_notices`.
+        let legacy = r#"{
+            "schema_version": 1,
+            "dry_run": false,
+            "items": [{
+                "kind": "ebuild",
+                "cpv": "app-misc/hello-2.12.3",
+                "slot": "0",
+                "outcome": "merged",
+                "elapsed_ms": 420
+            }],
+            "summary": {"merged": 1, "elapsed_ms": 500},
+            "aborted": false
+        }"#;
+        let parsed = ExecReport::from_json(legacy).unwrap();
+        assert_eq!(parsed.items[0].build_elapsed_ms, None);
+        assert!(parsed.elogs.is_empty());
+        assert!(parsed.protected_files.is_empty());
+        assert!(parsed.preserved_libs.is_empty());
+        assert!(parsed.world_notices.is_empty());
+
+        // Default/empty additive fields are omitted when re-serialized.
+        let v = serde_json::to_value(&parsed).unwrap();
+        assert!(v["items"][0].get("build_elapsed_ms").is_none());
+        for key in [
+            "elogs",
+            "protected_files",
+            "preserved_libs",
+            "world_notices",
+        ] {
+            assert!(v.get(key).is_none(), "expected empty {key} to be omitted");
+        }
+
+        // Populated additive fields round-trip cleanly.
+        let mut rich = parsed;
+        rich.items[0].build_elapsed_ms = Some(11_800);
+        rich.elogs.push(ElogEntry {
+            cpv: "app-misc/hello-2.12.3".into(),
+            messages: vec![
+                "  * [WARN] check /etc/hello.conf".into(),
+                "  * [LOG] done".into(),
+            ],
+        });
+        rich.protected_files
+            .push("/etc/._cfg0000_hello.conf".into());
+        rich.preserved_libs.push(PreservedLib {
+            cpv: "dev-libs/foo-1.0".into(),
+            paths: vec!["/usr/lib64/libfoo.so.1".into()],
+        });
+        rich.world_notices
+            .push("recorded app-misc/hello in @world".into());
+
+        let json = serde_json::to_string(&rich).unwrap();
+        let rich_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(rich_val["items"][0]["build_elapsed_ms"], 11_800);
+        assert_eq!(rich_val["elogs"][0]["cpv"], "app-misc/hello-2.12.3");
+        assert_eq!(rich_val["protected_files"][0], "/etc/._cfg0000_hello.conf");
+        assert_eq!(rich_val["preserved_libs"][0]["cpv"], "dev-libs/foo-1.0");
+        assert_eq!(
+            rich_val["world_notices"][0],
+            "recorded app-misc/hello in @world"
+        );
+        assert_eq!(ExecReport::from_json(&json).unwrap(), rich);
     }
 }

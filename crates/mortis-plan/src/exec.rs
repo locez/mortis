@@ -102,6 +102,10 @@ pub struct ExecItemReport {
     /// Wall-clock duration for this action (ms).
     #[serde(default)]
     pub elapsed_ms: u64,
+    /// Source ebuild build phase duration (ms), when a build subprocess ran
+    /// separately from merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_elapsed_ms: Option<u64>,
     /// Human-readable error, skip reason, or status detail.
     #[serde(default)]
     pub message: Option<String>,
@@ -130,6 +134,28 @@ pub struct ExecSummary {
     pub elapsed_ms: u64,
 }
 
+/// Collected `elog`/`ewarn`/`eerror` messages emitted for one package during
+/// a wave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElogEntry {
+    /// Package `category/package-version` that emitted the messages.
+    pub cpv: String,
+    /// Individual elog lines in emission order (e.g. `"  * [WARN] ..."`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<String>,
+}
+
+/// Shared libraries preserved for an owning package so existing consumers keep
+/// linking until `mortis @preserved-rebuild` runs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PreservedLib {
+    /// Owning package `category/package-version` (or `cat/pkg:slot`).
+    pub cpv: String,
+    /// Preserved shared-library paths under the target root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
 /// Result of one `mortis weave` execution wave (`schema_version = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecReport {
@@ -147,6 +173,20 @@ pub struct ExecReport {
     /// True if execution aborted early (signal or fatal error).
     #[serde(default)]
     pub aborted: bool,
+    /// Per-package `elog`/`ewarn`/`eerror` blocks collected across the wave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elogs: Vec<ElogEntry>,
+    /// Exact `CONFIG_PROTECT` (`._cfgNNNN_*`) paths needing `dispatch-conf` or
+    /// `etc-update`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_files: Vec<String>,
+    /// Preserved shared libraries recorded for `mortis @preserved-rebuild`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_libs: Vec<PreservedLib>,
+    /// `@world` recording and deselection notices produced during wave
+    /// finalization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub world_notices: Vec<String>,
 }
 
 impl ExecReport {
