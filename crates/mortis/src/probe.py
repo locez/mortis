@@ -84,6 +84,9 @@ def _normalize_binpkg_opts(opts, settings):
     if "--fetch-all-uri" in opts:
         opts["--fetchonly"] = True
     opts["--pretend"] = True
+    # Structured JSON errors must never embed ANSI escapes even on an
+    # interactive TTY or with --color=y / EMERGE_DEFAULT_OPTS / NOCOLOR=false.
+    opts["--color"] = "n"
     opts.pop("--ask", None)
 
 
@@ -341,9 +344,19 @@ def _settings(cfg, warnings):
     }
 
 
+def _disable_color():
+    """Disable Portage and Python stdlib (argparse) ANSI colorization so
+    structured JSON errors never contain escape sequences on interactive TTYs."""
+    from portage.output import nocolor
+
+    os.environ["PYTHON_COLORS"] = "0"
+    nocolor()
+
+
 def plan(args):
     from _emerge.Package import Package
 
+    _disable_color()
     cfg = _load_config(args)
     tasks = _resolve(cfg)
     fetchall = "--fetch-all-uri" in cfg.opts
@@ -392,6 +405,7 @@ def inject(entries, args=()):
     (needed with FEATURES=pkgdir-index-trusted)."""
     from _emerge.actions import load_emerge_config
 
+    _disable_color()
     if args:
         _, opts, _ = _parse_opts(args)
         _apply_root_opts(opts)

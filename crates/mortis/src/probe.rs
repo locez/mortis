@@ -512,14 +512,8 @@ with open(os.path.join(root, "binhost/Packages"), "w") as f:
         assert!(!p.0.join("var/cache/binpkgs/Packages").exists());
     }
 
-    #[test]
-    fn resolution_failure_is_a_structured_error() {
-        let Some(p) = prefix("error", false) else {
-            return;
-        };
-        let err = probe(&p, &["-1", "app-misc/nope"], &[])
-            .unwrap_err()
-            .to_string();
+    fn assert_unresolved_nope(err: &str) {
+        assert!(!err.contains('\x1b'), "unexpected ANSI escape in {err:?}");
         assert!(
             err.contains("portage resolve: dependency resolution failed"),
             "{err}"
@@ -528,10 +522,113 @@ with open(os.path.join(root, "binhost/Packages"), "w") as f:
             err.contains("there are no ebuilds to satisfy \"app-misc/nope\""),
             "{err}"
         );
-        let err = probe(&p, &["--bogus-option"], &[]).unwrap_err().to_string();
+    }
+
+    #[test]
+    fn resolution_failure_is_a_structured_error() {
+        let Some(p) = prefix("error", false) else {
+            return;
+        };
+        let err = probe(&p, &["-1", "app-misc/nope"], &[])
+            .unwrap_err()
+            .to_string();
+        assert_unresolved_nope(&err);
+        let color_env = [
+            ("NOCOLOR", "false".to_owned()),
+            ("NO_COLOR", String::new()),
+            ("FORCE_COLOR", "1".to_owned()),
+            ("PYTHON_COLORS", "1".to_owned()),
+            ("TERM", "xterm-256color".to_owned()),
+            ("EMERGE_DEFAULT_OPTS", "--color=y".to_owned()),
+        ];
+        let err = probe(&p, &["-1", "--color=y", "app-misc/nope"], &color_env)
+            .unwrap_err()
+            .to_string();
+        assert_unresolved_nope(&err);
+        let err = probe(&p, &["--bogus-option"], &color_env)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains('\x1b'), "unexpected ANSI escape in {err:?}");
         assert!(
             err.contains("portage usage: invalid emerge arguments"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn resolution_failure_strips_ansi_on_pty() {
+        let Some(p) = prefix("error-pty", false) else {
+            return;
+        };
+        let pty_harness = r#"
+import os, pty, select, subprocess, sys
+script = sys.stdin.read()
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    [sys.executable, "-c", script, "plan", *sys.argv[1:]],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=slave,
+    close_fds=True,
+)
+os.close(slave)
+out_fd = proc.stdout.fileno()
+fds, chunks = [out_fd, master], []
+while fds:
+    ready, _, _ = select.select(fds, [], [], 1.0)
+    for fd in ready:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            data = b""
+        if not data:
+            fds.remove(fd)
+        elif fd == out_fd:
+            chunks.append(data)
+    if out_fd not in fds and proc.poll() is not None:
+        break
+rc = proc.wait()
+os.close(master)
+proc.stdout.close()
+sys.stdout.buffer.write(b"".join(chunks))
+sys.exit(rc)
+"#;
+        let run_pty = |args: &[&str], default_opts: &str| -> String {
+            let mut cmd = Command::new("python3");
+            cmd.args(["-c", pty_harness])
+                .args(args)
+                .env("PORTAGE_OVERRIDE_EPREFIX", &p.0)
+                .env("TERM", "xterm-256color")
+                .env("NOCOLOR", "false")
+                .env("NO_COLOR", "")
+                .env("FORCE_COLOR", "1")
+                .env("PYTHON_COLORS", "1")
+                .env("EMERGE_DEFAULT_OPTS", default_opts)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit());
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(SCRIPT.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "args={args:?}");
+            let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+            describe(&json["error"])
+        };
+        assert_unresolved_nope(&run_pty(&["-1", "app-misc/nope"], ""));
+        assert_unresolved_nope(&run_pty(&["-1", "--color=y", "app-misc/nope"], "--color=y"));
+        let usage_err = run_pty(&["--bogus-option"], "");
+        assert!(
+            !usage_err.contains('\x1b'),
+            "unexpected ANSI escape in {usage_err:?}"
+        );
+        assert!(
+            usage_err.contains("portage usage: invalid emerge arguments"),
+            "{usage_err}"
         );
     }
 }
