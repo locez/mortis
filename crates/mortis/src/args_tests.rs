@@ -203,6 +203,14 @@ fn resolve_parses_all_emerge_solver_flags() {
     assert!(dd_y.request.dynamic_deps && dd_y.explicit.dynamic_deps);
     let dd_n = resolve("resolve --dynamic-deps n @system").unwrap();
     assert!(!dd_n.request.dynamic_deps && dd_n.explicit.dynamic_deps);
+
+    let rb_bare = resolve("resolve --rebuilt-binaries --binpkg-changed-deps @system").unwrap();
+    assert_eq!(rb_bare.request.rebuilt_binaries, Some(true));
+    assert_eq!(rb_bare.request.binpkg_changed_deps, Some(true));
+    assert!(rb_bare.explicit.rebuilt_binaries && rb_bare.explicit.binpkg_changed_deps);
+    let rb_n = resolve("resolve --rebuilt-binaries=n --binpkg-changed-deps=n @system").unwrap();
+    assert_eq!(rb_n.request.rebuilt_binaries, Some(false));
+    assert_eq!(rb_n.request.binpkg_changed_deps, Some(false));
 }
 
 #[test]

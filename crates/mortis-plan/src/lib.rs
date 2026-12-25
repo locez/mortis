@@ -139,12 +139,12 @@ mod tests {
         let legacy_req: ResolveRequest =
             serde_json::from_str(r#"{"targets":["@world"],"update":true}"#).unwrap();
         assert!(!legacy_req.dynamic_deps);
-        assert!(
-            serde_json::to_value(&legacy_req)
-                .unwrap()
-                .get("dynamic_deps")
-                .is_none()
-        );
+        assert_eq!(legacy_req.rebuilt_binaries, None);
+        assert_eq!(legacy_req.binpkg_changed_deps, None);
+        let legacy_val = serde_json::to_value(&legacy_req).unwrap();
+        assert!(legacy_val.get("dynamic_deps").is_none());
+        assert!(legacy_val.get("rebuilt_binaries").is_none());
+        assert!(legacy_val.get("binpkg_changed_deps").is_none());
 
         let req = ResolveRequest {
             targets: vec!["@world".into()],
@@ -152,12 +152,16 @@ mod tests {
             deep: true,
             newuse: true,
             with_bdeps: Some(false),
+            rebuilt_binaries: Some(false),
+            binpkg_changed_deps: Some(true),
             dynamic_deps: true,
             ..ResolveRequest::default()
         };
         let req_json = serde_json::to_string(&req).unwrap();
         let req_val: serde_json::Value = serde_json::from_str(&req_json).unwrap();
         assert_eq!(req_val["dynamic_deps"], true);
+        assert_eq!(req_val["rebuilt_binaries"], false);
+        assert_eq!(req_val["binpkg_changed_deps"], true);
         let req_again: ResolveRequest = serde_json::from_str(&req_json).unwrap();
         assert_eq!(req, req_again);
 

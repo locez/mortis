@@ -287,10 +287,20 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
     eb("anyof-theme-1.0", rdepend="|| ( app-misc/anyof-heavy app-misc/anyof-light )")
     eb("anyof-top-1.0", rdepend="app-misc/anyof-theme", pdepend="app-misc/anyof-light")
 
-    # 7. Local & remote binpkg targets (including USE-mismatch package for --binpkg-respect-use=y|n)
+    # 7. Local & remote binpkg targets (including USE-mismatch, rebuilt-binaries, and changed-deps)
     eb("local-only-bin-1.0")
     eb("remote-only-bin-1.0")
     eb("bin-use-pkg-1.0", iuse="+alpha")
+    eb("rebuilt-newer-1.0")
+    vdb("rebuilt-newer-1.0", counter=14, build_time=1700000000)
+    eb("rebuilt-older-1.0")
+    vdb("rebuilt-older-1.0", counter=15, build_time=1700000900)
+    eb("rebuilt-same-1.0")
+    vdb("rebuilt-same-1.0", counter=16, build_time=1700000000)
+    eb("dep-drift-bin-1.0", rdepend="app-misc/base-sys app-misc/slot-lib:=")
+    eb("stable-subslot-lib-1.0", slot="0/1")
+    vdb("stable-subslot-lib-1.0", slot="0/1", counter=17)
+    eb("slot-norm-bin-1.0", rdepend="app-misc/stable-subslot-lib:=")
 
     (tmp_root / "var/lib/portage/world").write_text(
         "app-misc/app-target\n"
@@ -317,6 +327,11 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
             {"CPV": "app-misc/app-target-2.0", "BUILD_ID": 2, "BUILD_TIME": 1700000100, "RDEPEND": "app-misc/mid-lib"},
             {"CPV": "app-misc/remote-only-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
             {"CPV": "app-misc/bin-use-pkg-1.0", "BUILD_ID": 2, "BUILD_TIME": 1700000100, "IUSE": "+alpha", "USE": ""},
+            {"CPV": "app-misc/rebuilt-newer-1.0", "BUILD_ID": 2, "BUILD_TIME": 1700000500},
+            {"CPV": "app-misc/rebuilt-older-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100},
+            {"CPV": "app-misc/rebuilt-same-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
+            {"CPV": "app-misc/dep-drift-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100, "RDEPEND": "app-misc/base-sys"},
+            {"CPV": "app-misc/slot-norm-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100, "RDEPEND": "app-misc/stable-subslot-lib:0/1="},
         ],
     )
 
@@ -490,6 +505,36 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             ("M37-binpkg-use-n-local", ["-1k", "--binpkg-respect-use=n", "--dynamic-deps=n", "app-misc/bin-use-pkg"]),
             ("M38-binpkg-use-y-remote", ["-1g", "--binpkg-respect-use=y", "--dynamic-deps=n", "app-misc/bin-use-pkg"]),
             ("M39-binpkg-use-n-remote", ["-1g", "--binpkg-respect-use=n", "--dynamic-deps=n", "app-misc/bin-use-pkg"]),
+            # --rebuilt-binaries (auto on -uDNG for newer & older BUILD_TIME, off on -uDNg, explicit =y/=n)
+            (
+                "M40-rebuilt-binaries-uDNG-auto",
+                ["-uDNG", "--dynamic-deps=n", "app-misc/rebuilt-newer", "app-misc/rebuilt-older", "app-misc/rebuilt-same"],
+            ),
+            (
+                "M41-rebuilt-binaries-uDNg-auto-off",
+                ["-uDNg", "--dynamic-deps=n", "app-misc/rebuilt-newer", "app-misc/rebuilt-older", "app-misc/rebuilt-same"],
+            ),
+            (
+                "M42-rebuilt-binaries-uDNg-explicit-y",
+                [
+                    "-uDNg", "--rebuilt-binaries=y", "--dynamic-deps=n",
+                    "app-misc/rebuilt-newer", "app-misc/rebuilt-older", "app-misc/rebuilt-same",
+                ],
+            ),
+            (
+                "M43-rebuilt-binaries-uDNG-explicit-n",
+                [
+                    "-uDNG", "--rebuilt-binaries=n", "--dynamic-deps=n",
+                    "app-misc/rebuilt-newer", "app-misc/rebuilt-older", "app-misc/rebuilt-same",
+                ],
+            ),
+            # --binpkg-changed-deps (auto under -1g for dyn=n & dyn=y, off under -1G, explicit =y/=n, := strip_slots)
+            ("M44-binpkg-changed-deps-auto-dyn-n", ["-1g", "--dynamic-deps=n", "app-misc/dep-drift-bin"]),
+            ("M45-binpkg-changed-deps-auto-dyn-y", ["-1g", "--dynamic-deps=y", "app-misc/dep-drift-bin"]),
+            ("M46-binpkg-changed-deps-explicit-n", ["-1g", "--binpkg-changed-deps=n", "--dynamic-deps=n", "app-misc/dep-drift-bin"]),
+            ("M47-binpkg-changed-deps-1G-auto-off", ["-1G", "--dynamic-deps=n", "app-misc/dep-drift-bin"]),
+            ("M48-binpkg-changed-deps-1G-explicit-y", ["-1G", "--binpkg-changed-deps=y", "--dynamic-deps=n", "app-misc/dep-drift-bin"]),
+            ("M49-binpkg-changed-deps-subslot-norm", ["-1g", "--dynamic-deps=n", "app-misc/slot-norm-bin"]),
         ]
 
         auto_bdeps_expected = {

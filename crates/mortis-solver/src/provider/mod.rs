@@ -69,6 +69,8 @@ pub(crate) struct CandidateMeta {
     pub(crate) speculative_subslot_rebuild: bool,
     /// True if VDB had a USE (`-N`/`-U`) or `--changed-slot` same-version rebuild trigger.
     pub(crate) same_ver_rebuild_preferred: bool,
+    /// True if a rebuilt binpkg (`BUILD_TIME != installed BUILD_TIME`) is preferred over VDB.
+    pub(crate) rebuilt_binpkg_preferred: bool,
     /// True if a strictly higher version is preferred over VDB (`-u`).
     pub(crate) upgrade_ver_preferred: bool,
     /// Repository priority (higher preferred).
@@ -176,6 +178,8 @@ pub(crate) struct PortageProvider<'a> {
     pub(crate) world: WorldMatcher,
     /// Installed VDB unconditional runtime blockers indexed by blocked `Cpn`.
     pub(crate) vdb_reverse_blockers: HashMap<Cpn, Vec<VdbReverseBlocker>>,
+    /// Installed `virtual/libc` provider `Cpn`s (for Portage `strip_libc_deps` in `--binpkg-changed-deps`).
+    pub(super) libc_cpns: HashSet<Cpn>,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
 }
@@ -231,6 +235,7 @@ impl<'a> PortageProvider<'a> {
         let world = WorldMatcher::from_config(&data.config, request.oneshot);
         let vdb_reverse_blockers =
             collect_vdb_reverse_blockers(data, &evaluator, request.dynamic_deps);
+        let libc_cpns = collect_installed_libc_cpns(&data.vdb);
         let mut arena = InternArena::default();
         arena.host_arch = host_arch_from_config(&data.config).map(str::to_owned);
 
@@ -248,6 +253,7 @@ impl<'a> PortageProvider<'a> {
             vdb_bindings_by_idx,
             world,
             vdb_reverse_blockers,
+            libc_cpns,
             state: RefCell::new(ProviderState {
                 arena,
                 slot_candidates: HashMap::new(),
@@ -617,6 +623,24 @@ impl<'a> PortageProvider<'a> {
         self.request.newuse || self.request.changed_use || self.binpkg_respect_use()
     }
 
+    /// True when rebuilt binary packages (`BUILD_TIME != installed BUILD_TIME`)
+    /// should replace installed packages (Portage `create_depgraph_params.py:178-186`:
+    /// explicit `--rebuilt-binaries=y`, or automatic under `-uDK`/`-uDG`).
+    pub(super) fn rebuilt_binaries_enabled(&self) -> bool {
+        self.request
+            .rebuilt_binaries
+            .unwrap_or(self.request.usepkgonly && self.request.update && self.request.deep)
+    }
+
+    /// True when binary packages with outdated dependencies vs live ebuilds
+    /// should be ignored (Portage `create_depgraph_params.py:188-196`:
+    /// explicit `--binpkg-changed-deps`, or automatic unless `--usepkgonly`).
+    pub(super) fn binpkg_changed_deps_enabled(&self) -> bool {
+        self.request
+            .binpkg_changed_deps
+            .unwrap_or(!self.request.usepkgonly)
+    }
+
     fn find_tightenable_any_of(
         &self,
         solution: &[SolvableId],
@@ -889,4 +913,38 @@ fn collect_subslot_bindings(
     }
 
     (bindings, by_idx)
+}
+
+/// Collects installed `virtual/libc` provider `Cpn`s from VDB `RDEPEND`
+/// (matching Portage `find_libc_deps(vartree.dbapi, realized=False)`).
+fn collect_installed_libc_cpns(vdb: &VdbIndex) -> HashSet<Cpn> {
+    let mut out = HashSet::new();
+    let Ok(virt_libc) = "virtual/libc".parse::<Cpn>() else {
+        return out;
+    };
+    let Some(idxs) = vdb.by_cpn.get(&virt_libc) else {
+        return out;
+    };
+    for &vi in idxs {
+        let pkg = &vdb.packages[vi];
+        if let Ok(expr) = parse_dep_expr(&pkg.rdepend) {
+            let grounded = ground_dep_expr(&expr, &pkg.use_enabled);
+            collect_non_blocker_cpns(&grounded, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_non_blocker_cpns(exprs: &[crate::model::GroundedExpr], out: &mut HashSet<Cpn>) {
+    for expr in exprs {
+        match expr {
+            crate::model::GroundedExpr::Atom(a) if !a.blocker.is_blocker() => {
+                out.insert(a.cpn.clone());
+            }
+            crate::model::GroundedExpr::AllOf(v) | crate::model::GroundedExpr::AnyOf(v) => {
+                collect_non_blocker_cpns(v, out);
+            }
+            crate::model::GroundedExpr::Atom(_) => {}
+        }
+    }
 }

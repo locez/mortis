@@ -1,10 +1,12 @@
 //! Core grounded dependency model, exclusion reasons, and Portage USE/flag
 //! comparison helpers shared by Stage A (SAT) and Stage B (DAG).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
-use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep, UseDep, VerOp, Version};
+use mortis_pms::{
+    Blocker, Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep, UseDep, VerOp, Version, parse_dep_expr,
+};
 
 /// Dependency class from PMS/Portage metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -381,6 +383,8 @@ pub(crate) enum ExclusionTag {
         /// Flags that differed.
         flags: Vec<String>,
     },
+    /// Binary package dependencies differ from the live ebuild under `--binpkg-changed-deps`.
+    BinpkgChangedDeps,
     /// Source ebuild excluded under `-G` / `--usepkgonly`.
     UsepkgOnly,
     /// Installed VDB excluded because rebuild was forced (`-e`, explicit target,
@@ -468,6 +472,9 @@ impl fmt::Display for ExclusionTag {
                     flags.join(", ")
                 )
             }
+            Self::BinpkgChangedDeps => f.write_str(
+                "binpkg dependencies differ from live ebuild under --binpkg-changed-deps",
+            ),
             Self::UsepkgOnly => f.write_str("source ebuild disabled by --usepkgonly"),
             Self::ForceRebuild { why } => write!(f, "installed package excluded ({why})"),
             Self::InvalidMetadata { detail } => write!(f, "invalid metadata ({detail})"),
@@ -547,6 +554,66 @@ fn eval_token_group(
                 if active {
                     out.insert(tok.to_owned());
                 }
+            }
+        }
+    }
+}
+
+/// Exact Portage `_changed_deps` comparison (`_emerge/depgraph.py`), evaluating
+/// both built binpkg and live ebuild `*DEPEND` strings under the binpkg's
+/// enabled `USE` flags, stripping bound `:=` slot/subslot info (`strip_slots`)
+/// and injected top-level `virtual/libc` providers (`strip_libc_deps`).
+pub(crate) fn deps_changed_vs_ebuild(
+    dep_pairs: &[(&str, &str)],
+    binpkg_use: &BTreeSet<String>,
+    libc_cpns: &HashSet<Cpn>,
+) -> bool {
+    for &(built_raw, ebuild_raw) in dep_pairs {
+        let Ok(built_parsed) = parse_dep_expr(built_raw) else {
+            return true;
+        };
+        let Ok(ebuild_parsed) = parse_dep_expr(ebuild_raw) else {
+            continue;
+        };
+        let built_norm = normalize_changed_deps(&built_parsed, binpkg_use, libc_cpns);
+        let ebuild_norm = normalize_changed_deps(&ebuild_parsed, binpkg_use, libc_cpns);
+        if built_norm != ebuild_norm {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_changed_deps(
+    expr: &DepExpr<DepAtom>,
+    uselist: &BTreeSet<String>,
+    libc_cpns: &HashSet<Cpn>,
+) -> Vec<GroundedExpr> {
+    let mut reduced = ground_dep_expr(expr, uselist);
+    // Portage `strip_libc_deps`: drop top-level atoms matching installed `virtual/libc` providers.
+    if !libc_cpns.is_empty() {
+        reduced.retain(|item| !matches!(item, GroundedExpr::Atom(a) if libc_cpns.contains(&a.cpn)));
+    }
+    normalize_changed_deps_tree(&mut reduced);
+    reduced
+}
+
+fn normalize_changed_deps_tree(exprs: &mut [GroundedExpr]) {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(atom) => {
+                // Portage `strip_slots`: normalize `:slot=` and `:slot/subslot=` to `:=`.
+                if matches!(
+                    atom.slot,
+                    Some(SlotDep::SlotEqual(_) | SlotDep::SlotSubslotEqual(_, _))
+                ) {
+                    atom.slot = Some(SlotDep::Equal);
+                }
+                // Portage `use_reduce`: drop inactive conditional USE deps (`[x?]`, `[!x?]`).
+                atom.use_deps.retain(|u| u.required.is_some());
+            }
+            GroundedExpr::AllOf(inner) | GroundedExpr::AnyOf(inner) => {
+                normalize_changed_deps_tree(inner);
             }
         }
     }

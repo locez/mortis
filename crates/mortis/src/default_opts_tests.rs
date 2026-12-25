@@ -203,7 +203,9 @@ fn binpkg_cli_negations_clear_inherited_g_k_and_big_g() {
 
 #[test]
 fn resolve_inherits_solver_only_and_handles_short_clusters() {
-    let cfg = cfg_with("-uDNj6 -l 10.5 --ask --binpkg-respect-use=y -q --color n");
+    let cfg = cfg_with(
+        "-uDNj6 -l 10.5 --ask --binpkg-respect-use=y --rebuilt-binaries=n --binpkg-changed-deps=n -q --color n",
+    );
     let mut req = ResolveRequest::default();
     let mut verb = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
@@ -216,8 +218,30 @@ fn resolve_inherits_solver_only_and_handles_short_clusters() {
     );
     assert!(req.update && req.deep && req.newuse);
     assert_eq!(req.binpkg_respect_use, Some(true));
+    assert_eq!(req.rebuilt_binaries, Some(false));
+    assert_eq!(req.binpkg_changed_deps, Some(false));
     assert_eq!(verb, Verbosity::Quiet);
     assert_eq!(color, ColorChoice::Never);
+
+    // Explicit CLI overrides EMERGE_DEFAULT_OPTS for --rebuilt-binaries & --binpkg-changed-deps.
+    let mut req_ov = ResolveRequest {
+        rebuilt_binaries: Some(true),
+        binpkg_changed_deps: Some(true),
+        ..Default::default()
+    };
+    apply_solver_defaults(
+        &cfg,
+        &mut req_ov,
+        &mut verb,
+        &mut color,
+        &ExplicitFlags {
+            rebuilt_binaries: true,
+            binpkg_changed_deps: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(req_ov.rebuilt_binaries, Some(true));
+    assert_eq!(req_ov.binpkg_changed_deps, Some(true));
 
     let mut req_w = ResolveRequest::default();
     let mut exec_w = ExecOptions::default();

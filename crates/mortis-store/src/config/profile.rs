@@ -452,6 +452,7 @@ mod tests {
     #[test]
     fn preserved_libs_registry_permission_denied_is_deferred() {
         let tmp = TempRoot::new("preserved-perm");
+        tmp.write("usr/share/portage/config/repos.conf", "");
         tmp.write(
             "var/lib/portage/preserved_libs_registry",
             r#"{"dev-libs/foo:0": ["dev-libs/foo-1.0", "42", ["/usr/lib64/libfoo.so.1"]]}"#,
@@ -496,6 +497,7 @@ mod tests {
     #[test]
     fn preserved_libs_registry_missing_leaves_error_none() {
         let tmp = TempRoot::new("preserved-missing");
+        tmp.write("usr/share/portage/config/repos.conf", "");
         let cfg = PortageConfig::load(&LoadOptions {
             config_root: tmp.0.clone(),
             root: tmp.0.clone(),

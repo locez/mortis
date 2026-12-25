@@ -356,6 +356,10 @@ impl VdbMut<'_> {
         self.0.description = s.into();
         self
     }
+    pub(crate) fn build_time(&mut self, ts: u64) -> &mut Self {
+        self.0.build_time = ts;
+        self
+    }
 }
 
 pub(crate) struct BinpkgMut<'a>(pub(crate) &'a mut BinpkgEntry);
@@ -388,6 +392,10 @@ impl BinpkgMut<'_> {
     }
     pub(crate) fn defined_phases(&mut self, phases: &[&str]) -> &mut Self {
         self.0.defined_phases = phases.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+    pub(crate) fn build_time(&mut self, ts: u64) -> &mut Self {
+        self.0.build_time = ts;
         self
     }
     pub(crate) fn remote(

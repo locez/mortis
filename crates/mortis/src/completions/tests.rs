@@ -97,6 +97,24 @@ fn completes_subcommands_flags_option_values_and_shells() {
         None,
     );
     assert_eq!(values(&res_dd), ["--dynamic-deps=y", "--dynamic-deps=n"]);
+    let res_rb = complete_words(
+        &vec_s(&["mortis", "resolve", "--rebuilt-binaries="]),
+        None,
+        None,
+    );
+    assert_eq!(
+        values(&res_rb),
+        ["--rebuilt-binaries=y", "--rebuilt-binaries=n"]
+    );
+    let res_bcd = complete_words(
+        &vec_s(&["mortis", "weave", "--binpkg-changed-deps="]),
+        None,
+        None,
+    );
+    assert_eq!(
+        values(&res_bcd),
+        ["--binpkg-changed-deps=y", "--binpkg-changed-deps=n"]
+    );
     let res_f = complete_words(&vec_s(&["mortis", "resolve", "--a"]), None, None);
     assert!(res_f.is_empty(), "{res_f:?}");
     let res_m = complete_words(&vec_s(&["mortis", "resolve", "--m"]), None, None);

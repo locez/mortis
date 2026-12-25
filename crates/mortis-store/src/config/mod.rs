@@ -330,7 +330,12 @@ impl PortageConfig {
             Path::new("/usr/share/portage/config/make.globals"),
         )?;
 
-        let (main_repo, repos) = load_repos_conf(opts, &etc_portage, &mut warnings)?;
+        let (main_repo, repos) = load_repos_conf(
+            opts,
+            &etc_portage,
+            Path::new("/usr/share/portage/config/repos.conf"),
+            &mut warnings,
+        )?;
         let profiles = load_profiles(opts, &etc_portage, &repos, &make_globals, &mut warnings)?;
 
         let mut defaults_scope = make_globals.clone();
@@ -344,7 +349,13 @@ impl PortageConfig {
         defaults_scope.remove("USE");
         let make_conf = load_make_conf(&opts.config_root, &etc_portage, &defaults_scope)?;
         let vars = merge_effective_vars(&make_globals, &profiles, &make_conf, &opts.env_overrides);
-        let binrepos = load_binrepos_conf(opts, &etc_portage, &vars, &mut warnings)?;
+        let binrepos = load_binrepos_conf(
+            opts,
+            &etc_portage,
+            Path::new("/usr/share/portage/config/binrepos.conf"),
+            &vars,
+            &mut warnings,
+        )?;
 
         let mut repo_rules = Vec::new();
         let mut license_groups = BTreeMap::new();
@@ -471,20 +482,36 @@ pub(crate) fn join_under(root: &Path, rel: &str) -> PathBuf {
     root.join(rel.trim_start_matches('/'))
 }
 
+/// Resolves a global Portage config entry under `<config_root>/<rel>`, falling
+/// back to `host_fallback` (`/usr/share/portage/config/...`) when absent —
+/// matching Portage's `LocationsManager.global_config_path`.
+pub(super) fn resolve_global_config(
+    config_root: &Path,
+    rel: &str,
+    host_fallback: &Path,
+) -> Option<PathBuf> {
+    let local = join_under(config_root, rel);
+    if local.exists() {
+        Some(local)
+    } else if host_fallback.exists() {
+        Some(host_fallback.to_path_buf())
+    } else {
+        None
+    }
+}
+
 fn load_make_globals(
     config_root: &Path,
     host_fallback: &Path,
 ) -> Result<BTreeMap<String, String>, StoreError> {
-    let local = join_under(config_root, "usr/share/portage/config/make.globals");
-    let path = if local.is_file() {
-        Some(local.as_path())
-    } else if host_fallback.is_file() {
-        Some(host_fallback)
-    } else {
-        None
-    };
-    match path {
-        Some(p) => parse_shell_file(p, &BTreeMap::new()),
+    match resolve_global_config(
+        config_root,
+        "usr/share/portage/config/make.globals",
+        host_fallback,
+    )
+    .filter(|p| p.is_file())
+    {
+        Some(p) => parse_shell_file(&p, &BTreeMap::new()),
         None => Ok(BTreeMap::new()),
     }
 }

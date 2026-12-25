@@ -880,6 +880,7 @@ fn format_short_exclusion(tag: &ExclusionTag, arch: Option<&str>) -> String {
         ExclusionTag::BinpkgUseMismatch { flags } => {
             format!("binpkg USE mismatch ({})", flags.join(", "))
         }
+        ExclusionTag::BinpkgChangedDeps => "binpkg changed deps".to_owned(),
         ExclusionTag::UsepkgOnly => "--usepkgonly".to_owned(),
         ExclusionTag::ForceRebuild { why } => (*why).to_owned(),
         ExclusionTag::InvalidMetadata { detail } => detail.clone(),

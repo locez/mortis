@@ -327,6 +327,8 @@ def write_synthetic_vdb(
     iuse: str = "",
     repo: str = "parity-prune",
     counter: int = 1,
+    build_time: int | None = None,
+    keywords: str = "amd64 arm64",
     with_bin: bool = True,
 ):
     pn = re.match(r"^(.*?)-\d", pf).group(1)
@@ -349,6 +351,7 @@ def write_synthetic_vdb(
         "PF": pf,
         "SLOT": slot,
         "EAPI": "8",
+        "KEYWORDS": keywords,
         "DEFINED_PHASES": "-",
         "RDEPEND": rdepend,
         "DEPEND": depend,
@@ -363,6 +366,8 @@ def write_synthetic_vdb(
         "CONTENTS": contents,
         f"{pf}.ebuild": f'EAPI=8\nSLOT="{slot}"\nKEYWORDS="amd64 arm64"',
     }
+    if build_time is not None:
+        fields["BUILD_TIME"] = str(build_time)
     for k, v in fields.items():
         (vdb / k).write_text(f"{v}\n" if v else "")
 

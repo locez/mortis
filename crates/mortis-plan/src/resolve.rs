@@ -49,6 +49,12 @@ pub struct ResolveRequest {
     /// `--binpkg-respect-use=y|n` (`None` = Portage default).
     #[serde(default)]
     pub binpkg_respect_use: Option<bool>,
+    /// `--rebuilt-binaries[=y|n]` (`None` = Portage default: enabled for `-uDK`/`-uDG`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt_binaries: Option<bool>,
+    /// `--binpkg-changed-deps[=y|n]` (`None` = Portage default: enabled unless `--usepkgonly`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binpkg_changed_deps: Option<bool>,
     /// `-1` / `--oneshot`.
     #[serde(default)]
     pub oneshot: bool,

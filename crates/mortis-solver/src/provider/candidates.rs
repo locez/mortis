@@ -10,7 +10,9 @@ use resolvo::{Candidates, DenseIndex, HintDependenciesAvailable, NameId, Solvabl
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, SolvableEntry};
-use crate::model::{ExclusionTag, GroundedExpr, ground_dep_expr, reinstall_for_flags};
+use crate::model::{
+    ExclusionTag, GroundedExpr, deps_changed_vs_ebuild, ground_dep_expr, reinstall_for_flags,
+};
 
 impl PortageProvider<'_> {
     /// Computes normalized explicit-plus-profile `IUSE` for `-N`/`-U` parity
@@ -57,6 +59,7 @@ impl PortageProvider<'_> {
             is_binpkg: false,
             speculative_subslot_rebuild: false,
             same_ver_rebuild_preferred: false,
+            rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
             repo_priority: self.repo_priorities.get(&vdb.repo).copied().unwrap_or(0),
             build_time: vdb.build_time,
@@ -116,6 +119,7 @@ impl PortageProvider<'_> {
             is_binpkg: false,
             speculative_subslot_rebuild: false,
             same_ver_rebuild_preferred: false,
+            rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
             repo_priority: self.repo_priorities.get(&pkg.repo).copied().unwrap_or(0),
             build_time: 0,
@@ -151,20 +155,25 @@ impl PortageProvider<'_> {
         let norm_iuse = self.normalize_iuse(&explicit);
 
         let meta = PkgMeta::from(pkg);
+        let check_changed_deps = self.binpkg_changed_deps_enabled();
+        let live_ebuild = (!self.request.usepkgonly || check_changed_deps)
+            .then(|| {
+                self.data
+                    .repos
+                    .find(
+                        &pkg.cpv,
+                        (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
+                    )
+                    .or_else(|| self.data.repos.find(&pkg.cpv, None))
+            })
+            .flatten();
         // Portage `depgraph.py:8305-8316`: under `--usepkgonly`, `porttree` is
         // not consulted (`myeb is None`, `cur_iuse = pkg.iuse.all`), so evaluate
         // desired USE from the binpkg's own metadata without failing on tree IUSE drift.
         let (desired, desired_norm_iuse) = if self.request.usepkgonly {
             (self.evaluator.eval_use(&meta), norm_iuse.clone())
         } else {
-            let d = self
-                .data
-                .repos
-                .find(
-                    &pkg.cpv,
-                    (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
-                )
-                .or_else(|| self.data.repos.find(&pkg.cpv, None))
+            let d = live_ebuild
                 .map(|eb| self.evaluator.eval_use(&PkgMeta::from(eb)))
                 .unwrap_or_else(|| self.evaluator.eval_use(&meta));
             let dn = self.normalize_iuse(&d.iuse);
@@ -197,6 +206,10 @@ impl PortageProvider<'_> {
             })
         } else if self.should_check_binpkg_use() && !use_diff.is_empty() {
             Some(ExclusionTag::BinpkgUseMismatch { flags: use_diff })
+        } else if check_changed_deps
+            && live_ebuild.is_some_and(|eb| self.binpkg_deps_differ(pkg, eb, &enabled))
+        {
+            Some(ExclusionTag::BinpkgChangedDeps)
         } else {
             None
         };
@@ -224,6 +237,7 @@ impl PortageProvider<'_> {
             is_binpkg: true,
             speculative_subslot_rebuild: false,
             same_ver_rebuild_preferred: false,
+            rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
             repo_priority: prio,
             build_time: pkg.build_time,
@@ -236,6 +250,37 @@ impl PortageProvider<'_> {
             .binpkg_meta_cache
             .insert(binpkg_idx, Rc::clone(&cm));
         cm
+    }
+
+    fn binpkg_deps_differ(
+        &self,
+        pkg: &mortis_store::packages::BinpkgEntry,
+        ebuild: &mortis_store::cache::RepoPkg,
+        enabled: &BTreeSet<String>,
+    ) -> bool {
+        if self.request.with_bdeps == Some(true) {
+            deps_changed_vs_ebuild(
+                &[
+                    (&pkg.bdepend, &ebuild.bdepend),
+                    (&pkg.depend, &ebuild.depend),
+                    (&pkg.idepend, &ebuild.idepend),
+                    (&pkg.pdepend, &ebuild.pdepend),
+                    (&pkg.rdepend, &ebuild.rdepend),
+                ],
+                enabled,
+                &self.libc_cpns,
+            )
+        } else {
+            deps_changed_vs_ebuild(
+                &[
+                    (&pkg.idepend, &ebuild.idepend),
+                    (&pkg.pdepend, &ebuild.pdepend),
+                    (&pkg.rdepend, &ebuild.rdepend),
+                ],
+                enabled,
+                &self.libc_cpns,
+            )
+        }
     }
 
     /// Computes the effective sub-slot of the preferred visible upgrade candidate
@@ -513,6 +558,13 @@ impl PortageProvider<'_> {
                 let higher_ver = want_check
                     && self.request.update
                     && top_meta.cpv.version > vdb_meta.cpv.version;
+                let rebuilt_binpkg = want_check
+                    && self.rebuilt_binaries_enabled()
+                    && !self.request.noreplace
+                    && top_meta.is_binpkg
+                    && top_meta.cpv.version >= vdb_meta.cpv.version
+                    && top_meta.build_time != 0
+                    && top_meta.build_time != vdb_meta.build_time;
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
 
                 if use_rebuild || slot_rebuild {
@@ -521,6 +573,10 @@ impl PortageProvider<'_> {
                     Some(*top_sid)
                 } else if higher_ver {
                     vdb_meta.upgrade_ver_preferred = true;
+                    vdb_meta.rebuilt_binpkg_preferred = rebuilt_binpkg;
+                    Some(*top_sid)
+                } else if rebuilt_binpkg {
+                    vdb_meta.rebuilt_binpkg_preferred = true;
                     Some(*top_sid)
                 } else if stale_subslot {
                     vdb_meta.speculative_subslot_rebuild = true;

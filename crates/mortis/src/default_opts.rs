@@ -46,6 +46,10 @@ pub(crate) struct ExplicitFlags {
     pub(crate) dynamic_deps: bool,
     /// `--binpkg-respect-use`
     pub(crate) binpkg_respect_use: bool,
+    /// `--rebuilt-binaries`
+    pub(crate) rebuilt_binaries: bool,
+    /// `--binpkg-changed-deps`
+    pub(crate) binpkg_changed_deps: bool,
     /// `-j` / `--jobs`
     pub(crate) jobs: bool,
     /// `-l` / `--load-average`
@@ -461,6 +465,16 @@ fn apply_long(
             });
             if let Some(b) = val.and_then(parse_bool) {
                 dst.req.binpkg_respect_use = Some(b);
+            }
+        }
+        "rebuilt-binaries" if !explicit.rebuilt_binaries => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
+                dst.req.rebuilt_binaries = Some(on);
+            }
+        }
+        "binpkg-changed-deps" if !explicit.binpkg_changed_deps => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
+                dst.req.binpkg_changed_deps = Some(on);
             }
         }
         "jobs" => {

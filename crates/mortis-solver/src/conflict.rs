@@ -115,6 +115,17 @@ impl ConflictAcc {
                 ));
                 None
             }
+            ExclusionTag::BinpkgChangedDeps => {
+                self.reasons.insert(8);
+                let target = meta
+                    .as_ref()
+                    .map(|m| format!(" for ={}", m.cpv))
+                    .unwrap_or_default();
+                self.hints.insert(format!(
+                    "Binary package dependencies differ from live ebuild{target}; pass --binpkg-changed-deps=n or build from source"
+                ));
+                None
+            }
             ExclusionTag::UsepkgOnly => {
                 self.saw_missing = true;
                 self.reasons.insert(7);
@@ -217,6 +228,7 @@ impl ConflictAcc {
                     }
                 }
                 ExclusionTag::BinpkgUseMismatch { .. }
+                | ExclusionTag::BinpkgChangedDeps
                 | ExclusionTag::UsepkgOnly
                 | ExclusionTag::ForceRebuild { .. }
                 | ExclusionTag::InvalidMetadata { .. } => {}

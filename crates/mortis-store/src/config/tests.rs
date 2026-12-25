@@ -277,3 +277,136 @@ fn host_env_forwards_merge_vars_and_make_globals_falls_back() {
     let local = load_make_globals(&cfg_root, &fallback).unwrap();
     assert_eq!(local["FEATURES"], "custom-only");
 }
+
+#[test]
+fn repos_and_binrepos_fall_back_to_host_global_config() {
+    let tmp = TempRoot::new("global-repos-fallback");
+    let host_repo = tmp.0.join("host-repos/gentoo");
+    let overlay_repo = tmp.0.join("host-repos/overlay");
+    let local_repo = tmp.0.join("local-repos/synth");
+    fs::create_dir_all(&host_repo).unwrap();
+    fs::create_dir_all(&overlay_repo).unwrap();
+    fs::create_dir_all(&local_repo).unwrap();
+
+    let host_repos_conf = tmp.0.join("host/repos.conf");
+    tmp.write(
+        "host/repos.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = gentoo\n[gentoo]\nlocation = {}\n",
+            host_repo.display()
+        ),
+    );
+    let host_binrepos_conf = tmp.0.join("host/binrepos.conf");
+    tmp.write("host/binrepos.conf", "[DEFAULT]\nverify-signature = true\n");
+
+    let cfg_root = tmp.0.join("isolated");
+    let etc_portage = cfg_root.join("etc/portage");
+    fs::create_dir_all(&etc_portage).unwrap();
+    let opts = LoadOptions {
+        config_root: cfg_root.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    };
+
+    // 1. No local repos.conf anywhere under config_root (stage3 --config-root case):
+    //    inherits [gentoo] from host fallback.
+    let mut warnings = Vec::new();
+    let (main_repo, repos) =
+        load_repos_conf(&opts, &etc_portage, &host_repos_conf, &mut warnings).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(main_repo, "gentoo");
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0].name, "gentoo");
+    assert_eq!(repos[0].location, host_repo);
+
+    // 2. Overlay-only etc/portage/repos.conf merges on top of host fallback [gentoo].
+    tmp.write(
+        "isolated/etc/portage/repos.conf/overlay.conf",
+        &format!(
+            "[overlay]\nlocation = {}\npriority = 50\n",
+            overlay_repo.display()
+        ),
+    );
+    let (_, merged) =
+        load_repos_conf(&opts, &etc_portage, &host_repos_conf, &mut warnings).unwrap();
+    assert_eq!(
+        merged.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["gentoo", "overlay"]
+    );
+
+    // 3. binrepos.conf inherits [DEFAULT] verify-signature = true from host fallback.
+    tmp.write(
+        "isolated/etc/portage/binrepos.conf",
+        "[remote]\nsync-uri = https://bin.example/amd64/\n",
+    );
+    let binrepos = load_binrepos_conf(
+        &opts,
+        &etc_portage,
+        &host_binrepos_conf,
+        &BTreeMap::new(),
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(binrepos.len(), 1);
+    assert_eq!(binrepos[0].verify_signature, Some(true));
+
+    // 4. Local <config_root>/usr/share/portage/config/{repos,binrepos}.conf overrides
+    //    host fallback completely (PORTAGE_OVERRIDE_EPREFIX / isolated fixtures).
+    tmp.write(
+        "isolated/usr/share/portage/config/repos.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = synth\n[synth]\nlocation = {}\n",
+            local_repo.display()
+        ),
+    );
+    tmp.write(
+        "isolated/usr/share/portage/config/binrepos.conf",
+        "[DEFAULT]\nverify-signature = false\n",
+    );
+    let (local_main, local_repos) =
+        load_repos_conf(&opts, &etc_portage, &host_repos_conf, &mut warnings).unwrap();
+    assert_eq!(local_main, "synth");
+    assert_eq!(
+        local_repos
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["synth", "overlay"]
+    );
+    let local_binrepos = load_binrepos_conf(
+        &opts,
+        &etc_portage,
+        &host_binrepos_conf,
+        &BTreeMap::new(),
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(local_binrepos[0].verify_signature, Some(false));
+
+    // 5. Self-contained etc/portage/repos.conf defining its own main-repo + location
+    //    must stay isolated and NOT pull in host fallback [gentoo].
+    let custom_root = tmp.0.join("custom-isolated");
+    let custom_etc = custom_root.join("etc/portage");
+    tmp.write(
+        "custom-isolated/etc/portage/repos.conf/custom.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = synth\n[synth]\nlocation = {}\n",
+            local_repo.display()
+        ),
+    );
+    let custom_opts = LoadOptions {
+        config_root: custom_root,
+        root: tmp.0.clone(),
+        ..Default::default()
+    };
+    let (custom_main, custom_repos) =
+        load_repos_conf(&custom_opts, &custom_etc, &host_repos_conf, &mut warnings).unwrap();
+    assert_eq!(custom_main, "synth");
+    assert_eq!(
+        custom_repos
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["synth"]
+    );
+}

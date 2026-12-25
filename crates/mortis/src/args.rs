@@ -805,6 +805,14 @@ pub(crate) fn parse_solver_tokens(
                     Some(parse_yes_no(&parser.value()?, "binpkg-respect-use")?);
                 explicit.binpkg_respect_use = true;
             }
+            Long("rebuilt-binaries") => {
+                req.rebuilt_binaries = Some(opt_yes_no(&mut parser, "rebuilt-binaries")?);
+                explicit.rebuilt_binaries = true;
+            }
+            Long("binpkg-changed-deps") => {
+                req.binpkg_changed_deps = Some(opt_yes_no(&mut parser, "binpkg-changed-deps")?);
+                explicit.binpkg_changed_deps = true;
+            }
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
             Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
             Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),

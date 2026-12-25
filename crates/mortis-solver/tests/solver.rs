@@ -720,6 +720,7 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
 
     eco.binpkg("app-misc/mime-types-2.1.50", 1)
         .iuse("nginx")
+        .build_time(1_700_000_000)
         .remote("gentoobinhost", "https://binhost.example/amd64", None);
     eco.binpkg("app-misc/mime-types-2.1.50", 2)
         .iuse("nginx")

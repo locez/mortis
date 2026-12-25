@@ -227,12 +227,19 @@ impl DependencyProvider for PortageProvider<'_> {
                         if vm.same_ver_rebuild_preferred || vm.speculative_subslot_rebuild {
                             // Prefer any visible replacement over VDB (VDB stays fallback).
                             if m.is_vdb { 2 } else { 0 }
-                        } else if vm.upgrade_ver_preferred {
-                            // Strictly higher versions beat VDB; VDB beats equal/lower versions
-                            // so holdbacks keep VDB instead of emitting a spurious Reinstall!
+                        } else if vm.upgrade_ver_preferred || vm.rebuilt_binpkg_preferred {
+                            // Strictly higher versions (when upgrading) or rebuilt binpkgs
+                            // (`BUILD_TIME != installed`) beat VDB; VDB beats same-version
+                            // source ebuilds and unchanged/lower candidates on holdback.
                             if m.is_vdb {
                                 1
-                            } else if m.cpv.version > vm.cpv.version {
+                            } else if (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
+                                || (vm.rebuilt_binpkg_preferred
+                                    && m.is_binpkg
+                                    && m.cpv.version >= vm.cpv.version
+                                    && m.build_time != 0
+                                    && m.build_time != vm.build_time)
+                            {
                                 0
                             } else {
                                 2

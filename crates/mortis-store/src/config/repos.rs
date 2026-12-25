@@ -9,21 +9,47 @@ use crate::StoreError;
 use crate::digest::HashAlgo;
 
 use super::parse::{merge_ini, parse_kv_file, read_lossy, walk_config_files};
-use super::{BinrepoConfig, LoadOptions, RepoConfig, join_under};
+use super::{BinrepoConfig, LoadOptions, RepoConfig, join_under, resolve_global_config};
 
 pub(super) fn load_repos_conf(
     opts: &LoadOptions,
     etc_portage: &Path,
+    host_fallback: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<(String, Vec<RepoConfig>), StoreError> {
+    let mut user_ini = BTreeMap::new();
+    for file in walk_config_files(&etc_portage.join("repos.conf"))? {
+        merge_ini(&read_lossy(&file)?, &mut user_ini);
+    }
+
+    let user_main = user_ini
+        .get("DEFAULT")
+        .and_then(|d| d.get("main-repo"))
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or("gentoo");
+    let user_defines_main = user_ini
+        .get(user_main)
+        .and_then(|m| m.get("location"))
+        .is_some_and(|s| !s.is_empty());
+
+    let local_global = join_under(&opts.config_root, "usr/share/portage/config/repos.conf");
+    let global = if local_global.exists() {
+        Some(local_global)
+    } else if !user_defines_main && host_fallback.exists() {
+        Some(host_fallback.to_path_buf())
+    } else {
+        None
+    };
+
     let mut ini = BTreeMap::new();
-    for path in [
-        join_under(&opts.config_root, "usr/share/portage/config/repos.conf"),
-        etc_portage.join("repos.conf"),
-    ] {
+    if let Some(path) = global {
         for file in walk_config_files(&path)? {
             merge_ini(&read_lossy(&file)?, &mut ini);
         }
+    }
+    for (section, map) in user_ini {
+        ini.entry(section).or_default().extend(map);
     }
     let main_repo = ini
         .remove("DEFAULT")
@@ -132,14 +158,20 @@ fn read_repo_name(location: &Path) -> Option<String> {
 pub(super) fn load_binrepos_conf(
     opts: &LoadOptions,
     etc_portage: &Path,
+    host_fallback: &Path,
     vars: &BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<BinrepoConfig>, StoreError> {
     let mut ini = BTreeMap::new();
-    for path in [
-        join_under(&opts.config_root, "usr/share/portage/config/binrepos.conf"),
-        etc_portage.join("binrepos.conf"),
-    ] {
+    let global = resolve_global_config(
+        &opts.config_root,
+        "usr/share/portage/config/binrepos.conf",
+        host_fallback,
+    );
+    for path in global
+        .into_iter()
+        .chain(std::iter::once(etc_portage.join("binrepos.conf")))
+    {
         for file in walk_config_files(&path)? {
             merge_ini(&read_lossy(&file)?, &mut ini);
         }
