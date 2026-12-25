@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Instant;
 
 use mortis_exec::{
     BuildRunner, EmergeLog, ExecEventSink, MergeProvider, NativeMergeProvider, PortageBuildRunner,
@@ -14,10 +15,13 @@ use mortis_fetch::EventSink;
 use mortis_kernel::{CapId, Capabilities, Fiber, weave};
 use mortis_plan::FetchManifest;
 use mortis_plan::SignaturePolicy;
-use mortis_solver::{Engine as SolverEngine, SolverConfig};
-use mortis_store::config::PortageConfig;
+use mortis_solver::{Engine as SolverEngine, SolverConfig, SolverData};
+use mortis_store::cache::load_repos;
+use mortis_store::config::{LoadOptions, PortageConfig};
 use mortis_store::keyring::load_keyblocks;
+use mortis_store::packages::load_binpkgs;
 use mortis_store::signature::{PgpVerifier, SignatureVerifier};
+use mortis_store::vdb::load_vdb;
 
 use crate::args::{CommandKind, MergeBackend, Output, Verbosity};
 use crate::output::{ColorChoice, Style};
@@ -26,6 +30,51 @@ use crate::{output, weave_out};
 
 /// Fiber error type.
 pub(crate) type WireError = Box<dyn Error + Send + Sync>;
+
+/// Loads [`PortageConfig`] quickly (~5 ms) from `cfg` + host env so callers
+/// can apply `EMERGE_DEFAULT_OPTS` (including `--color=n` / `-q`) *before*
+/// starting any spinner or repository scan.
+pub(crate) fn load_portage_config(cfg: &SolverConfig) -> Result<PortageConfig, String> {
+    let opts = LoadOptions {
+        config_root: cfg.config_root.clone(),
+        root: cfg.root.clone(),
+        repo_overrides: cfg.repo_overrides.clone(),
+        env_overrides: Default::default(),
+    }
+    .with_host_env();
+    PortageConfig::load(&opts).map_err(|e| format!("config: {e}"))
+}
+
+/// Loads repositories, VDB, and binpkgs in parallel using an already-loaded
+/// [`PortageConfig`], returning `(SolverData, load_ms)` measured from `t0`.
+pub(crate) fn load_solver_data(
+    config: PortageConfig,
+    t0: Instant,
+) -> Result<(SolverData, u64), String> {
+    let (repos_res, vdb_res, binpkgs_res) = std::thread::scope(|s| {
+        let h_repos = s.spawn(|| load_repos(&config));
+        let h_vdb = s.spawn(|| load_vdb(&config.root));
+        let h_bin = s.spawn(|| load_binpkgs(&config));
+        (
+            h_repos.join().expect("repo loader thread panicked"),
+            h_vdb.join().expect("vdb loader thread panicked"),
+            h_bin.join().expect("binpkg loader thread panicked"),
+        )
+    });
+    let repos = repos_res.map_err(|e| format!("repos: {e}"))?;
+    let vdb = vdb_res.map_err(|e| format!("vdb: {e}"))?;
+    let binpkgs = binpkgs_res.map_err(|e| format!("binpkgs: {e}"))?;
+    let load_ms = t0.elapsed().as_millis() as u64;
+    Ok((
+        SolverData {
+            config,
+            repos,
+            vdb,
+            binpkgs,
+        },
+        load_ms,
+    ))
+}
 
 /// Builds the fetch engine's capability context from the plan and output mode.
 pub(crate) fn capabilities(

@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use mortis_solver::{SolverConfig, WhyChain, WhyReport, WhyTarget, why};
 use mortis_store::cache::{RepoIndex, RepoPkg, load_repos};
-use mortis_store::config::{LoadOptions, PortageConfig};
+use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::{MatchTier, match_tier, suggest_cpns};
 use mortis_store::packages::{BinpkgIndex, load_binpkgs};
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
@@ -26,19 +26,9 @@ use serde_json::json;
 
 use crate::args::{SearchArgs, SearchScope, Verbosity, WhyArgs};
 use crate::default_opts;
-use crate::output::Style;
+use crate::output::{Style, format_plan_error};
 use crate::spinner::Spinner;
-
-fn load_config(cfg: &SolverConfig) -> Result<PortageConfig, String> {
-    let opts = LoadOptions {
-        config_root: cfg.config_root.clone(),
-        root: cfg.root.clone(),
-        repo_overrides: cfg.repo_overrides.clone(),
-        env_overrides: Default::default(),
-    }
-    .with_host_env();
-    PortageConfig::load(&opts).map_err(|e| format!("config: {e}"))
-}
+use crate::wiring::load_portage_config;
 
 // ---------------------------------------------------------------------------
 // mortis search / -s / -S
@@ -60,7 +50,7 @@ struct SearchHit {
 /// Runs `mortis search` / `mortis -s` / `mortis -S`.
 pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, String> {
     let t0 = Instant::now();
-    let config = load_config(&cfg)?;
+    let config = load_portage_config(&cfg)?;
     default_opts::apply_display_defaults(
         &config,
         &mut args.verbosity,
@@ -432,7 +422,7 @@ fn format_search(
 /// Runs `mortis why <pkg>` strictly against `PortageConfig` + VDB (`< 50 ms`).
 pub(crate) fn run_why(mut args: WhyArgs, cfg: SolverConfig) -> Result<u8, String> {
     let t0 = Instant::now();
-    let config = load_config(&cfg)?;
+    let config = load_portage_config(&cfg)?;
     default_opts::apply_display_defaults(
         &config,
         &mut args.verbosity,
@@ -440,7 +430,7 @@ pub(crate) fn run_why(mut args: WhyArgs, cfg: SolverConfig) -> Result<u8, String
         &args.explicit,
     );
     let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
-    let mut report = why(&config, &vdb, &args.target).map_err(|e| e.to_string())?;
+    let mut report = why(&config, &vdb, &args.target).map_err(format_plan_error)?;
     report.elapsed_ms = t0.elapsed().as_millis() as u64;
 
     if args.json {

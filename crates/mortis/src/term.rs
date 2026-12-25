@@ -49,11 +49,6 @@ pub(crate) fn osc_reset_all() -> String {
     format!("{}{}", osc_progress(OscProgress::Clear), osc_title(""))
 }
 
-/// Returns whether the current `TERM` environment variable is `"dumb"`.
-pub(crate) fn is_dumb_term() -> bool {
-    std::env::var_os("TERM").is_some_and(|v| v == "dumb")
-}
-
 /// Estimates terminal cell width of `ch` (`0` for control & combining marks,
 /// `2` for East Asian Wide/Fullwidth & standard wide emoji, `1` otherwise).
 ///

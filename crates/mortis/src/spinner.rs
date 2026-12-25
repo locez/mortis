@@ -1,21 +1,22 @@
 //! Ephemeral non-raw stderr spinner for slow startup / repository-load /
 //! dependency-resolve phases (pure Rust, zero external crates, zero `unsafe`).
 //!
-//! - Delays 120 ms before drawing the first frame so fast (`< 50 ms`) commands
-//!   never flicker or write any bytes to stderr.
-//! - Automatically disabled on non-TTY stderr, `TERM=dumb`, `--quiet`,
-//!   `--json`, and `--ndjson`.
-//! - RAII [`Drop`] guard guarantees `\r\x1b[K` (+ `OSC 9;4` / `xterm-title`
-//!   clear) is flushed to stderr before any subsequent output, prompt, or error.
+//! - Delays 120 ms before drawing the first frame so fast commands never
+//!   flicker or write any bytes to stderr.
+//! - Automatically disabled on non-TTY stderr, `TERM=dumb`, `--color=never`,
+//!   non-empty `NO_COLOR`, `--quiet`, `--json`, and `--ndjson`.
+//! - Inline 1-line text only (never hides cursor or emits `OSC 9;4` /
+//!   `xterm-title`), so `SIGINT` can never strand terminal state.
+//! - RAII [`Drop`] guard guarantees `\r\x1b[K` is flushed to stderr before
+//!   any subsequent output, prompt, or error.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use crate::output::{ColorChoice, Style};
-use crate::term::{OscProgress, is_dumb_term, osc_progress, osc_reset_all, osc_title};
+use crate::output::{ColorChoice, Style, stderr_interactive_ansi};
 
 const INITIAL_DELAY: Duration = Duration::from_millis(120);
 const FRAME_INTERVAL: Duration = Duration::from_millis(80);
@@ -35,10 +36,12 @@ struct Running {
 }
 
 impl Spinner {
-    /// Starts an ephemeral spinner if `enabled` is true and stderr is an
-    /// interactive non-`dumb` TTY; otherwise returns a zero-cost no-op guard.
+    /// Starts an ephemeral spinner if `enabled` is true and stderr supports
+    /// interactive ANSI controls (non-`dumb` TTY with color not disabled via
+    /// `--color=never` or non-empty `NO_COLOR`); otherwise returns a zero-cost
+    /// no-op guard emitting zero escape bytes.
     pub(crate) fn start(message: impl Into<String>, enabled: bool, color: ColorChoice) -> Self {
-        if !enabled || !io::stderr().is_terminal() || is_dumb_term() {
+        if !enabled || !stderr_interactive_ansi(color) {
             return Self { inner: None };
         }
         let style = Style::for_stderr(color);
@@ -59,22 +62,11 @@ impl Spinner {
             }
             shown_ref.store(true, Ordering::Release);
             let mut idx = 0usize;
-            let mut last_title = String::new();
-            let mut sent_progress = false;
 
             loop {
                 let text = msg_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let line = format_frame(FRAMES[idx % FRAMES.len()], &text, style);
-                let title = format!("mortis: {text}");
                 let mut err = io::stderr().lock();
-                if !sent_progress {
-                    let _ = write!(err, "{}", osc_progress(OscProgress::Indeterminate));
-                    sent_progress = true;
-                }
-                if title != last_title {
-                    let _ = write!(err, "{}", osc_title(&title));
-                    last_title = title;
-                }
                 let _ = write!(err, "\r\x1b[K{line}");
                 let _ = err.flush();
                 drop(err);
@@ -87,7 +79,7 @@ impl Spinner {
 
             if shown_ref.load(Ordering::Acquire) {
                 let mut err = io::stderr().lock();
-                let _ = write!(err, "\r\x1b[K{}", osc_reset_all());
+                let _ = write!(err, "\r\x1b[K");
                 let _ = err.flush();
             }
         });
@@ -139,11 +131,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disabled_spinner_is_zero_cost_noop() {
-        let mut s = Spinner::start("Resolving...", false, ColorChoice::Never);
+    fn disabled_or_color_never_spinner_is_zero_cost_noop() {
+        let mut s = Spinner::start("Resolving...", false, ColorChoice::Auto);
         assert!(s.inner.is_none());
         s.set_message("Still resolving...");
         s.stop();
+
+        // Even when `enabled = true`, `ColorChoice::Never` guarantees a no-op (zero escapes).
+        let mut never = Spinner::start("Resolving...", true, ColorChoice::Never);
+        assert!(never.inner.is_none());
+        never.stop();
     }
 
     #[test]

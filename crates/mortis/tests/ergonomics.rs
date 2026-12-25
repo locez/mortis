@@ -869,3 +869,83 @@ fn standalone_deselect_preview_live_mutation_completion_and_permission_preflight
     let _ = fs::set_permissions(&ro_world, fs::Permissions::from_mode(0o644));
     let _ = fs::set_permissions(&ro_vdb, fs::Permissions::from_mode(0o755));
 }
+
+#[test]
+fn color_never_and_no_color_emit_zero_ansi_on_help_and_parse_errors() {
+    // `CLICOLOR_FORCE=1` simulates an ANSI-capable terminal even over pipes so any
+    // forgotten `ColorChoice::Auto` or ignored `--color=never` leaks `\x1b` immediately.
+    let run_forced_tty = |args: &[&str], no_color: Option<&str>| {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
+            .env_remove("EMERGE_DEFAULT_OPTS")
+            .env("TERM", "xterm-256color")
+            .env("CLICOLOR_FORCE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match no_color {
+            Some(v) => {
+                cmd.env("NO_COLOR", v);
+            }
+            None => {
+                cmd.env_remove("NO_COLOR");
+            }
+        }
+        cmd.output().unwrap()
+    };
+
+    // Help forms with `--color=never` (before and after `--help`, top-level and subcommands).
+    for (args, expected_usage) in [
+        (&["--help", "--color=never"][..], "Usage: mortis <command>"),
+        (&["--color=never", "--help"][..], "Usage: mortis <command>"),
+        (
+            &["--color", "never", "--help"][..],
+            "Usage: mortis <command>",
+        ),
+        (
+            &["upgrade", "--color=never", "--help"][..],
+            "Usage: mortis upgrade",
+        ),
+        (
+            &["search", "--color=never", "--help"][..],
+            "Usage: mortis search",
+        ),
+        (
+            &["completions", "--color=never", "--help"][..],
+            "Usage: mortis completions",
+        ),
+    ] {
+        let out = run_forced_tty(args, None);
+        assert_eq!(out.status.code(), Some(0), "args={args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stdout.contains(expected_usage), "args={args:?}:\n{stdout}");
+        assert!(
+            !stdout.contains('\x1b'),
+            "ANSI leak on stdout for {args:?}: {stdout:?}"
+        );
+        assert!(
+            !stderr.contains('\x1b'),
+            "ANSI leak on stderr for {args:?}: {stderr:?}"
+        );
+    }
+
+    // `NO_COLOR=1` overrides `CLICOLOR_FORCE=1` on `--help` and parse errors.
+    let nc_help = run_forced_tty(&["--help"], Some("1"));
+    assert_eq!(nc_help.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&nc_help.stdout).contains('\x1b'));
+
+    // Parse error with earlier `--color=never` emits ZERO ANSI escapes.
+    let parse_err = run_forced_tty(&["-pvuDN", "--color=never", "-C", "foo"], None);
+    assert_eq!(parse_err.status.code(), Some(2));
+    let err_txt = String::from_utf8_lossy(&parse_err.stderr);
+    assert!(err_txt.starts_with("error: "), "{err_txt:?}");
+    assert!(
+        !err_txt.contains('\x1b'),
+        "ANSI leak on parse error: {err_txt:?}"
+    );
+
+    let nc_err = run_forced_tty(&["-C", "foo"], Some("1"));
+    assert_eq!(nc_err.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&nc_err.stderr).contains('\x1b'));
+}

@@ -249,8 +249,8 @@ pub(crate) enum Command {
     },
     /// Bare `mortis` with no arguments: print concise top-level help to stderr and exit 2.
     UsageHelp,
-    /// `--help` (top-level `None` or per-subcommand `Some(topic)`)
-    Help(Option<HelpTopic>),
+    /// `--help` (top-level `None` or per-subcommand `Some(topic)`) with parsed color choice.
+    Help(Option<HelpTopic>, ColorChoice),
     /// `--version`
     Version,
 }
@@ -420,14 +420,85 @@ fn unknown_bare_error(first: &OsStr) -> lexopt::Error {
     format!("unknown command '{arg}'").into()
 }
 
+/// Best-effort scan of raw CLI tokens for the last valid `--color=<val>` /
+/// `--color <val>` flag so `--help` and parse errors honor explicit `--color`
+/// regardless of token order.
+pub(crate) fn sniff_color_choice(raw: &[OsString]) -> ColorChoice {
+    sniff_color_opt(raw).unwrap_or(ColorChoice::Auto)
+}
+
+fn sniff_color_opt(raw: &[OsString]) -> Option<ColorChoice> {
+    let mut choice = None;
+    let mut iter = raw.iter();
+    while let Some(tok) = iter.next() {
+        let Some(s) = tok.to_str() else { continue };
+        if let Some(val) = s.strip_prefix("--color=") {
+            if let Some(parsed) = ColorChoice::parse(val) {
+                choice = Some(parsed);
+            }
+        } else if s == "--color"
+            && let Some(val) = iter.next().and_then(|v| v.to_str())
+            && let Some(parsed) = ColorChoice::parse(val)
+        {
+            choice = Some(parsed);
+        }
+    }
+    choice
+}
+
+/// If `raw` is a top-level help invocation (only `-h`/`--help` and optional
+/// `--color[=VAL]`), returns `Some(Ok(Command::Help(None, color)))` or an
+/// invalid-`--color` error instead of falling through into `parse_weave`.
+fn try_parse_top_level_help(raw: &[OsString]) -> Option<Result<Command, lexopt::Error>> {
+    let mut saw_help = false;
+    let mut color = ColorChoice::Auto;
+    let mut i = 0;
+    while i < raw.len() {
+        let s = raw[i].to_str()?;
+        if s == "-h" || s == "--help" {
+            saw_help = true;
+            i += 1;
+        } else if let Some(val) = s.strip_prefix("--color=") {
+            match parse_color(OsStr::new(val)) {
+                Ok(c) => color = c,
+                Err(e) => return Some(Err(e)),
+            }
+            i += 1;
+        } else if s == "--color" {
+            let Some(val) = raw.get(i + 1) else {
+                return Some(Err("missing argument for option '--color'".into()));
+            };
+            match parse_color(val) {
+                Ok(c) => color = c,
+                Err(e) => return Some(Err(e)),
+            }
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+    saw_help.then_some(Ok(Command::Help(None, color)))
+}
+
 /// Parses `mortis` arguments (without the binary name).
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, lexopt::Error> {
     let raw: Vec<OsString> = args.into_iter().collect();
+    let sniffed = sniff_color_opt(&raw);
+    match parse_inner(raw)? {
+        Command::Help(topic, color) => Ok(Command::Help(topic, sniffed.unwrap_or(color))),
+        cmd => Ok(cmd),
+    }
+}
+
+fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     let Some(first) = raw.first() else {
         return Ok(Command::UsageHelp);
     };
+    if let Some(res) = try_parse_top_level_help(&raw) {
+        return res;
+    }
     if first == "-h" || first == "--help" {
-        return Ok(Command::Help(None));
+        return Ok(Command::Help(None, ColorChoice::Auto));
     }
     if first == "-V" || first == "--version" {
         return Ok(Command::Version);
@@ -484,10 +555,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
 
 fn parse_completions(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut shell = None;
+    let mut color = ColorChoice::Auto;
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Completions))),
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Completions), color));
+            }
             Short('V') | Long("version") => return Ok(Command::Version),
+            Long("color") => color = parse_color(&parser.value()?)?,
             Value(val) if shell.is_none() => shell = Some(Shell::parse(&val)?),
             _ => return Err(arg.unexpected()),
         }
@@ -511,7 +586,7 @@ fn parse_complete(mut iter: impl Iterator<Item = OsString>) -> Result<Command, l
 
 fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     match parse_solver_tokens(parser, NativePaths::default(), SolverMode::Resolve)? {
-        SolverParse::Help => Ok(Command::Help(Some(HelpTopic::Resolve))),
+        SolverParse::Help(color) => Ok(Command::Help(Some(HelpTopic::Resolve), color)),
         SolverParse::Version => Ok(Command::Version),
         SolverParse::Ready(r) => Ok(Command::Resolve(ResolveArgs {
             paths: r.paths,
@@ -541,7 +616,7 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
         CommandKind::Weave
     };
     match parse_solver_tokens(parser, NativePaths::default(), mode)? {
-        SolverParse::Help => Ok(Command::Help(Some(help_topic))),
+        SolverParse::Help(color) => Ok(Command::Help(Some(help_topic), color)),
         SolverParse::Version => Ok(Command::Version),
         SolverParse::Ready(mut r) => {
             r.exec.oneshot = r.request.oneshot;
@@ -590,7 +665,7 @@ pub(crate) struct ParsedSolver {
 }
 
 pub(crate) enum SolverParse {
-    Help,
+    Help(ColorChoice),
     Version,
     Ready(ParsedSolver),
 }
@@ -634,7 +709,7 @@ pub(crate) fn parse_solver_tokens(
         let allow_meta = mode != SolverMode::NativeFetch;
         let is_weave = matches!(mode, SolverMode::Weave | SolverMode::Upgrade);
         match arg {
-            Short('h') | Long("help") if allow_meta => return Ok(SolverParse::Help),
+            Short('h') | Long("help") if allow_meta => return Ok(SolverParse::Help(color)),
             Short('V') | Long("version") if allow_meta => return Ok(SolverParse::Version),
             Short('C') | Long("unmerge") => return Err(prune::UNMERGE_REFUSED.into()),
             Short('u') | Long("update") => {

@@ -113,7 +113,9 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
         }
         let Some(arg) = parser.next()? else { break };
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Fetch))),
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Fetch), args.color));
+            }
             Short('V') | Long("version") => return Ok(Command::Version),
             Long("solver") => {
                 let backend = parse_solver_backend(&parser.value()?)?;
@@ -215,7 +217,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                         explicit: r.explicit,
                     }
                 }
-                SolverParse::Help | SolverParse::Version => {
+                SolverParse::Help(_) | SolverParse::Version => {
                     return Err("unexpected --help/--version in native fetch arguments".into());
                 }
             }

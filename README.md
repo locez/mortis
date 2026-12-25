@@ -7,7 +7,7 @@ A fast, modern Gentoo Portage frontend in Rust — **100% compatible with native
 ## Features
 
 - **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output, diff-only default USE flags, copy-pasteable `/etc/portage` conflict hints, and `--json`
-- **Instant package queries**: Sub-50ms VDB-only `mortis why`, ranked `mortis search` (`-s`/`-S`), and instant `mortis show` package cards
+- **Instant package queries**: Fast VDB-only `mortis why`, ranked `mortis search` (`-s`/`-S`), and instant `mortis show` package cards
 - **Concurrent prefetcher**: Async downloads for source distfiles and `.gpkg.tar` binpkgs with live vertical-tree progress/ETA, resume, and pure-Rust OpenPGP verification
 - **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds with live build-phase & admission telemetry, pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback), and a unified End-of-Run Summary
 - **Drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, `NO_COLOR`/`--color`, `OSC 9;4` progress, and `/var/log/emerge.log` (`qlop`) support

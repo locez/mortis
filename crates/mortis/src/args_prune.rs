@@ -183,7 +183,9 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
 
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Prune))),
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Prune), color));
+            }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Short('c') | Long("depclean") => {}
@@ -290,7 +292,9 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
 
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Deselect))),
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Deselect), color));
+            }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Long("deselect") => {

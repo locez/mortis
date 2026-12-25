@@ -12,11 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mortis_fetch::{Event, EventSink};
-use mortis_plan::{FetchReport, ItemKind, ItemReport, Outcome};
+use mortis_plan::{FetchReport, ItemKind, ItemReport, Outcome, PlanError};
 use serde_json::{Value, json};
 
 use crate::args::{Output, Verbosity};
-use crate::term::is_dumb_term;
 use crate::weave_dash::{
     DashMode, LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
     term_max_rows,
@@ -89,6 +88,49 @@ pub(crate) fn resolve_color(
     }
 }
 
+/// Pure check for whether interactive ANSI/cursor/OSC controls (live
+/// dashboard, spinner, `\r\x1b[K`, `OSC 9;4`, `OSC 0`) are permitted on a
+/// stream: requires a real non-`dumb` TTY AND color/ANSI not disabled
+/// (`--color=never` or non-empty `NO_COLOR` under `Auto`).
+pub(crate) fn interactive_ansi_with(
+    choice: ColorChoice,
+    is_tty: bool,
+    no_color: Option<&OsStr>,
+    clicolor_force: Option<&OsStr>,
+    term: Option<&OsStr>,
+) -> bool {
+    is_tty
+        && !term.is_some_and(|v| v == "dumb")
+        && resolve_color(choice, is_tty, no_color, clicolor_force, term)
+}
+
+/// Returns whether interactive ANSI/cursor/OSC controls are enabled on stderr.
+pub(crate) fn stderr_interactive_ansi(choice: ColorChoice) -> bool {
+    interactive_ansi_with(
+        choice,
+        io::stderr().is_terminal(),
+        std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("CLICOLOR_FORCE").as_deref(),
+        std::env::var_os("TERM").as_deref(),
+    )
+}
+
+/// Returns whether `finish` should emit a defensive `\r\x1b[K` line clear
+/// before printing the final human summary (only when an interactive ANSI TTY
+/// dashboard could have been active).
+pub(crate) const fn should_clear_finish_line(verbosity: Verbosity, interactive_ansi: bool) -> bool {
+    !matches!(verbosity, Verbosity::Quiet) && interactive_ansi
+}
+
+/// Formats a [`PlanError`] cleanly for CLI display, stripping the redundant
+/// `"plan source failed: "` wrapper from `PlanError::Source`.
+pub(crate) fn format_plan_error(err: PlanError) -> String {
+    match err {
+        PlanError::Source(msg) => msg,
+        other => other.to_string(),
+    }
+}
+
 /// Capability handle controlling the live TTY dashboard for standalone `mortis fetch`.
 #[derive(Clone)]
 pub(crate) struct FetchDashboard(Arc<Human>);
@@ -146,8 +188,7 @@ pub(crate) fn sink_and_dashboard(
         Output::Json => (None, None),
         Output::Ndjson => (Some(Arc::new(Ndjson)), None),
         Output::Human => {
-            let tty =
-                io::stderr().is_terminal() && verbosity != Verbosity::Quiet && !is_dumb_term();
+            let tty = verbosity != Verbosity::Quiet && stderr_interactive_ansi(color);
             let human = Arc::new(Human {
                 tty,
                 verbosity,
@@ -397,6 +438,12 @@ impl Style {
         Self::new(choice.resolve(io::stderr().is_terminal()))
     }
 
+    /// Returns whether ANSI SGR styling is enabled.
+    #[cfg(test)]
+    pub(crate) const fn is_enabled(self) -> bool {
+        self.color
+    }
+
     /// Wraps `text` in `\x1b[{code}m...\x1b[0m` when color is enabled.
     pub(crate) fn paint(&self, code: &str, text: &str) -> String {
         if self.color {
@@ -416,6 +463,7 @@ pub(crate) fn finish(
     output: Output,
     report: &FetchReport,
     rejected: &Rejected,
+    verbosity: Verbosity,
     color: ColorChoice,
 ) {
     let rejected_json: Vec<Value> = rejected
@@ -439,20 +487,36 @@ pub(crate) fn finish(
         }
         Output::Human => {
             let style = Style::for_stderr(color);
-            let mut err = io::stderr().lock();
-            if io::stderr().is_terminal() && !is_dumb_term() {
-                let _ = write!(err, "\r\x1b[K");
-            }
-            let _ = writeln!(err, "{}", summary(report, style));
-            for (path, reason) in rejected {
-                let _ = writeln!(
-                    err,
-                    "{} {}: not registered in PKGDIR/Packages, emerge would re-download it: {reason}",
-                    style.paint("31;1", "!!!"),
-                    path.display()
-                );
-            }
+            let clear_line = should_clear_finish_line(verbosity, stderr_interactive_ansi(color));
+            write_human_finish(
+                &mut io::stderr().lock(),
+                report,
+                rejected,
+                style,
+                clear_line,
+            );
         }
+    }
+}
+
+fn write_human_finish(
+    err: &mut impl Write,
+    report: &FetchReport,
+    rejected: &Rejected,
+    style: Style,
+    clear_line: bool,
+) {
+    if clear_line {
+        let _ = write!(err, "\r\x1b[K");
+    }
+    let _ = writeln!(err, "{}", summary(report, style));
+    for (path, reason) in rejected {
+        let _ = writeln!(
+            err,
+            "{} {}: not registered in PKGDIR/Packages, emerge would re-download it: {reason}",
+            style.paint("31;1", "!!!"),
+            path.display()
+        );
     }
 }
 
@@ -625,6 +689,86 @@ mod tests {
         assert_eq!(
             item_line(&bad, PLAIN),
             ">>> INVALID  b.tar.gz: BLAKE2B mismatch"
+        );
+    }
+
+    #[test]
+    fn interactive_ansi_finish_clear_and_plan_error_formatting() {
+        fn s(v: &str) -> Option<&OsStr> {
+            Some(OsStr::new(v))
+        }
+        // Interactive ANSI/OSC/cursor controls strictly require non-dumb TTY + color enabled.
+        assert!(interactive_ansi_with(
+            ColorChoice::Auto,
+            true,
+            None,
+            None,
+            s("xterm-256color")
+        ));
+        assert!(interactive_ansi_with(
+            ColorChoice::Auto,
+            true,
+            s(""),
+            None,
+            s("xterm-256color")
+        ));
+        assert!(!interactive_ansi_with(
+            ColorChoice::Never,
+            true,
+            None,
+            s("1"),
+            s("xterm-256color")
+        ));
+        assert!(!interactive_ansi_with(
+            ColorChoice::Auto,
+            true,
+            s("1"),
+            s("1"),
+            s("xterm-256color")
+        ));
+        assert!(!interactive_ansi_with(
+            ColorChoice::Always,
+            true,
+            None,
+            None,
+            s("dumb")
+        ));
+        // Always permits SGR on pipes (`Style::new(true)`), NEVER cursor/OSC controls.
+        assert!(!interactive_ansi_with(
+            ColorChoice::Always,
+            false,
+            None,
+            s("1"),
+            s("xterm-256color")
+        ));
+        assert!(ANSI.is_enabled() && !PLAIN.is_enabled());
+
+        // `finish` suppresses `\r\x1b[K` when quiet or when interactive ANSI is disabled.
+        assert!(should_clear_finish_line(Verbosity::Normal, true));
+        assert!(!should_clear_finish_line(Verbosity::Quiet, true));
+        assert!(!should_clear_finish_line(Verbosity::Normal, false));
+
+        let report = FetchReport {
+            schema_version: 1,
+            items: vec![item("a.tar.gz", Outcome::Planned, 0)],
+        };
+        let mut buf = Vec::new();
+        write_human_finish(&mut buf, &report, &[], PLAIN, false);
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            !text.contains('\x1b'),
+            "escape leak in plain finish: {text:?}"
+        );
+        assert!(text.starts_with("mortis: 1 items: 1 planned; 0 B downloaded\n"));
+
+        // `format_plan_error` strips `"plan source failed: "` from `PlanError::Source`.
+        assert_eq!(
+            format_plan_error(PlanError::Source("ambiguous target 'dbus'".into())),
+            "ambiguous target 'dbus'"
+        );
+        assert!(
+            format_plan_error(PlanError::Schema { found: 2 })
+                .contains("unsupported plan schema_version 2")
         );
     }
 }

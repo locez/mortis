@@ -128,7 +128,7 @@ fn setup_query_fixture(tag: &str) -> TempDir {
             cat: "sys-apps",
             pf: "ripgrep-14.1.1",
             slot: "0",
-            keywords: "amd64",
+            keywords: "alpha amd64 arm arm64 ppc64 riscv x86",
             iuse: "+pcre2 debug",
             desc: "Search tool combining ag usability with grep speed",
             homepage: "https://github.com/BurntSushi/ripgrep",
@@ -141,11 +141,37 @@ fn setup_query_fixture(tag: &str) -> TempDir {
             cat: "sys-apps",
             pf: "ripgrep-14.2.0",
             slot: "0",
-            keywords: "~amd64",
+            keywords: "~alpha ~amd64 ~arm64 ~riscv",
             iuse: "+pcre2 debug",
             desc: "Search tool combining ag usability with grep speed",
             homepage: "https://github.com/BurntSushi/ripgrep",
             license: "MIT Unlicense",
+        },
+    );
+    write_md5_cache(
+        &repo_main,
+        &CachePkg {
+            cat: "dev-haskell",
+            pf: "dbus-1.3.0",
+            slot: "0",
+            keywords: "amd64",
+            iuse: "",
+            desc: "Haskell D-Bus client library",
+            homepage: "https://example.invalid/hdbus",
+            license: "GPL-3",
+        },
+    );
+    write_md5_cache(
+        &repo_main,
+        &CachePkg {
+            cat: "sys-apps",
+            pf: "dbus-1.15.8",
+            slot: "0",
+            keywords: "amd64",
+            iuse: "",
+            desc: "D-Bus message bus system",
+            homepage: "https://example.invalid/dbus",
+            license: "GPL-2",
         },
     );
     write_md5_cache(
@@ -429,4 +455,61 @@ fn show_renders_package_card_use_colors_binpkgs_qualifiers_and_suggestions() {
         "stderr: {}",
         String::from_utf8_lossy(&miss.stderr)
     );
+
+    // Normal mode compacts keywords to host-relevant badges (`stable` / `~amd64`),
+    // while `-v` displays the full raw multi-arch `KEYWORDS` string.
+    let plain = run(&[
+        "show",
+        "--color=never",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "ripgrep",
+    ]);
+    assert_eq!(plain.status.code(), Some(0));
+    let plain_out = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_out.contains("(stable)"), "{plain_out}");
+    assert!(plain_out.contains("(~amd64)"), "{plain_out}");
+    assert!(!plain_out.contains("ppc64"), "{plain_out}");
+    assert!(!plain_out.contains('\x1b'), "{plain_out:?}");
+
+    let verbose = run(&[
+        "show",
+        "-v",
+        "--color=never",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "ripgrep",
+    ]);
+    assert_eq!(verbose.status.code(), Some(0));
+    let verb_out = String::from_utf8_lossy(&verbose.stdout);
+    assert!(
+        verb_out.contains("(alpha amd64 arm arm64 ppc64 riscv x86)"),
+        "{verb_out}"
+    );
+    assert!(
+        verb_out.contains("(~alpha ~amd64 ~arm64 ~riscv)"),
+        "{verb_out}"
+    );
+
+    // Ambiguous target strips the raw `"plan source failed:"` wrapper prefix.
+    let ambig = run(&[
+        "show",
+        "--color=never",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "dbus",
+    ]);
+    assert_eq!(ambig.status.code(), Some(1));
+    let ambig_err = String::from_utf8_lossy(&ambig.stderr);
+    assert!(
+        ambig_err.starts_with("error: ambiguous target 'dbus'"),
+        "unexpected prefix: {ambig_err}"
+    );
+    assert!(!ambig_err.contains("plan source failed:"), "{ambig_err}");
 }

@@ -271,17 +271,17 @@ fn event_lines_render_ansi_when_enabled_and_plain_otherwise() {
         ),
         (
             ExecEvent::Notice {
-                message: "preserved libraries detected; run `emerge @preserved-rebuild`",
+                message: "preserved libraries detected; run `mortis weave @preserved-rebuild`",
             },
-            "!!! preserved libraries detected; run `emerge @preserved-rebuild`",
+            "!!! preserved libraries detected; run `mortis weave @preserved-rebuild`",
             &["\x1b[33;1m!!!\x1b[0m", "\x1b[33mpreserved libraries"],
         ),
     ];
     for (ev, expected_plain, ansi_needles) in cases {
-        let plain = format_event_line(&ev, false, PLAIN).unwrap();
+        let plain = format_event_line(&ev, ScrollMode::Full, PLAIN).unwrap();
         assert_eq!(plain, expected_plain);
         assert!(!plain.contains('\x1b'));
-        let colored = format_event_line(&ev, false, ANSI).unwrap();
+        let colored = format_event_line(&ev, ScrollMode::Full, ANSI).unwrap();
         for needle in ansi_needles {
             assert!(colored.contains(needle), "missing {needle:?} in {colored}");
         }
@@ -298,7 +298,7 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
                 parallel_jobs: 16,
                 using_jobserver: true,
             },
-            true,
+            ScrollMode::Compact,
             PLAIN,
         )
         .is_none()
@@ -310,12 +310,19 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
                 ok: true,
                 elapsed_ms: 11_800,
             },
-            true,
+            ScrollMode::Compact,
             PLAIN,
         )
         .is_none()
     );
-    assert!(format_event_line(&ExecEvent::PretendStarted { count: 2 }, true, PLAIN).is_none());
+    assert!(
+        format_event_line(
+            &ExecEvent::PretendStarted { count: 2 },
+            ScrollMode::Compact,
+            PLAIN
+        )
+        .is_none()
+    );
 
     // FAILED, barrier, and ad-hoc Notice always print immediately.
     assert_eq!(
@@ -325,7 +332,7 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
                 ok: false,
                 elapsed_ms: 800,
             },
-            true,
+            ScrollMode::Compact,
             PLAIN,
         )
         .unwrap(),
@@ -337,7 +344,7 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
                 cpv: "sys-libs/glibc-2.43",
                 active_builds: 2,
             },
-            true,
+            ScrollMode::Compact,
             PLAIN,
         )
         .is_some()
@@ -347,7 +354,7 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
             &ExecEvent::Notice {
                 message: "ad-hoc note"
             },
-            true,
+            ScrollMode::Compact,
             PLAIN
         )
         .is_some()
@@ -370,7 +377,7 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
             &ExecEvent::MergeFinished {
                 item: &ebuild_with_build
             },
-            true,
+            ScrollMode::Compact,
             PLAIN
         )
         .unwrap(),
@@ -384,7 +391,7 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
             &ExecEvent::MergeFinished {
                 item: &ebuild_no_build
             },
-            true,
+            ScrollMode::Compact,
             PLAIN
         )
         .unwrap(),
@@ -403,7 +410,12 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
         message: None,
     };
     assert_eq!(
-        format_event_line(&ExecEvent::MergeFinished { item: &binpkg }, true, PLAIN).unwrap(),
+        format_event_line(
+            &ExecEvent::MergeFinished { item: &binpkg },
+            ScrollMode::Compact,
+            PLAIN
+        )
+        .unwrap(),
         ">>> merged   net-misc/curl-8.11.0  (binary, 0.2s)"
     );
 
@@ -419,9 +431,162 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
         message: None,
     };
     assert_eq!(
-        format_event_line(&ExecEvent::UnmergeFinished { item: &unmerge }, true, PLAIN).unwrap(),
+        format_event_line(
+            &ExecEvent::UnmergeFinished { item: &unmerge },
+            ScrollMode::Compact,
+            PLAIN
+        )
+        .unwrap(),
         ">>> unmerged dev-util/old-1.0  (0.1s)"
     );
+}
+
+#[test]
+fn quiet_mode_disables_dashboard_and_routine_milestones_while_keeping_failures_notices_and_summary()
+{
+    let (sink, dash) = sink_and_dashboard(
+        Output::Human,
+        DashMode::Weave,
+        CommandKind::Upgrade,
+        3,
+        4,
+        Verbosity::Quiet,
+        ColorChoice::Always,
+    );
+    assert!(sink.is_some());
+    assert!(dash.is_none(), "Quiet mode must disable live dashboard");
+
+    let (_, never_dash) = sink_and_dashboard(
+        Output::Human,
+        DashMode::Weave,
+        CommandKind::Weave,
+        3,
+        4,
+        Verbosity::Normal,
+        ColorChoice::Never,
+    );
+    assert!(
+        never_dash.is_none(),
+        "ColorChoice::Never must disable live dashboard"
+    );
+
+    let mk_item = |outcome, kind| ExecItemReport {
+        kind,
+        cpv: "app-misc/demo-1.0".into(),
+        slot: "0".into(),
+        outcome,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 250,
+        build_elapsed_ms: Some(500),
+        message: None,
+    };
+    let merged = mk_item(ExecItemOutcome::Merged, ActionKind::Ebuild);
+    let unmerged = mk_item(ExecItemOutcome::Unmerged, ActionKind::Uninstall);
+    let failed_merge = mk_item(ExecItemOutcome::Failed, ActionKind::Ebuild);
+
+    // Routine milestones are suppressed under Quiet.
+    for ev in [
+        ExecEvent::PretendStarted { count: 1 },
+        ExecEvent::PretendFinished { elapsed_ms: 50 },
+        ExecEvent::BuildStarted {
+            cpv: "app-misc/demo-1.0",
+            parallel_jobs: 4,
+            using_jobserver: false,
+        },
+        ExecEvent::BuildFinished {
+            cpv: "app-misc/demo-1.0",
+            ok: true,
+            elapsed_ms: 500,
+        },
+        ExecEvent::BarrierWaiting {
+            cpv: "sys-libs/glibc-2.43",
+            active_builds: 1,
+        },
+        ExecEvent::MergeFinished { item: &merged },
+        ExecEvent::UnmergeFinished { item: &unmerged },
+    ] {
+        assert!(
+            format_event_line(&ev, ScrollMode::Quiet, PLAIN).is_none(),
+            "Quiet should suppress {ev:?}"
+        );
+    }
+
+    // Failures and notices still emit immediately under Quiet.
+    assert!(
+        format_event_line(
+            &ExecEvent::FetchFinished {
+                cpv: "app-misc/demo-1.0",
+                ok: false,
+            },
+            ScrollMode::Quiet,
+            PLAIN,
+        )
+        .unwrap()
+        .contains("FAILED")
+    );
+    assert!(
+        format_event_line(
+            &ExecEvent::BuildFinished {
+                cpv: "app-misc/demo-1.0",
+                ok: false,
+                elapsed_ms: 500,
+            },
+            ScrollMode::Quiet,
+            PLAIN,
+        )
+        .unwrap()
+        .contains("FAILED")
+    );
+    assert!(
+        format_event_line(
+            &ExecEvent::MergeFinished {
+                item: &failed_merge
+            },
+            ScrollMode::Quiet,
+            PLAIN,
+        )
+        .unwrap()
+        .contains("FAILED")
+    );
+    assert!(
+        format_event_line(
+            &ExecEvent::Notice {
+                message: "critical warning",
+            },
+            ScrollMode::Quiet,
+            PLAIN,
+        )
+        .unwrap()
+        .contains("critical warning")
+    );
+
+    // End-of-Run finish with `clear_line = false` emits zero escape bytes.
+    let report = ExecReport {
+        schema_version: SCHEMA_VERSION,
+        dry_run: false,
+        items: vec![failed_merge],
+        summary: ExecSummary {
+            merged: 1,
+            failed: 1,
+            elapsed_ms: 1200,
+            ..ExecSummary::default()
+        },
+        aborted: false,
+        elogs: Vec::new(),
+        protected_files: Vec::new(),
+        preserved_libs: Vec::new(),
+        world_notices: Vec::new(),
+    };
+    let mut buf = Vec::new();
+    write_human_finish(&mut buf, &report, CommandKind::Weave, PLAIN, false);
+    let rendered = String::from_utf8(buf).unwrap();
+    assert!(
+        !rendered.contains('\x1b'),
+        "escape leak in plain weave_out::finish: {rendered:?}"
+    );
+    assert!(rendered.contains("!!! FAILED: app-misc/demo-1.0"));
+    assert!(rendered.contains("mortis weave: 1 merged, 1 failed in 1.2 s"));
 }
 
 #[test]
@@ -596,7 +761,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     );
     let ev = ExecEvent::Notice { message: elog };
 
-    let plain = format_event_line(&ev, false, PLAIN).unwrap();
+    let plain = format_event_line(&ev, ScrollMode::Full, PLAIN).unwrap();
     assert!(!plain.contains('\x1b'), "{plain}");
     assert_eq!(
         plain,
@@ -610,7 +775,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
         )
     );
 
-    let colored = format_event_line(&ev, false, ANSI).unwrap();
+    let colored = format_event_line(&ev, ScrollMode::Full, ANSI).unwrap();
     let lines: Vec<&str> = colored.lines().collect();
     assert_eq!(lines.len(), 6, "{colored}");
     assert_eq!(
@@ -645,11 +810,11 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     ] {
         let world_ev = ExecEvent::Notice { message: msg };
         assert_eq!(
-            format_event_line(&world_ev, false, PLAIN).unwrap(),
+            format_event_line(&world_ev, ScrollMode::Full, PLAIN).unwrap(),
             format!(">>> {msg}")
         );
         assert_eq!(
-            format_event_line(&world_ev, false, ANSI).unwrap(),
+            format_event_line(&world_ev, ScrollMode::Full, ANSI).unwrap(),
             format!("\x1b[32;1m>>>\x1b[0m \x1b[32m{msg}\x1b[0m")
         );
     }

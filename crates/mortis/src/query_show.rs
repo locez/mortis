@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
+use std::time::Instant;
 
-use mortis_solver::{Engine as SolverEngine, SolverConfig, canonicalize_target};
+use mortis_solver::{SolverConfig, canonicalize_target};
 use mortis_store::cache::{RepoPkg, UncachedEbuild};
 use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::suggest_cpns;
@@ -16,8 +17,9 @@ use serde_json::json;
 use crate::args::{ShowArgs, Verbosity};
 use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts;
-use crate::output::{Style, human_bytes};
+use crate::output::{Style, format_plan_error, human_bytes};
 use crate::spinner::Spinner;
+use crate::wiring::{load_portage_config, load_solver_data};
 
 struct ShowFilter {
     cat: String,
@@ -94,6 +96,7 @@ struct ShowAvailable {
     slot: String,
     repo: String,
     keywords: String,
+    host_keyword: String,
     badge: &'static str,
     badge_color: &'static str,
     note: Option<String>,
@@ -134,22 +137,23 @@ struct ShowCard {
 
 /// Runs `mortis show <pkg>` (VDB + repos + binpkgs + `UseEvaluator`, no SAT solve).
 pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, String> {
-    let solver = SolverEngine::new(cfg);
+    let t0 = Instant::now();
+    let config = load_portage_config(&cfg)?;
+    default_opts::apply_display_defaults(
+        &config,
+        &mut args.verbosity,
+        &mut args.color,
+        &args.explicit,
+    );
     let mut spin = Spinner::start(
         "Loading repositories...",
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (data, _load_ms) = solver.load_data().map_err(|e| e.to_string())?;
+    let (data, _load_ms) = load_solver_data(config, t0)?;
     spin.stop();
-    default_opts::apply_display_defaults(
-        &data.config,
-        &mut args.verbosity,
-        &mut args.color,
-        &args.explicit,
-    );
 
-    let canonical = canonicalize_target(&data, &args.target).map_err(|e| e.to_string())?;
+    let canonical = canonicalize_target(&data, &args.target).map_err(format_plan_error)?;
     let filter = parse_show_filter(&canonical)
         .ok_or_else(|| format!("invalid package target '{}'", args.target))?;
 
@@ -279,6 +283,44 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
     Ok(0)
 }
 
+fn host_arch(config: &PortageConfig) -> Option<String> {
+    if let Some(arch) = config.var("ARCH").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(arch.to_owned());
+    }
+    config.var("ACCEPT_KEYWORDS").and_then(|kws| {
+        kws.split_whitespace()
+            .find(|k| !k.starts_with('-') && !matches!(*k, "*" | "**" | "~*"))
+            .map(|k| k.trim_start_matches('~').to_owned())
+    })
+}
+
+fn host_keyword_summary(keywords: &str, arch: Option<&str>, is_masked: bool) -> String {
+    if is_masked {
+        return "masked".to_owned();
+    }
+    let Some(arch) = arch else {
+        return keywords.to_owned();
+    };
+    let mut saw_testing = false;
+    let mut saw_masked = false;
+    for kw in keywords.split_whitespace() {
+        if kw == arch {
+            return "stable".to_owned();
+        } else if kw.strip_prefix('~') == Some(arch) {
+            saw_testing = true;
+        } else if kw.strip_prefix('-') == Some(arch) || kw == "-*" {
+            saw_masked = true;
+        }
+    }
+    if saw_testing {
+        format!("~{arch}")
+    } else if saw_masked {
+        "masked".to_owned()
+    } else {
+        "missing keyword".to_owned()
+    }
+}
+
 fn build_show_card(
     config: &PortageConfig,
     cpn: &str,
@@ -288,6 +330,7 @@ fn build_show_card(
     bin_pkgs: &[&BinpkgEntry],
 ) -> ShowCard {
     let eval = UseEvaluator::new(config);
+    let arch = host_arch(config);
     let installed_cpvs: HashSet<String> = vdb_pkgs.iter().map(|v| v.cpv.to_string()).collect();
 
     let installed: Vec<ShowInstalled> = vdb_pkgs
@@ -306,6 +349,7 @@ fn build_show_card(
         let cpv_str = rp.cpv.to_string();
         let meta = PkgMeta::from(*rp);
         let masked = eval.check_mask(&meta);
+        let is_masked = masked.is_some();
         let kw_err = eval.check_keywords(&meta).err();
         let kw_status = eval.keyword_status(&meta);
         let (badge, badge_color, note) = if let Some(m) = masked {
@@ -330,6 +374,7 @@ fn build_show_card(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(" ");
+        let host_keyword = host_keyword_summary(&keywords, arch.as_deref(), is_masked);
         let matching_bins: Vec<String> = bin_pkgs
             .iter()
             .filter(|b| b.cpv == rp.cpv)
@@ -347,6 +392,7 @@ fn build_show_card(
             slot: rp.slot.to_string(),
             repo: rp.repo.clone(),
             keywords,
+            host_keyword,
             badge,
             badge_color,
             note,
@@ -362,6 +408,7 @@ fn build_show_card(
             slot: String::new(),
             repo: u.repo.clone(),
             keywords: String::new(),
+            host_keyword: String::new(),
             badge: "?",
             badge_color: "2",
             note: Some("uncached overlay".to_owned()),
@@ -565,6 +612,7 @@ fn format_show(card: &ShowCard, verbosity: Verbosity, style: Style) -> String {
 
     if !card.available.is_empty() {
         out.push_str(&format!("  {}\n", style.paint("1", "Available:")));
+        let verbose = verbosity == Verbosity::Verbose;
         for a in &card.available {
             let badge = format!("[{}]", style.paint(a.badge_color, a.badge));
             let mut line = format!("    {badge} {}", style.paint("32", &a.version));
@@ -574,13 +622,24 @@ fn format_show(card: &ShowCard, verbosity: Verbosity, style: Style) -> String {
             if !a.repo.is_empty() {
                 line.push_str(&style.paint("2", &format!("::{}", a.repo)));
             }
-            if !a.keywords.is_empty() {
-                line.push_str(&format!(
-                    "  {}",
-                    style.paint("2", &format!("({})", a.keywords))
-                ));
+            let kw_text = if verbose {
+                a.keywords.as_str()
+            } else {
+                a.host_keyword.as_str()
+            };
+            let hide_kw = !verbose
+                && a.note
+                    .as_deref()
+                    .is_some_and(|n| !kw_text.is_empty() && n.starts_with(kw_text) && n != kw_text);
+            let hide_note = !verbose
+                && a.note.as_deref() == Some("missing keyword")
+                && matches!(kw_text, "missing keyword" | "masked");
+            if !kw_text.is_empty() && !hide_kw {
+                line.push_str(&format!("  {}", style.paint("2", &format!("({kw_text})"))));
             }
-            if let Some(note) = &a.note {
+            if let Some(note) = &a.note
+                && !hide_note
+            {
                 line.push_str(&format!(
                     " {}",
                     style.paint(a.badge_color, &format!("[{note}]"))
@@ -728,18 +787,47 @@ mod tests {
                 repo: "gentoo".into(),
                 size: 4 * 1024 * 1024,
             }],
-            available: vec![ShowAvailable {
-                cpv: "sys-apps/ripgrep-14.1.1".into(),
-                version: "14.1.1".into(),
-                slot: "0".into(),
-                repo: "gentoo".into(),
-                keywords: "amd64".into(),
-                badge: " ",
-                badge_color: "32",
-                note: None,
-                installed: true,
-                binpkgs: vec!["local".into()],
-            }],
+            available: vec![
+                ShowAvailable {
+                    cpv: "sys-apps/ripgrep-14.1.1".into(),
+                    version: "14.1.1".into(),
+                    slot: "0".into(),
+                    repo: "gentoo".into(),
+                    keywords: "alpha amd64 arm arm64 ppc64 riscv x86".into(),
+                    host_keyword: "stable".into(),
+                    badge: " ",
+                    badge_color: "32",
+                    note: None,
+                    installed: true,
+                    binpkgs: vec!["local".into()],
+                },
+                ShowAvailable {
+                    cpv: "sys-apps/ripgrep-14.2.0".into(),
+                    version: "14.2.0".into(),
+                    slot: "0".into(),
+                    repo: "gentoo".into(),
+                    keywords: "~alpha ~amd64 ~arm64 ~riscv".into(),
+                    host_keyword: "~amd64".into(),
+                    badge: "~",
+                    badge_color: "33;1",
+                    note: Some("testing keyword".into()),
+                    installed: false,
+                    binpkgs: Vec::new(),
+                },
+                ShowAvailable {
+                    cpv: "sys-apps/ripgrep-9999".into(),
+                    version: "9999".into(),
+                    slot: "0".into(),
+                    repo: "gentoo".into(),
+                    keywords: String::new(),
+                    host_keyword: "missing keyword".into(),
+                    badge: "*",
+                    badge_color: "31;1",
+                    note: Some("missing keyword".into()),
+                    installed: false,
+                    binpkgs: Vec::new(),
+                },
+            ],
             binpkgs: vec![ShowBinpkg {
                 cpv: "sys-apps/ripgrep-14.1.1".into(),
                 build_id: Some(1),
@@ -770,6 +858,61 @@ mod tests {
         assert!(
             card_ansi.contains("\x1b[34;1m(-debug)\x1b[0m"),
             "{card_ansi}"
+        );
+
+        // Normal mode compacts multi-arch keywords to host-relevant badges without duplication.
+        let card_plain = format_show(&card, Verbosity::Normal, Style::new(false));
+        assert!(
+            card_plain.contains("[ ] 14.1.1:0::gentoo  (stable) [installed]"),
+            "{card_plain}"
+        );
+        assert!(!card_plain.contains("ppc64"), "{card_plain}");
+        assert!(
+            card_plain.contains("[~] 14.2.0:0::gentoo  (~amd64) [testing keyword]"),
+            "{card_plain}"
+        );
+        assert!(
+            card_plain.contains("[*] 9999:0::gentoo  (missing keyword)\n"),
+            "missing keyword must not duplicate:\n{card_plain}"
+        );
+
+        // `-v` (`Verbosity::Verbose`) shows full raw KEYWORDS list.
+        let card_verb = format_show(&card, Verbosity::Verbose, Style::new(false));
+        assert!(
+            card_verb.contains("(alpha amd64 arm arm64 ppc64 riscv x86)"),
+            "{card_verb}"
+        );
+        assert!(
+            card_verb.contains("(~alpha ~amd64 ~arm64 ~riscv)"),
+            "{card_verb}"
+        );
+    }
+
+    #[test]
+    fn host_keyword_summary_classifies_stable_testing_masked_and_missing() {
+        assert_eq!(
+            host_keyword_summary("alpha amd64 arm64", Some("amd64"), false),
+            "stable"
+        );
+        assert_eq!(
+            host_keyword_summary("alpha amd64 arm64", Some("amd64"), true),
+            "masked"
+        );
+        assert_eq!(
+            host_keyword_summary("~alpha ~amd64 ~arm64", Some("amd64"), false),
+            "~amd64"
+        );
+        assert_eq!(
+            host_keyword_summary("-* x86", Some("amd64"), false),
+            "masked"
+        );
+        assert_eq!(
+            host_keyword_summary("arm64 riscv", Some("amd64"), false),
+            "missing keyword"
+        );
+        assert_eq!(
+            host_keyword_summary("", Some("amd64"), false),
+            "missing keyword"
         );
     }
 }

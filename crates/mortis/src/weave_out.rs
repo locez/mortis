@@ -4,7 +4,7 @@
 //! lines, NDJSON event stream on stdout) and the unified End-of-Run Summary.
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,7 @@ use mortis_plan::{ActionKind, ElogEntry, ExecItemOutcome, ExecItemReport, ExecRe
 use serde_json::{Value, json};
 
 use crate::args::{CommandKind, Output, Verbosity};
-use crate::output::{ColorChoice, Style};
-use crate::term::is_dumb_term;
+use crate::output::{ColorChoice, Style, should_clear_finish_line, stderr_interactive_ansi};
 use crate::weave_dash::{
     DashMode, LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
     term_max_rows,
@@ -98,7 +97,7 @@ pub(crate) fn sink_and_dashboard(
         Output::Json => (None, None),
         Output::Ndjson => (Some(Arc::new(Ndjson)), None),
         Output::Human => {
-            let tty = io::stderr().is_terminal() && !is_dumb_term();
+            let tty = verbosity != Verbosity::Quiet && stderr_interactive_ansi(color);
             let human = Arc::new(Human {
                 tty,
                 verbosity,
@@ -221,6 +220,13 @@ impl ExecEventSink for Ndjson {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollMode {
+    Full,
+    Compact,
+    Quiet,
+}
+
 struct Human {
     tty: bool,
     verbosity: Verbosity,
@@ -229,8 +235,14 @@ struct Human {
 }
 
 impl Human {
-    fn compact_scrollback(&self) -> bool {
-        self.tty && self.verbosity != Verbosity::Verbose
+    fn scroll_mode(&self) -> ScrollMode {
+        if self.verbosity == Verbosity::Quiet {
+            ScrollMode::Quiet
+        } else if self.tty && self.verbosity != Verbosity::Verbose {
+            ScrollMode::Compact
+        } else {
+            ScrollMode::Full
+        }
     }
 
     fn tick(&self) -> bool {
@@ -300,14 +312,16 @@ fn fmt_compact_secs(ms: u64) -> String {
     }
 }
 
-fn format_event_line(event: &ExecEvent<'_>, compact: bool, style: Style) -> Option<String> {
+fn format_event_line(event: &ExecEvent<'_>, mode: ScrollMode, style: Style) -> Option<String> {
     let pfx = style.paint("32;1", ">>>");
     match *event {
-        ExecEvent::PretendStarted { count } if count > 0 && !compact => Some(format!(
-            "{pfx} {} running pkg_pretend ({count})",
-            tag_col("pretend", 8, "36", style)
-        )),
-        ExecEvent::PretendFinished { elapsed_ms } if !compact => Some(format!(
+        ExecEvent::PretendStarted { count } if count > 0 && mode == ScrollMode::Full => {
+            Some(format!(
+                "{pfx} {} running pkg_pretend ({count})",
+                tag_col("pretend", 8, "36", style)
+            ))
+        }
+        ExecEvent::PretendFinished { elapsed_ms } if mode == ScrollMode::Full => Some(format!(
             "{pfx} {} done {}",
             tag_col("pretend", 8, "36", style),
             fmt_elapsed(elapsed_ms, style)
@@ -323,7 +337,7 @@ fn format_event_line(event: &ExecEvent<'_>, compact: bool, style: Style) -> Opti
             parallel_jobs,
             using_jobserver,
         } => {
-            if compact {
+            if mode != ScrollMode::Full {
                 return None;
             }
             let jobs_tag = if using_jobserver {
@@ -342,7 +356,7 @@ fn format_event_line(event: &ExecEvent<'_>, compact: bool, style: Style) -> Opti
             ok,
             elapsed_ms,
         } => {
-            if ok && compact {
+            if ok && mode != ScrollMode::Full {
                 return None;
             }
             let (tag, tag_code, cpv_code) = if ok {
@@ -357,19 +371,21 @@ fn format_event_line(event: &ExecEvent<'_>, compact: bool, style: Style) -> Opti
                 fmt_elapsed(elapsed_ms, style)
             ))
         }
-        ExecEvent::BarrierWaiting { cpv, active_builds } => Some(format!(
-            "{pfx} {} {} {}",
-            tag_col("barrier", 8, "33;1", style),
-            style.paint("33;1", cpv),
-            style.paint("2", &format!("(draining {active_builds} active builds)"))
-        )),
-        ExecEvent::MergeFinished { item } | ExecEvent::UnmergeFinished { item } => {
-            Some(if compact {
-                compact_item_line(item, style)
-            } else {
-                item_line(item, style)
-            })
+        ExecEvent::BarrierWaiting { cpv, active_builds } if mode != ScrollMode::Quiet => {
+            Some(format!(
+                "{pfx} {} {} {}",
+                tag_col("barrier", 8, "33;1", style),
+                style.paint("33;1", cpv),
+                style.paint("2", &format!("(draining {active_builds} active builds)"))
+            ))
         }
+        ExecEvent::MergeFinished { item } | ExecEvent::UnmergeFinished { item } => match mode {
+            ScrollMode::Quiet => {
+                (item.outcome == ExecItemOutcome::Failed).then(|| item_line(item, style))
+            }
+            ScrollMode::Compact => Some(compact_item_line(item, style)),
+            ScrollMode::Full => Some(item_line(item, style)),
+        },
         ExecEvent::Notice { message } => Some(format_notice(message, style)),
         _ => None,
     }
@@ -460,7 +476,7 @@ impl ExecEventSink for Human {
             }
             return;
         }
-        if let Some(line) = format_event_line(event, self.compact_scrollback(), self.style) {
+        if let Some(line) = format_event_line(event, self.scroll_mode(), self.style) {
             if self.tty {
                 emit_line_and_draw(&mut err, &mut s, &line, now, self.style, term_cols());
             } else {
@@ -595,6 +611,7 @@ pub(crate) fn finish(
     output: Output,
     report: &ExecReport,
     invoked_as: CommandKind,
+    verbosity: Verbosity,
     color: ColorChoice,
 ) -> Result<(), String> {
     match output {
@@ -612,14 +629,30 @@ pub(crate) fn finish(
                 return Ok(());
             }
             let style = Style::for_stderr(color);
-            let mut err = io::stderr().lock();
-            if io::stderr().is_terminal() && !is_dumb_term() {
-                let _ = write!(err, "\r\x1b[K");
-            }
-            let _ = write!(err, "{}", format_end_of_run(report, invoked_as, style));
+            let clear_line = should_clear_finish_line(verbosity, stderr_interactive_ansi(color));
+            write_human_finish(
+                &mut io::stderr().lock(),
+                report,
+                invoked_as,
+                style,
+                clear_line,
+            );
             Ok(())
         }
     }
+}
+
+fn write_human_finish(
+    err: &mut impl Write,
+    report: &ExecReport,
+    invoked_as: CommandKind,
+    style: Style,
+    clear_line: bool,
+) {
+    if clear_line {
+        let _ = write!(err, "\r\x1b[K");
+    }
+    let _ = write!(err, "{}", format_end_of_run(report, invoked_as, style));
 }
 
 /// Renders the unified End-of-Run Summary in strict priority order:

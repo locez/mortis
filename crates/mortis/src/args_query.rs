@@ -127,7 +127,9 @@ pub(crate) fn parse_search(
 
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Search))),
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Search), color));
+            }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Short('s') | Long("search") => scope = SearchScope::NameOnly,
@@ -191,7 +193,9 @@ pub(crate) fn parse_why(mut parser: lexopt::Parser) -> Result<Command, lexopt::E
 
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Why))),
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Why), color));
+            }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Long("json") => json = true,
@@ -243,7 +247,9 @@ pub(crate) fn parse_show(mut parser: lexopt::Parser) -> Result<Command, lexopt::
 
     while let Some(arg) = parser.next()? {
         match arg {
-            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Show))),
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Show), color));
+            }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Long("json") => json = true,

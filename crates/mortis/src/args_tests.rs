@@ -515,7 +515,7 @@ fn standalone_deselect_parses_options_and_rejects_invalid_forms() {
 
     assert_eq!(
         parse_line("--deselect --help").unwrap(),
-        Command::Help(Some(HelpTopic::Deselect))
+        Command::Help(Some(HelpTopic::Deselect), ColorChoice::Auto)
     );
 
     // `-c --deselect=n` stays `Command::Prune`, not `Command::Deselect`.
@@ -587,51 +587,108 @@ fn help_and_version() {
         UPGRADE, ValueKind, WEAVE, WHY, render_help,
     };
 
-    assert_eq!(parse_line("--help").unwrap(), Command::Help(None));
-    assert_eq!(parse_line("-h").unwrap(), Command::Help(None));
+    assert_eq!(
+        parse_line("--help").unwrap(),
+        Command::Help(None, ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("-h").unwrap(),
+        Command::Help(None, ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("--help --color=never").unwrap(),
+        Command::Help(None, ColorChoice::Never)
+    );
+    assert_eq!(
+        parse_line("--color=never --help").unwrap(),
+        Command::Help(None, ColorChoice::Never)
+    );
+    assert_eq!(
+        parse_line("--color never --help").unwrap(),
+        Command::Help(None, ColorChoice::Never)
+    );
     assert_eq!(
         parse_line("fetch -h").unwrap(),
-        Command::Help(Some(HelpTopic::Fetch))
+        Command::Help(Some(HelpTopic::Fetch), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("fetch --color=never --help").unwrap(),
+        Command::Help(Some(HelpTopic::Fetch), ColorChoice::Never)
     );
     assert_eq!(
         parse_line("resolve -h").unwrap(),
-        Command::Help(Some(HelpTopic::Resolve))
+        Command::Help(Some(HelpTopic::Resolve), ColorChoice::Auto)
     );
     assert_eq!(
         parse_line("weave -h").unwrap(),
-        Command::Help(Some(HelpTopic::Weave))
+        Command::Help(Some(HelpTopic::Weave), ColorChoice::Auto)
     );
     assert_eq!(
         parse_line("upgrade -h").unwrap(),
-        Command::Help(Some(HelpTopic::Upgrade))
+        Command::Help(Some(HelpTopic::Upgrade), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("upgrade --color=never --help").unwrap(),
+        Command::Help(Some(HelpTopic::Upgrade), ColorChoice::Never)
+    );
+    assert_eq!(
+        parse_line("upgrade --help --color=never").unwrap(),
+        Command::Help(Some(HelpTopic::Upgrade), ColorChoice::Never)
     );
     assert_eq!(
         parse_line("prune -h").unwrap(),
-        Command::Help(Some(HelpTopic::Prune))
+        Command::Help(Some(HelpTopic::Prune), ColorChoice::Auto)
     );
     assert_eq!(
         parse_line("-c --help").unwrap(),
-        Command::Help(Some(HelpTopic::Prune))
+        Command::Help(Some(HelpTopic::Prune), ColorChoice::Auto)
     );
     assert_eq!(
         parse_line("search -h").unwrap(),
-        Command::Help(Some(HelpTopic::Search))
+        Command::Help(Some(HelpTopic::Search), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("search --color=never --help").unwrap(),
+        Command::Help(Some(HelpTopic::Search), ColorChoice::Never)
     );
     assert_eq!(
         parse_line("-s --help").unwrap(),
-        Command::Help(Some(HelpTopic::Search))
+        Command::Help(Some(HelpTopic::Search), ColorChoice::Auto)
     );
     assert_eq!(
         parse_line("why -h").unwrap(),
-        Command::Help(Some(HelpTopic::Why))
+        Command::Help(Some(HelpTopic::Why), ColorChoice::Auto)
     );
     assert_eq!(
         parse_line("show -h").unwrap(),
-        Command::Help(Some(HelpTopic::Show))
+        Command::Help(Some(HelpTopic::Show), ColorChoice::Auto)
     );
     assert_eq!(
         parse_line("completions -h").unwrap(),
-        Command::Help(Some(HelpTopic::Completions))
+        Command::Help(Some(HelpTopic::Completions), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("completions --color=never --help").unwrap(),
+        Command::Help(Some(HelpTopic::Completions), ColorChoice::Never)
+    );
+    // `sniff_color_choice` picks up `--color=...` even on failing parse-error command lines.
+    assert_eq!(
+        sniff_color_choice(
+            &["-pvuDN", "--color=never", "-C", "foo"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        ),
+        ColorChoice::Never
+    );
+    assert_eq!(
+        sniff_color_choice(
+            &["resolve", "--color", "n", "--bogus"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        ),
+        ColorChoice::Never
     );
     assert_eq!(
         parse_line("completions fish").unwrap(),
