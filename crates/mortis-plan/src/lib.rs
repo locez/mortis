@@ -306,6 +306,7 @@ mod tests {
         let req_default: DepcleanRequest = serde_json::from_str("{}").unwrap();
         assert_eq!(req_default, DepcleanRequest::default());
         assert!(req_default.deselect);
+        assert!(req_default.dynamic_deps);
 
         let plan = DepcleanPlan {
             schema_version: SCHEMA_VERSION,

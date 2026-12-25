@@ -1,6 +1,7 @@
 //! VDB-only safe `depclean` reachability engine and reverse-dependency
 //! unmerge scheduler matching Portage 3.0.83 `_calc_depclean` semantics.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -13,6 +14,7 @@ use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
+use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
 
 struct VdbMeta {
@@ -56,6 +58,13 @@ pub(crate) fn compute_depclean(
             "your @world set is empty; refusing depclean".into(),
         ));
     }
+
+    let effective_vdb = if req.dynamic_deps {
+        apply_dynamic_deps(config, vdb)
+    } else {
+        Cow::Borrowed(vdb)
+    };
+    let vdb = effective_vdb.as_ref();
 
     let mut warnings = config.warnings.clone();
     warnings.extend(vdb.warnings.iter().cloned());

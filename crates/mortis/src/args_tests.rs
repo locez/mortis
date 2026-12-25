@@ -317,12 +317,30 @@ fn weave_parses_solver_and_execution_flags() {
 fn prune_depclean_shorthands_and_unmerge_refusal() {
     // Bare `prune`, `-c`, `--depclean` allow empty targets (whole-system orphan cleanup).
     let p = prune("prune").unwrap();
-    assert!(p.request.targets.is_empty() && p.request.deselect && p.request.with_bdeps.is_none());
+    assert!(
+        p.request.targets.is_empty()
+            && p.request.deselect
+            && p.request.dynamic_deps
+            && p.request.with_bdeps.is_none()
+    );
     assert!(!p.dry_run && !p.ask && p.merge_backend == MergeBackend::Native);
 
-    let pc = prune("-pc --with-bdeps=n --exclude dev-lang/rust --exclude=sys-apps/foo").unwrap();
-    assert!(pc.dry_run && !pc.ask && pc.request.with_bdeps == Some(false));
+    let pc =
+        prune("-pc --with-bdeps=n --dynamic-deps=n --exclude dev-lang/rust --exclude=sys-apps/foo")
+            .unwrap();
+    assert!(
+        pc.dry_run
+            && !pc.ask
+            && pc.request.with_bdeps == Some(false)
+            && !pc.request.dynamic_deps
+            && pc.explicit.dynamic_deps
+    );
     assert_eq!(pc.request.exclude, ["dev-lang/rust", "sys-apps/foo"]);
+
+    let sep_dd = prune("--dynamic-deps n -pc").unwrap();
+    assert!(sep_dd.dry_run && !sep_dd.request.dynamic_deps && sep_dd.explicit.dynamic_deps);
+    let dd_y = prune("prune --dynamic-deps y").unwrap();
+    assert!(dd_y.request.dynamic_deps && dd_y.explicit.dynamic_deps);
 
     let pvc = prune("-pvc").unwrap();
     assert!(pvc.dry_run && !pvc.ask);
@@ -373,6 +391,7 @@ fn prune_depclean_shorthands_and_unmerge_refusal() {
         ("prune --ask --json", "cannot be combined"),
         ("prune --json --ndjson", "mutually exclusive"),
         ("prune --merge=bogus", "expected native or portage"),
+        ("prune --dynamic-deps=maybe", "expected y or n"),
     ] {
         let err = prune(line).unwrap_err();
         assert!(err.contains(needle), "{line:?}: {err}");
@@ -460,6 +479,7 @@ fn help_and_version() {
     assert!(render_help(Some(HelpTopic::Weave)).contains("Merge backend [default: native]"));
     assert!(render_help(Some(HelpTopic::Upgrade)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--deselect"));
+    assert!(render_help(Some(HelpTopic::Prune)).contains("--dynamic-deps=y|n"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--exclude"));
     assert!(top.contains("mortis -pc / -ac"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));

@@ -3,9 +3,26 @@
 
 mod common;
 
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use common::EcoBuilder;
 use mortis_plan::{ActionKind, DepEdgeKind, DepcleanRequest, PlannedDep};
 use mortis_solver::{Engine, SolverConfig};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_tmp(label: &str) -> PathBuf {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "mortis-solver-depclean-{label}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 fn removed_cpvs(plan: &mortis_plan::DepcleanPlan) -> Vec<&str> {
     plan.remove.iter().map(|e| e.cpv.as_str()).collect()
@@ -273,16 +290,129 @@ fn package_provided_and_exclude_semantics() {
     assert_eq!(removed_cpvs(&plan), ["dev-libs/provided-1.0"]);
 }
 
+#[test]
+fn dynamic_deps_drops_stale_bdepend_while_static_deps_keeps_it() {
+    let dir = fresh_tmp("dynamic-bdep");
+    let repo_dir = dir.join("gentoo");
+    let md5_dir = repo_dir.join("metadata/md5-cache/sys-apps");
+    fs::create_dir_all(&md5_dir).unwrap();
+    // Live ebuild in md5-cache dropped `dev-build/meson-format-array` and bumped
+    // `autoconf:2.72` -> `autoconf:2.73` without a revision bump.
+    fs::write(
+        md5_dir.join("systemd-261.2"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nBDEPEND=dev-build/autoconf:2.73\nRDEPEND=dev-libs/keep\n",
+    )
+    .unwrap();
+
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("gentoo", repo_dir, -1000);
+    eco.vdb("sys-apps/systemd-261.2")
+        .bdepend("dev-build/meson-format-array dev-build/autoconf:2.72")
+        .rdepend("dev-libs/keep");
+    eco.vdb("dev-libs/keep-1.0");
+    eco.vdb("dev-build/meson-format-array-0");
+    eco.vdb("dev-build/autoconf-2.72-r7").slot("2.72");
+    eco.vdb("dev-build/autoconf-2.73-r2").slot("2.73");
+    eco.world(&["sys-apps/systemd"]);
+    let data = eco.build();
+
+    // Default `--dynamic-deps=y`: sees live BDEPEND -> cleans stale meson-format-array & autoconf:2.72!
+    let plan_dyn =
+        Engine::depclean_loaded(&data.config, &data.vdb, &DepcleanRequest::default()).unwrap();
+    let mut got_dyn = removed_cpvs(&plan_dyn);
+    got_dyn.sort();
+    assert_eq!(
+        got_dyn,
+        [
+            "dev-build/autoconf-2.72-r7",
+            "dev-build/meson-format-array-0"
+        ]
+    );
+
+    // `--dynamic-deps=n`: uses VDB BDEPEND verbatim -> keeps meson-format-array & autoconf:2.72, cleans 2.73!
+    let plan_static = Engine::depclean_loaded(
+        &data.config,
+        &data.vdb,
+        &DepcleanRequest {
+            dynamic_deps: false,
+            ..DepcleanRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(removed_cpvs(&plan_static), ["dev-build/autoconf-2.73-r2"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dynamic_deps_preserves_built_subslot_atoms_and_skips_eapi_lt_5() {
+    let dir = fresh_tmp("dynamic-subslot");
+    let repo_dir = dir.join("gentoo");
+    let md5_dir = repo_dir.join("metadata/md5-cache/app-misc");
+    fs::create_dir_all(&md5_dir).unwrap();
+    // Live `app-1.0` has unbound `dev-libs/icu:=` (and dropped stale `dev-libs/old-bdep`),
+    // while VDB `app-1.0` was built against `dev-libs/icu:0/75=`.
+    fs::write(
+        md5_dir.join("app-1.0"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nRDEPEND=dev-libs/icu:=\n",
+    )
+    .unwrap();
+    // Live `legacy-1.0` has EAPI=4 (no slot operators) -> Portage skips dynamic override
+    // when VDB has built `:=` atoms so `dev-libs/legacy-bdep` stays protected!
+    fs::write(
+        md5_dir.join("legacy-1.0"),
+        "EAPI=4\nSLOT=0\nKEYWORDS=amd64\nRDEPEND=dev-libs/icu\n",
+    )
+    .unwrap();
+
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("gentoo", repo_dir, -1000);
+    eco.vdb("app-misc/app-1.0")
+        .bdepend("dev-libs/old-bdep")
+        .rdepend("dev-libs/icu:0/75=");
+    eco.vdb("app-misc/legacy-1.0")
+        .bdepend("dev-libs/legacy-bdep")
+        .rdepend("dev-libs/icu:0/75=");
+    eco.vdb("dev-libs/icu-75.1").slot("0/75");
+    eco.vdb("dev-libs/icu-76.1").slot("1/76");
+    eco.vdb("dev-libs/old-bdep-1.0");
+    eco.vdb("dev-libs/legacy-bdep-1.0");
+    eco.world(&["app-misc/app", "app-misc/legacy"]);
+    let data = eco.build();
+
+    let plan =
+        Engine::depclean_loaded(&data.config, &data.vdb, &DepcleanRequest::default()).unwrap();
+    let got = removed_cpvs(&plan);
+    // `icu-75.1` MUST stay kept because built `dev-libs/icu:0/75=` was preserved!
+    assert!(
+        !got.contains(&"dev-libs/icu-75.1"),
+        "wrongly removed {got:?}"
+    );
+    // `old-bdep` was dropped by live EAPI=8 `app-1.0`; `legacy-bdep` stays kept (live EAPI=4 skipped)!
+    assert!(got.contains(&"dev-libs/old-bdep-1.0"), "{got:?}");
+    assert!(
+        !got.contains(&"dev-libs/legacy-bdep-1.0"),
+        "EAPI<5 live override should have been skipped: {got:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Live read-only diagnostic test comparing `Engine::depclean` against host `/`
 /// (run explicitly via `--ignored --nocapture` during parity oracle checks).
 #[test]
 #[ignore]
 fn live_host_depclean_oracle_probe() {
     let engine = Engine::new(SolverConfig::default());
-    for (label, with_bdeps) in [("default", None), ("no-bdeps", Some(false))] {
+    for (label, with_bdeps, dynamic_deps) in [
+        ("default", None, true),
+        ("dynamic=n", None, false),
+        ("no-bdeps", Some(false), true),
+    ] {
         let plan = engine
             .depclean(&DepcleanRequest {
                 with_bdeps,
+                dynamic_deps,
                 ..DepcleanRequest::default()
             })
             .unwrap();

@@ -28,6 +28,11 @@ pub struct DepcleanRequest {
     /// Atoms or bare package names to exclude from removal (`--exclude`).
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// `--dynamic-deps=y|n`: substitute live repository cache dependencies
+    /// for matching installed VDB packages while preserving built `:=`
+    /// sub-slot atoms (default `true`, matching Portage `emerge --depclean`).
+    #[serde(default = "default_true")]
+    pub dynamic_deps: bool,
 }
 
 impl Default for DepcleanRequest {
@@ -37,6 +42,7 @@ impl Default for DepcleanRequest {
             with_bdeps: None,
             deselect: true,
             exclude: Vec::new(),
+            dynamic_deps: true,
         }
     }
 }

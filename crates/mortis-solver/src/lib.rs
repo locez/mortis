@@ -17,6 +17,7 @@
 mod conflict;
 mod dag;
 mod depclean;
+mod depclean_dynamic;
 mod diagnostics;
 mod fetch_bridge;
 mod hydrate;

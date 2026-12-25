@@ -41,6 +41,8 @@ pub(crate) struct ExplicitFlags {
     pub(crate) changed_slot: bool,
     /// `--with-bdeps`
     pub(crate) with_bdeps: bool,
+    /// `--dynamic-deps`
+    pub(crate) dynamic_deps: bool,
     /// `--binpkg-respect-use`
     pub(crate) binpkg_respect_use: bool,
     /// `-j` / `--jobs`
@@ -159,13 +161,13 @@ pub(crate) fn apply_solver_defaults(
         return;
     }
     let tokens = config_tokens(config);
-    apply_tokens(&tokens, req, None, None, Output::Human, explicit);
+    apply_tokens(&tokens, req, None, None, None, Output::Human, explicit);
 }
 
 /// Applies prune-safe defaults from `EMERGE_DEFAULT_OPTS` (`--ask`,
-/// `--with-bdeps`, `--keep-going`, `--quiet`/`--verbose` ignored harmlessly).
-/// Leaves `req.with_bdeps` as `None` when unspecified so depclean uses
-/// Portage's `true` default.
+/// `--with-bdeps`, `--dynamic-deps`, `--keep-going`, `--quiet`/`--verbose`
+/// ignored harmlessly). Leaves `req.with_bdeps` as `None` when unspecified so
+/// depclean uses Portage's `true` default.
 pub(crate) fn apply_prune_defaults(
     config: &PortageConfig,
     req: &mut DepcleanRequest,
@@ -190,6 +192,7 @@ pub(crate) fn apply_prune_defaults(
         &mut tmp_req,
         Some(&mut tmp_exec),
         Some(ask),
+        Some(&mut req.dynamic_deps),
         output,
         explicit,
     );
@@ -217,7 +220,7 @@ pub(crate) fn apply_weave_defaults(
         return;
     }
     let tokens = config_tokens(config);
-    apply_tokens(&tokens, req, Some(exec), Some(ask), output, explicit);
+    apply_tokens(&tokens, req, Some(exec), Some(ask), None, output, explicit);
     exec.oneshot = req.oneshot;
     if exec.dry_run || output != Output::Human {
         *ask = false;
@@ -229,6 +232,7 @@ fn apply_tokens(
     req: &mut ResolveRequest,
     mut exec: Option<&mut ExecOptions>,
     mut ask: Option<&mut bool>,
+    mut dynamic_deps: Option<&mut bool>,
     output: Output,
     explicit: &ExplicitFlags,
 ) {
@@ -249,6 +253,7 @@ fn apply_tokens(
                 req,
                 exec.as_deref_mut(),
                 ask.as_deref_mut(),
+                dynamic_deps.as_deref_mut(),
                 output,
                 explicit,
             );
@@ -280,6 +285,7 @@ fn apply_long(
     req: &mut ResolveRequest,
     exec: Option<&mut ExecOptions>,
     ask: Option<&mut bool>,
+    dynamic_deps: Option<&mut bool>,
     output: Output,
     explicit: &ExplicitFlags,
 ) {
@@ -351,6 +357,18 @@ fn apply_long(
             });
             if let Some(b) = val.and_then(parse_bool) {
                 req.with_bdeps = Some(b);
+            }
+        }
+        "dynamic-deps" => {
+            let val = inline.or_else(|| {
+                let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
+                *idx += 1;
+                Some(n.as_str())
+            });
+            if let (Some(dd), Some(b)) = (dynamic_deps, val.and_then(parse_bool))
+                && !explicit.dynamic_deps
+            {
+                *dd = b;
             }
         }
         "binpkg-respect-use" if !explicit.binpkg_respect_use => {
@@ -683,10 +701,11 @@ mod tests {
             &ExplicitFlags::default(),
         );
         assert_eq!(req.with_bdeps, None);
+        assert!(req.dynamic_deps);
         assert!(ask && keep_going);
 
-        // Explicit `--with-bdeps=n` in EMERGE_DEFAULT_OPTS is inherited unless overridden.
-        let cfg_nb = cfg_with("--with-bdeps=n --ask");
+        // Explicit `--with-bdeps=n` & `--dynamic-deps=n` in EMERGE_DEFAULT_OPTS are inherited.
+        let cfg_nb = cfg_with("--with-bdeps=n --dynamic-deps=n --ask");
         let mut req_nb = DepcleanRequest::default();
         let mut kg = false;
         let mut ask_nb = false;
@@ -700,15 +719,32 @@ mod tests {
             &ExplicitFlags::default(),
         );
         assert_eq!(req_nb.with_bdeps, Some(false));
+        assert!(!req_nb.dynamic_deps);
         assert!(!ask_nb, "dry_run must suppress inherited --ask");
 
-        // Explicit CLI `--with-bdeps=y` takes precedence over EMERGE_DEFAULT_OPTS.
+        // Space-separated `--dynamic-deps n` is also inherited cleanly.
+        let cfg_sp = cfg_with("--dynamic-deps n");
+        let mut req_sp = DepcleanRequest::default();
+        apply_prune_defaults(
+            &cfg_sp,
+            &mut req_sp,
+            false,
+            &mut kg,
+            &mut ask_nb,
+            Output::Human,
+            &ExplicitFlags::default(),
+        );
+        assert!(!req_sp.dynamic_deps);
+
+        // Explicit CLI `--with-bdeps=y --dynamic-deps=y` override EMERGE_DEFAULT_OPTS.
         let mut req_ov = DepcleanRequest {
             with_bdeps: Some(true),
+            dynamic_deps: true,
             ..DepcleanRequest::default()
         };
         let exp = ExplicitFlags {
             with_bdeps: true,
+            dynamic_deps: true,
             ask: true,
             ..ExplicitFlags::default()
         };
@@ -722,6 +758,7 @@ mod tests {
             &exp,
         );
         assert_eq!(req_ov.with_bdeps, Some(true));
+        assert!(req_ov.dynamic_deps);
         assert!(!ask_nb);
     }
 }

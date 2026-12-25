@@ -47,7 +47,22 @@ fn completes_subcommands_flags_option_values_and_shells() {
     let prune_f = complete_words(&vec_s(&["mortis", "prune", "--d"]), None, None);
     assert!(values(&prune_f).contains(&"--depclean"), "{prune_f:?}");
     assert!(values(&prune_f).contains(&"--deselect"), "{prune_f:?}");
+    assert!(values(&prune_f).contains(&"--dynamic-deps="), "{prune_f:?}");
     assert!(values(&prune_f).contains(&"--dry-run"), "{prune_f:?}");
+    let dd_inline = complete_words(&vec_s(&["mortis", "prune", "--dynamic-deps="]), None, None);
+    assert_eq!(values(&dd_inline), ["--dynamic-deps=y", "--dynamic-deps=n"]);
+    let dd_sep = complete_words(
+        &vec_s(&["mortis", "prune", "--dynamic-deps", ""]),
+        None,
+        None,
+    );
+    assert_eq!(values(&dd_sep), ["y", "n"]);
+    let dd_bash = complete_words(
+        &vec_s(&["mortis", "prune", "--dynamic-deps", "=", "n"]),
+        None,
+        None,
+    );
+    assert_eq!(values(&dd_bash), ["n"]);
     let res_f = complete_words(&vec_s(&["mortis", "resolve", "--a"]), None, None);
     assert!(res_f.is_empty(), "{res_f:?}");
     let res_m = complete_words(&vec_s(&["mortis", "resolve", "--m"]), None, None);

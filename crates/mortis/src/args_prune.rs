@@ -120,6 +120,7 @@ fn takes_separate_value(tok: &str) -> bool {
             | "--root"
             | "--repo-override"
             | "--exclude"
+            | "--dynamic-deps"
             | "--merge"
             | "--with-bdeps"
             | "--binpkg-respect-use"
@@ -150,6 +151,10 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             Short('c') | Long("depclean") => {}
             Long("deselect") => {
                 req.deselect = opt_yes_no(&mut parser, "deselect")?;
+            }
+            Long("dynamic-deps") => {
+                req.dynamic_deps = parse_yes_no(&parser.value()?, "dynamic-deps")?;
+                explicit.dynamic_deps = true;
             }
             Long("exclude") => {
                 let atom = parser

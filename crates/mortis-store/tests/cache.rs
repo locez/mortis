@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime};
 use mortis_pms::Cpn;
 use mortis_store::StoreError;
 use mortis_store::cache::{
-    EbuildHydrator, HydrateOutput, PortageHydrator, UncachedEbuild, load_repos,
-    parse_md5_cache_entry,
+    EbuildHydrator, HydrateOutput, PortageHydrator, UncachedEbuild, load_repo_pkgs_for_vdb,
+    load_repos, parse_md5_cache_entry,
 };
 use mortis_store::config::{PortageConfig, RepoConfig};
 use mortis_store::digest::HashAlgo;
@@ -418,4 +418,90 @@ fn real_portage_hydrator_hydrates_temp_minimal_overlay() {
     assert_eq!(pkg.keywords.len(), 2);
     assert_eq!(pkg.rdepend, "sys-libs/zlib foo? ( dev-libs/expat )");
     assert_eq!(pkg.defined_phases, vec!["install", "postinst"]);
+}
+
+#[test]
+fn load_repo_pkgs_for_vdb_hits_fresh_caches_and_skips_stale_ghost_or_unconfigured() {
+    let tmp = TempTree::new("vdb-targeted");
+    let gentoo = tmp.0.join("repos/gentoo");
+    let overlay_real = tmp.0.join("repos/overlay-real");
+    let overlay_link = tmp.0.join("repos/overlay-link");
+
+    tmp.write(
+        "repos/gentoo/metadata/md5-cache/sys-libs/zlib-1.3.1",
+        "EAPI=8\nSLOT=0/1\nKEYWORDS=amd64\nRDEPEND=virtual/libc\n",
+    );
+    // Unqueried ebuild in md5-cache must not appear in targeted lookup output.
+    tmp.write(
+        "repos/gentoo/metadata/md5-cache/app-misc/unqueried-1.0",
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n",
+    );
+
+    let fresh_src = "EAPI=8\nSLOT=0\n";
+    let fresh_md5 = HashAlgo::Md5.hex_digest(fresh_src.as_bytes());
+    tmp.write(
+        "repos/overlay-real/app-misc/fresh/fresh-1.0.ebuild",
+        fresh_src,
+    );
+    tmp.write(
+        "repos/overlay-real/app-misc/stale/stale-1.0.ebuild",
+        "EAPI=8\n# modified\n",
+    );
+    symlink(&overlay_real, &overlay_link).unwrap();
+
+    let canon_real = fs::canonicalize(&overlay_real).unwrap();
+    let dep_prefix = format!(
+        "var/cache/edb/dep/{}",
+        canon_real.to_string_lossy().trim_start_matches('/')
+    );
+    tmp.write(
+        &format!("{dep_prefix}/app-misc/fresh-1.0"),
+        &format!("EAPI=8\nSLOT=0\nKEYWORDS=~amd64\nRDEPEND=sys-libs/zlib\n_md5_={fresh_md5}\n"),
+    );
+    tmp.write(
+        &format!("{dep_prefix}/app-misc/stale-1.0"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=~amd64\n_md5_=00000000000000000000000000000000\n",
+    );
+    // Ghost cache entry whose .ebuild no longer exists on disk.
+    tmp.write(
+        &format!("{dep_prefix}/app-misc/ghost-1.0"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=~amd64\n",
+    );
+
+    let queries = vec![
+        ("sys-libs/zlib-1.3.1".parse().unwrap(), "gentoo".to_owned()),
+        ("app-misc/fresh-1.0".parse().unwrap(), "overlay".to_owned()),
+        ("app-misc/stale-1.0".parse().unwrap(), "overlay".to_owned()),
+        ("app-misc/ghost-1.0".parse().unwrap(), "overlay".to_owned()),
+        (
+            "sys-libs/zlib-1.3.1".parse().unwrap(),
+            "unknown-repo".to_owned(),
+        ),
+        ("sys-libs/zlib-1.3.1".parse().unwrap(), String::new()),
+    ];
+
+    // Empty config.repos immediately returns an empty map.
+    let empty_cfg = PortageConfig::default();
+    assert!(load_repo_pkgs_for_vdb(&empty_cfg, &queries).is_empty());
+
+    let cfg = PortageConfig {
+        root: tmp.0.clone(),
+        repos: vec![
+            repo_cfg("gentoo", gentoo, -1000),
+            repo_cfg("overlay", overlay_link, 50),
+        ],
+        ..Default::default()
+    };
+    assert!(load_repo_pkgs_for_vdb(&cfg, &[]).is_empty());
+
+    let hits = load_repo_pkgs_for_vdb(&cfg, &queries);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[&0].cpv.to_string(), "sys-libs/zlib-1.3.1");
+    assert_eq!(hits[&0].rdepend, "virtual/libc");
+    assert_eq!(hits[&1].cpv.to_string(), "app-misc/fresh-1.0");
+    assert_eq!(hits[&1].rdepend, "sys-libs/zlib");
+    assert!(!hits.contains_key(&2)); // stale _md5_
+    assert!(!hits.contains_key(&3)); // deleted ghost .ebuild
+    assert!(!hits.contains_key(&4)); // unconfigured repo
+    assert!(!hits.contains_key(&5)); // empty repo name
 }

@@ -356,6 +356,104 @@ pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
     Ok(index)
 }
 
+enum RepoCacheRoot {
+    Md5Cache(PathBuf),
+    DepCache(Vec<PathBuf>),
+}
+
+/// Loads live repository metadata only for the specific `(cpv, repo_name)`
+/// queries (e.g. installed VDB packages for `depclean --dynamic-deps=y`) in
+/// parallel without walking full repository trees.
+pub fn load_repo_pkgs_for_vdb(
+    config: &PortageConfig,
+    queries: &[(Cpv, String)],
+) -> HashMap<usize, RepoPkg> {
+    if queries.is_empty() || config.repos.is_empty() {
+        return HashMap::new();
+    }
+
+    let repo_map: HashMap<&str, (&RepoConfig, RepoCacheRoot)> = config
+        .repos
+        .iter()
+        .filter_map(|repo| {
+            let md5 = repo.location.join("metadata/md5-cache");
+            let root = if md5.is_dir() {
+                RepoCacheRoot::Md5Cache(md5)
+            } else if repo.location.is_dir() {
+                let dep = resolve_dep_cache_roots(&config.root, repo);
+                (!dep.is_empty()).then_some(RepoCacheRoot::DepCache(dep))?
+            } else {
+                return None;
+            };
+            Some((repo.name.as_str(), (repo, root)))
+        })
+        .collect();
+    if repo_map.is_empty() {
+        return HashMap::new();
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(queries.len());
+    let chunk_size = queries.len().div_ceil(threads);
+    let mut parts: Vec<Vec<(usize, RepoPkg)>> = vec![Vec::new(); threads];
+
+    std::thread::scope(|s| {
+        for (chunk_idx, (slot, slice)) in
+            parts.iter_mut().zip(queries.chunks(chunk_size)).enumerate()
+        {
+            let base = chunk_idx * chunk_size;
+            let repo_map = &repo_map;
+            s.spawn(move || {
+                for (offset, (cpv, repo_name)) in slice.iter().enumerate() {
+                    if let Some(pkg) = lookup_vdb_query(repo_map, cpv, repo_name) {
+                        slot.push((base + offset, pkg));
+                    }
+                }
+            });
+        }
+    });
+
+    parts.into_iter().flatten().collect()
+}
+
+fn lookup_vdb_query(
+    repo_map: &HashMap<&str, (&RepoConfig, RepoCacheRoot)>,
+    cpv: &Cpv,
+    repo_name: &str,
+) -> Option<RepoPkg> {
+    if repo_name.is_empty() {
+        return None;
+    }
+    let &(repo, ref cache_root) = repo_map.get(repo_name)?;
+    let pf = cpv.pf();
+    match cache_root {
+        RepoCacheRoot::Md5Cache(dir) => {
+            let bytes = fs::read(dir.join(&cpv.category).join(&pf)).ok()?;
+            parse_md5_cache_entry(cpv, repo_name, &String::from_utf8_lossy(&bytes)).ok()
+        }
+        RepoCacheRoot::DepCache(roots) => {
+            let ebuild = repo
+                .location
+                .join(&cpv.category)
+                .join(&cpv.package)
+                .join(format!("{pf}.ebuild"));
+            if !ebuild.is_file() {
+                return None;
+            }
+            let (cache_path, bytes) = roots.iter().find_map(|r| {
+                let p = r.join(&cpv.category).join(&pf);
+                fs::read(&p).ok().map(|b| (p, b))
+            })?;
+            let text = String::from_utf8_lossy(&bytes);
+            is_cache_fresh(&cache_path, &text, &ebuild)
+                .then(|| parse_md5_cache_entry(cpv, repo_name, &text).ok())
+                .flatten()
+        }
+    }
+}
+
 fn list_subdirs(
     dir: &Path,
     skip_non_categories: bool,
