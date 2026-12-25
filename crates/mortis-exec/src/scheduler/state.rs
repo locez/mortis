@@ -65,7 +65,7 @@ pub(super) enum MergeTaskResult {
     },
     Unmerged {
         index: usize,
-        result: Result<(), ExecError>,
+        result: Result<MergeOutcome, ExecError>,
         elapsed_ms: u64,
     },
 }
@@ -433,28 +433,20 @@ pub(super) fn handle_merge_result(
     keep_going: bool,
     fatal_stop: &mut bool,
 ) -> Vec<usize> {
+    let fmt_notices = |res: Result<MergeOutcome, ExecError>| {
+        res.map(|out| (!out.notices.is_empty()).then(|| out.notices.join("; ")))
+    };
     let (idx, is_unmerge, ok_result, elapsed_ms) = match res {
         MergeTaskResult::Merged {
             index,
             result,
             elapsed_ms,
-        } => (
-            index,
-            false,
-            result.map(|out| {
-                if out.notices.is_empty() {
-                    None
-                } else {
-                    Some(out.notices.join("; "))
-                }
-            }),
-            elapsed_ms,
-        ),
+        } => (index, false, fmt_notices(result), elapsed_ms),
         MergeTaskResult::Unmerged {
             index,
             result,
             elapsed_ms,
-        } => (index, true, result.map(|()| None), elapsed_ms),
+        } => (index, true, fmt_notices(result), elapsed_ms),
     };
 
     let mut to_abort = Vec::new();

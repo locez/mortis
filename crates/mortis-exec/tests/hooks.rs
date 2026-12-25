@@ -23,7 +23,7 @@ use mortis_exec::portage_runner::{PortageBuildRunner, PortageRunnerConfig};
 use mortis_exec::scheduler::Scheduler;
 use mortis_exec::seam::{
     BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError, ExecEvent,
-    ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, StagedBuild,
+    ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, StagedBuild, WorldDeselect,
 };
 use mortis_kernel::Capabilities;
 use mortis_merge::{MergeConfig, MergeFeatures};
@@ -109,9 +109,13 @@ impl BuildRunner for RecordingRunner {
     }
 }
 
+#[derive(Default)]
 struct StubMerger {
     finalize_calls: AtomicUsize,
     finalize_notices: Vec<String>,
+    deselect_seen: Mutex<Vec<Vec<String>>>,
+    fail_unmerge: Option<String>,
+    unmerge_notices: Vec<String>,
 }
 
 impl MergeProvider for StubMerger {
@@ -131,18 +135,31 @@ impl MergeProvider for StubMerger {
 
     fn unmerge<'a>(
         &'a self,
-        _cpv: &'a str,
+        cpv: &'a str,
         _reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
-        Box::pin(async { Ok(()) })
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        Box::pin(async move {
+            if self.fail_unmerge.as_deref() == Some(cpv) {
+                return Err(ExecError::Merge {
+                    cpv: cpv.to_owned(),
+                    message: "simulated unmerge failure".into(),
+                });
+            }
+            Ok(MergeOutcome {
+                elapsed_ms: 1,
+                notices: self.unmerge_notices.clone(),
+            })
+        })
     }
 
     fn finalize_wave<'a>(
         &'a self,
         _merged: &'a [MergedSummary],
+        deselect: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
         Box::pin(async move {
             self.finalize_calls.fetch_add(1, Ordering::SeqCst);
+            self.deselect_seen.lock().unwrap().push(deselect.to_vec());
             Ok(self.finalize_notices.clone())
         })
     }
@@ -194,10 +211,7 @@ fn build_task_replacing_versions_populated_from_vdb_and_exported_to_ebuild() {
     let p = plan(vec![act]);
 
     let runner = Arc::new(RecordingRunner::default());
-    let merger = Arc::new(StubMerger {
-        finalize_calls: AtomicUsize::new(0),
-        finalize_notices: Vec::new(),
-    });
+    let merger = Arc::new(StubMerger::default());
     let sink = Arc::new(NoticeCollector::default());
     let caps = scheduler_caps(Arc::clone(&runner) as Arc<dyn BuildRunner>, merger, sink);
     let sched = Scheduler::new(
@@ -256,8 +270,8 @@ fn scheduler_invokes_finalize_wave_for_standalone_unmerge() {
     let p = plan(vec![action(ActionKind::Uninstall, "app-misc/old-1.0")]);
     let runner = Arc::new(RecordingRunner::default());
     let merger = Arc::new(StubMerger {
-        finalize_calls: AtomicUsize::new(0),
         finalize_notices: vec!["Messages for app-misc/old-1.0:\n  * [LOG] unmerged!".into()],
+        ..StubMerger::default()
     });
     let sink = Arc::new(NoticeCollector::default());
     let caps = scheduler_caps(
@@ -278,6 +292,80 @@ fn scheduler_invokes_finalize_wave_for_standalone_unmerge() {
             .iter()
             .any(|n| n.contains("unmerged!"))
     );
+}
+
+#[test]
+fn world_deselect_runs_on_success_skips_on_failure_and_surfaces_unmerge_notices() {
+    let p = plan(vec![
+        action(ActionKind::Uninstall, "app-misc/a-1.0"),
+        action(ActionKind::Uninstall, "app-misc/b-1.0"),
+    ]);
+
+    // 1. All uninstalls succeed -> deselect atoms forwarded + unmerge notices on item report.
+    let ok_merger = Arc::new(StubMerger {
+        unmerge_notices: vec!["pkg_postrm warning: minor cleanup".into()],
+        ..StubMerger::default()
+    });
+    let mut caps_ok = scheduler_caps(
+        Arc::new(RecordingRunner::default()),
+        Arc::clone(&ok_merger) as Arc<dyn MergeProvider>,
+        Arc::new(NoticeCollector::default()),
+    );
+    caps_ok
+        .provide(WorldDeselect(vec![
+            "app-misc/a".into(),
+            "app-misc/b".into(),
+        ]))
+        .unwrap();
+    let sched_ok = Scheduler::new(ExecOptions::default(), Arc::new(AtomicBool::new(false)));
+    let rep_ok = rt()
+        .block_on(sched_ok.run(&empty_solver_data(), &p, &caps_ok))
+        .unwrap();
+    assert!(rep_ok.is_success());
+    assert_eq!(
+        rep_ok.items[0].message.as_deref(),
+        Some("pkg_postrm warning: minor cleanup")
+    );
+    assert_eq!(
+        *ok_merger.deselect_seen.lock().unwrap(),
+        vec![vec!["app-misc/a".to_owned(), "app-misc/b".to_owned()]]
+    );
+
+    // 2. Partial failure (even under keep_going) -> finalize_wave still flushes elog,
+    //    but NEVER passes deselect atoms so `@world` is never mutated on failed prune.
+    for keep_going in [false, true] {
+        let fail_merger = Arc::new(StubMerger {
+            fail_unmerge: Some("app-misc/b-1.0".into()),
+            ..StubMerger::default()
+        });
+        let mut caps_fail = scheduler_caps(
+            Arc::new(RecordingRunner::default()),
+            Arc::clone(&fail_merger) as Arc<dyn MergeProvider>,
+            Arc::new(NoticeCollector::default()),
+        );
+        caps_fail
+            .provide(WorldDeselect(vec![
+                "app-misc/a".into(),
+                "app-misc/b".into(),
+            ]))
+            .unwrap();
+        let sched_fail = Scheduler::new(
+            ExecOptions {
+                keep_going,
+                ..ExecOptions::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        let rep_fail = rt()
+            .block_on(sched_fail.run(&empty_solver_data(), &p, &caps_fail))
+            .unwrap();
+        assert!(!rep_fail.is_success());
+        assert_eq!(
+            *fail_merger.deselect_seen.lock().unwrap(),
+            vec![Vec::<String>::new()],
+            "deselect must be empty on failed prune (keep_going={keep_going})"
+        );
+    }
 }
 
 #[test]
@@ -435,7 +523,7 @@ pkg_postrm() {
         "sandbox-ok"
     );
 
-    let wave1_notices = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let wave1_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     let joined1 = wave1_notices.join("\n");
     assert!(
         joined1.contains("Messages for app-misc/lifehook-1.0:")
@@ -448,7 +536,7 @@ pkg_postrm() {
         "notices must not contain ANSI escapes"
     );
     // Second finalize_wave must NOT re-emit already drained messages.
-    let wave1_again = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let wave1_again = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     assert!(
         !wave1_again.join("\n").contains("postinst-hello-1.0"),
         "elog queue must be drained after finalize_wave"
@@ -465,6 +553,7 @@ pkg_prerm() {
 pkg_postrm() {
     cat "${T}/u.txt" > "${ROOT}/unmerge-handoff.verified" || die
     elog "standalone-unmerge-elog"
+    die "nonfatal standalone postrm"
 }
 "#;
     let s2 = stage_ebuild("lifehook-2.0", ebuild_v2, "prerm postrm");
@@ -486,26 +575,43 @@ pkg_postrm() {
             .is_file()
     );
 
-    let wave2_notices = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let wave2_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     let joined2 = wave2_notices.join("\n");
     assert!(
         joined2.contains("prerm-1.0-ok") && joined2.contains("postrm-nonfatal-warn"),
         "expected old prerm/postrm elogs in finalize_wave, got: {joined2:?}"
     );
 
-    // 3. Standalone unmerge via Scheduler surfaces unmerge elog via finalize_wave.
+    // 3. Standalone unmerge via Scheduler: surfaces postrm notice + elog AND deselects @world!
+    let world_file = root.join("var/lib/portage/world");
+    fs::create_dir_all(world_file.parent().unwrap()).unwrap();
+    fs::write(&world_file, "app-misc/keep-me\napp-misc/lifehook\n").unwrap();
+
     let unmerge_plan = plan(vec![action(ActionKind::Uninstall, "app-misc/lifehook-2.0")]);
     let sink = Arc::new(NoticeCollector::default());
-    let caps = scheduler_caps(
+    let mut caps = scheduler_caps(
         Arc::new(RecordingRunner::default()),
         Arc::clone(&provider) as Arc<dyn MergeProvider>,
         Arc::clone(&sink) as Arc<dyn ExecEventSink>,
     );
+    caps.provide(WorldDeselect(vec![
+        "app-misc/lifehook".into(),
+        "app-misc/not-in-world".into(),
+    ]))
+    .unwrap();
     let sched = Scheduler::new(ExecOptions::default(), Arc::new(AtomicBool::new(false)));
     let urep = runtime
         .block_on(sched.run(&empty_solver_data(), &unmerge_plan, &caps))
         .unwrap();
     assert!(urep.is_success());
+    assert!(
+        urep.items[0]
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("pkg_postrm") && m.contains("app-misc/lifehook-2.0")),
+        "expected standalone unmerge postrm warning in item.message, got: {:?}",
+        urep.items[0].message
+    );
     assert_eq!(
         fs::read_to_string(root.join("unmerge-handoff.verified")).unwrap(),
         "unmerge-2.0-ok"
@@ -516,6 +622,16 @@ pkg_postrm() {
         emitted.contains("standalone-unmerge-elog"),
         "expected standalone unmerge elog in ExecEvent::Notice, got: {emitted:?}"
     );
+    assert!(
+        emitted.contains("deselected app-misc/lifehook from @world"),
+        "expected @world deselect notice, got: {emitted:?}"
+    );
+    assert!(
+        !emitted.contains("not-in-world"),
+        "must not emit deselect notice for absent atom: {emitted:?}"
+    );
+    let world_after = fs::read_to_string(&world_file).unwrap();
+    assert_eq!(world_after.trim(), "app-misc/keep-me");
 
     let _ = fs::remove_dir_all(&dir);
 }

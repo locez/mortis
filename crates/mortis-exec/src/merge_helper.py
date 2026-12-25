@@ -458,7 +458,8 @@ def _cmd_finalize_wave(portage, req):
 
     merged = req.get("merged") or []
     to_record = [item for item in merged if item.get("record_world")]
-    if to_record:
+    deselect = [str(a).strip() for a in (req.get("deselect") or []) if str(a).strip()]
+    if to_record or deselect:
         setconfig = load_default_config(settings, trees)
         world_set = setconfig.getSets().get("selected")
         if world_set is not None:
@@ -477,6 +478,10 @@ def _cmd_finalize_wave(portage, req):
                     if hasattr(world_set, "add"):
                         world_set.add(atom)
                         notices.append(f"recorded {atom} in @world")
+                for atom in deselect:
+                    if atom in world_set and hasattr(world_set, "remove"):
+                        world_set.remove(atom)
+                        notices.append(f"deselected {atom} from @world")
             finally:
                 if locked:
                     world_set.unlock()

@@ -25,8 +25,7 @@ use mortis_fetch::EngineOptions;
 use mortis_fetch::http::HttpTransport;
 use mortis_kernel::{Capabilities, Journal};
 use mortis_plan::{
-    ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary, ResolvePlan,
-    SCHEMA_VERSION,
+    ActionKind, ExecItemOutcome, ExecOptions, ExecReport, ExecSummary, ResolvePlan, SCHEMA_VERSION,
 };
 use mortis_solver::SolverData;
 use mortis_store::signature::SignatureVerifier;
@@ -43,7 +42,7 @@ use crate::jobserver::FifoJobserver;
 use crate::plan_dag::{CompiledWave, compile_wave};
 use crate::seam::{
     ActionFetcher, BuildRunner, ExecError, ExecEvent, ExecEventSink, MergeProvider, MortisFetcher,
-    WorldTargets,
+    WorldDeselect, WorldTargets,
 };
 
 use fetch_bridge::{resolve_fetch_manifest, spawn_fetch_unit};
@@ -53,8 +52,8 @@ use state::{
     handle_merge_result, release_active_build, select_merge_candidate,
 };
 use tasks::{
-    build_merged_summaries, build_task_for, default_admission_config, jobserver_capacity,
-    spawn_merge_or_unmerge,
+    build_merged_summaries, build_task_for, default_admission_config, finish_dry_run,
+    jobserver_capacity, spawn_merge_or_unmerge,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(25);
@@ -78,6 +77,7 @@ struct WaveServices<'a> {
     jobserver: Option<&'a FifoJobserver>,
     emerge_log: Option<Arc<EmergeLog>>,
     world_targets: &'a [String],
+    world_deselect: &'a [String],
 }
 
 impl Scheduler {
@@ -95,7 +95,7 @@ impl Scheduler {
     /// - Optional: `Arc<dyn ExecEventSink>`, `Arc<dyn ActionFetcher>` (defaults
     ///   to `MortisFetcher<HttpTransport>`), `Arc<dyn SignatureVerifier>`,
     ///   `Arc<dyn HostProbe>` (defaults to `LinuxHostProbe`), `AdmissionConfig`,
-    ///   `FetchManifest`, `WorldTargets`.
+    ///   `FetchManifest`, `WorldTargets`, `WorldDeselect`.
     pub async fn run(
         &self,
         data: &SolverData,
@@ -118,7 +118,7 @@ impl Scheduler {
         let wave = compile_wave(data, plan, manifest.as_ref())?;
 
         if self.options.dry_run {
-            return Ok(self.finish_dry_run(&wave, sink.as_deref(), wave_start));
+            return Ok(finish_dry_run(&wave, sink.as_deref(), wave_start));
         }
 
         if wave.nodes.is_empty() {
@@ -176,6 +176,10 @@ impl Scheduler {
             .optional::<WorldTargets>()
             .map(|w| w.0.as_slice())
             .unwrap_or(&[]);
+        let world_deselect = caps
+            .optional::<WorldDeselect>()
+            .map(|w| w.0.as_slice())
+            .unwrap_or(&[]);
         let emerge_log = caps.optional::<Arc<EmergeLog>>().cloned();
 
         let admission_cfg = caps
@@ -207,6 +211,7 @@ impl Scheduler {
                     jobserver: jobserver.as_ref(),
                     emerge_log,
                     world_targets,
+                    world_deselect,
                 },
                 wave_start,
             )
@@ -223,59 +228,6 @@ impl Scheduler {
         drop(jobserver);
 
         run_result
-    }
-
-    fn finish_dry_run(
-        &self,
-        wave: &CompiledWave,
-        sink: Option<&dyn ExecEventSink>,
-        wave_start: Instant,
-    ) -> ExecReport {
-        let items: Vec<ExecItemReport> = wave
-            .nodes
-            .iter()
-            .map(|node| {
-                let message = if !node.hard_blocker_owners.is_empty() {
-                    Some("hard-blocker uninstall after replacement build (merge-wait)".to_owned())
-                } else if node.barrier {
-                    Some("merge-wait drain barrier".to_owned())
-                } else {
-                    None
-                };
-                ExecItemReport {
-                    kind: node.action.kind,
-                    cpv: node.action.cpv.clone(),
-                    slot: node.action.slot.clone(),
-                    outcome: ExecItemOutcome::Planned,
-                    barrier: node.barrier,
-                    log_path: None,
-                    elapsed_ms: 0,
-                    message,
-                }
-            })
-            .collect();
-        let elapsed_ms = wave_start.elapsed().as_millis() as u64;
-        emit(
-            sink,
-            &ExecEvent::WaveSummary {
-                merged: 0,
-                unmerged: 0,
-                skipped: 0,
-                failed: 0,
-                elapsed_ms,
-            },
-        );
-        ExecReport {
-            schema_version: SCHEMA_VERSION,
-            dry_run: true,
-            summary: ExecSummary {
-                planned: items.len(),
-                elapsed_ms,
-                ..ExecSummary::default()
-            },
-            items,
-            aborted: false,
-        }
     }
 
     async fn execute_wave(
@@ -668,18 +620,29 @@ impl Scheduler {
             }
         }
 
-        // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog),
-        // running whenever >= 1 merge or unmerge finished so elog / preserved-libs /
-        // CONFIG_PROTECT notices are always surfaced.
+        // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog).
+        // Deselect `@world` atoms ONLY when not aborted and all planned uninstalls succeeded.
         let merged_summaries =
             build_merged_summaries(wave, &state, self.options.oneshot, svc.world_targets);
         let any_unmerged = state
             .reports
             .iter()
             .any(|r| matches!(r, Some(rep) if rep.outcome == ExecItemOutcome::Unmerged));
-        let finalize_res = if !merged_summaries.is_empty() || any_unmerged {
+        let all_uninstalls_ok = !aborted
+            && wave.nodes.iter().enumerate().all(|(i, n)| {
+                n.action.kind != ActionKind::Uninstall
+                    || state.reports[i]
+                        .as_ref()
+                        .is_some_and(|r| r.outcome == ExecItemOutcome::Unmerged)
+            });
+        let deselect = if all_uninstalls_ok {
+            svc.world_deselect
+        } else {
+            &[]
+        };
+        let finalize_res = if !merged_summaries.is_empty() || any_unmerged || !deselect.is_empty() {
             let _guard = merge_mutex.lock().await;
-            svc.merger.finalize_wave(&merged_summaries).await
+            svc.merger.finalize_wave(&merged_summaries, deselect).await
         } else {
             Ok(Vec::new())
         };

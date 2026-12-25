@@ -5,7 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mortis_plan::{ActionKind, ExecItemOutcome, ExecOptions, PlannedAction};
+use mortis_plan::{
+    ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary,
+    PlannedAction, SCHEMA_VERSION,
+};
 use mortis_pms::{Cpv, PackagePattern, Slot};
 use mortis_solver::SolverData;
 use mortis_store::vdb::VdbIndex;
@@ -207,6 +210,58 @@ pub(super) fn default_admission_config(
         load_average: options.load_average,
         portage_tmpdir,
         ..AdmissionConfig::default()
+    }
+}
+
+pub(super) fn finish_dry_run(
+    wave: &CompiledWave,
+    sink: Option<&dyn ExecEventSink>,
+    wave_start: Instant,
+) -> ExecReport {
+    let items: Vec<ExecItemReport> = wave
+        .nodes
+        .iter()
+        .map(|node| {
+            let message = if !node.hard_blocker_owners.is_empty() {
+                Some("hard-blocker uninstall after replacement build (merge-wait)".to_owned())
+            } else if node.barrier {
+                Some("merge-wait drain barrier".to_owned())
+            } else {
+                None
+            };
+            ExecItemReport {
+                kind: node.action.kind,
+                cpv: node.action.cpv.clone(),
+                slot: node.action.slot.clone(),
+                outcome: ExecItemOutcome::Planned,
+                barrier: node.barrier,
+                log_path: None,
+                elapsed_ms: 0,
+                message,
+            }
+        })
+        .collect();
+    let elapsed_ms = wave_start.elapsed().as_millis() as u64;
+    emit(
+        sink,
+        &ExecEvent::WaveSummary {
+            merged: 0,
+            unmerged: 0,
+            skipped: 0,
+            failed: 0,
+            elapsed_ms,
+        },
+    );
+    ExecReport {
+        schema_version: SCHEMA_VERSION,
+        dry_run: true,
+        summary: ExecSummary {
+            planned: items.len(),
+            elapsed_ms,
+            ..ExecSummary::default()
+        },
+        items,
+        aborted: false,
     }
 }
 

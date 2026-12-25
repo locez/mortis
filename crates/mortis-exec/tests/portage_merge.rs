@@ -76,7 +76,7 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
     runtime
         .block_on(provider.unmerge("app-misc/old-0.1", "blocker"))
         .unwrap();
-    let fin_notices = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let fin_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
 
     let parse_pid_pgid = |note: &str| -> (String, String) {
         let mut parts = note.split_whitespace();
@@ -104,7 +104,7 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
     assert_eq!(pid_fin, pgid_fin);
 
     // After finalize_wave cleanly shuts down the daemon, a subsequent call spawns a new PID.
-    let next_notices = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let next_notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     let (pid_next, pgid_next) = parse_pid_pgid(&next_notices[0]);
     assert_eq!(pid_next, pgid_next);
     assert_ne!(
@@ -237,7 +237,7 @@ fn crashed_worker_is_detected_and_subsequent_call_respawns_fresh_worker() {
     }
 
     // Subsequent call must transparently spawn a fresh worker and succeed.
-    let notices = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let notices = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].starts_with("respawned-pid="), "{notices:?}");
     let _ = fs::remove_dir_all(&dir);
@@ -282,7 +282,7 @@ fn run_phase_uses_warm_daemon_and_injects_roots() {
             "app-misc/demo-1.0",
         ))
         .unwrap();
-    let n2 = runtime.block_on(provider.finalize_wave(&[])).unwrap();
+    let n2 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
     assert_eq!(n1, n2, "run_phase and finalize_wave must share daemon PID");
 
     let lines: Vec<serde_json::Value> = fs::read_to_string(&log_file)
@@ -519,6 +519,6 @@ fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
     );
 
     // Cleanly shut down the warm daemon before cleaning temp dir.
-    let _ = runtime.block_on(provider.finalize_wave(&[]));
+    let _ = runtime.block_on(provider.finalize_wave(&[], &[]));
     let _ = fs::remove_dir_all(&dir);
 }

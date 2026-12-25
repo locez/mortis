@@ -282,8 +282,9 @@ impl MergeProvider for NativeMergeProvider {
         &'a self,
         cpv: &'a str,
         reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
+            let t0 = Instant::now();
             let cfg = self.merge_config.clone();
             let hook = DaemonLifecycleHook {
                 daemon: self.portage_daemon.clone(),
@@ -292,7 +293,7 @@ impl MergeProvider for NativeMergeProvider {
             };
             let cpv_owned = cpv.to_owned();
             let reason_owned = reason.to_owned();
-            tokio::task::spawn_blocking(move || {
+            let report = tokio::task::spawn_blocking(move || {
                 let engine = MergeEngine::new(&cfg, &hook);
                 engine.unmerge(&cpv_owned, &reason_owned)
             })
@@ -305,15 +306,19 @@ impl MergeProvider for NativeMergeProvider {
                 cpv: cpv.to_owned(),
                 message: e.to_string(),
             })?;
-            Ok(())
+            Ok(MergeOutcome {
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                notices: report.notices,
+            })
         })
     }
 
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
+        deselect: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
-        self.portage_daemon.finalize_wave(merged)
+        self.portage_daemon.finalize_wave(merged, deselect)
     }
 }
 

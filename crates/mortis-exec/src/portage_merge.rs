@@ -535,22 +535,27 @@ impl MergeProvider for PortageMergeProvider {
         &'a self,
         cpv: &'a str,
         reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
+            let t0 = Instant::now();
             let payload = serde_json::json!({
                 "cpv": cpv,
                 "reason": reason,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });
-            let _ = self.invoke_helper("unmerge", cpv, payload, false).await?;
-            Ok(())
+            let notices = self.invoke_helper("unmerge", cpv, payload, false).await?;
+            Ok(MergeOutcome {
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                notices,
+            })
         })
     }
 
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
+        deselect: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
         Box::pin(async move {
             let items: Vec<serde_json::Value> = merged
@@ -566,6 +571,7 @@ impl MergeProvider for PortageMergeProvider {
                 .collect();
             let payload = serde_json::json!({
                 "merged": items,
+                "deselect": deselect,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
             });

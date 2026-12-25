@@ -200,16 +200,20 @@ pub trait MergeProvider: Send + Sync {
         task: &'a BinpkgMergeTask,
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>>;
 
-    /// Unmerges an installed package (e.g. resolving a blocker).
-    fn unmerge<'a>(&'a self, cpv: &'a str, reason: &'a str)
-    -> BoxFuture<'a, Result<(), ExecError>>;
+    /// Unmerges an installed package (e.g. resolving a blocker or depclean).
+    fn unmerge<'a>(
+        &'a self,
+        cpv: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>>;
 
-    /// Runs coalesced post-wave tasks (`env-update`, `ldconfig`, `@world`, `elog`)
-    /// and returns human-readable post-wave notices (preserved libs, `CONFIG_PROTECT`,
-    /// `@world` updates).
+    /// Runs coalesced post-wave tasks (`env-update`, `ldconfig`, `@world`
+    /// record/deselect, `elog`) and returns human-readable post-wave notices
+    /// (preserved libs, `CONFIG_PROTECT`, `@world` updates, `elog` blocks).
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
+        deselect: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, ExecError>>;
 }
 
@@ -331,6 +335,11 @@ pub trait ExecEventSink: Send + Sync {
 /// `@world` when `ExecOptions::oneshot` is false.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorldTargets(pub Vec<String>);
+
+/// Optional capability carrying `@world` atoms to deselect after all planned
+/// unmerges succeed (e.g. targeted `depclean` / `prune`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorldDeselect(pub Vec<String>);
 
 /// Seam: dyn-safe per-action fetcher wrapping `mortis-fetch::Engine<T>`.
 ///

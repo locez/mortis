@@ -4,7 +4,7 @@
 //! Architecture:
 //! - [`seam`]: dyn-safe Cordis execution seams ([`BuildRunner`],
 //!   [`MergeProvider`], [`ExecEventSink`], [`ActionFetcher`], [`MortisFetcher`],
-//!   [`WorldTargets`]).
+//!   [`WorldTargets`], [`WorldDeselect`]).
 //! - [`admission`]: 4-gate OOM-proof admission controller (PSI, predictive RAM
 //!   with `tmpfs` `PORTAGE_TMPDIR`, `MEGA`-class gating, `--load-average`, and
 //!   build-system parallelism strictly respecting existing `-j` caps and
@@ -49,5 +49,5 @@ pub use scheduler::Scheduler;
 pub use seam::{
     ActionFetcher, BinpkgMergeTask, BoxFuture, BuildEnv, BuildRunner, BuildTask, ExecError,
     ExecEvent, ExecEventSink, MergeOutcome, MergeProvider, MergedSummary, MortisFetcher,
-    StagedBuild, WorldTargets,
+    StagedBuild, WorldDeselect, WorldTargets,
 };

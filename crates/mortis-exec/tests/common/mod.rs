@@ -214,6 +214,7 @@ pub struct TraceState {
     pub build_envs: Mutex<HashMap<String, BuildEnv>>,
     pub binpkg_merged: Mutex<Vec<(String, PathBuf, Option<String>)>>,
     pub finalized: Mutex<Vec<Vec<MergedSummary>>>,
+    pub finalized_deselect: Mutex<Vec<Vec<String>>>,
     pub events: Mutex<Vec<String>>,
     pub active_builds: AtomicUsize,
     pub max_active_builds: AtomicUsize,
@@ -502,7 +503,7 @@ impl MergeProvider for MockMerger {
         &'a self,
         cpv: &'a str,
         _reason: &'a str,
-    ) -> BoxFuture<'a, Result<(), ExecError>> {
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let conc = self.trace.active_merges.fetch_add(1, Ordering::SeqCst) + 1;
             self.trace
@@ -516,16 +517,25 @@ impl MergeProvider for MockMerger {
                 .insert(cpv.to_owned(), active_b);
             self.trace.push(format!("unmerge:{cpv}"));
             self.trace.active_merges.fetch_sub(1, Ordering::SeqCst);
-            Ok(())
+            Ok(MergeOutcome {
+                elapsed_ms: 1,
+                notices: Vec::new(),
+            })
         })
     }
 
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],
+        deselect: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, ExecError>> {
         Box::pin(async move {
             self.trace.finalized.lock().unwrap().push(merged.to_vec());
+            self.trace
+                .finalized_deselect
+                .lock()
+                .unwrap()
+                .push(deselect.to_vec());
             self.trace.push("finalize_wave");
             Ok(self.finalize_notices.clone())
         })
