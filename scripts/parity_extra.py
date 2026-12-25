@@ -6,6 +6,10 @@ from pathlib import Path
 
 EMERGE_LINE_RE = re.compile(r"^\[(?P<kind>ebuild|binary|uninstall)[^\]]*\]\s+(?P<spec>\S+)(?P<rest>.*)$")
 USE_ATTR_RE = re.compile(r'\bUSE="([^"]*)"')
+_PMS_CPV_RE = re.compile(
+    r"^[A-Za-z0-9+_.-]+/[A-Za-z0-9+_][A-Za-z0-9+_.-]*-\d+(?:\.\d+)*[a-z]?(?:_(?:alpha|beta|pre|rc|p)\d*)*(?:-r\d+)?$"
+)
+_TRAILING_BUILD_ID_RE = re.compile(r"^(.+)-(\d+)$")
 DEPCLEAN_CP_RE = re.compile(r"^ ([a-zA-Z0-9+_.-]+/[a-zA-Z0-9+_.-]+)\s*$")
 DEPCLEAN_SEL_RE = re.compile(r"^\s+selected:\s+(.+?)\s*$")
 
@@ -35,24 +39,121 @@ def portage_nonroot_env() -> dict:
     return env
 
 
+def _strip_binary_build_id(cpv: str) -> str:
+    """Strip Portage's binpkg-multi-instance trailing -<BUILD_ID> suffix."""
+    if (m := _TRAILING_BUILD_ID_RE.match(cpv)) and _PMS_CPV_RE.match(m.group(1)):
+        return m.group(1)
+    return cpv
+
+
 def parse_emerge_pv(stdout: str):
     actions = {}
     for line in stdout.splitlines():
         if not (m := EMERGE_LINE_RE.match(line)):
             continue
+        kind = m.group("kind")
         spec, _, repo = m.group("spec").partition("::")
         cpv, _, slot_part = spec.partition(":")
+        if kind == "binary":
+            cpv = _strip_binary_build_id(cpv)
         en, dis = set(), set()
         if um := USE_ATTR_RE.search(m.group("rest")):
             for tok in (t.strip("()*%") for t in um.group(1).split()):
                 (dis if tok.startswith("-") else en).add(tok.lstrip("+-")) if tok else None
         actions[cpv] = {
+            "kind": kind,
             "slot": slot_part.split("/", 1)[0] if slot_part else "0",
             "repo": repo or None,
             "enabled": en,
             "disabled": dis,
         }
     return actions
+
+
+def parse_mortis_resolve(stdout: str):
+    actions = {}
+    for a in json.loads(stdout).get("actions", []):
+        raw_kind = a.get("kind", "ebuild")
+        kind = "binary" if raw_kind == "binpkg" else raw_kind
+        actions[a["cpv"]] = {
+            "kind": kind,
+            "slot": a["slot"],
+            "repo": a.get("repo"),
+            "enabled": {u["name"] for u in a.get("use_flags", []) if u.get("enabled")},
+            "disabled": {u["name"] for u in a.get("use_flags", []) if not u.get("enabled")},
+        }
+    return actions
+
+
+def diff_common_sat_actions(e_map: dict, m_map: dict, *, check_repo: bool = False) -> list[str]:
+    diffs = []
+    for cpv in sorted(set(e_map) & set(m_map)):
+        ea, ma = e_map[cpv], m_map[cpv]
+        if ea["kind"] != ma["kind"]:
+            diffs.append(f"{cpv} kind emerge={ea['kind']} mortis={ma['kind']}")
+        if ea["slot"] != ma["slot"]:
+            diffs.append(f"{cpv} slot emerge={ea['slot']} mortis={ma['slot']}")
+        if check_repo and ea["repo"] != ma["repo"]:
+            diffs.append(f"{cpv} repo emerge={ea['repo']} mortis={ma['repo']}")
+        w_en, w_dis = sorted(ea["enabled"] - ma["enabled"]), sorted(ea["disabled"] - ma["disabled"])
+        if w_en or w_dis:
+            diffs.append(f"{cpv} USE mismatch (missing_en={w_en}, missing_dis={w_dis})")
+    return diffs
+
+
+def compare_sat_case(
+    name: str,
+    emerge_cmd: list[str],
+    mortis_cmd: list[str],
+    *,
+    emerge_env: dict,
+    mortis_env: dict,
+    skip_uncached_fn=None,
+    check_repo: bool = False,
+) -> list[str]:
+    """Run emerge and mortis symmetrically and compare (cpv, kind, slot, USE[, repo])."""
+    t0 = time.monotonic()
+    pe = run_cmd(emerge_cmd, env=emerge_env)
+    t_e = time.monotonic() - t0
+    t1 = time.monotonic()
+    pm = run_cmd(mortis_cmd, env=mortis_env)
+    t_m = time.monotonic() - t1
+
+    if pe.returncode != pm.returncode:
+        e_tail = (pe.stderr or pe.stdout).strip().splitlines()[-4:]
+        m_tail = (pm.stderr or pm.stdout).strip().splitlines()[-4:]
+        msg = f"[{name}] exit code mismatch: emerge={pe.returncode} mortis={pm.returncode} (emerge={e_tail!r}, mortis={m_tail!r})"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    if pe.returncode != 0:
+        print(f"  [OK] {name}: both exited {pe.returncode} (emerge {t_e:.2f}s / mortis {t_m:.2f}s)")
+        return []
+
+    e_map = parse_emerge_pv(pe.stdout)
+    m_map = parse_mortis_resolve(pm.stdout)
+    only_e, only_m, skipped = sorted(set(e_map) - set(m_map)), sorted(set(m_map) - set(e_map)), []
+    if skip_uncached_fn is not None:
+        skipped = [f"{c}::{e_map[c]['repo']}" for c in only_e if skip_uncached_fn(c, e_map[c]["repo"])]
+        only_e = [c for c in only_e if not skip_uncached_fn(c, e_map[c]["repo"])]
+
+    diffs = (
+        ([f"only_emerge={only_e}"] if only_e else [])
+        + ([f"only_mortis={only_m}"] if only_m else [])
+        + diff_common_sat_actions(e_map, m_map, check_repo=check_repo)
+    )
+
+    note = f" (skipped uncached overlay: {', '.join(skipped)})" if skipped else ""
+    if diffs:
+        print(f"  [FAIL] {name}: {'; '.join(diffs)}")
+        return [f"[{name}] {'; '.join(diffs)}"]
+    n_bin = sum(1 for a in m_map.values() if a["kind"] == "binary")
+    n_un = sum(1 for a in m_map.values() if a["kind"] == "uninstall")
+    extra = (
+        f" [{n_bin} binary]" if n_bin else ""
+    ) + (f" [{n_un} uninstall]" if n_un else "")
+    sp = (t_e / t_m) if t_m > 0 else 0.0
+    print(f"  [OK] {name}: {len(m_map)} actions{extra} exact match (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x){note}")
+    return []
 
 
 def parse_emerge_pc(stdout: str) -> set[str]:
@@ -109,13 +210,13 @@ def run_uncached_overlay_sat(mortis_bin: Path, workdir: Path) -> list[str]:
     # Run mortis BEFORE emerge (wiping dep cache per check) so hydration is genuinely uncached.
     for label, extra in checks:
         shutil.rmtree(root / "var/cache/edb/dep", ignore_errors=True)
-        pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *extra], env=env)
+        pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--dynamic-deps=n", "--json", *extra], env=env)
         if pm.returncode != 0:
             msg = f"[{label}] mortis rc={pm.returncode}: {(pm.stderr or pm.stdout)[-400:]}"
             print(f"  [FAIL] {msg}")
             failures.append(msg)
         else:
-            mortis_maps.append((label, {a["cpv"]: (a["slot"], a.get("repo")) for a in json.loads(pm.stdout).get("actions", [])}))
+            mortis_maps.append((label, {c: (v["kind"], v["slot"], v["repo"]) for c, v in parse_mortis_resolve(pm.stdout).items()}))
     mp = Path("/etc/portage/make.profile")
     emerge_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", f"--config-root={cfg}"]
     if mp.exists() and mp.resolve().is_relative_to(Path("/var/db/repos/gentoo")):
@@ -125,7 +226,7 @@ def run_uncached_overlay_sat(mortis_bin: Path, workdir: Path) -> list[str]:
         msg = f"[H3-uncached-overlay] emerge failed rc={pe.returncode}: {(pe.stderr or pe.stdout)[-400:]}"
         print(f"  [FAIL] {msg}")
         return [*failures, msg]
-    e_norm = {c: (v["slot"], v["repo"]) for c, v in parse_emerge_pv(pe.stdout).items()}
+    e_norm = {c: (v["kind"], v["slot"], v["repo"]) for c, v in parse_emerge_pv(pe.stdout).items()}
     for label, m_map in mortis_maps:
         if m_map != e_norm:
             msg = f"[{label}] mismatch emerge={e_norm} mortis={m_map}"
@@ -211,38 +312,62 @@ def run_depclean_sat_parity(mortis_bin: Path) -> list[str]:
     return failures
 
 
-def _install_synthetic_vdb(root: Path, cat: str, pf: str, *, rdepend: str = "", counter: int = 1):
-    pn = pf.rsplit("-", 1)[0]
-    bin_path = root / "usr/bin" / pn
-    bin_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = f"#!/bin/sh\necho {pf}\n".encode()
-    bin_path.write_bytes(payload)
-    os.chmod(bin_path, 0o755)
-    md5 = hashlib.md5(payload).hexdigest()
-    mtime = int(bin_path.stat().st_mtime)
+def write_synthetic_vdb(
+    root: Path,
+    cat: str,
+    pf: str,
+    *,
+    slot: str = "0",
+    rdepend: str = "",
+    depend: str = "",
+    bdepend: str = "",
+    pdepend: str = "",
+    idepend: str = "",
+    use: str = "",
+    iuse: str = "",
+    repo: str = "parity-prune",
+    counter: int = 1,
+    with_bin: bool = True,
+):
+    pn = re.match(r"^(.*?)-\d", pf).group(1)
+    contents = ""
+    size = 0
+    if with_bin:
+        bin_path = root / "usr/bin" / pn
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = f"#!/bin/sh\necho {pf}\n".encode()
+        bin_path.write_bytes(payload)
+        os.chmod(bin_path, 0o755)
+        md5 = hashlib.md5(payload).hexdigest()
+        mtime = int(bin_path.stat().st_mtime)
+        size = len(payload)
+        contents = f"dir /usr\ndir /usr/bin\nobj /usr/bin/{pn} {md5} {mtime}"
     vdb = root / "var/db/pkg" / cat / pf
     vdb.mkdir(parents=True, exist_ok=True)
     fields = {
         "CATEGORY": cat,
         "PF": pf,
-        "SLOT": "0",
+        "SLOT": slot,
         "EAPI": "8",
         "DEFINED_PHASES": "-",
         "RDEPEND": rdepend,
-        "DEPEND": "",
-        "BDEPEND": "",
-        "PDEPEND": "",
-        "IDEPEND": "",
-        "USE": "",
-        "IUSE": "",
+        "DEPEND": depend,
+        "BDEPEND": bdepend,
+        "PDEPEND": pdepend,
+        "IDEPEND": idepend,
+        "USE": use,
+        "IUSE": iuse,
         "COUNTER": str(counter),
-        "SIZE": str(len(payload)),
-        "repository": "parity-prune",
-        "CONTENTS": f"dir /usr\ndir /usr/bin\nobj /usr/bin/{pn} {md5} {mtime}",
-        f"{pf}.ebuild": 'EAPI=8\nSLOT="0"\nKEYWORDS="amd64 arm64"',
+        "SIZE": str(size),
+        "repository": repo,
+        "CONTENTS": contents,
+        f"{pf}.ebuild": f'EAPI=8\nSLOT="{slot}"\nKEYWORDS="amd64 arm64"',
     }
     for k, v in fields.items():
         (vdb / k).write_text(f"{v}\n" if v else "")
+
+
+_install_synthetic_vdb = write_synthetic_vdb
 
 
 def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:

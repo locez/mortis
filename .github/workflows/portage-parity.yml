@@ -13,7 +13,7 @@ on:
     branches: [main]
     paths:
       - crates/**
-      - scripts/portage-parity.py
+      - scripts/*.py
       - .github/workflows/portage-parity.yml
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
   parity:
     name: Gentoo stage3 Portage differential parity
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     container:
       image: gentoo/stage3:latest
     env:

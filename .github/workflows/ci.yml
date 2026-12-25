@@ -52,9 +52,7 @@ jobs:
           python3 -m py_compile \
             crates/mortis-exec/src/merge_helper.py \
             crates/mortis/src/probe.py \
-            scripts/portage-parity.py \
-            scripts/parity_extra.py \
-            scripts/check-cooldown.py
+            scripts/*.py
 
   cooldown:
     name: Dependency cooldown gate

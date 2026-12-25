@@ -5,12 +5,13 @@ Runs read-only SAT checks against the host/container Portage tree and isolated
 merge parity checks inside temporary merged-usr roots under /tmp (never touches /).
 """
 
-import argparse, hashlib, io, json, os, re, shutil, stat, struct, subprocess, sys
-import tarfile, tempfile, time, urllib.error, urllib.request
+import argparse, hashlib, http.server, io, json, os, re, shutil, stat, struct, subprocess, sys
+import tarfile, tempfile, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parity_extra import (
+    compare_sat_case,
     parse_emerge_pv,
     portage_nonroot_env,
     run_cmd,
@@ -19,6 +20,7 @@ from parity_extra import (
     run_uncached_overlay_sat,
     setup_hook_overlay,
 )
+from parity_matrix import run_matrix_suite
 
 DEFAULT_BINHOST = "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64"
 USER_AGENT = "mortis-portage-parity/1 (https://github.com/locez/mortis)"
@@ -88,67 +90,277 @@ def is_uncached_overlay_cpv(cpv: str, repo: str | None, locs: dict) -> bool:
     )
 
 
-def run_sat_suite(mortis_bin: Path, strict_overlays: bool, workdir: Path) -> list[str]:
+# Cross-ecosystem real-package pools (autotools/C, meson/glib/gui, cmake, python, perl, rust/cli/editors).
+# Filtered dynamically against /var/db/repos/gentoo and /var/db/pkg so Tier 1 adapts cleanly to stage3 & desktop hosts.
+LIVE_ECOSYSTEM_POOLS = (
+    ("gui-meson", ("x11-libs/libnotify", "x11-libs/cairo", "media-libs/harfbuzz", "dev-libs/glib", "dev-build/meson")),
+    ("cmake", ("dev-build/cmake", "net-dns/c-ares", "dev-libs/json-c")),
+    ("python", ("dev-python/requests", "dev-python/pip", "dev-python/packaging", "dev-lang/python")),
+    ("perl", ("dev-perl/HTML-Parser", "dev-perl/URI", "dev-lang/perl")),
+    ("rust-cli", ("sys-apps/ripgrep", "sys-apps/fd", "dev-vcs/git", "app-editors/vim", "app-misc/tmux", "app-misc/jq")),
+    ("core-c", ("net-misc/curl", "net-misc/openssh", "dev-libs/openssl", "dev-libs/libxml2", "app-arch/zstd", "dev-libs/expat")),
+)
+LIVE_UNINSTALLED_CANDIDATES = (
+    "dev-python/pip",
+    "dev-vcs/git",
+    "dev-build/cmake",
+    "dev-build/meson",
+    "app-editors/vim",
+    "net-misc/curl",
+    "app-editors/nano",
+    "app-misc/screen",
+    "app-misc/jq",
+    "net-misc/wget",
+    "sys-process/htop",
+)
+
+
+def _repo_has_pkg(cp: str, repo_root: Path = Path("/var/db/repos/gentoo")) -> bool:
+    cat, pn = cp.split("/", 1)
+    pkg_dir = repo_root / cat / pn
+    return pkg_dir.is_dir() and any(pkg_dir.glob("*.ebuild"))
+
+
+def _vdb_installed_pfs(cp: str, vdb_root: Path = Path("/var/db/pkg")) -> list[str]:
+    cat, pn = cp.split("/", 1)
+    cat_dir = vdb_root / cat
+    if not cat_dir.is_dir():
+        return []
+    prefix = f"{pn}-"
+    return sorted(
+        p.name for p in cat_dir.iterdir()
+        if p.is_dir() and p.name.startswith(prefix) and len(p.name) > len(prefix) and p.name[len(prefix)].isdigit()
+    )
+
+
+def _pick_live_pkg_scenarios() -> list[tuple[str, list[str], dict]]:
+    eco_inst: dict[str, list[str]] = {}
+    all_inst: list[str] = []
+    for eco, cands in LIVE_ECOSYSTEM_POOLS:
+        picks = [cp for cp in cands if _repo_has_pkg(cp) and _vdb_installed_pfs(cp)]
+        if picks:
+            eco_inst[eco] = picks
+            all_inst.extend(cp for cp in picks if cp not in all_inst)
+    uninstalled = [cp for cp in LIVE_UNINSTALLED_CANDIDATES if _repo_has_pkg(cp) and not _vdb_installed_pfs(cp)]
+    out: list[tuple[str, list[str], dict]] = []
+
+    if all_inst:
+        pick = lambda idx: all_inst[idx % len(all_inst)]
+        p0, p1, p2, p3, p4, p5 = (pick(i) for i in range(6))
+        out.extend([
+            (f"pkg-bare-dyn-n-{p0.split('/')[1]}", ["--dynamic-deps=n", p0], {}),
+            (f"pkg-bare-dyn-y-{p0.split('/')[1]}", ["--dynamic-deps=y", p0], {}),
+            (f"pkg-1-dyn-n-{p1.split('/')[1]}", ["-1", "--dynamic-deps=n", p1], {}),
+            (f"pkg-1-dyn-y-{p1.split('/')[1]}", ["-1", "--dynamic-deps=y", p1], {}),
+            (f"pkg-u1-dyn-n-{p2.split('/')[1]}", ["-u1", "--dynamic-deps=n", p2], {}),
+            (f"pkg-u1-dyn-y-{p2.split('/')[1]}", ["-u1", "--dynamic-deps=y", p2], {}),
+            (f"pkg-uDN1-dyn-n-{p3.split('/')[1]}", ["-uDN1", "--dynamic-deps=n", p3], {}),
+            (f"pkg-uDN1-dyn-y-{p3.split('/')[1]}", ["-uDN1", "--dynamic-deps=y", p3], {}),
+            (f"pkg-uDU1-dyn-n-{p4.split('/')[1]}", ["-uDU1", "--dynamic-deps=n", p4], {}),
+            (f"pkg-uDU1-dyn-y-{p4.split('/')[1]}", ["-uDU1", "--dynamic-deps=y", p4], {}),
+            (f"pkg-noreplace-inst-{p5.split('/')[1]}", ["-n", "--dynamic-deps=n", p5], {}),
+            (f"pkg-1-bdeps-y-{p4.split('/')[1]}", ["-1", "--with-bdeps=y", "--dynamic-deps=n", p4], {}),
+            (f"pkg-1-bdeps-n-{p1.split('/')[1]}", ["-1", "--with-bdeps=n", "--dynamic-deps=n", p1], {}),
+        ])
+        # One representative per active ecosystem (autotools/C, meson/gui, cmake, python, perl, rust/cli).
+        eco_reps = [picks[0] for picks in eco_inst.values()]
+        for eco, picks in eco_inst.items():
+            rep = picks[0]
+            out.append((f"eco-{eco}-uDN1-n-{rep.split('/')[1]}", ["-uDN1", "--dynamic-deps=n", rep], {}))
+        # Multi-target non-deep & deep batches across ecosystems (matching multi-pkg weave workflows).
+        if len(eco_reps) >= 2:
+            batch3 = eco_reps[:3]
+            out.extend([
+                ("pkg-batch3-nondeep-dyn-n", ["-1", "--dynamic-deps=n", *batch3], {}),
+                ("pkg-batch3-nondeep-dyn-y", ["-1", "--dynamic-deps=y", *batch3], {}),
+                ("pkg-batch3-uD1-dyn-n", ["-uD1", "--dynamic-deps=n", *batch3], {}),
+                ("pkg-batch3-uDU1-dyn-y", ["-uDU1", "--dynamic-deps=y", *batch3], {}),
+            ])
+        if len(eco_reps) >= 4:
+            batch5 = eco_reps[:5]
+            out.extend([
+                ("pkg-batch5-eco-dyn-n", ["-1", "--dynamic-deps=n", *batch5], {}),
+                ("pkg-batch5-eco-dyn-y", ["-1", "--dynamic-deps=y", *batch5], {}),
+            ])
+
+    for idx, upkg in enumerate(uninstalled[:3]):
+        slug = upkg.split("/")[1]
+        out.append((f"pkg-uninst-1-dyn-n-{slug}", ["-1", "--dynamic-deps=n", upkg], {}))
+        if idx == 0:
+            out.append((f"pkg-uninst-1-dyn-y-{slug}", ["-1", "--dynamic-deps=y", upkg], {}))
+            out.append((f"pkg-uninst-noreplace-{slug}", ["-n", "--dynamic-deps=n", upkg], {}))
+    if len(uninstalled) >= 2:
+        out.append(("pkg-uninst-batch-dyn-n", ["-1", "--dynamic-deps=n", *uninstalled[:3]], {}))
+
+    if _repo_has_pkg("dev-libs/expat"):
+        out.append(("leaf-expat-use-env", ["-1", "--dynamic-deps=n", "dev-libs/expat"], {"USE": "examples"}))
+    for leaf in ("app-arch/zstd", "dev-libs/expat"):
+        if _repo_has_pkg(leaf):
+            out.append((f"leaf-emptytree-{leaf.split('/')[1]}", ["-e", "-1", "--dynamic-deps=n", leaf], {}))
+            break
+    return out
+
+
+def _run_live_binhost_sat(
+    mortis_bin: Path, binhost: str, workdir: Path, skip_uncached_fn
+) -> list[str]:
+    print(f"--- Suite 1b: Live Binhost SAT Parity ({binhost}) ---")
+    cache_dir = workdir / "cache"
+    idx_path = cache_dir / "Packages"
+    try:
+        fetch_url(f"{binhost.rstrip('/')}/Packages", idx_path)
+    except Exception as exc:
+        msg = f"[live-binhost-fetch] failed to fetch {binhost}/Packages: {exc}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+
+    sat_bin = workdir / "sat_binhost"
+    shutil.rmtree(sat_bin, ignore_errors=True)
+    cfg, loc_dir, srv_dir, pkgdir = sat_bin / "cfg", sat_bin / "loc", sat_bin / "srv", sat_bin / "pkgdir"
+    for d in (cfg / "etc/portage", loc_dir, srv_dir, pkgdir):
+        d.mkdir(parents=True, exist_ok=True)
+    for item in Path("/etc/portage").iterdir():
+        if item.name not in ("binrepos.conf", "make.conf"):
+            os.symlink(item, cfg / "etc/portage" / item.name)
+    raw_index = idx_path.read_text(errors="replace")
+    (srv_dir / "Packages").write_text(raw_index)
+    (loc_dir / "Packages").write_text(raw_index)
+
+    # Pick real packages present in both the Gentoo repo and the binhost Packages index.
+    by_cp = {}
+    for st in parse_packages_index(raw_index):
+        by_cp.setdefault(cpv_to_cp(st["CPV"]), []).append(st)
+    avail = [
+        cp for cp in (
+            "dev-libs/expat", "app-arch/zstd", "sys-libs/zlib", "net-misc/curl",
+            "dev-vcs/git", "app-editors/vim", "dev-build/cmake", "app-misc/jq",
+        )
+        if cp in by_cp and _repo_has_pkg(cp)
+    ]
+
+    # Build a small local PKGDIR catalog from the real binhost entries (dummy .gpkg.tar files for -k/-K SAT).
+    local_blocks = []
+    for cp in avail[:3]:
+        entry = dict(by_cp[cp][-1])
+        cpv, bid = entry["CPV"], entry.get("BUILD_ID", "1")
+        rel = Path(cp) / f"{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
+        dest = pkgdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = f"live-sat-dummy:{cpv}\n".encode()
+        dest.write_bytes(payload)
+        st = dest.stat()
+        entry["PATH"] = rel.as_posix()
+        entry["SIZE"] = str(st.st_size)
+        entry["MD5"] = hashlib.md5(payload).hexdigest()
+        entry["SHA1"] = hashlib.sha1(payload).hexdigest()
+        entry["MTIME"] = str(int(st.st_mtime))
+        local_blocks.append("\n".join(f"{k}: {v}" for k, v in entry.items()))
+    (pkgdir / "Packages").write_text(
+        f"VERSION: 0\nTIMESTAMP: 1700000000\nPACKAGES: {len(local_blocks)}\n\n" + "\n\n".join(local_blocks) + "\n"
+    )
+
+    class _BinHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(srv_dir), **kwargs)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BinHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        orig_mc = Path("/etc/portage/make.conf").read_text() if Path("/etc/portage/make.conf").is_file() else ""
+        (cfg / "etc/portage/make.conf").write_text(
+            orig_mc
+            + f'\nPKGDIR="{pkgdir}"\nPORTAGE_BINHOST=""\n'
+            + 'FEATURES="${FEATURES} -news -binpkg-request-signature binpkg-ignore-signature"\n'
+        )
+        (cfg / "etc/portage/binrepos.conf").write_text(
+            f"[parity-binhost]\npriority = 99\nsync-uri = http://127.0.0.1:{port}/\n"
+            f"location = {loc_dir}\nverify-signature = false\n"
+        )
+        env = {**os.environ, **portage_nonroot_env()}
+        emerge_env = {**env, "FEATURES": f"{env.get('FEATURES', '')} -news".strip()}
+        cases = [
+            ("binhost-world-uDNk-dyn-n", ["-uDNk", "--dynamic-deps=n", "@world"]),
+            ("binhost-world-uDNk-dyn-y", ["-uDNk", "--dynamic-deps=y", "@world"]),
+            ("binhost-world-uDNg-dyn-n", ["-uDNg", "--dynamic-deps=n", "@world"]),
+            ("binhost-world-uDNg-dyn-y", ["-uDNg", "--dynamic-deps=y", "@world"]),
+            ("binhost-world-uDNg-bdeps-y", ["-uDNg", "--with-bdeps=y", "--dynamic-deps=n", "@world"]),
+            ("binhost-world-uDNG-dyn-n", ["-uDNG", "--dynamic-deps=n", "@world"]),
+        ]
+        for idx, cp in enumerate(avail[:3]):
+            slug = cp.split("/")[1]
+            cases.extend([
+                (f"binhost-1k-use-n-{slug}", ["-1k", "--binpkg-respect-use=n", "--dynamic-deps=n", cp]),
+                (f"binhost-1g-use-y-{slug}", ["-1g", "--binpkg-respect-use=y", "--dynamic-deps=n", cp]),
+                (f"binhost-1g-use-n-{slug}", ["-1g", "--binpkg-respect-use=n", "--dynamic-deps=n", cp]),
+                (f"binhost-1G-use-n-{slug}", ["-1G", "--binpkg-respect-use=n", "--dynamic-deps=n", cp]),
+            ])
+            if idx == 0:
+                cases.append((f"binhost-1K-use-n-{slug}", ["-1K", "--binpkg-respect-use=n", "--dynamic-deps=n", cp]))
+        failures = []
+        for name, flags in cases:
+            e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "--config-root", str(cfg), *flags]
+            m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--config-root", str(cfg), "--json", *flags]
+            failures.extend(
+                compare_sat_case(
+                    name,
+                    e_cmd,
+                    m_cmd,
+                    emerge_env=emerge_env,
+                    mortis_env=env,
+                    skip_uncached_fn=skip_uncached_fn,
+                )
+            )
+        return failures
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def run_sat_suite(
+    mortis_bin: Path,
+    strict_overlays: bool,
+    workdir: Path,
+    binhost: str = "",
+    no_real_binpkgs: bool = False,
+) -> list[str]:
     print("=== Suite 1: Live SAT Solver Parity (emerge -pv vs mortis resolve --json) ===")
     locs = repo_locations()
+    skip_fn = None if strict_overlays else (lambda cpv, repo: is_uncached_overlay_cpv(cpv, repo, locs))
     scenarios = [
-        ("world-uDN", ["-uDN", "@world"], {}),
-        ("world-uD-changed-use", ["-uD", "--changed-use", "@world"], {}),
-        ("world-bdeps-y", ["--with-bdeps=y", "-uDN", "@world"], {}),
-        ("world-bdeps-n", ["--with-bdeps=n", "-uDN", "@world"], {}),
-        ("leaf-expat", ["-1", "dev-libs/expat"], {}),
-        ("leaf-zstd", ["-1", "app-arch/zstd"], {}),
-        ("leaf-expat-use-env", ["-1", "dev-libs/expat"], {"USE": "examples"}),
+        ("world-uDN-dyn-n", ["-uDN", "--dynamic-deps=n", "@world"], {}),
+        ("world-uDN-dyn-y", ["-uDN", "--dynamic-deps=y", "@world"], {}),
+        ("world-uDU-dyn-n", ["-uDU", "--dynamic-deps=n", "@world"], {}),
+        ("world-uDU-dyn-y", ["-uDU", "--dynamic-deps=y", "@world"], {}),
+        ("world-u-dyn-n", ["-u", "--dynamic-deps=n", "@world"], {}),
+        ("world-u-dyn-y", ["-u", "--dynamic-deps=y", "@world"], {}),
+        ("world-bdeps-y-dyn-n", ["--with-bdeps=y", "-uDN", "--dynamic-deps=n", "@world"], {}),
+        ("world-bdeps-y-dyn-y", ["--with-bdeps=y", "-uDN", "--dynamic-deps=y", "@world"], {}),
+        ("world-bdeps-n-dyn-n", ["--with-bdeps=n", "-uDN", "--dynamic-deps=n", "@world"], {}),
+        ("world-bdeps-n-dyn-y", ["--with-bdeps=n", "-uDN", "--dynamic-deps=y", "@world"], {}),
+        *_pick_live_pkg_scenarios(),
     ]
     failures = []
     for name, flags, extra_env in scenarios:
         env = {**os.environ, **extra_env}
         emerge_env = {**env, "FEATURES": f"{env.get('FEATURES', '')} -news".strip()}
-        t0 = time.monotonic()
-        pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", *flags], env=emerge_env)
-        t_e = time.monotonic() - t0
-        t1 = time.monotonic()
-        pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags], env=env)
-        t_m = time.monotonic() - t1
-        if pe.returncode != pm.returncode:
-            e_tail = (pe.stderr or pe.stdout).strip().splitlines()[-3:]
-            m_tail = (pm.stderr or pm.stdout).strip().splitlines()[-3:]
-            msg = f"[{name}] exit code mismatch: emerge={pe.returncode} mortis={pm.returncode} (emerge={e_tail!r}, mortis={m_tail!r})"
-            print(f"  [FAIL] {msg}")
-            failures.append(msg)
-            continue
-        if pe.returncode != 0:
-            print(f"  [OK] {name}: both exited {pe.returncode} (emerge {t_e:.2f}s / mortis {t_m:.2f}s)")
-            continue
-        e_map = parse_emerge_pv(pe.stdout)
-        m_map = {
-            a["cpv"]: {
-                "slot": a["slot"],
-                "enabled": {u["name"] for u in a.get("use_flags", []) if u.get("enabled")},
-                "disabled": {u["name"] for u in a.get("use_flags", []) if not u.get("enabled")},
-            }
-            for a in json.loads(pm.stdout).get("actions", [])
-        }
-        only_e, only_m, skipped = sorted(set(e_map) - set(m_map)), sorted(set(m_map) - set(e_map)), []
-        if not strict_overlays:
-            skipped = [f"{c}::{e_map[c]['repo']}" for c in only_e if is_uncached_overlay_cpv(c, e_map[c]["repo"], locs)]
-            only_e = [c for c in only_e if not is_uncached_overlay_cpv(c, e_map[c]["repo"], locs)]
-
-        diffs = ([f"only_emerge={only_e}"] if only_e else []) + ([f"only_mortis={only_m}"] if only_m else [])
-        for cpv in sorted(set(e_map) & set(m_map)):
-            if e_map[cpv]["slot"] != m_map[cpv]["slot"]:
-                diffs.append(f"{cpv} slot emerge={e_map[cpv]['slot']} mortis={m_map[cpv]['slot']}")
-            w_en, w_dis = sorted(e_map[cpv]["enabled"] - m_map[cpv]["enabled"]), sorted(e_map[cpv]["disabled"] - m_map[cpv]["disabled"])
-            if w_en or w_dis:
-                diffs.append(f"{cpv} USE mismatch (missing_en={w_en}, missing_dis={w_dis})")
-
-        note = f" (skipped uncached overlay: {', '.join(skipped)})" if skipped else ""
-        if diffs:
-            print(f"  [FAIL] {name}: {'; '.join(diffs)}")
-            failures.append(f"[{name}] {'; '.join(diffs)}")
-        else:
-            sp = (t_e / t_m) if t_m > 0 else 0.0
-            print(f"  [OK] {name}: {len(m_map)} actions exact match (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x){note}")
+        e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
+        m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags]
+        failures.extend(
+            compare_sat_case(
+                name,
+                e_cmd,
+                m_cmd,
+                emerge_env=emerge_env,
+                mortis_env=env,
+                skip_uncached_fn=skip_fn,
+            )
+        )
+    if binhost and not no_real_binpkgs:
+        failures.extend(_run_live_binhost_sat(mortis_bin, binhost, workdir, skip_fn))
     failures.extend(run_uncached_overlay_sat(mortis_bin, workdir))
     failures.extend(run_depclean_sat_parity(mortis_bin))
     return failures
@@ -620,7 +832,7 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
-    ap.add_argument("--suite", choices=("sat", "merge", "depclean", "all"), default="all")
+    ap.add_argument("--suite", choices=("sat", "matrix", "merge", "depclean", "all"), default="all")
     ap.add_argument("--binhost", default=DEFAULT_BINHOST)
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--keep", action="store_true", help="keep workdir after completion")
@@ -638,7 +850,9 @@ def main():
     failures = []
     try:
         if args.suite in ("sat", "all"):
-            failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir))
+            failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir, args.binhost, args.no_real_binpkgs))
+        if args.suite in ("matrix", "all"):
+            failures.extend(run_matrix_suite(mortis_bin, workdir))
         if args.suite in ("merge", "all"):
             failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir, args.no_real_binpkgs))
         if args.suite == "depclean":
