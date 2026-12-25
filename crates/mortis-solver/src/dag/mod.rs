@@ -216,6 +216,15 @@ pub(crate) fn order_plan(
             ),
             SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => (Vec::new(), None),
         };
+        let (binhost, is_remote_binpkg) = match *entry {
+            SolvableEntry::Binpkg { binpkg_idx, .. } => {
+                let pkg = &data.binpkgs.packages[binpkg_idx];
+                (pkg.binhost.clone(), pkg.is_remote)
+            }
+            SolvableEntry::Ebuild { .. }
+            | SolvableEntry::Vdb { .. }
+            | SolvableEntry::AnyOfBranch { .. } => (None, false),
+        };
         let download_size =
             estimate_download_size(provider, entry, &meta.eff_use.enabled, &mut manifest_sizes);
 
@@ -228,6 +237,8 @@ pub(crate) fn order_plan(
             slot: meta.slot.slot.clone(),
             subslot: meta.slot.subslot.clone(),
             repo: repo_opt,
+            binhost,
+            is_remote_binpkg,
             build_id: meta.build_id,
             use_flags,
             download_size,
@@ -614,6 +625,8 @@ fn ensure_uninstall_node(
                 slot: vdb.slot.slot.clone(),
                 subslot: vdb.slot.subslot.clone(),
                 repo: repo_opt,
+                binhost: None,
+                is_remote_binpkg: false,
                 build_id: vdb.build_id,
                 use_flags: Vec::new(),
                 download_size: 0,

@@ -19,3 +19,4 @@ mortis-pms.workspace = true
 mortis-plan.workspace = true
 mortis-store.workspace = true
 resolvo.workspace = true
+serde.workspace = true

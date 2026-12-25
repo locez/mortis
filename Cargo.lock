@@ -1307,6 +1307,7 @@ dependencies = [
  "mortis-pms",
  "mortis-store",
  "resolvo",
+ "serde",
 ]
 
 [[package]]

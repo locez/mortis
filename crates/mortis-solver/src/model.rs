@@ -21,6 +21,19 @@ pub(crate) enum DepClass {
     Pdepend,
 }
 
+impl DepClass {
+    /// Canonical uppercase PMS variable name (`"RDEPEND"`, `"DEPEND"`, etc.).
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bdepend => "BDEPEND",
+            Self::Depend => "DEPEND",
+            Self::Idepend => "IDEPEND",
+            Self::Rdepend => "RDEPEND",
+            Self::Pdepend => "PDEPEND",
+        }
+    }
+}
+
 /// One USE dependency grounded against the parent's fixed effective USE state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct GroundedUseDep {
@@ -381,6 +394,58 @@ pub(crate) enum ExclusionTag {
         /// Parse error description.
         detail: String,
     },
+}
+
+impl ExclusionTag {
+    /// Selects the single host-`ARCH`-relevant keyword token to suggest for a
+    /// [`ExclusionTag::Keyword`] exclusion (`~<arch>`, `<arch>`, or `**` for
+    /// live/unkeyworded or foreign-arch ebuilds).
+    pub(crate) fn host_keyword_for(missing: &[String], host_arch: Option<&str>) -> (String, bool) {
+        if missing.iter().any(|k| k == "**") {
+            return ("**".to_owned(), true);
+        }
+        if let Some(arch) = host_arch.filter(|a| !a.is_empty()) {
+            let tilde = format!("~{arch}");
+            if missing.iter().any(|k| k == &tilde) {
+                return (tilde, false);
+            }
+            if missing.iter().any(|k| k == arch) {
+                return (arch.to_owned(), false);
+            }
+            return ("**".to_owned(), true);
+        }
+        if let [only] = missing {
+            return (only.clone(), only == "**");
+        }
+        ("**".to_owned(), true)
+    }
+
+    /// Formats this exclusion tag for human-readable conflict output, filtering
+    /// noisy multi-arch keyword lists down to the host `ARCH` when known.
+    pub(crate) fn display_for_arch(&self, host_arch: Option<&str>) -> String {
+        match self {
+            Self::Keyword { missing } => {
+                if missing.iter().any(|k| k == "**") {
+                    return "missing keyword (**)".to_owned();
+                }
+                if let Some(arch) = host_arch.filter(|a| !a.is_empty()) {
+                    let tilde = format!("~{arch}");
+                    if missing.iter().any(|k| k == &tilde) {
+                        return format!("missing keyword ({tilde})");
+                    }
+                    if missing.iter().any(|k| k == arch) {
+                        return format!("missing keyword ({arch})");
+                    }
+                    return format!(
+                        "missing keyword for {arch} (available: {})",
+                        missing.join(", ")
+                    );
+                }
+                format!("missing keyword ({})", missing.join(", "))
+            }
+            other => other.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for ExclusionTag {

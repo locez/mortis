@@ -9,6 +9,7 @@ use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableI
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr};
+use crate::target::{TargetError, format_set_did_you_mean, resolve_solver_target};
 
 impl PortageProvider<'_> {
     pub(super) fn expand_set(
@@ -16,7 +17,7 @@ impl PortageProvider<'_> {
         name: &str,
         visited: &mut HashSet<String>,
         out: &mut Vec<(DepAtom, bool)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TargetError> {
         if !visited.insert(name.to_owned()) {
             return Ok(());
         }
@@ -102,43 +103,24 @@ impl PortageProvider<'_> {
                         }
                     }
                 } else {
-                    return Err(format!("unknown package set '@{other}'"));
+                    let mut hints = Vec::new();
+                    if let Some(dym) = format_set_did_you_mean(&self.data.config, other) {
+                        hints.push(dym);
+                    }
+                    return Err(TargetError {
+                        summary: format!("unknown package set '@{other}'"),
+                        explanation: String::new(),
+                        hints,
+                    });
                 }
             }
         }
         Ok(())
     }
 
-    pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, String> {
-        if let Ok(atom) = raw.parse::<DepAtom>() {
-            return Ok(atom);
-        }
-        if !raw.contains('/') {
-            let mut matches: BTreeSet<Cpn> = BTreeSet::new();
-            for cpn in self.state.borrow().known_slots.keys() {
-                if cpn.package == raw {
-                    matches.insert(cpn.clone());
-                }
-            }
-            match matches.len() {
-                1 => {
-                    let cpn = matches.into_iter().next().unwrap();
-                    return cpn
-                        .to_string()
-                        .parse::<DepAtom>()
-                        .map_err(|e| format!("invalid target '{raw}': {e}"));
-                }
-                0 => return Err(format!("no package matching target '{raw}'")),
-                _ => {
-                    let list: Vec<String> = matches.into_iter().map(|c| c.to_string()).collect();
-                    return Err(format!(
-                        "ambiguous target '{raw}': matches {}",
-                        list.join(", ")
-                    ));
-                }
-            }
-        }
-        Err(format!("invalid package atom '{raw}'"))
+    pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, TargetError> {
+        let st = self.state.borrow();
+        resolve_solver_target(self.data, st.known_slots.keys(), raw)
     }
 
     pub(super) fn is_provided(&self, atom: &DepAtom) -> bool {
@@ -392,7 +374,7 @@ impl PortageProvider<'_> {
             let label = if labels.len() == 1 {
                 labels.pop().unwrap()
             } else {
-                format!("( {} )", labels.join(" & "))
+                format!("({})", labels.join(" + "))
             };
             built.push((items, label));
         }

@@ -197,6 +197,10 @@ pub(crate) struct InternArena {
     /// `StringId -> (ExclusionTag, formatted text)`.
     pub(crate) exclusions: Vec<(ExclusionTag, String)>,
     excl_index: HashMap<ExclusionTag, StringId>,
+
+    /// Host `ARCH` (e.g. `"amd64"`) used to filter noisy multi-arch keyword
+    /// exclusions in conflict explanations.
+    pub(crate) host_arch: Option<String>,
 }
 
 impl InternArena {
@@ -231,12 +235,12 @@ impl InternArena {
         self.name_index.insert(key, name);
 
         let label = format!(
-            "|| ( {} )",
+            "one of ({})",
             branches
                 .iter()
                 .map(|(_, l)| l.as_str())
                 .collect::<Vec<_>>()
-                .join(" | ")
+                .join(" or ")
         );
         let mut branch_ids = Vec::with_capacity(branches.len());
         for (branch_idx, (items, b_label)) in branches.into_iter().enumerate() {
@@ -296,7 +300,7 @@ impl InternArena {
         if let Some(&id) = self.excl_index.get(&tag) {
             return id;
         }
-        let text = tag.to_string();
+        let text = tag.display_for_arch(self.host_arch.as_deref());
         let id = StringId::from_index(self.exclusions.len());
         self.exclusions.push((tag.clone(), text));
         self.excl_index.insert(tag, id);
@@ -319,9 +323,30 @@ impl InternArena {
             VersionSetKey::AnyOfAll { .. } => String::new(),
             VersionSetKey::NotSubslot {
                 excluded_subslot, ..
-            } => format!("subslot != {excluded_subslot}"),
+            } => format!("sub-slot changes from {excluded_subslot}"),
             VersionSetKey::AnyInSlot { .. } => "*".to_owned(),
-            VersionSetKey::PinBranches { .. } => "(preferred branch)".to_owned(),
+            VersionSetKey::PinBranches { allowed, .. } => {
+                if allowed
+                    .iter()
+                    .all(|sid| matches!(self.solvables[sid.to_index()], SolvableEntry::Vdb { .. }))
+                    && !allowed.is_empty()
+                {
+                    "installed package".to_owned()
+                } else {
+                    let labels: Vec<&str> = allowed
+                        .iter()
+                        .filter_map(|sid| match &self.solvables[sid.to_index()] {
+                            SolvableEntry::AnyOfBranch { label, .. } => Some(label.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if !labels.is_empty() && labels.len() <= 2 {
+                        format!("preferred alternative: {}", labels.join(" or "))
+                    } else {
+                        "preferred alternative".to_owned()
+                    }
+                }
+            }
         }
     }
 }

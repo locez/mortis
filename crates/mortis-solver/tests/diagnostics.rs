@@ -8,8 +8,10 @@ mod common;
 use std::path::PathBuf;
 
 use common::{EcoBuilder, req};
-use mortis_plan::{ActionKind, ChangeKind, DepEdgeKind, KeywordTag, ResolveStatus};
-use mortis_solver::Engine;
+use mortis_plan::{
+    ActionKind, ChangeKind, ConfigFixHint, ConflictReason, DepEdgeKind, KeywordTag, ResolveStatus,
+};
+use mortis_solver::{Engine, canonicalize_target};
 
 #[test]
 fn keyword_tag_priority_unmasked_missing_testing_and_accepted() {
@@ -455,4 +457,378 @@ fn preserved_rebuild_error_warns_lazily_only_when_set_queried() {
     let ws_selected = Engine::resolve_loaded(&ws_data, &req(&["@selected"]));
     assert_eq!(ws_selected.status, ResolveStatus::Resolved);
     assert_eq!(ws_selected.warnings, [err_msg]);
+}
+
+#[test]
+fn planned_action_populates_binhost_and_is_remote_binpkg_provenance() {
+    let mut eco = EcoBuilder::new();
+    eco.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "gentoobinhost".into(),
+            sync_uri: "https://binhost.example/amd64".into(),
+            location: None,
+            priority: 10,
+            verify_signature: None,
+            frozen: false,
+        });
+    eco.vdb("app-misc/blocked-1.0");
+    eco.repo("app-misc/src-only-1.0");
+    eco.binpkg("app-misc/local-bin-1.0", 1);
+    eco.binpkg("app-misc/remote-bin-1.0", 2).remote(
+        "gentoobinhost",
+        "https://binhost.example/amd64",
+        None,
+    );
+    eco.repo("app-misc/blocker-owner-1.0")
+        .rdepend("!app-misc/blocked");
+
+    let mut r = req(&[
+        "app-misc/src-only",
+        "app-misc/local-bin",
+        "app-misc/remote-bin",
+        "app-misc/blocker-owner",
+    ]);
+    r.usepkg = true;
+    r.getbinpkg = true;
+
+    let plan = Engine::resolve_loaded(&eco.build(), &r);
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+
+    let act = |cpv: &str| plan.actions.iter().find(|a| a.cpv == cpv).unwrap();
+
+    let remote = act("app-misc/remote-bin-1.0");
+    assert_eq!(remote.kind, ActionKind::Binpkg);
+    assert_eq!(remote.binhost.as_deref(), Some("gentoobinhost"));
+    assert!(remote.is_remote_binpkg);
+
+    let local = act("app-misc/local-bin-1.0");
+    assert_eq!(local.kind, ActionKind::Binpkg);
+    assert_eq!(local.binhost, None);
+    assert!(!local.is_remote_binpkg);
+
+    let src = act("app-misc/src-only-1.0");
+    assert_eq!(src.kind, ActionKind::Ebuild);
+    assert_eq!(src.binhost, None);
+    assert!(!src.is_remote_binpkg);
+
+    let uninst = act("app-misc/blocked-1.0");
+    assert_eq!(uninst.kind, ActionKind::Uninstall);
+    assert_eq!(uninst.binhost, None);
+    assert!(!uninst.is_remote_binpkg);
+}
+
+#[test]
+fn bare_slot_repo_targets_canonicalization_ambiguity_and_fuzzy_hints() {
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("locez", PathBuf::from("/nonexistent/repo/locez"), 50);
+    eco.repo("dev-lang/python-3.12.7").slot("3.12");
+    eco.repo("dev-lang/python-3.13.2")
+        .slot("3.13")
+        .repo_name("gentoo");
+    eco.repo("app-portage/mortis-bin-0.2.0").repo_name("locez");
+    eco.repo("sys-apps/ripgrep-14.1.1")
+        .description("Fast line-oriented regex search tool");
+    eco.vdb("app-misc/foo-1.0")
+        .slot("1")
+        .description("Installed foo CLI");
+    eco.repo("app-misc/foo-1.0")
+        .slot("1")
+        .description("Installed foo CLI");
+    eco.repo("dev-libs/foo-2.0")
+        .slot("2")
+        .description("Shared foo library");
+    let data = eco.build();
+
+    // Bare `pkg:slot`, `pkg::repo`, `pkg:slot::repo` resolve directly.
+    let plan = Engine::resolve_loaded(
+        &data,
+        &req(&["python:3.13", "mortis-bin::locez", "python:3.13::gentoo"]),
+    );
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    let cpvs: Vec<&str> = plan.actions.iter().map(|a| a.cpv.as_str()).collect();
+    assert!(cpvs.contains(&"dev-lang/python-3.13.2"), "{cpvs:?}");
+    assert!(cpvs.contains(&"app-portage/mortis-bin-0.2.0"), "{cpvs:?}");
+    assert!(!cpvs.contains(&"dev-lang/python-3.12.7"), "{cpvs:?}");
+
+    // `canonicalize_target` resolves bare targets while keeping `@set` unchanged.
+    assert_eq!(canonicalize_target(&data, "@world").unwrap(), "@world");
+    assert_eq!(
+        canonicalize_target(&data, "python:3.13").unwrap(),
+        "dev-lang/python:3.13"
+    );
+    assert_eq!(
+        canonicalize_target(&data, "mortis-bin::locez").unwrap(),
+        "app-portage/mortis-bin::locez"
+    );
+    assert_eq!(
+        canonicalize_target(&data, "foo:2").unwrap(),
+        "dev-libs/foo:2"
+    );
+
+    // Ambiguous bare target shows `[installed]` + 1-line `DESCRIPTION` and never repeats `summary`.
+    let amb = Engine::resolve_loaded(&data, &req(&["foo"]));
+    assert_eq!(amb.status, ResolveStatus::Unsat);
+    let c_amb = amb.conflict.unwrap();
+    assert_eq!(c_amb.reason, ConflictReason::Missing);
+    assert_ne!(c_amb.summary, c_amb.explanation);
+    assert!(
+        c_amb
+            .explanation
+            .contains("app-misc/foo [installed] - Installed foo CLI"),
+        "{}",
+        c_amb.explanation
+    );
+    assert!(
+        c_amb
+            .explanation
+            .contains("dev-libs/foo - Shared foo library"),
+        "{}",
+        c_amb.explanation
+    );
+
+    // Missing bare target: fuzzy suggestion + non-duplicated summary/explanation.
+    let miss_bare = Engine::resolve_loaded(&data, &req(&["ripgrp"]));
+    let c_bare = miss_bare.conflict.unwrap();
+    assert_eq!(c_bare.reason, ConflictReason::Missing);
+    assert!(c_bare.explanation.is_empty(), "got: {}", c_bare.explanation);
+    assert!(
+        c_bare
+            .hints
+            .iter()
+            .any(|h| h.contains("did you mean: sys-apps/ripgrep?")),
+        "{:?}",
+        c_bare.hints
+    );
+
+    // Missing qualified target (package typo & wrong category): fuzzy suggestion in conflict hints.
+    for query in ["sys-apps/ripgrp", "app-misc/ripgrep"] {
+        let miss_q = Engine::resolve_loaded(&data, &req(&[query]));
+        let c_q = miss_q.conflict.unwrap();
+        assert_eq!(c_q.reason, ConflictReason::Missing);
+        assert!(
+            c_q.hints
+                .iter()
+                .any(|h| h.contains("did you mean: sys-apps/ripgrep?")),
+            "query={query} hints={:?}",
+            c_q.hints
+        );
+    }
+
+    // Unknown `@set` suggests `@world`, no double-printed explanation.
+    let bad_set = Engine::resolve_loaded(&data, &req(&["@wrld"]));
+    let c_set = bad_set.conflict.unwrap();
+    assert!(c_set.explanation.is_empty());
+    assert!(
+        c_set
+            .hints
+            .iter()
+            .any(|h| h.contains("did you mean: @world?")),
+        "{:?}",
+        c_set.hints
+    );
+
+    // Versioned atom missing `=` operator gets an actionable hint, and `build_manifest_loaded`
+    // surfaces conflict hints without duplicating summary.
+    let bad_ver = Engine::resolve_loaded(&data, &req(&["sys-apps/ripgrep-14.1.1"]));
+    let c_ver = bad_ver.conflict.unwrap();
+    assert!(c_ver.explanation.is_empty());
+    assert!(
+        c_ver
+            .hints
+            .iter()
+            .any(|h| h.contains("=sys-apps/ripgrep-14.1.1")),
+        "{:?}",
+        c_ver.hints
+    );
+    let manifest_err = Engine::build_manifest_loaded(&data, &req(&["ripgrp"]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        manifest_err.contains("did you mean: sys-apps/ripgrep?"),
+        "{manifest_err}"
+    );
+}
+
+#[test]
+fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary() {
+    // 1. Multi-arch ~keyword on amd64 host filters to ONLY ~amd64 (never ~arm64/~ppc64),
+    //    and prefers highest ~amd64 release over 9999 live ebuild.
+    let mut eco = EcoBuilder::new();
+    eco.repo("app-i18n/librime-1.18.0")
+        .keywords("~amd64 ~arm64 ~ppc64");
+    eco.repo("app-i18n/librime-9999").keywords("");
+    let c_kw = Engine::resolve_loaded(&eco.build(), &req(&["app-i18n/librime"]))
+        .conflict
+        .unwrap();
+    assert_eq!(c_kw.reason, ConflictReason::Keyword);
+    assert_ne!(c_kw.summary, c_kw.explanation);
+    assert_ne!(
+        c_kw.explanation.lines().next().map(str::trim),
+        Some(c_kw.summary.as_str())
+    );
+    assert!(
+        !c_kw.explanation.contains("~arm64") && !c_kw.explanation.contains("~ppc64"),
+        "foreign arches leaked into explanation: {}",
+        c_kw.explanation
+    );
+    assert_eq!(
+        c_kw.config_fixes,
+        vec![ConfigFixHint {
+            file: "/etc/portage/package.accept_keywords/mortis".into(),
+            line: "=app-i18n/librime-1.18.0 ~amd64".into(),
+            note: Some("accept ~amd64 keyword".into()),
+        }]
+    );
+    assert!(
+        c_kw.hints
+            .iter()
+            .any(|h| h.contains("=app-i18n/librime-1.18.0 ~amd64")),
+        "{:?}",
+        c_kw.hints
+    );
+
+    // 1b. Non-amd64 host ARCH (`arm64`) filters dynamically to `~arm64`.
+    let mut eco_arm = EcoBuilder::new();
+    eco_arm.config.vars.insert("ARCH".into(), "arm64".into());
+    eco_arm
+        .config
+        .vars
+        .insert("ACCEPT_KEYWORDS".into(), "arm64".into());
+    eco_arm
+        .repo("app-i18n/librime-1.18.0")
+        .keywords("~amd64 ~arm64 ~ppc64");
+    let c_arm = Engine::resolve_loaded(&eco_arm.build(), &req(&["app-i18n/librime"]))
+        .conflict
+        .unwrap();
+    assert_eq!(c_arm.reason, ConflictReason::Keyword);
+    assert_eq!(
+        c_arm.config_fixes[0].line,
+        "=app-i18n/librime-1.18.0 ~arm64"
+    );
+
+    // 2. Live/unkeyworded ebuild emits `**`.
+    let mut eco_live = EcoBuilder::new();
+    eco_live.repo("app-misc/live-9999").keywords("");
+    let c_live = Engine::resolve_loaded(&eco_live.build(), &req(&["app-misc/live"]))
+        .conflict
+        .unwrap();
+    assert_eq!(c_live.reason, ConflictReason::Keyword);
+    assert_eq!(c_live.config_fixes[0].line, "=app-misc/live-9999 **");
+    assert_eq!(
+        c_live.config_fixes[0].file,
+        "/etc/portage/package.accept_keywords/mortis"
+    );
+
+    // 3. Masked by package.mask -> package.unmask/mortis + `=<cpv>`.
+    let mut eco_mask = EcoBuilder::new();
+    eco_mask
+        .config
+        .user_package_mask
+        .push(">=app-misc/masked-1.0".into());
+    eco_mask.repo("app-misc/masked-1.0");
+    let c_mask = Engine::resolve_loaded(&eco_mask.build(), &req(&["app-misc/masked"]))
+        .conflict
+        .unwrap();
+    assert_eq!(c_mask.reason, ConflictReason::Masked);
+    assert_eq!(
+        c_mask.config_fixes[0].file,
+        "/etc/portage/package.unmask/mortis"
+    );
+    assert_eq!(c_mask.config_fixes[0].line, "=app-misc/masked-1.0");
+
+    // 4. Unaccepted license -> package.license/mortis + `=<cpv> <license>`.
+    let mut eco_lic = EcoBuilder::new();
+    eco_lic
+        .repo("app-misc/eula-1.0")
+        .license("Proprietary-EULA");
+    let c_lic = Engine::resolve_loaded(&eco_lic.build(), &req(&["app-misc/eula"]))
+        .conflict
+        .unwrap();
+    assert_eq!(c_lic.reason, ConflictReason::License);
+    assert_eq!(
+        c_lic.config_fixes[0].file,
+        "/etc/portage/package.license/mortis"
+    );
+    assert_eq!(
+        c_lic.config_fixes[0].line,
+        "=app-misc/eula-1.0 Proprietary-EULA"
+    );
+
+    // 5. REQUIRED_USE (`^^ ( foo bar )`) -> concrete package.use/mortis fix.
+    let mut eco_ru = EcoBuilder::new();
+    eco_ru.make_use("foo bar");
+    eco_ru
+        .repo("app-misc/xor-1.0")
+        .iuse("foo bar")
+        .required_use("^^ ( foo bar )");
+    let c_ru = Engine::resolve_loaded(&eco_ru.build(), &req(&["app-misc/xor"]))
+        .conflict
+        .unwrap();
+    assert_eq!(c_ru.reason, ConflictReason::UseConflict);
+    assert_eq!(c_ru.config_fixes.len(), 1);
+    assert_eq!(c_ru.config_fixes[0].file, "/etc/portage/package.use/mortis");
+    assert_eq!(c_ru.config_fixes[0].line, "=app-misc/xor-1.0 -bar");
+
+    // 6. Unsatisfied USE dependency -> concrete package.use/mortis fix.
+    let mut eco_ud = EcoBuilder::new();
+    eco_ud.make_use("ssl");
+    eco_ud.repo("dev-libs/lib-1.0").iuse("ssl");
+    eco_ud
+        .config
+        .user_package_use
+        .push(("dev-libs/lib".into(), vec!["-ssl".into()]));
+    eco_ud
+        .repo("app-misc/needs-ssl-1.0")
+        .iuse("+ssl")
+        .rdepend("dev-libs/lib[ssl=]");
+    let c_ud = Engine::resolve_loaded(&eco_ud.build(), &req(&["app-misc/needs-ssl"]))
+        .conflict
+        .unwrap();
+    assert_eq!(c_ud.reason, ConflictReason::UseConflict);
+    assert_eq!(c_ud.config_fixes.len(), 1);
+    assert_eq!(c_ud.config_fixes[0].file, "/etc/portage/package.use/mortis");
+    assert_eq!(c_ud.config_fixes[0].line, "dev-libs/lib ssl");
+
+    // 7. Humanized `|| ( ... )` and `subslot != ...` syntax (never leaked raw).
+    let mut eco_any = EcoBuilder::new();
+    eco_any.repo("dev-libs/a-1.0").keywords("~amd64");
+    eco_any.repo("dev-libs/b-1.0").keywords("~amd64");
+    eco_any
+        .repo("app-misc/any-fail-1.0")
+        .rdepend("|| ( dev-libs/a dev-libs/b )");
+    let c_any = Engine::resolve_loaded(&eco_any.build(), &req(&["app-misc/any-fail"]))
+        .conflict
+        .unwrap();
+    assert!(!c_any.explanation.contains("|| ("), "{}", c_any.explanation);
+    assert!(
+        !c_any.explanation.contains("(preferred branch)"),
+        "{}",
+        c_any.explanation
+    );
+    assert!(
+        c_any.explanation.contains("one of ("),
+        "{}",
+        c_any.explanation
+    );
+
+    let mut eco_ss = EcoBuilder::new();
+    eco_ss.vdb("dev-libs/icu-75.1").slot("0/75");
+    eco_ss.repo("dev-libs/icu-75.1").slot("0/75");
+    eco_ss.repo("dev-libs/icu-76.1").slot("0/76");
+    eco_ss
+        .vdb("app-misc/orphan-1.0")
+        .rdepend("dev-libs/icu:0/75=");
+    let c_ss = Engine::resolve_loaded(&eco_ss.build(), &req(&["=dev-libs/icu-76.1"]))
+        .conflict
+        .unwrap();
+    assert!(
+        !c_ss.explanation.contains("subslot !="),
+        "raw subslot != leaked: {}",
+        c_ss.explanation
+    );
+    assert_ne!(
+        c_ss.explanation.lines().next().map(str::trim),
+        Some(c_ss.summary.as_str())
+    );
 }

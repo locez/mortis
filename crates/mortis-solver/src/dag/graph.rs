@@ -206,7 +206,7 @@ fn build_cycle_conflict(
         "unbreakable build-time circular dependency: {}",
         pkgs.join(" <-> ")
     );
-    let explanation = format!("{summary}\n{}", lines.join("\n"));
+    let explanation = lines.join("\n");
     ConflictReport {
         reason: ConflictReason::Cycle,
         summary,
@@ -215,5 +215,6 @@ fn build_cycle_conflict(
             "Temporarily disable a bootstrap USE flag (e.g. doc, test, or an optional feature) on one package in the cycle".to_owned(),
             "Or install a binary package (-k/-g) to break the build-time cycle".to_owned(),
         ],
+        config_fixes: Vec::new(),
     }
 }

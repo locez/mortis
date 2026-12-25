@@ -118,6 +118,8 @@ fn overlay_pkg(cpv_str: &str, rdepend: &str) -> RepoPkg {
         restrict: String::new(),
         properties: String::new(),
         defined_phases: Vec::new(),
+        description: String::new(),
+        homepage: String::new(),
     }
 }
 
@@ -155,7 +157,7 @@ fn explicit_and_bare_uncached_target_hydrates_only_needed_package() {
         data
     };
 
-    for target in ["app-portage/mortis-bin", "mortis-bin"] {
+    for target in ["app-portage/mortis-bin", "mortis-bin", "mortis-bin::locez"] {
         let mut data = build_data();
         let hydrator = Arc::new(MockHydrator::new(vec![
             overlay_pkg("app-portage/mortis-bin-0.2.0", ""),

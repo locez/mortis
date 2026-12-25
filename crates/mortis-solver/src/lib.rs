@@ -24,6 +24,8 @@ mod hydrate;
 mod intern;
 mod model;
 mod provider;
+mod target;
+mod why;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -31,8 +33,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_plan::{
-    DepcleanPlan, DepcleanRequest, FetchManifest, PlanError, PlanSource, PlannedAction,
-    ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, Resolver, SCHEMA_VERSION,
+    ConflictReport, DepcleanPlan, DepcleanRequest, FetchManifest, PlanError, PlanSource,
+    PlannedAction, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, Resolver,
+    SCHEMA_VERSION,
 };
 use mortis_pms::Cpn;
 use mortis_store::cache::{EbuildHydrator, PortageHydrator, load_repos};
@@ -42,6 +45,8 @@ use mortis_store::vdb::{VdbIndex, load_vdb};
 
 pub use fetch_bridge::FetchPlanner;
 pub use provider::SolverData;
+pub use target::canonicalize_target;
+pub use why::{WhyChain, WhyNode, WhyReport, WhyRoot, WhyTarget, why};
 
 /// Host paths and repository overrides for native resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,7 +208,8 @@ impl Engine {
         if !plan.is_resolved() {
             let detail = plan
                 .conflict
-                .map(|c| format!("{}\n{}", c.summary, c.explanation))
+                .as_ref()
+                .map(format_conflict_detail)
                 .unwrap_or_else(|| "unsatisfiable dependencies".to_owned());
             return Err(PlanError::Source(format!(
                 "dependency resolution failed: {detail}"
@@ -232,10 +238,7 @@ impl Engine {
         FetchPlanner::new(data).manifest_for_action(action)
     }
 
-    /// Computes a safe `depclean` plan by loading ONLY `PortageConfig` and VDB
-    /// (skipping repository `md5-cache` and binpkg indexes for `< 50 ms` speed).
-    pub fn depclean(&self, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError> {
-        let t0 = Instant::now();
+    fn load_config_and_vdb(&self) -> Result<(PortageConfig, VdbIndex), PlanError> {
         let opts = LoadOptions {
             config_root: self.config.config_root.clone(),
             root: self.config.root.clone(),
@@ -246,6 +249,14 @@ impl Engine {
         let config =
             PortageConfig::load(&opts).map_err(|e| PlanError::Source(format!("config: {e}")))?;
         let vdb = load_vdb(&config.root).map_err(|e| PlanError::Source(format!("vdb: {e}")))?;
+        Ok((config, vdb))
+    }
+
+    /// Computes a safe `depclean` plan by loading ONLY `PortageConfig` and VDB
+    /// (skipping repository `md5-cache` and binpkg indexes for `< 50 ms` speed).
+    pub fn depclean(&self, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError> {
+        let t0 = Instant::now();
+        let (config, vdb) = self.load_config_and_vdb()?;
         let mut plan = Self::depclean_loaded(&config, &vdb, req)?;
         plan.elapsed_ms = t0.elapsed().as_millis() as u64;
         Ok(plan)
@@ -259,6 +270,17 @@ impl Engine {
         req: &DepcleanRequest,
     ) -> Result<DepcleanPlan, PlanError> {
         depclean::compute_depclean(config, vdb, req)
+    }
+
+    /// Traces why an installed `target` package is kept on this host by loading
+    /// ONLY `PortageConfig` and VDB (skipping repository `md5-cache` and binpkg
+    /// indexes for `< 50 ms` speed).
+    pub fn why(&self, target: &str) -> Result<WhyReport, PlanError> {
+        let t0 = Instant::now();
+        let (config, vdb) = self.load_config_and_vdb()?;
+        let mut report = why::why(&config, &vdb, target)?;
+        report.elapsed_ms = t0.elapsed().as_millis() as u64;
+        Ok(report)
     }
 }
 
@@ -294,7 +316,8 @@ impl PlanSource for NativePlanSource {
         if !plan.is_resolved() {
             let detail = plan
                 .conflict
-                .map(|c| format!("{}\n{}", c.summary, c.explanation))
+                .as_ref()
+                .map(format_conflict_detail)
                 .unwrap_or_else(|| "unsatisfiable dependencies".to_owned());
             return Err(PlanError::Source(format!(
                 "dependency resolution failed: {detail}"
@@ -399,6 +422,19 @@ fn resolve_internal(
             )
         }
     }
+}
+
+fn format_conflict_detail(c: &ConflictReport) -> String {
+    let mut out = c.summary.clone();
+    if !c.explanation.trim().is_empty() {
+        out.push('\n');
+        out.push_str(&c.explanation);
+    }
+    for hint in &c.hints {
+        out.push_str("\nhint: ");
+        out.push_str(hint);
+    }
+    out
 }
 
 fn split_config_tokens(config: &PortageConfig, key: &str) -> Vec<String> {

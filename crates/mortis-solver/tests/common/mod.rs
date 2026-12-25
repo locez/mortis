@@ -120,6 +120,8 @@ impl EcoBuilder {
             restrict: String::new(),
             properties: String::new(),
             defined_phases: Vec::new(),
+            description: String::new(),
+            homepage: String::new(),
         };
         self.repos.push(pkg);
         PkgMut(self.repos.last_mut().unwrap())
@@ -155,6 +157,8 @@ impl EcoBuilder {
             defined_phases: Vec::new(),
             restrict: String::new(),
             properties: String::new(),
+            description: String::new(),
+            homepage: String::new(),
         };
         self.vdb.push(pkg);
         VdbMut(self.vdb.last_mut().unwrap())
@@ -290,6 +294,10 @@ impl PkgMut<'_> {
         self.0.defined_phases = phases.iter().map(|s| (*s).to_owned()).collect();
         self
     }
+    pub(crate) fn description(&mut self, s: &str) -> &mut Self {
+        self.0.description = s.into();
+        self
+    }
 }
 
 pub(crate) struct VdbMut<'a>(pub(crate) &'a mut VdbPkg);
@@ -342,6 +350,10 @@ impl VdbMut<'_> {
     }
     pub(crate) fn size(&mut self, bytes: u64) -> &mut Self {
         self.0.size = bytes;
+        self
+    }
+    pub(crate) fn description(&mut self, s: &str) -> &mut Self {
+        self.0.description = s.into();
         self
     }
 }

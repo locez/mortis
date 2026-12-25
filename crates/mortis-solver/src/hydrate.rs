@@ -13,6 +13,7 @@ use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, parse_dep_expr};
 use mortis_store::cache::EbuildHydrator;
 
 use crate::provider::SolverData;
+use crate::target::parse_bare_template;
 
 /// Maximum BFS expansion rounds per hydration closure call.
 pub(crate) const MAX_HYDRATE_ROUNDS: usize = 8;
@@ -205,11 +206,17 @@ fn add_atom_or_bare_seed(data: &SolverData, raw: &str, seeds: &mut BTreeSet<Cpn>
         if data.repos.has_uncached(&atom.cpn) {
             seeds.insert(atom.cpn);
         }
-    } else if !trimmed.contains('/') {
-        for cpn in data.repos.uncached_by_cpn.keys() {
-            if cpn.package == trimmed {
-                seeds.insert(cpn.clone());
+    } else if let Some((pkg_name, template)) = parse_bare_template(trimmed) {
+        for (cpn, items) in &data.repos.uncached_by_cpn {
+            if cpn.package != pkg_name {
+                continue;
             }
+            if let Some(want_repo) = template.repo.as_deref()
+                && !items.iter().any(|u| u.repo == want_repo)
+            {
+                continue;
+            }
+            seeds.insert(cpn.clone());
         }
     }
 }

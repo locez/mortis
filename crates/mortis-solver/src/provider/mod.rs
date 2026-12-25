@@ -26,6 +26,7 @@ use mortis_plan::ResolveRequest;
 use self::encode::{collect_bound_atoms_in_exprs, expand_chosen_branch_item};
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, ExclusionTag, GroundedAtom, ground_dep_expr};
+use crate::target::TargetError;
 
 /// Loaded Portage store snapshot passed into Stage A / Stage B / `NativePlanSource`.
 #[derive(Debug)]
@@ -207,6 +208,8 @@ impl<'a> PortageProvider<'a> {
             .collect();
 
         let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(data);
+        let mut arena = InternArena::default();
+        arena.host_arch = host_arch_from_config(&data.config).map(str::to_owned);
 
         Self {
             data,
@@ -221,7 +224,7 @@ impl<'a> PortageProvider<'a> {
             subslot_bindings,
             vdb_bindings_by_idx,
             state: RefCell::new(ProviderState {
-                arena: InternArena::default(),
+                arena,
                 slot_candidates: HashMap::new(),
                 meta: HashMap::new(),
                 repo_meta_cache: HashMap::new(),
@@ -241,7 +244,7 @@ impl<'a> PortageProvider<'a> {
     /// sub-slot `:=` rebuild triggers.
     pub(crate) fn build_root_requirements(
         &mut self,
-    ) -> Result<Vec<ConditionalRequirement>, String> {
+    ) -> Result<Vec<ConditionalRequirement>, TargetError> {
         let mut root_atoms: Vec<(DepAtom, bool)> = Vec::new();
         let mut visited_sets: HashSet<String> = HashSet::new();
 
@@ -326,13 +329,8 @@ impl<'a> PortageProvider<'a> {
         let t_solve = std::time::Instant::now();
         let reqs = match self.build_root_requirements() {
             Ok(r) => r,
-            Err(msg) => {
-                let report = mortis_plan::ConflictReport {
-                    reason: mortis_plan::ConflictReason::Missing,
-                    summary: msg.clone(),
-                    explanation: msg,
-                    hints: Vec::new(),
-                };
+            Err(err) => {
+                let report = err.into_conflict_report();
                 let missed = self.take_missed_uncached();
                 return (
                     Err((report, t_solve.elapsed().as_millis() as u64, 0)),
@@ -356,8 +354,9 @@ impl<'a> PortageProvider<'a> {
                 let report = mortis_plan::ConflictReport {
                     reason: mortis_plan::ConflictReason::Unsatisfiable,
                     summary: "resolution cancelled".to_owned(),
-                    explanation: "dependency resolution was cancelled".to_owned(),
+                    explanation: String::new(),
                     hints: Vec::new(),
+                    config_fixes: Vec::new(),
                 };
                 let missed = solver.provider().take_missed_uncached();
                 return (
@@ -451,6 +450,52 @@ impl<'a> PortageProvider<'a> {
     /// Returns the [`SolvableEntry`] for `id`.
     pub(crate) fn solvable_entry(&self, id: SolvableId) -> SolvableEntry {
         self.state.borrow().arena.solvables[id.to_index()].clone()
+    }
+
+    /// Returns cached [`CandidateMeta`] for a non-synthetic solvable, if any.
+    pub(crate) fn solvable_meta(&self, id: SolvableId) -> Option<Rc<CandidateMeta>> {
+        self.state.borrow().meta.get(&id).cloned()
+    }
+
+    /// Returns the host `ARCH` derived from `ARCH` or `ACCEPT_KEYWORDS`.
+    pub(crate) fn host_arch(&self) -> Option<&str> {
+        host_arch_from_config(&self.data.config)
+    }
+
+    /// Returns all known `Cpn`s across VDB, repos, binpkgs, and uncached overlays.
+    pub(crate) fn all_known_cpns(&self) -> Vec<Cpn> {
+        let mut set: BTreeSet<Cpn> = self.state.borrow().known_slots.keys().cloned().collect();
+        set.extend(self.data.repos.uncached_by_cpn.keys().cloned());
+        set.into_iter().collect()
+    }
+
+    /// Returns `true` if `cpn` has any known candidate in VDB, repos, binpkgs,
+    /// or uncached overlays.
+    pub(crate) fn has_any_candidate_for_cpn(&self, cpn: &Cpn) -> bool {
+        self.state.borrow().known_slots.contains_key(cpn) || self.data.repos.has_uncached(cpn)
+    }
+
+    /// Returns the highest-version non-excluded candidate CPV matching `atom`
+    /// when USE dependencies are ignored (used for concrete `package.use` fixes).
+    pub(crate) fn best_candidate_ignoring_use(
+        &self,
+        name: NameId,
+        atom: &GroundedAtom,
+    ) -> Option<Cpv> {
+        let st = self.state.borrow();
+        let cands = st.slot_candidates.get(&name)?;
+        cands
+            .candidates
+            .iter()
+            .filter_map(|sid| st.meta.get(sid))
+            .filter(|m| {
+                m.excluded.is_none()
+                    && atom.matches_cpv(&m.cpv)
+                    && atom.matches_slot(&m.slot)
+                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
+            })
+            .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
+            .map(|m| m.cpv.clone())
     }
 
     /// Returns `true` if `name` has at least one candidate matching `atom` when
@@ -702,6 +747,20 @@ impl<'a> PortageProvider<'a> {
             warnings: st.warnings.clone(),
         }
     }
+}
+
+/// Derives the host `ARCH` (e.g. `"amd64"`, `"arm64"`) from `PortageConfig`
+/// (`ARCH` first, falling back to the primary non-wildcard `ACCEPT_KEYWORDS` token).
+pub(crate) fn host_arch_from_config(config: &PortageConfig) -> Option<&str> {
+    if let Some(arch) = config.var("ARCH").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(arch);
+    }
+    config.var("ACCEPT_KEYWORDS").and_then(|raw| {
+        raw.split_whitespace()
+            .filter(|t| !t.starts_with('-') && !matches!(*t, "*" | "~*" | "**"))
+            .map(|t| t.trim_start_matches('~'))
+            .find(|t| !t.is_empty())
+    })
 }
 
 /// Extracts bound `:=` sub-slot dependencies from installed VDB packages when

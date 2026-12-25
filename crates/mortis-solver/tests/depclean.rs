@@ -401,6 +401,91 @@ fn dynamic_deps_preserves_built_subslot_atoms_and_skips_eapi_lt_5() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn depclean_supports_bare_slot_repo_targets_descriptions_and_fuzzy_warnings() {
+    let mut eco = EcoBuilder::new();
+    eco.vdb("dev-build/autoconf-2.72-r7")
+        .slot("2.72")
+        .repo_name("gentoo");
+    eco.vdb("dev-build/autoconf-2.73-r2")
+        .slot("2.73")
+        .repo_name("gentoo");
+    eco.vdb("app-portage/mortis-bin-0.2.0").repo_name("locez");
+    eco.vdb("sys-apps/ripgrep-14.1.1");
+    eco.vdb("app-misc/foo-1.0")
+        .slot("1")
+        .description("Foo CLI tool");
+    eco.vdb("dev-libs/foo-2.0")
+        .slot("2")
+        .description("Foo C library");
+    eco.world(&[
+        "dev-build/autoconf:2.72",
+        "dev-build/autoconf:2.73",
+        "app-portage/mortis-bin",
+        "sys-apps/ripgrep",
+        "app-misc/foo",
+        "dev-libs/foo",
+    ]);
+    let data = eco.build();
+
+    // Bare `pkg:slot` (`autoconf:2.72`) and `pkg::repo` (`mortis-bin::locez`) target exact VDB pkgs.
+    let plan = Engine::depclean_loaded(
+        &data.config,
+        &data.vdb,
+        &DepcleanRequest {
+            targets: vec![
+                "autoconf:2.72".into(),
+                "mortis-bin::locez".into(),
+                "ripgrp".into(),
+                "sys-apps/ripgrp".into(),
+            ],
+            deselect: true,
+            ..DepcleanRequest::default()
+        },
+    )
+    .unwrap();
+    let mut removed = removed_cpvs(&plan);
+    removed.sort();
+    assert_eq!(
+        removed,
+        ["app-portage/mortis-bin-0.2.0", "dev-build/autoconf-2.72-r7"]
+    );
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("'ripgrp'") && w.contains("did you mean: sys-apps/ripgrep?")),
+        "{:?}",
+        plan.warnings
+    );
+    assert!(
+        plan.warnings.iter().any(|w| {
+            w.contains("'sys-apps/ripgrp'") && w.contains("did you mean: sys-apps/ripgrep?")
+        }),
+        "{:?}",
+        plan.warnings
+    );
+
+    // Ambiguous bare target includes `[installed]` + 1-line description.
+    let err = Engine::depclean_loaded(
+        &data.config,
+        &data.vdb,
+        &DepcleanRequest {
+            targets: vec!["foo".into()],
+            ..DepcleanRequest::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("app-misc/foo [installed] - Foo CLI tool"),
+        "{err}"
+    );
+    assert!(
+        err.contains("dev-libs/foo [installed] - Foo C library"),
+        "{err}"
+    );
+}
+
 /// Live read-only diagnostic test comparing `Engine::depclean` against host `/`
 /// (run explicitly via `--ignored --nocapture` during parity oracle checks).
 #[test]
