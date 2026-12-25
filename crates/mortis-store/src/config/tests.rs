@@ -410,3 +410,177 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         ["synth"]
     );
 }
+
+#[test]
+fn configured_sets_merge_order_skips_multiset_and_honors_overrides() {
+    let tmp = TempRoot::new("configured-sets");
+
+    // Global sets/*.conf (portage.conf then xorg.conf lexicographically).
+    tmp.write(
+        "usr/share/portage/config/sets/portage.conf",
+        concat!(
+            "[usersets]\n",
+            "class = portage.sets.files.StaticFileSet\n",
+            "multiset = TRUE\n",
+            "directory = %(PORTAGE_CONFIGROOT)setc/portage/sets\n\n",
+            "[live-rebuild]\n",
+            "class = portage.sets.dbapi.VariableSet\n",
+            "variable = PROPERTIES\n",
+            "includes = live\n\n",
+            "[module-rebuild]\n",
+            "class = portage.sets.dbapi.OwnerSet\n",
+            "files = /lib/modules\n",
+            "exclude-files = /usr/src/linux*\n\n",
+            "[x11-module-rebuild]\n",
+            "class = portage.sets.dbapi.OwnerSet\n",
+            "files = /usr/lib*/xorg/modules\n",
+            "exclude-files = /usr/bin/Xorg\n",
+        ),
+    );
+    tmp.write(
+        "usr/share/portage/config/sets/xorg.conf",
+        concat!(
+            "[x11-module-rebuild]\n",
+            "class = portage.sets.dbapi.VariableSet\n",
+            "world-candidate = false\n",
+            "variable = CATEGORY\n",
+            "includes = x11-drivers\n",
+        ),
+    );
+
+    // Repo-level sets.conf overrides or adds sets before /etc/portage/sets.conf.
+    let repo_dir = tmp.0.join("repos/gentoo");
+    tmp.write(
+        "etc/portage/repos.conf",
+        &format!("[gentoo]\nlocation = {}\n", repo_dir.display()),
+    );
+    tmp.write(
+        "repos/gentoo/sets.conf",
+        "[repo-extra]\nclass = demo.RepoSet\n",
+    );
+
+    // User /etc/portage/sets.conf overrides global/repo sets and adds plugin set.
+    tmp.write(
+        "etc/portage/sets.conf",
+        concat!(
+            "[smart-live-rebuild]\n",
+            "class = smartliverebuild.sets.SmartLiveRebuildSet\n",
+            "world-candidate = False\n\n",
+            "[custom-multi]\n",
+            "class = portage.sets.dbapi.CategorySet\n",
+            "multiset = yes\n\n",
+            "[module-rebuild]\n",
+            "exclude-files = /usr/src/linux* /usr/src/custom*\n",
+        ),
+    );
+    tmp.write("etc/portage/sets/desktop", "app-misc/foo\n");
+    tmp.write("etc/portage/sets/.hidden", "app-misc/ignored\n");
+    tmp.write("etc/portage/sets/backup~", "app-misc/ignored\n");
+
+    let cfg = PortageConfig::load(&LoadOptions {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // multiset = true/yes sections must never be exposed.
+    assert!(!cfg.sets.configured_sets.contains_key("usersets"));
+    assert!(!cfg.sets.configured_sets.contains_key("custom-multi"));
+
+    // xorg.conf overrode [x11-module-rebuild] from OwnerSet to VariableSet.
+    let x11 = &cfg.sets.configured_sets["x11-module-rebuild"];
+    assert_eq!(x11.class, "portage.sets.dbapi.VariableSet");
+    assert_eq!(x11.fields["variable"], "CATEGORY");
+    assert_eq!(x11.fields["includes"], "x11-drivers");
+
+    // /etc/portage/sets.conf merged on top of portage.conf [module-rebuild].
+    let mods = &cfg.sets.configured_sets["module-rebuild"];
+    assert_eq!(mods.class, "portage.sets.dbapi.OwnerSet");
+    assert_eq!(mods.fields["files"], "/lib/modules");
+    assert_eq!(
+        mods.fields["exclude-files"],
+        "/usr/src/linux* /usr/src/custom*"
+    );
+
+    assert_eq!(
+        cfg.sets.configured_sets["live-rebuild"].fields["variable"],
+        "PROPERTIES"
+    );
+    assert_eq!(cfg.sets.configured_sets["repo-extra"].class, "demo.RepoSet");
+    assert_eq!(
+        cfg.sets.configured_sets["smart-live-rebuild"].class,
+        "smartliverebuild.sets.SmartLiveRebuildSet"
+    );
+
+    // Lightweight zero-VDB discovery returns builtins, configured sets, and
+    // static file sets while omitting multiset/hidden/backup entries.
+    let discovered = discover_set_names(&tmp.0);
+    assert!(discovered.contains_key("world"));
+    assert!(discovered.contains_key("live-rebuild"));
+    assert!(discovered.contains_key("module-rebuild"));
+    assert!(discovered.contains_key("x11-module-rebuild"));
+    assert!(discovered.contains_key("smart-live-rebuild"));
+    assert_eq!(discovered["desktop"], "Custom Portage set");
+    assert!(!discovered.contains_key("usersets"));
+    assert!(!discovered.contains_key("custom-multi"));
+    assert!(!discovered.contains_key(".hidden"));
+    assert!(!discovered.contains_key("backup~"));
+}
+
+#[test]
+fn discover_set_names_falls_back_to_global_dir_when_local_absent() {
+    let tmp = TempRoot::new("sets-fallback");
+    tmp.write(
+        "host-sets/portage.conf",
+        concat!(
+            "[usersets]\nmultiset = true\n",
+            "[rust-rebuild]\nclass = portage.sets.dbapi.VariableSet\nvariable = BDEPEND\nincludes = dev-lang/rust\n",
+            "[my-plugin]\nclass = vendor.sets.CustomPlugin\n",
+        ),
+    );
+    let cfg_root = tmp.0.join("isolated");
+    fs::create_dir_all(cfg_root.join("etc/portage")).unwrap();
+
+    let names = profile::discover_set_names_with_fallback(&cfg_root, &tmp.0.join("host-sets"));
+    assert!(names.contains_key("rust-rebuild"));
+    assert_eq!(names["my-plugin"], "vendor.sets.CustomPlugin");
+    assert!(!names.contains_key("usersets"));
+
+    // Creating a local <config_root>/usr/share/portage/config/sets dir isolates from host fallback.
+    tmp.write(
+        "isolated/usr/share/portage/config/sets/only.conf",
+        "[local-only]\nclass = local.Set\n",
+    );
+    let local_names =
+        profile::discover_set_names_with_fallback(&cfg_root, &tmp.0.join("host-sets"));
+    assert_eq!(local_names["local-only"], "local.Set");
+    assert!(!local_names.contains_key("my-plugin"));
+    assert!(!local_names.contains_key("rust-rebuild"));
+}
+
+#[test]
+fn walk_config_files_visits_files_and_subdirs_in_ascending_dfs_order() {
+    let tmp = TempRoot::new("walk-order");
+    tmp.write("dir/10-z.conf", "z\n");
+    tmp.write("dir/00-a.conf", "a\n");
+    tmp.write("dir/05-sub/b.conf", "b\n");
+    tmp.write("dir/05-sub/a.conf", "a\n");
+    tmp.write("dir/.hidden.conf", "ignored\n");
+    tmp.write("dir/01-backup~", "ignored\n");
+
+    let rels: Vec<String> = parse::walk_config_files(&tmp.0.join("dir"))
+        .unwrap()
+        .into_iter()
+        .map(|p| {
+            p.strip_prefix(tmp.0.join("dir"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        rels,
+        vec!["00-a.conf", "05-sub/a.conf", "05-sub/b.conf", "10-z.conf",]
+    );
+}

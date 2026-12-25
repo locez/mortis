@@ -14,9 +14,12 @@ use super::parse::{
     walk_config_files,
 };
 use super::{
-    DEFAULT_USE_ORDER, INCREMENTALS, LoadOptions, PackageSets, ProfileNode, RepoConfig,
-    RepoProfileRules, join_under,
+    ConfiguredSet, DEFAULT_USE_ORDER, INCREMENTALS, LoadOptions, PackageSets, ProfileNode,
+    RepoConfig, RepoProfileRules, join_under, resolve_global_config,
 };
+
+const HOST_SETS_DIR: &str = "/usr/share/portage/config/sets";
+const DEFAULT_SET_CLASS: &str = "portage.sets.files.StaticFileSet";
 
 pub(super) fn load_profiles(
     opts: &LoadOptions,
@@ -341,8 +344,10 @@ pub(super) fn collect_package_provided(profiles: &[ProfileNode]) -> Vec<String> 
 }
 
 pub(super) fn load_sets(
+    config_root: &Path,
     root: &Path,
     etc_portage: &Path,
+    repos: &[RepoConfig],
     profiles: &[ProfileNode],
     warnings: &mut Vec<String>,
 ) -> Result<PackageSets, StoreError> {
@@ -377,6 +382,8 @@ pub(super) fn load_sets(
     for file in walk_config_files(&etc_portage.join("sets.conf"))? {
         merge_ini(&read_lossy(&file)?, &mut sets_conf);
     }
+    let configured_sets =
+        load_configured_sets(config_root, repos, &sets_conf, Path::new(HOST_SETS_DIR))?;
 
     let var_portage = join_under(root, "var/lib/portage");
     let mut selected = grab_optional_list(&var_portage.join("world"), warnings);
@@ -423,6 +430,181 @@ pub(super) fn load_sets(
         preserved_rebuild_error,
         custom,
         sets_conf,
+        configured_sets,
+    })
+}
+
+/// Loads configured sets following Portage `load_default_config` order:
+/// global `sets/*.conf` -> `<repo>/sets.conf` -> `/etc/portage/sets.conf`.
+pub(super) fn load_configured_sets(
+    config_root: &Path,
+    repos: &[RepoConfig],
+    user_sets_conf: &BTreeMap<String, BTreeMap<String, String>>,
+    host_fallback: &Path,
+) -> Result<BTreeMap<String, ConfiguredSet>, StoreError> {
+    let mut merged = BTreeMap::new();
+    if let Some(global_dir) =
+        resolve_global_config(config_root, "usr/share/portage/config/sets", host_fallback)
+    {
+        for file in walk_config_files(&global_dir)? {
+            merge_ini(&read_lossy(&file)?, &mut merged);
+        }
+    }
+    for repo in repos {
+        for file in walk_config_files(&repo.location.join("sets.conf"))? {
+            merge_ini(&read_lossy(&file)?, &mut merged);
+        }
+    }
+    for (section, fields) in user_sets_conf {
+        merged
+            .entry(section.clone())
+            .or_default()
+            .extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    Ok(finalize_configured_sets(merged))
+}
+
+fn finalize_configured_sets(
+    merged: BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<String, ConfiguredSet> {
+    let mut out = BTreeMap::new();
+    for (section, mut fields) in merged {
+        if section == "DEFAULT" {
+            continue;
+        }
+        if fields.get("multiset").is_some_and(|v| is_ini_true(v)) {
+            continue;
+        }
+        let set_name = fields
+            .get("name")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(section.as_str())
+            .to_owned();
+        let class = fields
+            .remove("class")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SET_CLASS.to_owned());
+        out.insert(set_name, ConfiguredSet { class, fields });
+    }
+    out
+}
+
+fn is_ini_true(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "yes" | "on" | "true"
+    )
+}
+
+/// Lightweight, zero-VDB discovery of available Portage package set names
+/// (without leading `@`) mapped to a short human-readable description or
+/// Portage class hint.
+///
+/// Designed for shell completions (`< 2 ms`): reads only global `sets/*.conf`,
+/// `<config_root>/etc/portage/sets.conf`, and `<config_root>/etc/portage/sets/`
+/// without loading profiles, repositories, or `/var/db/pkg`. Skips
+/// `multiset = true` sections (such as `[usersets]`).
+pub fn discover_set_names(config_root: &Path) -> BTreeMap<String, String> {
+    discover_set_names_with_fallback(config_root, Path::new(HOST_SETS_DIR))
+}
+
+pub(super) fn discover_set_names_with_fallback(
+    config_root: &Path,
+    host_fallback: &Path,
+) -> BTreeMap<String, String> {
+    const CORE_BUILTINS: [&str; 8] = [
+        "installed",
+        "preserved-rebuild",
+        "profile",
+        "selected",
+        "selected-packages",
+        "selected-sets",
+        "system",
+        "world",
+    ];
+
+    let mut out: BTreeMap<String, String> = CORE_BUILTINS
+        .into_iter()
+        .map(|k| {
+            (
+                k.to_owned(),
+                known_set_description(k).unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+
+    let etc_portage = join_under(config_root, "etc/portage");
+    let mut merged = BTreeMap::new();
+    if let Some(global_dir) =
+        resolve_global_config(config_root, "usr/share/portage/config/sets", host_fallback)
+        && let Ok(files) = walk_config_files(&global_dir)
+    {
+        for file in files {
+            if let Ok(text) = read_lossy(&file) {
+                merge_ini(&text, &mut merged);
+            }
+        }
+    }
+    if let Ok(files) = walk_config_files(&etc_portage.join("sets.conf")) {
+        for file in files {
+            if let Ok(text) = read_lossy(&file) {
+                merge_ini(&text, &mut merged);
+            }
+        }
+    }
+
+    for (name, cfg) in finalize_configured_sets(merged) {
+        let desc = known_set_description(&name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if cfg.class == DEFAULT_SET_CLASS {
+                    "Custom Portage set".to_owned()
+                } else {
+                    cfg.class
+                }
+            });
+        out.insert(name, desc);
+    }
+
+    if let Ok(files) = walk_config_files(&etc_portage.join("sets")) {
+        for file in files {
+            if let Some(name) = file.file_name().and_then(|n| n.to_str())
+                && !name.is_empty()
+            {
+                out.entry(name.to_owned())
+                    .or_insert_with(|| "Custom Portage set".to_owned());
+            }
+        }
+    }
+
+    out
+}
+
+fn known_set_description(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "world" => "Selected packages + system + profile",
+        "system" => "Base system packages",
+        "profile" => "Profile system/default packages",
+        "selected" => "User-selected packages (/var/lib/portage/world)",
+        "selected-packages" => "User-selected package atoms",
+        "selected-sets" => "User-selected package sets",
+        "installed" => "All installed packages",
+        "preserved-rebuild" => "Packages linking preserved libraries",
+        "live-rebuild" => "Installed live ebuilds (PROPERTIES=live)",
+        "deprecated-live-rebuild" => "Installed ebuilds inheriting live eclasses",
+        "module-rebuild" => "Packages owning kernel modules (/lib/modules)",
+        "x11-module-rebuild" => "X11 driver/module packages",
+        "golang-rebuild" => "Installed packages built with Go",
+        "rust-rebuild" => "Installed packages built with Rust",
+        "rebuilt-binaries" => "Installed packages with newer matching binpkgs",
+        "changed-subslot" => "Installed packages with changed subslots",
+        "changed-deps" => "Installed packages with changed dependencies",
+        "downgrade" => "Installed packages newer than visible ebuilds",
+        "unavailable" => "Installed packages with no visible ebuild",
+        "security" => "Packages affected by unapplied GLSAs",
+        "smart-live-rebuild" => "Live ebuilds with upstream VCS changes",
+        _ => return None,
     })
 }
 

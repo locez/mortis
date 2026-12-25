@@ -1,6 +1,8 @@
 //! Parallel `/var/db/pkg` (VDB) reader honoring Portage 3.0.83 consolidated
 //! `metadata` (`#format=1` + `#dir_mtime=<ns>`) with automatic fallback to
-//! individual files when missing or stale.
+//! individual files when missing or stale, plus lazy `CONTENTS` owner scanning.
+
+mod owners;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -16,6 +18,8 @@ use mortis_pms::{
 
 use crate::StoreError;
 use crate::config::join_under;
+
+pub use owners::vdb_packages_owning;
 
 const METADATA_FORMAT_1: &str = "#format=1";
 const DIR_MTIME_PREFIX: &str = "#dir_mtime=";
@@ -314,7 +318,7 @@ fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path) -> Result<VdbPkg, String> {
             .map(str::to_owned)
             .collect(),
         restrict: get("RESTRICT").to_owned(),
-        properties: get("PROPERTIES").to_owned(),
+        properties: get("PROPERTIES").trim().to_owned(),
     })
 }
 
@@ -390,14 +394,14 @@ fn read_opt_trimmed(path: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
 
-    struct TempVdb(PathBuf);
+    pub(super) struct TempVdb(pub(super) PathBuf);
 
     impl TempVdb {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "mortis-vdb-{tag}-{}-{}",
@@ -409,7 +413,7 @@ mod tests {
             Self(dir)
         }
 
-        fn write(&self, rel: &str, content: &str) {
+        pub(super) fn write(&self, rel: &str, content: &str) {
             let p = self.0.join(rel);
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent).unwrap();
@@ -442,7 +446,7 @@ mod tests {
         let meta_path = fresh_dir.join("metadata");
         fs::write(
             &meta_path,
-            "#format=1\nEAPI=8\nSLOT=0/2\nUSE=nls amd64\nIUSE=nls\nRDEPEND=sys-libs/gdbm:0/6=\nDESCRIPTION=Linux-PAM (Pluggable Authentication Modules)\nHOMEPAGE=https://github.com/linux-pam/linux-pam\nCOUNTER=42\nBUILD_TIME=1700000000\nBUILD_ID=3\nrepository=gentoo\n",
+            "#format=1\nEAPI=8\nSLOT=0/2\nUSE=nls amd64\nIUSE=nls\nRDEPEND=sys-libs/gdbm:0/6=\nDESCRIPTION=Linux-PAM (Pluggable Authentication Modules)\nHOMEPAGE=https://github.com/linux-pam/linux-pam\nPROPERTIES=live interactive\nCOUNTER=42\nBUILD_TIME=1700000000\nBUILD_ID=3\nrepository=gentoo\n",
         )
         .unwrap();
         // Stamp #dir_mtime AFTER all directory mutations (just like Portage!).
@@ -469,8 +473,9 @@ mod tests {
             "var/db/pkg/dev-libs/stale-1.0/HOMEPAGE",
             "https://example.invalid/stale\n",
         );
+        tmp.write("var/db/pkg/dev-libs/stale-1.0/PROPERTIES", "live\n");
 
-        // 3. Minimal entry with absent DESCRIPTION/HOMEPAGE defaults to empty strings
+        // 3. Minimal entry with absent DESCRIPTION/HOMEPAGE/PROPERTIES defaults to empty strings
         tmp.write("var/db/pkg/dev-libs/minimal-1.0/SLOT", "0\n");
 
         // 4. -MERGING- directory must be skipped
@@ -491,6 +496,7 @@ mod tests {
             "Linux-PAM (Pluggable Authentication Modules)"
         );
         assert_eq!(pam.homepage, "https://github.com/linux-pam/linux-pam");
+        assert_eq!(pam.properties, "live interactive");
         assert!(pam.use_enabled.contains("nls"));
         assert!(pam.iuse_effective.as_ref().unwrap().contains("amd64"));
 
@@ -499,10 +505,12 @@ mod tests {
         assert_eq!(stale.repo, "overlay");
         assert_eq!(stale.description, "Legacy standalone description");
         assert_eq!(stale.homepage, "https://example.invalid/stale");
+        assert_eq!(stale.properties, "live");
         assert_eq!(stale.size, 0);
 
         let minimal = idx.find(&"dev-libs/minimal-1.0".parse().unwrap()).unwrap();
         assert!(minimal.description.is_empty());
         assert!(minimal.homepage.is_empty());
+        assert!(minimal.properties.is_empty());
     }
 }

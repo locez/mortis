@@ -4,6 +4,7 @@
 mod parse;
 mod profile;
 mod repos;
+mod set_plugin;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,11 +13,13 @@ use crate::StoreError;
 
 pub use parse::PreservedLib;
 use parse::{grab_file, parse_shell_file, walk_config_files};
+pub use profile::discover_set_names;
 use profile::{
     collect_package_provided, load_profiles, load_repo_profile_rules, load_sets,
     merge_effective_vars, parse_pair_rules,
 };
 use repos::{load_binrepos_conf, load_repos_conf};
+pub use set_plugin::{PortageSetExpander, SetPluginExpander};
 
 /// Portage incremental variables (`portage/const.py` `INCREMENTALS`).
 pub const INCREMENTALS: [&str; 13] = [
@@ -208,8 +211,21 @@ pub struct RepoProfileRules {
     pub package_use_stable_force: Vec<(String, Vec<String>)>,
 }
 
+/// One parsed package set definition from `/usr/share/portage/config/sets/*.conf`,
+/// `<repo>/sets.conf`, or `/etc/portage/sets.conf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredSet {
+    /// Portage set class path (e.g. `portage.sets.dbapi.OwnerSet`,
+    /// `portage.sets.dbapi.VariableSet`, `smartliverebuild.sets.SmartLiveRebuildSet`).
+    pub class: String,
+    /// Lowercased INI option fields for this set (e.g. `variable`, `includes`,
+    /// `excludes`, `excludes_output`, `files`, `exclude-files`, `world-candidate`).
+    pub fields: BTreeMap<String, String>,
+}
+
 /// Resolved Portage sets (`@system`, `@profile`, `@selected`, `@world`,
-/// `@preserved-rebuild`, `/etc/portage/sets/`, and `/etc/portage/sets.conf`).
+/// `@preserved-rebuild`, `/etc/portage/sets/`, `/usr/share/portage/config/sets/`,
+/// and `/etc/portage/sets.conf`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageSets {
     /// `@system`: `*atom` entries from cascading `packages` (minus `-*atom`).
@@ -230,6 +246,10 @@ pub struct PackageSets {
     pub custom: BTreeMap<String, Vec<String>>,
     /// Parsed `/etc/portage/sets.conf` sections.
     pub sets_conf: BTreeMap<String, BTreeMap<String, String>>,
+    /// Merged configured sets from global `sets/*.conf`, repo `sets.conf`,
+    /// and `/etc/portage/sets.conf` (excluding `multiset = true` sections such
+    /// as `[usersets]`).
+    pub configured_sets: BTreeMap<String, ConfiguredSet>,
 }
 
 impl PackageSets {
@@ -429,7 +449,14 @@ impl PortageConfig {
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
         let package_provided = collect_package_provided(&profiles);
-        let sets = load_sets(&opts.root, &etc_portage, &profiles, &mut warnings)?;
+        let sets = load_sets(
+            &opts.config_root,
+            &opts.root,
+            &etc_portage,
+            &repos,
+            &profiles,
+            &mut warnings,
+        )?;
 
         Ok(Self {
             config_root: opts.config_root.clone(),

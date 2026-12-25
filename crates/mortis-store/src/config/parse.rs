@@ -53,13 +53,17 @@ pub(crate) fn walk_config_files(path: &Path) -> Result<Vec<PathBuf>, StoreError>
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
+    let mut stack = vec![(path.to_path_buf(), true)];
+    while let Some((cur, is_dir)) = stack.pop() {
+        if !is_dir {
+            out.push(cur);
+            continue;
+        }
+        let entries = match fs::read_dir(&cur) {
             Ok(rd) => rd,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(source) => {
-                return Err(StoreError::Io { path: dir, source });
+                return Err(StoreError::Io { path: cur, source });
             }
         };
         let mut children: Vec<(String, PathBuf)> = Vec::new();
@@ -69,7 +73,9 @@ pub(crate) fn walk_config_files(path: &Path) -> Result<Vec<PathBuf>, StoreError>
                 children.push((name, entry.path()));
             }
         }
-        // Sort in reverse so popping visits in ascending lexicographic order.
+        // Sort in reverse and push both files and directories onto the stack so
+        // popping visits files and subdirectories interleaved in ascending
+        // lexicographic DFS order (matching Portage `_recursive_file_list`).
         children.sort_by(|a, b| b.0.cmp(&a.0));
         for (name, child) in children {
             let Ok(st) = fs::metadata(&child) else {
@@ -77,10 +83,10 @@ pub(crate) fn walk_config_files(path: &Path) -> Result<Vec<PathBuf>, StoreError>
             };
             if st.is_dir() {
                 if !VCS_DIRS.contains(&name.as_str()) {
-                    stack.push(child);
+                    stack.push((child, true));
                 }
             } else if st.is_file() {
-                out.push(child);
+                stack.push((child, false));
             }
         }
     }
@@ -484,7 +490,7 @@ pub(crate) fn parse_preserved_libs_json(text: &str) -> Result<Vec<PreservedLib>,
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut p = JsonCursor::new(trimmed);
+    let mut p = JsonCursor::new(trimmed, "preserved_libs_registry");
     p.expect(b'{')?;
     let mut out = Vec::new();
     p.ws();
@@ -530,34 +536,41 @@ pub(crate) fn parse_preserved_libs_json(text: &str) -> Result<Vec<PreservedLib>,
     Ok(out)
 }
 
-struct JsonCursor<'a> {
+pub(super) struct JsonCursor<'a> {
     src: &'a [u8],
     pos: usize,
+    what: &'static str,
 }
 
 impl<'a> JsonCursor<'a> {
-    fn new(s: &'a str) -> Self {
+    pub(super) fn new(s: &'a str, what: &'static str) -> Self {
         Self {
             src: s.as_bytes(),
             pos: 0,
+            what,
         }
     }
 
-    fn err(&self, reason: &str) -> StoreError {
+    pub(super) fn err(&self, reason: &str) -> StoreError {
         StoreError::Parse {
-            what: "preserved_libs_registry".to_owned(),
+            what: self.what.to_owned(),
             line: None,
             reason: format!("{reason} at byte {}", self.pos),
         }
     }
 
-    fn ws(&mut self) {
+    pub(super) fn ws(&mut self) {
         while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
     }
 
-    fn eat(&mut self, b: u8) -> bool {
+    pub(super) fn is_eof(&mut self) -> bool {
+        self.ws();
+        self.pos >= self.src.len()
+    }
+
+    pub(super) fn eat(&mut self, b: u8) -> bool {
         self.ws();
         if self.src.get(self.pos) == Some(&b) {
             self.pos += 1;
@@ -567,7 +580,7 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn expect(&mut self, b: u8) -> Result<(), StoreError> {
+    pub(super) fn expect(&mut self, b: u8) -> Result<(), StoreError> {
         if self.eat(b) {
             Ok(())
         } else {
@@ -592,7 +605,7 @@ impl<'a> JsonCursor<'a> {
             .to_owned())
     }
 
-    fn string(&mut self) -> Result<String, StoreError> {
+    pub(super) fn string(&mut self) -> Result<String, StoreError> {
         self.expect(b'"')?;
         let mut out = String::new();
         while self.pos < self.src.len() {
