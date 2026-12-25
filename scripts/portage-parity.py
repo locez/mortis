@@ -5,9 +5,20 @@ Runs read-only SAT checks against the host/container Portage tree and isolated
 merge parity checks inside temporary merged-usr roots under /tmp (never touches /).
 """
 
-import argparse, grp, hashlib, io, json, os, pwd, re, shutil, stat, struct, subprocess, sys
+import argparse, hashlib, io, json, os, re, shutil, stat, struct, subprocess, sys
 import tarfile, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parity_extra import (
+    parse_emerge_pv,
+    portage_nonroot_env,
+    run_cmd,
+    run_depclean_live_transaction,
+    run_depclean_sat_parity,
+    run_uncached_overlay_sat,
+    setup_hook_overlay,
+)
 
 DEFAULT_BINHOST = "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64"
 USER_AGENT = "mortis-portage-parity/1 (https://github.com/locez/mortis)"
@@ -22,18 +33,6 @@ REAL_BINPKGS = (
     "net-misc/iputils", "dev-vcs/git",
 )
 DROP_DEPEND_KEYS = {"DEPEND", "RDEPEND", "BDEPEND", "IDEPEND", "PDEPEND"}
-EMERGE_LINE_RE = re.compile(r"^\[(?P<kind>ebuild|binary|uninstall)[^\]]*\]\s+(?P<spec>\S+)(?P<rest>.*)$")
-USE_ATTR_RE = re.compile(r'\bUSE="([^"]*)"')
-
-
-def run_cmd(cmd, env=None, check=False):
-    p = subprocess.run(cmd, text=True, capture_output=True, env=env)
-    if check and p.returncode != 0:
-        raise RuntimeError(
-            f"command failed (rc={p.returncode}): {' '.join(cmd)}\n"
-            f"STDOUT:\n{p.stdout[-1500:]}\nSTDERR:\n{p.stderr[-1500:]}"
-        )
-    return p
 
 
 def fetch_url(url: str, dest: Path):
@@ -65,21 +64,6 @@ def hash_file(path: Path, algo: str) -> str:
 # --- Suite 1: Live SAT Solver Parity (emerge -pv vs mortis resolve --json) ---
 
 
-def parse_emerge_pv(stdout: str):
-    actions = {}
-    for line in stdout.splitlines():
-        if not (m := EMERGE_LINE_RE.match(line)):
-            continue
-        spec, _, repo = m.group("spec").partition("::")
-        cpv, _, slot_part = spec.partition(":")
-        en, dis = set(), set()
-        if um := USE_ATTR_RE.search(m.group("rest")):
-            for tok in (t.strip("()*%") for t in um.group(1).split()):
-                (dis if tok.startswith("-") else en).add(tok.lstrip("+-")) if tok else None
-        actions[cpv] = {"slot": slot_part.split("/", 1)[0] if slot_part else "0", "repo": repo or None, "enabled": en, "disabled": dis}
-    return actions
-
-
 def repo_locations():
     locs, base, cur = {"gentoo": Path("/var/db/repos/gentoo")}, Path("/etc/portage/repos.conf"), None
     files = sorted(base.rglob("*")) if base.is_dir() else ([base] if base.is_file() else [])
@@ -102,79 +86,6 @@ def is_uncached_overlay_cpv(cpv: str, repo: str | None, locs: dict) -> bool:
         not (loc / "metadata/md5-cache" / cat / pf).is_file()
         and not (Path("/var/cache/edb/dep") / str(loc).lstrip("/") / cat / pf).is_file()
     )
-
-
-def portage_nonroot_env() -> dict:
-    if os.geteuid() == 0:
-        return {}
-    env = {"PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid())}
-    for k, fn in (("PORTAGE_USERNAME", lambda: pwd.getpwuid(os.getuid()).pw_name), ("PORTAGE_GRPNAME", lambda: grp.getgrgid(os.getgid()).gr_name)):
-        try:
-            env[k] = fn()
-        except KeyError:
-            pass
-    return env
-
-
-def run_uncached_overlay_sat(mortis_bin: Path, workdir: Path) -> list[str]:
-    base = workdir / "sat_h3"
-    ov, cfg, cfg_ov, root, tmp = base / "ov", base / "cfg", base / "cfg_ov", base / "root", base / "tmp"
-    for d in (ov / "profiles", ov / "metadata", ov / "app-portage/parity-dep", ov / "app-portage/parity-demo", root / "var/db/pkg", tmp):
-        d.mkdir(parents=True, exist_ok=True)
-    os.chmod(tmp, 0o1777)
-    (ov / "profiles/repo_name").write_text("parity-uncached\n")
-    (ov / "profiles/categories").write_text("app-portage\n")
-    (ov / "metadata/layout.conf").write_text("masters = gentoo\nthin-manifests = true\n")
-    (ov / "app-portage/parity-dep/parity-dep-1.0.ebuild").write_text('EAPI=8\nDESCRIPTION="dep"\nSLOT="0"\nKEYWORDS="~amd64 ~arm64"\n')
-    (ov / "app-portage/parity-demo/parity-demo-0.2.0.ebuild").write_text(
-        'EAPI=8\nDESCRIPTION="demo"\nSLOT="0/2"\nKEYWORDS="~amd64 ~arm64"\nRDEPEND="app-portage/parity-dep"\n'
-    )
-    for cdir, with_ov in ((cfg, True), (cfg_ov, False)):
-        (cdir / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
-        (cdir / "etc/portage/package.accept_keywords").mkdir(parents=True, exist_ok=True)
-        os.symlink("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0", cdir / "etc/portage/make.profile")
-        repos = "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n"
-        if with_ov:
-            repos += f"\n[parity-uncached]\nlocation = {ov}\npriority = 50\n"
-        (cdir / "etc/portage/repos.conf/repos.conf").write_text(repos)
-        (cdir / "etc/portage/package.accept_keywords/ov").write_text("app-portage/parity-demo ~amd64 ~arm64\napp-portage/parity-dep ~amd64 ~arm64\n")
-        (cdir / "etc/portage/make.conf").write_text(f'PORTAGE_TMPDIR="{tmp}"\nFEATURES="-getbinpkg -news"\n')
-
-    env = {**os.environ, **portage_nonroot_env(), "PORTAGE_TMPDIR": str(tmp)}
-    failures, mortis_maps = [], []
-    checks = [
-        ("H3-uncached-qualified", ["--config-root", str(cfg), "--root", str(root), "app-portage/parity-demo"]),
-        ("H3-uncached-bare", ["--config-root", str(cfg), "--root", str(root), "parity-demo"]),
-        ("H3-repo-override", ["--config-root", str(cfg_ov), "--root", str(root), "--repo-override", f"parity-uncached={ov}", "parity-demo"]),
-    ]
-    # Run mortis BEFORE emerge (wiping dep cache per check) so hydration is genuinely uncached.
-    for label, extra in checks:
-        shutil.rmtree(root / "var/cache/edb/dep", ignore_errors=True)
-        pm = run_cmd([str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *extra], env=env)
-        if pm.returncode != 0:
-            msg = f"[{label}] mortis rc={pm.returncode}: {(pm.stderr or pm.stdout)[-400:]}"
-            print(f"  [FAIL] {msg}")
-            failures.append(msg)
-        else:
-            mortis_maps.append((label, {a["cpv"]: (a["slot"], a.get("repo")) for a in json.loads(pm.stdout).get("actions", [])}))
-    mp = Path("/etc/portage/make.profile")
-    emerge_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", f"--config-root={cfg}"]
-    if mp.exists() and mp.resolve().is_relative_to(Path("/var/db/repos/gentoo")):
-        emerge_cmd.append(f"--root={root}")
-    pe = run_cmd([*emerge_cmd, "app-portage/parity-demo"], env=env)
-    if pe.returncode != 0:
-        msg = f"[H3-uncached-overlay] emerge failed rc={pe.returncode}: {(pe.stderr or pe.stdout)[-400:]}"
-        print(f"  [FAIL] {msg}")
-        return [*failures, msg]
-    e_norm = {c: (v["slot"], v["repo"]) for c, v in parse_emerge_pv(pe.stdout).items()}
-    for label, m_map in mortis_maps:
-        if m_map != e_norm:
-            msg = f"[{label}] mismatch emerge={e_norm} mortis={m_map}"
-            print(f"  [FAIL] {msg}")
-            failures.append(msg)
-        else:
-            print(f"  [OK] {label}: {len(m_map)} uncached overlay actions exact match")
-    return failures
 
 
 def run_sat_suite(mortis_bin: Path, strict_overlays: bool, workdir: Path) -> list[str]:
@@ -239,6 +150,7 @@ def run_sat_suite(mortis_bin: Path, strict_overlays: bool, workdir: Path) -> lis
             sp = (t_e / t_m) if t_m > 0 else 0.0
             print(f"  [OK] {name}: {len(m_map)} actions exact match (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x){note}")
     failures.extend(run_uncached_overlay_sat(mortis_bin, workdir))
+    failures.extend(run_depclean_sat_parity(mortis_bin))
     return failures
 
 
@@ -546,36 +458,6 @@ def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool) -> list[st
     return diffs
 
 
-def setup_hook_overlay(overlay: Path):
-    for d in (overlay / "profiles", overlay / "metadata", overlay / "app-misc/parity-hooks", overlay / "app-misc/parity-mask"):
-        d.mkdir(parents=True, exist_ok=True)
-    (overlay / "profiles/repo_name").write_text("parity-ov\n")
-    (overlay / "profiles/categories").write_text("app-misc\n")
-    (overlay / "metadata/layout.conf").write_text("masters = gentoo\nthin-manifests = true\n")
-    (overlay / "app-misc/parity-hooks/parity-hooks-1.0.ebuild").write_text(
-        'EAPI=8\nDESCRIPTION="H1 v1"\nSLOT="0"\nKEYWORDS="amd64 arm64"\nS="${WORKDIR}"\n'
-        'src_install() { mkdir -p "${ED}/usr/bin" || die; printf "v1\\n" > "${ED}/usr/bin/parity-hooks" || die; }\n'
-        'pkg_prerm() { printf "token-from-prerm-1.0" > "${T}/handoff.tok" || die; elog "h1-prerm-1.0"; }\n'
-        'pkg_postrm() { cat "${T}/handoff.tok" > "${EROOT}/usr/h1-handoff.txt" || die "missing T"; ewarn "h1-postrm-nonfatal"; die "nonfatal postrm"; }\n'
-    )
-    (overlay / "app-misc/parity-hooks/parity-hooks-2.0.ebuild").write_text(
-        'EAPI=8\nDESCRIPTION="H1 v2"\nSLOT="0"\nKEYWORDS="amd64 arm64"\nS="${WORKDIR}"\n'
-        'pkg_pretend() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "pretend RV=${REPLACING_VERSIONS}"; }\n'
-        'pkg_setup() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "setup RV=${REPLACING_VERSIONS}"; }\n'
-        'src_install() { mkdir -p "${ED}/usr/bin" || die; printf "v2\\n" > "${ED}/usr/bin/parity-hooks" || die; }\n'
-        'pkg_preinst() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "preinst RV=${REPLACING_VERSIONS}"; }\n'
-        'pkg_postinst() { [[ "${REPLACING_VERSIONS}" == "1.0" ]] || die "postinst RV=${REPLACING_VERSIONS}"; elog "h1-postinst-2.0-ok"; ewarn "h1-postinst-2.0-warn"; }\n'
-    )
-    (overlay / "app-misc/parity-mask/parity-mask-1.0.ebuild").write_text(
-        'EAPI=8\nDESCRIPTION="H2 mask+sfperms"\nSLOT="0"\nKEYWORDS="amd64 arm64"\nS="${WORKDIR}"\n'
-        'src_install() {\n'
-        '    mkdir -p "${ED}/usr/bin" "${ED}/usr/lib64" "${ED}/usr/share/doc/${PF}" || die\n'
-        '    printf "bin\\n" > "${ED}/usr/bin/suid-tool" && chmod 4755 "${ED}/usr/bin/suid-tool" || die\n'
-        '    printf "la\\n" > "${ED}/usr/lib64/libfoo.la" && printf "doc\\n" > "${ED}/usr/share/doc/${PF}/README" || die\n'
-        '}\n'
-    )
-
-
 def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpkgs: bool = False) -> list[str]:
     print(f"=== Suite 2: Live Native Merge Parity (binhost={'disabled' if no_real_binpkgs else binhost}) ===")
     is_root = os.geteuid() == 0
@@ -732,13 +614,13 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
         print("\n".join(f"  [DIFF] {d}" for d in diffs[:30]) + (f"\n  ... +{len(diffs) - 30} more" if len(diffs) > 30 else ""))
         return diffs
     print("  [OK] Merge parity: 0 filesystem/VDB/hook/mask/preserved-libs/CONFIG_PROTECT diffs!")
-    return []
+    return run_depclean_live_transaction(mortis_bin, workdir)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
-    ap.add_argument("--suite", choices=("sat", "merge", "all"), default="all")
+    ap.add_argument("--suite", choices=("sat", "merge", "depclean", "all"), default="all")
     ap.add_argument("--binhost", default=DEFAULT_BINHOST)
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--keep", action="store_true", help="keep workdir after completion")
@@ -759,6 +641,9 @@ def main():
             failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir))
         if args.suite in ("merge", "all"):
             failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir, args.no_real_binpkgs))
+        if args.suite == "depclean":
+            failures.extend(run_depclean_sat_parity(mortis_bin))
+            failures.extend(run_depclean_live_transaction(mortis_bin, workdir))
     finally:
         if owned_tmp and not args.keep:
             shutil.rmtree(workdir, ignore_errors=True)
