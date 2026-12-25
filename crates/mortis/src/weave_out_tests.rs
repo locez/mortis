@@ -12,6 +12,45 @@ use super::*;
 const PLAIN: Style = Style::new(false);
 const ANSI: Style = Style::new(true);
 
+fn test_item(cpv: &str, kind: ActionKind, outcome: ExecItemOutcome) -> ExecItemReport {
+    ExecItemReport {
+        kind,
+        cpv: cpv.into(),
+        slot: "0".into(),
+        outcome,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 0,
+        build_elapsed_ms: None,
+        message: None,
+    }
+}
+
+fn ebuild_item(cpv: &str, outcome: ExecItemOutcome) -> ExecItemReport {
+    test_item(cpv, ActionKind::Ebuild, outcome)
+}
+
+fn elog_entry(cpv: &str, messages: &[&str]) -> ElogEntry {
+    ElogEntry {
+        cpv: cpv.into(),
+        messages: messages.iter().map(|s| (*s).into()).collect(),
+    }
+}
+
+fn empty_report() -> ExecReport {
+    ExecReport {
+        schema_version: SCHEMA_VERSION,
+        dry_run: false,
+        items: Vec::new(),
+        summary: ExecSummary::default(),
+        aborted: false,
+        elogs: Vec::new(),
+        protected_files: Vec::new(),
+        preserved_libs: Vec::new(),
+        world_notices: Vec::new(),
+    }
+}
+
 #[test]
 fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe() {
     let styled = format!(
@@ -165,26 +204,14 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
 #[test]
 fn event_lines_render_ansi_when_enabled_and_plain_otherwise() {
     let merged = ExecItemReport {
-        kind: ActionKind::Ebuild,
-        cpv: "sys-devel/autoconf-2.72".into(),
         slot: "2.72".into(),
-        outcome: ExecItemOutcome::Merged,
         barrier: true,
-        log_path: None,
         elapsed_ms: 3400,
-        build_elapsed_ms: None,
-        message: None,
+        ..ebuild_item("sys-devel/autoconf-2.72", ExecItemOutcome::Merged)
     };
     let skipped = ExecItemReport {
-        kind: ActionKind::Ebuild,
-        cpv: "app-misc/dep-1.0".into(),
-        slot: "0".into(),
-        outcome: ExecItemOutcome::Skipped,
-        barrier: false,
-        log_path: None,
-        elapsed_ms: 0,
-        build_elapsed_ms: None,
         message: Some("dependency failed".into()),
+        ..ebuild_item("app-misc/dep-1.0", ExecItemOutcome::Skipped)
     };
     let cases: Vec<(ExecEvent<'_>, &str, &[&str])> = vec![
         (
@@ -362,15 +389,9 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
 
     // 1 milestone line per completed package: ebuild (with/without build_elapsed_ms), binary, uninstall.
     let ebuild_with_build = ExecItemReport {
-        kind: ActionKind::Ebuild,
-        cpv: "dev-libs/openssl-3.4.0".into(),
-        slot: "0".into(),
-        outcome: ExecItemOutcome::Merged,
-        barrier: false,
-        log_path: None,
         elapsed_ms: 400,
         build_elapsed_ms: Some(11_800),
-        message: None,
+        ..ebuild_item("dev-libs/openssl-3.4.0", ExecItemOutcome::Merged)
     };
     assert_eq!(
         format_event_line(
@@ -399,15 +420,12 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
     );
 
     let binpkg = ExecItemReport {
-        kind: ActionKind::Binpkg,
-        cpv: "net-misc/curl-8.11.0".into(),
-        slot: "0".into(),
-        outcome: ExecItemOutcome::Merged,
-        barrier: false,
-        log_path: None,
         elapsed_ms: 200,
-        build_elapsed_ms: None,
-        message: None,
+        ..test_item(
+            "net-misc/curl-8.11.0",
+            ActionKind::Binpkg,
+            ExecItemOutcome::Merged,
+        )
     };
     assert_eq!(
         format_event_line(
@@ -420,15 +438,12 @@ fn compact_tty_scrollback_collapses_successful_builds_and_preserves_milestones()
     );
 
     let unmerge = ExecItemReport {
-        kind: ActionKind::Uninstall,
-        cpv: "dev-util/old-1.0".into(),
-        slot: "0".into(),
-        outcome: ExecItemOutcome::Unmerged,
-        barrier: false,
-        log_path: None,
         elapsed_ms: 100,
-        build_elapsed_ms: None,
-        message: None,
+        ..test_item(
+            "dev-util/old-1.0",
+            ActionKind::Uninstall,
+            ExecItemOutcome::Unmerged,
+        )
     };
     assert_eq!(
         format_event_line(
@@ -471,15 +486,9 @@ fn quiet_mode_disables_dashboard_and_routine_milestones_while_keeping_failures_n
     );
 
     let mk_item = |outcome, kind| ExecItemReport {
-        kind,
-        cpv: "app-misc/demo-1.0".into(),
-        slot: "0".into(),
-        outcome,
-        barrier: false,
-        log_path: None,
         elapsed_ms: 250,
         build_elapsed_ms: Some(500),
-        message: None,
+        ..test_item("app-misc/demo-1.0", kind, outcome)
     };
     let merged = mk_item(ExecItemOutcome::Merged, ActionKind::Ebuild);
     let unmerged = mk_item(ExecItemOutcome::Unmerged, ActionKind::Uninstall);
@@ -563,8 +572,6 @@ fn quiet_mode_disables_dashboard_and_routine_milestones_while_keeping_failures_n
 
     // End-of-Run finish with `clear_line = false` emits zero escape bytes.
     let report = ExecReport {
-        schema_version: SCHEMA_VERSION,
-        dry_run: false,
         items: vec![failed_merge],
         summary: ExecSummary {
             merged: 1,
@@ -572,21 +579,24 @@ fn quiet_mode_disables_dashboard_and_routine_milestones_while_keeping_failures_n
             elapsed_ms: 1200,
             ..ExecSummary::default()
         },
-        aborted: false,
-        elogs: Vec::new(),
-        protected_files: Vec::new(),
-        preserved_libs: Vec::new(),
-        world_notices: Vec::new(),
+        ..empty_report()
     };
     let mut buf = Vec::new();
-    write_human_finish(&mut buf, &report, CommandKind::Weave, PLAIN, false);
+    write_human_finish(
+        &mut buf,
+        &report,
+        CommandKind::Weave,
+        Verbosity::Quiet,
+        PLAIN,
+        false,
+    );
     let rendered = String::from_utf8(buf).unwrap();
     assert!(
         !rendered.contains('\x1b'),
         "escape leak in plain weave_out::finish: {rendered:?}"
     );
-    assert!(rendered.contains("!!! FAILED: app-misc/demo-1.0"));
-    assert!(rendered.contains("mortis weave: 1 merged, 1 failed in 1.2 s"));
+    assert!(rendered.starts_with("\n!!! FAILED: app-misc/demo-1.0\n"));
+    assert!(rendered.contains("\n\nmortis weave: 1 merged, 1 failed in 1.2 s\n"));
 }
 
 #[test]
@@ -597,15 +607,11 @@ fn end_of_run_summary_orders_elogs_failures_actions_and_command_summary() {
     let content: String = (1..=50).map(|i| format!("line-{i}\n")).collect();
     fs::write(&log, content).unwrap();
     let failed = ExecItemReport {
-        kind: ActionKind::Ebuild,
-        cpv: "app-misc/broken-1.0".into(),
-        slot: "0".into(),
-        outcome: ExecItemOutcome::Failed,
-        barrier: false,
         log_path: Some(log.clone()),
         elapsed_ms: 1500,
         build_elapsed_ms: Some(1500),
         message: Some("compile phase failed (exit 1): missing header".into()),
+        ..ebuild_item("app-misc/broken-1.0", ExecItemOutcome::Failed)
     };
 
     // Failure box: single `log:` path, max 25-line guttered tail (`line-26..=line-50`), retry hint.
@@ -655,20 +661,14 @@ fn end_of_run_summary_orders_elogs_failures_actions_and_command_summary() {
     let mut items = vec![failed];
     for i in 0..12 {
         items.push(ExecItemReport {
-            kind: ActionKind::Ebuild,
-            cpv: format!("app-misc/dep-{i:02}-1.0"),
-            slot: "0".into(),
-            outcome: ExecItemOutcome::Skipped,
-            barrier: false,
-            log_path: None,
-            elapsed_ms: 0,
-            build_elapsed_ms: None,
             message: Some("dependency failed".into()),
+            ..ebuild_item(
+                &format!("app-misc/dep-{i:02}-1.0"),
+                ExecItemOutcome::Skipped,
+            )
         });
     }
     let report = ExecReport {
-        schema_version: SCHEMA_VERSION,
-        dry_run: false,
         items,
         summary: ExecSummary {
             merged: 2,
@@ -678,24 +678,28 @@ fn end_of_run_summary_orders_elogs_failures_actions_and_command_summary() {
             ..ExecSummary::default()
         },
         aborted: true,
-        elogs: vec![ElogEntry {
-            cpv: "app-misc/demo-1.0".into(),
-            messages: vec![
-                "  * [INFO] Enable demo.service".into(),
-                "  * [WARN] Deprecated option".into(),
+        elogs: vec![elog_entry(
+            "app-misc/demo-1.0",
+            &[
+                "  * [INFO] Enable demo.service",
+                "  * [WARN] Deprecated option",
             ],
-        }],
+        )],
         protected_files: vec!["/etc/._cfg0000_demo.conf".into()],
         preserved_libs: vec![PreservedLib {
             cpv: "dev-libs/openssl-3.3.2".into(),
             paths: vec!["/usr/lib64/libssl.so.3".into()],
         }],
         world_notices: vec!["recorded app-misc/demo in @world".into()],
+        ..empty_report()
     };
 
-    let summary_text = format_end_of_run(&report, CommandKind::Upgrade, PLAIN);
+    let summary_text = format_end_of_run(&report, CommandKind::Upgrade, Verbosity::Normal, PLAIN);
     let _ = fs::remove_file(&log);
 
+    assert!(summary_text.starts_with("\n>>> Messages for app-misc/demo-1.0:\n"));
+    assert!(!summary_text.contains("\n\n\n"), "{summary_text:?}");
+    assert!(!summary_text.ends_with("\n\n"), "{summary_text:?}");
     let p_elog = summary_text
         .find("Messages for app-misc/demo-1.0:")
         .unwrap();
@@ -780,7 +784,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     assert_eq!(lines.len(), 6, "{colored}");
     assert_eq!(
         lines[0],
-        "\x1b[32;1m>>>\x1b[0m \x1b[1mMessages for app-misc/demo-1.0:\x1b[0m"
+        "\x1b[32;1m>>>\x1b[0m \x1b[36;1mMessages for\x1b[0m \x1b[32;1mapp-misc/demo-1.0\x1b[0m\x1b[36;1m:\x1b[0m"
     );
     assert_eq!(
         lines[1],
@@ -846,15 +850,12 @@ fn prune_mode_renders_compact_two_line_unmerge_dashboard() {
     let t0 = Instant::now();
     let mut s = LiveState::new(7, 1, DashMode::Prune, t0);
     let item = ExecItemReport {
-        kind: ActionKind::Uninstall,
-        cpv: "dev-util/old-1.0".into(),
-        slot: "0".into(),
-        outcome: ExecItemOutcome::Unmerged,
-        barrier: false,
-        log_path: None,
         elapsed_ms: 40,
-        build_elapsed_ms: None,
-        message: None,
+        ..test_item(
+            "dev-util/old-1.0",
+            ActionKind::Uninstall,
+            ExecItemOutcome::Unmerged,
+        )
     };
     s.apply(&ExecEvent::UnmergeFinished { item: &item }, t0);
     s.apply(
@@ -890,5 +891,88 @@ fn prune_mode_renders_compact_two_line_unmerge_dashboard() {
         colored[1].contains("\x1b[35;1munmerging\x1b[0m"),
         "{}",
         colored[1]
+    );
+}
+
+#[test]
+fn end_of_run_summary_colorizes_headers_and_adds_clean_vertical_spacing() {
+    let failed = |cpv: &str| ExecItemReport {
+        message: Some("compile failed".into()),
+        ..ebuild_item(cpv, ExecItemOutcome::Failed)
+    };
+
+    // Multi-section run: scrollback -> elog 1 -> elog 2 -> FAILED 1 -> FAILED 2 -> @world -> Action required -> summary.
+    let report = ExecReport {
+        items: vec![
+            ebuild_item("app-misc/a-1.0", ExecItemOutcome::Merged),
+            failed("app-misc/bad-1.0"),
+            failed("app-misc/bad-2.0"),
+        ],
+        elogs: vec![
+            elog_entry("app-misc/a-1.0", &["  * [INFO] first note"]),
+            elog_entry("app-misc/empty-0", &[]),
+            elog_entry("app-misc/b-2.0", &["  * [WARN] second note"]),
+        ],
+        world_notices: vec!["recorded app-misc/a in @world".into()],
+        protected_files: vec!["/etc/._cfg0000_a.conf".into()],
+        summary: ExecSummary {
+            merged: 1,
+            failed: 2,
+            elapsed_ms: 2100,
+            ..ExecSummary::default()
+        },
+        ..empty_report()
+    };
+
+    let plain = format_end_of_run(&report, CommandKind::Upgrade, Verbosity::Normal, PLAIN);
+    assert!(!plain.contains('\x1b'), "plain must omit ANSI:\n{plain:?}");
+    assert!(plain.starts_with("\n>>> Messages for app-misc/a-1.0:\n"));
+    assert!(plain.contains("  * [INFO] first note\n\n>>> Messages for app-misc/b-2.0:\n"));
+    assert!(plain.contains("  * [WARN] second note\n\n!!! FAILED: app-misc/bad-1.0\n"));
+    assert!(plain.contains("=app-misc/bad-1.0'\n\n!!! FAILED: app-misc/bad-2.0\n"));
+    assert!(plain.contains(
+        "=app-misc/bad-2.0'\n\n>>> recorded app-misc/a in @world\n\n>>> Action required:\n"
+    ));
+    assert!(
+        plain
+            .contains("    /etc/._cfg0000_a.conf\n\nmortis upgrade: 1 merged, 2 failed in 2.1 s\n")
+    );
+    assert!(!plain.contains("\n\n\n") && !plain.ends_with("\n\n"));
+
+    let ansi = format_end_of_run(&report, CommandKind::Upgrade, Verbosity::Normal, ANSI);
+    let expected_hdr = "\x1b[32;1m>>>\x1b[0m \x1b[36;1mMessages for\x1b[0m \x1b[32;1mapp-misc/a-1.0\x1b[0m\x1b[36;1m:\x1b[0m";
+    assert!(ansi.starts_with(&format!("\n{expected_hdr}\n")), "{ansi:?}");
+    assert!(!ansi.contains("\x1b[1mMessages for"), "{ansi:?}");
+    assert!(ansi.contains("\x1b[33;1m>>>\x1b[0m \x1b[33;1mAction required:\x1b[0m\n"));
+    assert!(!ansi.contains("\n\n\n") && !ansi.ends_with("\n\n"));
+
+    // Merged-only run separates scrollback from summary under Normal, not under Quiet.
+    let merged_only = ExecReport {
+        items: vec![ebuild_item("app-misc/a-1.0", ExecItemOutcome::Merged)],
+        summary: ExecSummary {
+            merged: 1,
+            elapsed_ms: 500,
+            ..ExecSummary::default()
+        },
+        ..empty_report()
+    };
+    assert_eq!(
+        format_end_of_run(&merged_only, CommandKind::Upgrade, Verbosity::Normal, PLAIN),
+        "\nmortis upgrade: 1 merged in 500 ms\n"
+    );
+    assert_eq!(
+        format_end_of_run(&merged_only, CommandKind::Upgrade, Verbosity::Quiet, PLAIN),
+        "mortis upgrade: 1 merged in 500 ms\n"
+    );
+
+    // Empty `nothing to do` run never emits a leading blank line.
+    assert_eq!(
+        format_end_of_run(
+            &empty_report(),
+            CommandKind::Upgrade,
+            Verbosity::Normal,
+            PLAIN
+        ),
+        "mortis upgrade: nothing to do in 0 ms\n"
     );
 }

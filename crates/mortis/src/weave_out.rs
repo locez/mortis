@@ -391,16 +391,22 @@ fn format_event_line(event: &ExecEvent<'_>, mode: ScrollMode, style: Style) -> O
     }
 }
 
+fn format_messages_header(cpv: &str, style: Style) -> String {
+    format!(
+        "{} {} {}{}",
+        style.paint("32;1", ">>>"),
+        style.paint("36;1", "Messages for"),
+        style.paint("32;1", cpv),
+        style.paint("36;1", ":")
+    )
+}
+
 fn format_notice(message: &str, style: Style) -> String {
-    if message.starts_with("Messages for ")
-        && let Some((header, body)) = message.split_once('\n')
+    if let Some(rest) = message.strip_prefix("Messages for ")
+        && let Some((raw_cpv, body)) = rest.split_once('\n')
     {
-        let mut lines = Vec::new();
-        lines.push(format!(
-            "{} {}",
-            style.paint("32;1", ">>>"),
-            style.paint("1", header)
-        ));
+        let cpv = raw_cpv.strip_suffix(':').unwrap_or(raw_cpv);
+        let mut lines = vec![format_messages_header(cpv, style)];
         for line in body.lines() {
             lines.push(format_elog_body_line(line, style));
         }
@@ -423,16 +429,12 @@ fn format_notice(message: &str, style: Style) -> String {
 }
 
 fn format_elog_entry(entry: &ElogEntry, style: Style) -> String {
-    let mut out = format!(
-        "{} {}\n",
-        style.paint("32;1", ">>>"),
-        style.paint("1", &format!("Messages for {}:", entry.cpv))
-    );
+    let mut lines = Vec::with_capacity(entry.messages.len() + 1);
+    lines.push(format_messages_header(&entry.cpv, style));
     for line in &entry.messages {
-        out.push_str(&format_elog_body_line(line, style));
-        out.push('\n');
+        lines.push(format_elog_body_line(line, style));
     }
-    out
+    lines.join("\n")
 }
 
 fn format_elog_body_line(line: &str, style: Style) -> String {
@@ -634,6 +636,7 @@ pub(crate) fn finish(
                 &mut io::stderr().lock(),
                 report,
                 invoked_as,
+                verbosity,
                 style,
                 clear_line,
             );
@@ -646,13 +649,38 @@ fn write_human_finish(
     err: &mut impl Write,
     report: &ExecReport,
     invoked_as: CommandKind,
+    verbosity: Verbosity,
     style: Style,
     clear_line: bool,
 ) {
     if clear_line {
         let _ = write!(err, "\r\x1b[K");
     }
-    let _ = write!(err, "{}", format_end_of_run(report, invoked_as, style));
+    let _ = write!(
+        err,
+        "{}",
+        format_end_of_run(report, invoked_as, verbosity, style)
+    );
+}
+
+fn had_scrollback(report: &ExecReport, verbosity: Verbosity) -> bool {
+    match verbosity {
+        Verbosity::Quiet => {
+            report.aborted
+                || report
+                    .items
+                    .iter()
+                    .any(|i| i.outcome == ExecItemOutcome::Failed)
+        }
+        Verbosity::Normal | Verbosity::Verbose => !report.items.is_empty(),
+    }
+}
+
+fn push_section(sections: &mut Vec<String>, block: String) {
+    let trimmed = block.trim_matches('\n');
+    if !trimmed.is_empty() {
+        sections.push(trimmed.to_owned());
+    }
 }
 
 /// Renders the unified End-of-Run Summary in strict priority order:
@@ -663,30 +691,37 @@ fn write_human_finish(
 pub(crate) fn format_end_of_run(
     report: &ExecReport,
     invoked_as: CommandKind,
+    verbosity: Verbosity,
     style: Style,
 ) -> String {
-    let mut buf = String::new();
+    let mut sections: Vec<String> = Vec::new();
 
-    // 1. Elog messages (`Messages for <cpv>:`).
+    // 1. Elog messages (`Messages for <cpv>:`), one section per package.
     for entry in &report.elogs {
         if !entry.messages.is_empty() {
-            buf.push_str(&format_elog_entry(entry, style));
+            push_section(&mut sections, format_elog_entry(entry, style));
         }
     }
 
-    // 2. Concise failure boxes (`!!! FAILED: <cpv>`).
+    // 2. Concise failure boxes (`!!! FAILED: <cpv>`), one section per failure.
     for item in report
         .items
         .iter()
         .filter(|i| i.outcome == ExecItemOutcome::Failed)
     {
-        buf.push_str(&format_failure(item, style));
+        push_section(&mut sections, format_failure(item, style));
     }
 
     // 3. `@world` notices + `>>> Action required:`.
-    for notice in &report.world_notices {
-        buf.push_str(&format_notice(notice, style));
-        buf.push('\n');
+    if !report.world_notices.is_empty() {
+        let notices = report
+            .world_notices
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| format_notice(n, style))
+            .collect::<Vec<_>>()
+            .join("\n");
+        push_section(&mut sections, notices);
     }
     let skipped: Vec<&ExecItemReport> = report
         .items
@@ -697,32 +732,32 @@ pub(crate) fn format_end_of_run(
         || !report.preserved_libs.is_empty()
         || !skipped.is_empty()
     {
-        buf.push_str(&format!(
+        let mut act = format!(
             "{} {}\n",
             style.paint("33;1", ">>>"),
-            style.paint("1", "Action required:")
-        ));
+            style.paint("33;1", "Action required:")
+        );
         if !report.protected_files.is_empty() {
-            buf.push_str(&format!(
+            act.push_str(&format!(
                 "  {} {}\n",
                 style.paint("33;1", "CONFIG_PROTECT:"),
                 style.paint("2", "(run 'dispatch-conf' or 'etc-update')")
             ));
             for path in &report.protected_files {
-                buf.push_str(&format!("    {}\n", style.paint("36", path)));
+                act.push_str(&format!("    {}\n", style.paint("36", path)));
             }
         }
         if !report.preserved_libs.is_empty() {
-            buf.push_str(&format!(
+            act.push_str(&format!(
                 "  {} {}\n",
                 style.paint("33;1", "Preserved libs:"),
                 style.paint("2", "(run 'mortis weave @preserved-rebuild')")
             ));
             for plib in &report.preserved_libs {
                 if plib.paths.is_empty() {
-                    buf.push_str(&format!("    {}\n", style.paint("35", &plib.cpv)));
+                    act.push_str(&format!("    {}\n", style.paint("35", &plib.cpv)));
                 } else {
-                    buf.push_str(&format!(
+                    act.push_str(&format!(
                         "    {}: {}\n",
                         style.paint("35", &plib.cpv),
                         plib.paths.join(", ")
@@ -731,34 +766,41 @@ pub(crate) fn format_end_of_run(
             }
         }
         if !skipped.is_empty() {
-            buf.push_str(&format!(
+            act.push_str(&format!(
                 "  {}\n",
                 style.paint("33;1", &format!("Skipped ({}):", skipped.len()))
             ));
             for item in skipped.iter().take(MAX_SKIPPED_SHOWN) {
                 match &item.message {
-                    Some(reason) => buf.push_str(&format!(
+                    Some(reason) => act.push_str(&format!(
                         "    {} {}\n",
                         style.paint("33", &item.cpv),
                         style.paint("2", &format!("({reason})"))
                     )),
-                    None => buf.push_str(&format!("    {}\n", style.paint("33", &item.cpv))),
+                    None => act.push_str(&format!("    {}\n", style.paint("33", &item.cpv))),
                 }
             }
             let extra = skipped.len().saturating_sub(MAX_SKIPPED_SHOWN);
             if extra > 0 {
-                buf.push_str(&format!(
+                act.push_str(&format!(
                     "    {}\n",
                     style.paint("2", &format!("... and {extra} more"))
                 ));
             }
         }
+        push_section(&mut sections, act);
     }
 
     // 4. Final 1-line command-aware summary.
-    buf.push_str(&format_summary(report, invoked_as, style));
-    buf.push('\n');
-    buf
+    push_section(&mut sections, format_summary(report, invoked_as, style));
+
+    let mut out = String::new();
+    if had_scrollback(report, verbosity) {
+        out.push('\n');
+    }
+    out.push_str(&sections.join("\n\n"));
+    out.push('\n');
+    out
 }
 
 fn format_summary(report: &ExecReport, invoked_as: CommandKind, style: Style) -> String {
