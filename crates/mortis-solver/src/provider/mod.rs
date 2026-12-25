@@ -15,7 +15,7 @@ use mortis_store::cache::RepoIndex;
 use mortis_store::config::PortageConfig;
 use mortis_store::packages::BinpkgIndex;
 use mortis_store::use_eval::{EffectiveUse, UseEvaluator};
-use mortis_store::vdb::VdbIndex;
+use mortis_store::vdb::{VdbIndex, VdbPkg};
 use resolvo::{
     Candidates, Condition, ConditionalRequirement, DenseIndex, NameId, Problem, Requirement,
     SolvableId, Solver, StringId, UnsolvableOrCancelled, VersionSetId,
@@ -24,6 +24,7 @@ use resolvo::{
 use mortis_plan::ResolveRequest;
 
 use self::encode::{collect_bound_atoms_in_exprs, expand_chosen_branch_item};
+use crate::depclean_dynamic::{SubstitutedDeps, substitute_live_pkg_deps};
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, ExclusionTag, GroundedAtom, ground_dep_expr};
 use crate::target::TargetError;
@@ -533,6 +534,21 @@ impl<'a> PortageProvider<'a> {
     /// Accesses the pre-indexed `UseEvaluator`.
     pub(crate) fn evaluator(&self) -> &UseEvaluator {
         &self.evaluator
+    }
+
+    /// Lazily substitutes live repository cache dependencies onto `vdb` when
+    /// `--dynamic-deps=y` is enabled, preserving built `:=` sub-slot atoms.
+    pub(crate) fn dynamic_vdb_deps(&self, vdb: &VdbPkg) -> Option<SubstitutedDeps> {
+        if !self.request.dynamic_deps {
+            return None;
+        }
+        self.data
+            .repos
+            .find(
+                &vdb.cpv,
+                (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+            )
+            .and_then(|live| substitute_live_pkg_deps(vdb, live))
     }
 
     pub(super) fn binpkgs_enabled(&self) -> bool {

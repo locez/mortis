@@ -508,6 +508,15 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     },
     FlagSpec {
         short: None,
+        long: "dynamic-deps",
+        value_hint: Some("=y|n"),
+        value_kind: ValueKind::BoolYn,
+        scopes: SOLVER,
+        tier: FlagTier::Advanced,
+        help: "Use live repo deps for installed pkgs [default: n]",
+    },
+    FlagSpec {
+        short: None,
         long: "dry-run",
         value_hint: None,
         value_kind: ValueKind::None,

@@ -372,13 +372,26 @@ pub(crate) fn build_conflict_report(
                 }
             }
             ConflictEdge::Conflict(ConflictCause::Constrains(vs_id)) => {
-                if let Some(VersionSetKey::Blocker { atom, .. }) = provider.version_set_key(vs_id) {
-                    acc.saw_blocker = true;
-                    acc.reasons.insert(6);
-                    acc.summary_subjects.insert(atom.to_string());
-                    acc.hints.insert(format!(
-                        "Resolve blocker {atom} by upgrading or removing the conflicting package"
-                    ));
+                match provider.version_set_key(vs_id) {
+                    Some(VersionSetKey::Blocker { atom, .. }) => {
+                        acc.saw_blocker = true;
+                        acc.reasons.insert(6);
+                        acc.summary_subjects.insert(atom.to_string());
+                        acc.hints.insert(format!(
+                            "Resolve blocker {atom} by upgrading or removing the conflicting package"
+                        ));
+                    }
+                    Some(VersionSetKey::Atom { atom, .. })
+                        if atom.slot.as_ref().is_some_and(|s| s.subslot().is_some()) =>
+                    {
+                        acc.saw_slot = true;
+                        acc.reasons.insert(5);
+                        acc.summary_subjects.insert(atom.to_string());
+                        acc.hints.insert(format!(
+                            "Sub-slot mismatch on {atom}; check installed orphaned packages or rebuild reverse dependencies"
+                        ));
+                    }
+                    _ => {}
                 }
             }
             ConflictEdge::Conflict(ConflictCause::ForbidMultipleInstances) => {

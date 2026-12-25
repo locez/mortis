@@ -796,6 +796,10 @@ pub(crate) fn parse_solver_tokens(
                 req.with_bdeps = Some(parse_yes_no(&parser.value()?, "with-bdeps")?);
                 explicit.with_bdeps = true;
             }
+            Long("dynamic-deps") => {
+                req.dynamic_deps = parse_yes_no(&parser.value()?, "dynamic-deps")?;
+                explicit.dynamic_deps = true;
+            }
             Long("binpkg-respect-use") => {
                 req.binpkg_respect_use =
                     Some(parse_yes_no(&parser.value()?, "binpkg-respect-use")?);

@@ -1,16 +1,17 @@
 //! `resolvo::Interner` and `resolvo::DependencyProvider` trait implementations
 //! for [`PortageProvider`].
 
-use mortis_pms::parse_dep_expr;
+use mortis_pms::{SlotDep, parse_dep_expr};
 use resolvo::{
     Candidates, Condition, ConditionId, ConditionalRequirement, DenseIndex, Dependencies,
-    DependencyProvider, HintDependenciesAvailable, Interner, KnownDependencies, NameId, SolvableId,
-    SolverCache, StringId, VersionSetId, VersionSetUnionId,
+    DependencyProvider, HintDependenciesAvailable, Interner, KnownDependencies, NameId,
+    Requirement, SolvableId, SolverCache, StringId, VersionSetId, VersionSetUnionId,
 };
 
+use super::encode::collect_bound_atoms_in_exprs;
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, OwnedDisplay, SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, ExclusionTag, GroundedExpr, ground_dep_expr};
+use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
 
 impl Interner for PortageProvider<'_> {
     type NameId = NameId;
@@ -286,60 +287,150 @@ impl DependencyProvider for PortageProvider<'_> {
                     .map(|m| m.eff_use.enabled.clone())
                     .unwrap_or_else(|| vdb.use_enabled.clone());
 
-                let mut dep_strings: Vec<(&str, bool)> = vec![
-                    (&vdb.rdepend, false),
-                    (&vdb.idepend, false),
-                    (&vdb.pdepend, false),
-                ];
-                match self.request.with_bdeps {
-                    Some(true) => {
-                        dep_strings.push((&vdb.depend, false));
-                        dep_strings.push((&vdb.bdepend, false));
-                    }
-                    Some(false) => {}
-                    None if !self.binpkgs_enabled() => {
-                        dep_strings.push((&vdb.depend, true));
-                        dep_strings.push((&vdb.bdepend, true));
-                    }
-                    None => {}
-                }
+                let live_sub = self.dynamic_vdb_deps(vdb);
+                let (rdepend, idepend, pdepend, depend, bdepend) = match &live_sub {
+                    Some(sub) => (
+                        sub.rdepend.as_str(),
+                        sub.idepend.as_str(),
+                        sub.pdepend.as_str(),
+                        sub.depend.as_str(),
+                        sub.bdepend.as_str(),
+                    ),
+                    None => (
+                        vdb.rdepend.as_str(),
+                        vdb.idepend.as_str(),
+                        vdb.pdepend.as_str(),
+                        vdb.depend.as_str(),
+                        vdb.bdepend.as_str(),
+                    ),
+                };
 
-                for (raw, optional_bdep) in dep_strings {
-                    if raw.trim().is_empty() {
-                        continue;
-                    }
-                    match parse_dep_expr(raw) {
-                        Ok(expr) => {
-                            let grounded = ground_dep_expr(&expr, &enabled);
-                            if optional_bdep {
-                                let filtered: Vec<GroundedExpr> = grounded
-                                    .into_iter()
-                                    .filter(|g| self.is_expr_satisfiable_hint(g))
-                                    .collect();
-                                self.encode_grounded_exprs(
-                                    &filtered,
-                                    solvable,
-                                    meta.as_deref(),
-                                    &mut reqs,
-                                    &mut constrains,
-                                    None,
-                                );
-                            } else {
-                                self.encode_grounded_exprs(
-                                    &grounded,
-                                    solvable,
-                                    meta.as_deref(),
-                                    &mut reqs,
-                                    &mut constrains,
-                                    None,
-                                );
+                if !self.request.deep {
+                    // Non-deep cutoff: never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
+                    // or VDB DEPEND/BDEPEND. Keep only tracked VDB-satisfied bound `:=`
+                    // sub-slot constraints and unconditional runtime blockers (`constrains`
+                    // only, so non-deep solves never pull unrelated VDB closures).
+                    let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
+                    for (raw, check_blockers) in [
+                        (rdepend, true),
+                        (idepend, true),
+                        (pdepend, true),
+                        (depend, false),
+                        (bdepend, false),
+                    ] {
+                        let want_bindings =
+                            binding_idxs.is_some() && raw.contains('=') && raw.contains('/');
+                        let want_blockers = check_blockers && raw.contains('!');
+                        if !want_bindings && !want_blockers {
+                            continue;
+                        }
+                        match parse_dep_expr(raw) {
+                            Ok(expr) => {
+                                let grounded = ground_dep_expr(&expr, &enabled);
+                                if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
+                                    collect_bound_atoms_in_exprs(&grounded, &mut |atom| {
+                                        if atom.blocker.is_blocker()
+                                            || self.is_grounded_provided(atom)
+                                        {
+                                            return;
+                                        }
+                                        let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) =
+                                            &atom.slot
+                                        else {
+                                            return;
+                                        };
+                                        let tracked = bidxs.iter().any(|&bi| {
+                                            let b = &self.subslot_bindings[bi];
+                                            b.dep_cpn == atom.cpn
+                                                && b.dep_slot == *dep_slot
+                                                && b.bound_subslot == *bound_ss
+                                        });
+                                        if tracked && self.is_atom_satisfied_in_vdb(atom) {
+                                            match self.encode_positive_atom(atom) {
+                                                Requirement::Single(vs) => {
+                                                    if !constrains.contains(&vs) {
+                                                        constrains.push(vs);
+                                                    }
+                                                }
+                                                Requirement::Union(u) => {
+                                                    for vs in self.version_sets_in_union(u) {
+                                                        if !constrains.contains(&vs) {
+                                                            constrains.push(vs);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                if want_blockers {
+                                    collect_unconditional_blockers(&grounded, &mut |atom| {
+                                        constrains.extend(self.encode_blocker_atom(
+                                            atom,
+                                            solvable,
+                                            meta.as_deref(),
+                                        ));
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                self.state.borrow_mut().warnings.push(format!(
+                                    "VDB {} has unparseable dep string: {e}",
+                                    vdb.cpv
+                                ));
                             }
                         }
-                        Err(e) => {
-                            self.state
-                                .borrow_mut()
-                                .warnings
-                                .push(format!("VDB {} has unparseable dep string: {e}", vdb.cpv));
+                    }
+                } else {
+                    let mut dep_strings: Vec<(&str, bool)> =
+                        vec![(rdepend, false), (idepend, false), (pdepend, false)];
+                    match self.request.with_bdeps {
+                        Some(true) => {
+                            dep_strings.push((depend, false));
+                            dep_strings.push((bdepend, false));
+                        }
+                        Some(false) => {}
+                        None if !self.binpkgs_enabled() => {
+                            dep_strings.push((depend, true));
+                            dep_strings.push((bdepend, true));
+                        }
+                        None => {}
+                    }
+
+                    for (raw, optional_bdep) in dep_strings {
+                        if raw.trim().is_empty() {
+                            continue;
+                        }
+                        match parse_dep_expr(raw) {
+                            Ok(expr) => {
+                                let grounded = ground_dep_expr(&expr, &enabled);
+                                if optional_bdep {
+                                    let filtered = self.filter_vdb_satisfied_exprs(&grounded);
+                                    self.encode_grounded_exprs(
+                                        &filtered,
+                                        solvable,
+                                        meta.as_deref(),
+                                        &mut reqs,
+                                        &mut constrains,
+                                        None,
+                                    );
+                                } else {
+                                    self.encode_grounded_exprs(
+                                        &grounded,
+                                        solvable,
+                                        meta.as_deref(),
+                                        &mut reqs,
+                                        &mut constrains,
+                                        None,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                self.state.borrow_mut().warnings.push(format!(
+                                    "VDB {} has unparseable dep string: {e}",
+                                    vdb.cpv
+                                ));
+                            }
                         }
                     }
                 }
@@ -440,5 +531,15 @@ impl DependencyProvider for PortageProvider<'_> {
             requirements: reqs,
             constrains,
         })
+    }
+}
+
+fn collect_unconditional_blockers(exprs: &[GroundedExpr], f: &mut impl FnMut(&GroundedAtom)) {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) if a.blocker.is_blocker() => f(a),
+            GroundedExpr::AllOf(v) => collect_unconditional_blockers(v, f),
+            GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {}
+        }
     }
 }

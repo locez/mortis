@@ -173,7 +173,6 @@ pub(crate) fn apply_display_defaults(
         req: &mut tmp_req,
         exec: None,
         ask: None,
-        dynamic_deps: None,
         verbosity: Some(verbosity),
         color: Some(color),
     };
@@ -196,7 +195,6 @@ pub(crate) fn apply_solver_defaults(
         req,
         exec: None,
         ask: None,
-        dynamic_deps: None,
         verbosity: Some(verbosity),
         color: Some(color),
     };
@@ -223,7 +221,10 @@ pub(crate) fn apply_prune_defaults(
         return;
     }
     let tokens = config_tokens(config);
-    let mut tmp_req = ResolveRequest::default();
+    let mut tmp_req = ResolveRequest {
+        dynamic_deps: req.dynamic_deps,
+        ..ResolveRequest::default()
+    };
     let mut tmp_exec = ExecOptions {
         dry_run,
         keep_going: *keep_going,
@@ -233,13 +234,15 @@ pub(crate) fn apply_prune_defaults(
         req: &mut tmp_req,
         exec: Some(&mut tmp_exec),
         ask: Some(ask),
-        dynamic_deps: Some(&mut req.dynamic_deps),
         verbosity: Some(verbosity),
         color: Some(color),
     };
     apply_tokens(&tokens, &mut dst, output, explicit);
     if !explicit.with_bdeps && tmp_req.with_bdeps.is_some() {
         req.with_bdeps = tmp_req.with_bdeps;
+    }
+    if !explicit.dynamic_deps {
+        req.dynamic_deps = tmp_req.dynamic_deps;
     }
     if !explicit.keep_going {
         *keep_going = tmp_exec.keep_going;
@@ -270,7 +273,6 @@ pub(crate) fn apply_weave_defaults(
         req,
         exec: Some(exec),
         ask: Some(ask),
-        dynamic_deps: None,
         verbosity: Some(verbosity),
         color: Some(color),
     };
@@ -285,7 +287,6 @@ struct ApplyTargets<'a> {
     req: &'a mut ResolveRequest,
     exec: Option<&'a mut ExecOptions>,
     ask: Option<&'a mut bool>,
-    dynamic_deps: Option<&'a mut bool>,
     verbosity: Option<&'a mut Verbosity>,
     color: Option<&'a mut ColorChoice>,
 }
@@ -446,10 +447,10 @@ fn apply_long(
                 *idx += 1;
                 Some(n.as_str())
             });
-            if let (Some(dd), Some(b)) = (dst.dynamic_deps.as_deref_mut(), val.and_then(parse_bool))
+            if let Some(b) = val.and_then(parse_bool)
                 && !explicit.dynamic_deps
             {
-                *dd = b;
+                dst.req.dynamic_deps = b;
             }
         }
         "binpkg-respect-use" if !explicit.binpkg_respect_use => {

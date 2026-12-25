@@ -134,16 +134,31 @@ mod tests {
 
     #[test]
     fn resolve_plan_and_request_round_trip() {
+        // Legacy v1 ResolveRequest JSON omitting `dynamic_deps` defaults to `false`
+        // and omits `dynamic_deps` when re-serialized.
+        let legacy_req: ResolveRequest =
+            serde_json::from_str(r#"{"targets":["@world"],"update":true}"#).unwrap();
+        assert!(!legacy_req.dynamic_deps);
+        assert!(
+            serde_json::to_value(&legacy_req)
+                .unwrap()
+                .get("dynamic_deps")
+                .is_none()
+        );
+
         let req = ResolveRequest {
             targets: vec!["@world".into()],
             update: true,
             deep: true,
             newuse: true,
             with_bdeps: Some(false),
+            dynamic_deps: true,
             ..ResolveRequest::default()
         };
-        let req_again: ResolveRequest =
-            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        let req_json = serde_json::to_string(&req).unwrap();
+        let req_val: serde_json::Value = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(req_val["dynamic_deps"], true);
+        let req_again: ResolveRequest = serde_json::from_str(&req_json).unwrap();
         assert_eq!(req, req_again);
 
         let plan = ResolvePlan {

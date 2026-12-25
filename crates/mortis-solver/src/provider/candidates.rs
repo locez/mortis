@@ -293,9 +293,10 @@ impl PortageProvider<'_> {
         for &bi in binding_idxs {
             let b = &self.subslot_bindings[bi];
             let dep_key = (b.dep_cpn.clone(), b.dep_slot.clone());
-            let dep_will_upgrade = self.request.update
-                || self.request.empty_tree
-                || self.explicit_target_slots.contains(&dep_key);
+            let dep_will_upgrade = self.request.empty_tree
+                || self.explicit_target_slots.contains(&dep_key)
+                || (self.request.update
+                    && (self.request.deep || self.root_target_slots.contains(&dep_key)));
             if !dep_will_upgrade {
                 continue;
             }

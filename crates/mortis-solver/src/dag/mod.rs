@@ -349,7 +349,37 @@ pub(crate) fn order_plan(
     // Reverse-blocker scan: installed VDB packages declaring runtime blockers
     // (`RDEPEND`/`IDEPEND`/`PDEPEND`) against newly merged nodes (Portage bug #128809).
     for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
-        if !vdb.rdepend.contains('!') && !vdb.idepend.contains('!') && !vdb.pdepend.contains('!') {
+        let has_vdb_bang =
+            vdb.rdepend.contains('!') || vdb.idepend.contains('!') || vdb.pdepend.contains('!');
+        let live_sub = if provider.request.dynamic_deps {
+            data.repos
+                .find(
+                    &vdb.cpv,
+                    (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+                )
+                .filter(|live| {
+                    has_vdb_bang
+                        || live.rdepend.contains('!')
+                        || live.idepend.contains('!')
+                        || live.pdepend.contains('!')
+                })
+                .and_then(|live| crate::depclean_dynamic::substitute_live_pkg_deps(vdb, live))
+        } else {
+            None
+        };
+        let (rdepend, idepend, pdepend) = match &live_sub {
+            Some(sub) => (
+                sub.rdepend.as_str(),
+                sub.idepend.as_str(),
+                sub.pdepend.as_str(),
+            ),
+            None => (
+                vdb.rdepend.as_str(),
+                vdb.idepend.as_str(),
+                vdb.pdepend.as_str(),
+            ),
+        };
+        if !rdepend.contains('!') && !idepend.contains('!') && !pdepend.contains('!') {
             continue;
         }
         let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
@@ -361,7 +391,7 @@ pub(crate) fn order_plan(
             .collect();
         let vdb_slot_key = (vdb.cpn.clone(), vdb.slot.slot.clone());
         let mut vdb_blockers = Vec::new();
-        for raw in [&vdb.rdepend, &vdb.idepend, &vdb.pdepend] {
+        for raw in [rdepend, idepend, pdepend] {
             if !raw.contains('!') {
                 continue;
             }

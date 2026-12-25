@@ -791,3 +791,192 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
     assert_eq!(cpvs(&p_g_only), ["app-misc/only-mismatch-1.0"]);
     assert_eq!(p_g_only.actions[0].kind, ActionKind::Ebuild);
 }
+
+fn stale_vdb_bdeps_ecosystem() -> mortis_solver::SolverData {
+    let mut eco = EcoBuilder::new();
+    eco.vdb("dev-build/cmake-3.30");
+    eco.repo("dev-build/cmake-3.30");
+    eco.repo("dev-build/cmake-3.31");
+    eco.vdb("dev-build/autoconf-2.73").slot("2.73");
+    eco.repo("dev-build/autoconf-2.73").slot("2.73");
+    eco.repo("dev-build/autoconf-2.72").slot("2.72");
+    eco.repo("dev-build/meson-format-array-0");
+    eco.repo("dev-build/source-only-tool-1.0");
+    eco.vdb("dev-lang/python-3.14.0").slot("3.14");
+    eco.repo("dev-lang/python-3.14.0").slot("3.14");
+    eco.repo("dev-lang/python-3.14.1").slot("3.14");
+    eco.repo("dev-lang/python-3.12.16").slot("3.12");
+    eco.repo("dev-lang/python-3.11.18").slot("3.11");
+    eco.repo("dev-libs/ghost-rdep-1.0");
+
+    // Transitive VDB pkg with stale uninstalled BDEPENDs + missing RDEPEND.
+    eco.vdb("dev-libs/deep-vdb-1.0")
+        .rdepend("dev-libs/ghost-rdep")
+        .bdepend("dev-build/meson-format-array || ( dev-lang/python:3.12 dev-lang/python:3.11 )");
+    eco.repo("dev-libs/deep-vdb-1.0")
+        .bdepend("dev-lang/python:3.14");
+
+    // Installed VDB pkg with both installed (`cmake`, `python:3.14` branch) and
+    // stale uninstalled (`autoconf:2.72`, `meson-format-array`, `python:3.12/3.11`) BDEPENDs.
+    eco.vdb("dev-libs/glib-2.82")
+        .rdepend("dev-libs/deep-vdb")
+        .bdepend(
+            "dev-build/cmake dev-build/autoconf:2.72 dev-build/meson-format-array \
+             || ( dev-lang/python:3.12 dev-lang/python:3.11 ) \
+             || ( dev-lang/python:3.14 dev-lang/python:3.12 )",
+        );
+    eco.repo("dev-libs/glib-2.82").rdepend("dev-libs/deep-vdb");
+
+    // Target upgrading 0.8.8 -> 0.8.9, depending on installed `glib` + live source BDEPEND.
+    eco.vdb("x11-libs/libnotify-0.8.8").rdepend("dev-libs/glib");
+    eco.repo("x11-libs/libnotify-0.8.9")
+        .rdepend("dev-libs/glib")
+        .bdepend("dev-build/cmake dev-build/source-only-tool");
+    eco.world(&["x11-libs/libnotify"]);
+    eco.build()
+}
+
+#[test]
+fn non_deep_vdb_cutoff_blocks_stale_bdeps_and_transitive_vdb_expansion() {
+    let data = stale_vdb_bdeps_ecosystem();
+
+    // Non-deep single-target upgrade (`deep = false`, `dynamic_deps = false`):
+    // pulls ONLY target + its own live `source-only-tool` BDEPEND — zero spurious
+    // transitive VDB deps (`ghost-rdep`) or stale VDB BDEPENDs (`autoconf:2.72`,
+    // `meson-format-array`, `python:3.11/3.12`)!
+    let mut ru = req(&["x11-libs/libnotify"]);
+    ru.update = true;
+    for r in [req(&["x11-libs/libnotify"]), ru] {
+        let plan = Engine::resolve_loaded(&data, &r);
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        assert_eq!(
+            cpvs(&plan),
+            ["dev-build/source-only-tool-1.0", "x11-libs/libnotify-0.8.9"]
+        );
+    }
+
+    // Single-target non-deep sub-slot cascade & orphaned-VDB holdback stay intact!
+    let mut eco = EcoBuilder::new();
+    eco.vdb("dev-libs/icu-75.1").slot("0/75");
+    eco.repo("dev-libs/icu-75.1").slot("0/75");
+    eco.repo("dev-libs/icu-76.1").slot("0/76");
+    eco.vdb("app-misc/app-1.0")
+        .rdepend("dev-libs/icu:0/75=")
+        .bdepend("dev-build/stale-ghost");
+    eco.repo("app-misc/app-1.0").rdepend("dev-libs/icu:=");
+    eco.repo("dev-build/stale-ghost-1.0");
+    let mut r_icu = req(&["dev-libs/icu"]);
+    r_icu.update = true;
+    let p_icu = Engine::resolve_loaded(&eco.build(), &r_icu);
+    assert!(p_icu.is_resolved(), "{:?}", p_icu.conflict);
+    assert_eq!(cpvs(&p_icu), ["dev-libs/icu-76.1", "app-misc/app-1.0"]);
+    assert_eq!(p_icu.actions[1].change, ChangeKind::SlotRebuild);
+}
+
+#[test]
+fn deep_auto_bdeps_keeps_vdb_installed_tools_and_skips_uninstalled_bdeps() {
+    let data = stale_vdb_bdeps_ecosystem();
+
+    // `-uDN` (`deep = true`, `with_bdeps = None`, `dynamic_deps = false`):
+    // upgrades installed VDB build tools (`cmake`, `python:3.14`) and source-built
+    // `libnotify-0.8.9` (+ its own live `source-only-tool`), while skipping stale
+    // uninstalled VDB BDEPENDs (`meson-format-array`, `autoconf:2.72`, `python:3.11/3.12`).
+    let mut r_auto = req(&["@world"]);
+    r_auto.update = true;
+    r_auto.deep = true;
+    r_auto.newuse = true;
+    let p_auto = Engine::resolve_loaded(&data, &r_auto);
+    assert!(p_auto.is_resolved(), "{:?}", p_auto.conflict);
+    let auto_cpvs = cpvs(&p_auto);
+    for want in [
+        "dev-build/cmake-3.31",
+        "dev-lang/python-3.14.1",
+        "dev-build/source-only-tool-1.0",
+        "x11-libs/libnotify-0.8.9",
+    ] {
+        assert!(auto_cpvs.contains(&want), "missing {want}: {auto_cpvs:?}");
+    }
+    for unwanted in [
+        "dev-build/autoconf-2.72",
+        "dev-build/meson-format-array-0",
+        "dev-lang/python-3.12.16",
+        "dev-lang/python-3.11.18",
+    ] {
+        assert!(
+            !auto_cpvs.contains(&unwanted),
+            "spurious {unwanted}: {auto_cpvs:?}"
+        );
+    }
+
+    // Explicit `--with-bdeps=y` under `--deep` STILL enforces VDB BDEPENDs strictly.
+    let mut r_strict = r_auto;
+    r_strict.with_bdeps = Some(true);
+    let p_strict = Engine::resolve_loaded(&data, &r_strict);
+    assert!(p_strict.is_resolved(), "{:?}", p_strict.conflict);
+    let strict_cpvs = cpvs(&p_strict);
+    for want in [
+        "dev-build/autoconf-2.72",
+        "dev-build/meson-format-array-0",
+        "dev-lang/python-3.12.16",
+    ] {
+        assert!(
+            strict_cpvs.contains(&want),
+            "missing {want}: {strict_cpvs:?}"
+        );
+    }
+}
+
+#[test]
+fn opt_in_dynamic_deps_substitutes_live_deps_and_preserves_subslot_bindings() {
+    let mut eco = EcoBuilder::new();
+    eco.vdb("dev-libs/icu-75.1").slot("0/75");
+    eco.repo("dev-libs/icu-75.1").slot("0/75");
+    eco.repo("dev-libs/icu-76.1").slot("0/76");
+    eco.repo("dev-libs/stale-dep-1.0");
+    eco.repo("dev-libs/live-dep-1.0");
+    eco.repo("dev-build/stale-bdep-1.0");
+    eco.repo("dev-build/live-bdep-1.0");
+    eco.vdb("app-misc/app-1.0")
+        .rdepend("dev-libs/icu:0/75= dev-libs/stale-dep")
+        .bdepend("dev-build/stale-bdep");
+    eco.repo("app-misc/app-1.0")
+        .rdepend("dev-libs/icu:= dev-libs/live-dep")
+        .bdepend("dev-build/live-bdep");
+    eco.world(&["app-misc/app"]);
+    let data = eco.build();
+
+    // Default `dynamic_deps = false` with `--deep --with-bdeps=y` reads VDB deps verbatim.
+    let mut r_static = req(&["@world"]);
+    r_static.deep = true;
+    r_static.with_bdeps = Some(true);
+    let p_static = Engine::resolve_loaded(&data, &r_static);
+    assert!(p_static.is_resolved(), "{:?}", p_static.conflict);
+    assert_eq!(
+        cpvs(&p_static),
+        ["dev-build/stale-bdep-1.0", "dev-libs/stale-dep-1.0"]
+    );
+
+    // Opt-in `dynamic_deps = true` substitutes live repo deps onto VDB (`live-*`, NOT `stale-*`).
+    let mut r_dyn = r_static;
+    r_dyn.dynamic_deps = true;
+    let p_dyn = Engine::resolve_loaded(&data, &r_dyn);
+    assert!(p_dyn.is_resolved(), "{:?}", p_dyn.conflict);
+    assert_eq!(
+        cpvs(&p_dyn),
+        ["dev-build/live-bdep-1.0", "dev-libs/live-dep-1.0"]
+    );
+
+    // Built `:=` sub-slot binding `dev-libs/icu:0/75=` is preserved under `dynamic_deps = true`.
+    let mut r_sub = req(&["@world"]);
+    r_sub.update = true;
+    r_sub.deep = true;
+    r_sub.dynamic_deps = true;
+    let p_sub = Engine::resolve_loaded(&data, &r_sub);
+    assert!(p_sub.is_resolved(), "{:?}", p_sub.conflict);
+    let app = p_sub
+        .actions
+        .iter()
+        .find(|a| a.cpv == "app-misc/app-1.0")
+        .unwrap();
+    assert_eq!(app.change, ChangeKind::SlotRebuild);
+}

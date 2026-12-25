@@ -616,7 +616,20 @@ fn diagnose_reverse_constraints(
             continue;
         };
         let owner_label = vdb.cpv.to_string();
-        for raw in [&vdb.rdepend, &vdb.idepend, &vdb.pdepend] {
+        let live_sub = provider.dynamic_vdb_deps(vdb);
+        let (rdepend, idepend, pdepend) = match &live_sub {
+            Some(sub) => (
+                sub.rdepend.as_str(),
+                sub.idepend.as_str(),
+                sub.pdepend.as_str(),
+            ),
+            None => (
+                vdb.rdepend.as_str(),
+                vdb.idepend.as_str(),
+                vdb.pdepend.as_str(),
+            ),
+        };
+        for raw in [rdepend, idepend, pdepend] {
             if !raw.contains(&cand_cpn.package) {
                 continue;
             }

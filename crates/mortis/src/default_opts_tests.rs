@@ -333,3 +333,72 @@ fn prune_inherits_ask_with_bdeps_and_keep_going_preserving_none_default() {
     assert!(req_ov.dynamic_deps);
     assert!(!ask_nb);
 }
+
+#[test]
+fn solver_and_weave_inherit_dynamic_deps_with_false_default_and_cli_override() {
+    // Without `--dynamic-deps` in EMERGE_DEFAULT_OPTS, solver/weave stay `false`.
+    let cfg_plain = cfg_with("--jobs 4 --verbose");
+    let mut req_plain = ResolveRequest::default();
+    let mut verb = Verbosity::Normal;
+    let mut color = ColorChoice::Auto;
+    apply_solver_defaults(
+        &cfg_plain,
+        &mut req_plain,
+        &mut verb,
+        &mut color,
+        &ExplicitFlags::default(),
+    );
+    assert!(!req_plain.dynamic_deps);
+
+    // `--dynamic-deps=y` and space-separated `--dynamic-deps y` are inherited by resolve & weave.
+    for raw in ["--dynamic-deps=y", "--dynamic-deps y"] {
+        let cfg = cfg_with(raw);
+        let mut req_r = ResolveRequest::default();
+        apply_solver_defaults(
+            &cfg,
+            &mut req_r,
+            &mut verb,
+            &mut color,
+            &ExplicitFlags::default(),
+        );
+        assert!(req_r.dynamic_deps, "resolve should inherit {raw}");
+
+        let mut req_w = ResolveRequest::default();
+        let mut exec = ExecOptions::default();
+        let mut ask = false;
+        apply_weave_defaults(
+            &cfg,
+            &mut req_w,
+            &mut exec,
+            false,
+            &mut ask,
+            &mut verb,
+            &mut color,
+            Output::Human,
+            &ExplicitFlags::default(),
+        );
+        assert!(req_w.dynamic_deps, "weave should inherit {raw}");
+
+        // Explicit CLI `--dynamic-deps=n` overrides `EMERGE_DEFAULT_OPTS="--dynamic-deps=y"`.
+        let mut req_ov = ResolveRequest {
+            dynamic_deps: false,
+            ..ResolveRequest::default()
+        };
+        let exp = ExplicitFlags {
+            dynamic_deps: true,
+            ..ExplicitFlags::default()
+        };
+        apply_weave_defaults(
+            &cfg,
+            &mut req_ov,
+            &mut exec,
+            false,
+            &mut ask,
+            &mut verb,
+            &mut color,
+            Output::Human,
+            &exp,
+        );
+        assert!(!req_ov.dynamic_deps, "CLI override must win for {raw}");
+    }
+}

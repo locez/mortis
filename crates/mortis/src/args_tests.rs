@@ -198,7 +198,11 @@ fn resolve_parses_all_emerge_solver_flags() {
     assert!(k.request.usepkgonly && k.request.usepkg && !k.request.getbinpkg);
 
     let d = resolve("resolve @system").unwrap();
-    assert!(d.paths.config_root.is_none() && d.paths.root.is_none());
+    assert!(d.paths.config_root.is_none() && d.paths.root.is_none() && !d.request.dynamic_deps);
+    let dd_y = resolve("resolve --dynamic-deps=y @system").unwrap();
+    assert!(dd_y.request.dynamic_deps && dd_y.explicit.dynamic_deps);
+    let dd_n = resolve("resolve --dynamic-deps n @system").unwrap();
+    assert!(!dd_n.request.dynamic_deps && dd_n.explicit.dynamic_deps);
 }
 
 #[test]
@@ -248,6 +252,7 @@ fn rejects_bad_combinations() {
     for (line, needle) in [
         ("resolve", "nothing to resolve"),
         ("resolve --with-bdeps=maybe @world", "expected y or n"),
+        ("resolve --dynamic-deps=maybe @world", "expected y or n"),
         ("resolve --repo-override noequals @world", "<name>=<path>"),
         ("resolve --repo-override =/p @world", "non-empty"),
         ("resolve --merge=native @world", "merge"),
@@ -303,13 +308,32 @@ fn weave_parses_solver_and_execution_flags() {
     assert_eq!(weave("weave --jobs=5 @world").unwrap().exec.jobs, 5);
     assert_eq!(weave("weave --jobs 7 @world").unwrap().exec.jobs, 7);
 
-    // `mortis upgrade` defaults to `-uDN @world` and accepts extra flags/targets.
+    // `mortis upgrade` defaults to `-uDN @world` (`dynamic_deps: false`) and accepts extra flags/targets.
     let upg = weave("upgrade").unwrap();
     assert_eq!(upg.invoked_as, CommandKind::Upgrade);
-    assert!(upg.request.update && upg.request.deep && upg.request.newuse);
+    assert!(
+        upg.request.update && upg.request.deep && upg.request.newuse && !upg.request.dynamic_deps
+    );
     assert_eq!(upg.merge_backend, MergeBackend::Native);
     assert_eq!(upg.request.targets, ["@world"]);
     assert!(!upg.pretend && !upg.exec.dry_run && !upg.ask);
+
+    let upg_dd = weave("upgrade --dynamic-deps=y").unwrap();
+    assert!(upg_dd.request.dynamic_deps && upg_dd.explicit.dynamic_deps);
+    let weave_dd = weave("weave --dynamic-deps y @world").unwrap();
+    assert!(weave_dd.request.dynamic_deps && weave_dd.explicit.dynamic_deps);
+    let weave_def = weave("weave @world").unwrap();
+    assert!(!weave_def.request.dynamic_deps && !weave_def.explicit.dynamic_deps);
+    let fetch_dd = fetch("fetch --dynamic-deps=y @world").unwrap();
+    let PlanInput::Native {
+        request: fdd_req,
+        explicit: fdd_exp,
+        ..
+    } = fetch_dd.plan
+    else {
+        panic!("expected native plan");
+    };
+    assert!(fdd_req.dynamic_deps && fdd_exp.dynamic_deps);
 
     // Bare `-j` / `--jobs` without numeric value defaults to CPU count, matching `emerge -j`.
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
@@ -746,6 +770,10 @@ fn help_and_version() {
     assert!(render_help(Some(HelpTopic::Upgrade)).contains("--merge"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--deselect"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--dynamic-deps=y|n"));
+    assert!(render_help(Some(HelpTopic::Prune)).contains("[default: y]"));
+    assert!(render_help(Some(HelpTopic::Weave)).contains("--dynamic-deps=y|n"));
+    assert!(render_help(Some(HelpTopic::Weave)).contains("[default: n]"));
+    assert!(render_help(Some(HelpTopic::Resolve)).contains("--dynamic-deps=y|n"));
     assert!(render_help(Some(HelpTopic::Prune)).contains("--exclude"));
     assert!(top.contains("-pc / -ac"));
     assert!(top.contains("--deselect <atoms...>"));

@@ -55,6 +55,11 @@ pub struct ResolveRequest {
     /// `-e` / `--emptytree`.
     #[serde(default)]
     pub empty_tree: bool,
+    /// `--dynamic-deps=y|n`: substitute live repository cache dependencies onto
+    /// installed VDB packages while preserving built `:=` sub-slot atoms
+    /// (default `false` for resolve/weave/upgrade).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dynamic_deps: bool,
 }
 
 /// Overall outcome of dependency resolution.

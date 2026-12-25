@@ -89,6 +89,14 @@ fn completes_subcommands_flags_option_values_and_shells() {
         None,
     );
     assert_eq!(values(&dd_bash), ["n"]);
+    let weave_dd = complete_words(&vec_s(&["mortis", "weave", "--dyn"]), None, None);
+    assert_eq!(values(&weave_dd), ["--dynamic-deps="]);
+    let res_dd = complete_words(
+        &vec_s(&["mortis", "resolve", "--dynamic-deps="]),
+        None,
+        None,
+    );
+    assert_eq!(values(&res_dd), ["--dynamic-deps=y", "--dynamic-deps=n"]);
     let res_f = complete_words(&vec_s(&["mortis", "resolve", "--a"]), None, None);
     assert!(res_f.is_empty(), "{res_f:?}");
     let res_m = complete_words(&vec_s(&["mortis", "resolve", "--m"]), None, None);

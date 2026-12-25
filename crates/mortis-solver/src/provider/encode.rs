@@ -420,44 +420,56 @@ impl PortageProvider<'_> {
         }
     }
 
-    /// Quick satisfiability check for optional `--with-bdeps-auto` deps on
-    /// already-installed VDB packages (avoids false UNSAT on retired build deps).
-    pub(super) fn is_expr_satisfiable_hint(&self, expr: &GroundedExpr) -> bool {
+    /// Returns `true` if at least one currently installed VDB package matches `atom`.
+    pub(super) fn is_atom_satisfied_in_vdb(&self, atom: &GroundedAtom) -> bool {
+        self.data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
+            idxs.iter().any(|&vi| {
+                let m = self.cached_vdb_meta(vi);
+                atom.matches_full(
+                    &m.cpv,
+                    &m.slot,
+                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
+                    &m.eff_use.iuse_effective,
+                    &m.eff_use.enabled,
+                )
+            })
+        })
+    }
+
+    /// Recursively checks whether a grounded dependency expression is currently
+    /// satisfied in `self.data.vdb` alone (never falling back to `data.repos`).
+    pub(super) fn is_expr_satisfied_in_vdb(&self, expr: &GroundedExpr) -> bool {
         match expr {
             GroundedExpr::Atom(atom) => {
                 if atom.blocker.is_blocker() || self.is_grounded_provided(atom) {
                     return true;
                 }
-                let vdb_ok = self.data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-                    idxs.iter().any(|&vi| {
-                        let m = self.cached_vdb_meta(vi);
-                        atom.matches_full(
-                            &m.cpv,
-                            &m.slot,
-                            (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                            &m.eff_use.iuse_effective,
-                            &m.eff_use.enabled,
-                        )
-                    })
-                });
-                vdb_ok
-                    || self.data.repos.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-                        idxs.iter().any(|&ri| {
-                            let m = self.cached_repo_meta(ri);
-                            m.excluded.is_none()
-                                && atom.matches_full(
-                                    &m.cpv,
-                                    &m.slot,
-                                    Some(&m.repo),
-                                    &m.eff_use.iuse_effective,
-                                    &m.eff_use.enabled,
-                                )
-                        })
-                    })
+                self.is_atom_satisfied_in_vdb(atom)
             }
-            GroundedExpr::AllOf(v) => v.iter().all(|e| self.is_expr_satisfiable_hint(e)),
-            GroundedExpr::AnyOf(v) => v.iter().any(|e| self.is_expr_satisfiable_hint(e)),
+            GroundedExpr::AllOf(v) => v.iter().all(|e| self.is_expr_satisfied_in_vdb(e)),
+            GroundedExpr::AnyOf(v) => v.iter().any(|e| self.is_expr_satisfied_in_vdb(e)),
         }
+    }
+
+    /// Filters optional `--with-bdeps=auto` VDB build-time expressions down to
+    /// only those currently satisfied in VDB, evaluating top-level `AllOf`
+    /// children independently so installed build tools stay in the solve graph
+    /// without resurrecting uninstalled or stale historical `BDEPEND`s.
+    pub(super) fn filter_vdb_satisfied_exprs(&self, exprs: &[GroundedExpr]) -> Vec<GroundedExpr> {
+        let mut out = Vec::new();
+        for expr in exprs {
+            match expr {
+                GroundedExpr::AllOf(inner) => {
+                    out.extend(self.filter_vdb_satisfied_exprs(inner));
+                }
+                GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {
+                    if self.is_expr_satisfied_in_vdb(expr) {
+                        out.push(expr.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

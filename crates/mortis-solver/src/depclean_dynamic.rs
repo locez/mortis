@@ -43,9 +43,27 @@ pub(crate) fn apply_dynamic_deps<'a>(
     Cow::Owned(updated)
 }
 
-fn apply_live_pkg_deps(vdb_pkg: &mut VdbPkg, live: &RepoPkg) {
+/// Substituted dependency strings (`DEPEND`, `RDEPEND`, `BDEPEND`, `IDEPEND`,
+/// `PDEPEND`) computed from a live [`RepoPkg`] with built `:=` sub-slot atoms
+/// preserved from the installed [`VdbPkg`].
+#[derive(Debug, Clone)]
+pub(crate) struct SubstitutedDeps {
+    pub(crate) depend: String,
+    pub(crate) rdepend: String,
+    pub(crate) bdepend: String,
+    pub(crate) idepend: String,
+    pub(crate) pdepend: String,
+}
+
+/// Computes live dependency strings for `vdb_pkg` from `live` while preserving
+/// built `:=` sub-slot operator atoms, returning `None` if EAPI compatibility
+/// disallows substitution.
+pub(crate) fn substitute_live_pkg_deps(
+    vdb_pkg: &VdbPkg,
+    live: &RepoPkg,
+) -> Option<SubstitutedDeps> {
     if !eapi_is_supported(&vdb_pkg.eapi) || !eapi_is_supported(&live.eapi) {
-        return;
+        return None;
     }
 
     let preserved = if eapi_supports_slot_operator(&vdb_pkg.eapi) {
@@ -55,14 +73,26 @@ fn apply_live_pkg_deps(vdb_pkg: &mut VdbPkg, live: &RepoPkg) {
     };
 
     if preserved.any_non_empty() && !eapi_supports_slot_operator(&live.eapi) {
-        return;
+        return None;
     }
 
-    vdb_pkg.depend = append_preserved(&live.depend, &preserved.depend);
-    vdb_pkg.rdepend = append_preserved(&live.rdepend, &preserved.rdepend);
-    vdb_pkg.bdepend = append_preserved(&live.bdepend, &preserved.bdepend);
-    vdb_pkg.idepend = append_preserved(&live.idepend, &preserved.idepend);
-    vdb_pkg.pdepend = append_preserved(&live.pdepend, &preserved.pdepend);
+    Some(SubstitutedDeps {
+        depend: append_preserved(&live.depend, &preserved.depend),
+        rdepend: append_preserved(&live.rdepend, &preserved.rdepend),
+        bdepend: append_preserved(&live.bdepend, &preserved.bdepend),
+        idepend: append_preserved(&live.idepend, &preserved.idepend),
+        pdepend: append_preserved(&live.pdepend, &preserved.pdepend),
+    })
+}
+
+fn apply_live_pkg_deps(vdb_pkg: &mut VdbPkg, live: &RepoPkg) {
+    if let Some(sub) = substitute_live_pkg_deps(vdb_pkg, live) {
+        vdb_pkg.depend = sub.depend;
+        vdb_pkg.rdepend = sub.rdepend;
+        vdb_pkg.bdepend = sub.bdepend;
+        vdb_pkg.idepend = sub.idepend;
+        vdb_pkg.pdepend = sub.pdepend;
+    }
 }
 
 #[derive(Default)]
