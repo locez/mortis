@@ -17,7 +17,7 @@ use mortis_plan::HookEvent;
 
 pub use manifest::{DEFAULT_HOOK_TIMEOUT_SECS, HookManifest, parse_hook_manifest};
 pub use security::{
-    HookSecurityError, is_effective_root, kill_process_group, verify_root_safe_executable,
+    HookSecurityError, is_effective_root, kill_process_group, verify_root_safe_dir,
     verify_root_safe_target,
 };
 use security::{
@@ -214,6 +214,88 @@ pub fn discover_hooks(
     discover_hooks_with_policy(config_root, fail_closed, policy)
 }
 
+fn fail_or_warn(
+    strict: bool,
+    warnings: &mut Vec<String>,
+    err: HookLoadError,
+) -> Result<(), HookLoadError> {
+    if strict {
+        Err(err)
+    } else {
+        warnings.push(err.to_string());
+        Ok(())
+    }
+}
+
+fn list_hook_entries(
+    hooks_dir: &Path,
+    policy: Option<OwnerPolicy>,
+) -> Result<Vec<PathBuf>, HookLoadError> {
+    // Existence-first discovery check (§2.5): MUST `lstat` hooks.d BEFORE
+    // inspecting any ancestor directories.
+    match lstat_raw(hooks_dir) {
+        Ok(_) => {}
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+            return Ok(Vec::new());
+        }
+        Err(source) => {
+            return Err(HookLoadError::Io {
+                path: hooks_dir.to_path_buf(),
+                source,
+            });
+        }
+    }
+
+    let resolved_dir = verify_dir_with_policy(hooks_dir, policy)?;
+    let rd = fs::read_dir(&resolved_dir).map_err(|source| HookLoadError::Io {
+        path: resolved_dir.clone(),
+        source,
+    })?;
+
+    let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+    for item in rd {
+        let entry = item.map_err(|source| HookLoadError::Io {
+            path: resolved_dir.clone(),
+            source,
+        })?;
+        let fname = entry.file_name();
+        let bytes = fname.as_bytes();
+        if bytes.starts_with(b".") || !bytes.ends_with(b".conf") {
+            continue;
+        }
+        let path = hooks_dir.join(&fname);
+        // Ignore subdirectories (and symlinks resolving to subdirectories) silently.
+        if let Ok(lst) = lstat_raw(&path) {
+            let ft = lst.st_mode & libc::S_IFMT;
+            if ft == libc::S_IFDIR
+                || (ft == libc::S_IFLNK
+                    && stat_raw(&path).is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR))
+            {
+                continue;
+            }
+        }
+        entries.push((bytes.to_vec(), path));
+    }
+
+    // Strict byte-wise lexicographic sort on filename (§2.1).
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries.into_iter().map(|(_, p)| p).collect())
+}
+
+fn read_hook_manifest(
+    path: &Path,
+    policy: Option<OwnerPolicy>,
+) -> Result<(HookManifest, Vec<String>), HookLoadError> {
+    let mut file = open_manifest_with_policy(path, policy)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|source| HookLoadError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    parse_hook_manifest(path, &raw)
+}
+
 pub(crate) fn discover_hooks_with_policy(
     config_root: &Path,
     fail_closed: bool,
@@ -227,158 +309,44 @@ pub(crate) fn discover_hooks_with_policy(
     };
     let hooks_dir = abs_root.join("etc/mortis/hooks.d");
     let strict = policy.is_some() || fail_closed;
-
-    // Existence-first discovery check (§2.5): MUST `lstat` hooks.d BEFORE
-    // inspecting any ancestor directories.
-    match lstat_raw(&hooks_dir) {
-        Ok(_) => {}
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
-            return Ok(HookDiscovery::default());
-        }
-        Err(source) => {
-            let err = HookLoadError::Io {
-                path: hooks_dir,
-                source,
-            };
-            if strict {
-                return Err(err);
-            }
-            return Ok(HookDiscovery {
-                hooks: Vec::new(),
-                warnings: vec![err.to_string()],
-            });
-        }
-    }
-
-    let resolved_dir = match verify_dir_with_policy(&hooks_dir, policy) {
-        Ok(dir) => dir,
-        Err(err) => {
-            let load_err = HookLoadError::Security(err);
-            if strict {
-                return Err(load_err);
-            }
-            return Ok(HookDiscovery {
-                hooks: Vec::new(),
-                warnings: vec![load_err.to_string()],
-            });
-        }
-    };
-
-    let rd = match fs::read_dir(&resolved_dir) {
-        Ok(rd) => rd,
-        Err(source) => {
-            let err = HookLoadError::Io {
-                path: resolved_dir,
-                source,
-            };
-            if strict {
-                return Err(err);
-            }
-            return Ok(HookDiscovery {
-                hooks: Vec::new(),
-                warnings: vec![err.to_string()],
-            });
-        }
-    };
-
-    let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
-    for item in rd {
-        let entry = match item {
-            Ok(e) => e,
-            Err(source) => {
-                let err = HookLoadError::Io {
-                    path: resolved_dir.clone(),
-                    source,
-                };
-                if strict {
-                    return Err(err);
-                }
-                return Ok(HookDiscovery {
-                    hooks: Vec::new(),
-                    warnings: vec![err.to_string()],
-                });
-            }
-        };
-        let fname = entry.file_name();
-        let bytes = fname.as_bytes();
-        if bytes.starts_with(b".") || !bytes.ends_with(b".conf") {
-            continue;
-        }
-        let path = hooks_dir.join(&fname);
-        // Ignore subdirectories (and symlinks resolving to subdirectories) silently.
-        if let Ok(lst) = lstat_raw(&path) {
-            let ft = lst.st_mode & libc::S_IFMT;
-            if ft == libc::S_IFDIR {
-                continue;
-            }
-            if ft == libc::S_IFLNK
-                && stat_raw(&path).is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
-            {
-                continue;
-            }
-        }
-        entries.push((bytes.to_vec(), path));
-    }
-
-    // Strict byte-wise lexicographic sort on filename (§2.1).
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
     let mut discovery = HookDiscovery::default();
+
+    let entries = match list_hook_entries(&hooks_dir, policy) {
+        Ok(entries) => entries,
+        Err(err) => {
+            fail_or_warn(strict, &mut discovery.warnings, err)?;
+            return Ok(discovery);
+        }
+    };
+
     let mut seen_names: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut first_config_writer: Option<(String, PathBuf)> = None;
 
-    for (_, path) in entries {
-        let mut file = match open_manifest_with_policy(&path, policy) {
-            Ok(f) => f,
-            Err(err) => {
-                let load_err = HookLoadError::Security(err);
-                if strict {
-                    return Err(load_err);
-                }
-                discovery.warnings.push(load_err.to_string());
-                continue;
-            }
-        };
-
-        let mut raw = Vec::new();
-        if let Err(source) = file.read_to_end(&mut raw) {
-            let err = HookLoadError::Io { path, source };
-            if strict {
-                return Err(err);
-            }
-            discovery.warnings.push(err.to_string());
-            continue;
-        }
-
-        let (manifest, mut parse_warnings) = match parse_hook_manifest(&path, &raw) {
+    for path in entries {
+        let (manifest, mut parse_warnings) = match read_hook_manifest(&path, policy) {
             Ok(parsed) => parsed,
             Err(err) => {
-                if strict {
-                    return Err(err);
-                }
-                discovery.warnings.push(err.to_string());
+                fail_or_warn(strict, &mut discovery.warnings, err)?;
                 continue;
             }
         };
 
         if let Some(first) = seen_names.get(&manifest.name) {
-            let err = HookLoadError::DuplicateName {
-                name: manifest.name.clone(),
-                first: first.clone(),
-                second: path,
-            };
-            if strict {
-                return Err(err);
-            }
-            discovery.warnings.push(err.to_string());
+            fail_or_warn(
+                strict,
+                &mut discovery.warnings,
+                HookLoadError::DuplicateName {
+                    name: manifest.name.clone(),
+                    first: first.clone(),
+                    second: path,
+                },
+            )?;
             continue;
         }
 
         // Enforce §2.5 rule 4 on `argv[0]` whenever root security policy is active.
-        if policy.is_some()
-            && let Err(err) = verify_executable_with_policy(manifest.argv0(), policy)
-        {
-            return Err(HookLoadError::Security(err));
+        if policy.is_some() {
+            verify_executable_with_policy(manifest.argv0(), policy)?;
         }
 
         seen_names.insert(manifest.name.clone(), path.clone());
@@ -405,26 +373,30 @@ pub(crate) fn discover_hooks_with_policy(
 }
 
 #[cfg(test)]
+pub(super) fn tmp_dir(tag: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "mortis-hooks-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn tmp_root(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-hooks-mod-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn existence_first_under_tmp_root_policy_is_noop_when_absent_and_fails_when_present() {
-        let root = tmp_root("existence-first");
+        let root = tmp_dir("existence-first");
 
         // 1. Missing hooks.d under /tmp (mode 01777): MUST return empty without
         //    inspecting /tmp even under OwnerPolicy::ROOT.

@@ -140,22 +140,39 @@ impl UseEvaluator {
         !missing_keywords(&pgroups, &unstable).is_empty()
     }
 
-    /// Evaluates `pkg.license` under `enabled_use` against `ACCEPT_LICENSE`,
-    /// `/etc/portage/package.license`, and `profiles/license_groups`.
-    pub fn check_license(
+    /// Global `ACCEPT_LICENSE` tokens (defaults to `["*", "-@EULA"]` when unset).
+    pub fn global_accept_license(&self) -> &[String] {
+        &self.global_accept_license
+    }
+
+    /// Expands a `profiles/license_groups` group name (with or without a leading
+    /// `@`) into its effective set of license names, handling nested `@group`
+    /// references, cycles, and nested negations (`-lic`, `-@sub`).
+    pub fn expand_license_group(&self, group: &str) -> BTreeSet<String> {
+        let name = group.strip_prefix('@').unwrap_or(group);
+        let mut expanded = Vec::new();
+        self.expand_one_license(&format!("@{name}"), &mut BTreeSet::new(), &mut expanded);
+        let mut out = BTreeSet::new();
+        for tok in expanded {
+            if tok == "-*" {
+                out.clear();
+            } else if let Some(neg) = tok.strip_prefix('-') {
+                out.remove(neg);
+            } else {
+                out.insert(tok);
+            }
+        }
+        out
+    }
+
+    /// Computes the effective set of accepted license names for `pkg` from
+    /// global `ACCEPT_LICENSE`, indexed `/etc/portage/package.license` matches,
+    /// and `profiles/license_groups`, expanding `*` against `all_licenses`.
+    pub fn accepted_licenses_for(
         &self,
         pkg: &PkgMeta<'_>,
-        enabled_use: &BTreeSet<String>,
-    ) -> Result<(), LicenseMismatch> {
-        if pkg.license.trim().is_empty() {
-            return Ok(());
-        }
-        let Ok(expr) = parse_license(pkg.license) else {
-            return Ok(());
-        };
-        let mut all_licenses = BTreeSet::new();
-        collect_license_names(&expr, &mut all_licenses);
-
+        all_licenses: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
         let mut tokens = self.global_accept_license.clone();
         for rule in self.user_package_license.matches(pkg) {
             tokens.extend(rule.iter().cloned());
@@ -172,6 +189,25 @@ impl UseEvaluator {
                 accepted.insert(tok);
             }
         }
+        accepted
+    }
+
+    /// Evaluates `pkg.license` under `enabled_use` against `ACCEPT_LICENSE`,
+    /// `/etc/portage/package.license`, and `profiles/license_groups`.
+    pub fn check_license(
+        &self,
+        pkg: &PkgMeta<'_>,
+        enabled_use: &BTreeSet<String>,
+    ) -> Result<(), LicenseMismatch> {
+        if pkg.license.trim().is_empty() {
+            return Ok(());
+        }
+        let Ok(expr) = parse_license(pkg.license) else {
+            return Ok(());
+        };
+        let mut all_licenses = BTreeSet::new();
+        collect_license_names(&expr, &mut all_licenses);
+        let accepted = self.accepted_licenses_for(pkg, &all_licenses);
 
         let mut missing = Vec::new();
         eval_license_expr(&expr, enabled_use, &accepted, &mut missing);
@@ -626,5 +662,84 @@ mod tests {
         };
         assert!(!eval.was_unmasked(&p_cleared));
         assert_eq!(eval.keyword_status(&p_cleared), KeywordStatus::Accepted);
+    }
+
+    #[test]
+    fn expand_license_group_handles_nested_negations_diamonds_and_cycles() {
+        let mut cfg = sample_config();
+        cfg.license_groups.insert(
+            "COMMON".into(),
+            vec!["MIT".into(), "BSD".into(), "DROP".into()],
+        );
+        cfg.license_groups
+            .insert("LEFT".into(), vec!["@COMMON".into(), "Apache-2.0".into()]);
+        cfg.license_groups
+            .insert("EXCL".into(), vec!["@COMMON".into(), "-BSD".into()]);
+        cfg.license_groups
+            .insert("NET".into(), vec!["@LEFT".into(), "-@EXCL".into()]);
+        cfg.license_groups
+            .insert("CYC_A".into(), vec!["@CYC_B".into(), "GPL-3".into()]);
+        cfg.license_groups
+            .insert("CYC_B".into(), vec!["@CYC_A".into(), "LGPL-2".into()]);
+
+        let eval = UseEvaluator::new(&cfg);
+        assert_eq!(eval.global_accept_license(), &["@FREE", "-@EULA"]);
+
+        // @LEFT expands MIT, BSD, DROP, Apache-2.0; -@EXCL negates MIT/BSD/DROP and
+        // double-negates -BSD back into +BSD -> {Apache-2.0, BSD}.
+        let expected_net: BTreeSet<String> = ["Apache-2.0", "BSD"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(eval.expand_license_group("NET"), expected_net);
+        assert_eq!(eval.expand_license_group("@NET"), expected_net);
+
+        let expected_cyc: BTreeSet<String> =
+            ["GPL-3", "LGPL-2"].into_iter().map(str::to_owned).collect();
+        assert_eq!(eval.expand_license_group("CYC_A"), expected_cyc);
+        assert!(eval.expand_license_group("NONEXISTENT").is_empty());
+    }
+
+    #[test]
+    fn accepted_licenses_for_applies_wildcards_package_license_and_negations() {
+        let mut cfg = sample_config();
+        cfg.vars
+            .insert("ACCEPT_LICENSE".into(), "* -@EULA -GPL-2".into());
+        cfg.user_package_license
+            .push(("dev-libs/demo".into(), vec!["@EULA".into(), "-MIT".into()]));
+        cfg.user_package_license
+            .push(("=dev-libs/demo-2.0".into(), vec!["-*".into(), "MIT".into()]));
+
+        let eval = UseEvaluator::new(&cfg);
+        let slot: Slot = "0".parse().unwrap();
+        let kws = parse_keywords("amd64").unwrap();
+        let universe: BTreeSet<String> = ["GPL-2", "MIT", "NVIDIA", "Apache-2.0"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let c1: Cpv = "dev-libs/demo-1.0".parse().unwrap();
+        let p1 = PkgMeta {
+            cpv: &c1,
+            slot: &slot,
+            repo: Some("gentoo"),
+            eapi: "8",
+            keywords: &kws,
+            iuse: &[],
+            restrict: "",
+            properties: "",
+            license: "",
+        };
+        assert_eq!(
+            eval.accepted_licenses_for(&p1, &universe),
+            BTreeSet::from(["Apache-2.0".into(), "NVIDIA".into()])
+        );
+
+        let c2: Cpv = "dev-libs/demo-2.0".parse().unwrap();
+        let p2 = PkgMeta { cpv: &c2, ..p1 };
+        assert_eq!(
+            eval.accepted_licenses_for(&p2, &universe),
+            BTreeSet::from(["MIT".into()])
+        );
     }
 }

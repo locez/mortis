@@ -2,71 +2,23 @@
 //! validation, path normalization, security target verification, and pure-Rust
 //! `watch`/`stamp` `stat` fast-path (`docs/HOOKS.md` §2.1–§2.5, §3.2).
 
-use std::fs::{self, File};
-use std::os::fd::AsRawFd;
+mod common;
+
+use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::TempRoot;
 use mortis_plan::{HookEvent, HookOnError};
 use mortis_store::hooks::{
     DEFAULT_HOOK_TIMEOUT_SECS, FileTimestamp, HookLoadError, HookSecurityError, StampUpdateOutcome,
     WatchVerdict, auto_stamp_path, check_watch_freshness, discover_hooks, is_effective_root,
     normalize_abs_path, parse_hook_manifest, refresh_auto_stamp_after_write, update_auto_stamp,
-    verify_root_safe_executable, verify_root_safe_target,
+    verify_root_safe_dir, verify_root_safe_target,
 };
 
-struct TempRoot(PathBuf);
-
-impl TempRoot {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-hooks-int-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn write(&self, rel: &str, content: &str) -> PathBuf {
-        let p = self.0.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(&p, content).unwrap();
-        p
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[allow(unsafe_code)]
-fn set_path_mtime(path: &Path, secs: i64, nanos: i64) {
-    let f = File::open(path).unwrap();
-    let times = [
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: libc::UTIME_OMIT,
-        },
-        libc::timespec {
-            tv_sec: secs as libc::time_t,
-            tv_nsec: nanos as libc::c_long,
-        },
-    ];
-    // SAFETY: `f` is a valid open descriptor and `times` is a valid 2-element array.
-    let rc = unsafe { libc::futimens(f.as_raw_fd(), times.as_ptr()) };
-    assert_eq!(rc, 0, "futimens failed on {}", path.display());
-}
-
-#[allow(unsafe_code)]
-fn set_symlink_mtime(path: &Path, secs: i64, nanos: i64) {
+fn set_mtime_raw(path: &Path, secs: i64, nanos: i64, flags: libc::c_int) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -80,16 +32,17 @@ fn set_symlink_mtime(path: &Path, secs: i64, nanos: i64) {
             tv_nsec: nanos as libc::c_long,
         },
     ];
-    // SAFETY: `c_path` is NUL-terminated and `times` is initialized.
-    let rc = unsafe {
-        libc::utimensat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            times.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
+    // SAFETY: `c_path` is NUL-terminated and `times` is an initialized 2-element array.
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), flags) };
     assert_eq!(rc, 0, "utimensat failed on {}", path.display());
+}
+
+fn set_path_mtime(path: &Path, secs: i64, nanos: i64) {
+    set_mtime_raw(path, secs, nanos, 0);
+}
+
+fn set_symlink_mtime(path: &Path, secs: i64, nanos: i64) {
+    set_mtime_raw(path, secs, nanos, libc::AT_SYMLINK_NOFOLLOW);
 }
 
 #[test]
@@ -332,21 +285,22 @@ fn discover_hooks_sorting_filtering_duplicate_name_config_writer_and_fail_closed
 }
 
 #[test]
-fn root_safe_target_and_executable_enforce_root_chain() {
-    // /etc/hosts and /usr/bin/true (or /bin/true) are root-owned 0644/0755 on Linux.
+fn root_safe_target_and_dir_enforce_root_chain() {
+    // /etc and /etc/hosts are root-owned 0755/0644 on Linux.
     if Path::new("/etc/hosts").is_file() {
         let resolved = verify_root_safe_target(Path::new("/etc/hosts")).unwrap();
         assert_eq!(resolved, PathBuf::from("/etc/hosts"));
         assert!(matches!(
-            verify_root_safe_executable(Path::new("/etc/hosts")),
-            Err(HookSecurityError::NotExecutable { .. })
+            verify_root_safe_dir(Path::new("/etc/hosts")),
+            Err(HookSecurityError::NotADirectory { .. })
         ));
     }
-    let true_bin = [Path::new("/usr/bin/true"), Path::new("/bin/true")]
-        .into_iter()
-        .find(|p| p.is_file());
-    if let Some(bin) = true_bin {
-        assert!(verify_root_safe_executable(bin).is_ok());
+    if Path::new("/etc").is_dir() {
+        assert!(verify_root_safe_dir(Path::new("/etc")).is_ok());
+        assert!(matches!(
+            verify_root_safe_target(Path::new("/etc")),
+            Err(HookSecurityError::NotARegularFile { .. })
+        ));
     }
 
     // Anything under /tmp fails root-safety check because /tmp is 01777 (world-writable).
@@ -357,7 +311,15 @@ fn root_safe_target_and_executable_enforce_root_chain() {
         Err(HookSecurityError::UnsafePermissions { .. } | HookSecurityError::UnsafeOwner { .. })
     ));
     assert!(matches!(
+        verify_root_safe_dir(&tmp.0),
+        Err(HookSecurityError::UnsafePermissions { .. } | HookSecurityError::UnsafeOwner { .. })
+    ));
+    assert!(matches!(
         verify_root_safe_target(Path::new("relative/file")),
+        Err(HookSecurityError::NotAbsolute { .. })
+    ));
+    assert!(matches!(
+        verify_root_safe_dir(Path::new("relative/dir")),
         Err(HookSecurityError::NotAbsolute { .. })
     ));
 }

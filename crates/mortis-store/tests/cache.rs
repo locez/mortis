@@ -1,13 +1,15 @@
 //! Integration tests for `mortis_store::cache` (md5-cache, uncached/stale
 //! overlay discovery, `RepoIndex` mutation helpers, and `EbuildHydrator` seam).
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use common::TempRoot;
 use mortis_pms::Cpn;
 use mortis_store::StoreError;
 use mortis_store::cache::{
@@ -16,37 +18,6 @@ use mortis_store::cache::{
 };
 use mortis_store::config::{PortageConfig, RepoConfig};
 use mortis_store::digest::HashAlgo;
-
-struct TempTree(PathBuf);
-
-impl TempTree {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-cache-it-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn write(&self, rel: &str, content: &str) -> PathBuf {
-        let p = self.0.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(&p, content).unwrap();
-        p
-    }
-}
-
-impl Drop for TempTree {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn repo_cfg(name: &str, location: PathBuf, priority: i32) -> RepoConfig {
     RepoConfig {
@@ -82,7 +53,7 @@ impl EbuildHydrator for MockHydrator {
 
 #[test]
 fn loads_md5_cache_and_edb_dep_with_ghost_filtering_and_canonical_lookup() {
-    let tmp = TempTree::new("mixed");
+    let tmp = TempRoot::new("mixed");
     let gentoo = tmp.0.join("repos/gentoo");
     let overlay_real = tmp.0.join("repos/overlay-real");
     let overlay_link = tmp.0.join("repos/overlay-link");
@@ -175,7 +146,7 @@ fn loads_md5_cache_and_edb_dep_with_ghost_filtering_and_canonical_lookup() {
 
 #[test]
 fn discovers_uncached_and_stale_overlay_ebuilds_and_mutates_index() {
-    let tmp = TempTree::new("uncached");
+    let tmp = TempRoot::new("uncached");
     let brand_new = tmp.0.join("repos/brand-new");
     let partial = tmp.0.join("repos/partial");
     let missing_repo = tmp.0.join("repos/does-not-exist");
@@ -351,7 +322,7 @@ fn real_portage_hydrator_hydrates_temp_minimal_overlay() {
         return;
     }
 
-    let tmp = TempTree::new("hydrate-smoke");
+    let tmp = TempRoot::new("hydrate-smoke");
     let overlay = tmp.0.join("demo-ov");
     tmp.write("demo-ov/profiles/repo_name", "demo-ov\n");
     tmp.write(
@@ -427,7 +398,7 @@ fn real_portage_hydrator_hydrates_temp_minimal_overlay() {
 
 #[test]
 fn load_repo_pkgs_for_vdb_hits_fresh_caches_and_skips_stale_ghost_or_unconfigured() {
-    let tmp = TempTree::new("vdb-targeted");
+    let tmp = TempRoot::new("vdb-targeted");
     let gentoo = tmp.0.join("repos/gentoo");
     let overlay_real = tmp.0.join("repos/overlay-real");
     let overlay_link = tmp.0.join("repos/overlay-link");

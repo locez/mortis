@@ -183,8 +183,10 @@ pub(super) fn insert_mask_rules(table: &mut RuleTable<MaskEntry>, rules: &[Strin
     }
 }
 
-/// Expands `USE_EXPAND: tok1 tok2` colon syntax in `package.use*` lines.
-pub(super) fn expand_colon_syntax(tokens: &[String]) -> Vec<String> {
+/// Expands Portage `USE_EXPAND: tok1 tok2` colon syntax in `package.use*` token
+/// slices (e.g. `["VIDEO_CARDS:", "amdgpu", "-intel"]` ->
+/// `["video_cards_amdgpu", "-video_cards_intel"]`).
+pub fn expand_colon_syntax(tokens: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut prefix: Option<String> = None;
     for tok in tokens {
@@ -332,7 +334,9 @@ fn collect_active_strings(
     }
 }
 
-pub(super) fn collect_license_names(expr: &DepExpr<String>, out: &mut BTreeSet<String>) {
+/// Collects all license atom names referenced anywhere in a parsed `LICENSE`
+/// expression (regardless of USE conditionals).
+pub fn collect_license_names(expr: &DepExpr<String>, out: &mut BTreeSet<String>) {
     match expr {
         DepExpr::Item(s) => {
             out.insert(s.clone());

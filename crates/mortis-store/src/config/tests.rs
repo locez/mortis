@@ -590,3 +590,21 @@ fn walk_config_files_visits_files_and_subdirs_in_ascending_dfs_order() {
         vec!["00-a.conf", "05-sub/a.conf", "05-sub/b.conf", "10-z.conf",]
     );
 }
+
+#[test]
+fn parse_logical_lines_strips_comments_and_normalizes_whitespace() {
+    let text = concat!(
+        "\n",
+        "   # full-line comment\n",
+        "  cat/pkg   foo\t-bar   # inline comment\n",
+        "cat/pkg2 foo#kept # trailing\n",
+        "   \t  \n",
+    );
+    assert_eq!(
+        parse_logical_lines(text),
+        vec![
+            vec!["cat/pkg".to_owned(), "foo".to_owned(), "-bar".to_owned()],
+            vec!["cat/pkg2".to_owned(), "foo#kept".to_owned()],
+        ]
+    );
+}

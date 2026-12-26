@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::StoreError;
 
-pub use parse::PreservedLib;
+pub use parse::{PreservedLib, parse_logical_lines};
 use parse::{grab_file, parse_shell_file, walk_config_files};
 pub use profile::discover_set_names;
 use profile::{

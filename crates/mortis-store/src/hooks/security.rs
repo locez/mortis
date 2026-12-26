@@ -564,13 +564,16 @@ pub(crate) fn verify_executable_with_policy(
     Ok(resolved)
 }
 
-/// Verifies that hook executable `path` (`argv[0]`) satisfies all §2.5 root
-/// security rules: every ancestor and symlink component up to `/` is owned by
-/// `uid 0` with `mode & 0o022 == 0`, and the resolved target is a regular file
-/// owned by `uid 0` with `mode & 0o022 == 0` and at least one execute bit set
-/// (`mode & 0o111 != 0`).
-pub fn verify_root_safe_executable(path: &Path) -> Result<PathBuf, HookSecurityError> {
-    verify_executable_with_policy(path, Some(OwnerPolicy::ROOT))
+/// Verifies that `path` (directory or symlink pointing to a directory, such as
+/// a symlinked `/etc/portage/package.*` directory) satisfies the full §2.5 root
+/// security chain and returns its resolved directory path (`docs/HOOKS.md`
+/// §2.5 & §4.3).
+///
+/// Unconditionally enforces `uid 0` and `mode & 0o022 == 0` on all ancestors,
+/// symlinks, and the resolved directory; callers running unprivileged should
+/// gate on [`is_effective_root()`] when relaxing root-only checks.
+pub fn verify_root_safe_dir(path: &Path) -> Result<PathBuf, HookSecurityError> {
+    verify_dir_with_policy(path, Some(OwnerPolicy::ROOT))
 }
 
 /// Verifies that `path` (regular file or symlink pointing to a regular file,
@@ -622,20 +625,6 @@ pub(crate) fn open_auto_stamp_with_policy(
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn test_dir(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-hook-sec-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        dir
-    }
 
     fn subtree_policy(root: &'static Path) -> OwnerPolicy {
         OwnerPolicy {
@@ -647,16 +636,24 @@ mod tests {
 
     #[test]
     fn enforces_ancestor_mode_symlink_target_and_exec_bits() {
-        let root: &'static Path = Box::leak(test_dir("chain").into_boxed_path());
+        let root: &'static Path = Box::leak(super::super::tmp_dir("sec-chain").into_boxed_path());
         let pol = subtree_policy(root);
 
         let safe_dir = root.join("safe");
         fs::create_dir_all(&safe_dir).unwrap();
         fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            verify_dir_with_policy(&safe_dir, Some(pol)).unwrap(),
+            safe_dir
+        );
 
         let bin = safe_dir.join("hook.sh");
         fs::write(&bin, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            verify_dir_with_policy(&bin, Some(pol)),
+            Err(HookSecurityError::NotADirectory { .. })
+        ));
 
         // Non-executable rejected.
         assert!(matches!(

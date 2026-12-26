@@ -124,6 +124,16 @@ struct ScanOutcome {
     warnings: Vec<String>,
 }
 
+impl ScanOutcome {
+    fn dirty(warnings: Vec<String>) -> Self {
+        Self {
+            max_mtime: None,
+            complete: false,
+            warnings,
+        }
+    }
+}
+
 /// Evaluates `hook`'s `watch`/`stamp` freshness per `docs/HOOKS.md` §2.3.
 ///
 /// - When `hook.watch` is empty, always returns [`WatchVerdict::Dirty`].
@@ -349,6 +359,17 @@ fn count_entry(
     }
 }
 
+fn stat_entry(path: &Path) -> Option<(libc::stat, FileTimestamp)> {
+    let lst = lstat_raw(path).ok()?;
+    let lst_ts = FileTimestamp::from_stat(&lst);
+    if (lst.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        let st = stat_raw(path).ok()?;
+        Some((st, lst_ts.max(FileTimestamp::from_stat(&st))))
+    } else {
+        Some((lst, lst_ts))
+    }
+}
+
 fn scan_watch_paths(hook_name: &str, watch_paths: &[PathBuf], entry_cap: usize) -> ScanOutcome {
     let mut visited = 0usize;
     let mut seen_dirs: HashSet<(u64, u64)> = HashSet::new();
@@ -356,19 +377,8 @@ fn scan_watch_paths(hook_name: &str, watch_paths: &[PathBuf], entry_cap: usize) 
     let mut warnings = Vec::new();
 
     for watch_root in watch_paths {
-        let Ok(lst) = lstat_raw(watch_root) else {
-            return ScanOutcome {
-                max_mtime: None,
-                complete: false,
-                warnings,
-            };
-        };
-        let Ok(st) = stat_raw(watch_root) else {
-            return ScanOutcome {
-                max_mtime: None,
-                complete: false,
-                warnings,
-            };
+        let Some((root_st, root_ts)) = stat_entry(watch_root) else {
+            return ScanOutcome::dirty(warnings);
         };
         if !count_entry(
             &mut visited,
@@ -377,116 +387,47 @@ fn scan_watch_paths(hook_name: &str, watch_paths: &[PathBuf], entry_cap: usize) 
             watch_root,
             &mut warnings,
         ) {
-            return ScanOutcome {
-                max_mtime: None,
-                complete: false,
-                warnings,
-            };
+            return ScanOutcome::dirty(warnings);
         }
+        observe(&mut max_mtime, root_ts);
 
-        let lst_ts = FileTimestamp::from_stat(&lst);
-        let st_ts = FileTimestamp::from_stat(&st);
-        if (lst.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-            observe(&mut max_mtime, lst_ts.max(st_ts));
-        } else {
-            observe(&mut max_mtime, lst_ts);
-        }
-
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            continue;
-        }
-        if !seen_dirs.insert((st.st_dev, st.st_ino)) {
+        if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || !seen_dirs.insert((root_st.st_dev, root_st.st_ino))
+        {
             continue;
         }
 
         let mut stack = vec![watch_root.clone()];
         while let Some(dir) = stack.pop() {
             let Ok(rd) = fs::read_dir(&dir) else {
-                return ScanOutcome {
-                    max_mtime: None,
-                    complete: false,
-                    warnings,
-                };
+                return ScanOutcome::dirty(warnings);
             };
             for item in rd {
                 let Ok(entry) = item else {
-                    return ScanOutcome {
-                        max_mtime: None,
-                        complete: false,
-                        warnings,
-                    };
+                    return ScanOutcome::dirty(warnings);
                 };
                 let name = entry.file_name();
                 let is_vcs_name = name.to_str().is_some_and(|s| VCS_DIRS.contains(&s));
                 let child = entry.path();
-                let Ok(child_lst) = lstat_raw(&child) else {
-                    return ScanOutcome {
-                        max_mtime: None,
-                        complete: false,
-                        warnings,
-                    };
+                let Some((target_st, entry_ts)) = stat_entry(&child) else {
+                    return ScanOutcome::dirty(warnings);
                 };
-                let child_ft = child_lst.st_mode & libc::S_IFMT;
-
-                if child_ft == libc::S_IFDIR && is_vcs_name {
+                let is_dir = (target_st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+                if is_dir && is_vcs_name {
                     continue;
                 }
-
-                if child_ft == libc::S_IFLNK {
-                    let Ok(child_st) = stat_raw(&child) else {
-                        return ScanOutcome {
-                            max_mtime: None,
-                            complete: false,
-                            warnings,
-                        };
-                    };
-                    let target_ft = child_st.st_mode & libc::S_IFMT;
-                    if target_ft == libc::S_IFDIR && is_vcs_name {
-                        continue;
-                    }
-                    if !count_entry(
-                        &mut visited,
-                        entry_cap,
-                        hook_name,
-                        watch_root,
-                        &mut warnings,
-                    ) {
-                        return ScanOutcome {
-                            max_mtime: None,
-                            complete: false,
-                            warnings,
-                        };
-                    }
-                    observe(
-                        &mut max_mtime,
-                        FileTimestamp::from_stat(&child_lst)
-                            .max(FileTimestamp::from_stat(&child_st)),
-                    );
-                    if target_ft == libc::S_IFDIR
-                        && seen_dirs.insert((child_st.st_dev, child_st.st_ino))
-                    {
-                        stack.push(child);
-                    }
-                } else {
-                    if !count_entry(
-                        &mut visited,
-                        entry_cap,
-                        hook_name,
-                        watch_root,
-                        &mut warnings,
-                    ) {
-                        return ScanOutcome {
-                            max_mtime: None,
-                            complete: false,
-                            warnings,
-                        };
-                    }
-                    observe(&mut max_mtime, FileTimestamp::from_stat(&child_lst));
-                    if child_ft == libc::S_IFDIR
-                        && seen_dirs.insert((child_lst.st_dev, child_lst.st_ino))
-                    {
-                        stack.push(child);
-                    }
+                if !count_entry(
+                    &mut visited,
+                    entry_cap,
+                    hook_name,
+                    watch_root,
+                    &mut warnings,
+                ) {
+                    return ScanOutcome::dirty(warnings);
+                }
+                observe(&mut max_mtime, entry_ts);
+                if is_dir && seen_dirs.insert((target_st.st_dev, target_st.st_ino)) {
+                    stack.push(child);
                 }
             }
         }
@@ -502,23 +443,10 @@ fn scan_watch_paths(hook_name: &str, watch_paths: &[PathBuf], entry_cap: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn tmp_dir(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-watch-unit-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn watch_entry_cap_marks_dirty_warns_and_blocks_post_write_refresh() {
-        let root = tmp_dir("cap");
+        let root = super::super::tmp_dir("watch-cap");
         let watched = root.join("watched");
         fs::create_dir_all(&watched).unwrap();
         for i in 0..6 {

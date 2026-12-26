@@ -169,6 +169,31 @@ pub(crate) fn walk_config_files(path: &Path) -> Result<Vec<PathBuf>, StoreError>
     Ok(out)
 }
 
+fn parse_logical_line_tokens(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed
+        .split_whitespace()
+        .take_while(|tok| !tok.starts_with('#'))
+        .collect();
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Parses non-empty, `#`-comment-stripped logical lines from Portage
+/// configuration text (e.g. `package.use`, `package.mask`, `package.license`).
+///
+/// Blank lines and full-line `#` comments are skipped; any whitespace-separated
+/// token starting with `#` begins an inline comment for the remainder of the
+/// line, matching Portage `grabfile` semantics.
+pub fn parse_logical_lines(text: &str) -> Vec<Vec<String>> {
+    text.lines()
+        .filter_map(parse_logical_line_tokens)
+        .map(|tokens| tokens.into_iter().map(str::to_owned).collect())
+        .collect()
+}
+
 /// Reads all non-empty, `#`-comment-stripped logical lines from a file or
 /// directory (Portage `grabfile` semantics: whitespace normalized, tokens
 /// starting with `#` begin an inline comment).
@@ -184,18 +209,7 @@ pub(crate) fn grab_file(path: &Path, recursive: bool) -> Result<Vec<String>, Sto
     for file in files {
         let text = read_lossy(&file)?;
         for line in text.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut tokens = Vec::new();
-            for tok in trimmed.split_whitespace() {
-                if tok.starts_with('#') {
-                    break;
-                }
-                tokens.push(tok);
-            }
-            if !tokens.is_empty() {
+            if let Some(tokens) = parse_logical_line_tokens(line) {
                 out.push(tokens.join(" "));
             }
         }
