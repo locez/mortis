@@ -16,7 +16,7 @@ use std::io::{self, Write};
 use std::time::Instant;
 
 use mortis_solver::{SolverConfig, WhyChain, WhyReport, WhyTarget, why};
-use mortis_store::cache::{RepoIndex, RepoPkg, load_repos};
+use mortis_store::cache::{RepoIndex, RepoPkg, load_repos_summary};
 use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::{MatchTier, match_tier, suggest_cpns};
 use mortis_store::packages::{BinpkgIndex, load_binpkgs};
@@ -79,7 +79,7 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
         )
     } else {
         let (repos_res, vdb_res, bin_res) = std::thread::scope(|s| {
-            let hr = s.spawn(|| load_repos(&config));
+            let hr = s.spawn(|| load_repos_summary(&config));
             let hv = s.spawn(|| load_vdb(&config.root));
             let hb = s.spawn(|| load_binpkgs(&config));
             (

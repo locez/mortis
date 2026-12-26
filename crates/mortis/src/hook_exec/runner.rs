@@ -33,6 +33,30 @@ pub(crate) const MAX_HOOK_STDERR_BYTES: usize = 65_536;
 /// Grace period between `SIGTERM` and `SIGKILL` when terminating a hook process group.
 const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
+/// Maximum retry attempts on Linux `ETXTBSY` (`ExecutableFileBusy`) during
+/// concurrent multi-threaded file writes + `fork`/`exec`.
+const SPAWN_ETXTBSY_RETRIES: u8 = 4;
+
+/// Backoff between `ETXTBSY` spawn retries.
+const SPAWN_ETXTBSY_BACKOFF: Duration = Duration::from_millis(5);
+
+fn retry_on_etxtbsy<T>(mut op: impl FnMut() -> io::Result<T>, backoff: Duration) -> io::Result<T> {
+    let mut attempt = 0u8;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_ETXTBSY_RETRIES =>
+            {
+                attempt += 1;
+                thread::sleep(backoff);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// External cancellation signal received by `mortis` and forwarded to the active
 /// hook's process group (`docs/HOOKS.md` §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +247,7 @@ pub(crate) fn invoke_hook_bytes(
         .env("MORTIS_COMMAND", &ctx.command)
         .env("MORTIS_NO_HOOKS", "1");
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = retry_on_etxtbsy(|| cmd.spawn(), SPAWN_ETXTBSY_BACKOFF).map_err(|e| {
         InvokeError::Failed(InvokeFailure {
             reason: format!("failed to spawn {}: {e}", hook.argv0().display()),
             stderr_text: String::new(),
@@ -582,4 +606,52 @@ pub(crate) fn write_cancel_diag(
         style.paint("33;1", "!!!"),
         sig.name()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_on_etxtbsy_retries_only_busy_up_to_limit() {
+        let mut calls = 0u8;
+        let ok = retry_on_etxtbsy(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(42)
+                }
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls, 3);
+
+        let mut busy_calls = 0u8;
+        let err = retry_on_etxtbsy::<()>(
+            || {
+                busy_calls += 1;
+                Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(busy_calls, SPAWN_ETXTBSY_RETRIES + 1);
+
+        let mut nf_calls = 0u8;
+        let nf = retry_on_etxtbsy::<()>(
+            || {
+                nf_calls += 1;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(nf.kind(), io::ErrorKind::NotFound);
+        assert_eq!(nf_calls, 1);
+    }
 }

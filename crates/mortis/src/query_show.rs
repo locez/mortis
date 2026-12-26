@@ -3,15 +3,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
-use std::time::Instant;
 
-use mortis_solver::{SolverConfig, canonicalize_target};
-use mortis_store::cache::{RepoPkg, UncachedEbuild};
+use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
+use mortis_store::cache::{RepoPkg, UncachedEbuild, load_repos_for_query};
 use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::suggest_cpns;
-use mortis_store::packages::BinpkgEntry;
+use mortis_store::packages::{BinpkgEntry, load_binpkgs};
 use mortis_store::use_eval::{EffectiveUse, KeywordStatus, PkgMeta, UseEvaluator};
-use mortis_store::vdb::VdbPkg;
+use mortis_store::vdb::{VdbPkg, load_vdb};
 use serde_json::json;
 
 use crate::args::{ShowArgs, Verbosity};
@@ -19,7 +18,7 @@ use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts;
 use crate::output::{Style, format_plan_error, human_bytes};
 use crate::spinner::Spinner;
-use crate::wiring::{load_portage_config, load_solver_data};
+use crate::wiring::load_portage_config;
 
 struct ShowFilter {
     cat: String,
@@ -27,6 +26,21 @@ struct ShowFilter {
     exact_cpv: Option<String>,
     slot: Option<String>,
     repo: Option<String>,
+}
+
+impl ShowFilter {
+    fn matches(
+        &self,
+        cpv: &impl std::fmt::Display,
+        slot: Option<(&str, &str)>,
+        repo: &str,
+    ) -> bool {
+        self.exact_cpv
+            .as_deref()
+            .is_none_or(|e| cpv.to_string() == e)
+            && slot.is_none_or(|(full, base)| slot_matches(self.slot.as_deref(), full, base))
+            && self.repo.as_deref().is_none_or(|r| repo == r)
+    }
 }
 
 fn parse_show_filter(canonical: &str) -> Option<ShowFilter> {
@@ -67,6 +81,49 @@ fn parse_show_filter(canonical: &str) -> Option<ShowFilter> {
         slot,
         repo,
     })
+}
+
+/// Extracts a targeted `(exact_cpn, bare_name)` pre-filter from a raw CLI
+/// `mortis show` target before loading repository metadata.
+fn parse_show_query_hint(raw: &str) -> (Option<String>, Option<&str>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        return (None, None);
+    }
+    let (op, rest) = split_atom_op(trimmed);
+    let rest = rest.split('[').next().unwrap_or(rest);
+    let rest = rest.split("::").next().unwrap_or(rest);
+    let rest = rest.split(':').next().unwrap_or(rest);
+    if rest.is_empty() {
+        return (None, None);
+    }
+    if rest.contains('/') {
+        let exact = parse_show_filter(trimmed).map(|f| format!("{}/{}", f.cat, f.pkg));
+        (exact, None)
+    } else if op.is_empty() {
+        (None, Some(rest))
+    } else {
+        (None, None)
+    }
+}
+
+/// Replaces any partial `"did you mean:"` hint emitted against a filtered repo
+/// index with suggestions computed across the complete repository CPN directory.
+fn with_full_suggestions(mut msg: String, suggest: impl FnOnce() -> Vec<String>) -> String {
+    if !msg.starts_with("no package matching target ") && !msg.starts_with("invalid package atom ")
+    {
+        return msg;
+    }
+    if let Some((head, _)) = msg.rsplit_once("\nhint: did you mean: ") {
+        msg.truncate(head.len());
+    }
+    let hints = suggest();
+    if !hints.is_empty() {
+        msg.push_str("\nhint: did you mean: ");
+        msg.push_str(&hints.join(", "));
+        msg.push('?');
+    }
+    msg
 }
 
 fn slot_matches(filter: Option<&str>, slot_str: &str, base_slot: &str) -> bool {
@@ -137,7 +194,6 @@ struct ShowCard {
 
 /// Runs `mortis show <pkg>` (VDB + repos + binpkgs + `UseEvaluator`, no SAT solve).
 pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, String> {
-    let t0 = Instant::now();
     let config = load_portage_config(&cfg)?;
     default_opts::apply_display_defaults(
         &config,
@@ -145,15 +201,55 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
         &mut args.color,
         &args.explicit,
     );
+    let (exact_cpn_str, bare_name) = parse_show_query_hint(&args.target);
+    let exact_cpn = exact_cpn_str.as_deref().and_then(|s| s.parse().ok());
+
     let mut spin = Spinner::start(
         "Loading repositories...",
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (data, _load_ms) = load_solver_data(config, t0)?;
+    let (repos_res, vdb_res, bin_res) = std::thread::scope(|s| {
+        let hr = s.spawn(|| load_repos_for_query(&config, exact_cpn.as_ref(), bare_name));
+        let hv = s.spawn(|| load_vdb(&config.root));
+        let hb = s.spawn(|| load_binpkgs(&config));
+        (
+            hr.join().expect("repo loader thread panicked"),
+            hv.join().expect("vdb loader thread panicked"),
+            hb.join().expect("binpkg loader thread panicked"),
+        )
+    });
     spin.stop();
 
-    let canonical = canonicalize_target(&data, &args.target).map_err(format_plan_error)?;
+    let show_load = repos_res.map_err(|e| format!("repos: {e}"))?;
+    let vdb = vdb_res.map_err(|e| format!("vdb: {e}"))?;
+    let binpkgs = bin_res.map_err(|e| format!("binpkgs: {e}"))?;
+    let all_repo_cpns = show_load.all_cpns;
+    let data = SolverData {
+        config,
+        repos: show_load.index,
+        vdb,
+        binpkgs,
+    };
+
+    let suggest_for = |query: &str| -> Vec<String> {
+        let candidates = data
+            .vdb
+            .by_cpn
+            .keys()
+            .chain(all_repo_cpns.iter())
+            .chain(data.binpkgs.by_cpn.keys())
+            .chain(data.repos.by_cpn.keys())
+            .chain(data.repos.uncached_by_cpn.keys());
+        suggest_cpns(query, candidates, 3)
+            .into_iter()
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    let canonical = canonicalize_target(&data, &args.target).map_err(|err| {
+        with_full_suggestions(format_plan_error(err), || suggest_for(&args.target))
+    })?;
     let filter = parse_show_filter(&canonical)
         .ok_or_else(|| format!("invalid package target '{}'", args.target))?;
 
@@ -168,52 +264,25 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
         .cloned();
 
     let Some(cpn) = cpn_opt else {
-        let all_cpns = data
-            .vdb
-            .by_cpn
-            .keys()
-            .chain(data.repos.by_cpn.keys())
-            .chain(data.binpkgs.by_cpn.keys())
-            .chain(data.repos.uncached_by_cpn.keys());
-        let hints = suggest_cpns(&args.target, all_cpns, 3);
-        let msg = if hints.is_empty() {
-            format!("no package matching '{}'", args.target)
-        } else {
-            let list: Vec<String> = hints.into_iter().map(ToString::to_string).collect();
-            format!(
-                "no package matching '{}'\nhint: did you mean: {}?",
-                args.target,
-                list.join(", ")
-            )
-        };
+        let mut msg = format!("no package matching '{}'", args.target);
+        let hints = suggest_for(&args.target);
+        if !hints.is_empty() {
+            msg.push_str(&format!("\nhint: did you mean: {}?", hints.join(", ")));
+        }
         return Err(msg);
     };
 
     let mut vdb_pkgs: Vec<&VdbPkg> = data
         .vdb
         .get(&cpn)
-        .filter(|p| {
-            filter
-                .exact_cpv
-                .as_deref()
-                .is_none_or(|e| p.cpv.to_string() == e)
-                && slot_matches(filter.slot.as_deref(), &p.slot.to_string(), &p.slot.slot)
-                && filter.repo.as_deref().is_none_or(|r| p.repo == r)
-        })
+        .filter(|p| filter.matches(&p.cpv, Some((&p.slot.to_string(), &p.slot.slot)), &p.repo))
         .collect();
     vdb_pkgs.sort_by(|a, b| b.cpv.cmp(&a.cpv));
 
     let mut repo_pkgs: Vec<&RepoPkg> = data
         .repos
         .get(&cpn)
-        .filter(|p| {
-            filter
-                .exact_cpv
-                .as_deref()
-                .is_none_or(|e| p.cpv.to_string() == e)
-                && slot_matches(filter.slot.as_deref(), &p.slot.to_string(), &p.slot.slot)
-                && filter.repo.as_deref().is_none_or(|r| p.repo == r)
-        })
+        .filter(|p| filter.matches(&p.cpv, Some((&p.slot.to_string(), &p.slot.slot)), &p.repo))
         .collect();
     repo_pkgs.sort_by(|a, b| b.cpv.cmp(&a.cpv).then_with(|| a.repo.cmp(&b.repo)));
 
@@ -221,32 +290,16 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
         .repos
         .uncached_by_cpn
         .get(&cpn)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|u| {
-                    filter
-                        .exact_cpv
-                        .as_deref()
-                        .is_none_or(|e| u.cpv.to_string() == e)
-                        && filter.repo.as_deref().is_none_or(|r| u.repo == r)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+        .filter(|u| filter.matches(&u.cpv, None, &u.repo))
+        .collect();
     uncached.sort_by(|a, b| b.cpv.cmp(&a.cpv).then_with(|| a.repo.cmp(&b.repo)));
 
     let mut bin_pkgs: Vec<&BinpkgEntry> = data
         .binpkgs
         .get(&cpn)
-        .filter(|p| {
-            filter
-                .exact_cpv
-                .as_deref()
-                .is_none_or(|e| p.cpv.to_string() == e)
-                && slot_matches(filter.slot.as_deref(), &p.slot.to_string(), &p.slot.slot)
-                && filter.repo.as_deref().is_none_or(|r| p.repo == r)
-        })
+        .filter(|p| filter.matches(&p.cpv, Some((&p.slot.to_string(), &p.slot.slot)), &p.repo))
         .collect();
     bin_pkgs.sort_by(|a, b| {
         b.cpv
@@ -890,29 +943,51 @@ mod tests {
 
     #[test]
     fn host_keyword_summary_classifies_stable_testing_masked_and_missing() {
+        for (kws, masked, want) in [
+            ("alpha amd64 arm64", false, "stable"),
+            ("alpha amd64 arm64", true, "masked"),
+            ("~alpha ~amd64 ~arm64", false, "~amd64"),
+            ("-* x86", false, "masked"),
+            ("arm64 riscv", false, "missing keyword"),
+            ("", false, "missing keyword"),
+        ] {
+            assert_eq!(host_keyword_summary(kws, Some("amd64"), masked), want);
+        }
+    }
+
+    #[test]
+    fn parse_show_query_hint_extracts_exact_and_bare_targets() {
+        for (input, want_exact, want_bare) in [
+            ("sys-apps/ripgrep", Some("sys-apps/ripgrep"), None),
+            ("=sys-apps/ripgrep-14.1.1", Some("sys-apps/ripgrep"), None),
+            (
+                ">=sys-apps/ripgrep-14.0:0/0=::gentoo[pcre2]",
+                Some("sys-apps/ripgrep"),
+                None,
+            ),
+            ("=sys-apps/ripgrep-14.1*", Some("sys-apps/ripgrep"), None),
+            ("  ripgrep  ", None, Some("ripgrep")),
+            ("mortis-bin::locez", None, Some("mortis-bin")),
+            ("libpcre2:0/3::gentoo[jit]", None, Some("libpcre2")),
+            ("@world", None, None),
+            ("=ripgrep-14.1.1", None, None),
+        ] {
+            let (exact, bare) = parse_show_query_hint(input);
+            assert_eq!((exact.as_deref(), bare), (want_exact, want_bare), "{input}");
+        }
         assert_eq!(
-            host_keyword_summary("alpha amd64 arm64", Some("amd64"), false),
-            "stable"
+            with_full_suggestions("ambiguous target 'dbus' matches 2 packages".into(), || {
+                vec!["sys-apps/dbus".into()]
+            }),
+            "ambiguous target 'dbus' matches 2 packages"
         );
         assert_eq!(
-            host_keyword_summary("alpha amd64 arm64", Some("amd64"), true),
-            "masked"
-        );
-        assert_eq!(
-            host_keyword_summary("~alpha ~amd64 ~arm64", Some("amd64"), false),
-            "~amd64"
-        );
-        assert_eq!(
-            host_keyword_summary("-* x86", Some("amd64"), false),
-            "masked"
-        );
-        assert_eq!(
-            host_keyword_summary("arm64 riscv", Some("amd64"), false),
-            "missing keyword"
-        );
-        assert_eq!(
-            host_keyword_summary("", Some("amd64"), false),
-            "missing keyword"
+            with_full_suggestions(
+                "no package matching target 'mortis-bn'\nhint: did you mean: dev-util/orphan?"
+                    .into(),
+                || vec!["app-portage/mortis-bin".into()],
+            ),
+            "no package matching target 'mortis-bn'\nhint: did you mean: app-portage/mortis-bin?"
         );
     }
 }

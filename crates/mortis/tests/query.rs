@@ -27,15 +27,23 @@ impl Drop for TempDir {
     }
 }
 
-fn run(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
+fn run_with_cache(args: &[&str], no_repo_cache: bool) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
         .env_remove("EMERGE_DEFAULT_OPTS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap()
+        .stderr(Stdio::piped());
+    if no_repo_cache {
+        cmd.env("MORTIS_NO_REPO_CACHE", "1");
+    } else {
+        cmd.env_remove("MORTIS_NO_REPO_CACHE");
+    }
+    cmd.output().unwrap()
+}
+
+fn run(args: &[&str]) -> Output {
+    run_with_cache(args, false)
 }
 
 struct CachePkg<'a> {
@@ -512,4 +520,157 @@ fn show_renders_package_card_use_colors_binpkgs_qualifiers_and_suggestions() {
         "unexpected prefix: {ambig_err}"
     );
     assert!(!ambig_err.contains("plan source failed:"), "{ambig_err}");
+}
+
+#[test]
+fn v2_snapshot_matches_no_repo_cache_for_search_and_show() {
+    let tmp = setup_query_fixture("v2-parity");
+    // Add an uncached overlay (no `metadata/md5-cache`) to verify overlay
+    // parity across both `search` and `show` alongside cached v2 repos.
+    let overlay = tmp.0.join("repos/uncached-ov");
+    fs::create_dir_all(overlay.join("profiles")).unwrap();
+    fs::write(overlay.join("profiles/repo_name"), "uncached-ov\n").unwrap();
+    let ebuild_dir = overlay.join("app-misc/uncached-tool");
+    fs::create_dir_all(&ebuild_dir).unwrap();
+    fs::write(
+        ebuild_dir.join("uncached-tool-1.0.ebuild"),
+        "EAPI=8\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\n",
+    )
+    .unwrap();
+    let repos_conf_path = tmp.0.join("etc/portage/repos.conf/repos.conf");
+    let mut repos_conf = fs::read_to_string(&repos_conf_path).unwrap();
+    repos_conf.push_str(&format!(
+        "[uncached-ov]\nlocation = {}\n",
+        overlay.display()
+    ));
+    fs::write(&repos_conf_path, repos_conf).unwrap();
+
+    let root = tmp.0.to_str().unwrap();
+
+    // Warm the Format v2 snapshots for both `md5-cache` repositories.
+    let warm = run_with_cache(
+        &[
+            "search",
+            "--json",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "grep",
+        ],
+        false,
+    );
+    assert_eq!(warm.status.code(), Some(0));
+
+    if !mortis_store::hooks::is_effective_root() {
+        let cache_dir = tmp.0.join("var/cache/mortis");
+        let mut snaps: Vec<PathBuf> = fs::read_dir(&cache_dir)
+            .expect("v2 snapshot cache dir should exist")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+            .collect();
+        snaps.sort();
+        assert_eq!(snaps.len(), 2, "expected 2 v2 repo snapshots: {snaps:?}");
+        for snap in &snaps {
+            let hdr = fs::read(snap).unwrap();
+            assert!(
+                hdr.starts_with(b"MRTS\x02\x00\x00\x00"),
+                "not Format v2: {snap:?}"
+            );
+        }
+    }
+
+    let norm_search_json = |raw: &[u8]| -> Vec<u8> {
+        let mut doc: Value = serde_json::from_slice(raw).unwrap();
+        assert!(doc["elapsed_ms"].as_u64().is_some());
+        doc["elapsed_ms"] = Value::from(0);
+        serde_json::to_vec_pretty(&doc).unwrap()
+    };
+
+    // 1. `mortis search --json` and `-q` parity (v2 hot-summary hit vs `MORTIS_NO_REPO_CACHE=1`).
+    for query in ["grep", "uncached", "nonexistent-xyz"] {
+        let args = [
+            "search",
+            "--json",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            query,
+        ];
+        let cached = run_with_cache(&args, false);
+        let bypass = run_with_cache(&args, true);
+        assert_eq!(cached.status.code(), Some(0));
+        assert_eq!(cached.status.code(), bypass.status.code());
+        assert_eq!(cached.stderr, bypass.stderr);
+        assert_eq!(
+            norm_search_json(&cached.stdout),
+            norm_search_json(&bypass.stdout),
+            "search --json mismatch for query {query:?}"
+        );
+
+        let q_args = ["search", "-q", "--config-root", root, "--root", root, query];
+        let q_cached = run_with_cache(&q_args, false);
+        let q_bypass = run_with_cache(&q_args, true);
+        assert_eq!(q_cached.status.code(), q_bypass.status.code());
+        assert_eq!(q_cached.stdout, q_bypass.stdout);
+        assert_eq!(q_cached.stderr, q_bypass.stderr);
+    }
+
+    // 2. `mortis show --json` exact byte-for-byte parity across exact `cat/pkg`,
+    //    versioned `=cat/pkg-ver`, bare `pkg`, `pkg::repo`, `pkg:slot/subslot`,
+    //    uncached overlay, ambiguous bare name, and qualified/bare typo suggestions.
+    let show_cases: &[(&str, i32, Option<&str>)] = &[
+        ("sys-apps/ripgrep", 0, None),
+        ("=sys-apps/ripgrep-14.1.1", 0, None),
+        ("ripgrep", 0, None),
+        ("mortis-bin::locez", 0, None),
+        ("libpcre2:0/3", 0, None),
+        ("uncached-tool", 0, None),
+        ("sys-apps/ripgrp", 1, Some("sys-apps/ripgrep")),
+        ("app-portage/mortis-bn", 1, Some("app-portage/mortis-bin")),
+        ("mortis-bn", 1, Some("app-portage/mortis-bin")),
+        ("uncached-tol", 1, Some("app-misc/uncached-tool")),
+        ("dbus", 1, Some("ambiguous target 'dbus'")),
+    ];
+    for &(target, want_code, want_err_substr) in show_cases {
+        let args = [
+            "show",
+            "--json",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            target,
+        ];
+        let cached = run_with_cache(&args, false);
+        let bypass = run_with_cache(&args, true);
+        assert_eq!(
+            cached.status.code(),
+            Some(want_code),
+            "target={target:?} stderr={}",
+            String::from_utf8_lossy(&cached.stderr)
+        );
+        assert_eq!(
+            cached.status.code(),
+            bypass.status.code(),
+            "target={target:?}"
+        );
+        assert_eq!(
+            cached.stdout, bypass.stdout,
+            "stdout mismatch for {target:?}"
+        );
+        assert_eq!(
+            cached.stderr, bypass.stderr,
+            "stderr mismatch for {target:?}"
+        );
+        if let Some(needle) = want_err_substr {
+            let err = String::from_utf8_lossy(&cached.stderr);
+            assert!(
+                err.contains(needle),
+                "expected {needle:?} in stderr:\n{err}"
+            );
+        }
+    }
 }
