@@ -2,12 +2,16 @@
 //! - [`update_world_locked`]: Portage OFD-locked atomic `@world` updates
 //! - [`find_cfg_updates`]: `CONFIG_PROTECT` / `CONFIG_PROTECT_MASK` `._cfgNNNN_*` scan
 //! - [`read_preserved_libs_summary`]: structured `preserved_libs_registry` summary
+//! - [`regen_info_dirs`]: Portage-exact GNU info `dir` index regeneration
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::StoreError;
@@ -15,8 +19,12 @@ use mortis_store::lock::LockGuard;
 
 use crate::MergeError;
 use crate::elf::PreservedLibRegistry;
+use crate::sys_unix::is_writable;
 
 static WORLD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const INSTALL_INFO_BIN: &str = "/usr/bin/install-info";
+const DEFAULT_INFO_DIRS: &[&str] = &["/usr/share/info"];
+const INFO_DIR_EXTENSIONS: &[&str] = &["", ".gz", ".bz2", ".xz", ".lz", ".lz4", ".zst", ".lzma"];
 
 /// Result of updating `<eroot>/var/lib/portage/world` via [`update_world_locked`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -244,6 +252,112 @@ pub fn read_preserved_libs_summary(eroot: &Path) -> Result<Vec<(String, Vec<Stri
         .collect())
 }
 
+/// Regenerates GNU info `dir` directory indices under `eroot` matching Portage
+/// 3.0.83's `portage/util/_info_files.py::chk_updated_info_files`.
+///
+/// Defaults to `&["/usr/share/info"]` when `info_dirs` is empty and acts as a
+/// silent no-op when `/usr/bin/install-info` is absent. Individual malformed
+/// info files are non-fatal, existing `dir<ext>` indices are backed up to
+/// `dir<ext>.old` (restored if no new `dir` is produced, then cleaned up), and
+/// directories containing `.keepinfodir*` or lacking write permission are
+/// skipped.
+pub fn regen_info_dirs(eroot: &Path, info_dirs: &[&str]) {
+    regen_info_dirs_with(eroot, info_dirs, Path::new(INSTALL_INFO_BIN));
+}
+
+fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
+    if !install_info.exists() {
+        return;
+    }
+    let dirs = if info_dirs.is_empty() {
+        DEFAULT_INFO_DIRS
+    } else {
+        info_dirs
+    };
+    let mut seen = HashSet::new();
+    for &raw_dir in dirs {
+        let dir = raw_dir.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        let inforoot = normalize_lexical(&eroot.join(dir.trim_start_matches('/')));
+        if !seen.insert(inforoot.clone()) || !inforoot.is_dir() || !is_writable(&inforoot) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&inforoot) else {
+            continue;
+        };
+        let mut names: Vec<OsString> = rd.flatten().map(|e| e.file_name()).collect();
+        if names
+            .iter()
+            .any(|n| n.as_bytes().starts_with(b".keepinfodir"))
+        {
+            continue;
+        }
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+        let dir_file = inforoot.join("dir");
+        let mut moved_old_dir = false;
+        let mut processed_count = 0usize;
+
+        for name in &names {
+            let bytes = name.as_bytes();
+            if bytes.starts_with(b".") || is_info_dir_index_name(bytes) {
+                continue;
+            }
+            let full = inforoot.join(name);
+            if full.is_dir() {
+                continue;
+            }
+            if processed_count == 0 {
+                for ext in INFO_DIR_EXTENSIONS {
+                    let src = inforoot.join(format!("dir{ext}"));
+                    let dst = inforoot.join(format!("dir{ext}.old"));
+                    if fs::rename(&src, &dst).is_ok() {
+                        moved_old_dir = true;
+                    }
+                }
+            }
+            processed_count += 1;
+            let mut dir_arg = OsString::from("--dir-file=");
+            dir_arg.push(&dir_file);
+            let mut cmd = Command::new(install_info);
+            cmd.arg(&dir_arg)
+                .arg(&full)
+                .env("LANG", "C")
+                .env("LANGUAGE", "C")
+                .stdin(Stdio::null());
+            for attempt in 0..5 {
+                match cmd.output() {
+                    Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 4 => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        if moved_old_dir && !dir_file.exists() {
+            for ext in INFO_DIR_EXTENSIONS {
+                let bak = inforoot.join(format!("dir{ext}.old"));
+                let dst = inforoot.join(format!("dir{ext}"));
+                let _ = fs::rename(&bak, &dst);
+            }
+        }
+        for ext in INFO_DIR_EXTENSIONS {
+            let _ = fs::remove_file(inforoot.join(format!("dir{ext}.old")));
+        }
+    }
+}
+
+fn is_info_dir_index_name(name: &[u8]) -> bool {
+    let Some(rest) = name.strip_prefix(b"dir") else {
+        return false;
+    };
+    let rest = rest.strip_suffix(b".old").unwrap_or(rest);
+    INFO_DIR_EXTENSIONS.iter().any(|ext| rest == ext.as_bytes())
+}
+
 fn walk_cfg_dir(
     root_dir: &Path,
     protect_rules: &[(PathBuf, bool)],
@@ -423,5 +537,186 @@ fn io_err(path: &Path, source: std::io::Error) -> MergeError {
     MergeError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tmp(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mortis-finalize-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_fake_install_info(path: &Path, log: &Path, create_dir_file: bool) {
+        let body = if create_dir_file {
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s|%s|%s|%s\\n' \"$LANG\" \"$LANGUAGE\" \"$1\" \"$2\" >> \"{}\"\n\
+                 df=\"${{1#--dir-file=}}\"\n\
+                 printf '%s\\n' \"$(basename \"$2\")\" >> \"$df\"\n",
+                log.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s|%s\\n' \"$1\" \"$2\" >> \"{}\"\n\
+                 echo 'install-info: malformed input' >&2\n\
+                 exit 1\n",
+                log.display()
+            )
+        };
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn regen_info_dirs_matches_portage_filtering_backup_cleanup_and_env() {
+        let tmp = mk_tmp("info-filter");
+        let eroot = tmp.join("eroot");
+        let info = eroot.join("usr/share/info");
+        fs::create_dir_all(info.join("subdir")).unwrap();
+
+        // Real info files (unsorted) + files that MUST be skipped.
+        fs::write(info.join("zeta.info.gz"), b"z").unwrap();
+        fs::write(info.join("alpha.info"), b"a").unwrap();
+        fs::write(info.join("dircolors.info"), b"dc").unwrap();
+        fs::write(info.join(".hidden.info"), b"h").unwrap();
+        fs::write(info.join("dir"), b"stale-dir").unwrap();
+        fs::write(info.join("dir.gz"), b"stale-dir-gz").unwrap();
+        fs::write(info.join("dir.xz.old"), b"stale-old").unwrap();
+
+        let fake_bin = tmp.join("install-info");
+        let log = tmp.join("calls.log");
+        write_fake_install_info(&fake_bin, &log, true);
+
+        // Missing install-info binary is a silent no-op.
+        regen_info_dirs_with(&eroot, &[], &tmp.join("missing-install-info"));
+        assert_eq!(fs::read_to_string(info.join("dir")).unwrap(), "stale-dir");
+
+        // Run with fake install-info and empty info_dirs (defaults to /usr/share/info).
+        regen_info_dirs_with(&eroot, &[], &fake_bin);
+
+        let lines: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let expected_df = format!("--dir-file={}", info.join("dir").display());
+        assert_eq!(
+            lines,
+            vec![
+                format!("C|C|{expected_df}|{}", info.join("alpha.info").display()),
+                format!(
+                    "C|C|{expected_df}|{}",
+                    info.join("dircolors.info").display()
+                ),
+                format!("C|C|{expected_df}|{}", info.join("zeta.info.gz").display()),
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(info.join("dir")).unwrap(),
+            "alpha.info\ndircolors.info\nzeta.info.gz\n"
+        );
+        // Old dir backups & stale .old cruft must all be removed.
+        for gone in ["dir.old", "dir.gz", "dir.gz.old", "dir.xz.old"] {
+            assert!(!info.join(gone).exists(), "{gone} should have been removed");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn regen_info_dirs_skips_keepinfodir_and_restores_old_dir_when_all_fail() {
+        let tmp = mk_tmp("info-guards");
+        let eroot = tmp.join("eroot");
+        let kept = eroot.join("usr/share/info-keep");
+        let broken = eroot.join("usr/share/info-broken");
+        fs::create_dir_all(&kept).unwrap();
+        fs::create_dir_all(&broken).unwrap();
+
+        fs::write(kept.join(".keepinfodir-custom"), b"").unwrap();
+        fs::write(kept.join("foo.info"), b"f").unwrap();
+        fs::write(kept.join("dir"), b"original-kept").unwrap();
+
+        fs::write(broken.join("bad.info"), b"bad").unwrap();
+        fs::write(broken.join("dir"), b"original-broken").unwrap();
+
+        let fake_fail = tmp.join("install-info-fail");
+        let log = tmp.join("fail.log");
+        write_fake_install_info(&fake_fail, &log, false);
+
+        regen_info_dirs_with(
+            &eroot,
+            &["/usr/share/info-keep", "/usr/share/info-broken"],
+            &fake_fail,
+        );
+
+        let recorded = fs::read_to_string(&log).unwrap();
+        assert!(!recorded.contains("info-keep"), ".keepinfodir must skip");
+        assert!(recorded.contains("bad.info"));
+        assert_eq!(
+            fs::read_to_string(kept.join("dir")).unwrap(),
+            "original-kept"
+        );
+        // Malformed info produced no new `dir` -> old `dir` restored and `dir.old` cleaned!
+        assert_eq!(
+            fs::read_to_string(broken.join("dir")).unwrap(),
+            "original-broken"
+        );
+        assert!(!broken.join("dir.old").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn regen_info_dirs_real_install_info_generates_valid_dir_index() {
+        if !Path::new(INSTALL_INFO_BIN).exists() {
+            return;
+        }
+        let tmp = mk_tmp("info-real");
+        let eroot = tmp.join("eroot");
+        let info = eroot.join("usr/share/info");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(
+            info.join("mortis-demo.info"),
+            b"This is mortis-demo.info, produced by test.\n\n\
+              INFO-DIR-SECTION Miscellaneous\n\
+              START-INFO-DIR-ENTRY\n\
+              * MortisDemo: (mortis-demo).    Demo entry for parity test.\n\
+              END-INFO-DIR-ENTRY\n\n\
+              File: mortis-demo.info,  Node: Top,  Up: (dir)\n",
+        )
+        .unwrap();
+
+        regen_info_dirs(&eroot, &[]);
+
+        let dir_txt = fs::read_to_string(info.join("dir")).unwrap();
+        assert!(
+            dir_txt.contains("* MortisDemo: (mortis-demo)."),
+            "unexpected dir content: {dir_txt}"
+        );
+        assert!(!info.join("dir.old").exists());
+
+        // Read-only directory is skipped cleanly when non-writable.
+        let ro_info = eroot.join("usr/share/info-ro");
+        fs::create_dir_all(&ro_info).unwrap();
+        fs::write(ro_info.join("ro.info"), b"not-processed").unwrap();
+        fs::set_permissions(&ro_info, Permissions::from_mode(0o555)).unwrap();
+        if !is_writable(&ro_info) {
+            regen_info_dirs(&eroot, &["/usr/share/info-ro"]);
+            assert!(!ro_info.join("dir").exists());
+        }
+        fs::set_permissions(&ro_info, Permissions::from_mode(0o755)).unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

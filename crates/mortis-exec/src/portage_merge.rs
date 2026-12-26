@@ -10,7 +10,9 @@
 //! down cleanly via `{"cmd":"quit"}` after `finalize_wave` (or on drop).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -296,6 +298,8 @@ struct HelperResponse {
     world_notices: Vec<String>,
     recorded_world: Vec<String>,
     deselected_world: Vec<String>,
+    eroot: Option<PathBuf>,
+    noinfo: bool,
 }
 
 fn parse_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
@@ -340,7 +344,29 @@ fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
         world_notices: parse_string_vec(parsed, "world_notices"),
         recorded_world: parse_dedup_string_vec(parsed, "recorded_world"),
         deselected_world: parse_dedup_string_vec(parsed, "deselected_world"),
+        eroot: parsed
+            .get("eroot")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        noinfo: parsed
+            .get("noinfo")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
     }
+}
+
+#[derive(Debug, Default)]
+struct WaveMutationState {
+    had_mutation: bool,
+    pre_info_mtime: Option<Option<(i64, i64)>>,
+}
+
+fn dir_mtime_ns(path: &Path) -> Option<(i64, i64)> {
+    fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_dir())
+        .map(|m| (m.mtime(), m.mtime_nsec()))
 }
 
 /// Serialized [`MergeProvider`] backed by Portage 3.0.83's native
@@ -350,6 +376,7 @@ fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
 pub struct PortageMergeProvider {
     config: PortageMergeConfig,
     worker: Arc<Mutex<Option<MergeWorker>>>,
+    wave_state: Arc<StdMutex<WaveMutationState>>,
 }
 
 impl PortageMergeProvider {
@@ -358,7 +385,83 @@ impl PortageMergeProvider {
         Self {
             config,
             worker: Arc::new(Mutex::new(None)),
+            wave_state: Arc::new(StdMutex::new(WaveMutationState::default())),
         }
+    }
+
+    fn note_pre_mutation(&self) {
+        if let Ok(mut st) = self.wave_state.lock()
+            && st.pre_info_mtime.is_none()
+        {
+            st.pre_info_mtime = Some(dir_mtime_ns(&self.config.root.join("usr/share/info")));
+        }
+    }
+
+    fn mark_mutated(&self) {
+        if let Ok(mut st) = self.wave_state.lock() {
+            st.had_mutation = true;
+        }
+    }
+
+    fn take_wave_state(&self) -> WaveMutationState {
+        self.wave_state
+            .lock()
+            .map(|mut st| std::mem::take(&mut *st))
+            .unwrap_or_default()
+    }
+
+    /// Runs daemon `finalize-wave` without triggering `PortageMergeProvider`'s
+    /// standalone `regen_info_dirs` hook (used when [`crate::NativeMergeProvider`]
+    /// coordinates exact `touched_info_dir` regeneration itself).
+    pub(crate) async fn finalize_wave_daemon_only(
+        &self,
+        merged: &[MergedSummary],
+        deselect: &[String],
+    ) -> Result<FinalizeOutcome, ExecError> {
+        let _ = self.take_wave_state();
+        self.invoke_finalize_wave(merged, deselect)
+            .await
+            .map(|(outcome, _, _)| outcome)
+    }
+
+    async fn invoke_finalize_wave(
+        &self,
+        merged: &[MergedSummary],
+        deselect: &[String],
+    ) -> Result<(FinalizeOutcome, Option<PathBuf>, bool), ExecError> {
+        let items: Vec<serde_json::Value> = merged
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "cpv": m.cpv,
+                    "slot": m.slot,
+                    "record_world": m.record_world,
+                    "world_atom": m.world_atom,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "merged": items,
+            "deselect": deselect,
+            "config_root": self.config.config_root,
+            "root": self.config.root,
+        });
+        let resp = self
+            .invoke_helper("finalize-wave", "wave", payload, true)
+            .await?;
+        Ok((
+            FinalizeOutcome {
+                elogs: resp.elogs,
+                protected_files: resp.protected_files,
+                preserved_libs: resp.preserved_libs,
+                world_notices: resp.world_notices,
+                recorded_world: resp.recorded_world,
+                deselected_world: resp.deselected_world,
+                notices: resp.notices,
+            },
+            resp.eroot,
+            resp.noinfo,
+        ))
     }
 
     /// Creates a merge provider from a loaded [`PortageConfig`].
@@ -531,6 +634,7 @@ impl MergeProvider for PortageMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
+            self.note_pre_mutation();
             let payload = serde_json::json!({
                 "cpv": staged.cpv,
                 "slot": staged.slot,
@@ -544,6 +648,7 @@ impl MergeProvider for PortageMergeProvider {
             let resp = self
                 .invoke_helper("merge-ebuild", &staged.cpv, payload, false)
                 .await?;
+            self.mark_mutated();
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 protected_files: resp.protected_files,
@@ -559,6 +664,7 @@ impl MergeProvider for PortageMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
+            self.note_pre_mutation();
             let verify_signature = task
                 .repo
                 .as_deref()
@@ -577,6 +683,7 @@ impl MergeProvider for PortageMergeProvider {
             let resp = self
                 .invoke_helper("merge-binpkg", &task.cpv, payload, false)
                 .await?;
+            self.mark_mutated();
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 protected_files: resp.protected_files,
@@ -593,6 +700,7 @@ impl MergeProvider for PortageMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
+            self.note_pre_mutation();
             let payload = serde_json::json!({
                 "cpv": cpv,
                 "reason": reason,
@@ -600,6 +708,7 @@ impl MergeProvider for PortageMergeProvider {
                 "root": self.config.root,
             });
             let resp = self.invoke_helper("unmerge", cpv, payload, false).await?;
+            self.mark_mutated();
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 protected_files: resp.protected_files,
@@ -615,35 +724,24 @@ impl MergeProvider for PortageMergeProvider {
         deselect: &'a [String],
     ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
-            let items: Vec<serde_json::Value> = merged
-                .iter()
-                .map(|m| {
-                    serde_json::json!({
-                        "cpv": m.cpv,
-                        "slot": m.slot,
-                        "record_world": m.record_world,
-                        "world_atom": m.world_atom,
+            let state = self.take_wave_state();
+            let (outcome, resp_eroot, noinfo) = self.invoke_finalize_wave(merged, deselect).await?;
+            let eroot = resp_eroot.unwrap_or_else(|| self.config.root.clone());
+            let info_dir = eroot.join("usr/share/info");
+            if !noinfo && (!merged.is_empty() || state.had_mutation) && info_dir.is_dir() {
+                let should_regen = eroot != self.config.root
+                    || !info_dir.join("dir").exists()
+                    || state
+                        .pre_info_mtime
+                        .is_none_or(|pre| pre != dir_mtime_ns(&info_dir));
+                if should_regen {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        mortis_merge::finalize::regen_info_dirs(&eroot, &[]);
                     })
-                })
-                .collect();
-            let payload = serde_json::json!({
-                "merged": items,
-                "deselect": deselect,
-                "config_root": self.config.config_root,
-                "root": self.config.root,
-            });
-            let resp = self
-                .invoke_helper("finalize-wave", "wave", payload, true)
-                .await?;
-            Ok(FinalizeOutcome {
-                elogs: resp.elogs,
-                protected_files: resp.protected_files,
-                preserved_libs: resp.preserved_libs,
-                world_notices: resp.world_notices,
-                recorded_world: resp.recorded_world,
-                deselected_world: resp.deselected_world,
-                notices: resp.notices,
-            })
+                    .await;
+                }
+            }
+            Ok(outcome)
         })
     }
 }

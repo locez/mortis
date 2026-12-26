@@ -18,8 +18,8 @@ use crate::elf::{
     scan_image_elfs,
 };
 use crate::fs_ops::{
-    UnmergeReport, eprefix_for, install_image_tree_with_xattrs, is_env_d_path, is_shared_lib_path,
-    unmerge_contents_diff,
+    UnmergeReport, eprefix_for, install_image_tree_with_xattrs, is_env_d_path, is_info_dir_path,
+    is_shared_lib_path, unmerge_contents_diff,
 };
 use crate::mask;
 use crate::preserved::{
@@ -416,12 +416,14 @@ pub(crate) fn merge_core(
     let keep_contents = install_rep.contents;
     let mut touched_env_d = false;
     let mut touched_shared_libs = false;
+    let mut touched_info_dir = false;
     for entry in &keep_contents {
         if matches!(entry, ContentsEntry::Dir { .. }) {
             continue;
         }
         touched_env_d |= is_env_d_path(entry.path(), &eprefix);
         touched_shared_libs |= is_shared_lib_path(entry.path());
+        touched_info_dir |= is_info_dir_path(entry.path(), &eprefix);
     }
     let mut final_contents = keep_contents.clone();
     let mut reg_dirty = false;
@@ -467,6 +469,7 @@ pub(crate) fn merge_core(
         )?;
         touched_env_d |= unmerge_rep.touched_env_d;
         touched_shared_libs |= unmerge_rep.touched_shared_libs;
+        touched_info_dir |= unmerge_rep.touched_info_dir;
         if run_postrm {
             run_nonfatal_phase(engine.hook(), &old_req(PhaseKind::Postrm), &mut notices);
         }
@@ -571,6 +574,7 @@ pub(crate) fn merge_core(
         notices,
         touched_env_d,
         touched_shared_libs,
+        touched_info_dir,
     })
 }
 

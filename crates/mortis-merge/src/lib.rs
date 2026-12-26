@@ -315,6 +315,9 @@ pub struct MergeResult {
     /// library (`*.so` / `*.so.*`), or `preserved_libs` was non-empty, or
     /// `preserved_libs_registry` changed.
     pub touched_shared_libs: bool,
+    /// True if any installed or removed non-directory entry lay under
+    /// `/usr/share/info/` (or `<EPREFIX>/usr/share/info/`).
+    pub touched_info_dir: bool,
 }
 
 /// Ebuild bash lifecycle hook phases invoked around filesystem merges/unmerges.

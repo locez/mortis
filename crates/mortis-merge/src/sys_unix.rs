@@ -99,6 +99,16 @@ pub(crate) fn mkfifo_path(path: &Path, mode: u32) -> Result<(), MergeError> {
         .ok_or_else(|| io_err(path, io::Error::last_os_error()))
 }
 
+/// Narrowly scoped POSIX `access(path, W_OK)` matching Python's `os.access(path, os.W_OK)`.
+#[allow(unsafe_code)]
+pub(crate) fn is_writable(path: &Path) -> bool {
+    let Ok(c) = c_path(path) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path string.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
 /// Reads extended attributes from `path`, skipping `exclude` patterns and
 /// returning an empty map on unsupported filesystems or inaccessible paths.
 #[allow(unsafe_code)]

@@ -8,27 +8,25 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mortis_exec::{
-    BinpkgMergeTask, MergeProvider, NativeMergeProvider, PortageMergeConfig, PortageMergeProvider,
-    Scheduler, TmpdirSnapshot,
-};
+use mortis_exec::{BinpkgMergeTask, MergeProvider, Scheduler, TmpdirSnapshot};
 use mortis_plan::{
     ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, PreservedLib, ResolvePlan,
 };
 
 use common::gpkg::{
-    InstrumentedStagingMerger, PkgItem, build_elf64_le, build_gpkg, build_six_tiny_gpkgs,
-    count_staging_dirs, dep, local_binpkg_entry, make_caps, make_merge_config,
-    make_no_python_native_provider, parse_contents_entries, parse_metadata_kv,
-    parse_preserved_registry, snapshot_merged_fs, solver_data_with_binpkgs, strip_root_prefix,
+    DEMO_INFO_FILE, InstrumentedStagingMerger, PkgItem, build_elf64_le, build_gpkg,
+    build_six_tiny_gpkgs, count_staging_dirs, dep, local_binpkg_entry, make_caps,
+    make_merge_config, make_no_python_native_provider, mock_finalize_provider,
+    parse_contents_entries, parse_metadata_kv, parse_preserved_registry, run_one_binpkg,
+    snapshot_merged_fs, solver_data_with_binpkgs, strip_root_prefix,
 };
 use common::{
     Gate, RealPortageEnv, StaticProbe, TraceState, action, ample_metrics, has_python_portage, plan,
@@ -41,10 +39,16 @@ fn zero_python_finalize_wave_succeeds_for_hookless_binpkg_wave() {
     let root = dir.join("root");
     let tmpdir = dir.join("tmp");
     let pkgs_dir = dir.join("pkgs");
-    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("etc/env.d")).unwrap();
     fs::create_dir_all(&tmpdir).unwrap();
+    // Seed an initialized host (`/etc/profile.env` present alongside `/etc/env.d`).
+    fs::write(root.join("etc/profile.env"), b"# initialized host\n").unwrap();
     // Pre-existing user-edited config file to trigger CONFIG_PROTECT (`._cfg0000_demo.conf`).
     fs::write(root.join("etc/demo.conf"), b"user-edited=1\n").unwrap();
+    if Path::new("/sbin/ldconfig").is_file() {
+        fs::create_dir_all(root.join("sbin")).unwrap();
+        symlink("/sbin/ldconfig", root.join("sbin/ldconfig")).unwrap();
+    }
 
     let lib_v1 = build_elf64_le(3, Some("libzdemo.so.1"), &[]);
     let lib_v2 = build_elf64_le(3, Some("libzdemo.so.2"), &[]);
@@ -65,6 +69,7 @@ fn zero_python_finalize_wave_succeeds_for_hookless_binpkg_wave() {
         &[
             PkgItem::File("usr/bin/consumer", 0o755, &consumer_elf),
             PkgItem::File("etc/demo.conf", 0o644, b"pkg-default=2\n"),
+            PkgItem::File("usr/share/info/demo.info", 0o644, DEMO_INFO_FILE),
         ],
     );
     let p_lib2 = build_gpkg(
@@ -145,7 +150,14 @@ fn zero_python_finalize_wave_succeeds_for_hookless_binpkg_wave() {
     if Path::new("/sbin/ldconfig").is_file() {
         assert!(
             root.join("etc/ld.so.cache").is_file(),
-            "pure-Rust finalize_wave must run ldconfig when shared libraries changed"
+            "pure-Rust finalize_wave must run target <eroot>/sbin/ldconfig when shared libraries changed"
+        );
+    }
+    if Path::new("/usr/bin/install-info").exists() {
+        let info_dir = fs::read_to_string(root.join("usr/share/info/dir")).unwrap();
+        assert!(
+            info_dir.contains("* Demo: (demo)."),
+            "pure-Rust finalize_wave must regenerate usr/share/info/dir: {info_dir}"
         );
     }
 
@@ -186,39 +198,7 @@ fn touched_env_d_triggers_portage_daemon_and_resets_for_next_wave() {
 
     // Part A: Hermetic mock daemon proves finalize-wave runs ONLY when env.d was touched,
     // and wave flags reset cleanly so the next hookless non-env.d wave spawns ZERO Python.
-    let fake_py = dir.join("fake-py.sh");
-    let daemon_log = dir.join("daemon.jsonl");
-    fs::write(
-        &fake_py,
-        format!(
-            "#!/bin/sh\n\
-             while IFS= read -r line; do\n\
-               printf '%s\\n' \"$line\" >> \"{}\"\n\
-               case \"$line\" in\n\
-                 *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
-                 *) printf '{{\"ok\":true,\"notices\":[\"env-update-ran\"],\"recorded_world\":[\"app-misc/envpkg\"]}}\\n' ;;\n\
-               esac\n\
-             done\n",
-            daemon_log.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_py, Permissions::from_mode(0o755)).unwrap();
-
-    let daemon = PortageMergeProvider::new(PortageMergeConfig {
-        python_bin: fake_py,
-        config_root: root.clone(),
-        root: root.clone(),
-        binrepo_verify_signature: BTreeMap::new(),
-    });
-    let provider = Arc::new(NativeMergeProvider::new(
-        make_merge_config(&root, &root, &tmpdir),
-        daemon,
-        None,
-        BTreeMap::new(),
-        false,
-    ));
-
+    let (provider, daemon_log) = mock_finalize_provider(&dir, &root, &tmpdir, "app-misc/envpkg");
     let data = solver_data_with_binpkgs(
         &root,
         &tmpdir,
@@ -228,31 +208,15 @@ fn touched_env_d_triggers_portage_daemon_and_resets_for_next_wave() {
         ],
     );
     let runtime = rt();
-    let sched = Scheduler::new(
-        ExecOptions {
-            jobs: 2,
-            ..ExecOptions::default()
-        },
-        Arc::new(AtomicBool::new(false)),
-    );
 
     // Wave 1: merges /etc/env.d/99mortis-test -> MUST delegate finalize_wave to daemon.
-    let trace1 = TraceState::new();
-    let caps1 = make_caps(
-        &trace1,
+    run_one_binpkg(
+        &runtime,
+        &data,
         Arc::clone(&provider) as Arc<dyn MergeProvider>,
-        StaticProbe::new(ample_metrics()),
-        vec!["app-misc/envpkg".into()],
-        Vec::new(),
+        "app-misc/envpkg-1.0",
+        "app-misc/envpkg",
     );
-    let rep1 = runtime
-        .block_on(sched.run(
-            &data,
-            &plan(vec![action(ActionKind::Binpkg, "app-misc/envpkg-1.0")]),
-            &caps1,
-        ))
-        .unwrap();
-    assert!(rep1.is_success());
     let log_after_wave1 = fs::read_to_string(&daemon_log).unwrap();
     let cmds1: Vec<String> = log_after_wave1
         .lines()
@@ -266,22 +230,13 @@ fn touched_env_d_triggers_portage_daemon_and_resets_for_next_wave() {
     assert_eq!(cmds1, vec!["finalize-wave", "quit"]);
 
     // Wave 2 on the SAME provider: hookless non-env.d package -> MUST stay pure-Rust!
-    let trace2 = TraceState::new();
-    let caps2 = make_caps(
-        &trace2,
-        Arc::clone(&provider) as Arc<dyn MergeProvider>,
-        StaticProbe::new(ample_metrics()),
-        vec!["app-misc/plain".into()],
-        Vec::new(),
+    let rep2 = run_one_binpkg(
+        &runtime,
+        &data,
+        provider,
+        "app-misc/plain-1.0",
+        "app-misc/plain",
     );
-    let rep2 = runtime
-        .block_on(sched.run(
-            &data,
-            &plan(vec![action(ActionKind::Binpkg, "app-misc/plain-1.0")]),
-            &caps2,
-        ))
-        .unwrap();
-    assert!(rep2.is_success());
     assert_eq!(rep2.recorded_world, vec!["app-misc/plain"]);
     assert_eq!(
         fs::read_to_string(&daemon_log).unwrap(),
@@ -300,22 +255,13 @@ fn touched_env_d_triggers_portage_daemon_and_resets_for_next_wave() {
             &env.tmpdir,
             vec![local_binpkg_entry("app-misc/envpkg-1.0", "0", p_envd)],
         );
-        let trace_real = TraceState::new();
-        let caps_real = make_caps(
-            &trace_real,
+        run_one_binpkg(
+            &runtime,
+            &real_data,
             Arc::new(env.native_provider()),
-            StaticProbe::new(ample_metrics()),
-            vec!["app-misc/envpkg".into()],
-            Vec::new(),
+            "app-misc/envpkg-1.0",
+            "app-misc/envpkg",
         );
-        let rep_real = runtime
-            .block_on(sched.run(
-                &real_data,
-                &plan(vec![action(ActionKind::Binpkg, "app-misc/envpkg-1.0")]),
-                &caps_real,
-            ))
-            .unwrap();
-        assert!(rep_real.is_success());
         let profile_env = fs::read_to_string(env.root.join("etc/profile.env")).unwrap();
         let csh_env = fs::read_to_string(env.root.join("etc/csh.env")).unwrap();
         assert!(
@@ -327,6 +273,108 @@ fn touched_env_d_triggers_portage_daemon_and_resets_for_next_wave() {
             "unexpected csh.env: {csh_env}"
         );
         assert_eq!(count_staging_dirs(&env.tmpdir), 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uninitialized_root_without_profile_env_invokes_env_update_once() {
+    let dir = temp_dir("uninit-root-env-update");
+    let root = dir.join("root");
+    let tmpdir = dir.join("tmp");
+    let pkgs_dir = dir.join("pkgs");
+    fs::create_dir_all(root.join("etc/env.d")).unwrap();
+    fs::create_dir_all(&tmpdir).unwrap();
+    fs::write(root.join("etc/env.d/00basic"), b"LDPATH=\"/usr/lib64\"\n").unwrap();
+
+    let p_plain = build_gpkg(
+        &pkgs_dir.join("app-misc/plain-1.0.gpkg.tar"),
+        "app-misc/plain-1.0",
+        "0",
+        &[],
+        &[
+            PkgItem::File("usr/bin/plain", 0o755, b"#!/bin/sh\necho ok\n"),
+            PkgItem::File("usr/share/info/demo.info", 0o644, DEMO_INFO_FILE),
+        ],
+    );
+
+    // Part A: Hermetic mock daemon verifies uninitialized root (`etc/env.d` without
+    // `etc/profile.env`) triggers daemon `env_update` on Wave 1, and Wave 2 stays zero-Python.
+    let (provider, daemon_log) = mock_finalize_provider(&dir, &root, &tmpdir, "app-misc/plain");
+    let data = solver_data_with_binpkgs(
+        &root,
+        &tmpdir,
+        vec![local_binpkg_entry(
+            "app-misc/plain-1.0",
+            "0",
+            p_plain.clone(),
+        )],
+    );
+    let runtime = rt();
+
+    run_one_binpkg(
+        &runtime,
+        &data,
+        Arc::clone(&provider) as Arc<dyn MergeProvider>,
+        "app-misc/plain-1.0",
+        "app-misc/plain",
+    );
+    let log1 = fs::read_to_string(&daemon_log).unwrap();
+    assert!(
+        log1.contains("\"cmd\":\"finalize-wave\""),
+        "uninitialized root must trigger env_update via daemon: {log1}"
+    );
+    assert!(root.join("etc/profile.env").is_file());
+    if Path::new("/usr/bin/install-info").exists() {
+        assert!(
+            root.join("usr/share/info/dir").is_file(),
+            "daemon fallback path must also regenerate usr/share/info/dir"
+        );
+    }
+
+    // Wave 2: `etc/profile.env` now exists -> stays 100% pure-Rust (zero Python).
+    run_one_binpkg(
+        &runtime,
+        &data,
+        provider,
+        "app-misc/plain-1.0",
+        "app-misc/plain",
+    );
+    assert_eq!(fs::read_to_string(&daemon_log).unwrap(), log1);
+
+    // Part B: Real Portage 3.0.83 generates `etc/environment.d/10-gentoo-env.conf` &
+    // `etc/profile.env` on uninitialized roots without creating spurious `ldconfig/aux-cache`.
+    if has_python_portage() {
+        let env = RealPortageEnv::new(
+            "uninit-real-portage",
+            "FEATURES=\"-binpkg-request-signature\"\n",
+        );
+        fs::create_dir_all(env.root.join("etc/env.d")).unwrap();
+        fs::write(
+            env.root.join("etc/env.d/00basic"),
+            b"EDITOR=\"/bin/nano\"\n",
+        )
+        .unwrap();
+        let real_data = solver_data_with_binpkgs(
+            &env.root,
+            &env.tmpdir,
+            vec![local_binpkg_entry("app-misc/plain-1.0", "0", p_plain)],
+        );
+        run_one_binpkg(
+            &runtime,
+            &real_data,
+            Arc::new(env.native_provider()),
+            "app-misc/plain-1.0",
+            "app-misc/plain",
+        );
+        assert!(env.root.join("etc/profile.env").is_file());
+        assert!(
+            env.root
+                .join("etc/environment.d/10-gentoo-env.conf")
+                .is_file()
+        );
+        assert!(!env.root.join("var/cache/ldconfig/aux-cache").exists());
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -604,6 +652,7 @@ fn real_portage_multi_binpkg_differential_parity() {
         &[
             PkgItem::File("usr/bin/plain", 0o755, b"#!/bin/sh\necho plain\n"),
             PkgItem::Symlink("usr/bin/plain-link", "plain"),
+            PkgItem::File("usr/share/info/demo.info", 0o644, DEMO_INFO_FILE),
         ],
     );
     let p_foo1 = build_gpkg(
@@ -783,6 +832,23 @@ fn real_portage_multi_binpkg_differential_parity() {
     assert!(!env_b.root.join("usr/bin/legacy").exists());
     assert!(env_b.root.join("usr/lib64/libfoo.so.1").is_file());
     assert!(env_b.root.join("usr/lib64/libfoo.so.2").is_file());
+    // Findings #2, #3, #4 parity checks:
+    assert_eq!(
+        fs::read_to_string(env_a.root.join("etc/environment.d/10-gentoo-env.conf")).unwrap(),
+        fs::read_to_string(env_b.root.join("etc/environment.d/10-gentoo-env.conf")).unwrap(),
+        "environment.d parity mismatch"
+    );
+    assert!(
+        !env_b.root.join("var/cache/ldconfig/aux-cache").exists(),
+        "isolated glibc-less root must not create spurious ldconfig aux-cache"
+    );
+    if Path::new("/usr/bin/install-info").exists() {
+        assert_eq!(
+            fs::read_to_string(env_a.root.join("usr/share/info/dir")).unwrap(),
+            fs::read_to_string(env_b.root.join("usr/share/info/dir")).unwrap(),
+            "usr/share/info/dir parity mismatch between portage and native"
+        );
+    }
 
     // 2. VDB parity across all installed packages.
     for removed in ["app-misc/legacy-1.0", "dev-libs/foo-1.0"] {

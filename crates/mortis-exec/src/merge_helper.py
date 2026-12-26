@@ -526,6 +526,8 @@ def _cmd_finalize_wave(portage, req):
         "world_notices": world_notices,
         "recorded_world": recorded_world,
         "deselected_world": deselected_world,
+        "eroot": settings["EROOT"],
+        "noinfo": "noinfo" in settings.features,
     }
 
 

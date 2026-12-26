@@ -640,3 +640,65 @@ fn real_portage_finalize_wave_populates_recorded_and_deselected_world() {
     assert!(absent.deselected_world.is_empty());
     assert!(absent.world_notices.is_empty());
 }
+
+#[test]
+fn portage_merge_provider_finalize_wave_regenerates_info_dir_unless_noinfo() {
+    if !Path::new("/usr/bin/install-info").exists() {
+        return;
+    }
+
+    let dir = temp_dir("portage-info-dir");
+    let root = dir.join("root");
+    let info_dir = root.join("usr/share/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("demo.info"), common::gpkg::DEMO_INFO_FILE).unwrap();
+
+    let mk_provider = |noinfo: bool, tag: &str| {
+        let fake_py = dir.join(format!("fake-py-{tag}.sh"));
+        let script = format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+                 *) printf '{{\"ok\":true,\"notices\":[],\"eroot\":\"{}\",\"noinfo\":{}}}\\n' ;;\n\
+               esac\n\
+             done\n",
+            root.display(),
+            noinfo
+        );
+        write_exec_script(&fake_py, &script);
+        PortageMergeProvider::new(PortageMergeConfig {
+            python_bin: fake_py,
+            config_root: dir.join("cfg"),
+            root: root.clone(),
+            binrepo_verify_signature: BTreeMap::new(),
+        })
+    };
+
+    let merged = [MergedSummary {
+        cpv: "app-misc/demo-1.0".into(),
+        slot: "0".into(),
+        record_world: false,
+        world_atom: None,
+    }];
+    let runtime = rt();
+
+    // 1. `noinfo: true` skips info dir regeneration.
+    let p_noinfo = mk_provider(true, "noinfo");
+    runtime
+        .block_on(p_noinfo.finalize_wave(&merged, &[]))
+        .unwrap();
+    assert!(!info_dir.join("dir").exists());
+
+    // 2. `noinfo: false` with non-empty merged wave generates `usr/share/info/dir`.
+    let p_info = mk_provider(false, "info");
+    runtime
+        .block_on(p_info.finalize_wave(&merged, &[]))
+        .unwrap();
+    let content = fs::read_to_string(info_dir.join("dir")).unwrap();
+    assert!(
+        content.contains("* Demo: (demo)."),
+        "expected regenerated info dir, got: {content}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

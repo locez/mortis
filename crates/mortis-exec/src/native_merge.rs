@@ -40,6 +40,7 @@ pub struct NativeMergeProvider {
     binrepo_verify_signature: BTreeMap<String, Option<bool>>,
     binpkg_request_signature: bool,
     binpkg_ignore_signature: bool,
+    chost: Option<String>,
     wave_flags: Arc<WaveFlags>,
 }
 
@@ -50,6 +51,7 @@ impl std::fmt::Debug for NativeMergeProvider {
             .field("has_verifier", &self.verifier.is_some())
             .field("binpkg_request_signature", &self.binpkg_request_signature)
             .field("binpkg_ignore_signature", &self.binpkg_ignore_signature)
+            .field("chost", &self.chost)
             .field("wave_flags", &self.wave_flags)
             .finish()
     }
@@ -71,6 +73,7 @@ impl NativeMergeProvider {
             binrepo_verify_signature,
             binpkg_request_signature,
             binpkg_ignore_signature: false,
+            chost: None,
             wave_flags: Arc::new(WaveFlags::default()),
         }
     }
@@ -78,6 +81,15 @@ impl NativeMergeProvider {
     /// Configures `FEATURES=binpkg-ignore-signature` handling.
     pub fn with_ignore_signature(mut self, ignore: bool) -> Self {
         self.binpkg_ignore_signature = ignore;
+        self
+    }
+
+    /// Configures target `CHOST` for `{chost}-ldconfig` lookup on `ROOT != /`.
+    pub fn with_chost(mut self, chost: Option<String>) -> Self {
+        self.chost = chost.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
         self
     }
 
@@ -92,6 +104,7 @@ impl NativeMergeProvider {
         let verify_map = portage_cfg.binrepo_verify_signature.clone();
         let req_sig = config.features.contains("binpkg-request-signature");
         let ign_sig = config.features.contains("binpkg-ignore-signature");
+        let chost = config.vars.get("CHOST").cloned();
         Self::new(
             merge_config,
             PortageMergeProvider::new(portage_cfg),
@@ -100,6 +113,7 @@ impl NativeMergeProvider {
             req_sig,
         )
         .with_ignore_signature(ign_sig)
+        .with_chost(chost)
     }
 
     /// Enforces Portage's `binpkg-request-signature > binpkg-ignore-signature >
@@ -153,8 +167,11 @@ impl NativeMergeProvider {
     }
 
     fn finish_merge_result(&self, res: MergeResult, elapsed_ms: u64) -> MergeOutcome {
-        self.wave_flags
-            .record_touch(res.touched_env_d, res.touched_shared_libs);
+        self.wave_flags.record_touch(
+            res.touched_env_d,
+            res.touched_shared_libs,
+            res.touched_info_dir,
+        );
         merge_result_to_outcome(res, elapsed_ms)
     }
 }
@@ -319,7 +336,11 @@ impl MergeProvider for NativeMergeProvider {
             // Fall back cleanly to Portage's daemon for legacy `.tbz2`/xpak archives.
             if is_legacy_xpak(&task.pkg_path) {
                 self.wave_flags.mark_daemon_started();
-                return self.portage_daemon.merge_binpkg(task).await;
+                let outcome = self.portage_daemon.merge_binpkg(task).await?;
+                if self.merge_config.eroot.join("usr/share/info").is_dir() {
+                    self.wave_flags.record_touch(false, false, true);
+                }
+                return Ok(outcome);
             }
             let this = self.clone();
             let task_owned = task.clone();
@@ -368,8 +389,11 @@ impl MergeProvider for NativeMergeProvider {
                 cpv: cpv.to_owned(),
                 message: e.to_string(),
             })?;
-            self.wave_flags
-                .record_touch(report.touched_env_d, report.touched_shared_libs);
+            self.wave_flags.record_touch(
+                report.touched_env_d,
+                report.touched_shared_libs,
+                report.touched_info_dir,
+            );
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 protected_files: Vec::new(),
@@ -385,15 +409,36 @@ impl MergeProvider for NativeMergeProvider {
         deselect: &'a [String],
     ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
-            let (daemon_started, touched_env_d, touched_shared_libs) = self.wave_flags.take_all();
-            if daemon_started || touched_env_d {
-                return self.portage_daemon.finalize_wave(merged, deselect).await;
+            let flags = self.wave_flags.take_all();
+            let needs_initial_env_update = self.merge_config.eroot.join("etc/env.d").is_dir()
+                && !self.merge_config.eroot.join("etc/profile.env").exists();
+            if flags.daemon_started || flags.touched_env_d || needs_initial_env_update {
+                let outcome = self
+                    .portage_daemon
+                    .finalize_wave_daemon_only(merged, deselect)
+                    .await?;
+                if flags.touched_info_dir && !self.merge_config.features.noinfo {
+                    let eroot = self.merge_config.eroot.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        mortis_merge::finalize::regen_info_dirs(&eroot, &[]);
+                    })
+                    .await;
+                }
+                return Ok(outcome);
             }
             let cfg = self.merge_config.clone();
+            let chost = self.chost.clone();
             let merged_owned = merged.to_vec();
             let deselect_owned = deselect.to_vec();
             tokio::task::spawn_blocking(move || {
-                finalize_wave_pure_rust(&cfg, touched_shared_libs, &merged_owned, &deselect_owned)
+                finalize_wave_pure_rust(
+                    &cfg,
+                    chost.as_deref(),
+                    flags.touched_shared_libs,
+                    flags.touched_info_dir,
+                    &merged_owned,
+                    &deselect_owned,
+                )
             })
             .await
             .map_err(|e| ExecError::Merge {
@@ -803,7 +848,7 @@ mod tests {
         assert_eq!(rec.recorded_world, vec!["app-misc/already", "app-misc/new"]);
         assert!(rec.deselected_world.is_empty());
 
-        provider.wave_flags.record_touch(true, false);
+        provider.wave_flags.record_touch(true, false, false);
         let oneshot = rt
             .block_on(provider.finalize_wave(
                 &[MergedSummary {

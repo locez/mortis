@@ -67,6 +67,9 @@ pub struct UnmergeReport {
     /// True if any removed non-directory entry looked like a shared library or
     /// `preserved_libs_registry` changed.
     pub touched_shared_libs: bool,
+    /// True if any removed non-directory entry lay under `/usr/share/info/`
+    /// (or `<EPREFIX>/usr/share/info/`).
+    pub touched_info_dir: bool,
 }
 
 struct InstallCtx<'a> {
@@ -409,6 +412,9 @@ pub fn unmerge_contents_diff(
                 if is_shared_lib_path(entry.path()) {
                     report.touched_shared_libs = true;
                 }
+                if is_info_dir_path(entry.path(), &eprefix) {
+                    report.touched_info_dir = true;
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err(&live, e)),
@@ -729,13 +735,18 @@ pub(crate) fn eprefix_for(config: &MergeConfig) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn is_env_d_path(path: &str, eprefix: &str) -> bool {
-    fn has_env_d_prefix<'a>(mut it: impl Iterator<Item = &'a str>) -> bool {
-        it.next() == Some("etc") && it.next() == Some("env.d") && it.next().is_some()
+fn is_under_eroot_dir(path: &str, eprefix: &str, dir_comps: &[&str]) -> bool {
+    fn has_dir_prefix<'a>(mut it: impl Iterator<Item = &'a str>, dir_comps: &[&str]) -> bool {
+        for &want in dir_comps {
+            if it.next() != Some(want) {
+                return false;
+            }
+        }
+        it.next().is_some()
     }
 
     let comps = || path.split('/').filter(|s| !s.is_empty());
-    if has_env_d_prefix(comps()) {
+    if has_dir_prefix(comps(), dir_comps) {
         return true;
     }
     let mut ep_it = eprefix.split('/').filter(|s| !s.is_empty()).peekable();
@@ -748,7 +759,15 @@ pub(crate) fn is_env_d_path(path: &str, eprefix: &str) -> bool {
             return false;
         }
     }
-    has_env_d_prefix(it)
+    has_dir_prefix(it, dir_comps)
+}
+
+pub(crate) fn is_env_d_path(path: &str, eprefix: &str) -> bool {
+    is_under_eroot_dir(path, eprefix, &["etc", "env.d"])
+}
+
+pub(crate) fn is_info_dir_path(path: &str, eprefix: &str) -> bool {
+    is_under_eroot_dir(path, eprefix, &["usr", "share", "info"])
 }
 
 pub(crate) fn is_shared_lib_path(path: &str) -> bool {

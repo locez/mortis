@@ -4,10 +4,10 @@
 #![allow(dead_code, unreachable_pub)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,19 +15,27 @@ use mortis_exec::admission::HostProbe;
 use mortis_exec::{
     BinpkgMergeTask, BoxFuture, BuildRunner, ExecError, ExecEventSink, FinalizeOutcome,
     MergeOutcome, MergeProvider, MergedSummary, NativeMergeProvider, PortageMergeConfig,
-    PortageMergeProvider, StagedBuild, WorldDeselect, WorldTargets,
+    PortageMergeProvider, Scheduler, StagedBuild, WorldDeselect, WorldTargets,
 };
 use mortis_kernel::Capabilities;
 use mortis_merge::{BinpkgMergeInput, MergeConfig, MergeFeatures, PreparedBinpkg};
-use mortis_plan::{ActionKind, DepEdgeKind, PlannedAction, PlannedDep};
+use mortis_plan::{ActionKind, DepEdgeKind, ExecOptions, ExecReport, PlannedAction, PlannedDep};
 use mortis_pms::{Cpv, Slot, parse_keywords};
 use mortis_solver::SolverData;
 use mortis_store::digest::HashAlgo;
 use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
 
 use super::{
-    CpvHook, Gate, MockRunner, StaticProbe, TraceSink, TraceState, action, empty_solver_data,
+    CpvHook, Gate, MockRunner, StaticProbe, TraceSink, TraceState, action, ample_metrics,
+    empty_solver_data, plan,
 };
+
+pub const DEMO_INFO_FILE: &[u8] = b"This is demo.info, produced by test.\n\n\
+INFO-DIR-SECTION Miscellaneous\n\
+START-INFO-DIR-ENTRY\n\
+* Demo: (demo).                 A minimal demo info entry.\n\
+END-INFO-DIR-ENTRY\n\n\
+File: demo.info,  Node: Top,  Up: (dir)\n";
 
 const TAR_BLOCK: usize = 512;
 const USTAR_MAGIC: &[u8; 8] = b"ustar\x0000";
@@ -530,6 +538,79 @@ pub fn make_no_python_native_provider(
         BTreeMap::new(),
         false,
     ))
+}
+
+pub fn mock_finalize_provider(
+    dir: &Path,
+    root: &Path,
+    tmpdir: &Path,
+    recorded: &str,
+) -> (Arc<NativeMergeProvider>, PathBuf) {
+    let fake_py = dir.join("fake-py.sh");
+    let daemon_log = dir.join("daemon.jsonl");
+    fs::write(
+        &fake_py,
+        format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> \"{}\"\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+                 *) mkdir -p \"{}/etc\" && : > \"{}/etc/profile.env\"; \
+                    printf '{{\"ok\":true,\"notices\":[\"env-update-ran\"],\"recorded_world\":[\"{}\"]}}\\n' ;;\n\
+               esac\n\
+             done\n",
+            daemon_log.display(),
+            root.display(),
+            root.display(),
+            recorded
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_py, Permissions::from_mode(0o755)).unwrap();
+    let daemon = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: root.to_path_buf(),
+        root: root.to_path_buf(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let provider = Arc::new(NativeMergeProvider::new(
+        make_merge_config(root, root, tmpdir),
+        daemon,
+        None,
+        BTreeMap::new(),
+        false,
+    ));
+    (provider, daemon_log)
+}
+
+pub fn run_one_binpkg(
+    runtime: &tokio::runtime::Runtime,
+    data: &SolverData,
+    provider: Arc<dyn MergeProvider>,
+    cpv: &str,
+    world_atom: &str,
+) -> ExecReport {
+    let trace = TraceState::new();
+    let caps = make_caps(
+        &trace,
+        provider,
+        StaticProbe::new(ample_metrics()),
+        vec![world_atom.into()],
+        Vec::new(),
+    );
+    let sched = Scheduler::new(
+        ExecOptions {
+            jobs: 2,
+            ..ExecOptions::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
+    let rep = runtime
+        .block_on(sched.run(data, &plan(vec![action(ActionKind::Binpkg, cpv)]), &caps))
+        .unwrap();
+    assert!(rep.is_success(), "wave for {cpv} failed: {rep:#?}");
+    rep
 }
 
 pub fn build_six_tiny_gpkgs(base: &Path) -> (Vec<BinpkgEntry>, Vec<PlannedAction>) {

@@ -688,6 +688,38 @@ fn wave_touch_telemetry_for_env_d_shared_libs_plain_and_preserved_prune() {
     );
     assert!(r_pref.touched_env_d);
     assert!(!r_pref.touched_shared_libs);
+    assert!(!r_pref.touched_info_dir);
+
+    // 5. `/usr/share/info/*` and `<EPREFIX>/usr/share/info/*` trigger `touched_info_dir`
+    //    (both merge and unmerge), while directory-only `/usr/share/info` does not.
+    let r_info_dir_only = merge_staged_files(
+        &eng,
+        &tmp.0,
+        "app-misc/infodir-1.0",
+        &[("/usr/bin/infodir-only", 0o755, b"bin")],
+        &["/usr/share/info"],
+    );
+    assert!(!r_info_dir_only.touched_info_dir);
+    let r_info = merge_staged_files(
+        &eng,
+        &tmp.0,
+        "app-misc/infopkg-1.0",
+        &[("/usr/share/info/demo.info.bz2", 0o644, b"info")],
+        &[],
+    );
+    assert!(r_info.touched_info_dir);
+    assert!(!r_info.touched_env_d);
+    assert!(!r_info.touched_shared_libs);
+    let u_info = eng.unmerge("app-misc/infopkg-1.0", "test").unwrap();
+    assert!(u_info.touched_info_dir);
+    let r_pref_info = merge_staged_files(
+        &eng_pref,
+        &tmp.0,
+        "app-misc/prefinfo-1.0",
+        &[("/opt/gentoo/usr/share/info/pref.info", 0o644, b"info")],
+        &[],
+    );
+    assert!(r_pref_info.touched_info_dir);
 }
 
 #[test]
