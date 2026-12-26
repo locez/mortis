@@ -3,8 +3,9 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 
 use common::{CliFixture, parse_single_json};
 
@@ -206,6 +207,10 @@ fn healthy_system_exits_zero_in_human_quiet_and_json_modes() {
     assert_eq!(doc["healthy"], true);
     assert_eq!(doc["issue_count"], 0);
     assert!(doc["elapsed_ms"].is_u64());
+    assert!(
+        doc.get("skipped_checks").is_none(),
+        "healthy JSON without skipped checks must omit skipped_checks: {doc}"
+    );
     for field in [
         "obsolete_rules",
         "orphan_packages",
@@ -504,4 +509,123 @@ fn color_controls_and_emerge_default_opts_are_honored() {
     assert!(
         String::from_utf8_lossy(&ignored.stdout).contains("Pending CONFIG_PROTECT updates (1):")
     );
+}
+
+#[test]
+fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warning() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let fx = CliFixture::with_portage("doctor", "preserved-perm");
+    populate_base_healthy_system(&fx);
+
+    write_file(
+        &fx.dir,
+        "var/lib/portage/preserved_libs_registry",
+        r#"{"dev-libs/foo:0": ["dev-libs/foo-1.0", "42", ["/usr/lib64/libfoo.so.1"]]}"#,
+    );
+    let registry = fx.dir.join("var/lib/portage/preserved_libs_registry");
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestoreMode(registry.clone());
+
+    // Skip when running as root (euid == 0) where mode 000 does not fail with EACCES.
+    let is_denied = matches!(
+        fs::read_to_string(&registry),
+        Err(ref e) if e.kind() == ErrorKind::PermissionDenied
+    );
+    if !is_denied {
+        return;
+    }
+
+    let expected_note = "note: skipped @preserved-rebuild check (requires root or 'portage' group)";
+
+    // 1. Healthy + --color=never: no `!!!` banner, calm note right after summary, zero ANSI.
+    let human = fx.run_rooted("doctor", &["--color=never"], &[]);
+    assert_eq!(human.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        !stdout.contains("!!!"),
+        "unexpected warning banner:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains('\x1b'),
+        "ANSI leaked on stdout: {stdout:?}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "expected summary + note lines:\n{stdout}");
+    assert!(lines[0].starts_with("* System healthy: no issues found (checked in "));
+    assert_eq!(lines[1], expected_note);
+
+    // 2. NO_COLOR=1 (with CLICOLOR_FORCE=1): zero ANSI escapes and calm note preserved.
+    let no_color = fx.run_rooted("doctor", &[], &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")]);
+    assert_eq!(no_color.status.code(), Some(0));
+    let nc_out = String::from_utf8_lossy(&no_color.stdout);
+    assert!(!nc_out.contains("!!!"), "unexpected warning:\n{nc_out}");
+    assert!(nc_out.contains(expected_note), "missing note:\n{nc_out}");
+    assert!(
+        !nc_out.contains('\x1b'),
+        "ANSI leaked under NO_COLOR=1: {nc_out:?}"
+    );
+    assert!(no_color.stderr.is_empty());
+
+    // 3. --color=always paints the note with dim SGR (`2`).
+    let colored = fx.run_rooted("doctor", &["--color=always"], &[]);
+    assert_eq!(colored.status.code(), Some(0));
+    let col_out = String::from_utf8_lossy(&colored.stdout);
+    assert!(!col_out.contains("!!!"), "unexpected warning:\n{col_out}");
+    assert!(
+        col_out.contains(&format!("\x1b[2m{expected_note}\x1b[0m")),
+        "expected dim-painted note:\n{col_out:?}"
+    );
+
+    // 4. -q omits the note (empty stdout when healthy).
+    let quiet = fx.run_rooted("doctor", &["-q"], &[]);
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(
+        quiet.stdout.is_empty(),
+        "quiet healthy output must omit skipped note, got: {:?}",
+        String::from_utf8_lossy(&quiet.stdout)
+    );
+
+    // 5. --json emits valid single-doc JSON with skipped_checks and zero stderr.
+    let json_out = fx.run_rooted("doctor", &["--json"], &[]);
+    assert_eq!(json_out.status.code(), Some(0));
+    assert!(json_out.stderr.is_empty());
+    let doc = parse_single_json(&json_out.stdout);
+    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["issue_count"], 0);
+    assert_eq!(
+        doc["skipped_checks"],
+        serde_json::json!([{
+            "check": "preserved_libs",
+            "reason": "requires root or 'portage' group",
+        }])
+    );
+
+    // 6. Unhealthy system: note appears after summary line in Normal & -v, omitted in -q.
+    write_file(&fx.dir, "etc/._cfg0000_foo.conf", "new");
+    for flag_set in [&["--color=never"][..], &["-v", "--color=never"][..]] {
+        let out = fx.run_rooted("doctor", flag_set, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains("!!!"), "unexpected warning:\n{text}");
+        assert!(!text.contains('\x1b'), "ANSI leaked: {text:?}");
+        let sum_pos = text
+            .find("Found 1 issue across 1 check in ")
+            .expect("missing summary line");
+        let note_pos = text.find(expected_note).expect("missing skipped note");
+        assert!(sum_pos < note_pos, "note must follow summary:\n{text}");
+    }
+
+    let quiet_unhealthy = fx.run_rooted("doctor", &["-q"], &[]);
+    assert_eq!(quiet_unhealthy.status.code(), Some(1));
+    let q_text = String::from_utf8_lossy(&quiet_unhealthy.stdout);
+    assert!(!q_text.contains(expected_note));
+    assert_eq!(q_text.lines().count(), 1, "quiet output:\n{q_text}");
 }

@@ -78,6 +78,14 @@ struct PreservedLibFinding {
     paths: Vec<String>,
 }
 
+/// Health check skipped due to insufficient privileges (e.g. unreadable root-only file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedCheck {
+    check: &'static str,
+    label: &'static str,
+    reason: String,
+}
+
 /// Aggregated health audit report produced by `mortis doctor`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DoctorReport {
@@ -87,6 +95,7 @@ struct DoctorReport {
     preserved_libs: Vec<PreservedLibFinding>,
     config_protect: Vec<String>,
     warnings: Vec<String>,
+    skipped_checks: Vec<SkippedCheck>,
     elapsed_ms: u64,
 }
 
@@ -139,8 +148,9 @@ pub(crate) fn run_doctor(mut args: DoctorArgs, cfg: SolverConfig) -> Result<u8, 
     let vdb = vdb_res.map_err(|e| format!("vdb: {e}"))?;
 
     let (obsolete_rules, mut warnings) = check_package_rules(&config, &repos, &vdb, &evals);
+    let mut skipped_checks = Vec::new();
     if let Some(err) = &config.sets.preserved_rebuild_error {
-        warnings.push(err.clone());
+        record_preserved_rebuild_error(err, &mut warnings, &mut skipped_checks);
     }
     let orphan_packages = check_orphan_packages(&repos, &vdb);
     let (world_missing, world_warn) = check_world_missing(&config, &vdb);
@@ -158,6 +168,7 @@ pub(crate) fn run_doctor(mut args: DoctorArgs, cfg: SolverConfig) -> Result<u8, 
         preserved_libs,
         config_protect,
         warnings,
+        skipped_checks,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     };
 
@@ -179,6 +190,30 @@ pub(crate) fn run_doctor(mut args: DoctorArgs, cfg: SolverConfig) -> Result<u8, 
 // ---------------------------------------------------------------------------
 // Check 4: Pending @preserved-rebuild libraries
 // ---------------------------------------------------------------------------
+
+/// Routes `preserved_libs_registry` `PermissionDenied` errors to
+/// `skipped_checks`, preserving real corruption/I/O errors in `warnings`.
+fn record_preserved_rebuild_error(
+    err: &str,
+    warnings: &mut Vec<String>,
+    skipped_checks: &mut Vec<SkippedCheck>,
+) {
+    let lower = err.to_ascii_lowercase();
+    let is_perm = err.contains("preserved_libs_registry")
+        && (lower.contains("permission denied")
+            || lower.contains("operation not permitted")
+            || lower.contains("os error 13")
+            || lower.contains("join the 'portage' group"));
+    if is_perm {
+        skipped_checks.push(SkippedCheck {
+            check: "preserved_libs",
+            label: "@preserved-rebuild",
+            reason: "requires root or 'portage' group".to_owned(),
+        });
+    } else {
+        warnings.push(err.to_owned());
+    }
+}
 
 /// Summarizes live preserved shared libraries from
 /// `<root>/var/lib/portage/preserved_libs_registry`, pruning paths absent from
@@ -501,7 +536,7 @@ fn report_json(report: &DoctorReport) -> Value {
         .map(|p| json!({ "cpv": p.cpv, "paths": p.paths }))
         .collect();
 
-    json!({
+    let mut doc = json!({
         "healthy": report.is_healthy(),
         "issue_count": report.issue_count(),
         "obsolete_rules": obsolete_rules,
@@ -510,7 +545,22 @@ fn report_json(report: &DoctorReport) -> Value {
         "preserved_libs": preserved_libs,
         "config_protect": report.config_protect,
         "elapsed_ms": report.elapsed_ms,
-    })
+    });
+    if !report.skipped_checks.is_empty()
+        && let Some(map) = doc.as_object_mut()
+    {
+        map.insert(
+            "skipped_checks".to_owned(),
+            Value::Array(
+                report
+                    .skipped_checks
+                    .iter()
+                    .map(|s| json!({ "check": s.check, "reason": s.reason }))
+                    .collect(),
+            ),
+        );
+    }
+    doc
 }
 
 fn format_report(report: &DoctorReport, verbosity: Verbosity, style: Style) -> String {
@@ -530,50 +580,54 @@ fn format_report(report: &DoctorReport, verbosity: Verbosity, style: Style) -> S
             style.paint("32;1", "System healthy: no issues found"),
             style.paint("2", &format!("(checked in {} ms).", report.elapsed_ms)),
         ));
-        return out;
-    }
+    } else {
+        let mut sections: Vec<String> = Vec::new();
+        if !report.obsolete_rules.is_empty() {
+            sections.push(format_obsolete_section(&report.obsolete_rules, style));
+        }
+        if !report.orphan_packages.is_empty() {
+            sections.push(format_orphan_section(&report.orphan_packages, style));
+        }
+        if !report.world_missing.is_empty() {
+            sections.push(format_world_section(&report.world_missing, style));
+        }
+        if !report.preserved_libs.is_empty() {
+            sections.push(format_preserved_section(&report.preserved_libs, style));
+        }
+        if !report.config_protect.is_empty() {
+            sections.push(format_cfg_protect_section(
+                &report.config_protect,
+                verbosity,
+                style,
+            ));
+        }
 
-    let mut sections: Vec<String> = Vec::new();
-    if !report.obsolete_rules.is_empty() {
-        sections.push(format_obsolete_section(&report.obsolete_rules, style));
-    }
-    if !report.orphan_packages.is_empty() {
-        sections.push(format_orphan_section(&report.orphan_packages, style));
-    }
-    if !report.world_missing.is_empty() {
-        sections.push(format_world_section(&report.world_missing, style));
-    }
-    if !report.preserved_libs.is_empty() {
-        sections.push(format_preserved_section(&report.preserved_libs, style));
-    }
-    if !report.config_protect.is_empty() {
-        sections.push(format_cfg_protect_section(
-            &report.config_protect,
-            verbosity,
-            style,
+        let section_count = sections.len();
+        out.push_str(&sections.join("\n"));
+
+        let issue_count = report.issue_count();
+        let issue_noun = if issue_count == 1 { "issue" } else { "issues" };
+        let check_noun = if section_count == 1 {
+            "check"
+        } else {
+            "checks"
+        };
+        out.push_str(&format!(
+            "\n{}\n",
+            style.paint(
+                "2",
+                &format!(
+                    "Found {issue_count} {issue_noun} across {section_count} {check_noun} in {} ms.",
+                    report.elapsed_ms
+                ),
+            )
         ));
     }
 
-    let section_count = sections.len();
-    out.push_str(&sections.join("\n"));
-
-    let issue_count = report.issue_count();
-    let issue_noun = if issue_count == 1 { "issue" } else { "issues" };
-    let check_noun = if section_count == 1 {
-        "check"
-    } else {
-        "checks"
-    };
-    out.push_str(&format!(
-        "\n{}\n",
-        style.paint(
-            "2",
-            &format!(
-                "Found {issue_count} {issue_noun} across {section_count} {check_noun} in {} ms.",
-                report.elapsed_ms
-            ),
-        )
-    ));
+    for s in &report.skipped_checks {
+        let note = format!("note: skipped {} check ({})", s.label, s.reason);
+        out.push_str(&format!("{}\n", style.paint("2", &note)));
+    }
     out
 }
 
@@ -738,6 +792,45 @@ mod tests {
         assert_eq!(doc["healthy"], true);
         assert_eq!(doc["issue_count"], 0);
         assert_eq!(doc["elapsed_ms"], 14);
+        assert!(doc.get("skipped_checks").is_none());
+    }
+
+    #[test]
+    fn preserved_rebuild_error_distinguishes_permission_denied_from_warnings() {
+        const NOTE: &str =
+            "note: skipped @preserved-rebuild check (requires root or 'portage' group)";
+        let (mut warnings, mut skipped) = (Vec::new(), Vec::new());
+        record_preserved_rebuild_error(
+            "cannot read /var/lib/portage/preserved_libs_registry: Permission denied (os error 13)",
+            &mut warnings,
+            &mut skipped,
+        );
+        assert!(warnings.is_empty() && skipped.len() == 1);
+        record_preserved_rebuild_error(
+            "invalid preserved_libs_registry JSON: expected '{'",
+            &mut warnings,
+            &mut skipped,
+        );
+        assert_eq!((warnings.len(), skipped.len()), (1, 1));
+
+        let mut report = DoctorReport {
+            skipped_checks: skipped,
+            elapsed_ms: 9,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_report(&report, Verbosity::Normal, PLAIN),
+            format!("* System healthy: no issues found (checked in 9 ms).\n{NOTE}\n")
+        );
+        let ansi = format_report(&report, Verbosity::Normal, ANSI);
+        assert!(ansi.contains(&format!("\x1b[2m{NOTE}\x1b[0m\n")));
+        assert_eq!(format_report(&report, Verbosity::Quiet, PLAIN), "");
+        assert_eq!(
+            report_json(&report)["skipped_checks"],
+            json!([{ "check": "preserved_libs", "reason": "requires root or 'portage' group" }])
+        );
+        report.warnings = warnings;
+        assert!(format_report(&report, Verbosity::Normal, PLAIN).starts_with("!!! invalid "));
     }
 
     #[test]
@@ -767,8 +860,8 @@ mod tests {
                 paths: vec!["/usr/lib64/libfoo.so.1".into()],
             }],
             config_protect: cfg_paths,
-            warnings: Vec::new(),
             elapsed_ms: 25,
+            ..Default::default()
         };
         assert_eq!(report.issue_count(), 16);
 
