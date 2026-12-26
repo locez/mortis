@@ -1,0 +1,399 @@
+//! Unit tests for `config-writer` dispatch and built-in `zz-mortis` writer
+//! (`config_writer.rs`).
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+
+use mortis_plan::{ConfigChange, HookEvent, HookOnError};
+use mortis_store::hooks::{HookDiscovery, auto_stamp_path};
+
+use super::HookContext;
+use super::config_writer::{
+    BUILTIN_WRITER_LABEL, ConfigWriteOutcome, apply_config_changes_with,
+    config_writer_target_label, write_builtin_zz_mortis, write_builtin_zz_mortis_with_security,
+};
+use super::runner::{CancelSource, ExecLimits};
+use super::tests_support::{PLAIN, TempTestDir, dir_entries, make_manifest};
+
+#[test]
+fn zz_mortis_directory_layout_atomic_staging_and_idempotency() {
+    let tmp = TempTestDir::new("zz-dir");
+    let changes = vec![
+        ConfigChange::Unmask {
+            atom: "=app-misc/foo-9999".into(),
+            reason: None,
+        },
+        ConfigChange::Keyword {
+            atom: "=app-misc/foo-9999".into(),
+            keyword: "**".into(),
+            reason: None,
+        },
+        ConfigChange::License {
+            atom: "=app-misc/foo-9999".into(),
+            licenses: vec!["LicA".into(), "LicB".into()],
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=app-misc/foo-9999".into(),
+            flags: vec!["-minimal".into(), "ssl".into()],
+            reason: None,
+        },
+    ];
+
+    let written = write_builtin_zz_mortis(tmp.path(), &changes).unwrap();
+    assert_eq!(written.len(), 4);
+
+    let etc = tmp.path().join("etc/portage");
+    for (dir_name, expected_line) in [
+        ("package.unmask", "=app-misc/foo-9999\n"),
+        ("package.accept_keywords", "=app-misc/foo-9999 **\n"),
+        ("package.license", "=app-misc/foo-9999 LicA LicB\n"),
+        ("package.use", "=app-misc/foo-9999 -minimal ssl\n"),
+    ] {
+        let dir = etc.join(dir_name);
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(dir_entries(&dir), ["zz-mortis"]);
+        let file = dir.join("zz-mortis");
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected_line);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    let second = write_builtin_zz_mortis(tmp.path(), &changes).unwrap();
+    assert!(second.is_empty());
+    assert_eq!(
+        fs::read_to_string(etc.join("package.use/zz-mortis")).unwrap(),
+        "=app-misc/foo-9999 -minimal ssl\n"
+    );
+}
+
+#[test]
+fn zz_mortis_flat_file_symlink_preservation_dangling_and_root_security() {
+    let tmp = TempTestDir::new("zz-layouts");
+    let etc = tmp.path().join("etc/portage");
+    let dotfiles = tmp.path().join("dotfiles");
+    fs::create_dir_all(&etc).unwrap();
+    fs::create_dir_all(&dotfiles).unwrap();
+
+    // 1. Flat file at `package.accept_keywords` (mode 0640, no trailing newline).
+    let flat_kw = etc.join("package.accept_keywords");
+    fs::write(&flat_kw, "# existing comment\n=dev-libs/other-1.0 ~amd64").unwrap();
+    fs::set_permissions(&flat_kw, fs::Permissions::from_mode(0o640)).unwrap();
+
+    // 2. Symlink at `package.use` pointing to a regular file in `dotfiles/` (mode 0640).
+    let real_use = dotfiles.join("my-package.use");
+    fs::write(&real_use, "# managed in dotfiles\n").unwrap();
+    fs::set_permissions(&real_use, fs::Permissions::from_mode(0o640)).unwrap();
+    let link_use = etc.join("package.use");
+    symlink("../../dotfiles/my-package.use", &link_use).unwrap();
+
+    // 3. Symlink at `package.license` pointing to a directory in `dotfiles/`.
+    let real_lic_dir = dotfiles.join("lic-dir");
+    fs::create_dir_all(&real_lic_dir).unwrap();
+    let link_lic = etc.join("package.license");
+    symlink(&real_lic_dir, &link_lic).unwrap();
+
+    let changes = vec![
+        ConfigChange::Keyword {
+            atom: "=app-misc/foo-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=app-misc/foo-1.0".into(),
+            flags: vec!["ssl".into()],
+            reason: None,
+        },
+        ConfigChange::License {
+            atom: "=app-misc/foo-1.0".into(),
+            licenses: vec!["PROPRIETARY".into()],
+            reason: None,
+        },
+    ];
+    let written = write_builtin_zz_mortis(tmp.path(), &changes).unwrap();
+    assert_eq!(written.len(), 3);
+
+    assert_eq!(
+        fs::read_to_string(&flat_kw).unwrap(),
+        "# existing comment\n=dev-libs/other-1.0 ~amd64\n=app-misc/foo-1.0 ~amd64\n"
+    );
+    assert_eq!(
+        fs::metadata(&flat_kw).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    assert!(
+        fs::symlink_metadata(&link_use)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&real_use).unwrap(),
+        "# managed in dotfiles\n=app-misc/foo-1.0 ssl\n"
+    );
+    assert_eq!(
+        fs::metadata(&real_use).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(!dir_entries(&dotfiles).iter().any(|n| n.ends_with(".tmp")));
+
+    assert_eq!(
+        fs::read_to_string(real_lic_dir.join("zz-mortis")).unwrap(),
+        "=app-misc/foo-1.0 PROPRIETARY\n"
+    );
+
+    // 4. Dangling symlink fails clearly with actionable diagnostic.
+    let dangling = etc.join("package.unmask");
+    symlink(tmp.path().join("does-not-exist"), &dangling).unwrap();
+    let err = write_builtin_zz_mortis(
+        tmp.path(),
+        &[ConfigChange::Unmask {
+            atom: "=app-misc/bad-1.0".into(),
+            reason: None,
+        }],
+    )
+    .unwrap_err();
+    assert!(err.contains("dangling or inaccessible"), "{err}");
+
+    // 5. Enforcing root security rejects `/tmp`-rooted symlink target.
+    let sec_err = write_builtin_zz_mortis_with_security(
+        tmp.path(),
+        &[ConfigChange::Use {
+            atom: "=app-misc/sec-1.0".into(),
+            flags: vec!["foo".into()],
+            reason: None,
+        }],
+        true,
+    )
+    .unwrap_err();
+    assert!(sec_err.contains("unsafe symlink target"), "{sec_err}");
+}
+
+#[test]
+fn zz_mortis_effective_final_state_dedup_handles_negations_and_colon_syntax() {
+    let tmp = TempTestDir::new("zz-negations");
+    let etc = tmp.path().join("etc/portage");
+    for d in [
+        "package.unmask",
+        "package.accept_keywords",
+        "package.license",
+        "package.use",
+    ] {
+        fs::create_dir_all(etc.join(d)).unwrap();
+    }
+
+    fs::write(
+        etc.join("package.unmask/zz-mortis"),
+        "=a/b-1.0\n-=a/b-1.0\n=a/keep-1.0\n",
+    )
+    .unwrap();
+    fs::write(
+        etc.join("package.accept_keywords/zz-mortis"),
+        "=a/b-1.0 ~amd64\n=a/b-1.0 -~amd64\n=a/star-1.0 ~amd64\n=a/star-1.0 -*\n",
+    )
+    .unwrap();
+    fs::write(
+        etc.join("package.license/zz-mortis"),
+        "=a/b-1.0 LicA LicB\n=a/b-1.0 -LicB\n",
+    )
+    .unwrap();
+    fs::write(
+        etc.join("package.use/zz-mortis"),
+        concat!(
+            "=a/b-1.0 ssl -minimal\n",
+            "=a/b-1.0 -ssl minimal\n",
+            "=a/b-1.0 PYTHON_TARGETS: python3_13\n",
+            "=a/b-1.0 -python_targets_python3_13\n",
+            "=a/wild-1.0 foo\n",
+            "=a/wild-1.0 -*\n",
+        ),
+    )
+    .unwrap();
+
+    let changes = vec![
+        ConfigChange::Unmask {
+            atom: "=a/b-1.0".into(),
+            reason: None,
+        },
+        ConfigChange::Unmask {
+            atom: "=a/keep-1.0".into(),
+            reason: None,
+        },
+        ConfigChange::Keyword {
+            atom: "=a/b-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        },
+        ConfigChange::Keyword {
+            atom: "=a/star-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        },
+        ConfigChange::License {
+            atom: "=a/b-1.0".into(),
+            licenses: vec!["LicA".into(), "LicB".into()],
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=a/b-1.0".into(),
+            flags: vec![
+                "-minimal".into(),
+                "python_targets_python3_13".into(),
+                "ssl".into(),
+            ],
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=a/wild-1.0".into(),
+            flags: vec!["foo".into()],
+            reason: None,
+        },
+    ];
+
+    let written = write_builtin_zz_mortis(tmp.path(), &changes).unwrap();
+    assert_eq!(written.len(), 4);
+
+    let unmask_txt = fs::read_to_string(etc.join("package.unmask/zz-mortis")).unwrap();
+    assert!(unmask_txt.ends_with("=a/b-1.0\n"), "{unmask_txt}");
+    assert_eq!(unmask_txt.matches("=a/keep-1.0").count(), 1);
+
+    let kw_txt = fs::read_to_string(etc.join("package.accept_keywords/zz-mortis")).unwrap();
+    assert!(
+        kw_txt.ends_with("=a/b-1.0 ~amd64\n=a/star-1.0 ~amd64\n"),
+        "{kw_txt}"
+    );
+
+    let lic_txt = fs::read_to_string(etc.join("package.license/zz-mortis")).unwrap();
+    assert!(lic_txt.ends_with("=a/b-1.0 LicB\n"), "{lic_txt}");
+
+    let use_txt = fs::read_to_string(etc.join("package.use/zz-mortis")).unwrap();
+    assert!(
+        use_txt.ends_with("=a/b-1.0 -minimal python_targets_python3_13 ssl\n=a/wild-1.0 foo\n"),
+        "{use_txt}"
+    );
+
+    assert!(
+        write_builtin_zz_mortis(tmp.path(), &changes)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn config_writer_fail_closed_never_falls_back_and_refreshes_auto_stamp() {
+    let tmp = TempTestDir::new("cw-failclosed");
+    let ctx =
+        HookContext::with_cwd_and_sudo("weave", Path::new("/"), tmp.path(), Path::new("/"), None);
+    let changes = vec![ConfigChange::Keyword {
+        atom: "=app-misc/foo-1.0".into(),
+        keyword: "~amd64".into(),
+        reason: None,
+    }];
+
+    let fail_script = tmp.write_script(
+        "fail_cw.py",
+        "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': False, 'message': 'denied'}))\n",
+    );
+
+    let abort_disc = HookDiscovery {
+        hooks: vec![make_manifest(
+            "ext-writer",
+            vec![HookEvent::ConfigWriter],
+            vec![fail_script.display().to_string()],
+            10,
+            Some(HookOnError::Abort),
+        )],
+        warnings: Vec::new(),
+    };
+    assert_eq!(config_writer_target_label(&abort_disc), "ext-writer");
+    assert_eq!(
+        config_writer_target_label(&HookDiscovery::default()),
+        BUILTIN_WRITER_LABEL
+    );
+    let mut err_buf = Vec::new();
+    let res = apply_config_changes_with(
+        &abort_disc,
+        &ctx,
+        &changes,
+        PLAIN,
+        &mut err_buf,
+        ExecLimits::DEFAULT,
+        CancelSource::OsSignals,
+    );
+    assert!(
+        matches!(res, ConfigWriteOutcome::Aborted { ref target, .. } if target == "ext-writer")
+    );
+    assert!(
+        !tmp.path()
+            .join("etc/portage/package.accept_keywords")
+            .exists()
+    );
+
+    let warn_disc = HookDiscovery {
+        hooks: vec![make_manifest(
+            "ext-writer",
+            vec![HookEvent::ConfigWriter],
+            vec![fail_script.display().to_string()],
+            10,
+            Some(HookOnError::Warn),
+        )],
+        warnings: Vec::new(),
+    };
+    let res_warn = apply_config_changes_with(
+        &warn_disc,
+        &ctx,
+        &changes,
+        PLAIN,
+        &mut err_buf,
+        ExecLimits::DEFAULT,
+        CancelSource::OsSignals,
+    );
+    assert!(matches!(
+        res_warn,
+        ConfigWriteOutcome::WarnedNoFallback { ref hook, .. } if hook == "ext-writer"
+    ));
+    assert!(
+        !tmp.path()
+            .join("etc/portage/package.accept_keywords")
+            .exists()
+    );
+
+    let watched = tmp.path().join("host.conf");
+    fs::write(&watched, "v1\n").unwrap();
+    let ok_script = tmp.write_script(
+        "ok_cw.py",
+        "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True, 'message': 'ok'}))\n",
+    );
+    let mut dual = make_manifest(
+        "dual-ctl",
+        vec![HookEvent::PreResolve, HookEvent::ConfigWriter],
+        vec![ok_script.display().to_string()],
+        10,
+        None,
+    );
+    dual.watch = vec![watched];
+    let dual_disc = HookDiscovery {
+        hooks: vec![dual],
+        warnings: Vec::new(),
+    };
+    let res_ok = apply_config_changes_with(
+        &dual_disc,
+        &ctx,
+        &changes,
+        PLAIN,
+        &mut err_buf,
+        ExecLimits::DEFAULT,
+        CancelSource::OsSignals,
+    );
+    assert!(
+        matches!(res_ok, ConfigWriteOutcome::Applied { ref target_label, .. } if target_label == "dual-ctl")
+    );
+    assert!(auto_stamp_path(tmp.path(), "dual-ctl").exists());
+}

@@ -1,0 +1,598 @@
+//! Low-level lifecycle hook subprocess execution engine (`docs/HOOKS.md` §3.1-3.2).
+//!
+//! Enforces:
+//! - Direct `execve` (never `sh -c`), `cwd = /`, dedicated process group (`process_group(0)`).
+//! - Concurrent pipe I/O (`stdin` writer thread with `EPIPE` tolerance, `stdout` hard `1 MiB`
+//!   cap triggering `killpg`, `stderr` `64 KiB` capture + full drain with truncation marker).
+//! - Wall-clock `timeout` enforcement and synchronous external `SIGINT`/`SIGTERM` forwarding
+//!   (`SIGTERM` -> 2 s grace -> `SIGKILL`) strictly separated from internal hook crashes.
+
+use std::io::{self, Read, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Command, ExitStatus, Stdio};
+#[cfg(test)]
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mortis_plan::{HOOK_SCHEMA_VERSION, HookEvent, HookOnError, HookResponse};
+use mortis_store::hooks::{HookManifest, kill_process_group};
+
+use crate::output::Style;
+
+use super::HookContext;
+
+/// Hard cap on hook `stdout` JSON payload size (`1 MiB`, `docs/HOOKS.md` §3.1).
+pub(crate) const MAX_HOOK_STDOUT_BYTES: usize = 1_048_576;
+
+/// Captured prefix limit on hook `stderr` diagnostics (`64 KiB`); bytes beyond
+/// this cap are drained and discarded until EOF (`docs/HOOKS.md` §3.1).
+pub(crate) const MAX_HOOK_STDERR_BYTES: usize = 65_536;
+
+/// Grace period between `SIGTERM` and `SIGKILL` when terminating a hook process group.
+const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
+
+/// External cancellation signal received by `mortis` and forwarded to the active
+/// hook's process group (`docs/HOOKS.md` §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Wired in Stage 4
+pub(crate) enum CancelSignal {
+    /// `SIGINT` -> exit code `130`.
+    SigInt,
+    /// `SIGTERM` -> exit code `143`.
+    SigTerm,
+}
+
+impl CancelSignal {
+    /// Human signal name (`"SIGINT"` or `"SIGTERM"`).
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::SigInt => "SIGINT",
+            Self::SigTerm => "SIGTERM",
+        }
+    }
+
+    /// Standard shell exit code (`130` for `SIGINT`, `143` for `SIGTERM`).
+    pub(crate) const fn exit_code(self) -> u8 {
+        match self {
+            Self::SigInt => 130,
+            Self::SigTerm => 143,
+        }
+    }
+}
+
+/// Resource limits and grace timings for one hook invocation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExecLimits {
+    pub(crate) max_stdout: usize,
+    pub(crate) max_stderr: usize,
+    pub(crate) kill_grace: Duration,
+}
+
+impl ExecLimits {
+    pub(crate) const DEFAULT: Self = Self {
+        max_stdout: MAX_HOOK_STDOUT_BYTES,
+        max_stderr: MAX_HOOK_STDERR_BYTES,
+        kill_grace: KILL_GRACE_PERIOD,
+    };
+}
+
+/// Source of external cancellation signals (`SIGINT`/`SIGTERM`).
+#[derive(Debug)]
+pub(crate) enum CancelSource {
+    /// Production OS signal listeners via `tokio::signal::unix`.
+    OsSignals,
+    /// Injectable signal channel for deterministic unit tests.
+    #[cfg(test)]
+    Channel(Receiver<CancelSignal>),
+}
+
+/// Successful hook subprocess invocation (`exit 0`, valid JSON, `"ok": true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InvokeOk {
+    pub(crate) response: HookResponse,
+    pub(crate) stderr_text: String,
+}
+
+/// Failed hook subprocess invocation governed by `on_error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InvokeFailure {
+    pub(crate) reason: String,
+    pub(crate) stderr_text: String,
+}
+
+/// Low-level invocation error separating normal hook failures from external cancellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InvokeError {
+    Failed(InvokeFailure),
+    Cancelled(CancelSignal),
+}
+
+enum StdoutOutcome {
+    Ok(Vec<u8>),
+    Overflow,
+    IoErr(io::Error),
+}
+
+enum SupervisorEvent {
+    StdinDone,
+    StdoutDone(StdoutOutcome),
+    StderrDone(io::Result<(Vec<u8>, usize)>),
+    Exited(io::Result<ExitStatus>),
+    Cancelled(CancelSignal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminationReason {
+    Timeout,
+    StdoutOverflow,
+    Cancelled(CancelSignal),
+}
+
+struct SignalGuard {
+    task: Option<tokio::task::JoinHandle<()>>,
+    _runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Installs OS `SIGINT`/`SIGTERM` listeners (or forwards a test channel) into
+/// `event_tx` synchronously BEFORE spawning the hook child process.
+fn start_cancel_listener(
+    source: CancelSource,
+    event_tx: Sender<SupervisorEvent>,
+) -> Option<SignalGuard> {
+    match source {
+        CancelSource::OsSignals => {
+            let (ready_tx, ready_rx) = mpsc::channel::<()>();
+            let fut = async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigint = signal(SignalKind::interrupt()).ok();
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                let _ = ready_tx.send(());
+                let sig = std::future::poll_fn(|cx| {
+                    if let Some(s) = sigint.as_mut()
+                        && s.poll_recv(cx).is_ready()
+                    {
+                        return std::task::Poll::Ready(CancelSignal::SigInt);
+                    }
+                    if let Some(s) = sigterm.as_mut()
+                        && s.poll_recv(cx).is_ready()
+                    {
+                        return std::task::Poll::Ready(CancelSignal::SigTerm);
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+                let _ = event_tx.send(SupervisorEvent::Cancelled(sig));
+            };
+
+            let (task, runtime) = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                (handle.spawn(fut), None)
+            } else {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                let task = rt.spawn(fut);
+                (task, Some(rt))
+            };
+            let _ = ready_rx.recv();
+            Some(SignalGuard {
+                task: Some(task),
+                _runtime: runtime,
+            })
+        }
+        #[cfg(test)]
+        CancelSource::Channel(rx) => {
+            thread::spawn(move || {
+                if let Ok(sig) = rx.recv() {
+                    let _ = event_tx.send(SupervisorEvent::Cancelled(sig));
+                }
+            });
+            None
+        }
+    }
+}
+
+/// Executes a single lifecycle hook directly via `execve` with full pipe
+/// concurrency, `1 MiB` stdout cap, `64 KiB` stderr capture+drain, timeout,
+/// and synchronous `SIGINT`/`SIGTERM` process-group forwarding.
+pub(crate) fn invoke_hook_bytes(
+    hook: &HookManifest,
+    event: HookEvent,
+    ctx: &HookContext,
+    mut json_payload: Vec<u8>,
+    limits: ExecLimits,
+    cancel_source: CancelSource,
+) -> Result<InvokeOk, InvokeError> {
+    if !json_payload.ends_with(b"\n") {
+        json_payload.push(b'\n');
+    }
+
+    let (event_tx, event_rx) = mpsc::channel::<SupervisorEvent>();
+    let _signal_guard = start_cancel_listener(cancel_source, event_tx.clone());
+
+    let mut cmd = Command::new(hook.argv0());
+    cmd.args(&hook.command[1..])
+        .current_dir("/")
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("MORTIS_HOOK_NAME", &hook.name)
+        .env("MORTIS_HOOK_EVENT", event.as_str())
+        .env("MORTIS_HOOK_SCHEMA", HOOK_SCHEMA_VERSION.to_string())
+        .env("MORTIS_ROOT", ctx.root_str())
+        .env("MORTIS_CONFIG_ROOT", ctx.config_root_str())
+        .env("MORTIS_COMMAND", &ctx.command)
+        .env("MORTIS_NO_HOOKS", "1");
+
+    let mut child = cmd.spawn().map_err(|e| {
+        InvokeError::Failed(InvokeFailure {
+            reason: format!("failed to spawn {}: {e}", hook.argv0().display()),
+            stderr_text: String::new(),
+        })
+    })?;
+
+    let pgid = child.id();
+    let mut stdin = child.stdin.take().expect("stdin configured as piped");
+    let mut stdout = child.stdout.take().expect("stdout configured as piped");
+    let mut stderr = child.stderr.take().expect("stderr configured as piped");
+
+    // 1. Concurrent stdin writer thread (tolerates BrokenPipe / EPIPE on early hook exit).
+    let stdin_tx = event_tx.clone();
+    let stdin_handle = thread::spawn(move || {
+        match stdin.write_all(&json_payload) {
+            Ok(()) => {
+                let _ = stdin.flush();
+            }
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(_) => {}
+        }
+        drop(stdin);
+        let _ = stdin_tx.send(SupervisorEvent::StdinDone);
+    });
+
+    // 2. Concurrent stdout reader thread enforcing hard `limits.max_stdout` cap.
+    let stdout_tx = event_tx.clone();
+    let max_stdout = limits.max_stdout;
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = stdout_tx.send(SupervisorEvent::StdoutDone(StdoutOutcome::Ok(buf)));
+                    break;
+                }
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_stdout {
+                        drop(stdout);
+                        let _ =
+                            stdout_tx.send(SupervisorEvent::StdoutDone(StdoutOutcome::Overflow));
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = stdout_tx.send(SupervisorEvent::StdoutDone(StdoutOutcome::IoErr(e)));
+                    break;
+                }
+            }
+        }
+    });
+
+    // 3. Concurrent stderr reader thread capturing `limits.max_stderr` bytes
+    //    and draining all subsequent bytes until EOF to avoid SIGPIPE.
+    let stderr_tx = event_tx.clone();
+    let max_stderr = limits.max_stderr;
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut discarded: usize = 0;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = stderr_tx.send(SupervisorEvent::StderrDone(Ok((buf, discarded))));
+                    break;
+                }
+                Ok(n) => {
+                    let room = max_stderr.saturating_sub(buf.len());
+                    let keep = n.min(room);
+                    if keep > 0 {
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                    discarded = discarded.saturating_add(n - keep);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = stderr_tx.send(SupervisorEvent::StderrDone(Err(e)));
+                    break;
+                }
+            }
+        }
+    });
+
+    // 4. Child process reaper thread.
+    let waiter_tx = event_tx;
+    let waiter_handle = thread::spawn(move || {
+        let res = child.wait();
+        let _ = waiter_tx.send(SupervisorEvent::Exited(res));
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(hook.timeout);
+    let mut stdout_res: Option<StdoutOutcome> = None;
+    let mut stderr_res: Option<io::Result<(Vec<u8>, usize)>> = None;
+    let mut exit_res: Option<io::Result<ExitStatus>> = None;
+    let mut termination: Option<TerminationReason> = None;
+
+    // Phase 1: wait for normal completion, timeout, stdout cap overflow, or external cancel.
+    while !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            termination = Some(TerminationReason::Timeout);
+            break;
+        }
+        match event_rx.recv_timeout(remaining) {
+            Ok(SupervisorEvent::StdinDone) => {}
+            Ok(SupervisorEvent::StdoutDone(StdoutOutcome::Overflow)) => {
+                stdout_res = Some(StdoutOutcome::Overflow);
+                termination = Some(TerminationReason::StdoutOverflow);
+                break;
+            }
+            Ok(SupervisorEvent::StdoutDone(out)) => stdout_res = Some(out),
+            Ok(SupervisorEvent::StderrDone(err)) => stderr_res = Some(err),
+            Ok(SupervisorEvent::Exited(res)) => exit_res = Some(res),
+            Ok(SupervisorEvent::Cancelled(sig)) => {
+                termination = Some(TerminationReason::Cancelled(sig));
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                termination = Some(TerminationReason::Timeout);
+                break;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // Phase 2: terminate process group (`SIGTERM` -> grace -> `SIGKILL`) and reap cleanly.
+    if termination.is_some() {
+        let _ = kill_process_group(pgid, false);
+        let grace_deadline = Instant::now() + limits.kill_grace;
+        while !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
+            let rem = grace_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match event_rx.recv_timeout(rem) {
+                Ok(SupervisorEvent::Cancelled(sig)) => {
+                    if !matches!(termination, Some(TerminationReason::Cancelled(_))) {
+                        termination = Some(TerminationReason::Cancelled(sig));
+                    }
+                }
+                Ok(SupervisorEvent::Exited(res)) => exit_res = Some(res),
+                Ok(SupervisorEvent::StdoutDone(out)) => stdout_res = Some(out),
+                Ok(SupervisorEvent::StderrDone(err)) => stderr_res = Some(err),
+                Ok(SupervisorEvent::StdinDone) => {}
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
+            let _ = kill_process_group(pgid, true);
+            while !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
+                match event_rx.recv() {
+                    Ok(SupervisorEvent::Exited(res)) => exit_res = Some(res),
+                    Ok(SupervisorEvent::StdoutDone(out)) => stdout_res = Some(out),
+                    Ok(SupervisorEvent::StderrDone(err)) => stderr_res = Some(err),
+                    Ok(SupervisorEvent::Cancelled(sig)) => {
+                        if !matches!(termination, Some(TerminationReason::Cancelled(_))) {
+                            termination = Some(TerminationReason::Cancelled(sig));
+                        }
+                    }
+                    Ok(SupervisorEvent::StdinDone) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    // Always join worker threads before returning so no descriptors or zombies leak.
+    let _ = waiter_handle.join();
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+    let _ = stdin_handle.join();
+
+    let stderr_text = match stderr_res {
+        Some(Ok((bytes, discarded))) => format_captured_stderr(&bytes, discarded),
+        Some(Err(e)) => format!("[failed to read hook stderr: {e}]"),
+        None => String::new(),
+    };
+
+    if let Some(reason) = termination {
+        return match reason {
+            TerminationReason::Cancelled(sig) => Err(InvokeError::Cancelled(sig)),
+            TerminationReason::Timeout => Err(InvokeError::Failed(InvokeFailure {
+                reason: format!("timed out after {}s", hook.timeout),
+                stderr_text,
+            })),
+            TerminationReason::StdoutOverflow => Err(InvokeError::Failed(InvokeFailure {
+                reason: format!("stdout exceeded {} byte limit", limits.max_stdout),
+                stderr_text,
+            })),
+        };
+    }
+
+    finalize_hook_result(exit_res, stdout_res, stderr_text, limits.max_stdout)
+}
+
+fn finalize_hook_result(
+    exit_res: Option<io::Result<ExitStatus>>,
+    stdout_res: Option<StdoutOutcome>,
+    stderr_text: String,
+    max_stdout: usize,
+) -> Result<InvokeOk, InvokeError> {
+    let status = match exit_res {
+        Some(Ok(st)) => st,
+        Some(Err(e)) => {
+            return Err(InvokeError::Failed(InvokeFailure {
+                reason: format!("failed waiting for hook process: {e}"),
+                stderr_text,
+            }));
+        }
+        None => {
+            return Err(InvokeError::Failed(InvokeFailure {
+                reason: "hook process exited without status".into(),
+                stderr_text,
+            }));
+        }
+    };
+
+    let stdout_bytes = match stdout_res {
+        Some(StdoutOutcome::Ok(bytes)) => bytes,
+        Some(StdoutOutcome::Overflow) => {
+            return Err(InvokeError::Failed(InvokeFailure {
+                reason: format!("stdout exceeded {max_stdout} byte limit"),
+                stderr_text,
+            }));
+        }
+        Some(StdoutOutcome::IoErr(e)) => {
+            return Err(InvokeError::Failed(InvokeFailure {
+                reason: format!("failed reading hook stdout: {e}"),
+                stderr_text,
+            }));
+        }
+        None => Vec::new(),
+    };
+
+    // Best-effort parse stdout JSON even on non-zero exit so `{"ok":false,"message":"..."}`
+    // is surfaced cleanly alongside the exit status (`docs/HOOKS.md` §3.1).
+    let parsed_resp = std::str::from_utf8(&stdout_bytes)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HookResponse>(s).ok());
+
+    if !status.success() {
+        let base = if let Some(code) = status.code() {
+            format!("exited with status {code}")
+        } else if let Some(sig) = status.signal() {
+            format!("terminated by signal {sig}")
+        } else {
+            "exited abnormally".to_owned()
+        };
+        let reason = match parsed_resp
+            .and_then(|r| r.message)
+            .filter(|m| !m.is_empty())
+        {
+            Some(msg) => format!("{base}: {msg}"),
+            None => base,
+        };
+        return Err(InvokeError::Failed(InvokeFailure {
+            reason,
+            stderr_text,
+        }));
+    }
+
+    let text = std::str::from_utf8(&stdout_bytes).map_err(|_| {
+        InvokeError::Failed(InvokeFailure {
+            reason: "hook stdout is not valid UTF-8".into(),
+            stderr_text: stderr_text.clone(),
+        })
+    })?;
+    let response: HookResponse = serde_json::from_str(text).map_err(|e| {
+        InvokeError::Failed(InvokeFailure {
+            reason: format!("invalid JSON response on stdout: {e}"),
+            stderr_text: stderr_text.clone(),
+        })
+    })?;
+
+    if !response.ok {
+        let detail = response
+            .message
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "hook reported ok=false".to_owned());
+        return Err(InvokeError::Failed(InvokeFailure {
+            reason: detail,
+            stderr_text,
+        }));
+    }
+
+    Ok(InvokeOk {
+        response,
+        stderr_text,
+    })
+}
+
+fn format_captured_stderr(bytes: &[u8], discarded: usize) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if discarded > 0 {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "... [stderr truncated: {discarded} additional bytes discarded]"
+        ));
+    }
+    text
+}
+
+pub(crate) fn write_hook_stderr(
+    hook_name: &str,
+    stderr_text: &str,
+    out: &mut (impl Write + ?Sized),
+) {
+    let trimmed = stderr_text.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        return;
+    }
+    for line in trimmed.lines() {
+        let _ = writeln!(out, "[hook:{hook_name}] {line}");
+    }
+}
+
+pub(crate) fn write_hook_failure_diag(
+    hook_name: &str,
+    event: HookEvent,
+    policy: HookOnError,
+    fail: &InvokeFailure,
+    style: Style,
+    out: &mut (impl Write + ?Sized),
+) {
+    write_hook_stderr(hook_name, &fail.stderr_text, out);
+    let label = match policy {
+        HookOnError::Abort => style.paint("31;1", "!!!"),
+        HookOnError::Warn => style.paint("33;1", "!!!"),
+    };
+    let sev = match policy {
+        HookOnError::Abort => "failed",
+        HookOnError::Warn => "warning (continuing)",
+    };
+    let _ = writeln!(
+        out,
+        "{label} hook '{hook_name}' ({event}) {sev}: {}",
+        fail.reason
+    );
+}
+
+pub(crate) fn write_cancel_diag(
+    hook_name: &str,
+    event: HookEvent,
+    sig: CancelSignal,
+    style: Style,
+    out: &mut (impl Write + ?Sized),
+) {
+    let _ = writeln!(
+        out,
+        "{} hook '{hook_name}' ({event}) cancelled by {}; stopping.",
+        style.paint("33;1", "!!!"),
+        sig.name()
+    );
+}
