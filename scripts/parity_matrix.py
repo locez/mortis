@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Tier 2: Synthetic Disposable-Root SAT Matrix (PORTAGE_OVERRIDE_EPREFIX).
 
-Builds a fully isolated ~20-package synthetic Gentoo repository, aged VDB,
+Builds a fully isolated ~30-package synthetic Gentoo repository, aged VDB,
 local PKGDIR, and localhost HTTP PORTAGE_BINHOST under /tmp (zero root,
-zero host VDB or /var/db/repos/gentoo leakage) and runs ~33 differential
+zero host VDB or /var/db/repos/gentoo leakage) and runs differential
 SAT cells against real `emerge -pv`, comparing `(cpv, kind, slot, USE)`.
 """
 
@@ -52,6 +52,7 @@ def _write_ebuild_and_cache(
     bdepend: str = "",
     pdepend: str = "",
     idepend: str = "",
+    properties: str = "",
     keywords: str = "amd64 arm64",
 ):
     pn = _cpv_to_cp(f"{cat}/{pf}").split("/", 1)[1]
@@ -71,6 +72,7 @@ def _write_ebuild_and_cache(
         ("BDEPEND", bdepend),
         ("PDEPEND", pdepend),
         ("IDEPEND", idepend),
+        ("PROPERTIES", properties),
     ):
         if val:
             lines.append(f'{key}="{val}"')
@@ -95,6 +97,7 @@ def _write_ebuild_and_cache(
         ("BDEPEND", bdepend),
         ("PDEPEND", pdepend),
         ("IDEPEND", idepend),
+        ("PROPERTIES", properties),
     ):
         if val:
             kv[key] = val
@@ -133,6 +136,7 @@ def _write_binpkg_catalog(base_dir: Path, arch: str, chost: str, specs: list[dic
             "BDEPEND": sp.get("BDEPEND", ""),
             "PDEPEND": sp.get("PDEPEND", ""),
             "IDEPEND": sp.get("IDEPEND", ""),
+            "PROPERTIES": sp.get("PROPERTIES", ""),
             "PATH": rel.as_posix(),
             "SIZE": str(st.st_size),
             "MD5": hashlib.md5(payload).hexdigest(),
@@ -156,6 +160,7 @@ def _setup_isolated_eprefix(tmp_root: Path, repo: Path, pkgdir: Path, binhost_ur
         tmp_root / "distfiles",
         repo / "profiles/default",
         repo / "metadata/md5-cache/app-misc",
+        repo / "metadata/md5-cache/dev-libs",
     ):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(tmp_root / "var/tmp", 0o1777)
@@ -173,7 +178,7 @@ def _setup_isolated_eprefix(tmp_root: Path, repo: Path, pkgdir: Path, binhost_ur
     (tmp_root / "etc/portage/repos.conf/repos.conf").write_text(repos_txt)
 
     (repo / "profiles/repo_name").write_text("synth\n")
-    (repo / "profiles/categories").write_text("app-misc\n")
+    (repo / "profiles/categories").write_text("app-misc\ndev-libs\n")
     (repo / "profiles/arch.list").write_text("amd64\narm64\n")
     (repo / "profiles/profiles.desc").write_text("amd64 default stable\narm64 default stable\n")
     (repo / "profiles/use.desc").write_text(
@@ -204,7 +209,9 @@ def _setup_isolated_eprefix(tmp_root: Path, repo: Path, pkgdir: Path, binhost_ur
 
 def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Path, arch: str, chost: str):
     eb = lambda pf, **kw: _write_ebuild_and_cache(repo, "app-misc", pf, **kw)
+    eb_dl = lambda pf, **kw: _write_ebuild_and_cache(repo, "dev-libs", pf, **kw)
     vdb = lambda pf, **kw: write_synthetic_vdb(tmp_root, "app-misc", pf, repo="synth", with_bin=False, **kw)
+    vdb_dl = lambda pf, **kw: write_synthetic_vdb(tmp_root, "dev-libs", pf, repo="synth", with_bin=False, **kw)
 
     # 1. @system base + installed python-like slot 3.14
     eb("base-sys-1.0")
@@ -302,6 +309,29 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
     vdb("stable-subslot-lib-1.0", slot="0/1", counter=17)
     eb("slot-norm-bin-1.0", rdepend="app-misc/stable-subslot-lib:=")
 
+    # 8. Separate dev-libs category for --exclude / --usepkg-* / --getbinpkg-* / --usepkg-exclude-live
+    #    (kept outside @world and @system so existing M01-M49 @world cases remain untouched).
+    eb_dl("excl-foo-1.0")
+    eb_dl("excl-foo-2.0")
+    vdb_dl("excl-foo-1.0", counter=18)
+    eb_dl("excl-bar-1.0")
+    eb_dl("excl-bar-2.0")
+    vdb_dl("excl-bar-1.0", counter=19)
+    eb_dl("excl-ver-1.5")
+    eb_dl("excl-ver-2.0")
+    eb_dl("excl-slot-1.0", slot="1")
+    eb_dl("excl-slot-1.1", slot="1")
+    vdb_dl("excl-slot-1.0", slot="1", counter=20)
+    eb_dl("excl-slot-2.0", slot="2")
+    eb_dl("excl-slot-2.1", slot="2")
+    vdb_dl("excl-slot-2.0", slot="2", counter=21)
+    eb_dl("excl-req-dep-1.0")
+    eb_dl("excl-consumer-1.0", rdepend="dev-libs/excl-req-dep")
+    eb_dl("dual-bin-1.0")
+    eb_dl("remote-bin-a-1.0")
+    eb_dl("remote-bin-b-1.0")
+    eb_dl("live-bin-9999", properties="live")
+
     (tmp_root / "var/lib/portage/world").write_text(
         "app-misc/app-target\n"
         "app-misc/py-sim\n"
@@ -317,6 +347,10 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
             {"CPV": "app-misc/app-target-2.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000, "RDEPEND": "app-misc/mid-lib"},
             {"CPV": "app-misc/local-only-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
             {"CPV": "app-misc/bin-use-pkg-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000, "IUSE": "+alpha", "USE": ""},
+            {"CPV": "dev-libs/excl-foo-2.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
+            {"CPV": "dev-libs/excl-bar-2.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
+            {"CPV": "dev-libs/dual-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
+            {"CPV": "dev-libs/live-bin-9999", "BUILD_ID": 1, "BUILD_TIME": 1700000000, "PROPERTIES": "live"},
         ],
     )
     _write_binpkg_catalog(
@@ -332,6 +366,12 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
             {"CPV": "app-misc/rebuilt-same-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
             {"CPV": "app-misc/dep-drift-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100, "RDEPEND": "app-misc/base-sys"},
             {"CPV": "app-misc/slot-norm-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100, "RDEPEND": "app-misc/stable-subslot-lib:0/1="},
+            {"CPV": "dev-libs/excl-foo-2.0", "BUILD_ID": 2, "BUILD_TIME": 1700000100},
+            {"CPV": "dev-libs/excl-bar-2.0", "BUILD_ID": 2, "BUILD_TIME": 1700000100},
+            {"CPV": "dev-libs/dual-bin-1.0", "BUILD_ID": 2, "BUILD_TIME": 1700000200},
+            {"CPV": "dev-libs/remote-bin-a-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100},
+            {"CPV": "dev-libs/remote-bin-b-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100},
+            {"CPV": "dev-libs/live-bin-9999", "BUILD_ID": 2, "BUILD_TIME": 1700000100, "PROPERTIES": "live"},
         ],
     )
 
@@ -422,6 +462,41 @@ def _verify_nondeep_blocker_sat_upgrade(
         print(f"  [FAIL] {msg}")
         return [msg]
     print(f"  [OK] {name}: 2 actions exact match (intentional SAT upgrade: emerge rc={pe.returncode}, mortis upgrades blk-provider 1.0->2.0)")
+    return []
+
+
+def _verify_versioned_exclude_extension(
+    name: str,
+    e_cmd: list[str],
+    m_cmd: list[str],
+    *,
+    emerge_env: dict,
+    mortis_env: dict,
+) -> list[str]:
+    """Assert mortis's intentional superset allowing versioned atoms in `--exclude`.
+
+    Portage 3.0.83 `_emerge/main.py:_find_bad_atoms(less_strict=False)` rejects
+    version operators in `--exclude` (rc=2), whereas `mortis` accepts versioned
+    atoms like `>=dev-libs/excl-ver-2.0` and resolves the highest non-excluded
+    version (`dev-libs/excl-ver-1.5`).
+    """
+    pe = run_cmd(e_cmd, env=emerge_env)
+    pm = run_cmd(m_cmd, env=mortis_env)
+    if pe.returncode != 2:
+        msg = f"[{name}] expected emerge versioned --exclude rejection rc=2, got rc={pe.returncode}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    if pm.returncode != 0:
+        msg = f"[{name}] expected mortis versioned --exclude rc=0, got rc={pm.returncode}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    m_norm = {c: (v["kind"], v["slot"], v["repo"]) for c, v in parse_mortis_resolve(pm.stdout).items()}
+    want = {"dev-libs/excl-ver-1.5": ("ebuild", "0", "synth")}
+    if m_norm != want:
+        msg = f"[{name}] unexpected mortis plan: got={m_norm} want={want}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    print(f"  [OK] {name}: 1 actions exact match (intentional versioned --exclude superset: emerge rc={pe.returncode}, mortis selects excl-ver-1.5)")
     return []
 
 
@@ -535,6 +610,71 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             ("M47-binpkg-changed-deps-1G-auto-off", ["-1G", "--dynamic-deps=n", "app-misc/dep-drift-bin"]),
             ("M48-binpkg-changed-deps-1G-explicit-y", ["-1G", "--binpkg-changed-deps=y", "--dynamic-deps=n", "app-misc/dep-drift-bin"]),
             ("M49-binpkg-changed-deps-subslot-norm", ["-1g", "--dynamic-deps=n", "app-misc/slot-norm-bin"]),
+            # --exclude (installed @world exemption, bare name, wildcard, slot atom, versioned extension, required-dep UNSAT)
+            ("M50-exclude-world-keep-installed", ["-uDN", "--with-bdeps=n", "--dynamic-deps=n", "--exclude", "app-misc/app-target", "@world"]),
+            ("M51-exclude-bare-name", ["-uDN", "--with-bdeps=n", "--dynamic-deps=n", "--exclude", "app-target", "@world"]),
+            ("M52-exclude-wildcard-cat", ["-u1", "--dynamic-deps=n", "--exclude", "dev-libs/*", "dev-libs/excl-foo", "app-misc/app-target"]),
+            ("M53-exclude-slot-atom", ["-u1", "--dynamic-deps=n", "--exclude", "dev-libs/excl-slot:2", "dev-libs/excl-slot:1", "dev-libs/excl-slot:2"]),
+            ("M54-exclude-versioned-atom", ["-1", "--dynamic-deps=n", "--exclude", ">=dev-libs/excl-ver-2.0", "dev-libs/excl-ver"]),
+            ("M55-exclude-required-dep-unsat", ["-1", "--dynamic-deps=n", "--exclude", "dev-libs/excl-req-dep", "dev-libs/excl-consumer"]),
+            # --usepkg-exclude & --usepkg-include (binary/source split, whitelist, combined, exact-overlap cancel, exclude-wins)
+            ("M56-usepkg-exclude-split-k", ["-1k", "--dynamic-deps=n", "--usepkg-exclude", "dev-libs/excl-bar", "dev-libs/excl-foo", "dev-libs/excl-bar"]),
+            ("M57-usepkg-include-whitelist-g", ["-1g", "--dynamic-deps=n", "--usepkg-include", "dev-libs/excl-foo", "dev-libs/excl-foo", "dev-libs/excl-bar"]),
+            (
+                "M58-usepkg-include-cat-exclude-pkg-g",
+                [
+                    "-1g", "--dynamic-deps=n",
+                    "--usepkg-include", "dev-libs/*",
+                    "--usepkg-exclude", "dev-libs/excl-bar",
+                    "dev-libs/excl-foo", "dev-libs/excl-bar", "app-misc/app-target",
+                ],
+            ),
+            (
+                "M59-usepkg-exact-overlap-cancel-k",
+                [
+                    "-1k", "--dynamic-deps=n",
+                    "--usepkg-exclude", "dev-libs/excl-foo",
+                    "--usepkg-include", "dev-libs/excl-foo",
+                    "dev-libs/excl-foo",
+                ],
+            ),
+            (
+                "M60-usepkg-exclude-wins-over-include-k",
+                [
+                    "-1k", "--dynamic-deps=n",
+                    "--usepkg-exclude", "*/*",
+                    "--usepkg-include", "dev-libs/excl-foo",
+                    "dev-libs/excl-foo",
+                ],
+            ),
+            # --getbinpkg-exclude & --getbinpkg-include (remote gated while local $PKGDIR stays usable under -kg)
+            ("M61-getbinpkg-exclude-local-fallback-kg", ["-1kg", "--dynamic-deps=n", "--getbinpkg-exclude", "dev-libs/*", "dev-libs/dual-bin", "dev-libs/remote-bin-a"]),
+            (
+                "M62-getbinpkg-include-remote-split-kg",
+                [
+                    "-1kg", "--dynamic-deps=n",
+                    "--getbinpkg-include", "dev-libs/remote-bin-a",
+                    "dev-libs/dual-bin", "dev-libs/remote-bin-a", "dev-libs/remote-bin-b",
+                ],
+            ),
+            # --usepkg-exclude-live (default disabled vs =y fallback to source vs =y under -G UNSAT)
+            ("M63-usepkg-exclude-live-default-g", ["-1g", "--dynamic-deps=n", "dev-libs/live-bin"]),
+            ("M64-usepkg-exclude-live-y-g", ["-1g", "--usepkg-exclude-live=y", "--dynamic-deps=n", "dev-libs/live-bin"]),
+            ("M65-usepkg-exclude-live-y-G-unsat", ["-1G", "--usepkg-exclude-live=y", "--dynamic-deps=n", "dev-libs/live-bin"]),
+        ]
+
+        # Cases exercising EMERGE_DEFAULT_OPTS inheritance (run without --ignore-default-opts).
+        default_opts_cases = [
+            (
+                "M66-default-opts-exclude-and-usepkg-exclude",
+                ["-u1k", "--dynamic-deps=n", "app-misc/app-target", "dev-libs/excl-foo", "dev-libs/excl-bar"],
+                "--exclude=app-misc/app-target --usepkg-exclude=dev-libs/excl-bar",
+            ),
+            (
+                "M67-default-opts-prepend-cli-exclude",
+                ["-u1k", "--dynamic-deps=n", "--exclude", "dev-libs/excl-foo", "app-misc/app-target", "dev-libs/excl-foo", "dev-libs/excl-bar"],
+                "--exclude=app-misc/app-target --usepkg-exclude=dev-libs/excl-bar",
+            ),
         ]
 
         auto_bdeps_expected = {
@@ -580,6 +720,16 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                         mortis_env=mortis_env,
                     )
                 )
+            elif name == "M54-exclude-versioned-atom":
+                failures.extend(
+                    _verify_versioned_exclude_extension(
+                        name,
+                        e_cmd,
+                        m_cmd,
+                        emerge_env=emerge_env,
+                        mortis_env=mortis_env,
+                    )
+                )
             else:
                 failures.extend(
                     compare_sat_case(
@@ -591,6 +741,28 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                         check_repo=True,
                     )
                 )
+        for name, flags, default_opts in default_opts_cases:
+            e_cmd = ["emerge", "-pv", "--color=n", *flags]
+            m_cmd = [
+                str(mortis_bin),
+                "resolve",
+                "--config-root",
+                str(tmp_root),
+                "--root",
+                str(tmp_root),
+                "--json",
+                *flags,
+            ]
+            failures.extend(
+                compare_sat_case(
+                    name,
+                    e_cmd,
+                    m_cmd,
+                    emerge_env={**emerge_env, "EMERGE_DEFAULT_OPTS": default_opts},
+                    mortis_env={**mortis_env, "EMERGE_DEFAULT_OPTS": default_opts},
+                    check_repo=True,
+                )
+            )
         return failures
     finally:
         srv.shutdown()

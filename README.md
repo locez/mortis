@@ -6,10 +6,10 @@ A fast, modern Gentoo Portage frontend in Rust — **100% compatible with Portag
 
 ## Features
 
-- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output, diff-only default USE flags, copy-pasteable `/etc/portage` conflict hints, safe bounded `--autounmask-write`, and `--json`
-- **Parallel repository sync**: `mortis sync` and `mortis upgrade --sync` synchronize configured `repos.conf` repositories concurrently (`git`, `rsync`, and `emaint` fallback) with OpenPGP/MetaManifest verification, `sync-user` support, live progress dashboard, and `/etc/portage/repo.postsync.d/*` execution
-- **Instant package queries**: Fast VDB-only `mortis why`, ranked `mortis search` (`-s`/`-S`), and instant `mortis show` package cards
-- **Concurrent prefetcher**: Async downloads for source distfiles and `.gpkg.tar` binpkgs with live vertical-tree progress/ETA, resume, and pure-Rust OpenPGP verification
+- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output, diff-only default USE flags, full Portage 3.0.83 `--exclude` / `--usepkg-{exclude,include}` / `--getbinpkg-{exclude,include}` / `--usepkg-exclude-live` filtering, copy-pasteable `/etc/portage` conflict hints, safe bounded `--autounmask-write`, and `--json`
+- **Parallel repository sync & change summary**: `mortis sync` (`--sync`) and `mortis upgrade --sync` synchronize configured `repos.conf` repositories concurrently (`git`, `rsync`, and `emaint` fallback) with OpenPGP/MetaManifest verification, `sync-user` support, live progress dashboard, `/etc/portage/repo.postsync.d/*` execution, and an in-memory post-sync diff summarizing newly upgradable packages, removed-while-installed warnings, and tree deltas
+- **Instant package queries & diagnostics**: Fast VDB-only `mortis why`, `mortis files`, and parallel `mortis belongs`; filtered `mortis search` (`-s`/`-S`/`-I`/`--upgradable`/`--overlay`/`--repo`) with `< 5`-hit automatic multi-slot/USE card expansion; `mortis show` (`-v` USE descriptions); `mortis use` (`profiles/use*.desc` lookup); and read-only `mortis doctor` system/config audits
+- **Concurrent prefetcher**: Async downloads (`mortis fetch` / `-f` / `--fetchonly`) for source distfiles and `.gpkg.tar` binpkgs with live vertical-tree progress/ETA, resume, and pure-Rust OpenPGP verification
 - **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds with live build-phase & admission telemetry, pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback), and a unified End-of-Run Summary
 - **Lifecycle hooks & drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, `NO_COLOR`/`--color`, `OSC 9;4` progress, `/var/log/emerge.log` (`qlop`), and an external JSON lifecycle hook & `config-writer` protocol ([docs/HOOKS.md](docs/HOOKS.md))
 
@@ -32,24 +32,34 @@ Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`):
 
 ```sh
 mortis -pvuDN @world          # emerge-style preview (-v full USE; default diff-only)
-sudo mortis sync              # sync configured repositories in parallel ([repos...])
+sudo mortis sync              # sync repos in parallel + post-sync change summary (alias: --sync)
 sudo mortis upgrade --sync    # sync repositories, then upgrade @world (weave -uDN @world)
 sudo mortis upgrade -G        # upgrade @world using remote binpkgs only
+sudo mortis upgrade --exclude dev-lang/rust --usepkg-exclude 'media-libs/*'
 sudo mortis weave --autounmask-write -a <pkg> # apply fixable config changes & continue
 mortis -pc                    # safe depclean preview (alias: mortis prune -p)
 sudo mortis -ac <pkg>         # safely remove pkg & deselect from @world (alias: mortis prune -a <pkg>)
 sudo mortis -a --deselect <pkg> # remove atom from @world without unmerging
-mortis search <query>         # fuzzy search packages (aliases: -s name, -S name+desc)
+mortis -fuDN @world           # prefetch distfiles & binpkgs only (alias: mortis fetch -uDN @world)
+mortis search <query>         # search packages (<5 hits auto-expand to slot+USE card; --compact/-v/-q)
+mortis -I [query]             # search installed VDB (name-only; -SI for descriptions; -Iu upgradable)
+mortis -I --repo <overlay>    # list installed packages originating from a specific overlay
+mortis -Ie '*rust*'           # exact/glob installed match (-U <flag> USE filter, --overlay, --world)
+mortis show -v <pkg>          # package card with versions, slots, binpkgs, and USE descriptions
 mortis why <pkg>              # instant VDB-only reverse-dependency trace to @world
-mortis show <pkg>             # instant package card (versions, binpkgs, USE flags)
+mortis files <pkg>            # VDB-only file listing for an installed package (replaces equery f / qlist)
+mortis belongs <path...>      # parallel VDB owner lookup with merged-usr & basename match (replaces equery b / qfile)
+mortis use <flag>             # describe a USE flag from profiles/use*.desc (replaces equery u / quse)
+mortis doctor                 # read-only audit of obsolete package.*, orphans, @world, preserved-libs, CONFIG_PROTECT
 mortis resolve -uDN @world    # read-only dependency plan (--json supported)
-mortis fetch -uDN @world      # concurrent distfile & binpkg prefetcher
 mortis --help                 # or `mortis <cmd> --help` for full options
 ```
 
+Top-level shorthands follow emerge/eix precedence (`-c` -> `--deselect` -> standalone `--sync` -> `-f`/`--fetchonly` -> search triggers `-s`/`-S`/`-I`/`--installed`/`--upgradable`/`--overlay`/`--repo` -> `weave`). Flags `-u`, `-e`, `-U`, and `-c` keep their standard `emerge` meanings at top level and act as search filters only under `mortis search` or combined with a search trigger (e.g. `mortis -Iu`, `mortis -Ie git`, `mortis -IU wayland`).
+
 ## Shell Completions
 
-Includes sub-10ms dynamic `@sets`, configured `repos.conf` repository names for `mortis sync`, fuzzy bare-package / partial-category completion (e.g. `mortis weave ripg<TAB>`, `mortis weave util/mag<TAB>`), and VDB-only `prune` (`-c`) completion:
+Includes sub-10ms dynamic `@sets`, configured `repos.conf` repository names for `mortis sync` and `--repo`/`-r`, fuzzy bare-package / partial-category completion (e.g. `mortis weave ripg<TAB>`, `mortis weave util/mag<TAB>`), VDB-only completion for `prune` (`-c`), `files`, and `-I`/`--upgradable`, filter-atom completion for `--*exclude*`/`--*include*`, and shell path deferral for `belongs`:
 
 ```sh
 mortis completions fish > ~/.config/fish/completions/mortis.fish

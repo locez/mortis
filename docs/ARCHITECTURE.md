@@ -24,13 +24,13 @@ within the same layer never import each other (`mortis-fetch`,
 | --- | --- | --- |
 | L0 | `mortis-kernel` | Domain-free Cordis primitives (`EffectPlan`, `Journal`, `Capabilities` + `Fiber` + `weave`). Zero external deps. |
 | L0 | `mortis-pms` | Pure-Rust PMS EAPI 0–8 grammar, AST, and version ordering (`Version`, `Cpv`, `Cpn`, `Slot`, `SlotDep`, `UseDep`, `DepAtom`, `PackagePattern`, `DepExpr`, `RequiredUseExpr`, `Keyword`, `IuseEntry`). Zero external deps. |
-| L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest`, `ResolvePlan`, `ConflictReport`, `ConfigChange`, `LicenseAlternative`, `DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport`, and lifecycle hook envelopes (`HookEvent`, `HookOnError`, `PreResolveRequest`, `ConfigWriterRequest`, `PostWeaveRequest`, `PostPruneRequest`, `PostDeselectRequest`, `HookResponse`); `PlanSource` & `Resolver` seams. |
-| L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader, VDB reader, `USE_ORDER` & visibility evaluator, `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
+| L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest` (incl. exclude/include/live filter fields), `ResolvePlan`, `ConflictReport`, `ConfigChange`, `LicenseAlternative`, `DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport` (incl. additive `SyncDiffSummary`, `SyncUpgradableEntry`, `SyncRemovedInstalled`), and lifecycle hook envelopes (`HookEvent`, `HookOnError`, `PreResolveRequest`, `ConfigWriterRequest`, `PostWeaveRequest`, `PostPruneRequest`, `PostDeselectRequest`, `HookResponse`); `PlanSource` & `Resolver` seams. |
+| L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader with Format v2 columnar snapshots and targeted diff/hydration (`cache::{mod,scan,snapshot,diff,hydrate}`), parallel & single-package VDB reader (`vdb::{mod,owners}`), VDB `CONTENTS` parser & parallel reverse-owner lookup (`contents`), `profiles/use*.desc` reader (`use_desc`), `USE_ORDER` & visibility evaluator (`use_eval`), `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
-| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
+| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), Portage 3.0.83 package/binpkg exclude/include/live filter matcher (`provider::exclude`, shared with `depclean`), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
 | L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, and `LifecycleHook` seam. |
 | L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; structured `FinalizeOutcome` (`recorded_world`, `deselected_world`) -> `ExecReport`; `EmergeLog`. |
-| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `search`, `why`, `show`, `--deselect`, `completions`, emerge shorthand): `lexopt` CLI, idempotent `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions (incl. configured sync repos), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine & `repo.postsync.d` runner (`sync/`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboards. |
+| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `search`, `why`, `show`, `files`, `belongs`, `use`, `doctor`, `--deselect`, `completions`, top-level emerge/eix shorthands): `lexopt` CLI (`args*.rs`, `flag_spec.rs`, `flag_help.rs`), idempotent `EMERGE_DEFAULT_OPTS` inheritance (`default_opts.rs`), dynamic shell completions (`completions/`), query & diagnostic commands (`query.rs`, `query_show.rs`, `query_card.rs`, `cmd_files.rs`, `cmd_use.rs`, `cmd_doctor.rs`, `doctor_checks.rs`), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine, post-sync snapshot diff & `repo.postsync.d` runner (`sync/`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboards. |
 
 ```mermaid
 flowchart TD
@@ -124,18 +124,32 @@ All disk formats and lookup precedence rules mirror Portage 3.0.83:
   race-free pre-spawn `T_watch` auto-managed stamps under
   `<config_root>/var/cache/mortis/hooks/<name>.stamp` (`watch.rs`; see
   [docs/HOOKS.md](HOOKS.md)).
-- **Parallel repository cache loading (`cache.rs`)**:
+- **Parallel repository cache, Format v2 snapshots & targeted diffing (`cache/{mod,scan,snapshot,diff,hydrate}.rs`)**:
   Uses `std::thread::scope` to read `<repo>/metadata/md5-cache/<cat>/<pf>`
-  when present. For overlays without an in-tree `metadata/md5-cache`, falls
-  back seamlessly to `<root>/var/cache/edb/dep/<repo_location_rel>/<cat>/<pf>`
-  (identical `KEY=VALUE` format) while verifying the corresponding `.ebuild`
-  still exists on disk so deleted overlay ebuilds never resurrect as ghosts.
-- **Parallel VDB reader (`vdb.rs`)**:
-  Uses `std::thread::scope` to read `<root>/var/db/pkg/<cat>/<pf>/metadata`
+  when present, persisting a Format v2 columnar hot/cold chunked snapshot for
+  fast summary queries (`load_repos_summary` reads hot metadata chunks only)
+  and parallel full decodes (`load_repos`). `cache::diff` provides strictly
+  read-only pre-sync baseline reads (`load_repos_cached_summary`), targeted
+  TOC binary-search hydration (`load_repos_for_cpns`, used by `search` `< 5`
+  auto-expand cards without scanning all ebuilds), and deterministic
+  `diff_repo_indexes` (`RepoTreeDiff`) for post-sync summaries. For overlays
+  without an in-tree `metadata/md5-cache`, falls back seamlessly to
+  `<root>/var/cache/edb/dep/<repo_location_rel>/<cat>/<pf>` (identical
+  `KEY=VALUE` format) while verifying the corresponding `.ebuild` still exists
+  on disk so deleted overlay ebuilds never resurrect as ghosts.
+- **Parallel & single-package VDB reader, `CONTENTS` owners & USE descriptions (`vdb/{mod,owners}.rs`, `contents.rs`, `use_desc.rs`)**:
+  `vdb` uses `std::thread::scope` to read `<root>/var/db/pkg/<cat>/<pf>/metadata`
   (`#format=1` + exact `#dir_mtime=<ns>`) in a single read when fresh, falling
   back automatically to individual VDB files when absent or stale, while also
-  reading non-consolidated files (`IUSE_EFFECTIVE`, `SIZE`, `BINPKGMD5`) and
-  skipping `-MERGING-*` directories.
+  reading non-consolidated files (`IUSE_EFFECTIVE`, `SIZE`, `BINPKGMD5`),
+  skipping `-MERGING-*` directories, and exposing shallow name scans
+  (`load_vdb_names`) plus targeted single-package reads (`load_vdb_pkg`).
+  `contents` parses Portage `CONTENTS` records (`dir`/`obj`/`sym`) and
+  executes parallel reverse-owner queries (`find_file_owners`) sharing
+  merged-usr alias resolution (`OwnerAliases` / `MERGED_USR_DIRS`) with
+  `vdb/owners.rs` for `mortis files` and `mortis belongs`. `use_desc` loads
+  `profiles/{use.desc,use.local.desc,desc/*.desc}` (`UseDescIndex`) for
+  `mortis use` and `mortis show -v`.
 - **Distfiles, mirrors & advisory locks (`layout.rs`, `lock.rs`, `mortis-fetch`)**:
   Local `DISTDIR` is always flat; distfiles stream into
   `DISTDIR/<file>.__download__` under `DISTDIR/.<file>.portage_lockfile`, and
@@ -173,17 +187,22 @@ Dependency resolution runs in two stages: **Stage A** (`resolvo` lazy CDCL
 solving) and **Stage B** (5-class DAG ordering & cycle breaking), enforcing
 five PMS invariants unconditionally:
 
-1. **Fixed USE & upfront visibility filtering**:
+1. **Fixed USE & upfront visibility / filter evaluation (`provider/candidates.rs`, `provider/exclude.rs`)**:
    USE flags are never free SAT variables. Effective USE per candidate is
    precomputed via exact PMS `USE_ORDER` (`package.env` applied before
    `package.use`, process `env` overriding both), dynamic `USE_EXPAND*`, and
    normalized `IUSE_EFFECTIVE`. Candidates failing `REQUIRED_USE`,
    `package.mask`/`unmask`, `ACCEPT_KEYWORDS` (`#`/`*`/`~` status),
-   `ACCEPT_LICENSE` (`@GROUP` expansion), or `--binpkg-respect-use` (matching
-   Portage `"auto"` semantics so mismatched GPKGs never pull unintended trees)
-   are recorded in `Candidates::excluded` with structured `ExclusionTag` so
-   `resolvo::Conflict` translates directly into actionable `ConflictReport`
-   trees.
+   `ACCEPT_LICENSE` (`@GROUP` expansion), `--binpkg-respect-use` (matching
+   Portage `"auto"` semantics so mismatched GPKGs never pull unintended trees),
+   or CLI package/binpkg filters (`provider/exclude.rs`: `FilterPattern` /
+   `ResolveFilters`, handling `--exclude`, `--usepkg-{exclude,include}`,
+   `--getbinpkg-{exclude,include}`, and `--usepkg-exclude-live` with upfront
+   `validate_resolve_filters`, exact-overlap cancellation, VDB exemption, and
+   `ExclusionTag::{CliExclude, BinpkgExcluded}`) are recorded in
+   `Candidates::excluded` with structured `ExclusionTag` so `resolvo::Conflict`
+   translates directly into actionable `ConflictReport` trees (treating CLI
+   exclusions as unfixable under `--autounmask-write`).
 2. **`NameId = (Cpn, Slot)` & multi-variant `SolvableId`**:
    Solvable names are keyed by `(cat/pkg, SLOT)` with `allow_multiple = false`,
    allowing multi-slot packages (`python:3.12` + `3.13`, `gcc:14` + `15`,
@@ -322,7 +341,7 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   events. Orchestrates bounded `--autounmask-write` re-solving up to
   `MAX_AUTOUNMASK_ROUNDS = 8` with stagnation detection and warm index reuse
   (see [docs/HOOKS.md](HOOKS.md)).
-- **Parallel repository sync engine (`mortis/src/sync/`)**:
+- **Parallel repository sync engine & post-sync diff (`mortis/src/sync/`)**:
   Synchronizes configured `repos.conf` repositories concurrently under a
   `tokio::sync::Semaphore` (`-j` default `4`, bare = CPUs) with deterministic
   result ordering, active process-group cancellation on `SIGINT`/`SIGTERM`,
@@ -331,8 +350,20 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   `rsync` (`--stats` parsing + `gemato verify` fallback) backends, concurrent
   per-repository `emaint sync -r <repo>` delegation (for verified rsync when
   `emaint` is available and non-git/rsync backends), Portage
-  `/etc/portage/repo.postsync.d/*` execution (`postsync.rs`), and a synchronized
-  live TTY sync dashboard (`dash.rs`).
+  `/etc/portage/repo.postsync.d/*` execution (`postsync.rs`), in-memory
+  pre/post Format v2 snapshot diffing (`diff.rs`: upgradable installed
+  packages, removed-while-installed warnings, tree delta, additive
+  `SyncReport::diff`), and a synchronized live TTY sync dashboard (`dash.rs`).
+- **Query, file-ownership, USE lookup & doctor commands (`mortis/src/`)**:
+  `query.rs`, `query_show.rs`, and `query_card.rs` power `search` (`< 5` hit
+  auto-expansion via `load_repos_for_cpns`, rich filters), `show` (`-v` USE
+  descriptions via `UseDescIndex`), and VDB-only `why`. `cmd_files.rs`
+  implements VDB-only `files` and parallel merged-usr `belongs` via
+  `mortis_store::contents`; `cmd_use.rs` implements `use` via
+  `mortis_store::use_desc`; and `cmd_doctor.rs` + `doctor_checks.rs` implement
+  read-only `doctor` audits combining `mortis-store` (`config`, `cache`, `vdb`,
+  `use_eval`) with `mortis-merge::finalize` (`read_preserved_libs_summary`,
+  `find_cfg_updates`).
 - **Live TTY dashboards (`mortis/src/weave_dash.rs`, `mortis/src/sync/dash.rs`)**:
   Render vertical-tree status displays (`Progress`, `Fetch`, `Build`, `Merge`
   for `weave`/`prune`; active repo stages for `sync`) wrapped in single-buffer
@@ -380,7 +411,7 @@ touching `/`, auto-cleaned on exit unless `--keep` or `--workdir` is set):
 cargo build --release --locked
 python3 scripts/portage-parity.py --mortis target/release/mortis --suite all
 
-# Optional custom binhost mirror or single suite (`sat` | `merge` | `all`):
+# Optional custom binhost mirror or single suite (`sat` | `matrix` | `merge` | `all`):
 python3 scripts/portage-parity.py --mortis target/release/mortis --suite all \
   --binhost https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64
 ```
@@ -389,6 +420,14 @@ python3 scripts/portage-parity.py --mortis target/release/mortis --suite all \
   `mortis resolve --json` (`CPV`, `SLOT`, and effective `USE` flags) across
   `@world` (`-uDN`, `-uD --changed-use`, `--with-bdeps=y|n`), leaf targets, and
   env `USE` overrides.
+- **Matrix suite (`--suite matrix`, `scripts/parity_matrix.py`)**: builds an
+  isolated `PORTAGE_OVERRIDE_EPREFIX` synthetic repo, aged VDB, local `$PKGDIR`,
+  and localhost HTTP `PORTAGE_BINHOST` under `/tmp` and compares `emerge -pv`
+  against `mortis resolve --json` across `--dynamic-deps`, `--with-bdeps`,
+  `--rebuilt-binaries`, `--binpkg-changed-deps`, `--binpkg-respect-use`,
+  `--exclude`, `--usepkg-{exclude,include}`, `--getbinpkg-{exclude,include}`,
+  `--usepkg-exclude-live`, `EMERGE_DEFAULT_OPTS` filter inheritance, blockers,
+  `||` branch preference, and `:=` sub-slot cascades.
 - **Merge suite (`--suite merge`)**: compares `emerge -1` (when run as root,
   verifying `uid`/`gid`/SUID/SGID and `security.capability` xattrs) or
   `mortis weave --merge=portage` (when non-root) against
