@@ -1,22 +1,118 @@
-//! Native `sync-type = git` synchronization backend: initial clones,
-//! incremental fast-forward updates (with clean shallow-graft fallback),
-//! `sync-user` privilege dropping, and OpenPGP commit signature verification.
+//! Native `sync-type = git` synchronization backend matching Portage 3.0.83
+//! `portage/sync/modules/git/git.py` & `portage/repository/config.py`:
+//! Portage-default `--depth 1`, `volatile` convergence (`clean -fdx` +
+//! `reset --merge`/`reset --hard`), automatic remote URL sync, safe-directory
+//! config + `GIT_CEILING_DIRECTORIES`, transient network retries, `sync-user`
+//! privilege dropping, and pre-checkout OpenPGP commit signature verification.
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::Duration;
 
 use mortis_plan::RepoSyncStatus;
 use mortis_store::config::RepoConfig;
 
 use super::engine::{BackendOutcome, StageReporter};
-use super::proc::{SyncCtx, SyncUserSpec, TempDirGuard, resolve_effective_sync_user};
+use super::proc::{
+    CmdOutput, SyncCtx, SyncUserSpec, TempDirGuard, portage_uid, resolve_effective_sync_user,
+};
 use super::resolve_openpgp_key_path;
 
-/// Builds arguments for `git clone` (pure & testable).
+/// Retry backoff delays for transient `git clone` / `git fetch` network errors
+/// (up to 2 retries = 3 attempts total).
+const GIT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+/// Poll granularity while sleeping between transient retries so signals cancel promptly.
+const RETRY_CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// Pure Portage-exact `volatile` resolution given explicit `repos.conf` value,
+/// repository location, optional directory owner UID (`None` if missing), and
+/// optional `portage` account UID.
+pub(crate) fn resolve_effective_volatile(
+    configured: Option<bool>,
+    location: &Path,
+    owner_uid: Option<u32>,
+    portage_user_uid: Option<u32>,
+) -> bool {
+    if let Some(v) = configured {
+        return v;
+    }
+    if !location.starts_with("/var/db/repos") {
+        return true;
+    }
+    let Some(uid) = owner_uid else {
+        return true;
+    };
+    !(uid == 0 || portage_user_uid == Some(uid))
+}
+
+/// Resolves the effective Portage `volatile` setting for `repo`.
+pub(crate) fn effective_volatile(repo: &RepoConfig) -> bool {
+    if let Some(v) = repo.volatile {
+        return v;
+    }
+    let owner_uid = fs::metadata(&repo.location).ok().map(|m| m.uid());
+    resolve_effective_volatile(None, &repo.location, owner_uid, portage_uid())
+}
+
+/// Computes Portage-exact effective fetch depth for an existing git repository.
+pub(crate) fn effective_fetch_depth(repo: &RepoConfig, is_shallow: bool, volatile: bool) -> u32 {
+    match repo.sync_depth {
+        Some(d) => d,
+        None if !volatile || is_shallow => 1,
+        None => 0,
+    }
+}
+
+/// Builds colon-separated `GIT_CEILING_DIRECTORIES` containing every ancestor
+/// directory of `location` up to `/` so git never walks out to a parent `.git`.
+pub(crate) fn build_git_ceiling_directories(location: &Path) -> Option<OsString> {
+    let mut out = OsString::new();
+    for ancestor in location.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(":");
+        }
+        out.push(ancestor.as_os_str());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn git_safe_dir_config(location: &Path) -> OsString {
+    let mut cfg = OsString::from("safe.directory=");
+    cfg.push(location.as_os_str());
+    cfg
+}
+
+fn git_repo_prefix(location: &Path) -> [OsString; 4] {
+    [
+        OsString::from("-c"),
+        git_safe_dir_config(location),
+        OsString::from("-C"),
+        location.as_os_str().to_os_string(),
+    ]
+}
+
+fn repo_git_envs(location: &Path) -> Vec<(&'static str, OsString)> {
+    let mut envs = vec![
+        ("GIT_TERMINAL_PROMPT", OsString::from("0")),
+        ("LC_ALL", OsString::from("C")),
+    ];
+    if let Some(ceiling) = build_git_ceiling_directories(location) {
+        envs.push(("GIT_CEILING_DIRECTORIES", ceiling));
+    }
+    envs
+}
+
+/// Builds arguments for `git clone` (pure & testable), matching Portage's
+/// default `--depth 1` unless `clone-depth` / `sync-depth` is explicitly `0`.
 pub(crate) fn build_git_clone_args(repo: &RepoConfig, uri: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["clone".into()];
-    if let Some(depth) = repo.clone_depth.or(repo.sync_depth).filter(|&d| d > 0) {
+    let depth = repo.clone_depth.or(repo.sync_depth).unwrap_or(1);
+    if depth > 0 {
         args.push("--depth".into());
         args.push(depth.to_string().into());
     }
@@ -29,23 +125,103 @@ pub(crate) fn build_git_clone_args(repo: &RepoConfig, uri: &str) -> Vec<OsString
     args
 }
 
-/// Builds arguments for incremental `git -C <location> fetch ... origin`
-/// (pure & testable).
-pub(crate) fn build_git_fetch_args(repo: &RepoConfig) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![
-        "-C".into(),
-        repo.location.as_os_str().to_os_string(),
-        "fetch".into(),
-    ];
-    if let Some(depth) = repo.sync_depth.filter(|&d| d > 0) {
+/// Builds arguments for incremental `git -c safe.directory=<loc> -C <loc> fetch`
+/// (pure & testable), matching Portage's depth semantics.
+pub(crate) fn build_git_fetch_args(
+    repo: &RepoConfig,
+    remote: &str,
+    is_shallow: bool,
+    volatile: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = git_repo_prefix(&repo.location).into_iter().collect();
+    args.push("fetch".into());
+    let depth = effective_fetch_depth(repo, is_shallow, volatile);
+    if depth > 0 {
         args.push("--depth".into());
         args.push(depth.to_string().into());
     }
     for opt in &repo.sync_git_pull_extra_opts {
         args.push(opt.into());
     }
-    args.push("origin".into());
+    args.push(remote.into());
     args
+}
+
+/// Classifies whether `git clone` / `git fetch` error output indicates a
+/// transient network/TLS/HTTP 5xx/429 failure safe to retry.
+pub(crate) fn is_transient_git_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    const PERMANENT: [&str; 17] = [
+        "permission denied",
+        "authentication failed",
+        "repository not found",
+        "not a git repository",
+        "could not read username",
+        "terminal prompts disabled",
+        "invalid username or password",
+        "access denied",
+        "host key verification failed",
+        "destination path",
+        "returned error: 401",
+        "returned error: 403",
+        "returned error: 404",
+        "http 401",
+        "http 403",
+        "http 404",
+        "does not appear to be a git repository",
+    ];
+    if PERMANENT.iter().any(|pat| lower.contains(pat)) {
+        return false;
+    }
+
+    const TRANSIENT: [&str; 38] = [
+        "connection reset",
+        "connection timed out",
+        "operation timed out",
+        "timed out",
+        "timeout",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "name or service not known",
+        "connection refused",
+        "network is unreachable",
+        "no route to host",
+        "broken pipe",
+        "early eof",
+        "unexpected disconnect",
+        "remote end hung up unexpectedly",
+        "rpc failed",
+        "curl ",
+        "gnutls",
+        "ssl_connect",
+        "ssl connect",
+        "tls ",
+        "tls handshake",
+        "handshake failed",
+        "schannel",
+        "openssl",
+        "http/2 stream",
+        "http2 framing",
+        "recv failure",
+        "send failure",
+        "the requested url returned error: 5",
+        "returned error: 500",
+        "returned error: 502",
+        "returned error: 503",
+        "returned error: 504",
+        "returned error: 429",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+    ];
+    TRANSIENT.iter().any(|pat| lower.contains(pat))
+        || lower.contains("internal server error")
+        || lower.contains("too many requests")
+        || lower.contains("http 500")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("http 429")
 }
 
 /// Synchronizes one `sync-type = git` repository.
@@ -71,25 +247,11 @@ pub(crate) async fn sync_git(
         Err(err) => return BackendOutcome::failed(err),
     };
 
-    let is_existing = repo.location.join(".git").exists();
-    let outcome = if is_existing {
-        update_existing_repo(repo, ctx, sync_user, stage).await
+    if repo.location.join(".git").exists() {
+        update_existing_repo(repo, uri, ctx, sync_user, stage).await
     } else {
         clone_fresh_repo(repo, uri, ctx, sync_user, stage).await
-    };
-
-    if outcome.status == RepoSyncStatus::Failed || ctx.procs.is_cancelled() {
-        return outcome;
     }
-
-    if repo.sync_git_verify_commit_signature == Some(true) {
-        stage.set("verifying signature");
-        if let Err(err) = verify_head_signature(repo, ctx).await {
-            return BackendOutcome::failed(err);
-        }
-    }
-
-    outcome
 }
 
 async fn clone_fresh_repo(
@@ -99,8 +261,9 @@ async fn clone_fresh_repo(
     sync_user: Option<SyncUserSpec>,
     stage: &StageReporter,
 ) -> BackendOutcome {
+    let existed_before = repo.location.exists();
     let mut created_target = false;
-    if !repo.location.exists() {
+    if !existed_before {
         if let Some(parent) = repo.location.parent()
             && !parent.as_os_str().is_empty()
             && let Err(e) = fs::create_dir_all(parent)
@@ -111,19 +274,8 @@ async fn clone_fresh_repo(
             ));
         }
         if let Some(user) = sync_user {
-            if let Err(e) = fs::create_dir(&repo.location) {
-                return BackendOutcome::failed(format!(
-                    "cannot create repository directory {}: {e}",
-                    repo.location.display()
-                ));
-            }
-            if let Err(e) = std::os::unix::fs::chown(&repo.location, Some(user.uid), Some(user.gid))
-            {
-                let _ = fs::remove_dir(&repo.location);
-                return BackendOutcome::failed(format!(
-                    "cannot set ownership on {}: {e}",
-                    repo.location.display()
-                ));
+            if let Err(e) = prepare_owned_dir(&repo.location, user) {
+                return BackendOutcome::failed(e);
             }
             created_target = true;
         }
@@ -131,26 +283,57 @@ async fn clone_fresh_repo(
 
     stage.set("cloning");
     let args = build_git_clone_args(repo, uri);
-    let out = match run_git(ctx, &args, sync_user).await {
+    let clone_envs = [
+        ("GIT_TERMINAL_PROMPT", OsString::from("0")),
+        ("LC_ALL", OsString::from("C")),
+    ];
+    let location = &repo.location;
+    let out = match run_git_with_retry(
+        ctx,
+        &args,
+        &clone_envs,
+        sync_user,
+        stage,
+        &GIT_RETRY_DELAYS,
+        || {
+            if created_target {
+                let _ = fs::remove_dir_all(location);
+                if let Some(user) = sync_user {
+                    let _ = prepare_owned_dir(location, user);
+                }
+            } else if !existed_before && location.exists() {
+                let _ = fs::remove_dir_all(location);
+            }
+        },
+    )
+    .await
+    {
         Ok(o) => o,
         Err(err) => {
             if created_target {
-                let _ = fs::remove_dir(&repo.location);
+                let _ = fs::remove_dir_all(&repo.location);
             }
             return BackendOutcome::failed(err);
         }
     };
     if out.cancelled {
         if created_target {
-            let _ = fs::remove_dir(&repo.location);
+            let _ = fs::remove_dir_all(&repo.location);
         }
         return BackendOutcome::failed("cancelled".to_owned());
     }
     if !out.success {
         if created_target {
-            let _ = fs::remove_dir(&repo.location);
+            let _ = fs::remove_dir_all(&repo.location);
         }
         return BackendOutcome::failed(format!("git clone failed: {}", out.concise_error()));
+    }
+
+    if repo.sync_git_verify_commit_signature == Some(true) {
+        stage.set("verifying signature");
+        if let Err(err) = verify_commit_signature(repo, "HEAD", ctx).await {
+            return BackendOutcome::failed(err);
+        }
     }
 
     let detail = match git_short_rev(&repo.location, ctx, sync_user).await {
@@ -160,18 +343,81 @@ async fn clone_fresh_repo(
     BackendOutcome::native(RepoSyncStatus::Updated, Some(detail))
 }
 
+fn prepare_owned_dir(location: &Path, user: SyncUserSpec) -> Result<(), String> {
+    fs::create_dir(location).map_err(|e| {
+        format!(
+            "cannot create repository directory {}: {e}",
+            location.display()
+        )
+    })?;
+    if let Err(e) = std::os::unix::fs::chown(location, Some(user.uid), Some(user.gid)) {
+        let _ = fs::remove_dir(location);
+        return Err(format!(
+            "cannot set ownership on {}: {e}",
+            location.display()
+        ));
+    }
+    Ok(())
+}
+
 async fn update_existing_repo(
     repo: &RepoConfig,
+    uri: &str,
     ctx: &SyncCtx,
     sync_user: Option<SyncUserSpec>,
     stage: &StageReporter,
 ) -> BackendOutcome {
+    let volatile = effective_volatile(repo);
     let old_rev = git_full_rev(&repo.location, ctx, sync_user).await;
     let old_short = old_rev.as_deref().map(short_hash);
+    let remote = resolve_remote_name(&repo.location, ctx, sync_user).await;
 
+    if !volatile {
+        let current_url = git_stdout_trimmed(
+            &repo.location,
+            &["ls-remote", "--get-url", &remote],
+            ctx,
+            sync_user,
+        )
+        .await;
+        if current_url.as_deref() != Some(uri) {
+            let set_url_args: Vec<OsString> = vec![
+                "remote".into(),
+                "set-url".into(),
+                remote.clone().into(),
+                uri.into(),
+            ];
+            let out = match run_repo_git(&repo.location, &set_url_args, ctx, sync_user).await {
+                Ok(o) => o,
+                Err(err) => return BackendOutcome::failed(err),
+            };
+            if out.cancelled {
+                return BackendOutcome::failed("cancelled".to_owned());
+            }
+            if !out.success {
+                return BackendOutcome::failed(format!(
+                    "git remote set-url failed: {}",
+                    out.concise_error()
+                ));
+            }
+        }
+    }
+
+    let was_shallow = is_shallow_repo(&repo.location, ctx, sync_user).await;
     stage.set("fetching");
-    let fetch_args = build_git_fetch_args(repo);
-    let fetch_out = match run_git(ctx, &fetch_args, sync_user).await {
+    let fetch_args = build_git_fetch_args(repo, &remote, was_shallow, volatile);
+    let fetch_envs = repo_git_envs(&repo.location);
+    let fetch_out = match run_git_with_retry(
+        ctx,
+        &fetch_args,
+        &fetch_envs,
+        sync_user,
+        stage,
+        &GIT_RETRY_DELAYS,
+        || {},
+    )
+    .await
+    {
         Ok(o) => o,
         Err(err) => return BackendOutcome::failed(err),
     };
@@ -182,56 +428,26 @@ async fn update_existing_repo(
         return BackendOutcome::failed(format!("git fetch failed: {}", fetch_out.concise_error()));
     }
 
-    let upstream = resolve_upstream_ref(&repo.location, ctx, sync_user).await;
+    let upstream = resolve_upstream_ref(&repo.location, &remote, ctx, sync_user).await;
+
+    // Verify commit signature BEFORE mutating the working tree so an invalid
+    // signature never cleans, resets, or advances the checked-out HEAD.
+    if repo.sync_git_verify_commit_signature == Some(true) {
+        stage.set("verifying signature");
+        if let Err(err) = verify_commit_signature(repo, &upstream, ctx).await {
+            return BackendOutcome::failed(err);
+        }
+    }
 
     stage.set("updating");
-    let merge_args: Vec<OsString> = vec![
-        "-C".into(),
-        repo.location.as_os_str().to_os_string(),
-        "merge".into(),
-        "--ff-only".into(),
-        upstream.clone().into(),
-    ];
-    let merge_out = match run_git(ctx, &merge_args, sync_user).await {
-        Ok(o) => o,
-        Err(err) => return BackendOutcome::failed(err),
+    let is_shallow = was_shallow || effective_fetch_depth(repo, was_shallow, volatile) > 0;
+    let update_res = if !volatile {
+        converge_managed_repo(&repo.location, &upstream, is_shallow, ctx, sync_user).await
+    } else {
+        update_volatile_repo(&repo.location, &upstream, ctx, sync_user).await
     };
-    if merge_out.cancelled {
-        return BackendOutcome::failed("cancelled".to_owned());
-    }
-    if !merge_out.success {
-        // Shallow clones (`--depth N`) often produce disjoint grafted histories
-        // on subsequent shallow fetches where `merge --ff-only` cannot connect
-        // commits; detached HEAD clones likewise cannot fast-forward a branch.
-        // Fall back to `git reset --hard <upstream>` ONLY when the repository
-        // is shallow or detached AND the working tree has no local edits.
-        if can_safe_reset_shallow_or_detached(&repo.location, ctx, sync_user).await {
-            let reset_args: Vec<OsString> = vec![
-                "-C".into(),
-                repo.location.as_os_str().to_os_string(),
-                "reset".into(),
-                "--hard".into(),
-                upstream.into(),
-            ];
-            let reset_out = match run_git(ctx, &reset_args, sync_user).await {
-                Ok(o) => o,
-                Err(err) => return BackendOutcome::failed(err),
-            };
-            if reset_out.cancelled {
-                return BackendOutcome::failed("cancelled".to_owned());
-            }
-            if !reset_out.success {
-                return BackendOutcome::failed(format!(
-                    "git reset --hard failed: {}",
-                    reset_out.concise_error()
-                ));
-            }
-        } else {
-            return BackendOutcome::failed(format!(
-                "git merge --ff-only failed: {}",
-                merge_out.concise_error()
-            ));
-        }
+    if let Err(err) = update_res {
+        return BackendOutcome::failed(err);
     }
 
     let new_rev = git_full_rev(&repo.location, ctx, sync_user).await;
@@ -250,7 +466,98 @@ async fn update_existing_repo(
     }
 }
 
-async fn resolve_upstream_ref(
+async fn converge_managed_repo(
+    location: &Path,
+    upstream: &str,
+    is_shallow: bool,
+    ctx: &SyncCtx,
+    sync_user: Option<SyncUserSpec>,
+) -> Result<(), String> {
+    let clean_args: Vec<OsString> =
+        vec!["clean".into(), "--force".into(), "-d".into(), "-x".into()];
+    let clean_out = run_repo_git(location, &clean_args, ctx, sync_user).await?;
+    if clean_out.cancelled {
+        return Err("cancelled".to_owned());
+    }
+    if !clean_out.success {
+        return Err(format!("git clean failed: {}", clean_out.concise_error()));
+    }
+
+    let diff_args: Vec<OsString> = vec!["diff".into(), "--quiet".into(), "HEAD".into()];
+    let diff_out = run_repo_git(location, &diff_args, ctx, sync_user).await?;
+    if diff_out.cancelled {
+        return Err("cancelled".to_owned());
+    }
+    let is_clean = diff_out.success;
+
+    if !is_clean {
+        return git_reset_hard(location, upstream, ctx, sync_user).await;
+    }
+
+    let step_args: Vec<OsString> = if is_shallow {
+        vec!["reset".into(), "--merge".into(), upstream.into()]
+    } else {
+        vec!["merge".into(), "--ff-only".into(), upstream.into()]
+    };
+    let step_out = run_repo_git(location, &step_args, ctx, sync_user).await?;
+    if step_out.cancelled {
+        return Err("cancelled".to_owned());
+    }
+    if !step_out.success {
+        return git_reset_hard(location, upstream, ctx, sync_user).await;
+    }
+    Ok(())
+}
+
+async fn update_volatile_repo(
+    location: &Path,
+    upstream: &str,
+    ctx: &SyncCtx,
+    sync_user: Option<SyncUserSpec>,
+) -> Result<(), String> {
+    let merge_args: Vec<OsString> = vec!["merge".into(), "--ff-only".into(), upstream.into()];
+    let merge_out = run_repo_git(location, &merge_args, ctx, sync_user).await?;
+    if merge_out.cancelled {
+        return Err("cancelled".to_owned());
+    }
+    if !merge_out.success {
+        // Shallow clones (`--depth N`) often produce disjoint grafted histories
+        // on subsequent shallow fetches where `merge --ff-only` cannot connect
+        // commits; detached HEAD clones likewise cannot fast-forward a branch.
+        // Fall back to `git reset --hard <upstream>` ONLY when the repository
+        // is shallow or detached AND the working tree has no local edits.
+        if can_safe_reset_shallow_or_detached(location, ctx, sync_user).await {
+            return git_reset_hard(location, upstream, ctx, sync_user).await;
+        }
+        return Err(format!(
+            "git merge --ff-only failed: {}",
+            merge_out.concise_error()
+        ));
+    }
+    Ok(())
+}
+
+async fn git_reset_hard(
+    location: &Path,
+    upstream: &str,
+    ctx: &SyncCtx,
+    sync_user: Option<SyncUserSpec>,
+) -> Result<(), String> {
+    let reset_args: Vec<OsString> = vec!["reset".into(), "--hard".into(), upstream.into()];
+    let reset_out = run_repo_git(location, &reset_args, ctx, sync_user).await?;
+    if reset_out.cancelled {
+        return Err("cancelled".to_owned());
+    }
+    if !reset_out.success {
+        return Err(format!(
+            "git reset --hard failed: {}",
+            reset_out.concise_error()
+        ));
+    }
+    Ok(())
+}
+
+async fn resolve_remote_name(
     location: &Path,
     ctx: &SyncCtx,
     sync_user: Option<SyncUserSpec>,
@@ -262,18 +569,10 @@ async fn resolve_upstream_ref(
         sync_user,
     )
     .await
+        && let Some((remote, _)) = u.split_once('/')
+        && !remote.is_empty()
     {
-        return u;
-    }
-    if let Some(sym) = git_stdout_trimmed(
-        location,
-        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-        ctx,
-        sync_user,
-    )
-    .await
-    {
-        return sym.strip_prefix("refs/remotes/").unwrap_or(&sym).to_owned();
+        return remote.to_owned();
     }
     if let Some(branch) = git_stdout_trimmed(
         location,
@@ -284,9 +583,77 @@ async fn resolve_upstream_ref(
     .await
         && branch != "HEAD"
     {
-        return format!("origin/{branch}");
+        let key = format!("branch.{branch}.remote");
+        if let Some(remote) =
+            git_stdout_trimmed(location, &["config", "--get", &key], ctx, sync_user).await
+        {
+            return remote;
+        }
+    }
+    "origin".to_owned()
+}
+
+async fn resolve_upstream_ref(
+    location: &Path,
+    remote: &str,
+    ctx: &SyncCtx,
+    sync_user: Option<SyncUserSpec>,
+) -> String {
+    if let Some(u) = git_stdout_trimmed(
+        location,
+        &["rev-parse", "--symbolic-full-name", "@{u}"],
+        ctx,
+        sync_user,
+    )
+    .await
+    {
+        return u;
+    }
+    let remote_head = format!("refs/remotes/{remote}/HEAD");
+    if let Some(sym) = git_stdout_trimmed(
+        location,
+        &["symbolic-ref", "--quiet", &remote_head],
+        ctx,
+        sync_user,
+    )
+    .await
+    {
+        return sym;
+    }
+    if let Some(branch) = git_stdout_trimmed(
+        location,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+        ctx,
+        sync_user,
+    )
+    .await
+        && branch != "HEAD"
+    {
+        let candidate = format!("refs/remotes/{remote}/{branch}");
+        if git_stdout_trimmed(
+            location,
+            &["rev-parse", "--verify", "--quiet", &candidate],
+            ctx,
+            sync_user,
+        )
+        .await
+        .is_some()
+        {
+            return candidate;
+        }
     }
     "FETCH_HEAD".to_owned()
+}
+
+async fn is_shallow_repo(location: &Path, ctx: &SyncCtx, sync_user: Option<SyncUserSpec>) -> bool {
+    git_stdout_trimmed(
+        location,
+        &["rev-parse", "--is-shallow-repository"],
+        ctx,
+        sync_user,
+    )
+    .await
+    .is_some_and(|v| v == "true")
 }
 
 async fn can_safe_reset_shallow_or_detached(
@@ -294,14 +661,7 @@ async fn can_safe_reset_shallow_or_detached(
     ctx: &SyncCtx,
     sync_user: Option<SyncUserSpec>,
 ) -> bool {
-    let is_shallow = git_stdout_trimmed(
-        location,
-        &["rev-parse", "--is-shallow-repository"],
-        ctx,
-        sync_user,
-    )
-    .await
-    .is_some_and(|v| v == "true");
+    let is_shallow = is_shallow_repo(location, ctx, sync_user).await;
     let is_detached = git_stdout_trimmed(
         location,
         &["rev-parse", "--abbrev-ref", "HEAD"],
@@ -313,32 +673,25 @@ async fn can_safe_reset_shallow_or_detached(
     if !is_shallow && !is_detached {
         return false;
     }
-    let status_args: Vec<OsString> = vec![
-        "-C".into(),
-        location.as_os_str().to_os_string(),
-        "status".into(),
-        "--porcelain".into(),
-    ];
-    match run_git(ctx, &status_args, sync_user).await {
+    let status_args: Vec<OsString> = vec!["status".into(), "--porcelain".into()];
+    match run_repo_git(location, &status_args, ctx, sync_user).await {
         Ok(out) => out.success && out.stdout.trim().is_empty(),
         Err(_) => false,
     }
 }
 
-async fn verify_head_signature(repo: &RepoConfig, ctx: &SyncCtx) -> Result<(), String> {
+async fn verify_commit_signature(
+    repo: &RepoConfig,
+    target_ref: &str,
+    ctx: &SyncCtx,
+) -> Result<(), String> {
     let key_path = resolve_openpgp_key_path(repo)?;
-    let safe_dir_cfg = format!("safe.directory={}", repo.location.display());
-    let verify_args: Vec<OsString> = vec![
-        "-c".into(),
-        safe_dir_cfg.into(),
-        "-C".into(),
-        repo.location.as_os_str().to_os_string(),
-        "verify-commit".into(),
-        "HEAD".into(),
-    ];
+    let mut verify_args: Vec<OsString> = git_repo_prefix(&repo.location).into_iter().collect();
+    verify_args.push("verify-commit".into());
+    verify_args.push(target_ref.into());
 
     let _temp_gnupg: Option<TempDirGuard>;
-    let mut envs: Vec<(&str, OsString)> = vec![("GIT_TERMINAL_PROMPT", "0".into())];
+    let mut envs = repo_git_envs(&repo.location);
 
     if let Some(key) = key_path {
         let gnupg_dir = TempDirGuard::create("sync-gnupg")
@@ -394,11 +747,68 @@ async fn verify_head_signature(repo: &RepoConfig, ctx: &SyncCtx) -> Result<(), S
     }
     if !verify_out.success {
         return Err(format!(
-            "HEAD commit signature verification failed: {}",
+            "commit signature verification failed for '{target_ref}': {}",
             verify_out.concise_error()
         ));
     }
     Ok(())
+}
+
+async fn run_git_with_retry(
+    ctx: &SyncCtx,
+    args: &[OsString],
+    envs: &[(&str, OsString)],
+    sync_user: Option<SyncUserSpec>,
+    stage: &StageReporter,
+    retry_delays: &[Duration],
+    mut before_retry: impl FnMut(),
+) -> Result<CmdOutput, String> {
+    let total_attempts = retry_delays.len() + 1;
+    let mut attempt = 0;
+    loop {
+        let out = ctx
+            .run_command("git", args, envs, sync_user, false)
+            .await
+            .map_err(|e| e.format_message())?;
+        if out.success || out.cancelled || attempt >= retry_delays.len() {
+            return Ok(out);
+        }
+        let diag = if out.stderr.trim().is_empty() {
+            &out.stdout
+        } else {
+            &out.stderr
+        };
+        if !is_transient_git_error(diag) {
+            return Ok(out);
+        }
+
+        let delay = retry_delays[attempt];
+        attempt += 1;
+        stage.set(&format!("retrying ({}/{total_attempts})", attempt + 1));
+        before_retry();
+
+        if !sleep_cancellable(delay, ctx).await {
+            return Ok(CmdOutput {
+                success: false,
+                status_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                cancelled: true,
+            });
+        }
+    }
+}
+
+async fn sleep_cancellable(delay: Duration, ctx: &SyncCtx) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    while tokio::time::Instant::now() < deadline {
+        if ctx.procs.is_cancelled() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(remaining.min(RETRY_CANCEL_POLL)).await;
+    }
+    !ctx.procs.is_cancelled()
 }
 
 async fn git_full_rev(
@@ -423,13 +833,8 @@ async fn git_stdout_trimmed(
     ctx: &SyncCtx,
     sync_user: Option<SyncUserSpec>,
 ) -> Option<String> {
-    let mut args: Vec<OsString> = Vec::with_capacity(sub_args.len() + 2);
-    args.push("-C".into());
-    args.push(location.as_os_str().to_os_string());
-    for a in sub_args {
-        args.push((*a).into());
-    }
-    let out = run_git(ctx, &args, sync_user).await.ok()?;
+    let args: Vec<OsString> = sub_args.iter().map(OsString::from).collect();
+    let out = run_repo_git(location, &args, ctx, sync_user).await.ok()?;
     if !out.success {
         return None;
     }
@@ -437,16 +842,17 @@ async fn git_stdout_trimmed(
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-async fn run_git(
+async fn run_repo_git(
+    location: &Path,
+    sub_args: &[OsString],
     ctx: &SyncCtx,
-    args: &[OsString],
     sync_user: Option<SyncUserSpec>,
-) -> Result<super::proc::CmdOutput, String> {
-    let envs = [
-        ("GIT_TERMINAL_PROMPT", OsString::from("0")),
-        ("LC_ALL", OsString::from("C")),
-    ];
-    ctx.run_command("git", args, &envs, sync_user, false)
+) -> Result<CmdOutput, String> {
+    let mut args: Vec<OsString> = Vec::with_capacity(sub_args.len() + 4);
+    args.extend(git_repo_prefix(location));
+    args.extend_from_slice(sub_args);
+    let envs = repo_git_envs(location);
+    ctx.run_command("git", &args, &envs, sync_user, false)
         .await
         .map_err(|e| e.format_message())
 }

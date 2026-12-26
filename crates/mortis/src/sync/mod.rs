@@ -1,6 +1,7 @@
 //! Native parallel repository synchronization (`mortis sync`) engine,
 //! `git`/`rsync`/`emaint` backends, Portage `/etc/portage/repo.postsync.d/*`
-//! hook execution, and live ANSI TTY sync dashboard.
+//! and `/etc/portage/postsync.d/*` hook execution, and live ANSI TTY sync
+//! dashboard.
 
 mod dash;
 mod engine;

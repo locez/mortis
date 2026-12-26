@@ -43,8 +43,9 @@ versioned boundary:
   `pkg_prerm`, `pkg_postrm`) run via Portage whenever declared in
   `DEFINED_PHASES`.
 - Repository sync hooks remain governed by Portage's standard
-  `/etc/portage/repo.postsync.d/*` (invoked by `mortis sync`, and by
-  `mortis upgrade --sync` prior to `pre-resolve`).
+  `/etc/portage/repo.postsync.d/*` (per-repo) and `/etc/portage/postsync.d/*`
+  (global, invoked once after repo syncs succeed) — executed by `mortis sync`,
+  and by `mortis upgrade --sync` prior to `pre-resolve`.
 
 **Startup, cold-start recovery, and reload idempotency:**
 
@@ -55,7 +56,8 @@ versioned boundary:
   `<root>/var/db/pkg` when configuration has not yet loaded) before failing on
   a missing or broken `/etc/portage`.
 - For `mortis upgrade --sync`, repository synchronization (including
-  `/etc/portage/repo.postsync.d/*`) completes before `pre-resolve` hooks run
+  `/etc/portage/repo.postsync.d/*` and `/etc/portage/postsync.d/*`) completes
+  before `pre-resolve` hooks run
   (`sync -> pre-resolve -> resolve/autounmask -> weave -> post-weave`).
 - If initial Portage configuration loading succeeds, `EMERGE_DEFAULT_OPTS` is
   applied from the pristine CLI snapshot before `pre-resolve`. If initial
@@ -317,8 +319,8 @@ Hooks are **never** invoked for:
 - `search` (`-s` / `-S`)
 - `why`
 - `show`
-- `sync` (honors standard Portage `/etc/portage/repo.postsync.d/*`, not
-  `hooks.d/`)
+- `sync` (honors standard Portage `/etc/portage/repo.postsync.d/*` and
+  `/etc/portage/postsync.d/*`, not `hooks.d/`)
 - `--help`, `--version`, bare `mortis` usage output, and
   `mortis fetch --plan <file>`
 

@@ -209,3 +209,55 @@ fn default_auto_sync_is_inherited_unless_overridden_by_repo_or_layout() {
     );
     assert!(by_name("r3").auto_sync, "repo section overrides [DEFAULT]");
 }
+
+#[test]
+fn volatile_parses_boolean_values_and_inherits_default() {
+    let tmp = TempRoot::new("volatile");
+    let r_def = tmp.0.join("repos/r-def");
+    let r_yes = tmp.0.join("repos/r-yes");
+    let r_true = tmp.0.join("repos/r-true");
+    let r_one = tmp.0.join("repos/r-one");
+    let r_false = tmp.0.join("repos/r-false");
+    let r_zero = tmp.0.join("repos/r-zero");
+    let r_clear = tmp.0.join("repos/r-clear");
+
+    tmp.write(
+        "etc/portage/repos.conf",
+        &format!(
+            concat!(
+                "[DEFAULT]\n",
+                "main-repo = r-def\n",
+                "volatile = no\n",
+                "[r-def]\nlocation = {}\n",
+                "[r-yes]\nlocation = {}\nvolatile = yes\n",
+                "[r-true]\nlocation = {}\nvolatile = true\n",
+                "[r-one]\nlocation = {}\nvolatile = 1\n",
+                "[r-false]\nlocation = {}\nvolatile = false\n",
+                "[r-zero]\nlocation = {}\nvolatile = 0\n",
+                "[r-clear]\nlocation = {}\nvolatile =\n",
+            ),
+            r_def.display(),
+            r_yes.display(),
+            r_true.display(),
+            r_one.display(),
+            r_false.display(),
+            r_zero.display(),
+            r_clear.display(),
+        ),
+    );
+
+    let opts = LoadOptions {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    };
+    let (_, repos, _) = load_sync_repos(&opts).unwrap();
+    let by_name = |name: &str| repos.iter().find(|r| r.name == name).unwrap();
+    assert_eq!(by_name("r-def").volatile, Some(false));
+    assert_eq!(by_name("r-yes").volatile, Some(true));
+    assert_eq!(by_name("r-true").volatile, Some(true));
+    assert_eq!(by_name("r-one").volatile, Some(true));
+    assert_eq!(by_name("r-false").volatile, Some(false));
+    assert_eq!(by_name("r-zero").volatile, Some(false));
+    assert_eq!(by_name("r-clear").volatile, None);
+}

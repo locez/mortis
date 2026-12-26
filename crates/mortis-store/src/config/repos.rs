@@ -221,6 +221,7 @@ fn build_repo_config(
         warnings,
     );
     let sync_user = get_ini_opt(ini, defaults, "sync-user").map(str::to_owned);
+    let volatile = get_ini_opt(ini, defaults, "volatile").and_then(parse_ini_bool);
 
     RepoConfig {
         name: name.to_owned(),
@@ -241,6 +242,7 @@ fn build_repo_config(
         sync_git_clone_extra_opts,
         sync_git_pull_extra_opts,
         sync_user,
+        volatile,
     }
 }
 

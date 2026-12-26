@@ -1,10 +1,12 @@
 //! Black-box end-to-end CLI integration tests for `mortis sync`,
-//! `mortis upgrade --sync`, `/etc/portage/repo.postsync.d/*`, and dynamic
+//! `mortis upgrade --sync`, `/etc/portage/repo.postsync.d/*`,
+//! `/etc/portage/postsync.d/*`, non-root write preflight, and dynamic
 //! repository name completions (`mortis __complete <shell> sync ...`).
 
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use common::{CliFixture, parse_single_json};
 
@@ -160,4 +162,100 @@ fn upgrade_sync_pretend_and_dynamic_fish_repo_completions() {
         comp_out.contains(&format!("beta\tgit ({})", loc_b.display())),
         "{comp_out}"
     );
+}
+
+#[test]
+fn sync_cli_global_postsync_json_purity_and_non_root_preflight() {
+    let fx = CliFixture::bare_sync("postsync-preflight");
+    let (uri_a, _) = fx.init_bare_git_repo("alpha");
+    let (uri_b, _) = fx.init_bare_git_repo("beta");
+    let loc_a = fx.dir.join("repos/alpha");
+    let loc_b = fx.dir.join("repos/beta");
+    let global_log = fx.dir.join("global-postsync.log");
+
+    fx.write_repos_conf(&format!(
+        "[DEFAULT]\nmain-repo = alpha\n\n\
+         [alpha]\nlocation = {}\nsync-type = git\nsync-uri = {uri_a}\n\n\
+         [beta]\nlocation = {}\nsync-type = git\nsync-uri = {uri_b}\n",
+        loc_a.display(),
+        loc_b.display(),
+    ));
+    fx.write_script(
+        "etc/portage/postsync.d/10-global",
+        &format!(
+            "#!/bin/sh\necho 'noisy stdout must never leak into json'\nprintf 'ran|argc=%s\\n' \"$#\" >> '{}'\n",
+            global_log.display()
+        ),
+    );
+
+    // 1. `--json` keeps stdout strictly ONE valid SyncReport even with noisy postsync.d hook.
+    let ok_json = fx.run_rooted("sync", &["--json", "--color=never"], &[]);
+    assert_eq!(
+        ok_json.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&ok_json.stderr)
+    );
+    let doc = parse_single_json(&ok_json.stdout);
+    assert_eq!(doc["repos"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fs::read_to_string(&global_log).unwrap().trim(),
+        "ran|argc=0",
+        "global postsync.d must run once with 0 args"
+    );
+
+    // 2. Failing global postsync.d exits 1 while keeping `--json` stdout a single valid SyncReport.
+    fx.write_script(
+        "etc/portage/postsync.d/90-fail",
+        "#!/bin/sh\necho 'global boom' >&2\nexit 3\n",
+    );
+    let fail_json = fx.run_rooted("sync", &["--json", "--color=never"], &[]);
+    assert_eq!(fail_json.status.code(), Some(1));
+    let fail_doc = parse_single_json(&fail_json.stdout);
+    assert!(
+        fail_doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("postsync.d/90-fail")),
+        "{fail_doc}"
+    );
+    assert!(
+        String::from_utf8_lossy(&fail_json.stderr).contains("postsync.d/90-fail"),
+        "{}",
+        String::from_utf8_lossy(&fail_json.stderr)
+    );
+
+    // 3. Non-root unwritable repo fails preflight with exit 1 on non-TTY before spawning git.
+    if !mortis_store::hooks::is_effective_root() {
+        let ro_parent = fx.dir.join("ro-parent");
+        fs::create_dir_all(&ro_parent).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        fx.write_repos_conf(&format!(
+            "[DEFAULT]\nmain-repo = ro\n\n\
+             [ro]\nlocation = {}\nsync-type = git\nsync-uri = {uri_a}\n",
+            ro_parent.join("repo").display(),
+        ));
+
+        let blocked = fx.run_rooted("sync", &["--color=never"], &[]);
+        let blocked_json = fx.run_rooted("sync", &["--json", "--color=never"], &[]);
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(blocked.status.code(), Some(1));
+        let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            blocked_err.contains("insufficient permissions to modify")
+                && blocked_err.contains("--dry-run"),
+            "{blocked_err}"
+        );
+        assert_eq!(blocked_json.status.code(), Some(1));
+        let err_doc = parse_single_json(&blocked_json.stdout);
+        assert!(
+            err_doc["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("insufficient permissions to modify"),
+            "{err_doc}"
+        );
+    }
 }

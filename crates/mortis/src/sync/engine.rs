@@ -5,22 +5,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_plan::{RepoSyncResult, RepoSyncStatus, SCHEMA_VERSION, SyncReport};
 use mortis_store::config::{LoadOptions, RepoConfig, load_sync_repos};
 use mortis_store::fuzzy::suggest;
+use mortis_store::hooks::is_effective_root;
+use mortis_store::lock::is_path_writable;
 use tokio::sync::Semaphore;
 
 use super::SyncOptions;
 use super::dash::{SyncDashboard, write_sync_human, write_sync_json};
 use super::git::sync_git;
-use super::postsync::run_postsync_hooks;
+use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
 use super::proc::{ActiveProcessRegistry, SyncCtx};
 use super::rsync::{RsyncStrategy, select_rsync_strategy, sync_emaint, sync_rsync};
 use crate::args::Verbosity;
 use crate::output::Style;
+use crate::prompt::preflight_writable_with_flag;
 use crate::startup::{race_term_signal, register_term_signals, term_signal_exit_code};
 
 /// Exit code for `SIGINT` interruption (`128 + 2`).
@@ -196,6 +200,48 @@ pub(crate) fn build_dry_run_report(
     }
 }
 
+/// Checks the target write path(s) for a single repository location:
+/// - If `<location>/.git` exists: checks `<location>/.git` and `<location>`.
+/// - Else if `<location>` exists: checks `<location>`.
+/// - Else: checks the nearest existing ancestor directory of `<location>`.
+///
+/// Returns `Some(path)` for the first unwritable target, or `None` if writable.
+pub(crate) fn check_repo_writable_path(location: &Path) -> Option<PathBuf> {
+    let git_dir = location.join(".git");
+    if git_dir.exists() {
+        if !is_path_writable(&git_dir) {
+            return Some(git_dir);
+        }
+        if !is_path_writable(location) {
+            return Some(location.to_path_buf());
+        }
+        return None;
+    }
+    if location.exists() {
+        return (!is_path_writable(location)).then(|| location.to_path_buf());
+    }
+    let ancestor = location
+        .ancestors()
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            }
+        })
+        .find(|p| p.exists())
+        .unwrap_or(location);
+    (!is_path_writable(ancestor)).then(|| ancestor.to_path_buf())
+}
+
+/// Finds the first selected repository whose target directory (or nearest
+/// existing ancestor) is not writable by the current effective user.
+pub(crate) fn first_unwritable_repo_path(selected: &[RepoConfig]) -> Option<PathBuf> {
+    selected
+        .iter()
+        .find_map(|repo| check_repo_writable_path(&repo.location))
+}
+
 /// Executes `mortis sync` end-to-end and writes JSON (to stdout) or human
 /// summary (to stderr).
 pub(crate) fn run_sync_inner(
@@ -205,19 +251,34 @@ pub(crate) fn run_sync_inner(
 ) -> Result<u8, String> {
     let outcome = execute_sync(opts, emit_json, path_override)?;
     match outcome {
-        SyncRunOutcome::Completed(report) => {
+        SyncRunOutcome::Completed {
+            report,
+            global_postsync_failures,
+        } => {
+            let style = Style::for_stderr(opts.color);
             if emit_json {
                 write_sync_json(&mut io::stdout().lock(), &report)?;
+                if !global_postsync_failures.is_empty() {
+                    let mut err = io::stderr().lock();
+                    let warn_pfx = style.paint("33;1", "!!!");
+                    for failure in &global_postsync_failures {
+                        let _ = writeln!(err, "{warn_pfx} {failure}");
+                    }
+                }
             } else {
-                write_sync_human(
-                    &mut io::stderr().lock(),
-                    &report,
-                    opts.verbosity,
-                    Style::for_stderr(opts.color),
-                )?;
+                let mut err = io::stderr().lock();
+                if opts.verbosity == Verbosity::Quiet && !global_postsync_failures.is_empty() {
+                    let warn_pfx = style.paint("33;1", "!!!");
+                    for failure in &global_postsync_failures {
+                        let _ = writeln!(err, "{warn_pfx} {failure}");
+                    }
+                }
+                write_sync_human(&mut err, &report, opts.verbosity, style)?;
             }
-            Ok(if report.is_success() { 0 } else { 1 })
+            let ok = report.is_success() && global_postsync_failures.is_empty();
+            Ok(if ok { 0 } else { 1 })
         }
+        SyncRunOutcome::Aborted => Ok(1),
         SyncRunOutcome::Interrupted { signal_name, code } => {
             if !emit_json {
                 let prefix = Style::for_stderr(opts.color).paint("33;1", "mortis sync:");
@@ -235,8 +296,15 @@ pub(crate) fn run_sync_inner(
 /// directly as well as by [`run_sync_inner`]).
 #[derive(Debug)]
 pub(crate) enum SyncRunOutcome {
-    /// Completed normally (with zero or more failed repos).
-    Completed(SyncReport),
+    /// Completed normally (with zero or more failed repos or global postsync failures).
+    Completed {
+        /// Structured sync report (`SyncReport` JSON schema).
+        report: SyncReport,
+        /// Failure diagnostics from global `/etc/portage/postsync.d/*` hooks.
+        global_postsync_failures: Vec<String>,
+    },
+    /// User declined interactive `--dry-run` preflight prompt (`Quitting.`).
+    Aborted,
     /// Interrupted by `SIGINT` (`130`) or `SIGTERM` (`143`).
     Interrupted {
         /// Human-readable signal name (`"SIGINT"` / `"SIGTERM"`).
@@ -270,7 +338,28 @@ pub(crate) fn execute_sync(
         path_override,
     };
 
-    if opts.dry_run {
+    let mut dry_run = opts.dry_run;
+    if !dry_run
+        && !selected.is_empty()
+        && !is_effective_root()
+        && let Some(unwritable) = first_unwritable_repo_path(&selected)
+    {
+        let mut ask = false;
+        let ok = preflight_writable_with_flag(
+            &unwritable,
+            "--dry-run",
+            &mut dry_run,
+            &mut ask,
+            !emit_json,
+            false,
+            opts.color,
+        )?;
+        if !ok {
+            return Ok(SyncRunOutcome::Aborted);
+        }
+    }
+
+    if dry_run {
         let emaint_available = ctx.find_binary("emaint").is_some();
         let report = build_dry_run_report(
             &selected,
@@ -278,18 +367,24 @@ pub(crate) fn execute_sync(
             t0.elapsed().as_millis() as u64,
             emaint_available,
         );
-        return Ok(SyncRunOutcome::Completed(report));
+        return Ok(SyncRunOutcome::Completed {
+            report,
+            global_postsync_failures: Vec::new(),
+        });
     }
 
     if selected.is_empty() {
         warnings.push("no repositories configured with auto-sync and sync-type".to_owned());
-        return Ok(SyncRunOutcome::Completed(SyncReport {
-            schema_version: SCHEMA_VERSION,
-            dry_run: false,
-            repos: Vec::new(),
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            warnings,
-        }));
+        return Ok(SyncRunOutcome::Completed {
+            report: SyncReport {
+                schema_version: SCHEMA_VERSION,
+                dry_run: false,
+                repos: Vec::new(),
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                warnings,
+            },
+            global_postsync_failures: Vec::new(),
+        });
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -313,13 +408,23 @@ pub(crate) fn execute_sync(
     dash.close();
 
     match run_res {
-        ParallelOutcome::Done(repos) => Ok(SyncRunOutcome::Completed(SyncReport {
-            schema_version: SCHEMA_VERSION,
-            dry_run: false,
-            repos,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            warnings,
-        })),
+        ParallelOutcome::Done(repos, global_postsync) => {
+            if opts.verbosity == Verbosity::Verbose {
+                warnings.extend(global_postsync.notes);
+            }
+            let global_postsync_failures = global_postsync.failures;
+            warnings.extend(global_postsync_failures.iter().cloned());
+            Ok(SyncRunOutcome::Completed {
+                report: SyncReport {
+                    schema_version: SCHEMA_VERSION,
+                    dry_run: false,
+                    repos,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    warnings,
+                },
+                global_postsync_failures,
+            })
+        }
         ParallelOutcome::Signal { signal_name, code } => {
             Ok(SyncRunOutcome::Interrupted { signal_name, code })
         }
@@ -327,7 +432,7 @@ pub(crate) fn execute_sync(
 }
 
 enum ParallelOutcome {
-    Done(Vec<RepoSyncResult>),
+    Done(Vec<RepoSyncResult>, PostSyncOutcome),
     Signal { signal_name: &'static str, code: u8 },
 }
 
@@ -378,12 +483,28 @@ async fn run_parallel_with_signals(
             }
         }
         indexed.sort_by_key(|(idx, _)| *idx);
-        indexed.into_iter().map(|(_, res)| res).collect::<Vec<_>>()
+        let results: Vec<RepoSyncResult> = indexed.into_iter().map(|(_, res)| res).collect();
+
+        let any_succeeded = results
+            .iter()
+            .any(|r| matches!(r.status, RepoSyncStatus::Updated | RepoSyncStatus::UpToDate));
+        let global_postsync = if any_succeeded && !ctx.procs.is_cancelled() {
+            let out = run_global_postsync_hooks(&ctx, |script| {
+                dash.on_global_hook_started(&format!("postsync.d/{script}"));
+            })
+            .await;
+            dash.on_global_hook_finished();
+            out
+        } else {
+            PostSyncOutcome::default()
+        };
+
+        (results, global_postsync)
     };
 
     let mut wait_all = std::pin::pin!(wait_all);
     match race_term_signal(wait_all.as_mut(), sigs).await {
-        Ok(results) => {
+        Ok((results, global_postsync)) => {
             if let Some(code) = procs.signal_exit_code() {
                 let signal_name = if code == EXIT_SIGINT {
                     "SIGINT"
@@ -392,7 +513,7 @@ async fn run_parallel_with_signals(
                 };
                 ParallelOutcome::Signal { signal_name, code }
             } else {
-                ParallelOutcome::Done(results)
+                ParallelOutcome::Done(results, global_postsync)
             }
         }
         Err(signal_name) => {

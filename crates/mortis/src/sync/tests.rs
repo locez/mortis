@@ -17,9 +17,17 @@ use super::dash::{
     SyncDashState, clear_sync_dashboard, draw_sync_dashboard, format_sync_summary,
     sync_dashboard_lines, write_sync_json,
 };
-use super::engine::{build_dry_run_report, describe_planned_backend, select_repos};
-use super::git::{build_git_clone_args, build_git_fetch_args};
-use super::proc::{ActiveProcessRegistry, SyncCtx, SyncUserSpec, parse_sync_user_from};
+use super::engine::{
+    build_dry_run_report, check_repo_writable_path, describe_planned_backend,
+    first_unwritable_repo_path, select_repos,
+};
+use super::git::{
+    build_git_ceiling_directories, build_git_clone_args, build_git_fetch_args,
+    effective_fetch_depth, is_transient_git_error, resolve_effective_volatile,
+};
+use super::proc::{
+    ActiveProcessRegistry, SyncCtx, SyncUserSpec, lookup_uid_in_passwd, parse_sync_user_from,
+};
 use super::rsync::{
     RsyncStats, RsyncStrategy, build_emaint_args, build_gemato_verify_args, build_rsync_args,
     normalize_trailing_slash, parse_rsync_stats, select_rsync_strategy,
@@ -129,7 +137,7 @@ impl Drop for SyncFixture {
     }
 }
 
-fn run_git_ok(dir: &Path, args: &[&str]) {
+pub(super) fn run_git_ok(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -144,6 +152,23 @@ fn run_git_ok(dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+pub(super) fn run_git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git should be installed for sync tests");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}:\nstderr: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 fn sample_repo(name: &str, auto_sync: bool, sync_type: Option<&str>) -> RepoConfig {
@@ -229,6 +254,10 @@ wheel:x:10:builder
         SyncUserSpec { uid: 999, gid: 888 }
     );
 
+    assert_eq!(lookup_uid_in_passwd("portage", passwd), Some(250));
+    assert_eq!(lookup_uid_in_passwd("root", passwd), Some(0));
+    assert_eq!(lookup_uid_in_passwd("missing", passwd), None);
+
     assert!(parse_sync_user_from("", passwd, group).is_err());
     assert!(parse_sync_user_from("nobody", passwd, group).is_err());
     assert!(parse_sync_user_from("portage:nogroup", passwd, group).is_err());
@@ -259,10 +288,12 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         ]
     );
 
-    let fetch_args = build_git_fetch_args(&git_repo);
+    let fetch_args = build_git_fetch_args(&git_repo, "origin", false, false);
     assert_eq!(
         fetch_args,
         vec![
+            "-c",
+            "safe.directory=/nonexistent/mortis-test-repos/overlay",
             "-C",
             "/nonexistent/mortis-test-repos/overlay",
             "fetch",
@@ -273,10 +304,43 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         ]
     );
 
+    // Explicit `0` disables `--depth` on both clone and fetch.
     git_repo.clone_depth = Some(0);
     git_repo.sync_depth = Some(0);
     assert!(!build_git_clone_args(&git_repo, "u").contains(&OsString::from("--depth")));
-    assert!(!build_git_fetch_args(&git_repo).contains(&OsString::from("--depth")));
+    assert!(
+        !build_git_fetch_args(&git_repo, "origin", true, false)
+            .contains(&OsString::from("--depth"))
+    );
+
+    // Default (unset) depth uses Portage-exact `--depth 1` on clone, and on fetch
+    // when non-volatile or already shallow; volatile non-shallow omits `--depth`.
+    git_repo.clone_depth = None;
+    git_repo.sync_depth = None;
+    let default_clone = build_git_clone_args(&git_repo, "u");
+    assert!(
+        default_clone
+            .windows(2)
+            .any(|w| w == [OsString::from("--depth"), OsString::from("1")])
+    );
+    assert_eq!(effective_fetch_depth(&git_repo, false, false), 1);
+    assert_eq!(effective_fetch_depth(&git_repo, true, true), 1);
+    assert_eq!(effective_fetch_depth(&git_repo, false, true), 0);
+    assert!(
+        build_git_fetch_args(&git_repo, "upstream", false, false)
+            .ends_with(&[OsString::from("upstream")])
+    );
+    assert!(
+        !build_git_fetch_args(&git_repo, "origin", false, true)
+            .contains(&OsString::from("--depth"))
+    );
+
+    // GIT_CEILING_DIRECTORIES covers every ancestor up to `/`, never the repo itself.
+    assert_eq!(
+        build_git_ceiling_directories(Path::new("/var/db/repos/gentoo")),
+        Some(OsString::from("/var/db/repos:/var/db:/var:/"))
+    );
+    assert_eq!(build_git_ceiling_directories(Path::new("/")), None);
 
     assert_eq!(
         normalize_trailing_slash("rsync://mirror.invalid/gentoo"),
@@ -408,12 +472,39 @@ fn dashboard_summary_plain_mode_has_zero_escapes_and_json_roundtrips() {
         Style::new(true),
         100
     ));
+    state.finish_repo(1, RepoSyncStatus::Updated);
+    state.finish_repo(2, RepoSyncStatus::Updated);
+    state.set_global_hook(
+        Some("postsync.d/50-index".into()),
+        t0 + Duration::from_secs(7),
+    );
+    let hook_lines =
+        sync_dashboard_lines(&state, t0 + Duration::from_secs(9), Style::new(false), 80);
+    assert_eq!(hook_lines.len(), 2);
+    assert!(
+        hook_lines[0].contains("[3/3]") && hook_lines[0].contains("postsync"),
+        "{hook_lines:?}"
+    );
+    assert!(
+        hook_lines[1].contains("postsync.d/50-index") && hook_lines[1].contains("running"),
+        "{hook_lines:?}"
+    );
+    assert!(draw_sync_dashboard(
+        &mut tty_buf,
+        &mut state,
+        t0 + Duration::from_secs(9),
+        Style::new(true),
+        100
+    ));
+    state.set_global_hook(None, t0 + Duration::from_secs(10));
     clear_sync_dashboard(&mut tty_buf, &mut state);
 
     let tty_out = String::from_utf8(tty_buf).unwrap();
     assert!(tty_out.contains("\x1b[?2026h") && tty_out.contains("\x1b[?2026l"));
     assert!(tty_out.contains("\x1b[?25l") && tty_out.contains("\x1b[?25h"));
     assert!(tty_out.contains("\x1b]9;4;1;33\x07"));
+    assert!(tty_out.contains("\x1b]9;4;3;0\x07"));
+    assert!(tty_out.contains("mortis sync: postsync.d/50-index"));
     assert!(tty_out.contains("\x1b]9;4;0;0\x07\x1b]0;\x07"));
     assert!(!tty_out.contains("\x1b[0A"));
 
@@ -523,4 +614,134 @@ fn process_registry_gracefully_terminates_active_child_process_groups() {
         assert!(!out.success);
         assert_eq!(registry.signal_exit_code(), Some(130));
     });
+}
+
+#[test]
+fn effective_volatile_and_transient_git_error_classifiers_match_portage() {
+    let sys_repo = Path::new("/var/db/repos/gentoo");
+    let user_repo = Path::new("/home/alice/my-overlay");
+    let sibling_prefix = Path::new("/var/db/repos-extra/foo");
+
+    // Explicit `volatile` always wins.
+    assert!(resolve_effective_volatile(
+        Some(true),
+        sys_repo,
+        Some(0),
+        Some(250)
+    ));
+    assert!(!resolve_effective_volatile(
+        Some(false),
+        user_repo,
+        Some(1000),
+        Some(250)
+    ));
+
+    // Managed `/var/db/repos/*` owned by root or portage -> non-volatile (`false`).
+    assert!(!resolve_effective_volatile(
+        None,
+        sys_repo,
+        Some(0),
+        Some(250)
+    ));
+    assert!(!resolve_effective_volatile(
+        None,
+        sys_repo,
+        Some(250),
+        Some(250)
+    ));
+
+    // Missing dir, user-owned dir, or path outside `/var/db/repos` -> volatile (`true`).
+    assert!(resolve_effective_volatile(None, sys_repo, None, Some(250)));
+    assert!(resolve_effective_volatile(
+        None,
+        sys_repo,
+        Some(1000),
+        Some(250)
+    ));
+    assert!(resolve_effective_volatile(
+        None,
+        user_repo,
+        Some(0),
+        Some(250)
+    ));
+    assert!(resolve_effective_volatile(
+        None,
+        sibling_prefix,
+        Some(0),
+        Some(250)
+    ));
+
+    // Transient network / TLS / HTTP 5xx errors are retryable.
+    for transient in [
+        "fatal: unable to access 'https://example/r.git': Connection reset by peer",
+        "fatal: unable to access 'https://example/r.git': GnuTLS recv error (-110): The TLS connection was non-properly terminated.",
+        "error: RPC failed; curl 56 Recv failure: Connection timed out",
+        "fatal: unable to access 'https://example/r.git': Could not resolve host: example",
+        "fatal: unable to access 'https://example/r.git': The requested URL returned error: 503",
+        "fatal: unable to access 'https://example/r.git': The requested URL returned error: 429",
+        "fatal: early EOF\nfatal: index-pack failed",
+    ] {
+        assert!(
+            is_transient_git_error(transient),
+            "expected transient: {transient}"
+        );
+    }
+
+    // Auth, permission, missing repo, and 4xx errors must NEVER retry.
+    for permanent in [
+        "Permission denied (publickey).",
+        "fatal: Authentication failed for 'https://example/r.git/'",
+        "remote: Repository not found.\nfatal: repository 'https://example/r.git/' not found",
+        "fatal: not a git repository (or any of the parent directories): .git",
+        "fatal: unable to access 'https://example/r.git': The requested URL returned error: 404",
+        "fatal: unable to access 'https://example/r.git': The requested URL returned error: 403",
+        "fatal: destination path '/tmp/x' already exists and is not an empty directory.",
+    ] {
+        assert!(
+            !is_transient_git_error(permanent),
+            "expected permanent (non-retryable): {permanent}"
+        );
+    }
+}
+
+#[test]
+fn repo_write_check_path_targets_git_dir_location_or_existing_ancestor() {
+    let fx = SyncFixture::new("write-check");
+    let writable_repo = fx.path("writable/repo");
+    assert_eq!(check_repo_writable_path(&writable_repo), None);
+
+    if mortis_store::hooks::is_effective_root() {
+        return;
+    }
+
+    let ro_parent = fx.path("ro-parent");
+    fs::create_dir_all(&ro_parent).unwrap();
+    fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Missing repo under read-only ancestor returns the read-only ancestor.
+    let pending = ro_parent.join("new-repo");
+    assert_eq!(check_repo_writable_path(&pending), Some(ro_parent.clone()));
+
+    // Existing repo with `.git` checks `.git` directly.
+    let ro_git_repo = fx.path("ro-git");
+    let ro_git_dir = ro_git_repo.join(".git");
+    fs::create_dir_all(&ro_git_dir).unwrap();
+    fs::set_permissions(&ro_git_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(
+        check_repo_writable_path(&ro_git_repo),
+        Some(ro_git_dir.clone())
+    );
+
+    let mut r_ok = sample_repo("ok", true, Some("git"));
+    r_ok.location = writable_repo;
+    let mut r_bad = sample_repo("bad", true, Some("git"));
+    r_bad.location = ro_git_repo.clone();
+    assert_eq!(
+        first_unwritable_repo_path(&[r_ok, r_bad]),
+        Some(ro_git_dir.clone())
+    );
+
+    // Restore permissions so TempFixture Drop cleans up cleanly.
+    fs::set_permissions(&ro_git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
 }

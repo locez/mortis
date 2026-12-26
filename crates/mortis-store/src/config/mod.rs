@@ -145,6 +145,8 @@ pub struct RepoConfig {
     pub sync_git_pull_extra_opts: Vec<String>,
     /// Optional user/group specifier for sync operations (`sync-user`).
     pub sync_user: Option<String>,
+    /// Whether the repository may contain local user edits (`volatile`).
+    pub volatile: Option<bool>,
 }
 
 impl Default for RepoConfig {
@@ -168,6 +170,7 @@ impl Default for RepoConfig {
             sync_git_clone_extra_opts: Vec::new(),
             sync_git_pull_extra_opts: Vec::new(),
             sync_user: None,
+            volatile: None,
         }
     }
 }

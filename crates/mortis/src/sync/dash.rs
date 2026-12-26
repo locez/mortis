@@ -54,6 +54,8 @@ pub(crate) struct SyncDashState {
     pub(crate) started_at: Instant,
     /// Active repositories keyed by deterministic selection index.
     pub(crate) active: BTreeMap<usize, ActiveRepo>,
+    /// Currently running global `postsync.d/<script>` hook, if any.
+    pub(crate) global_hook: Option<(String, Instant)>,
     /// Shared synchronized ANSI/OSC frame state.
     pub(crate) frame: AnsiFrame,
     /// True once dashboard has been permanently closed.
@@ -70,6 +72,7 @@ impl SyncDashState {
             max_rows: None,
             started_at: now,
             active: BTreeMap::new(),
+            global_hook: None,
             frame: AnsiFrame::new(osc_enabled),
             closed: false,
         }
@@ -115,7 +118,15 @@ impl SyncDashState {
         }
     }
 
+    /// Sets or clears the currently active global `postsync.d/*` hook label.
+    pub(crate) fn set_global_hook(&mut self, label: Option<String>, now: Instant) {
+        self.global_hook = label.map(|l| (l, now));
+    }
+
     fn osc_progress_state(&self) -> OscProgress {
+        if self.global_hook.is_some() {
+            return OscProgress::Indeterminate;
+        }
         match (self.done.min(self.total) * 100).checked_div(self.total) {
             Some(pct) => OscProgress::Normal(pct as u8),
             None => OscProgress::Indeterminate,
@@ -123,6 +134,9 @@ impl SyncDashState {
     }
 
     fn osc_title_text(&self) -> String {
+        if let Some((label, _)) = &self.global_hook {
+            return format!("mortis sync: {label}");
+        }
         if self.active.is_empty() {
             format!("mortis sync: {}/{}", self.done, self.total)
         } else {
@@ -150,11 +164,16 @@ pub(crate) fn sync_dashboard_lines(
     let filled = (done * BAR_WIDTH).checked_div(s.total).unwrap_or(0);
     let bar = render_progress_bar(filled, BAR_WIDTH, style);
     let elapsed = format_secs_short(now.saturating_duration_since(s.started_at));
+    let activity = if s.active.is_empty() && s.global_hook.is_some() {
+        "postsync".to_owned()
+    } else {
+        format!("active: {}", s.active.len())
+    };
     let mut header = format!(
         "{} {bar} {}  {}  {}",
         style.paint("36;1", "Sync"),
         style.paint("1", &format!("[{done}/{}]", s.total)),
-        style.paint("36", &format!("active: {}", s.active.len())),
+        style.paint("36", &activity),
         style.paint("2", &elapsed),
     );
     if s.failed > 0 {
@@ -202,6 +221,18 @@ pub(crate) fn sync_dashboard_lines(
         if extra > 0 {
             out.push(more_tree_line(extra, style, limit));
         }
+    } else if let Some((label, started_at)) = &s.global_hook
+        && child_budget > 0
+    {
+        let branch = tree_branch(true, style);
+        let item_elapsed = format_secs_short(now.saturating_duration_since(*started_at));
+        let line = format!(
+            "{branch}{}  {}  {}",
+            style.paint("32", label),
+            style.paint("36", "running"),
+            style.paint("2", &item_elapsed),
+        );
+        out.push(clip_ansi(&line, limit));
     }
 
     if let Some(cap) = s.max_rows {
@@ -325,6 +356,38 @@ impl SyncDashboard {
             return;
         }
         s.finish_repo(index, status);
+        s.max_rows = term_max_rows();
+        let mut err = io::stderr().lock();
+        draw_sync_dashboard(&mut err, &mut s, now, self.0.style, term_cols());
+    }
+
+    /// Records a global `postsync.d/*` hook starting and triggers a live redraw.
+    pub(crate) fn on_global_hook_started(&self, label: &str) {
+        if !self.0.tty {
+            return;
+        }
+        let now = Instant::now();
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        s.set_global_hook(Some(label.to_owned()), now);
+        s.max_rows = term_max_rows();
+        let mut err = io::stderr().lock();
+        draw_sync_dashboard(&mut err, &mut s, now, self.0.style, term_cols());
+    }
+
+    /// Clears the active global `postsync.d/*` hook indicator and redraws.
+    pub(crate) fn on_global_hook_finished(&self) {
+        if !self.0.tty {
+            return;
+        }
+        let now = Instant::now();
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return;
+        }
+        s.set_global_hook(None, now);
         s.max_rows = term_max_rows();
         let mut err = io::stderr().lock();
         draw_sync_dashboard(&mut err, &mut s, now, self.0.style, term_cols());

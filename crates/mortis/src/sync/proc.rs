@@ -11,7 +11,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use mortis_store::hooks::{is_effective_root, kill_process_group};
@@ -138,6 +138,23 @@ fn lookup_group_gid(group_tok: &str, group_contents: &str) -> Result<u32, String
     Err(format!(
         "unknown sync-user group '{group_tok}': not found in /etc/group"
     ))
+}
+
+/// Looks up the numeric UID for `user` in `/etc/passwd` contents.
+pub(crate) fn lookup_uid_in_passwd(user: &str, passwd_contents: &str) -> Option<u32> {
+    lookup_passwd_user(user, passwd_contents, true)
+        .ok()
+        .map(|(uid, _)| uid)
+}
+
+/// Resolves the numeric UID of the system `portage` account from `/etc/passwd`,
+/// if present (cached across the process).
+pub(crate) fn portage_uid() -> Option<u32> {
+    static UID: OnceLock<Option<u32>> = OnceLock::new();
+    *UID.get_or_init(|| {
+        let passwd = fs::read_to_string("/etc/passwd").ok()?;
+        lookup_uid_in_passwd("portage", &passwd)
+    })
 }
 
 /// Resolves `repo.sync_user` from host `/etc/passwd` (and `/etc/group` when

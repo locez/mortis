@@ -20,7 +20,6 @@ use crate::output::{ColorChoice, Style};
 use crate::resolve_out;
 
 const SUPERUSER_NOTICE: &str = "This action requires superuser access...";
-const PRETEND_QUESTION: &str = "Would you like to add --pretend to options?";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WritePreflight {
@@ -55,6 +54,28 @@ pub(crate) fn preflight_writable(
     explicit_ask: bool,
     color: ColorChoice,
 ) -> Result<bool, String> {
+    preflight_writable_with_flag(
+        target,
+        "--pretend",
+        pretend,
+        ask,
+        human_output,
+        explicit_ask,
+        color,
+    )
+}
+
+/// Checks upfront write permissions for `target` and offers `preview_flag`
+/// (e.g. `"--pretend"` or `"--dry-run"`) interactively on a TTY.
+pub(crate) fn preflight_writable_with_flag(
+    target: &Path,
+    preview_flag: &str,
+    pretend: &mut bool,
+    ask: &mut bool,
+    human_output: bool,
+    explicit_ask: bool,
+    color: ColorChoice,
+) -> Result<bool, String> {
     if is_path_writable(target) {
         return Ok(true);
     }
@@ -68,6 +89,7 @@ pub(crate) fn preflight_writable(
     let mut stderr = io::stderr().lock();
     match run_write_preflight(
         target,
+        preview_flag,
         ctx,
         &mut stdin,
         &mut stderr,
@@ -85,6 +107,7 @@ pub(crate) fn preflight_writable(
 
 fn run_write_preflight(
     target: &Path,
+    preview_flag: &str,
     ctx: PreflightCtx,
     input: &mut impl BufRead,
     err_out: &mut impl Write,
@@ -95,14 +118,15 @@ fn run_write_preflight(
     }
     if !ctx.is_tty || !ctx.human_output || ctx.explicit_no_ask {
         return Err(format!(
-            "insufficient permissions to modify {} (try running with sudo or --pretend)",
+            "insufficient permissions to modify {} (try running with sudo or {preview_flag})",
             target.display()
         ));
     }
     let _ = writeln!(err_out, "{}", err_style.paint("33;1", SUPERUSER_NOTICE));
+    let question = format!("Would you like to add {preview_flag} to options?");
     let mut sink = io::sink();
     if run_confirm(
-        PRETEND_QUESTION,
+        &question,
         false,
         None,
         input,
@@ -618,8 +642,15 @@ mod tests {
             ..tty_ctx
         };
         assert_eq!(
-            run_write_preflight(target, writable_ctx, &mut Cursor::new(""), &mut err, PLAIN)
-                .unwrap(),
+            run_write_preflight(
+                target,
+                "--pretend",
+                writable_ctx,
+                &mut Cursor::new(""),
+                &mut err,
+                PLAIN
+            )
+            .unwrap(),
             WritePreflight::Writable
         );
         assert!(err.is_empty());
@@ -627,9 +658,15 @@ mod tests {
         // Enter / y / yes switch to Pretend with exact emerge wording and zero ANSI under PLAIN.
         for reply in ["\n", "y\n", "yes\n", "YES\n"] {
             let mut err = Vec::new();
-            let res =
-                run_write_preflight(target, tty_ctx, &mut Cursor::new(reply), &mut err, PLAIN)
-                    .unwrap();
+            let res = run_write_preflight(
+                target,
+                "--pretend",
+                tty_ctx,
+                &mut Cursor::new(reply),
+                &mut err,
+                PLAIN,
+            )
+            .unwrap();
             assert_eq!(res, WritePreflight::Pretend, "reply={reply:?}");
             let s = String::from_utf8(err).unwrap();
             assert_eq!(
@@ -639,11 +676,31 @@ mod tests {
             assert!(!s.contains('\x1b'));
         }
 
+        // Custom preview flag (`--dry-run` for `mortis sync`).
+        let mut err_dry = Vec::new();
+        assert_eq!(
+            run_write_preflight(
+                target,
+                "--dry-run",
+                tty_ctx,
+                &mut Cursor::new("y\n"),
+                &mut err_dry,
+                PLAIN
+            )
+            .unwrap(),
+            WritePreflight::Pretend
+        );
+        assert_eq!(
+            String::from_utf8(err_dry).unwrap(),
+            "This action requires superuser access...\nWould you like to add --dry-run to options? [Yes/No] "
+        );
+
         // ANSI style colors the notice and [Yes/No] choices cleanly.
         let mut err_ansi = Vec::new();
         assert_eq!(
             run_write_preflight(
                 target,
+                "--pretend",
                 tty_ctx,
                 &mut Cursor::new("y\n"),
                 &mut err_ansi,
@@ -665,6 +722,7 @@ mod tests {
         assert_eq!(
             run_write_preflight(
                 target,
+                "--pretend",
                 tty_ctx,
                 &mut Cursor::new("bogus\ny\n"),
                 &mut err_reprompt,
@@ -680,9 +738,15 @@ mod tests {
         // n / no / EOF abort cleanly with Quitting.
         for reply in ["n\n", "no\n", ""] {
             let mut err_no = Vec::new();
-            let res =
-                run_write_preflight(target, tty_ctx, &mut Cursor::new(reply), &mut err_no, PLAIN)
-                    .unwrap();
+            let res = run_write_preflight(
+                target,
+                "--pretend",
+                tty_ctx,
+                &mut Cursor::new(reply),
+                &mut err_no,
+                PLAIN,
+            )
+            .unwrap();
             assert_eq!(res, WritePreflight::Aborted, "reply={reply:?}");
             let s = String::from_utf8(err_no).unwrap();
             assert!(s.ends_with("Quitting.\n"), "{s:?}");
@@ -713,13 +777,40 @@ mod tests {
             },
         ] {
             let mut err = Vec::new();
-            let msg = run_write_preflight(target, ctx, &mut Cursor::new("y\n"), &mut err, PLAIN)
-                .unwrap_err();
+            let msg = run_write_preflight(
+                target,
+                "--pretend",
+                ctx,
+                &mut Cursor::new("y\n"),
+                &mut err,
+                PLAIN,
+            )
+            .unwrap_err();
             assert!(
                 msg.contains("insufficient permissions to modify /var/db/pkg"),
                 "{msg}"
             );
             assert!(err.is_empty(), "must not print prompt when suppressed");
         }
+        let mut err_dry = Vec::new();
+        let dry_msg = run_write_preflight(
+            Path::new("/var/db/repos/gentoo"),
+            "--dry-run",
+            PreflightCtx {
+                writable: false,
+                is_tty: false,
+                human_output: true,
+                explicit_no_ask: false,
+            },
+            &mut Cursor::new(""),
+            &mut err_dry,
+            PLAIN,
+        )
+        .unwrap_err();
+        assert!(
+            dry_msg.contains("insufficient permissions to modify /var/db/repos/gentoo")
+                && dry_msg.contains("--dry-run"),
+            "{dry_msg}"
+        );
     }
 }
