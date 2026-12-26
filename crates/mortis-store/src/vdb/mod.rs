@@ -160,31 +160,118 @@ impl VdbIndex {
     }
 }
 
+/// Lightweight directory-only snapshot of installed packages under
+/// `<root>/var/db/pkg` (no VDB file reads during initial scan).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VdbShallowIndex {
+    /// Installed CPVs grouped by `Cpn`, each list sorted ascending by version.
+    pub by_cpn: HashMap<Cpn, Vec<Cpv>>,
+    vdb_dir: PathBuf,
+}
+
+impl VdbShallowIndex {
+    /// Returns installed CPVs matching `cpn`, sorted ascending by version.
+    pub fn get(&self, cpn: &Cpn) -> &[Cpv] {
+        self.by_cpn.get(cpn).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Lazily reads ONLY `repository` and `DESCRIPTION` for a single installed
+    /// package, honoring Portage 3.0.83 `#format=1` consolidated `metadata`
+    /// (with `#dir_mtime=` freshness verification) and falling back to legacy
+    /// individual `repository` / `DESCRIPTION` files when absent or stale.
+    pub fn read_repo_and_description(&self, cpv: &Cpv) -> (String, String) {
+        let pkg_dir = self.vdb_dir.join(&cpv.category).join(cpv.pf());
+        if let Ok(st) = fs::metadata(&pkg_dir) {
+            let mtime_ns = dir_mtime_ns(&st);
+            let mut repo = String::new();
+            let mut description = String::new();
+            if parse_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns, |k, v| match k {
+                "repository" => repo = v.trim().to_owned(),
+                "DESCRIPTION" => description = v.trim().to_owned(),
+                _ => {}
+            }) {
+                return (repo, description);
+            }
+        }
+        let repo = read_opt_trimmed(&pkg_dir.join("repository")).unwrap_or_default();
+        let description = read_opt_trimmed(&pkg_dir.join("DESCRIPTION")).unwrap_or_default();
+        (repo, description)
+    }
+}
+
+/// Walks `<root>/var/db/pkg/<cat>/<pf>` using ONLY `fs::read_dir` (no file
+/// opens or metadata reads), skipping `-MERGING-*`, hidden, and non-CPV
+/// entries. Returns an empty index if `<root>/var/db/pkg` does not exist.
+pub fn load_vdb_names(root: &Path) -> Result<VdbShallowIndex, StoreError> {
+    let vdb_dir = join_under(root, "var/db/pkg");
+    let Some(cats) = list_vdb_categories(&vdb_dir)? else {
+        return Ok(VdbShallowIndex {
+            by_cpn: HashMap::new(),
+            vdb_dir,
+        });
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(cats.len().max(1));
+
+    let cpvs: Vec<Cpv> = if threads <= 1 || cats.len() <= 4 {
+        let mut all = Vec::new();
+        for (cat, dir) in &cats {
+            scan_vdb_category_names(cat, dir, &mut all);
+        }
+        all
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let mut chunks: Vec<Vec<Cpv>> = (0..threads).map(|_| Vec::new()).collect();
+        std::thread::scope(|s| {
+            for slot in &mut chunks {
+                let cats = &cats;
+                let next_idx = &next_idx;
+                s.spawn(move || {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((cat, dir)) = cats.get(i) else {
+                            break;
+                        };
+                        scan_vdb_category_names(cat, dir, slot);
+                    }
+                });
+            }
+        });
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut all = Vec::with_capacity(total);
+        for mut chunk in chunks {
+            all.append(&mut chunk);
+        }
+        all
+    };
+
+    let mut by_cpn: HashMap<Cpn, Vec<Cpv>> = HashMap::with_capacity(cpvs.len());
+    for cpv in cpvs {
+        by_cpn.entry(cpv.cpn()).or_default().push(cpv);
+    }
+    for list in by_cpn.values_mut() {
+        if list.len() > 1 {
+            list.sort_by(|a, b| {
+                a.cmp(b)
+                    .then_with(|| a.version.as_str().cmp(b.version.as_str()))
+            });
+        }
+    }
+
+    Ok(VdbShallowIndex { by_cpn, vdb_dir })
+}
+
 /// Loads all installed packages from `<root>/var/db/pkg` in parallel using
 /// `std::thread::scope`. Returns an empty index if `<root>/var/db/pkg` does
 /// not exist.
 pub fn load_vdb(root: &Path) -> Result<VdbIndex, StoreError> {
     let vdb_root = join_under(root, "var/db/pkg");
-    let entries = match fs::read_dir(&vdb_root) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(VdbIndex::default()),
-        Err(source) => {
-            return Err(StoreError::Io {
-                path: vdb_root,
-                source,
-            });
-        }
+    let Some(cats) = list_vdb_categories(&vdb_root)? else {
+        return Ok(VdbIndex::default());
     };
-
-    let mut cats: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            (!name.starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir()))
-                .then(|| (name, e.path()))
-        })
-        .collect();
-    cats.sort_by(|a, b| a.0.cmp(&b.0));
 
     type VdbChunk = (String, Vec<VdbPkg>, Vec<String>);
 
@@ -228,6 +315,56 @@ pub fn load_vdb(root: &Path) -> Result<VdbIndex, StoreError> {
     Ok(index)
 }
 
+fn list_vdb_categories(vdb_root: &Path) -> Result<Option<Vec<(String, PathBuf)>>, StoreError> {
+    let entries = match fs::read_dir(vdb_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: vdb_root.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut cats: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (!name.starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir()))
+                .then(|| (name, e.path()))
+        })
+        .collect();
+    cats.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Some(cats))
+}
+
+fn scan_vdb_category_names(category: &str, cat_dir: &Path, out: &mut Vec<Cpv>) {
+    let Ok(entries) = fs::read_dir(cat_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(pf) = name.to_str() else {
+            continue;
+        };
+        if pf.starts_with('.') || pf.starts_with("-MERGING-") {
+            continue;
+        }
+        let cpv_str = format!("{category}/{pf}");
+        if let Ok(cpv) = cpv_str.parse::<Cpv>() {
+            out.push(cpv);
+        }
+    }
+}
+
+fn dir_mtime_ns(st: &fs::Metadata) -> i128 {
+    i128::from(st.mtime()) * 1_000_000_000 + i128::from(st.mtime_nsec())
+}
+
 fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String>) {
     let mut pkgs = Vec::new();
     let mut warnings = Vec::new();
@@ -261,9 +398,9 @@ fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String
 
 fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path) -> Result<VdbPkg, String> {
     let dir_st = fs::metadata(pkg_dir).map_err(|e| format!("stat failed: {e}"))?;
-    let dir_mtime_ns = i128::from(dir_st.mtime()) * 1_000_000_000 + i128::from(dir_st.mtime_nsec());
+    let mtime_ns = dir_mtime_ns(&dir_st);
 
-    let fields = read_consolidated_metadata(&pkg_dir.join("metadata"), dir_mtime_ns)
+    let fields = read_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns)
         .unwrap_or_else(|| read_individual_fields(pkg_dir));
 
     let get = |k: &str| fields.get(k).map(String::as_str).unwrap_or("");
@@ -323,35 +460,51 @@ fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path) -> Result<VdbPkg, String> {
 }
 
 /// Parses Portage 3.0.83 `metadata` file iff `#format=1` AND `#dir_mtime=`
-/// matches `dir_mtime_ns` (returns `None` on any mismatch or truncation so
-/// caller falls back to individual per-field files).
-fn read_consolidated_metadata(path: &Path, dir_mtime_ns: i128) -> Option<BTreeMap<String, String>> {
-    let bytes = fs::read(path).ok()?;
+/// matches `dir_mtime_ns`, invoking `on_field(key, value)` for each entry.
+/// Returns `false` on any mismatch or truncation so the caller can fall back
+/// to individual per-field files.
+fn parse_consolidated_metadata(
+    path: &Path,
+    dir_mtime_ns: i128,
+    mut on_field: impl FnMut(&str, &str),
+) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
     let text = String::from_utf8_lossy(&bytes);
     let mut format_ok = false;
     let mut mtime_ok = false;
-    let mut fields = BTreeMap::new();
 
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix('#') {
             if line == METADATA_FORMAT_1 {
                 format_ok = true;
             } else if rest.starts_with("format=") {
-                return None;
+                return false;
             } else if let Some(ns_str) = line.strip_prefix(DIR_MTIME_PREFIX) {
-                let recorded = ns_str.trim().parse::<i128>().ok()?;
+                let Ok(recorded) = ns_str.trim().parse::<i128>() else {
+                    return false;
+                };
                 if recorded != dir_mtime_ns {
-                    return None;
+                    return false;
                 }
                 mtime_ok = true;
             }
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            fields.insert(k.to_owned(), v.to_owned());
+            on_field(k, v);
         }
     }
-    (format_ok && mtime_ok).then_some(fields)
+    format_ok && mtime_ok
+}
+
+fn read_consolidated_metadata(path: &Path, dir_mtime_ns: i128) -> Option<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    parse_consolidated_metadata(path, dir_mtime_ns, |k, v| {
+        fields.insert(k.to_owned(), v.to_owned());
+    })
+    .then_some(fields)
 }
 
 fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
@@ -512,5 +665,112 @@ pub(super) mod tests {
         assert!(minimal.description.is_empty());
         assert!(minimal.homepage.is_empty());
         assert!(minimal.properties.is_empty());
+    }
+
+    #[test]
+    fn load_vdb_names_handles_missing_dir_skips_merging_and_reads_lazy_metadata() {
+        // 1. Missing /var/db/pkg returns empty index cleanly.
+        let empty = TempVdb::new("shallow-missing");
+        let empty_idx = load_vdb_names(&empty.0).unwrap();
+        assert!(empty_idx.by_cpn.is_empty());
+        assert!(
+            empty_idx
+                .get(&"sys-apps/coreutils".parse().unwrap())
+                .is_empty()
+        );
+
+        // 2. Populated VDB with >4 categories (exercises parallel branch),
+        //    multi-version slot sorting, -MERGING- / hidden / non-CPV skips,
+        //    fresh #format=1 metadata, stale #format=1 fallback, and legacy files.
+        let tmp = TempVdb::new("shallow");
+
+        // Fresh #format=1 consolidated metadata (differs from individual files to prove fast path).
+        let fresh_dir = tmp.0.join("var/db/pkg/sys-libs/pam-1.7.4");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/repository", "wrong-repo\n");
+        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/DESCRIPTION", "wrong desc\n");
+        let meta_path = fresh_dir.join("metadata");
+        fs::write(
+            &meta_path,
+            "#format=1\nrepository=gentoo\nDESCRIPTION=Linux-PAM modules\n",
+        )
+        .unwrap();
+        let st = fs::metadata(&fresh_dir).unwrap();
+        let mtime_ns = dir_mtime_ns(&st);
+        let mut meta = fs::read_to_string(&meta_path).unwrap();
+        meta.push_str(&format!("#dir_mtime={mtime_ns}\n"));
+        fs::write(&meta_path, meta).unwrap();
+
+        // Stale #format=1 metadata falls back to individual files.
+        tmp.write(
+            "var/db/pkg/dev-libs/stale-1.0/metadata",
+            "#format=1\nrepository=stale\nDESCRIPTION=stale\n#dir_mtime=1\n",
+        );
+        tmp.write("var/db/pkg/dev-libs/stale-1.0/repository", "overlay\n");
+        tmp.write(
+            "var/db/pkg/dev-libs/stale-1.0/DESCRIPTION",
+            "Legacy fallback description\n",
+        );
+
+        // Legacy individual files + multi-version sorting.
+        tmp.write("var/db/pkg/dev-lang/python-3.13.1/repository", "gentoo\n");
+        tmp.write(
+            "var/db/pkg/dev-lang/python-3.13.1/DESCRIPTION",
+            "Python 3.13\n",
+        );
+        tmp.write("var/db/pkg/dev-lang/python-3.12.8/repository", "gentoo\n");
+        tmp.write(
+            "var/db/pkg/dev-lang/python-3.12.8/DESCRIPTION",
+            "Python 3.12\n",
+        );
+
+        // Extra categories (>4 total) plus minimal entry with missing files.
+        fs::create_dir_all(tmp.0.join("var/db/pkg/app-misc/minimal-1.0")).unwrap();
+        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/coreutils-9.5")).unwrap();
+
+        // Entries that MUST be skipped.
+        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/-MERGING-coreutils-9.6")).unwrap();
+        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/.hidden-1.0")).unwrap();
+        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/not-a-cpv")).unwrap();
+        tmp.write("var/db/pkg/sys-apps/plain-file-1.0", "not a dir\n");
+        fs::create_dir_all(tmp.0.join("var/db/pkg/.hidden-cat/pkg-1.0")).unwrap();
+
+        let shallow = load_vdb_names(&tmp.0).unwrap();
+        assert_eq!(shallow.by_cpn.len(), 5);
+
+        let py_cpn: Cpn = "dev-lang/python".parse().unwrap();
+        let py_cpvs = shallow.get(&py_cpn);
+        assert_eq!(
+            py_cpvs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec!["dev-lang/python-3.12.8", "dev-lang/python-3.13.1"]
+        );
+
+        let core_cpn: Cpn = "sys-apps/coreutils".parse().unwrap();
+        assert_eq!(shallow.get(&core_cpn).len(), 1);
+        assert_eq!(
+            shallow.get(&core_cpn)[0].to_string(),
+            "sys-apps/coreutils-9.5"
+        );
+
+        // Lazy metadata reads match full VDB semantics.
+        assert_eq!(
+            shallow.read_repo_and_description(&"sys-libs/pam-1.7.4".parse().unwrap()),
+            ("gentoo".to_owned(), "Linux-PAM modules".to_owned())
+        );
+        assert_eq!(
+            shallow.read_repo_and_description(&"dev-libs/stale-1.0".parse().unwrap()),
+            (
+                "overlay".to_owned(),
+                "Legacy fallback description".to_owned()
+            )
+        );
+        assert_eq!(
+            shallow.read_repo_and_description(&"dev-lang/python-3.13.1".parse().unwrap()),
+            ("gentoo".to_owned(), "Python 3.13".to_owned())
+        );
+        assert_eq!(
+            shallow.read_repo_and_description(&"app-misc/minimal-1.0".parse().unwrap()),
+            (String::new(), String::new())
+        );
     }
 }

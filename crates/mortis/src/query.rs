@@ -11,7 +11,6 @@ mod show;
 
 pub(crate) use show::run_show;
 
-use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::time::Instant;
 
@@ -21,7 +20,7 @@ use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::{MatchTier, match_tier, suggest_cpns};
 use mortis_store::packages::{BinpkgIndex, load_binpkgs};
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
-use mortis_store::vdb::{VdbIndex, VdbPkg, load_vdb};
+use mortis_store::vdb::{VdbShallowIndex, load_vdb, load_vdb_names};
 use serde_json::json;
 
 use crate::args::{SearchArgs, SearchScope, Verbosity, WhyArgs};
@@ -65,7 +64,7 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
     );
     let (repos, vdb, binpkgs) = if args.installed_only {
         let (vdb_res, bin_res) = std::thread::scope(|s| {
-            let hv = s.spawn(|| load_vdb(&config.root));
+            let hv = s.spawn(|| load_vdb_names(&config.root));
             let hb = s.spawn(|| load_binpkgs(&config));
             (
                 hv.join().expect("vdb thread panicked"),
@@ -80,7 +79,7 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
     } else {
         let (repos_res, vdb_res, bin_res) = std::thread::scope(|s| {
             let hr = s.spawn(|| load_repos_summary(&config));
-            let hv = s.spawn(|| load_vdb(&config.root));
+            let hv = s.spawn(|| load_vdb_names(&config.root));
             let hb = s.spawn(|| load_binpkgs(&config));
             (
                 hr.join().expect("repo thread panicked"),
@@ -208,51 +207,160 @@ fn match_search_terms(
     Some((any_desc_only, worst_tier))
 }
 
+struct PreparedQuery<'a> {
+    raw: &'a str,
+    lower: Vec<u8>,
+    has_slash: bool,
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let Some(&first) = needle_lower.first() else {
+        return true;
+    };
+    let hb = haystack.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return false;
+    }
+    let upper_first = first.to_ascii_uppercase();
+    let last_start = hb.len() - needle_lower.len();
+    let rest = &needle_lower[1..];
+    for i in 0..=last_start {
+        let b = hb[i];
+        if (b == first || b == upper_first)
+            && hb[i + 1..i + 1 + rest.len()]
+                .iter()
+                .zip(rest)
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_search_hits(
     config: &PortageConfig,
     repos: &RepoIndex,
-    vdb: &VdbIndex,
+    vdb: &VdbShallowIndex,
     binpkgs: &BinpkgIndex,
     args: &SearchArgs,
 ) -> Vec<SearchHit> {
-    let eval = UseEvaluator::new(config);
-    let mut all_cpns = BTreeSet::new();
-    if args.installed_only {
-        for cpn in vdb.by_cpn.keys() {
-            all_cpns.insert(cpn.clone());
-        }
-    } else {
-        for cpn in vdb
-            .by_cpn
-            .keys()
-            .chain(repos.by_cpn.keys())
-            .chain(repos.uncached_by_cpn.keys())
-        {
-            all_cpns.insert(cpn.clone());
-        }
-    }
+    let prepared: Vec<PreparedQuery<'_>> = args
+        .queries
+        .iter()
+        .map(|q| PreparedQuery {
+            raw: q.as_str(),
+            lower: q.bytes().map(|b| b.to_ascii_lowercase()).collect(),
+            has_slash: q.contains('/'),
+        })
+        .collect();
 
+    let mut eval: Option<UseEvaluator> = None;
     let mut hits = Vec::new();
-    for cpn in all_cpns {
-        let mut inst_pkgs: Vec<&VdbPkg> = vdb.get(&cpn).collect();
-        inst_pkgs.sort_by(|a, b| b.cpv.cmp(&a.cpv));
-        let installed: Vec<String> = inst_pkgs
-            .iter()
-            .map(|p| p.cpv.version.to_string())
-            .collect();
+    let mut cpn_buf = String::with_capacity(64);
+    let mut unmatched = Vec::with_capacity(prepared.len());
 
-        let mut repo_pkgs: Vec<&RepoPkg> = repos.get(&cpn).collect();
-        repo_pkgs.sort_by(|a, b| b.cpv.cmp(&a.cpv).then_with(|| a.repo.cmp(&b.repo)));
-        let best_repo = repo_pkgs
-            .iter()
-            .copied()
-            .find(|p| {
-                let meta = PkgMeta::from(*p);
-                eval.check_mask(&meta).is_none() && eval.check_keywords(&meta).is_ok()
+    let mut visit = |cpn| {
+        let inst_cpvs = vdb.get(cpn);
+        cpn_buf.clear();
+        cpn_buf.push_str(&cpn.category);
+        cpn_buf.push('/');
+        cpn_buf.push_str(&cpn.package);
+
+        let highest_inst = inst_cpvs.last();
+        let mut prefilter_vdb_meta: Option<(String, String)> = None;
+
+        // Stage 1: Filter BEFORE mask/keyword evaluation, version sorting, or
+        // VDB metadata file reads.
+        if !prepared.is_empty() {
+            unmatched.clear();
+            for (qi, pq) in prepared.iter().enumerate() {
+                let name_hit = if pq.has_slash {
+                    match_tier(&cpn_buf, pq.raw).is_some()
+                } else {
+                    match_tier(&cpn.package, pq.raw).is_some()
+                        || contains_ascii_ci(&cpn_buf, &pq.lower)
+                };
+                if !name_hit {
+                    if args.scope == SearchScope::NameOnly {
+                        return;
+                    }
+                    unmatched.push(qi);
+                }
+            }
+
+            if !unmatched.is_empty() {
+                let desc_matches_all = |desc: &str| {
+                    !desc.is_empty()
+                        && unmatched
+                            .iter()
+                            .all(|&qi| contains_ascii_ci(desc, &prepared[qi].lower))
+                };
+
+                let mut saw_repo_pkg = false;
+                let mut any_empty_repo_desc = false;
+                let mut desc_matched = false;
+                let mut prev_desc: Option<&str> = None;
+                for rp in repos.get(cpn) {
+                    saw_repo_pkg = true;
+                    let d = rp.description.as_str();
+                    if d.is_empty() {
+                        any_empty_repo_desc = true;
+                        continue;
+                    }
+                    if prev_desc == Some(d) {
+                        continue;
+                    }
+                    prev_desc = Some(d);
+                    if desc_matches_all(d) {
+                        desc_matched = true;
+                        break;
+                    }
+                }
+
+                if !desc_matched {
+                    let can_use_vdb_desc = !saw_repo_pkg || any_empty_repo_desc;
+                    if can_use_vdb_desc && let Some(cpv) = highest_inst {
+                        let meta = vdb.read_repo_and_description(cpv);
+                        let ok = desc_matches_all(&meta.1);
+                        prefilter_vdb_meta = Some(meta);
+                        if !ok {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Exact mask/keywords/version selection and final match/rank
+        // verification ONLY for surviving candidates.
+        let take_vdb_meta = || -> (String, String) {
+            prefilter_vdb_meta.unwrap_or_else(|| {
+                highest_inst
+                    .map(|cpv| vdb.read_repo_and_description(cpv))
+                    .unwrap_or_default()
             })
-            .or_else(|| repo_pkgs.first().copied());
+        };
 
-        let best_uncached = repos.uncached_by_cpn.get(&cpn).and_then(|u| {
+        let mut repo_pkgs: Vec<&RepoPkg> = repos.get(cpn).collect();
+        repo_pkgs.sort_by(|a, b| b.cpv.cmp(&a.cpv).then_with(|| a.repo.cmp(&b.repo)));
+        let best_repo = if repo_pkgs.is_empty() {
+            None
+        } else {
+            let eval = eval.get_or_insert_with(|| UseEvaluator::new(config));
+            repo_pkgs
+                .iter()
+                .copied()
+                .find(|p| {
+                    let meta = PkgMeta::from(*p);
+                    eval.check_mask(&meta).is_none() && eval.check_keywords(&meta).is_ok()
+                })
+                .or_else(|| repo_pkgs.first().copied())
+        };
+
+        let best_uncached = repos.uncached_by_cpn.get(cpn).and_then(|u| {
             u.iter()
                 .max_by(|a, b| a.cpv.cmp(&b.cpv).then_with(|| b.repo.cmp(&a.repo)))
         });
@@ -260,51 +368,73 @@ fn collect_search_hits(
         let (latest, repo, description) = if let Some(rp) = best_repo {
             let desc = if !rp.description.is_empty() {
                 rp.description.clone()
+            } else if highest_inst.is_some() {
+                take_vdb_meta().1
             } else {
-                inst_pkgs
-                    .first()
-                    .map(|v| v.description.clone())
-                    .unwrap_or_default()
+                String::new()
             };
             (Some(rp.cpv.version.to_string()), rp.repo.clone(), desc)
         } else if let Some(u) = best_uncached {
-            let desc = inst_pkgs
-                .first()
-                .map(|v| v.description.clone())
-                .unwrap_or_default();
+            let desc = if highest_inst.is_some() {
+                take_vdb_meta().1
+            } else {
+                String::new()
+            };
             (Some(u.cpv.version.to_string()), u.repo.clone(), desc)
-        } else if let Some(vp) = inst_pkgs.first() {
-            (
-                Some(vp.cpv.version.to_string()),
-                vp.repo.clone(),
-                vp.description.clone(),
-            )
+        } else if let Some(vp_cpv) = highest_inst {
+            let (vdb_repo, vdb_desc) = take_vdb_meta();
+            (Some(vp_cpv.version.to_string()), vdb_repo, vdb_desc)
         } else {
-            continue;
+            return;
         };
 
-        let cpn_str = cpn.to_string();
         let Some((desc_only, tier)) = match_search_terms(
-            &cpn_str,
+            &cpn_buf,
             &cpn.package,
             &description,
             &args.queries,
             args.scope,
         ) else {
-            continue;
+            return;
         };
 
+        let installed: Vec<String> = inst_cpvs
+            .iter()
+            .rev()
+            .map(|cpv| cpv.version.to_string())
+            .collect();
+
         hits.push(SearchHit {
-            cpn: cpn_str,
+            cpn: cpn_buf.clone(),
             pkg_name: cpn.package.clone(),
             desc_only,
             tier,
             installed,
             latest,
             repo,
-            has_binpkg: binpkgs.by_cpn.contains_key(&cpn),
+            has_binpkg: binpkgs.by_cpn.contains_key(cpn),
             description,
         });
+    };
+
+    if args.installed_only {
+        for cpn in vdb.by_cpn.keys() {
+            visit(cpn);
+        }
+    } else {
+        for cpn in repos.by_cpn.keys() {
+            visit(cpn);
+        }
+        for cpn in repos.uncached_by_cpn.keys() {
+            if !repos.by_cpn.contains_key(cpn) {
+                visit(cpn);
+            }
+        }
+        for cpn in vdb.by_cpn.keys() {
+            if !repos.by_cpn.contains_key(cpn) && !repos.uncached_by_cpn.contains_key(cpn) {
+                visit(cpn);
+            }
+        }
     }
 
     hits.sort_by(|a, b| {

@@ -13,6 +13,7 @@ use mortis_solver::{Engine as SolverEngine, SolverData};
 use mortis_store::config::PortageConfig;
 
 use crate::args::{CommandKind, Output, Verbosity, WeaveArgs};
+use crate::completions::{split_atom_op, split_pf};
 use crate::hook_exec::{AutounmaskOutcome, PostWeavePayload};
 use crate::output::ColorChoice;
 use crate::spinner::Spinner;
@@ -285,10 +286,289 @@ pub(crate) fn run_scheduler(
 
 /// Canonicalizes explicit non-set CLI targets against `data` so bare targets
 /// (`ripgrep`, `python:3.13`, `mortis-bin::locez`) record canonical `cat/pkg`
-/// entries in `@world`.
+/// entries in `@world`, excluding unslotted `@system` packages without explicit
+/// `:slot` or `::repo` qualifiers (matching Portage `_emerge/create_world_atom.py`).
 fn explicit_world_targets(data: &SolverData, targets: &[String]) -> Vec<String> {
     canonicalize_hook_targets(data, targets)
         .into_iter()
-        .filter(|t| !t.starts_with('@'))
+        .filter(|t| !t.starts_with('@') && !is_excluded_system_world_target(data, t))
         .collect()
+}
+
+fn is_excluded_system_world_target(data: &SolverData, target: &str) -> bool {
+    let Some((cat, pkg)) = parse_unqualified_world_cpn(target) else {
+        return false;
+    };
+    in_system_set(data, cat, pkg) && !is_slotted_cpn(data, cat, pkg)
+}
+
+/// Parses a canonical target into `(category, package)` iff it has NO explicit
+/// `::repo` suffix, NO explicit `:slot` suffix, is NOT a blocker, and is NOT
+/// in category `virtual`.
+fn parse_unqualified_world_cpn(target: &str) -> Option<(&str, &str)> {
+    let trimmed = target.trim();
+    let (op, rest) = split_atom_op(trimmed);
+    if matches!(op, "!" | "!!") {
+        return None;
+    }
+    let before_use = rest.split('[').next().unwrap_or(rest);
+    if before_use.contains(':') {
+        return None;
+    }
+    let (cat, pkg_or_pf) = before_use.split_once('/')?;
+    if cat.is_empty() || pkg_or_pf.is_empty() || pkg_or_pf.contains('/') || cat == "virtual" {
+        return None;
+    }
+    if !op.is_empty() {
+        let stripped = pkg_or_pf.trim_end_matches('*');
+        let (pn, _) = split_pf(stripped)?;
+        return Some((cat, pn));
+    }
+    Some((cat, pkg_or_pf))
+}
+
+fn in_system_set(data: &SolverData, cat: &str, pkg: &str) -> bool {
+    for raw in &data.config.sets.system {
+        if system_atom_matches_cpn(raw, cat, pkg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn system_atom_matches_cpn(raw: &str, cat: &str, pkg: &str) -> bool {
+    let (op, rest) = split_atom_op(raw.trim());
+    if matches!(op, "!" | "!!") {
+        return false;
+    }
+    let rest = rest.split('[').next().unwrap_or(rest);
+    let rest = rest.split("::").next().unwrap_or(rest);
+    let rest = rest.split(':').next().unwrap_or(rest);
+    let Some((sys_cat, sys_tail)) = rest.split_once('/') else {
+        return false;
+    };
+    if sys_cat.is_empty() || sys_tail.is_empty() || sys_cat == "virtual" {
+        return false;
+    }
+    let sys_pkg = if !op.is_empty() {
+        if sys_tail.contains("-*") {
+            sys_tail.rsplit_once('-').map_or(sys_tail, |(p, _)| p)
+        } else {
+            let stripped = sys_tail.trim_end_matches('*');
+            split_pf(stripped).map_or(stripped, |(p, _)| p)
+        }
+    } else {
+        sys_tail
+    };
+    glob_match(sys_cat, cat) && glob_match(sys_pkg, pkg)
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    let mut star_pi = None;
+    let mut star_ti = 0;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns `true` when `cat/pkg` is slotted across `data.repos`, `data.vdb`, or
+/// `data.binpkgs` (`distinct base slots > 1 || (distinct == 1 && !contains("0"))`,
+/// matching Portage `_emerge/create_world_atom.py:42-55`).
+fn is_slotted_cpn(data: &SolverData, cat: &str, pkg: &str) -> bool {
+    let Ok(cpn) = format!("{cat}/{pkg}").parse() else {
+        return false;
+    };
+    slots_indicate_slotted(data.repos.get(&cpn).map(|p| p.slot.slot.as_str()))
+        || slots_indicate_slotted(data.vdb.get(&cpn).map(|p| p.slot.slot.as_str()))
+        || slots_indicate_slotted(data.binpkgs.get(&cpn).map(|p| p.slot.slot.as_str()))
+}
+
+fn slots_indicate_slotted<'a>(slots: impl Iterator<Item = &'a str>) -> bool {
+    let mut first: Option<&'a str> = None;
+    for slot in slots {
+        match first {
+            None => first = Some(slot),
+            Some(prev) if prev == slot => {}
+            Some(_) => return true,
+        }
+    }
+    matches!(first, Some(s) if s != "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use mortis_store::cache::{RepoIndex, RepoPkg};
+    use mortis_store::packages::BinpkgIndex;
+    use mortis_store::vdb::{VdbIndex, VdbPkg};
+
+    use super::*;
+
+    fn cpn_from_cpv_str(cpv: &str) -> String {
+        let (cat, pf) = cpv.split_once('/').unwrap();
+        let (pn, _) = split_pf(pf).unwrap();
+        format!("{cat}/{pn}")
+    }
+
+    fn repo_pkg(cpv: &str, slot: &str, repo: &str) -> RepoPkg {
+        RepoPkg {
+            cpn: cpn_from_cpv_str(cpv).parse().unwrap(),
+            cpv: cpv.parse().unwrap(),
+            repo: repo.to_owned(),
+            eapi: "8".to_owned(),
+            slot: slot.parse().unwrap(),
+            keywords: Vec::new(),
+            iuse: Vec::new(),
+            depend: String::new(),
+            rdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            src_uri: String::new(),
+            license: String::new(),
+            description: String::new(),
+            homepage: String::new(),
+            required_use: String::new(),
+            restrict: String::new(),
+            properties: String::new(),
+            defined_phases: Vec::new(),
+        }
+    }
+
+    fn vdb_pkg(cpv: &str, slot: &str, repo: &str) -> VdbPkg {
+        VdbPkg {
+            cpn: cpn_from_cpv_str(cpv).parse().unwrap(),
+            cpv: cpv.parse().unwrap(),
+            slot: slot.parse().unwrap(),
+            eapi: "8".to_owned(),
+            repo: repo.to_owned(),
+            depend: String::new(),
+            rdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            license: String::new(),
+            description: String::new(),
+            homepage: String::new(),
+            keywords: Vec::new(),
+            use_enabled: Default::default(),
+            iuse: Vec::new(),
+            iuse_effective: None,
+            counter: 0,
+            build_time: 0,
+            build_id: None,
+            binpkg_md5: None,
+            size: 0,
+            defined_phases: Vec::new(),
+            restrict: String::new(),
+            properties: String::new(),
+        }
+    }
+
+    fn sample_solver_data() -> SolverData {
+        let mut config = PortageConfig::default();
+        config.sets.system = vec![
+            "sys-apps/coreutils".to_owned(),
+            ">=sys-libs/ncurses-6.0".to_owned(),
+            "sys-devel/gcc".to_owned(),
+            "sys-devel/llvm".to_owned(),
+            "sys-apps/multislot-tool".to_owned(),
+            "virtual/libc".to_owned(),
+        ];
+
+        let repos = RepoIndex::from_packages(vec![
+            repo_pkg("sys-apps/coreutils-9.5", "0", "gentoo"),
+            repo_pkg("sys-libs/ncurses-6.5", "0/6", "gentoo"),
+            repo_pkg("sys-devel/gcc-14.2.0", "14", "gentoo"),
+            repo_pkg("sys-devel/gcc-15.1.0", "15", "gentoo"),
+            repo_pkg("sys-devel/llvm-19.1.0", "19", "gentoo"),
+            repo_pkg("sys-apps/multislot-tool-1.0", "0", "gentoo"),
+            repo_pkg("virtual/libc-1-r1", "0", "gentoo"),
+            repo_pkg("app-misc/ripgrep-14.1.1", "0", "gentoo"),
+        ]);
+        let vdb =
+            VdbIndex::from_packages(vec![vdb_pkg("sys-apps/multislot-tool-1.0", "1", "gentoo")]);
+
+        SolverData {
+            config,
+            repos,
+            vdb,
+            binpkgs: BinpkgIndex::default(),
+        }
+    }
+
+    #[test]
+    fn explicit_world_targets_excludes_unslotted_system_and_keeps_exceptions() {
+        let data = sample_solver_data();
+
+        // Unslotted @system packages (plain, bare, versioned, and subslot 0/6) -> excluded.
+        assert!(
+            explicit_world_targets(
+                &data,
+                &[
+                    "sys-apps/coreutils".into(),
+                    "coreutils".into(),
+                    "=sys-apps/coreutils-9.5".into(),
+                    "sys-libs/ncurses".into(),
+                    "@world".into(),
+                ]
+            )
+            .is_empty()
+        );
+
+        // Slotted @system packages (multiple slots OR single non-"0" slot OR VDB multislot) -> kept.
+        assert_eq!(
+            explicit_world_targets(
+                &data,
+                &[
+                    "sys-devel/gcc".into(),
+                    "sys-devel/llvm".into(),
+                    "sys-apps/multislot-tool".into(),
+                ]
+            ),
+            vec!["sys-devel/gcc", "sys-devel/llvm", "sys-apps/multislot-tool"]
+        );
+
+        // ::repo-pinned, :slot-pinned, virtual/* @system, and non-@system packages -> kept.
+        assert_eq!(
+            explicit_world_targets(
+                &data,
+                &[
+                    "sys-apps/coreutils::gentoo".into(),
+                    "sys-apps/coreutils:0".into(),
+                    "virtual/libc".into(),
+                    "app-misc/ripgrep".into(),
+                    "ripgrep".into(),
+                ]
+            ),
+            vec![
+                "sys-apps/coreutils::gentoo",
+                "sys-apps/coreutils:0",
+                "virtual/libc",
+                "app-misc/ripgrep",
+                "app-misc/ripgrep",
+            ]
+        );
+    }
 }

@@ -674,3 +674,156 @@ fn v2_snapshot_matches_no_repo_cache_for_search_and_show() {
         }
     }
 }
+
+#[test]
+fn search_filter_first_handles_format1_vdb_fallbacks_merging_and_visibility() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = setup_query_fixture("filter-first");
+    let repo_main = tmp.0.join("repos/gentoo");
+
+    // 1. Package with visible v1.0 (non-matching desc) and ~amd64 v2.0 (matching desc):
+    //    Stage 1 pre-filter sees v2.0, Stage 2 selects best_repo=v1.0 and MUST reject!
+    write_md5_cache(
+        &repo_main,
+        &CachePkg {
+            cat: "app-misc",
+            pf: "masked-desc-1.0",
+            slot: "0",
+            keywords: "amd64",
+            iuse: "",
+            desc: "Plain boring utility",
+            homepage: "https://example.invalid/md",
+            license: "MIT",
+        },
+    );
+    write_md5_cache(
+        &repo_main,
+        &CachePkg {
+            cat: "app-misc",
+            pf: "masked-desc-2.0",
+            slot: "0",
+            keywords: "~amd64",
+            iuse: "",
+            desc: "Quantum hyperwidget engine",
+            homepage: "https://example.invalid/md",
+            license: "MIT",
+        },
+    );
+
+    // 2. Repo entry with EMPTY description whose installed VDB has a matching description
+    //    (verifies lazy VDB fallback when repo description is empty).
+    write_md5_cache(
+        &repo_main,
+        &CachePkg {
+            cat: "app-misc",
+            pf: "empty-repo-desc-1.0",
+            slot: "0",
+            keywords: "amd64",
+            iuse: "",
+            desc: "",
+            homepage: "https://example.invalid/erd",
+            license: "MIT",
+        },
+    );
+    write_vdb_pkg(
+        &tmp.0,
+        &VdbSpec {
+            cat: "app-misc",
+            pf: "empty-repo-desc-1.0",
+            slot: "0",
+            repo: "gentoo",
+            rdepend: "",
+            desc: "Fallback VDB quantum needle",
+            size: 1024,
+        },
+    );
+
+    // 3. VDB-only package using Portage 3.0.83 `#format=1` consolidated `metadata`,
+    //    plus a `-MERGING-*` directory that must be ignored.
+    let f1_dir = tmp.0.join("var/db/pkg/app-misc/format1-only-1.0");
+    fs::create_dir_all(&f1_dir).unwrap();
+    fs::write(f1_dir.join("DESCRIPTION"), "stale legacy desc\n").unwrap();
+    fs::write(f1_dir.join("repository"), "stale-repo\n").unwrap();
+    let meta_path = f1_dir.join("metadata");
+    fs::write(
+        &meta_path,
+        "#format=1\nrepository=custom-ov\nDESCRIPTION=Consolidated format1 sapphire\n",
+    )
+    .unwrap();
+    let st = fs::metadata(&f1_dir).unwrap();
+    let mtime_ns = i128::from(st.mtime()) * 1_000_000_000 + i128::from(st.mtime_nsec());
+    let mut meta = fs::read_to_string(&meta_path).unwrap();
+    meta.push_str(&format!("#dir_mtime={mtime_ns}\n"));
+    fs::write(&meta_path, meta).unwrap();
+
+    fs::create_dir_all(tmp.0.join("var/db/pkg/app-misc/-MERGING-sapphire-1.0")).unwrap();
+
+    let root = tmp.0.to_str().unwrap();
+
+    // Masked/unkeyworded v2.0 description must NOT match when v1.0 is best_repo.
+    let no_hit = run(&[
+        "search",
+        "--json",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "hyperwidget",
+    ]);
+    assert_eq!(no_hit.status.code(), Some(0));
+    let no_doc: Value = serde_json::from_slice(&no_hit.stdout).unwrap();
+    assert_eq!(no_doc["count"], 0);
+
+    // Empty repo description falls back to VDB description.
+    let fb_hit = run(&[
+        "search",
+        "--json",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "quantum",
+        "needle",
+    ]);
+    assert_eq!(fb_hit.status.code(), Some(0));
+    let fb_doc: Value = serde_json::from_slice(&fb_hit.stdout).unwrap();
+    assert_eq!(fb_doc["count"], 1);
+    assert_eq!(fb_doc["results"][0]["cpn"], "app-misc/empty-repo-desc");
+
+    // `#format=1` VDB-only entry matches by description and reports consolidated repo,
+    // while `-MERGING-sapphire-1.0` is excluded.
+    for extra in [&[][..], &["--installed"][..]] {
+        let mut args = vec!["search", "--json", "--config-root", root, "--root", root];
+        args.extend_from_slice(extra);
+        args.push("sapphire");
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(0));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["count"], 1, "args={args:?} doc={doc}");
+        assert_eq!(doc["results"][0]["cpn"], "app-misc/format1-only");
+        assert_eq!(doc["results"][0]["repo"], "custom-ov");
+        assert_eq!(
+            doc["results"][0]["description"],
+            "Consolidated format1 sapphire"
+        );
+    }
+
+    // Empty query with `--installed` lists all installed packages without `-MERGING-*`.
+    let all_inst = run(&[
+        "search",
+        "--installed",
+        "-q",
+        "--config-root",
+        root,
+        "--root",
+        root,
+    ]);
+    assert_eq!(all_inst.status.code(), Some(0));
+    let inst_lines: Vec<&str> = std::str::from_utf8(&all_inst.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert!(inst_lines.contains(&"app-misc/format1-only"));
+    assert!(!inst_lines.iter().any(|l| l.contains("MERGING")));
+}
