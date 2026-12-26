@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use mortis_plan::ExecItemOutcome;
 
 use crate::output::{Style, human_bytes};
-use crate::term::{char_display_width, clip_ansi, visible_len};
+use crate::term::{
+    capped_visible_count, char_display_width, clip_ansi, format_secs_short, more_tree_line,
+    render_progress_bar, tree_branch, visible_len,
+};
 use crate::weave_dash::{
     ActiveBuild, ActiveFile, AdmissionView, DashMode, LiveState, MAX_FETCH_SHOWN, PretendState,
 };
@@ -91,22 +94,13 @@ fn allocate_child_budgets(
     (fb, bb)
 }
 
-fn tree_branch(is_last: bool, style: Style) -> String {
-    style.paint("2", if is_last { "  └─ " } else { "  ├─ " })
-}
-
 fn row_label(name: &str, code: &str, style: Style) -> String {
     let pad = 9usize.saturating_sub(name.len());
     format!("{}{}", style.paint(code, name), " ".repeat(pad))
 }
 
 fn render_bar(filled: usize, style: Style) -> String {
-    let clamped = filled.min(BAR_WIDTH);
-    format!(
-        "[{}{}]",
-        style.paint("32;1", &"█".repeat(clamped)),
-        style.paint("2", &"░".repeat(BAR_WIDTH - clamped))
-    )
+    render_progress_bar(filled, BAR_WIDTH, style)
 }
 
 fn progress_line(s: &LiveState, now: Instant, style: Style) -> String {
@@ -271,13 +265,7 @@ fn push_fetch_tree_children(
     if total == 0 || child_budget == 0 {
         return;
     }
-    let show_count = if total <= child_budget {
-        total
-    } else if child_budget == 1 {
-        0
-    } else {
-        child_budget - 1
-    };
+    let show_count = capped_visible_count(total, child_budget);
     let shown: Vec<(&String, &ActiveFile)> = s.active_files.iter().take(show_count).collect();
     let extra = total.saturating_sub(shown.len());
     let max_name = limit.saturating_sub(34).max(16);
@@ -317,14 +305,7 @@ fn push_fetch_tree_children(
         ));
     }
     if extra > 0 {
-        out.push(clip_ansi(
-            &format!(
-                "{}{}",
-                tree_branch(true, style),
-                style.paint("2", &format!("+{extra} more"))
-            ),
-            limit,
-        ));
+        out.push(more_tree_line(extra, style, limit));
     }
 }
 
@@ -379,13 +360,7 @@ fn push_build_lines(
     let mut active: Vec<(&String, &ActiveBuild)> = s.building.iter().collect();
     active.sort_by(|(ca, ba), (cb, bb)| ba.started_at.cmp(&bb.started_at).then_with(|| ca.cmp(cb)));
     let total = active.len();
-    let show_count = if total <= child_budget {
-        total
-    } else if child_budget == 1 {
-        0
-    } else {
-        child_budget - 1
-    };
+    let show_count = capped_visible_count(total, child_budget);
     let shown = &active[..show_count];
     let extra = total.saturating_sub(shown.len());
 
@@ -436,14 +411,7 @@ fn push_build_lines(
         ));
     }
     if extra > 0 {
-        out.push(clip_ansi(
-            &format!(
-                "{}{}",
-                tree_branch(true, style),
-                style.paint("2", &format!("+{extra} more"))
-            ),
-            limit,
-        ));
+        out.push(more_tree_line(extra, style, limit));
     }
 }
 
@@ -559,16 +527,5 @@ fn format_transfer(bytes: u64, total: Option<u64>) -> String {
         format!("{:.0}/{:.0} KiB", bytes as f64 / KIB, t as f64 / KIB)
     } else {
         format!("{bytes}/{t} B")
-    }
-}
-
-fn format_secs_short(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs >= 3600 {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
     }
 }

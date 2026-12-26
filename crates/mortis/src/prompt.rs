@@ -130,16 +130,27 @@ pub(crate) fn confirm(question: &str, color: ColorChoice) -> Result<bool, String
     }
     let mut stdin = io::stdin().lock();
     let mut stderr = io::stderr().lock();
-    let mut stdout = io::stdout().lock();
+    confirm_io(question, &mut stdin, &mut stderr, Style::for_stderr(color))
+}
+
+/// Testable `[Yes/No]` confirmation prompt over injectable `BufRead`/`Write`
+/// streams (Enter/`y`/`yes` = Yes, `n`/`no`/EOF = No, re-prompts on typos).
+pub(crate) fn confirm_io(
+    question: &str,
+    input: &mut (impl BufRead + ?Sized),
+    err_out: &mut (impl Write + ?Sized),
+    style: Style,
+) -> Result<bool, String> {
+    let mut sink = io::sink();
     run_confirm(
         question,
         true,
         None,
-        &mut stdin,
-        &mut stderr,
-        &mut stdout,
-        Style::for_stderr(color),
-        Style::for_stdout(color),
+        input,
+        err_out,
+        &mut sink,
+        style,
+        Style::new(false),
     )
 }
 
@@ -206,9 +217,9 @@ fn run_confirm(
     question: &str,
     leading_newline: bool,
     plan_ctx: Option<(&ResolvePlan, Verbosity)>,
-    input: &mut impl BufRead,
-    err_out: &mut impl Write,
-    std_out: &mut impl Write,
+    input: &mut (impl BufRead + ?Sized),
+    err_out: &mut (impl Write + ?Sized),
+    std_out: &mut (impl Write + ?Sized),
     err_style: Style,
     out_style: Style,
 ) -> Result<bool, String> {

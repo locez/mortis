@@ -1,5 +1,5 @@
-//! Pure-Rust terminal width, ANSI clipping, and OSC escape helpers (zero
-//! external dependencies, zero `unsafe`).
+//! Pure-Rust terminal width, ANSI clipping, OSC escape, and synchronized
+//! in-place frame redraw helpers (zero external dependencies, zero `unsafe`).
 //!
 //! Covers:
 //! - Unicode display width (`char_display_width`) handling East Asian wide
@@ -8,6 +8,21 @@
 //!   never overflowing `max_cols` on double-width characters).
 //! - `xterm-title` (`OSC 0`: `\x1b]0;...\x07`) and terminal progress bar
 //!   (`OSC 9;4`: `\x1b]9;4;<state>;<pct>\x07`) sequence formatters.
+//! - Shared DEC Synchronized Output (`\x1b[?2026h`..`\x1b[?2026l`) in-place
+//!   frame controller (`AnsiFrame`) and small dashboard formatting helpers
+//!   shared between `weave_dash*` and `sync/dash.rs`.
+
+use std::fmt::Write as _;
+use std::io::Write;
+use std::time::Duration;
+
+use crate::output::Style;
+
+/// DEC Synchronized Output start/end markers (silently ignored by legacy VT100).
+const SYNC_START: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
+const CURSOR_HIDE: &str = "\x1b[?25l";
+const CURSOR_SHOW: &str = "\x1b[?25h";
 
 /// Terminal progress bar state for `OSC 9;4` (ConEmu / Windows Terminal /
 /// Ghostty / Kitty / Foot / WezTerm / VTE).
@@ -47,6 +62,236 @@ pub(crate) fn osc_title(title: &str) -> String {
 /// Returns the sequence that resets both `OSC 9;4` progress (`0;0`) and `OSC 0` title.
 pub(crate) fn osc_reset_all() -> String {
     format!("{}{}", osc_progress(OscProgress::Clear), osc_title(""))
+}
+
+/// Shared synchronized ANSI/OSC in-place frame controller used by live TTY
+/// dashboards (`weave_dash` and `sync/dash`). Callers MUST gate usage on
+/// `stderr_interactive_ansi(color)` so `--color=never`/`NO_COLOR=1`/`TERM=dumb`
+/// emit zero `\x1b` bytes.
+#[derive(Debug, Default)]
+pub(crate) struct AnsiFrame {
+    /// Previously drawn lines for in-place rewind and identical-frame skipping.
+    pub(crate) last_lines: Vec<String>,
+    /// Whether the terminal cursor is currently hidden.
+    pub(crate) cursor_hidden: bool,
+    /// Whether `OSC 9;4` progress and `OSC 0` title sequences are enabled.
+    pub(crate) osc_enabled: bool,
+    /// Last emitted `OSC 9;4` progress state (for deduplication).
+    pub(crate) last_osc_progress: Option<OscProgress>,
+    /// Last emitted `OSC 0` title text (for deduplication).
+    pub(crate) last_osc_title: String,
+}
+
+impl AnsiFrame {
+    /// Creates a new frame controller with optional `OSC 9;4` / `OSC 0` updates.
+    pub(crate) fn new(osc_enabled: bool) -> Self {
+        Self {
+            osc_enabled,
+            ..Self::default()
+        }
+    }
+
+    fn push_rewind(buf: &mut String, prev: usize) {
+        if prev > 1 {
+            let _ = write!(buf, "\x1b[{}A\r", prev - 1);
+        } else if prev == 1 {
+            buf.push('\r');
+        }
+    }
+
+    fn has_active_osc(&self) -> bool {
+        self.osc_enabled && (self.last_osc_progress.is_some() || !self.last_osc_title.is_empty())
+    }
+
+    fn push_osc_updates(&mut self, buf: &mut String, osc: impl FnOnce() -> (OscProgress, String)) {
+        if !self.osc_enabled {
+            return;
+        }
+        let (prog, title) = osc();
+        if self.last_osc_progress != Some(prog) {
+            buf.push_str(&osc_progress(prog));
+            self.last_osc_progress = Some(prog);
+        }
+        if self.last_osc_title != title {
+            buf.push_str(&osc_title(&title));
+            self.last_osc_title = title;
+        }
+    }
+
+    fn push_osc_reset(&mut self, buf: &mut String) {
+        if self.has_active_osc() {
+            buf.push_str(&osc_reset_all());
+            self.last_osc_progress = None;
+            self.last_osc_title.clear();
+        }
+    }
+
+    /// Redraws `lines` in place inside a single atomic synchronized write
+    /// (`\x1b[?2026h`..`\x1b[?2026l`), skipping identical frames and only
+    /// emitting `\x1b[J` when the frame shrinks.
+    pub(crate) fn draw(
+        &mut self,
+        out: &mut impl Write,
+        lines: Vec<String>,
+        osc: impl FnOnce() -> (OscProgress, String),
+    ) -> bool {
+        if !self.last_lines.is_empty() && lines == self.last_lines {
+            return false;
+        }
+        let prev = self.last_lines.len();
+        let mut buf = String::with_capacity(512);
+        buf.push_str(SYNC_START);
+        if !self.cursor_hidden {
+            buf.push_str(CURSOR_HIDE);
+            self.cursor_hidden = true;
+        }
+        Self::push_rewind(&mut buf, prev);
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+            buf.push_str("\x1b[K");
+        }
+        if lines.len() < prev {
+            buf.push_str("\x1b[J");
+        }
+        self.push_osc_updates(&mut buf, osc);
+        buf.push_str(SYNC_END);
+        let _ = out.write_all(buf.as_bytes());
+        let _ = out.flush();
+        self.last_lines = lines;
+        true
+    }
+
+    /// Clears any rendered frame, restores cursor visibility, and resets
+    /// `OSC 9;4` + `OSC 0` in one atomic synchronized write. Never emits `\x1b[0A`.
+    pub(crate) fn clear(&mut self, out: &mut impl Write) {
+        let prev = self.last_lines.len();
+        if prev == 0 && !self.cursor_hidden && !self.has_active_osc() {
+            return;
+        }
+        let mut buf = String::with_capacity(96);
+        buf.push_str(SYNC_START);
+        if prev > 0 {
+            Self::push_rewind(&mut buf, prev);
+            buf.push_str("\x1b[J");
+            self.last_lines.clear();
+        }
+        if self.cursor_hidden {
+            buf.push_str(CURSOR_SHOW);
+            self.cursor_hidden = false;
+        }
+        self.push_osc_reset(&mut buf);
+        buf.push_str(SYNC_END);
+        let _ = out.write_all(buf.as_bytes());
+        let _ = out.flush();
+    }
+
+    /// Prints permanent `milestone` line(s) above the live frame and either
+    /// closes/resets (when `next_lines` is `None`) or redraws `next_lines`
+    /// below in one atomic synchronized write (zero flicker).
+    pub(crate) fn emit_line_and_draw(
+        &mut self,
+        out: &mut impl Write,
+        milestone: &str,
+        next_lines: Option<Vec<String>>,
+        osc: impl FnOnce() -> (OscProgress, String),
+    ) {
+        let prev = self.last_lines.len();
+        let mut buf = String::with_capacity(512);
+        buf.push_str(SYNC_START);
+        Self::push_rewind(&mut buf, prev);
+        let mut written = 0usize;
+        for part in milestone.split('\n') {
+            buf.push_str(part);
+            buf.push_str("\x1b[K\n");
+            written += 1;
+        }
+        match next_lines {
+            None => {
+                if written < prev {
+                    buf.push_str("\x1b[J");
+                }
+                self.last_lines.clear();
+                if self.cursor_hidden {
+                    buf.push_str(CURSOR_SHOW);
+                    self.cursor_hidden = false;
+                }
+                self.push_osc_reset(&mut buf);
+            }
+            Some(lines) => {
+                if !self.cursor_hidden {
+                    buf.push_str(CURSOR_HIDE);
+                    self.cursor_hidden = true;
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    if i > 0 {
+                        buf.push('\n');
+                    }
+                    buf.push_str(line);
+                    buf.push_str("\x1b[K");
+                }
+                if written + lines.len() < prev {
+                    buf.push_str("\x1b[J");
+                }
+                self.push_osc_updates(&mut buf, osc);
+                self.last_lines = lines;
+            }
+        }
+        buf.push_str(SYNC_END);
+        let _ = out.write_all(buf.as_bytes());
+        let _ = out.flush();
+    }
+}
+
+/// Formats a compact elapsed duration (`5s`, `4m12s`, `1h03m`).
+pub(crate) fn format_secs_short(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Renders a fixed-width `[███░░░]` progress bar with `style` (zero ANSI when plain).
+pub(crate) fn render_progress_bar(filled: usize, width: usize, style: Style) -> String {
+    let clamped = filled.min(width);
+    format!(
+        "[{}{}]",
+        style.paint("32;1", &"█".repeat(clamped)),
+        style.paint("2", &"░".repeat(width - clamped))
+    )
+}
+
+/// Computes how many child rows fit within `budget`, reserving one row for a
+/// `+{extra} more` overflow indicator when `total > budget`.
+pub(crate) const fn capped_visible_count(total: usize, budget: usize) -> usize {
+    if total <= budget {
+        total
+    } else {
+        budget.saturating_sub(1)
+    }
+}
+
+/// Formats one vertical-tree branch connector (`  ├─ ` or `  └─ `).
+pub(crate) fn tree_branch(is_last: bool, style: Style) -> String {
+    style.paint("2", if is_last { "  └─ " } else { "  ├─ " })
+}
+
+/// Formats a width-clipped `  └─ +{extra} more` vertical-tree overflow row.
+pub(crate) fn more_tree_line(extra: usize, style: Style, limit: usize) -> String {
+    clip_ansi(
+        &format!(
+            "{}{}",
+            tree_branch(true, style),
+            style.paint("2", &format!("+{extra} more"))
+        ),
+        limit,
+    )
 }
 
 /// Estimates terminal cell width of `ch` (`0` for control & combining marks,

@@ -152,24 +152,12 @@ fn start_cancel_listener(
         CancelSource::OsSignals => {
             let (ready_tx, ready_rx) = mpsc::channel::<()>();
             let fut = async move {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut sigint = signal(SignalKind::interrupt()).ok();
-                let mut sigterm = signal(SignalKind::terminate()).ok();
+                let sigs = crate::startup::register_term_signals();
                 let _ = ready_tx.send(());
-                let sig = std::future::poll_fn(|cx| {
-                    if let Some(s) = sigint.as_mut()
-                        && s.poll_recv(cx).is_ready()
-                    {
-                        return std::task::Poll::Ready(CancelSignal::SigInt);
-                    }
-                    if let Some(s) = sigterm.as_mut()
-                        && s.poll_recv(cx).is_ready()
-                    {
-                        return std::task::Poll::Ready(CancelSignal::SigTerm);
-                    }
-                    std::task::Poll::Pending
-                })
-                .await;
+                let sig = match crate::startup::wait_term_signal(sigs).await {
+                    "SIGINT" => CancelSignal::SigInt,
+                    _ => CancelSignal::SigTerm,
+                };
                 let _ = event_tx.send(SupervisorEvent::Cancelled(sig));
             };
 

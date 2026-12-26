@@ -2,17 +2,18 @@
 //! lifecycle hooks, probe target extraction, and Tokio signal helpers.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mortis_plan::{ExecReport, ExecSummary, SCHEMA_VERSION};
 use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
 use mortis_store::config::PortageConfig;
 use mortis_store::hooks::{HookDiscovery, is_effective_root};
 
+use crate::args::prune::{FlagTokenScanner, ScannedToken};
 use crate::args::{CommandKind, NativePaths, Output};
-use crate::hook_exec::{HookContext, HookRunError, PreResolveOutcome};
+use crate::hook_exec::{HookContext, HookRunError, PostHookOutcome, PreResolveOutcome};
 use crate::output::{ColorChoice, Style};
-use crate::{hook_exec, weave_out};
+use crate::{hook_exec, prompt, weave_out, wiring};
 
 /// Resolves [`SolverConfig`] from explicit CLI overrides, falling back to
 /// non-empty `PORTAGE_CONFIGROOT` / `ROOT` process env vars, then `/`.
@@ -107,10 +108,213 @@ pub(crate) fn run_pre_resolve_phase(
             ctx,
             outcome,
         }),
-        Err(HookRunError::Cancelled { exit_code, .. }) => Ok(PreResolvePhase::Stop(exit_code)),
+        Err(HookRunError::Cancelled(sig)) => Ok(PreResolvePhase::Stop(sig.exit_code())),
         Err(HookRunError::Aborted { hook, message }) => {
             hook_exec::emit_pre_hook_abort(output, &hook, &message);
             Ok(PreResolvePhase::Stop(1))
+        }
+    }
+}
+
+/// Resolved startup payload returned inside [`ColdStartOutcome::Ready`].
+pub(crate) struct ColdStartReady<A> {
+    pub(crate) config: PortageConfig,
+    pub(crate) args: A,
+    pub(crate) discovery: HookDiscovery,
+    pub(crate) ctx: HookContext,
+}
+
+/// Outcome of the shared two-phase cold-start startup sequence (`load -> replay
+/// -> optional write preflight -> pre-resolve -> conditional reload/replay`).
+pub(crate) enum ColdStartOutcome<A> {
+    /// Proceed with the resolved `PortageConfig`, finalized args, and hook context.
+    Ready(Box<ColdStartReady<A>>),
+    /// Stop immediately with the given exit code (`1`, `130`, or `143`).
+    Stop(u8),
+}
+
+/// Command arguments participating in writable two-phase cold-start recovery
+/// (`weave`/`upgrade` and `prune`).
+pub(crate) trait WritableStartupArgs: Clone {
+    fn command_label(&self) -> &'static str;
+    fn targets(&self) -> &[String];
+    fn no_hooks(&self) -> bool;
+    fn is_read_only(&self) -> bool;
+    fn preflight_fields(&mut self) -> (&mut bool, &mut bool, Output, bool, ColorChoice);
+    fn replay_defaults(
+        baseline: &Self,
+        config: &PortageConfig,
+        preflight_downgraded_pretend: bool,
+    ) -> Self;
+}
+
+fn preflight_vdb<A: WritableStartupArgs>(
+    args: &mut A,
+    eroot: &Path,
+    downgraded: &mut bool,
+) -> Result<bool, String> {
+    let (pretend, ask, output, explicit_ask, color) = args.preflight_fields();
+    let ok = prompt::preflight_writable(
+        &eroot.join("var/db/pkg"),
+        pretend,
+        ask,
+        output == Output::Human,
+        explicit_ask,
+        color,
+    )?;
+    if ok && *pretend {
+        *downgraded = true;
+    }
+    Ok(ok)
+}
+
+/// Runs the two-phase writable cold-start sequence (`load -> replay -> write
+/// preflight -> optional pre-step (e.g. `upgrade --sync`) -> `pre-resolve` ->
+/// conditional reload/replay/re-preflight`) shared by `weave`/`upgrade` and
+/// `prune`.
+pub(crate) fn cold_start_writable<A: WritableStartupArgs>(
+    cfg: &SolverConfig,
+    baseline: A,
+    before_pre_resolve: impl FnOnce(&A) -> Result<Option<u8>, String>,
+) -> Result<ColdStartOutcome<A>, String> {
+    let initial_config = wiring::load_portage_config(cfg);
+    let initial_config_ok = initial_config.is_ok();
+    let mut args = baseline.clone();
+    let mut preflight_downgraded_pretend = false;
+    let mut checked_eroot: Option<PathBuf> = None;
+
+    let initial_eroot = match &initial_config {
+        Ok(config) => {
+            args = A::replay_defaults(&baseline, config, false);
+            effective_eroot(config)
+        }
+        Err(_) => cfg.root.clone(),
+    };
+    if !args.is_read_only() {
+        if !preflight_vdb(&mut args, &initial_eroot, &mut preflight_downgraded_pretend)? {
+            return Ok(ColdStartOutcome::Stop(1));
+        }
+        checked_eroot = Some(initial_eroot);
+    }
+
+    if let Some(code) = before_pre_resolve(&args)? {
+        return Ok(ColdStartOutcome::Stop(code));
+    }
+
+    let (_, _, output, _, color) = args.preflight_fields();
+    let (discovery, ctx, pre_outcome) = match run_pre_resolve_phase(
+        args.command_label(),
+        cfg,
+        args.no_hooks(),
+        args.is_read_only(),
+        baseline.targets(),
+        initial_config_ok,
+        output,
+        color,
+    )? {
+        PreResolvePhase::Continue {
+            discovery,
+            ctx,
+            outcome,
+        } => (discovery, ctx, outcome),
+        PreResolvePhase::Stop(code) => return Ok(ColdStartOutcome::Stop(code)),
+    };
+
+    let config = if pre_outcome.any_changed || !initial_config_ok {
+        let reloaded = wiring::load_portage_config(cfg)?;
+        args = A::replay_defaults(&baseline, &reloaded, preflight_downgraded_pretend);
+        if !args.is_read_only() {
+            let eroot = effective_eroot(&reloaded);
+            if checked_eroot.as_ref() != Some(&eroot)
+                && !preflight_vdb(&mut args, &eroot, &mut preflight_downgraded_pretend)?
+            {
+                return Ok(ColdStartOutcome::Stop(1));
+            }
+        }
+        reloaded
+    } else {
+        initial_config.expect("initial_config_ok was true")
+    };
+
+    Ok(ColdStartOutcome::Ready(Box::new(ColdStartReady {
+        config,
+        args,
+        discovery,
+        ctx,
+    })))
+}
+
+/// Runs the two-phase read-only cold-start sequence (`load -> replay ->
+/// `pre-resolve` -> conditional reload/replay`) shared by `resolve` and native
+/// `fetch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cold_start_readonly<A>(
+    command: &str,
+    cfg: &SolverConfig,
+    no_hooks: bool,
+    read_only: bool,
+    targets: &[String],
+    output: Output,
+    mut args: A,
+    color_of: impl Fn(&A) -> ColorChoice,
+    mut replay: impl FnMut(&PortageConfig) -> A,
+) -> Result<ColdStartOutcome<A>, String> {
+    let initial_config = wiring::load_portage_config(cfg);
+    let initial_config_ok = initial_config.is_ok();
+    if let Ok(ref config) = initial_config {
+        args = replay(config);
+    }
+
+    let (discovery, ctx, pre_outcome) = match run_pre_resolve_phase(
+        command,
+        cfg,
+        no_hooks,
+        read_only,
+        targets,
+        initial_config_ok,
+        output,
+        color_of(&args),
+    )? {
+        PreResolvePhase::Continue {
+            discovery,
+            ctx,
+            outcome,
+        } => (discovery, ctx, outcome),
+        PreResolvePhase::Stop(code) => return Ok(ColdStartOutcome::Stop(code)),
+    };
+
+    let config = if pre_outcome.any_changed || !initial_config_ok {
+        let reloaded = wiring::load_portage_config(cfg)?;
+        args = replay(&reloaded);
+        reloaded
+    } else {
+        initial_config.expect("initial_config_ok was true")
+    };
+
+    Ok(ColdStartOutcome::Ready(Box::new(ColdStartReady {
+        config,
+        args,
+        discovery,
+        ctx,
+    })))
+}
+
+/// Maps a `run_post_*` hook batch result to the final process exit code,
+/// preserving single-document `--json` purity and `--ndjson` error lines.
+pub(crate) fn finish_post_hook_result(
+    result: Result<PostHookOutcome, HookRunError>,
+    output: Output,
+    base_exit: u8,
+) -> u8 {
+    match result {
+        Ok(outcome) => hook_exec::finish_post_hooks(&outcome, output, base_exit),
+        Err(HookRunError::Cancelled(sig)) => sig.exit_code(),
+        Err(HookRunError::Aborted { .. }) => {
+            if base_exit == 0 {
+                1
+            } else {
+                base_exit
+            }
         }
     }
 }
@@ -146,54 +350,14 @@ pub(crate) fn canonicalize_hook_targets(data: &SolverData, targets: &[String]) -
 /// `mortis fetch --solver=portage` (`docs/HOOKS.md` §2.4 & §3.4.1).
 pub(crate) fn probe_targets(emerge_args: &[OsString]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut after_dd = false;
-    let mut skip_next = false;
-    let mut skip_next_if_digits = false;
-
+    let mut scanner = FlagTokenScanner::default();
     for raw in emerge_args {
         let tok = raw.to_string_lossy();
-        if after_dd {
-            if !tok.is_empty() {
-                out.push(tok.into_owned());
-            }
-            continue;
-        }
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if skip_next_if_digits {
-            skip_next_if_digits = false;
-            if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-        }
-        if tok == "--" {
-            after_dd = true;
-            continue;
-        }
-        if tok.starts_with('-') {
-            if matches!(tok.as_ref(), "-j" | "--jobs") {
-                skip_next_if_digits = true;
-            } else if matches!(
-                tok.as_ref(),
-                "--config-root"
-                    | "--root"
-                    | "--repo-override"
-                    | "--exclude"
-                    | "--dynamic-deps"
-                    | "--with-bdeps"
-                    | "--binpkg-respect-use"
-                    | "--color"
-                    | "--backtrack"
-                    | "--load-average"
-                    | "-l"
-            ) {
-                skip_next = true;
-            }
-            continue;
-        }
-        if !tok.is_empty() {
+        if matches!(
+            scanner.classify(Some(tok.as_ref())),
+            ScannedToken::Positional
+        ) && !tok.is_empty()
+        {
             out.push(tok.into_owned());
         }
     }
@@ -258,6 +422,12 @@ where
         std::task::Poll::Pending
     })
     .await
+}
+
+/// Maps `"SIGINT"` / `"SIGTERM"` returned by [`race_term_signal`] /
+/// [`wait_term_signal`] to standard POSIX shell exit codes (`130` / `143`).
+pub(crate) fn term_signal_exit_code(sig: &str) -> u8 {
+    if sig == "SIGINT" { 130 } else { 143 }
 }
 
 pub(crate) async fn wait_term_signal(sigs: TermSignals) -> &'static str {

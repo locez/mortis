@@ -78,6 +78,8 @@ fn lookup_passwd_user(
     passwd_contents: &str,
     has_explicit_group: bool,
 ) -> Result<(u32, Option<u32>), String> {
+    let numeric_uid = user_tok.parse::<u32>().ok();
+    let mut numeric_match: Option<(u32, Option<u32>)> = None;
     for line in passwd_contents.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -86,42 +88,26 @@ fn lookup_passwd_user(
         let mut fields = line.split(':');
         let Some(name) = fields.next() else { continue };
         let _pw = fields.next();
-        let Some(uid_str) = fields.next() else {
+        let (Some(uid_str), Some(gid_str)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let Some(gid_str) = fields.next() else {
+        let (Ok(uid), Ok(gid)) = (uid_str.parse::<u32>(), gid_str.parse::<u32>()) else {
             continue;
         };
-        if name == user_tok
-            && let (Ok(uid), Ok(gid)) = (uid_str.parse::<u32>(), gid_str.parse::<u32>())
-        {
+        if name == user_tok {
             return Ok((uid, Some(gid)));
         }
+        if numeric_match.is_none() && numeric_uid == Some(uid) {
+            numeric_match = Some((uid, Some(gid)));
+        }
     }
-    if let Ok(numeric_uid) = user_tok.parse::<u32>() {
-        for line in passwd_contents.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut fields = line.split(':');
-            let _name = fields.next();
-            let _pw = fields.next();
-            let Some(uid_str) = fields.next() else {
-                continue;
-            };
-            let Some(gid_str) = fields.next() else {
-                continue;
-            };
-            if uid_str.parse::<u32>() == Ok(numeric_uid)
-                && let Ok(gid) = gid_str.parse::<u32>()
-            {
-                return Ok((numeric_uid, Some(gid)));
-            }
-        }
-        if has_explicit_group {
-            return Ok((numeric_uid, None));
-        }
+    if let Some(found) = numeric_match {
+        return Ok(found);
+    }
+    if let Some(uid) = numeric_uid
+        && has_explicit_group
+    {
+        return Ok((uid, None));
     }
     Err(format!(
         "unknown sync-user '{user_tok}': not found in /etc/passwd"

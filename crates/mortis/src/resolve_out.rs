@@ -10,8 +10,8 @@ use std::io::{self, Write};
 
 use mortis_plan::{
     ActionKind, BlockerKind, ChangeKind, ConfigFixHint, ConflictReason, ConflictReport, ExecReport,
-    KeywordTag, PlannedAction, PlannedBlocker, RebuildCause, ResolvePlan, ResolveStats,
-    ResolveStatus, SkippedUpdate, UseFlagState,
+    KeywordTag, LicenseAlternative, PlannedAction, PlannedBlocker, RebuildCause, ResolvePlan,
+    ResolveStats, ResolveStatus, SkippedUpdate, UseFlagState,
 };
 
 use crate::args::{CommandKind, Verbosity};
@@ -33,18 +33,7 @@ pub(crate) fn render(
     if plan.status == ResolveStatus::Unsat {
         let style = Style::for_stderr(color);
         let mut err = io::stderr().lock();
-        if let Some(conflict) = &plan.conflict {
-            let _ = writeln!(err, "{}", format_conflict(conflict, style));
-        } else {
-            let _ = writeln!(
-                err,
-                "{} Dependency resolution failed (unsatisfiable).",
-                style.paint("31;1", "!!!")
-            );
-        }
-        if verbosity != Verbosity::Quiet {
-            let _ = writeln!(err, "{}", format_timing(&plan.stats, verbosity, style));
-        }
+        write_unsat_human(plan, verbosity, style, &mut err);
         return Ok(());
     }
     let style = Style::for_stdout(color);
@@ -709,6 +698,41 @@ pub(crate) fn append_autounmask_hint(plan: &mut ResolvePlan) {
     }
 }
 
+/// Writes a human-readable UNSAT conflict diagnostic and timing line to `err`.
+pub(crate) fn write_unsat_human(
+    plan: &ResolvePlan,
+    verbosity: Verbosity,
+    style: Style,
+    err: &mut (impl Write + ?Sized),
+) {
+    if let Some(conflict) = &plan.conflict {
+        let _ = writeln!(err, "{}", format_conflict(conflict, style));
+    } else {
+        let _ = writeln!(
+            err,
+            "{} Dependency resolution failed (unsatisfiable).",
+            style.paint("31;1", "!!!")
+        );
+    }
+    if verbosity != Verbosity::Quiet {
+        let _ = writeln!(err, "{}", format_timing(&plan.stats, verbosity, style));
+    }
+}
+
+/// Formats one `|| ( ... )` license-alternatives warning line for stderr.
+pub(crate) fn format_license_alternative(alt: &LicenseAlternative, style: Style) -> String {
+    let chosen = alt.chosen.join(" ");
+    let branches: Vec<String> = alt.alternatives.iter().map(|b| b.join(" ")).collect();
+    format!(
+        "{} {} for {}: selected '{}' from || ( {} ); inspect alternatives or pass --autounmask-license=n to select manually.",
+        style.paint("33;1", "!!!"),
+        style.paint("33;1", "LICENSE ALTERNATIVES"),
+        style.paint("1", &alt.atom),
+        style.paint("32;1", &chosen),
+        branches.join(" | "),
+    )
+}
+
 /// Formats an UNSAT `ConflictReport` cleanly for stderr (including copy-pasteable
 /// `/etc/portage/...` `config_fixes`, `license_alternatives` warnings, and
 /// deduplicated `hints`).
@@ -756,16 +780,8 @@ pub(crate) fn format_conflict(c: &ConflictReport, style: Style) -> String {
         }
     }
     for alt in &c.license_alternatives {
-        let chosen = alt.chosen.join(" ");
-        let branches: Vec<String> = alt.alternatives.iter().map(|b| b.join(" ")).collect();
-        buf.push_str(&format!(
-            "{} {} for {}: selected '{}' from || ( {} ); inspect alternatives or pass --autounmask-license=n to select manually.\n",
-            style.paint("33;1", "!!!"),
-            style.paint("33;1", "LICENSE ALTERNATIVES"),
-            style.paint("1", &alt.atom),
-            style.paint("32;1", &chosen),
-            branches.join(" | "),
-        ));
+        buf.push_str(&format_license_alternative(alt, style));
+        buf.push('\n');
     }
     for hint in &c.hints {
         if hint_covered_by_config_fix(hint, &c.config_fixes) {

@@ -4,17 +4,14 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mortis_plan::RepoSyncStatus;
 use mortis_store::config::RepoConfig;
 
 use super::engine::{BackendOutcome, StageReporter};
 use super::proc::{SyncCtx, SyncUserSpec, TempDirGuard, resolve_effective_sync_user};
-
-/// Default Gentoo release OpenPGP keyring path checked when
-/// `sync-openpgp-key-path` is not explicitly set.
-pub(crate) const DEFAULT_GENTOO_OPENPGP_KEY: &str = "/usr/share/openpgp-keys/gentoo-release.asc";
+use super::resolve_openpgp_key_path;
 
 /// Builds arguments for `git clone` (pure & testable).
 pub(crate) fn build_git_clone_args(repo: &RepoConfig, uri: &str) -> Vec<OsString> {
@@ -402,23 +399,6 @@ async fn verify_head_signature(repo: &RepoConfig, ctx: &SyncCtx) -> Result<(), S
         ));
     }
     Ok(())
-}
-
-fn resolve_openpgp_key_path(repo: &RepoConfig) -> Result<Option<PathBuf>, String> {
-    if let Some(explicit) = &repo.sync_openpgp_key_path {
-        if !explicit.is_file() {
-            return Err(format!(
-                "configured sync-openpgp-key-path does not exist: {}",
-                explicit.display()
-            ));
-        }
-        return Ok(Some(explicit.clone()));
-    }
-    let default_key = Path::new(DEFAULT_GENTOO_OPENPGP_KEY);
-    if default_key.is_file() {
-        return Ok(Some(default_key.to_path_buf()));
-    }
-    Ok(None)
 }
 
 async fn git_full_rev(

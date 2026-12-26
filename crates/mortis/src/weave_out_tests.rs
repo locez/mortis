@@ -74,8 +74,8 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
     let mut s = LiveState::new(8, 4, DashMode::Weave, now);
     let mut buf = Vec::new();
     assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
-    assert_eq!(s.last_lines.len(), 4);
-    assert!(s.cursor_hidden);
+    assert_eq!(s.frame.last_lines.len(), 4);
+    assert!(s.frame.cursor_hidden);
     let first = String::from_utf8(buf.clone()).unwrap();
     assert!(first.starts_with("\x1b[?2026h\x1b[?25l"), "{first:?}");
     assert!(first.ends_with("\x1b[K\x1b[?2026l"), "{first:?}");
@@ -101,7 +101,7 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
     }
     buf.clear();
     assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
-    assert_eq!(s.last_lines.len(), 8);
+    assert_eq!(s.frame.last_lines.len(), 8);
     let grow = String::from_utf8(buf.clone()).unwrap();
     assert!(grow.starts_with("\x1b[?2026h\x1b[3A\r"), "{grow:?}");
     assert!(grow.ends_with("\x1b[K\x1b[?2026l"), "{grow:?}");
@@ -121,7 +121,7 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
     }
     buf.clear();
     assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
-    assert_eq!(s.last_lines.len(), 5);
+    assert_eq!(s.frame.last_lines.len(), 5);
     let shrink = String::from_utf8(buf.clone()).unwrap();
     assert!(shrink.starts_with("\x1b[?2026h\x1b[7A\r"), "{shrink:?}");
     assert!(shrink.ends_with("\x1b[K\x1b[J\x1b[?2026l"), "{shrink:?}");
@@ -129,7 +129,7 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
     assert_eq!(shrink.matches('\n').count(), 4);
 
     // Atomic permanent milestone + shrink 8 -> 5 emits \x1b[J ONLY after the new last line.
-    s.last_lines = vec!["old".into(); 8];
+    s.frame.last_lines = vec!["old".into(); 8];
     buf.clear();
     emit_line_and_draw(
         &mut buf,
@@ -139,7 +139,7 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
         PLAIN,
         80,
     );
-    assert_eq!(s.last_lines.len(), 5);
+    assert_eq!(s.frame.last_lines.len(), 5);
     let mile_shrink = String::from_utf8(buf.clone()).unwrap();
     assert!(
         mile_shrink.starts_with("\x1b[?2026h\x1b[7A\r>>> built    a/d-1 (1.0 s)\x1b[K\n"),
@@ -168,7 +168,7 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
         PLAIN,
         80,
     );
-    assert_eq!(s.last_lines.len(), 4);
+    assert_eq!(s.frame.last_lines.len(), 4);
     let mile = String::from_utf8(buf.clone()).unwrap();
     assert!(
         mile.starts_with("\x1b[?2026h\x1b[4A\r>>> built    a/e-1 (1.0 s)\x1b[K\n"),
@@ -180,10 +180,10 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
 
     // Clear restores cursor (\x1b[?25h) inside synchronized output; 1-line never emits \x1b[0A.
     buf.clear();
-    s.last_lines = vec!["single".into()];
+    s.frame.last_lines = vec!["single".into()];
     clear_dashboard(&mut buf, &mut s);
-    assert!(s.last_lines.is_empty());
-    assert!(!s.cursor_hidden);
+    assert!(s.frame.last_lines.is_empty());
+    assert!(!s.frame.cursor_hidden);
     assert_eq!(
         String::from_utf8(buf.clone()).unwrap(),
         "\x1b[?2026h\r\x1b[J\x1b[?25h\x1b[?2026l"
@@ -830,7 +830,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     let mut s = LiveState::new(1, 2, DashMode::Weave, now);
     let mut buf = Vec::new();
     assert!(draw_dashboard(&mut buf, &mut s, now, PLAIN, 80));
-    assert_eq!(s.last_lines.len(), 4);
+    assert_eq!(s.frame.last_lines.len(), 4);
     buf.clear();
     emit_line_and_draw(&mut buf, &mut s, &plain, now, PLAIN, 80);
     let out = String::from_utf8(buf).unwrap();
@@ -844,7 +844,7 @@ fn multiline_elog_notices_and_world_record_render_cleanly_in_plain_ansi_and_tty(
     );
     assert!(out.ends_with("\x1b[K\x1b[?2026l"), "{out:?}");
     assert!(!out.contains("\x1b[0A"), "{out:?}");
-    assert_eq!(s.last_lines.len(), 4);
+    assert_eq!(s.frame.last_lines.len(), 4);
 }
 
 #[test]

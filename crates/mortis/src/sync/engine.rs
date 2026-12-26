@@ -21,11 +21,10 @@ use super::proc::{ActiveProcessRegistry, SyncCtx};
 use super::rsync::{RsyncStrategy, select_rsync_strategy, sync_emaint, sync_rsync};
 use crate::args::Verbosity;
 use crate::output::Style;
+use crate::startup::{race_term_signal, register_term_signals, term_signal_exit_code};
 
 /// Exit code for `SIGINT` interruption (`128 + 2`).
 const EXIT_SIGINT: u8 = 130;
-/// Exit code for `SIGTERM` interruption (`128 + 15`).
-const EXIT_SIGTERM: u8 = 143;
 
 /// Internal backend result prior to `repo.postsync.d` execution.
 #[derive(Debug)]
@@ -339,10 +338,7 @@ async fn run_parallel_with_signals(
     jobs: usize,
     verbosity: Verbosity,
 ) -> ParallelOutcome {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut sigint = signal(SignalKind::interrupt()).ok();
-    let mut sigterm = signal(SignalKind::terminate()).ok();
+    let sigs = register_term_signals();
 
     let sem = Arc::new(Semaphore::new(jobs));
     let mut handles = Vec::with_capacity(selected.len());
@@ -386,25 +382,7 @@ async fn run_parallel_with_signals(
     };
 
     let mut wait_all = std::pin::pin!(wait_all);
-    let raced = std::future::poll_fn(|cx| {
-        if let std::task::Poll::Ready(results) = wait_all.as_mut().poll(cx) {
-            return std::task::Poll::Ready(Ok(results));
-        }
-        if let Some(s) = sigint.as_mut()
-            && s.poll_recv(cx).is_ready()
-        {
-            return std::task::Poll::Ready(Err(("SIGINT", EXIT_SIGINT)));
-        }
-        if let Some(s) = sigterm.as_mut()
-            && s.poll_recv(cx).is_ready()
-        {
-            return std::task::Poll::Ready(Err(("SIGTERM", EXIT_SIGTERM)));
-        }
-        std::task::Poll::Pending
-    })
-    .await;
-
-    match raced {
+    match race_term_signal(wait_all.as_mut(), sigs).await {
         Ok(results) => {
             if let Some(code) = procs.signal_exit_code() {
                 let signal_name = if code == EXIT_SIGINT {
@@ -417,7 +395,8 @@ async fn run_parallel_with_signals(
                 ParallelOutcome::Done(results)
             }
         }
-        Err((signal_name, code)) => {
+        Err(signal_name) => {
+            let code = term_signal_exit_code(signal_name);
             procs.terminate_all_gracefully(code).await;
             // Reap tasks briefly after child process groups have been killed.
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), wait_all).await;

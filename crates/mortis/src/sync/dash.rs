@@ -6,7 +6,6 @@
 //! ANSI CSI (`\x1b[`) or OSC (`\x1b]`) escape bytes are emitted anywhere.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -16,14 +15,12 @@ use mortis_plan::{RepoSyncResult, RepoSyncStatus, SyncReport};
 
 use crate::args::Verbosity;
 use crate::output::{ColorChoice, Style, stderr_interactive_ansi};
-use crate::term::{OscProgress, clip_ansi, osc_progress, osc_reset_all, osc_title, visible_len};
+use crate::term::{
+    AnsiFrame, OscProgress, capped_visible_count, clip_ansi, format_secs_short, more_tree_line,
+    render_progress_bar, tree_branch, visible_len,
+};
 use crate::weave_dash::{term_cols, term_max_rows};
 
-/// DEC Synchronized Output start/end markers and cursor toggles.
-const SYNC_START: &str = "\x1b[?2026h";
-const SYNC_END: &str = "\x1b[?2026l";
-const CURSOR_HIDE: &str = "\x1b[?25l";
-const CURSOR_SHOW: &str = "\x1b[?25h";
 /// Progress bar width in display columns.
 const BAR_WIDTH: usize = 16;
 /// Background ticker interval for smooth elapsed timers.
@@ -57,16 +54,8 @@ pub(crate) struct SyncDashState {
     pub(crate) started_at: Instant,
     /// Active repositories keyed by deterministic selection index.
     pub(crate) active: BTreeMap<usize, ActiveRepo>,
-    /// Previously drawn lines for synchronized in-place redraw.
-    pub(crate) last_lines: Vec<String>,
-    /// Whether cursor is currently hidden.
-    pub(crate) cursor_hidden: bool,
-    /// Whether `OSC 9;4` and `OSC 0` sequences should be emitted.
-    pub(crate) osc_enabled: bool,
-    /// Last emitted `OSC 9;4` state (deduplication).
-    pub(crate) last_osc_progress: Option<OscProgress>,
-    /// Last emitted `OSC 0` title (deduplication).
-    pub(crate) last_osc_title: String,
+    /// Shared synchronized ANSI/OSC frame state.
+    pub(crate) frame: AnsiFrame,
     /// True once dashboard has been permanently closed.
     pub(crate) closed: bool,
 }
@@ -81,11 +70,7 @@ impl SyncDashState {
             max_rows: None,
             started_at: now,
             active: BTreeMap::new(),
-            last_lines: Vec::new(),
-            cursor_hidden: false,
-            osc_enabled,
-            last_osc_progress: None,
-            last_osc_title: String::new(),
+            frame: AnsiFrame::new(osc_enabled),
             closed: false,
         }
     }
@@ -163,11 +148,7 @@ pub(crate) fn sync_dashboard_lines(
 
     let done = s.done.min(s.total);
     let filled = (done * BAR_WIDTH).checked_div(s.total).unwrap_or(0);
-    let bar = format!(
-        "[{}{}]",
-        style.paint("32;1", &"█".repeat(filled.min(BAR_WIDTH))),
-        style.paint("2", &"░".repeat(BAR_WIDTH.saturating_sub(filled)))
-    );
+    let bar = render_progress_bar(filled, BAR_WIDTH, style);
     let elapsed = format_secs_short(now.saturating_duration_since(s.started_at));
     let mut header = format!(
         "{} {bar} {}  {}  {}",
@@ -187,13 +168,7 @@ pub(crate) fn sync_dashboard_lines(
     let child_budget = s.max_rows.map_or(usize::MAX, |cap| cap.saturating_sub(1));
     if !s.active.is_empty() && child_budget > 0 {
         let total_active = s.active.len();
-        let show_count = if total_active <= child_budget {
-            total_active
-        } else if child_budget == 1 {
-            0
-        } else {
-            child_budget - 1
-        };
+        let show_count = capped_visible_count(total_active, child_budget);
         let shown: Vec<&ActiveRepo> = s.active.values().take(show_count).collect();
         let extra = total_active.saturating_sub(shown.len());
 
@@ -211,7 +186,7 @@ pub(crate) fn sync_dashboard_lines(
 
         for (idx, (repo, label)) in shown.iter().zip(&labels).enumerate() {
             let is_last = extra == 0 && idx + 1 == shown.len();
-            let branch = style.paint("2", if is_last { "  └─ " } else { "  ├─ " });
+            let branch = tree_branch(is_last, style);
             let l_pad = " ".repeat(label_w.saturating_sub(visible_len(label)) + 2);
             let s_pad = " ".repeat(stage_w.saturating_sub(repo.stage.len()) + 2);
             let item_elapsed = format_secs_short(now.saturating_duration_since(repo.started_at));
@@ -225,11 +200,7 @@ pub(crate) fn sync_dashboard_lines(
         }
 
         if extra > 0 {
-            let branch = style.paint("2", "  └─ ");
-            out.push(clip_ansi(
-                &format!("{branch}{}", style.paint("2", &format!("+{extra} more"))),
-                limit,
-            ));
+            out.push(more_tree_line(extra, style, limit));
         }
     }
 
@@ -237,14 +208,6 @@ pub(crate) fn sync_dashboard_lines(
         out.truncate(cap.max(1));
     }
     out
-}
-
-fn push_rewind(buf: &mut String, prev: usize) {
-    if prev > 1 {
-        let _ = write!(buf, "\x1b[{}A\r", prev - 1);
-    } else if prev == 1 {
-        buf.push('\r');
-    }
 }
 
 /// Redraws the live sync dashboard in-place inside a single atomic synchronized
@@ -257,73 +220,14 @@ pub(crate) fn draw_sync_dashboard(
     cols: usize,
 ) -> bool {
     let lines = sync_dashboard_lines(s, now, style, cols);
-    if !s.last_lines.is_empty() && lines == s.last_lines {
-        return false;
-    }
-    let prev = s.last_lines.len();
-    let mut buf = String::with_capacity(512);
-    buf.push_str(SYNC_START);
-    if !s.cursor_hidden {
-        buf.push_str(CURSOR_HIDE);
-        s.cursor_hidden = true;
-    }
-    push_rewind(&mut buf, prev);
-    for (i, line) in lines.iter().enumerate() {
-        if i > 0 {
-            buf.push('\n');
-        }
-        buf.push_str(line);
-        buf.push_str("\x1b[K");
-    }
-    if lines.len() < prev {
-        buf.push_str("\x1b[J");
-    }
-    if s.osc_enabled {
-        let prog = s.osc_progress_state();
-        if s.last_osc_progress != Some(prog) {
-            buf.push_str(&osc_progress(prog));
-            s.last_osc_progress = Some(prog);
-        }
-        let title = s.osc_title_text();
-        if s.last_osc_title != title {
-            buf.push_str(&osc_title(&title));
-            s.last_osc_title = title;
-        }
-    }
-    buf.push_str(SYNC_END);
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
-    s.last_lines = lines;
-    true
+    let osc = (s.osc_progress_state(), s.osc_title_text());
+    s.frame.draw(out, lines, || osc)
 }
 
 /// Erases any rendered live sync dashboard, restores cursor visibility, and
 /// emits `osc_reset_all()` in one atomic synchronized write.
 pub(crate) fn clear_sync_dashboard(out: &mut impl Write, s: &mut SyncDashState) {
-    let prev = s.last_lines.len();
-    let has_osc = s.osc_enabled && (s.last_osc_progress.is_some() || !s.last_osc_title.is_empty());
-    if prev == 0 && !s.cursor_hidden && !has_osc {
-        return;
-    }
-    let mut buf = String::with_capacity(96);
-    buf.push_str(SYNC_START);
-    if prev > 0 {
-        push_rewind(&mut buf, prev);
-        buf.push_str("\x1b[J");
-        s.last_lines.clear();
-    }
-    if s.cursor_hidden {
-        buf.push_str(CURSOR_SHOW);
-        s.cursor_hidden = false;
-    }
-    if has_osc {
-        buf.push_str(&osc_reset_all());
-        s.last_osc_progress = None;
-        s.last_osc_title.clear();
-    }
-    buf.push_str(SYNC_END);
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
+    s.frame.clear(out);
 }
 
 /// Live sync dashboard controller shared across parallel repo worker tasks.
@@ -631,17 +535,6 @@ pub(crate) fn write_sync_human(
 ) -> Result<(), String> {
     let text = format_sync_summary(report, verbosity, style);
     writeln!(out, "{text}").map_err(|e| format!("writing sync summary: {e}"))
-}
-
-fn format_secs_short(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs >= 3600 {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else if secs >= 60 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{secs}s")
-    }
 }
 
 fn format_ms(ms: u64) -> String {

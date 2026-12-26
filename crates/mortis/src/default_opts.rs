@@ -6,10 +6,10 @@
 //! inherited `--ask` is automatically suppressed under `--dry-run`, `-p`,
 //! `--json`, `--ndjson`, or explicit `--ask=n`.
 
-use mortis_plan::{DepcleanRequest, ExecOptions, ResolveRequest};
+use mortis_plan::{ExecOptions, ResolveRequest};
 use mortis_store::config::PortageConfig;
 
-use crate::args::{Output, PruneArgs, ResolveArgs, Verbosity, WeaveArgs};
+use crate::args::{DeselectArgs, Output, PruneArgs, ResolveArgs, Verbosity, WeaveArgs};
 use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
 use crate::output::ColorChoice;
 
@@ -200,112 +200,31 @@ pub(crate) fn apply_display_defaults(
     apply_tokens(&tokens, &mut dst, Output::Human, explicit);
 }
 
-/// Applies solver + display defaults from `EMERGE_DEFAULT_OPTS` (`resolve`, native `fetch`).
-pub(crate) fn apply_solver_defaults(
-    config: &PortageConfig,
-    req: &mut ResolveRequest,
-    verbosity: &mut Verbosity,
-    color: &mut ColorChoice,
-    explicit: &ExplicitFlags,
-) {
-    if explicit.ignore_default_opts {
+/// Applies `--ask`, `--verbose`/`--quiet`, and `--color` defaults from
+/// `EMERGE_DEFAULT_OPTS` for standalone `mortis --deselect`, suppressing
+/// inherited `--ask` under `--dry-run` or `--json`.
+pub(crate) fn apply_deselect_defaults(config: &PortageConfig, args: &mut DeselectArgs) {
+    if args.explicit.ignore_default_opts {
         return;
     }
+    let output = if args.json {
+        Output::Json
+    } else {
+        Output::Human
+    };
     let tokens = config_tokens(config);
-    let mut dst = ApplyTargets {
-        req,
-        exec: None,
-        autounmask: None,
-        ask: None,
-        verbosity: Some(verbosity),
-        color: Some(color),
-    };
-    apply_tokens(&tokens, &mut dst, Output::Human, explicit);
-}
-
-/// Applies prune-safe defaults from `EMERGE_DEFAULT_OPTS` (`--ask`,
-/// `--with-bdeps`, `--dynamic-deps`, `--keep-going`, `--verbose`/`--quiet`,
-/// `--color`). Leaves `req.with_bdeps` as `None` when unspecified so depclean
-/// uses Portage's `true` default.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_prune_defaults(
-    config: &PortageConfig,
-    req: &mut DepcleanRequest,
-    dry_run: bool,
-    keep_going: &mut bool,
-    ask: &mut bool,
-    verbosity: &mut Verbosity,
-    color: &mut ColorChoice,
-    output: Output,
-    explicit: &ExplicitFlags,
-) {
-    if explicit.ignore_default_opts {
-        return;
-    }
-    let tokens = config_tokens(config);
-    let mut tmp_req = ResolveRequest {
-        dynamic_deps: req.dynamic_deps,
-        ..ResolveRequest::default()
-    };
-    let mut tmp_exec = ExecOptions {
-        dry_run,
-        keep_going: *keep_going,
-        ..ExecOptions::default()
-    };
+    let mut tmp_req = ResolveRequest::default();
     let mut dst = ApplyTargets {
         req: &mut tmp_req,
-        exec: Some(&mut tmp_exec),
+        exec: None,
         autounmask: None,
-        ask: Some(ask),
-        verbosity: Some(verbosity),
-        color: Some(color),
+        ask: Some(&mut args.ask),
+        verbosity: Some(&mut args.verbosity),
+        color: Some(&mut args.color),
     };
-    apply_tokens(&tokens, &mut dst, output, explicit);
-    if !explicit.with_bdeps && tmp_req.with_bdeps.is_some() {
-        req.with_bdeps = tmp_req.with_bdeps;
-    }
-    if !explicit.dynamic_deps {
-        req.dynamic_deps = tmp_req.dynamic_deps;
-    }
-    if !explicit.keep_going {
-        *keep_going = tmp_exec.keep_going;
-    }
-    if dry_run || output != Output::Human {
-        *ask = false;
-    }
-}
-
-/// Applies solver + execution + autounmask + display defaults from
-/// `EMERGE_DEFAULT_OPTS` (`weave`, `upgrade`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_weave_defaults(
-    config: &PortageConfig,
-    req: &mut ResolveRequest,
-    exec: &mut ExecOptions,
-    autounmask: &mut AutounmaskOptions,
-    pretend: bool,
-    ask: &mut bool,
-    verbosity: &mut Verbosity,
-    color: &mut ColorChoice,
-    output: Output,
-    explicit: &ExplicitFlags,
-) {
-    if explicit.ignore_default_opts {
-        return;
-    }
-    let tokens = config_tokens(config);
-    let mut dst = ApplyTargets {
-        req,
-        exec: Some(exec),
-        autounmask: Some(autounmask),
-        ask: Some(ask),
-        verbosity: Some(verbosity),
-        color: Some(color),
-    };
-    apply_tokens(&tokens, &mut dst, output, explicit);
-    exec.oneshot = req.oneshot;
-    if pretend || exec.dry_run || output != Output::Human {
-        *ask = false;
+    apply_tokens(&tokens, &mut dst, output, &args.explicit);
+    if args.dry_run || output != Output::Human {
+        args.ask = false;
     }
 }
 
@@ -320,18 +239,22 @@ pub(crate) fn replay_weave_defaults(
 ) -> WeaveArgs {
     let mut out = baseline.clone();
     let effective_pretend = out.pretend || preflight_downgraded_pretend;
-    apply_weave_defaults(
-        config,
-        &mut out.request,
-        &mut out.exec,
-        &mut out.autounmask,
-        effective_pretend,
-        &mut out.ask,
-        &mut out.verbosity,
-        &mut out.color,
-        out.output,
-        &out.explicit,
-    );
+    if !out.explicit.ignore_default_opts {
+        let tokens = config_tokens(config);
+        let mut dst = ApplyTargets {
+            req: &mut out.request,
+            exec: Some(&mut out.exec),
+            autounmask: Some(&mut out.autounmask),
+            ask: Some(&mut out.ask),
+            verbosity: Some(&mut out.verbosity),
+            color: Some(&mut out.color),
+        };
+        apply_tokens(&tokens, &mut dst, out.output, &out.explicit);
+        out.exec.oneshot = out.request.oneshot;
+        if effective_pretend || out.exec.dry_run || out.output != Output::Human {
+            out.ask = false;
+        }
+    }
     if preflight_downgraded_pretend {
         out.pretend = true;
         out.ask = false;
@@ -339,9 +262,12 @@ pub(crate) fn replay_weave_defaults(
     out
 }
 
-/// Idempotently replays `EMERGE_DEFAULT_OPTS` onto a fresh clone of the
-/// untouched pristine [`PruneArgs`] snapshot, preserving explicit CLI flags
-/// and any interactive non-root `--pretend` downgrade chosen during preflight.
+/// Idempotently replays prune-safe `EMERGE_DEFAULT_OPTS` (`--ask`,
+/// `--with-bdeps`, `--dynamic-deps`, `--keep-going`, `--verbose`/`--quiet`,
+/// `--color`) onto a fresh clone of the untouched pristine [`PruneArgs`]
+/// snapshot, preserving explicit CLI flags and any interactive non-root
+/// `--pretend` downgrade chosen during preflight. Leaves `req.with_bdeps` as
+/// `None` when unspecified so depclean uses Portage's `true` default.
 pub(crate) fn replay_prune_defaults(
     baseline: &PruneArgs,
     config: &PortageConfig,
@@ -349,17 +275,39 @@ pub(crate) fn replay_prune_defaults(
 ) -> PruneArgs {
     let mut out = baseline.clone();
     let effective_dry_run = out.dry_run || preflight_downgraded_pretend;
-    apply_prune_defaults(
-        config,
-        &mut out.request,
-        effective_dry_run,
-        &mut out.keep_going,
-        &mut out.ask,
-        &mut out.verbosity,
-        &mut out.color,
-        out.output,
-        &out.explicit,
-    );
+    if !out.explicit.ignore_default_opts {
+        let tokens = config_tokens(config);
+        let mut tmp_req = ResolveRequest {
+            dynamic_deps: out.request.dynamic_deps,
+            ..ResolveRequest::default()
+        };
+        let mut tmp_exec = ExecOptions {
+            dry_run: effective_dry_run,
+            keep_going: out.keep_going,
+            ..ExecOptions::default()
+        };
+        let mut dst = ApplyTargets {
+            req: &mut tmp_req,
+            exec: Some(&mut tmp_exec),
+            autounmask: None,
+            ask: Some(&mut out.ask),
+            verbosity: Some(&mut out.verbosity),
+            color: Some(&mut out.color),
+        };
+        apply_tokens(&tokens, &mut dst, out.output, &out.explicit);
+        if !out.explicit.with_bdeps && tmp_req.with_bdeps.is_some() {
+            out.request.with_bdeps = tmp_req.with_bdeps;
+        }
+        if !out.explicit.dynamic_deps {
+            out.request.dynamic_deps = tmp_req.dynamic_deps;
+        }
+        if !out.explicit.keep_going {
+            out.keep_going = tmp_exec.keep_going;
+        }
+        if effective_dry_run || out.output != Output::Human {
+            out.ask = false;
+        }
+    }
     if preflight_downgraded_pretend {
         out.dry_run = true;
         out.ask = false;
@@ -374,18 +322,19 @@ pub(crate) fn replay_resolve_defaults(
     config: &PortageConfig,
 ) -> ResolveArgs {
     let mut out = baseline.clone();
-    apply_solver_defaults(
+    (out.request, out.verbosity, out.color) = replay_solver_defaults(
+        &baseline.request,
+        baseline.verbosity,
+        baseline.color,
+        &baseline.explicit,
         config,
-        &mut out.request,
-        &mut out.verbosity,
-        &mut out.color,
-        &out.explicit,
     );
     out
 }
 
-/// Idempotently replays `EMERGE_DEFAULT_OPTS` onto a fresh clone of a pristine
-/// native-fetch `(ResolveRequest, Verbosity, ColorChoice)` baseline.
+/// Idempotently replays solver + display defaults from `EMERGE_DEFAULT_OPTS`
+/// onto a fresh clone of a pristine `(ResolveRequest, Verbosity, ColorChoice)`
+/// baseline (`resolve`, native `fetch`).
 pub(crate) fn replay_solver_defaults(
     baseline_req: &ResolveRequest,
     baseline_verbosity: Verbosity,
@@ -396,7 +345,18 @@ pub(crate) fn replay_solver_defaults(
     let mut req = baseline_req.clone();
     let mut verbosity = baseline_verbosity;
     let mut color = baseline_color;
-    apply_solver_defaults(config, &mut req, &mut verbosity, &mut color, explicit);
+    if !explicit.ignore_default_opts {
+        let tokens = config_tokens(config);
+        let mut dst = ApplyTargets {
+            req: &mut req,
+            exec: None,
+            autounmask: None,
+            ask: None,
+            verbosity: Some(&mut verbosity),
+            color: Some(&mut color),
+        };
+        apply_tokens(&tokens, &mut dst, Output::Human, explicit);
+    }
     (req, verbosity, color)
 }
 

@@ -95,39 +95,83 @@ pub(crate) fn has_depclean_flag_str(tokens: &[String]) -> bool {
     scan_flag(tokens.iter().map(|s| Some(s.as_str())), is_depclean_tok)
 }
 
+/// Classification of a single token in an emerge-style argv stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScannedToken {
+    /// `--` separator (all subsequent tokens are positional).
+    DoubleDash,
+    /// Option flag (`-...`) before `--`.
+    Flag,
+    /// Separate value argument consumed by the preceding flag.
+    FlagValue,
+    /// Positional target token (or any token after `--`).
+    Positional,
+}
+
+/// Stateful scanner for emerge-style top-level flags and positional targets,
+/// handling `--`, separate-value flags, and optional numeric arguments after
+/// bare `-j`/`--jobs`.
+#[derive(Debug, Default)]
+pub(crate) struct FlagTokenScanner {
+    after_dd: bool,
+    skip_next: bool,
+    skip_next_if_digits: bool,
+}
+
+impl FlagTokenScanner {
+    /// Classifies the next token in the argv stream.
+    pub(crate) fn classify(&mut self, tok: Option<&str>) -> ScannedToken {
+        if self.after_dd {
+            return ScannedToken::Positional;
+        }
+        if self.skip_next {
+            self.skip_next = false;
+            return ScannedToken::FlagValue;
+        }
+        let Some(tok) = tok else {
+            self.skip_next_if_digits = false;
+            return ScannedToken::Positional;
+        };
+        if self.skip_next_if_digits {
+            self.skip_next_if_digits = false;
+            if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+                return ScannedToken::FlagValue;
+            }
+        }
+        if tok == "--" {
+            self.after_dd = true;
+            return ScannedToken::DoubleDash;
+        }
+        if tok.starts_with('-') {
+            if matches!(tok, "-j" | "--jobs") {
+                self.skip_next_if_digits = true;
+            } else if takes_separate_value(tok) {
+                self.skip_next = true;
+            }
+            return ScannedToken::Flag;
+        }
+        ScannedToken::Positional
+    }
+}
+
 /// Scans top-level flag tokens up to `--`, skipping separate-value option
 /// arguments (and skipping numeric args after bare `-j`/`--jobs`).
 pub(crate) fn scan_flag<'a>(
     tokens: impl IntoIterator<Item = Option<&'a str>>,
     pred: impl Fn(&str) -> bool,
 ) -> bool {
-    let mut skip_next = false;
-    let mut skip_next_if_digits = false;
+    let mut scanner = FlagTokenScanner::default();
     for raw in tokens {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let Some(tok) = raw else {
-            skip_next_if_digits = false;
-            continue;
-        };
-        if skip_next_if_digits {
-            skip_next_if_digits = false;
-            if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
+        match scanner.classify(raw) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag | ScannedToken::Positional => {
+                if let Some(tok) = raw
+                    && pred(tok)
+                {
+                    return true;
+                }
             }
-        }
-        if tok == "--" {
-            break;
-        }
-        if pred(tok) {
-            return true;
-        }
-        if matches!(tok, "-j" | "--jobs") {
-            skip_next_if_digits = true;
-        } else if takes_separate_value(tok) {
-            skip_next = true;
+            ScannedToken::FlagValue => {}
         }
     }
     false
@@ -168,6 +212,7 @@ fn takes_separate_value(tok: &str) -> bool {
             | "--binpkg-respect-use"
             | "--fetch-jobs"
             | "--per-host"
+            | "--backtrack"
             | "--load-average"
             | "-l"
     )

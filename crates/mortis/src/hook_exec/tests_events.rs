@@ -418,13 +418,8 @@ print(json.dumps({"ok": True}))
     )
     .unwrap_err();
     let gpid = trigger.join().unwrap();
-    assert_eq!(
-        err,
-        HookRunError::Cancelled {
-            signal: CancelSignal::SigInt,
-            exit_code: 130
-        }
-    );
+    assert_eq!(err, HookRunError::Cancelled(CancelSignal::SigInt));
+    assert_eq!(CancelSignal::SigInt.exit_code(), 130);
     assert!(!second_marker.exists());
     assert!(wait_until_dead(gpid, Duration::from_secs(3)));
 

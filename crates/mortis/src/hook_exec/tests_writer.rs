@@ -162,7 +162,7 @@ fn zz_mortis_flat_file_symlink_preservation_dangling_and_root_security() {
     .unwrap_err();
     assert!(err.contains("dangling or inaccessible"), "{err}");
 
-    // 5. Enforcing root security rejects `/tmp`-rooted symlink target.
+    // 5. Enforcing root security rejects `/tmp`-rooted symlink file AND symlink directory targets.
     let sec_err = write_builtin_zz_mortis_with_security(
         tmp.path(),
         &[ConfigChange::Use {
@@ -174,6 +174,21 @@ fn zz_mortis_flat_file_symlink_preservation_dangling_and_root_security() {
     )
     .unwrap_err();
     assert!(sec_err.contains("unsafe symlink target"), "{sec_err}");
+
+    let dir_sec_err = write_builtin_zz_mortis_with_security(
+        tmp.path(),
+        &[ConfigChange::License {
+            atom: "=app-misc/sec-1.0".into(),
+            licenses: vec!["PROPRIETARY".into()],
+            reason: None,
+        }],
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        dir_sec_err.contains("unsafe symlink directory"),
+        "{dir_sec_err}"
+    );
 }
 
 #[test]
@@ -346,6 +361,7 @@ fn config_writer_fail_closed_never_falls_back_and_refreshes_auto_stamp() {
         )],
         warnings: Vec::new(),
     };
+    err_buf.clear();
     let res_warn = apply_config_changes_with(
         &warn_disc,
         &ctx,
@@ -355,10 +371,12 @@ fn config_writer_fail_closed_never_falls_back_and_refreshes_auto_stamp() {
         ExecLimits::DEFAULT,
         CancelSource::OsSignals,
     );
-    assert!(matches!(
-        res_warn,
-        ConfigWriteOutcome::WarnedNoFallback { ref hook, .. } if hook == "ext-writer"
-    ));
+    assert_eq!(res_warn, ConfigWriteOutcome::WarnedNoFallback);
+    let warn_err = String::from_utf8(err_buf.clone()).unwrap();
+    assert!(
+        warn_err.contains("ext-writer") && warn_err.contains("denied"),
+        "{warn_err}"
+    );
     assert!(
         !tmp.path()
             .join("etc/portage/package.accept_keywords")

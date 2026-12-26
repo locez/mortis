@@ -43,13 +43,7 @@ pub(crate) enum HookRunError {
     },
     /// External `SIGINT` / `SIGTERM` received and forwarded to the hook process
     /// group. ALWAYS overrides `on_error`.
-    Cancelled {
-        /// External signal received.
-        #[cfg_attr(not(test), allow(dead_code))]
-        signal: CancelSignal,
-        /// Standard exit code (`130` or `143`).
-        exit_code: u8,
-    },
+    Cancelled(CancelSignal),
 }
 
 /// Outcome of executing subscribed `pre-resolve` hooks (`docs/HOOKS.md` §2.3 & §3.4.1).
@@ -373,10 +367,7 @@ pub(crate) fn run_pre_resolve_with(
             }
             Err(InvokeError::Cancelled(sig)) => {
                 write_cancel_diag(&hook.name, HookEvent::PreResolve, sig, style, err_out);
-                return Err(HookRunError::Cancelled {
-                    signal: sig,
-                    exit_code: sig.exit_code(),
-                });
+                return Err(HookRunError::Cancelled(sig));
             }
             Err(InvokeError::Failed(fail)) => {
                 write_hook_failure_diag(
@@ -535,10 +526,7 @@ pub(crate) fn run_post_event_with(
             }
             Err(InvokeError::Cancelled(sig)) => {
                 write_cancel_diag(&hook.name, event, sig, style, err_out);
-                return Err(HookRunError::Cancelled {
-                    signal: sig,
-                    exit_code: sig.exit_code(),
-                });
+                return Err(HookRunError::Cancelled(sig));
             }
             Err(InvokeError::Failed(fail)) => {
                 outcome.executed += 1;

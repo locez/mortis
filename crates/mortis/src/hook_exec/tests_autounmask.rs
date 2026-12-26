@@ -161,7 +161,7 @@ fn autounmask_stagnation_detection_and_cumulative_json_ndjson_state() {
     );
     assert!(matches!(
         res_json.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     let plan = ResolvePlan::from_json(&out_json).unwrap();
     assert!(plan.autounmask_applied);
@@ -194,7 +194,7 @@ fn autounmask_stagnation_detection_and_cumulative_json_ndjson_state() {
     );
     assert!(matches!(
         res_nd.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     let lines: Vec<serde_json::Value> = out_nd
         .lines()
@@ -256,7 +256,7 @@ fn autounmask_eight_round_cap_stops_cleanly_with_cumulative_state() {
     );
     assert!(matches!(
         res.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     let plan = ResolvePlan::from_json(&out_s).unwrap();
     assert!(!plan.is_resolved());
@@ -310,7 +310,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
     );
     assert!(matches!(
         r1.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     assert!(err1.contains("pass --autounmask-write to apply"), "{err1}");
     assert!(
@@ -362,7 +362,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
     );
     assert!(matches!(
         r3.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     assert!(err3.contains("LICENSE NOTICE"), "{err3}");
     assert!(err3.contains("LICENSE ALTERNATIVES"), "{err3}");
@@ -399,7 +399,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
     );
     assert!(matches!(
         r4.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     assert_eq!(out4.lines().count(), 1, "{out4}");
     let ev: serde_json::Value = serde_json::from_str(out4.trim()).unwrap();
@@ -460,7 +460,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
     );
     assert!(matches!(
         r6.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     let plan6 = ResolvePlan::from_json(&out6).unwrap();
     assert!(plan6.autounmask_applied);
@@ -496,7 +496,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
     );
     assert!(matches!(
         r1.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     assert!(
         !portage
@@ -526,7 +526,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
     );
     assert!(matches!(
         r2.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     assert!(
         !portage
@@ -557,7 +557,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
     );
     assert!(matches!(
         r3.unwrap(),
-        AutounmaskOutcome::Stop { exit_code: 1, .. }
+        AutounmaskOutcome::Stop { exit_code: 1 }
     ));
     assert!(
         !portage
@@ -603,7 +603,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
         );
         assert!(matches!(
             res.unwrap(),
-            AutounmaskOutcome::Stop { exit_code: 1, .. }
+            AutounmaskOutcome::Stop { exit_code: 1 }
         ));
         assert!(
             !portage

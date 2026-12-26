@@ -14,8 +14,6 @@ use super::proc::SyncCtx;
 /// Outcome of executing `<config_root>/etc/portage/repo.postsync.d/*` for one repo.
 #[derive(Debug, Default)]
 pub(crate) struct PostSyncOutcome {
-    /// Number of executable scripts run.
-    pub(crate) ran: usize,
     /// Verbose lines captured from scripts (shown under `-v`, never on stdout).
     pub(crate) notes: Vec<String>,
     /// Failure diagnostics recorded when any script fails to spawn or exits non-zero.
@@ -94,7 +92,6 @@ pub(crate) async fn run_postsync_hooks(repo: &RepoConfig, ctx: &SyncCtx) -> Post
             || script.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        outcome.ran += 1;
 
         match ctx.run_command(&script, &args, &[], None, true).await {
             Ok(out) => {

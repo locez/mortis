@@ -45,8 +45,8 @@ use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
 use crate::spinner::Spinner;
 use crate::startup::{
-    PreResolvePhase, probe_targets, race_term_signal, register_term_signals, run_pre_resolve_phase,
-    solver_config,
+    ColdStartOutcome, PreResolvePhase, cold_start_readonly, probe_targets, race_term_signal,
+    register_term_signals, run_pre_resolve_phase, solver_config, term_signal_exit_code,
 };
 
 /// Attempts per candidate URL before moving on.
@@ -157,7 +157,7 @@ fn sync_cmd(mut args: SyncArgs) -> Result<u8, String> {
 /// Runs `mortis resolve`; runs read-only `pre-resolve` hooks (with cold-start
 /// recovery), loads Portage config & indexes once, and returns 0 on resolved,
 /// 1 on UNSAT/error.
-fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
+fn resolve(args: ResolveArgs) -> Result<u8, String> {
     let t0 = Instant::now();
     let baseline = args.clone();
     let cfg = solver_config(&args.paths);
@@ -166,37 +166,24 @@ fn resolve(mut args: ResolveArgs) -> Result<u8, String> {
         .inject::<SolverEngine>("resolve")
         .map_err(|e| e.to_string())?;
 
-    let initial_config = wiring::load_portage_config(&cfg);
-    let initial_config_ok = initial_config.is_ok();
-    if let Ok(ref config) = initial_config {
-        args = default_opts::replay_resolve_defaults(&baseline, config);
-    }
-
     let out_mode = if args.json {
         Output::Json
     } else {
         Output::Human
     };
-    let pre_outcome = match run_pre_resolve_phase(
+    let (config, args) = match cold_start_readonly(
         "resolve",
         &cfg,
         args.no_hooks,
         true,
         &baseline.request.targets,
-        initial_config_ok,
         out_mode,
-        args.color,
+        args,
+        |a| a.color,
+        |c| default_opts::replay_resolve_defaults(&baseline, c),
     )? {
-        PreResolvePhase::Continue { outcome, .. } => outcome,
-        PreResolvePhase::Stop(code) => return Ok(code),
-    };
-
-    let config = if pre_outcome.any_changed || !initial_config_ok {
-        let reloaded = wiring::load_portage_config(&cfg)?;
-        args = default_opts::replay_resolve_defaults(&baseline, &reloaded);
-        reloaded
-    } else {
-        initial_config.expect("initial_config_ok was true")
+        ColdStartOutcome::Ready(ready) => (ready.config, ready.args),
+        ColdStartOutcome::Stop(code) => return Ok(code),
     };
 
     let mut spin = Spinner::start(
@@ -278,46 +265,30 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             let baseline_color = args.color;
             let cfg = solver_config(paths);
 
-            let initial_config = wiring::load_portage_config(&cfg);
-            let initial_config_ok = initial_config.is_ok();
-            let mut req = baseline_req.clone();
-            if let Ok(ref config) = initial_config {
-                (req, args.verbosity, args.color) = default_opts::replay_solver_defaults(
-                    &baseline_req,
-                    baseline_verbosity,
-                    baseline_color,
-                    explicit,
-                    config,
-                );
-            }
-
-            let pre_outcome = match run_pre_resolve_phase(
+            let (config, (req, verbosity, color)) = match cold_start_readonly(
                 "fetch",
                 &cfg,
                 args.no_hooks,
                 read_only,
                 &baseline_req.targets,
-                initial_config_ok,
                 args.output,
-                args.color,
+                (baseline_req.clone(), baseline_verbosity, baseline_color),
+                |&(_, _, c)| c,
+                |c| {
+                    default_opts::replay_solver_defaults(
+                        &baseline_req,
+                        baseline_verbosity,
+                        baseline_color,
+                        explicit,
+                        c,
+                    )
+                },
             )? {
-                PreResolvePhase::Continue { outcome, .. } => outcome,
-                PreResolvePhase::Stop(code) => return Ok(code),
+                ColdStartOutcome::Ready(ready) => (ready.config, ready.args),
+                ColdStartOutcome::Stop(code) => return Ok(code),
             };
-
-            let config = if pre_outcome.any_changed || !initial_config_ok {
-                let reloaded = wiring::load_portage_config(&cfg)?;
-                (req, args.verbosity, args.color) = default_opts::replay_solver_defaults(
-                    &baseline_req,
-                    baseline_verbosity,
-                    baseline_color,
-                    explicit,
-                    &reloaded,
-                );
-                reloaded
-            } else {
-                initial_config.expect("initial_config_ok was true")
-            };
+            args.verbosity = verbosity;
+            args.color = color;
 
             let spin_ok = args.output == Output::Human
                 && !args.emit_plan
@@ -403,7 +374,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 let prefix = Style::for_stderr(args.color).paint("33;1", "mortis fetch:");
                 eprintln!("{prefix} {sig} received; cancelled.");
             }
-            return Ok(if sig == "SIGINT" { 130 } else { 143 });
+            return Ok(term_signal_exit_code(sig));
         }
     };
     let emerge_args = match &args.plan {

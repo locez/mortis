@@ -30,9 +30,9 @@ pub(crate) use autounmask::{
     AutounmaskContinue, AutounmaskOptions, AutounmaskOutcome, resolve_with_autounmask,
 };
 pub(crate) use events::{
-    HookRunError, PostPrunePayload, PostWeavePayload, PreResolveOutcome, emit_pre_hook_abort,
-    finish_post_hooks, hooks_disabled, run_post_deselect, run_post_prune, run_post_weave,
-    run_pre_resolve,
+    HookRunError, PostHookOutcome, PostPrunePayload, PostWeavePayload, PreResolveOutcome,
+    emit_pre_hook_abort, finish_post_hooks, hooks_disabled, run_post_deselect, run_post_prune,
+    run_post_weave, run_pre_resolve,
 };
 
 /// Normalized invocation metadata shared across all lifecycle hook events

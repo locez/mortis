@@ -2,7 +2,6 @@
 //! runner with cold-start recovery, `upgrade --sync`, `pre-resolve`,
 //! `--autounmask-write` / `config-writer`, and `post-weave` hook integration.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -10,136 +9,86 @@ use std::time::Instant;
 use mortis_exec::Scheduler;
 use mortis_kernel::Capabilities;
 use mortis_plan::{ActionKind, ExecOptions, ExecReport, ResolvePlan};
-use mortis_solver::{Engine as SolverEngine, SolverData, canonicalize_target};
+use mortis_solver::{Engine as SolverEngine, SolverData};
+use mortis_store::config::PortageConfig;
 
 use crate::args::{CommandKind, Output, Verbosity, WeaveArgs};
-use crate::hook_exec::{AutounmaskOutcome, HookRunError, PostWeavePayload};
+use crate::hook_exec::{AutounmaskOutcome, PostWeavePayload};
 use crate::output::ColorChoice;
 use crate::spinner::Spinner;
 use crate::startup::{
-    PreResolvePhase, canonicalize_hook_targets, effective_eroot, emit_signal_notice,
-    empty_exec_report, register_term_signals, run_pre_resolve_phase, solver_config,
-    wait_term_signal,
+    ColdStartOutcome, WritableStartupArgs, canonicalize_hook_targets, cold_start_writable,
+    emit_signal_notice, empty_exec_report, finish_post_hook_result, register_term_signals,
+    solver_config, wait_term_signal,
 };
 use crate::sync::{DEFAULT_SYNC_JOBS, SyncOptions, run_sync_for_upgrade};
 use crate::weave_dash::DashMode;
 use crate::{default_opts, hook_exec, prompt, resolve_out, weave_out, wiring};
 
+impl WritableStartupArgs for WeaveArgs {
+    fn command_label(&self) -> &'static str {
+        self.invoked_as.label()
+    }
+    fn targets(&self) -> &[String] {
+        &self.request.targets
+    }
+    fn no_hooks(&self) -> bool {
+        self.no_hooks
+    }
+    fn is_read_only(&self) -> bool {
+        self.pretend || self.exec.dry_run
+    }
+    fn preflight_fields(&mut self) -> (&mut bool, &mut bool, Output, bool, ColorChoice) {
+        (
+            &mut self.pretend,
+            &mut self.ask,
+            self.output,
+            self.explicit.ask,
+            self.color,
+        )
+    }
+    fn replay_defaults(
+        baseline: &Self,
+        config: &PortageConfig,
+        preflight_downgraded_pretend: bool,
+    ) -> Self {
+        default_opts::replay_weave_defaults(baseline, config, preflight_downgraded_pretend)
+    }
+}
+
 /// Runs `mortis weave` / `mortis upgrade`: optional `upgrade --sync`,
 /// cold-start `pre-resolve` hooks, native resolve / `--autounmask-write` loop,
 /// optional `--ask` confirmation, pipelined wave execution, and `post-weave`.
-pub(crate) fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
+pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     let t0 = Instant::now();
-    let baseline = args.clone();
     let cfg = solver_config(&args.paths);
 
-    // Best-effort initial PortageConfig load + decoupled write preflight.
-    let initial_config = wiring::load_portage_config(&cfg);
-    let initial_config_ok = initial_config.is_ok();
-    let mut preflight_downgraded_pretend = false;
-    let mut checked_eroot: Option<PathBuf> = None;
-
-    if let Ok(ref config) = initial_config {
-        args = default_opts::replay_weave_defaults(&baseline, config, false);
-        if !args.pretend && !args.exec.dry_run {
-            let eroot = effective_eroot(config);
-            if !prompt::preflight_writable(
-                &eroot.join("var/db/pkg"),
-                &mut args.pretend,
-                &mut args.ask,
-                args.output == Output::Human,
-                args.explicit.ask,
-                args.color,
-            )? {
-                return Ok(1);
-            }
-            if args.pretend {
-                preflight_downgraded_pretend = true;
-            }
-            checked_eroot = Some(eroot);
-        }
-    } else if !args.pretend && !args.exec.dry_run {
-        if !prompt::preflight_writable(
-            &cfg.root.join("var/db/pkg"),
-            &mut args.pretend,
-            &mut args.ask,
-            args.output == Output::Human,
-            args.explicit.ask,
-            args.color,
-        )? {
-            return Ok(1);
-        }
-        if args.pretend {
-            preflight_downgraded_pretend = true;
-        }
-        checked_eroot = Some(cfg.root.clone());
-    }
-
     // Strict pipeline order for `mortis upgrade --sync`:
-    // sync -> pre-resolve -> resolve/autounmask -> weave -> post-weave.
-    if args.sync {
-        let sync_jobs = if args.explicit.jobs {
-            args.exec.jobs
+    // preflight -> sync -> pre-resolve -> resolve/autounmask -> weave -> post-weave.
+    let (config, mut args, discovery, hook_ctx) = match cold_start_writable(&cfg, args, |a| {
+        if !a.sync {
+            return Ok(None);
+        }
+        let sync_jobs = if a.explicit.jobs {
+            a.exec.jobs
         } else {
             DEFAULT_SYNC_JOBS
         };
-        let sync_code = run_sync_for_upgrade(SyncOptions {
+        let code = run_sync_for_upgrade(SyncOptions {
             repos: Vec::new(),
             config_root: cfg.config_root.clone(),
             root: cfg.root.clone(),
             repo_overrides: cfg.repo_overrides.clone(),
             jobs: sync_jobs,
-            dry_run: args.pretend || args.exec.dry_run,
+            dry_run: a.pretend || a.exec.dry_run,
             json: false,
-            verbosity: args.verbosity,
-            color: args.color,
+            verbosity: a.verbosity,
+            color: a.color,
         })?;
-        if sync_code != 0 {
-            return Ok(sync_code);
-        }
-    }
-
-    let read_only = args.pretend || args.exec.dry_run;
-    let (discovery, hook_ctx, pre_outcome) = match run_pre_resolve_phase(
-        args.invoked_as.label(),
-        &cfg,
-        args.no_hooks,
-        read_only,
-        &baseline.request.targets,
-        initial_config_ok,
-        args.output,
-        args.color,
-    )? {
-        PreResolvePhase::Continue {
-            discovery,
-            ctx,
-            outcome,
-        } => (discovery, ctx, outcome),
-        PreResolvePhase::Stop(code) => return Ok(code),
-    };
-
-    let config = if pre_outcome.any_changed || !initial_config_ok {
-        let reloaded = wiring::load_portage_config(&cfg)?;
-        args =
-            default_opts::replay_weave_defaults(&baseline, &reloaded, preflight_downgraded_pretend);
-        if !args.pretend && !args.exec.dry_run {
-            let eroot = effective_eroot(&reloaded);
-            if checked_eroot.as_ref() != Some(&eroot)
-                && !prompt::preflight_writable(
-                    &eroot.join("var/db/pkg"),
-                    &mut args.pretend,
-                    &mut args.ask,
-                    args.output == Output::Human,
-                    args.explicit.ask,
-                    args.color,
-                )?
-            {
-                return Ok(1);
-            }
-        }
-        reloaded
-    } else {
-        initial_config.expect("initial_config_ok was true")
+        Ok((code != 0).then_some(code))
+    })? {
+        ColdStartOutcome::Ready(ready) => (ready.config, ready.args, ready.discovery, ready.ctx),
+        ColdStartOutcome::Stop(code) => return Ok(code),
     };
 
     let read_only = args.pretend || args.exec.dry_run;
@@ -169,8 +118,8 @@ pub(crate) fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
             args.verbosity,
             args.color,
         )? {
-            AutounmaskOutcome::Resolved(plan) => plan,
-            AutounmaskOutcome::Stop { exit_code, .. } => return Ok(exit_code),
+            AutounmaskOutcome::Resolved(plan) => *plan,
+            AutounmaskOutcome::Stop { exit_code } => return Ok(exit_code),
         }
     } else {
         spin.set_message("Resolving dependencies...");
@@ -268,15 +217,11 @@ pub(crate) fn weave_cmd(mut args: WeaveArgs) -> Result<u8, String> {
         return Ok(base_exit);
     }
     let payload = PostWeavePayload::from_report(&report, oneshot, hook_targets);
-    match hook_exec::run_post_weave(&discovery, &hook_ctx, &payload, args.color) {
-        Ok(outcome) => Ok(hook_exec::finish_post_hooks(
-            &outcome,
-            args.output,
-            base_exit,
-        )),
-        Err(HookRunError::Cancelled { exit_code, .. }) => Ok(exit_code),
-        Err(HookRunError::Aborted { .. }) => Ok(if base_exit == 0 { 1 } else { base_exit }),
-    }
+    Ok(finish_post_hook_result(
+        hook_exec::run_post_weave(&discovery, &hook_ctx, &payload, args.color),
+        args.output,
+        base_exit,
+    ))
 }
 
 /// Runs the async execution scheduler with live dashboard & signal handling,
@@ -342,58 +287,8 @@ pub(crate) fn run_scheduler(
 /// (`ripgrep`, `python:3.13`, `mortis-bin::locez`) record canonical `cat/pkg`
 /// entries in `@world`.
 fn explicit_world_targets(data: &SolverData, targets: &[String]) -> Vec<String> {
-    targets
-        .iter()
-        .filter_map(|t| {
-            let trimmed = t.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('@')
-                || matches!(trimmed, "world" | "system")
-            {
-                return None;
-            }
-            Some(canonicalize_target(data, trimmed).unwrap_or_else(|_| trimmed.to_owned()))
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use mortis_solver::SolverConfig;
-
-    use super::*;
-
-    #[test]
-    fn explicit_world_targets_canonicalizes_bare_names_and_skips_sets() {
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portage");
-        let cfg = SolverConfig {
-            config_root: fixture.clone(),
-            root: fixture.clone(),
-            repo_overrides: vec![("test".into(), fixture.join("repo"))],
-        };
-        let (data, _) = SolverEngine::new(cfg).load_data().unwrap();
-        let raw: Vec<String> = [
-            "@world",
-            "world",
-            "system",
-            "delta",
-            "delta:0",
-            "delta::test",
-            "app-misc/alpha",
-        ]
+    canonicalize_hook_targets(data, targets)
         .into_iter()
-        .map(str::to_owned)
-        .collect();
-        let canon = explicit_world_targets(&data, &raw);
-        assert_eq!(
-            canon,
-            [
-                "dev-libs/delta",
-                "dev-libs/delta:0",
-                "dev-libs/delta::test",
-                "app-misc/alpha",
-            ]
-        );
-    }
+        .filter(|t| !t.starts_with('@'))
+        .collect()
 }

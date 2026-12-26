@@ -14,13 +14,36 @@ mod tests;
 #[cfg(test)]
 mod tests_e2e;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use mortis_store::config::RepoConfig;
 
 use crate::args::Verbosity;
 use crate::output::ColorChoice;
 
 /// Default maximum number of repositories synchronized concurrently.
 pub(crate) const DEFAULT_SYNC_JOBS: usize = 4;
+
+/// Default Gentoo release OpenPGP keyring path checked when
+/// `sync-openpgp-key-path` is not explicitly set.
+const DEFAULT_GENTOO_OPENPGP_KEY: &str = "/usr/share/openpgp-keys/gentoo-release.asc";
+
+/// Resolves the OpenPGP keyring path for git signature / gemato MetaManifest
+/// verification, failing clearly if an explicit `sync-openpgp-key-path` is
+/// missing and falling back to [`DEFAULT_GENTOO_OPENPGP_KEY`] when present.
+pub(crate) fn resolve_openpgp_key_path(repo: &RepoConfig) -> Result<Option<PathBuf>, String> {
+    if let Some(explicit) = &repo.sync_openpgp_key_path {
+        if !explicit.is_file() {
+            return Err(format!(
+                "configured sync-openpgp-key-path does not exist: {}",
+                explicit.display()
+            ));
+        }
+        return Ok(Some(explicit.clone()));
+    }
+    let default_key = Path::new(DEFAULT_GENTOO_OPENPGP_KEY);
+    Ok(default_key.is_file().then(|| default_key.to_path_buf()))
+}
 
 /// Configuration options for a `mortis sync` (or `mortis upgrade --sync`) run.
 #[derive(Debug, Clone, PartialEq, Eq)]

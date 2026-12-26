@@ -509,13 +509,8 @@ time.sleep(30)
         .unwrap_err();
         let gpid = trigger.join().unwrap();
 
-        assert_eq!(
-            err,
-            HookRunError::Cancelled {
-                signal: sig,
-                exit_code: expected_code
-            }
-        );
+        assert_eq!(err, HookRunError::Cancelled(sig));
+        assert_eq!(sig.exit_code(), expected_code);
         assert!(wait_until_dead(gpid, Duration::from_secs(3)));
     }
 }

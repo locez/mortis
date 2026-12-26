@@ -11,8 +11,8 @@ use mortis_plan::RepoSyncStatus;
 use mortis_store::config::RepoConfig;
 
 use super::engine::{BackendOutcome, StageReporter};
-use super::git::DEFAULT_GENTOO_OPENPGP_KEY;
 use super::proc::{SyncCtx, resolve_effective_sync_user};
+use super::resolve_openpgp_key_path;
 
 /// Portage-compatible base flags passed to direct `rsync` invocations.
 const RSYNC_BASE_OPTS: [&str; 12] = [
@@ -263,17 +263,8 @@ async fn sync_rsync_direct(
 }
 
 async fn run_gemato_verify(repo: &RepoConfig, ctx: &SyncCtx) -> Result<(), String> {
-    if let Some(explicit) = &repo.sync_openpgp_key_path
-        && !explicit.is_file()
-    {
-        return Err(format!(
-            "configured sync-openpgp-key-path does not exist: {}",
-            explicit.display()
-        ));
-    }
-    let default_key = Path::new(DEFAULT_GENTOO_OPENPGP_KEY);
-    let default_opt = default_key.is_file().then_some(default_key);
-    let args = build_gemato_verify_args(repo, default_opt);
+    let key_path = resolve_openpgp_key_path(repo)?;
+    let args = build_gemato_verify_args(repo, key_path.as_deref());
     let envs = [("LC_ALL", OsString::from("C"))];
     let out = ctx
         .run_command("gemato", &args, &envs, None, false)

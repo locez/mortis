@@ -16,13 +16,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use mortis_plan::{ConfigChange, ConfigWriterRequest, HOOK_SCHEMA_VERSION, HookEvent, HookOnError};
+use mortis_store::config::parse_logical_lines;
 use mortis_store::hooks::{
-    HookDiscovery, is_effective_root, refresh_auto_stamp_after_write, verify_root_safe_target,
+    HookDiscovery, is_effective_root, refresh_auto_stamp_after_write, verify_root_safe_dir,
+    verify_root_safe_target,
 };
+use mortis_store::use_eval::expand_colon_syntax;
 
 use crate::output::Style;
 
@@ -56,22 +59,9 @@ pub(crate) enum ConfigWriteOutcome {
     /// A configured `config-writer` hook failed under `on_error = warn`.
     /// Callers MUST NOT fall back to `zz-mortis` or retry; fall through to
     /// rendering the original `ConflictReport` and exit `1`.
-    WarnedNoFallback {
-        /// Failing `config-writer` hook name.
-        #[cfg_attr(not(test), allow(dead_code))]
-        hook: String,
-        /// Concise failure diagnostic.
-        #[cfg_attr(not(test), allow(dead_code))]
-        message: String,
-    },
+    WarnedNoFallback,
     /// External `SIGINT` / `SIGTERM` arrived during `config-writer` hook execution.
-    Cancelled {
-        /// External signal received.
-        #[cfg_attr(not(test), allow(dead_code))]
-        signal: CancelSignal,
-        /// Standard exit code (`130` or `143`).
-        exit_code: u8,
-    },
+    Cancelled(CancelSignal),
 }
 
 /// Returns the active writer target label (`<hook-name>` or
@@ -140,10 +130,7 @@ pub(crate) fn apply_config_changes_with(
             }
             Err(InvokeError::Cancelled(sig)) => {
                 write_cancel_diag(&hook.name, HookEvent::ConfigWriter, sig, style, err_out);
-                ConfigWriteOutcome::Cancelled {
-                    signal: sig,
-                    exit_code: sig.exit_code(),
-                }
+                ConfigWriteOutcome::Cancelled(sig)
             }
             Err(InvokeError::Failed(fail)) => {
                 write_hook_failure_diag(
@@ -165,10 +152,7 @@ pub(crate) fn apply_config_changes_with(
                         target: hook.name.clone(),
                         message: fail.reason,
                     },
-                    HookOnError::Warn => ConfigWriteOutcome::WarnedNoFallback {
-                        hook: hook.name.clone(),
-                        message: fail.reason,
-                    },
+                    HookOnError::Warn => ConfigWriteOutcome::WarnedNoFallback,
                 }
             }
         };
@@ -365,17 +349,15 @@ fn resolve_target_spec(
         }
 
         if target_meta.is_dir() {
-            if enforce_root_security {
-                check_root_safe_metadata(entry_path, &lmeta, true)?;
-                if let Some(parent) = entry_path.parent() {
-                    check_root_safe_ancestors(parent)?;
-                }
-            }
-            let resolved_dir = fs::canonicalize(entry_path)
-                .map_err(|e| format!("resolve symlink directory {}: {e}", entry_path.display()))?;
-            if enforce_root_security {
-                check_root_safe_ancestors(&resolved_dir)?;
-            }
+            let resolved_dir = if enforce_root_security {
+                verify_root_safe_dir(entry_path).map_err(|e| {
+                    format!("unsafe symlink directory for {}: {e}", entry_path.display())
+                })?
+            } else {
+                fs::canonicalize(entry_path).map_err(|e| {
+                    format!("resolve symlink directory {}: {e}", entry_path.display())
+                })?
+            };
             return resolve_leaf_in_dir(&resolved_dir, enforce_root_security);
         }
 
@@ -435,81 +417,25 @@ fn resolve_leaf_in_dir(dir: &Path, enforce_root_security: bool) -> Result<Target
     }
 }
 
-fn check_root_safe_ancestors(dir: &Path) -> Result<(), String> {
-    for ancestor in dir.ancestors() {
-        let meta = fs::metadata(ancestor)
-            .map_err(|e| format!("inspect ancestor {}: {e}", ancestor.display()))?;
-        check_root_safe_metadata(ancestor, &meta, false)?;
+fn apply_set_token(set: &mut BTreeSet<String>, tok: &str) {
+    if tok == "-*" {
+        set.clear();
+    } else if let Some(neg) = tok.strip_prefix('-') {
+        set.remove(neg);
+    } else {
+        set.insert(tok.to_owned());
     }
-    Ok(())
 }
 
-fn check_root_safe_metadata(
-    path: &Path,
-    meta: &fs::Metadata,
-    is_symlink: bool,
-) -> Result<(), String> {
-    if meta.uid() != 0 {
-        return Err(format!(
-            "unsafe ownership on {}: owned by uid {} (expected uid 0)",
-            path.display(),
-            meta.uid()
-        ));
-    }
-    if !is_symlink && (meta.mode() & 0o022) != 0 {
-        return Err(format!(
-            "unsafe permissions on {}: mode {:04o} is group- or world-writable",
-            path.display(),
-            meta.mode() & 0o7777
-        ));
-    }
-    Ok(())
-}
-
-/// Parses logical Portage tokens from a file (stripping blank lines, full-line
-/// `#` comments, and inline `#...` comment tokens).
-fn parse_logical_lines(content: &str) -> Vec<Vec<&str>> {
-    let mut lines = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut tokens = Vec::new();
-        for tok in trimmed.split_whitespace() {
-            if tok.starts_with('#') {
-                break;
-            }
-            tokens.push(tok);
-        }
-        if !tokens.is_empty() {
-            lines.push(tokens);
+fn collect_atom_token_sets(logical: &[Vec<String>]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for tokens in logical {
+        let set = active.entry(tokens[0].clone()).or_default();
+        for tok in &tokens[1..] {
+            apply_set_token(set, tok);
         }
     }
-    lines
-}
-
-/// Expands Portage `USE_EXPAND: tok1 tok2` colon syntax in `package.use` lines.
-fn expand_use_colon_tokens(tokens: &[&str]) -> Vec<String> {
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut prefix: Option<String> = None;
-    for &tok in tokens {
-        if let Some(var) = tok.strip_suffix(':') {
-            prefix = Some(format!("{}_", var.to_ascii_lowercase()));
-            continue;
-        }
-        match &prefix {
-            Some(p) => {
-                if let Some(neg) = tok.strip_prefix('-') {
-                    out.push(format!("-{p}{neg}"));
-                } else {
-                    out.push(format!("{p}{tok}"));
-                }
-            }
-            None => out.push(tok.to_owned()),
-        }
-    }
-    out
+    active
 }
 
 /// Computes the minimal lines to append to `existing` after evaluating the
@@ -526,15 +452,8 @@ fn compute_effective_additions(
     match kind {
         PackageFileKind::Unmask => {
             let mut active = BTreeSet::<String>::new();
-            for tokens in logical {
-                let tok = tokens[0];
-                if tok == "-*" {
-                    active.clear();
-                } else if let Some(neg) = tok.strip_prefix('-') {
-                    active.remove(neg);
-                } else {
-                    active.insert(tok.to_owned());
-                }
+            for tokens in &logical {
+                apply_set_token(&mut active, &tokens[0]);
             }
             for change in changes {
                 if let ConfigChange::Unmask { atom, .. } = change
@@ -545,20 +464,7 @@ fn compute_effective_additions(
             }
         }
         PackageFileKind::AcceptKeywords => {
-            let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            for tokens in logical {
-                let atom = tokens[0];
-                let set = active.entry(atom.to_owned()).or_default();
-                for &kw in &tokens[1..] {
-                    if kw == "-*" {
-                        set.clear();
-                    } else if let Some(neg) = kw.strip_prefix('-') {
-                        set.remove(neg);
-                    } else {
-                        set.insert(kw.to_owned());
-                    }
-                }
-            }
+            let mut active = collect_atom_token_sets(&logical);
             for change in changes {
                 if let ConfigChange::Keyword { atom, keyword, .. } = change {
                     let set = active.entry(atom.clone()).or_default();
@@ -569,20 +475,7 @@ fn compute_effective_additions(
             }
         }
         PackageFileKind::License => {
-            let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            for tokens in logical {
-                let atom = tokens[0];
-                let set = active.entry(atom.to_owned()).or_default();
-                for &lic in &tokens[1..] {
-                    if lic == "-*" {
-                        set.clear();
-                    } else if let Some(neg) = lic.strip_prefix('-') {
-                        set.remove(neg);
-                    } else {
-                        set.insert(lic.to_owned());
-                    }
-                }
-            }
+            let mut active = collect_atom_token_sets(&logical);
             for change in changes {
                 if let ConfigChange::License { atom, licenses, .. } = change {
                     let set = active.entry(atom.clone()).or_default();
@@ -600,10 +493,9 @@ fn compute_effective_additions(
         }
         PackageFileKind::Use => {
             let mut active: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
-            for tokens in logical {
-                let atom = tokens[0];
-                let map = active.entry(atom.to_owned()).or_default();
-                for tok in expand_use_colon_tokens(&tokens[1..]) {
+            for tokens in &logical {
+                let map = active.entry(tokens[0].clone()).or_default();
+                for tok in expand_colon_syntax(&tokens[1..]) {
                     if tok == "-*" {
                         for val in map.values_mut() {
                             *val = false;

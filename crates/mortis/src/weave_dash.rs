@@ -7,7 +7,6 @@
 mod render;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -16,7 +15,7 @@ use mortis_fetch::Event as FetchEvent;
 use mortis_plan::{ExecItemOutcome, Outcome};
 
 use crate::output::Style;
-use crate::term::{OscProgress, osc_progress, osc_reset_all, osc_title};
+use crate::term::{AnsiFrame, OscProgress};
 
 #[cfg(test)]
 pub(crate) use crate::term::{clip_ansi, visible_len};
@@ -191,12 +190,8 @@ pub(crate) struct LiveState {
     pub(crate) barrier: Option<(String, usize)>,
     pub(crate) merging: Option<(String, Instant)>,
     pub(crate) finalizing: Option<Instant>,
-    pub(crate) last_lines: Vec<String>,
-    pub(crate) cursor_hidden: bool,
+    pub(crate) frame: AnsiFrame,
     pub(crate) last_draw: Option<Instant>,
-    pub(crate) osc_enabled: bool,
-    pub(crate) last_osc_title: String,
-    pub(crate) last_osc_progress: Option<OscProgress>,
     pub(crate) closed: bool,
 }
 
@@ -227,12 +222,8 @@ impl LiveState {
             barrier: None,
             merging: None,
             finalizing: None,
-            last_lines: Vec::new(),
-            cursor_hidden: false,
+            frame: AnsiFrame::default(),
             last_draw: None,
-            osc_enabled: false,
-            last_osc_title: String::new(),
-            last_osc_progress: None,
             closed: false,
         }
     }
@@ -245,7 +236,7 @@ impl LiveState {
 
     /// Enables or disables `xterm-title` (`OSC 0`) and progress bar (`OSC 9;4`) emission.
     pub(crate) fn with_osc(mut self, enabled: bool) -> Self {
-        self.osc_enabled = enabled;
+        self.frame.osc_enabled = enabled;
         self
     }
 
@@ -551,67 +542,10 @@ fn count_done(outcomes: &BTreeMap<String, ExecItemOutcome>) -> usize {
         .count()
 }
 
-/// DEC Synchronized Output start/end markers (silently ignored by legacy VT100).
-const SYNC_START: &str = "\x1b[?2026h";
-const SYNC_END: &str = "\x1b[?2026l";
-const CURSOR_HIDE: &str = "\x1b[?25l";
-const CURSOR_SHOW: &str = "\x1b[?25h";
-
-fn push_rewind(buf: &mut String, prev: usize) {
-    if prev > 1 {
-        let _ = write!(buf, "\x1b[{}A\r", prev - 1);
-    } else if prev == 1 {
-        buf.push('\r');
-    }
-}
-
-fn push_osc_updates(buf: &mut String, s: &mut LiveState) {
-    if !s.osc_enabled {
-        return;
-    }
-    let prog = s.osc_progress_state();
-    if s.last_osc_progress != Some(prog) {
-        buf.push_str(&osc_progress(prog));
-        s.last_osc_progress = Some(prog);
-    }
-    let title = s.osc_title_text();
-    if s.last_osc_title != title {
-        buf.push_str(&osc_title(&title));
-        s.last_osc_title = title;
-    }
-}
-
-fn push_osc_reset(buf: &mut String, s: &mut LiveState) {
-    if s.osc_enabled && (s.last_osc_progress.is_some() || !s.last_osc_title.is_empty()) {
-        buf.push_str(&osc_reset_all());
-        s.last_osc_progress = None;
-        s.last_osc_title.clear();
-    }
-}
-
 /// Clears any rendered dashboard, resets `OSC 9;4` + `xterm-title`, and
 /// restores the terminal cursor in one atomic synchronized write. Never emits `\x1b[0A`.
 pub(crate) fn clear_dashboard(out: &mut impl Write, s: &mut LiveState) {
-    let prev = s.last_lines.len();
-    let has_osc = s.osc_enabled && (s.last_osc_progress.is_some() || !s.last_osc_title.is_empty());
-    if prev == 0 && !s.cursor_hidden && !has_osc {
-        return;
-    }
-    let mut buf = String::with_capacity(96);
-    buf.push_str(SYNC_START);
-    if prev > 0 {
-        push_rewind(&mut buf, prev);
-        buf.push_str("\x1b[J");
-        s.last_lines.clear();
-    }
-    if s.cursor_hidden {
-        buf.push_str(CURSOR_SHOW);
-        s.cursor_hidden = false;
-    }
-    push_osc_reset(&mut buf, s);
-    buf.push_str(SYNC_END);
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
+    s.frame.clear(out);
 }
 
 /// Redraws the live dashboard in-place inside a single atomic synchronized
@@ -625,34 +559,12 @@ pub(crate) fn draw_dashboard(
     cols: usize,
 ) -> bool {
     let lines = dashboard_lines(s, now, style, cols);
-    if !s.last_lines.is_empty() && lines == s.last_lines {
-        return false;
+    let osc = (s.osc_progress_state(), s.osc_title_text());
+    let drew = s.frame.draw(out, lines, || osc);
+    if drew {
+        s.last_draw = Some(now);
     }
-    let prev = s.last_lines.len();
-    let mut buf = String::with_capacity(512);
-    buf.push_str(SYNC_START);
-    if !s.cursor_hidden {
-        buf.push_str(CURSOR_HIDE);
-        s.cursor_hidden = true;
-    }
-    push_rewind(&mut buf, prev);
-    for (i, line) in lines.iter().enumerate() {
-        if i > 0 {
-            buf.push('\n');
-        }
-        buf.push_str(line);
-        buf.push_str("\x1b[K");
-    }
-    if lines.len() < prev {
-        buf.push_str("\x1b[J");
-    }
-    push_osc_updates(&mut buf, s);
-    buf.push_str(SYNC_END);
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
-    s.last_lines = lines;
-    s.last_draw = Some(now);
-    true
+    drew
 }
 
 /// Prints a permanent milestone line above the dashboard and (unless closed)
@@ -665,49 +577,13 @@ pub(crate) fn emit_line_and_draw(
     style: Style,
     cols: usize,
 ) {
-    let prev = s.last_lines.len();
-    let mut buf = String::with_capacity(512);
-    buf.push_str(SYNC_START);
-    push_rewind(&mut buf, prev);
-    let mut written = 0usize;
-    for part in milestone.split('\n') {
-        buf.push_str(part);
-        buf.push_str("\x1b[K\n");
-        written += 1;
-    }
-    if s.closed {
-        if written < prev {
-            buf.push_str("\x1b[J");
-        }
-        s.last_lines.clear();
-        if s.cursor_hidden {
-            buf.push_str(CURSOR_SHOW);
-            s.cursor_hidden = false;
-        }
-        push_osc_reset(&mut buf, s);
-    } else {
-        if !s.cursor_hidden {
-            buf.push_str(CURSOR_HIDE);
-            s.cursor_hidden = true;
-        }
-        let lines = dashboard_lines(s, now, style, cols);
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                buf.push('\n');
-            }
-            buf.push_str(line);
-            buf.push_str("\x1b[K");
-        }
-        if written + lines.len() < prev {
-            buf.push_str("\x1b[J");
-        }
-        push_osc_updates(&mut buf, s);
-        s.last_lines = lines;
+    let next_lines = (!s.closed).then(|| dashboard_lines(s, now, style, cols));
+    let osc = (s.osc_progress_state(), s.osc_title_text());
+    s.frame
+        .emit_line_and_draw(out, milestone, next_lines, || osc);
+    if !s.closed {
         s.last_draw = Some(now);
     }
-    buf.push_str(SYNC_END);
-    let _ = out.write_all(buf.as_bytes());
-    let _ = out.flush();
 }
 
 #[cfg(test)]

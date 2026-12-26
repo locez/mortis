@@ -2,117 +2,68 @@
 //! command handlers with cold-start recovery, `pre-resolve`, `post-prune`,
 //! and `post-deselect` lifecycle hook integration.
 
-use std::path::PathBuf;
 use std::time::Instant;
 
-use mortis_plan::{DepcleanRequest, ExecOptions};
+use mortis_plan::ExecOptions;
 use mortis_solver::{Engine as SolverEngine, SolverData};
 use mortis_store::cache::RepoIndex;
+use mortis_store::config::PortageConfig;
 use mortis_store::hooks::is_effective_root;
 use mortis_store::packages::BinpkgIndex;
 use mortis_store::vdb::load_vdb;
 
 use crate::args::{CommandKind, DeselectArgs, Output, PruneArgs};
 use crate::cmd_weave::run_scheduler;
-use crate::hook_exec::{HookContext, HookRunError, PostPrunePayload};
-use crate::output::format_plan_error;
+use crate::hook_exec::{HookContext, PostPrunePayload};
+use crate::output::{ColorChoice, format_plan_error};
 use crate::startup::{
-    PreResolvePhase, canonicalize_hook_targets, effective_eroot, empty_exec_report,
-    run_pre_resolve_phase, solver_config,
+    ColdStartOutcome, WritableStartupArgs, canonicalize_hook_targets, cold_start_writable,
+    effective_eroot, empty_exec_report, finish_post_hook_result, solver_config,
 };
 use crate::weave_dash::DashMode;
 use crate::{default_opts, hook_exec, prompt, prune_out, weave_out, wiring};
 
+impl WritableStartupArgs for PruneArgs {
+    fn command_label(&self) -> &'static str {
+        CommandKind::Prune.label()
+    }
+    fn targets(&self) -> &[String] {
+        &self.request.targets
+    }
+    fn no_hooks(&self) -> bool {
+        self.no_hooks
+    }
+    fn is_read_only(&self) -> bool {
+        self.dry_run
+    }
+    fn preflight_fields(&mut self) -> (&mut bool, &mut bool, Output, bool, ColorChoice) {
+        (
+            &mut self.dry_run,
+            &mut self.ask,
+            self.output,
+            self.explicit.ask,
+            self.color,
+        )
+    }
+    fn replay_defaults(
+        baseline: &Self,
+        config: &PortageConfig,
+        preflight_downgraded_pretend: bool,
+    ) -> Self {
+        default_opts::replay_prune_defaults(baseline, config, preflight_downgraded_pretend)
+    }
+}
+
 /// Runs `mortis prune` (`-c` / `--depclean`): cold-start `pre-resolve`, fast
 /// VDB-only safe reverse-dep analysis, optional `--ask` preview, serialized
 /// unmerge, `@world` deselect, and `post-prune` hooks.
-pub(crate) fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
+pub(crate) fn prune_cmd(args: PruneArgs) -> Result<u8, String> {
     let t0 = Instant::now();
-    let baseline = args.clone();
     let cfg = solver_config(&args.paths);
 
-    let initial_config = wiring::load_portage_config(&cfg);
-    let initial_config_ok = initial_config.is_ok();
-    let mut preflight_downgraded_pretend = false;
-    let mut checked_eroot: Option<PathBuf> = None;
-
-    if let Ok(ref config) = initial_config {
-        args = default_opts::replay_prune_defaults(&baseline, config, false);
-        if !args.dry_run {
-            let eroot = effective_eroot(config);
-            if !prompt::preflight_writable(
-                &eroot.join("var/db/pkg"),
-                &mut args.dry_run,
-                &mut args.ask,
-                args.output == Output::Human,
-                args.explicit.ask,
-                args.color,
-            )? {
-                return Ok(1);
-            }
-            if args.dry_run {
-                preflight_downgraded_pretend = true;
-            }
-            checked_eroot = Some(eroot);
-        }
-    } else if !args.dry_run {
-        if !prompt::preflight_writable(
-            &cfg.root.join("var/db/pkg"),
-            &mut args.dry_run,
-            &mut args.ask,
-            args.output == Output::Human,
-            args.explicit.ask,
-            args.color,
-        )? {
-            return Ok(1);
-        }
-        if args.dry_run {
-            preflight_downgraded_pretend = true;
-        }
-        checked_eroot = Some(cfg.root.clone());
-    }
-
-    let read_only = args.dry_run;
-    let (discovery, hook_ctx, pre_outcome) = match run_pre_resolve_phase(
-        CommandKind::Prune.label(),
-        &cfg,
-        args.no_hooks,
-        read_only,
-        &baseline.request.targets,
-        initial_config_ok,
-        args.output,
-        args.color,
-    )? {
-        PreResolvePhase::Continue {
-            discovery,
-            ctx,
-            outcome,
-        } => (discovery, ctx, outcome),
-        PreResolvePhase::Stop(code) => return Ok(code),
-    };
-
-    let config = if pre_outcome.any_changed || !initial_config_ok {
-        let reloaded = wiring::load_portage_config(&cfg)?;
-        args =
-            default_opts::replay_prune_defaults(&baseline, &reloaded, preflight_downgraded_pretend);
-        if !args.dry_run {
-            let eroot = effective_eroot(&reloaded);
-            if checked_eroot.as_ref() != Some(&eroot)
-                && !prompt::preflight_writable(
-                    &eroot.join("var/db/pkg"),
-                    &mut args.dry_run,
-                    &mut args.ask,
-                    args.output == Output::Human,
-                    args.explicit.ask,
-                    args.color,
-                )?
-            {
-                return Ok(1);
-            }
-        }
-        reloaded
-    } else {
-        initial_config.expect("initial_config_ok was true")
+    let (config, args, discovery, hook_ctx) = match cold_start_writable(&cfg, args, |_| Ok(None))? {
+        ColdStartOutcome::Ready(ready) => (ready.config, ready.args, ready.discovery, ready.ctx),
+        ColdStartOutcome::Stop(code) => return Ok(code),
     };
 
     let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
@@ -200,15 +151,11 @@ pub(crate) fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
         &caps,
     )?;
     let payload = PostPrunePayload::from_report(&report, hook_targets);
-    match hook_exec::run_post_prune(&discovery, &hook_ctx, &payload, args.color) {
-        Ok(outcome) => Ok(hook_exec::finish_post_hooks(
-            &outcome,
-            args.output,
-            base_exit,
-        )),
-        Err(HookRunError::Cancelled { exit_code, .. }) => Ok(exit_code),
-        Err(HookRunError::Aborted { .. }) => Ok(if base_exit == 0 { 1 } else { base_exit }),
-    }
+    Ok(finish_post_hook_result(
+        hook_exec::run_post_prune(&discovery, &hook_ctx, &payload, args.color),
+        args.output,
+        base_exit,
+    ))
 }
 
 /// Runs standalone `mortis --deselect [OPTIONS] <atoms...>`: skips
@@ -217,26 +164,7 @@ pub(crate) fn prune_cmd(mut args: PruneArgs) -> Result<u8, String> {
 pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     let cfg = solver_config(&args.paths);
     let config = wiring::load_portage_config(&cfg)?;
-    if !args.explicit.ignore_default_opts {
-        let mut dummy_req = DepcleanRequest::default();
-        let mut dummy_kg = false;
-        let out_mode = if args.json {
-            Output::Json
-        } else {
-            Output::Human
-        };
-        default_opts::apply_prune_defaults(
-            &config,
-            &mut dummy_req,
-            args.dry_run,
-            &mut dummy_kg,
-            &mut args.ask,
-            &mut args.verbosity,
-            &mut args.color,
-            out_mode,
-            &args.explicit,
-        );
-    }
+    default_opts::apply_deselect_defaults(&config, &mut args);
     let eroot = effective_eroot(&config);
     let world_file = eroot.join("var/lib/portage/world");
     if !args.dry_run {
@@ -300,9 +228,9 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     } else {
         Output::Human
     };
-    match hook_exec::run_post_deselect(&discovery, &hook_ctx, &removed, args.color) {
-        Ok(outcome) => Ok(hook_exec::finish_post_hooks(&outcome, out_mode, 0)),
-        Err(HookRunError::Cancelled { exit_code, .. }) => Ok(exit_code),
-        Err(HookRunError::Aborted { .. }) => Ok(1),
-    }
+    Ok(finish_post_hook_result(
+        hook_exec::run_post_deselect(&discovery, &hook_ctx, &removed, args.color),
+        out_mode,
+        0,
+    ))
 }

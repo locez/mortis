@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::args::{Output, Verbosity};
 use crate::output::{ColorChoice, Style};
-use crate::resolve_out;
+use crate::{prompt, resolve_out};
 
 use super::HookContext;
 use super::config_writer::{
@@ -78,7 +78,7 @@ impl Default for AutounmaskOptions {
 pub(crate) enum AutounmaskOutcome {
     /// Resolution succeeded (initially or after 1..=8 autounmask rounds).
     /// `plan.autounmask_applied` and `plan.applied_changes` capture any writes.
-    Resolved(ResolvePlan),
+    Resolved(Box<ResolvePlan>),
     /// Resolution stopped without a runnable merge plan (UNSAT,
     /// `--autounmask-continue=n`, `--ask` declined, `config-writer` failure,
     /// stagnation, round limit reached, or external `SIGINT`/`SIGTERM`).
@@ -86,9 +86,6 @@ pub(crate) enum AutounmaskOutcome {
     Stop {
         /// Exit code (`1`, `130`, or `143`).
         exit_code: u8,
-        /// Final `ResolvePlan`, when available.
-        #[cfg_attr(not(test), allow(dead_code))]
-        plan: Option<ResolvePlan>,
     },
 }
 
@@ -211,7 +208,7 @@ pub(crate) fn resolve_with_autounmask_io(
     let mut total_load_ms = load_ms;
     let mut plan = solver.resolve_with_hydration(data, &effective_req, total_load_ms);
     if plan.is_resolved() {
-        return Ok(AutounmaskOutcome::Resolved(plan));
+        return Ok(AutounmaskOutcome::Resolved(Box::new(plan)));
     }
 
     // Read-only runs and runs without `--autounmask-write` NEVER write config.
@@ -220,10 +217,7 @@ pub(crate) fn resolve_with_autounmask_io(
             resolve_out::append_autounmask_hint(&mut plan);
         }
         emit_unsat(&plan, output, verbosity, io_ctx)?;
-        return Ok(AutounmaskOutcome::Stop {
-            exit_code: 1,
-            plan: Some(plan),
-        });
+        return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
     }
 
     let effective_continue = options.continue_mode.effective(ask_active);
@@ -235,19 +229,13 @@ pub(crate) fn resolve_with_autounmask_io(
         let Some(conflict) = plan.conflict.as_ref() else {
             attach_applied(&mut plan, &cumulative_changes);
             emit_unsat(&plan, output, verbosity, io_ctx)?;
-            return Ok(AutounmaskOutcome::Stop {
-                exit_code: 1,
-                plan: Some(plan),
-            });
+            return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
         };
 
         if !conflict.is_purely_fixable() {
             attach_applied(&mut plan, &cumulative_changes);
             emit_unsat(&plan, output, verbosity, io_ctx)?;
-            return Ok(AutounmaskOutcome::Stop {
-                exit_code: 1,
-                plan: Some(plan),
-            });
+            return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
         }
 
         let normalized = match normalize_config_changes(conflict.config_changes.clone()) {
@@ -263,10 +251,7 @@ pub(crate) fn resolve_with_autounmask_io(
                 }
                 attach_applied(&mut plan, &cumulative_changes);
                 emit_unsat(&plan, output, verbosity, io_ctx)?;
-                return Ok(AutounmaskOutcome::Stop {
-                    exit_code: 1,
-                    plan: Some(plan),
-                });
+                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
             }
             Err(contradiction) => {
                 let _ = writeln!(
@@ -276,10 +261,7 @@ pub(crate) fn resolve_with_autounmask_io(
                 );
                 attach_applied(&mut plan, &cumulative_changes);
                 emit_unsat(&plan, output, verbosity, io_ctx)?;
-                return Ok(AutounmaskOutcome::Stop {
-                    exit_code: 1,
-                    plan: Some(plan),
-                });
+                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
             }
         };
 
@@ -297,10 +279,7 @@ pub(crate) fn resolve_with_autounmask_io(
             );
             attach_applied(&mut plan, &cumulative_changes);
             emit_unsat(&plan, output, verbosity, io_ctx)?;
-            return Ok(AutounmaskOutcome::Stop {
-                exit_code: 1,
-                plan: Some(plan),
-            });
+            return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
         }
 
         // Interactive `--ask` TTY check MUST fail before writing anything (§4.2).
@@ -311,14 +290,10 @@ pub(crate) fn resolve_with_autounmask_io(
             render_proposed_changes(&normalized, conflict, io_ctx.err_style, io_ctx.stderr);
             let question =
                 format_apply_question(normalized.len(), &target_label, effective_continue);
-            if !prompt_yes_no(&question, io_ctx.stdin, io_ctx.stderr, io_ctx.err_style)? {
+            if !prompt::confirm_io(&question, io_ctx.stdin, io_ctx.stderr, io_ctx.err_style)? {
                 let _ = writeln!(io_ctx.stderr, "Quitting.");
                 let _ = io_ctx.stderr.flush();
-                attach_applied(&mut plan, &cumulative_changes);
-                return Ok(AutounmaskOutcome::Stop {
-                    exit_code: 1,
-                    plan: Some(plan),
-                });
+                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
             }
         } else if output == Output::Human {
             render_proposed_changes(&normalized, conflict, io_ctx.err_style, io_ctx.stderr);
@@ -354,10 +329,7 @@ pub(crate) fn resolve_with_autounmask_io(
                         output,
                         io_ctx,
                     )?;
-                    return Ok(AutounmaskOutcome::Stop {
-                        exit_code: 1,
-                        plan: Some(plan),
-                    });
+                    return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
                 }
 
                 // Continuing to re-solve with warm index reuse.
@@ -399,32 +371,23 @@ pub(crate) fn resolve_with_autounmask_io(
 
                 if plan.is_resolved() {
                     attach_applied(&mut plan, &cumulative_changes);
-                    return Ok(AutounmaskOutcome::Resolved(plan));
+                    return Ok(AutounmaskOutcome::Resolved(Box::new(plan)));
                 }
             }
             ConfigWriteOutcome::Aborted { target, message } => {
                 emit_pre_hook_abort_to(output, &target, &message, io_ctx.stdout);
-                attach_applied(&mut plan, &cumulative_changes);
-                return Ok(AutounmaskOutcome::Stop {
-                    exit_code: 1,
-                    plan: Some(plan),
-                });
+                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
             }
-            ConfigWriteOutcome::WarnedNoFallback { .. } => {
+            ConfigWriteOutcome::WarnedNoFallback => {
                 // §2.2 & §4.3: fall through to rendering original ConflictReport without
                 // retrying or falling back to `zz-mortis`.
                 attach_applied(&mut plan, &cumulative_changes);
                 emit_unsat(&plan, output, verbosity, io_ctx)?;
-                return Ok(AutounmaskOutcome::Stop {
-                    exit_code: 1,
-                    plan: Some(plan),
-                });
+                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
             }
-            ConfigWriteOutcome::Cancelled { exit_code, .. } => {
-                attach_applied(&mut plan, &cumulative_changes);
+            ConfigWriteOutcome::Cancelled(sig) => {
                 return Ok(AutounmaskOutcome::Stop {
-                    exit_code,
-                    plan: Some(plan),
+                    exit_code: sig.exit_code(),
                 });
             }
         }
@@ -438,10 +401,7 @@ pub(crate) fn resolve_with_autounmask_io(
     );
     attach_applied(&mut plan, &cumulative_changes);
     emit_unsat(&plan, output, verbosity, io_ctx)?;
-    Ok(AutounmaskOutcome::Stop {
-        exit_code: 1,
-        plan: Some(plan),
-    })
+    Ok(AutounmaskOutcome::Stop { exit_code: 1 })
 }
 
 fn attach_applied(plan: &mut ResolvePlan, cumulative: &[ConfigChange]) {
@@ -574,54 +534,11 @@ pub(crate) fn render_proposed_changes(
     }
 
     for alt in &conflict.license_alternatives {
-        let chosen = alt.chosen.join(" ");
-        let branches: Vec<String> = alt.alternatives.iter().map(|b| b.join(" ")).collect();
         let _ = writeln!(
             out,
-            "{} {} for {}: selected '{}' from || ( {} ); inspect alternatives or pass --autounmask-license=n to select manually.",
-            style.paint("33;1", "!!!"),
-            style.paint("33;1", "LICENSE ALTERNATIVES"),
-            style.paint("1", &alt.atom),
-            style.paint("32;1", &chosen),
-            branches.join(" | "),
+            "{}",
+            resolve_out::format_license_alternative(alt, style)
         );
-    }
-}
-
-/// Resilient `[Yes/No]` confirmation prompt (Enter/`y`/`yes` = Yes,
-/// `n`/`no`/EOF = No, re-prompts on typos) matching `crates/mortis/src/prompt.rs`.
-fn prompt_yes_no(
-    question: &str,
-    input: &mut dyn BufRead,
-    err_out: &mut dyn Write,
-    style: Style,
-) -> Result<bool, String> {
-    let prompt = format!(
-        "\n{} [{}/{}] ",
-        style.paint("1", question),
-        style.paint("32;1", "Yes"),
-        style.paint("31;1", "No"),
-    );
-    let mut line = String::new();
-    loop {
-        let _ = write!(err_out, "{prompt}");
-        let _ = err_out.flush();
-        line.clear();
-        if input.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Ok(false);
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "" | "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
-            _ => {
-                let trimmed = line.trim();
-                let _ = writeln!(
-                    err_out,
-                    "{} Sorry, response '{trimmed}' not understood. Please enter 'Yes' or 'No'.",
-                    style.paint("33;1", "!!!")
-                );
-            }
-        }
     }
 }
 
@@ -699,35 +616,7 @@ fn emit_unsat(
 ) -> Result<(), String> {
     match output {
         Output::Human => {
-            if let Some(conflict) = &plan.conflict {
-                let _ = writeln!(
-                    io_ctx.stderr,
-                    "{}",
-                    resolve_out::format_conflict(conflict, io_ctx.err_style)
-                );
-            } else {
-                let _ = writeln!(
-                    io_ctx.stderr,
-                    "{} Dependency resolution failed (unsatisfiable).",
-                    io_ctx.err_style.paint("31;1", "!!!")
-                );
-            }
-            if verbosity != Verbosity::Quiet {
-                let total = plan.stats.load_ms + plan.stats.solve_ms + plan.stats.order_ms;
-                let text = if verbosity == Verbosity::Verbose {
-                    format!(
-                        "Resolved in {total} ms (load: {} ms, solve: {} ms, order: {} ms; {} VDB, {} repo)",
-                        plan.stats.load_ms,
-                        plan.stats.solve_ms,
-                        plan.stats.order_ms,
-                        plan.stats.vdb_pkgs,
-                        plan.stats.repo_pkgs
-                    )
-                } else {
-                    format!("Resolved in {total} ms")
-                };
-                let _ = writeln!(io_ctx.stderr, "{}", io_ctx.err_style.paint("2", &text));
-            }
+            resolve_out::write_unsat_human(plan, verbosity, io_ctx.err_style, io_ctx.stderr);
         }
         Output::Json => {
             let text = serde_json::to_string_pretty(plan).map_err(|e| e.to_string())?;
