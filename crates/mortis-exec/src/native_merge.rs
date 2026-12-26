@@ -645,4 +645,86 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn native_merge_provider_finalize_wave_forwards_structured_world_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "mortis-native-finalize-world-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_py = dir.join("fake-py.sh");
+        let script = "#!/bin/sh\n\
+            while IFS= read -r line; do\n\
+              case \"$line\" in\n\
+                *'\"cmd\":\"quit\"'*) printf '{\"ok\":true,\"notices\":[]}\\n'; exit 0 ;;\n\
+                *'\"record_world\":true'*) printf '{\"ok\":true,\"notices\":[],\"world_notices\":[\"recorded app-misc/ignored-notice in @world\"],\"recorded_world\":[\"app-misc/already\",\"app-misc/new\",\"app-misc/already\"],\"deselected_world\":[]}\\n' ;;\n\
+                *'\"deselect\":[\"app-misc/rm\"'*) printf '{\"ok\":true,\"notices\":[],\"world_notices\":[\"deselected app-misc/rm from @world\"],\"recorded_world\":[],\"deselected_world\":[\"app-misc/rm\",\"app-misc/rm\"]}\\n' ;;\n\
+                *) printf '{\"ok\":true,\"notices\":[],\"world_notices\":[],\"recorded_world\":[],\"deselected_world\":[]}\\n' ;;\n\
+              esac\n\
+            done\n";
+        fs::write(&fake_py, script).unwrap();
+        fs::set_permissions(&fake_py, Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = MergeConfig::from_portage_config(&PortageConfig::default());
+        let daemon = PortageMergeProvider::new(PortageMergeConfig {
+            python_bin: fake_py,
+            config_root: dir.clone(),
+            root: dir.clone(),
+            binrepo_verify_signature: BTreeMap::new(),
+        });
+        let provider = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let rec = rt
+            .block_on(provider.finalize_wave(
+                &[
+                    MergedSummary {
+                        cpv: "app-misc/already-1.0".into(),
+                        slot: "0".into(),
+                        record_world: true,
+                        world_atom: Some("app-misc/already".into()),
+                    },
+                    MergedSummary {
+                        cpv: "app-misc/new-1.0".into(),
+                        slot: "0".into(),
+                        record_world: true,
+                        world_atom: Some("app-misc/new".into()),
+                    },
+                ],
+                &[],
+            ))
+            .unwrap();
+        assert_eq!(rec.recorded_world, vec!["app-misc/already", "app-misc/new"]);
+        assert!(rec.deselected_world.is_empty());
+
+        let oneshot = rt
+            .block_on(provider.finalize_wave(
+                &[MergedSummary {
+                    cpv: "app-misc/new-1.0".into(),
+                    slot: "0".into(),
+                    record_world: false,
+                    world_atom: None,
+                }],
+                &[],
+            ))
+            .unwrap();
+        assert!(oneshot.recorded_world.is_empty());
+        assert!(oneshot.deselected_world.is_empty());
+
+        let desel = rt
+            .block_on(provider.finalize_wave(
+                &[],
+                &["app-misc/rm".to_owned(), "app-misc/absent".to_owned()],
+            ))
+            .unwrap();
+        assert!(desel.recorded_world.is_empty());
+        assert_eq!(desel.deselected_world, vec!["app-misc/rm"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

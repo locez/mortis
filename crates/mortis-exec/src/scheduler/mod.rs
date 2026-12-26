@@ -680,7 +680,8 @@ impl Scheduler {
         }
 
         // Phase 3: Coalesced post-wave finalization (env-update, ldconfig, @world, elog).
-        // Deselect `@world` atoms ONLY when not aborted and all planned uninstalls succeeded.
+        // Deselect `@world` atoms ONLY when not aborted, at least one unmerge
+        // succeeded, and every planned uninstall succeeded.
         let merged_summaries =
             build_merged_summaries(wave, &state, self.options.oneshot, svc.world_targets);
         let any_unmerged = state
@@ -688,6 +689,7 @@ impl Scheduler {
             .iter()
             .any(|r| matches!(r, Some(rep) if rep.outcome == ExecItemOutcome::Unmerged));
         let all_uninstalls_ok = !aborted
+            && any_unmerged
             && wave.nodes.iter().enumerate().all(|(i, n)| {
                 n.action.kind != ActionKind::Uninstall
                     || state.reports[i]
@@ -699,7 +701,7 @@ impl Scheduler {
         } else {
             &[]
         };
-        let finalize_res = if !merged_summaries.is_empty() || any_unmerged || !deselect.is_empty() {
+        let finalize_res = if !merged_summaries.is_empty() || any_unmerged {
             emit(svc.sink.as_deref(), &ExecEvent::FinalizeStarted);
             let _guard = merge_mutex.lock().await;
             svc.merger.finalize_wave(&merged_summaries, deselect).await
@@ -707,7 +709,13 @@ impl Scheduler {
             Ok(FinalizeOutcome::default())
         };
         match finalize_res {
-            Ok(finalize) => {
+            Ok(mut finalize) => {
+                if deselect.is_empty() {
+                    finalize.deselected_world.clear();
+                }
+                if self.options.oneshot || merged_summaries.iter().all(|m| !m.record_world) {
+                    finalize.recorded_world.clear();
+                }
                 for message in &finalize.notices {
                     emit(svc.sink.as_deref(), &ExecEvent::Notice { message });
                 }

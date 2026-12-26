@@ -6,7 +6,8 @@ Protocol:
     stdin:  JSON object with command parameters
     stdout: single JSON object {"ok": bool, "notices": [str], "error": str?,
             "elogs": [...]?, "protected_files": [...]?, "preserved_libs": [...]?,
-            "world_notices": [...]?}
+            "world_notices": [...]?, "recorded_world": [...]?,
+            "deselected_world": [...]?}
 
   Persistent daemon (warm portage import + db + bintree across an entire wave):
     python3 -c <script> daemon
@@ -455,6 +456,10 @@ def _cmd_finalize_wave(portage, req):
     settings = portage.config(clone=portage.settings)
     notices = []
     world_notices = []
+    recorded_world = []
+    recorded_seen = set()
+    deselected_world = []
+    deselected_seen = set()
 
     portage.env_update(
         makelinks=1,
@@ -478,16 +483,22 @@ def _cmd_finalize_wave(portage, req):
                 if hasattr(world_set, "load"):
                     world_set.load()
                 for item in to_record:
-                    atom = item.get("world_atom")
+                    atom = str(item.get("world_atom") or "").strip()
                     if not atom:
                         ps = portage.catpkgsplit(item["cpv"])
-                        atom = f"{ps[0]}/{ps[1]}" if ps else item["cpv"]
-                    if hasattr(world_set, "add"):
+                        atom = f"{ps[0]}/{ps[1]}" if ps else str(item["cpv"]).strip()
+                    if atom and hasattr(world_set, "add"):
                         world_set.add(atom)
+                        if atom not in recorded_seen:
+                            recorded_seen.add(atom)
+                            recorded_world.append(atom)
                         world_notices.append(f"recorded {atom} in @world")
                 for atom in deselect:
                     if atom in world_set and hasattr(world_set, "remove"):
                         world_set.remove(atom)
+                        if atom not in deselected_seen:
+                            deselected_seen.add(atom)
+                            deselected_world.append(atom)
                         world_notices.append(f"deselected {atom} from @world")
             finally:
                 if locked:
@@ -513,6 +524,8 @@ def _cmd_finalize_wave(portage, req):
         "protected_files": protected_files,
         "preserved_libs": preserved_libs,
         "world_notices": world_notices,
+        "recorded_world": recorded_world,
+        "deselected_world": deselected_world,
     }
 
 

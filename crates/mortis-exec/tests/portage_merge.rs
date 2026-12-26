@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mortis_exec::{
-    BinpkgMergeTask, ExecError, MergeProvider, NativeMergeProvider, PortageMergeConfig,
-    PortageMergeProvider, StagedBuild,
+    BinpkgMergeTask, ExecError, MergeProvider, MergedSummary, NativeMergeProvider,
+    PortageMergeConfig, PortageMergeProvider, StagedBuild,
 };
 use mortis_merge::{MergeConfig, MergeFeatures};
 
@@ -540,7 +540,7 @@ fn portage_merge_provider_parses_structured_finalize_payload() {
         while IFS= read -r line; do\n\
           case \"$line\" in\n\
             *'\"cmd\":\"quit\"'*) printf '{\"ok\":true,\"notices\":[]}\\n'; exit 0 ;;\n\
-            *) printf '{\"ok\":true,\"notices\":[\"ad-hoc\"],\"elogs\":[{\"cpv\":\"app-misc/foo-1.0\",\"messages\":[\"  * [LOG] hi\"]}],\"protected_files\":[\"/etc/._cfg0000_foo\"],\"preserved_libs\":[{\"cpv\":\"dev-libs/bar-1.0\",\"paths\":[\"/usr/lib64/libbar.so.1\"]}],\"world_notices\":[\"recorded app-misc/foo in @world\"]}\\n' ;;\n\
+            *) printf '{\"ok\":true,\"notices\":[\"ad-hoc\"],\"elogs\":[{\"cpv\":\"app-misc/foo-1.0\",\"messages\":[\"  * [LOG] hi\"]}],\"protected_files\":[\"/etc/._cfg0000_foo\"],\"preserved_libs\":[{\"cpv\":\"dev-libs/bar-1.0\",\"paths\":[\"/usr/lib64/libbar.so.1\"]}],\"world_notices\":[\"recorded app-misc/notice-only in @world\"],\"recorded_world\":[\"app-misc/foo\",\"dev-lang/python:3.13\",\"app-misc/foo\"],\"deselected_world\":[\"app-misc/old\",\"app-misc/old\"]}\\n' ;;\n\
           esac\n\
         done\n";
     write_exec_script(&fake_py, script);
@@ -567,7 +567,199 @@ fn portage_merge_provider_parses_structured_finalize_payload() {
             paths: vec!["/usr/lib64/libbar.so.1".into()],
         }]
     );
-    assert_eq!(fin.world_notices, vec!["recorded app-misc/foo in @world"]);
+    assert_eq!(
+        fin.world_notices,
+        vec!["recorded app-misc/notice-only in @world"]
+    );
+    assert_eq!(
+        fin.recorded_world,
+        vec!["app-misc/foo", "dev-lang/python:3.13"]
+    );
+    assert_eq!(fin.deselected_world, vec!["app-misc/old"]);
     assert_eq!(fin.notices, vec!["ad-hoc"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn real_portage_finalize_wave_populates_recorded_and_deselected_world() {
+    let has_portage = std::process::Command::new("python3")
+        .args(["-c", "import portage"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_portage {
+        return;
+    }
+
+    let dir = temp_dir("real-portage-world-fields");
+    let cfg_root = dir.join("cfg");
+    let root = dir.join("root");
+    let tmpdir = dir.join("tmp");
+    fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
+    fs::create_dir_all(root.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(root.join("var/lib/portage")).unwrap();
+    fs::create_dir_all(&tmpdir).unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    )
+    .unwrap();
+    fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
+    fs::write(
+        cfg_root.join("etc/portage/make.conf"),
+        format!("PORTAGE_TMPDIR=\"{}\"\n", tmpdir.display()),
+    )
+    .unwrap();
+
+    let world_file = root.join("var/lib/portage/world");
+    fs::write(
+        &world_file,
+        "app-misc/already-present\napp-misc/to-remove\napp-misc/keep\n",
+    )
+    .unwrap();
+
+    let portage_cfg = PortageMergeConfig {
+        python_bin: PathBuf::from("python3"),
+        config_root: cfg_root.clone(),
+        root: root.clone(),
+        binrepo_verify_signature: BTreeMap::new(),
+    };
+    let portage_provider = PortageMergeProvider::new(portage_cfg.clone());
+    let native_provider = NativeMergeProvider::new(
+        MergeConfig {
+            root: root.clone(),
+            eroot: root.clone(),
+            config_root: cfg_root,
+            vdb_dir: root.join("var/db/pkg"),
+            tmpdir,
+            config_protect: vec!["/etc".into()],
+            config_protect_mask: Vec::new(),
+            collision_ignore: Vec::new(),
+            xattr_exclude: Vec::new(),
+            install_mask: Vec::new(),
+            has_user_bashrc: false,
+            features: MergeFeatures::default(),
+        },
+        PortageMergeProvider::new(portage_cfg),
+        None,
+        BTreeMap::new(),
+        false,
+    );
+
+    let runtime = rt();
+
+    // 1. Recording includes BOTH already-present and newly added atoms, deduplicated
+    //    in order, while skipping items with `record_world == false`.
+    let rec = runtime
+        .block_on(portage_provider.finalize_wave(
+            &[
+                MergedSummary {
+                    cpv: "app-misc/already-present-1.0".into(),
+                    slot: "0".into(),
+                    record_world: true,
+                    world_atom: Some("app-misc/already-present".into()),
+                },
+                MergedSummary {
+                    cpv: "app-misc/newly-added-1.0".into(),
+                    slot: "0".into(),
+                    record_world: true,
+                    world_atom: Some("app-misc/newly-added".into()),
+                },
+                MergedSummary {
+                    cpv: "app-misc/newly-added-2.0".into(),
+                    slot: "2".into(),
+                    record_world: true,
+                    world_atom: Some("app-misc/newly-added".into()),
+                },
+                MergedSummary {
+                    cpv: "dev-lang/python-3.13.1".into(),
+                    slot: "3.13".into(),
+                    record_world: true,
+                    world_atom: Some("dev-lang/python:3.13".into()),
+                },
+                MergedSummary {
+                    cpv: "app-misc/fallback-cp-1.2.3".into(),
+                    slot: "0".into(),
+                    record_world: true,
+                    world_atom: None,
+                },
+                MergedSummary {
+                    cpv: "dev-libs/implicit-dep-1.0".into(),
+                    slot: "0".into(),
+                    record_world: false,
+                    world_atom: None,
+                },
+            ],
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(
+        rec.recorded_world,
+        vec![
+            "app-misc/already-present",
+            "app-misc/newly-added",
+            "dev-lang/python:3.13",
+            "app-misc/fallback-cp",
+        ]
+    );
+    assert!(rec.deselected_world.is_empty());
+    let world_after_rec: Vec<String> = fs::read_to_string(&world_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    for expected in [
+        "app-misc/already-present",
+        "app-misc/newly-added",
+        "dev-lang/python:3.13",
+        "app-misc/fallback-cp",
+        "app-misc/to-remove",
+        "app-misc/keep",
+    ] {
+        assert!(
+            world_after_rec.iter().any(|l| l == expected),
+            "missing {expected} in @world: {world_after_rec:?}"
+        );
+    }
+    assert!(!world_after_rec.iter().any(|l| l == "dev-libs/implicit-dep"));
+
+    // 2. NativeMergeProvider oneshot (`record_world == false`) produces empty `recorded_world`.
+    let oneshot = runtime
+        .block_on(native_provider.finalize_wave(
+            &[MergedSummary {
+                cpv: "app-misc/oneshot-pkg-1.0".into(),
+                slot: "0".into(),
+                record_world: false,
+                world_atom: None,
+            }],
+            &[],
+        ))
+        .unwrap();
+    assert!(oneshot.recorded_world.is_empty());
+    assert!(oneshot.deselected_world.is_empty());
+
+    // 3. NativeMergeProvider deselect removes ONLY atoms present on disk, deduplicated.
+    let desel = runtime
+        .block_on(native_provider.finalize_wave(
+            &[],
+            &[
+                "app-misc/to-remove".into(),
+                "app-misc/not-in-world".into(),
+                "app-misc/to-remove".into(),
+            ],
+        ))
+        .unwrap();
+    assert!(desel.recorded_world.is_empty());
+    assert_eq!(desel.deselected_world, vec!["app-misc/to-remove"]);
+    let world_after_desel = fs::read_to_string(&world_file).unwrap();
+    assert!(!world_after_desel.contains("app-misc/to-remove"));
+    assert!(world_after_desel.contains("app-misc/keep"));
+
+    // 4. Deselecting only absent atoms (e.g. orphan-only prune) yields empty `deselected_world`.
+    let absent = runtime
+        .block_on(portage_provider.finalize_wave(&[], &["app-misc/not-in-world".into()]))
+        .unwrap();
+    assert!(absent.deselected_world.is_empty());
+    assert!(absent.world_notices.is_empty());
+
     let _ = fs::remove_dir_all(&dir);
 }

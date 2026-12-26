@@ -175,10 +175,21 @@ pub struct FinalizeOutcome {
     pub preserved_libs: Vec<PreservedLib>,
     /// `@world` recording and deselection notices.
     pub world_notices: Vec<String>,
+    /// All canonical atoms ensured in `<eroot>/var/lib/portage/world` by
+    /// [`MergeProvider::finalize_wave`] for merged explicit targets (whether
+    /// newly added or already present in `@world`, deduplicated in order);
+    /// empty when `oneshot == true` or no explicit targets merged.
+    pub recorded_world: Vec<String>,
+    /// Exact `@world` atoms actually removed from `<eroot>/var/lib/portage/world`
+    /// on disk by [`MergeProvider::finalize_wave`] (deduplicated in order);
+    /// empty when `--deselect=n`, when only orphans were removed, or when
+    /// deselection was skipped due to abort or failure.
+    pub deselected_world: Vec<String>,
     /// Non-structured ad-hoc notices emitted during wave finalization (forwarded
     /// to [`ExecEvent::Notice`]; structured `elogs`, `protected_files`,
-    /// `preserved_libs`, and `world_notices` are populated on
-    /// [`mortis_plan::ExecReport`] instead to avoid duplicate rendering).
+    /// `preserved_libs`, `world_notices`, `recorded_world`, and
+    /// `deselected_world` are populated on [`mortis_plan::ExecReport`] instead
+    /// to avoid duplicate rendering).
     pub notices: Vec<String>,
 }
 
@@ -240,8 +251,9 @@ pub trait MergeProvider: Send + Sync {
 
     /// Runs coalesced post-wave tasks (`env-update`, `ldconfig`, `@world`
     /// record/deselect, `elog`) and returns structured post-wave results
-    /// (`elogs`, `protected_files`, `preserved_libs`, `world_notices`) plus any
-    /// ad-hoc non-structured `notices`.
+    /// (`elogs`, `protected_files`, `preserved_libs`, `world_notices`,
+    /// `recorded_world`, `deselected_world`) plus any ad-hoc non-structured
+    /// `notices`.
     fn finalize_wave<'a>(
         &'a self,
         merged: &'a [MergedSummary],

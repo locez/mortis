@@ -9,7 +9,7 @@
 //! preserving trailing diagnostic lines on failure), and the daemon is shut
 //! down cleanly via `{"cmd":"quit"}` after `finalize_wave` (or on drop).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -294,6 +294,8 @@ struct HelperResponse {
     protected_files: Vec<String>,
     preserved_libs: Vec<PreservedLib>,
     world_notices: Vec<String>,
+    recorded_world: Vec<String>,
+    deselected_world: Vec<String>,
 }
 
 fn parse_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
@@ -305,6 +307,20 @@ fn parse_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_dedup_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+        for item in arr.iter().filter_map(|v| v.as_str()) {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
@@ -322,6 +338,8 @@ fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
         protected_files: parse_string_vec(parsed, "protected_files"),
         preserved_libs,
         world_notices: parse_string_vec(parsed, "world_notices"),
+        recorded_world: parse_dedup_string_vec(parsed, "recorded_world"),
+        deselected_world: parse_dedup_string_vec(parsed, "deselected_world"),
     }
 }
 
@@ -622,6 +640,8 @@ impl MergeProvider for PortageMergeProvider {
                 protected_files: resp.protected_files,
                 preserved_libs: resp.preserved_libs,
                 world_notices: resp.world_notices,
+                recorded_world: resp.recorded_world,
+                deselected_world: resp.deselected_world,
                 notices: resp.notices,
             })
         })
@@ -662,6 +682,49 @@ mod tests {
         assert!(MERGE_HELPER_PY.contains("\"protected_files\""));
         assert!(MERGE_HELPER_PY.contains("\"preserved_libs\""));
         assert!(MERGE_HELPER_PY.contains("\"world_notices\""));
+        assert!(MERGE_HELPER_PY.contains("\"recorded_world\""));
+        assert!(MERGE_HELPER_PY.contains("\"deselected_world\""));
         assert!(MERGE_HELPER_PY.contains("def _find_cfg_updates"));
+    }
+
+    #[test]
+    fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "notices": [],
+            "world_notices": [
+                "recorded app-misc/from-notice-only in @world",
+                "deselected app-misc/from-notice-only from @world"
+            ],
+            "recorded_world": [
+                "app-misc/existing",
+                "dev-lang/python:3.13",
+                "app-misc/existing",
+                "   "
+            ],
+            "deselected_world": [
+                "app-misc/removed",
+                "",
+                "app-misc/removed"
+            ]
+        });
+        let resp = parse_helper_response(&payload);
+        assert_eq!(
+            resp.recorded_world,
+            vec!["app-misc/existing", "dev-lang/python:3.13"]
+        );
+        assert_eq!(resp.deselected_world, vec!["app-misc/removed"]);
+
+        // Missing structured arrays must yield empty vectors, never regex-fallback to notices.
+        let legacy = serde_json::json!({
+            "ok": true,
+            "world_notices": [
+                "recorded app-misc/should-not-be-parsed in @world",
+                "deselected app-misc/should-not-be-parsed from @world"
+            ]
+        });
+        let legacy_resp = parse_helper_response(&legacy);
+        assert!(legacy_resp.recorded_world.is_empty());
+        assert!(legacy_resp.deselected_world.is_empty());
     }
 }

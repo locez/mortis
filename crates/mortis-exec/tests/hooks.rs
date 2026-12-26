@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mortis_exec::admission::{AdmissionConfig, HostProbe};
 use mortis_exec::native_merge::NativeMergeProvider;
@@ -32,7 +33,7 @@ use mortis_plan::{ActionKind, ElogEntry, ExecOptions};
 use mortis_pms::{Cpn, Cpv, Slot};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
-use common::{StaticProbe, action, ample_metrics, empty_solver_data, plan, rt, temp_dir};
+use common::{CpvHook, StaticProbe, action, ample_metrics, empty_solver_data, plan, rt, temp_dir};
 
 fn has_python_portage() -> bool {
     Command::new("python3")
@@ -120,6 +121,8 @@ struct StubMerger {
     deselect_seen: Mutex<Vec<Vec<String>>>,
     fail_unmerge: Option<String>,
     unmerge_notices: Vec<String>,
+    unmerge_delay: Option<Duration>,
+    on_unmerge_start: Option<CpvHook>,
 }
 
 impl MergeProvider for StubMerger {
@@ -143,6 +146,12 @@ impl MergeProvider for StubMerger {
         _reason: &'a str,
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
+            if let Some(cb) = &self.on_unmerge_start {
+                cb(cpv);
+            }
+            if let Some(delay) = self.unmerge_delay {
+                tokio::time::sleep(delay).await;
+            }
             if self.fail_unmerge.as_deref() == Some(cpv) {
                 return Err(ExecError::Merge {
                     cpv: cpv.to_owned(),
@@ -166,7 +175,50 @@ impl MergeProvider for StubMerger {
         Box::pin(async move {
             self.finalize_calls.fetch_add(1, Ordering::SeqCst);
             self.deselect_seen.lock().unwrap().push(deselect.to_vec());
-            Ok(self.finalize_outcome.clone())
+            let mut out = self.finalize_outcome.clone();
+            out.deselected_world = deselect.to_vec();
+            Ok(out)
+        })
+    }
+}
+
+struct SpyMerger {
+    inner: Arc<dyn MergeProvider>,
+    finalize_outcomes: Mutex<Vec<FinalizeOutcome>>,
+}
+
+impl MergeProvider for SpyMerger {
+    fn merge_ebuild<'a>(
+        &'a self,
+        staged: &'a StagedBuild,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        self.inner.merge_ebuild(staged)
+    }
+
+    fn merge_binpkg<'a>(
+        &'a self,
+        task: &'a BinpkgMergeTask,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        self.inner.merge_binpkg(task)
+    }
+
+    fn unmerge<'a>(
+        &'a self,
+        cpv: &'a str,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        self.inner.unmerge(cpv, reason)
+    }
+
+    fn finalize_wave<'a>(
+        &'a self,
+        merged: &'a [MergedSummary],
+        deselect: &'a [String],
+    ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
+        Box::pin(async move {
+            let outcome = self.inner.finalize_wave(merged, deselect).await?;
+            self.finalize_outcomes.lock().unwrap().push(outcome.clone());
+            Ok(outcome)
         })
     }
 }
@@ -377,6 +429,71 @@ fn world_deselect_runs_on_success_skips_on_failure_and_surfaces_unmerge_notices(
             "deselect must be empty on failed prune (keep_going={keep_going})"
         );
     }
+
+    // 3. Aborted prune wave (signal arrives while 1st unmerge is in-flight):
+    //    in-flight unmerge completes atomically, finalize_wave still runs,
+    //    deselect MUST be empty and FinalizeOutcome.deselected_world MUST be [].
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = Arc::clone(&cancel);
+    let abort_inner = Arc::new(StubMerger {
+        unmerge_delay: Some(Duration::from_millis(60)),
+        on_unmerge_start: Some(Arc::new(move |cpv| {
+            if cpv == "app-misc/a-1.0" {
+                cancel_cb.store(true, Ordering::SeqCst);
+            }
+        })),
+        ..StubMerger::default()
+    });
+    let abort_spy = Arc::new(SpyMerger {
+        inner: Arc::clone(&abort_inner) as Arc<dyn MergeProvider>,
+        finalize_outcomes: Mutex::new(Vec::new()),
+    });
+    let mut caps_abort = scheduler_caps(
+        Arc::new(RecordingRunner::default()),
+        Arc::clone(&abort_spy) as Arc<dyn MergeProvider>,
+        Arc::new(NoticeCollector::default()),
+    );
+    caps_abort
+        .provide(WorldDeselect(vec![
+            "app-misc/a".into(),
+            "app-misc/b".into(),
+        ]))
+        .unwrap();
+    let sched_abort = Scheduler::new(ExecOptions::default(), cancel);
+    let rep_abort = rt()
+        .block_on(sched_abort.run(&empty_solver_data(), &p, &caps_abort))
+        .unwrap();
+    assert!(rep_abort.aborted);
+    assert_eq!(rep_abort.summary.unmerged, 1);
+    assert_eq!(
+        *abort_inner.deselect_seen.lock().unwrap(),
+        vec![Vec::<String>::new()],
+        "aborted prune wave must pass empty deselect slice to finalize_wave"
+    );
+    let abort_outcomes = abort_spy.finalize_outcomes.lock().unwrap();
+    assert_eq!(abort_outcomes.len(), 1);
+    assert!(abort_outcomes[0].deselected_world.is_empty());
+
+    // 4. Non-uninstall wave must never forward WorldDeselect even if provided.
+    let merge_plan = plan(vec![action(ActionKind::Ebuild, "app-misc/only-merge-1.0")]);
+    let merge_only = Arc::new(StubMerger::default());
+    let mut caps_merge = scheduler_caps(
+        Arc::new(RecordingRunner::default()),
+        Arc::clone(&merge_only) as Arc<dyn MergeProvider>,
+        Arc::new(NoticeCollector::default()),
+    );
+    caps_merge
+        .provide(WorldDeselect(vec!["app-misc/stale".into()]))
+        .unwrap();
+    let rep_merge = rt()
+        .block_on(sched_ok.run(&empty_solver_data(), &merge_plan, &caps_merge))
+        .unwrap();
+    assert!(rep_merge.is_success());
+    assert_eq!(
+        *merge_only.deselect_seen.lock().unwrap(),
+        vec![Vec::<String>::new()],
+        "merge-only wave with 0 uninstalls must pass empty deselect slice"
+    );
 }
 
 #[test]
@@ -618,10 +735,14 @@ pkg_postrm() {
     fs::write(&world_file, "app-misc/keep-me\napp-misc/lifehook\n").unwrap();
 
     let unmerge_plan = plan(vec![action(ActionKind::Uninstall, "app-misc/lifehook-2.0")]);
+    let spy = Arc::new(SpyMerger {
+        inner: Arc::clone(&provider) as Arc<dyn MergeProvider>,
+        finalize_outcomes: Mutex::new(Vec::new()),
+    });
     let sink = Arc::new(NoticeCollector::default());
     let mut caps = scheduler_caps(
         Arc::new(RecordingRunner::default()),
-        Arc::clone(&provider) as Arc<dyn MergeProvider>,
+        Arc::clone(&spy) as Arc<dyn MergeProvider>,
         Arc::clone(&sink) as Arc<dyn ExecEventSink>,
     );
     caps.provide(WorldDeselect(vec![
@@ -662,6 +783,14 @@ pkg_postrm() {
         vec!["deselected app-misc/lifehook from @world"],
         "expected @world deselect notice in ExecReport.world_notices (and none for absent atom)"
     );
+    let spy_outcomes = spy.finalize_outcomes.lock().unwrap();
+    assert_eq!(spy_outcomes.len(), 1);
+    assert_eq!(
+        spy_outcomes[0].deselected_world,
+        vec!["app-misc/lifehook"],
+        "expected exact structured deselected_world from NativeMergeProvider (excluding absent atom)"
+    );
+    assert!(spy_outcomes[0].recorded_world.is_empty());
     assert!(
         sink.0.lock().unwrap().is_empty(),
         "structured elogs/world_notices must not be duplicated onto ExecEvent::Notice"
