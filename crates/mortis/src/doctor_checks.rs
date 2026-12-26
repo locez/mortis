@@ -1,0 +1,787 @@
+//! Portage configuration, repository, VDB, and `@world` health checks for
+//! `mortis doctor`:
+//! - Check 1: obsolete / redundant `/etc/portage/package.*` rules
+//! - Check 2: installed orphan VDB packages absent from all configured repos
+//! - Check 3: uninstalled `@world` entries
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use mortis_store::cache::{RepoIndex, RepoPkg, UncachedEbuild};
+use mortis_store::config::{PortageConfig, parse_logical_lines};
+use mortis_store::use_eval::{PkgMeta, UseEvaluator, expand_colon_syntax};
+use mortis_store::vdb::{VdbIndex, VdbPkg};
+
+use super::{ObsoleteRule, ObsoleteRuleKind, OrphanPackage, join_under};
+use crate::completions::{split_atom_op, split_pf};
+
+const VCS_DIRS: [&str; 8] = [
+    "CVS", "RCS", "SCCS", ".svn", ".git", ".hg", "_darcs", ".bzr",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleFileKind {
+    AcceptKeywords,
+    Keywords,
+    Use,
+    Mask,
+    Unmask,
+}
+
+impl RuleFileKind {
+    const ALL: [Self; 5] = [
+        Self::AcceptKeywords,
+        Self::Keywords,
+        Self::Use,
+        Self::Mask,
+        Self::Unmask,
+    ];
+
+    const fn dir_name(self) -> &'static str {
+        match self {
+            Self::AcceptKeywords => "package.accept_keywords",
+            Self::Keywords => "package.keywords",
+            Self::Use => "package.use",
+            Self::Mask => "package.mask",
+            Self::Unmask => "package.unmask",
+        }
+    }
+}
+
+/// Pre-built full and baseline [`UseEvaluator`] instances constructed in
+/// parallel with repository and VDB loading.
+#[derive(Debug)]
+pub(super) struct DoctorEvaluators {
+    full: UseEvaluator,
+    no_user_keywords: UseEvaluator,
+    no_user_unmask: UseEvaluator,
+    global_accept_keywords: Vec<String>,
+    env_accept_keywords: Vec<String>,
+    arch: Option<String>,
+}
+
+impl DoctorEvaluators {
+    pub(super) fn new(config: &PortageConfig) -> Self {
+        let full = UseEvaluator::new(config);
+
+        let mut cfg_no_kw = config.clone();
+        cfg_no_kw.user_package_keywords.clear();
+        let no_user_keywords = UseEvaluator::new(&cfg_no_kw);
+
+        let mut cfg_no_unmask = config.clone();
+        cfg_no_unmask.user_package_unmask.clear();
+        let no_user_unmask = UseEvaluator::new(&cfg_no_unmask);
+
+        let split_ws = |raw: Option<&str>| -> Vec<String> {
+            raw.map(|s| s.split_whitespace().map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+        let arch = config
+            .profiles
+            .iter()
+            .rev()
+            .find_map(|p| p.make_defaults.get("ARCH"))
+            .or_else(|| config.vars.get("ARCH"))
+            .filter(|s| !s.is_empty())
+            .cloned();
+
+        Self {
+            full,
+            no_user_keywords,
+            no_user_unmask,
+            global_accept_keywords: split_ws(config.var("ACCEPT_KEYWORDS")),
+            env_accept_keywords: split_ws(
+                config
+                    .env_overrides
+                    .get("ACCEPT_KEYWORDS")
+                    .map(String::as_str),
+            ),
+            arch,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ParsedRuleAtom {
+    cpn_str: String,
+    op: String,
+    repo: Option<String>,
+    has_slot: bool,
+    is_plain_cpn: bool,
+}
+
+#[derive(Debug, Default)]
+struct AtomMatcherCache {
+    by_atom: HashMap<String, UseEvaluator>,
+}
+
+impl AtomMatcherCache {
+    fn get_or_build(&mut self, atom: &str) -> &UseEvaluator {
+        self.by_atom.entry(atom.to_owned()).or_insert_with(|| {
+            let mut cfg = PortageConfig::default();
+            cfg.user_package_mask.push(atom.to_owned());
+            UseEvaluator::new(&cfg)
+        })
+    }
+}
+
+struct RuleLoc<'a> {
+    category: &'static str,
+    file: &'a str,
+    line: usize,
+    atom: &'a str,
+    zz_mortis: bool,
+}
+
+impl RuleLoc<'_> {
+    fn into_rule(
+        self,
+        kind: ObsoleteRuleKind,
+        reason: String,
+        stale_flags: Vec<String>,
+    ) -> ObsoleteRule {
+        ObsoleteRule {
+            kind,
+            category: self.category,
+            file: self.file.to_owned(),
+            line: self.line,
+            atom: self.atom.to_owned(),
+            zz_mortis: self.zz_mortis,
+            reason,
+            stale_flags,
+        }
+    }
+}
+
+/// Check 1: scans `<config_root>/etc/portage/package.{accept_keywords,keywords,use,mask,unmask}`
+/// and reports missing packages, dead version pins, redundant keyword/unmask
+/// entries, and stale `package.use` flags.
+pub(super) fn check_package_rules(
+    config: &PortageConfig,
+    repos: &RepoIndex,
+    vdb: &VdbIndex,
+    evals: &DoctorEvaluators,
+) -> (Vec<ObsoleteRule>, Vec<String>) {
+    let etc_portage = join_under(&config.config_root, "etc/portage");
+    let mut findings = Vec::new();
+    let mut warnings = Vec::new();
+    let mut matchers = AtomMatcherCache::default();
+
+    for kind in RuleFileKind::ALL {
+        let files = match walk_config_files(&etc_portage.join(kind.dir_name())) {
+            Ok(f) => f,
+            Err(err) => {
+                warnings.push(err);
+                continue;
+            }
+        };
+        for file in files {
+            let bytes = match fs::read(&file) {
+                Ok(b) => b,
+                Err(err) => {
+                    warnings.push(format!("cannot read {}: {err}", file.display()));
+                    continue;
+                }
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let file_display = file.display().to_string();
+            let zz_mortis = file.file_name().and_then(|n| n.to_str()) == Some("zz-mortis");
+
+            for (idx, raw_line) in text.lines().enumerate() {
+                let Some(tokens) = parse_line_tokens(raw_line) else {
+                    continue;
+                };
+                let loc = RuleLoc {
+                    category: kind.dir_name(),
+                    file: &file_display,
+                    line: idx + 1,
+                    atom: tokens[0],
+                    zz_mortis,
+                };
+                if let Some(finding) =
+                    inspect_rule_line(kind, loc, &tokens[1..], repos, vdb, evals, &mut matchers)
+                {
+                    findings.push(finding);
+                }
+            }
+        }
+    }
+
+    (findings, warnings)
+}
+
+fn inspect_rule_line(
+    kind: RuleFileKind,
+    loc: RuleLoc<'_>,
+    rule_args: &[&str],
+    repos: &RepoIndex,
+    vdb: &VdbIndex,
+    evals: &DoctorEvaluators,
+    matchers: &mut AtomMatcherCache,
+) -> Option<ObsoleteRule> {
+    let effective_atom = if matches!(kind, RuleFileKind::Mask | RuleFileKind::Unmask) {
+        loc.atom.strip_prefix('-').unwrap_or(loc.atom)
+    } else {
+        loc.atom
+    };
+    let parsed = parse_rule_atom(effective_atom)?;
+    let (all_repo, all_uncached, all_vdb) = lookup_cpn(repos, vdb, &parsed.cpn_str)?;
+
+    // 1A: Missing package across all repos and installed VDB.
+    if all_repo.is_empty() && all_uncached.is_empty() && all_vdb.is_empty() {
+        return Some(loc.into_rule(
+            ObsoleteRuleKind::MissingPackage,
+            format!(
+                "package '{}' does not exist in any configured repository or VDB",
+                parsed.cpn_str
+            ),
+            Vec::new(),
+        ));
+    }
+
+    let (matched_repo, matched_uncached, matched_vdb) = filter_matched(
+        effective_atom,
+        &parsed,
+        all_repo,
+        all_uncached,
+        all_vdb,
+        matchers,
+    );
+
+    // Dead pinned rule (`=ver`, `~ver`, `:slot`, or `::repo`) matching nothing
+    // (never flag preventive `package.mask` rules).
+    if kind != RuleFileKind::Mask
+        && matched_repo.is_empty()
+        && matched_uncached.is_empty()
+        && matched_vdb.is_empty()
+    {
+        let is_pinned =
+            matches!(parsed.op.as_str(), "=" | "~") || parsed.repo.is_some() || parsed.has_slot;
+        return is_pinned.then(|| {
+            loc.into_rule(
+                ObsoleteRuleKind::NoMatchingVersion,
+                "matches no available ebuild or installed package".to_owned(),
+                Vec::new(),
+            )
+        });
+    }
+
+    // Uncached overlay ebuilds lack KEYWORDS/IUSE metadata: never false-flag.
+    if !matched_uncached.is_empty() {
+        return None;
+    }
+
+    match kind {
+        RuleFileKind::AcceptKeywords | RuleFileKind::Keywords => {
+            check_redundant_accept_keywords(rule_args, &matched_repo, &matched_vdb, evals).map(
+                |reason| {
+                    loc.into_rule(
+                        ObsoleteRuleKind::RedundantAcceptKeywords,
+                        reason,
+                        Vec::new(),
+                    )
+                },
+            )
+        }
+        RuleFileKind::Unmask => {
+            let redundant = !matched_repo.is_empty()
+                && matched_repo.iter().all(|rp| {
+                    evals
+                        .no_user_unmask
+                        .check_mask(&PkgMeta::from(*rp))
+                        .is_none()
+                });
+            redundant.then(|| {
+                loc.into_rule(
+                    ObsoleteRuleKind::RedundantUnmask,
+                    format!(
+                        "no matching ebuild of '{}' is masked by repository, profile, or package.mask",
+                        parsed.cpn_str
+                    ),
+                    Vec::new(),
+                )
+            })
+        }
+        RuleFileKind::Use => {
+            let stale = find_stale_use_flags(rule_args, &matched_repo, &matched_vdb, evals);
+            if stale.is_empty() {
+                return None;
+            }
+            let reason = if stale.len() == 1 {
+                format!(
+                    "USE flag '{}' is not declared in IUSE of any matching ebuild",
+                    stale[0]
+                )
+            } else {
+                format!(
+                    "USE flags '{}' are not declared in IUSE of any matching ebuild",
+                    stale.join("', '")
+                )
+            };
+            Some(loc.into_rule(ObsoleteRuleKind::StaleUseFlag, reason, stale))
+        }
+        RuleFileKind::Mask => None,
+    }
+}
+
+fn check_redundant_accept_keywords(
+    rule_args: &[&str],
+    matched_repo: &[&RepoPkg],
+    matched_vdb: &[&VdbPkg],
+    evals: &DoctorEvaluators,
+) -> Option<String> {
+    // Negative keyword overrides (e.g. `-~amd64`, `-*`) restrict rather than
+    // accept keywords and must never be flagged as redundant accept rules.
+    if rule_args.iter().any(|k| k.starts_with('-')) {
+        return None;
+    }
+
+    let rule_kws: Vec<String> = rule_args.iter().map(|s| (*s).to_owned()).collect();
+    let repo_cpvs: HashSet<String> = matched_repo.iter().map(|p| p.cpv.to_string()).collect();
+
+    let mut checked = 0usize;
+    let mut all_baseline_accepted = true;
+    let mut any_unlocked = false;
+
+    let mut evaluate = |meta: PkgMeta<'_>| {
+        checked += 1;
+        if evals.no_user_keywords.check_keywords(&meta).is_err() {
+            all_baseline_accepted = false;
+            if rule_unlocks_keywords(
+                &evals.global_accept_keywords,
+                &evals.env_accept_keywords,
+                &rule_kws,
+                meta.keywords,
+            ) {
+                any_unlocked = true;
+            }
+        }
+    };
+
+    for rp in matched_repo {
+        evaluate(PkgMeta::from(*rp));
+    }
+    for vp in matched_vdb {
+        // Repo metadata is authoritative when the same CPV exists in a repo;
+        // skip VDB entries lacking KEYWORDS so minimal VDBs don't look live.
+        if !vp.keywords.is_empty() && !repo_cpvs.contains(&vp.cpv.to_string()) {
+            evaluate(PkgMeta::from(*vp));
+        }
+    }
+
+    if checked == 0 || any_unlocked {
+        return None;
+    }
+
+    Some(if all_baseline_accepted {
+        "all matching ebuilds are already keyword-accepted without this rule".to_owned()
+    } else {
+        "does not unlock any unaccepted matching ebuild on this host".to_owned()
+    })
+}
+
+fn rule_unlocks_keywords(
+    global_accept_keywords: &[String],
+    env_accept_keywords: &[String],
+    rule_kws: &[String],
+    pkg_kws: &[impl ToString],
+) -> bool {
+    let mut all = global_accept_keywords.to_vec();
+    if rule_kws.is_empty() {
+        for k in global_accept_keywords {
+            if !k.starts_with('~') && !k.starts_with('-') {
+                all.push(format!("~{k}"));
+            }
+        }
+    } else {
+        all.extend(rule_kws.iter().cloned());
+    }
+    all.extend(env_accept_keywords.iter().cloned());
+
+    let mut accepted = BTreeSet::new();
+    for kw in all {
+        if kw == "-*" {
+            accepted.clear();
+        } else if let Some(neg) = kw.strip_prefix('-') {
+            accepted.remove(neg);
+        } else {
+            accepted.insert(kw);
+        }
+    }
+
+    let mygroups: Vec<String> = pkg_kws.iter().map(ToString::to_string).collect();
+    let mut has_stable = false;
+    let mut has_testing = false;
+    for gp in &mygroups {
+        if gp == "*" {
+            return true;
+        } else if gp == "~*" {
+            has_testing = true;
+            if accepted.iter().any(|x| x.starts_with('~')) {
+                return true;
+            }
+        } else if accepted.contains(gp) {
+            return true;
+        } else if gp.starts_with('~') {
+            has_testing = true;
+        } else if !gp.starts_with('-') {
+            has_stable = true;
+        }
+    }
+    (has_testing && accepted.contains("~*"))
+        || (has_stable && accepted.contains("*"))
+        || accepted.contains("**")
+}
+
+fn find_stale_use_flags(
+    rule_args: &[&str],
+    matched_repo: &[&RepoPkg],
+    matched_vdb: &[&VdbPkg],
+    evals: &DoctorEvaluators,
+) -> Vec<String> {
+    if rule_args.is_empty()
+        || (matched_repo.is_empty()
+            && matched_vdb
+                .iter()
+                .all(|v| v.iuse.is_empty() && v.iuse_effective.is_none()))
+    {
+        return Vec::new();
+    }
+
+    let mut known_iuse: HashSet<&str> = evals
+        .full
+        .profile_iuse_effective()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if let Some(arch) = evals.arch.as_deref() {
+        known_iuse.insert(arch);
+    }
+    for rp in matched_repo {
+        known_iuse.extend(rp.iuse.iter().map(|e| e.flag.as_str()));
+    }
+    for vp in matched_vdb {
+        known_iuse.extend(vp.iuse.iter().map(|e| e.flag.as_str()));
+        if let Some(eff) = &vp.iuse_effective {
+            known_iuse.extend(eff.iter().map(String::as_str));
+        }
+    }
+
+    let raw_tokens: Vec<String> = rule_args.iter().map(|s| (*s).to_owned()).collect();
+    let mut stale = Vec::new();
+    let mut seen = HashSet::new();
+    for tok in expand_colon_syntax(&raw_tokens) {
+        if tok == "-*" || tok == "*" || tok.contains('*') {
+            continue;
+        }
+        let flag = tok.trim_start_matches(['-', '+']);
+        if !flag.is_empty() && !known_iuse.contains(flag) && seen.insert(flag.to_owned()) {
+            stale.push(flag.to_owned());
+        }
+    }
+    stale
+}
+
+fn filter_matched<'a>(
+    raw_atom: &str,
+    parsed: &ParsedRuleAtom,
+    all_repo: Vec<&'a RepoPkg>,
+    all_uncached: Vec<&'a UncachedEbuild>,
+    all_vdb: Vec<&'a VdbPkg>,
+    matchers: &mut AtomMatcherCache,
+) -> (Vec<&'a RepoPkg>, Vec<&'a UncachedEbuild>, Vec<&'a VdbPkg>) {
+    if parsed.is_plain_cpn {
+        return (all_repo, all_uncached, all_vdb);
+    }
+    let matcher = matchers.get_or_build(raw_atom);
+    let repo = all_repo
+        .into_iter()
+        .filter(|p| matcher.check_mask(&PkgMeta::from(*p)).is_some())
+        .collect();
+    let vdb = all_vdb
+        .into_iter()
+        .filter(|p| matcher.check_mask(&PkgMeta::from(*p)).is_some())
+        .collect();
+    let uncached = all_uncached
+        .into_iter()
+        .filter(|u| parsed.repo.as_deref().is_none_or(|r| u.repo == r))
+        .collect();
+    (repo, uncached, vdb)
+}
+
+fn lookup_cpn<'a>(
+    repos: &'a RepoIndex,
+    vdb: &'a VdbIndex,
+    cpn_str: &str,
+) -> Option<(Vec<&'a RepoPkg>, Vec<&'a UncachedEbuild>, Vec<&'a VdbPkg>)> {
+    let cpn = cpn_str.parse().ok()?;
+    let repo_pkgs = repos.get(&cpn).collect();
+    let uncached = repos
+        .uncached_by_cpn
+        .get(&cpn)
+        .map(|v| v.iter().collect())
+        .unwrap_or_default();
+    let vdb_pkgs = vdb.get(&cpn).collect();
+    Some((repo_pkgs, uncached, vdb_pkgs))
+}
+
+fn parse_rule_atom(raw: &str) -> Option<ParsedRuleAtom> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') || matches!(trimmed, "*" | "-*") {
+        return None;
+    }
+    let (op, rest) = split_atom_op(trimmed);
+    if matches!(op, "!" | "!!") {
+        return None;
+    }
+    let (rest, has_use) = match rest.split_once('[') {
+        Some((head, _)) => (head, true),
+        None => (rest, false),
+    };
+    let (rest, repo) = match rest.split_once("::") {
+        Some((head, r)) if !r.is_empty() => (head, Some(r.to_owned())),
+        Some((head, _)) => (head, None),
+        None => (rest, None),
+    };
+    let (rest, has_slot) = match rest.split_once(':') {
+        Some((head, _)) => (head, true),
+        None => (rest, false),
+    };
+    let (cat, pkg_or_pf) = rest.split_once('/')?;
+    if cat.is_empty() || pkg_or_pf.is_empty() || pkg_or_pf.contains('/') || cat.contains(['*', '?'])
+    {
+        return None;
+    }
+
+    let pn = if op.is_empty() {
+        if pkg_or_pf.contains(['*', '?']) {
+            return None;
+        }
+        pkg_or_pf
+    } else if op == "=" && pkg_or_pf.ends_with('*') {
+        let stripped = pkg_or_pf.trim_end_matches('*').trim_end_matches('.');
+        if let Some((name, _)) = split_pf(stripped) {
+            name
+        } else if let Some((name, ver)) = pkg_or_pf.rsplit_once('-')
+            && ver.starts_with('*')
+            && ver.ends_with('*')
+            && !name.is_empty()
+        {
+            name
+        } else {
+            return None;
+        }
+    } else {
+        split_pf(pkg_or_pf)?.0
+    };
+
+    if pn.is_empty() || pn.contains(['*', '?']) {
+        return None;
+    }
+    let is_plain_cpn = op.is_empty() && repo.is_none() && !has_slot && !has_use;
+    Some(ParsedRuleAtom {
+        cpn_str: format!("{cat}/{pn}"),
+        op: op.to_owned(),
+        repo,
+        has_slot,
+        is_plain_cpn,
+    })
+}
+
+fn parse_line_tokens(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed
+        .split_whitespace()
+        .take_while(|tok| !tok.starts_with('#'))
+        .collect();
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Walks a Portage config path (file or directory) in exact Portage
+/// `_recursive_file_list` lexicographic DFS order, skipping dotfiles, `*~`
+/// backups, VCS directories, and dangling symlinks.
+fn walk_config_files(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("cannot access {}: {err}", path.display())),
+    };
+    if meta.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !meta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(path.to_path_buf(), true)];
+    while let Some((cur, is_dir)) = stack.pop() {
+        if !is_dir {
+            out.push(cur);
+            continue;
+        }
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("cannot read directory {}: {err}", cur.display())),
+        };
+        let mut children: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (!name.starts_with('.') && !name.ends_with('~')).then(|| (name, e.path()))
+            })
+            .collect();
+        children.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, child) in children {
+            let Ok(st) = fs::metadata(&child) else {
+                continue;
+            };
+            if st.is_dir() {
+                if !VCS_DIRS.contains(&name.as_str()) {
+                    stack.push((child, true));
+                }
+            } else if st.is_file() {
+                stack.push((child, false));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Check 2: installed VDB packages whose CPN is absent from all configured
+/// repositories (`repos.by_cpn` and `repos.uncached_by_cpn`).
+pub(super) fn check_orphan_packages(repos: &RepoIndex, vdb: &VdbIndex) -> Vec<OrphanPackage> {
+    vdb.packages
+        .iter()
+        .filter(|pkg| {
+            !repos.by_cpn.contains_key(&pkg.cpn) && !repos.uncached_by_cpn.contains_key(&pkg.cpn)
+        })
+        .map(|pkg| OrphanPackage {
+            cpv: pkg.cpv.to_string(),
+            slot: pkg.slot.to_string(),
+            repo: pkg.repo.clone(),
+        })
+        .collect()
+}
+
+/// Check 3: reads `<root>/var/lib/portage/world` and reports entries that are
+/// not currently installed in `vdb`.
+pub(super) fn check_world_missing(
+    config: &PortageConfig,
+    vdb: &VdbIndex,
+) -> (Vec<String>, Option<String>) {
+    let world_path = join_under(&config.root, "var/lib/portage/world");
+    let text = match fs::read_to_string(&world_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return (Vec::new(), None),
+        Err(err) => {
+            return (
+                Vec::new(),
+                Some(format!("cannot read {}: {err}", world_path.display())),
+            );
+        }
+    };
+
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    let mut matchers = AtomMatcherCache::default();
+
+    for tokens in parse_logical_lines(&text) {
+        let Some(atom) = tokens.first() else {
+            continue;
+        };
+        if atom.starts_with('@') || !seen.insert(atom.clone()) {
+            continue;
+        }
+        if !world_atom_installed(atom, vdb, &mut matchers) {
+            missing.push(atom.clone());
+        }
+    }
+    (missing, None)
+}
+
+fn world_atom_installed(atom: &str, vdb: &VdbIndex, matchers: &mut AtomMatcherCache) -> bool {
+    let Some(parsed) = parse_rule_atom(atom) else {
+        return vdb
+            .packages
+            .iter()
+            .any(|p| p.cpn.to_string() == atom || p.cpv.to_string() == atom);
+    };
+    let Ok(cpn) = parsed.cpn_str.parse() else {
+        return false;
+    };
+    if parsed.is_plain_cpn {
+        return vdb.by_cpn.contains_key(&cpn);
+    }
+    let matcher = matchers.get_or_build(atom);
+    vdb.get(&cpn)
+        .any(|vp| matcher.check_mask(&PkgMeta::from(vp)).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rule_atom_handles_exact_versioned_globs_and_skips_wildcards() {
+        let plain = parse_rule_atom("app-misc/ripgrep").unwrap();
+        assert_eq!(plain.cpn_str, "app-misc/ripgrep");
+        assert!(plain.is_plain_cpn);
+
+        let pinned = parse_rule_atom("=sys-apps/pkg-1.2.3-r1:0::gentoo").unwrap();
+        assert_eq!(pinned.cpn_str, "sys-apps/pkg");
+        assert_eq!(pinned.op, "=");
+        assert_eq!(pinned.repo.as_deref(), Some("gentoo"));
+        assert!(pinned.has_slot && !pinned.is_plain_cpn);
+
+        let ver_glob = parse_rule_atom("=dev-lang/python-3.13*").unwrap();
+        assert_eq!(ver_glob.cpn_str, "dev-lang/python");
+        assert_eq!(ver_glob.op, "=");
+
+        let live_glob = parse_rule_atom("=app-misc/foo-*9999*").unwrap();
+        assert_eq!(live_glob.cpn_str, "app-misc/foo");
+
+        for skip in [
+            "*/*",
+            "*/*::overlay",
+            "dev-python/*",
+            "*/foo",
+            "@world",
+            "-*",
+        ] {
+            assert!(parse_rule_atom(skip).is_none(), "expected skip for {skip}");
+        }
+    }
+
+    #[test]
+    fn rule_unlocks_keywords_handles_testing_live_and_default_arch() {
+        let global = vec!["amd64".to_owned()];
+        let no_env: Vec<String> = Vec::new();
+
+        assert!(rule_unlocks_keywords(
+            &global,
+            &no_env,
+            &["~amd64".into()],
+            &["~amd64"]
+        ));
+        assert!(!rule_unlocks_keywords(
+            &global,
+            &no_env,
+            &["~amd64".into()],
+            &[] as &[&str]
+        ));
+        assert!(rule_unlocks_keywords(
+            &global,
+            &no_env,
+            &["**".into()],
+            &[] as &[&str]
+        ));
+        assert!(rule_unlocks_keywords(&global, &no_env, &[], &["~amd64"]));
+        assert!(!rule_unlocks_keywords(&global, &no_env, &[], &["~arm64"]));
+    }
+}

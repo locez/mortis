@@ -1,0 +1,507 @@
+//! End-to-end black-box CLI integration tests for `mortis doctor`.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use common::{CliFixture, parse_single_json};
+
+struct VdbEntry<'a> {
+    cat: &'a str,
+    pf: &'a str,
+    slot: &'a str,
+    repo: &'a str,
+    iuse: &'a str,
+    keywords: &'a str,
+}
+
+fn write_vdb(root: &Path, entry: &VdbEntry<'_>) {
+    let dir = root.join("var/db/pkg").join(entry.cat).join(entry.pf);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("EAPI"), "8\n").unwrap();
+    fs::write(dir.join("SLOT"), format!("{}\n", entry.slot)).unwrap();
+    fs::write(dir.join("repository"), format!("{}\n", entry.repo)).unwrap();
+    if !entry.iuse.is_empty() {
+        fs::write(dir.join("IUSE"), format!("{}\n", entry.iuse)).unwrap();
+    }
+    if !entry.keywords.is_empty() {
+        fs::write(dir.join("KEYWORDS"), format!("{}\n", entry.keywords)).unwrap();
+    }
+}
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn add_repo_pkg_slot(fx: &CliFixture, cat: &str, pf: &str, slot: &str, keywords: &str, iuse: &str) {
+    let dir = fx.repo_dir.join("metadata/md5-cache").join(cat);
+    fs::create_dir_all(&dir).unwrap();
+    let content = format!(
+        "DEFINED_PHASES=-\nEAPI=8\nIUSE={iuse}\nKEYWORDS={keywords}\nLICENSE=MIT\nRDEPEND=\nSLOT={slot}\n_md5_=00000000000000000000000000000000\n"
+    );
+    fs::write(dir.join(pf), content).unwrap();
+}
+
+/// Populates the shared base packages and legitimate Portage rules used by both
+/// healthy and unhealthy fixtures so false-positive guards are always active.
+fn populate_base_healthy_system(fx: &CliFixture) {
+    write_file(
+        &fx.dir,
+        "etc/portage/make.conf",
+        "ACCEPT_KEYWORDS=\"amd64\"\n\
+         ACCEPT_LICENSE=\"@FREE\"\n\
+         CONFIG_PROTECT=\"/etc\"\n\
+         CONFIG_PROTECT_MASK=\"/etc/env.d\"\n",
+    );
+
+    // Repo packages covering stable, testing, live 9999, masked, slotted, and USE_EXPAND.
+    fx.add_pkg(
+        "sys-apps",
+        "stable-pkg-1.0",
+        "amd64",
+        "MIT",
+        "+ssl debug",
+        "",
+    );
+    fx.add_pkg(
+        "app-misc",
+        "testing-pkg-2.0",
+        "~amd64",
+        "MIT",
+        "wayland",
+        "",
+    );
+    fx.add_pkg(
+        "sys-apps",
+        "stable-with-live-1.0",
+        "amd64",
+        "MIT",
+        "ssl",
+        "",
+    );
+    fx.add_pkg("sys-apps", "stable-with-live-9999", "", "MIT", "ssl", "");
+    fx.add_pkg("dev-libs", "hard-masked-1.0", "amd64", "MIT", "", "");
+    fx.add_pkg("dev-libs", "not-masked-1.0", "amd64", "MIT", "", "");
+    fx.add_pkg(
+        "app-misc",
+        "with-flags-1.0",
+        "amd64",
+        "MIT",
+        "+ssl debug python_targets_python3_13",
+        "",
+    );
+    add_repo_pkg_slot(fx, "dev-lang", "python-3.13.1", "3.13/3.13", "amd64", "ssl");
+
+    // Repository package.mask for dev-libs/hard-masked.
+    write_file(
+        &fx.repo_dir,
+        "profiles/package.mask",
+        "# Masked upstream\n=dev-libs/hard-masked-1.0\n",
+    );
+
+    // Legitimate /etc/portage/package.* rules that MUST NEVER be false-flagged:
+    // - wildcard globs (*/*, app-misc/*)
+    // - genuinely needed ~amd64 and ** rules
+    // - genuinely needed package.unmask for repo-masked pkg
+    // - valid plain + negative + USE_EXPAND: colon syntax flags
+    // - preventive package.mask for existing package
+    write_file(
+        &fx.dir,
+        "etc/portage/package.accept_keywords/needed",
+        "# Wildcards must be skipped cleanly\n\
+         */*::nonexistent ~amd64\n\
+         app-misc/* ~amd64\n\
+         app-misc/testing-pkg ~amd64\n\
+         =sys-apps/stable-with-live-9999 **\n\
+         sys-apps/stable-pkg -~amd64\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.unmask/needed",
+        "=dev-libs/hard-masked-1.0\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.use/valid",
+        "*/* ssl\n\
+         app-misc/* -debug\n\
+         app-misc/with-flags ssl -debug PYTHON_TARGETS: python3_13\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.mask/preventive",
+        ">=sys-apps/stable-pkg-9.0\n",
+    );
+
+    // Installed VDB packages matching @world cleanly.
+    write_vdb(
+        &fx.dir,
+        &VdbEntry {
+            cat: "sys-apps",
+            pf: "stable-pkg-1.0",
+            slot: "0",
+            repo: "test",
+            iuse: "+ssl debug",
+            keywords: "amd64",
+        },
+    );
+    write_vdb(
+        &fx.dir,
+        &VdbEntry {
+            cat: "dev-lang",
+            pf: "python-3.13.1",
+            slot: "3.13/3.13",
+            repo: "test",
+            iuse: "ssl",
+            keywords: "amd64",
+        },
+    );
+    fx.write_world("sys-apps/stable-pkg\ndev-lang/python:3.13\n");
+}
+
+#[test]
+fn healthy_system_exits_zero_in_human_quiet_and_json_modes() {
+    let fx = CliFixture::with_portage("doctor", "healthy");
+    populate_base_healthy_system(&fx);
+
+    // 1. Human mode with --color=never -> exit 0, healthy banner, zero ANSI.
+    let human = fx.run_rooted("doctor", &["--color=never"], &[]);
+    assert_eq!(human.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stdout.contains("System healthy: no issues found (checked in "),
+        "unexpected stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains('\x1b'),
+        "ANSI leaked on stdout: {stdout:?}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
+
+    // 2. Quiet mode -> exit 0, zero bytes on stdout.
+    let quiet = fx.run_rooted("doctor", &["-q"], &[]);
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(
+        quiet.stdout.is_empty(),
+        "quiet healthy run must print nothing, got: {:?}",
+        String::from_utf8_lossy(&quiet.stdout)
+    );
+
+    // 3. JSON mode -> exit 0, single clean JSON document, zero stderr.
+    let json_out = fx.run_rooted("doctor", &["--json"], &[]);
+    assert_eq!(json_out.status.code(), Some(0));
+    assert!(
+        json_out.stderr.is_empty(),
+        "unexpected stderr in --json mode: {:?}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let doc = parse_single_json(&json_out.stdout);
+    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["issue_count"], 0);
+    assert!(doc["elapsed_ms"].is_u64());
+    for field in [
+        "obsolete_rules",
+        "orphan_packages",
+        "world_missing",
+        "preserved_libs",
+        "config_protect",
+    ] {
+        assert_eq!(
+            doc[field].as_array().unwrap().len(),
+            0,
+            "{field} should be empty"
+        );
+    }
+}
+
+#[test]
+fn doctor_detects_all_five_check_categories_with_zero_false_positives() {
+    let fx = CliFixture::with_portage("doctor", "unhealthy");
+    populate_base_healthy_system(&fx);
+
+    // Check 1A: dead package.use rule for nonexistent app-misc/deleted.
+    write_file(
+        &fx.dir,
+        "etc/portage/package.use/dead",
+        "# comment line\napp-misc/deleted foo bar\n",
+    );
+
+    // Check 1B: redundant package.accept_keywords/zz-mortis for already-stable pkg,
+    // plus redundant ~amd64 on a pkg whose only other version is live 9999 (which ~amd64 cannot unlock),
+    // plus a dead version-pinned rule (=0.1), plus legacy package.keywords entry.
+    write_file(
+        &fx.dir,
+        "etc/portage/package.accept_keywords/zz-mortis",
+        "sys-apps/stable-pkg ~amd64\n\
+         sys-apps/stable-with-live ~amd64\n\
+         =sys-apps/stable-pkg-0.1 ~amd64\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.keywords",
+        "=sys-apps/stable-pkg-1.0 ~amd64\n",
+    );
+
+    // Check 1C: redundant package.unmask for unmasked package.
+    write_file(
+        &fx.dir,
+        "etc/portage/package.unmask/redundant",
+        "dev-libs/not-masked\n",
+    );
+
+    // Check 1D: stale USE flags (plain + colon-expanded) alongside valid flags.
+    write_file(
+        &fx.dir,
+        "etc/portage/package.use/stale",
+        "app-misc/with-flags ssl obsolete_flag PYTHON_TARGETS: python3_13 python3_9\n",
+    );
+
+    // Check 2: installed orphan package absent from all configured repos.
+    write_vdb(
+        &fx.dir,
+        &VdbEntry {
+            cat: "dev-util",
+            pf: "orphan-1.0",
+            slot: "0",
+            repo: "removed-overlay",
+            iuse: "",
+            keywords: "amd64",
+        },
+    );
+
+    // Check 3: uninstalled @world entries (missing package + missing slot).
+    fx.write_world(
+        "sys-apps/stable-pkg\n\
+         dev-lang/python:3.13\n\
+         app-misc/uninstalled-world\n\
+         dev-lang/python:3.12\n",
+    );
+
+    // Check 4: pending @preserved-rebuild (live .so + SONAME symlink + already-deleted .so).
+    write_file(&fx.dir, "usr/lib64/libold.so.1.0", "elf");
+    symlink("libold.so.1.0", fx.dir.join("usr/lib64/libold.so.1")).unwrap();
+    write_file(
+        &fx.dir,
+        "var/lib/portage/preserved_libs_registry",
+        r#"{"dev-libs/oldlib:0": ["dev-libs/oldlib-1.0", "42", ["/usr/lib64/libold.so.1", "/usr/lib64/libold.so.1.0", "/usr/lib64/libdeleted.so.9"]]}"#,
+    );
+
+    // Check 5: 12 pending CONFIG_PROTECT updates + masked & invalid files that must be ignored.
+    for i in 0..12 {
+        write_file(&fx.dir, &format!("etc/._cfg00{i:02}_cfg{i:02}.conf"), "new");
+    }
+    write_file(&fx.dir, "etc/env.d/._cfg0000_99masked", "masked");
+    write_file(&fx.dir, "etc/._cfgabcd_invalid.conf", "bad digits");
+
+    // --- Verify --json output & exit code 1 with zero stderr ---
+    let json_out = fx.run_rooted("doctor", &["--json"], &[]);
+    assert_eq!(json_out.status.code(), Some(1));
+    assert!(
+        json_out.stderr.is_empty(),
+        "exit 1 in --json mode must emit zero stderr, got: {:?}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let doc = parse_single_json(&json_out.stdout);
+    assert_eq!(doc["healthy"], false);
+
+    let obs = doc["obsolete_rules"].as_array().unwrap();
+    // Exact 7 expected obsolete rules (zero false positives on needed/valid/wildcard rules!):
+    // 1. package.accept_keywords/zz-mortis:1 sys-apps/stable-pkg (redundant_accept_keywords, zz_mortis=true)
+    // 2. package.accept_keywords/zz-mortis:2 sys-apps/stable-with-live (redundant_accept_keywords, zz_mortis=true)
+    // 3. package.accept_keywords/zz-mortis:3 =sys-apps/stable-pkg-0.1 (no_matching_version, zz_mortis=true)
+    // 4. package.keywords:1 =sys-apps/stable-pkg-1.0 (redundant_accept_keywords)
+    // 5. package.use/dead:2 app-misc/deleted (missing_package)
+    // 6. package.use/stale:1 app-misc/with-flags (stale_use_flag: obsolete_flag, python_targets_python3_9)
+    // 7. package.unmask/redundant:1 dev-libs/not-masked (redundant_unmask)
+    assert_eq!(obs.len(), 7, "unexpected obsolete_rules: {obs:#?}");
+
+    assert!(obs.iter().any(|r| {
+        r["kind"] == "no_matching_version"
+            && r["atom"] == "=sys-apps/stable-pkg-0.1"
+            && r["zz_mortis"] == true
+            && r["line"] == 3
+    }));
+
+    assert!(obs.iter().any(|r| {
+        r["kind"] == "missing_package" && r["atom"] == "app-misc/deleted" && r["line"] == 2
+    }));
+    assert!(obs.iter().any(|r| {
+        r["kind"] == "redundant_accept_keywords"
+            && r["atom"] == "sys-apps/stable-pkg"
+            && r["zz_mortis"] == true
+            && r["line"] == 1
+    }));
+    assert!(obs.iter().any(|r| {
+        r["kind"] == "redundant_accept_keywords"
+            && r["atom"] == "sys-apps/stable-with-live"
+            && r["zz_mortis"] == true
+            && r["line"] == 2
+    }));
+    assert!(obs.iter().any(|r| {
+        r["kind"] == "redundant_accept_keywords"
+            && r["category"] == "package.keywords"
+            && r["atom"] == "=sys-apps/stable-pkg-1.0"
+    }));
+    assert!(
+        obs.iter()
+            .any(|r| { r["kind"] == "redundant_unmask" && r["atom"] == "dev-libs/not-masked" })
+    );
+    let stale_rule = obs
+        .iter()
+        .find(|r| r["kind"] == "stale_use_flag" && r["atom"] == "app-misc/with-flags")
+        .expect("missing stale_use_flag finding");
+    let stale_flags: Vec<&str> = stale_rule["stale_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stale_flags,
+        vec!["obsolete_flag", "python_targets_python3_9"]
+    );
+
+    // Verify false-positive guards NEVER appeared in obsolete_rules.
+    for kept in [
+        "app-misc/testing-pkg",
+        "=sys-apps/stable-with-live-9999",
+        "=dev-libs/hard-masked-1.0",
+        ">=sys-apps/stable-pkg-9.0",
+        "*/*",
+        "app-misc/*",
+    ] {
+        assert!(
+            !obs.iter().any(|r| r["atom"] == kept),
+            "false positive on {kept}: {obs:#?}"
+        );
+    }
+
+    // Check 2: orphan_packages.
+    let orphans = doc["orphan_packages"].as_array().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0]["cpv"], "dev-util/orphan-1.0");
+    assert_eq!(orphans[0]["slot"], "0");
+    assert_eq!(orphans[0]["repo"], "removed-overlay");
+
+    // Check 3: world_missing.
+    let world_missing: Vec<&str> = doc["world_missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        world_missing,
+        vec!["app-misc/uninstalled-world", "dev-lang/python:3.12"]
+    );
+
+    // Check 4: preserved_libs (live file + SONAME symlink retained, deleted file pruned).
+    let plibs = doc["preserved_libs"].as_array().unwrap();
+    assert_eq!(plibs.len(), 1);
+    assert_eq!(plibs[0]["cpv"], "dev-libs/oldlib-1.0");
+    assert_eq!(
+        plibs[0]["paths"],
+        serde_json::json!(["/usr/lib64/libold.so.1", "/usr/lib64/libold.so.1.0"])
+    );
+
+    // Check 5: config_protect (strictly 12 valid files; masked/invalid excluded).
+    let cfg_protect = doc["config_protect"].as_array().unwrap();
+    assert_eq!(
+        cfg_protect.len(),
+        12,
+        "unexpected cfg_protect: {cfg_protect:#?}"
+    );
+    assert!(cfg_protect.iter().all(|p| {
+        let s = p.as_str().unwrap();
+        !s.contains("99masked") && !s.contains("invalid")
+    }));
+
+    // issue_count == 7 + 1 + 2 + 1 + 12 = 23.
+    assert_eq!(doc["issue_count"], 23);
+
+    // --- Verify Normal human output (caps CONFIG_PROTECT at 10) ---
+    let normal = fx.run_rooted("doctor", &["--color=never"], &[]);
+    assert_eq!(normal.status.code(), Some(1));
+    let normal_out = String::from_utf8_lossy(&normal.stdout);
+    assert!(!normal_out.contains('\x1b'));
+    assert!(normal_out.contains("Obsolete / redundant /etc/portage rules (7):"));
+    assert!(normal_out.contains("[zz-mortis]"));
+    assert!(normal_out.contains("Installed orphan packages (1):"));
+    assert!(normal_out.contains("dev-util/orphan-1.0:0::removed-overlay"));
+    assert!(normal_out.contains("Uninstalled @world entries (2):"));
+    assert!(normal_out.contains("Pending @preserved-rebuild (1):"));
+    assert!(normal_out.contains("mortis weave @preserved-rebuild"));
+    assert!(normal_out.contains("Pending CONFIG_PROTECT updates (12):"));
+    assert!(normal_out.contains("... and 2 more (use -v to show all)"));
+    assert!(!normal_out.contains("._cfg0011_cfg11.conf"));
+    assert!(normal_out.contains("dispatch-conf"));
+
+    // --- Verify -v output shows ALL 12 CONFIG_PROTECT files ---
+    let verbose = fx.run_rooted("doctor", &["-v", "--color=never"], &[]);
+    assert_eq!(verbose.status.code(), Some(1));
+    let verbose_out = String::from_utf8_lossy(&verbose.stdout);
+    assert!(!verbose_out.contains('\x1b'));
+    assert!(verbose_out.contains("._cfg0011_cfg11.conf"));
+    assert!(!verbose_out.contains("use -v to show all"));
+
+    // --- Verify -q output prints strictly 1 concise line per finding ---
+    let quiet = fx.run_rooted("doctor", &["-q"], &[]);
+    assert_eq!(quiet.status.code(), Some(1));
+    let quiet_out = String::from_utf8_lossy(&quiet.stdout);
+    assert!(!quiet_out.contains('\x1b'));
+    assert_eq!(quiet_out.lines().count(), 23, "quiet output:\n{quiet_out}");
+}
+
+#[test]
+fn color_controls_and_emerge_default_opts_are_honored() {
+    let fx = CliFixture::with_portage("doctor", "color-opts");
+    populate_base_healthy_system(&fx);
+    write_file(&fx.dir, "etc/._cfg0000_foo.conf", "new");
+
+    // NO_COLOR=1 and TERM=dumb suppress ANSI even with CLICOLOR_FORCE=1.
+    for env_pair in [
+        [("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")].as_slice(),
+        [("TERM", "dumb"), ("CLICOLOR_FORCE", "1")].as_slice(),
+    ] {
+        let out = fx.run_rooted("doctor", &[], env_pair);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains('\x1b'),
+            "ANSI leaked under {env_pair:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains('\x1b'),
+            "ANSI leaked on stderr under {env_pair:?}"
+        );
+    }
+
+    // --color=always emits ANSI SGR escapes on stdout.
+    let colored = fx.run_rooted("doctor", &["--color=always"], &[]);
+    assert_eq!(colored.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&colored.stdout).contains('\x1b'));
+
+    // EMERGE_DEFAULT_OPTS="--quiet" applies unless --ignore-default-opts is passed.
+    let via_default = fx.run_rooted("doctor", &[], &[("EMERGE_DEFAULT_OPTS", "--quiet")]);
+    assert_eq!(via_default.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&via_default.stdout).lines().count(),
+        1
+    );
+
+    let ignored = fx.run_rooted(
+        "doctor",
+        &["--ignore-default-opts", "--color=never"],
+        &[("EMERGE_DEFAULT_OPTS", "--quiet")],
+    );
+    assert_eq!(ignored.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&ignored.stdout).contains("Pending CONFIG_PROTECT updates (1):")
+    );
+}
