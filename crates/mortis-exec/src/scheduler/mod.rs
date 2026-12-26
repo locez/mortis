@@ -12,6 +12,7 @@
 //! - `--dry-run` sharing the exact same DAG/barrier planner (DRY).
 
 mod fetch_bridge;
+mod staging;
 mod state;
 mod tasks;
 
@@ -46,10 +47,11 @@ use crate::seam::{
 };
 
 use fetch_bridge::{resolve_fetch_manifest, spawn_fetch_unit};
+use staging::{BinpkgStager, admit_staging_tasks, handle_staging_result, max_staging_concurrency};
 use state::{
-    ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, LoopEvent, MergeTaskResult,
-    WaveState, collect_build_candidates, emit, handle_build_result, handle_fetch_result,
-    handle_merge_result, release_active_build, select_merge_candidate,
+    ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, CascadeAborts, LoopEvent,
+    MergeTaskResult, WaveState, collect_build_candidates, emit, handle_build_result,
+    handle_fetch_result, handle_merge_result, release_active_build, select_merge_candidate,
 };
 use tasks::{
     build_merged_summaries, build_task_for, default_admission_config, finish_dry_run,
@@ -323,6 +325,9 @@ impl Scheduler {
         }
 
         let merge_mutex = Arc::new(Mutex::new(()));
+        let parallel_binpkg_staging = svc.merger.supports_parallel_binpkg_staging();
+        let max_staging_conc = max_staging_concurrency(self.options.jobs);
+        let mut stager = BinpkgStager::default();
         let mut build_handles: BTreeMap<usize, JoinHandle<()>> = BTreeMap::new();
         let mut merge_handle: Option<JoinHandle<MergeTaskResult>> = None;
         let mut active_builds = ActiveBuilds::default();
@@ -342,6 +347,9 @@ impl Scheduler {
                 for h in build_handles.values() {
                     h.abort();
                 }
+                stager.abort_all().await;
+                while rx.try_recv().is_ok() {}
+                state.drop_all_prepared_binpkgs();
                 // NEVER abort an in-flight merge! Let it finish atomically.
                 if let Some(handle) = merge_handle.take()
                     && let Ok(res) = handle.await
@@ -375,8 +383,13 @@ impl Scheduler {
 
             // 1. Check merge/unmerge queue (strictly serialized: at most 1 at a time).
             if merge_handle.is_none()
-                && let Some(u) =
-                    select_merge_candidate(wave, &state, barrier_waiting, build_handles.len())
+                && let Some(u) = select_merge_candidate(
+                    wave,
+                    &state,
+                    barrier_waiting,
+                    build_handles.len(),
+                    parallel_binpkg_staging,
+                )
             {
                 let node = &wave.nodes[u];
                 if node.barrier {
@@ -419,6 +432,21 @@ impl Scheduler {
                         root,
                     ));
                 }
+            }
+
+            // 1b. Bounded lock-free parallel binpkg staging (isolated temp dirs
+            // only; overlaps safely with live merges, unmerges, and barriers).
+            if parallel_binpkg_staging {
+                admit_staging_tasks(
+                    wave,
+                    &mut state,
+                    &mut stager,
+                    max_staging_conc,
+                    &svc.admission.config().portage_tmpdir,
+                    svc.host_probe.as_ref(),
+                    &svc.merger,
+                    &tx,
+                );
             }
 
             // 2. Admit parallel source builds (paused whenever a merge-wait barrier is active).
@@ -592,12 +620,14 @@ impl Scheduler {
                 && merge_handle.is_none()
                 && build_handles.is_empty()
                 && fetch_handles.is_empty()
+                && stager.in_flight() == 0
             {
                 break;
             }
             if merge_handle.is_none()
                 && build_handles.is_empty()
                 && fetch_handles.is_empty()
+                && stager.in_flight() == 0
                 && !deferred_by_gate
             {
                 state.fail_stuck(wave, "unschedulable dependency cycle in execution DAG");
@@ -606,70 +636,90 @@ impl Scheduler {
             }
 
             // 4. Wait for the next completion event or short control tick.
+            let mut batch = Vec::new();
             if let Ok(Some(first_ev)) = tokio::time::timeout(TICK_INTERVAL, rx.recv()).await {
-                let mut batch = vec![first_ev];
+                batch.push(first_ev);
                 while let Ok(next_ev) = rx.try_recv() {
                     batch.push(next_ev);
                 }
-                for ev in batch {
-                    let aborted_builds = match ev {
-                        LoopEvent::Fetch(res) => {
-                            fetch_handles.remove(&res.unit_idx);
-                            handle_fetch_result(
-                                wave,
-                                &mut state,
-                                res,
-                                svc.sink.as_deref(),
-                                self.options.keep_going,
-                                &mut fatal_stop,
-                            )
-                        }
-                        LoopEvent::Build(res) => {
-                            build_handles.remove(&res.index);
-                            release_active_build(res.index, &mut active_builds, &mut active_meta);
-                            handle_build_result(
-                                wave,
-                                &mut state,
-                                res,
-                                svc.sink.as_deref(),
-                                self.options.keep_going,
-                                &mut fatal_stop,
-                            )
-                        }
-                        LoopEvent::MergeReady => {
-                            if let Some(handle) = merge_handle.take() {
-                                match handle.await {
-                                    Ok(merge_res) => handle_merge_result(
-                                        wave,
-                                        &mut state,
-                                        &mut barrier_waiting,
-                                        merge_res,
-                                        svc.sink.as_deref(),
-                                        svc.emerge_log.as_deref(),
-                                        root,
-                                        self.options.keep_going,
-                                        &mut fatal_stop,
-                                    ),
-                                    Err(_) => {
-                                        fatal_stop = true;
-                                        Vec::new()
-                                    }
-                                }
-                            } else {
-                                Vec::new()
-                            }
-                        }
-                    };
-                    for idx in aborted_builds {
-                        if let Some(h) = build_handles.remove(&idx) {
-                            h.abort();
-                            let _ = h.await;
-                        }
-                        release_active_build(idx, &mut active_builds, &mut active_meta);
+            }
+            for panic_res in stager.reap_completed() {
+                batch.push(LoopEvent::Staging(panic_res));
+            }
+            for ev in batch {
+                let aborts = match ev {
+                    LoopEvent::Fetch(res) => {
+                        fetch_handles.remove(&res.unit_idx);
+                        handle_fetch_result(
+                            wave,
+                            &mut state,
+                            res,
+                            svc.sink.as_deref(),
+                            self.options.keep_going,
+                            &mut fatal_stop,
+                        )
                     }
+                    LoopEvent::Staging(res) => {
+                        stager.mark_finished(res.index);
+                        handle_staging_result(
+                            wave,
+                            &mut state,
+                            res,
+                            svc.sink.as_deref(),
+                            self.options.keep_going,
+                            &mut fatal_stop,
+                        )
+                    }
+                    LoopEvent::Build(res) => {
+                        build_handles.remove(&res.index);
+                        release_active_build(res.index, &mut active_builds, &mut active_meta);
+                        handle_build_result(
+                            wave,
+                            &mut state,
+                            res,
+                            svc.sink.as_deref(),
+                            self.options.keep_going,
+                            &mut fatal_stop,
+                        )
+                    }
+                    LoopEvent::MergeReady => {
+                        if let Some(handle) = merge_handle.take() {
+                            match handle.await {
+                                Ok(merge_res) => handle_merge_result(
+                                    wave,
+                                    &mut state,
+                                    &mut barrier_waiting,
+                                    merge_res,
+                                    svc.sink.as_deref(),
+                                    svc.emerge_log.as_deref(),
+                                    root,
+                                    self.options.keep_going,
+                                    &mut fatal_stop,
+                                ),
+                                Err(_) => {
+                                    fatal_stop = true;
+                                    CascadeAborts::default()
+                                }
+                            }
+                        } else {
+                            CascadeAborts::default()
+                        }
+                    }
+                };
+                for idx in aborts.builds {
+                    if let Some(h) = build_handles.remove(&idx) {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                    release_active_build(idx, &mut active_builds, &mut active_meta);
+                }
+                for idx in aborts.stagings {
+                    stager.abort_node(idx);
                 }
             }
         }
+        stager.abort_all().await;
+        state.drop_all_prepared_binpkgs();
 
         if last_admission.take().is_some() {
             emit(

@@ -83,17 +83,15 @@ pub(super) fn spawn_merge_or_unmerge(
             })
         }
         ActionKind::Binpkg => {
-            let task = BinpkgMergeTask {
-                cpv: node.action.cpv.clone(),
-                slot: node.action.slot.clone(),
-                pkg_path: state.binpkg_paths[idx].clone().unwrap_or_default(),
-                build_id: node.action.build_id,
-                repo: node.binhost.clone().or_else(|| node.action.repo.clone()),
-            };
+            let task = binpkg_task_for(wave, state, idx);
+            let prepared = state.prepared_binpkgs[idx].take();
             tokio::spawn(async move {
                 let _guard = merge_mutex.lock().await;
                 let t0 = Instant::now();
-                let result = merger.merge_binpkg(&task).await;
+                let result = match prepared {
+                    Some(prep) => merger.commit_prepared_binpkg(&task, prep).await,
+                    None => merger.merge_binpkg(&task).await,
+                };
                 let _ = tx.send(LoopEvent::MergeReady);
                 MergeTaskResult::Merged {
                     index: idx,
@@ -121,6 +119,21 @@ pub(super) fn spawn_merge_or_unmerge(
                 }
             })
         }
+    }
+}
+
+pub(super) fn binpkg_task_for(
+    wave: &CompiledWave,
+    state: &WaveState,
+    idx: usize,
+) -> BinpkgMergeTask {
+    let node = &wave.nodes[idx];
+    BinpkgMergeTask {
+        cpv: node.action.cpv.clone(),
+        slot: node.action.slot.clone(),
+        pkg_path: state.binpkg_paths[idx].clone().unwrap_or_default(),
+        build_id: node.action.build_id,
+        repo: node.binhost.clone().or_else(|| node.action.repo.clone()),
     }
 }
 

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use mortis_merge::PreparedBinpkg;
 use mortis_plan::{
     ActionKind, ElogEntry, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, PreservedLib,
     SCHEMA_VERSION,
@@ -17,14 +18,31 @@ use crate::seam::{
     ExecError, ExecEvent, ExecEventSink, FinalizeOutcome, MergeOutcome, StagedBuild,
 };
 
+use super::staging::StagingTaskResult;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActionPhase {
     PendingFetch,
     Fetched,
+    Staging,
+    Staged,
     Building,
     Built,
     Merging,
     Done,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CascadeAborts {
+    pub(super) builds: Vec<usize>,
+    pub(super) stagings: Vec<usize>,
+}
+
+impl CascadeAborts {
+    pub(super) fn extend(&mut self, other: Self) {
+        self.builds.extend(other.builds);
+        self.stagings.extend(other.stagings);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +94,7 @@ pub(super) enum MergeTaskResult {
 #[derive(Debug)]
 pub(super) enum LoopEvent {
     Fetch(FetchTaskResult),
+    Staging(StagingTaskResult),
     Build(BuildTaskResult),
     MergeReady,
 }
@@ -85,6 +104,7 @@ pub(super) struct WaveState {
     pub(super) pending_fetches: Vec<usize>,
     pub(super) staged: Vec<Option<StagedBuild>>,
     pub(super) binpkg_paths: Vec<Option<PathBuf>>,
+    pub(super) prepared_binpkgs: Vec<Option<PreparedBinpkg>>,
     pub(super) reports: Vec<Option<ExecItemReport>>,
     pub(super) total_merges: usize,
     next_ordinal: usize,
@@ -110,17 +130,35 @@ impl WaveState {
             }
             binpkg_paths.push(node.local_binpkg_path.clone());
         }
+        let mut prepared_binpkgs = Vec::with_capacity(n);
+        prepared_binpkgs.resize_with(n, || None);
         Self {
             phase,
             pending_fetches: wave.pending_fetches.clone(),
             staged: vec![None; n],
             binpkg_paths,
+            prepared_binpkgs,
             reports: vec![None; n],
             total_merges,
             next_ordinal: 0,
             emerge_ordinal: vec![None; n],
             protected_files: Vec::new(),
             preserved_libs: Vec::new(),
+        }
+    }
+
+    pub(super) fn ready_staged_count(&self) -> usize {
+        self.phase
+            .iter()
+            .filter(|&&p| p == ActionPhase::Staged)
+            .count()
+    }
+
+    /// Drops every buffered [`PreparedBinpkg`] immediately so RAII removes all
+    /// isolated staging directories under `PORTAGE_TMPDIR`.
+    pub(super) fn drop_all_prepared_binpkgs(&mut self) {
+        for slot in &mut self.prepared_binpkgs {
+            slot.take();
         }
     }
 
@@ -176,17 +214,17 @@ impl WaveState {
     }
 
     /// Cascades `Skipped` to all transitive dependents of `failed_idx`,
-    /// returning any indices that were actively `Building` so the coordinator
-    /// can abort their tasks and release admission reservations.
+    /// returning any indices that were actively `Building` or `Staging` so the
+    /// coordinator can abort their tasks and release resources immediately.
     pub(super) fn cascade_skip_dependents(
         &mut self,
         wave: &CompiledWave,
         failed_idx: usize,
-    ) -> Vec<usize> {
+    ) -> CascadeAborts {
         let root_cpv = wave.nodes[failed_idx].action.cpv.clone();
         let mut queue = VecDeque::new();
         let mut visited = BTreeSet::new();
-        let mut aborted_builds = Vec::new();
+        let mut aborts = CascadeAborts::default();
         for &dep in &wave.nodes[failed_idx].dependents {
             if visited.insert(dep) {
                 queue.push_back(dep);
@@ -195,11 +233,14 @@ impl WaveState {
         while let Some(idx) = queue.pop_front() {
             if self.phase[idx] != ActionPhase::Done && self.phase[idx] != ActionPhase::Merging {
                 if self.phase[idx] == ActionPhase::Building {
-                    aborted_builds.push(idx);
+                    aborts.builds.push(idx);
+                } else if self.phase[idx] == ActionPhase::Staging {
+                    aborts.stagings.push(idx);
                 }
                 let node = &wave.nodes[idx];
                 self.phase[idx] = ActionPhase::Done;
                 self.staged[idx] = None;
+                self.prepared_binpkgs[idx] = None;
                 self.reports[idx] = Some(ExecItemReport {
                     kind: node.action.kind,
                     cpv: node.action.cpv.clone(),
@@ -218,10 +259,11 @@ impl WaveState {
                 }
             }
         }
-        aborted_builds
+        aborts
     }
 
     pub(super) fn skip_remaining(&mut self, wave: &CompiledWave, reason: &str) {
+        self.drop_all_prepared_binpkgs();
         for (i, node) in wave.nodes.iter().enumerate() {
             if self.reports[i].is_none() {
                 self.phase[i] = ActionPhase::Done;
@@ -406,8 +448,8 @@ pub(super) fn handle_fetch_result(
     sink: Option<&dyn ExecEventSink>,
     keep_going: bool,
     fatal_stop: &mut bool,
-) -> Vec<usize> {
-    let mut to_abort = Vec::new();
+) -> CascadeAborts {
+    let mut to_abort = CascadeAborts::default();
     match res.result {
         Ok(()) => {
             if let Some((idx, path)) = res.binpkg_dest {
@@ -470,10 +512,10 @@ pub(super) fn handle_build_result(
     sink: Option<&dyn ExecEventSink>,
     keep_going: bool,
     fatal_stop: &mut bool,
-) -> Vec<usize> {
+) -> CascadeAborts {
     let idx = res.index;
     if state.phase[idx] != ActionPhase::Building {
-        return Vec::new();
+        return CascadeAborts::default();
     }
     let node = &wave.nodes[idx];
     match res.result {
@@ -488,7 +530,7 @@ pub(super) fn handle_build_result(
                     elapsed_ms: res.elapsed_ms,
                 },
             );
-            Vec::new()
+            CascadeAborts::default()
         }
         Err(err) => {
             emit(
@@ -508,7 +550,7 @@ pub(super) fn handle_build_result(
                 state.cascade_skip_dependents(wave, idx)
             } else {
                 *fatal_stop = true;
-                Vec::new()
+                CascadeAborts::default()
             }
         }
     }
@@ -525,7 +567,7 @@ pub(super) fn handle_merge_result(
     root: &Path,
     keep_going: bool,
     fatal_stop: &mut bool,
-) -> Vec<usize> {
+) -> CascadeAborts {
     let (idx, is_unmerge, ok_result, elapsed_ms) = match res {
         MergeTaskResult::Merged {
             index,
@@ -539,7 +581,7 @@ pub(super) fn handle_merge_result(
         } => (index, true, result, elapsed_ms),
     };
 
-    let mut to_abort = Vec::new();
+    let mut to_abort = CascadeAborts::default();
     let node = &wave.nodes[idx];
     let log_path = state.staged[idx].as_ref().and_then(|s| s.log_path.clone());
     let build_elapsed_ms = (!is_unmerge && node.action.kind == ActionKind::Ebuild)
@@ -616,11 +658,22 @@ pub(super) fn handle_merge_result(
     to_abort
 }
 
-pub(super) fn is_merge_ready(wave: &CompiledWave, state: &WaveState, idx: usize) -> bool {
+pub(super) fn is_merge_ready(
+    wave: &CompiledWave,
+    state: &WaveState,
+    idx: usize,
+    parallel_binpkg_staging: bool,
+) -> bool {
     let node = &wave.nodes[idx];
     let phase_ready = match node.action.kind {
         ActionKind::Ebuild => state.phase[idx] == ActionPhase::Built,
-        ActionKind::Binpkg => state.phase[idx] == ActionPhase::Fetched,
+        ActionKind::Binpkg => {
+            if parallel_binpkg_staging {
+                state.phase[idx] == ActionPhase::Staged
+            } else {
+                state.phase[idx] == ActionPhase::Fetched
+            }
+        }
         ActionKind::Uninstall => {
             state.phase[idx] == ActionPhase::Fetched
                 && node.hard_blocker_owners.iter().all(|&owner| {
@@ -632,10 +685,17 @@ pub(super) fn is_merge_ready(wave: &CompiledWave, state: &WaveState, idx: usize)
                             ) || state.is_completed_ok(owner)
                         }
                         ActionKind::Binpkg => {
-                            matches!(
-                                state.phase[owner],
-                                ActionPhase::Fetched | ActionPhase::Merging
-                            ) || state.is_completed_ok(owner)
+                            if parallel_binpkg_staging {
+                                matches!(
+                                    state.phase[owner],
+                                    ActionPhase::Staged | ActionPhase::Merging
+                                ) || state.is_completed_ok(owner)
+                            } else {
+                                matches!(
+                                    state.phase[owner],
+                                    ActionPhase::Fetched | ActionPhase::Merging
+                                ) || state.is_completed_ok(owner)
+                            }
                         }
                         ActionKind::Uninstall => true,
                     }
@@ -650,21 +710,23 @@ pub(super) fn select_merge_candidate(
     state: &WaveState,
     barrier_waiting: Option<BarrierState>,
     active_builds: usize,
+    parallel_binpkg_staging: bool,
 ) -> Option<usize> {
     // Avoid head-of-line blocking ready non-barrier packages behind a barrier
     // package that is waiting for active builds to drain to 0.
     if active_builds > 0
-        && let Some(non_barrier) = (0..wave.nodes.len())
-            .find(|&i| !wave.nodes[i].barrier && is_merge_ready(wave, state, i))
+        && let Some(non_barrier) = (0..wave.nodes.len()).find(|&i| {
+            !wave.nodes[i].barrier && is_merge_ready(wave, state, i, parallel_binpkg_staging)
+        })
     {
         return Some(non_barrier);
     }
     if let Some(b) = barrier_waiting
-        && is_merge_ready(wave, state, b.target)
+        && is_merge_ready(wave, state, b.target, parallel_binpkg_staging)
     {
         return Some(b.target);
     }
-    (0..wave.nodes.len()).find(|&i| is_merge_ready(wave, state, i))
+    (0..wave.nodes.len()).find(|&i| is_merge_ready(wave, state, i, parallel_binpkg_staging))
 }
 
 pub(super) fn collect_build_candidates(wave: &CompiledWave, state: &WaveState) -> Vec<usize> {

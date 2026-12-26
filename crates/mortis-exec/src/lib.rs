@@ -28,6 +28,7 @@ pub mod admission;
 mod build_log;
 pub mod emerge_log;
 pub mod jobserver;
+mod native_finalize;
 pub mod native_merge;
 mod plan_dag;
 pub mod portage_merge;

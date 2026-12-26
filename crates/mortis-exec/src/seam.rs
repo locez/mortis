@@ -259,6 +259,38 @@ pub trait MergeProvider: Send + Sync {
         merged: &'a [MergedSummary],
         deselect: &'a [String],
     ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>>;
+
+    /// Returns `true` when this provider supports lock-free parallel
+    /// [`Self::prepare_binpkg`] overlapped with serialized
+    /// [`Self::commit_prepared_binpkg`].
+    fn supports_parallel_binpkg_staging(&self) -> bool {
+        false
+    }
+
+    /// Lock-free Phase 1 preparation for a binary package (OpenPGP signature
+    /// verification, archive extraction into an isolated staging directory,
+    /// `INSTALL_MASK`/`sfperms`, and ELF pre-scanning).
+    ///
+    /// Returning `Ok(None)` signals that `task` cannot be pre-staged (e.g.,
+    /// legacy `.tbz2`/xpak or `FEATURES` requiring `instprep`) and should fall
+    /// back to serialized [`Self::merge_binpkg`].
+    fn prepare_binpkg<'a>(
+        &'a self,
+        _task: &'a BinpkgMergeTask,
+    ) -> BoxFuture<'a, Result<Option<mortis_merge::PreparedBinpkg>, ExecError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Serialized Phase 2 commit for a [`mortis_merge::PreparedBinpkg`]
+    /// produced by [`Self::prepare_binpkg`], executed under the global merge
+    /// mutex against live `/` and VDB.
+    fn commit_prepared_binpkg<'a>(
+        &'a self,
+        task: &'a BinpkgMergeTask,
+        _prepared: mortis_merge::PreparedBinpkg,
+    ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+        self.merge_binpkg(task)
+    }
 }
 
 /// Streaming execution progress event for [`ExecEventSink`].
