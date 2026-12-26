@@ -17,7 +17,7 @@ use mortis_store::lock::is_path_writable;
 use tokio::sync::Semaphore;
 
 use super::SyncOptions;
-use super::dash::{SyncDashboard, write_sync_human, write_sync_json};
+use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_json};
 use super::git::sync_git;
 use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
 use super::proc::{ActiveProcessRegistry, SyncCtx};
@@ -39,6 +39,9 @@ pub(crate) struct BackendOutcome {
     pub(crate) message: Option<String>,
     /// Non-fatal warnings from the backend.
     pub(crate) warnings: Vec<String>,
+    /// Informational notes shown only in verbose (`-v`) human output and never
+    /// emitted into `SyncReport.warnings`.
+    pub(crate) notes: Vec<String>,
     /// True when delegated to `emaint sync` (which already executes
     /// `/etc/portage/repo.postsync.d/*` internally).
     pub(crate) ran_via_emaint: bool,
@@ -51,6 +54,7 @@ impl BackendOutcome {
             status,
             message,
             warnings: Vec::new(),
+            notes: Vec::new(),
             ran_via_emaint: false,
         }
     }
@@ -61,6 +65,7 @@ impl BackendOutcome {
             status,
             message,
             warnings: Vec::new(),
+            notes: Vec::new(),
             ran_via_emaint: true,
         }
     }
@@ -71,6 +76,7 @@ impl BackendOutcome {
             status: RepoSyncStatus::Failed,
             message: Some(message),
             warnings: Vec::new(),
+            notes: Vec::new(),
             ran_via_emaint: false,
         }
     }
@@ -254,6 +260,7 @@ pub(crate) fn run_sync_inner(
         SyncRunOutcome::Completed {
             report,
             global_postsync_failures,
+            verbose_notes,
         } => {
             let style = Style::for_stderr(opts.color);
             if emit_json {
@@ -273,7 +280,7 @@ pub(crate) fn run_sync_inner(
                         let _ = writeln!(err, "{warn_pfx} {failure}");
                     }
                 }
-                write_sync_human(&mut err, &report, opts.verbosity, style)?;
+                write_sync_human(&mut err, &report, &verbose_notes, opts.verbosity, style)?;
             }
             let ok = report.is_success() && global_postsync_failures.is_empty();
             Ok(if ok { 0 } else { 1 })
@@ -302,6 +309,8 @@ pub(crate) enum SyncRunOutcome {
         report: SyncReport,
         /// Failure diagnostics from global `/etc/portage/postsync.d/*` hooks.
         global_postsync_failures: Vec<String>,
+        /// Informational notes rendered only under `-v` (never in `SyncReport.warnings`).
+        verbose_notes: SyncVerboseNotes,
     },
     /// User declined interactive `--dry-run` preflight prompt (`Quitting.`).
     Aborted,
@@ -370,6 +379,7 @@ pub(crate) fn execute_sync(
         return Ok(SyncRunOutcome::Completed {
             report,
             global_postsync_failures: Vec::new(),
+            verbose_notes: SyncVerboseNotes::default(),
         });
     }
 
@@ -384,6 +394,7 @@ pub(crate) fn execute_sync(
                 warnings,
             },
             global_postsync_failures: Vec::new(),
+            verbose_notes: SyncVerboseNotes::default(),
         });
     }
 
@@ -396,22 +407,13 @@ pub(crate) fn execute_sync(
     let ticker = dash.start_ticker();
     let jobs = opts.jobs.max(1);
 
-    let run_res = runtime.block_on(run_parallel_with_signals(
-        selected,
-        ctx,
-        dash.clone(),
-        jobs,
-        opts.verbosity,
-    ));
+    let run_res = runtime.block_on(run_parallel_with_signals(selected, ctx, dash.clone(), jobs));
 
     drop(ticker);
     dash.close();
 
     match run_res {
-        ParallelOutcome::Done(repos, global_postsync) => {
-            if opts.verbosity == Verbosity::Verbose {
-                warnings.extend(global_postsync.notes);
-            }
+        ParallelOutcome::Done(repos, per_repo_notes, global_postsync) => {
             let global_postsync_failures = global_postsync.failures;
             warnings.extend(global_postsync_failures.iter().cloned());
             Ok(SyncRunOutcome::Completed {
@@ -423,6 +425,10 @@ pub(crate) fn execute_sync(
                     warnings,
                 },
                 global_postsync_failures,
+                verbose_notes: SyncVerboseNotes {
+                    per_repo: per_repo_notes,
+                    global: global_postsync.notes,
+                },
             })
         }
         ParallelOutcome::Signal { signal_name, code } => {
@@ -432,7 +438,7 @@ pub(crate) fn execute_sync(
 }
 
 enum ParallelOutcome {
-    Done(Vec<RepoSyncResult>, PostSyncOutcome),
+    Done(Vec<RepoSyncResult>, Vec<Vec<String>>, PostSyncOutcome),
     Signal { signal_name: &'static str, code: u8 },
 }
 
@@ -441,7 +447,6 @@ async fn run_parallel_with_signals(
     ctx: SyncCtx,
     dash: SyncDashboard,
     jobs: usize,
-    verbosity: Verbosity,
 ) -> ParallelOutcome {
     let sigs = register_term_signals();
 
@@ -467,10 +472,11 @@ async fn run_parallel_with_signals(
                         message: Some("cancelled".to_owned()),
                         warnings: Vec::new(),
                     },
+                    Vec::new(),
                 );
             }
-            let res = sync_one_repo(index, &repo, &ctx, &dash, verbosity).await;
-            (index, res)
+            let (res, notes) = sync_one_repo(index, &repo, &ctx, &dash).await;
+            (index, res, notes)
         }));
     }
 
@@ -482,8 +488,13 @@ async fn run_parallel_with_signals(
                 indexed.push(item);
             }
         }
-        indexed.sort_by_key(|(idx, _)| *idx);
-        let results: Vec<RepoSyncResult> = indexed.into_iter().map(|(_, res)| res).collect();
+        indexed.sort_by_key(|(idx, _, _)| *idx);
+        let mut results = Vec::with_capacity(indexed.len());
+        let mut per_repo_notes = Vec::with_capacity(indexed.len());
+        for (_, res, notes) in indexed {
+            results.push(res);
+            per_repo_notes.push(notes);
+        }
 
         let any_succeeded = results
             .iter()
@@ -499,12 +510,12 @@ async fn run_parallel_with_signals(
             PostSyncOutcome::default()
         };
 
-        (results, global_postsync)
+        (results, per_repo_notes, global_postsync)
     };
 
     let mut wait_all = std::pin::pin!(wait_all);
     match race_term_signal(wait_all.as_mut(), sigs).await {
-        Ok((results, global_postsync)) => {
+        Ok((results, per_repo_notes, global_postsync)) => {
             if let Some(code) = procs.signal_exit_code() {
                 let signal_name = if code == EXIT_SIGINT {
                     "SIGINT"
@@ -513,7 +524,7 @@ async fn run_parallel_with_signals(
                 };
                 ParallelOutcome::Signal { signal_name, code }
             } else {
-                ParallelOutcome::Done(results, global_postsync)
+                ParallelOutcome::Done(results, per_repo_notes, global_postsync)
             }
         }
         Err(signal_name) => {
@@ -531,8 +542,7 @@ async fn sync_one_repo(
     repo: &RepoConfig,
     ctx: &SyncCtx,
     dash: &SyncDashboard,
-    verbosity: Verbosity,
-) -> RepoSyncResult {
+) -> (RepoSyncResult, Vec<String>) {
     let started = Instant::now();
     let sync_type_label = repo.sync_type.as_deref().unwrap_or("unknown");
     dash.on_started(index, &repo.name, sync_type_label, "starting");
@@ -551,6 +561,7 @@ async fn sync_one_repo(
     let mut status = backend.status;
     let mut message = backend.message;
     let mut warnings = backend.warnings;
+    let mut notes = backend.notes;
 
     let should_run_postsync = matches!(status, RepoSyncStatus::Updated | RepoSyncStatus::UpToDate)
         && !backend.ran_via_emaint
@@ -559,9 +570,7 @@ async fn sync_one_repo(
     if should_run_postsync {
         stage.set("postsync");
         let hook_out = run_postsync_hooks(repo, ctx).await;
-        if verbosity == Verbosity::Verbose {
-            warnings.extend(hook_out.notes);
-        }
+        notes.extend(hook_out.notes);
         if !hook_out.failures.is_empty() {
             let summary = hook_out.failures.join("; ");
             warnings.extend(hook_out.failures);
@@ -574,14 +583,17 @@ async fn sync_one_repo(
     }
 
     dash.on_finished(index, status);
-    RepoSyncResult {
-        repo: repo.name.clone(),
-        location: repo.location.clone(),
-        sync_type: repo.sync_type.clone(),
-        sync_uri: repo.sync_uri.clone(),
-        status,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        message,
-        warnings,
-    }
+    (
+        RepoSyncResult {
+            repo: repo.name.clone(),
+            location: repo.location.clone(),
+            sync_type: repo.sync_type.clone(),
+            sync_uri: repo.sync_uri.clone(),
+            status,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            message,
+            warnings,
+        },
+        notes,
+    )
 }

@@ -448,11 +448,25 @@ impl Drop for SyncTickerGuard {
     }
 }
 
+/// Informational verbose notes rendered only under `-v`, kept strictly
+/// separate from [`SyncReport::warnings`] so they never print with `!!!` or
+/// pollute `--json` warnings.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SyncVerboseNotes {
+    /// Per-repository notes (e.g. `repo.postsync.d` output, shallow-prune
+    /// stats), indexed parallel to `SyncReport::repos`.
+    pub(crate) per_repo: Vec<Vec<String>>,
+    /// Global notes (e.g. `postsync.d` output), rendered cleanly after the
+    /// repository lines under `-v`.
+    pub(crate) global: Vec<String>,
+}
+
 /// Formats the final human-readable sync summary (selection-ordered per-repo
 /// lines + totals; minimal on `-q`, detailed on `-v`, zero `\x1b` when
 /// `style` has color disabled).
 pub(crate) fn format_sync_summary(
     report: &SyncReport,
+    notes: &SyncVerboseNotes,
     verbosity: Verbosity,
     style: Style,
 ) -> String {
@@ -466,7 +480,7 @@ pub(crate) fn format_sync_summary(
         }
     }
 
-    for repo in &report.repos {
+    for (idx, repo) in report.repos.iter().enumerate() {
         let is_failed = repo.status == RepoSyncStatus::Failed;
         if verbosity == Verbosity::Quiet && !is_failed {
             continue;
@@ -487,6 +501,11 @@ pub(crate) fn format_sync_summary(
                     repo.location.display()
                 ));
             }
+            if let Some(repo_notes) = notes.per_repo.get(idx) {
+                for note in repo_notes {
+                    push_verbose_note(&mut lines, "    ", "note:", note, style);
+                }
+            }
         }
         for w in &repo.warnings {
             if verbosity != Verbosity::Quiet || is_failed {
@@ -495,8 +514,25 @@ pub(crate) fn format_sync_summary(
         }
     }
 
+    if verbosity == Verbosity::Verbose {
+        for note in &notes.global {
+            push_verbose_note(&mut lines, "  ", "info:", note, style);
+        }
+    }
+
     lines.push(format_totals_line(report, style));
     lines.join("\n")
+}
+
+fn push_verbose_note(lines: &mut Vec<String>, indent: &str, label: &str, note: &str, style: Style) {
+    let mut note_lines = note.lines();
+    if let Some(first) = note_lines.next() {
+        lines.push(format!("{indent}{} {first}", style.paint("2", label)));
+        let cont_indent = format!("{indent}{}", " ".repeat(label.len() + 1));
+        for cont in note_lines {
+            lines.push(format!("{cont_indent}{cont}"));
+        }
+    }
 }
 
 fn format_repo_line(repo: &RepoSyncResult, pfx: &str, style: Style) -> String {
@@ -593,10 +629,11 @@ pub(crate) fn write_sync_json(out: &mut impl Write, report: &SyncReport) -> Resu
 pub(crate) fn write_sync_human(
     out: &mut impl Write,
     report: &SyncReport,
+    notes: &SyncVerboseNotes,
     verbosity: Verbosity,
     style: Style,
 ) -> Result<(), String> {
-    let text = format_sync_summary(report, verbosity, style);
+    let text = format_sync_summary(report, notes, verbosity, style);
     writeln!(out, "{text}").map_err(|e| format!("writing sync summary: {e}"))
 }
 

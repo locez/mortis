@@ -795,6 +795,7 @@ fn global_postsync_d_runs_once_with_zero_args_skips_dry_run_and_all_failed_and_r
     let SyncRunOutcome::Completed {
         report: rep,
         global_postsync_failures,
+        ..
     } = execute_sync(&fx.sync_opts(), false, None).unwrap()
     else {
         panic!("expected Completed");
@@ -822,6 +823,7 @@ fn global_postsync_d_runs_once_with_zero_args_skips_dry_run_and_all_failed_and_r
     let SyncRunOutcome::Completed {
         report: fail_rep,
         global_postsync_failures: failures,
+        ..
     } = execute_sync(&fx.sync_opts(), false, None).unwrap()
     else {
         panic!("expected Completed");
@@ -847,6 +849,7 @@ fn global_postsync_d_runs_once_with_zero_args_skips_dry_run_and_all_failed_and_r
     let SyncRunOutcome::Completed {
         report: bad_rep,
         global_postsync_failures: bad_fail,
+        ..
     } = execute_sync(&fx.sync_opts(), false, None).unwrap()
     else {
         panic!("expected Completed");

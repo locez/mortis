@@ -188,8 +188,10 @@ fn sync_cli_global_postsync_json_purity_and_non_root_preflight() {
         ),
     );
 
-    // 1. `--json` keeps stdout strictly ONE valid SyncReport even with noisy postsync.d hook.
-    let ok_json = fx.run_rooted("sync", &["--json", "--color=never"], &[]);
+    // 1. `--json` (even with `-v`) keeps stdout strictly ONE valid SyncReport with
+    //    empty `warnings` when postsync.d succeeds, while human `-v` prints hook stdout
+    //    cleanly after the repo lines WITHOUT `!!!`.
+    let ok_json = fx.run_rooted("sync", &["-v", "--json", "--color=never"], &[]);
     assert_eq!(
         ok_json.status.code(),
         Some(0),
@@ -198,16 +200,47 @@ fn sync_cli_global_postsync_json_purity_and_non_root_preflight() {
     );
     let doc = parse_single_json(&ok_json.stdout);
     assert_eq!(doc["repos"].as_array().unwrap().len(), 2);
+    assert!(
+        doc["warnings"].as_array().is_none_or(Vec::is_empty),
+        "succeeded postsync.d stdout must not pollute JSON warnings: {doc}"
+    );
     assert_eq!(
         fs::read_to_string(&global_log).unwrap().trim(),
         "ran|argc=0",
         "global postsync.d must run once with 0 args"
     );
 
-    // 2. Failing global postsync.d exits 1 while keeping `--json` stdout a single valid SyncReport.
+    let ok_verbose = fx.run_rooted("sync", &["-v", "--color=never"], &[]);
+    assert_eq!(ok_verbose.status.code(), Some(0));
+    let verbose_err = String::from_utf8_lossy(&ok_verbose.stderr);
+    assert!(
+        verbose_err.contains("postsync.d/10-global: noisy stdout must never leak into json"),
+        "{verbose_err}"
+    );
+    assert!(
+        !verbose_err.contains("!!!"),
+        "succeeded postsync.d output under -v must not use '!!!':\n{verbose_err}"
+    );
+    assert!(
+        verbose_err.rfind(">>> ").unwrap()
+            < verbose_err
+                .find("postsync.d/10-global: noisy stdout must never leak into json")
+                .unwrap(),
+        "global postsync.d note should appear after repo lines:\n{verbose_err}"
+    );
+
+    // 2. Failing global postsync.d exits 1, prints with `!!!` under `-v`, and appears
+    //    in `--json` `SyncReport.warnings` while keeping stdout a single valid SyncReport.
     fx.write_script(
         "etc/portage/postsync.d/90-fail",
         "#!/bin/sh\necho 'global boom' >&2\nexit 3\n",
+    );
+    let fail_verbose = fx.run_rooted("sync", &["-v", "--color=never"], &[]);
+    assert_eq!(fail_verbose.status.code(), Some(1));
+    let fail_v_err = String::from_utf8_lossy(&fail_verbose.stderr);
+    assert!(
+        fail_v_err.contains("!!! postsync.d/90-fail failed"),
+        "{fail_v_err}"
     );
     let fail_json = fx.run_rooted("sync", &["--json", "--color=never"], &[]);
     assert_eq!(fail_json.status.code(), Some(1));

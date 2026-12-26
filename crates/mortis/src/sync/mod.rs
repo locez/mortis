@@ -6,6 +6,7 @@
 mod dash;
 mod engine;
 mod git;
+mod git_fastpath;
 mod postsync;
 mod proc;
 mod rsync;
@@ -14,6 +15,8 @@ mod rsync;
 mod tests;
 #[cfg(test)]
 mod tests_e2e;
+#[cfg(test)]
+mod tests_git_fastpath;
 
 use std::path::{Path, PathBuf};
 

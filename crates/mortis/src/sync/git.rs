@@ -15,14 +15,18 @@ use mortis_plan::RepoSyncStatus;
 use mortis_store::config::RepoConfig;
 
 use super::engine::{BackendOutcome, StageReporter};
+use super::git_fastpath::{
+    LsRemoteCheck, check_remote_tip_matches_head, is_permanent_git_auth_error, is_valid_commit_sha,
+    maintain_shallow_entries, parse_tracking_remote_ref,
+};
 use super::proc::{
     CmdOutput, SyncCtx, SyncUserSpec, TempDirGuard, portage_uid, resolve_effective_sync_user,
 };
 use super::resolve_openpgp_key_path;
 
-/// Retry backoff delays for transient `git clone` / `git fetch` network errors
-/// (up to 2 retries = 3 attempts total).
-const GIT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+/// Retry backoff delays for transient `git clone` / `git fetch` / `git ls-remote`
+/// network errors (up to 2 retries = 3 attempts total).
+pub(super) const GIT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 /// Poll granularity while sleeping between transient retries so signals cancel promptly.
 const RETRY_CANCEL_POLL: Duration = Duration::from_millis(100);
 
@@ -87,7 +91,7 @@ fn git_safe_dir_config(location: &Path) -> OsString {
     cfg
 }
 
-fn git_repo_prefix(location: &Path) -> [OsString; 4] {
+pub(super) fn git_repo_prefix(location: &Path) -> [OsString; 4] {
     [
         OsString::from("-c"),
         git_safe_dir_config(location),
@@ -96,7 +100,7 @@ fn git_repo_prefix(location: &Path) -> [OsString; 4] {
     ]
 }
 
-fn repo_git_envs(location: &Path) -> Vec<(&'static str, OsString)> {
+pub(super) fn repo_git_envs(location: &Path) -> Vec<(&'static str, OsString)> {
     let mut envs = vec![
         ("GIT_TERMINAL_PROMPT", OsString::from("0")),
         ("LC_ALL", OsString::from("C")),
@@ -139,6 +143,7 @@ pub(crate) fn build_git_fetch_args(
     if depth > 0 {
         args.push("--depth".into());
         args.push(depth.to_string().into());
+        args.push("--no-tags".into());
     }
     for opt in &repo.sync_git_pull_extra_opts {
         args.push(opt.into());
@@ -150,27 +155,19 @@ pub(crate) fn build_git_fetch_args(
 /// Classifies whether `git clone` / `git fetch` error output indicates a
 /// transient network/TLS/HTTP 5xx/429 failure safe to retry.
 pub(crate) fn is_transient_git_error(stderr: &str) -> bool {
+    if is_permanent_git_auth_error(stderr) {
+        return false;
+    }
     let lower = stderr.to_ascii_lowercase();
-    const PERMANENT: [&str; 17] = [
-        "permission denied",
-        "authentication failed",
+    const PERMANENT_OTHER: [&str; 6] = [
         "repository not found",
         "not a git repository",
-        "could not read username",
-        "terminal prompts disabled",
-        "invalid username or password",
-        "access denied",
-        "host key verification failed",
         "destination path",
-        "returned error: 401",
-        "returned error: 403",
         "returned error: 404",
-        "http 401",
-        "http 403",
         "http 404",
         "does not appear to be a git repository",
     ];
-    if PERMANENT.iter().any(|pat| lower.contains(pat)) {
+    if PERMANENT_OTHER.iter().any(|pat| lower.contains(pat)) {
         return false;
     }
 
@@ -370,7 +367,24 @@ async fn update_existing_repo(
     let volatile = effective_volatile(repo);
     let old_rev = git_full_rev(&repo.location, ctx, sync_user).await;
     let old_short = old_rev.as_deref().map(short_hash);
-    let remote = resolve_remote_name(&repo.location, ctx, sync_user).await;
+
+    let tracking_full_ref = git_stdout_trimmed(
+        &repo.location,
+        &["rev-parse", "--symbolic-full-name", "@{u}"],
+        ctx,
+        sync_user,
+    )
+    .await;
+    let (remote, tracking_remote_ref) = match tracking_full_ref
+        .as_deref()
+        .and_then(parse_tracking_remote_ref)
+    {
+        Some((remote, remote_ref)) => (remote, Some(remote_ref)),
+        None => (
+            resolve_fallback_remote_name(&repo.location, ctx, sync_user).await,
+            None,
+        ),
+    };
 
     if !volatile {
         let current_url = git_stdout_trimmed(
@@ -403,6 +417,55 @@ async fn update_existing_repo(
         }
     }
 
+    if let Some(old_sha) = old_rev.as_deref()
+        && is_valid_commit_sha(old_sha)
+        && let Some(remote_ref) = tracking_remote_ref.as_deref()
+    {
+        stage.set("checking");
+        match check_remote_tip_matches_head(
+            &repo.location,
+            &remote,
+            remote_ref,
+            old_sha,
+            ctx,
+            sync_user,
+            stage,
+        )
+        .await
+        {
+            Ok(LsRemoteCheck::MatchesHead) => {
+                if repo.sync_git_verify_commit_signature == Some(true) {
+                    stage.set("verifying signature");
+                    if let Err(err) = verify_commit_signature(repo, "HEAD", ctx).await {
+                        return BackendOutcome::failed(err);
+                    }
+                }
+                if !volatile {
+                    stage.set("updating");
+                    if let Err(err) =
+                        converge_managed_repo(&repo.location, "HEAD", ctx, sync_user).await
+                    {
+                        return BackendOutcome::failed(err);
+                    }
+                }
+                let mut outcome = BackendOutcome::native(
+                    RepoSyncStatus::UpToDate,
+                    old_short.map(|r| format!("up to date @ {r}")),
+                );
+                maintain_shallow_entries(repo, volatile, ctx, sync_user, stage, &mut outcome).await;
+                return outcome;
+            }
+            Ok(LsRemoteCheck::NeedsFetch) => {}
+            Ok(LsRemoteCheck::Cancelled) => {
+                return BackendOutcome::failed("cancelled".to_owned());
+            }
+            Ok(LsRemoteCheck::PermanentAuthError(err)) => {
+                return BackendOutcome::failed(format!("git ls-remote failed: {err}"));
+            }
+            Err(err) => return BackendOutcome::failed(err),
+        }
+    }
+
     let was_shallow = is_shallow_repo(&repo.location, ctx, sync_user).await;
     stage.set("fetching");
     let fetch_args = build_git_fetch_args(repo, &remote, was_shallow, volatile);
@@ -428,7 +491,10 @@ async fn update_existing_repo(
         return BackendOutcome::failed(format!("git fetch failed: {}", fetch_out.concise_error()));
     }
 
-    let upstream = resolve_upstream_ref(&repo.location, &remote, ctx, sync_user).await;
+    let upstream = match tracking_full_ref {
+        Some(u) => u,
+        None => resolve_upstream_ref(&repo.location, &remote, ctx, sync_user).await,
+    };
 
     // Verify commit signature BEFORE mutating the working tree so an invalid
     // signature never cleans, resets, or advances the checked-out HEAD.
@@ -440,9 +506,8 @@ async fn update_existing_repo(
     }
 
     stage.set("updating");
-    let is_shallow = was_shallow || effective_fetch_depth(repo, was_shallow, volatile) > 0;
     let update_res = if !volatile {
-        converge_managed_repo(&repo.location, &upstream, is_shallow, ctx, sync_user).await
+        converge_managed_repo(&repo.location, &upstream, ctx, sync_user).await
     } else {
         update_volatile_repo(&repo.location, &upstream, ctx, sync_user).await
     };
@@ -453,7 +518,7 @@ async fn update_existing_repo(
     let new_rev = git_full_rev(&repo.location, ctx, sync_user).await;
     let new_short = new_rev.as_deref().map(short_hash);
 
-    if old_rev.is_some() && old_rev == new_rev {
+    let mut outcome = if old_rev.is_some() && old_rev == new_rev {
         let msg = new_short.map(|r| format!("up to date @ {r}"));
         BackendOutcome::native(RepoSyncStatus::UpToDate, msg)
     } else {
@@ -463,13 +528,14 @@ async fn update_existing_repo(
             _ => Some("updated".to_owned()),
         };
         BackendOutcome::native(RepoSyncStatus::Updated, msg)
-    }
+    };
+    maintain_shallow_entries(repo, volatile, ctx, sync_user, stage, &mut outcome).await;
+    outcome
 }
 
 async fn converge_managed_repo(
     location: &Path,
     upstream: &str,
-    is_shallow: bool,
     ctx: &SyncCtx,
     sync_user: Option<SyncUserSpec>,
 ) -> Result<(), String> {
@@ -482,31 +548,7 @@ async fn converge_managed_repo(
     if !clean_out.success {
         return Err(format!("git clean failed: {}", clean_out.concise_error()));
     }
-
-    let diff_args: Vec<OsString> = vec!["diff".into(), "--quiet".into(), "HEAD".into()];
-    let diff_out = run_repo_git(location, &diff_args, ctx, sync_user).await?;
-    if diff_out.cancelled {
-        return Err("cancelled".to_owned());
-    }
-    let is_clean = diff_out.success;
-
-    if !is_clean {
-        return git_reset_hard(location, upstream, ctx, sync_user).await;
-    }
-
-    let step_args: Vec<OsString> = if is_shallow {
-        vec!["reset".into(), "--merge".into(), upstream.into()]
-    } else {
-        vec!["merge".into(), "--ff-only".into(), upstream.into()]
-    };
-    let step_out = run_repo_git(location, &step_args, ctx, sync_user).await?;
-    if step_out.cancelled {
-        return Err("cancelled".to_owned());
-    }
-    if !step_out.success {
-        return git_reset_hard(location, upstream, ctx, sync_user).await;
-    }
-    Ok(())
+    git_reset_hard(location, upstream, ctx, sync_user).await
 }
 
 async fn update_volatile_repo(
@@ -557,23 +599,11 @@ async fn git_reset_hard(
     Ok(())
 }
 
-async fn resolve_remote_name(
+async fn resolve_fallback_remote_name(
     location: &Path,
     ctx: &SyncCtx,
     sync_user: Option<SyncUserSpec>,
 ) -> String {
-    if let Some(u) = git_stdout_trimmed(
-        location,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        ctx,
-        sync_user,
-    )
-    .await
-        && let Some((remote, _)) = u.split_once('/')
-        && !remote.is_empty()
-    {
-        return remote.to_owned();
-    }
     if let Some(branch) = git_stdout_trimmed(
         location,
         &["rev-parse", "--abbrev-ref", "HEAD"],
@@ -754,7 +784,7 @@ async fn verify_commit_signature(
     Ok(())
 }
 
-async fn run_git_with_retry(
+pub(super) async fn run_git_with_retry(
     ctx: &SyncCtx,
     args: &[OsString],
     envs: &[(&str, OsString)],
@@ -842,7 +872,7 @@ async fn git_stdout_trimmed(
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-async fn run_repo_git(
+pub(super) async fn run_repo_git(
     location: &Path,
     sub_args: &[OsString],
     ctx: &SyncCtx,

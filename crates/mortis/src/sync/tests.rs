@@ -14,8 +14,8 @@ use mortis_store::config::RepoConfig;
 
 use super::SyncOptions;
 use super::dash::{
-    SyncDashState, clear_sync_dashboard, draw_sync_dashboard, format_sync_summary,
-    sync_dashboard_lines, write_sync_json,
+    SyncDashState, SyncVerboseNotes, clear_sync_dashboard, draw_sync_dashboard,
+    format_sync_summary, sync_dashboard_lines, write_sync_json,
 };
 use super::engine::{
     build_dry_run_report, check_repo_writable_path, describe_planned_backend,
@@ -299,22 +299,22 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
             "fetch",
             "--depth",
             "2",
+            "--no-tags",
             "--prune",
             "origin",
         ]
     );
 
-    // Explicit `0` disables `--depth` on both clone and fetch.
+    // Explicit `0` disables `--depth` and `--no-tags` on fetch (and `--depth` on clone).
     git_repo.clone_depth = Some(0);
     git_repo.sync_depth = Some(0);
     assert!(!build_git_clone_args(&git_repo, "u").contains(&OsString::from("--depth")));
-    assert!(
-        !build_git_fetch_args(&git_repo, "origin", true, false)
-            .contains(&OsString::from("--depth"))
-    );
+    let full_fetch = build_git_fetch_args(&git_repo, "origin", true, false);
+    assert!(!full_fetch.contains(&OsString::from("--depth")));
+    assert!(!full_fetch.contains(&OsString::from("--no-tags")));
 
     // Default (unset) depth uses Portage-exact `--depth 1` on clone, and on fetch
-    // when non-volatile or already shallow; volatile non-shallow omits `--depth`.
+    // when non-volatile or already shallow; volatile non-shallow omits `--depth`/`--no-tags`.
     git_repo.clone_depth = None;
     git_repo.sync_depth = None;
     let default_clone = build_git_clone_args(&git_repo, "u");
@@ -326,14 +326,12 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     assert_eq!(effective_fetch_depth(&git_repo, false, false), 1);
     assert_eq!(effective_fetch_depth(&git_repo, true, true), 1);
     assert_eq!(effective_fetch_depth(&git_repo, false, true), 0);
-    assert!(
-        build_git_fetch_args(&git_repo, "upstream", false, false)
-            .ends_with(&[OsString::from("upstream")])
-    );
-    assert!(
-        !build_git_fetch_args(&git_repo, "origin", false, true)
-            .contains(&OsString::from("--depth"))
-    );
+    let default_managed_fetch = build_git_fetch_args(&git_repo, "upstream", false, false);
+    assert!(default_managed_fetch.ends_with(&[OsString::from("upstream")]));
+    assert!(default_managed_fetch.contains(&OsString::from("--no-tags")));
+    let volatile_full_fetch = build_git_fetch_args(&git_repo, "origin", false, true);
+    assert!(!volatile_full_fetch.contains(&OsString::from("--depth")));
+    assert!(!volatile_full_fetch.contains(&OsString::from("--no-tags")));
 
     // GIT_CEILING_DIRECTORIES covers every ancestor up to `/`, never the repo itself.
     assert_eq!(
@@ -537,8 +535,9 @@ fn dashboard_summary_plain_mode_has_zero_escapes_and_json_roundtrips() {
         warnings: vec!["config notice".into()],
     };
 
+    let empty_notes = SyncVerboseNotes::default();
     for verbosity in [Verbosity::Quiet, Verbosity::Normal, Verbosity::Verbose] {
-        let rendered = format_sync_summary(&report, verbosity, Style::new(false));
+        let rendered = format_sync_summary(&report, &empty_notes, verbosity, Style::new(false));
         assert!(
             !rendered.contains('\x1b'),
             "escape byte leaked in {verbosity:?} summary: {rendered:?}"
@@ -546,12 +545,12 @@ fn dashboard_summary_plain_mode_has_zero_escapes_and_json_roundtrips() {
         assert!(rendered.contains("FAILED"), "{rendered}");
         assert!(rendered.contains("mortis sync: 2 repos:"), "{rendered}");
     }
-    let quiet = format_sync_summary(&report, Verbosity::Quiet, Style::new(false));
+    let quiet = format_sync_summary(&report, &empty_notes, Verbosity::Quiet, Style::new(false));
     assert!(
         !quiet.contains(">>> updated"),
         "quiet should hide ok repos: {quiet}"
     );
-    let verbose = format_sync_summary(&report, Verbosity::Verbose, Style::new(false));
+    let verbose = format_sync_summary(&report, &empty_notes, Verbosity::Verbose, Style::new(false));
     assert!(
         verbose.contains("uri: https://example.invalid/ov.git"),
         "{verbose}"
