@@ -411,6 +411,13 @@ touching `/`, auto-cleaned on exit unless `--keep` or `--workdir` is set):
 cargo build --release --locked
 python3 scripts/portage-parity.py --mortis target/release/mortis --suite all
 
+# Rootless real-`emerge` merge parity via `sys-apps/unroot` (no `sudo` needed):
+python3 scripts/portage-parity.py --mortis target/release/mortis --suite merge --unroot=always
+
+# Force legacy non-root `--merge=portage` fallback, or target an unpacked stage3 rootfs:
+python3 scripts/portage-parity.py --mortis target/release/mortis --suite merge --unroot=never
+python3 scripts/portage-parity.py --mortis target/release/mortis --suite merge --unroot-root ~/roots/gentoo-stage3
+
 # Optional custom binhost mirror or single suite (`sat` | `matrix` | `merge` | `all`):
 python3 scripts/portage-parity.py --mortis target/release/mortis --suite all \
   --binhost https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64
@@ -428,12 +435,25 @@ python3 scripts/portage-parity.py --mortis target/release/mortis --suite all \
   `--exclude`, `--usepkg-{exclude,include}`, `--getbinpkg-{exclude,include}`,
   `--usepkg-exclude-live`, `EMERGE_DEFAULT_OPTS` filter inheritance, blockers,
   `||` branch preference, and `:=` sub-slot cascades.
-- **Merge suite (`--suite merge`)**: compares `emerge -1` (when run as root,
-  verifying `uid`/`gid`/SUID/SGID and `security.capability` xattrs) or
-  `mortis weave --merge=portage` (when non-root) against
-  `mortis weave --merge=native` across real Gentoo 23.0 `.gpkg.tar` packages
-  (incl. multilib `abi_x86_32`, hardlinks, `shadow`, `iputils`, `ca-certificates`),
-  repacked `zst` / `xz --x86 --lzma2` BCJ / `bz2` / `gz` codecs, ELF64
-  `preserved-libs` + merged-usr + `CONFIG_PROTECT`/`confmem` upgrades, and real
-  source ebuild `${D}` merges (`app-misc/editor-wrapper`), asserting 0 filesystem
-  and VDB diffs.
+- **Merge suite (`--suite merge`)**: compares `emerge -1` (when run as root or
+  inside a rootless `sys-apps/unroot` namespace, verifying `uid`/`gid`/SUID/SGID
+  and `security.capability` xattrs) or `mortis weave --merge=portage` (non-root
+  fallback) against `mortis weave --merge=native` across real Gentoo 23.0
+  `.gpkg.tar` packages (incl. multilib `abi_x86_32`, hardlinks, `shadow`,
+  `iputils`, `ca-certificates`), repacked `zst` / `xz --x86 --lzma2` BCJ / `bz2`
+  / `gz` codecs, ELF64 `preserved-libs` + merged-usr +
+  `CONFIG_PROTECT`/`confmem` upgrades, and real source ebuild `${D}` merges
+  (`app-misc/editor-wrapper`), asserting 0 filesystem and VDB diffs.
+  - **`--unroot={auto,always,never}`** (default `auto`): when invoked as
+    non-root for `--suite merge` (or `--suite all`'s merge phase), probes
+    `unroot inspect host --json` for available `user` and `mount` namespaces.
+    When available, re-executes `--suite merge` inside an ephemeral rootless
+    `unroot` namespace (subordinate-ID rich rootfs with strictly read-only
+    `--map-ro` host OS/repo mounts and read-write `--map <workdir>`) so real
+    `emerge -1` runs as namespace UID 0 without `sudo` or host filesystem
+    writes. In restricted CI/sandboxes or when `unroot` is absent, `auto` falls
+    back cleanly to `--merge=portage`, while `always` fails fast with a
+    diagnostic and `never` preserves the legacy non-root path.
+  - **`--unroot-root <DIR>`**: enters an existing unpacked stage3 or custom
+    rootfs directory instead of constructing an ephemeral read-only bind rootfs
+    (auto-detecting managed `.unroot/meta.json` vs unmanaged `--single`).

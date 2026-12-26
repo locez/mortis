@@ -12,11 +12,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from parity_extra import (
     compare_sat_case,
+    host_profile_repos,
     parse_emerge_pv,
     portage_nonroot_env,
+    probe_unroot,
     run_cmd,
     run_depclean_live_transaction,
     run_depclean_sat_parity,
+    run_in_unroot,
     run_uncached_overlay_sat,
     setup_hook_overlay,
 )
@@ -564,7 +567,7 @@ def init_merged_usr_root(root: Path):
         (root / d).mkdir(parents=True, exist_ok=True)
     for link, target in (("bin", "usr/bin"), ("sbin", "usr/bin"), ("lib", "usr/lib"), ("lib64", "usr/lib64")):
         os.symlink(target, root / link)
-    (root / "etc/env.d/00basic").write_text('LDPATH="/usr/lib64:/usr/lib"\n')
+    (root / "etc/env.d/00basic").write_text('LDPATH="/usr/lib64:/usr/lib"\nINFOPATH="/usr/share/info"\n')
     (root / "etc/ld.so.conf").write_text("/usr/lib64\n/usr/lib\n")
 
 
@@ -673,7 +676,14 @@ def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool) -> list[st
 def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpkgs: bool = False) -> list[str]:
     print(f"=== Suite 2: Live Native Merge Parity (binhost={'disabled' if no_real_binpkgs else binhost}) ===")
     is_root = os.geteuid() == 0
-    print(f"  running as {'root (reference=emerge -1)' if is_root else 'non-root (reference=mortis --merge=portage)'}")
+    in_unroot = os.environ.get("MORTIS_IN_UNROOT") == "1"
+    if is_root and in_unroot:
+        mode_desc = "root (unroot namespace, reference=emerge -1)"
+    elif is_root:
+        mode_desc = "root (reference=emerge -1)"
+    else:
+        mode_desc = "non-root (reference=mortis --merge=portage)"
+    print(f"  running as {mode_desc}")
 
     cache_dir, pkgdir, cfg, cfg_h2 = workdir / "cache", workdir / "pkgdir", workdir / "cfg", workdir / "cfg_h2"
     root_ref, root_nat, tmpdir, overlay = workdir / "root_ref", workdir / "root_nat", workdir / "tmp", workdir / "parity_ov"
@@ -688,7 +698,15 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
     profile_target = Path("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0")
     if not profile_target.is_dir():
         return [f"missing Gentoo profile at {profile_target}"]
-    repos_txt = f"[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n\n[parity-ov]\nlocation = {overlay}\npriority = 50\n"
+    extra_profile_repos = "".join(
+        f"\n[{rname}]\nlocation = {rloc}\npriority = -9999\nauto-sync = no\n"
+        for rname, rloc in host_profile_repos(repo_locations())
+        if rname not in ("gentoo", "parity-ov")
+    )
+    repos_txt = (
+        f"[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n\n"
+        f"[parity-ov]\nlocation = {overlay}\npriority = 50\n{extra_profile_repos}"
+    )
     base_feats = (
         "preserve-libs protect-owned xattr config-protect-if-modified pkgdir-index-trusted "
         "binpkg-docompress binpkg-dostrip -sandbox -usersandbox -userpriv -fakeroot "
@@ -833,40 +851,132 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
     ap.add_argument("--suite", choices=("sat", "matrix", "merge", "depclean", "all"), default="all")
-    ap.add_argument("--binhost", default=DEFAULT_BINHOST)
+    ap.add_argument(
+        "--binhost",
+        default=DEFAULT_BINHOST,
+        help="Gentoo binhost base URL (e.g. https://mirrors.ustc.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64)",
+    )
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--keep", action="store_true", help="keep workdir after completion")
     ap.add_argument("--strict-overlays", action="store_true", help="fail on uncached overlay ebuilds")
     ap.add_argument("--no-real-binpkgs", action="store_true", help="skip downloading Gentoo binhost GPKGs")
+    ap.add_argument(
+        "--unroot",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="run --suite merge inside sys-apps/unroot rootless namespace for real emerge parity when non-root (default: auto)",
+    )
+    ap.add_argument(
+        "--unroot-root",
+        type=Path,
+        default=None,
+        help="custom unpacked rootfs directory for unroot enter (default: ephemeral read-only host bind rootfs)",
+    )
     args = ap.parse_args()
     mortis_bin = args.mortis.resolve()
     if not mortis_bin.is_file():
         print(f"error: mortis binary not found: {mortis_bin}", file=sys.stderr)
         return 2
+
+    unroot_root = None
+    if args.unroot_root is not None:
+        unroot_root = args.unroot_root.resolve()
+        if not unroot_root.is_dir():
+            print(f"error: --unroot-root directory not found: {unroot_root}", file=sys.stderr)
+            return 2
+        if unroot_root == Path("/"):
+            print("error: --unroot-root must name a distinct root filesystem (not /)", file=sys.stderr)
+            return 2
+
+    in_unroot = os.environ.get("MORTIS_IN_UNROOT") == "1"
+    is_subsuite = os.environ.get("MORTIS_UNROOT_SUBSUITE") == "1"
+    clean_workdir_inner = os.environ.get("MORTIS_UNROOT_CLEAN_WORKDIR") == "1"
+    want_unroot_for_merge = (
+        args.suite in ("merge", "all")
+        and args.unroot != "never"
+        and not in_unroot
+        and os.geteuid() != 0
+    )
+    want_unroot_whole = (
+        args.suite not in ("merge", "all")
+        and args.unroot == "always"
+        and not in_unroot
+        and os.geteuid() != 0
+    )
+
+    unroot_probe = None
+    if want_unroot_for_merge or want_unroot_whole:
+        unroot_probe = probe_unroot()
+        if not unroot_probe["available"]:
+            if args.unroot == "always":
+                print(f"error: --unroot=always requested but unroot is unavailable: {unroot_probe['reason']}", file=sys.stderr)
+                return 2
+            unroot_probe = None
+
     owned_tmp = args.workdir is None
-    workdir = args.workdir or Path(tempfile.mkdtemp(prefix="mortis-portage-parity-"))
+    workdir = (args.workdir.resolve() if args.workdir is not None else Path(tempfile.mkdtemp(prefix="mortis-portage-parity-")))
     workdir.mkdir(parents=True, exist_ok=True)
     os.chmod(workdir, 0o755)
+    script_path = Path(__file__).resolve()
+    extra_repo_locs = list(repo_locations().values())
+    exec_unroot = lambda suite, subsuite: run_in_unroot(
+        script_path, mortis_bin, workdir, suite,
+        binhost=args.binhost, no_real_binpkgs=args.no_real_binpkgs,
+        strict_overlays=args.strict_overlays, unroot_root=unroot_root,
+        clean_workdir=owned_tmp and not args.keep, subsuite=subsuite,
+        extra_repo_locs=extra_repo_locs, probe=unroot_probe,
+    )
     failures = []
     try:
+        if want_unroot_whole and unroot_probe is not None:
+            rc, err = exec_unroot(args.suite, False)
+            if err:
+                print(f"error: {err}", file=sys.stderr)
+                return 2
+            return rc
+
         if args.suite in ("sat", "all"):
             failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir, args.binhost, args.no_real_binpkgs))
         if args.suite in ("matrix", "all"):
             failures.extend(run_matrix_suite(mortis_bin, workdir))
         if args.suite in ("merge", "all"):
-            failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir, args.no_real_binpkgs))
+            ran_merge_in_unroot = False
+            if want_unroot_for_merge and unroot_probe is not None:
+                rc, err = exec_unroot("merge", args.suite == "all")
+                if err is not None:
+                    if args.unroot == "always":
+                        print(f"error: {err}", file=sys.stderr)
+                        return 2
+                    print(f"[unroot] {err}; falling back to non-root --merge=portage")
+                else:
+                    ran_merge_in_unroot = True
+                    if args.suite == "merge":
+                        return rc
+                    if rc != 0:
+                        failures.append(f"unroot merge suite failed (rc={rc})")
+            if not ran_merge_in_unroot:
+                failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir, args.no_real_binpkgs))
         if args.suite == "depclean":
             failures.extend(run_depclean_sat_parity(mortis_bin))
             failures.extend(run_depclean_live_transaction(mortis_bin, workdir))
     finally:
-        if owned_tmp and not args.keep:
+        if in_unroot:
+            if clean_workdir_inner:
+                for child in list(workdir.iterdir()):
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+        elif owned_tmp and not args.keep:
             shutil.rmtree(workdir, ignore_errors=True)
         else:
             print(f"workdir preserved: {workdir}")
     if failures:
-        print(f"\nFAILED ({len(failures)} issue(s))", file=sys.stderr)
+        if not is_subsuite:
+            print(f"\nFAILED ({len(failures)} issue(s))", file=sys.stderr)
         return 1
-    print("\nALL PARITY CHECKS PASSED")
+    if not is_subsuite:
+        print("\nALL PARITY CHECKS PASSED")
     return 0
 
 

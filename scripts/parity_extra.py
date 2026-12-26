@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Extra parity suites (H1/H2 overlay builder, H3 uncached overlay SAT, H4 depclean)."""
+"""Extra parity suites (H1/H2 overlay builder, H3 uncached overlay SAT, H4 depclean) & unroot helpers."""
 
-import grp, hashlib, json, os, pwd, re, shutil, subprocess, time
+import grp, hashlib, json, os, pwd, re, shutil, subprocess, tarfile, tempfile, time
 from pathlib import Path
+
+UNROOT_PERSIST_ENV = (
+    "TERM,LANG,LC_ALL,NO_COLOR,CLICOLOR,"
+    "http_proxy,https_proxy,HTTP_PROXY,HTTPS_PROXY,no_proxy,NO_PROXY,all_proxy,ALL_PROXY,"
+    "SSL_CERT_FILE,SSL_CERT_DIR,REQUESTS_CA_BUNDLE"
+)
 
 EMERGE_LINE_RE = re.compile(r"^\[(?P<kind>ebuild|binary|uninstall)[^\]]*\]\s+(?P<spec>\S+)(?P<rest>.*)$")
 USE_ATTR_RE = re.compile(r'\bUSE="([^"]*)"')
@@ -513,3 +519,309 @@ def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:
 
     print("  [OK] H4b-depclean-live: -C refused, shared-lib protected, standalone --deselect verified, orphan+deselected pruned, world-app deselected, shared-lib cascade-pruned")
     return []
+
+
+# --- Rootless sys-apps/unroot Namespace Re-Exec Helpers ---
+
+
+def host_profile_repos(locs: dict[str, Path]) -> list[tuple[str, Path]]:
+    """Return non-gentoo host repos referenced by /etc/portage/make.profile's parent chain.
+
+    Portage's create_trees() initializes BROOT (`/`) using host `/etc/portage/make.profile`
+    while inheriting target `PORTAGE_REPOSITORIES`; declaring those profile repos at
+    `priority = -9999` keeps `emerge --config-root ... --root ...` working on hosts whose
+    profile lives in a custom overlay without shadowing `gentoo` or `parity-ov`.
+    """
+    mp = Path("/etc/portage/make.profile")
+    if not mp.exists():
+        return []
+    resolved_locs = {k: v.resolve() for k, v in locs.items() if v.is_dir()}
+    visited, needed, queue = set(), set(), [mp.resolve()]
+    while queue:
+        pdir = queue.pop()
+        if pdir in visited or not pdir.is_dir():
+            continue
+        visited.add(pdir)
+        for name, loc in resolved_locs.items():
+            if name != "gentoo" and pdir.is_relative_to(loc):
+                needed.add(name)
+        pf = pdir / "parent"
+        if not pf.is_file():
+            continue
+        for raw in pf.read_text(errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ":" in line:
+                rname, rel = line.split(":", 1)
+                if rname in resolved_locs:
+                    if rname != "gentoo":
+                        needed.add(rname)
+                    queue.append((resolved_locs[rname] / "profiles" / rel).resolve())
+            else:
+                queue.append((pdir / line).resolve())
+    return [(name, locs[name]) for name in sorted(needed) if locs[name].is_dir()]
+
+
+def probe_unroot() -> dict:
+    """Inspect host `unroot` binary and namespace capabilities without mutating the host."""
+    unroot_bin = shutil.which("unroot")
+    if not unroot_bin:
+        return {
+            "available": False,
+            "bin": None,
+            "rich_helpers": False,
+            "reason": "unroot binary not found in PATH (install sys-apps/unroot)",
+        }
+    try:
+        p = subprocess.run([unroot_bin, "inspect", "host", "--json"], text=True, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"available": False, "bin": unroot_bin, "rich_helpers": False, "reason": f"unroot inspect failed: {exc}"}
+
+    if p.returncode == 0:
+        try:
+            data = json.loads(p.stdout)
+            ns = data.get("namespaces", {})
+            u_info, m_info = ns.get("user", {}), ns.get("mount", {})
+            u_st, m_st = u_info.get("status", "unknown"), m_info.get("status", "unknown")
+            if u_st == "available" and m_st == "available":
+                helpers = data.get("helpers", {})
+                rich_ok = all(
+                    helpers.get(k, {}).get("status") == "available"
+                    for k in ("newuidmap", "newgidmap", "unroot_util")
+                )
+                return {"available": True, "bin": unroot_bin, "rich_helpers": rich_ok, "reason": ""}
+            parts = []
+            if u_st != "available":
+                parts.append(f"user={u_st}" + (f" ({u_info.get('detail')})" if u_info.get("detail") else ""))
+            if m_st != "available":
+                parts.append(f"mount={m_st}" + (f" ({m_info.get('detail')})" if m_info.get("detail") else ""))
+            return {
+                "available": False,
+                "bin": unroot_bin,
+                "rich_helpers": False,
+                "reason": "namespaces unavailable: " + ", ".join(parts),
+            }
+        except json.JSONDecodeError:
+            pass
+
+    # Plain-text fallback for older unroot versions without --json.
+    try:
+        pt = subprocess.run([unroot_bin, "inspect", "host"], text=True, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"available": False, "bin": unroot_bin, "rich_helpers": False, "reason": f"unroot inspect failed: {exc}"}
+    if pt.returncode != 0:
+        err = (pt.stderr or pt.stdout).strip().splitlines()[-1:] or [f"rc={pt.returncode}"]
+        return {"available": False, "bin": unroot_bin, "rich_helpers": False, "reason": err[0]}
+    statuses = {}
+    for line in pt.stdout.splitlines():
+        m = re.match(r"^\s*(user|mount|newuidmap|newgidmap|unroot-util)\s+(available|unavailable|inconclusive)\b", line)
+        if m:
+            statuses[m.group(1)] = m.group(2)
+    if statuses.get("user") == "available" and statuses.get("mount") == "available":
+        rich_ok = all(statuses.get(k) == "available" for k in ("newuidmap", "newgidmap", "unroot-util"))
+        return {"available": True, "bin": unroot_bin, "rich_helpers": rich_ok, "reason": ""}
+    return {
+        "available": False,
+        "bin": unroot_bin,
+        "rich_helpers": False,
+        "reason": f"namespaces unavailable (user={statuses.get('user', 'unknown')}, mount={statuses.get('mount', 'unknown')})",
+    }
+
+
+def _dedup_ro_maps(paths: list[Path]) -> list[Path]:
+    """Deduplicate existing read-only bind-mount paths without mapping `/` or redundant subpaths."""
+    kept: list[Path] = []
+    for raw in sorted((p for p in paths if p.exists() and p != Path("/")), key=lambda x: (len(x.parts), str(x))):
+        if any(raw == prev or (prev.is_dir() and raw.is_relative_to(prev)) for prev in kept):
+            continue
+        kept.append(raw)
+    return kept
+
+
+def _host_top_layout() -> tuple[list[str], list[tuple[str, str]]]:
+    """Inspect host `/bin`, `/sbin`, `/lib`, `/lib64` to mirror merged-usr or split-usr accurately."""
+    dirs, links = [], []
+    for name in ("bin", "sbin", "lib", "lib64"):
+        p = Path("/") / name
+        if p.is_symlink():
+            target = os.readlink(p).lstrip("/")
+            links.append((name, target))
+        elif p.is_dir():
+            dirs.append(name)
+    return dirs, links
+
+
+def _write_ephemeral_skeleton_tar(tar_path: Path, extra_dirs: list[str], links: list[tuple[str, str]]):
+    with tarfile.open(tar_path, "w") as tf:
+        for d in ("usr", "etc", "var", "var/db", "var/db/repos", "tmp", "proc", "dev", "sys", "run", "root", *extra_dirs):
+            ti = tarfile.TarInfo(d)
+            ti.type = tarfile.DIRTYPE
+            ti.mode = 0o1777 if d == "tmp" else (0o700 if d == "root" else 0o755)
+            tf.addfile(ti)
+        for name, target in links:
+            ti = tarfile.TarInfo(name)
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = target
+            tf.addfile(ti)
+
+
+def _cleanup_ephemeral_unroot(unroot_bin: str, base: Path, root: Path, is_rich: bool):
+    try:
+        shutil.rmtree(base)
+        return
+    except OSError:
+        pass
+    if is_rich and root.is_dir():
+        subprocess.run(
+            [
+                unroot_bin, "enter", str(root),
+                "--map-ro", "/usr",
+                "--", "/bin/sh", "-c",
+                "rm -rf /var/cache /var/lib /var/log /var/tmp /tmp/* /root/* 2>/dev/null || true",
+            ],
+            capture_output=True,
+        )
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def run_in_unroot(
+    script_path: Path,
+    mortis_bin: Path,
+    workdir: Path,
+    suite: str,
+    *,
+    binhost: str,
+    no_real_binpkgs: bool,
+    strict_overlays: bool,
+    unroot_root: Path | None,
+    clean_workdir: bool,
+    subsuite: bool,
+    extra_repo_locs: list[Path],
+    probe: dict,
+) -> tuple[int, str | None]:
+    """Re-execute `scripts/portage-parity.py` inside a rootless `sys-apps/unroot` namespace.
+
+    Returns `(exit_code, setup_error)`. When `setup_error` is not None, the child was never
+    executed so callers in `--unroot=auto` mode can fall back cleanly.
+    """
+    unroot_bin = probe["bin"]
+    ephemeral_base: Path | None = None
+    is_rich = False
+    single_mode = False
+    ro_maps: list[Path] = [script_path.parent, mortis_bin.parent]
+    unroot_env = dict(os.environ)
+
+    try:
+        if unroot_root is not None:
+            target_root = unroot_root
+            is_rich = (target_root / ".unroot/meta.json").is_file()
+            single_mode = not is_rich
+            if not (target_root / "var/db/repos/gentoo").is_dir() and Path("/var/db/repos/gentoo").is_dir():
+                ro_maps.append(Path("/var/db/repos/gentoo"))
+        else:
+            ephemeral_base = Path(tempfile.mkdtemp(prefix="mortis-unroot-"))
+            target_root = ephemeral_base / "root"
+            split_dirs, merged_links = _host_top_layout()
+            need_opt = Path("/opt").is_dir()
+            extra_skeleton = [*split_dirs, *(["opt"] if need_opt else [])]
+
+            if probe.get("rich_helpers"):
+                tar_path = ephemeral_base / "skeleton.tar"
+                _write_ephemeral_skeleton_tar(tar_path, extra_skeleton, merged_links)
+                p_unp = subprocess.run(
+                    [unroot_bin, "unpack", "--inject=-*", "--discard-dev", str(tar_path), str(target_root)],
+                    text=True,
+                    capture_output=True,
+                )
+                if p_unp.returncode == 0:
+                    is_rich = True
+                else:
+                    shutil.rmtree(target_root, ignore_errors=True)
+                    detail = ((p_unp.stderr or p_unp.stdout).strip().splitlines() or [f"rc={p_unp.returncode}"])[-1]
+                    if suite == "merge" and not no_real_binpkgs:
+                        msg = (
+                            f"subordinate UID/GID ranges unavailable for multi-user emerge parity ({detail}); "
+                            "configure /etc/subuid & /etc/subgid, pass --unroot-root <DIR>, or use --no-real-binpkgs"
+                        )
+                        return 2, msg
+                    single_mode = True
+            else:
+                if suite == "merge" and not no_real_binpkgs:
+                    msg = (
+                        "newuidmap/newgidmap/unroot-util unavailable for multi-user emerge parity; "
+                        "install shadow subuid helpers, pass --unroot-root <DIR>, or use --no-real-binpkgs"
+                    )
+                    return 2, msg
+                single_mode = True
+
+            if single_mode:
+                for d in ("usr", "etc", "var/db/repos", "tmp", "proc", "dev", "sys", "run", "root", *extra_skeleton):
+                    (target_root / d).mkdir(parents=True, exist_ok=True)
+                os.chmod(target_root / "tmp", 0o1777)
+                for name, target in merged_links:
+                    os.symlink(target, target_root / name)
+
+            ro_maps.extend([Path("/usr"), Path("/etc"), Path("/var/db/repos"), *(Path("/") / d for d in split_dirs)])
+            if need_opt:
+                ro_maps.append(Path("/opt"))
+            if suite in ("sat", "depclean") and Path("/var/db/pkg").is_dir():
+                ro_maps.append(Path("/var/db/pkg"))
+            for loc in extra_repo_locs:
+                if loc.is_dir():
+                    ro_maps.append(loc)
+                    if (rl := loc.resolve()) != loc:
+                        ro_maps.append(rl)
+
+            # Preserve host DNS when /etc/resolv.conf symlinks into /run (e.g. systemd-resolved).
+            if Path("/etc/resolv.conf").exists():
+                resolv_real = Path("/etc/resolv.conf").resolve()
+                if resolv_real.exists() and not resolv_real.is_relative_to(Path("/etc")):
+                    ro_maps.append(resolv_real)
+                    if resolv_real.is_relative_to(Path("/run")):
+                        cur_feat = unroot_env.get("UNROOT_FEATURES", "")
+                        unroot_env["UNROOT_FEATURES"] = f"{cur_feat},-run".lstrip(",")
+
+        enter_cmd = [unroot_bin, "enter"]
+        if single_mode:
+            enter_cmd.append("--single")
+        enter_cmd.append(str(target_root))
+        for mp in _dedup_ro_maps(ro_maps):
+            enter_cmd.extend(["--map-ro", str(mp)])
+        enter_cmd.extend(["--map", str(workdir), "--cwd", str(workdir), "--persist-env", UNROOT_PERSIST_ENV])
+        enter_cmd.extend(["--env", "MORTIS_IN_UNROOT=1", "--env", "HOME=/root"])
+        if clean_workdir:
+            enter_cmd.extend(["--env", "MORTIS_UNROOT_CLEAN_WORKDIR=1"])
+        if subsuite:
+            enter_cmd.extend(["--env", "MORTIS_UNROOT_SUBSUITE=1"])
+        if single_mode:
+            enter_cmd.extend([
+                "--env", "PORTAGE_USERNAME=root",
+                "--env", "PORTAGE_GRPNAME=root",
+                "--env", "PORTAGE_INST_UID=0",
+                "--env", "PORTAGE_INST_GID=0",
+            ])
+
+        child_cmd = [
+            "python3",
+            str(script_path),
+            "--mortis", str(mortis_bin),
+            "--suite", suite,
+            "--binhost", binhost,
+            "--workdir", str(workdir),
+            "--unroot", "never",
+        ]
+        if no_real_binpkgs:
+            child_cmd.append("--no-real-binpkgs")
+        if strict_overlays:
+            child_cmd.append("--strict-overlays")
+
+        if suite == "merge":
+            print("[unroot] re-executing --suite merge inside rootless unroot namespace for real emerge parity", flush=True)
+        else:
+            print(f"[unroot] re-executing --suite {suite} inside rootless unroot namespace", flush=True)
+        proc = subprocess.run([*enter_cmd, "--", *child_cmd], env=unroot_env)
+        return proc.returncode, None
+    finally:
+        if ephemeral_base is not None:
+            _cleanup_ephemeral_unroot(unroot_bin, ephemeral_base, ephemeral_base / "root", is_rich)
