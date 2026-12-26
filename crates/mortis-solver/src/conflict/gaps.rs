@@ -397,11 +397,15 @@ pub(super) fn inspect_repo_pkg_gaps(
     graph_excl: Option<&ExclusionTag>,
     allow_license: bool,
 ) -> FixResult {
+    let pkg = &provider.data().repos.packages[repo_idx];
+    let cm = provider.cached_repo_meta(repo_idx);
     if provider.request.usepkgonly
         || matches!(
-            graph_excl,
+            graph_excl.or(cm.excluded.as_ref()),
             Some(
-                ExclusionTag::InvalidMetadata { .. }
+                ExclusionTag::CliExclude { .. }
+                    | ExclusionTag::BinpkgExcluded { .. }
+                    | ExclusionTag::InvalidMetadata { .. }
                     | ExclusionTag::UsepkgOnly
                     | ExclusionTag::ForceRebuild { .. }
             )
@@ -410,8 +414,6 @@ pub(super) fn inspect_repo_pkg_gaps(
         return FixResult::unfixable_conj();
     }
 
-    let pkg = &provider.data().repos.packages[repo_idx];
-    let cm = provider.cached_repo_meta(repo_idx);
     let pkg_meta = PkgMeta::from(pkg);
     let atom_cpv = format!("={}", pkg.cpv);
 
@@ -588,20 +590,22 @@ pub(super) fn inspect_binpkg_gaps(
     graph_excl: Option<&ExclusionTag>,
     allow_license: bool,
 ) -> FixResult {
+    let data = provider.data();
+    let pkg = &data.binpkgs.packages[binpkg_idx];
+    let cm = provider.cached_binpkg_meta(binpkg_idx);
+
     if matches!(
-        graph_excl,
+        graph_excl.or(cm.excluded.as_ref()),
         Some(
-            ExclusionTag::BinpkgUseMismatch { .. }
+            ExclusionTag::CliExclude { .. }
+                | ExclusionTag::BinpkgExcluded { .. }
+                | ExclusionTag::BinpkgUseMismatch { .. }
                 | ExclusionTag::BinpkgChangedDeps
                 | ExclusionTag::InvalidMetadata { .. }
         )
     ) {
         return FixResult::unfixable_conj();
     }
-
-    let data = provider.data();
-    let pkg = &data.binpkgs.packages[binpkg_idx];
-    let cm = provider.cached_binpkg_meta(binpkg_idx);
 
     if !extra_use_deps
         .iter()

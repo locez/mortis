@@ -387,6 +387,17 @@ pub(crate) enum ExclusionTag {
     BinpkgChangedDeps,
     /// Source ebuild excluded under `-G` / `--usepkgonly`.
     UsepkgOnly,
+    /// Candidate excluded by CLI `--exclude <ATOM>`.
+    CliExclude {
+        /// Original `--exclude` pattern text.
+        pattern: String,
+    },
+    /// Binary package excluded by `--usepkg-exclude`, `--usepkg-include`,
+    /// `--getbinpkg-exclude`, `--getbinpkg-include`, or `--usepkg-exclude-live`.
+    BinpkgExcluded {
+        /// Concise reason naming the active binary-package filter option.
+        reason: String,
+    },
     /// Installed VDB excluded because rebuild was forced (`-e`, explicit target,
     /// `-N`/`-U`, `--changed-slot`, or `@preserved-rebuild`).
     ForceRebuild {
@@ -476,6 +487,8 @@ impl fmt::Display for ExclusionTag {
                 "binpkg dependencies differ from live ebuild under --binpkg-changed-deps",
             ),
             Self::UsepkgOnly => f.write_str("source ebuild disabled by --usepkgonly"),
+            Self::CliExclude { pattern } => write!(f, "excluded by --exclude '{pattern}'"),
+            Self::BinpkgExcluded { reason } => f.write_str(reason),
             Self::ForceRebuild { why } => write!(f, "installed package excluded ({why})"),
             Self::InvalidMetadata { detail } => write!(f, "invalid metadata ({detail})"),
         }

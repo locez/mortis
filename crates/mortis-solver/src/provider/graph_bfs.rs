@@ -118,34 +118,40 @@ impl PortageProvider<'_> {
         let is_preserved = self.preserved_slots.contains(&slot_key);
         let want_check = is_root || self.request.deep;
 
-        if !self.request.empty_tree
-            && let Some((vdb_idx, vdb_meta)) = &vdb_opt
-        {
-            let force_rebuild = is_preserved || (is_reinstall_target && !self.is_selective());
-            if !force_rebuild && !(want_check && self.request.update) {
+        if let Some((vdb_idx, vdb_meta)) = &vdb_opt {
+            if self.is_vdb_cli_excluded(*vdb_idx) {
                 return Some(BfsCandidate::Vdb {
                     vdb_idx: *vdb_idx,
                     meta: Rc::clone(vdb_meta),
                 });
             }
-            let best_repl = self.best_visible_bfs_replacement(cpn, slot, installed_repo);
-            if !force_rebuild {
-                let upgrade = best_repl
-                    .as_ref()
-                    .is_some_and(|r| r.meta().cpv.version > vdb_meta.cpv.version);
-                if !upgrade {
+            if !self.request.empty_tree {
+                let force_rebuild = is_preserved || (is_reinstall_target && !self.is_selective());
+                if !force_rebuild && !(want_check && self.request.update) {
                     return Some(BfsCandidate::Vdb {
                         vdb_idx: *vdb_idx,
                         meta: Rc::clone(vdb_meta),
                     });
                 }
+                let best_repl = self.best_visible_bfs_replacement(cpn, slot, installed_repo);
+                if !force_rebuild {
+                    let upgrade = best_repl
+                        .as_ref()
+                        .is_some_and(|r| r.meta().cpv.version > vdb_meta.cpv.version);
+                    if !upgrade {
+                        return Some(BfsCandidate::Vdb {
+                            vdb_idx: *vdb_idx,
+                            meta: Rc::clone(vdb_meta),
+                        });
+                    }
+                }
+                return best_repl.or_else(|| {
+                    Some(BfsCandidate::Vdb {
+                        vdb_idx: *vdb_idx,
+                        meta: Rc::clone(vdb_meta),
+                    })
+                });
             }
-            return best_repl.or_else(|| {
-                Some(BfsCandidate::Vdb {
-                    vdb_idx: *vdb_idx,
-                    meta: Rc::clone(vdb_meta),
-                })
-            });
         }
 
         self.best_visible_bfs_replacement(cpn, slot, installed_repo)

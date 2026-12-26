@@ -49,6 +49,16 @@ pub use provider::SolverData;
 pub use target::canonicalize_target;
 pub use why::{WhyChain, WhyNode, WhyReport, WhyRoot, WhyTarget, why};
 
+/// Validates all package filter atom lists on `request` (`--exclude`,
+/// `--usepkg-exclude`, `--usepkg-include`, `--getbinpkg-exclude`,
+/// `--getbinpkg-include`), returning [`PlanError::Source`] on any malformed
+/// or unsupported atom.
+pub fn validate_resolve_filters(request: &ResolveRequest) -> Result<(), PlanError> {
+    provider::exclude::ResolveFilters::from_request(request)
+        .map(|_| ())
+        .map_err(|err| PlanError::Source(err.format_flat()))
+}
+
 /// Host paths and repository overrides for native resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolverConfig {
@@ -201,7 +211,10 @@ impl Engine {
         load_ms: u64,
     ) -> (ResolvePlan, Option<dag::OrderedPlan>) {
         let mut set_cache = sets::SetExpansionCache::new(self.set_expander.as_ref());
-        if request.targets.is_empty() || data.repos.uncached_by_cpn.is_empty() {
+        if provider::exclude::ResolveFilters::from_request(request).is_err()
+            || request.targets.is_empty()
+            || data.repos.uncached_by_cpn.is_empty()
+        {
             let (plan, ordered, _) = resolve_internal(data, request, load_ms, &mut set_cache);
             return (plan, ordered);
         }
@@ -244,6 +257,7 @@ impl Engine {
         data: &SolverData,
         request: &ResolveRequest,
     ) -> Result<FetchManifest, PlanError> {
+        validate_resolve_filters(request)?;
         let mut set_cache = sets::SetExpansionCache::new(&PortageSetExpander);
         let (plan, ordered, _) = resolve_internal(data, request, 0, &mut set_cache);
         if !plan.is_resolved() {
@@ -319,6 +333,7 @@ impl Engine {
 
 impl Resolver for Engine {
     fn resolve(&self, request: &ResolveRequest) -> Result<ResolvePlan, PlanError> {
+        validate_resolve_filters(request)?;
         let (mut data, load_ms) = self.load_data()?;
         let (plan, _) = self.resolve_with_hydration_internal(&mut data, request, load_ms);
         Ok(plan)
@@ -342,6 +357,7 @@ impl NativePlanSource {
 
 impl PlanSource for NativePlanSource {
     fn load(&self) -> Result<FetchManifest, PlanError> {
+        validate_resolve_filters(&self.request)?;
         let engine = Engine::new(self.config.clone());
         let (mut data, load_ms) = engine.load_data()?;
         let (plan, ordered) =
@@ -383,6 +399,33 @@ fn resolve_internal(
     let use_expand = split_config_tokens(&data.config, "USE_EXPAND");
     let use_expand_hidden = split_config_tokens(&data.config, "USE_EXPAND_HIDDEN");
 
+    let (filters, filter_warnings) = match provider::exclude::ResolveFilters::from_request(request)
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            return (
+                ResolvePlan {
+                    schema_version: SCHEMA_VERSION,
+                    status: ResolveStatus::Unsat,
+                    actions: Vec::new(),
+                    blockers: Vec::new(),
+                    warnings: base_warnings,
+                    conflict: Some(err.into_conflict_report()),
+                    stats,
+                    skipped_updates: Vec::new(),
+                    rebuild_causes: Vec::new(),
+                    use_expand,
+                    use_expand_hidden,
+                    autounmask_applied: false,
+                    applied_changes: Vec::new(),
+                },
+                None,
+                BTreeSet::new(),
+            );
+        }
+    };
+    base_warnings.extend(filter_warnings);
+
     if request.targets.is_empty() {
         return (
             ResolvePlan {
@@ -413,7 +456,7 @@ fn resolve_internal(
         );
     }
 
-    let provider = provider::PortageProvider::new(data, request);
+    let provider = provider::PortageProvider::new(data, request, filters);
     let (result, missed) = provider.solve_and_order(set_cache);
     match result {
         Ok((ordered, solve_ms, order_ms)) => {

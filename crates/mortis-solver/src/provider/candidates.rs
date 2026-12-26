@@ -11,8 +11,8 @@ use resolvo::{Candidates, DenseIndex, HintDependenciesAvailable, NameId, Solvabl
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, SolvableEntry};
 use crate::model::{
-    DepClass, ExclusionTag, GroundedAtom, GroundedExpr, deps_changed_vs_ebuild, ground_dep_expr,
-    reinstall_for_flags,
+    DepClass, ExclusionTag, GroundedAtom, GroundedExpr, deps_changed_vs_ebuild, eval_token_expr,
+    ground_dep_expr, reinstall_for_flags,
 };
 
 impl CandidateMeta {
@@ -160,7 +160,12 @@ impl<'a> PortageProvider<'a> {
         let meta = PkgMeta::from(pkg);
         let eff_use = self.evaluator.eval_use(&meta);
         let norm_iuse = self.normalize_iuse(&eff_use.iuse);
-        let excluded = if self.request.usepkgonly {
+        let excluded = if let Some(tag) = self
+            .filters
+            .check_repo_exclusion(&pkg.cpv, &pkg.slot, &pkg.repo)
+        {
+            Some(tag)
+        } else if self.request.usepkgonly {
             Some(ExclusionTag::UsepkgOnly)
         } else if let Some(mask) = self.evaluator.check_mask(&meta) {
             Some(ExclusionTag::Masked { atom: mask.atom })
@@ -272,7 +277,17 @@ impl<'a> PortageProvider<'a> {
         );
         let binpkg_use_mismatch = use_diff.len();
 
-        let excluded = if let Some(mask) = self.evaluator.check_mask(&meta) {
+        let binpkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+        let is_live = eval_token_expr(&pkg.properties, &enabled).contains("live");
+        let excluded = if let Some(tag) = self.filters.check_binpkg_exclusion(
+            &pkg.cpv,
+            &pkg.slot,
+            binpkg_repo,
+            pkg.is_remote,
+            is_live,
+        ) {
+            Some(tag)
+        } else if let Some(mask) = self.evaluator.check_mask(&meta) {
             Some(ExclusionTag::Masked { atom: mask.atom })
         } else if let Err(kw) = self.evaluator.check_keywords(&meta) {
             Some(ExclusionTag::Keyword {
@@ -533,7 +548,10 @@ impl<'a> PortageProvider<'a> {
         let top_replacement = visible_non_vdb.first().map(|(s, m)| (*s, Rc::clone(m)));
 
         let favored = if let Some((vdb_sid, vdb_idx, mut vdb_meta)) = vdb_info {
-            let vdb_excl = if self.request.empty_tree {
+            let vdb_cli_excluded = self.is_vdb_cli_excluded(vdb_idx);
+            let vdb_excl = if vdb_cli_excluded {
+                None
+            } else if self.request.empty_tree {
                 Some(ExclusionTag::ForceRebuild { why: "--emptytree" })
             } else if is_preserved && has_replacement {
                 Some(ExclusionTag::ForceRebuild {
@@ -552,7 +570,7 @@ impl<'a> PortageProvider<'a> {
                 excluded.push((vdb_sid, s_id));
                 vdb_meta.excluded = Some(tag);
                 top_replacement.as_ref().map(|(s, _)| *s)
-            } else if !has_replacement {
+            } else if vdb_cli_excluded || !has_replacement {
                 Some(vdb_sid)
             } else {
                 let (top_sid, top_meta) = top_replacement.as_ref().unwrap();
@@ -710,7 +728,11 @@ impl<'a> PortageProvider<'a> {
                     if atom.blocker.is_blocker() {
                         continue;
                     }
-                    let vdb_hit = !self.request.empty_tree && self.has_matching_vdb(atom, false);
+                    let vdb_hit = if self.request.empty_tree {
+                        self.has_matching_vdb(atom, true)
+                    } else {
+                        self.has_matching_vdb(atom, false)
+                    };
                     if !vdb_hit {
                         all_vdb = false;
                     }
@@ -865,6 +887,9 @@ impl<'a> PortageProvider<'a> {
     /// `ForceRebuild` (`--emptytree`, `@preserved-rebuild`, or unselective
     /// target reinstall with an available visible replacement).
     pub(crate) fn is_vdb_force_rebuilt(&self, vdb_idx: usize) -> bool {
+        if self.is_vdb_cli_excluded(vdb_idx) {
+            return false;
+        }
         if self.request.empty_tree {
             return true;
         }

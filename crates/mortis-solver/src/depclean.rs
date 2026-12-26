@@ -16,6 +16,7 @@ use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::provider::exclude::FilterPattern;
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
 use crate::target::{VdbTargetResult, format_did_you_mean, resolve_vdb_target};
 
@@ -117,18 +118,37 @@ pub(crate) fn compute_depclean(
         ctx.targeted_vdb.extend(hits);
     }
 
-    let exclude_atoms = parse_atom_list(
-        config,
-        vdb,
-        &req.exclude,
-        &mut set_cache,
-        &mut warnings,
-        "exclude",
-    )?;
     let mut excluded_vdb: HashSet<usize> = HashSet::new();
-    for (_, atom) in &exclude_atoms {
-        let g = GroundedAtom::from_dep_atom(atom, &empty_use);
-        excluded_vdb.extend(ctx.matching_vdb_indices(&g));
+    for raw in &req.exclude {
+        for tok in raw.split_ascii_whitespace() {
+            if let Some(set_name) = tok.strip_prefix('@') {
+                let mut visited = HashSet::new();
+                let mut expanded = ExpandedSet::default();
+                expand_set(
+                    config,
+                    vdb,
+                    set_name,
+                    &mut visited,
+                    &mut set_cache,
+                    &mut expanded,
+                )
+                .map_err(|err| PlanError::Source(err.format_flat()))?;
+                warnings.extend(expanded.warnings);
+                for atom in expanded.atoms {
+                    let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
+                    excluded_vdb.extend(ctx.matching_vdb_indices(&g));
+                }
+            } else {
+                let pat = FilterPattern::parse(tok, "--exclude")
+                    .map_err(|err| PlanError::Source(err.format_flat()))?;
+                for (idx, pkg) in vdb.packages.iter().enumerate() {
+                    let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+                    if pat.matches_pkg(&pkg.cpv, Some(&pkg.slot), repo) {
+                        excluded_vdb.insert(idx);
+                    }
+                }
+            }
+        }
     }
 
     let targeted_mode = !req.targets.is_empty();

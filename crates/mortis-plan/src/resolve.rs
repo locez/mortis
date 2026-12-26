@@ -74,6 +74,29 @@ pub struct ResolveRequest {
     /// required candidate needs a license change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autounmask_license: Option<bool>,
+    /// `--exclude <ATOM>` package atoms excluded from being merged/rebuilt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// `--usepkg-exclude <ATOM>` package atoms for which binary packages are ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usepkg_exclude: Vec<String>,
+    /// `--usepkg-include <ATOM>` package atoms for which binary packages are allowed
+    /// (when non-empty, non-matching binary packages are ignored).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usepkg_include: Vec<String>,
+    /// `--getbinpkg-exclude <ATOM>` package atoms for which remote binary packages
+    /// are ignored (local `$PKGDIR` binary packages remain eligible).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub getbinpkg_exclude: Vec<String>,
+    /// `--getbinpkg-include <ATOM>` package atoms for which remote binary packages
+    /// are allowed (when non-empty, non-matching remote binary packages are ignored;
+    /// local `$PKGDIR` binary packages remain eligible).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub getbinpkg_include: Vec<String>,
+    /// `--usepkg-exclude-live[=y|n]`: exclude binary packages with `PROPERTIES=live`
+    /// (`None` = Portage default: disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usepkg_exclude_live: Option<bool>,
 }
 
 /// Overall outcome of dependency resolution.
@@ -702,5 +725,48 @@ impl ResolvePlan {
     /// True when resolution succeeded without an UNSAT conflict.
     pub fn is_resolved(&self) -> bool {
         self.status == ResolveStatus::Resolved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_request_exclude_and_binpkg_filters_round_trip() {
+        let legacy: ResolveRequest =
+            serde_json::from_str(r#"{"targets":["@world"],"update":true}"#).unwrap();
+        assert!(legacy.exclude.is_empty());
+        assert!(legacy.usepkg_exclude.is_empty());
+        assert!(legacy.usepkg_include.is_empty());
+        assert!(legacy.getbinpkg_exclude.is_empty());
+        assert!(legacy.getbinpkg_include.is_empty());
+        assert_eq!(legacy.usepkg_exclude_live, None);
+
+        let legacy_val = serde_json::to_value(&legacy).unwrap();
+        for key in [
+            "exclude",
+            "usepkg_exclude",
+            "usepkg_include",
+            "getbinpkg_exclude",
+            "getbinpkg_include",
+            "usepkg_exclude_live",
+        ] {
+            assert!(legacy_val.get(key).is_none(), "expected {key} omitted");
+        }
+
+        let req = ResolveRequest {
+            targets: vec!["@world".into()],
+            exclude: vec!["dev-lang/rust".into()],
+            usepkg_exclude: vec!["app-misc/foo".into()],
+            usepkg_include: vec!["app-misc/*".into()],
+            getbinpkg_exclude: vec!["dev-libs/bar".into()],
+            getbinpkg_include: vec!["*/*".into()],
+            usepkg_exclude_live: Some(true),
+            ..ResolveRequest::default()
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let again: ResolveRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(req, again);
     }
 }

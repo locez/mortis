@@ -833,6 +833,8 @@ fn format_short_exclusion(tag: &ExclusionTag, arch: Option<&str>) -> String {
         }
         ExclusionTag::BinpkgChangedDeps => "binpkg changed deps".to_owned(),
         ExclusionTag::UsepkgOnly => "--usepkgonly".to_owned(),
+        ExclusionTag::CliExclude { pattern } => format!("--exclude '{pattern}'"),
+        ExclusionTag::BinpkgExcluded { reason } => reason.clone(),
         ExclusionTag::ForceRebuild { why } => (*why).to_owned(),
         ExclusionTag::InvalidMetadata { detail } => detail.clone(),
     }

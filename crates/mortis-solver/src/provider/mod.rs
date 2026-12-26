@@ -4,6 +4,7 @@
 
 mod candidates;
 mod encode;
+pub(crate) mod exclude;
 mod graph_bfs;
 mod resolvo_impl;
 
@@ -27,6 +28,7 @@ use mortis_plan::ResolveRequest;
 use self::encode::{
     collect_bound_atoms_in_exprs, collect_vdb_reverse_blockers, expand_chosen_branch_item,
 };
+use self::exclude::ResolveFilters;
 use crate::depclean_dynamic::{SubstitutedDeps, substitute_live_pkg_deps};
 use crate::diagnostics::WorldMatcher;
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
@@ -161,6 +163,7 @@ pub(crate) type SolveOutcome =
 pub(crate) struct PortageProvider<'a> {
     pub(super) data: &'a SolverData,
     pub(crate) request: &'a ResolveRequest,
+    pub(crate) filters: ResolveFilters,
     pub(super) evaluator: UseEvaluator,
     pub(super) repo_priorities: HashMap<String, i32>,
     pub(super) binrepo_priorities: HashMap<String, i32>,
@@ -187,8 +190,12 @@ pub(crate) struct PortageProvider<'a> {
 }
 
 impl<'a> PortageProvider<'a> {
-    /// Constructs a new lazy provider for `data` and `request`.
-    pub(crate) fn new(data: &'a SolverData, request: &'a ResolveRequest) -> Self {
+    /// Constructs a new lazy provider for `data`, `request`, and pre-validated `filters`.
+    pub(crate) fn new(
+        data: &'a SolverData,
+        request: &'a ResolveRequest,
+        filters: ResolveFilters,
+    ) -> Self {
         let evaluator = UseEvaluator::new(&data.config);
         let repo_priorities = data
             .config
@@ -244,6 +251,7 @@ impl<'a> PortageProvider<'a> {
         Self {
             data,
             request,
+            filters,
             evaluator,
             repo_priorities,
             binrepo_priorities,

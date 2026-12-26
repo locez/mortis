@@ -120,6 +120,29 @@ impl ConflictAcc {
                     "Remove -G/--usepkgonly to allow building from source ebuilds".to_owned(),
                 );
             }
+            ExclusionTag::CliExclude { pattern } => {
+                self.reasons.insert(8);
+                if let Some(m) = meta.as_ref() {
+                    self.summary_subjects
+                        .insert(format!("{} (excluded by --exclude '{pattern}')", m.cpv));
+                } else {
+                    self.summary_subjects
+                        .insert(format!("excluded by --exclude '{pattern}'"));
+                }
+                self.hints.insert(format!(
+                    "Remove '--exclude {pattern}' to allow installing matching packages"
+                ));
+            }
+            ExclusionTag::BinpkgExcluded { reason } => {
+                self.reasons.insert(8);
+                if let Some(m) = meta.as_ref() {
+                    self.summary_subjects
+                        .insert(format!("{} ({reason})", m.cpv));
+                }
+                self.hints.insert(format!(
+                    "{reason}; adjust binary package filter options or allow source builds"
+                ));
+            }
             ExclusionTag::ForceRebuild { .. } | ExclusionTag::InvalidMetadata { .. } => {
                 self.reasons.insert(8);
             }
@@ -146,6 +169,7 @@ impl ConflictAcc {
                     classified = true;
                 }
                 Some(VersionSetKey::Atom { name, atom }) => {
+                    let cli_excluded_match = find_cli_excluded_ignoring_use(provider, name, &atom);
                     let has_matching_candidate_ignoring_use = !atom.use_deps.is_empty()
                         && (provider.has_candidate_ignoring_use(name, &atom)
                             || has_excluded_candidate_ignoring_use(provider, name, &atom));
@@ -162,6 +186,13 @@ impl ConflictAcc {
                                 flags.join(", "),
                             ));
                         }
+                        classified = true;
+                    } else if let Some((meta, pattern)) = cli_excluded_match {
+                        self.record_exclusion(
+                            Some(meta),
+                            ExclusionTag::CliExclude { pattern },
+                            provider.host_arch(),
+                        );
                         classified = true;
                     } else if atom.slot.as_ref().is_some_and(|s| s.subslot().is_some())
                         && provider.has_candidate_in_slot(name)
@@ -248,10 +279,37 @@ fn has_excluded_candidate_ignoring_use(
     atom: &crate::model::GroundedAtom,
 ) -> bool {
     provider.slot_candidate_sids(name).into_iter().any(|sid| {
-        provider
-            .solvable_meta(sid)
-            .is_some_and(|m| !m.is_vdb && m.matches_atom_ignoring_use(atom))
+        provider.solvable_meta(sid).is_some_and(|m| {
+            !m.is_vdb
+                && !matches!(
+                    m.excluded,
+                    Some(ExclusionTag::CliExclude { .. } | ExclusionTag::BinpkgExcluded { .. })
+                )
+                && m.matches_atom_ignoring_use(atom)
+        })
     })
+}
+
+fn find_cli_excluded_ignoring_use(
+    provider: &PortageProvider<'_>,
+    name: resolvo::NameId,
+    atom: &crate::model::GroundedAtom,
+) -> Option<(Rc<CandidateMeta>, String)> {
+    provider
+        .slot_candidate_sids(name)
+        .into_iter()
+        .find_map(|sid| {
+            let m = provider.solvable_meta(sid)?;
+            if m.is_vdb || !m.matches_atom_ignoring_use(atom) {
+                return None;
+            }
+            match &m.excluded {
+                Some(ExclusionTag::CliExclude { pattern }) => {
+                    Some((Rc::clone(&m), pattern.clone()))
+                }
+                _ => None,
+            }
+        })
 }
 
 /// Builds a [`ConflictReport`] from a `resolvo` UNSAT [`Conflict`] and the
