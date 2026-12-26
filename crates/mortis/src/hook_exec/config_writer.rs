@@ -24,7 +24,7 @@ use mortis_store::hooks::{
     HookDiscovery, is_effective_root, refresh_auto_stamp_after_write, verify_root_safe_target,
 };
 
-use crate::output::{ColorChoice, Style};
+use crate::output::Style;
 
 use super::HookContext;
 use super::runner::{
@@ -38,7 +38,6 @@ pub(crate) const BUILTIN_WRITER_LABEL: &str = "/etc/portage/package.*/zz-mortis"
 /// Outcome of dispatching normalized [`ConfigChange`] entries to either the
 /// configured `config-writer` hook or the built-in `zz-mortis` fallback writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) enum ConfigWriteOutcome {
     /// Changes were successfully materialized on disk.
     Applied {
@@ -59,13 +58,16 @@ pub(crate) enum ConfigWriteOutcome {
     /// rendering the original `ConflictReport` and exit `1`.
     WarnedNoFallback {
         /// Failing `config-writer` hook name.
+        #[cfg_attr(not(test), allow(dead_code))]
         hook: String,
         /// Concise failure diagnostic.
+        #[cfg_attr(not(test), allow(dead_code))]
         message: String,
     },
     /// External `SIGINT` / `SIGTERM` arrived during `config-writer` hook execution.
     Cancelled {
         /// External signal received.
+        #[cfg_attr(not(test), allow(dead_code))]
         signal: CancelSignal,
         /// Standard exit code (`130` or `143`).
         exit_code: u8,
@@ -74,35 +76,10 @@ pub(crate) enum ConfigWriteOutcome {
 
 /// Returns the active writer target label (`<hook-name>` or
 /// `"/etc/portage/package.*/zz-mortis"`) for prompts and diagnostics.
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn config_writer_target_label(discovery: &HookDiscovery) -> String {
     discovery
         .config_writer()
         .map_or_else(|| BUILTIN_WRITER_LABEL.to_owned(), |h| h.name.clone())
-}
-
-/// Dispatches `changes` to the first lexicographic `config-writer` hook if
-/// configured, or otherwise to the built-in `zz-mortis` writer (`docs/HOOKS.md` §4.3).
-///
-/// Strictly fail-closed: if a `config-writer` hook is configured and fails,
-/// NEVER falls back to [`write_builtin_zz_mortis`].
-#[allow(dead_code)] // Wired in Stage 4
-pub(crate) fn apply_config_changes(
-    discovery: &HookDiscovery,
-    ctx: &HookContext,
-    changes: &[ConfigChange],
-    color: ColorChoice,
-) -> ConfigWriteOutcome {
-    let mut err = io::stderr().lock();
-    apply_config_changes_with(
-        discovery,
-        ctx,
-        changes,
-        Style::for_stderr(color),
-        &mut err,
-        ExecLimits::DEFAULT,
-        CancelSource::OsSignals,
-    )
 }
 
 pub(crate) fn apply_config_changes_with(
@@ -249,7 +226,6 @@ impl PackageFileKind {
 ///
 /// Returns the list of target file paths modified on disk (empty if all rules
 /// were already effectively present).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn write_builtin_zz_mortis(
     config_root: &Path,
     changes: &[ConfigChange],

@@ -60,6 +60,13 @@ fn show_cmd(line: &str) -> Result<ShowArgs, String> {
     }
 }
 
+fn sync_cmd(line: &str) -> Result<SyncArgs, String> {
+    match parse_line(line)? {
+        Command::Sync(a) => Ok(a),
+        other => Err(format!("{other:?}")),
+    }
+}
+
 fn probe(args: &[&str]) -> PlanInput {
     PlanInput::Probe(args.iter().map(OsString::from).collect())
 }
@@ -616,7 +623,7 @@ fn query_subcommands_and_emerge_search_shorthands_parse_cleanly() {
 fn help_and_version() {
     use crate::flag_spec::{
         COMPLETIONS, DESELECT, FETCH, FLAGS, HelpTopic, PRUNE, RESOLVE, SEARCH, SHOW, SUBCOMMANDS,
-        UPGRADE, ValueKind, WEAVE, WHY, render_help,
+        SYNC, UPGRADE, ValueKind, WEAVE, WHY, render_help,
     };
 
     assert_eq!(
@@ -694,6 +701,14 @@ fn help_and_version() {
     assert_eq!(
         parse_line("show -h").unwrap(),
         Command::Help(Some(HelpTopic::Show), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("sync -h").unwrap(),
+        Command::Help(Some(HelpTopic::Sync), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("sync --color=never --help").unwrap(),
+        Command::Help(Some(HelpTopic::Sync), ColorChoice::Never)
     );
     assert_eq!(
         parse_line("completions -h").unwrap(),
@@ -796,7 +811,10 @@ fn help_and_version() {
     // must be genuinely accepted by `args::parse` in every scope it declares.
     let dummy_value = |kind: ValueKind| -> Option<&'static str> {
         match kind {
-            ValueKind::None | ValueKind::OptBoolYn | ValueKind::OptNum => None,
+            ValueKind::None
+            | ValueKind::OptBoolYn
+            | ValueKind::OptChoices(_)
+            | ValueKind::OptNum => None,
             ValueKind::BoolYn => Some("y"),
             ValueKind::Choices(choices) => Some(choices[0].0),
             ValueKind::Dir => Some("/tmp"),
@@ -814,6 +832,7 @@ fn help_and_version() {
         (PRUNE, "prune", false),
         (DESELECT, "--deselect", true),
         (FETCH, "fetch", true),
+        (SYNC, "sync", false),
         (SEARCH, "search", true),
         (WHY, "why", true),
         (SHOW, "show", true),
@@ -843,4 +862,75 @@ fn help_and_version() {
             }
         }
     }
+}
+
+#[test]
+fn v04_sync_autounmask_and_no_hooks_flags_parse_cleanly() {
+    use crate::hook_exec::AutounmaskContinue;
+    use crate::sync::DEFAULT_SYNC_JOBS;
+
+    // `mortis sync` defaults and flags.
+    let s0 = sync_cmd("sync").unwrap();
+    assert!(s0.repos.is_empty() && s0.jobs == DEFAULT_SYNC_JOBS && !s0.dry_run && !s0.json);
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let sj =
+        sync_cmd("sync -j -p --json --color=n --repo-override gentoo=/r gentoo overlay").unwrap();
+    assert_eq!(sj.jobs, cpus);
+    assert!(sj.dry_run && sj.json && sj.color == ColorChoice::Never);
+    assert_eq!(sj.repos, ["gentoo", "overlay"]);
+    assert_eq!(
+        sj.paths.repo_overrides,
+        [("gentoo".into(), PathBuf::from("/r"))]
+    );
+    assert_eq!(sync_cmd("sync -j 2").unwrap().jobs, 2);
+    assert!(sync_cmd("sync -j 0").is_err());
+    assert!(
+        sync_cmd("sync -C gentoo")
+            .unwrap_err()
+            .contains("intentionally omitted")
+    );
+
+    // `upgrade --sync` is accepted on `upgrade` and rejected on `weave` / `resolve`.
+    let upg = weave("upgrade --sync --autounmask-write --autounmask-continue=y --autounmask-license=n --no-hooks").unwrap();
+    assert!(upg.sync && upg.no_hooks);
+    assert!(upg.autounmask.write && !upg.autounmask.license);
+    assert_eq!(upg.autounmask.continue_mode, AutounmaskContinue::Yes);
+    assert!(
+        upg.explicit.autounmask_write
+            && upg.explicit.autounmask_continue
+            && upg.explicit.autounmask_license
+    );
+    assert!(weave("weave --sync @world").is_err());
+    assert!(resolve("resolve --sync @world").is_err());
+
+    // Bare `--autounmask-continue` = Yes; default = Auto; top-level shorthand works.
+    let top = weave("--autounmask-write=y --autounmask-continue --no-hooks app-misc/foo").unwrap();
+    assert!(top.autounmask.write && top.no_hooks);
+    assert_eq!(top.autounmask.continue_mode, AutounmaskContinue::Yes);
+    let auto_c = weave("weave --autounmask-continue=auto @world").unwrap();
+    assert_eq!(auto_c.autounmask.continue_mode, AutounmaskContinue::Auto);
+    assert!(weave("weave --autounmask-continue=maybe @world").is_err());
+
+    // Explicit `--ask` + `--json` remains CLI parse error even with `--autounmask-write`.
+    assert!(
+        weave("--autounmask-write -a --json app-misc/foo")
+            .unwrap_err()
+            .contains("--ask cannot be combined")
+    );
+
+    // `--no-hooks` across resolve, fetch, prune, deselect.
+    assert!(resolve("resolve --no-hooks @world").unwrap().no_hooks);
+    assert!(fetch("fetch --no-hooks @world").unwrap().no_hooks);
+    assert!(fetch("fetch -uDN --no-hooks @world").unwrap().no_hooks);
+    assert!(
+        fetch("fetch --solver=portage --no-hooks @world")
+            .unwrap()
+            .no_hooks
+    );
+    assert!(prune("prune --no-hooks").unwrap().no_hooks);
+    assert!(
+        deselect("--deselect --no-hooks app-misc/foo")
+            .unwrap()
+            .no_hooks
+    );
 }

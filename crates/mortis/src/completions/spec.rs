@@ -447,3 +447,37 @@ fn match_world_atom(raw: &str, q: &str) -> Option<u8> {
         .map_or(core, |(_, p)| split_pf(p).map_or(p, |(name, _)| name));
     fuzzy_tier(pn, q).or_else(|| fuzzy_tier(raw, q))
 }
+
+/// Dynamic repository name completion for `mortis sync <prefix>`, backed by
+/// `mortis_store::config::load_sync_repos` (respecting `--config-root`,
+/// `--root`, and `--repo-override` already present on the command line).
+pub(super) fn complete_sync_repos(
+    config_root: &Path,
+    root: &Path,
+    repo_overrides: &[(String, PathBuf)],
+    cur: &str,
+) -> Vec<Candidate> {
+    let opts = mortis_store::config::LoadOptions {
+        config_root: config_root.to_path_buf(),
+        root: root.to_path_buf(),
+        repo_overrides: repo_overrides.to_vec(),
+        env_overrides: BTreeMap::new(),
+    };
+    let Ok((_, repos, _)) = mortis_store::config::load_sync_repos(&opts) else {
+        return Vec::new();
+    };
+    let cur_lower = cur.to_ascii_lowercase();
+    let mut out: Vec<Candidate> = repos
+        .into_iter()
+        .filter(|r| r.name.to_ascii_lowercase().starts_with(&cur_lower))
+        .map(|r| {
+            let desc = match r.sync_type.as_deref() {
+                Some(st) => format!("{st} ({})", r.location.display()),
+                None => format!("local ({})", r.location.display()),
+            };
+            Candidate::new(r.name, desc)
+        })
+        .collect();
+    out.sort_by(|a, b| a.value.cmp(&b.value));
+    out
+}

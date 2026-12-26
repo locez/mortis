@@ -694,8 +694,24 @@ fn hint_covered_by_config_fix(hint: &str, fixes: &[ConfigFixHint]) -> bool {
         .any(|fix| hint.contains(&fix.line) && hint.contains(&fix.file))
 }
 
+/// Appends the standard `pass --autounmask-write to apply` hint onto a purely
+/// fixable UNSAT `ResolvePlan` when `--autounmask-write` is disabled.
+pub(crate) fn append_autounmask_hint(plan: &mut ResolvePlan) {
+    const HINT: &str = "pass --autounmask-write to apply";
+    if let Some(conflict) = plan.conflict.as_mut()
+        && conflict.is_purely_fixable()
+        && !conflict
+            .hints
+            .iter()
+            .any(|h| h.contains("--autounmask-write"))
+    {
+        conflict.hints.push(HINT.to_owned());
+    }
+}
+
 /// Formats an UNSAT `ConflictReport` cleanly for stderr (including copy-pasteable
-/// `/etc/portage/...` `config_fixes` and deduplicated `hints`).
+/// `/etc/portage/...` `config_fixes`, `license_alternatives` warnings, and
+/// deduplicated `hints`).
 pub(crate) fn format_conflict(c: &ConflictReport, style: Style) -> String {
     let mut buf = format!(
         "{} [{}] {}",
@@ -738,6 +754,18 @@ pub(crate) fn format_conflict(c: &ConflictReport, style: Style) -> String {
                 }
             }
         }
+    }
+    for alt in &c.license_alternatives {
+        let chosen = alt.chosen.join(" ");
+        let branches: Vec<String> = alt.alternatives.iter().map(|b| b.join(" ")).collect();
+        buf.push_str(&format!(
+            "{} {} for {}: selected '{}' from || ( {} ); inspect alternatives or pass --autounmask-license=n to select manually.\n",
+            style.paint("33;1", "!!!"),
+            style.paint("33;1", "LICENSE ALTERNATIVES"),
+            style.paint("1", &alt.atom),
+            style.paint("32;1", &chosen),
+            branches.join(" | "),
+        ));
     }
     for hint in &c.hints {
         if hint_covered_by_config_fix(hint, &c.config_fixes) {

@@ -433,7 +433,11 @@ fn renders_empty_plan_conflict_highlights_and_deduplicated_config_fixes() {
         config_changes: Vec::new(),
         has_unfixable_conjunctive: false,
         withheld_license_conflict: false,
-        license_alternatives: Vec::new(),
+        license_alternatives: vec![mortis_plan::LicenseAlternative {
+            atom: "=app-misc/foo-2.2".into(),
+            chosen: vec!["MIT".into()],
+            alternatives: vec![vec!["MIT".into()], vec!["PROPRIETARY".into()]],
+        }],
     };
     let text = format_conflict(&conflict, PLAIN);
     assert!(!text.contains('\x1b'), "{text}");
@@ -441,6 +445,10 @@ fn renders_empty_plan_conflict_highlights_and_deduplicated_config_fixes() {
     assert!(text.contains("Suggested Portage configuration:"), "{text}");
     assert!(
         text.contains("  # /etc/portage/package.accept_keywords/zz-mortis\n  =app-misc/foo-2.1 ~amd64  # accept ~amd64 keyword"),
+        "{text}"
+    );
+    assert!(
+        text.contains("LICENSE ALTERNATIVES for =app-misc/foo-2.2: selected 'MIT' from || ( MIT | PROPRIETARY )"),
         "{text}"
     );
     assert_eq!(

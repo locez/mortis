@@ -99,6 +99,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
         pkgdir: None,
         verbosity: Verbosity::Normal,
         color: ColorChoice::Auto,
+        no_hooks: false,
     };
     loop {
         if let Some(mut raw) = parser.try_raw_args() {
@@ -136,6 +137,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             Long("emit-plan") => args.emit_plan = true,
             Short('p') | Long("pretend") | Long("dry-run") => args.dry_run = true,
             Long("ignore-default-opts") => ignore_default_opts = true,
+            Long("no-hooks") => args.no_hooks = true,
             Short('j') | Long("jobs") => args.jobs = opt_jobs(&mut parser)?,
             Long("per-host") => args.per_host = count(&mut parser, "per-host")?,
             Long("distdir") => args.distdir = Some(parser.value()?.into()),
@@ -200,8 +202,10 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             };
             let parser = lexopt::Parser::from_args(emerge_args);
             match parse_solver_tokens(parser, base, SolverMode::NativeFetch)? {
-                SolverParse::Ready(mut r) => {
+                SolverParse::Ready(r) => {
+                    let mut r = *r;
                     args.dry_run |= r.pretend;
+                    args.no_hooks |= r.no_hooks;
                     if r.explicit.verbosity {
                         args.verbosity = r.verbosity;
                     }

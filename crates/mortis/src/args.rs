@@ -22,11 +22,14 @@ mod fetch;
 pub(crate) mod prune;
 #[path = "args_query.rs"]
 pub(crate) mod query;
+#[path = "args_sync.rs"]
+pub(crate) mod sync;
 
 pub(crate) use prune::{
     DeselectArgs, PruneArgs, has_depclean_flag_str, has_standalone_deselect_str,
 };
 pub(crate) use query::{SearchArgs, SearchScope, ShowArgs, WhyArgs, has_search_flag_str};
+pub(crate) use sync::SyncArgs;
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -37,6 +40,7 @@ use mortis_store::fuzzy::suggest;
 
 use crate::default_opts::ExplicitFlags;
 use crate::flag_spec::{HelpTopic, SUBCOMMANDS};
+use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
 use crate::output::ColorChoice;
 
 /// Human output verbosity level (`-q`/`--quiet`, default, `-v`/`--verbose`).
@@ -151,6 +155,8 @@ pub(crate) struct FetchArgs {
     pub(crate) verbosity: Verbosity,
     /// Terminal color preference.
     pub(crate) color: ColorChoice,
+    /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
+    pub(crate) no_hooks: bool,
 }
 
 /// `mortis resolve` options.
@@ -168,6 +174,8 @@ pub(crate) struct ResolveArgs {
     pub(crate) verbosity: Verbosity,
     /// Terminal color preference.
     pub(crate) color: ColorChoice,
+    /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
+    pub(crate) no_hooks: bool,
 }
 
 /// `mortis weave` / `mortis upgrade` options.
@@ -195,6 +203,12 @@ pub(crate) struct WeaveArgs {
     pub(crate) color: ColorChoice,
     /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
     pub(crate) explicit: ExplicitFlags,
+    /// `--autounmask-*` configuration writer & loop options.
+    pub(crate) autounmask: AutounmaskOptions,
+    /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
+    pub(crate) no_hooks: bool,
+    /// Sync configured repositories before resolving (`mortis upgrade --sync`).
+    pub(crate) sync: bool,
 }
 
 /// Supported shells for `mortis completions` and hidden `mortis __complete`.
@@ -224,6 +238,8 @@ impl Shell {
 pub(crate) enum Command {
     /// `mortis fetch ...`
     Fetch(FetchArgs),
+    /// `mortis sync ...`
+    Sync(SyncArgs),
     /// `mortis resolve ...`
     Resolve(ResolveArgs),
     /// `mortis weave ...` / `mortis upgrade ...`
@@ -328,6 +344,20 @@ pub(crate) fn opt_yes_no(parser: &mut lexopt::Parser, flag: &str) -> Result<bool
     match parser.optional_value() {
         Some(v) => parse_yes_no(&v, flag),
         None => Ok(true),
+    }
+}
+
+fn opt_autounmask_continue(
+    parser: &mut lexopt::Parser,
+) -> Result<AutounmaskContinue, lexopt::Error> {
+    match parser.optional_value() {
+        Some(v) => match v.to_str() {
+            Some("y" | "yes" | "true" | "1") => Ok(AutounmaskContinue::Yes),
+            Some("n" | "no" | "false" | "0") => Ok(AutounmaskContinue::No),
+            Some("auto") => Ok(AutounmaskContinue::Auto),
+            _ => Err("invalid value for --autounmask-continue: expected y, n, or auto".into()),
+        },
+        None => Ok(AutounmaskContinue::Yes),
     }
 }
 
@@ -506,6 +536,9 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     if first == "fetch" {
         return fetch::parse_fetch(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
+    if first == "sync" {
+        return sync::parse_sync(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
     if first == "resolve" {
         return parse_resolve(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
@@ -588,14 +621,18 @@ fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     match parse_solver_tokens(parser, NativePaths::default(), SolverMode::Resolve)? {
         SolverParse::Help(color) => Ok(Command::Help(Some(HelpTopic::Resolve), color)),
         SolverParse::Version => Ok(Command::Version),
-        SolverParse::Ready(r) => Ok(Command::Resolve(ResolveArgs {
-            paths: r.paths,
-            request: r.request,
-            explicit: r.explicit,
-            json: r.output == Output::Json,
-            verbosity: r.verbosity,
-            color: r.color,
-        })),
+        SolverParse::Ready(r) => {
+            let r = *r;
+            Ok(Command::Resolve(ResolveArgs {
+                paths: r.paths,
+                request: r.request,
+                explicit: r.explicit,
+                json: r.output == Output::Json,
+                verbosity: r.verbosity,
+                color: r.color,
+                no_hooks: r.no_hooks,
+            }))
+        }
     }
 }
 
@@ -618,7 +655,8 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
     match parse_solver_tokens(parser, NativePaths::default(), mode)? {
         SolverParse::Help(color) => Ok(Command::Help(Some(help_topic), color)),
         SolverParse::Version => Ok(Command::Version),
-        SolverParse::Ready(mut r) => {
+        SolverParse::Ready(r) => {
+            let mut r = *r;
             r.exec.oneshot = r.request.oneshot;
             if r.pretend || r.exec.dry_run {
                 r.ask = false;
@@ -638,6 +676,9 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
                 verbosity: r.verbosity,
                 color: r.color,
                 explicit: r.explicit,
+                autounmask: r.autounmask,
+                no_hooks: r.no_hooks,
+                sync: r.sync,
             }))
         }
     }
@@ -662,12 +703,15 @@ pub(crate) struct ParsedSolver {
     pub(crate) verbosity: Verbosity,
     pub(crate) color: ColorChoice,
     pub(crate) explicit: ExplicitFlags,
+    pub(crate) autounmask: AutounmaskOptions,
+    pub(crate) no_hooks: bool,
+    pub(crate) sync: bool,
 }
 
 pub(crate) enum SolverParse {
     Help(ColorChoice),
     Version,
-    Ready(ParsedSolver),
+    Ready(Box<ParsedSolver>),
 }
 
 pub(crate) fn parse_solver_tokens(
@@ -682,6 +726,9 @@ pub(crate) fn parse_solver_tokens(
     let mut pretend = false;
     let mut merge_backend = MergeBackend::default();
     let mut explicit = ExplicitFlags::default();
+    let mut autounmask = AutounmaskOptions::default();
+    let mut no_hooks = false;
+    let mut sync = false;
     if started_as_upgrade {
         req.update = true;
         req.deep = true;
@@ -814,6 +861,20 @@ pub(crate) fn parse_solver_tokens(
                 explicit.binpkg_changed_deps = true;
             }
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
+            Long("no-hooks") => no_hooks = true,
+            Long("sync") if is_weave && started_as_upgrade => sync = true,
+            Long("autounmask-write") if started_as_weave => {
+                autounmask.write = opt_yes_no(&mut parser, "autounmask-write")?;
+                explicit.autounmask_write = true;
+            }
+            Long("autounmask-continue") if started_as_weave => {
+                autounmask.continue_mode = opt_autounmask_continue(&mut parser)?;
+                explicit.autounmask_continue = true;
+            }
+            Long("autounmask-license") if started_as_weave => {
+                autounmask.license = opt_yes_no(&mut parser, "autounmask-license")?;
+                explicit.autounmask_license = true;
+            }
             Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
             Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
             Long("repo-override") => {
@@ -895,7 +956,7 @@ pub(crate) fn parse_solver_tokens(
             );
         }
     }
-    Ok(SolverParse::Ready(ParsedSolver {
+    Ok(SolverParse::Ready(Box::new(ParsedSolver {
         paths,
         request: req,
         exec,
@@ -906,7 +967,10 @@ pub(crate) fn parse_solver_tokens(
         verbosity,
         color,
         explicit,
-    }))
+        autounmask,
+        no_hooks,
+        sync,
+    })))
 }
 
 #[cfg(test)]

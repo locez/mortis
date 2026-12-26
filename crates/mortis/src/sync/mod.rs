@@ -20,11 +20,9 @@ use crate::args::Verbosity;
 use crate::output::ColorChoice;
 
 /// Default maximum number of repositories synchronized concurrently.
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) const DEFAULT_SYNC_JOBS: usize = 4;
 
 /// Configuration options for a `mortis sync` (or `mortis upgrade --sync`) run.
-#[allow(dead_code)] // Wired in Stage 4
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncOptions {
     /// Explicitly requested repository names; empty selects all configured
@@ -69,7 +67,6 @@ impl Default for SyncOptions {
 ///
 /// Returns exit code `0` on success, `1` when any repository failed,
 /// `130` on `SIGINT`, or `143` on `SIGTERM`.
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn run_sync(opts: SyncOptions) -> Result<u8, String> {
     let emit_json = opts.json;
     engine::run_sync_inner(&opts, emit_json, None)
@@ -81,7 +78,6 @@ pub(crate) fn run_sync(opts: SyncOptions) -> Result<u8, String> {
 /// `upgrade`'s own `--json` / `--ndjson` stdout contract remains intact.
 /// Returns `0` on success, `1` on sync failure, `130` on `SIGINT`, or
 /// `143` on `SIGTERM`.
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn run_sync_for_upgrade(mut opts: SyncOptions) -> Result<u8, String> {
     opts.json = false;
     engine::run_sync_inner(&opts, false, None)

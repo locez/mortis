@@ -23,7 +23,6 @@ use super::runner::{
 
 /// Returns `true` when lifecycle hooks are globally disabled via `--no-hooks`
 /// or `MORTIS_NO_HOOKS=1` (`docs/HOOKS.md` §2.4).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn hooks_disabled(no_hooks_cli: bool) -> bool {
     hooks_disabled_with(no_hooks_cli, std::env::var_os("MORTIS_NO_HOOKS").as_deref())
 }
@@ -34,7 +33,6 @@ pub(crate) fn hooks_disabled_with(no_hooks_cli: bool, env_val: Option<&OsStr>) -
 
 /// Fatal hook execution error terminating the current event batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) enum HookRunError {
     /// Hook failed with `on_error = abort` (or root auto-stamp security failure).
     Aborted {
@@ -47,6 +45,7 @@ pub(crate) enum HookRunError {
     /// group. ALWAYS overrides `on_error`.
     Cancelled {
         /// External signal received.
+        #[cfg_attr(not(test), allow(dead_code))]
         signal: CancelSignal,
         /// Standard exit code (`130` or `143`).
         exit_code: u8,
@@ -55,21 +54,22 @@ pub(crate) enum HookRunError {
 
 /// Outcome of executing subscribed `pre-resolve` hooks (`docs/HOOKS.md` §2.3 & §3.4.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) struct PreResolveOutcome {
     /// `true` if any executed `pre-resolve` hook returned `"changed": true`.
     pub(crate) any_changed: bool,
     /// Number of `pre-resolve` hooks spawned.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) executed: usize,
     /// Number of `pre-resolve` hooks skipped via the clean `watch`/`stamp` fast-path.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) skipped_clean: usize,
     /// Non-fatal warnings (e.g. `on_error = warn` failures or watch entry-cap warnings).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) warnings: Vec<String>,
 }
 
 /// Structured input for `post-weave` hook invocation (`docs/HOOKS.md` §3.4.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) struct PostWeavePayload {
     /// `true` when `-1`/`--oneshot` was active (`@world` not modified).
     pub(crate) oneshot: bool,
@@ -87,7 +87,6 @@ pub(crate) struct PostWeavePayload {
     pub(crate) failed: Vec<String>,
 }
 
-#[allow(dead_code)] // Wired in Stage 4
 impl PostWeavePayload {
     /// Builds a [`PostWeavePayload`] directly from a completed [`ExecReport`].
     pub(crate) fn from_report(
@@ -127,7 +126,6 @@ impl PostWeavePayload {
 
 /// Structured input for `post-prune` hook invocation (`docs/HOOKS.md` §3.4.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) struct PostPrunePayload {
     /// `true` if the prune wave aborted early.
     pub(crate) aborted: bool,
@@ -141,7 +139,6 @@ pub(crate) struct PostPrunePayload {
     pub(crate) failed: Vec<String>,
 }
 
-#[allow(dead_code)] // Wired in Stage 4
 impl PostPrunePayload {
     /// Builds a [`PostPrunePayload`] directly from a completed prune [`ExecReport`].
     pub(crate) fn from_report(report: &ExecReport, explicit_targets: Vec<String>) -> Self {
@@ -170,7 +167,6 @@ impl PostPrunePayload {
 
 /// One failed `post-*` hook recorded for diagnostics and `--ndjson` error emission.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) struct PostHookFailure {
     /// Logical hook name.
     pub(crate) hook: String,
@@ -182,15 +178,14 @@ pub(crate) struct PostHookFailure {
 
 /// Aggregate result of running all subscribed `post-*` hooks (`docs/HOOKS.md` §2.2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) struct PostHookOutcome {
     /// Total number of subscribed hooks executed (including failures).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) executed: usize,
     /// All hook failures recorded in lexicographic execution order.
     pub(crate) failures: Vec<PostHookFailure>,
 }
 
-#[allow(dead_code)] // Wired in Stage 4
 impl PostHookOutcome {
     /// Returns `true` if any `post-*` hook failed with `on_error = abort`.
     pub(crate) fn has_abort(&self) -> bool {
@@ -223,7 +218,6 @@ impl PostHookOutcome {
 /// - `Output::Json`: single `{"error": {"message": "..."}}` JSON object.
 /// - `Output::Ndjson`: single `{"event": "hook_error", "hook": "...", "message": "..."}` line.
 /// - `Output::Human`: no-op (diagnostics already rendered on stderr).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn emit_pre_hook_abort(output: Output, hook: &str, message: &str) {
     emit_pre_hook_abort_to(output, hook, message, &mut io::stdout().lock());
 }
@@ -258,7 +252,6 @@ pub(crate) fn emit_pre_hook_abort_to(
 /// - Under `--ndjson`: emits one `{"event":"hook_error",...}` line per `abort` failure.
 /// - Returns `1` if any `post-*` hook failed with `on_error = abort` and
 ///   `base_exit == 0`; otherwise preserves `base_exit`.
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn finish_post_hooks(outcome: &PostHookOutcome, output: Output, base_exit: u8) -> u8 {
     finish_post_hooks_to(outcome, output, base_exit, &mut io::stdout().lock())
 }
@@ -280,7 +273,6 @@ pub(crate) fn finish_post_hooks_to(
 
 /// Runs all subscribed `pre-resolve` hooks sequentially in lexicographic order
 /// (`docs/HOOKS.md` §2.2, §2.3, §3.4.1).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn run_pre_resolve(
     discovery: &HookDiscovery,
     ctx: &HookContext,
@@ -418,7 +410,6 @@ pub(crate) fn run_pre_resolve_with(
 /// Runs all subscribed `post-weave` hooks sequentially in lexicographic order,
 /// continuing through remaining hooks even after an `on_error = abort` failure
 /// (`docs/HOOKS.md` §2.2 & §3.4.3).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn run_post_weave(
     discovery: &HookDiscovery,
     ctx: &HookContext,
@@ -457,7 +448,6 @@ pub(crate) fn run_post_weave(
 /// Runs all subscribed `post-prune` hooks sequentially in lexicographic order,
 /// continuing through remaining hooks even after an `on_error = abort` failure
 /// (`docs/HOOKS.md` §2.2 & §3.4.4).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn run_post_prune(
     discovery: &HookDiscovery,
     ctx: &HookContext,
@@ -494,7 +484,6 @@ pub(crate) fn run_post_prune(
 /// Runs all subscribed `post-deselect` hooks sequentially in lexicographic order,
 /// continuing through remaining hooks even after an `on_error = abort` failure
 /// (`docs/HOOKS.md` §2.2 & §3.4.5).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn run_post_deselect(
     discovery: &HookDiscovery,
     ctx: &HookContext,

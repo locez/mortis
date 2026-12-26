@@ -34,6 +34,7 @@ fn completes_subcommands_flags_option_values_and_shells() {
         "prune",
         "resolve",
         "fetch",
+        "sync",
         "search",
         "why",
         "show",
@@ -700,6 +701,73 @@ fn completes_configured_sets_skips_multiset_and_keeps_deselect_clean() {
         Some(&dir),
     );
     assert!(des_sets.is_empty(), "{des_sets:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn completes_sync_repos_and_v04_flags() {
+    let dir = std::env::temp_dir().join(format!("mortis-comp-sync-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let repos_dir = dir.join("etc/portage/repos.conf");
+    fs::create_dir_all(&repos_dir).unwrap();
+    fs::write(
+        repos_dir.join("repos.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = gentoo\n\
+             [gentoo]\nlocation = {0}/repos/gentoo\nsync-type = rsync\n\
+             [myoverlay]\nlocation = {0}/repos/myoverlay\nsync-type = git\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Dynamic repo completion respects `--config-root` on command line.
+    let all = complete_words(
+        &vec_s(&["mortis", "sync", "--config-root", dir.to_str().unwrap(), ""]),
+        None,
+        None,
+    );
+    assert_eq!(values(&all), ["gentoo", "myoverlay"]);
+    assert!(all[0].desc.contains("rsync"), "{all:?}");
+    assert!(all[1].desc.contains("git"), "{all:?}");
+
+    let pfx = complete_words(&vec_s(&["mortis", "sync", "my"]), Some(&dir), Some(&dir));
+    assert_eq!(values(&pfx), ["myoverlay"]);
+
+    // `mortis sync @` does NOT offer `@world`.
+    assert!(complete_words(&vec_s(&["mortis", "sync", "@"]), Some(&dir), Some(&dir)).is_empty());
+
+    // New v0.4.0 flags complete in their exact scopes.
+    let upg_sync = complete_words(&vec_s(&["mortis", "upgrade", "--sy"]), None, None);
+    assert_eq!(values(&upg_sync), ["--sync"]);
+    assert!(complete_words(&vec_s(&["mortis", "weave", "--sy"]), None, None).is_empty());
+
+    let au_flags = complete_words(&vec_s(&["mortis", "weave", "--autounmask"]), None, None);
+    assert_eq!(
+        values(&au_flags),
+        [
+            "--autounmask-continue",
+            "--autounmask-license",
+            "--autounmask-write"
+        ]
+    );
+    let au_cont = complete_words(
+        &vec_s(&["mortis", "weave", "--autounmask-continue="]),
+        None,
+        None,
+    );
+    assert_eq!(
+        values(&au_cont),
+        [
+            "--autounmask-continue=y",
+            "--autounmask-continue=n",
+            "--autounmask-continue=auto"
+        ]
+    );
+    let nh = complete_words(&vec_s(&["mortis", "resolve", "--no-h"]), None, None);
+    assert_eq!(values(&nh), ["--no-hooks"]);
+    assert!(complete_words(&vec_s(&["mortis", "sync", "--no-h"]), None, None).is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

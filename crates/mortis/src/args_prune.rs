@@ -41,6 +41,8 @@ pub(crate) struct PruneArgs {
     pub(crate) color: ColorChoice,
     /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
     pub(crate) explicit: ExplicitFlags,
+    /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
+    pub(crate) no_hooks: bool,
 }
 
 /// Standalone `mortis --deselect [OPTIONS] <atoms...>` options.
@@ -62,6 +64,8 @@ pub(crate) struct DeselectArgs {
     pub(crate) color: ColorChoice,
     /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
     pub(crate) explicit: ExplicitFlags,
+    /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
+    pub(crate) no_hooks: bool,
 }
 
 /// True if top-level tokens specify standalone `--deselect` (including
@@ -180,6 +184,7 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
     let mut verbosity = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
     let mut explicit = ExplicitFlags::default();
+    let mut no_hooks = false;
 
     while let Some(arg) = parser.next()? {
         match arg {
@@ -189,6 +194,7 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Short('c') | Long("depclean") => {}
+            Long("no-hooks") => no_hooks = true,
             Long("deselect") => {
                 req.deselect = opt_yes_no(&mut parser, "deselect")?;
             }
@@ -277,6 +283,7 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
         verbosity,
         color,
         explicit,
+        no_hooks,
     }))
 }
 
@@ -289,6 +296,7 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
     let mut verbosity = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
     let mut explicit = ExplicitFlags::default();
+    let mut no_hooks = false;
 
     while let Some(arg) = parser.next()? {
         match arg {
@@ -297,6 +305,7 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
             }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
+            Long("no-hooks") => no_hooks = true,
             Long("deselect") => {
                 if let Some(v) = parser.optional_value()
                     && !parse_yes_no(&v, "deselect")?
@@ -367,5 +376,6 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
         verbosity,
         color,
         explicit,
+        no_hooks,
     }))
 }

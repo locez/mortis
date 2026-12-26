@@ -22,11 +22,12 @@ pub(crate) const DESELECT: u16 = 1 << 7;
 pub(crate) const SEARCH: u16 = 1 << 8;
 pub(crate) const WHY: u16 = 1 << 9;
 pub(crate) const SHOW: u16 = 1 << 10;
+pub(crate) const SYNC: u16 = 1 << 11;
 
 pub(crate) const QUERY: u16 = SEARCH | WHY | SHOW;
 pub(crate) const SOLVER: u16 = RESOLVE | WEAVE | UPGRADE | FETCH;
 pub(crate) const EXEC: u16 = WEAVE | UPGRADE;
-pub(crate) const ALL_OUTPUT: u16 = SOLVER | FETCH_OWNED | PRUNE | DESELECT | QUERY;
+pub(crate) const ALL_OUTPUT: u16 = SOLVER | FETCH_OWNED | PRUNE | DESELECT | QUERY | SYNC;
 pub(crate) const COMMON: u16 = ALL_OUTPUT | COMPLETIONS;
 
 /// Help output topic (`None` = top-level `mortis --help`).
@@ -44,6 +45,8 @@ pub(crate) enum HelpTopic {
     Resolve,
     /// `mortis fetch --help`
     Fetch,
+    /// `mortis sync --help`
+    Sync,
     /// `mortis search --help`
     Search,
     /// `mortis why --help`
@@ -64,6 +67,7 @@ impl HelpTopic {
             Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
+            Self::Sync => SYNC,
             Self::Search => SEARCH,
             Self::Why => WHY,
             Self::Show => SHOW,
@@ -92,6 +96,8 @@ pub(crate) enum ValueKind {
     OptBoolYn,
     /// Fixed set of `(value, description)` choices (e.g. `--solver`, `--merge`, `--color`).
     Choices(&'static [(&'static str, &'static str)]),
+    /// Optional `=choice` from a fixed set (e.g. `--autounmask-continue[=y|n|auto]`).
+    OptChoices(&'static [(&'static str, &'static str)]),
     /// Directory path (shell completes directories).
     Dir,
     /// File path (shell completes files).
@@ -173,6 +179,12 @@ pub(crate) const SUBCOMMANDS: &[SubcommandSpec] = &[
         help: "Concurrently prefetch distfiles and remote binpkgs",
     },
     SubcommandSpec {
+        name: "sync",
+        topic: HelpTopic::Sync,
+        usage: "sync [OPTIONS] [repos...]",
+        help: "Synchronize configured ebuild repositories in parallel",
+    },
+    SubcommandSpec {
         name: "search",
         topic: HelpTopic::Search,
         usage: "search [OPTIONS] <query...>",
@@ -229,6 +241,16 @@ pub(crate) const COLOR_VALUES: &[(&str, &str)] = &[
 /// Supported values for `ValueKind::BoolYn` / `OptBoolYn`.
 pub(crate) const BOOL_YN_VALUES: &[(&str, &str)] = &[("y", "Enable"), ("n", "Disable")];
 
+/// Supported values for `--autounmask-continue[=y|n|auto]`.
+pub(crate) const AUTOUNMASK_CONTINUE_VALUES: &[(&str, &str)] = &[
+    ("y", "Continue after writing config changes"),
+    ("n", "Stop after writing config changes"),
+    (
+        "auto",
+        "Continue when --ask is active, stop otherwise (default)",
+    ),
+];
+
 /// Canonical flag table (single source of truth for help, args, and completions).
 pub(crate) const FLAGS: &[FlagSpec] = &[
     // --- Common solver & execution options ---
@@ -237,9 +259,36 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "pretend",
         value_hint: None,
         value_kind: ValueKind::None,
-        scopes: SOLVER | FETCH_OWNED | PRUNE | DESELECT,
+        scopes: SOLVER | FETCH_OWNED | PRUNE | DESELECT | SYNC,
         tier: FlagTier::Common,
-        help: "Preview only (weave: clean plan; prune/fetch/deselect: dry-run)",
+        help: "Preview only (weave: clean plan; prune/fetch/sync/deselect: dry-run)",
+    },
+    FlagSpec {
+        short: None,
+        long: "sync",
+        value_hint: None,
+        value_kind: ValueKind::None,
+        scopes: UPGRADE,
+        tier: FlagTier::Common,
+        help: "Sync repositories before resolving and upgrading",
+    },
+    FlagSpec {
+        short: None,
+        long: "autounmask-write",
+        value_hint: Some("[=y|n]"),
+        value_kind: ValueKind::OptBoolYn,
+        scopes: EXEC,
+        tier: FlagTier::Common,
+        help: "Write Portage config fixes on fixable conflicts [default: n]",
+    },
+    FlagSpec {
+        short: None,
+        long: "autounmask-continue",
+        value_hint: Some("[=y|n|auto]"),
+        value_kind: ValueKind::OptChoices(AUTOUNMASK_CONTINUE_VALUES),
+        scopes: EXEC,
+        tier: FlagTier::Common,
+        help: "Continue after --autounmask-write [default: auto (y with --ask, else n)]",
     },
     FlagSpec {
         short: Some('a'),
@@ -357,6 +406,15 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         scopes: FETCH | FETCH_OWNED,
         tier: FlagTier::Common,
         help: "Concurrent downloads [bare: CPUs; default: 8]",
+    },
+    FlagSpec {
+        short: Some('j'),
+        long: "jobs",
+        value_hint: Some("[=N]"),
+        value_kind: ValueKind::OptNum,
+        scopes: SYNC,
+        tier: FlagTier::Common,
+        help: "Concurrent repository syncs [bare: CPUs; default: 4]",
     },
     // --- Prune common options ---
     FlagSpec {
@@ -553,6 +611,33 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     },
     FlagSpec {
         short: None,
+        long: "dry-run",
+        value_hint: None,
+        value_kind: ValueKind::None,
+        scopes: SYNC,
+        tier: FlagTier::Common,
+        help: "Report planned sync actions without modifying repositories",
+    },
+    FlagSpec {
+        short: None,
+        long: "autounmask-license",
+        value_hint: Some("[=y|n]"),
+        value_kind: ValueKind::OptBoolYn,
+        scopes: EXEC,
+        tier: FlagTier::Advanced,
+        help: "Allow license changes during --autounmask-write [default: y]",
+    },
+    FlagSpec {
+        short: None,
+        long: "no-hooks",
+        value_hint: None,
+        value_kind: ValueKind::None,
+        scopes: SOLVER | FETCH_OWNED | PRUNE | DESELECT,
+        tier: FlagTier::Advanced,
+        help: "Disable /etc/mortis/hooks.d lifecycle hooks",
+    },
+    FlagSpec {
+        short: None,
         long: "fetch-jobs",
         value_hint: Some(" <N>"),
         value_kind: ValueKind::Num,
@@ -691,7 +776,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         long: "repo-override",
         value_hint: Some(" <NAME>=<PATH>"),
         value_kind: ValueKind::RepoOverride,
-        scopes: SOLVER | FETCH_OWNED | SEARCH | SHOW,
+        scopes: SOLVER | FETCH_OWNED | SEARCH | SHOW | SYNC,
         tier: FlagTier::Advanced,
         help: "Override repository path (repeatable)",
     },

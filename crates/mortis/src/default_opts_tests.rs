@@ -39,6 +39,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
     // 1. Default weave inherits everything relevant (incl. --verbose & --color=y).
     let mut req = ResolveRequest::default();
     let mut exec = ExecOptions::default();
+    let mut autounmask = AutounmaskOptions::default();
     let mut ask = false;
     let mut verb = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
@@ -46,6 +47,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
         &cfg,
         &mut req,
         &mut exec,
+        &mut autounmask,
         false,
         &mut ask,
         &mut verb,
@@ -72,6 +74,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
         ..ExecOptions::default()
     };
     let mut ask2 = false;
+    let mut autounmask2 = AutounmaskOptions::default();
     let mut verb2 = Verbosity::Quiet;
     let mut color2 = ColorChoice::Never;
     let explicit = ExplicitFlags {
@@ -88,6 +91,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
         &cfg,
         &mut req2,
         &mut exec2,
+        &mut autounmask2,
         false,
         &mut ask2,
         &mut verb2,
@@ -114,6 +118,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
             ..ExecOptions::default()
         };
         let mut ask3 = false;
+        let mut autounmask3 = AutounmaskOptions::default();
         let mut verb3 = Verbosity::Normal;
         let mut color3 = ColorChoice::Auto;
         let exp3 = ExplicitFlags {
@@ -124,6 +129,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
             &cfg,
             &mut req3,
             &mut exec3,
+            &mut autounmask3,
             false,
             &mut ask3,
             &mut verb3,
@@ -138,6 +144,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
     // 4. --ignore-default-opts disables inheritance completely.
     let mut req4 = ResolveRequest::default();
     let mut exec4 = ExecOptions::default();
+    let mut autounmask4 = AutounmaskOptions::default();
     let mut ask4 = false;
     let mut verb4 = Verbosity::Normal;
     let mut color4 = ColorChoice::Auto;
@@ -149,6 +156,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
         &cfg,
         &mut req4,
         &mut exec4,
+        &mut autounmask4,
         false,
         &mut ask4,
         &mut verb4,
@@ -245,6 +253,7 @@ fn resolve_inherits_solver_only_and_handles_short_clusters() {
 
     let mut req_w = ResolveRequest::default();
     let mut exec_w = ExecOptions::default();
+    let mut autounmask_w = AutounmaskOptions::default();
     let mut ask_w = false;
     let mut verb_w = Verbosity::Normal;
     let mut color_w = ColorChoice::Auto;
@@ -252,6 +261,7 @@ fn resolve_inherits_solver_only_and_handles_short_clusters() {
         &cfg,
         &mut req_w,
         &mut exec_w,
+        &mut autounmask_w,
         false,
         &mut ask_w,
         &mut verb_w,
@@ -389,11 +399,13 @@ fn solver_and_weave_inherit_dynamic_deps_with_false_default_and_cli_override() {
 
         let mut req_w = ResolveRequest::default();
         let mut exec = ExecOptions::default();
+        let mut autounmask = AutounmaskOptions::default();
         let mut ask = false;
         apply_weave_defaults(
             &cfg,
             &mut req_w,
             &mut exec,
+            &mut autounmask,
             false,
             &mut ask,
             &mut verb,
@@ -416,6 +428,7 @@ fn solver_and_weave_inherit_dynamic_deps_with_false_default_and_cli_override() {
             &cfg,
             &mut req_ov,
             &mut exec,
+            &mut autounmask,
             false,
             &mut ask,
             &mut verb,
@@ -425,4 +438,69 @@ fn solver_and_weave_inherit_dynamic_deps_with_false_default_and_cli_override() {
         );
         assert!(!req_ov.dynamic_deps, "CLI override must win for {raw}");
     }
+}
+
+#[test]
+fn autounmask_inheritance_and_pristine_baseline_idempotent_replay() {
+    use crate::args::{CommandKind, MergeBackend, NativePaths};
+
+    let baseline = WeaveArgs {
+        invoked_as: CommandKind::Weave,
+        paths: NativePaths::default(),
+        request: ResolveRequest::default(),
+        exec: ExecOptions::default(),
+        pretend: false,
+        merge_backend: MergeBackend::Native,
+        ask: false,
+        output: Output::Human,
+        verbosity: Verbosity::Normal,
+        color: ColorChoice::Auto,
+        explicit: ExplicitFlags::default(),
+        autounmask: AutounmaskOptions::default(),
+        no_hooks: false,
+        sync: false,
+    };
+
+    // 1. Initial make.conf sets --verbose --autounmask-write=y --autounmask-continue=y --autounmask-license=n --ask.
+    let cfg_v1 = cfg_with(
+        "--verbose --autounmask-write=y --autounmask-continue=y --autounmask-license=n --ask",
+    );
+    let pass1 = replay_weave_defaults(&baseline, &cfg_v1, false);
+    assert_eq!(pass1.verbosity, Verbosity::Verbose);
+    assert!(pass1.autounmask.write);
+    assert_eq!(pass1.autounmask.continue_mode, AutounmaskContinue::Yes);
+    assert!(!pass1.autounmask.license);
+    assert!(pass1.ask);
+
+    // 2. Suppose preflight downgraded to --pretend, and then `pre-resolve` removed
+    //    `--verbose` and `--autounmask-write=y` from make.conf and returned `changed: true`.
+    //    Replaying from pristine `baseline` MUST reset verbosity & autounmask.write cleanly
+    //    while preserving the preflight `--pretend` downgrade (and keeping `ask == false`).
+    let cfg_v2 = cfg_with("--ask");
+    let pass2 = replay_weave_defaults(&baseline, &cfg_v2, true);
+    assert_eq!(pass2.verbosity, Verbosity::Normal);
+    assert!(!pass2.autounmask.write);
+    assert_eq!(pass2.autounmask.continue_mode, AutounmaskContinue::Auto);
+    assert!(pass2.autounmask.license);
+    assert!(
+        pass2.pretend,
+        "preflight pretend downgrade must survive replay"
+    );
+    assert!(
+        !pass2.ask,
+        "pretend downgrade must keep inherited --ask off"
+    );
+
+    // 3. Explicit CLI autounmask flags override EMERGE_DEFAULT_OPTS.
+    let mut cli_override = baseline;
+    cli_override.autounmask.write = false;
+    cli_override.autounmask.continue_mode = AutounmaskContinue::No;
+    cli_override.autounmask.license = true;
+    cli_override.explicit.autounmask_write = true;
+    cli_override.explicit.autounmask_continue = true;
+    cli_override.explicit.autounmask_license = true;
+    let pass3 = replay_weave_defaults(&cli_override, &cfg_v1, false);
+    assert!(!pass3.autounmask.write);
+    assert_eq!(pass3.autounmask.continue_mode, AutounmaskContinue::No);
+    assert!(pass3.autounmask.license);
 }

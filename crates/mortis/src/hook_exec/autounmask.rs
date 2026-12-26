@@ -30,7 +30,6 @@ pub(crate) const MAX_AUTOUNMASK_ROUNDS: usize = 8;
 
 /// `--autounmask-continue[=y|n]` mode (`docs/HOOKS.md` §4.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) enum AutounmaskContinue {
     /// Safe Portage-aligned default: `y` when `--ask` is active, `n` otherwise.
     #[default]
@@ -41,7 +40,6 @@ pub(crate) enum AutounmaskContinue {
     No,
 }
 
-#[allow(dead_code)] // Wired in Stage 4
 impl AutounmaskContinue {
     /// Resolves the effective continuation flag given whether `--ask` is active.
     pub(crate) const fn effective(self, ask_active: bool) -> bool {
@@ -56,7 +54,6 @@ impl AutounmaskContinue {
 /// `--autounmask-*` options for live `weave` / `upgrade` resolution
 /// (`docs/HOOKS.md` §4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) struct AutounmaskOptions {
     /// `--autounmask-write[=y|n]` (default `false`).
     pub(crate) write: bool,
@@ -78,7 +75,6 @@ impl Default for AutounmaskOptions {
 
 /// Final outcome of resolution + bounded `--autounmask-write` orchestration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) enum AutounmaskOutcome {
     /// Resolution succeeded (initially or after 1..=8 autounmask rounds).
     /// `plan.autounmask_applied` and `plan.applied_changes` capture any writes.
@@ -91,6 +87,7 @@ pub(crate) enum AutounmaskOutcome {
         /// Exit code (`1`, `130`, or `143`).
         exit_code: u8,
         /// Final `ResolvePlan`, when available.
+        #[cfg_attr(not(test), allow(dead_code))]
         plan: Option<ResolvePlan>,
     },
 }
@@ -148,7 +145,7 @@ fn expand_units(changes: &[ConfigChange]) -> Vec<ChangeUnit> {
 ///   `pre-resolve` inside the loop).
 /// - Fails immediately with `"--ask requires an interactive terminal"` before
 ///   writing anything when `ask_active && !stdin.is_terminal()`.
-#[allow(dead_code, clippy::too_many_arguments)] // Wired in Stage 4
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_with_autounmask(
     solver: &SolverEngine,
     data: &mut SolverData,
@@ -219,18 +216,8 @@ pub(crate) fn resolve_with_autounmask_io(
 
     // Read-only runs and runs without `--autounmask-write` NEVER write config.
     if !options.write || read_only {
-        if !options.write
-            && let Some(conflict) = plan.conflict.as_mut()
-            && conflict.is_purely_fixable()
-        {
-            const HINT: &str = "pass --autounmask-write to apply";
-            if !conflict
-                .hints
-                .iter()
-                .any(|h| h.contains("--autounmask-write"))
-            {
-                conflict.hints.push(HINT.to_owned());
-            }
+        if !options.write {
+            resolve_out::append_autounmask_hint(&mut plan);
         }
         emit_unsat(&plan, output, verbosity, io_ctx)?;
         return Ok(AutounmaskOutcome::Stop {

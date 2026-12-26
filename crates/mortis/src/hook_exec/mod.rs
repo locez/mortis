@@ -26,29 +26,18 @@ use mortis_store::hooks::{HookDiscovery, discover_hooks, normalize_abs_path};
 
 use crate::output::{ColorChoice, Style};
 
-#[allow(unused_imports)] // Wired in Stage 4
 pub(crate) use autounmask::{
-    AutounmaskContinue, AutounmaskOptions, AutounmaskOutcome, MAX_AUTOUNMASK_ROUNDS,
-    resolve_with_autounmask,
+    AutounmaskContinue, AutounmaskOptions, AutounmaskOutcome, resolve_with_autounmask,
 };
-#[allow(unused_imports)] // Wired in Stage 4
-pub(crate) use config_writer::{
-    BUILTIN_WRITER_LABEL, ConfigWriteOutcome, apply_config_changes, config_writer_target_label,
-    write_builtin_zz_mortis,
-};
-#[allow(unused_imports)] // Wired in Stage 4
 pub(crate) use events::{
-    HookRunError, PostHookFailure, PostHookOutcome, PostPrunePayload, PostWeavePayload,
-    PreResolveOutcome, emit_pre_hook_abort, finish_post_hooks, hooks_disabled, run_post_deselect,
-    run_post_prune, run_post_weave, run_pre_resolve,
+    HookRunError, PostPrunePayload, PostWeavePayload, PreResolveOutcome, emit_pre_hook_abort,
+    finish_post_hooks, hooks_disabled, run_post_deselect, run_post_prune, run_post_weave,
+    run_pre_resolve,
 };
-#[allow(unused_imports)] // Wired in Stage 4
-pub(crate) use runner::{CancelSignal, MAX_HOOK_STDERR_BYTES, MAX_HOOK_STDOUT_BYTES};
 
 /// Normalized invocation metadata shared across all lifecycle hook events
 /// (`docs/HOOKS.md` §3.2 & §3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) struct HookContext {
     /// Canonical command name (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `deselect`).
     pub(crate) command: String,
@@ -60,7 +49,6 @@ pub(crate) struct HookContext {
     pub(crate) sudo_user: Option<String>,
 }
 
-#[allow(dead_code)] // Wired in Stage 4
 impl HookContext {
     /// Builds a [`HookContext`] using the current working directory to lexically
     /// normalize `root` and `config_root` (without `fs::canonicalize`) and
@@ -99,7 +87,6 @@ impl HookContext {
 
 /// Detects `sudo_user` from the process environment (`SUDO_USER`, falling back
 /// to `DOAS_USER`, ignoring empty values) per `docs/HOOKS.md` §3.3.
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn detect_sudo_user() -> Option<String> {
     resolve_sudo_user(
         std::env::var_os("SUDO_USER").as_deref(),
@@ -121,7 +108,6 @@ pub(crate) fn resolve_sudo_user(
 
 /// Discovers hooks for a command honoring `--no-hooks` / `MORTIS_NO_HOOKS=1`
 /// and printing non-fatal discovery warnings to `stderr` (`docs/HOOKS.md` §2.1 & §2.4).
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) fn discover_for_command(
     config_root: &Path,
     no_hooks_cli: bool,

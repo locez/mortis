@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::args::{Shell, has_depclean_flag_str, has_search_flag_str, has_standalone_deselect_str};
 use crate::flag_spec::{
     self, BOOL_YN_VALUES, COMPLETIONS, DESELECT, FETCH, FLAGS, PRUNE, RESOLVE, SEARCH,
-    SHELL_VALUES, SHOW, SUBCOMMANDS, UPGRADE, ValueKind, WEAVE, WHY,
+    SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, ValueKind, WEAVE, WHY,
 };
 
 /// Single completion candidate.
@@ -98,6 +98,7 @@ enum Context {
     Deselect,
     Resolve,
     Fetch,
+    Sync,
     Search,
     Why,
     Show,
@@ -113,6 +114,7 @@ impl Context {
             Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
+            Self::Sync => SYNC,
             Self::Search => SEARCH,
             Self::Why => WHY,
             Self::Show => SHOW,
@@ -211,6 +213,7 @@ pub(crate) fn complete_words(
         | Context::Deselect
         | Context::Resolve
         | Context::Fetch
+        | Context::Sync
         | Context::Search
         | Context::Why
         | Context::Show => {}
@@ -228,19 +231,21 @@ pub(crate) fn complete_words(
         return complete_flags(flag_scope, cur);
     }
 
-    // 5. Gentoo `@sets` completion (not for `--deselect`, `why`, `show`, `search`).
+    // 5. Gentoo `@sets` completion (not for `--deselect`, `why`, `show`, `search`, `sync`).
     if cur.starts_with('@')
         && !matches!(
             ctx,
-            Context::Deselect | Context::Why | Context::Show | Context::Search
+            Context::Deselect | Context::Why | Context::Show | Context::Search | Context::Sync
         )
     {
         return complete_sets(&config_root, cur);
     }
 
-    // 6. `@world` for `--deselect`, VDB-only for `prune`/`why`/`search --installed`,
-    //    installed-prioritized repo atoms for `upgrade`/`show`, repo atoms otherwise.
+    // 6. Configured repos for `sync`, `@world` for `--deselect`, VDB-only for
+    //    `prune`/`why`/`search --installed`, installed-prioritized repo atoms for
+    //    `upgrade`/`show`, repo atoms otherwise.
     match ctx {
+        Context::Sync => spec::complete_sync_repos(&config_root, &root, &repo_overrides, cur),
         Context::Deselect => spec::complete_world_atoms(&root, cur),
         Context::Prune | Context::Why => atoms::complete_vdb_atoms(&root, cur),
         Context::Search if sub_args.iter().any(|a| a == "--installed") => {
@@ -263,6 +268,7 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         "prune" => (Context::Prune, &prev[1..]),
         "resolve" => (Context::Resolve, &prev[1..]),
         "fetch" => (Context::Fetch, &prev[1..]),
+        "sync" => (Context::Sync, &prev[1..]),
         "search" => (Context::Search, &prev[1..]),
         "why" => (Context::Why, &prev[1..]),
         "show" => (Context::Show, &prev[1..]),
@@ -372,7 +378,7 @@ fn complete_inline_value(
         };
     }
     let choices: &[(&str, &str)] = match spec.value_kind {
-        ValueKind::Choices(choices) => choices,
+        ValueKind::Choices(choices) | ValueKind::OptChoices(choices) => choices,
         ValueKind::BoolYn | ValueKind::OptBoolYn => BOOL_YN_VALUES,
         // Path / numeric / custom-value options defer to native shell completion.
         ValueKind::None
@@ -405,7 +411,11 @@ fn complete_prev_value(scope: u16, prev: &str, cur: &str) -> Option<Vec<Candidat
         | ValueKind::Float
         | ValueKind::RepoOverride => Some(Vec::new()),
         // `Atom` and optional values fall through so positional targets still complete.
-        ValueKind::None | ValueKind::OptBoolYn | ValueKind::OptNum | ValueKind::Atom => None,
+        ValueKind::None
+        | ValueKind::OptBoolYn
+        | ValueKind::OptChoices(_)
+        | ValueKind::OptNum
+        | ValueKind::Atom => None,
     }
 }
 

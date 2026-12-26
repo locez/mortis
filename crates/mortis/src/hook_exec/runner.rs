@@ -36,7 +36,6 @@ const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
 /// External cancellation signal received by `mortis` and forwarded to the active
 /// hook's process group (`docs/HOOKS.md` §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Wired in Stage 4
 pub(crate) enum CancelSignal {
     /// `SIGINT` -> exit code `130`.
     SigInt,

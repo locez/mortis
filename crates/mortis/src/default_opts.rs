@@ -9,7 +9,8 @@
 use mortis_plan::{DepcleanRequest, ExecOptions, ResolveRequest};
 use mortis_store::config::PortageConfig;
 
-use crate::args::{Output, Verbosity};
+use crate::args::{Output, PruneArgs, ResolveArgs, Verbosity, WeaveArgs};
+use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
 use crate::output::ColorChoice;
 
 /// Tracks which flags were explicitly set on the command line so
@@ -64,6 +65,12 @@ pub(crate) struct ExplicitFlags {
     pub(crate) verbosity: bool,
     /// `--color`
     pub(crate) color: bool,
+    /// `--autounmask-write[=y|n]`
+    pub(crate) autounmask_write: bool,
+    /// `--autounmask-continue[=y|n|auto]`
+    pub(crate) autounmask_continue: bool,
+    /// `--autounmask-license[=y|n]`
+    pub(crate) autounmask_license: bool,
 }
 
 /// Shell-quote-aware tokenization of an `EMERGE_DEFAULT_OPTS` string.
@@ -150,6 +157,15 @@ fn parse_bool(val: &str) -> Option<bool> {
     }
 }
 
+fn parse_autounmask_continue(val: &str) -> Option<AutounmaskContinue> {
+    match val {
+        "y" | "yes" | "true" | "1" => Some(AutounmaskContinue::Yes),
+        "n" | "no" | "false" | "0" => Some(AutounmaskContinue::No),
+        "auto" => Some(AutounmaskContinue::Auto),
+        _ => None,
+    }
+}
+
 fn parse_pos_usize(val: &str) -> Option<usize> {
     val.parse::<usize>().ok().filter(|&n| n >= 1)
 }
@@ -176,6 +192,7 @@ pub(crate) fn apply_display_defaults(
     let mut dst = ApplyTargets {
         req: &mut tmp_req,
         exec: None,
+        autounmask: None,
         ask: None,
         verbosity: Some(verbosity),
         color: Some(color),
@@ -198,6 +215,7 @@ pub(crate) fn apply_solver_defaults(
     let mut dst = ApplyTargets {
         req,
         exec: None,
+        autounmask: None,
         ask: None,
         verbosity: Some(verbosity),
         color: Some(color),
@@ -237,6 +255,7 @@ pub(crate) fn apply_prune_defaults(
     let mut dst = ApplyTargets {
         req: &mut tmp_req,
         exec: Some(&mut tmp_exec),
+        autounmask: None,
         ask: Some(ask),
         verbosity: Some(verbosity),
         color: Some(color),
@@ -256,12 +275,14 @@ pub(crate) fn apply_prune_defaults(
     }
 }
 
-/// Applies solver + execution + display defaults from `EMERGE_DEFAULT_OPTS` (`weave`, `upgrade`).
+/// Applies solver + execution + autounmask + display defaults from
+/// `EMERGE_DEFAULT_OPTS` (`weave`, `upgrade`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_weave_defaults(
     config: &PortageConfig,
     req: &mut ResolveRequest,
     exec: &mut ExecOptions,
+    autounmask: &mut AutounmaskOptions,
     pretend: bool,
     ask: &mut bool,
     verbosity: &mut Verbosity,
@@ -276,6 +297,7 @@ pub(crate) fn apply_weave_defaults(
     let mut dst = ApplyTargets {
         req,
         exec: Some(exec),
+        autounmask: Some(autounmask),
         ask: Some(ask),
         verbosity: Some(verbosity),
         color: Some(color),
@@ -287,9 +309,101 @@ pub(crate) fn apply_weave_defaults(
     }
 }
 
+/// Idempotently replays `EMERGE_DEFAULT_OPTS` onto a fresh clone of the
+/// untouched pristine pre-`EMERGE_DEFAULT_OPTS` [`WeaveArgs`] snapshot,
+/// preserving explicit CLI flags and any interactive non-root `--pretend`
+/// downgrade already chosen during write preflight (`docs/HOOKS.md` §1 & §3.4.1).
+pub(crate) fn replay_weave_defaults(
+    baseline: &WeaveArgs,
+    config: &PortageConfig,
+    preflight_downgraded_pretend: bool,
+) -> WeaveArgs {
+    let mut out = baseline.clone();
+    let effective_pretend = out.pretend || preflight_downgraded_pretend;
+    apply_weave_defaults(
+        config,
+        &mut out.request,
+        &mut out.exec,
+        &mut out.autounmask,
+        effective_pretend,
+        &mut out.ask,
+        &mut out.verbosity,
+        &mut out.color,
+        out.output,
+        &out.explicit,
+    );
+    if preflight_downgraded_pretend {
+        out.pretend = true;
+        out.ask = false;
+    }
+    out
+}
+
+/// Idempotently replays `EMERGE_DEFAULT_OPTS` onto a fresh clone of the
+/// untouched pristine [`PruneArgs`] snapshot, preserving explicit CLI flags
+/// and any interactive non-root `--pretend` downgrade chosen during preflight.
+pub(crate) fn replay_prune_defaults(
+    baseline: &PruneArgs,
+    config: &PortageConfig,
+    preflight_downgraded_pretend: bool,
+) -> PruneArgs {
+    let mut out = baseline.clone();
+    let effective_dry_run = out.dry_run || preflight_downgraded_pretend;
+    apply_prune_defaults(
+        config,
+        &mut out.request,
+        effective_dry_run,
+        &mut out.keep_going,
+        &mut out.ask,
+        &mut out.verbosity,
+        &mut out.color,
+        out.output,
+        &out.explicit,
+    );
+    if preflight_downgraded_pretend {
+        out.dry_run = true;
+        out.ask = false;
+    }
+    out
+}
+
+/// Idempotently replays `EMERGE_DEFAULT_OPTS` onto a fresh clone of the
+/// untouched pristine [`ResolveArgs`] snapshot.
+pub(crate) fn replay_resolve_defaults(
+    baseline: &ResolveArgs,
+    config: &PortageConfig,
+) -> ResolveArgs {
+    let mut out = baseline.clone();
+    apply_solver_defaults(
+        config,
+        &mut out.request,
+        &mut out.verbosity,
+        &mut out.color,
+        &out.explicit,
+    );
+    out
+}
+
+/// Idempotently replays `EMERGE_DEFAULT_OPTS` onto a fresh clone of a pristine
+/// native-fetch `(ResolveRequest, Verbosity, ColorChoice)` baseline.
+pub(crate) fn replay_solver_defaults(
+    baseline_req: &ResolveRequest,
+    baseline_verbosity: Verbosity,
+    baseline_color: ColorChoice,
+    explicit: &ExplicitFlags,
+    config: &PortageConfig,
+) -> (ResolveRequest, Verbosity, ColorChoice) {
+    let mut req = baseline_req.clone();
+    let mut verbosity = baseline_verbosity;
+    let mut color = baseline_color;
+    apply_solver_defaults(config, &mut req, &mut verbosity, &mut color, explicit);
+    (req, verbosity, color)
+}
+
 struct ApplyTargets<'a> {
     req: &'a mut ResolveRequest,
     exec: Option<&'a mut ExecOptions>,
+    autounmask: Option<&'a mut AutounmaskOptions>,
     ask: Option<&'a mut bool>,
     verbosity: Option<&'a mut Verbosity>,
     color: Option<&'a mut ColorChoice>,
@@ -561,6 +675,40 @@ fn apply_long(
                 && !explicit.color
             {
                 *c = parsed;
+            }
+        }
+        "autounmask-write" => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx)
+                && let Some(au) = dst.autounmask.as_deref_mut()
+                && !explicit.autounmask_write
+            {
+                au.write = on;
+            }
+        }
+        "autounmask-continue" => {
+            let parsed = if let Some(raw) = inline {
+                parse_autounmask_continue(raw)
+            } else if let Some(next) = tokens.get(*idx)
+                && !next.starts_with('-')
+                && let Some(mode) = parse_autounmask_continue(next)
+            {
+                *idx += 1;
+                Some(mode)
+            } else {
+                Some(AutounmaskContinue::Yes)
+            };
+            if let (Some(au), Some(mode)) = (dst.autounmask.as_deref_mut(), parsed)
+                && !explicit.autounmask_continue
+            {
+                au.continue_mode = mode;
+            }
+        }
+        "autounmask-license" => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx)
+                && let Some(au) = dst.autounmask.as_deref_mut()
+                && !explicit.autounmask_license
+            {
+                au.license = on;
             }
         }
         _ => {}
