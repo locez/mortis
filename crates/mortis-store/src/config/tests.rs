@@ -312,7 +312,7 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
     //    inherits [gentoo] from host fallback.
     let mut warnings = Vec::new();
     let (main_repo, repos) =
-        load_repos_conf(&opts, &etc_portage, &host_repos_conf, &mut warnings).unwrap();
+        load_repos_conf(&opts, &etc_portage, &host_repos_conf, false, &mut warnings).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(main_repo, "gentoo");
     assert_eq!(repos.len(), 1);
@@ -328,7 +328,7 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         ),
     );
     let (_, merged) =
-        load_repos_conf(&opts, &etc_portage, &host_repos_conf, &mut warnings).unwrap();
+        load_repos_conf(&opts, &etc_portage, &host_repos_conf, false, &mut warnings).unwrap();
     assert_eq!(
         merged.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
         ["gentoo", "overlay"]
@@ -364,7 +364,7 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         "[DEFAULT]\nverify-signature = false\n",
     );
     let (local_main, local_repos) =
-        load_repos_conf(&opts, &etc_portage, &host_repos_conf, &mut warnings).unwrap();
+        load_repos_conf(&opts, &etc_portage, &host_repos_conf, false, &mut warnings).unwrap();
     assert_eq!(local_main, "synth");
     assert_eq!(
         local_repos
@@ -399,8 +399,14 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         root: tmp.0.clone(),
         ..Default::default()
     };
-    let (custom_main, custom_repos) =
-        load_repos_conf(&custom_opts, &custom_etc, &host_repos_conf, &mut warnings).unwrap();
+    let (custom_main, custom_repos) = load_repos_conf(
+        &custom_opts,
+        &custom_etc,
+        &host_repos_conf,
+        false,
+        &mut warnings,
+    )
+    .unwrap();
     assert_eq!(custom_main, "synth");
     assert_eq!(
         custom_repos

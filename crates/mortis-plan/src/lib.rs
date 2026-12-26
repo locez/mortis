@@ -5,21 +5,30 @@ use std::fmt;
 
 mod depclean;
 mod exec;
+mod hooks;
 mod manifest;
 mod report;
 mod resolve;
+mod sync;
 
 pub use depclean::{DepcleanEntry, DepcleanPlan, DepcleanRequest, ProtectedTarget, ReverseDep};
 pub use exec::{
     ElogEntry, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary, PreservedLib,
 };
+pub use hooks::{
+    ConfigWriterRequest, HOOK_SCHEMA_VERSION, HookEvent, HookOnError, HookResponse,
+    ParseHookEventError, ParseHookOnErrorError, PostDeselectRequest, PostPruneRequest,
+    PostWeaveRequest, PreResolveRequest,
+};
 pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
 pub use resolve::{
-    ActionKind, BlockerKind, ChangeKind, ConfigFixHint, ConflictReason, ConflictReport,
-    DepEdgeKind, KeywordTag, PlannedAction, PlannedBlocker, PlannedDep, RebuildCause, ResolvePlan,
-    ResolveRequest, ResolveStats, ResolveStatus, SkippedUpdate, UseFlagState,
+    ActionKind, BlockerKind, ChangeKind, ConfigChange, ConfigFixHint, ConflictReason,
+    ConflictReport, DepEdgeKind, KeywordTag, LicenseAlternative, PlannedAction, PlannedBlocker,
+    PlannedDep, RebuildCause, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus,
+    SkippedUpdate, UseContradiction, UseFlagState, normalize_config_changes,
 };
+pub use sync::{RepoSyncResult, RepoSyncStatus, SyncReport};
 
 /// Wire schema version of [`FetchManifest`], [`FetchReport`], [`ResolvePlan`],
 /// and [`ExecReport`].
@@ -232,6 +241,8 @@ mod tests {
             }],
             use_expand: vec!["L10N".into(), "PYTHON_TARGETS".into()],
             use_expand_hidden: vec!["ABI_X86".into()],
+            autounmask_applied: false,
+            applied_changes: Vec::new(),
         };
         assert!(plan.is_resolved());
         let json = serde_json::to_string(&plan).unwrap();
@@ -259,12 +270,18 @@ mod tests {
                     line: "=dev-libs/foo-2.0 a".into(),
                     note: Some("satisfies ^^ ( a b )".into()),
                 }],
+                config_changes: Vec::new(),
+                has_unfixable_conjunctive: false,
+                withheld_license_conflict: false,
+                license_alternatives: Vec::new(),
             }),
             stats: ResolveStats::default(),
             skipped_updates: Vec::new(),
             rebuild_causes: Vec::new(),
             use_expand: Vec::new(),
             use_expand_hidden: Vec::new(),
+            autounmask_applied: false,
+            applied_changes: Vec::new(),
         };
         assert!(!unsat.is_resolved());
         assert_eq!(
@@ -323,6 +340,8 @@ mod tests {
                 paths: vec!["/usr/lib64/libfoo.so.1".into()],
             }],
             world_notices: vec!["recorded app-misc/hello in @world".into()],
+            recorded_world: vec!["app-misc/hello".into()],
+            deselected_world: Vec::new(),
         };
         assert!(ok.is_success());
         let json = serde_json::to_string(&ok).unwrap();

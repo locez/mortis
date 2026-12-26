@@ -187,6 +187,15 @@ pub struct ExecReport {
     /// finalization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub world_notices: Vec<String>,
+    /// Canonical atoms ensured in `<eroot>/var/lib/portage/world` by
+    /// `finalize_wave()` for merged explicit targets (whether newly added or
+    /// already present in `@world`, deduplicated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recorded_world: Vec<String>,
+    /// Exact `@world` atoms actually removed from `<eroot>/var/lib/portage/world`
+    /// on disk by `finalize_wave()`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deselected_world: Vec<String>,
 }
 
 impl ExecReport {

@@ -1,7 +1,7 @@
 //! Portage configuration, cascading profile DAG, `/etc/portage/*` user rules,
 //! `repos.conf` / `binrepos.conf`, license groups, mirrors, and package sets.
 
-mod parse;
+pub(crate) mod parse;
 mod profile;
 mod repos;
 mod set_plugin;
@@ -123,6 +123,53 @@ pub struct RepoConfig {
     pub profile_formats: Vec<String>,
     /// `profile_eapi_when_unspecified` from `metadata/layout.conf`.
     pub profile_eapi_when_unspecified: Option<String>,
+    /// Sync backend type (`sync-type`, e.g. `git`, `rsync`, `webrsync`).
+    pub sync_type: Option<String>,
+    /// Upstream sync URI (`sync-uri`).
+    pub sync_uri: Option<String>,
+    /// History depth for incremental syncs (`sync-depth`, falling back to `clone-depth`).
+    pub sync_depth: Option<u32>,
+    /// History depth for initial clones (`clone-depth`).
+    pub clone_depth: Option<u32>,
+    /// Whether git commit signatures should be verified (`sync-git-verify-commit-signature`).
+    pub sync_git_verify_commit_signature: Option<bool>,
+    /// OpenPGP key path for sync verification (`sync-openpgp-key-path`).
+    pub sync_openpgp_key_path: Option<PathBuf>,
+    /// Whether rsync MetaManifest verification is enabled (`sync-rsync-verify-metamanifest`).
+    pub sync_rsync_verify_metamanifest: Option<bool>,
+    /// Quote-split extra options passed to rsync (`sync-rsync-extra-opts`).
+    pub sync_rsync_extra_opts: Vec<String>,
+    /// Quote-split extra options passed to `git clone` (`sync-git-clone-extra-opts`).
+    pub sync_git_clone_extra_opts: Vec<String>,
+    /// Quote-split extra options passed to `git pull` (`sync-git-pull-extra-opts`).
+    pub sync_git_pull_extra_opts: Vec<String>,
+    /// Optional user/group specifier for sync operations (`sync-user`).
+    pub sync_user: Option<String>,
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            location: PathBuf::new(),
+            priority: 0,
+            masters: Vec::new(),
+            auto_sync: true,
+            profile_formats: Vec::new(),
+            profile_eapi_when_unspecified: None,
+            sync_type: None,
+            sync_uri: None,
+            sync_depth: None,
+            clone_depth: None,
+            sync_git_verify_commit_signature: None,
+            sync_openpgp_key_path: None,
+            sync_rsync_verify_metamanifest: None,
+            sync_rsync_extra_opts: Vec::new(),
+            sync_git_clone_extra_opts: Vec::new(),
+            sync_git_pull_extra_opts: Vec::new(),
+            sync_user: None,
+        }
+    }
 }
 
 /// One binary package host from `binrepos.conf` or `PORTAGE_BINHOST`.
@@ -354,6 +401,7 @@ impl PortageConfig {
             opts,
             &etc_portage,
             Path::new("/usr/share/portage/config/repos.conf"),
+            false,
             &mut warnings,
         )?;
         let profiles = load_profiles(opts, &etc_portage, &repos, &make_globals, &mut warnings)?;
@@ -502,6 +550,26 @@ impl PortageConfig {
     pub fn var(&self, name: &str) -> Option<&str> {
         self.vars.get(name).map(String::as_str)
     }
+}
+
+/// Loads all repositories configured in `repos.conf` — including repositories
+/// whose `location` directory does not yet exist on disk — so `mortis sync`
+/// can perform initial clones and completions can list every configured repo.
+///
+/// Returns `(main_repo, repos, warnings)`.
+pub fn load_sync_repos(
+    opts: &LoadOptions,
+) -> Result<(String, Vec<RepoConfig>, Vec<String>), StoreError> {
+    let mut warnings = Vec::new();
+    let etc_portage = join_under(&opts.config_root, "etc/portage");
+    let (main_repo, repos) = load_repos_conf(
+        opts,
+        &etc_portage,
+        Path::new("/usr/share/portage/config/repos.conf"),
+        true,
+        &mut warnings,
+    )?;
+    Ok((main_repo, repos, warnings))
 }
 
 /// Joins a root-relative path (without leading `/`) under `root`.

@@ -53,10 +53,7 @@ fn repo_cfg(name: &str, location: PathBuf, priority: i32) -> RepoConfig {
         name: name.into(),
         location,
         priority,
-        masters: Vec::new(),
-        auto_sync: true,
-        profile_formats: Vec::new(),
-        profile_eapi_when_unspecified: None,
+        ..RepoConfig::default()
     }
 }
 
@@ -388,8 +385,7 @@ fn real_portage_hydrator_hydrates_temp_minimal_overlay() {
             priority: 50,
             masters: vec!["gentoo".into()],
             auto_sync: false,
-            profile_formats: Vec::new(),
-            profile_eapi_when_unspecified: None,
+            ..RepoConfig::default()
         }],
         ..Default::default()
     };

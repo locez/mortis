@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use crate::StoreError;
 use crate::digest::HashAlgo;
 
-use super::parse::{merge_ini, parse_kv_file, read_lossy, walk_config_files};
+use super::parse::{merge_ini, parse_kv_file, read_lossy, split_quoted_tokens, walk_config_files};
 use super::{BinrepoConfig, LoadOptions, RepoConfig, join_under, resolve_global_config};
 
 pub(super) fn load_repos_conf(
     opts: &LoadOptions,
     etc_portage: &Path,
     host_fallback: &Path,
+    include_missing: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(String, Vec<RepoConfig>), StoreError> {
     let mut user_ini = BTreeMap::new();
@@ -51,9 +52,10 @@ pub(super) fn load_repos_conf(
     for (section, map) in user_ini {
         ini.entry(section).or_default().extend(map);
     }
-    let main_repo = ini
-        .remove("DEFAULT")
-        .and_then(|d| d.get("main-repo").cloned())
+    let defaults = ini.remove("DEFAULT").unwrap_or_default();
+    let main_repo = defaults
+        .get("main-repo")
+        .cloned()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "gentoo".to_owned());
 
@@ -72,16 +74,17 @@ pub(super) fn load_repos_conf(
         } else {
             continue;
         };
-        let mut repo = build_repo_config(&section, location, &map, &main_repo);
+        let mut repo = build_repo_config(&section, location, &map, &defaults, &main_repo, warnings);
         if !repo.location.is_dir() {
-            warnings.push(format!(
-                "repository '{}' location does not exist: {}",
-                repo.name,
-                repo.location.display()
-            ));
-            continue;
-        }
-        if let Some(layout_name) = read_repo_name(&repo.location)
+            if !include_missing {
+                warnings.push(format!(
+                    "repository '{}' location does not exist: {}",
+                    repo.name,
+                    repo.location.display()
+                ));
+                continue;
+            }
+        } else if let Some(layout_name) = read_repo_name(&repo.location)
             && layout_name != repo.name
             && !overrides.contains_key(section.as_str())
         {
@@ -92,7 +95,14 @@ pub(super) fn load_repos_conf(
 
     for (name, loc) in &opts.repo_overrides {
         if !repos_by_name.contains_key(name) {
-            let repo = build_repo_config(name, loc.clone(), &BTreeMap::new(), &main_repo);
+            let repo = build_repo_config(
+                name,
+                loc.clone(),
+                &BTreeMap::new(),
+                &defaults,
+                &main_repo,
+                warnings,
+            );
             repos_by_name.insert(name.clone(), repo);
         }
     }
@@ -106,11 +116,52 @@ pub(super) fn load_repos_conf(
     Ok((main_repo, repos))
 }
 
+fn get_ini_opt<'a>(
+    ini: &'a BTreeMap<String, String>,
+    defaults: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    ini.get(key)
+        .or_else(|| defaults.get(key))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_ini_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_extra_opts(
+    repo: &str,
+    key: &str,
+    raw: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    match split_quoted_tokens(raw) {
+        Ok(tokens) => tokens,
+        Err(reason) => {
+            warnings.push(format!(
+                "repository '{repo}' has malformed quotes in {key} ({reason}); falling back to whitespace split"
+            ));
+            raw.split_whitespace().map(str::to_owned).collect()
+        }
+    }
+}
+
 fn build_repo_config(
     name: &str,
     location: PathBuf,
     ini: &BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
     main_repo: &str,
+    warnings: &mut Vec<String>,
 ) -> RepoConfig {
     let layout = fs::read_to_string(location.join("metadata/layout.conf"))
         .map(|s| parse_kv_file(&s))
@@ -127,8 +178,10 @@ fn build_repo_config(
         .unwrap_or_default();
     let auto_sync = ini
         .get("auto-sync")
-        .or_else(|| layout.get("auto-sync"))
-        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "1"));
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| layout.get("auto-sync").filter(|s| !s.trim().is_empty()))
+        .or_else(|| defaults.get("auto-sync").filter(|s| !s.trim().is_empty()))
+        .is_none_or(|v| parse_ini_bool(v).unwrap_or(false));
     let profile_formats = layout
         .get("profile-formats")
         .map(|s| s.split_whitespace().map(str::to_owned).collect())
@@ -137,6 +190,38 @@ fn build_repo_config(
         .get("profile_eapi_when_unspecified")
         .filter(|s| !s.is_empty())
         .cloned();
+    let sync_type = get_ini_opt(ini, defaults, "sync-type").map(str::to_owned);
+    let sync_uri = get_ini_opt(ini, defaults, "sync-uri").map(str::to_owned);
+    let clone_depth = get_ini_opt(ini, defaults, "clone-depth").and_then(|s| s.parse::<u32>().ok());
+    let sync_depth = get_ini_opt(ini, defaults, "sync-depth")
+        .and_then(|s| s.parse::<u32>().ok())
+        .or(clone_depth);
+    let sync_git_verify_commit_signature =
+        get_ini_opt(ini, defaults, "sync-git-verify-commit-signature").and_then(parse_ini_bool);
+    let sync_openpgp_key_path =
+        get_ini_opt(ini, defaults, "sync-openpgp-key-path").map(PathBuf::from);
+    let sync_rsync_verify_metamanifest =
+        get_ini_opt(ini, defaults, "sync-rsync-verify-metamanifest").and_then(parse_ini_bool);
+    let sync_rsync_extra_opts = parse_extra_opts(
+        name,
+        "sync-rsync-extra-opts",
+        get_ini_opt(ini, defaults, "sync-rsync-extra-opts"),
+        warnings,
+    );
+    let sync_git_clone_extra_opts = parse_extra_opts(
+        name,
+        "sync-git-clone-extra-opts",
+        get_ini_opt(ini, defaults, "sync-git-clone-extra-opts"),
+        warnings,
+    );
+    let sync_git_pull_extra_opts = parse_extra_opts(
+        name,
+        "sync-git-pull-extra-opts",
+        get_ini_opt(ini, defaults, "sync-git-pull-extra-opts"),
+        warnings,
+    );
+    let sync_user = get_ini_opt(ini, defaults, "sync-user").map(str::to_owned);
+
     RepoConfig {
         name: name.to_owned(),
         location,
@@ -145,6 +230,17 @@ fn build_repo_config(
         auto_sync,
         profile_formats,
         profile_eapi_when_unspecified,
+        sync_type,
+        sync_uri,
+        sync_depth,
+        clone_depth,
+        sync_git_verify_commit_signature,
+        sync_openpgp_key_path,
+        sync_rsync_verify_metamanifest,
+        sync_rsync_extra_opts,
+        sync_git_clone_extra_opts,
+        sync_git_pull_extra_opts,
+        sync_user,
     }
 }
 

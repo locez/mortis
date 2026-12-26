@@ -11,6 +11,7 @@ pub mod config;
 pub mod digest;
 pub mod fuzzy;
 pub mod gpkg;
+pub mod hooks;
 pub mod keyring;
 pub mod layout;
 pub mod lock;

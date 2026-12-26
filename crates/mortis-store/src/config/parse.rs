@@ -22,9 +22,85 @@ pub struct PreservedLib {
     pub paths: Vec<String>,
 }
 
-const VCS_DIRS: [&str; 8] = [
+pub(crate) const VCS_DIRS: [&str; 8] = [
     "CVS", "RCS", "SCCS", ".svn", ".git", ".hg", "_darcs", ".bzr",
 ];
+
+/// Splits a quote-aware token string (`'...'`, `"..."` with `\"`/`\\`, and
+/// outside-quote backslash escapes) into arguments or paths without invoking a
+/// shell. Used by both `repos.conf` extra-opts fields and hook manifests
+/// (`docs/HOOKS.md` §2.2).
+pub(crate) fn split_quoted_tokens(input: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_ascii_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    cur.push(c);
+                }
+                if !closed {
+                    return Err("unterminated single quote");
+                }
+            }
+            '"' => {
+                in_token = true;
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => match chars.next() {
+                            Some('"') => cur.push('"'),
+                            Some('\\') => cur.push('\\'),
+                            Some(other) => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                            None => return Err("unterminated double quote"),
+                        },
+                        other => cur.push(other),
+                    }
+                }
+                if !closed {
+                    return Err("unterminated double quote");
+                }
+            }
+            '\\' => {
+                in_token = true;
+                match chars.next() {
+                    Some(escaped) => cur.push(escaped),
+                    None => return Err("trailing backslash escape"),
+                }
+            }
+            other => {
+                in_token = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
 
 fn basename_allowed(name: &str) -> bool {
     !name.starts_with('.') && !name.ends_with('~')

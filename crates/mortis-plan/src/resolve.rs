@@ -1,5 +1,7 @@
 //! `ResolveRequest` / `ResolvePlan`: Phase 2 wire contract for `mortis resolve`.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -304,6 +306,238 @@ pub struct ConfigFixHint {
     pub note: Option<String>,
 }
 
+/// One structured Portage configuration change proposed for `--autounmask-write`
+/// or delegated to a `config-writer` lifecycle hook (`docs/HOOKS.md` §3.4.2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConfigChange {
+    /// Unmask `atom` in `package.unmask`.
+    Unmask {
+        /// Valid whitespace-free Portage `package.*` atom.
+        atom: String,
+        /// Optional concise explanation of why this entry is needed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Accept a single PMS keyword token for `atom` in `package.accept_keywords`.
+    Keyword {
+        /// Valid whitespace-free Portage `package.*` atom.
+        atom: String,
+        /// Single PMS keyword token (e.g. `"~amd64"`, `"**"`).
+        keyword: String,
+        /// Optional concise explanation of why this entry is needed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Accept required license token(s) or `@GROUP` token(s) for `atom` in
+    /// `package.license`.
+    License {
+        /// Valid whitespace-free Portage `package.*` atom.
+        atom: String,
+        /// Non-empty sorted license names or `@GROUP` tokens.
+        licenses: Vec<String>,
+        /// Optional concise explanation of why this entry is needed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Apply USE flag token(s) (`"flag"` or `"-flag"`) for `atom` in `package.use`.
+    Use {
+        /// Valid whitespace-free Portage `package.*` atom.
+        atom: String,
+        /// Non-empty sorted USE flag tokens (`"flag"` to enable, `"-flag"` to disable).
+        flags: Vec<String>,
+        /// Optional concise explanation of why this entry is needed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl ConfigChange {
+    /// Deterministic kind rank defined by `docs/HOOKS.md` §3.4.2:
+    /// `Unmask` (`0`), `Keyword` (`1`), `License` (`2`), `Use` (`3`).
+    pub const fn kind_rank(&self) -> u8 {
+        match self {
+            Self::Unmask { .. } => 0,
+            Self::Keyword { .. } => 1,
+            Self::License { .. } => 2,
+            Self::Use { .. } => 3,
+        }
+    }
+
+    /// Target Portage `package.*` atom for this change.
+    pub fn atom(&self) -> &str {
+        match self {
+            Self::Unmask { atom, .. }
+            | Self::Keyword { atom, .. }
+            | Self::License { atom, .. }
+            | Self::Use { atom, .. } => atom.as_str(),
+        }
+    }
+}
+
+/// Contradictory USE flag requirements merged for the same atom (both `flag`
+/// and `-flag`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseContradiction {
+    /// Atom whose merged USE changes contradict each other.
+    pub atom: String,
+    /// Bare USE flag name (without leading `-`) required both enabled and disabled.
+    pub flag: String,
+}
+
+impl fmt::Display for UseContradiction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "contradictory USE flags for {}: both '{}' and '-{}' required",
+            self.atom, self.flag, self.flag
+        )
+    }
+}
+
+impl std::error::Error for UseContradiction {}
+
+fn merge_reasons(reasons: BTreeSet<String>) -> Option<String> {
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.into_iter().collect::<Vec<_>>().join("; "))
+    }
+}
+
+fn push_reason(reasons: &mut BTreeSet<String>, reason: Option<String>) {
+    if let Some(r) = reason {
+        let trimmed = r.trim();
+        if !trimmed.is_empty() {
+            reasons.insert(trimmed.to_owned());
+        }
+    }
+}
+
+/// Normalizes a list of [`ConfigChange`] entries per `docs/HOOKS.md` §3.4.2:
+///
+/// 1. Merges same-atom `Use` entries (deduplicated, lexicographically sorted
+///    `flags`) and same-atom `License` entries (deduplicated, lexicographically
+///    sorted `licenses`), and deduplicates identical `Unmask` / `Keyword` entries.
+/// 2. Rejects merged `Use` changes for the same atom that require both `flag`
+///    and `-flag` with [`UseContradiction`].
+/// 3. Sorts deterministically by `(kind_rank, atom, ...)`.
+pub fn normalize_config_changes(
+    changes: Vec<ConfigChange>,
+) -> Result<Vec<ConfigChange>, UseContradiction> {
+    let mut unmasks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut keywords: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut licenses: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut uses: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+
+    for change in changes {
+        match change {
+            ConfigChange::Unmask { atom, reason } => {
+                push_reason(unmasks.entry(atom).or_default(), reason);
+            }
+            ConfigChange::Keyword {
+                atom,
+                keyword,
+                reason,
+            } => {
+                push_reason(keywords.entry((atom, keyword)).or_default(), reason);
+            }
+            ConfigChange::License {
+                atom,
+                licenses: lics,
+                reason,
+            } => {
+                let entry = licenses.entry(atom).or_default();
+                for lic in lics {
+                    if !lic.is_empty() {
+                        entry.0.insert(lic);
+                    }
+                }
+                push_reason(&mut entry.1, reason);
+            }
+            ConfigChange::Use {
+                atom,
+                flags,
+                reason,
+            } => {
+                let entry = uses.entry(atom).or_default();
+                for flag in flags {
+                    if !flag.is_empty() {
+                        entry.0.insert(flag);
+                    }
+                }
+                push_reason(&mut entry.1, reason);
+            }
+        }
+    }
+
+    for (atom, (flags, _)) in &uses {
+        let mut enabled = BTreeSet::new();
+        let mut disabled = BTreeSet::new();
+        for flag in flags {
+            if let Some(bare) = flag.strip_prefix('-') {
+                disabled.insert(bare);
+            } else {
+                enabled.insert(flag.strip_prefix('+').unwrap_or(flag.as_str()));
+            }
+        }
+        if let Some(conflict) = enabled.intersection(&disabled).next() {
+            return Err(UseContradiction {
+                atom: atom.clone(),
+                flag: (*conflict).to_owned(),
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(unmasks.len() + keywords.len() + licenses.len() + uses.len());
+    for (atom, reasons) in unmasks {
+        out.push(ConfigChange::Unmask {
+            atom,
+            reason: merge_reasons(reasons),
+        });
+    }
+    for ((atom, keyword), reasons) in keywords {
+        out.push(ConfigChange::Keyword {
+            atom,
+            keyword,
+            reason: merge_reasons(reasons),
+        });
+    }
+    for (atom, (lics, reasons)) in licenses {
+        if !lics.is_empty() {
+            out.push(ConfigChange::License {
+                atom,
+                licenses: lics.into_iter().collect(),
+                reason: merge_reasons(reasons),
+            });
+        }
+    }
+    for (atom, (flags, reasons)) in uses {
+        if !flags.is_empty() {
+            out.push(ConfigChange::Use {
+                atom,
+                flags: flags.into_iter().collect(),
+                reason: merge_reasons(reasons),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Alternative branches from an ebuild's `|| ( LicA LicB )` license group when
+/// `--autounmask-write` selected one deterministic branch (`docs/HOOKS.md` §4.1).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LicenseAlternative {
+    /// Target Portage atom whose `LICENSE` contained the disjunction.
+    pub atom: String,
+    /// Deterministic branch chosen for [`ConfigChange::License`].
+    pub chosen: Vec<String>,
+    /// Candidate branches from the `|| ( ... )` group so CLI prompts can warn
+    /// prominently about alternative license choices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<Vec<String>>,
+}
+
 /// Structured explanation of an UNSAT or unorderable resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictReport {
@@ -319,6 +553,34 @@ pub struct ConflictReport {
     /// Optional structured copy-pasteable Portage configuration fixes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_fixes: Vec<ConfigFixHint>,
+    /// Structured configuration changes eligible for `--autounmask-write` or
+    /// `config-writer` delegation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_changes: Vec<ConfigChange>,
+    /// True when a top-level conjunctive root conflict (`Missing`, `Blocker`,
+    /// `Cycle`, or unfixable `SlotConflict`) guarantees the transaction will
+    /// remain UNSAT even if [`Self::config_changes`] are applied.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_unfixable_conjunctive: bool,
+    /// True when `--autounmask-license=n` withheld a required `license` change
+    /// for a candidate, making the conflict unfixable by automated writes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub withheld_license_conflict: bool,
+    /// `|| ( ... )` license disjunction alternatives encountered while
+    /// synthesizing [`Self::config_changes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub license_alternatives: Vec<LicenseAlternative>,
+}
+
+impl ConflictReport {
+    /// True when [`Self::config_changes`] is non-empty and neither a top-level
+    /// conjunctive unfixable conflict nor a withheld license requirement blocks
+    /// automated `--autounmask-write` recovery.
+    pub fn is_purely_fixable(&self) -> bool {
+        !self.config_changes.is_empty()
+            && !self.has_unfixable_conjunctive
+            && !self.withheld_license_conflict
+    }
 }
 
 /// Phase timing and dataset size telemetry.
@@ -409,6 +671,14 @@ pub struct ResolvePlan {
     /// Active `USE_EXPAND_HIDDEN` variable names (hidden unless a flag changed).
     #[serde(default)]
     pub use_expand_hidden: Vec<String>,
+    /// True when `--autounmask-write` applied one or more configuration changes
+    /// before producing this plan.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub autounmask_applied: bool,
+    /// Cumulative configuration changes applied across `--autounmask-write`
+    /// rounds prior to emitting this plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_changes: Vec<ConfigChange>,
 }
 
 impl ResolvePlan {
