@@ -6,11 +6,12 @@ A fast, modern Gentoo Portage frontend in Rust — **100% compatible with Portag
 
 ## Features
 
-- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output, diff-only default USE flags, copy-pasteable `/etc/portage` conflict hints, and `--json`
+- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output, diff-only default USE flags, copy-pasteable `/etc/portage` conflict hints, safe bounded `--autounmask-write`, and `--json`
+- **Parallel repository sync**: `mortis sync` and `mortis upgrade --sync` synchronize configured `repos.conf` repositories concurrently (`git`, `rsync`, and `emaint` fallback) with OpenPGP/MetaManifest verification, `sync-user` support, live progress dashboard, and `/etc/portage/repo.postsync.d/*` execution
 - **Instant package queries**: Fast VDB-only `mortis why`, ranked `mortis search` (`-s`/`-S`), and instant `mortis show` package cards
 - **Concurrent prefetcher**: Async downloads for source distfiles and `.gpkg.tar` binpkgs with live vertical-tree progress/ETA, resume, and pure-Rust OpenPGP verification
 - **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds with live build-phase & admission telemetry, pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback), and a unified End-of-Run Summary
-- **Drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, `NO_COLOR`/`--color`, `OSC 9;4` progress, and `/var/log/emerge.log` (`qlop`) support
+- **Lifecycle hooks & drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, `NO_COLOR`/`--color`, `OSC 9;4` progress, `/var/log/emerge.log` (`qlop`), and an external JSON lifecycle hook & `config-writer` protocol ([docs/HOOKS.md](docs/HOOKS.md))
 
 ## Benchmarks
 
@@ -31,8 +32,10 @@ Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`):
 
 ```sh
 mortis -pvuDN @world          # emerge-style preview (-v full USE; default diff-only)
-sudo mortis upgrade           # upgrade @world (weave -uDN @world)
+sudo mortis sync              # sync configured repositories in parallel ([repos...])
+sudo mortis upgrade --sync    # sync repositories, then upgrade @world (weave -uDN @world)
 sudo mortis upgrade -G        # upgrade @world using remote binpkgs only
+sudo mortis weave --autounmask-write -a <pkg> # apply fixable config changes & continue
 mortis -pc                    # safe depclean preview (alias: mortis prune -p)
 sudo mortis -ac <pkg>         # safely remove pkg & deselect from @world (alias: mortis prune -a <pkg>)
 sudo mortis -a --deselect <pkg> # remove atom from @world without unmerging
@@ -46,7 +49,7 @@ mortis --help                 # or `mortis <cmd> --help` for full options
 
 ## Shell Completions
 
-Includes sub-10ms dynamic `@sets`, fuzzy bare-package / partial-category completion (e.g. `mortis weave ripg<TAB>`, `mortis weave util/mag<TAB>`), and VDB-only `prune` (`-c`) completion:
+Includes sub-10ms dynamic `@sets`, configured `repos.conf` repository names for `mortis sync`, fuzzy bare-package / partial-category completion (e.g. `mortis weave ripg<TAB>`, `mortis weave util/mag<TAB>`), and VDB-only `prune` (`-c`) completion:
 
 ```sh
 mortis completions fish > ~/.config/fish/completions/mortis.fish
@@ -73,7 +76,7 @@ flowchart LR
     merge --> vdb
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate DAG, Cordis architecture, and SAT invariants, and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for Portage on-disk guarantees, default options, and deliberate differences from `emerge`.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the crate DAG, Cordis architecture, and SAT invariants, [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for Portage on-disk guarantees, default options, and deliberate differences from `emerge`, and [docs/HOOKS.md](docs/HOOKS.md) for the external lifecycle hooks and `config-writer` protocol.
 
 ## Install & Build
 

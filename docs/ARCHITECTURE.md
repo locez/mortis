@@ -10,7 +10,9 @@ helper.
 Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
 `emerge` can inspect, resume, or take over at any time (see
 [docs/COMPATIBILITY.md](COMPATIBILITY.md) for user-facing compatibility
-guarantees, default options, and deliberate differences from `emerge`).
+guarantees, default options, and deliberate differences from `emerge`, and
+[docs/HOOKS.md](HOOKS.md) for the external lifecycle hooks and `config-writer`
+wire protocol).
 
 ## 1. Crate DAG & Layer Boundaries
 
@@ -22,13 +24,13 @@ within the same layer never import each other (`mortis-fetch`,
 | --- | --- | --- |
 | L0 | `mortis-kernel` | Domain-free Cordis primitives (`EffectPlan`, `Journal`, `Capabilities` + `Fiber` + `weave`). Zero external deps. |
 | L0 | `mortis-pms` | Pure-Rust PMS EAPI 0–8 grammar, AST, and version ordering (`Version`, `Cpv`, `Cpn`, `Slot`, `SlotDep`, `UseDep`, `DepAtom`, `PackagePattern`, `DepExpr`, `RequiredUseExpr`, `Keyword`, `IuseEntry`). Zero external deps. |
-| L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest`, `ResolvePlan`, `ConflictReport`, `ExecOptions`, `ExecReport`; `PlanSource` & `Resolver` seams. |
-| L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, parallel `md5-cache` + `/var/cache/edb/dep` loader, VDB reader, `USE_ORDER` & visibility evaluator, `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), and `gpkg-1` verification. |
+| L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest`, `ResolvePlan`, `ConflictReport`, `ConfigChange`, `LicenseAlternative`, `DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport`, and lifecycle hook envelopes (`HookEvent`, `HookOnError`, `PreResolveRequest`, `ConfigWriterRequest`, `PostWeaveRequest`, `PostPruneRequest`, `PostDeselectRequest`, `HookResponse`); `PlanSource` & `Resolver` seams. |
+| L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader, VDB reader, `USE_ORDER` & visibility evaluator, `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
-| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
+| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
 | L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, and `LifecycleHook` seam. |
-| L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; `EmergeLog`. |
-| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `resolve`, `fetch`, `completions`, emerge shorthand): `lexopt` CLI, `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions, `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboard. |
+| L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; structured `FinalizeOutcome` (`recorded_world`, `deselected_world`) -> `ExecReport`; `EmergeLog`. |
+| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `search`, `why`, `show`, `--deselect`, `completions`, emerge shorthand): `lexopt` CLI, idempotent `EMERGE_DEFAULT_OPTS` inheritance, dynamic shell completions (incl. configured sync repos), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine & `repo.postsync.d` runner (`sync/`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboards. |
 
 ```mermaid
 flowchart TD
@@ -92,19 +94,36 @@ global state using four primitives:
 All disk formats and lookup precedence rules mirror Portage 3.0.83:
 
 - **Configuration & cascading profiles (`mortis-store/src/config/`)**:
-  Loads `make.globals`, `repos.conf`, `metadata/layout.conf`, `binrepos.conf` +
-  `PORTAGE_BINHOST` (tri-state `verify-signature: Option<bool>`, without
-  inheriting `[DEFAULT]` onto `PORTAGE_BINHOST`), and `make.conf` (shell
-  quotes, comments, line continuations, `${VAR}` expansion, `source`, with
-  `USE` isolated from `defaults_scope` so child profile `-*` resets never leak
-  into `make.conf`). Walks recursive `make.profile` `parent` DAGs (relative
-  and cross-repo `repo:relpath` parents, diamond deduplication, EAPI 7+ bare
-  `@profile` atoms, `/etc/portage/profile`), `/etc/portage/{package.*,env,mirrors,sets,sets.conf}`,
+  Loads `make.globals`, `repos.conf` (including `auto-sync`, `sync-type`,
+  `sync-uri`, `sync-depth`/`clone-depth`, `sync-git-verify-commit-signature`,
+  `sync-openpgp-key-path`, `sync-rsync-verify-metamanifest`,
+  `sync-rsync-extra-opts`, `sync-git-clone-extra-opts`,
+  `sync-git-pull-extra-opts`, and `sync-user`, plus `load_sync_repos` retaining
+  missing `location` directories for initial clones and repo completions),
+  `metadata/layout.conf`, `binrepos.conf` + `PORTAGE_BINHOST` (tri-state
+  `verify-signature: Option<bool>`, without inheriting `[DEFAULT]` onto
+  `PORTAGE_BINHOST`), and `make.conf` (shell quotes, comments, line
+  continuations, `${VAR}` expansion, `source`, with `USE` isolated from
+  `defaults_scope` so child profile `-*` resets never leak into `make.conf`).
+  Walks recursive `make.profile` `parent` DAGs (relative and cross-repo
+  `repo:relpath` parents, diamond deduplication, EAPI 7+ bare `@profile` atoms,
+  `/etc/portage/profile`), `/etc/portage/{package.*,env,mirrors,sets,sets.conf}`,
   `profiles/{license_groups,thirdpartymirrors}`, and sets (`@system`,
   `@profile`, `@selected`, `@world`, `@installed`, `@preserved-rebuild`).
   Honors `--config-root`, `--root`, repeatable `--repo-override <name>=<path>`,
-  `PORTAGE_CONFIGROOT`/`ROOT` env fallbacks, and `EMERGE_DEFAULT_OPTS`
-  inheritance (disabled by `--ignore-default-opts`).
+  `PORTAGE_CONFIGROOT`/`ROOT` env fallbacks, and idempotent
+  `EMERGE_DEFAULT_OPTS` replay (disabled by `--ignore-default-opts`).
+- **Lifecycle hook manifests, security & `watch`/`stamp` fast-path (`mortis-store/src/hooks/`)**:
+  Discovers `<config_root>/etc/mortis/hooks.d/*.conf` in strict byte-wise
+  lexicographic order using an existence-first `lstat` check (`ENOENT`/`ENOTDIR`
+  is a silent no-op without inspecting ancestors), parses strict `[hook]` INI
+  manifests (`manifest.rs`), enforces root (`euid == 0`) ancestor/symlink-chain,
+  `O_RDONLY | O_CLOEXEC | O_NOFOLLOW` + `fstat`, executable-bit, and `O_NOFOLLOW`
+  stamp checks (`security.rs`), and evaluates the cycle-safe (`(st_dev, st_ino)`),
+  VCS-skipping, `4,096`-entry-capped `watch`/`stamp` `mtime` fast-path with
+  race-free pre-spawn `T_watch` auto-managed stamps under
+  `<config_root>/var/cache/mortis/hooks/<name>.stamp` (`watch.rs`; see
+  [docs/HOOKS.md](HOOKS.md)).
 - **Parallel repository cache loading (`cache.rs`)**:
   Uses `std::thread::scope` to read `<repo>/metadata/md5-cache/<cat>/<pf>`
   when present. For overlays without an in-tree `metadata/md5-cache`, falls
@@ -199,6 +218,17 @@ five PMS invariants unconditionally:
    `skipped_updates`, `rebuild_causes`, and `USE_EXPAND`/`USE_EXPAND_HIDDEN`
    metadata. `NativePlanSource` (`FetchPlanner`) turns `(SolverData,
    ResolvePlan)` directly into a `FetchManifest` without re-solving.
+6. **Structured conflict analysis & warm config reload (`conflict/`, `Engine::reload_config`)**:
+   Translates `resolvo::Conflict` graphs into structured `ConflictReport`
+   diagnostics with single-pass multi-gap extraction across `Masked`, `Keyword`,
+   `License`, and `RequiredUse` (`gaps.rs`), deterministic `|| ( LicA LicB )`
+   license disjunction branch selection (`license.rs`), conjunctive vs.
+   disjunctive `AnyOf` Mixed UNSAT fixability evaluation (`fixability.rs`), and
+   cross-atom USE contradiction checks (`checks.rs`) feeding
+   `ConflictReport::config_changes` and `config_fixes` (targeting `zz-mortis`).
+   Between `--autounmask-write` rounds, `Engine::reload_config` reloads only
+   `PortageConfig` while keeping `RepoIndex`, `VdbIndex`, and `BinpkgIndex`
+   warm in memory.
 
 ## 5. Hybrid Execution Architecture (`mortis-exec`)
 
@@ -271,24 +301,54 @@ fetching, bounded parallel source builds, and strictly serialized merges:
     buffer, `process_group(0)` isolation, clean `quit` on `finalize_wave`,
     transparent respawn on crash), serving both as the opt-in Portage backend
     and as the differential test oracle.
-  - **Graceful shutdown**: On `SIGINT`/`SIGTERM`, new admissions stop, any
-    in-flight merge finishes atomically, active build process groups are
-    terminated, and `finalize_wave()` (`env-update`, `ldconfig`, `@world`,
-    preserved-libs & `CONFIG_PROTECT` notices) still runs whenever at least one
-    package merged.
-- **Live TTY dashboard (`mortis/src/weave_dash.rs`)**:
-  Renders a 4-section vertical-tree status display (`Progress`, `Fetch`,
-  `Build`, `Merge`) wrapped in single-buffer DEC Synchronized Output
-  (`\x1b[?2026h`..`\x1b[?2026l`) with `TIOCGWINSZ` width clipping, cursor
-  hide/restore, and live barrier drain counts.
+  - **Graceful shutdown & structured finalization**: On `SIGINT`/`SIGTERM`, new
+    admissions stop, any in-flight merge finishes atomically, active build
+    process groups are terminated, and `finalize_wave()` (`env-update`,
+    `ldconfig`, `@world`, preserved-libs & `CONFIG_PROTECT` notices) still runs
+    whenever at least one package merged. `FinalizeOutcome` populates structured
+    `recorded_world` and `deselected_world` fields directly onto `ExecReport`
+    so `post-weave` and `post-prune` hooks consume exact `@world` mutations
+    without parsing human notice strings.
+- **Lifecycle hook runner, built-in `zz-mortis` writer & bounded `--autounmask-write` loop (`mortis/src/hook_exec/`)**:
+  Executes hooks directly via `execve` with `cwd = /`, dedicated process groups
+  (`process_group(0)`), concurrent `stdin`/`stdout`/`stderr` pipe threads
+  (`EPIPE`-tolerant `stdin`, `1 MiB` `stdout` cap, `64 KiB` `stderr` capture +
+  full drain), wall-clock timeouts (`SIGTERM` -> 2 s grace -> `SIGKILL`), and
+  external `SIGINT`/`SIGTERM` process-group forwarding (`130`/`143`). Dispatches
+  `pre-resolve` (including cold-start config recovery and idempotent
+  `EMERGE_DEFAULT_OPTS` replay), `config-writer` (or the dot-staged,
+  final-state-deduplicating built-in `zz-mortis` fallback writer preserving
+  flat-file and symlink layouts), and `post-weave`/`post-prune`/`post-deselect`
+  events. Orchestrates bounded `--autounmask-write` re-solving up to
+  `MAX_AUTOUNMASK_ROUNDS = 8` with stagnation detection and warm index reuse
+  (see [docs/HOOKS.md](HOOKS.md)).
+- **Parallel repository sync engine (`mortis/src/sync/`)**:
+  Synchronizes configured `repos.conf` repositories concurrently under a
+  `tokio::sync::Semaphore` (`-j` default `4`, bare = CPUs) with deterministic
+  result ordering, active process-group cancellation on `SIGINT`/`SIGTERM`,
+  native `git` (`clone`/`fetch`/`merge --ff-only`, safe shallow/detached graft
+  reset, `sync-user`, ephemeral `GNUPGHOME` + `git verify-commit`) and direct
+  `rsync` (`--stats` parsing + `gemato verify` fallback) backends, concurrent
+  per-repository `emaint sync -r <repo>` delegation (for verified rsync when
+  `emaint` is available and non-git/rsync backends), Portage
+  `/etc/portage/repo.postsync.d/*` execution (`postsync.rs`), and a synchronized
+  live TTY sync dashboard (`dash.rs`).
+- **Live TTY dashboards (`mortis/src/weave_dash.rs`, `mortis/src/sync/dash.rs`)**:
+  Render vertical-tree status displays (`Progress`, `Fetch`, `Build`, `Merge`
+  for `weave`/`prune`; active repo stages for `sync`) wrapped in single-buffer
+  DEC Synchronized Output (`\x1b[?2026h`..`\x1b[?2026l`) with `TIOCGWINSZ`
+  width clipping, cursor hide/restore, and live barrier drain counts.
 
 ## 6. Wire Contract (`mortis-plan`, `schema_version = 1`)
 
 All machine-readable JSON contracts (`FetchManifest`, `FetchReport`,
-`ResolveRequest`, `ResolvePlan`, `ExecOptions`, `ExecReport`) carry
-`schema_version = 1`, use `snake_case` enum variants, and mark additive
-optional fields `#[serde(default)]` for forward compatibility. Breaking
-changes increment `SCHEMA_VERSION`.
+`ResolveRequest`, `ResolvePlan`, `ConflictReport`, `ConfigChange`,
+`DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport`,
+and the lifecycle hook request/response envelopes specified in
+[docs/HOOKS.md](HOOKS.md)) carry `schema_version = 1`, use `snake_case` (or
+`kebab-case` for `HookEvent`/`HookOnError`) enum variants, and mark additive
+optional fields `#[serde(default)]` for forward compatibility. Breaking changes
+increment `SCHEMA_VERSION` / `HOOK_SCHEMA_VERSION`.
 
 ## 7. Portage Parity & CI
 
