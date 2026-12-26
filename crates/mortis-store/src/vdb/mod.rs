@@ -264,6 +264,40 @@ pub fn load_vdb_names(root: &Path) -> Result<VdbShallowIndex, StoreError> {
     Ok(VdbShallowIndex { by_cpn, vdb_dir })
 }
 
+/// Loads a single installed package directory `<root>/var/db/pkg/<cat>/<pf>`,
+/// honoring Portage 3.0.83 `#format=1` consolidated `metadata` (verified by
+/// `#dir_mtime=`) with automatic fallback to individual VDB files.
+///
+/// Returns `Ok(None)` when the package directory does not exist (or is not a
+/// directory), `Err(StoreError::Io { .. })` on other filesystem errors, and
+/// `Err(StoreError::Parse { .. })` on malformed VDB metadata (e.g. invalid
+/// `SLOT`).
+pub fn load_vdb_pkg(root: &Path, cpv: &Cpv) -> Result<Option<VdbPkg>, StoreError> {
+    let pkg_dir = join_under(root, "var/db/pkg")
+        .join(&cpv.category)
+        .join(cpv.pf());
+    let dir_st = match fs::metadata(&pkg_dir) {
+        Ok(st) => st,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(StoreError::Io {
+                path: pkg_dir,
+                source,
+            });
+        }
+    };
+    if !dir_st.is_dir() {
+        return Ok(None);
+    }
+    read_vdb_pkg_at(cpv, &pkg_dir, dir_mtime_ns(&dir_st))
+        .map(Some)
+        .map_err(|reason| StoreError::Parse {
+            what: pkg_dir.display().to_string(),
+            line: None,
+            reason,
+        })
+}
+
 /// Loads all installed packages from `<root>/var/db/pkg` in parallel using
 /// `std::thread::scope`. Returns an empty index if `<root>/var/db/pkg` does
 /// not exist.
@@ -398,8 +432,10 @@ fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String
 
 fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path) -> Result<VdbPkg, String> {
     let dir_st = fs::metadata(pkg_dir).map_err(|e| format!("stat failed: {e}"))?;
-    let mtime_ns = dir_mtime_ns(&dir_st);
+    read_vdb_pkg_at(cpv, pkg_dir, dir_mtime_ns(&dir_st))
+}
 
+fn read_vdb_pkg_at(cpv: &Cpv, pkg_dir: &Path, mtime_ns: i128) -> Result<VdbPkg, String> {
     let fields = read_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns)
         .unwrap_or_else(|| read_individual_fields(pkg_dir));
 

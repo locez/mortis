@@ -28,7 +28,10 @@ pub use resolve::{
     PlannedDep, RebuildCause, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus,
     SkippedUpdate, UseContradiction, UseFlagState, normalize_config_changes,
 };
-pub use sync::{RepoSyncResult, RepoSyncStatus, SyncReport};
+pub use sync::{
+    RepoSyncResult, RepoSyncStatus, SyncDiffSummary, SyncRemovedInstalled, SyncReport,
+    SyncUpgradableEntry,
+};
 
 /// Wire schema version of [`FetchManifest`], [`FetchReport`], [`ResolvePlan`],
 /// and [`ExecReport`].

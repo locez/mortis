@@ -1,6 +1,7 @@
 //! Parallel ebuild repository metadata loader (`metadata/md5-cache` with
 //! `/var/cache/edb/dep` freshness checking and lazy overlay hydration).
 
+pub mod diff;
 pub mod hydrate;
 mod scan;
 mod snapshot;
@@ -18,6 +19,7 @@ use mortis_pms::{
 use crate::StoreError;
 use crate::config::{PortageConfig, RepoConfig};
 
+pub use diff::{RepoTreeDiff, diff_repo_indexes, load_repos_cached_summary, load_repos_for_cpns};
 pub use hydrate::{EbuildHydrator, HydrateOutput, PortageHydrator};
 pub use scan::parse_md5_cache_entry;
 

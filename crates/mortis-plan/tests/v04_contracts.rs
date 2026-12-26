@@ -454,6 +454,7 @@ fn sync_report_round_trip_and_status_wire_names() {
         ],
         elapsed_ms: 1205,
         warnings: Vec::new(),
+        diff: None,
     };
     assert!(report.is_success());
     let json = serde_json::to_string(&report).unwrap();

@@ -8,7 +8,7 @@
 //! full parallel `md5-cache` scan on any mismatch, corruption, symlink, or
 //! permission error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -23,7 +23,7 @@ use crate::config::RepoConfig;
 use crate::hooks::{is_effective_root, normalize_abs_path, verify_root_safe_dir};
 
 use super::RepoPkg;
-use super::snapshot_bin::{HEADER_LEN, MAX_SNAPSHOT_BYTES, MetaPayload, SnapshotHeader};
+use super::snapshot_bin::{ChunkDesc, HEADER_LEN, MAX_SNAPSHOT_BYTES, MetaPayload, SnapshotHeader};
 use super::snapshot_codec::{
     decode_chunk_pair_indices, decode_cold_toc, decode_full_parallel, decode_header,
     decode_hot_toc_chunks, decode_hot_toc_directory, decode_meta, decode_summary_parallel,
@@ -564,6 +564,33 @@ pub(super) fn read_snapshot_summary(
     )
 }
 
+fn read_matched_chunks(
+    file: &mut File,
+    hot_chunks: &[ChunkDesc],
+    cold_chunks: &[ChunkDesc],
+    matched_by_chunk: BTreeMap<usize, Vec<usize>>,
+    matched_total: usize,
+    repo_name: &str,
+) -> Option<Vec<RepoPkg>> {
+    let mut packages = Vec::with_capacity(matched_total);
+    for (chunk_idx, local_indices) in matched_by_chunk {
+        let hd = *hot_chunks.get(chunk_idx)?;
+        let cd = *cold_chunks.get(chunk_idx)?;
+        let hot_bytes = read_at_exact(file, hd.offset, u64::from(hd.len))?;
+        let cold_bytes = read_at_exact(file, cd.offset, u64::from(cd.len))?;
+        let mut decoded = decode_chunk_pair_indices(
+            &hot_bytes,
+            &hd,
+            &cold_bytes,
+            &cd,
+            &local_indices,
+            repo_name,
+        )?;
+        packages.append(&mut decoded);
+    }
+    Some(packages)
+}
+
 /// Reads ONLY Header, Meta, TOCs, and the specific Hot+Cold chunk(s) matching
 /// `exact_cpn` (if `Some`) or `bare_name` (if `exact_cpn` is `None`), decoding
 /// ONLY matching full [`RepoPkg`] entries while returning all repository CPNs
@@ -613,27 +640,71 @@ pub(super) fn read_snapshot_for_query(
         });
     }
 
-    let repo_name = meta.fingerprint.repo_name.as_str();
-    let mut packages = Vec::with_capacity(matched_total);
-    for (chunk_idx, local_indices) in matched_by_chunk {
-        let hd = *hot_toc.chunks.get(chunk_idx)?;
-        let cd = *cold_chunks.get(chunk_idx)?;
-        let hot_bytes = read_at_exact(&mut file, hd.offset, u64::from(hd.len))?;
-        let cold_bytes = read_at_exact(&mut file, cd.offset, u64::from(cd.len))?;
-        let mut decoded = decode_chunk_pair_indices(
-            &hot_bytes,
-            &hd,
-            &cold_bytes,
-            &cd,
-            &local_indices,
-            repo_name,
-        )?;
-        packages.append(&mut decoded);
-    }
+    let packages = read_matched_chunks(
+        &mut file,
+        &hot_toc.chunks,
+        &cold_chunks,
+        matched_by_chunk,
+        matched_total,
+        meta.fingerprint.repo_name.as_str(),
+    )?;
 
     Some(SnapshotQueryPayload {
         packages,
         all_cpns,
+        warnings: meta.warnings,
+    })
+}
+
+/// Reads ONLY Header, Meta, TOCs, and the specific Hot+Cold chunk(s)
+/// containing any `Cpn` in `cpns`, decoding ONLY matching full [`RepoPkg`]
+/// entries in deterministic `(cpn, cpv)` order.
+pub(super) fn read_snapshot_for_cpns(
+    config_root: &Path,
+    expected_fp: &RepoFingerprint,
+    repo_location: &Path,
+    cpns: &HashSet<Cpn>,
+) -> Option<SnapshotPayload> {
+    let (mut file, header, meta) = open_and_validate_meta(config_root, expected_fp, repo_location)?;
+    let hot_toc_buf = read_exact_vec(&mut file, header.hot_toc.len)?;
+    let cold_toc_buf = read_exact_vec(&mut file, header.cold_toc.len)?;
+    let hot_toc = decode_hot_toc_directory(&hot_toc_buf, &header)?;
+    let cold_chunks = decode_cold_toc(&cold_toc_buf, &header, &hot_toc.chunks)?;
+
+    let mut sorted_cpns: Vec<&Cpn> = cpns.iter().collect();
+    sorted_cpns.sort();
+
+    let mut matched_by_chunk: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut matched_total = 0usize;
+    for target in sorted_cpns {
+        if let Ok(pos) = hot_toc.entries.binary_search_by(|e| e.cpn.cmp(target)) {
+            let e = &hot_toc.entries[pos];
+            matched_by_chunk
+                .entry(e.chunk_idx)
+                .or_default()
+                .extend(e.start_in_chunk..e.start_in_chunk + e.count);
+            matched_total += e.count;
+        }
+    }
+
+    if matched_by_chunk.is_empty() {
+        return Some(SnapshotPayload {
+            packages: Vec::new(),
+            warnings: meta.warnings,
+        });
+    }
+
+    let packages = read_matched_chunks(
+        &mut file,
+        &hot_toc.chunks,
+        &cold_chunks,
+        matched_by_chunk,
+        matched_total,
+        meta.fingerprint.repo_name.as_str(),
+    )?;
+
+    Some(SnapshotPayload {
+        packages,
         warnings: meta.warnings,
     })
 }
