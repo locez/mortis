@@ -2,6 +2,8 @@
 //! `/var/cache/edb/dep` freshness checking and lazy overlay hydration).
 
 pub mod hydrate;
+mod snapshot;
+mod snapshot_codec;
 
 use std::collections::HashMap;
 use std::fs;
@@ -254,30 +256,110 @@ struct CategoryWork {
     mode: ScanMode,
 }
 
+struct CatChunk {
+    repo_order: usize,
+    category: String,
+    packages: Vec<RepoPkg>,
+    uncached: Vec<UncachedEbuild>,
+    warnings: Vec<String>,
+    had_io_error: bool,
+}
+
+fn run_parallel_scan(work: &[CategoryWork]) -> Vec<CatChunk> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(work.len());
+    let next_idx = AtomicUsize::new(0);
+    let mut chunks: Vec<Vec<CatChunk>> = (0..threads).map(|_| Vec::new()).collect();
+
+    std::thread::scope(|s| {
+        for slot in &mut chunks {
+            let next_idx = &next_idx;
+            s.spawn(move || {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = work.get(i) else {
+                        break;
+                    };
+                    let (packages, uncached, warnings, had_io_error) = scan_category(job);
+                    slot.push(CatChunk {
+                        repo_order: job.repo_order,
+                        category: job.category.clone(),
+                        packages,
+                        uncached,
+                        warnings,
+                        had_io_error,
+                    });
+                }
+            });
+        }
+    });
+
+    let mut collected: Vec<CatChunk> = chunks.into_iter().flatten().collect();
+    collected.sort_by(|a, b| {
+        a.repo_order
+            .cmp(&b.repo_order)
+            .then_with(|| a.category.cmp(&b.category))
+    });
+    collected
+}
+
 /// Loads ebuild metadata for every repository in `config` in parallel using
 /// `std::thread::scope`.
 ///
 /// Repositories providing `<repo>/metadata/md5-cache` use the fast cache-only
-/// path with zero `.ebuild` disk walks. Repositories without `md5-cache`
-/// (common on overlays) walk `<repo>/<cat>/<pn>/<pf>.ebuild`, load fresh
+/// path with zero `.ebuild` disk walks, backed by a transparent self-invalidating
+/// binary snapshot under `<config_root>/var/cache/mortis/` (bypassed when
+/// `MORTIS_NO_REPO_CACHE=1`). Repositories without `md5-cache` (common on
+/// overlays) walk `<repo>/<cat>/<pn>/<pf>.ebuild`, load fresh
 /// `/var/cache/edb/dep/<repo_location>` entries (verified by `_md5_` or mtime
 /// fallback), and record missing or stale ebuilds in
 /// [`RepoIndex::uncached_by_cpn`] for lazy hydration via [`EbuildHydrator`].
 pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
+    let cache_enabled =
+        !snapshot::repo_cache_disabled() && !config.config_root.as_os_str().is_empty();
     let mut work = Vec::new();
     let mut warnings = Vec::new();
+    let mut cached_repos: Vec<Option<snapshot::SnapshotPayload>> = vec![None; config.repos.len()];
+    let mut pending_snapshots: Vec<Option<snapshot::RepoFingerprint>> =
+        vec![None; config.repos.len()];
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
         let md5_cache = repo.location.join("metadata/md5-cache");
         if md5_cache.is_dir() {
-            let cats = list_subdirs(&md5_cache, false)?;
-            for (category, cat_cache_dir) in cats {
-                work.push(CategoryWork {
-                    repo_order,
-                    repo_name: repo.name.clone(),
-                    category,
-                    mode: ScanMode::Md5Cache { cat_cache_dir },
-                });
+            if cache_enabled {
+                let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
+                if let Some(payload) =
+                    snapshot::read_snapshot(&config.config_root, &fp, &repo.location)
+                {
+                    cached_repos[repo_order] = Some(payload);
+                    continue;
+                }
+                for (category, _) in &fp.md5_cache_categories {
+                    work.push(CategoryWork {
+                        repo_order,
+                        repo_name: repo.name.clone(),
+                        category: category.clone(),
+                        mode: ScanMode::Md5Cache {
+                            cat_cache_dir: md5_cache.join(category),
+                        },
+                    });
+                }
+                pending_snapshots[repo_order] = Some(fp);
+            } else {
+                let cats = list_subdirs(&md5_cache, false)?;
+                for (category, cat_cache_dir) in cats {
+                    work.push(CategoryWork {
+                        repo_order,
+                        repo_name: repo.name.clone(),
+                        category,
+                        mode: ScanMode::Md5Cache { cat_cache_dir },
+                    });
+                }
             }
             continue;
         }
@@ -305,59 +387,125 @@ pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
         }
     }
 
-    type CatChunk = (
-        usize,
-        String,
-        Vec<RepoPkg>,
-        Vec<UncachedEbuild>,
-        Vec<String>,
-    );
+    let collected = run_parallel_scan(&work);
 
-    let threads = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(work.len().max(1));
-    let next_idx = AtomicUsize::new(0);
-    let mut chunks: Vec<Vec<CatChunk>> = (0..threads).map(|_| Vec::new()).collect();
-
-    std::thread::scope(|s| {
-        for slot in &mut chunks {
-            let work = &work;
-            let next_idx = &next_idx;
-            s.spawn(move || {
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = work.get(i) else {
-                        break;
-                    };
-                    let (pkgs, uncached, warns) = scan_category(job);
-                    slot.push((job.repo_order, job.category.clone(), pkgs, uncached, warns));
-                }
-            });
-        }
-    });
-
-    let mut collected: Vec<CatChunk> = chunks.into_iter().flatten().collect();
-    collected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let total_pkgs: usize = collected.iter().map(|c| c.2.len()).sum();
+    let total_pkgs: usize = cached_repos
+        .iter()
+        .flatten()
+        .map(|p| p.packages.len())
+        .sum::<usize>()
+        + collected.iter().map(|c| c.packages.len()).sum::<usize>();
     let mut packages = Vec::with_capacity(total_pkgs);
     let mut uncached_by_cpn: HashMap<Cpn, Vec<UncachedEbuild>> = HashMap::new();
-    for (_, _, mut pkgs, uncached, warns) in collected {
-        packages.append(&mut pkgs);
-        for item in uncached {
-            uncached_by_cpn
-                .entry(item.cpv.cpn())
-                .or_default()
-                .push(item);
+    let mut chunks_iter = collected.into_iter().peekable();
+
+    for (repo_order, repo) in config.repos.iter().enumerate() {
+        if let Some(mut payload) = cached_repos[repo_order].take() {
+            packages.append(&mut payload.packages);
+            warnings.extend(payload.warnings);
+            continue;
         }
-        warnings.extend(warns);
+
+        let pkg_start = packages.len();
+        let warn_start = warnings.len();
+        let mut repo_had_uncached = false;
+        let mut repo_had_io_error = false;
+
+        while let Some(mut chunk) = chunks_iter.next_if(|c| c.repo_order == repo_order) {
+            if !chunk.uncached.is_empty() {
+                repo_had_uncached = true;
+            }
+            if chunk.had_io_error {
+                repo_had_io_error = true;
+            }
+            packages.append(&mut chunk.packages);
+            for item in chunk.uncached {
+                uncached_by_cpn
+                    .entry(item.cpv.cpn())
+                    .or_default()
+                    .push(item);
+            }
+            warnings.extend(chunk.warnings);
+        }
+
+        if let Some(fp) = pending_snapshots[repo_order].take()
+            && !repo_had_uncached
+            && !repo_had_io_error
+        {
+            let _ = snapshot::write_snapshot(
+                &config.config_root,
+                &fp,
+                &repo.location,
+                &packages[pkg_start..],
+                &warnings[warn_start..],
+            );
+        }
     }
 
     let mut index = RepoIndex::from_packages(packages);
     index.uncached_by_cpn = uncached_by_cpn;
     index.warnings = warnings;
     Ok(index)
+}
+
+/// Scans a single repository's `metadata/md5-cache` directory and writes or
+/// refreshes its compact binary snapshot under `<config_root>/var/cache/mortis/`.
+///
+/// Returns `Ok(true)` when the snapshot was written cleanly, or `Ok(false)`
+/// when snapshotting is disabled (`MORTIS_NO_REPO_CACHE=1`), `config_root` is
+/// empty, the repository has no `metadata/md5-cache` directory, a read error
+/// prevented producing a complete snapshot, or the cache directory is
+/// unwritable / fails root safety verification.
+pub fn warm_repo_snapshot(config_root: &Path, repo: &RepoConfig) -> Result<bool, StoreError> {
+    if snapshot::repo_cache_disabled() || config_root.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    let md5_cache = repo.location.join("metadata/md5-cache");
+    if !md5_cache.is_dir() {
+        return Ok(false);
+    }
+    if !snapshot::can_write_snapshot_root(config_root) {
+        return Ok(false);
+    }
+
+    let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
+    let work: Vec<CategoryWork> = fp
+        .md5_cache_categories
+        .iter()
+        .map(|(category, _)| CategoryWork {
+            repo_order: 0,
+            repo_name: repo.name.clone(),
+            category: category.clone(),
+            mode: ScanMode::Md5Cache {
+                cat_cache_dir: md5_cache.join(category),
+            },
+        })
+        .collect();
+    let collected = run_parallel_scan(&work);
+
+    let total_pkgs: usize = collected.iter().map(|c| c.packages.len()).sum();
+    let mut packages = Vec::with_capacity(total_pkgs);
+    let mut warnings = Vec::new();
+    let mut incomplete = false;
+
+    for mut chunk in collected {
+        if !chunk.uncached.is_empty() || chunk.had_io_error {
+            incomplete = true;
+        }
+        packages.append(&mut chunk.packages);
+        warnings.extend(chunk.warnings);
+    }
+    if incomplete {
+        return Ok(false);
+    }
+
+    Ok(snapshot::write_snapshot(
+        config_root,
+        &fp,
+        &repo.location,
+        &packages,
+        &warnings,
+    ))
 }
 
 enum RepoCacheRoot {
@@ -517,28 +665,32 @@ fn resolve_dep_cache_roots(root: &Path, repo: &RepoConfig) -> Vec<PathBuf> {
     out
 }
 
-fn scan_category(job: &CategoryWork) -> (Vec<RepoPkg>, Vec<UncachedEbuild>, Vec<String>) {
+fn scan_category(job: &CategoryWork) -> (Vec<RepoPkg>, Vec<UncachedEbuild>, Vec<String>, bool) {
     match &job.mode {
         ScanMode::Md5Cache { cat_cache_dir } => {
-            let (pkgs, warns) = scan_md5_cache_category(job, cat_cache_dir);
-            (pkgs, Vec::new(), warns)
+            let (pkgs, warns, had_io_error) = scan_md5_cache_category(job, cat_cache_dir);
+            (pkgs, Vec::new(), warns, had_io_error)
         }
         ScanMode::OverlayTree {
             repo_location,
             cat_dir,
             dep_cache_roots,
-        } => scan_overlay_category(job, repo_location, cat_dir, dep_cache_roots),
+        } => {
+            let (pkgs, uncached, warns) =
+                scan_overlay_category(job, repo_location, cat_dir, dep_cache_roots);
+            (pkgs, uncached, warns, false)
+        }
     }
 }
 
 fn scan_md5_cache_category(
     job: &CategoryWork,
     cat_cache_dir: &Path,
-) -> (Vec<RepoPkg>, Vec<String>) {
+) -> (Vec<RepoPkg>, Vec<String>, bool) {
     let mut pkgs = Vec::new();
     let mut warnings = Vec::new();
     let Ok(entries) = fs::read_dir(cat_cache_dir) else {
-        return (pkgs, warnings);
+        return (pkgs, warnings, true);
     };
     let mut files: Vec<(String, PathBuf)> = entries
         .flatten()
@@ -549,12 +701,14 @@ fn scan_md5_cache_category(
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut had_io_error = false;
     for (pf, path) in files {
         let cpv_str = format!("{}/{pf}", job.category);
         let Ok(cpv) = cpv_str.parse::<Cpv>() else {
             continue;
         };
         let Ok(bytes) = fs::read(&path) else {
+            had_io_error = true;
             warnings.push(format!("failed to read cache file {}", path.display()));
             continue;
         };
@@ -564,7 +718,7 @@ fn scan_md5_cache_category(
             Err(reason) => warnings.push(format!("skipping {}: {reason}", path.display())),
         }
     }
-    (pkgs, warnings)
+    (pkgs, warnings, had_io_error)
 }
 
 fn scan_overlay_category(
