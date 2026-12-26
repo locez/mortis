@@ -2,103 +2,12 @@
 //! (`@module-rebuild`, `@x11-module-rebuild`) with merged-usr symlink aliasing.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::config::join_under;
+use crate::contents::{MERGED_USR_DIRS, OwnerAliases, extract_contents_path};
 
 use super::{VdbIndex, VdbPkg};
-
-/// Canonical top-level system directories checked for merged-usr / merged-sbin
-/// symlink equivalence when matching `OwnerSet` globs against VDB `CONTENTS`.
-const MERGED_USR_DIRS: [&[&str]; 10] = [
-    &["lib"],
-    &["usr", "lib"],
-    &["lib64"],
-    &["usr", "lib64"],
-    &["lib32"],
-    &["usr", "lib32"],
-    &["bin"],
-    &["usr", "bin"],
-    &["sbin"],
-    &["usr", "sbin"],
-];
-
-const MERGED_USR_DEFAULT_PAIRS: [(usize, usize); 5] = [
-    (0, 1), // /lib <-> /usr/lib
-    (2, 3), // /lib64 <-> /usr/lib64
-    (4, 5), // /lib32 <-> /usr/lib32
-    (6, 7), // /bin <-> /usr/bin
-    (8, 9), // /sbin <-> /usr/sbin
-];
-
-/// Precomputed bitmask of equivalent top-level system directories under `root`.
-/// Bit `j` in `equiv[i]` is set iff `MERGED_USR_DIRS[j]` aliases `MERGED_USR_DIRS[i]`.
-struct OwnerAliases {
-    equiv: [u16; 10],
-}
-
-impl OwnerAliases {
-    fn detect(root: &Path) -> Self {
-        let mut equiv = [0u16; 10];
-        let mut ids: [Option<(u64, u64)>; 10] = [None; 10];
-        let mut real_dir: [bool; 10] = [false; 10];
-
-        for (i, segs) in MERGED_USR_DIRS.iter().enumerate() {
-            equiv[i] = 1 << i;
-            let mut p = root.to_path_buf();
-            for seg in *segs {
-                p.push(seg);
-            }
-            if let Ok(lst) = fs::symlink_metadata(&p) {
-                real_dir[i] = !lst.file_type().is_symlink() && lst.is_dir();
-            }
-            if let Ok(st) = fs::metadata(&p) {
-                ids[i] = Some((st.dev(), st.ino()));
-            }
-        }
-
-        // Group any directories resolving to the exact same `(dev, ino)` on disk
-        // (covers `/lib -> /usr/lib`, `/sbin -> /usr/bin`, `/usr/sbin -> bin`, etc.).
-        for i in 0..MERGED_USR_DIRS.len() {
-            let Some(id_i) = ids[i] else { continue };
-            for j in (i + 1)..MERGED_USR_DIRS.len() {
-                if ids[j] == Some(id_i) {
-                    equiv[i] |= 1 << j;
-                    equiv[j] |= 1 << i;
-                }
-            }
-        }
-
-        // For synthetic test roots or merged-usr systems where at least one side
-        // is absent or a symlink (i.e. NOT a true split-usr pair of two distinct
-        // non-symlink directories), pair each standard merged-usr directory pair.
-        for (a, b) in MERGED_USR_DEFAULT_PAIRS {
-            if !(real_dir[a] && real_dir[b] && ids[a] != ids[b]) {
-                equiv[a] |= 1 << b;
-                equiv[b] |= 1 << a;
-            }
-        }
-
-        Self { equiv }
-    }
-
-    fn prefix_index(first: &str, second: Option<&str>) -> Option<(usize, usize)> {
-        match (first, second) {
-            ("usr", Some("lib")) => Some((1, 2)),
-            ("usr", Some("lib64")) => Some((3, 2)),
-            ("usr", Some("lib32")) => Some((5, 2)),
-            ("usr", Some("bin")) => Some((7, 2)),
-            ("usr", Some("sbin")) => Some((9, 2)),
-            ("lib", _) => Some((0, 1)),
-            ("lib64", _) => Some((2, 1)),
-            ("lib32", _) => Some((4, 1)),
-            ("bin", _) => Some((6, 1)),
-            ("sbin", _) => Some((8, 1)),
-            _ => None,
-        }
-    }
-}
 
 /// Lazily scans `<root>/var/db/pkg/<cat>/<pf>/CONTENTS` across installed
 /// packages in `vdb` and returns packages owning at least one path matching
@@ -217,7 +126,7 @@ fn contents_matches_owner_rules(
 ) -> bool {
     let mut included = false;
     for raw_line in text.lines() {
-        let Some(path) = parse_contents_path(raw_line) else {
+        let Some(path) = extract_contents_path(raw_line) else {
             continue;
         };
         if !excludes.is_empty() && path_matches_any(path, excludes, aliases) {
@@ -231,28 +140,6 @@ fn contents_matches_owner_rules(
         }
     }
     included
-}
-
-fn parse_contents_path(raw_line: &str) -> Option<&str> {
-    let line = raw_line.trim_end_matches('\r');
-    if let Some(rest) = line
-        .strip_prefix("dir ")
-        .or_else(|| line.strip_prefix("fif "))
-        .or_else(|| line.strip_prefix("dev "))
-    {
-        return (!rest.is_empty()).then_some(rest);
-    }
-    if let Some(rest) = line.strip_prefix("obj ") {
-        let (before_mtime, _mtime) = rest.rsplit_once(' ')?;
-        let (path, _md5) = before_mtime.rsplit_once(' ')?;
-        return (!path.is_empty()).then_some(path);
-    }
-    if let Some(rest) = line.strip_prefix("sym ") {
-        let (before_mtime, _mtime) = rest.rsplit_once(' ')?;
-        let (path, _target) = before_mtime.rsplit_once(" -> ")?;
-        return (!path.is_empty()).then_some(path);
-    }
-    None
 }
 
 fn split_path_segments(path: &str) -> Vec<&str> {

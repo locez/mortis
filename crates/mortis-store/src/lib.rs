@@ -8,6 +8,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod contents;
 pub mod digest;
 pub mod fuzzy;
 pub mod gpkg;
@@ -18,6 +19,7 @@ pub mod lock;
 pub mod manifest;
 pub mod packages;
 pub mod signature;
+pub mod use_desc;
 pub mod use_eval;
 pub mod vdb;
 
