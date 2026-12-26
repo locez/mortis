@@ -15,7 +15,7 @@ pub(super) fn break_cycles(
     nodes: &[ActionNode],
     edges: &mut [Vec<DagEdge>],
     warnings: &mut Vec<String>,
-) -> Result<(), ConflictReport> {
+) -> Result<(), Box<ConflictReport>> {
     let n = nodes.len();
     for tier in 1..=4u8 {
         let sccs = tarjan_cyclic_sccs(n, edges);
@@ -57,7 +57,11 @@ pub(super) fn break_cycles(
 
     let strict_sccs = tarjan_cyclic_sccs(n, edges);
     if !strict_sccs.is_empty() {
-        return Err(build_cycle_conflict(nodes, edges, &strict_sccs[0]));
+        return Err(Box::new(build_cycle_conflict(
+            nodes,
+            edges,
+            &strict_sccs[0],
+        )));
     }
     Ok(())
 }
@@ -216,5 +220,9 @@ fn build_cycle_conflict(
             "Or install a binary package (-k/-g) to break the build-time cycle".to_owned(),
         ],
         config_fixes: Vec::new(),
+        config_changes: Vec::new(),
+        has_unfixable_conjunctive: true,
+        withheld_license_conflict: false,
+        license_alternatives: Vec::new(),
     }
 }

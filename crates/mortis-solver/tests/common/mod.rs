@@ -59,6 +59,7 @@ impl EcoBuilder {
                 auto_sync: true,
                 profile_formats: Vec::new(),
                 profile_eapi_when_unspecified: None,
+                ..RepoConfig::default()
             }],
             vars,
             profiles: vec![profile],
@@ -94,6 +95,7 @@ impl EcoBuilder {
                 auto_sync: false,
                 profile_formats: Vec::new(),
                 profile_eapi_when_unspecified: None,
+                ..RepoConfig::default()
             });
         }
         self

@@ -139,7 +139,7 @@ pub(super) struct ActionNode {
 pub(crate) fn order_plan(
     provider: &PortageProvider<'_>,
     solved: &SolveOutput,
-) -> Result<OrderedPlan, ConflictReport> {
+) -> Result<OrderedPlan, Box<ConflictReport>> {
     let data = provider.data();
     let mut warnings = solved.warnings.clone();
 

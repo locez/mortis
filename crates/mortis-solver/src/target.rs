@@ -32,6 +32,10 @@ impl TargetError {
             explanation: self.explanation,
             hints: self.hints,
             config_fixes: Vec::new(),
+            config_changes: Vec::new(),
+            has_unfixable_conjunctive: true,
+            withheld_license_conflict: false,
+            license_alternatives: Vec::new(),
         }
     }
 

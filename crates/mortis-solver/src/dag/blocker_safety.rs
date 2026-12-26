@@ -24,10 +24,10 @@ pub(super) fn validate_blocker_uninstall(
     owner_cpv: &str,
     atom: &GroundedAtom,
     bkind: BlockerKind,
-) -> Result<(), ConflictReport> {
+) -> Result<(), Box<ConflictReport>> {
     let vdb = &provider.data().vdb.packages[vdb_idx];
     if let Some(set_label) = provider.vdb_protected_set_label(vdb_idx) {
-        return Err(ConflictReport {
+        return Err(Box::new(ConflictReport {
             reason: ConflictReason::Blocker,
             summary: format!(
                 "blocker conflict: {atom} blocks installed {} ({set_label})",
@@ -42,10 +42,14 @@ pub(super) fn validate_blocker_uninstall(
                 vdb.cpv
             )],
             config_fixes: Vec::new(),
-        });
+            config_changes: Vec::new(),
+            has_unfixable_conjunctive: true,
+            withheld_license_conflict: false,
+            license_alternatives: Vec::new(),
+        }));
     }
     if bkind == BlockerKind::Hard {
-        return Err(ConflictReport {
+        return Err(Box::new(ConflictReport {
             reason: ConflictReason::Blocker,
             summary: format!(
                 "blocker conflict: hard blocker {atom} conflicts with installed {}",
@@ -60,7 +64,11 @@ pub(super) fn validate_blocker_uninstall(
                 vdb.cpv
             )],
             config_fixes: Vec::new(),
-        });
+            config_changes: Vec::new(),
+            has_unfixable_conjunctive: true,
+            withheld_license_conflict: false,
+            license_alternatives: Vec::new(),
+        }));
     }
     Ok(())
 }
@@ -73,7 +81,7 @@ pub(super) fn verify_no_kept_vdb_broken(
     slot_to_node: &HashMap<(Cpn, String), usize>,
     uninstall_by_vdb: &HashMap<usize, usize>,
     uninstall_causes: &HashMap<usize, (String, GroundedAtom)>,
-) -> Result<(), ConflictReport> {
+) -> Result<(), Box<ConflictReport>> {
     let data = provider.data();
     let uninstalled_pkgs: Vec<(usize, &str)> = uninstall_by_vdb
         .keys()
@@ -132,7 +140,7 @@ pub(super) fn verify_no_kept_vdb_broken(
                 {
                     let broken = &data.vdb.packages[broken_vi];
                     let (owner_cpv, atom) = &uninstall_causes[&broken_vi];
-                    return Err(ConflictReport {
+                    return Err(Box::new(ConflictReport {
                         reason: ConflictReason::Blocker,
                         summary: format!(
                             "blocker conflict: {atom} would break installed {}",
@@ -147,7 +155,11 @@ pub(super) fn verify_no_kept_vdb_broken(
                             broken.cpv, kept.cpv
                         )],
                         config_fixes: Vec::new(),
-                    });
+                        config_changes: Vec::new(),
+                        has_unfixable_conjunctive: true,
+                        withheld_license_conflict: false,
+                        license_alternatives: Vec::new(),
+                    }));
                 }
             }
         }

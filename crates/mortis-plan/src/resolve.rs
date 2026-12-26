@@ -68,6 +68,12 @@ pub struct ResolveRequest {
     /// (default `false` for resolve/weave/upgrade).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dynamic_deps: bool,
+    /// `--autounmask-license[=y|n]`: `None` or `Some(true)` allows license
+    /// changes in [`ConflictReport::config_changes`]; `Some(false)` withholds
+    /// them and sets [`ConflictReport::withheld_license_conflict`] when a
+    /// required candidate needs a license change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autounmask_license: Option<bool>,
 }
 
 /// Overall outcome of dependency resolution.

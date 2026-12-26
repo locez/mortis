@@ -675,7 +675,7 @@ fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary
     assert_eq!(
         c_kw.config_fixes,
         vec![ConfigFixHint {
-            file: "/etc/portage/package.accept_keywords/mortis".into(),
+            file: "/etc/portage/package.accept_keywords/zz-mortis".into(),
             line: "=app-i18n/librime-1.18.0 ~amd64".into(),
             note: Some("accept ~amd64 keyword".into()),
         }]
@@ -717,10 +717,10 @@ fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary
     assert_eq!(c_live.config_fixes[0].line, "=app-misc/live-9999 **");
     assert_eq!(
         c_live.config_fixes[0].file,
-        "/etc/portage/package.accept_keywords/mortis"
+        "/etc/portage/package.accept_keywords/zz-mortis"
     );
 
-    // 3. Masked by package.mask -> package.unmask/mortis + `=<cpv>`.
+    // 3. Masked by package.mask -> package.unmask/zz-mortis + `=<cpv>`.
     let mut eco_mask = EcoBuilder::new();
     eco_mask
         .config
@@ -733,11 +733,11 @@ fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary
     assert_eq!(c_mask.reason, ConflictReason::Masked);
     assert_eq!(
         c_mask.config_fixes[0].file,
-        "/etc/portage/package.unmask/mortis"
+        "/etc/portage/package.unmask/zz-mortis"
     );
     assert_eq!(c_mask.config_fixes[0].line, "=app-misc/masked-1.0");
 
-    // 4. Unaccepted license -> package.license/mortis + `=<cpv> <license>`.
+    // 4. Unaccepted license -> package.license/zz-mortis + `=<cpv> <license>`.
     let mut eco_lic = EcoBuilder::new();
     eco_lic
         .repo("app-misc/eula-1.0")
@@ -748,14 +748,14 @@ fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary
     assert_eq!(c_lic.reason, ConflictReason::License);
     assert_eq!(
         c_lic.config_fixes[0].file,
-        "/etc/portage/package.license/mortis"
+        "/etc/portage/package.license/zz-mortis"
     );
     assert_eq!(
         c_lic.config_fixes[0].line,
         "=app-misc/eula-1.0 Proprietary-EULA"
     );
 
-    // 5. REQUIRED_USE (`^^ ( foo bar )`) -> concrete package.use/mortis fix.
+    // 5. REQUIRED_USE (`^^ ( foo bar )`) -> concrete package.use/zz-mortis fix.
     let mut eco_ru = EcoBuilder::new();
     eco_ru.make_use("foo bar");
     eco_ru
@@ -767,10 +767,13 @@ fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary
         .unwrap();
     assert_eq!(c_ru.reason, ConflictReason::UseConflict);
     assert_eq!(c_ru.config_fixes.len(), 1);
-    assert_eq!(c_ru.config_fixes[0].file, "/etc/portage/package.use/mortis");
+    assert_eq!(
+        c_ru.config_fixes[0].file,
+        "/etc/portage/package.use/zz-mortis"
+    );
     assert_eq!(c_ru.config_fixes[0].line, "=app-misc/xor-1.0 -bar");
 
-    // 6. Unsatisfied USE dependency -> concrete package.use/mortis fix.
+    // 6. Unsatisfied USE dependency -> concrete package.use/zz-mortis fix.
     let mut eco_ud = EcoBuilder::new();
     eco_ud.make_use("ssl");
     eco_ud.repo("dev-libs/lib-1.0").iuse("ssl");
@@ -787,7 +790,10 @@ fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary
         .unwrap();
     assert_eq!(c_ud.reason, ConflictReason::UseConflict);
     assert_eq!(c_ud.config_fixes.len(), 1);
-    assert_eq!(c_ud.config_fixes[0].file, "/etc/portage/package.use/mortis");
+    assert_eq!(
+        c_ud.config_fixes[0].file,
+        "/etc/portage/package.use/zz-mortis"
+    );
     assert_eq!(c_ud.config_fixes[0].line, "dev-libs/lib ssl");
 
     // 7. Humanized `|| ( ... )` and `subslot != ...` syntax (never leaked raw).

@@ -8,8 +8,8 @@ use mortis_plan::{
     ConfigChange, ConfigWriterRequest, ConflictReason, ConflictReport, ExecReport,
     HOOK_SCHEMA_VERSION, HookEvent, HookOnError, HookResponse, LicenseAlternative, PlanError,
     PostDeselectRequest, PostPruneRequest, PostWeaveRequest, PreResolveRequest, RepoSyncResult,
-    RepoSyncStatus, ResolvePlan, ResolveStats, ResolveStatus, SCHEMA_VERSION, SyncReport,
-    UseContradiction, normalize_config_changes,
+    RepoSyncStatus, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, SCHEMA_VERSION,
+    SyncReport, UseContradiction, normalize_config_changes,
 };
 
 #[test]
@@ -232,6 +232,25 @@ fn conflict_report_fixability_and_resolve_plan_autounmask_fields() {
     let re_val = serde_json::to_value(&parsed).unwrap();
     assert!(re_val.get("autounmask_applied").is_none());
     assert!(re_val.get("applied_changes").is_none());
+
+    // ResolveRequest.autounmask_license defaults to None (omitted on wire) and round-trips.
+    let legacy_req: ResolveRequest = serde_json::from_str(r#"{"targets":["@world"]}"#).unwrap();
+    assert_eq!(legacy_req.autounmask_license, None);
+    let legacy_req_val = serde_json::to_value(&legacy_req).unwrap();
+    assert!(legacy_req_val.get("autounmask_license").is_none());
+
+    let no_lic_req = ResolveRequest {
+        targets: vec!["app-misc/eula".into()],
+        autounmask_license: Some(false),
+        ..Default::default()
+    };
+    let no_lic_json = serde_json::to_string(&no_lic_req).unwrap();
+    let no_lic_val: serde_json::Value = serde_json::from_str(&no_lic_json).unwrap();
+    assert_eq!(no_lic_val["autounmask_license"], false);
+    assert_eq!(
+        serde_json::from_str::<ResolveRequest>(&no_lic_json).unwrap(),
+        no_lic_req
+    );
 }
 
 #[test]

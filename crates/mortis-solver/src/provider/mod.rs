@@ -277,7 +277,7 @@ impl<'a> PortageProvider<'a> {
     /// Returns `true` when Portage's `selective` mode is active (`-n`, `-u`,
     /// `-N`, `-U`, or `--changed-slot`), suppressing unconditional same-version
     /// reinstalls of already-installed root targets (both atoms and `@sets`).
-    pub(super) fn is_selective(&self) -> bool {
+    pub(crate) fn is_selective(&self) -> bool {
         self.request.noreplace
             || self.request.update
             || self.request.newuse
@@ -412,7 +412,7 @@ impl<'a> PortageProvider<'a> {
         let initial = match solver.solve(Problem::new().requirements(reqs.clone())) {
             Ok(sol) => sol,
             Err(UnsolvableOrCancelled::Unsolvable(conflict)) => {
-                let report = crate::conflict::build_conflict_report(&conflict, &solver);
+                let report = crate::conflict::build_conflict_report(&conflict, &solver, &reqs);
                 let missed = solver.provider().take_missed_uncached();
                 return (
                     Err((report, t_solve.elapsed().as_millis() as u64, 0)),
@@ -426,6 +426,10 @@ impl<'a> PortageProvider<'a> {
                     explanation: String::new(),
                     hints: Vec::new(),
                     config_fixes: Vec::new(),
+                    config_changes: Vec::new(),
+                    has_unfixable_conjunctive: true,
+                    withheld_license_conflict: false,
+                    license_alternatives: Vec::new(),
                 };
                 let missed = solver.provider().take_missed_uncached();
                 return (
@@ -490,7 +494,7 @@ impl<'a> PortageProvider<'a> {
         let t_order = std::time::Instant::now();
         let ordered_res = match crate::dag::order_plan(solver.provider(), &solved) {
             Ok(ordered) => Ok((ordered, solve_ms, t_order.elapsed().as_millis() as u64)),
-            Err(cycle) => Err((cycle, solve_ms, t_order.elapsed().as_millis() as u64)),
+            Err(cycle) => Err((*cycle, solve_ms, t_order.elapsed().as_millis() as u64)),
         };
         let missed = solver.provider().take_missed_uncached();
         (ordered_res, missed)
@@ -544,56 +548,6 @@ impl<'a> PortageProvider<'a> {
         self.state.borrow().known_slots.contains_key(cpn) || self.data.repos.has_uncached(cpn)
     }
 
-    /// Returns the highest-version non-excluded candidate CPV matching `atom`
-    /// when USE dependencies are ignored (used for concrete `package.use` fixes).
-    pub(crate) fn best_candidate_ignoring_use(
-        &self,
-        name: NameId,
-        atom: &GroundedAtom,
-    ) -> Option<Cpv> {
-        let st = self.state.borrow();
-        let cands = st.slot_candidates.get(&name)?;
-        cands
-            .candidates
-            .iter()
-            .filter_map(|sid| st.meta.get(sid))
-            .filter(|m| {
-                m.excluded.is_none()
-                    && atom.matches_cpv(&m.cpv)
-                    && atom.matches_slot(&m.slot)
-                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
-            })
-            .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
-            .map(|m| m.cpv.clone())
-    }
-
-    /// Returns `true` if `name` has at least one candidate matching `atom` when
-    /// USE dependencies are ignored (used to classify `UseConflict` vs `Missing`).
-    pub(crate) fn has_candidate_ignoring_use(&self, name: NameId, atom: &GroundedAtom) -> bool {
-        let st = self.state.borrow();
-        let Some(cands) = st.slot_candidates.get(&name) else {
-            return false;
-        };
-        cands.candidates.iter().any(|sid| {
-            st.meta.get(sid).is_some_and(|m| {
-                m.excluded.is_none()
-                    && atom.matches_cpv(&m.cpv)
-                    && atom.matches_slot(&m.slot)
-                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
-            })
-        })
-    }
-
-    /// Returns `true` if `name` has any non-excluded candidate at all.
-    pub(crate) fn has_candidate_in_slot(&self, name: NameId) -> bool {
-        let st = self.state.borrow();
-        st.slot_candidates.get(&name).is_some_and(|c| {
-            c.candidates
-                .iter()
-                .any(|sid| st.meta.get(sid).is_some_and(|m| m.excluded.is_none()))
-        })
-    }
-
     /// Accesses the loaded `SolverData`.
     pub(crate) fn data(&self) -> &'a SolverData {
         self.data
@@ -636,14 +590,14 @@ impl<'a> PortageProvider<'a> {
             .and_then(|live| substitute_live_pkg_deps(vdb, live))
     }
 
-    pub(super) fn binpkgs_enabled(&self) -> bool {
+    pub(crate) fn binpkgs_enabled(&self) -> bool {
         self.request.usepkg
             || self.request.getbinpkg
             || self.request.usepkgonly
             || self.data.config.features.contains("getbinpkg")
     }
 
-    pub(super) fn remote_binpkgs_enabled(&self) -> bool {
+    pub(crate) fn remote_binpkgs_enabled(&self) -> bool {
         self.request.getbinpkg || self.data.config.features.contains("getbinpkg")
     }
 
@@ -655,7 +609,7 @@ impl<'a> PortageProvider<'a> {
 
     /// True when binary packages must match current USE config (Portage
     /// `depgraph.py:8263-8302`: `reinstall_use or (not installed and respect_use)`).
-    pub(super) fn should_check_binpkg_use(&self) -> bool {
+    pub(crate) fn should_check_binpkg_use(&self) -> bool {
         self.request.newuse || self.request.changed_use || self.binpkg_respect_use()
     }
 
@@ -671,7 +625,7 @@ impl<'a> PortageProvider<'a> {
     /// True when binary packages with outdated dependencies vs live ebuilds
     /// should be ignored (Portage `create_depgraph_params.py:188-196`:
     /// explicit `--binpkg-changed-deps`, or automatic unless `--usepkgonly`).
-    pub(super) fn binpkg_changed_deps_enabled(&self) -> bool {
+    pub(crate) fn binpkg_changed_deps_enabled(&self) -> bool {
         self.request
             .binpkg_changed_deps
             .unwrap_or(!self.request.usepkgonly)

@@ -109,10 +109,9 @@ impl Engine {
         &self.config
     }
 
-    /// Loads Portage configuration, repositories, VDB, and binary package
-    /// indexes from disk for `self.config`.
-    pub fn load_data(&self) -> Result<(SolverData, u64), PlanError> {
-        let t0 = Instant::now();
+    /// Loads only [`PortageConfig`] from disk for `self.config` plus host
+    /// environment overrides (fast ~5 ms config-only load).
+    pub fn load_config(&self) -> Result<PortageConfig, PlanError> {
         let opts = LoadOptions {
             config_root: self.config.config_root.clone(),
             root: self.config.root.clone(),
@@ -120,8 +119,13 @@ impl Engine {
             env_overrides: Default::default(),
         }
         .with_host_env();
-        let config =
-            PortageConfig::load(&opts).map_err(|e| PlanError::Source(format!("config: {e}")))?;
+        PortageConfig::load(&opts).map_err(|e| PlanError::Source(format!("config: {e}")))
+    }
+
+    /// Loads repositories, VDB, and binary package indexes in parallel using an
+    /// already-loaded [`PortageConfig`], returning `(SolverData, load_ms)`.
+    pub fn load_data_with_config(config: PortageConfig) -> Result<(SolverData, u64), PlanError> {
+        let t0 = Instant::now();
         let (repos_res, vdb_res, binpkgs_res) = std::thread::scope(|s| {
             let h_repos = s.spawn(|| load_repos(&config));
             let h_vdb = s.spawn(|| load_vdb(&config.root));
@@ -145,6 +149,27 @@ impl Engine {
             },
             load_ms,
         ))
+    }
+
+    /// Loads Portage configuration, repositories, VDB, and binary package
+    /// indexes from disk for `self.config`.
+    pub fn load_data(&self) -> Result<(SolverData, u64), PlanError> {
+        let t0 = Instant::now();
+        let config = self.load_config()?;
+        let (data, _) = Self::load_data_with_config(config)?;
+        Ok((data, t0.elapsed().as_millis() as u64))
+    }
+
+    /// Reloads ONLY [`PortageConfig`] from disk into `data.config`, keeping
+    /// `data.repos`, `data.vdb`, and `data.binpkgs` warm in memory (zero disk
+    /// re-reading of repository cache, VDB, or binpkgs; used between bounded
+    /// `--autounmask-write` re-solve rounds).
+    ///
+    /// Returns the reload duration in milliseconds.
+    pub fn reload_config(&self, data: &mut SolverData) -> Result<u64, PlanError> {
+        let t0 = Instant::now();
+        data.config = self.load_config()?;
+        Ok(t0.elapsed().as_millis() as u64)
     }
 
     /// Runs Stage A + Stage B against an already-loaded [`SolverData`] snapshot
@@ -255,15 +280,7 @@ impl Engine {
     }
 
     fn load_config_and_vdb(&self) -> Result<(PortageConfig, VdbIndex), PlanError> {
-        let opts = LoadOptions {
-            config_root: self.config.config_root.clone(),
-            root: self.config.root.clone(),
-            repo_overrides: self.config.repo_overrides.clone(),
-            env_overrides: Default::default(),
-        }
-        .with_host_env();
-        let config =
-            PortageConfig::load(&opts).map_err(|e| PlanError::Source(format!("config: {e}")))?;
+        let config = self.load_config()?;
         let vdb = load_vdb(&config.root).map_err(|e| PlanError::Source(format!("vdb: {e}")))?;
         Ok((config, vdb))
     }
@@ -380,6 +397,8 @@ fn resolve_internal(
                 rebuild_causes: Vec::new(),
                 use_expand,
                 use_expand_hidden,
+                autounmask_applied: false,
+                applied_changes: Vec::new(),
             },
             Some(dag::OrderedPlan {
                 actions: Vec::new(),
@@ -414,6 +433,8 @@ fn resolve_internal(
                 rebuild_causes: ordered.rebuild_causes.clone(),
                 use_expand,
                 use_expand_hidden,
+                autounmask_applied: false,
+                applied_changes: Vec::new(),
             };
             (plan, Some(ordered), missed)
         }
@@ -433,6 +454,8 @@ fn resolve_internal(
                     rebuild_causes: Vec::new(),
                     use_expand,
                     use_expand_hidden,
+                    autounmask_applied: false,
+                    applied_changes: Vec::new(),
                 },
                 None,
                 missed,

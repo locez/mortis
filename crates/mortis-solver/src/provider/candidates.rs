@@ -4,14 +4,15 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use mortis_pms::{Cpn, parse_dep_expr};
+use mortis_pms::{Cpn, Cpv, parse_dep_expr};
 use mortis_store::use_eval::{EffectiveUse, PkgMeta};
 use resolvo::{Candidates, DenseIndex, HintDependenciesAvailable, NameId, SolvableId, StringId};
 
 use super::{CandidateMeta, PortageProvider};
-use crate::intern::{BranchItem, SolvableEntry};
+use crate::intern::{BranchItem, NameKey, SolvableEntry};
 use crate::model::{
-    ExclusionTag, GroundedExpr, deps_changed_vs_ebuild, ground_dep_expr, reinstall_for_flags,
+    DepClass, ExclusionTag, GroundedAtom, GroundedExpr, deps_changed_vs_ebuild, ground_dep_expr,
+    reinstall_for_flags,
 };
 
 impl PortageProvider<'_> {
@@ -134,7 +135,7 @@ impl PortageProvider<'_> {
         cm
     }
 
-    pub(super) fn cached_binpkg_meta(&self, binpkg_idx: usize) -> Rc<CandidateMeta> {
+    pub(crate) fn cached_binpkg_meta(&self, binpkg_idx: usize) -> Rc<CandidateMeta> {
         if let Some(m) = self.state.borrow().binpkg_meta_cache.get(&binpkg_idx) {
             return Rc::clone(m);
         }
@@ -252,7 +253,7 @@ impl PortageProvider<'_> {
         cm
     }
 
-    fn binpkg_deps_differ(
+    pub(crate) fn binpkg_deps_differ(
         &self,
         pkg: &mortis_store::packages::BinpkgEntry,
         ebuild: &mortis_store::cache::RepoPkg,
@@ -781,5 +782,118 @@ impl PortageProvider<'_> {
             5
         };
         (tier, branch_idx)
+    }
+
+    /// Returns the highest-version non-excluded candidate CPV matching `atom`
+    /// when USE dependencies are ignored (used for concrete `package.use` fixes).
+    pub(crate) fn best_candidate_ignoring_use(
+        &self,
+        name: NameId,
+        atom: &GroundedAtom,
+    ) -> Option<Cpv> {
+        let st = self.state.borrow();
+        let cands = st.slot_candidates.get(&name)?;
+        cands
+            .candidates
+            .iter()
+            .filter_map(|sid| st.meta.get(sid))
+            .filter(|m| {
+                m.excluded.is_none()
+                    && atom.matches_cpv(&m.cpv)
+                    && atom.matches_slot(&m.slot)
+                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
+            })
+            .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
+            .map(|m| m.cpv.clone())
+    }
+
+    /// Returns `true` if `name` has at least one candidate matching `atom` when
+    /// USE dependencies are ignored (used to classify `UseConflict` vs `Missing`).
+    pub(crate) fn has_candidate_ignoring_use(&self, name: NameId, atom: &GroundedAtom) -> bool {
+        let st = self.state.borrow();
+        let Some(cands) = st.slot_candidates.get(&name) else {
+            return false;
+        };
+        cands.candidates.iter().any(|sid| {
+            st.meta.get(sid).is_some_and(|m| {
+                m.excluded.is_none()
+                    && atom.matches_cpv(&m.cpv)
+                    && atom.matches_slot(&m.slot)
+                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
+            })
+        })
+    }
+
+    /// Returns `true` if `name` has any non-excluded candidate at all.
+    pub(crate) fn has_candidate_in_slot(&self, name: NameId) -> bool {
+        let st = self.state.borrow();
+        st.slot_candidates.get(&name).is_some_and(|c| {
+            c.candidates
+                .iter()
+                .any(|sid| st.meta.get(sid).is_some_and(|m| m.excluded.is_none()))
+        })
+    }
+
+    /// Returns all cached candidate `SolvableId`s for slot `name`.
+    pub(crate) fn slot_candidate_sids(&self, name: NameId) -> Vec<SolvableId> {
+        self.state
+            .borrow()
+            .slot_candidates
+            .get(&name)
+            .map(|c| c.candidates.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the interned [`NameKey`] for `name`.
+    pub(crate) fn name_key(&self, name: NameId) -> NameKey {
+        self.state.borrow().arena.names[name.to_index()].clone()
+    }
+
+    /// Returns branch `SolvableId`s in leftmost order for `AnyOfGroup(gid)`.
+    pub(crate) fn any_of_group_branches(&self, gid: u32) -> Vec<SolvableId> {
+        self.state.borrow().arena.any_of_groups[gid as usize]
+            .branches
+            .clone()
+    }
+
+    /// Returns recorded typed direct dependencies for `sid`, if `get_dependencies` ran.
+    pub(crate) fn solvable_typed_deps(
+        &self,
+        sid: SolvableId,
+    ) -> Option<Vec<(DepClass, BranchItem)>> {
+        self.state.borrow().solvable_typed_deps.get(&sid).cloned()
+    }
+
+    /// Returns `true` if installed VDB package `vdb_idx` would be excluded as
+    /// `ForceRebuild` (`--emptytree`, `@preserved-rebuild`, or unselective
+    /// target reinstall with an available visible replacement).
+    pub(crate) fn is_vdb_force_rebuilt(&self, vdb_idx: usize) -> bool {
+        if self.request.empty_tree {
+            return true;
+        }
+        let vdb = &self.data.vdb.packages[vdb_idx];
+        let key = (vdb.cpn.clone(), vdb.slot.slot.clone());
+        let needs_replace = self.preserved_slots.contains(&key)
+            || (self.reinstall_target_slots.contains(&key) && !self.is_selective());
+        if !needs_replace {
+            return false;
+        }
+        let has_repo = !self.request.usepkgonly
+            && self.data.repos.by_cpn.get(&vdb.cpn).is_some_and(|idxs| {
+                idxs.iter().any(|&ri| {
+                    self.data.repos.packages[ri].slot.slot == vdb.slot.slot
+                        && self.cached_repo_meta(ri).excluded.is_none()
+                })
+            });
+        let has_bin = self.binpkgs_enabled()
+            && self.data.binpkgs.by_cpn.get(&vdb.cpn).is_some_and(|idxs| {
+                idxs.iter().any(|&bi| {
+                    let b = &self.data.binpkgs.packages[bi];
+                    b.slot.slot == vdb.slot.slot
+                        && (!b.is_remote || self.remote_binpkgs_enabled())
+                        && self.cached_binpkg_meta(bi).excluded.is_none()
+                })
+            });
+        has_repo || has_bin
     }
 }
