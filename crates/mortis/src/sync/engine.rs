@@ -19,6 +19,7 @@ use tokio::sync::Semaphore;
 
 use super::SyncOptions;
 use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_json};
+use super::diff::{WARMED_SNAPSHOT_NOTE, capture_pre_sync_baseline, compute_post_sync_diff};
 use super::git::sync_git;
 use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
 use super::proc::{ActiveProcessRegistry, SyncCtx};
@@ -402,6 +403,11 @@ pub(crate) fn execute_sync(
         });
     }
 
+    let want_diff = emit_json || opts.verbosity != Verbosity::Quiet;
+    let pre_snapshot = want_diff
+        .then(|| capture_pre_sync_baseline(&load_opts, &configured))
+        .flatten();
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -420,6 +426,19 @@ pub(crate) fn execute_sync(
         ParallelOutcome::Done(repos, per_repo_notes, global_postsync) => {
             let global_postsync_failures = global_postsync.failures;
             warnings.extend(global_postsync_failures.iter().cloned());
+            let any_updated = repos.iter().any(|r| r.status == RepoSyncStatus::Updated);
+            let any_warmed = per_repo_notes
+                .iter()
+                .flatten()
+                .any(|note| note == WARMED_SNAPSHOT_NOTE);
+            let diff = if want_diff && any_updated {
+                pre_snapshot
+                    .as_ref()
+                    .and_then(|before| compute_post_sync_diff(before, &load_opts))
+            } else {
+                None
+            };
+            let baseline_created = want_diff && any_updated && pre_snapshot.is_none() && any_warmed;
             Ok(SyncRunOutcome::Completed {
                 report: SyncReport {
                     schema_version: SCHEMA_VERSION,
@@ -427,12 +446,13 @@ pub(crate) fn execute_sync(
                     repos,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     warnings,
-                    diff: None,
+                    diff,
                 },
                 global_postsync_failures,
                 verbose_notes: SyncVerboseNotes {
                     per_repo: per_repo_notes,
                     global: global_postsync.notes,
+                    baseline_created,
                 },
             })
         }
@@ -598,7 +618,7 @@ async fn sync_one_repo(
             tokio::task::spawn_blocking(move || warm_repo_snapshot(&config_root, &repo_for_warm))
                 .await
         {
-            notes.push("warmed md5-cache snapshot".to_owned());
+            notes.push(WARMED_SNAPSHOT_NOTE.to_owned());
         }
     }
 

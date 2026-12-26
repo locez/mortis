@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use mortis_plan::{RepoSyncResult, RepoSyncStatus, SyncReport};
 
+use super::diff::format_sync_diff;
 use crate::args::Verbosity;
 use crate::output::{ColorChoice, Style, stderr_interactive_ansi};
 use crate::term::{
@@ -459,6 +460,9 @@ pub(crate) struct SyncVerboseNotes {
     /// Global notes (e.g. `postsync.d` output), rendered cleanly after the
     /// repository lines under `-v`.
     pub(crate) global: Vec<String>,
+    /// True when an updated run created the initial Format v2 snapshot baseline
+    /// with no prior cached baseline to diff against.
+    pub(crate) baseline_created: bool,
 }
 
 /// Formats the final human-readable sync summary (selection-ordered per-repo
@@ -521,6 +525,19 @@ pub(crate) fn format_sync_summary(
     }
 
     lines.push(format_totals_line(report, style));
+    if verbosity != Verbosity::Quiet {
+        if let Some(diff) = &report.diff {
+            if let Some(rendered) = format_sync_diff(diff, verbosity, style) {
+                lines.push(String::new());
+                lines.push(rendered);
+            }
+        } else if notes.baseline_created {
+            lines.push(style.paint(
+                "2",
+                "  (initial snapshot cached; future syncs will show package changes)",
+            ));
+        }
+    }
     lines.join("\n")
 }
 

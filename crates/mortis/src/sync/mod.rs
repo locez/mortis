@@ -4,6 +4,7 @@
 //! dashboard.
 
 mod dash;
+mod diff;
 mod engine;
 mod git;
 mod git_fastpath;
