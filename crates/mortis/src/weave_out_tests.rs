@@ -48,6 +48,8 @@ fn empty_report() -> ExecReport {
         protected_files: Vec::new(),
         preserved_libs: Vec::new(),
         world_notices: Vec::new(),
+        recorded_world: Vec::new(),
+        deselected_world: Vec::new(),
     }
 }
 

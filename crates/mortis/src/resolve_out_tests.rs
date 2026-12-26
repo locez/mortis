@@ -152,6 +152,8 @@ fn sample_plan() -> ResolvePlan {
         }],
         use_expand: vec!["ABI_MIPS".into(), "ABI_X86".into(), "L10N".into()],
         use_expand_hidden: vec!["ABI_MIPS".into()],
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
     }
 }
 
@@ -343,6 +345,8 @@ fn unified_dry_run_renders_inline_barrier_tags_and_barrier_summary() {
         protected_files: Vec::new(),
         preserved_libs: Vec::new(),
         world_notices: Vec::new(),
+        recorded_world: Vec::new(),
+        deselected_world: Vec::new(),
     };
     let dry = format_plan_dry_run(
         &plan,
@@ -395,6 +399,8 @@ fn renders_empty_plan_conflict_highlights_and_deduplicated_config_fixes() {
         rebuild_causes: Vec::new(),
         use_expand: Vec::new(),
         use_expand_hidden: Vec::new(),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
     };
     let empty_plain = format_plan(&empty, PLAIN);
     assert!(empty_plain.starts_with("Nothing to merge.\n"));
@@ -414,22 +420,27 @@ fn renders_empty_plan_conflict_highlights_and_deduplicated_config_fixes() {
         .into(),
         hints: vec![
             // Duplicate of config_fixes below -> must be suppressed.
-            "Add '=app-misc/foo-2.1 ~amd64' to /etc/portage/package.accept_keywords/mortis".into(),
+            "Add '=app-misc/foo-2.1 ~amd64' to /etc/portage/package.accept_keywords/zz-mortis"
+                .into(),
             // Non-config hint -> must be preserved!
             "Remove -G/--usepkgonly to allow building from source ebuilds".into(),
         ],
         config_fixes: vec![ConfigFixHint {
-            file: "/etc/portage/package.accept_keywords/mortis".into(),
+            file: "/etc/portage/package.accept_keywords/zz-mortis".into(),
             line: "=app-misc/foo-2.1 ~amd64".into(),
             note: Some("accept ~amd64 keyword".into()),
         }],
+        config_changes: Vec::new(),
+        has_unfixable_conjunctive: false,
+        withheld_license_conflict: false,
+        license_alternatives: Vec::new(),
     };
     let text = format_conflict(&conflict, PLAIN);
     assert!(!text.contains('\x1b'), "{text}");
     assert!(text.contains("!!! [keyword] app-misc/foo-2.0"), "{text}");
     assert!(text.contains("Suggested Portage configuration:"), "{text}");
     assert!(
-        text.contains("  # /etc/portage/package.accept_keywords/mortis\n  =app-misc/foo-2.1 ~amd64  # accept ~amd64 keyword"),
+        text.contains("  # /etc/portage/package.accept_keywords/zz-mortis\n  =app-misc/foo-2.1 ~amd64  # accept ~amd64 keyword"),
         "{text}"
     );
     assert_eq!(

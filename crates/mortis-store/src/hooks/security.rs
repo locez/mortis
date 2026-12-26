@@ -3,7 +3,7 @@
 //!
 //! All `unsafe` blocks in this module are strictly scoped to direct Linux/POSIX
 //! syscall calls (`geteuid`, `lstat`, `stat`, `fstat`, `open(O_NOFOLLOW)`,
-//! `mkdir`, `futimens`) with explicit `// SAFETY:` proofs.
+//! `mkdir`, `futimens`, `kill`) with explicit `// SAFETY:` proofs.
 
 use std::collections::VecDeque;
 use std::ffi::{CString, OsString};
@@ -173,6 +173,37 @@ impl std::error::Error for HookSecurityError {
 /// Returns `true` when the current process effective UID is `0` (root).
 pub fn is_effective_root() -> bool {
     current_euid() == 0
+}
+
+/// Sends `SIGTERM` (when `force == false`) or `SIGKILL` (when `force == true`)
+/// to every process in POSIX process group `pgid` (`kill(-pgid, sig)`).
+///
+/// Rejects `pgid <= 1` (since `0` targets the caller's own group and `-1`
+/// broadcasts to every process on the system) or `pgid > i32::MAX as u32` with
+/// [`ErrorKind::InvalidInput`]. Treats `ESRCH` as `Ok(())` so already-exited
+/// process groups do not fail cleanup.
+#[allow(unsafe_code)]
+pub fn kill_process_group(pgid: u32, force: bool) -> io::Result<()> {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid process group id: {pgid}"),
+        ));
+    }
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+    let target = -(pgid as libc::pid_t);
+    // SAFETY: `pgid` is validated to lie in `2..=i32::MAX`, so `target` is
+    // strictly `< -1` (targeting only process group `pgid`, never `0` or `-1`)
+    // and `sig` is a valid POSIX signal constant (`SIGTERM` or `SIGKILL`).
+    if unsafe { libc::kill(target, sig) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(err)
+    }
 }
 
 #[allow(unsafe_code)]
@@ -698,5 +729,15 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn kill_process_group_rejects_invalid_pgids() {
+        for bad in [0, 1, u32::MAX] {
+            for force in [false, true] {
+                let err = kill_process_group(bad, force).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput, "pgid={bad}");
+            }
+        }
     }
 }

@@ -17,7 +17,8 @@ use mortis_plan::HookEvent;
 
 pub use manifest::{DEFAULT_HOOK_TIMEOUT_SECS, HookManifest, parse_hook_manifest};
 pub use security::{
-    HookSecurityError, is_effective_root, verify_root_safe_executable, verify_root_safe_target,
+    HookSecurityError, is_effective_root, kill_process_group, verify_root_safe_executable,
+    verify_root_safe_target,
 };
 use security::{
     OwnerPolicy, lstat_raw, open_manifest_with_policy, stat_raw, verify_dir_with_policy,

@@ -8,6 +8,7 @@ mod args;
 mod completions;
 mod default_opts;
 mod flag_spec;
+mod hook_exec;
 mod output;
 mod plan_file;
 mod probe;
@@ -16,6 +17,7 @@ mod prune_out;
 mod query;
 mod resolve_out;
 mod spinner;
+mod sync;
 mod term;
 mod weave_dash;
 mod weave_out;
@@ -515,6 +517,8 @@ fn empty_exec_report(dry_run: bool) -> ExecReport {
         protected_files: Vec::new(),
         preserved_libs: Vec::new(),
         world_notices: Vec::new(),
+        recorded_world: Vec::new(),
+        deselected_world: Vec::new(),
     }
 }
 
