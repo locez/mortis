@@ -475,12 +475,36 @@ mod tests {
 
     #[test]
     fn canonicalize_hook_targets_normalizes_bare_sets_and_atoms() {
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portage");
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let dest = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &dest);
+                } else {
+                    std::fs::copy(entry.path(), dest).unwrap();
+                }
+            }
+        }
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portage");
+        let tmp = TempDir(
+            std::env::temp_dir().join(format!("mortis-startup-canon-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&tmp.0);
+        copy_tree(&fixture, &tmp.0);
+
         let cfg = SolverConfig {
-            config_root: fixture.clone(),
-            root: fixture.clone(),
-            repo_overrides: vec![("test".into(), fixture.join("repo"))],
+            config_root: tmp.0.clone(),
+            root: tmp.0.clone(),
+            repo_overrides: vec![("test".into(), tmp.0.join("repo"))],
         };
         let (data, _) = SolverEngine::new(cfg).load_data().unwrap();
         let raw: Vec<String> = [

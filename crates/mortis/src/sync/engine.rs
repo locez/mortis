@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_plan::{RepoSyncResult, RepoSyncStatus, SCHEMA_VERSION, SyncReport};
+use mortis_store::cache::warm_repo_snapshot;
 use mortis_store::config::{LoadOptions, RepoConfig, load_sync_repos};
 use mortis_store::fuzzy::suggest;
 use mortis_store::hooks::is_effective_root;
@@ -579,6 +580,21 @@ async fn sync_one_repo(
                 Some(prev) => format!("{prev}; {summary}"),
                 None => summary,
             });
+        }
+    }
+
+    if status == RepoSyncStatus::Updated
+        && !ctx.procs.is_cancelled()
+        && repo.location.join("metadata/md5-cache").is_dir()
+    {
+        stage.set("indexing cache");
+        let config_root = ctx.config_root.clone();
+        let repo_for_warm = repo.clone();
+        if let Ok(Ok(true)) =
+            tokio::task::spawn_blocking(move || warm_repo_snapshot(&config_root, &repo_for_warm))
+                .await
+        {
+            notes.push("warmed md5-cache snapshot".to_owned());
         }
     }
 

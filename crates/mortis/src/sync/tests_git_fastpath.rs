@@ -682,3 +682,183 @@ fn verbose_postsync_notes_omit_warning_prefix_and_json_stays_pure() {
     );
     assert_eq!(run_sync(opts).unwrap(), 1);
 }
+
+#[test]
+fn sync_warms_md5_cache_snapshot_on_update_and_skips_up_to_date() {
+    if mortis_store::hooks::is_effective_root() {
+        return;
+    }
+
+    let fx = SyncFixture::new("warm-snapshot");
+    let (uri, _, work) = fx.init_bare_git_repo("cached");
+    let loc = fx.path("repos/cached");
+    let cache_dir = fx.path("var/cache/mortis");
+    let list_snapshots = || -> Vec<std::path::PathBuf> {
+        let Ok(rd) = fs::read_dir(&cache_dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("repo-index-") && n.ends_with(".bin"))
+            })
+            .collect();
+        files.sort();
+        files
+    };
+
+    fx.commit_and_push(
+        &work,
+        "metadata/md5-cache/app-misc/hello-1.0",
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=Hello v1\n",
+        "add hello md5-cache",
+    );
+    fx.write_repos_conf(
+        "cached.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = cached\n\n\
+             [cached]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\n\
+             volatile = no\nclone-depth = 1\nsync-depth = 1\n",
+            loc.display(),
+        ),
+    );
+
+    // 1. `--dry-run` must NOT create any snapshot cache.
+    let mut dry_opts = fx.sync_opts();
+    dry_opts.dry_run = true;
+    let SyncRunOutcome::Completed { report: dry, .. } =
+        execute_sync(&dry_opts, false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(dry.is_success(), "{dry:?}");
+    assert!(list_snapshots().is_empty(), "dry-run must not warm cache");
+
+    // 2. Initial clone (`Updated`) warms `<config_root>/var/cache/mortis/repo-index-*.bin`
+    //    and records a clean verbose-only note with zero warnings.
+    let mut opts = fx.sync_opts();
+    opts.verbosity = Verbosity::Verbose;
+    let SyncRunOutcome::Completed {
+        report: r1,
+        verbose_notes: n1,
+        ..
+    } = execute_sync(&opts, false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(r1.is_success(), "{r1:?}");
+    assert_eq!(r1.repos[0].status, RepoSyncStatus::Updated);
+    assert!(r1.warnings.is_empty() && r1.repos[0].warnings.is_empty());
+    let snaps1 = list_snapshots();
+    assert_eq!(snaps1.len(), 1, "expected warmed snapshot: {snaps1:?}");
+    assert!(
+        n1.per_repo[0]
+            .iter()
+            .any(|n| n == "warmed md5-cache snapshot"),
+        "expected warm verbose note, got {:?}",
+        n1.per_repo
+    );
+    let summary1 = format_sync_summary(&r1, &n1, Verbosity::Verbose, Style::new(false));
+    assert!(summary1.contains("note: warmed md5-cache snapshot"));
+    assert!(!summary1.contains("!!!"));
+
+    // 3. `UpToDate` sync skips warming so fast-path stays sub-second.
+    fs::remove_file(&snaps1[0]).unwrap();
+    let SyncRunOutcome::Completed {
+        report: r2,
+        verbose_notes: n2,
+        ..
+    } = execute_sync(&opts, false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(r2.is_success(), "{r2:?}");
+    assert_eq!(r2.repos[0].status, RepoSyncStatus::UpToDate);
+    assert!(
+        list_snapshots().is_empty(),
+        "UpToDate sync must not re-warm snapshot"
+    );
+    assert!(
+        !n2.per_repo[0]
+            .iter()
+            .any(|n| n.contains("warmed md5-cache snapshot")),
+        "{:?}",
+        n2.per_repo
+    );
+
+    // 4. Pushing an upstream update (`Updated`) creates a fresh snapshot containing the new package.
+    fx.commit_and_push(
+        &work,
+        "metadata/md5-cache/dev-libs/delta-2.0",
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=Delta v2\n",
+        "add delta md5-cache",
+    );
+    let SyncRunOutcome::Completed {
+        report: r3,
+        verbose_notes: n3,
+        ..
+    } = execute_sync(&opts, false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(r3.is_success(), "{r3:?}");
+    assert_eq!(r3.repos[0].status, RepoSyncStatus::Updated);
+    let snaps3 = list_snapshots();
+    assert_eq!(snaps3.len(), 1, "expected refreshed snapshot: {snaps3:?}");
+    assert!(
+        n3.per_repo[0]
+            .iter()
+            .any(|n| n == "warmed md5-cache snapshot"),
+        "{:?}",
+        n3.per_repo
+    );
+
+    let cfg = mortis_store::config::PortageConfig {
+        config_root: fx.root.clone(),
+        root: fx.root.clone(),
+        repos: vec![mortis_store::config::RepoConfig {
+            name: "cached".into(),
+            location: loc.clone(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let idx = mortis_store::cache::load_repos(&cfg).unwrap();
+    let cpvs: Vec<String> = idx.packages.iter().map(|p| p.cpv.to_string()).collect();
+    assert!(cpvs.contains(&"app-misc/hello-1.0".to_owned()), "{cpvs:?}");
+    assert!(cpvs.contains(&"dev-libs/delta-2.0".to_owned()), "{cpvs:?}");
+
+    // 5. Cache write failures are best-effort and never fail or warn on sync.
+    fs::remove_dir_all(&cache_dir).unwrap();
+    fs::write(&cache_dir, b"not-a-directory").unwrap();
+    fx.commit_and_push(
+        &work,
+        "metadata/md5-cache/app-misc/gamma-1.0",
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=Gamma v1\n",
+        "add gamma md5-cache",
+    );
+    let SyncRunOutcome::Completed {
+        report: r4,
+        verbose_notes: n4,
+        ..
+    } = execute_sync(&opts, false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(
+        r4.is_success(),
+        "unwritable cache must not fail sync: {r4:?}"
+    );
+    assert_eq!(r4.repos[0].status, RepoSyncStatus::Updated);
+    assert!(r4.warnings.is_empty() && r4.repos[0].warnings.is_empty());
+    assert!(
+        !n4.per_repo[0]
+            .iter()
+            .any(|n| n.contains("warmed md5-cache snapshot")),
+        "{:?}",
+        n4.per_repo
+    );
+}
