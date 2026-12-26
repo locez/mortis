@@ -8,18 +8,14 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mortis_exec::admission::{AdmissionConfig, HostProbe};
-use mortis_exec::native_merge::NativeMergeProvider;
-use mortis_exec::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use mortis_exec::portage_runner::{PortageBuildRunner, PortageRunnerConfig};
 use mortis_exec::scheduler::Scheduler;
 use mortis_exec::seam::{
@@ -28,19 +24,14 @@ use mortis_exec::seam::{
     WorldDeselect,
 };
 use mortis_kernel::Capabilities;
-use mortis_merge::{MergeConfig, MergeFeatures};
 use mortis_plan::{ActionKind, ElogEntry, ExecOptions, ExecReport};
 use mortis_pms::{Cpn, Cpv, Slot};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
-use common::{CpvHook, StaticProbe, action, ample_metrics, empty_solver_data, plan, rt, temp_dir};
-
-fn has_python_portage() -> bool {
-    Command::new("python3")
-        .args(["-c", "import portage"])
-        .status()
-        .is_ok_and(|s| s.success())
-}
+use common::{
+    CpvHook, RealPortageEnv, StaticProbe, action, ample_metrics, empty_solver_data,
+    has_python_portage, plan, rt, temp_dir, write_build_info,
+};
 
 fn dummy_vdb_pkg(cpv: &str, slot: &str) -> VdbPkg {
     let parsed: Cpv = cpv.parse().unwrap();
@@ -528,75 +519,30 @@ fn real_portage_prerm_postrm_t_handoff_elog_and_standalone_unmerge() {
         return;
     }
 
-    let dir = temp_dir("real-portage");
-    let cfg_root = dir.join("cfg");
-    let root = dir.join("root");
-    let tmpdir = dir.join("tmp");
-    let main_repo = dir.join("main-repo");
-    fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
-    fs::create_dir_all(root.join("var/db/pkg")).unwrap();
-    fs::create_dir_all(&tmpdir).unwrap();
-    fs::create_dir_all(main_repo.join("profiles")).unwrap();
-    fs::create_dir_all(main_repo.join("metadata")).unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/make.profile/make.defaults"),
-        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    let env = RealPortageEnv::new(
+        "real-portage",
+        "PORTAGE_ELOG_SYSTEM=\"echo\"\nPORTAGE_ELOG_CLASSES=\"log warn error qa\"\n",
     )
-    .unwrap();
-    fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/make.conf"),
-        format!(
-            "PORTAGE_TMPDIR=\"{}\"\n\
-             DISTDIR=\"{}\"\n\
-             PKGDIR=\"{}\"\n\
-             PORTAGE_ELOG_SYSTEM=\"echo\"\n\
-             PORTAGE_ELOG_CLASSES=\"log warn error qa\"\n\
-             FEATURES=\"-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox\"\n",
-            tmpdir.display(),
-            dir.join("dist").display(),
-            dir.join("pkgs").display()
-        ),
-    )
-    .unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/repos.conf"),
-        format!(
-            "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = {}\n",
-            main_repo.display()
-        ),
-    )
-    .unwrap();
-    fs::write(main_repo.join("profiles/repo_name"), "gentoo\n").unwrap();
-    fs::write(main_repo.join("profiles/categories"), "app-misc\n").unwrap();
-    fs::write(
-        main_repo.join("metadata/layout.conf"),
-        "masters =\nthin-manifests = true\n",
-    )
-    .unwrap();
+    .with_main_repo();
+    let root = &env.root;
 
     let stage_ebuild = |pf: &str, ebuild_body: &str, phases: &str| {
-        let pkg_dir = main_repo.join("app-misc/lifehook");
+        let pkg_dir = env.main_repo.join("app-misc/lifehook");
         fs::create_dir_all(&pkg_dir).unwrap();
         let repo_ebuild = pkg_dir.join(format!("{pf}.ebuild"));
         fs::write(&repo_ebuild, ebuild_body).unwrap();
 
-        let bdir = tmpdir.join(format!("work-{pf}"));
+        let bdir = env.tmpdir.join(format!("work-{pf}"));
         let img = bdir.join("image");
-        let bi = bdir.join("build-info");
         fs::create_dir_all(img.join("usr/bin")).unwrap();
-        fs::create_dir_all(&bi).unwrap();
         fs::write(img.join("usr/bin/lifehook"), format!("{pf}\n")).unwrap();
-        for (k, v) in [
-            ("CATEGORY", "app-misc"),
-            ("PF", pf),
-            ("SLOT", "0"),
-            ("EAPI", "8"),
-            ("DEFINED_PHASES", phases),
-        ] {
-            fs::write(bi.join(k), format!("{v}\n")).unwrap();
-        }
-        fs::write(bi.join(format!("{pf}.ebuild")), ebuild_body).unwrap();
+        write_build_info(
+            &bdir.join("build-info"),
+            "app-misc",
+            pf,
+            phases,
+            Some(ebuild_body),
+        );
         StagedBuild {
             cpv: format!("app-misc/{pf}"),
             slot: "0".into(),
@@ -608,33 +554,7 @@ fn real_portage_prerm_postrm_t_handoff_elog_and_standalone_unmerge() {
         }
     };
 
-    let merge_cfg = MergeConfig {
-        root: root.clone(),
-        eroot: root.clone(),
-        config_root: cfg_root.clone(),
-        vdb_dir: root.join("var/db/pkg"),
-        tmpdir: tmpdir.clone(),
-        config_protect: vec!["/etc".into()],
-        config_protect_mask: Vec::new(),
-        collision_ignore: Vec::new(),
-        xattr_exclude: Vec::new(),
-        install_mask: Vec::new(),
-        has_user_bashrc: false,
-        features: MergeFeatures::default(),
-    };
-    let daemon = PortageMergeProvider::new(PortageMergeConfig {
-        python_bin: PathBuf::from("python3"),
-        config_root: cfg_root,
-        root: root.clone(),
-        binrepo_verify_signature: BTreeMap::new(),
-    });
-    let provider = Arc::new(NativeMergeProvider::new(
-        merge_cfg,
-        daemon,
-        None,
-        BTreeMap::new(),
-        false,
-    ));
+    let provider = Arc::new(env.native_provider());
     let runtime = rt();
 
     // 1. Fresh install v1.0: verify SANDBOX_LOG under ${T} + elog/ewarn drained in finalize_wave.
@@ -830,6 +750,4 @@ pkg_postrm() {
     );
     let world_after = fs::read_to_string(&world_file).unwrap();
     assert_eq!(world_after.trim(), "app-misc/keep-me");
-
-    let _ = fs::remove_dir_all(&dir);
 }

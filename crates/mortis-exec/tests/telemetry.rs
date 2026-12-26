@@ -3,19 +3,16 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use mortis_exec::{
-    AdmissionConfig, HostMetrics, MemSnapshot, MergeProvider, NativeMergeProvider,
-    PortageMergeConfig, PortageMergeProvider, PsiSnapshot, Scheduler, StagedBuild, TmpdirSnapshot,
-    WorldDeselect, WorldTargets,
+    AdmissionConfig, HostMetrics, MemSnapshot, MergeProvider, PsiSnapshot, Scheduler, StagedBuild,
+    TmpdirSnapshot, WorldDeselect, WorldTargets,
 };
-use mortis_merge::{MergeConfig, MergeFeatures};
 use mortis_plan::{
     ActionKind, Distfile, ElogEntry, ExecOptions, ExecReport, FetchManifest, PreservedLib,
     Restrict, SCHEMA_VERSION, Settings,
@@ -24,8 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use common::{
-    GIB, Gate, MockMerger, MockRunner, StaticProbe, TraceState, action, ample_metrics, base_caps,
-    digests_of, empty_solver_data, plan, rt, temp_dir,
+    GIB, Gate, MockMerger, MockRunner, RealPortageEnv, StaticProbe, TraceState, action,
+    ample_metrics, base_caps, digests_of, empty_solver_data, has_python_portage, plan, rt,
+    temp_dir, write_build_info,
 };
 
 #[test]
@@ -490,58 +488,31 @@ fn structured_report_build_elapsed_ms_and_bare_world_targets() {
 
 #[test]
 fn native_merge_and_portage_finalize_surface_structured_config_protect_paths() {
-    let dir = temp_dir("native-protected");
-    let root = dir.join("root");
-    let cfg_root = dir.join("cfg");
-    let tmpdir = dir.join("tmp");
-    let build_dir = dir.join("work/cfgpkg-1.0");
+    let env = RealPortageEnv::new("native-protected", "CONFIG_PROTECT=\"/etc\"\n");
+    let build_dir = env.dir.join("work/cfgpkg-1.0");
     let image_dir = build_dir.join("image");
-    let build_info = build_dir.join("build-info");
 
     // Pre-existing user-modified file in /etc triggers CONFIG_PROTECT -> ._cfg0000_demo.conf.
-    fs::create_dir_all(root.join("etc")).unwrap();
-    fs::write(root.join("etc/demo.conf"), "user-edited=1\n").unwrap();
+    fs::create_dir_all(env.root.join("etc")).unwrap();
+    fs::write(env.root.join("etc/demo.conf"), "user-edited=1\n").unwrap();
     fs::create_dir_all(image_dir.join("etc")).unwrap();
-    fs::create_dir_all(&build_info).unwrap();
     fs::write(image_dir.join("etc/demo.conf"), "upstream-default=2\n").unwrap();
-    for (k, v) in [
-        ("CATEGORY", "app-misc"),
-        ("PF", "cfgpkg-1.0"),
-        ("SLOT", "0"),
-        ("EAPI", "8"),
-        ("DEFINED_PHASES", "install"),
-    ] {
-        fs::write(build_info.join(k), format!("{v}\n")).unwrap();
-    }
+    write_build_info(
+        &build_dir.join("build-info"),
+        "app-misc",
+        "cfgpkg-1.0",
+        "install",
+        None,
+    );
 
-    let merge_cfg = MergeConfig {
-        root: root.clone(),
-        eroot: root.clone(),
-        config_root: cfg_root.clone(),
-        vdb_dir: root.join("var/db/pkg"),
-        tmpdir: tmpdir.clone(),
-        config_protect: vec!["/etc".into()],
-        config_protect_mask: Vec::new(),
-        collision_ignore: Vec::new(),
-        xattr_exclude: Vec::new(),
-        install_mask: Vec::new(),
-        has_user_bashrc: false,
-        features: MergeFeatures::default(),
-    };
-    let daemon = PortageMergeProvider::new(PortageMergeConfig {
-        python_bin: PathBuf::from("python3"),
-        config_root: cfg_root.clone(),
-        root: root.clone(),
-        binrepo_verify_signature: BTreeMap::new(),
-    });
-    let provider = NativeMergeProvider::new(merge_cfg, daemon, None, BTreeMap::new(), false);
+    let provider = env.native_provider();
 
     let runtime = rt();
     let outcome = runtime
         .block_on(provider.merge_ebuild(&StagedBuild {
             cpv: "app-misc/cfgpkg-1.0".into(),
             slot: "0".into(),
-            ebuild_path: dir.join("cfgpkg-1.0.ebuild"),
+            ebuild_path: env.dir.join("cfgpkg-1.0.ebuild"),
             image_dir: Some(image_dir),
             build_dir: Some(build_dir),
             log_path: None,
@@ -556,26 +527,7 @@ fn native_merge_and_portage_finalize_surface_structured_config_protect_paths() {
     );
 
     // If real Portage is installed, also verify finalize_wave surfaces the exact same path!
-    let has_portage = std::process::Command::new("python3")
-        .args(["-c", "import portage"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if has_portage {
-        fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
-        fs::write(
-            cfg_root.join("etc/portage/make.profile/make.defaults"),
-            "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
-        )
-        .unwrap();
-        fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
-        fs::write(
-            cfg_root.join("etc/portage/make.conf"),
-            format!(
-                "CONFIG_PROTECT=\"/etc\"\nPORTAGE_TMPDIR=\"{}\"\n",
-                tmpdir.display()
-            ),
-        )
-        .unwrap();
+    if has_python_portage() {
         let fin = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
         assert_eq!(fin.protected_files, outcome.protected_files);
         assert!(
@@ -584,6 +536,4 @@ fn native_merge_and_portage_finalize_surface_structured_config_protect_paths() {
             fin.notices
         );
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }

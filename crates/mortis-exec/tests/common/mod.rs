@@ -6,8 +6,10 @@
 
 #![allow(dead_code, unreachable_pub)]
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -84,8 +86,10 @@ impl MockRoute {
 use mortis_exec::{
     BinpkgMergeTask, BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError,
     ExecEvent, ExecEventSink, FinalizeOutcome, HostMetrics, HostProbe, MemSnapshot, MergeOutcome,
-    MergeProvider, MergedSummary, PsiSnapshot, StagedBuild, TmpdirSnapshot,
+    MergeProvider, MergedSummary, NativeMergeProvider, PortageMergeConfig, PortageMergeProvider,
+    PsiSnapshot, StagedBuild, TmpdirSnapshot,
 };
+use mortis_merge::{MergeConfig, MergeFeatures};
 use mortis_plan::PreservedLib;
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
@@ -677,4 +681,156 @@ pub fn rt() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+pub fn has_python_portage() -> bool {
+    Command::new("python3")
+        .args(["-c", "import portage"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn init_portage_repo(repo_dir: &Path, name: &str, masters: &str) {
+    fs::create_dir_all(repo_dir.join("profiles")).unwrap();
+    fs::create_dir_all(repo_dir.join("metadata")).unwrap();
+    fs::write(repo_dir.join("profiles/repo_name"), format!("{name}\n")).unwrap();
+    fs::write(repo_dir.join("profiles/categories"), "app-misc\n").unwrap();
+    let layout = if masters.is_empty() {
+        "masters =\nthin-manifests = true\n".to_owned()
+    } else {
+        format!("masters = {masters}\nthin-manifests = true\n")
+    };
+    fs::write(repo_dir.join("metadata/layout.conf"), layout).unwrap();
+}
+
+pub fn write_build_info(
+    build_info: &Path,
+    category: &str,
+    pf: &str,
+    defined_phases: &str,
+    ebuild_body: Option<&str>,
+) {
+    fs::create_dir_all(build_info).unwrap();
+    for (k, v) in [
+        ("CATEGORY", category),
+        ("PF", pf),
+        ("SLOT", "0"),
+        ("EAPI", "8"),
+        ("DEFINED_PHASES", defined_phases),
+    ] {
+        fs::write(build_info.join(k), format!("{v}\n")).unwrap();
+    }
+    if let Some(body) = ebuild_body {
+        fs::write(build_info.join(format!("{pf}.ebuild")), body).unwrap();
+    }
+}
+
+/// Hermetic temporary Portage config/root/tmpdir harness for real-Portage
+/// [`PortageMergeProvider`] and [`NativeMergeProvider`] integration tests.
+#[derive(Debug)]
+pub struct RealPortageEnv {
+    pub dir: PathBuf,
+    pub cfg_root: PathBuf,
+    pub root: PathBuf,
+    pub tmpdir: PathBuf,
+    pub main_repo: PathBuf,
+}
+
+impl RealPortageEnv {
+    /// Creates an isolated `cfg_root`, `root`, and `tmpdir` with a minimal
+    /// EAPI 8 `make.profile` and `make.conf`. Pass `extra_make_conf` for
+    /// test-specific settings (e.g. `PORTAGE_ELOG_*` or `CONFIG_PROTECT`).
+    pub fn new(label: &str, extra_make_conf: &str) -> Self {
+        let dir = temp_dir(label);
+        let cfg_root = dir.join("cfg");
+        let root = dir.join("root");
+        let tmpdir = dir.join("tmp");
+        let main_repo = dir.join("main-repo");
+        fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
+        fs::create_dir_all(root.join("var/db/pkg")).unwrap();
+        fs::create_dir_all(&tmpdir).unwrap();
+        fs::write(
+            cfg_root.join("etc/portage/make.profile/make.defaults"),
+            "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+        )
+        .unwrap();
+        fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
+        fs::write(
+            cfg_root.join("etc/portage/make.conf"),
+            format!(
+                "PORTAGE_TMPDIR=\"{}\"\n\
+                 DISTDIR=\"{}\"\n\
+                 PKGDIR=\"{}\"\n\
+                 FEATURES=\"-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox\"\n\
+                 {extra_make_conf}",
+                tmpdir.display(),
+                dir.join("dist").display(),
+                dir.join("pkgs").display(),
+            ),
+        )
+        .unwrap();
+        Self {
+            dir,
+            cfg_root,
+            root,
+            tmpdir,
+            main_repo,
+        }
+    }
+
+    /// Initializes the minimal `gentoo` main repo and wires `etc/portage/repos.conf`.
+    pub fn with_main_repo(self) -> Self {
+        init_portage_repo(&self.main_repo, "gentoo", "");
+        fs::write(
+            self.cfg_root.join("etc/portage/repos.conf"),
+            format!(
+                "[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = {}\n",
+                self.main_repo.display()
+            ),
+        )
+        .unwrap();
+        self
+    }
+
+    pub fn portage_provider(&self) -> PortageMergeProvider {
+        PortageMergeProvider::new(PortageMergeConfig {
+            python_bin: PathBuf::from("python3"),
+            config_root: self.cfg_root.clone(),
+            root: self.root.clone(),
+            binrepo_verify_signature: BTreeMap::new(),
+        })
+    }
+
+    pub fn native_provider_with(&self, daemon: PortageMergeProvider) -> NativeMergeProvider {
+        NativeMergeProvider::new(
+            MergeConfig {
+                root: self.root.clone(),
+                eroot: self.root.clone(),
+                config_root: self.cfg_root.clone(),
+                vdb_dir: self.root.join("var/db/pkg"),
+                tmpdir: self.tmpdir.clone(),
+                config_protect: vec!["/etc".into()],
+                config_protect_mask: Vec::new(),
+                collision_ignore: Vec::new(),
+                xattr_exclude: Vec::new(),
+                install_mask: Vec::new(),
+                has_user_bashrc: false,
+                features: MergeFeatures::default(),
+            },
+            daemon,
+            None,
+            BTreeMap::new(),
+            false,
+        )
+    }
+
+    pub fn native_provider(&self) -> NativeMergeProvider {
+        self.native_provider_with(self.portage_provider())
+    }
+}
+
+impl Drop for RealPortageEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }

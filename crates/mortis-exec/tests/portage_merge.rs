@@ -7,16 +7,17 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use mortis_exec::{
-    BinpkgMergeTask, ExecError, MergeProvider, MergedSummary, NativeMergeProvider,
-    PortageMergeConfig, PortageMergeProvider, StagedBuild,
+    BinpkgMergeTask, ExecError, MergeProvider, MergedSummary, PortageMergeConfig,
+    PortageMergeProvider, StagedBuild,
 };
-use mortis_merge::{MergeConfig, MergeFeatures};
 
-use common::{rt, temp_dir};
+use common::{
+    RealPortageEnv, has_python_portage, init_portage_repo, rt, temp_dir, write_build_info,
+};
 
 fn write_exec_script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
@@ -307,68 +308,14 @@ fn run_phase_uses_warm_daemon_and_injects_roots() {
 #[test]
 fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
     // Only executes on hosts with Portage installed (skips cleanly on Ubuntu CI).
-    let has_portage = std::process::Command::new("python3")
-        .args(["-c", "import portage"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_portage {
+    if !has_python_portage() {
         return;
     }
 
-    let dir = temp_dir("native-src-postinst");
-    let cfg_root = dir.join("cfg");
-    let root = dir.join("root");
-    let tmpdir = dir.join("tmp");
-    let overlay = dir.join("overlay");
-    fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
-    fs::create_dir_all(root.join("var/db/pkg")).unwrap();
-    fs::create_dir_all(&tmpdir).unwrap();
-    fs::create_dir_all(overlay.join("profiles")).unwrap();
-    fs::create_dir_all(overlay.join("metadata")).unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/make.profile/make.defaults"),
-        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
-    )
-    .unwrap();
-    fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/make.conf"),
-        format!(
-            "PORTAGE_TMPDIR=\"{}\"\n\
-             DISTDIR=\"{}\"\n\
-             PKGDIR=\"{}\"\n\
-             FEATURES=\"-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox\"\n",
-            tmpdir.display(),
-            dir.join("dist").display(),
-            dir.join("pkgs").display()
-        ),
-    )
-    .unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/repos.conf"),
-        format!(
-            "[DEFAULT]\nmain-repo = gentoo\n\n\
-             [gentoo]\nlocation = {}\n",
-            dir.join("main-repo").display()
-        ),
-    )
-    .unwrap();
-    fs::create_dir_all(dir.join("main-repo/profiles")).unwrap();
-    fs::create_dir_all(dir.join("main-repo/metadata")).unwrap();
-    fs::write(dir.join("main-repo/profiles/repo_name"), "gentoo\n").unwrap();
-    fs::write(dir.join("main-repo/profiles/categories"), "app-misc\n").unwrap();
-    fs::write(
-        dir.join("main-repo/metadata/layout.conf"),
-        "masters =\nthin-manifests = true\n",
-    )
-    .unwrap();
-    fs::write(overlay.join("profiles/repo_name"), "mortis-test-overlay\n").unwrap();
-    fs::write(overlay.join("profiles/categories"), "app-misc\n").unwrap();
-    fs::write(
-        overlay.join("metadata/layout.conf"),
-        "masters = gentoo\nthin-manifests = true\n",
-    )
-    .unwrap();
+    let env = RealPortageEnv::new("native-src-postinst", "").with_main_repo();
+    let root = &env.root;
+    let overlay = env.dir.join("overlay");
+    init_portage_repo(&overlay, "mortis-test-overlay", "gentoo");
 
     let ebuild_src = |tag: &str| {
         format!(
@@ -386,47 +333,22 @@ fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
     };
 
     let stage_source = |pf: &str, tag: &str| {
-        let build_dir = tmpdir.join(format!("work-{tag}"));
+        let build_dir = env.tmpdir.join(format!("work-{tag}"));
         let image_dir = build_dir.join("image");
-        let build_info = build_dir.join("build-info");
         fs::create_dir_all(image_dir.join("usr/bin")).unwrap();
-        fs::create_dir_all(&build_info).unwrap();
         fs::write(image_dir.join("usr/bin/hooktest"), format!("{tag}\n")).unwrap();
-        for (k, v) in [
-            ("CATEGORY", "app-misc"),
-            ("PF", pf),
-            ("SLOT", "0"),
-            ("EAPI", "8"),
-            ("DEFINED_PHASES", "install preinst postinst"),
-        ] {
-            fs::write(build_info.join(k), format!("{v}\n")).unwrap();
-        }
-        fs::write(build_info.join(format!("{pf}.ebuild")), ebuild_src(tag)).unwrap();
+        write_build_info(
+            &build_dir.join("build-info"),
+            "app-misc",
+            pf,
+            "install preinst postinst",
+            Some(&ebuild_src(tag)),
+        );
         (build_dir, image_dir)
     };
 
-    let merge_cfg = MergeConfig {
-        root: root.clone(),
-        eroot: root.clone(),
-        config_root: cfg_root.clone(),
-        vdb_dir: root.join("var/db/pkg"),
-        tmpdir: tmpdir.clone(),
-        config_protect: vec!["/etc".into()],
-        config_protect_mask: Vec::new(),
-        collision_ignore: Vec::new(),
-        xattr_exclude: Vec::new(),
-        install_mask: Vec::new(),
-        has_user_bashrc: false,
-        features: MergeFeatures::default(),
-    };
-    let daemon = PortageMergeProvider::new(PortageMergeConfig {
-        python_bin: PathBuf::from("python3"),
-        config_root: cfg_root,
-        root: root.clone(),
-        binrepo_verify_signature: BTreeMap::new(),
-    });
-    let provider =
-        NativeMergeProvider::new(merge_cfg, daemon.clone(), None, BTreeMap::new(), false);
+    let daemon = env.portage_provider();
+    let provider = env.native_provider_with(daemon.clone());
     let runtime = rt();
 
     // Case 1: Custom overlay repo ebuild path -> registers overlay via _ensure_repo_in_portdb
@@ -468,15 +390,19 @@ fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
     // under `<root>/var/db/pkg/...` without raising `KeyError: '/var/db/pkg'`.
     let (b2, img2) = stage_source("hooktest-2.0", "vdb");
     let out2 = runtime
-        .block_on(provider.merge_ebuild(&StagedBuild {
-            cpv: "app-misc/hooktest-2.0".into(),
-            slot: "0".into(),
-            ebuild_path: dir.join("missing/app-misc/hooktest/hooktest-2.0.ebuild"),
-            image_dir: Some(img2),
-            build_dir: Some(b2),
-            log_path: None,
-            elapsed_ms: 1,
-        }))
+        .block_on(
+            provider.merge_ebuild(&StagedBuild {
+                cpv: "app-misc/hooktest-2.0".into(),
+                slot: "0".into(),
+                ebuild_path: env
+                    .dir
+                    .join("missing/app-misc/hooktest/hooktest-2.0.ebuild"),
+                image_dir: Some(img2),
+                build_dir: Some(b2),
+                log_path: None,
+                elapsed_ms: 1,
+            }),
+        )
         .unwrap();
     assert!(
         out2.notices.is_empty(),
@@ -525,9 +451,8 @@ fn native_merge_source_postinst_handles_repo_and_vdb_ebuild_without_keyerror() {
         "postinst-vdb"
     );
 
-    // Cleanly shut down the warm daemon before cleaning temp dir.
+    // Cleanly shut down the warm daemon before temp dir cleanup.
     let _ = runtime.block_on(provider.finalize_wave(&[], &[]));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -582,68 +507,22 @@ fn portage_merge_provider_parses_structured_finalize_payload() {
 
 #[test]
 fn real_portage_finalize_wave_populates_recorded_and_deselected_world() {
-    let has_portage = std::process::Command::new("python3")
-        .args(["-c", "import portage"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !has_portage {
+    if !has_python_portage() {
         return;
     }
 
-    let dir = temp_dir("real-portage-world-fields");
-    let cfg_root = dir.join("cfg");
-    let root = dir.join("root");
-    let tmpdir = dir.join("tmp");
-    fs::create_dir_all(cfg_root.join("etc/portage/make.profile")).unwrap();
-    fs::create_dir_all(root.join("var/db/pkg")).unwrap();
-    fs::create_dir_all(root.join("var/lib/portage")).unwrap();
-    fs::create_dir_all(&tmpdir).unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/make.profile/make.defaults"),
-        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
-    )
-    .unwrap();
-    fs::write(cfg_root.join("etc/portage/make.profile/eapi"), "8\n").unwrap();
-    fs::write(
-        cfg_root.join("etc/portage/make.conf"),
-        format!("PORTAGE_TMPDIR=\"{}\"\n", tmpdir.display()),
-    )
-    .unwrap();
+    let env = RealPortageEnv::new("real-portage-world-fields", "");
+    fs::create_dir_all(env.root.join("var/lib/portage")).unwrap();
 
-    let world_file = root.join("var/lib/portage/world");
+    let world_file = env.root.join("var/lib/portage/world");
     fs::write(
         &world_file,
         "app-misc/already-present\napp-misc/to-remove\napp-misc/keep\n",
     )
     .unwrap();
 
-    let portage_cfg = PortageMergeConfig {
-        python_bin: PathBuf::from("python3"),
-        config_root: cfg_root.clone(),
-        root: root.clone(),
-        binrepo_verify_signature: BTreeMap::new(),
-    };
-    let portage_provider = PortageMergeProvider::new(portage_cfg.clone());
-    let native_provider = NativeMergeProvider::new(
-        MergeConfig {
-            root: root.clone(),
-            eroot: root.clone(),
-            config_root: cfg_root,
-            vdb_dir: root.join("var/db/pkg"),
-            tmpdir,
-            config_protect: vec!["/etc".into()],
-            config_protect_mask: Vec::new(),
-            collision_ignore: Vec::new(),
-            xattr_exclude: Vec::new(),
-            install_mask: Vec::new(),
-            has_user_bashrc: false,
-            features: MergeFeatures::default(),
-        },
-        PortageMergeProvider::new(portage_cfg),
-        None,
-        BTreeMap::new(),
-        false,
-    );
+    let portage_provider = env.portage_provider();
+    let native_provider = env.native_provider();
 
     let runtime = rt();
 
@@ -760,6 +639,4 @@ fn real_portage_finalize_wave_populates_recorded_and_deselected_world() {
         .unwrap();
     assert!(absent.deselected_world.is_empty());
     assert!(absent.world_notices.is_empty());
-
-    let _ = fs::remove_dir_all(&dir);
 }
