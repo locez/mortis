@@ -1,12 +1,11 @@
 //! `|| ( LicA LicB )` license disjunction analysis and `REQUIRED_USE` flag-flip
 //! search with locked-flag constraints.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use mortis_plan::LicenseAlternative;
-use mortis_pms::{DepExpr, PackagePattern, RequiredUseExpr, parse_license, parse_required_use};
-use mortis_store::config::PortageConfig;
-use mortis_store::use_eval::{EffectiveUse, PkgMeta};
+use mortis_pms::{DepExpr, RequiredUseExpr, parse_license, parse_required_use};
+use mortis_store::use_eval::{self, EffectiveUse, PkgMeta, UseEvaluator};
 
 /// Structured license gap with deterministic single-branch `|| ( ... )` choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,12 +40,12 @@ pub(super) fn format_license_alt_hint(alt: &LicenseAlternative) -> String {
     )
 }
 
-/// Evaluates `pkg.license` against `config`'s `ACCEPT_LICENSE`,
+/// Evaluates `pkg.license` against `evaluator`'s `ACCEPT_LICENSE`,
 /// `package.license`, and `license_groups`, choosing ONE deterministic preferred
 /// branch for any unsatisfied `|| ( ... )` disjunction (preferring non-EULA /
 /// free branches over `@EULA`/non-free, otherwise the first branch).
 pub(super) fn analyze_license_gaps(
-    config: &PortageConfig,
+    evaluator: &UseEvaluator,
     pkg: &PkgMeta<'_>,
     enabled_use: &BTreeSet<String>,
 ) -> Option<LicenseGap> {
@@ -55,59 +54,20 @@ pub(super) fn analyze_license_gaps(
     }
     let expr = parse_license(pkg.license).ok()?;
     let mut all_licenses = BTreeSet::new();
-    collect_license_names(&expr, &mut all_licenses);
-
-    let global_tokens: Vec<String> = config
-        .var("ACCEPT_LICENSE")
-        .unwrap_or("* -@EULA")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    use_eval::collect_license_names(&expr, &mut all_licenses);
 
     let mut rejected_group_licenses = BTreeSet::new();
-    for tok in &global_tokens {
+    for tok in evaluator.global_accept_license() {
         if let Some(group) = tok.strip_prefix("-@") {
-            expand_group_members(group, &config.license_groups, &mut rejected_group_licenses);
+            rejected_group_licenses.extend(evaluator.expand_license_group(group));
         }
     }
 
-    let mut tokens = global_tokens;
-    for (pat_raw, rule_tokens) in &config.user_package_license {
-        if let Ok(pat) = pat_raw.parse::<PackagePattern>()
-            && pat.matches_pkg(pkg.cpv, Some(pkg.slot), pkg.repo)
-        {
-            tokens.extend(rule_tokens.iter().cloned());
-        }
-    }
-
-    let mut expanded = Vec::new();
-    for tok in &tokens {
-        expand_one_license_token(
-            tok,
-            &config.license_groups,
-            &mut BTreeSet::new(),
-            &mut expanded,
-        );
-    }
-
-    let mut accepted = BTreeSet::new();
-    for tok in expanded {
-        if tok == "*" {
-            accepted.extend(all_licenses.iter().cloned());
-        } else if tok == "-*" {
-            accepted.clear();
-        } else if let Some(neg) = tok.strip_prefix('-') {
-            accepted.remove(neg);
-        } else {
-            accepted.insert(tok);
-        }
-    }
-
-    let mut eula_set = BTreeSet::new();
-    expand_group_members("EULA", &config.license_groups, &mut eula_set);
+    let accepted = evaluator.accepted_licenses_for(pkg, &all_licenses);
+    let eula_set = evaluator.expand_license_group("EULA");
     let mut free_set = BTreeSet::new();
     for grp in ["FREE", "OSI-APPROVED", "FSF-APPROVED"] {
-        expand_group_members(grp, &config.license_groups, &mut free_set);
+        free_set.extend(evaluator.expand_license_group(grp));
     }
 
     let res = eval_license_ast(
@@ -301,73 +261,6 @@ fn flatten_any_of_branches<'a>(items: &'a [DepExpr<String>], out: &mut Vec<&'a D
             other => out.push(other),
         }
     }
-}
-
-fn collect_license_names(expr: &DepExpr<String>, out: &mut BTreeSet<String>) {
-    match expr {
-        DepExpr::Item(s) => {
-            out.insert(s.clone());
-        }
-        DepExpr::AllOf(items) | DepExpr::AnyOf(items) | DepExpr::UseCond { body: items, .. } => {
-            for e in items {
-                collect_license_names(e, out);
-            }
-        }
-    }
-}
-
-fn expand_group_members(
-    group: &str,
-    groups: &BTreeMap<String, Vec<String>>,
-    out: &mut BTreeSet<String>,
-) {
-    let mut expanded = Vec::new();
-    expand_one_license_token(
-        &format!("@{group}"),
-        groups,
-        &mut BTreeSet::new(),
-        &mut expanded,
-    );
-    for tok in expanded {
-        if let Some(neg) = tok.strip_prefix('-') {
-            out.remove(neg);
-        } else {
-            out.insert(tok);
-        }
-    }
-}
-
-fn expand_one_license_token(
-    token: &str,
-    groups: &BTreeMap<String, Vec<String>>,
-    seen: &mut BTreeSet<String>,
-    out: &mut Vec<String>,
-) {
-    let (negated, rest) = match token.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, token),
-    };
-    let Some(group) = rest.strip_prefix('@') else {
-        out.push(token.to_owned());
-        return;
-    };
-    if !seen.insert(group.to_owned()) {
-        return;
-    }
-    if let Some(members) = groups.get(group) {
-        for m in members {
-            if negated {
-                let flipped = match m.strip_prefix('-') {
-                    Some(pos) => pos.to_owned(),
-                    None => format!("-{m}"),
-                };
-                expand_one_license_token(&flipped, groups, seen, out);
-            } else {
-                expand_one_license_token(m, groups, seen, out);
-            }
-        }
-    }
-    seen.remove(group);
 }
 
 /// Searches for a minimal 1- or 2-flag flip satisfying `REQUIRED_USE` while

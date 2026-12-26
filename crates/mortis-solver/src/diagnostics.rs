@@ -512,7 +512,7 @@ fn inspect_single_atom(
             && let Some(cands) = solved_by_cpn.get(&atom.cpn)
             && let Some(hit) = cands.iter().find(|m| {
                 !(m.cpv.cpn() == cand_meta.cpv.cpn() && m.slot.slot == cand_meta.slot.slot)
-                    && meta_matches_atom(atom, m)
+                    && m.matches_atom(atom)
             })
         {
             *blocker_hit = Some(SkipDiagnosis {
@@ -526,7 +526,7 @@ fn inspect_single_atom(
 
     if solved_by_cpn
         .get(&atom.cpn)
-        .is_some_and(|list| list.iter().any(|m| meta_matches_atom(atom, m)))
+        .is_some_and(|list| list.iter().any(|m| m.matches_atom(atom)))
     {
         return None;
     }
@@ -768,16 +768,6 @@ fn find_vdb_reverse_constraint(
     None
 }
 
-fn meta_matches_atom(atom: &GroundedAtom, m: &CandidateMeta) -> bool {
-    atom.matches_full(
-        &m.cpv,
-        &m.slot,
-        (!m.repo.is_empty()).then_some(m.repo.as_str()),
-        &m.eff_use.iuse_effective,
-        &m.eff_use.enabled,
-    )
-}
-
 fn check_reverse_atom(
     atom: &GroundedAtom,
     cand_cpn: &Cpn,
@@ -791,7 +781,7 @@ fn check_reverse_atom(
     }
     let scope = if from_vdb { "installed " } else { "" };
     if atom.blocker.is_blocker() {
-        if meta_matches_atom(atom, cand_meta) {
+        if cand_meta.matches_atom(atom) {
             return Some(SkipDiagnosis {
                 reason: if from_vdb {
                     "blocked by installed package"
@@ -803,7 +793,7 @@ fn check_reverse_atom(
                 candidates: vec![format!("declared by {scope}{owner_label}")],
             });
         }
-    } else if meta_matches_atom(atom, cur_meta) && !meta_matches_atom(atom, cand_meta) {
+    } else if cur_meta.matches_atom(atom) && !cand_meta.matches_atom(atom) {
         return Some(SkipDiagnosis {
             reason: if from_vdb {
                 "held back by installed dependency constraint"

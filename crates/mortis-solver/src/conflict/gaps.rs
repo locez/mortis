@@ -353,7 +353,7 @@ fn collect_license_gap(
     allow_license: bool,
     plan: &mut FixPlan,
 ) -> (bool, bool) {
-    let Some(lic_gap) = analyze_license_gaps(&provider.data().config, pkg_meta, enabled_use) else {
+    let Some(lic_gap) = analyze_license_gaps(provider.evaluator(), pkg_meta, enabled_use) else {
         return (false, false);
     };
     for alt in &lic_gap.alternatives {
@@ -673,10 +673,7 @@ pub(super) fn inspect_atom_unresolved(
         let Some(meta) = provider.solvable_meta(sid) else {
             continue;
         };
-        if !atom.matches_cpv(&meta.cpv)
-            || !atom.matches_slot(&meta.slot)
-            || !atom.matches_repo((!meta.repo.is_empty()).then_some(meta.repo.as_str()))
-        {
+        if !meta.matches_atom_ignoring_use(atom) {
             continue;
         }
         let target_spec = use_fix_target_spec_for_cpv(atom, &meta.cpv);
@@ -711,56 +708,15 @@ pub(super) fn inspect_atom_candidates(
         return FixResult::Fixable(FixPlan::default());
     }
 
-    let vdb_ok = data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-        idxs.iter().any(|&vi| {
-            !provider.is_vdb_force_rebuilt(vi) && {
-                let m = provider.cached_vdb_meta(vi);
-                atom.matches_full(
-                    &m.cpv,
-                    &m.slot,
-                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                    &m.eff_use.iuse_effective,
-                    &m.eff_use.enabled,
-                )
-            }
-        })
-    });
-    let bin_ok = !vdb_ok
-        && provider.binpkgs_enabled()
-        && data.binpkgs.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-            idxs.iter().any(|&bi| {
-                let b = &data.binpkgs.packages[bi];
-                (!b.is_remote || provider.remote_binpkgs_enabled()) && {
-                    let m = provider.cached_binpkg_meta(bi);
-                    m.excluded.is_none()
-                        && atom.matches_full(
-                            &m.cpv,
-                            &m.slot,
-                            (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                            &m.eff_use.iuse_effective,
-                            &m.eff_use.enabled,
-                        )
-                }
-            })
-        });
-    let repo_ok = !vdb_ok
-        && !bin_ok
-        && !provider.request.usepkgonly
-        && data.repos.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-            idxs.iter().any(|&ri| {
-                let m = provider.cached_repo_meta(ri);
-                m.excluded.is_none()
-                    && atom.matches_full(
-                        &m.cpv,
-                        &m.slot,
-                        Some(&m.repo),
-                        &m.eff_use.iuse_effective,
-                        &m.eff_use.enabled,
-                    )
-            })
-        });
+    let has_visible = provider.has_matching_vdb(atom, true)
+        || provider
+            .visible_binpkg_candidates(&atom.cpn, None)
+            .any(|(_, m)| m.matches_atom(atom))
+        || provider
+            .visible_repo_candidates(&atom.cpn, None)
+            .any(|(_, m)| m.matches_atom(atom));
 
-    if vdb_ok || bin_ok || repo_ok {
+    if has_visible {
         if !atom.use_deps.is_empty() {
             active_use_atoms.push(atom.clone());
         }
@@ -848,13 +804,7 @@ fn probe_blocker_atom(
     };
     for &vi in vdb_idxs {
         let m = provider.cached_vdb_meta(vi);
-        if !atom.matches_full(
-            &m.cpv,
-            &m.slot,
-            (!m.repo.is_empty()).then_some(m.repo.as_str()),
-            &m.eff_use.iuse_effective,
-            &m.eff_use.enabled,
-        ) {
+        if !m.matches_atom(atom) {
             continue;
         }
         let protected =
@@ -870,14 +820,7 @@ fn probe_blocker_atom(
                         return false;
                     }
                     let cm = provider.cached_repo_meta(ri);
-                    let blocked = atom.matches_full(
-                        &cm.cpv,
-                        &cm.slot,
-                        Some(&cm.repo),
-                        &cm.eff_use.iuse_effective,
-                        &cm.eff_use.enabled,
-                    );
-                    if blocked {
+                    if cm.matches_atom(atom) {
                         return false;
                     }
                     cm.excluded.is_none()

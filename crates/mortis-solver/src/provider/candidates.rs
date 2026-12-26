@@ -15,7 +15,84 @@ use crate::model::{
     reinstall_for_flags,
 };
 
-impl PortageProvider<'_> {
+impl CandidateMeta {
+    /// Returns `Some(repo)` when this candidate has a non-empty repository name.
+    pub(crate) fn repo_opt(&self) -> Option<&str> {
+        (!self.repo.is_empty()).then_some(self.repo.as_str())
+    }
+
+    /// Returns `true` if this candidate satisfies `atom`'s CPV, slot, and repo
+    /// constraints (ignoring USE dependencies).
+    pub(crate) fn matches_atom_ignoring_use(&self, atom: &GroundedAtom) -> bool {
+        atom.matches_cpv(&self.cpv)
+            && atom.matches_slot(&self.slot)
+            && atom.matches_repo(self.repo_opt())
+    }
+
+    /// Returns `true` if this candidate fully satisfies `atom` (CPV, slot,
+    /// repo, and USE dependencies).
+    pub(crate) fn matches_atom(&self, atom: &GroundedAtom) -> bool {
+        self.matches_atom_ignoring_use(atom)
+            && atom.matches_use(&self.eff_use.iuse_effective, &self.eff_use.enabled)
+    }
+}
+
+impl<'a> PortageProvider<'a> {
+    /// Iterates `(binpkg_idx, meta)` for visible, enabled binary packages of
+    /// `cpn` (optionally restricted to `slot`).
+    pub(crate) fn visible_binpkg_candidates<'s>(
+        &'s self,
+        cpn: &Cpn,
+        slot: Option<&'s str>,
+    ) -> impl Iterator<Item = (usize, Rc<CandidateMeta>)> + use<'s, 'a> {
+        self.binpkgs_enabled()
+            .then(|| self.data.binpkgs.by_cpn.get(cpn))
+            .flatten()
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().copied())
+            .filter_map(move |bi| {
+                let p = &self.data.binpkgs.packages[bi];
+                if slot.is_some_and(|s| p.slot.slot != s)
+                    || (p.is_remote && !self.remote_binpkgs_enabled())
+                {
+                    return None;
+                }
+                let m = self.cached_binpkg_meta(bi);
+                m.excluded.is_none().then_some((bi, m))
+            })
+    }
+
+    /// Iterates `(repo_idx, meta)` for visible source ebuilds of `cpn`
+    /// (empty under `--usepkgonly`; optionally restricted to `slot`).
+    pub(crate) fn visible_repo_candidates<'s>(
+        &'s self,
+        cpn: &Cpn,
+        slot: Option<&'s str>,
+    ) -> impl Iterator<Item = (usize, Rc<CandidateMeta>)> + use<'s, 'a> {
+        (!self.request.usepkgonly)
+            .then(|| self.data.repos.by_cpn.get(cpn))
+            .flatten()
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().copied())
+            .filter_map(move |ri| {
+                if slot.is_some_and(|s| self.data.repos.packages[ri].slot.slot != s) {
+                    return None;
+                }
+                let m = self.cached_repo_meta(ri);
+                m.excluded.is_none().then_some((ri, m))
+            })
+    }
+
+    /// Returns `true` if at least one installed VDB package matches `atom`
+    /// (skipping force-rebuilt entries when `skip_force_rebuilt` is `true`).
+    pub(crate) fn has_matching_vdb(&self, atom: &GroundedAtom, skip_force_rebuilt: bool) -> bool {
+        self.data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
+            idxs.iter().any(|&vi| {
+                (!skip_force_rebuilt || !self.is_vdb_force_rebuilt(vi))
+                    && self.cached_vdb_meta(vi).matches_atom(atom)
+            })
+        })
+    }
     /// Computes normalized explicit-plus-profile `IUSE` for `-N`/`-U` parity
     /// without triggering false rebuilds on retired legacy VDB implicit flags.
     pub(super) fn normalize_iuse(&self, explicit_iuse: &BTreeSet<String>) -> BTreeSet<String> {
@@ -292,36 +369,12 @@ impl PortageProvider<'_> {
             return cached.clone();
         }
         let mut best: Option<(mortis_pms::Version, String)> = None;
-        if !self.request.usepkgonly
-            && let Some(idxs) = self.data.repos.by_cpn.get(cpn)
+        for (_, m) in self
+            .visible_repo_candidates(cpn, Some(slot))
+            .chain(self.visible_binpkg_candidates(cpn, Some(slot)))
         {
-            for &repo_idx in idxs {
-                let p = &self.data.repos.packages[repo_idx];
-                if p.slot.slot != slot {
-                    continue;
-                }
-                if self.cached_repo_meta(repo_idx).excluded.is_some() {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|(v, _)| p.cpv.version > *v) {
-                    best = Some((p.cpv.version.clone(), p.slot.effective_subslot().to_owned()));
-                }
-            }
-        }
-        if self.binpkgs_enabled()
-            && let Some(idxs) = self.data.binpkgs.by_cpn.get(cpn)
-        {
-            for &binpkg_idx in idxs {
-                let p = &self.data.binpkgs.packages[binpkg_idx];
-                if p.slot.slot != slot || (p.is_remote && !self.remote_binpkgs_enabled()) {
-                    continue;
-                }
-                if self.cached_binpkg_meta(binpkg_idx).excluded.is_some() {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|(v, _)| p.cpv.version > *v) {
-                    best = Some((p.cpv.version.clone(), p.slot.effective_subslot().to_owned()));
-                }
+            if best.as_ref().is_none_or(|(v, _)| m.cpv.version > *v) {
+                best = Some((m.cpv.version.clone(), m.slot.effective_subslot().to_owned()));
             }
         }
         let res = best.map(|(_, ss)| ss);
@@ -657,61 +710,21 @@ impl PortageProvider<'_> {
                     if atom.blocker.is_blocker() {
                         continue;
                     }
-                    let vdb_hit = !self.request.empty_tree
-                        && self.data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-                            idxs.iter().any(|&vi| {
-                                let m = self.cached_vdb_meta(vi);
-                                atom.matches_full(
-                                    &m.cpv,
-                                    &m.slot,
-                                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                                    &m.eff_use.iuse_effective,
-                                    &m.eff_use.enabled,
-                                )
-                            })
-                        });
+                    let vdb_hit = !self.request.empty_tree && self.has_matching_vdb(atom, false);
                     if !vdb_hit {
                         all_vdb = false;
                     }
-                    let b_hit = self.binpkgs_enabled()
-                        && self.data.binpkgs.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-                            idxs.iter().any(|&bi| {
-                                let b = &self.data.binpkgs.packages[bi];
-                                (!b.is_remote || self.remote_binpkgs_enabled()) && {
-                                    let m = self.cached_binpkg_meta(bi);
-                                    m.excluded.is_none()
-                                        && atom.matches_full(
-                                            &m.cpv,
-                                            &m.slot,
-                                            (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                                            &m.eff_use.iuse_effective,
-                                            &m.eff_use.enabled,
-                                        )
-                                }
-                            })
-                        });
+                    let b_hit = self
+                        .visible_binpkg_candidates(&atom.cpn, None)
+                        .any(|(_, m)| m.matches_atom(atom));
                     if all_binpkg && !vdb_hit && !b_hit {
                         all_binpkg = false;
                     }
-                    let e_hit = if vdb_hit || b_hit {
-                        true
-                    } else {
-                        !self.request.usepkgonly
-                            && self.data.repos.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-                                idxs.iter().any(|&ri| {
-                                    let m = self.cached_repo_meta(ri);
-                                    m.excluded.is_none()
-                                        && atom.matches_full(
-                                            &m.cpv,
-                                            &m.slot,
-                                            Some(&m.repo),
-                                            &m.eff_use.iuse_effective,
-                                            &m.eff_use.enabled,
-                                        )
-                                })
-                            })
-                    };
-                    let viable = vdb_hit || b_hit || e_hit;
+                    let viable = vdb_hit
+                        || b_hit
+                        || self
+                            .visible_repo_candidates(&atom.cpn, None)
+                            .any(|(_, m)| m.matches_atom(atom));
                     if !viable {
                         all_viable = false;
                     }
@@ -797,12 +810,7 @@ impl PortageProvider<'_> {
             .candidates
             .iter()
             .filter_map(|sid| st.meta.get(sid))
-            .filter(|m| {
-                m.excluded.is_none()
-                    && atom.matches_cpv(&m.cpv)
-                    && atom.matches_slot(&m.slot)
-                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
-            })
+            .filter(|m| m.excluded.is_none() && m.matches_atom_ignoring_use(atom))
             .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
             .map(|m| m.cpv.clone())
     }
@@ -810,18 +818,7 @@ impl PortageProvider<'_> {
     /// Returns `true` if `name` has at least one candidate matching `atom` when
     /// USE dependencies are ignored (used to classify `UseConflict` vs `Missing`).
     pub(crate) fn has_candidate_ignoring_use(&self, name: NameId, atom: &GroundedAtom) -> bool {
-        let st = self.state.borrow();
-        let Some(cands) = st.slot_candidates.get(&name) else {
-            return false;
-        };
-        cands.candidates.iter().any(|sid| {
-            st.meta.get(sid).is_some_and(|m| {
-                m.excluded.is_none()
-                    && atom.matches_cpv(&m.cpv)
-                    && atom.matches_slot(&m.slot)
-                    && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
-            })
-        })
+        self.best_candidate_ignoring_use(name, atom).is_some()
     }
 
     /// Returns `true` if `name` has any non-excluded candidate at all.
@@ -878,22 +875,13 @@ impl PortageProvider<'_> {
         if !needs_replace {
             return false;
         }
-        let has_repo = !self.request.usepkgonly
-            && self.data.repos.by_cpn.get(&vdb.cpn).is_some_and(|idxs| {
-                idxs.iter().any(|&ri| {
-                    self.data.repos.packages[ri].slot.slot == vdb.slot.slot
-                        && self.cached_repo_meta(ri).excluded.is_none()
-                })
-            });
-        let has_bin = self.binpkgs_enabled()
-            && self.data.binpkgs.by_cpn.get(&vdb.cpn).is_some_and(|idxs| {
-                idxs.iter().any(|&bi| {
-                    let b = &self.data.binpkgs.packages[bi];
-                    b.slot.slot == vdb.slot.slot
-                        && (!b.is_remote || self.remote_binpkgs_enabled())
-                        && self.cached_binpkg_meta(bi).excluded.is_none()
-                })
-            });
-        has_repo || has_bin
+        let slot = Some(vdb.slot.slot.as_str());
+        self.visible_repo_candidates(&vdb.cpn, slot)
+            .next()
+            .is_some()
+            || self
+                .visible_binpkg_candidates(&vdb.cpn, slot)
+                .next()
+                .is_some()
     }
 }

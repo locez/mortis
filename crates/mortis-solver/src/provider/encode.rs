@@ -187,14 +187,7 @@ impl PortageProvider<'_> {
             // Invariant 4: self-block exemption (`!<cat/A-2` never blocks `A-2`).
             let exempt_self = owner_meta.and_then(|om| {
                 let same_slot = om.cpv.cpn() == atom.cpn && om.slot.slot == s;
-                let matches_self = same_slot
-                    && atom.matches_full(
-                        &om.cpv,
-                        &om.slot,
-                        (!om.repo.is_empty()).then_some(om.repo.as_str()),
-                        &om.eff_use.iuse_effective,
-                        &om.eff_use.enabled,
-                    );
+                let matches_self = same_slot && om.matches_atom(atom);
                 matches_self.then_some(owner_sid)
             });
             let vs = st.arena.intern_vs(VersionSetKey::Blocker {
@@ -236,13 +229,7 @@ impl PortageProvider<'_> {
         let mut protected: Vec<(Cpn, String, String)> = Vec::new();
         for &vdb_idx in vdb_idxs {
             let m = self.cached_vdb_meta(vdb_idx);
-            if !atom.matches_full(
-                &m.cpv,
-                &m.slot,
-                (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                &m.eff_use.iuse_effective,
-                &m.eff_use.enabled,
-            ) {
+            if !m.matches_atom(atom) {
                 continue;
             }
             if owner_meta
@@ -286,20 +273,13 @@ impl PortageProvider<'_> {
         let Some(revs) = self.vdb_reverse_blockers.get(&owner_cpn) else {
             return;
         };
-        let owner_repo = (!owner_meta.repo.is_empty()).then_some(owner_meta.repo.as_str());
         let mut protected: Vec<(Cpn, String, String)> = Vec::new();
         for rev in revs {
             let vdb = &self.data.vdb.packages[rev.vdb_idx];
             if vdb.cpn == owner_cpn && vdb.slot.slot == owner_meta.slot.slot {
                 continue;
             }
-            if !rev.atom.matches_full(
-                &owner_meta.cpv,
-                &owner_meta.slot,
-                owner_repo,
-                &owner_meta.eff_use.iuse_effective,
-                &owner_meta.eff_use.enabled,
-            ) {
+            if !owner_meta.matches_atom(&rev.atom) {
                 continue;
             }
             let reason = if let Some(set_label) = self.vdb_protected_set_label(rev.vdb_idx) {
@@ -435,22 +415,6 @@ impl PortageProvider<'_> {
         }
     }
 
-    /// Returns `true` if at least one currently installed VDB package matches `atom`.
-    pub(super) fn is_atom_satisfied_in_vdb(&self, atom: &GroundedAtom) -> bool {
-        self.data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-            idxs.iter().any(|&vi| {
-                let m = self.cached_vdb_meta(vi);
-                atom.matches_full(
-                    &m.cpv,
-                    &m.slot,
-                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                    &m.eff_use.iuse_effective,
-                    &m.eff_use.enabled,
-                )
-            })
-        })
-    }
-
     /// Recursively checks whether a grounded dependency expression is currently
     /// satisfied in `self.data.vdb` alone (never falling back to `data.repos`).
     pub(super) fn is_expr_satisfied_in_vdb(&self, expr: &GroundedExpr) -> bool {
@@ -459,7 +423,7 @@ impl PortageProvider<'_> {
                 if atom.blocker.is_blocker() || self.is_grounded_provided(atom) {
                     return true;
                 }
-                self.is_atom_satisfied_in_vdb(atom)
+                self.has_matching_vdb(atom, false)
             }
             GroundedExpr::AllOf(v) => v.iter().all(|e| self.is_expr_satisfied_in_vdb(e)),
             GroundedExpr::AnyOf(v) => v.iter().any(|e| self.is_expr_satisfied_in_vdb(e)),

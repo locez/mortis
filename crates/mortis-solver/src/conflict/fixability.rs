@@ -439,38 +439,14 @@ impl GraphEval<'_> {
             return None;
         }
         let data = self.provider.data();
-        if data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-            idxs.iter().any(|&vi| {
-                !self.provider.is_vdb_force_rebuilt(vi) && {
-                    let m = self.provider.cached_vdb_meta(vi);
-                    atom.matches_full(
-                        &m.cpv,
-                        &m.slot,
-                        (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                        &m.eff_use.iuse_effective,
-                        &m.eff_use.enabled,
-                    )
-                }
-            })
-        }) {
+        if self.provider.has_matching_vdb(atom, true) {
             return None;
         }
-        let idxs = data.repos.by_cpn.get(&atom.cpn)?;
-        let mut visible_repo = Vec::new();
-        for &ri in idxs {
-            let m = self.provider.cached_repo_meta(ri);
-            if m.excluded.is_none()
-                && atom.matches_full(
-                    &m.cpv,
-                    &m.slot,
-                    Some(&m.repo),
-                    &m.eff_use.iuse_effective,
-                    &m.eff_use.enabled,
-                )
-            {
-                visible_repo.push((ri, m));
-            }
-        }
+        let mut visible_repo: Vec<_> = self
+            .provider
+            .visible_repo_candidates(&atom.cpn, None)
+            .filter(|(_, m)| m.matches_atom(atom))
+            .collect();
         if visible_repo.len() != 1 {
             return None;
         }
@@ -594,26 +570,14 @@ fn inject_sibling_use_contradictions(
         return;
     }
 
-    let data = provider.data();
     let mut injected = Vec::new();
     for atom in active_use_atoms {
-        let Some(idxs) = data.repos.by_cpn.get(&atom.cpn) else {
-            continue;
-        };
         let mut any_matching_before = false;
         let mut any_matching_after = false;
         let mut affected_atom: Option<String> = None;
 
-        for &ri in idxs {
-            let m = provider.cached_repo_meta(ri);
-            if m.excluded.is_some()
-                || !atom.matches_cpv(&m.cpv)
-                || !atom.matches_slot(&m.slot)
-                || !atom.matches_repo(Some(&m.repo))
-            {
-                continue;
-            }
-            if !atom.matches_use(&m.eff_use.iuse_effective, &m.eff_use.enabled) {
+        for (_, m) in provider.visible_repo_candidates(&atom.cpn, None) {
+            if !m.matches_atom(atom) {
                 continue;
             }
             any_matching_before = true;

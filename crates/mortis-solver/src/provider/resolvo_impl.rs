@@ -94,31 +94,14 @@ impl DependencyProvider for PortageProvider<'_> {
             .copied()
             .filter(|&sid| {
                 let matches = match &key {
-                    VersionSetKey::Atom { atom, .. } => st.meta.get(&sid).is_some_and(|m| {
-                        atom.matches_full(
-                            &m.cpv,
-                            &m.slot,
-                            (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                            &m.eff_use.iuse_effective,
-                            &m.eff_use.enabled,
-                        )
-                    }),
+                    VersionSetKey::Atom { atom, .. } => {
+                        st.meta.get(&sid).is_some_and(|m| m.matches_atom(atom))
+                    }
                     VersionSetKey::Blocker {
                         atom, exempt_self, ..
                     } => {
-                        if *exempt_self == Some(sid) {
-                            true
-                        } else {
-                            !st.meta.get(&sid).is_some_and(|m| {
-                                atom.matches_full(
-                                    &m.cpv,
-                                    &m.slot,
-                                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                                    &m.eff_use.iuse_effective,
-                                    &m.eff_use.enabled,
-                                )
-                            })
-                        }
+                        *exempt_self == Some(sid)
+                            || !st.meta.get(&sid).is_some_and(|m| m.matches_atom(atom))
                     }
                     VersionSetKey::AnyOfAll { .. }
                     | VersionSetKey::AnyInSlot { .. }
@@ -360,7 +343,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                                 && b.dep_slot == *dep_slot
                                                 && b.bound_subslot == *bound_ss
                                         });
-                                        if tracked && self.is_atom_satisfied_in_vdb(atom) {
+                                        if tracked && self.has_matching_vdb(atom, false) {
                                             match self.encode_positive_atom(atom) {
                                                 Requirement::Single(vs) => {
                                                     if !constrains.contains(&vs) {

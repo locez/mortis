@@ -248,12 +248,9 @@ fn has_excluded_candidate_ignoring_use(
     atom: &crate::model::GroundedAtom,
 ) -> bool {
     provider.slot_candidate_sids(name).into_iter().any(|sid| {
-        provider.solvable_meta(sid).is_some_and(|m| {
-            !m.is_vdb
-                && atom.matches_cpv(&m.cpv)
-                && atom.matches_slot(&m.slot)
-                && atom.matches_repo((!m.repo.is_empty()).then_some(m.repo.as_str()))
-        })
+        provider
+            .solvable_meta(sid)
+            .is_some_and(|m| !m.is_vdb && m.matches_atom_ignoring_use(atom))
     })
 }
 
@@ -298,13 +295,7 @@ pub(crate) fn build_conflict_report(
                             for &vdb_idx in vdb_idxs {
                                 let vdb = &provider.data().vdb.packages[vdb_idx];
                                 let m = provider.cached_vdb_meta(vdb_idx);
-                                if !atom.matches_full(
-                                    &m.cpv,
-                                    &m.slot,
-                                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                                    &m.eff_use.iuse_effective,
-                                    &m.eff_use.enabled,
-                                ) {
+                                if !m.matches_atom(&atom) {
                                     continue;
                                 }
                                 if let Some(set_label) = provider.vdb_protected_set_label(vdb_idx) {

@@ -99,16 +99,7 @@ impl PortageProvider<'_> {
         slots.iter().any(|s| {
             req_map
                 .get(&(atom.cpn.clone(), s.clone()))
-                .is_some_and(|m| {
-                    m.excluded.is_none()
-                        && atom.matches_full(
-                            &m.cpv,
-                            &m.slot,
-                            (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                            &m.eff_use.iuse_effective,
-                            &m.eff_use.enabled,
-                        )
-                })
+                .is_some_and(|m| m.excluded.is_none() && m.matches_atom(atom))
         })
     }
 
@@ -167,43 +158,19 @@ impl PortageProvider<'_> {
         installed_repo: Option<&str>,
     ) -> Option<BfsCandidate> {
         let mut best: Option<BfsCandidate> = None;
-        if self.binpkgs_enabled()
-            && let Some(idxs) = self.data.binpkgs.by_cpn.get(cpn)
-        {
-            for &binpkg_idx in idxs {
-                let p = &self.data.binpkgs.packages[binpkg_idx];
-                if p.slot.slot != slot || (p.is_remote && !self.remote_binpkgs_enabled()) {
-                    continue;
-                }
-                let meta = self.cached_binpkg_meta(binpkg_idx);
-                if meta.excluded.is_some() {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|cur| {
-                    self.cmp_replacement(&meta, cur.meta(), installed_repo)
-                        .is_lt()
-                }) {
-                    best = Some(BfsCandidate::Binpkg { binpkg_idx, meta });
-                }
-            }
-        }
-        if !self.request.usepkgonly
-            && let Some(idxs) = self.data.repos.by_cpn.get(cpn)
-        {
-            for &repo_idx in idxs {
-                if self.data.repos.packages[repo_idx].slot.slot != slot {
-                    continue;
-                }
-                let meta = self.cached_repo_meta(repo_idx);
-                if meta.excluded.is_some() {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|cur| {
-                    self.cmp_replacement(&meta, cur.meta(), installed_repo)
-                        .is_lt()
-                }) {
-                    best = Some(BfsCandidate::Ebuild { repo_idx, meta });
-                }
+        let candidates = self
+            .visible_binpkg_candidates(cpn, Some(slot))
+            .map(|(binpkg_idx, meta)| BfsCandidate::Binpkg { binpkg_idx, meta })
+            .chain(
+                self.visible_repo_candidates(cpn, Some(slot))
+                    .map(|(repo_idx, meta)| BfsCandidate::Ebuild { repo_idx, meta }),
+            );
+        for cand in candidates {
+            if best.as_ref().is_none_or(|cur| {
+                self.cmp_replacement(cand.meta(), cur.meta(), installed_repo)
+                    .is_lt()
+            }) {
+                best = Some(cand);
             }
         }
         best
@@ -276,17 +243,10 @@ impl PortageProvider<'_> {
             return slots.into_iter().next();
         }
         for s in &slots {
-            if let Some(cand) = self.preferred_bfs_candidate(&atom.cpn, s) {
-                let m = cand.meta();
-                if atom.matches_full(
-                    &m.cpv,
-                    &m.slot,
-                    (!m.repo.is_empty()).then_some(m.repo.as_str()),
-                    &m.eff_use.iuse_effective,
-                    &m.eff_use.enabled,
-                ) {
-                    return Some(s.clone());
-                }
+            if let Some(cand) = self.preferred_bfs_candidate(&atom.cpn, s)
+                && cand.meta().matches_atom(atom)
+            {
+                return Some(s.clone());
             }
         }
         slots.into_iter().next()
