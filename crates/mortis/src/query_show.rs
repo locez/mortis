@@ -6,19 +6,21 @@ use std::io::{self, Write};
 
 use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
 use mortis_store::cache::{RepoPkg, UncachedEbuild, load_repos_for_query};
-use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::suggest_cpns;
 use mortis_store::packages::{BinpkgEntry, load_binpkgs};
-use mortis_store::use_eval::{EffectiveUse, KeywordStatus, PkgMeta, UseEvaluator};
+use mortis_store::use_desc::UseDescIndex;
+use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbPkg, load_vdb};
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::card::{CardUseFlag, PkgCard, build_pkg_card, paint_use_flag, plain_use_flag_text};
 use crate::args::{ShowArgs, Verbosity};
 use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts;
 use crate::output::{Style, format_plan_error, human_bytes};
 use crate::spinner::Spinner;
 use crate::wiring::load_portage_config;
+use mortis_store::config::PortageConfig;
 
 struct ShowFilter {
     cat: String,
@@ -137,61 +139,6 @@ fn slot_matches(filter: Option<&str>, slot_str: &str, base_slot: &str) -> bool {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ShowInstalled {
-    cpv: String,
-    version: String,
-    slot: String,
-    repo: String,
-    size: u64,
-}
-
-#[derive(Debug, Clone)]
-struct ShowAvailable {
-    cpv: String,
-    version: String,
-    slot: String,
-    repo: String,
-    keywords: String,
-    host_keyword: String,
-    badge: &'static str,
-    badge_color: &'static str,
-    note: Option<String>,
-    installed: bool,
-    binpkgs: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct ShowBinpkg {
-    cpv: String,
-    build_id: Option<u64>,
-    size: Option<u64>,
-    is_remote: bool,
-    binhost: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct ShowUseFlag {
-    name: String,
-    enabled: bool,
-    forced: bool,
-    masked: bool,
-}
-
-#[derive(Debug, Clone)]
-struct ShowCard {
-    cpn: String,
-    description: String,
-    homepage: String,
-    license: String,
-    installed: Vec<ShowInstalled>,
-    available: Vec<ShowAvailable>,
-    binpkgs: Vec<ShowBinpkg>,
-    use_flags: Vec<ShowUseFlag>,
-    use_expand: Vec<String>,
-    use_expand_hidden: Vec<String>,
-}
-
 /// Runs `mortis show <pkg>` (VDB + repos + binpkgs + `UseEvaluator`, no SAT solve).
 pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, String> {
     let config = load_portage_config(&cfg)?;
@@ -203,20 +150,23 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
     );
     let (exact_cpn_str, bare_name) = parse_show_query_hint(&args.target);
     let exact_cpn = exact_cpn_str.as_deref().and_then(|s| s.parse().ok());
+    let load_use_desc = args.verbosity == Verbosity::Verbose || args.json;
 
     let mut spin = Spinner::start(
         "Loading repositories...",
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (repos_res, vdb_res, bin_res) = std::thread::scope(|s| {
+    let (repos_res, vdb_res, bin_res, use_desc) = std::thread::scope(|s| {
         let hr = s.spawn(|| load_repos_for_query(&config, exact_cpn.as_ref(), bare_name));
         let hv = s.spawn(|| load_vdb(&config.root));
         let hb = s.spawn(|| load_binpkgs(&config));
+        let hd = load_use_desc.then(|| s.spawn(|| UseDescIndex::load(&config)));
         (
             hr.join().expect("repo loader thread panicked"),
             hv.join().expect("vdb loader thread panicked"),
             hb.join().expect("binpkg loader thread panicked"),
+            hd.map(|h| h.join().expect("use_desc loader thread panicked")),
         )
     });
     spin.stop();
@@ -314,13 +264,18 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
         ));
     }
 
-    let card = build_show_card(
+    let eval = UseEvaluator::new(&data.config);
+    let card = build_pkg_card(
         &data.config,
+        &eval,
         &cpn.to_string(),
+        None,
+        false,
         &vdb_pkgs,
         &repo_pkgs,
         &uncached,
         &bin_pkgs,
+        use_desc.as_ref(),
     );
 
     if args.json {
@@ -331,7 +286,8 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
     }
 
     let style = Style::for_stdout(args.color);
-    let rendered = format_show(&card, args.verbosity, style);
+    let arch = host_arch(&data.config);
+    let rendered = format_show(&card, arch.as_deref(), args.verbosity, style);
     let _ = write!(io::stdout().lock(), "{rendered}");
     Ok(0)
 }
@@ -354,8 +310,7 @@ fn host_keyword_summary(keywords: &str, arch: Option<&str>, is_masked: bool) -> 
     let Some(arch) = arch else {
         return keywords.to_owned();
     };
-    let mut saw_testing = false;
-    let mut saw_masked = false;
+    let (mut saw_testing, mut saw_masked) = (false, false);
     for kw in keywords.split_whitespace() {
         if kw == arch {
             return "stable".to_owned();
@@ -374,196 +329,7 @@ fn host_keyword_summary(keywords: &str, arch: Option<&str>, is_masked: bool) -> 
     }
 }
 
-fn build_show_card(
-    config: &PortageConfig,
-    cpn: &str,
-    vdb_pkgs: &[&VdbPkg],
-    repo_pkgs: &[&RepoPkg],
-    uncached: &[&UncachedEbuild],
-    bin_pkgs: &[&BinpkgEntry],
-) -> ShowCard {
-    let eval = UseEvaluator::new(config);
-    let arch = host_arch(config);
-    let installed_cpvs: HashSet<String> = vdb_pkgs.iter().map(|v| v.cpv.to_string()).collect();
-
-    let installed: Vec<ShowInstalled> = vdb_pkgs
-        .iter()
-        .map(|v| ShowInstalled {
-            cpv: v.cpv.to_string(),
-            version: v.cpv.version.to_string(),
-            slot: v.slot.to_string(),
-            repo: v.repo.clone(),
-            size: v.size,
-        })
-        .collect();
-
-    let mut available = Vec::with_capacity(repo_pkgs.len() + uncached.len());
-    for rp in repo_pkgs {
-        let cpv_str = rp.cpv.to_string();
-        let meta = PkgMeta::from(*rp);
-        let masked = eval.check_mask(&meta);
-        let is_masked = masked.is_some();
-        let kw_err = eval.check_keywords(&meta).err();
-        let kw_status = eval.keyword_status(&meta);
-        let (badge, badge_color, note) = if let Some(m) = masked {
-            ("M", "31;1", Some(format!("masked by {}", m.atom)))
-        } else if let Some(ke) = kw_err {
-            if ke.missing_keywords.iter().any(|k| k == "**") {
-                ("*", "31;1", Some("missing keyword".to_owned()))
-            } else {
-                ("~", "33;1", Some("testing keyword".to_owned()))
-            }
-        } else {
-            match kw_status {
-                KeywordStatus::Unmasked => ("#", "31;1", Some("unmasked".to_owned())),
-                KeywordStatus::MissingKeyword => ("*", "31;1", None),
-                KeywordStatus::Testing => ("~", "33;1", None),
-                KeywordStatus::Accepted => (" ", "32", None),
-            }
-        };
-        let keywords = rp
-            .keywords
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let host_keyword = host_keyword_summary(&keywords, arch.as_deref(), is_masked);
-        let matching_bins: Vec<String> = bin_pkgs
-            .iter()
-            .filter(|b| b.cpv == rp.cpv)
-            .map(|b| {
-                if b.is_remote {
-                    b.binhost.clone().unwrap_or_else(|| "remote".to_owned())
-                } else {
-                    "local".to_owned()
-                }
-            })
-            .collect();
-        available.push(ShowAvailable {
-            cpv: cpv_str.clone(),
-            version: rp.cpv.version.to_string(),
-            slot: rp.slot.to_string(),
-            repo: rp.repo.clone(),
-            keywords,
-            host_keyword,
-            badge,
-            badge_color,
-            note,
-            installed: installed_cpvs.contains(&cpv_str),
-            binpkgs: matching_bins,
-        });
-    }
-    for u in uncached {
-        let cpv_str = u.cpv.to_string();
-        available.push(ShowAvailable {
-            cpv: cpv_str.clone(),
-            version: u.cpv.version.to_string(),
-            slot: String::new(),
-            repo: u.repo.clone(),
-            keywords: String::new(),
-            host_keyword: String::new(),
-            badge: "?",
-            badge_color: "2",
-            note: Some("uncached overlay".to_owned()),
-            installed: installed_cpvs.contains(&cpv_str),
-            binpkgs: Vec::new(),
-        });
-    }
-
-    let binpkgs: Vec<ShowBinpkg> = bin_pkgs
-        .iter()
-        .map(|b| ShowBinpkg {
-            cpv: b.cpv.to_string(),
-            build_id: b.build_id,
-            size: b.size,
-            is_remote: b.is_remote,
-            binhost: b.binhost.clone(),
-        })
-        .collect();
-
-    let primary_repo = repo_pkgs
-        .iter()
-        .copied()
-        .find(|p| {
-            let meta = PkgMeta::from(*p);
-            eval.check_mask(&meta).is_none() && eval.check_keywords(&meta).is_ok()
-        })
-        .or_else(|| repo_pkgs.first().copied());
-
-    let (description, homepage, license, eff_use) = if let Some(rp) = primary_repo {
-        let eff = eval.eval_use(&PkgMeta::from(rp));
-        let desc = non_empty(
-            &rp.description,
-            vdb_pkgs.first().map(|v| v.description.as_str()),
-        );
-        let home = non_empty(&rp.homepage, vdb_pkgs.first().map(|v| v.homepage.as_str()));
-        let lic = non_empty(&rp.license, vdb_pkgs.first().map(|v| v.license.as_str()));
-        (desc, home, lic, Some(eff))
-    } else if let Some(vp) = vdb_pkgs.first().copied() {
-        let eff = eval.eval_use(&PkgMeta::from(vp));
-        (
-            vp.description.clone(),
-            vp.homepage.clone(),
-            vp.license.clone(),
-            Some(eff),
-        )
-    } else if let Some(bp) = bin_pkgs.first().copied() {
-        let eff = eval.eval_use(&PkgMeta::from(bp));
-        (String::new(), String::new(), bp.license.clone(), Some(eff))
-    } else {
-        (String::new(), String::new(), String::new(), None)
-    };
-
-    let use_flags = eff_use.map(|eff| build_use_list(&eff)).unwrap_or_default();
-    let split_var = |k: &str| -> Vec<String> {
-        config
-            .var(k)
-            .map(|s| s.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default()
-    };
-
-    ShowCard {
-        cpn: cpn.to_owned(),
-        description,
-        homepage,
-        license,
-        installed,
-        available,
-        binpkgs,
-        use_flags,
-        use_expand: split_var("USE_EXPAND"),
-        use_expand_hidden: split_var("USE_EXPAND_HIDDEN"),
-    }
-}
-
-fn non_empty(primary: &str, fallback: Option<&str>) -> String {
-    if !primary.trim().is_empty() {
-        primary.trim().to_owned()
-    } else {
-        fallback.unwrap_or("").trim().to_owned()
-    }
-}
-
-fn build_use_list(eff: &EffectiveUse) -> Vec<ShowUseFlag> {
-    let mut flags: Vec<ShowUseFlag> = eff
-        .iuse
-        .iter()
-        .map(|name| ShowUseFlag {
-            name: name.clone(),
-            enabled: eff.enabled.contains(name),
-            forced: eff.forced.contains(name),
-            masked: eff.masked.contains(name),
-        })
-        .collect();
-    flags.sort_by(|a, b| {
-        (!a.enabled)
-            .cmp(&(!b.enabled))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    flags
-}
-
-fn show_card_json(card: &ShowCard) -> serde_json::Value {
+fn show_card_json(card: &PkgCard) -> Value {
     json!({
         "cpn": card.cpn,
         "description": card.description,
@@ -594,16 +360,22 @@ fn show_card_json(card: &ShowCard) -> serde_json::Value {
             "is_remote": b.is_remote,
             "binhost": b.binhost,
         })).collect::<Vec<_>>(),
-        "use_flags": card.use_flags.iter().map(|f| json!({
-            "name": f.name,
-            "enabled": f.enabled,
-            "forced": f.forced,
-            "masked": f.masked,
-        })).collect::<Vec<_>>(),
+        "use_flags": card.use_flags.iter().map(|f| {
+            let mut obj = json!({
+                "name": f.name,
+                "enabled": f.enabled,
+                "forced": f.forced,
+                "masked": f.masked,
+            });
+            if let Some(desc) = &f.description {
+                obj["description"] = json!(desc);
+            }
+            obj
+        }).collect::<Vec<_>>(),
     })
 }
 
-fn format_show(card: &ShowCard, verbosity: Verbosity, style: Style) -> String {
+fn format_show(card: &PkgCard, arch: Option<&str>, verbosity: Verbosity, style: Style) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{} {}\n",
@@ -675,10 +447,14 @@ fn format_show(card: &ShowCard, verbosity: Verbosity, style: Style) -> String {
             if !a.repo.is_empty() {
                 line.push_str(&style.paint("2", &format!("::{}", a.repo)));
             }
+            let host_kw;
             let kw_text = if verbose {
                 a.keywords.as_str()
+            } else if a.badge == "?" {
+                ""
             } else {
-                a.host_keyword.as_str()
+                host_kw = host_keyword_summary(&a.keywords, arch, a.badge == "M");
+                host_kw.as_str()
             };
             let hide_kw = !verbose
                 && a.note
@@ -752,7 +528,7 @@ fn format_show(card: &ShowCard, verbosity: Verbosity, style: Style) -> String {
     out
 }
 
-fn render_show_use_flags(card: &ShowCard, verbosity: Verbosity, style: Style, out: &mut String) {
+fn render_show_use_flags(card: &PkgCard, verbosity: Verbosity, style: Style, out: &mut String) {
     let mut prefixes: Vec<(String, String)> = card
         .use_expand
         .iter()
@@ -771,8 +547,8 @@ fn render_show_use_flags(card: &ShowCard, verbosity: Verbosity, style: Style, ou
         .map(|v| v.to_ascii_uppercase())
         .collect();
 
-    let mut plain: Vec<(&ShowUseFlag, &str)> = Vec::new();
-    let mut groups: BTreeMap<&str, Vec<(&ShowUseFlag, &str)>> = BTreeMap::new();
+    let mut plain: Vec<(&CardUseFlag, &str)> = Vec::new();
+    let mut groups: BTreeMap<&str, Vec<(&CardUseFlag, &str)>> = BTreeMap::new();
     for f in &card.use_flags {
         if let Some((_, var, rest)) = prefixes.iter().find_map(|(pfx, var)| {
             f.name
@@ -785,95 +561,106 @@ fn render_show_use_flags(card: &ShowCard, verbosity: Verbosity, style: Style, ou
         }
     }
 
-    let paint_flag = |(f, label): (&ShowUseFlag, &str)| -> String {
-        let raw = if f.enabled {
-            label.to_owned()
-        } else {
-            format!("-{label}")
+    let verbose = verbosity == Verbosity::Verbose;
+    let render_group =
+        |header: &str, inline_pad: &str, entries: &[(&CardUseFlag, &str)], out: &mut String| {
+            if verbose && entries.iter().any(|(f, _)| f.description.is_some()) {
+                out.push_str(&format!("  {}\n", style.paint("1", header)));
+                let max_width = entries
+                    .iter()
+                    .map(|(f, label)| plain_use_flag_text(f, label).len())
+                    .max()
+                    .unwrap_or(0);
+                for &(f, label) in entries {
+                    let raw_len = plain_use_flag_text(f, label).len();
+                    let painted = paint_use_flag(f, label, style);
+                    if let Some(desc) = &f.description {
+                        let pad = " ".repeat(max_width - raw_len + 2);
+                        out.push_str(&format!("    {painted}{pad}{}\n", style.paint("2", desc)));
+                    } else {
+                        out.push_str(&format!("    {painted}\n"));
+                    }
+                }
+            } else {
+                let rendered: Vec<String> = entries
+                    .iter()
+                    .map(|&(f, label)| paint_use_flag(f, label, style))
+                    .collect();
+                out.push_str(&format!(
+                    "  {}{inline_pad}{}\n",
+                    style.paint("1", header),
+                    rendered.join(" ")
+                ));
+            }
         };
-        let wrapped = if f.forced || f.masked {
-            format!("({raw})")
-        } else {
-            raw
-        };
-        // Gentoo Portage USE palette: red = enabled, blue = disabled.
-        let code = if f.enabled { "31;1" } else { "34;1" };
-        style.paint(code, &wrapped)
-    };
 
     if !plain.is_empty() {
-        let rendered: Vec<String> = plain.into_iter().map(paint_flag).collect();
-        out.push_str(&format!(
-            "  {}          {}\n",
-            style.paint("1", "USE:"),
-            rendered.join(" ")
-        ));
+        render_group("USE:", "          ", &plain, out);
     }
     for (var, entries) in groups {
-        if verbosity != Verbosity::Verbose && hidden.contains(var) {
+        if !verbose && hidden.contains(var) {
             continue;
         }
-        let rendered: Vec<String> = entries.into_iter().map(paint_flag).collect();
-        out.push_str(&format!(
-            "  {}  {}\n",
-            style.paint("1", &format!("{var}:")),
-            rendered.join(" ")
-        ));
+        render_group(&format!("{var}:"), "  ", &entries, out);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::card::{CardAvailable, CardBinpkg, CardInstalled};
     use super::*;
 
     #[test]
-    fn formats_show_card_in_gentoo_ansi_colors() {
-        let card = ShowCard {
+    fn formats_show_card_normal_ansi_and_verbose_use_descriptions() {
+        let card = PkgCard {
             cpn: "sys-apps/ripgrep".into(),
+            repo: "gentoo".into(),
+            in_world: false,
             description: "Fast grep".into(),
             homepage: "https://example.invalid".into(),
             license: "MIT".into(),
-            installed: vec![ShowInstalled {
+            installed: vec![CardInstalled {
                 cpv: "sys-apps/ripgrep-14.1.1".into(),
                 version: "14.1.1".into(),
                 slot: "0".into(),
                 repo: "gentoo".into(),
                 size: 4 * 1024 * 1024,
+                use_flags: Vec::new(),
             }],
             available: vec![
-                ShowAvailable {
+                CardAvailable {
                     cpv: "sys-apps/ripgrep-14.1.1".into(),
                     version: "14.1.1".into(),
                     slot: "0".into(),
+                    base_slot: "0".into(),
                     repo: "gentoo".into(),
                     keywords: "alpha amd64 arm arm64 ppc64 riscv x86".into(),
-                    host_keyword: "stable".into(),
                     badge: " ",
                     badge_color: "32",
                     note: None,
                     installed: true,
                     binpkgs: vec!["local".into()],
                 },
-                ShowAvailable {
+                CardAvailable {
                     cpv: "sys-apps/ripgrep-14.2.0".into(),
                     version: "14.2.0".into(),
                     slot: "0".into(),
+                    base_slot: "0".into(),
                     repo: "gentoo".into(),
                     keywords: "~alpha ~amd64 ~arm64 ~riscv".into(),
-                    host_keyword: "~amd64".into(),
                     badge: "~",
                     badge_color: "33;1",
                     note: Some("testing keyword".into()),
                     installed: false,
                     binpkgs: Vec::new(),
                 },
-                ShowAvailable {
+                CardAvailable {
                     cpv: "sys-apps/ripgrep-9999".into(),
                     version: "9999".into(),
                     slot: "0".into(),
+                    base_slot: "0".into(),
                     repo: "gentoo".into(),
                     keywords: String::new(),
-                    host_keyword: "missing keyword".into(),
                     badge: "*",
                     badge_color: "31;1",
                     note: Some("missing keyword".into()),
@@ -881,7 +668,7 @@ mod tests {
                     binpkgs: Vec::new(),
                 },
             ],
-            binpkgs: vec![ShowBinpkg {
+            binpkgs: vec![CardBinpkg {
                 cpv: "sys-apps/ripgrep-14.1.1".into(),
                 build_id: Some(1),
                 size: Some(2 * 1024 * 1024),
@@ -889,60 +676,58 @@ mod tests {
                 binhost: None,
             }],
             use_flags: vec![
-                ShowUseFlag {
+                CardUseFlag {
                     name: "pcre2".into(),
                     enabled: true,
                     forced: false,
                     masked: false,
+                    description: Some("Use libpcre2 for regex matching".into()),
                 },
-                ShowUseFlag {
+                CardUseFlag {
                     name: "debug".into(),
                     enabled: false,
                     forced: false,
                     masked: true,
+                    description: Some("Enable extra debug codepaths".into()),
                 },
             ],
             use_expand: Vec::new(),
             use_expand_hidden: Vec::new(),
         };
-        let card_ansi = format_show(&card, Verbosity::Normal, Style::new(true));
-        // Gentoo Portage USE palette: red enabled, blue disabled (masked in parens).
-        assert!(card_ansi.contains("\x1b[31;1mpcre2\x1b[0m"), "{card_ansi}");
+        let ansi = format_show(&card, Some("amd64"), Verbosity::Normal, Style::new(true));
+        assert!(ansi.contains("\x1b[31;1mpcre2\x1b[0m"), "{ansi}");
+        assert!(ansi.contains("\x1b[34;1m(-debug)\x1b[0m"), "{ansi}");
+
+        let plain = format_show(&card, Some("amd64"), Verbosity::Normal, Style::new(false));
         assert!(
-            card_ansi.contains("\x1b[34;1m(-debug)\x1b[0m"),
-            "{card_ansi}"
+            plain.contains("[ ] 14.1.1:0::gentoo  (stable) [installed]"),
+            "{plain}"
+        );
+        assert!(!plain.contains("ppc64"), "{plain}");
+        assert!(
+            plain.contains("[~] 14.2.0:0::gentoo  (~amd64) [testing keyword]"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("[*] 9999:0::gentoo  (missing keyword)\n"),
+            "{plain}"
+        );
+        assert!(!plain.contains("Use libpcre2"), "{plain}");
+
+        let verb = format_show(&card, Some("amd64"), Verbosity::Verbose, Style::new(false));
+        assert!(
+            verb.contains("(alpha amd64 arm arm64 ppc64 riscv x86)"),
+            "{verb}"
+        );
+        assert!(
+            verb.contains("    pcre2     Use libpcre2 for regex matching"),
+            "{verb}"
+        );
+        assert!(
+            verb.contains("    (-debug)  Enable extra debug codepaths"),
+            "{verb}"
         );
 
-        // Normal mode compacts multi-arch keywords to host-relevant badges without duplication.
-        let card_plain = format_show(&card, Verbosity::Normal, Style::new(false));
-        assert!(
-            card_plain.contains("[ ] 14.1.1:0::gentoo  (stable) [installed]"),
-            "{card_plain}"
-        );
-        assert!(!card_plain.contains("ppc64"), "{card_plain}");
-        assert!(
-            card_plain.contains("[~] 14.2.0:0::gentoo  (~amd64) [testing keyword]"),
-            "{card_plain}"
-        );
-        assert!(
-            card_plain.contains("[*] 9999:0::gentoo  (missing keyword)\n"),
-            "missing keyword must not duplicate:\n{card_plain}"
-        );
-
-        // `-v` (`Verbosity::Verbose`) shows full raw KEYWORDS list.
-        let card_verb = format_show(&card, Verbosity::Verbose, Style::new(false));
-        assert!(
-            card_verb.contains("(alpha amd64 arm arm64 ppc64 riscv x86)"),
-            "{card_verb}"
-        );
-        assert!(
-            card_verb.contains("(~alpha ~amd64 ~arm64 ~riscv)"),
-            "{card_verb}"
-        );
-    }
-
-    #[test]
-    fn host_keyword_summary_classifies_stable_testing_masked_and_missing() {
         for (kws, masked, want) in [
             ("alpha amd64 arm64", false, "stable"),
             ("alpha amd64 arm64", true, "masked"),

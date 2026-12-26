@@ -266,7 +266,8 @@ fn search_ranks_name_before_description_supports_shorthands_badges_and_json() {
     let tmp = setup_query_fixture("search");
     let root = tmp.0.to_str().unwrap();
 
-    // `mortis search grep` matches ripgrep by name FIRST, then mortis-bin by description SECOND.
+    // `mortis search grep` matches 2 packages (< 5 -> auto-expanded detailed cards):
+    // ripgrep by name FIRST, then mortis-bin by description SECOND.
     let out = run(&["search", "--config-root", root, "--root", root, "grep"]);
     assert_eq!(
         out.status.code(),
@@ -283,9 +284,32 @@ fn search_ranks_name_before_description_supports_shorthands_badges_and_json() {
         rip_pos < mort_pos,
         "name match must precede description match:\n{text}"
     );
-    assert!(text.contains("[installed 14.1.1]"), "{text}");
-    assert!(text.contains("[bin]"), "{text}");
+    assert!(text.contains("[@world]"), "{text}");
+    assert!(text.contains("Installed:    14.1.1:0::gentoo"), "{text}");
+    assert!(text.contains("slot 0: *14.1.1 [bin]  ~14.2.0"), "{text}");
     assert!(text.contains("Search tool combining ag"), "{text}");
+
+    // `--compact` keeps the concise 2-line layout with `[installed X]` and `[bin]`.
+    let compact = run(&[
+        "search",
+        "--compact",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "grep",
+    ]);
+    assert_eq!(compact.status.code(), Some(0));
+    let compact_text = String::from_utf8_lossy(&compact.stdout);
+    assert!(
+        compact_text.contains("[installed 14.1.1]"),
+        "{compact_text}"
+    );
+    assert!(compact_text.contains("[bin]"), "{compact_text}");
+    assert!(
+        compact_text.contains("Search tool combining ag"),
+        "{compact_text}"
+    );
 
     // `-s` matches names only (excludes description-only hit `mortis-bin`), while `-S` includes it.
     let name_only = run(&["-s", "-q", "--config-root", root, "--root", root, "grep"]);

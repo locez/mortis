@@ -38,25 +38,18 @@ pub(crate) struct SearchArgs {
     /// Restrict results to installed VDB packages only (`-I` / `--installed`).
     pub(crate) installed_only: bool,
     /// Restrict results to installed packages with newer versions available (`-u` / `--upgradable`).
-    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
     pub(crate) upgradable: bool,
     /// Restrict results to packages in a specific repository (`-r` / `--repo <NAME>`).
-    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
     pub(crate) repo: Option<String>,
     /// Restrict results to non-main (overlay) repositories (`--overlay`).
-    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
     pub(crate) overlay_only: bool,
     /// Restrict results to packages in `@world` (`--world`).
-    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
     pub(crate) world_only: bool,
     /// Restrict results to packages declaring a USE flag (`-U` / `--use <FLAG>`).
-    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
     pub(crate) use_flag: Option<String>,
     /// Require exact package name match (`-e` / `--exact`).
-    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
     pub(crate) exact: bool,
     /// Compact single-line-per-package output (`--compact`).
-    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
     pub(crate) compact: bool,
     /// Emit structured JSON on stdout (`--json`).
     pub(crate) json: bool,
