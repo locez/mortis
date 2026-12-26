@@ -8,16 +8,18 @@
 //! - Blocking `protect-owned` collision abort before `pkg_preinst`
 //! - Standalone `unmerge` with hooks, modified config preservation, and VDB removal
 
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use flate2::Compression as GzLevel;
 use flate2::write::GzEncoder;
 use mortis_merge::elf::PreservedLibRegistry;
+use mortis_merge::protect::ConfMem;
 use mortis_merge::{
     BinpkgMergeInput, LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeFeatures,
     PhaseKind, PhaseRequest, StagedMergeInput,
@@ -794,4 +796,104 @@ fn source_postinst_prefers_existing_repo_ebuild_and_falls_back_to_vdb() {
         hook.calls().last().unwrap().ebuild_path.as_ref(),
         Some(&vdb_ebuild)
     );
+}
+
+#[test]
+fn unmerge_prunes_stale_confmem_and_preserves_surviving_or_replaced_entries() {
+    let tmp = TempDir::new("unmerge-confmem");
+    let (cfg, hook) = (make_config(&tmp.0), RecordingHook::default());
+    let eng = MergeEngine::new(&cfg, &hook);
+    let cm_path = cfg.eroot.join("var/lib/portage/config");
+    let m = |cpv, files: &[(&str, u32, &[u8])]| {
+        merge_staged_one(&eng, &tmp.0, cpv, "0", "-", files).unwrap()
+    };
+
+    // 1. Unmerging when var/lib/portage/config does not exist must not create it.
+    m("app-misc/nocfg-1.0", &[("/usr/bin/nocfg", 0o755, b"bin\n")]);
+    eng.unmerge("app-misc/nocfg-1.0", "prune").unwrap();
+    assert!(!cm_path.exists());
+
+    // 2. Populate ConfMem entries for two protected configs in `rem` and one in `keep`.
+    m(
+        "app-misc/rem-1.0",
+        &[
+            ("/etc/rem.conf", 0o644, b"rem-v1\n"),
+            ("/etc/rem-drop.conf", 0o644, b"drop-v1\n"),
+        ],
+    );
+    m("app-misc/keep-1.0", &[("/etc/keep.conf", 0o644, b"k1\n")]);
+    fs::write(cfg.root.join("etc/rem.conf"), b"user-rem\n").unwrap();
+    fs::write(cfg.root.join("etc/rem-drop.conf"), b"user-drop\n").unwrap();
+    fs::write(cfg.root.join("etc/keep.conf"), b"user-keep\n").unwrap();
+
+    // Reinstall rem-1.0 with new content so both paths enter ConfMem; upgrade keep -> 2.0.
+    m(
+        "app-misc/rem-1.0",
+        &[
+            ("/etc/rem.conf", 0o644, b"rem-v1b\n"),
+            ("/etc/rem-drop.conf", 0o644, b"drop-v1b\n"),
+        ],
+    );
+    m("app-misc/keep-2.0", &[("/etc/keep.conf", 0o644, b"k2\n")]);
+    let cm_before_up = ConfMem::load(&cm_path).unwrap();
+    assert!(cm_before_up.entries.contains_key("/etc/rem.conf"));
+    assert!(cm_before_up.entries.contains_key("/etc/rem-drop.conf"));
+    let keep_md5 = cm_before_up.entries["/etc/keep.conf"].clone();
+
+    // 3. Upgrade rem-1.0 -> rem-2.0 keeping /etc/rem.conf and dropping /etc/rem-drop.conf:
+    //    replacement preserves /etc/rem.conf's new ConfMem hash and prunes /etc/rem-drop.conf.
+    m("app-misc/rem-2.0", &[("/etc/rem.conf", 0o644, b"rem-v2\n")]);
+    let cm_after_up = ConfMem::load(&cm_path).unwrap();
+    assert_ne!(
+        cm_after_up.entries.get("/etc/rem.conf"),
+        cm_before_up.entries.get("/etc/rem.conf"),
+        "upgrade must record replacement version's new confmem digest"
+    );
+    let rem_v2_md5 = cm_after_up.entries["/etc/rem.conf"].clone();
+    assert!(!cm_after_up.entries.contains_key("/etc/rem-drop.conf"));
+    assert_eq!(
+        fs::read(cfg.root.join("etc/rem-drop.conf")).unwrap(),
+        b"user-drop\n"
+    );
+
+    // Same-CPV reinstall of rem-2.0 must keep its ConfMem entry and deduplicate.
+    let re = m("app-misc/rem-2.0", &[("/etc/rem.conf", 0o644, b"rem-v2\n")]);
+    assert!(re.protected_files.is_empty());
+    assert_eq!(
+        ConfMem::load(&cm_path)
+            .unwrap()
+            .entries
+            .get("/etc/rem.conf"),
+        Some(&rem_v2_md5)
+    );
+
+    // 4. Unmerging an unrelated package with no ConfMem matches must not rewrite mtime.
+    m("app-misc/other-1.0", &[("/usr/bin/other", 0o755, b"x\n")]);
+    let sentinel_mtime = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    File::options()
+        .write(true)
+        .open(&cm_path)
+        .unwrap()
+        .set_modified(sentinel_mtime)
+        .unwrap();
+    eng.unmerge("app-misc/other-1.0", "prune").unwrap();
+    assert_eq!(
+        fs::metadata(&cm_path).unwrap().modified().unwrap(),
+        sentinel_mtime
+    );
+
+    // 5. Standalone unmerge of rem-2.0 removes /etc/rem.conf from ConfMem even though
+    //    the modified file stays on disk, while surviving keep-2.0's entry is untouched.
+    let rep = eng.unmerge("app-misc/rem-2.0", "prune").unwrap();
+    let rem_live = cfg.root.join("etc/rem.conf");
+    assert_eq!(fs::read(&rem_live).unwrap(), b"user-rem\n");
+    assert_eq!(rep.preserved_files, vec![rem_live]);
+
+    let cm_after_rem = ConfMem::load(&cm_path).unwrap();
+    assert!(!cm_after_rem.entries.contains_key("/etc/rem.conf"));
+    assert_eq!(cm_after_rem.entries.get("/etc/keep.conf"), Some(&keep_md5));
+
+    // 6. Unmerging the last package clears var/lib/portage/config to empty (Portage parity).
+    eng.unmerge("app-misc/keep-2.0", "prune").unwrap();
+    assert!(ConfMem::load(&cm_path).unwrap().entries.is_empty());
 }

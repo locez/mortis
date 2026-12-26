@@ -107,6 +107,11 @@ impl ConfMem {
         Ok(Self { entries })
     }
 
+    /// Removes `path` from the cache, returning `true` if an entry was present.
+    pub fn remove(&mut self, path: &str) -> bool {
+        self.entries.remove(path).is_some()
+    }
+
     /// Atomically writes `confmem` back to `path` in Portage `writedict` format.
     pub fn store(&self, path: &Path) -> Result<(), MergeError> {
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
