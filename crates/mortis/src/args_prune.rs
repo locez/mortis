@@ -9,7 +9,8 @@ use mortis_plan::DepcleanRequest;
 
 use crate::args::{
     Command, MergeBackend, NativePaths, Output, Verbosity, apply_verbosity_token,
-    match_verbosity_token, opt_yes_no, parse_color, parse_merge_backend, parse_yes_no, set_output,
+    match_verbosity_token, opt_yes_no, parse_color, parse_merge_backend, parse_yes_no,
+    push_filter_atoms, set_output,
 };
 use crate::default_opts::ExplicitFlags;
 use crate::flag_spec::HelpTopic;
@@ -205,6 +206,10 @@ fn takes_separate_value(tok: &str) -> bool {
             | "--root"
             | "--repo-override"
             | "--exclude"
+            | "--usepkg-exclude"
+            | "--usepkg-include"
+            | "--getbinpkg-exclude"
+            | "--getbinpkg-include"
             | "--dynamic-deps"
             | "--merge"
             | "--color"
@@ -215,6 +220,13 @@ fn takes_separate_value(tok: &str) -> bool {
             | "--backtrack"
             | "--load-average"
             | "-l"
+            | "--repo"
+            | "-r"
+            | "--use"
+            | "--solver"
+            | "--plan"
+            | "--distdir"
+            | "--pkgdir"
     )
 }
 
@@ -248,14 +260,7 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                 explicit.dynamic_deps = true;
             }
             Long("exclude") => {
-                let atom = parser
-                    .value()?
-                    .into_string()
-                    .map_err(|_| lexopt::Error::from("--exclude must be valid UTF-8"))?;
-                if atom.is_empty() {
-                    return Err("--exclude requires a non-empty package atom".into());
-                }
-                req.exclude.push(atom);
+                push_filter_atoms(&mut req.exclude, parser.value()?, "exclude")?;
             }
             Long("with-bdeps") => {
                 req.with_bdeps = Some(parse_yes_no(&parser.value()?, "with-bdeps")?);

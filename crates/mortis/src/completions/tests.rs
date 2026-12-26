@@ -14,14 +14,17 @@ fn values(items: &[Candidate]) -> Vec<&str> {
 fn scripts_contain_expected_shell_hooks() {
     assert!(script(Shell::Fish).contains("mortis __complete fish"));
     assert!(script(Shell::Fish).contains(" -f -k -a "));
+    assert!(script(Shell::Fish).contains("test \"$tokens[2]\" = belongs"));
     assert!(script(Shell::Zsh).starts_with("#compdef mortis"));
     assert!(script(Shell::Zsh).contains("mortis __complete zsh"));
     assert!(script(Shell::Zsh).contains("compadd -U -Q -V mortis-prefix"));
     assert!(script(Shell::Zsh).contains("compadd -U -Q -V mortis "));
     assert!(script(Shell::Zsh).contains("if [[ \"${funcstack[1]}\" == \"_mortis\" ]]"));
+    assert!(script(Shell::Zsh).contains("\"${words[2]}\" == \"belongs\""));
     assert!(script(Shell::Bash).contains("complete -F _mortis mortis"));
     assert!(script(Shell::Bash).contains("mortis __complete bash"));
     assert!(script(Shell::Bash).contains("[[ \"$prev\" == \"=\""));
+    assert!(script(Shell::Bash).contains("\"${COMP_WORDS[1]}\" == \"belongs\""));
 }
 
 #[test]
@@ -38,6 +41,10 @@ fn completes_subcommands_flags_option_values_and_shells() {
         "search",
         "why",
         "show",
+        "files",
+        "belongs",
+        "use",
+        "doctor",
         "completions",
     ] {
         assert!(root_vals.contains(&sub), "{root_vals:?}");
@@ -768,6 +775,164 @@ fn completes_sync_repos_and_v04_flags() {
     let nh = complete_words(&vec_s(&["mortis", "resolve", "--no-h"]), None, None);
     assert_eq!(values(&nh), ["--no-hooks"]);
     assert!(complete_words(&vec_s(&["mortis", "sync", "--no-h"]), None, None).is_empty());
+
+    // Top-level `--sync` completes configured repo names just like `mortis sync`.
+    let top_sync = complete_words(&vec_s(&["mortis", "--sync", ""]), Some(&dir), Some(&dir));
+    assert_eq!(values(&top_sync), ["gentoo", "myoverlay"]);
+    let top_sync_flag = complete_words(&vec_s(&["mortis", "--sy"]), None, None);
+    assert_eq!(values(&top_sync_flag), ["--sync"]);
+
+    // Configured repo names complete for `search --repo`/`-r` and top-level `--repo`/`--repo=`.
+    for argv in [
+        vec_s(&["mortis", "search", "--repo", ""]),
+        vec_s(&["mortis", "search", "-r", ""]),
+        vec_s(&["mortis", "search", "--repo", "=", ""]),
+        vec_s(&["mortis", "--repo", ""]),
+    ] {
+        let hits = complete_words(&argv, Some(&dir), Some(&dir));
+        assert_eq!(values(&hits), ["gentoo", "myoverlay"], "{argv:?}");
+    }
+    let repo_eq = complete_words(&vec_s(&["mortis", "--repo=my"]), Some(&dir), Some(&dir));
+    assert_eq!(values(&repo_eq), ["--repo=myoverlay"]);
+    let search_repo_eq = complete_words(
+        &vec_s(&["mortis", "search", "--repo=g"]),
+        Some(&dir),
+        Some(&dir),
+    );
+    assert_eq!(values(&search_repo_eq), ["--repo=gentoo"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn completes_new_subcommands_triggers_vdb_and_filter_atoms() {
+    let dir = std::env::temp_dir().join(format!("mortis-comp-stage2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let repos_dir = dir.join("etc/portage/repos.conf");
+    let repo_a = dir.join("repos/gentoo");
+    let vdb = dir.join("var/db/pkg");
+    fs::create_dir_all(&repos_dir).unwrap();
+    fs::write(
+        repos_dir.join("repos.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = gentoo\n[gentoo]\nlocation = {}\n",
+            repo_a.display()
+        ),
+    )
+    .unwrap();
+    for p in [
+        repo_a.join("sys-apps/ripgrep"),
+        repo_a.join("app-i18n/opencc"),
+        vdb.join("sys-apps/ripgrep-14.1.1"),
+    ] {
+        fs::create_dir_all(p).unwrap();
+    }
+
+    // `files` and top-level `-I` / `--upgradable` complete VDB-only (never uninstalled opencc).
+    for argv in [
+        vec_s(&["mortis", "files", ""]),
+        vec_s(&["mortis", "-I", ""]),
+        vec_s(&["mortis", "-Iu", ""]),
+        vec_s(&["mortis", "--upgradable", ""]),
+        vec_s(&["mortis", "search", "-I", ""]),
+        vec_s(&["mortis", "search", "-u", ""]),
+    ] {
+        let hits = complete_words(&argv, Some(&dir), Some(&dir));
+        assert_eq!(values(&hits), ["sys-apps/ripgrep"], "{argv:?}");
+    }
+
+    // `belongs`, `use`, `doctor` never emit package atoms or `@sets`; flags still complete.
+    for sub in ["belongs", "use", "doctor"] {
+        assert!(
+            complete_words(&vec_s(&["mortis", sub, ""]), Some(&dir), Some(&dir)).is_empty(),
+            "{sub} should not emit package atoms"
+        );
+        assert!(
+            complete_words(&vec_s(&["mortis", sub, "@"]), Some(&dir), Some(&dir)).is_empty(),
+            "{sub} should not emit @sets"
+        );
+    }
+    assert!(
+        complete_words(&vec_s(&["mortis", "belongs", "--repo-o"]), None, None).is_empty(),
+        "belongs is VDB-only (no --repo-override)"
+    );
+    assert_eq!(
+        values(&complete_words(
+            &vec_s(&["mortis", "use", "--repo-o"]),
+            None,
+            None
+        )),
+        ["--repo-override"]
+    );
+    assert_eq!(
+        values(&complete_words(
+            &vec_s(&["mortis", "doctor", "--repo-o"]),
+            None,
+            None
+        )),
+        ["--repo-override"]
+    );
+
+    // Top-level triggers `-f`, `-I`, `--upgradable`, `--overlay`, `--repo` complete at root.
+    assert_eq!(
+        values(&complete_words(&vec_s(&["mortis", "-f"]), None, None)),
+        ["-f"]
+    );
+    assert_eq!(
+        values(&complete_words(&vec_s(&["mortis", "--fetch"]), None, None)),
+        ["--fetch-jobs", "--fetchonly"]
+    );
+    assert_eq!(
+        values(&complete_words(&vec_s(&["mortis", "-I"]), None, None)),
+        ["-I"]
+    );
+    assert_eq!(
+        values(&complete_words(&vec_s(&["mortis", "--upg"]), None, None)),
+        ["--upgradable"]
+    );
+    assert_eq!(
+        values(&complete_words(&vec_s(&["mortis", "--ov"]), None, None)),
+        ["--overlay"]
+    );
+    assert_eq!(
+        values(&complete_words(&vec_s(&["mortis", "--rep"]), None, None)),
+        ["--repo", "--repo-override"]
+    );
+
+    // Exclude/include atom completions work across weave, resolve, fetch, and `-f`.
+    for flag in [
+        "--exclude",
+        "--usepkg-exclude",
+        "--usepkg-include",
+        "--getbinpkg-exclude",
+        "--getbinpkg-include",
+    ] {
+        for base in [
+            vec!["mortis", "weave", flag, "open"],
+            vec!["mortis", "resolve", flag, "open"],
+            vec!["mortis", "fetch", flag, "open"],
+            vec!["mortis", "-f", flag, "open"],
+            vec!["mortis", "weave", flag, "=", "open"],
+        ] {
+            let hits = complete_words(&vec_s(&base), Some(&dir), Some(&dir));
+            assert_eq!(values(&hits), ["app-i18n/opencc"], "{base:?}");
+        }
+        let inline = format!("{flag}=open");
+        let hits = complete_words(
+            &vec_s(&["mortis", "weave", &inline]),
+            Some(&dir),
+            Some(&dir),
+        );
+        assert_eq!(values(&hits), [format!("{flag}=app-i18n/opencc").as_str()]);
+    }
+    assert_eq!(
+        values(&complete_words(
+            &vec_s(&["mortis", "weave", "--usepkg-exclude-live="]),
+            None,
+            None,
+        )),
+        ["--usepkg-exclude-live=y", "--usepkg-exclude-live=n"]
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

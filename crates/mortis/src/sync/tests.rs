@@ -533,6 +533,7 @@ fn dashboard_summary_plain_mode_has_zero_escapes_and_json_roundtrips() {
         ],
         elapsed_ms: 1600,
         warnings: vec!["config notice".into()],
+        diff: None,
     };
 
     let empty_notes = SyncVerboseNotes::default();

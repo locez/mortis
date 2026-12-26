@@ -204,6 +204,7 @@ pub(crate) fn build_dry_run_report(
         repos,
         elapsed_ms,
         warnings,
+        diff: None,
     }
 }
 
@@ -303,6 +304,7 @@ pub(crate) fn run_sync_inner(
 /// Outcome returned by [`execute_sync`] (used by tests to inspect `SyncReport`
 /// directly as well as by [`run_sync_inner`]).
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // SyncReport includes optional SyncDiffSummary
 pub(crate) enum SyncRunOutcome {
     /// Completed normally (with zero or more failed repos or global postsync failures).
     Completed {
@@ -393,6 +395,7 @@ pub(crate) fn execute_sync(
                 repos: Vec::new(),
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 warnings,
+                diff: None,
             },
             global_postsync_failures: Vec::new(),
             verbose_notes: SyncVerboseNotes::default(),
@@ -424,6 +427,7 @@ pub(crate) fn execute_sync(
                     repos,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     warnings,
+                    diff: None,
                 },
                 global_postsync_failures,
                 verbose_notes: SyncVerboseNotes {

@@ -1,11 +1,13 @@
-//! Argument parsing for `mortis sync [OPTIONS] [repos...]`.
+//! Argument parsing for `mortis sync [OPTIONS] [repos...]` and top-level
+//! `mortis --sync [OPTIONS] [repos...]`.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use mortis_solver::SolverConfig;
 
-use crate::args::prune::UNMERGE_REFUSED;
+use crate::args::prune::{FlagTokenScanner, ScannedToken, UNMERGE_REFUSED};
 use crate::args::{
     Command, NativePaths, Verbosity, apply_verbosity_token, match_verbosity_token, opt_jobs,
     parse_color, parse_repo_override,
@@ -14,6 +16,94 @@ use crate::default_opts::ExplicitFlags;
 use crate::flag_spec::HelpTopic;
 use crate::output::ColorChoice;
 use crate::sync::{DEFAULT_SYNC_JOBS, SyncOptions};
+
+/// True if top-level tokens contain standalone `--sync` before `--` and NO
+/// weave-only flags (`-u`/`-D`/`-N`/`-U`/`-a`/`-y`/`-k`/`-g`/`-K`/`-G`/`-1`/
+/// `-e`/`-n`/`-l`/`--autounmask-*`, etc.).
+pub(crate) fn has_standalone_sync(tokens: &[OsString]) -> bool {
+    scan_standalone_sync(tokens.iter().map(|s| s.to_str()))
+}
+
+/// String-slice variant shared with `completions` for top-level `--sync`.
+pub(crate) fn has_standalone_sync_str(tokens: &[String]) -> bool {
+    scan_standalone_sync(tokens.iter().map(|s| Some(s.as_str())))
+}
+
+fn scan_standalone_sync<'a>(tokens: impl IntoIterator<Item = Option<&'a str>>) -> bool {
+    let mut scanner = FlagTokenScanner::default();
+    let mut saw_sync = false;
+    for raw in tokens {
+        match scanner.classify(raw) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag => {
+                let Some(tok) = raw else { continue };
+                if tok == "--sync" {
+                    saw_sync = true;
+                } else if is_weave_only_tok(tok) {
+                    return false;
+                }
+            }
+            ScannedToken::FlagValue | ScannedToken::Positional => {}
+        }
+    }
+    saw_sync
+}
+
+fn is_weave_only_tok(tok: &str) -> bool {
+    if let Some(long) = tok.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(n, _)| n);
+        return name.starts_with("autounmask-")
+            || matches!(
+                name,
+                "update"
+                    | "deep"
+                    | "newuse"
+                    | "changed-use"
+                    | "ask"
+                    | "yes"
+                    | "usepkg"
+                    | "getbinpkg"
+                    | "usepkgonly"
+                    | "getbinpkgonly"
+                    | "oneshot"
+                    | "emptytree"
+                    | "noreplace"
+                    | "changed-slot"
+                    | "with-bdeps"
+                    | "dynamic-deps"
+                    | "binpkg-respect-use"
+                    | "rebuilt-binaries"
+                    | "binpkg-changed-deps"
+                    | "exclude"
+                    | "usepkg-exclude"
+                    | "usepkg-include"
+                    | "getbinpkg-exclude"
+                    | "getbinpkg-include"
+                    | "usepkg-exclude-live"
+                    | "keep-going"
+                    | "merge"
+                    | "fetch-jobs"
+                    | "per-host"
+                    | "load-average"
+            );
+    }
+    if let Some(cluster) = tok.strip_prefix('-')
+        && !cluster.starts_with('-')
+    {
+        for ch in cluster.chars() {
+            if matches!(
+                ch,
+                'u' | 'D' | 'N' | 'U' | 'a' | 'y' | 'k' | 'g' | 'K' | 'G' | '1' | 'e' | 'n' | 'l'
+            ) {
+                return true;
+            }
+            if ch == 'j' {
+                return false;
+            }
+        }
+    }
+    false
+}
 
 /// `mortis sync [OPTIONS] [repos...]` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +160,7 @@ pub(crate) fn parse_sync(mut parser: lexopt::Parser) -> Result<Command, lexopt::
             }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
+            Long("sync") => {}
             Short('p') | Long("pretend") | Long("dry-run") => {
                 dry_run = true;
                 explicit.dry_run = true;

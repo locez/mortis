@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use lexopt::prelude::*;
 
-use crate::args::prune::{UNMERGE_REFUSED, scan_flag};
+use crate::args::prune::{FlagTokenScanner, ScannedToken, UNMERGE_REFUSED};
 use crate::args::{
     Command, NativePaths, Verbosity, apply_verbosity_token, match_verbosity_token, parse_color,
     parse_repo_override,
@@ -26,17 +26,38 @@ pub(crate) enum SearchScope {
     NameOnly,
 }
 
-/// `mortis search` / `-s` / `-S` options.
+/// `mortis search` / `-s` / `-S` / `-I` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SearchArgs {
     /// Explicit path and repository overrides.
     pub(crate) paths: NativePaths,
     /// Query tokens.
     pub(crate) queries: Vec<String>,
-    /// Name-only (`-s`) vs name + description (`search` / `-S`).
+    /// Name-only (`-s` / top-level `-I`) vs name + description (`search` / `-S`).
     pub(crate) scope: SearchScope,
-    /// Restrict results to installed VDB packages only (`--installed`).
+    /// Restrict results to installed VDB packages only (`-I` / `--installed`).
     pub(crate) installed_only: bool,
+    /// Restrict results to installed packages with newer versions available (`-u` / `--upgradable`).
+    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
+    pub(crate) upgradable: bool,
+    /// Restrict results to packages in a specific repository (`-r` / `--repo <NAME>`).
+    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
+    pub(crate) repo: Option<String>,
+    /// Restrict results to non-main (overlay) repositories (`--overlay`).
+    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
+    pub(crate) overlay_only: bool,
+    /// Restrict results to packages in `@world` (`--world`).
+    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
+    pub(crate) world_only: bool,
+    /// Restrict results to packages declaring a USE flag (`-U` / `--use <FLAG>`).
+    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
+    pub(crate) use_flag: Option<String>,
+    /// Require exact package name match (`-e` / `--exact`).
+    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
+    pub(crate) exact: bool,
+    /// Compact single-line-per-package output (`--compact`).
+    #[allow(dead_code)] // Consumed by Stage 3 search-ui.
+    pub(crate) compact: bool,
     /// Emit structured JSON on stdout (`--json`).
     pub(crate) json: bool,
     /// Human output verbosity (`-q` prints `cat/pkg` one per line).
@@ -81,35 +102,79 @@ pub(crate) struct ShowArgs {
     pub(crate) explicit: ExplicitFlags,
 }
 
-/// True if top-level emerge-style tokens specify `-s`, `-S`, `--search`, or
-/// `--searchdesc` before any `--` separator.
-pub(crate) fn has_search_flag(tokens: &[OsString]) -> bool {
-    scan_flag(tokens.iter().map(|s| s.to_str()), is_search_tok)
+/// Returns the default [`SearchScope`] if top-level tokens contain a search
+/// trigger before `--` (`-s`/`-S`/`--search`/`--searchdesc`, `-I`/`--installed`,
+/// `--upgradable`, `--overlay`, or exact `--repo` / `--repo=...`, never
+/// matching `--repo-override`).
+pub(crate) fn top_level_search_scope(tokens: &[OsString]) -> Option<SearchScope> {
+    scan_top_level_search(tokens.iter().map(|s| s.to_str()))
 }
 
-/// String-slice variant shared with `completions` for top-level `-s`/`-S`.
-pub(crate) fn has_search_flag_str(tokens: &[String]) -> bool {
-    scan_flag(tokens.iter().map(|s| Some(s.as_str())), is_search_tok)
+/// True if top-level tokens trigger search mode before `--`.
+pub(crate) fn has_top_level_search_trigger(tokens: &[OsString]) -> bool {
+    top_level_search_scope(tokens).is_some()
 }
 
-fn is_search_tok(tok: &str) -> bool {
-    if matches!(tok, "--search" | "--searchdesc") {
-        return true;
-    }
-    tok.strip_prefix('-')
-        .is_some_and(|c| !c.starts_with('-') && !c.is_empty() && short_cluster_has_search(c))
+/// String-slice variant shared with `completions` for top-level search triggers.
+pub(crate) fn has_top_level_search_trigger_str(tokens: &[String]) -> bool {
+    scan_top_level_search(tokens.iter().map(|s| Some(s.as_str()))).is_some()
 }
 
-fn short_cluster_has_search(cluster: &str) -> bool {
-    for ch in cluster.chars() {
-        if matches!(ch, 's' | 'S') {
-            return true;
+fn scan_top_level_search<'a>(
+    tokens: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<SearchScope> {
+    let mut scanner = FlagTokenScanner::default();
+    let mut triggered = false;
+    let mut saw_desc = false;
+    let mut saw_name_only = false;
+    for raw in tokens {
+        match scanner.classify(raw) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag => {
+                let Some(tok) = raw else { continue };
+                if tok == "--searchdesc" {
+                    triggered = true;
+                    saw_desc = true;
+                } else if matches!(tok, "--search" | "--installed") {
+                    triggered = true;
+                    saw_name_only = true;
+                } else if matches!(tok, "--upgradable" | "--overlay" | "--repo")
+                    || tok.starts_with("--repo=")
+                {
+                    triggered = true;
+                } else if let Some(cluster) = tok.strip_prefix('-')
+                    && !cluster.starts_with('-')
+                    && !cluster.is_empty()
+                {
+                    for ch in cluster.chars() {
+                        match ch {
+                            'S' => {
+                                triggered = true;
+                                saw_desc = true;
+                            }
+                            's' | 'I' => {
+                                triggered = true;
+                                saw_name_only = true;
+                            }
+                            'j' | 'l' => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ScannedToken::FlagValue | ScannedToken::Positional => {}
         }
-        if matches!(ch, 'j' | 'l') {
-            return false;
-        }
     }
-    false
+    if !triggered {
+        return None;
+    }
+    if saw_desc {
+        Some(SearchScope::NameAndDesc)
+    } else if saw_name_only {
+        Some(SearchScope::NameOnly)
+    } else {
+        Some(SearchScope::NameAndDesc)
+    }
 }
 
 pub(crate) fn parse_search(
@@ -120,6 +185,13 @@ pub(crate) fn parse_search(
     let mut queries = Vec::new();
     let mut scope = default_scope;
     let mut installed_only = false;
+    let mut upgradable = false;
+    let mut repo = None;
+    let mut overlay_only = false;
+    let mut world_only = false;
+    let mut use_flag = None;
+    let mut exact = false;
+    let mut compact = false;
     let mut json = false;
     let mut verbosity = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
@@ -134,7 +206,35 @@ pub(crate) fn parse_search(
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Short('s') | Long("search") => scope = SearchScope::NameOnly,
             Short('S') | Long("searchdesc") => scope = SearchScope::NameAndDesc,
-            Long("installed") => installed_only = true,
+            Short('I') | Long("installed") => installed_only = true,
+            Short('u') | Long("upgradable") => {
+                upgradable = true;
+                installed_only = true;
+            }
+            Short('r') | Long("repo") => {
+                let name = parser
+                    .value()?
+                    .into_string()
+                    .map_err(|_| lexopt::Error::from("--repo must be valid UTF-8"))?;
+                if name.is_empty() {
+                    return Err("--repo requires a non-empty repository name".into());
+                }
+                repo = Some(name);
+            }
+            Long("overlay") => overlay_only = true,
+            Long("world") => world_only = true,
+            Short('U') | Long("use") => {
+                let flag = parser
+                    .value()?
+                    .into_string()
+                    .map_err(|_| lexopt::Error::from("--use must be valid UTF-8"))?;
+                if flag.is_empty() {
+                    return Err("--use requires a non-empty USE flag name".into());
+                }
+                use_flag = Some(flag);
+            }
+            Short('e') | Long("exact") => exact = true,
+            Long("compact") => compact = true,
             Long("json") => json = true,
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
             Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
@@ -168,7 +268,13 @@ pub(crate) fn parse_search(
         }
     }
 
-    if queries.is_empty() && !installed_only {
+    let has_filter = installed_only
+        || upgradable
+        || repo.is_some()
+        || overlay_only
+        || world_only
+        || use_flag.is_some();
+    if queries.is_empty() && !has_filter {
         return Err("missing search query (e.g. `mortis search ripgrep`)".into());
     }
     Ok(Command::Search(SearchArgs {
@@ -176,6 +282,13 @@ pub(crate) fn parse_search(
         queries,
         scope,
         installed_only,
+        upgradable,
+        repo,
+        overlay_only,
+        world_only,
+        use_flag,
+        exact,
+        compact,
         json,
         verbosity,
         color,

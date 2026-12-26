@@ -622,8 +622,8 @@ fn query_subcommands_and_emerge_search_shorthands_parse_cleanly() {
 #[test]
 fn help_and_version() {
     use crate::flag_spec::{
-        COMPLETIONS, DESELECT, FETCH, FLAGS, HelpTopic, PRUNE, RESOLVE, SEARCH, SHOW, SUBCOMMANDS,
-        SYNC, UPGRADE, ValueKind, WEAVE, WHY, render_help,
+        BELONGS, COMPLETIONS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, HelpTopic, PRUNE, RESOLVE,
+        SEARCH, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY, render_help,
     };
 
     assert_eq!(
@@ -764,12 +764,12 @@ fn help_and_version() {
         Command::Fetch(_)
     ));
 
-    // Compact top-level help (~30 lines) lists all canonical subcommands & emerge shorthands.
+    // Compact top-level help lists all canonical subcommands & emerge shorthands.
     let top = render_help(None);
     let top_lines = top.lines().count();
     assert!(
-        (22..=38).contains(&top_lines),
-        "top-level help should be ~30 lines, got {top_lines}:\n{top}"
+        (22..=44).contains(&top_lines),
+        "top-level help should stay compact, got {top_lines}:\n{top}"
     );
     for sub in SUBCOMMANDS {
         assert!(top.contains(sub.name), "top help missing {}", sub.name);
@@ -800,7 +800,9 @@ fn help_and_version() {
     assert!(render_help(Some(HelpTopic::Prune)).contains("--exclude"));
     assert!(top.contains("-pc / -ac"));
     assert!(top.contains("--deselect <atoms...>"));
-    assert!(top.contains("-s / -S <query...>"));
+    assert!(top.contains("--sync [repos...]"));
+    assert!(top.contains("-f / -fuDN <targets>"));
+    assert!(top.contains("-s / -S / -I <query>"));
     assert!(render_help(Some(HelpTopic::Deselect)).contains("Usage: mortis --deselect"));
     assert!(!render_help(Some(HelpTopic::Deselect)).contains("--merge"));
     assert!(!render_help(Some(HelpTopic::Resolve)).contains("--ask"));
@@ -822,6 +824,8 @@ fn help_and_version() {
             ValueKind::Num => Some("4"),
             ValueKind::Float => Some("2.5"),
             ValueKind::RepoOverride => Some("gentoo=/tmp/repo"),
+            ValueKind::RepoName => Some("gentoo"),
+            ValueKind::UseFlag => Some("ssl"),
             ValueKind::Atom => Some("app-misc/hello"),
         }
     };
@@ -836,6 +840,10 @@ fn help_and_version() {
         (SEARCH, "search", true),
         (WHY, "why", true),
         (SHOW, "show", true),
+        (FILES, "files", true),
+        (BELONGS, "belongs", true),
+        (USE, "use", true),
+        (DOCTOR, "doctor", false),
         (COMPLETIONS, "completions", false),
     ] {
         for flag in FLAGS.iter().filter(|f| (f.scopes & scope) != 0) {

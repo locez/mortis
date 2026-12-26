@@ -51,6 +51,8 @@ pub(crate) struct ExplicitFlags {
     pub(crate) rebuilt_binaries: bool,
     /// `--binpkg-changed-deps`
     pub(crate) binpkg_changed_deps: bool,
+    /// `--usepkg-exclude-live`
+    pub(crate) usepkg_exclude_live: bool,
     /// `-j` / `--jobs`
     pub(crate) jobs: bool,
     /// `-l` / `--load-average`
@@ -304,6 +306,12 @@ pub(crate) fn replay_prune_defaults(
         if !out.explicit.keep_going {
             out.keep_going = tmp_exec.keep_going;
         }
+        if !tmp_req.exclude.is_empty() {
+            tmp_req
+                .exclude
+                .extend(std::mem::take(&mut out.request.exclude));
+            out.request.exclude = tmp_req.exclude;
+        }
         if effective_dry_run || out.output != Output::Human {
             out.ask = false;
         }
@@ -390,6 +398,35 @@ impl BinpkgLocks {
     }
 }
 
+#[derive(Default)]
+struct InheritedFilters {
+    exclude: Vec<String>,
+    usepkg_exclude: Vec<String>,
+    usepkg_include: Vec<String>,
+    getbinpkg_exclude: Vec<String>,
+    getbinpkg_include: Vec<String>,
+}
+
+fn push_opt_atoms(dst: &mut Vec<String>, inline: Option<&str>, tokens: &[String], idx: &mut usize) {
+    let val = inline.or_else(|| {
+        let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
+        *idx += 1;
+        Some(n.as_str())
+    });
+    if let Some(raw) = val {
+        for tok in raw.split_ascii_whitespace() {
+            dst.push(tok.to_owned());
+        }
+    }
+}
+
+fn prepend_vec(dst: &mut Vec<String>, mut inherited: Vec<String>) {
+    if !inherited.is_empty() {
+        inherited.extend(std::mem::take(dst));
+        *dst = inherited;
+    }
+}
+
 fn apply_tokens(
     tokens: &[String],
     dst: &mut ApplyTargets<'_>,
@@ -397,6 +434,7 @@ fn apply_tokens(
     explicit: &ExplicitFlags,
 ) {
     let locks = BinpkgLocks::from_state(dst.req, explicit);
+    let mut inherited = InheritedFilters::default();
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
@@ -406,7 +444,17 @@ fn apply_tokens(
                 Some((k, v)) => (k, Some(v)),
                 None => (long, None),
             };
-            apply_long(name, inline, tokens, &mut i, dst, output, explicit, locks);
+            apply_long(
+                name,
+                inline,
+                tokens,
+                &mut i,
+                dst,
+                &mut inherited,
+                output,
+                explicit,
+                locks,
+            );
         } else if let Some(cluster) = tok.strip_prefix('-')
             && !cluster.is_empty()
         {
@@ -415,6 +463,11 @@ fn apply_tokens(
         // Stray non-option tokens (e.g. arguments of ignored Portage display
         // options like `--backtrack 30`) are silently skipped.
     }
+    prepend_vec(&mut dst.req.exclude, inherited.exclude);
+    prepend_vec(&mut dst.req.usepkg_exclude, inherited.usepkg_exclude);
+    prepend_vec(&mut dst.req.usepkg_include, inherited.usepkg_include);
+    prepend_vec(&mut dst.req.getbinpkg_exclude, inherited.getbinpkg_exclude);
+    prepend_vec(&mut dst.req.getbinpkg_include, inherited.getbinpkg_include);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,6 +477,7 @@ fn apply_long(
     tokens: &[String],
     idx: &mut usize,
     dst: &mut ApplyTargets<'_>,
+    inherited: &mut InheritedFilters,
     output: Output,
     explicit: &ExplicitFlags,
     locks: BinpkgLocks,
@@ -549,6 +603,22 @@ fn apply_long(
         "binpkg-changed-deps" if !explicit.binpkg_changed_deps => {
             if let Some(on) = next_opt_bool(inline, tokens, idx) {
                 dst.req.binpkg_changed_deps = Some(on);
+            }
+        }
+        "exclude" => push_opt_atoms(&mut inherited.exclude, inline, tokens, idx),
+        "usepkg-exclude" => push_opt_atoms(&mut inherited.usepkg_exclude, inline, tokens, idx),
+        "usepkg-include" => push_opt_atoms(&mut inherited.usepkg_include, inline, tokens, idx),
+        "getbinpkg-exclude" => {
+            push_opt_atoms(&mut inherited.getbinpkg_exclude, inline, tokens, idx);
+        }
+        "getbinpkg-include" => {
+            push_opt_atoms(&mut inherited.getbinpkg_include, inline, tokens, idx);
+        }
+        "usepkg-exclude-live" => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx)
+                && !explicit.usepkg_exclude_live
+            {
+                dst.req.usepkg_exclude_live = Some(on);
             }
         }
         "jobs" => {

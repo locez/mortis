@@ -388,3 +388,89 @@ fn autounmask_inheritance_and_pristine_baseline_idempotent_replay() {
     assert_eq!(pass3.autounmask.continue_mode, AutounmaskContinue::No);
     assert!(pass3.autounmask.license);
 }
+
+#[test]
+fn exclude_include_and_live_filters_inherit_with_portage_prepend_order() {
+    let cfg = cfg_with(
+        "--exclude 'dev-lang/rust sys-kernel/gentoo-sources' --exclude=app-misc/env1 \
+         --usepkg-exclude sys-apps/a --usepkg-include 'dev-libs/b dev-libs/c' \
+         --getbinpkg-exclude=net-misc/d --getbinpkg-include net-misc/e \
+         --usepkg-exclude-live=y",
+    );
+
+    // 1. Weave prepends EMERGE_DEFAULT_OPTS filter atoms before CLI atoms so both apply.
+    let mut b_weave = base_weave();
+    b_weave.request.exclude = vec!["app-misc/cli".into()];
+    b_weave.request.usepkg_exclude = vec!["sys-apps/cli".into()];
+    let w1 = replay_weave_defaults(&b_weave, &cfg, false);
+    assert_eq!(
+        w1.request.exclude,
+        [
+            "dev-lang/rust",
+            "sys-kernel/gentoo-sources",
+            "app-misc/env1",
+            "app-misc/cli",
+        ]
+    );
+    assert_eq!(w1.request.usepkg_exclude, ["sys-apps/a", "sys-apps/cli"]);
+    assert_eq!(w1.request.usepkg_include, ["dev-libs/b", "dev-libs/c"]);
+    assert_eq!(w1.request.getbinpkg_exclude, ["net-misc/d"]);
+    assert_eq!(w1.request.getbinpkg_include, ["net-misc/e"]);
+    assert_eq!(w1.request.usepkg_exclude_live, Some(true));
+
+    // Replaying against untouched pristine baseline stays idempotent (no duplicates).
+    let w2 = replay_weave_defaults(&b_weave, &cfg, false);
+    assert_eq!(w2.request.exclude, w1.request.exclude);
+
+    // 2. Explicit CLI `--usepkg-exclude-live=n` wins over EMERGE_DEFAULT_OPTS.
+    let mut b_live = base_weave();
+    b_live.request.usepkg_exclude_live = Some(false);
+    b_live.explicit.usepkg_exclude_live = true;
+    let w_live = replay_weave_defaults(&b_live, &cfg, false);
+    assert_eq!(w_live.request.usepkg_exclude_live, Some(false));
+
+    // Bare and space-separated `--usepkg-exclude-live` forms in EMERGE_DEFAULT_OPTS.
+    let (r_bare, _, _) = replay_solver_defaults(
+        &ResolveRequest::default(),
+        Verbosity::Normal,
+        ColorChoice::Auto,
+        &ExplicitFlags::default(),
+        &cfg_with("--usepkg-exclude-live"),
+    );
+    assert_eq!(r_bare.usepkg_exclude_live, Some(true));
+    let (r_sp, _, _) = replay_solver_defaults(
+        &ResolveRequest::default(),
+        Verbosity::Normal,
+        ColorChoice::Auto,
+        &ExplicitFlags::default(),
+        &cfg_with("--usepkg-exclude-live n"),
+    );
+    assert_eq!(r_sp.usepkg_exclude_live, Some(false));
+
+    // 3. `--ignore-default-opts` suppresses all inherited filter atoms and live toggle.
+    let mut b_ign = b_weave.clone();
+    b_ign.explicit.ignore_default_opts = true;
+    let w_ign = replay_weave_defaults(&b_ign, &cfg, false);
+    assert_eq!(w_ign.request.exclude, ["app-misc/cli"]);
+    assert_eq!(w_ign.request.usepkg_exclude, ["sys-apps/cli"]);
+    assert!(w_ign.request.usepkg_include.is_empty());
+    assert_eq!(w_ign.request.usepkg_exclude_live, None);
+
+    // 4. Prune inherits `--exclude` from EMERGE_DEFAULT_OPTS prepended before CLI `--exclude`.
+    let mut b_prune = base_prune();
+    b_prune.request.exclude = vec!["app-misc/cli-keep".into()];
+    let p1 = replay_prune_defaults(&b_prune, &cfg, false);
+    assert_eq!(
+        p1.request.exclude,
+        [
+            "dev-lang/rust",
+            "sys-kernel/gentoo-sources",
+            "app-misc/env1",
+            "app-misc/cli-keep",
+        ]
+    );
+    let mut b_prune_ign = b_prune;
+    b_prune_ign.explicit.ignore_default_opts = true;
+    let p_ign = replay_prune_defaults(&b_prune_ign, &cfg, false);
+    assert_eq!(p_ign.request.exclude, ["app-misc/cli-keep"]);
+}

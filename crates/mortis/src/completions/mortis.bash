@@ -43,6 +43,10 @@ _mortis() {
             return 0
             ;;
     esac
+    if (( COMP_CWORD >= 2 )) && [[ "${COMP_WORDS[1]}" == "belongs" && "$cur" != -* && "$prev" != "--color" && "$prev" != "=" ]]; then
+        COMPREPLY=( $(compgen -f -- "$cur") )
+        return 0
+    fi
 
     local -a words
     words=( "${COMP_WORDS[@]:0:COMP_CWORD+1}" )

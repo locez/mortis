@@ -27,6 +27,10 @@ _mortis() {
             return
             ;;
     esac
+    if (( CURRENT >= 3 )) && [[ "${words[2]}" == "belongs" && "$cur" != -* && "$prev" != "--color" && "$prev" != "=" ]]; then
+        _files
+        return
+    fi
 
     local -a normal_vals normal_disp nospace_vals nospace_disp
     local val desc disp

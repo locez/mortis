@@ -15,11 +15,17 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::args::{Shell, has_depclean_flag_str, has_search_flag_str, has_standalone_deselect_str};
-use crate::flag_spec::{
-    self, BOOL_YN_VALUES, COMPLETIONS, DESELECT, FETCH, FLAGS, PRUNE, RESOLVE, SEARCH,
-    SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, ValueKind, WEAVE, WHY,
+use crate::args::prune::{FlagTokenScanner, ScannedToken};
+use crate::args::{
+    Shell, has_depclean_flag_str, has_fetchonly_flag_str, has_standalone_deselect_str,
+    has_standalone_sync_str, has_top_level_search_trigger_str,
 };
+use crate::flag_spec::{
+    self, BELONGS, BOOL_YN_VALUES, COMPLETIONS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, PRUNE,
+    RESOLVE, SEARCH, SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY,
+};
+
+const TOP_LEVEL_FLAG_SCOPE: u32 = WEAVE | PRUNE | DESELECT | SEARCH | SYNC;
 
 /// Single completion candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,11 +108,15 @@ enum Context {
     Search,
     Why,
     Show,
+    Files,
+    Belongs,
+    Use,
+    Doctor,
     Completions,
 }
 
 impl Context {
-    const fn scope(self) -> u16 {
+    const fn scope(self) -> u32 {
         match self {
             Self::Root | Self::Weave => WEAVE,
             Self::Upgrade => UPGRADE,
@@ -118,6 +128,10 @@ impl Context {
             Self::Search => SEARCH,
             Self::Why => WHY,
             Self::Show => SHOW,
+            Self::Files => FILES,
+            Self::Belongs => BELONGS,
+            Self::Use => USE,
+            Self::Doctor => DOCTOR,
             Self::Completions => COMPLETIONS,
         }
     }
@@ -140,6 +154,13 @@ pub(crate) fn complete_words(
 
     let (ctx, sub_args) = detect_context(prev);
     let scope = ctx.scope();
+    let is_top_shorthand = ctx == Context::Root
+        || (ctx == Context::Weave && prev.first().is_some_and(|s| s.starts_with('-')));
+    let lookup_scope = if is_top_shorthand {
+        TOP_LEVEL_FLAG_SCOPE
+    } else {
+        scope
+    };
     let (config_root, root, repo_overrides) = extract_paths(prev, env_config_root, env_root);
 
     // 1. Inline `--opt=val` completion (Fish/Zsh/unbroken Bash token).
@@ -148,7 +169,7 @@ pub(crate) fn complete_words(
     {
         return complete_inline_value(
             ctx,
-            scope,
+            lookup_scope,
             Some(opt),
             long,
             val,
@@ -165,7 +186,7 @@ pub(crate) fn complete_words(
     {
         return complete_inline_value(
             ctx,
-            scope,
+            lookup_scope,
             None,
             long,
             cur,
@@ -177,7 +198,15 @@ pub(crate) fn complete_words(
 
     // 2. Previous token expects a separate value.
     if let Some(last) = prev.last().map(String::as_str)
-        && let Some(vals) = complete_prev_value(scope, last, cur)
+        && let Some(vals) = complete_prev_value(
+            ctx,
+            lookup_scope,
+            last,
+            cur,
+            &config_root,
+            &root,
+            &repo_overrides,
+        )
     {
         return vals;
     }
@@ -186,7 +215,7 @@ pub(crate) fn complete_words(
     match ctx {
         Context::Root => {
             if cur.starts_with('-') {
-                return complete_flags(WEAVE | PRUNE | SEARCH, cur);
+                return complete_root_flags(cur);
             }
             let mut subs: Vec<Candidate> = SUBCOMMANDS
                 .iter()
@@ -216,39 +245,45 @@ pub(crate) fn complete_words(
         | Context::Sync
         | Context::Search
         | Context::Why
-        | Context::Show => {}
+        | Context::Show
+        | Context::Files
+        | Context::Belongs
+        | Context::Use
+        | Context::Doctor => {}
     }
 
     // 4. Flag completion when current token starts with `-`.
-    //    Top-level emerge shorthand (`mortis -a --des<TAB>`) offers prune/deselect/search flags too.
+    //    Top-level emerge shorthand (`mortis -a --des<TAB>`) offers all top-level trigger flags too.
     if cur.starts_with('-') {
-        let flag_scope =
-            if ctx == Context::Weave && prev.first().is_some_and(|s| s.starts_with('-')) {
-                WEAVE | PRUNE | SEARCH
-            } else {
-                scope
-            };
-        return complete_flags(flag_scope, cur);
+        if is_top_shorthand {
+            return complete_root_flags(cur);
+        }
+        return complete_flags(scope, cur);
     }
 
-    // 5. Gentoo `@sets` completion (not for `--deselect`, `why`, `show`, `search`, `sync`).
+    // 5. Gentoo `@sets` completion (only for solver/prune commands).
     if cur.starts_with('@')
-        && !matches!(
+        && matches!(
             ctx,
-            Context::Deselect | Context::Why | Context::Show | Context::Search | Context::Sync
+            Context::Weave | Context::Upgrade | Context::Prune | Context::Resolve | Context::Fetch
         )
     {
         return complete_sets(&config_root, cur);
     }
 
-    // 6. Configured repos for `sync`, `@world` for `--deselect`, VDB-only for
-    //    `prune`/`why`/`search --installed`, installed-prioritized repo atoms for
-    //    `upgrade`/`show`, repo atoms otherwise.
+    // 6. Subcommand-specific positional completion:
+    //    - `sync`: configured repos
+    //    - `--deselect`: `@world`
+    //    - `prune` / `why` / `files` / `search -I|-u|--installed|--upgradable`: VDB-only
+    //    - `belongs` / `use` / `doctor`: defer to shell files (`belongs`) or no package atoms
+    //    - `upgrade` / `show`: installed-prioritized repo atoms
+    //    - others: repo atoms
     match ctx {
         Context::Sync => spec::complete_sync_repos(&config_root, &root, &repo_overrides, cur),
         Context::Deselect => spec::complete_world_atoms(&root, cur),
-        Context::Prune | Context::Why => atoms::complete_vdb_atoms(&root, cur),
-        Context::Search if sub_args.iter().any(|a| a == "--installed") => {
+        Context::Prune | Context::Why | Context::Files => atoms::complete_vdb_atoms(&root, cur),
+        Context::Belongs | Context::Use | Context::Doctor => Vec::new(),
+        Context::Search if search_args_restrict_vdb(sub_args) => {
             atoms::complete_vdb_atoms(&root, cur)
         }
         Context::Upgrade | Context::Show => {
@@ -256,6 +291,34 @@ pub(crate) fn complete_words(
         }
         _ => atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, false),
     }
+}
+
+fn search_args_restrict_vdb(args: &[String]) -> bool {
+    let mut scanner = FlagTokenScanner::default();
+    for tok in args {
+        match scanner.classify(Some(tok.as_str())) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag => {
+                if matches!(tok.as_str(), "--installed" | "--upgradable") {
+                    return true;
+                }
+                if let Some(cluster) = tok.strip_prefix('-')
+                    && !cluster.starts_with('-')
+                {
+                    for ch in cluster.chars() {
+                        if matches!(ch, 'I' | 'u') {
+                            return true;
+                        }
+                        if matches!(ch, 'r' | 'U') {
+                            break;
+                        }
+                    }
+                }
+            }
+            ScannedToken::FlagValue | ScannedToken::Positional => {}
+        }
+    }
+    false
 }
 
 fn detect_context(prev: &[String]) -> (Context, &[String]) {
@@ -272,13 +335,21 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         "search" => (Context::Search, &prev[1..]),
         "why" => (Context::Why, &prev[1..]),
         "show" => (Context::Show, &prev[1..]),
+        "files" => (Context::Files, &prev[1..]),
+        "belongs" => (Context::Belongs, &prev[1..]),
+        "use" => (Context::Use, &prev[1..]),
+        "doctor" => (Context::Doctor, &prev[1..]),
         "completions" => (Context::Completions, &prev[1..]),
         s if s.starts_with('-') => {
             if has_depclean_flag_str(prev) {
                 (Context::Prune, prev)
             } else if has_standalone_deselect_str(prev) {
                 (Context::Deselect, prev)
-            } else if has_search_flag_str(prev) {
+            } else if has_standalone_sync_str(prev) {
+                (Context::Sync, prev)
+            } else if has_fetchonly_flag_str(prev) {
+                (Context::Fetch, prev)
+            } else if has_top_level_search_trigger_str(prev) {
                 (Context::Search, prev)
             } else {
                 (Context::Weave, prev)
@@ -349,10 +420,24 @@ fn push_repo_override(raw: &str, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+fn complete_atom_value(
+    ctx: Context,
+    config_root: &Path,
+    root: &Path,
+    overrides: &[(String, PathBuf)],
+    val: &str,
+) -> Vec<Candidate> {
+    if ctx == Context::Prune {
+        atoms::complete_vdb_atoms(root, val)
+    } else {
+        atoms::complete_repo_atoms(config_root, root, overrides, val, false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn complete_inline_value(
     ctx: Context,
-    scope: u16,
+    scope: u32,
     prefix_opt: Option<&str>,
     long: &str,
     val: &str,
@@ -364,11 +449,17 @@ fn complete_inline_value(
         return Vec::new();
     };
     if spec.value_kind == ValueKind::Atom {
-        let items = if ctx == Context::Prune {
-            atoms::complete_vdb_atoms(root, val)
-        } else {
-            atoms::complete_repo_atoms(config_root, root, overrides, val, false)
+        let items = complete_atom_value(ctx, config_root, root, overrides, val);
+        return match prefix_opt {
+            Some(opt) => items
+                .into_iter()
+                .map(|c| Candidate::new(format!("{opt}={}", c.value), c.desc))
+                .collect(),
+            None => items,
         };
+    }
+    if spec.value_kind == ValueKind::RepoName {
+        let items = spec::complete_sync_repos(config_root, root, overrides, val);
         return match prefix_opt {
             Some(opt) => items
                 .into_iter()
@@ -388,6 +479,8 @@ fn complete_inline_value(
         | ValueKind::OptNum
         | ValueKind::Float
         | ValueKind::RepoOverride
+        | ValueKind::RepoName
+        | ValueKind::UseFlag
         | ValueKind::Atom => return Vec::new(),
     };
     choices
@@ -400,37 +493,64 @@ fn complete_inline_value(
         .collect()
 }
 
-fn complete_prev_value(scope: u16, prev: &str, cur: &str) -> Option<Vec<Candidate>> {
+fn complete_prev_value(
+    ctx: Context,
+    scope: u32,
+    prev: &str,
+    cur: &str,
+    config_root: &Path,
+    root: &Path,
+    overrides: &[(String, PathBuf)],
+) -> Option<Vec<Candidate>> {
     let spec = flag_spec::find_token(scope, prev)?;
     match spec.value_kind {
         ValueKind::Choices(choices) => Some(filter_pairs(choices, cur)),
         ValueKind::BoolYn => Some(filter_pairs(BOOL_YN_VALUES, cur)),
+        ValueKind::RepoName => Some(spec::complete_sync_repos(config_root, root, overrides, cur)),
+        ValueKind::Atom => Some(complete_atom_value(ctx, config_root, root, overrides, cur)),
         ValueKind::Dir
         | ValueKind::File
         | ValueKind::Num
         | ValueKind::Float
-        | ValueKind::RepoOverride => Some(Vec::new()),
-        // `Atom` and optional values fall through so positional targets still complete.
-        ValueKind::None
-        | ValueKind::OptBoolYn
-        | ValueKind::OptChoices(_)
-        | ValueKind::OptNum
-        | ValueKind::Atom => None,
+        | ValueKind::RepoOverride
+        | ValueKind::UseFlag => Some(Vec::new()),
+        // Optional values fall through so positional targets still complete.
+        ValueKind::None | ValueKind::OptBoolYn | ValueKind::OptChoices(_) | ValueKind::OptNum => {
+            None
+        }
     }
 }
 
-fn complete_flags(scope: u16, cur: &str) -> Vec<Candidate> {
+fn insert_flag_spec(map: &mut BTreeMap<String, &'static str>, spec: &flag_spec::FlagSpec) {
+    if let Some(sh) = spec.short {
+        map.entry(format!("-{sh}")).or_insert(spec.help);
+    }
+    let long = if matches!(spec.value_kind, ValueKind::BoolYn | ValueKind::Choices(_)) {
+        format!("--{}=", spec.long)
+    } else {
+        format!("--{}", spec.long)
+    };
+    map.entry(long).or_insert(spec.help);
+}
+
+fn complete_flags(scope: u32, cur: &str) -> Vec<Candidate> {
     let mut map: BTreeMap<String, &'static str> = BTreeMap::new();
     for spec in FLAGS.iter().filter(|f| (f.scopes & scope) != 0) {
-        if let Some(sh) = spec.short {
-            map.insert(format!("-{sh}"), spec.help);
-        }
-        let long = if matches!(spec.value_kind, ValueKind::BoolYn | ValueKind::Choices(_)) {
-            format!("--{}=", spec.long)
-        } else {
-            format!("--{}", spec.long)
-        };
-        map.insert(long, spec.help);
+        insert_flag_spec(&mut map, spec);
+    }
+    map.into_iter()
+        .filter(|(flag, _)| flag.starts_with(cur))
+        .map(|(flag, desc)| Candidate::new(flag, desc))
+        .collect()
+}
+
+fn complete_root_flags(cur: &str) -> Vec<Candidate> {
+    let mut map: BTreeMap<String, &'static str> = BTreeMap::new();
+    for spec in FLAGS
+        .iter()
+        .filter(|f| (f.scopes & TOP_LEVEL_FLAG_SCOPE) != 0 || f.long == "fetchonly")
+    {
+        insert_flag_spec(&mut map, spec);
     }
     map.into_iter()
         .filter(|(flag, _)| flag.starts_with(cur))

@@ -5,7 +5,10 @@
 //! and maps results to exit status. No globals.
 
 mod args;
+mod cmd_doctor;
+mod cmd_files;
 mod cmd_prune;
+mod cmd_use;
 mod cmd_weave;
 mod completions;
 mod default_opts;
@@ -105,6 +108,29 @@ fn main() -> ExitCode {
             let cfg = solver_config(&args.paths);
             query::run_show(args, cfg).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
+        Ok(Command::Files(args)) => {
+            let (json_err, color) = (args.json, args.color);
+            let cfg = solver_config(&args.paths);
+            cmd_files::run_files(args, cfg)
+                .unwrap_or_else(|err| report_error(&err, json_err, color))
+        }
+        Ok(Command::Belongs(args)) => {
+            let (json_err, color) = (args.json, args.color);
+            let cfg = solver_config(&args.paths);
+            cmd_files::run_belongs(args, cfg)
+                .unwrap_or_else(|err| report_error(&err, json_err, color))
+        }
+        Ok(Command::Use(args)) => {
+            let (json_err, color) = (args.json, args.color);
+            let cfg = solver_config(&args.paths);
+            cmd_use::run_use(args, cfg).unwrap_or_else(|err| report_error(&err, json_err, color))
+        }
+        Ok(Command::Doctor(args)) => {
+            let (json_err, color) = (args.json, args.color);
+            let cfg = solver_config(&args.paths);
+            cmd_doctor::run_doctor(args, cfg)
+                .unwrap_or_else(|err| report_error(&err, json_err, color))
+        }
         Ok(Command::Completions(shell)) => completions::print_script(shell),
         Ok(Command::Complete { shell, words }) => completions::run_complete(shell, &words),
         Err(err) => {
@@ -185,6 +211,7 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
         ColdStartOutcome::Ready(ready) => (ready.config, ready.args),
         ColdStartOutcome::Stop(code) => return Ok(code),
     };
+    mortis_solver::validate_resolve_filters(&args.request).map_err(format_plan_error)?;
 
     let mut spin = Spinner::start(
         "Loading repositories...",
@@ -260,7 +287,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             explicit,
         } => {
             let t0 = Instant::now();
-            let baseline_req = request.clone();
+            let baseline_req = (**request).clone();
             let baseline_verbosity = args.verbosity;
             let baseline_color = args.color;
             let cfg = solver_config(paths);
@@ -289,6 +316,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             };
             args.verbosity = verbosity;
             args.color = color;
+            mortis_solver::validate_resolve_filters(&req).map_err(format_plan_error)?;
 
             let spin_ok = args.output == Output::Human
                 && !args.emit_plan

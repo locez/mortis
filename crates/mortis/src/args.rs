@@ -16,8 +16,10 @@
 //! - Top-level emerge muscle memory: `mortis -pvuDN @world`, `mortis -auDNG`,
 //!   `mortis -pc`/`-ac`, `mortis --deselect`, and `mortis -s`/`-S`.
 
+#[path = "args_extra.rs"]
+mod extra;
 #[path = "args_fetch.rs"]
-mod fetch;
+pub(crate) mod fetch;
 #[path = "args_prune.rs"]
 pub(crate) mod prune;
 #[path = "args_query.rs"]
@@ -25,21 +27,26 @@ pub(crate) mod query;
 #[path = "args_sync.rs"]
 pub(crate) mod sync;
 
+pub(crate) use extra::{
+    BelongsArgs, DoctorArgs, FilesArgs, Shell, UseArgs, push_filter_atoms, sniff_color_choice,
+};
+pub(crate) use fetch::has_fetchonly_flag_str;
 pub(crate) use prune::{
     DeselectArgs, PruneArgs, has_depclean_flag_str, has_standalone_deselect_str,
 };
-pub(crate) use query::{SearchArgs, SearchScope, ShowArgs, WhyArgs, has_search_flag_str};
-pub(crate) use sync::SyncArgs;
+pub(crate) use query::{
+    SearchArgs, SearchScope, ShowArgs, WhyArgs, has_top_level_search_trigger_str,
+};
+pub(crate) use sync::{SyncArgs, has_standalone_sync_str};
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use mortis_plan::{ExecOptions, ResolveRequest};
-use mortis_store::fuzzy::suggest;
 
 use crate::default_opts::ExplicitFlags;
-use crate::flag_spec::{HelpTopic, SUBCOMMANDS};
+use crate::flag_spec::HelpTopic;
 use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
 use crate::output::ColorChoice;
 
@@ -109,7 +116,7 @@ pub(crate) enum PlanInput {
         /// Path and repository overrides (merged pre-`--` and post-`--`).
         paths: NativePaths,
         /// Parsed solver request.
-        request: ResolveRequest,
+        request: Box<ResolveRequest>,
         /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
         explicit: ExplicitFlags,
     },
@@ -211,34 +218,12 @@ pub(crate) struct WeaveArgs {
     pub(crate) sync: bool,
 }
 
-/// Supported shells for `mortis completions` and hidden `mortis __complete`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shell {
-    /// Fish shell.
-    Fish,
-    /// Zsh shell.
-    Zsh,
-    /// GNU Bash shell.
-    Bash,
-}
-
-impl Shell {
-    fn parse(raw: &OsStr) -> Result<Self, lexopt::Error> {
-        match raw.to_str() {
-            Some("fish") => Ok(Self::Fish),
-            Some("zsh") => Ok(Self::Zsh),
-            Some("bash") => Ok(Self::Bash),
-            _ => Err("invalid shell: expected fish, zsh, or bash".into()),
-        }
-    }
-}
-
 /// Parsed command.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
-    /// `mortis fetch ...`
+    /// `mortis fetch ...` / `mortis -f ...` / `mortis --fetchonly ...`
     Fetch(FetchArgs),
-    /// `mortis sync ...`
+    /// `mortis sync ...` / `mortis --sync ...`
     Sync(SyncArgs),
     /// `mortis resolve ...`
     Resolve(ResolveArgs),
@@ -248,12 +233,20 @@ pub(crate) enum Command {
     Prune(PruneArgs),
     /// Standalone `mortis --deselect [OPTIONS] <atoms...>`
     Deselect(DeselectArgs),
-    /// `mortis search ...` / `mortis -s ...` / `mortis -S ...`
+    /// `mortis search ...` / `mortis -s` / `-S` / `-I` / `--upgradable` / `--overlay` / `--repo`
     Search(SearchArgs),
     /// `mortis why <pkg>`
     Why(WhyArgs),
     /// `mortis show <pkg>`
     Show(ShowArgs),
+    /// `mortis files <pkg>`
+    Files(FilesArgs),
+    /// `mortis belongs <path...>`
+    Belongs(BelongsArgs),
+    /// `mortis use <flag>`
+    Use(UseArgs),
+    /// `mortis doctor`
+    Doctor(DoctorArgs),
     /// `mortis completions <fish|zsh|bash>`
     Completions(Shell),
     /// Hidden dynamic completion engine: `mortis __complete <shell> [words...]`
@@ -425,95 +418,10 @@ pub(crate) fn set_output(output: &mut Output, wanted: Output) -> Result<(), lexo
     Ok(())
 }
 
-fn looks_like_target(arg: &str) -> bool {
-    if arg.starts_with('@') || arg.starts_with(['=', '<', '>', '~', '!']) {
-        return true;
-    }
-    if let Some((cat, pkg)) = arg.split_once('/') {
-        return !cat.is_empty() && !pkg.is_empty() && !pkg.contains('/');
-    }
-    false
-}
-
-fn unknown_bare_error(first: &OsStr) -> lexopt::Error {
-    let arg = first.to_string_lossy();
-    let subcmds = SUBCOMMANDS.iter().map(|s| s.name);
-    if let Some(best) = suggest(&arg, subcmds, 1).into_iter().next() {
-        return format!("unknown command '{arg}' (did you mean '{best}'?)").into();
-    }
-    if looks_like_target(&arg) {
-        return format!(
-            "unexpected target '{arg}' without a command (did you mean 'mortis weave {arg}'?)"
-        )
-        .into();
-    }
-    format!("unknown command '{arg}'").into()
-}
-
-/// Best-effort scan of raw CLI tokens for the last valid `--color=<val>` /
-/// `--color <val>` flag so `--help` and parse errors honor explicit `--color`
-/// regardless of token order.
-pub(crate) fn sniff_color_choice(raw: &[OsString]) -> ColorChoice {
-    sniff_color_opt(raw).unwrap_or(ColorChoice::Auto)
-}
-
-fn sniff_color_opt(raw: &[OsString]) -> Option<ColorChoice> {
-    let mut choice = None;
-    let mut iter = raw.iter();
-    while let Some(tok) = iter.next() {
-        let Some(s) = tok.to_str() else { continue };
-        if let Some(val) = s.strip_prefix("--color=") {
-            if let Some(parsed) = ColorChoice::parse(val) {
-                choice = Some(parsed);
-            }
-        } else if s == "--color"
-            && let Some(val) = iter.next().and_then(|v| v.to_str())
-            && let Some(parsed) = ColorChoice::parse(val)
-        {
-            choice = Some(parsed);
-        }
-    }
-    choice
-}
-
-/// If `raw` is a top-level help invocation (only `-h`/`--help` and optional
-/// `--color[=VAL]`), returns `Some(Ok(Command::Help(None, color)))` or an
-/// invalid-`--color` error instead of falling through into `parse_weave`.
-fn try_parse_top_level_help(raw: &[OsString]) -> Option<Result<Command, lexopt::Error>> {
-    let mut saw_help = false;
-    let mut color = ColorChoice::Auto;
-    let mut i = 0;
-    while i < raw.len() {
-        let s = raw[i].to_str()?;
-        if s == "-h" || s == "--help" {
-            saw_help = true;
-            i += 1;
-        } else if let Some(val) = s.strip_prefix("--color=") {
-            match parse_color(OsStr::new(val)) {
-                Ok(c) => color = c,
-                Err(e) => return Some(Err(e)),
-            }
-            i += 1;
-        } else if s == "--color" {
-            let Some(val) = raw.get(i + 1) else {
-                return Some(Err("missing argument for option '--color'".into()));
-            };
-            match parse_color(val) {
-                Ok(c) => color = c,
-                Err(e) => return Some(Err(e)),
-            }
-            i += 2;
-        } else {
-            return None;
-        }
-    }
-    saw_help.then_some(Ok(Command::Help(None, color)))
-}
-
 /// Parses `mortis` arguments (without the binary name).
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, lexopt::Error> {
     let raw: Vec<OsString> = args.into_iter().collect();
-    let sniffed = sniff_color_opt(&raw);
+    let sniffed = extra::sniff_color_opt(&raw);
     match parse_inner(raw)? {
         Command::Help(topic, color) => Ok(Command::Help(topic, sniffed.unwrap_or(color))),
         cmd => Ok(cmd),
@@ -524,7 +432,7 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     let Some(first) = raw.first() else {
         return Ok(Command::UsageHelp);
     };
-    if let Some(res) = try_parse_top_level_help(&raw) {
+    if let Some(res) = extra::try_parse_top_level_help(&raw) {
         return res;
     }
     if first == "-h" || first == "--help" {
@@ -563,58 +471,51 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     if first == "show" {
         return query::parse_show(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
+    if first == "files" {
+        return extra::parse_files(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
+    if first == "belongs" {
+        return extra::parse_belongs(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
+    if first == "use" {
+        return extra::parse_use(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
+    if first == "doctor" {
+        return extra::parse_doctor(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
     if first == "completions" {
-        return parse_completions(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+        return extra::parse_completions(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
     if first == "__complete" {
-        return parse_complete(raw.into_iter().skip(1));
+        return extra::parse_complete(raw.into_iter().skip(1));
     }
     if first.to_str().is_some_and(|s| s.starts_with('-')) {
-        // Top-level emerge muscle memory: `-c`/`--depclean` -> `prune`,
-        // standalone `--deselect` -> `deselect`, `-s`/`-S` -> `search`, else -> `weave`.
+        // Top-level emerge/eix muscle memory:
+        // 1. `-c`/`--depclean` -> `prune`
+        // 2. standalone `--deselect` -> `deselect`
+        // 3. standalone `--sync` -> `sync`
+        // 4. `-f`/`--fetchonly` -> `fetch`
+        // 5. search triggers (`-s`/`-S`/`-I`/`--installed`/`--upgradable`/`--overlay`/`--repo`) -> `search`
+        // 6. else -> `weave`
         if prune::has_depclean_flag(&raw) {
             return prune::parse_prune(lexopt::Parser::from_args(raw));
         }
         if prune::has_standalone_deselect(&raw) {
             return prune::parse_deselect(lexopt::Parser::from_args(raw));
         }
-        if query::has_search_flag(&raw) {
-            return query::parse_search(lexopt::Parser::from_args(raw), SearchScope::NameOnly);
+        if sync::has_standalone_sync(&raw) {
+            return sync::parse_sync(lexopt::Parser::from_args(raw));
+        }
+        if fetch::has_fetchonly_flag(&raw) {
+            return fetch::parse_fetch(lexopt::Parser::from_args(raw));
+        }
+        if query::has_top_level_search_trigger(&raw) {
+            let scope = query::top_level_search_scope(&raw).unwrap_or(SearchScope::NameAndDesc);
+            return query::parse_search(lexopt::Parser::from_args(raw), scope);
         }
         return parse_weave(lexopt::Parser::from_args(raw), false);
     }
-    Err(unknown_bare_error(first))
-}
-
-fn parse_completions(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
-    let mut shell = None;
-    let mut color = ColorChoice::Auto;
-    while let Some(arg) = parser.next()? {
-        match arg {
-            Short('h') | Long("help") => {
-                return Ok(Command::Help(Some(HelpTopic::Completions), color));
-            }
-            Short('V') | Long("version") => return Ok(Command::Version),
-            Long("color") => color = parse_color(&parser.value()?)?,
-            Value(val) if shell.is_none() => shell = Some(Shell::parse(&val)?),
-            _ => return Err(arg.unexpected()),
-        }
-    }
-    let Some(shell) = shell else {
-        return Err("missing shell: expected fish, zsh, or bash".into());
-    };
-    Ok(Command::Completions(shell))
-}
-
-fn parse_complete(mut iter: impl Iterator<Item = OsString>) -> Result<Command, lexopt::Error> {
-    let Some(raw_shell) = iter.next() else {
-        return Err("missing shell for __complete: expected fish, zsh, or bash".into());
-    };
-    let shell = Shell::parse(&raw_shell)?;
-    let words = iter
-        .map(|w| w.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    Ok(Command::Complete { shell, words })
+    Err(extra::unknown_bare_error(first))
 }
 
 fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
@@ -860,6 +761,35 @@ pub(crate) fn parse_solver_tokens(
                 req.binpkg_changed_deps = Some(opt_yes_no(&mut parser, "binpkg-changed-deps")?);
                 explicit.binpkg_changed_deps = true;
             }
+            Long("exclude") => {
+                push_filter_atoms(&mut req.exclude, parser.value()?, "exclude")?;
+            }
+            Long("usepkg-exclude") => {
+                push_filter_atoms(&mut req.usepkg_exclude, parser.value()?, "usepkg-exclude")?;
+            }
+            Long("usepkg-include") => {
+                push_filter_atoms(&mut req.usepkg_include, parser.value()?, "usepkg-include")?;
+            }
+            Long("getbinpkg-exclude") => {
+                push_filter_atoms(
+                    &mut req.getbinpkg_exclude,
+                    parser.value()?,
+                    "getbinpkg-exclude",
+                )?;
+            }
+            Long("getbinpkg-include") => {
+                push_filter_atoms(
+                    &mut req.getbinpkg_include,
+                    parser.value()?,
+                    "getbinpkg-include",
+                )?;
+            }
+            Long("usepkg-exclude-live") => {
+                req.usepkg_exclude_live = Some(opt_yes_no(&mut parser, "usepkg-exclude-live")?);
+                explicit.usepkg_exclude_live = true;
+            }
+            Short('f') | Long("fetchonly")
+                if mode == SolverMode::NativeFetch && !started_as_weave => {}
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
             Long("no-hooks") => no_hooks = true,
             Long("sync") if is_weave && started_as_upgrade => sync = true,
@@ -886,8 +816,16 @@ pub(crate) fn parse_solver_tokens(
                 color = parse_color(&parser.value()?)?;
                 explicit.color = true;
             }
-            Long("json") if allow_meta => set_output(&mut output, Output::Json)?,
-            Long("ndjson") if is_weave => set_output(&mut output, Output::Ndjson)?,
+            Long("json")
+                if allow_meta || (mode == SolverMode::NativeFetch && !started_as_weave) =>
+            {
+                set_output(&mut output, Output::Json)?;
+            }
+            Long("ndjson")
+                if is_weave || (mode == SolverMode::NativeFetch && !started_as_weave) =>
+            {
+                set_output(&mut output, Output::Ndjson)?;
+            }
             Short('a') if started_as_weave => {
                 ask = true;
                 explicit.ask = true;
@@ -904,7 +842,13 @@ pub(crate) fn parse_solver_tokens(
                 exec.dry_run = true;
                 explicit.dry_run = true;
             }
-            Short('j') | Long("jobs") if is_weave => {
+            Long("dry-run") if mode == SolverMode::NativeFetch && !started_as_weave => {
+                pretend = true;
+                explicit.dry_run = true;
+            }
+            Short('j') | Long("jobs")
+                if is_weave || (mode == SolverMode::NativeFetch && !started_as_weave) =>
+            {
                 exec.jobs = opt_jobs(&mut parser)?;
                 explicit.jobs = true;
             }

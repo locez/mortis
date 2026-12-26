@@ -1,16 +1,18 @@
-//! Argument parsing for `mortis fetch`.
+//! Argument parsing for `mortis fetch` and top-level `-f` / `--fetchonly`.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use lexopt::prelude::*;
+use mortis_plan::ResolveRequest;
 
 use crate::args::prune::scan_flag;
 use crate::args::{
     Command, FetchArgs, NativePaths, Output, PlanInput, SolverMode, SolverParse, Verbosity,
-    apply_verbosity_token, count, match_verbosity_token, opt_jobs, parse_color,
-    parse_repo_override, parse_solver_tokens, set_output,
+    apply_verbosity_token, count, match_verbosity_token, opt_jobs, opt_yes_no, parse_color,
+    parse_repo_override, parse_solver_tokens, push_filter_atoms, set_output,
 };
+use crate::default_opts::ExplicitFlags;
 use crate::flag_spec::{self, HelpTopic};
 use crate::output::ColorChoice;
 
@@ -76,6 +78,90 @@ fn short_cluster_has_char(cluster: &str, needle: char) -> bool {
     false
 }
 
+/// True if top-level emerge-style tokens contain `-f` (standalone or clustered
+/// like `-fuDN`) or `--fetchonly` before `--`, ignoring `-j`/`-l` value tails.
+pub(crate) fn has_fetchonly_flag(tokens: &[OsString]) -> bool {
+    scan_flag(tokens.iter().map(|s| s.to_str()), is_fetchonly_tok)
+}
+
+/// String-slice variant shared with `completions` for top-level `-f`/`--fetchonly`.
+pub(crate) fn has_fetchonly_flag_str(tokens: &[String]) -> bool {
+    scan_flag(tokens.iter().map(|s| Some(s.as_str())), is_fetchonly_tok)
+}
+
+fn is_fetchonly_tok(tok: &str) -> bool {
+    if tok == "--fetchonly" {
+        return true;
+    }
+    tok.strip_prefix('-')
+        .is_some_and(|c| !c.starts_with('-') && !c.is_empty() && short_cluster_has_char(c, 'f'))
+}
+
+#[derive(Default)]
+struct PreFilters {
+    exclude: Vec<String>,
+    usepkg_exclude: Vec<String>,
+    usepkg_include: Vec<String>,
+    getbinpkg_exclude: Vec<String>,
+    getbinpkg_include: Vec<String>,
+    usepkg_exclude_live: Option<bool>,
+}
+
+impl PreFilters {
+    fn is_empty(&self) -> bool {
+        self.exclude.is_empty()
+            && self.usepkg_exclude.is_empty()
+            && self.usepkg_include.is_empty()
+            && self.getbinpkg_exclude.is_empty()
+            && self.getbinpkg_include.is_empty()
+            && self.usepkg_exclude_live.is_none()
+    }
+
+    fn merge_into(self, req: &mut ResolveRequest, explicit: &mut ExplicitFlags) {
+        fn prepend(dst: &mut Vec<String>, mut pre: Vec<String>) {
+            if !pre.is_empty() {
+                pre.extend(std::mem::take(dst));
+                *dst = pre;
+            }
+        }
+        prepend(&mut req.exclude, self.exclude);
+        prepend(&mut req.usepkg_exclude, self.usepkg_exclude);
+        prepend(&mut req.usepkg_include, self.usepkg_include);
+        prepend(&mut req.getbinpkg_exclude, self.getbinpkg_exclude);
+        prepend(&mut req.getbinpkg_include, self.getbinpkg_include);
+        if !explicit.usepkg_exclude_live && self.usepkg_exclude_live.is_some() {
+            req.usepkg_exclude_live = self.usepkg_exclude_live;
+            explicit.usepkg_exclude_live = true;
+        }
+    }
+
+    fn prepend_probe_args(self, emerge_args: &mut Vec<OsString>) {
+        let mut prefix = Vec::new();
+        for (flag, list) in [
+            ("--exclude", self.exclude),
+            ("--usepkg-exclude", self.usepkg_exclude),
+            ("--usepkg-include", self.usepkg_include),
+            ("--getbinpkg-exclude", self.getbinpkg_exclude),
+            ("--getbinpkg-include", self.getbinpkg_include),
+        ] {
+            for atom in list {
+                prefix.push(OsString::from(format!("{flag}={atom}")));
+            }
+        }
+        if let Some(live) = self.usepkg_exclude_live {
+            prefix.push(OsString::from(if live {
+                "--usepkg-exclude-live=y"
+            } else {
+                "--usepkg-exclude-live=n"
+            }));
+        }
+        if !prefix.is_empty() {
+            prefix.extend(std::mem::take(emerge_args));
+            *emerge_args = prefix;
+        }
+    }
+}
+
 pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut plan_file = None;
     let mut emerge_args = Vec::new();
@@ -86,6 +172,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
     let mut verbosity_explicit = false;
     let mut color_explicit = false;
     let mut repo_overrides = Vec::new();
+    let mut pre_filters = PreFilters::default();
     let mut args = FetchArgs {
         config_root: None,
         root: None,
@@ -118,6 +205,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                 return Ok(Command::Help(Some(HelpTopic::Fetch), args.color));
             }
             Short('V') | Long("version") => return Ok(Command::Version),
+            Short('f') | Long("fetchonly") => {}
             Long("solver") => {
                 let backend = parse_solver_backend(&parser.value()?)?;
                 if solver_explicit && solver != backend {
@@ -146,6 +234,41 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             Long("root") => args.root = Some(parser.value()?.into()),
             Long("repo-override") => {
                 repo_overrides.push(parse_repo_override(parser.value()?)?);
+            }
+            Long("exclude") => {
+                push_filter_atoms(&mut pre_filters.exclude, parser.value()?, "exclude")?;
+            }
+            Long("usepkg-exclude") => {
+                push_filter_atoms(
+                    &mut pre_filters.usepkg_exclude,
+                    parser.value()?,
+                    "usepkg-exclude",
+                )?;
+            }
+            Long("usepkg-include") => {
+                push_filter_atoms(
+                    &mut pre_filters.usepkg_include,
+                    parser.value()?,
+                    "usepkg-include",
+                )?;
+            }
+            Long("getbinpkg-exclude") => {
+                push_filter_atoms(
+                    &mut pre_filters.getbinpkg_exclude,
+                    parser.value()?,
+                    "getbinpkg-exclude",
+                )?;
+            }
+            Long("getbinpkg-include") => {
+                push_filter_atoms(
+                    &mut pre_filters.getbinpkg_include,
+                    parser.value()?,
+                    "getbinpkg-include",
+                )?;
+            }
+            Long("usepkg-exclude-live") => {
+                pre_filters.usepkg_exclude_live =
+                    Some(opt_yes_no(&mut parser, "usepkg-exclude-live")?);
             }
             Long("color") => {
                 args.color = parse_color(&parser.value()?)?;
@@ -176,6 +299,9 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
     if plan_file.is_some() && solver_explicit {
         return Err("--plan cannot be combined with --solver/--native".into());
     }
+    if plan_file.is_some() && !pre_filters.is_empty() {
+        return Err("--plan cannot be combined with package filter options".into());
+    }
     if !repo_overrides.is_empty() && (plan_file.is_some() || solver != SolverBackend::Native) {
         return Err(
             "--repo-override requires native solver (not --plan or --solver=portage)".into(),
@@ -189,6 +315,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             if has_pretend_flag(&emerge_args) {
                 args.dry_run = true;
             }
+            pre_filters.prepend_probe_args(&mut emerge_args);
             if ignore_default_opts {
                 emerge_args.insert(0, OsString::from("--ignore-default-opts"));
             }
@@ -206,6 +333,12 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                     let mut r = *r;
                     args.dry_run |= r.pretend;
                     args.no_hooks |= r.no_hooks;
+                    if r.output != Output::Human {
+                        set_output(&mut args.output, r.output)?;
+                    }
+                    if r.explicit.jobs {
+                        args.jobs = r.exec.jobs;
+                    }
                     if r.explicit.verbosity {
                         args.verbosity = r.verbosity;
                     }
@@ -215,9 +348,10 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                     r.explicit.ignore_default_opts |= ignore_default_opts;
                     r.explicit.verbosity |= verbosity_explicit;
                     r.explicit.color |= color_explicit;
+                    pre_filters.merge_into(&mut r.request, &mut r.explicit);
                     PlanInput::Native {
                         paths: r.paths,
-                        request: r.request,
+                        request: Box::new(r.request),
                         explicit: r.explicit,
                     }
                 }

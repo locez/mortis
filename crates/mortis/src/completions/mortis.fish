@@ -10,6 +10,11 @@ function __mortis_needs_path
             case --config-root --root --distdir --pkgdir --plan
                 return 0
         end
+        if test "$tokens[2]" = belongs; and not string match -qr '^-' -- "$cur"
+            if test "$tokens[-1]" != --color
+                return 0
+            end
+        end
     end
     return 1
 end

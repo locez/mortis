@@ -49,14 +49,22 @@ pub(crate) fn render_help_with(topic: Option<HelpTopic>, style: Style) -> String
             if t == HelpTopic::Fetch {
                 let _ = writeln!(
                     out,
-                    "       {} fetch [OPTIONS] --plan <file.json|->",
+                    "       {} fetch [OPTIONS] --plan <file.json|->\n       {} -f [OPTIONS] <targets...>",
+                    style.paint("1", "mortis"),
+                    style.paint("1", "mortis")
+                );
+            }
+            if t == HelpTopic::Sync {
+                let _ = writeln!(
+                    out,
+                    "       {} --sync [OPTIONS] [repos...]",
                     style.paint("1", "mortis")
                 );
             }
             if t == HelpTopic::Search {
                 let _ = writeln!(
                     out,
-                    "       {} -s / -S [OPTIONS] <query...>",
+                    "       {} -s / -S / -I [OPTIONS] [query...]",
                     style.paint("1", "mortis")
                 );
             }
@@ -110,8 +118,16 @@ fn render_top_level(out: &mut String, style: Style) {
             "Remove atoms from @world without unmerging",
         ),
         (
-            "-s / -S <query...>",
-            "Search package names / names + descriptions",
+            "--sync [repos...]",
+            "Synchronize configured repositories (-> sync)",
+        ),
+        (
+            "-f / -fuDN <targets>",
+            "Prefetch distfiles and binpkgs only (-> fetch)",
+        ),
+        (
+            "-s / -S / -I <query>",
+            "Search names / descriptions / installed VDB",
         ),
     ] {
         let pad = " ".repeat(21usize.saturating_sub(cmd.len()));
@@ -140,7 +156,7 @@ fn render_top_level(out: &mut String, style: Style) {
     ));
 }
 
-fn render_subcommand_tiers(out: &mut String, scope: u16, style: Style) {
+fn render_subcommand_tiers(out: &mut String, scope: u32, style: Style) {
     let common: Vec<&FlagSpec> = FLAGS
         .iter()
         .filter(|f| (f.scopes & scope) != 0 && f.tier == FlagTier::Common)
