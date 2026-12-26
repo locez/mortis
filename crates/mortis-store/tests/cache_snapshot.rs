@@ -1,5 +1,6 @@
-//! Integration tests for the compact binary `md5-cache` repository snapshot
-//! cache (`mortis_store::cache::{load_repos, warm_repo_snapshot}`).
+//! Integration tests for the Format v2 columnar, multi-chunk binary
+//! `md5-cache` repository snapshot cache (`mortis_store::cache::{load_repos,
+//! load_repos_summary, load_repos_for_query, warm_repo_snapshot}`).
 
 mod common;
 
@@ -11,9 +12,12 @@ use std::thread;
 use std::time::Duration;
 
 use common::TempRoot;
-use mortis_pms::Cpv;
-use mortis_store::cache::{RepoIndex, load_repos, warm_repo_snapshot};
+use mortis_pms::{Cpn, Cpv};
+use mortis_store::cache::{
+    RepoIndex, load_repos, load_repos_for_query, load_repos_summary, warm_repo_snapshot,
+};
 use mortis_store::config::{PortageConfig, RepoConfig};
+use mortis_store::fuzzy::suggest_cpns;
 use mortis_store::hooks::is_effective_root;
 
 const NO_CACHE_CHILD_ENV: &str = "MORTIS_TEST_NO_REPO_CACHE_CHILD";
@@ -412,8 +416,101 @@ fn invalidates_on_category_dir_add_delete_and_repo_root_change() {
     );
 }
 
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+}
+
+/// Parses v2 header layout offsets for surgical per-section corruption tests.
+struct V2Layout {
+    version: u32,
+    chunk_count: u32,
+    meta_off: usize,
+    hot_toc_off: usize,
+    cold_toc_off: usize,
+    first_hot_chunk_off: usize,
+    first_cold_chunk_off: usize,
+}
+
+fn parse_v2_layout(bytes: &[u8]) -> V2Layout {
+    assert_eq!(&bytes[0..4], b"MRTS");
+    let version = read_u32_le(bytes, 4);
+    let chunk_count = read_u32_le(bytes, 8);
+    let meta_off = read_u64_le(bytes, 24) as usize;
+    let hot_toc_off = read_u64_le(bytes, 48) as usize;
+    let cold_toc_off = read_u64_le(bytes, 72) as usize;
+    let first_hot_chunk_off = read_u64_le(bytes, hot_toc_off) as usize;
+    let first_cold_chunk_off = read_u64_le(bytes, cold_toc_off) as usize;
+    V2Layout {
+        version,
+        chunk_count,
+        meta_off,
+        hot_toc_off,
+        cold_toc_off,
+        first_hot_chunk_off,
+        first_cold_chunk_off,
+    }
+}
+
+/// Builds a synthetic 56-package multi-category fixture spanning all 16 chunks,
+/// including multi-version CPNs (`1.0-r01`, `2.0`, `10.0`), overlapping
+/// package name prefixes (`item` vs `item-alt`), and a bare name (`shared`)
+/// present in two distinct categories.
+fn build_multi_chunk_fixture(tag: &str) -> SnapshotFixture {
+    let fx = SnapshotFixture::new(tag);
+    for cat_idx in 0..8 {
+        let cat = format!("cat-{cat_idx:02}");
+        for pkg_idx in 0..6 {
+            let pn = format!("pkg{pkg_idx:02}");
+            let content = format!(
+                "EAPI=8\nSLOT=0/{cat_idx}\nKEYWORDS=amd64 ~arm64\n\
+                 IUSE=+feat{pkg_idx} debug\n\
+                 DEPEND=sys-libs/zlib\nRDEPEND=cat-00/pkg00:0=\n\
+                 LICENSE=MIT\nDESCRIPTION=Synthetic {cat}/{pn} summary\n\
+                 HOMEPAGE=https://example.invalid/{cat}/{pn}\n\
+                 DEFINED_PHASES=compile install\n"
+            );
+            fx.tmp.write(
+                &format!("repos/primary/metadata/md5-cache/{cat}/{pn}-1.0"),
+                &content,
+            );
+        }
+    }
+    // Multi-version + prefix-collision CPNs verify `(cpn, cpv)` canonical grouping.
+    for (pf, desc) in [
+        ("item-1.0-r01", "Item rev 01"),
+        ("item-2.0", "Item v2"),
+        ("item-10.0", "Item v10"),
+        ("item-alt-1.0", "Item-alt v1"),
+    ] {
+        fx.tmp.write(
+            &format!("repos/primary/metadata/md5-cache/cat-00/{pf}"),
+            &format!(
+                "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nIUSE=+alpha\n\
+                 DEPEND=dev-libs/openssl\nLICENSE=Apache-2.0\n\
+                 DESCRIPTION={desc}\nHOMEPAGE=https://example.invalid/{pf}\n"
+            ),
+        );
+    }
+    // Bare package name `shared` present in two distant categories (different chunks).
+    for (cat, ver) in [("cat-00", "1.2"), ("cat-07", "3.4")] {
+        fx.tmp.write(
+            &format!("repos/primary/metadata/md5-cache/{cat}/shared-{ver}"),
+            &format!(
+                "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nIUSE=+shared\n\
+                 DEPEND=sys-libs/zlib\nLICENSE=BSD\n\
+                 DESCRIPTION=Shared in {cat}\nHOMEPAGE=https://example.invalid/{cat}/shared\n"
+            ),
+        );
+    }
+    fx
+}
+
 #[test]
-fn corrupt_truncated_and_bitflipped_snapshots_fallback_and_heal() {
+fn corrupt_truncated_v1_and_per_section_bitflips_fallback_and_heal() {
     if is_effective_root() {
         return;
     }
@@ -423,6 +520,8 @@ fn corrupt_truncated_and_bitflipped_snapshots_fallback_and_heal() {
     let _ = load_repos(&cfg).unwrap();
     let snap = fx.single_snapshot();
     let valid_bytes = fs::read(&snap).unwrap();
+    let layout = parse_v2_layout(&valid_bytes);
+    assert_eq!(layout.version, 2);
 
     // Case 1: Truncated snapshot silently falls back to full scan and heals.
     fx.probe_in_place_description("Healed after truncation");
@@ -432,44 +531,228 @@ fn corrupt_truncated_and_bitflipped_snapshots_fallback_and_heal() {
         SnapshotFixture::openssl_desc(&healed1),
         "Healed after truncation"
     );
-    // Subsequent load hits the healed snapshot!
+    // Subsequent load hits the healed v2 snapshot.
     fx.probe_in_place_description("Probe after heal 1");
     assert_eq!(
         SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
         "Healed after truncation"
     );
 
-    // Case 2: Single bit-flip in payload body falls back and heals.
-    let mut flipped_body = fs::read(&snap).unwrap();
-    let mid = flipped_body.len() / 2;
-    flipped_body[mid] ^= 0x80;
-    fs::write(&snap, &flipped_body).unwrap();
-    let healed2 = load_repos(&cfg).unwrap();
+    // Case 2: Old v1 snapshot file (`version = 1`) is rejected cleanly and healed to v2.
+    let mut v1_blob = b"MRTS\x01\x00\x00\x00".to_vec();
+    v1_blob.extend_from_slice(&[0u8; 160]);
+    fs::write(&snap, &v1_blob).unwrap();
+    let healed_v1 = load_repos(&cfg).unwrap();
     assert_eq!(
-        SnapshotFixture::openssl_desc(&healed2),
+        SnapshotFixture::openssl_desc(&healed_v1),
         "Probe after heal 1"
     );
+    assert_eq!(parse_v2_layout(&fs::read(&snap).unwrap()).version, 2);
 
-    // Case 3: Single bit-flip in trailing BLAKE2b-256 checksum falls back and heals.
-    fx.probe_in_place_description("Healed after checksum flip");
-    let mut flipped_cksum = fs::read(&snap).unwrap();
-    let last = flipped_cksum.len() - 1;
-    flipped_cksum[last] ^= 0x01;
-    fs::write(&snap, &flipped_cksum).unwrap();
-    let healed3 = load_repos(&cfg).unwrap();
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&healed3),
-        "Healed after checksum flip"
-    );
+    // Case 3: Single bit-flip in EACH distinct v2 section (header, meta, hot TOC,
+    // cold TOC, hot chunk, cold chunk) is caught by 64-bit checksum and heals.
+    let cases = [
+        ("header", 12usize),
+        ("meta", 0),
+        ("hot_toc", 0),
+        ("cold_toc", 0),
+        ("hot_chunk", 0),
+        ("cold_chunk", 0),
+    ];
+    for (label, fixed_off) in cases {
+        let probe = format!("Healed after {label} flip");
+        fx.probe_in_place_description(&probe);
+        let mut bytes = fs::read(&snap).unwrap();
+        let cur = parse_v2_layout(&bytes);
+        let flip_pos = match label {
+            "header" => fixed_off,
+            "meta" => cur.meta_off,
+            "hot_toc" => cur.hot_toc_off,
+            "cold_toc" => cur.cold_toc_off,
+            "hot_chunk" => cur.first_hot_chunk_off,
+            "cold_chunk" => cur.first_cold_chunk_off,
+            _ => unreachable!(),
+        };
+        bytes[flip_pos] ^= 0x01;
+        fs::write(&snap, &bytes).unwrap();
+        let healed = load_repos(&cfg).unwrap();
+        assert_eq!(
+            SnapshotFixture::openssl_desc(&healed),
+            probe,
+            "bit-flip in {label} (offset {flip_pos}) must fallback and heal"
+        );
+    }
 
     // Case 4: Bad magic bytes fall back and heal.
     fx.probe_in_place_description("Healed after bad magic");
-    fs::write(&snap, b"NOPE\x01\x00\x00\x00garbage").unwrap();
+    fs::write(&snap, b"NOPE\x02\x00\x00\x00garbage").unwrap();
     let healed4 = load_repos(&cfg).unwrap();
     assert_eq!(
         SnapshotFixture::openssl_desc(&healed4),
         "Healed after bad magic"
     );
+}
+
+#[test]
+fn multi_chunk_v2_full_summary_and_query_match_fresh_and_skip_cold_chunks() {
+    if is_effective_root() {
+        return;
+    }
+    let fx = build_multi_chunk_fixture("multi-chunk-v2");
+    let local_ov = fx.tmp.0.join("repos/local-ov");
+    fx.tmp.write(
+        "repos/local-ov/app-misc/overlay-only/overlay-only-1.0.ebuild",
+        "EAPI=8\nSLOT=0\n",
+    );
+    let mut cfg = fx.config();
+    cfg.repos.push(RepoConfig {
+        name: "local-ov".into(),
+        location: local_ov,
+        priority: 50,
+        ..RepoConfig::default()
+    });
+
+    // Fresh baseline without snapshots.
+    let mut fresh_cfg = cfg.clone();
+    fresh_cfg.config_root = PathBuf::new();
+    let fresh = load_repos(&fresh_cfg).unwrap();
+    assert!(fresh.len() >= 56, "expected >50 pkgs, got {}", fresh.len());
+
+    // Cold scan writes v2 snapshot spanning all 16 chunks.
+    let cold = load_repos(&cfg).unwrap();
+    assert_eq!(cold, fresh);
+    let snap = fx.single_snapshot();
+    let layout = parse_v2_layout(&fs::read(&snap).unwrap());
+    assert_eq!(layout.version, 2);
+    assert_eq!(layout.chunk_count, 16);
+
+    // Warm full load exercises parallel 16-chunk decode and matches fresh 100%.
+    let warm = load_repos(&cfg).unwrap();
+    assert_eq!(warm, fresh);
+
+    // Summary load (`mortis search`) hits v2 hot chunks only: hot fields match
+    // fresh 100%, cold fields are empty, and uncached overlay remains live.
+    let summary = load_repos_summary(&cfg).unwrap();
+    assert_eq!(summary.len(), fresh.len());
+    assert_eq!(summary.by_cpn, fresh.by_cpn);
+    assert_eq!(summary.uncached_by_cpn, fresh.uncached_by_cpn);
+    for (got, want) in summary.packages.iter().zip(&fresh.packages) {
+        assert_eq!(got.cpv, want.cpv);
+        assert_eq!(got.cpn, want.cpn);
+        assert_eq!(got.repo, want.repo);
+        assert_eq!(got.slot, want.slot);
+        assert_eq!(got.keywords, want.keywords);
+        assert_eq!(got.description, want.description);
+        assert!(got.depend.is_empty() && got.rdepend.is_empty());
+        assert!(got.iuse.is_empty() && got.homepage.is_empty() && got.license.is_empty());
+    }
+
+    // Targeted query by exact CPN returns complete RepoPkg (all cold fields!).
+    let item_cpn: Cpn = "cat-00/item".parse().unwrap();
+    let exact = load_repos_for_query(&cfg, Some(&item_cpn), None).unwrap();
+    let fresh_items: Vec<_> = fresh.get(&item_cpn).cloned().collect();
+    assert_eq!(exact.index.packages, fresh_items);
+    assert_eq!(exact.index.len(), 3);
+    assert_eq!(exact.index.packages[0].cpv.version.as_str(), "1.0-r01");
+    assert_eq!(exact.index.packages[0].depend, "dev-libs/openssl");
+    assert_eq!(exact.index.packages[0].license, "Apache-2.0");
+    assert_eq!(
+        exact.index.packages[0].homepage,
+        "https://example.invalid/item-1.0-r01"
+    );
+    assert_eq!(exact.index.packages[0].iuse.len(), 1);
+    assert!(exact.index.uncached_by_cpn.is_empty());
+
+    // Targeted query by bare name returns matches across distant chunks.
+    let bare = load_repos_for_query(&cfg, None, Some("shared")).unwrap();
+    assert_eq!(bare.index.len(), 2);
+    assert_eq!(bare.index.packages[0].cpn.to_string(), "cat-00/shared");
+    assert_eq!(bare.index.packages[1].cpn.to_string(), "cat-07/shared");
+    assert_eq!(bare.index.packages[1].depend, "sys-libs/zlib");
+    assert_eq!(
+        bare.index.packages[1].homepage,
+        "https://example.invalid/cat-07/shared"
+    );
+
+    // Targeted query matching an uncached overlay returns it cleanly.
+    let ov_cpn: Cpn = "app-misc/overlay-only".parse().unwrap();
+    let ov_q = load_repos_for_query(&cfg, Some(&ov_cpn), None).unwrap();
+    assert!(ov_q.index.packages.is_empty());
+    assert!(ov_q.index.has_uncached(&ov_cpn));
+
+    // Unmatched query returns empty index AND complete `all_cpns` for fuzzy hints.
+    let miss = load_repos_for_query(&cfg, None, Some("opensl")).unwrap();
+    assert!(miss.index.is_empty());
+    assert!(miss.index.uncached_by_cpn.is_empty());
+    assert!(miss.all_cpns.contains(&ov_cpn));
+    assert!(miss.all_cpns.contains(&"dev-libs/openssl".parse().unwrap()));
+    let hints = suggest_cpns("opensl", miss.all_cpns.iter(), 3);
+    assert_eq!(hints[0].to_string(), "dev-libs/openssl");
+
+    // Prove columnar & chunk isolation: flip a byte inside Cold Chunk 0 ONLY.
+    // - `load_repos_summary` STILL hits v2 (never reads Cold Chunks!).
+    // - `load_repos_for_query` for `dev-libs/openssl` (last chunk) STILL hits v2
+    //   (never reads Cold Chunk 0!).
+    // - `load_repos_for_query` for `app-misc/hello` (Chunk 0) catches the bad
+    //   cold chunk checksum, falls back to fresh scan, and self-heals!
+    fx.probe_in_place_description("Live edit hidden during hit");
+    let mut bytes = fs::read(&snap).unwrap();
+    bytes[layout.first_cold_chunk_off] ^= 0x40;
+    fs::write(&snap, &bytes).unwrap();
+
+    let sum_hit = load_repos_summary(&cfg).unwrap();
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&sum_hit),
+        "Original cached description",
+        "load_repos_summary must never read cold chunks"
+    );
+    let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
+    let last_chunk_hit = load_repos_for_query(&cfg, Some(&ssl_cpn), None).unwrap();
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&last_chunk_hit.index),
+        "Original cached description",
+        "load_repos_for_query must not read unrelated cold chunks"
+    );
+    let hello_cpn: Cpn = "app-misc/hello".parse().unwrap();
+    let healed_q = load_repos_for_query(&cfg, Some(&hello_cpn), None).unwrap();
+    assert_eq!(healed_q.index.len(), 1);
+    // Self-healed snapshot now carries the live openssl description!
+    let post_heal = load_repos(&cfg).unwrap();
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&post_heal),
+        "Live edit hidden during hit"
+    );
+}
+
+#[test]
+fn summary_and_query_cold_misses_populate_v2_snapshot() {
+    if is_effective_root() {
+        return;
+    }
+    // 1. Cold `load_repos_summary` populates v2 snapshot for subsequent hits.
+    let fx1 = SnapshotFixture::new("cold-summary");
+    let cfg1 = fx1.config();
+    assert!(fx1.snapshot_files().is_empty());
+    let cold_sum = load_repos_summary(&cfg1).unwrap();
+    assert_eq!(cold_sum.len(), 2);
+    let _ = fx1.single_snapshot();
+    fx1.probe_in_place_description("Edited after cold summary");
+    let warm_sum = load_repos_summary(&cfg1).unwrap();
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&warm_sum),
+        "Original cached description"
+    );
+
+    // 2. Cold `load_repos_for_query` populates v2 snapshot and matches warm hit.
+    let fx2 = SnapshotFixture::new("cold-query");
+    let cfg2 = fx2.config();
+    let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
+    let cold_q = load_repos_for_query(&cfg2, Some(&ssl_cpn), None).unwrap();
+    let _ = fx2.single_snapshot();
+    let warm_q = load_repos_for_query(&cfg2, Some(&ssl_cpn), None).unwrap();
+    assert_eq!(warm_q, cold_q);
+    assert_eq!(warm_q.index.len(), 1);
+    assert_eq!(warm_q.all_cpns.len(), 2);
 }
 
 #[test]

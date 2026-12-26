@@ -1,481 +1,713 @@
-//! Zero-dependency compact little-endian binary codec for `md5-cache`
-//! repository snapshots (`b"MRTS"` + `u32` version + [`RepoFingerprint`] +
-//! warnings + [`RepoPkg`]s + trailing 32-byte BLAKE2b-256 digest).
+//! Format v2 columnar, multi-chunk parallel-decodable snapshot encoder and
+//! decoders.
+//!
+//! File layout (all integers little-endian, zero gaps, zero overlaps):
+//! 1. **Fixed Header** (104 bytes): `magic = b"MRTS"`, `version = 2u32`,
+//!    `chunk_count`, `total_pkgs`, `total_file_len`, `meta`/`hot_toc`/`cold_toc`
+//!    `(offset, len, hash)` spans, and `header_hash`.
+//! 2. **Meta Section**: [`RepoFingerprint`] + `warnings: Vec<String>`.
+//! 3. **Hot TOC**: `chunk_count` hot [`ChunkDesc`] entries, `cpn_count: u32`,
+//!    and a category-grouped sorted CPN directory mapping
+//!    `cpn -> (chunk_idx, start_in_chunk, count)`.
+//! 4. **Cold TOC**: `chunk_count` cold [`ChunkDesc`] entries aligned 1:1 with
+//!    the hot chunks.
+//! 5. **Hot Chunks `[0..chunk_count]`** (contiguous): per-chunk `u32` record
+//!    offset table + hot summary records (`cpv`/`cpn`, `slot`, `keywords`,
+//!    `description`; `repo` inherited from fingerprint).
+//! 6. **Cold Chunks `[0..chunk_count]`** (contiguous): per-chunk `u32` record
+//!    offset table + cold detail records (`eapi`, `iuse`, dependency strings,
+//!    `src_uri`, `license`, `homepage`, `required_use`, `restrict`,
+//!    `properties`, `defined_phases`).
 
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest};
-use mortis_pms::{Cpn, Cpv, IuseEntry, Keyword, Slot, Version};
+use mortis_pms::Cpn;
 
 use super::RepoPkg;
-use super::snapshot::{
-    DirStamp, FileStamp, GitFingerprint, LayoutStamp, RepoFingerprint, SnapshotPayload, StampedText,
+use super::snapshot::{RepoFingerprint, SnapshotPayload};
+use super::snapshot_bin::{
+    BinReader, BinWriter, CHUNK_DESC_LEN, ChunkDesc, CpnDirEntry, HEADER_LEN, HotTocChunks,
+    HotTocWithDir, MAGIC, MAX_CHUNKS, MAX_META_BYTES, MAX_SNAPSHOT_BYTES, MAX_TOC_BYTES,
+    MetaPayload, NUM_CHUNKS, SNAPSHOT_VERSION, SectionSpan, SnapshotHeader, fast_hash64,
+    run_parallel_chunks,
 };
 
-type Blake2b256 = Blake2b<U32>;
+fn encode_chunk_records(
+    indices: &[usize],
+    packages: &[RepoPkg],
+    est_per_pkg: usize,
+    mut write_one: impl FnMut(&mut BinWriter, &RepoPkg),
+) -> Option<(Vec<u8>, u64)> {
+    let offset_table_bytes = indices.len().checked_mul(4)?;
+    let mut w = BinWriter::with_capacity(offset_table_bytes + indices.len() * est_per_pkg);
+    w.buf.resize(offset_table_bytes, 0);
 
-const MAGIC: &[u8; 4] = b"MRTS";
-const FORMAT_VERSION: u32 = 1;
-const BLAKE2B_LEN: usize = 32;
-const HEADER_LEN: usize = MAGIC.len() + 4;
+    for (slot_idx, &pkg_idx) in indices.iter().enumerate() {
+        let rel = u32::try_from(w.buf.len() - offset_table_bytes).ok()?;
+        let pos = slot_idx * 4;
+        w.buf[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
+        write_one(&mut w, &packages[pkg_idx]);
+    }
 
-struct BinWriter {
-    buf: Vec<u8>,
+    let _ = u32::try_from(w.buf.len()).ok()?;
+    let hash = fast_hash64(&w.buf);
+    Some((w.buf, hash))
 }
 
-impl BinWriter {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-        }
+/// Partitions sorted CPN runs `(start_in_sorted, count)` into up to
+/// [`NUM_CHUNKS`] balanced chunks without splitting any CPN across chunks.
+fn partition_cpn_groups(groups: &[(usize, usize)], total_pkgs: usize) -> Vec<(usize, usize)> {
+    if groups.is_empty() {
+        return Vec::new();
     }
+    let chunk_count = NUM_CHUNKS.min(groups.len());
+    let mut ranges = Vec::with_capacity(chunk_count);
+    let mut g_idx = 0usize;
+    let mut rem_pkgs = total_pkgs;
 
-    fn write_u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    fn write_u32_le(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn write_u64_le(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn write_i64_le(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn write_varuint(&mut self, v: usize) {
-        let mut val = v as u64;
-        loop {
-            let byte = (val & 0x7f) as u8;
-            val >>= 7;
-            if val == 0 {
-                self.buf.push(byte);
-                break;
-            }
-            self.buf.push(byte | 0x80);
-        }
-    }
-
-    fn write_str(&mut self, s: &str) {
-        self.write_varuint(s.len());
-        self.buf.extend_from_slice(s.as_bytes());
-    }
-
-    fn write_opt<T>(&mut self, opt: Option<&T>, f: impl FnOnce(&mut Self, &T)) {
-        match opt {
-            None => self.write_u8(0),
-            Some(v) => {
-                self.write_u8(1);
-                f(self, v);
-            }
-        }
-    }
-
-    fn write_file_stamp(&mut self, s: &FileStamp) {
-        self.write_i64_le(s.mtime_sec);
-        self.write_i64_le(s.mtime_nsec);
-        self.write_u64_le(s.size);
-    }
-
-    fn write_dir_stamp(&mut self, s: &DirStamp) {
-        self.write_i64_le(s.mtime_sec);
-        self.write_i64_le(s.mtime_nsec);
-    }
-
-    fn write_stamped_text(&mut self, s: &StampedText) {
-        self.write_file_stamp(&s.stamp);
-        self.write_str(&s.text);
-    }
-
-    fn write_layout_stamp(&mut self, s: &LayoutStamp) {
-        self.write_file_stamp(&s.stamp);
-        self.write_opt(s.content_hash.as_ref(), |w, &h| w.write_u64_le(h));
-    }
-
-    fn write_git_fingerprint(&mut self, g: &GitFingerprint) {
-        self.write_opt(g.head.as_ref(), Self::write_stamped_text);
-        self.write_opt(g.loose_ref.as_ref(), Self::write_stamped_text);
-        self.write_opt(g.packed_refs_stamp.as_ref(), Self::write_file_stamp);
-        self.write_opt(g.packed_ref_line.as_ref(), |w, s| w.write_str(s));
-    }
-
-    fn write_fingerprint(&mut self, fp: &RepoFingerprint) {
-        self.write_str(&fp.repo_name);
-        self.write_str(&fp.repo_location);
-        self.write_opt(fp.timestamp_chk.as_ref(), Self::write_stamped_text);
-        self.write_opt(fp.layout_conf.as_ref(), Self::write_layout_stamp);
-        self.write_opt(fp.git.as_ref(), Self::write_git_fingerprint);
-        self.write_dir_stamp(&fp.md5_cache_dir);
-        self.write_varuint(fp.md5_cache_categories.len());
-        for (cat, stamp) in &fp.md5_cache_categories {
-            self.write_str(cat);
-            self.write_dir_stamp(stamp);
-        }
-        self.write_dir_stamp(&fp.repo_root_dir);
-    }
-
-    fn write_pkg(&mut self, pkg: &RepoPkg) {
-        self.write_str(&pkg.cpv.category);
-        self.write_str(&pkg.cpv.package);
-        self.write_str(pkg.cpv.version.as_str());
-        self.write_str(&pkg.eapi);
-        self.write_str(&pkg.slot.slot);
-        self.write_opt(pkg.slot.subslot.as_ref(), |w, s| w.write_str(s));
-
-        self.write_varuint(pkg.keywords.len());
-        for kw in &pkg.keywords {
-            match kw {
-                Keyword::Stable(arch) => {
-                    self.write_u8(0);
-                    self.write_str(arch);
+    for c in 0..chunk_count {
+        let rem_chunks = chunk_count - c;
+        let start_g = g_idx;
+        if rem_chunks == 1 {
+            g_idx = groups.len();
+        } else {
+            let target = rem_pkgs.div_ceil(rem_chunks);
+            let max_end_g = groups.len() - (rem_chunks - 1);
+            let mut acc = 0usize;
+            while g_idx < max_end_g {
+                let next_count = groups[g_idx].1;
+                if acc > 0 && acc + next_count > target {
+                    let over = (acc + next_count) - target;
+                    let under = target - acc;
+                    if over > under {
+                        break;
+                    }
                 }
-                Keyword::Testing(arch) => {
-                    self.write_u8(1);
-                    self.write_str(arch);
+                acc += next_count;
+                g_idx += 1;
+                if acc >= target {
+                    break;
                 }
-                Keyword::Masked(arch) => {
-                    self.write_u8(2);
-                    self.write_str(arch);
-                }
-                Keyword::AllStable => self.write_u8(3),
-                Keyword::AllTesting => self.write_u8(4),
-                Keyword::All => self.write_u8(5),
-                Keyword::Reset => self.write_u8(6),
             }
+            rem_pkgs -= acc;
         }
-
-        self.write_varuint(pkg.iuse.len());
-        for entry in &pkg.iuse {
-            let tag = match entry.default {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
-            self.write_u8(tag);
-            self.write_str(&entry.flag);
-        }
-
-        self.write_str(&pkg.depend);
-        self.write_str(&pkg.rdepend);
-        self.write_str(&pkg.bdepend);
-        self.write_str(&pkg.idepend);
-        self.write_str(&pkg.pdepend);
-        self.write_str(&pkg.src_uri);
-        self.write_str(&pkg.license);
-        self.write_str(&pkg.description);
-        self.write_str(&pkg.homepage);
-        self.write_str(&pkg.required_use);
-        self.write_str(&pkg.restrict);
-        self.write_str(&pkg.properties);
-
-        self.write_varuint(pkg.defined_phases.len());
-        for phase in &pkg.defined_phases {
-            self.write_str(phase);
-        }
+        ranges.push((start_g, g_idx));
     }
+    ranges
 }
 
-struct BinReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn read_exact(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        let slice = self.data.get(self.pos..end)?;
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        let b = *self.data.get(self.pos)?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    fn read_u64_le(&mut self) -> Option<u64> {
-        let bytes: [u8; 8] = self.read_exact(8)?.try_into().ok()?;
-        Some(u64::from_le_bytes(bytes))
-    }
-
-    fn read_i64_le(&mut self) -> Option<i64> {
-        let bytes: [u8; 8] = self.read_exact(8)?.try_into().ok()?;
-        Some(i64::from_le_bytes(bytes))
-    }
-
-    fn read_varuint(&mut self) -> Option<usize> {
-        let first = self.read_u8()?;
-        if first < 0x80 {
-            return Some(usize::from(first));
-        }
-        let mut val = u64::from(first & 0x7f);
-        let mut shift = 7u32;
-        loop {
-            if shift >= 64 {
-                return None;
-            }
-            let b = self.read_u8()?;
-            if shift == 63 && b > 1 {
-                return None;
-            }
-            val |= u64::from(b & 0x7f) << shift;
-            if b < 0x80 {
-                return usize::try_from(val).ok();
-            }
-            shift += 7;
-        }
-    }
-
-    fn read_str(&mut self) -> Option<&'a str> {
-        let len = self.read_varuint()?;
-        let bytes = self.read_exact(len)?;
-        std::str::from_utf8(bytes).ok()
-    }
-
-    fn read_string(&mut self) -> Option<String> {
-        self.read_str().map(str::to_owned)
-    }
-
-    fn read_opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
-        match self.read_u8()? {
-            0 => Some(None),
-            1 => Some(Some(f(self)?)),
-            _ => None,
-        }
-    }
-
-    fn read_vec<T>(
-        &mut self,
-        min_item_bytes: usize,
-        mut f: impl FnMut(&mut Self) -> Option<T>,
-    ) -> Option<Vec<T>> {
-        let count = self.read_varuint()?;
-        if count > self.remaining() / min_item_bytes.max(1) {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(f(self)?);
-        }
-        Some(out)
-    }
-
-    fn read_file_stamp(&mut self) -> Option<FileStamp> {
-        Some(FileStamp {
-            mtime_sec: self.read_i64_le()?,
-            mtime_nsec: self.read_i64_le()?,
-            size: self.read_u64_le()?,
-        })
-    }
-
-    fn read_dir_stamp(&mut self) -> Option<DirStamp> {
-        Some(DirStamp {
-            mtime_sec: self.read_i64_le()?,
-            mtime_nsec: self.read_i64_le()?,
-        })
-    }
-
-    fn read_stamped_text(&mut self) -> Option<StampedText> {
-        Some(StampedText {
-            stamp: self.read_file_stamp()?,
-            text: self.read_string()?,
-        })
-    }
-
-    fn read_layout_stamp(&mut self) -> Option<LayoutStamp> {
-        Some(LayoutStamp {
-            stamp: self.read_file_stamp()?,
-            content_hash: self.read_opt(Self::read_u64_le)?,
-        })
-    }
-
-    fn read_git_fingerprint(&mut self) -> Option<GitFingerprint> {
-        Some(GitFingerprint {
-            head: self.read_opt(Self::read_stamped_text)?,
-            loose_ref: self.read_opt(Self::read_stamped_text)?,
-            packed_refs_stamp: self.read_opt(Self::read_file_stamp)?,
-            packed_ref_line: self.read_opt(Self::read_string)?,
-        })
-    }
-
-    fn read_fingerprint(&mut self) -> Option<RepoFingerprint> {
-        let repo_name = self.read_string()?;
-        let repo_location = self.read_string()?;
-        let timestamp_chk = self.read_opt(Self::read_stamped_text)?;
-        let layout_conf = self.read_opt(Self::read_layout_stamp)?;
-        let git = self.read_opt(Self::read_git_fingerprint)?;
-        let md5_cache_dir = self.read_dir_stamp()?;
-        let md5_cache_categories = self.read_vec(17, |r| {
-            let cat = r.read_string()?;
-            let stamp = r.read_dir_stamp()?;
-            Some((cat, stamp))
-        })?;
-        let repo_root_dir = self.read_dir_stamp()?;
-        Some(RepoFingerprint {
-            repo_name,
-            repo_location,
-            timestamp_chk,
-            layout_conf,
-            git,
-            md5_cache_dir,
-            md5_cache_categories,
-            repo_root_dir,
-        })
-    }
-
-    fn read_pkg(&mut self, repo_name: &str) -> Option<RepoPkg> {
-        let category = self.read_string()?;
-        let package = self.read_string()?;
-        let version: Version = self.read_str()?.parse().ok()?;
-        let cpn = Cpn {
-            category: category.clone(),
-            package: package.clone(),
-        };
-        let cpv = Cpv {
-            category,
-            package,
-            version,
-        };
-        let eapi = self.read_string()?;
-        let slot = Slot {
-            slot: self.read_string()?,
-            subslot: self.read_opt(Self::read_string)?,
-        };
-        let keywords = self.read_vec(1, |r| match r.read_u8()? {
-            0 => Some(Keyword::Stable(r.read_string()?)),
-            1 => Some(Keyword::Testing(r.read_string()?)),
-            2 => Some(Keyword::Masked(r.read_string()?)),
-            3 => Some(Keyword::AllStable),
-            4 => Some(Keyword::AllTesting),
-            5 => Some(Keyword::All),
-            6 => Some(Keyword::Reset),
-            _ => None,
-        })?;
-        let iuse = self.read_vec(2, |r| {
-            let default = match r.read_u8()? {
-                0 => None,
-                1 => Some(false),
-                2 => Some(true),
-                _ => return None,
-            };
-            let flag = r.read_string()?;
-            Some(IuseEntry { flag, default })
-        })?;
-        let depend = self.read_string()?;
-        let rdepend = self.read_string()?;
-        let bdepend = self.read_string()?;
-        let idepend = self.read_string()?;
-        let pdepend = self.read_string()?;
-        let src_uri = self.read_string()?;
-        let license = self.read_string()?;
-        let description = self.read_string()?;
-        let homepage = self.read_string()?;
-        let required_use = self.read_string()?;
-        let restrict = self.read_string()?;
-        let properties = self.read_string()?;
-        let defined_phases = self.read_vec(1, Self::read_string)?;
-
-        Some(RepoPkg {
-            cpv,
-            cpn,
-            repo: repo_name.to_owned(),
-            eapi,
-            slot,
-            keywords,
-            iuse,
-            depend,
-            rdepend,
-            bdepend,
-            idepend,
-            pdepend,
-            src_uri,
-            license,
-            description,
-            homepage,
-            required_use,
-            restrict,
-            properties,
-            defined_phases,
-        })
-    }
-}
-
-/// Serializes `fp`, `warnings`, and `packages` into the compact binary format
-/// with a trailing 32-byte BLAKE2b-256 integrity digest.
+/// Serializes `fp`, `warnings`, and `packages` into the Format v2 columnar
+/// multi-chunk binary snapshot. Returns `None` if the encoded file would exceed
+/// format size limits.
 pub(super) fn encode_snapshot(
     fp: &RepoFingerprint,
     packages: &[RepoPkg],
     warnings: &[String],
-) -> Vec<u8> {
-    let est_cap = HEADER_LEN + 256 + packages.len().saturating_mul(384) + BLAKE2B_LEN;
-    let mut w = BinWriter::with_capacity(est_cap);
-    w.buf.extend_from_slice(MAGIC);
-    w.write_u32_le(FORMAT_VERSION);
-    w.write_fingerprint(fp);
-    w.write_varuint(warnings.len());
+) -> Option<Vec<u8>> {
+    let total_pkgs_u32 = u32::try_from(packages.len()).ok()?;
+
+    // Group packages deterministically by `(cpn, cpv, raw version)`.
+    let mut order: Vec<usize> = (0..packages.len()).collect();
+    order.sort_by(|&a, &b| {
+        let pa = &packages[a];
+        let pb = &packages[b];
+        pa.cpn
+            .cmp(&pb.cpn)
+            .then_with(|| pa.cpv.cmp(&pb.cpv))
+            .then_with(|| pa.cpv.version.as_str().cmp(pb.cpv.version.as_str()))
+    });
+
+    // Identify contiguous CPN runs inside `order`.
+    let mut cpn_groups: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < order.len() {
+        let cpn = &packages[order[i]].cpn;
+        let start = i;
+        i += 1;
+        while i < order.len() && packages[order[i]].cpn == *cpn {
+            i += 1;
+        }
+        cpn_groups.push((start, i - start));
+    }
+    let cpn_count_u32 = u32::try_from(cpn_groups.len()).ok()?;
+
+    let group_ranges = partition_cpn_groups(&cpn_groups, order.len());
+    let chunk_count = group_ranges.len();
+    let chunk_count_u32 = u32::try_from(chunk_count).ok()?;
+
+    let mut chunk_pkg_ranges: Vec<(usize, usize)> = Vec::with_capacity(chunk_count);
+    let mut cpn_dir: Vec<(&Cpn, usize, usize, usize)> = Vec::with_capacity(cpn_groups.len());
+    for (chunk_idx, &(g_start, g_end)) in group_ranges.iter().enumerate() {
+        let pkg_start = cpn_groups[g_start].0;
+        let (last_start, last_count) = cpn_groups[g_end - 1];
+        let pkg_end = last_start + last_count;
+        chunk_pkg_ranges.push((pkg_start, pkg_end));
+        for &(g_pkg_start, g_pkg_count) in &cpn_groups[g_start..g_end] {
+            let cpn = &packages[order[g_pkg_start]].cpn;
+            cpn_dir.push((cpn, chunk_idx, g_pkg_start - pkg_start, g_pkg_count));
+        }
+    }
+
+    // Encode Meta section.
+    let mut meta_w = BinWriter::with_capacity(512 + warnings.len() * 64);
+    meta_w.write_fingerprint(fp);
+    meta_w.write_varuint(warnings.len());
     for warn in warnings {
-        w.write_str(warn);
+        meta_w.write_str(warn);
     }
-    w.write_varuint(packages.len());
-    for pkg in packages {
-        w.write_pkg(pkg);
+    let meta_bytes = meta_w.buf;
+    let meta_hash = fast_hash64(&meta_bytes);
+
+    // Encode all `(hot, cold)` chunk pairs in parallel.
+    let encoded_chunks = run_parallel_chunks(chunk_count, |chunk_idx| {
+        let (start, end) = chunk_pkg_ranges[chunk_idx];
+        let slice = &order[start..end];
+        let (hot_buf, hot_hash) =
+            encode_chunk_records(slice, packages, 128, BinWriter::write_hot_pkg)?;
+        let (cold_buf, cold_hash) =
+            encode_chunk_records(slice, packages, 256, BinWriter::write_cold_pkg)?;
+        Some((hot_buf, hot_hash, cold_buf, cold_hash, slice.len() as u32))
+    })?;
+
+    // Encode the category-grouped sorted CPN directory suffix for Hot TOC.
+    let mut dir_w = BinWriter::with_capacity(4 + cpn_dir.len() * 18);
+    dir_w.write_u32_le(cpn_count_u32);
+    let mut cat_groups: Vec<(&str, usize, usize)> = Vec::new();
+    let mut d = 0;
+    while d < cpn_dir.len() {
+        let cat = cpn_dir[d].0.category.as_str();
+        let start = d;
+        d += 1;
+        while d < cpn_dir.len() && cpn_dir[d].0.category == cat {
+            d += 1;
+        }
+        cat_groups.push((cat, start, d));
     }
-    let digest = Blake2b256::digest(&w.buf);
-    w.buf.extend_from_slice(&digest);
-    w.buf
+    dir_w.write_varuint(cat_groups.len());
+    for (cat, start, end) in cat_groups {
+        dir_w.write_str(cat);
+        dir_w.write_varuint(end - start);
+        for &(cpn, chunk_idx, start_in_chunk, count) in &cpn_dir[start..end] {
+            dir_w.write_str(&cpn.package);
+            dir_w.write_varuint(chunk_idx);
+            dir_w.write_varuint(start_in_chunk);
+            dir_w.write_varuint(count);
+        }
+    }
+    let dir_bytes = dir_w.buf;
+
+    // Compute exact contiguous offsets for every section and chunk.
+    let meta_offset = HEADER_LEN as u64;
+    let meta_len = meta_bytes.len() as u64;
+    let hot_toc_offset = meta_offset.checked_add(meta_len)?;
+    let hot_toc_len = (chunk_count * CHUNK_DESC_LEN + dir_bytes.len()) as u64;
+    let cold_toc_offset = hot_toc_offset.checked_add(hot_toc_len)?;
+    let cold_toc_len = (chunk_count * CHUNK_DESC_LEN) as u64;
+
+    let mut cursor = cold_toc_offset.checked_add(cold_toc_len)?;
+    let mut hot_descs = Vec::with_capacity(chunk_count);
+    for (hot_buf, hot_hash, _, _, pkg_count) in &encoded_chunks {
+        let len = u32::try_from(hot_buf.len()).ok()?;
+        hot_descs.push(ChunkDesc {
+            offset: cursor,
+            len,
+            pkg_count: *pkg_count,
+            checksum: *hot_hash,
+        });
+        cursor = cursor.checked_add(u64::from(len))?;
+    }
+
+    let mut cold_descs = Vec::with_capacity(chunk_count);
+    for (_, _, cold_buf, cold_hash, pkg_count) in &encoded_chunks {
+        let len = u32::try_from(cold_buf.len()).ok()?;
+        cold_descs.push(ChunkDesc {
+            offset: cursor,
+            len,
+            pkg_count: *pkg_count,
+            checksum: *cold_hash,
+        });
+        cursor = cursor.checked_add(u64::from(len))?;
+    }
+    let total_file_len = cursor;
+    if total_file_len > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+
+    let mut hot_toc_w = BinWriter::with_capacity(hot_toc_len as usize);
+    for &desc in &hot_descs {
+        hot_toc_w.write_chunk_desc(desc);
+    }
+    hot_toc_w.buf.extend_from_slice(&dir_bytes);
+    let hot_toc_bytes = hot_toc_w.buf;
+    let hot_toc_hash = fast_hash64(&hot_toc_bytes);
+
+    let mut cold_toc_w = BinWriter::with_capacity(cold_toc_len as usize);
+    for &desc in &cold_descs {
+        cold_toc_w.write_chunk_desc(desc);
+    }
+    let cold_toc_bytes = cold_toc_w.buf;
+    let cold_toc_hash = fast_hash64(&cold_toc_bytes);
+
+    // Assemble final contiguous snapshot buffer.
+    let mut out = BinWriter::with_capacity(usize::try_from(total_file_len).ok()?);
+    out.buf.extend_from_slice(MAGIC);
+    out.write_u32_le(SNAPSHOT_VERSION);
+    out.write_u32_le(chunk_count_u32);
+    out.write_u32_le(total_pkgs_u32);
+    out.write_u64_le(total_file_len);
+    out.write_span(SectionSpan {
+        offset: meta_offset,
+        len: meta_len,
+        hash: meta_hash,
+    });
+    out.write_span(SectionSpan {
+        offset: hot_toc_offset,
+        len: hot_toc_len,
+        hash: hot_toc_hash,
+    });
+    out.write_span(SectionSpan {
+        offset: cold_toc_offset,
+        len: cold_toc_len,
+        hash: cold_toc_hash,
+    });
+    debug_assert_eq!(out.buf.len(), HEADER_LEN - 8);
+    let header_hash = fast_hash64(&out.buf);
+    out.write_u64_le(header_hash);
+    debug_assert_eq!(out.buf.len(), HEADER_LEN);
+
+    out.buf.extend_from_slice(&meta_bytes);
+    out.buf.extend_from_slice(&hot_toc_bytes);
+    out.buf.extend_from_slice(&cold_toc_bytes);
+    for (hot_buf, _, _, _, _) in &encoded_chunks {
+        out.buf.extend_from_slice(hot_buf);
+    }
+    for (_, _, cold_buf, _, _) in &encoded_chunks {
+        out.buf.extend_from_slice(cold_buf);
+    }
+    debug_assert_eq!(out.buf.len() as u64, total_file_len);
+    Some(out.buf)
 }
 
-/// Validates header, fingerprint match, trailing BLAKE2b-256 digest, and
-/// decodes the payload. Returns `None` on any mismatch or malformed input
-/// without panicking.
-pub(super) fn decode_snapshot(
+/// Validates and decodes the 104-byte Format v2 header against `actual_file_len`.
+pub(super) fn decode_header(
+    bytes: &[u8; HEADER_LEN],
+    actual_file_len: u64,
+) -> Option<SnapshotHeader> {
+    if &bytes[0..4] != MAGIC {
+        return None;
+    }
+    let mut r = BinReader::new(bytes);
+    let _ = r.read_exact(4)?;
+    let version = r.read_u32_le()?;
+    if version != SNAPSHOT_VERSION {
+        return None;
+    }
+    let chunk_count = r.read_u32_le()?;
+    let total_pkgs = r.read_u32_le()?;
+    let total_file_len = r.read_u64_le()?;
+    let meta = r.read_span()?;
+    let hot_toc = r.read_span()?;
+    let cold_toc = r.read_span()?;
+    let header_hash = r.read_u64_le()?;
+
+    if fast_hash64(&bytes[..HEADER_LEN - 8]) != header_hash {
+        return None;
+    }
+    if total_file_len != actual_file_len
+        || total_file_len < HEADER_LEN as u64
+        || total_file_len > MAX_SNAPSHOT_BYTES
+    {
+        return None;
+    }
+    if chunk_count as usize > MAX_CHUNKS || (total_pkgs == 0) != (chunk_count == 0) {
+        return None;
+    }
+    if meta.offset != HEADER_LEN as u64 || meta.len > MAX_META_BYTES {
+        return None;
+    }
+    let meta_end = meta.end()?;
+    if hot_toc.offset != meta_end || hot_toc.len > MAX_TOC_BYTES {
+        return None;
+    }
+    let hot_toc_end = hot_toc.end()?;
+    if cold_toc.offset != hot_toc_end || cold_toc.len > MAX_TOC_BYTES {
+        return None;
+    }
+    let cold_toc_end = cold_toc.end()?;
+    if cold_toc_end > total_file_len || (chunk_count == 0 && cold_toc_end != total_file_len) {
+        return None;
+    }
+
+    Some(SnapshotHeader {
+        chunk_count,
+        total_pkgs,
+        total_file_len,
+        meta,
+        hot_toc,
+        cold_toc,
+    })
+}
+
+/// Verifies checksum and decodes the Meta section (`RepoFingerprint` + warnings).
+pub(super) fn decode_meta(bytes: &[u8], expected_hash: u64) -> Option<MetaPayload> {
+    if fast_hash64(bytes) != expected_hash {
+        return None;
+    }
+    let mut r = BinReader::new(bytes);
+    let fingerprint = r.read_fingerprint()?;
+    let warnings = r.read_vec(1, BinReader::read_string)?;
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(MetaPayload {
+        fingerprint,
+        warnings,
+    })
+}
+
+fn validate_hot_descs(chunks: &[ChunkDesc], header: &SnapshotHeader) -> Option<()> {
+    let mut expected_off = header.cold_toc.end()?;
+    let mut pkg_sum = 0u64;
+    for &d in chunks {
+        if d.offset != expected_off || d.pkg_count == 0 {
+            return None;
+        }
+        expected_off = d.end()?;
+        if expected_off > header.total_file_len {
+            return None;
+        }
+        pkg_sum = pkg_sum.checked_add(u64::from(d.pkg_count))?;
+    }
+    if pkg_sum != u64::from(header.total_pkgs) {
+        return None;
+    }
+    Some(())
+}
+
+/// Verifies Hot TOC checksum and parses validated hot chunk descriptors without
+/// allocating the CPN directory.
+pub(super) fn decode_hot_toc_chunks(bytes: &[u8], header: &SnapshotHeader) -> Option<HotTocChunks> {
+    if bytes.len() as u64 != header.hot_toc.len || fast_hash64(bytes) != header.hot_toc.hash {
+        return None;
+    }
+    let count = header.chunk_count as usize;
+    let mut r = BinReader::new(bytes);
+    let mut chunks = Vec::with_capacity(count);
+    for _ in 0..count {
+        chunks.push(r.read_chunk_desc()?);
+    }
+    let cpn_count = r.read_u32_le()?;
+    if cpn_count > header.total_pkgs {
+        return None;
+    }
+    validate_hot_descs(&chunks, header)?;
+    Some(HotTocChunks { chunks })
+}
+
+/// Verifies Hot TOC checksum and decodes both chunk descriptors and the full
+/// sorted CPN directory.
+pub(super) fn decode_hot_toc_directory(
     bytes: &[u8],
-    expected_fp: &RepoFingerprint,
+    header: &SnapshotHeader,
+) -> Option<HotTocWithDir> {
+    if bytes.len() as u64 != header.hot_toc.len || fast_hash64(bytes) != header.hot_toc.hash {
+        return None;
+    }
+    let count = header.chunk_count as usize;
+    let mut r = BinReader::new(bytes);
+    let mut chunks = Vec::with_capacity(count);
+    for _ in 0..count {
+        chunks.push(r.read_chunk_desc()?);
+    }
+    validate_hot_descs(&chunks, header)?;
+
+    let cpn_count = r.read_u32_le()? as usize;
+    if cpn_count > header.total_pkgs as usize || cpn_count > r.remaining() {
+        return None;
+    }
+    let cat_count = r.read_varuint()?;
+    if cat_count > r.remaining() {
+        return None;
+    }
+
+    let mut entries = Vec::with_capacity(cpn_count);
+    let mut prev_cat: Option<String> = None;
+    let mut pkg_sum = 0u64;
+
+    for _ in 0..cat_count {
+        let cat = r.read_string()?;
+        if let Some(ref prev) = prev_cat
+            && cat <= *prev
+        {
+            return None;
+        }
+        let pkg_name_count = r.read_varuint()?;
+        if pkg_name_count == 0 || pkg_name_count > r.remaining() / 4 {
+            return None;
+        }
+        let mut prev_pkg: Option<String> = None;
+        for _ in 0..pkg_name_count {
+            let pkg = r.read_string()?;
+            if let Some(ref prev) = prev_pkg
+                && pkg <= *prev
+            {
+                return None;
+            }
+            let chunk_idx = r.read_varuint()?;
+            let start_in_chunk = r.read_varuint()?;
+            let item_count = r.read_varuint()?;
+            let chunk = chunks.get(chunk_idx)?;
+            if item_count == 0 || start_in_chunk.checked_add(item_count)? > chunk.pkg_count as usize
+            {
+                return None;
+            }
+            pkg_sum = pkg_sum.checked_add(item_count as u64)?;
+            prev_pkg = Some(pkg.clone());
+            entries.push(CpnDirEntry {
+                cpn: Cpn {
+                    category: cat.clone(),
+                    package: pkg,
+                },
+                chunk_idx,
+                start_in_chunk,
+                count: item_count,
+            });
+        }
+        prev_cat = Some(cat);
+    }
+
+    if r.remaining() != 0 || entries.len() != cpn_count || pkg_sum != u64::from(header.total_pkgs) {
+        return None;
+    }
+    Some(HotTocWithDir { chunks, entries })
+}
+
+/// Verifies Cold TOC checksum and validates 1:1 alignment with `hot_chunks`.
+pub(super) fn decode_cold_toc(
+    bytes: &[u8],
+    header: &SnapshotHeader,
+    hot_chunks: &[ChunkDesc],
+) -> Option<Vec<ChunkDesc>> {
+    let count = header.chunk_count as usize;
+    if hot_chunks.len() != count
+        || bytes.len() != count * CHUNK_DESC_LEN
+        || bytes.len() as u64 != header.cold_toc.len
+        || fast_hash64(bytes) != header.cold_toc.hash
+    {
+        return None;
+    }
+    let mut r = BinReader::new(bytes);
+    let mut expected_off = if let Some(last_hot) = hot_chunks.last() {
+        last_hot.end()?
+    } else {
+        header.cold_toc.end()?
+    };
+    let mut cold_chunks = Vec::with_capacity(count);
+    for &hot in hot_chunks {
+        let d = r.read_chunk_desc()?;
+        if d.offset != expected_off || d.pkg_count != hot.pkg_count {
+            return None;
+        }
+        expected_off = d.end()?;
+        cold_chunks.push(d);
+    }
+    if expected_off != header.total_file_len || r.remaining() != 0 {
+        return None;
+    }
+    Some(cold_chunks)
+}
+
+fn split_chunk_offsets(chunk_bytes: &[u8], pkg_count: usize) -> Option<(&[u8], &[u8])> {
+    let table_len = pkg_count.checked_mul(4)?;
+    if chunk_bytes.len() < table_len {
+        return None;
+    }
+    Some(chunk_bytes.split_at(table_len))
+}
+
+#[inline]
+fn offset_at(table: &[u8], idx: usize) -> Option<usize> {
+    let pos = idx.checked_mul(4)?;
+    let bytes: [u8; 4] = table.get(pos..pos + 4)?.try_into().ok()?;
+    usize::try_from(u32::from_le_bytes(bytes)).ok()
+}
+
+/// Verifies and decodes one hot chunk into summary [`RepoPkg`] entries (cold
+/// fields left empty).
+pub(super) fn decode_hot_chunk_summary(
+    hot_bytes: &[u8],
+    hot_desc: &ChunkDesc,
+    repo_name: &str,
+) -> Option<Vec<RepoPkg>> {
+    if hot_bytes.len() != hot_desc.len as usize || fast_hash64(hot_bytes) != hot_desc.checksum {
+        return None;
+    }
+    let count = hot_desc.pkg_count as usize;
+    let (offsets, records) = split_chunk_offsets(hot_bytes, count)?;
+    let mut r = BinReader::new(records);
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        if r.pos != offset_at(offsets, idx)? {
+            return None;
+        }
+        out.push(r.read_hot_pkg(repo_name)?);
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Verifies and zip-decodes one aligned `(hot_chunk, cold_chunk)` pair into
+/// complete [`RepoPkg`] entries.
+pub(super) fn decode_full_chunk_pair(
+    hot_bytes: &[u8],
+    hot_desc: &ChunkDesc,
+    cold_bytes: &[u8],
+    cold_desc: &ChunkDesc,
+    repo_name: &str,
+) -> Option<Vec<RepoPkg>> {
+    if hot_bytes.len() != hot_desc.len as usize
+        || cold_bytes.len() != cold_desc.len as usize
+        || hot_desc.pkg_count != cold_desc.pkg_count
+        || fast_hash64(hot_bytes) != hot_desc.checksum
+        || fast_hash64(cold_bytes) != cold_desc.checksum
+    {
+        return None;
+    }
+    let count = hot_desc.pkg_count as usize;
+    let (hot_offsets, hot_records) = split_chunk_offsets(hot_bytes, count)?;
+    let (cold_offsets, cold_records) = split_chunk_offsets(cold_bytes, count)?;
+    let mut hr = BinReader::new(hot_records);
+    let mut cr = BinReader::new(cold_records);
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        if hr.pos != offset_at(hot_offsets, idx)? || cr.pos != offset_at(cold_offsets, idx)? {
+            return None;
+        }
+        let mut pkg = hr.read_hot_pkg(repo_name)?;
+        cr.read_cold_into(&mut pkg)?;
+        out.push(pkg);
+    }
+    if hr.remaining() != 0 || cr.remaining() != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Verifies one `(hot_chunk, cold_chunk)` pair and uses its per-package offset
+/// tables to O(1)-decode ONLY the requested local package `indices`.
+pub(super) fn decode_chunk_pair_indices(
+    hot_bytes: &[u8],
+    hot_desc: &ChunkDesc,
+    cold_bytes: &[u8],
+    cold_desc: &ChunkDesc,
+    indices: &[usize],
+    repo_name: &str,
+) -> Option<Vec<RepoPkg>> {
+    if hot_bytes.len() != hot_desc.len as usize
+        || cold_bytes.len() != cold_desc.len as usize
+        || hot_desc.pkg_count != cold_desc.pkg_count
+        || fast_hash64(hot_bytes) != hot_desc.checksum
+        || fast_hash64(cold_bytes) != cold_desc.checksum
+    {
+        return None;
+    }
+    let count = hot_desc.pkg_count as usize;
+    let (hot_offsets, hot_records) = split_chunk_offsets(hot_bytes, count)?;
+    let (cold_offsets, cold_records) = split_chunk_offsets(cold_bytes, count)?;
+    let mut out = Vec::with_capacity(indices.len());
+
+    for &idx in indices {
+        if idx >= count {
+            return None;
+        }
+        let h_start = offset_at(hot_offsets, idx)?;
+        let h_end = if idx + 1 < count {
+            offset_at(hot_offsets, idx + 1)?
+        } else {
+            hot_records.len()
+        };
+        let c_start = offset_at(cold_offsets, idx)?;
+        let c_end = if idx + 1 < count {
+            offset_at(cold_offsets, idx + 1)?
+        } else {
+            cold_records.len()
+        };
+        let mut hr = BinReader::new(hot_records.get(h_start..h_end)?);
+        let mut cr = BinReader::new(cold_records.get(c_start..c_end)?);
+        let mut pkg = hr.read_hot_pkg(repo_name)?;
+        cr.read_cold_into(&mut pkg)?;
+        if hr.remaining() != 0 || cr.remaining() != 0 {
+            return None;
+        }
+        out.push(pkg);
+    }
+    Some(out)
+}
+
+fn slice_rel(buf: &[u8], base_offset: u64, abs_offset: u64, len: u64) -> Option<&[u8]> {
+    let start = usize::try_from(abs_offset.checked_sub(base_offset)?).ok()?;
+    let end = start.checked_add(usize::try_from(len).ok()?)?;
+    buf.get(start..end)
+}
+
+/// Decodes TOCs and verifies + zip-decodes all `(hot, cold)` chunk pairs in
+/// parallel across available CPU cores.
+pub(super) fn decode_full_parallel(
+    rest: &[u8],
+    rest_base: u64,
+    header: &SnapshotHeader,
+    meta: MetaPayload,
 ) -> Option<SnapshotPayload> {
-    if bytes.len() < HEADER_LEN + BLAKE2B_LEN {
-        return None;
-    }
-    if bytes.get(0..4) != Some(MAGIC.as_slice()) {
-        return None;
-    }
-    let version = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
-    if version != FORMAT_VERSION {
-        return None;
-    }
-
-    let (body, trailing_digest) = bytes.split_at(bytes.len() - BLAKE2B_LEN);
-    let mut reader = BinReader::new(body.get(HEADER_LEN..)?);
-
-    // Fast-reject stale snapshots by checking the small fingerprint prefix
-    // before hashing the full multi-megabyte body.
-    let stored_fp = reader.read_fingerprint()?;
-    if &stored_fp != expected_fp {
-        return None;
+    let hot_toc_bytes = slice_rel(rest, rest_base, header.hot_toc.offset, header.hot_toc.len)?;
+    let cold_toc_bytes = slice_rel(rest, rest_base, header.cold_toc.offset, header.cold_toc.len)?;
+    let hot_toc = decode_hot_toc_chunks(hot_toc_bytes, header)?;
+    let cold_chunks = decode_cold_toc(cold_toc_bytes, header, &hot_toc.chunks)?;
+    if hot_toc.chunks.is_empty() {
+        return Some(SnapshotPayload {
+            packages: Vec::new(),
+            warnings: meta.warnings,
+        });
     }
 
-    // Verify full-file cryptographic integrity before decoding any packages.
-    let computed = Blake2b256::digest(body);
-    if computed.as_slice() != trailing_digest {
-        return None;
-    }
+    let repo_name = meta.fingerprint.repo_name.as_str();
+    let per_chunk = run_parallel_chunks(hot_toc.chunks.len(), |idx| {
+        let hd = hot_toc.chunks[idx];
+        let cd = cold_chunks[idx];
+        let h_bytes = slice_rel(rest, rest_base, hd.offset, u64::from(hd.len))?;
+        let c_bytes = slice_rel(rest, rest_base, cd.offset, u64::from(cd.len))?;
+        decode_full_chunk_pair(h_bytes, &hd, c_bytes, &cd, repo_name)
+    })?;
 
-    let warnings = reader.read_vec(1, BinReader::read_string)?;
-    let packages = reader.read_vec(20, |r| r.read_pkg(&stored_fp.repo_name))?;
-    if reader.remaining() != 0 {
-        return None;
+    let mut packages = Vec::with_capacity(header.total_pkgs as usize);
+    for mut chunk in per_chunk {
+        packages.append(&mut chunk);
     }
+    Some(SnapshotPayload {
+        packages,
+        warnings: meta.warnings,
+    })
+}
 
+/// Verifies and decodes all hot summary chunks in parallel across available CPU
+/// cores without reading cold chunks.
+pub(super) fn decode_summary_parallel(
+    hot_region: &[u8],
+    hot_base: u64,
+    hot_chunks: &[ChunkDesc],
+    total_pkgs: usize,
+    repo_name: &str,
+    warnings: Vec<String>,
+) -> Option<SnapshotPayload> {
+    let per_chunk = run_parallel_chunks(hot_chunks.len(), |idx| {
+        let hd = hot_chunks[idx];
+        let h_bytes = slice_rel(hot_region, hot_base, hd.offset, u64::from(hd.len))?;
+        decode_hot_chunk_summary(h_bytes, &hd, repo_name)
+    })?;
+
+    let mut packages = Vec::with_capacity(total_pkgs);
+    for mut chunk in per_chunk {
+        packages.append(&mut chunk);
+    }
     Some(SnapshotPayload { packages, warnings })
 }
 
@@ -483,6 +715,7 @@ pub(super) fn decode_snapshot(
 mod tests {
     use super::*;
     use crate::cache::parse_md5_cache_entry;
+    use crate::cache::snapshot::{DirStamp, FileStamp, GitFingerprint, LayoutStamp, StampedText};
 
     fn sample_fingerprint() -> RepoFingerprint {
         RepoFingerprint {
@@ -550,8 +783,20 @@ mod tests {
         }
     }
 
+    fn decode_full_bytes(bytes: &[u8], expected_fp: &RepoFingerprint) -> Option<SnapshotPayload> {
+        let hdr_arr: &[u8; HEADER_LEN] = bytes.get(..HEADER_LEN)?.try_into().ok()?;
+        let header = decode_header(hdr_arr, bytes.len() as u64)?;
+        let meta_start = header.meta.offset as usize;
+        let meta_end = header.meta.end()? as usize;
+        let meta = decode_meta(bytes.get(meta_start..meta_end)?, header.meta.hash)?;
+        if &meta.fingerprint != expected_fp {
+            return None;
+        }
+        decode_full_parallel(bytes.get(meta_end..)?, header.hot_toc.offset, &header, meta)
+    }
+
     #[test]
-    fn binary_codec_round_trips_all_repo_pkg_fields_and_variants() {
+    fn v2_codec_round_trips_sorted_multi_chunk_and_empty_repos() {
         let fp = sample_fingerprint();
         let pkg1 = parse_md5_cache_entry(
             &"dev-libs/openssl-3.4.0-r01".parse().unwrap(),
@@ -574,66 +819,58 @@ mod tests {
         .unwrap();
         let warnings = vec!["non-fatal warning".to_owned()];
 
-        let encoded = encode_snapshot(&fp, &[pkg1.clone(), pkg2.clone()], &warnings);
+        let encoded = encode_snapshot(&fp, &[pkg1.clone(), pkg2.clone()], &warnings).unwrap();
         assert_eq!(&encoded[0..4], MAGIC);
-        assert_eq!(u32::from_le_bytes(encoded[4..8].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(encoded[4..8].try_into().unwrap()),
+            SNAPSHOT_VERSION
+        );
 
-        let decoded = decode_snapshot(&encoded, &fp).expect("valid snapshot must decode");
-        assert_eq!(decoded.packages, vec![pkg1, pkg2]);
+        let decoded = decode_full_bytes(&encoded, &fp).expect("valid v2 snapshot must decode");
+        assert_eq!(decoded.packages, vec![pkg2, pkg1]);
         assert_eq!(decoded.warnings, warnings);
-        // Exact original version text preserved (`-r01`).
-        assert_eq!(decoded.packages[0].cpv.version.as_str(), "3.4.0-r01");
+        assert_eq!(decoded.packages[1].cpv.version.as_str(), "3.4.0-r01");
+
+        let empty = encode_snapshot(&fp, &[], &warnings).unwrap();
+        let empty_decoded = decode_full_bytes(&empty, &fp).expect("empty repo must decode");
+        assert!(empty_decoded.packages.is_empty());
+        assert_eq!(empty_decoded.warnings, warnings);
     }
 
     #[test]
-    fn decoder_rejects_corrupt_truncated_wrong_version_and_bitflipped_inputs_without_panicking() {
+    fn decoder_rejects_truncation_bitflips_v1_trailing_bytes_and_huge_counts() {
         let fp = sample_fingerprint();
         let pkg = parse_md5_cache_entry(
             &"app-misc/hello-1.0".parse().unwrap(),
             "test-repo",
-            "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n",
+            "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=Hello\n",
         )
         .unwrap();
-        let valid = encode_snapshot(&fp, &[pkg], &[]);
+        let valid = encode_snapshot(&fp, &[pkg], &[]).unwrap();
 
-        // Truncations at every single byte offset.
         for cut in 0..valid.len() {
-            assert_eq!(decode_snapshot(&valid[..cut], &fp), None, "cut={cut}");
+            assert_eq!(decode_full_bytes(&valid[..cut], &fp), None, "cut={cut}");
         }
-
-        // Single bit-flip at every single byte offset.
         for pos in 0..valid.len() {
             let mut flipped = valid.clone();
             flipped[pos] ^= 0x01;
-            assert_eq!(decode_snapshot(&flipped, &fp), None, "pos={pos}");
+            assert_eq!(decode_full_bytes(&flipped, &fp), None, "pos={pos}");
         }
 
-        // Wrong format version with recomputed checksum.
-        let mut bad_ver = valid.clone();
-        bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
-        let body_len = bad_ver.len() - BLAKE2B_LEN;
-        let digest = Blake2b256::digest(&bad_ver[..body_len]);
-        bad_ver[body_len..].copy_from_slice(&digest);
-        assert_eq!(decode_snapshot(&bad_ver, &fp), None);
+        let mut v1 = valid.clone();
+        v1[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let h = fast_hash64(&v1[..HEADER_LEN - 8]);
+        v1[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&h.to_le_bytes());
+        assert_eq!(decode_full_bytes(&v1, &fp), None);
 
-        // Trailing garbage byte with recomputed checksum.
-        let mut trailing = valid[..body_len].to_vec();
+        let mut trailing = valid.clone();
         trailing.push(0x00);
-        let digest = Blake2b256::digest(&trailing);
-        trailing.extend_from_slice(&digest);
-        assert_eq!(decode_snapshot(&trailing, &fp), None);
+        assert_eq!(decode_full_bytes(&trailing, &fp), None);
 
-        // Adversarial huge varuint count inside a checksum-valid payload must
-        // return None immediately without OOM panic.
-        let mut huge = Vec::new();
-        huge.extend_from_slice(MAGIC);
-        huge.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-        let mut w = BinWriter::with_capacity(128);
-        w.write_fingerprint(&fp);
-        w.write_varuint(usize::MAX); // absurd warnings count
-        huge.extend_from_slice(&w.buf);
-        let digest = Blake2b256::digest(&huge);
-        huge.extend_from_slice(&digest);
-        assert_eq!(decode_snapshot(&huge, &fp), None);
+        let mut bad_meta = BinWriter::with_capacity(128);
+        bad_meta.write_fingerprint(&fp);
+        bad_meta.write_varuint(usize::MAX);
+        let bad_hash = fast_hash64(&bad_meta.buf);
+        assert_eq!(decode_meta(&bad_meta.buf, bad_hash), None);
     }
 }

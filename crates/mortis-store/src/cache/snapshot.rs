@@ -1,5 +1,6 @@
-//! Compact binary `md5-cache` repository snapshot cache with `<0.5 ms`
-//! self-invalidating disk fingerprints and BLAKE2b-256 integrity checks.
+//! Compact Format v2 columnar, multi-chunk parallel-decodable `md5-cache`
+//! repository snapshot cache with `<0.5 ms` self-invalidating disk
+//! fingerprints and fast 64-bit per-section/per-chunk integrity checks.
 //!
 //! Snapshots live under
 //! `<config_root>/var/cache/mortis/repo-index-<fnv1a64>.bin`, are written
@@ -7,19 +8,27 @@
 //! full parallel `md5-cache` scan on any mismatch, corruption, symlink, or
 //! permission error.
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use mortis_pms::Cpn;
 
 use crate::StoreError;
 use crate::config::RepoConfig;
 use crate::hooks::{is_effective_root, normalize_abs_path, verify_root_safe_dir};
 
 use super::RepoPkg;
-use super::snapshot_codec::{decode_snapshot, encode_snapshot};
+use super::snapshot_bin::{HEADER_LEN, MAX_SNAPSHOT_BYTES, MetaPayload, SnapshotHeader};
+use super::snapshot_codec::{
+    decode_chunk_pair_indices, decode_cold_toc, decode_full_parallel, decode_header,
+    decode_hot_toc_chunks, decode_hot_toc_directory, decode_meta, decode_summary_parallel,
+    encode_snapshot,
+};
 
 const NO_REPO_CACHE_ENV: &str = "MORTIS_NO_REPO_CACHE";
 
@@ -27,7 +36,6 @@ const MAX_STAMP_TEXT_BYTES: u64 = 256;
 const MAX_LAYOUT_HASH_BYTES: u64 = 8 * 1024;
 const MAX_GITDIR_FILE_BYTES: u64 = 4 * 1024;
 const MAX_PACKED_REFS_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -35,6 +43,14 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SnapshotPayload {
     pub(super) packages: Vec<RepoPkg>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// Decoded targeted query result from a verified repository snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SnapshotQueryPayload {
+    pub(super) packages: Vec<RepoPkg>,
+    pub(super) all_cpns: Vec<Cpn>,
     pub(super) warnings: Vec<String>,
 }
 
@@ -453,28 +469,179 @@ fn ensure_writable_cache_dir_checked(cache_dir: &Path, enforce_root_safety: bool
     true
 }
 
-/// Attempts to read, fingerprint-match, integrity-verify, and decode a cached
-/// snapshot for `expected_fp`. Returns `None` on any miss, symlink, mismatch,
-/// or corruption (never panics, never errors).
+fn read_exact_vec(file: &mut File, len: u64) -> Option<Vec<u8>> {
+    let len_usize = usize::try_from(len).ok()?;
+    let mut buf = vec![0u8; len_usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn read_at_exact(file: &mut File, offset: u64, len: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    read_exact_vec(file, len)
+}
+
+/// Opens the snapshot safely (`O_NOFOLLOW`, regular file only), validates the
+/// fixed header and Meta section, and confirms the stored fingerprint matches
+/// `expected_fp` BEFORE reading any TOC or chunk data.
+fn open_and_validate_meta(
+    config_root: &Path,
+    expected_fp: &RepoFingerprint,
+    repo_location: &Path,
+) -> Option<(File, SnapshotHeader, MetaPayload)> {
+    let (path, _) = snapshot_file_path(config_root, &expected_fp.repo_name, repo_location)?;
+    let lmeta = fs::symlink_metadata(&path).ok()?;
+    // Reject symlinks and non-regular files (directories, FIFOs, etc.) before open.
+    if !lmeta.file_type().is_file() || lmeta.len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    file.read_exact(&mut hdr_buf).ok()?;
+    let header = decode_header(&hdr_buf, fmeta.len())?;
+
+    let meta_buf = read_exact_vec(&mut file, header.meta.len)?;
+    let meta = decode_meta(&meta_buf, header.meta.hash)?;
+    if &meta.fingerprint != expected_fp {
+        return None;
+    }
+    Some((file, header, meta))
+}
+
+/// Attempts to read, fingerprint-match, integrity-verify, and parallel-decode
+/// a full cached snapshot for `expected_fp`. Returns `None` on any miss,
+/// symlink, version mismatch, or corruption (never panics, never errors).
 pub(super) fn read_snapshot(
     config_root: &Path,
     expected_fp: &RepoFingerprint,
     repo_location: &Path,
 ) -> Option<SnapshotPayload> {
-    let (path, _) = snapshot_file_path(config_root, &expected_fp.repo_name, repo_location)?;
-    let meta = fs::symlink_metadata(&path).ok()?;
-    // Ignore symlinks and non-regular files (directories, FIFOs, etc.).
-    if !meta.file_type().is_file() || meta.len() > MAX_SNAPSHOT_BYTES {
-        return None;
+    let (mut file, header, meta) = open_and_validate_meta(config_root, expected_fp, repo_location)?;
+    let rest_len = header.total_file_len.checked_sub(header.hot_toc.offset)?;
+    let rest = read_exact_vec(&mut file, rest_len)?;
+    decode_full_parallel(&rest, header.hot_toc.offset, &header, meta)
+}
+
+/// Reads ONLY the Header, Meta, Hot TOC, and Hot Chunks (skipping Cold TOC and
+/// Cold Chunks completely) and parallel-decodes summary [`RepoPkg`] entries for
+/// `mortis search`.
+pub(super) fn read_snapshot_summary(
+    config_root: &Path,
+    expected_fp: &RepoFingerprint,
+    repo_location: &Path,
+) -> Option<SnapshotPayload> {
+    let (mut file, header, meta) = open_and_validate_meta(config_root, expected_fp, repo_location)?;
+    let hot_toc_buf = read_exact_vec(&mut file, header.hot_toc.len)?;
+    let hot_toc = decode_hot_toc_chunks(&hot_toc_buf, &header)?;
+    if hot_toc.chunks.is_empty() {
+        return Some(SnapshotPayload {
+            packages: Vec::new(),
+            warnings: meta.warnings,
+        });
     }
-    let bytes = fs::read(&path).ok()?;
-    decode_snapshot(&bytes, expected_fp)
+
+    let hot_start = hot_toc.chunks[0].offset;
+    let hot_end = hot_toc.chunks.last()?.end()?;
+    let hot_len = hot_end.checked_sub(hot_start)?;
+    let hot_region = read_at_exact(&mut file, hot_start, hot_len)?;
+
+    decode_summary_parallel(
+        &hot_region,
+        hot_start,
+        &hot_toc.chunks,
+        header.total_pkgs as usize,
+        &meta.fingerprint.repo_name,
+        meta.warnings,
+    )
+}
+
+/// Reads ONLY Header, Meta, TOCs, and the specific Hot+Cold chunk(s) matching
+/// `exact_cpn` (if `Some`) or `bare_name` (if `exact_cpn` is `None`), decoding
+/// ONLY matching full [`RepoPkg`] entries while returning all repository CPNs
+/// from the sorted CPN directory for fuzzy suggestions.
+pub(super) fn read_snapshot_for_query(
+    config_root: &Path,
+    expected_fp: &RepoFingerprint,
+    repo_location: &Path,
+    exact_cpn: Option<&Cpn>,
+    bare_name: Option<&str>,
+) -> Option<SnapshotQueryPayload> {
+    let (mut file, header, meta) = open_and_validate_meta(config_root, expected_fp, repo_location)?;
+    let hot_toc_buf = read_exact_vec(&mut file, header.hot_toc.len)?;
+    let cold_toc_buf = read_exact_vec(&mut file, header.cold_toc.len)?;
+    let hot_toc = decode_hot_toc_directory(&hot_toc_buf, &header)?;
+    let cold_chunks = decode_cold_toc(&cold_toc_buf, &header, &hot_toc.chunks)?;
+
+    let mut matched_by_chunk: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut matched_total = 0usize;
+    if let Some(target) = exact_cpn {
+        if let Ok(pos) = hot_toc.entries.binary_search_by(|e| e.cpn.cmp(target)) {
+            let e = &hot_toc.entries[pos];
+            matched_by_chunk
+                .entry(e.chunk_idx)
+                .or_default()
+                .extend(e.start_in_chunk..e.start_in_chunk + e.count);
+            matched_total += e.count;
+        }
+    } else if let Some(name) = bare_name {
+        for e in &hot_toc.entries {
+            if e.cpn.package == name {
+                matched_by_chunk
+                    .entry(e.chunk_idx)
+                    .or_default()
+                    .extend(e.start_in_chunk..e.start_in_chunk + e.count);
+                matched_total += e.count;
+            }
+        }
+    }
+
+    let all_cpns: Vec<Cpn> = hot_toc.entries.into_iter().map(|e| e.cpn).collect();
+    if matched_by_chunk.is_empty() {
+        return Some(SnapshotQueryPayload {
+            packages: Vec::new(),
+            all_cpns,
+            warnings: meta.warnings,
+        });
+    }
+
+    let repo_name = meta.fingerprint.repo_name.as_str();
+    let mut packages = Vec::with_capacity(matched_total);
+    for (chunk_idx, local_indices) in matched_by_chunk {
+        let hd = *hot_toc.chunks.get(chunk_idx)?;
+        let cd = *cold_chunks.get(chunk_idx)?;
+        let hot_bytes = read_at_exact(&mut file, hd.offset, u64::from(hd.len))?;
+        let cold_bytes = read_at_exact(&mut file, cd.offset, u64::from(cd.len))?;
+        let mut decoded = decode_chunk_pair_indices(
+            &hot_bytes,
+            &hd,
+            &cold_bytes,
+            &cd,
+            &local_indices,
+            repo_name,
+        )?;
+        packages.append(&mut decoded);
+    }
+
+    Some(SnapshotQueryPayload {
+        packages,
+        all_cpns,
+        warnings: meta.warnings,
+    })
 }
 
 /// Serializes and atomically writes a repository snapshot under
 /// `<config_root>/var/cache/mortis/`. Returns `true` if written cleanly, or
 /// `false` if skipped (root safety check failed, unwritable/read-only cache
-/// dir, or any write error).
+/// dir, size limit exceeded, or any write error).
 pub(super) fn write_snapshot(
     config_root: &Path,
     fp: &RepoFingerprint,
@@ -493,7 +660,9 @@ pub(super) fn write_snapshot(
         return false;
     }
 
-    let encoded = encode_snapshot(fp, packages, warnings);
+    let Some(encoded) = encode_snapshot(fp, packages, warnings) else {
+        return false;
+    };
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         ".repo-index-{hash:016x}.mortis.{}.{seq}.tmp",
