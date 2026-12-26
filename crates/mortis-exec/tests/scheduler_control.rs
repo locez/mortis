@@ -15,7 +15,7 @@ use mortis_exec::{
 };
 use mortis_kernel::Capabilities;
 use mortis_plan::{
-    ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, PlannedDep, PreservedLib,
+    ActionKind, DepEdgeKind, ExecItemOutcome, ExecOptions, ExecReport, PlannedDep, PreservedLib,
 };
 
 use common::{
@@ -424,17 +424,38 @@ fn dry_run_and_world_targets_work_cleanly() {
         .unwrap();
     assert!(dry_rep.dry_run);
     assert_eq!(dry_rep.summary.planned, 4);
+    assert!(dry_rep.recorded_world.is_empty());
+    assert!(dry_rep.deselected_world.is_empty());
     assert!(dry_rep.items[0].barrier); // in_system
     assert!(dry_rep.items[1].barrier); // toolchain
     assert!(!dry_rep.items[2].barrier); // ordinary lib (no drain barrier!)
     assert!(!dry_rep.items[3].barrier); // leaf
 
+    // Empty wave early return must yield empty recorded_world & deselected_world.
+    let empty_sched = Scheduler::new(ExecOptions::default(), Arc::new(AtomicBool::new(false)));
+    let empty_rep = rt()
+        .block_on(empty_sched.run(
+            &empty_solver_data(),
+            &plan(vec![]),
+            &Capabilities::default(),
+        ))
+        .unwrap();
+    assert!(empty_rep.is_success());
+    assert!(empty_rep.recorded_world.is_empty());
+    assert!(empty_rep.deselected_world.is_empty());
+    let empty_json = serde_json::to_string(&empty_rep).unwrap();
+    assert!(!empty_json.contains("recorded_world"));
+    assert!(!empty_json.contains("deselected_world"));
+    assert_eq!(ExecReport::from_json(&empty_json).unwrap(), empty_rep);
+
     for oneshot in [false, true] {
         let trace = TraceState::new();
+        let mut merger = MockMerger::new(Arc::clone(&trace));
+        merger.finalize_outcome.recorded_world = vec!["app-misc/foo".into(), "app-misc/foo".into()];
         let mut caps = base_caps(
             &trace,
             MockRunner::new(Arc::clone(&trace)),
-            MockMerger::new(Arc::clone(&trace)),
+            merger,
             StaticProbe::new(ample_metrics()),
         );
         caps.provide(WorldTargets(vec!["@world".into(), "app-misc/foo".into()]))
@@ -461,6 +482,20 @@ fn dry_run_and_world_targets_work_cleanly() {
             if oneshot { None } else { Some("app-misc/foo") }
         );
         assert!(!bar.record_world);
+        assert!(rep.deselected_world.is_empty());
+        let json = serde_json::to_string(&rep).unwrap();
+        assert!(!json.contains("deselected_world"));
+        if oneshot {
+            assert!(
+                rep.recorded_world.is_empty(),
+                "oneshot must always yield empty ExecReport.recorded_world"
+            );
+            assert!(!json.contains("recorded_world"));
+        } else {
+            assert_eq!(rep.recorded_world, vec!["app-misc/foo"]);
+            assert!(json.contains("\"recorded_world\""));
+        }
+        assert_eq!(ExecReport::from_json(&json).unwrap(), rep);
     }
 }
 

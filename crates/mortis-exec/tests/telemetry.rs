@@ -13,12 +13,12 @@ use std::time::Duration;
 use mortis_exec::{
     AdmissionConfig, HostMetrics, MemSnapshot, MergeProvider, NativeMergeProvider,
     PortageMergeConfig, PortageMergeProvider, PsiSnapshot, Scheduler, StagedBuild, TmpdirSnapshot,
-    WorldTargets,
+    WorldDeselect, WorldTargets,
 };
 use mortis_merge::{MergeConfig, MergeFeatures};
 use mortis_plan::{
-    ActionKind, Distfile, ElogEntry, ExecOptions, FetchManifest, PreservedLib, Restrict,
-    SCHEMA_VERSION, Settings,
+    ActionKind, Distfile, ElogEntry, ExecOptions, ExecReport, FetchManifest, PreservedLib,
+    Restrict, SCHEMA_VERSION, Settings,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -357,6 +357,18 @@ fn structured_report_build_elapsed_ms_and_bare_world_targets() {
         "recorded sys-apps/ripgrep in @world".into(),
         "recorded dev-lang/python:3.13 in @world".into(),
     ];
+    merger.finalize_outcome.recorded_world = vec![
+        "sys-apps/ripgrep".into(),
+        String::new(),
+        "sys-apps/ripgrep".into(),
+        "dev-lang/python:3.13".into(),
+        "app-portage/mortis-bin".into(),
+    ];
+    merger.finalize_outcome.deselected_world = vec![
+        "app-misc/obsolete".into(),
+        String::new(),
+        "app-misc/obsolete".into(),
+    ];
     merger.finalize_outcome.notices = vec!["ad-hoc non-structured notice".into()];
 
     let mut caps = base_caps(&trace, runner, merger, StaticProbe::new(ample_metrics()));
@@ -369,6 +381,8 @@ fn structured_report_build_elapsed_ms_and_bare_world_targets() {
         "mortis-bin::locez".into(),
     ]))
     .unwrap();
+    caps.provide(WorldDeselect(vec!["app-misc/obsolete".into()]))
+        .unwrap();
 
     let sched = Scheduler::new(
         ExecOptions {
@@ -446,8 +460,23 @@ fn structured_report_build_elapsed_ms_and_bare_world_targets() {
             "recorded dev-lang/python:3.13 in @world",
         ]
     );
+    assert_eq!(
+        report.recorded_world,
+        vec![
+            "sys-apps/ripgrep",
+            "dev-lang/python:3.13",
+            "app-portage/mortis-bin",
+        ]
+    );
+    assert_eq!(report.deselected_world, vec!["app-misc/obsolete"]);
 
-    // 4. Only ad-hoc non-structured notice emitted as ExecEvent::Notice.
+    // 4. ExecReport JSON round-trip preserves structured @world fields.
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("\"recorded_world\""));
+    assert!(json.contains("\"deselected_world\""));
+    assert_eq!(ExecReport::from_json(&json).unwrap(), report);
+
+    // 5. Only ad-hoc non-structured notice emitted as ExecEvent::Notice.
     let notice_events: Vec<String> = trace
         .events
         .lock()

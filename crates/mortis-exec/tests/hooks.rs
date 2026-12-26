@@ -29,7 +29,7 @@ use mortis_exec::seam::{
 };
 use mortis_kernel::Capabilities;
 use mortis_merge::{MergeConfig, MergeFeatures};
-use mortis_plan::{ActionKind, ElogEntry, ExecOptions};
+use mortis_plan::{ActionKind, ElogEntry, ExecOptions, ExecReport};
 use mortis_pms::{Cpn, Cpv, Slot};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
@@ -176,7 +176,9 @@ impl MergeProvider for StubMerger {
             self.finalize_calls.fetch_add(1, Ordering::SeqCst);
             self.deselect_seen.lock().unwrap().push(deselect.to_vec());
             let mut out = self.finalize_outcome.clone();
-            out.deselected_world = deselect.to_vec();
+            if out.deselected_world.is_empty() {
+                out.deselected_world = deselect.to_vec();
+            }
             Ok(out)
         })
     }
@@ -393,12 +395,22 @@ fn world_deselect_runs_on_success_skips_on_failure_and_surfaces_unmerge_notices(
         *ok_merger.deselect_seen.lock().unwrap(),
         vec![vec!["app-misc/a".to_owned(), "app-misc/b".to_owned()]]
     );
+    assert_eq!(rep_ok.deselected_world, vec!["app-misc/a", "app-misc/b"]);
+    assert!(rep_ok.recorded_world.is_empty());
+    let ok_json = serde_json::to_string(&rep_ok).unwrap();
+    assert!(ok_json.contains("\"deselected_world\""));
+    assert!(!ok_json.contains("recorded_world"));
+    assert_eq!(ExecReport::from_json(&ok_json).unwrap(), rep_ok);
 
     // 2. Partial failure (even under keep_going) -> finalize_wave still flushes elog,
     //    but NEVER passes deselect atoms so `@world` is never mutated on failed prune.
     for keep_going in [false, true] {
         let fail_merger = Arc::new(StubMerger {
             fail_unmerge: Some("app-misc/b-1.0".into()),
+            finalize_outcome: FinalizeOutcome {
+                deselected_world: vec!["app-misc/must-be-cleared".into()],
+                ..FinalizeOutcome::default()
+            },
             ..StubMerger::default()
         });
         let mut caps_fail = scheduler_caps(
@@ -428,6 +440,11 @@ fn world_deselect_runs_on_success_skips_on_failure_and_surfaces_unmerge_notices(
             vec![Vec::<String>::new()],
             "deselect must be empty on failed prune (keep_going={keep_going})"
         );
+        assert!(
+            rep_fail.deselected_world.is_empty(),
+            "ExecReport.deselected_world must be empty on failed prune (keep_going={keep_going})"
+        );
+        assert!(rep_fail.recorded_world.is_empty());
     }
 
     // 3. Aborted prune wave (signal arrives while 1st unmerge is in-flight):
@@ -473,6 +490,12 @@ fn world_deselect_runs_on_success_skips_on_failure_and_surfaces_unmerge_notices(
     let abort_outcomes = abort_spy.finalize_outcomes.lock().unwrap();
     assert_eq!(abort_outcomes.len(), 1);
     assert!(abort_outcomes[0].deselected_world.is_empty());
+    assert!(rep_abort.deselected_world.is_empty());
+    assert!(rep_abort.recorded_world.is_empty());
+    let abort_json = serde_json::to_string(&rep_abort).unwrap();
+    assert!(!abort_json.contains("deselected_world"));
+    assert!(!abort_json.contains("recorded_world"));
+    assert_eq!(ExecReport::from_json(&abort_json).unwrap(), rep_abort);
 
     // 4. Non-uninstall wave must never forward WorldDeselect even if provided.
     let merge_plan = plan(vec![action(ActionKind::Ebuild, "app-misc/only-merge-1.0")]);
@@ -494,6 +517,8 @@ fn world_deselect_runs_on_success_skips_on_failure_and_surfaces_unmerge_notices(
         vec![Vec::<String>::new()],
         "merge-only wave with 0 uninstalls must pass empty deselect slice"
     );
+    assert!(rep_merge.deselected_world.is_empty());
+    assert!(rep_merge.recorded_world.is_empty());
 }
 
 #[test]
@@ -791,6 +816,14 @@ pkg_postrm() {
         "expected exact structured deselected_world from NativeMergeProvider (excluding absent atom)"
     );
     assert!(spy_outcomes[0].recorded_world.is_empty());
+    assert_eq!(
+        urep.deselected_world,
+        vec!["app-misc/lifehook"],
+        "expected structured deselected_world wired onto ExecReport"
+    );
+    assert!(urep.recorded_world.is_empty());
+    let urep_json = serde_json::to_string(&urep).unwrap();
+    assert_eq!(ExecReport::from_json(&urep_json).unwrap(), urep);
     assert!(
         sink.0.lock().unwrap().is_empty(),
         "structured elogs/world_notices must not be duplicated onto ExecEvent::Notice"

@@ -312,6 +312,8 @@ impl WaveState {
                 .chain(finalize.preserved_libs),
         );
         let world_notices = dedup_ordered(finalize.world_notices);
+        let recorded_world = dedup_ordered(finalize.recorded_world);
+        let deselected_world = dedup_ordered(finalize.deselected_world);
 
         emit(
             sink,
@@ -333,6 +335,8 @@ impl WaveState {
             protected_files,
             preserved_libs,
             world_notices,
+            recorded_world,
+            deselected_world,
         }
     }
 }

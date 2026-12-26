@@ -156,6 +156,8 @@ pub fn plan(actions: Vec<PlannedAction>) -> ResolvePlan {
         rebuild_causes: Vec::new(),
         use_expand: Vec::new(),
         use_expand_hidden: Vec::new(),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
     }
 }
 
