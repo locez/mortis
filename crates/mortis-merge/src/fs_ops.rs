@@ -62,6 +62,11 @@ pub struct UnmergeReport {
     pub preserved_files: Vec<PathBuf>,
     /// Non-fatal lifecycle notices (e.g. `pkg_prerm`/`pkg_postrm` warnings).
     pub notices: Vec<String>,
+    /// True if any removed non-directory entry lay under `/etc/env.d/` (or `<EPREFIX>/etc/env.d/`).
+    pub touched_env_d: bool,
+    /// True if any removed non-directory entry looked like a shared library or
+    /// `preserved_libs_registry` changed.
+    pub touched_shared_libs: bool,
 }
 
 struct InstallCtx<'a> {
@@ -367,6 +372,7 @@ pub fn unmerge_contents_diff(
     let preserve_keys: HashSet<ParentKey> =
         preserve_live.iter().filter_map(|p| parent_key(p)).collect();
 
+    let eprefix = eprefix_for(config);
     let (mut report, mut dirs) = (UnmergeReport::default(), Vec::new());
     for entry in old_contents {
         if let ContentsEntry::Dir { path } = entry {
@@ -395,7 +401,15 @@ pub fn unmerge_contents_diff(
             continue;
         }
         match fs::remove_file(&live) {
-            Ok(()) => report.removed_files += 1,
+            Ok(()) => {
+                report.removed_files += 1;
+                if is_env_d_path(entry.path(), &eprefix) {
+                    report.touched_env_d = true;
+                }
+                if is_shared_lib_path(entry.path()) {
+                    report.touched_shared_libs = true;
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err(&live, e)),
         }
@@ -704,6 +718,44 @@ fn hex_lower(bytes: &[u8]) -> String {
             let _ = write!(&mut s, "{b:02x}");
             s
         })
+}
+
+pub(crate) fn eprefix_for(config: &MergeConfig) -> String {
+    config
+        .eroot
+        .strip_prefix(&config.root)
+        .ok()
+        .map(|p| p.to_string_lossy().trim_matches('/').to_owned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_env_d_path(path: &str, eprefix: &str) -> bool {
+    fn has_env_d_prefix<'a>(mut it: impl Iterator<Item = &'a str>) -> bool {
+        it.next() == Some("etc") && it.next() == Some("env.d") && it.next().is_some()
+    }
+
+    let comps = || path.split('/').filter(|s| !s.is_empty());
+    if has_env_d_prefix(comps()) {
+        return true;
+    }
+    let mut ep_it = eprefix.split('/').filter(|s| !s.is_empty()).peekable();
+    if ep_it.peek().is_none() {
+        return false;
+    }
+    let mut it = comps();
+    for ep_comp in ep_it {
+        if it.next() != Some(ep_comp) {
+            return false;
+        }
+    }
+    has_env_d_prefix(it)
+}
+
+pub(crate) fn is_shared_lib_path(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".so") || name.contains(".so.")
 }
 
 fn io_err(path: &Path, source: io::Error) -> MergeError {

@@ -12,12 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_pms::Cpv;
 
-use crate::archive;
 use crate::collision::{CollisionPolicy, check_collisions};
 use crate::elf::{
-    LinkageMap, PreservedLibEntry, PreservedLibRegistry, format_needed_elf_2, scan_image_elfs,
+    LinkageMap, NeededEntry, PreservedLibEntry, PreservedLibRegistry, format_needed_elf_2,
+    scan_image_elfs,
 };
-use crate::fs_ops::{UnmergeReport, install_image_tree_with_xattrs, unmerge_contents_diff};
+use crate::fs_ops::{
+    UnmergeReport, eprefix_for, install_image_tree_with_xattrs, is_env_d_path, is_shared_lib_path,
+    unmerge_contents_diff,
+};
 use crate::mask;
 use crate::preserved::{
     append_preserved_contents, prune_unused_preserved, read_vdb_contents,
@@ -79,20 +82,24 @@ struct InstalledInstance {
     contents: Vec<ContentsEntry>,
 }
 
-struct CoreMergeInput<'a> {
-    cpv: &'a str,
-    slot: &'a str,
-    ebuild_path: Option<PathBuf>,
-    build_dir: &'a Path,
-    image_dir: &'a Path,
-    build_info_dir: &'a Path,
-    defined_phases: &'a [String],
-    binpkg_md5: Option<&'a str>,
-    image_xattrs: Option<&'a BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
-    is_binpkg: bool,
+pub(crate) struct CoreMergeInput<'a> {
+    pub(crate) cpv: &'a str,
+    pub(crate) slot: &'a str,
+    pub(crate) ebuild_path: Option<PathBuf>,
+    pub(crate) build_dir: &'a Path,
+    pub(crate) image_dir: &'a Path,
+    pub(crate) build_info_dir: &'a Path,
+    pub(crate) defined_phases: &'a [String],
+    pub(crate) binpkg_md5: Option<&'a str>,
+    pub(crate) image_xattrs: Option<&'a BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
+    pub(crate) pre_scanned_elfs: Option<Vec<NeededEntry>>,
+    pub(crate) install_mask_applied: bool,
+    pub(crate) sfperms_applied: bool,
+    pub(crate) is_binpkg: bool,
 }
 
-struct DirCleanupGuard(PathBuf, bool);
+#[derive(Debug)]
+pub(crate) struct DirCleanupGuard(pub(crate) PathBuf, pub(crate) bool);
 
 impl Drop for DirCleanupGuard {
     fn drop(&mut self) {
@@ -102,7 +109,11 @@ impl Drop for DirCleanupGuard {
     }
 }
 
-fn parse_cpv(cpv: &str) -> Result<Cpv, MergeError> {
+pub(crate) fn next_stage_seq() -> u64 {
+    STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn parse_cpv(cpv: &str) -> Result<Cpv, MergeError> {
     cpv.parse()
         .map_err(|e| MergeError::InvalidInput(format!("invalid CPV '{cpv}': {e}")))
 }
@@ -133,6 +144,9 @@ pub fn merge_staged(
             defined_phases: &defined,
             binpkg_md5: None,
             image_xattrs: None,
+            pre_scanned_elfs: None,
+            install_mask_applied: false,
+            sfperms_applied: false,
             is_binpkg: false,
         },
     )
@@ -143,39 +157,8 @@ pub fn merge_binpkg(
     engine: &MergeEngine<'_>,
     input: &BinpkgMergeInput,
 ) -> Result<MergeResult, MergeError> {
-    let parsed = parse_cpv(&input.cpv)?;
-    let pf = parsed.pf();
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let staging_dir = engine
-        .config()
-        .tmpdir
-        .join("mortis-merge")
-        .join(&parsed.category)
-        .join(format!("{pf}-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&staging_dir).map_err(|e| io_err(&staging_dir, e))?;
-    let _stage_guard = DirCleanupGuard(staging_dir.clone(), !engine.config().features.noclean);
-
-    let extracted = archive::extract_binpkg(&input.pkg_path, &staging_dir)?;
-    let slot =
-        read_trimmed(&extracted.metadata_dir.join("SLOT")).unwrap_or_else(|| input.slot.clone());
-    let defined = resolve_defined_phases(&extracted.metadata_dir, &input.defined_phases);
-    let ebuild_path = find_ebuild_in(&extracted.metadata_dir, &pf);
-
-    merge_core(
-        engine,
-        CoreMergeInput {
-            cpv: &input.cpv,
-            slot: &slot,
-            ebuild_path,
-            build_dir: &staging_dir,
-            image_dir: &extracted.image_dir,
-            build_info_dir: &extracted.metadata_dir,
-            defined_phases: &defined,
-            binpkg_md5: Some(&extracted.binpkg_md5),
-            image_xattrs: Some(&extracted.image_xattrs),
-            is_binpkg: true,
-        },
-    )
+    let prepared = crate::prepare::prepare_binpkg(engine.config(), input)?;
+    crate::prepare::commit_prepared_binpkg(engine, prepared)
 }
 
 /// Unmerges an installed package (`pkg_prerm` -> file removal -> `pkg_postrm` -> VDB delete).
@@ -267,11 +250,12 @@ pub fn unmerge(
     }
     if reg_dirty {
         preserved_reg.store(&reg_path)?;
+        report.touched_shared_libs = true;
     }
     Ok(report)
 }
 
-fn merge_core(
+pub(crate) fn merge_core(
     engine: &MergeEngine<'_>,
     input: CoreMergeInput<'_>,
 ) -> Result<MergeResult, MergeError> {
@@ -302,9 +286,11 @@ fn merge_core(
         })?);
     }
     let eprefix = eprefix_for(config);
-    let effective_mask = effective_install_mask(config, &eprefix);
-    if !effective_mask.is_empty() {
-        mask::apply_install_mask(input.image_dir, &eprefix, &effective_mask)?;
+    if !input.install_mask_applied {
+        let effective_mask = effective_install_mask(config, &eprefix);
+        if !effective_mask.is_empty() {
+            mask::apply_install_mask(input.image_dir, &eprefix, &effective_mask)?;
+        }
     }
 
     // 1. Load preserved_libs_registry & run collision check.
@@ -357,14 +343,17 @@ fn merge_core(
             is_binpkg: input.is_binpkg,
         })?);
     }
-    if config.features.sfperms && !run_preinst {
+    if config.features.sfperms && !run_preinst && !input.sfperms_applied {
         mask::apply_sfperms(input.image_dir)?;
     }
 
     // 3. Ensure NEEDED.ELF.2 exists in build-info before staging VDB (after pkg_preinst).
     let needed_file = input.build_info_dir.join("NEEDED.ELF.2");
     if !needed_file.is_file() {
-        let elfs = scan_image_elfs(input.image_dir)?;
+        let elfs = match input.pre_scanned_elfs {
+            Some(elfs) if !run_preinst && !config.features.needs_instprep => elfs,
+            _ => scan_image_elfs(input.image_dir)?,
+        };
         if !elfs.is_empty() {
             fs::write(&needed_file, format_needed_elf_2(&elfs))
                 .map_err(|e| io_err(&needed_file, e))?;
@@ -425,6 +414,15 @@ fn merge_core(
     };
 
     let keep_contents = install_rep.contents;
+    let mut touched_env_d = false;
+    let mut touched_shared_libs = false;
+    for entry in &keep_contents {
+        if matches!(entry, ContentsEntry::Dir { .. }) {
+            continue;
+        }
+        touched_env_d |= is_env_d_path(entry.path(), &eprefix);
+        touched_shared_libs |= is_shared_lib_path(entry.path());
+    }
     let mut final_contents = keep_contents.clone();
     let mut reg_dirty = false;
     let mut unmerged_old_cpvs = Vec::new();
@@ -460,13 +458,15 @@ fn merge_core(
         if run_prerm {
             run_nonfatal_phase(engine.hook(), &old_req(PhaseKind::Prerm), &mut notices);
         }
-        let _ = unmerge_contents_diff(
+        let unmerge_rep = unmerge_contents_diff(
             config,
             &old.contents,
             &keep_contents,
             &old_preserve_paths,
             &protect,
         )?;
+        touched_env_d |= unmerge_rep.touched_env_d;
+        touched_shared_libs |= unmerge_rep.touched_shared_libs;
         if run_postrm {
             run_nonfatal_phase(engine.hook(), &old_req(PhaseKind::Postrm), &mut notices);
         }
@@ -556,6 +556,10 @@ fn merge_core(
         && prune_unused_preserved(config, &mut preserved_reg)?
     {
         preserved_reg.store(&reg_path)?;
+        reg_dirty = true;
+    }
+    if !preserved_libs.is_empty() || reg_dirty {
+        touched_shared_libs = true;
     }
 
     Ok(MergeResult {
@@ -565,6 +569,8 @@ fn merge_core(
         unmerged_old_cpvs,
         preserved_libs,
         notices,
+        touched_env_d,
+        touched_shared_libs,
     })
 }
 
@@ -602,16 +608,7 @@ fn dir_mtime_ns(dir: &Path) -> Option<(i64, i64)> {
     fs::metadata(dir).ok().map(|m| (m.mtime(), m.mtime_nsec()))
 }
 
-fn eprefix_for(config: &MergeConfig) -> String {
-    config
-        .eroot
-        .strip_prefix(&config.root)
-        .ok()
-        .map(|p| p.to_string_lossy().trim_matches('/').to_owned())
-        .unwrap_or_default()
-}
-
-fn effective_install_mask(config: &MergeConfig, eprefix: &str) -> Vec<String> {
+pub(crate) fn effective_install_mask(config: &MergeConfig, eprefix: &str) -> Vec<String> {
     let mut patterns = config.install_mask.clone();
     for (enabled, sub) in [
         (config.features.noman, "man"),
@@ -680,7 +677,11 @@ fn find_slot_instances(
     Ok(out)
 }
 
-fn ensure_required_meta(meta_dir: &Path, cpv: &Cpv, slot: &str) -> Result<(), MergeError> {
+pub(crate) fn ensure_required_meta(
+    meta_dir: &Path,
+    cpv: &Cpv,
+    slot: &str,
+) -> Result<(), MergeError> {
     let pf = cpv.pf();
     let defaults = [
         ("CATEGORY", cpv.category.as_str()),
@@ -697,7 +698,7 @@ fn ensure_required_meta(meta_dir: &Path, cpv: &Cpv, slot: &str) -> Result<(), Me
     Ok(())
 }
 
-fn resolve_defined_phases(meta_dir: &Path, hint: &[String]) -> Vec<String> {
+pub(crate) fn resolve_defined_phases(meta_dir: &Path, hint: &[String]) -> Vec<String> {
     if let Some(raw) = read_trimmed(&meta_dir.join("DEFINED_PHASES")) {
         let parsed: Vec<String> = raw
             .split_whitespace()
@@ -711,7 +712,7 @@ fn resolve_defined_phases(meta_dir: &Path, hint: &[String]) -> Vec<String> {
     hint.iter().filter(|s| *s != "-").cloned().collect()
 }
 
-fn has_phase(phases: &[String], target: &str) -> bool {
+pub(crate) fn has_phase(phases: &[String], target: &str) -> bool {
     phases.iter().any(|p| p == target)
 }
 
@@ -739,7 +740,7 @@ fn preserved_registry_path(config: &MergeConfig) -> PathBuf {
     config.eroot.join("var/lib/portage/preserved_libs_registry")
 }
 
-fn find_ebuild_in(dir: &Path, pf: &str) -> Option<PathBuf> {
+pub(crate) fn find_ebuild_in(dir: &Path, pf: &str) -> Option<PathBuf> {
     let p = dir.join(format!("{pf}.ebuild"));
     p.is_file().then_some(p)
 }
@@ -748,14 +749,14 @@ fn base_slot(slot: &str) -> &str {
     slot.split('/').next().unwrap_or(slot).trim()
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
+pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
 
-fn io_err(path: &Path, source: std::io::Error) -> MergeError {
+pub(crate) fn io_err(path: &Path, source: std::io::Error) -> MergeError {
     MergeError::Io {
         path: path.to_path_buf(),
         source,

@@ -10,8 +10,10 @@
 pub mod archive;
 pub mod collision;
 pub mod elf;
+pub mod finalize;
 pub mod fs_ops;
 pub mod mask;
+pub mod prepare;
 mod preserved;
 pub mod protect;
 mod sys_unix;
@@ -24,6 +26,7 @@ use std::path::{Path, PathBuf};
 use mortis_store::StoreError;
 use mortis_store::config::PortageConfig;
 
+pub use prepare::{PreparedBinpkg, commit_prepared_binpkg, prepare_binpkg};
 pub use transaction::{BinpkgMergeInput, StagedMergeInput};
 
 /// Feature flags relevant to package merging and unmerging.
@@ -305,6 +308,13 @@ pub struct MergeResult {
     pub preserved_libs: Vec<PathBuf>,
     /// Non-fatal notices (elog output, `pkg_postinst` warnings, config-protect alerts).
     pub notices: Vec<String>,
+    /// True if any installed or removed non-directory entry lay under `/etc/env.d/`
+    /// (or `<EPREFIX>/etc/env.d/`).
+    pub touched_env_d: bool,
+    /// True if any installed or removed non-directory entry looked like a shared
+    /// library (`*.so` / `*.so.*`), or `preserved_libs` was non-empty, or
+    /// `preserved_libs_registry` changed.
+    pub touched_shared_libs: bool,
 }
 
 /// Ebuild bash lifecycle hook phases invoked around filesystem merges/unmerges.
@@ -428,6 +438,14 @@ impl<'a> MergeEngine<'a> {
     /// Unpacks and merges a verified binary package archive (`.gpkg.tar` / `.tbz2`).
     pub fn merge_binpkg(&self, input: &BinpkgMergeInput) -> Result<MergeResult, MergeError> {
         transaction::merge_binpkg(self, input)
+    }
+
+    /// Commits a pre-extracted [`PreparedBinpkg`] against live `/` and VDB.
+    pub fn commit_prepared_binpkg(
+        &self,
+        prepared: PreparedBinpkg,
+    ) -> Result<MergeResult, MergeError> {
+        prepare::commit_prepared_binpkg(self, prepared)
     }
 
     /// Unmerges an installed package from VDB and `ROOT`.
