@@ -64,6 +64,7 @@ pub(crate) fn script(shell: Shell) -> &'static str {
 pub(crate) fn run_complete(shell: Shell, words: &[String]) -> u8 {
     let env_cr = std::env::var_os("PORTAGE_CONFIGROOT")
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("PORTAGE_OVERRIDE_EPREFIX").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
     let env_root = std::env::var_os("ROOT")
         .filter(|v| !v.is_empty())

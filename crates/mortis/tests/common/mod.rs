@@ -198,8 +198,10 @@ impl CliFixture {
         let mut cmd = Command::new(BIN);
         cmd.args(args)
             .env_remove("EMERGE_DEFAULT_OPTS")
+            .env_remove("EPREFIX")
             .env_remove("MORTIS_NO_HOOKS")
             .env_remove("PORTAGE_CONFIGROOT")
+            .env_remove("PORTAGE_OVERRIDE_EPREFIX")
             .env_remove("ROOT")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -26,7 +26,8 @@ use crate::output::{ColorChoice, Style};
 use crate::{hook_exec, prompt, weave_out, wiring};
 
 /// Resolves [`SolverConfig`] from explicit CLI overrides, falling back to
-/// non-empty `PORTAGE_CONFIGROOT` / `ROOT` process env vars, then `/`.
+/// non-empty `PORTAGE_CONFIGROOT` (then `PORTAGE_OVERRIDE_EPREFIX`, matching
+/// Portage `LocationsManager.__init__`) and `ROOT` process env vars, then `/`.
 pub(crate) fn solver_config(paths: &NativePaths) -> SolverConfig {
     solver_config_with(paths, |k| std::env::var_os(k))
 }
@@ -35,14 +36,21 @@ pub(crate) fn solver_config_with(
     paths: &NativePaths,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> SolverConfig {
-    let resolve_root = |cli: &Option<PathBuf>, var: &str| {
-        cli.clone()
-            .or_else(|| env(var).filter(|v| !v.is_empty()).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/"))
-    };
+    let non_empty = |var: &str| env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let config_root = paths
+        .config_root
+        .clone()
+        .or_else(|| non_empty("PORTAGE_CONFIGROOT"))
+        .or_else(|| non_empty("PORTAGE_OVERRIDE_EPREFIX"))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let root = paths
+        .root
+        .clone()
+        .or_else(|| non_empty("ROOT"))
+        .unwrap_or_else(|| PathBuf::from("/"));
     SolverConfig {
-        config_root: resolve_root(&paths.config_root, "PORTAGE_CONFIGROOT"),
-        root: resolve_root(&paths.root, "ROOT"),
+        config_root,
+        root,
         repo_overrides: paths.repo_overrides.clone(),
     }
 }
@@ -809,6 +817,26 @@ mod tests {
         assert_eq!(merged.config_root, PathBuf::from("/cli-cr"));
         assert_eq!(merged.root, PathBuf::from("/env-root"));
         assert_eq!(merged.repo_overrides.len(), 1);
+
+        // `PORTAGE_OVERRIDE_EPREFIX` defaults `config_root` while keeping `root` at `/`,
+        // matching Portage `LocationsManager.__init__`; explicit `PORTAGE_CONFIGROOT` wins.
+        let from_eprefix = solver_config_with(&empty, |k| match k {
+            "PORTAGE_OVERRIDE_EPREFIX" => Some(OsString::from("/opt/prefix")),
+            _ => None,
+        });
+        assert_eq!(from_eprefix.config_root, PathBuf::from("/opt/prefix"));
+        assert_eq!(from_eprefix.root, PathBuf::from("/"));
+
+        let cfgroot_beats_eprefix = solver_config_with(&empty, |k| match k {
+            "PORTAGE_CONFIGROOT" => Some(OsString::from("/explicit-cr")),
+            "PORTAGE_OVERRIDE_EPREFIX" => Some(OsString::from("/opt/prefix")),
+            _ => None,
+        });
+        assert_eq!(
+            cfgroot_beats_eprefix.config_root,
+            PathBuf::from("/explicit-cr")
+        );
+        assert_eq!(cfgroot_beats_eprefix.root, PathBuf::from("/"));
     }
 
     #[test]

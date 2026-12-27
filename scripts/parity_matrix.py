@@ -149,6 +149,19 @@ def _write_binpkg_catalog(base_dir: Path, arch: str, chost: str, specs: list[dic
     )
 
 
+def _mirror_portage_share(tmp_root: Path, repos_txt: str):
+    """Mirror /usr/share/portage except config/repos.conf so host repos never leak."""
+    host_portage_share = Path("/usr/share/portage")
+    for item in host_portage_share.iterdir():
+        if item.name != "config":
+            os.symlink(item, tmp_root / "usr/share/portage" / item.name)
+    for item in (host_portage_share / "config").iterdir():
+        if item.name != "repos.conf":
+            os.symlink(item, tmp_root / "usr/share/portage/config" / item.name)
+    (tmp_root / "usr/share/portage/config/repos.conf").write_text(repos_txt)
+    (tmp_root / "etc/portage/repos.conf/repos.conf").write_text(repos_txt)
+
+
 def _setup_isolated_eprefix(tmp_root: Path, repo: Path, pkgdir: Path, binhost_url: str, arch: str, chost: str):
     for d in (
         tmp_root / "usr/share/portage/config",
@@ -165,17 +178,8 @@ def _setup_isolated_eprefix(tmp_root: Path, repo: Path, pkgdir: Path, binhost_ur
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(tmp_root / "var/tmp", 0o1777)
 
-    # Mirror /usr/share/portage except config/repos.conf so host /var/db/repos/gentoo is never loaded.
-    host_portage_share = Path("/usr/share/portage")
-    for item in host_portage_share.iterdir():
-        if item.name != "config":
-            os.symlink(item, tmp_root / "usr/share/portage" / item.name)
-    for item in (host_portage_share / "config").iterdir():
-        if item.name != "repos.conf":
-            os.symlink(item, tmp_root / "usr/share/portage/config" / item.name)
     repos_txt = f"[DEFAULT]\nmain-repo = synth\n\n[synth]\nlocation = {repo}\n"
-    (tmp_root / "usr/share/portage/config/repos.conf").write_text(repos_txt)
-    (tmp_root / "etc/portage/repos.conf/repos.conf").write_text(repos_txt)
+    _mirror_portage_share(tmp_root, repos_txt)
 
     (repo / "profiles/repo_name").write_text("synth\n")
     (repo / "profiles/categories").write_text("app-misc\ndev-libs\n")
@@ -545,6 +549,95 @@ def _verify_versioned_exclude_extension(
     return []
 
 
+def _run_eapi5_profile_set_cases(
+    mortis_bin: Path,
+    base: Path,
+    arch: str,
+    chost: str,
+    nonroot: dict,
+) -> list[str]:
+    """Verify EAPI 5 `profile-formats = portage-2 profile-set` `@profile` vs `@system` parity."""
+    sub = base / "eapi5_profile_set"
+    eprefix = sub / "eprefix"
+    repo = sub / "repo"
+    for d in (
+        eprefix / "usr/share/portage/config",
+        eprefix / "etc/portage/repos.conf",
+        eprefix / "var/db/pkg",
+        eprefix / "var/lib/portage",
+        eprefix / "var/cache/edb",
+        eprefix / "var/tmp",
+        repo / "profiles/default",
+        repo / "metadata/md5-cache/app-misc",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(eprefix / "var/tmp", 0o1777)
+
+    repos_txt = f"[DEFAULT]\nmain-repo = synth-eapi5\n\n[synth-eapi5]\nlocation = {repo}\n"
+    _mirror_portage_share(eprefix, repos_txt)
+    (repo / "profiles/repo_name").write_text("synth-eapi5\n")
+    (repo / "profiles/categories").write_text("app-misc\n")
+    (repo / "profiles/arch.list").write_text("amd64\narm64\n")
+    (repo / "profiles/profiles.desc").write_text("amd64 default stable\narm64 default stable\n")
+    (repo / "metadata/layout.conf").write_text(
+        "masters =\nthin-manifests = true\ncache-formats = md5-dict\nprofile-formats = portage-2 profile-set\n"
+    )
+    (repo / "profiles/default/eapi").write_text("5\n")
+    (repo / "profiles/default/make.defaults").write_text(
+        f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\nUSE=""\n'
+    )
+    (repo / "profiles/default/packages").write_text("*app-misc/sys-only\napp-misc/prof-only\n")
+    os.symlink(repo / "profiles/default", eprefix / "etc/portage/make.profile")
+    (eprefix / "etc/portage/make.conf").write_text(
+        f'PORTAGE_TMPDIR="{eprefix}/var/tmp"\n'
+        f'ACCEPT_KEYWORDS="{arch}"\n'
+        'ACCEPT_LICENSE="*"\n'
+        'FEATURES="-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox '
+        '-pid-sandbox -mount-sandbox -news"\n'
+    )
+    _write_ebuild_and_cache(repo, "app-misc", "sys-only-1.0")
+    _write_ebuild_and_cache(repo, "app-misc", "prof-only-1.0")
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("ROOT", "PORTAGE_CONFIGROOT", "EPREFIX", "PORTAGE_OVERRIDE_EPREFIX")
+    }
+    emerge_env = {**base_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+    mortis_env = {**base_env, **nonroot}
+
+    failures = []
+    for name, target in (
+        ("M75-eapi5-profile-set", "@profile"),
+        ("M76-eapi5-profile-set-system", "@system"),
+        ("M77-eapi5-profile-set-world", "@world"),
+    ):
+        e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", target]
+        m_cmd = [
+            str(mortis_bin),
+            "resolve",
+            "--ignore-default-opts",
+            "--config-root",
+            str(eprefix),
+            "--root",
+            str(eprefix),
+            "--json",
+            "--dynamic-deps=n",
+            target,
+        ]
+        failures.extend(
+            compare_sat_case(
+                name,
+                e_cmd,
+                m_cmd,
+                emerge_env=emerge_env,
+                mortis_env=mortis_env,
+                check_repo=True,
+            )
+        )
+    return failures
+
+
 def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
     print("=== Tier 2: Synthetic Disposable-Root SAT Matrix (PORTAGE_OVERRIDE_EPREFIX) ===")
     base = workdir / "sat_matrix"
@@ -574,12 +667,13 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         _populate_fixture(tmp_root, repo, pkgdir, binhost_dir, arch, chost)
 
         nonroot = portage_nonroot_env()
-        emerge_env = {**os.environ, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(tmp_root)}
-        # TODO(stage4): once fix-pms-store lands full EPREFIX reader/writer parity, pass
-        # `PORTAGE_OVERRIDE_EPREFIX=str(tmp_root)` to mortis (without masking via `--root` /
-        # `--config-root`) and add an EAPI 5 `profile-formats = portage-2 profile-set` `@profile`
-        # parity case to verify both Gentoo Prefix and EAPI 5 profile-set resolution end-to-end.
-        mortis_env = {**os.environ, **nonroot}
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("ROOT", "PORTAGE_CONFIGROOT", "EPREFIX", "PORTAGE_OVERRIDE_EPREFIX")
+        }
+        emerge_env = {**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(tmp_root)}
+        mortis_env = {**clean_env, **nonroot}
 
         cases = [
             # Non-deep single-target & sub-slot cascade
@@ -820,6 +914,21 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                     check_repo=True,
                 )
             )
+        # True Gentoo Prefix parity: invoke mortis with ONLY `PORTAGE_OVERRIDE_EPREFIX`
+        # (no `--root` or `--config-root`), verifying end-to-end EPREFIX config/VDB/world parity.
+        eprefix_flags = ["-uDN", "--with-bdeps=n", "--dynamic-deps=n", "@world"]
+        failures.extend(
+            compare_sat_case(
+                "M74-eprefix-env-only",
+                ["emerge", "-pv", "--color=n", "--ignore-default-opts", *eprefix_flags],
+                [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *eprefix_flags],
+                emerge_env=emerge_env,
+                mortis_env=emerge_env,
+                check_repo=True,
+            )
+        )
+        # EAPI 5 `profile-formats = portage-2 profile-set` `@profile` / `@system` / `@world` parity.
+        failures.extend(_run_eapi5_profile_set_cases(mortis_bin, base, arch, chost, nonroot))
         return failures
     finally:
         srv.shutdown()
