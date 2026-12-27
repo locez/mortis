@@ -614,6 +614,86 @@ fn shell_completions_scripts_and_dynamic_engine() {
 }
 
 #[test]
+fn bash_completion_filters_non_prefix_fuzzy_matches() {
+    let tmp = TempDir::new("bash-completion");
+    let repo = tmp.0.join("repo");
+    let repos_conf = tmp.0.join("etc/portage/repos.conf");
+    fs::create_dir_all(&repos_conf).unwrap();
+    for pkg in ["mortis", "mortis-bin", "emlop", "gemato", "unique-target"] {
+        fs::create_dir_all(repo.join("app-portage").join(pkg)).unwrap();
+    }
+    // Cross-category duplicate bare name to exercise order-preserving dedup.
+    fs::create_dir_all(repo.join("app-misc/mortis")).unwrap();
+    fs::write(
+        repos_conf.join("test.conf"),
+        format!(
+            "[DEFAULT]\nmain-repo = test\n[test]\nlocation = {}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    let root = tmp.0.to_str().unwrap();
+
+    let complete = |cur: &str| -> Vec<String> {
+        let script = r#"
+set -u
+source <(mortis completions bash)
+COMP_WORDS=("$@")
+COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 ))
+_mortis
+for reply in "${COMPREPLY[@]}"; do
+    printf '%s\n' "$reply"
+done
+"#;
+        let bin_dir = Path::new(BIN).parent().unwrap();
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .arg("bash")
+            .args(["mortis", "-av1", cur])
+            .env("PATH", path)
+            .env("PORTAGE_CONFIGROOT", root)
+            .env("ROOT", root)
+            .env_remove("EMERGE_DEFAULT_OPTS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    assert_eq!(
+        complete("app-portage/mo"),
+        vec!["app-portage/mortis", "app-portage/mortis-bin"]
+    );
+    assert_eq!(complete("mort"), vec!["mortis", "mortis-bin"]);
+    assert_eq!(
+        complete("app-portage/u-t"),
+        vec!["app-portage/unique-target"]
+    );
+    // Empty `cur` lists category prefixes without empty bare-name artifacts under `set -u`.
+    assert_eq!(complete(""), vec!["app-misc/", "app-portage/"]);
+    // Multiple non-prefix fuzzy matches return empty COMPREPLY instead of wiping input.
+    assert!(complete("app-portage/o").is_empty());
+    assert!(complete("o").is_empty());
+}
+
+#[test]
 fn prune_depclean_unmerge_refusal_and_vdb_completion_end_to_end() {
     let tmp = setup_fixture("prune-e2e", "--ask", &["app-misc/kept"]);
     let vdb = tmp.0.join("var/db/pkg");

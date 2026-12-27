@@ -48,18 +48,50 @@ _mortis() {
         return 0
     fi
 
-    local -a words
+    local -a words=() raw_matches=() prefix_matches=() bare_pkg_matches=()
     words=( "${COMP_WORDS[@]:0:COMP_CWORD+1}" )
-    local line
+    local line pkg item existing dup
     COMPREPLY=()
-    local has_prefix=0
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        COMPREPLY+=( "$line" )
-        if [[ "$line" == */ || "$line" == *= ]]; then
-            has_prefix=1
+        raw_matches+=( "$line" )
+        if [[ -z "$cur" || "$line" == "$cur"* ]]; then
+            prefix_matches+=( "$line" )
+        elif [[ "$cur" != */* && "$cur" != -* && "$cur" != @* && "$line" == */* && "$line" != */ ]]; then
+            pkg="${line#*/}"
+            if [[ "$pkg" == "$cur"* ]]; then
+                bare_pkg_matches+=( "$pkg" )
+            fi
         fi
     done < <(mortis __complete bash "${words[@]}" 2>/dev/null)
+
+    if (( ${#prefix_matches[@]} > 0 )); then
+        COMPREPLY=( "${prefix_matches[@]}" )
+    else
+        for item in "${bare_pkg_matches[@]}"; do
+            dup=0
+            for existing in "${COMPREPLY[@]}"; do
+                if [[ "$existing" == "$item" ]]; then
+                    dup=1
+                    break
+                fi
+            done
+            if (( ! dup )); then
+                COMPREPLY+=( "$item" )
+            fi
+        done
+        if (( ${#COMPREPLY[@]} == 0 && ${#raw_matches[@]} == 1 )); then
+            COMPREPLY=( "${raw_matches[0]}" )
+        fi
+    fi
+
+    local has_prefix=0
+    for item in "${COMPREPLY[@]}"; do
+        if [[ "$item" == */ || "$item" == *= ]]; then
+            has_prefix=1
+            break
+        fi
+    done
     if (( has_prefix )); then
         compopt -o nospace 2>/dev/null
     fi
