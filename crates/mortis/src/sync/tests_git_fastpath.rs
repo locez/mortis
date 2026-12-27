@@ -101,17 +101,24 @@ fn git_fastpath_parsers_builders_and_shallow_counter_work() {
     assert_eq!(parse_tracking_remote_ref(""), None);
 
     let args = build_git_ls_remote_args(
-        Path::new("/var/db/repos/gentoo"),
+        Path::new("/nonexistent/mortis-test-repos/gentoo"),
         "origin",
         "refs/heads/stable",
+        None,
     );
     assert_eq!(
         args,
         vec![
             "-c",
-            "safe.directory=/var/db/repos/gentoo",
+            "gpg.format=openpgp",
+            "-c",
+            "gpg.program=gpg",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "-C",
-            "/var/db/repos/gentoo",
+            "/nonexistent/mortis-test-repos/gentoo",
             "ls-remote",
             "--heads",
             "origin",

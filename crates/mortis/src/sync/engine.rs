@@ -1,21 +1,27 @@
-//! Repository selection, dry-run planning, bounded parallel Tokio sync
-//! orchestration (`Semaphore(jobs)`), deterministic selection-ordered results,
-//! and `SIGINT`/`SIGTERM` child process-group shutdown.
+//! Repository selection, dry-run planning, Portage-compatible per-repo locking,
+//! bounded parallel Tokio sync orchestration (`Semaphore(jobs)`), serialized
+//! `repo.postsync.d` execution, deduplicated global `postsync.d`, `emerge.log`
+//! sync recording, deterministic selection-ordered results, and
+//! `SIGINT`/`SIGTERM` child process-group shutdown.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mortis_exec::EmergeLog;
 use mortis_plan::{RepoSyncResult, RepoSyncStatus, SCHEMA_VERSION, SyncReport};
 use mortis_store::cache::warm_repo_snapshot;
-use mortis_store::config::{LoadOptions, RepoConfig, load_sync_repos};
+use mortis_store::config::{LoadOptions, PortageConfig, RepoConfig, load_sync_repos};
 use mortis_store::fuzzy::suggest;
 use mortis_store::hooks::is_effective_root;
-use mortis_store::lock::is_path_writable;
-use tokio::sync::Semaphore;
+use mortis_store::lock::{LockGuard, is_path_writable};
+use mortis_store::user_db;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::SyncOptions;
 use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_json};
@@ -31,6 +37,8 @@ use crate::startup::{race_term_signal, register_term_signals, term_signal_exit_c
 
 /// Exit code for `SIGINT` interruption (`128 + 2`).
 const EXIT_SIGINT: u8 = 130;
+/// Poll interval when waiting on a contended Portage repository lockfile.
+const REPO_LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Internal backend result prior to `repo.postsync.d` execution.
 #[derive(Debug)]
@@ -45,7 +53,8 @@ pub(crate) struct BackendOutcome {
     /// emitted into `SyncReport.warnings`.
     pub(crate) notes: Vec<String>,
     /// True when delegated to `emaint sync` (which already executes
-    /// `/etc/portage/repo.postsync.d/*` internally).
+    /// `/etc/portage/repo.postsync.d/*`, `/etc/portage/postsync.d/*`, and
+    /// `emerge.log` sync recording internally).
     pub(crate) ran_via_emaint: bool,
 }
 
@@ -96,6 +105,80 @@ impl StageReporter {
     pub(crate) fn set(&self, stage: &str) {
         self.dash.on_stage(self.index, stage);
     }
+}
+
+/// Best-effort Portage-compatible `emerge.log` sync completion recorder
+/// targeting [`EmergeLog::from_config`]'s resolved path.
+#[derive(Debug)]
+struct SyncEmergeLogger {
+    path: PathBuf,
+    last_ts: Mutex<u64>,
+}
+
+impl SyncEmergeLogger {
+    fn from_load_opts(load_opts: &LoadOptions) -> Self {
+        let cfg = PortageConfig::load(&load_opts.clone().with_host_env()).unwrap_or_else(|_| {
+            PortageConfig {
+                config_root: load_opts.config_root.clone(),
+                root: load_opts.root.clone(),
+                ..PortageConfig::default()
+            }
+        });
+        Self {
+            path: EmergeLog::from_config(&cfg).path().to_path_buf(),
+            last_ts: Mutex::new(0),
+        }
+    }
+
+    /// Appends a monotonic `( === sync, === Sync completed for <repo>)` pair
+    /// under Portage's `.emerge.log.portage_lockfile` OFD lock for `qlop -s` /
+    /// `emlop` parity. Best-effort: unwritable paths degrade silently.
+    fn log_sync_completed(&self, repo_name: &str, started_ts: u64) {
+        let Ok(mut last) = self.last_ts.lock() else {
+            return;
+        };
+        let end_ts = now_unix_secs();
+        let start = started_ts.max(*last);
+        let end = end_ts.max(start);
+        *last = end;
+
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let Ok(_lock) = LockGuard::acquire(&self.path) else {
+            return;
+        };
+        let existed = self.path.exists();
+        let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o660)
+            .open(&self.path)
+        else {
+            return;
+        };
+        if !existed && is_effective_root() {
+            let root = Path::new("/");
+            let uid = user_db::lookup_uid(root, "portage");
+            if let Some(gid) = user_db::lookup_gid(root, "portage") {
+                let _ = fchown(&file, uid, Some(gid));
+            }
+            let _ = file.set_permissions(Permissions::from_mode(0o660));
+        }
+        let entry = format!("{start}:  === sync\n{end}: === Sync completed for {repo_name}\n");
+        let _ = file.write_all(entry.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Selects repositories to synchronize from `configured` according to
@@ -349,6 +432,7 @@ pub(crate) fn execute_sync(
         root: opts.root.clone(),
         procs: Arc::clone(&procs),
         path_override,
+        command_timeout: None,
     };
 
     let mut dry_run = opts.dry_run;
@@ -403,6 +487,7 @@ pub(crate) fn execute_sync(
         });
     }
 
+    let emerge_log = Arc::new(SyncEmergeLogger::from_load_opts(&load_opts));
     let want_diff = emit_json || opts.verbosity != Verbosity::Quiet;
     let pre_snapshot = want_diff
         .then(|| capture_pre_sync_baseline(&load_opts, &configured))
@@ -417,7 +502,13 @@ pub(crate) fn execute_sync(
     let ticker = dash.start_ticker();
     let jobs = opts.jobs.max(1);
 
-    let run_res = runtime.block_on(run_parallel_with_signals(selected, ctx, dash.clone(), jobs));
+    let run_res = runtime.block_on(run_parallel_with_signals(
+        selected,
+        ctx,
+        dash.clone(),
+        emerge_log,
+        jobs,
+    ));
 
     drop(ticker);
     dash.close();
@@ -471,15 +562,19 @@ async fn run_parallel_with_signals(
     selected: Vec<RepoConfig>,
     ctx: SyncCtx,
     dash: SyncDashboard,
+    emerge_log: Arc<SyncEmergeLogger>,
     jobs: usize,
 ) -> ParallelOutcome {
     let sigs = register_term_signals();
 
     let sem = Arc::new(Semaphore::new(jobs));
+    let postsync_lock = Arc::new(AsyncMutex::new(()));
     let mut handles = Vec::with_capacity(selected.len());
 
     for (index, repo) in selected.into_iter().enumerate() {
         let sem = Arc::clone(&sem);
+        let postsync_lock = Arc::clone(&postsync_lock);
+        let emerge_log = Arc::clone(&emerge_log);
         let ctx = ctx.clone();
         let dash = dash.clone();
         handles.push(tokio::spawn(async move {
@@ -498,10 +593,12 @@ async fn run_parallel_with_signals(
                         warnings: Vec::new(),
                     },
                     Vec::new(),
+                    false,
                 );
             }
-            let (res, notes) = sync_one_repo(index, &repo, &ctx, &dash).await;
-            (index, res, notes)
+            let (res, notes, ran_via_emaint) =
+                sync_one_repo(index, &repo, &ctx, &dash, &postsync_lock, &emerge_log).await;
+            (index, res, notes, ran_via_emaint)
         }));
     }
 
@@ -513,18 +610,27 @@ async fn run_parallel_with_signals(
                 indexed.push(item);
             }
         }
-        indexed.sort_by_key(|(idx, _, _)| *idx);
+        indexed.sort_by_key(|(idx, _, _, _)| *idx);
         let mut results = Vec::with_capacity(indexed.len());
         let mut per_repo_notes = Vec::with_capacity(indexed.len());
-        for (_, res, notes) in indexed {
+        let mut any_native_succeeded = false;
+        for (_, res, notes, ran_via_emaint) in indexed {
+            if !ran_via_emaint
+                && matches!(
+                    res.status,
+                    RepoSyncStatus::Updated | RepoSyncStatus::UpToDate
+                )
+            {
+                any_native_succeeded = true;
+            }
             results.push(res);
             per_repo_notes.push(notes);
         }
 
-        let any_succeeded = results
-            .iter()
-            .any(|r| matches!(r.status, RepoSyncStatus::Updated | RepoSyncStatus::UpToDate));
-        let global_postsync = if any_succeeded && !ctx.procs.is_cancelled() {
+        // `emaint sync -r <repo>` already runs `/etc/portage/postsync.d/*`
+        // internally; only run global `postsync.d/*` once when at least one
+        // native (non-`emaint`) repository succeeded.
+        let global_postsync = if any_native_succeeded && !ctx.procs.is_cancelled() {
             let out = run_global_postsync_hooks(&ctx, |script| {
                 dash.on_global_hook_started(&format!("postsync.d/{script}"));
             })
@@ -556,8 +662,63 @@ async fn run_parallel_with_signals(
             let code = term_signal_exit_code(signal_name);
             procs.terminate_all_gracefully(code).await;
             // Reap tasks briefly after child process groups have been killed.
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), wait_all).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), wait_all).await;
             ParallelOutcome::Signal { signal_name, code }
+        }
+    }
+}
+
+fn uses_emaint_backend(repo: &RepoConfig, ctx: &SyncCtx) -> bool {
+    match repo
+        .sync_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "git" => false,
+        "rsync" => {
+            let emaint_available = ctx.find_binary("emaint").is_some();
+            select_rsync_strategy(repo, emaint_available) == RsyncStrategy::Emaint
+        }
+        _ => true,
+    }
+}
+
+async fn acquire_repo_lock(
+    location: &Path,
+    ctx: &SyncCtx,
+    stage: &StageReporter,
+) -> Result<Option<LockGuard>, String> {
+    if let Some(parent) = location.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return Err(format!(
+            "cannot create repository parent directory {}: {e}",
+            parent.display()
+        ));
+    }
+    let mut waited = false;
+    loop {
+        if ctx.procs.is_cancelled() {
+            return Ok(None);
+        }
+        match LockGuard::try_acquire(location) {
+            Ok(Some(guard)) => return Ok(Some(guard)),
+            Ok(None) => {
+                if !waited {
+                    stage.set("waiting for lock");
+                    waited = true;
+                }
+                tokio::time::sleep(REPO_LOCK_POLL).await;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot acquire repository lock for {}: {e}",
+                    location.display()
+                ));
+            }
         }
     }
 }
@@ -567,14 +728,61 @@ async fn sync_one_repo(
     repo: &RepoConfig,
     ctx: &SyncCtx,
     dash: &SyncDashboard,
-) -> (RepoSyncResult, Vec<String>) {
+    postsync_lock: &AsyncMutex<()>,
+    emerge_log: &Arc<SyncEmergeLogger>,
+) -> (RepoSyncResult, Vec<String>, bool) {
     let started = Instant::now();
+    let started_ts = now_unix_secs();
     let sync_type_label = repo.sync_type.as_deref().unwrap_or("unknown");
     dash.on_started(index, &repo.name, sync_type_label, "starting");
 
     let stage = StageReporter {
         index,
         dash: dash.clone(),
+    };
+
+    // Hold Portage's `.repo.portage_lockfile` OFD lock across native backend
+    // syncs (never across `emaint sync`, which acquires the same lock itself).
+    let repo_lock = if !uses_emaint_backend(repo, ctx) {
+        match acquire_repo_lock(&repo.location, ctx, &stage).await {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                dash.on_finished(index, RepoSyncStatus::Skipped);
+                return (
+                    RepoSyncResult {
+                        repo: repo.name.clone(),
+                        location: repo.location.clone(),
+                        sync_type: repo.sync_type.clone(),
+                        sync_uri: repo.sync_uri.clone(),
+                        status: RepoSyncStatus::Skipped,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        message: Some("cancelled".to_owned()),
+                        warnings: Vec::new(),
+                    },
+                    Vec::new(),
+                    false,
+                );
+            }
+            Err(err) => {
+                dash.on_finished(index, RepoSyncStatus::Failed);
+                return (
+                    RepoSyncResult {
+                        repo: repo.name.clone(),
+                        location: repo.location.clone(),
+                        sync_type: repo.sync_type.clone(),
+                        sync_uri: repo.sync_uri.clone(),
+                        status: RepoSyncStatus::Failed,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        message: Some(err),
+                        warnings: Vec::new(),
+                    },
+                    Vec::new(),
+                    false,
+                );
+            }
+        }
+    } else {
+        None
     };
 
     let backend = match sync_type_label.to_ascii_lowercase().as_str() {
@@ -587,25 +795,7 @@ async fn sync_one_repo(
     let mut message = backend.message;
     let mut warnings = backend.warnings;
     let mut notes = backend.notes;
-
-    let should_run_postsync = matches!(status, RepoSyncStatus::Updated | RepoSyncStatus::UpToDate)
-        && !backend.ran_via_emaint
-        && !ctx.procs.is_cancelled();
-
-    if should_run_postsync {
-        stage.set("postsync");
-        let hook_out = run_postsync_hooks(repo, ctx).await;
-        notes.extend(hook_out.notes);
-        if !hook_out.failures.is_empty() {
-            let summary = hook_out.failures.join("; ");
-            warnings.extend(hook_out.failures);
-            status = RepoSyncStatus::Failed;
-            message = Some(match message {
-                Some(prev) => format!("{prev}; {summary}"),
-                None => summary,
-            });
-        }
-    }
+    let ran_via_emaint = backend.ran_via_emaint;
 
     if status == RepoSyncStatus::Updated
         && !ctx.procs.is_cancelled()
@@ -622,6 +812,45 @@ async fn sync_one_repo(
         }
     }
 
+    // Release the Portage repository lock cleanly once repo sync & cache
+    // warming finish (before running `repo.postsync.d/*` hooks so hooks cannot
+    // deadlock on Portage locks).
+    drop(repo_lock);
+
+    let should_run_postsync = matches!(status, RepoSyncStatus::Updated | RepoSyncStatus::UpToDate)
+        && !ran_via_emaint
+        && !ctx.procs.is_cancelled();
+
+    if should_run_postsync {
+        let _hook_guard = postsync_lock.lock().await;
+        if !ctx.procs.is_cancelled() {
+            stage.set("postsync");
+            let hook_out = run_postsync_hooks(repo, ctx).await;
+            notes.extend(hook_out.notes);
+            if !hook_out.failures.is_empty() {
+                let summary = hook_out.failures.join("; ");
+                warnings.extend(hook_out.failures);
+                status = RepoSyncStatus::Failed;
+                message = Some(match message {
+                    Some(prev) => format!("{prev}; {summary}"),
+                    None => summary,
+                });
+            }
+        }
+    }
+
+    if !ran_via_emaint
+        && matches!(status, RepoSyncStatus::Updated | RepoSyncStatus::UpToDate)
+        && !ctx.procs.is_cancelled()
+    {
+        let logger = Arc::clone(emerge_log);
+        let repo_name = repo.name.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            logger.log_sync_completed(&repo_name, started_ts);
+        })
+        .await;
+    }
+
     dash.on_finished(index, status);
     (
         RepoSyncResult {
@@ -635,5 +864,6 @@ async fn sync_one_repo(
             warnings,
         },
         notes,
+        ran_via_emaint,
     )
 }

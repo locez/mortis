@@ -8,6 +8,7 @@ mod diff;
 mod engine;
 mod git;
 mod git_fastpath;
+mod git_verify;
 mod postsync;
 mod proc;
 mod rsync;
@@ -18,6 +19,8 @@ mod tests;
 mod tests_e2e;
 #[cfg(test)]
 mod tests_git_fastpath;
+#[cfg(test)]
+mod tests_hardening;
 
 use std::path::{Path, PathBuf};
 
@@ -34,9 +37,19 @@ pub(crate) const DEFAULT_SYNC_JOBS: usize = 4;
 const DEFAULT_GENTOO_OPENPGP_KEY: &str = "/usr/share/openpgp-keys/gentoo-release.asc";
 
 /// Resolves the OpenPGP keyring path for git signature / gemato MetaManifest
-/// verification, failing clearly if an explicit `sync-openpgp-key-path` is
-/// missing and falling back to [`DEFAULT_GENTOO_OPENPGP_KEY`] when present.
-pub(crate) fn resolve_openpgp_key_path(repo: &RepoConfig) -> Result<Option<PathBuf>, String> {
+/// verification, failing closed if an explicit `sync-openpgp-key-path` is
+/// missing or neither an explicit key nor [`DEFAULT_GENTOO_OPENPGP_KEY`]
+/// exists on disk (never falling back to an ambient `~/.gnupg` keyring).
+pub(crate) fn resolve_openpgp_key_path(repo: &RepoConfig) -> Result<PathBuf, String> {
+    resolve_openpgp_key_path_with_default(repo, Path::new(DEFAULT_GENTOO_OPENPGP_KEY))
+}
+
+/// Testable helper for [`resolve_openpgp_key_path`] using an explicit fallback
+/// key path instead of the host default.
+pub(crate) fn resolve_openpgp_key_path_with_default(
+    repo: &RepoConfig,
+    default_key: &Path,
+) -> Result<PathBuf, String> {
     if let Some(explicit) = &repo.sync_openpgp_key_path {
         if !explicit.is_file() {
             return Err(format!(
@@ -44,10 +57,17 @@ pub(crate) fn resolve_openpgp_key_path(repo: &RepoConfig) -> Result<Option<PathB
                 explicit.display()
             ));
         }
-        return Ok(Some(explicit.clone()));
+        return Ok(explicit.clone());
     }
-    let default_key = Path::new(DEFAULT_GENTOO_OPENPGP_KEY);
-    Ok(default_key.is_file().then(|| default_key.to_path_buf()))
+    if default_key.is_file() {
+        return Ok(default_key.to_path_buf());
+    }
+    Err(format!(
+        "signature verification enabled for repository '{}' but no OpenPGP key file exists \
+         (configure sync-openpgp-key-path or install {})",
+        repo.name,
+        default_key.display()
+    ))
 }
 
 /// Configuration options for a `mortis sync` (or `mortis upgrade --sync`) run.

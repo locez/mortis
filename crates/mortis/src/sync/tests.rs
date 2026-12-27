@@ -22,12 +22,18 @@ use super::engine::{
     first_unwritable_repo_path, select_repos,
 };
 use super::git::{
-    build_git_ceiling_directories, build_git_clone_args, build_git_fetch_args,
-    effective_fetch_depth, is_transient_git_error, resolve_effective_volatile,
+    build_git_clone_args, build_git_fetch_args, effective_fetch_depth, resolve_effective_volatile,
+};
+use super::git_fastpath::is_transient_git_error;
+use super::git_verify::{
+    build_git_ceiling_directories, build_git_repo_prefix, build_git_verify_commit_args,
+    should_pass_safe_directory,
 };
 use super::proc::{
-    ActiveProcessRegistry, SyncCtx, SyncUserSpec, lookup_uid_in_passwd, parse_sync_user_from,
+    ActiveProcessRegistry, SyncCtx, SyncUserSpec, TempDirGuard, apply_sync_user_drop,
+    parse_sync_user_from,
 };
+use super::resolve_openpgp_key_path_with_default;
 use super::rsync::{
     RsyncStats, RsyncStrategy, build_emaint_args, build_gemato_verify_args, build_rsync_args,
     normalize_trailing_slash, parse_rsync_stats, select_rsync_strategy,
@@ -235,28 +241,64 @@ wheel:x:10:builder
 
     assert_eq!(
         parse_sync_user_from("portage", passwd, group).unwrap(),
-        SyncUserSpec { uid: 250, gid: 250 }
+        SyncUserSpec {
+            uid: 250,
+            gid: 250,
+            username: Some("portage".to_owned()),
+            home: Some("/var/tmp/portage".to_owned()),
+            supplementary_gids: vec![250],
+        }
     );
     assert_eq!(
         parse_sync_user_from("builder:wheel", passwd, group).unwrap(),
-        SyncUserSpec { uid: 1001, gid: 10 }
+        SyncUserSpec {
+            uid: 1001,
+            gid: 10,
+            username: Some("builder".to_owned()),
+            home: Some("/home/builder".to_owned()),
+            supplementary_gids: vec![10],
+        }
+    );
+    assert_eq!(
+        parse_sync_user_from("builder", passwd, group).unwrap(),
+        SyncUserSpec {
+            uid: 1001,
+            gid: 100,
+            username: Some("builder".to_owned()),
+            home: Some("/home/builder".to_owned()),
+            supplementary_gids: vec![10, 100],
+        }
     );
     assert_eq!(
         parse_sync_user_from("portage:10", passwd, group).unwrap(),
-        SyncUserSpec { uid: 250, gid: 10 }
+        SyncUserSpec {
+            uid: 250,
+            gid: 10,
+            username: Some("portage".to_owned()),
+            home: Some("/var/tmp/portage".to_owned()),
+            supplementary_gids: vec![10],
+        }
     );
     assert_eq!(
         parse_sync_user_from("250", passwd, group).unwrap(),
-        SyncUserSpec { uid: 250, gid: 250 }
+        SyncUserSpec {
+            uid: 250,
+            gid: 250,
+            username: Some("portage".to_owned()),
+            home: Some("/var/tmp/portage".to_owned()),
+            supplementary_gids: vec![250],
+        }
     );
     assert_eq!(
         parse_sync_user_from("999:888", passwd, group).unwrap(),
-        SyncUserSpec { uid: 999, gid: 888 }
+        SyncUserSpec {
+            uid: 999,
+            gid: 888,
+            username: None,
+            home: None,
+            supplementary_gids: Vec::new(),
+        }
     );
-
-    assert_eq!(lookup_uid_in_passwd("portage", passwd), Some(250));
-    assert_eq!(lookup_uid_in_passwd("root", passwd), Some(0));
-    assert_eq!(lookup_uid_in_passwd("missing", passwd), None);
 
     assert!(parse_sync_user_from("", passwd, group).is_err());
     assert!(parse_sync_user_from("nobody", passwd, group).is_err());
@@ -273,10 +315,22 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     git_repo.sync_git_clone_extra_opts = vec!["--quiet".into(), "--branch=main".into()];
     git_repo.sync_git_pull_extra_opts = vec!["--prune".into()];
 
-    let clone_args = build_git_clone_args(&git_repo, "https://example.invalid/ov.git");
+    let clone_args = build_git_clone_args(
+        &git_repo,
+        "https://example.invalid/ov.git",
+        &git_repo.location,
+    );
     assert_eq!(
         clone_args,
         vec![
+            "-c",
+            "gpg.format=openpgp",
+            "-c",
+            "gpg.program=gpg",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "clone",
             "--depth",
             "1",
@@ -288,12 +342,27 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         ]
     );
 
-    let fetch_args = build_git_fetch_args(&git_repo, "origin", false, false);
+    git_repo.sync_git_verify_commit_signature = Some(true);
+    let verified_clone_args = build_git_clone_args(
+        &git_repo,
+        "https://example.invalid/ov.git",
+        &git_repo.location,
+    );
+    assert!(verified_clone_args.contains(&OsString::from("--no-checkout")));
+    git_repo.sync_git_verify_commit_signature = None;
+
+    let fetch_args = build_git_fetch_args(&git_repo, "origin", false, false, None);
     assert_eq!(
         fetch_args,
         vec![
             "-c",
-            "safe.directory=/nonexistent/mortis-test-repos/overlay",
+            "gpg.format=openpgp",
+            "-c",
+            "gpg.program=gpg",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "-C",
             "/nonexistent/mortis-test-repos/overlay",
             "fetch",
@@ -305,11 +374,46 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         ]
     );
 
+    // Ownership gating for `safe.directory` never bypasses CVE-2022-24765 as root
+    // on non-root-owned or unverified repos, and verify-commit pins all 4 flags.
+    assert!(!should_pass_safe_directory(0, Some(1000)));
+    assert!(!should_pass_safe_directory(0, Some(250)));
+    assert!(!should_pass_safe_directory(0, None));
+    assert!(should_pass_safe_directory(0, Some(0)));
+    assert!(should_pass_safe_directory(250, Some(250)));
+    assert!(should_pass_safe_directory(250, Some(0)));
+    assert!(!should_pass_safe_directory(250, Some(1000)));
+
+    let pfx_safe = build_git_repo_prefix(Path::new("/var/db/repos/gentoo"), true);
+    assert!(pfx_safe.contains(&OsString::from("safe.directory=/var/db/repos/gentoo")));
+    let verify_args =
+        build_git_verify_commit_args(Path::new("/var/db/repos/gentoo"), "HEAD", false);
+    assert_eq!(
+        verify_args,
+        vec![
+            "-c",
+            "gpg.format=openpgp",
+            "-c",
+            "gpg.program=gpg",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            "/var/db/repos/gentoo",
+            "verify-commit",
+            "HEAD",
+        ]
+    );
+
     // Explicit `0` disables `--depth` and `--no-tags` on fetch (and `--depth` on clone).
     git_repo.clone_depth = Some(0);
     git_repo.sync_depth = Some(0);
-    assert!(!build_git_clone_args(&git_repo, "u").contains(&OsString::from("--depth")));
-    let full_fetch = build_git_fetch_args(&git_repo, "origin", true, false);
+    assert!(
+        !build_git_clone_args(&git_repo, "u", &git_repo.location)
+            .contains(&OsString::from("--depth"))
+    );
+    let full_fetch = build_git_fetch_args(&git_repo, "origin", true, false, None);
     assert!(!full_fetch.contains(&OsString::from("--depth")));
     assert!(!full_fetch.contains(&OsString::from("--no-tags")));
 
@@ -317,7 +421,7 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     // when non-volatile or already shallow; volatile non-shallow omits `--depth`/`--no-tags`.
     git_repo.clone_depth = None;
     git_repo.sync_depth = None;
-    let default_clone = build_git_clone_args(&git_repo, "u");
+    let default_clone = build_git_clone_args(&git_repo, "u", &git_repo.location);
     assert!(
         default_clone
             .windows(2)
@@ -326,10 +430,10 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     assert_eq!(effective_fetch_depth(&git_repo, false, false), 1);
     assert_eq!(effective_fetch_depth(&git_repo, true, true), 1);
     assert_eq!(effective_fetch_depth(&git_repo, false, true), 0);
-    let default_managed_fetch = build_git_fetch_args(&git_repo, "upstream", false, false);
+    let default_managed_fetch = build_git_fetch_args(&git_repo, "upstream", false, false, None);
     assert!(default_managed_fetch.ends_with(&[OsString::from("upstream")]));
     assert!(default_managed_fetch.contains(&OsString::from("--no-tags")));
-    let volatile_full_fetch = build_git_fetch_args(&git_repo, "origin", false, true);
+    let volatile_full_fetch = build_git_fetch_args(&git_repo, "origin", false, true, None);
     assert!(!volatile_full_fetch.contains(&OsString::from("--depth")));
     assert!(!volatile_full_fetch.contains(&OsString::from("--no-tags")));
 
@@ -352,13 +456,22 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
 
     let mut rsync_repo = sample_repo("gentoo", true, Some("rsync"));
     rsync_repo.sync_rsync_extra_opts = vec!["--bwlimit=500".into(), "--exclude=*.tmp".into()];
-    let r_args = build_rsync_args(&rsync_repo, "rsync://mirror.invalid/gentoo");
+    let r_args = build_rsync_args(
+        &rsync_repo,
+        "rsync://mirror.invalid/gentoo",
+        &rsync_repo.location,
+        None,
+    );
     assert!(r_args.contains(&OsString::from("--recursive")));
     assert!(r_args.contains(&OsString::from("--delete")));
+    assert!(r_args.contains(&OsString::from("--exclude=/distfiles")));
+    assert!(r_args.contains(&OsString::from("--exclude=/local")));
+    assert!(r_args.contains(&OsString::from("--exclude=/packages")));
     assert!(r_args.contains(&OsString::from("--stats")));
     assert!(r_args.contains(&OsString::from("--timeout=180")));
     assert!(r_args.contains(&OsString::from("--bwlimit=500")));
     assert!(r_args.contains(&OsString::from("--exclude=*.tmp")));
+    assert_eq!(r_args[r_args.len() - 3], OsString::from("--"));
     assert_eq!(
         r_args[r_args.len() - 2],
         OsString::from("rsync://mirror.invalid/gentoo/")
@@ -368,8 +481,37 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         OsString::from("/nonexistent/mortis-test-repos/gentoo/")
     );
 
+    // `volatile = yes` omits `--delete` while retaining `--` and Portage excludes.
+    rsync_repo.volatile = Some(true);
+    let r_vol = build_rsync_args(&rsync_repo, "-leading-dash-uri", &rsync_repo.location, None);
+    assert!(!r_vol.contains(&OsString::from("--delete")));
+    assert!(r_vol.contains(&OsString::from("--exclude=/distfiles")));
+    assert_eq!(r_vol[r_vol.len() - 3], OsString::from("--"));
+    assert_eq!(r_vol[r_vol.len() - 2], OsString::from("-leading-dash-uri/"));
+    rsync_repo.volatile = None;
+
+    // `[gentoo]` defaults safely to MetaManifest verification when unset; explicit
+    // `false` or non-`gentoo` repos default to direct unverified rsync.
     assert_eq!(
         select_rsync_strategy(&rsync_repo, true),
+        RsyncStrategy::Emaint
+    );
+    assert_eq!(
+        select_rsync_strategy(&rsync_repo, false),
+        RsyncStrategy::DirectRsync {
+            verify_metamanifest: true
+        }
+    );
+    rsync_repo.sync_rsync_verify_metamanifest = Some(false);
+    assert_eq!(
+        select_rsync_strategy(&rsync_repo, true),
+        RsyncStrategy::DirectRsync {
+            verify_metamanifest: false
+        }
+    );
+    let overlay_rsync = sample_repo("overlay", true, Some("rsync"));
+    assert_eq!(
+        select_rsync_strategy(&overlay_rsync, true),
         RsyncStrategy::DirectRsync {
             verify_metamanifest: false
         }
@@ -386,9 +528,8 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         }
     );
 
-    rsync_repo.sync_openpgp_key_path = Some(PathBuf::from("/etc/keys/gentoo.asc"));
     assert_eq!(
-        build_gemato_verify_args(&rsync_repo, None),
+        build_gemato_verify_args(&rsync_repo.location, Path::new("/etc/keys/gentoo.asc")),
         vec![
             "verify",
             "-s",
@@ -399,6 +540,55 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         ]
     );
     assert_eq!(build_emaint_args("gentoo"), vec!["sync", "-r", "gentoo"]);
+
+    // OpenPGP key resolution fails closed when neither explicit nor default key exists.
+    let missing_default = Path::new("/nonexistent/mortis-test-default-key.asc");
+    let key_err =
+        resolve_openpgp_key_path_with_default(&overlay_rsync, missing_default).unwrap_err();
+    assert!(key_err.contains("no OpenPGP key file exists"), "{key_err}");
+
+    // TempDirGuard creates atomic 0o700 directories with unique random names.
+    let g1 = TempDirGuard::create("unit-gnupg").unwrap();
+    let g2 = TempDirGuard::create("unit-gnupg").unwrap();
+    assert_ne!(g1.path(), g2.path());
+    assert_eq!(
+        fs::metadata(g1.path()).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Environment sanitization drops SSH_AUTH_SOCK and updates HOME/USER/LOGNAME
+    // when switching users, while preserving SSH_AUTH_SOCK for the same user.
+    let drop_spec = SyncUserSpec {
+        uid: 250,
+        gid: 250,
+        username: Some("portage".to_owned()),
+        home: Some("/var/tmp/portage".to_owned()),
+        supplementary_gids: vec![250],
+    };
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "printf '%s|%s|%s|%s' \"$HOME\" \"$USER\" \"$LOGNAME\" \"${SSH_AUTH_SOCK:-unset}\"",
+    ])
+    .env("SSH_AUTH_SOCK", "/tmp/root-agent.sock")
+    .env("HOME", "/root")
+    .env("USER", "root")
+    .env("LOGNAME", "root");
+    apply_sync_user_drop(&mut cmd, &drop_spec, 0, false);
+    let sanitized = cmd.output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&sanitized.stdout),
+        "/var/tmp/portage|portage|portage|unset"
+    );
+    let mut same_cmd = Command::new("/bin/sh");
+    same_cmd
+        .args(["-c", "printf '%s' \"${SSH_AUTH_SOCK:-unset}\""])
+        .env("SSH_AUTH_SOCK", "/tmp/same-agent.sock");
+    apply_sync_user_drop(&mut same_cmd, &drop_spec, 250, false);
+    assert_eq!(
+        String::from_utf8_lossy(&same_cmd.output().unwrap().stdout),
+        "/tmp/same-agent.sock"
+    );
 
     let updated_stdout = "\
 Number of files: 150,000 (reg: 120,000, dir: 30,000)
@@ -592,6 +782,7 @@ fn process_registry_gracefully_terminates_active_child_process_groups() {
             root: PathBuf::from("/"),
             procs: Arc::clone(&registry),
             path_override: None,
+            command_timeout: None,
         };
 
         let ctx_child = ctx.clone();

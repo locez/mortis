@@ -438,9 +438,13 @@ fn mock_path_routes_rsync_metamanifest_uncommon_types_and_preserves_order() {
         direct_calls.contains(&format!(
             "gemato|verify -s -R -K {} {}",
             key_file.display(),
-            loc_rsync.display()
+            fx.path("repos/.mortis-rsync-gentoo-").display()
         )),
         "{direct_calls}"
+    );
+    assert!(
+        loc_rsync.is_dir(),
+        "verified staged rsync repo should be renamed into place"
     );
     let hooks_ran = fs::read_to_string(&postsync_log).unwrap();
     assert!(hooks_ran.contains("hook|gentoo"), "{hooks_ran}");

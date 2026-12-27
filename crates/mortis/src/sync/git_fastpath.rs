@@ -5,14 +5,19 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use mortis_store::config::RepoConfig;
 
 use super::engine::{BackendOutcome, StageReporter};
-use super::git::{
-    GIT_RETRY_DELAYS, git_repo_prefix, repo_git_envs, run_git_with_retry, run_repo_git,
-};
-use super::proc::{SyncCtx, SyncUserSpec};
+use super::git::{git_repo_prefix, repo_git_envs, run_repo_git};
+use super::proc::{CmdOutput, SyncCtx, SyncUserSpec};
+
+/// Retry backoff delays for transient `git clone` / `git fetch` / `git ls-remote`
+/// network errors (up to 2 retries = 3 attempts total).
+pub(super) const GIT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+/// Poll granularity while sleeping between transient retries so signals cancel promptly.
+const RETRY_CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// Managed (`!volatile`) repositories whose `.git/shallow` file exceeds this
 /// many entries trigger automatic reflog expiry + unreachable object pruning
@@ -56,13 +61,14 @@ pub(crate) fn parse_tracking_remote_ref(upstream_full_ref: &str) -> Option<(Stri
     Some((remote.to_owned(), format!("refs/heads/{branch}")))
 }
 
-/// Builds arguments for `git -c safe.directory=<loc> -C <loc> ls-remote --heads <remote> <remote_ref>`.
+/// Builds hardened arguments for `git ... -C <loc> ls-remote --heads <remote> <remote_ref>`.
 pub(crate) fn build_git_ls_remote_args(
     location: &Path,
     remote: &str,
     remote_ref: &str,
+    sync_user: Option<&SyncUserSpec>,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = git_repo_prefix(location).into_iter().collect();
+    let mut args = git_repo_prefix(location, sync_user);
     args.push("ls-remote".into());
     args.push("--heads".into());
     args.push(remote.into());
@@ -105,6 +111,132 @@ pub(crate) fn is_permanent_git_auth_error(stderr: &str) -> bool {
     AUTH_ERRORS.iter().any(|pat| lower.contains(pat))
 }
 
+/// Classifies whether `git clone` / `git fetch` error output indicates a
+/// transient network/TLS/HTTP 5xx/429 failure safe to retry.
+pub(crate) fn is_transient_git_error(stderr: &str) -> bool {
+    if is_permanent_git_auth_error(stderr) {
+        return false;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    const PERMANENT_OTHER: [&str; 6] = [
+        "repository not found",
+        "not a git repository",
+        "destination path",
+        "returned error: 404",
+        "http 404",
+        "does not appear to be a git repository",
+    ];
+    if PERMANENT_OTHER.iter().any(|pat| lower.contains(pat)) {
+        return false;
+    }
+
+    const TRANSIENT: [&str; 43] = [
+        "connection reset",
+        "connection timed out",
+        "operation timed out",
+        "timed out",
+        "timeout",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "name or service not known",
+        "connection refused",
+        "network is unreachable",
+        "no route to host",
+        "broken pipe",
+        "early eof",
+        "unexpected disconnect",
+        "remote end hung up unexpectedly",
+        "rpc failed",
+        "curl ",
+        "gnutls",
+        "ssl_connect",
+        "ssl connect",
+        "tls ",
+        "tls handshake",
+        "handshake failed",
+        "schannel",
+        "openssl",
+        "http/2 stream",
+        "http2 framing",
+        "recv failure",
+        "send failure",
+        "the requested url returned error: 5",
+        "returned error: 500",
+        "returned error: 502",
+        "returned error: 503",
+        "returned error: 504",
+        "returned error: 429",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "too many requests",
+        "http 500",
+        "http 502",
+        "http 503",
+    ];
+    TRANSIENT.iter().any(|pat| lower.contains(pat))
+        || lower.contains("http 504")
+        || lower.contains("http 429")
+}
+
+pub(super) async fn run_git_with_retry(
+    ctx: &SyncCtx,
+    args: &[OsString],
+    envs: &[(&str, OsString)],
+    sync_user: Option<&SyncUserSpec>,
+    stage: &StageReporter,
+    retry_delays: &[Duration],
+    mut before_retry: impl FnMut(),
+) -> Result<CmdOutput, String> {
+    let total_attempts = retry_delays.len() + 1;
+    let mut attempt = 0;
+    loop {
+        let out = ctx
+            .run_command("git", args, envs, sync_user, false)
+            .await
+            .map_err(|e| e.format_message())?;
+        if out.success || out.cancelled || attempt >= retry_delays.len() {
+            return Ok(out);
+        }
+        let diag = if out.stderr.trim().is_empty() {
+            &out.stdout
+        } else {
+            &out.stderr
+        };
+        if !is_transient_git_error(diag) {
+            return Ok(out);
+        }
+
+        let delay = retry_delays[attempt];
+        attempt += 1;
+        stage.set(&format!("retrying ({}/{total_attempts})", attempt + 1));
+        before_retry();
+
+        if !sleep_cancellable(delay, ctx).await {
+            return Ok(CmdOutput {
+                success: false,
+                status_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                cancelled: true,
+            });
+        }
+    }
+}
+
+async fn sleep_cancellable(delay: Duration, ctx: &SyncCtx) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    while tokio::time::Instant::now() < deadline {
+        if ctx.procs.is_cancelled() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(remaining.min(RETRY_CANCEL_POLL)).await;
+    }
+    !ctx.procs.is_cancelled()
+}
+
 /// Queries the remote branch tip via `git ls-remote --heads <remote> <remote_ref>`
 /// (reusing transient network retries) and compares it against `old_sha`.
 pub(crate) async fn check_remote_tip_matches_head(
@@ -113,10 +245,10 @@ pub(crate) async fn check_remote_tip_matches_head(
     remote_ref: &str,
     old_sha: &str,
     ctx: &SyncCtx,
-    sync_user: Option<SyncUserSpec>,
+    sync_user: Option<&SyncUserSpec>,
     stage: &StageReporter,
 ) -> Result<LsRemoteCheck, String> {
-    let args = build_git_ls_remote_args(location, remote, remote_ref);
+    let args = build_git_ls_remote_args(location, remote, remote_ref, sync_user);
     let envs = repo_git_envs(location);
     let out = run_git_with_retry(
         ctx,
@@ -165,7 +297,7 @@ pub(crate) async fn maintain_shallow_entries(
     repo: &RepoConfig,
     volatile: bool,
     ctx: &SyncCtx,
-    sync_user: Option<SyncUserSpec>,
+    sync_user: Option<&SyncUserSpec>,
     stage: &StageReporter,
     outcome: &mut BackendOutcome,
 ) {
@@ -227,7 +359,7 @@ async fn run_shallow_prune_step(
     sub_args: &[&str],
     label: &str,
     ctx: &SyncCtx,
-    sync_user: Option<SyncUserSpec>,
+    sync_user: Option<&SyncUserSpec>,
     outcome: &mut BackendOutcome,
 ) -> bool {
     let args: Vec<OsString> = sub_args.iter().map(OsString::from).collect();

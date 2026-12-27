@@ -77,12 +77,13 @@ pub(crate) fn compute_post_sync_diff(
     let opts = load_opts.clone().with_host_env();
     let config = PortageConfig::load(&opts).ok()?;
 
+    let eroot = config.eroot();
     let (after_res, vdb_res, bin_res, eval, world_index) = std::thread::scope(|s| {
         let h_after = s.spawn(|| load_repos_summary(&config));
-        let h_vdb = s.spawn(|| load_vdb(&config.root));
+        let h_vdb = s.spawn(|| load_vdb(&eroot));
         let h_bin = s.spawn(|| load_binpkgs(&config));
         let h_eval = s.spawn(|| UseEvaluator::new(&config));
-        let world_index = build_world_index(&config.sets.selected);
+        let world_index = build_world_index(&config.sets.selected_packages, &config.sets.selected);
         (
             h_after.join().expect("repo summary thread panicked"),
             h_vdb.join().expect("vdb loader thread panicked"),
@@ -123,11 +124,17 @@ pub(crate) fn is_diff_empty(diff: &SyncDiffSummary) -> bool {
         && diff.updated_cpns.is_empty()
 }
 
-fn build_world_index(selected: &[String]) -> HashMap<String, Vec<WorldEntry>> {
+fn build_world_index(
+    selected_packages: &[String],
+    selected: &[String],
+) -> HashMap<String, Vec<WorldEntry>> {
     let mut index: HashMap<String, Vec<WorldEntry>> = HashMap::new();
-    for raw in selected {
+    for raw in selected_packages.iter().chain(selected.iter()) {
         if let Some((cpn, entry)) = parse_world_entry(raw) {
-            index.entry(cpn).or_default().push(entry);
+            let bucket = index.entry(cpn).or_default();
+            if !bucket.contains(&entry) {
+                bucket.push(entry);
+            }
         }
     }
     index

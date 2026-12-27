@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use mortis_store::config::RepoConfig;
 
-use super::proc::SyncCtx;
+use super::proc::{DEFAULT_HOOK_TIMEOUT, SyncCtx};
 
 /// Outcome of executing a post-sync script directory (`repo.postsync.d` or `postsync.d`).
 #[derive(Debug, Default)]
@@ -139,7 +139,10 @@ async fn run_discovered_scripts(
         );
         on_start(&label);
 
-        match ctx.run_command(&script, args, &[], None, true).await {
+        match ctx
+            .run_command_with_timeout(&script, args, &[], None, true, DEFAULT_HOOK_TIMEOUT)
+            .await
+        {
             Ok(out) => {
                 if out.cancelled {
                     break;
