@@ -25,6 +25,8 @@ from parity_extra import (
     setup_hook_overlay,
 )
 from parity_matrix import run_matrix_suite
+from parity_merge_torture import run_merge_torture_suite
+from parity_tree import run_tree_parity_suite
 
 DEFAULT_BINHOST = "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64"
 USER_AGENT = "mortis-portage-parity/1 (https://github.com/locez/mortis)"
@@ -433,9 +435,17 @@ def make_tar_bytes(entries) -> bytes:
                 tf.addfile(ti)
             elif item[0] == "file":
                 ti.type, ti.mode, ti.size = tarfile.REGTYPE, item[2], len(item[3])
+                if len(item) > 4 and item[4]:
+                    ti.pax_headers = {
+                        f"SCHILY.xattr.{k}": v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                        for k, v in item[4].items()
+                    }
                 tf.addfile(ti, io.BytesIO(item[3]))
             elif item[0] == "sym":
                 ti.type, ti.mode, ti.linkname = tarfile.SYMTYPE, 0o777, item[2]
+                tf.addfile(ti)
+            elif item[0] == "link":
+                ti.type, ti.linkname = tarfile.LNKTYPE, item[2]
                 tf.addfile(ti)
     return buf.getvalue()
 
@@ -572,14 +582,17 @@ def init_merged_usr_root(root: Path):
     (root / "etc/ld.so.conf").write_text("/usr/lib64\n/usr/lib\n")
 
 
-def snapshot_tree(root: Path, check_ownership: bool):
+def snapshot_tree(root: Path, check_ownership: bool, eprefix: str = ""):
     entries, inodes = {}, {}
+    pfx = eprefix.strip("/")
+    ignored = IGNORED_REL_PREFIXES + (tuple(f"{pfx}/{x}" for x in IGNORED_REL_PREFIXES) if pfx else ())
+    vdb_pfx = f"{pfx}/var/db/pkg/" if pfx else "var/db/pkg/"
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
         for name in sorted(dirnames + filenames):
             p = dp / name
             rel = p.relative_to(root).as_posix()
-            if rel.startswith("var/db/pkg/") or any(rel == x.rstrip("/") or rel.startswith(x) for x in IGNORED_REL_PREFIXES):
+            if rel.startswith(vdb_pfx) or rel == vdb_pfx.rstrip("/") or any(rel == x.rstrip("/") or rel.startswith(x) for x in ignored):
                 continue
             st = os.lstat(p)
             mode = stat.S_IMODE(st.st_mode)
@@ -631,9 +644,9 @@ def parse_vdb_metadata(pkgdir: Path):
     return kv, dir_mtime == pkgdir.stat().st_mtime_ns
 
 
-def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool) -> list[str]:
-    e_ref, hl_ref = snapshot_tree(root_ref, check_ownership)
-    e_nat, hl_nat = snapshot_tree(root_nat, check_ownership)
+def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool, eprefix: str = "") -> list[str]:
+    e_ref, hl_ref = snapshot_tree(root_ref, check_ownership, eprefix=eprefix)
+    e_nat, hl_nat = snapshot_tree(root_nat, check_ownership, eprefix=eprefix)
     diffs = (
         [f"missing in native: {p}" for p in sorted(set(e_ref) - set(e_nat))]
         + [f"extra in native: {p}" for p in sorted(set(e_nat) - set(e_ref))]
@@ -642,8 +655,11 @@ def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool) -> list[st
     if hl_ref != hl_nat:
         diffs.append(f"hardlink groups mismatch: ref={hl_ref} nat={hl_nat}")
 
-    vdb_ref = {p.relative_to(root_ref / "var/db/pkg").as_posix(): p for p in (root_ref / "var/db/pkg").glob("*/*") if p.is_dir()}
-    vdb_nat = {p.relative_to(root_nat / "var/db/pkg").as_posix(): p for p in (root_nat / "var/db/pkg").glob("*/*") if p.is_dir()}
+    pfx = eprefix.strip("/")
+    eroot_ref = root_ref / pfx if pfx else root_ref
+    eroot_nat = root_nat / pfx if pfx else root_nat
+    vdb_ref = {p.relative_to(eroot_ref / "var/db/pkg").as_posix(): p for p in (eroot_ref / "var/db/pkg").glob("*/*") if p.is_dir()}
+    vdb_nat = {p.relative_to(eroot_nat / "var/db/pkg").as_posix(): p for p in (eroot_nat / "var/db/pkg").glob("*/*") if p.is_dir()}
     if set(vdb_ref) != set(vdb_nat):
         diffs.append(f"VDB pkg set mismatch: ref={sorted(vdb_ref)} nat={sorted(vdb_nat)}")
     for cpv in sorted(set(vdb_ref) & set(vdb_nat)):
@@ -661,10 +677,10 @@ def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool) -> list[st
         if mr is not None and mn != mr:
             diffs.append(f"VDB {cpv} #format=1 metadata mismatch")
 
-    pr, pn = root_ref / "var/lib/portage/config", root_nat / "var/lib/portage/config"
+    pr, pn = eroot_ref / "var/lib/portage/config", eroot_nat / "var/lib/portage/config"
     if pr.is_file() != pn.is_file() or (pr.is_file() and pr.read_text() != pn.read_text()):
         diffs.append("var/lib/portage/config mismatch")
-    pr_reg, pn_reg = root_ref / "var/lib/portage/preserved_libs_registry", root_nat / "var/lib/portage/preserved_libs_registry"
+    pr_reg, pn_reg = eroot_ref / "var/lib/portage/preserved_libs_registry", eroot_nat / "var/lib/portage/preserved_libs_registry"
     if pr_reg.is_file() or pn_reg.is_file():
         def load_reg(p: Path):
             txt = p.read_text().strip() if p.is_file() else ""
@@ -847,13 +863,26 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
     print("  [OK] Merge parity: 0 filesystem/VDB/hook/mask/preserved-libs/CONFIG_PROTECT diffs!")
     extra_failures = run_depclean_live_transaction(mortis_bin, workdir)
     extra_failures.extend(run_mtimedb_resume_parity(mortis_bin, workdir, repo_locations()))
+    torture_helpers = {
+        "build_gpkg": build_gpkg,
+        "build_minimal_elf64": build_minimal_elf64,
+        "cpv_to_cp": cpv_to_cp,
+        "diff_roots": diff_roots,
+        "init_merged_usr_root": init_merged_usr_root,
+        "make_tar_bytes": make_tar_bytes,
+        "write_packages_index": write_packages_index,
+        "xform_bytes": xform_bytes,
+    }
+    extra_failures.extend(
+        run_merge_torture_suite(mortis_bin, workdir, profile_target, extra_profile_repos, torture_helpers)
+    )
     return extra_failures
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
-    ap.add_argument("--suite", choices=("sat", "matrix", "merge", "depclean", "all"), default="all")
+    ap.add_argument("--suite", choices=("sat", "matrix", "merge", "tree", "depclean", "all"), default="all")
     ap.add_argument(
         "--binhost",
         default=DEFAULT_BINHOST,
@@ -942,6 +971,8 @@ def main():
             failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir, args.binhost, args.no_real_binpkgs))
         if args.suite in ("matrix", "all"):
             failures.extend(run_matrix_suite(mortis_bin, workdir))
+        if args.suite in ("tree", "all"):
+            failures.extend(run_tree_parity_suite(mortis_bin, workdir))
         if args.suite in ("merge", "all"):
             ran_merge_in_unroot = False
             if want_unroot_for_merge and unroot_probe is not None:

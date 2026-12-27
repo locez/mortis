@@ -738,3 +738,130 @@ fn load_binpkgs_reads_edb_binhost_under_eprefix() {
     assert_eq!(idx.len(), 1);
     assert_eq!(idx.packages[0].cpv.to_string(), "app-misc/pfx-bin-1.0");
 }
+
+/// Live full-tree audit: parses every `md5-cache` ebuild in `/var/db/repos/gentoo`
+/// (`DEPEND`, `RDEPEND`, `BDEPEND`, `IDEPEND`, `PDEPEND`, `REQUIRED_USE`, `LICENSE`,
+/// `SRC_URI`) and verifies via Portage `use_reduce` that `mortis-pms` rejects zero
+/// Portage-valid expressions across the entire 33,000+ package Gentoo tree.
+#[test]
+#[ignore = "requires live /var/db/repos/gentoo tree and Portage (run in parity CI / locally)"]
+fn live_gentoo_full_tree_parse_audit() {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let gentoo = Path::new("/var/db/repos/gentoo");
+    assert!(
+        gentoo.join("metadata/md5-cache").is_dir(),
+        "missing /var/db/repos/gentoo/metadata/md5-cache"
+    );
+    let cfg = PortageConfig {
+        repos: vec![RepoConfig {
+            name: "gentoo".into(),
+            location: gentoo.to_path_buf(),
+            priority: -1000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let idx = load_repos(&cfg).expect("load ::gentoo md5-cache");
+    assert!(
+        idx.len() > 10_000,
+        "unexpectedly small gentoo repo: {}",
+        idx.len()
+    );
+
+    let mut rejects: Vec<(String, String, &'static str, String, String)> = Vec::new();
+    for pkg in &idx.packages {
+        for (field, res) in [
+            ("DEPEND", pkg.parse_depend().map(|_| ())),
+            ("RDEPEND", pkg.parse_rdepend().map(|_| ())),
+            ("BDEPEND", pkg.parse_bdepend().map(|_| ())),
+            ("IDEPEND", pkg.parse_idepend().map(|_| ())),
+            ("PDEPEND", pkg.parse_pdepend().map(|_| ())),
+            ("REQUIRED_USE", pkg.parse_required_use().map(|_| ())),
+            ("LICENSE", pkg.parse_license().map(|_| ())),
+            ("SRC_URI", pkg.parse_src_uri().map(|_| ())),
+        ] {
+            if let Err(err) = res {
+                let raw = match field {
+                    "DEPEND" => &pkg.depend,
+                    "RDEPEND" => &pkg.rdepend,
+                    "BDEPEND" => &pkg.bdepend,
+                    "IDEPEND" => &pkg.idepend,
+                    "PDEPEND" => &pkg.pdepend,
+                    "REQUIRED_USE" => &pkg.required_use,
+                    "LICENSE" => &pkg.license,
+                    "SRC_URI" => &pkg.src_uri,
+                    _ => "",
+                };
+                rejects.push((
+                    pkg.cpv.to_string(),
+                    pkg.eapi.clone(),
+                    field,
+                    raw.to_owned(),
+                    err.to_string(),
+                ));
+            }
+        }
+    }
+
+    if rejects.is_empty() {
+        return;
+    }
+
+    // Cross-check any mortis-pms parse failures against real Portage 3.0.83:
+    // only fail if Portage accepts an expression that mortis-pms rejected.
+    let py = r#"import sys, portage.dep
+real_bugs = []
+for rec in sys.stdin.read().split("\x00"):
+    if not rec:
+        continue
+    cpv, eapi, field, merr, raw = rec.split("\x1f", 4)
+    try:
+        if field in ("DEPEND", "RDEPEND", "BDEPEND", "IDEPEND", "PDEPEND"):
+            portage.dep.use_reduce(raw, eapi=eapi, is_valid_flag=lambda _: True, token_class=portage.dep.Atom)
+        elif field == "REQUIRED_USE":
+            portage.dep.use_reduce(raw, eapi=eapi, is_valid_flag=lambda _: True, opconvert=True)
+        else:
+            portage.dep.use_reduce(raw, eapi=eapi, is_valid_flag=lambda _: True)
+        real_bugs.append(f"{cpv} (EAPI {eapi}) {field}: {merr} | raw={raw[:180]!r}")
+    except Exception:
+        pass
+sys.stdout.write("\n".join(real_bugs))
+"#;
+    let mut payload = String::new();
+    for (cpv, eapi, field, raw, merr) in &rejects {
+        payload.push_str(cpv);
+        payload.push('\x1f');
+        payload.push_str(eapi);
+        payload.push('\x1f');
+        payload.push_str(field);
+        payload.push('\x1f');
+        payload.push_str(&merr.replace(['\x1f', '\0', '\n'], " "));
+        payload.push('\x1f');
+        payload.push_str(&raw.replace(['\x1f', '\0'], " "));
+        payload.push('\0');
+    }
+    let mut child = Command::new("python3")
+        .args(["-c", py])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 for Portage cross-check");
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), payload.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "portage cross-check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let real_bugs: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    assert!(
+        real_bugs.is_empty(),
+        "mortis-pms rejected {} Portage-valid expressions in ::gentoo (showing up to 20):\n{}",
+        real_bugs.len(),
+        real_bugs[..real_bugs.len().min(20)].join("\n")
+    );
+}

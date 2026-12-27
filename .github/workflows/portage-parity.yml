@@ -81,7 +81,11 @@ jobs:
       - name: Sync official Gentoo repository snapshot
         run: emerge-webrsync --quiet
 
-      - name: Run SAT & native merge differential parity against live Portage
+      - name: Audit full ::gentoo tree parsing against Portage
+        run: |
+          cargo test --release --locked -p mortis-store --test store_hardening live_gentoo_full_tree_parse_audit -- --ignored --nocapture
+
+      - name: Run SAT, multi-profile & native merge differential parity against live Portage
         run: |
           python3 scripts/portage-parity.py \
             --mortis target/release/mortis \
