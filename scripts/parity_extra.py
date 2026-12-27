@@ -974,6 +974,7 @@ def run_in_unroot(
     subsuite: bool,
     extra_repo_locs: list[Path],
     probe: dict,
+    binhost_cache: Path | None = None,
 ) -> tuple[int, str | None]:
     """Re-execute `scripts/portage-parity.py` inside a rootless `sys-apps/unroot` namespace.
 
@@ -1014,7 +1015,7 @@ def run_in_unroot(
                 else:
                     shutil.rmtree(target_root, ignore_errors=True)
                     detail = ((p_unp.stderr or p_unp.stdout).strip().splitlines() or [f"rc={p_unp.returncode}"])[-1]
-                    if suite == "merge" and not no_real_binpkgs:
+                    if (suite == "merge" and not no_real_binpkgs) or suite == "binhost-merge":
                         msg = (
                             f"subordinate UID/GID ranges unavailable for multi-user emerge parity ({detail}); "
                             "configure /etc/subuid & /etc/subgid, pass --unroot-root <DIR>, or use --no-real-binpkgs"
@@ -1022,7 +1023,7 @@ def run_in_unroot(
                         return 2, msg
                     single_mode = True
             else:
-                if suite == "merge" and not no_real_binpkgs:
+                if (suite == "merge" and not no_real_binpkgs) or suite == "binhost-merge":
                     msg = (
                         "newuidmap/newgidmap/unroot-util unavailable for multi-user emerge parity; "
                         "install shadow subuid helpers, pass --unroot-root <DIR>, or use --no-real-binpkgs"
@@ -1064,6 +1065,8 @@ def run_in_unroot(
         for mp in _dedup_ro_maps(ro_maps):
             enter_cmd.extend(["--map-ro", str(mp)])
         enter_cmd.extend(["--map", str(workdir), "--cwd", str(workdir), "--persist-env", UNROOT_PERSIST_ENV])
+        if binhost_cache is not None:
+            enter_cmd.extend(["--map", str(binhost_cache)])
         enter_cmd.extend(["--env", "MORTIS_IN_UNROOT=1", "--env", "HOME=/root"])
         if clean_workdir:
             enter_cmd.extend(["--env", "MORTIS_UNROOT_CLEAN_WORKDIR=1"])
@@ -1090,9 +1093,11 @@ def run_in_unroot(
             child_cmd.append("--no-real-binpkgs")
         if strict_overlays:
             child_cmd.append("--strict-overlays")
+        if binhost_cache is not None:
+            child_cmd.extend(["--binhost-cache", str(binhost_cache)])
 
-        if suite == "merge":
-            print("[unroot] re-executing --suite merge inside rootless unroot namespace for real emerge parity", flush=True)
+        if suite in ("merge", "binhost-merge"):
+            print(f"[unroot] re-executing --suite {suite} inside rootless unroot namespace for real emerge parity", flush=True)
         else:
             print(f"[unroot] re-executing --suite {suite} inside rootless unroot namespace", flush=True)
         proc = subprocess.run([*enter_cmd, "--", *child_cmd], env=unroot_env)

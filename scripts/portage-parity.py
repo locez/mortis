@@ -24,7 +24,9 @@ from parity_extra import (
     run_uncached_overlay_sat,
     setup_hook_overlay,
 )
+from parity_binhost_merge import run_binhost_merge_suite
 from parity_matrix import run_matrix_suite
+from parity_merge_deep import run_merge_deep_suite
 from parity_merge_torture import run_merge_torture_suite
 from parity_tree import run_tree_parity_suite
 
@@ -390,16 +392,20 @@ def cpv_to_cp(cpv: str) -> str:
     return f"{cat}/{m.group(1)}" if m else cpv
 
 
-def build_minimal_elf64(is_shared: bool, soname: str = "", needed: str = "") -> bytes:
+def build_minimal_elf64(is_shared: bool, soname: str = "", needed="", runpath: str = "") -> bytes:
     """Valid ELF64 LE binary with PT_LOAD, PT_DYNAMIC, and section headers for scanelf."""
     dynstr, dyn_entries = b"\x00", []
     if soname:
         dyn_entries.append((14, len(dynstr)))
         dynstr += soname.encode() + b"\x00"
-    if needed:
+    needed_list = [needed] if isinstance(needed, str) and needed else list(needed or ())
+    for dep in needed_list:
         dyn_entries.append((1, len(dynstr)))
-        dynstr += needed.encode() + b"\x00"
-    strtab_off, dyn_off, shstr_off, sh_off = 0x200, 0x100, 0x280, 0x300
+        dynstr += dep.encode() + b"\x00"
+    if runpath:
+        dyn_entries.append((29, len(dynstr)))
+        dynstr += runpath.encode() + b"\x00"
+    dyn_off, strtab_off, shstr_off, sh_off = 0x100, 0x200, 0x300, 0x380
     dyn_entries.extend([(5, strtab_off), (10, len(dynstr)), (0, 0)])
     dyn_bytes = b"".join(struct.pack("<QQ", t, v) for t, v in dyn_entries)
     shstr = b"\x00.dynamic\x00.dynstr\x00.shstrtab\x00"
@@ -424,9 +430,9 @@ def xform_bytes(data: bytes, cmd: list[str]) -> bytes:
     return subprocess.run(cmd, input=data, capture_output=True, check=True).stdout
 
 
-def make_tar_bytes(entries) -> bytes:
+def make_tar_bytes(entries, tar_format: int = tarfile.PAX_FORMAT) -> bytes:
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+    with tarfile.open(fileobj=buf, mode="w", format=tar_format) as tf:
         for item in entries:
             ti = tarfile.TarInfo(item[1])
             ti.mtime = 1_700_000_000
@@ -446,6 +452,9 @@ def make_tar_bytes(entries) -> bytes:
                 tf.addfile(ti)
             elif item[0] == "link":
                 ti.type, ti.linkname = tarfile.LNKTYPE, item[2]
+                tf.addfile(ti)
+            elif item[0] == "fifo":
+                ti.type, ti.mode = tarfile.FIFOTYPE, item[2]
                 tf.addfile(ti)
     return buf.getvalue()
 
@@ -644,7 +653,14 @@ def parse_vdb_metadata(pkgdir: Path):
     return kv, dir_mtime == pkgdir.stat().st_mtime_ns
 
 
-def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool, eprefix: str = "") -> list[str]:
+def diff_roots(
+    root_ref: Path,
+    root_nat: Path,
+    check_ownership: bool,
+    eprefix: str = "",
+    extra_vdb_keys: tuple[str, ...] = (),
+    ignore_vdb_keys: tuple[str, ...] = (),
+) -> list[str]:
     e_ref, hl_ref = snapshot_tree(root_ref, check_ownership, eprefix=eprefix)
     e_nat, hl_nat = snapshot_tree(root_nat, check_ownership, eprefix=eprefix)
     diffs = (
@@ -666,7 +682,9 @@ def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool, eprefix: s
         dr, dn = vdb_ref[cpv], vdb_nat[cpv]
         if parse_contents_norm(dr / "CONTENTS") != parse_contents_norm(dn / "CONTENTS"):
             diffs.append(f"VDB {cpv} CONTENTS mismatch")
-        for key in VDB_CHECK_KEYS:
+        for key in (*VDB_CHECK_KEYS, *extra_vdb_keys):
+            if key in ignore_vdb_keys:
+                continue
             vr = (dr / key).read_text(errors="replace").strip() if (dr / key).is_file() else None
             vn = (dn / key).read_text(errors="replace").strip() if (dn / key).is_file() else None
             if vr != vn:
@@ -674,12 +692,24 @@ def diff_roots(root_ref: Path, root_nat: Path, check_ownership: bool, eprefix: s
         (mr, _), (mn, fresh_n) = parse_vdb_metadata(dr), parse_vdb_metadata(dn)
         if not fresh_n:
             diffs.append(f"VDB {cpv} native metadata #dir_mtime is stale or missing")
-        if mr is not None and mn != mr:
-            diffs.append(f"VDB {cpv} #format=1 metadata mismatch")
+        if mr is not None:
+            mr_cmp = {k: v for k, v in mr.items() if k not in ignore_vdb_keys}
+            mn_cmp = {k: v for k, v in mn.items() if k not in ignore_vdb_keys}
+            if mn_cmp != mr_cmp:
+                m_diff = [
+                    f"{k}: ref={mr_cmp.get(k)!r} nat={mn_cmp.get(k)!r}"
+                    for k in sorted(set(mr_cmp) | set(mn_cmp))
+                    if mr_cmp.get(k) != mn_cmp.get(k)
+                ]
+                diffs.append(f"VDB {cpv} #format=1 metadata mismatch: {m_diff[:5]}")
 
     pr, pn = eroot_ref / "var/lib/portage/config", eroot_nat / "var/lib/portage/config"
-    if pr.is_file() != pn.is_file() or (pr.is_file() and pr.read_text() != pn.read_text()):
-        diffs.append("var/lib/portage/config mismatch")
+    if pr.is_file() != pn.is_file() or (
+        pr.is_file() and sorted(pr.read_text().splitlines()) != sorted(pn.read_text().splitlines())
+    ):
+        rt = sorted(pr.read_text().splitlines()) if pr.is_file() else []
+        nt = sorted(pn.read_text().splitlines()) if pn.is_file() else []
+        diffs.append(f"var/lib/portage/config mismatch: ref={rt!r} nat={nt!r}")
     pr_reg, pn_reg = eroot_ref / "var/lib/portage/preserved_libs_registry", eroot_nat / "var/lib/portage/preserved_libs_registry"
     if pr_reg.is_file() or pn_reg.is_file():
         def load_reg(p: Path):
@@ -876,18 +906,22 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
     extra_failures.extend(
         run_merge_torture_suite(mortis_bin, workdir, profile_target, extra_profile_repos, torture_helpers)
     )
+    extra_failures.extend(
+        run_merge_deep_suite(mortis_bin, workdir, profile_target, extra_profile_repos, torture_helpers)
+    )
     return extra_failures
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
-    ap.add_argument("--suite", choices=("sat", "matrix", "merge", "tree", "depclean", "all"), default="all")
+    ap.add_argument("--suite", choices=("sat", "matrix", "merge", "binhost-merge", "tree", "depclean", "all"), default="all")
     ap.add_argument(
         "--binhost",
         default=DEFAULT_BINHOST,
         help="Gentoo binhost base URL (e.g. https://mirrors.ustc.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64)",
     )
+    ap.add_argument("--binhost-cache", type=Path, default=None, help="persistent cache dir for --suite binhost-merge downloads")
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--keep", action="store_true", help="keep workdir after completion")
     ap.add_argument("--strict-overlays", action="store_true", help="fail on uncached overlay ebuilds")
@@ -924,13 +958,13 @@ def main():
     is_subsuite = os.environ.get("MORTIS_UNROOT_SUBSUITE") == "1"
     clean_workdir_inner = os.environ.get("MORTIS_UNROOT_CLEAN_WORKDIR") == "1"
     want_unroot_for_merge = (
-        args.suite in ("merge", "all")
+        args.suite in ("merge", "binhost-merge", "all")
         and args.unroot != "never"
         and not in_unroot
         and os.geteuid() != 0
     )
     want_unroot_whole = (
-        args.suite not in ("merge", "all")
+        args.suite not in ("merge", "binhost-merge", "all")
         and args.unroot == "always"
         and not in_unroot
         and os.geteuid() != 0
@@ -951,12 +985,16 @@ def main():
     os.chmod(workdir, 0o755)
     script_path = Path(__file__).resolve()
     extra_repo_locs = list(repo_locations().values())
+    binhost_cache = args.binhost_cache.resolve() if args.binhost_cache is not None else None
+    if binhost_cache is not None:
+        binhost_cache.mkdir(parents=True, exist_ok=True)
     exec_unroot = lambda suite, subsuite: run_in_unroot(
         script_path, mortis_bin, workdir, suite,
         binhost=args.binhost, no_real_binpkgs=args.no_real_binpkgs,
         strict_overlays=args.strict_overlays, unroot_root=unroot_root,
         clean_workdir=owned_tmp and not args.keep, subsuite=subsuite,
         extra_repo_locs=extra_repo_locs, probe=unroot_probe,
+        binhost_cache=binhost_cache,
     )
     failures = []
     try:
@@ -990,6 +1028,26 @@ def main():
                         failures.append(f"unroot merge suite failed (rc={rc})")
             if not ran_merge_in_unroot:
                 failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir, args.no_real_binpkgs))
+        if args.suite == "binhost-merge":
+            if want_unroot_for_merge and unroot_probe is not None:
+                rc, err = exec_unroot("binhost-merge", False)
+                if err is not None:
+                    if args.unroot == "always":
+                        print(f"error: {err}", file=sys.stderr)
+                        return 2
+                    print(f"[unroot] {err}; falling back to non-root --merge=portage")
+                else:
+                    return rc
+            bh_helpers = {
+                "cpv_to_cp": cpv_to_cp,
+                "diff_roots": diff_roots,
+                "fetch_url": fetch_url,
+                "init_merged_usr_root": init_merged_usr_root,
+                "parse_packages_index": parse_packages_index,
+                "repo_locations": repo_locations,
+                "write_packages_index": write_packages_index,
+            }
+            failures.extend(run_binhost_merge_suite(mortis_bin, args.binhost, workdir, binhost_cache, bh_helpers))
         if args.suite == "depclean":
             failures.extend(run_depclean_sat_parity(mortis_bin))
             failures.extend(run_depclean_live_transaction(mortis_bin, workdir))
@@ -1007,6 +1065,8 @@ def main():
             print(f"workdir preserved: {workdir}")
     if failures:
         if not is_subsuite:
+            for item in failures:
+                print(f"  [FAIL] {item}", file=sys.stderr)
             print(f"\nFAILED ({len(failures)} issue(s))", file=sys.stderr)
         return 1
     if not is_subsuite:

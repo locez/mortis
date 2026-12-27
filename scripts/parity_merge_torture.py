@@ -181,7 +181,16 @@ def _setup_torture_overlay(overlay: Path):
     )
 
 
-def _write_cfg(cfg_dir: Path, profile_target: Path, repos_txt: str, workdir: Path, pkgdir: Path, tmpdir: Path, extra_feats: str = ""):
+def _write_cfg(
+    cfg_dir: Path,
+    profile_target: Path,
+    repos_txt: str,
+    workdir: Path,
+    pkgdir: Path,
+    tmpdir: Path,
+    extra_feats: str = "",
+    extra_conf: str = "",
+):
     (cfg_dir / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
     mp = cfg_dir / "etc/portage/make.profile"
     mp.unlink(missing_ok=True)
@@ -197,7 +206,7 @@ def _write_cfg(cfg_dir: Path, profile_target: Path, repos_txt: str, workdir: Pat
         f'DISTDIR="{workdir}/distfiles"\nPKGDIR="{pkgdir}"\nPORTAGE_TMPDIR="{tmpdir}"\n'
         'ACCEPT_KEYWORDS="amd64 ~amd64"\nACCEPT_LICENSE="*"\n'
         'PORTAGE_ELOG_SYSTEM="echo"\nPORTAGE_ELOG_CLASSES="log warn error qa"\n'
-        f'CONFIG_PROTECT="/etc"\nCONFIG_PROTECT_MASK="/etc/env.d"\nFEATURES="{feats}"\n'
+        f'CONFIG_PROTECT="/etc"\nCONFIG_PROTECT_MASK="/etc/env.d"\nFEATURES="{feats}"\n{extra_conf}'
     )
 
 

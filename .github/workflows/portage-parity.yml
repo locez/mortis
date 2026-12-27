@@ -92,3 +92,10 @@ jobs:
             --suite all \
             --strict-overlays \
             --binhost "${BINHOST}"
+
+      - name: Run 16-package real binhost full-lifecycle merge parity
+        run: |
+          python3 scripts/portage-parity.py \
+            --mortis target/release/mortis \
+            --suite binhost-merge \
+            --binhost "${BINHOST}"
