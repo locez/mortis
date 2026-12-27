@@ -510,7 +510,7 @@ pub(crate) fn order_plan(
         }
     }
 
-    graph::break_cycles(&nodes, &mut edges, &mut warnings)?;
+    graph::break_cycles(provider, &nodes, &mut edges, &mut warnings)?;
     let order = graph::topo_sort_deterministic(&nodes, &edges);
 
     let mut old_to_new = vec![0usize; n];
