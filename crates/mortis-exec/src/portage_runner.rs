@@ -13,7 +13,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -332,11 +332,27 @@ impl BuildRunner for PortageBuildRunner {
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
-            let phases = build_phase_args(task.run_tests, self.should_build_pkg(task));
+            let build_pkg = self.should_build_pkg(task);
+            let split_pkg = build_pkg && self.needs_split_package_phase(task);
+            let phases = build_phase_args(task.run_tests, build_pkg && !split_pkg);
             let log_path = self
                 .run_ebuild_logged(task, "build", &phases, &opts.env_vars, sink)
                 .await?;
             let (build_dir, image_dir) = self.staged_paths(task);
+            if let (Some(bdir), Some(pcfg)) =
+                (build_dir.as_deref(), self.config.portage_config.as_ref())
+            {
+                if split_pkg && let Some(idir) = image_dir.as_deref() {
+                    self.run_package_phase_with_mask(task, opts, bdir, idir, pcfg)
+                        .await?;
+                } else if build_pkg {
+                    backfill_build_id_from_pkgdir(
+                        &bdir.join("build-info"),
+                        &pcfg.pkgdir,
+                        &task.cpv,
+                    );
+                }
+            }
             Ok(StagedBuild {
                 cpv: task.cpv.clone(),
                 slot: task.slot.clone(),
@@ -356,6 +372,209 @@ impl BuildRunner for PortageBuildRunner {
                 .await?;
             Ok(())
         })
+    }
+}
+
+/// Drop guard that restores `image.mortis-orig` back to `image` after applying
+/// `PKG_INSTALL_MASK` to a temporary copy for the `package` phase (matching
+/// `_emerge/PackagePhase.py` while leaving the unmasked `${D}` intact for merge).
+struct RestoreImageGuard {
+    image_dir: PathBuf,
+    orig_dir: PathBuf,
+    active: bool,
+}
+
+impl RestoreImageGuard {
+    fn restore_now(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let _ = crate::native_merge::remove_dir_all_writable(&self.image_dir);
+        fs::rename(&self.orig_dir, &self.image_dir)
+    }
+}
+
+impl Drop for RestoreImageGuard {
+    fn drop(&mut self) {
+        let _ = self.restore_now();
+    }
+}
+
+impl PortageBuildRunner {
+    fn needs_split_package_phase(&self, task: &BuildTask) -> bool {
+        let Some(cfg) = self.config.portage_config.as_ref() else {
+            return false;
+        };
+        let mut packdebug = cfg.features.contains("packdebug");
+        let mut has_mask = cfg
+            .var("PKG_INSTALL_MASK")
+            .is_some_and(|v| !v.trim().is_empty());
+        if let Ok(cpv) = task.cpv.parse::<Cpv>() {
+            let slot = task.slot.parse::<Slot>().ok();
+            for (pattern_str, env_names) in &cfg.user_package_env {
+                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
+                    continue;
+                };
+                if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
+                    continue;
+                }
+                for env_name in env_names {
+                    let Some(map) = cfg.env_files.get(env_name) else {
+                        continue;
+                    };
+                    if map
+                        .get("PKG_INSTALL_MASK")
+                        .is_some_and(|v| !v.trim().is_empty())
+                    {
+                        has_mask = true;
+                    }
+                    if let Some(raw) = map.get("FEATURES") {
+                        for tok in raw.split_whitespace() {
+                            match tok {
+                                "packdebug" => packdebug = true,
+                                "-packdebug" => packdebug = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        has_mask || packdebug
+    }
+
+    async fn run_package_phase_with_mask(
+        &self,
+        task: &BuildTask,
+        opts: &BuildEnv,
+        build_dir: &Path,
+        image_dir: &Path,
+        pcfg: &PortageConfig,
+    ) -> Result<(), ExecError> {
+        let build_info = build_dir.join("build-info");
+        let mut pkg_mask: Vec<String> = fs::read_to_string(build_info.join("PKG_INSTALL_MASK"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if pcfg.features.contains("packdebug") {
+            pkg_mask.push("/usr/src/debug/".to_owned());
+            pkg_mask.push("/usr/lib/debug/".to_owned());
+        }
+
+        let mut restore_guard = None;
+        if !pkg_mask.is_empty() && image_dir.is_dir() {
+            let orig_dir = build_dir.join("image.mortis-orig");
+            let _ = crate::native_merge::remove_dir_all_writable(&orig_dir);
+            fs::rename(image_dir, &orig_dir).map_err(ExecError::Io)?;
+            let guard = RestoreImageGuard {
+                image_dir: image_dir.to_path_buf(),
+                orig_dir: orig_dir.clone(),
+                active: true,
+            };
+            copy_image_tree_for_pkg(&orig_dir, image_dir).await?;
+            let eprefix = fs::read_to_string(build_info.join("EPREFIX"))
+                .map(|s| s.trim().trim_matches('/').to_owned())
+                .unwrap_or_else(|_| pcfg.eprefix.trim_matches('/').to_owned());
+            mortis_merge::mask::apply_install_mask(image_dir, &eprefix, &pkg_mask).map_err(
+                |e| ExecError::Merge {
+                    cpv: task.cpv.clone(),
+                    message: format!("PKG_INSTALL_MASK failed: {e}"),
+                },
+            )?;
+            restore_guard = Some(guard);
+        }
+
+        let pkg_res = self
+            .run_ebuild_logged(task, "package", &["package"], &opts.env_vars, None)
+            .await;
+        if let Some(mut guard) = restore_guard {
+            guard.restore_now().map_err(ExecError::Io)?;
+        }
+        pkg_res?;
+
+        backfill_build_id_from_pkgdir(&build_info, &pcfg.pkgdir, &task.cpv);
+        Ok(())
+    }
+}
+
+async fn copy_image_tree_for_pkg(src: &Path, dst: &Path) -> Result<(), ExecError> {
+    let ok_hl = Command::new("cp")
+        .args(["-pPR", "-l"])
+        .arg(src)
+        .arg(dst)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if ok_hl {
+        return Ok(());
+    }
+    let _ = crate::native_merge::remove_dir_all_writable(dst);
+    let status = Command::new("cp")
+        .args(["-pPR"])
+        .arg(src)
+        .arg(dst)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(ExecError::Io)?;
+    if !status.success() {
+        return Err(ExecError::Io(io::Error::other(
+            "cp -pPR failed cloning image for PKG_INSTALL_MASK",
+        )));
+    }
+    Ok(())
+}
+
+/// Backfills `build-info/BUILD_ID` from `$PKGDIR/Packages` when `ebuild package`
+/// allocated a multi-instance `BUILD_ID` via `bintree.inject()` without writing
+/// `build-info/BUILD_ID` (matching `emerge`'s `EbuildBuild` VDB metadata).
+fn backfill_build_id_from_pkgdir(build_info: &Path, pkgdir: &Path, cpv: &str) {
+    let bid_path = build_info.join("BUILD_ID");
+    if bid_path.is_file() {
+        return;
+    }
+    let md5 = match fs::read_to_string(build_info.join("BINPKGMD5")) {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return,
+    };
+    let Ok(index) = fs::read_to_string(pkgdir.join("Packages")) else {
+        return;
+    };
+    let pf = cpv.split_once('/').map(|(_, pf)| pf).unwrap_or(cpv);
+    for block in index.split("\n\n").skip(1) {
+        let (mut b_cpv, mut b_md5, mut b_id, mut b_path) = (None, None, None, None);
+        for line in block.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                match k.trim() {
+                    "CPV" => b_cpv = Some(v.trim()),
+                    "MD5" => b_md5 = Some(v.trim()),
+                    "BUILD_ID" => b_id = Some(v.trim()),
+                    "PATH" => b_path = Some(v.trim()),
+                    _ => {}
+                }
+            }
+        }
+        if b_cpv == Some(cpv) && b_md5 == Some(md5.as_str()) {
+            let resolved = b_id.filter(|s| !s.is_empty()).or_else(|| {
+                let fname = b_path?.rsplit('/').next()?;
+                let stem = fname
+                    .strip_suffix(".gpkg.tar")
+                    .or_else(|| fname.strip_suffix(".xpak"))?;
+                let rest = stem.strip_prefix(pf)?.strip_prefix('-')?;
+                (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
+            });
+            if let Some(id) = resolved {
+                let _ = fs::write(&bid_path, format!("{id}\n"));
+                return;
+            }
+        }
     }
 }
 
@@ -610,6 +829,42 @@ mod tests {
             })
             .collect();
         assert_eq!(seen, vec!["unpack", "compile", "install"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backfill_build_id_reads_matching_cpv_and_md5_from_packages_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "mortis-bid-{}-{}",
+            std::process::id(),
+            LOG_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let binfo = dir.join("build-info");
+        let pkgdir = dir.join("pkgdir");
+        fs::create_dir_all(&binfo).unwrap();
+        fs::create_dir_all(&pkgdir).unwrap();
+        fs::write(
+            binfo.join("BINPKGMD5"),
+            "deadbeef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        fs::write(
+            pkgdir.join("Packages"),
+            "VERSION: 0\n\nCPV: app-misc/demo-1.0\nBUILD_ID: 1\nMD5: 0000\n\nCPV: app-misc/demo-1.0\nBUILD_ID: 3\nMD5: deadbeef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        backfill_build_id_from_pkgdir(&binfo, &pkgdir, "app-misc/demo-1.0");
+        assert_eq!(fs::read_to_string(binfo.join("BUILD_ID")).unwrap(), "3\n");
+
+        // Also falls back to parsing `-<id>.gpkg.tar` from `PATH:` when `BUILD_ID:` is absent.
+        fs::remove_file(binfo.join("BUILD_ID")).unwrap();
+        fs::write(
+            pkgdir.join("Packages"),
+            "VERSION: 0\n\nCPV: app-misc/demo-1.0\nPATH: app-misc/demo/demo-1.0-7.gpkg.tar\nMD5: deadbeef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        backfill_build_id_from_pkgdir(&binfo, &pkgdir, "app-misc/demo-1.0");
+        assert_eq!(fs::read_to_string(binfo.join("BUILD_ID")).unwrap(), "7\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

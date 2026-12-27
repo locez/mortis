@@ -473,7 +473,8 @@ fn dir_vs_file_fifo_symlink_collisions_and_owned_file_to_dir_upgrade() {
     );
     let fifo_meta = fs::symlink_metadata(cfg.root.join("usr/share/morph_fifo")).unwrap();
     assert!(fifo_meta.file_type().is_fifo());
-    assert_eq!(fifo_meta.mode() & 0o777, 0o600);
+    // Portage (`vartree.py:503`) keeps an existing live FIFO untouched across upgrades.
+    assert_eq!(fifo_meta.mode() & 0o777, 0o640);
 }
 
 #[test]
@@ -513,6 +514,23 @@ fn unmerge_orphans_respects_config_protect_and_eprefix_omits_prefix_ancestors_in
         b"user-edited"
     );
     assert!(cfg.eroot.is_dir());
+
+    // Unmerging the last package owning an `info` dir cleans up leftover `dir`/`dir.old`
+    // index files so the empty `info` directory is pruned (matching `vartree.py::_unmerge_dirs`).
+    let mut cfg_info = make_cfg(&tmp.0);
+    cfg_info.root = tmp.0.join("info_root");
+    cfg_info.eroot = cfg_info.root.clone();
+    cfg_info.config_root = cfg_info.root.clone();
+    cfg_info.vdb_dir = cfg_info.eroot.join("var/db/pkg");
+    let eng_info = MergeEngine::new(&cfg_info, &NoopLifecycleHook);
+    merge_staged_tree(&eng_info, &tmp.0, "app-misc/info-only-1.0", "0", |img| {
+        put(img, "/usr/share/info/sample.info", 0o644, b"info-body");
+    })
+    .unwrap();
+    fs::write(cfg_info.root.join("usr/share/info/dir"), b"index").unwrap();
+    fs::write(cfg_info.root.join("usr/share/info/dir.old"), b"old").unwrap();
+    eng_info.unmerge("app-misc/info-only-1.0", "test").unwrap();
+    assert!(!cfg_info.root.join("usr/share/info").exists());
 }
 
 #[test]

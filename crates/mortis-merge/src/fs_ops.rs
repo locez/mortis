@@ -721,6 +721,11 @@ fn install_fifo(
     config: &MergeConfig,
     notices: &mut Vec<String>,
 ) -> Result<(), MergeError> {
+    // Portage (`vartree.py:503`) never overwrites an existing live FIFO so
+    // attached readers/writers are not disrupted.
+    if fs::symlink_metadata(dest).is_ok() {
+        return Ok(());
+    }
     let mut tmp = None;
     for _ in 0..TEMP_CREATE_ATTEMPTS {
         let cand = alloc_temp_sibling(dest);

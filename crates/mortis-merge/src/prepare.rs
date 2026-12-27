@@ -131,7 +131,8 @@ pub fn prepare_binpkg(
     //   -> sfperms (when !preinst) -> NEEDED.ELF.2 scan.
     // Whenever `instprep` will run, defer INSTALL_MASK, sfperms, and ELF
     // scanning to `merge_core` because `instprep` may mutate `${ED}` first.
-    let run_preinst = has_phase(&defined_phases, "preinst") || config.has_user_bashrc;
+    let run_preinst =
+        has_phase(&defined_phases, "preinst") || config.has_bashrc_for(&input.cpv, &slot);
     let mut install_mask_applied = false;
     let mut sfperms_applied = false;
     let mut pre_scanned_elfs = None;

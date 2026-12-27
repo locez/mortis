@@ -241,8 +241,9 @@ pub fn unmerge(
         Vec::new()
     };
     let preserve_paths: Vec<PathBuf> = preserve_strings.iter().map(PathBuf::from).collect();
-    let run_prerm = has_phase(&defined, "prerm") || config.has_user_bashrc;
-    let run_postrm = has_phase(&defined, "postrm") || config.has_user_bashrc;
+    let has_bashrc = config.has_bashrc_for(cpv, &slot);
+    let run_prerm = has_phase(&defined, "prerm") || has_bashrc;
+    let run_postrm = has_phase(&defined, "postrm") || has_bashrc;
     let (rm_dir, _rm_guard) = maybe_alloc_unmerge_dir(config, &parsed, run_prerm || run_postrm)?;
     let rm_phase = |phase: PhaseKind| PhaseRequest {
         cpv: cpv.to_owned(),
@@ -394,7 +395,8 @@ pub(crate) fn merge_core(
     // and pure-Rust `sfperms` fallback when `pkg_preinst` did not execute.
     let run_pretend = input.is_binpkg && has_phase(input.defined_phases, "pretend");
     let run_setup = input.is_binpkg && has_phase(input.defined_phases, "setup");
-    let run_preinst = has_phase(input.defined_phases, "preinst") || config.has_user_bashrc;
+    let has_bashrc = config.has_bashrc_for(input.cpv, input.slot);
+    let run_preinst = has_phase(input.defined_phases, "preinst") || has_bashrc;
     for (enabled, kind) in [
         (run_pretend, PhaseKind::Pretend),
         (run_setup, PhaseKind::Setup),
@@ -544,8 +546,9 @@ pub(crate) fn merge_core(
             .unwrap_or_default();
         let old_preserve_paths: Vec<PathBuf> = old_preserve.iter().map(PathBuf::from).collect();
         let old_ebuild = find_ebuild_in(&old.vdb_dir, &old.parsed.pf());
-        let run_prerm = has_phase(&old.defined_phases, "prerm") || config.has_user_bashrc;
-        let run_postrm = has_phase(&old.defined_phases, "postrm") || config.has_user_bashrc;
+        let old_bashrc = config.has_bashrc_for(&old.cpv, input.slot);
+        let run_prerm = has_phase(&old.defined_phases, "prerm") || old_bashrc;
+        let run_postrm = has_phase(&old.defined_phases, "postrm") || old_bashrc;
         let (rm_dir, _rm_guard) =
             maybe_alloc_unmerge_dir(config, &old.parsed, run_prerm || run_postrm)?;
         let old_req = |phase: PhaseKind| PhaseRequest {
@@ -642,7 +645,7 @@ pub(crate) fn merge_core(
 
     // 9. Run pkg_postinst if declared or `/etc/portage/bashrc` exists (non-fatal),
     // refreshing consolidated `#dir_mtime` if `PORTAGE_UPDATE_ENV` touched VDB.
-    if has_phase(input.defined_phases, "postinst") || config.has_user_bashrc {
+    if has_phase(input.defined_phases, "postinst") || has_bashrc {
         let ebuild_path = if input.is_binpkg {
             find_ebuild_in(&final_vdb_dir, &pf).or(input.ebuild_path)
         } else {

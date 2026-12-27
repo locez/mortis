@@ -23,6 +23,7 @@ pub mod transaction;
 mod unmerge_ops;
 pub mod vdb_write;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -217,6 +218,116 @@ impl MergeConfig {
             has_user_bashrc,
             features,
         }
+    }
+
+    /// Returns `true` when global `<config_root>/etc/portage/bashrc` OR any
+    /// Portage per-package hook file under `<config_root>/etc/portage/env/<cat>/`
+    /// (`${PN}`, `${PN}:${SLOT%/*}`, `${P}`, `${PF}`, matching `ebuild.sh`
+    /// `__source_env_files`) exists and must fire lifecycle hooks.
+    pub fn has_bashrc_for(&self, cpv: &str, slot: &str) -> bool {
+        if self.has_user_bashrc {
+            return true;
+        }
+        let Ok(parsed) = cpv.parse::<mortis_pms::Cpv>() else {
+            return false;
+        };
+        let env_cat = self
+            .config_root
+            .join("etc/portage/env")
+            .join(&parsed.category);
+        if !env_cat.is_dir() {
+            return false;
+        }
+        let pn = &parsed.package;
+        let main_slot = slot.split('/').next().unwrap_or(slot);
+        let pf = parsed.pf();
+        let p = pf
+            .rsplit_once("-r")
+            .and_then(|(base, rev)| {
+                (!rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+            })
+            .unwrap_or(&pf);
+        [pn.as_str(), &format!("{pn}:{main_slot}"), p, pf.as_str()]
+            .into_iter()
+            .any(|name| env_cat.join(name).is_file())
+    }
+
+    /// Applies matching `/etc/portage/package.env` overrides (`FEATURES`,
+    /// `INSTALL_MASK`, `CONFIG_PROTECT`, `CONFIG_PROTECT_MASK`,
+    /// `COLLISION_IGNORE`, `PORTAGE_XATTR_EXCLUDE`, `NOCONFMEM`,
+    /// `PORTAGE_TMPDIR`) onto `self`.
+    pub fn apply_package_env(
+        &mut self,
+        config: &PortageConfig,
+        cpv: &str,
+        slot: &str,
+        repo: Option<&str>,
+    ) {
+        if config.user_package_env.is_empty() {
+            return;
+        }
+        let Ok(parsed) = cpv.parse::<mortis_pms::Cpv>() else {
+            return;
+        };
+        let parsed_slot = slot.parse::<mortis_pms::Slot>().ok();
+        let mut matched_files: Vec<&BTreeMap<String, String>> = Vec::new();
+        for (pattern_str, env_names) in &config.user_package_env {
+            let Ok(pat) = pattern_str.parse::<mortis_pms::PackagePattern>() else {
+                continue;
+            };
+            if !pat.matches_pkg(&parsed, parsed_slot.as_ref(), repo) {
+                continue;
+            }
+            for env_name in env_names {
+                if let Some(vars) = config.env_files.get(env_name) {
+                    matched_files.push(vars);
+                }
+            }
+        }
+        if matched_files.is_empty() {
+            return;
+        }
+        let mut eff = config.clone();
+        const INCREMENTAL_KEYS: &[&str] = &[
+            "FEATURES",
+            "CONFIG_PROTECT",
+            "CONFIG_PROTECT_MASK",
+            "INSTALL_MASK",
+            "COLLISION_IGNORE",
+            "PORTAGE_XATTR_EXCLUDE",
+        ];
+        for map in matched_files {
+            for (k, v) in map {
+                if INCREMENTAL_KEYS.contains(&k.as_str()) {
+                    eff.vars
+                        .entry(k.clone())
+                        .and_modify(|cur| {
+                            if !cur.is_empty() {
+                                cur.push(' ');
+                            }
+                            cur.push_str(v);
+                        })
+                        .or_insert_with(|| v.clone());
+                } else if matches!(k.as_str(), "NOCONFMEM" | "PORTAGE_TMPDIR") {
+                    eff.vars.insert(k.clone(), v.clone());
+                }
+                if k == "FEATURES" {
+                    for tok in v.split_whitespace() {
+                        if let Some(neg) = tok.strip_prefix('-') {
+                            eff.features.remove(neg);
+                        } else if !tok.is_empty() {
+                            eff.features.insert(tok.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut updated = Self::from_portage_config(&eff);
+        updated.root = self.root.clone();
+        updated.eroot = self.eroot.clone();
+        updated.config_root = self.config_root.clone();
+        updated.vdb_dir = self.vdb_dir.clone();
+        *self = updated;
     }
 }
 
@@ -512,5 +623,29 @@ mod tests {
         assert!(m.features.preserve_libs && m.features.collision_protect && m.features.xattr);
         assert!(m.features.sfperms && m.features.nodoc && m.features.needs_instprep);
         assert!(!m.features.protect_owned && !m.features.noconfmem && !m.features.noman);
+
+        // Per-package `/etc/portage/package.env` + `/etc/portage/env/<cat>/<pn>` bashrc.
+        let tmp = std::env::temp_dir().join(format!("mortis-penv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("etc/portage/env/app-misc")).unwrap();
+        std::fs::write(
+            tmp.join("etc/portage/env/app-misc/foo"),
+            "post_pkg_preinst() { :; }\n",
+        )
+        .unwrap();
+        cfg.user_package_env
+            .push(("app-misc/foo".into(), vec!["extra.conf".into()]));
+        let mut ev = BTreeMap::new();
+        ev.insert("INSTALL_MASK".into(), "/usr/share/drop".into());
+        ev.insert("FEATURES".into(), "-sfperms unmerge-orphans".into());
+        cfg.env_files.insert("extra.conf".into(), ev);
+        let mut m2 = m.clone();
+        m2.config_root = tmp.clone();
+        m2.apply_package_env(&cfg, "app-misc/foo-1.0-r1", "0", None);
+        assert!(m2.install_mask.iter().any(|p| p == "/usr/share/drop"));
+        assert!(!m2.features.sfperms && m2.features.unmerge_orphans);
+        assert!(m2.has_bashrc_for("app-misc/foo-1.0-r1", "0"));
+        assert!(!m2.has_bashrc_for("app-misc/other-1.0", "0"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -341,11 +341,42 @@ pub(crate) fn unmerge_contents_diff_with_owners(
         {
             continue;
         }
+        // Matching Portage `vartree.py::_unmerge_dirs` (`_infodir_cleanup`):
+        // if an `info` directory only has leftover `dir` / `dir.old` index
+        // files after all `.info*` files are gone, unlink them before `rmdir`.
+        if live.file_name().is_some_and(|n| n == "info") {
+            cleanup_stale_info_dir_index(&live);
+        }
         if fs::remove_dir(&live).is_ok() {
             report.removed_dirs += 1;
         }
     }
     Ok(report)
+}
+
+fn cleanup_stale_info_dir_index(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut candidates = Vec::new();
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return;
+        };
+        let name = entry.file_name();
+        if name != "dir" && name != "dir.old" {
+            return;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            candidates.push(path);
+        } else {
+            return;
+        }
+    }
+    for path in candidates {
+        let _ = fs::remove_file(&path);
+    }
 }
 
 /// Verifies Portage unmerge safety invariants (`!obj`, `!md5`, `!sym`, `!fif`,

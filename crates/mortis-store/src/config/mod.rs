@@ -79,13 +79,14 @@ impl LoadOptions {
     }
 
     fn with_env_lookup(mut self, mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
-        const KEYS: [&str; 33] = [
+        const KEYS: [&str; 34] = [
             "USE",
             "ACCEPT_KEYWORDS",
             "ACCEPT_LICENSE",
             "ALLOW_TEST",
             "FEATURES",
             "INSTALL_MASK",
+            "PKG_INSTALL_MASK",
             "PORTAGE_TMPDIR",
             "CONFIG_PROTECT",
             "CONFIG_PROTECT_MASK",

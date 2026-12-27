@@ -37,6 +37,7 @@ use crate::seam::{
 #[derive(Clone)]
 pub struct NativeMergeProvider {
     merge_config: MergeConfig,
+    portage_config: Option<Arc<PortageConfig>>,
     portage_daemon: PortageMergeProvider,
     verifier: Option<Arc<dyn SignatureVerifier>>,
     binrepo_verify_signature: BTreeMap<String, Option<bool>>,
@@ -74,6 +75,7 @@ impl NativeMergeProvider {
     ) -> Self {
         Self {
             merge_config,
+            portage_config: None,
             portage_daemon,
             verifier,
             binrepo_verify_signature,
@@ -135,10 +137,19 @@ impl NativeMergeProvider {
         .with_ignore_signature(ign_sig)
         .with_chost(chost)
         .with_pkgdir(config.pkgdir.clone());
+        provider.portage_config = Some(Arc::new(config.clone()));
         provider.elog_classes = config.vars.get("PORTAGE_ELOG_CLASSES").cloned();
         provider.infopath = config.vars.get("INFOPATH").cloned();
         provider.infodir = config.vars.get("INFODIR").cloned();
         provider
+    }
+
+    fn merge_config_for(&self, cpv: &str, slot: &str, repo: Option<&str>) -> MergeConfig {
+        let mut cfg = self.merge_config.clone();
+        if let Some(pcfg) = &self.portage_config {
+            cfg.apply_package_env(pcfg, cpv, slot, repo);
+        }
+        cfg
     }
 
     /// Enforces Portage's `binpkg-request-signature > binpkg-ignore-signature >
@@ -286,11 +297,14 @@ impl MergeProvider for NativeMergeProvider {
             let prepared = tokio::task::spawn_blocking(move || {
                 this.verify_binpkg_signature(&task_owned)?;
                 let input = binpkg_input(&task_owned);
-                mortis_merge::prepare_binpkg(&this.merge_config, &input).map_err(|e| {
-                    ExecError::Merge {
-                        cpv: task_owned.cpv,
-                        message: e.to_string(),
-                    }
+                let cfg = this.merge_config_for(
+                    &task_owned.cpv,
+                    &task_owned.slot,
+                    task_owned.repo.as_deref(),
+                );
+                mortis_merge::prepare_binpkg(&cfg, &input).map_err(|e| ExecError::Merge {
+                    cpv: task_owned.cpv,
+                    message: e.to_string(),
                 })
             })
             .await
@@ -309,7 +323,7 @@ impl MergeProvider for NativeMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
-            let cfg = self.merge_config.clone();
+            let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
             let pkgdir = self.pkgdir.clone();
             let chost = self.chost.clone();
             let task_owned = task.clone();
@@ -369,7 +383,7 @@ impl MergeProvider for NativeMergeProvider {
                 build_info_dir,
                 defined_phases: Vec::new(),
             };
-            let cfg = self.merge_config.clone();
+            let cfg = self.merge_config_for(&staged.cpv, &staged.slot, None);
             let elog_classes = self.elog_classes.clone();
             let wave_flags = Arc::clone(&self.wave_flags);
             let hook = self.make_hook(staged.slot.clone());
@@ -427,7 +441,12 @@ impl MergeProvider for NativeMergeProvider {
             let res = tokio::task::spawn_blocking(move || {
                 this.verify_binpkg_signature(&task_owned)?;
                 let input = binpkg_input(&task_owned);
-                let engine = MergeEngine::new(&this.merge_config, &hook);
+                let cfg = this.merge_config_for(
+                    &task_owned.cpv,
+                    &task_owned.slot,
+                    task_owned.repo.as_deref(),
+                );
+                let engine = MergeEngine::new(&cfg, &hook);
                 let out = engine.merge_binpkg(&input).map_err(|e| ExecError::Merge {
                     cpv: task_owned.cpv.clone(),
                     message: e.to_string(),
@@ -435,7 +454,7 @@ impl MergeProvider for NativeMergeProvider {
                 if let Some(dir) = this.pkgdir.as_deref() {
                     register_pkgdir_binpkg(
                         dir,
-                        &this.merge_config.eroot,
+                        &cfg.eroot,
                         &task_owned.cpv,
                         &task_owned.slot,
                         &task_owned.pkg_path,
@@ -462,7 +481,7 @@ impl MergeProvider for NativeMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
-            let cfg = self.merge_config.clone();
+            let cfg = self.merge_config_for(cpv, "0", None);
             let hook = self.make_hook("0".to_owned());
             let cpv_owned = cpv.to_owned();
             let reason_owned = reason.to_owned();
@@ -625,7 +644,7 @@ fn is_legacy_xpak(path: &Path) -> bool {
         && &trailer[12..] == b"STOP"
 }
 
-fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
     fn make_writable(p: &Path) {
         let _ = fs::set_permissions(p, Permissions::from_mode(0o700));
         if let Ok(rd) = fs::read_dir(p) {
