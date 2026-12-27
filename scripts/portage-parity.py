@@ -20,6 +20,7 @@ from parity_extra import (
     run_depclean_live_transaction,
     run_depclean_sat_parity,
     run_in_unroot,
+    run_mtimedb_resume_parity,
     run_uncached_overlay_sat,
     setup_hook_overlay,
 )
@@ -844,7 +845,9 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
         print("\n".join(f"  [DIFF] {d}" for d in diffs[:30]) + (f"\n  ... +{len(diffs) - 30} more" if len(diffs) > 30 else ""))
         return diffs
     print("  [OK] Merge parity: 0 filesystem/VDB/hook/mask/preserved-libs/CONFIG_PROTECT diffs!")
-    return run_depclean_live_transaction(mortis_bin, workdir)
+    extra_failures = run_depclean_live_transaction(mortis_bin, workdir)
+    extra_failures.extend(run_mtimedb_resume_parity(mortis_bin, workdir, repo_locations()))
+    return extra_failures
 
 
 def main():

@@ -224,7 +224,6 @@ pub(crate) struct WeaveArgs {
     /// Resume the last interrupted weave/upgrade from `/var/cache/edb/mtimedb` (`--resume`).
     pub(crate) resume: bool,
     /// With `--resume`, skip the first remaining package and its dependents (`--skipfirst`).
-    #[allow(dead_code)]
     pub(crate) skipfirst: bool,
 }
 

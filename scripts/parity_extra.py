@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Extra parity suites (H1/H2 overlay builder, H3 uncached overlay SAT, H4 depclean) & unroot helpers."""
+"""Extra parity suites (H1/H2 overlay builder, H3 uncached overlay SAT, H4 depclean, H5 mtimedb resume) & unroot helpers."""
 
-import grp, hashlib, json, os, pwd, re, shutil, subprocess, tarfile, tempfile, time
+import grp, hashlib, io, json, os, pwd, re, shutil, subprocess, tarfile, tempfile, time
 from pathlib import Path
 
 UNROOT_PERSIST_ENV = (
@@ -518,6 +518,281 @@ def run_depclean_live_transaction(mortis_bin: Path, workdir: Path) -> list[str]:
         return [msg]
 
     print("  [OK] H4b-depclean-live: -C refused, shared-lib protected, standalone --deselect verified, orphan+deselected pruned, world-app deselected, shared-lib cascade-pruned")
+    return []
+
+
+# --- Suite H5: Bidirectional Portage 3.0.83 mtimedb --resume / --skipfirst Parity ---
+
+
+def _tar_bytes_simple(entries) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for kind, name, mode, data in entries:
+            ti = tarfile.TarInfo(name)
+            ti.mtime, ti.mode = 1_700_000_000, mode
+            if kind == "dir":
+                ti.type = tarfile.DIRTYPE
+                tf.addfile(ti)
+            else:
+                ti.type, ti.size = tarfile.REGTYPE, len(data)
+                tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _write_resume_pkg(repo: Path, pkgdir: Path, cat: str, pf: str, rdepend: str = "", *, corrupt: bool = False) -> dict:
+    pn = re.match(r"^(.*?)-\d", pf).group(1)
+    ebuild_txt = f'EAPI=8\nDESCRIPTION="resume parity {pf}"\nSLOT="0"\nKEYWORDS="amd64 arm64"\nRDEPEND="{rdepend}"\n'
+    (repo / cat / pn).mkdir(parents=True, exist_ok=True)
+    (repo / cat / pn / f"{pf}.ebuild").write_text(ebuild_txt)
+    cache_dir = repo / "metadata/md5-cache" / cat
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    eb_md5 = hashlib.md5(ebuild_txt.encode()).hexdigest()
+    cache_lines = [
+        "DEFINED_PHASES=-", "EAPI=8", "KEYWORDS=amd64 arm64", "LICENSE=MIT", "SLOT=0", f"_md5_={eb_md5}",
+    ]
+    if rdepend:
+        cache_lines.append(f"RDEPEND={rdepend}")
+    (cache_dir / pf).write_text("\n".join(cache_lines) + "\n")
+
+    rel = Path(cat) / pn / f"{pf}-1.gpkg.tar"
+    dest = pkgdir / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if corrupt:
+        dest.write_bytes(b"corrupt-gpkg-payload")
+    else:
+        payload = f"#!/bin/sh\necho {pf}\n".encode()
+        img_tar = _tar_bytes_simple([
+            ("dir", "image", 0o755, b""), ("dir", "image/usr", 0o755, b""),
+            ("dir", "image/usr/bin", 0o755, b""), ("file", f"image/usr/bin/{pn}", 0o755, payload),
+        ])
+        meta_entries = [("dir", "metadata", 0o755, b"")] + [
+            ("file", f"metadata/{k}", 0o644, f"{v}\n".encode())
+            for k, v in (
+                ("CATEGORY", cat), ("PF", pf), ("SLOT", "0"), ("EAPI", "8"),
+                ("KEYWORDS", "amd64 arm64"), ("LICENSE", "MIT"), ("DEFINED_PHASES", "-"),
+                ("BUILD_ID", "1"), ("BUILD_TIME", "1700000000"), ("CHOST", "x86_64-pc-linux-gnu"),
+                ("SIZE", str(len(payload))), ("repository", "parity-resume"), ("RDEPEND", rdepend),
+            )
+        ] + [("file", f"metadata/{pf}.ebuild", 0o644, ebuild_txt.encode())]
+        meta_tar = _tar_bytes_simple(meta_entries)
+        members = [("gpkg-1", b""), ("metadata.tar", meta_tar), ("image.tar", img_tar)]
+        manifest = "".join(
+            f"DATA {n} {len(p)} BLAKE2B {hashlib.blake2b(p).hexdigest()} SHA512 {hashlib.sha512(p).hexdigest()}\n"
+            for n, p in members
+        ).encode()
+        prefix = f"{pf}-1"
+        dest.write_bytes(_tar_bytes_simple(
+            [("file", f"{prefix}/{n}", 0o644, p) for n, p in [*members, ("Manifest", manifest)]]
+        ))
+
+    raw = dest.read_bytes()
+    st = dest.stat()
+    meta = {
+        "CPV": f"{cat}/{pf}", "BUILD_ID": "1", "BUILD_TIME": "1700000000", "EAPI": "8",
+        "KEYWORDS": "amd64 arm64", "LICENSE": "MIT", "SLOT": "0", "CHOST": "x86_64-pc-linux-gnu",
+        "REPO": "parity-resume", "DEFINED_PHASES": "-", "USE": "", "IUSE": "",
+        "PATH": rel.as_posix(), "SIZE": str(len(raw)),
+        "MD5": hashlib.md5(raw).hexdigest(), "SHA1": hashlib.sha1(raw).hexdigest(),
+        "MTIME": str(int(st.st_mtime)),
+    }
+    if rdepend:
+        meta["RDEPEND"] = rdepend
+    return meta
+
+
+def _flush_resume_packages(pkgdir: Path, metas: list[dict]):
+    blocks = ["\n".join(f"{k}: {v}" for k, v in m.items()) for m in metas]
+    (pkgdir / "Packages").write_text(
+        f"VERSION: 0\nTIMESTAMP: 1700000000\nPACKAGES: {len(blocks)}\n\n" + "\n\n".join(blocks) + "\n"
+    )
+
+
+def run_mtimedb_resume_parity(mortis_bin: Path, workdir: Path, repo_locs: dict[str, Path]) -> list[str]:
+    print("=== Suite H5: Bidirectional Portage 3.0.83 mtimedb --resume / --skipfirst Parity ===")
+    base = workdir / "resume_h5"
+    shutil.rmtree(base, ignore_errors=True)
+    repo, pkgdir, cfg, root1, root2, tmp = (
+        base / "repo", base / "pkgdir", base / "cfg", base / "root1", base / "root2", base / "tmp",
+    )
+    for d in (repo / "profiles", repo / "metadata", pkgdir, cfg / "etc/portage/repos.conf", tmp):
+        d.mkdir(parents=True, exist_ok=True)
+    for r in (root1, root2):
+        for sub in ("usr/bin", "etc/env.d", "var/db/pkg", "var/lib/portage", "var/cache/edb"):
+            (r / sub).mkdir(parents=True, exist_ok=True)
+    os.chmod(tmp, 0o1777)
+
+    (repo / "profiles/repo_name").write_text("parity-resume\n")
+    (repo / "profiles/categories").write_text("app-misc\ndev-libs\n")
+    (repo / "metadata/layout.conf").write_text("masters = gentoo\nthin-manifests = true\n")
+
+    profile_target = Path("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0")
+    if not profile_target.is_dir():
+        return [f"[H5] missing Gentoo profile at {profile_target}"]
+    os.symlink(profile_target, cfg / "etc/portage/make.profile")
+    extra_repos = "".join(
+        f"\n[{rname}]\nlocation = {rloc}\npriority = -9999\nauto-sync = no\n"
+        for rname, rloc in host_profile_repos(repo_locs)
+        if rname not in ("gentoo", "parity-resume")
+    )
+    (cfg / "etc/portage/repos.conf/repos.conf").write_text(
+        f"[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n\n"
+        f"[parity-resume]\nlocation = {repo}\npriority = 50\n{extra_repos}"
+    )
+    (cfg / "etc/portage/make.conf").write_text(
+        f'PKGDIR="{pkgdir}"\nPORTAGE_TMPDIR="{tmp}"\n'
+        'ACCEPT_KEYWORDS="amd64 ~amd64 arm64 ~arm64"\nACCEPT_LICENSE="*"\n'
+        'FEATURES="pkgdir-index-trusted -sandbox -usersandbox -userpriv -fakeroot '
+        '-ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox '
+        '-binpkg-request-signature binpkg-ignore-signature -news"\n'
+    )
+
+    m_fail = _write_resume_pkg(repo, pkgdir, "dev-libs", "res-fail-1.0", corrupt=True)
+    m_dep = _write_resume_pkg(repo, pkgdir, "app-misc", "res-dep-1.0", rdepend="dev-libs/res-fail")
+    m_indep = _write_resume_pkg(repo, pkgdir, "app-misc", "res-indep-1.0")
+    m_extra = _write_resume_pkg(repo, pkgdir, "app-misc", "res-extra-1.0")
+    _flush_resume_packages(pkgdir, [m_fail, m_dep, m_indep, m_extra])
+
+    env_base = {**os.environ, **portage_nonroot_env(), "PORTAGE_TMPDIR": str(tmp)}
+    env1 = {**env_base, "PORTAGE_CONFIGROOT": str(cfg), "ROOT": str(root1)}
+    env2 = {**env_base, "PORTAGE_CONFIGROOT": str(cfg), "ROOT": str(root2)}
+
+    # Direction 1: mortis writes real mtimedb (with --keep-going live mark_merged +
+    # failed-first promotion), then real Portage `emerge --resume -p` reads it!
+    p_fail = run_cmd(
+        [
+            str(mortis_bin), "weave", "-K", "--keep-going", "--binpkg-respect-use=n",
+            "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root1),
+            "app-misc/res-dep", "app-misc/res-indep",
+        ],
+        env=env1,
+    )
+    if p_fail.returncode != 1 or not (root1 / "var/db/pkg/app-misc/res-indep-1.0").is_dir():
+        msg = f"[H5-1-mortis-write] unexpected rc={p_fail.returncode}: {(p_fail.stderr or p_fail.stdout)[-400:]}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+
+    # Repair res-fail-1.0 so Portage can resolve the remaining resume entries cleanly.
+    m_fail_ok = _write_resume_pkg(repo, pkgdir, "dev-libs", "res-fail-1.0", corrupt=False)
+    _flush_resume_packages(pkgdir, [m_fail_ok, m_dep, m_indep, m_extra])
+
+    pe1 = run_cmd(
+        ["emerge", "--resume", "-p", "--color=n", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root1)],
+        env=env1,
+    )
+    if pe1.returncode != 0:
+        msg = f"[H5-1-emerge-read] emerge --resume -p failed rc={pe1.returncode}: {(pe1.stderr or pe1.stdout)[-400:]}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    e1_map = parse_emerge_pv(pe1.stdout)
+    pm1 = run_cmd(
+        [str(mortis_bin), "--resume", "-p", "--json", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root1)],
+        env=env1,
+    )
+    if pm1.returncode != 0:
+        msg = f"[H5-1-mortis-preview] mortis --resume -p failed rc={pm1.returncode}: {(pm1.stderr or pm1.stdout)[-400:]}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    m1_map = parse_mortis_resolve(pm1.stdout)
+    want1 = {"dev-libs/res-fail-1.0", "app-misc/res-dep-1.0"}
+    if set(e1_map) != want1 or set(m1_map) != want1 or any(v["kind"] != "binary" for v in e1_map.values()):
+        msg = f"[H5-1-parity] mismatch emerge={sorted(e1_map)} mortis={sorted(m1_map)} want={sorted(want1)}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    print("  [OK] H5-1 (mortis -> emerge --resume -p): exact 2-pkg binary resume match")
+
+    # Direction 2: real Portage MtimeDB writes mtimedb -> mortis --resume -p/--skipfirst
+    # matches emerge 1:1 AND live mortis --resume completes + preserves Portage metadata!
+    from portage.util.mtimedb import MtimeDB
+
+    eroot2 = str(root2).rstrip("/") + "/"
+    mdb_path = root2 / "var/cache/edb/mtimedb"
+    mdb = MtimeDB(str(mdb_path))
+    mdb["info"] = {"/usr/share/info": 1700000333}
+    mdb["ldpath"] = {"/usr/lib64": 1700000111}
+    mdb["updates"] = {"/var/db/repos/gentoo/profiles/updates/1Q-2026": 1700000222}
+    mdb["resume"] = {
+        "favorites": ["app-misc/res-dep", "app-misc/res-extra"],
+        "mergelist": [
+            ["binary", eroot2, "dev-libs/res-fail-1.0", "merge"],
+            ["binary", eroot2, "app-misc/res-dep-1.0", "merge"],
+            ["binary", eroot2, "app-misc/res-extra-1.0", "merge"],
+        ],
+        "myopts": {"--usepkgonly": True, "--binpkg-respect-use": "n", "--keep-going": True},
+    }
+    mdb.commit()
+
+    for label, extra_flags, want in (
+        ("H5-2a-portage-resume", [], {"dev-libs/res-fail-1.0", "app-misc/res-dep-1.0", "app-misc/res-extra-1.0"}),
+        ("H5-2b-portage-skipfirst", ["--skipfirst"], {"app-misc/res-extra-1.0"}),
+    ):
+        pe = run_cmd(
+            ["emerge", "--resume", "-p", "--color=n", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root2), *extra_flags],
+            env=env2,
+        )
+        pm = run_cmd(
+            [str(mortis_bin), "--resume", "-p", "--json", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root2), *extra_flags],
+            env=env2,
+        )
+        if pe.returncode != 0 or pm.returncode != 0:
+            msg = f"[{label}] rc emerge={pe.returncode} mortis={pm.returncode} e={pe.stderr[-250:]!r} m={pm.stderr[-250:]!r}"
+            print(f"  [FAIL] {msg}")
+            return [msg]
+        e_set, m_set = set(parse_emerge_pv(pe.stdout)), set(parse_mortis_resolve(pm.stdout))
+        if e_set != want or m_set != want:
+            msg = f"[{label}] mismatch emerge={sorted(e_set)} mortis={sorted(m_set)} want={sorted(want)}"
+            print(f"  [FAIL] {msg}")
+            return [msg]
+
+    # Snapshot Portage's full `updates` table (populated by real `emerge` above)
+    # right before live `mortis --resume --skipfirst` so we prove `mortis` preserves
+    # every Portage `info`, `ldpath`, and `updates` entry verbatim.
+    mdb_before_skip = MtimeDB(str(mdb_path))
+    expected_updates = dict(mdb_before_skip["updates"])
+    p_live_skip = run_cmd(
+        [str(mortis_bin), "--resume", "--skipfirst", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root2)],
+        env=env2,
+    )
+    world2 = [l.strip() for l in (root2 / "var/lib/portage/world").read_text().splitlines() if l.strip()] if (root2 / "var/lib/portage/world").is_file() else []
+    mdb_after_skip = MtimeDB(str(mdb_path))
+    if (
+        p_live_skip.returncode != 0
+        or not (root2 / "var/db/pkg/app-misc/res-extra-1.0").is_dir()
+        or (root2 / "var/db/pkg/dev-libs/res-fail-1.0").exists()
+        or (root2 / "var/db/pkg/app-misc/res-dep-1.0").exists()
+        or world2 != ["app-misc/res-extra"]
+        or "resume" in mdb_after_skip
+        or mdb_after_skip["info"] != {"/usr/share/info": 1700000333}
+        or mdb_after_skip["ldpath"] != {"/usr/lib64": 1700000111}
+        or mdb_after_skip["updates"] != expected_updates
+    ):
+        msg = (
+            f"[H5-2c-live-skipfirst] rc={p_live_skip.returncode} world={world2} "
+            f"info={mdb_after_skip.get('info')} ldpath={mdb_after_skip.get('ldpath')} "
+            f"updates={mdb_after_skip.get('updates')} keys={list(mdb_after_skip.keys())} "
+            f"err={p_live_skip.stderr[-300:]!r}"
+        )
+        print(f"  [FAIL] {msg}")
+        return [msg]
+
+    # Live `mortis --resume` completes the remaining Portage-written list on root1.
+    p_live = run_cmd(
+        [str(mortis_bin), "--resume", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root1)],
+        env=env1,
+    )
+    world1 = [l.strip() for l in (root1 / "var/lib/portage/world").read_text().splitlines() if l.strip()] if (root1 / "var/lib/portage/world").is_file() else []
+    mdb_after_live = MtimeDB(str(root1 / "var/cache/edb/mtimedb"))
+    if (
+        p_live.returncode != 0
+        or not (root1 / "var/db/pkg/dev-libs/res-fail-1.0").is_dir()
+        or not (root1 / "var/db/pkg/app-misc/res-dep-1.0").is_dir()
+        or sorted(world1) != ["app-misc/res-dep", "app-misc/res-indep"]
+        or "resume" in mdb_after_live
+    ):
+        msg = f"[H5-2d-live-resume] rc={p_live.returncode} world={world1} keys={list(mdb_after_live.keys())} err={p_live.stderr[-300:]!r}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+
+    print("  [OK] H5-2 (Portage MtimeDB <-> mortis --resume / --skipfirst): 1:1 preview + live completion + @world + metadata preserved")
     return []
 
 

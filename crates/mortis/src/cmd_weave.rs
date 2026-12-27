@@ -2,29 +2,58 @@
 //! runner with cold-start recovery, `upgrade --sync`, `pre-resolve`,
 //! `--autounmask-write` / `config-writer`, and `post-weave` hook integration.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use mortis_exec::Scheduler;
+use mortis_exec::mtimedb::MtimeDb;
+use mortis_exec::{
+    ActionFetcher, AdmissionConfig, BuildRunner, EmergeLog, ExecEventSink, HostProbe,
+    MergeProvider, Scheduler, WorldDeselect, WorldTargets,
+};
 use mortis_kernel::Capabilities;
-use mortis_plan::{ActionKind, ExecOptions, ExecReport, ResolvePlan};
+use mortis_plan::{ActionKind, ExecOptions, ExecReport, FetchManifest, ResolvePlan};
 use mortis_solver::{Engine as SolverEngine, SolverData};
 use mortis_store::config::PortageConfig;
+use mortis_store::hooks::HookDiscovery;
+use mortis_store::signature::SignatureVerifier;
+use serde_json::Value;
 
 use crate::args::{CommandKind, Output, Verbosity, WeaveArgs};
 use crate::completions::{split_atom_op, split_pf};
-use crate::hook_exec::{AutounmaskOutcome, PostWeavePayload};
+use crate::hook_exec::{AutounmaskOutcome, HookContext, PostWeavePayload};
 use crate::output::ColorChoice;
+use crate::resume::ResumeTracker;
 use crate::spinner::Spinner;
 use crate::startup::{
     ColdStartOutcome, WritableStartupArgs, canonicalize_hook_targets, cold_start_writable,
-    emit_signal_notice, empty_exec_report, finish_post_hook_result, register_term_signals,
-    solver_config, wait_term_signal,
+    effective_eroot, emit_signal_notice, empty_exec_report, finish_post_hook_result,
+    register_term_signals, solver_config, wait_term_signal,
 };
 use crate::sync::{DEFAULT_SYNC_JOBS, SyncOptions, run_sync_for_upgrade};
 use crate::weave_dash::DashMode;
 use crate::{default_opts, hook_exec, prompt, resolve_out, weave_out, wiring};
+
+/// Resumed `mtimedb` state handed from [`crate::resume::run_resume_weave`] to
+/// [`execute_resolved_weave`].
+pub(crate) struct ResumedContext {
+    pub(crate) db: MtimeDb,
+    pub(crate) favorites: Vec<String>,
+    pub(crate) original_myopts: BTreeMap<String, Value>,
+    pub(crate) preserved_binpkgs: Option<Vec<Value>>,
+}
+
+/// Controls how [`execute_resolved_weave`] persists `mtimedb` and `@world`
+/// targets for a fresh `weave`/`upgrade` vs a `--resume` wave.
+pub(crate) enum WeaveResumeContext {
+    /// Fresh `weave`/`upgrade`: rotates previous `resume` -> `resume_backup`
+    /// and uses `args.request.targets` for `@world` and `post-weave`.
+    Fresh,
+    /// Resumed wave: preserves `favorites` for `@world`/`post-weave` and
+    /// updates `db.resume` in place without clobbering `resume_backup`.
+    Resumed(Box<ResumedContext>),
+}
 
 impl WritableStartupArgs for WeaveArgs {
     fn command_label(&self) -> &'static str {
@@ -144,6 +173,29 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
         plan
     };
 
+    execute_resolved_weave(
+        data,
+        plan,
+        args,
+        discovery,
+        hook_ctx,
+        WeaveResumeContext::Fresh,
+    )
+}
+
+/// Shared execution pipeline for both `weave`/`upgrade` and `--resume`:
+/// handles `-p`/`--pretend`, empty plans, `-a`/`--ask`, capability wiring,
+/// live per-merge `mtimedb` persistence, scheduler execution, post-exec
+/// `mtimedb` finalization (failed-first promotion / clear-on-success), and
+/// `post-weave` lifecycle hooks.
+pub(crate) fn execute_resolved_weave(
+    data: SolverData,
+    plan: ResolvePlan,
+    mut args: WeaveArgs,
+    discovery: HookDiscovery,
+    hook_ctx: HookContext,
+    resume_ctx: WeaveResumeContext,
+) -> Result<u8, String> {
     if args.pretend && !args.exec.dry_run {
         match args.output {
             Output::Human => {
@@ -191,9 +243,13 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     args.exec.run_tests |= data.config.features.contains("test");
     let needs_verifier =
         !args.exec.dry_run && plan.actions.iter().any(|a| a.kind == ActionKind::Binpkg);
-    let world_targets = explicit_world_targets(&data, &args.request.targets);
-    let hook_targets = canonicalize_hook_targets(&data, &args.request.targets);
-    let caps = wiring::weave_capabilities(
+    let target_source: &[String] = match &resume_ctx {
+        WeaveResumeContext::Fresh => &args.request.targets,
+        WeaveResumeContext::Resumed(resumed) => &resumed.favorites,
+    };
+    let world_targets = explicit_world_targets(&data, target_source);
+    let hook_targets = canonicalize_hook_targets(&data, target_source);
+    let mut caps = wiring::weave_capabilities(
         &data.config,
         args.merge_backend,
         DashMode::Weave,
@@ -208,6 +264,30 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
         Vec::new(),
     )
     .map_err(|e| e.to_string())?;
+
+    let tracker = if args.exec.dry_run {
+        None
+    } else {
+        let eroot = effective_eroot(&data.config);
+        match resume_ctx {
+            WeaveResumeContext::Fresh => ResumeTracker::begin_fresh(&eroot, &data, &plan, &args),
+            WeaveResumeContext::Resumed(resumed) => ResumeTracker::begin_resumed(
+                &eroot,
+                resumed.db,
+                &plan,
+                resumed.favorites,
+                resumed.original_myopts,
+                resumed.preserved_binpkgs,
+                &args,
+            ),
+        }
+    };
+    if let Some(ref tracker) = tracker {
+        let inner = caps.optional::<Arc<dyn ExecEventSink>>().cloned();
+        let wrapped = tracker.observer_sink(inner, args.color);
+        caps = replace_exec_sink(&caps, wrapped);
+    }
+
     let oneshot = args.exec.oneshot;
     let (base_exit, report) = run_scheduler_inner(
         &data,
@@ -223,12 +303,41 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     if report.dry_run {
         return Ok(base_exit);
     }
+    if let Some(ref tracker) = tracker {
+        tracker.finalize(&report, args.color);
+    }
     let payload = PostWeavePayload::from_report(&report, oneshot, hook_targets);
     Ok(finish_post_hook_result(
         hook_exec::run_post_weave(&discovery, &hook_ctx, &payload, args.color),
         args.output,
         base_exit,
     ))
+}
+
+fn copy_cap<T: 'static + Send + Sync + Clone>(src: &Capabilities, dst: &mut Capabilities) {
+    if let Some(val) = src.optional::<T>() {
+        let _ = dst.provide(val.clone());
+    }
+}
+
+/// Clones all scheduler/dashboard capabilities from `src` into a fresh
+/// [`Capabilities`] container with `sink` installed as the active
+/// `Arc<dyn ExecEventSink>`.
+fn replace_exec_sink(src: &Capabilities, sink: Arc<dyn ExecEventSink>) -> Capabilities {
+    let mut dst = Capabilities::default();
+    copy_cap::<Arc<dyn BuildRunner>>(src, &mut dst);
+    copy_cap::<Arc<dyn MergeProvider>>(src, &mut dst);
+    copy_cap::<Arc<dyn ActionFetcher>>(src, &mut dst);
+    copy_cap::<Arc<dyn SignatureVerifier>>(src, &mut dst);
+    copy_cap::<Arc<dyn HostProbe>>(src, &mut dst);
+    copy_cap::<Arc<EmergeLog>>(src, &mut dst);
+    copy_cap::<WorldTargets>(src, &mut dst);
+    copy_cap::<WorldDeselect>(src, &mut dst);
+    copy_cap::<AdmissionConfig>(src, &mut dst);
+    copy_cap::<FetchManifest>(src, &mut dst);
+    copy_cap::<weave_out::LiveDashboard>(src, &mut dst);
+    let _ = dst.provide(sink);
+    dst
 }
 
 /// Runs the async execution scheduler with live dashboard & signal handling,

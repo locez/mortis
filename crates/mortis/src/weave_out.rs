@@ -114,6 +114,33 @@ pub(crate) fn sink_and_dashboard(
     }
 }
 
+/// [`ExecEventSink`] decorator that invokes `on_merged(cpv)` immediately when
+/// a package finishes merging (`ExecItemOutcome::Merged`) and forwards every
+/// event to an optional inner sink (supporting Human, NDJSON, and silent JSON).
+pub(crate) struct MergeObserverSink<F> {
+    inner: Option<Arc<dyn ExecEventSink>>,
+    on_merged: F,
+}
+
+impl<F: Fn(&str) + Send + Sync> MergeObserverSink<F> {
+    pub(crate) fn new(inner: Option<Arc<dyn ExecEventSink>>, on_merged: F) -> Self {
+        Self { inner, on_merged }
+    }
+}
+
+impl<F: Fn(&str) + Send + Sync> ExecEventSink for MergeObserverSink<F> {
+    fn event(&self, event: &ExecEvent<'_>) {
+        if let ExecEvent::MergeFinished { item } = *event
+            && item.outcome == ExecItemOutcome::Merged
+        {
+            (self.on_merged)(&item.cpv);
+        }
+        if let Some(inner) = &self.inner {
+            inner.event(event);
+        }
+    }
+}
+
 /// One JSON object per line on stdout.
 struct Ndjson;
 
@@ -125,13 +152,13 @@ impl Ndjson {
 
 impl ExecEventSink for Ndjson {
     fn event(&self, event: &ExecEvent<'_>) {
-        Self::line(&match *event {
+        let val = match *event {
             ExecEvent::PretendStarted { count } => {
                 json!({"event": "pretend_started", "count": count})
             }
-            ExecEvent::PretendProgress { done, total, cpv } => json!({
-                "event": "pretend_progress", "done": done, "total": total, "cpv": cpv
-            }),
+            ExecEvent::PretendProgress { done, total, cpv } => {
+                json!({"event": "pretend_progress", "done": done, "total": total, "cpv": cpv})
+            }
             ExecEvent::PretendFinished { elapsed_ms } => {
                 json!({"event": "pretend_finished", "elapsed_ms": elapsed_ms})
             }
@@ -142,59 +169,45 @@ impl ExecEventSink for Ndjson {
                 bytes,
                 total,
                 done,
-            } => json!({
-                "event": "fetch_progress",
-                "cpv": cpv,
-                "name": name,
-                "bytes": bytes,
-                "total": total,
-                "done": done
-            }),
+            } => {
+                json!({"event": "fetch_progress", "cpv": cpv, "name": name, "bytes": bytes, "total": total, "done": done})
+            }
             ExecEvent::FetchRetry {
                 cpv,
                 name,
                 uri,
                 reason,
-            } => json!({
-                "event": "fetch_retry",
-                "cpv": cpv,
-                "name": name,
-                "uri": uri,
-                "reason": reason
-            }),
+            } => {
+                json!({"event": "fetch_retry", "cpv": cpv, "name": name, "uri": uri, "reason": reason})
+            }
             ExecEvent::FetchFinished { cpv, ok } => {
                 json!({"event": "fetch_finished", "cpv": cpv, "ok": ok})
             }
             ExecEvent::BuildQueued { cpv } => json!({"event": "build_queued", "cpv": cpv}),
-            ExecEvent::AdmissionStatus { reason, waiting } => json!({
-                "event": "admission_status", "reason": reason, "waiting": waiting
-            }),
+            ExecEvent::AdmissionStatus { reason, waiting } => {
+                json!({"event": "admission_status", "reason": reason, "waiting": waiting})
+            }
             ExecEvent::BuildStarted {
                 cpv,
                 parallel_jobs,
                 using_jobserver,
-            } => json!({
-                "event": "build_started",
-                "cpv": cpv,
-                "parallel_jobs": parallel_jobs,
-                "using_jobserver": using_jobserver
-            }),
-            ExecEvent::BuildPhase { cpv, phase } => json!({
-                "event": "build_phase", "cpv": cpv, "phase": phase
-            }),
+            } => {
+                json!({"event": "build_started", "cpv": cpv, "parallel_jobs": parallel_jobs, "using_jobserver": using_jobserver})
+            }
+            ExecEvent::BuildPhase { cpv, phase } => {
+                json!({"event": "build_phase", "cpv": cpv, "phase": phase})
+            }
             ExecEvent::BuildFinished {
                 cpv,
                 ok,
                 elapsed_ms,
-            } => json!({
-                "event": "build_finished", "cpv": cpv, "ok": ok, "elapsed_ms": elapsed_ms
-            }),
-            ExecEvent::BarrierWaiting { cpv, active_builds } => json!({
-                "event": "barrier_waiting", "cpv": cpv, "active_builds": active_builds
-            }),
-            ExecEvent::BarrierReleased { cpv } => {
-                json!({"event": "barrier_released", "cpv": cpv})
+            } => {
+                json!({"event": "build_finished", "cpv": cpv, "ok": ok, "elapsed_ms": elapsed_ms})
             }
+            ExecEvent::BarrierWaiting { cpv, active_builds } => {
+                json!({"event": "barrier_waiting", "cpv": cpv, "active_builds": active_builds})
+            }
+            ExecEvent::BarrierReleased { cpv } => json!({"event": "barrier_released", "cpv": cpv}),
             ExecEvent::MergeStarted { cpv } => json!({"event": "merge_started", "cpv": cpv}),
             ExecEvent::MergeFinished { item } => json!({"event": "merge_finished", "item": item}),
             ExecEvent::UnmergeFinished { item } => {
@@ -208,15 +221,11 @@ impl ExecEventSink for Ndjson {
                 skipped,
                 failed,
                 elapsed_ms,
-            } => json!({
-                "event": "wave_summary",
-                "merged": merged,
-                "unmerged": unmerged,
-                "skipped": skipped,
-                "failed": failed,
-                "elapsed_ms": elapsed_ms
-            }),
-        });
+            } => {
+                json!({"event": "wave_summary", "merged": merged, "unmerged": unmerged, "skipped": skipped, "failed": failed, "elapsed_ms": elapsed_ms})
+            }
+        };
+        Self::line(&val);
     }
 }
 
@@ -454,13 +463,10 @@ fn format_elog_body_line(line: &str, style: Style) -> String {
     let star = style.paint(star_code, "*");
     let styled_tag = style.paint(tag_code, tag);
     match text {
-        Some(rest) => {
-            let styled_rest = match text_code {
-                Some(code) => style.paint(code, rest),
-                None => rest.to_owned(),
-            };
-            format!("  {star} {styled_tag} {styled_rest}")
-        }
+        Some(rest) => format!(
+            "  {star} {styled_tag} {}",
+            text_code.map_or_else(|| rest.to_owned(), |c| style.paint(c, rest))
+        ),
         None => format!("  {star} {styled_tag}"),
     }
 }
@@ -492,103 +498,63 @@ impl ExecEventSink for Human {
     }
 }
 
-fn outcome_label(outcome: ExecItemOutcome) -> &'static str {
+fn outcome_meta(outcome: ExecItemOutcome) -> (&'static str, &'static str, &'static str) {
     match outcome {
-        ExecItemOutcome::Planned => "planned",
-        ExecItemOutcome::Fetched => "fetched",
-        ExecItemOutcome::Built => "built",
-        ExecItemOutcome::Merged => "merged",
-        ExecItemOutcome::Unmerged => "unmerged",
-        ExecItemOutcome::Skipped => "skipped",
-        ExecItemOutcome::Failed => "FAILED",
-    }
-}
-
-fn outcome_color(outcome: ExecItemOutcome) -> &'static str {
-    match outcome {
-        ExecItemOutcome::Planned | ExecItemOutcome::Fetched => "36",
-        ExecItemOutcome::Built | ExecItemOutcome::Merged => "32;1",
-        ExecItemOutcome::Unmerged => "35;1",
-        ExecItemOutcome::Skipped => "33;1",
-        ExecItemOutcome::Failed => "31;1",
+        ExecItemOutcome::Planned => ("planned", "36", "32"),
+        ExecItemOutcome::Fetched => ("fetched", "36", "32"),
+        ExecItemOutcome::Built => ("built", "32;1", "32"),
+        ExecItemOutcome::Merged => ("merged", "32;1", "32;1"),
+        ExecItemOutcome::Unmerged => ("unmerged", "35;1", "35"),
+        ExecItemOutcome::Skipped => ("skipped", "33;1", "33"),
+        ExecItemOutcome::Failed => ("FAILED", "31;1", "31;1"),
     }
 }
 
 /// Compact Q4 Option A milestone line (1 line per completed package on TTY when `!verbose`).
 fn compact_item_line(item: &ExecItemReport, style: Style) -> String {
-    match item.outcome {
-        ExecItemOutcome::Merged => {
-            let mut line = format!(
-                "{} {} {}",
-                style.paint("32;1", ">>>"),
-                tag_col("merged", 8, "32;1", style),
-                style.paint("32;1", &item.cpv)
-            );
-            if item.barrier {
-                line.push(' ');
-                line.push_str(&style.paint("33;1", "[barrier]"));
-            }
-            let detail = match item.kind {
-                ActionKind::Ebuild => match item.build_elapsed_ms {
-                    Some(build_ms) => format!(
-                        "(ebuild, build {} · merge {})",
-                        fmt_compact_secs(build_ms),
-                        fmt_compact_secs(item.elapsed_ms)
-                    ),
-                    None => format!("(ebuild, {})", fmt_compact_secs(item.elapsed_ms)),
-                },
-                ActionKind::Binpkg => format!("(binary, {})", fmt_compact_secs(item.elapsed_ms)),
-                ActionKind::Uninstall => format!("({})", fmt_compact_secs(item.elapsed_ms)),
-            };
-            line.push_str("  ");
-            line.push_str(&style.paint("2", &detail));
-            line
-        }
-        ExecItemOutcome::Unmerged => {
-            let mut line = format!(
-                "{} {} {}",
-                style.paint("32;1", ">>>"),
-                tag_col("unmerged", 8, "35;1", style),
-                style.paint("35", &item.cpv)
-            );
-            if item.barrier {
-                line.push(' ');
-                line.push_str(&style.paint("33;1", "[barrier]"));
-            }
-            line.push_str("  ");
-            line.push_str(&style.paint("2", &format!("({})", fmt_compact_secs(item.elapsed_ms))));
-            line
-        }
-        _ => item_line(item, style),
-    }
-}
-
-fn item_line(item: &ExecItemReport, style: Style) -> String {
-    let cpv_code = match item.outcome {
-        ExecItemOutcome::Failed => "31;1",
-        ExecItemOutcome::Skipped => "33",
-        ExecItemOutcome::Unmerged => "35",
-        ExecItemOutcome::Merged => "32;1",
-        _ => "32",
+    let detail = match item.outcome {
+        ExecItemOutcome::Merged => match item.kind {
+            ActionKind::Ebuild => match item.build_elapsed_ms {
+                Some(b) => format!(
+                    "(ebuild, build {} · merge {})",
+                    fmt_compact_secs(b),
+                    fmt_compact_secs(item.elapsed_ms)
+                ),
+                None => format!("(ebuild, {})", fmt_compact_secs(item.elapsed_ms)),
+            },
+            ActionKind::Binpkg => format!("(binary, {})", fmt_compact_secs(item.elapsed_ms)),
+            ActionKind::Uninstall => format!("({})", fmt_compact_secs(item.elapsed_ms)),
+        },
+        ExecItemOutcome::Unmerged => format!("({})", fmt_compact_secs(item.elapsed_ms)),
+        _ => return item_line(item, style),
     };
+    let (label, tag_code, cpv_code) = outcome_meta(item.outcome);
     let mut line = format!(
         "{} {} {}",
         style.paint("32;1", ">>>"),
-        tag_col(
-            outcome_label(item.outcome),
-            8,
-            outcome_color(item.outcome),
-            style
-        ),
+        tag_col(label, 8, tag_code, style),
         style.paint(cpv_code, &item.cpv)
     );
     if item.barrier {
-        line.push(' ');
-        line.push_str(&style.paint("33;1", "[barrier]"));
+        line.push_str(&format!(" {}", style.paint("33;1", "[barrier]")));
+    }
+    line.push_str(&format!("  {}", style.paint("2", &detail)));
+    line
+}
+
+fn item_line(item: &ExecItemReport, style: Style) -> String {
+    let (label, tag_code, cpv_code) = outcome_meta(item.outcome);
+    let mut line = format!(
+        "{} {} {}",
+        style.paint("32;1", ">>>"),
+        tag_col(label, 8, tag_code, style),
+        style.paint(cpv_code, &item.cpv)
+    );
+    if item.barrier {
+        line.push_str(&format!(" {}", style.paint("33;1", "[barrier]")));
     }
     if item.elapsed_ms > 0 {
-        line.push(' ');
-        line.push_str(&fmt_elapsed(item.elapsed_ms, style));
+        line.push_str(&format!(" {}", fmt_elapsed(item.elapsed_ms, style)));
     }
     if let Some(msg) = &item.message {
         line.push_str(&format!(": {msg}"));
@@ -805,19 +771,16 @@ pub(crate) fn format_end_of_run(
 
 fn format_summary(report: &ExecReport, invoked_as: CommandKind, style: Style) -> String {
     let s = &report.summary;
-    let mut parts = Vec::new();
-    if s.merged > 0 {
-        parts.push(style.paint("32;1", &format!("{} merged", s.merged)));
-    }
-    if s.unmerged > 0 {
-        parts.push(style.paint("35;1", &format!("{} unmerged", s.unmerged)));
-    }
-    if s.skipped > 0 {
-        parts.push(style.paint("33;1", &format!("{} skipped", s.skipped)));
-    }
-    if s.failed > 0 {
-        parts.push(style.paint("31;1", &format!("{} failed", s.failed)));
-    }
+    let mut parts: Vec<String> = [
+        (s.merged, "32;1", "merged"),
+        (s.unmerged, "35;1", "unmerged"),
+        (s.skipped, "33;1", "skipped"),
+        (s.failed, "31;1", "failed"),
+    ]
+    .into_iter()
+    .filter(|(n, _, _)| *n > 0)
+    .map(|(n, code, label)| style.paint(code, &format!("{n} {label}")))
+    .collect();
     if parts.is_empty() {
         parts.push("nothing to do".to_owned());
     }
@@ -855,28 +818,24 @@ fn format_failure(item: &ExecItemReport, style: Style) -> String {
         }
         embedded_tail = tail;
     }
-    let bar = style.paint("2", "|");
     if let Some(path) = &item.log_path {
         buf.push_str(&format!(
             "    {}   {}\n",
             style.paint("36", "log:"),
             path.display()
         ));
-        if let Some(lines) = embedded_tail {
-            let start = lines.len().saturating_sub(LOG_TAIL_LINES);
-            for line in &lines[start..] {
-                buf.push_str(&format!("    {bar} {line}\n"));
-            }
-        } else if let Some(tail) = read_log_tail(path, LOG_TAIL_LINES) {
-            for line in tail {
-                buf.push_str(&format!("    {bar} {line}\n"));
-            }
-        }
-    } else if let Some(lines) = embedded_tail {
+    }
+    let tail_lines: Vec<String> = if let Some(lines) = embedded_tail {
         let start = lines.len().saturating_sub(LOG_TAIL_LINES);
-        for line in &lines[start..] {
-            buf.push_str(&format!("    {bar} {line}\n"));
-        }
+        lines[start..].iter().map(|s| (*s).to_owned()).collect()
+    } else if let Some(path) = &item.log_path {
+        read_log_tail(path, LOG_TAIL_LINES).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let bar = style.paint("2", "|");
+    for line in tail_lines {
+        buf.push_str(&format!("    {bar} {line}\n"));
     }
     let retry_cmd = if item.kind == ActionKind::Uninstall {
         format!("mortis prune ={}", item.cpv)
