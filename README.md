@@ -6,12 +6,12 @@ A fast, modern Gentoo Portage frontend in Rust — **100% compatible with Portag
 
 ## Features
 
-- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` output, diff-only default USE flags, full Portage 3.0.83 `--exclude` / `--usepkg-{exclude,include}` / `--getbinpkg-{exclude,include}` / `--usepkg-exclude-live` filtering, copy-pasteable `/etc/portage` conflict hints, safe bounded `--autounmask-write`, and `--json`
+- **Fast SAT resolver**: Pure-Rust `resolvo` dependency resolution with Portage-style `-pv` and `-t`/`--tree` indented plan output (inheriting `EMERGE_DEFAULT_OPTS="--tree"`), diff-only default USE flags, full Portage 3.0.83 `--exclude` / `--usepkg-{exclude,include}` / `--getbinpkg-{exclude,include}` / `--usepkg-exclude-live` filtering, copy-pasteable `/etc/portage` conflict hints (including USE-flag and binpkg build-cycle diagnostics), safe bounded `--autounmask-write`, and `--json`
 - **Parallel repository sync & change summary**: `mortis sync` (`--sync`) and `mortis upgrade --sync` synchronize configured `repos.conf` repositories concurrently (`git`, `rsync`, and `emaint` fallback) with OpenPGP/MetaManifest verification, `sync-user` support, live progress dashboard, `/etc/portage/repo.postsync.d/*` execution, and an in-memory post-sync diff summarizing newly upgradable packages, removed-while-installed warnings, and tree deltas
-- **Instant package queries & diagnostics**: Fast VDB-only `mortis why`, `mortis files`, and parallel `mortis belongs`; filtered `mortis search` (`-s`/`-S`/`-I`/`--upgradable`/`--overlay`/`--repo`) with `< 5`-hit automatic multi-slot/USE card expansion; `mortis show` (`-v` USE descriptions); `mortis use` (`profiles/use*.desc` lookup); and read-only `mortis doctor` system/config audits
+- **Instant package queries & diagnostics**: Fast VDB-only `mortis why` (plus parallel full-repository `mortis why -a`/`--all` replacing `equery d -a`), `mortis deps` (USE-evaluated forward dependency tree with `--depth` and `--with-bdeps`, replacing `equery g`), `mortis files`, and parallel `mortis belongs`; filtered `mortis search` (`-s`/`-S`/`-I`/`--upgradable`/`--overlay`/`--repo`) with `< 5`-hit automatic multi-slot/USE card expansion; `mortis show` (`-v` USE descriptions); `mortis use` (`profiles/use*.desc` lookup); and read-only `mortis doctor` system/config audits
 - **Concurrent prefetcher**: Async downloads (`mortis fetch` / `-f` / `--fetchonly`) for source distfiles and `.gpkg.tar` binpkgs with live vertical-tree progress/ETA, resume, and pure-Rust OpenPGP verification
-- **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds with live build-phase & admission telemetry, pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback), and a unified End-of-Run Summary
-- **Lifecycle hooks & drop-in Portage compatibility**: Native `/var/db/pkg`, `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, `NO_COLOR`/`--color`, `OSC 9;4` progress, `/var/log/emerge.log` (`qlop`), and an external JSON lifecycle hook & `config-writer` protocol ([docs/HOOKS.md](docs/HOOKS.md))
+- **Hybrid parallel executor & native merger**: Overlaps fetching, resource-gated `ebuild` builds with live build-phase & admission telemetry, pure-Rust serialized merges (`CONFIG_PROTECT`, `preserved-libs`, merged-usr VDB; `--merge=portage` fallback), `--resume`/`--skipfirst` transaction recovery with `--keep-going`, and a unified End-of-Run Summary
+- **Lifecycle hooks & drop-in Portage compatibility**: Native `/var/db/pkg`, `/var/cache/edb/mtimedb` (bidirectional `mortis`/`emerge` `--resume`/`--skipfirst`), `DISTDIR`/`PKGDIR`, `EMERGE_DEFAULT_OPTS`, `NO_COLOR`/`--color`, `OSC 9;4` progress, `/var/log/emerge.log` (`qlop`), and an external JSON lifecycle hook & `config-writer` protocol ([docs/HOOKS.md](docs/HOOKS.md))
 
 ## Benchmarks
 
@@ -54,11 +54,14 @@ All merge waves and the Desktop live prune verified at **0 FS/VDB/CONTENTS diffs
 
 ```sh
 mortis -pvuDN @world          # emerge-style preview (-v full USE; default diff-only)
+mortis -pvuDNt @world         # indented dependency tree preview (-t/--tree; honors EMERGE_DEFAULT_OPTS="--tree")
 sudo mortis sync              # sync repos in parallel + post-sync change summary (alias: --sync)
 sudo mortis upgrade --sync    # sync repositories, then upgrade @world (weave -uDN @world)
 sudo mortis upgrade -G        # upgrade @world using remote binpkgs only
 sudo mortis upgrade --exclude dev-lang/rust --usepkg-exclude 'media-libs/*'
 sudo mortis weave --autounmask-write -a <pkg> # apply fixable config changes & continue
+sudo mortis --resume          # resume interrupted build via Portage-native /var/cache/edb/mtimedb
+sudo mortis --resume --skipfirst # resume while skipping the first failing package & its dependents
 mortis -pc                    # safe depclean preview (alias: mortis prune -p)
 sudo mortis -ac <pkg>         # safely remove pkg & deselect from @world (alias: mortis prune -a <pkg>)
 sudo mortis -a --deselect <pkg> # remove atom from @world without unmerging
@@ -69,11 +72,13 @@ mortis -I --repo <overlay>    # list installed packages originating from a speci
 mortis -Ie '*rust*'           # exact/glob installed match (-U <flag> USE filter, --overlay, --world)
 mortis show -v <pkg>          # package card with versions, slots, binpkgs, and USE descriptions
 mortis why <pkg>              # instant VDB-only reverse-dependency trace to @world
+mortis why -a <pkg>           # full-repository reverse-dependency lookup (replaces equery d -a)
+mortis deps <pkg>             # forward dependency tree (--depth N, --with-bdeps; replaces equery g)
 mortis files <pkg>            # VDB-only file listing for an installed package (replaces equery f / qlist)
 mortis belongs <path...>      # parallel VDB owner lookup with merged-usr & basename match (replaces equery b / qfile)
 mortis use <flag>             # describe a USE flag from profiles/use*.desc (replaces equery u / quse)
 mortis doctor                 # read-only audit of obsolete package.*, orphans, @world, preserved-libs, CONFIG_PROTECT
-mortis resolve -uDN @world    # read-only dependency plan (--json supported)
+mortis resolve -uDN @world    # read-only dependency plan (-t/--tree, --json supported)
 mortis --help                 # or `mortis <cmd> --help` for full options
 ```
 
@@ -81,7 +86,7 @@ Top-level shorthands follow emerge/eix precedence (`-c` -> `--deselect` -> stand
 
 ## Shell Completions
 
-Includes sub-10ms dynamic `@sets`, configured `repos.conf` repository names for `mortis sync` and `--repo`/`-r`, fuzzy bare-package / partial-category completion (e.g. `mortis weave ripg<TAB>`, `mortis weave util/mag<TAB>`), VDB-only completion for `prune` (`-c`), `files`, and `-I`/`--upgradable`, filter-atom completion for `--*exclude*`/`--*include*`, and shell path deferral for `belongs`:
+Includes sub-10ms dynamic `@sets`, configured `repos.conf` repository names for `mortis sync` and `--repo`/`-r`, fuzzy bare-package / partial-category completion (e.g. `mortis weave ripg<TAB>`, `mortis weave util/mag<TAB>`), VDB-only completion for `prune` (`-c`), `files`, `why` (switching to repo+VDB atoms with `why -a`/`--all`), and `-I`/`--upgradable`, repo+VDB completion for `show` and `deps` (`-d`/`--depth`, `--with-bdeps[=y|n]`), `-t`/`--tree[=y|n]` and `--resume`/`--skipfirst` (suppressing target and `@set` completions after `--resume`), filter-atom completion for `--*exclude*`/`--*include*`, and shell path deferral for `belongs`:
 
 ```sh
 mortis completions fish > ~/.config/fish/completions/mortis.fish

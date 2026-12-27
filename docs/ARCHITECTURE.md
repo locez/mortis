@@ -27,10 +27,10 @@ within the same layer never import each other (`mortis-fetch`,
 | L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest` (incl. exclude/include/live filter fields), `ResolvePlan`, `ConflictReport`, `ConfigChange`, `LicenseAlternative`, `DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport` (incl. additive `SyncDiffSummary`, `SyncUpgradableEntry`, `SyncRemovedInstalled`), and lifecycle hook envelopes (`HookEvent`, `HookOnError`, `PreResolveRequest`, `ConfigWriterRequest`, `PostWeaveRequest`, `PostPruneRequest`, `PostDeselectRequest`, `HookResponse`); `PlanSource` & `Resolver` seams. |
 | L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader with columnar binary snapshots and targeted diff/hydration (`cache::{mod,scan,snapshot,diff,hydrate}`), parallel & single-package VDB reader (`vdb::{mod,owners}`), VDB `CONTENTS` parser & parallel reverse-owner lookup (`contents`), `profiles/use*.desc` reader (`use_desc`), `USE_ORDER` & visibility evaluator (`use_eval`), `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
-| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), Portage 3.0.83 package/binpkg exclude/include/live filter matcher (`provider::exclude`, shared with `depclean`), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
-| L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, and `LifecycleHook` seam. |
-| L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; structured `FinalizeOutcome` (`recorded_world`, `deselected_world`) -> `ExecReport`; `EmergeLog`. |
-| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `search`, `why`, `show`, `files`, `belongs`, `use`, `doctor`, `--deselect`, `completions`, top-level emerge/eix shorthands): `lexopt` CLI (`args*.rs`, `flag_spec.rs`, `flag_help.rs`), idempotent `EMERGE_DEFAULT_OPTS` inheritance (`default_opts.rs`), dynamic shell completions (`completions/`), query & diagnostic commands (`query.rs`, `query_show.rs`, `query_card.rs`, `cmd_files.rs`, `cmd_use.rs`, `cmd_doctor.rs`, `doctor_checks.rs`), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine, post-sync snapshot diff & `repo.postsync.d` runner (`sync/`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` renderer, zero-flicker DEC 2026 live TTY dashboards. |
+| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), Portage 3.0.83 package/binpkg exclude/include/live filter matcher (`provider::exclude`, shared with `depclean`), 5-class DAG & VDB-relaxed Tarjan SCC scheduler with USE-flag AST & binpkg build-cycle diagnostics (Stage B, `dag/graph.rs`), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, parallel full-repo `why_all` & USE-evaluated `deps_tree`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
+| L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, Portage 3.0.83 `/var/cache/edb/mtimedb` JSON reader/writer (`mtimedb`), and `LifecycleHook` seam. |
+| L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; structured `FinalizeOutcome` (`recorded_world`, `deselected_world`) -> `ExecReport`; `EmergeLog`; re-exports `mortis_merge::mtimedb` (`mortis_exec::mtimedb`). |
+| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `search`, `why`, `deps`, `show`, `files`, `belongs`, `use`, `doctor`, `--deselect`, `completions`, top-level emerge/eix shorthands): `lexopt` CLI (`args*.rs`, `flag_spec.rs`, `flag_tables.rs`, `flag_help.rs`), idempotent `EMERGE_DEFAULT_OPTS` inheritance (`default_opts.rs`), dynamic shell completions (`completions/`), query & diagnostic commands (`query.rs`, `query_why.rs`, `query_show.rs`, `query_card.rs`, `cmd_deps.rs`, `cmd_files.rs`, `cmd_use.rs`, `cmd_doctor.rs`, `doctor_checks.rs`), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine, post-sync snapshot diff & `repo.postsync.d` runner (`sync/`), `--resume`/`--skipfirst` recovery (`resume.rs`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` flat & `-t`/`--tree` plan renderers (`resolve_out.rs`, `resolve_tree.rs`, `prompt.rs`), zero-flicker DEC 2026 live TTY dashboards. |
 
 ```mermaid
 flowchart TD
@@ -175,6 +175,17 @@ All disk formats and lookup precedence rules mirror Portage 3.0.83:
   cleanly separated from container parsing. Landed binpkgs synchronize file
   `mtime` to remote `_mtime_` and register `$PKGDIR` packages via Portage's
   `bintree.inject()` for `FEATURES=pkgdir-index-trusted`.
+- **Resume state (`mortis-merge/src/mtimedb.rs`, re-exported via `mortis_exec::mtimedb`)**:
+  Reads and atomically writes `<EROOT>/var/cache/edb/mtimedb` (dot-prefixed
+  temp file + `sync_all` + `0644` + best-effort `portage` `fchown` + `rename`)
+  in Portage 3.0.83's exact tab-indented, sorted-key JSON format, preserving
+  non-resume top-level keys (`info`, `ldpath`, `starttime`, `updates`,
+  `version`), validating `EROOT`-normalized `[pkg_type, root, cpv, action]`
+  `mergelist` 4-tuples, `favorites`, `myopts`, and `binpkgs`, rotating
+  `resume` -> `resume_backup` on new transactions, pruning merged packages live
+  (`mark_merged`), and promoting failed packages to index 0
+  (`promote_failed_first`) for bidirectional `mortis`/`emerge` `--resume` and
+  `--skipfirst` interoperability.
 - **Observability (`mortis-exec/src/emerge_log.rs`)**:
   Appends Portage-exact entries to `<ROOT>/var/log/emerge.log` (or
   `EMERGE_LOG_DIR`) using lazy file opening, `File::lock()`, and `0660` +
@@ -227,16 +238,23 @@ five PMS invariants unconditionally:
    favored/optional rather than hard SAT roots so obsolete blocked packages
    uninstall cleanly. Stage B also scans installed VDB runtime blockers
    against newly merged packages (Portage bug #128809).
-5. **Stage B 5-class DAG, VDB-relaxed Tarjan SCC & `FetchPlanner`**:
+5. **Stage B 5-class DAG, VDB-relaxed Tarjan SCC, cycle diagnostics & `FetchPlanner` (`dag/graph.rs`)**:
    Builds a typed graph (`BDEPEND`, `DEPEND`, `IDEPEND`, `RDEPEND`, `PDEPEND`,
    `HardBlocker`, `SoftBlocker`), relaxes edges already satisfied by installed
    VDB (respecting `:=` sub-slot changes), and breaks remaining Tarjan SCCs in
-   tiered order (`PDEPEND`/`SoftBlocker` first, then `RDEPEND`; unbreakable
-   build/install/hard-blocker cycles report `ConflictReason::Cycle`). Exports
-   strictly acyclic `PlannedDep` indices (`target_index < action_index`),
-   `skipped_updates`, `rebuild_causes`, and `USE_EXPAND`/`USE_EXPAND_HIDDEN`
-   metadata. `NativePlanSource` (`FetchPlanner`) turns `(SolverData,
-   ResolvePlan)` directly into a `FetchManifest` without re-solving.
+   tiered order (`PDEPEND`/`SoftBlocker` first, then `RDEPEND`). When an
+   unbreakable `BDEPEND`/`DEPEND`/`IDEPEND`/`HardBlocker` cycle remains,
+   `dag/graph.rs` emits `ConflictReason::Cycle`, parses each strict edge's PMS
+   dependency AST to annotate active `USE="..."` guards, graph-verifies
+   candidate single-flag USE toggles against `IUSE`/forced/masked flags,
+   `REQUIRED_USE`, `LICENSE`, incoming USE constraints, and simulated SCC
+   re-evaluation for copy-pasteable `USE="..." mortis weave -1 <cpn>` hints,
+   and checks available local/remote binpkgs that drop build-time edges to
+   suggest `-k`/`-g` bootstrapping. Exports strictly acyclic `PlannedDep`
+   indices (`target_index < action_index`), `skipped_updates`, `rebuild_causes`,
+   and `USE_EXPAND`/`USE_EXPAND_HIDDEN` metadata. `NativePlanSource`
+   (`FetchPlanner`) turns `(SolverData, ResolvePlan)` directly into a
+   `FetchManifest` without re-solving.
 6. **Structured conflict analysis & warm config reload (`conflict/`, `Engine::reload_config`)**:
    Translates `resolvo::Conflict` graphs into structured `ConflictReport`
    diagnostics with single-pass multi-gap extraction across `Masked`, `Keyword`,
@@ -248,6 +266,14 @@ five PMS invariants unconditionally:
    Between `--autounmask-write` rounds, `Engine::reload_config` reloads only
    `PortageConfig` while keeping `RepoIndex`, `VdbIndex`, and `BinpkgIndex`
    warm in memory.
+7. **Dependency query engines (`why.rs`, `why_all.rs`, `deps_tree.rs`)**:
+   VDB-only `why` traces installed reverse dependencies back to
+   `@world`/`@system`/`@profile`; `why_all` scans all repository (and VDB-only)
+   ebuilds in parallel via `std::thread::scope` with a raw-substring pre-filter
+   before AST parsing, preserving active `flag?`/`!flag?` USE guards; and
+   `deps_tree` expands USE-evaluated forward dependency trees (`UseEvaluator`),
+   preferring installed VDB packages, handling `|| ( )` disjunctions, guarding
+   cycles/diamonds, and honoring `--depth` and `--with-bdeps`.
 
 ## 5. Hybrid Execution Architecture (`mortis-exec`)
 
@@ -328,6 +354,14 @@ fetching, bounded parallel source builds, and strictly serialized merges:
     `recorded_world` and `deselected_world` fields directly onto `ExecReport`
     so `post-weave` and `post-prune` hooks consume exact `@world` mutations
     without parsing human notice strings.
+- **Resume persistence & `--skipfirst` recovery (`mortis_exec::mtimedb`, `mortis/src/resume.rs`)**:
+  New `weave`/`upgrade` transactions rotate any existing `mtimedb["resume"]`
+  into `resume_backup` and persist the ordered merge list; `mergelist` is
+  updated live after each merged package (synergizing cleanly with
+  `--keep-going`), and failed packages are promoted to index 0 under parallel
+  builds so `mortis --resume --skipfirst` skips the failing package and safely
+  cascades over its dependents while staying interoperable with
+  `emerge --resume`.
 - **Lifecycle hook runner, built-in `zz-mortis` writer & bounded `--autounmask-write` loop (`mortis/src/hook_exec/`)**:
   Executes hooks directly via `execve` with `cwd = /`, dedicated process groups
   (`process_group(0)`), concurrent `stdin`/`stdout`/`stderr` pipe threads
@@ -354,10 +388,17 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   pre/post repository snapshot diffing (`diff.rs`: upgradable installed
   packages, removed-while-installed warnings, tree delta, additive
   `SyncReport::diff`), and a synchronized live TTY sync dashboard (`dash.rs`).
-- **Query, file-ownership, USE lookup & doctor commands (`mortis/src/`)**:
+- **Query, plan-tree, file-ownership, USE lookup & doctor commands (`mortis/src/`)**:
   `query.rs`, `query_show.rs`, and `query_card.rs` power `search` (`< 5` hit
-  auto-expansion via `load_repos_for_cpns`, rich filters), `show` (`-v` USE
-  descriptions via `UseDescIndex`), and VDB-only `why`. `cmd_files.rs`
+  auto-expansion via `load_repos_for_cpns`, rich filters) and `show` (`-v` USE
+  descriptions via `UseDescIndex`). `query_why.rs` handles both VDB-only `why`
+  and parallel full-repository `why -a`/`--all` (`mortis_solver::why_all`);
+  `cmd_deps.rs` renders USE-evaluated forward dependency trees
+  (`mortis_solver::deps_tree`); `resolve_tree.rs` provides the
+  single-source-of-truth `-t`/`--tree` indented plan renderer shared by
+  `resolve_out.rs` and the interactive `--ask` `t` toggle in `prompt.rs`; and
+  `flag_tables.rs` holds static subcommand and choice tables shared by
+  `flag_spec.rs`, `flag_help.rs`, and `completions/`. `cmd_files.rs`
   implements VDB-only `files` and parallel merged-usr `belongs` via
   `mortis_store::contents`; `cmd_use.rs` implements `use` via
   `mortis_store::use_desc`; and `cmd_doctor.rs` + `doctor_checks.rs` implement
