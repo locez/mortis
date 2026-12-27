@@ -629,3 +629,128 @@ fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warni
     assert!(!q_text.contains(expected_note));
     assert_eq!(q_text.lines().count(), 1, "quiet output:\n{q_text}");
 }
+
+#[test]
+fn doctor_caps_list_sections_at_25_in_normal_and_shows_all_in_verbose_quiet_json() {
+    let fx = CliFixture::with_portage("doctor", "section-caps");
+    populate_base_healthy_system(&fx);
+
+    // 27 obsolete rules (missing packages in package.use/dead)
+    let dead_rules: String = (0..27)
+        .map(|i| format!("app-misc/dead{i:02} foo\n"))
+        .collect();
+    write_file(&fx.dir, "etc/portage/package.use/dead", &dead_rules);
+
+    // 26 orphan packages in VDB absent from repo
+    for i in 0..26 {
+        write_vdb(
+            &fx.dir,
+            &VdbEntry {
+                cat: "dev-util",
+                pf: &format!("orphan{i:02}-1.0"),
+                slot: "0",
+                repo: "old-overlay",
+                iuse: "",
+                keywords: "amd64",
+            },
+        );
+    }
+
+    // 28 uninstalled @world entries (plus the 2 valid installed entries)
+    let mut world = String::from("sys-apps/stable-pkg\ndev-lang/python:3.13\n");
+    for i in 0..28 {
+        world.push_str(&format!("app-misc/missingworld{i:02}\n"));
+    }
+    fx.write_world(&world);
+
+    // 26 live @preserved-rebuild entries
+    let mut reg_entries = Vec::new();
+    for i in 0..26 {
+        let rel = format!("usr/lib64/libpres{i:02}.so.1");
+        write_file(&fx.dir, &rel, "elf");
+        reg_entries.push(format!(
+            r#""dev-libs/pres{i:02}:0": ["dev-libs/pres{i:02}-1.0", "1", ["/{rel}"]]"#
+        ));
+    }
+    write_file(
+        &fx.dir,
+        "var/lib/portage/preserved_libs_registry",
+        &format!("{{{}}}", reg_entries.join(",")),
+    );
+
+    let total = 27 + 26 + 28 + 26;
+
+    // Normal mode caps each section at 25 with `... and N more (use -v to show all)`.
+    let normal = fx.run_rooted("doctor", &["--color=never"], &[]);
+    assert_eq!(normal.status.code(), Some(1));
+    let n_out = String::from_utf8_lossy(&normal.stdout);
+    assert!(!n_out.contains('\x1b'));
+    assert!(
+        n_out.contains("Obsolete / redundant /etc/portage rules (27):"),
+        "{n_out}"
+    );
+    assert!(n_out.contains("Installed orphan packages (26):"), "{n_out}");
+    assert!(
+        n_out.contains("Uninstalled @world entries (28):"),
+        "{n_out}"
+    );
+    assert!(
+        n_out.contains("Pending @preserved-rebuild (26):"),
+        "{n_out}"
+    );
+    assert!(
+        n_out.contains("... and 2 more (use -v to show all)"),
+        "{n_out}"
+    );
+    assert!(
+        n_out.contains("... and 1 more (use -v to show all)"),
+        "{n_out}"
+    );
+    assert!(
+        n_out.contains("... and 3 more (use -v to show all)"),
+        "{n_out}"
+    );
+    for hidden in [
+        "app-misc/dead26",
+        "dev-util/orphan25-1.0",
+        "app-misc/missingworld27",
+        "dev-libs/pres25-1.0",
+    ] {
+        assert!(
+            !n_out.contains(hidden),
+            "Normal mode leaked {hidden}:\n{n_out}"
+        );
+    }
+
+    // Verbose mode (`-v`) displays every finding in every section.
+    let verbose = fx.run_rooted("doctor", &["-v", "--color=never"], &[]);
+    assert_eq!(verbose.status.code(), Some(1));
+    let v_out = String::from_utf8_lossy(&verbose.stdout);
+    assert!(!v_out.contains("use -v to show all"), "{v_out}");
+    for item in [
+        "app-misc/dead26",
+        "dev-util/orphan25-1.0",
+        "app-misc/missingworld27",
+        "dev-libs/pres25-1.0",
+    ] {
+        assert!(v_out.contains(item), "-v missed {item}:\n{v_out}");
+    }
+
+    // Quiet mode (`-q`) outputs all findings without truncation.
+    let quiet = fx.run_rooted("doctor", &["-q"], &[]);
+    assert_eq!(quiet.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&quiet.stdout).lines().count(),
+        total
+    );
+
+    // JSON mode (`--json`) outputs all findings without truncation.
+    let json_out = fx.run_rooted("doctor", &["--json"], &[]);
+    assert_eq!(json_out.status.code(), Some(1));
+    let doc = parse_single_json(&json_out.stdout);
+    assert_eq!(doc["issue_count"], total);
+    assert_eq!(doc["obsolete_rules"].as_array().unwrap().len(), 27);
+    assert_eq!(doc["orphan_packages"].as_array().unwrap().len(), 26);
+    assert_eq!(doc["world_missing"].as_array().unwrap().len(), 28);
+    assert_eq!(doc["preserved_libs"].as_array().unwrap().len(), 26);
+}

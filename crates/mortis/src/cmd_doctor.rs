@@ -28,6 +28,11 @@ use checks::{DoctorEvaluators, check_orphan_packages, check_package_rules, check
 /// suggesting `-v`.
 const MAX_CFG_PROTECT_NORMAL: usize = 10;
 
+/// Maximum findings printed per list section (`obsolete_rules`,
+/// `orphan_packages`, `world_missing`, `preserved_libs`) in Normal verbosity
+/// before suggesting `-v`.
+const MAX_SECTION_NORMAL: usize = 25;
+
 /// Classification of an obsolete or redundant `/etc/portage/package.*` rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ObsoleteRuleKind {
@@ -583,16 +588,32 @@ fn format_report(report: &DoctorReport, verbosity: Verbosity, style: Style) -> S
     } else {
         let mut sections: Vec<String> = Vec::new();
         if !report.obsolete_rules.is_empty() {
-            sections.push(format_obsolete_section(&report.obsolete_rules, style));
+            sections.push(format_obsolete_section(
+                &report.obsolete_rules,
+                verbosity,
+                style,
+            ));
         }
         if !report.orphan_packages.is_empty() {
-            sections.push(format_orphan_section(&report.orphan_packages, style));
+            sections.push(format_orphan_section(
+                &report.orphan_packages,
+                verbosity,
+                style,
+            ));
         }
         if !report.world_missing.is_empty() {
-            sections.push(format_world_section(&report.world_missing, style));
+            sections.push(format_world_section(
+                &report.world_missing,
+                verbosity,
+                style,
+            ));
         }
         if !report.preserved_libs.is_empty() {
-            sections.push(format_preserved_section(&report.preserved_libs, style));
+            sections.push(format_preserved_section(
+                &report.preserved_libs,
+                verbosity,
+                style,
+            ));
         }
         if !report.config_protect.is_empty() {
             sections.push(format_cfg_protect_section(
@@ -672,13 +693,34 @@ fn section_header(title: &str, count: usize, style: Style) -> String {
     )
 }
 
-fn format_obsolete_section(rules: &[ObsoleteRule], style: Style) -> String {
+fn section_visible_len(total: usize, max_normal: usize, verbosity: Verbosity) -> usize {
+    if verbosity == Verbosity::Verbose {
+        total
+    } else {
+        total.min(max_normal)
+    }
+}
+
+fn push_more_line(out: &mut String, shown: usize, total: usize, style: Style) {
+    if shown < total {
+        out.push_str(&format!(
+            "  {}\n",
+            style.paint(
+                "2",
+                &format!("... and {} more (use -v to show all)", total - shown),
+            )
+        ));
+    }
+}
+
+fn format_obsolete_section(rules: &[ObsoleteRule], verbosity: Verbosity, style: Style) -> String {
     let mut out = section_header(
         "Obsolete / redundant /etc/portage rules",
         rules.len(),
         style,
     );
-    for r in rules {
+    let shown = section_visible_len(rules.len(), MAX_SECTION_NORMAL, verbosity);
+    for r in &rules[..shown] {
         let loc = style.paint("36", &format!("{}:{}", r.file, r.line));
         let atom = style.paint("32;1", &r.atom);
         let tag = if r.zz_mortis {
@@ -689,12 +731,14 @@ fn format_obsolete_section(rules: &[ObsoleteRule], style: Style) -> String {
         let reason = style.paint("33", &r.reason);
         out.push_str(&format!("  {loc}  {atom}{tag}\n    {reason}\n"));
     }
+    push_more_line(&mut out, shown, rules.len(), style);
     out
 }
 
-fn format_orphan_section(orphans: &[OrphanPackage], style: Style) -> String {
+fn format_orphan_section(orphans: &[OrphanPackage], verbosity: Verbosity, style: Style) -> String {
     let mut out = section_header("Installed orphan packages", orphans.len(), style);
-    for o in orphans {
+    let shown = section_visible_len(orphans.len(), MAX_SECTION_NORMAL, verbosity);
+    for o in &orphans[..shown] {
         let mut line = format!("  {}", style.paint("32;1", &o.cpv));
         if !o.slot.is_empty() {
             line.push_str(&style.paint("2", &format!(":{}", o.slot)));
@@ -705,14 +749,17 @@ fn format_orphan_section(orphans: &[OrphanPackage], style: Style) -> String {
         out.push_str(&line);
         out.push('\n');
     }
+    push_more_line(&mut out, shown, orphans.len(), style);
     out
 }
 
-fn format_world_section(entries: &[String], style: Style) -> String {
+fn format_world_section(entries: &[String], verbosity: Verbosity, style: Style) -> String {
     let mut out = section_header("Uninstalled @world entries", entries.len(), style);
-    for atom in entries {
+    let shown = section_visible_len(entries.len(), MAX_SECTION_NORMAL, verbosity);
+    for atom in &entries[..shown] {
         out.push_str(&format!("  {}\n", style.paint("33;1", atom)));
     }
+    push_more_line(&mut out, shown, entries.len(), style);
     out.push_str(&format!(
         "  {} remove stale entries with {}\n",
         style.paint("36;1", "hint:"),
@@ -721,15 +768,21 @@ fn format_world_section(entries: &[String], style: Style) -> String {
     out
 }
 
-fn format_preserved_section(libs: &[PreservedLibFinding], style: Style) -> String {
+fn format_preserved_section(
+    libs: &[PreservedLibFinding],
+    verbosity: Verbosity,
+    style: Style,
+) -> String {
     let mut out = section_header("Pending @preserved-rebuild", libs.len(), style);
-    for p in libs {
+    let shown = section_visible_len(libs.len(), MAX_SECTION_NORMAL, verbosity);
+    for p in &libs[..shown] {
         out.push_str(&format!(
             "  {}: {}\n",
             style.paint("35;1", &p.cpv),
             style.paint("36", &p.paths.join(", "))
         ));
     }
+    push_more_line(&mut out, shown, libs.len(), style);
     out.push_str(&format!(
         "  {} run {}\n",
         style.paint("36;1", "hint:"),
@@ -740,23 +793,11 @@ fn format_preserved_section(libs: &[PreservedLibFinding], style: Style) -> Strin
 
 fn format_cfg_protect_section(paths: &[String], verbosity: Verbosity, style: Style) -> String {
     let mut out = section_header("Pending CONFIG_PROTECT updates", paths.len(), style);
-    let shown = if verbosity == Verbosity::Verbose {
-        paths.len()
-    } else {
-        paths.len().min(MAX_CFG_PROTECT_NORMAL)
-    };
+    let shown = section_visible_len(paths.len(), MAX_CFG_PROTECT_NORMAL, verbosity);
     for path in &paths[..shown] {
         out.push_str(&format!("  {}\n", style.paint("36", path)));
     }
-    if shown < paths.len() {
-        out.push_str(&format!(
-            "  {}\n",
-            style.paint(
-                "2",
-                &format!("... and {} more (use -v to show all)", paths.len() - shown),
-            )
-        ));
-    }
+    push_more_line(&mut out, shown, paths.len(), style);
     out.push_str(&format!(
         "  {} run {} or {}\n",
         style.paint("36;1", "hint:"),
@@ -834,52 +875,75 @@ mod tests {
     }
 
     #[test]
-    fn unhealthy_report_caps_cfg_protect_in_normal_and_validates_cfg_names() {
-        let cfg_paths: Vec<String> = (0..12)
-            .map(|i| format!("/etc/._cfg00{i:02}_f{i}.conf"))
-            .collect();
+    fn unhealthy_report_caps_sections_in_normal_and_validates_cfg_names() {
         let report = DoctorReport {
-            obsolete_rules: vec![ObsoleteRule {
-                kind: ObsoleteRuleKind::RedundantAcceptKeywords,
-                category: "package.accept_keywords",
-                file: "/etc/portage/package.accept_keywords/zz-mortis".into(),
-                line: 2,
-                atom: "sys-apps/stable-pkg".into(),
-                zz_mortis: true,
-                reason: "already accepted".into(),
-                stale_flags: Vec::new(),
-            }],
-            orphan_packages: vec![OrphanPackage {
-                cpv: "dev-util/orphan-1.0".into(),
-                slot: "0".into(),
-                repo: "old".into(),
-            }],
-            world_missing: vec!["app-misc/gone".into()],
-            preserved_libs: vec![PreservedLibFinding {
-                cpv: "dev-libs/foo-1.0".into(),
-                paths: vec!["/usr/lib64/libfoo.so.1".into()],
-            }],
-            config_protect: cfg_paths,
+            obsolete_rules: (0..28)
+                .map(|i| ObsoleteRule {
+                    kind: ObsoleteRuleKind::RedundantAcceptKeywords,
+                    category: "package.accept_keywords",
+                    file: "/etc/portage/package.accept_keywords/zz-mortis".into(),
+                    line: i + 1,
+                    atom: format!("sys-apps/stable-{i:02}"),
+                    zz_mortis: i == 0,
+                    reason: "already accepted".into(),
+                    stale_flags: Vec::new(),
+                })
+                .collect(),
+            orphan_packages: (0..27)
+                .map(|i| OrphanPackage {
+                    cpv: format!("dev-util/orphan-{i:02}-1.0"),
+                    slot: "0".into(),
+                    repo: "old".into(),
+                })
+                .collect(),
+            world_missing: (0..26).map(|i| format!("app-misc/gone-{i:02}")).collect(),
+            preserved_libs: (0..29)
+                .map(|i| PreservedLibFinding {
+                    cpv: format!("dev-libs/foo-{i:02}-1.0"),
+                    paths: vec![format!("/usr/lib64/libfoo{i:02}.so.1")],
+                })
+                .collect(),
+            config_protect: (0..12)
+                .map(|i| format!("/etc/._cfg00{i:02}_f{i}.conf"))
+                .collect(),
             elapsed_ms: 25,
             ..Default::default()
         };
-        assert_eq!(report.issue_count(), 16);
+        assert_eq!(report.issue_count(), 122);
 
         let normal = format_report(&report, Verbosity::Normal, PLAIN);
-        assert!(normal.contains("[zz-mortis]"));
-        assert!(normal.contains("... and 2 more (use -v to show all)"));
-        assert!(!normal.contains("._cfg0011_f11.conf"));
-        assert!(!normal.contains('\x1b'));
+        assert!(normal.contains("[zz-mortis]") && !normal.contains('\x1b'));
+        for (more, hidden) in [
+            ("... and 3 more (use -v to show all)", "sys-apps/stable-27"),
+            (
+                "... and 2 more (use -v to show all)",
+                "dev-util/orphan-26-1.0",
+            ),
+            ("... and 1 more (use -v to show all)", "app-misc/gone-25"),
+            ("... and 4 more (use -v to show all)", "dev-libs/foo-28-1.0"),
+            ("... and 2 more (use -v to show all)", "._cfg0011_f11.conf"),
+        ] {
+            assert!(normal.contains(more) && !normal.contains(hidden));
+        }
 
         let verbose = format_report(&report, Verbosity::Verbose, PLAIN);
-        assert!(verbose.contains("._cfg0011_f11.conf"));
         assert!(!verbose.contains("use -v to show all"));
+        for item in [
+            "sys-apps/stable-27",
+            "dev-util/orphan-26-1.0",
+            "app-misc/gone-25",
+            "dev-libs/foo-28-1.0",
+            "._cfg0011_f11.conf",
+        ] {
+            assert!(verbose.contains(item));
+        }
         assert_eq!(
             format_report(&report, Verbosity::Quiet, PLAIN)
                 .lines()
                 .count(),
             report.issue_count()
         );
+        assert_eq!(report_json(&report)["issue_count"], 122);
 
         assert!(is_cfg_update_file("._cfg0000_foo.conf"));
         assert!(!is_cfg_update_file("._cfg000_short.conf"));

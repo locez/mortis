@@ -24,6 +24,29 @@ use crate::query::default_repo_name;
 use crate::spinner::Spinner;
 use crate::wiring::load_portage_config;
 
+/// Default tree recursion depth in Normal human mode when `--depth` is omitted.
+const DEFAULT_NORMAL_DEPTH: usize = 2;
+
+/// Maximum `|| ( ... )` alternatives shown inline in Normal mode.
+const MAX_ANY_OF_ALTS_NORMAL: usize = 3;
+
+/// Computes the effective `(max_depth, default_depth_applied)` pair for
+/// `mortis deps`: explicit `--depth` always wins; Normal non-JSON defaults to
+/// [`DEFAULT_NORMAL_DEPTH`]; `-v`, `-q`, and `--json` stay unlimited (`None`).
+const fn effective_max_depth(
+    explicit_depth: Option<usize>,
+    json: bool,
+    verbosity: Verbosity,
+) -> (Option<usize>, bool) {
+    if explicit_depth.is_some() {
+        (explicit_depth, false)
+    } else if !json && matches!(verbosity, Verbosity::Normal) {
+        (Some(DEFAULT_NORMAL_DEPTH), true)
+    } else {
+        (None, false)
+    }
+}
+
 /// Runs `mortis deps [OPTIONS] <pkg>` to display the forward dependency tree.
 pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, String> {
     let t0 = Instant::now();
@@ -55,12 +78,14 @@ pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, Stri
         vdb,
         binpkgs: BinpkgIndex::default(),
     };
+    let (max_depth, default_depth_applied) =
+        effective_max_depth(args.max_depth, args.json, args.verbosity);
     spin.set_message("Building dependency tree...");
     let res = deps_tree(
         &data,
         &args.target,
         DepsTreeOptions {
-            max_depth: args.max_depth,
+            max_depth,
             with_bdeps: args.with_bdeps,
         },
     )
@@ -79,16 +104,34 @@ pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, Stri
         &report,
         &default_repo,
         args.verbosity,
+        default_depth_applied,
         Style::for_stdout(args.color),
     );
     let _ = write!(io::stdout().lock(), "{rendered}");
     Ok(0)
 }
 
+fn has_depth_truncated(node: &DepsTreeNode) -> bool {
+    node.depth_truncated || node.children.iter().any(has_depth_truncated)
+}
+
+fn format_any_of_tag(alts: &[String], verbosity: Verbosity) -> String {
+    if alts.is_empty() {
+        return "[||]".to_owned();
+    }
+    if verbosity == Verbosity::Verbose || alts.len() <= MAX_ANY_OF_ALTS_NORMAL {
+        return format!("[|| or: {}]", alts.join(", "));
+    }
+    let shown = alts[..MAX_ANY_OF_ALTS_NORMAL].join(", ");
+    let extra = alts.len() - MAX_ANY_OF_ALTS_NORMAL;
+    format!("[|| or: {shown}, +{extra} more]")
+}
+
 fn format_deps_tree(
     report: &DepsTreeReport,
     default_repo: &str,
     verbosity: Verbosity,
+    default_depth_applied: bool,
     style: Style,
 ) -> String {
     let mut out = String::new();
@@ -115,10 +158,16 @@ fn format_deps_tree(
     } else {
         "unique packages"
     };
-    let footer = format!(
+    let mut footer = format!(
         "{} {noun} ({} installed) in {} ms",
         report.total_unique, report.installed_unique, report.elapsed_ms
     );
+    if default_depth_applied && has_depth_truncated(&report.root) {
+        let _ = write!(
+            footer,
+            " (depth limited to {DEFAULT_NORMAL_DEPTH}; use --depth N or -v for full tree)"
+        );
+    }
     let _ = writeln!(out, "\n{}", style.paint("2", &footer));
     out
 }
@@ -198,7 +247,8 @@ fn render_node_line(
         let _ = write!(out, " {}", style.paint("31;1", "[M]"));
     }
     if node.any_of {
-        let _ = write!(out, " {}", style.paint("2", "[||]"));
+        let tag = format_any_of_tag(&node.any_of_alternatives, verbosity);
+        let _ = write!(out, " {}", style.paint("2", &tag));
     }
     if node.already_shown {
         let _ = write!(out, " {}", style.paint("2", "[already shown]"));
@@ -242,6 +292,7 @@ mod tests {
             masked: false,
             testing: false,
             any_of: false,
+            any_of_alternatives: Vec::new(),
             children: Vec::new(),
         }
     }
@@ -295,7 +346,13 @@ mod tests {
             elapsed_ms: 7,
         };
 
-        let normal = format_deps_tree(&report, "gentoo", Verbosity::Normal, Style::new(false));
+        let normal = format_deps_tree(
+            &report,
+            "gentoo",
+            Verbosity::Normal,
+            false,
+            Style::new(false),
+        );
         assert!(!normal.contains('\x1b'));
         let expected_lines = [
             "[ ] app-misc/root-1.0",
@@ -311,24 +368,118 @@ mod tests {
         ];
         assert_eq!(normal, format!("{}\n", expected_lines.join("\n")));
 
-        let verbose = format_deps_tree(&report, "gentoo", Verbosity::Verbose, Style::new(false));
+        // Default depth applied + truncated node appends the footer hint.
+        let normal_hint = format_deps_tree(
+            &report,
+            "gentoo",
+            Verbosity::Normal,
+            true,
+            Style::new(false),
+        );
+        assert!(normal_hint.contains(
+            "6 unique packages (2 installed) in 7 ms (depth limited to 2; use --depth N or -v for full tree)\n"
+        ));
+
+        let verbose = format_deps_tree(
+            &report,
+            "gentoo",
+            Verbosity::Verbose,
+            false,
+            Style::new(false),
+        );
         assert!(verbose.contains(
             "├── [ ] dev-libs/dep-b-1.0::overlay (~) [||] [BDEPEND] (>=dev-libs/dep-b-1.0)"
         ));
         assert!(verbose.contains("└── [?] dev-libs/missing [RDEPEND] (dev-libs/missing)"));
 
-        let quiet = format_deps_tree(&report, "gentoo", Verbosity::Quiet, Style::new(false));
+        let quiet = format_deps_tree(
+            &report,
+            "gentoo",
+            Verbosity::Quiet,
+            false,
+            Style::new(false),
+        );
         assert_eq!(
             quiet,
             "app-misc/root\ndev-libs/dep-a\ndev-libs/dep-b\ndev-libs/leaf\ndev-libs/masked\ndev-libs/missing\n"
         );
 
-        let colored = format_deps_tree(&report, "gentoo", Verbosity::Normal, Style::new(true));
+        let colored = format_deps_tree(
+            &report,
+            "gentoo",
+            Verbosity::Normal,
+            false,
+            Style::new(true),
+        );
         assert!(colored.contains("\x1b[32;1m[I]\x1b[0m"));
         assert!(colored.contains("\x1b[36m[ ]\x1b[0m"));
         assert!(colored.contains("\x1b[31;1m[?]\x1b[0m"));
         assert!(colored.contains("\x1b[33;1m(~)\x1b[0m"));
         assert!(colored.contains("\x1b[31;1m[M]\x1b[0m"));
         assert!(colored.contains("\x1b[33;1m[cycle]\x1b[0m"));
+    }
+
+    #[test]
+    fn formats_any_of_alternatives_and_default_depth_policy() {
+        assert_eq!(
+            effective_max_depth(None, false, Verbosity::Normal),
+            (Some(2), true)
+        );
+        assert_eq!(
+            effective_max_depth(Some(5), false, Verbosity::Normal),
+            (Some(5), false)
+        );
+        assert_eq!(
+            effective_max_depth(None, false, Verbosity::Verbose),
+            (None, false)
+        );
+        assert_eq!(
+            effective_max_depth(None, false, Verbosity::Quiet),
+            (None, false)
+        );
+        assert_eq!(
+            effective_max_depth(None, true, Verbosity::Normal),
+            (None, false)
+        );
+
+        assert_eq!(format_any_of_tag(&[], Verbosity::Normal), "[||]");
+        let one = vec!["sys-libs/zlib-ng".to_owned()];
+        assert_eq!(
+            format_any_of_tag(&one, Verbosity::Normal),
+            "[|| or: sys-libs/zlib-ng]"
+        );
+        let five: Vec<String> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            format_any_of_tag(&five, Verbosity::Normal),
+            "[|| or: a, b, c, +2 more]"
+        );
+        assert_eq!(
+            format_any_of_tag(&five, Verbosity::Verbose),
+            "[|| or: a, b, c, d, e]"
+        );
+
+        // Non-truncated tree with default_depth_applied=true omits the depth hint.
+        let mut root = mk_node("app-misc/flat", Some("app-misc/flat-1.0"), true);
+        root.dep_class = None;
+        let report = DepsTreeReport {
+            target: "flat".into(),
+            root,
+            total_unique: 1,
+            installed_unique: 1,
+            flat_cpns: vec!["app-misc/flat".into()],
+            elapsed_ms: 2,
+        };
+        let out = format_deps_tree(
+            &report,
+            "gentoo",
+            Verbosity::Normal,
+            true,
+            Style::new(false),
+        );
+        assert!(out.ends_with("1 unique package (1 installed) in 2 ms\n"));
+        assert!(!out.contains("depth limited"));
     }
 }

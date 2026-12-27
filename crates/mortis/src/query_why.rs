@@ -25,6 +25,10 @@ use crate::wiring::load_portage_config;
 /// Maximum grouped edge summaries shown inline per dependent in Normal mode.
 const NORMAL_EDGE_CAP: usize = 2;
 
+/// Maximum dependent rows shown in `mortis why -a` Normal mode before
+/// suggesting `-v`.
+const NORMAL_WHY_ALL_CAP: usize = 30;
+
 /// Runs `mortis why [OPTIONS] <pkg>` (VDB-only by default; full-repo scan
 /// under `-a` / `--all`).
 pub(crate) fn run_why(mut args: WhyArgs, cfg: SolverConfig) -> Result<u8, String> {
@@ -245,8 +249,32 @@ fn format_why_all(
             report.target_cpn
         );
     } else {
-        for dep in &report.dependents {
+        let mut ordered: Vec<&WhyAllDependent> = report.dependents.iter().collect();
+        ordered.sort_by(|a, b| {
+            b.installed
+                .cmp(&a.installed)
+                .then_with(|| a.cpn.cmp(&b.cpn))
+        });
+        let shown = if verbosity == Verbosity::Normal {
+            ordered.len().min(NORMAL_WHY_ALL_CAP)
+        } else {
+            ordered.len()
+        };
+        for dep in &ordered[..shown] {
             render_why_all_dependent(dep, default_repo, verbosity, style, &mut out);
+        }
+        if shown < ordered.len() {
+            let _ = writeln!(
+                out,
+                "  {}",
+                style.paint(
+                    "2",
+                    &format!(
+                        "... and {} more (use -v to show all)",
+                        ordered.len() - shown
+                    )
+                )
+            );
         }
     }
 
@@ -409,16 +437,26 @@ mod tests {
         let normal = format_why_all(&report, "gentoo", Verbosity::Normal, Style::new(false));
         assert!(!normal.contains('\x1b'));
         assert!(normal.contains("*  dev-libs/pcre2 [installed 10.45]"));
-        assert!(normal.contains(
-            "  [ ] net-misc/curl-8.10.0 (RDEPEND: ssl? !minimal? >=dev-libs/pcre2-10.42)"
-        ));
-        assert!(normal.contains(
-            "  [I] sys-apps/ripgrep-14.1.1::overlay (RDEPEND/DEPEND: >=dev-libs/pcre2-10.40; BDEPEND: test? dev-libs/pcre2)"
-        ));
+        let rg_line = "  [I] sys-apps/ripgrep-14.1.1::overlay (RDEPEND/DEPEND: >=dev-libs/pcre2-10.40; BDEPEND: test? dev-libs/pcre2)";
+        let curl_line =
+            "  [ ] net-misc/curl-8.10.0 (RDEPEND: ssl? !minimal? >=dev-libs/pcre2-10.42)";
+        assert!(normal.contains(rg_line));
+        assert!(normal.contains(curl_line));
+        assert!(
+            normal.find(rg_line).unwrap() < normal.find(curl_line).unwrap(),
+            "installed [I] must precede uninstalled [ ] in Normal mode:\n{normal}"
+        );
         assert!(normal.contains("Found 2 reverse dependencies (1 installed) in 12 ms"));
 
         let verbose = format_why_all(&report, "gentoo", Verbosity::Verbose, Style::new(false));
-        assert!(verbose.contains("  [I] sys-apps/ripgrep-14.1.1::overlay (3 matching versions)"));
+        let rg_v = "  [I] sys-apps/ripgrep-14.1.1::overlay (3 matching versions)";
+        let curl_v = "  [ ] net-misc/curl-8.10.0 (1 matching version)";
+        assert!(verbose.contains(rg_v));
+        assert!(verbose.contains(curl_v));
+        assert!(
+            verbose.find(rg_v).unwrap() < verbose.find(curl_v).unwrap(),
+            "installed [I] must precede uninstalled [ ] in -v mode:\n{verbose}"
+        );
         assert!(verbose.contains("      RDEPEND: >=dev-libs/pcre2-10.40"));
         assert!(verbose.contains("      DEPEND: >=dev-libs/pcre2-10.40"));
         assert!(verbose.contains("      BDEPEND: test? dev-libs/pcre2"));
@@ -447,5 +485,47 @@ mod tests {
             format_why_all(&empty, "gentoo", Verbosity::Quiet, Style::new(false)),
             ""
         );
+    }
+
+    #[test]
+    fn why_all_caps_normal_mode_at_30_with_installed_first_and_never_caps_verbose_or_quiet() {
+        let dependents: Vec<WhyAllDependent> = (0..35usize)
+            .map(|i| WhyAllDependent {
+                cpn: format!("app-misc/pkg-{i:02}"),
+                cpv: format!("app-misc/pkg-{i:02}-1.0"),
+                repo: "gentoo".into(),
+                installed: i >= 33, // last two alphabetically are installed
+                matching_versions: 1,
+                edges: vec![WhyAllEdge {
+                    dep_class: "RDEPEND".into(),
+                    atom: "dev-libs/core".into(),
+                    use_conditions: Vec::new(),
+                }],
+            })
+            .collect();
+        let report = WhyAllReport {
+            target: "core".into(),
+            target_cpn: "dev-libs/core".into(),
+            installed_versions: vec!["dev-libs/core-1.0".into()],
+            dependents,
+            elapsed_ms: 5,
+        };
+
+        let normal = format_why_all(&report, "gentoo", Verbosity::Normal, Style::new(false));
+        assert!(normal.contains("  [I] app-misc/pkg-33-1.0"));
+        assert!(normal.contains("  [I] app-misc/pkg-34-1.0"));
+        assert!(normal.contains("  [ ] app-misc/pkg-27-1.0"));
+        assert!(!normal.contains("app-misc/pkg-28-1.0"));
+        assert!(normal.contains("  ... and 5 more (use -v to show all)"));
+        assert!(normal.contains("Found 35 reverse dependencies (2 installed) in 5 ms"));
+
+        let verbose = format_why_all(&report, "gentoo", Verbosity::Verbose, Style::new(false));
+        assert!(verbose.contains("  [ ] app-misc/pkg-32-1.0"));
+        assert!(!verbose.contains("use -v to show all"));
+
+        let quiet = format_why_all(&report, "gentoo", Verbosity::Quiet, Style::new(false));
+        assert_eq!(quiet.lines().count(), 35);
+        assert_eq!(quiet.lines().next(), Some("app-misc/pkg-00"));
+        assert_eq!(quiet.lines().last(), Some("app-misc/pkg-34"));
     }
 }

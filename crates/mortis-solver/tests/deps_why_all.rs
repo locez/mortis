@@ -426,6 +426,30 @@ fn deps_tree_any_of_branch_selection_and_with_bdeps_toggle() {
         ]
     );
     assert!(no_bdeps.root.children.iter().all(|c| c.any_of));
+    assert_eq!(
+        find_child(&no_bdeps.root, "dev-libs/alt-inst")
+            .unwrap()
+            .any_of_alternatives,
+        vec!["dev-libs/alt-uninst"]
+    );
+    assert_eq!(
+        find_child(&no_bdeps.root, "dev-libs/vis-second")
+            .unwrap()
+            .any_of_alternatives,
+        vec!["dev-libs/masked-first"]
+    );
+    assert_eq!(
+        find_child(&no_bdeps.root, "dev-libs/vis-first")
+            .unwrap()
+            .any_of_alternatives,
+        vec!["dev-libs/vis-other"]
+    );
+    assert_eq!(
+        find_child(&no_bdeps.root, "dev-libs/solo-inst")
+            .unwrap()
+            .any_of_alternatives,
+        vec!["dev-libs/pair-a", "dev-libs/pair-b"]
+    );
     assert!(!no_bdeps.flat_cpns.iter().any(|c| c == "dev-build/cmake"));
 
     // `with_bdeps: true`: BDEPEND and its transitive deps are expanded!
@@ -440,6 +464,7 @@ fn deps_tree_any_of_branch_selection_and_with_bdeps_toggle() {
     .unwrap();
     let cmake = find_child(&with_bdeps.root, "dev-build/cmake").expect("cmake bdep");
     assert_eq!(cmake.dep_class.as_deref(), Some("BDEPEND"));
+    assert!(cmake.any_of_alternatives.is_empty());
     assert!(find_child(cmake, "dev-libs/cmake-dep").is_some());
     assert!(with_bdeps.flat_cpns.iter().any(|c| c == "dev-build/cmake"));
     assert!(
@@ -448,6 +473,49 @@ fn deps_tree_any_of_branch_selection_and_with_bdeps_toggle() {
             .iter()
             .any(|c| c == "dev-libs/cmake-dep")
     );
+}
+
+#[test]
+fn deps_tree_any_of_alternatives_dedup_excludes_chosen_and_blockers() {
+    let mut eco = EcoBuilder::new();
+    eco.repo("app-misc/multi-1.0").rdepend(
+        "|| ( dev-libs/same:1 dev-libs/same:2 ) \
+         || ( dev-libs/m1 dev-libs/m2 dev-libs/m3 dev-libs/m2 !dev-libs/blk dev-libs/m4 ) \
+         || ( ( dev-libs/pa dev-libs/pb ) dev-libs/fallback )",
+    );
+    eco.repo("dev-libs/same-1.0").slot("1");
+    eco.repo("dev-libs/same-2.0").slot("2");
+    eco.vdb("dev-libs/m1-1.0");
+    eco.repo("dev-libs/m1-1.0");
+    eco.repo("dev-libs/m2-1.0");
+    eco.repo("dev-libs/m3-1.0");
+    eco.repo("dev-libs/m4-1.0");
+    eco.vdb("dev-libs/pa-1.0");
+    eco.vdb("dev-libs/pb-1.0");
+    eco.repo("dev-libs/fallback-1.0");
+
+    let data = eco.build();
+    let report = deps_tree(&data, "app-misc/multi", DepsTreeOptions::default()).unwrap();
+    assert_serialize(&report);
+
+    // Same-CPN disjunction leaves `any_of_alternatives` empty.
+    let same = find_child(&report.root, "dev-libs/same").unwrap();
+    assert!(same.any_of);
+    assert!(same.any_of_alternatives.is_empty());
+
+    // Multi-branch disjunction deduplicates alternatives, keeps order, omits chosen & blockers.
+    let m1 = find_child(&report.root, "dev-libs/m1").unwrap();
+    assert!(m1.any_of);
+    assert_eq!(
+        m1.any_of_alternatives,
+        vec!["dev-libs/m2", "dev-libs/m3", "dev-libs/m4"]
+    );
+
+    // Multi-atom winning branch attaches the other branch's CPN to every emitted child.
+    let pa = find_child(&report.root, "dev-libs/pa").unwrap();
+    let pb = find_child(&report.root, "dev-libs/pb").unwrap();
+    assert_eq!(pa.any_of_alternatives, vec!["dev-libs/fallback"]);
+    assert_eq!(pb.any_of_alternatives, vec!["dev-libs/fallback"]);
 }
 
 #[test]

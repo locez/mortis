@@ -60,6 +60,9 @@ pub struct DepsTreeNode {
     pub testing: bool,
     /// True when selected as a branch of a `|| ( ... )` disjunction.
     pub any_of: bool,
+    /// Alternative package CPNs from other branches of a `|| ( ... )` disjunction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any_of_alternatives: Vec<String>,
     /// Direct child dependency nodes.
     pub children: Vec<DepsTreeNode>,
 }
@@ -140,6 +143,7 @@ pub fn deps_tree(
         root_grounded.to_string(),
         None,
         false,
+        Vec::new(),
         0,
         &mut ancestors,
         &mut expanded,
@@ -227,6 +231,7 @@ struct DirectDep {
     dep_class: DepClass,
     atom: GroundedAtom,
     any_of: bool,
+    any_of_alternatives: Vec<String>,
 }
 
 struct TreeCtx<'a> {
@@ -433,21 +438,29 @@ impl<'a> TreeCtx<'a> {
         expr: &GroundedExpr,
         dep_class: DepClass,
         in_any_of: bool,
+        inherited_alts: &[String],
         out: &mut Vec<DirectDep>,
     ) {
         match expr {
             GroundedExpr::Atom(atom) => {
                 if !atom.blocker.is_blocker() {
+                    let self_cpn = atom.cpn.to_string();
+                    let any_of_alternatives = inherited_alts
+                        .iter()
+                        .filter(|cpn| *cpn != &self_cpn)
+                        .cloned()
+                        .collect();
                     out.push(DirectDep {
                         dep_class,
                         atom: (**atom).clone(),
                         any_of: in_any_of,
+                        any_of_alternatives,
                     });
                 }
             }
             GroundedExpr::AllOf(items) => {
                 for item in items {
-                    self.collect_expr_deps(item, dep_class, in_any_of, out);
+                    self.collect_expr_deps(item, dep_class, in_any_of, inherited_alts, out);
                 }
             }
             GroundedExpr::AnyOf(branches) => {
@@ -464,7 +477,21 @@ impl<'a> TreeCtx<'a> {
                     }
                 }
                 if let Some((idx, _)) = best_idx {
-                    self.collect_expr_deps(&branches[idx], dep_class, true, out);
+                    let mut chosen_cpns = Vec::new();
+                    collect_expr_cpns(&branches[idx], &mut chosen_cpns);
+                    let mut alts = Vec::new();
+                    for (i, branch) in branches.iter().enumerate() {
+                        if i != idx {
+                            collect_expr_cpns(branch, &mut alts);
+                        }
+                    }
+                    for prev in inherited_alts {
+                        if !alts.contains(prev) {
+                            alts.push(prev.clone());
+                        }
+                    }
+                    alts.retain(|cpn| !chosen_cpns.contains(cpn));
+                    self.collect_expr_deps(&branches[idx], dep_class, true, &alts, out);
                 }
             }
         }
@@ -515,7 +542,7 @@ impl<'a> TreeCtx<'a> {
             };
             let grounded = ground_dep_expr(&parsed, &enabled);
             for expr in &grounded {
-                self.collect_expr_deps(expr, class, false, &mut out);
+                self.collect_expr_deps(expr, class, false, &[], &mut out);
             }
         }
         out
@@ -528,6 +555,7 @@ impl<'a> TreeCtx<'a> {
         atom: String,
         dep_class: Option<String>,
         any_of: bool,
+        any_of_alternatives: Vec<String>,
         depth: usize,
         ancestors: &mut HashSet<String>,
         expanded: &mut HashSet<String>,
@@ -578,6 +606,7 @@ impl<'a> TreeCtx<'a> {
             masked,
             testing,
             any_of,
+            any_of_alternatives,
             children: Vec::new(),
         };
 
@@ -615,6 +644,7 @@ impl<'a> TreeCtx<'a> {
                     dep_atom_str,
                     dep_class_str,
                     dep.any_of,
+                    dep.any_of_alternatives,
                     depth + 1,
                     ancestors,
                     expanded,
@@ -646,6 +676,7 @@ impl<'a> TreeCtx<'a> {
                     masked: false,
                     testing: false,
                     any_of: dep.any_of,
+                    any_of_alternatives: dep.any_of_alternatives,
                     children: Vec::new(),
                 });
             }
@@ -653,6 +684,24 @@ impl<'a> TreeCtx<'a> {
 
         ancestors.remove(&cpv);
         node
+    }
+}
+
+fn collect_expr_cpns(expr: &GroundedExpr, out: &mut Vec<String>) {
+    match expr {
+        GroundedExpr::Atom(atom) => {
+            if !atom.blocker.is_blocker() {
+                let cpn = atom.cpn.to_string();
+                if !out.contains(&cpn) {
+                    out.push(cpn);
+                }
+            }
+        }
+        GroundedExpr::AllOf(items) | GroundedExpr::AnyOf(items) => {
+            for item in items {
+                collect_expr_cpns(item, out);
+            }
+        }
     }
 }
 
