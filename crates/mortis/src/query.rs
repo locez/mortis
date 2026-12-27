@@ -4,7 +4,8 @@
 //!   multi-slot + effective USE cards, `--installed`/`--upgradable`/`--repo`/
 //!   `--overlay`/`--world`/`--use`/`--exact`/`--compact`)
 //! - `mortis why`: strictly VDB-only (`< 50 ms`, never calls `load_repos()`)
-//!   reverse-dependency tracer up to `@selected`/`@system`/`@profile`/`@<set>`
+//!   reverse-dependency tracer up to `@selected`/`@system`/`@profile`/`@<set>`,
+//!   plus full-repository reverse-dependency lookup under `-a` / `--all`
 //! - `mortis show`: instant package card (VDB + repos + binpkgs + `UseEvaluator`,
 //!   no SAT solve)
 
@@ -12,15 +13,17 @@
 mod card;
 #[path = "query_show.rs"]
 mod show;
+#[path = "query_why.rs"]
+mod why_cmd;
 
 pub(crate) use show::run_show;
+pub(crate) use why_cmd::run_why;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Instant;
 
-use mortis_solver::{SolverConfig, WhyChain, WhyReport, WhyTarget, why};
+use mortis_solver::SolverConfig;
 use mortis_store::cache::{
     RepoIndex, RepoPkg, UncachedEbuild, load_repos, load_repos_for_cpns, load_repos_summary,
 };
@@ -32,15 +35,20 @@ use mortis_store::vdb::{
     VdbIndex, VdbPkg, VdbShallowIndex, load_vdb, load_vdb_names, load_vdb_pkg,
 };
 
-use crate::args::{SearchArgs, SearchScope, Verbosity, WhyArgs};
+use crate::args::{SearchArgs, SearchScope, Verbosity};
 use crate::default_opts;
-use crate::output::{Style, format_plan_error};
+use crate::output::Style;
 use crate::spinner::Spinner;
 use crate::wiring::load_portage_config;
 use card::{
-    SearchHit, SlotUpgrade, best_visible_or_first, build_pkg_card, default_repo_name,
-    extract_atom_cpn, format_search, format_search_json, is_visible_repo,
+    SearchHit, SlotUpgrade, best_visible_or_first, build_pkg_card, extract_atom_cpn, format_search,
+    format_search_json, is_visible_repo,
 };
+
+/// Returns the configured main repository name (or the first repo's name).
+pub(crate) fn default_repo_name(config: &PortageConfig) -> String {
+    card::default_repo_name(config)
+}
 
 // ---------------------------------------------------------------------------
 // mortis search / -s / -S / -I
@@ -752,137 +760,6 @@ fn hydrate_detailed_cards(
         ));
     }
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// mortis why (strictly VDB-only, NEVER loads repos)
-// ---------------------------------------------------------------------------
-
-/// Runs `mortis why <pkg>` strictly against `PortageConfig` + VDB (`< 50 ms`).
-pub(crate) fn run_why(mut args: WhyArgs, cfg: SolverConfig) -> Result<u8, String> {
-    let t0 = Instant::now();
-    let config = load_portage_config(&cfg)?;
-    default_opts::apply_display_defaults(
-        &config,
-        &mut args.verbosity,
-        &mut args.color,
-        &args.explicit,
-    );
-    let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
-    let mut report = why(&config, &vdb, &args.target).map_err(format_plan_error)?;
-    report.elapsed_ms = t0.elapsed().as_millis() as u64;
-
-    if args.json {
-        let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        let _ = writeln!(io::stdout().lock(), "{text}");
-        return Ok(0);
-    }
-
-    let rendered = format_why(&report, args.verbosity, Style::for_stdout(args.color));
-    let _ = write!(io::stdout().lock(), "{rendered}");
-    Ok(0)
-}
-
-fn format_why(report: &WhyReport, verbosity: Verbosity, style: Style) -> String {
-    let mut out = String::new();
-    for w in &report.warnings {
-        let _ = writeln!(out, "{} {w}", style.paint("33;1", "!!!"));
-    }
-    if verbosity == Verbosity::Quiet {
-        for t in &report.targets {
-            if !t.protected {
-                let _ = writeln!(out, "{}: not in @world", t.cpv);
-                continue;
-            }
-            for c in &t.chains {
-                let mut parts = vec![t.cpv.clone()];
-                parts.extend(c.nodes.iter().map(|n| n.cpv.clone()));
-                parts.push(c.root.to_string());
-                let _ = writeln!(out, "{}", parts.join(" <- "));
-            }
-        }
-        return out;
-    }
-
-    for (idx, t) in report.targets.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        render_why_target(t, verbosity, style, &mut out);
-    }
-    let footer = format!("Checked in {} ms (VDB-only)", report.elapsed_ms);
-    let _ = writeln!(out, "\n{}", style.paint("2", &footer));
-    out
-}
-
-fn render_why_target(t: &WhyTarget, verbosity: Verbosity, style: Style, out: &mut String) {
-    out.push_str(&style.paint(if t.protected { "32;1" } else { "33;1" }, &t.cpv));
-    if !t.slot.is_empty() {
-        out.push_str(&style.paint("2", &format!(":{}", t.slot)));
-    }
-    if !t.repo.is_empty() {
-        out.push_str(&style.paint("2", &format!("::{}", t.repo)));
-    }
-    out.push('\n');
-    if !t.description.is_empty() {
-        let _ = writeln!(out, "  {}", style.paint("2", &t.description));
-    }
-    if !t.protected {
-        let _ = writeln!(
-            out,
-            "  {} Not pulled in by @world (removable via `mortis prune`).",
-            style.paint("33;1", "->")
-        );
-        return;
-    }
-    for (ci, chain) in t.chains.iter().enumerate() {
-        render_why_chain(chain, ci + 1 == t.chains.len(), verbosity, style, out);
-    }
-    if t.truncated {
-        let _ = writeln!(
-            out,
-            "  {}",
-            style.paint("2", "(additional reverse-dependency chains omitted)")
-        );
-    }
-}
-
-fn render_why_chain(
-    chain: &WhyChain,
-    is_last: bool,
-    verbosity: Verbosity,
-    style: Style,
-    out: &mut String,
-) {
-    let root = style.paint("36;1", &chain.root.to_string());
-    let ratom = style.paint("2", &format!("({})", chain.root_atom));
-    if chain.nodes.is_empty() {
-        let br = style.paint("2", if is_last { "└─ " } else { "├─ " });
-        let _ = writeln!(out, "  {br}{root} {ratom}");
-        return;
-    }
-    let mut indent = "  ".to_owned();
-    for (ni, node) in chain.nodes.iter().enumerate() {
-        let first_mid = ni == 0 && !is_last;
-        let br = style.paint("2", if first_mid { "├─ " } else { "└─ " });
-        let dep = (verbosity == Verbosity::Verbose)
-            .then_some(node.dep_class.as_deref())
-            .flatten()
-            .map(|c| format!(" {}", style.paint("33", &format!("[{c}]"))))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "{indent}{br}required by {} {}{dep}",
-            style.paint("32", &node.cpv),
-            style.paint("2", &format!("({})", node.atom))
-        );
-        if first_mid {
-            indent.push_str(&style.paint("2", "│  "));
-        } else {
-            indent.push_str("   ");
-        }
-    }
-    let _ = writeln!(out, "{indent}{}{root} {ratom}", style.paint("2", "└─ "));
 }
 
 #[cfg(test)]

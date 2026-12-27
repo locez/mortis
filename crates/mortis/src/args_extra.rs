@@ -19,7 +19,6 @@ use crate::output::ColorChoice;
 
 /// `mortis deps [OPTIONS] <pkg>` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Stage 3 (ui-why-deps) consumes all fields.
 pub(crate) struct DepsArgs {
     /// Explicit path and repository overrides (`--config-root`, `--root`, `--repo-override`).
     pub(crate) paths: NativePaths,

@@ -69,7 +69,6 @@ pub(crate) struct WhyArgs {
     /// Target package atom or bare name.
     pub(crate) target: String,
     /// Search all repository packages, not just installed VDB (`-a` / `--all`).
-    #[allow(dead_code)]
     pub(crate) all_packages: bool,
     /// Emit `WhyReport` as JSON on stdout (`--json`).
     pub(crate) json: bool,
