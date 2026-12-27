@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 use common::TempRoot;
@@ -143,14 +143,15 @@ fn cached_summary_handles_missing_fresh_stale_corrupt_and_end_to_end_diff() {
     assert!(warm_repo_snapshot(&cfg.config_root, &fx.primary).unwrap());
     let snap_path = fx.snapshot_files().into_iter().next().unwrap();
 
-    // Mutate md5-cache file in place (same dir mtime / timestamp.chk) to prove
-    // load_repos_cached_summary serves from snapshot rather than scanning disk.
-    fx.tmp.write(
-        "repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0",
-        &RICH_OPENSSL.replace("OpenSSL cryptographic toolkit", "LIVE DISK UNSEEN"),
-    );
-
+    // Lock openssl-3.4.0 unreadable (0000): stat() still sees identical (mtime, size, ino)
+    // so a snapshot hit succeeds without opening the file, while a live scan would fail.
+    let openssl_path = fx
+        .tmp
+        .0
+        .join("repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0");
+    fs::set_permissions(&openssl_path, fs::Permissions::from_mode(0o000)).unwrap();
     let before = load_repos_cached_summary(&cfg).expect("fresh snapshot should hit");
+    fs::set_permissions(&openssl_path, fs::Permissions::from_mode(0o644)).unwrap();
     let ssl = before
         .find(&"dev-libs/openssl-3.4.0".parse().unwrap(), Some("primary"))
         .expect("openssl present");
@@ -172,7 +173,12 @@ fn cached_summary_handles_missing_fresh_stale_corrupt_and_end_to_end_diff() {
     fs::write(&snap_path, &orig_bytes).unwrap();
     assert!(load_repos_cached_summary(&cfg).is_some());
 
-    // 4. Stale snapshot (timestamp.chk changed externally) returns None cleanly.
+    // 4. Stale snapshot (in-place md5-cache edit or timestamp.chk change) returns None cleanly.
+    fx.tmp.write(
+        "repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0",
+        &RICH_OPENSSL.replace("OpenSSL cryptographic toolkit", "LIVE DISK EDIT"),
+    );
+    assert!(load_repos_cached_summary(&cfg).is_none());
     fx.tmp.write(
         "repos/primary/metadata/timestamp.chk",
         "Sun, 27 Dec 2026 00:00:00 +0000\n",
@@ -340,16 +346,27 @@ fn load_repos_for_cpns_matches_full_load_on_warm_snapshot_cold_fallback_and_over
         assert_eq!(pkg, expected);
     }
 
-    // 3. Prove warm snapshot path ran (in-place edit invisible on warm hit, visible without cache).
-    fx.tmp.write(
-        "repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0",
-        &RICH_OPENSSL.replace("OpenSSL cryptographic toolkit", "INPLACE DISK EDIT"),
-    );
+    // 3. Prove warm snapshot path ran without opening md5-cache files, and that
+    //    an in-place md5-cache edit immediately invalidates and observes live disk.
+    let openssl_path = fx
+        .tmp
+        .0
+        .join("repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0");
+    fs::set_permissions(&openssl_path, fs::Permissions::from_mode(0o000)).unwrap();
     let warm_again = load_repos_for_cpns(&cfg, &cpn_set(&["dev-libs/openssl"])).unwrap();
+    fs::set_permissions(&openssl_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(warm_again.warnings.is_empty());
     assert_eq!(
         warm_again.packages[0].description,
         "OpenSSL cryptographic toolkit"
     );
+
+    fx.tmp.write(
+        "repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0",
+        &RICH_OPENSSL.replace("OpenSSL cryptographic toolkit", "INPLACE DISK EDIT"),
+    );
+    let invalidated = load_repos_for_cpns(&cfg, &cpn_set(&["dev-libs/openssl"])).unwrap();
+    assert_eq!(invalidated.packages[0].description, "INPLACE DISK EDIT");
 
     let mut no_cache_cfg = cfg.clone();
     no_cache_cfg.config_root = PathBuf::new();

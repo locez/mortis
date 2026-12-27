@@ -35,6 +35,10 @@ impl<T> Default for RuleTable<T> {
 }
 
 impl<T> RuleTable<T> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_cpn.is_empty() && self.wildcards.is_empty()
+    }
+
     pub(super) fn push(&mut self, pattern: PackagePattern, value: T) {
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -211,7 +215,7 @@ pub fn expand_colon_syntax(tokens: &[String]) -> Vec<String> {
 pub(super) fn apply_use_tokens(
     flags: &mut BTreeSet<String>,
     tokens: &[String],
-    explicit_iuse: &BTreeSet<String>,
+    iuse_effective: &BTreeSet<String>,
 ) {
     for raw in tokens {
         let tok = raw.trim_start_matches('+');
@@ -226,15 +230,10 @@ pub(super) fn apply_use_tokens(
             }
             flags.remove(neg);
         } else if let Some(prefix) = tok.strip_suffix('*') {
-            let mut matched = false;
-            for cand in explicit_iuse {
+            for cand in iuse_effective {
                 if cand.starts_with(prefix) {
-                    matched = true;
                     flags.insert(cand.clone());
                 }
-            }
-            if !matched {
-                flags.insert(tok.to_owned());
             }
         } else {
             flags.insert(tok.to_owned());

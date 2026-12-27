@@ -18,39 +18,47 @@ pub(super) fn load_repos_conf(
     include_missing: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(String, Vec<RepoConfig>), StoreError> {
-    let mut user_ini = BTreeMap::new();
-    for file in walk_config_files(&etc_portage.join("repos.conf"))? {
-        merge_ini(&read_lossy(&file)?, &mut user_ini);
-    }
-
-    let user_main = user_ini
-        .get("DEFAULT")
-        .and_then(|d| d.get("main-repo"))
-        .filter(|s| !s.is_empty())
-        .map(String::as_str)
-        .unwrap_or("gentoo");
-    let user_defines_main = user_ini
-        .get(user_main)
-        .and_then(|m| m.get("location"))
-        .is_some_and(|s| !s.is_empty());
-
-    let local_global = join_under(&opts.config_root, "usr/share/portage/config/repos.conf");
-    let global = if local_global.exists() {
-        Some(local_global)
-    } else if !user_defines_main && host_fallback.exists() {
-        Some(host_fallback.to_path_buf())
-    } else {
-        None
-    };
-
     let mut ini = BTreeMap::new();
-    if let Some(path) = global {
-        for file in walk_config_files(&path)? {
-            merge_ini(&read_lossy(&file)?, &mut ini);
+    if let Some(env_repos) = opts
+        .env_overrides
+        .get("PORTAGE_REPOSITORIES")
+        .filter(|s| !s.trim().is_empty())
+    {
+        merge_ini(env_repos, &mut ini);
+    } else {
+        let mut user_ini = BTreeMap::new();
+        for file in walk_config_files(&etc_portage.join("repos.conf"))? {
+            merge_ini(&read_lossy(&file)?, &mut user_ini);
         }
-    }
-    for (section, map) in user_ini {
-        ini.entry(section).or_default().extend(map);
+
+        let user_main = user_ini
+            .get("DEFAULT")
+            .and_then(|d| d.get("main-repo"))
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or("gentoo");
+        let user_defines_main = user_ini
+            .get(user_main)
+            .and_then(|m| m.get("location"))
+            .is_some_and(|s| !s.is_empty());
+
+        let local_global = join_under(&opts.config_root, "usr/share/portage/config/repos.conf");
+        let global = if local_global.exists() {
+            Some(local_global)
+        } else if !user_defines_main && host_fallback.exists() {
+            Some(host_fallback.to_path_buf())
+        } else {
+            None
+        };
+
+        if let Some(path) = global {
+            for file in walk_config_files(&path)? {
+                merge_ini(&read_lossy(&file)?, &mut ini);
+            }
+        }
+        for (section, map) in user_ini {
+            ini.entry(section).or_default().extend(map);
+        }
     }
     let defaults = ini.remove("DEFAULT").unwrap_or_default();
     let main_repo = defaults
@@ -257,6 +265,8 @@ pub(super) fn load_binrepos_conf(
     opts: &LoadOptions,
     etc_portage: &Path,
     host_fallback: &Path,
+    eprefix: &str,
+    eroot: &Path,
     vars: &BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<BinrepoConfig>, StoreError> {
@@ -276,11 +286,12 @@ pub(super) fn load_binrepos_conf(
     }
     let defaults = ini.remove("DEFAULT").unwrap_or_default();
     let root_str = opts.root.to_string_lossy();
+    let eroot_str = eroot.to_string_lossy();
     let cfg_str = opts.config_root.to_string_lossy();
     let interp = |v: &str| {
         v.replace("%(ROOT)s", &root_str)
-            .replace("%(EROOT)s", &root_str)
-            .replace("%(EPREFIX)s", "")
+            .replace("%(EROOT)s", &eroot_str)
+            .replace("%(EPREFIX)s", eprefix)
             .replace("%(PORTAGE_CONFIGROOT)s", &cfg_str)
     };
     let opt_bool = |m: &BTreeMap<String, String>, key: &str| {
@@ -343,7 +354,7 @@ pub(super) fn load_binrepos_conf(
         for repo in &mut repos {
             if repo.location.is_none() {
                 repo.location = Some(join_under(
-                    &opts.root,
+                    eroot,
                     &format!("var/cache/binhost/{}", repo.name),
                 ));
             }

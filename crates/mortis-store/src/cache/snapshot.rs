@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -84,17 +84,28 @@ pub(super) struct LayoutStamp {
     pub(super) content_hash: Option<u64>,
 }
 
-/// Git repository head/ref state captured when `<location>/.git` exists.
+/// Directory modification stamp paired with file count and an order-independent
+/// aggregated hash of every file's `(name, mtime, size, ino)` so in-place
+/// overwrites (`rsync --inplace`, `cp`, dirty edits) invalidate reliably.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CatStamp {
+    pub(super) dir: DirStamp,
+    pub(super) file_count: u64,
+    pub(super) files_hash: u64,
+}
+
+/// Git repository head/ref/index state captured when `<location>/.git` exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GitFingerprint {
     pub(super) head: Option<StampedText>,
     pub(super) loose_ref: Option<StampedText>,
     pub(super) packed_refs_stamp: Option<FileStamp>,
     pub(super) packed_ref_line: Option<String>,
+    pub(super) index_stamp: Option<FileStamp>,
 }
 
-/// Fast `<0.5 ms` disk fingerprint detecting repository updates from any sync
-/// or cache-regeneration tool.
+/// Fast self-invalidating disk fingerprint detecting repository updates from
+/// any sync, in-place overwrite, or cache-regeneration tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RepoFingerprint {
     pub(super) repo_name: String,
@@ -103,7 +114,8 @@ pub(super) struct RepoFingerprint {
     pub(super) layout_conf: Option<LayoutStamp>,
     pub(super) git: Option<GitFingerprint>,
     pub(super) md5_cache_dir: DirStamp,
-    pub(super) md5_cache_categories: Vec<(String, DirStamp)>,
+    pub(super) md5_cache_categories: Vec<(String, CatStamp)>,
+    pub(super) eclass_stamp: Option<CatStamp>,
     pub(super) repo_root_dir: DirStamp,
 }
 
@@ -306,7 +318,7 @@ fn find_packed_ref_line(packed_refs_path: &Path, ref_name: &str) -> Option<Strin
     None
 }
 
-fn compute_git_fingerprint(repo_location: &Path) -> Option<GitFingerprint> {
+fn compute_git_fingerprint(repo_location: &Path, is_volatile: bool) -> Option<GitFingerprint> {
     let git_dir = resolve_git_dir(repo_location)?;
     let common_dir = resolve_git_common_dir(&git_dir);
     let head = read_stamped_text(&git_dir.join("HEAD"), MAX_STAMP_TEXT_BYTES);
@@ -339,12 +351,51 @@ fn compute_git_fingerprint(repo_location: &Path) -> Option<GitFingerprint> {
         (None, None, None)
     };
 
+    let index_stamp = is_volatile
+        .then(|| read_file_stamp(&git_dir.join("index")))
+        .flatten();
+
     Some(GitFingerprint {
         head,
         loose_ref,
         packed_refs_stamp,
         packed_ref_line,
+        index_stamp,
     })
+}
+
+fn scan_dir_files_stamp(dir_path: &Path, dir: DirStamp) -> CatStamp {
+    let mut file_count = 0u64;
+    let mut files_hash = 0u64;
+    if let Ok(rd) = fs::read_dir(dir_path) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let name_bytes = fname.as_bytes();
+            if name_bytes.starts_with(b".") {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            file_count += 1;
+            let h = fnv1a64(&[
+                name_bytes,
+                &meta.mtime().to_le_bytes(),
+                &meta.mtime_nsec().to_le_bytes(),
+                &meta.size().to_le_bytes(),
+                &meta.ino().to_le_bytes(),
+            ]);
+            files_hash = files_hash.wrapping_add(h);
+        }
+    }
+    CatStamp {
+        dir,
+        file_count,
+        files_hash,
+    }
 }
 
 /// Captures the full self-invalidating disk fingerprint for a repository with
@@ -365,7 +416,7 @@ pub(super) fn compute_fingerprint(
         source,
     })?;
 
-    let mut md5_cache_categories = Vec::new();
+    let mut cat_dirs: Vec<(String, PathBuf, DirStamp)> = Vec::new();
     match fs::read_dir(md5_cache) {
         Ok(rd) => {
             for entry in rd.flatten() {
@@ -379,10 +430,11 @@ pub(super) fn compute_fingerprint(
                 if !ft.is_dir() && !ft.is_symlink() {
                     continue;
                 }
-                if let Ok(meta) = fs::metadata(entry.path())
+                let path = entry.path();
+                if let Ok(meta) = fs::metadata(&path)
                     && meta.is_dir()
                 {
-                    md5_cache_categories.push((name, dir_stamp(&meta)));
+                    cat_dirs.push((name, path, dir_stamp(&meta)));
                 }
             }
         }
@@ -394,13 +446,47 @@ pub(super) fn compute_fingerprint(
             });
         }
     }
-    md5_cache_categories.sort_by(|a, b| a.0.cmp(&b.0));
+    cat_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let md5_cache_categories: Vec<(String, CatStamp)> = if cat_dirs.len() >= 8 {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(cat_dirs.len());
+        let chunk_size = cat_dirs.len().div_ceil(threads);
+        let mut parts: Vec<Vec<(String, CatStamp)>> = vec![Vec::new(); threads];
+        std::thread::scope(|s| {
+            for (slot, slice) in parts.iter_mut().zip(cat_dirs.chunks(chunk_size)) {
+                s.spawn(move || {
+                    for (name, path, d_stamp) in slice {
+                        slot.push((name.clone(), scan_dir_files_stamp(path, *d_stamp)));
+                    }
+                });
+            }
+        });
+        parts.into_iter().flatten().collect()
+    } else {
+        cat_dirs
+            .into_iter()
+            .map(|(name, path, d_stamp)| (name, scan_dir_files_stamp(&path, d_stamp)))
+            .collect()
+    };
+
+    let eclass_stamp = if repo.volatile == Some(true) {
+        let eclass_dir = repo.location.join("eclass");
+        fs::metadata(&eclass_dir)
+            .ok()
+            .filter(fs::Metadata::is_dir)
+            .map(|m| scan_dir_files_stamp(&eclass_dir, dir_stamp(&m)))
+    } else {
+        None
+    };
 
     let metadata_dir = repo.location.join("metadata");
     let timestamp_chk =
         read_stamped_text(&metadata_dir.join("timestamp.chk"), MAX_STAMP_TEXT_BYTES);
     let layout_conf = read_layout_stamp(&metadata_dir.join("layout.conf"));
-    let git = compute_git_fingerprint(&repo.location);
+    let git = compute_git_fingerprint(&repo.location, repo.volatile == Some(true));
 
     Ok(RepoFingerprint {
         repo_name: repo.name.clone(),
@@ -410,6 +496,7 @@ pub(super) fn compute_fingerprint(
         git,
         md5_cache_dir: dir_stamp(&md5_cache_meta),
         md5_cache_categories,
+        eclass_stamp,
         repo_root_dir: dir_stamp(&repo_root_meta),
     })
 }
@@ -454,14 +541,29 @@ fn ensure_writable_cache_dir_checked(cache_dir: &Path, enforce_root_safety: bool
     if !can_write_cache_dir(cache_dir, enforce_root_safety) {
         return false;
     }
-    if !cache_dir.is_dir()
-        && DirBuilder::new()
+    if !cache_dir.is_dir() {
+        let mut to_chmod = Vec::new();
+        let mut cur = cache_dir;
+        while !cur.exists() {
+            to_chmod.push(cur.to_path_buf());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+        if DirBuilder::new()
             .recursive(true)
             .mode(0o755)
             .create(cache_dir)
             .is_err()
-    {
-        return false;
+        {
+            return false;
+        }
+        // Explicitly chmod newly created dirs so restrictive umasks (e.g. root
+        // `umask 0077`) do not lock out unprivileged readers.
+        for dir in to_chmod.into_iter().rev() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
     }
     if enforce_root_safety && verify_root_safe_dir(cache_dir).is_err() {
         return false;
@@ -757,6 +859,9 @@ pub(super) fn write_snapshot(
         let _ = fs::remove_file(&tmp_path);
         return false;
     }
+    // Explicitly fchmod the open fd to 0o644 before rename so restrictive
+    // umasks (e.g. root `umask 0077`) do not lock out non-root readers.
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o644));
     drop(file);
 
     if fs::rename(&tmp_path, &final_path).is_err() {

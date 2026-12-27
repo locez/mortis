@@ -20,7 +20,7 @@ pub use expr::{
     parse_required_use, parse_src_uri,
 };
 pub use meta::{IuseEntry, Keyword, parse_iuse, parse_keywords};
-pub use pattern::PackagePattern;
+pub use pattern::{PackagePattern, glob_match};
 pub use slot::{Slot, SlotDep};
 pub use version::Version;
 

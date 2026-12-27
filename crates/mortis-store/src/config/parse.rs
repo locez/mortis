@@ -376,6 +376,7 @@ fn read_shell_value(
 ) -> String {
     let bytes = text.as_bytes();
     let mut val = String::new();
+    let mut at_token_start = true;
     while *i < bytes.len() {
         match bytes[*i] {
             b'\n' => {
@@ -385,16 +386,15 @@ fn read_shell_value(
             b'\r' => {
                 *i += 1;
             }
-            b'#' => {
-                // Unquoted `#` starts a trailing comment.
+            b'#' if at_token_start => {
+                // Unquoted `#` starts a trailing comment only at start of token
+                // or after whitespace (never mid-word such as `URL=https://a/b#c`).
                 skip_to_eol(bytes, i);
                 break;
             }
             b' ' | b'\t' => {
                 // Skip trailing whitespace before `#` or EOL, otherwise preserve
-                // if unquoted words follow? Portage getconfig stops unquoted
-                // values at whitespace (except when followed by another token
-                // on the same line, which is rare); trim trailing spaces below.
+                // and mark the next character as start-of-token.
                 let start = *i;
                 skip_hspaces(bytes, i);
                 if *i >= bytes.len() || matches!(bytes[*i], b'\n' | b'\r' | b'#') {
@@ -406,8 +406,10 @@ fn read_shell_value(
                     break;
                 }
                 val.push_str(&text[start..*i]);
+                at_token_start = true;
             }
             b'\'' => {
+                at_token_start = false;
                 *i += 1;
                 let start = *i;
                 while *i < bytes.len() && bytes[*i] != b'\'' {
@@ -419,6 +421,7 @@ fn read_shell_value(
                 }
             }
             b'"' => {
+                at_token_start = false;
                 *i += 1;
                 while *i < bytes.len() && bytes[*i] != b'"' {
                     match bytes[*i] {
@@ -455,13 +458,20 @@ fn read_shell_value(
                     *i += 2;
                 } else if next == b'\r' && bytes.get(*i + 2) == Some(&b'\n') {
                     *i += 3;
+                } else if let Some(ch) = text[*i + 1..].chars().next() {
+                    at_token_start = false;
+                    val.push(ch);
+                    *i += 1 + ch.len_utf8();
                 } else {
-                    val.push(char::from(next));
-                    *i += 2;
+                    *i += 1;
                 }
             }
-            b'$' => expand_var(text, i, base, local, &mut val),
+            b'$' => {
+                at_token_start = false;
+                expand_var(text, i, base, local, &mut val);
+            }
             _ => {
+                at_token_start = false;
                 let ch = text[*i..].chars().next().unwrap();
                 val.push(ch);
                 *i += ch.len_utf8();
@@ -627,6 +637,7 @@ pub(crate) fn parse_preserved_libs_json(text: &str) -> Result<Vec<PreservedLib>,
 }
 
 pub(super) struct JsonCursor<'a> {
+    src_str: &'a str,
     src: &'a [u8],
     pos: usize,
     what: &'static str,
@@ -635,6 +646,7 @@ pub(super) struct JsonCursor<'a> {
 impl<'a> JsonCursor<'a> {
     pub(super) fn new(s: &'a str, what: &'static str) -> Self {
         Self {
+            src_str: s,
             src: s.as_bytes(),
             pos: 0,
             what,
@@ -695,6 +707,17 @@ impl<'a> JsonCursor<'a> {
             .to_owned())
     }
 
+    fn parse_hex_u16(&mut self) -> Result<u16, StoreError> {
+        let slice = self
+            .src
+            .get(self.pos..self.pos + 4)
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .ok_or_else(|| self.err("invalid \\u escape"))?;
+        let val = u16::from_str_radix(slice, 16).map_err(|_| self.err("invalid \\u escape"))?;
+        self.pos += 4;
+        Ok(val)
+    }
+
     pub(super) fn string(&mut self) -> Result<String, StoreError> {
         self.expect(b'"')?;
         let mut out = String::new();
@@ -719,24 +742,41 @@ impl<'a> JsonCursor<'a> {
                         b'b' => out.push('\x08'),
                         b'f' => out.push('\x0c'),
                         b'u' => {
-                            let hex = self
-                                .src
-                                .get(self.pos..self.pos + 4)
-                                .and_then(|s| std::str::from_utf8(s).ok())
-                                .and_then(|s| u32::from_str_radix(s, 16).ok())
-                                .and_then(char::from_u32)
-                                .ok_or_else(|| self.err("invalid \\u escape"))?;
-                            self.pos += 4;
-                            out.push(hex);
+                            let unit = self.parse_hex_u16()?;
+                            if (0xD800..=0xDBFF).contains(&unit) {
+                                if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(self.err("unpaired UTF-16 high surrogate"));
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex_u16()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(self.err("invalid UTF-16 low surrogate"));
+                                }
+                                let cp = 0x10000
+                                    + ((u32::from(unit) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| self.err("invalid surrogate scalar"))?;
+                                out.push(ch);
+                            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                return Err(self.err("unpaired UTF-16 low surrogate"));
+                            } else {
+                                let ch = char::from_u32(u32::from(unit))
+                                    .ok_or_else(|| self.err("invalid \\u escape"))?;
+                                out.push(ch);
+                            }
                         }
                         _ => return Err(self.err("unknown JSON escape")),
                     }
                 }
+                0x00..=0x7F => out.push(char::from(b)),
                 _ => {
-                    // Advance full UTF-8 character starting at pos - 1.
-                    let s = std::str::from_utf8(&self.src[self.pos - 1..])
-                        .map_err(|_| self.err("invalid UTF-8"))?;
-                    let ch = s.chars().next().unwrap();
+                    // `self.src_str` is already validated UTF-8, so decoding the
+                    // next scalar is O(1) instead of re-validating the tail.
+                    let ch = self.src_str[self.pos - 1..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| self.err("invalid UTF-8"))?;
                     out.push(ch);
                     self.pos += ch.len_utf8() - 1;
                 }

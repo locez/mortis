@@ -21,7 +21,10 @@ pub mod packages;
 pub mod signature;
 pub mod use_desc;
 pub mod use_eval;
+pub mod user_db;
 pub mod vdb;
+
+pub use gpkg::gpkg_has_signature;
 
 use std::fmt;
 use std::io;

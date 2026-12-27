@@ -216,13 +216,7 @@ impl DepAtom {
         }
         match (self.op, &self.version) {
             (None, None) => true,
-            (Some(VerOp::Lt), Some(v)) => cpv.version < *v,
-            (Some(VerOp::Le), Some(v)) => cpv.version <= *v,
-            (Some(VerOp::Eq), Some(v)) => cpv.version == *v,
-            (Some(VerOp::Ge), Some(v)) => cpv.version >= *v,
-            (Some(VerOp::Gt), Some(v)) => cpv.version > *v,
-            (Some(VerOp::Tilde), Some(v)) => cpv.version.matches_tilde(v),
-            (Some(VerOp::EqGlob), Some(v)) => cpv.version.matches_glob(v),
+            (Some(op), Some(v)) => matches_ver_op(op, v, &cpv.version),
             _ => false,
         }
     }
@@ -249,6 +243,18 @@ impl DepAtom {
         self.matches_cpv(cpv)
             && self.matches_repo(repo)
             && matches_slot_opt(self.slot.as_ref(), slot)
+    }
+}
+
+pub(crate) fn matches_ver_op(op: VerOp, target: &Version, candidate: &Version) -> bool {
+    match op {
+        VerOp::Lt => candidate < target,
+        VerOp::Le => candidate <= target,
+        VerOp::Eq => candidate == target,
+        VerOp::Ge => candidate >= target,
+        VerOp::Gt => candidate > target,
+        VerOp::Tilde => candidate.matches_tilde(target),
+        VerOp::EqGlob => candidate.matches_glob(target),
     }
 }
 
@@ -351,6 +357,16 @@ impl FromStr for DepAtom {
 
         let (mut core, slot, repo) = split_slot_and_repo(before_use, s)?;
 
+        // PMS §8.2.6.3: slot operators (`:=`, `:*`, `:slot=`, `:slot/subslot=`)
+        // are forbidden on blocker atoms (only exact `:slot` / `:slot/subslot` allowed).
+        if blocker.is_blocker()
+            && slot
+                .as_ref()
+                .is_some_and(|sd| !matches!(sd, SlotDep::Exact(_, _)))
+        {
+            return Err(err("slot operator not allowed on blocker atom"));
+        }
+
         if op == Some(VerOp::Eq)
             && let Some(stripped) = core.strip_suffix('*')
         {
@@ -362,6 +378,10 @@ impl FromStr for DepAtom {
             let cpv: Cpv = core
                 .parse()
                 .map_err(|_| err("versioned atom requires valid category/package-version"))?;
+            // PMS §8.3.1: `~` operator forbids an explicit `-rN` revision.
+            if op == Some(VerOp::Tilde) && cpv.version.revision().is_some() {
+                return Err(err("tilde operator forbids a revision"));
+            }
             (cpv.cpn(), Some(cpv.version))
         } else {
             let cpn: Cpn = core
@@ -471,9 +491,20 @@ mod tests {
             "cat/pkg[!foo]",
             "cat/pkg[foo][bar]",
             "*/*",
+            "~cat/pkg-1.0-r1",
+            "~cat/pkg-1.0-r0",
+            "!cat/pkg:=",
+            "!cat/pkg:*",
+            "!cat/pkg:0=",
+            "!cat/pkg:0/1=",
+            "!!cat/pkg:=",
+            "!!cat/pkg:*",
         ] {
             assert!(bad.parse::<DepAtom>().is_err(), "{bad:?}");
         }
+        // Exact slot dependencies on blockers remain valid per PMS §8.2.6.3.
+        assert!("!cat/pkg:0".parse::<DepAtom>().is_ok());
+        assert!("!!cat/pkg:0/1".parse::<DepAtom>().is_ok());
     }
 
     #[test]

@@ -29,19 +29,33 @@ impl UseEvaluator {
         if let Some(atom) = self.user_package_mask.matches(pkg).into_iter().last() {
             return Some(atom.clone());
         }
-        let mut active: Option<String> = None;
-        for rt in self.repo_chain(pkg.repo) {
+        // Per PMS §5.2.8 & Portage `MaskManager`:
+        // 1. `<repo>/profiles/package.mask` stacks globally across all repos.
+        // 2. Track every active mask atom string; `-atom` cancels ONLY the exact
+        //    identical mask atom string (never unrelated masks matching `pkg`).
+        let mut active: Vec<String> = Vec::new();
+        for rt in self.all_repo_tables() {
             for entry in rt.package_mask.matches(pkg) {
-                active = (!entry.negated).then(|| entry.raw.clone());
+                if entry.negated {
+                    active.retain(|a| a != &entry.raw);
+                } else {
+                    active.retain(|a| a != &entry.raw);
+                    active.push(entry.raw.clone());
+                }
             }
             if !rt.package_unmask.matches(pkg).is_empty() {
-                active = None;
+                active.clear();
             }
         }
         for entry in self.profile_package_mask.matches(pkg) {
-            active = (!entry.negated).then(|| entry.raw.clone());
+            if entry.negated {
+                active.retain(|a| a != &entry.raw);
+            } else {
+                active.retain(|a| a != &entry.raw);
+                active.push(entry.raw.clone());
+            }
         }
-        active
+        active.pop()
     }
 
     /// Returns `Some(MaskInfo)` if `pkg` is masked by `package.mask` (repo,
@@ -203,7 +217,9 @@ impl UseEvaluator {
             return Ok(());
         }
         let Ok(expr) = parse_license(pkg.license) else {
-            return Ok(());
+            return Err(LicenseMismatch {
+                missing_licenses: vec![format!("invalid LICENSE: {}", pkg.license.trim())],
+            });
         };
         let mut all_licenses = BTreeSet::new();
         collect_license_names(&expr, &mut all_licenses);
@@ -241,13 +257,23 @@ impl UseEvaluator {
     }
 
     pub(super) fn accepted_keywords_for(&self, pkg: &PkgMeta<'_>) -> BTreeSet<String> {
+        // `global_accept_keywords` already includes `env_overrides["ACCEPT_KEYWORDS"]`
+        // merged via `PortageConfig::load`; do NOT re-apply env after
+        // `user_package_keywords` (which would clobber per-package accept rules).
         let mut all = self.global_accept_keywords.clone();
-        let defaults: Vec<String> = self
-            .global_accept_keywords
-            .iter()
-            .filter(|k| !k.starts_with('~') && !k.starts_with('-'))
-            .map(|k| format!("~{k}"))
-            .collect();
+        // Bare atoms in `package.accept_keywords` default strictly to `~<ARCH>`
+        // (falling back to the first non-wildcard arch token only when `ARCH` is unset).
+        let default_kw: Option<String> = self
+            .arch
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| format!("~{a}"))
+            .or_else(|| {
+                self.global_accept_keywords
+                    .iter()
+                    .find(|k| !k.starts_with('~') && !k.starts_with('-') && !k.contains('*'))
+                    .map(|k| format!("~{k}"))
+            });
         for kws in self
             .profile_package_keywords
             .matches(pkg)
@@ -255,12 +281,13 @@ impl UseEvaluator {
             .chain(self.user_package_keywords.matches(pkg))
         {
             if kws.is_empty() {
-                all.extend(defaults.iter().cloned());
+                if let Some(def) = &default_kw {
+                    all.push(def.clone());
+                }
             } else {
                 all.extend(kws.iter().cloned());
             }
         }
-        all.extend(self.env_accept_keywords.iter().cloned());
 
         let mut set = BTreeSet::new();
         for kw in all {

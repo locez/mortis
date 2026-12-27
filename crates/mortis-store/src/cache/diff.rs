@@ -14,7 +14,7 @@ use crate::config::PortageConfig;
 
 use super::scan::{
     CategoryWork, ScanMode, list_subdirs, parse_md5_cache_entry, resolve_dep_cache_roots,
-    run_parallel_scan,
+    resolve_eclass_dirs, run_parallel_scan,
 };
 use super::{RepoIndex, RepoPkg, UncachedEbuild, snapshot};
 
@@ -176,7 +176,8 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
             ));
             continue;
         }
-        let dep_cache_roots = resolve_dep_cache_roots(&config.root, repo);
+        let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         let cats = list_subdirs(&repo.location, true).ok()?;
         for (category, cat_dir) in cats {
             overlay_work.push(CategoryWork {
@@ -187,6 +188,7 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
                     repo_location: repo.location.clone(),
                     cat_dir,
                     dep_cache_roots: dep_cache_roots.clone(),
+                    eclass_dirs: eclass_dirs.clone(),
                 },
             });
         }
@@ -289,7 +291,8 @@ pub fn load_repos_for_cpns(
             ));
             continue;
         }
-        let dep_cache_roots = resolve_dep_cache_roots(&config.root, repo);
+        let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         for &category in cpns_by_cat.keys() {
             let cat_dir = repo.location.join(category);
             if cat_dir.is_dir() {
@@ -301,6 +304,7 @@ pub fn load_repos_for_cpns(
                         repo_location: repo.location.clone(),
                         cat_dir,
                         dep_cache_roots: dep_cache_roots.clone(),
+                        eclass_dirs: eclass_dirs.clone(),
                     },
                 });
             }

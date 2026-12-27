@@ -5,6 +5,7 @@ pub(crate) mod parse;
 mod profile;
 mod repos;
 mod set_plugin;
+mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use profile::{
 };
 use repos::{load_binrepos_conf, load_repos_conf};
 pub use set_plugin::{PortageSetExpander, SetPluginExpander};
+pub use updates::{RepoUpdates, UpdateEntry};
 
 /// Portage incremental variables (`portage/const.py` `INCREMENTALS`).
 pub const INCREMENTALS: [&str; 13] = [
@@ -77,10 +79,11 @@ impl LoadOptions {
     }
 
     fn with_env_lookup(mut self, mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
-        const KEYS: [&str; 18] = [
+        const KEYS: [&str; 33] = [
             "USE",
             "ACCEPT_KEYWORDS",
             "ACCEPT_LICENSE",
+            "ALLOW_TEST",
             "FEATURES",
             "INSTALL_MASK",
             "PORTAGE_TMPDIR",
@@ -96,6 +99,20 @@ impl LoadOptions {
             "BINPKG_GPG_VERIFY_GPG_HOME",
             "EMERGE_DEFAULT_OPTS",
             "GENTOO_MIRRORS",
+            "EPREFIX",
+            "PORTAGE_OVERRIDE_EPREFIX",
+            "PORTAGE_REPOSITORIES",
+            "PYTHON_TARGETS",
+            "PYTHON_SINGLE_TARGET",
+            "VIDEO_CARDS",
+            "ABI_X86",
+            "L10N",
+            "LUA_TARGETS",
+            "LUA_SINGLE_TARGET",
+            "RUBY_TARGETS",
+            "QEMU_SOFTMMU_TARGETS",
+            "QEMU_USER_TARGETS",
+            "CPU_FLAGS_X86",
         ];
         for key in KEYS {
             if let Some(val) = lookup(key) {
@@ -282,10 +299,14 @@ pub struct PackageSets {
     pub system: Vec<String>,
     /// `@profile`: EAPI 7+ bare `atom` entries from cascading `packages` (minus `-atom`).
     pub profile: Vec<String>,
-    /// `@selected`: atoms from `/var/lib/portage/world` plus expanded `world_sets`.
+    /// `@selected`: atoms from `/var/lib/portage/world` plus expanded custom `world_sets`.
     pub selected: Vec<String>,
+    /// `@selected-packages`: strictly atoms from `/var/lib/portage/world`.
+    pub selected_packages: Vec<String>,
     /// Set names (without `@`) listed in `/var/lib/portage/world_sets`.
     pub world_sets: Vec<String>,
+    /// Atoms expanded from custom sets listed in `/var/lib/portage/world_sets`.
+    pub world_sets_atoms: Vec<String>,
     /// Entries from `/var/lib/portage/preserved_libs_registry`.
     pub preserved_rebuild: Vec<PreservedLib>,
     /// Non-fatal read error (such as `PermissionDenied`) encountered while
@@ -311,6 +332,8 @@ impl PackageSets {
             .system
             .iter()
             .chain(&self.profile)
+            .chain(&self.selected_packages)
+            .chain(&self.world_sets_atoms)
             .chain(&self.selected)
         {
             if seen.insert(atom.as_str()) {
@@ -328,6 +351,8 @@ pub struct PortageConfig {
     pub config_root: PathBuf,
     /// Target filesystem root (`ROOT`).
     pub root: PathBuf,
+    /// Gentoo Prefix offset (`EPREFIX` / `PORTAGE_OVERRIDE_EPREFIX`, empty when unset).
+    pub eprefix: String,
     /// Default main repository name from `[DEFAULT] main-repo`.
     pub main_repo: String,
     /// Active repositories in priority order (lowest first, highest last).
@@ -385,6 +410,8 @@ pub struct PortageConfig {
     pub emerge_default_opts: Vec<String>,
     /// Sets (`@system`, `@profile`, `@selected`, `@world`, `@preserved-rebuild`).
     pub sets: PackageSets,
+    /// Parsed `<repo>/profiles/updates/*` (`move`/`slotmove`) history.
+    pub updates: RepoUpdates,
     /// Non-fatal diagnostics collected during loading.
     pub warnings: Vec<String>,
 }
@@ -419,11 +446,19 @@ impl PortageConfig {
         // profile's `-*` into the conf layer and wiping parent/pkginternal USE.
         defaults_scope.remove("USE");
         let make_conf = load_make_conf(&opts.config_root, &etc_portage, &defaults_scope)?;
-        let vars = merge_effective_vars(&make_globals, &profiles, &make_conf, &opts.env_overrides);
+        let mut vars =
+            merge_effective_vars(&make_globals, &profiles, &make_conf, &opts.env_overrides);
+        let eprefix = resolve_eprefix(&opts.env_overrides, &vars);
+        if !eprefix.is_empty() {
+            vars.insert("EPREFIX".to_owned(), eprefix.clone());
+        }
+        let eroot = join_eroot(&opts.root, &eprefix);
         let binrepos = load_binrepos_conf(
             opts,
             &etc_portage,
             Path::new("/usr/share/portage/config/binrepos.conf"),
+            &eprefix,
+            &eroot,
             &vars,
             &mut warnings,
         )?;
@@ -431,6 +466,7 @@ impl PortageConfig {
         let mut repo_rules = Vec::new();
         let mut license_groups = BTreeMap::new();
         let mut thirdparty_mirrors = BTreeMap::new();
+        let mut update_entries = Vec::new();
         for repo in &repos {
             repo_rules.push(load_repo_profile_rules(repo)?);
             load_token_map(
@@ -441,7 +477,13 @@ impl PortageConfig {
                 &repo.location.join("profiles/thirdpartymirrors"),
                 &mut thirdparty_mirrors,
             )?;
+            update_entries.extend(RepoUpdates::load_repo_dir(
+                &repo.location.join("profiles/updates"),
+            )?);
         }
+        let updates = RepoUpdates {
+            entries: update_entries,
+        };
 
         let user_package_use = parse_pair_rules(&etc_portage.join("package.use"), true)?;
         let user_package_mask = grab_file(&etc_portage.join("package.mask"), true)?;
@@ -502,7 +544,7 @@ impl PortageConfig {
         let package_provided = collect_package_provided(&profiles);
         let sets = load_sets(
             &opts.config_root,
-            &opts.root,
+            &eroot,
             &etc_portage,
             &repos,
             &profiles,
@@ -512,6 +554,7 @@ impl PortageConfig {
         Ok(Self {
             config_root: opts.config_root.clone(),
             root: opts.root.clone(),
+            eprefix,
             main_repo,
             repos,
             binrepos,
@@ -540,8 +583,20 @@ impl PortageConfig {
             features,
             emerge_default_opts,
             sets,
+            updates,
             warnings,
         })
+    }
+
+    /// Returns effective `EROOT` (`<root>/<eprefix>` when `eprefix` or
+    /// `vars["EPREFIX"]` is non-empty, otherwise `root`).
+    pub fn eroot(&self) -> PathBuf {
+        let eprefix = if !self.eprefix.is_empty() {
+            self.eprefix.as_str()
+        } else {
+            self.vars.get("EPREFIX").map(String::as_str).unwrap_or("")
+        };
+        join_eroot(&self.root, eprefix)
     }
 
     /// Looks up a configured repository by name.
@@ -578,6 +633,33 @@ pub fn load_sync_repos(
 /// Joins a root-relative path (without leading `/`) under `root`.
 pub(crate) fn join_under(root: &Path, rel: &str) -> PathBuf {
     root.join(rel.trim_start_matches('/'))
+}
+
+fn resolve_eprefix(
+    env_overrides: &BTreeMap<String, String>,
+    vars: &BTreeMap<String, String>,
+) -> String {
+    let raw = env_overrides
+        .get("PORTAGE_OVERRIDE_EPREFIX")
+        .or_else(|| env_overrides.get("EPREFIX"))
+        .or_else(|| vars.get("EPREFIX"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn join_eroot(root: &Path, eprefix: &str) -> PathBuf {
+    let trimmed = eprefix.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(trimmed)
+    }
 }
 
 /// Resolves a global Portage config entry under `<config_root>/<rel>`, falling

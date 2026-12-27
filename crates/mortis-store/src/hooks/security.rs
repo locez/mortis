@@ -362,18 +362,21 @@ fn push_components_front(target: &Path, pending: &mut VecDeque<OsString>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissingMode {
+    Error,
+    CreateDirs,
+    StopAtMissing,
+}
+
 /// Walks `path` component by component from `/`, following symlinks up to
 /// [`MAX_SYMLINKS`] hops and verifying every ancestor directory, every symlink
 /// component (`lstat` ownership), and every resolved target + its ancestors
 /// against `policy` (`docs/HOOKS.md` §2.5 rule 1).
-///
-/// When `create_missing_dirs` is `true`, missing directory components are
-/// created with mode `0755` after verifying all existing ancestors and every
-/// component (including the final component) must resolve to a directory.
 fn walk_and_verify_chain(
     path: &Path,
     policy: Option<OwnerPolicy>,
-    create_missing_dirs: bool,
+    missing_mode: MissingMode,
 ) -> Result<(PathBuf, libc::stat), HookSecurityError> {
     if !path.is_absolute() {
         return Err(HookSecurityError::NotAbsolute {
@@ -402,6 +405,7 @@ fn walk_and_verify_chain(
     }
 
     let mut current = PathBuf::from("/");
+    let mut current_st = root_st;
     let mut symlink_hops = 0usize;
 
     while let Some(comp) = pending.pop_front() {
@@ -416,7 +420,15 @@ fn walk_and_verify_chain(
         let next = current.join(&comp);
         let lst = match lstat_raw(&next) {
             Ok(st) => st,
-            Err(e) if create_missing_dirs && e.kind() == ErrorKind::NotFound => {
+            Err(e)
+                if missing_mode == MissingMode::StopAtMissing
+                    && e.kind() == ErrorKind::NotFound =>
+            {
+                return Ok((current, current_st));
+            }
+            Err(e)
+                if missing_mode == MissingMode::CreateDirs && e.kind() == ErrorKind::NotFound =>
+            {
                 match mkdir_0755(&next) {
                     Ok(()) => {}
                     Err(me) if me.kind() == ErrorKind::AlreadyExists => {}
@@ -451,6 +463,7 @@ fn walk_and_verify_chain(
             })?;
             if target.is_absolute() {
                 current = PathBuf::from("/");
+                current_st = root_st;
             }
             push_components_front(&target, &mut pending);
             continue;
@@ -461,7 +474,7 @@ fn walk_and_verify_chain(
         }
 
         if pending.is_empty() {
-            if create_missing_dirs && file_type != libc::S_IFDIR {
+            if missing_mode == MissingMode::CreateDirs && file_type != libc::S_IFDIR {
                 return Err(HookSecurityError::NotADirectory { path: next });
             }
             return Ok((next, lst));
@@ -471,6 +484,7 @@ fn walk_and_verify_chain(
             return Err(HookSecurityError::NotADirectory { path: next });
         }
         current = next;
+        current_st = lst;
     }
 
     // Reached only when a trailing `..` collapsed back to an already-verified dir.
@@ -485,7 +499,7 @@ pub(crate) fn resolve_and_verify_chain(
     path: &Path,
     policy: Option<OwnerPolicy>,
 ) -> Result<(PathBuf, libc::stat), HookSecurityError> {
-    walk_and_verify_chain(path, policy, false)
+    walk_and_verify_chain(path, policy, MissingMode::Error)
 }
 
 fn open_regular_nofollow(
@@ -592,10 +606,22 @@ pub fn verify_root_safe_target(path: &Path) -> Result<PathBuf, HookSecurityError
     Ok(resolved)
 }
 
+/// Verifies that every existing ancestor, symlink component, and resolved
+/// target along `path` satisfies the full §2.5 root security chain (`uid 0`
+/// and `mode & 0o022 == 0`), stopping cleanly if trailing non-existent
+/// components have not been created yet.
+///
+/// Unconditionally enforces root ownership and non-group/world-writable modes;
+/// callers running unprivileged should gate on [`is_effective_root()`].
+pub fn verify_root_safe_ancestry(path: &Path) -> Result<(), HookSecurityError> {
+    walk_and_verify_chain(path, Some(OwnerPolicy::ROOT), MissingMode::StopAtMissing).map(|_| ())
+}
+
 /// Ensures every ancestor directory of `stamp_path` exists safely (creating
 /// missing components with mode `0755` after verifying existing ancestors under
 /// `policy`) and opens/creates the stamp file itself with
-/// `O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC` (`docs/HOOKS.md` §2.5 rule 5).
+/// `O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+/// (`docs/HOOKS.md` §2.5 rule 5).
 pub(crate) fn open_auto_stamp_with_policy(
     stamp_path: &Path,
     policy: Option<OwnerPolicy>,
@@ -616,9 +642,14 @@ pub(crate) fn open_auto_stamp_with_policy(
         });
     };
 
-    let (verified_parent, _) = walk_and_verify_chain(parent, policy, true)?;
+    let (verified_parent, _) = walk_and_verify_chain(parent, policy, MissingMode::CreateDirs)?;
     let leaf = verified_parent.join(file_name);
-    open_regular_nofollow(&leaf, libc::O_WRONLY | libc::O_CREAT, 0o644, policy)
+    open_regular_nofollow(
+        &leaf,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK,
+        0o644,
+        policy,
+    )
 }
 
 #[cfg(test)]
@@ -736,5 +767,47 @@ mod tests {
                 assert_eq!(err.kind(), ErrorKind::InvalidInput, "pgid={bad}");
             }
         }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn auto_stamp_fifo_fails_immediately_with_o_nonblock_and_ancestry_checks_root() {
+        let root: &'static Path = Box::leak(super::super::tmp_dir("fifo-sec").into_boxed_path());
+        let pol = subtree_policy(root);
+
+        let stamp_dir = root.join("cache/hooks");
+        fs::create_dir_all(&stamp_dir).unwrap();
+        fs::set_permissions(root.join("cache"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&stamp_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fifo_path = stamp_dir.join("demo.stamp");
+        let c_fifo = path_to_cstring(&fifo_path).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated and `0o644` is a valid FIFO mode.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+
+        // Opening a readerless FIFO with O_WRONLY | O_NONBLOCK must return ENXIO
+        // immediately (or NotARegularFile if a reader existed), never hanging.
+        let err = open_auto_stamp_with_policy(&fifo_path, Some(pol)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HookSecurityError::Io { .. } | HookSecurityError::NotARegularFile { .. }
+            ),
+            "unexpected FIFO stamp outcome: {err:?}"
+        );
+
+        // verify_root_safe_ancestry rejects relative paths and paths under /tmp
+        // even when the trailing leaf does not exist yet.
+        assert!(matches!(
+            verify_root_safe_ancestry(Path::new("relative/path")),
+            Err(HookSecurityError::NotAbsolute { .. })
+        ));
+        let under_tmp = root.join("nonexistent-dir/zz-mortis");
+        assert!(matches!(
+            verify_root_safe_ancestry(&under_tmp),
+            Err(HookSecurityError::UnsafePermissions { .. } | HookSecurityError::UnsafeOwner { .. })
+        ));
+
+        let _ = fs::remove_dir_all(root);
     }
 }

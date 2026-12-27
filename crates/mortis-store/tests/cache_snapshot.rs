@@ -4,12 +4,12 @@
 
 mod common;
 
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
 
 use common::TempRoot;
 use mortis_pms::{Cpn, Cpv};
@@ -137,12 +137,15 @@ impl SnapshotFixture {
         files.into_iter().next().unwrap()
     }
 
+    /// Path to the sample `openssl` `md5-cache` entry.
+    fn openssl_cache_path(&self) -> PathBuf {
+        self.repo_dir
+            .join("metadata/md5-cache/dev-libs/openssl-3.4.0-r1")
+    }
+
     /// Rewrites an existing `md5-cache` file in-place without changing the
     /// category directory `mtime` (or `timestamp.chk` / `layout.conf` / `.git`).
-    ///
-    /// A snapshot hit therefore still observes the old description, whereas a
-    /// snapshot miss or invalidation immediately observes `new_desc`.
-    fn probe_in_place_description(&self, new_desc: &str) {
+    fn rewrite_openssl_description(&self, new_desc: &str) {
         let updated = SAMPLE_OPENSSL_V1.replace(
             "DESCRIPTION=Original cached description",
             &format!("DESCRIPTION={new_desc}"),
@@ -151,6 +154,20 @@ impl SnapshotFixture {
             "repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0-r1",
             &updated,
         );
+    }
+
+    /// Runs `f` with `openssl-3.4.0-r1` set to mode `0o000` (so `stat` still
+    /// succeeds with identical `(mtime, size, ino)` for a snapshot hit, while
+    /// any live `md5-cache` file read fails with `EACCES`).
+    fn with_unreadable_openssl<T>(&self, f: impl FnOnce() -> T) -> T {
+        let path = self.openssl_cache_path();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+        match res {
+            Ok(v) => v,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     fn openssl_desc(idx: &RepoIndex) -> String {
@@ -162,15 +179,35 @@ impl SnapshotFixture {
     }
 }
 
-fn dir_mtime(dir: &Path) -> (i64, i64) {
-    let meta = fs::metadata(dir).unwrap();
-    (meta.mtime(), meta.mtime_nsec())
+fn file_ino(path: &Path) -> u64 {
+    fs::metadata(path).unwrap().ino()
 }
 
-/// Sleeps past Linux's coarse filesystem mtime tick (~1-10ms) before mutating
-/// a directory so the kernel records a strictly newer directory `mtime`.
-fn wait_for_mtime_tick() {
-    thread::sleep(Duration::from_millis(20));
+/// Deterministically sets `mtime` on a file or directory using `utimensat`
+/// without any wall-clock `thread::sleep`.
+#[allow(unsafe_code)]
+fn set_mtime_secs(path: &Path, secs: i64) {
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: secs as libc::time_t,
+            tv_nsec: 0,
+        },
+    ];
+    // SAFETY: `c_path` is a valid NUL-terminated path and `times` is an
+    // initialized 2-element `timespec` array as required by POSIX `utimensat`.
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
 }
 
 #[test]
@@ -212,14 +249,17 @@ fn cold_scan_writes_snapshot_and_warm_hit_is_exact_match() {
         assert_eq!(warm.find(&pkg.cpv, Some(&pkg.repo)), Some(pkg));
     }
 
-    // Prove the warm load actually read from the snapshot (not md5-cache files).
-    fx.probe_in_place_description("Edited in place");
-    let hit = load_repos(&cfg).unwrap();
+    // Prove the warm load actually read from the snapshot (never opening md5-cache files).
+    let snap = fx.single_snapshot();
+    let ino_before = file_ino(&snap);
+    let hit = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(hit.warnings.is_empty(), "{:?}", hit.warnings);
     assert_eq!(
         SnapshotFixture::openssl_desc(&hit),
         "Original cached description",
         "warm load must hit the snapshot without re-scanning md5-cache"
     );
+    assert_eq!(file_ino(&snap), ino_before);
     assert_eq!(hit.uncached_len(), 1, "uncached overlay must remain live");
 }
 
@@ -232,41 +272,33 @@ fn invalidates_on_timestamp_chk_and_layout_conf_changes() {
     let cfg = fx.config();
 
     let _ = load_repos(&cfg).unwrap();
-    let _ = fx.single_snapshot();
+    let snap = fx.single_snapshot();
+    let ino0 = file_ino(&snap);
 
-    // 1. Edit metadata/timestamp.chk -> must invalidate snapshot.
-    fx.probe_in_place_description("After timestamp update");
+    // 1. Edit metadata/timestamp.chk -> must invalidate and rewrite snapshot.
+    let hit0 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
     assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
+        SnapshotFixture::openssl_desc(&hit0),
         "Original cached description"
     );
+    assert_eq!(file_ino(&snap), ino0);
+
     fx.tmp.write(
         "repos/primary/metadata/timestamp.chk",
         "Sat, 26 Dec 2026 13:00:00 +0000\n",
     );
-    let after_ts = load_repos(&cfg).unwrap();
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&after_ts),
-        "After timestamp update",
-        "timestamp.chk update must invalidate snapshot"
-    );
+    let _ = load_repos(&cfg).unwrap();
+    let ino1 = file_ino(&snap);
+    assert_ne!(ino1, ino0, "timestamp.chk update must invalidate snapshot");
 
     // 2. Edit metadata/layout.conf (same byte length, even within same tick) -> must invalidate.
-    fx.probe_in_place_description("After layout update");
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "After timestamp update"
-    );
     fx.tmp.write(
         "repos/primary/metadata/layout.conf",
         "masters =\nthin-manifests = false\n",
     );
-    let after_layout = load_repos(&cfg).unwrap();
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&after_layout),
-        "After layout update",
-        "layout.conf change must invalidate snapshot"
-    );
+    let _ = load_repos(&cfg).unwrap();
+    let ino2 = file_ino(&snap);
+    assert_ne!(ino2, ino1, "layout.conf change must invalidate snapshot");
 }
 
 #[test]
@@ -284,21 +316,23 @@ fn invalidates_on_git_loose_ref_packed_refs_and_detached_head() {
     let cfg = fx.config();
 
     let _ = load_repos(&cfg).unwrap();
-    fx.probe_in_place_description("After loose ref advance");
+    let snap = fx.single_snapshot();
+    let ino0 = file_ino(&snap);
+    let hit0 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
     assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
+        SnapshotFixture::openssl_desc(&hit0),
         "Original cached description"
     );
+    assert_eq!(file_ino(&snap), ino0);
 
     // 1. Advance loose `.git/refs/heads/main` commit.
     fx.tmp.write(
         "repos/primary/.git/refs/heads/main",
         "2222222222222222222222222222222222222222\n",
     );
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "After loose ref advance"
-    );
+    let _ = load_repos(&cfg).unwrap();
+    let ino1 = file_ino(&snap);
+    assert_ne!(ino1, ino0, "loose ref advance must invalidate snapshot");
 
     // 2. Switch to packed ref (remove loose ref, add `.git/packed-refs`).
     fs::remove_file(fx.repo_dir.join(".git/refs/heads/main")).unwrap();
@@ -307,18 +341,14 @@ fn invalidates_on_git_loose_ref_packed_refs_and_detached_head() {
         "# pack-refs with: peeled fully-peeled sorted\n\
          2222222222222222222222222222222222222222 refs/heads/main\n",
     );
-    fx.probe_in_place_description("After packing refs");
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "After packing refs"
-    );
+    let _ = load_repos(&cfg).unwrap();
+    let ino2 = file_ino(&snap);
+    assert_ne!(ino2, ino1, "packing refs must invalidate snapshot");
 
     // Confirm packed-refs state hits snapshot when unchanged.
-    fx.probe_in_place_description("After packed-refs commit advance");
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "After packing refs"
-    );
+    let hit_packed = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(hit_packed.warnings.is_empty());
+    assert_eq!(file_ino(&snap), ino2);
 
     // 3. Advance commit inside `.git/packed-refs` (same byte size!).
     fx.tmp.write(
@@ -326,21 +356,18 @@ fn invalidates_on_git_loose_ref_packed_refs_and_detached_head() {
         "# pack-refs with: peeled fully-peeled sorted\n\
          3333333333333333333333333333333333333333 refs/heads/main\n",
     );
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "After packed-refs commit advance"
-    );
+    let _ = load_repos(&cfg).unwrap();
+    let ino3 = file_ino(&snap);
+    assert_ne!(ino3, ino2, "packed-refs advance must invalidate snapshot");
 
     // 4. Detached HEAD commit advance.
     fx.tmp.write(
         "repos/primary/.git/HEAD",
         "4444444444444444444444444444444444444444\n",
     );
-    fx.probe_in_place_description("After detached HEAD");
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "After detached HEAD"
-    );
+    let _ = load_repos(&cfg).unwrap();
+    let ino4 = file_ino(&snap);
+    assert_ne!(ino4, ino3, "detached HEAD advance must invalidate snapshot");
 }
 
 #[test]
@@ -350,27 +377,16 @@ fn invalidates_on_category_dir_add_delete_and_repo_root_change() {
     }
     let fx = SnapshotFixture::new("cat-mtime");
     let cfg = fx.config();
-    let dev_libs_dir = fx.repo_dir.join("metadata/md5-cache/dev-libs");
 
     let initial = load_repos(&cfg).unwrap();
     assert_eq!(initial.len(), 2);
+    let snap = fx.single_snapshot();
 
     // 1. Add a new ebuild cache entry inside `metadata/md5-cache/dev-libs/`.
-    let before_add = dir_mtime(&dev_libs_dir);
-    wait_for_mtime_tick();
     let extra = fx.tmp.write(
         "repos/primary/metadata/md5-cache/dev-libs/zlib-1.3.1",
         "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n",
     );
-    if dir_mtime(&dev_libs_dir) == before_add {
-        // Fallback for coarse 1-second filesystems.
-        thread::sleep(Duration::from_millis(1100));
-        let _ = fs::remove_file(&extra);
-        fx.tmp.write(
-            "repos/primary/metadata/md5-cache/dev-libs/zlib-1.3.1",
-            "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n",
-        );
-    }
     let after_add = load_repos(&cfg).unwrap();
     assert_eq!(after_add.len(), 3);
     assert!(
@@ -380,15 +396,7 @@ fn invalidates_on_category_dir_add_delete_and_repo_root_change() {
     );
 
     // 2. Delete the file inside `metadata/md5-cache/dev-libs/`.
-    let before_del = dir_mtime(&dev_libs_dir);
-    wait_for_mtime_tick();
     fs::remove_file(&extra).unwrap();
-    if dir_mtime(&dev_libs_dir) == before_del {
-        thread::sleep(Duration::from_millis(1100));
-        let marker = dev_libs_dir.join(".tick");
-        fs::write(&marker, b"").unwrap();
-        fs::remove_file(&marker).unwrap();
-    }
     let after_del = load_repos(&cfg).unwrap();
     assert_eq!(after_del.len(), 2);
     assert!(
@@ -398,21 +406,14 @@ fn invalidates_on_category_dir_add_delete_and_repo_root_change() {
     );
 
     // 3. New directory added directly under repo root catches repo_root_dir mtime.
-    fx.probe_in_place_description("After repo root dir added");
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "Original cached description"
-    );
-    let before_root = dir_mtime(&fx.repo_dir);
-    wait_for_mtime_tick();
+    let ino_before = file_ino(&snap);
     fs::create_dir_all(fx.repo_dir.join("net-misc")).unwrap();
-    if dir_mtime(&fx.repo_dir) == before_root {
-        thread::sleep(Duration::from_millis(1100));
-        fs::create_dir_all(fx.repo_dir.join("net-misc-2")).unwrap();
-    }
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "After repo root dir added"
+    set_mtime_secs(&fx.repo_dir, 1_800_000_000);
+    let _ = load_repos(&cfg).unwrap();
+    assert_ne!(
+        file_ino(&snap),
+        ino_before,
+        "repo root dir change must invalidate snapshot"
     );
 }
 
@@ -524,18 +525,19 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
     assert_eq!(layout.version, 1);
 
     // Case 1: Truncated snapshot silently falls back to full scan and heals.
-    fx.probe_in_place_description("Healed after truncation");
     fs::write(&snap, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
+    let ino_trunc = file_ino(&snap);
     let healed1 = load_repos(&cfg).unwrap();
     assert_eq!(
         SnapshotFixture::openssl_desc(&healed1),
-        "Healed after truncation"
+        "Original cached description"
     );
-    // Subsequent load hits the healed snapshot.
-    fx.probe_in_place_description("Probe after heal 1");
+    assert_ne!(file_ino(&snap), ino_trunc);
+    // Subsequent load hits the healed snapshot without touching disk.
+    let hit1 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
     assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
-        "Healed after truncation"
+        SnapshotFixture::openssl_desc(&hit1),
+        "Original cached description"
     );
 
     // Case 2: Unsupported snapshot version (`version = 99`) is rejected cleanly and healed to `1`.
@@ -543,11 +545,9 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
     unsupported_blob.extend_from_slice(&99u32.to_le_bytes());
     unsupported_blob.extend_from_slice(&[0u8; 160]);
     fs::write(&snap, &unsupported_blob).unwrap();
-    let healed_ver = load_repos(&cfg).unwrap();
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&healed_ver),
-        "Probe after heal 1"
-    );
+    let ino_ver = file_ino(&snap);
+    let _ = load_repos(&cfg).unwrap();
+    assert_ne!(file_ino(&snap), ino_ver);
     assert_eq!(parse_snapshot_layout(&fs::read(&snap).unwrap()).version, 1);
 
     // Case 3: Single bit-flip in EACH distinct snapshot section (header, meta, hot TOC,
@@ -561,8 +561,6 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
         ("cold_chunk", 0),
     ];
     for (label, fixed_off) in cases {
-        let probe = format!("Healed after {label} flip");
-        fx.probe_in_place_description(&probe);
         let mut bytes = fs::read(&snap).unwrap();
         let cur = parse_snapshot_layout(&bytes);
         let flip_pos = match label {
@@ -576,22 +574,28 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
         };
         bytes[flip_pos] ^= 0x01;
         fs::write(&snap, &bytes).unwrap();
+        let ino_bad = file_ino(&snap);
         let healed = load_repos(&cfg).unwrap();
         assert_eq!(
             SnapshotFixture::openssl_desc(&healed),
-            probe,
+            "Original cached description"
+        );
+        assert_ne!(
+            file_ino(&snap),
+            ino_bad,
             "bit-flip in {label} (offset {flip_pos}) must fallback and heal"
         );
     }
 
     // Case 4: Bad magic bytes fall back and heal.
-    fx.probe_in_place_description("Healed after bad magic");
     fs::write(&snap, b"NOPE\x01\x00\x00\x00garbage").unwrap();
+    let ino_magic = file_ino(&snap);
     let healed4 = load_repos(&cfg).unwrap();
     assert_eq!(
         SnapshotFixture::openssl_desc(&healed4),
-        "Healed after bad magic"
+        "Original cached description"
     );
+    assert_ne!(file_ino(&snap), ino_magic);
 }
 
 #[test]
@@ -696,32 +700,39 @@ fn multi_chunk_snapshot_full_summary_and_query_match_fresh_and_skip_cold_chunks(
     //   (never reads Cold Chunk 0!).
     // - `load_repos_for_query` for `app-misc/hello` (Chunk 0) catches the bad
     //   cold chunk checksum, falls back to fresh scan, and self-heals!
-    fx.probe_in_place_description("Live edit hidden during hit");
     let mut bytes = fs::read(&snap).unwrap();
+    let orig_byte = bytes[layout.first_cold_chunk_off];
     bytes[layout.first_cold_chunk_off] ^= 0x40;
     fs::write(&snap, &bytes).unwrap();
+    let ino_corrupt = file_ino(&snap);
 
-    let sum_hit = load_repos_summary(&cfg).unwrap();
+    let (sum_hit, last_chunk_hit) = fx.with_unreadable_openssl(|| {
+        let sum = load_repos_summary(&cfg).unwrap();
+        let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
+        let q = load_repos_for_query(&cfg, Some(&ssl_cpn), None).unwrap();
+        (sum, q)
+    });
+    assert!(sum_hit.warnings.is_empty());
     assert_eq!(
         SnapshotFixture::openssl_desc(&sum_hit),
         "Original cached description",
         "load_repos_summary must never read cold chunks"
     );
-    let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
-    let last_chunk_hit = load_repos_for_query(&cfg, Some(&ssl_cpn), None).unwrap();
+    assert!(last_chunk_hit.index.warnings.is_empty());
     assert_eq!(
         SnapshotFixture::openssl_desc(&last_chunk_hit.index),
         "Original cached description",
         "load_repos_for_query must not read unrelated cold chunks"
     );
+    assert_eq!(file_ino(&snap), ino_corrupt);
+
     let hello_cpn: Cpn = "app-misc/hello".parse().unwrap();
     let healed_q = load_repos_for_query(&cfg, Some(&hello_cpn), None).unwrap();
     assert_eq!(healed_q.index.len(), 1);
-    // Self-healed snapshot now carries the live openssl description!
-    let post_heal = load_repos(&cfg).unwrap();
+    assert_ne!(file_ino(&snap), ino_corrupt, "cold chunk 0 must self-heal");
     assert_eq!(
-        SnapshotFixture::openssl_desc(&post_heal),
-        "Live edit hidden during hit"
+        fs::read(&snap).unwrap()[layout.first_cold_chunk_off],
+        orig_byte
     );
 }
 
@@ -737,8 +748,8 @@ fn summary_and_query_cold_misses_populate_snapshot() {
     let cold_sum = load_repos_summary(&cfg1).unwrap();
     assert_eq!(cold_sum.len(), 2);
     let _ = fx1.single_snapshot();
-    fx1.probe_in_place_description("Edited after cold summary");
-    let warm_sum = load_repos_summary(&cfg1).unwrap();
+    let warm_sum = fx1.with_unreadable_openssl(|| load_repos_summary(&cfg1).unwrap());
+    assert!(warm_sum.warnings.is_empty());
     assert_eq!(
         SnapshotFixture::openssl_desc(&warm_sum),
         "Original cached description"
@@ -750,7 +761,8 @@ fn summary_and_query_cold_misses_populate_snapshot() {
     let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
     let cold_q = load_repos_for_query(&cfg2, Some(&ssl_cpn), None).unwrap();
     let _ = fx2.single_snapshot();
-    let warm_q = load_repos_for_query(&cfg2, Some(&ssl_cpn), None).unwrap();
+    let warm_q =
+        fx2.with_unreadable_openssl(|| load_repos_for_query(&cfg2, Some(&ssl_cpn), None).unwrap());
     assert_eq!(warm_q, cold_q);
     assert_eq!(warm_q.index.len(), 1);
     assert_eq!(warm_q.all_cpns.len(), 2);
@@ -781,18 +793,15 @@ fn readonly_cache_dir_allows_unprivileged_reads_and_skips_writes() {
     fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
     // Unprivileged user hits the pre-warmed snapshot without needing write access.
-    fx.probe_in_place_description("Live edit under ro cache");
-    let hit_ro = load_repos(&cfg).unwrap();
+    let hit_ro = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(hit_ro.warnings.is_empty());
     assert_eq!(
         SnapshotFixture::openssl_desc(&hit_ro),
         "Original cached description"
     );
 
     // When fingerprint invalidates under read-only cache dir, load falls back cleanly without error.
-    fx.tmp.write(
-        "repos/primary/metadata/timestamp.chk",
-        "Sat, 26 Dec 2026 14:00:00 +0000\n",
-    );
+    fx.rewrite_openssl_description("Live edit under ro cache");
     let fallback_ro = load_repos(&cfg).unwrap();
     assert_eq!(
         SnapshotFixture::openssl_desc(&fallback_ro),
@@ -820,17 +829,26 @@ fn symlinked_snapshot_file_is_ignored() {
     let external_before = fs::read(&external).unwrap();
     symlink(&external, &snap).unwrap();
 
-    // Edit in-place without invalidating fingerprint: if the symlink were followed,
-    // load_repos would return "Original cached description".
-    fx.probe_in_place_description("Bypassed symlinked snapshot");
-    let loaded = load_repos(&cfg).unwrap();
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&loaded),
-        "Bypassed symlinked snapshot",
+    // With openssl unreadable, following the symlinked snapshot would have returned
+    // "Original cached description" with zero warnings; ignoring it attempts a live read.
+    let miss = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(
+        !miss.warnings.is_empty(),
         "symlinked snapshot file must be ignored"
     );
 
-    // Atomic rename on write must never follow the symlink into `external`.
+    // Next live load replaces the symlink atomically without modifying `external`.
+    let loaded = load_repos(&cfg).unwrap();
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&loaded),
+        "Original cached description"
+    );
+    assert!(
+        !fs::symlink_metadata(&snap)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(fs::read(&external).unwrap(), external_before);
 }
 
@@ -846,10 +864,11 @@ fn env_opt_out_bypasses_reading_and_writing_snapshots() {
     let snap = fx.single_snapshot();
     let snap_before = fs::read(&snap).unwrap();
 
-    // Mutate in-place so a snapshot hit would return the old description.
-    fx.probe_in_place_description("Live edit bypassed cached snapshot");
+    // Verify parent hits the snapshot without touching disk.
+    let hit = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(hit.warnings.is_empty());
     assert_eq!(
-        SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
+        SnapshotFixture::openssl_desc(&hit),
         "Original cached description"
     );
 
@@ -890,7 +909,7 @@ fn env_opt_out_child() {
     assert!(!warm_repo_snapshot(&fx.tmp.0, &fx.repo).unwrap());
     assert!(fx.snapshot_files().is_empty());
 
-    // 2. Existing snapshot from parent must be bypassed on read.
+    // 2. Existing snapshot from parent must be bypassed on read (reading live disk).
     let prewarmed_root = PathBuf::from(std::env::var_os("MORTIS_TEST_PREWARMED_ROOT").unwrap());
     let pre_cfg = PortageConfig {
         config_root: prewarmed_root.clone(),
@@ -903,10 +922,14 @@ fn env_opt_out_child() {
         }],
         ..Default::default()
     };
+    let openssl_path =
+        prewarmed_root.join("repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0-r1");
+    fs::set_permissions(&openssl_path, fs::Permissions::from_mode(0o000)).unwrap();
     let loaded = load_repos(&pre_cfg).unwrap();
-    assert_eq!(
-        SnapshotFixture::openssl_desc(&loaded),
-        "Live edit bypassed cached snapshot"
+    fs::set_permissions(&openssl_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !loaded.warnings.is_empty(),
+        "MORTIS_NO_REPO_CACHE=1 must read live md5-cache instead of prewarmed snapshot"
     );
 }
 
@@ -923,17 +946,18 @@ fn warm_repo_snapshot_populates_cached_repo_and_skips_uncached_overlay() {
     assert!(warm_repo_snapshot(&fx.tmp.0, &fx.repo).unwrap());
     let _snap = fx.single_snapshot();
 
-    // Subsequent load_repos hits the warmed snapshot directly.
-    fx.probe_in_place_description("Edited after warm");
-    let loaded = load_repos(&cfg).unwrap();
+    // Subsequent load_repos hits the warmed snapshot directly without reading disk.
+    let loaded = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(loaded.warnings.is_empty());
     assert_eq!(
         SnapshotFixture::openssl_desc(&loaded),
         "Original cached description"
     );
 
-    // Calling warm_repo_snapshot again refreshes the snapshot with the live disk content.
+    // In-place edit invalidates immediately, and warm_repo_snapshot refreshes it.
+    fx.rewrite_openssl_description("Edited after warm");
     assert!(warm_repo_snapshot(&fx.tmp.0, &fx.repo).unwrap());
-    let refreshed = load_repos(&cfg).unwrap();
+    let refreshed = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
     assert_eq!(
         SnapshotFixture::openssl_desc(&refreshed),
         "Edited after warm"

@@ -175,15 +175,7 @@ pub fn is_path_writable(path: &Path) -> bool {
 /// Gid of group `portage` from `/etc/group` (Portage `portage_gid`).
 fn portage_gid() -> Option<u32> {
     static GID: OnceLock<Option<u32>> = OnceLock::new();
-    *GID.get_or_init(|| {
-        let groups = std::fs::read_to_string("/etc/group").ok()?;
-        groups.lines().find_map(|line| {
-            let mut fields = line.split(':');
-            (fields.next()? == "portage")
-                .then(|| fields.nth(1)?.parse().ok())
-                .flatten()
-        })
-    })
+    *GID.get_or_init(|| crate::user_db::lookup_gid(Path::new("/"), "portage"))
 }
 
 #[cfg(test)]

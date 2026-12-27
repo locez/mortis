@@ -343,6 +343,8 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         &opts,
         &etc_portage,
         &host_binrepos_conf,
+        "",
+        &opts.root,
         &BTreeMap::new(),
         &mut warnings,
     )
@@ -377,6 +379,8 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         &opts,
         &etc_portage,
         &host_binrepos_conf,
+        "",
+        &opts.root,
         &BTreeMap::new(),
         &mut warnings,
     )
@@ -607,4 +611,239 @@ fn parse_logical_lines_strips_comments_and_normalizes_whitespace() {
             vec!["cat/pkg2".to_owned(), "foo#kept".to_owned()],
         ]
     );
+}
+
+#[test]
+fn shell_parser_handles_utf8_escapes_midword_hashes_and_json_surrogates() {
+    let vars = parse::parse_shell_vars(
+        concat!(
+            "UTF8_ESC=\\é\n",
+            "EMOJI_ESC=\\😀tail\n",
+            "URL=https://example.org/a/b#frag\n",
+            "URL_COMMENT=https://example.org/a#frag # trailing comment\n",
+            "QUOTED_HASH=\"a\"#b\n",
+            "EMPTY_HASH=# whole value commented\n",
+        ),
+        &BTreeMap::new(),
+    );
+    assert_eq!(vars["UTF8_ESC"], "é");
+    assert_eq!(vars["EMOJI_ESC"], "😀tail");
+    assert_eq!(vars["URL"], "https://example.org/a/b#frag");
+    assert_eq!(vars["URL_COMMENT"], "https://example.org/a#frag");
+    assert_eq!(vars["QUOTED_HASH"], "a#b");
+    assert_eq!(vars["EMPTY_HASH"], "");
+
+    // UTF-16 surrogate pair `\uD83D\uDE00` decodes to U+1F600 (`😀`), while
+    // unpaired surrogates are rejected cleanly.
+    let json = r#"{"dev-libs/foo:0": ["dev-libs/foo-1.0", "1", ["/usr/lib/\uD83D\uDE00/caf\u00e9/libé.so"]]}"#;
+    let parsed = parse::parse_preserved_libs_json(json).unwrap();
+    assert_eq!(parsed[0].paths, vec!["/usr/lib/😀/café/libé.so"]);
+
+    assert!(parse::parse_preserved_libs_json(r#"{"k": ["a", "1", ["\uD83D"]]}"#).is_err());
+    assert!(parse::parse_preserved_libs_json(r#"{"k": ["a", "1", ["\uDE00"]]}"#).is_err());
+}
+
+#[test]
+fn profile_set_eapi5_diamond_inheritance_user_parent_make_defaults_dir_and_sets() {
+    let tmp = TempRoot::new("profile-fixes");
+    let gentoo = tmp.0.join("repos/gentoo");
+    tmp.write(
+        "etc/portage/repos.conf",
+        &format!("[gentoo]\nlocation = {}\n", gentoo.display()),
+    );
+    tmp.write(
+        "repos/gentoo/metadata/layout.conf",
+        "masters =\nprofile-formats = portage-2 profile-set\n",
+    );
+
+    // Diamond DAG: leaf -> left, right; left -> shared; right -> shared.
+    // `shared` sets EAPI 5 + bare package atom (must populate @profile via profile-formats!)
+    // and USE="diamond_flag"; `left` disables it; `right` inherits `shared` again!
+    tmp.write("repos/gentoo/profiles/shared/eapi", "5\n");
+    tmp.write(
+        "repos/gentoo/profiles/shared/packages",
+        "*sys-apps/base\napp-misc/eapi5-prof-pkg\n",
+    );
+    tmp.write(
+        "repos/gentoo/profiles/shared/make.defaults/01-base",
+        "USE=\"a diamond_flag\"\n",
+    );
+    tmp.write(
+        "repos/gentoo/profiles/shared/make.defaults/02-extra",
+        "USE=\"${USE} b\"\n",
+    );
+
+    tmp.write("repos/gentoo/profiles/left/parent", "../shared\n");
+    tmp.write(
+        "repos/gentoo/profiles/left/make.defaults",
+        "USE=\"-diamond_flag\"\n",
+    );
+    tmp.write("repos/gentoo/profiles/right/parent", "../shared\n");
+    tmp.write("repos/gentoo/profiles/leaf/parent", "../left\n../right\n");
+    std::os::unix::fs::symlink(
+        gentoo.join("profiles/leaf"),
+        tmp.0.join("etc/portage/make.profile"),
+    )
+    .unwrap();
+
+    // `/etc/portage/profile/parent` must be honored via `visit_profile`.
+    tmp.write("repos/gentoo/profiles/user-parent/eapi", "8\n");
+    tmp.write(
+        "repos/gentoo/profiles/user-parent/packages",
+        "app-misc/from-user-parent\n",
+    );
+    tmp.write("etc/portage/profile/parent", "gentoo:user-parent\n");
+
+    // `profiles/updates` loaded automatically into `cfg.updates`.
+    tmp.write(
+        "repos/gentoo/profiles/updates/1Q-2026",
+        "move dev-libs/legacy dev-libs/modern\n",
+    );
+
+    // Separate `selected_packages` (/var/lib/portage/world) vs `world_sets_atoms`
+    // (recursively expanded custom sets, no raw `@nested` leaking into atoms).
+    tmp.write(
+        "etc/portage/sets/top",
+        "app-misc/top-pkg\n@nested\n@missing\n",
+    );
+    tmp.write("etc/portage/sets/nested", "app-misc/nested-pkg\n@top\n");
+    tmp.write("var/lib/portage/world", "app-misc/world-only\n");
+    tmp.write("var/lib/portage/world_sets", "@top\n");
+
+    let cfg = PortageConfig::load(&LoadOptions {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Diamond parent `shared` must appear twice in DFS order:
+    // [shared, left, shared, right, leaf, user-parent, /etc/portage/profile].
+    let names: Vec<String> = cfg
+        .profiles
+        .iter()
+        .map(|p| p.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "shared",
+            "left",
+            "shared",
+            "right",
+            "leaf",
+            "user-parent",
+            "profile"
+        ]
+    );
+    // `make.defaults/` directory preserved `a` across `01-base` -> `02-extra`.
+    assert_eq!(cfg.profiles[0].make_defaults["USE"], "a diamond_flag b");
+
+    // EAPI 5 profile populated `@profile` because repo has `profile-formats = profile-set`.
+    assert_eq!(
+        cfg.sets.profile,
+        vec!["app-misc/eapi5-prof-pkg", "app-misc/from-user-parent"]
+    );
+    // `selected_packages` is strictly `/var/lib/portage/world`; `world_sets_atoms`
+    // has recursively expanded custom sets with no `@...` strings leaking in.
+    assert_eq!(cfg.sets.selected_packages, vec!["app-misc/world-only"]);
+    assert_eq!(
+        cfg.sets.world_sets_atoms,
+        vec!["app-misc/top-pkg", "app-misc/nested-pkg"]
+    );
+    assert_eq!(
+        cfg.sets.selected,
+        vec![
+            "app-misc/world-only",
+            "app-misc/top-pkg",
+            "app-misc/nested-pkg"
+        ]
+    );
+    assert_eq!(
+        cfg.updates
+            .rewrite_cpn(&"dev-libs/legacy".parse().unwrap())
+            .to_string(),
+        "dev-libs/modern"
+    );
+}
+
+#[test]
+fn eprefix_env_overrides_and_portage_repositories_unification() {
+    let tmp = TempRoot::new("eprefix");
+    let repo_dir = tmp.0.join("env-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    tmp.write(
+        "opt/pfx/var/lib/portage/world",
+        "app-misc/prefix-world-pkg\n",
+    );
+    tmp.write(
+        "etc/portage/binrepos.conf",
+        "[remote]\nsync-uri = https://bin.example/pfx/\nlocation = %(EROOT)s/custom%(EPREFIX)s/cache\n[def]\nsync-uri = https://bin.example/def/\n",
+    );
+
+    let repos_ini = format!(
+        "[DEFAULT]\nmain-repo = envrepo\n[envrepo]\nlocation = {}\n",
+        repo_dir.display()
+    );
+    let env = BTreeMap::from([
+        ("EPREFIX", "/ignored-when-override-set"),
+        ("PORTAGE_OVERRIDE_EPREFIX", "/opt/pfx/"),
+        ("PORTAGE_REPOSITORIES", repos_ini.as_str()),
+        ("PYTHON_TARGETS", "python3_13"),
+        ("PYTHON_SINGLE_TARGET", "python3_13"),
+        ("VIDEO_CARDS", "amdgpu"),
+        ("ABI_X86", "64 32"),
+        ("L10N", "en"),
+        ("LUA_TARGETS", "lua5-4"),
+        ("LUA_SINGLE_TARGET", "lua5-4"),
+        ("RUBY_TARGETS", "ruby33"),
+        ("QEMU_SOFTMMU_TARGETS", "x86_64"),
+        ("QEMU_USER_TARGETS", "aarch64"),
+        ("CPU_FLAGS_X86", "avx2"),
+        ("ALLOW_TEST", "network"),
+    ]);
+    let mut opts = LoadOptions {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    }
+    .with_env_lookup(|k| env.get(k).map(|v| (*v).to_owned()));
+    assert_eq!(opts.env_overrides["PYTHON_TARGETS"], "python3_13");
+    assert_eq!(opts.env_overrides["VIDEO_CARDS"], "amdgpu");
+    assert_eq!(opts.env_overrides["CPU_FLAGS_X86"], "avx2");
+    assert_eq!(opts.env_overrides["ALLOW_TEST"], "network");
+
+    let cfg = PortageConfig::load(&opts).unwrap();
+    assert_eq!(cfg.eprefix, "/opt/pfx");
+    assert_eq!(cfg.eroot(), tmp.0.join("opt/pfx"));
+    assert_eq!(cfg.main_repo, "envrepo");
+    assert_eq!(cfg.repos.len(), 1);
+    assert_eq!(
+        cfg.sets.selected_packages,
+        vec!["app-misc/prefix-world-pkg"]
+    );
+
+    let by_name: BTreeMap<&str, &BinrepoConfig> =
+        cfg.binrepos.iter().map(|b| (b.name.as_str(), b)).collect();
+    assert_eq!(
+        by_name["remote"].location.as_deref(),
+        Some(
+            PathBuf::from(format!(
+                "{}/custom/opt/pfx/cache",
+                tmp.0.join("opt/pfx").display()
+            ))
+            .as_path()
+        )
+    );
+    assert_eq!(
+        by_name["def"].location.as_deref(),
+        Some(tmp.0.join("opt/pfx/var/cache/binhost/def").as_path())
+    );
+
+    // Clearing override falls back to EPREFIX.
+    opts.env_overrides.remove("PORTAGE_OVERRIDE_EPREFIX");
+    opts.env_overrides.insert("EPREFIX".into(), "/alt".into());
+    let cfg2 = PortageConfig::load(&opts).unwrap();
+    assert_eq!(cfg2.eprefix, "/alt");
+    assert_eq!(cfg2.eroot(), tmp.0.join("alt"));
 }

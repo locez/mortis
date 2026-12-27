@@ -25,7 +25,7 @@ pub use scan::parse_md5_cache_entry;
 
 use scan::{
     CategoryWork, RepoCacheRoot, ScanMode, list_subdirs, lookup_vdb_query, resolve_dep_cache_roots,
-    run_parallel_scan,
+    resolve_eclass_dirs, run_parallel_scan,
 };
 
 /// Metadata of a single ebuild loaded from `md5-cache`, `/var/cache/edb/dep`,
@@ -416,7 +416,8 @@ fn load_repos_inner(
             ));
             continue;
         }
-        let dep_cache_roots = resolve_dep_cache_roots(&config.root, repo);
+        let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         let cats = list_subdirs(&repo.location, true)?;
         for (category, cat_dir) in cats {
             work.push(CategoryWork {
@@ -427,6 +428,7 @@ fn load_repos_inner(
                     repo_location: repo.location.clone(),
                     cat_dir,
                     dep_cache_roots: dep_cache_roots.clone(),
+                    eclass_dirs: eclass_dirs.clone(),
                 },
             });
         }
@@ -637,6 +639,7 @@ pub fn load_repo_pkgs_for_vdb(
         return HashMap::new();
     }
 
+    let eroot = config.eroot();
     let repo_map: HashMap<&str, (&RepoConfig, RepoCacheRoot)> = config
         .repos
         .iter()
@@ -645,8 +648,11 @@ pub fn load_repo_pkgs_for_vdb(
             let root = if md5.is_dir() {
                 RepoCacheRoot::Md5Cache(md5)
             } else if repo.location.is_dir() {
-                let dep = resolve_dep_cache_roots(&config.root, repo);
-                (!dep.is_empty()).then_some(RepoCacheRoot::DepCache(dep))?
+                let dep = resolve_dep_cache_roots(&eroot, repo);
+                (!dep.is_empty()).then(|| RepoCacheRoot::DepCache {
+                    roots: dep,
+                    eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
+                })?
             } else {
                 return None;
             };
@@ -671,8 +677,11 @@ pub fn load_repo_pkgs_for_vdb(
             let base = chunk_idx * chunk_size;
             let repo_map = &repo_map;
             s.spawn(move || {
+                let mut eclass_md5_cache = HashMap::new();
                 for (offset, (cpv, repo_name)) in slice.iter().enumerate() {
-                    if let Some(pkg) = lookup_vdb_query(repo_map, cpv, repo_name) {
+                    if let Some(pkg) =
+                        lookup_vdb_query(repo_map, cpv, repo_name, &mut eclass_md5_cache)
+                    {
                         slot.push((base + offset, pkg));
                     }
                 }

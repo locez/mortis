@@ -715,7 +715,9 @@ pub(super) fn decode_summary_parallel(
 mod tests {
     use super::*;
     use crate::cache::parse_md5_cache_entry;
-    use crate::cache::snapshot::{DirStamp, FileStamp, GitFingerprint, LayoutStamp, StampedText};
+    use crate::cache::snapshot::{
+        CatStamp, DirStamp, FileStamp, GitFingerprint, LayoutStamp, StampedText,
+    };
 
     fn sample_fingerprint() -> RepoFingerprint {
         RepoFingerprint {
@@ -755,6 +757,11 @@ mod tests {
                 packed_ref_line: Some(
                     "0123456789abcdef0123456789abcdef01234567 refs/heads/main".into(),
                 ),
+                index_stamp: Some(FileStamp {
+                    mtime_sec: 1_735_000_003,
+                    mtime_nsec: 123,
+                    size: 512,
+                }),
             }),
             md5_cache_dir: DirStamp {
                 mtime_sec: 1_735_000_004,
@@ -763,19 +770,28 @@ mod tests {
             md5_cache_categories: vec![
                 (
                     "app-misc".into(),
-                    DirStamp {
-                        mtime_sec: 1_735_000_005,
-                        mtime_nsec: 20,
+                    CatStamp {
+                        dir: DirStamp {
+                            mtime_sec: 1_735_000_005,
+                            mtime_nsec: 20,
+                        },
+                        file_count: 1,
+                        files_hash: 0x1111_2222_3333_4444,
                     },
                 ),
                 (
                     "dev-libs".into(),
-                    DirStamp {
-                        mtime_sec: 1_735_000_006,
-                        mtime_nsec: 30,
+                    CatStamp {
+                        dir: DirStamp {
+                            mtime_sec: 1_735_000_006,
+                            mtime_nsec: 30,
+                        },
+                        file_count: 2,
+                        files_hash: 0x5555_6666_7777_8888,
                     },
                 ),
             ],
+            eclass_stamp: None,
             repo_root_dir: DirStamp {
                 mtime_sec: 1_735_000_007,
                 mtime_nsec: 40,

@@ -6,16 +6,24 @@
 //! signing-capable, unrevoked, unexpired primary key or bound subkey.
 
 use std::fmt::Display;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 
 use pgp::armor::{BlockType, Dearmor};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{
     KeyFlags, Packet, PacketParser, PublicKey, PublicSubkey, Signature, SignatureType,
 };
 use pgp::types::{ExpirationDuration, KeyDetails, Tag, Timestamp};
 
 use crate::StoreError;
+
+/// Clock-skew grace window for signature creation timestamps (5 minutes).
+const MAX_CLOCK_SKEW_SECS: u32 = 300;
+/// Upper bound on concurrent candidate signature verifiers in a single stream.
+const MAX_DETACHED_CANDIDATES: usize = 64;
 
 /// Consumer-facing verification seam; tests inject mocks.
 pub trait SignatureVerifier: Send + Sync {
@@ -71,26 +79,67 @@ impl PgpVerifier {
         Ok(Self { signers })
     }
 
-    /// First `(signature, signer)` pair whose issuer matches a usable key
-    /// that is valid at `now`; the error explains the last rejection.
-    fn select<'a>(
+    /// Collects all `(signature, signer)` pairs whose issuer matches a usable
+    /// key and passes hash-algorithm and timestamp policy at `now`; returns an
+    /// error explaining the last rejection when none qualify.
+    fn select_all<'a>(
         &'a self,
         signatures: &'a [Signature],
         now: Timestamp,
-    ) -> Result<(&'a Signature, &'a Signer), StoreError> {
+    ) -> Result<Vec<(&'a Signature, &'a Signer)>, StoreError> {
         let mut why = "no signature from a trusted signing key";
+        let mut out = Vec::new();
         for sig in signatures {
             if !matches!(sig.typ(), Some(SignatureType::Binary | SignatureType::Text)) {
                 continue;
             }
             for signer in self.signers.iter().filter(|s| s.key.issued(sig)) {
-                match signer.check_time(sig, now) {
-                    Ok(()) => return Ok((sig, signer)),
+                match signer.check_policy(sig, now) {
+                    Ok(()) => {
+                        if out.len() < MAX_DETACHED_CANDIDATES {
+                            out.push((sig, signer));
+                        }
+                    }
                     Err(reason) => why = reason,
                 }
             }
         }
-        Err(StoreError::Signature(why.to_owned()))
+        if out.is_empty() {
+            Err(StoreError::Signature(why.to_owned()))
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+struct ChunkReceiverReader {
+    rx: Receiver<Arc<[u8]>>,
+    cur: Option<Arc<[u8]>>,
+    offset: usize,
+}
+
+impl Read for ChunkReceiverReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if let Some(chunk) = &self.cur {
+                let avail = &chunk[self.offset..];
+                if !avail.is_empty() {
+                    let n = avail.len().min(buf.len());
+                    buf[..n].copy_from_slice(&avail[..n]);
+                    self.offset += n;
+                    return Ok(n);
+                }
+                self.cur = None;
+                self.offset = 0;
+            }
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.cur = Some(chunk);
+                    self.offset = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
     }
 }
 
@@ -98,8 +147,84 @@ impl SignatureVerifier for PgpVerifier {
     fn verify_detached(&self, data: &mut dyn Read, signature: &[u8]) -> Result<(), StoreError> {
         let (sigs, _) = DetachedSignature::from_reader_many(signature).map_err(sig_err)?;
         let sigs: Vec<Signature> = sigs.flatten().map(|d| d.signature).collect();
-        let (sig, signer) = self.select(&sigs, Timestamp::now())?;
-        signer.key.verify(sig, data).map_err(sig_err)
+        let candidates = self.select_all(&sigs, Timestamp::now())?;
+        if candidates.len() == 1 {
+            let (sig, signer) = candidates[0];
+            return signer.key.verify(sig, data).map_err(sig_err);
+        }
+
+        // Single-pass fan-out across all policy-valid issuer-matching candidates
+        // so a failing first signature does not mask a subsequent valid one.
+        let mut senders = Vec::with_capacity(candidates.len());
+        let mut receivers = Vec::with_capacity(candidates.len());
+        for _ in 0..candidates.len() {
+            let (tx, rx) = mpsc::sync_channel::<Arc<[u8]>>(4);
+            senders.push(Some(tx));
+            receivers.push(rx);
+        }
+
+        let mut results: Vec<Result<(), StoreError>> = Vec::with_capacity(candidates.len());
+        let mut read_err: Option<io::Error> = None;
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = candidates
+                .iter()
+                .zip(receivers)
+                .map(|(&(sig, signer), rx)| {
+                    s.spawn(move || {
+                        let reader = ChunkReceiverReader {
+                            rx,
+                            cur: None,
+                            offset: 0,
+                        };
+                        signer.key.verify(sig, reader).map_err(sig_err)
+                    })
+                })
+                .collect();
+
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match data.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk: Arc<[u8]> = Arc::from(&buf[..n]);
+                        for slot in &mut senders {
+                            if let Some(tx) = slot
+                                && tx.send(Arc::clone(&chunk)).is_err()
+                            {
+                                *slot = None;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        read_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            drop(senders);
+
+            for h in handles {
+                results
+                    .push(h.join().unwrap_or_else(|_| {
+                        Err(StoreError::Signature("verifier panicked".into()))
+                    }));
+            }
+        });
+
+        if let Some(err) = read_err {
+            return Err(StoreError::Signature(format!("read error: {err}")));
+        }
+        let mut last_err =
+            StoreError::Signature("no signature from a trusted signing key".to_owned());
+        for res in results {
+            match res {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 
     fn verify_cleartext(&self, message: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -113,7 +238,7 @@ impl SignatureVerifier for PgpVerifier {
                 continue;
             }
             for signer in self.signers.iter().filter(|s| s.key.issued(sig)) {
-                match signer.check_time(sig, now) {
+                match signer.check_policy(sig, now) {
                     Ok(()) => match signer.key.verify(sig, signed.as_bytes()) {
                         Ok(()) => {
                             let mut text = signed.replace("\r\n", "\n");
@@ -133,10 +258,21 @@ impl SignatureVerifier for PgpVerifier {
 }
 
 impl Signer {
-    /// GnuPG-equivalent time checks (`EXPKEYSIG`, `EXPSIG`, key newer than
-    /// signature).
-    fn check_time(&self, sig: &Signature, now: Timestamp) -> Result<(), &'static str> {
+    /// GnuPG 2.3+-equivalent hash-algorithm and timestamp checks (`EXPKEYSIG`,
+    /// `EXPSIG`, future creation time beyond 5-minute clock-skew grace, key
+    /// newer than signature, and MD5/SHA-1 rejection).
+    fn check_policy(&self, sig: &Signature, now: Timestamp) -> Result<(), &'static str> {
+        match sig.hash_alg() {
+            Some(HashAlgorithm::Md5 | HashAlgorithm::Sha1) => {
+                return Err("signature uses weak hash algorithm (MD5/SHA-1)");
+            }
+            None => return Err("signature has no hash algorithm"),
+            Some(_) => {}
+        }
         let created = sig.created().ok_or("signature has no creation time")?;
+        if created.as_secs() > now.as_secs().saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err("signature creation time is in the future");
+        }
         if created.as_secs() < self.key.created().as_secs() {
             return Err("signature predates its key");
         }
@@ -238,11 +374,36 @@ fn signers_of(key: &SignedPublicKey) -> Vec<Signer> {
         .iter()
         .filter(|s| s.verify_key(primary).is_ok());
     let certs = details.users.iter().flat_map(|user| {
-        user.signatures.iter().filter(move |s| {
-            s.typ() != Some(SignatureType::CertRevocation)
+        let mut revoked_unconditionally = false;
+        let mut newest_rev: Option<u32> = None;
+        for s in &user.signatures {
+            if s.typ() == Some(SignatureType::CertRevocation)
                 && issued_by(s, primary)
                 && s.verify_certification(primary, Tag::UserId, &user.id)
                     .is_ok()
+            {
+                match s.created().map(Timestamp::as_secs) {
+                    Some(t) => newest_rev = Some(newest_rev.map_or(t, |cur| cur.max(t))),
+                    None => revoked_unconditionally = true,
+                }
+            }
+        }
+        user.signatures.iter().filter(move |s| {
+            if revoked_unconditionally
+                || s.typ() == Some(SignatureType::CertRevocation)
+                || !issued_by(s, primary)
+                || s.verify_certification(primary, Tag::UserId, &user.id)
+                    .is_err()
+            {
+                return false;
+            }
+            match newest_rev {
+                Some(rev_t) => s
+                    .created()
+                    .map(Timestamp::as_secs)
+                    .is_some_and(|t| t > rev_t),
+                None => true,
+            }
         })
     });
     let Some(self_sig) = newest(direct.chain(certs)) else {
@@ -421,5 +582,75 @@ mod tests {
         let other = verifier(&[fixture!("other.pub.gpg")]);
         assert!(other.verify_cleartext(fixture!("cleartext.asc")).is_err());
         assert!(v.verify_cleartext(b"DATA a 1\n").is_err());
+    }
+
+    #[test]
+    fn rejects_future_dated_and_weak_sha1_signatures_within_skew_policy() {
+        let v = verifier(&[fixture!("signer.pub.gpg")]);
+        let (sigs, _) = DetachedSignature::from_reader_many(fixture!("data.txt.sig")).unwrap();
+        let sig = sigs.flatten().next().unwrap().signature;
+        let created = sig.created().unwrap().as_secs();
+
+        // Within 5-minute clock-skew grace: accepted.
+        assert!(
+            v.signers[0]
+                .check_policy(&sig, Timestamp::from_secs(created - 60))
+                .is_ok()
+        );
+        // Beyond 5-minute clock-skew grace: rejected as future-dated.
+        let future_err = v.signers[0]
+            .check_policy(
+                &sig,
+                Timestamp::from_secs(created - MAX_CLOCK_SKEW_SECS - 1),
+            )
+            .unwrap_err();
+        assert!(future_err.contains("future"), "{future_err}");
+
+        // Weak SHA-1 detached signature is rejected.
+        let v_uid = verifier(&[fixture!("uid-revoked.pub.gpg")]);
+        let sha1_err = signature_err(detached(&v_uid, DATA, fixture!("data.txt.sha1.sig")));
+        assert!(sha1_err.contains("weak hash"), "{sha1_err}");
+    }
+
+    #[test]
+    fn verify_detached_tries_all_issuer_matching_signatures() {
+        let v = verifier(&[fixture!("signer.pub.gpg")]);
+        let mut tampered = fixture!("data.txt.sig").to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        // Sanity check: tampered signature alone fails cryptographic verify.
+        assert!(detached(&v, DATA, &tampered).is_err());
+
+        // Concatenated [bad_sig, valid_sig] from the SAME issuer must succeed.
+        let combined = [tampered.as_slice(), fixture!("data.txt.sig")].concat();
+        detached(&v, DATA, &combined).unwrap();
+
+        // Two bad signatures from the same issuer still fail cleanly.
+        let both_bad = [tampered.as_slice(), tampered.as_slice()].concat();
+        assert!(detached(&v, DATA, &both_bad).is_err());
+    }
+
+    #[test]
+    fn signers_of_excludes_cert_revoked_user_ids() {
+        let keys = parse_keyblock(fixture!("uid-revoked.pub.gpg"));
+        assert_eq!(keys.len(), 1);
+        let key = &keys[0];
+        assert_eq!(key.details.users.len(), 2);
+
+        // With both UIDs (1 revoked, 1 valid), the non-revoked UID still keeps the key usable.
+        assert_eq!(signers_of(key).len(), 1);
+
+        // Retaining ONLY the CertRevocation-revoked UID must yield zero usable signers.
+        let mut only_revoked = key.clone();
+        only_revoked.details.users.retain(|u| {
+            u.signatures
+                .iter()
+                .any(|s| s.typ() == Some(SignatureType::CertRevocation))
+        });
+        assert_eq!(only_revoked.details.users.len(), 1);
+        assert!(
+            signers_of(&only_revoked).is_empty(),
+            "key with only a CertRevocation-revoked UserID must not produce signers"
+        );
     }
 }

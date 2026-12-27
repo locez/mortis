@@ -172,6 +172,10 @@ impl EbuildHydrator for PortageHydrator {
         if !config.root.as_os_str().is_empty() && config.root != Path::new("/") {
             cmd.env("ROOT", &config.root);
         }
+        if !config.eprefix.is_empty() {
+            cmd.env("EPREFIX", &config.eprefix);
+            cmd.env("PORTAGE_OVERRIDE_EPREFIX", &config.eprefix);
+        }
 
         let mut child = cmd.spawn().map_err(|source| StoreError::Io {
             path: PathBuf::from("python3"),

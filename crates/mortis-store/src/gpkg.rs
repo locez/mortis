@@ -21,7 +21,40 @@ const USTAR_MAGIC: &[u8; 8] = b"ustar\x0000";
 const GNU_MAGIC: &[u8; 8] = b"ustar  \0";
 /// Upper bound for control members read into memory (`Manifest`, `*.sig`,
 /// tar extension headers).
-const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONTROL_BYTES: u64 = MAX_MANIFEST_BYTES;
+
+/// Inspects a `.gpkg.tar` outer tar container (including GNU longname and
+/// PAX `x`/`g` extended headers) and returns `Ok(true)` if the archive
+/// contains any `*.sig` member or a PGP-clearsigned `Manifest` (up to
+/// [`MAX_MANIFEST_BYTES`]), `Ok(false)` if it is a structurally valid unsigned
+/// GPKG, or `Err(io::Error)` on I/O errors or malformed/oversized containers
+/// (failing closed).
+pub fn gpkg_has_signature(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let members = read_gpkg_members(&mut file, path).map_err(store_err_to_io)?;
+    if members.keys().any(|name| name.ends_with(".sig")) {
+        return Ok(true);
+    }
+    if let Some(&manifest_entry) = members.get(MANIFEST_FILE) {
+        let manifest_raw =
+            read_bytes(&mut file, path, manifest_entry, MANIFEST_FILE).map_err(store_err_to_io)?;
+        return Ok(is_manifest_clearsigned(&manifest_raw));
+    }
+    Ok(false)
+}
+
+fn is_manifest_clearsigned(bytes: &[u8]) -> bool {
+    has_subslice(bytes, b"-----BEGIN PGP SIGNATURE-----")
+        || has_subslice(bytes, b"-----BEGIN PGP SIGNED MESSAGE-----")
+}
+
+fn store_err_to_io(err: StoreError) -> io::Error {
+    match err {
+        StoreError::Io { source, .. } => source,
+        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+    }
+}
 
 /// Verifies a `.gpkg.tar` package's structure, `Manifest`, member digests,
 /// and OpenPGP signatures against `verifier`.
@@ -40,9 +73,7 @@ pub fn verify_gpkg(path: &Path, verifier: &dyn SignatureVerifier) -> Result<(), 
     let manifest_raw = read_bytes(&mut file, path, manifest_entry, MANIFEST_FILE)?;
 
     let has_sig_member = members.keys().any(|name| name.ends_with(".sig"));
-    let manifest_has_pgp = has_subslice(&manifest_raw, b"-----BEGIN PGP SIGNATURE-----")
-        || has_subslice(&manifest_raw, b"-----BEGIN PGP SIGNED MESSAGE-----");
-    let is_signed = has_sig_member || manifest_has_pgp;
+    let is_signed = has_sig_member || is_manifest_clearsigned(&manifest_raw);
 
     let manifest_bytes = if is_signed {
         verifier.verify_cleartext(&manifest_raw)?
@@ -168,6 +199,8 @@ fn read_gpkg_members(
     let mut members: BTreeMap<String, TarMember> = BTreeMap::new();
     let mut next_name: Option<String> = None;
     let mut next_size: Option<u64> = None;
+    let mut global_path: Option<String> = None;
+    let mut global_size: Option<u64> = None;
     let mut hdr = [0u8; TAR_BLOCK];
 
     while pos < file_len {
@@ -217,15 +250,25 @@ fn read_gpkg_members(
                     next_size = pax_size;
                 }
             }
-            b'g' if is_ustar => pos = advance_past_payload(raw_entry, file_len)?,
+            b'g' if is_ustar => {
+                pos = advance_past_payload(raw_entry, file_len)?;
+                let bytes = read_bytes(file, path, raw_entry, "PAX global header")?;
+                let (pax_path, pax_size) = parse_pax(&bytes)?;
+                if pax_path.is_some() {
+                    global_path = pax_path;
+                }
+                if pax_size.is_some() {
+                    global_size = pax_size;
+                }
+            }
             b'0' | 0 => {
-                let full_name = match next_name.take() {
+                let full_name = match next_name.take().or_else(|| global_path.clone()) {
                     Some(name) => name,
                     None => header_name(&hdr, is_ustar)?,
                 };
                 let entry = TarMember {
                     offset: raw_entry.offset,
-                    size: next_size.take().unwrap_or(raw_size),
+                    size: next_size.take().or(global_size).unwrap_or(raw_size),
                 };
                 pos = advance_past_payload(entry, file_len)?;
 
@@ -790,5 +833,70 @@ mod tests {
             verify_bytes(&pax_tar, &RejectAll),
             Err(StoreError::Unsigned(_))
         ));
+
+        // PAX global `g` header applies path/size consistently with mortis-merge.
+        let g_rec = format!("{} path=gpax/gpkg-1\n", "path=gpax/gpkg-1\n".len() + 3);
+        let pax_g_tar = [
+            tar_entry("PaxHeaders/global", b'g', g_rec.as_bytes(), USTAR_MAGIC),
+            tar_entry("ignored", b'0', b"", USTAR_MAGIC),
+            tar_entry(
+                "PaxHeaders/1",
+                b'x',
+                format!("{} path=gpax/Manifest\n", "path=gpax/Manifest\n".len() + 3).as_bytes(),
+                USTAR_MAGIC,
+            ),
+            tar_entry("ignored2", b'0', manifest.as_bytes(), USTAR_MAGIC),
+            vec![0; TAR_BLOCK * 2],
+        ]
+        .concat();
+        assert!(matches!(
+            verify_bytes(&pax_g_tar, &RejectAll),
+            Err(StoreError::Unsigned(_))
+        ));
+    }
+
+    #[test]
+    fn gpkg_has_signature_detects_large_manifests_pax_g_and_fails_closed() {
+        let signed = TempFile::new(SIGNED_GPKG);
+        assert!(gpkg_has_signature(&signed.0).unwrap());
+
+        let unsigned = TempFile::new(&unsigned_gpkg(
+            "pkg-1.0-1",
+            &[("gpkg-1", b""), ("image.tar", b"img")],
+        ));
+        assert!(!gpkg_has_signature(&unsigned.0).unwrap());
+
+        // Cleartext-signed Manifest > 64 KiB (within 4 MiB MAX_MANIFEST_BYTES) MUST be detected.
+        let mut big_manifest = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n".to_vec();
+        big_manifest.extend(std::iter::repeat_n(b'A', 128 * 1024));
+        big_manifest.extend_from_slice(
+            b"\n-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n",
+        );
+        let big = TempFile::new(&build_tar(&[
+            ("big-1.0/gpkg-1", b"".as_slice()),
+            ("big-1.0/Manifest", big_manifest.as_slice()),
+        ]));
+        assert!(gpkg_has_signature(&big.0).unwrap());
+
+        // PAX global `g` header introducing a `.sig` member MUST be detected.
+        let g_sig = format!(
+            "{} path=pax/image.tar.sig\n",
+            "path=pax/image.tar.sig\n".len() + 3
+        );
+        let pax_sig_tar = TempFile::new(
+            &[
+                tar_entry("pax/gpkg-1", b'0', b"", USTAR_MAGIC),
+                tar_entry("PaxHeaders/global", b'g', g_sig.as_bytes(), USTAR_MAGIC),
+                tar_entry("ignored", b'0', b"sigbytes", USTAR_MAGIC),
+                vec![0; TAR_BLOCK * 2],
+            ]
+            .concat(),
+        );
+        assert!(gpkg_has_signature(&pax_sig_tar.0).unwrap());
+
+        // Malformed/truncated tar fails closed with InvalidData.
+        let corrupt = TempFile::new(&[b'X'; 100]);
+        let err = gpkg_has_signature(&corrupt.0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -20,6 +20,7 @@ use super::{
 
 const HOST_SETS_DIR: &str = "/usr/share/portage/config/sets";
 const DEFAULT_SET_CLASS: &str = "portage.sets.files.StaticFileSet";
+const MAX_PROFILE_NODES: usize = 1024;
 
 pub(super) fn load_profiles(
     opts: &LoadOptions,
@@ -39,14 +40,13 @@ pub(super) fn load_profiles(
     };
 
     let mut nodes = Vec::new();
-    let mut visited = BTreeSet::new();
     let mut in_stack = BTreeSet::new();
     let mut expand_map = make_globals.clone();
     if let Some(dir) = start {
         visit_profile(
             &dir,
             repos,
-            &mut visited,
+            false,
             &mut in_stack,
             &mut expand_map,
             &mut nodes,
@@ -56,12 +56,15 @@ pub(super) fn load_profiles(
 
     let user_profile = etc_portage.join("profile");
     if user_profile.is_dir() {
-        nodes.push(read_profile_node(
+        visit_profile(
             &user_profile,
             repos,
             true,
+            &mut in_stack,
             &mut expand_map,
-        )?);
+            &mut nodes,
+            warnings,
+        )?;
     }
     Ok(nodes)
 }
@@ -69,13 +72,22 @@ pub(super) fn load_profiles(
 fn visit_profile(
     dir: &Path,
     repos: &[RepoConfig],
-    visited: &mut BTreeSet<PathBuf>,
+    is_user_profile: bool,
     in_stack: &mut BTreeSet<PathBuf>,
     expand_map: &mut BTreeMap<String, String>,
     out: &mut Vec<ProfileNode>,
     warnings: &mut Vec<String>,
 ) -> Result<(), StoreError> {
+    if out.len() >= MAX_PROFILE_NODES {
+        warnings.push(format!(
+            "profile node limit ({MAX_PROFILE_NODES}) reached at {}",
+            dir.display()
+        ));
+        return Ok(());
+    }
     let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // Per PMS §5.2.1 & Portage `LocationsManager._addProfile`, skip only active
+    // ancestor cycles (`in_stack`); diamond parents MUST re-apply in DFS order.
     if !in_stack.insert(canon.clone()) {
         warnings.push(format!(
             "profile parent cycle ignored at {}",
@@ -83,21 +95,20 @@ fn visit_profile(
         ));
         return Ok(());
     }
-    if visited.contains(&canon) {
-        in_stack.remove(&canon);
-        return Ok(());
-    }
 
-    let owning_repo = find_owning_repo(&canon, repos);
+    let owning_repo = (!is_user_profile)
+        .then(|| find_owning_repo(&canon, repos))
+        .flatten();
     let parent_file = canon.join("parent");
     if parent_file.is_file() {
         for raw in grab_file(&parent_file, false)? {
             let parent_path = resolve_parent_path(&canon, &raw, owning_repo, repos);
             match parent_path {
                 Some(p) if p.is_dir() => {
-                    visit_profile(&p, repos, visited, in_stack, expand_map, out, warnings)?;
+                    visit_profile(&p, repos, false, in_stack, expand_map, out, warnings)?;
                 }
                 _ => {
+                    in_stack.remove(&canon);
                     return Err(StoreError::Parse {
                         what: parent_file.display().to_string(),
                         line: None,
@@ -108,9 +119,13 @@ fn visit_profile(
         }
     }
 
-    visited.insert(canon.clone());
     in_stack.remove(&canon);
-    out.push(read_profile_node(&canon, repos, false, expand_map)?);
+    out.push(read_profile_node(
+        &canon,
+        repos,
+        is_user_profile,
+        expand_map,
+    )?);
     Ok(())
 }
 
@@ -170,19 +185,20 @@ fn read_profile_node(
             .unwrap_or_else(|| "0".to_owned())
     };
 
-    // Match Portage config.py: pop USE before evaluating make.defaults so
-    // `USE="${USE} ..."` cannot override parent package.use rules.
+    // Match Portage config.py: pop USE before evaluating a profile's
+    // `make.defaults` so a child profile's `USE="${USE} ..."` cannot pull in
+    // parent USE tokens and override parent `package.use` rules, while STILL
+    // preserving `${USE}` across files inside the same `make.defaults/` dir.
     expand_map.remove("USE");
     let mut make_defaults = BTreeMap::new();
     for file in walk_config_files(&dir.join("make.defaults"))? {
         let parsed = parse_shell_file(&file, expand_map)?;
         for (k, v) in parsed {
-            if k != "USE" {
-                expand_map.insert(k.clone(), v.clone());
-            }
+            expand_map.insert(k.clone(), v.clone());
             make_defaults.insert(k, v);
         }
     }
+    expand_map.remove("USE");
 
     Ok(ProfileNode {
         path: dir.to_path_buf(),
@@ -345,7 +361,7 @@ pub(super) fn collect_package_provided(profiles: &[ProfileNode]) -> Vec<String> 
 
 pub(super) fn load_sets(
     config_root: &Path,
-    root: &Path,
+    eroot: &Path,
     etc_portage: &Path,
     repos: &[RepoConfig],
     profiles: &[ProfileNode],
@@ -354,7 +370,13 @@ pub(super) fn load_sets(
     let mut system = Vec::new();
     let mut profile = Vec::new();
     for node in profiles {
-        let allow_profile_set = node.eapi.parse::<u32>().is_ok_and(|n| n >= 7);
+        let repo_has_profile_set = node
+            .repo
+            .as_deref()
+            .and_then(|name| repos.iter().find(|r| r.name == name))
+            .is_some_and(|r| r.profile_formats.iter().any(|f| f == "profile-set"));
+        let allow_profile_set =
+            node.eapi.parse::<u32>().is_ok_and(|n| n >= 7) || repo_has_profile_set;
         for line in &node.packages {
             if let Some(atom) = line.strip_prefix("-*") {
                 system.retain(|x| x != atom);
@@ -385,19 +407,21 @@ pub(super) fn load_sets(
     let configured_sets =
         load_configured_sets(config_root, repos, &sets_conf, Path::new(HOST_SETS_DIR))?;
 
-    let var_portage = join_under(root, "var/lib/portage");
-    let mut selected = grab_optional_list(&var_portage.join("world"), warnings);
+    let var_portage = join_under(eroot, "var/lib/portage");
+    let selected_packages = grab_optional_list(&var_portage.join("world"), warnings);
     let world_sets: Vec<String> = grab_optional_list(&var_portage.join("world_sets"), warnings)
         .into_iter()
         .map(|s| s.trim_start_matches('@').to_owned())
         .collect();
+    let mut world_sets_atoms = Vec::new();
+    let mut seen_sets = BTreeSet::new();
     for set_name in &world_sets {
-        if let Some(atoms) = custom.get(set_name) {
-            for atom in atoms {
-                if !selected.contains(atom) {
-                    selected.push(atom.clone());
-                }
-            }
+        expand_custom_set_atoms(set_name, &custom, &mut seen_sets, &mut world_sets_atoms);
+    }
+    let mut selected = selected_packages.clone();
+    for atom in &world_sets_atoms {
+        if !selected.contains(atom) {
+            selected.push(atom.clone());
         }
     }
 
@@ -425,13 +449,35 @@ pub(super) fn load_sets(
         system,
         profile,
         selected,
+        selected_packages,
         world_sets,
+        world_sets_atoms,
         preserved_rebuild,
         preserved_rebuild_error,
         custom,
         sets_conf,
         configured_sets,
     })
+}
+
+fn expand_custom_set_atoms(
+    set_name: &str,
+    custom: &BTreeMap<String, Vec<String>>,
+    seen_sets: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    if !seen_sets.insert(set_name.to_owned()) {
+        return;
+    }
+    if let Some(entries) = custom.get(set_name) {
+        for raw in entries {
+            if let Some(nested) = raw.strip_prefix('@') {
+                expand_custom_set_atoms(nested, custom, seen_sets, out);
+            } else if !out.contains(raw) {
+                out.push(raw.clone());
+            }
+        }
+    }
 }
 
 /// Loads configured sets following Portage `load_default_config` order:

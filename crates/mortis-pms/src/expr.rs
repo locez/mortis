@@ -300,6 +300,10 @@ pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
             (None, tok)
         };
         let rename = if c.peek() == Some("->") {
+            // PMS §8.2.5: `-> filename` rename is only valid on a URI containing `://`.
+            if !url.contains("://") {
+                return Err(c.err("'->' rename requires a URI with '://'"));
+            }
             c.next();
             let target = c
                 .next()
@@ -494,6 +498,7 @@ mod tests {
         assert!(parse_src_uri("https://a/b ->").is_err());
         assert!(parse_src_uri("https://a/b -> sub/file").is_err());
         assert!(parse_src_uri("-> foo.tar.gz").is_err());
+        assert!(parse_src_uri("bare-file.tar.gz -> renamed.tar.gz").is_err());
     }
 
     #[test]

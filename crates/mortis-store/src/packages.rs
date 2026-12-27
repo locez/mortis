@@ -170,8 +170,9 @@ pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
         &mut warnings,
     )?;
 
+    let eroot = config.eroot();
     for binrepo in &config.binrepos {
-        let edb_cache = edb_binhost_packages_path(&config.root, &binrepo.sync_uri);
+        let edb_cache = edb_binhost_packages_path(&eroot, &binrepo.sync_uri);
         let index_path = if edb_cache.is_file() {
             Some(edb_cache)
         } else {

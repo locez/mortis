@@ -20,7 +20,7 @@ fn real_gentoo_nested_depend_expressions() {
         python_targets_python3_13? ( =dev-lang/python-3.13*:=[sqlite?,ssl] )
         !minimal? (
             !!<sys-libs/glibc-2.34
-            !app-misc/old-tool:*
+            !app-misc/old-tool:0
             ~app-foo/bar-1.0:2/2=[abi_x86_64(-)?,!debug=]
         )
         virtual/pkgconfig::gentoo
@@ -99,7 +99,7 @@ fn real_gentoo_nested_depend_expressions() {
     assert!(py.matches_cpv(&"dev-lang/python-3.13.2-r1".parse().unwrap()));
     assert!(!py.matches_cpv(&"dev-lang/python-3.130.0".parse().unwrap()));
 
-    // 4: !minimal? ( !!<sys-libs/glibc-2.34 !app-misc/old-tool:* ~app-foo/bar-1.0:2/2=[...] )
+    // 4: !minimal? ( !!<sys-libs/glibc-2.34 !app-misc/old-tool:0 ~app-foo/bar-1.0:2/2=[...] )
     let DepExpr::UseCond {
         flag,
         negated,
@@ -123,7 +123,7 @@ fn real_gentoo_nested_depend_expressions() {
         panic!("expected soft blocker");
     };
     assert_eq!(old_tool.blocker, Blocker::Soft);
-    assert_eq!(old_tool.slot, Some(SlotDep::Star));
+    assert_eq!(old_tool.slot, Some(SlotDep::Exact("0".into(), None)));
 
     let DepExpr::Item(bar) = &body[2] else {
         panic!("expected tilde atom");
@@ -316,4 +316,13 @@ fn hash_keys_and_metadata_collections() {
     assert!(pat.matches_pkg(&target_cpv, Some(&target_slot), Some("locez")));
     assert!(atom.matches_pkg(&target_cpv, Some(&target_slot), Some("locez")));
     assert!(!atom.matches_pkg(&target_cpv, Some(&"0/2".parse().unwrap()), Some("locez")));
+
+    // PMS §8.2.5 / §8.2.6.3 / §8.3.1 strict rejections + re-exported glob_match.
+    assert!(parse_dep_expr("!app-misc/old-tool:*").is_err());
+    assert!(parse_dep_expr("!!app-misc/old-tool:=").is_err());
+    assert!(parse_dep_expr("~app-foo/bar-1.0-r1").is_err());
+    assert!(parse_src_uri("bare.tar.gz -> renamed.tar.gz").is_err());
+    assert!("!dev-libs/foo".parse::<PackagePattern>().is_err());
+    assert!(mortis_pms::glob_match("kde-*", "kde-plasma"));
+    assert!(!mortis_pms::glob_match("kde-*", "dev-qt"));
 }

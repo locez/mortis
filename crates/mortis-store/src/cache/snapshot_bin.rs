@@ -8,7 +8,7 @@ use mortis_pms::{Cpn, Cpv, IuseEntry, Keyword, Slot, Version};
 
 use super::RepoPkg;
 use super::snapshot::{
-    DirStamp, FileStamp, GitFingerprint, LayoutStamp, RepoFingerprint, StampedText,
+    CatStamp, DirStamp, FileStamp, GitFingerprint, LayoutStamp, RepoFingerprint, StampedText,
 };
 
 pub(super) const MAGIC: &[u8; 4] = b"MRTS";
@@ -264,11 +264,18 @@ impl BinWriter {
         self.write_opt(s.content_hash.as_ref(), |w, &h| w.write_u64_le(h));
     }
 
+    fn write_cat_stamp(&mut self, s: &CatStamp) {
+        self.write_dir_stamp(&s.dir);
+        self.write_u64_le(s.file_count);
+        self.write_u64_le(s.files_hash);
+    }
+
     fn write_git_fingerprint(&mut self, g: &GitFingerprint) {
         self.write_opt(g.head.as_ref(), Self::write_stamped_text);
         self.write_opt(g.loose_ref.as_ref(), Self::write_stamped_text);
         self.write_opt(g.packed_refs_stamp.as_ref(), Self::write_file_stamp);
         self.write_opt(g.packed_ref_line.as_ref(), |w, s| w.write_str(s));
+        self.write_opt(g.index_stamp.as_ref(), Self::write_file_stamp);
     }
 
     pub(super) fn write_fingerprint(&mut self, fp: &RepoFingerprint) {
@@ -281,8 +288,9 @@ impl BinWriter {
         self.write_varuint(fp.md5_cache_categories.len());
         for (cat, stamp) in &fp.md5_cache_categories {
             self.write_str(cat);
-            self.write_dir_stamp(stamp);
+            self.write_cat_stamp(stamp);
         }
+        self.write_opt(fp.eclass_stamp.as_ref(), Self::write_cat_stamp);
         self.write_dir_stamp(&fp.repo_root_dir);
     }
 
@@ -496,12 +504,21 @@ impl<'a> BinReader<'a> {
         })
     }
 
+    fn read_cat_stamp(&mut self) -> Option<CatStamp> {
+        Some(CatStamp {
+            dir: self.read_dir_stamp()?,
+            file_count: self.read_u64_le()?,
+            files_hash: self.read_u64_le()?,
+        })
+    }
+
     fn read_git_fingerprint(&mut self) -> Option<GitFingerprint> {
         Some(GitFingerprint {
             head: self.read_opt(Self::read_stamped_text)?,
             loose_ref: self.read_opt(Self::read_stamped_text)?,
             packed_refs_stamp: self.read_opt(Self::read_file_stamp)?,
             packed_ref_line: self.read_opt(Self::read_string)?,
+            index_stamp: self.read_opt(Self::read_file_stamp)?,
         })
     }
 
@@ -512,11 +529,12 @@ impl<'a> BinReader<'a> {
         let layout_conf = self.read_opt(Self::read_layout_stamp)?;
         let git = self.read_opt(Self::read_git_fingerprint)?;
         let md5_cache_dir = self.read_dir_stamp()?;
-        let md5_cache_categories = self.read_vec(17, |r| {
+        let md5_cache_categories = self.read_vec(33, |r| {
             let cat = r.read_string()?;
-            let stamp = r.read_dir_stamp()?;
+            let stamp = r.read_cat_stamp()?;
             Some((cat, stamp))
         })?;
+        let eclass_stamp = self.read_opt(Self::read_cat_stamp)?;
         let repo_root_dir = self.read_dir_stamp()?;
         Some(RepoFingerprint {
             repo_name,
@@ -526,6 +544,7 @@ impl<'a> BinReader<'a> {
             git,
             md5_cache_dir,
             md5_cache_categories,
+            eclass_stamp,
             repo_root_dir,
         })
     }
