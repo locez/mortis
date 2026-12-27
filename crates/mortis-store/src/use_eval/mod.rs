@@ -136,11 +136,11 @@ pub struct RequiredUseFailure {
     pub expr: String,
 }
 
-/// Per-profile `make.defaults` USE-related variables and `package.use` rules,
+/// Per-profile `make.defaults` translated USE tokens and `package.use` rules,
 /// applied interleaved inside the `"defaults"` layer of `USE_ORDER`.
 #[derive(Debug, Default)]
 struct ProfileDefaults {
-    make_defaults: BTreeMap<String, String>,
+    make_defaults_tokens: Vec<String>,
     package_use: RuleTable<Vec<String>>,
 }
 
@@ -257,16 +257,31 @@ impl UseEvaluator {
             );
             profile_mods.push(mods);
 
+            // Per Portage `config.py:2822-2860`, translate `make.defaults`
+            // `USE_EXPAND_UNPREFIXED`, `USE_EXPAND`, and `USE` into incremental
+            // USE tokens (never a non-incremental `USE_EXPAND` wipe).
             let mut pd = ProfileDefaults::default();
-            for k in use_expand_unprefixed
-                .iter()
-                .chain(&use_expand)
-                .map(String::as_str)
-                .chain(std::iter::once("USE"))
-            {
+            for k in &use_expand_unprefixed {
                 if let Some(v) = node.make_defaults.get(k) {
-                    pd.make_defaults.insert(k.to_owned(), v.clone());
+                    pd.make_defaults_tokens
+                        .extend(v.split_whitespace().map(str::to_owned));
                 }
+            }
+            for k in &use_expand {
+                if let Some(v) = node.make_defaults.get(k) {
+                    let prefix = format!("{}_", k.to_ascii_lowercase());
+                    for tok in v.split_whitespace() {
+                        if let Some(neg) = tok.strip_prefix('-') {
+                            pd.make_defaults_tokens.push(format!("-{prefix}{neg}"));
+                        } else {
+                            pd.make_defaults_tokens.push(format!("{prefix}{tok}"));
+                        }
+                    }
+                }
+            }
+            if let Some(u) = node.make_defaults.get("USE") {
+                pd.make_defaults_tokens
+                    .extend(u.split_whitespace().map(str::to_owned));
             }
             insert_pair_rules(&mut pd.package_use, &node.package_use);
             profile_defaults.push(pd);
@@ -380,7 +395,6 @@ impl UseEvaluator {
         }
 
         let mut flags = BTreeSet::new();
-        let mut prev_unprefixed: HashMap<String, Vec<String>> = HashMap::new();
         for layer in self.use_order.iter().rev() {
             match layer.as_str() {
                 "env.d" => {}
@@ -414,17 +428,17 @@ impl UseEvaluator {
                     }
                 }
                 "defaults" => {
-                    // Interleave each profile's `make.defaults` and `package.use`
-                    // inside `"defaults"` so child profiles override parent
-                    // `package.use`, and user `make.conf` / `package.env`
-                    // override profile `package.use`.
+                    // Per Portage `config.py:1965-1988,2822-2860,2938-2942`:
+                    // interleave each profile's translated `make.defaults` USE
+                    // tokens with its `package.use` rules inside `"defaults"`.
                     for prof in &self.profile_defaults {
-                        self.apply_var_map(
-                            &mut flags,
-                            &prof.make_defaults,
-                            &iuse_effective,
-                            &mut prev_unprefixed,
-                        );
+                        if !prof.make_defaults_tokens.is_empty() {
+                            apply_use_tokens(
+                                &mut flags,
+                                &prof.make_defaults_tokens,
+                                &iuse_effective,
+                            );
+                        }
                         if !prof.package_use.is_empty() {
                             for tokens in prof.package_use.matches(pkg) {
                                 apply_use_tokens(
@@ -436,30 +450,30 @@ impl UseEvaluator {
                         }
                     }
                 }
-                "conf" => self.apply_var_map(
-                    &mut flags,
-                    &self.make_conf,
-                    &iuse_effective,
-                    &mut prev_unprefixed,
-                ),
+                "conf" => self.apply_var_map(&mut flags, &self.make_conf, &[], &iuse_effective),
                 "pkg" => {
-                    // Portage config.py:2052-2065: package.env applies inside the
-                    // pkg layer BEFORE package.use so package.use overrides package.env,
-                    // while process env_overrides still override package.use.
-                    for map in &env_maps {
-                        self.apply_var_map(&mut flags, map, &iuse_effective, &mut prev_unprefixed);
-                    }
-                    for tokens in self.user_package_use.matches(pkg) {
-                        apply_use_tokens(&mut flags, &expand_colon_syntax(tokens), &iuse_effective);
+                    // Per Portage `config.py:2052-2066,2287-2324,2876-3005`:
+                    // stack matching `package.env` files into one layer dict,
+                    // apply `USE_EXPAND_UNPREFIXED`, then `package.env` `USE` +
+                    // `package.use`, then `package.env` `USE_EXPAND`.
+                    let pkg_use = self.user_package_use.matches(pkg);
+                    if env_maps.is_empty() {
+                        for tokens in pkg_use {
+                            apply_use_tokens(
+                                &mut flags,
+                                &expand_colon_syntax(tokens),
+                                &iuse_effective,
+                            );
+                        }
+                    } else if env_maps.len() == 1 {
+                        self.apply_var_map(&mut flags, env_maps[0], &pkg_use, &iuse_effective);
+                    } else {
+                        let stacked = stack_env_maps(&env_maps);
+                        self.apply_var_map(&mut flags, &stacked, &pkg_use, &iuse_effective);
                     }
                 }
                 "env" => {
-                    self.apply_var_map(
-                        &mut flags,
-                        &self.env_overrides,
-                        &iuse_effective,
-                        &mut prev_unprefixed,
-                    );
+                    self.apply_var_map(&mut flags, &self.env_overrides, &[], &iuse_effective);
                 }
                 _ => {}
             }
@@ -518,35 +532,32 @@ impl UseEvaluator {
         &self,
         flags: &mut BTreeSet<String>,
         map: &BTreeMap<String, String>,
+        extra_use: &[&Vec<String>],
         iuse_effective: &BTreeSet<String>,
-        prev_unprefixed: &mut HashMap<String, Vec<String>>,
     ) {
-        // Per Portage `config.py`, expand `USE_EXPAND_UNPREFIXED` and `USE_EXPAND`
-        // BEFORE applying `USE` in the same layer so explicit `USE="-var_flag"`
-        // overrides `VAR="flag"` set in the same file/layer. Non-incremental
-        // variables (not in `INCREMENTALS`) replace prior layers' values.
+        // Per Portage `config.py:2876-3005`, non-defaults layers apply:
+        // 1. `USE_EXPAND_UNPREFIXED` (incremental add/remove),
+        // 2. `USE` (followed by `extra_use`, e.g. `package.use` in `"pkg"`),
+        // 3. `USE_EXPAND` (non-incremental vars wipe their prefix and ignore
+        //    invalid `-`/`+` tokens; incremental vars support `-*`/`-tok`/`tok`).
         for k in &self.use_expand_unprefixed {
             let Some(v) = map.get(k) else {
                 continue;
             };
-            let incremental = INCREMENTALS.contains(&k.as_str());
-            if !incremental && let Some(old) = prev_unprefixed.get(k) {
-                for tok in old {
-                    flags.remove(tok);
-                }
-            }
-            let mut active_now = Vec::new();
             for tok in v.split_whitespace() {
                 if let Some(neg) = tok.strip_prefix('-') {
                     flags.remove(neg);
                 } else if !tok.starts_with('+') {
                     flags.insert(tok.to_owned());
-                    active_now.push(tok.to_owned());
                 }
             }
-            if !incremental {
-                prev_unprefixed.insert(k.clone(), active_now);
-            }
+        }
+        if let Some(u) = map.get("USE") {
+            let toks: Vec<String> = u.split_whitespace().map(str::to_owned).collect();
+            apply_use_tokens(flags, &toks, iuse_effective);
+        }
+        for tokens in extra_use {
+            apply_use_tokens(flags, &expand_colon_syntax(tokens), iuse_effective);
         }
         for var in &self.use_expand {
             let Some(val) = map.get(var) else {
@@ -557,19 +568,26 @@ impl UseEvaluator {
             if !incremental {
                 flags.retain(|f| !f.starts_with(&prefix));
             }
-            for tok in val.split_whitespace() {
-                if tok == "-*" {
-                    flags.retain(|f| !f.starts_with(&prefix));
-                } else if let Some(neg) = tok.strip_prefix('-') {
-                    flags.remove(&format!("{prefix}{neg}"));
-                } else if !tok.starts_with('+') {
-                    flags.insert(format!("{prefix}{tok}"));
+            for mut tok in val.split_whitespace() {
+                if let Some(rest) = tok.strip_prefix('+') {
+                    if !incremental || rest.is_empty() {
+                        continue;
+                    }
+                    tok = rest;
                 }
+                if let Some(neg) = tok.strip_prefix('-') {
+                    if !incremental {
+                        continue;
+                    }
+                    if neg == "*" {
+                        flags.retain(|f| !f.starts_with(&prefix));
+                    } else {
+                        flags.remove(&format!("{prefix}{neg}"));
+                    }
+                    continue;
+                }
+                flags.insert(format!("{prefix}{tok}"));
             }
-        }
-        if let Some(u) = map.get("USE") {
-            let toks: Vec<String> = u.split_whitespace().map(str::to_owned).collect();
-            apply_use_tokens(flags, &toks, iuse_effective);
         }
     }
 
@@ -646,6 +664,26 @@ impl UseEvaluator {
             props.contains("test_privileged") && self.allow_test.iter().any(|x| x == "privileged");
         !allow_net && !allow_priv
     }
+}
+
+fn stack_env_maps(maps: &[&BTreeMap<String, String>]) -> BTreeMap<String, String> {
+    let mut stacked = BTreeMap::new();
+    for map in maps {
+        for (k, v) in *map {
+            if INCREMENTALS.contains(&k.as_str()) {
+                stacked
+                    .entry(k.clone())
+                    .and_modify(|cur: &mut String| {
+                        cur.push(' ');
+                        cur.push_str(v);
+                    })
+                    .or_insert_with(|| v.clone());
+            } else {
+                stacked.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    stacked
 }
 
 fn compute_all_repo_order(

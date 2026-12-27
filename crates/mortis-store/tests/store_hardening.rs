@@ -41,30 +41,58 @@ fn make_pkg<'a>(
     }
 }
 
-#[test]
-fn use_eval_precedence_non_incremental_expand_same_layer_and_profile_package_use() {
-    let mut parent = ProfileNode {
+fn base_profile() -> ProfileNode {
+    let mut p = ProfileNode {
         eapi: "8".into(),
         ..Default::default()
     };
-    parent.make_defaults.insert("ARCH".into(), "amd64".into());
-    parent.make_defaults.insert(
+    p.make_defaults.insert("ARCH".into(), "amd64".into());
+    p.make_defaults.insert(
         "USE_EXPAND".into(),
         "PYTHON_SINGLE_TARGET PYTHON_TARGETS VIDEO_CARDS ABI_X86".into(),
     );
-    parent
-        .make_defaults
-        .insert("USE_EXPAND_IMPLICIT".into(), "ABI_X86".into());
-    parent
-        .make_defaults
+    p.make_defaults
+        .insert("USE_EXPAND_IMPLICIT".into(), "ARCH ABI_X86".into());
+    p.make_defaults
+        .insert("USE_EXPAND_UNPREFIXED".into(), "ARCH".into());
+    p.make_defaults
+        .insert("USE_EXPAND_VALUES_ARCH".into(), "amd64".into());
+    p.make_defaults
         .insert("USE_EXPAND_VALUES_ABI_X86".into(), "32 64 x32".into());
-    parent
-        .make_defaults
+    p
+}
+
+fn eval_flags(cfg: &PortageConfig, cpv_str: &str, iuse_str: &str) -> BTreeSet<String> {
+    let eval = UseEvaluator::new(cfg);
+    let cpv: Cpv = cpv_str.parse().unwrap();
+    let slot: Slot = "0".parse().unwrap();
+    let kws = parse_keywords("amd64").unwrap();
+    let iuse = parse_iuse(iuse_str).unwrap();
+    let pkg = make_pkg(&cpv, &slot, Some("gentoo"), &kws, &iuse, "MIT");
+    eval.eval_use(&pkg).enabled
+}
+
+#[test]
+fn use_eval_make_defaults_incremental_and_multilib_package_use() {
+    // 1. Parent + child `make.defaults` USE_EXPAND is incremental (Portage config.py:2822-2860).
+    let mut p0 = base_profile();
+    p0.make_defaults
         .insert("PYTHON_SINGLE_TARGET".into(), "python3_12".into());
-    parent
-        .make_defaults
-        .insert("VIDEO_CARDS".into(), "intel".into());
-    parent.package_use.push((
+    // 5. Same `make.defaults`: USE_EXPAND runs BEFORE USE, so USE="-video_cards_amdgpu" wins.
+    p0.make_defaults
+        .insert("VIDEO_CARDS".into(), "amdgpu".into());
+    p0.make_defaults
+        .insert("USE".into(), "-video_cards_amdgpu".into());
+    // 3. `profiles/features/multilib/package.use` sets abi_x86_32 + abi_x86_64 for libxcrypt.
+    p0.package_use.push((
+        "sys-libs/libxcrypt".into(),
+        vec!["abi_x86_32".into(), "abi_x86_64".into()],
+    ));
+    p0.package_use.push((
+        "virtual/libcrypt".into(),
+        vec!["abi_x86_32".into(), "abi_x86_64".into()],
+    ));
+    p0.package_use.push((
         "dev-libs/demo".into(),
         vec![
             "from_parent_pkguse".into(),
@@ -77,83 +105,231 @@ fn use_eval_precedence_non_incremental_expand_same_layer_and_profile_package_use
         eapi: "8".into(),
         ..Default::default()
     };
-    // Non-incremental USE_EXPAND MUST replace parent values (not union them).
     child
         .make_defaults
         .insert("PYTHON_SINGLE_TARGET".into(), "python3_13".into());
-    // Child make.defaults MUST override parent profile package.use.
+    // Child `make.defaults` `ABI_X86="64"` MUST NOT wipe parent `package.use` `abi_x86_32`!
+    child.make_defaults.insert("ABI_X86".into(), "64".into());
     child
         .make_defaults
         .insert("USE".into(), "-from_parent_pkguse".into());
 
-    let mut make_conf = BTreeMap::new();
-    // Same-layer USE_EXPAND runs BEFORE USE, so USE="-video_cards_amdgpu" disables it,
-    // and USE="python_targets_python3_14" augments PYTHON_TARGETS="python3_13".
-    make_conf.insert("VIDEO_CARDS".into(), "amdgpu".into());
-    make_conf.insert("PYTHON_TARGETS".into(), "python3_13".into());
-    make_conf.insert(
-        "USE".into(),
-        "-video_cards_amdgpu python_targets_python3_14 -overridden_by_conf".into(),
-    );
-
-    let mut vars = parent.make_defaults.clone();
+    let mut vars = p0.make_defaults.clone();
     vars.insert("ACCEPT_KEYWORDS".into(), "amd64".into());
 
     let cfg = PortageConfig {
-        vars,
-        make_conf,
-        profiles: vec![parent, child],
+        vars: vars.clone(),
+        make_conf: BTreeMap::from([("USE".into(), "-overridden_by_conf".into())]),
+        profiles: vec![p0.clone(), child],
         user_package_env: vec![("dev-libs/demo".into(), vec!["neg.conf".into()])],
         env_files: BTreeMap::from([(
             "neg.conf".into(),
             BTreeMap::from([("USE".into(), "-overridden_by_penv".into())]),
         )]),
-        // Wildcard for implicit IUSE_EFFECTIVE flags followed by explicit `-abi_x86_32`.
+        ..Default::default()
+    };
+
+    let demo_iuse = "python_single_target_python3_12 python_single_target_python3_13 \
+        video_cards_amdgpu from_parent_pkguse overridden_by_conf overridden_by_penv";
+    let eff = eval_flags(&cfg, "dev-libs/demo-1.0", demo_iuse);
+    // Case 1: incremental across parent + child `make.defaults`.
+    assert!(eff.contains("python_single_target_python3_12"));
+    assert!(eff.contains("python_single_target_python3_13"));
+    // Case 5: `make.defaults` USE overrides same-file `make.defaults` USE_EXPAND.
+    assert!(!eff.contains("video_cards_amdgpu"));
+    // Profile `package.use` interleaved in `"defaults"`, overridden by child/conf/penv.
+    assert!(!eff.contains("from_parent_pkguse"));
+    assert!(!eff.contains("overridden_by_conf"));
+    assert!(!eff.contains("overridden_by_penv"));
+
+    // Case 3: `features/multilib/package.use` + child `make.defaults` `ABI_X86="64"`.
+    for cpv in ["sys-libs/libxcrypt-4.5.2-r1", "virtual/libcrypt-2-r1"] {
+        let abis = eval_flags(&cfg, cpv, "abi_x86_32 abi_x86_64");
+        assert!(abis.contains("abi_x86_32"), "{cpv} lost abi_x86_32");
+        assert!(abis.contains("abi_x86_64"), "{cpv} lost abi_x86_64");
+    }
+
+    // Case 4: `make.conf` `ABI_X86="64"` IS non-incremental and wipes `abi_x86_32`.
+    let mut cfg_conf_abi = cfg.clone();
+    cfg_conf_abi.make_conf.insert("ABI_X86".into(), "64".into());
+    let conf_abis = eval_flags(
+        &cfg_conf_abi,
+        "sys-libs/libxcrypt-4.5.2-r1",
+        "abi_x86_32 abi_x86_64",
+    );
+    assert!(!conf_abis.contains("abi_x86_32"));
+    assert!(conf_abis.contains("abi_x86_64"));
+
+    // Case 2: child `make.defaults` `-python3_12` or `-*` clears parent `PYTHON_SINGLE_TARGET`.
+    let req = parse_required_use(
+        "^^ ( python_single_target_python3_12 python_single_target_python3_13 )",
+    )
+    .unwrap();
+    for child_val in ["-python3_12 python3_13", "-* python3_13"] {
+        let mut neg_child = ProfileNode {
+            eapi: "8".into(),
+            ..Default::default()
+        };
+        neg_child
+            .make_defaults
+            .insert("PYTHON_SINGLE_TARGET".into(), child_val.into());
+        let neg_cfg = PortageConfig {
+            vars: vars.clone(),
+            profiles: vec![p0.clone(), neg_child],
+            ..Default::default()
+        };
+        let flags = eval_flags(
+            &neg_cfg,
+            "dev-libs/demo-1.0",
+            "python_single_target_python3_12 python_single_target_python3_13",
+        );
+        assert!(!flags.contains("python_single_target_python3_12"));
+        assert!(flags.contains("python_single_target_python3_13"));
+        assert!(
+            UseEvaluator::new(&neg_cfg)
+                .check_required_use("8", &req, "", &flags)
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn use_eval_conf_pkg_env_use_expand_order_and_stacking() {
+    let mut p0 = base_profile();
+    p0.make_defaults
+        .insert("VIDEO_CARDS".into(), "nouveau".into());
+    let mut vars = p0.make_defaults.clone();
+    vars.insert("ACCEPT_KEYWORDS".into(), "amd64".into());
+
+    // Cases 6 & 7: in `make.conf`, USE runs BEFORE non-incremental USE_EXPAND.
+    let conf_cfg = PortageConfig {
+        vars: vars.clone(),
+        make_conf: BTreeMap::from([
+            ("VIDEO_CARDS".into(), "amdgpu".into()),
+            ("PYTHON_TARGETS".into(), "python3_13".into()),
+            (
+                "USE".into(),
+                "-video_cards_amdgpu python_targets_python3_14".into(),
+            ),
+        ]),
+        profiles: vec![p0.clone()],
         user_package_use: vec![(
             "dev-libs/demo".into(),
             vec!["abi_x86_*".into(), "-abi_x86_32".into()],
         )],
         ..Default::default()
     };
+    let iuse = "video_cards_nouveau video_cards_amdgpu video_cards_intel video_cards_radeon \
+        python_targets_python3_13 python_targets_python3_14 foo bar";
+    let conf_flags = eval_flags(&conf_cfg, "dev-libs/demo-1.0", iuse);
+    assert!(conf_flags.contains("video_cards_amdgpu"));
+    assert!(!conf_flags.contains("video_cards_nouveau"));
+    assert!(conf_flags.contains("python_targets_python3_13"));
+    assert!(!conf_flags.contains("python_targets_python3_14"));
+    // Implicit IUSE_EFFECTIVE wildcard expanded in order without re-enabling `-abi_x86_32`.
+    assert!(conf_flags.contains("abi_x86_64"));
+    assert!(conf_flags.contains("abi_x86_x32"));
+    assert!(!conf_flags.contains("abi_x86_32"));
 
-    let eval = UseEvaluator::new(&cfg);
-    let cpv: Cpv = "dev-libs/demo-1.0".parse().unwrap();
-    let slot: Slot = "0".parse().unwrap();
-    let kws = parse_keywords("amd64").unwrap();
-    let iuse = parse_iuse(
-        "python_single_target_python3_12 python_single_target_python3_13 \
-         python_targets_python3_13 python_targets_python3_14 \
-         video_cards_intel video_cards_amdgpu \
-         from_parent_pkguse overridden_by_conf overridden_by_penv",
-    )
-    .unwrap();
-    let pkg = make_pkg(&cpv, &slot, Some("gentoo"), &kws, &iuse, "MIT");
-    let eff = eval.eval_use(&pkg);
+    // Invalid `-`/`+` tokens in non-incremental `make.conf` USE_EXPAND are ignored after wipe;
+    // empty `VIDEO_CARDS=""` wipes prior values cleanly.
+    let invalid_ops_cfg = PortageConfig {
+        vars: vars.clone(),
+        make_conf: BTreeMap::from([("VIDEO_CARDS".into(), "-amdgpu +radeon intel".into())]),
+        profiles: vec![p0.clone()],
+        ..Default::default()
+    };
+    let inv_flags = eval_flags(&invalid_ops_cfg, "dev-libs/demo-1.0", iuse);
+    assert!(inv_flags.contains("video_cards_intel"));
+    assert!(!inv_flags.contains("video_cards_nouveau"));
+    assert!(!inv_flags.contains("video_cards_amdgpu"));
+    assert!(!inv_flags.contains("video_cards_radeon"));
 
-    // 1. Non-incremental profile USE_EXPAND replaced parent cleanly (satisfies ^^).
-    assert!(eff.enabled.contains("python_single_target_python3_13"));
-    assert!(!eff.enabled.contains("python_single_target_python3_12"));
-    let req = parse_required_use(
-        "^^ ( python_single_target_python3_12 python_single_target_python3_13 )",
-    )
-    .unwrap();
-    assert!(eval.check_required_use("8", &req, "", &eff.enabled).is_ok());
+    let empty_vc_cfg = PortageConfig {
+        vars: vars.clone(),
+        make_conf: BTreeMap::from([("VIDEO_CARDS".into(), String::new())]),
+        profiles: vec![p0.clone()],
+        ..Default::default()
+    };
+    assert!(!eval_flags(&empty_vc_cfg, "dev-libs/demo-1.0", iuse).contains("video_cards_nouveau"));
 
-    // 2. Same-layer USE ran AFTER USE_EXPAND in make.conf.
-    assert!(!eff.enabled.contains("video_cards_amdgpu"));
-    assert!(!eff.enabled.contains("video_cards_intel"));
-    assert!(eff.enabled.contains("python_targets_python3_13"));
-    assert!(eff.enabled.contains("python_targets_python3_14"));
+    // Cases 8 & 9: `package.env` stacking (`e2` replaces `e1` for non-incremental `VIDEO_CARDS`),
+    // `package.use` overrides `package.env` `USE`, `package.env` `USE_EXPAND` runs after `package.use`,
+    // and process `env` overrides both `make.conf` and `pkg`.
+    let mut pkg_cfg = PortageConfig {
+        vars: vars.clone(),
+        make_conf: BTreeMap::from([("VIDEO_CARDS".into(), "intel".into())]),
+        profiles: vec![p0.clone()],
+        user_package_env: vec![(
+            "dev-libs/demo".into(),
+            vec!["e1.conf".into(), "e2.conf".into()],
+        )],
+        env_files: BTreeMap::from([
+            (
+                "e1.conf".into(),
+                BTreeMap::from([
+                    ("USE".into(), "foo".into()),
+                    ("VIDEO_CARDS".into(), "nouveau".into()),
+                ]),
+            ),
+            (
+                "e2.conf".into(),
+                BTreeMap::from([("VIDEO_CARDS".into(), "amdgpu".into())]),
+            ),
+        ]),
+        user_package_use: vec![(
+            "dev-libs/demo".into(),
+            vec!["-foo".into(), "-video_cards_amdgpu".into(), "bar".into()],
+        )],
+        ..Default::default()
+    };
+    let pkg_flags = eval_flags(&pkg_cfg, "dev-libs/demo-1.0", iuse);
+    assert!(
+        !pkg_flags.contains("foo"),
+        "package.use must beat package.env USE"
+    );
+    assert!(pkg_flags.contains("bar"));
+    assert!(
+        pkg_flags.contains("video_cards_amdgpu"),
+        "package.env USE_EXPAND must run after package.use"
+    );
+    assert!(!pkg_flags.contains("video_cards_nouveau"));
+    assert!(!pkg_flags.contains("video_cards_intel"));
 
-    // 3. Profile package.use ran inside "defaults" and was overridden by child, conf, and pkg.env.
-    assert!(!eff.enabled.contains("from_parent_pkguse"));
-    assert!(!eff.enabled.contains("overridden_by_conf"));
-    assert!(!eff.enabled.contains("overridden_by_penv"));
+    pkg_cfg
+        .env_overrides
+        .insert("VIDEO_CARDS".into(), "intel".into());
+    pkg_cfg.env_overrides.insert("USE".into(), "-bar".into());
+    let env_flags = eval_flags(&pkg_cfg, "dev-libs/demo-1.0", iuse);
+    assert!(env_flags.contains("video_cards_intel"));
+    assert!(!env_flags.contains("video_cards_amdgpu"));
+    assert!(!env_flags.contains("bar"), "env USE must beat package.use");
 
-    // 4. Implicit IUSE_EFFECTIVE wildcard expanded in order without re-enabling `-abi_x86_32`.
-    assert!(eff.enabled.contains("abi_x86_64"));
-    assert!(eff.enabled.contains("abi_x86_x32"));
-    assert!(!eff.enabled.contains("abi_x86_32"));
+    // Incremental USE_EXPAND var in non-defaults layer supports `-tok`, `tok`, and `-*`.
+    let mut inc_vars = vars;
+    inc_vars.insert("USE_EXPAND".into(), "FEATURES".into());
+    let mut inc_p0 = p0;
+    inc_p0.make_defaults.insert("FEATURES".into(), "a b".into());
+    let mut inc_cfg = PortageConfig {
+        vars: inc_vars,
+        make_conf: BTreeMap::from([("FEATURES".into(), "-a c".into())]),
+        profiles: vec![inc_p0],
+        ..Default::default()
+    };
+    let inc_iuse = "features_a features_b features_c features_d";
+    let inc_mid = eval_flags(&inc_cfg, "dev-libs/demo-1.0", inc_iuse);
+    assert!(!inc_mid.contains("features_a"));
+    assert!(inc_mid.contains("features_b"));
+    assert!(inc_mid.contains("features_c"));
+
+    inc_cfg
+        .env_overrides
+        .insert("FEATURES".into(), "-* d".into());
+    let inc_flags = eval_flags(&inc_cfg, "dev-libs/demo-1.0", inc_iuse);
+    assert!(!inc_flags.contains("features_a"));
+    assert!(!inc_flags.contains("features_b"));
+    assert!(!inc_flags.contains("features_c"));
+    assert!(inc_flags.contains("features_d"));
 }
 
 #[test]
