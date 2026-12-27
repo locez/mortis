@@ -57,6 +57,8 @@ pub struct MergeFeatures {
     pub noman: bool,
     /// `FEATURES=noinfo`: mask `<EPREFIX>/usr/share/info` before collision check.
     pub noinfo: bool,
+    /// `FEATURES=unmerge-orphans`: unlink unprotected modified files during unmerge/upgrade.
+    pub unmerge_orphans: bool,
     /// True when `!binpkg-docompress || !binpkg-dostrip` requires `instprep`.
     pub needs_instprep: bool,
 }
@@ -75,6 +77,7 @@ impl Default for MergeFeatures {
             nodoc: false,
             noman: false,
             noinfo: false,
+            unmerge_orphans: false,
             needs_instprep: false,
         }
     }
@@ -196,6 +199,7 @@ impl MergeConfig {
             nodoc,
             noman,
             noinfo,
+            unmerge_orphans: has("unmerge-orphans"),
             needs_instprep: !has("binpkg-docompress") || !has("binpkg-dostrip"),
         };
 

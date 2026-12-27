@@ -249,6 +249,7 @@ pub(crate) fn install_image_tree_with_xattrs(
     }
     fs::create_dir_all(&config.root).map_err(|e| io_err(&config.root, e))?;
     let root_norm = normalize_lexical(&config.root);
+    let eprefix = eprefix_for(config);
 
     let mut items = Vec::new();
     collect_image_tree(image_dir, Path::new(""), &mut items)?;
@@ -297,7 +298,9 @@ pub(crate) fn install_image_tree_with_xattrs(
             if created && defer_ro {
                 deferred_ro_dirs.push((dest_dir, src, meta, xattrs));
             }
-            ctx.record(ContentsEntry::Dir { path: real_dest }, None);
+            if !is_eprefix_or_ancestor(&real_dest, &eprefix) {
+                ctx.record(ContentsEntry::Dir { path: real_dest }, None);
+            }
         } else if ft.is_file() {
             ensure_dest_dir(
                 &root_norm,
@@ -472,16 +475,30 @@ fn ensure_dest_dir(
                         }
                     }
                 } else {
-                    // Owned non-dir / dangling symlink -> directory upgrade.
-                    fs::remove_file(&cand).map_err(|err| io_err(&cand, err))?;
+                    // Blocking non-dir / dangling symlink -> directory upgrade:
+                    // move out of the way to `<path>.backup.0000` (matching Portage `vartree.py:5763`).
+                    let backup = next_backup_path(&cand);
+                    fs::rename(&cand, &backup).map_err(|err| io_err(&cand, err))?;
+                    notices.push(format!(
+                        "directory '{}' blocked by existing symlink; moved to '{}'",
+                        cand.display(),
+                        backup.display()
+                    ));
                     fs::create_dir(&cand).map_err(|err| io_err(&cand, err))?;
                     stack.push(seg);
                     created_leaf = true;
                 }
             }
             Ok(_) => {
-                // Owned regular file / FIFO -> directory upgrade.
-                fs::remove_file(&cand).map_err(|err| io_err(&cand, err))?;
+                // Blocking regular file / FIFO -> directory upgrade:
+                // move out of the way to `<path>.backup.0000` (matching Portage `vartree.py:5763`).
+                let backup = next_backup_path(&cand);
+                fs::rename(&cand, &backup).map_err(|err| io_err(&cand, err))?;
+                notices.push(format!(
+                    "directory '{}' blocked by existing file; moved to '{}'",
+                    cand.display(),
+                    backup.display()
+                ));
                 fs::create_dir(&cand).map_err(|err| io_err(&cand, err))?;
                 stack.push(seg);
                 created_leaf = true;
@@ -504,6 +521,40 @@ fn ensure_dest_dir(
         set_times_nofollow(&cur, meta)?;
     }
     Ok((cur, created_leaf))
+}
+
+/// Returns true when `eprefix` is non-empty and `path` equals `eprefix` or is
+/// an ancestor directory above `eprefix` (Portage never records or unmerges the
+/// prefix offset directories themselves in VDB `CONTENTS`, `vartree.py:2969`).
+pub(crate) fn is_eprefix_or_ancestor(path: &str, eprefix: &str) -> bool {
+    let ep = eprefix.trim_matches('/');
+    if ep.is_empty() {
+        return false;
+    }
+    let norm = normalize_rel_path(path);
+    let rel = norm.trim_start_matches('/');
+    rel.is_empty()
+        || rel == ep
+        || ep
+            .strip_prefix(rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Allocates `<path>.backup.0000` (first unused 4-digit slot), matching
+/// Portage's `dblink._new_backup_path` (`vartree.py:5314-5331`).
+fn next_backup_path(dest: &Path) -> PathBuf {
+    let base = dest.as_os_str();
+    for idx in 0u32..10_000 {
+        let mut cand = base.to_os_string();
+        cand.push(format!(".backup.{idx:04}"));
+        let p = PathBuf::from(cand);
+        if fs::symlink_metadata(&p).is_err() {
+            return p;
+        }
+    }
+    let mut fallback = base.to_os_string();
+    fallback.push(format!(".backup.{:016x}", random_u64()));
+    PathBuf::from(fallback)
 }
 
 #[allow(clippy::too_many_arguments)]

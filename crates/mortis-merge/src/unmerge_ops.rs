@@ -10,10 +10,10 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::fs_ops::{
-    compute_md5, eprefix_for, is_env_d_path, is_info_dir_path, is_ld_so_conf_path,
-    is_shared_lib_path,
+    compute_md5, eprefix_for, is_env_d_path, is_eprefix_or_ancestor, is_info_dir_path,
+    is_ld_so_conf_path, is_shared_lib_path,
 };
-use crate::protect::{ConfMem, ConfigProtect};
+use crate::protect::{ConfMem, ConfigProtect, is_protected};
 use crate::root_path::{
     ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, parent_key_in_root,
     resolve_in_root_path, resolve_in_root_rel,
@@ -221,7 +221,7 @@ pub(crate) fn unmerge_contents_diff_with_owners(
     keep_contents: &[ContentsEntry],
     foreign_owners: Option<&ForeignVdbOwners>,
     preserve_paths: &[PathBuf],
-    _protect: &ConfigProtect,
+    protect: &ConfigProtect,
 ) -> Result<UnmergeReport, MergeError> {
     let root_norm = normalize_lexical(&config.root);
     let keep_paths: HashSet<String> = keep_contents
@@ -283,10 +283,17 @@ pub(crate) fn unmerge_contents_diff_with_owners(
         {
             continue;
         }
-        if preserve_live.contains(&live)
-            || key.as_ref().is_some_and(|k| preserve_keys.contains(k))
-            || !entry_matches_live_object(entry, &live, &meta)?
+        if preserve_live.contains(&live) || key.as_ref().is_some_and(|k| preserve_keys.contains(k))
         {
+            report.preserved_files.push(live);
+            continue;
+        }
+        let is_dir_symlink = meta.file_type().is_symlink()
+            && fs::symlink_metadata(resolve_in_root_path(&root_norm, &live, true))
+                .is_ok_and(|rm| rm.file_type().is_dir());
+        let force_orphan_unlink =
+            config.features.unmerge_orphans && !is_dir_symlink && !is_protected(protect, &live);
+        if !force_orphan_unlink && !entry_matches_live_object(entry, &live, &meta)? {
             report.preserved_files.push(live);
             continue;
         }
@@ -314,7 +321,7 @@ pub(crate) fn unmerge_contents_diff_with_owners(
     dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
     dirs.dedup();
     for dir_path in dirs {
-        if keep_paths.contains(&dir_path) {
+        if keep_paths.contains(&dir_path) || is_eprefix_or_ancestor(&dir_path, &eprefix) {
             continue;
         }
         let live = resolve_in_root_rel(&root_norm, &dir_path, false);

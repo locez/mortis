@@ -456,14 +456,63 @@ fn dir_vs_file_fifo_symlink_collisions_and_owned_file_to_dir_upgrade() {
         fs::read(cfg.root.join("usr/share/morph_file/inside.txt")).unwrap(),
         b"new-in-dir"
     );
+    assert_eq!(
+        fs::read(cfg.root.join("usr/share/morph_file.backup.0000")).unwrap(),
+        b"old-file"
+    );
     assert!(cfg.root.join("usr/share/morph_sym").is_dir());
     assert_eq!(
         fs::read(cfg.root.join("usr/share/morph_sym/child.txt")).unwrap(),
         b"was-broken-sym"
     );
+    assert!(
+        fs::symlink_metadata(cfg.root.join("usr/share/morph_sym.backup.0000"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     let fifo_meta = fs::symlink_metadata(cfg.root.join("usr/share/morph_fifo")).unwrap();
     assert!(fifo_meta.file_type().is_fifo());
     assert_eq!(fifo_meta.mode() & 0o777, 0o600);
+}
+
+#[test]
+fn unmerge_orphans_respects_config_protect_and_eprefix_omits_prefix_ancestors_in_contents() {
+    let tmp = Tmp::new("uo-eprefix");
+    let mut cfg = make_cfg(&tmp.0);
+    cfg.eroot = cfg.root.join("opt/pfx");
+    cfg.vdb_dir = cfg.eroot.join("var/db/pkg");
+    cfg.config_protect = vec!["/opt/pfx/etc".into()];
+    cfg.features.unmerge_orphans = true;
+    let eng = MergeEngine::new(&cfg, &NoopLifecycleHook);
+
+    merge_staged_tree(&eng, &tmp.0, "app-misc/pfx-uo-1.0", "0", |img| {
+        put(img, "/opt/pfx/usr/share/data.txt", 0o644, b"v1");
+        put(img, "/opt/pfx/etc/app.conf", 0o644, b"cfg-v1");
+    })
+    .unwrap();
+    let contents = fs::read_to_string(cfg.vdb_dir.join("app-misc/pfx-uo-1.0/CONTENTS")).unwrap();
+    assert!(
+        !contents
+            .lines()
+            .any(|l| l == "dir /opt" || l == "dir /opt/pfx"),
+        "CONTENTS must not record EPREFIX ancestors:\n{contents}"
+    );
+    assert!(contents.lines().any(|l| l == "dir /opt/pfx/usr"));
+
+    // Mutate both unprotected and CONFIG_PROTECT files, then upgrade to v2 dropping both.
+    fs::write(cfg.root.join("opt/pfx/usr/share/data.txt"), b"mutated").unwrap();
+    fs::write(cfg.root.join("opt/pfx/etc/app.conf"), b"user-edited").unwrap();
+    merge_staged_tree(&eng, &tmp.0, "app-misc/pfx-uo-2.0", "0", |img| {
+        put(img, "/opt/pfx/usr/share/v2.txt", 0o644, b"v2");
+    })
+    .unwrap();
+    assert!(!cfg.root.join("opt/pfx/usr/share/data.txt").exists());
+    assert_eq!(
+        fs::read(cfg.root.join("opt/pfx/etc/app.conf")).unwrap(),
+        b"user-edited"
+    );
+    assert!(cfg.eroot.is_dir());
 }
 
 #[test]
