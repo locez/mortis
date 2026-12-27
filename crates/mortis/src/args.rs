@@ -440,6 +440,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
 }
 
 fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
+    let raw = extra::normalize_clustered_short_j(raw);
     let Some(first) = raw.first() else {
         return Ok(Command::UsageHelp);
     };

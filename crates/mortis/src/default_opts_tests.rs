@@ -155,11 +155,11 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
         assert_eq!(w3.exec.jobs, 4);
     }
 
-    // 4. --ignore-default-opts disables inheritance completely.
+    // 4. --ignore-default-opts disables inheritance and falls back to smart auto jobs.
     let mut b4 = base_weave();
     b4.explicit.ignore_default_opts = true;
     let w4 = replay_weave_defaults(&b4, &cfg, false);
-    assert_eq!(w4.exec.jobs, 1);
+    assert_eq!(w4.exec.jobs, mortis_exec::auto_build_jobs());
     assert_eq!(w4.exec.load_average, None);
     assert!(!w4.ask && !w4.request.getbinpkg && !w4.tree);
     assert_eq!(w4.verbosity, Verbosity::Normal);
@@ -537,4 +537,78 @@ fn tree_flag_inherits_from_default_opts_with_cli_precedence_and_replay() {
     let pass1 = replay_resolve_defaults(&baseline, &cfg_with("--tree"));
     let pass2 = replay_resolve_defaults(&baseline, &cfg_with("--verbose"));
     assert!(pass1.tree && !pass2.tree);
+}
+
+#[test]
+fn weave_jobs_precedence_and_clustered_short_j_in_default_opts() {
+    let auto = mortis_exec::auto_build_jobs();
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+
+    // 1. Neither CLI -j nor EMERGE_DEFAULT_OPTS --jobs -> smart auto default.
+    let w_auto = replay_weave_defaults(&base_weave(), &cfg_with("--ask --verbose"), false);
+    assert_eq!(w_auto.exec.jobs, auto);
+    assert!(w_auto.ask && w_auto.verbosity == Verbosity::Verbose);
+
+    // 2. EMERGE_DEFAULT_OPTS overrides auto (including explicit `--jobs=1`).
+    assert_eq!(
+        replay_weave_defaults(&base_weave(), &cfg_with("--jobs=1"), false)
+            .exec
+            .jobs,
+        1
+    );
+    assert_eq!(
+        replay_weave_defaults(&base_weave(), &cfg_with("-j3"), false)
+            .exec
+            .jobs,
+        3
+    );
+
+    // 3. Explicit CLI `-j1` overrides both EMERGE_DEFAULT_OPTS and auto (with or without --ignore-default-opts).
+    let mut b_j1 = base_weave();
+    b_j1.exec.jobs = 1;
+    b_j1.explicit.jobs = true;
+    assert_eq!(
+        replay_weave_defaults(&b_j1, &cfg_with("--jobs=4"), false)
+            .exec
+            .jobs,
+        1
+    );
+    b_j1.explicit.ignore_default_opts = true;
+    assert_eq!(
+        replay_weave_defaults(&b_j1, &cfg_with("--jobs=4"), false)
+            .exec
+            .jobs,
+        1
+    );
+
+    // 4. Clustered bare `-j` in EMERGE_DEFAULT_OPTS (`-ja`, `-jv`, `-ujv`) yields CPUs and preserves trailing flags.
+    let w_ja = replay_weave_defaults(&base_weave(), &cfg_with("-ja"), false);
+    assert_eq!(w_ja.exec.jobs, cpus);
+    assert!(w_ja.ask);
+
+    let w_jv = replay_weave_defaults(&base_weave(), &cfg_with("-jv"), false);
+    assert_eq!(w_jv.exec.jobs, cpus);
+    assert_eq!(w_jv.verbosity, Verbosity::Verbose);
+
+    let w_ujv = replay_weave_defaults(&base_weave(), &cfg_with("-ujv"), false);
+    assert_eq!(w_ujv.exec.jobs, cpus);
+    assert!(w_ujv.request.update && w_ujv.verbosity == Verbosity::Verbose);
+
+    // 5. End-to-end CLI parse + EMERGE_DEFAULT_OPTS="-j4":
+    //    bare clustered CLI `-ja @world` overrides EMERGE_DEFAULT_OPTS to CPUs and sets ask;
+    //    CLI `-a @world` without `-j` keeps EMERGE_DEFAULT_OPTS `-j4`.
+    let parse_weave = |argv: &[&str]| match crate::args::parse(argv.iter().map(Into::into)).unwrap()
+    {
+        crate::args::Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    let cli_ja = parse_weave(&["-ja", "@world"]);
+    let w_cli_ja = replay_weave_defaults(&cli_ja, &cfg_with("-j4"), false);
+    assert_eq!(w_cli_ja.exec.jobs, cpus);
+    assert!(w_cli_ja.ask);
+
+    let cli_a = parse_weave(&["-a", "@world"]);
+    let w_cli_a = replay_weave_defaults(&cli_a, &cfg_with("-j4"), false);
+    assert_eq!(w_cli_a.exec.jobs, 4);
+    assert!(w_cli_a.ask);
 }

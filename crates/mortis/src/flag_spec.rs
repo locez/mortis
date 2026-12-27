@@ -420,7 +420,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         ValueKind::OptNum,
         EXEC,
         Com,
-        "Concurrent source builds [bare: CPUs; default: EMERGE_DEFAULT_OPTS or 1]",
+        "Concurrent source builds [bare: CPUs; default: EMERGE_DEFAULT_OPTS or auto (1..8 by CPU/RAM)]",
     ),
     flag(
         Some('j'),

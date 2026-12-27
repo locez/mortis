@@ -337,3 +337,94 @@ fn top_level_version_and_color_combinations_route_cleanly() {
         assert!(err.contains(needle), "{line:?}: {err}");
     }
 }
+
+#[test]
+fn clustered_short_j_splits_bare_flags_and_preserves_values_and_double_dash() {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+
+    let Command::Weave(w_jp) = parse_line("-jp @world").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert_eq!(w_jp.exec.jobs, cpus);
+    assert!(w_jp.explicit.jobs && w_jp.pretend && w_jp.request.targets == ["@world"]);
+
+    let Command::Weave(w_jaudn) = parse_line("-jauDN @world").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert_eq!(w_jaudn.exec.jobs, cpus);
+    assert!(
+        w_jaudn.explicit.jobs
+            && w_jaudn.ask
+            && w_jaudn.request.update
+            && w_jaudn.request.deep
+            && w_jaudn.request.newuse
+    );
+
+    let Command::Weave(w_udnjp) = parse_line("-uDNjp @world").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert_eq!(w_udnjp.exec.jobs, cpus);
+    assert!(
+        w_udnjp.explicit.jobs
+            && w_udnjp.pretend
+            && w_udnjp.request.update
+            && w_udnjp.request.deep
+            && w_udnjp.request.newuse
+    );
+
+    let Command::Sync(s_jp) = parse_line("sync -jp").unwrap() else {
+        panic!("expected Sync");
+    };
+    assert_eq!(s_jp.jobs, cpus);
+    assert!(s_jp.explicit.jobs && s_jp.dry_run);
+
+    let Command::Fetch(f_jp) = parse_line("fetch -jp @world").unwrap() else {
+        panic!("expected Fetch");
+    };
+    assert_eq!(f_jp.jobs, cpus);
+    assert!(f_jp.dry_run);
+
+    // Value-taking short flags (`-r`, `-U`) MUST NOT be split at `j`.
+    let Command::Search(sr) = parse_line("search -rjoe foo").unwrap() else {
+        panic!("expected Search");
+    };
+    assert_eq!(sr.repo.as_deref(), Some("joe"));
+    assert_eq!(sr.queries, ["foo"]);
+
+    let Command::Search(su) = parse_line("search -Ujit foo").unwrap() else {
+        panic!("expected Search");
+    };
+    assert_eq!(su.use_flag.as_deref(), Some("jit"));
+    assert_eq!(su.queries, ["foo"]);
+
+    // Numeric `-j` forms and strict error diagnostics stay intact.
+    let Command::Weave(w_j4) = parse_line("weave -j4 @world").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert_eq!(w_j4.exec.jobs, 4);
+    assert!(w_j4.explicit.jobs);
+    assert!(
+        parse_line("weave -j0 @world")
+            .unwrap_err()
+            .contains("--jobs must be at least 1")
+    );
+    assert!(parse_line("weave -j4p @world").is_err());
+
+    // `--` stops normalization, and `__complete` receives raw tokens untouched.
+    assert!(parse_line("-- -jp").is_err());
+    let Command::Search(s_dd) = parse_line("search -- -jp").unwrap() else {
+        panic!("expected Search");
+    };
+    assert_eq!(s_dd.queries, ["-jp"]);
+
+    let Command::Complete { words, .. } = parse_line("__complete fish mortis -jp").unwrap() else {
+        panic!("expected Complete");
+    };
+    assert_eq!(words, ["mortis", "-jp"]);
+
+    // Help text documents smart auto build-jobs default.
+    assert!(
+        render_help(Some(HelpTopic::Weave))
+            .contains("[bare: CPUs; default: EMERGE_DEFAULT_OPTS or auto (1..8 by CPU/RAM)]")
+    );
+}

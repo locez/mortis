@@ -172,7 +172,7 @@ fn read_memory_psi(path: &Path) -> Option<PsiSnapshot> {
     parse_memory_psi(&content)
 }
 
-fn read_meminfo(path: &Path) -> Option<MemSnapshot> {
+pub(super) fn read_meminfo(path: &Path) -> Option<MemSnapshot> {
     let content = fs::read_to_string(path).ok()?;
     parse_meminfo(&content)
 }

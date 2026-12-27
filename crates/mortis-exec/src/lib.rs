@@ -39,7 +39,8 @@ pub mod seam;
 pub use admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
     ExistingCaps, HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PackageClass, PackageHint,
-    PsiSnapshot, TmpdirSnapshot, stderr_terminal_cols, stderr_terminal_rows,
+    PsiSnapshot, TmpdirSnapshot, auto_build_jobs, auto_build_jobs_from, stderr_terminal_cols,
+    stderr_terminal_rows,
 };
 pub use emerge_log::EmergeLog;
 pub use jobserver::FifoJobserver;

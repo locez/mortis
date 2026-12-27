@@ -467,6 +467,48 @@ pub(crate) fn sniff_color_opt(raw: &[OsString]) -> Option<ColorChoice> {
     choice
 }
 
+/// Splits bare `-j` short-option clusters (e.g. `-jp`, `-jauDN`, `-uDNjp`)
+/// into `-{before}` (when non-empty), `"-j"`, `-{rest}` so `lexopt` does not
+/// misread trailing alphabetic short flags as a numeric `-j` value. Skips
+/// `__complete`, stops at `"--"`, ignores value-taking prefixes (`-rjoe`,
+/// `-Ujit`, `-d2`, `-l8`), and leaves digit-leading tails (`-j4`, `-j0`,
+/// `-j4p`) untouched for strict numeric validation.
+pub(crate) fn normalize_clustered_short_j(raw: Vec<OsString>) -> Vec<OsString> {
+    const BARE_BEFORE_J: &[u8] = b"payuDNkgKG1tvqenfc";
+    if raw.first().is_some_and(|f| f == "__complete") {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter();
+    while let Some(tok) = iter.next() {
+        if tok == "--" {
+            out.push(tok);
+            out.extend(iter);
+            break;
+        }
+        if let Some(s) = tok.to_str()
+            && let Some(cluster) = s.strip_prefix('-')
+            && !cluster.starts_with('-')
+            && let Some(j_pos) = cluster.bytes().position(|b| b == b'j')
+            && cluster.as_bytes()[..j_pos]
+                .iter()
+                .all(|b| BARE_BEFORE_J.contains(b))
+        {
+            let rest = &cluster[j_pos + 1..];
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+                if j_pos > 0 {
+                    out.push(OsString::from(format!("-{}", &cluster[..j_pos])));
+                }
+                out.push(OsString::from("-j"));
+                out.push(OsString::from(format!("-{rest}")));
+                continue;
+            }
+        }
+        out.push(tok);
+    }
+    out
+}
+
 /// If `raw` is a top-level help or version invocation (only `-h`/`--help` or
 /// `-V`/`--version` and optional `--color[=VAL]`), returns the resolved
 /// `Command::Help(None, color)` / `Command::Version` or an invalid-`--color`

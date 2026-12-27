@@ -201,6 +201,7 @@ pub(crate) fn apply_display_defaults(
         tree: None,
         verbosity: Some(verbosity),
         color: Some(color),
+        applied_jobs: false,
     };
     apply_tokens(&tokens, &mut dst, Output::Human, explicit);
 }
@@ -227,6 +228,7 @@ pub(crate) fn apply_deselect_defaults(config: &PortageConfig, args: &mut Deselec
         tree: None,
         verbosity: Some(&mut args.verbosity),
         color: Some(&mut args.color),
+        applied_jobs: false,
     };
     apply_tokens(&tokens, &mut dst, output, &args.explicit);
     if args.dry_run || output != Output::Human {
@@ -245,6 +247,7 @@ pub(crate) fn replay_weave_defaults(
 ) -> WeaveArgs {
     let mut out = baseline.clone();
     let effective_pretend = out.pretend || preflight_downgraded_pretend;
+    let mut applied_jobs = false;
     if !out.explicit.ignore_default_opts {
         let tokens = config_tokens(config);
         let mut dst = ApplyTargets {
@@ -255,12 +258,17 @@ pub(crate) fn replay_weave_defaults(
             tree: Some(&mut out.tree),
             verbosity: Some(&mut out.verbosity),
             color: Some(&mut out.color),
+            applied_jobs: false,
         };
         apply_tokens(&tokens, &mut dst, out.output, &out.explicit);
+        applied_jobs = dst.applied_jobs;
         out.exec.oneshot = out.request.oneshot;
         if effective_pretend || out.exec.dry_run || out.output != Output::Human {
             out.ask = false;
         }
+    }
+    if !out.explicit.jobs && !applied_jobs {
+        out.exec.jobs = mortis_exec::auto_build_jobs();
     }
     if preflight_downgraded_pretend {
         out.pretend = true;
@@ -301,6 +309,7 @@ pub(crate) fn replay_prune_defaults(
             tree: None,
             verbosity: Some(&mut out.verbosity),
             color: Some(&mut out.color),
+            applied_jobs: false,
         };
         apply_tokens(&tokens, &mut dst, out.output, &out.explicit);
         if !out.explicit.with_bdeps && tmp_req.with_bdeps.is_some() {
@@ -346,6 +355,7 @@ pub(crate) fn replay_resolve_defaults(
             tree: Some(&mut out.tree),
             verbosity: Some(&mut out.verbosity),
             color: Some(&mut out.color),
+            applied_jobs: false,
         };
         apply_tokens(&tokens, &mut dst, Output::Human, &out.explicit);
     }
@@ -375,6 +385,7 @@ pub(crate) fn replay_solver_defaults(
             tree: None,
             verbosity: Some(&mut verbosity),
             color: Some(&mut color),
+            applied_jobs: false,
         };
         apply_tokens(&tokens, &mut dst, Output::Human, explicit);
     }
@@ -389,6 +400,7 @@ struct ApplyTargets<'a> {
     tree: Option<&'a mut bool>,
     verbosity: Option<&'a mut Verbosity>,
     color: Option<&'a mut ColorChoice>,
+    applied_jobs: bool,
 }
 
 /// Snapshot of explicit CLI negations so `--usepkg=n` blocks inherited
@@ -649,6 +661,7 @@ fn apply_long(
                 && !explicit.jobs
             {
                 ex.jobs = n;
+                dst.applied_jobs = true;
             }
         }
         "load-average" => {
@@ -859,13 +872,14 @@ fn apply_short_cluster(
             }
             'j' => {
                 let rest = &cluster[pos + 1..];
-                let parsed = if !rest.is_empty() {
-                    let n = parse_pos_usize(rest);
-                    if n.is_some() {
-                        // Consumed remainder of cluster (e.g. `-j4`).
-                        while chars.next().is_some() {}
-                    }
-                    n
+                let parsed = if !rest.is_empty() && rest.as_bytes()[0].is_ascii_digit() {
+                    // Consumed remainder of cluster (e.g. `-j4`, `-j16`).
+                    while chars.next().is_some() {}
+                    parse_pos_usize(rest)
+                } else if !rest.is_empty() {
+                    // Bare `-j` followed by more short flags (e.g. `-ja`, `-jv`):
+                    // leave `rest` unconsumed so subsequent flags are still parsed.
+                    Some(std::thread::available_parallelism().map_or(1, usize::from))
                 } else if let Some(n) = tokens.get(*idx).and_then(|t| parse_pos_usize(t)) {
                     *idx += 1;
                     Some(n)
@@ -876,6 +890,7 @@ fn apply_short_cluster(
                     && !explicit.jobs
                 {
                     ex.jobs = n;
+                    dst.applied_jobs = true;
                 }
             }
             'l' => {

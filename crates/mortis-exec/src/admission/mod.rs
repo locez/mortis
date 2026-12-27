@@ -17,7 +17,7 @@
 mod caps;
 mod probe;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::jobserver::FifoJobserver;
 use crate::seam::BuildEnv;
@@ -50,6 +50,36 @@ pub const DEFAULT_RAM_SAFETY_MARGIN: u64 = 2 * GIB;
 pub const DEFAULT_PER_THREAD_RAM_BYTES: u64 = GIB;
 /// `CHECKREQS_MEMORY` threshold that classifies any package as `MEGA` (4 GiB).
 pub const MEGA_CHECKREQS_THRESHOLD: u64 = 4 * GIB;
+
+/// Computes the hardware-aware default concurrent source-build cap (`1..=8`)
+/// from logical CPU core count and optional total host RAM in bytes.
+///
+/// - CPU cap: `cores` for `<= 2` cores, otherwise `cores / 2`.
+/// - RAM cap (when known): `max(total_gib / 2, 1)`.
+/// - Result: `min(cpu_cap, ram_cap).clamp(1, 8)`.
+pub fn auto_build_jobs_from(cores: usize, total_ram_bytes: Option<u64>) -> usize {
+    let cores = cores.max(1);
+    let cpu_cap = if cores <= 2 { cores } else { cores / 2 };
+    let cap = match total_ram_bytes {
+        Some(bytes) => {
+            let gib = (bytes / GIB) as usize;
+            let ram_cap = (gib / 2).max(1);
+            cpu_cap.min(ram_cap)
+        }
+        None => cpu_cap,
+    };
+    cap.clamp(1, 8)
+}
+
+/// Probes host logical CPU cores and `/proc/meminfo` `MemTotal` to return the
+/// hardware-aware default concurrent source-build cap (`1..=8`).
+pub fn auto_build_jobs() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let total_ram = probe::read_meminfo(Path::new("/proc/meminfo")).map(|m| m.total_bytes);
+    auto_build_jobs_from(cores, total_ram)
+}
 
 /// Resource weight class of a package being admitted for source build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -674,5 +704,33 @@ mod tests {
                 .as_deref(),
             Some("tmpfs 1.2 GiB free")
         );
+    }
+
+    #[test]
+    fn auto_build_jobs_from_scales_across_hardware_tiers() {
+        let cases = [
+            (0, Some(GIB), 1),
+            (1, Some(GIB), 1),
+            (2, Some(2 * GIB), 1),
+            (2, Some(4 * GIB), 2),
+            (4, Some(8 * GIB), 2),
+            (8, Some(16 * GIB), 4),
+            (16, Some(8 * GIB), 4),
+            (16, Some(32 * GIB), 8),
+            (32, Some(64 * GIB), 8),
+            (8, Some(0), 1),
+            (0, None, 1),
+            (2, None, 2),
+            (8, None, 4),
+            (32, None, 8),
+        ];
+        for (cores, ram, expected) in cases {
+            assert_eq!(
+                auto_build_jobs_from(cores, ram),
+                expected,
+                "cores={cores} ram={ram:?}"
+            );
+        }
+        assert!((1..=8).contains(&auto_build_jobs()));
     }
 }
