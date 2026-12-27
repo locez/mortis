@@ -22,6 +22,7 @@ use crate::diagnostics::{
 use crate::intern::SolvableEntry;
 use crate::model::{DepClass, GroundedAtom};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
+use crate::updates::effective_vdb_cpv_slot;
 
 /// Ordered merge/uninstall plan paired with metadata needed by `NativePlanSource`.
 #[derive(Debug)]
@@ -169,12 +170,11 @@ pub(crate) fn order_plan(
         if meta.is_vdb {
             continue;
         }
-        let old_vdb = data
-            .vdb
-            .get(&meta.cpv.cpn())
-            .find(|v| v.slot.slot == meta.slot.slot);
+        let old_vdb = provider
+            .canonical_vdb_idx_for_slot(&meta.cpv.cpn(), &meta.slot.slot)
+            .map(|vi| &data.vdb.packages[vi]);
         let any_vdb_other_slot =
-            old_vdb.is_none() && data.vdb.get(&meta.cpv.cpn()).next().is_some();
+            old_vdb.is_none() && !provider.vdb_indices_for_cpn(&meta.cpv.cpn()).is_empty();
 
         let kind = if meta.is_binpkg {
             ActionKind::Binpkg
@@ -292,27 +292,30 @@ pub(crate) fn order_plan(
                 Blocker::None => continue,
             };
             let mut blocked_cpvs = Vec::new();
-            let Some(vdb_idxs) = data.vdb.by_cpn.get(&atom.cpn) else {
+            let vdb_idxs = provider.vdb_indices_for_cpn(&atom.cpn);
+            if vdb_idxs.is_empty() {
                 continue;
-            };
+            }
             for &vdb_idx in vdb_idxs {
                 let vdb = &data.vdb.packages[vdb_idx];
+                let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&data.config.updates, vdb);
                 let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
                 if !atom.matches_full(
-                    &vdb.cpv,
-                    &vdb.slot,
+                    &eff_cpv,
+                    &eff_slot,
                     (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
                     &vdb_eff_iuse,
                     &vdb.use_enabled,
                 ) {
                     continue;
                 }
-                if vdb.cpn == owner_cpn && vdb.slot.slot == owner_slot {
+                let eff_cpn = eff_cpv.cpn();
+                if eff_cpn == owner_cpn && eff_slot.slot == owner_slot {
                     continue;
                 }
                 blocked_cpvs.push(vdb.cpv.to_string());
 
-                let vdb_slot_key = (vdb.cpn.clone(), vdb.slot.slot.clone());
+                let vdb_slot_key = (eff_cpn, eff_slot.slot.clone());
                 if let Some(&repl_node) = slot_to_node.get(&vdb_slot_key) {
                     let edge_kind = match bkind {
                         BlockerKind::Hard => EdgeKind::HardBlocker,
@@ -366,12 +369,14 @@ pub(crate) fn order_plan(
         for rev in revs {
             let vdb_idx = rev.vdb_idx;
             let vdb = &data.vdb.packages[vdb_idx];
+            let (eff_vdb_cpv, eff_vdb_slot) = effective_vdb_cpv_slot(&data.config.updates, vdb);
+            let eff_vdb_cpn = eff_vdb_cpv.cpn();
             let bkind = match rev.atom.blocker {
                 Blocker::Hard => BlockerKind::Hard,
                 Blocker::Soft => BlockerKind::Soft,
                 Blocker::None => continue,
             };
-            if target_cpn == vdb.cpn && target_slot.slot == vdb.slot.slot {
+            if target_cpn == eff_vdb_cpn && target_slot.slot == eff_vdb_slot.slot {
                 continue;
             }
             if !rev.atom.matches_full(
@@ -388,7 +393,7 @@ pub(crate) fn order_plan(
                 .or_default()
                 .push(target_cpv.to_string());
 
-            let vdb_slot_key = (vdb.cpn.clone(), vdb.slot.slot.clone());
+            let vdb_slot_key = (eff_vdb_cpn, eff_vdb_slot.slot.clone());
             if let Some(&repl_node) = slot_to_node.get(&vdb_slot_key) {
                 // `vdb` is being replaced by `repl_node`: merge `repl_node` before `target`.
                 let edge_kind = match bkind {

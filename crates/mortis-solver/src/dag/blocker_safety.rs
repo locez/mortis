@@ -12,6 +12,7 @@ use mortis_pms::{Cpn, parse_dep_expr};
 use super::{ActionNode, vdb_effective_iuse};
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::PortageProvider;
+use crate::updates::{effective_vdb_cpv_slot, rewrite_dep_expr};
 
 /// Defense-in-depth safety gate before emitting `ActionKind::Uninstall` for an
 /// unreplaced installed VDB package:
@@ -83,14 +84,20 @@ pub(super) fn verify_no_kept_vdb_broken(
     uninstall_causes: &HashMap<usize, (String, GroundedAtom)>,
 ) -> Result<(), Box<ConflictReport>> {
     let data = provider.data();
-    let uninstalled_pkgs: Vec<(usize, &str)> = uninstall_by_vdb
+    let updates = &data.config.updates;
+    let uninstalled_pkgs: Vec<(usize, String, &str)> = uninstall_by_vdb
         .keys()
-        .map(|&vi| (vi, data.vdb.packages[vi].cpn.package.as_str()))
+        .map(|&vi| {
+            let p = &data.vdb.packages[vi];
+            let (eff_cpv, _) = effective_vdb_cpv_slot(updates, p);
+            (vi, eff_cpv.package, p.cpn.package.as_str())
+        })
         .collect();
 
     for (kept_idx, kept) in data.vdb.packages.iter().enumerate() {
+        let (eff_kept_cpv, eff_kept_slot) = effective_vdb_cpv_slot(updates, kept);
         if uninstall_by_vdb.contains_key(&kept_idx)
-            || slot_to_node.contains_key(&(kept.cpn.clone(), kept.slot.slot.clone()))
+            || slot_to_node.contains_key(&(eff_kept_cpv.cpn(), eff_kept_slot.slot))
         {
             continue;
         }
@@ -107,8 +114,10 @@ pub(super) fn verify_no_kept_vdb_broken(
                 kept.pdepend.as_str(),
             ),
         };
-        let mentions_any = uninstalled_pkgs.iter().any(|(_, pkg)| {
-            rdepend.contains(pkg) || idepend.contains(pkg) || pdepend.contains(pkg)
+        let mentions_any = uninstalled_pkgs.iter().any(|(_, eff_pkg, raw_pkg)| {
+            [rdepend, idepend, pdepend]
+                .iter()
+                .any(|raw| raw.contains(eff_pkg.as_str()) || raw.contains(raw_pkg))
         });
         if !mentions_any {
             continue;
@@ -124,9 +133,10 @@ pub(super) fn verify_no_kept_vdb_broken(
             if raw.trim().is_empty() {
                 continue;
             }
-            let Ok(expr) = parse_dep_expr(raw) else {
+            let Ok(mut expr) = parse_dep_expr(raw) else {
                 continue;
             };
+            rewrite_dep_expr(updates, &mut expr);
             let grounded = ground_dep_expr(&expr, &enabled);
             for g in &grounded {
                 if expr_needs_uninstalled_vdb(
@@ -210,21 +220,21 @@ fn expr_satisfied_post_plan(
                 return true;
             }
             let data = provider.data();
-            let Some(idxs) = data.vdb.by_cpn.get(&atom.cpn) else {
-                return false;
-            };
+            let updates = &data.config.updates;
+            let idxs = provider.vdb_indices_for_cpn(&atom.cpn);
             idxs.iter().any(|&vi| {
                 if excluded_vdb.is_some_and(|ex| ex.contains_key(&vi)) {
                     return false;
                 }
                 let v = &data.vdb.packages[vi];
-                if slot_to_node.contains_key(&(v.cpn.clone(), v.slot.slot.clone())) {
+                let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, v);
+                if slot_to_node.contains_key(&(eff_cpv.cpn(), eff_slot.slot.clone())) {
                     return false;
                 }
                 let eff_iuse = vdb_effective_iuse(provider, v);
                 atom.matches_full(
-                    &v.cpv,
-                    &v.slot,
+                    &eff_cpv,
+                    &eff_slot,
                     (!v.repo.is_empty()).then_some(v.repo.as_str()),
                     &eff_iuse,
                     &v.use_enabled,
@@ -251,20 +261,26 @@ fn find_uninstalled_vdb_in_expr(
                 return None;
             }
             let data = provider.data();
-            data.vdb.by_cpn.get(&atom.cpn)?.iter().copied().find(|&vi| {
-                if !uninstall_by_vdb.contains_key(&vi) {
-                    return false;
-                }
-                let v = &data.vdb.packages[vi];
-                let eff_iuse = vdb_effective_iuse(provider, v);
-                atom.matches_full(
-                    &v.cpv,
-                    &v.slot,
-                    (!v.repo.is_empty()).then_some(v.repo.as_str()),
-                    &eff_iuse,
-                    &v.use_enabled,
-                )
-            })
+            let updates = &data.config.updates;
+            provider
+                .vdb_indices_for_cpn(&atom.cpn)
+                .iter()
+                .copied()
+                .find(|&vi| {
+                    if !uninstall_by_vdb.contains_key(&vi) {
+                        return false;
+                    }
+                    let v = &data.vdb.packages[vi];
+                    let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, v);
+                    let eff_iuse = vdb_effective_iuse(provider, v);
+                    atom.matches_full(
+                        &eff_cpv,
+                        &eff_slot,
+                        (!v.repo.is_empty()).then_some(v.repo.as_str()),
+                        &eff_iuse,
+                        &v.use_enabled,
+                    )
+                })
         }
         GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => v
             .iter()

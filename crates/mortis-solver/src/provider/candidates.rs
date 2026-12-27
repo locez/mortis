@@ -4,16 +4,17 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use mortis_pms::{Cpn, Cpv, parse_dep_expr};
+use mortis_pms::{Cpn, Cpv, Slot};
 use mortis_store::use_eval::{EffectiveUse, PkgMeta};
 use resolvo::{Candidates, DenseIndex, HintDependenciesAvailable, NameId, SolvableId, StringId};
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, SolvableEntry};
 use crate::model::{
-    DepClass, ExclusionTag, GroundedAtom, GroundedExpr, deps_changed_vs_ebuild, eval_token_expr,
-    ground_dep_expr, reinstall_for_flags,
+    DepClass, ExclusionTag, GroundedAtom, deps_changed_vs_ebuild, eval_token_expr,
+    reinstall_for_flags,
 };
+use crate::updates::effective_vdb_cpv_slot;
 
 impl CandidateMeta {
     /// Returns `Some(repo)` when this candidate has a non-empty repository name.
@@ -86,12 +87,84 @@ impl<'a> PortageProvider<'a> {
     /// Returns `true` if at least one installed VDB package matches `atom`
     /// (skipping force-rebuilt entries when `skip_force_rebuilt` is `true`).
     pub(crate) fn has_matching_vdb(&self, atom: &GroundedAtom, skip_force_rebuilt: bool) -> bool {
-        self.data.vdb.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
-            idxs.iter().any(|&vi| {
-                (!skip_force_rebuilt || !self.is_vdb_force_rebuilt(vi))
-                    && self.cached_vdb_meta(vi).matches_atom(atom)
-            })
+        self.vdb_indices_for_cpn(&atom.cpn).iter().any(|&vi| {
+            (!skip_force_rebuilt || !self.is_vdb_force_rebuilt(vi))
+                && self.cached_vdb_meta(vi).matches_atom(atom)
         })
+    }
+
+    /// Returns `true` if `slot` has at least one visible non-VDB candidate
+    /// matching `atom`.
+    pub(super) fn slot_has_visible_match(
+        &self,
+        cpn: &Cpn,
+        slot: &str,
+        atom: &GroundedAtom,
+    ) -> bool {
+        self.visible_repo_candidates(cpn, Some(slot))
+            .chain(self.visible_binpkg_candidates(cpn, Some(slot)))
+            .any(|(_, m)| m.matches_atom(atom))
+    }
+
+    /// Returns the `Slot` of a visible repo/binpkg candidate with the exact same
+    /// CPV as `cpv` (preferring `installed_repo`), if present.
+    pub(super) fn same_cpv_visible_slot(&self, cpv: &Cpv, installed_repo: &str) -> Option<Slot> {
+        let cpn = cpv.cpn();
+        let mut fallback: Option<Slot> = None;
+        for (_, m) in self
+            .visible_repo_candidates(&cpn, None)
+            .chain(self.visible_binpkg_candidates(&cpn, None))
+        {
+            if m.cpv != *cpv {
+                continue;
+            }
+            if !installed_repo.is_empty() && m.repo == installed_repo {
+                return Some(m.slot.clone());
+            }
+            if fallback.is_none() {
+                fallback = Some(m.slot.clone());
+            }
+        }
+        fallback
+    }
+
+    /// Under `--changed-slot`, returns the target new main slot if installed
+    /// `vdb_idx`'s exact CPV (or latest visible replacement when no visible
+    /// `>= installed` candidate remains in the installed main slot) moved to a
+    /// different main slot.
+    pub(super) fn changed_main_slot_for_vdb(&self, vdb_idx: usize) -> Option<String> {
+        if !self.request.changed_slot || self.is_vdb_cli_excluded(vdb_idx) {
+            return None;
+        }
+        let vdb_meta = self.cached_vdb_meta(vdb_idx);
+        let cpn = vdb_meta.cpv.cpn();
+        let old_slot = vdb_meta.slot.slot.as_str();
+
+        // 1. Exact CPV moved to a different main slot (e.g. `foo-1.0:0` -> `foo-1.0:1`).
+        if let Some(eb_slot) = self.same_cpv_visible_slot(&vdb_meta.cpv, &vdb_meta.repo) {
+            return (eb_slot.slot != old_slot).then_some(eb_slot.slot);
+        }
+
+        // 2. Installed CPV was dropped from repo: only treat as a main-slot move
+        //    if the old slot has no visible `>= installed` candidate AND the
+        //    highest visible candidate across all slots is `>= installed` in a
+        //    different main slot.
+        let old_slot_active = self
+            .visible_repo_candidates(&cpn, Some(old_slot))
+            .chain(self.visible_binpkg_candidates(&cpn, Some(old_slot)))
+            .any(|(_, m)| m.cpv.version >= vdb_meta.cpv.version);
+        if old_slot_active {
+            return None;
+        }
+
+        let installed_repo = (!vdb_meta.repo.is_empty()).then_some(vdb_meta.repo.as_str());
+        let best = self
+            .visible_repo_candidates(&cpn, None)
+            .chain(self.visible_binpkg_candidates(&cpn, None))
+            .map(|(_, m)| m)
+            .min_by(|a, b| self.cmp_replacement(a, b, installed_repo))?;
+        (best.cpv.version >= vdb_meta.cpv.version && best.slot.slot != old_slot)
+            .then_some(best.slot.slot.clone())
     }
     /// Computes normalized explicit-plus-profile `IUSE` for `-N`/`-U` parity
     /// without triggering false rebuilds on retired legacy VDB implicit flags.
@@ -106,6 +179,7 @@ impl<'a> PortageProvider<'a> {
             return Rc::clone(m);
         }
         let vdb = &self.data.vdb.packages[vdb_idx];
+        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&self.data.config.updates, vdb);
         let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
         let mut raw_eff = vdb.iuse_effective.clone().unwrap_or_else(|| {
             let mut s = explicit.clone();
@@ -121,8 +195,8 @@ impl<'a> PortageProvider<'a> {
             .collect();
         let norm_iuse = self.normalize_iuse(&explicit);
         let meta = Rc::new(CandidateMeta {
-            cpv: vdb.cpv.clone(),
-            slot: vdb.slot.clone(),
+            cpv: eff_cpv,
+            slot: eff_slot,
             repo: vdb.repo.clone(),
             eff_use: EffectiveUse {
                 enabled,
@@ -378,7 +452,7 @@ impl<'a> PortageProvider<'a> {
 
     /// Computes the effective sub-slot of the preferred visible upgrade candidate
     /// for `(cpn, slot)` (used to detect pending `:=` rebuild triggers).
-    fn preferred_visible_subslot(&self, cpn: &Cpn, slot: &str) -> Option<String> {
+    pub(super) fn preferred_visible_subslot(&self, cpn: &Cpn, slot: &str) -> Option<String> {
         let key = (cpn.clone(), slot.to_owned());
         if let Some(cached) = self.state.borrow().preferred_subslot_cache.get(&key) {
             return cached.clone();
@@ -400,70 +474,6 @@ impl<'a> PortageProvider<'a> {
         res
     }
 
-    fn vdb_has_pending_subslot_upgrade(&self, vdb_idx: usize) -> bool {
-        let Some(binding_idxs) = self.vdb_bindings_by_idx.get(&vdb_idx) else {
-            return false;
-        };
-        let is_selective = self.is_selective();
-        for &bi in binding_idxs {
-            let b = &self.subslot_bindings[bi];
-            let dep_key = (b.dep_cpn.clone(), b.dep_slot.clone());
-            let dep_will_upgrade = self.request.empty_tree
-                || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
-                || (self.request.update
-                    && (self.request.deep || self.root_target_slots.contains(&dep_key)));
-            if !dep_will_upgrade {
-                continue;
-            }
-            if let Some(pref_ss) = self.preferred_visible_subslot(&b.dep_cpn, &b.dep_slot)
-                && pref_ss != b.bound_subslot
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(super) fn dep_blocks_vdb(
-        &self,
-        dep_cpn: &Cpn,
-        dep_slot: &str,
-        old_ss: &str,
-        vdb_idx: usize,
-    ) -> bool {
-        let vdb = &self.data.vdb.packages[vdb_idx];
-        let Some(idxs) = self.data.repos.by_cpn.get(dep_cpn) else {
-            return false;
-        };
-        for &repo_idx in idxs {
-            let pkg = &self.data.repos.packages[repo_idx];
-            if pkg.slot.slot != dep_slot || pkg.slot.effective_subslot() == old_ss {
-                continue;
-            }
-            if !pkg.rdepend.contains('!') && !pkg.depend.contains('!') {
-                continue;
-            }
-            let meta = self.cached_repo_meta(repo_idx);
-            if meta.excluded.is_some() {
-                continue;
-            }
-            for raw in [&pkg.rdepend, &pkg.depend] {
-                if let Ok(expr) = parse_dep_expr(raw) {
-                    for g in ground_dep_expr(&expr, &meta.eff_use.enabled) {
-                        if let GroundedExpr::Atom(a) = g
-                            && a.blocker.is_blocker()
-                            && a.matches_cpv(&vdb.cpv)
-                            && a.matches_slot(&vdb.slot)
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
     pub(super) fn build_pkg_slot_candidates(
         &self,
         name: NameId,
@@ -475,20 +485,31 @@ impl<'a> PortageProvider<'a> {
         let mut vdb_info: Option<(SolvableId, usize, CandidateMeta)> = None;
         let mut visible_non_vdb: Vec<(SolvableId, Rc<CandidateMeta>)> = Vec::new();
 
-        if let Some(idxs) = self.data.vdb.by_cpn.get(cpn) {
-            for &vdb_idx in idxs {
-                if self.data.vdb.packages[vdb_idx].slot.slot != slot {
-                    continue;
-                }
-                let meta = (*self.cached_vdb_meta(vdb_idx)).clone();
-                let sid = self
-                    .state
-                    .borrow_mut()
-                    .arena
-                    .alloc_solvable(SolvableEntry::Vdb { name, vdb_idx });
-                all_sids.push(sid);
-                vdb_info = Some((sid, vdb_idx, meta));
-            }
+        let slot_vdb_idxs: Vec<usize> = self
+            .vdb_indices_for_cpn(cpn)
+            .iter()
+            .copied()
+            .filter(|&vi| self.cached_vdb_meta(vi).slot.slot == slot)
+            .collect();
+        if slot_vdb_idxs.len() > 1 {
+            let cpvs: Vec<String> = slot_vdb_idxs
+                .iter()
+                .map(|&vi| self.data.vdb.packages[vi].cpv.to_string())
+                .collect();
+            self.state.borrow_mut().warnings.push(format!(
+                "duplicate VDB entries in slot {cpn}:{slot} ({}); using highest version",
+                cpvs.join(", ")
+            ));
+        }
+        if let Some(vdb_idx) = self.canonical_vdb_idx_for_slot(cpn, slot) {
+            let meta = (*self.cached_vdb_meta(vdb_idx)).clone();
+            let sid = self
+                .state
+                .borrow_mut()
+                .arena
+                .alloc_solvable(SolvableEntry::Vdb { name, vdb_idx });
+            all_sids.push(sid);
+            vdb_info = Some((sid, vdb_idx, meta));
         }
 
         if self.binpkgs_enabled()
@@ -608,15 +629,10 @@ impl<'a> PortageProvider<'a> {
 
                 if want_check
                     && self.request.changed_slot
-                    && let Some(eb) = self
-                        .data
-                        .repos
-                        .find(
-                            &vdb_meta.cpv,
-                            (!vdb_meta.repo.is_empty()).then_some(vdb_meta.repo.as_str()),
-                        )
-                        .or_else(|| self.data.repos.find(&vdb_meta.cpv, None))
-                    && eb.slot != vdb_meta.slot
+                    && let Some(eb_slot) = self.same_cpv_visible_slot(&vdb_meta.cpv, &vdb_meta.repo)
+                    && eb_slot.slot == vdb_meta.slot.slot
+                    && eb_slot != vdb_meta.slot
+                    && top_meta.cpv.version >= vdb_meta.cpv.version
                 {
                     slot_rebuild = true;
                 }
@@ -893,20 +909,16 @@ impl<'a> PortageProvider<'a> {
         if self.request.empty_tree {
             return true;
         }
-        let vdb = &self.data.vdb.packages[vdb_idx];
-        let key = (vdb.cpn.clone(), vdb.slot.slot.clone());
+        let vdb_meta = self.cached_vdb_meta(vdb_idx);
+        let cpn = vdb_meta.cpv.cpn();
+        let key = (cpn.clone(), vdb_meta.slot.slot.clone());
         let needs_replace = self.preserved_slots.contains(&key)
             || (self.reinstall_target_slots.contains(&key) && !self.is_selective());
         if !needs_replace {
             return false;
         }
-        let slot = Some(vdb.slot.slot.as_str());
-        self.visible_repo_candidates(&vdb.cpn, slot)
-            .next()
-            .is_some()
-            || self
-                .visible_binpkg_candidates(&vdb.cpn, slot)
-                .next()
-                .is_some()
+        let slot = Some(vdb_meta.slot.slot.as_str());
+        self.visible_repo_candidates(&cpn, slot).next().is_some()
+            || self.visible_binpkg_candidates(&cpn, slot).next().is_some()
     }
 }

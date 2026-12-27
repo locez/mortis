@@ -15,6 +15,7 @@ use mortis_store::cache::EbuildHydrator;
 use crate::provider::SolverData;
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
 use crate::target::parse_bare_template;
+use crate::updates::rewrite_dep_atom;
 
 /// Maximum BFS expansion rounds per hydration closure call.
 pub(crate) const MAX_HYDRATE_ROUNDS: usize = 8;
@@ -72,11 +73,17 @@ pub(crate) fn collect_initial_seeds(
         }
     }
 
-    if request.update || request.deep || request.newuse || request.changed_use || request.empty_tree
+    if request.update
+        || request.deep
+        || request.newuse
+        || request.changed_use
+        || request.changed_slot
+        || request.empty_tree
     {
         for vdb in &data.vdb.packages {
-            if data.repos.has_uncached(&vdb.cpn) {
-                seeds.insert(vdb.cpn.clone());
+            let eff_cpn = data.config.updates.rewrite_cpn(&vdb.cpn);
+            if data.repos.has_uncached(&eff_cpn) {
+                seeds.insert(eff_cpn);
             }
         }
     }
@@ -153,8 +160,9 @@ fn add_atom_or_bare_seed(data: &SolverData, raw: &str, seeds: &mut BTreeSet<Cpn>
         return;
     }
     if let Ok(atom) = trimmed.parse::<DepAtom>() {
-        if data.repos.has_uncached(&atom.cpn) {
-            seeds.insert(atom.cpn);
+        let rewritten = rewrite_dep_atom(&data.config.updates, &atom);
+        if data.repos.has_uncached(&rewritten.cpn) {
+            seeds.insert(rewritten.cpn);
         }
     } else if let Some((pkg_name, template)) = parse_bare_template(trimmed) {
         for (cpn, items) in &data.repos.uncached_by_cpn {

@@ -1,0 +1,180 @@
+//! Pure `profiles/updates` (`move` / `slotmove`) rewriting helpers shared across
+//! SAT resolution, `depclean`, `why`, `WorldMatcher`, sets, and hydration.
+
+use std::collections::HashMap;
+
+use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep};
+use mortis_store::config::{RepoUpdates, UpdateEntry};
+use mortis_store::vdb::{VdbIndex, VdbPkg};
+
+/// Applies chronological `move` and `slotmove` directives from `updates` to `atom`.
+pub(crate) fn rewrite_dep_atom(updates: &RepoUpdates, atom: &DepAtom) -> DepAtom {
+    if updates.is_empty() {
+        return atom.clone();
+    }
+    let mut cur = atom.clone();
+    for entry in &updates.entries {
+        match entry {
+            UpdateEntry::Move { old, new } => {
+                if cur.cpn == *old {
+                    cur.cpn = new.clone();
+                }
+            }
+            UpdateEntry::SlotMove {
+                atom: move_atom,
+                old_slot,
+                new_slot,
+            } => {
+                if cur.cpn != move_atom.cpn {
+                    continue;
+                }
+                let ver_ok = if move_atom.op.is_none() {
+                    true
+                } else if let Some(ver) = &cur.version {
+                    let cpv = Cpv {
+                        category: cur.cpn.category.clone(),
+                        package: cur.cpn.package.clone(),
+                        version: ver.clone(),
+                    };
+                    move_atom.matches_cpv(&cpv)
+                } else {
+                    false
+                };
+                if ver_ok && let Some(sd) = &cur.slot {
+                    cur.slot = Some(rewrite_slot_dep(sd, old_slot, new_slot));
+                }
+            }
+        }
+    }
+    cur
+}
+
+fn rewrite_slot_dep(sd: &SlotDep, old_slot: &Slot, new_slot: &Slot) -> SlotDep {
+    let apply_sub = |cur_ss: &str| -> String {
+        if old_slot.subslot.is_none() && new_slot.subslot.is_none() {
+            cur_ss.to_owned()
+        } else {
+            new_slot.effective_subslot().to_owned()
+        }
+    };
+    match sd {
+        SlotDep::Exact(s, None) if old_slot.subslot.is_none() && *s == old_slot.slot => {
+            SlotDep::Exact(new_slot.slot.clone(), new_slot.subslot.clone())
+        }
+        SlotDep::SlotEqual(s) if old_slot.subslot.is_none() && *s == old_slot.slot => {
+            SlotDep::SlotEqual(new_slot.slot.clone())
+        }
+        SlotDep::Exact(s, Some(ss))
+            if *s == old_slot.slot
+                && old_slot
+                    .subslot
+                    .as_deref()
+                    .is_none_or(|want| want == ss.as_str()) =>
+        {
+            SlotDep::Exact(new_slot.slot.clone(), Some(apply_sub(ss)))
+        }
+        SlotDep::SlotSubslotEqual(s, ss)
+            if *s == old_slot.slot
+                && old_slot
+                    .subslot
+                    .as_deref()
+                    .is_none_or(|want| want == ss.as_str()) =>
+        {
+            SlotDep::SlotSubslotEqual(new_slot.slot.clone(), apply_sub(ss))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Applies `updates` in-place to every `DepAtom` inside a parsed `DepExpr`.
+pub(crate) fn rewrite_dep_expr(updates: &RepoUpdates, expr: &mut DepExpr<DepAtom>) {
+    if updates.is_empty() {
+        return;
+    }
+    match expr {
+        DepExpr::Item(atom) => *atom = rewrite_dep_atom(updates, atom),
+        DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
+            for item in items {
+                rewrite_dep_expr(updates, item);
+            }
+        }
+        DepExpr::UseCond { body, .. } => {
+            for item in body {
+                rewrite_dep_expr(updates, item);
+            }
+        }
+    }
+}
+
+/// Returns the post-`updates` effective `(Cpv, Slot)` for an installed VDB package.
+pub(crate) fn effective_vdb_cpv_slot(updates: &RepoUpdates, vdb: &VdbPkg) -> (Cpv, Slot) {
+    if updates.is_empty() {
+        (vdb.cpv.clone(), vdb.slot.clone())
+    } else {
+        (
+            updates.rewrite_cpv(&vdb.cpv),
+            updates.rewrite_slot(&vdb.cpv, &vdb.slot),
+        )
+    }
+}
+
+/// Builds a `Cpn -> Vec<vdb_idx>` map keyed by post-`updates` CPN when `updates`
+/// is non-empty; returns `None` when `updates` is empty (zero allocation fast path).
+pub(crate) fn build_effective_vdb_index(
+    updates: &RepoUpdates,
+    vdb: &VdbIndex,
+) -> Option<HashMap<Cpn, Vec<usize>>> {
+    if updates.is_empty() {
+        return None;
+    }
+    let mut map: HashMap<Cpn, Vec<usize>> = HashMap::with_capacity(vdb.by_cpn.len());
+    for (idx, pkg) in vdb.packages.iter().enumerate() {
+        let eff_cpn = updates.rewrite_cpn(&pkg.cpn);
+        map.entry(eff_cpn).or_default().push(idx);
+    }
+    Some(map)
+}
+
+/// Returns the VDB package indices matching effective `cpn`.
+pub(crate) fn vdb_indices_for_effective_cpn<'a>(
+    vdb: &'a VdbIndex,
+    effective_by_cpn: Option<&'a HashMap<Cpn, Vec<usize>>>,
+    cpn: &Cpn,
+) -> &'a [usize] {
+    match effective_by_cpn {
+        Some(map) => map.get(cpn).map(Vec::as_slice).unwrap_or(&[]),
+        None => vdb.by_cpn.get(cpn).map(Vec::as_slice).unwrap_or(&[]),
+    }
+}
+
+/// Selects the single canonical VDB index for `(cpn, slot)` (highest
+/// `(version, counter, vdb_idx)`), preventing duplicate same-slot VDB entries
+/// from creating ghost solvables or inconsistent slot lookups.
+pub(crate) fn canonical_vdb_idx(
+    vdb: &VdbIndex,
+    updates: &RepoUpdates,
+    effective_by_cpn: Option<&HashMap<Cpn, Vec<usize>>>,
+    cpn: &Cpn,
+    slot: &str,
+) -> Option<usize> {
+    vdb_indices_for_effective_cpn(vdb, effective_by_cpn, cpn)
+        .iter()
+        .copied()
+        .filter(|&vi| {
+            let p = &vdb.packages[vi];
+            if updates.is_empty() {
+                p.slot.slot == slot
+            } else {
+                updates.rewrite_slot(&p.cpv, &p.slot).slot == slot
+            }
+        })
+        .max_by(|&a, &b| {
+            let pa = &vdb.packages[a];
+            let pb = &vdb.packages[b];
+            pa.cpv
+                .version
+                .cmp(&pb.cpv.version)
+                .then_with(|| pa.counter.cmp(&pb.counter))
+                .then_with(|| a.cmp(&b))
+        })
+}

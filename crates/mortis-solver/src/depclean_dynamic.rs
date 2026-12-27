@@ -67,7 +67,7 @@ pub(crate) fn substitute_live_pkg_deps(
     }
 
     let preserved = if eapi_supports_slot_operator(&vdb_pkg.eapi) {
-        find_built_slot_operator_atoms(vdb_pkg)
+        find_built_slot_operator_atoms(vdb_pkg)?
     } else {
         Default::default()
     };
@@ -114,27 +114,25 @@ impl PreservedBuiltAtoms {
     }
 }
 
-fn find_built_slot_operator_atoms(vdb_pkg: &VdbPkg) -> PreservedBuiltAtoms {
-    PreservedBuiltAtoms {
-        depend: collect_field_built_atoms(&vdb_pkg.depend, vdb_pkg),
-        rdepend: collect_field_built_atoms(&vdb_pkg.rdepend, vdb_pkg),
-        bdepend: collect_field_built_atoms(&vdb_pkg.bdepend, vdb_pkg),
-        idepend: collect_field_built_atoms(&vdb_pkg.idepend, vdb_pkg),
-        pdepend: collect_field_built_atoms(&vdb_pkg.pdepend, vdb_pkg),
-    }
+fn find_built_slot_operator_atoms(vdb_pkg: &VdbPkg) -> Option<PreservedBuiltAtoms> {
+    Some(PreservedBuiltAtoms {
+        depend: collect_field_built_atoms(&vdb_pkg.depend, vdb_pkg)?,
+        rdepend: collect_field_built_atoms(&vdb_pkg.rdepend, vdb_pkg)?,
+        bdepend: collect_field_built_atoms(&vdb_pkg.bdepend, vdb_pkg)?,
+        idepend: collect_field_built_atoms(&vdb_pkg.idepend, vdb_pkg)?,
+        pdepend: collect_field_built_atoms(&vdb_pkg.pdepend, vdb_pkg)?,
+    })
 }
 
-fn collect_field_built_atoms(raw: &str, vdb_pkg: &VdbPkg) -> Vec<String> {
+fn collect_field_built_atoms(raw: &str, vdb_pkg: &VdbPkg) -> Option<Vec<String>> {
     if !raw.contains('=') || !raw.contains('/') {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let Ok(parsed) = parse_dep_expr(raw) else {
-        return Vec::new();
-    };
+    let parsed = parse_dep_expr(raw).ok()?;
     let grounded = ground_dep_expr(&parsed, &vdb_pkg.use_enabled);
     let mut out = Vec::new();
     collect_built_in_exprs(&grounded, &mut out);
-    out
+    Some(out)
 }
 
 fn collect_built_in_exprs(exprs: &[GroundedExpr], out: &mut Vec<String>) {
@@ -147,9 +145,37 @@ fn collect_built_in_exprs(exprs: &[GroundedExpr], out: &mut Vec<String>) {
                     out.push(atom.to_string());
                 }
             }
-            GroundedExpr::AllOf(inner) | GroundedExpr::AnyOf(inner) => {
-                collect_built_in_exprs(inner, out);
+            GroundedExpr::AllOf(inner) => collect_built_in_exprs(inner, out),
+            GroundedExpr::AnyOf(_) => {
+                if expr_has_built_slot_op(expr) {
+                    out.push(format_grounded_expr(expr));
+                }
             }
+        }
+    }
+}
+
+fn expr_has_built_slot_op(expr: &GroundedExpr) -> bool {
+    match expr {
+        GroundedExpr::Atom(atom) => {
+            !atom.blocker.is_blocker() && matches!(atom.slot, Some(SlotDep::SlotSubslotEqual(..)))
+        }
+        GroundedExpr::AllOf(inner) | GroundedExpr::AnyOf(inner) => {
+            inner.iter().any(expr_has_built_slot_op)
+        }
+    }
+}
+
+fn format_grounded_expr(expr: &GroundedExpr) -> String {
+    match expr {
+        GroundedExpr::Atom(atom) => atom.to_string(),
+        GroundedExpr::AllOf(items) => {
+            let parts: Vec<String> = items.iter().map(format_grounded_expr).collect();
+            format!("( {} )", parts.join(" "))
+        }
+        GroundedExpr::AnyOf(branches) => {
+            let parts: Vec<String> = branches.iter().map(format_grounded_expr).collect();
+            format!("|| ( {} )", parts.join(" "))
         }
     }
 }

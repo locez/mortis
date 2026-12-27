@@ -10,6 +10,7 @@ use mortis_pms::{Cpn, SlotDep, parse_dep_expr};
 
 use super::{CandidateMeta, PortageProvider};
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::updates::rewrite_dep_expr;
 
 const MAX_REQUIRED_GRAPH_SLOTS: usize = 8192;
 
@@ -104,12 +105,9 @@ impl PortageProvider<'_> {
     }
 
     fn preferred_bfs_candidate(&self, cpn: &Cpn, slot: &str) -> Option<BfsCandidate> {
-        let vdb_opt = self.data.vdb.by_cpn.get(cpn).and_then(|idxs| {
-            idxs.iter()
-                .copied()
-                .find(|&vi| self.data.vdb.packages[vi].slot.slot == slot)
-                .map(|vi| (vi, self.cached_vdb_meta(vi)))
-        });
+        let vdb_opt = self
+            .canonical_vdb_idx_for_slot(cpn, slot)
+            .map(|vi| (vi, self.cached_vdb_meta(vi)));
         let installed_repo = vdb_opt.as_ref().map(|(_, m)| m.repo.as_str());
 
         let slot_key = (cpn.clone(), slot.to_owned());
@@ -212,7 +210,12 @@ impl PortageProvider<'_> {
                     raws.push(bdepend);
                 }
                 for raw in raws {
-                    parse_unconditional_atoms_into(raw, &meta.eff_use.enabled, out);
+                    parse_unconditional_atoms_into(
+                        raw,
+                        &meta.eff_use.enabled,
+                        Some(&self.data.config.updates),
+                        out,
+                    );
                 }
             }
             BfsCandidate::Binpkg { binpkg_idx, meta } => {
@@ -222,7 +225,7 @@ impl PortageProvider<'_> {
                     pkg.rdepend.as_str(),
                     pkg.pdepend.as_str(),
                 ] {
-                    parse_unconditional_atoms_into(raw, &meta.eff_use.enabled, out);
+                    parse_unconditional_atoms_into(raw, &meta.eff_use.enabled, None, out);
                 }
             }
             BfsCandidate::Ebuild { repo_idx, meta } => {
@@ -234,7 +237,7 @@ impl PortageProvider<'_> {
                     pkg.rdepend.as_str(),
                     pkg.pdepend.as_str(),
                 ] {
-                    parse_unconditional_atoms_into(raw, &meta.eff_use.enabled, out);
+                    parse_unconditional_atoms_into(raw, &meta.eff_use.enabled, None, out);
                 }
             }
         }
@@ -262,12 +265,16 @@ impl PortageProvider<'_> {
 fn parse_unconditional_atoms_into(
     raw: &str,
     enabled: &BTreeSet<String>,
+    updates: Option<&mortis_store::config::RepoUpdates>,
     out: &mut Vec<GroundedAtom>,
 ) {
     if raw.trim().is_empty() {
         return;
     }
-    if let Ok(expr) = parse_dep_expr(raw) {
+    if let Ok(mut expr) = parse_dep_expr(raw) {
+        if let Some(u) = updates {
+            rewrite_dep_expr(u, &mut expr);
+        }
         let grounded = ground_dep_expr(&expr, enabled);
         collect_unconditional_positive_atoms(&grounded, out);
     }

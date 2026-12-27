@@ -27,6 +27,7 @@ use mortis_store::config::{ConfiguredSet, PortageConfig, SetPluginExpander};
 use mortis_store::vdb::{VdbIndex, VdbPkg, vdb_packages_owning};
 
 use crate::target::{TargetError, format_set_did_you_mean};
+use crate::updates::{effective_vdb_cpv_slot, rewrite_dep_atom, rewrite_dep_expr};
 
 const CORE_BUILTINS: [&str; 8] = [
     "installed",
@@ -131,9 +132,10 @@ impl<'a> SetExpansionCache<'a> {
         }
         let inc_refs: Vec<&str> = key.0.iter().map(String::as_str).collect();
         let exc_refs: Vec<&str> = key.1.iter().map(String::as_str).collect();
-        let atoms: Vec<DepAtom> = vdb_packages_owning(&config.root, vdb, &inc_refs, &exc_refs)
+        let eroot = config.eroot();
+        let atoms: Vec<DepAtom> = vdb_packages_owning(&eroot, vdb, &inc_refs, &exc_refs)
             .into_iter()
-            .filter_map(vdb_slot_atom)
+            .filter_map(|pkg| vdb_slot_atom(config, pkg))
             .collect();
         self.owner_results.insert(key, atoms.clone());
         atoms
@@ -208,21 +210,22 @@ pub(crate) fn expand_set(
             return Ok(());
         }
         "system" => {
-            push_raw_atoms(sets.system.iter().map(String::as_str), out);
+            push_raw_atoms(config, sets.system.iter().map(String::as_str), out);
             return Ok(());
         }
         "profile" => {
-            push_raw_atoms(sets.profile.iter().map(String::as_str), out);
+            push_raw_atoms(config, sets.profile.iter().map(String::as_str), out);
             return Ok(());
         }
         "selected" => {
-            push_raw_atoms(sets.selected.iter().map(String::as_str), out);
+            let pkg_atoms = selected_package_atoms(config);
+            push_raw_atoms(config, pkg_atoms.iter().map(String::as_str), out);
             expand_world_sets(config, vdb, visited, cache, out, false)?;
             return Ok(());
         }
         "selected-packages" => {
             let pkg_atoms = selected_package_atoms(config);
-            push_raw_atoms(pkg_atoms.iter().map(String::as_str), out);
+            push_raw_atoms(config, pkg_atoms.iter().map(String::as_str), out);
             return Ok(());
         }
         "selected-sets" => {
@@ -231,7 +234,7 @@ pub(crate) fn expand_set(
         }
         "installed" => {
             for pkg in &vdb.packages {
-                if let Some(atom) = vdb_slot_atom(pkg) {
+                if let Some(atom) = vdb_slot_atom(config, pkg) {
                     out.push_atom(atom);
                 }
             }
@@ -243,13 +246,27 @@ pub(crate) fn expand_set(
             }
             for entry in &sets.preserved_rebuild {
                 if let Ok(cpv) = entry.cpv.parse::<Cpv>() {
-                    let slot = vdb
-                        .find(&cpv)
-                        .map(|v| v.slot.slot.clone())
-                        .or_else(|| entry.key.split_once(':').map(|(_, s)| s.to_owned()))
-                        .unwrap_or_else(|| "0".to_owned());
-                    out.preserved_slots.insert((cpv.cpn(), slot.clone()));
-                    if let Ok(atom) = format!("{}:{slot}", cpv.cpn()).parse::<DepAtom>() {
+                    let (eff_cpv, eff_slot) = if let Some(v) = vdb.find(&cpv) {
+                        let (c, s) = effective_vdb_cpv_slot(&config.updates, v);
+                        (c, s.slot)
+                    } else {
+                        let raw_slot = entry
+                            .key
+                            .split_once(':')
+                            .map(|(_, s)| s.to_owned())
+                            .unwrap_or_else(|| "0".to_owned());
+                        let parsed_slot = raw_slot.parse::<Slot>().unwrap_or(Slot {
+                            slot: raw_slot,
+                            subslot: None,
+                        });
+                        (
+                            config.updates.rewrite_cpv(&cpv),
+                            config.updates.rewrite_slot(&cpv, &parsed_slot).slot,
+                        )
+                    };
+                    out.preserved_slots
+                        .insert((eff_cpv.cpn(), eff_slot.clone()));
+                    if let Ok(atom) = format!("{}:{eff_slot}", eff_cpv.cpn()).parse::<DepAtom>() {
                         out.push_atom(atom);
                     }
                 }
@@ -340,7 +357,7 @@ fn expand_configured_set(
             }
         }
         "portage.sets.dbapi.VariableSet" => {
-            if let Some(atoms) = eval_variable_set(cfg, vdb) {
+            if let Some(atoms) = eval_variable_set(config, cfg, vdb) {
                 for atom in atoms {
                     out.push_atom(atom);
                 }
@@ -378,27 +395,28 @@ fn expand_configured_set(
         }
         "portage.sets.dbapi.EverythingSet" => {
             for pkg in &vdb.packages {
-                if let Some(atom) = vdb_slot_atom(pkg) {
+                if let Some(atom) = vdb_slot_atom(config, pkg) {
                     out.push_atom(atom);
                 }
             }
             return Ok(());
         }
         "portage.sets.profiles.PackagesSystemSet" => {
-            push_raw_atoms(config.sets.system.iter().map(String::as_str), out);
+            push_raw_atoms(config, config.sets.system.iter().map(String::as_str), out);
             return Ok(());
         }
         "portage.sets.ProfilePackageSet.ProfilePackageSet" => {
-            push_raw_atoms(config.sets.profile.iter().map(String::as_str), out);
+            push_raw_atoms(config, config.sets.profile.iter().map(String::as_str), out);
             return Ok(());
         }
         "portage.sets.files.WorldSelectedSet" => {
-            push_raw_atoms(config.sets.selected.iter().map(String::as_str), out);
+            let pkg_atoms = selected_package_atoms(config);
+            push_raw_atoms(config, pkg_atoms.iter().map(String::as_str), out);
             return expand_world_sets(config, vdb, visited, cache, out, false);
         }
         "portage.sets.files.WorldSelectedPackagesSet" => {
             let pkg_atoms = selected_package_atoms(config);
-            push_raw_atoms(pkg_atoms.iter().map(String::as_str), out);
+            push_raw_atoms(config, pkg_atoms.iter().map(String::as_str), out);
             return Ok(());
         }
         "portage.sets.files.WorldSelectedSetsSet" => {
@@ -435,7 +453,7 @@ fn expand_configured_set(
         if let Some(sub) = t.strip_prefix('@') {
             expand_set(config, vdb, sub, visited, cache, out)?;
         } else if let Ok(atom) = t.parse::<DepAtom>() {
-            out.push_atom(atom);
+            out.push_atom(rewrite_dep_atom(&config.updates, &atom));
         } else {
             out.push_warning(format!(
                 "ignoring invalid atom '{t}' returned by package set '@{name}'"
@@ -507,7 +525,11 @@ fn builtin_default_configured_set(name: &str) -> Option<ConfiguredSet> {
 /// Returns `None` when `metadata-source` is non-`vartree`, `variable` is not
 /// cached on [`VdbPkg`] (e.g. `INHERITED`), or extended Portage atom syntax is
 /// present — signalling the caller to delegate to [`SetPluginExpander`].
-fn eval_variable_set(cfg: &ConfiguredSet, vdb: &VdbIndex) -> Option<Vec<DepAtom>> {
+fn eval_variable_set(
+    config: &PortageConfig,
+    cfg: &ConfiguredSet,
+    vdb: &VdbIndex,
+) -> Option<Vec<DepAtom>> {
     if let Some(src) = cfg.fields.get("metadata-source")
         && src.trim() != "vartree"
     {
@@ -547,23 +569,36 @@ fn eval_variable_set(cfg: &ConfiguredSet, vdb: &VdbIndex) -> Option<Vec<DepAtom>
         }
         let inc_atoms: Vec<DepAtom> = includes
             .iter()
-            .map(|s| s.parse::<DepAtom>().ok())
+            .map(|s| {
+                s.parse::<DepAtom>()
+                    .ok()
+                    .map(|a| rewrite_dep_atom(&config.updates, &a))
+            })
             .collect::<Option<_>>()?;
         let exc_atoms: Vec<DepAtom> = excludes
             .iter()
-            .map(|s| s.parse::<DepAtom>().ok())
+            .map(|s| {
+                s.parse::<DepAtom>()
+                    .ok()
+                    .map(|a| rewrite_dep_atom(&config.updates, &a))
+            })
             .collect::<Option<_>>()?;
         let exc_out_atoms: Vec<DepAtom> = excludes_output
             .iter()
-            .map(|s| s.parse::<DepAtom>().ok())
+            .map(|s| {
+                s.parse::<DepAtom>()
+                    .ok()
+                    .map(|a| rewrite_dep_atom(&config.updates, &a))
+            })
             .collect::<Option<_>>()?;
 
         let mut out = Vec::new();
         for pkg in &vdb.packages {
+            let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&config.updates, pkg);
             let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
             if exc_out_atoms
                 .iter()
-                .any(|ex| ex.matches_pkg(&pkg.cpv, Some(&pkg.slot), pkg_repo))
+                .any(|ex| ex.matches_pkg(&eff_cpv, Some(&eff_slot), pkg_repo))
             {
                 continue;
             }
@@ -579,12 +614,13 @@ fn eval_variable_set(cfg: &ConfiguredSet, vdb: &VdbIndex) -> Option<Vec<DepAtom>
                 continue;
             }
             let mut dep_atoms = Vec::new();
-            if let Ok(expr) = parse_dep_expr(raw) {
-                collect_flat_dep_atoms(&expr, &mut dep_atoms);
+            if let Ok(mut expr) = parse_dep_expr(raw) {
+                rewrite_dep_expr(&config.updates, &mut expr);
+                collect_flat_dep_atoms(&expr, &pkg.use_enabled, &mut dep_atoms);
             } else {
                 for tok in raw.split_whitespace() {
                     if let Ok(a) = tok.parse::<DepAtom>() {
-                        dep_atoms.push(a);
+                        dep_atoms.push(rewrite_dep_atom(&config.updates, &a));
                     }
                 }
             }
@@ -605,7 +641,7 @@ fn eval_variable_set(cfg: &ConfiguredSet, vdb: &VdbIndex) -> Option<Vec<DepAtom>
                     break;
                 }
             }
-            if matched && let Some(atom) = vdb_slot_atom(pkg) {
+            if matched && let Some(atom) = vdb_slot_atom(config, pkg) {
                 out.push(atom);
             }
         }
@@ -637,7 +673,7 @@ fn eval_variable_set(cfg: &ConfiguredSet, vdb: &VdbIndex) -> Option<Vec<DepAtom>
     let mut out = Vec::new();
     for pkg in &vdb.packages {
         if vdb_var_matches_tokens(pkg, variable, &inc_set, &exc_set)
-            && let Some(atom) = vdb_slot_atom(pkg)
+            && let Some(atom) = vdb_slot_atom(config, pkg)
         {
             out.push(atom);
         }
@@ -681,20 +717,28 @@ fn vdb_var_matches_tokens(
     true
 }
 
-/// Flattens a parsed `*DEPEND` expression matching Portage
-/// `use_reduce(values, token_class=Atom, flat=True)` with default empty `uselist`.
-fn collect_flat_dep_atoms(expr: &DepExpr<DepAtom>, out: &mut Vec<DepAtom>) {
+/// Flattens a parsed `*DEPEND` expression against each installed VDB package's
+/// active `USE` list (matching Portage `use_reduce(values, uselist=pkg_use, flat=True)`).
+fn collect_flat_dep_atoms(
+    expr: &DepExpr<DepAtom>,
+    uselist: &BTreeSet<String>,
+    out: &mut Vec<DepAtom>,
+) {
     match expr {
         DepExpr::Item(atom) => out.push(atom.clone()),
         DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
             for item in items {
-                collect_flat_dep_atoms(item, out);
+                collect_flat_dep_atoms(item, uselist, out);
             }
         }
-        DepExpr::UseCond { negated, body, .. } => {
-            if *negated {
+        DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            if uselist.contains(flag) != *negated {
                 for item in body {
-                    collect_flat_dep_atoms(item, out);
+                    collect_flat_dep_atoms(item, uselist, out);
                 }
             }
         }
@@ -761,41 +805,70 @@ fn expand_raw_entries<'a>(
         if let Some(sub) = t.strip_prefix('@') {
             expand_set(config, vdb, sub, visited, cache, out)?;
         } else if let Ok(atom) = t.parse::<DepAtom>() {
-            out.push_atom(atom);
+            out.push_atom(rewrite_dep_atom(&config.updates, &atom));
         }
     }
     Ok(())
 }
 
-fn push_raw_atoms<'a>(raws: impl IntoIterator<Item = &'a str>, out: &mut ExpandedSet) {
+fn push_raw_atoms<'a>(
+    config: &PortageConfig,
+    raws: impl IntoIterator<Item = &'a str>,
+    out: &mut ExpandedSet,
+) {
     for raw in raws {
         if let Ok(atom) = raw.trim().parse::<DepAtom>() {
-            out.push_atom(atom);
+            out.push_atom(rewrite_dep_atom(&config.updates, &atom));
         }
     }
 }
 
-fn vdb_slot_atom(pkg: &VdbPkg) -> Option<DepAtom> {
-    format!("{}:{}", pkg.cpn, pkg.slot.slot)
+fn vdb_slot_atom(config: &PortageConfig, pkg: &VdbPkg) -> Option<DepAtom> {
+    let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&config.updates, pkg);
+    format!("{}:{}", eff_cpv.cpn(), eff_slot.slot)
         .parse::<DepAtom>()
         .ok()
 }
 
+/// Returns atoms strictly belonging to `/var/lib/portage/world` (`@selected-packages`),
+/// excluding `@world_sets` atoms that `PortageConfig` also unions into `sets.selected`
+/// while preserving synthetic in-memory fixtures that populate only `sets.selected`.
+pub(crate) fn selected_only_atoms(config: &PortageConfig) -> Vec<String> {
+    let sets = &config.sets;
+    if !sets.selected_packages.is_empty() {
+        return sets.selected_packages.clone();
+    }
+    if !sets.world_sets_atoms.is_empty() {
+        let ws: HashSet<&str> = sets.world_sets_atoms.iter().map(String::as_str).collect();
+        return sets
+            .selected
+            .iter()
+            .filter(|a| !ws.contains(a.as_str()))
+            .cloned()
+            .collect();
+    }
+    sets.selected.clone()
+}
+
 /// Returns `/var/lib/portage/world` atoms strictly (excluding `world_sets`),
-/// falling back to `config.sets.selected` for in-memory synthetic fixtures.
+/// using `config.sets.selected_packages` / `config.eroot()` and falling back to
+/// `selected_only_atoms` for in-memory synthetic fixtures.
 fn selected_package_atoms(config: &PortageConfig) -> Vec<String> {
-    if config.root.as_os_str().is_empty() {
-        return config.sets.selected.clone();
+    if !config.sets.selected_packages.is_empty() {
+        return config.sets.selected_packages.clone();
     }
-    let var_portage = config.root.join("var/lib/portage");
-    let world_path = var_portage.join("world");
-    if world_path.is_file() {
-        return read_grab_lines(&world_path);
+    let eroot = config.eroot();
+    if !eroot.as_os_str().is_empty() {
+        let var_portage = eroot.join("var/lib/portage");
+        let world_path = var_portage.join("world");
+        if world_path.is_file() {
+            return read_grab_lines(&world_path);
+        }
+        if var_portage.join("world_sets").is_file() {
+            return Vec::new();
+        }
     }
-    if var_portage.join("world_sets").is_file() {
-        return Vec::new();
-    }
-    config.sets.selected.clone()
+    selected_only_atoms(config)
 }
 
 fn read_grab_lines(path: &Path) -> Vec<String> {

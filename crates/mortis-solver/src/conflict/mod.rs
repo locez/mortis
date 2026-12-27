@@ -476,6 +476,7 @@ pub(crate) fn build_conflict_report(
     let config_changes = match normalize_config_changes(raw_changes) {
         Ok(normalized) => {
             if let Some(contradiction) = detect_cross_atom_use_contradiction(
+                provider,
                 &summary_eval.plan.fixes,
                 &summary_eval.plan.locked_use_constraints,
                 &normalized,

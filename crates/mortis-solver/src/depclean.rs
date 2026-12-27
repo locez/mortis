@@ -9,16 +9,20 @@ use mortis_plan::{
     DepcleanEntry, DepcleanPlan, DepcleanRequest, PlanError, ProtectedTarget, ReverseDep,
     SCHEMA_VERSION,
 };
-use mortis_pms::{Cpv, DepAtom, parse_dep_expr};
-use mortis_store::config::{PortageConfig, SetPluginExpander};
+use mortis_pms::{Cpn, Cpv, DepAtom, parse_dep_expr};
+use mortis_store::config::{PortageConfig, RepoUpdates, SetPluginExpander};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::exclude::FilterPattern;
-use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
+use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
 use crate::target::{VdbTargetResult, format_did_you_mean, resolve_vdb_target};
+use crate::updates::{
+    build_effective_vdb_index, effective_vdb_cpv_slot, rewrite_dep_atom, rewrite_dep_expr,
+    vdb_indices_for_effective_cpn,
+};
 
 /// Origin of a reverse-dependency protection edge in [`DepcleanCtx`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,12 +55,14 @@ struct VdbMeta {
 
 struct PendingAnyOf {
     parent: RevSource,
-    branches: Vec<Vec<GroundedAtom>>,
+    branches: Vec<GroundedExpr>,
     resolved: bool,
 }
 
 pub(crate) struct DepcleanCtx<'a> {
     vdb: &'a VdbIndex,
+    updates: &'a RepoUpdates,
+    effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
     metas: Vec<VdbMeta>,
     provided_cpvs: Vec<Cpv>,
     targeted_vdb: HashSet<usize>,
@@ -79,6 +85,7 @@ pub(crate) fn compute_depclean(
     let t0 = Instant::now();
     if config.sets.system.is_empty()
         && config.sets.profile.is_empty()
+        && config.sets.selected_packages.is_empty()
         && config.sets.selected.is_empty()
         && config.sets.world_sets.is_empty()
     {
@@ -143,7 +150,10 @@ pub(crate) fn compute_depclean(
                     .map_err(|err| PlanError::Source(err.format_flat()))?;
                 for (idx, pkg) in vdb.packages.iter().enumerate() {
                     let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-                    if pat.matches_pkg(&pkg.cpv, Some(&pkg.slot), repo) {
+                    let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&config.updates, pkg);
+                    if pat.matches_pkg(&pkg.cpv, Some(&pkg.slot), repo)
+                        || pat.matches_pkg(&eff_cpv, Some(&eff_slot), repo)
+                    {
                         excluded_vdb.insert(idx);
                     }
                 }
@@ -152,7 +162,13 @@ pub(crate) fn compute_depclean(
     }
 
     let targeted_mode = !req.targets.is_empty();
-    ctx.seed_world_roots(config, targeted_mode && req.deselect);
+    ctx.seed_world_roots(
+        config,
+        targeted_mode && req.deselect,
+        &mut set_cache,
+        &mut warnings,
+        true,
+    )?;
 
     for &idx in &excluded_vdb {
         ctx.mark_kept(idx);
@@ -174,7 +190,8 @@ pub(crate) fn compute_depclean(
     }
 
     // Fixed-point reachability: settle unconditional atoms before `|| ( )`.
-    ctx.run_fixed_point();
+    // Fail closed on unparseable installed VDB dependency strings.
+    ctx.run_fixed_point(true, &mut warnings)?;
 
     let clean_set: HashSet<usize> = if targeted_mode {
         ctx.targeted_vdb
@@ -237,14 +254,16 @@ pub(crate) fn compute_depclean(
         .collect();
     protected.sort_by(|a, b| a.cpv.cmp(&b.cpv));
 
+    let selected_world = selected_only_atoms(config);
     let mut deselect_atoms = Vec::new();
     if targeted_mode && req.deselect && !clean_set.is_empty() {
         let mut seen = HashSet::new();
-        for raw in &config.sets.selected {
+        for raw in &selected_world {
             let Ok(atom) = raw.parse::<DepAtom>() else {
                 continue;
             };
-            let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
+            let rewritten = rewrite_dep_atom(&config.updates, &atom);
+            let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             let hits = ctx.matching_vdb_indices(&g);
             if !hits.is_empty()
                 && hits.iter().any(|i| clean_set.contains(i))
@@ -268,7 +287,7 @@ pub(crate) fn compute_depclean(
         protected,
         deselect_atoms,
         installed_count,
-        world_count: config.sets.selected.len(),
+        world_count: selected_world.len(),
         system_count: config.sets.system.len(),
         profile_count: config.sets.profile.len(),
         required_count,
@@ -280,7 +299,7 @@ pub(crate) fn compute_depclean(
 
 impl<'a> DepcleanCtx<'a> {
     /// Initializes a VDB-only reverse-dependency context for `depclean` or `why`.
-    pub(crate) fn new(config: &PortageConfig, vdb: &'a VdbIndex, with_bdeps: bool) -> Self {
+    pub(crate) fn new(config: &'a PortageConfig, vdb: &'a VdbIndex, with_bdeps: bool) -> Self {
         let profile_iuse_eff = UseEvaluator::new(config).profile_iuse_effective().clone();
         let metas: Vec<VdbMeta> = vdb
             .packages
@@ -291,10 +310,14 @@ impl<'a> DepcleanCtx<'a> {
             .package_provided
             .iter()
             .filter_map(|s| s.parse::<Cpv>().ok())
+            .map(|cpv| config.updates.rewrite_cpv(&cpv))
             .collect();
+        let effective_by_cpn = build_effective_vdb_index(&config.updates, vdb);
         let n = vdb.packages.len();
         Self {
             vdb,
+            updates: &config.updates,
+            effective_by_cpn,
             metas,
             provided_cpvs,
             targeted_vdb: HashSet::new(),
@@ -310,46 +333,76 @@ impl<'a> DepcleanCtx<'a> {
     /// Seeds the four Portage world protection roots: `@system`, `@profile`,
     /// `@world_sets`, and `@selected` (skipping `@selected` atoms that match
     /// targeted packages when `deselect_targeted` is `true`).
-    pub(crate) fn seed_world_roots(&mut self, config: &PortageConfig, deselect_targeted: bool) {
+    ///
+    /// When `strict_sets` is `true` (used by `depclean`), any failure to expand
+    /// a `@world_sets` entry (including plugin-backed sets) fails closed so
+    /// protected packages can never be unmerged.
+    pub(crate) fn seed_world_roots(
+        &mut self,
+        config: &PortageConfig,
+        deselect_targeted: bool,
+        set_cache: &mut SetExpansionCache<'_>,
+        warnings: &mut Vec<String>,
+        strict_sets: bool,
+    ) -> Result<(), PlanError> {
         let empty_use = BTreeSet::new();
         for raw in &config.sets.system {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
+                let rewritten = rewrite_dep_atom(self.updates, &atom);
+                let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
                 self.protect_atom(&RevSource::System, &g);
             }
         }
         for raw in &config.sets.profile {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
+                let rewritten = rewrite_dep_atom(self.updates, &atom);
+                let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
                 self.protect_atom(&RevSource::Profile, &g);
             }
         }
-        let mut native_cache = SetExpansionCache::native_only();
         for set_name in &config.sets.world_sets {
+            let clean_name = set_name.trim().trim_start_matches('@');
+            if clean_name.is_empty() {
+                continue;
+            }
             let mut visited = HashSet::new();
             let mut expanded = ExpandedSet::default();
-            if expand_set(
+            match expand_set(
                 config,
                 self.vdb,
-                set_name,
+                clean_name,
                 &mut visited,
-                &mut native_cache,
+                set_cache,
                 &mut expanded,
-            )
-            .is_ok()
-            {
-                let source = RevSource::WorldSet(set_name.clone());
-                for atom in expanded.atoms {
-                    let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
-                    self.protect_atom(&source, &g);
+            ) {
+                Ok(()) => {
+                    warnings.extend(expanded.warnings);
+                    let source = RevSource::WorldSet(clean_name.to_owned());
+                    for atom in expanded.atoms {
+                        let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
+                        self.protect_atom(&source, &g);
+                    }
+                }
+                Err(err) if strict_sets => {
+                    return Err(PlanError::Source(format!(
+                        "refusing depclean: cannot expand @world_sets entry '@{clean_name}': {}",
+                        err.format_flat()
+                    )));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "failed to expand @world_sets entry '@{clean_name}': {}",
+                        err.format_flat()
+                    ));
                 }
             }
         }
-        for raw in &config.sets.selected {
+        for raw in selected_only_atoms(config) {
             let Ok(atom) = raw.parse::<DepAtom>() else {
                 continue;
             };
-            let g = GroundedAtom::from_dep_atom(&atom, &empty_use);
+            let rewritten = rewrite_dep_atom(self.updates, &atom);
+            let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             if deselect_targeted
                 && self
                     .matching_vdb_indices(&g)
@@ -360,6 +413,7 @@ impl<'a> DepcleanCtx<'a> {
             }
             self.protect_atom(&RevSource::Selected, &g);
         }
+        Ok(())
     }
 
     /// Returns `true` if `vdb.packages[idx]` is reachable from the seeded roots.
@@ -399,18 +453,21 @@ impl<'a> DepcleanCtx<'a> {
     /// Returns all installed VDB indices matching `atom`, sorted ascending by
     /// `(version, counter)` so `.last()` matches Portage `vardb.match_pkgs(atom)[-1]`.
     pub(crate) fn matching_vdb_indices(&self, atom: &GroundedAtom) -> Vec<usize> {
-        let Some(idxs) = self.vdb.by_cpn.get(&atom.cpn) else {
+        let idxs =
+            vdb_indices_for_effective_cpn(self.vdb, self.effective_by_cpn.as_ref(), &atom.cpn);
+        if idxs.is_empty() {
             return Vec::new();
-        };
+        }
         let mut out: Vec<usize> = idxs
             .iter()
             .copied()
             .filter(|&i| {
                 let p = &self.vdb.packages[i];
                 let m = &self.metas[i];
+                let (cpv, slot) = effective_vdb_cpv_slot(self.updates, p);
                 atom.matches_full(
-                    &p.cpv,
-                    &p.slot,
+                    &cpv,
+                    &slot,
                     (!p.repo.is_empty()).then_some(p.repo.as_str()),
                     &m.iuse_effective,
                     &m.enabled,
@@ -469,14 +526,18 @@ impl<'a> DepcleanCtx<'a> {
         }
     }
 
-    pub(crate) fn run_fixed_point(&mut self) {
+    pub(crate) fn run_fixed_point(
+        &mut self,
+        strict_deps: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), PlanError> {
         loop {
             while let Some(idx) = self.queue.pop_front() {
                 if self.expanded[idx] {
                     continue;
                 }
                 self.expanded[idx] = true;
-                self.expand_pkg_deps(idx);
+                self.expand_pkg_deps(idx, strict_deps, warnings)?;
             }
 
             // Phase B1: settle any `|| ( )` already satisfied by currently-kept packages.
@@ -487,59 +548,53 @@ impl<'a> DepcleanCtx<'a> {
                 let satisfied_branch = self.pending_any_of[i]
                     .branches
                     .iter()
-                    .position(|atoms| self.branch_satisfied_by_kept(atoms));
+                    .position(|expr| self.expr_satisfied_by_kept(expr));
                 if let Some(bi) = satisfied_branch {
                     self.pending_any_of[i].resolved = true;
                     let parent = self.pending_any_of[i].parent.clone();
-                    let atoms = self.pending_any_of[i].branches[bi].clone();
-                    for atom in &atoms {
-                        if atom.blocker.is_blocker() || self.is_provided(atom) {
-                            continue;
-                        }
-                        if let Some(hit) = self
-                            .matching_vdb_indices(atom)
-                            .into_iter()
-                            .rev()
-                            .find(|&idx| self.kept[idx])
-                        {
-                            self.record_rdep(hit, parent.clone(), atom.to_string());
-                        }
-                    }
+                    let expr = self.pending_any_of[i].branches[bi].clone();
+                    self.record_kept_witness(&parent, &expr);
                 }
             }
 
             // Phase B2: resolve the first still-unsatisfied `|| ( )` by picking
             // the leftmost branch fully satisfied by installed VDB packages.
-            let mut pulled = false;
-            for i in 0..self.pending_any_of.len() {
+            let mut progressed = false;
+            let pending_before = self.pending_any_of.len();
+            for i in 0..pending_before {
                 if self.pending_any_of[i].resolved {
                     continue;
                 }
                 let chosen = self.pending_any_of[i]
                     .branches
                     .iter()
-                    .position(|atoms| self.branch_satisfied_by_vdb(atoms));
+                    .position(|expr| self.expr_satisfied_by_vdb(expr));
                 self.pending_any_of[i].resolved = true;
                 if let Some(bi) = chosen {
                     let parent = self.pending_any_of[i].parent.clone();
-                    let atoms = self.pending_any_of[i].branches[bi].clone();
-                    for atom in &atoms {
-                        self.protect_atom(&parent, atom);
-                    }
-                    if !self.queue.is_empty() {
-                        pulled = true;
+                    let expr = self.pending_any_of[i].branches[bi].clone();
+                    let len_before = self.pending_any_of.len();
+                    self.apply_grounded_exprs(&parent, &[expr]);
+                    if !self.queue.is_empty() || self.pending_any_of.len() > len_before {
+                        progressed = true;
                         break;
                     }
                 }
             }
 
-            if !pulled && self.queue.is_empty() {
+            if !progressed && self.queue.is_empty() {
                 break;
             }
         }
+        Ok(())
     }
 
-    fn expand_pkg_deps(&mut self, idx: usize) {
+    fn expand_pkg_deps(
+        &mut self,
+        idx: usize,
+        strict_deps: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), PlanError> {
         let pkg = &self.vdb.packages[idx];
         let enabled = self.metas[idx].enabled.clone();
         let mut raws: Vec<(DepClass, &str)> = vec![
@@ -555,12 +610,30 @@ impl<'a> DepcleanCtx<'a> {
             if raw.trim().is_empty() {
                 continue;
             }
-            if let Ok(parsed) = parse_dep_expr(raw) {
-                let grounded = ground_dep_expr(&parsed, &enabled);
-                let source = RevSource::Pkg { idx, class };
-                self.apply_grounded_exprs(&source, &grounded);
+            match parse_dep_expr(raw) {
+                Ok(mut parsed) => {
+                    rewrite_dep_expr(self.updates, &mut parsed);
+                    let grounded = ground_dep_expr(&parsed, &enabled);
+                    let source = RevSource::Pkg { idx, class };
+                    self.apply_grounded_exprs(&source, &grounded);
+                }
+                Err(err) if strict_deps => {
+                    return Err(PlanError::Source(format!(
+                        "refusing depclean: installed package {} has unparseable {}: {err}",
+                        pkg.cpv,
+                        class.as_str()
+                    )));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "installed package {} has unparseable {}: {err}",
+                        pkg.cpv,
+                        class.as_str()
+                    ));
+                }
             }
         }
+        Ok(())
     }
 
     fn apply_grounded_exprs(&mut self, source: &RevSource, exprs: &[GroundedExpr]) {
@@ -569,12 +642,10 @@ impl<'a> DepcleanCtx<'a> {
                 GroundedExpr::Atom(atom) => self.protect_atom(source, atom),
                 GroundedExpr::AllOf(inner) => self.apply_grounded_exprs(source, inner),
                 GroundedExpr::AnyOf(branches) => {
-                    let flat_branches: Vec<Vec<GroundedAtom>> =
-                        branches.iter().flat_map(flatten_branch_options).collect();
-                    if !flat_branches.is_empty() {
+                    if !branches.is_empty() {
                         self.pending_any_of.push(PendingAnyOf {
                             parent: source.clone(),
-                            branches: flat_branches,
+                            branches: branches.clone(),
                             resolved: false,
                         });
                     }
@@ -583,51 +654,61 @@ impl<'a> DepcleanCtx<'a> {
         }
     }
 
-    fn branch_satisfied_by_kept(&self, atoms: &[GroundedAtom]) -> bool {
-        atoms.iter().all(|a| {
-            a.blocker.is_blocker()
-                || self.is_provided(a)
-                || self
-                    .matching_vdb_indices(a)
-                    .into_iter()
-                    .any(|idx| self.kept[idx])
-        })
+    fn expr_satisfied_by_kept(&self, expr: &GroundedExpr) -> bool {
+        match expr {
+            GroundedExpr::Atom(a) => {
+                a.blocker.is_blocker()
+                    || self.is_provided(a)
+                    || self
+                        .matching_vdb_indices(a)
+                        .into_iter()
+                        .any(|idx| self.kept[idx])
+            }
+            GroundedExpr::AllOf(items) => items.iter().all(|e| self.expr_satisfied_by_kept(e)),
+            GroundedExpr::AnyOf(branches) => {
+                branches.iter().any(|e| self.expr_satisfied_by_kept(e))
+            }
+        }
     }
 
-    fn branch_satisfied_by_vdb(&self, atoms: &[GroundedAtom]) -> bool {
-        atoms.iter().all(|a| {
-            a.blocker.is_blocker()
-                || self.is_provided(a)
-                || !self.matching_vdb_indices(a).is_empty()
-        })
-    }
-}
-
-/// Expands a grounded branch expression into DNF conjunctions of atoms so
-/// nested `|| ( ( a b ) c )` and `|| ( || ( a b ) c )` evaluate cleanly.
-fn flatten_branch_options(expr: &GroundedExpr) -> Vec<Vec<GroundedAtom>> {
-    match expr {
-        GroundedExpr::Atom(a) => vec![vec![(**a).clone()]],
-        GroundedExpr::AllOf(items) => {
-            let mut acc: Vec<Vec<GroundedAtom>> = vec![Vec::new()];
-            for item in items {
-                let sub = flatten_branch_options(item);
-                let mut next = Vec::new();
-                for prefix in &acc {
-                    for tail in &sub {
-                        let mut combined = prefix.clone();
-                        combined.extend(tail.iter().cloned());
-                        next.push(combined);
-                    }
+    fn record_kept_witness(&mut self, parent: &RevSource, expr: &GroundedExpr) {
+        match expr {
+            GroundedExpr::Atom(atom) => {
+                if atom.blocker.is_blocker() || self.is_provided(atom) {
+                    return;
                 }
-                acc = next;
-                if acc.len() > 64 {
-                    acc.truncate(64);
+                if let Some(hit) = self
+                    .matching_vdb_indices(atom)
+                    .into_iter()
+                    .rev()
+                    .find(|&idx| self.kept[idx])
+                {
+                    self.record_rdep(hit, parent.clone(), atom.to_string());
                 }
             }
-            acc
+            GroundedExpr::AllOf(items) => {
+                for item in items {
+                    self.record_kept_witness(parent, item);
+                }
+            }
+            GroundedExpr::AnyOf(branches) => {
+                if let Some(branch) = branches.iter().find(|b| self.expr_satisfied_by_kept(b)) {
+                    self.record_kept_witness(parent, branch);
+                }
+            }
         }
-        GroundedExpr::AnyOf(branches) => branches.iter().flat_map(flatten_branch_options).collect(),
+    }
+
+    fn expr_satisfied_by_vdb(&self, expr: &GroundedExpr) -> bool {
+        match expr {
+            GroundedExpr::Atom(a) => {
+                a.blocker.is_blocker()
+                    || self.is_provided(a)
+                    || !self.matching_vdb_indices(a).is_empty()
+            }
+            GroundedExpr::AllOf(items) => items.iter().all(|e| self.expr_satisfied_by_vdb(e)),
+            GroundedExpr::AnyOf(branches) => branches.iter().any(|e| self.expr_satisfied_by_vdb(e)),
+        }
     }
 }
 
@@ -695,7 +776,9 @@ fn parse_atom_list(
             continue;
         }
         match resolve_vdb_target(vdb, trimmed, label) {
-            VdbTargetResult::Atom(atom) => out.push((trimmed.to_owned(), atom)),
+            VdbTargetResult::Atom(atom) => {
+                out.push((trimmed.to_owned(), rewrite_dep_atom(&config.updates, &atom)))
+            }
             VdbTargetResult::NotInstalled { suggestion } => {
                 let msg = match suggestion {
                     Some(dym) => format!("no installed package matching '{trimmed}' ({dym})"),
@@ -734,9 +817,10 @@ fn order_removals(ctx: &DepcleanCtx<'_>, clean_set: &HashSet<usize>) -> Vec<usiz
             if raw.trim().is_empty() {
                 continue;
             }
-            let Ok(parsed) = parse_dep_expr(raw) else {
+            let Ok(mut parsed) = parse_dep_expr(raw) else {
                 continue;
             };
+            rewrite_dep_expr(ctx.updates, &mut parsed);
             let grounded = ground_dep_expr(&parsed, enabled);
             collect_removal_edges(ctx, clean_set, u, prio, &grounded, &mut edges);
         }

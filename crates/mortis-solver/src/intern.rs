@@ -68,6 +68,8 @@ pub(crate) enum SolvableEntry {
     AnyOfBranch {
         /// Owning `NameId` (`AnyOfGroup`).
         name: NameId,
+        /// Owning real package `SolvableId` (for self-block exemption and VDB checks).
+        owner_sid: SolvableId,
         /// Group identifier.
         group_id: u32,
         /// Original 0-based leftmost branch index.
@@ -236,6 +238,7 @@ impl InternArena {
     /// Allocates a synthetic `AnyOfGroup` with one branch solvable per branch.
     pub(crate) fn alloc_any_of(
         &mut self,
+        owner_sid: SolvableId,
         branches: Vec<(Vec<BranchItem>, String)>,
     ) -> (u32, NameId) {
         let group_id = self.any_of_groups.len() as u32;
@@ -256,6 +259,7 @@ impl InternArena {
         for (branch_idx, (items, b_label)) in branches.into_iter().enumerate() {
             let sid = self.alloc_solvable(SolvableEntry::AnyOfBranch {
                 name,
+                owner_sid,
                 group_id,
                 branch_idx,
                 items,

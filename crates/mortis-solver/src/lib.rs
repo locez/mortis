@@ -27,6 +27,7 @@ mod model;
 mod provider;
 mod sets;
 mod target;
+mod updates;
 mod why;
 mod why_all;
 
@@ -142,7 +143,7 @@ impl Engine {
         let t0 = Instant::now();
         let (repos_res, vdb_res, binpkgs_res) = std::thread::scope(|s| {
             let h_repos = s.spawn(|| load_repos(&config));
-            let h_vdb = s.spawn(|| load_vdb(&config.root));
+            let h_vdb = s.spawn(|| load_vdb(&config.eroot()));
             let h_bin = s.spawn(|| load_binpkgs(&config));
             (
                 h_repos.join().expect("repo loader thread panicked"),
@@ -299,7 +300,7 @@ impl Engine {
 
     fn load_config_and_vdb(&self) -> Result<(PortageConfig, VdbIndex), PlanError> {
         let config = self.load_config()?;
-        let vdb = load_vdb(&config.root).map_err(|e| PlanError::Source(format!("vdb: {e}")))?;
+        let vdb = load_vdb(&config.eroot()).map_err(|e| PlanError::Source(format!("vdb: {e}")))?;
         Ok((config, vdb))
     }
 
@@ -329,7 +330,7 @@ impl Engine {
     pub fn why(&self, target: &str) -> Result<WhyReport, PlanError> {
         let t0 = Instant::now();
         let (config, vdb) = self.load_config_and_vdb()?;
-        let mut report = why::why(&config, &vdb, target)?;
+        let mut report = why::why_with_expander(&config, &vdb, target, self.set_expander.as_ref())?;
         report.elapsed_ms = t0.elapsed().as_millis() as u64;
         Ok(report)
     }

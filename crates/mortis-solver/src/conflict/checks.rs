@@ -129,6 +129,7 @@ pub(super) fn hint_from_change(change: &ConfigChange) -> String {
 /// entries (including distinct atom strings targeting the same CPV and
 /// locked USE-dep polarities from sibling conjuncts).
 pub(super) fn detect_cross_atom_use_contradiction(
+    provider: &PortageProvider<'_>,
     fixes: &[PlannedFix],
     locked_use_constraints: &[(Cpv, String, bool)],
     normalized: &[ConfigChange],
@@ -172,38 +173,50 @@ pub(super) fn detect_cross_atom_use_contradiction(
         cpvs.insert(cpv.clone());
     }
 
+    let data = provider.data();
     for cpv in &cpvs {
-        let mut enabled: BTreeSet<&str> = BTreeSet::new();
-        let mut disabled: BTreeSet<&str> = BTreeSet::new();
-        for (l_cpv, flag, req_val) in locked_use_constraints {
-            if l_cpv == cpv {
-                if *req_val {
-                    enabled.insert(flag.as_str());
-                } else {
-                    disabled.insert(flag.as_str());
+        let mut contexts: Vec<(Option<&Slot>, Option<&str>)> =
+            all_candidates_for_cpn(data, &cpv.cpn())
+                .filter(|(c, _, _)| *c == cpv)
+                .map(|(_, s, r)| (Some(s), r))
+                .collect();
+        if contexts.is_empty() {
+            contexts.push((None, None));
+        }
+
+        for (slot, repo) in contexts {
+            let mut enabled: BTreeSet<&str> = BTreeSet::new();
+            let mut disabled: BTreeSet<&str> = BTreeSet::new();
+            for (l_cpv, flag, req_val) in locked_use_constraints {
+                if l_cpv == cpv {
+                    if *req_val {
+                        enabled.insert(flag.as_str());
+                    } else {
+                        disabled.insert(flag.as_str());
+                    }
                 }
             }
-        }
-        for (pat_opt, flags) in &use_entries {
-            let matches = pat_opt
-                .as_ref()
-                .is_some_and(|pat| pat.matches_pkg(cpv, None, None));
-            if !matches {
-                continue;
-            }
-            for flag in *flags {
-                if let Some(bare) = flag.strip_prefix('-') {
-                    disabled.insert(bare);
-                } else {
-                    enabled.insert(flag.strip_prefix('+').unwrap_or(flag.as_str()));
+            for (pat_opt, flags) in &use_entries {
+                let matches = pat_opt
+                    .as_ref()
+                    .is_some_and(|pat| pat.matches_pkg(cpv, slot, repo));
+                if !matches {
+                    continue;
+                }
+                for flag in *flags {
+                    if let Some(bare) = flag.strip_prefix('-') {
+                        disabled.insert(bare);
+                    } else {
+                        enabled.insert(flag.strip_prefix('+').unwrap_or(flag.as_str()));
+                    }
                 }
             }
-        }
-        if let Some(conflict) = enabled.intersection(&disabled).next() {
-            return Some(UseContradiction {
-                atom: format!("={cpv}"),
-                flag: (*conflict).to_owned(),
-            });
+            if let Some(conflict) = enabled.intersection(&disabled).next() {
+                return Some(UseContradiction {
+                    atom: format!("={cpv}"),
+                    flag: (*conflict).to_owned(),
+                });
+            }
         }
     }
     None

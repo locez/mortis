@@ -7,34 +7,39 @@ mod encode;
 pub(crate) mod exclude;
 mod graph_bfs;
 mod resolvo_impl;
+mod subslot;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, Slot, SlotDep, parse_dep_expr};
+use mortis_pms::{Cpn, Cpv, DepAtom, Slot, SlotDep};
 use mortis_store::cache::RepoIndex;
 use mortis_store::config::PortageConfig;
 use mortis_store::packages::BinpkgIndex;
 use mortis_store::use_eval::{EffectiveUse, UseEvaluator};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 use resolvo::{
-    Candidates, Condition, ConditionalRequirement, DenseIndex, NameId, Problem, Requirement,
-    SolvableId, Solver, StringId, UnsolvableOrCancelled, VersionSetId,
+    Candidates, ConditionalRequirement, DenseIndex, NameId, Problem, Requirement, SolvableId,
+    Solver, StringId, UnsolvableOrCancelled, VersionSetId,
 };
 
 use mortis_plan::ResolveRequest;
 
-use self::encode::{
-    collect_bound_atoms_in_exprs, collect_vdb_reverse_blockers, expand_chosen_branch_item,
-};
+use self::encode::{collect_vdb_reverse_blockers, expand_chosen_branch_item};
 use self::exclude::ResolveFilters;
+pub(crate) use self::subslot::VdbSubslotBinding;
+use self::subslot::{collect_installed_libc_cpns, collect_subslot_bindings};
 use crate::depclean_dynamic::{SubstitutedDeps, substitute_live_pkg_deps};
 use crate::diagnostics::WorldMatcher;
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, ExclusionTag, GroundedAtom, ground_dep_expr};
+use crate::model::{DepClass, ExclusionTag, GroundedAtom};
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, set_reinstalls_when_unselective};
 use crate::target::TargetError;
+use crate::updates::{
+    build_effective_vdb_index, canonical_vdb_idx, effective_vdb_cpv_slot,
+    vdb_indices_for_effective_cpn,
+};
 
 /// Loaded Portage store snapshot passed into Stage A / Stage B / `NativePlanSource`.
 #[derive(Debug)]
@@ -104,17 +109,6 @@ pub(crate) struct SolveOutput {
     pub(crate) warnings: Vec<String>,
 }
 
-/// Bound sub-slot dependency extracted from an installed VDB package.
-#[derive(Debug, Clone)]
-pub(crate) struct VdbSubslotBinding {
-    pub(crate) vdb_idx: usize,
-    pub(crate) vdb_cpn: Cpn,
-    pub(crate) vdb_slot: String,
-    pub(crate) dep_cpn: Cpn,
-    pub(crate) dep_slot: String,
-    pub(crate) bound_subslot: String,
-}
-
 /// Unconditional runtime blocker declared by an installed VDB package.
 #[derive(Debug, Clone)]
 pub(crate) struct VdbReverseBlocker {
@@ -152,6 +146,10 @@ pub(super) struct ProviderState {
     /// candidate metadata (used by `score_any_of_branch` to prefer already-pulled
     /// `|| ( ... )` alternatives under fresh installs and `--emptytree`).
     pub(super) required_graph_slots: Option<HashMap<(Cpn, String), Rc<CandidateMeta>>>,
+    /// Cached kept VDB dependents (`vdb_idx -> [(kept_idx, requiring exprs)]`)
+    /// for non-deep soft-blocker protection.
+    pub(super) vdb_kept_dependents_cache:
+        HashMap<usize, Vec<(usize, Vec<crate::model::GroundedExpr>)>>,
 }
 
 /// Result of Stage A + Stage B resolution (`OrderedPlan` or `ConflictReport` plus timings).
@@ -185,6 +183,8 @@ pub(crate) struct PortageProvider<'a> {
     pub(crate) vdb_reverse_blockers: HashMap<Cpn, Vec<VdbReverseBlocker>>,
     /// Installed `virtual/libc` provider `Cpn`s (for Portage `strip_libc_deps` in `--binpkg-changed-deps`).
     pub(super) libc_cpns: HashSet<Cpn>,
+    /// Post-`profiles/updates` VDB lookup table (`None` when `config.updates` is empty).
+    pub(super) vdb_effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
 }
@@ -209,19 +209,23 @@ impl<'a> PortageProvider<'a> {
             .iter()
             .map(|b| (b.name.clone(), b.priority))
             .collect();
-        let provided_cpvs = data
+        let updates = &data.config.updates;
+        let provided_cpvs: Vec<Cpv> = data
             .config
             .package_provided
             .iter()
             .filter_map(|s| s.parse::<Cpv>().ok())
+            .map(|cpv| updates.rewrite_cpv(&cpv))
             .collect();
+        let vdb_effective_by_cpn = build_effective_vdb_index(updates, &data.vdb);
 
         let mut slot_sets: HashMap<Cpn, BTreeSet<String>> = HashMap::new();
         for p in &data.vdb.packages {
+            let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, p);
             slot_sets
-                .entry(p.cpn.clone())
+                .entry(eff_cpv.cpn())
                 .or_default()
-                .insert(p.slot.slot.clone());
+                .insert(eff_slot.slot);
         }
         for p in &data.repos.packages {
             slot_sets
@@ -240,11 +244,16 @@ impl<'a> PortageProvider<'a> {
             .map(|(cpn, set)| (cpn, set.into_iter().collect()))
             .collect();
 
-        let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(data);
+        let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(
+            data,
+            &evaluator,
+            &provided_cpvs,
+            vdb_effective_by_cpn.as_ref(),
+        );
         let world = WorldMatcher::from_config(&data.config, &data.vdb, request.oneshot);
         let vdb_reverse_blockers =
             collect_vdb_reverse_blockers(data, &evaluator, request.dynamic_deps);
-        let libc_cpns = collect_installed_libc_cpns(&data.vdb);
+        let libc_cpns = collect_installed_libc_cpns(&data.vdb, updates);
         let mut arena = InternArena::default();
         arena.host_arch = host_arch_from_config(&data.config).map(str::to_owned);
 
@@ -264,6 +273,7 @@ impl<'a> PortageProvider<'a> {
             world,
             vdb_reverse_blockers,
             libc_cpns,
+            vdb_effective_by_cpn,
             state: RefCell::new(ProviderState {
                 arena,
                 slot_candidates: HashMap::new(),
@@ -278,8 +288,25 @@ impl<'a> PortageProvider<'a> {
                 warnings: Vec::new(),
                 missed_uncached_cpns: BTreeSet::new(),
                 required_graph_slots: None,
+                vdb_kept_dependents_cache: HashMap::new(),
             }),
         }
+    }
+
+    /// Returns VDB indices matching effective (post-`profiles/updates`) `cpn`.
+    pub(crate) fn vdb_indices_for_cpn(&self, cpn: &Cpn) -> &[usize] {
+        vdb_indices_for_effective_cpn(&self.data.vdb, self.vdb_effective_by_cpn.as_ref(), cpn)
+    }
+
+    /// Returns the single canonical VDB index for effective `(cpn, slot)`.
+    pub(crate) fn canonical_vdb_idx_for_slot(&self, cpn: &Cpn, slot: &str) -> Option<usize> {
+        canonical_vdb_idx(
+            &self.data.vdb,
+            &self.data.config.updates,
+            self.vdb_effective_by_cpn.as_ref(),
+            cpn,
+            slot,
+        )
     }
 
     /// Returns `true` when Portage's `selective` mode is active (`-n`, `-u`,
@@ -341,6 +368,18 @@ impl<'a> PortageProvider<'a> {
             }
             let slots = self.matching_slots_for_atom(atom);
             for s in slots {
+                if self.request.changed_slot
+                    && atom.slot.as_ref().and_then(SlotDep::slot).is_none()
+                    && let Some(vdb_idx) = self.canonical_vdb_idx_for_slot(&atom.cpn, &s)
+                    && let Some(new_slot) = self.changed_main_slot_for_vdb(vdb_idx)
+                {
+                    self.root_target_slots
+                        .insert((atom.cpn.clone(), new_slot.clone()));
+                    if *reinstall {
+                        self.reinstall_target_slots
+                            .insert((atom.cpn.clone(), new_slot));
+                    }
+                }
                 self.root_target_slots.insert((atom.cpn.clone(), s.clone()));
                 if *reinstall {
                     self.reinstall_target_slots.insert((atom.cpn.clone(), s));
@@ -358,8 +397,7 @@ impl<'a> PortageProvider<'a> {
             if grounded.blocker.is_blocker() {
                 continue;
             }
-            let req = self.encode_positive_atom(&grounded);
-            reqs.push(ConditionalRequirement::from(req));
+            self.encode_root_positive_atom(&grounded, &mut reqs);
         }
 
         // Lazy ConditionalRequirements for installed VDB packages whose bound `:=`
@@ -372,21 +410,16 @@ impl<'a> PortageProvider<'a> {
             {
                 continue;
             }
-            if self.dep_blocks_vdb(&b.dep_cpn, &b.dep_slot, &b.bound_subslot, b.vdb_idx) {
+            if self.binding_dep_blocks_vdb(&b) {
                 continue;
             }
+            let Some(cond_id) = self.build_binding_condition(&b) else {
+                continue;
+            };
             let mut st = self.state.borrow_mut();
-            let dep_name = st
-                .arena
-                .intern_pkg_slot(b.dep_cpn.clone(), b.dep_slot.clone());
             let vdb_name = st
                 .arena
                 .intern_pkg_slot(b.vdb_cpn.clone(), b.vdb_slot.clone());
-            let cond_vs = st.arena.intern_vs(VersionSetKey::NotSubslot {
-                name: dep_name,
-                excluded_subslot: b.bound_subslot.clone(),
-            });
-            let cond_id = st.arena.intern_condition(Condition::Requirement(cond_vs));
             let target_vs = st
                 .arena
                 .intern_vs(VersionSetKey::AnyInSlot { name: vdb_name });
@@ -576,9 +609,10 @@ impl<'a> PortageProvider<'a> {
     /// package `vdb_idx` belongs to a protected set.
     pub(crate) fn vdb_protected_set_label(&self, vdb_idx: usize) -> Option<String> {
         let vdb = &self.data.vdb.packages[vdb_idx];
+        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&self.data.config.updates, vdb);
         self.world.protected_set_label(
-            &vdb.cpv,
-            &vdb.slot,
+            &eff_cpv,
+            &eff_slot,
             (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
         )
     }
@@ -718,12 +752,8 @@ impl<'a> PortageProvider<'a> {
                 continue;
             }
             let any_bound_broken = self.vdb_bindings_by_idx.get(&vdb_idx).is_some_and(|idxs| {
-                idxs.iter().any(|&bi| {
-                    let b = &self.subslot_bindings[bi];
-                    solved_subslots
-                        .get(&(b.dep_cpn.clone(), b.dep_slot.clone()))
-                        .is_some_and(|ss| ss != &b.bound_subslot)
-                })
+                idxs.iter()
+                    .any(|&bi| self.subslot_bindings[bi].is_broken(&solved_subslots))
             });
             if !any_bound_broken {
                 to_pin.push((name_id, vdb_sid));
@@ -792,12 +822,8 @@ impl<'a> PortageProvider<'a> {
             };
 
             let any_bound_broken = self.vdb_bindings_by_idx.get(&vdb_idx).is_some_and(|idxs| {
-                idxs.iter().any(|&bi| {
-                    let b = &self.subslot_bindings[bi];
-                    solved_subslots
-                        .get(&(b.dep_cpn.clone(), b.dep_slot.clone()))
-                        .is_some_and(|ss| ss != &b.bound_subslot)
-                })
+                idxs.iter()
+                    .any(|&bi| self.subslot_bindings[bi].is_broken(&solved_subslots))
             });
 
             if any_bound_broken && cur_meta.cpv == vdb_meta.cpv {
@@ -842,107 +868,4 @@ pub(crate) fn host_arch_from_config(config: &PortageConfig) -> Option<&str> {
             .map(|t| t.trim_start_matches('~'))
             .find(|t| !t.is_empty())
     })
-}
-
-/// Extracts bound `:=` sub-slot dependencies from installed VDB packages when
-/// repos or binpkgs contain at least one candidate with a different sub-slot.
-fn collect_subslot_bindings(
-    data: &SolverData,
-) -> (Vec<VdbSubslotBinding>, HashMap<usize, Vec<usize>>) {
-    let mut subslots_by_slot: HashMap<(Cpn, String), HashSet<String>> = HashMap::new();
-    for p in &data.vdb.packages {
-        subslots_by_slot
-            .entry((p.cpn.clone(), p.slot.slot.clone()))
-            .or_default()
-            .insert(p.slot.effective_subslot().to_owned());
-    }
-    for p in &data.repos.packages {
-        subslots_by_slot
-            .entry((p.cpn.clone(), p.slot.slot.clone()))
-            .or_default()
-            .insert(p.slot.effective_subslot().to_owned());
-    }
-    for p in &data.binpkgs.packages {
-        subslots_by_slot
-            .entry((p.cpn.clone(), p.slot.slot.clone()))
-            .or_default()
-            .insert(p.slot.effective_subslot().to_owned());
-    }
-
-    let mut bindings = Vec::new();
-    let mut by_idx: HashMap<usize, Vec<usize>> = HashMap::new();
-
-    for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
-        let mut seen: HashSet<(Cpn, String, String)> = HashSet::new();
-        for raw in [&vdb.rdepend, &vdb.depend, &vdb.bdepend, &vdb.idepend] {
-            if !raw.contains('=') || !raw.contains('/') {
-                continue;
-            }
-            let Ok(expr) = parse_dep_expr(raw) else {
-                continue;
-            };
-            let grounded = ground_dep_expr(&expr, &vdb.use_enabled);
-            collect_bound_atoms_in_exprs(&grounded, &mut |atom| {
-                if atom.blocker != Blocker::None {
-                    return;
-                }
-                if let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) = &atom.slot {
-                    let key = (atom.cpn.clone(), dep_slot.clone());
-                    let has_other_ss = subslots_by_slot
-                        .get(&key)
-                        .is_some_and(|set| set.iter().any(|s| s != bound_ss));
-                    if has_other_ss
-                        && seen.insert((atom.cpn.clone(), dep_slot.clone(), bound_ss.clone()))
-                    {
-                        let idx = bindings.len();
-                        bindings.push(VdbSubslotBinding {
-                            vdb_idx,
-                            vdb_cpn: vdb.cpn.clone(),
-                            vdb_slot: vdb.slot.slot.clone(),
-                            dep_cpn: atom.cpn.clone(),
-                            dep_slot: dep_slot.clone(),
-                            bound_subslot: bound_ss.clone(),
-                        });
-                        by_idx.entry(vdb_idx).or_default().push(idx);
-                    }
-                }
-            });
-        }
-    }
-
-    (bindings, by_idx)
-}
-
-/// Collects installed `virtual/libc` provider `Cpn`s from VDB `RDEPEND`
-/// (matching Portage `find_libc_deps(vartree.dbapi, realized=False)`).
-fn collect_installed_libc_cpns(vdb: &VdbIndex) -> HashSet<Cpn> {
-    let mut out = HashSet::new();
-    let Ok(virt_libc) = "virtual/libc".parse::<Cpn>() else {
-        return out;
-    };
-    let Some(idxs) = vdb.by_cpn.get(&virt_libc) else {
-        return out;
-    };
-    for &vi in idxs {
-        let pkg = &vdb.packages[vi];
-        if let Ok(expr) = parse_dep_expr(&pkg.rdepend) {
-            let grounded = ground_dep_expr(&expr, &pkg.use_enabled);
-            collect_non_blocker_cpns(&grounded, &mut out);
-        }
-    }
-    out
-}
-
-fn collect_non_blocker_cpns(exprs: &[crate::model::GroundedExpr], out: &mut HashSet<Cpn>) {
-    for expr in exprs {
-        match expr {
-            crate::model::GroundedExpr::Atom(a) if !a.blocker.is_blocker() => {
-                out.insert(a.cpn.clone());
-            }
-            crate::model::GroundedExpr::AllOf(v) | crate::model::GroundedExpr::AnyOf(v) => {
-                collect_non_blocker_cpns(v, out);
-            }
-            crate::model::GroundedExpr::Atom(_) => {}
-        }
-    }
 }

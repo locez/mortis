@@ -9,13 +9,15 @@ use std::fmt;
 use std::time::Instant;
 
 use mortis_plan::PlanError;
-use mortis_store::config::PortageConfig;
+use mortis_store::config::{PortageConfig, PortageSetExpander, SetPluginExpander};
 use mortis_store::vdb::VdbIndex;
 use serde::Serialize;
 
 use crate::depclean::{DepcleanCtx, RevEdge, RevSource};
 use crate::model::{DepClass, GroundedAtom};
+use crate::sets::SetExpansionCache;
 use crate::target::{VdbTargetResult, format_did_you_mean, one_line_desc, resolve_vdb_target};
+use crate::updates::rewrite_dep_atom;
 
 /// Maximum reverse-dependency hops traced from a target up toward a root.
 const MAX_DEPTH: usize = 16;
@@ -127,6 +129,15 @@ pub struct WhyReport {
 /// `pkg:slot` (`python:3.13`), `cat/pkg:slot` (`dev-lang/python:3.13`),
 /// `pkg::repo` (`mortis-bin::locez`), or versioned atoms (`=dev-lang/python-3.13.2`).
 pub fn why(config: &PortageConfig, vdb: &VdbIndex, target: &str) -> Result<WhyReport, PlanError> {
+    why_with_expander(config, vdb, target, &PortageSetExpander)
+}
+
+pub(crate) fn why_with_expander(
+    config: &PortageConfig,
+    vdb: &VdbIndex,
+    target: &str,
+    expander: &dyn SetPluginExpander,
+) -> Result<WhyReport, PlanError> {
     let t0 = Instant::now();
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -136,7 +147,7 @@ pub fn why(config: &PortageConfig, vdb: &VdbIndex, target: &str) -> Result<WhyRe
     }
 
     let atom = match resolve_vdb_target(vdb, trimmed, "target") {
-        VdbTargetResult::Atom(atom) => atom,
+        VdbTargetResult::Atom(atom) => rewrite_dep_atom(&config.updates, &atom),
         VdbTargetResult::NotInstalled { suggestion } => {
             let msg = match suggestion {
                 Some(dym) => format!("no installed package matching '{trimmed}' ({dym})"),
@@ -162,12 +173,13 @@ pub fn why(config: &PortageConfig, vdb: &VdbIndex, target: &str) -> Result<WhyRe
     }
     hits.sort_by(|&a, &b| vdb.packages[a].cpv.cmp(&vdb.packages[b].cpv));
 
-    ctx.seed_world_roots(config, false);
-    ctx.run_fixed_point();
-
-    let dist_to_root = compute_dist_to_root(vdb.packages.len(), &ctx);
     let mut warnings = config.warnings.clone();
     warnings.extend(vdb.warnings.iter().cloned());
+    let mut set_cache = SetExpansionCache::new(expander);
+    ctx.seed_world_roots(config, false, &mut set_cache, &mut warnings, false)?;
+    ctx.run_fixed_point(false, &mut warnings)?;
+
+    let dist_to_root = compute_dist_to_root(vdb.packages.len(), &ctx);
 
     let targets = hits
         .into_iter()

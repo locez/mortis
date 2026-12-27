@@ -19,7 +19,8 @@ use resolvo::SolvableId;
 use crate::intern::SolvableEntry;
 use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
-use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
+use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
+use crate::updates::rewrite_dep_atom;
 
 const MAX_CANDIDATE_DETAILS: usize = 5;
 
@@ -41,9 +42,11 @@ impl WorldMatcher {
     /// [`Self::push_explicit`] once resolved.
     pub(crate) fn from_config(config: &PortageConfig, vdb: &VdbIndex, oneshot: bool) -> Self {
         let sets = &config.sets;
+        let updates = &config.updates;
         let mut system_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in &sets.system {
             if let Ok(atom) = raw.parse::<DepAtom>() {
+                let atom = rewrite_dep_atom(updates, &atom);
                 system_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -53,6 +56,7 @@ impl WorldMatcher {
         let mut profile_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in &sets.profile {
             if let Ok(atom) = raw.parse::<DepAtom>() {
+                let atom = rewrite_dep_atom(updates, &atom);
                 profile_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -85,8 +89,9 @@ impl WorldMatcher {
             }
         }
         let mut selected_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
-        for raw in &sets.selected {
+        for raw in selected_only_atoms(config) {
             if let Ok(atom) = raw.parse::<DepAtom>() {
+                let atom = rewrite_dep_atom(updates, &atom);
                 selected_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -221,18 +226,17 @@ pub(crate) fn compute_rebuild_causes(
     if solved.subslot_rebuilds.is_empty() {
         return Vec::new();
     }
-    let data = provider.data();
     let mut grouped: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let solved_subslots: HashMap<(Cpn, String), String> = solved_by_slot
+        .iter()
+        .map(|(k, (_, _, m))| (k.clone(), m.slot.effective_subslot().to_owned()))
+        .collect();
 
     for key in &solved.subslot_rebuilds {
         let Some((_, _, rebuilt_meta)) = solved_by_slot.get(key) else {
             continue;
         };
-        let Some(vdb_idx) = data.vdb.by_cpn.get(&key.0).and_then(|idxs| {
-            idxs.iter()
-                .copied()
-                .find(|&i| data.vdb.packages[i].slot.slot == key.1)
-        }) else {
+        let Some(vdb_idx) = provider.canonical_vdb_idx_for_slot(&key.0, &key.1) else {
             continue;
         };
         let Some(binding_idxs) = provider.vdb_bindings_by_idx.get(&vdb_idx) else {
@@ -241,18 +245,23 @@ pub(crate) fn compute_rebuild_causes(
         let rebuilt_cpv = rebuilt_meta.cpv.to_string();
         for &bi in binding_idxs {
             let b = &provider.subslot_bindings[bi];
-            let Some((_, _, dep_meta)) =
-                solved_by_slot.get(&(b.dep_cpn.clone(), b.dep_slot.clone()))
-            else {
+            if !b.is_broken(&solved_subslots) {
                 continue;
-            };
-            let new_ss = dep_meta.slot.effective_subslot();
-            if new_ss != b.bound_subslot {
-                let trigger_slot = format!("{}/{new_ss}", dep_meta.slot.slot);
-                grouped
-                    .entry((dep_meta.cpv.to_string(), trigger_slot))
-                    .or_default()
-                    .insert(rebuilt_cpv.clone());
+            }
+            for dep in b.all_deps() {
+                let Some((_, _, dep_meta)) =
+                    solved_by_slot.get(&(dep.dep_cpn.clone(), dep.dep_slot.clone()))
+                else {
+                    continue;
+                };
+                let new_ss = dep_meta.slot.effective_subslot();
+                if new_ss != dep.bound_subslot {
+                    let trigger_slot = format!("{}/{new_ss}", dep_meta.slot.slot);
+                    grouped
+                        .entry((dep_meta.cpv.to_string(), trigger_slot))
+                        .or_default()
+                        .insert(rebuilt_cpv.clone());
+                }
             }
         }
     }
@@ -654,11 +663,23 @@ fn diagnose_reverse_constraints(
     let cand_cpn = cand_meta.cpv.cpn();
 
     // 1. Check installed VDB bound sub-slot holdbacks (e.g. orphaned VDB pinning old sub-slot).
+    let mut hypothetical_subslots: HashMap<(Cpn, String), String> = solved_by_slot
+        .iter()
+        .map(|(k, (_, _, m))| (k.clone(), m.slot.effective_subslot().to_owned()))
+        .collect();
+    hypothetical_subslots.insert(
+        (cand_cpn.clone(), cand_meta.slot.slot.clone()),
+        cand_meta.slot.effective_subslot().to_owned(),
+    );
     for b in &provider.subslot_bindings {
-        if b.dep_cpn != cand_cpn || b.dep_slot != cand_meta.slot.slot {
+        let Some(dep) = b.all_deps().find(|d| {
+            d.dep_cpn == cand_cpn
+                && d.dep_slot == cand_meta.slot.slot
+                && d.bound_subslot != cand_meta.slot.effective_subslot()
+        }) else {
             continue;
-        }
-        if b.bound_subslot == cand_meta.slot.effective_subslot() {
+        };
+        if !b.is_broken(&hypothetical_subslots) {
             continue;
         }
         let owner_key = (b.vdb_cpn.clone(), b.vdb_slot.clone());
@@ -668,10 +689,13 @@ fn diagnose_reverse_constraints(
             let vdb = &data.vdb.packages[b.vdb_idx];
             return Some(SkipDiagnosis {
                 reason: "held back by installed sub-slot dependency".to_owned(),
-                required_atom: Some(format!("{}:{}/{}=", b.dep_cpn, b.dep_slot, b.bound_subslot)),
+                required_atom: Some(format!(
+                    "{}:{}/{}=",
+                    dep.dep_cpn, dep.dep_slot, dep.bound_subslot
+                )),
                 candidates: vec![format!(
                     "installed {} binds sub-slot {}",
-                    vdb.cpv, b.bound_subslot
+                    vdb.cpv, dep.bound_subslot
                 )],
             });
         }

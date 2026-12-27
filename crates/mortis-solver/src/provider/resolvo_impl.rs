@@ -1,17 +1,17 @@
 //! `resolvo::Interner` and `resolvo::DependencyProvider` trait implementations
 //! for [`PortageProvider`].
 
-use mortis_pms::{SlotDep, parse_dep_expr};
+use mortis_pms::parse_dep_expr;
 use resolvo::{
     Candidates, Condition, ConditionId, ConditionalRequirement, DenseIndex, Dependencies,
-    DependencyProvider, HintDependenciesAvailable, Interner, KnownDependencies, NameId,
-    Requirement, SolvableId, SolverCache, StringId, VersionSetId, VersionSetUnionId,
+    DependencyProvider, HintDependenciesAvailable, Interner, KnownDependencies, NameId, SolvableId,
+    SolverCache, StringId, VersionSetId, VersionSetUnionId,
 };
 
-use super::encode::collect_bound_atoms_in_exprs;
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, OwnedDisplay, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::updates::rewrite_dep_expr;
 
 impl Interner for PortageProvider<'_> {
     type NameId = NameId;
@@ -246,15 +246,18 @@ impl DependencyProvider for PortageProvider<'_> {
         let mut constrains = Vec::new();
 
         match entry {
-            SolvableEntry::AnyOfBranch { items, .. } => {
+            SolvableEntry::AnyOfBranch {
+                items, owner_sid, ..
+            } => {
+                let owner_meta = self.state.borrow().meta.get(&owner_sid).cloned();
                 for item in &items {
                     match item {
                         BranchItem::Atom(atom) => {
                             if atom.blocker.is_blocker() {
                                 self.encode_blocker_with_protection(
                                     atom,
-                                    solvable,
-                                    None,
+                                    owner_sid,
+                                    owner_meta.as_deref(),
                                     &mut reqs,
                                     &mut constrains,
                                 );
@@ -323,43 +326,18 @@ impl DependencyProvider for PortageProvider<'_> {
                             continue;
                         }
                         match parse_dep_expr(raw) {
-                            Ok(expr) => {
+                            Ok(mut expr) => {
+                                rewrite_dep_expr(&self.data.config.updates, &mut expr);
                                 let grounded = ground_dep_expr(&expr, &enabled);
                                 if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
-                                    collect_bound_atoms_in_exprs(&grounded, &mut |atom| {
-                                        if atom.blocker.is_blocker()
-                                            || self.is_grounded_provided(atom)
-                                        {
-                                            return;
-                                        }
-                                        let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) =
-                                            &atom.slot
-                                        else {
-                                            return;
-                                        };
-                                        let tracked = bidxs.iter().any(|&bi| {
-                                            let b = &self.subslot_bindings[bi];
-                                            b.dep_cpn == atom.cpn
-                                                && b.dep_slot == *dep_slot
-                                                && b.bound_subslot == *bound_ss
-                                        });
-                                        if tracked && self.has_matching_vdb(atom, false) {
-                                            match self.encode_positive_atom(atom) {
-                                                Requirement::Single(vs) => {
-                                                    if !constrains.contains(&vs) {
-                                                        constrains.push(vs);
-                                                    }
-                                                }
-                                                Requirement::Union(u) => {
-                                                    for vs in self.version_sets_in_union(u) {
-                                                        if !constrains.contains(&vs) {
-                                                            constrains.push(vs);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    });
+                                    self.encode_non_deep_vdb_subslot_constraints(
+                                        &grounded,
+                                        solvable,
+                                        meta.as_deref(),
+                                        bidxs,
+                                        &mut reqs,
+                                        &mut constrains,
+                                    );
                                 }
                                 if want_blockers {
                                     collect_unconditional_blockers(&grounded, &mut |atom| {
@@ -400,7 +378,8 @@ impl DependencyProvider for PortageProvider<'_> {
                             continue;
                         }
                         match parse_dep_expr(raw) {
-                            Ok(expr) => {
+                            Ok(mut expr) => {
+                                rewrite_dep_expr(&self.data.config.updates, &mut expr);
                                 let grounded = ground_dep_expr(&expr, &enabled);
                                 if optional_bdep {
                                     let filtered = self.filter_vdb_satisfied_exprs(&grounded);

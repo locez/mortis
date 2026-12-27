@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mortis_plan::ResolveRequest;
-use mortis_pms::{Cpn, Cpv, DepAtom, PackagePattern, Slot, VerOp};
+use mortis_pms::{Cpn, Cpv, DepAtom, PackagePattern, Slot, VerOp, glob_match};
 
 use super::PortageProvider;
 use crate::model::ExclusionTag;
@@ -508,34 +508,6 @@ fn valid_wildcard_segment(s: &str, extra: &[u8]) -> bool {
         .next()
         .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'*'));
     first_ok && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'*' || extra.contains(&b))
-}
-
-fn glob_match(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0, 0);
-    let mut star_pi = None;
-    let mut star_ti = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 fn invalid_filter_err(flag: &str, raw: &str, hint: Option<String>) -> TargetError {
