@@ -35,7 +35,7 @@ Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`); all mer
 
 | Workload | Baseline | `mortis` | Speedup |
 | --- | ---: | ---: | ---: |
-| Desktop `@world` resolve (`-uDN`, 1,381 installed) | `emerge`: 12.59 s | **1.08 s** | **11.7x** |
+| Desktop `@world` resolve (`-uDN`, 1,381 installed) | `emerge`: 12.27 s | **0.63 s** | **19.6x** |
 | Desktop 60 zero-hook real GPKG merges (0 diffs, 0 Python) | `emerge`: 19.39 s | **0.44 s** | **44.1x** |
 | Desktop 15-pkg live `prune` (0 diffs, 0 Python) | `emerge`: 7.35 s | **0.043 s** | **170x** |
 | VPS 146 zero-hook real GPKG merges (0 diffs, 0 Python) | `emerge`: 428.10 s | **11.57 s** | **37.0x** |

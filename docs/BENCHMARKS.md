@@ -18,8 +18,8 @@ All merge waves and the Desktop live prune verified at **0 FS/VDB/CONTENTS diffs
 
 | Host | Workload | `emerge` (3.0.83) | `mortis` | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| Desktop | `@world` resolve (`-uDN --dynamic-deps=n`, 1,381 installed, warm cache) | 12.59 s | **1.08 s** *(1.24 s cold)* | **11.7x** |
-| Desktop | Depclean preview (`-pc --dynamic-deps=n`, 1,381 installed) | 1.94 s | **0.104 s** | **18.8x** |
+| Desktop | `@world` resolve (`-uDN --dynamic-deps=n`, 1,381 installed, warm cache) | 12.27 s *(12.65 s default)* | **0.63 s** | **19.6x** *(20.2x)* |
+| Desktop | Depclean preview (`-pc --dynamic-deps=n`, 1,381 installed) | 1.82 s | **0.077 s** | **23.7x** |
 | Desktop | 60 zero-hook real GPKG merges (`-1K`, 5,636 FS, 0 diffs, 0 Python) | 19.39 s | **0.44 s** (`native -j16`) | **44.1x** |
 | Desktop | Live prune of 15 real pkgs from 60-pkg VDB (`-c`, 0 diffs, 0 Python) | 7.35 s | **0.043 s** (`prune`) | **170x** |
 | VPS | `@world` resolve (`-uDN`, 484-pkg VDB, 101/101 exact match) | 34.77 s | **3.29 s** | **10.6x** |
