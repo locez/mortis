@@ -264,6 +264,66 @@ impl RepoIndex {
             }
         }
     }
+
+    /// Lazily hydrates pending [`UncachedEbuild`] entries for installed
+    /// packages whose uncached version exceeds the lowest installed version for
+    /// that CPN (so newly synced uncached overlay upgrades appear in
+    /// `mortis sync` diffs and `mortis search --upgradable`).
+    ///
+    /// Returns immediately with zero subprocesses when no installed package has
+    /// a newer uncached ebuild. Hydration errors degrade gracefully without
+    /// discarding uncached entries.
+    pub fn hydrate_newer_than_vdb(
+        &mut self,
+        config: &PortageConfig,
+        vdb: &crate::vdb::VdbIndex,
+        hydrator: &dyn EbuildHydrator,
+    ) {
+        if self.uncached_by_cpn.is_empty() || vdb.packages.is_empty() {
+            return;
+        }
+        let mut min_installed: HashMap<&Cpn, &mortis_pms::Version> = HashMap::new();
+        for pkg in &vdb.packages {
+            min_installed
+                .entry(&pkg.cpn)
+                .and_modify(|cur| {
+                    if pkg.cpv.version < **cur {
+                        *cur = &pkg.cpv.version;
+                    }
+                })
+                .or_insert(&pkg.cpv.version);
+        }
+        let mut pending = Vec::new();
+        for (cpn, items) in &self.uncached_by_cpn {
+            let Some(min_ver) = min_installed.get(cpn) else {
+                continue;
+            };
+            for item in items {
+                if item.cpv.version > **min_ver {
+                    pending.push(item.clone());
+                }
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let Ok(out) = hydrator.hydrate(config, &pending) else {
+            return;
+        };
+        if out.packages.is_empty() {
+            return;
+        }
+        let hydrated: std::collections::HashSet<(Cpv, String)> = out
+            .packages
+            .iter()
+            .map(|p| (p.cpv.clone(), p.repo.clone()))
+            .collect();
+        self.uncached_by_cpn.retain(|_, items| {
+            items.retain(|u| !hydrated.contains(&(u.cpv.clone(), u.repo.clone())));
+            !items.is_empty()
+        });
+        self.insert_packages(out.packages);
+    }
 }
 
 enum LoadMode<'a> {

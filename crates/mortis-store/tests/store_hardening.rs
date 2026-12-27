@@ -519,12 +519,25 @@ fn overlay_dep_cache_validates_transitive_master_eclasses_and_eprefix() {
         ..Default::default()
     };
 
-    // Matching eclass MD5 in transitive master `gentoo` -> cache is fresh!
+    // Matching 2-tuple eclass MD5 (`md5-dict`) in transitive master `gentoo` -> fresh!
     let fresh = load_repos(&cfg).unwrap();
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh.uncached_len(), 0);
     let q = vec![("app-misc/ec-pkg-1.0".parse().unwrap(), "overlay".to_owned())];
     assert_eq!(load_repo_pkgs_for_vdb(&cfg, &q).len(), 1);
+
+    // Matching 3-tuple eclass MD5 (`flat_hash` `/var/cache/edb/dep`: name \t dir \t md5) -> fresh!
+    let gentoo_eclass_dir = tmp.0.join("repos/gentoo/eclass");
+    tmp.write(
+        &dep_rel,
+        &format!(
+            "EAPI=8\nSLOT=0\nKEYWORDS=~amd64\n_md5_={ebuild_md5}\n_eclasses_=demo-ec\t{}\t{eclass_md5}\n",
+            gentoo_eclass_dir.display()
+        ),
+    );
+    let fresh_3tuple = load_repos(&cfg).unwrap();
+    assert_eq!(fresh_3tuple.len(), 1);
+    assert_eq!(fresh_3tuple.uncached_len(), 0);
 
     // Updating `::gentoo/eclass/demo-ec.eclass` invalidates overlay dep cache!
     tmp.write("repos/gentoo/eclass/demo-ec.eclass", "# python-r1 v2\n");
@@ -532,6 +545,87 @@ fn overlay_dep_cache_validates_transitive_master_eclasses_and_eprefix() {
     assert_eq!(stale.len(), 0);
     assert_eq!(stale.uncached_len(), 1);
     assert!(load_repo_pkgs_for_vdb(&cfg, &q).is_empty());
+}
+
+#[test]
+fn hydrate_newer_than_vdb_hydrates_only_newer_installed_uncached_overlay_ebuilds() {
+    use mortis_store::cache::{
+        EbuildHydrator, HydrateOutput, RepoIndex, UncachedEbuild, parse_md5_cache_entry,
+    };
+    use mortis_store::vdb::load_vdb;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct RecordingHydrator(Mutex<Vec<String>>);
+
+    impl EbuildHydrator for RecordingHydrator {
+        fn hydrate(
+            &self,
+            _config: &PortageConfig,
+            items: &[UncachedEbuild],
+        ) -> Result<HydrateOutput, mortis_store::StoreError> {
+            let mut seen = self.0.lock().unwrap();
+            let mut pkgs = Vec::new();
+            for item in items {
+                seen.push(item.cpv.to_string());
+                pkgs.push(
+                    parse_md5_cache_entry(
+                        &item.cpv,
+                        &item.repo,
+                        "EAPI=8\nSLOT=0\nKEYWORDS=~amd64\n",
+                    )
+                    .unwrap(),
+                );
+            }
+            Ok(HydrateOutput {
+                packages: pkgs,
+                warnings: Vec::new(),
+            })
+        }
+    }
+
+    let tmp = TempRoot::new("hydrate-vdb");
+    tmp.write("var/db/pkg/app-portage/mortis-0.4.0/EAPI", "8\n");
+    tmp.write("var/db/pkg/app-portage/mortis-0.4.0/SLOT", "0\n");
+    tmp.write("var/db/pkg/app-portage/mortis-0.4.0/repository", "locez\n");
+    let vdb = load_vdb(&tmp.0).unwrap();
+
+    let mut repos = RepoIndex::default();
+    let older: Cpv = "app-portage/mortis-0.3.0".parse().unwrap();
+    let newer: Cpv = "app-portage/mortis-0.4.1".parse().unwrap();
+    let other: Cpv = "app-misc/uninstalled-2.0".parse().unwrap();
+    for cpv in [older.clone(), newer.clone(), other.clone()] {
+        let ebuild_path = PathBuf::from(format!(
+            "/var/db/repos/locez/{}/{}/{}.ebuild",
+            cpv.category,
+            cpv.package,
+            cpv.pf()
+        ));
+        repos
+            .uncached_by_cpn
+            .entry(cpv.cpn())
+            .or_default()
+            .push(UncachedEbuild {
+                cpv,
+                repo: "locez".into(),
+                repo_location: PathBuf::from("/var/db/repos/locez"),
+                ebuild_path,
+            });
+    }
+
+    let hydrator = RecordingHydrator::default();
+    repos.hydrate_newer_than_vdb(&PortageConfig::default(), &vdb, &hydrator);
+
+    assert_eq!(
+        *hydrator.0.lock().unwrap(),
+        vec!["app-portage/mortis-0.4.1".to_owned()]
+    );
+    assert!(repos.find(&newer, Some("locez")).is_some());
+    assert!(repos.find(&older, Some("locez")).is_none());
+    assert!(repos.find(&other, Some("locez")).is_none());
+    // Unhydrated older/uninstalled entries remain tracked in `uncached_by_cpn`.
+    assert_eq!(repos.uncached_len(), 2);
 }
 
 #[test]

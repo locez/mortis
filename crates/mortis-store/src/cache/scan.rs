@@ -443,11 +443,10 @@ fn is_cache_fresh(
     }
 
     if let Some(raw_eclasses) = cached_eclasses {
-        let mut tokens = raw_eclasses.split_ascii_whitespace();
-        while let Some(name) = tokens.next() {
-            let Some(expected_md5) = tokens.next() else {
-                return false;
-            };
+        let Some(entries) = parse_eclasses_entries(raw_eclasses) else {
+            return false;
+        };
+        for (name, expected_md5) in entries {
             if eclass_dirs.is_empty() {
                 return false;
             }
@@ -460,6 +459,37 @@ fn is_cache_fresh(
         }
     }
     true
+}
+
+fn is_md5_hex(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses Portage `_eclasses_` entries supporting both 3-tuple `flat_hash`
+/// (`/var/cache/edb/dep`: `name \t eclass_dir \t md5`) and 2-tuple `md5-dict`
+/// (`metadata/md5-cache`: `name \t md5`) layouts per `portage.cache.template`.
+fn parse_eclasses_entries(raw: &str) -> Option<Vec<(&str, &str)>> {
+    let tokens: Vec<&str> = if raw.contains('\t') {
+        raw.split('\t').collect()
+    } else {
+        raw.split_ascii_whitespace().collect()
+    };
+    if tokens.is_empty() {
+        return Some(Vec::new());
+    }
+    let (triples, rem3) = tokens.as_chunks::<3>();
+    if rem3.is_empty()
+        && triples
+            .iter()
+            .all(|[_, mid, md5]| !is_md5_hex(mid) && is_md5_hex(md5))
+    {
+        return Some(triples.iter().map(|&[name, _, md5]| (name, md5)).collect());
+    }
+    let (pairs, rem2) = tokens.as_chunks::<2>();
+    if rem2.is_empty() && pairs.iter().all(|[_, md5]| is_md5_hex(md5)) {
+        return Some(pairs.iter().map(|&[name, md5]| (name, md5)).collect());
+    }
+    None
 }
 
 /// Parses one `KEY=VALUE` `md5-cache` / `/var/cache/edb/dep` file into a [`RepoPkg`].

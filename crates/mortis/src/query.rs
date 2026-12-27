@@ -25,7 +25,8 @@ use std::time::Instant;
 
 use mortis_solver::SolverConfig;
 use mortis_store::cache::{
-    RepoIndex, RepoPkg, UncachedEbuild, load_repos, load_repos_for_cpns, load_repos_summary,
+    PortageHydrator, RepoIndex, RepoPkg, UncachedEbuild, load_repos, load_repos_for_cpns,
+    load_repos_summary,
 };
 use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::{MatchTier, match_tier, suggest_cpns};
@@ -85,7 +86,7 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
         args.color,
     );
     let eroot = config.eroot();
-    let (repos, vdb, binpkgs) = std::thread::scope(|s| -> Result<_, String> {
+    let (mut repos, vdb, binpkgs) = std::thread::scope(|s| -> Result<_, String> {
         let hr = need_repos.then(|| {
             s.spawn(|| {
                 if need_full_repos {
@@ -111,6 +112,11 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
         let binpkgs = hb.join().unwrap().map_err(|e| format!("binpkgs: {e}"))?;
         Ok((repos, vdb, binpkgs))
     })?;
+    if args.upgradable
+        && let SearchVdb::Full(vdb_full) = &vdb
+    {
+        repos.hydrate_newer_than_vdb(&config, vdb_full, &PortageHydrator);
+    }
     spin.stop();
 
     let default_repo = default_repo_name(&config);

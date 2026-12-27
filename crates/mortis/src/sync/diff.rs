@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use mortis_plan::{SyncDiffSummary, SyncRemovedInstalled, SyncUpgradableEntry};
 use mortis_store::cache::{
-    RepoIndex, RepoPkg, diff_repo_indexes, load_repos_cached_summary, load_repos_summary,
+    PortageHydrator, RepoIndex, RepoPkg, diff_repo_indexes, load_repos_cached_summary,
+    load_repos_summary,
 };
 use mortis_store::config::{LoadOptions, PortageConfig, RepoConfig};
 use mortis_store::packages::{BinpkgIndex, load_binpkgs};
@@ -93,9 +94,10 @@ pub(crate) fn compute_post_sync_diff(
         )
     });
 
-    let after = after_res.ok()?;
+    let mut after = after_res.ok()?;
     let vdb = vdb_res.unwrap_or_default();
     let binpkgs = bin_res.unwrap_or_default();
+    after.hydrate_newer_than_vdb(&config, &vdb, &PortageHydrator);
     let repo_rank: HashMap<&str, usize> = config
         .repos
         .iter()
