@@ -1,0 +1,596 @@
+//! Portage 3.0.83-compatible `<EROOT>/var/cache/edb/mtimedb` JSON reader and
+//! writer for bidirectional `--resume` / `--skipfirst` interoperability with
+//! `emerge`.
+//!
+//! Reference: Portage 3.0.83 `portage/util/mtimedb.py`, `_emerge/actions.py`,
+//! `_emerge/Scheduler.py` (`_save_resume_list`), and `_emerge/depgraph.py`
+//! (`_loadResumeCommand`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mortis_store::StoreError;
+use serde::Serialize;
+use serde_json::ser::PrettyFormatter;
+use serde_json::{Map, Value};
+
+/// Preserved non-resume top-level keys in Portage's `_MTIMEDBKEYS`.
+const PRESERVED_KEYS: [&str; 5] = ["info", "ldpath", "starttime", "updates", "version"];
+
+/// Monotonic suffix so sibling atomic temp files never collide within a process.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Package source kind recorded in a Portage `mtimedb` resume `mergelist`
+/// 4-tuple (`[pkg_type, root, cpv, action]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResumePkgType {
+    /// Source ebuild merge (`"ebuild"`).
+    Ebuild,
+    /// Binary package merge (`"binary"`).
+    Binary,
+}
+
+impl ResumePkgType {
+    /// Returns the exact Portage wire string (`"ebuild"` or `"binary"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ebuild => "ebuild",
+            Self::Binary => "binary",
+        }
+    }
+}
+
+impl fmt::Display for ResumePkgType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResumePkgType {
+    type Err = StoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ebuild" => Ok(Self::Ebuild),
+            "binary" => Ok(Self::Binary),
+            other => Err(StoreError::Parse {
+                what: "mtimedb".to_owned(),
+                line: None,
+                reason: format!("unknown resume package type: {other:?}"),
+            }),
+        }
+    }
+}
+
+/// A single 4-element entry `[pkg_type, root, cpv, action]` in Portage's
+/// `mtimedb["resume"]["mergelist"]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeEntry {
+    /// Package source kind (`"ebuild"` or `"binary"`).
+    pub pkg_type: ResumePkgType,
+    /// Normalized target `EROOT` (always ends with `/`, e.g. `"/"`).
+    pub root: String,
+    /// Package `category/package-version` string.
+    pub cpv: String,
+    /// Portage task action (typically `"merge"`).
+    pub action: String,
+}
+
+impl ResumeEntry {
+    /// Serializes this entry to Portage's 4-element JSON string array.
+    fn to_json_value(&self) -> Value {
+        Value::Array(vec![
+            Value::String(self.pkg_type.as_str().to_owned()),
+            Value::String(self.root.clone()),
+            Value::String(self.cpv.clone()),
+            Value::String(self.action.clone()),
+        ])
+    }
+}
+
+/// Portage `mtimedb["resume"]` or `mtimedb["resume_backup"]` payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumeList {
+    /// Remaining package merge entries in execution order.
+    pub mergelist: Vec<ResumeEntry>,
+    /// Recorded target atoms and sets (e.g. `"@world"`, `"dev-libs/foo"`).
+    pub favorites: Vec<String>,
+    /// Recorded CLI options (`{"--update": true, ...}`); legacy JSON array
+    /// format (`["--update"]`) is normalized to `option -> true` on load.
+    pub myopts: BTreeMap<String, Value>,
+    /// Optional binary package metadata objects (`CPV`, `BUILD_ID`,
+    /// `BUILD_TIME`, `MTIME`, `SIZE`, `EROOT`), preserved verbatim when present.
+    pub binpkgs: Option<Vec<Value>>,
+}
+
+impl ResumeList {
+    /// Validates and decodes a Portage resume dict against `expected_eroot`
+    /// (normalized with trailing `/`), matching `_emerge/actions.py`.
+    fn from_json_value(value: &Value, expected_eroot: &str) -> Option<Self> {
+        let obj = value.as_object()?;
+
+        let raw_mergelist = obj.get("mergelist")?.as_array()?;
+        let mut mergelist = Vec::with_capacity(raw_mergelist.len());
+        for item in raw_mergelist {
+            let Some(tuple) = item.as_array() else {
+                continue;
+            };
+            if tuple.len() != 4 {
+                continue;
+            }
+            // Matching Portage `_emerge/actions.py`: if any 4-tuple targets a
+            // different (or non-string) EROOT, the entire list is stale.
+            let pkg_root = tuple[1].as_str()?;
+            if pkg_root != expected_eroot {
+                return None;
+            }
+            let (Some(raw_type), Some(cpv), Some(action)) =
+                (tuple[0].as_str(), tuple[2].as_str(), tuple[3].as_str())
+            else {
+                continue;
+            };
+            let Ok(pkg_type) = raw_type.parse::<ResumePkgType>() else {
+                continue;
+            };
+            if cpv.is_empty() || action.is_empty() {
+                continue;
+            }
+            mergelist.push(ResumeEntry {
+                pkg_type,
+                root: pkg_root.to_owned(),
+                cpv: cpv.to_owned(),
+                action: action.to_owned(),
+            });
+        }
+        if mergelist.is_empty() {
+            return None;
+        }
+
+        let myopts = match obj.get("myopts")? {
+            Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Value::Array(items) => {
+                let mut opts = BTreeMap::new();
+                for item in items {
+                    let key = item.as_str()?;
+                    opts.insert(key.to_owned(), Value::Bool(true));
+                }
+                opts
+            }
+            _ => return None,
+        };
+
+        let raw_favorites = obj.get("favorites")?.as_array()?;
+        let mut favorites = Vec::with_capacity(raw_favorites.len());
+        for item in raw_favorites {
+            favorites.push(item.as_str()?.to_owned());
+        }
+
+        let binpkgs = match obj.get("binpkgs") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                if items.iter().any(|item| !item.is_object()) {
+                    return None;
+                }
+                Some(items.clone())
+            }
+            Some(_) => return None,
+        };
+
+        Some(Self {
+            mergelist,
+            favorites,
+            myopts,
+            binpkgs,
+        })
+    }
+
+    /// Serializes this resume list to a Portage-compatible JSON object.
+    fn to_json_value(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(ref binpkgs) = self.binpkgs {
+            map.insert("binpkgs".to_owned(), Value::Array(binpkgs.clone()));
+        }
+        map.insert(
+            "favorites".to_owned(),
+            Value::Array(
+                self.favorites
+                    .iter()
+                    .map(|f| Value::String(f.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "mergelist".to_owned(),
+            Value::Array(
+                self.mergelist
+                    .iter()
+                    .map(ResumeEntry::to_json_value)
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "myopts".to_owned(),
+            Value::Object(
+                self.myopts
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+        );
+        Value::Object(map)
+    }
+}
+
+/// Portage-compatible `<EROOT>/var/cache/edb/mtimedb` state.
+///
+/// Preserves Portage's non-resume top-level metadata keys (`info`, `ldpath`,
+/// `starttime`, `updates`, `version`) verbatim so `mortis` never clobbers
+/// Portage caches when updating `resume` / `resume_backup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtimeDb {
+    /// Preserved Portage top-level metadata keys (`info`, `ldpath`,
+    /// `starttime`, `updates`, `version`).
+    pub preserved: BTreeMap<String, Value>,
+    /// Active resume list (`mtimedb["resume"]`).
+    pub resume: Option<ResumeList>,
+    /// Previous resume list backup (`mtimedb["resume_backup"]`).
+    pub resume_backup: Option<ResumeList>,
+}
+
+impl Default for MtimeDb {
+    fn default() -> Self {
+        Self {
+            preserved: default_preserved_keys(),
+            resume: None,
+            resume_backup: None,
+        }
+    }
+}
+
+impl MtimeDb {
+    /// Returns `<eroot>/var/cache/edb/mtimedb`.
+    pub fn path_for(eroot: &Path) -> PathBuf {
+        eroot.join("var/cache/edb/mtimedb")
+    }
+
+    /// Normalizes `eroot` to match Portage `settings["EROOT"]`: lexically
+    /// collapsed separators and always ending with `/` (e.g. `"/"` or
+    /// `"/tmp/foo/"`).
+    pub fn normalize_root_str(eroot: &Path) -> String {
+        let mut is_abs = false;
+        let mut parts: Vec<String> = Vec::new();
+        for comp in eroot.components() {
+            match comp {
+                Component::RootDir => is_abs = true,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if let Some(last) = parts.last()
+                        && last != ".."
+                    {
+                        parts.pop();
+                    } else if !is_abs {
+                        parts.push("..".to_owned());
+                    }
+                }
+                Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+                Component::Prefix(prefix) => {
+                    parts.push(prefix.as_os_str().to_string_lossy().into_owned());
+                }
+            }
+        }
+        if parts.is_empty() {
+            return "/".to_owned();
+        }
+        let joined = parts.join("/");
+        if is_abs {
+            format!("/{joined}/")
+        } else {
+            format!("{joined}/")
+        }
+    }
+
+    /// Loads `<eroot>/var/cache/edb/mtimedb`, returning Portage defaults when
+    /// the file is missing or contains corrupt JSON.
+    ///
+    /// Both `resume` and `resume_backup` are validated against `eroot`,
+    /// dropping stale lists whose `pkg_root` differs from
+    /// [`Self::normalize_root_str`].
+    pub fn load(eroot: &Path) -> Result<Self, StoreError> {
+        Self::load_lenient(eroot).map(|(db, _)| db)
+    }
+
+    /// Like [`Self::load`], additionally returning a human-readable warning
+    /// when a corrupt `mtimedb` file was recovered with Portage defaults.
+    pub fn load_lenient(eroot: &Path) -> Result<(Self, Option<String>), StoreError> {
+        let path = Self::path_for(eroot);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
+            Err(source) => return Err(StoreError::Io { path, source }),
+        };
+        if bytes.is_empty() {
+            return Ok((Self::default(), None));
+        }
+
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                return Ok((
+                    Self::default(),
+                    Some(format!(
+                        "{}: invalid UTF-8 in mtimedb ({err}); ignoring damaged file",
+                        path.display()
+                    )),
+                ));
+            }
+        };
+
+        let raw: Value = match serde_json::from_str(text) {
+            Ok(val) => val,
+            Err(err) => {
+                return Ok((
+                    Self::default(),
+                    Some(format!(
+                        "{}: corrupt JSON in mtimedb ({err}); ignoring damaged file",
+                        path.display()
+                    )),
+                ));
+            }
+        };
+
+        let Some(mut obj) = raw.as_object().cloned() else {
+            return Ok((
+                Self::default(),
+                Some(format!(
+                    "{}: expected JSON object in mtimedb; ignoring damaged file",
+                    path.display()
+                )),
+            ));
+        };
+
+        // Match Portage `MtimeDB._load` legacy key migration (`old` -> `updates`,
+        // drop `cur` and any unknown top-level keys).
+        if let Some(old) = obj.remove("old") {
+            obj.insert("updates".to_owned(), old);
+        }
+        obj.remove("cur");
+
+        let mut preserved = default_preserved_keys();
+        for key in PRESERVED_KEYS {
+            if let Some(val) = obj.remove(key) {
+                preserved.insert(key.to_owned(), val);
+            }
+        }
+
+        let expected_eroot = Self::normalize_root_str(eroot);
+        let resume = obj
+            .get("resume")
+            .and_then(|val| ResumeList::from_json_value(val, &expected_eroot));
+        let resume_backup = obj
+            .get("resume_backup")
+            .and_then(|val| ResumeList::from_json_value(val, &expected_eroot));
+
+        Ok((
+            Self {
+                preserved,
+                resume,
+                resume_backup,
+            },
+            None,
+        ))
+    }
+
+    /// Atomically writes `<eroot>/var/cache/edb/mtimedb` using Portage's exact
+    /// tab-indented, sorted-key JSON format, `0644` permissions, and best-effort
+    /// `portage` group ownership.
+    pub fn save(&self, eroot: &Path) -> Result<(), StoreError> {
+        let path = Self::path_for(eroot);
+        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+        fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let bytes = self.to_pretty_json_bytes()?;
+        write_atomic_mtimedb(&path, &bytes)
+    }
+
+    /// Rotates any existing non-empty `resume` into `resume_backup`, then sets
+    /// `resume = Some(list)` when `list.mergelist` is non-empty.
+    pub fn begin_resume(&mut self, list: ResumeList) {
+        if let Some(prev) = self.resume.take()
+            && !prev.mergelist.is_empty()
+        {
+            self.resume_backup = Some(prev);
+        }
+        if !list.mergelist.is_empty() {
+            self.resume = Some(list);
+        }
+    }
+
+    /// Removes `cpv` from `self.resume.mergelist`. If `mergelist` becomes empty,
+    /// clears `self.resume = None` while keeping `self.resume_backup` intact.
+    ///
+    /// Returns `true` if `self.resume` changed.
+    pub fn mark_merged(&mut self, cpv: &str) -> bool {
+        let Some(resume) = self.resume.as_mut() else {
+            return false;
+        };
+        let before = resume.mergelist.len();
+        resume.mergelist.retain(|entry| entry.cpv != cpv);
+        let changed = resume.mergelist.len() != before;
+        if changed && resume.mergelist.is_empty() {
+            self.resume = None;
+        }
+        changed
+    }
+
+    /// Moves any entries in `self.resume.mergelist` whose `cpv` appears in
+    /// `failed_cpvs` to the front of `mergelist`, preserving their relative
+    /// order followed by the remaining non-failed entries.
+    ///
+    /// Ensures `--resume --skipfirst` skips the actual failing package even
+    /// after parallel builds. Returns `true` if `mergelist` order changed.
+    pub fn promote_failed_first(&mut self, failed_cpvs: &[String]) -> bool {
+        if failed_cpvs.is_empty() {
+            return false;
+        }
+        let Some(resume) = self.resume.as_mut() else {
+            return false;
+        };
+        let failed_set: HashSet<&str> = failed_cpvs.iter().map(String::as_str).collect();
+        let mut failed = Vec::new();
+        let mut rest = Vec::new();
+        for entry in &resume.mergelist {
+            if failed_set.contains(entry.cpv.as_str()) {
+                failed.push(entry.clone());
+            } else {
+                rest.push(entry.clone());
+            }
+        }
+        if failed.is_empty() {
+            return false;
+        }
+        failed.extend(rest);
+        if failed == resume.mergelist {
+            return false;
+        }
+        resume.mergelist = failed;
+        true
+    }
+
+    /// Promotes `resume_backup` into `resume` when `resume` is absent (or empty)
+    /// and `resume_backup` is non-empty, matching Portage `_emerge/actions.py`.
+    ///
+    /// Returns `true` if `resume_backup` was promoted.
+    pub fn promote_backup_if_needed(&mut self) -> bool {
+        let has_active = self
+            .resume
+            .as_ref()
+            .is_some_and(|r| !r.mergelist.is_empty());
+        if has_active {
+            return false;
+        }
+        if let Some(backup) = self.resume_backup.take()
+            && !backup.mergelist.is_empty()
+        {
+            self.resume = Some(backup);
+            return true;
+        }
+        false
+    }
+
+    /// Promotes `resume_backup` if `resume` is absent, then returns the active
+    /// [`ResumeList`] if non-empty.
+    pub fn active_or_backup(&mut self) -> Option<&ResumeList> {
+        self.promote_backup_if_needed();
+        self.resume.as_ref().filter(|r| !r.mergelist.is_empty())
+    }
+
+    /// Drops and returns the first `"merge"` entry from `self.resume.mergelist`
+    /// (`emerge --resume --skipfirst`), clearing `self.resume` when the list
+    /// becomes empty while leaving `self.resume_backup` intact.
+    pub fn skip_first(&mut self) -> Option<ResumeEntry> {
+        let resume = self.resume.as_mut()?;
+        let idx = resume
+            .mergelist
+            .iter()
+            .position(|entry| entry.action == "merge")?;
+        let removed = resume.mergelist.remove(idx);
+        if resume.mergelist.is_empty() {
+            self.resume = None;
+        }
+        Some(removed)
+    }
+
+    fn to_pretty_json_bytes(&self) -> Result<Vec<u8>, StoreError> {
+        let mut root = default_preserved_keys();
+        for key in PRESERVED_KEYS {
+            if let Some(val) = self.preserved.get(key) {
+                root.insert(key.to_owned(), val.clone());
+            }
+        }
+        if let Some(ref resume) = self.resume {
+            root.insert("resume".to_owned(), resume.to_json_value());
+        }
+        if let Some(ref resume_backup) = self.resume_backup {
+            root.insert("resume_backup".to_owned(), resume_backup.to_json_value());
+        }
+
+        let mut buf = Vec::new();
+        let mut ser =
+            serde_json::Serializer::with_formatter(&mut buf, PrettyFormatter::with_indent(b"\t"));
+        root.serialize(&mut ser).map_err(|err| StoreError::Parse {
+            what: "mtimedb".to_owned(),
+            line: None,
+            reason: format!("failed to serialize JSON: {err}"),
+        })?;
+        Ok(buf)
+    }
+}
+
+fn default_preserved_keys() -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::new();
+    map.insert("info".to_owned(), Value::Object(Map::new()));
+    map.insert("ldpath".to_owned(), Value::Object(Map::new()));
+    map.insert("starttime".to_owned(), Value::Number(0.into()));
+    map.insert("updates".to_owned(), Value::Object(Map::new()));
+    map.insert("version".to_owned(), Value::String(String::new()));
+    map
+}
+
+fn write_atomic_mtimedb(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.mortis-tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        file.set_permissions(Permissions::from_mode(0o644))?;
+        if let Some(gid) = portage_gid() {
+            let _ = fchown(&file, None, Some(gid));
+        }
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// GID of group `portage` from `/etc/group` (Portage `portage_gid`).
+fn portage_gid() -> Option<u32> {
+    static GID: OnceLock<Option<u32>> = OnceLock::new();
+    *GID.get_or_init(|| {
+        let groups = fs::read_to_string("/etc/group").ok()?;
+        groups.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            (fields.next()? == "portage")
+                .then(|| fields.nth(1)?.parse().ok())
+                .flatten()
+        })
+    })
+}

@@ -43,6 +43,7 @@ pub use admission::{
 };
 pub use emerge_log::EmergeLog;
 pub use jobserver::FifoJobserver;
+pub use mortis_merge::mtimedb;
 pub use native_merge::NativeMergeProvider;
 pub use plan_dag::{is_toolchain_cpv, needs_merge_wait};
 pub use portage_merge::{PortageMergeConfig, PortageMergeProvider};

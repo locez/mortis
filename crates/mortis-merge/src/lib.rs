@@ -13,6 +13,7 @@ pub mod elf;
 pub mod finalize;
 pub mod fs_ops;
 pub mod mask;
+pub mod mtimedb;
 pub mod prepare;
 mod preserved;
 pub mod protect;
