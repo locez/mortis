@@ -104,15 +104,24 @@ pub(crate) fn interactive_ansi_with(
         && resolve_color(choice, is_tty, no_color, clicolor_force, term)
 }
 
-/// Returns whether interactive ANSI/cursor/OSC controls are enabled on stderr.
-pub(crate) fn stderr_interactive_ansi(choice: ColorChoice) -> bool {
+fn stream_interactive_ansi(choice: ColorChoice, is_tty: bool) -> bool {
     interactive_ansi_with(
         choice,
-        io::stderr().is_terminal(),
+        is_tty,
         std::env::var_os("NO_COLOR").as_deref(),
         std::env::var_os("CLICOLOR_FORCE").as_deref(),
         std::env::var_os("TERM").as_deref(),
     )
+}
+
+/// Returns whether interactive ANSI controls are enabled on stdout.
+pub(crate) fn stdout_interactive_ansi(choice: ColorChoice) -> bool {
+    stream_interactive_ansi(choice, io::stdout().is_terminal())
+}
+
+/// Returns whether interactive ANSI/cursor/OSC controls are enabled on stderr.
+pub(crate) fn stderr_interactive_ansi(choice: ColorChoice) -> bool {
+    stream_interactive_ansi(choice, io::stderr().is_terminal())
 }
 
 /// Returns whether `finish` should emit a defensive `\r\x1b[K` line clear

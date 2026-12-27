@@ -467,17 +467,22 @@ pub(crate) fn sniff_color_opt(raw: &[OsString]) -> Option<ColorChoice> {
     choice
 }
 
-/// If `raw` is a top-level help invocation (only `-h`/`--help` and optional
-/// `--color[=VAL]`), returns `Some(Ok(Command::Help(None, color)))` or an
-/// invalid-`--color` error instead of falling through into `parse_weave`.
-pub(crate) fn try_parse_top_level_help(raw: &[OsString]) -> Option<Result<Command, lexopt::Error>> {
+/// If `raw` is a top-level help or version invocation (only `-h`/`--help` or
+/// `-V`/`--version` and optional `--color[=VAL]`), returns the resolved
+/// `Command::Help(None, color)` / `Command::Version` or an invalid-`--color`
+/// error instead of falling through into `parse_weave`.
+pub(crate) fn try_parse_top_level_meta(raw: &[OsString]) -> Option<Result<Command, lexopt::Error>> {
     let mut saw_help = false;
+    let mut saw_version = false;
     let mut color = ColorChoice::Auto;
     let mut i = 0;
     while i < raw.len() {
         let s = raw[i].to_str()?;
         if s == "-h" || s == "--help" {
             saw_help = true;
+            i += 1;
+        } else if s == "-V" || s == "--version" {
+            saw_version = true;
             i += 1;
         } else if let Some(val) = s.strip_prefix("--color=") {
             match parse_color(OsStr::new(val)) {
@@ -498,7 +503,13 @@ pub(crate) fn try_parse_top_level_help(raw: &[OsString]) -> Option<Result<Comman
             return None;
         }
     }
-    saw_help.then_some(Ok(Command::Help(None, color)))
+    if saw_help {
+        Some(Ok(Command::Help(None, color)))
+    } else if saw_version {
+        Some(Ok(Command::Version))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

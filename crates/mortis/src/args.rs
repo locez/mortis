@@ -443,7 +443,7 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     let Some(first) = raw.first() else {
         return Ok(Command::UsageHelp);
     };
-    if let Some(res) = extra::try_parse_top_level_help(&raw) {
+    if let Some(res) = extra::try_parse_top_level_meta(&raw) {
         return res;
     }
     if first == "-h" || first == "--help" {

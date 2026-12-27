@@ -301,3 +301,39 @@ fn help_rendering_includes_deps_why_all_tree_and_resume() {
         assert!(h.contains("--skipfirst"), "{h}");
     }
 }
+
+#[test]
+fn top_level_version_and_color_combinations_route_cleanly() {
+    for line in [
+        "--version",
+        "-V",
+        "--color=never --version",
+        "--version --color=never",
+        "--version --color=n",
+        "--color always --version",
+        "-V --color=never",
+        "--color=y -V",
+    ] {
+        assert_eq!(parse_line(line).unwrap(), Command::Version, "{line:?}");
+    }
+
+    assert_eq!(
+        parse_line("--color=never --help").unwrap(),
+        Command::Help(None, ColorChoice::Never)
+    );
+    assert_eq!(
+        parse_line("--help --color always").unwrap(),
+        Command::Help(None, ColorChoice::Always)
+    );
+
+    for (line, needle) in [
+        ("--color=bogus --version", "invalid value for --color"),
+        ("--version --color=bogus", "invalid value for --color"),
+        ("-V --color bogus", "invalid value for --color"),
+        ("--version --color", "missing argument for option '--color'"),
+        ("--help --color=bogus", "invalid value for --color"),
+    ] {
+        let err = parse_line(line).unwrap_err();
+        assert!(err.contains(needle), "{line:?}: {err}");
+    }
+}

@@ -28,6 +28,7 @@ mod spinner;
 mod startup;
 mod sync;
 mod term;
+mod version_art;
 mod weave_dash;
 mod weave_out;
 mod wiring;
@@ -61,6 +62,7 @@ const RETRIES: u32 = 2;
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let sniffed_color = args::sniff_color_choice(&raw_args);
+    let long_version = raw_args.iter().any(|a| a == "--version");
     let code = match args::parse(raw_args) {
         Ok(Command::UsageHelp) => {
             let text = flag_spec::render_help_with(None, Style::for_stderr(ColorChoice::Auto));
@@ -71,7 +73,11 @@ fn main() -> ExitCode {
             let text = flag_spec::render_help_with(topic, Style::for_stdout(color));
             print_stdout(&text)
         }
-        Ok(Command::Version) => print_stdout(concat!("mortis ", env!("CARGO_PKG_VERSION"))),
+        Ok(Command::Version) => print_stdout(&version_art::render_version(
+            env!("CARGO_PKG_VERSION"),
+            long_version,
+            sniffed_color,
+        )),
         Ok(Command::Fetch(args)) => {
             let (json_err, color) = (args.output != Output::Human, args.color);
             fetch(args).unwrap_or_else(|err| report_error(&err, json_err, color))
