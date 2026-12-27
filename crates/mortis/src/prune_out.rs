@@ -3,7 +3,7 @@
 //! protected targets, `@world` deselect summary, and JSON/NDJSON serialization.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 
@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::args::Verbosity;
 use crate::completions::{split_atom_op, split_pf};
 use crate::output::{ColorChoice, Style, human_bytes};
+use crate::startup::atomic_write_safe;
 
 /// Maximum `pulled in by:` reverse-dependency entries shown under `Normal`/`Quiet`.
 const MAX_PULLED_BY: usize = 10;
@@ -182,12 +183,31 @@ pub(crate) fn deselect_world_file(
     }
     let _guard = LockGuard::acquire(world_path)
         .map_err(|e| format!("lock {}: {e}", world_path.display()))?;
-    let raw = match fs::read_to_string(world_path) {
+    let lmeta = match fs::symlink_metadata(world_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("inspect {}: {e}", world_path.display())),
+    };
+    let target_path = if lmeta.file_type().is_symlink() {
+        let resolved = fs::canonicalize(world_path)
+            .map_err(|e| format!("resolve symlink {}: {e}", world_path.display()))?;
+        let tmeta =
+            fs::metadata(&resolved).map_err(|e| format!("inspect {}: {e}", resolved.display()))?;
+        if !tmeta.is_file() {
+            return Err(format!(
+                "symlink {} does not point to a regular file",
+                world_path.display()
+            ));
+        }
+        resolved
+    } else {
+        world_path.to_path_buf()
+    };
+    let raw = match fs::read_to_string(&target_path) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("read {}: {e}", world_path.display())),
+        Err(e) => return Err(format!("read {}: {e}", target_path.display())),
     };
-    let perms = fs::metadata(world_path).ok().map(|m| m.permissions());
 
     let mut kept = Vec::new();
     let mut removed = Vec::new();
@@ -211,29 +231,8 @@ pub(crate) fn deselect_world_file(
     } else {
         format!("{}\n", kept.join("\n"))
     };
-    let name = world_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("world");
-    let tmp_path = parent.join(format!(".{name}.mortis.{}.tmp", std::process::id()));
-    let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        f.write_all(updated.as_bytes())?;
-        f.sync_all()?;
-        if let Some(p) = perms {
-            fs::set_permissions(&tmp_path, p)?;
-        }
-        fs::rename(&tmp_path, world_path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("update {}: {e}", world_path.display()));
-    }
+    atomic_write_safe(&target_path, updated.as_bytes(), 0o644, None, None)
+        .map_err(|e| format!("update {}: {e}", target_path.display()))?;
     Ok(removed)
 }
 
@@ -687,6 +686,52 @@ mod tests {
             .unwrap();
         assert_eq!(rest, ["app-misc/alpha", "sys-apps/gamma"]);
         assert_eq!(fs::read_to_string(&world).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deselect_world_file_preserves_symlink_target_mode_and_resists_tmp_trap() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("mortis-world-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let portage_dir = dir.join("var/lib/portage");
+        let dot_dir = dir.join("dotfiles");
+        fs::create_dir_all(&portage_dir).unwrap();
+        fs::create_dir_all(&dot_dir).unwrap();
+
+        let real_world = dot_dir.join("world");
+        fs::write(&real_world, "app-misc/keep\napp-misc/drop\n").unwrap();
+        fs::set_permissions(&real_world, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let link_world = portage_dir.join("world");
+        symlink(&real_world, &link_world).unwrap();
+
+        // Plant legacy predictable temp-file symlink trap next to the real target.
+        let trap_victim = dir.join("trap-victim");
+        fs::write(&trap_victim, b"untouched").unwrap();
+        symlink(
+            &trap_victim,
+            dot_dir.join(format!(".world.mortis.{}.tmp", std::process::id())),
+        )
+        .unwrap();
+
+        let removed = deselect_world_file(&link_world, &["app-misc/drop".into()]).unwrap();
+        assert_eq!(removed, ["app-misc/drop"]);
+        assert!(
+            fs::symlink_metadata(&link_world)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "world symlink must remain a symlink"
+        );
+        assert_eq!(fs::read_to_string(&real_world).unwrap(), "app-misc/keep\n");
+        assert_eq!(
+            fs::metadata(&real_world).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read(&trap_victim).unwrap(), b"untouched");
 
         let _ = fs::remove_dir_all(&dir);
     }

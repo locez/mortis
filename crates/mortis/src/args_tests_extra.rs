@@ -155,7 +155,7 @@ fn tree_flag_parses_across_resolve_weave_upgrade_and_top_level() {
         ("weave --tree @world", true, CommandKind::Weave),
         ("weave --tree=y @world", true, CommandKind::Weave),
         ("weave --tree=n @world", false, CommandKind::Weave),
-        ("weave --dry-run -- -uDNt @world", true, CommandKind::Weave),
+        ("weave --dry-run -uDNt -- @world", true, CommandKind::Weave),
         ("upgrade -t", true, CommandKind::Upgrade),
         ("upgrade --tree=n", false, CommandKind::Upgrade),
         ("-pvuDNt @world", true, CommandKind::Weave),
@@ -249,6 +249,10 @@ fn resume_and_skipfirst_parse_and_validate_combinations() {
         (
             "weave --resume -- @world",
             "--resume does not accept package targets",
+        ),
+        (
+            "upgrade --sync --resume",
+            "--sync cannot be combined with --resume",
         ),
         ("--resume -a --json", "--ask cannot be combined"),
     ] {
@@ -410,8 +414,12 @@ fn clustered_short_j_splits_bare_flags_and_preserves_values_and_double_dash() {
     );
     assert!(parse_line("weave -j4p @world").is_err());
 
-    // `--` stops normalization, and `__complete` receives raw tokens untouched.
-    assert!(parse_line("-- -jp").is_err());
+    // `--` stops both `-j` normalization and option parsing, and `__complete` receives raw tokens untouched.
+    let Command::Weave(w_dd) = parse_line("-- -jp").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert_eq!(w_dd.request.targets, ["-jp"]);
+    assert!(!w_dd.pretend && !w_dd.explicit.jobs);
     let Command::Search(s_dd) = parse_line("search -- -jp").unwrap() else {
         panic!("expected Search");
     };

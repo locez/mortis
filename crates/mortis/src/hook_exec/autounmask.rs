@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 use mortis_plan::{
     ConfigChange, ConflictReport, ResolvePlan, ResolveRequest, normalize_config_changes,
@@ -19,7 +20,7 @@ use crate::{prompt, resolve_out};
 
 use super::HookContext;
 use super::config_writer::{
-    ConfigWriteOutcome, apply_config_changes_with, config_writer_target_label,
+    ConfigWriteOutcome, apply_config_changes_with, config_writer_target_label, display_target_path,
 };
 use super::events::emit_pre_hook_abort_to;
 use super::runner::{CancelSource, ExecLimits};
@@ -287,7 +288,13 @@ pub(crate) fn resolve_with_autounmask_io(
             if !io_ctx.is_tty {
                 return Err("--ask requires an interactive terminal".into());
             }
-            render_proposed_changes(&normalized, conflict, io_ctx.err_style, io_ctx.stderr);
+            render_proposed_changes(
+                &ctx.config_root,
+                &normalized,
+                conflict,
+                io_ctx.err_style,
+                io_ctx.stderr,
+            );
             let question =
                 format_apply_question(normalized.len(), &target_label, effective_continue);
             if !prompt::confirm_io(&question, io_ctx.stdin, io_ctx.stderr, io_ctx.err_style)? {
@@ -296,7 +303,13 @@ pub(crate) fn resolve_with_autounmask_io(
                 return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
             }
         } else if output == Output::Human {
-            render_proposed_changes(&normalized, conflict, io_ctx.err_style, io_ctx.stderr);
+            render_proposed_changes(
+                &ctx.config_root,
+                &normalized,
+                conflict,
+                io_ctx.err_style,
+                io_ctx.stderr,
+            );
         }
 
         // Dispatch to configured `config-writer` hook or built-in `zz-mortis`.
@@ -445,6 +458,7 @@ pub(crate) fn format_apply_question(
 /// legal-terms notice for `License` entries and prominent warnings for any
 /// `|| ( ... )` license disjunction alternatives (`docs/HOOKS.md` §4.1 & §4.2).
 pub(crate) fn render_proposed_changes(
+    config_root: &Path,
     changes: &[ConfigChange],
     conflict: &ConflictReport,
     style: Style,
@@ -459,50 +473,37 @@ pub(crate) fn render_proposed_changes(
         )
     );
 
-    let mut current_header: Option<&'static str> = None;
+    let mut current_header: Option<PathBuf> = None;
     let mut has_license = false;
 
     for change in changes {
-        let (header, line, reason) = match change {
-            ConfigChange::Unmask { atom, reason } => {
-                ("package.unmask/zz-mortis", atom.clone(), reason.as_deref())
-            }
+        let header = display_target_path(config_root, change);
+        let (line, reason) = match change {
+            ConfigChange::Unmask { atom, reason } => (atom.clone(), reason.as_deref()),
             ConfigChange::Keyword {
                 atom,
                 keyword,
                 reason,
-            } => (
-                "package.accept_keywords/zz-mortis",
-                format!("{atom} {keyword}"),
-                reason.as_deref(),
-            ),
+            } => (format!("{atom} {keyword}"), reason.as_deref()),
             ConfigChange::License {
                 atom,
                 licenses,
                 reason,
             } => {
                 has_license = true;
-                (
-                    "package.license/zz-mortis",
-                    format!("{atom} {}", licenses.join(" ")),
-                    reason.as_deref(),
-                )
+                (format!("{atom} {}", licenses.join(" ")), reason.as_deref())
             }
             ConfigChange::Use {
                 atom,
                 flags,
                 reason,
-            } => (
-                "package.use/zz-mortis",
-                format!("{atom} {}", flags.join(" ")),
-                reason.as_deref(),
-            ),
+            } => (format!("{atom} {}", flags.join(" ")), reason.as_deref()),
         };
-        if current_header != Some(header) {
+        if current_header.as_ref() != Some(&header) {
             let _ = writeln!(
                 out,
                 "  {}",
-                style.paint("33;1", &format!("# /etc/portage/{header}"))
+                style.paint("33;1", &format!("# {}", header.display()))
             );
             current_header = Some(header);
         }

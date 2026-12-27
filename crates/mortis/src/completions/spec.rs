@@ -12,7 +12,7 @@ use super::atoms::{
 };
 
 /// Compares two PMS 3.2 version strings per PMS 3.3 (oldest < newest).
-pub(super) fn cmp_pms_version(a: &str, b: &str) -> Ordering {
+pub(crate) fn cmp_pms_version(a: &str, b: &str) -> Ordering {
     let (ca, ra) = split_rev(a);
     let (cb, rb) = split_rev(b);
     let (na, la, sa) = split_version_parts(ca);

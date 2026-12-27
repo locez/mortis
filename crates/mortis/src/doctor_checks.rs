@@ -828,13 +828,13 @@ fn latest_visible_version(
         .map(|rp| rp.cpv.version.as_str().to_owned())
 }
 
-/// Check 3: reads `<root>/var/lib/portage/world` and reports entries that are
+/// Check 3: reads `<eroot>/var/lib/portage/world` and reports entries that are
 /// not currently installed in `vdb`.
 pub(super) fn check_world_missing(
     config: &PortageConfig,
     vdb: &VdbIndex,
 ) -> (Vec<String>, Option<String>) {
-    let world_path = join_under(&config.root, "var/lib/portage/world");
+    let world_path = join_under(&config.eroot(), "var/lib/portage/world");
     let text = match fs::read_to_string(&world_path) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => return (Vec::new(), None),

@@ -84,6 +84,7 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
         need_repos && !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
+    let eroot = config.eroot();
     let (repos, vdb, binpkgs) = std::thread::scope(|s| -> Result<_, String> {
         let hr = need_repos.then(|| {
             s.spawn(|| {
@@ -96,9 +97,9 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
         });
         let hv = s.spawn(|| {
             if need_full_vdb {
-                load_vdb(&config.root).map(SearchVdb::Full)
+                load_vdb(&eroot).map(SearchVdb::Full)
             } else {
-                load_vdb_names(&config.root).map(SearchVdb::Shallow)
+                load_vdb_names(&eroot).map(SearchVdb::Shallow)
             }
         });
         let hb = s.spawn(|| load_binpkgs(&config));
@@ -170,30 +171,10 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
     Ok(0)
 }
 
-/// Pure-Rust case-insensitive glob matcher supporting `*` and `?`.
-fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let txt: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let (mut pi, mut ti, mut star_pi, mut star_ti) = (0, 0, None, 0);
-    while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
-            (pi, ti) = (pi + 1, ti + 1);
-        } else if pi < pat.len() && pat[pi] == '*' {
-            (star_pi, pi, star_ti) = (Some(pi), pi + 1, ti);
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            (pi, ti) = (sp + 1, star_ti);
-        } else {
-            return false;
-        }
-    }
-    pat[pi..].iter().all(|&c| c == '*')
-}
-
 fn match_exact_term(cpn: &str, pkg_name: &str, query: &str) -> bool {
     let target = if query.contains('/') { cpn } else { pkg_name };
     if query.contains('*') || query.contains('?') {
-        glob_match_ci(query, target)
+        crate::startup::glob_match(query, target, true, true)
     } else {
         target.eq_ignore_ascii_case(query)
     }
@@ -584,9 +565,10 @@ fn collect_search_hits(
         let vdb_refs: Vec<&VdbPkg> = if !full_vdb_pkgs.is_empty() {
             full_vdb_pkgs
         } else if need_shallow_slots {
+            let eroot = config.eroot();
             owned_vdb = shallow_cpvs
                 .iter()
-                .filter_map(|cpv| load_vdb_pkg(&config.root, cpv).ok().flatten())
+                .filter_map(|cpv| load_vdb_pkg(&eroot, cpv).ok().flatten())
                 .collect();
             owned_vdb.iter().collect()
         } else {
@@ -689,13 +671,14 @@ fn hydrate_detailed_cards(
             let SearchVdb::Shallow(shallow) = vdb else {
                 return HashMap::new();
             };
+            let eroot = config.eroot();
             matched_cpns
                 .iter()
                 .filter_map(|cpn| {
                     let mut pkgs: Vec<_> = shallow
                         .get(cpn)
                         .iter()
-                        .filter_map(|cpv| load_vdb_pkg(&config.root, cpv).ok().flatten())
+                        .filter_map(|cpv| load_vdb_pkg(&eroot, cpv).ok().flatten())
                         .collect();
                     pkgs.sort_by(|a, b| b.cpv.cmp(&a.cpv));
                     (!pkgs.is_empty()).then(|| (cpn.to_string(), pkgs))

@@ -52,8 +52,9 @@ use crate::plan_file::FilePlan;
 use crate::probe::{PortageEnv, PortageProbe};
 use crate::spinner::Spinner;
 use crate::startup::{
-    ColdStartOutcome, PreResolvePhase, cold_start_readonly, probe_targets, race_term_signal,
-    register_term_signals, run_pre_resolve_phase, solver_config, term_signal_exit_code,
+    ColdStartOutcome, PreResolvePhase, cold_start_readonly, probe_root_overrides, probe_targets,
+    race_term_signal, register_term_signals, run_pre_resolve_phase, solver_config,
+    term_signal_exit_code,
 };
 
 /// Attempts per candidate URL before moving on.
@@ -269,9 +270,10 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
         // `fetch --plan <file>` NEVER invokes lifecycle hooks (`docs/HOOKS.md` §2.4).
         PlanInput::File(path) => FilePlan(path.clone()).load().map_err(format_plan_error)?,
         PlanInput::Probe(emerge_args) => {
+            let (probe_cr, probe_root) = probe_root_overrides(emerge_args);
             let cfg = solver_config(&NativePaths {
-                config_root: args.config_root.clone(),
-                root: args.root.clone(),
+                config_root: probe_cr.or_else(|| args.config_root.clone()),
+                root: probe_root.or_else(|| args.root.clone()),
                 repo_overrides: Vec::new(),
             });
             let targets = probe_targets(emerge_args);

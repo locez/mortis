@@ -63,9 +63,10 @@ pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, Stri
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
+    let eroot = config.eroot();
     let (repos, vdb) = std::thread::scope(|s| -> Result<_, String> {
         let hr = s.spawn(|| load_repos(&config));
-        let hv = s.spawn(|| load_vdb(&config.root));
+        let hv = s.spawn(|| load_vdb(&eroot));
         let repos = hr.join().unwrap().map_err(|e| format!("repos: {e}"))?;
         let vdb = hv.join().unwrap().map_err(|e| format!("vdb: {e}"))?;
         Ok((repos, vdb))

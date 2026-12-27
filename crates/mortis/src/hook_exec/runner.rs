@@ -7,9 +7,14 @@
 //! - Wall-clock `timeout` enforcement and synchronous external `SIGINT`/`SIGTERM` forwarding
 //!   (`SIGTERM` -> 2 s grace -> `SIGKILL`) strictly separated from internal hook crashes.
 
+use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -17,9 +22,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mortis_plan::{HOOK_SCHEMA_VERSION, HookEvent, HookOnError, HookResponse};
-use mortis_store::hooks::{HookManifest, kill_process_group};
+use mortis_store::hooks::{
+    HookManifest, is_effective_root, kill_process_group, verify_root_safe_target,
+};
 
 use crate::output::Style;
+use crate::startup::{TermSignals, register_term_channel};
 
 use super::HookContext;
 
@@ -32,6 +40,13 @@ pub(crate) const MAX_HOOK_STDERR_BYTES: usize = 65_536;
 
 /// Grace period between `SIGTERM` and `SIGKILL` when terminating a hook process group.
 const KILL_GRACE_PERIOD: Duration = Duration::from_secs(2);
+
+/// Bounded grace period to drain remaining pipe bytes after `SIGKILL` before
+/// detaching stalled readers held open by a `setsid()` grandchild.
+const POST_KILL_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Safety ceiling for reaping the direct hook child after `SIGKILL`.
+const POST_KILL_REAP_CAP: Duration = Duration::from_secs(5);
 
 /// Maximum retry attempts on Linux `ETXTBSY` (`ExecutableFileBusy`) during
 /// concurrent multi-threaded file writes + `fork`/`exec`.
@@ -154,52 +169,33 @@ enum TerminationReason {
 }
 
 struct SignalGuard {
-    task: Option<tokio::task::JoinHandle<()>>,
-    _runtime: Option<tokio::runtime::Runtime>,
+    _term_signals: TermSignals,
 }
 
-impl Drop for SignalGuard {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-
-/// Installs OS `SIGINT`/`SIGTERM` listeners (or forwards a test channel) into
-/// `event_tx` synchronously BEFORE spawning the hook child process.
+/// Subscribes to the process-wide persistent `SIGINT`/`SIGTERM` hub (or
+/// forwards a test channel) into `event_tx` synchronously BEFORE spawning the
+/// hook child process. Dropping [`SignalGuard`] unsubscribes immediately so
+/// subsequent `SIGINT`/`SIGTERM` cleanly interrupts solving and `--ask` prompts.
 fn start_cancel_listener(
     source: CancelSource,
     event_tx: Sender<SupervisorEvent>,
 ) -> Option<SignalGuard> {
     match source {
         CancelSource::OsSignals => {
-            let (ready_tx, ready_rx) = mpsc::channel::<()>();
-            let fut = async move {
-                let sigs = crate::startup::register_term_signals();
-                let _ = ready_tx.send(());
-                let sig = match crate::startup::wait_term_signal(sigs).await {
-                    "SIGINT" => CancelSignal::SigInt,
-                    _ => CancelSignal::SigTerm,
-                };
-                let _ = event_tx.send(SupervisorEvent::Cancelled(sig));
-            };
-
-            let (task, runtime) = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                (handle.spawn(fut), None)
-            } else {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                let task = rt.spawn(fut);
-                (task, Some(rt))
-            };
-            let _ = ready_rx.recv();
+            let (sig_tx, sig_rx) = mpsc::channel::<&'static str>();
+            let term_signals = register_term_channel(sig_tx);
+            thread::spawn(move || {
+                if let Ok(sig) = sig_rx.recv() {
+                    let cancel = if sig == "SIGINT" {
+                        CancelSignal::SigInt
+                    } else {
+                        CancelSignal::SigTerm
+                    };
+                    let _ = event_tx.send(SupervisorEvent::Cancelled(cancel));
+                }
+            });
             Some(SignalGuard {
-                task: Some(task),
-                _runtime: runtime,
+                _term_signals: term_signals,
             })
         }
         #[cfg(test)]
@@ -212,6 +208,45 @@ fn start_cancel_listener(
             None
         }
     }
+}
+
+/// Re-verifies `argv[0]` immediately prior to `execve` under `euid == 0`,
+/// closing the multi-hour `pre-resolve` -> `post-weave` TOCTOU window and
+/// returning the verified resolved executable path.
+pub(crate) fn verify_hook_executable(
+    path: &Path,
+    enforce_root_security: bool,
+) -> Result<PathBuf, String> {
+    if !enforce_root_security {
+        return Ok(path.to_path_buf());
+    }
+    let resolved = verify_root_safe_target(path)
+        .map_err(|e| format!("hook executable security check failed: {e}"))?;
+    let meta = fs::metadata(&resolved)
+        .map_err(|e| format!("hook executable metadata {}: {e}", resolved.display()))?;
+    let mode = meta.mode() & 0o7777;
+    if meta.uid() != 0 {
+        return Err(format!(
+            "hook executable {} is not owned by root (uid {})",
+            resolved.display(),
+            meta.uid()
+        ));
+    }
+    if (mode & 0o022) != 0 {
+        return Err(format!(
+            "hook executable {} is group/world-writable (mode {:04o})",
+            resolved.display(),
+            mode
+        ));
+    }
+    if (mode & 0o111) == 0 {
+        return Err(format!(
+            "hook executable {} is not executable (mode {:04o})",
+            resolved.display(),
+            mode
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Executes a single lifecycle hook directly via `execve` with full pipe
@@ -229,10 +264,18 @@ pub(crate) fn invoke_hook_bytes(
         json_payload.push(b'\n');
     }
 
+    let exec_path =
+        verify_hook_executable(hook.argv0(), is_effective_root()).map_err(|reason| {
+            InvokeError::Failed(InvokeFailure {
+                reason,
+                stderr_text: String::new(),
+            })
+        })?;
+
     let (event_tx, event_rx) = mpsc::channel::<SupervisorEvent>();
     let _signal_guard = start_cancel_listener(cancel_source, event_tx.clone());
 
-    let mut cmd = Command::new(hook.argv0());
+    let mut cmd = Command::new(&exec_path);
     cmd.args(&hook.command[1..])
         .current_dir("/")
         .process_group(0)
@@ -335,13 +378,17 @@ pub(crate) fn invoke_hook_bytes(
     });
 
     // 4. Child process reaper thread.
+    let reaped = Arc::new(AtomicBool::new(false));
+    let reaped_waiter = Arc::clone(&reaped);
     let waiter_tx = event_tx;
     let waiter_handle = thread::spawn(move || {
         let res = child.wait();
+        reaped_waiter.store(true, Ordering::Release);
         let _ = waiter_tx.send(SupervisorEvent::Exited(res));
     });
 
     let deadline = Instant::now() + Duration::from_secs(hook.timeout);
+    let mut stdin_done = false;
     let mut stdout_res: Option<StdoutOutcome> = None;
     let mut stderr_res: Option<io::Result<(Vec<u8>, usize)>> = None;
     let mut exit_res: Option<io::Result<ExitStatus>> = None;
@@ -355,7 +402,7 @@ pub(crate) fn invoke_hook_bytes(
             break;
         }
         match event_rx.recv_timeout(remaining) {
-            Ok(SupervisorEvent::StdinDone) => {}
+            Ok(SupervisorEvent::StdinDone) => stdin_done = true,
             Ok(SupervisorEvent::StdoutDone(StdoutOutcome::Overflow)) => {
                 stdout_res = Some(StdoutOutcome::Overflow);
                 termination = Some(TerminationReason::StdoutOverflow);
@@ -376,32 +423,54 @@ pub(crate) fn invoke_hook_bytes(
         }
     }
 
-    // Phase 2: terminate process group (`SIGTERM` -> grace -> `SIGKILL`) and reap cleanly.
+    // Phase 2: terminate process group (`SIGTERM` -> grace -> `SIGKILL`) only if
+    // the direct child has not already been reaped (avoiding PGID-reuse races),
+    // then bound post-kill pipe draining so a `setsid()` grandchild holding
+    // stdout/stderr open can never hang the supervisor indefinitely.
     if termination.is_some() {
-        let _ = kill_process_group(pgid, false);
-        let grace_deadline = Instant::now() + limits.kill_grace;
-        while !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
-            let rem = grace_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            match event_rx.recv_timeout(rem) {
-                Ok(SupervisorEvent::Cancelled(sig)) => {
-                    if !matches!(termination, Some(TerminationReason::Cancelled(_))) {
-                        termination = Some(TerminationReason::Cancelled(sig));
-                    }
+        let can_signal_pgid = |exit: &Option<io::Result<ExitStatus>>| {
+            exit.is_none() && !reaped.load(Ordering::Acquire)
+        };
+        if can_signal_pgid(&exit_res) {
+            let _ = kill_process_group(pgid, false);
+            let grace_deadline = Instant::now() + limits.kill_grace;
+            while !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
+                let rem = grace_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
                 }
-                Ok(SupervisorEvent::Exited(res)) => exit_res = Some(res),
-                Ok(SupervisorEvent::StdoutDone(out)) => stdout_res = Some(out),
-                Ok(SupervisorEvent::StderrDone(err)) => stderr_res = Some(err),
-                Ok(SupervisorEvent::StdinDone) => {}
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                match event_rx.recv_timeout(rem) {
+                    Ok(SupervisorEvent::Cancelled(sig)) => {
+                        if !matches!(termination, Some(TerminationReason::Cancelled(_))) {
+                            termination = Some(TerminationReason::Cancelled(sig));
+                        }
+                    }
+                    Ok(SupervisorEvent::Exited(res)) => exit_res = Some(res),
+                    Ok(SupervisorEvent::StdoutDone(out)) => stdout_res = Some(out),
+                    Ok(SupervisorEvent::StderrDone(err)) => stderr_res = Some(err),
+                    Ok(SupervisorEvent::StdinDone) => stdin_done = true,
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         if !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
-            let _ = kill_process_group(pgid, true);
+            if can_signal_pgid(&exit_res) {
+                let _ = kill_process_group(pgid, true);
+            }
+            let drain_deadline = Instant::now() + POST_KILL_DRAIN_GRACE;
+            let reap_deadline = Instant::now() + POST_KILL_REAP_CAP;
             while !(exit_res.is_some() && stdout_res.is_some() && stderr_res.is_some()) {
-                match event_rx.recv() {
+                let now = Instant::now();
+                let wait_until = if exit_res.is_none() {
+                    reap_deadline
+                } else {
+                    drain_deadline
+                };
+                let rem = wait_until.saturating_duration_since(now);
+                if rem.is_zero() {
+                    break;
+                }
+                match event_rx.recv_timeout(rem) {
                     Ok(SupervisorEvent::Exited(res)) => exit_res = Some(res),
                     Ok(SupervisorEvent::StdoutDone(out)) => stdout_res = Some(out),
                     Ok(SupervisorEvent::StderrDone(err)) => stderr_res = Some(err),
@@ -410,18 +479,27 @@ pub(crate) fn invoke_hook_bytes(
                             termination = Some(TerminationReason::Cancelled(sig));
                         }
                     }
-                    Ok(SupervisorEvent::StdinDone) => {}
-                    Err(_) => break,
+                    Ok(SupervisorEvent::StdinDone) => stdin_done = true,
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
                 }
             }
         }
     }
 
-    // Always join worker threads before returning so no descriptors or zombies leak.
-    let _ = waiter_handle.join();
-    let _ = stdout_handle.join();
-    let _ = stderr_handle.join();
-    let _ = stdin_handle.join();
+    // Join completed worker threads cleanly; detach any stalled pipe reader/writer
+    // held open by a `setsid()` grandchild so the supervisor always returns.
+    if exit_res.is_some() {
+        let _ = waiter_handle.join();
+    }
+    if stdout_res.is_some() {
+        let _ = stdout_handle.join();
+    }
+    if stderr_res.is_some() {
+        let _ = stderr_handle.join();
+    }
+    if stdin_done {
+        let _ = stdin_handle.join();
+    }
 
     let stderr_text = match stderr_res {
         Some(Ok((bytes, discarded))) => format_captured_stderr(&bytes, discarded),

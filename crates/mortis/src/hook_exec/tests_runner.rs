@@ -16,7 +16,7 @@ use mortis_store::hooks::HookDiscovery;
 use super::events::{HookRunError, hooks_disabled_with, run_pre_resolve_with};
 use super::runner::{
     CancelSignal, CancelSource, ExecLimits, InvokeError, MAX_HOOK_STDERR_BYTES,
-    MAX_HOOK_STDOUT_BYTES, invoke_hook_bytes,
+    MAX_HOOK_STDOUT_BYTES, invoke_hook_bytes, verify_hook_executable,
 };
 use super::tests_support::{PLAIN, TempTestDir, make_manifest, wait_for_pid_file, wait_until_dead};
 use super::{HookContext, resolve_sudo_user};
@@ -513,4 +513,73 @@ time.sleep(30)
         assert_eq!(sig.exit_code(), expected_code);
         assert!(wait_until_dead(gpid, Duration::from_secs(3)));
     }
+}
+
+#[test]
+fn verify_hook_executable_rejects_unsafe_paths_under_root_policy() {
+    let tmp = TempTestDir::new("exec-verify");
+    let script = tmp.write_script("hook.sh", "#!/bin/sh\necho '{\"ok\":true}'\n");
+    assert_eq!(verify_hook_executable(&script, false).unwrap(), script);
+    let err = verify_hook_executable(&script, true).unwrap_err();
+    assert!(
+        err.contains("security check failed"),
+        "expected root security rejection for /tmp hook: {err}"
+    );
+}
+
+#[test]
+fn setsid_grandchild_keeping_pipes_open_does_not_hang_supervisor() {
+    use mortis_store::hooks::kill_process_group;
+    use std::time::Instant;
+
+    let tmp = TempTestDir::new("setsid-nohang");
+    let pid_file = tmp.path().join("detached.pid");
+    let script = tmp.write_script(
+        "setsid_hook.py",
+        r#"#!/usr/bin/env python3
+import subprocess, sys, time
+# Detached grandchild in a new session inheriting stdout/stderr pipe fds.
+p = subprocess.Popen(["sleep", "30"], start_new_session=True, close_fds=False)
+with open(sys.argv[1], "w") as f:
+    f.write(str(p.pid))
+time.sleep(30)
+"#,
+    );
+    let ctx =
+        HookContext::with_cwd_and_sudo("weave", Path::new("/"), tmp.path(), Path::new("/"), None);
+    let hook = make_manifest(
+        "setsid-leaker",
+        vec![HookEvent::PreResolve],
+        vec![script.display().to_string(), pid_file.display().to_string()],
+        1,
+        Some(HookOnError::Abort),
+    );
+
+    let t0 = Instant::now();
+    let err = invoke_hook_bytes(
+        &hook,
+        HookEvent::PreResolve,
+        &ctx,
+        b"{}".to_vec(),
+        ExecLimits {
+            kill_grace: Duration::from_millis(150),
+            ..ExecLimits::DEFAULT
+        },
+        CancelSource::OsSignals,
+    )
+    .unwrap_err();
+    let elapsed = t0.elapsed();
+
+    let detached_pid = wait_for_pid_file(&pid_file, Duration::from_secs(2));
+    let _ = kill_process_group(detached_pid, true);
+    let _ = wait_until_dead(detached_pid, Duration::from_secs(2));
+
+    assert!(
+        matches!(err, InvokeError::Failed(ref f) if f.reason.contains("timed out after 1s")),
+        "expected timeout failure, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "supervisor hung waiting on setsid() grandchild pipes ({elapsed:?})"
+    );
 }

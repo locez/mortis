@@ -10,6 +10,7 @@ mod atoms;
 mod spec;
 
 pub(crate) use atoms::{split_atom_op, split_pf};
+pub(crate) use spec::cmp_pms_version;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};

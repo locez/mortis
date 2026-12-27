@@ -612,3 +612,78 @@ fn weave_jobs_precedence_and_clustered_short_j_in_default_opts() {
     assert_eq!(w_cli_a.exec.jobs, 4);
     assert!(w_cli_a.ask);
 }
+
+#[test]
+fn space_separated_negations_reinstall_changed_use_autounmask_and_pretend() {
+    // 1. Space-separated `--usepkg n` / `--getbinpkg n` / `--usepkgonly n` / `--getbinpkgonly n`
+    //    must disable (not invert to `true`).
+    let (r_bin, _, _) = replay_solver_defaults(
+        &ResolveRequest::default(),
+        Verbosity::Normal,
+        ColorChoice::Auto,
+        &ExplicitFlags::default(),
+        &cfg_with("-G --usepkg n --getbinpkg n --usepkgonly n --getbinpkgonly n"),
+    );
+    assert!(!r_bin.usepkg && !r_bin.getbinpkg && !r_bin.usepkgonly);
+
+    // 2. `=n` and space-separated `n` negate solver traversal flags.
+    let (r_neg, _, _) = replay_solver_defaults(
+        &ResolveRequest::default(),
+        Verbosity::Normal,
+        ColorChoice::Auto,
+        &ExplicitFlags::default(),
+        &cfg_with(
+            "-uDNU1n --changed-slot --update=n --deep=n --newuse=n \
+             --changed-use=n --oneshot=n --noreplace=n --changed-slot=n",
+        ),
+    );
+    assert!(
+        !r_neg.update
+            && !r_neg.deep
+            && !r_neg.newuse
+            && !r_neg.changed_use
+            && !r_neg.oneshot
+            && !r_neg.noreplace
+            && !r_neg.changed_slot
+    );
+
+    // 3. `--reinstall=changed-use` (and space-separated) sets `changed_use = true`.
+    for raw in ["--reinstall=changed-use", "--reinstall changed-use"] {
+        let (r_re, _, _) = replay_solver_defaults(
+            &ResolveRequest::default(),
+            Verbosity::Normal,
+            ColorChoice::Auto,
+            &ExplicitFlags::default(),
+            &cfg_with(raw),
+        );
+        assert!(r_re.changed_use, "expected changed_use=true for {raw}");
+    }
+
+    // 4. `--autounmask=n` disables inherited `--autounmask-write` regardless of order,
+    //    while explicit CLI `--autounmask-write` still takes precedence.
+    for raw in [
+        "--autounmask-write=y --autounmask=n",
+        "--autounmask=n --autounmask-write=y",
+        "--autounmask n --autounmask-write",
+    ] {
+        let w = replay_weave_defaults(&base_weave(), &cfg_with(raw), false);
+        assert!(
+            !w.autounmask.write,
+            "expected autounmask.write=false for {raw}"
+        );
+    }
+    let mut cli_au = base_weave();
+    cli_au.autounmask.write = true;
+    cli_au.explicit.autounmask_write = true;
+    assert!(
+        replay_weave_defaults(&cli_au, &cfg_with("--autounmask=n"), false)
+            .autounmask
+            .write
+    );
+
+    // 5. `-p` / `--pretend` enables pretend and suppresses inherited `--ask`.
+    for raw in ["-p --ask", "--pretend --ask", "--pretend=y --ask"] {
+        let w = replay_weave_defaults(&base_weave(), &cfg_with(raw), false);
+        assert!(w.pretend && !w.ask, "{raw}");
+    }
+}

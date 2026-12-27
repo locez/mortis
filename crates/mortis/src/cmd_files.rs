@@ -43,8 +43,9 @@ pub(crate) fn run_files(mut args: FilesArgs, cfg: SolverConfig) -> Result<u8, St
         &args.explicit,
     );
 
-    let vdb = load_vdb_names(&config.root).map_err(|e| format!("vdb: {e}"))?;
-    let packages = resolve_and_read_files(&config.root, &vdb, &args.target)?;
+    let eroot = config.eroot();
+    let vdb = load_vdb_names(&eroot).map_err(|e| format!("vdb: {e}"))?;
+    let packages = resolve_and_read_files(&eroot, &vdb, &args.target)?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
 
     if args.json {
@@ -569,7 +570,7 @@ pub(crate) fn run_belongs(mut args: BelongsArgs, cfg: SolverConfig) -> Result<u8
     );
 
     let raw_results =
-        find_file_owners(&config.root, &args.queries).map_err(|e| format!("vdb: {e}"))?;
+        find_file_owners(&config.eroot(), &args.queries).map_err(|e| format!("vdb: {e}"))?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
 
     let results: Vec<BelongsQueryResult> = raw_results

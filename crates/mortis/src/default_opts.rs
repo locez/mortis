@@ -193,16 +193,9 @@ pub(crate) fn apply_display_defaults(
     }
     let tokens = config_tokens(config);
     let mut tmp_req = ResolveRequest::default();
-    let mut dst = ApplyTargets {
-        req: &mut tmp_req,
-        exec: None,
-        autounmask: None,
-        ask: None,
-        tree: None,
-        verbosity: Some(verbosity),
-        color: Some(color),
-        applied_jobs: false,
-    };
+    let mut dst = ApplyTargets::new(&mut tmp_req);
+    dst.verbosity = Some(verbosity);
+    dst.color = Some(color);
     apply_tokens(&tokens, &mut dst, Output::Human, explicit);
 }
 
@@ -220,16 +213,11 @@ pub(crate) fn apply_deselect_defaults(config: &PortageConfig, args: &mut Deselec
     };
     let tokens = config_tokens(config);
     let mut tmp_req = ResolveRequest::default();
-    let mut dst = ApplyTargets {
-        req: &mut tmp_req,
-        exec: None,
-        autounmask: None,
-        ask: Some(&mut args.ask),
-        tree: None,
-        verbosity: Some(&mut args.verbosity),
-        color: Some(&mut args.color),
-        applied_jobs: false,
-    };
+    let mut dst = ApplyTargets::new(&mut tmp_req);
+    dst.pretend = Some(&mut args.dry_run);
+    dst.ask = Some(&mut args.ask);
+    dst.verbosity = Some(&mut args.verbosity);
+    dst.color = Some(&mut args.color);
     apply_tokens(&tokens, &mut dst, output, &args.explicit);
     if args.dry_run || output != Output::Human {
         args.ask = false;
@@ -246,24 +234,25 @@ pub(crate) fn replay_weave_defaults(
     preflight_downgraded_pretend: bool,
 ) -> WeaveArgs {
     let mut out = baseline.clone();
-    let effective_pretend = out.pretend || preflight_downgraded_pretend;
     let mut applied_jobs = false;
     if !out.explicit.ignore_default_opts {
         let tokens = config_tokens(config);
-        let mut dst = ApplyTargets {
-            req: &mut out.request,
-            exec: Some(&mut out.exec),
-            autounmask: Some(&mut out.autounmask),
-            ask: Some(&mut out.ask),
-            tree: Some(&mut out.tree),
-            verbosity: Some(&mut out.verbosity),
-            color: Some(&mut out.color),
-            applied_jobs: false,
-        };
+        let mut dst = ApplyTargets::new(&mut out.request);
+        dst.exec = Some(&mut out.exec);
+        dst.autounmask = Some(&mut out.autounmask);
+        dst.pretend = Some(&mut out.pretend);
+        dst.ask = Some(&mut out.ask);
+        dst.tree = Some(&mut out.tree);
+        dst.verbosity = Some(&mut out.verbosity);
+        dst.color = Some(&mut out.color);
         apply_tokens(&tokens, &mut dst, out.output, &out.explicit);
         applied_jobs = dst.applied_jobs;
         out.exec.oneshot = out.request.oneshot;
-        if effective_pretend || out.exec.dry_run || out.output != Output::Human {
+        if out.pretend
+            || preflight_downgraded_pretend
+            || out.exec.dry_run
+            || out.output != Output::Human
+        {
             out.ask = false;
         }
     }
@@ -301,16 +290,12 @@ pub(crate) fn replay_prune_defaults(
             keep_going: out.keep_going,
             ..ExecOptions::default()
         };
-        let mut dst = ApplyTargets {
-            req: &mut tmp_req,
-            exec: Some(&mut tmp_exec),
-            autounmask: None,
-            ask: Some(&mut out.ask),
-            tree: None,
-            verbosity: Some(&mut out.verbosity),
-            color: Some(&mut out.color),
-            applied_jobs: false,
-        };
+        let mut dst = ApplyTargets::new(&mut tmp_req);
+        dst.exec = Some(&mut tmp_exec);
+        dst.pretend = Some(&mut out.dry_run);
+        dst.ask = Some(&mut out.ask);
+        dst.verbosity = Some(&mut out.verbosity);
+        dst.color = Some(&mut out.color);
         apply_tokens(&tokens, &mut dst, out.output, &out.explicit);
         if !out.explicit.with_bdeps && tmp_req.with_bdeps.is_some() {
             out.request.with_bdeps = tmp_req.with_bdeps;
@@ -327,7 +312,7 @@ pub(crate) fn replay_prune_defaults(
                 .extend(std::mem::take(&mut out.request.exclude));
             out.request.exclude = tmp_req.exclude;
         }
-        if effective_dry_run || out.output != Output::Human {
+        if out.dry_run || preflight_downgraded_pretend || out.output != Output::Human {
             out.ask = false;
         }
     }
@@ -347,16 +332,10 @@ pub(crate) fn replay_resolve_defaults(
     let mut out = baseline.clone();
     if !out.explicit.ignore_default_opts {
         let tokens = config_tokens(config);
-        let mut dst = ApplyTargets {
-            req: &mut out.request,
-            exec: None,
-            autounmask: None,
-            ask: None,
-            tree: Some(&mut out.tree),
-            verbosity: Some(&mut out.verbosity),
-            color: Some(&mut out.color),
-            applied_jobs: false,
-        };
+        let mut dst = ApplyTargets::new(&mut out.request);
+        dst.tree = Some(&mut out.tree);
+        dst.verbosity = Some(&mut out.verbosity);
+        dst.color = Some(&mut out.color);
         apply_tokens(&tokens, &mut dst, Output::Human, &out.explicit);
     }
     out
@@ -377,16 +356,9 @@ pub(crate) fn replay_solver_defaults(
     let mut color = baseline_color;
     if !explicit.ignore_default_opts {
         let tokens = config_tokens(config);
-        let mut dst = ApplyTargets {
-            req: &mut req,
-            exec: None,
-            autounmask: None,
-            ask: None,
-            tree: None,
-            verbosity: Some(&mut verbosity),
-            color: Some(&mut color),
-            applied_jobs: false,
-        };
+        let mut dst = ApplyTargets::new(&mut req);
+        dst.verbosity = Some(&mut verbosity);
+        dst.color = Some(&mut color);
         apply_tokens(&tokens, &mut dst, Output::Human, explicit);
     }
     (req, verbosity, color)
@@ -396,11 +368,30 @@ struct ApplyTargets<'a> {
     req: &'a mut ResolveRequest,
     exec: Option<&'a mut ExecOptions>,
     autounmask: Option<&'a mut AutounmaskOptions>,
+    pretend: Option<&'a mut bool>,
     ask: Option<&'a mut bool>,
     tree: Option<&'a mut bool>,
     verbosity: Option<&'a mut Verbosity>,
     color: Option<&'a mut ColorChoice>,
     applied_jobs: bool,
+    autounmask_disabled: bool,
+}
+
+impl<'a> ApplyTargets<'a> {
+    fn new(req: &'a mut ResolveRequest) -> Self {
+        Self {
+            req,
+            exec: None,
+            autounmask: None,
+            pretend: None,
+            ask: None,
+            tree: None,
+            verbosity: None,
+            color: None,
+            applied_jobs: false,
+            autounmask_disabled: false,
+        }
+    }
 }
 
 /// Snapshot of explicit CLI negations so `--usepkg=n` blocks inherited
@@ -433,13 +424,20 @@ struct InheritedFilters {
     getbinpkg_include: Vec<String>,
 }
 
-fn push_opt_atoms(dst: &mut Vec<String>, inline: Option<&str>, tokens: &[String], idx: &mut usize) {
-    let val = inline.or_else(|| {
+fn next_non_flag_val<'a>(
+    inline: Option<&'a str>,
+    tokens: &'a [String],
+    idx: &mut usize,
+) -> Option<&'a str> {
+    inline.or_else(|| {
         let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
         *idx += 1;
         Some(n.as_str())
-    });
-    if let Some(raw) = val {
+    })
+}
+
+fn push_opt_atoms(dst: &mut Vec<String>, inline: Option<&str>, tokens: &[String], idx: &mut usize) {
+    if let Some(raw) = next_non_flag_val(inline, tokens, idx) {
         for tok in raw.split_ascii_whitespace() {
             dst.push(tok.to_owned());
         }
@@ -494,6 +492,12 @@ fn apply_tokens(
     prepend_vec(&mut dst.req.usepkg_include, inherited.usepkg_include);
     prepend_vec(&mut dst.req.getbinpkg_exclude, inherited.getbinpkg_exclude);
     prepend_vec(&mut dst.req.getbinpkg_include, inherited.getbinpkg_include);
+    if dst.autounmask_disabled
+        && !explicit.autounmask_write
+        && let Some(au) = dst.autounmask.as_deref_mut()
+    {
+        au.write = false;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -508,7 +512,6 @@ fn apply_long(
     explicit: &ExplicitFlags,
     locks: BinpkgLocks,
 ) {
-    let opt_bool = |v: Option<&str>| v.map_or(Some(true), parse_bool);
     let next_opt_bool = |v: Option<&str>, tokens: &[String], idx: &mut usize| -> Option<bool> {
         if let Some(raw) = v {
             return parse_bool(raw);
@@ -522,16 +525,50 @@ fn apply_long(
         }
         Some(true)
     };
+    let set_opt = |slot: &mut bool,
+                   locked: bool,
+                   inline: Option<&str>,
+                   tokens: &[String],
+                   idx: &mut usize| {
+        if !locked && let Some(on) = next_opt_bool(inline, tokens, idx) {
+            *slot = on;
+        }
+    };
     match name {
-        "update" if !explicit.update => dst.req.update = true,
-        "deep" if !explicit.deep => dst.req.deep = true,
-        "newuse" if !explicit.newuse => dst.req.newuse = true,
-        "changed-use" if !explicit.changed_use => dst.req.changed_use = true,
-        "oneshot" if !explicit.oneshot => dst.req.oneshot = true,
-        "noreplace" if !explicit.noreplace => dst.req.noreplace = true,
-        "changed-slot" if !explicit.changed_slot => dst.req.changed_slot = true,
+        "update" => set_opt(&mut dst.req.update, explicit.update, inline, tokens, idx),
+        "deep" => set_opt(&mut dst.req.deep, explicit.deep, inline, tokens, idx),
+        "newuse" => set_opt(&mut dst.req.newuse, explicit.newuse, inline, tokens, idx),
+        "changed-use" => set_opt(
+            &mut dst.req.changed_use,
+            explicit.changed_use,
+            inline,
+            tokens,
+            idx,
+        ),
+        "oneshot" => set_opt(&mut dst.req.oneshot, explicit.oneshot, inline, tokens, idx),
+        "noreplace" => set_opt(
+            &mut dst.req.noreplace,
+            explicit.noreplace,
+            inline,
+            tokens,
+            idx,
+        ),
+        "changed-slot" => set_opt(
+            &mut dst.req.changed_slot,
+            explicit.changed_slot,
+            inline,
+            tokens,
+            idx,
+        ),
+        "reinstall" => {
+            if next_non_flag_val(inline, tokens, idx) == Some("changed-use")
+                && !explicit.changed_use
+            {
+                dst.req.changed_use = true;
+            }
+        }
         "usepkg" if !explicit.usepkg => {
-            if let Some(on) = opt_bool(inline) {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
                 dst.req.usepkg = on;
                 if !on {
                     if !explicit.getbinpkg {
@@ -547,7 +584,7 @@ fn apply_long(
             if locks.no_usepkg || locks.no_getbinpkgonly {
                 return;
             }
-            if let Some(on) = opt_bool(inline) {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
                     dst.req.getbinpkg = on;
                 }
@@ -560,7 +597,7 @@ fn apply_long(
             if locks.no_usepkg || locks.no_usepkgonly || locks.no_getbinpkgonly {
                 return;
             }
-            if let Some(on) = opt_bool(inline) {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
                 if !explicit.usepkgonly && !explicit.getbinpkgonly {
                     dst.req.usepkgonly = on;
                 }
@@ -577,7 +614,7 @@ fn apply_long(
             {
                 return;
             }
-            if let Some(on) = opt_bool(inline) {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
                 if !explicit.usepkgonly && !explicit.getbinpkgonly {
                     dst.req.usepkgonly = on;
                 }
@@ -590,34 +627,19 @@ fn apply_long(
             }
         }
         "with-bdeps" if !explicit.with_bdeps => {
-            let val = inline.or_else(|| {
-                let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
-                *idx += 1;
-                Some(n.as_str())
-            });
-            if let Some(b) = val.and_then(parse_bool) {
+            if let Some(b) = next_non_flag_val(inline, tokens, idx).and_then(parse_bool) {
                 dst.req.with_bdeps = Some(b);
             }
         }
         "dynamic-deps" => {
-            let val = inline.or_else(|| {
-                let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
-                *idx += 1;
-                Some(n.as_str())
-            });
-            if let Some(b) = val.and_then(parse_bool)
+            if let Some(b) = next_non_flag_val(inline, tokens, idx).and_then(parse_bool)
                 && !explicit.dynamic_deps
             {
                 dst.req.dynamic_deps = b;
             }
         }
         "binpkg-respect-use" if !explicit.binpkg_respect_use => {
-            let val = inline.or_else(|| {
-                let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
-                *idx += 1;
-                Some(n.as_str())
-            });
-            if let Some(b) = val.and_then(parse_bool) {
+            if let Some(b) = next_non_flag_val(inline, tokens, idx).and_then(parse_bool) {
                 dst.req.binpkg_respect_use = Some(b);
             }
         }
@@ -730,16 +752,30 @@ fn apply_long(
             }
         }
         "color" => {
-            let val = inline.or_else(|| {
-                let n = tokens.get(*idx).filter(|t| !t.starts_with('-'))?;
-                *idx += 1;
-                Some(n.as_str())
-            });
-            if let (Some(c), Some(parsed)) =
-                (dst.color.as_deref_mut(), val.and_then(ColorChoice::parse))
-                && !explicit.color
+            if let (Some(c), Some(parsed)) = (
+                dst.color.as_deref_mut(),
+                next_non_flag_val(inline, tokens, idx).and_then(ColorChoice::parse),
+            ) && !explicit.color
             {
                 *c = parsed;
+            }
+        }
+        "pretend" if !explicit.dry_run => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx)
+                && let Some(pretend_ref) = dst.pretend.as_deref_mut()
+            {
+                *pretend_ref = on;
+            }
+        }
+        "autounmask" => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
+                dst.autounmask_disabled = !on;
+                if !on
+                    && !explicit.autounmask_write
+                    && let Some(au) = dst.autounmask.as_deref_mut()
+                {
+                    au.write = false;
+                }
             }
         }
         "autounmask-write" => {
@@ -838,6 +874,11 @@ fn apply_short_cluster(
                 }
                 if !explicit.usepkg && !explicit.getbinpkgonly {
                     dst.req.usepkg = true;
+                }
+            }
+            'p' if !explicit.dry_run => {
+                if let Some(pretend_ref) = dst.pretend.as_deref_mut() {
+                    *pretend_ref = true;
                 }
             }
             'a' => {

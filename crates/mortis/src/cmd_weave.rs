@@ -13,7 +13,9 @@ use mortis_exec::{
     MergeProvider, Scheduler, WorldDeselect, WorldTargets,
 };
 use mortis_kernel::Capabilities;
-use mortis_plan::{ActionKind, ExecOptions, ExecReport, FetchManifest, ResolvePlan};
+use mortis_plan::{
+    ActionKind, ExecOptions, ExecReport, FetchManifest, ResolvePlan, ResolveRequest,
+};
 use mortis_solver::{Engine as SolverEngine, SolverData};
 use mortis_store::config::PortageConfig;
 use mortis_store::hooks::HookDiscovery;
@@ -24,11 +26,11 @@ use crate::args::{CommandKind, Output, Verbosity, WeaveArgs};
 use crate::completions::{split_atom_op, split_pf};
 use crate::hook_exec::{AutounmaskOutcome, HookContext, PostWeavePayload};
 use crate::output::ColorChoice;
-use crate::resume::ResumeTracker;
+use crate::resume::{ResumeTracker, clear_active_resume_locked, warn_mtimedb};
 use crate::spinner::Spinner;
 use crate::startup::{
     ColdStartOutcome, WritableStartupArgs, canonicalize_hook_targets, cold_start_writable,
-    effective_eroot, emit_signal_notice, empty_exec_report, finish_post_hook_result,
+    emit_signal_notice, empty_exec_report, finish_post_hook_result, glob_match,
     register_term_signals, solver_config, wait_term_signal,
 };
 use crate::sync::{DEFAULT_SYNC_JOBS, SyncOptions, run_sync_for_upgrade};
@@ -124,7 +126,7 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     let read_only = args.pretend || args.exec.dry_run;
     args.request.autounmask_license = Some(args.autounmask.license);
 
-    let mut spin = Spinner::start(
+    let spin = Spinner::start(
         "Loading repositories...",
         args.output == Output::Human && args.verbosity != Verbosity::Quiet,
         args.color,
@@ -132,45 +134,19 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     let (mut data, load_ms) = wiring::load_solver_data(config, t0)?;
     let solver = SolverEngine::new(cfg);
 
-    let plan = if !read_only && args.autounmask.write {
-        spin.stop();
-        match hook_exec::resolve_with_autounmask(
-            &solver,
-            &mut data,
-            &args.request,
-            load_ms,
-            args.autounmask,
-            &discovery,
-            &hook_ctx,
-            read_only,
-            args.ask,
-            args.output,
-            args.verbosity,
-            args.color,
-        )? {
-            AutounmaskOutcome::Resolved(plan) => *plan,
-            AutounmaskOutcome::Stop { exit_code } => return Ok(exit_code),
-        }
-    } else {
-        spin.set_message("Resolving dependencies...");
-        let mut plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
-        spin.stop();
-        if !plan.is_resolved() {
-            if !args.autounmask.write {
-                resolve_out::append_autounmask_hint(&mut plan);
-            }
-            match args.output {
-                Output::Human => {
-                    resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
-                }
-                Output::Json => {
-                    resolve_out::render(&plan, true, args.verbosity, args.tree, args.color)?;
-                }
-                Output::Ndjson => weave_out::unsat_ndjson(&plan),
-            }
-            return Ok(1);
-        }
-        plan
+    let plan = match resolve_weave_plan(
+        &solver,
+        &mut data,
+        &args.request,
+        load_ms,
+        &args,
+        &discovery,
+        &hook_ctx,
+        read_only,
+        spin,
+    )? {
+        AutounmaskOutcome::Resolved(plan) => *plan,
+        AutounmaskOutcome::Stop { exit_code } => return Ok(exit_code),
     };
 
     execute_resolved_weave(
@@ -181,6 +157,58 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
         hook_ctx,
         WeaveResumeContext::Fresh,
     )
+}
+
+/// Shared resolve + optional bounded `--autounmask-write` orchestration used by
+/// both fresh `weave`/`upgrade` and `--resume`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_weave_plan(
+    solver: &SolverEngine,
+    data: &mut SolverData,
+    request: &ResolveRequest,
+    load_ms: u64,
+    args: &WeaveArgs,
+    discovery: &HookDiscovery,
+    hook_ctx: &HookContext,
+    read_only: bool,
+    mut spin: Spinner,
+) -> Result<AutounmaskOutcome, String> {
+    if !read_only && args.autounmask.write {
+        spin.stop();
+        return hook_exec::resolve_with_autounmask(
+            solver,
+            data,
+            request,
+            load_ms,
+            args.autounmask,
+            discovery,
+            hook_ctx,
+            read_only,
+            args.ask,
+            args.output,
+            args.verbosity,
+            args.color,
+        );
+    }
+    spin.set_message("Resolving dependencies...");
+    let mut plan = solver.resolve_with_hydration(data, request, load_ms);
+    spin.stop();
+    if !plan.is_resolved() {
+        if !args.autounmask.write {
+            resolve_out::append_autounmask_hint(&mut plan);
+        }
+        match args.output {
+            Output::Human => {
+                resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
+            }
+            Output::Json => {
+                resolve_out::render(&plan, true, args.verbosity, args.tree, args.color)?;
+            }
+            Output::Ndjson => weave_out::unsat_ndjson(&plan),
+        }
+        return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+    }
+    Ok(AutounmaskOutcome::Resolved(Box::new(plan)))
 }
 
 /// Shared execution pipeline for both `weave`/`upgrade` and `--resume`:
@@ -213,6 +241,12 @@ pub(crate) fn execute_resolved_weave(
         resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
     }
     if plan.actions.is_empty() {
+        if !args.exec.dry_run && matches!(resume_ctx, WeaveResumeContext::Resumed(_)) {
+            let eroot = data.config.eroot();
+            if let Err(err) = clear_active_resume_locked(&eroot) {
+                warn_mtimedb(&format!("failed to clear mtimedb: {err}"), args.color);
+            }
+        }
         if args.output != Output::Human {
             let report = empty_exec_report(args.exec.dry_run);
             weave_out::finish(
@@ -268,7 +302,7 @@ pub(crate) fn execute_resolved_weave(
     let tracker = if args.exec.dry_run {
         None
     } else {
-        let eroot = effective_eroot(&data.config);
+        let eroot = data.config.eroot();
         match resume_ctx {
             WeaveResumeContext::Fresh => ResumeTracker::begin_fresh(&eroot, &data, &plan, &args),
             WeaveResumeContext::Resumed(resumed) => ResumeTracker::begin_resumed(
@@ -492,37 +526,7 @@ fn system_atom_matches_cpn(raw: &str, cat: &str, pkg: &str) -> bool {
     } else {
         sys_tail
     };
-    glob_match(sys_cat, cat) && glob_match(sys_pkg, pkg)
-}
-
-fn glob_match(pattern: &str, text: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == text;
-    }
-    let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0, 0);
-    let mut star_pi = None;
-    let mut star_ti = 0;
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
+    glob_match(sys_cat, cat, false, false) && glob_match(sys_pkg, pkg, false, false)
 }
 
 /// Returns `true` when `cat/pkg` is slotted across `data.repos`, `data.vdb`, or

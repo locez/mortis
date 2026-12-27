@@ -159,9 +159,10 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
+    let eroot = config.eroot();
     let (repos_res, vdb_res, bin_res, use_desc) = std::thread::scope(|s| {
         let hr = s.spawn(|| load_repos_for_query(&config, exact_cpn.as_ref(), bare_name));
-        let hv = s.spawn(|| load_vdb(&config.root));
+        let hv = s.spawn(|| load_vdb(&eroot));
         let hb = s.spawn(|| load_binpkgs(&config));
         let hd = load_use_desc.then(|| s.spawn(|| UseDescIndex::load(&config)));
         (

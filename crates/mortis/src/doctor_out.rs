@@ -79,6 +79,7 @@ pub(super) fn report_json(report: &DoctorReport) -> Value {
         "world_missing": report.world_missing,
         "preserved_libs": preserved_libs,
         "config_protect": report.config_protect,
+        "vdb_remnants": report.vdb_remnants,
         "elapsed_ms": report.elapsed_ms,
     });
     if !report.skipped_checks.is_empty()
@@ -160,6 +161,13 @@ pub(super) fn format_report(report: &DoctorReport, verbosity: Verbosity, style: 
                 style,
             ));
         }
+        if !report.vdb_remnants.is_empty() {
+            sections.push(format_vdb_remnants_section(
+                &report.vdb_remnants,
+                verbosity,
+                style,
+            ));
+        }
 
         let section_count = sections.len();
         out.push_str(&sections.join("\n"));
@@ -221,6 +229,9 @@ fn format_quiet(report: &DoctorReport) -> String {
     }
     for path in &report.config_protect {
         out.push_str(&format!("config-protect: {path}\n"));
+    }
+    for path in &report.vdb_remnants {
+        out.push_str(&format!("vdb-remnant: {path}\n"));
     }
     out
 }
@@ -367,6 +378,21 @@ fn format_cfg_protect_section(paths: &[String], verbosity: Verbosity, style: Sty
         style.paint("36;1", "hint:"),
         style.paint("1", "'dispatch-conf'"),
         style.paint("1", "'etc-update'"),
+    ));
+    out
+}
+
+fn format_vdb_remnants_section(paths: &[String], verbosity: Verbosity, style: Style) -> String {
+    let mut out = section_header("Stale VDB merge remnants", paths.len(), style);
+    let shown = section_visible_len(paths.len(), MAX_SECTION_NORMAL, verbosity);
+    for path in &paths[..shown] {
+        out.push_str(&format!("  {}\n", style.paint("33", path)));
+    }
+    push_more_line(&mut out, shown, paths.len(), style);
+    out.push_str(&format!(
+        "  {} inspect and clean stale interrupted-merge directories under {}\n",
+        style.paint("36;1", "hint:"),
+        style.paint("1", "/var/db/pkg"),
     ));
     out
 }

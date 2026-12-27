@@ -357,9 +357,7 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Long("no-hooks") => no_hooks = true,
             Long("deselect") => {
-                if let Some(v) = parser.optional_value()
-                    && !parse_yes_no(&v, "deselect")?
-                {
+                if !opt_yes_no(&mut parser, "deselect")? {
                     return Err(
                         "standalone --deselect=n is not supported (use --deselect=n with -c/--depclean)"
                             .into(),

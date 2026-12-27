@@ -21,15 +21,17 @@ use mortis_solver::{Engine as SolverEngine, SolverConfig, SolverData};
 use serde_json::Value;
 
 use crate::args::{Output, Verbosity, WeaveArgs};
-use crate::cmd_weave::{ResumedContext, WeaveResumeContext, execute_resolved_weave};
+use crate::cmd_weave::{
+    ResumedContext, WeaveResumeContext, execute_resolved_weave, resolve_weave_plan,
+};
 use crate::completions::{split_atom_op, split_pf};
+use crate::hook_exec::AutounmaskOutcome;
 use crate::output::{ColorChoice, Style};
 use crate::spinner::Spinner;
 use crate::startup::{
-    ColdStartOutcome, canonicalize_hook_targets, cold_start_writable, effective_eroot,
-    empty_exec_report,
+    ColdStartOutcome, canonicalize_hook_targets, cold_start_writable, empty_exec_report,
 };
-use crate::{resolve_out, weave_out, wiring};
+use crate::{prompt, resolve_out, weave_out, wiring};
 
 /// Live per-merge `mtimedb` tracker shared between pre-exec save, the
 /// [`weave_out::MergeObserverSink`] callback, and post-exec finalization.
@@ -55,27 +57,24 @@ impl ResumeTracker {
         if mergelist.is_empty() {
             return None;
         }
-        let (mut db, warn) = match MtimeDb::load_lenient(eroot) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                warn_mtimedb(&format!("failed to load mtimedb: {err}"), args.color);
-                return None;
-            }
-        };
-        if let Some(msg) = warn {
-            warn_mtimedb(&msg, args.color);
-        }
         let favorites = canonicalize_hook_targets(data, &args.request.targets);
         let myopts = opts::myopts_from_weave_args(&args.request, &args.exec);
-        db.begin_resume(ResumeList {
+        let list = ResumeList {
             mergelist,
             favorites,
             myopts,
             binpkgs: None,
-        });
-        if let Err(err) = db.save(eroot) {
-            warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color);
-        }
+        };
+        let db = match MtimeDb::update_locked(eroot, |disk| {
+            disk.begin_resume(list);
+            disk.clone()
+        }) {
+            Ok(updated) => updated,
+            Err(err) => {
+                warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color);
+                return None;
+            }
+        };
         Some(Self {
             eroot: eroot.to_path_buf(),
             db: Arc::new(Mutex::new(db)),
@@ -100,14 +99,20 @@ impl ResumeTracker {
         let remaining_cpvs: HashSet<&str> = mergelist.iter().map(|e| e.cpv.as_str()).collect();
         let binpkgs = filter_preserved_binpkgs(preserved_binpkgs, &remaining_cpvs);
         let myopts = merge_resumed_myopts(original_myopts, args);
-        db.resume = Some(ResumeList {
+        let list = ResumeList {
             mergelist,
             favorites,
             myopts,
             binpkgs,
-        });
-        if let Err(err) = db.save(eroot) {
-            warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color);
+        };
+        db.resume = Some(list.clone());
+        match MtimeDb::update_locked(eroot, |disk| {
+            disk.promote_backup_if_needed();
+            disk.resume = Some(list);
+            disk.clone()
+        }) {
+            Ok(updated) => db = updated,
+            Err(err) => warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color),
         }
         Some(Self {
             eroot: eroot.to_path_buf(),
@@ -116,7 +121,8 @@ impl ResumeTracker {
     }
 
     /// Wraps an optional UI/NDJSON [`ExecEventSink`] so every completed merge
-    /// immediately calls `mtimedb.mark_merged(&cpv)` and persists atomically.
+    /// immediately calls `mtimedb.mark_merged(&cpv)` under Portage's OFD lock
+    /// without clobbering concurrent `ldpath`/`updates` writes.
     pub(crate) fn observer_sink(
         &self,
         inner: Option<Arc<dyn ExecEventSink>>,
@@ -127,7 +133,9 @@ impl ResumeTracker {
         Arc::new(weave_out::MergeObserverSink::new(inner, move |cpv| {
             let mut guard = db.lock().unwrap_or_else(|e| e.into_inner());
             if guard.mark_merged(cpv)
-                && let Err(err) = guard.save(&eroot)
+                && let Err(err) = MtimeDb::update_locked(&eroot, |disk| {
+                    disk.mark_merged(cpv);
+                })
             {
                 warn_mtimedb(&format!("failed to update mtimedb: {err}"), color);
             }
@@ -143,32 +151,41 @@ impl ResumeTracker {
     pub(crate) fn finalize(&self, report: &ExecReport, color: ColorChoice) {
         let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut dirty = false;
+        let mut merged_cpvs = Vec::new();
         let mut failed_cpvs = Vec::new();
         for item in &report.items {
             if item.kind == ActionKind::Uninstall {
                 continue;
             }
             match item.outcome {
-                ExecItemOutcome::Merged => dirty |= guard.mark_merged(&item.cpv),
+                ExecItemOutcome::Merged => {
+                    merged_cpvs.push(item.cpv.clone());
+                    dirty |= guard.mark_merged(&item.cpv);
+                }
                 ExecItemOutcome::Failed => failed_cpvs.push(item.cpv.clone()),
                 _ => {}
             }
         }
+        let clear_on_success = failed_cpvs.is_empty() && report.is_success();
         if !failed_cpvs.is_empty() {
             dirty |= guard.promote_failed_first(&failed_cpvs);
-        } else if report.is_success() && guard.resume.is_some() {
+        } else if clear_on_success && guard.resume.is_some() {
             guard.resume = None;
             dirty = true;
         }
-        if dirty {
-            // Preserve any fresh non-resume metadata (e.g. `ldpath` written by
-            // `env-update` during `finalize_wave()`) before saving.
-            if let Ok((disk, None)) = MtimeDb::load_lenient(&self.eroot) {
-                guard.preserved = disk.preserved;
-            }
-            if let Err(err) = guard.save(&self.eroot) {
-                warn_mtimedb(&format!("failed to save mtimedb: {err}"), color);
-            }
+        if dirty
+            && let Err(err) = MtimeDb::update_locked(&self.eroot, |disk| {
+                for cpv in &merged_cpvs {
+                    disk.mark_merged(cpv);
+                }
+                if !failed_cpvs.is_empty() {
+                    disk.promote_failed_first(&failed_cpvs);
+                } else if clear_on_success {
+                    disk.resume = None;
+                }
+            })
+        {
+            warn_mtimedb(&format!("failed to save mtimedb: {err}"), color);
         }
     }
 }
@@ -184,14 +201,14 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
     };
 
     let read_only = args.pretend || args.exec.dry_run;
-    let eroot = effective_eroot(&config);
+    let eroot = config.eroot();
     let (mut db, warn) = MtimeDb::load_lenient(&eroot).map_err(|e| e.to_string())?;
     if let Some(msg) = warn {
         warn_mtimedb(&msg, args.color);
     }
 
     // Check active `resume`; fall back to `resume_backup` in memory (never
-    // writing to disk during `--pretend` / `--dry-run`).
+    // writing to disk during `--pretend` / `--dry-run` or declined `--ask`).
     let Some(saved) = db.active_or_backup().cloned() else {
         return emit_empty_resume(&args, "Nothing to resume.");
     };
@@ -227,16 +244,22 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
         spin.stop();
         emit_skipfirst_notice(&outcome, args.color);
         if outcome.remaining.is_empty() {
-            if !read_only {
-                db.resume = None;
-                if let Err(err) = db.save(&eroot) {
-                    warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color);
-                }
-            }
             let msg = format!(
                 "Nothing left to resume after skipping {}.",
                 outcome.first.cpv
             );
+            if !read_only {
+                if args.ask && args.output == Output::Human {
+                    let question = format!("{msg} Clear saved resume list?");
+                    if !prompt::confirm(&question, args.color)? {
+                        eprintln!("Quitting.");
+                        return Ok(0);
+                    }
+                }
+                if let Err(err) = clear_active_resume_locked(&eroot) {
+                    warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color);
+                }
+            }
             return emit_empty_resume(&args, &msg);
         }
         skipped_cpvs.push(outcome.first.cpv);
@@ -253,24 +276,20 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
 
     let resolve_req =
         build_resume_resolve_request(&data, &remaining, &saved.favorites, &args, &skipped_cpvs);
-    let mut plan = solver.resolve_with_hydration(&mut data, &resolve_req, load_ms);
-    spin.stop();
-
-    if !plan.is_resolved() {
-        if !args.autounmask.write {
-            resolve_out::append_autounmask_hint(&mut plan);
-        }
-        match args.output {
-            Output::Human => {
-                resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
-            }
-            Output::Json => {
-                resolve_out::render(&plan, true, args.verbosity, args.tree, args.color)?;
-            }
-            Output::Ndjson => weave_out::unsat_ndjson(&plan),
-        }
-        return Ok(1);
-    }
+    let plan = match resolve_weave_plan(
+        &solver,
+        &mut data,
+        &resolve_req,
+        load_ms,
+        &args,
+        &discovery,
+        &hook_ctx,
+        read_only,
+        spin,
+    )? {
+        AutounmaskOutcome::Resolved(plan) => *plan,
+        AutounmaskOutcome::Stop { exit_code } => return Ok(exit_code),
+    };
 
     execute_resolved_weave(
         data,
@@ -375,7 +394,20 @@ fn emit_empty_resume(args: &WeaveArgs, human_msg: &str) -> Result<u8, String> {
     }
 }
 
-fn warn_mtimedb(msg: &str, color: ColorChoice) {
+/// Atomically clears the active `resume` entry (or `resume_backup` when
+/// `resume` was already empty) under Portage's OFD advisory lock while
+/// preserving unrelated `mtimedb` keys (`ldpath`, `updates`, etc.).
+pub(crate) fn clear_active_resume_locked(eroot: &Path) -> Result<(), mortis_store::StoreError> {
+    MtimeDb::update_locked(eroot, |disk| {
+        if disk.resume.is_some() {
+            disk.resume = None;
+        } else {
+            disk.resume_backup = None;
+        }
+    })
+}
+
+pub(crate) fn warn_mtimedb(msg: &str, color: ColorChoice) {
     let warn = Style::for_stderr(color).paint("33;1", "warning:");
     eprintln!("mortis: {warn} {msg}");
 }
@@ -453,7 +485,11 @@ fn build_resume_resolve_request(
                 if !req.usepkg_exclude.contains(&exact) {
                     req.usepkg_exclude.push(exact.clone());
                 }
-                req.usepkg_include.retain(|a| a != &exact);
+                if !req.getbinpkg_exclude.contains(&exact) {
+                    req.getbinpkg_exclude.push(exact.clone());
+                }
+                remove_exact_filter_token(&mut req.usepkg_include, &exact);
+                remove_exact_filter_token(&mut req.getbinpkg_include, &exact);
             }
         }
     }
@@ -466,6 +502,20 @@ fn build_resume_resolve_request(
     }
 
     req
+}
+
+fn remove_exact_filter_token(list: &mut Vec<String>, exact: &str) {
+    let mut cleaned = Vec::with_capacity(list.len());
+    for entry in list.drain(..) {
+        let kept: Vec<&str> = entry
+            .split_ascii_whitespace()
+            .filter(|&tok| tok != exact)
+            .collect();
+        if !kept.is_empty() {
+            cleaned.push(kept.join(" "));
+        }
+    }
+    *list = cleaned;
 }
 
 fn has_remote_binpkg(data: &SolverData, cpv: &str) -> bool {
@@ -785,12 +835,33 @@ mod tests {
             .collect();
         assert_eq!(live_cpvs, vec!["dev-libs/b-1.0", "dev-libs/c-1.0"]);
 
-        // Finalize with `c-1.0` failed promotes `c-1.0` to index 0 ahead of `b-1.0`.
+        // Concurrent `ldpath` written to disk mid-wave must survive `observer_sink` and `finalize`.
+        MtimeDb::update_locked(&dir, |disk| {
+            disk.preserved.insert(
+                "ldpath".to_owned(),
+                serde_json::json!({"/usr/lib64": 123456}),
+            );
+        })
+        .unwrap();
+        let merged_b = ExecItemReport {
+            cpv: "dev-libs/b-1.0".into(),
+            ..merged_a.clone()
+        };
+        sink.event(&mortis_exec::ExecEvent::MergeFinished { item: &merged_b });
+        let after_obs = MtimeDb::load(&dir).unwrap();
+        assert_eq!(
+            after_obs.preserved.get("ldpath"),
+            Some(&serde_json::json!({"/usr/lib64": 123456}))
+        );
+
+        // Finalize with `c-1.0` failed promotes `c-1.0` to index 0 ahead of `b-1.0`
+        // (here only `c-1.0` remains after `b-1.0` merged).
         let report = ExecReport {
             schema_version: SCHEMA_VERSION,
             dry_run: false,
             items: vec![
                 merged_a,
+                merged_b,
                 ExecItemReport {
                     kind: ActionKind::Ebuild,
                     cpv: "dev-libs/c-1.0".into(),
@@ -804,7 +875,7 @@ mod tests {
                 },
             ],
             summary: ExecSummary {
-                merged: 1,
+                merged: 2,
                 failed: 1,
                 ..ExecSummary::default()
             },
@@ -826,17 +897,67 @@ mod tests {
             .iter()
             .map(|e| e.cpv.as_str())
             .collect();
-        assert_eq!(fail_cpvs, vec!["dev-libs/c-1.0", "dev-libs/b-1.0"]);
+        assert_eq!(fail_cpvs, vec!["dev-libs/c-1.0"]);
+        assert_eq!(
+            after_fail.preserved.get("ldpath"),
+            Some(&serde_json::json!({"/usr/lib64": 123456}))
+        );
 
-        // Full success clears `resume`.
+        // Full success clears `resume` while preserving `ldpath`.
         let ok_report = ExecReport {
             items: Vec::new(),
             summary: ExecSummary::default(),
             ..report
         };
         tracker.finalize(&ok_report, ColorChoice::Never);
-        assert!(MtimeDb::load(&dir).unwrap().resume.is_none());
+        let after_ok = MtimeDb::load(&dir).unwrap();
+        assert!(after_ok.resume.is_none());
+        assert_eq!(
+            after_ok.preserved.get("ldpath"),
+            Some(&serde_json::json!({"/usr/lib64": 123456}))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_ebuild_binary_resume_excludes_ebuild_from_usepkg_and_getbinpkg() {
+        let data = SolverData {
+            config: Default::default(),
+            repos: Default::default(),
+            vdb: Default::default(),
+            binpkgs: Default::default(),
+        };
+        let mut args = match crate::args::parse(["--resume"].into_iter().map(Into::into)).unwrap() {
+            crate::args::Command::Weave(w) => w,
+            other => panic!("expected Weave, got {other:?}"),
+        };
+        args.request.usepkg = true;
+        args.request.getbinpkg = true;
+        args.request.usepkg_include = vec!["dev-libs/*".into(), "=dev-libs/src-1.0".into()];
+        args.request.getbinpkg_include = vec!["=dev-libs/src-1.0 dev-libs/*".into()];
+
+        let entries = vec![
+            ResumeEntry {
+                pkg_type: ResumePkgType::Ebuild,
+                root: "/".into(),
+                cpv: "dev-libs/src-1.0".into(),
+                action: "merge".into(),
+            },
+            ResumeEntry {
+                pkg_type: ResumePkgType::Binary,
+                root: "/".into(),
+                cpv: "dev-libs/bin-1.0".into(),
+                action: "merge".into(),
+            },
+        ];
+        let req = build_resume_resolve_request(&data, &entries, &[], &args, &[]);
+        assert!(req.usepkg_exclude.contains(&"=dev-libs/src-1.0".to_owned()));
+        assert!(
+            req.getbinpkg_exclude
+                .contains(&"=dev-libs/src-1.0".to_owned())
+        );
+        assert_eq!(req.usepkg_include, vec!["dev-libs/*"]);
+        assert_eq!(req.getbinpkg_include, vec!["dev-libs/*"]);
     }
 }

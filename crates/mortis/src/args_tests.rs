@@ -297,7 +297,7 @@ fn weave_parses_solver_and_execution_flags() {
 
     // `-p` / `--pretend` sets `pretend` (clean preview) without `exec.dry_run`,
     // while `--dry-run` sets `exec.dry_run` (full execution schedule). Both disable `--ask`.
-    let dry = weave("weave -ap --ndjson -- -uDN @system").unwrap();
+    let dry = weave("weave -ap --ndjson -uDN -- @system").unwrap();
     assert!(dry.pretend && !dry.exec.dry_run && !dry.ask && dry.output == Output::Ndjson);
     assert!(dry.request.update && dry.request.deep && dry.request.newuse);
     assert_eq!(dry.request.targets, ["@system"]);
@@ -305,16 +305,26 @@ fn weave_parses_solver_and_execution_flags() {
     let expl_dry = weave("weave -a --dry-run @world").unwrap();
     assert!(expl_dry.exec.dry_run && !expl_dry.pretend && !expl_dry.ask);
 
-    // `-p` and `-a` after `--` must still be honored (never silently start a live merge!).
-    let post_pretend = weave("weave -- -pv @world").unwrap();
-    assert!(post_pretend.pretend && !post_pretend.exec.dry_run && !post_pretend.ask);
-    assert_eq!(post_pretend.request.targets, ["@world"]);
+    // POSIX `--` strictly ends option parsing: tokens after `--` (including
+    // `--dry-run` or `-pv`) are passed verbatim as positional targets.
+    let post_dd = weave("weave -- --dry-run -pv @world").unwrap();
+    assert!(!post_dd.pretend && !post_dd.exec.dry_run && !post_dd.ask);
+    assert_eq!(post_dd.request.targets, ["--dry-run", "-pv", "@world"]);
 
-    let post_ask = weave("weave -- -auDN @world").unwrap();
-    assert!(post_ask.ask && !post_ask.pretend && !post_ask.exec.dry_run && post_ask.request.update);
+    // Space-separated `y`/`n` works on `--long` optional bool flags without
+    // swallowing real package targets (`@world`, `net-misc/curl`, `nano`).
+    let sp = weave("weave --ask n --keep-going n --autounmask-write n --usepkg n @world").unwrap();
+    assert!(!sp.ask && !sp.exec.keep_going && !sp.autounmask.write && !sp.request.usepkg);
+    assert!(
+        sp.explicit.ask
+            && sp.explicit.keep_going
+            && sp.explicit.autounmask_write
+            && sp.explicit.usepkg
+    );
+    assert_eq!(sp.request.targets, ["@world"]);
 
-    let post_both = weave("weave -- -apv @world").unwrap();
-    assert!(post_both.pretend && !post_both.exec.dry_run && !post_both.ask);
+    let bare_ask = weave("weave --ask nano").unwrap();
+    assert!(bare_ask.ask && bare_ask.request.targets == ["nano"]);
 
     // `--ask=y|n` and all `-j4`/`-j 4`/`--jobs=4`/`--jobs 4` forms work.
     let ask_no = weave("weave --ask=n -j 6 --ignore-default-opts @world").unwrap();
@@ -435,7 +445,7 @@ fn weave_parses_solver_and_execution_flags() {
 
     for (line, needle) in [
         ("weave", "nothing to weave"),
-        ("weave -- -uDN", "nothing to weave"),
+        ("weave --", "nothing to weave"),
         ("weave --ask --json @world", "cannot be combined"),
         ("weave --json --ndjson @world", "mutually exclusive"),
         ("weave --load-average 0 @world", "positive finite"),

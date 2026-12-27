@@ -9,7 +9,7 @@ use crate::args::{Output, Verbosity};
 
 use super::autounmask::{
     AutounmaskContinue, AutounmaskIo, AutounmaskOptions, AutounmaskOutcome, MAX_AUTOUNMASK_ROUNDS,
-    format_apply_question, resolve_with_autounmask_io,
+    format_apply_question, render_proposed_changes, resolve_with_autounmask_io,
 };
 use super::config_writer::BUILTIN_WRITER_LABEL;
 use super::runner::{CancelSource, ExecLimits};
@@ -629,4 +629,57 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
             assert!(err_s.contains("missing ACCEPT_KEYWORDS"));
         }
     }
+}
+
+#[test]
+fn render_proposed_changes_reflects_flat_file_and_config_root() {
+    use mortis_plan::{ConfigChange, ConflictReason, ConflictReport};
+
+    let portage = SyntheticPortage::new("aw-headers");
+    let etc = portage.root().join("etc/portage");
+    std::fs::create_dir_all(&etc).unwrap();
+    // `package.use` is a flat file; `package.accept_keywords` is absent (will use zz-mortis).
+    std::fs::write(etc.join("package.use"), "# flat\n").unwrap();
+
+    let changes = vec![
+        ConfigChange::Use {
+            atom: "=app-misc/a-1.0".into(),
+            flags: vec!["ssl".into()],
+            reason: None,
+        },
+        ConfigChange::Keyword {
+            atom: "=app-misc/a-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        },
+    ];
+    let conflict = ConflictReport {
+        reason: ConflictReason::Keyword,
+        summary: String::new(),
+        explanation: String::new(),
+        hints: Vec::new(),
+        config_fixes: Vec::new(),
+        config_changes: changes.clone(),
+        has_unfixable_conjunctive: false,
+        withheld_license_conflict: false,
+        license_alternatives: Vec::new(),
+    };
+    let mut buf = Vec::new();
+    render_proposed_changes(portage.root(), &changes, &conflict, PLAIN, &mut buf);
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        text.contains(&format!("# {}/package.use\n", etc.display())),
+        "flat file header missing:\n{text}"
+    );
+    assert!(
+        !text.contains("package.use/zz-mortis"),
+        "flat file must not claim zz-mortis:\n{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "# {}/package.accept_keywords/zz-mortis\n",
+            etc.display()
+        )),
+        "config_root dir header missing:\n{text}"
+    );
 }

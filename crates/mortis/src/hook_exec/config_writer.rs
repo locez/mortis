@@ -14,20 +14,21 @@
 //!   dot-prefixed sibling temporary file + `sync_all()` + `rename`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use mortis_plan::{ConfigChange, ConfigWriterRequest, HOOK_SCHEMA_VERSION, HookEvent, HookOnError};
 use mortis_store::config::parse_logical_lines;
 use mortis_store::hooks::{
-    HookDiscovery, is_effective_root, refresh_auto_stamp_after_write, verify_root_safe_dir,
-    verify_root_safe_target,
+    HookDiscovery, is_effective_root, refresh_auto_stamp_after_write, verify_root_safe_ancestry,
+    verify_root_safe_dir, verify_root_safe_target,
 };
 use mortis_store::use_eval::expand_colon_syntax;
 
 use crate::output::Style;
+use crate::startup::{AtomicFileMeta, atomic_write_safe};
 
 use super::HookContext;
 use super::runner::{
@@ -195,6 +196,15 @@ enum PackageFileKind {
 }
 
 impl PackageFileKind {
+    const fn from_change(change: &ConfigChange) -> Self {
+        match change {
+            ConfigChange::Unmask { .. } => Self::Unmask,
+            ConfigChange::Keyword { .. } => Self::AcceptKeywords,
+            ConfigChange::License { .. } => Self::License,
+            ConfigChange::Use { .. } => Self::Use,
+        }
+    }
+
     const fn entry_name(self) -> &'static str {
         match self {
             Self::Unmask => "package.unmask",
@@ -202,6 +212,41 @@ impl PackageFileKind {
             Self::License => "package.license",
             Self::Use => "package.use",
         }
+    }
+}
+
+/// Computes the displayed target path for a proposed [`ConfigChange`] under
+/// `config_root`, reflecting flat-file vs `zz-mortis` directory layouts.
+pub(crate) fn display_target_path(config_root: &Path, change: &ConfigChange) -> PathBuf {
+    let entry = config_root
+        .join("etc/portage")
+        .join(PackageFileKind::from_change(change).entry_name());
+    if fs::metadata(&entry).is_ok_and(|m| m.is_file()) {
+        entry
+    } else {
+        entry.join("zz-mortis")
+    }
+}
+
+struct RollbackEntry {
+    path: PathBuf,
+    original: Option<(Vec<u8>, Option<AtomicFileMeta>)>,
+}
+
+fn rollback_writes(backups: &[RollbackEntry], created_dirs: &[PathBuf]) {
+    for entry in backups.iter().rev() {
+        match &entry.original {
+            Some((bytes, meta)) => {
+                let mode = meta.map_or(0o644, |m| m.mode);
+                let _ = atomic_write_safe(&entry.path, bytes, mode, None, *meta);
+            }
+            None => {
+                let _ = fs::remove_file(&entry.path);
+            }
+        }
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -228,19 +273,16 @@ pub(crate) fn write_builtin_zz_mortis_with_security(
 
     let mut grouped: BTreeMap<PackageFileKind, Vec<&ConfigChange>> = BTreeMap::new();
     for change in changes {
-        let kind = match change {
-            ConfigChange::Unmask { .. } => PackageFileKind::Unmask,
-            ConfigChange::Keyword { .. } => PackageFileKind::AcceptKeywords,
-            ConfigChange::License { .. } => PackageFileKind::License,
-            ConfigChange::Use { .. } => PackageFileKind::Use,
-        };
-        grouped.entry(kind).or_default().push(change);
+        grouped
+            .entry(PackageFileKind::from_change(change))
+            .or_default()
+            .push(change);
     }
 
     let etc_portage = config_root.join("etc/portage");
 
     // Pre-resolve and validate every target path before mutating any file so an
-    // invalid/dangling/unsafe symlink never leaves half-applied writes behind.
+    // invalid/dangling/unsafe symlink or ancestor never leaves half-applied writes.
     let mut resolved_targets: Vec<(PackageFileKind, TargetSpec, Vec<&ConfigChange>)> = Vec::new();
     for (kind, group) in grouped {
         let spec =
@@ -249,36 +291,66 @@ pub(crate) fn write_builtin_zz_mortis_with_security(
     }
 
     let mut written_paths = Vec::new();
+    let mut backups: Vec<RollbackEntry> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+
     for (kind, spec, group) in resolved_targets {
         if let Some(dir_to_create) = &spec.create_dir {
-            fs::create_dir_all(dir_to_create)
-                .map_err(|e| format!("create directory {}: {e}", dir_to_create.display()))?;
+            if let Err(e) = fs::create_dir_all(dir_to_create) {
+                rollback_writes(&backups, &created_dirs);
+                return Err(format!("create directory {}: {e}", dir_to_create.display()));
+            }
             let _ = fs::set_permissions(dir_to_create, fs::Permissions::from_mode(0o755));
+            created_dirs.push(dir_to_create.clone());
+            if enforce_root_security && let Err(e) = verify_root_safe_dir(dir_to_create) {
+                rollback_writes(&backups, &created_dirs);
+                return Err(format!(
+                    "unsafe target directory {}: {e}",
+                    dir_to_create.display()
+                ));
+            }
         }
 
-        let existing = match fs::read_to_string(&spec.write_path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        let existing_raw = match fs::read(&spec.write_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => {
+                rollback_writes(&backups, &created_dirs);
                 return Err(format!("read {}: {e}", spec.write_path.display()));
             }
         };
+        let existing_lossy = existing_raw
+            .as_deref()
+            .map(String::from_utf8_lossy)
+            .unwrap_or_default();
 
-        let additions = compute_effective_additions(kind, &existing, &group);
+        let additions = compute_effective_additions(kind, &existing_lossy, &group);
         if additions.is_empty() {
             continue;
         }
 
-        let mut updated = existing;
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
+        let existing_meta = existing_raw
+            .as_ref()
+            .and_then(|_| AtomicFileMeta::from_path(&spec.write_path));
+        let mut updated = existing_raw.clone().unwrap_or_default();
+        if !updated.is_empty() && !updated.ends_with(b"\n") {
+            updated.push(b'\n');
         }
         for line in additions {
-            updated.push_str(&line);
-            updated.push('\n');
+            updated.extend_from_slice(line.as_bytes());
+            updated.push(b'\n');
         }
 
-        atomic_write_dot_staged(&spec.write_path, updated.as_bytes())?;
+        if let Err(e) =
+            atomic_write_safe(&spec.write_path, &updated, 0o644, Some(config_root), None)
+        {
+            rollback_writes(&backups, &created_dirs);
+            return Err(format!("write {}: {e}", spec.write_path.display()));
+        }
+        backups.push(RollbackEntry {
+            path: spec.write_path.clone(),
+            original: existing_raw.map(|bytes| (bytes, existing_meta)),
+        });
         written_paths.push(spec.write_path);
     }
 
@@ -292,7 +364,8 @@ struct TargetSpec {
 }
 
 /// Resolves `<config_root>/etc/portage/package.<type>` across absent, directory,
-/// flat-file, and symlink layouts (`docs/HOOKS.md` §4.3).
+/// flat-file, and symlink layouts (`docs/HOOKS.md` §4.3), enforcing full §2.5
+/// root ancestor/symlink verification whenever `enforce_root_security` is true.
 fn resolve_target_spec(
     entry_path: &Path,
     enforce_root_security: bool,
@@ -300,6 +373,11 @@ fn resolve_target_spec(
     let lmeta = match fs::symlink_metadata(entry_path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            if enforce_root_security {
+                verify_root_safe_ancestry(entry_path).map_err(|err| {
+                    format!("unsafe target ancestry for {}: {err}", entry_path.display())
+                })?;
+            }
             return Ok(TargetSpec {
                 write_path: entry_path.join("zz-mortis"),
                 create_dir: Some(entry_path.to_path_buf()),
@@ -312,14 +390,26 @@ fn resolve_target_spec(
 
     let ft = lmeta.file_type();
     if ft.is_file() {
+        let write_path = if enforce_root_security {
+            verify_root_safe_target(entry_path)
+                .map_err(|e| format!("unsafe target {}: {e}", entry_path.display()))?
+        } else {
+            entry_path.to_path_buf()
+        };
         return Ok(TargetSpec {
-            write_path: entry_path.to_path_buf(),
+            write_path,
             create_dir: None,
         });
     }
 
     if ft.is_dir() {
-        return resolve_leaf_in_dir(entry_path, enforce_root_security);
+        let dir = if enforce_root_security {
+            verify_root_safe_dir(entry_path)
+                .map_err(|e| format!("unsafe target directory {}: {e}", entry_path.display()))?
+        } else {
+            entry_path.to_path_buf()
+        };
+        return resolve_leaf_in_dir(&dir, enforce_root_security);
     }
 
     if ft.is_symlink() {
@@ -376,10 +466,18 @@ fn resolve_target_spec(
 fn resolve_leaf_in_dir(dir: &Path, enforce_root_security: bool) -> Result<TargetSpec, String> {
     let leaf = dir.join("zz-mortis");
     match fs::symlink_metadata(&leaf) {
-        Ok(m) if m.file_type().is_file() => Ok(TargetSpec {
-            write_path: leaf,
-            create_dir: None,
-        }),
+        Ok(m) if m.file_type().is_file() => {
+            let write_path = if enforce_root_security {
+                verify_root_safe_target(&leaf)
+                    .map_err(|e| format!("unsafe target {}: {e}", leaf.display()))?
+            } else {
+                leaf
+            };
+            Ok(TargetSpec {
+                write_path,
+                create_dir: None,
+            })
+        }
         Ok(m) if m.file_type().is_symlink() => {
             let target_meta = fs::metadata(&leaf).map_err(|e| {
                 format!(
@@ -409,10 +507,17 @@ fn resolve_leaf_in_dir(dir: &Path, enforce_root_security: bool) -> Result<Target
             "{} exists and is not a regular file",
             leaf.display()
         )),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(TargetSpec {
-            write_path: leaf,
-            create_dir: None,
-        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if enforce_root_security {
+                verify_root_safe_ancestry(&leaf).map_err(|err| {
+                    format!("unsafe target ancestry for {}: {err}", leaf.display())
+                })?;
+            }
+            Ok(TargetSpec {
+                write_path: leaf,
+                create_dir: None,
+            })
+        }
         Err(e) => Err(format!("inspect {}: {e}", leaf.display())),
     }
 }
@@ -544,41 +649,4 @@ fn compute_effective_additions(
     }
 
     additions
-}
-
-/// Atomically writes `bytes` to `target` via a dot-prefixed sibling temporary
-/// file (`.<filename>.mortis.<pid>.tmp`), preserving existing permissions
-/// (`0644` for newly created files), calling `sync_all()`, and renaming into
-/// place (`docs/HOOKS.md` §4.3).
-fn atomic_write_dot_staged(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("target {} has no parent directory", target.display()))?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("zz-mortis");
-    let tmp_path = parent.join(format!(".{file_name}.mortis.{}.tmp", std::process::id()));
-    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
-
-    let res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        let perms = existing_perms.unwrap_or_else(|| fs::Permissions::from_mode(0o644));
-        fs::set_permissions(&tmp_path, perms)?;
-        fs::rename(&tmp_path, target)?;
-        Ok(())
-    })();
-
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("write {}: {e}", target.display()));
-    }
-    Ok(())
 }

@@ -128,6 +128,7 @@ struct DoctorReport {
     world_missing: Vec<String>,
     preserved_libs: Vec<PreservedLibFinding>,
     config_protect: Vec<String>,
+    vdb_remnants: Vec<String>,
     warnings: Vec<String>,
     skipped_checks: Vec<SkippedCheck>,
     elapsed_ms: u64,
@@ -141,6 +142,7 @@ impl DoctorReport {
             + self.world_missing.len()
             + self.preserved_libs.len()
             + self.config_protect.len()
+            + self.vdb_remnants.len()
     }
 
     fn is_healthy(&self) -> bool {
@@ -166,16 +168,19 @@ pub(crate) fn run_doctor(mut args: DoctorArgs, cfg: SolverConfig) -> Result<u8, 
         args.color,
     );
 
-    let (repos_res, vdb_res, evals, config_protect) = std::thread::scope(|s| {
+    let eroot = config.eroot();
+    let (repos_res, vdb_res, evals, config_protect, vdb_remnants) = std::thread::scope(|s| {
         let hr = s.spawn(|| load_repos(&config));
-        let hv = s.spawn(|| load_vdb(&config.root));
+        let hv = s.spawn(|| load_vdb(&eroot));
         let he = s.spawn(|| DoctorEvaluators::new(&config));
         let hc = s.spawn(|| check_config_protect(&config));
+        let hm = s.spawn(|| check_vdb_remnants(&eroot));
         (
             hr.join().expect("repo loader thread panicked"),
             hv.join().expect("vdb loader thread panicked"),
             he.join().expect("evaluator thread panicked"),
             hc.join().expect("config-protect thread panicked"),
+            hm.join().expect("vdb-remnants thread panicked"),
         )
     });
 
@@ -204,6 +209,7 @@ pub(crate) fn run_doctor(mut args: DoctorArgs, cfg: SolverConfig) -> Result<u8, 
         world_missing,
         preserved_libs,
         config_protect,
+        vdb_remnants,
         warnings,
         skipped_checks,
         elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -253,9 +259,10 @@ fn record_preserved_rebuild_error(
 }
 
 /// Summarizes live preserved shared libraries from
-/// `<root>/var/lib/portage/preserved_libs_registry`, pruning paths absent from
+/// `<eroot>/var/lib/portage/preserved_libs_registry`, pruning paths absent from
 /// disk and grouping sorted deduplicated paths by owning CPV.
 fn check_preserved_libs(config: &PortageConfig) -> Vec<PreservedLibFinding> {
+    let eroot = config.eroot();
     let mut by_cpv: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for entry in &config.sets.preserved_rebuild {
@@ -269,7 +276,7 @@ fn check_preserved_libs(config: &PortageConfig) -> Vec<PreservedLibFinding> {
                 continue;
             }
             let norm = format!("/{trimmed}");
-            let abs = join_under(&config.root, trimmed);
+            let abs = join_under(&eroot, trimmed);
             let Ok(meta) = fs::symlink_metadata(&abs) else {
                 continue;
             };
@@ -323,8 +330,8 @@ fn resolve_symlink_rel(sym_path: &str, target: &str) -> String {
 // Check 5: Pending CONFIG_PROTECT updates (._cfgNNNN_*)
 // ---------------------------------------------------------------------------
 
-/// Scans `CONFIG_PROTECT` targets under `config.root` for pending `._cfgNNNN_*`
-/// updates, honoring `CONFIG_PROTECT_MASK`, `-*`, and `-<dir>` exclusions.
+/// Scans `CONFIG_PROTECT` targets under `config.eroot()` for pending
+/// `._cfgNNNN_*` updates, honoring `CONFIG_PROTECT_MASK`, `-*`, and `-<dir>`.
 fn check_config_protect(config: &PortageConfig) -> Vec<String> {
     let protect = match config.vars.get("CONFIG_PROTECT") {
         Some(raw) => effective_protect_tokens(raw),
@@ -339,15 +346,15 @@ fn check_config_protect(config: &PortageConfig) -> Vec<String> {
         .map(|raw| effective_protect_tokens(raw))
         .unwrap_or_default();
 
-    let eroot = &config.root;
-    let protect_rules = compile_protect_rules(eroot, &protect);
-    let mask_rules = compile_protect_rules(eroot, &mask);
+    let eroot = config.eroot();
+    let protect_rules = compile_protect_rules(&eroot, &protect);
+    let mask_rules = compile_protect_rules(&eroot, &mask);
 
     let mut found = BTreeSet::new();
     let mut seen_dirs = HashSet::new();
 
     for rel in &protect {
-        let target = join_under(eroot, rel);
+        let target = join_under(&eroot, rel);
         if target.is_dir() {
             let real = fs::canonicalize(&target).unwrap_or_else(|_| normalize_lexical(&target));
             if seen_dirs.insert(real.clone()) {
@@ -532,6 +539,39 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 fn join_under(root: &Path, rel: &str) -> PathBuf {
     root.join(rel.trim_start_matches('/'))
+}
+
+// ---------------------------------------------------------------------------
+// Check 6: Stale VDB crash remnants (`-MERGING-*` / `.mortis-old-*`)
+// ---------------------------------------------------------------------------
+
+/// Scans `<eroot>/var/db/pkg/<category>/*` for stale interrupted-merge
+/// directories (`-MERGING-*` and `.mortis-old-*`).
+fn check_vdb_remnants(eroot: &Path) -> Vec<String> {
+    let vdb_root = join_under(eroot, "var/db/pkg");
+    let Ok(cats) = fs::read_dir(&vdb_root) else {
+        return Vec::new();
+    };
+    let mut found = BTreeSet::new();
+    for cat_entry in cats.flatten() {
+        let cat_path = cat_entry.path();
+        if !cat_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Ok(pkgs) = fs::read_dir(&cat_path) else {
+            continue;
+        };
+        for pkg_entry in pkgs.flatten() {
+            let name = pkg_entry.file_name();
+            let Some(fname) = name.to_str() else {
+                continue;
+            };
+            if fname.starts_with("-MERGING-") || fname.starts_with(".mortis-old-") {
+                found.insert(pkg_entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 #[cfg(test)]

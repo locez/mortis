@@ -345,16 +345,33 @@ pub(crate) fn parse_merge_backend(raw: &OsStr) -> Result<MergeBackend, lexopt::E
 }
 
 pub(crate) fn opt_yes_no(parser: &mut lexopt::Parser, flag: &str) -> Result<bool, lexopt::Error> {
-    match parser.optional_value() {
-        Some(v) => parse_yes_no(&v, flag),
-        None => Ok(true),
+    if let Some(v) = parser.optional_value() {
+        return parse_yes_no(&v, flag);
     }
+    if let Some(mut raw) = parser.try_raw_args()
+        && let Some(next) = raw.peek()
+        && matches!(next.to_str(), Some("y" | "n"))
+    {
+        let tok = raw.next().expect("peeked token exists");
+        return parse_yes_no(&tok, flag);
+    }
+    Ok(true)
 }
 
 fn opt_autounmask_continue(
     parser: &mut lexopt::Parser,
 ) -> Result<AutounmaskContinue, lexopt::Error> {
-    match parser.optional_value() {
+    let raw_val = if let Some(v) = parser.optional_value() {
+        Some(v)
+    } else if let Some(mut raw) = parser.try_raw_args()
+        && let Some(next) = raw.peek()
+        && matches!(next.to_str(), Some("y" | "n" | "auto"))
+    {
+        raw.next()
+    } else {
+        None
+    };
+    match raw_val {
         Some(v) => match v.to_str() {
             Some("y" | "yes" | "true" | "1") => Ok(AutounmaskContinue::Yes),
             Some("n" | "no" | "false" | "0") => Ok(AutounmaskContinue::No),
@@ -640,10 +657,12 @@ pub(crate) enum SolverParse {
 pub(crate) fn parse_solver_tokens(
     mut parser: lexopt::Parser,
     mut paths: NativePaths,
-    mut mode: SolverMode,
+    mode: SolverMode,
 ) -> Result<SolverParse, lexopt::Error> {
     let started_as_upgrade = mode == SolverMode::Upgrade;
     let started_as_weave = matches!(mode, SolverMode::Weave | SolverMode::Upgrade);
+    let allow_meta = mode != SolverMode::NativeFetch;
+    let is_weave = started_as_weave;
     let mut req = ResolveRequest::default();
     let mut exec = ExecOptions::default();
     let mut pretend = false;
@@ -667,20 +686,7 @@ pub(crate) fn parse_solver_tokens(
     let mut output = Output::Human;
     let mut verbosity = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
-    loop {
-        if matches!(mode, SolverMode::Weave | SolverMode::Upgrade)
-            && let Some(mut raw) = parser.try_raw_args()
-            && raw.next_if(|t| t == "--").is_some()
-        {
-            // Allow `mortis weave --dry-run -- -uDN @world` (matching `mortis fetch -- ...`).
-            let rest: Vec<OsString> = raw.collect();
-            parser = lexopt::Parser::from_args(rest);
-            mode = SolverMode::NativeFetch;
-            continue;
-        }
-        let Some(arg) = parser.next()? else { break };
-        let allow_meta = mode != SolverMode::NativeFetch;
-        let is_weave = matches!(mode, SolverMode::Weave | SolverMode::Upgrade);
+    while let Some(arg) = parser.next()? {
         match arg {
             Short('h') | Long("help") if allow_meta => return Ok(SolverParse::Help(color)),
             Short('V') | Long("version") if allow_meta => return Ok(SolverParse::Version),
@@ -927,6 +933,9 @@ pub(crate) fn parse_solver_tokens(
     }
     if skipfirst && !resume {
         return Err("--skipfirst requires --resume".into());
+    }
+    if sync && resume {
+        return Err("--sync cannot be combined with --resume".into());
     }
     if resume && !req.targets.is_empty() {
         return Err("--resume does not accept package targets".into());

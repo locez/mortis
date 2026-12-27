@@ -663,10 +663,10 @@ fn dep_atom_matches_cpv_and_slot(atom: &str, cpv: &str, cand_slot: &str) -> bool
     match op {
         "=" => cand_ver == atom_ver,
         "~" => strip_revision(cand_ver) == strip_revision(atom_ver),
-        ">=" => cmp_simple_ver(cand_ver, atom_ver).is_ge(),
-        "<=" => cmp_simple_ver(cand_ver, atom_ver).is_le(),
-        ">" => cmp_simple_ver(cand_ver, atom_ver).is_gt(),
-        "<" => cmp_simple_ver(cand_ver, atom_ver).is_lt(),
+        ">=" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_ge(),
+        "<=" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_le(),
+        ">" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_gt(),
+        "<" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_lt(),
         _ => false,
     }
 }
@@ -676,24 +676,6 @@ fn strip_revision(ver: &str) -> &str {
         Some((base, rev)) if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) => base,
         _ => ver,
     }
-}
-
-fn cmp_simple_ver(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse_nums = |s: &str| -> Vec<u64> {
-        strip_revision(s)
-            .split(|c: char| !c.is_ascii_digit())
-            .filter(|t| !t.is_empty())
-            .filter_map(|t| t.parse::<u64>().ok())
-            .collect()
-    };
-    let rev_num = |s: &str| -> u64 {
-        s.rsplit_once("-r")
-            .and_then(|(_, r)| r.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    parse_nums(a)
-        .cmp(&parse_nums(b))
-        .then_with(|| rev_num(a).cmp(&rev_num(b)))
 }
 
 #[cfg(test)]
@@ -892,6 +874,71 @@ mod tests {
             &skipped,
             &rem,
             &data,
+        ));
+    }
+
+    #[test]
+    fn fallback_dep_walker_orders_pms_prerelease_versions_accurately() {
+        let mk_vdb = |cpv: &str| mortis_store::vdb::VdbPkg {
+            cpn: "dev-libs/a".parse().unwrap(),
+            cpv: cpv.parse().unwrap(),
+            slot: "0".parse().unwrap(),
+            eapi: "8".into(),
+            repo: "test".into(),
+            depend: String::new(),
+            rdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            license: String::new(),
+            description: String::new(),
+            homepage: String::new(),
+            keywords: Vec::new(),
+            use_enabled: Default::default(),
+            iuse: Vec::new(),
+            iuse_effective: None,
+            counter: 1,
+            build_time: 0,
+            build_id: None,
+            binpkg_md5: None,
+            size: 0,
+            defined_phases: Vec::new(),
+            restrict: String::new(),
+            properties: String::new(),
+        };
+        let skipped = HashSet::from(["dev-libs/a-1.0".to_owned()]);
+        let rem = HashSet::new();
+        let empty_use = BTreeSet::new();
+
+        // Installed `1.0_rc1` < `1.0`: does NOT satisfy `>=dev-libs/a-1.0`, so
+        // skipping `dev-libs/a-1.0` MUST cascade-skip the dependent.
+        let rc_data = SolverData {
+            config: Default::default(),
+            repos: Default::default(),
+            vdb: mortis_store::vdb::VdbIndex::from_packages(vec![mk_vdb("dev-libs/a-1.0_rc1")]),
+            binpkgs: Default::default(),
+        };
+        assert!(dep_string_broken_by_skipped(
+            ">=dev-libs/a-1.0",
+            &empty_use,
+            &skipped,
+            &rem,
+            &rc_data,
+        ));
+
+        // Installed `1.0_p1` > `1.0`: DOES satisfy `>=dev-libs/a-1.0`.
+        let p1_data = SolverData {
+            config: Default::default(),
+            repos: Default::default(),
+            vdb: mortis_store::vdb::VdbIndex::from_packages(vec![mk_vdb("dev-libs/a-1.0_p1")]),
+            binpkgs: Default::default(),
+        };
+        assert!(!dep_string_broken_by_skipped(
+            ">=dev-libs/a-1.0",
+            &empty_use,
+            &skipped,
+            &rem,
+            &p1_data,
         ));
     }
 }

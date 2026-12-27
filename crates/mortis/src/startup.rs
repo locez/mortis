@@ -1,13 +1,23 @@
 //! Shared startup utilities, root resolution, target canonicalization for
 //! lifecycle hooks, probe target extraction, and Tokio signal helpers.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::hash::BuildHasher;
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::task::{Poll, Waker};
+use std::thread;
 
 use mortis_plan::{ExecReport, ExecSummary, SCHEMA_VERSION};
 use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
 use mortis_store::config::PortageConfig;
 use mortis_store::hooks::{HookDiscovery, is_effective_root};
+use mortis_store::user_db::lookup_gid;
 
 use crate::args::prune::{FlagTokenScanner, ScannedToken};
 use crate::args::{CommandKind, NativePaths, Output};
@@ -37,14 +47,171 @@ pub(crate) fn solver_config_with(
     }
 }
 
-/// Computes effective `EROOT` (`<root>/<eprefix>` when `EPREFIX` is set).
-pub(crate) fn effective_eroot(config: &PortageConfig) -> PathBuf {
-    let eprefix = config.var("EPREFIX").unwrap_or("").trim_start_matches('/');
-    if eprefix.is_empty() {
-        config.root.clone()
-    } else {
-        config.root.join(eprefix)
+/// Architecture-specific Linux `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "m68k",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "m68k",
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+)))]
+const O_NOFOLLOW: i32 = 0o400_000;
+
+static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Captured ownership and mode metadata for [`atomic_write_safe`] rollbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AtomicFileMeta {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u32,
+}
+
+impl AtomicFileMeta {
+    /// Reads ownership and permission mode from an existing regular file path.
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o7777,
+        })
     }
+}
+
+/// Atomically writes `bytes` to `target` via an unpredictable dot-prefixed
+/// sibling temp file created with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`),
+/// preserves existing `uid:gid` (or sets the `portage` group for new files)
+/// and mode via fd-based `fchown` / `fchmod` before `rename`, and fsyncs both
+/// file and parent directory.
+pub(crate) fn atomic_write_safe(
+    target: &Path,
+    bytes: &[u8],
+    default_mode: u32,
+    portage_gid_root: Option<&Path>,
+    explicit_meta: Option<AtomicFileMeta>,
+) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("target {} has no parent directory", target.display()),
+        )
+    })?;
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let preserved = explicit_meta.or_else(|| AtomicFileMeta::from_path(target));
+    let pid = std::process::id();
+    let hasher = RandomState::new();
+
+    let (mut file, tmp_path) = {
+        let mut opened = None;
+        for attempt in 0..16u32 {
+            let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = hasher.hash_one((pid, seq, attempt));
+            let candidate = parent.join(format!(".{file_name}.mortis.{pid}.{nonce:016x}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    opened = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        opened.ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "failed to create unique temp file next to {}",
+                    target.display()
+                ),
+            )
+        })?
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        let final_mode = match preserved {
+            Some(meta) => {
+                if fchown(&file, Some(meta.uid), Some(meta.gid)).is_err() {
+                    let _ = fchown(&file, None, Some(meta.gid));
+                }
+                meta.mode
+            }
+            None => {
+                if let Some(root) = portage_gid_root
+                    && let Some(gid) = lookup_gid(root, "portage")
+                        .or_else(|| lookup_gid(Path::new("/"), "portage"))
+                {
+                    let _ = fchown(&file, None, Some(gid));
+                }
+                default_mode
+            }
+        };
+        file.set_permissions(fs::Permissions::from_mode(final_mode))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Non-backtracking glob matcher supporting `*`, optional `?`, and optional
+/// ASCII case-folding.
+pub(crate) fn glob_match(
+    pattern: &str,
+    text: &str,
+    support_qmark: bool,
+    ignore_ascii_case: bool,
+) -> bool {
+    if !support_qmark && !ignore_ascii_case && !pattern.contains('*') {
+        return pattern == text;
+    }
+    let norm = |c: char| {
+        if ignore_ascii_case {
+            c.to_ascii_lowercase()
+        } else {
+            c
+        }
+    };
+    let pat: Vec<char> = pattern.chars().map(norm).collect();
+    let txt: Vec<char> = text.chars().map(norm).collect();
+    let (mut pi, mut ti, mut star_pi, mut star_ti) = (0, 0, None, 0);
+    while ti < txt.len() {
+        if pi < pat.len() && ((support_qmark && pat[pi] == '?') || pat[pi] == txt[ti]) {
+            (pi, ti) = (pi + 1, ti + 1);
+        } else if pi < pat.len() && pat[pi] == '*' {
+            (star_pi, pi, star_ti) = (Some(pi), pi + 1, ti);
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            (pi, ti) = (sp + 1, star_ti);
+        } else {
+            return false;
+        }
+    }
+    pat[pi..].iter().all(|&c| c == '*')
 }
 
 /// Constructs an empty [`ExecReport`] for no-op plans (`Nothing to merge.` /
@@ -186,7 +353,7 @@ pub(crate) fn cold_start_writable<A: WritableStartupArgs>(
     let initial_eroot = match &initial_config {
         Ok(config) => {
             args = A::replay_defaults(&baseline, config, false);
-            effective_eroot(config)
+            config.eroot()
         }
         Err(_) => cfg.root.clone(),
     };
@@ -224,7 +391,7 @@ pub(crate) fn cold_start_writable<A: WritableStartupArgs>(
         let reloaded = wiring::load_portage_config(cfg)?;
         args = A::replay_defaults(&baseline, &reloaded, preflight_downgraded_pretend);
         if !args.is_read_only() {
-            let eroot = effective_eroot(&reloaded);
+            let eroot = reloaded.eroot();
             if checked_eroot.as_ref() != Some(&eroot)
                 && !preflight_vdb(&mut args, &eroot, &mut preflight_downgraded_pretend)?
             {
@@ -364,6 +531,54 @@ pub(crate) fn probe_targets(emerge_args: &[OsString]) -> Vec<String> {
     out
 }
 
+/// Extracts `--config-root` and `--root` overrides placed inside raw `emerge`
+/// arguments passed to `mortis fetch --solver=portage` so `pre-resolve` hooks
+/// target the same roots as `probe.py`.
+pub(crate) fn probe_root_overrides(emerge_args: &[OsString]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut config_root = None;
+    let mut root = None;
+    let mut scanner = FlagTokenScanner::default();
+    let mut expecting: Option<&'static str> = None;
+
+    for raw in emerge_args {
+        let tok = raw.to_str();
+        if let Some(which) = expecting.take() {
+            if !raw.is_empty() {
+                let path = PathBuf::from(raw);
+                if which == "config-root" {
+                    config_root = Some(path);
+                } else {
+                    root = Some(path);
+                }
+            }
+            let _ = scanner.classify(tok);
+            continue;
+        }
+        match scanner.classify(tok) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag => {
+                if let Some(s) = tok {
+                    if let Some(val) = s.strip_prefix("--config-root=") {
+                        if !val.is_empty() {
+                            config_root = Some(PathBuf::from(val));
+                        }
+                    } else if s == "--config-root" {
+                        expecting = Some("config-root");
+                    } else if let Some(val) = s.strip_prefix("--root=") {
+                        if !val.is_empty() {
+                            root = Some(PathBuf::from(val));
+                        }
+                    } else if s == "--root" {
+                        expecting = Some("root");
+                    }
+                }
+            }
+            ScannedToken::FlagValue | ScannedToken::Positional => {}
+        }
+    }
+    (config_root, root)
+}
+
 pub(crate) fn emit_signal_notice(
     dash: &Option<weave_out::LiveDashboard>,
     invoked_as: CommandKind,
@@ -382,44 +597,167 @@ pub(crate) fn emit_signal_notice(
     }
 }
 
-pub(crate) type TermSignals = (
-    Option<tokio::signal::unix::Signal>,
-    Option<tokio::signal::unix::Signal>,
-);
-
-/// Synchronously installs `SIGINT` and `SIGTERM` listeners inside the active
-/// Tokio runtime so terminal dashboards always clean up on Ctrl-C / `SIGTERM`.
-pub(crate) fn register_term_signals() -> TermSignals {
-    use tokio::signal::unix::{SignalKind, signal};
-    (
-        signal(SignalKind::interrupt()).ok(),
-        signal(SignalKind::terminate()).ok(),
-    )
+#[derive(Default)]
+struct SignalSlotState {
+    sig: Option<&'static str>,
+    waker: Option<Waker>,
+    sync_tx: Option<mpsc::Sender<&'static str>>,
 }
 
-pub(crate) async fn race_term_signal<F, T>(
-    fut: F,
-    (mut sigint, mut sigterm): TermSignals,
-) -> Result<T, &'static str>
+struct SignalHub {
+    active: Mutex<Vec<(u64, Arc<Mutex<SignalSlotState>>)>>,
+    next_id: AtomicU64,
+}
+
+static SIGNAL_HUB: OnceLock<SignalHub> = OnceLock::new();
+
+/// Lazily spawns one persistent process-lifetime signal dispatcher thread so
+/// `tokio::signal` handlers installed once are NEVER orphaned when an ephemeral
+/// runtime (e.g. `pre-resolve` hook or `upgrade --sync`) exits.
+///
+/// Whenever no subscriber (`TermSignals`) is active — such as during repository
+/// loading, SAT solving, or blocking `prompt::confirm_plan` reads — an incoming
+/// `SIGINT`/`SIGTERM` immediately terminates the process cleanly (`130`/`143`).
+fn signal_hub() -> &'static SignalHub {
+    SIGNAL_HUB.get_or_init(|| {
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let hub = SignalHub {
+            active: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        };
+        let _ = thread::Builder::new()
+            .name("mortis-signal".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = ready_tx.send(());
+                    return;
+                };
+                rt.block_on(async move {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let mut sigint = signal(SignalKind::interrupt()).ok();
+                    let mut sigterm = signal(SignalKind::terminate()).ok();
+                    let _ = ready_tx.send(());
+                    if sigint.is_none() && sigterm.is_none() {
+                        return;
+                    }
+                    loop {
+                        let sig = std::future::poll_fn(|cx| {
+                            if let Some(s) = sigint.as_mut()
+                                && s.poll_recv(cx).is_ready()
+                            {
+                                return Poll::Ready("SIGINT");
+                            }
+                            if let Some(s) = sigterm.as_mut()
+                                && s.poll_recv(cx).is_ready()
+                            {
+                                return Poll::Ready("SIGTERM");
+                            }
+                            Poll::Pending
+                        })
+                        .await;
+                        dispatch_term_signal(sig);
+                    }
+                });
+            });
+        let _ = ready_rx.recv();
+        hub
+    })
+}
+
+fn dispatch_term_signal(sig: &'static str) {
+    let Some(hub) = SIGNAL_HUB.get() else {
+        std::process::exit(i32::from(term_signal_exit_code(sig)));
+    };
+    let subscribers: Vec<Arc<Mutex<SignalSlotState>>> = {
+        let guard = hub.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|(_, slot)| Arc::clone(slot)).collect()
+    };
+    if subscribers.is_empty() {
+        // Never touch Rust stdio locks here (the main thread may hold stdin/stderr
+        // locks inside `prompt::confirm_plan`); exit immediately with POSIX code.
+        std::process::exit(i32::from(term_signal_exit_code(sig)));
+    }
+    for slot in subscribers {
+        let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if st.sig.is_none() {
+            st.sig = Some(sig);
+        }
+        if let Some(waker) = st.waker.take() {
+            waker.wake();
+        }
+        if let Some(tx) = st.sync_tx.take() {
+            let _ = tx.send(sig);
+        }
+    }
+}
+
+/// RAII subscription to process `SIGINT`/`SIGTERM` notifications.
+///
+/// While alive, incoming termination signals are forwarded to this subscriber
+/// instead of immediately exiting; dropping this guard restores immediate
+/// `130`/`143` termination when no other subscribers remain.
+pub(crate) struct TermSignals {
+    id: u64,
+    slot: Arc<Mutex<SignalSlotState>>,
+}
+
+impl Drop for TermSignals {
+    fn drop(&mut self) {
+        if let Some(hub) = SIGNAL_HUB.get() {
+            let mut guard = hub.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(id, _)| *id != self.id);
+        }
+        let mut st = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        st.sync_tx = None;
+        st.waker = None;
+    }
+}
+
+/// Synchronously registers an async `SIGINT`/`SIGTERM` subscription backed by
+/// the persistent signal hub (safe to drop and re-register across phases).
+pub(crate) fn register_term_signals() -> TermSignals {
+    register_term_slot(None)
+}
+
+/// Synchronously registers a channel-backed `SIGINT`/`SIGTERM` subscription
+/// for synchronous supervisors such as lifecycle hook execution.
+pub(crate) fn register_term_channel(tx: mpsc::Sender<&'static str>) -> TermSignals {
+    register_term_slot(Some(tx))
+}
+
+fn register_term_slot(sync_tx: Option<mpsc::Sender<&'static str>>) -> TermSignals {
+    let hub = signal_hub();
+    let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
+    let slot = Arc::new(Mutex::new(SignalSlotState {
+        sig: None,
+        waker: None,
+        sync_tx,
+    }));
+    hub.active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, Arc::clone(&slot)));
+    TermSignals { id, slot }
+}
+
+pub(crate) async fn race_term_signal<F, T>(fut: F, sigs: TermSignals) -> Result<T, &'static str>
 where
     F: std::future::Future<Output = T>,
 {
     let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(|cx| {
-        if let std::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
-            return std::task::Poll::Ready(Ok(out));
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(out));
         }
-        if let Some(s) = sigint.as_mut()
-            && s.poll_recv(cx).is_ready()
-        {
-            return std::task::Poll::Ready(Err("SIGINT"));
+        let mut st = sigs.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sig) = st.sig {
+            return Poll::Ready(Err(sig));
         }
-        if let Some(s) = sigterm.as_mut()
-            && s.poll_recv(cx).is_ready()
-        {
-            return std::task::Poll::Ready(Err("SIGTERM"));
-        }
-        std::task::Poll::Pending
+        st.waker = Some(cx.waker().clone());
+        Poll::Pending
     })
     .await
 }
@@ -556,5 +894,53 @@ mod tests {
 
         let bare_j: Vec<OsString> = ["-j", "@system"].into_iter().map(OsString::from).collect();
         assert_eq!(probe_targets(&bare_j), ["@system"]);
+    }
+
+    #[test]
+    fn probe_root_overrides_extracts_last_roots_and_stops_at_double_dash() {
+        let args: Vec<OsString> = [
+            "-uDN",
+            "--config-root",
+            "/cr1",
+            "--root=/r1",
+            "--config-root=/cr2",
+            "--",
+            "--root=/ignored",
+            "@world",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            probe_root_overrides(&args),
+            (Some(PathBuf::from("/cr2")), Some(PathBuf::from("/r1")))
+        );
+    }
+
+    #[test]
+    fn atomic_write_safe_uses_unique_nofollow_temp_and_preserves_mode() {
+        let dir = std::env::temp_dir().join(format!("mortis-atomic-safe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("world");
+        fs::write(&target, b"old\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        // Pre-seed a predictable legacy `.world.mortis.<pid>.tmp` symlink trap:
+        // `atomic_write_safe` must never touch or follow it.
+        let trap_dest = dir.join("trap-victim");
+        fs::write(&trap_dest, b"untouched").unwrap();
+        let legacy_tmp = dir.join(format!(".world.mortis.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&trap_dest, &legacy_tmp).unwrap();
+
+        atomic_write_safe(&target, b"new\n", 0o644, None, None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new\n");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read(&trap_dest).unwrap(), b"untouched");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

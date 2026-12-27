@@ -415,3 +415,139 @@ fn config_writer_fail_closed_never_falls_back_and_refreshes_auto_stamp() {
     );
     assert!(auto_stamp_path(tmp.path(), "dual-ctl").exists());
 }
+
+#[test]
+fn zz_mortis_enforces_root_ancestry_on_non_symlink_targets() {
+    let tmp = TempTestDir::new("zz-root-ancestry");
+    let etc = tmp.path().join("etc/portage");
+    fs::create_dir_all(&etc).unwrap();
+
+    // 1. Regular flat file under `/tmp` must be rejected under root security.
+    fs::write(etc.join("package.use"), "app-misc/old ssl\n").unwrap();
+    let err_flat = write_builtin_zz_mortis_with_security(
+        tmp.path(),
+        &[ConfigChange::Use {
+            atom: "=app-misc/foo-1.0".into(),
+            flags: vec!["ssl".into()],
+            reason: None,
+        }],
+        true,
+    )
+    .unwrap_err();
+    assert!(err_flat.contains("unsafe target"), "{err_flat}");
+
+    // 2. Regular directory under `/tmp` must be rejected under root security.
+    fs::create_dir_all(etc.join("package.accept_keywords")).unwrap();
+    let err_dir = write_builtin_zz_mortis_with_security(
+        tmp.path(),
+        &[ConfigChange::Keyword {
+            atom: "=app-misc/foo-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        }],
+        true,
+    )
+    .unwrap_err();
+    assert!(err_dir.contains("unsafe target directory"), "{err_dir}");
+
+    // 3. Absent target under `/tmp` must ALSO fail ancestry verification.
+    let err_missing = write_builtin_zz_mortis_with_security(
+        tmp.path(),
+        &[ConfigChange::Unmask {
+            atom: "=app-misc/foo-1.0".into(),
+            reason: None,
+        }],
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        err_missing.contains("unsafe target ancestry"),
+        "{err_missing}"
+    );
+}
+
+#[test]
+fn zz_mortis_lossy_non_utf8_preserves_bytes_mode_and_rolls_back_on_partial_failure() {
+    let tmp = TempTestDir::new("zz-lossy-rollback");
+    let etc = tmp.path().join("etc/portage");
+    fs::create_dir_all(&etc).unwrap();
+
+    // 1. Flat file containing invalid UTF-8 bytes in a comment + mode 0640.
+    let flat_kw = etc.join("package.accept_keywords");
+    let orig_bytes = b"# legacy latin1 comment: \xff\xfe\n=dev-libs/keep-1.0 ~amd64";
+    fs::write(&flat_kw, orig_bytes).unwrap();
+    fs::set_permissions(&flat_kw, fs::Permissions::from_mode(0o640)).unwrap();
+
+    // Legacy predictable temp-file symlink trap must never be followed.
+    let trap_victim = tmp.path().join("victim");
+    fs::write(&trap_victim, b"safe").unwrap();
+    symlink(
+        &trap_victim,
+        etc.join(format!(
+            ".package.accept_keywords.mortis.{}.tmp",
+            std::process::id()
+        )),
+    )
+    .unwrap();
+
+    let written = write_builtin_zz_mortis(
+        tmp.path(),
+        &[ConfigChange::Keyword {
+            atom: "=app-misc/new-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(written, vec![flat_kw.clone()]);
+    let after = fs::read(&flat_kw).unwrap();
+    assert!(
+        after.starts_with(orig_bytes),
+        "raw bytes altered: {after:?}"
+    );
+    assert!(after.ends_with(b"\n=app-misc/new-1.0 ~amd64\n"));
+    assert_eq!(
+        fs::metadata(&flat_kw).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(fs::read(&trap_victim).unwrap(), b"safe");
+
+    // 2. Multi-file rollback: fail on file #2 (`package.use` read-only dir) after
+    //    file #1 (`package.accept_keywords`) and new `package.unmask/` succeed.
+    let ro_use_dir = etc.join("package.use");
+    fs::create_dir_all(&ro_use_dir).unwrap();
+    fs::set_permissions(&ro_use_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let can_block = fs::write(ro_use_dir.join("probe"), b"x").is_err();
+    if can_block {
+        let before_kw = fs::read(&flat_kw).unwrap();
+        let err = write_builtin_zz_mortis(
+            tmp.path(),
+            &[
+                ConfigChange::Unmask {
+                    atom: "=app-misc/rolled-1.0".into(),
+                    reason: None,
+                },
+                ConfigChange::Keyword {
+                    atom: "=app-misc/rolled-1.0".into(),
+                    keyword: "~amd64".into(),
+                    reason: None,
+                },
+                ConfigChange::Use {
+                    atom: "=app-misc/rolled-1.0".into(),
+                    flags: vec!["ssl".into()],
+                    reason: None,
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("write "), "{err}");
+        assert_eq!(fs::read(&flat_kw).unwrap(), before_kw);
+        assert_eq!(
+            fs::metadata(&flat_kw).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(!etc.join("package.unmask/zz-mortis").exists());
+        assert!(!etc.join("package.unmask").exists());
+    }
+    let _ = fs::set_permissions(&ro_use_dir, fs::Permissions::from_mode(0o755));
+}

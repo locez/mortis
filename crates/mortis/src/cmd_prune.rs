@@ -18,7 +18,7 @@ use crate::hook_exec::{HookContext, PostPrunePayload};
 use crate::output::{ColorChoice, format_plan_error};
 use crate::startup::{
     ColdStartOutcome, WritableStartupArgs, canonicalize_hook_targets, cold_start_writable,
-    effective_eroot, empty_exec_report, finish_post_hook_result, solver_config,
+    empty_exec_report, finish_post_hook_result, solver_config,
 };
 use crate::weave_dash::DashMode;
 use crate::{default_opts, hook_exec, prompt, prune_out, weave_out, wiring};
@@ -66,7 +66,7 @@ pub(crate) fn prune_cmd(args: PruneArgs) -> Result<u8, String> {
         ColdStartOutcome::Stop(code) => return Ok(code),
     };
 
-    let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
+    let vdb = load_vdb(&config.eroot()).map_err(|e| format!("vdb: {e}"))?;
     let mut plan =
         SolverEngine::depclean_loaded(&config, &vdb, &args.request).map_err(format_plan_error)?;
     plan.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -165,7 +165,7 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     let cfg = solver_config(&args.paths);
     let config = wiring::load_portage_config(&cfg)?;
     default_opts::apply_deselect_defaults(&config, &mut args);
-    let eroot = effective_eroot(&config);
+    let eroot = config.eroot();
     let world_file = eroot.join("var/lib/portage/world");
     if !args.dry_run {
         let check_target = if world_file.exists() {
@@ -191,7 +191,7 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
         hook_exec::discover_for_command(&cfg.config_root, args.no_hooks, fail_closed, args.color)?;
 
     let (matched, warnings) =
-        prune_out::match_deselect_targets(&config.sets.selected, &args.targets)?;
+        prune_out::match_deselect_targets(&config.sets.selected_packages, &args.targets)?;
     if args.dry_run || matched.is_empty() {
         prune_out::render_deselect(
             args.dry_run,

@@ -45,7 +45,7 @@ pub(crate) fn run_why(mut args: WhyArgs, cfg: SolverConfig) -> Result<u8, String
         return run_why_all(args, config, t0);
     }
 
-    let vdb = load_vdb(&config.root).map_err(|e| format!("vdb: {e}"))?;
+    let vdb = load_vdb(&config.eroot()).map_err(|e| format!("vdb: {e}"))?;
     let mut report = why(&config, &vdb, &args.target).map_err(format_plan_error)?;
     report.elapsed_ms = t0.elapsed().as_millis() as u64;
 
@@ -70,9 +70,10 @@ fn run_why_all(
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
+    let eroot = config.eroot();
     let (repos, vdb) = std::thread::scope(|s| -> Result<_, String> {
         let hr = s.spawn(|| load_repos(&config));
-        let hv = s.spawn(|| load_vdb(&config.root));
+        let hv = s.spawn(|| load_vdb(&eroot));
         let repos = hr.join().unwrap().map_err(|e| format!("repos: {e}"))?;
         let vdb = hv.join().unwrap().map_err(|e| format!("vdb: {e}"))?;
         Ok((repos, vdb))
