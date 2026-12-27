@@ -30,7 +30,7 @@ within the same layer never import each other (`mortis-fetch`,
 | L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), Portage 3.0.83 package/binpkg exclude/include/live filter matcher (`provider::exclude`, shared with `depclean`), 5-class DAG & VDB-relaxed Tarjan SCC scheduler with USE-flag AST & binpkg build-cycle diagnostics (Stage B, `dag/graph.rs`), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, parallel full-repo `why_all` & USE-evaluated `deps_tree`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
 | L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, Portage 3.0.83 `/var/cache/edb/mtimedb` JSON reader/writer (`mtimedb`), and `LifecycleHook` seam. |
 | L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default & persistent `PortageMergeProvider` daemon), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; structured `FinalizeOutcome` (`recorded_world`, `deselected_world`) -> `ExecReport`; `EmergeLog`; re-exports `mortis_merge::mtimedb` (`mortis_exec::mtimedb`). |
-| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `search`, `why`, `deps`, `show`, `files`, `belongs`, `use`, `doctor`, `--deselect`, `completions`, top-level emerge/eix shorthands): `lexopt` CLI (`args*.rs`, `flag_spec.rs`, `flag_tables.rs`, `flag_help.rs`), idempotent `EMERGE_DEFAULT_OPTS` inheritance (`default_opts.rs`), dynamic shell completions (`completions/`), query & diagnostic commands (`query.rs`, `query_why.rs`, `query_show.rs`, `query_card.rs`, `cmd_deps.rs`, `cmd_files.rs`, `cmd_use.rs`, `cmd_doctor.rs`, `doctor_checks.rs`), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine, post-sync snapshot diff & `repo.postsync.d` runner (`sync/`), `--resume`/`--skipfirst` recovery (`resume.rs`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` flat & `-t`/`--tree` plan renderers (`resolve_out.rs`, `resolve_tree.rs`, `prompt.rs`), zero-flicker DEC 2026 live TTY dashboards. |
+| L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `search`, `why`, `deps`, `show`, `files`, `belongs`, `use`, `doctor`, `--deselect`, `completions`, top-level emerge/eix shorthands): `lexopt` CLI (`args*.rs`, `flag_spec.rs`, `flag_tables.rs`, `flag_help.rs`), idempotent `EMERGE_DEFAULT_OPTS` inheritance (`default_opts.rs`), dynamic shell completions (`completions/`), query & diagnostic commands (`query.rs`, `query_why.rs`, `query_show.rs`, `query_card.rs`, `cmd_deps.rs`, `cmd_files.rs`, `cmd_use.rs`, `cmd_doctor.rs`, `doctor_checks.rs`), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine, post-sync snapshot diff & `repo.postsync.d` / `postsync.d` runner (`sync/`), `--resume`/`--skipfirst` recovery (`resume.rs`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` flat & `-t`/`--tree` plan renderers (`resolve_out.rs`, `resolve_tree.rs`, `prompt.rs`), zero-flicker DEC 2026 live TTY dashboards. |
 
 ```mermaid
 flowchart TD
@@ -383,8 +383,9 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   reset, `sync-user`, ephemeral `GNUPGHOME` + `git verify-commit`) and direct
   `rsync` (`--stats` parsing + `gemato verify` fallback) backends, concurrent
   per-repository `emaint sync -r <repo>` delegation (for verified rsync when
-  `emaint` is available and non-git/rsync backends), Portage
-  `/etc/portage/repo.postsync.d/*` execution (`postsync.rs`), in-memory
+  `emaint` is available and non-git/rsync backends), Portage per-repo
+  `/etc/portage/repo.postsync.d/*` and global `/etc/portage/postsync.d/*`
+  execution (`postsync.rs`), in-memory
   pre/post repository snapshot diffing (`diff.rs`: upgradable installed
   packages, removed-while-installed warnings, tree delta, additive
   `SyncReport::diff`), and a synchronized live TTY sync dashboard (`dash.rs`).
@@ -424,22 +425,31 @@ increment `SCHEMA_VERSION` / `HOOK_SCHEMA_VERSION`.
 
 ## 7. Portage Parity & CI
 
-Compatibility with live Gentoo Portage upgrades is enforced continuously by two
-GitHub Actions workflows and a standalone stdlib-only Python differential
-harness (`scripts/portage-parity.py`):
+Compatibility with live Gentoo Portage upgrades and static release artifacts is
+enforced continuously by three GitHub Actions workflows and stdlib-only Python
+harnesses (`scripts/portage-parity.py`, `scripts/release-smoke.py`):
 
 - **`.github/workflows/ci.yml`** (`push` to `main` & `pull_request` on
   `ubuntu-latest`): runs `cargo fmt --all --check`, `cargo clippy --workspace
   --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc
   --workspace --no-deps --locked`, `cargo test --workspace --locked`,
   `cargo build --release --locked`, `py_compile` across all Python helpers and
-  scripts, and `scripts/check-cooldown.py`.
+  scripts, and `scripts/check-cooldown.py` (with a daily UTC cache bucket so
+  `.cooldown-cache.json` refreshes cleanly across runs).
 - **`.github/workflows/portage-parity.yml`** (weekly `schedule` Mondays 03:00
-  UTC, `workflow_dispatch`, and `push` to `main` touching `crates/**` or the
-  parity harness): runs inside official **`gentoo/stage3:latest`** containers,
-  builds `mortis --release --locked`, syncs `::gentoo` via
-  `emerge-webrsync --quiet`, and executes `scripts/portage-parity.py --suite
-  all --strict-overlays` so upstream Portage changes are caught automatically.
+  UTC, `workflow_dispatch`, and `push` to `main` touching `Cargo.toml`,
+  `Cargo.lock`, `crates/**`, or the parity harness): runs inside official
+  **`gentoo/stage3:latest`** containers, builds `mortis --release --locked`,
+  syncs `::gentoo` via `emerge-webrsync --quiet`, and executes
+  `scripts/portage-parity.py --suite all --strict-overlays` so upstream Portage
+  changes are caught automatically.
+- **`.github/workflows/release.yml`** (`v*` tags & `workflow_dispatch`): builds
+  statically linked `x86_64-unknown-linux-musl` (`ubuntu-latest`) and
+  `aarch64-unknown-linux-musl` (`ubuntu-24.04-arm`) binaries, checks static
+  linkage (`file` / `readelf`), runs `scripts/release-smoke.py` natively on
+  each built binary against a synthetic Portage root (`resolve --json`,
+  `search`, `doctor --json`, `deps`, `why`, `files`, `belongs`), and packages
+  the stripped release archives with completions and `SHA256SUMS`.
 
 ### Running Differential Parity Locally
 
@@ -474,8 +484,9 @@ python3 scripts/portage-parity.py --mortis target/release/mortis --suite all \
   against `mortis resolve --json` across `--dynamic-deps`, `--with-bdeps`,
   `--rebuilt-binaries`, `--binpkg-changed-deps`, `--binpkg-respect-use`,
   `--exclude`, `--usepkg-{exclude,include}`, `--getbinpkg-{exclude,include}`,
-  `--usepkg-exclude-live`, `EMERGE_DEFAULT_OPTS` filter inheritance, blockers,
-  `||` branch preference, and `:=` sub-slot cascades.
+  `--usepkg-exclude-live`, `EMERGE_DEFAULT_OPTS` filter inheritance, EAPI 8
+  `IDEPEND` (source & binpkg), classic flat-file `/etc/portage/package.use`,
+  blockers, `||` branch preference, and `:=` sub-slot cascades.
 - **Merge suite (`--suite merge`)**: compares `emerge -1` (when run as root or
   inside a rootless `sys-apps/unroot` namespace, verifying `uid`/`gid`/SUID/SGID
   and `security.capability` xattrs) or `mortis weave --merge=portage` (non-root
@@ -484,7 +495,9 @@ python3 scripts/portage-parity.py --mortis target/release/mortis --suite all \
   `iputils`, `ca-certificates`), repacked `zst` / `xz --x86 --lzma2` BCJ / `bz2`
   / `gz` codecs, ELF64 `preserved-libs` + merged-usr +
   `CONFIG_PROTECT`/`confmem` upgrades, and real source ebuild `${D}` merges
-  (`app-misc/editor-wrapper`), asserting 0 filesystem and VDB diffs.
+  (`app-misc/editor-wrapper`), asserting 0 filesystem and VDB diffs (normalizing
+  volatile build metadata — `COUNTER`, `BUILD_TIME`, and `CONTENTS` timestamps
+  — and excluding runtime cache/scratch paths in `IGNORED_REL_PREFIXES`).
   - **`--unroot={auto,always,never}`** (default `auto`): when invoked as
     non-root for `--suite merge` (or `--suite all`'s merge phase), probes
     `unroot inspect host --json` for available `user` and `mount` namespaces.

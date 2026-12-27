@@ -12,6 +12,8 @@ on:
   push:
     branches: [main]
     paths:
+      - Cargo.toml
+      - Cargo.lock
       - crates/**
       - scripts/*.py
       - .github/workflows/portage-parity.yml
@@ -58,12 +60,16 @@ jobs:
 
       - name: Ensure Rust toolchain is installed
         run: |
+          set -euo pipefail
           if [ ! -x "${CARGO_HOME}/bin/cargo" ]; then
+            rustup_init="$(mktemp)"
+            trap 'rm -f "${rustup_init}"' EXIT
             if command -v curl >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs
+              curl --proto '=https' --tlsv1.2 -sSf -o "${rustup_init}" https://sh.rustup.rs
             else
-              wget -qO- https://sh.rustup.rs
-            fi | sh -s -- -y --no-modify-path --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
+              wget --https-only --secure-protocol=TLSv1_2 -qO "${rustup_init}" https://sh.rustup.rs
+            fi
+            sh "${rustup_init}" -y --no-modify-path --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
           fi
           echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
           "${CARGO_HOME}/bin/rustc" --version

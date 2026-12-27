@@ -10,11 +10,11 @@ All benchmarks were measured on live Gentoo systems comparing `mortis` (built wi
   - Resolve, merge, and prune timings report 3–5 run medians; isolated merges and prunes execute via rootless `sys-apps/unroot`.
   - Query and diagnostic timings report 5-run medians using the warm `mortis` repository snapshot (`var/cache/mortis/repo-index-*.bin`) and the warm host `eix` cache.
 - **VPS**: 4 vCPU Intel Xeon E5-2690 v2 @ 3.00 GHz; isolated `--root` staging for merge and prune waves.
-- **Verification**: All merge waves and the Desktop live prune were verified at **0 FS/VDB/CONTENTS diffs** against live `emerge` 3.0.83. Zero-hook native waves spawn **0 Python processes**; packages declaring `DEFINED_PHASES` bash hooks (`pkg_setup`, `pkg_preinst`, `pkg_postinst`, `pkg_prerm`, `pkg_postrm`) execute them via Portage.
+- **Verification**: All merge waves and the Desktop live prune were verified at **0 FS/VDB/CONTENTS diffs** against live `emerge` 3.0.83 (normalizing volatile build metadata — `COUNTER`, `BUILD_TIME`, and `CONTENTS` timestamps — and excluding runtime scratch/cache paths in `IGNORED_REL_PREFIXES`; see `scripts/portage-parity.py`). Zero-hook native waves spawn **0 Python processes**; packages declaring `DEFINED_PHASES` bash hooks (`pkg_setup`, `pkg_preinst`, `pkg_postinst`, `pkg_prerm`, `pkg_postrm`) execute them via Portage.
 
 ## 2. Resolve, Merge & Prune
 
-All merge waves and the Desktop live prune verified at **0 FS/VDB/CONTENTS diffs** against live `emerge`; zero-hook native waves spawn **0 Python processes**.
+All merge waves and the Desktop live prune verified at **0 FS/VDB/CONTENTS diffs** against live `emerge` (with volatile metadata and `IGNORED_REL_PREFIXES` normalized as above); zero-hook native waves spawn **0 Python processes**.
 
 | Host | Workload | `emerge` (3.0.83) | `mortis` | Speedup |
 | --- | --- | ---: | ---: | ---: |

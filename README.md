@@ -31,7 +31,7 @@ See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the complete compatibilit
 
 ## Benchmarks
 
-Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`); all merge and prune waves verified at **0 FS/VDB/CONTENTS diffs** against `emerge`:
+Measured on live Gentoo systems (Portage 3.0.83, Rust 1.99 `--release`); all merge and prune waves verified at **0 FS/VDB/CONTENTS diffs** against `emerge` (normalizing volatile build metadata — `COUNTER`, `BUILD_TIME`, and `CONTENTS` timestamps — and excluding runtime scratch/cache paths in `IGNORED_REL_PREFIXES`; see `scripts/portage-parity.py`):
 
 | Workload | Baseline | `mortis` | Speedup |
 | --- | ---: | ---: | ---: |

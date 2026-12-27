@@ -205,6 +205,11 @@ def _setup_isolated_eprefix(tmp_root: Path, repo: Path, pkgdir: Path, binhost_ur
         'FEATURES="-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox '
         '-pid-sandbox -mount-sandbox -news -binpkg-request-signature binpkg-ignore-signature"\n'
     )
+    # Classic Gentoo flat-file /etc/portage/package.use (scoped to dev-libs/flat-use-pkg so M01-M67 are unaffected).
+    (tmp_root / "etc/portage/package.use").write_text(
+        "# Classic Gentoo flat-file /etc/portage/package.use\n"
+        "dev-libs/flat-use-pkg foo -bar\n"
+    )
 
 
 def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Path, arch: str, chost: str):
@@ -332,6 +337,26 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
     eb_dl("remote-bin-b-1.0")
     eb_dl("live-bin-9999", properties="live")
 
+    # 9. EAPI 8 IDEPEND (source + binpkg retention vs BDEPEND drop) & flat-file /etc/portage/package.use
+    eb_dl("idep-tool-1.0")
+    eb_dl("idep-btool-1.0")
+    eb_dl("idep-opt-tool-1.0")
+    eb_dl(
+        "idep-consumer-1.0",
+        iuse="+foo",
+        bdepend="dev-libs/idep-btool",
+        idepend="dev-libs/idep-tool foo? ( dev-libs/idep-opt-tool )",
+        rdepend="app-misc/base-sys",
+    )
+    eb_dl("flat-use-dep-foo-1.0")
+    eb_dl("flat-use-dep-bar-1.0")
+    eb_dl(
+        "flat-use-pkg-1.0",
+        iuse="foo +bar",
+        rdepend="foo? ( dev-libs/flat-use-dep-foo ) bar? ( dev-libs/flat-use-dep-bar )",
+        idepend="foo? ( dev-libs/idep-tool )",
+    )
+
     (tmp_root / "var/lib/portage/world").write_text(
         "app-misc/app-target\n"
         "app-misc/py-sim\n"
@@ -351,6 +376,16 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
             {"CPV": "dev-libs/excl-bar-2.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
             {"CPV": "dev-libs/dual-bin-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000000},
             {"CPV": "dev-libs/live-bin-9999", "BUILD_ID": 1, "BUILD_TIME": 1700000000, "PROPERTIES": "live"},
+            {
+                "CPV": "dev-libs/idep-consumer-1.0",
+                "BUILD_ID": 1,
+                "BUILD_TIME": 1700000000,
+                "IUSE": "+foo",
+                "USE": "foo",
+                "BDEPEND": "dev-libs/idep-btool",
+                "IDEPEND": "dev-libs/idep-tool foo? ( dev-libs/idep-opt-tool )",
+                "RDEPEND": "app-misc/base-sys",
+            },
         ],
     )
     _write_binpkg_catalog(
@@ -372,6 +407,16 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
             {"CPV": "dev-libs/remote-bin-a-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100},
             {"CPV": "dev-libs/remote-bin-b-1.0", "BUILD_ID": 1, "BUILD_TIME": 1700000100},
             {"CPV": "dev-libs/live-bin-9999", "BUILD_ID": 2, "BUILD_TIME": 1700000100, "PROPERTIES": "live"},
+            {
+                "CPV": "dev-libs/idep-consumer-1.0",
+                "BUILD_ID": 2,
+                "BUILD_TIME": 1700000100,
+                "IUSE": "+foo",
+                "USE": "foo",
+                "BDEPEND": "dev-libs/idep-btool",
+                "IDEPEND": "dev-libs/idep-tool foo? ( dev-libs/idep-opt-tool )",
+                "RDEPEND": "app-misc/base-sys",
+            },
         ],
     )
 
@@ -530,6 +575,10 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
 
         nonroot = portage_nonroot_env()
         emerge_env = {**os.environ, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(tmp_root)}
+        # TODO(stage4): once fix-pms-store lands full EPREFIX reader/writer parity, pass
+        # `PORTAGE_OVERRIDE_EPREFIX=str(tmp_root)` to mortis (without masking via `--root` /
+        # `--config-root`) and add an EAPI 5 `profile-formats = portage-2 profile-set` `@profile`
+        # parity case to verify both Gentoo Prefix and EAPI 5 profile-set resolution end-to-end.
         mortis_env = {**os.environ, **nonroot}
 
         cases = [
@@ -661,6 +710,14 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             ("M63-usepkg-exclude-live-default-g", ["-1g", "--dynamic-deps=n", "dev-libs/live-bin"]),
             ("M64-usepkg-exclude-live-y-g", ["-1g", "--usepkg-exclude-live=y", "--dynamic-deps=n", "dev-libs/live-bin"]),
             ("M65-usepkg-exclude-live-y-G-unsat", ["-1G", "--usepkg-exclude-live=y", "--dynamic-deps=n", "dev-libs/live-bin"]),
+            # EAPI 8 IDEPEND (kept for binpkg while BDEPEND drops; mandatory under -K; USE-conditional)
+            ("M68-idepend-source-1", ["-1", "--dynamic-deps=n", "dev-libs/idep-consumer"]),
+            ("M69-idepend-binpkg-local-1k", ["-1k", "--dynamic-deps=n", "dev-libs/idep-consumer"]),
+            ("M70-idepend-binpkg-remote-1g", ["-1g", "--dynamic-deps=n", "dev-libs/idep-consumer"]),
+            ("M71-idepend-binpkg-only-1K", ["-1K", "--dynamic-deps=n", "dev-libs/idep-consumer"]),
+            ("M72-idepend-with-bdeps-n", ["-1", "--with-bdeps=n", "--dynamic-deps=n", "dev-libs/idep-consumer"]),
+            # Classic flat-file /etc/portage/package.use (+ conditional RDEPEND and IDEPEND)
+            ("M73-flat-file-package-use", ["-1", "--dynamic-deps=n", "dev-libs/flat-use-pkg"]),
         ]
 
         # Cases exercising EMERGE_DEFAULT_OPTS inheritance (run without --ignore-default-opts).

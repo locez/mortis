@@ -109,11 +109,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Compute daily cooldown cache bucket
+        id: cache-bucket
+        run: printf 'date=%s\n' "$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v4
         with:
           path: .cooldown-cache.json
-          key: cooldown-${{ hashFiles('Cargo.lock') }}
+          key: cooldown-${{ hashFiles('Cargo.lock') }}-${{ steps.cache-bucket.outputs.date }}
           restore-keys: |
+            cooldown-${{ hashFiles('Cargo.lock') }}-
             cooldown-
 
       - name: Verify 15-day release cooldown on Cargo.lock

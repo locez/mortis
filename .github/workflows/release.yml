@@ -53,7 +53,7 @@ jobs:
       - name: Build static musl release binary
         run: cargo build --release --locked --target "${TARGET}"
 
-      - name: Verify static linkage, strip, and package release archive
+      - name: Verify static linkage, strip, smoke-test, and package release archive
         run: |
           set -euo pipefail
           BIN="target/${TARGET}/release/mortis"
@@ -62,6 +62,7 @@ jobs:
           ! readelf -l "${BIN}" | grep -q "INTERP"
           strip "${BIN}"
           "${BIN}" --version
+          python3 scripts/release-smoke.py --mortis "${BIN}" --target "${TARGET}"
 
           ARCHIVE="mortis-${TAG}-${TARGET}"
           STAGE="dist/${ARCHIVE}"

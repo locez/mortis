@@ -316,9 +316,14 @@ Hooks are **never** invoked for:
 
 - `__complete` (dynamic shell completion hot path)
 - `completions` (static shell completion script emission)
-- `search` (`-s` / `-S`)
+- `search` (`-s` / `-S` / `-I`)
 - `why`
+- `deps`
 - `show`
+- `files`
+- `belongs`
+- `use`
+- `doctor`
 - `sync` (honors standard Portage `/etc/portage/repo.postsync.d/*` and
   `/etc/portage/postsync.d/*`, not `hooks.d/`)
 - `--help`, `--version`, bare `mortis` usage output, and
@@ -338,7 +343,7 @@ Hooks are **never** invoked for:
 | `prune` (`-p` / `--dry-run` / non-root pretend) | Yes (`read_only: true`) | No | No | Never | No |
 | `--deselect` (live) | No | No | No | No | Yes (when `deselected` non-empty) |
 | `--deselect` (`-p` / `--dry-run`) | No | No | No | No | Never |
-| `__complete`, `completions`, `search`, `why`, `show`, `sync`, `fetch --plan <file>` | Never | Never | Never | Never | Never |
+| `__complete`, `completions`, `search`, `why`, `deps`, `show`, `files`, `belongs`, `use`, `doctor`, `sync`, `fetch --plan <file>` | Never | Never | Never | Never | Never |
 
 Post-transaction hooks never fire when `--ask` is declined (`Quitting.`), when
 non-root write preflight converts a command to `--pretend` or aborts, when
