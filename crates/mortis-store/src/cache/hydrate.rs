@@ -37,7 +37,8 @@ pub trait EbuildHydrator: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PortageHydrator;
 
-const HYDRATE_PY: &str = r#"import atexit
+const HYDRATE_PY: &str = r#"import asyncio
+import atexit
 import os
 import shlex
 import shutil
@@ -117,25 +118,65 @@ if need_reset:
     portage._reset_legacy_globals()
     portdb = portage.db[portage.settings["EROOT"]]["porttree"].dbapi
 
-for repo_name, repo_loc, cpv in items:
-    try:
-        real_loc = os.path.realpath(repo_loc)
-        myrepo = None
-        for cand in (real_loc, os.path.normpath(repo_loc)):
-            try:
-                myrepo = portdb.getRepositoryName(cand)
-            except Exception:
-                myrepo = None
-            if myrepo:
-                break
-        if not myrepo:
-            myrepo = repo_name
-        vals = portdb.aux_get(cpv, KEYS, myrepo=myrepo)
-        body = "".join(f"{k}={_clean(v)}\n" for k, v in zip(KEYS, vals))
-        out.write(f"OK\t{repo_name}\t{cpv}\n{body}\x00")
-    except Exception as exc:
-        msg = _clean(f"{type(exc).__name__}: {exc}")
-        out.write(f"ERR\t{repo_name}\t{cpv}\t{msg}\x00")
+_repo_cache = {}
+
+
+def _resolve_repo(repo_name, repo_loc):
+    cached = _repo_cache.get((repo_name, repo_loc))
+    if cached is not None:
+        return cached
+    real_loc = os.path.realpath(repo_loc)
+    myrepo = None
+    for cand in (real_loc, os.path.normpath(repo_loc)):
+        try:
+            myrepo = portdb.getRepositoryName(cand)
+        except Exception:
+            myrepo = None
+        if myrepo:
+            break
+    if not myrepo:
+        myrepo = repo_name
+    _repo_cache[(repo_name, repo_loc)] = myrepo
+    return myrepo
+
+
+def _format_ok(repo_name, cpv, vals):
+    body = "".join(f"{k}={_clean(v)}\n" for k, v in zip(KEYS, vals))
+    return f"OK\t{repo_name}\t{cpv}\n{body}\x00"
+
+
+def _format_err(repo_name, cpv, exc):
+    msg = _clean(f"{type(exc).__name__}: {exc}")
+    return f"ERR\t{repo_name}\t{cpv}\t{msg}\x00"
+
+
+if len(items) > 1 and hasattr(portdb, "async_aux_get") and hasattr(portdb, "_event_loop"):
+    loop = portdb._event_loop
+
+    async def _run_batch():
+        sem = asyncio.Semaphore(min(os.cpu_count() or 4, 8))
+
+        async def _one(repo_name, repo_loc, cpv):
+            async with sem:
+                try:
+                    myrepo = _resolve_repo(repo_name, repo_loc)
+                    vals = await portdb.async_aux_get(cpv, KEYS, myrepo=myrepo, loop=loop)
+                    return _format_ok(repo_name, cpv, vals)
+                except Exception as exc:
+                    return _format_err(repo_name, cpv, exc)
+
+        return await asyncio.gather(*(_one(r, l, c) for r, l, c in items))
+
+    for record in loop.run_until_complete(_run_batch()):
+        out.write(record)
+else:
+    for repo_name, repo_loc, cpv in items:
+        try:
+            myrepo = _resolve_repo(repo_name, repo_loc)
+            vals = portdb.aux_get(cpv, KEYS, myrepo=myrepo)
+            out.write(_format_ok(repo_name, cpv, vals))
+        except Exception as exc:
+            out.write(_format_err(repo_name, cpv, exc))
 
 out.flush()
 "#;
