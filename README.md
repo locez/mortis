@@ -1,5 +1,8 @@
 # mortis
 
+> [!NOTE]
+> **Status & Expectations:** `mortis` is a personal, for-fun project built for my own Gentoo setups — it is not affiliated with Gentoo and has no intention of entering the official Gentoo tree/ecosystem. It is under active development and edge-case bugs are expected, so try read-only commands (`mortis -p`, `search`, `doctor`) first if you want to test it. Right now my focus is on core functionality and Portage parity; the current documentation (`README.md` and `docs/`) is largely AI-drafted placeholder text that I plan to revisit and rewrite properly once the codebase settles.
+
 A fast Gentoo Portage frontend in Rust with **100% Portage 3.0.83 on-disk compatibility**, cleaner defaults, and modern terminal UX. `mortis` pairs a pure-Rust SAT resolver, parallel sync and fetcher, resource-gated `ebuild(1)` builds, a native package merger, and instant VDB/repository queries so `emerge` can always inspect, resume, or take over.
 
 [Command Map](#command-comparison) · [Compatibility TL;DR](#portage-compatibility-tldr) · [Benchmarks](#benchmarks) · [Usage](#usage) · [Install](#install--build) · [Docs](#documentation)
