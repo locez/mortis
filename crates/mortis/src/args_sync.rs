@@ -85,6 +85,9 @@ fn is_weave_only_tok(tok: &str) -> bool {
                     | "fetch-jobs"
                     | "per-host"
                     | "load-average"
+                    | "tree"
+                    | "resume"
+                    | "skipfirst"
             );
     }
     if let Some(cluster) = tok.strip_prefix('-')
@@ -93,7 +96,20 @@ fn is_weave_only_tok(tok: &str) -> bool {
         for ch in cluster.chars() {
             if matches!(
                 ch,
-                'u' | 'D' | 'N' | 'U' | 'a' | 'y' | 'k' | 'g' | 'K' | 'G' | '1' | 'e' | 'n' | 'l'
+                'u' | 'D'
+                    | 'N'
+                    | 'U'
+                    | 'a'
+                    | 'y'
+                    | 'k'
+                    | 'g'
+                    | 'K'
+                    | 'G'
+                    | '1'
+                    | 'e'
+                    | 'n'
+                    | 'l'
+                    | 't'
             ) {
                 return true;
             }

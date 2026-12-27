@@ -622,8 +622,8 @@ fn query_subcommands_and_emerge_search_shorthands_parse_cleanly() {
 #[test]
 fn help_and_version() {
     use crate::flag_spec::{
-        BELONGS, COMPLETIONS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, HelpTopic, PRUNE, RESOLVE,
-        SEARCH, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY, render_help,
+        BELONGS, COMPLETIONS, DEPS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, HelpTopic, PRUNE,
+        RESOLVE, SEARCH, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY, render_help,
     };
 
     assert_eq!(
@@ -839,6 +839,7 @@ fn help_and_version() {
         (SYNC, "sync", false),
         (SEARCH, "search", true),
         (WHY, "why", true),
+        (DEPS, "deps", true),
         (SHOW, "show", true),
         (FILES, "files", true),
         (BELONGS, "belongs", true),
@@ -855,11 +856,15 @@ fn help_and_version() {
                 tokens_to_test.push(format!("-{sh}"));
             }
             for tok in tokens_to_test {
-                let mut argv = vec![OsString::from(subcmd), OsString::from(&tok)];
+                let mut argv = vec![OsString::from(subcmd)];
+                if flag.long == "skipfirst" {
+                    argv.push(OsString::from("--resume"));
+                }
+                argv.push(OsString::from(&tok));
                 if let Some(val) = dummy_value(flag.value_kind) {
                     argv.push(OsString::from(val));
                 }
-                if needs_target && flag.long != "plan" {
+                if needs_target && !matches!(flag.long, "plan" | "resume" | "skipfirst") {
                     argv.push(OsString::from("@world"));
                 }
                 let res = parse(argv.clone());

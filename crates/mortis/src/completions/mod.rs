@@ -21,7 +21,7 @@ use crate::args::{
     has_standalone_sync_str, has_top_level_search_trigger_str,
 };
 use crate::flag_spec::{
-    self, BELONGS, BOOL_YN_VALUES, COMPLETIONS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, PRUNE,
+    self, BELONGS, BOOL_YN_VALUES, COMPLETIONS, DEPS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, PRUNE,
     RESOLVE, SEARCH, SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY,
 };
 
@@ -107,6 +107,7 @@ enum Context {
     Sync,
     Search,
     Why,
+    Deps,
     Show,
     Files,
     Belongs,
@@ -127,6 +128,7 @@ impl Context {
             Self::Sync => SYNC,
             Self::Search => SEARCH,
             Self::Why => WHY,
+            Self::Deps => DEPS,
             Self::Show => SHOW,
             Self::Files => FILES,
             Self::Belongs => BELONGS,
@@ -245,6 +247,7 @@ pub(crate) fn complete_words(
         | Context::Sync
         | Context::Search
         | Context::Why
+        | Context::Deps
         | Context::Show
         | Context::Files
         | Context::Belongs
@@ -261,36 +264,79 @@ pub(crate) fn complete_words(
         return complete_flags(scope, cur);
     }
 
-    // 5. Gentoo `@sets` completion (only for solver/prune commands).
+    // 5. Gentoo `@sets` completion (only for solver/prune commands; never after `--resume`).
     if cur.starts_with('@')
         && matches!(
             ctx,
             Context::Weave | Context::Upgrade | Context::Prune | Context::Resolve | Context::Fetch
         )
     {
+        if matches!(ctx, Context::Weave | Context::Upgrade) && has_resume_flag(sub_args) {
+            return Vec::new();
+        }
         return complete_sets(&config_root, cur);
     }
 
     // 6. Subcommand-specific positional completion:
     //    - `sync`: configured repos
     //    - `--deselect`: `@world`
-    //    - `prune` / `why` / `files` / `search -I|-u|--installed|--upgradable`: VDB-only
+    //    - `weave` / `upgrade` with `--resume`: takes no package targets
+    //    - `prune` / `files` / `why` (without `-a`) / `search -I|-u|--installed|--upgradable`: VDB-only
     //    - `belongs` / `use` / `doctor`: defer to shell files (`belongs`) or no package atoms
-    //    - `upgrade` / `show`: installed-prioritized repo atoms
+    //    - `upgrade` / `show` / `deps` / `why -a`: installed-prioritized repo atoms
     //    - others: repo atoms
     match ctx {
         Context::Sync => spec::complete_sync_repos(&config_root, &root, &repo_overrides, cur),
         Context::Deselect => spec::complete_world_atoms(&root, cur),
-        Context::Prune | Context::Why | Context::Files => atoms::complete_vdb_atoms(&root, cur),
+        Context::Weave | Context::Upgrade if has_resume_flag(sub_args) => Vec::new(),
+        Context::Prune | Context::Files => atoms::complete_vdb_atoms(&root, cur),
+        Context::Why if why_args_all_packages(sub_args) => {
+            atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, true)
+        }
+        Context::Why => atoms::complete_vdb_atoms(&root, cur),
         Context::Belongs | Context::Use | Context::Doctor => Vec::new(),
         Context::Search if search_args_restrict_vdb(sub_args) => {
             atoms::complete_vdb_atoms(&root, cur)
         }
-        Context::Upgrade | Context::Show => {
+        Context::Upgrade | Context::Show | Context::Deps => {
             atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, true)
         }
         _ => atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, false),
     }
+}
+
+fn why_args_all_packages(args: &[String]) -> bool {
+    let mut scanner = FlagTokenScanner::default();
+    for tok in args {
+        match scanner.classify(Some(tok.as_str())) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag => {
+                if tok == "--all" {
+                    return true;
+                }
+                if let Some(cluster) = tok.strip_prefix('-')
+                    && !cluster.starts_with('-')
+                    && cluster.contains('a')
+                {
+                    return true;
+                }
+            }
+            ScannedToken::FlagValue | ScannedToken::Positional => {}
+        }
+    }
+    false
+}
+
+fn has_resume_flag(args: &[String]) -> bool {
+    let mut scanner = FlagTokenScanner::default();
+    for tok in args {
+        match scanner.classify(Some(tok.as_str())) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag if tok == "--resume" => return true,
+            ScannedToken::Flag | ScannedToken::FlagValue | ScannedToken::Positional => {}
+        }
+    }
+    false
 }
 
 fn search_args_restrict_vdb(args: &[String]) -> bool {
@@ -334,6 +380,7 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         "sync" => (Context::Sync, &prev[1..]),
         "search" => (Context::Search, &prev[1..]),
         "why" => (Context::Why, &prev[1..]),
+        "deps" => (Context::Deps, &prev[1..]),
         "show" => (Context::Show, &prev[1..]),
         "files" => (Context::Files, &prev[1..]),
         "belongs" => (Context::Belongs, &prev[1..]),
@@ -581,3 +628,5 @@ const BASH_SCRIPT: &str = include_str!("mortis.bash");
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_extra;

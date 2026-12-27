@@ -30,6 +30,22 @@ fn base_weave() -> WeaveArgs {
         autounmask: AutounmaskOptions::default(),
         no_hooks: false,
         sync: false,
+        tree: false,
+        resume: false,
+        skipfirst: false,
+    }
+}
+
+fn base_resolve() -> ResolveArgs {
+    ResolveArgs {
+        paths: NativePaths::default(),
+        request: ResolveRequest::default(),
+        explicit: ExplicitFlags::default(),
+        json: false,
+        verbosity: Verbosity::Normal,
+        color: ColorChoice::Auto,
+        no_hooks: false,
+        tree: false,
     }
 }
 
@@ -93,7 +109,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
     let w1 = replay_weave_defaults(&base_weave(), &cfg, false);
     assert_eq!(w1.exec.jobs, 4);
     assert_eq!(w1.exec.load_average, Some(28.0));
-    assert!(w1.ask && w1.exec.keep_going);
+    assert!(w1.ask && w1.exec.keep_going && w1.tree);
     assert_eq!(w1.verbosity, Verbosity::Verbose);
     assert_eq!(w1.color, ColorChoice::Always);
     assert!(w1.request.getbinpkg && w1.request.usepkg && w1.request.with_bdeps == Some(true));
@@ -113,12 +129,13 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
         with_bdeps: true,
         verbosity: true,
         color: true,
+        tree: true,
         ..ExplicitFlags::default()
     };
     let w2 = replay_weave_defaults(&b2, &cfg, false);
     assert_eq!(w2.exec.jobs, 8);
     assert_eq!(w2.exec.load_average, Some(12.0));
-    assert!(!w2.ask && !w2.exec.keep_going);
+    assert!(!w2.ask && !w2.exec.keep_going && !w2.tree);
     assert_eq!(w2.verbosity, Verbosity::Quiet);
     assert_eq!(w2.color, ColorChoice::Never);
     assert_eq!(w2.request.with_bdeps, Some(false));
@@ -144,7 +161,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
     let w4 = replay_weave_defaults(&b4, &cfg, false);
     assert_eq!(w4.exec.jobs, 1);
     assert_eq!(w4.exec.load_average, None);
-    assert!(!w4.ask && !w4.request.getbinpkg);
+    assert!(!w4.ask && !w4.request.getbinpkg && !w4.tree);
     assert_eq!(w4.verbosity, Verbosity::Normal);
     assert_eq!(w4.color, ColorChoice::Auto);
 }
@@ -473,4 +490,51 @@ fn exclude_include_and_live_filters_inherit_with_portage_prepend_order() {
     b_prune_ign.explicit.ignore_default_opts = true;
     let p_ign = replay_prune_defaults(&b_prune_ign, &cfg, false);
     assert_eq!(p_ign.request.exclude, ["app-misc/cli-keep"]);
+}
+
+#[test]
+fn tree_flag_inherits_from_default_opts_with_cli_precedence_and_replay() {
+    for (raw, expected) in [
+        ("-t", true),
+        ("-uDNt", true),
+        ("--tree", true),
+        ("--tree=y", true),
+        ("--tree y", true),
+        ("--tree=n", false),
+        ("--tree n", false),
+        ("-t --tree=n", false),
+        ("--tree=n -t", true),
+    ] {
+        let cfg = cfg_with(raw);
+        let r = replay_resolve_defaults(&base_resolve(), &cfg);
+        assert_eq!(r.tree, expected, "resolve {raw:?}");
+        let w = replay_weave_defaults(&base_weave(), &cfg, false);
+        assert_eq!(w.tree, expected, "weave {raw:?}");
+    }
+
+    // Explicit CLI `--tree=n` overrides `EMERGE_DEFAULT_OPTS="-t"`, and CLI `-t` overrides `--tree=n`.
+    let mut r_cli_off = base_resolve();
+    r_cli_off.explicit.tree = true;
+    assert!(!replay_resolve_defaults(&r_cli_off, &cfg_with("-t")).tree);
+
+    let mut r_cli_on = base_resolve();
+    r_cli_on.tree = true;
+    r_cli_on.explicit.tree = true;
+    assert!(replay_resolve_defaults(&r_cli_on, &cfg_with("--tree=n")).tree);
+
+    let mut w_cli_on = base_weave();
+    w_cli_on.tree = true;
+    w_cli_on.explicit.tree = true;
+    assert!(replay_weave_defaults(&w_cli_on, &cfg_with("--tree=n"), false).tree);
+
+    // `--ignore-default-opts` suppresses inherited `-t`/`--tree`.
+    let mut r_ign = base_resolve();
+    r_ign.explicit.ignore_default_opts = true;
+    assert!(!replay_resolve_defaults(&r_ign, &cfg_with("-t")).tree);
+
+    // Idempotent replay against untouched pristine baseline resets `tree` when removed from make.conf.
+    let baseline = base_resolve();
+    let pass1 = replay_resolve_defaults(&baseline, &cfg_with("--tree"));
+    let pass2 = replay_resolve_defaults(&baseline, &cfg_with("--verbose"));
+    assert!(pass1.tree && !pass2.tree);
 }

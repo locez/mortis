@@ -4,10 +4,16 @@
 
 #[path = "flag_help.rs"]
 mod help;
+#[path = "flag_tables.rs"]
+mod tables;
 
 #[cfg(test)]
 pub(crate) use help::render_help;
 pub(crate) use help::render_help_with;
+pub(crate) use tables::{
+    AUTOUNMASK_CONTINUE_VALUES, BOOL_YN_VALUES, COLOR_VALUES, MERGE_VALUES, SHELL_VALUES,
+    SOLVER_VALUES, SUBCOMMANDS,
+};
 
 /// Scope bitmask constants describing which subcommands accept a flag.
 pub(crate) const RESOLVE: u32 = 1 << 0;
@@ -27,8 +33,9 @@ pub(crate) const FILES: u32 = 1 << 12;
 pub(crate) const BELONGS: u32 = 1 << 13;
 pub(crate) const USE: u32 = 1 << 14;
 pub(crate) const DOCTOR: u32 = 1 << 15;
+pub(crate) const DEPS: u32 = 1 << 16;
 
-pub(crate) const QUERY: u32 = SEARCH | WHY | SHOW;
+pub(crate) const QUERY: u32 = SEARCH | WHY | SHOW | DEPS;
 pub(crate) const SOLVER: u32 = RESOLVE | WEAVE | UPGRADE | FETCH;
 pub(crate) const EXEC: u32 = WEAVE | UPGRADE;
 pub(crate) const ALL_OUTPUT: u32 =
@@ -56,6 +63,8 @@ pub(crate) enum HelpTopic {
     Search,
     /// `mortis why --help`
     Why,
+    /// `mortis deps --help`
+    Deps,
     /// `mortis show --help`
     Show,
     /// `mortis files --help`
@@ -83,6 +92,7 @@ impl HelpTopic {
             Self::Sync => SYNC,
             Self::Search => SEARCH,
             Self::Why => WHY,
+            Self::Deps => DEPS,
             Self::Show => SHOW,
             Self::Files => FILES,
             Self::Belongs => BELONGS,
@@ -119,7 +129,7 @@ pub(crate) enum ValueKind {
     Dir,
     /// File path (shell completes files).
     File,
-    /// Positive integer (`>= 1`).
+    /// Non-negative or positive integer (e.g. `--depth`, `--fetch-jobs`).
     Num,
     /// Optional positive integer (`-j [N]` / `--jobs[=N]`, omitted = CPU count).
     OptNum,
@@ -165,20 +175,6 @@ pub(crate) struct FlagSpec {
     pub(crate) tier: FlagTier,
     /// One-line description.
     pub(crate) help: &'static str,
-}
-
-const fn sub(
-    name: &'static str,
-    topic: HelpTopic,
-    usage: &'static str,
-    help: &'static str,
-) -> SubcommandSpec {
-    SubcommandSpec {
-        name,
-        topic,
-        usage,
-        help,
-    }
 }
 
 const fn flag(
@@ -269,135 +265,6 @@ const fn dir_flag(long: &'static str, scopes: u32, help: &'static str) -> FlagSp
         help,
     )
 }
-
-/// All public subcommands (order preserved in top-level `--help`).
-pub(crate) const SUBCOMMANDS: &[SubcommandSpec] = &[
-    sub(
-        "upgrade",
-        HelpTopic::Upgrade,
-        "upgrade [OPTIONS] [targets...]",
-        "Shorthand for `weave -uDN` (default target: @world)",
-    ),
-    sub(
-        "weave",
-        HelpTopic::Weave,
-        "weave [OPTIONS] <targets...>",
-        "Resolve, prefetch, parallel-build, and serially merge",
-    ),
-    sub(
-        "prune",
-        HelpTopic::Prune,
-        "prune [OPTIONS] [targets...]",
-        "Safely remove unused packages (-c/--depclean)",
-    ),
-    sub(
-        "resolve",
-        HelpTopic::Resolve,
-        "resolve [OPTIONS] <targets...>",
-        "Resolve dependencies natively (read-only plan)",
-    ),
-    sub(
-        "fetch",
-        HelpTopic::Fetch,
-        "fetch [OPTIONS] <targets...>",
-        "Concurrently prefetch distfiles and remote binpkgs",
-    ),
-    sub(
-        "sync",
-        HelpTopic::Sync,
-        "sync [OPTIONS] [repos...]",
-        "Synchronize configured ebuild repositories in parallel",
-    ),
-    sub(
-        "search",
-        HelpTopic::Search,
-        "search [OPTIONS] [query...]",
-        "Search packages by name and description (-s/-S/-I)",
-    ),
-    sub(
-        "why",
-        HelpTopic::Why,
-        "why [OPTIONS] <pkg>",
-        "Trace reverse dependencies keeping an installed package",
-    ),
-    sub(
-        "show",
-        HelpTopic::Show,
-        "show [OPTIONS] <pkg>",
-        "Show versions, slots, binpkgs, and effective USE flags",
-    ),
-    sub(
-        "files",
-        HelpTopic::Files,
-        "files [OPTIONS] <pkg>",
-        "List files owned by an installed package",
-    ),
-    sub(
-        "belongs",
-        HelpTopic::Belongs,
-        "belongs [OPTIONS] <path...>",
-        "Find which installed package owns a file",
-    ),
-    sub(
-        "use",
-        HelpTopic::Use,
-        "use [OPTIONS] <flag>",
-        "Describe a USE flag from profiles/use.desc",
-    ),
-    sub(
-        "doctor",
-        HelpTopic::Doctor,
-        "doctor [OPTIONS]",
-        "Audit obsolete package.* rules, orphans, preserved libs, and configs",
-    ),
-    sub(
-        "completions",
-        HelpTopic::Completions,
-        "completions <fish|zsh|bash>",
-        "Print shell completion script for fish, zsh, or bash",
-    ),
-];
-
-/// Supported values for `mortis completions <shell>`.
-pub(crate) const SHELL_VALUES: &[(&str, &str)] = &[
-    ("bash", "GNU Bash completion script"),
-    ("fish", "Fish shell completion script"),
-    ("zsh", "Zsh completion script (#compdef)"),
-];
-
-/// Supported values for `--solver`.
-pub(crate) const SOLVER_VALUES: &[(&str, &str)] = &[
-    ("native", "Pure-Rust resolvo solver (default)"),
-    ("portage", "Embedded Portage Python API probe"),
-];
-
-/// Supported values for `--merge`.
-pub(crate) const MERGE_VALUES: &[(&str, &str)] = &[
-    ("native", "Pure-Rust mortis-merge engine (default)"),
-    ("portage", "Persistent Portage Python daemon"),
-];
-
-/// Supported values for `--color`.
-pub(crate) const COLOR_VALUES: &[(&str, &str)] = &[
-    ("auto", "Enable color on TTY (default)"),
-    ("y", "Always enable ANSI colors"),
-    ("n", "Disable ANSI colors"),
-    ("always", "Always enable ANSI colors"),
-    ("never", "Disable ANSI colors"),
-];
-
-/// Supported values for `ValueKind::BoolYn` / `OptBoolYn`.
-pub(crate) const BOOL_YN_VALUES: &[(&str, &str)] = &[("y", "Enable"), ("n", "Disable")];
-
-/// Supported values for `--autounmask-continue[=y|n|auto]`.
-pub(crate) const AUTOUNMASK_CONTINUE_VALUES: &[(&str, &str)] = &[
-    ("y", "Continue after writing config changes"),
-    ("n", "Stop after writing config changes"),
-    (
-        "auto",
-        "Continue when --ask is active, stop otherwise (default)",
-    ),
-];
 
 use FlagTier::{Advanced as Adv, Common as Com};
 
@@ -517,6 +384,27 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER,
         Com,
         "Do not add targets to @selected",
+    ),
+    opt_yn(
+        Some('t'),
+        "tree",
+        RESOLVE | EXEC,
+        Com,
+        "Display dependency plan as an indented tree",
+    ),
+    bare(
+        None,
+        "resume",
+        EXEC,
+        Com,
+        "Resume the last interrupted weave/upgrade from /var/cache/edb/mtimedb",
+    ),
+    bare(
+        None,
+        "skipfirst",
+        EXEC,
+        Com,
+        "With --resume, skip the first remaining package and its dependents",
     ),
     bare(
         Some('f'),
@@ -647,6 +535,30 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SEARCH,
         Com,
         "Compact single-line-per-package output",
+    ),
+    // --- Why & deps common options ---
+    bare(
+        Some('a'),
+        "all",
+        WHY,
+        Com,
+        "Search all repository packages, not just installed VDB",
+    ),
+    flag(
+        Some('d'),
+        "depth",
+        Some(" <N>"),
+        ValueKind::Num,
+        DEPS,
+        Com,
+        "Maximum dependency tree depth (0 = root only)",
+    ),
+    opt_yn(
+        None,
+        "with-bdeps",
+        DEPS,
+        Com,
+        "Include build-time dependencies (BDEPEND/DEPEND)",
     ),
     // --- Shared display / output options ---
     opt_yn(
@@ -897,7 +809,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         "repo-override",
         Some(" <NAME>=<PATH>"),
         ValueKind::RepoOverride,
-        SOLVER | FETCH_OWNED | SEARCH | SHOW | SYNC | USE | DOCTOR,
+        SOLVER | FETCH_OWNED | QUERY | SYNC | USE | DOCTOR,
         Adv,
         "Override repository path (repeatable)",
     ),

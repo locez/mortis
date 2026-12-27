@@ -5,6 +5,7 @@
 //! and maps results to exit status. No globals.
 
 mod args;
+mod cmd_deps;
 mod cmd_doctor;
 mod cmd_files;
 mod cmd_prune;
@@ -21,6 +22,7 @@ mod prompt;
 mod prune_out;
 mod query;
 mod resolve_out;
+mod resume;
 mod spinner;
 mod startup;
 mod sync;
@@ -83,7 +85,13 @@ fn main() -> ExitCode {
         }
         Ok(Command::Weave(args)) => {
             let (json_err, color) = (args.output != Output::Human, args.color);
-            cmd_weave::weave_cmd(args).unwrap_or_else(|err| report_error(&err, json_err, color))
+            let res = if args.resume {
+                let cfg = solver_config(&args.paths);
+                resume::run_resume_weave(args, cfg)
+            } else {
+                cmd_weave::weave_cmd(args)
+            };
+            res.unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Prune(args)) => {
             let (json_err, color) = (args.output != Output::Human, args.color);
@@ -102,6 +110,11 @@ fn main() -> ExitCode {
             let (json_err, color) = (args.json, args.color);
             let cfg = solver_config(&args.paths);
             query::run_why(args, cfg).unwrap_or_else(|err| report_error(&err, json_err, color))
+        }
+        Ok(Command::Deps(args)) => {
+            let (json_err, color) = (args.json, args.color);
+            let cfg = solver_config(&args.paths);
+            cmd_deps::run_deps(args, cfg).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Show(args)) => {
             let (json_err, color) = (args.json, args.color);

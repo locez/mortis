@@ -10,12 +10,34 @@ use mortis_store::fuzzy::suggest;
 
 use crate::args::prune::UNMERGE_REFUSED;
 use crate::args::{
-    Command, NativePaths, Verbosity, apply_verbosity_token, match_verbosity_token, parse_color,
-    parse_repo_override,
+    Command, NativePaths, Verbosity, apply_verbosity_token, match_verbosity_token, opt_yes_no,
+    parse_color, parse_repo_override,
 };
 use crate::default_opts::ExplicitFlags;
 use crate::flag_spec::{HelpTopic, SUBCOMMANDS};
 use crate::output::ColorChoice;
+
+/// `mortis deps [OPTIONS] <pkg>` options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Stage 3 (ui-why-deps) consumes all fields.
+pub(crate) struct DepsArgs {
+    /// Explicit path and repository overrides (`--config-root`, `--root`, `--repo-override`).
+    pub(crate) paths: NativePaths,
+    /// Target package atom or bare name.
+    pub(crate) target: String,
+    /// Maximum dependency tree depth (`-d` / `--depth <N>`, `None` = unlimited).
+    pub(crate) max_depth: Option<usize>,
+    /// Include build-time dependencies (`--with-bdeps[=y|n]`).
+    pub(crate) with_bdeps: bool,
+    /// Emit structured JSON on stdout (`--json`).
+    pub(crate) json: bool,
+    /// Human output verbosity (`-q` / normal / `-v`).
+    pub(crate) verbosity: Verbosity,
+    /// Terminal color preference.
+    pub(crate) color: ColorChoice,
+    /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
+    pub(crate) explicit: ExplicitFlags,
+}
 
 /// `mortis files [OPTIONS] <pkg>` options (VDB-only).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +207,88 @@ fn parse_common_query(
         }
     }
     Ok(CommonParse::Ready(opts, values))
+}
+
+pub(crate) fn parse_deps(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut paths = NativePaths::default();
+    let mut target = None;
+    let mut max_depth = None;
+    let mut with_bdeps = false;
+    let mut json = false;
+    let mut verbosity = Verbosity::Normal;
+    let mut color = ColorChoice::Auto;
+    let mut explicit = ExplicitFlags::default();
+
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Short('h') | Long("help") => {
+                return Ok(Command::Help(Some(HelpTopic::Deps), color));
+            }
+            Short('V') | Long("version") => return Ok(Command::Version),
+            Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
+            Short('d') | Long("depth") => {
+                let raw = parser.value()?;
+                let text = raw
+                    .to_str()
+                    .ok_or_else(|| lexopt::Error::from("--depth must be a non-negative integer"))?;
+                let n = text.parse::<usize>().map_err(|_| {
+                    lexopt::Error::from(format!(
+                        "invalid value '{text}' for --depth: expected a non-negative integer"
+                    ))
+                })?;
+                max_depth = Some(n);
+            }
+            Long("with-bdeps") => {
+                with_bdeps = opt_yes_no(&mut parser, "with-bdeps")?;
+                explicit.with_bdeps = true;
+            }
+            Long("json") => json = true,
+            Long("ignore-default-opts") => explicit.ignore_default_opts = true,
+            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
+            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("repo-override") => {
+                paths
+                    .repo_overrides
+                    .push(parse_repo_override(parser.value()?)?);
+            }
+            Long("color") => {
+                color = parse_color(&parser.value()?)?;
+                explicit.color = true;
+            }
+            Value(val) if target.is_none() => {
+                let s = val
+                    .into_string()
+                    .map_err(|_| lexopt::Error::from("target must be valid UTF-8"))?;
+                if s.is_empty() {
+                    return Err("missing package target (e.g. `mortis deps ripgrep`)".into());
+                }
+                target = Some(s);
+            }
+            other => match match_verbosity_token(&other) {
+                Some(tok) => apply_verbosity_token(
+                    tok,
+                    &mut parser,
+                    &mut verbosity,
+                    &mut explicit.verbosity,
+                )?,
+                None => return Err(other.unexpected()),
+            },
+        }
+    }
+
+    let Some(target) = target else {
+        return Err("missing package target (e.g. `mortis deps ripgrep`)".into());
+    };
+    Ok(Command::Deps(DepsArgs {
+        paths,
+        target,
+        max_depth,
+        with_bdeps,
+        json,
+        verbosity,
+        color,
+        explicit,
+    }))
 }
 
 pub(crate) fn parse_files(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {

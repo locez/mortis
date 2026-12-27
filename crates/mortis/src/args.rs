@@ -28,7 +28,8 @@ pub(crate) mod query;
 pub(crate) mod sync;
 
 pub(crate) use extra::{
-    BelongsArgs, DoctorArgs, FilesArgs, Shell, UseArgs, push_filter_atoms, sniff_color_choice,
+    BelongsArgs, DepsArgs, DoctorArgs, FilesArgs, Shell, UseArgs, push_filter_atoms,
+    sniff_color_choice,
 };
 pub(crate) use fetch::has_fetchonly_flag_str;
 pub(crate) use prune::{
@@ -183,6 +184,9 @@ pub(crate) struct ResolveArgs {
     pub(crate) color: ColorChoice,
     /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
     pub(crate) no_hooks: bool,
+    /// Display dependency plan as an indented tree (`-t` / `--tree[=y|n]`).
+    #[allow(dead_code)]
+    pub(crate) tree: bool,
 }
 
 /// `mortis weave` / `mortis upgrade` options.
@@ -216,6 +220,14 @@ pub(crate) struct WeaveArgs {
     pub(crate) no_hooks: bool,
     /// Sync configured repositories before resolving (`mortis upgrade --sync`).
     pub(crate) sync: bool,
+    /// Display dependency plan as an indented tree (`-t` / `--tree[=y|n]`).
+    #[allow(dead_code)]
+    pub(crate) tree: bool,
+    /// Resume the last interrupted weave/upgrade from `/var/cache/edb/mtimedb` (`--resume`).
+    pub(crate) resume: bool,
+    /// With `--resume`, skip the first remaining package and its dependents (`--skipfirst`).
+    #[allow(dead_code)]
+    pub(crate) skipfirst: bool,
 }
 
 /// Parsed command.
@@ -237,6 +249,8 @@ pub(crate) enum Command {
     Search(SearchArgs),
     /// `mortis why <pkg>`
     Why(WhyArgs),
+    /// `mortis deps <pkg>`
+    Deps(DepsArgs),
     /// `mortis show <pkg>`
     Show(ShowArgs),
     /// `mortis files <pkg>`
@@ -468,6 +482,9 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     if first == "why" {
         return query::parse_why(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
+    if first == "deps" {
+        return extra::parse_deps(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
     if first == "show" {
         return query::parse_show(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
@@ -532,6 +549,7 @@ fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 verbosity: r.verbosity,
                 color: r.color,
                 no_hooks: r.no_hooks,
+                tree: r.tree,
             }))
         }
     }
@@ -580,6 +598,9 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
                 autounmask: r.autounmask,
                 no_hooks: r.no_hooks,
                 sync: r.sync,
+                tree: r.tree,
+                resume: r.resume,
+                skipfirst: r.skipfirst,
             }))
         }
     }
@@ -607,6 +628,9 @@ pub(crate) struct ParsedSolver {
     pub(crate) autounmask: AutounmaskOptions,
     pub(crate) no_hooks: bool,
     pub(crate) sync: bool,
+    pub(crate) tree: bool,
+    pub(crate) resume: bool,
+    pub(crate) skipfirst: bool,
 }
 
 pub(crate) enum SolverParse {
@@ -630,6 +654,9 @@ pub(crate) fn parse_solver_tokens(
     let mut autounmask = AutounmaskOptions::default();
     let mut no_hooks = false;
     let mut sync = false;
+    let mut tree = false;
+    let mut resume = false;
+    let mut skipfirst = false;
     if started_as_upgrade {
         req.update = true;
         req.deep = true;
@@ -792,6 +819,16 @@ pub(crate) fn parse_solver_tokens(
                 if mode == SolverMode::NativeFetch && !started_as_weave => {}
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
             Long("no-hooks") => no_hooks = true,
+            Short('t') if mode == SolverMode::Resolve || started_as_weave => {
+                tree = true;
+                explicit.tree = true;
+            }
+            Long("tree") if mode == SolverMode::Resolve || started_as_weave => {
+                tree = opt_yes_no(&mut parser, "tree")?;
+                explicit.tree = true;
+            }
+            Long("resume") if started_as_weave => resume = true,
+            Long("skipfirst") if started_as_weave => skipfirst = true,
             Long("sync") if is_weave && started_as_upgrade => sync = true,
             Long("autounmask-write") if started_as_weave => {
                 autounmask.write = opt_yes_no(&mut parser, "autounmask-write")?;
@@ -890,7 +927,13 @@ pub(crate) fn parse_solver_tokens(
             },
         }
     }
-    if req.targets.is_empty() {
+    if skipfirst && !resume {
+        return Err("--skipfirst requires --resume".into());
+    }
+    if resume && !req.targets.is_empty() {
+        return Err("--resume does not accept package targets".into());
+    }
+    if req.targets.is_empty() && !resume {
         if started_as_upgrade {
             req.targets.push("@world".to_owned());
         } else {
@@ -914,9 +957,15 @@ pub(crate) fn parse_solver_tokens(
         autounmask,
         no_hooks,
         sync,
+        tree,
+        resume,
+        skipfirst,
     })))
 }
 
 #[cfg(test)]
 #[path = "args_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "args_tests_extra.rs"]
+mod tests_extra;

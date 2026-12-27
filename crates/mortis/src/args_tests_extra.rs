@@ -1,0 +1,303 @@
+//! Unit tests for `mortis deps`, `mortis why -a`/`--all`, `-t`/`--tree[=y|n]`,
+//! and `--resume`/`--skipfirst` CLI parsing and help metadata.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use crate::args::{Command, CommandKind, Output, Verbosity, parse};
+use crate::flag_spec::{HelpTopic, render_help};
+use crate::output::ColorChoice;
+
+fn parse_tokens(tokens: &[&str]) -> Result<Command, String> {
+    parse(tokens.iter().map(OsString::from)).map_err(|e| e.to_string())
+}
+
+fn parse_line(line: &str) -> Result<Command, String> {
+    parse(line.split_whitespace().map(OsString::from)).map_err(|e| e.to_string())
+}
+
+#[test]
+fn deps_subcommand_parses_options_and_validates_depth() {
+    let Command::Deps(d0) = parse_line("deps ripgrep").unwrap() else {
+        panic!("expected Deps");
+    };
+    assert_eq!(d0.target, "ripgrep");
+    assert_eq!(d0.max_depth, None);
+    assert!(!d0.with_bdeps && !d0.json && !d0.explicit.with_bdeps);
+    assert_eq!(d0.verbosity, Verbosity::Normal);
+    assert_eq!(d0.color, ColorChoice::Auto);
+
+    let Command::Deps(d1) = parse_line(
+        "deps -d 2 --with-bdeps --json -v --color=n --root /mnt --config-root /cr \
+         --repo-override gentoo=/g --repo-override ov=/o --ignore-default-opts sys-apps/ripgrep",
+    )
+    .unwrap() else {
+        panic!("expected Deps");
+    };
+    assert_eq!(d1.target, "sys-apps/ripgrep");
+    assert_eq!(d1.max_depth, Some(2));
+    assert!(d1.with_bdeps && d1.explicit.with_bdeps && d1.json && d1.explicit.ignore_default_opts);
+    assert_eq!(d1.verbosity, Verbosity::Verbose);
+    assert_eq!(d1.color, ColorChoice::Never);
+    assert_eq!(d1.paths.root.as_deref(), Some("/mnt".as_ref()));
+    assert_eq!(d1.paths.config_root.as_deref(), Some("/cr".as_ref()));
+    assert_eq!(
+        d1.paths.repo_overrides,
+        [
+            ("gentoo".into(), PathBuf::from("/g")),
+            ("ov".into(), PathBuf::from("/o")),
+        ]
+    );
+
+    // Depth 0 and attached forms plus explicit `--with-bdeps=y|n`.
+    for (line, depth, bdeps) in [
+        ("deps -d 0 pkg", Some(0), false),
+        ("deps -d0 pkg", Some(0), false),
+        ("deps --depth=0 pkg", Some(0), false),
+        ("deps --depth 5 --with-bdeps=y pkg", Some(5), true),
+        ("deps --with-bdeps=n pkg", None, false),
+    ] {
+        let Command::Deps(d) = parse_line(line).unwrap() else {
+            panic!("expected Deps for {line:?}");
+        };
+        assert_eq!(d.max_depth, depth, "{line:?}");
+        assert_eq!(d.with_bdeps, bdeps, "{line:?}");
+        assert_eq!(d.target, "pkg", "{line:?}");
+    }
+
+    assert_eq!(
+        parse_line("deps -h").unwrap(),
+        Command::Help(Some(HelpTopic::Deps), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("deps --help --color=never").unwrap(),
+        Command::Help(Some(HelpTopic::Deps), ColorChoice::Never)
+    );
+    assert_eq!(parse_line("deps -V").unwrap(), Command::Version);
+
+    for (argv, needle) in [
+        (vec!["deps"], "missing package target"),
+        (vec!["deps", "-d", "2"], "missing package target"),
+        (vec!["deps", ""], "missing package target"),
+        (vec!["deps", "a", "b"], "unexpected"),
+        (vec!["deps", "-d", "-1", "pkg"], "non-negative integer"),
+        (vec!["deps", "--depth=-2", "pkg"], "non-negative integer"),
+        (
+            vec!["deps", "--depth", "abc", "pkg"],
+            "non-negative integer",
+        ),
+        (vec!["deps", "--depth=", "pkg"], "non-negative integer"),
+        (vec!["deps", "--with-bdeps=maybe", "pkg"], "expected y or n"),
+        (vec!["deps", "-C", "pkg"], "intentionally omitted"),
+    ] {
+        let err = parse_tokens(&argv).unwrap_err();
+        assert!(err.contains(needle), "{argv:?}: {err}");
+    }
+}
+
+#[test]
+fn why_all_flag_and_repo_override_parse_cleanly() {
+    let Command::Why(w0) = parse_line("why pcre2").unwrap() else {
+        panic!("expected Why");
+    };
+    assert!(!w0.all_packages && w0.paths.repo_overrides.is_empty());
+
+    let Command::Why(w1) = parse_line("why -a pcre2").unwrap() else {
+        panic!("expected Why");
+    };
+    assert!(w1.all_packages && w1.target == "pcre2");
+
+    let Command::Why(w2) = parse_line(
+        "why --all -v --json --repo-override gentoo=/g --repo-override local=/l dev-libs/pcre2",
+    )
+    .unwrap() else {
+        panic!("expected Why");
+    };
+    assert!(w2.all_packages && w2.json && w2.verbosity == Verbosity::Verbose);
+    assert_eq!(w2.target, "dev-libs/pcre2");
+    assert_eq!(
+        w2.paths.repo_overrides,
+        [
+            ("gentoo".into(), PathBuf::from("/g")),
+            ("local".into(), PathBuf::from("/l")),
+        ]
+    );
+
+    assert!(
+        parse_line("why -a")
+            .unwrap_err()
+            .contains("missing package target")
+    );
+    assert!(
+        parse_line("why --repo-override badspec pcre2")
+            .unwrap_err()
+            .contains("<name>=<path>")
+    );
+}
+
+#[test]
+fn tree_flag_parses_across_resolve_weave_upgrade_and_top_level() {
+    for (line, expected_tree) in [
+        ("resolve -t @world", true),
+        ("resolve --tree @world", true),
+        ("resolve --tree=y @world", true),
+        ("resolve --tree=n @world", false),
+    ] {
+        let Command::Resolve(r) = parse_line(line).unwrap() else {
+            panic!("expected Resolve for {line:?}");
+        };
+        assert_eq!(r.tree, expected_tree, "{line:?}");
+        assert!(r.explicit.tree, "{line:?}");
+    }
+
+    for (line, expected_tree, expected_kind) in [
+        ("weave -t @world", true, CommandKind::Weave),
+        ("weave --tree @world", true, CommandKind::Weave),
+        ("weave --tree=y @world", true, CommandKind::Weave),
+        ("weave --tree=n @world", false, CommandKind::Weave),
+        ("weave --dry-run -- -uDNt @world", true, CommandKind::Weave),
+        ("upgrade -t", true, CommandKind::Upgrade),
+        ("upgrade --tree=n", false, CommandKind::Upgrade),
+        ("-pvuDNt @world", true, CommandKind::Weave),
+        ("--tree @world", true, CommandKind::Weave),
+        ("--tree=n @world", false, CommandKind::Weave),
+    ] {
+        let Command::Weave(w) = parse_line(line).unwrap() else {
+            panic!("expected Weave for {line:?}");
+        };
+        assert_eq!(w.tree, expected_tree, "{line:?}");
+        assert!(w.explicit.tree, "{line:?}");
+        assert_eq!(w.invoked_as, expected_kind, "{line:?}");
+    }
+
+    // Default without -t/--tree keeps `tree == false` and `explicit.tree == false`.
+    let Command::Resolve(r_def) = parse_line("resolve @world").unwrap() else {
+        panic!("expected Resolve");
+    };
+    assert!(!r_def.tree && !r_def.explicit.tree);
+
+    let Command::Weave(w_def) = parse_line("upgrade").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert!(!w_def.tree && !w_def.explicit.tree);
+
+    // Rejected on fetch/prune and invalid values error cleanly.
+    for bad in [
+        "fetch -t @world",
+        "fetch --tree @world",
+        "prune -t",
+        "resolve --tree=maybe @world",
+        "weave --tree=maybe @world",
+    ] {
+        assert!(parse_line(bad).is_err(), "{bad:?} should fail");
+    }
+}
+
+#[test]
+fn resume_and_skipfirst_parse_and_validate_combinations() {
+    for (line, kind, skip) in [
+        ("--resume", CommandKind::Weave, false),
+        ("--resume --skipfirst", CommandKind::Weave, true),
+        ("weave --resume", CommandKind::Weave, false),
+        ("weave --resume --skipfirst", CommandKind::Weave, true),
+        ("upgrade --resume", CommandKind::Upgrade, false),
+        ("upgrade --resume --skipfirst", CommandKind::Upgrade, true),
+    ] {
+        let Command::Weave(w) = parse_line(line).unwrap() else {
+            panic!("expected Weave for {line:?}");
+        };
+        assert!(w.resume, "{line:?}");
+        assert_eq!(w.skipfirst, skip, "{line:?}");
+        assert_eq!(w.invoked_as, kind, "{line:?}");
+        assert!(
+            w.request.targets.is_empty(),
+            "must not inject targets: {line:?}"
+        );
+    }
+
+    // Modifiers (`-p`, `-a`, `-t`, `--json`, `-j`) compose cleanly with `--resume`.
+    let Command::Weave(wp) = parse_line("--resume -pa -t --json -j4").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert!(wp.resume && wp.pretend && !wp.ask && wp.tree && wp.output == Output::Json);
+    assert_eq!(wp.exec.jobs, 4);
+
+    // `--config-root /tmp/--resume` must NOT falsely enable resume mode.
+    let Command::Weave(wc) = parse_line("--config-root /tmp/--resume -pv @world").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert!(!wc.resume && wc.pretend && wc.request.targets == ["@world"]);
+
+    // Validation errors.
+    for (line, needle) in [
+        ("--skipfirst", "--skipfirst requires --resume"),
+        ("weave --skipfirst", "--skipfirst requires --resume"),
+        ("weave --skipfirst @world", "--skipfirst requires --resume"),
+        ("upgrade --skipfirst", "--skipfirst requires --resume"),
+        (
+            "--resume @world",
+            "--resume does not accept package targets",
+        ),
+        (
+            "weave --resume app-misc/foo",
+            "--resume does not accept package targets",
+        ),
+        (
+            "upgrade --resume @world",
+            "--resume does not accept package targets",
+        ),
+        (
+            "weave --resume -- @world",
+            "--resume does not accept package targets",
+        ),
+        ("--resume -a --json", "--ask cannot be combined"),
+    ] {
+        let err = parse_line(line).unwrap_err();
+        assert!(err.contains(needle), "{line:?}: {err}");
+    }
+
+    // Rejected on non-exec commands and never routed to standalone `--sync`.
+    for bad in [
+        "resolve --resume @world",
+        "resolve --skipfirst @world",
+        "fetch --resume @world",
+        "--sync --resume",
+        "--sync --skipfirst",
+        "--sync -t",
+        "--sync --tree",
+    ] {
+        assert!(parse_line(bad).is_err(), "{bad:?} should fail");
+    }
+}
+
+#[test]
+fn help_rendering_includes_deps_why_all_tree_and_resume() {
+    let top = render_help(None);
+    assert!(top.contains("deps"), "{top}");
+    assert!(top.contains("--resume [--skipfirst]"), "{top}");
+
+    let deps_h = render_help(Some(HelpTopic::Deps));
+    assert!(
+        deps_h.contains("Usage: mortis deps [OPTIONS] <pkg>"),
+        "{deps_h}"
+    );
+    assert!(deps_h.contains("-d, --depth <N>"), "{deps_h}");
+    assert!(deps_h.contains("--with-bdeps[=y|n]"), "{deps_h}");
+    assert!(deps_h.contains("--repo-override"), "{deps_h}");
+
+    let why_h = render_help(Some(HelpTopic::Why));
+    assert!(why_h.contains("-a, --all"), "{why_h}");
+    assert!(why_h.contains("--repo-override"), "{why_h}");
+
+    let res_h = render_help(Some(HelpTopic::Resolve));
+    assert!(res_h.contains("-t, --tree[=y|n]"), "{res_h}");
+    assert!(!res_h.contains("--resume"), "{res_h}");
+    assert!(!res_h.contains("--skipfirst"), "{res_h}");
+
+    for topic in [HelpTopic::Weave, HelpTopic::Upgrade] {
+        let h = render_help(Some(topic));
+        assert!(h.contains("-t, --tree[=y|n]"), "{h}");
+        assert!(h.contains("--resume"), "{h}");
+        assert!(h.contains("--skipfirst"), "{h}");
+    }
+}

@@ -129,8 +129,12 @@ fn render_top_level(out: &mut String, style: Style) {
             "-s / -S / -I <query>",
             "Search names / descriptions / installed VDB",
         ),
+        (
+            "--resume [--skipfirst]",
+            "Resume last interrupted weave/upgrade",
+        ),
     ] {
-        let pad = " ".repeat(21usize.saturating_sub(cmd.len()));
+        let pad = " ".repeat(22usize.saturating_sub(cmd.len()));
         let _ = writeln!(out, "  {}{pad}  {desc}", style.paint("36", cmd));
     }
     let _ = writeln!(

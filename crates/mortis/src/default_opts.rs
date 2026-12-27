@@ -73,6 +73,8 @@ pub(crate) struct ExplicitFlags {
     pub(crate) autounmask_continue: bool,
     /// `--autounmask-license[=y|n]`
     pub(crate) autounmask_license: bool,
+    /// `-t` / `--tree[=y|n]`
+    pub(crate) tree: bool,
 }
 
 /// Shell-quote-aware tokenization of an `EMERGE_DEFAULT_OPTS` string.
@@ -196,6 +198,7 @@ pub(crate) fn apply_display_defaults(
         exec: None,
         autounmask: None,
         ask: None,
+        tree: None,
         verbosity: Some(verbosity),
         color: Some(color),
     };
@@ -221,6 +224,7 @@ pub(crate) fn apply_deselect_defaults(config: &PortageConfig, args: &mut Deselec
         exec: None,
         autounmask: None,
         ask: Some(&mut args.ask),
+        tree: None,
         verbosity: Some(&mut args.verbosity),
         color: Some(&mut args.color),
     };
@@ -248,6 +252,7 @@ pub(crate) fn replay_weave_defaults(
             exec: Some(&mut out.exec),
             autounmask: Some(&mut out.autounmask),
             ask: Some(&mut out.ask),
+            tree: Some(&mut out.tree),
             verbosity: Some(&mut out.verbosity),
             color: Some(&mut out.color),
         };
@@ -293,6 +298,7 @@ pub(crate) fn replay_prune_defaults(
             exec: Some(&mut tmp_exec),
             autounmask: None,
             ask: Some(&mut out.ask),
+            tree: None,
             verbosity: Some(&mut out.verbosity),
             color: Some(&mut out.color),
         };
@@ -330,19 +336,25 @@ pub(crate) fn replay_resolve_defaults(
     config: &PortageConfig,
 ) -> ResolveArgs {
     let mut out = baseline.clone();
-    (out.request, out.verbosity, out.color) = replay_solver_defaults(
-        &baseline.request,
-        baseline.verbosity,
-        baseline.color,
-        &baseline.explicit,
-        config,
-    );
+    if !out.explicit.ignore_default_opts {
+        let tokens = config_tokens(config);
+        let mut dst = ApplyTargets {
+            req: &mut out.request,
+            exec: None,
+            autounmask: None,
+            ask: None,
+            tree: Some(&mut out.tree),
+            verbosity: Some(&mut out.verbosity),
+            color: Some(&mut out.color),
+        };
+        apply_tokens(&tokens, &mut dst, Output::Human, &out.explicit);
+    }
     out
 }
 
 /// Idempotently replays solver + display defaults from `EMERGE_DEFAULT_OPTS`
 /// onto a fresh clone of a pristine `(ResolveRequest, Verbosity, ColorChoice)`
-/// baseline (`resolve`, native `fetch`).
+/// baseline (native `fetch`).
 pub(crate) fn replay_solver_defaults(
     baseline_req: &ResolveRequest,
     baseline_verbosity: Verbosity,
@@ -360,6 +372,7 @@ pub(crate) fn replay_solver_defaults(
             exec: None,
             autounmask: None,
             ask: None,
+            tree: None,
             verbosity: Some(&mut verbosity),
             color: Some(&mut color),
         };
@@ -373,6 +386,7 @@ struct ApplyTargets<'a> {
     exec: Option<&'a mut ExecOptions>,
     autounmask: Option<&'a mut AutounmaskOptions>,
     ask: Option<&'a mut bool>,
+    tree: Option<&'a mut bool>,
     verbosity: Option<&'a mut Verbosity>,
     color: Option<&'a mut ColorChoice>,
 }
@@ -670,6 +684,14 @@ fn apply_long(
                 *ask_ref = on;
             }
         }
+        "tree" => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx)
+                && let Some(tree_ref) = dst.tree.as_deref_mut()
+                && !explicit.tree
+            {
+                *tree_ref = on;
+            }
+        }
         "verbose" => {
             if let Some(on) = next_opt_bool(inline, tokens, idx)
                 && let Some(verb) = dst.verbosity.as_deref_mut()
@@ -814,6 +836,13 @@ fn apply_short_cluster(
                     *ask_ref = true;
                 }
             }
+            't' => {
+                if let Some(tree_ref) = dst.tree.as_deref_mut()
+                    && !explicit.tree
+                {
+                    *tree_ref = true;
+                }
+            }
             'v' => {
                 if let Some(verb) = dst.verbosity.as_deref_mut()
                     && !explicit.verbosity
@@ -869,7 +898,7 @@ fn apply_short_cluster(
                     ex.load_average = Some(v);
                 }
             }
-            // Harmless Portage display/query flags (`-t`, etc.) are ignored.
+            // Other harmless Portage display/query flags are ignored.
             _ => {}
         }
     }

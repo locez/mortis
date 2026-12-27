@@ -61,13 +61,16 @@ pub(crate) struct SearchArgs {
     pub(crate) explicit: ExplicitFlags,
 }
 
-/// `mortis why <pkg>` options (strictly VDB-only).
+/// `mortis why [OPTIONS] <pkg>` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WhyArgs {
-    /// Explicit path overrides (`--config-root`, `--root`).
+    /// Explicit path and repository overrides (`--config-root`, `--root`, `--repo-override`).
     pub(crate) paths: NativePaths,
     /// Target package atom or bare name.
     pub(crate) target: String,
+    /// Search all repository packages, not just installed VDB (`-a` / `--all`).
+    #[allow(dead_code)]
+    pub(crate) all_packages: bool,
     /// Emit `WhyReport` as JSON on stdout (`--json`).
     pub(crate) json: bool,
     /// Human output verbosity (`-v` includes dependency classes and full chains).
@@ -292,6 +295,7 @@ pub(crate) fn parse_search(
 pub(crate) fn parse_why(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut paths = NativePaths::default();
     let mut target = None;
+    let mut all_packages = false;
     let mut json = false;
     let mut verbosity = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
@@ -304,10 +308,16 @@ pub(crate) fn parse_why(mut parser: lexopt::Parser) -> Result<Command, lexopt::E
             }
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
+            Short('a') | Long("all") => all_packages = true,
             Long("json") => json = true,
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
             Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
             Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("repo-override") => {
+                paths
+                    .repo_overrides
+                    .push(parse_repo_override(parser.value()?)?);
+            }
             Long("color") => {
                 color = parse_color(&parser.value()?)?;
                 explicit.color = true;
@@ -336,6 +346,7 @@ pub(crate) fn parse_why(mut parser: lexopt::Parser) -> Result<Command, lexopt::E
     Ok(Command::Why(WhyArgs {
         paths,
         target,
+        all_packages,
         json,
         verbosity,
         color,
