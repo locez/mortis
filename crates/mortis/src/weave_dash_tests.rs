@@ -596,3 +596,85 @@ fn osc_title_and_progress_emit_on_draw_and_reset_on_clear() {
         "{cleared:?}"
     );
 }
+
+#[test]
+fn weave_bottom_load_row_renders_metrics_thresholds_psi_and_respects_height_cap() {
+    use mortis_exec::{LiveHostLoad, MemSnapshot, PsiSnapshot};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let t0 = Instant::now();
+    let mut s = LiveState::new(8, 4, DashMode::Weave, t0);
+
+    // 1. Calm load: green load, cyan CPU/RAM, PSI omitted when < 1.0%.
+    s.host_load = Some(LiveHostLoad {
+        load_avg: Some((3.42, 2.81, 1.95)),
+        total_cores: 16,
+        cpu_pct: Some(64.4),
+        mem: Some(MemSnapshot {
+            total_bytes: 32 * GIB,
+            available_bytes: 18 * GIB,
+        }),
+        psi: Some(PsiSnapshot {
+            some_avg10: 0.2,
+            full_avg10: 0.0,
+        }),
+    });
+    let plain = dashboard_lines(&s, t0, PLAIN, 120);
+    assert_eq!(plain.len(), 5, "{plain:#?}");
+    assert_eq!(
+        plain[4],
+        "Load     3.42 2.81 1.95 (16c)  |  CPU 64%  |  RAM 14.0/32.0 GiB"
+    );
+    let colored = dashboard_lines(&s, t0, ANSI, 120);
+    assert!(colored[4].contains("\x1b[32m3.42\x1b[0m"), "{}", colored[4]);
+    assert!(!plain[4].contains("PSI"), "{}", plain[4]);
+
+    // 2. Saturated load + high CPU + low RAM + Gate 1 memory PSI (>= 5%) turns bold red.
+    s.host_load = Some(LiveHostLoad {
+        load_avg: Some((19.50, 14.20, 9.10)),
+        total_cores: 16,
+        cpu_pct: Some(98.7),
+        mem: Some(MemSnapshot {
+            total_bytes: 32 * GIB,
+            available_bytes: GIB,
+        }),
+        psi: Some(PsiSnapshot {
+            some_avg10: 12.4,
+            full_avg10: 3.1,
+        }),
+    });
+    let stressed_plain = dashboard_lines(&s, t0, PLAIN, 120);
+    assert_eq!(
+        stressed_plain[4],
+        "Load     19.50 14.20 9.10 (16c)  |  CPU 99%  |  RAM 31.0/32.0 GiB  |  PSI 12.4%"
+    );
+    let stressed_ansi = dashboard_lines(&s, t0, ANSI, 120);
+    assert!(stressed_ansi[4].contains("\x1b[31;1m19.50\x1b[0m"));
+    assert!(stressed_ansi[4].contains("\x1b[33;1mCPU 99%\x1b[0m"));
+    assert!(stressed_ansi[4].contains("\x1b[31;1m31.0/32.0 GiB\x1b[0m"));
+    assert!(stressed_ansi[4].contains("\x1b[31;1mPSI 12.4%\x1b[0m"));
+
+    // 3. Height cap accounts for the bottom Load row without overflowing max_rows.
+    for i in 0..6 {
+        s.apply(
+            &ExecEvent::BuildStarted {
+                cpv: &format!("app-misc/pkg-{i}-1.0"),
+                parallel_jobs: 4,
+                using_jobserver: false,
+            },
+            t0,
+        );
+    }
+    s.max_rows = Some(8);
+    let capped = dashboard_lines(&s, t0, PLAIN, 100);
+    assert_eq!(capped.len(), 8, "{capped:#?}");
+    assert!(capped.last().unwrap().starts_with("Load"), "{capped:#?}");
+    assert!(capped.iter().any(|l| l.contains("+4 more")), "{capped:#?}");
+
+    // 4. Prune and Fetch dashboards never display the weave Load footer.
+    let mut prune = LiveState::new(3, 1, DashMode::Prune, t0);
+    prune.host_load = s.host_load;
+    let prune_lines = dashboard_lines(&prune, t0, PLAIN, 100);
+    assert_eq!(prune_lines.len(), 2, "{prune_lines:#?}");
+    assert!(!prune_lines.iter().any(|l| l.starts_with("Load")));
+}

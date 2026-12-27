@@ -29,9 +29,9 @@ pub use caps::{
     scan_ebuild_checkreqs_memory, strip_jobs_flag,
 };
 pub use probe::{
-    HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PsiSnapshot, TmpdirSnapshot,
-    is_tmpfs_in_mounts, parse_loadavg_1m, parse_meminfo, parse_memory_psi, stderr_terminal_cols,
-    stderr_terminal_rows,
+    CpuStatSample, HostLoadSampler, HostMetrics, HostProbe, LinuxHostProbe, LiveHostLoad,
+    MemSnapshot, PsiSnapshot, TmpdirSnapshot, is_tmpfs_in_mounts, parse_cpu_stat, parse_loadavg,
+    parse_loadavg_1m, parse_meminfo, parse_memory_psi, stderr_terminal_cols, stderr_terminal_rows,
 };
 
 pub(super) const MIB: u64 = 1024 * 1024;

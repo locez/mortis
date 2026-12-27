@@ -5,6 +5,7 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Linux memory PSI snapshot parsed from `/proc/pressure/memory`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,9 +128,143 @@ pub fn parse_meminfo(content: &str) -> Option<MemSnapshot> {
     })
 }
 
+/// Cumulative Linux CPU jiffies parsed from the aggregate `cpu ` line of `/proc/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuStatSample {
+    /// Non-idle jiffies (`user + nice + system + irq + softirq + steal`).
+    pub busy: u64,
+    /// Total jiffies (`busy + idle + iowait`).
+    pub total: u64,
+}
+
+impl CpuStatSample {
+    /// Computes aggregate CPU utilization percentage (`0.0..=100.0`) since `prev`.
+    pub fn pct_since(self, prev: Self) -> Option<f64> {
+        let total_delta = self.total.saturating_sub(prev.total);
+        if total_delta == 0 {
+            return None;
+        }
+        let busy_delta = self.busy.saturating_sub(prev.busy).min(total_delta);
+        Some((busy_delta as f64 / total_delta as f64) * 100.0)
+    }
+}
+
+/// Lightweight Linux host load snapshot for live TTY dashboard display.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveHostLoad {
+    /// 1m / 5m / 15m load averages from `/proc/loadavg`.
+    pub load_avg: Option<(f64, f64, f64)>,
+    /// Logical CPU core count.
+    pub total_cores: usize,
+    /// Aggregate CPU utilization percentage (`0.0..=100.0`) over the previous interval.
+    pub cpu_pct: Option<f64>,
+    /// Memory snapshot (`MemTotal` / `MemAvailable`) from `/proc/meminfo`.
+    pub mem: Option<MemSnapshot>,
+    /// Memory PSI snapshot from `/proc/pressure/memory`.
+    pub psi: Option<PsiSnapshot>,
+}
+
+/// Throttled `/proc` host load sampler for live TTY dashboards (`weave`/`upgrade`).
+#[derive(Debug)]
+pub struct HostLoadSampler {
+    total_cores: usize,
+    prev_cpu: Option<CpuStatSample>,
+    last_sample: Option<Instant>,
+    cached: Option<LiveHostLoad>,
+}
+
+impl Default for HostLoadSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostLoadSampler {
+    /// Creates a new sampler caching the host logical CPU count.
+    pub fn new() -> Self {
+        let total_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self {
+            total_cores,
+            prev_cpu: None,
+            last_sample: None,
+            cached: None,
+        }
+    }
+
+    /// Reads `/proc/{loadavg,meminfo,pressure/memory,stat}` immediately and
+    /// updates the cached snapshot.
+    pub fn sample(&mut self, now: Instant) -> LiveHostLoad {
+        let cur_cpu = read_cpu_stat(Path::new("/proc/stat"));
+        let cpu_pct = match (self.prev_cpu, cur_cpu) {
+            (Some(prev), Some(cur)) => cur.pct_since(prev),
+            _ => None,
+        };
+        if cur_cpu.is_some() {
+            self.prev_cpu = cur_cpu;
+        }
+        let snap = LiveHostLoad {
+            load_avg: read_loadavg(Path::new("/proc/loadavg")),
+            total_cores: self.total_cores,
+            cpu_pct,
+            mem: read_meminfo(Path::new("/proc/meminfo")),
+            psi: read_memory_psi(Path::new("/proc/pressure/memory")),
+        };
+        self.last_sample = Some(now);
+        self.cached = Some(snap);
+        snap
+    }
+
+    /// Returns the cached snapshot when `interval` has not yet elapsed, or
+    /// refreshes from `/proc` when due.
+    pub fn sample_if_due(&mut self, now: Instant, interval: Duration) -> LiveHostLoad {
+        if let (Some(last), Some(cached)) = (self.last_sample, self.cached)
+            && now.saturating_duration_since(last) < interval
+        {
+            return cached;
+        }
+        self.sample(now)
+    }
+}
+
+/// Parses the 1m / 5m / 15m load averages from `/proc/loadavg`.
+pub fn parse_loadavg(content: &str) -> Option<(f64, f64, f64)> {
+    let mut parts = content.split_whitespace();
+    let m1 = parts.next()?.parse::<f64>().ok()?;
+    let m5 = parts.next()?.parse::<f64>().ok()?;
+    let m15 = parts.next()?.parse::<f64>().ok()?;
+    Some((m1, m5, m15))
+}
+
 /// Parses the 1-minute load average from `/proc/loadavg`.
 pub fn parse_loadavg_1m(content: &str) -> Option<f64> {
-    content.split_whitespace().next()?.parse::<f64>().ok()
+    parse_loadavg(content).map(|(m1, _, _)| m1)
+}
+
+/// Parses the aggregate `cpu ` line from `/proc/stat` into a [`CpuStatSample`].
+pub fn parse_cpu_stat(content: &str) -> Option<CpuStatSample> {
+    let line = content.lines().find(|l| l.starts_with("cpu "))?;
+    let mut nums = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|t| t.parse::<u64>().ok());
+    let user = nums.next()?;
+    let nice = nums.next()?;
+    let system = nums.next()?;
+    let idle = nums.next()?;
+    let iowait = nums.next().unwrap_or(0);
+    let irq = nums.next().unwrap_or(0);
+    let softirq = nums.next().unwrap_or(0);
+    let steal = nums.next().unwrap_or(0);
+    let busy = user
+        .saturating_add(nice)
+        .saturating_add(system)
+        .saturating_add(irq)
+        .saturating_add(softirq)
+        .saturating_add(steal);
+    let total = busy.saturating_add(idle).saturating_add(iowait);
+    Some(CpuStatSample { busy, total })
 }
 
 /// Detects whether `target` resolves under a `tmpfs` mount from `/proc/mounts`
@@ -177,9 +312,18 @@ pub(super) fn read_meminfo(path: &Path) -> Option<MemSnapshot> {
     parse_meminfo(&content)
 }
 
-fn read_loadavg_1m(path: &Path) -> Option<f64> {
+fn read_loadavg(path: &Path) -> Option<(f64, f64, f64)> {
     let content = fs::read_to_string(path).ok()?;
-    parse_loadavg_1m(&content)
+    parse_loadavg(&content)
+}
+
+fn read_loadavg_1m(path: &Path) -> Option<f64> {
+    read_loadavg(path).map(|(m1, _, _)| m1)
+}
+
+fn read_cpu_stat(path: &Path) -> Option<CpuStatSample> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_cpu_stat(&content)
 }
 
 fn probe_tmpdir(path: &Path) -> Option<TmpdirSnapshot> {
@@ -291,6 +435,32 @@ mod tests {
             mounts
         ));
         assert!(!is_tmpfs_in_mounts(Path::new("/var/tmp"), mounts));
+    }
+
+    #[test]
+    fn parse_loadavg_and_cpu_stat_compute_utilization() {
+        assert_eq!(
+            parse_loadavg("1.25 2.50 3.75 2/512 9876\n"),
+            Some((1.25, 2.50, 3.75))
+        );
+        assert_eq!(parse_loadavg_1m("1.25 2.50 3.75 2/512 9876\n"), Some(1.25));
+        assert_eq!(parse_loadavg("1.25"), None);
+
+        let s1 = parse_cpu_stat("cpu  100 10 40 800 50 0 0 0 0 0\ncpu0 50 5 20 400 25\n").unwrap();
+        let s2 = parse_cpu_stat("cpu  175 10 65 820 50 5 5 0 0 0\n").unwrap();
+        // busy delta = 75 + 25 + 5 + 5 = 110; total delta = 110 + 20 = 130
+        let pct = s2.pct_since(s1).unwrap();
+        assert!((pct - (110.0 / 130.0 * 100.0)).abs() < 1e-6, "got {pct}");
+        assert_eq!(s1.pct_since(s1), None);
+
+        let t0 = Instant::now();
+        let mut sampler = HostLoadSampler::new();
+        let first = sampler.sample(t0);
+        assert!(first.total_cores >= 1);
+        assert_eq!(first.cpu_pct, None);
+        // Within interval returns cached snapshot without re-sampling.
+        let cached = sampler.sample_if_due(t0 + Duration::from_millis(200), Duration::from_secs(1));
+        assert_eq!(cached, first);
     }
 
     #[test]

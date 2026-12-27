@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mortis_exec::{ExecEvent, ExecEventSink};
+use mortis_exec::{ExecEvent, ExecEventSink, HostLoadSampler};
 use mortis_plan::{ActionKind, ElogEntry, ExecItemOutcome, ExecItemReport, ExecReport};
 use serde_json::{Value, json};
 
@@ -30,6 +30,8 @@ const MAX_SKIPPED_SHOWN: usize = 10;
 const REDRAW: Duration = Duration::from_millis(100);
 /// Background ticker interval so elapsed times and download speeds tick smoothly.
 const TICK: Duration = Duration::from_millis(250);
+/// Host load sampling interval for the `weave` bottom `Load` row.
+const LOAD_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Capability handle controlling the live vertical-tree TTY dashboard and 250ms ticker.
 #[derive(Clone)]
@@ -98,15 +100,23 @@ pub(crate) fn sink_and_dashboard(
         Output::Ndjson => (Some(Arc::new(Ndjson)), None),
         Output::Human => {
             let tty = verbosity != Verbosity::Quiet && stderr_interactive_ansi(color);
+            let now = Instant::now();
+            let mut live = LiveState::new(total, max_jobs, mode, now)
+                .with_verb(invoked_as.label())
+                .with_osc(tty);
+            let load_sampler = if tty && mode == DashMode::Weave {
+                let mut sampler = HostLoadSampler::new();
+                live.host_load = Some(sampler.sample(now));
+                Some(sampler)
+            } else {
+                None
+            };
             let human = Arc::new(Human {
                 tty,
                 verbosity,
                 style: Style::for_stderr(color),
-                state: Mutex::new(
-                    LiveState::new(total, max_jobs, mode, Instant::now())
-                        .with_verb(invoked_as.label())
-                        .with_osc(tty),
-                ),
+                load_sampler: Mutex::new(load_sampler),
+                state: Mutex::new(live),
             });
             let dash = tty.then(|| LiveDashboard(Arc::clone(&human)));
             (Some(human), dash)
@@ -240,6 +250,7 @@ struct Human {
     tty: bool,
     verbosity: Verbosity,
     style: Style,
+    load_sampler: Mutex<Option<HostLoadSampler>>,
     state: Mutex<LiveState>,
 }
 
@@ -258,12 +269,21 @@ impl Human {
         if !self.tty {
             return false;
         }
+        let now = Instant::now();
+        let sampled_load = {
+            let mut sampler = self.load_sampler.lock().unwrap_or_else(|e| e.into_inner());
+            sampler
+                .as_mut()
+                .map(|sp| sp.sample_if_due(now, LOAD_SAMPLE_INTERVAL))
+        };
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.closed {
             return false;
         }
+        if let Some(load) = sampled_load {
+            s.host_load = Some(load);
+        }
         s.max_rows = term_max_rows();
-        let now = Instant::now();
         let mut err = io::stderr().lock();
         draw_dashboard(&mut err, &mut s, now, self.style, term_cols());
         true

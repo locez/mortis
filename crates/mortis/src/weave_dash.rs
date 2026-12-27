@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use mortis_exec::ExecEvent;
+use mortis_exec::{ExecEvent, LiveHostLoad};
 use mortis_fetch::Event as FetchEvent;
 use mortis_plan::{ExecItemOutcome, Outcome};
 
@@ -190,6 +190,7 @@ pub(crate) struct LiveState {
     pub(crate) barrier: Option<(String, usize)>,
     pub(crate) merging: Option<(String, Instant)>,
     pub(crate) finalizing: Option<Instant>,
+    pub(crate) host_load: Option<LiveHostLoad>,
     pub(crate) frame: AnsiFrame,
     pub(crate) last_draw: Option<Instant>,
     pub(crate) closed: bool,
@@ -222,6 +223,7 @@ impl LiveState {
             barrier: None,
             merging: None,
             finalizing: None,
+            host_load: None,
             frame: AnsiFrame::default(),
             last_draw: None,
             closed: false,

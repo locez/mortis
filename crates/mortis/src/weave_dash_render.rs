@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use mortis_exec::LiveHostLoad;
 use mortis_plan::ExecItemOutcome;
 
 use crate::output::{Style, human_bytes};
@@ -41,7 +42,8 @@ pub(crate) fn dashboard_lines(
             out
         }
         DashMode::Weave => {
-            let base = 4 + usize::from(s.pretend.is_some());
+            let load_row = s.host_load.as_ref().and_then(|l| load_line(l, style));
+            let base = 4 + usize::from(s.pretend.is_some()) + usize::from(load_row.is_some());
             let (fetch_budget, build_budget) = allocate_child_budgets(
                 s.max_rows,
                 base,
@@ -56,6 +58,9 @@ pub(crate) fn dashboard_lines(
             push_fetch_lines(&mut out, s, now, style, limit, fetch_budget);
             push_build_lines(&mut out, s, now, style, limit, build_budget);
             out.push(clip_ansi(&bottom_row(s, now, style), limit));
+            if let Some(line) = load_row {
+                out.push(clip_ansi(&line, limit));
+            }
             out
         }
     };
@@ -475,6 +480,73 @@ fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
         );
     }
     format!("{pfx}{}", style.paint("2", "idle"))
+}
+
+fn load_line(load: &LiveHostLoad, style: Style) -> Option<String> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let sep = style.paint("2", "  |  ");
+    let mut parts = Vec::with_capacity(4);
+
+    if let Some((m1, m5, m15)) = load.load_avg {
+        let cores = load.total_cores.max(1);
+        let ratio = m1 / cores as f64;
+        let m1_code = if ratio >= 1.1 {
+            "31;1"
+        } else if ratio >= 0.75 {
+            "33;1"
+        } else {
+            "32"
+        };
+        parts.push(format!(
+            "{} {}",
+            style.paint(m1_code, &format!("{m1:.2}")),
+            style.paint("2", &format!("{m5:.2} {m15:.2} ({cores}c)"))
+        ));
+    }
+
+    if let Some(cpu) = load.cpu_pct {
+        let clamped = cpu.clamp(0.0, 100.0);
+        let code = if clamped >= 90.0 { "33;1" } else { "36" };
+        parts.push(style.paint(code, &format!("CPU {clamped:.0}%")));
+    }
+
+    if let Some(mem) = load.mem
+        && mem.total_bytes > 0
+    {
+        let used = mem.total_bytes.saturating_sub(mem.available_bytes);
+        let avail_ratio = mem.available_bytes as f64 / mem.total_bytes as f64;
+        let code = if avail_ratio < 0.08 || mem.available_bytes < 2 * GIB {
+            "31;1"
+        } else if avail_ratio < 0.15 || mem.available_bytes < 4 * GIB {
+            "33;1"
+        } else {
+            "36"
+        };
+        parts.push(format!(
+            "RAM {}",
+            style.paint(code, &format_transfer(used, Some(mem.total_bytes)))
+        ));
+    }
+
+    if let Some(psi) = load.psi
+        && (psi.some_avg10 >= 1.0 || psi.full_avg10 >= 0.5)
+    {
+        let code = if psi.some_avg10 >= 5.0 || psi.full_avg10 >= 2.0 {
+            "31;1"
+        } else {
+            "33;1"
+        };
+        parts.push(style.paint(code, &format!("PSI {:.1}%", psi.some_avg10)));
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        row_label("Load", "36", style),
+        parts.join(&sep)
+    ))
 }
 
 fn short_filename(name: &str, max_cols: usize) -> String {
