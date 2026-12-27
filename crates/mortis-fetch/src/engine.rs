@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use mortis_kernel::{Capabilities, Effect, EffectCollision, Journal};
 use mortis_plan::{FetchManifest, FetchReport, ItemKind, ItemReport, Outcome, SignaturePolicy};
-use mortis_store::StoreError;
 use mortis_store::digest::HashAlgo;
 use mortis_store::gpkg::verify_gpkg;
 use mortis_store::lock::LockGuard;
 use mortis_store::signature::SignatureVerifier;
+use mortis_store::{StoreError, gpkg_has_signature};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::auth::redact_url;
 use crate::download::{Failure, fetch_candidates};
 use crate::effect::{self, Candidate, FetchEffect};
 use crate::events::{Event, EventSink, Meter};
@@ -66,6 +67,18 @@ pub(crate) struct Shared<T> {
 }
 
 impl<T> Shared<T> {
+    #[cfg(test)]
+    pub(crate) fn for_test(transport: Arc<T>, options: EngineOptions) -> Self {
+        Self {
+            hosts: HostLimits::new(options.per_host),
+            layouts: MirrorLayouts::default(),
+            transport,
+            options,
+            events: None,
+            verifier: None,
+        }
+    }
+
     pub(crate) fn sink(&self) -> Option<&dyn EventSink> {
         self.events.as_deref()
     }
@@ -88,8 +101,10 @@ impl<T: Transport + 'static> Engine<T> {
 
     /// Runs the manifest. Optional capabilities read from `caps`:
     /// `Arc<dyn EventSink>` (absent ⇒ silent) and `Arc<dyn SignatureVerifier>`
-    /// (absent ⇒ `Required` binpkgs are invalid, `IfPresent` digest-only).
-    /// Fails only when the plan itself is contradictory.
+    /// (absent ⇒ `Required` binpkgs and signed `IfPresent` `.gpkg.tar` binpkgs
+    /// are invalid; unsigned `IfPresent` `.gpkg.tar` binpkgs still verify
+    /// inner GPKG `Manifest` digests). Fails only when the plan itself is
+    /// contradictory.
     pub async fn run(
         &self,
         manifest: &FetchManifest,
@@ -222,13 +237,15 @@ async fn dry_run<T: Transport + 'static>(
         return Ok(no_candidates(effect));
     };
     let uri = match first {
-        Candidate::Direct(url) => url.clone(),
+        Candidate::Direct(url) => redact_url(url),
         Candidate::Mirror(base) => {
             let digests = &effect.digests;
-            shared
-                .layouts
-                .url(&*shared.transport, base, &effect.name, digests)
-                .await
+            redact_url(
+                &shared
+                    .layouts
+                    .url(&*shared.transport, base, &effect.name, digests)
+                    .await,
+            )
         }
     };
     let message = match (corrupt, resume) {
@@ -239,19 +256,56 @@ async fn dry_run<T: Transport + 'static>(
     Ok((Outcome::Planned, Some(uri), Some(message)))
 }
 
+/// Async wrapper over [`LockGuard`] whose blocking acquisition and release
+/// (`unlink` + `close`) run on Tokio's blocking pool rather than a runtime
+/// worker thread.
+struct AsyncLockGuard(Option<LockGuard>);
+
+impl AsyncLockGuard {
+    async fn acquire(target: PathBuf) -> io::Result<Self> {
+        let guard = blocking(move || {
+            if let Some(dir) = target.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            LockGuard::acquire(&target).map_err(store_io)
+        })
+        .await?;
+        Ok(Self(Some(guard)))
+    }
+
+    async fn release(mut self) {
+        if let Some(guard) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+        }
+    }
+}
+
+impl Drop for AsyncLockGuard {
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || drop(guard));
+        }
+    }
+}
+
 async fn fetch<T: Transport + 'static>(
     shared: &Arc<Shared<T>>,
     effect: &FetchEffect,
     meter: &Arc<Meter>,
 ) -> io::Result<Verdict> {
-    let target = effect.lock_target();
-    let _lock = blocking(move || {
-        if let Some(dir) = target.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        LockGuard::acquire(&target).map_err(store_io)
-    })
-    .await?;
+    let lock = AsyncLockGuard::acquire(effect.lock_target()).await?;
+    let verdict = fetch_locked(shared, effect, meter).await;
+    lock.release().await;
+    verdict
+}
+
+async fn fetch_locked<T: Transport + 'static>(
+    shared: &Arc<Shared<T>>,
+    effect: &FetchEffect,
+    meter: &Arc<Meter>,
+) -> io::Result<Verdict> {
     let (resume, corrupt) = match inspect(effect, true).await? {
         Local::Present => {
             if let Err(reason) = check_signature(shared, effect, &effect.dest).await {
@@ -310,12 +364,35 @@ async fn download_and_land<T: Transport + 'static>(
     };
     let temp = effect.temp_path();
     if let Err(reason) = check_signature(shared, effect, &temp).await {
-        land::remove_if_exists(&temp)?;
+        let temp_rm = temp.clone();
+        blocking(move || land::remove_if_exists(&temp_rm)).await?;
         return Ok((Outcome::Invalid, Some(uri), Some(reason)));
     }
     let (dest, mtime) = (effect.dest.clone(), effect.mtime);
     blocking(move || land::land(&temp, &dest, mtime)).await?;
     Ok((Outcome::Fetched, Some(uri), None))
+}
+
+/// Fail-closed verifier used to validate inner GPKG `Manifest` structure and
+/// member digests on unsigned archives when no OpenPGP keyring is loaded.
+struct NoKeyringVerifier;
+
+impl SignatureVerifier for NoKeyringVerifier {
+    fn verify_detached(
+        &self,
+        _data: &mut dyn io::Read,
+        _signature: &[u8],
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Signature(
+            "gpkg binpkg is signed but no trusted OpenPGP keyring is available".into(),
+        ))
+    }
+
+    fn verify_cleartext(&self, _message: &[u8]) -> Result<Vec<u8>, StoreError> {
+        Err(StoreError::Signature(
+            "gpkg binpkg is signed but no trusted OpenPGP keyring is available".into(),
+        ))
+    }
 }
 
 /// Applies the binpkg signature policy to the verified temp file (#23).
@@ -326,32 +403,113 @@ async fn check_signature<T>(
 ) -> Result<(), String> {
     let policy = effect.signature;
     let gpkg = effect.dest.to_string_lossy().ends_with(".gpkg.tar");
-    let verifier = match (policy, &shared.verifier) {
-        (SignaturePolicy::Ignore, _) => return Ok(()),
-        (SignaturePolicy::Required, _) if !gpkg => {
+    match policy {
+        SignaturePolicy::Ignore => return Ok(()),
+        SignaturePolicy::Required if !gpkg => {
             return Err("signature required but only gpkg binpkgs can be signed".into());
         }
-        (SignaturePolicy::Required, None) => {
+        SignaturePolicy::Required if shared.verifier.is_none() => {
             return Err("signature required but no trusted keyring is available".into());
         }
-        (SignaturePolicy::IfPresent, None) => return Ok(()),
-        (SignaturePolicy::IfPresent, _) if !gpkg => return Ok(()),
-        (_, Some(v)) => Arc::clone(v),
-    };
-    let path = PathBuf::from(temp);
-    let result = tokio::task::spawn_blocking(move || verify_gpkg(&path, verifier.as_ref()))
-        .await
-        .map_err(|e| e.to_string())?;
-    match result {
-        Ok(()) => Ok(()),
-        Err(StoreError::Unsigned(_)) if policy == SignaturePolicy::IfPresent => Ok(()),
-        Err(e) => Err(format!("gpkg verification failed: {e}")),
+        SignaturePolicy::IfPresent if !gpkg => return Ok(()),
+        _ => {}
     }
+
+    let path = PathBuf::from(temp);
+    let verifier = shared.verifier.clone();
+    tokio::task::spawn_blocking(move || {
+        if policy == SignaturePolicy::IfPresent {
+            let signed = gpkg_has_signature(&path)
+                .map_err(|e| format!("gpkg signature inspection failed: {e}"))?;
+            return match (signed, verifier.as_deref()) {
+                (true, None) => {
+                    Err("gpkg binpkg is signed but no trusted OpenPGP keyring is available".into())
+                }
+                (true, Some(v)) => {
+                    verify_gpkg(&path, v).map_err(|e| format!("gpkg verification failed: {e}"))
+                }
+                (false, None) => match verify_gpkg(&path, &NoKeyringVerifier) {
+                    Err(StoreError::Unsigned(_)) => Ok(()),
+                    Ok(()) => Err(
+                        "gpkg binpkg is signed but no trusted OpenPGP keyring is available".into(),
+                    ),
+                    Err(e) => Err(format!("gpkg verification failed: {e}")),
+                },
+                (false, Some(v)) => match verify_gpkg(&path, v) {
+                    Ok(()) | Err(StoreError::Unsigned(_)) => Ok(()),
+                    Err(e) => Err(format!("gpkg verification failed: {e}")),
+                },
+            };
+        }
+
+        let Some(v) = verifier.as_deref() else {
+            return Err("signature required but no trusted keyring is available".into());
+        };
+        verify_gpkg(&path, v).map_err(|e| format!("gpkg verification failed: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn store_io(e: StoreError) -> io::Error {
     match e {
         StoreError::Io { source, .. } => source,
         other => io::Error::other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn async_lock_guard_offloads_contention_and_release_off_worker_thread() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("mortis-async-lock-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("dist.tar.gz");
+
+            let first = AsyncLockGuard::acquire(target.clone()).await.unwrap();
+            assert!(LockGuard::lock_path(&target).exists());
+
+            // Contend from another task on the SAME single-threaded runtime:
+            // if acquire blocked the worker thread, the second task below could
+            // never run to release `first`.
+            let acquired = Arc::new(AtomicBool::new(false));
+            let acq_bg = Arc::clone(&acquired);
+            let target_bg = target.clone();
+            let waiter = tokio::spawn(async move {
+                let guard = AsyncLockGuard::acquire(target_bg).await.unwrap();
+                acq_bg.store(true, Ordering::SeqCst);
+                guard.release().await;
+            });
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                !acquired.load(Ordering::SeqCst),
+                "waiter must block while first lock is held"
+            );
+
+            first.release().await;
+            tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(acquired.load(Ordering::SeqCst));
+            assert!(
+                !LockGuard::lock_path(&target).exists(),
+                "lockfile must be unlinked after async release"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

@@ -21,6 +21,7 @@ pub(crate) struct HttpReq {
     pub(crate) path: String,
     pub(crate) range: Option<String>,
     pub(crate) if_range: Option<String>,
+    pub(crate) authorization: Option<String>,
 }
 
 pub(crate) struct HttpReply {
@@ -202,13 +203,15 @@ async fn read_http_req(sock: &mut tokio::net::TcpStream) -> Option<HttpReq> {
     let head = String::from_utf8_lossy(&buf);
     let mut lines = head.split("\r\n");
     let path = lines.next()?.split_whitespace().nth(1)?.to_owned();
-    let (mut range, mut if_range) = (None, None);
+    let (mut range, mut if_range, mut authorization) = (None, None, None);
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("range") {
                 range = Some(v.trim().to_owned());
             } else if k.eq_ignore_ascii_case("if-range") {
                 if_range = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.trim().to_owned());
             }
         }
     }
@@ -216,6 +219,7 @@ async fn read_http_req(sock: &mut tokio::net::TcpStream) -> Option<HttpReq> {
         path,
         range,
         if_range,
+        authorization,
     })
 }
 

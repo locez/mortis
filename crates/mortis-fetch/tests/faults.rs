@@ -409,3 +409,60 @@ fn large_file_chunks_with_strong_etag_and_falls_back_on_200_or_weak_etag() {
         assert_eq!(srv_weak.requests().len(), 1);
     });
 }
+
+#[test]
+fn attempt_zero_mid_cut_resumed_into_changed_remote_retries_from_zero() {
+    run_async(async {
+        let stale = pattern(420 * 1024, 11);
+        let fresh = pattern(420 * 1024, 97);
+        let cut_at = 200 * 1024;
+        let (s_body, f_body) = (stale.clone(), fresh.clone());
+
+        // Attempt 1 (seq 0): starts at byte 0, delivers stale prefix and cuts mid-stream.
+        // Attempt 2 (seq 1): client resumes with Range -> server serves 206 tail of `fresh`
+        //   (simulating remote file change during retry) -> combined bytes fail digest check.
+        // Attempt 3 (seq 2): engine must truncate and retry cleanly from byte 0 -> succeeds.
+        let srv = MockServer::start(move |req, seq| match seq {
+            0 => HttpReply::ok(s_body.clone()).cut(cut_at),
+            _ => HttpReply::ranged(&f_body, req.range.as_deref(), None, true),
+        })
+        .await;
+
+        let dir = TempDir::new("resume-changed-remote");
+        let m = manifest(
+            &dir,
+            vec![],
+            vec![dist(
+                "mutated.bin",
+                &fresh,
+                vec![srv.url("/mutated.bin")],
+                Restrict::default(),
+            )],
+            vec![],
+        );
+        let mut opts = fast_opts();
+        opts.retries = 1;
+        let report = Engine::new(HttpTransport::new(), opts)
+            .run(&m, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(report.items[0].outcome, Outcome::Fetched);
+        assert_eq!(fs::read(dir.distdir().join("mutated.bin")).unwrap(), fresh);
+
+        let reqs = srv.requests();
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected cut -> 206 resume -> byte-0 retry: {reqs:?}"
+        );
+        assert!(reqs[0].range.is_none());
+        assert_eq!(
+            reqs[1].range.as_deref(),
+            Some(format!("bytes={cut_at}-").as_str())
+        );
+        assert!(
+            reqs[2].range.is_none(),
+            "third request must refetch cleanly from byte 0"
+        );
+    });
+}

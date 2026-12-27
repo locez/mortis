@@ -8,6 +8,7 @@
 //! [`mortis_kernel::Capabilities`]. Effects: one [`effect::FetchEffect`] per
 //! destination path, planned through the kernel `EffectPlan`.
 
+mod auth;
 mod chunking;
 mod download;
 pub mod effect;
@@ -17,8 +18,10 @@ pub mod http;
 mod land;
 mod limiter;
 mod mirrors;
+mod proxy;
 pub mod transport;
 
+pub use download::MAX_UNBOUNDED_DOWNLOAD_BYTES;
 pub use engine::{Engine, EngineOptions};
 pub use events::{Event, EventSink};
 pub use transport::{Body, ByteRange, ContentRange, Request, Response, Transport, TransportError};

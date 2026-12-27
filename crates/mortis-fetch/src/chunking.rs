@@ -20,6 +20,7 @@ use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::task::JoinSet;
 
+use crate::auth::redact_url;
 use crate::download::{AttemptError, StreamError};
 use crate::effect::FetchEffect;
 use crate::engine::Shared;
@@ -198,9 +199,10 @@ impl<T: Transport + 'static> RangeJob<T> {
                 let e = AttemptError::Transfer(detail);
                 return Err(RangeError::Attempt(e));
             }
+            let safe_url = redact_url(&self.url);
             self.shared.emit(&Event::Retry {
                 name: &self.name,
-                uri: &self.url,
+                uri: &safe_url,
                 reason: &detail,
             });
             tokio::time::sleep(Duration::from_millis(250) * failures).await;

@@ -509,3 +509,35 @@ fn chunked_range_transient_retry_emits_retry_and_final_progress() {
     });
     assert_eq!(last_progress, Some(size as u64));
 }
+
+#[test]
+fn unbounded_download_rejects_oversized_content_length() {
+    let (report, _) = run_mock(
+        "oversized-cl",
+        "dos.tar.gz",
+        None,
+        b"expected",
+        vec!["https://dos.example/dos.tar.gz".into()],
+        None,
+        EngineOptions {
+            retries: 0,
+            ..EngineOptions::default()
+        },
+        |_, _| {
+            Ok(ok_resp(
+                StepBody::immediate(Vec::new()),
+                Some(mortis_fetch::MAX_UNBOUNDED_DOWNLOAD_BYTES + 1),
+            ))
+        },
+    );
+    assert_eq!(report.items[0].outcome, Outcome::Invalid);
+    assert!(
+        report.items[0]
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("safety limit"),
+        "{:?}",
+        report.items[0].message
+    );
+}

@@ -285,53 +285,146 @@ fn restrict_flags_throttling_and_dry_run_behave_like_portage() {
 #[test]
 fn binpkg_mtime_sha1_and_signature_policy_without_verifier() {
     run_async(async {
-        let pkg = b"fake gpkg payload bytes".to_vec();
-        let sha1 = BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(&pkg))]);
-        let body = pkg.clone();
-        let srv = MockServer::start(move |_, _| HttpReply::ok(body.clone())).await;
+        let unsigned = build_gpkg("a-1-1", None);
+        let signed = build_gpkg("s-1-1", Some(true));
+        let corrupt = b"not a valid gpkg tar archive".to_vec();
+        let mut tampered_unsigned = build_gpkg("t-1-1", None);
+        // Flip one byte inside `image.tar` payload while matching outer binpkg SHA1:
+        // inner GPKG Manifest digest check must still reject it even without a verifier.
+        let needle = b"img-data";
+        let pos = tampered_unsigned
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        tampered_unsigned[pos] = b'X';
+
+        let (du, ds, dc, dt) = (
+            unsigned.clone(),
+            signed.clone(),
+            corrupt.clone(),
+            tampered_unsigned.clone(),
+        );
+        let srv = MockServer::start(move |req, _| match req.path.as_str() {
+            "/a-1-1.gpkg.tar" | "/b-1-1.gpkg.tar" => HttpReply::ok(du.clone()),
+            "/s-1-1.gpkg.tar" => HttpReply::ok(ds.clone()),
+            "/c-1-1.gpkg.tar" => HttpReply::ok(dc.clone()),
+            "/t-1-1.gpkg.tar" => HttpReply::ok(dt.clone()),
+            _ => HttpReply::status(404),
+        })
+        .await;
+
+        let mk = |cpv: &str, url: &str, path: &str, bytes: &[u8], sig: SignaturePolicy| Binpkg {
+            cpv: cpv.into(),
+            build_id: Some(1),
+            binhost: "main".into(),
+            uris: vec![srv.url(url)],
+            path: PathBuf::from(path),
+            size: Some(bytes.len() as u64),
+            digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
+            signature: sig,
+            mtime: Some(1_700_000_123),
+        };
 
         let dir = TempDir::new("binpkg");
+        // Pre-seed a signed gpkg on disk to verify Present + IfPresent + no verifier fails closed.
+        let pre_signed = dir.pkgdir().join("dev-libs/pre/pre-1-1.gpkg.tar");
+        fs::create_dir_all(pre_signed.parent().unwrap()).unwrap();
+        fs::write(&pre_signed, &signed).unwrap();
+
         let m = manifest(
             &dir,
             vec![],
             vec![],
             vec![
-                Binpkg {
-                    cpv: "dev-libs/a-1".into(),
-                    build_id: Some(1),
-                    binhost: "main".into(),
-                    uris: vec![srv.url("/a-1-1.gpkg.tar")],
-                    path: PathBuf::from("dev-libs/a/a-1-1.gpkg.tar"),
-                    size: Some(pkg.len() as u64),
-                    digests: sha1.clone(),
-                    signature: SignaturePolicy::IfPresent,
-                    mtime: Some(1_700_000_123),
-                },
-                Binpkg {
-                    cpv: "dev-libs/b-1".into(),
-                    build_id: Some(1),
-                    binhost: "main".into(),
-                    uris: vec![srv.url("/b-1-1.gpkg.tar")],
-                    path: PathBuf::from("dev-libs/b/b-1-1.gpkg.tar"),
-                    size: Some(pkg.len() as u64),
-                    digests: sha1,
-                    signature: SignaturePolicy::Required,
-                    mtime: Some(1_700_000_123),
-                },
+                mk(
+                    "dev-libs/a-1",
+                    "/a-1-1.gpkg.tar",
+                    "dev-libs/a/a-1-1.gpkg.tar",
+                    &unsigned,
+                    SignaturePolicy::IfPresent,
+                ),
+                mk(
+                    "dev-libs/b-1",
+                    "/b-1-1.gpkg.tar",
+                    "dev-libs/b/b-1-1.gpkg.tar",
+                    &unsigned,
+                    SignaturePolicy::Required,
+                ),
+                mk(
+                    "dev-libs/signed-1",
+                    "/s-1-1.gpkg.tar",
+                    "dev-libs/s/s-1-1.gpkg.tar",
+                    &signed,
+                    SignaturePolicy::IfPresent,
+                ),
+                mk(
+                    "dev-libs/corrupt-1",
+                    "/c-1-1.gpkg.tar",
+                    "dev-libs/c/c-1-1.gpkg.tar",
+                    &corrupt,
+                    SignaturePolicy::IfPresent,
+                ),
+                mk(
+                    "dev-libs/tampered-1",
+                    "/t-1-1.gpkg.tar",
+                    "dev-libs/t/t-1-1.gpkg.tar",
+                    &tampered_unsigned,
+                    SignaturePolicy::IfPresent,
+                ),
+                mk(
+                    "dev-libs/pre-signed-1",
+                    "/s-1-1.gpkg.tar",
+                    "dev-libs/pre/pre-1-1.gpkg.tar",
+                    &signed,
+                    SignaturePolicy::IfPresent,
+                ),
             ],
         );
         let engine = Engine::new(HttpTransport::new(), fast_opts());
         let r = engine.run(&m, &Capabilities::default()).await.unwrap();
-        let a = r.items.iter().find(|i| i.name == "dev-libs/a-1").unwrap();
-        let b = r.items.iter().find(|i| i.name == "dev-libs/b-1").unwrap();
+        let item = |name: &str| r.items.iter().find(|i| i.name == name).unwrap();
+        let a = item("dev-libs/a-1");
+        let b = item("dev-libs/b-1");
+        let s = item("dev-libs/signed-1");
+        let c = item("dev-libs/corrupt-1");
+        let t = item("dev-libs/tampered-1");
+        let pre = item("dev-libs/pre-signed-1");
+
         assert_eq!(a.kind, ItemKind::Binpkg);
         assert_eq!(a.outcome, Outcome::Fetched);
         assert_eq!(fs::metadata(&a.path).unwrap().mtime(), 1_700_000_123);
         assert!(!PathBuf::from(format!("{}.partial", a.path.display())).exists());
         assert_eq!(b.outcome, Outcome::Invalid);
         assert!(!b.path.exists());
+        // P0 fail-closed: signed gpkg under IfPresent with verifier=None MUST be rejected.
+        assert_eq!(s.outcome, Outcome::Invalid);
+        assert!(!s.path.exists());
+        assert!(
+            s.message
+                .as_deref()
+                .unwrap_or("")
+                .contains("no trusted OpenPGP keyring"),
+            "{:?}",
+            s.message
+        );
+        // Corrupt/non-tar gpkg fails closed; tampered unsigned gpkg fails inner Manifest check.
+        assert_eq!(c.outcome, Outcome::Invalid);
+        assert!(!c.path.exists());
+        assert_eq!(t.outcome, Outcome::Invalid);
+        assert!(!t.path.exists());
+        assert_eq!(pre.outcome, Outcome::Invalid);
 
-        // Present binpkg with wrong mtime gets repaired without re-downloading.
+        // Dry-run on pre-existing signed gpkg without verifier also reports Invalid.
+        let mut dry = fast_opts();
+        dry.dry_run = true;
+        let m_pre = manifest(&dir, vec![], vec![], vec![m.binpkgs[5].clone()]);
+        let r_dry = Engine::new(HttpTransport::new(), dry)
+            .run(&m_pre, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(r_dry.items[0].outcome, Outcome::Invalid);
+
+        // Present unsigned binpkg with wrong mtime gets repaired without re-downloading.
         let file = fs::OpenOptions::new().write(true).open(&a.path).unwrap();
         file.set_times(
             fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
@@ -381,19 +474,13 @@ impl SignatureVerifier for MockVerifier {
     }
 }
 
-/// Builds a minimal valid Portage gpkg-1 outer ustar archive.
-fn build_gpkg(prefix: &str, signed: Option<bool>) -> Vec<u8> {
-    let mut members: Vec<(String, Vec<u8>)> = vec![
-        ("gpkg-1".into(), Vec::new()),
-        ("metadata.tar".into(), b"meta".to_vec()),
-        ("image.tar".into(), b"img-data".to_vec()),
-    ];
-    if let Some(good) = signed {
-        let tag = if good { "GOODSIG" } else { "BADSIG" };
-        for (name, len) in [("metadata.tar", 4usize), ("image.tar", 8)] {
-            members.push((format!("{name}.sig"), format!("{tag}:{len}").into_bytes()));
-        }
-    }
+/// Packs `members` into a minimal ustar archive under `prefix/` with a
+/// `Manifest` (optionally signed with `GOODSIG` or `BADSIG`).
+fn pack_gpkg_tar(
+    prefix: &str,
+    mut members: Vec<(String, Vec<u8>)>,
+    signed: Option<bool>,
+) -> Vec<u8> {
     let mut manifest = String::new();
     for (name, bytes) in &members {
         let b2 = HashAlgo::Blake2b.hex_digest(bytes);
@@ -438,6 +525,22 @@ fn build_gpkg(prefix: &str, signed: Option<bool>) -> Vec<u8> {
     }
     tar.resize(tar.len() + 1024, 0);
     tar
+}
+
+/// Builds a minimal valid Portage gpkg-1 outer ustar archive.
+fn build_gpkg(prefix: &str, signed: Option<bool>) -> Vec<u8> {
+    let mut members: Vec<(String, Vec<u8>)> = vec![
+        ("gpkg-1".into(), Vec::new()),
+        ("metadata.tar".into(), b"meta".to_vec()),
+        ("image.tar".into(), b"img-data".to_vec()),
+    ];
+    if let Some(good) = signed {
+        let tag = if good { "GOODSIG" } else { "BADSIG" };
+        for (name, len) in [("metadata.tar", 4usize), ("image.tar", 8)] {
+            members.push((format!("{name}.sig"), format!("{tag}:{len}").into_bytes()));
+        }
+    }
+    pack_gpkg_tar(prefix, members, signed)
 }
 
 #[test]
@@ -557,5 +660,176 @@ fn binpkg_gpkg_signature_policies_with_verifier() {
         assert_eq!(out("x/ifp-bad-1").outcome, Outcome::Invalid);
         assert!(!out("x/ifp-bad-1").path.exists());
         assert_eq!(out("x/pre-uns-1").outcome, Outcome::Invalid);
+    });
+}
+
+/// Builds a valid gpkg whose clearsigned `Manifest` exceeds 64 KiB (within
+/// `MAX_MANIFEST_BYTES` = 4 MiB) to verify large signed manifests are never bypassed.
+fn build_large_signed_gpkg(prefix: &str, good: bool) -> Vec<u8> {
+    let tag = if good { "GOODSIG" } else { "BADSIG" };
+    let mut members: Vec<(String, Vec<u8>)> = vec![("gpkg-1".into(), Vec::new())];
+    for i in 0..400 {
+        let name = format!("pad-{i:04}.bin");
+        members.push((name.clone(), b"p".to_vec()));
+        members.push((format!("{name}.sig"), format!("{tag}:1").into_bytes()));
+    }
+    pack_gpkg_tar(prefix, members, Some(good))
+}
+
+#[test]
+fn large_signed_gpkg_manifest_over_64k_is_verified_and_fails_closed() {
+    run_async(async {
+        let big_good = build_large_signed_gpkg("bg-1-1", true);
+        let big_bad = build_large_signed_gpkg("bb-1-1", false);
+        let (dg, db) = (big_good.clone(), big_bad.clone());
+        let srv = MockServer::start(move |req, _| match req.path.as_str() {
+            "/big-good" => HttpReply::ok(dg.clone()),
+            "/big-bad" => HttpReply::ok(db.clone()),
+            _ => HttpReply::status(404),
+        })
+        .await;
+
+        let mk = |cpv: &str, url: &str, path: &str, bytes: &[u8]| Binpkg {
+            cpv: cpv.into(),
+            build_id: Some(1),
+            binhost: "main".into(),
+            uris: vec![srv.url(url)],
+            path: PathBuf::from(path),
+            size: Some(bytes.len() as u64),
+            digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
+            signature: SignaturePolicy::IfPresent,
+            mtime: None,
+        };
+
+        // With verifier: valid >64 KiB signed Manifest succeeds; forged signature fails.
+        let dir1 = TempDir::new("big-gpkg-ver");
+        let m1 = manifest(
+            &dir1,
+            vec![],
+            vec![],
+            vec![
+                mk(
+                    "x/big-good-1",
+                    "/big-good",
+                    "x/bg/bg-1-1.gpkg.tar",
+                    &big_good,
+                ),
+                mk("x/big-bad-1", "/big-bad", "x/bb/bb-1-1.gpkg.tar", &big_bad),
+            ],
+        );
+        let mut caps = Capabilities::default();
+        caps.provide(Arc::new(MockVerifier) as Arc<dyn SignatureVerifier>)
+            .unwrap();
+        let r1 = Engine::new(HttpTransport::new(), fast_opts())
+            .run(&m1, &caps)
+            .await
+            .unwrap();
+        let out1 = |name: &str| r1.items.iter().find(|i| i.name == name).unwrap();
+        assert_eq!(out1("x/big-good-1").outcome, Outcome::Fetched);
+        assert_eq!(out1("x/big-bad-1").outcome, Outcome::Invalid);
+        assert!(!out1("x/big-bad-1").path.exists());
+
+        // Without verifier: >64 KiB signed Manifest still detected and fails closed.
+        let dir2 = TempDir::new("big-gpkg-nover");
+        let m2 = manifest(
+            &dir2,
+            vec![],
+            vec![],
+            vec![mk(
+                "x/big-good-1",
+                "/big-good",
+                "x/bg/bg-1-1.gpkg.tar",
+                &big_good,
+            )],
+        );
+        let r2 = Engine::new(HttpTransport::new(), fast_opts())
+            .run(&m2, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.items[0].outcome, Outcome::Invalid);
+        assert!(!r2.items[0].path.exists());
+    });
+}
+
+#[test]
+fn query_only_redirect_with_fragment_and_userinfo_auth_redact_credentials() {
+    run_async(async {
+        let payload = b"private authenticated distfile".to_vec();
+        let body = payload.clone();
+        let srv = MockServer::start(move |req, _| {
+            if req.authorization.as_deref() != Some("Basic YWxpY2U6czNjcjN0") {
+                return HttpReply::status(401);
+            }
+            match req.path.as_str() {
+                "/dir/file.tar.gz" => HttpReply::status(302).header("Location", "?token=1#frag"),
+                "/dir/file.tar.gz?token=1" => HttpReply::ok(body.clone()),
+                _ => HttpReply::status(404),
+            }
+        })
+        .await;
+
+        let addr = srv.base.strip_prefix("http://").unwrap();
+        let authed_ok = format!("http://alice:s3cr3t@{addr}/dir/file.tar.gz");
+        let authed_404 = format!("http://alice:s3cr3t@{addr}/dir/missing.tar.gz");
+
+        let dir = TempDir::new("auth-query-redir");
+        let m = manifest(
+            &dir,
+            vec![],
+            vec![
+                dist(
+                    "file.tar.gz",
+                    &payload,
+                    vec![authed_ok],
+                    Restrict::default(),
+                ),
+                dist(
+                    "missing.tar.gz",
+                    &payload,
+                    vec![authed_404],
+                    Restrict::default(),
+                ),
+            ],
+            vec![],
+        );
+        let log = Arc::new(EventLog::default());
+        let mut caps = Capabilities::default();
+        caps.provide(Arc::clone(&log) as Arc<dyn EventSink>)
+            .unwrap();
+
+        let report = Engine::new(HttpTransport::new(), fast_opts())
+            .run(&m, &caps)
+            .await
+            .unwrap();
+        let ok = report
+            .items
+            .iter()
+            .find(|i| i.name == "file.tar.gz")
+            .unwrap();
+        let missing = report
+            .items
+            .iter()
+            .find(|i| i.name == "missing.tar.gz")
+            .unwrap();
+
+        assert_eq!(ok.outcome, Outcome::Fetched);
+        assert_eq!(
+            fs::read(dir.distdir().join("file.tar.gz")).unwrap(),
+            payload
+        );
+        assert!(
+            !ok.uri.as_deref().unwrap_or("").contains("s3cr3t"),
+            "credential leaked in ItemReport.uri: {:?}",
+            ok.uri
+        );
+        assert_eq!(missing.outcome, Outcome::Failed);
+        assert!(
+            !missing.message.as_deref().unwrap_or("").contains("s3cr3t"),
+            "credential leaked in ItemReport.message: {:?}",
+            missing.message
+        );
+        for ev in log.0.lock().unwrap().iter() {
+            assert!(!ev.contains("s3cr3t"), "credential leaked in event: {ev}");
+        }
     });
 }

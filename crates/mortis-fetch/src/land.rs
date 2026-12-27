@@ -145,13 +145,7 @@ fn apply_metadata(file: &File, mtime: Option<i64>) -> io::Result<()> {
 
 fn portage_gid() -> Option<u32> {
     static GID: OnceLock<Option<u32>> = OnceLock::new();
-    *GID.get_or_init(|| {
-        let groups = fs::read_to_string("/etc/group").ok()?;
-        groups.lines().find_map(|line| {
-            let mut f = line.split(':');
-            (f.next()? == "portage").then(|| f.nth(1)?.parse().ok())?
-        })
-    })
+    *GID.get_or_init(|| mortis_store::user_db::lookup_gid(Path::new("/"), "portage"))
 }
 
 #[cfg(test)]

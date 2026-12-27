@@ -14,6 +14,7 @@ use mortis_store::digest::MultiHasher;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
+use crate::auth::redact_url;
 use crate::chunking::{self, Chunked};
 use crate::effect::{Candidate, FetchEffect};
 use crate::engine::Shared;
@@ -27,6 +28,10 @@ const CHECKSUM_FAILURE_PRIMARYURI: u32 = 2;
 /// Default `PORTAGE_FETCH_CHECKSUM_TRY_MIRRORS`.
 const CHECKSUM_FAILURE_MAX_TRIES: u32 = 5;
 const WRITE_BUFFER: usize = 256 * 1024;
+/// Upper bound enforced on a single download when the manifest omits `SIZE`
+/// (16 GiB), guarding against unbounded streaming DoS while permitting large
+/// distfiles and binpkgs.
+pub const MAX_UNBOUNDED_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Why one candidate URL failed.
 #[derive(Debug)]
@@ -86,8 +91,9 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
         if !tried.insert(url.clone()) {
             continue;
         }
+        let safe_url = redact_url(&url);
         let reason = match fetch_url(shared, effect, &url, resume, meter).await {
-            Ok(()) => return Ok(url),
+            Ok(()) => return Ok(safe_url),
             Err(AttemptError::Local(e)) => return Err(Failure::Local(e)),
             Err(AttemptError::Checksum(reason)) => {
                 checksum_failures += 1;
@@ -96,7 +102,7 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
             }
             Err(AttemptError::Transfer(reason)) => reason,
         };
-        reasons.push(format!("{url}: {reason}"));
+        reasons.push(format!("{safe_url}: {reason}"));
         let len = tokio::fs::metadata(&temp).await.map_or(0, |m| m.len());
         resume = if resumable(effect, len) { len } else { 0 };
         if checksum_failures >= CHECKSUM_FAILURE_MAX_TRIES {
@@ -105,7 +111,7 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
         if !queue.is_empty() {
             shared.emit(&Event::Retry {
                 name: &effect.name,
-                uri: &url,
+                uri: &safe_url,
                 reason: &reason,
             });
         }
@@ -139,6 +145,7 @@ async fn fetch_url<T: Transport + 'static>(
     meter: &Arc<Meter>,
 ) -> Result<(), AttemptError> {
     let temp = effect.temp_path();
+    let safe_url = redact_url(url);
     let host = shared.hosts.for_url(url);
     let mut sink = Sink::open(&temp, resume, &effect.digests).await?;
     let mut resumed_prefix = resume > 0;
@@ -146,19 +153,23 @@ async fn fetch_url<T: Transport + 'static>(
     let mut failures = 0;
     let mut known_total = effect.size;
     loop {
+        if !use_range && sink.len > 0 {
+            sink.restart().await?;
+            resumed_prefix = false;
+        }
         let offset = sink.len;
         let probe = offset == 0
             && use_range
             && shared.options.per_host > 1
             && effect.size.is_some_and(|s| s >= chunking::MIN_SIZE);
-        let range = (offset > 0 || probe).then_some(ByteRange {
+        let range = (use_range && (offset > 0 || probe)).then_some(ByteRange {
             start: offset,
             end: None,
         });
         let permit = host.acquire().await;
         shared.emit(&Event::Started {
             name: &effect.name,
-            uri: url,
+            uri: &safe_url,
             total: known_total,
         });
         let request = Request {
@@ -176,7 +187,7 @@ async fn fetch_url<T: Transport + 'static>(
                     use_range = false;
                     shared.emit(&Event::Retry {
                         name: &effect.name,
-                        uri: url,
+                        uri: &safe_url,
                         reason: "206 with unexpected Content-Range",
                     });
                     continue;
@@ -194,7 +205,7 @@ async fn fetch_url<T: Transport + 'static>(
                         // A refused range is a protocol answer, not a failure.
                         shared.emit(&Event::Retry {
                             name: &effect.name,
-                            uri: url,
+                            uri: &safe_url,
                             reason: &reason,
                         });
                         continue;
@@ -217,34 +228,56 @@ async fn fetch_url<T: Transport + 'static>(
                 if r.status == 200 && offset > 0 {
                     sink.restart().await?;
                     resumed_prefix = false;
+                } else if r.status == 206 && offset > 0 {
+                    // Stitching bytes onto an existing prefix (either pre-existing
+                    // on disk or written by an earlier cut attempt) requires a
+                    // clean byte-0 retry if verification fails.
+                    resumed_prefix = true;
                 }
                 if effect.size.is_none()
                     && let Some(total) = response_total(&r, sink.len)
-                    && known_total != Some(total)
                 {
-                    known_total = Some(total);
-                    shared.emit(&Event::Started {
-                        name: &effect.name,
-                        uri: url,
-                        total: Some(total),
-                    });
+                    if total > MAX_UNBOUNDED_DOWNLOAD_BYTES {
+                        return Err(AttemptError::Checksum(format!(
+                            "download exceeds safety limit of {MAX_UNBOUNDED_DOWNLOAD_BYTES} bytes (server reported {total})"
+                        )));
+                    }
+                    if known_total != Some(total) {
+                        known_total = Some(total);
+                        shared.emit(&Event::Started {
+                            name: &effect.name,
+                            uri: &safe_url,
+                            total: Some(total),
+                        });
+                    }
                 }
                 meter.set_position(sink.len, &effect.name, shared.sink());
                 let cl = r.content_length;
-                match stream(&mut sink, r.body, cl, effect, meter, shared).await {
+                match stream(
+                    &mut sink,
+                    r.body,
+                    cl,
+                    effect,
+                    meter,
+                    shared,
+                    MAX_UNBOUNDED_DOWNLOAD_BYTES,
+                )
+                .await
+                {
                     Ok(()) => {
                         host.success();
                         drop(permit);
                         match sink.verify(effect.size, &effect.digests).await {
                             Ok(()) => return Ok(()),
                             Err(AttemptError::Checksum(_)) if resumed_prefix => {
-                                // Pre-existing partial prefix may be corrupt; retry same URL from 0.
+                                // Resumed prefix (from disk or an earlier cut attempt)
+                                // may no longer match the remote file; retry from 0.
                                 sink.restart().await?;
                                 resumed_prefix = false;
                                 use_range = false;
                                 shared.emit(&Event::Retry {
                                     name: &effect.name,
-                                    uri: url,
+                                    uri: &safe_url,
                                     reason: "checksum mismatch after resume; refetching from byte 0",
                                 });
                                 continue;
@@ -260,7 +293,7 @@ async fn fetch_url<T: Transport + 'static>(
                         use_range = false;
                         shared.emit(&Event::Retry {
                             name: &effect.name,
-                            uri: url,
+                            uri: &safe_url,
                             reason: "size mismatch after resume; refetching from byte 0",
                         });
                         continue;
@@ -276,7 +309,7 @@ async fn fetch_url<T: Transport + 'static>(
                 use_range = false;
                 shared.emit(&Event::Retry {
                     name: &effect.name,
-                    uri: url,
+                    uri: &safe_url,
                     reason: "416 Range Not Satisfiable",
                 });
                 continue;
@@ -298,7 +331,7 @@ async fn fetch_url<T: Transport + 'static>(
         }
         shared.emit(&Event::Retry {
             name: &effect.name,
-            uri: url,
+            uri: &safe_url,
             reason: &reason,
         });
         tokio::time::sleep(Duration::from_millis(250) * failures).await;
@@ -345,6 +378,7 @@ async fn stream<T: Transport, B: Body>(
     effect: &FetchEffect,
     meter: &Meter,
     shared: &Shared<T>,
+    max_unbounded: u64,
 ) -> Result<(), StreamError> {
     loop {
         let chunk = match body.next_chunk().await {
@@ -352,11 +386,15 @@ async fn stream<T: Transport, B: Body>(
             Ok(None) => break,
             Err(e) => return Err(StreamError::Net(e.to_string())),
         };
-        if effect
-            .size
-            .is_some_and(|s| sink.len + chunk.len() as u64 > s)
-        {
-            return Err(StreamError::WrongSize("more data than SIZE".into()));
+        let next_len = sink.len.checked_add(chunk.len() as u64);
+        if let Some(size) = effect.size {
+            if next_len.is_none_or(|n| n > size) {
+                return Err(StreamError::WrongSize("more data than SIZE".into()));
+            }
+        } else if next_len.is_none_or(|n| n > max_unbounded) {
+            return Err(StreamError::WrongSize(format!(
+                "download exceeds safety limit of {max_unbounded} bytes"
+            )));
         }
         sink.write(&chunk).await.map_err(StreamError::Local)?;
         meter.add(chunk.len() as u64, &effect.name, shared.sink());
@@ -448,5 +486,86 @@ impl Sink {
         hasher
             .verify(size, digests)
             .map_err(|e| AttemptError::Checksum(format!("{}: {e}", self.path.display())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    use bytes::Bytes;
+    use mortis_plan::SignaturePolicy;
+    use mortis_store::digest::HashAlgo;
+
+    use crate::engine::EngineOptions;
+    use crate::transport::TransportError;
+
+    struct VecBody(VecDeque<Bytes>);
+
+    impl Body for VecBody {
+        async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    struct DummyTransport;
+
+    impl Transport for DummyTransport {
+        type Body = VecBody;
+
+        async fn get(&self, _request: &Request) -> Result<Response<VecBody>, TransportError> {
+            Err(TransportError::Unsupported("dummy".into()))
+        }
+    }
+
+    #[test]
+    fn unbounded_stream_stops_at_safety_limit() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("mortis-dl-cap-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dest = dir.join("unbounded.bin");
+            let temp = dir.join("unbounded.bin.__download__");
+
+            let mut digests = Digests::new();
+            digests.insert("SHA512".into(), HashAlgo::Sha512.hex_digest(b"x"));
+            let effect = FetchEffect {
+                kind: ItemKind::Distfile,
+                name: "unbounded.bin".into(),
+                dest,
+                candidates: Vec::new(),
+                size: None,
+                digests: digests.clone(),
+                fetch_restricted: false,
+                signature: SignaturePolicy::Ignore,
+                mtime: None,
+                owners: Vec::new(),
+            };
+            let shared = Shared::for_test(Arc::new(DummyTransport), EngineOptions::default());
+            let meter = Meter::default();
+            let mut sink = Sink::open(&temp, 0, &digests).await.unwrap();
+            let body = VecBody(VecDeque::from([
+                Bytes::from(vec![b'a'; 600]),
+                Bytes::from(vec![b'b'; 600]),
+            ]));
+
+            let err = stream(&mut sink, body, None, &effect, &meter, &shared, 1024)
+                .await
+                .unwrap_err();
+            match err {
+                StreamError::WrongSize(msg) => {
+                    assert!(msg.contains("1024"), "expected limit error: {msg}");
+                }
+                other => panic!("expected WrongSize, got {other:?}"),
+            }
+            assert_eq!(sink.len, 600, "chunk exceeding limit must not be written");
+            drop(sink);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
