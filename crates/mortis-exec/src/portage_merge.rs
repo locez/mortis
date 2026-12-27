@@ -39,6 +39,10 @@ const STDERR_RING_CAP: usize = 200;
 /// Grace period waiting for the daemon to exit cleanly after `{"cmd":"quit"}`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default per-RPC timeout protecting against a wedged Portage daemon while
+/// remaining generous for heavy `dblink.merge` / `pkg_postinst` hooks.
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(1800);
+
 /// Configuration for [`PortageMergeProvider`].
 #[derive(Debug, Clone)]
 pub struct PortageMergeConfig {
@@ -257,6 +261,15 @@ impl MergeWorker {
         Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
     }
 
+    /// Kills and reaps a timed-out worker, draining trailing stderr.
+    async fn kill_and_reap(mut self) -> String {
+        let _ = self.stdin.take();
+        let _ = self.child.kill().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr_task).await;
+        self.stderr_tail()
+    }
+
     /// Reaps a dead/crashed worker and awaits full stderr drain for diagnostics.
     async fn reap_crashed(mut self) -> (Option<i32>, String) {
         let _ = self.stdin.take();
@@ -300,6 +313,8 @@ struct HelperResponse {
     deselected_world: Vec<String>,
     eroot: Option<PathBuf>,
     noinfo: bool,
+    infopath: Option<String>,
+    infodir: Option<String>,
 }
 
 fn parse_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
@@ -353,6 +368,16 @@ fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
             .get("noinfo")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        infopath: parsed
+            .get("infopath")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        infodir: parsed
+            .get("infodir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
     }
 }
 
@@ -375,6 +400,7 @@ fn dir_mtime_ns(path: &Path) -> Option<(i64, i64)> {
 #[derive(Debug, Clone)]
 pub struct PortageMergeProvider {
     config: PortageMergeConfig,
+    rpc_timeout: Duration,
     worker: Arc<Mutex<Option<MergeWorker>>>,
     wave_state: Arc<StdMutex<WaveMutationState>>,
 }
@@ -384,9 +410,16 @@ impl PortageMergeProvider {
     pub fn new(config: PortageMergeConfig) -> Self {
         Self {
             config,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
             worker: Arc::new(Mutex::new(None)),
             wave_state: Arc::new(StdMutex::new(WaveMutationState::default())),
         }
+    }
+
+    /// Overrides the per-RPC daemon timeout (default 30 minutes).
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout;
+        self
     }
 
     fn note_pre_mutation(&self) {
@@ -421,14 +454,14 @@ impl PortageMergeProvider {
         let _ = self.take_wave_state();
         self.invoke_finalize_wave(merged, deselect)
             .await
-            .map(|(outcome, _, _)| outcome)
+            .map(|(outcome, _)| outcome)
     }
 
     async fn invoke_finalize_wave(
         &self,
         merged: &[MergedSummary],
         deselect: &[String],
-    ) -> Result<(FinalizeOutcome, Option<PathBuf>, bool), ExecError> {
+    ) -> Result<(FinalizeOutcome, HelperResponse), ExecError> {
         let items: Vec<serde_json::Value> = merged
             .iter()
             .map(|m| {
@@ -449,19 +482,16 @@ impl PortageMergeProvider {
         let resp = self
             .invoke_helper("finalize-wave", "wave", payload, true)
             .await?;
-        Ok((
-            FinalizeOutcome {
-                elogs: resp.elogs,
-                protected_files: resp.protected_files,
-                preserved_libs: resp.preserved_libs,
-                world_notices: resp.world_notices,
-                recorded_world: resp.recorded_world,
-                deselected_world: resp.deselected_world,
-                notices: resp.notices,
-            },
-            resp.eroot,
-            resp.noinfo,
-        ))
+        let outcome = FinalizeOutcome {
+            elogs: resp.elogs.clone(),
+            protected_files: resp.protected_files.clone(),
+            preserved_libs: resp.preserved_libs.clone(),
+            world_notices: resp.world_notices.clone(),
+            recorded_world: resp.recorded_world.clone(),
+            deselected_world: resp.deselected_world.clone(),
+            notices: resp.notices.clone(),
+        };
+        Ok((outcome, resp))
     }
 
     /// Creates a merge provider from a loaded [`PortageConfig`].
@@ -512,42 +542,53 @@ impl PortageMergeProvider {
         {
             let _ = dead.reap_crashed().await;
         }
-        if guard.is_none() {
-            *guard = Some(MergeWorker::spawn(&self.config, subcommand, cpv_label)?);
-        }
-
-        let worker = guard.as_mut().expect("worker initialized above");
+        // Take ownership of the worker out of the mutex BEFORE starting I/O so
+        // if this RPC future is cancelled/dropped mid-flight, `worker` drops
+        // (closing stdin + killing child) and `*guard` stays `None` — guaranteeing
+        // the next RPC spawns a fresh daemon with zero stdout desync!
+        let mut worker = match guard.take() {
+            Some(w) => w,
+            None => MergeWorker::spawn(&self.config, subcommand, cpv_label)?,
+        };
         worker.clear_stderr();
 
-        if let Err(write_err) = worker.send_request_line(&body).await {
-            let dead = guard.take().expect("worker present");
-            let (code, tail) = dead.reap_crashed().await;
-            return Err(format_crash_error(
-                subcommand,
-                cpv_label,
-                code,
-                &tail,
-                Some(&write_err.to_string()),
-            ));
-        }
+        let rpc_res = tokio::time::timeout(self.rpc_timeout, async {
+            worker.send_request_line(&body).await?;
+            worker.read_response_line().await
+        })
+        .await;
 
-        let resp_line = match worker.read_response_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => {
-                let dead = guard.take().expect("worker present");
-                let (code, tail) = dead.reap_crashed().await;
+        let resp_line = match rpc_res {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => {
+                let (code, tail) = worker.reap_crashed().await;
                 return Err(format_crash_error(subcommand, cpv_label, code, &tail, None));
             }
-            Err(read_err) => {
-                let dead = guard.take().expect("worker present");
-                let (code, tail) = dead.reap_crashed().await;
+            Ok(Err(io_err)) => {
+                let (code, tail) = worker.reap_crashed().await;
                 return Err(format_crash_error(
                     subcommand,
                     cpv_label,
                     code,
                     &tail,
-                    Some(&read_err.to_string()),
+                    Some(&io_err.to_string()),
                 ));
+            }
+            Err(_) => {
+                let tail = worker.kill_and_reap().await;
+                let header = format!(
+                    "merge_helper {subcommand} timed out after {}s",
+                    self.rpc_timeout.as_secs()
+                );
+                let message = if tail.is_empty() {
+                    header
+                } else {
+                    format!("{header}:\n{tail}")
+                };
+                return Err(ExecError::Merge {
+                    cpv: cpv_label.to_owned(),
+                    message,
+                });
             }
         };
 
@@ -578,9 +619,7 @@ impl PortageMergeProvider {
             Err(parse_err) => {
                 // Protocol desync: discard worker so subsequent requests respawn cleanly.
                 let tail = worker.settle_stderr_tail().await;
-                if let Some(bad) = guard.take() {
-                    bad.shutdown().await;
-                }
+                worker.shutdown().await;
                 let message = if tail.is_empty() {
                     format!("merge_helper {subcommand} returned invalid JSON: {parse_err}")
                 } else {
@@ -588,15 +627,17 @@ impl PortageMergeProvider {
                         "merge_helper {subcommand} returned invalid JSON ({parse_err}):\n{tail}"
                     )
                 };
-                Err(ExecError::Merge {
+                return Err(ExecError::Merge {
                     cpv: cpv_label.to_owned(),
                     message,
-                })
+                });
             }
         };
 
-        if shutdown_after && let Some(w) = guard.take() {
-            w.shutdown().await;
+        if shutdown_after {
+            worker.shutdown().await;
+        } else {
+            *guard = Some(worker);
         }
         outcome
     }
@@ -725,18 +766,30 @@ impl MergeProvider for PortageMergeProvider {
     ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
             let state = self.take_wave_state();
-            let (outcome, resp_eroot, noinfo) = self.invoke_finalize_wave(merged, deselect).await?;
-            let eroot = resp_eroot.unwrap_or_else(|| self.config.root.clone());
-            let info_dir = eroot.join("usr/share/info");
-            if !noinfo && (!merged.is_empty() || state.had_mutation) && info_dir.is_dir() {
-                let should_regen = eroot != self.config.root
-                    || !info_dir.join("dir").exists()
-                    || state
-                        .pre_info_mtime
-                        .is_none_or(|pre| pre != dir_mtime_ns(&info_dir));
+            let (outcome, resp) = self.invoke_finalize_wave(merged, deselect).await?;
+            let eroot = resp.eroot.unwrap_or_else(|| self.config.root.clone());
+            if !resp.noinfo && (!merged.is_empty() || state.had_mutation) {
+                let info_dirs = crate::native_finalize::resolve_info_dirs(
+                    &eroot,
+                    resp.infopath.as_deref(),
+                    resp.infodir.as_deref(),
+                );
+                let default_info = eroot.join("usr/share/info");
+                let has_extra_dir = info_dirs.iter().any(|d| {
+                    let p = eroot.join(d.trim_start_matches('/'));
+                    p != default_info && p.is_dir()
+                });
+                let should_regen = has_extra_dir
+                    || (default_info.is_dir()
+                        && (eroot != self.config.root
+                            || !default_info.join("dir").exists()
+                            || state
+                                .pre_info_mtime
+                                .is_none_or(|pre| pre != dir_mtime_ns(&default_info))));
                 if should_regen {
                     let _ = tokio::task::spawn_blocking(move || {
-                        mortis_merge::finalize::regen_info_dirs(&eroot, &[]);
+                        let refs: Vec<&str> = info_dirs.iter().map(String::as_str).collect();
+                        mortis_merge::finalize::regen_info_dirs(&eroot, &refs);
                     })
                     .await;
                 }

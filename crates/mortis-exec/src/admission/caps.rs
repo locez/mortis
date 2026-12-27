@@ -123,6 +123,60 @@ pub fn portage_tmpdir_override(
     found.map(PathBuf::from)
 }
 
+/// Resolves effective `SANDBOX_WRITE` for a package by merging process env,
+/// `make.conf`, and matching `/etc/portage/package.env` entries (colon-separated,
+/// deduplicated in order) so jobserver FIFO injection never clobbers user paths.
+pub fn sandbox_write_for_pkg(
+    config: &PortageConfig,
+    cpv_str: &str,
+    slot_str: &str,
+    repo: Option<&str>,
+    env_sandbox_write: Option<&str>,
+) -> Option<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_list = |raw: &str| {
+        for part in raw.split(':') {
+            let trimmed = part.trim();
+            if trimmed.is_empty()
+                || matches!(trimmed, "$SANDBOX_WRITE" | "${SANDBOX_WRITE}")
+                || entries.iter().any(|e| e == trimmed)
+            {
+                continue;
+            }
+            entries.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(val) = env_sandbox_write {
+        push_list(val);
+    }
+    if let Some(val) = config.var("SANDBOX_WRITE") {
+        push_list(val);
+    }
+    if let Ok(cpv) = cpv_str.parse::<Cpv>() {
+        let slot = slot_str.parse::<Slot>().ok();
+        for (pattern_str, env_names) in &config.user_package_env {
+            let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
+                continue;
+            };
+            if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
+                continue;
+            }
+            for env_name in env_names {
+                if let Some(val) = config
+                    .env_files
+                    .get(env_name)
+                    .and_then(|m| m.get("SANDBOX_WRITE"))
+                {
+                    push_list(val);
+                }
+            }
+        }
+    }
+
+    (!entries.is_empty()).then(|| entries.join(":"))
+}
+
 /// Resolves effective `PORTAGE_TMPDIR` for a package (honoring `package.env`).
 pub fn portage_tmpdir_for_pkg(
     config: &PortageConfig,

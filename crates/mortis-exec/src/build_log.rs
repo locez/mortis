@@ -161,6 +161,8 @@ pub(crate) fn detect_phase_banner(line: &str) -> Option<&'static str> {
         Some("test")
     } else if rest.starts_with("Install") {
         Some("install")
+    } else if rest.starts_with("Packaging") || rest.starts_with("Building binary") {
+        Some("package")
     } else {
         None
     }
@@ -180,6 +182,7 @@ fn detect_error_phase(line: &str) -> Option<&'static str> {
         "compile" => Some("compile"),
         "test" => Some("test"),
         "install" => Some("install"),
+        "package" => Some("package"),
         _ => None,
     }
 }

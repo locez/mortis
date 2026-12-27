@@ -100,6 +100,8 @@ pub struct BuildTask {
     pub run_tests: bool,
     /// Installed versions in the same `(category/package, base_slot)` (`REPLACING_VERSIONS`).
     pub replacing_versions: Vec<String>,
+    /// True when this package belongs to `@system` (used for `FEATURES=buildsyspkg`).
+    pub in_system: bool,
 }
 
 /// Per-job environment overrides computed by the admission controller and FIFO

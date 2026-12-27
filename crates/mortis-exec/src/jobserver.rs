@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -127,6 +127,32 @@ impl FifoJobserver {
     /// Releases a previously acquired token byte back into the FIFO.
     pub fn release_token(&self, token: u8) -> io::Result<()> {
         (&self.handle).write_all(&[token])
+    }
+
+    /// Drains any remaining bytes from the FIFO and restores the token count to
+    /// [`Self::initial_tokens`] (`capacity - 1`).
+    ///
+    /// Must be called ONLY when no child build processes are active
+    /// (`active_builds.total == 0`) so tokens leaked by OOM-killed or
+    /// `SIGKILL`ed children never permanently starve later builds to `-j1`.
+    /// Returns the number of leaked tokens replenished.
+    pub fn reseed_tokens(&self) -> io::Result<usize> {
+        let mut drained = 0usize;
+        let mut buf = [0u8; 256];
+        loop {
+            match (&self.handle).read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => drained += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if self.initial_tokens > 0 {
+            let buf = vec![b'+'; self.initial_tokens];
+            (&self.handle).write_all(&buf)?;
+        }
+        Ok(self.initial_tokens.saturating_sub(drained))
     }
 
     /// Builds the `MAKEFLAGS` value with `-j<jobs> --jobserver-auth=fifo:<path>`,
@@ -260,48 +286,25 @@ fn create_fifo(path: &Path) -> io::Result<()> {
     }
 }
 
+#[allow(unsafe_code)]
 pub(crate) fn is_root_euid() -> bool {
-    fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+    // SAFETY: `geteuid(2)` is always safe to call and cannot fail.
+    unsafe { libc::geteuid() == 0 }
 }
 
 pub(crate) fn lookup_portage_ids() -> Option<(Option<u32>, u32)> {
-    let group_text = fs::read_to_string("/etc/group").ok()?;
-    let gid = parse_group_gid(&group_text, "portage")?;
-    let uid = fs::read_to_string("/etc/passwd")
-        .ok()
-        .and_then(|text| parse_passwd_uid(&text, "portage"));
+    let root = Path::new("/");
+    let gid = mortis_store::user_db::lookup_gid(root, "portage")?;
+    let uid = mortis_store::user_db::lookup_uid(root, "portage");
     Some((uid, gid))
-}
-
-/// Parses a Unix `/etc/group` file and returns the GID for `group_name`.
-pub(crate) fn parse_group_gid(content: &str, group_name: &str) -> Option<u32> {
-    for line in content.lines() {
-        let mut fields = line.split(':');
-        if fields.next() == Some(group_name) {
-            let _passwd = fields.next();
-            return fields.next()?.trim().parse().ok();
-        }
-    }
-    None
-}
-
-/// Parses a Unix `/etc/passwd` file and returns the UID for `user_name`.
-pub(crate) fn parse_passwd_uid(content: &str, user_name: &str) -> Option<u32> {
-    for line in content.lines() {
-        let mut fields = line.split(':');
-        if fields.next() == Some(user_name) {
-            let _passwd = fields.next();
-            return fields.next()?.trim().parse().ok();
-        }
-    }
-    None
 }
 
 /// Ensures Portage `FEATURES=userpriv` (`portage:portage`) builds can traverse
 /// the jobserver directory and open the FIFO `O_RDWR` when `mortis` runs as
-/// `root`. Uses `0750` dir + `0660` FIFO owned by `portage` (falling back to
-/// `0755` / `0666` if the `portage` group is absent or `chown` fails). Non-root
-/// runs keep strict `0700` / `0600`.
+/// `root`. Uses `0750` dir + `0660` FIFO owned by `portage`; refuses to fall
+/// back to a world-writable `0666` FIFO if the `portage` group is absent or
+/// `chown` fails (callers fall back gracefully to bounded per-job `-jK`).
+/// Non-root runs keep strict `0700` / `0600`.
 pub(crate) fn configure_userpriv_access(
     dir: &Path,
     fifo: &Path,
@@ -321,9 +324,10 @@ pub(crate) fn configure_userpriv_access(
         fs::set_permissions(fifo, Permissions::from_mode(0o660))?;
         return Ok(());
     }
-    fs::set_permissions(dir, Permissions::from_mode(0o755))?;
-    fs::set_permissions(fifo, Permissions::from_mode(0o666))?;
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "cannot configure portage-owned jobserver FIFO without portage group",
+    ))
 }
 
 fn cleanup_paths(fifo: &Path, dir: &Path) -> io::Result<()> {
@@ -430,18 +434,30 @@ mod tests {
     }
 
     #[test]
-    fn userpriv_permissions_support_portage_group_and_fallback() {
-        assert_eq!(
-            parse_group_gid("root:x:0:\nportage:x:250:locez\n", "portage"),
-            Some(250)
-        );
-        assert_eq!(
-            parse_passwd_uid(
-                "root:x:0:0:root:/root:/bin/sh\nportage:x:250:250:portage:/var/lib/portage/home:/sbin/nologin\n",
-                "portage"
-            ),
-            Some(250)
-        );
+    fn reseed_tokens_replenishes_leaked_tokens_to_initial_capacity() {
+        let js = FifoJobserver::new(5).unwrap();
+        assert_eq!(js.initial_tokens(), 4);
+
+        // Simulate SIGKILLed children leaking 3 of the 4 tokens.
+        for _ in 0..3 {
+            assert_eq!(js.try_acquire_token().unwrap(), Some(b'+'));
+        }
+        assert_eq!(js.reseed_tokens().unwrap(), 3);
+
+        // Full capacity (4 explicit tokens) is available again.
+        for _ in 0..4 {
+            assert_eq!(js.try_acquire_token().unwrap(), Some(b'+'));
+        }
+        assert_eq!(js.try_acquire_token().unwrap(), None);
+
+        // Reseeding an empty FIFO restores all 4 tokens.
+        assert_eq!(js.reseed_tokens().unwrap(), 4);
+        assert_eq!(js.reseed_tokens().unwrap(), 0);
+    }
+
+    #[test]
+    fn userpriv_permissions_support_portage_group_and_refuse_world_writable_fallback() {
+        use std::os::unix::fs::MetadataExt;
 
         let js = FifoJobserver::new(2).unwrap();
         let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -463,9 +479,9 @@ mod tests {
         assert_eq!(mode_of(js.dir()), 0o750);
         assert_eq!(mode_of(js.path()), 0o660);
 
-        // Root without portage group falls back to 0755 dir + 0666 FIFO.
-        configure_userpriv_access(js.dir(), js.path(), true, None).unwrap();
-        assert_eq!(mode_of(js.dir()), 0o755);
-        assert_eq!(mode_of(js.path()), 0o666);
+        // Root without portage group MUST fail closed (never chmod to world-writable 0666).
+        let err = configure_userpriv_access(js.dir(), js.path(), true, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_ne!(mode_of(js.path()), 0o666);
     }
 }

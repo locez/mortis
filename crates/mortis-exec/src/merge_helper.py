@@ -518,7 +518,10 @@ def _cmd_finalize_wave(portage, req):
                 preserved_libs.append({"cpv": str(owner), "paths": paths})
 
     config_protect = settings.get("CONFIG_PROTECT", "").split()
-    protected_files = _find_cfg_updates(settings["EROOT"], config_protect)
+    config_protect_mask = settings.get("CONFIG_PROTECT_MASK", "").split()
+    protected_files = _find_cfg_updates(
+        settings["EROOT"], config_protect, config_protect_mask
+    )
     return True, notices, None, {
         "elogs": elogs,
         "protected_files": protected_files,
@@ -528,6 +531,8 @@ def _cmd_finalize_wave(portage, req):
         "deselected_world": deselected_world,
         "eroot": settings["EROOT"],
         "noinfo": "noinfo" in settings.features,
+        "infopath": settings.get("INFOPATH", ""),
+        "infodir": settings.get("INFODIR", ""),
     }
 
 
@@ -550,16 +555,55 @@ def _is_cfg_update_file(fname):
     return (
         fname.startswith("._cfg")
         and len(fname) > 10
+        and fname[5:9].isascii()
+        and fname[5:9].isdigit()
         and fname[9] == "_"
         and not fname.endswith("~")
         and not fname.lower().endswith(".bak")
     )
 
 
-def _find_cfg_updates(eroot, config_protect):
+def _resolve_rule_path(eroot, rel):
+    raw = os.path.join(eroot, rel.lstrip(os.sep))
+    real = os.path.realpath(raw)
+    return real, os.path.isdir(real)
+
+
+def _rule_matches(rule, rule_is_dir, target):
+    if target == rule:
+        return True
+    if not rule_is_dir:
+        return False
+    if rule == os.sep:
+        return target.startswith(os.sep)
+    return target.startswith(rule + os.sep)
+
+
+def _is_path_masked(target, protect_rules, mask_rules):
+    if not mask_rules:
+        return False
+    best_protect = 0
+    for rule, is_dir in protect_rules:
+        if _rule_matches(rule, is_dir, target):
+            best_protect = max(best_protect, len(rule))
+    best_mask = 0
+    for rule, is_dir in mask_rules:
+        if _rule_matches(rule, is_dir, target):
+            best_mask = max(best_mask, len(rule))
+    return best_mask > 0 and best_mask >= best_protect
+
+
+def _find_cfg_updates(eroot, config_protect, config_protect_mask=()):
+    effective_protect = _effective_config_protect(config_protect)
+    if not effective_protect:
+        return []
+    effective_mask = _effective_config_protect(config_protect_mask)
+    protect_rules = [_resolve_rule_path(eroot, rel) for rel in effective_protect]
+    mask_rules = [_resolve_rule_path(eroot, rel) for rel in effective_mask]
+
     found = set()
     seen_dirs = set()
-    for rel in _effective_config_protect(config_protect):
+    for rel in effective_protect:
         target = os.path.join(eroot, rel.lstrip(os.sep))
         if os.path.isdir(target):
             real = os.path.realpath(target)
@@ -570,7 +614,10 @@ def _find_cfg_updates(eroot, config_protect):
                 for dirpath, dirs, files in os.walk(real):
                     dirs[:] = [d for d in dirs if not d.startswith(".")]
                     for fname in files:
-                        if _is_cfg_update_file(fname):
+                        if not _is_cfg_update_file(fname):
+                            continue
+                        real_target = os.path.join(dirpath, fname[10:])
+                        if not _is_path_masked(real_target, protect_rules, mask_rules):
                             found.add(os.path.join(dirpath, fname))
             except OSError:
                 pass
@@ -578,6 +625,9 @@ def _find_cfg_updates(eroot, config_protect):
             parent, base = os.path.split(target.rstrip(os.sep))
             if base and os.path.isdir(parent):
                 real_parent = os.path.realpath(parent)
+                real_target = os.path.join(real_parent, base)
+                if _is_path_masked(real_target, protect_rules, mask_rules):
+                    continue
                 suffix = f"_{base}"
                 try:
                     for fname in os.listdir(real_parent):
@@ -787,8 +837,11 @@ def _dispatch_one(out, portage, handlers, cmd, req):
 
 
 def _run_daemon(out):
+    global _bintree_populated
     portage = _import_portage()
     handlers = _handlers()
+    cur_config_root = os.environ.get("PORTAGE_CONFIGROOT")
+    cur_root = os.environ.get("ROOT")
     while True:
         raw_line = sys.stdin.readline()
         if not raw_line:
@@ -803,6 +856,16 @@ def _run_daemon(out):
                 _flush_logs()
                 _emit(out, {"ok": True, "notices": []})
                 return 0
+            req_cfg = req.get("config_root")
+            req_root = req.get("root")
+            if (req_cfg and req_cfg != cur_config_root) or (
+                req_root and req_root != cur_root
+            ):
+                _apply_roots(req)
+                portage._reset_legacy_globals()
+                _bintree_populated = False
+                cur_config_root = os.environ.get("PORTAGE_CONFIGROOT")
+                cur_root = os.environ.get("ROOT")
             _dispatch_one(out, portage, handlers, cmd, req)
         except Exception as exc:
             _flush_logs()

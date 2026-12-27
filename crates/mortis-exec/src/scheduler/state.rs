@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use mortis_merge::PreparedBinpkg;
@@ -557,13 +558,13 @@ pub(super) fn handle_build_result(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handle_merge_result(
+pub(super) async fn handle_merge_result(
     wave: &CompiledWave,
     state: &mut WaveState,
     barrier_waiting: &mut Option<BarrierState>,
     res: MergeTaskResult,
     sink: Option<&dyn ExecEventSink>,
-    emerge_log: Option<&EmergeLog>,
+    emerge_log: Option<&Arc<EmergeLog>>,
     root: &Path,
     keep_going: bool,
     fatal_stop: &mut bool,
@@ -610,13 +611,20 @@ pub(super) fn handle_merge_result(
             };
             if is_unmerge {
                 if let Some(log) = emerge_log {
-                    log.log_unmerge_result(&node.action.cpv, true);
+                    log.log_unmerge_result_async(node.action.cpv.clone(), true)
+                        .await;
                 }
                 emit(sink, &ExecEvent::UnmergeFinished { item: &report });
             } else {
                 if let Some(log) = emerge_log {
                     let ord = state.assign_emerge_ordinal(idx);
-                    log.log_pkg_complete(ord, state.total_merges, &node.action.cpv, root);
+                    log.log_pkg_complete_async(
+                        ord,
+                        state.total_merges,
+                        node.action.cpv.clone(),
+                        root.to_path_buf(),
+                    )
+                    .await;
                 }
                 emit(sink, &ExecEvent::MergeFinished { item: &report });
             }
@@ -627,7 +635,8 @@ pub(super) fn handle_merge_result(
             if let Some(report) = state.reports[idx].as_ref() {
                 if is_unmerge {
                     if let Some(log) = emerge_log {
-                        log.log_unmerge_result(&node.action.cpv, false);
+                        log.log_unmerge_result_async(node.action.cpv.clone(), false)
+                            .await;
                     }
                     emit(sink, &ExecEvent::UnmergeFinished { item: report });
                 } else {
@@ -642,20 +651,32 @@ pub(super) fn handle_merge_result(
         }
     }
 
+    clear_done_barrier(barrier_waiting, wave, state, sink);
+    to_abort
+}
+
+/// Clears `barrier_waiting` whenever its target node has transitioned to
+/// `ActionPhase::Done` (whether merged, failed, or cascade-skipped under
+/// `--keep-going`), preventing permanent build-admission starvation.
+pub(super) fn clear_done_barrier(
+    barrier_waiting: &mut Option<BarrierState>,
+    wave: &CompiledWave,
+    state: &WaveState,
+    sink: Option<&dyn ExecEventSink>,
+) {
     if let Some(b) = *barrier_waiting
-        && b.target == idx
+        && state.phase[b.target] == ActionPhase::Done
     {
         *barrier_waiting = None;
         if b.waited {
             emit(
                 sink,
                 &ExecEvent::BarrierReleased {
-                    cpv: &node.action.cpv,
+                    cpv: &wave.nodes[b.target].action.cpv,
                 },
             );
         }
     }
-    to_abort
 }
 
 pub(super) fn is_merge_ready(

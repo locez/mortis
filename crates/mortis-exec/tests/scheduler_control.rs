@@ -357,8 +357,8 @@ fn psi_mega_and_package_env_j1_caps_are_enforced_in_scheduler() {
             tokio::time::sleep(Duration::from_millis(60)).await;
             assert_eq!(
                 trace_bg.active_builds.load(Ordering::SeqCst),
-                0,
-                "PSI pressure must pause build admission"
+                1,
+                "Gate 1 exempts active.total == 0 while PSI pauses additional parallel builds"
             );
             let mut cool = probe_bg.0.lock().unwrap().clone();
             cool.psi = Some(PsiSnapshot {

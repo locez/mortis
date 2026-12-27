@@ -104,6 +104,48 @@ impl FetchEventSink for FetchEventBridge {
     }
 }
 
+/// RAII panic guard ensuring a panicking fetch task ALWAYS reports failure to
+/// the scheduler event loop instead of hanging the wave forever.
+struct FetchPanicGuard {
+    tx: Option<mpsc::UnboundedSender<LoopEvent>>,
+    unit_idx: usize,
+    owners: Vec<usize>,
+}
+
+impl FetchPanicGuard {
+    fn send_result(
+        mut self,
+        binpkg_dest: Option<(usize, std::path::PathBuf)>,
+        result: Result<(), String>,
+    ) {
+        if let Some(tx) = self.tx.take() {
+            let owners = std::mem::take(&mut self.owners);
+            let _ = tx.send(LoopEvent::Fetch(FetchTaskResult {
+                unit_idx: self.unit_idx,
+                owners,
+                binpkg_dest,
+                result,
+            }));
+        }
+    }
+}
+
+impl Drop for FetchPanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(tx) = self.tx.take()
+        {
+            let owners = std::mem::take(&mut self.owners);
+            let _ = tx.send(LoopEvent::Fetch(FetchTaskResult {
+                unit_idx: self.unit_idx,
+                owners,
+                binpkg_dest: None,
+                result: Err("fetch task panicked".to_owned()),
+            }));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_fetch_unit(
     unit_idx: usize,
@@ -121,6 +163,11 @@ pub(super) fn spawn_fetch_unit(
         .map(|&idx| wave.nodes[idx].action.cpv.clone())
         .unwrap_or_else(|| unit.id.clone());
     tokio::spawn(async move {
+        let guard = FetchPanicGuard {
+            tx: Some(tx),
+            unit_idx,
+            owners: live_owners,
+        };
         let _permit = sem.acquire_owned().await;
         let mut fetch_caps = Capabilities::default();
         if let Some(v) = verifier {
@@ -151,12 +198,7 @@ pub(super) fn spawn_fetch_unit(
             }
             Err(err) => Err(err.to_string()),
         };
-        let _ = tx.send(LoopEvent::Fetch(FetchTaskResult {
-            unit_idx,
-            owners: live_owners,
-            binpkg_dest: unit.binpkg_dest,
-            result,
-        }));
+        guard.send_result(unit.binpkg_dest, result);
     })
 }
 

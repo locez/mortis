@@ -25,7 +25,8 @@ use crate::seam::BuildEnv;
 use caps::apply_jobs_flag;
 pub use caps::{
     ExistingCaps, existing_caps_for_pkg, is_mega_package, parse_checkreqs_memory, parse_jobs_flag,
-    portage_tmpdir_for_pkg, portage_tmpdir_override, scan_ebuild_checkreqs_memory, strip_jobs_flag,
+    portage_tmpdir_for_pkg, portage_tmpdir_override, sandbox_write_for_pkg,
+    scan_ebuild_checkreqs_memory, strip_jobs_flag,
 };
 pub use probe::{
     HostMetrics, HostProbe, LinuxHostProbe, MemSnapshot, PsiSnapshot, TmpdirSnapshot,
@@ -244,8 +245,11 @@ impl AdmissionController {
             return AdmissionDecision::Deny(AdmissionReason::ConcurrencyLimit);
         }
 
-        // Gate 1: Memory PSI (no-op when unreadable).
+        // Gate 1: Memory PSI (no-op when unreadable; only gates when >= 1 build
+        // is active so persistent external memory pressure cannot deadlock even
+        // a single build indefinitely).
         if let Some(psi) = metrics.psi
+            && active.total > 0
             && (psi.some_avg10 > self.config.psi_some_threshold
                 || psi.full_avg10 > self.config.psi_full_threshold)
         {
@@ -347,10 +351,15 @@ impl AdmissionController {
         env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
         env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
 
-        // GNU Make 4.4 ignores `-jN` when `--jobserver-auth=fifo:` is set and
-        // draws up to `js.capacity()` tokens. Attach the FIFO only when
-        // `base_k > 1` and any explicit `MAKEOPTS -j` cap is >= `js.capacity()`;
-        // otherwise omit the FIFO and tighten `MAKEOPTS` when `make_jobs != Some(base_k)`.
+        // GNU Make 4.4+ resets/disables the FIFO jobserver if `-jN` is passed on
+        // the command line via `emake` (`MAKEOPTS`), so we strip `-j` from
+        // `MAKEOPTS` while exporting `-j<base_k> --jobserver-auth=fifo:<path>`
+        // in `MAKEFLAGS`. Gentoo's `multiprocessing.eclass` (`_get_all_makeopts`)
+        // reads `${MAKEOPTS} ${GNUMAKEFLAGS} ${MAKEFLAGS}`, so `makeopts_jobs`
+        // / `get_makeopts_jobs` still recover `<base_k>` cleanly.
+        // Attach the FIFO only when `base_k > 1` and any explicit `MAKEOPTS -j`
+        // cap is >= `js.capacity()`; otherwise omit the FIFO and tighten
+        // `MAKEOPTS` when `make_jobs != Some(base_k)`.
         let attach_jobserver =
             jobserver.filter(|js| base_k > 1 && caps.make_jobs.is_none_or(|m| m >= js.capacity()));
         if let Some(js) = attach_jobserver {
@@ -481,8 +490,20 @@ mod tests {
             some_avg10: 5.5,
             full_avg10: 0.0,
         });
-        assert_eq!(
+        // Gate 1 exempts `active.total == 0` so persistent external pressure
+        // cannot deadlock a wave with zero active builds.
+        assert!(matches!(
             ctrl.evaluate(&pkg, &active, &some_hot),
+            AdmissionDecision::Admit { .. }
+        ));
+
+        let active_one = ActiveBuilds {
+            total: 1,
+            allocated_cores: 2,
+            ..ActiveBuilds::default()
+        };
+        assert_eq!(
+            ctrl.evaluate(&pkg, &active_one, &some_hot),
             AdmissionDecision::Deny(AdmissionReason::PsiPressure)
         );
 
@@ -492,7 +513,7 @@ mod tests {
             full_avg10: 1.60,
         });
         assert!(matches!(
-            ctrl.evaluate(&pkg, &active, &full_reclaim),
+            ctrl.evaluate(&pkg, &active_one, &full_reclaim),
             AdmissionDecision::Admit { .. }
         ));
 
@@ -501,8 +522,12 @@ mod tests {
             some_avg10: 0.2,
             full_avg10: 2.05,
         });
-        assert_eq!(
+        assert!(matches!(
             ctrl.evaluate(&pkg, &active, &full_hot),
+            AdmissionDecision::Admit { .. }
+        ));
+        assert_eq!(
+            ctrl.evaluate(&pkg, &active_one, &full_hot),
             AdmissionDecision::Deny(AdmissionReason::PsiPressure)
         );
     }

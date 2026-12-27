@@ -10,29 +10,57 @@
 //! OFD-locked atomic `@world` updates, `preserved_libs_registry` summary, and
 //! `CONFIG_PROTECT` `._cfgNNNN_*` scanning.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mortis_merge::MergeConfig;
 use mortis_merge::finalize::{
     find_cfg_updates, read_preserved_libs_summary, regen_info_dirs, update_world_locked,
 };
-use mortis_plan::PreservedLib;
+use mortis_plan::{ElogEntry, PreservedLib};
 use mortis_pms::Cpv;
 
 use crate::seam::{ExecError, FinalizeOutcome, MergedSummary};
 
+/// Canonical Portage ebuild phase ordering (`portage.const.EBUILD_PHASES`) used
+/// when draining `<build_dir>/temp/logging/<phase>` on zero-hook source builds.
+const EBUILD_PHASES: &[&str] = &[
+    "pretend",
+    "setup",
+    "unpack",
+    "prepare",
+    "configure",
+    "compile",
+    "test",
+    "install",
+    "instprep",
+    "preinst",
+    "postinst",
+    "prerm",
+    "postrm",
+    "config",
+    "info",
+    "nofetch",
+    "other",
+];
+
+/// Valid Portage elog message levels (`portage.elog.messages._log_levels`).
+const VALID_ELOG_LEVELS: &[&str] = &["INFO", "WARN", "ERROR", "LOG", "QA"];
+
 /// Atomically captured snapshot of per-wave flags returned by [`WaveFlags::take_all`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WaveFlagsSnapshot {
     pub(crate) daemon_started: bool,
     pub(crate) touched_env_d: bool,
     pub(crate) touched_shared_libs: bool,
     pub(crate) touched_info_dir: bool,
+    pub(crate) elogs: Vec<ElogEntry>,
 }
 
 /// Per-wave atomic state shared across clones of [`crate::NativeMergeProvider`].
@@ -42,6 +70,7 @@ pub(crate) struct WaveFlags {
     touched_env_d: AtomicBool,
     touched_shared_libs: AtomicBool,
     touched_info_dir: AtomicBool,
+    elogs: Mutex<Vec<ElogEntry>>,
 }
 
 impl WaveFlags {
@@ -68,24 +97,168 @@ impl WaveFlags {
         }
     }
 
-    /// Atomically reads and resets all 4 per-wave flags so a reused provider
-    /// always begins the next wave cleanly.
+    /// Records build-phase elog messages collected from `<build_dir>/temp/logging/`.
+    pub(crate) fn record_elog(&self, entry: ElogEntry) {
+        if entry.messages.is_empty() {
+            return;
+        }
+        if let Ok(mut list) = self.elogs.lock() {
+            list.push(entry);
+        }
+    }
+
+    /// Atomically reads and resets all per-wave flags and collected elogs so a
+    /// reused provider always begins the next wave cleanly.
     pub(crate) fn take_all(&self) -> WaveFlagsSnapshot {
+        let elogs = self
+            .elogs
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
         WaveFlagsSnapshot {
             daemon_started: self.daemon_started.swap(false, Ordering::AcqRel),
             touched_env_d: self.touched_env_d.swap(false, Ordering::AcqRel),
             touched_shared_libs: self.touched_shared_libs.swap(false, Ordering::AcqRel),
             touched_info_dir: self.touched_info_dir.swap(false, Ordering::AcqRel),
+            elogs,
         }
     }
 }
 
+/// Collects build-phase `elog`/`ewarn`/`eerror`/`eqawarn`/`einfo` messages from
+/// `<build_dir>/temp/logging/<phase>` before `build_dir` cleanup on zero-hook
+/// source builds (matching Portage's `collect_ebuild_messages` + `mod_echo`).
+///
+/// Unlinks processed phase log files so they cannot be emitted twice.
+pub(crate) fn collect_build_dir_elogs(
+    build_dir: &Path,
+    cpv: &str,
+    elog_classes: Option<&str>,
+) -> Option<ElogEntry> {
+    let logging_dir = build_dir.join("temp/logging");
+    if !logging_dir.is_dir() {
+        return None;
+    }
+
+    let allowed: BTreeSet<String> = match elog_classes.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => raw
+            .split_whitespace()
+            .map(|tok| tok.to_ascii_uppercase())
+            .collect(),
+        None => ["LOG", "WARN", "ERROR"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    };
+    let allow_all = allowed.contains("*");
+
+    let mut messages = Vec::new();
+    for &phase in EBUILD_PHASES {
+        let path = logging_dir.join(phase);
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path) {
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.split('\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let Some((level, body)) = line.split_once(' ') else {
+                    continue;
+                };
+                if !VALID_ELOG_LEVELS.contains(&level) {
+                    continue;
+                }
+                if !allow_all && !allowed.contains(level) {
+                    continue;
+                }
+                let trimmed = body.trim();
+                if !trimmed.is_empty() {
+                    messages.push(format!("  * [{level}] {trimmed}"));
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    (!messages.is_empty()).then(|| ElogEntry {
+        cpv: cpv.to_owned(),
+        messages,
+    })
+}
+
+/// Resolves GNU info directories from `config_infopath`/`config_infodir` and
+/// `<eroot>/etc/profile.env` (`INFOPATH` + `INFODIR`), deduplicated in order
+/// and defaulting to `["/usr/share/info"]` when empty.
+pub(crate) fn resolve_info_dirs(
+    eroot: &Path,
+    config_infopath: Option<&str>,
+    config_infodir: Option<&str>,
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut push_colon_list = |raw: &str| {
+        for part in raw.split(':') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !dirs.iter().any(|d: &String| d == trimmed) {
+                dirs.push(trimmed.to_owned());
+            }
+        }
+    };
+
+    if let Some(raw) = config_infopath {
+        push_colon_list(raw);
+    }
+    if let Some(raw) = config_infodir {
+        push_colon_list(raw);
+    }
+    if let Ok(profile_env) = fs::read_to_string(eroot.join("etc/profile.env")) {
+        for key in ["INFOPATH", "INFODIR"] {
+            if let Some(val) = parse_profile_env_var(&profile_env, key) {
+                push_colon_list(&val);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push("/usr/share/info".to_owned());
+    }
+    dirs
+}
+
+fn parse_profile_env_var(text: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((lhs, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != key {
+            continue;
+        }
+        let val = rhs.trim();
+        let unquoted = if (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            || (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+        {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        found = Some(unquoted.to_owned());
+    }
+    found
+}
+
 /// Executes coalesced wave finalization purely in Rust (zero Python startup).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_wave_pure_rust(
     cfg: &MergeConfig,
     chost: Option<&str>,
+    infopath: Option<&str>,
+    infodir: Option<&str>,
     touched_shared_libs: bool,
     touched_info_dir: bool,
+    elogs: Vec<ElogEntry>,
     merged: &[MergedSummary],
     deselect: &[String],
 ) -> Result<FinalizeOutcome, ExecError> {
@@ -93,7 +266,9 @@ pub(crate) fn finalize_wave_pure_rust(
         run_ldconfig_best_effort(&cfg.root, &cfg.eroot, chost);
     }
     if touched_info_dir && !cfg.features.noinfo {
-        regen_info_dirs(&cfg.eroot, &[]);
+        let info_dirs = resolve_info_dirs(&cfg.eroot, infopath, infodir);
+        let refs: Vec<&str> = info_dirs.iter().map(String::as_str).collect();
+        regen_info_dirs(&cfg.eroot, &refs);
     }
 
     let record_atoms = build_record_atoms(merged);
@@ -116,7 +291,7 @@ pub(crate) fn finalize_wave_pure_rust(
         find_cfg_updates(&cfg.eroot, &cfg.config_protect, &cfg.config_protect_mask);
 
     Ok(FinalizeOutcome {
-        elogs: Vec::new(),
+        elogs,
         protected_files,
         preserved_libs,
         world_notices: world.world_notices,
@@ -330,6 +505,7 @@ mod tests {
                 touched_env_d: true,
                 touched_shared_libs: false,
                 touched_info_dir: true,
+                elogs: Vec::new(),
             }
         );
         assert_eq!(flags.take_all(), WaveFlagsSnapshot::default());
@@ -342,9 +518,75 @@ mod tests {
                 touched_env_d: false,
                 touched_shared_libs: true,
                 touched_info_dir: false,
+                elogs: Vec::new(),
             }
         );
         assert_eq!(flags.take_all(), WaveFlagsSnapshot::default());
+    }
+
+    #[test]
+    fn collect_build_dir_elogs_parses_filters_and_cleans_logging_files() {
+        let tmp = mk_tmp("elogs");
+        let log_dir = tmp.join("temp/logging");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("compile"),
+            "INFO compiling fast\nWARN deprecated api\nLOG note to user\n",
+        )
+        .unwrap();
+        fs::write(
+            log_dir.join("install"),
+            "ERROR missing helper\nQA bad rpath\n",
+        )
+        .unwrap();
+
+        let entry = collect_build_dir_elogs(&tmp, "app-misc/demo-1.0", None).unwrap();
+        assert_eq!(entry.cpv, "app-misc/demo-1.0");
+        assert_eq!(
+            entry.messages,
+            vec![
+                "  * [WARN] deprecated api",
+                "  * [LOG] note to user",
+                "  * [ERROR] missing helper",
+            ]
+        );
+        // Processed files are unlinked to prevent duplicate emission.
+        assert!(!log_dir.join("compile").exists());
+        assert!(!log_dir.join("install").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_info_dirs_parses_profile_env_and_config_infopath() {
+        let tmp = mk_tmp("infopath");
+        fs::create_dir_all(tmp.join("etc")).unwrap();
+        fs::write(
+            tmp.join("etc/profile.env"),
+            "export INFOPATH='/usr/share/info:/usr/share/gcc-data/x86_64-pc-linux-gnu/14/info'\n\
+             export INFODIR=\"/usr/share/binutils-data/x86_64-pc-linux-gnu/2.43/info\"\n",
+        )
+        .unwrap();
+
+        let dirs = resolve_info_dirs(&tmp, Some("/usr/local/share/info:/usr/share/info"), None);
+        assert_eq!(
+            dirs,
+            vec![
+                "/usr/local/share/info",
+                "/usr/share/info",
+                "/usr/share/gcc-data/x86_64-pc-linux-gnu/14/info",
+                "/usr/share/binutils-data/x86_64-pc-linux-gnu/2.43/info",
+            ]
+        );
+
+        let empty_tmp = mk_tmp("infopath-empty");
+        assert_eq!(
+            resolve_info_dirs(&empty_tmp, None, None),
+            vec!["/usr/share/info"]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&empty_tmp);
     }
 
     #[test]

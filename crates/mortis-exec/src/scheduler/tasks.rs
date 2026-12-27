@@ -19,10 +19,62 @@ use crate::admission::{AdmissionConfig, parse_jobs_flag, portage_tmpdir_for_pkg}
 use crate::emerge_log::EmergeLog;
 use crate::plan_dag::{CompiledWave, ExecNode};
 use crate::seam::{
-    BinpkgMergeTask, BuildTask, ExecEvent, ExecEventSink, MergeProvider, MergedSummary, StagedBuild,
+    BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeProvider, MergedSummary,
+    StagedBuild,
 };
 
 use super::state::{ActionPhase, LoopEvent, MergeTaskResult, WaveState, emit};
+
+/// RAII guard ensuring `LoopEvent::MergeReady` is ALWAYS delivered to the main
+/// scheduler loop even if the merge/unmerge future panics during unwind.
+struct MergeReadyGuard {
+    tx: Option<mpsc::UnboundedSender<LoopEvent>>,
+}
+
+impl MergeReadyGuard {
+    fn new(tx: mpsc::UnboundedSender<LoopEvent>) -> Self {
+        Self { tx: Some(tx) }
+    }
+
+    fn notify(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(LoopEvent::MergeReady);
+        }
+    }
+}
+
+impl Drop for MergeReadyGuard {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
+/// Synthesizes a failed [`MergeTaskResult`] when a spawned merge/unmerge task
+/// panics or aborts unexpectedly so the wave never hangs.
+pub(super) fn panicked_merge_result(
+    wave: &CompiledWave,
+    idx: usize,
+    err: tokio::task::JoinError,
+) -> MergeTaskResult {
+    let node = &wave.nodes[idx];
+    let error = ExecError::Merge {
+        cpv: node.action.cpv.clone(),
+        message: format!("merge task panicked: {err}"),
+    };
+    if node.action.kind == ActionKind::Uninstall {
+        MergeTaskResult::Unmerged {
+            index: idx,
+            result: Err(error),
+            elapsed_ms: 0,
+        }
+    } else {
+        MergeTaskResult::Merged {
+            index: idx,
+            result: Err(error),
+            elapsed_ms: 0,
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_merge_or_unmerge(
@@ -33,25 +85,15 @@ pub(super) fn spawn_merge_or_unmerge(
     merge_mutex: Arc<Mutex<()>>,
     tx: mpsc::UnboundedSender<LoopEvent>,
     sink: Option<&dyn ExecEventSink>,
-    emerge_log: Option<&EmergeLog>,
+    emerge_log: Option<Arc<EmergeLog>>,
     root: &Path,
-) -> JoinHandle<MergeTaskResult> {
+) -> (usize, JoinHandle<MergeTaskResult>) {
     let node = &wave.nodes[idx];
     state.phase[idx] = ActionPhase::Merging;
-    match node.action.kind {
-        ActionKind::Binpkg => {
-            let ord = state.assign_emerge_ordinal(idx);
-            if let Some(log) = emerge_log {
-                log.log_pkg_start(ord, state.total_merges, &node.action.cpv, root);
-            }
-        }
-        ActionKind::Uninstall => {
-            if let Some(log) = emerge_log {
-                log.log_unmerge_start(&node.action.cpv);
-            }
-        }
-        ActionKind::Ebuild => {}
-    }
+    let binpkg_ord =
+        (node.action.kind == ActionKind::Binpkg).then(|| state.assign_emerge_ordinal(idx));
+    let total_merges = state.total_merges;
+    let root_owned = root.to_path_buf();
     emit(
         sink,
         &ExecEvent::MergeStarted {
@@ -59,7 +101,7 @@ pub(super) fn spawn_merge_or_unmerge(
         },
     );
 
-    match node.action.kind {
+    let handle = match node.action.kind {
         ActionKind::Ebuild => {
             let staged = state.staged[idx].clone().unwrap_or_else(|| StagedBuild {
                 cpv: node.action.cpv.clone(),
@@ -71,10 +113,11 @@ pub(super) fn spawn_merge_or_unmerge(
                 elapsed_ms: 0,
             });
             tokio::spawn(async move {
+                let mut ready = MergeReadyGuard::new(tx);
                 let _guard = merge_mutex.lock().await;
                 let t0 = Instant::now();
                 let result = merger.merge_ebuild(&staged).await;
-                let _ = tx.send(LoopEvent::MergeReady);
+                ready.notify();
                 MergeTaskResult::Merged {
                     index: idx,
                     result,
@@ -86,13 +129,18 @@ pub(super) fn spawn_merge_or_unmerge(
             let task = binpkg_task_for(wave, state, idx);
             let prepared = state.prepared_binpkgs[idx].take();
             tokio::spawn(async move {
+                let mut ready = MergeReadyGuard::new(tx);
                 let _guard = merge_mutex.lock().await;
+                if let (Some(log), Some(ord)) = (emerge_log.as_ref(), binpkg_ord) {
+                    log.log_pkg_start_async(ord, total_merges, task.cpv.clone(), root_owned)
+                        .await;
+                }
                 let t0 = Instant::now();
                 let result = match prepared {
                     Some(prep) => merger.commit_prepared_binpkg(&task, prep).await,
                     None => merger.merge_binpkg(&task).await,
                 };
-                let _ = tx.send(LoopEvent::MergeReady);
+                ready.notify();
                 MergeTaskResult::Merged {
                     index: idx,
                     result,
@@ -108,10 +156,14 @@ pub(super) fn spawn_merge_or_unmerge(
                 "soft blocker (!)".to_owned()
             };
             tokio::spawn(async move {
+                let mut ready = MergeReadyGuard::new(tx);
                 let _guard = merge_mutex.lock().await;
+                if let Some(log) = emerge_log.as_ref() {
+                    log.log_unmerge_start_async(cpv.clone()).await;
+                }
                 let t0 = Instant::now();
                 let result = merger.unmerge(&cpv, &reason).await;
-                let _ = tx.send(LoopEvent::MergeReady);
+                ready.notify();
                 MergeTaskResult::Unmerged {
                     index: idx,
                     result,
@@ -119,7 +171,8 @@ pub(super) fn spawn_merge_or_unmerge(
                 }
             })
         }
-    }
+    };
+    (idx, handle)
 }
 
 pub(super) fn binpkg_task_for(
@@ -146,6 +199,7 @@ pub(super) fn build_task_for(node: &ExecNode, vdb: &VdbIndex, run_tests: bool) -
         defined_phases: node.action.defined_phases.clone(),
         run_tests,
         replacing_versions: replacing_versions_for(&node.action, vdb),
+        in_system: node.action.in_system,
     }
 }
 

@@ -36,7 +36,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
     HostMetrics, HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg,
-    portage_tmpdir_override, scan_ebuild_checkreqs_memory,
+    portage_tmpdir_override, sandbox_write_for_pkg, scan_ebuild_checkreqs_memory,
 };
 use crate::emerge_log::{EmergeLog, format_wave_args};
 use crate::jobserver::FifoJobserver;
@@ -50,15 +50,49 @@ use fetch_bridge::{resolve_fetch_manifest, spawn_fetch_unit};
 use staging::{BinpkgStager, admit_staging_tasks, handle_staging_result, max_staging_concurrency};
 use state::{
     ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, CascadeAborts, LoopEvent,
-    MergeTaskResult, WaveState, collect_build_candidates, emit, handle_build_result,
-    handle_fetch_result, handle_merge_result, release_active_build, select_merge_candidate,
+    MergeTaskResult, WaveState, clear_done_barrier, collect_build_candidates, emit,
+    handle_build_result, handle_fetch_result, handle_merge_result, release_active_build,
+    select_merge_candidate,
 };
 use tasks::{
     build_merged_summaries, build_task_for, default_admission_config, finish_dry_run,
-    jobserver_capacity, spawn_merge_or_unmerge,
+    jobserver_capacity, panicked_merge_result, spawn_merge_or_unmerge,
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(25);
+
+/// RAII panic guard ensuring a panicking build task ALWAYS delivers a failure
+/// event to the scheduler loop instead of hanging the wave forever.
+struct BuildPanicGuard {
+    tx: Option<mpsc::UnboundedSender<LoopEvent>>,
+    index: usize,
+}
+
+impl BuildPanicGuard {
+    fn send_result(mut self, result: Result<crate::seam::StagedBuild, ExecError>, elapsed_ms: u64) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(LoopEvent::Build(BuildTaskResult {
+                index: self.index,
+                result,
+                elapsed_ms,
+            }));
+        }
+    }
+}
+
+impl Drop for BuildPanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(tx) = self.tx.take()
+        {
+            let _ = tx.send(LoopEvent::Build(BuildTaskResult {
+                index: self.index,
+                result: Err(ExecError::Aborted("build task panicked".to_owned())),
+                elapsed_ms: 0,
+            }));
+        }
+    }
+}
 
 /// Pipelined DAG execution scheduler combining `mortis-fetch`, a
 /// [`BuildRunner`], and a serialized [`MergeProvider`].
@@ -249,7 +283,8 @@ impl Scheduler {
         let mut state = WaveState::new(wave);
         let root = &data.config.root;
         if let Some(log) = &svc.emerge_log {
-            log.log_wave_start(&format_wave_args(&self.options, svc.world_targets));
+            log.log_wave_start_async(format_wave_args(&self.options, svc.world_targets))
+                .await;
         }
 
         // Phase 1: Batch upfront pkg_pretend ONLY for ebuilds declaring "pretend".
@@ -258,7 +293,7 @@ impl Scheduler {
             .await
         {
             if let Some(log) = &svc.emerge_log {
-                log.log_wave_end(false);
+                log.log_wave_end_async(false).await;
             }
             return Ok(state.into_report(
                 wave,
@@ -329,7 +364,7 @@ impl Scheduler {
         let max_staging_conc = max_staging_concurrency(self.options.jobs);
         let mut stager = BinpkgStager::default();
         let mut build_handles: BTreeMap<usize, JoinHandle<()>> = BTreeMap::new();
-        let mut merge_handle: Option<JoinHandle<MergeTaskResult>> = None;
+        let mut merge_handle: Option<(usize, JoinHandle<MergeTaskResult>)> = None;
         let mut active_builds = ActiveBuilds::default();
         let mut active_meta: BTreeMap<usize, ActiveBuildMeta> = BTreeMap::new();
         let mut barrier_waiting: Option<BarrierState> = None;
@@ -351,20 +386,23 @@ impl Scheduler {
                 while rx.try_recv().is_ok() {}
                 state.drop_all_prepared_binpkgs();
                 // NEVER abort an in-flight merge! Let it finish atomically.
-                if let Some(handle) = merge_handle.take()
-                    && let Ok(res) = handle.await
-                {
+                if let Some((idx, handle)) = merge_handle.take() {
+                    let res = match handle.await {
+                        Ok(res) => res,
+                        Err(err) => panicked_merge_result(wave, idx, err),
+                    };
                     handle_merge_result(
                         wave,
                         &mut state,
                         &mut barrier_waiting,
                         res,
                         svc.sink.as_deref(),
-                        svc.emerge_log.as_deref(),
+                        svc.emerge_log.as_ref(),
                         root,
                         self.options.keep_going,
                         &mut fatal_stop,
-                    );
+                    )
+                    .await;
                 }
                 for (_, h) in std::mem::take(&mut fetch_handles) {
                     let _ = h.await;
@@ -415,7 +453,7 @@ impl Scheduler {
                             Arc::clone(&merge_mutex),
                             tx.clone(),
                             svc.sink.as_deref(),
-                            svc.emerge_log.as_deref(),
+                            svc.emerge_log.clone(),
                             root,
                         ));
                     }
@@ -428,7 +466,7 @@ impl Scheduler {
                         Arc::clone(&merge_mutex),
                         tx.clone(),
                         svc.sink.as_deref(),
-                        svc.emerge_log.as_deref(),
+                        svc.emerge_log.clone(),
                         root,
                     ));
                 }
@@ -497,12 +535,19 @@ impl Scheduler {
                                     &node.action.slot,
                                     node.action.repo.as_deref(),
                                 );
+                                let merged_sandbox = sandbox_write_for_pkg(
+                                    &data.config,
+                                    &node.action.cpv,
+                                    &node.action.slot,
+                                    node.action.repo.as_deref(),
+                                    existing_sandbox.as_deref(),
+                                );
                                 let build_env = svc.admission.build_env(
                                     parallel_jobs,
                                     &caps_pkg,
                                     svc.jobserver,
                                     existing_makeflags.as_deref(),
-                                    existing_sandbox.as_deref(),
+                                    merged_sandbox.as_deref(),
                                 );
                                 let eff_jobs = build_env.parallel_jobs;
                                 let using_jobserver = build_env.jobserver_fifo.is_some();
@@ -530,12 +575,13 @@ impl Scheduler {
                                 state.phase[idx] = ActionPhase::Building;
                                 let ord = state.assign_emerge_ordinal(idx);
                                 if let Some(log) = &svc.emerge_log {
-                                    log.log_pkg_start(
+                                    log.log_pkg_start_async(
                                         ord,
                                         state.total_merges,
-                                        &node.action.cpv,
-                                        root,
-                                    );
+                                        node.action.cpv.clone(),
+                                        root.to_path_buf(),
+                                    )
+                                    .await;
                                 }
                                 emit(
                                     svc.sink.as_deref(),
@@ -550,13 +596,13 @@ impl Scheduler {
                                 let build_sink = svc.sink.clone();
                                 let btx = tx.clone();
                                 let handle = tokio::spawn(async move {
+                                    let guard = BuildPanicGuard {
+                                        tx: Some(btx),
+                                        index: idx,
+                                    };
                                     let t0 = Instant::now();
                                     let result = runner.build(&task, &build_env, build_sink).await;
-                                    let _ = btx.send(LoopEvent::Build(BuildTaskResult {
-                                        index: idx,
-                                        result,
-                                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                                    }));
+                                    guard.send_result(result, t0.elapsed().as_millis() as u64);
                                 });
                                 build_handles.insert(idx, handle);
                             }
@@ -646,6 +692,12 @@ impl Scheduler {
             for panic_res in stager.reap_completed() {
                 batch.push(LoopEvent::Staging(panic_res));
             }
+            if merge_handle.as_ref().is_some_and(|(_, h)| h.is_finished())
+                && !batch.iter().any(|e| matches!(e, LoopEvent::MergeReady))
+            {
+                batch.push(LoopEvent::MergeReady);
+            }
+            let prev_active_builds = active_builds.total;
             for ev in batch {
                 let aborts = match ev {
                     LoopEvent::Fetch(res) => {
@@ -683,29 +735,29 @@ impl Scheduler {
                         )
                     }
                     LoopEvent::MergeReady => {
-                        if let Some(handle) = merge_handle.take() {
-                            match handle.await {
-                                Ok(merge_res) => handle_merge_result(
-                                    wave,
-                                    &mut state,
-                                    &mut barrier_waiting,
-                                    merge_res,
-                                    svc.sink.as_deref(),
-                                    svc.emerge_log.as_deref(),
-                                    root,
-                                    self.options.keep_going,
-                                    &mut fatal_stop,
-                                ),
-                                Err(_) => {
-                                    fatal_stop = true;
-                                    CascadeAborts::default()
-                                }
-                            }
+                        if let Some((idx, handle)) = merge_handle.take() {
+                            let merge_res = match handle.await {
+                                Ok(res) => res,
+                                Err(err) => panicked_merge_result(wave, idx, err),
+                            };
+                            handle_merge_result(
+                                wave,
+                                &mut state,
+                                &mut barrier_waiting,
+                                merge_res,
+                                svc.sink.as_deref(),
+                                svc.emerge_log.as_ref(),
+                                root,
+                                self.options.keep_going,
+                                &mut fatal_stop,
+                            )
+                            .await
                         } else {
                             CascadeAborts::default()
                         }
                     }
                 };
+                clear_done_barrier(&mut barrier_waiting, wave, &state, svc.sink.as_deref());
                 for idx in aborts.builds {
                     if let Some(h) = build_handles.remove(&idx) {
                         h.abort();
@@ -716,6 +768,14 @@ impl Scheduler {
                 for idx in aborts.stagings {
                     stager.abort_node(idx);
                 }
+            }
+            // Whenever all in-flight builds finish (including OOM/SIGKILL aborts),
+            // replenish any leaked FIFO jobserver tokens before admitting more.
+            if prev_active_builds > 0
+                && active_builds.total == 0
+                && let Some(js) = svc.jobserver
+            {
+                let _ = js.reseed_tokens();
             }
         }
         stager.abort_all().await;
@@ -774,13 +834,13 @@ impl Scheduler {
                 let report =
                     state.into_report(wave, aborted, wave_start, svc.sink.as_deref(), finalize);
                 if let Some(log) = &svc.emerge_log {
-                    log.log_wave_end(report.is_success());
+                    log.log_wave_end_async(report.is_success()).await;
                 }
                 Ok(report)
             }
             Err(err) => {
                 if let Some(log) = &svc.emerge_log {
-                    log.log_wave_end(false);
+                    log.log_wave_end_async(false).await;
                 }
                 Err(err)
             }
@@ -833,7 +893,17 @@ impl Scheduler {
 
         let mut done = 0usize;
         let mut any_failed = false;
-        while let Some(joined) = set.join_next().await {
+        while !set.is_empty() {
+            if self.cancel.load(Ordering::Relaxed) {
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                break;
+            }
+            let joined = match tokio::time::timeout(TICK_INTERVAL, set.join_next()).await {
+                Ok(Some(joined)) => joined,
+                Ok(None) => break,
+                Err(_) => continue,
+            };
             let Ok((idx, res, elapsed_ms)) = joined else {
                 any_failed = true;
                 continue;

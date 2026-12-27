@@ -556,11 +556,12 @@ pub fn mock_finalize_provider(
                printf '%s\\n' \"$line\" >> \"{}\"\n\
                case \"$line\" in\n\
                  *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
-                 *) mkdir -p \"{}/etc\" && : > \"{}/etc/profile.env\"; \
+                 *) mkdir -p \"{}/etc\" && : > \"{}/etc/profile.env\" && : > \"{}/etc/csh.env\"; \
                     printf '{{\"ok\":true,\"notices\":[\"env-update-ran\"],\"recorded_world\":[\"{}\"]}}\\n' ;;\n\
                esac\n\
              done\n",
             daemon_log.display(),
+            root.display(),
             root.display(),
             root.display(),
             recorded

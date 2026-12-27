@@ -14,13 +14,14 @@
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mortis_plan::ExecOptions;
 use mortis_store::config::PortageConfig;
+use mortis_store::lock::LockGuard;
 
 use crate::jobserver::{is_root_euid, lookup_portage_ids};
 
@@ -41,19 +42,20 @@ impl EmergeLog {
     }
 
     /// Resolves `<EMERGE_LOG_DIR>/emerge.log` from `config` (defaulting to
-    /// `<ROOT>/var/log/emerge.log`, i.e. `/var/log/emerge.log` for `ROOT=/`).
+    /// `<EROOT>/var/log/emerge.log`, i.e. `/var/log/emerge.log` for `EROOT=/`).
     pub fn from_config(config: &PortageConfig) -> Self {
-        let root = if config.root.as_os_str().is_empty() {
+        let eroot = config.eroot();
+        let base = if eroot.as_os_str().is_empty() {
             Path::new("/")
         } else {
-            config.root.as_path()
+            eroot.as_path()
         };
         let dir = config
             .var("EMERGE_LOG_DIR")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("var/log"));
+            .unwrap_or_else(|| base.join("var/log"));
         Self::open(dir.join("emerge.log"))
     }
 
@@ -92,58 +94,108 @@ impl EmergeLog {
         self.log_wave_end_at(now_unix_secs(), success);
     }
 
+    /// Async non-blocking wrapper for [`Self::log_wave_start`] (offloads OFD
+    /// lock acquisition and disk append onto Tokio's blocking pool).
+    pub(crate) async fn log_wave_start_async(self: &Arc<Self>, args_summary: String) {
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || this.log_wave_start(&args_summary)).await;
+    }
+
+    /// Async non-blocking wrapper for [`Self::log_pkg_start`].
+    pub(crate) async fn log_pkg_start_async(
+        self: &Arc<Self>,
+        index: usize,
+        total: usize,
+        cpv: String,
+        root: PathBuf,
+    ) {
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || this.log_pkg_start(index, total, &cpv, &root))
+            .await;
+    }
+
+    /// Async non-blocking wrapper for [`Self::log_pkg_complete`].
+    pub(crate) async fn log_pkg_complete_async(
+        self: &Arc<Self>,
+        index: usize,
+        total: usize,
+        cpv: String,
+        root: PathBuf,
+    ) {
+        let this = Arc::clone(self);
+        let _ =
+            tokio::task::spawn_blocking(move || this.log_pkg_complete(index, total, &cpv, &root))
+                .await;
+    }
+
+    /// Async non-blocking wrapper for [`Self::log_unmerge_start`].
+    pub(crate) async fn log_unmerge_start_async(self: &Arc<Self>, cpv: String) {
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || this.log_unmerge_start(&cpv)).await;
+    }
+
+    /// Async non-blocking wrapper for [`Self::log_unmerge_result`].
+    pub(crate) async fn log_unmerge_result_async(self: &Arc<Self>, cpv: String, ok: bool) {
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || this.log_unmerge_result(&cpv, ok)).await;
+    }
+
+    /// Async non-blocking wrapper for [`Self::log_wave_end`].
+    pub(crate) async fn log_wave_end_async(self: &Arc<Self>, success: bool) {
+        let this = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || this.log_wave_end(success)).await;
+    }
+
     fn log_wave_start_at(&self, ts: u64, args_summary: &str) {
         let human = format_utc_timestamp(ts);
-        self.write_line(ts, &format!("Started emerge on: {human}"));
+        let started = format!("Started emerge on: {human}");
         let summary = args_summary.trim();
         let line = if summary.is_empty() {
             " *** emerge".to_owned()
         } else {
             format!(" *** emerge {summary}")
         };
-        self.write_line(ts, &line);
+        self.write_lines(ts, &[started.as_str(), line.as_str()]);
     }
 
     fn log_pkg_start_at(&self, ts: u64, index: usize, total: usize, cpv: &str, root: &Path) {
         let root_str = format_root(root);
-        self.write_line(
-            ts,
-            &format!(" >>> emerge ({index} of {total}) {cpv} to {root_str}"),
-        );
+        let msg = format!(" >>> emerge ({index} of {total}) {cpv} to {root_str}");
+        self.write_lines(ts, &[msg.as_str()]);
     }
 
     fn log_pkg_complete_at(&self, ts: u64, index: usize, total: usize, cpv: &str, root: &Path) {
         let root_str = format_root(root);
-        self.write_line(
-            ts,
-            &format!(" ::: completed emerge ({index} of {total}) {cpv} to {root_str}"),
-        );
+        let msg = format!(" ::: completed emerge ({index} of {total}) {cpv} to {root_str}");
+        self.write_lines(ts, &[msg.as_str()]);
     }
 
     fn log_unmerge_start_at(&self, ts: u64, cpv: &str) {
         // Matches `_emerge/PackageUninstall.py:98` (single space after `:`,
         // required by `qlop -u` to recognize unmerge start lines).
-        self.write_line(ts, &format!("=== Unmerging... ({cpv})"));
+        let msg = format!("=== Unmerging... ({cpv})");
+        self.write_lines(ts, &[msg.as_str()]);
     }
 
     fn log_unmerge_result_at(&self, ts: u64, cpv: &str, ok: bool) {
-        if ok {
-            self.write_line(ts, &format!(" >>> unmerge success: {cpv}"));
+        let msg = if ok {
+            format!(" >>> unmerge success: {cpv}")
         } else {
-            self.write_line(ts, &format!(" !!! unmerge FAILURE: {cpv}"));
-        }
+            format!(" !!! unmerge FAILURE: {cpv}")
+        };
+        self.write_lines(ts, &[msg.as_str()]);
     }
 
     fn log_wave_end_at(&self, ts: u64, success: bool) {
-        if success {
-            self.write_line(ts, " *** exiting successfully.");
+        let status = if success {
+            " *** exiting successfully."
         } else {
-            self.write_line(ts, " *** exiting unsuccessfully with status '1'.");
-        }
-        self.write_line(ts, " *** terminating.");
+            " *** exiting unsuccessfully with status '1'."
+        };
+        self.write_lines(ts, &[status, " *** terminating."]);
     }
 
-    fn write_line(&self, ts: u64, msg: &str) {
+    fn write_lines(&self, ts: u64, msgs: &[&str]) {
         let Ok(_guard) = self.lock.lock() else {
             return;
         };
@@ -153,6 +205,11 @@ impl EmergeLog {
         {
             return;
         }
+        // Portage-compatible `.emerge.log.portage_lockfile` (`fcntl` OFD lock)
+        // so `mortis` interlocks with concurrent `emerge` processes on Linux.
+        let Ok(_portage_lock) = LockGuard::acquire(&self.path) else {
+            return;
+        };
         let existed = self.path.exists();
         let Ok(mut file) = OpenOptions::new()
             .create(true)
@@ -164,12 +221,16 @@ impl EmergeLog {
         };
         if !existed && is_root_euid() {
             if let Some((uid, gid)) = lookup_portage_ids() {
-                let _ = chown(&self.path, uid, Some(gid));
+                let _ = fchown(&file, uid, Some(gid));
             }
-            let _ = fs::set_permissions(&self.path, Permissions::from_mode(0o660));
+            let _ = file.set_permissions(Permissions::from_mode(0o660));
         }
-        let _ = file.lock();
-        let _ = writeln!(file, "{ts}: {msg}");
+        let mut buf = String::new();
+        for msg in msgs {
+            use std::fmt::Write as _;
+            let _ = writeln!(buf, "{ts}: {msg}");
+        }
+        let _ = file.write_all(buf.as_bytes());
         let _ = file.flush();
     }
 }
@@ -248,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn from_config_honors_emerge_log_dir_and_root_and_is_lazy() {
+    fn from_config_honors_emerge_log_dir_root_eprefix_and_is_lazy() {
         let mut cfg = PortageConfig::default();
         assert_eq!(
             EmergeLog::from_config(&cfg).path(),
@@ -259,12 +320,60 @@ mod tests {
             EmergeLog::from_config(&cfg).path(),
             Path::new("/mnt/target/var/log/emerge.log")
         );
+        cfg.eprefix = "/opt/gentoo".into();
+        assert_eq!(
+            EmergeLog::from_config(&cfg).path(),
+            Path::new("/mnt/target/opt/gentoo/var/log/emerge.log")
+        );
         cfg.vars
             .insert("EMERGE_LOG_DIR".into(), "/custom/logs".into());
         assert_eq!(
             EmergeLog::from_config(&cfg).path(),
             Path::new("/custom/logs/emerge.log")
         );
+    }
+
+    #[test]
+    fn emerge_log_uses_portage_ofd_lockfile() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir =
+            std::env::temp_dir().join(format!("mortis-emerge-log-ofd-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("emerge.log");
+
+        // Hold Portage's `.emerge.log.portage_lockfile` OFD lock from the test thread.
+        let held = LockGuard::acquire(&log_path).unwrap();
+        assert!(LockGuard::lock_path(&log_path).is_file());
+
+        let log = Arc::new(EmergeLog::open(&log_path));
+        let writer_log = Arc::clone(&log);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            writer_log.log_wave_start_at(1_735_000_000, "--jobs=2 app-misc/demo");
+            let _ = done_tx.send(());
+        });
+
+        // Writer MUST block while Portage's OFD lockfile is held.
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "EmergeLog must block on .emerge.log.portage_lockfile OFD lock"
+        );
+
+        // Releasing the OFD lock unblocks the writer and writes both wave-start lines.
+        drop(held);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer should finish after OFD lock release");
+        handle.join().unwrap();
+
+        let body = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(body.lines().count(), 2);
+        assert!(!LockGuard::lock_path(&log_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

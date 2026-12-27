@@ -41,8 +41,9 @@ fn zero_python_finalize_wave_succeeds_for_hookless_binpkg_wave() {
     let pkgs_dir = dir.join("pkgs");
     fs::create_dir_all(root.join("etc/env.d")).unwrap();
     fs::create_dir_all(&tmpdir).unwrap();
-    // Seed an initialized host (`/etc/profile.env` present alongside `/etc/env.d`).
+    // Seed an initialized host (`/etc/profile.env` + `/etc/csh.env` alongside `/etc/env.d`).
     fs::write(root.join("etc/profile.env"), b"# initialized host\n").unwrap();
+    fs::write(root.join("etc/csh.env"), b"# initialized host\n").unwrap();
     // Pre-existing user-edited config file to trigger CONFIG_PROTECT (`._cfg0000_demo.conf`).
     fs::write(root.join("etc/demo.conf"), b"user-edited=1\n").unwrap();
     if Path::new("/sbin/ldconfig").is_file() {

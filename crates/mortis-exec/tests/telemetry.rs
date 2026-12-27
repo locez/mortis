@@ -283,7 +283,7 @@ fn admission_status_emits_on_state_transitions_and_clears_without_spam() {
     assert_eq!(
         admission_events,
         vec![
-            "admission:PSI memory:waiting=2",
+            "admission:PSI memory:waiting=1",
             "admission:MEGA limit:waiting=1",
             "admission:clear:waiting=0",
         ],

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mortis_pms::Cpv;
+use mortis_pms::{Cpv, PackagePattern, Slot};
 use mortis_store::config::PortageConfig;
 use tokio::process::Command;
 
@@ -62,9 +62,9 @@ impl Drop for ProcessGroupGuard {
         }
         // SAFETY: `self.pgid > 1`, so `-self.pgid <= -2` (never 0 or -1) and
         // targets strictly the child process group created via `.process_group(0)`
-        // before the direct child is reaped.
+        // before the direct child is reaped (disarmed immediately after
+        // `child.wait().await` returns).
         unsafe {
-            libc::kill(-self.pgid, libc::SIGTERM);
             libc::kill(-self.pgid, libc::SIGKILL);
         }
     }
@@ -211,6 +211,12 @@ impl PortageBuildRunner {
             .map(|s| PhaseWatcherGuard::spawn(task.cpv.clone(), log_path.clone(), s));
 
         let wait_res = child.wait().await;
+        // Disarm IMMEDIATELY after `child.wait().await` reaps the child,
+        // before any further `.await` or early `?` return, so Drop can NEVER
+        // signal a recycled PID.
+        if let Some(guard) = pg_guard.as_mut() {
+            guard.disarm();
+        }
         if let Some(guard) = watcher {
             guard.stop().await;
         }
@@ -227,9 +233,6 @@ impl PortageBuildRunner {
                 ),
             }))
         })?;
-        if let Some(guard) = pg_guard.as_mut() {
-            guard.disarm();
-        }
 
         if status.success() {
             Ok(log_path)
@@ -248,33 +251,64 @@ impl PortageBuildRunner {
             })))
         }
     }
+    /// Returns `true` when `FEATURES=buildpkg` (or `FEATURES=buildsyspkg` for
+    /// `@system` packages, including per-package `/etc/portage/package.env`
+    /// `FEATURES` overrides) requires running Portage's `package` phase.
+    fn should_build_pkg(&self, task: &BuildTask) -> bool {
+        let Some(cfg) = self.config.portage_config.as_ref() else {
+            return false;
+        };
+        let mut buildpkg = cfg.features.contains("buildpkg");
+        let mut buildsyspkg = cfg.features.contains("buildsyspkg");
+        if let Ok(cpv) = task.cpv.parse::<Cpv>() {
+            let slot = task.slot.parse::<Slot>().ok();
+            for (pattern_str, env_names) in &cfg.user_package_env {
+                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
+                    continue;
+                };
+                if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
+                    continue;
+                }
+                for env_name in env_names {
+                    if let Some(raw) = cfg.env_files.get(env_name).and_then(|m| m.get("FEATURES")) {
+                        for tok in raw.split_whitespace() {
+                            match tok {
+                                "buildpkg" => buildpkg = true,
+                                "-buildpkg" => buildpkg = false,
+                                "buildsyspkg" => buildsyspkg = true,
+                                "-buildsyspkg" => buildsyspkg = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        buildpkg || (buildsyspkg && task.in_system)
+    }
 }
 
 /// Returns the exact ordered `ebuild` phase list for source compilation.
-/// **NEVER** includes `merge` or `qmerge`.
-pub fn build_phase_args(run_tests: bool) -> Vec<&'static str> {
+/// When `build_pkg` is true (`FEATURES=buildpkg` or `FEATURES=buildsyspkg` on
+/// `@system`), appends Portage's `package` phase to produce a `.gpkg.tar` in
+/// `$PKGDIR`. **NEVER** includes `merge` or `qmerge`.
+pub fn build_phase_args(run_tests: bool, build_pkg: bool) -> Vec<&'static str> {
+    let mut phases = vec![
+        "clean",
+        "setup",
+        "unpack",
+        "prepare",
+        "configure",
+        "compile",
+    ];
     if run_tests {
-        vec![
-            "clean",
-            "setup",
-            "unpack",
-            "prepare",
-            "configure",
-            "compile",
-            "test",
-            "install",
-        ]
-    } else {
-        vec![
-            "clean",
-            "setup",
-            "unpack",
-            "prepare",
-            "configure",
-            "compile",
-            "install",
-        ]
+        phases.push("test");
     }
+    phases.push("install");
+    if build_pkg {
+        phases.push("package");
+    }
+    phases
 }
 
 impl BuildRunner for PortageBuildRunner {
@@ -298,7 +332,7 @@ impl BuildRunner for PortageBuildRunner {
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
-            let phases = build_phase_args(task.run_tests);
+            let phases = build_phase_args(task.run_tests, self.should_build_pkg(task));
             let log_path = self
                 .run_ebuild_logged(task, "build", &phases, &opts.env_vars, sink)
                 .await?;
@@ -358,23 +392,93 @@ mod tests {
             defined_phases: vec!["compile".into(), "install".into()],
             run_tests: false,
             replacing_versions: Vec::new(),
+            in_system: false,
         };
         (dir, runner, task)
     }
 
     #[test]
-    fn build_phase_args_never_include_merge_or_qmerge() {
+    fn build_phase_args_never_include_merge_or_qmerge_and_support_buildpkg() {
         for run_tests in [false, true] {
-            let phases = build_phase_args(run_tests);
-            assert!(!phases.contains(&"merge"), "must never invoke ebuild merge");
-            assert!(
-                !phases.contains(&"qmerge"),
-                "must never invoke ebuild qmerge"
-            );
-            assert_eq!(phases.first(), Some(&"clean"));
-            assert_eq!(phases.last(), Some(&"install"));
-            assert_eq!(phases.contains(&"test"), run_tests);
+            for build_pkg in [false, true] {
+                let phases = build_phase_args(run_tests, build_pkg);
+                assert!(!phases.contains(&"merge"), "must never invoke ebuild merge");
+                assert!(
+                    !phases.contains(&"qmerge"),
+                    "must never invoke ebuild qmerge"
+                );
+                assert_eq!(phases.first(), Some(&"clean"));
+                assert_eq!(phases.contains(&"test"), run_tests);
+                assert_eq!(phases.contains(&"package"), build_pkg);
+                assert_eq!(
+                    phases.last(),
+                    Some(if build_pkg { &"package" } else { &"install" })
+                );
+            }
         }
+    }
+
+    #[test]
+    fn should_build_pkg_honors_buildpkg_buildsyspkg_and_package_env() {
+        let mut cfg = PortageConfig::default();
+        cfg.features.insert("buildsyspkg".into());
+        let runner = PortageBuildRunner::from_config(&cfg);
+        let mut task = BuildTask {
+            cpv: "sys-apps/coreutils-9.5".into(),
+            slot: "0".into(),
+            ebuild_path: PathBuf::from("/tmp/coreutils-9.5.ebuild"),
+            repo: Some("gentoo".into()),
+            defined_phases: vec!["compile".into(), "install".into()],
+            run_tests: false,
+            replacing_versions: Vec::new(),
+            in_system: false,
+        };
+        assert!(!runner.should_build_pkg(&task));
+        task.in_system = true;
+        assert!(runner.should_build_pkg(&task));
+
+        // Explicit package.env `-buildsyspkg` disables it per package.
+        cfg.user_package_env
+            .push(("sys-apps/coreutils".into(), vec!["nobin".into()]));
+        cfg.env_files.insert(
+            "nobin".into(),
+            std::collections::BTreeMap::from([("FEATURES".into(), "-buildsyspkg".into())]),
+        );
+        let runner_env = PortageBuildRunner::from_config(&cfg);
+        assert!(!runner_env.should_build_pkg(&task));
+
+        // `buildpkg` enables package phase for non-@system packages too.
+        let mut cfg2 = PortageConfig::default();
+        cfg2.features.insert("buildpkg".into());
+        task.in_system = false;
+        assert!(PortageBuildRunner::from_config(&cfg2).should_build_pkg(&task));
+    }
+
+    #[test]
+    fn process_group_guard_disarm_prevents_signal_and_source_order_is_safe() {
+        // Verify disarm sets armed=false without signalling an arbitrary pid.
+        let mut guard = ProcessGroupGuard::new(999_999).expect("valid pid");
+        assert!(guard.armed);
+        guard.disarm();
+        assert!(!guard.armed);
+        drop(guard);
+
+        // Verify pid <= 1 is refused.
+        assert!(ProcessGroupGuard::new(0).is_none());
+        assert!(ProcessGroupGuard::new(1).is_none());
+
+        // Regression guard: `guard.disarm()` must appear BEFORE `watcher.stop()`
+        // in `run_ebuild_logged` so cancellation during watcher teardown never
+        // kills a reaped PID.
+        let src = include_str!("portage_runner.rs");
+        let wait_pos = src.find("let wait_res = child.wait().await;").unwrap();
+        let after_wait = &src[wait_pos..];
+        let disarm_pos = after_wait.find("guard.disarm();").unwrap();
+        let stop_pos = after_wait.find("guard.stop().await;").unwrap();
+        assert!(
+            disarm_pos < stop_pos,
+            "pg_guard.disarm() must execute before watcher.stop().await"
+        );
     }
 
     #[test]

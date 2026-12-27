@@ -7,7 +7,7 @@
 //! `INSTALL_MASK`/`sfperms`, and pre-scan ELFs concurrently while the single
 //! serialized merge worker commits the active transaction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -157,6 +157,7 @@ pub(super) fn admit_staging_tasks(
         .filter(|node| {
             node.action.kind == ActionKind::Binpkg
                 && state.phase[node.index] == ActionPhase::Fetched
+                && !has_unmerged_acct_prereq(wave, state, node.index)
         })
         .map(|node| {
             let unsatisfied = node
@@ -250,6 +251,48 @@ pub(super) fn handle_staging_result(
             }
         }
     }
+}
+
+/// Returns `true` when `cpv` is an `acct-user/*` or `acct-group/*` package
+/// that mutates `<ROOT>/etc/{passwd,group}` during merge.
+pub(super) fn is_acct_package(cpv: &str) -> bool {
+    cpv.starts_with("acct-user/") || cpv.starts_with("acct-group/")
+}
+
+/// Returns `true` when any unmerged transitive prerequisite (`merge_prereqs`
+/// or `build_prereqs`) of `idx` in `wave` is an `acct-user/*` or
+/// `acct-group/*` package.
+///
+/// Pre-staging a binpkg before its account prerequisites merge would read a
+/// stale `<ROOT>/etc/{passwd,group}` in `OwnerTable::load_etc` and stamp the
+/// binhost's raw numeric UID/GID onto staged files.
+pub(super) fn has_unmerged_acct_prereq(wave: &CompiledWave, state: &WaveState, idx: usize) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for &p in wave.nodes[idx]
+        .merge_prereqs
+        .iter()
+        .chain(wave.nodes[idx].build_prereqs.iter())
+    {
+        if visited.insert(p) {
+            queue.push_back(p);
+        }
+    }
+    while let Some(p) = queue.pop_front() {
+        if !state.is_completed_ok(p) && is_acct_package(&wave.nodes[p].action.cpv) {
+            return true;
+        }
+        for &next in wave.nodes[p]
+            .merge_prereqs
+            .iter()
+            .chain(wave.nodes[p].build_prereqs.iter())
+        {
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    false
 }
 
 fn is_next_to_merge_binpkg(wave: &CompiledWave, state: &WaveState, idx: usize) -> bool {
