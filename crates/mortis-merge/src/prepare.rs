@@ -119,7 +119,7 @@ pub fn prepare_binpkg(
     fs::create_dir_all(&staging_dir).map_err(|e| io_err(&staging_dir, e))?;
     let cleanup = DirCleanupGuard(staging_dir.clone(), !config.features.noclean);
 
-    let extracted = archive::extract_binpkg(&input.pkg_path, &staging_dir)?;
+    let extracted = archive::extract_binpkg_for_root(&input.pkg_path, &staging_dir, &config.root)?;
     let slot =
         read_trimmed(&extracted.metadata_dir.join("SLOT")).unwrap_or_else(|| input.slot.clone());
     let defined_phases = resolve_defined_phases(&extracted.metadata_dir, &input.defined_phases);

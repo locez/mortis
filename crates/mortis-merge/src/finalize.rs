@@ -9,8 +9,8 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,7 +19,8 @@ use mortis_store::lock::LockGuard;
 
 use crate::MergeError;
 use crate::elf::PreservedLibRegistry;
-use crate::sys_unix::is_writable;
+use crate::root_path::{normalize_lexical, resolve_in_root_path, resolve_in_root_rel};
+use crate::sys_unix::{fsync_dir, is_writable, portage_gid, random_u64};
 
 static WORLD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const INSTALL_INFO_BIN: &str = "/usr/bin/install-info";
@@ -149,9 +150,23 @@ pub fn update_world_locked(
     })
 }
 
+/// Returns `true` when `<eroot>/etc/env.d` exists as a directory and either
+/// `/etc/profile.env` or `/etc/csh.env` is absent inside `eroot`, requiring an
+/// initial `env-update` pass.
+pub fn needs_initial_env_update(eroot: &Path) -> bool {
+    let env_d = resolve_in_root_rel(eroot, "/etc/env.d", true);
+    if !fs::symlink_metadata(&env_d).is_ok_and(|m| m.file_type().is_dir()) {
+        return false;
+    }
+    let profile_env = resolve_in_root_rel(eroot, "/etc/profile.env", false);
+    let csh_env = resolve_in_root_rel(eroot, "/etc/csh.env", false);
+    fs::symlink_metadata(&profile_env).is_err() || fs::symlink_metadata(&csh_env).is_err()
+}
+
 /// Scans `CONFIG_PROTECT` targets under `eroot` for pending `._cfgNNNN_*`
 /// configuration updates, honoring `-*` / `-<dir>` incremental exclusions,
-/// `CONFIG_PROTECT_MASK` prefixes, and 4-ASCII-digit `NNNN` validation.
+/// `CONFIG_PROTECT_MASK` prefixes, `ROOT`-confined symlink resolution, and
+/// 4-ASCII-digit `NNNN` validation.
 ///
 /// Returned paths are deduplicated and sorted lexicographically.
 pub fn find_cfg_updates(
@@ -164,20 +179,21 @@ pub fn find_cfg_updates(
         return Vec::new();
     }
     let effective_mask = effective_protect_tokens(config_protect_mask);
+    let eroot_base = fs::canonicalize(eroot).unwrap_or_else(|_| normalize_lexical(eroot));
 
     let protect_rules: Vec<(PathBuf, bool)> = effective_protect
         .iter()
         .map(|rel| {
-            let resolved = resolve_rooted_realpath(eroot, rel);
-            let is_dir = fs::metadata(&resolved).is_ok_and(|m| m.is_dir());
+            let resolved = resolve_rooted_realpath(&eroot_base, rel);
+            let is_dir = fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_dir());
             (resolved, is_dir)
         })
         .collect();
     let mask_rules: Vec<(PathBuf, bool)> = effective_mask
         .iter()
         .map(|rel| {
-            let resolved = resolve_rooted_realpath(eroot, rel);
-            let is_dir = fs::metadata(&resolved).is_ok_and(|m| m.is_dir());
+            let resolved = resolve_rooted_realpath(&eroot_base, rel);
+            let is_dir = fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_dir());
             (resolved, is_dir)
         })
         .collect();
@@ -186,41 +202,43 @@ pub fn find_cfg_updates(
     let mut seen_dirs = HashSet::new();
 
     for rel in &effective_protect {
-        let target = eroot.join(rel.trim_start_matches('/'));
-        if target.is_dir() {
-            let real = fs::canonicalize(&target).unwrap_or_else(|_| normalize_lexical(&target));
-            if !seen_dirs.insert(real.clone()) {
+        let resolved_full = resolve_in_root_rel(&eroot_base, rel, true);
+        if fs::symlink_metadata(&resolved_full).is_ok_and(|m| m.file_type().is_dir()) {
+            if !seen_dirs.insert(resolved_full.clone()) {
                 continue;
             }
-            walk_cfg_dir(&real, &protect_rules, &mask_rules, &mut found);
+            walk_cfg_dir(
+                &eroot_base,
+                &resolved_full,
+                &protect_rules,
+                &mask_rules,
+                &mut found,
+            );
         } else {
-            let trimmed = target.to_string_lossy();
-            let trimmed = trimmed.trim_end_matches('/');
-            let trimmed_path = Path::new(trimmed);
-            let (Some(parent), Some(base)) = (
-                trimmed_path.parent(),
-                trimmed_path.file_name().and_then(|s| s.to_str()),
-            ) else {
+            let target = resolve_in_root_rel(&eroot_base, rel, false);
+            let (Some(parent), Some(base)) =
+                (target.parent(), target.file_name().and_then(|s| s.to_str()))
+            else {
                 continue;
             };
-            if base.is_empty() || !parent.is_dir() {
+            if base.is_empty()
+                || !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir())
+            {
                 continue;
             }
-            let real_parent =
-                fs::canonicalize(parent).unwrap_or_else(|_| normalize_lexical(parent));
-            let real_target = real_parent.join(base);
+            let real_target = parent.join(base);
             if is_path_masked(&real_target, &protect_rules, &mask_rules) {
                 continue;
             }
             let suffix = format!("_{base}");
-            if let Ok(rd) = fs::read_dir(&real_parent) {
+            if let Ok(rd) = fs::read_dir(parent) {
                 for entry in rd.flatten() {
                     let name = entry.file_name();
                     let Some(fname) = name.to_str() else {
                         continue;
                     };
                     if is_cfg_update_file(fname) && fname.as_bytes()[9..] == *suffix.as_bytes() {
-                        found.insert(real_parent.join(fname).to_string_lossy().into_owned());
+                        found.insert(parent.join(fname).to_string_lossy().into_owned());
                     }
                 }
             }
@@ -280,8 +298,11 @@ fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
         if dir.is_empty() {
             continue;
         }
-        let inforoot = normalize_lexical(&eroot.join(dir.trim_start_matches('/')));
-        if !seen.insert(inforoot.clone()) || !inforoot.is_dir() || !is_writable(&inforoot) {
+        let inforoot = resolve_in_root_rel(eroot, dir, true);
+        if !seen.insert(inforoot.clone())
+            || !fs::symlink_metadata(&inforoot).is_ok_and(|m| m.file_type().is_dir())
+            || !is_writable(&inforoot)
+        {
             continue;
         }
         let Ok(rd) = fs::read_dir(&inforoot) else {
@@ -359,6 +380,7 @@ fn is_info_dir_index_name(name: &[u8]) -> bool {
 }
 
 fn walk_cfg_dir(
+    eroot_base: &Path,
     root_dir: &Path,
     protect_rules: &[(PathBuf, bool)],
     mask_rules: &[(PathBuf, bool)],
@@ -387,7 +409,10 @@ fn walk_cfg_dir(
                     stack.push(path);
                 }
             } else if ft.is_file()
-                || (ft.is_symlink() && !fs::metadata(&path).is_ok_and(|m| m.is_dir()))
+                || (ft.is_symlink() && {
+                    let target = resolve_in_root_path(eroot_base, &path, true);
+                    !fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir())
+                })
             {
                 if !is_cfg_update_file(fname) {
                     continue;
@@ -462,46 +487,15 @@ fn rule_matches(rule: &Path, rule_is_dir: bool, target: &Path) -> bool {
     target == rule || (rule_is_dir && target.starts_with(rule))
 }
 
-fn resolve_rooted_realpath(eroot: &Path, rel: &str) -> PathBuf {
-    let joined = eroot.join(rel.trim_start_matches('/'));
-    if let Ok(canon) = fs::canonicalize(&joined) {
-        return canon;
-    }
-    let mut tail = Vec::new();
-    let mut cur = joined.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut canon) = fs::canonicalize(parent) {
-            for comp in tail.into_iter().rev() {
-                canon.push(comp);
-            }
-            return canon;
-        }
-        cur = parent;
-    }
-    normalize_lexical(&joined)
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s),
+fn resolve_rooted_realpath(eroot_base: &Path, rel: &str) -> PathBuf {
+    let parent_resolved = resolve_in_root_rel(eroot_base, rel, false);
+    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+        let full = resolve_in_root_rel(eroot_base, rel, true);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir()) {
+            return full;
         }
     }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
+    parent_resolved
 }
 
 fn write_world_atomic(
@@ -515,15 +509,28 @@ fn write_world_atomic(
         .and_then(|s| s.to_str())
         .unwrap_or("world");
     let seq = WORLD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.mortis.{}.{seq}", std::process::id()));
+    let rand = random_u64();
+    let tmp = parent.join(format!(
+        ".{name}.mortis.{}.{seq}.{rand:016x}",
+        std::process::id()
+    ));
     let perms = existing_perms.unwrap_or_else(|| Permissions::from_mode(0o644));
     let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
         f.set_permissions(perms)?;
+        if let Some(gid) = portage_gid() {
+            let _ = fchown(&f, None, Some(gid));
+        }
+        f.sync_all()?;
         drop(f);
         fs::rename(&tmp, world_path)?;
+        fsync_dir(parent)?;
         Ok(())
     })();
     if let Err(source) = res {

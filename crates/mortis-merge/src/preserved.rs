@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mortis_pms::Cpv;
 
 use crate::collision::CollisionItem;
 use crate::elf::{LinkageMap, PreservedLibRegistry};
+use crate::root_path::{
+    ParentKey, normalize_rel_path, parent_key_confined, resolve_in_root_rel, strip_root_rel,
+};
 use crate::vdb_write::{ContentsEntry, consolidate_metadata_file, format_contents, parse_contents};
 use crate::{MergeConfig, MergeError};
 
@@ -26,7 +29,7 @@ pub(crate) fn prune_unused_preserved(
     let mut all_unused = Vec::new();
     for (owner_cpv, paths) in unused {
         for rel in &paths {
-            let live = config.root.join(rel.trim_start_matches('/'));
+            let live = resolve_in_root_rel(&config.root, rel, false);
             if fs::symlink_metadata(&live).is_ok_and(|m| !m.file_type().is_dir()) {
                 let _ = fs::remove_file(&live);
             }
@@ -34,7 +37,7 @@ pub(crate) fn prune_unused_preserved(
         remove_paths_from_vdb_contents(config, &owner_cpv, &paths)?;
         all_unused.extend(paths);
     }
-    reg.unregister_paths(&all_unused);
+    reg.unregister_paths_in_root(&config.root, &all_unused);
     Ok(true)
 }
 
@@ -43,13 +46,17 @@ pub(crate) fn append_preserved_contents(
     old_contents: &[ContentsEntry],
     preserved_paths: &[String],
 ) {
-    let preserve_set: HashSet<&str> = preserved_paths.iter().map(String::as_str).collect();
-    let mut seen: HashSet<String> = dest.iter().map(|e| e.path().to_owned()).collect();
+    let preserve_set: HashSet<String> = preserved_paths
+        .iter()
+        .map(|p| normalize_rel_path(p))
+        .collect();
+    let mut seen: HashSet<String> = dest.iter().map(|e| normalize_rel_path(e.path())).collect();
     for entry in old_contents
         .iter()
-        .filter(|e| preserve_set.contains(e.path()))
+        .filter(|e| preserve_set.contains(&normalize_rel_path(e.path())))
     {
-        let ancestors: Vec<String> = Path::new(entry.path())
+        let norm_entry = normalize_rel_path(entry.path());
+        let ancestors: Vec<String> = Path::new(&norm_entry)
             .ancestors()
             .skip(1)
             .map(|p| p.to_string_lossy().into_owned())
@@ -60,7 +67,7 @@ pub(crate) fn append_preserved_contents(
                 dest.push(ContentsEntry::Dir { path: anc });
             }
         }
-        if seen.insert(entry.path().to_owned()) {
+        if seen.insert(norm_entry) {
             dest.push(entry.clone());
         }
     }
@@ -81,17 +88,10 @@ pub(crate) fn reconcile_preserved_handoffs(
     let mut unregister: Vec<String> = keep_contents
         .iter()
         .filter(|e| !matches!(e, ContentsEntry::Dir { .. }))
-        .map(|e| e.path().to_owned())
+        .map(|e| normalize_rel_path(e.path()))
         .collect();
     for item in handoffs {
-        let rel = format!(
-            "/{}",
-            item.path
-                .strip_prefix(&config.root)
-                .unwrap_or(&item.path)
-                .to_string_lossy()
-                .trim_start_matches('/')
-        );
+        let rel = strip_root_rel(&config.root, &item.path);
         if let Some(owner) = &item.preserved_lib_owner {
             handoffs_by_owner
                 .entry(owner.clone())
@@ -101,7 +101,7 @@ pub(crate) fn reconcile_preserved_handoffs(
         unregister.push(rel);
     }
     let before = preserved_reg.entries.clone();
-    preserved_reg.unregister_paths(&unregister);
+    preserved_reg.unregister_paths_in_root(&config.root, &unregister);
     let dirty = preserved_reg.entries != before;
     for (owner_cpv, paths) in handoffs_by_owner {
         if owner_cpv != new_cpv && !replacing_cpvs.contains(&owner_cpv) {
@@ -124,13 +124,31 @@ pub(crate) fn remove_paths_from_vdb_contents(
         return Ok(());
     }
     let orig = read_vdb_contents(&vdb_dir)?;
-    let rm_set: HashSet<String> = remove_paths
+    let rm_set: HashSet<String> = remove_paths.iter().map(|p| normalize_rel_path(p)).collect();
+    let rm_resolved: HashSet<PathBuf> = rm_set
         .iter()
-        .map(|p| format!("/{}", p.trim_start_matches('/')))
+        .map(|p| resolve_in_root_rel(&config.root, p, false))
+        .collect();
+    let rm_keys: HashSet<ParentKey> = rm_resolved
+        .iter()
+        .filter_map(|p| parent_key_confined(p))
         .collect();
     let filtered: Vec<ContentsEntry> = orig
         .iter()
-        .filter(|e| matches!(e, ContentsEntry::Dir { .. }) || !rm_set.contains(e.path()))
+        .filter(|e| {
+            if matches!(e, ContentsEntry::Dir { .. }) {
+                return true;
+            }
+            let norm = normalize_rel_path(e.path());
+            if rm_set.contains(&norm) {
+                return false;
+            }
+            let res = resolve_in_root_rel(&config.root, &norm, false);
+            if rm_resolved.contains(&res) {
+                return false;
+            }
+            !parent_key_confined(&res).is_some_and(|k| rm_keys.contains(&k))
+        })
         .cloned()
         .collect();
     if filtered.len() != orig.len() {

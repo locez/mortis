@@ -1,10 +1,11 @@
 //! End-to-end Portage-compatible merge & unmerge transactions (`merge_staged`,
-//! `merge_binpkg`, `unmerge`) matching `vartree.py:treewalk()` ordering.
+//! `merge_binpkg`, `unmerge`) matching `vartree.py:treewalk()` ordering with
+//! Portage OFD advisory locking across VDB, `preserved_libs_registry`, and
+//! `ConfMem`.
 //!
 //! Owner: `exec` worker.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
@@ -12,15 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_pms::Cpv;
+use mortis_store::lock::LockGuard;
 
-use crate::collision::{CollisionPolicy, check_collisions};
+use crate::collision::{CollisionPolicy, check_collisions_for_merge};
 use crate::elf::{
     LinkageMap, NeededEntry, PreservedLibEntry, PreservedLibRegistry, format_needed_elf_2,
-    scan_image_elfs,
+    parse_needed_elf_2, scan_image_elfs,
 };
 use crate::fs_ops::{
     UnmergeReport, eprefix_for, install_image_tree_with_xattrs, is_env_d_path, is_info_dir_path,
-    is_shared_lib_path, unmerge_contents_diff,
+    is_ld_so_conf_path, is_shared_lib_path,
 };
 use crate::mask;
 use crate::preserved::{
@@ -28,6 +30,9 @@ use crate::preserved::{
     reconcile_preserved_handoffs, remove_dir_all_writable,
 };
 use crate::protect::{ConfMem, ConfigProtect};
+use crate::unmerge_ops::{
+    ForeignVdbOwners, collect_stale_confmem, unmerge_contents_diff_with_owners,
+};
 use crate::vdb_write::{
     ContentsEntry, commit_vdb_dir, consolidate_metadata_file, format_contents, next_counter,
     stage_vdb_dir, write_binpkg_md5,
@@ -125,6 +130,29 @@ fn read_counter(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn acquire_vdb_lock(vdb_dir: &Path) -> Result<LockGuard, MergeError> {
+    let parent = vdb_dir.parent().unwrap_or(vdb_dir);
+    fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    Ok(LockGuard::acquire(vdb_dir)?)
+}
+
+fn collect_slot_preserved_paths(
+    reg: &PreservedLibRegistry,
+    cp_slot: &str,
+    replacing_cpvs: &[String],
+) -> Vec<String> {
+    let replacing: HashSet<&str> = replacing_cpvs.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for (slot_key, entry) in &reg.entries {
+        if slot_key == cp_slot || replacing.contains(entry.cpv.as_str()) {
+            out.extend(entry.paths.iter().cloned());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Runs the full Portage-compatible transaction for a staged source build.
 pub fn merge_staged(
     engine: &MergeEngine<'_>,
@@ -172,6 +200,9 @@ pub fn unmerge(
     let parsed = parse_cpv(cpv)?;
     let pf = parsed.pf();
     let vdb_dir = config.vdb_dir.join(&parsed.category).join(&pf);
+
+    // Acquire VDB advisory lock around the entire unmerge transaction.
+    let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
     if !vdb_dir.is_dir() {
         return Err(MergeError::InvalidInput(format!(
             "installed VDB entry not found for {cpv}: {}",
@@ -181,15 +212,31 @@ pub fn unmerge(
 
     let contents = read_vdb_contents(&vdb_dir)?;
     let slot = read_trimmed(&vdb_dir.join("SLOT")).unwrap_or_else(|| "0".to_owned());
+    let cp_slot = format!(
+        "{}/{}:{}",
+        parsed.category,
+        parsed.package,
+        base_slot(&slot)
+    );
     let counter = read_counter(&vdb_dir);
     let defined = resolve_defined_phases(&vdb_dir, &[]);
     let ebuild_path = find_ebuild_in(&vdb_dir, &pf);
 
+    // Lock preserved_libs_registry across load-modify-store.
     let reg_path = preserved_registry_path(config);
-    let mut preserved_reg = PreservedLibRegistry::load(&config.root, &reg_path)?;
+    let (mut preserved_reg, _reg_lock) =
+        PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
+    let prior_preserved = collect_slot_preserved_paths(&preserved_reg, &cp_slot, &[cpv.to_owned()]);
     let preserve_strings = if config.features.preserve_libs {
         let linkage = LinkageMap::from_vdb(&config.vdb_dir)?;
-        linkage.find_preserved_libs(&config.root, &[cpv.to_owned()], &contents, &[])
+        linkage.find_preserved_libs_with_context(
+            &config.root,
+            &[cpv.to_owned()],
+            &contents,
+            &[],
+            &prior_preserved,
+            &[],
+        )
     } else {
         Vec::new()
     };
@@ -214,11 +261,14 @@ pub fn unmerge(
         run_nonfatal_phase(engine.hook(), &rm_phase(PhaseKind::Prerm), &mut notices);
     }
 
-    let other_contents: Vec<ContentsEntry> =
-        find_slot_instances(&config.vdb_dir, &parsed, &slot, Some(cpv))?
-            .into_iter()
-            .flat_map(|inst| inst.contents)
-            .collect();
+    // Build ownership set across ALL other installed VDB packages (not just
+    // same-slot instances) so soft-blocker package splits, multi-slot shared
+    // files, and COLLISION_IGNORE files are never unlinked out from under
+    // another owner.
+    let mut exclude = HashSet::new();
+    exclude.insert(cpv);
+    let foreign_owners =
+        ForeignVdbOwners::scan_vdb(&config.vdb_dir, &config.root, &exclude, &contents)?;
 
     let protect = ConfigProtect::new(
         &config.root,
@@ -226,16 +276,19 @@ pub fn unmerge(
         &config.config_protect_mask,
     );
     let cm_path = confmem_path(config);
-    let mut confmem = ConfMem::load(&cm_path)?;
-    let stale_confmem = collect_stale_confmem(config, &confmem, &contents, &other_contents);
-    let mut report = unmerge_contents_diff(
+    let (mut confmem, _cm_lock) = ConfMem::load_locked(&cm_path)?;
+    let stale_confmem =
+        collect_stale_confmem(config, &confmem, &contents, &[], Some(&foreign_owners));
+    let mut report = unmerge_contents_diff_with_owners(
         config,
         &contents,
-        &other_contents,
+        &[],
+        Some(&foreign_owners),
         &preserve_paths,
         &protect,
     )?;
     apply_stale_confmem(&mut confmem, &cm_path, &stale_confmem)?;
+    drop(_cm_lock);
 
     if run_postrm {
         run_nonfatal_phase(engine.hook(), &rm_phase(PhaseKind::Postrm), &mut notices);
@@ -244,14 +297,10 @@ pub fn unmerge(
 
     remove_dir_all_writable(&vdb_dir)?;
 
-    let mut reg_dirty = false;
+    let before_reg = preserved_reg.entries.clone();
+    preserved_reg.prune_non_existing(&config.root);
+    let mut reg_dirty = preserved_reg.entries != before_reg;
     if !preserve_strings.is_empty() {
-        let cp_slot = format!(
-            "{}/{}:{}",
-            parsed.category,
-            parsed.package,
-            base_slot(&slot)
-        );
         preserved_reg.register(
             cp_slot,
             PreservedLibEntry {
@@ -266,7 +315,7 @@ pub fn unmerge(
         reg_dirty |= prune_unused_preserved(config, &mut preserved_reg)?;
     }
     if reg_dirty {
-        preserved_reg.store(&reg_path)?;
+        preserved_reg.store_unlocked(&reg_path)?;
         report.touched_shared_libs = true;
     }
     Ok(report)
@@ -279,6 +328,11 @@ pub(crate) fn merge_core(
     let config = engine.config();
     let parsed = parse_cpv(input.cpv)?;
     let (pf, slot_base) = (parsed.pf(), base_slot(input.slot));
+    let cp_slot = format!("{}/{}:{slot_base}", parsed.category, parsed.package);
+
+    // Acquire Portage VDB advisory lock around the entire merge transaction
+    // (strict lock order: vdb_dir -> preserved_libs_registry -> counter -> confmem).
+    let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
 
     let replacing = find_slot_instances(&config.vdb_dir, &parsed, input.slot, None)?;
     let replacing_cpvs: Vec<String> = replacing.iter().map(|r| r.cpv.clone()).collect();
@@ -310,10 +364,11 @@ pub(crate) fn merge_core(
         }
     }
 
-    // 1. Load preserved_libs_registry & run collision check.
+    // 1. Load preserved_libs_registry under advisory lock & run collision check.
     let reg_path = preserved_registry_path(config);
-    let mut preserved_reg = PreservedLibRegistry::load(&config.root, &reg_path)?;
-    let coll = check_collisions(
+    let (mut preserved_reg, _reg_lock) =
+        PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
+    let coll = check_collisions_for_merge(
         config,
         input.image_dir,
         collision_policy(config),
@@ -364,9 +419,13 @@ pub(crate) fn merge_core(
         mask::apply_sfperms(input.image_dir)?;
     }
 
-    // 3. Ensure NEEDED.ELF.2 exists in build-info before staging VDB (after pkg_preinst).
+    // 3. Ensure NEEDED.ELF.2 exists in build-info before staging VDB (after pkg_preinst),
+    // retaining parsed entries for multilib-accurate preserved-lib matching.
     let needed_file = input.build_info_dir.join("NEEDED.ELF.2");
-    if !needed_file.is_file() {
+    let new_elfs: Vec<NeededEntry> = if needed_file.is_file() {
+        let text = fs::read_to_string(&needed_file).map_err(|e| io_err(&needed_file, e))?;
+        parse_needed_elf_2(&text)?
+    } else {
         let elfs = match input.pre_scanned_elfs {
             Some(elfs) if !run_preinst && !config.features.needs_instprep => elfs,
             _ => scan_image_elfs(input.image_dir)?,
@@ -375,7 +434,8 @@ pub(crate) fn merge_core(
             fs::write(&needed_file, format_needed_elf_2(&elfs))
                 .map_err(|e| io_err(&needed_file, e))?;
         }
-    }
+        elfs
+    };
 
     // 4. Allocate COUNTER and stage -MERGING-<pf> VDB dir.
     let counter = next_counter(&config.eroot, &config.vdb_dir)?;
@@ -391,9 +451,9 @@ pub(crate) fn merge_core(
         write_binpkg_md5(&merging_dir, md5)?;
     }
 
-    // 5. Merge image tree into ROOT with CONFIG_PROTECT + ConfMem.
+    // 5. Merge image tree into ROOT with CONFIG_PROTECT + locked ConfMem.
     let cm_path = confmem_path(config);
-    let mut confmem = ConfMem::load(&cm_path)?;
+    let (mut confmem, _cm_lock) = ConfMem::load_locked(&cm_path)?;
     let confmem_orig = confmem.clone();
     let protect = ConfigProtect::new(
         &config.root,
@@ -414,8 +474,9 @@ pub(crate) fn merge_core(
         downgrade,
         input.image_xattrs,
     )?;
+    notices.extend(install_rep.notices);
     if confmem != confmem_orig {
-        confmem.store(&cm_path)?;
+        confmem.store_unlocked(&cm_path)?;
     }
 
     let size_path = merging_dir.join("SIZE");
@@ -424,9 +485,25 @@ pub(crate) fn merge_core(
             .map_err(|e| io_err(&size_path, e))?;
     }
 
-    // 6. Compute preserved shared libraries for replaced slot instances.
+    // 6. Compute preserved shared libraries for replaced slot instances and
+    // scan foreign VDB owners before removing old-slot files.
     let pre_linkage = if config.features.preserve_libs && !replacing.is_empty() {
         Some(LinkageMap::from_vdb(&config.vdb_dir)?)
+    } else {
+        None
+    };
+    let prior_slot_preserved =
+        collect_slot_preserved_paths(&preserved_reg, &cp_slot, &replacing_cpvs);
+
+    let foreign_owners = if !combined_old.is_empty() {
+        let mut exclude: HashSet<&str> = replacing_cpvs.iter().map(String::as_str).collect();
+        exclude.insert(input.cpv);
+        Some(ForeignVdbOwners::scan_vdb(
+            &config.vdb_dir,
+            &config.root,
+            &exclude,
+            &combined_old,
+        )?)
     } else {
         None
     };
@@ -440,7 +517,8 @@ pub(crate) fn merge_core(
             continue;
         }
         touched_env_d |= is_env_d_path(entry.path(), &eprefix);
-        touched_shared_libs |= is_shared_lib_path(entry.path());
+        touched_shared_libs |=
+            is_shared_lib_path(entry.path()) || is_ld_so_conf_path(entry.path(), &eprefix);
         touched_info_dir |= is_info_dir_path(entry.path(), &eprefix);
     }
     let mut final_contents = keep_contents.clone();
@@ -454,7 +532,14 @@ pub(crate) fn merge_core(
         let old_preserve = pre_linkage
             .as_ref()
             .map(|lm| {
-                lm.find_preserved_libs(&config.root, &replacing_cpvs, &old.contents, &keep_contents)
+                lm.find_preserved_libs_with_context(
+                    &config.root,
+                    &replacing_cpvs,
+                    &old.contents,
+                    &keep_contents,
+                    &prior_slot_preserved,
+                    &new_elfs,
+                )
             })
             .unwrap_or_default();
         let old_preserve_paths: Vec<PathBuf> = old_preserve.iter().map(PathBuf::from).collect();
@@ -478,11 +563,18 @@ pub(crate) fn merge_core(
         if run_prerm {
             run_nonfatal_phase(engine.hook(), &old_req(PhaseKind::Prerm), &mut notices);
         }
-        let stale_confmem = collect_stale_confmem(config, &confmem, &old.contents, &keep_contents);
-        let unmerge_rep = unmerge_contents_diff(
+        let stale_confmem = collect_stale_confmem(
+            config,
+            &confmem,
+            &old.contents,
+            &keep_contents,
+            foreign_owners.as_ref(),
+        );
+        let unmerge_rep = unmerge_contents_diff_with_owners(
             config,
             &old.contents,
             &keep_contents,
+            foreign_owners.as_ref(),
             &old_preserve_paths,
             &protect,
         )?;
@@ -504,6 +596,7 @@ pub(crate) fn merge_core(
             slot_preserved.extend(old_preserve);
         }
     }
+    drop(_cm_lock);
 
     // Re-adopt any preserved-lib handoffs or incoming-overwritten preserved paths.
     reg_dirty |= reconcile_preserved_handoffs(
@@ -515,11 +608,14 @@ pub(crate) fn merge_core(
         &replacing_cpvs,
     )?;
 
+    let before_prune = preserved_reg.entries.clone();
+    preserved_reg.prune_non_existing(&config.root);
+    reg_dirty |= preserved_reg.entries != before_prune;
+
     slot_preserved.sort();
     slot_preserved.dedup();
     let preserved_libs: Vec<PathBuf> = slot_preserved.iter().map(PathBuf::from).collect();
     if !slot_preserved.is_empty() {
-        let cp_slot = format!("{}/{}:{slot_base}", parsed.category, parsed.package);
         preserved_reg.register(
             cp_slot,
             PreservedLibEntry {
@@ -541,7 +637,7 @@ pub(crate) fn merge_core(
     merging_guard.1 = false;
 
     if reg_dirty {
-        preserved_reg.store(&reg_path)?;
+        preserved_reg.store_unlocked(&reg_path)?;
     }
 
     // 9. Run pkg_postinst if declared or `/etc/portage/bashrc` exists (non-fatal),
@@ -578,7 +674,7 @@ pub(crate) fn merge_core(
         && !preserved_reg.entries.is_empty()
         && prune_unused_preserved(config, &mut preserved_reg)?
     {
-        preserved_reg.store(&reg_path)?;
+        preserved_reg.store_unlocked(&reg_path)?;
         reg_dirty = true;
     }
     if !preserved_libs.is_empty() || reg_dirty {
@@ -768,66 +864,6 @@ fn confmem_path(config: &MergeConfig) -> PathBuf {
     config.eroot.join("var/lib/portage/config")
 }
 
-type ParentKey = (u64, u64, OsString);
-
-fn parent_key(path: &Path) -> Option<ParentKey> {
-    let meta = fs::metadata(path.parent()?).ok()?;
-    Some((meta.dev(), meta.ino(), path.file_name()?.to_os_string()))
-}
-
-/// Collects `ConfMem` keys from `old_contents` that become stale on unmerge
-/// (matching Portage `vartree.py::dblink._unmerge_pkgfiles`): the live path
-/// exists under `EROOT` (`lstat` succeeds) and is not owned by any surviving
-/// or replacement instance in `keep_contents`.
-///
-/// Must run before `unmerge_contents_diff` unlinks files so unmodified paths
-/// that existed prior to unmerge are still detected.
-fn collect_stale_confmem(
-    config: &MergeConfig,
-    confmem: &ConfMem,
-    old_contents: &[ContentsEntry],
-    keep_contents: &[ContentsEntry],
-) -> Vec<String> {
-    if confmem.entries.is_empty() {
-        return Vec::new();
-    }
-    let mut keep_paths: Option<HashSet<&str>> = None;
-    let mut keep_keys: Option<HashSet<ParentKey>> = None;
-    let mut stale = Vec::new();
-
-    for entry in old_contents {
-        let rel = entry.path();
-        if !confmem.entries.contains_key(rel) {
-            continue;
-        }
-        let live = config.root.join(rel.trim_start_matches('/'));
-        if !live.starts_with(&config.eroot) || live == config.eroot {
-            continue;
-        }
-        if fs::symlink_metadata(&live).is_err() {
-            continue;
-        }
-        if !keep_contents.is_empty() {
-            let paths = keep_paths
-                .get_or_insert_with(|| keep_contents.iter().map(ContentsEntry::path).collect());
-            if paths.contains(rel) {
-                continue;
-            }
-            let keys = keep_keys.get_or_insert_with(|| {
-                keep_contents
-                    .iter()
-                    .filter_map(|e| parent_key(&config.root.join(e.path().trim_start_matches('/'))))
-                    .collect()
-            });
-            if parent_key(&live).is_some_and(|k| keys.contains(&k)) {
-                continue;
-            }
-        }
-        stale.push(rel.to_owned());
-    }
-    stale
-}
-
 fn apply_stale_confmem(
     confmem: &mut ConfMem,
     path: &Path,
@@ -838,7 +874,7 @@ fn apply_stale_confmem(
         removed |= confmem.remove(key);
     }
     if removed {
-        confmem.store(path)?;
+        confmem.store_unlocked(path)?;
     }
     Ok(())
 }

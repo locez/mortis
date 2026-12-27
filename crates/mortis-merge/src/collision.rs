@@ -1,15 +1,20 @@
 //! Portage `collision-protect` / `protect-owned` / `COLLISION_IGNORE` checker
-//! with merged-usr parent-inode reconciliation and preserved-lib handoff.
+//! with merged-usr parent-inode reconciliation, `ROOT`-confined path resolution,
+//! directory-vs-file/symlink conflict detection, and preserved-lib handoff.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::elf::PreservedLibRegistry;
 use crate::protect::{ConfigProtect, is_protected};
+use crate::root_path::{
+    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
+    strip_root_rel,
+};
 use crate::{MergeConfig, MergeError};
 
 /// Active file collision policy derived from `FEATURES`.
@@ -81,8 +86,8 @@ pub fn canonical_parent_key(path: &Path) -> Result<Option<ParentFileKey>, MergeE
     }
 }
 
-/// Checks every regular file, symlink, and special node under `image_dir` for
-/// collisions against `ROOT` and installed VDB packages.
+/// Checks every directory, regular file, symlink, and special node under
+/// `image_dir` for collisions against `ROOT` and installed VDB packages.
 pub fn check_collisions(
     config: &MergeConfig,
     image_dir: &Path,
@@ -93,9 +98,40 @@ pub fn check_collisions(
     if policy == CollisionPolicy::None {
         return Ok(CollisionReport::default());
     }
+    check_collisions_inner(config, image_dir, policy, replacing_cpvs, preserved, false)
+}
 
+/// Merge-transaction collision check: honors `policy` while ALWAYS rejecting
+/// impossible structural non-directory-over-directory conflicts even under
+/// `CollisionPolicy::None` so merges never fail mid-flight with `EISDIR`.
+pub(crate) fn check_collisions_for_merge(
+    config: &MergeConfig,
+    image_dir: &Path,
+    policy: CollisionPolicy,
+    replacing_cpvs: &[String],
+    preserved: &PreservedLibRegistry,
+) -> Result<CollisionReport, MergeError> {
+    check_collisions_inner(config, image_dir, policy, replacing_cpvs, preserved, true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Dir,
+    NonDir,
+}
+
+fn check_collisions_inner(
+    config: &MergeConfig,
+    image_dir: &Path,
+    policy: CollisionPolicy,
+    replacing_cpvs: &[String],
+    preserved: &PreservedLibRegistry,
+    structural_when_none: bool,
+) -> Result<CollisionReport, MergeError> {
+    let root_norm = normalize_lexical(&config.root);
+    let eroot_norm = normalize_lexical(&config.eroot);
     let cfg_protect = ConfigProtect::new(
-        &config.root,
+        &root_norm,
         &config.config_protect,
         &config.config_protect_mask,
     );
@@ -107,7 +143,7 @@ pub fn check_collisions(
     let mut plib_by_key: HashMap<ParentFileKey, String> = HashMap::new();
     for entry in preserved.entries.values() {
         for raw in &entry.paths {
-            let abs = join_rooted(&config.root, raw);
+            let abs = resolve_in_root_rel(&root_norm, raw, false);
             if let Ok(st) = fs::symlink_metadata(&abs) {
                 plib_by_inode
                     .entry((st.dev(), st.ino()))
@@ -119,19 +155,19 @@ pub fn check_collisions(
         }
     }
 
-    // Index installed VDB file ownership using merged-usr ParentFileKey + verbatim rel fallback.
-    let ownership = load_vdb_ownership(&config.vdb_dir, &config.root)?;
+    // Index installed VDB ownership (files AND dirs) using merged-usr ParentFileKey + rel fallback.
+    let ownership = load_vdb_ownership(&config.vdb_dir, &root_norm)?;
 
-    let mut image_files: Vec<(String, bool)> = Vec::new();
-    collect_image_files(image_dir, image_dir, &mut image_files)?;
-    image_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut image_items: Vec<(String, ImageKind)> = Vec::new();
+    collect_image_items(image_dir, image_dir, &mut image_items)?;
+    image_items.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut report = CollisionReport::default();
     let mut seen_collisions: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_handoffs: BTreeSet<PathBuf> = BTreeSet::new();
 
-    for (rel, is_symlink) in image_files {
-        let mut dest_path = join_rooted(&config.root, &rel);
+    for (rel, kind) in image_items {
+        let mut dest_path = resolve_in_root_rel(&root_norm, &rel, false);
         let mut eff_rel = rel;
 
         let dest_meta = match fs::symlink_metadata(&dest_path) {
@@ -139,11 +175,11 @@ pub fn check_collisions(
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) if e.kind() == ErrorKind::NotADirectory => {
                 // Non-directory ancestor blocks creating a subdirectory (`vartree.py:4030`).
-                let Some((anc_path, anc_meta)) = find_blocking_ancestor(&config.root, &dest_path)?
+                let Some((anc_path, anc_meta)) = find_blocking_ancestor(&root_norm, &dest_path)?
                 else {
                     continue;
                 };
-                eff_rel = strip_root_rel(&config.root, &anc_path);
+                eff_rel = strip_root_rel(&root_norm, &anc_path);
                 dest_path = anc_path;
                 anc_meta
             }
@@ -155,15 +191,67 @@ pub fn check_collisions(
             }
         };
 
-        // PMS explicitly bans replacing a directory with a symlink (`vartree.py:4059`).
-        if dest_meta.is_dir() && is_symlink {
-            let foreign = find_foreign_owner(&ownership, &dest_path, &eff_rel, &replacing)?;
-            if seen_collisions.insert(dest_path.clone()) {
+        let dest_is_dir = dest_meta.file_type().is_dir();
+        if kind == ImageKind::Dir {
+            // Directory over existing directory or ROOT-confined directory symlink
+            // (e.g. merged-usr `/lib64 -> usr/lib64`, `/bin -> /usr/bin`) is fine.
+            if dest_is_dir {
+                continue;
+            }
+            if dest_meta.file_type().is_symlink() {
+                let resolved = resolve_in_root_path(&root_norm, &dest_path, true);
+                if fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir()) {
+                    continue;
+                }
+            }
+            // Directory replacing a live non-directory (file, FIFO, or non-dir/broken symlink):
+            // permit owned-by-replacing upgrades (handled by `ensure_dest_dir`),
+            // and block foreign/unowned collisions cleanly up front!
+            if policy == CollisionPolicy::None {
+                continue;
+            }
+            let pkey = canonical_parent_key(&dest_path)?;
+            if is_owned_by_replacing(&ownership, pkey.as_ref(), &eff_rel, &replacing) {
+                continue;
+            }
+            let eroot_rel = strip_root_rel(&eroot_norm, &dest_path);
+            if ignore_patterns
+                .iter()
+                .any(|pat| glob_matches(pat, &eroot_rel) || glob_matches(pat, &eff_rel))
+            {
+                continue;
+            }
+            let foreign = find_foreign_file_owner(&ownership, pkey.as_ref(), &eff_rel, &replacing);
+            let blocked = match policy {
+                CollisionPolicy::None => false,
+                CollisionPolicy::ProtectOwned => foreign.is_some(),
+                CollisionPolicy::CollisionProtect => true,
+            };
+            if blocked && seen_collisions.insert(dest_path.clone()) {
                 report.collisions.push(CollisionItem {
                     path: dest_path,
                     owner_cpv: foreign,
                     preserved_lib_owner: None,
                 });
+            }
+            continue;
+        }
+
+        // Incoming non-directory (regular file, symlink, FIFO) over a live directory:
+        // POSIX `rename` cannot replace a directory with a non-directory (`EISDIR`),
+        // and PMS bans replacing directories with non-directories (`vartree.py:4059`).
+        if dest_is_dir {
+            if policy != CollisionPolicy::None || structural_when_none {
+                let pkey = canonical_parent_key(&dest_path)?;
+                let foreign =
+                    find_foreign_dir_owner(&ownership, pkey.as_ref(), &eff_rel, &replacing);
+                if seen_collisions.insert(dest_path.clone()) {
+                    report.collisions.push(CollisionItem {
+                        path: dest_path,
+                        owner_cpv: foreign,
+                        preserved_lib_owner: None,
+                    });
+                }
             }
             continue;
         }
@@ -185,6 +273,10 @@ pub fn check_collisions(
             continue;
         }
 
+        if policy == CollisionPolicy::None {
+            continue;
+        }
+
         // Skip if owned by a replacing instance of the same slot (`vartree.py:4082`).
         if is_owned_by_replacing(&ownership, pkey.as_ref(), &eff_rel, &replacing) {
             continue;
@@ -196,7 +288,7 @@ pub fn check_collisions(
         }
 
         // Skip COLLISION_IGNORE matches (`vartree.py:4091`).
-        let eroot_rel = strip_root_rel(&config.eroot, &dest_path);
+        let eroot_rel = strip_root_rel(&eroot_norm, &dest_path);
         if ignore_patterns
             .iter()
             .any(|pat| glob_matches(pat, &eroot_rel) || glob_matches(pat, &eff_rel))
@@ -204,7 +296,7 @@ pub fn check_collisions(
             continue;
         }
 
-        let foreign = find_foreign_owner_with_key(&ownership, pkey.as_ref(), &eff_rel, &replacing);
+        let foreign = find_foreign_file_owner(&ownership, pkey.as_ref(), &eff_rel, &replacing);
         let blocked = match policy {
             CollisionPolicy::None => false,
             CollisionPolicy::ProtectOwned => foreign.is_some(),
@@ -226,9 +318,11 @@ pub fn check_collisions(
 struct VdbOwnership {
     by_key: HashMap<ParentFileKey, Vec<String>>,
     by_rel: HashMap<String, Vec<String>>,
+    dir_by_key: HashMap<ParentFileKey, Vec<String>>,
+    dir_by_rel: HashMap<String, Vec<String>>,
 }
 
-fn load_vdb_ownership(vdb_dir: &Path, root: &Path) -> Result<VdbOwnership, MergeError> {
+fn load_vdb_ownership(vdb_dir: &Path, root_norm: &Path) -> Result<VdbOwnership, MergeError> {
     let mut out = VdbOwnership::default();
     let cats = match fs::read_dir(vdb_dir) {
         Ok(rd) => rd,
@@ -261,52 +355,72 @@ fn load_vdb_ownership(vdb_dir: &Path, root: &Path) -> Result<VdbOwnership, Merge
                 continue;
             };
             let cpv = format!("{cat}/{pf}");
-            for rel in parse_contents_non_dir_paths(&text) {
-                let abs = join_rooted(root, &rel);
-                if let Ok(Some(key)) = canonical_parent_key(&abs) {
-                    out.by_key.entry(key).or_default().push(cpv.clone());
+            for (rel, is_dir) in parse_contents_paths(&text) {
+                let abs = resolve_in_root_rel(root_norm, &rel, false);
+                if is_dir {
+                    if let Ok(Some(key)) = canonical_parent_key(&abs) {
+                        out.dir_by_key.entry(key).or_default().push(cpv.clone());
+                    }
+                    out.dir_by_rel.entry(rel).or_default().push(cpv.clone());
+                } else {
+                    if let Ok(Some(key)) = canonical_parent_key(&abs) {
+                        out.by_key.entry(key).or_default().push(cpv.clone());
+                    }
+                    out.by_rel.entry(rel).or_default().push(cpv.clone());
                 }
-                out.by_rel.entry(rel).or_default().push(cpv.clone());
             }
         }
     }
-    for owners in out.by_key.values_mut() {
-        owners.sort();
-        owners.dedup();
+    for map in [&mut out.by_key, &mut out.dir_by_key] {
+        for owners in map.values_mut() {
+            owners.sort();
+            owners.dedup();
+        }
     }
-    for owners in out.by_rel.values_mut() {
-        owners.sort();
-        owners.dedup();
+    for map in [&mut out.by_rel, &mut out.dir_by_rel] {
+        for owners in map.values_mut() {
+            owners.sort();
+            owners.dedup();
+        }
     }
     Ok(out)
 }
 
-/// Parses non-directory paths (`obj`, `sym`, `fif`, `dev`) from a Portage `CONTENTS` file,
-/// preserving spaces in filenames and symlink targets.
-fn parse_contents_non_dir_paths(text: &str) -> Vec<String> {
+/// Parses all paths (`dir`, `obj`, `sym`, `fif`, `dev`) from a Portage
+/// `CONTENTS` file, preserving spaces in filenames and symlink targets.
+fn parse_contents_paths(text: &str) -> Vec<(String, bool)> {
     let mut paths = Vec::new();
     for raw in text.lines() {
         let line = raw.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("obj ") {
+        if let Some(rest) = line.strip_prefix("dir ") {
+            if !rest.is_empty() {
+                paths.push((normalize_rel_path(rest), true));
+            }
+        } else if let Some(rest) = line.strip_prefix("obj ") {
             // `obj <path> <md5> <mtime>` parsed from the right to allow spaces in `<path>`.
             if let Some((before_mtime, _)) = rest.rsplit_once(' ')
                 && let Some((path, _md5)) = before_mtime.rsplit_once(' ')
                 && !path.is_empty()
             {
-                paths.push(normalize_rel_path(path));
+                paths.push((normalize_rel_path(path), false));
             }
         } else if let Some(rest) = line.strip_prefix("sym ") {
-            if let Some((path, _)) = rest.split_once(" -> ")
+            if let Some((before_mtime, _)) = rest.rsplit_once(' ')
+                && let Some((path, _)) = before_mtime.rsplit_once(" -> ")
                 && !path.is_empty()
             {
-                paths.push(normalize_rel_path(path));
+                paths.push((normalize_rel_path(path), false));
+            } else if let Some((path, _)) = rest.split_once(" -> ")
+                && !path.is_empty()
+            {
+                paths.push((normalize_rel_path(path), false));
             }
         } else if let Some(rest) = line
             .strip_prefix("fif ")
             .or_else(|| line.strip_prefix("dev "))
             && !rest.is_empty()
         {
-            paths.push(normalize_rel_path(rest));
+            paths.push((normalize_rel_path(rest), false));
         }
     }
     paths
@@ -332,22 +446,7 @@ fn is_owned_by_replacing(
         .is_some_and(|v| v.iter().any(|c| replacing.contains(c.as_str())))
 }
 
-fn find_foreign_owner(
-    ownership: &VdbOwnership,
-    dest_path: &Path,
-    rel: &str,
-    replacing: &HashSet<&str>,
-) -> Result<Option<String>, MergeError> {
-    let pkey = canonical_parent_key(dest_path)?;
-    Ok(find_foreign_owner_with_key(
-        ownership,
-        pkey.as_ref(),
-        rel,
-        replacing,
-    ))
-}
-
-fn find_foreign_owner_with_key(
+fn find_foreign_file_owner(
     ownership: &VdbOwnership,
     pkey: Option<&ParentFileKey>,
     rel: &str,
@@ -368,10 +467,32 @@ fn find_foreign_owner_with_key(
         .cloned()
 }
 
-fn collect_image_files(
+fn find_foreign_dir_owner(
+    ownership: &VdbOwnership,
+    pkey: Option<&ParentFileKey>,
+    rel: &str,
+    replacing: &HashSet<&str>,
+) -> Option<String> {
+    if let Some(k) = pkey
+        && let Some(owner) = ownership
+            .dir_by_key
+            .get(k)
+            .and_then(|v| v.iter().find(|c| !replacing.contains(c.as_str())))
+    {
+        return Some(owner.clone());
+    }
+    ownership
+        .dir_by_rel
+        .get(rel)
+        .and_then(|v| v.iter().find(|c| !replacing.contains(c.as_str())))
+        .cloned()
+        .or_else(|| find_foreign_file_owner(ownership, pkey, rel, replacing))
+}
+
+fn collect_image_items(
     root: &Path,
     dir: &Path,
-    out: &mut Vec<(String, bool)>,
+    out: &mut Vec<(String, ImageKind)>,
 ) -> Result<(), MergeError> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -390,22 +511,27 @@ fn collect_image_files(
             Ok(m) => m,
             Err(_) => continue,
         };
-        if meta.is_dir() {
-            collect_image_files(root, &path, out)?;
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        let norm = normalize_rel_path(&rel);
+        if meta.file_type().is_dir() {
+            out.push((norm, ImageKind::Dir));
+            collect_image_items(root, &path, out)?;
         } else {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
-            out.push((normalize_rel_path(&rel), meta.file_type().is_symlink()));
+            out.push((norm, ImageKind::NonDir));
         }
     }
     Ok(())
 }
 
 fn find_blocking_ancestor(
-    root: &Path,
+    root_norm: &Path,
     dest_path: &Path,
 ) -> Result<Option<(PathBuf, fs::Metadata)>, MergeError> {
     let mut cur = dest_path.to_path_buf();
-    while cur != root && cur.pop() {
+    while cur != root_norm && cur.pop() {
+        if !cur.starts_with(root_norm) {
+            return Ok(None);
+        }
         match fs::symlink_metadata(&cur) {
             Ok(m) => return Ok(Some((cur, m))),
             Err(e) if e.kind() == ErrorKind::NotADirectory => continue,
@@ -425,7 +551,7 @@ fn build_ignore_patterns(config: &MergeConfig) -> Vec<String> {
         }
         let norm = normalize_rel_path(trimmed);
         patterns.push(norm.clone());
-        let on_disk = join_rooted(&config.eroot, &norm);
+        let on_disk = resolve_in_root_rel(&config.eroot, &norm, true);
         if on_disk.is_dir() || (!norm.contains('*') && !norm.contains('?') && !norm.contains('[')) {
             let dir_glob = if norm == "/" {
                 "/*".to_owned()
@@ -515,35 +641,4 @@ fn match_char_class(rest: &[char], ch: char) -> Option<(bool, usize)> {
         }
     }
     None
-}
-
-fn normalize_rel_path(raw: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::Normal(s) => {
-                if let Some(t) = s.to_str() {
-                    parts.push(t);
-                }
-            }
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-    if parts.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
-}
-
-fn join_rooted(root: &Path, rel: &str) -> PathBuf {
-    root.join(rel.trim_start_matches('/'))
-}
-
-fn strip_root_rel(root: &Path, abs: &Path) -> String {
-    let rel = abs.strip_prefix(root).unwrap_or(abs).to_string_lossy();
-    normalize_rel_path(&rel)
 }

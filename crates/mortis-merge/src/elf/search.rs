@@ -8,8 +8,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::NeededEntry;
-use super::parser::normalize_rel_path;
 use crate::collision::glob_matches;
+use crate::root_path::{
+    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
+};
 
 /// Canonical directory key matching Portage `LinkageMapELF._ObjectKey` so
 /// merged-usr `/lib64` and `/usr/lib64` compare equal when `/lib64 -> usr/lib64`.
@@ -21,8 +23,10 @@ pub(super) enum DirKey {
 
 pub(super) fn dir_key(root: &Path, rel_dir: &str) -> DirKey {
     let norm = normalize_rel_path(rel_dir);
-    let abs = root.join(norm.trim_start_matches('/'));
-    if let Ok(meta) = fs::metadata(&abs) {
+    let abs = resolve_in_root_rel(root, &norm, true);
+    if let Ok(meta) = fs::symlink_metadata(&abs)
+        && meta.file_type().is_dir()
+    {
         DirKey::Inode(meta.dev(), meta.ino())
     } else {
         DirKey::Path(norm)
@@ -44,7 +48,7 @@ pub(super) fn parent_dir_key(root: &Path, rel_file: &str) -> DirKey {
 /// minimal synthetic test roots), falls back to `/usr/lib`, `/lib`, `/usr/lib64`,
 /// and `/lib64`.
 pub(super) fn default_lib_dir_keys(root: &Path) -> HashSet<DirKey> {
-    let ld_conf = root.join("etc/ld.so.conf");
+    let ld_conf = resolve_in_root_rel(root, "/etc/ld.so.conf", true);
     let mut dirs: Vec<String> = Vec::new();
     if ld_conf.is_file() {
         let mut visited = HashSet::new();
@@ -123,14 +127,14 @@ fn read_ld_so_conf(
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canon) {
+    let canon = resolve_in_root_path(root, path, true);
+    if !visited.insert(canon.clone()) {
         return;
     }
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = fs::read_to_string(&canon) else {
         return;
     };
-    let base_dir = path.parent().unwrap_or(root);
+    let base_dir = canon.parent().unwrap_or(root);
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -158,8 +162,9 @@ fn strip_include_prefix(line: &str) -> Option<&str> {
 }
 
 fn expand_include_glob(root: &Path, base_dir: &Path, pattern: &str) -> Vec<PathBuf> {
+    let root_norm = normalize_lexical(root);
     let (start_dir, rel_pat) = if let Some(stripped) = pattern.strip_prefix('/') {
-        (root.to_path_buf(), stripped)
+        (root_norm.clone(), stripped)
     } else {
         (base_dir.to_path_buf(), pattern)
     };
@@ -170,7 +175,7 @@ fn expand_include_glob(root: &Path, base_dir: &Path, pattern: &str) -> Vec<PathB
         let has_glob = part.contains('*') || part.contains('?') || part.contains('[');
         for dir in current {
             if !has_glob {
-                let cand = dir.join(part);
+                let cand = resolve_in_root_path(&root_norm, &dir.join(part), true);
                 if cand.exists() {
                     next.push(cand);
                 }
@@ -182,7 +187,7 @@ fn expand_include_glob(root: &Path, base_dir: &Path, pattern: &str) -> Vec<PathB
             let mut entries: Vec<PathBuf> = rd
                 .flatten()
                 .filter(|e| glob_matches(part, &e.file_name().to_string_lossy()))
-                .map(|e| e.path())
+                .map(|e| resolve_in_root_path(&root_norm, &e.path(), true))
                 .collect();
             entries.sort();
             next.extend(entries);

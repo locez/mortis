@@ -1,12 +1,17 @@
 //! Pure-Rust safe ELF32/ELF64 (LE + BE) `PT_DYNAMIC` / `SHT_DYNAMIC` parser
 //! and Portage multilib category classifier (`multilib_category.py`).
+//!
+//! Uses bounded seeks/reads over ELF headers, `PT_DYNAMIC`, optional
+//! `SHT_DYNAMIC`, and `.dynstr` so multi-hundred-MiB unstripped binaries are
+//! scanned in constant memory without loading the whole file into RAM.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
-use std::path::{Component, Path, PathBuf};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use super::NeededEntry;
 use crate::MergeError;
+use crate::root_path::normalize_rel_path;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -29,6 +34,12 @@ const DT_RUNPATH: u64 = 29;
 const DT_FLAGS_1: u64 = 0x6fff_fffb;
 const DF_1_PIE: u64 = 0x0800_0000;
 
+/// Safety caps on individual metadata tables read from untrusted ELF binaries.
+const MAX_PHDR_TABLE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SHDR_TABLE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DYNAMIC_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STRTAB_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Parses one ELF32/ELF64 binary at `path`, returning `Ok(None)` for non-ELF
 /// or non-dynamic (`ET_REL` / static) files.
 pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededEntry>, MergeError> {
@@ -36,28 +47,224 @@ pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededE
         path: path.to_path_buf(),
         source,
     })?;
-    let mut probe = [0u8; 64];
-    let n = file.read(&mut probe).map_err(|source| MergeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if n < 52 || probe[..4] != ELF_MAGIC {
-        return Ok(None);
-    }
-    if !matches!(probe[4], ELFCLASS32 | ELFCLASS64)
-        || !matches!(probe[5], ELFDATA2LSB | ELFDATA2MSB)
-    {
-        return Ok(None);
-    }
-
-    let mut bytes = Vec::with_capacity(n);
-    bytes.extend_from_slice(&probe[..n]);
-    file.read_to_end(&mut bytes)
+    let file_len = file
+        .metadata()
         .map_err(|source| MergeError::Io {
             path: path.to_path_buf(),
             source,
-        })?;
-    Ok(parse_elf_bytes(&bytes, image_rel_path))
+        })?
+        .len();
+    if file_len < 52 {
+        return Ok(None);
+    }
+
+    let mut ehdr = [0u8; 64];
+    let want = usize::try_from(file_len.min(64)).unwrap_or(64);
+    read_exact_at(&mut file, path, 0, &mut ehdr[..want])?;
+    if ehdr[..4] != ELF_MAGIC
+        || !matches!(ehdr[4], ELFCLASS32 | ELFCLASS64)
+        || !matches!(ehdr[5], ELFDATA2LSB | ELFDATA2MSB)
+    {
+        return Ok(None);
+    }
+    let is_64 = ehdr[4] == ELFCLASS64;
+    let is_le = ehdr[5] == ELFDATA2LSB;
+    if is_64 && want < 64 {
+        return Ok(None);
+    }
+
+    let Some(hdr) = parse_ehdr(&ehdr[..want], is_64, is_le) else {
+        return Ok(None);
+    };
+    if hdr.e_type != ET_EXEC && hdr.e_type != ET_DYN {
+        return Ok(None);
+    }
+
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+    let mut dyn_range: Option<(u64, u64)> = None;
+    let mut has_interp = false;
+
+    let min_phdr = if is_64 { 56u16 } else { 32u16 };
+    if hdr.e_phoff > 0
+        && hdr.e_phnum > 0
+        && hdr.e_phentsize >= min_phdr
+        && let Some(ph_total) = u64::from(hdr.e_phnum).checked_mul(u64::from(hdr.e_phentsize))
+        && let Some(ph_buf) = read_bounded_region(
+            &mut file,
+            path,
+            file_len,
+            hdr.e_phoff,
+            ph_total,
+            MAX_PHDR_TABLE_BYTES,
+        )?
+    {
+        let entsz = usize::from(hdr.e_phentsize);
+        for i in 0..usize::from(hdr.e_phnum) {
+            let Some(off) = i.checked_mul(entsz) else {
+                break;
+            };
+            let Some(p_type) = r32(&ph_buf, off, is_le) else {
+                break;
+            };
+            let fields = if is_64 {
+                off.checked_add(8)
+                    .and_then(|o| r64(&ph_buf, o, is_le))
+                    .zip(off.checked_add(16).and_then(|o| r64(&ph_buf, o, is_le)))
+                    .zip(off.checked_add(32).and_then(|o| r64(&ph_buf, o, is_le)))
+                    .map(|((po, pv), ps)| (po, pv, ps))
+            } else {
+                off.checked_add(4)
+                    .and_then(|o| r32(&ph_buf, o, is_le))
+                    .zip(off.checked_add(8).and_then(|o| r32(&ph_buf, o, is_le)))
+                    .zip(off.checked_add(16).and_then(|o| r32(&ph_buf, o, is_le)))
+                    .map(|((po, pv), ps)| (u64::from(po), u64::from(pv), u64::from(ps)))
+            };
+            let Some((p_offset, p_vaddr, p_filesz)) = fields else {
+                break;
+            };
+            match p_type {
+                PT_LOAD => loads.push((p_vaddr, p_offset, p_filesz)),
+                PT_DYNAMIC => dyn_range = Some((p_offset, p_filesz)),
+                PT_INTERP => has_interp = true,
+                _ => {}
+            }
+        }
+    }
+
+    let mut sh_loaded = false;
+    let mut sh_strtab_range: Option<(u64, u64)> = None;
+    if dyn_range.is_none() {
+        sh_loaded = true;
+        let (sh_dyn, sh_str) = read_sht_dynamic(&mut file, path, file_len, &hdr, is_64, is_le)?;
+        dyn_range = sh_dyn;
+        sh_strtab_range = sh_str;
+    }
+
+    let Some((dyn_off, dyn_sz)) = dyn_range else {
+        return Ok(None);
+    };
+    let Some(dyn_buf) = read_bounded_region(
+        &mut file,
+        path,
+        file_len,
+        dyn_off,
+        dyn_sz,
+        MAX_DYNAMIC_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let step = if is_64 { 16usize } else { 8usize };
+    let mut strtab_vaddr: Option<u64> = None;
+    let mut strtab_sz: Option<u64> = None;
+    let mut soname_off: Option<usize> = None;
+    let mut needed_offs: Vec<usize> = Vec::new();
+    let mut rpath_off: Option<usize> = None;
+    let mut runpath_off: Option<usize> = None;
+    let mut is_pie = false;
+
+    let mut pos = 0usize;
+    while pos
+        .checked_add(step)
+        .is_some_and(|end| end <= dyn_buf.len())
+    {
+        let pair = if is_64 {
+            r64(&dyn_buf, pos, is_le).zip(pos.checked_add(8).and_then(|o| r64(&dyn_buf, o, is_le)))
+        } else {
+            r32(&dyn_buf, pos, is_le)
+                .zip(pos.checked_add(4).and_then(|o| r32(&dyn_buf, o, is_le)))
+                .map(|(t, v)| (u64::from(t), u64::from(v)))
+        };
+        let Some((tag, val)) = pair else {
+            break;
+        };
+        pos = match pos.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+        if tag == DT_NULL {
+            break;
+        }
+        match tag {
+            DT_STRTAB => strtab_vaddr = Some(val),
+            DT_STRSZ => strtab_sz = Some(val),
+            DT_SONAME => soname_off = usize::try_from(val).ok(),
+            DT_NEEDED => {
+                if let Ok(o) = usize::try_from(val) {
+                    needed_offs.push(o);
+                }
+            }
+            DT_RPATH => rpath_off = usize::try_from(val).ok(),
+            DT_RUNPATH => runpath_off = usize::try_from(val).ok(),
+            DT_FLAGS_1 if (val & DF_1_PIE) != 0 => is_pie = true,
+            _ => {}
+        }
+    }
+
+    let mut strtab_range = strtab_vaddr
+        .and_then(|va| vaddr_to_offset(&loads, va))
+        .and_then(|fo| {
+            let avail = file_len.checked_sub(fo)?;
+            let sz = strtab_sz
+                .map_or(avail, |s| s.min(avail))
+                .min(MAX_STRTAB_BYTES);
+            Some((fo, sz))
+        });
+
+    if strtab_range.is_none() {
+        if !sh_loaded {
+            let (_, sh_str) = read_sht_dynamic(&mut file, path, file_len, &hdr, is_64, is_le)?;
+            sh_strtab_range = sh_str;
+        }
+        if let Some((so, ss)) = sh_strtab_range
+            && let Some(avail) = file_len.checked_sub(so)
+        {
+            strtab_range = Some((so, ss.min(avail).min(MAX_STRTAB_BYTES)));
+        }
+    }
+
+    let strtab = match strtab_range {
+        Some((so, ss)) => read_bounded_region(&mut file, path, file_len, so, ss, MAX_STRTAB_BYTES)?
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let filename = normalize_rel_path(image_rel_path);
+    // Portage `misc-functions.sh:227` (bug #715162): infer implicit `soname = basename`
+    // for non-PIE `ET_DYN` shared objects lacking an explicit `DT_SONAME`.
+    let soname = match soname_off.and_then(|o| read_cstr(&strtab, o)) {
+        Some(s) if !s.is_empty() => s,
+        _ if hdr.e_type == ET_DYN && !has_interp && !is_pie => Path::new(&filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    };
+    let needed = needed_offs
+        .into_iter()
+        .filter_map(|o| read_cstr(&strtab, o))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let rpath_str = runpath_off
+        .or(rpath_off)
+        .and_then(|o| read_cstr(&strtab, o))
+        .unwrap_or_default();
+    let runpaths = rpath_str
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    Ok(Some(NeededEntry {
+        arch: elf_arch_label(hdr.e_machine),
+        filename,
+        soname,
+        runpaths,
+        needed,
+        multilib_category: compute_multilib_category(ehdr[4], hdr.e_machine, hdr.e_flags),
+    }))
 }
 
 /// Walks `image_dir` and scans all regular ELF files in deterministic path order.
@@ -98,219 +305,202 @@ fn walk_image_elfs(root: &Path, dir: &Path, out: &mut Vec<NeededEntry>) -> Resul
     Ok(())
 }
 
-fn parse_elf_bytes(bytes: &[u8], image_rel_path: &str) -> Option<NeededEntry> {
-    let is_64 = bytes[4] == ELFCLASS64;
-    let is_le = bytes[5] == ELFDATA2LSB;
-    if is_64 && bytes.len() < 64 {
-        return None;
-    }
+struct ElfHeader {
+    e_type: u16,
+    e_machine: u16,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+}
 
-    let r16 = |off: usize| -> Option<u16> {
-        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
-        Some(if is_le {
-            u16::from_le_bytes(s)
-        } else {
-            u16::from_be_bytes(s)
+fn parse_ehdr(bytes: &[u8], is_64: bool, is_le: bool) -> Option<ElfHeader> {
+    let e_type = r16(bytes, 16, is_le)?;
+    let e_machine = r16(bytes, 18, is_le)?;
+    if is_64 {
+        Some(ElfHeader {
+            e_type,
+            e_machine,
+            e_phoff: r64(bytes, 32, is_le)?,
+            e_shoff: r64(bytes, 40, is_le)?,
+            e_flags: r32(bytes, 48, is_le)?,
+            e_phentsize: r16(bytes, 54, is_le)?,
+            e_phnum: r16(bytes, 56, is_le)?,
+            e_shentsize: r16(bytes, 58, is_le)?,
+            e_shnum: r16(bytes, 60, is_le)?,
         })
-    };
-    let r32 = |off: usize| -> Option<u32> {
-        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
-        Some(if is_le {
-            u32::from_le_bytes(s)
-        } else {
-            u32::from_be_bytes(s)
-        })
-    };
-    let r64 = |off: usize| -> Option<u64> {
-        let s: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
-        Some(if is_le {
-            u64::from_le_bytes(s)
-        } else {
-            u64::from_be_bytes(s)
-        })
-    };
-
-    let e_type = r16(16)?;
-    if e_type != ET_EXEC && e_type != ET_DYN {
-        return None;
-    }
-    let e_machine = r16(18)?;
-    let (e_phoff, e_shoff, e_flags, e_phentsize, e_phnum, e_shentsize, e_shnum) = if is_64 {
-        (
-            r64(32)?,
-            r64(40)?,
-            r32(48)?,
-            r16(54)? as usize,
-            r16(56)? as usize,
-            r16(58)? as usize,
-            r16(60)? as usize,
-        )
     } else {
-        (
-            r32(28)? as u64,
-            r32(32)? as u64,
-            r32(36)?,
-            r16(42)? as usize,
-            r16(44)? as usize,
-            r16(46)? as usize,
-            r16(48)? as usize,
-        )
+        Some(ElfHeader {
+            e_type,
+            e_machine,
+            e_phoff: u64::from(r32(bytes, 28, is_le)?),
+            e_shoff: u64::from(r32(bytes, 32, is_le)?),
+            e_flags: r32(bytes, 36, is_le)?,
+            e_phentsize: r16(bytes, 42, is_le)?,
+            e_phnum: r16(bytes, 44, is_le)?,
+            e_shentsize: r16(bytes, 46, is_le)?,
+            e_shnum: r16(bytes, 48, is_le)?,
+        })
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn read_sht_dynamic(
+    file: &mut File,
+    path: &Path,
+    file_len: u64,
+    hdr: &ElfHeader,
+    is_64: bool,
+    is_le: bool,
+) -> Result<(Option<(u64, u64)>, Option<(u64, u64)>), MergeError> {
+    let min_shdr = if is_64 { 64u16 } else { 40u16 };
+    if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shentsize < min_shdr {
+        return Ok((None, None));
+    }
+    let Some(sh_total) = u64::from(hdr.e_shnum).checked_mul(u64::from(hdr.e_shentsize)) else {
+        return Ok((None, None));
+    };
+    let Some(sh_buf) = read_bounded_region(
+        file,
+        path,
+        file_len,
+        hdr.e_shoff,
+        sh_total,
+        MAX_SHDR_TABLE_BYTES,
+    )?
+    else {
+        return Ok((None, None));
     };
 
-    let mut loads: Vec<(u64, u64, u64)> = Vec::new();
-    let mut dyn_range: Option<(usize, usize)> = None;
-    let mut has_interp = false;
-    if e_phoff > 0 && e_phentsize > 0 {
-        for i in 0..e_phnum {
-            let off = (e_phoff as usize).checked_add(i.checked_mul(e_phentsize)?)?;
-            let p_type = r32(off)?;
-            let (p_offset, p_vaddr, p_filesz) = if is_64 {
-                (r64(off + 8)?, r64(off + 16)?, r64(off + 32)?)
-            } else {
-                (
-                    r32(off + 4)? as u64,
-                    r32(off + 8)? as u64,
-                    r32(off + 16)? as u64,
-                )
-            };
-            if p_type == PT_LOAD {
-                loads.push((p_vaddr, p_offset, p_filesz));
-            } else if p_type == PT_DYNAMIC {
-                dyn_range = Some((p_offset as usize, p_filesz as usize));
-            } else if p_type == PT_INTERP {
-                has_interp = true;
-            }
-        }
-    }
-
-    let mut sh_strtab_range: Option<(usize, usize)> = None;
-    if e_shoff > 0 && e_shentsize > 0 {
-        for i in 0..e_shnum {
-            let off = (e_shoff as usize).checked_add(i.checked_mul(e_shentsize)?)?;
-            if r32(off + 4)? != SHT_DYNAMIC {
-                continue;
-            }
-            let (sh_offset, sh_size, sh_link) = if is_64 {
-                (
-                    r64(off + 24)? as usize,
-                    r64(off + 32)? as usize,
-                    r32(off + 40)? as usize,
-                )
-            } else {
-                (
-                    r32(off + 16)? as usize,
-                    r32(off + 20)? as usize,
-                    r32(off + 24)? as usize,
-                )
-            };
-            if dyn_range.is_none() {
-                dyn_range = Some((sh_offset, sh_size));
-            }
-            if sh_link < e_shnum {
-                let loff = (e_shoff as usize).checked_add(sh_link.checked_mul(e_shentsize)?)?;
-                let (so, ss) = if is_64 {
-                    (r64(loff + 24)? as usize, r64(loff + 32)? as usize)
-                } else {
-                    (r32(loff + 16)? as usize, r32(loff + 20)? as usize)
-                };
-                sh_strtab_range = Some((so, ss));
-            }
+    let entsz = usize::from(hdr.e_shentsize);
+    let shnum = usize::from(hdr.e_shnum);
+    for i in 0..shnum {
+        let Some(off) = i.checked_mul(entsz) else {
             break;
-        }
-    }
-
-    let (dyn_off, dyn_sz) = dyn_range?;
-    let dyn_slice = bytes.get(dyn_off..dyn_off.checked_add(dyn_sz)?)?;
-    let step = if is_64 { 16 } else { 8 };
-
-    let mut strtab_vaddr: Option<u64> = None;
-    let mut strtab_sz: Option<usize> = None;
-    let mut soname_off: Option<usize> = None;
-    let mut needed_offs: Vec<usize> = Vec::new();
-    let mut rpath_off: Option<usize> = None;
-    let mut runpath_off: Option<usize> = None;
-    let mut is_pie = false;
-
-    let mut pos = 0;
-    while pos + step <= dyn_slice.len() {
-        let abs = dyn_off + pos;
-        let (tag, val) = if is_64 {
-            (r64(abs)?, r64(abs + 8)?)
-        } else {
-            (r32(abs)? as u64, r32(abs + 4)? as u64)
         };
-        pos += step;
-        if tag == DT_NULL {
+        let Some(sh_type) = off.checked_add(4).and_then(|o| r32(&sh_buf, o, is_le)) else {
             break;
+        };
+        if sh_type != SHT_DYNAMIC {
+            continue;
         }
-        match tag {
-            DT_STRTAB => strtab_vaddr = Some(val),
-            DT_STRSZ => strtab_sz = Some(val as usize),
-            DT_SONAME => soname_off = Some(val as usize),
-            DT_NEEDED => needed_offs.push(val as usize),
-            DT_RPATH => rpath_off = Some(val as usize),
-            DT_RUNPATH => runpath_off = Some(val as usize),
-            DT_FLAGS_1 if (val & DF_1_PIE) != 0 => is_pie = true,
-            _ => {}
+        let dyn_fields = if is_64 {
+            off.checked_add(24)
+                .and_then(|o| r64(&sh_buf, o, is_le))
+                .zip(off.checked_add(32).and_then(|o| r64(&sh_buf, o, is_le)))
+                .zip(off.checked_add(40).and_then(|o| r32(&sh_buf, o, is_le)))
+                .map(|((so, ss), link)| (so, ss, link))
+        } else {
+            off.checked_add(16)
+                .and_then(|o| r32(&sh_buf, o, is_le))
+                .zip(off.checked_add(20).and_then(|o| r32(&sh_buf, o, is_le)))
+                .zip(off.checked_add(24).and_then(|o| r32(&sh_buf, o, is_le)))
+                .map(|((so, ss), link)| (u64::from(so), u64::from(ss), link))
+        };
+        let Some((sh_offset, sh_size, sh_link_u32)) = dyn_fields else {
+            return Ok((None, None));
+        };
+        let mut sh_strtab = None;
+        if let Ok(sh_link) = usize::try_from(sh_link_u32)
+            && sh_link < shnum
+            && let Some(loff) = sh_link.checked_mul(entsz)
+        {
+            sh_strtab = if is_64 {
+                loff.checked_add(24)
+                    .and_then(|o| r64(&sh_buf, o, is_le))
+                    .zip(loff.checked_add(32).and_then(|o| r64(&sh_buf, o, is_le)))
+            } else {
+                loff.checked_add(16)
+                    .and_then(|o| r32(&sh_buf, o, is_le))
+                    .zip(loff.checked_add(20).and_then(|o| r32(&sh_buf, o, is_le)))
+                    .map(|(so, ss)| (u64::from(so), u64::from(ss)))
+            };
         }
+        return Ok((Some((sh_offset, sh_size)), sh_strtab));
     }
+    Ok((None, None))
+}
 
-    let strtab: &[u8] = strtab_vaddr
-        .and_then(|va| vaddr_to_offset(&loads, va))
-        .and_then(|fo| {
-            let end = strtab_sz
-                .and_then(|sz| fo.checked_add(sz))
-                .unwrap_or(bytes.len())
-                .min(bytes.len());
-            bytes.get(fo..end)
-        })
-        .or_else(|| {
-            let (so, ss) = sh_strtab_range?;
-            bytes.get(so..so.checked_add(ss)?.min(bytes.len()))
-        })
-        .unwrap_or(&[]);
-
-    let filename = normalize_rel_path(image_rel_path);
-    // Portage `misc-functions.sh:227` (bug #715162): infer implicit `soname = basename`
-    // for non-PIE `ET_DYN` shared objects lacking an explicit `DT_SONAME`.
-    let soname = match soname_off.and_then(|o| read_cstr(strtab, o)) {
-        Some(s) if !s.is_empty() => s,
-        _ if e_type == ET_DYN && !has_interp && !is_pie => Path::new(&filename)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_owned(),
-        _ => String::new(),
+fn read_bounded_region(
+    file: &mut File,
+    path: &Path,
+    file_len: u64,
+    off: u64,
+    len: u64,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, MergeError> {
+    if len == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if len > max_bytes {
+        return Ok(None);
+    }
+    let Some(end) = off.checked_add(len) else {
+        return Ok(None);
     };
-    let needed = needed_offs
-        .into_iter()
-        .filter_map(|o| read_cstr(strtab, o))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let rpath_str = runpath_off
-        .or(rpath_off)
-        .and_then(|o| read_cstr(strtab, o))
-        .unwrap_or_default();
-    let runpaths = rpath_str
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    if end > file_len {
+        return Ok(None);
+    }
+    let Ok(cap) = usize::try_from(len) else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; cap];
+    read_exact_at(file, path, off, &mut buf)?;
+    Ok(Some(buf))
+}
 
-    Some(NeededEntry {
-        arch: elf_arch_label(e_machine),
-        filename,
-        soname,
-        runpaths,
-        needed,
-        multilib_category: compute_multilib_category(bytes[4], e_machine, e_flags),
+fn read_exact_at(file: &mut File, path: &Path, off: u64, buf: &mut [u8]) -> Result<(), MergeError> {
+    file.seek(SeekFrom::Start(off))
+        .map_err(|source| MergeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.read_exact(buf).map_err(|source| MergeError::Io {
+        path: path.to_path_buf(),
+        source,
     })
 }
 
-fn vaddr_to_offset(loads: &[(u64, u64, u64)], vaddr: u64) -> Option<usize> {
+fn r16(bytes: &[u8], off: usize, is_le: bool) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    let s: [u8; 2] = bytes.get(off..end)?.try_into().ok()?;
+    Some(if is_le {
+        u16::from_le_bytes(s)
+    } else {
+        u16::from_be_bytes(s)
+    })
+}
+
+fn r32(bytes: &[u8], off: usize, is_le: bool) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    let s: [u8; 4] = bytes.get(off..end)?.try_into().ok()?;
+    Some(if is_le {
+        u32::from_le_bytes(s)
+    } else {
+        u32::from_be_bytes(s)
+    })
+}
+
+fn r64(bytes: &[u8], off: usize, is_le: bool) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    let s: [u8; 8] = bytes.get(off..end)?.try_into().ok()?;
+    Some(if is_le {
+        u64::from_le_bytes(s)
+    } else {
+        u64::from_be_bytes(s)
+    })
+}
+
+fn vaddr_to_offset(loads: &[(u64, u64, u64)], vaddr: u64) -> Option<u64> {
     for &(pv, po, ps) in loads {
-        if vaddr >= pv && vaddr < pv.saturating_add(ps) {
-            return usize::try_from(po.checked_add(vaddr - pv)?).ok();
+        let Some(pv_end) = pv.checked_add(ps) else {
+            continue;
+        };
+        if vaddr >= pv && vaddr < pv_end {
+            return po.checked_add(vaddr - pv);
         }
     }
     None
@@ -393,11 +583,13 @@ fn compute_multilib_category(ei_class: u8, e_machine: u16, e_flags: u32) -> Opti
             _ if ei_class == ELFCLASS64 => "n64",
             _ => return None,
         },
-        "riscv" => match (ei_class, e_flags & 0x0007) {
-            (ELFCLASS64, 0x0001) | (ELFCLASS64, 0x0000) => "lp64",
-            (ELFCLASS64, 0x0005) | (ELFCLASS64, 0x0004) => "lp64d",
-            (ELFCLASS32, 0x0001) | (ELFCLASS32, 0x0000) => "ilp32",
-            (ELFCLASS32, 0x0005) | (ELFCLASS32, 0x0004) => "ilp32d",
+        "riscv" => match (ei_class, e_flags & 0x0006) {
+            (ELFCLASS64, 0x0000) => "lp64",
+            (ELFCLASS64, 0x0002) => "lp64f",
+            (ELFCLASS64, 0x0004) => "lp64d",
+            (ELFCLASS32, 0x0000) => "ilp32",
+            (ELFCLASS32, 0x0002) => "ilp32f",
+            (ELFCLASS32, 0x0004) => "ilp32d",
             _ => return None,
         },
         _ if ei_class == ELFCLASS64 => "64",
@@ -426,27 +618,5 @@ pub(super) fn approx_multilib_category(arch: &str) -> &str {
         "SPARCV9" => "sparc_64",
         "X86_64" => "x86_64",
         other => other,
-    }
-}
-
-pub(super) fn normalize_rel_path(raw: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::Normal(s) => {
-                if let Some(t) = s.to_str() {
-                    parts.push(t);
-                }
-            }
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-    if parts.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}", parts.join("/"))
     }
 }

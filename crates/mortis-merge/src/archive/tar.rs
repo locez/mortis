@@ -2,7 +2,7 @@
 //! resolution, and containment-checked filesystem extractor.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::MergeError;
+use crate::root_path::resolve_in_root_rel;
 
 use super::{IO_BUF_CAP, IoCtx, arch};
 
@@ -64,10 +65,12 @@ struct OwnerTable {
 }
 
 impl OwnerTable {
-    fn load_etc() -> Self {
+    fn load_etc(root: &Path) -> Self {
+        let passwd_path = resolve_in_root_rel(root, "/etc/passwd", true);
+        let group_path = resolve_in_root_rel(root, "/etc/group", true);
         Self::parse(
-            &fs::read_to_string("/etc/passwd").unwrap_or_default(),
-            &fs::read_to_string("/etc/group").unwrap_or_default(),
+            &fs::read_to_string(passwd_path).unwrap_or_default(),
+            &fs::read_to_string(group_path).unwrap_or_default(),
         )
     }
 
@@ -212,7 +215,9 @@ pub(super) fn next_tar_entry(
                 }
                 .to_owned(),
             );
-        let raw_mtime = UNIX_EPOCH + Duration::from_secs(parse_octal(&hdr[136..148], true)?);
+        let raw_mtime = UNIX_EPOCH
+            .checked_add(Duration::from_secs(parse_octal(&hdr[136..148], true)?))
+            .ok_or_else(|| arch("tar mtime overflow"))?;
         let mtime = next_pax.mtime.or(global_pax.mtime).unwrap_or(raw_mtime);
         let mut xattrs = global_pax.xattrs.clone();
         xattrs.extend(next_pax.xattrs);
@@ -241,14 +246,17 @@ pub(super) fn extract_tar_impl(
     reader: &mut dyn Read,
     dest_dir: &Path,
     strip_prefix: Option<&str>,
+    root: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
     fs::create_dir_all(dest_dir).at(dest_dir)?;
     let real_root = fs::canonicalize(dest_dir).at(dest_dir)?;
-    let owners = OwnerTable::load_etc();
+    let owners = OwnerTable::load_etc(root);
     let mut br = BufReader::with_capacity(IO_BUF_CAP, reader);
     let mut copy_buf = vec![0u8; IO_BUF_CAP];
     let (mut global_pax, mut extracted, mut xattr_map) =
         (PaxState::default(), BTreeSet::new(), BTreeMap::new());
+    let mut hardlink_parent: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut hardlink_groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     let mut deferred_dirs: Vec<(PathBuf, u32, u32, u32, SystemTime)> = Vec::new();
 
@@ -276,7 +284,9 @@ pub(super) fn extract_tar_impl(
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         fs::create_dir(&dest).at(&dest)?;
                     }
-                    Err(e) => return Err(io::Result::<()>::Err(e).at(&dest).unwrap_err()),
+                    Err(source) => {
+                        return Err(MergeError::Io { path: dest, source });
+                    }
                 }
                 if parent_safe_real {
                     verified_dirs.insert(rel.clone());
@@ -300,6 +310,7 @@ pub(super) fn extract_tar_impl(
                 clear_existing_non_dir(&dest)?;
                 symlink(&entry.linkpath, &dest).at(&dest)?;
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
+                crate::sys_unix::set_mtime_nofollow(&dest, entry.mtime)?;
             }
             b'1' => {
                 let link_rel = sanitize_tar_path(&entry.linkpath, strip_prefix)?
@@ -319,19 +330,47 @@ pub(super) fn extract_tar_impl(
                 }
                 clear_existing_non_dir(&dest)?;
                 fs::hard_link(&src, &dest).at(&dest)?;
+                let root_member = resolve_hardlink_root(&link_rel, &hardlink_parent);
+                hardlink_parent.insert(rel.clone(), root_member.clone());
+                let members = hardlink_groups
+                    .entry(root_member.clone())
+                    .or_insert_with(|| vec![root_member]);
+                members.push(rel.clone());
             }
             b'6' => {
                 clear_existing_non_dir(&dest)?;
                 crate::sys_unix::mkfifo_path(&dest, entry.mode)?;
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
                 fs::set_permissions(&dest, Permissions::from_mode(entry.mode)).at(&dest)?;
+                crate::sys_unix::set_mtime_nofollow(&dest, entry.mtime)?;
             }
             other => return Err(arch(format!("unsupported tar typeflag 0x{other:02x}"))),
         }
         if !entry.xattrs.is_empty() {
-            xattr_map.insert(rel.clone(), entry.xattrs);
+            xattr_map
+                .entry(rel.clone())
+                .or_insert_with(BTreeMap::new)
+                .extend(entry.xattrs);
         }
         extracted.insert(rel);
+    }
+    // Propagate `SCHILY.xattr.*` across every member of each hardlink group so
+    // aliases sorting alphabetically before the primary entry retain xattrs
+    // (e.g. `security.capability`).
+    for members in hardlink_groups.values() {
+        let mut combined: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for member in members {
+            if let Some(attrs) = xattr_map.get(member) {
+                for (k, v) in attrs {
+                    combined.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        if !combined.is_empty() {
+            for member in members {
+                xattr_map.insert(member.clone(), combined.clone());
+            }
+        }
     }
     deferred_dirs.sort_by_key(|a| Reverse(a.0.components().count()));
     for (dir, mode, uid, gid, mtime) in deferred_dirs {
@@ -340,6 +379,17 @@ pub(super) fn extract_tar_impl(
         fs::set_permissions(&dir, Permissions::from_mode(mode)).at(&dir)?;
     }
     Ok(xattr_map)
+}
+
+fn resolve_hardlink_root(rel: &Path, parents: &HashMap<PathBuf, PathBuf>) -> PathBuf {
+    let mut cur = rel;
+    for _ in 0..64 {
+        match parents.get(cur) {
+            Some(next) if next != cur => cur = next,
+            _ => break,
+        }
+    }
+    cur.to_path_buf()
 }
 
 fn copy_exact(
@@ -511,7 +561,15 @@ fn parse_pax_mtime(raw: &str) -> Result<SystemTime, MergeError> {
     if !f.bytes().all(|b| b.is_ascii_digit()) {
         return Err(arch("invalid PAX mtime"));
     }
-    Ok(UNIX_EPOCH + Duration::new(secs, format!("{f:0<9}")[..9].parse().unwrap_or(0)))
+    let mut nanos = 0u32;
+    let mut scale = 100_000_000u32;
+    for b in f.bytes().take(9) {
+        nanos += u32::from(b - b'0') * scale;
+        scale /= 10;
+    }
+    UNIX_EPOCH
+        .checked_add(Duration::new(secs, nanos))
+        .ok_or_else(|| arch("PAX mtime overflow"))
 }
 
 fn verify_tar_header(hdr: &[u8; TAR_BLOCK]) -> Result<bool, MergeError> {

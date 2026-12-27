@@ -2,16 +2,18 @@
 //! `/var/lib/portage/config` (`confmem`), and `._cfgNNNN_` filename allocation.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use md5::{Digest, Md5};
+use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
 
 use crate::MergeError;
+use crate::root_path::{normalize_lexical, resolve_in_root_path, resolve_in_root_rel};
 use crate::vdb_write::ContentsEntry;
 
 /// Lowercase MD5 hex digest of a zero-byte file (used to exempt `.keep*` placeholders).
@@ -31,22 +33,19 @@ pub struct ConfigProtect {
 
 impl ConfigProtect {
     /// Builds a [`ConfigProtect`] rooted at `root`, honoring `-*` and `-/path`
-    /// incremental exclusions and Portage `ConfigProtect.updateprotect` rules.
+    /// incremental exclusions and Portage `ConfigProtect.updateprotect` rules
+    /// with `ROOT`-confined symlink resolution. Entries whose parent directory
+    /// does not yet exist are retained so newly created directories remain
+    /// protected.
     pub fn new(root: &Path, protect_list: &[String], mask_list: &[String]) -> Self {
-        let root_norm = normalize_path(root);
+        let root_norm = normalize_lexical(root);
         let protect = resolve_tokens(protect_list)
             .into_iter()
-            .map(|p| join_rooted(&root_norm, &p))
-            .filter(|ppath| {
-                ppath.symlink_metadata().is_ok() || ppath.parent().is_some_and(Path::is_dir)
-            })
+            .map(|p| resolve_protect_token(&root_norm, &p))
             .collect();
         let protect_mask = resolve_tokens(mask_list)
             .into_iter()
-            .map(|p| join_rooted(&root_norm, &p))
-            .filter(|ppath| {
-                ppath.symlink_metadata().is_ok() || ppath.parent().is_some_and(Path::is_dir)
-            })
+            .map(|p| resolve_protect_token(&root_norm, &p))
             .collect();
         Self {
             root: root_norm,
@@ -78,8 +77,29 @@ pub struct ConfMem {
 }
 
 impl ConfMem {
-    /// Loads `confmem` from `path` (`Ok(Default)` if missing).
+    /// Loads `confmem` from `path` (`Ok(Default)` if missing), taking a
+    /// best-effort Portage advisory lock when the parent directory exists.
     pub fn load(path: &Path) -> Result<Self, MergeError> {
+        let _guard = acquire_best_effort_read_lock(path)?;
+        Self::load_unlocked(path)
+    }
+
+    /// Acquires the Portage advisory lock on `path` (creating its parent
+    /// directory if needed) and loads `confmem`, returning both the loaded
+    /// table and the held [`LockGuard`] so callers can perform an atomic
+    /// load-modify-store without lost updates.
+    pub(crate) fn load_locked(path: &Path) -> Result<(Self, LockGuard), MergeError> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let guard = LockGuard::acquire(path)?;
+        let loaded = Self::load_unlocked(path)?;
+        Ok((loaded, guard))
+    }
+
+    pub(crate) fn load_unlocked(path: &Path) -> Result<Self, MergeError> {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
@@ -120,6 +140,16 @@ impl ConfMem {
             source,
         })?;
         let _guard = LockGuard::acquire(path)?;
+        self.store_unlocked(path)
+    }
+
+    /// Writes `confmem` atomically while the caller already holds the lock on `path`.
+    pub(crate) fn store_unlocked(&self, path: &Path) -> Result<(), MergeError> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
 
         let mut content = String::new();
         for (k, v) in &self.entries {
@@ -130,14 +160,25 @@ impl ConfMem {
         }
 
         let seq = CONFMEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand = crate::sys_unix::random_u64();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let tmp = parent.join(format!(".{name}.mortis-tmp.{}.{seq}", std::process::id()));
+        let tmp = parent.join(format!(
+            ".{name}.mortis-tmp.{}.{seq}.{rand:016x}",
+            std::process::id()
+        ));
         let res = (|| -> std::io::Result<()> {
-            let mut f = File::create(&tmp)?;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
             f.write_all(content.as_bytes())?;
+            f.set_permissions(fs::Permissions::from_mode(0o644))?;
             f.sync_all()?;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+            drop(f);
             fs::rename(&tmp, path)?;
+            crate::sys_unix::fsync_dir(parent)?;
             Ok(())
         })();
         if let Err(source) = res {
@@ -151,25 +192,58 @@ impl ConfMem {
     }
 }
 
+fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, MergeError> {
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Ok(None);
+    }
+    match LockGuard::acquire(path) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(StoreError::Io { source, .. })
+            if matches!(
+                source.raw_os_error(),
+                Some(
+                    libc::EACCES
+                        | libc::EPERM
+                        | libc::EROFS
+                        | libc::ENOSYS
+                        | libc::EOPNOTSUPP
+                        | libc::ENOLCK
+                )
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(MergeError::Store(err)),
+    }
+}
+
 /// Returns true if `dest` is covered by `CONFIG_PROTECT` and not masked by
-/// `CONFIG_PROTECT_MASK` (exact Portage `ConfigProtect.isprotected` longest-prefix rule).
+/// `CONFIG_PROTECT_MASK` (exact Portage `ConfigProtect.isprotected` longest-prefix rule,
+/// with `ROOT`-confined symlink resolution).
 pub fn is_protected(protect: &ConfigProtect, dest: &Path) -> bool {
-    let obj_path = normalize_path(dest);
+    let root_norm = normalize_lexical(&protect.root);
+    let obj_path = resolve_protect_dest(&root_norm, dest);
     let obj = obj_path.to_string_lossy();
     let mut masked = 0usize;
     let mut protected = 0usize;
 
     for ppath in &protect.protect {
-        let p_norm = normalize_path(ppath);
+        let p_norm = resolve_protect_rule(&root_norm, ppath);
         let p_str = p_norm.to_string_lossy();
-        if p_str.len() <= masked || !prefix_matches(&p_norm, &p_str, &obj) {
+        if p_str.len() <= masked
+            || p_str.len() <= protected
+            || !prefix_matches(&p_norm, &p_str, &obj)
+        {
             continue;
         }
         protected = p_str.len();
         for pmpath in &protect.protect_mask {
-            let pm_norm = normalize_path(pmpath);
+            let pm_norm = resolve_protect_rule(&root_norm, pmpath);
             let pm_str = pm_norm.to_string_lossy();
-            if pm_str.len() >= protected && prefix_matches(&pm_norm, &pm_str, &obj) {
+            if pm_str.len() >= protected
+                && pm_str.len() > masked
+                && prefix_matches(&pm_norm, &pm_str, &obj)
+            {
                 masked = pm_str.len();
             }
         }
@@ -385,10 +459,43 @@ fn prefix_matches(prefix_path: &Path, prefix_str: &str, obj: &str) -> bool {
     if prefix_str == "/" {
         return obj.starts_with('/');
     }
-    // Directory prefixes match children strictly beneath `prefix/`; non-directory
-    // file entries require an exact path match (`ConfigProtect.isprotected`).
-    let is_dir = fs::metadata(prefix_path).is_ok_and(|m| m.is_dir());
-    is_dir && obj.starts_with(prefix_str) && obj.as_bytes().get(prefix_str.len()) == Some(&b'/')
+    if !obj.starts_with(prefix_str) || obj.as_bytes().get(prefix_str.len()) != Some(&b'/') {
+        return false;
+    }
+    // Directory prefixes (or not-yet-created future directories) match children
+    // strictly beneath `prefix/`; existing non-directory file entries require
+    // an exact path match (`ConfigProtect.isprotected`).
+    match fs::symlink_metadata(prefix_path) {
+        Ok(m) => m.file_type().is_dir(),
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn resolve_protect_token(root_norm: &Path, rel: &str) -> PathBuf {
+    let parent_resolved = resolve_in_root_rel(root_norm, rel, false);
+    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+        let full = resolve_in_root_rel(root_norm, rel, true);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir()) {
+            return full;
+        }
+    }
+    parent_resolved
+}
+
+fn resolve_protect_rule(root_norm: &Path, rule_path: &Path) -> PathBuf {
+    let parent_resolved = resolve_in_root_path(root_norm, rule_path, false);
+    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+        let full = resolve_in_root_path(root_norm, rule_path, true);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir()) {
+            return full;
+        }
+    }
+    parent_resolved
+}
+
+fn resolve_protect_dest(root_norm: &Path, dest: &Path) -> PathBuf {
+    resolve_in_root_path(root_norm, dest, false)
 }
 
 fn resolve_tokens(tokens: &[String]) -> Vec<String> {
@@ -408,27 +515,7 @@ fn resolve_tokens(tokens: &[String]) -> Vec<String> {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn join_rooted(root: &Path, rel: &str) -> PathBuf {
-    normalize_path(&root.join(rel.trim_start_matches('/')))
+    normalize_lexical(path)
 }
 
 fn md5_file_hex(path: &Path) -> std::io::Result<String> {

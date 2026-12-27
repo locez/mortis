@@ -96,7 +96,7 @@ pub fn decompress_reader<'a>(
 /// Extracts a tar stream (ustar/GNU/PAX incl. `SCHILY.xattr.*`, ownership,
 /// hardlinks, symlinks, modes, mtimes) into `dest_dir`, rejecting path traversal.
 pub fn extract_tar_to_dir(reader: &mut dyn Read, dest_dir: &Path) -> Result<(), MergeError> {
-    extract_tar_impl(reader, dest_dir, None).map(|_| ())
+    extract_tar_impl(reader, dest_dir, None, Path::new("/")).map(|_| ())
 }
 
 /// Extracts a tar stream into `dest_dir` and returns any extracted
@@ -105,7 +105,17 @@ pub fn extract_tar_with_xattrs(
     reader: &mut dyn Read,
     dest_dir: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
-    extract_tar_impl(reader, dest_dir, None)
+    extract_tar_impl(reader, dest_dir, None, Path::new("/"))
+}
+
+/// Like [`extract_tar_with_xattrs`], resolving `uname`/`gname` ownership
+/// against `<root>/etc/{passwd,group}` instead of host `/etc`.
+pub fn extract_tar_with_xattrs_for_root(
+    reader: &mut dyn Read,
+    dest_dir: &Path,
+    root: &Path,
+) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
+    extract_tar_impl(reader, dest_dir, None, root)
 }
 
 /// Extracts a `.gpkg.tar` archive into `work_dir` in a single sequential pass
@@ -113,6 +123,16 @@ pub fn extract_tar_with_xattrs(
 /// and extracting `metadata.tar.*` and `image.tar.*`). Returns an explicit error
 /// for legacy `.tbz2`/xpak archives.
 pub fn extract_binpkg(pkg_path: &Path, work_dir: &Path) -> Result<ExtractedBinpkg, MergeError> {
+    extract_binpkg_for_root(pkg_path, work_dir, Path::new("/"))
+}
+
+/// Like [`extract_binpkg`], resolving archive `uname`/`gname` ownership against
+/// `<root>/etc/{passwd,group}` instead of host `/etc`.
+pub fn extract_binpkg_for_root(
+    pkg_path: &Path,
+    work_dir: &Path,
+    root: &Path,
+) -> Result<ExtractedBinpkg, MergeError> {
     let (metadata_dir, image_dir) = (work_dir.join("build-info"), work_dir.join("image"));
     fs::create_dir_all(&metadata_dir).at(&metadata_dir)?;
     fs::create_dir_all(&image_dir).at(&image_dir)?;
@@ -128,7 +148,7 @@ pub fn extract_binpkg(pkg_path: &Path, work_dir: &Path) -> Result<ExtractedBinpk
         }
     }
     let (prefix, binpkg_md5, image_xattrs) =
-        extract_gpkg_single_pass(file, pkg_path, file_len, &metadata_dir, &image_dir)?;
+        extract_gpkg_single_pass(file, pkg_path, file_len, &metadata_dir, &image_dir, root)?;
     ensure_category_and_pf(&metadata_dir, pkg_path, &prefix)?;
     Ok(ExtractedBinpkg {
         metadata_dir,
@@ -304,6 +324,7 @@ fn extract_gpkg_single_pass(
     file_len: u64,
     metadata_dir: &Path,
     image_dir: &Path,
+    root: &Path,
 ) -> Result<(String, String, XattrMap), MergeError> {
     let (prefix, expected) = index_gpkg_manifest(&mut file, pkg_path, file_len)?;
     file.seek(SeekFrom::Start(0)).at(pkg_path)?;
@@ -320,7 +341,25 @@ fn extract_gpkg_single_pass(
             discard_exact(&mut br, padded)?;
             continue;
         }
-        let (exp_sz, digests) = &expected[base];
+        let (exp_sz, digests) = expected.get(base).ok_or_else(|| MergeError::Io {
+            path: pkg_path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("gpkg archive mutated between passes: unexpected member '{base}'"),
+            ),
+        })?;
+        if entry.size != *exp_sz {
+            return Err(MergeError::Io {
+                path: pkg_path.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "gpkg archive mutated between passes: member '{base}' size {} != expected {exp_sz}",
+                        entry.size
+                    ),
+                ),
+            });
+        }
         let target = if is_tar_stem(base, "metadata.tar") {
             Some((metadata_dir, "metadata", false))
         } else if is_tar_stem(base, "image.tar") {
@@ -343,7 +382,7 @@ fn extract_gpkg_single_pass(
                 hasher: MultiHasher::for_digests(digests),
             };
             let extract_res = decompress_reader(comp, Box::new(&mut hashed))
-                .and_then(|mut dec| extract_tar_impl(&mut dec, dest, Some(strip)));
+                .and_then(|mut dec| extract_tar_impl(&mut dec, dest, Some(strip), root));
             // Always drain remaining member bytes and verify digest FIRST so a
             // tampered archive reports a clean digest mismatch.
             io::copy(&mut hashed, &mut io::sink()).at(pkg_path)?;

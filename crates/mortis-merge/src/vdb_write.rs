@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,6 +77,11 @@ pub enum ContentsEntry {
         /// Image-relative path with leading `/`.
         path: String,
     },
+    /// Block or character device node (`dev <abs_path>`).
+    Dev {
+        /// Image-relative path with leading `/`.
+        path: String,
+    },
 }
 
 impl ContentsEntry {
@@ -86,7 +91,8 @@ impl ContentsEntry {
             Self::Dir { path }
             | Self::Obj { path, .. }
             | Self::Sym { path, .. }
-            | Self::Fif { path } => path,
+            | Self::Fif { path }
+            | Self::Dev { path } => path,
         }
     }
 }
@@ -121,6 +127,15 @@ pub fn parse_contents(text: &str) -> Result<Vec<ContentsEntry>, MergeError> {
                 )));
             }
             entries.push(ContentsEntry::Fif {
+                path: rest.to_owned(),
+            });
+        } else if let Some(rest) = line.strip_prefix("dev ") {
+            if rest.is_empty() {
+                return Err(MergeError::Vdb(format!(
+                    "CONTENTS line {line_no}: empty dev path"
+                )));
+            }
+            entries.push(ContentsEntry::Dev {
                 path: rest.to_owned(),
             });
         } else if let Some(rest) = line.strip_prefix("obj ") {
@@ -199,6 +214,9 @@ pub fn format_contents(entries: &[ContentsEntry]) -> String {
             ContentsEntry::Fif { path } => {
                 let _ = writeln!(out, "fif {path}");
             }
+            ContentsEntry::Dev { path } => {
+                let _ = writeln!(out, "dev {path}");
+            }
         }
     }
     out
@@ -263,6 +281,7 @@ pub fn consolidate_metadata_file(dbdir: &Path) -> Result<(), MergeError> {
         .open(&meta_path)
         .map_err(|e| io_err(&meta_path, e))?;
     writeln!(f, "#dir_mtime={mtime_ns}").map_err(|e| io_err(&meta_path, e))?;
+    f.sync_all().map_err(|e| io_err(&meta_path, e))?;
     Ok(())
 }
 
@@ -308,7 +327,9 @@ pub fn stage_vdb_dir(
 }
 
 /// Atomically replaces `final_dir` with `staging_dir` (preserving directory
-/// mtime so `metadata`'s `#dir_mtime` stays valid).
+/// mtime so `metadata`'s `#dir_mtime` stays valid) and `fsync`s both the
+/// staging directory and parent directory around the swap to minimize
+/// power-loss windows.
 pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeError> {
     let parent = final_dir.parent().ok_or_else(|| {
         MergeError::InvalidInput(format!(
@@ -317,6 +338,7 @@ pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeE
         ))
     })?;
     fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    fsync_dir_entries(staging_dir)?;
 
     if fs::symlink_metadata(final_dir).is_ok() {
         let name = final_dir
@@ -324,17 +346,38 @@ pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeE
             .and_then(|s| s.to_str())
             .unwrap_or("pkg");
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let backup = parent.join(format!(".mortis-old-{name}-{}-{seq}", std::process::id()));
+        let rand = crate::sys_unix::random_u64();
+        let backup = parent.join(format!(
+            ".mortis-old-{name}-{}-{seq}-{rand:016x}",
+            std::process::id()
+        ));
         fs::rename(final_dir, &backup).map_err(|e| io_err(final_dir, e))?;
         if let Err(e) = fs::rename(staging_dir, final_dir) {
             let _ = fs::rename(&backup, final_dir);
+            let _ = crate::sys_unix::fsync_dir(parent);
             return Err(io_err(final_dir, e));
         }
+        crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
         fs::remove_dir_all(&backup).map_err(|e| io_err(&backup, e))?;
+        crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
     } else {
         fs::rename(staging_dir, final_dir).map_err(|e| io_err(final_dir, e))?;
+        crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
     }
     Ok(())
+}
+
+fn fsync_dir_entries(dir: &Path) -> Result<(), MergeError> {
+    for entry in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+        let entry = entry.map_err(|e| io_err(dir, e))?;
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let p = entry.path();
+            if let Ok(f) = fs::File::open(&p) {
+                f.sync_all().map_err(|e| io_err(&p, e))?;
+            }
+        }
+    }
+    crate::sys_unix::fsync_dir(dir).map_err(|e| io_err(dir, e))
 }
 
 /// Writes `BINPKGMD5` into a staged VDB directory.
@@ -395,18 +438,26 @@ fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MergeEr
     })?;
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.mortis.{}.{seq}", std::process::id()));
+    let rand = crate::sys_unix::random_u64();
+    let tmp = parent.join(format!(
+        ".{name}.mortis.{}.{seq}.{rand:016x}",
+        std::process::id()
+    ));
     let res = (|| -> Result<(), MergeError> {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
             .map_err(|e| io_err(&tmp, e))?;
         f.write_all(bytes).map_err(|e| io_err(&tmp, e))?;
         f.set_permissions(Permissions::from_mode(mode))
             .map_err(|e| io_err(&tmp, e))?;
+        f.sync_all().map_err(|e| io_err(&tmp, e))?;
         drop(f);
         fs::rename(&tmp, path).map_err(|e| io_err(path, e))?;
+        crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
         Ok(())
     })();
     if res.is_err() {

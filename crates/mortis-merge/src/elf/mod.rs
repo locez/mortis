@@ -2,30 +2,28 @@
 //! linkage map, and Portage `preserved_libs_registry` JSON manager.
 
 mod parser;
+mod registry;
 mod search;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use mortis_store::lock::LockGuard;
-use serde::Serialize;
-use serde_json::ser::PrettyFormatter;
 
 use crate::MergeError;
-use crate::collision::canonical_parent_key;
+use crate::root_path::{
+    ParentKey, normalize_rel_path, parent_key_confined, parent_key_in_root, resolve_in_root_rel,
+};
 use crate::vdb_write::ContentsEntry;
 
-use parser::{approx_multilib_category, normalize_rel_path};
+use parser::approx_multilib_category;
 pub use parser::{scan_elf_file, scan_image_elfs};
+use registry::{MAX_SYMLINK_CHAIN_HOPS, resolve_live_symlink_in_root, resolve_symlink_rel};
+pub use registry::{PreservedLibEntry, PreservedLibRegistry};
 use search::{
     DirKey, consumer_search_keys, default_lib_dir_keys, parent_dir_key, same_pkg_provider_dirs,
 };
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One parsed entry of Portage `NEEDED.ELF.2` (`NeededEntry.py`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +112,7 @@ impl LinkageMap {
     }
 
     /// Identifies old shared libraries (and strictly their `basename == soname`
-    /// symlinks, matching Portage `vartree.py:3672-3701`) disappearing from
+    /// symlink chains, matching Portage `vartree.py:3672-3701`) disappearing from
     /// `replacing_cpvs` that are still needed by another installed VDB package
     /// whose library search paths (`ld.so.conf` + `DT_RUNPATH`/`DT_RPATH`)
     /// include the library's directory.
@@ -125,25 +123,40 @@ impl LinkageMap {
         old_contents: &[ContentsEntry],
         new_contents: &[ContentsEntry],
     ) -> Vec<String> {
+        self.find_preserved_libs_with_context(
+            root,
+            replacing_cpvs,
+            old_contents,
+            new_contents,
+            &[],
+            &[],
+        )
+    }
+
+    /// Context-aware preserved-library discovery used by merge/unmerge
+    /// transactions:
+    /// - Seeds candidate libraries from BOTH old `NEEDED.ELF.2` AND any
+    ///   `prior_preserved_paths` already tracked for the slot in
+    ///   `preserved_libs_registry` (preventing upgrade 2 from deleting
+    ///   previously preserved `.so` files still needed by active consumers).
+    /// - Uses `new_elfs` (and disk ELF inspection) to key incoming replacement
+    ///   providers by `(multilib_category, soname)` so `USE="-abi_x86_32"`
+    ///   never matches 64-bit `/usr/lib64/libfoo.so.1` against removed 32-bit
+    ///   `/usr/lib/libfoo.so.1`.
+    pub fn find_preserved_libs_with_context(
+        &self,
+        root: &Path,
+        replacing_cpvs: &[String],
+        old_contents: &[ContentsEntry],
+        new_contents: &[ContentsEntry],
+        prior_preserved_paths: &[String],
+        new_elfs: &[NeededEntry],
+    ) -> Vec<String> {
         let replacing: HashSet<&str> = replacing_cpvs.iter().map(String::as_str).collect();
         let defpaths = default_lib_dir_keys(root);
 
-        let mut new_paths: HashSet<String> = HashSet::new();
-        let mut new_parent_keys = HashSet::new();
-        let mut new_name_dirs: HashMap<String, HashSet<DirKey>> = HashMap::new();
-        for entry in new_contents {
-            let p = normalize_rel_path(entry.path());
-            if let Some(name) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
-                new_name_dirs
-                    .entry(name.to_owned())
-                    .or_default()
-                    .insert(parent_dir_key(root, &p));
-            }
-            if let Ok(Some(key)) = canonical_parent_key(&join_rooted(root, &p)) {
-                new_parent_keys.insert(key);
-            }
-            new_paths.insert(p);
-        }
+        let (new_paths, new_parent_keys, new_typed_dirs, new_untyped_dirs) =
+            index_new_providers(root, new_contents, new_elfs);
 
         let mut other_providers: HashMap<(String, String), HashSet<DirKey>> = HashMap::new();
         let mut other_consumers: HashMap<(String, String), Vec<HashSet<DirKey>>> = HashMap::new();
@@ -172,13 +185,18 @@ impl LinkageMap {
             }
         }
 
-        struct ReplLib<'a> {
-            entry: &'a NeededEntry,
+        struct ReplLib {
+            category: String,
+            soname: String,
+            needed: Vec<String>,
             path: String,
             prov_dir: DirKey,
             search_keys: HashSet<DirKey>,
         }
-        let mut repl_libs: Vec<ReplLib<'_>> = Vec::new();
+        let mut repl_libs: Vec<ReplLib> = Vec::new();
+        let mut seen_repl_paths: HashSet<String> = HashSet::new();
+        let mut seen_repl_inodes: HashSet<(u64, u64)> = HashSet::new();
+
         for cpv in replacing_cpvs {
             let Some(entries) = self.by_cpv.get(cpv) else {
                 continue;
@@ -189,17 +207,22 @@ impl LinkageMap {
                     continue;
                 }
                 let path = normalize_rel_path(&e.filename);
-                let abs = join_rooted(root, &path);
-                let still_present = new_paths.contains(&path)
-                    || canonical_parent_key(&abs)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|k| new_parent_keys.contains(&k));
-                if still_present {
+                let abs = resolve_in_root_rel(root, &path, false);
+                if is_replaced_in_new(&path, &abs, &new_paths, &new_parent_keys) {
+                    continue;
+                }
+                if let Ok(st) = fs::symlink_metadata(&abs)
+                    && !seen_repl_inodes.insert((st.dev(), st.ino()))
+                {
+                    continue;
+                }
+                if !seen_repl_paths.insert(path.clone()) {
                     continue;
                 }
                 repl_libs.push(ReplLib {
-                    entry: e,
+                    category: e.effective_category().to_owned(),
+                    soname: e.soname.clone(),
+                    needed: e.needed.clone(),
                     prov_dir: parent_dir_key(root, &path),
                     search_keys: consumer_search_keys(root, e, &defpaths, &same_pkg),
                     path,
@@ -207,13 +230,49 @@ impl LinkageMap {
             }
         }
 
+        // Seed previously preserved `.so` files tracked in `preserved_libs_registry`
+        // for this `cp:slot` so upgrade 2 (`A-2.0 -> A-3.0`) or rebuilds never drop
+        // libraries still needed by live consumers.
+        let empty_same = HashMap::new();
+        for raw in prior_preserved_paths {
+            let path = normalize_rel_path(raw);
+            let abs = resolve_in_root_rel(root, &path, false);
+            if is_replaced_in_new(&path, &abs, &new_paths, &new_parent_keys) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if !seen_repl_inodes.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+            if !seen_repl_paths.insert(path.clone()) {
+                continue;
+            }
+            let Some(ne) = scan_elf_file(&abs, &path).ok().flatten() else {
+                continue;
+            };
+            if ne.soname.is_empty() {
+                continue;
+            }
+            let search_keys = consumer_search_keys(root, &ne, &defpaths, &empty_same);
+            repl_libs.push(ReplLib {
+                category: ne.effective_category().to_owned(),
+                soname: ne.soname,
+                needed: ne.needed,
+                prov_dir: parent_dir_key(root, &path),
+                search_keys,
+                path,
+            });
+        }
+
         let mut repl_by_key: HashMap<(String, String), Vec<usize>> = HashMap::new();
         for (idx, lib) in repl_libs.iter().enumerate() {
             repl_by_key
-                .entry((
-                    lib.entry.effective_category().to_owned(),
-                    lib.entry.soname.clone(),
-                ))
+                .entry((lib.category.clone(), lib.soname.clone()))
                 .or_default()
                 .push(idx);
         }
@@ -221,19 +280,20 @@ impl LinkageMap {
         let mut keep_flags = vec![false; repl_libs.len()];
         let mut queue = VecDeque::new();
         for (idx, lib) in repl_libs.iter().enumerate() {
-            let key = (
-                lib.entry.effective_category().to_owned(),
-                lib.entry.soname.clone(),
-            );
+            let key = (lib.category.clone(), lib.soname.clone());
             let Some(consumers) = other_consumers.get(&key) else {
                 continue;
             };
             let alt_vdb = other_providers.get(&key);
-            let alt_new = new_name_dirs.get(&lib.entry.soname);
+            let alt_new = new_typed_dirs.get(&key);
+            let untyped_same_dir = new_untyped_dirs
+                .get(&lib.soname)
+                .is_some_and(|dirs| dirs.contains(&lib.prov_dir));
             if consumers.iter().any(|c_dirs| {
                 c_dirs.contains(&lib.prov_dir)
                     && !alt_vdb.is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
                     && !alt_new.is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
+                    && !untyped_same_dir
             }) {
                 keep_flags[idx] = true;
                 queue.push_back(idx);
@@ -241,22 +301,29 @@ impl LinkageMap {
         }
         // Transitively preserve intra-package dependencies of preserved libs (`vartree.py:3654-3669`).
         while let Some(idx) = queue.pop_front() {
-            let cat = repl_libs[idx].entry.effective_category().to_owned();
-            let c_dirs = &repl_libs[idx].search_keys;
-            for req in &repl_libs[idx].entry.needed {
+            let cat = repl_libs[idx].category.clone();
+            let reqs = repl_libs[idx].needed.clone();
+            let c_dirs = repl_libs[idx].search_keys.clone();
+            for req in reqs {
                 let key = (cat.clone(), req.clone());
                 if other_providers
                     .get(&key)
                     .is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
-                    || new_name_dirs
-                        .get(req)
+                    || new_typed_dirs
+                        .get(&key)
                         .is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
                 {
                     continue;
                 }
                 if let Some(deps) = repl_by_key.get(&key) {
                     for &dep_idx in deps {
-                        if !keep_flags[dep_idx] && c_dirs.contains(&repl_libs[dep_idx].prov_dir) {
+                        let untyped_same_dir = new_untyped_dirs
+                            .get(&req)
+                            .is_some_and(|dirs| dirs.contains(&repl_libs[dep_idx].prov_dir));
+                        if !keep_flags[dep_idx]
+                            && !untyped_same_dir
+                            && c_dirs.contains(&repl_libs[dep_idx].prov_dir)
+                        {
                             keep_flags[dep_idx] = true;
                             queue.push_back(dep_idx);
                         }
@@ -266,15 +333,18 @@ impl LinkageMap {
         }
 
         let mut preserved_objs: BTreeMap<String, String> = BTreeMap::new();
+        let mut preserved_canon: HashMap<PathBuf, String> = HashMap::new();
         let mut preserved_inodes: HashMap<(u64, u64), String> = HashMap::new();
         for (idx, lib) in repl_libs.into_iter().enumerate() {
             if !keep_flags[idx] {
                 continue;
             }
-            if let Ok(st) = fs::symlink_metadata(join_rooted(root, &lib.path)) {
-                preserved_inodes.insert((st.dev(), st.ino()), lib.entry.soname.clone());
+            let abs = resolve_in_root_rel(root, &lib.path, true);
+            if let Ok(st) = fs::symlink_metadata(&abs) {
+                preserved_inodes.insert((st.dev(), st.ino()), lib.soname.clone());
             }
-            preserved_objs.insert(lib.path, lib.entry.soname.clone());
+            preserved_canon.insert(abs, lib.soname.clone());
+            preserved_objs.insert(lib.path, lib.soname);
         }
 
         if preserved_objs.is_empty() {
@@ -282,8 +352,9 @@ impl LinkageMap {
         }
 
         // Preserve ONLY symlinks whose basename equals the preserved library's SONAME
-        // (matching `vartree.py:3672-3701`; never preserve unversioned `.so` linker links).
-        let old_syms: HashMap<String, String> = old_contents
+        // (matching `vartree.py:3672-3701`; never preserve unversioned `.so` linker links),
+        // plus any intermediate hops along multi-hop SONAME symlink chains.
+        let mut old_syms: HashMap<String, String> = old_contents
             .iter()
             .filter_map(|e| match e {
                 ContentsEntry::Sym { path, target, .. } => {
@@ -292,30 +363,48 @@ impl LinkageMap {
                 _ => None,
             })
             .collect();
+        for raw in prior_preserved_paths {
+            let p = normalize_rel_path(raw);
+            if old_syms.contains_key(&p) {
+                continue;
+            }
+            let abs = resolve_in_root_rel(root, &p, false);
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(tgt) = fs::read_link(&abs)
+            {
+                old_syms.insert(p, tgt.to_string_lossy().into_owned());
+            }
+        }
 
         let mut out: BTreeSet<String> = preserved_objs.keys().cloned().collect();
         for sym_path in old_syms.keys() {
             let Some(base) = Path::new(sym_path).file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let sym_abs = join_rooted(root, sym_path);
-            let replaced = new_paths.contains(sym_path)
-                || canonical_parent_key(&sym_abs)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|k| new_parent_keys.contains(&k));
-            if replaced {
+            let sym_abs = resolve_in_root_rel(root, sym_path, false);
+            if is_replaced_in_new(sym_path, &sym_abs, &new_paths, &new_parent_keys) {
                 continue;
             }
-            let target_soname = resolve_symlink_chain(sym_path, &old_syms)
-                .and_then(|res| preserved_objs.get(&res))
+            let Some((resolved_rel, hops)) = resolve_symlink_chain_hops(root, sym_path, &old_syms)
+            else {
+                continue;
+            };
+            let resolved_abs = resolve_in_root_rel(root, &resolved_rel, true);
+            let target_soname = preserved_objs
+                .get(&resolved_rel)
+                .or_else(|| preserved_canon.get(&resolved_abs))
                 .or_else(|| {
-                    fs::metadata(&sym_abs)
+                    fs::symlink_metadata(&resolved_abs)
                         .ok()
                         .and_then(|st| preserved_inodes.get(&(st.dev(), st.ino())))
                 });
             if target_soname.is_some_and(|sn| sn == base) {
-                out.insert(sym_path.clone());
+                for hop in hops {
+                    let hop_abs = resolve_in_root_rel(root, &hop, false);
+                    if !is_replaced_in_new(&hop, &hop_abs, &new_paths, &new_parent_keys) {
+                        out.insert(hop);
+                    }
+                }
             }
         }
         out.into_iter().collect()
@@ -351,11 +440,14 @@ impl LinkageMap {
         let empty_same = HashMap::new();
 
         for entry in registry.entries.values() {
-            let mut reg_set: HashSet<String> = HashSet::new();
-            let mut syms: Vec<(String, String)> = Vec::new();
+            let mut reg_by_path: HashMap<String, String> = HashMap::new();
+            let mut reg_by_canon: HashMap<PathBuf, String> = HashMap::new();
+            let mut reg_by_inode: HashMap<(u64, u64), String> = HashMap::new();
+            let mut syms: Vec<String> = Vec::new();
+
             for raw in &entry.paths {
                 let p = normalize_rel_path(raw);
-                let abs = join_rooted(root, &p);
+                let abs = resolve_in_root_rel(root, &p, false);
                 let Ok(meta) = fs::symlink_metadata(&abs) else {
                     missing_by_cpv
                         .entry(entry.cpv.clone())
@@ -364,11 +456,12 @@ impl LinkageMap {
                     continue;
                 };
                 if meta.file_type().is_symlink() {
-                    if let Ok(tgt) = fs::read_link(&abs) {
-                        syms.push((p, tgt.to_string_lossy().into_owned()));
-                    }
+                    syms.push(p);
                 } else if meta.is_file() {
-                    reg_set.insert(p.clone());
+                    let canon = resolve_in_root_rel(root, &p, true);
+                    reg_by_path.insert(p.clone(), p.clone());
+                    reg_by_canon.insert(canon, p.clone());
+                    reg_by_inode.insert((meta.dev(), meta.ino()), p.clone());
                     let basename = Path::new(&p)
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
@@ -399,11 +492,19 @@ impl LinkageMap {
                     });
                 }
             }
-            for (sym_path, target) in syms {
-                let resolved = resolve_symlink_rel(&sym_path, &target);
-                if reg_set.contains(&resolved) {
+            for sym_path in syms {
+                let target_owner = resolve_live_symlink_in_root(root, &sym_path).and_then(
+                    |(rel_target, abs_target, ino)| {
+                        reg_by_path
+                            .get(&rel_target)
+                            .or_else(|| reg_by_canon.get(&abs_target))
+                            .or_else(|| ino.and_then(|k| reg_by_inode.get(&k)))
+                            .cloned()
+                    },
+                );
+                if let Some(target_path) = target_owner {
                     symlinks_by_target
-                        .entry(resolved)
+                        .entry(target_path)
                         .or_default()
                         .push((entry.cpv.clone(), sym_path));
                 } else {
@@ -423,7 +524,7 @@ impl LinkageMap {
             }
             let same_pkg = same_pkg_provider_dirs(root, entries);
             for e in entries {
-                if fs::symlink_metadata(join_rooted(root, &e.filename)).is_err() {
+                if fs::symlink_metadata(resolve_in_root_rel(root, &e.filename, false)).is_err() {
                     continue;
                 }
                 let cat = e.effective_category().to_owned();
@@ -520,182 +621,6 @@ impl LinkageMap {
     }
 }
 
-/// One package slot's preserved library record in `preserved_libs_registry`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreservedLibEntry {
-    /// Owning package CPV.
-    pub cpv: String,
-    /// Owning package VDB `COUNTER`.
-    pub counter: u64,
-    /// Preserved shared-library paths.
-    pub paths: Vec<String>,
-}
-
-/// Portage `<EROOT>/var/lib/portage/preserved_libs_registry` JSON store.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PreservedLibRegistry {
-    /// Map of `"cat/pkg:slot"` to its preserved library record.
-    pub entries: BTreeMap<String, PreservedLibEntry>,
-}
-
-impl PreservedLibRegistry {
-    /// Loads and prunes non-existing paths from `registry_path` under `root`.
-    pub fn load(root: &Path, registry_path: &Path) -> Result<Self, MergeError> {
-        let raw = match fs::read_to_string(registry_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                return Err(MergeError::Io {
-                    path: registry_path.to_path_buf(),
-                    source,
-                });
-            }
-        };
-        if raw.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        let parsed: BTreeMap<String, serde_json::Value> = serde_json::from_str(&raw)
-            .map_err(|e| MergeError::Vdb(format!("invalid preserved_libs_registry JSON: {e}")))?;
-
-        let mut entries = BTreeMap::new();
-        for (cp_slot, val) in parsed {
-            let Some(arr) = val.as_array() else { continue };
-            if arr.len() < 3 {
-                continue;
-            }
-            let Some(cpv) = arr[0].as_str().map(str::to_owned) else {
-                continue;
-            };
-            let counter = match &arr[1] {
-                serde_json::Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
-                serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
-                _ => 0,
-            };
-            let paths: Vec<String> = arr[2]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !paths.is_empty() {
-                entries.insert(
-                    cp_slot,
-                    PreservedLibEntry {
-                        cpv,
-                        counter,
-                        paths,
-                    },
-                );
-            }
-        }
-        let mut reg = Self { entries };
-        reg.prune_non_existing(root);
-        Ok(reg)
-    }
-
-    /// Removes records for objects no longer present under `root`, matching
-    /// `PreservedLibsRegistry.py::pruneNonExisting`.
-    pub fn prune_non_existing(&mut self, root: &Path) {
-        self.entries.retain(|_, entry| {
-            let mut reg_paths: Vec<String> = Vec::new();
-            let mut hardlinks: HashSet<String> = HashSet::new();
-            let mut symlinks: Vec<(String, String)> = Vec::new();
-
-            for raw in &entry.paths {
-                let p = normalize_rel_path(raw);
-                let abs = join_rooted(root, &p);
-                let Ok(meta) = fs::symlink_metadata(&abs) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    if let Ok(target) = fs::read_link(&abs) {
-                        symlinks.push((p, target.to_string_lossy().into_owned()));
-                    }
-                } else if meta.is_file() {
-                    hardlinks.insert(p.clone());
-                    reg_paths.push(p);
-                }
-            }
-            for (sym_path, target) in symlinks {
-                if hardlinks.contains(&resolve_symlink_rel(&sym_path, &target)) {
-                    reg_paths.push(sym_path);
-                }
-            }
-            entry.paths = reg_paths;
-            !entry.paths.is_empty()
-        });
-    }
-
-    /// Atomically writes tab-indented sorted JSON matching `PreservedLibsRegistry.py`.
-    pub fn store(&self, registry_path: &Path) -> Result<(), MergeError> {
-        let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
-        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        let _guard = LockGuard::acquire(registry_path)?;
-
-        let serializable: BTreeMap<&str, (&str, String, &[String])> = self
-            .entries
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str(),
-                    (v.cpv.as_str(), v.counter.to_string(), v.paths.as_slice()),
-                )
-            })
-            .collect();
-        let mut buf = Vec::new();
-        let mut ser =
-            serde_json::Serializer::with_formatter(&mut buf, PrettyFormatter::with_indent(b"\t"));
-        serializable.serialize(&mut ser).map_err(|e| {
-            MergeError::Vdb(format!("failed to serialize preserved_libs_registry: {e}"))
-        })?;
-
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = registry_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let tmp = parent.join(format!(".{name}.mortis-tmp.{}.{seq}", std::process::id()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&buf)?;
-            f.sync_all()?;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-            fs::rename(&tmp, registry_path)?;
-            Ok(())
-        })();
-        if let Err(source) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(MergeError::Io {
-                path: registry_path.to_path_buf(),
-                source,
-            });
-        }
-        Ok(())
-    }
-
-    /// Registers or replaces preserved library paths for `cp_slot`.
-    pub fn register(&mut self, cp_slot: String, entry: PreservedLibEntry) {
-        if entry.paths.is_empty() {
-            self.entries.remove(&cp_slot);
-        } else {
-            self.entries.insert(cp_slot, entry);
-        }
-    }
-
-    /// Removes overwritten `paths` from any existing preserved-lib owner.
-    pub fn unregister_paths(&mut self, paths: &[String]) {
-        self.entries.retain(|_, entry| {
-            entry.paths.retain(|p| !paths.iter().any(|rm| rm == p));
-            !entry.paths.is_empty()
-        });
-    }
-}
-
 /// Parses a `NEEDED.ELF.2` file into [`NeededEntry`] records.
 pub fn parse_needed_elf_2(text: &str) -> Result<Vec<NeededEntry>, MergeError> {
     let mut out = Vec::new();
@@ -760,31 +685,168 @@ pub fn format_needed_elf_2(entries: &[NeededEntry]) -> String {
     out
 }
 
-fn resolve_symlink_chain(start: &str, syms: &HashMap<String, String>) -> Option<String> {
-    let mut cur = start.to_owned();
-    for _ in 0..8 {
-        let target = syms.get(&cur)?;
-        let next = resolve_symlink_rel(&cur, target);
-        if !syms.contains_key(&next) {
-            return Some(next);
+#[allow(clippy::type_complexity)]
+fn index_new_providers(
+    root: &Path,
+    new_contents: &[ContentsEntry],
+    new_elfs: &[NeededEntry],
+) -> (
+    HashSet<String>,
+    HashSet<ParentKey>,
+    HashMap<(String, String), HashSet<DirKey>>,
+    HashMap<String, HashSet<DirKey>>,
+) {
+    let mut new_paths: HashSet<String> = HashSet::new();
+    let mut new_parent_keys: HashSet<ParentKey> = HashSet::new();
+    let mut new_typed_dirs: HashMap<(String, String), HashSet<DirKey>> = HashMap::new();
+    let mut new_untyped_dirs: HashMap<String, HashSet<DirKey>> = HashMap::new();
+
+    let mut elf_by_path: HashMap<String, (String, String)> = HashMap::new();
+    let mut elf_by_canon: HashMap<PathBuf, (String, String)> = HashMap::new();
+    for e in new_elfs {
+        if e.soname.is_empty() {
+            continue;
         }
+        let p = normalize_rel_path(&e.filename);
+        let cat = e.effective_category().to_owned();
+        let pdir = parent_dir_key(root, &p);
+        new_typed_dirs
+            .entry((cat.clone(), e.soname.clone()))
+            .or_default()
+            .insert(pdir.clone());
+        if let Some(name) = Path::new(&p).file_name().and_then(|s| s.to_str()) {
+            new_typed_dirs
+                .entry((cat.clone(), name.to_owned()))
+                .or_default()
+                .insert(pdir);
+        }
+        elf_by_canon.insert(
+            resolve_in_root_rel(root, &p, true),
+            (cat.clone(), e.soname.clone()),
+        );
+        elf_by_path.insert(p, (cat, e.soname.clone()));
+    }
+
+    let new_syms: HashMap<String, String> = new_contents
+        .iter()
+        .filter_map(|e| match e {
+            ContentsEntry::Sym { path, target, .. } => {
+                Some((normalize_rel_path(path), target.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    for entry in new_contents {
+        let p = normalize_rel_path(entry.path());
+        if let Some(key) = parent_key_in_root(root, &p) {
+            new_parent_keys.insert(key);
+        }
+        new_paths.insert(p.clone());
+
+        if matches!(entry, ContentsEntry::Dir { .. }) {
+            continue;
+        }
+        let pdir = parent_dir_key(root, &p);
+        let Some(name) = Path::new(&p).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+
+        let resolved_elf = if let Some(info) = elf_by_path.get(&p) {
+            Some(info.clone())
+        } else if let ContentsEntry::Sym { .. } = entry {
+            resolve_symlink_chain_hops(root, &p, &new_syms).and_then(|(tgt, _)| {
+                elf_by_path
+                    .get(&tgt)
+                    .cloned()
+                    .or_else(|| {
+                        elf_by_canon
+                            .get(&resolve_in_root_rel(root, &tgt, true))
+                            .cloned()
+                    })
+                    .or_else(|| scan_elf_cat_soname(root, &tgt))
+            })
+        } else {
+            scan_elf_cat_soname(root, &p)
+        };
+
+        if let Some((cat, soname)) = resolved_elf {
+            new_typed_dirs
+                .entry((cat.clone(), soname))
+                .or_default()
+                .insert(pdir.clone());
+            new_typed_dirs
+                .entry((cat, name.to_owned()))
+                .or_default()
+                .insert(pdir);
+        } else if new_elfs.is_empty()
+            && fs::symlink_metadata(resolve_in_root_rel(root, &p, false)).is_err()
+        {
+            // Purely synthetic `ContentsEntry` unit tests (where replacement files
+            // were not materialized on disk and no `new_elfs` were provided):
+            // allow same-directory fallback only (never across `/usr/lib` vs `/usr/lib64`).
+            new_untyped_dirs
+                .entry(name.to_owned())
+                .or_default()
+                .insert(pdir);
+        }
+    }
+
+    (new_paths, new_parent_keys, new_typed_dirs, new_untyped_dirs)
+}
+
+fn scan_elf_cat_soname(root: &Path, rel: &str) -> Option<(String, String)> {
+    let abs = resolve_in_root_rel(root, rel, true);
+    if !fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_file()) {
+        return None;
+    }
+    let ne = scan_elf_file(&abs, rel).ok().flatten()?;
+    if ne.soname.is_empty() {
+        return None;
+    }
+    Some((ne.effective_category().to_owned(), ne.soname))
+}
+
+fn is_replaced_in_new(
+    norm_path: &str,
+    abs_confined: &Path,
+    new_paths: &HashSet<String>,
+    new_parent_keys: &HashSet<ParentKey>,
+) -> bool {
+    new_paths.contains(norm_path)
+        || parent_key_confined(abs_confined).is_some_and(|k| new_parent_keys.contains(&k))
+}
+
+/// Follows a symlink chain starting at `start` (up to [`MAX_SYMLINK_CHAIN_HOPS`]
+/// with cycle detection), returning `(final_target_rel, visited_owned_hops)`.
+fn resolve_symlink_chain_hops(
+    root: &Path,
+    start: &str,
+    syms: &HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
+    let mut cur = normalize_rel_path(start);
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut hops: Vec<String> = Vec::new();
+
+    for _ in 0..=MAX_SYMLINK_CHAIN_HOPS {
+        if !visited.insert(cur.clone()) {
+            return None;
+        }
+        let target = if let Some(t) = syms.get(&cur) {
+            hops.push(cur.clone());
+            t.clone()
+        } else {
+            let abs = resolve_in_root_rel(root, &cur, false);
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(t) = fs::read_link(&abs)
+            {
+                t.to_string_lossy().into_owned()
+            } else {
+                return (!hops.is_empty()).then_some((cur, hops));
+            }
+        };
+        let next = resolve_symlink_rel(&cur, &target);
         cur = next;
     }
     None
-}
-
-fn resolve_symlink_rel(sym_path: &str, target: &str) -> String {
-    if target.starts_with('/') {
-        normalize_rel_path(target)
-    } else {
-        let parent = Path::new(sym_path)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".to_owned());
-        normalize_rel_path(&format!("{parent}/{target}"))
-    }
-}
-
-fn join_rooted(root: &Path, rel: &str) -> PathBuf {
-    root.join(rel.trim_start_matches('/'))
 }

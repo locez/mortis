@@ -1,0 +1,374 @@
+//! Portage `<EROOT>/var/lib/portage/preserved_libs_registry` JSON manager
+//! with OFD advisory locking, multi-hop symlink chain pruning, and merged-usr
+//! path reconciliation.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mortis_store::StoreError;
+use mortis_store::lock::LockGuard;
+use serde::Serialize;
+use serde_json::ser::PrettyFormatter;
+
+use crate::MergeError;
+use crate::root_path::{ParentKey, normalize_rel_path, parent_key_confined, resolve_in_root_rel};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(super) const MAX_SYMLINK_CHAIN_HOPS: usize = 16;
+
+/// One package slot's preserved library record in `preserved_libs_registry`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservedLibEntry {
+    /// Owning package CPV.
+    pub cpv: String,
+    /// Owning package VDB `COUNTER`.
+    pub counter: u64,
+    /// Preserved shared-library paths.
+    pub paths: Vec<String>,
+}
+
+/// Portage `<EROOT>/var/lib/portage/preserved_libs_registry` JSON store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreservedLibRegistry {
+    /// Map of `"cat/pkg:slot"` to its preserved library record.
+    pub entries: BTreeMap<String, PreservedLibEntry>,
+}
+
+impl PreservedLibRegistry {
+    /// Loads and prunes non-existing paths from `registry_path` under `root`,
+    /// taking a best-effort Portage advisory lock when the parent directory exists.
+    pub fn load(root: &Path, registry_path: &Path) -> Result<Self, MergeError> {
+        let _guard = acquire_best_effort_read_lock(registry_path)?;
+        Self::load_unlocked(root, registry_path)
+    }
+
+    /// Acquires the Portage advisory lock on `registry_path` (creating its
+    /// parent directory if needed) and loads the registry so callers can
+    /// perform atomic load-modify-store operations without lost updates.
+    pub(crate) fn load_locked(
+        root: &Path,
+        registry_path: &Path,
+    ) -> Result<(Self, LockGuard), MergeError> {
+        let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
+        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let guard = LockGuard::acquire(registry_path)?;
+        let reg = Self::load_unlocked(root, registry_path)?;
+        Ok((reg, guard))
+    }
+
+    fn load_unlocked(root: &Path, registry_path: &Path) -> Result<Self, MergeError> {
+        let raw = match fs::read_to_string(registry_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(source) => {
+                return Err(MergeError::Io {
+                    path: registry_path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        let parsed: BTreeMap<String, serde_json::Value> = serde_json::from_str(&raw)
+            .map_err(|e| MergeError::Vdb(format!("invalid preserved_libs_registry JSON: {e}")))?;
+
+        let mut entries = BTreeMap::new();
+        for (cp_slot, val) in parsed {
+            let Some(arr) = val.as_array() else { continue };
+            if arr.len() < 3 {
+                continue;
+            }
+            let Some(cpv) = arr[0].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let counter = match &arr[1] {
+                serde_json::Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+                serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+                _ => 0,
+            };
+            let paths: Vec<String> = arr[2]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(normalize_rel_path))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !paths.is_empty() {
+                entries.insert(
+                    cp_slot,
+                    PreservedLibEntry {
+                        cpv,
+                        counter,
+                        paths,
+                    },
+                );
+            }
+        }
+        let mut reg = Self { entries };
+        reg.prune_non_existing(root);
+        Ok(reg)
+    }
+
+    /// Removes records for objects no longer present under `root`, matching
+    /// `PreservedLibsRegistry.py::pruneNonExisting` with multi-hop symlink
+    /// chains and merged-usr normalization.
+    pub fn prune_non_existing(&mut self, root: &Path) {
+        self.entries.retain(|_, entry| {
+            let mut reg_paths: Vec<String> = Vec::new();
+            let mut reg_seen: HashSet<String> = HashSet::new();
+            let mut hardlink_paths: HashSet<String> = HashSet::new();
+            let mut hardlink_canon: HashSet<PathBuf> = HashSet::new();
+            let mut hardlink_inodes: HashSet<(u64, u64)> = HashSet::new();
+            let mut symlinks: Vec<String> = Vec::new();
+
+            for raw in &entry.paths {
+                let p = normalize_rel_path(raw);
+                let abs = resolve_in_root_rel(root, &p, false);
+                let Ok(meta) = fs::symlink_metadata(&abs) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    symlinks.push(p);
+                } else if meta.is_file() {
+                    hardlink_paths.insert(p.clone());
+                    hardlink_canon.insert(resolve_in_root_rel(root, &p, true));
+                    hardlink_inodes.insert((meta.dev(), meta.ino()));
+                    if reg_seen.insert(p.clone()) {
+                        reg_paths.push(p);
+                    }
+                }
+            }
+            for sym_path in symlinks {
+                let points_to_live_preserved = resolve_live_symlink_in_root(root, &sym_path)
+                    .is_some_and(|(rel_target, abs_target, ino)| {
+                        hardlink_paths.contains(&rel_target)
+                            || hardlink_canon.contains(&abs_target)
+                            || ino.is_some_and(|k| hardlink_inodes.contains(&k))
+                    });
+                if points_to_live_preserved && reg_seen.insert(sym_path.clone()) {
+                    reg_paths.push(sym_path);
+                }
+            }
+            entry.paths = reg_paths;
+            !entry.paths.is_empty()
+        });
+    }
+
+    /// Atomically writes tab-indented sorted JSON matching `PreservedLibsRegistry.py`.
+    pub fn store(&self, registry_path: &Path) -> Result<(), MergeError> {
+        let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
+        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let _guard = LockGuard::acquire(registry_path)?;
+        self.store_unlocked(registry_path)
+    }
+
+    /// Writes `preserved_libs_registry` atomically while the caller holds its lock.
+    pub(crate) fn store_unlocked(&self, registry_path: &Path) -> Result<(), MergeError> {
+        let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
+        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let serializable: BTreeMap<&str, (&str, String, &[String])> = self
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str(),
+                    (v.cpv.as_str(), v.counter.to_string(), v.paths.as_slice()),
+                )
+            })
+            .collect();
+        let mut buf = Vec::new();
+        let mut ser =
+            serde_json::Serializer::with_formatter(&mut buf, PrettyFormatter::with_indent(b"\t"));
+        serializable.serialize(&mut ser).map_err(|e| {
+            MergeError::Vdb(format!("failed to serialize preserved_libs_registry: {e}"))
+        })?;
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand = crate::sys_unix::random_u64();
+        let name = registry_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let tmp = parent.join(format!(
+            ".{name}.mortis-tmp.{}.{seq}.{rand:016x}",
+            std::process::id()
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            f.write_all(&buf)?;
+            f.set_permissions(fs::Permissions::from_mode(0o644))?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, registry_path)?;
+            crate::sys_unix::fsync_dir(parent)?;
+            Ok(())
+        })();
+        if let Err(source) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(MergeError::Io {
+                path: registry_path.to_path_buf(),
+                source,
+            });
+        }
+        Ok(())
+    }
+
+    /// Registers preserved library paths for `cp_slot`, merging with any
+    /// existing tracked paths for that slot instead of overwriting them.
+    pub fn register(&mut self, cp_slot: String, entry: PreservedLibEntry) {
+        if entry.paths.is_empty() {
+            self.entries.remove(&cp_slot);
+            return;
+        }
+        match self.entries.get_mut(&cp_slot) {
+            Some(existing) => {
+                existing.cpv = entry.cpv;
+                existing.counter = entry.counter;
+                let merged: BTreeSet<String> = existing
+                    .paths
+                    .drain(..)
+                    .chain(entry.paths)
+                    .map(|p| normalize_rel_path(&p))
+                    .collect();
+                existing.paths = merged.into_iter().collect();
+            }
+            None => {
+                let normalized: BTreeSet<String> = entry
+                    .paths
+                    .into_iter()
+                    .map(|p| normalize_rel_path(&p))
+                    .collect();
+                self.entries.insert(
+                    cp_slot,
+                    PreservedLibEntry {
+                        cpv: entry.cpv,
+                        counter: entry.counter,
+                        paths: normalized.into_iter().collect(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Removes overwritten `paths` from any existing preserved-lib owner.
+    pub fn unregister_paths(&mut self, paths: &[String]) {
+        let rm: HashSet<String> = paths.iter().map(|p| normalize_rel_path(p)).collect();
+        self.entries.retain(|_, entry| {
+            entry.paths.retain(|p| !rm.contains(&normalize_rel_path(p)));
+            !entry.paths.is_empty()
+        });
+    }
+
+    /// Like [`Self::unregister_paths`], additionally matching merged-usr
+    /// equivalent paths (`/lib64/...` vs `/usr/lib64/...`) under `root`.
+    pub(crate) fn unregister_paths_in_root(&mut self, root: &Path, paths: &[String]) {
+        let rm_norm: HashSet<String> = paths.iter().map(|p| normalize_rel_path(p)).collect();
+        let rm_resolved: HashSet<PathBuf> = rm_norm
+            .iter()
+            .map(|p| resolve_in_root_rel(root, p, false))
+            .collect();
+        let rm_keys: HashSet<ParentKey> = rm_resolved
+            .iter()
+            .filter_map(|p| parent_key_confined(p))
+            .collect();
+        self.entries.retain(|_, entry| {
+            entry.paths.retain(|p| {
+                let norm = normalize_rel_path(p);
+                if rm_norm.contains(&norm) {
+                    return false;
+                }
+                let res = resolve_in_root_rel(root, &norm, false);
+                if rm_resolved.contains(&res) {
+                    return false;
+                }
+                !parent_key_confined(&res).is_some_and(|k| rm_keys.contains(&k))
+            });
+            !entry.paths.is_empty()
+        });
+    }
+}
+
+pub(super) type ResolvedSymlinkTarget = (String, PathBuf, Option<(u64, u64)>);
+
+/// Resolves a live symlink on disk strictly inside `root` across up to
+/// [`MAX_SYMLINK_CHAIN_HOPS`] hops with cycle detection.
+pub(super) fn resolve_live_symlink_in_root(
+    root: &Path,
+    start: &str,
+) -> Option<ResolvedSymlinkTarget> {
+    let mut cur = normalize_rel_path(start);
+    let mut visited: HashSet<String> = HashSet::new();
+
+    for _ in 0..=MAX_SYMLINK_CHAIN_HOPS {
+        if !visited.insert(cur.clone()) {
+            return None;
+        }
+        let abs = resolve_in_root_rel(root, &cur, false);
+        let meta = fs::symlink_metadata(&abs).ok()?;
+        if !meta.file_type().is_symlink() {
+            let canon = resolve_in_root_rel(root, &cur, true);
+            return Some((cur, canon, Some((meta.dev(), meta.ino()))));
+        }
+        let target = fs::read_link(&abs).ok()?;
+        cur = resolve_symlink_rel(&cur, &target.to_string_lossy());
+    }
+    None
+}
+
+pub(super) fn resolve_symlink_rel(sym_path: &str, target: &str) -> String {
+    if target.starts_with('/') {
+        normalize_rel_path(target)
+    } else {
+        let parent = Path::new(sym_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/".to_owned());
+        normalize_rel_path(&format!("{parent}/{target}"))
+    }
+}
+
+fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, MergeError> {
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Ok(None);
+    }
+    match LockGuard::acquire(path) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(StoreError::Io { source, .. })
+            if matches!(
+                source.raw_os_error(),
+                Some(
+                    libc::EACCES
+                        | libc::EPERM
+                        | libc::EROFS
+                        | libc::ENOSYS
+                        | libc::EOPNOTSUPP
+                        | libc::ENOLCK
+                )
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(MergeError::Store(err)),
+    }
+}

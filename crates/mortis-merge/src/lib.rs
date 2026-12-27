@@ -17,8 +17,10 @@ pub mod mtimedb;
 pub mod prepare;
 mod preserved;
 pub mod protect;
+mod root_path;
 mod sys_unix;
 pub mod transaction;
+mod unmerge_ops;
 pub mod vdb_write;
 
 use std::fmt;
