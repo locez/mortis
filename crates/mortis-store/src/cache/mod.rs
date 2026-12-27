@@ -295,7 +295,7 @@ fn matches_query(cpn: &Cpn, exact_cpn: Option<&Cpn>, bare_name: Option<&str>) ->
 ///
 /// Repositories providing `<repo>/metadata/md5-cache` use the fast cache-only
 /// path with zero `.ebuild` disk walks, backed by a transparent self-invalidating
-/// Format v2 binary snapshot under `<config_root>/var/cache/mortis/` (bypassed
+/// columnar binary snapshot under `<config_root>/var/cache/mortis/` (bypassed
 /// when `MORTIS_NO_REPO_CACHE=1`). Repositories without `md5-cache` (common on
 /// overlays) walk `<repo>/<cat>/<pn>/<pf>.ebuild`, load fresh
 /// `/var/cache/edb/dep/<repo_location>` entries (verified by `_md5_` or mtime
@@ -308,11 +308,11 @@ pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
 /// Loads summary ebuild metadata (`cpv`, `cpn`, `repo`, `slot`, `keywords`,
 /// `description`) across all repositories for fast search queries.
 ///
-/// On a Format v2 snapshot hit, reads ONLY the header, metadata, and hot
+/// On a snapshot hit, reads ONLY the header, metadata, and hot
 /// summary chunks in parallel (skipping cold detail chunks completely), leaving
 /// cold fields (`eapi`, `iuse`, dependency strings, `homepage`, `license`, etc.)
 /// empty. On a snapshot miss or for uncached overlays, falls back seamlessly to
-/// the normal parallel scan and writes the v2 snapshot when eligible.
+/// the normal parallel scan and writes the snapshot when eligible.
 pub fn load_repos_summary(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
     load_repos_inner(config, LoadMode::Summary).map(|(index, _)| index)
 }
@@ -322,9 +322,9 @@ pub fn load_repos_summary(config: &PortageConfig) -> Result<RepoIndex, StoreErro
 /// `Some`), while also returning all repository CPNs in
 /// [`ShowRepoLoad::all_cpns`] for fuzzy suggestions.
 ///
-/// On a Format v2 snapshot hit, reads ONLY the header, metadata, TOCs, and the
+/// On a snapshot hit, reads ONLY the header, metadata, TOCs, and the
 /// specific hot + cold chunk(s) containing matching packages. On a snapshot
-/// miss or for uncached overlays, falls back seamlessly and populates the v2
+/// miss or for uncached overlays, falls back seamlessly and populates the
 /// snapshot when eligible.
 pub fn load_repos_for_query(
     config: &PortageConfig,

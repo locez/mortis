@@ -437,7 +437,7 @@ fn search_filters_installed_upgradable_repo_overlay_world_use_and_exact_glob() {
     );
 
     // 6. `--use` / `-U` strips `+`/`-` from IUSE (matches both enabled and disabled flags)
-    //    and works both repo-wide (full v2 decode) and with `-I`.
+    //    and works both repo-wide (full snapshot decode) and with `-I`.
     assert_eq!(
         stdout_lines(&fx.run(&["search", "--use", "pcre2", "-q"])),
         ["sys-apps/ripgrep"]
@@ -450,7 +450,7 @@ fn search_filters_installed_upgradable_repo_overlay_world_use_and_exact_glob() {
         stdout_lines(&fx.run(&["search", "-I", "--use", "debug", "-q"])),
         ["dev-lang/python", "sys-apps/ripgrep"]
     );
-    //    Verify cached v2 snapshot parity with `--use` (cold chunk decode!).
+    //    Verify cached snapshot parity with `--use` (cold chunk decode!).
     let use_cached = fx.run(&["search", "--use", "zstd", "-q"]);
     let use_bypass = fx.run_env(
         &["search", "--use", "zstd", "-q"],

@@ -38,7 +38,7 @@ All merge waves and the Desktop live prune verified at **0 FS/VDB/CONTENTS diffs
 
 ### Instant Queries & Diagnostics
 
-5-run medians on Desktop (1,381 installed packages in `/var/db/pkg`, 33,694 ebuilds in `/var/db/repos/gentoo`) using the warm `mortis` v2 repository snapshot (`var/cache/mortis/repo-index-*.bin`) and warm host `eix` cache:
+5-run medians on Desktop (1,381 installed packages in `/var/db/pkg`, 33,694 ebuilds in `/var/db/repos/gentoo`) using the warm `mortis` repository snapshot (`var/cache/mortis/repo-index-*.bin`) and warm host `eix` cache:
 
 | Workload | Portage / `equery` / `eix` | `mortis` | Speedup |
 | --- | --- | ---: | ---: |

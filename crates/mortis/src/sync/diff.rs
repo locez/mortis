@@ -2,7 +2,7 @@
 //! Portage-style human diff rendering for `mortis sync` and
 //! `mortis upgrade --sync`.
 //!
-//! Captures the pre-sync baseline strictly read-only from existing Format v2
+//! Captures the pre-sync baseline strictly read-only from existing repository
 //! snapshots (`load_repos_cached_summary`) so zero extra snapshot files are
 //! written to disk, then loads the post-sync summary, VDB, binary packages,
 //! `@world`, and `UseEvaluator` in parallel via `std::thread::scope`.
@@ -27,7 +27,7 @@ use crate::output::Style;
 pub(crate) const NORMAL_DIFF_ROW_LIMIT: usize = 15;
 
 /// Verbose note text recorded by `sync_one_repo` when `warm_repo_snapshot`
-/// writes or refreshes a repository's Format v2 snapshot.
+/// writes or refreshes a repository's snapshot.
 pub(crate) const WARMED_SNAPSHOT_NOTE: &str = "warmed md5-cache snapshot";
 
 /// Parsed `@world` atom matcher indexed by `category/package`.
@@ -39,7 +39,7 @@ struct WorldEntry {
 }
 
 /// Read-only capture of the pre-sync repository catalog baseline from existing
-/// valid Format v2 snapshot file(s) ONLY.
+/// valid repository snapshot file(s) ONLY.
 ///
 /// Returns `None` on first-ever sync (missing cache), when caching is disabled,
 /// or when any existing `md5-cache` repo lacks a fresh snapshot.

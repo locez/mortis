@@ -25,7 +25,7 @@ within the same layer never import each other (`mortis-fetch`,
 | L0 | `mortis-kernel` | Domain-free Cordis primitives (`EffectPlan`, `Journal`, `Capabilities` + `Fiber` + `weave`). Zero external deps. |
 | L0 | `mortis-pms` | Pure-Rust PMS EAPI 0–8 grammar, AST, and version ordering (`Version`, `Cpv`, `Cpn`, `Slot`, `SlotDep`, `UseDep`, `DepAtom`, `PackagePattern`, `DepExpr`, `RequiredUseExpr`, `Keyword`, `IuseEntry`). Zero external deps. |
 | L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest` (incl. exclude/include/live filter fields), `ResolvePlan`, `ConflictReport`, `ConfigChange`, `LicenseAlternative`, `DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport` (incl. additive `SyncDiffSummary`, `SyncUpgradableEntry`, `SyncRemovedInstalled`), and lifecycle hook envelopes (`HookEvent`, `HookOnError`, `PreResolveRequest`, `ConfigWriterRequest`, `PostWeaveRequest`, `PostPruneRequest`, `PostDeselectRequest`, `HookResponse`); `PlanSource` & `Resolver` seams. |
-| L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader with Format v2 columnar snapshots and targeted diff/hydration (`cache::{mod,scan,snapshot,diff,hydrate}`), parallel & single-package VDB reader (`vdb::{mod,owners}`), VDB `CONTENTS` parser & parallel reverse-owner lookup (`contents`), `profiles/use*.desc` reader (`use_desc`), `USE_ORDER` & visibility evaluator (`use_eval`), `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
+| L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader with columnar binary snapshots and targeted diff/hydration (`cache::{mod,scan,snapshot,diff,hydrate}`), parallel & single-package VDB reader (`vdb::{mod,owners}`), VDB `CONTENTS` parser & parallel reverse-owner lookup (`contents`), `profiles/use*.desc` reader (`use_desc`), `USE_ORDER` & visibility evaluator (`use_eval`), `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
 | L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), Portage 3.0.83 package/binpkg exclude/include/live filter matcher (`provider::exclude`, shared with `depclean`), 5-class DAG & VDB-relaxed Tarjan SCC scheduler (Stage B), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
 | L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, and `LifecycleHook` seam. |
@@ -124,9 +124,9 @@ All disk formats and lookup precedence rules mirror Portage 3.0.83:
   race-free pre-spawn `T_watch` auto-managed stamps under
   `<config_root>/var/cache/mortis/hooks/<name>.stamp` (`watch.rs`; see
   [docs/HOOKS.md](HOOKS.md)).
-- **Parallel repository cache, Format v2 snapshots & targeted diffing (`cache/{mod,scan,snapshot,diff,hydrate}.rs`)**:
+- **Parallel repository cache, columnar binary snapshots & targeted diffing (`cache/{mod,scan,snapshot,diff,hydrate}.rs`)**:
   Uses `std::thread::scope` to read `<repo>/metadata/md5-cache/<cat>/<pf>`
-  when present, persisting a Format v2 columnar hot/cold chunked snapshot for
+  when present, persisting a columnar binary hot/cold chunked snapshot for
   fast summary queries (`load_repos_summary` reads hot metadata chunks only)
   and parallel full decodes (`load_repos`). `cache::diff` provides strictly
   read-only pre-sync baseline reads (`load_repos_cached_summary`), targeted
@@ -351,7 +351,7 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   per-repository `emaint sync -r <repo>` delegation (for verified rsync when
   `emaint` is available and non-git/rsync backends), Portage
   `/etc/portage/repo.postsync.d/*` execution (`postsync.rs`), in-memory
-  pre/post Format v2 snapshot diffing (`diff.rs`: upgradable installed
+  pre/post repository snapshot diffing (`diff.rs`: upgradable installed
   packages, removed-while-installed warnings, tree delta, additive
   `SyncReport::diff`), and a synchronized live TTY sync dashboard (`dash.rs`).
 - **Query, file-ownership, USE lookup & doctor commands (`mortis/src/`)**:

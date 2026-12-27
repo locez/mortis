@@ -1,4 +1,4 @@
-//! Compact Format v2 columnar, multi-chunk parallel-decodable `md5-cache`
+//! Compact columnar binary, multi-chunk parallel-decodable `md5-cache`
 //! repository snapshot cache with `<0.5 ms` self-invalidating disk
 //! fingerprints and fast 64-bit per-section/per-chunk integrity checks.
 //!

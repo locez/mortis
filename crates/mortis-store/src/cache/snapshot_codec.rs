@@ -1,8 +1,8 @@
-//! Format v2 columnar, multi-chunk parallel-decodable snapshot encoder and
+//! Columnar binary, multi-chunk parallel-decodable snapshot encoder and
 //! decoders.
 //!
 //! File layout (all integers little-endian, zero gaps, zero overlaps):
-//! 1. **Fixed Header** (104 bytes): `magic = b"MRTS"`, `version = 2u32`,
+//! 1. **Fixed Header** (104 bytes): `magic = b"MRTS"`, `version = 1u32`,
 //!    `chunk_count`, `total_pkgs`, `total_file_len`, `meta`/`hot_toc`/`cold_toc`
 //!    `(offset, len, hash)` spans, and `header_hash`.
 //! 2. **Meta Section**: [`RepoFingerprint`] + `warnings: Vec<String>`.
@@ -94,8 +94,8 @@ fn partition_cpn_groups(groups: &[(usize, usize)], total_pkgs: usize) -> Vec<(us
     ranges
 }
 
-/// Serializes `fp`, `warnings`, and `packages` into the Format v2 columnar
-/// multi-chunk binary snapshot. Returns `None` if the encoded file would exceed
+/// Serializes `fp`, `warnings`, and `packages` into the columnar binary
+/// multi-chunk snapshot. Returns `None` if the encoded file would exceed
 /// format size limits.
 pub(super) fn encode_snapshot(
     fp: &RepoFingerprint,
@@ -286,7 +286,7 @@ pub(super) fn encode_snapshot(
     Some(out.buf)
 }
 
-/// Validates and decodes the 104-byte Format v2 header against `actual_file_len`.
+/// Validates and decodes the 104-byte snapshot header against `actual_file_len`.
 pub(super) fn decode_header(
     bytes: &[u8; HEADER_LEN],
     actual_file_len: u64,
@@ -796,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_codec_round_trips_sorted_multi_chunk_and_empty_repos() {
+    fn snapshot_codec_round_trips_sorted_multi_chunk_and_empty_repos() {
         let fp = sample_fingerprint();
         let pkg1 = parse_md5_cache_entry(
             &"dev-libs/openssl-3.4.0-r01".parse().unwrap(),
@@ -826,7 +826,7 @@ mod tests {
             SNAPSHOT_VERSION
         );
 
-        let decoded = decode_full_bytes(&encoded, &fp).expect("valid v2 snapshot must decode");
+        let decoded = decode_full_bytes(&encoded, &fp).expect("valid snapshot must decode");
         assert_eq!(decoded.packages, vec![pkg2, pkg1]);
         assert_eq!(decoded.warnings, warnings);
         assert_eq!(decoded.packages[1].cpv.version.as_str(), "3.4.0-r01");
@@ -838,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_rejects_truncation_bitflips_v1_trailing_bytes_and_huge_counts() {
+    fn decoder_rejects_truncation_bitflips_unsupported_version_trailing_bytes_and_huge_counts() {
         let fp = sample_fingerprint();
         let pkg = parse_md5_cache_entry(
             &"app-misc/hello-1.0".parse().unwrap(),
@@ -857,11 +857,11 @@ mod tests {
             assert_eq!(decode_full_bytes(&flipped, &fp), None, "pos={pos}");
         }
 
-        let mut v1 = valid.clone();
-        v1[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let h = fast_hash64(&v1[..HEADER_LEN - 8]);
-        v1[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&h.to_le_bytes());
-        assert_eq!(decode_full_bytes(&v1, &fp), None);
+        let mut unsupported_ver = valid.clone();
+        unsupported_ver[4..8].copy_from_slice(&(SNAPSHOT_VERSION + 1).to_le_bytes());
+        let h = fast_hash64(&unsupported_ver[..HEADER_LEN - 8]);
+        unsupported_ver[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&h.to_le_bytes());
+        assert_eq!(decode_full_bytes(&unsupported_ver, &fp), None);
 
         let mut trailing = valid.clone();
         trailing.push(0x00);

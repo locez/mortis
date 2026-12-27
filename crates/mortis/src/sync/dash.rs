@@ -460,7 +460,7 @@ pub(crate) struct SyncVerboseNotes {
     /// Global notes (e.g. `postsync.d` output), rendered cleanly after the
     /// repository lines under `-v`.
     pub(crate) global: Vec<String>,
-    /// True when an updated run created the initial Format v2 snapshot baseline
+    /// True when an updated run created the initial repository snapshot baseline
     /// with no prior cached baseline to diff against.
     pub(crate) baseline_created: bool,
 }

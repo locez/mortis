@@ -1,4 +1,4 @@
-//! Integration tests for the Format v2 columnar, multi-chunk binary
+//! Integration tests for the columnar, multi-chunk binary
 //! `md5-cache` repository snapshot cache (`mortis_store::cache::{load_repos,
 //! load_repos_summary, load_repos_for_query, warm_repo_snapshot}`).
 
@@ -424,8 +424,8 @@ fn read_u64_le(bytes: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
 }
 
-/// Parses v2 header layout offsets for surgical per-section corruption tests.
-struct V2Layout {
+/// Parses snapshot header layout offsets for surgical per-section corruption tests.
+struct SnapshotLayout {
     version: u32,
     chunk_count: u32,
     meta_off: usize,
@@ -435,7 +435,7 @@ struct V2Layout {
     first_cold_chunk_off: usize,
 }
 
-fn parse_v2_layout(bytes: &[u8]) -> V2Layout {
+fn parse_snapshot_layout(bytes: &[u8]) -> SnapshotLayout {
     assert_eq!(&bytes[0..4], b"MRTS");
     let version = read_u32_le(bytes, 4);
     let chunk_count = read_u32_le(bytes, 8);
@@ -444,7 +444,7 @@ fn parse_v2_layout(bytes: &[u8]) -> V2Layout {
     let cold_toc_off = read_u64_le(bytes, 72) as usize;
     let first_hot_chunk_off = read_u64_le(bytes, hot_toc_off) as usize;
     let first_cold_chunk_off = read_u64_le(bytes, cold_toc_off) as usize;
-    V2Layout {
+    SnapshotLayout {
         version,
         chunk_count,
         meta_off,
@@ -510,7 +510,7 @@ fn build_multi_chunk_fixture(tag: &str) -> SnapshotFixture {
 }
 
 #[test]
-fn corrupt_truncated_v1_and_per_section_bitflips_fallback_and_heal() {
+fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_heal() {
     if is_effective_root() {
         return;
     }
@@ -520,8 +520,8 @@ fn corrupt_truncated_v1_and_per_section_bitflips_fallback_and_heal() {
     let _ = load_repos(&cfg).unwrap();
     let snap = fx.single_snapshot();
     let valid_bytes = fs::read(&snap).unwrap();
-    let layout = parse_v2_layout(&valid_bytes);
-    assert_eq!(layout.version, 2);
+    let layout = parse_snapshot_layout(&valid_bytes);
+    assert_eq!(layout.version, 1);
 
     // Case 1: Truncated snapshot silently falls back to full scan and heals.
     fx.probe_in_place_description("Healed after truncation");
@@ -531,25 +531,26 @@ fn corrupt_truncated_v1_and_per_section_bitflips_fallback_and_heal() {
         SnapshotFixture::openssl_desc(&healed1),
         "Healed after truncation"
     );
-    // Subsequent load hits the healed v2 snapshot.
+    // Subsequent load hits the healed snapshot.
     fx.probe_in_place_description("Probe after heal 1");
     assert_eq!(
         SnapshotFixture::openssl_desc(&load_repos(&cfg).unwrap()),
         "Healed after truncation"
     );
 
-    // Case 2: Old v1 snapshot file (`version = 1`) is rejected cleanly and healed to v2.
-    let mut v1_blob = b"MRTS\x01\x00\x00\x00".to_vec();
-    v1_blob.extend_from_slice(&[0u8; 160]);
-    fs::write(&snap, &v1_blob).unwrap();
-    let healed_v1 = load_repos(&cfg).unwrap();
+    // Case 2: Unsupported snapshot version (`version = 99`) is rejected cleanly and healed to `1`.
+    let mut unsupported_blob = b"MRTS".to_vec();
+    unsupported_blob.extend_from_slice(&99u32.to_le_bytes());
+    unsupported_blob.extend_from_slice(&[0u8; 160]);
+    fs::write(&snap, &unsupported_blob).unwrap();
+    let healed_ver = load_repos(&cfg).unwrap();
     assert_eq!(
-        SnapshotFixture::openssl_desc(&healed_v1),
+        SnapshotFixture::openssl_desc(&healed_ver),
         "Probe after heal 1"
     );
-    assert_eq!(parse_v2_layout(&fs::read(&snap).unwrap()).version, 2);
+    assert_eq!(parse_snapshot_layout(&fs::read(&snap).unwrap()).version, 1);
 
-    // Case 3: Single bit-flip in EACH distinct v2 section (header, meta, hot TOC,
+    // Case 3: Single bit-flip in EACH distinct snapshot section (header, meta, hot TOC,
     // cold TOC, hot chunk, cold chunk) is caught by 64-bit checksum and heals.
     let cases = [
         ("header", 12usize),
@@ -563,7 +564,7 @@ fn corrupt_truncated_v1_and_per_section_bitflips_fallback_and_heal() {
         let probe = format!("Healed after {label} flip");
         fx.probe_in_place_description(&probe);
         let mut bytes = fs::read(&snap).unwrap();
-        let cur = parse_v2_layout(&bytes);
+        let cur = parse_snapshot_layout(&bytes);
         let flip_pos = match label {
             "header" => fixed_off,
             "meta" => cur.meta_off,
@@ -585,7 +586,7 @@ fn corrupt_truncated_v1_and_per_section_bitflips_fallback_and_heal() {
 
     // Case 4: Bad magic bytes fall back and heal.
     fx.probe_in_place_description("Healed after bad magic");
-    fs::write(&snap, b"NOPE\x02\x00\x00\x00garbage").unwrap();
+    fs::write(&snap, b"NOPE\x01\x00\x00\x00garbage").unwrap();
     let healed4 = load_repos(&cfg).unwrap();
     assert_eq!(
         SnapshotFixture::openssl_desc(&healed4),
@@ -594,11 +595,11 @@ fn corrupt_truncated_v1_and_per_section_bitflips_fallback_and_heal() {
 }
 
 #[test]
-fn multi_chunk_v2_full_summary_and_query_match_fresh_and_skip_cold_chunks() {
+fn multi_chunk_snapshot_full_summary_and_query_match_fresh_and_skip_cold_chunks() {
     if is_effective_root() {
         return;
     }
-    let fx = build_multi_chunk_fixture("multi-chunk-v2");
+    let fx = build_multi_chunk_fixture("multi-chunk-snapshot");
     let local_ov = fx.tmp.0.join("repos/local-ov");
     fx.tmp.write(
         "repos/local-ov/app-misc/overlay-only/overlay-only-1.0.ebuild",
@@ -618,19 +619,19 @@ fn multi_chunk_v2_full_summary_and_query_match_fresh_and_skip_cold_chunks() {
     let fresh = load_repos(&fresh_cfg).unwrap();
     assert!(fresh.len() >= 56, "expected >50 pkgs, got {}", fresh.len());
 
-    // Cold scan writes v2 snapshot spanning all 16 chunks.
+    // Cold scan writes columnar snapshot spanning all 16 chunks.
     let cold = load_repos(&cfg).unwrap();
     assert_eq!(cold, fresh);
     let snap = fx.single_snapshot();
-    let layout = parse_v2_layout(&fs::read(&snap).unwrap());
-    assert_eq!(layout.version, 2);
+    let layout = parse_snapshot_layout(&fs::read(&snap).unwrap());
+    assert_eq!(layout.version, 1);
     assert_eq!(layout.chunk_count, 16);
 
     // Warm full load exercises parallel 16-chunk decode and matches fresh 100%.
     let warm = load_repos(&cfg).unwrap();
     assert_eq!(warm, fresh);
 
-    // Summary load (`mortis search`) hits v2 hot chunks only: hot fields match
+    // Summary load (`mortis search`) hits hot chunks only: hot fields match
     // fresh 100%, cold fields are empty, and uncached overlay remains live.
     let summary = load_repos_summary(&cfg).unwrap();
     assert_eq!(summary.len(), fresh.len());
@@ -690,8 +691,8 @@ fn multi_chunk_v2_full_summary_and_query_match_fresh_and_skip_cold_chunks() {
     assert_eq!(hints[0].to_string(), "dev-libs/openssl");
 
     // Prove columnar & chunk isolation: flip a byte inside Cold Chunk 0 ONLY.
-    // - `load_repos_summary` STILL hits v2 (never reads Cold Chunks!).
-    // - `load_repos_for_query` for `dev-libs/openssl` (last chunk) STILL hits v2
+    // - `load_repos_summary` STILL hits the snapshot (never reads Cold Chunks!).
+    // - `load_repos_for_query` for `dev-libs/openssl` (last chunk) STILL hits the snapshot
     //   (never reads Cold Chunk 0!).
     // - `load_repos_for_query` for `app-misc/hello` (Chunk 0) catches the bad
     //   cold chunk checksum, falls back to fresh scan, and self-heals!
@@ -725,11 +726,11 @@ fn multi_chunk_v2_full_summary_and_query_match_fresh_and_skip_cold_chunks() {
 }
 
 #[test]
-fn summary_and_query_cold_misses_populate_v2_snapshot() {
+fn summary_and_query_cold_misses_populate_snapshot() {
     if is_effective_root() {
         return;
     }
-    // 1. Cold `load_repos_summary` populates v2 snapshot for subsequent hits.
+    // 1. Cold `load_repos_summary` populates the snapshot for subsequent hits.
     let fx1 = SnapshotFixture::new("cold-summary");
     let cfg1 = fx1.config();
     assert!(fx1.snapshot_files().is_empty());
@@ -743,7 +744,7 @@ fn summary_and_query_cold_misses_populate_v2_snapshot() {
         "Original cached description"
     );
 
-    // 2. Cold `load_repos_for_query` populates v2 snapshot and matches warm hit.
+    // 2. Cold `load_repos_for_query` populates the snapshot and matches warm hit.
     let fx2 = SnapshotFixture::new("cold-query");
     let cfg2 = fx2.config();
     let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();

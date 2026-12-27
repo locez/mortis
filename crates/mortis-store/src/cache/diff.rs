@@ -129,13 +129,13 @@ pub fn diff_repo_indexes(before: &RepoIndex, after: &RepoIndex) -> RepoTreeDiff 
 }
 
 /// Fast read-only load of summary repository metadata from existing valid
-/// Format v2 snapshot file(s) ONLY, without ever scanning `metadata/md5-cache`
+/// repository snapshot file(s) ONLY, without ever scanning `metadata/md5-cache`
 /// or writing any disk files.
 ///
 /// Returns `None` when:
 /// - snapshotting is disabled (`MORTIS_NO_REPO_CACHE=1`) or `config.config_root`
 ///   is empty;
-/// - no configured repository has a valid fresh Format v2 snapshot;
+/// - no configured repository has a valid fresh repository snapshot;
 /// - any `metadata/md5-cache` repository's snapshot is missing, unreadable,
 ///   corrupt, or stale (fingerprint mismatch).
 ///
@@ -156,7 +156,7 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
         (0..config.repos.len()).map(|_| None).collect();
     let mut overlay_work = Vec::new();
     let mut warnings = Vec::new();
-    let mut loaded_v2_snapshot = false;
+    let mut loaded_snapshot = false;
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
         let md5_cache = repo.location.join("metadata/md5-cache");
@@ -165,7 +165,7 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
             let payload =
                 snapshot::read_snapshot_summary(&config.config_root, &fp, &repo.location)?;
             cached_repos[repo_order] = Some(payload);
-            loaded_v2_snapshot = true;
+            loaded_snapshot = true;
             continue;
         }
         if !repo.location.is_dir() {
@@ -192,7 +192,7 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
         }
     }
 
-    if !loaded_v2_snapshot {
+    if !loaded_snapshot {
         return None;
     }
 
@@ -234,7 +234,7 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
 /// Loads full [`RepoPkg`] metadata ONLY for the requested `cpns` across all
 /// configured repositories without scanning unrelated packages.
 ///
-/// On a Format v2 snapshot hit, reads ONLY the header, metadata, TOCs, and the
+/// On a snapshot hit, reads ONLY the header, metadata, TOCs, and the
 /// specific hot + cold chunk(s) containing `cpns`. On a snapshot miss, when
 /// caching is disabled, or for overlays without `metadata/md5-cache`, performs
 /// a targeted read-only scan of ONLY the categories matching `cpns`.

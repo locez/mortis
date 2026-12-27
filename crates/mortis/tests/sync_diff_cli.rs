@@ -142,7 +142,7 @@ fn git_ok(cwd: &Path, args: &[&str]) {
 fn sync_diff_lifecycle_human_verbose_quiet_json_and_up_to_date() {
     let h = SyncDiffHarness::new("lifecycle");
 
-    // 1. First-ever sync builds initial v2 cache; NO fake `+N new` diff spam.
+    // 1. First-ever sync builds initial snapshot cache; NO fake `+N new` diff spam.
     let first = h.fx.run_rooted("sync", &["--color=never"], &[]);
     assert_eq!(
         first.status.code(),

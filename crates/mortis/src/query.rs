@@ -1,6 +1,6 @@
 //! Pure-Rust read-only query subcommands:
 //! - `mortis search` / `-s` / `-S` / `-I`: ranked eix-class package search
-//!   (`< 50 ms` on VDB, parallel md5-cache / v2 snapshot scan, `< 5` auto-expand
+//!   (`< 50 ms` on VDB, parallel md5-cache / repository snapshot scan, `< 5` auto-expand
 //!   multi-slot + effective USE cards, `--installed`/`--upgradable`/`--repo`/
 //!   `--overlay`/`--world`/`--use`/`--exact`/`--compact`)
 //! - `mortis why`: strictly VDB-only (`< 50 ms`, never calls `load_repos()`)

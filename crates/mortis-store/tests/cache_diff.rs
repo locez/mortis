@@ -61,7 +61,7 @@ impl DiffFixture {
             "repos/primary/metadata/md5-cache/dev-libs/foo-bar-1.0",
             "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=Foo bar sibling\n",
         );
-        // Seed >20 distinct CPNs across multiple categories to exercise multi-chunk v2 layout.
+        // Seed >20 distinct CPNs across multiple categories to exercise multi-chunk snapshot layout.
         for i in 0..20 {
             let cat = if i % 2 == 0 { "app-misc" } else { "sys-apps" };
             tmp.write(
@@ -139,7 +139,7 @@ fn cached_summary_handles_missing_fresh_stale_corrupt_and_end_to_end_diff() {
     no_repos.repos.clear();
     assert!(load_repos_cached_summary(&no_repos).is_none());
 
-    // 2. Warm v2 snapshot, then verify cached summary hits snapshot without scanning md5-cache.
+    // 2. Warm snapshot, then verify cached summary hits snapshot without scanning md5-cache.
     assert!(warm_repo_snapshot(&cfg.config_root, &fx.primary).unwrap());
     let snap_path = fx.snapshot_files().into_iter().next().unwrap();
 
@@ -150,11 +150,11 @@ fn cached_summary_handles_missing_fresh_stale_corrupt_and_end_to_end_diff() {
         &RICH_OPENSSL.replace("OpenSSL cryptographic toolkit", "LIVE DISK UNSEEN"),
     );
 
-    let before = load_repos_cached_summary(&cfg).expect("fresh v2 snapshot should hit");
+    let before = load_repos_cached_summary(&cfg).expect("fresh snapshot should hit");
     let ssl = before
         .find(&"dev-libs/openssl-3.4.0".parse().unwrap(), Some("primary"))
         .expect("openssl present");
-    // Hot fields populated; cold fields empty on v2 summary hit.
+    // Hot fields populated; cold fields empty on summary snapshot hit.
     assert_eq!(ssl.slot.slot, "0");
     assert_eq!(ssl.slot.subslot.as_deref(), Some("3"));
     assert!(!ssl.keywords.is_empty());
@@ -326,7 +326,7 @@ fn load_repos_for_cpns_matches_full_load_on_warm_snapshot_cold_fallback_and_over
         vec!["compile", "configure", "install"]
     );
 
-    // 2. Warm v2 snapshot via load_repos, then verify load_repos_for_cpns exact parity.
+    // 2. Warm snapshot via load_repos, then verify load_repos_for_cpns exact parity.
     let full = load_repos(&cfg).unwrap();
     assert_eq!(fx.snapshot_files().len(), 1);
     let warm = load_repos_for_cpns(&cfg, &targets).unwrap();
@@ -340,7 +340,7 @@ fn load_repos_for_cpns_matches_full_load_on_warm_snapshot_cold_fallback_and_over
         assert_eq!(pkg, expected);
     }
 
-    // 3. Prove warm v2 snapshot path ran (in-place edit invisible on warm hit, visible without cache).
+    // 3. Prove warm snapshot path ran (in-place edit invisible on warm hit, visible without cache).
     fx.tmp.write(
         "repos/primary/metadata/md5-cache/dev-libs/openssl-3.4.0",
         &RICH_OPENSSL.replace("OpenSSL cryptographic toolkit", "INPLACE DISK EDIT"),

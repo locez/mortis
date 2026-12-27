@@ -547,10 +547,10 @@ fn show_renders_package_card_use_colors_binpkgs_qualifiers_and_suggestions() {
 }
 
 #[test]
-fn v2_snapshot_matches_no_repo_cache_for_search_and_show() {
-    let tmp = setup_query_fixture("v2-parity");
+fn snapshot_matches_no_repo_cache_for_search_and_show() {
+    let tmp = setup_query_fixture("snapshot-parity");
     // Add an uncached overlay (no `metadata/md5-cache`) to verify overlay
-    // parity across both `search` and `show` alongside cached v2 repos.
+    // parity across both `search` and `show` alongside cached snapshot repos.
     let overlay = tmp.0.join("repos/uncached-ov");
     fs::create_dir_all(overlay.join("profiles")).unwrap();
     fs::write(overlay.join("profiles/repo_name"), "uncached-ov\n").unwrap();
@@ -571,7 +571,7 @@ fn v2_snapshot_matches_no_repo_cache_for_search_and_show() {
 
     let root = tmp.0.to_str().unwrap();
 
-    // Warm the Format v2 snapshots for both `md5-cache` repositories.
+    // Warm the repository snapshots for both `md5-cache` repositories.
     let warm = run_with_cache(
         &[
             "search",
@@ -589,18 +589,18 @@ fn v2_snapshot_matches_no_repo_cache_for_search_and_show() {
     if !mortis_store::hooks::is_effective_root() {
         let cache_dir = tmp.0.join("var/cache/mortis");
         let mut snaps: Vec<PathBuf> = fs::read_dir(&cache_dir)
-            .expect("v2 snapshot cache dir should exist")
+            .expect("snapshot cache dir should exist")
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
             .collect();
         snaps.sort();
-        assert_eq!(snaps.len(), 2, "expected 2 v2 repo snapshots: {snaps:?}");
+        assert_eq!(snaps.len(), 2, "expected 2 repo snapshots: {snaps:?}");
         for snap in &snaps {
             let hdr = fs::read(snap).unwrap();
             assert!(
-                hdr.starts_with(b"MRTS\x02\x00\x00\x00"),
-                "not Format v2: {snap:?}"
+                hdr.starts_with(b"MRTS\x01\x00\x00\x00"),
+                "unexpected snapshot header: {snap:?}"
             );
         }
     }
@@ -612,7 +612,7 @@ fn v2_snapshot_matches_no_repo_cache_for_search_and_show() {
         serde_json::to_vec_pretty(&doc).unwrap()
     };
 
-    // 1. `mortis search --json` and `-q` parity (v2 hot-summary hit vs `MORTIS_NO_REPO_CACHE=1`).
+    // 1. `mortis search --json` and `-q` parity (hot-summary snapshot hit vs `MORTIS_NO_REPO_CACHE=1`).
     for query in ["grep", "uncached", "nonexistent-xyz"] {
         let args = [
             "search",

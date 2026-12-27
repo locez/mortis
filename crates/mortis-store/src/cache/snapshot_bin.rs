@@ -1,4 +1,4 @@
-//! Low-level wire primitives for Format v2 `md5-cache` snapshots: fixed header
+//! Low-level wire primitives for columnar binary `md5-cache` snapshots: fixed header
 //! and chunk descriptors, deterministic pure-Rust 64-bit word-wise checksum
 //! (XXH64), little-endian binary reader/writer, and parallel chunk executor.
 
@@ -12,7 +12,7 @@ use super::snapshot::{
 };
 
 pub(super) const MAGIC: &[u8; 4] = b"MRTS";
-pub(super) const SNAPSHOT_VERSION: u32 = 2;
+pub(super) const SNAPSHOT_VERSION: u32 = 1;
 pub(super) const NUM_CHUNKS: usize = 16;
 pub(super) const MAX_CHUNKS: usize = 64;
 pub(super) const HEADER_LEN: usize = 104;
@@ -42,7 +42,7 @@ impl SectionSpan {
     }
 }
 
-/// Validated fixed-size Format v2 header.
+/// Validated fixed-size snapshot header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SnapshotHeader {
     pub(super) chunk_count: u32,
