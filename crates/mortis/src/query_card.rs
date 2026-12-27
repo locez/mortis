@@ -1,6 +1,7 @@
 //! Shared package-card builder and search/slot renderers used by both
 //! `mortis show` and `mortis search`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
@@ -155,13 +156,6 @@ pub(super) fn best_visible_or_first<'a>(
         .or_else(|| repo_pkgs.first().copied())
 }
 
-fn hidden_use_prefixes(vars: &[String]) -> Vec<String> {
-    vars.iter()
-        .filter(|v| !v.is_empty())
-        .map(|v| format!("{}_", v.to_ascii_lowercase()))
-        .collect()
-}
-
 /// Builds a hydrated [`PkgCard`] from VDB, repository, uncached overlay, and
 /// binpkg slices plus optional [`UseDescIndex`] descriptions.
 #[allow(clippy::too_many_arguments)]
@@ -186,7 +180,6 @@ pub(super) fn build_pkg_card(
     };
     let use_expand = split_var("USE_EXPAND");
     let use_expand_hidden = split_var("USE_EXPAND_HIDDEN");
-    let hidden_prefixes = hidden_use_prefixes(&use_expand_hidden);
     let cpn_parsed = cpn.parse().ok();
 
     let installed: Vec<CardInstalled> = vdb_pkgs
@@ -197,7 +190,7 @@ pub(super) fn build_pkg_card(
             slot: v.slot.to_string(),
             repo: v.repo.clone(),
             size: v.size,
-            use_flags: build_vdb_use_flags(v, &hidden_prefixes),
+            use_flags: build_vdb_use_flags(v),
         })
         .collect();
 
@@ -370,6 +363,14 @@ fn non_empty(primary: &str, fallback: Option<&str>) -> String {
     }
 }
 
+fn sort_card_use_flags(flags: &mut [CardUseFlag]) {
+    flags.sort_by(|a, b| {
+        (!a.enabled)
+            .cmp(&(!b.enabled))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 fn build_use_list(
     eff: &EffectiveUse,
     lookup_desc: &impl Fn(&str) -> Option<String>,
@@ -385,29 +386,14 @@ fn build_use_list(
             description: lookup_desc(name),
         })
         .collect();
-    flags.sort_by(|a, b| {
-        (!a.enabled)
-            .cmp(&(!b.enabled))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_card_use_flags(&mut flags);
     flags
 }
 
-fn build_vdb_use_flags(vdb: &VdbPkg, hidden_prefixes: &[String]) -> Vec<CardUseFlag> {
-    let is_hidden = |flag: &str| hidden_prefixes.iter().any(|pfx| flag.starts_with(pfx));
-    let mut names: BTreeSet<&str> = vdb
-        .iuse
-        .iter()
-        .map(|e| e.flag.as_str())
-        .filter(|f| !is_hidden(f))
-        .collect();
+fn build_vdb_use_flags(vdb: &VdbPkg) -> Vec<CardUseFlag> {
+    let mut names: BTreeSet<&str> = vdb.iuse.iter().map(|e| e.flag.as_str()).collect();
     if names.is_empty() {
-        names.extend(
-            vdb.use_enabled
-                .iter()
-                .map(String::as_str)
-                .filter(|f| !is_hidden(f)),
-        );
+        names.extend(vdb.use_enabled.iter().map(String::as_str));
     }
     let mut flags: Vec<CardUseFlag> = names
         .into_iter()
@@ -417,12 +403,106 @@ fn build_vdb_use_flags(vdb: &VdbPkg, hidden_prefixes: &[String]) -> Vec<CardUseF
             ..Default::default()
         })
         .collect();
-    flags.sort_by(|a, b| {
-        (!a.enabled)
-            .cmp(&(!b.enabled))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_card_use_flags(&mut flags);
     flags
+}
+
+fn next_slot_run(s: &str) -> Option<(bool, &str, &str)> {
+    let is_num = s.as_bytes().first()?.is_ascii_digit();
+    let end = s
+        .as_bytes()
+        .iter()
+        .position(|b| b.is_ascii_digit() != is_num)
+        .unwrap_or(s.len());
+    Some((is_num, &s[..end], &s[end..]))
+}
+
+/// Compares slot strings naturally by splitting numeric vs non-numeric runs
+/// (`"2.7" < "3.8" < "3.9" < "3.10" < "3.13" < "3.13t"` and `"0" < "2" < "10"`),
+/// falling back to lexicographic tie-breaking.
+pub(super) fn compare_slots(a: &str, b: &str) -> Ordering {
+    let (mut ra, mut rb) = (a, b);
+    loop {
+        match (next_slot_run(ra), next_slot_run(rb)) {
+            (Some((true, na, ta)), Some((true, nb, tb))) => {
+                let (sa, sb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                match sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb)) {
+                    Ordering::Equal => (ra, rb) = (ta, tb),
+                    ord => return ord,
+                }
+            }
+            (Some((false, sa, ta)), Some((false, sb, tb))) => match sa.cmp(sb) {
+                Ordering::Equal => (ra, rb) = (ta, tb),
+                ord => return ord,
+            },
+            (Some((true, ..)), Some((false, ..))) | (None, Some(_)) => return Ordering::Less,
+            (Some((false, ..)), Some((true, ..))) | (Some(_), None) => return Ordering::Greater,
+            (None, None) => return a.cmp(b),
+        }
+    }
+}
+
+/// Partitioned plain `USE` flags and visible `USE_EXPAND` variable groups.
+pub(super) struct PartitionedUseFlags<'a> {
+    pub(super) plain: Vec<(&'a CardUseFlag, &'a str)>,
+    pub(super) groups: Vec<(String, Vec<(&'a CardUseFlag, &'a str)>)>,
+}
+
+/// Splits `flags` into plain `USE` entries and `USE_EXPAND` variable groups
+/// (`PYTHON_TARGETS`, `ABI_X86`, etc.), stripping the lowercase `<var>_` prefix
+/// from grouped flag labels (longest prefix wins).
+///
+/// Variables listed in `use_expand_hidden` are omitted unless `show_hidden` is
+/// `true` (e.g. under `-v`).
+pub(super) fn partition_use_expand_flags<'a>(
+    flags: &'a [CardUseFlag],
+    use_expand: &[String],
+    use_expand_hidden: &[String],
+    show_hidden: bool,
+) -> PartitionedUseFlags<'a> {
+    let mut prefixes: Vec<(String, String)> = use_expand
+        .iter()
+        .chain(use_expand_hidden.iter())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            (
+                format!("{}_", v.to_ascii_lowercase()),
+                v.to_ascii_uppercase(),
+            )
+        })
+        .collect();
+    prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    prefixes.dedup_by(|a, b| a.0 == b.0);
+    let hidden: HashSet<String> = use_expand_hidden
+        .iter()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_ascii_uppercase())
+        .collect();
+
+    let mut plain = Vec::new();
+    let mut grouped: BTreeMap<&str, Vec<(&'a CardUseFlag, &'a str)>> = BTreeMap::new();
+    for f in flags {
+        if let Some((var, rest)) = prefixes.iter().find_map(|(pfx, var)| {
+            f.name
+                .strip_prefix(pfx.as_str())
+                .filter(|r| !r.is_empty())
+                .map(|r| (var.as_str(), r))
+        }) {
+            if show_hidden || !hidden.contains(var) {
+                grouped.entry(var).or_default().push((f, rest));
+            }
+        } else {
+            plain.push((f, f.name.as_str()));
+        }
+    }
+
+    PartitionedUseFlags {
+        plain,
+        groups: grouped
+            .into_iter()
+            .map(|(var, entries)| (var.to_owned(), entries))
+            .collect(),
+    }
 }
 
 /// Returns plain (uncolored) display text for a USE flag (`flag`, `-flag`, `(flag)`).
@@ -445,6 +525,53 @@ pub(super) fn paint_use_flag(f: &CardUseFlag, label: &str, style: Style) -> Stri
     style.paint(if f.enabled { "31;1" } else { "34;1" }, &text)
 }
 
+/// Renders a space-separated slice of `(flag, display_label)` entries.
+pub(super) fn paint_use_flag_list(entries: &[(&CardUseFlag, &str)], style: Style) -> String {
+    entries
+        .iter()
+        .map(|&(f, label)| paint_use_flag(f, label, style))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const CARD_INDENT: &str = "                   ";
+
+fn write_card_use_lines(
+    out: &mut String,
+    flags: &[CardUseFlag],
+    card: &PkgCard,
+    verbosity: Verbosity,
+    effective_header: bool,
+    style: Style,
+) {
+    let part = partition_use_expand_flags(
+        flags,
+        &card.use_expand,
+        &card.use_expand_hidden,
+        verbosity == Verbosity::Verbose,
+    );
+    let mut eff = effective_header;
+    let mut emit = |label: Option<&str>, entries: &[(&CardUseFlag, &str)]| {
+        let rendered = paint_use_flag_list(entries, style);
+        if std::mem::take(&mut eff) {
+            let hdr = style.paint("1", "Effective USE:");
+            let _ = match label {
+                Some(l) => writeln!(out, "     {hdr} {} {rendered}", style.paint("1", l)),
+                None => writeln!(out, "     {hdr} {rendered}"),
+            };
+        } else {
+            let lbl = style.paint("1", label.unwrap_or("USE:"));
+            let _ = writeln!(out, "{CARD_INDENT}{lbl} {rendered}");
+        }
+    };
+    if !part.plain.is_empty() {
+        emit(None, &part.plain);
+    }
+    for (var, entries) in &part.groups {
+        emit(Some(&format!("{var}:")), entries);
+    }
+}
+
 fn first_line(s: &str) -> Option<&str> {
     s.lines().next().map(str::trim).filter(|l| !l.is_empty())
 }
@@ -453,6 +580,7 @@ fn first_line(s: &str) -> Option<&str> {
 pub(super) fn format_search_detailed_card(
     card: &PkgCard,
     default_repo: &str,
+    verbosity: Verbosity,
     style: Style,
 ) -> String {
     let mut out = String::new();
@@ -499,7 +627,7 @@ pub(super) fn format_search_detailed_card(
         if idx == 0 {
             let _ = write!(out, "     {}    ", style.paint("1", "Installed:"));
         } else {
-            out.push_str("                   ");
+            out.push_str(CARD_INDENT);
         }
         out.push_str(&style.paint("32;1", &inst.version));
         if !inst.slot.is_empty() {
@@ -517,17 +645,7 @@ pub(super) fn format_search_detailed_card(
         }
         out.push('\n');
         if !inst.use_flags.is_empty() {
-            let flags: Vec<String> = inst
-                .use_flags
-                .iter()
-                .map(|f| paint_use_flag(f, &f.name, style))
-                .collect();
-            let _ = writeln!(
-                out,
-                "                   {} {}",
-                style.paint("1", "USE:"),
-                flags.join(" ")
-            );
+            write_card_use_lines(&mut out, &inst.use_flags, card, verbosity, false, style);
         }
     }
 
@@ -541,11 +659,13 @@ pub(super) fn format_search_detailed_card(
             };
             by_slot.entry(key).or_default().push(a);
         }
-        for (idx, (slot, versions)) in by_slot.into_iter().enumerate() {
+        let mut slots: Vec<(&str, Vec<&CardAvailable>)> = by_slot.into_iter().collect();
+        slots.sort_by(|(a, _), (b, _)| compare_slots(a, b));
+        for (idx, (slot, versions)) in slots.into_iter().enumerate() {
             if idx == 0 {
                 let _ = write!(out, "     {}    ", style.paint("1", "Available:"));
             } else {
-                out.push_str("                   ");
+                out.push_str(CARD_INDENT);
             }
             let rendered: Vec<String> = versions
                 .into_iter()
@@ -561,21 +681,7 @@ pub(super) fn format_search_detailed_card(
     }
 
     if card.installed.is_empty() && !card.use_flags.is_empty() {
-        let hidden = hidden_use_prefixes(&card.use_expand_hidden);
-        let flags: Vec<String> = card
-            .use_flags
-            .iter()
-            .filter(|f| !hidden.iter().any(|p| f.name.starts_with(p)))
-            .map(|f| paint_use_flag(f, &f.name, style))
-            .collect();
-        if !flags.is_empty() {
-            let _ = writeln!(
-                out,
-                "     {} {}",
-                style.paint("1", "Effective USE:"),
-                flags.join(" ")
-            );
-        }
+        write_card_use_lines(&mut out, &card.use_flags, card, verbosity, true, style);
     }
     out
 }
@@ -611,8 +717,10 @@ fn format_avail_token(a: &CardAvailable, default_repo: &str, style: Style) -> St
 /// Renders compact multi-slot installed summary:
 /// `3.12.8:3.12 -> 3.12.9 [bin], 3.13.2:3.13 (latest)`.
 pub(super) fn render_slot_upgrades_inline(slots: &[SlotUpgrade], style: Style) -> String {
-    slots
-        .iter()
+    let mut ordered: Vec<&SlotUpgrade> = slots.iter().collect();
+    ordered.sort_by(|a, b| compare_slots(&a.slot, &b.slot));
+    ordered
+        .into_iter()
         .map(|s| {
             let mut item = format!(
                 "{}{}",
@@ -672,7 +780,9 @@ pub(super) fn format_search_json(
                 "upgradable": h.upgradable, "in_world": h.in_world,
             });
             if !h.slots.is_empty() {
-                obj["slots"] = json!(h.slots.iter().map(slot_json).collect::<Vec<_>>());
+                let mut ordered: Vec<&SlotUpgrade> = h.slots.iter().collect();
+                ordered.sort_by(|a, b| compare_slots(&a.slot, &b.slot));
+                obj["slots"] = json!(ordered.into_iter().map(slot_json).collect::<Vec<_>>());
             }
             if let Some(c) = &h.card {
                 obj["homepage"] = json!(c.homepage);
@@ -735,7 +845,12 @@ pub(super) fn format_search(
                 out.push('\n');
             }
             if let Some(card) = &h.card {
-                out.push_str(&format_search_detailed_card(card, default_repo, style));
+                out.push_str(&format_search_detailed_card(
+                    card,
+                    default_repo,
+                    args.verbosity,
+                    style,
+                ));
             } else {
                 render_compact_hit(h, default_repo, style, &mut out);
             }
@@ -832,123 +947,5 @@ fn render_compact_hit(h: &SearchHit, default_repo: &str, style: Style, out: &mut
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PLAIN: Style = Style::new(false);
-
-    #[test]
-    fn formats_detailed_card_ansi_uninstalled_and_multislot_inline() {
-        let mk_flag = |n: &str, enabled, masked| CardUseFlag {
-            name: n.into(),
-            enabled,
-            masked,
-            ..Default::default()
-        };
-        let mk_avail = |v: &str, badge: &'static str, installed, bin: bool| CardAvailable {
-            cpv: format!("sys-apps/ripgrep-{v}"),
-            version: v.into(),
-            slot: "0".into(),
-            base_slot: "0".into(),
-            repo: "gentoo".into(),
-            badge,
-            installed,
-            binpkgs: bin.then(|| "local".into()).into_iter().collect(),
-            ..Default::default()
-        };
-        let mut card = PkgCard {
-            cpn: "sys-apps/ripgrep".into(),
-            repo: "gentoo".into(),
-            in_world: true,
-            description: "Fast grep".into(),
-            homepage: "https://example.invalid".into(),
-            license: "MIT".into(),
-            installed: vec![CardInstalled {
-                cpv: "sys-apps/ripgrep-14.1.1".into(),
-                version: "14.1.1".into(),
-                slot: "0".into(),
-                repo: "gentoo".into(),
-                size: 4 * 1024 * 1024,
-                use_flags: vec![
-                    mk_flag("pcre2", true, false),
-                    mk_flag("debug", false, false),
-                ],
-            }],
-            available: vec![
-                mk_avail("9999", "*", false, false),
-                mk_avail("14.2.0", "~", false, false),
-                mk_avail("14.1.1", " ", true, true),
-            ],
-            use_flags: vec![mk_flag("pcre2", true, false), mk_flag("debug", false, true)],
-            ..Default::default()
-        };
-        let plain = format_search_detailed_card(&card, "gentoo", PLAIN);
-        for s in [
-            "*  sys-apps/ripgrep  [@world]\n",
-            "Installed:    14.1.1:0::gentoo  (4.0 MiB)\n",
-            "USE: pcre2 -debug\n",
-            "Available:    slot 0: *14.1.1 [bin]  ~14.2.0  [M]9999\n",
-        ] {
-            assert!(plain.contains(s), "missing {s:?} in:\n{plain}");
-        }
-        assert!(!plain.contains('\x1b'));
-
-        let ansi = format_search_detailed_card(&card, "gentoo", Style::new(true));
-        for s in [
-            "\x1b[31;1mpcre2\x1b[0m",
-            "\x1b[34;1m-debug\x1b[0m",
-            "\x1b[35;1m[bin]\x1b[0m",
-            "\x1b[36;1m[@world]\x1b[0m",
-        ] {
-            assert!(ansi.contains(s), "{ansi}");
-        }
-
-        card.installed.clear();
-        card.in_world = false;
-        card.repo = "locez".into();
-        let u = format_search_detailed_card(&card, "gentoo", PLAIN);
-        assert!(
-            u.contains("*  sys-apps/ripgrep::locez\n")
-                && u.contains("Effective USE: pcre2 (-debug)\n"),
-            "{u}"
-        );
-
-        let slots = [
-            SlotUpgrade {
-                slot: "3.12".into(),
-                installed: "3.12.8".into(),
-                available: Some("3.12.9".into()),
-                upgradable: true,
-                has_binpkg: true,
-            },
-            SlotUpgrade {
-                slot: "3.13".into(),
-                installed: "3.13.2".into(),
-                available: Some("3.13.2".into()),
-                upgradable: false,
-                has_binpkg: false,
-            },
-        ];
-        assert_eq!(
-            render_slot_upgrades_inline(&slots, PLAIN),
-            "3.12.8:3.12 -> 3.12.9 [bin], 3.13.2:3.13 (latest)"
-        );
-
-        for (raw, want) in [
-            ("sys-apps/ripgrep", Some("sys-apps/ripgrep")),
-            ("dev-lang/python:3.12", Some("dev-lang/python")),
-            (
-                "app-portage/mortis-bin::locez",
-                Some("app-portage/mortis-bin"),
-            ),
-            (
-                ">=sys-apps/ripgrep-14.0:0/0=[pcre2]",
-                Some("sys-apps/ripgrep"),
-            ),
-            ("=sys-apps/ripgrep-14.1*", Some("sys-apps/ripgrep")),
-            ("@world", None),
-        ] {
-            assert_eq!(extract_atom_cpn(raw).as_deref(), want, "{raw}");
-        }
-    }
-}
+#[path = "query_card_tests.rs"]
+mod tests;

@@ -1,7 +1,6 @@
 //! Instant `mortis show <pkg>` package card (VDB + repos + binpkgs +
 //! `UseEvaluator`, no SAT solve).
 
-use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 
 use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
@@ -13,7 +12,10 @@ use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbPkg, load_vdb};
 use serde_json::{Value, json};
 
-use super::card::{CardUseFlag, PkgCard, build_pkg_card, paint_use_flag, plain_use_flag_text};
+use super::card::{
+    CardUseFlag, PkgCard, build_pkg_card, paint_use_flag, paint_use_flag_list,
+    partition_use_expand_flags, plain_use_flag_text,
+};
 use crate::args::{ShowArgs, Verbosity};
 use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts;
@@ -529,39 +531,13 @@ fn format_show(card: &PkgCard, arch: Option<&str>, verbosity: Verbosity, style: 
 }
 
 fn render_show_use_flags(card: &PkgCard, verbosity: Verbosity, style: Style, out: &mut String) {
-    let mut prefixes: Vec<(String, String)> = card
-        .use_expand
-        .iter()
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            (
-                format!("{}_", v.to_ascii_lowercase()),
-                v.to_ascii_uppercase(),
-            )
-        })
-        .collect();
-    prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-    let hidden: HashSet<String> = card
-        .use_expand_hidden
-        .iter()
-        .map(|v| v.to_ascii_uppercase())
-        .collect();
-
-    let mut plain: Vec<(&CardUseFlag, &str)> = Vec::new();
-    let mut groups: BTreeMap<&str, Vec<(&CardUseFlag, &str)>> = BTreeMap::new();
-    for f in &card.use_flags {
-        if let Some((_, var, rest)) = prefixes.iter().find_map(|(pfx, var)| {
-            f.name
-                .strip_prefix(pfx.as_str())
-                .map(|r| (pfx, var.as_str(), r))
-        }) {
-            groups.entry(var).or_default().push((f, rest));
-        } else {
-            plain.push((f, f.name.as_str()));
-        }
-    }
-
     let verbose = verbosity == Verbosity::Verbose;
+    let part = partition_use_expand_flags(
+        &card.use_flags,
+        &card.use_expand,
+        &card.use_expand_hidden,
+        verbose,
+    );
     let render_group =
         |header: &str, inline_pad: &str, entries: &[(&CardUseFlag, &str)], out: &mut String| {
             if verbose && entries.iter().any(|(f, _)| f.description.is_some()) {
@@ -582,26 +558,19 @@ fn render_show_use_flags(card: &PkgCard, verbosity: Verbosity, style: Style, out
                     }
                 }
             } else {
-                let rendered: Vec<String> = entries
-                    .iter()
-                    .map(|&(f, label)| paint_use_flag(f, label, style))
-                    .collect();
                 out.push_str(&format!(
                     "  {}{inline_pad}{}\n",
                     style.paint("1", header),
-                    rendered.join(" ")
+                    paint_use_flag_list(entries, style)
                 ));
             }
         };
 
-    if !plain.is_empty() {
-        render_group("USE:", "          ", &plain, out);
+    if !part.plain.is_empty() {
+        render_group("USE:", "          ", &part.plain, out);
     }
-    for (var, entries) in groups {
-        if !verbose && hidden.contains(var) {
-            continue;
-        }
-        render_group(&format!("{var}:"), "  ", &entries, out);
+    for (var, entries) in &part.groups {
+        render_group(&format!("{var}:"), "  ", entries, out);
     }
 }
 

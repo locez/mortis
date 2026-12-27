@@ -530,6 +530,19 @@ fn search_auto_expand_vs_compact_multislot_cards_colors_and_json() {
         uninst_ansi.contains("\x1b[34;1m(-debug)\x1b[0m"),
         "{uninst_ansi}"
     );
+    assert!(
+        uninst_ansi.contains("\x1b[1mPYTHON_TARGETS:\x1b[0m"),
+        "{uninst_ansi}"
+    );
+    assert!(
+        uninst_ansi.contains("\x1b[31;1mpython3_12\x1b[0m"),
+        "{uninst_ansi}"
+    );
+    assert!(
+        uninst_ansi.contains("\x1b[34;1m-python3_13\x1b[0m"),
+        "{uninst_ansi}"
+    );
+    assert!(!uninst_ansi.contains("python_targets_"), "{uninst_ansi}");
 
     //    `NO_COLOR=1` and `TERM=dumb` emit zero ANSI escapes.
     for env_pair in [("NO_COLOR", "1"), ("TERM", "dumb")] {
@@ -660,4 +673,149 @@ fn show_verbose_displays_aligned_use_descriptions_and_json_includes_them() {
     );
     let debug = flags.iter().find(|f| f["name"] == "debug").unwrap();
     assert_eq!(debug["description"], "Enable extra debug codepaths");
+}
+
+#[test]
+fn search_detailed_card_natural_slot_order_and_use_expand_grouping() {
+    let fx = EixFixture::new("card-ux");
+    let root = &fx.0;
+    let repo_main = root.join("repos/gentoo");
+
+    // Enable both visible (`PYTHON_TARGETS`) and hidden (`ABI_MIPS`) USE_EXPAND vars.
+    fs::write(
+        root.join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nUSE=\"pcre2 wayland ssl\"\nUSE_EXPAND=\"PYTHON_TARGETS ABI_MIPS\"\nUSE_EXPAND_HIDDEN=\"ABI_MIPS\"\nPYTHON_TARGETS=\"python3_12\"\n",
+    )
+    .unwrap();
+
+    // Add slots 3.8, 3.9, 3.10, and 3.13t to `dev-lang/python` so ASCII sorting
+    // would wrongly place `3.10` / `3.13t` before `3.8` and `3.9`.
+    for (pf, slot, kws) in [
+        ("python-3.8.20", "3.8/3.8", "amd64"),
+        ("python-3.9.20", "3.9/3.9", "amd64"),
+        ("python-3.10.16", "3.10/3.10", "amd64"),
+        ("python-3.13.2_p1", "3.13t/3.13t", "~amd64"),
+    ] {
+        write_cache(
+            &repo_main,
+            "dev-lang",
+            pf,
+            slot,
+            kws,
+            "+ssl +gdbm debug",
+            "Interpreted interactive object-oriented programming language",
+            "https://www.python.org/",
+            "PSF-2",
+        );
+    }
+    write_vdb(
+        root,
+        "dev-lang",
+        "python-3.9.20",
+        "3.9/3.9",
+        "gentoo",
+        "+ssl +gdbm debug",
+        "ssl",
+        "Interpreted interactive object-oriented programming language",
+        85 * 1024 * 1024,
+    );
+
+    // Add an installed package carrying plain USE + `PYTHON_TARGETS` + hidden `ABI_MIPS`.
+    write_cache(
+        &repo_main,
+        "dev-python",
+        "demo-1.0",
+        "0",
+        "amd64",
+        "+ssl debug python_targets_python3_12 python_targets_python3_13 abi_mips_n32",
+        "Python demo package",
+        "https://example.invalid/demo",
+        "MIT",
+    );
+    write_vdb(
+        root,
+        "dev-python",
+        "demo-1.0",
+        "0",
+        "gentoo",
+        "+ssl debug python_targets_python3_12 python_targets_python3_13 abi_mips_n32",
+        "ssl python_targets_python3_12 abi_mips_n32",
+        "Python demo package",
+        2 * 1024 * 1024,
+    );
+
+    // 1. Natural slot sorting in `mortis -I -e python` detailed card (`3.8 < 3.9 < 3.10 < 3.12 < 3.13 < 3.13t`).
+    let py = fx.run_env(&["-I", "-e", "python"], &[("NO_COLOR", "1")]);
+    assert_eq!(py.status.code(), Some(0));
+    assert!(
+        !py.stdout.contains(&0x1b),
+        "unexpected ANSI under NO_COLOR=1"
+    );
+    let py_text = String::from_utf8_lossy(&py.stdout);
+    let slot_lines: Vec<&str> = py_text.lines().filter(|l| l.contains("slot ")).collect();
+    assert_eq!(
+        slot_lines,
+        [
+            "     Available:    slot 3.8: 3.8.20",
+            "                   slot 3.9: *3.9.20",
+            "                   slot 3.10: 3.10.16",
+            "                   slot 3.12: *3.12.8  3.12.9 [bin]",
+            "                   slot 3.13: *3.13.2  ~3.13.3  [M]3.13.9999",
+            "                   slot 3.13t: ~3.13.2_p1",
+        ],
+        "unexpected slot order:\n{py_text}"
+    );
+    let py_compact = fx.run_env(&["-I", "-e", "--compact", "python"], &[("NO_COLOR", "1")]);
+    assert_eq!(py_compact.status.code(), Some(0));
+    let py_compact_text = String::from_utf8_lossy(&py_compact.stdout);
+    assert!(
+        py_compact_text.contains("installed: 3.9.20:3.9, 3.12.8:3.12, 3.13.2:3.13"),
+        "{py_compact_text}"
+    );
+
+    // 2. Installed `mortis -I demo` groups `PYTHON_TARGETS:`, hides `ABI_MIPS:` in Normal mode,
+    //    and emits zero ANSI under `NO_COLOR=1`.
+    let demo_norm = fx.run_env(&["-I", "demo"], &[("NO_COLOR", "1")]);
+    assert_eq!(demo_norm.status.code(), Some(0));
+    assert!(
+        !demo_norm.stdout.contains(&0x1b),
+        "unexpected ANSI under NO_COLOR=1"
+    );
+    let dn_text = String::from_utf8_lossy(&demo_norm.stdout);
+    assert!(
+        dn_text.contains(
+            "                   USE: ssl -debug\n                   PYTHON_TARGETS: python3_12 -python3_13\n"
+        ),
+        "{dn_text}"
+    );
+    assert!(!dn_text.contains("python_targets_"), "{dn_text}");
+    assert!(!dn_text.contains("ABI_MIPS:"), "{dn_text}");
+    assert!(!dn_text.contains("abi_mips_"), "{dn_text}");
+
+    // 3. Verbose `mortis -I -v demo` reveals `USE_EXPAND_HIDDEN` (`ABI_MIPS:`).
+    let demo_verb = fx.run_env(&["-I", "-v", "demo"], &[("NO_COLOR", "1")]);
+    assert_eq!(demo_verb.status.code(), Some(0));
+    assert!(!demo_verb.stdout.contains(&0x1b));
+    let dv_text = String::from_utf8_lossy(&demo_verb.stdout);
+    assert!(
+        dv_text.contains("                   ABI_MIPS: n32\n"),
+        "{dv_text}"
+    );
+    assert!(
+        dv_text.contains("                   PYTHON_TARGETS: python3_12 -python3_13\n"),
+        "{dv_text}"
+    );
+
+    // 4. Uninstalled `Effective USE:` also groups `PYTHON_TARGETS:` cleanly under `NO_COLOR=1`.
+    let uninst = fx.run_env(&["search", "-e", "uninstalled-tool"], &[("NO_COLOR", "1")]);
+    assert_eq!(uninst.status.code(), Some(0));
+    assert!(!uninst.stdout.contains(&0x1b));
+    let u_text = String::from_utf8_lossy(&uninst.stdout);
+    assert!(
+        u_text.contains(
+            "     Effective USE: wayland (-debug)\n                   PYTHON_TARGETS: python3_12 -python3_13\n"
+        ),
+        "{u_text}"
+    );
+    assert!(!u_text.contains("python_targets_"), "{u_text}");
 }
