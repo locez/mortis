@@ -22,6 +22,7 @@ mod prompt;
 mod prune_out;
 mod query;
 mod resolve_out;
+mod resolve_tree;
 mod resume;
 mod spinner;
 mod startup;
@@ -238,7 +239,7 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
     if !plan.is_resolved() {
         resolve_out::append_autounmask_hint(&mut plan);
     }
-    resolve_out::render(&plan, args.json, args.verbosity, args.color)?;
+    resolve_out::render(&plan, args.json, args.verbosity, args.tree, args.color)?;
     Ok(if plan.is_resolved() { 0 } else { 1 })
 }
 
@@ -343,7 +344,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             if !plan.is_resolved() {
                 match args.output {
                     Output::Human => {
-                        resolve_out::render(&plan, false, args.verbosity, args.color)?;
+                        resolve_out::render(&plan, false, args.verbosity, false, args.color)?;
                     }
                     Output::Json => {
                         let msg = plan.conflict.as_ref().map_or_else(

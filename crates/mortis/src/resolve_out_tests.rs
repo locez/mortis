@@ -353,6 +353,7 @@ fn unified_dry_run_renders_inline_barrier_tags_and_barrier_summary() {
         &report,
         CommandKind::Upgrade,
         Verbosity::Normal,
+        false,
         PLAIN,
     );
     assert!(
@@ -367,11 +368,38 @@ fn unified_dry_run_renders_inline_barrier_tags_and_barrier_summary() {
         dry.contains("mortis upgrade (dry-run): 3 actions planned, 1 merge-wait barrier (14 ms)"),
         "{dry}"
     );
-    let dry_ansi = format_plan_dry_run(&plan, &report, CommandKind::Weave, Verbosity::Normal, ANSI);
+    let dry_ansi = format_plan_dry_run(
+        &plan,
+        &report,
+        CommandKind::Weave,
+        Verbosity::Normal,
+        false,
+        ANSI,
+    );
     assert!(
         dry_ansi.contains("\x1b[33;1m[barrier]\x1b[0m"),
         "{dry_ansi}"
     );
+
+    // Tree dry-run preserves inline [barrier] tags and dry-run summary.
+    let dry_tree = format_plan_dry_run(
+        &plan,
+        &report,
+        CommandKind::Upgrade,
+        Verbosity::Normal,
+        true,
+        PLAIN,
+    );
+    assert!(
+        dry_tree.contains("[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] [barrier]"),
+        "{dry_tree}"
+    );
+    assert!(
+        dry_tree
+            .contains("mortis upgrade (dry-run): 3 actions planned, 1 merge-wait barrier (14 ms)"),
+        "{dry_tree}"
+    );
+    assert!(!dry_tree.contains('\x1b'), "{dry_tree}");
 }
 
 #[test]
@@ -476,4 +504,287 @@ fn renders_empty_plan_conflict_highlights_and_deduplicated_config_fixes() {
     ] {
         assert!(colored.contains(needle), "missing {needle:?} in {colored}");
     }
+}
+
+fn tree_action(
+    cpv: &str,
+    in_world: bool,
+    use_flags: Vec<UseFlagState>,
+    deps: Vec<mortis_plan::PlannedDep>,
+) -> PlannedAction {
+    PlannedAction {
+        kind: ActionKind::Ebuild,
+        change: ChangeKind::New,
+        cpv: cpv.into(),
+        old_cpv: None,
+        old_repo: None,
+        slot: "0".into(),
+        subslot: None,
+        repo: Some("gentoo".into()),
+        binhost: None,
+        is_remote_binpkg: false,
+        build_id: None,
+        use_flags,
+        download_size: 0,
+        keyword_tag: None,
+        in_world,
+        in_system: false,
+        defined_phases: Vec::new(),
+        ebuild_path: None,
+        deps,
+    }
+}
+
+fn dep(target_index: usize, kind: mortis_plan::DepEdgeKind) -> mortis_plan::PlannedDep {
+    mortis_plan::PlannedDep {
+        target_index,
+        kind,
+        satisfied_by_vdb: false,
+    }
+}
+
+fn plan_with_actions(actions: Vec<PlannedAction>) -> ResolvePlan {
+    ResolvePlan {
+        schema_version: SCHEMA_VERSION,
+        status: ResolveStatus::Resolved,
+        actions,
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+        conflict: None,
+        stats: ResolveStats {
+            load_ms: 10,
+            solve_ms: 20,
+            order_ms: 5,
+            vdb_pkgs: 42,
+            repo_pkgs: 1000,
+        },
+        skipped_updates: Vec::new(),
+        rebuild_causes: Vec::new(),
+        use_expand: Vec::new(),
+        use_expand_hidden: Vec::new(),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
+    }
+}
+
+#[test]
+fn tree_view_renders_multilevel_badges_verbosity_notices_and_ansi() {
+    use mortis_plan::DepEdgeKind;
+
+    let mut plan = sample_plan();
+    // Build a 3-level tree:
+    //   openssl (root, in_world) -> curl (RDEPEND) -> gamma (DEPEND)
+    //   old-0.9 (uninstall root, non-world)
+    let mut gamma = tree_action("dev-libs/gamma-1.0", false, vec![flag("pic", true)], vec![]);
+    gamma.keyword_tag = Some(KeywordTag::MissingKeyword);
+    gamma.download_size = 512 * 1024;
+    plan.actions.push(gamma); // index 3
+    plan.actions[0].deps = vec![dep(1, DepEdgeKind::Rdepend)];
+    plan.actions[1].deps = vec![dep(3, DepEdgeKind::Depend)];
+
+    // Verbose (-v): full USE + USE_EXPAND, badges, keyword tags, notices, Total, full timing.
+    let verbose = resolve_tree::format_plan_tree(&plan, Verbosity::Verbose, PLAIN);
+    assert!(!verbose.contains('\x1b'), "{verbose}");
+    assert!(
+        verbose.contains("!!! overlay foo missing md5-cache"),
+        "{verbose}"
+    );
+    assert!(
+        verbose.contains("[blocks  b   ] !<dev-libs/old-1"),
+        "{verbose}"
+    );
+    assert!(
+        verbose.contains(
+            "[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] \
+             USE=\"asm +quic* +zstd%* (-sslv3)\" ABI_X86=\"64 -32\" L10N=\"zh-CN -ach\" 2.0 MiB\n\
+             [binary  rR #] └─ net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] (RDEPEND) \
+             USE=\"http2 -ldap\" 1.0 MiB\n\
+             [ebuild  N  *]    └─ dev-libs/gamma-1.0:0::gentoo (DEPEND) USE=\"pic\" 512.0 KiB\n\
+             [uninstall   ] dev-libs/old-0.9:0\n"
+        ),
+        "unexpected verbose tree:\n{verbose}"
+    );
+    assert!(
+        verbose.contains("The following packages are causing rebuilds:"),
+        "{verbose}"
+    );
+    assert!(
+        verbose.contains("The following update has been skipped due to unsatisfied dependencies:"),
+        "{verbose}"
+    );
+    assert!(
+        verbose.contains("Total: 4 packages (1 upgrade, 1 new, 1 slot rebuild, 1 uninstall; 1 binary, 2 ebuild), Size of downloads: 3.5 MiB"),
+        "{verbose}"
+    );
+    assert!(
+        verbose.contains(
+            "Resolved in 180 ms (load: 120 ms, solve: 45 ms, order: 15 ms; 1373 VDB, 33590 repo)"
+        ),
+        "{verbose}"
+    );
+
+    // Normal: diff-only USE flags, short timing, edge kinds kept.
+    let normal = resolve_tree::format_plan_tree(&plan, Verbosity::Normal, PLAIN);
+    assert!(!normal.contains('\x1b'), "{normal}");
+    assert!(
+        normal.contains(
+            "[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] USE=\"+quic* +zstd%*\" 2.0 MiB\n\
+             [binary  rR #] └─ net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] (RDEPEND) 1.0 MiB\n\
+             [ebuild  N  *]    └─ dev-libs/gamma-1.0:0::gentoo (DEPEND) 512.0 KiB\n"
+        ),
+        "unexpected normal tree:\n{normal}"
+    );
+    assert!(normal.contains("Resolved in 180 ms\n"), "{normal}");
+    assert!(!normal.contains("load: 120 ms"), "{normal}");
+
+    // Quiet (-q): no USE flags, no edge-kind annotations, no timing line.
+    let quiet = resolve_tree::format_plan_tree(&plan, Verbosity::Quiet, PLAIN);
+    assert!(!quiet.contains('\x1b'), "{quiet}");
+    assert!(!quiet.contains("USE="), "{quiet}");
+    assert!(!quiet.contains("(RDEPEND)"), "{quiet}");
+    assert!(!quiet.contains("Resolved in "), "{quiet}");
+    assert!(
+        quiet.contains(
+            "[ebuild  U  ~] dev-libs/openssl-3.4.0:0/3::gentoo [3.3.2] 2.0 MiB\n\
+             [binary  rR #] └─ net-misc/curl-8.11.0-2:0::binhost [8.11.0::gentoo] 1.0 MiB\n\
+             [ebuild  N  *]    └─ dev-libs/gamma-1.0:0::gentoo 512.0 KiB\n"
+        ),
+        "unexpected quiet tree:\n{quiet}"
+    );
+
+    // ANSI colors badges, CPVs, slots, repos, USE flags, and dim tree connectors.
+    let colored = resolve_tree::format_plan_tree(&plan, Verbosity::Verbose, ANSI);
+    for needle in [
+        "\x1b[36;1mdev-libs/openssl-3.4.0\x1b[0m",
+        "\x1b[2m└─ \x1b[0m",
+        "\x1b[2m(RDEPEND)\x1b[0m",
+        "\x1b[31;1m*\x1b[0m",
+        "\x1b[32;1m+quic*\x1b[0m",
+    ] {
+        assert!(colored.contains(needle), "missing {needle:?} in {colored}");
+    }
+}
+
+#[test]
+fn tree_view_deduplicates_diamonds_and_handles_cycles_and_empty_plan() {
+    use mortis_plan::DepEdgeKind;
+
+    // 1. Diamond with a subtree under the shared node:
+    //    app -> left (RDEPEND), app -> right (DEPEND)
+    //    left -> shared (DEPEND), right -> shared (RDEPEND)
+    //    shared -> leaf (BDEPEND)
+    let mut shared = tree_action(
+        "dev-libs/shared-1.0",
+        false,
+        vec![flag("ssl", true)],
+        vec![dep(0, DepEdgeKind::Bdepend)],
+    );
+    shared.download_size = 1024 * 1024;
+    let diamond = plan_with_actions(vec![
+        tree_action("dev-libs/leaf-1.0", false, vec![], vec![]), // 0
+        shared,                                                  // 1
+        tree_action(
+            "dev-libs/left-1.0",
+            false,
+            vec![],
+            vec![dep(1, DepEdgeKind::Depend)],
+        ), // 2
+        tree_action(
+            "dev-libs/right-1.0",
+            false,
+            vec![],
+            vec![dep(1, DepEdgeKind::Rdepend)],
+        ), // 3
+        tree_action(
+            "app-misc/app-1.0",
+            true,
+            vec![],
+            vec![
+                dep(2, DepEdgeKind::Rdepend),
+                dep(3, DepEdgeKind::Depend),
+                // Duplicate edge kind to the same child must be collapsed.
+                dep(3, DepEdgeKind::Rdepend),
+            ],
+        ), // 4
+    ]);
+    let d_out = resolve_tree::format_plan_tree(&diamond, Verbosity::Verbose, PLAIN);
+    assert!(!d_out.contains('\x1b'), "{d_out}");
+    assert!(
+        d_out.contains(
+            "[ebuild  N   ] app-misc/app-1.0:0::gentoo\n\
+             [ebuild  N   ] ├─ dev-libs/left-1.0:0::gentoo (RDEPEND)\n\
+             [ebuild  N   ] │  └─ dev-libs/shared-1.0:0::gentoo (DEPEND) USE=\"ssl\" 1.0 MiB\n\
+             [ebuild  N   ] │     └─ dev-libs/leaf-1.0:0::gentoo (BDEPEND)\n\
+             [ebuild  N   ] └─ dev-libs/right-1.0:0::gentoo (DEPEND)\n\
+             [ebuild  N   ]    └─ dev-libs/shared-1.0:0::gentoo (RDEPEND) [already shown]\n"
+        ),
+        "unexpected diamond tree:\n{d_out}"
+    );
+    assert_eq!(
+        d_out.matches("dev-libs/leaf-1.0").count(),
+        1,
+        "shared subtree must not be duplicated:\n{d_out}"
+    );
+
+    // 2. Cycles: reachable cycle + self-loop + disconnected 2-node cycle.
+    let cyclic = plan_with_actions(vec![
+        tree_action(
+            "app-misc/root-1.0",
+            true,
+            vec![],
+            vec![
+                dep(0, DepEdgeKind::Depend),  // self-loop ignored
+                dep(1, DepEdgeKind::Rdepend), // enters cycle a <-> b
+            ],
+        ), // 0
+        tree_action(
+            "dev-libs/a-1.0",
+            false,
+            vec![],
+            vec![dep(2, DepEdgeKind::Depend)],
+        ), // 1
+        tree_action(
+            "dev-libs/b-1.0",
+            false,
+            vec![],
+            vec![dep(1, DepEdgeKind::Rdepend)],
+        ), // 2
+        tree_action(
+            "dev-libs/iso-x-1.0",
+            false,
+            vec![],
+            vec![dep(4, DepEdgeKind::Depend)],
+        ), // 3
+        tree_action(
+            "dev-libs/iso-y-1.0",
+            false,
+            vec![],
+            vec![dep(3, DepEdgeKind::Rdepend)],
+        ), // 4
+    ]);
+    let c_out = resolve_tree::format_plan_tree(&cyclic, Verbosity::Normal, PLAIN);
+    assert!(!c_out.contains('\x1b'), "{c_out}");
+    for expected in [
+        "[ebuild  N   ] app-misc/root-1.0:0::gentoo",
+        "[ebuild  N   ] └─ dev-libs/a-1.0:0::gentoo (RDEPEND)",
+        "[ebuild  N   ]    └─ dev-libs/b-1.0:0::gentoo (DEPEND)",
+        "[ebuild  N   ]       └─ dev-libs/a-1.0:0::gentoo (RDEPEND) [cycle]",
+        "[ebuild  N   ] dev-libs/iso-x-1.0:0::gentoo",
+        "[ebuild  N   ] └─ dev-libs/iso-y-1.0:0::gentoo (DEPEND)",
+        "[ebuild  N   ]    └─ dev-libs/iso-x-1.0:0::gentoo (RDEPEND) [cycle]",
+        "Total: 5 packages",
+    ] {
+        assert!(
+            c_out.contains(expected),
+            "missing {expected:?} in:\n{c_out}"
+        );
+    }
+    let c_ansi = resolve_tree::format_plan_tree(&cyclic, Verbosity::Normal, ANSI);
+    assert!(c_ansi.contains("\x1b[33;1m[cycle]\x1b[0m"), "{c_ansi}");
+
+    // 3. Empty plan in tree mode.
+    let empty = plan_with_actions(Vec::new());
+    let e_out = resolve_tree::format_plan_tree(&empty, Verbosity::Normal, PLAIN);
+    assert!(e_out.starts_with("Nothing to merge.\n"), "{e_out}");
+    assert!(!e_out.contains('\x1b'), "{e_out}");
 }

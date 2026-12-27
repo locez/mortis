@@ -16,13 +16,15 @@ use mortis_plan::{
 
 use crate::args::{CommandKind, Verbosity};
 use crate::output::{ColorChoice, Style, human_bytes};
+use crate::resolve_tree;
 
-/// Prints `plan` in JSON (stdout) or human `-pv` format (stdout + conflict
-/// details on stderr).
+/// Prints `plan` in JSON (stdout) or human `-pv` / `-pvt` format (stdout +
+/// conflict details on stderr).
 pub(crate) fn render(
     plan: &ResolvePlan,
     json: bool,
     verbosity: Verbosity,
+    tree: bool,
     color: ColorChoice,
 ) -> Result<(), String> {
     if json {
@@ -38,7 +40,11 @@ pub(crate) fn render(
     }
     let style = Style::for_stdout(color);
     let mut out = io::stdout().lock();
-    let _ = write!(out, "{}", format_plan_with(plan, verbosity, style));
+    let _ = write!(
+        out,
+        "{}",
+        format_plan_inner(plan, None, verbosity, tree, style)
+    );
     Ok(())
 }
 
@@ -49,6 +55,7 @@ pub(crate) fn render_dry_run(
     report: &ExecReport,
     invoked_as: CommandKind,
     verbosity: Verbosity,
+    tree: bool,
     color: ColorChoice,
 ) -> Result<(), String> {
     let style = Style::for_stdout(color);
@@ -56,14 +63,14 @@ pub(crate) fn render_dry_run(
     let _ = write!(
         out,
         "{}",
-        format_plan_dry_run(plan, report, invoked_as, verbosity, style)
+        format_plan_dry_run(plan, report, invoked_as, verbosity, tree, style)
     );
     Ok(())
 }
 
-/// Formats a resolved plan in `-pv`-style text using `verbosity` (shared with `prompt`).
+/// Formats a resolved plan in flat `-pv`-style text using `verbosity` (shared with `prompt`).
 pub(crate) fn format_plan_with(plan: &ResolvePlan, verbosity: Verbosity, style: Style) -> String {
-    format_plan_inner(plan, None, verbosity, style)
+    format_plan_inner(plan, None, verbosity, false, style)
 }
 
 /// Formats a unified `weave --dry-run` plan with inline `[barrier]` tags and a
@@ -73,15 +80,25 @@ pub(crate) fn format_plan_dry_run(
     report: &ExecReport,
     invoked_as: CommandKind,
     verbosity: Verbosity,
+    tree: bool,
     style: Style,
 ) -> String {
-    format_plan_inner(plan, Some((report, invoked_as)), verbosity, style)
+    format_plan_inner(plan, Some((report, invoked_as)), verbosity, tree, style)
 }
 
-fn format_plan_inner(
+pub(crate) fn action_kind_tag(kind: ActionKind) -> u8 {
+    match kind {
+        ActionKind::Ebuild => 0,
+        ActionKind::Binpkg => 1,
+        ActionKind::Uninstall => 2,
+    }
+}
+
+pub(crate) fn format_plan_inner(
     plan: &ResolvePlan,
     dry_run: Option<(&ExecReport, CommandKind)>,
     verbosity: Verbosity,
+    tree: bool,
     style: Style,
 ) -> String {
     let mut buf = String::new();
@@ -100,17 +117,12 @@ fn format_plan_inner(
         }
         return buf;
     }
-    let kind_tag = |k: ActionKind| match k {
-        ActionKind::Ebuild => 0u8,
-        ActionKind::Binpkg => 1u8,
-        ActionKind::Uninstall => 2u8,
-    };
     let barrier_keys: HashSet<(&str, u8)> = dry_run
         .map(|(rep, _)| {
             rep.items
                 .iter()
                 .filter(|i| i.barrier)
-                .map(|i| (i.cpv.as_str(), kind_tag(i.kind)))
+                .map(|i| (i.cpv.as_str(), action_kind_tag(i.kind)))
                 .collect()
         })
         .unwrap_or_default();
@@ -119,10 +131,14 @@ fn format_plan_inner(
         buf.push_str(&format_blocker(b, style));
         buf.push('\n');
     }
-    for a in &plan.actions {
-        let is_barrier = barrier_keys.contains(&(a.cpv.as_str(), kind_tag(a.kind)));
-        buf.push_str(&format_action(a, &expand, is_barrier, verbosity, style));
-        buf.push('\n');
+    if tree {
+        resolve_tree::write_action_tree(&mut buf, plan, &expand, &barrier_keys, verbosity, style);
+    } else {
+        for a in &plan.actions {
+            let is_barrier = barrier_keys.contains(&(a.cpv.as_str(), action_kind_tag(a.kind)));
+            buf.push_str(&format_action(a, &expand, is_barrier, verbosity, style));
+            buf.push('\n');
+        }
     }
     append_notices(&mut buf, plan, style);
     if !buf.ends_with("\n\n") {
@@ -185,7 +201,7 @@ fn append_notices(buf: &mut String, plan: &ResolvePlan, style: Style) {
 }
 
 /// Precomputed `USE_EXPAND` prefixes (longest first) and hidden set.
-struct ExpandLayout {
+pub(crate) struct ExpandLayout {
     /// `(lowercase_prefix_with_underscore, UPPERCASE_VAR_NAME)`.
     prefixes: Vec<(String, String)>,
     /// Uppercased `USE_EXPAND_HIDDEN` variable names.
@@ -258,7 +274,7 @@ fn format_change(change: ChangeKind, style: Style) -> String {
     }
 }
 
-fn action_badge(a: &PlannedAction, style: Style) -> String {
+pub(crate) fn action_badge(a: &PlannedAction, style: Style) -> String {
     let color = pkg_color(a);
     if a.kind == ActionKind::Uninstall {
         return format!("[{}]", style.paint(color, "uninstall   "));
@@ -314,19 +330,14 @@ fn format_old_ref(a: &PlannedAction) -> Option<String> {
     })
 }
 
-fn format_action(
-    a: &PlannedAction,
-    expand: &ExpandLayout,
-    is_barrier: bool,
-    verbosity: Verbosity,
-    style: Style,
-) -> String {
-    let badge = action_badge(a, style);
+/// Formats an action's colored CPV (with optional `-build_id`), `:slot[/subslot]`,
+/// `::repo`, and `[old_ver]` reference (shared with [`crate::resolve_tree`]).
+pub(crate) fn format_action_identity(a: &PlannedAction, style: Style) -> String {
     let mut name = a.cpv.clone();
     if let Some(bid) = a.build_id {
         name.push_str(&format!("-{bid}"));
     }
-    let mut line = format!("{badge} {}", style.paint(pkg_color(a), &name));
+    let mut line = style.paint(pkg_color(a), &name);
     if !a.slot.is_empty() {
         let mut slot_str = format!(":{}", a.slot);
         if let Some(sub) = &a.subslot {
@@ -341,18 +352,45 @@ fn format_action(
     if let Some(old_ref) = format_old_ref(a) {
         line.push_str(&format!(" [{}]", style.paint("34;1", &old_ref)));
     }
+    line
+}
+
+/// Formats an action's trailing `[barrier]` tag, grouped USE flags, and
+/// download size (prefixed with spaces when non-empty; shared with
+/// [`crate::resolve_tree`]).
+pub(crate) fn format_action_tail(
+    a: &PlannedAction,
+    expand: &ExpandLayout,
+    is_barrier: bool,
+    verbosity: Verbosity,
+    style: Style,
+) -> String {
+    let mut tail = String::new();
     if is_barrier {
-        line.push_str(&format!(" {}", style.paint("33;1", "[barrier]")));
+        tail.push_str(&format!(" {}", style.paint("33;1", "[barrier]")));
     }
     let use_str = format_use_groups_with(&a.use_flags, expand, verbosity, style);
     if !use_str.is_empty() {
-        line.push(' ');
-        line.push_str(&use_str);
+        tail.push(' ');
+        tail.push_str(&use_str);
     }
     if a.download_size > 0 {
-        line.push_str(&format!(" {}", human_bytes(a.download_size)));
+        tail.push_str(&format!(" {}", human_bytes(a.download_size)));
     }
-    line
+    tail
+}
+
+fn format_action(
+    a: &PlannedAction,
+    expand: &ExpandLayout,
+    is_barrier: bool,
+    verbosity: Verbosity,
+    style: Style,
+) -> String {
+    let badge = action_badge(a, style);
+    let identity = format_action_identity(a, style);
+    let tail = format_action_tail(a, expand, is_barrier, verbosity, style);
+    format!("{badge} {identity}{tail}")
 }
 
 #[cfg(test)]

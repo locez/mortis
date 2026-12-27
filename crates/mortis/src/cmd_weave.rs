@@ -131,8 +131,12 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
                 resolve_out::append_autounmask_hint(&mut plan);
             }
             match args.output {
-                Output::Human => resolve_out::render(&plan, false, args.verbosity, args.color)?,
-                Output::Json => resolve_out::render(&plan, true, args.verbosity, args.color)?,
+                Output::Human => {
+                    resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
+                }
+                Output::Json => {
+                    resolve_out::render(&plan, true, args.verbosity, args.tree, args.color)?;
+                }
                 Output::Ndjson => weave_out::unsat_ndjson(&plan),
             }
             return Ok(1);
@@ -143,18 +147,18 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     if args.pretend && !args.exec.dry_run {
         match args.output {
             Output::Human => {
-                resolve_out::render(&plan, false, args.verbosity, args.color)?;
+                resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
                 return Ok(0);
             }
             Output::Json => {
-                resolve_out::render(&plan, true, args.verbosity, args.color)?;
+                resolve_out::render(&plan, true, args.verbosity, args.tree, args.color)?;
                 return Ok(0);
             }
             Output::Ndjson => args.exec.dry_run = true,
         }
     }
     if args.output == Output::Human && args.ask {
-        resolve_out::render(&plan, false, args.verbosity, args.color)?;
+        resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
     }
     if plan.actions.is_empty() {
         if args.output != Output::Human {
@@ -167,7 +171,7 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
                 args.color,
             )?;
         } else if !args.ask {
-            resolve_out::render(&plan, false, args.verbosity, args.color)?;
+            resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
         }
         return Ok(0);
     }
@@ -176,6 +180,7 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
             "Would you like to merge these packages?",
             &plan,
             args.verbosity,
+            args.tree,
             args.color,
         )?
     {
@@ -204,13 +209,14 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     )
     .map_err(|e| e.to_string())?;
     let oneshot = args.exec.oneshot;
-    let (base_exit, report) = run_scheduler(
+    let (base_exit, report) = run_scheduler_inner(
         &data,
         &plan,
         args.exec,
         args.output,
         args.invoked_as,
         args.verbosity,
+        args.tree,
         args.color,
         &caps,
     )?;
@@ -236,6 +242,23 @@ pub(crate) fn run_scheduler(
     output: Output,
     invoked_as: CommandKind,
     verbosity: Verbosity,
+    color: ColorChoice,
+    caps: &Capabilities,
+) -> Result<(u8, ExecReport), String> {
+    run_scheduler_inner(
+        data, plan, exec, output, invoked_as, verbosity, false, color, caps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scheduler_inner(
+    data: &SolverData,
+    plan: &ResolvePlan,
+    exec: ExecOptions,
+    output: Output,
+    invoked_as: CommandKind,
+    verbosity: Verbosity,
+    tree: bool,
     color: ColorChoice,
     caps: &Capabilities,
 ) -> Result<(u8, ExecReport), String> {
@@ -276,7 +299,7 @@ pub(crate) fn run_scheduler(
     }
     let report = report?;
     if output == Output::Human && report.dry_run {
-        resolve_out::render_dry_run(plan, &report, invoked_as, verbosity, color)?;
+        resolve_out::render_dry_run(plan, &report, invoked_as, verbosity, tree, color)?;
     } else {
         weave_out::finish(output, &report, invoked_as, verbosity, color)?;
     }

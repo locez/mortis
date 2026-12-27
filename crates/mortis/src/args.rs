@@ -185,7 +185,6 @@ pub(crate) struct ResolveArgs {
     /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
     pub(crate) no_hooks: bool,
     /// Display dependency plan as an indented tree (`-t` / `--tree[=y|n]`).
-    #[allow(dead_code)]
     pub(crate) tree: bool,
 }
 
@@ -221,7 +220,6 @@ pub(crate) struct WeaveArgs {
     /// Sync configured repositories before resolving (`mortis upgrade --sync`).
     pub(crate) sync: bool,
     /// Display dependency plan as an indented tree (`-t` / `--tree[=y|n]`).
-    #[allow(dead_code)]
     pub(crate) tree: bool,
     /// Resume the last interrupted weave/upgrade from `/var/cache/edb/mtimedb` (`--resume`).
     pub(crate) resume: bool,
