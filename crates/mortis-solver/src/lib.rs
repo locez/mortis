@@ -18,6 +18,7 @@ mod conflict;
 mod dag;
 mod depclean;
 mod depclean_dynamic;
+mod deps_tree;
 mod diagnostics;
 mod fetch_bridge;
 mod hydrate;
@@ -27,6 +28,7 @@ mod provider;
 mod sets;
 mod target;
 mod why;
+mod why_all;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -44,10 +46,12 @@ use mortis_store::config::{LoadOptions, PortageConfig, PortageSetExpander, SetPl
 use mortis_store::packages::load_binpkgs;
 use mortis_store::vdb::{VdbIndex, load_vdb};
 
+pub use deps_tree::{DepsTreeNode, DepsTreeOptions, DepsTreeReport, deps_tree};
 pub use fetch_bridge::FetchPlanner;
 pub use provider::SolverData;
 pub use target::canonicalize_target;
 pub use why::{WhyChain, WhyNode, WhyReport, WhyRoot, WhyTarget, why};
+pub use why_all::{WhyAllDependent, WhyAllEdge, WhyAllReport, why_all};
 
 /// Validates all package filter atom lists on `request` (`--exclude`,
 /// `--usepkg-exclude`, `--usepkg-include`, `--getbinpkg-exclude`,
