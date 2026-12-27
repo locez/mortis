@@ -6,6 +6,14 @@ conversion. At the same time, `mortis` intentionally ships cleaner defaults,
 safer guardrails, and modern terminal UX rather than cloning every quirk or
 legacy flag of `emerge`.
 
+## TL;DR
+
+- **100% shared on-disk state**: Native `/var/db/pkg`, `@world`, `mtimedb`, `preserved_libs_registry`, `CONFIG_PROTECT`, `emerge.log`, `EMERGE_DEFAULT_OPTS`, `repos.conf`, `DISTDIR`/`PKGDIR`, and Portage locks — switch between `mortis` and `emerge` anytime (including bidirectional `--resume`).
+- **Sound defaults**: `--dynamic-deps=n` on upgrades (keeping installed ABI contracts intact; `y` on `prune`), VDB-only `--with-bdeps` under `--deep`, and diff-only USE output by default (`-v` for full Portage flags).
+- **Safety guardrails**: Unchecked `-C`/`--unmerge` is refused in favor of reverse-dependency-checked `prune`; `@system`/`@profile`/`@world` and hard blockers (`!!`) are never auto-uninstalled.
+- **Native speed + Portage fallback**: Zero-hook merges and depcleans run natively in Rust; source builds (`ebuild(1)`) and declared bash hooks delegate to Portage (`--merge=portage` available anytime).
+- **Clean automation**: `--autounmask-write` targets `/etc/portage/package.*/zz-mortis` (or an external `config-writer` hook) and continues after interactive `--ask` confirmation; full Portage 3.0.83 `--exclude`/`--usepkg-*`/`--getbinpkg-*` filter precedence applies.
+
 ## 1. 100% On-Disk Portage 3.0.83 Compatibility
 
 Every persistent file `mortis` reads or writes matches Portage 3.0.83 directly:
