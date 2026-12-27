@@ -9,26 +9,17 @@ use std::path::{Path, PathBuf};
 
 use common::{CliFixture, parse_single_json};
 
-struct VdbEntry<'a> {
-    cat: &'a str,
-    pf: &'a str,
-    slot: &'a str,
-    repo: &'a str,
-    iuse: &'a str,
-    keywords: &'a str,
-}
-
-fn write_vdb(root: &Path, entry: &VdbEntry<'_>) {
-    let dir = root.join("var/db/pkg").join(entry.cat).join(entry.pf);
+fn write_vdb(root: &Path, cat: &str, pf: &str, slot: &str, repo: &str, iuse: &str, kw: &str) {
+    let dir = root.join("var/db/pkg").join(cat).join(pf);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("EAPI"), "8\n").unwrap();
-    fs::write(dir.join("SLOT"), format!("{}\n", entry.slot)).unwrap();
-    fs::write(dir.join("repository"), format!("{}\n", entry.repo)).unwrap();
-    if !entry.iuse.is_empty() {
-        fs::write(dir.join("IUSE"), format!("{}\n", entry.iuse)).unwrap();
+    fs::write(dir.join("SLOT"), format!("{slot}\n")).unwrap();
+    fs::write(dir.join("repository"), format!("{repo}\n")).unwrap();
+    if !iuse.is_empty() {
+        fs::write(dir.join("IUSE"), format!("{iuse}\n")).unwrap();
     }
-    if !entry.keywords.is_empty() {
-        fs::write(dir.join("KEYWORDS"), format!("{}\n", entry.keywords)).unwrap();
+    if !kw.is_empty() {
+        fs::write(dir.join("KEYWORDS"), format!("{kw}\n")).unwrap();
     }
 }
 
@@ -139,30 +130,39 @@ fn populate_base_healthy_system(fx: &CliFixture) {
         "etc/portage/package.mask/preventive",
         ">=sys-apps/stable-pkg-9.0\n",
     );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.license/valid",
+        "sys-apps/stable-pkg MIT\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/env/no-lto.conf",
+        "CFLAGS=\"${CFLAGS} -fno-lto\"\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.env/valid",
+        "sys-apps/stable-pkg no-lto.conf\n",
+    );
 
-    // Installed VDB packages matching @world cleanly.
-    write_vdb(
-        &fx.dir,
-        &VdbEntry {
-            cat: "sys-apps",
-            pf: "stable-pkg-1.0",
-            slot: "0",
-            repo: "test",
-            iuse: "+ssl debug",
-            keywords: "amd64",
-        },
-    );
-    write_vdb(
-        &fx.dir,
-        &VdbEntry {
-            cat: "dev-lang",
-            pf: "python-3.13.1",
-            slot: "3.13/3.13",
-            repo: "test",
-            iuse: "ssl",
-            keywords: "amd64",
-        },
-    );
+    // Installed VDB packages matching @world and every explicit per-package rule.
+    for (cat, pf, slot, iuse, kw) in [
+        ("sys-apps", "stable-pkg-1.0", "0", "+ssl debug", "amd64"),
+        ("app-misc", "testing-pkg-2.0", "0", "wayland", "~amd64"),
+        ("sys-apps", "stable-with-live-9999", "0", "ssl", ""),
+        ("dev-libs", "hard-masked-1.0", "0", "", "amd64"),
+        (
+            "app-misc",
+            "with-flags-1.0",
+            "0",
+            "+ssl debug python_targets_python3_13",
+            "amd64",
+        ),
+        ("dev-lang", "python-3.13.1", "3.13/3.13", "ssl", "amd64"),
+    ] {
+        write_vdb(&fx.dir, cat, pf, slot, "test", iuse, kw);
+    }
     fx.write_world("sys-apps/stable-pkg\ndev-lang/python:3.13\n");
 }
 
@@ -214,6 +214,7 @@ fn healthy_system_exits_zero_in_human_quiet_and_json_modes() {
     for field in [
         "obsolete_rules",
         "orphan_packages",
+        "stale_installed",
         "world_missing",
         "preserved_libs",
         "config_protect",
@@ -271,14 +272,12 @@ fn doctor_detects_all_five_check_categories_with_zero_false_positives() {
     // Check 2: installed orphan package absent from all configured repos.
     write_vdb(
         &fx.dir,
-        &VdbEntry {
-            cat: "dev-util",
-            pf: "orphan-1.0",
-            slot: "0",
-            repo: "removed-overlay",
-            iuse: "",
-            keywords: "amd64",
-        },
+        "dev-util",
+        "orphan-1.0",
+        "0",
+        "removed-overlay",
+        "",
+        "amd64",
     );
 
     // Check 3: uninstalled @world entries (missing package + missing slot).
@@ -645,14 +644,12 @@ fn doctor_caps_list_sections_at_25_in_normal_and_shows_all_in_verbose_quiet_json
     for i in 0..26 {
         write_vdb(
             &fx.dir,
-            &VdbEntry {
-                cat: "dev-util",
-                pf: &format!("orphan{i:02}-1.0"),
-                slot: "0",
-                repo: "old-overlay",
-                iuse: "",
-                keywords: "amd64",
-            },
+            "dev-util",
+            &format!("orphan{i:02}-1.0"),
+            "0",
+            "old-overlay",
+            "",
+            "amd64",
         );
     }
 
@@ -751,6 +748,207 @@ fn doctor_caps_list_sections_at_25_in_normal_and_shows_all_in_verbose_quiet_json
     assert_eq!(doc["issue_count"], total);
     assert_eq!(doc["obsolete_rules"].as_array().unwrap().len(), 27);
     assert_eq!(doc["orphan_packages"].as_array().unwrap().len(), 26);
+    assert_eq!(doc["stale_installed"].as_array().unwrap().len(), 0);
     assert_eq!(doc["world_missing"].as_array().unwrap().len(), 28);
     assert_eq!(doc["preserved_libs"].as_array().unwrap().len(), 26);
+}
+
+#[test]
+fn doctor_detects_uninstalled_rules_license_env_and_stale_installed() {
+    let fx = CliFixture::with_portage("doctor", "enhance");
+    populate_base_healthy_system(&fx);
+
+    // Repo-present packages for uninstalled-rule, slot-mismatch, and stale-installed checks.
+    fx.add_pkg("app-misc", "not-installed-1.0", "~amd64", "MIT", "ssl", "");
+    add_repo_pkg_slot(
+        &fx,
+        "dev-lang",
+        "python-3.12.1",
+        "3.12/3.12",
+        "amd64",
+        "ssl",
+    );
+    add_repo_pkg_slot(
+        &fx,
+        "net-im",
+        "telegram-desktop-bin-7.5.4",
+        "0",
+        "amd64",
+        "",
+    );
+    add_repo_pkg_slot(
+        &fx,
+        "net-im",
+        "telegram-desktop-bin-7.5.5",
+        "0",
+        "~amd64",
+        "",
+    );
+    add_repo_pkg_slot(&fx, "dev-util", "grok-cli-2.0.16", "2", "amd64", "");
+    add_repo_pkg_slot(&fx, "dev-libs", "now-masked-1.0", "0", "amd64", "");
+    add_repo_pkg_slot(&fx, "dev-libs", "now-masked-1.1", "0", "amd64", "");
+
+    // Wildcards and package.mask for uninstalled packages MUST produce zero findings.
+    write_file(
+        &fx.dir,
+        "etc/portage/package.accept_keywords/extra",
+        "*/*::overlay ~amd64\n\
+         app-misc/not-installed ~amd64\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.mask/uninstalled",
+        "app-misc/not-installed\n\
+         =dev-libs/now-masked-1.0\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.use/uninstalled",
+        "app-misc/not-installed ssl\n\
+         dev-lang/python:3.12 ssl\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.license/zz-mortis",
+        "app-misc/not-installed MIT\n\
+         app-misc/ghost-lic MIT\n",
+    );
+    write_file(
+        &fx.dir,
+        "etc/portage/package.env/extra",
+        "app-misc/not-installed no-lto.conf\n\
+         sys-apps/stable-pkg missing.conf\n\
+         app-misc/not-installed missing2.conf\n\
+         */* wildcard-missing.conf\n\
+         =sys-apps/stable-pkg-0.1 no-lto.conf\n",
+    );
+
+    // Installed VDB entries: version_removed (with visible upgrade vs no visible slot match),
+    // currently masked, plus an orphan (must appear ONLY in orphan_packages).
+    for (cat, pf, repo, kw) in [
+        ("net-im", "telegram-desktop-bin-7.5.3", "gentoo", "amd64"),
+        ("dev-util", "grok-cli-2.0.15", "locez", "~amd64"),
+        ("dev-libs", "now-masked-1.0", "test", "amd64"),
+        ("dev-util", "gone-orphan-1.0", "old", "amd64"),
+    ] {
+        write_vdb(&fx.dir, cat, pf, "0", repo, "", kw);
+    }
+
+    let json_out = fx.run_rooted("doctor", &["--json"], &[]);
+    assert_eq!(json_out.status.code(), Some(1));
+    assert!(json_out.stderr.is_empty());
+    let doc = parse_single_json(&json_out.stdout);
+    assert_eq!(doc["healthy"], false);
+
+    let obs = doc["obsolete_rules"].as_array().unwrap();
+    // 5 uninstalled_package (accept_keywords, use, use:slot, license[zz-mortis], env)
+    // + 1 missing_package (package.license ghost-lic)
+    // + 3 missing_env_file (missing.conf, missing2.conf without double-report, wildcard-missing.conf)
+    // + 1 no_matching_version (package.env =stable-pkg-0.1) = 10 rules.
+    assert_eq!(obs.len(), 10, "unexpected obsolete_rules: {obs:#?}");
+    for (cat, atom) in [
+        ("package.accept_keywords", "app-misc/not-installed"),
+        ("package.use", "app-misc/not-installed"),
+        ("package.use", "dev-lang/python:3.12"),
+        ("package.license", "app-misc/not-installed"),
+        ("package.env", "app-misc/not-installed"),
+    ] {
+        assert!(
+            obs.iter().any(|r| r["kind"] == "uninstalled_package"
+                && r["category"] == cat
+                && r["atom"] == atom),
+            "missing uninstalled_package for {cat} {atom}: {obs:#?}"
+        );
+    }
+    assert!(obs.iter().any(|r| r["kind"] == "missing_package"
+        && r["category"] == "package.license"
+        && r["atom"] == "app-misc/ghost-lic"
+        && r["zz_mortis"] == true));
+    assert!(obs.iter().any(|r| r["kind"] == "no_matching_version"
+        && r["category"] == "package.env"
+        && r["atom"] == "=sys-apps/stable-pkg-0.1"));
+    for (atom, env_tok) in [
+        ("sys-apps/stable-pkg", "missing.conf"),
+        ("app-misc/not-installed", "missing2.conf"),
+        ("*/*", "wildcard-missing.conf"),
+    ] {
+        let want_reason = format!("env file '/etc/portage/env/{env_tok}' does not exist");
+        assert!(
+            obs.iter().any(|r| r["kind"] == "missing_env_file"
+                && r["category"] == "package.env"
+                && r["atom"] == atom
+                && r["reason"] == want_reason),
+            "missing missing_env_file for {atom} {env_tok}: {obs:#?}"
+        );
+    }
+    // Zero false positives on wildcard, package.mask for uninstalled pkg, or valid package.env.
+    assert!(!obs.iter().any(|r| r["atom"] == "*/*::overlay"));
+    assert!(!obs.iter().any(|r| r["category"] == "package.mask"));
+    assert!(
+        !obs.iter()
+            .any(|r| r["category"] == "package.env"
+                && r["file"].as_str().unwrap().ends_with("valid"))
+    );
+
+    // Orphan stays strictly in orphan_packages, not stale_installed.
+    let orphans = doc["orphan_packages"].as_array().unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0]["cpv"], "dev-util/gone-orphan-1.0");
+
+    // Stale installed: 3 exact findings.
+    let stale = doc["stale_installed"].as_array().unwrap();
+    assert_eq!(stale.len(), 3, "unexpected stale_installed: {stale:#?}");
+    assert!(!stale.iter().any(|s| s["cpv"] == "dev-util/gone-orphan-1.0"));
+
+    let tg = stale
+        .iter()
+        .find(|s| s["cpv"] == "net-im/telegram-desktop-bin-7.5.3")
+        .expect("missing telegram stale_installed");
+    assert_eq!(tg["reason"], "version_removed");
+    assert_eq!(tg["latest_available"], "7.5.4");
+    assert_eq!(
+        tg["detail"],
+        "installed version no longer in repos (latest visible: 7.5.4)"
+    );
+
+    let grok = stale
+        .iter()
+        .find(|s| s["cpv"] == "dev-util/grok-cli-2.0.15")
+        .expect("missing grok-cli stale_installed");
+    assert_eq!(grok["reason"], "version_removed");
+    assert!(grok["latest_available"].is_null());
+    assert_eq!(grok["detail"], "installed version no longer in repos");
+
+    let masked = stale
+        .iter()
+        .find(|s| s["cpv"] == "dev-libs/now-masked-1.0")
+        .expect("missing masked stale_installed");
+    assert_eq!(masked["reason"], "masked");
+    assert_eq!(masked["latest_available"], "1.1");
+    assert!(
+        masked["detail"]
+            .as_str()
+            .unwrap()
+            .contains("=dev-libs/now-masked-1.0")
+    );
+
+    assert_eq!(doc["issue_count"], 14);
+
+    let human = fx.run_rooted("doctor", &["--color=never"], &[]);
+    assert_eq!(human.status.code(), Some(1));
+    let h_out = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        h_out.contains(">>> Installed versions removed from repos or masked (3):"),
+        "{h_out}"
+    );
+    assert!(h_out.contains("net-im/telegram-desktop-bin-7.5.3:0::gentoo"));
+    assert!(h_out.contains("env file '/etc/portage/env/missing.conf' does not exist"));
+
+    let quiet = fx.run_rooted("doctor", &["-q"], &[]);
+    assert_eq!(quiet.status.code(), Some(1));
+    let q_out = String::from_utf8_lossy(&quiet.stdout);
+    assert_eq!(q_out.lines().count(), 14, "quiet output:\n{q_out}");
+    assert!(q_out.contains(
+        "stale: net-im/telegram-desktop-bin-7.5.3:0 (installed version no longer in repos (latest visible: 7.5.4))"
+    ));
 }

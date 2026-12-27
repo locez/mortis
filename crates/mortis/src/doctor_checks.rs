@@ -1,7 +1,9 @@
 //! Portage configuration, repository, VDB, and `@world` health checks for
 //! `mortis doctor`:
-//! - Check 1: obsolete / redundant `/etc/portage/package.*` rules
+//! - Check 1: obsolete / redundant / uninstalled `/etc/portage/package.*` rules
+//!   (including `package.license`, `package.env`, and missing `/etc/portage/env/*`)
 //! - Check 2: installed orphan VDB packages absent from all configured repos
+//! - Check 2B: installed VDB versions removed from repos or currently masked
 //! - Check 3: uninstalled `@world` entries
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -14,7 +16,10 @@ use mortis_store::config::{PortageConfig, parse_logical_lines};
 use mortis_store::use_eval::{PkgMeta, UseEvaluator, expand_colon_syntax};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
-use super::{ObsoleteRule, ObsoleteRuleKind, OrphanPackage, join_under};
+use super::{
+    ObsoleteRule, ObsoleteRuleKind, OrphanPackage, StaleInstalledFinding, StaleInstalledReason,
+    join_under,
+};
 use crate::completions::{split_atom_op, split_pf};
 
 const VCS_DIRS: [&str; 8] = [
@@ -28,15 +33,19 @@ enum RuleFileKind {
     Use,
     Mask,
     Unmask,
+    License,
+    Env,
 }
 
 impl RuleFileKind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::AcceptKeywords,
         Self::Keywords,
         Self::Use,
         Self::Mask,
         Self::Unmask,
+        Self::License,
+        Self::Env,
     ];
 
     const fn dir_name(self) -> &'static str {
@@ -46,6 +55,8 @@ impl RuleFileKind {
             Self::Use => "package.use",
             Self::Mask => "package.mask",
             Self::Unmask => "package.unmask",
+            Self::License => "package.license",
+            Self::Env => "package.env",
         }
     }
 }
@@ -136,8 +147,8 @@ struct RuleLoc<'a> {
 }
 
 impl RuleLoc<'_> {
-    fn into_rule(
-        self,
+    fn to_rule(
+        &self,
         kind: ObsoleteRuleKind,
         reason: String,
         stale_flags: Vec<String>,
@@ -155,9 +166,18 @@ impl RuleLoc<'_> {
     }
 }
 
-/// Check 1: scans `<config_root>/etc/portage/package.{accept_keywords,keywords,use,mask,unmask}`
+struct RuleCheckCtx<'a> {
+    env_dir: &'a Path,
+    repos: &'a RepoIndex,
+    vdb: &'a VdbIndex,
+    evals: &'a DoctorEvaluators,
+    matchers: AtomMatcherCache,
+}
+
+/// Check 1: scans `<config_root>/etc/portage/package.{accept_keywords,keywords,use,mask,unmask,license,env}`
 /// and reports missing packages, dead version pins, redundant keyword/unmask
-/// entries, and stale `package.use` flags.
+/// entries, stale `package.use` flags, missing `/etc/portage/env/*` targets,
+/// and explicit single-package rules for uninstalled packages.
 pub(super) fn check_package_rules(
     config: &PortageConfig,
     repos: &RepoIndex,
@@ -165,9 +185,16 @@ pub(super) fn check_package_rules(
     evals: &DoctorEvaluators,
 ) -> (Vec<ObsoleteRule>, Vec<String>) {
     let etc_portage = join_under(&config.config_root, "etc/portage");
+    let env_dir = etc_portage.join("env");
     let mut findings = Vec::new();
     let mut warnings = Vec::new();
-    let mut matchers = AtomMatcherCache::default();
+    let mut ctx = RuleCheckCtx {
+        env_dir: &env_dir,
+        repos,
+        vdb,
+        evals,
+        matchers: AtomMatcherCache::default(),
+    };
 
     for kind in RuleFileKind::ALL {
         let files = match walk_config_files(&etc_portage.join(kind.dir_name())) {
@@ -200,11 +227,7 @@ pub(super) fn check_package_rules(
                     atom: tokens[0],
                     zz_mortis,
                 };
-                if let Some(finding) =
-                    inspect_rule_line(kind, loc, &tokens[1..], repos, vdb, evals, &mut matchers)
-                {
-                    findings.push(finding);
-                }
+                inspect_rule_line(kind, &loc, &tokens[1..], &mut ctx, &mut findings);
             }
         }
     }
@@ -214,24 +237,30 @@ pub(super) fn check_package_rules(
 
 fn inspect_rule_line(
     kind: RuleFileKind,
-    loc: RuleLoc<'_>,
+    loc: &RuleLoc<'_>,
     rule_args: &[&str],
-    repos: &RepoIndex,
-    vdb: &VdbIndex,
-    evals: &DoctorEvaluators,
-    matchers: &mut AtomMatcherCache,
-) -> Option<ObsoleteRule> {
+    ctx: &mut RuleCheckCtx<'_>,
+    findings: &mut Vec<ObsoleteRule>,
+) {
     let effective_atom = if matches!(kind, RuleFileKind::Mask | RuleFileKind::Unmask) {
         loc.atom.strip_prefix('-').unwrap_or(loc.atom)
     } else {
         loc.atom
     };
-    let parsed = parse_rule_atom(effective_atom)?;
-    let (all_repo, all_uncached, all_vdb) = lookup_cpn(repos, vdb, &parsed.cpn_str)?;
+    let Some(parsed) = parse_rule_atom(effective_atom) else {
+        if kind == RuleFileKind::Env {
+            check_missing_env_files(loc, rule_args, ctx.env_dir, findings);
+        }
+        return;
+    };
+    let Some((all_repo, all_uncached, all_vdb)) = lookup_cpn(ctx.repos, ctx.vdb, &parsed.cpn_str)
+    else {
+        return;
+    };
 
     // 1A: Missing package across all repos and installed VDB.
     if all_repo.is_empty() && all_uncached.is_empty() && all_vdb.is_empty() {
-        return Some(loc.into_rule(
+        findings.push(loc.to_rule(
             ObsoleteRuleKind::MissingPackage,
             format!(
                 "package '{}' does not exist in any configured repository or VDB",
@@ -239,6 +268,12 @@ fn inspect_rule_line(
             ),
             Vec::new(),
         ));
+        return;
+    }
+
+    // Never flag preventive `package.mask` rules for uninstalled packages or dead pins.
+    if kind == RuleFileKind::Mask {
+        return;
     }
 
     let (matched_repo, matched_uncached, matched_vdb) = filter_matched(
@@ -247,83 +282,123 @@ fn inspect_rule_line(
         all_repo,
         all_uncached,
         all_vdb,
-        matchers,
+        &mut ctx.matchers,
     );
 
-    // Dead pinned rule (`=ver`, `~ver`, `:slot`, or `::repo`) matching nothing
-    // (never flag preventive `package.mask` rules).
-    if kind != RuleFileKind::Mask
-        && matched_repo.is_empty()
-        && matched_uncached.is_empty()
-        && matched_vdb.is_empty()
-    {
+    // Dead pinned rule (`=ver`, `~ver`, `:slot`, or `::repo`) matching nothing.
+    if matched_repo.is_empty() && matched_uncached.is_empty() && matched_vdb.is_empty() {
         let is_pinned =
             matches!(parsed.op.as_str(), "=" | "~") || parsed.repo.is_some() || parsed.has_slot;
-        return is_pinned.then(|| {
-            loc.into_rule(
+        if is_pinned {
+            findings.push(loc.to_rule(
                 ObsoleteRuleKind::NoMatchingVersion,
                 "matches no available ebuild or installed package".to_owned(),
                 Vec::new(),
-            )
-        });
+            ));
+        }
+        return;
     }
 
-    // Uncached overlay ebuilds lack KEYWORDS/IUSE metadata: never false-flag.
-    if !matched_uncached.is_empty() {
-        return None;
-    }
-
-    match kind {
-        RuleFileKind::AcceptKeywords | RuleFileKind::Keywords => {
-            check_redundant_accept_keywords(rule_args, &matched_repo, &matched_vdb, evals).map(
-                |reason| {
-                    loc.into_rule(
-                        ObsoleteRuleKind::RedundantAcceptKeywords,
-                        reason,
+    // Kind-specific checks precede `uninstalled_package` to never double-report.
+    if kind == RuleFileKind::Env {
+        if check_missing_env_files(loc, rule_args, ctx.env_dir, findings) {
+            return;
+        }
+    } else if matched_uncached.is_empty() {
+        // Uncached overlay ebuilds lack KEYWORDS/IUSE metadata: skip metadata-only checks.
+        let rule_finding = match kind {
+            RuleFileKind::AcceptKeywords | RuleFileKind::Keywords => {
+                check_redundant_accept_keywords(rule_args, &matched_repo, &matched_vdb, ctx.evals)
+                    .map(|reason| {
+                        loc.to_rule(
+                            ObsoleteRuleKind::RedundantAcceptKeywords,
+                            reason,
+                            Vec::new(),
+                        )
+                    })
+            }
+            RuleFileKind::Unmask => {
+                let redundant = !matched_repo.is_empty()
+                    && matched_repo.iter().all(|rp| {
+                        ctx.evals
+                            .no_user_unmask
+                            .check_mask(&PkgMeta::from(*rp))
+                            .is_none()
+                    });
+                redundant.then(|| {
+                    loc.to_rule(
+                        ObsoleteRuleKind::RedundantUnmask,
+                        format!(
+                            "no matching ebuild of '{}' is masked by repository, profile, or package.mask",
+                            parsed.cpn_str
+                        ),
                         Vec::new(),
                     )
-                },
-            )
-        }
-        RuleFileKind::Unmask => {
-            let redundant = !matched_repo.is_empty()
-                && matched_repo.iter().all(|rp| {
-                    evals
-                        .no_user_unmask
-                        .check_mask(&PkgMeta::from(*rp))
-                        .is_none()
-                });
-            redundant.then(|| {
-                loc.into_rule(
-                    ObsoleteRuleKind::RedundantUnmask,
-                    format!(
-                        "no matching ebuild of '{}' is masked by repository, profile, or package.mask",
-                        parsed.cpn_str
-                    ),
-                    Vec::new(),
-                )
-            })
-        }
-        RuleFileKind::Use => {
-            let stale = find_stale_use_flags(rule_args, &matched_repo, &matched_vdb, evals);
-            if stale.is_empty() {
-                return None;
+                })
             }
-            let reason = if stale.len() == 1 {
-                format!(
-                    "USE flag '{}' is not declared in IUSE of any matching ebuild",
-                    stale[0]
-                )
-            } else {
-                format!(
-                    "USE flags '{}' are not declared in IUSE of any matching ebuild",
-                    stale.join("', '")
-                )
-            };
-            Some(loc.into_rule(ObsoleteRuleKind::StaleUseFlag, reason, stale))
+            RuleFileKind::Use => {
+                let stale = find_stale_use_flags(rule_args, &matched_repo, &matched_vdb, ctx.evals);
+                (!stale.is_empty()).then(|| {
+                    let reason = if stale.len() == 1 {
+                        format!(
+                            "USE flag '{}' is not declared in IUSE of any matching ebuild",
+                            stale[0]
+                        )
+                    } else {
+                        format!(
+                            "USE flags '{}' are not declared in IUSE of any matching ebuild",
+                            stale.join("', '")
+                        )
+                    };
+                    loc.to_rule(ObsoleteRuleKind::StaleUseFlag, reason, stale)
+                })
+            }
+            RuleFileKind::License | RuleFileKind::Mask | RuleFileKind::Env => None,
+        };
+        if let Some(finding) = rule_finding {
+            findings.push(finding);
+            return;
         }
-        RuleFileKind::Mask => None,
     }
+
+    // Explicit single-package rule matching repo ebuild(s) but zero installed VDB packages.
+    if matched_vdb.is_empty() && (!matched_repo.is_empty() || !matched_uncached.is_empty()) {
+        let reason = if parsed.is_plain_cpn {
+            format!("package '{}' is not installed", parsed.cpn_str)
+        } else {
+            format!("no installed package matches '{}'", loc.atom)
+        };
+        findings.push(loc.to_rule(ObsoleteRuleKind::UninstalledPackage, reason, Vec::new()));
+    }
+}
+
+fn check_missing_env_files(
+    loc: &RuleLoc<'_>,
+    rule_args: &[&str],
+    env_dir: &Path,
+    findings: &mut Vec<ObsoleteRule>,
+) -> bool {
+    let mut emitted = false;
+    let mut seen = HashSet::new();
+    for tok in rule_args {
+        if !seen.insert(*tok) {
+            continue;
+        }
+        let path = join_under(env_dir, tok);
+        let missing = match fs::metadata(&path) {
+            Ok(meta) => !meta.is_file(),
+            Err(err) => err.kind() == ErrorKind::NotFound,
+        };
+        if missing {
+            findings.push(loc.to_rule(
+                ObsoleteRuleKind::MissingEnvFile,
+                format!("env file '/etc/portage/env/{tok}' does not exist"),
+                Vec::new(),
+            ));
+            emitted = true;
+        }
+    }
+    emitted
 }
 
 fn check_redundant_accept_keywords(
@@ -669,6 +744,90 @@ pub(super) fn check_orphan_packages(repos: &RepoIndex, vdb: &VdbIndex) -> Vec<Or
         .collect()
 }
 
+/// Check 2B: installed VDB packages whose CPN still exists in a configured
+/// repository, but whose exact installed version was removed from all repos
+/// or is currently masked by `package.mask`.
+pub(super) fn check_stale_installed(
+    repos: &RepoIndex,
+    vdb: &VdbIndex,
+    evals: &DoctorEvaluators,
+) -> Vec<StaleInstalledFinding> {
+    let mut findings = Vec::new();
+    for pkg in &vdb.packages {
+        if !repos.by_cpn.contains_key(&pkg.cpn) && !repos.uncached_by_cpn.contains_key(&pkg.cpn) {
+            continue;
+        }
+        let exact_cached: Vec<&RepoPkg> =
+            repos.get(&pkg.cpn).filter(|rp| rp.cpv == pkg.cpv).collect();
+        let uncached = repos
+            .uncached_by_cpn
+            .get(&pkg.cpn)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let exact_uncached = uncached.iter().any(|u| u.cpv == pkg.cpv);
+
+        let (reason, base_detail) = if !exact_cached.is_empty() || exact_uncached {
+            let same_uncached = uncached
+                .iter()
+                .any(|u| u.cpv == pkg.cpv && u.repo == pkg.repo);
+            let mask = if let Some(rp) = exact_cached.iter().find(|rp| rp.repo == pkg.repo) {
+                evals.full.check_mask(&PkgMeta::from(*rp))
+            } else if same_uncached || exact_cached.is_empty() {
+                evals.full.check_mask(&PkgMeta::from(pkg))
+            } else {
+                exact_cached
+                    .iter()
+                    .map(|rp| evals.full.check_mask(&PkgMeta::from(*rp)))
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|mut masks| masks.drain(..).next())
+            };
+            let Some(mask) = mask else {
+                continue;
+            };
+            (
+                StaleInstalledReason::Masked,
+                format!("masked by '{}'", mask.atom),
+            )
+        } else {
+            (
+                StaleInstalledReason::VersionRemoved,
+                "installed version no longer in repos".to_owned(),
+            )
+        };
+
+        let latest = latest_visible_version(repos, pkg, evals);
+        let detail = match &latest {
+            Some(ver) => format!("{base_detail} (latest visible: {ver})"),
+            None => base_detail,
+        };
+        findings.push(StaleInstalledFinding {
+            cpv: pkg.cpv.to_string(),
+            slot: pkg.slot.to_string(),
+            repo: pkg.repo.clone(),
+            reason,
+            detail,
+            latest_available: latest,
+        });
+    }
+    findings
+}
+
+fn latest_visible_version(
+    repos: &RepoIndex,
+    pkg: &VdbPkg,
+    evals: &DoctorEvaluators,
+) -> Option<String> {
+    repos
+        .get(&pkg.cpn)
+        .filter(|rp| rp.slot.slot == pkg.slot.slot)
+        .filter(|rp| {
+            let meta = PkgMeta::from(*rp);
+            evals.full.check_mask(&meta).is_none() && evals.full.check_keywords(&meta).is_ok()
+        })
+        .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
+        .map(|rp| rp.cpv.version.as_str().to_owned())
+}
+
 /// Check 3: reads `<root>/var/lib/portage/world` and reports entries that are
 /// not currently installed in `vdb`.
 pub(super) fn check_world_missing(
@@ -762,7 +921,7 @@ mod tests {
     fn rule_unlocks_keywords_handles_testing_live_and_default_arch() {
         let global = vec!["amd64".to_owned()];
         let no_env: Vec<String> = Vec::new();
-
+        let empty: &[&str] = &[];
         assert!(rule_unlocks_keywords(
             &global,
             &no_env,
@@ -773,15 +932,48 @@ mod tests {
             &global,
             &no_env,
             &["~amd64".into()],
-            &[] as &[&str]
+            empty
         ));
         assert!(rule_unlocks_keywords(
             &global,
             &no_env,
             &["**".into()],
-            &[] as &[&str]
+            empty
         ));
         assert!(rule_unlocks_keywords(&global, &no_env, &[], &["~amd64"]));
         assert!(!rule_unlocks_keywords(&global, &no_env, &[], &["~arm64"]));
+    }
+
+    #[test]
+    fn check_missing_env_files_flags_missing_and_dirs_with_dedup() {
+        let dir = std::env::temp_dir().join(format!("mortis-doctor-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("ok.conf"), "CFLAGS=\"-O2\"\n").unwrap();
+        let loc = RuleLoc {
+            category: "package.env",
+            file: "/etc/portage/package.env/test",
+            line: 4,
+            atom: "sys-apps/foo",
+            zz_mortis: false,
+        };
+        let mut out = Vec::new();
+        let hit = check_missing_env_files(
+            &loc,
+            &["ok.conf", "gone.conf", "gone.conf", "sub"],
+            &dir,
+            &mut out,
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert!(hit && out.len() == 2);
+        assert_eq!(out[0].kind, ObsoleteRuleKind::MissingEnvFile);
+        assert_eq!(
+            out[0].reason,
+            "env file '/etc/portage/env/gone.conf' does not exist"
+        );
+        assert_eq!(
+            out[1].reason,
+            "env file '/etc/portage/env/sub' does not exist"
+        );
     }
 }
