@@ -357,15 +357,9 @@ impl FromStr for DepAtom {
 
         let (mut core, slot, repo) = split_slot_and_repo(before_use, s)?;
 
-        // PMS §8.2.6.3: slot operators (`:=`, `:*`, `:slot=`, `:slot/subslot=`)
-        // are forbidden on blocker atoms (only exact `:slot` / `:slot/subslot` allowed).
-        if blocker.is_blocker()
-            && slot
-                .as_ref()
-                .is_some_and(|sd| !matches!(sd, SlotDep::Exact(_, _)))
-        {
-            return Err(err("slot operator not allowed on blocker atom"));
-        }
+        // Portage 3.0.83 (`portage.dep.Atom` / `use_reduce` in EAPI 5-8) accepts
+        // slot operators (`:*`, `:=`, `:slot=`, `:slot/subslot=`) on blocker atoms,
+        // and live `::gentoo` ebuilds rely on `!<...:*`.
 
         if op == Some(VerOp::Eq)
             && let Some(stripped) = core.strip_suffix('*')
@@ -493,18 +487,47 @@ mod tests {
             "*/*",
             "~cat/pkg-1.0-r1",
             "~cat/pkg-1.0-r0",
-            "!cat/pkg:=",
-            "!cat/pkg:*",
-            "!cat/pkg:0=",
-            "!cat/pkg:0/1=",
-            "!!cat/pkg:=",
-            "!!cat/pkg:*",
         ] {
             assert!(bad.parse::<DepAtom>().is_err(), "{bad:?}");
         }
-        // Exact slot dependencies on blockers remain valid per PMS §8.2.6.3.
-        assert!("!cat/pkg:0".parse::<DepAtom>().is_ok());
-        assert!("!!cat/pkg:0/1".parse::<DepAtom>().is_ok());
+    }
+
+    #[test]
+    fn accepts_blocker_slot_operators_for_portage_parity() {
+        for raw in [
+            "!cat/pkg:*",
+            "!!cat/pkg:*",
+            "!<kde-plasma/kde-cli-tools-6.1.4-r2:*[kdesu(+)]",
+            "!cat/pkg:=",
+            "!cat/pkg:0=",
+            "!cat/pkg:0/1=",
+            "!cat/pkg:0",
+            "!!cat/pkg:0/1",
+        ] {
+            let atom: DepAtom = raw.parse().unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert!(atom.blocker.is_blocker(), "{raw}");
+            assert_eq!(atom.to_string(), raw);
+        }
+
+        let cpv: Cpv = "cat/pkg-1.0".parse().unwrap();
+        let s0: Slot = "0".parse().unwrap();
+        let s6: Slot = "6/6.1".parse().unwrap();
+        for raw in ["!cat/pkg:*", "!cat/pkg:="] {
+            let atom: DepAtom = raw.parse().unwrap();
+            assert!(atom.matches_pkg(&cpv, Some(&s0), None), "{raw} vs 0");
+            assert!(atom.matches_pkg(&cpv, Some(&s6), None), "{raw} vs 6/6.1");
+            assert!(atom.matches_pkg(&cpv, None, None), "{raw} vs None");
+        }
+
+        let kde_blocker: DepAtom = "!<kde-plasma/kde-cli-tools-6.1.4-r2:*[kdesu(+)]"
+            .parse()
+            .unwrap();
+        let old_kde: Cpv = "kde-plasma/kde-cli-tools-6.1.4-r1".parse().unwrap();
+        let new_kde: Cpv = "kde-plasma/kde-cli-tools-6.1.4-r2".parse().unwrap();
+        assert!(kde_blocker.matches_pkg(&old_kde, Some(&s6), Some("gentoo")));
+        assert!(kde_blocker.matches_pkg(&old_kde, Some(&s0), Some("gentoo")));
+        assert!(kde_blocker.matches_pkg(&old_kde, None, Some("gentoo")));
+        assert!(!kde_blocker.matches_pkg(&new_kde, Some(&s6), Some("gentoo")));
     }
 
     #[test]
