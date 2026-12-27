@@ -31,28 +31,77 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        id: fmt
+        continue-on-error: true
         run: cargo fmt --all --check
 
       - name: Run clippy
+        id: clippy
+        continue-on-error: true
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check rustdoc
+        id: doc
+        continue-on-error: true
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --locked
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        id: test
+        continue-on-error: true
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release binary
+        id: build
+        continue-on-error: true
         run: cargo build --release --locked
 
       - name: Syntax-check Python helpers and scripts
+        id: py_compile
+        continue-on-error: true
         run: |
           python3 -m py_compile \
             crates/mortis-exec/src/merge_helper.py \
             crates/mortis/src/probe.py \
             scripts/*.py
+
+      - name: Summarize CI results
+        if: always()
+        env:
+          OUTCOME_FMT: ${{ steps.fmt.outcome }}
+          OUTCOME_CLIPPY: ${{ steps.clippy.outcome }}
+          OUTCOME_DOC: ${{ steps.doc.outcome }}
+          OUTCOME_TEST: ${{ steps.test.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+          OUTCOME_PY_COMPILE: ${{ steps.py_compile.outcome }}
+        run: |
+          failed=0
+          emit() {
+            printf '%s\n' "$1"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          emit '### CI Check Summary'
+          emit ''
+          emit '| Check | Outcome |'
+          emit '| --- | --- |'
+          for entry in \
+            "fmt:${OUTCOME_FMT:-skipped}" \
+            "clippy:${OUTCOME_CLIPPY:-skipped}" \
+            "doc:${OUTCOME_DOC:-skipped}" \
+            "test:${OUTCOME_TEST:-skipped}" \
+            "build:${OUTCOME_BUILD:-skipped}" \
+            "py_compile:${OUTCOME_PY_COMPILE:-skipped}"; do
+            name="${entry%%:*}"
+            outcome="${entry#*:}"
+            emit "$(printf '| `%s` | %s |' "$name" "$outcome")"
+            if [ "$outcome" != "success" ]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   cooldown:
     name: Dependency cooldown gate

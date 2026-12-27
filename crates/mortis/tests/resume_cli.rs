@@ -77,9 +77,19 @@ impl ResumeFixture {
         let pkgdir = fx.dir.join("pkgdir");
         let distdir = fx.dir.join("distfiles");
         let tmpdir = fx.dir.join("tmp");
-        for d in [&pkgdir, &distdir, &tmpdir, &fx.dir.join("var/cache/edb")] {
+        let portage_cfg = fx.dir.join("usr/share/portage/config");
+        for d in [
+            &pkgdir,
+            &distdir,
+            &tmpdir,
+            &fx.dir.join("var/cache/edb"),
+            &portage_cfg,
+        ] {
             fs::create_dir_all(d).unwrap();
         }
+        // Shadow host `/usr/share/portage/config/make.globals` so Gentoo hosts
+        // match non-Gentoo CI isolation.
+        fs::write(portage_cfg.join("make.globals"), "").unwrap();
         fs::write(
             fx.dir.join("etc/portage/make.conf"),
             format!(
@@ -88,7 +98,7 @@ impl ResumeFixture {
                  PKGDIR=\"{}\"\n\
                  DISTDIR=\"{}\"\n\
                  PORTAGE_TMPDIR=\"{}\"\n\
-                 FEATURES=\"pkgdir-index-trusted -binpkg-request-signature binpkg-ignore-signature\"\n",
+                 FEATURES=\"binpkg-docompress binpkg-dostrip pkgdir-index-trusted -binpkg-request-signature binpkg-ignore-signature\"\n",
                 pkgdir.display(),
                 distdir.display(),
                 tmpdir.display(),
