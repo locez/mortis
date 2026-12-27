@@ -25,6 +25,8 @@ fn scripts_contain_expected_shell_hooks() {
     assert!(script(Shell::Bash).contains("mortis __complete bash"));
     assert!(script(Shell::Bash).contains("[[ \"$prev\" == \"=\""));
     assert!(script(Shell::Bash).contains("\"${COMP_WORDS[1]}\" == \"belongs\""));
+    assert!(script(Shell::Bash).contains("prefix_matches"));
+    assert!(script(Shell::Bash).contains("bare_pkg_matches"));
 }
 
 #[test]
