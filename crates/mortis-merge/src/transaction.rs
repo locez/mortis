@@ -239,7 +239,7 @@ pub fn unmerge(
 
     let preserve_paths: Vec<PathBuf> = preserve_strings.iter().map(PathBuf::from).collect();
     let has_bashrc = config.has_bashrc_for(cpv, &slot);
-    let run_prerm = has_phase(&defined, "prerm") || has_bashrc || config.features.unmerge_backup;
+    let run_prerm = has_phase(&defined, "prerm") || has_bashrc;
     let run_postrm = has_phase(&defined, "postrm") || has_bashrc;
     let (rm_dir, _rm_guard) = maybe_alloc_unmerge_dir(config, &parsed, run_prerm || run_postrm)?;
     let rm_phase = |phase: PhaseKind| PhaseRequest {
@@ -687,10 +687,7 @@ pub(crate) fn merge_core(
         let old_preserve_paths: Vec<PathBuf> = old_preserve.iter().map(PathBuf::from).collect();
         let old_ebuild = find_ebuild_in(&old.vdb_dir, &old.parsed.pf());
         let old_bashrc = config.has_bashrc_for(&old.cpv, input.slot);
-        let run_prerm = has_phase(&old.defined_phases, "prerm")
-            || old_bashrc
-            || config.features.unmerge_backup
-            || (downgrade && config.features.downgrade_backup);
+        let run_prerm = has_phase(&old.defined_phases, "prerm") || old_bashrc;
         let run_postrm = has_phase(&old.defined_phases, "postrm") || old_bashrc;
         let (rm_dir, _rm_guard) =
             maybe_alloc_unmerge_dir(config, &old.parsed, run_prerm || run_postrm)?;
@@ -886,13 +883,13 @@ fn maybe_alloc_unmerge_dir(
     if !needed {
         return Ok((None, None));
     }
-    let rm_dir = alloc_secure_staging_dir(
+    let (rm_root, rm_dir) = alloc_secure_staging_dir(
         &config.tmpdir,
         "mortis-unmerge",
         &parsed.category,
         &parsed.pf(),
     )?;
-    let guard = DirCleanupGuard(rm_dir.clone(), !config.features.noclean);
+    let guard = DirCleanupGuard(rm_root, !config.features.noclean);
     Ok((Some(rm_dir), Some(guard)))
 }
 

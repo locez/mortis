@@ -205,12 +205,13 @@ impl EmergeLog {
         {
             return;
         }
-        // Portage-compatible `.emerge.log.portage_lockfile` (`fcntl` OFD lock)
+        let existed = self.path.exists();
+        // Portage-compatible direct `fcntl` OFD lock on `emerge.log` itself
+        // (`locks.py` `wantnewlockfile=False`, matching `_emerge/emergelog.py`)
         // so `mortis` interlocks with concurrent `emerge` processes on Linux.
-        let Ok(_portage_lock) = LockGuard::acquire(&self.path) else {
+        let Ok(_portage_lock) = LockGuard::acquire_direct(&self.path) else {
             return;
         };
-        let existed = self.path.exists();
         let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -360,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn emerge_log_uses_portage_ofd_lockfile() {
+    fn emerge_log_uses_portage_direct_ofd_lock() {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -370,9 +371,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("emerge.log");
 
-        // Hold Portage's `.emerge.log.portage_lockfile` OFD lock from the test thread.
-        let held = LockGuard::acquire(&log_path).unwrap();
-        assert!(LockGuard::lock_path(&log_path).is_file());
+        // Hold Portage's direct `fcntl` lock (`wantnewlockfile=False`) on `emerge.log`.
+        let held = LockGuard::acquire_direct(&log_path).unwrap();
+        assert!(log_path.is_file());
+        assert!(!LockGuard::lock_path(&log_path).exists());
 
         let log = Arc::new(EmergeLog::open(&log_path));
         let writer_log = Arc::clone(&log);
@@ -382,17 +384,18 @@ mod tests {
             let _ = done_tx.send(());
         });
 
-        // Writer MUST block while Portage's OFD lockfile is held.
+        // Writer MUST block while Portage's direct lock on `emerge.log` is held.
         assert!(
             done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
-            "EmergeLog must block on .emerge.log.portage_lockfile OFD lock"
+            "EmergeLog must block on direct emerge.log OFD lock"
         );
 
-        // Releasing the OFD lock unblocks the writer and writes both wave-start lines.
+        // Releasing the direct lock unblocks the writer without unlinking `emerge.log`
+        // or creating a sidecar `.emerge.log.portage_lockfile`.
         drop(held);
         done_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("writer should finish after OFD lock release");
+            .expect("writer should finish after direct lock release");
         handle.join().unwrap();
 
         let body = fs::read_to_string(&log_path).unwrap();

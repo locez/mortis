@@ -8,25 +8,27 @@ use std::fs::{self, File, Permissions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mortis_merge::{
     BinpkgMergeInput, LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult,
     PhaseRequest, PreparedBinpkg, StagedMergeInput,
 };
-use mortis_plan::PreservedLib;
+use mortis_plan::{PreservedLib, ResolvePlan};
 use mortis_pms::{Cpv, PackagePattern, Slot};
 use mortis_store::config::PortageConfig;
 use mortis_store::gpkg::{gpkg_has_signature, verify_gpkg};
 use mortis_store::signature::SignatureVerifier;
+use mortis_store::vdb::{read_vdb_field, read_vdb_fields};
 
 use crate::native_finalize::{
-    WaveFlags, collect_build_dir_elogs, finalize_wave_pure_rust, resolve_info_dirs,
-    run_ldconfig_best_effort,
+    WaveFlags, WaveMergeContext, append_update_replacing_cpvs, collect_build_dir_elogs,
+    extract_wave_merge_context, finalize_wave_pure_rust, resolve_info_dirs,
+    run_ldconfig_best_effort, should_delegate_backup_merge,
 };
-use crate::pkgdir_index::{ConsolidatedVdbMeta, read_vdb_field, register_pkgdir_binpkg};
+use crate::pkgdir_index::register_pkgdir_binpkg;
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
@@ -52,6 +54,7 @@ pub struct NativeMergeProvider {
     infopath: Option<String>,
     infodir: Option<String>,
     wave_flags: Arc<WaveFlags>,
+    wave_context: Arc<Mutex<WaveMergeContext>>,
 }
 
 impl std::fmt::Debug for NativeMergeProvider {
@@ -90,6 +93,7 @@ impl NativeMergeProvider {
             infopath: None,
             infodir: None,
             wave_flags: Arc::new(WaveFlags::default()),
+            wave_context: Arc::new(Mutex::new(WaveMergeContext::default())),
         }
     }
 
@@ -153,6 +157,45 @@ impl NativeMergeProvider {
             cfg.apply_package_env(pcfg, cpv, slot, repo);
         }
         cfg
+    }
+
+    fn merge_hints_for(
+        &self,
+        cfg: &MergeConfig,
+        cpv: &str,
+        slot: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let (soft_blockers, mut replacing_cpvs) = self
+            .wave_context
+            .lock()
+            .map(|ctx| {
+                (
+                    ctx.soft_blockers.get(cpv).cloned().unwrap_or_default(),
+                    ctx.replacing_cpvs.get(cpv).cloned().unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        if let Some(pcfg) = &self.portage_config
+            && !pcfg.updates.is_empty()
+        {
+            append_update_replacing_cpvs(&cfg.vdb_dir, pcfg, cpv, slot, &mut replacing_cpvs);
+        }
+        replacing_cpvs.sort();
+        replacing_cpvs.dedup();
+        (soft_blockers, replacing_cpvs)
+    }
+
+    fn clear_wave_context(&self) {
+        if let Ok(mut ctx) = self.wave_context.lock() {
+            *ctx = WaveMergeContext::default();
+        }
+    }
+
+    fn mark_daemon_delegated(&self, cfg: &MergeConfig) {
+        self.wave_flags.mark_daemon_started();
+        if cfg.eroot.join("usr/share/info").is_dir() {
+            self.wave_flags.record_touch(false, false, true);
+        }
     }
 
     /// Resolves effective `(binpkg-request-signature, binpkg-ignore-signature)`
@@ -378,6 +421,13 @@ impl LifecycleHook for DaemonLifecycleHook {
 }
 
 impl MergeProvider for NativeMergeProvider {
+    fn configure_wave_plan(&self, plan: &ResolvePlan) {
+        let ctx = extract_wave_merge_context(plan);
+        if let Ok(mut slot) = self.wave_context.lock() {
+            *slot = ctx;
+        }
+    }
+
     fn supports_parallel_binpkg_staging(&self) -> bool {
         true
     }
@@ -388,9 +438,11 @@ impl MergeProvider for NativeMergeProvider {
     ) -> BoxFuture<'a, Result<Option<PreparedBinpkg>, ExecError>> {
         Box::pin(async move {
             let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
+            let (_, replacing_cpvs) = self.merge_hints_for(&cfg, &task.cpv, &task.slot);
             if cfg.features.needs_instprep
                 || is_legacy_xpak(&task.pkg_path)
                 || !is_gpkg_path(&task.pkg_path)
+                || should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs)
             {
                 return Ok(None);
             }
@@ -422,6 +474,13 @@ impl MergeProvider for NativeMergeProvider {
         Box::pin(async move {
             let t0 = Instant::now();
             let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
+            let (soft_blockers, replacing_cpvs) = self.merge_hints_for(&cfg, &task.cpv, &task.slot);
+            if should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs) {
+                drop(prepared);
+                self.verify_binpkg_signature(task)?;
+                self.mark_daemon_delegated(&cfg);
+                return self.portage_daemon.merge_binpkg(task).await;
+            }
             let cfg_for_flush = cfg.clone();
             let pkgdir = self.pkgdir.clone();
             let chost = self.chost.clone();
@@ -429,7 +488,9 @@ impl MergeProvider for NativeMergeProvider {
             let (hook, env_flushed) = self.make_hook(task.slot.clone());
             let cpv = task.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let engine = MergeEngine::new(&cfg, &hook);
+                let engine = MergeEngine::new(&cfg, &hook)
+                    .with_soft_blockers(soft_blockers)
+                    .with_replacing_cpvs(replacing_cpvs);
                 let out = engine.commit_prepared_binpkg(prepared)?;
                 if let Some(dir) = pkgdir.as_deref() {
                     register_pkgdir_binpkg(
@@ -480,10 +541,14 @@ impl MergeProvider for NativeMergeProvider {
                 .clone()
                 .unwrap_or_else(|| build_dir.join("image"));
             let build_info_dir = build_dir.join("build-info");
-            let repo = {
-                let snap = ConsolidatedVdbMeta::load(&build_info_dir);
-                read_vdb_field(&build_info_dir, snap.as_ref(), "repository")
-            };
+            let repo = read_vdb_field(&build_info_dir, "repository");
+            let cfg = self.merge_config_for(&staged.cpv, &staged.slot, repo.as_deref());
+            let (soft_blockers, replacing_cpvs) =
+                self.merge_hints_for(&cfg, &staged.cpv, &staged.slot);
+            if should_delegate_backup_merge(&cfg, &staged.cpv, &staged.slot, &replacing_cpvs) {
+                self.mark_daemon_delegated(&cfg);
+                return self.portage_daemon.merge_ebuild(staged).await;
+            }
             let input = StagedMergeInput {
                 cpv: staged.cpv.clone(),
                 slot: staged.slot.clone(),
@@ -493,7 +558,6 @@ impl MergeProvider for NativeMergeProvider {
                 build_info_dir,
                 defined_phases: Vec::new(),
             };
-            let cfg = self.merge_config_for(&staged.cpv, &staged.slot, repo.as_deref());
             let cfg_for_flush = cfg.clone();
             let elog_classes = self.elog_classes.clone();
             let wave_flags = Arc::clone(&self.wave_flags);
@@ -501,7 +565,9 @@ impl MergeProvider for NativeMergeProvider {
             let cpv = staged.cpv.clone();
             let cpv_for_elog = staged.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let engine = MergeEngine::new(&cfg, &hook);
+                let engine = MergeEngine::new(&cfg, &hook)
+                    .with_soft_blockers(soft_blockers)
+                    .with_replacing_cpvs(replacing_cpvs);
                 let out = engine.merge_staged(&input)?;
                 // Drain build-phase elog/ewarn files in `temp/logging/` BEFORE
                 // cleaning `build_dir` so zero-hook source builds never discard
@@ -543,31 +609,29 @@ impl MergeProvider for NativeMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
+            let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
+            let (soft_blockers, replacing_cpvs) = self.merge_hints_for(&cfg, &task.cpv, &task.slot);
             // Enforce OpenPGP signature policy BEFORE delegating legacy xpak
-            // archives so `.tbz2`/`.xpak` can never bypass signature checks.
-            if is_legacy_xpak(&task.pkg_path) {
+            // archives or `unmerge-backup` / `downgrade-backup` merges so
+            // signature enforcement can never be bypassed.
+            if is_legacy_xpak(&task.pkg_path)
+                || should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs)
+            {
                 self.verify_binpkg_signature(task)?;
-                self.wave_flags.mark_daemon_started();
-                let outcome = self.portage_daemon.merge_binpkg(task).await?;
-                if self.merge_config.eroot.join("usr/share/info").is_dir() {
-                    self.wave_flags.record_touch(false, false, true);
-                }
-                return Ok(outcome);
+                self.mark_daemon_delegated(&cfg);
+                return self.portage_daemon.merge_binpkg(task).await;
             }
             let this = self.clone();
             let task_owned = task.clone();
-            let cfg_for_flush = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
+            let cfg_for_flush = cfg.clone();
             let (hook, env_flushed) = self.make_hook(task.slot.clone());
             let cpv = task.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
                 this.verify_binpkg_signature(&task_owned)?;
                 let input = binpkg_input(&task_owned);
-                let cfg = this.merge_config_for(
-                    &task_owned.cpv,
-                    &task_owned.slot,
-                    task_owned.repo.as_deref(),
-                );
-                let engine = MergeEngine::new(&cfg, &hook);
+                let engine = MergeEngine::new(&cfg, &hook)
+                    .with_soft_blockers(soft_blockers)
+                    .with_replacing_cpvs(replacing_cpvs);
                 let out = engine.merge_binpkg(&input).map_err(|e| ExecError::Merge {
                     cpv: task_owned.cpv.clone(),
                     message: e.to_string(),
@@ -610,11 +674,23 @@ impl MergeProvider for NativeMergeProvider {
         Box::pin(async move {
             let t0 = Instant::now();
             let pkg_vdb = self.merge_config.vdb_dir.join(cpv);
-            let snap = ConsolidatedVdbMeta::load(&pkg_vdb);
-            let slot =
-                read_vdb_field(&pkg_vdb, snap.as_ref(), "SLOT").unwrap_or_else(|| "0".to_owned());
-            let repo = read_vdb_field(&pkg_vdb, snap.as_ref(), "repository");
+            let fields = read_vdb_fields(&pkg_vdb);
+            let slot = fields
+                .get("SLOT")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("0")
+                .to_owned();
+            let repo = fields
+                .get("repository")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let cfg = self.merge_config_for(cpv, &slot, repo.as_deref());
+            if cfg.features.unmerge_backup {
+                self.mark_daemon_delegated(&cfg);
+                return self.portage_daemon.unmerge(cpv, reason).await;
+            }
             let cfg_for_flush = cfg.clone();
             let (hook, env_flushed) = self.make_hook(slot);
             let cpv_owned = cpv.to_owned();
@@ -659,6 +735,7 @@ impl MergeProvider for NativeMergeProvider {
     ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
             let flags = self.wave_flags.take_all();
+            self.clear_wave_context();
             let needs_initial_env_update =
                 mortis_merge::finalize::needs_initial_env_update(&self.merge_config.eroot);
             if flags.daemon_started || flags.touched_env_d || needs_initial_env_update {

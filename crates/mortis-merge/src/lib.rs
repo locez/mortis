@@ -87,8 +87,12 @@ pub struct MergeFeatures {
 impl MergeFeatures {
     /// Returns `true` when active `FEATURES` require running the `preinst`
     /// lifecycle hook even if `DEFINED_PHASES` omits `preinst` (`VDB-2`).
+    ///
+    /// Note: `unmerge-backup` and `downgrade-backup` run inside Portage's
+    /// Python `dblink._pre_merge_backup` (`quickpkg`), not `pkg_preinst`, so
+    /// callers delegate those merges/unmerges to the Portage daemon directly.
     pub fn requires_preinst_hook(&self) -> bool {
-        self.suidctl || self.selinux || self.unmerge_backup || self.downgrade_backup
+        self.suidctl || self.selinux
     }
 }
 

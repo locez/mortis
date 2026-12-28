@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mortis_store::digest::HashAlgo;
 use mortis_store::lock::LockGuard;
 use mortis_store::packages::{PackagesIndex, parse_packages};
+use mortis_store::vdb::{VDB_CONSOLIDATED_FIELDS, read_vdb_field, read_vdb_fields};
 
 use crate::jobserver::{is_root_euid, lookup_portage_ids};
 
@@ -25,93 +26,6 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const CLEARSIGN_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
 const SIG_BEGIN: &str = "-----BEGIN PGP SIGNATURE-----";
-
-/// Exact field set covered by Portage 3.0.83's `#format=1` consolidated VDB
-/// `metadata` snapshot (`portage.dbapi.vartree._METADATA_FILE_FIELDS`).
-const CONSOLIDATED_VDB_FIELDS: &[&str] = &[
-    "BDEPEND",
-    "BUILD_ID",
-    "BUILD_TIME",
-    "CHOST",
-    "COUNTER",
-    "DEFINED_PHASES",
-    "DEPEND",
-    "DESCRIPTION",
-    "EAPI",
-    "HOMEPAGE",
-    "IDEPEND",
-    "IUSE",
-    "KEYWORDS",
-    "LICENSE",
-    "PDEPEND",
-    "PROPERTIES",
-    "PROVIDES",
-    "RDEPEND",
-    "REQUIRES",
-    "RESTRICT",
-    "SLOT",
-    "USE",
-    "repository",
-];
-
-/// Validated snapshot of Portage 3.0.83's `#format=1` consolidated VDB
-/// `metadata` file (`KEY=value\n` terminated by `#dir_mtime=<st_mtime_ns>`).
-pub(crate) struct ConsolidatedVdbMeta {
-    fields: BTreeMap<String, String>,
-}
-
-impl ConsolidatedVdbMeta {
-    /// Loads `<vdb_dir>/metadata` iff its `#format=1` header and trailing
-    /// `#dir_mtime=<st_mtime_ns>` match the directory's current `st_mtime_ns`
-    /// (matching `portage.dbapi.vartree._read_metadata_file`).
-    pub(crate) fn load(vdb_dir: &Path) -> Option<Self> {
-        let dir_meta = fs::metadata(vdb_dir).ok()?;
-        let dir_mtime_ns =
-            i128::from(dir_meta.mtime()) * 1_000_000_000 + i128::from(dir_meta.mtime_nsec());
-        let text = fs::read_to_string(vdb_dir.join("metadata")).ok()?;
-        let mut version: Option<u32> = None;
-        let mut recorded_mtime: Option<i128> = None;
-        let mut fields = BTreeMap::new();
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.starts_with('#') {
-                if let Some(v) = line.strip_prefix("#format=") {
-                    let parsed = v.trim().parse::<u32>().ok()?;
-                    if parsed != 1 {
-                        return None;
-                    }
-                    version = Some(parsed);
-                } else if let Some(m) = line.strip_prefix("#dir_mtime=") {
-                    recorded_mtime = Some(m.trim().parse::<i128>().ok()?);
-                }
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                fields.insert(k.to_owned(), v.to_owned());
-            }
-        }
-        (version == Some(1) && recorded_mtime == Some(dir_mtime_ns)).then_some(Self { fields })
-    }
-}
-
-/// Reads a whitespace-normalized VDB metadata value from `vdb_dir`, honoring
-/// Portage 3.0.83's `#format=1` consolidated `metadata` snapshot when valid
-/// and falling back to individual files for non-consolidated keys or stale/
-/// absent snapshots.
-pub(crate) fn read_vdb_field(
-    vdb_dir: &Path,
-    consolidated: Option<&ConsolidatedVdbMeta>,
-    key: &str,
-) -> Option<String> {
-    if let Some(snap) = consolidated
-        && CONSOLIDATED_VDB_FIELDS.contains(&key)
-    {
-        let raw = snap.fields.get(key)?;
-        return normalize_vdb_value(raw);
-    }
-    let raw = fs::read_to_string(vdb_dir.join(key)).ok()?;
-    normalize_vdb_value(&raw)
-}
 
 fn normalize_vdb_value(raw: &str) -> Option<String> {
     let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -232,7 +146,15 @@ pub(crate) fn register_pkgdir_binpkg(
     }
 
     let vdb_dir = eroot.join("var/db/pkg").join(cpv);
-    let consolidated = ConsolidatedVdbMeta::load(&vdb_dir);
+    let vdb_fields = read_vdb_fields(&vdb_dir);
+    let get_vdb_field = |key: &str| -> Option<String> {
+        let raw = if VDB_CONSOLIDATED_FIELDS.contains(&key) {
+            vdb_fields.get(key)?.as_str()
+        } else {
+            return read_vdb_field(&vdb_dir, key).and_then(|s| normalize_vdb_value(&s));
+        };
+        normalize_vdb_value(raw)
+    };
     let mut stanza = BTreeMap::new();
     stanza.insert("CPV".to_owned(), cpv.to_owned());
     stanza.insert("PATH".to_owned(), rel_path.clone());
@@ -240,12 +162,12 @@ pub(crate) fn register_pkgdir_binpkg(
     stanza.insert("MTIME".to_owned(), mtime_str);
 
     for &key in DIRECT_VDB_KEYS {
-        if let Some(val) = read_vdb_field(&vdb_dir, consolidated.as_ref(), key) {
+        if let Some(val) = get_vdb_field(key) {
             stanza.insert(key.to_owned(), val);
         }
     }
     for &(vdb_key, idx_key) in TRANSLATED_VDB_KEYS {
-        if let Some(val) = read_vdb_field(&vdb_dir, consolidated.as_ref(), vdb_key) {
+        if let Some(val) = get_vdb_field(vdb_key) {
             stanza.insert(idx_key.to_owned(), val);
         }
     }

@@ -317,34 +317,55 @@ fn fs2_staging_dir_refuses_preplanted_symlink_and_enforces_0700() {
         defined_phases: Vec::new(),
     };
 
-    // Pre-planted symlink at <tmpdir>/mortis-merge MUST be refused!
+    // Pre-planted attacker symlink at predictable `<tmpdir>/mortis-merge` is
+    // completely ignored because staging allocates a unique per-operation top-level
+    // `mortis-merge-<pid>-<seq>-<rand>/<cat>/<pf>` tree (`0700` at every level).
     let outside = fx.dir.join("attacker-outside");
     fs::create_dir_all(&outside).unwrap();
     symlink(&outside, fx.cfg.tmpdir.join("mortis-merge")).unwrap();
-    let err = prepare_binpkg(&fx.cfg, &input).unwrap_err();
-    assert!(matches!(err, MergeError::Io { .. }), "got {err:?}");
-    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
-    fs::remove_file(fx.cfg.tmpdir.join("mortis-merge")).unwrap();
-
-    // Pre-planted 0755 directory MUST also be refused!
-    fs::create_dir(fx.cfg.tmpdir.join("mortis-merge")).unwrap();
-    fs::set_permissions(
-        fx.cfg.tmpdir.join("mortis-merge"),
-        Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    assert!(prepare_binpkg(&fx.cfg, &input).is_err());
-    fs::remove_dir(fx.cfg.tmpdir.join("mortis-merge")).unwrap();
-
-    // Clean tmpdir allocates both parent and unique leaf as 0700!
     let prep = prepare_binpkg(&fx.cfg, &input).unwrap();
-    let parent_mode = fs::symlink_metadata(fx.cfg.tmpdir.join("mortis-merge"))
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    let leaf = prep.staging_dir().to_path_buf();
+    let cat_dir = leaf.parent().unwrap().to_path_buf();
+    let top_dir = cat_dir.parent().unwrap().to_path_buf();
+    assert_eq!(top_dir.parent(), Some(fx.cfg.tmpdir.as_path()));
+    assert!(
+        top_dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("mortis-merge-")
+    );
+    for d in [&top_dir, &cat_dir, &leaf] {
+        assert_eq!(fs::symlink_metadata(d).unwrap().mode() & 0o777, 0o700);
+    }
+
+    // Regression (`#37`): Portage `EbuildBuildDir` chmod's `dirname(PORTAGE_BUILDDIR)`
+    // and `dirname(catdir)` to `0770` during bash hooks (`profile.bashrc` / `preinst`).
+    // Subsequent `prepare_binpkg` calls must keep succeeding cleanly without failing
+    // on a reused shared parent!
+    fs::set_permissions(&cat_dir, Permissions::from_mode(0o770)).unwrap();
+    fs::set_permissions(&top_dir, Permissions::from_mode(0o770)).unwrap();
+    let prep2 = prepare_binpkg(&fx.cfg, &input).unwrap();
+    assert_ne!(prep2.staging_dir(), prep.staging_dir());
+    let top_dir2 = prep2
+        .staging_dir()
+        .parent()
         .unwrap()
-        .mode()
-        & 0o777;
-    let leaf_mode = fs::symlink_metadata(prep.staging_dir()).unwrap().mode() & 0o777;
-    assert_eq!(parent_mode, 0o700);
-    assert_eq!(leaf_mode, 0o700);
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    drop(prep);
+    drop(prep2);
+    assert!(
+        !top_dir.exists(),
+        "top-level staging dir must clean up on drop"
+    );
+    assert!(
+        !top_dir2.exists(),
+        "second top-level staging dir must clean up on drop"
+    );
+    fs::remove_file(fx.cfg.tmpdir.join("mortis-merge")).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,6 +1182,17 @@ fn vdb14_mtimedb_cross_root_unknown_keys_backup_guard_and_promote_remap() {
         myopts: BTreeMap::new(),
         binpkgs: None,
     };
+    // Strict `prev.mergelist.len() > 1` (`_emerge/actions.py:902`): a 1-package
+    // wave must NOT rotate into `resume_backup` even when `resume_backup` is None!
+    let mut db_strict = MtimeDb::default();
+    db_strict.begin_resume(one_pkg.clone());
+    assert!(db_strict.resume_backup.is_none());
+    db_strict.begin_resume(big_backup.clone());
+    assert!(
+        db_strict.resume_backup.is_none(),
+        "1-entry resume must not rotate into empty resume_backup"
+    );
+
     let mut db2 = MtimeDb::default();
     db2.begin_resume(big_backup.clone());
     db2.begin_resume(one_pkg);
@@ -1366,7 +1398,8 @@ fn fs19_vdb15_ro_mount_empty_abort_merge_sync_infopath_install_mask_and_ro_vdb()
         matches!(err, MergeError::InvalidInput(m) if m.contains("PORTAGE_PACKAGE_EMPTY_ABORT"))
     );
 
-    // `find_ro_mounts_from_mountinfo` matches RO mount by st_dev and ignores RW mounts.
+    // `find_ro_mounts_from_mountinfo` matches RO mounts by longest prefix / superblock
+    // without false EROFS on single-file RO bind mounts or RW submounts under RO parents.
     let target_dir = fx.cfg.root.to_string_lossy();
     let mountinfo_ro = format!(
         "10 1 0:99 / {target_dir} ro,relatime - tmpfs tmpfs ro\n\
@@ -1374,7 +1407,7 @@ fn fs19_vdb15_ro_mount_empty_abort_merge_sync_infopath_install_mask_and_ro_vdb()
     );
     assert_eq!(
         find_ro_mounts_from_mountinfo(&mountinfo_ro, std::slice::from_ref(&fx.cfg.root)),
-        vec![target_dir.into_owned()]
+        vec![target_dir.to_string()]
     );
     let mountinfo_rw = format!(
         "10 1 0:99 / {} rw,relatime - tmpfs tmpfs rw\n",
@@ -1382,6 +1415,36 @@ fn fs19_vdb15_ro_mount_empty_abort_merge_sync_infopath_install_mask_and_ro_vdb()
     );
     assert!(
         find_ro_mounts_from_mountinfo(&mountinfo_rw, std::slice::from_ref(&fx.cfg.root)).is_empty()
+    );
+
+    // Container/bwrap single-file RO bind mount sharing the same `st_dev` as RW parent
+    // MUST NOT poison sibling directories!
+    let single_file = fx.cfg.root.join("etc/resolv.conf");
+    fs::create_dir_all(single_file.parent().unwrap()).unwrap();
+    fs::write(&single_file, b"nameserver 1.1.1.1\n").unwrap();
+    let ro_sub = fx.cfg.root.join("ro_bind");
+    let rw_under_ro = ro_sub.join("rw_sub");
+    fs::create_dir_all(&rw_under_ro).unwrap();
+    let mountinfo_container = format!(
+        "10 1 0:99 / {target_dir} rw,relatime - ext4 /dev/sda1 rw\n\
+         11 10 0:99 /etc/resolv.conf {} ro,nosuid - ext4 /dev/sda1 rw\n\
+         12 10 0:99 /ro_bind {} ro,nosuid - ext4 /dev/sda1 rw\n\
+         13 12 0:99 /rw_sub {} rw,relatime - ext4 /dev/sda1 rw\n",
+        single_file.display(),
+        ro_sub.display(),
+        rw_under_ro.display(),
+    );
+    assert!(
+        find_ro_mounts_from_mountinfo(
+            &mountinfo_container,
+            &[fx.cfg.root.join("etc"), fx.cfg.vdb_dir.clone(), rw_under_ro],
+        )
+        .is_empty(),
+        "single-file RO bind mount and RW submount under RO bind mount must not false-trigger EROFS"
+    );
+    assert_eq!(
+        find_ro_mounts_from_mountinfo(&mountinfo_container, std::slice::from_ref(&ro_sub)),
+        vec![ro_sub.to_string_lossy().into_owned()]
     );
 
     // `commit_vdb_dir` succeeds even when old VDB contains 0555 read-only subdir (`VDB-15`).

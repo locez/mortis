@@ -454,10 +454,22 @@ fn shared_unmerge_build_dir_passed_to_prerm_and_postrm_and_cleaned_up() {
     assert_eq!(calls[1].phase, PhaseKind::Postrm);
     assert_eq!(calls[0].build_dir, calls[1].build_dir);
     let shared_dir = calls[0].build_dir.as_ref().unwrap();
-    assert!(shared_dir.starts_with(cfg.tmpdir.join("mortis-unmerge")));
+    let rel = shared_dir
+        .strip_prefix(&cfg.tmpdir)
+        .expect("unmerge build_dir must live under tmpdir");
+    let top_name = rel
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .unwrap_or("");
     assert!(
-        !shared_dir.exists(),
-        "shared mortis-unmerge dir must be cleaned up on drop"
+        top_name.starts_with("mortis-unmerge-"),
+        "expected unique top-level mortis-unmerge-* dir, got {}",
+        shared_dir.display()
+    );
+    assert!(
+        !cfg.tmpdir.join(top_name).exists(),
+        "unique mortis-unmerge-* tree must be cleaned up on drop"
     );
     assert!(*seen_handoff.lock().unwrap());
 }

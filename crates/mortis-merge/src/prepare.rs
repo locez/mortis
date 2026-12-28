@@ -12,10 +12,12 @@
 //! merge transaction as [`crate::transaction::merge_binpkg`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -63,56 +65,71 @@ fn verify_private_dir(path: &Path) -> Result<(), MergeError> {
     Ok(())
 }
 
-/// Safely allocates a unique `0700` staging directory under
-/// `<tmpdir>/<parent_name>/<cat>_<pf>-<pid>-<seq>-<rand>` without TOCTOU/LPE
-/// risks on world-writable `/var/tmp` (`FS-2`):
-/// - Creates `<tmpdir>/<parent_name>` with `mkdir(..., 0o700)` or, if it
-///   already exists, strictly verifies via `lstat` that it is a non-symlink
-///   directory owned by `geteuid()` with mode `0700`.
-/// - Allocates a unique `0700` leaf via `mkdir(..., 0o700)` + `random_u64()`,
-///   retrying on `EEXIST`.
+/// Safely allocates a unique per-operation `0700` staging tree under
+/// `<tmpdir>/<parent_name>-<pid>-<seq>-<rand>/<cat>/<pf>` without TOCTOU/LPE
+/// risks on world-writable `/var/tmp` (`FS-2`), returning `(top_dir, leaf_dir)`.
+///
+/// Using a unique per-operation top-level directory (`top_dir`) guarantees:
+/// - No shared predictable `<tmpdir>/<parent_name>` parent exists (immune to
+///   pre-planted symlinks AND immune to Portage `EbuildBuildDir` `chmod 0770`
+///   mutating `dirname(PORTAGE_BUILDDIR)` / `dirname(catdir)` during bash hooks).
+/// - Dropping `DirCleanupGuard(top_dir, ...)` removes the entire staging tree
+///   cleanly without leaving empty parent directories behind.
 pub(crate) fn alloc_secure_staging_dir(
     tmpdir: &Path,
     parent_name: &str,
     category: &str,
     pf: &str,
-) -> Result<PathBuf, MergeError> {
+) -> Result<(PathBuf, PathBuf), MergeError> {
     fs::create_dir_all(tmpdir).map_err(|e| io_err(tmpdir, e))?;
-    let parent = tmpdir.join(parent_name);
-    match DirBuilder::new().mode(0o700).create(&parent) {
-        Ok(()) => {
-            fs::set_permissions(&parent, Permissions::from_mode(0o700))
-                .map_err(|e| io_err(&parent, e))?;
-            verify_private_dir(&parent)?;
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            verify_private_dir(&parent)?;
-        }
-        Err(e) => return Err(io_err(&parent, e)),
-    }
 
     let safe_cat = category.replace('/', "_");
     let safe_pf = pf.replace('/', "_");
     for _ in 0..STAGING_CREATE_ATTEMPTS {
         let seq = next_stage_seq();
         let rand = random_u64();
-        let cand = parent.join(format!(
-            "{safe_cat}_{safe_pf}-{}-{seq}-{rand:016x}",
+        let top = tmpdir.join(format!(
+            "{parent_name}-{}-{seq}-{rand:016x}",
             std::process::id()
         ));
-        match DirBuilder::new().mode(0o700).create(&cand) {
+        match DirBuilder::new().mode(0o700).create(&top) {
             Ok(()) => {
-                fs::set_permissions(&cand, Permissions::from_mode(0o700))
-                    .map_err(|e| io_err(&cand, e))?;
-                verify_private_dir(&cand)?;
-                return Ok(cand);
+                let res = (|| -> Result<PathBuf, MergeError> {
+                    fs::set_permissions(&top, Permissions::from_mode(0o700))
+                        .map_err(|e| io_err(&top, e))?;
+                    verify_private_dir(&top)?;
+                    let cat_dir = top.join(&safe_cat);
+                    DirBuilder::new()
+                        .mode(0o700)
+                        .create(&cat_dir)
+                        .map_err(|e| io_err(&cat_dir, e))?;
+                    fs::set_permissions(&cat_dir, Permissions::from_mode(0o700))
+                        .map_err(|e| io_err(&cat_dir, e))?;
+                    verify_private_dir(&cat_dir)?;
+                    let leaf = cat_dir.join(&safe_pf);
+                    DirBuilder::new()
+                        .mode(0o700)
+                        .create(&leaf)
+                        .map_err(|e| io_err(&leaf, e))?;
+                    fs::set_permissions(&leaf, Permissions::from_mode(0o700))
+                        .map_err(|e| io_err(&leaf, e))?;
+                    verify_private_dir(&leaf)?;
+                    Ok(leaf)
+                })();
+                match res {
+                    Ok(leaf) => return Ok((top, leaf)),
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&top);
+                        return Err(err);
+                    }
+                }
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io_err(&cand, e)),
+            Err(e) => return Err(io_err(&top, e)),
         }
     }
     Err(io_err(
-        &parent,
+        tmpdir,
         io::Error::new(
             ErrorKind::AlreadyExists,
             "exhausted unique staging directory attempts",
@@ -204,9 +221,9 @@ pub fn prepare_binpkg(
 ) -> Result<PreparedBinpkg, MergeError> {
     let parsed = parse_cpv(&input.cpv)?;
     let pf = parsed.pf();
-    let staging_dir =
+    let (staging_root, staging_dir) =
         alloc_secure_staging_dir(&config.tmpdir, "mortis-merge", &parsed.category, &pf)?;
-    let cleanup = DirCleanupGuard(staging_dir.clone(), !config.features.noclean);
+    let cleanup = DirCleanupGuard(staging_root, !config.features.noclean);
 
     let extracted = archive::extract_binpkg_for_root(&input.pkg_path, &staging_dir, &config.root)?;
 
@@ -406,57 +423,154 @@ pub(crate) fn image_has_any_non_dir(dir: &Path) -> Result<bool, MergeError> {
     Ok(false)
 }
 
-/// Checks `/proc/self/mountinfo` for read-only target mounts BEFORE mutating `/`
-/// (`portage/util/writeable_check.py:linux_ro_checker`, `FS-19`).
+/// Checks target directories for read-only mounts BEFORE mutating `/`
+/// (`FS-19`) using `statvfs(2)` (`ST_RDONLY`).
+///
+/// Querying `statvfs(dir)` directly checks each directory's exact kernel
+/// `vfsmount` + superblock read-only flags, accurately catching both RO
+/// superblocks and RO directory bind mounts while avoiding false `EROFS`
+/// triggered by container/bwrap single-file RO bind mounts sharing `/` `st_dev`
+/// or RW submounts nested beneath an RO parent.
 pub(crate) fn check_target_mounts_writable(
     config: &MergeConfig,
     image_dir: &Path,
 ) -> Result<(), MergeError> {
-    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
-        return Ok(());
-    };
     let root_norm = normalize_lexical(&config.root);
     let mut dirs: Vec<PathBuf> = vec![deepest_existing_dir(&config.vdb_dir)];
     collect_target_existing_dirs(&root_norm, image_dir, image_dir, &mut dirs);
-    let ro_mounts = find_ro_mounts_from_mountinfo(&mountinfo, &dirs);
-    if !ro_mounts.is_empty() {
-        return Err(MergeError::Io {
-            path: PathBuf::from(&ro_mounts[0]),
-            source: io::Error::from_raw_os_error(libc::EROFS),
-        });
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if seen.insert(dir.clone()) && is_dir_readonly_mount(&dir) {
+            return Err(MergeError::Io {
+                path: dir,
+                source: io::Error::from_raw_os_error(libc::EROFS),
+            });
+        }
     }
     Ok(())
 }
 
-/// Parses Linux `/proc/self/mountinfo` text and returns sorted mount points
-/// mounted read-only whose `st_dev` matches any existing directory in `dirs`.
+#[allow(unsafe_code)]
+fn is_dir_readonly_mount(dir: &Path) -> bool {
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `libc::statvfs` is a plain C struct; `c_path` is a valid
+    // NUL-terminated path passed to `statvfs(3)`.
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
+        return false;
+    }
+    (vfs.f_flag & libc::ST_RDONLY) != 0
+}
+
+struct MountInfoEntry {
+    path: PathBuf,
+    raw_mp: String,
+    mount_ro: bool,
+    super_ro: bool,
+}
+
+fn unescape_mountinfo_path(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn best_mount_for_dir<'a>(mounts: &'a [MountInfoEntry], dir: &Path) -> Option<&'a MountInfoEntry> {
+    let mut best: Option<(usize, &'a MountInfoEntry)> = None;
+    for entry in mounts {
+        if dir == entry.path || dir.starts_with(&entry.path) {
+            let depth = entry.path.components().count();
+            // On ties (stacked mounts on the same mount point), later mountinfo
+            // entries shadow earlier ones, so use `>=`.
+            if best.is_none_or(|(best_depth, _)| depth >= best_depth) {
+                best = Some((depth, entry));
+            }
+        }
+    }
+    best.map(|(_, entry)| entry)
+}
+
+/// Parses Linux `/proc/self/mountinfo` text and returns sorted read-only mount
+/// points affecting any directory in `dirs`.
+///
+/// Uses longest-prefix path matching (honoring stacked mounts and RW submounts
+/// beneath RO parents) so per-mount RO bind mounts (`attr1 == "ro"`,
+/// `attr2 == "rw"`) only match paths under that bind mount and never poison
+/// unrelated directories sharing the same `st_dev` (e.g. container/bwrap
+/// single-file RO bind mounts like `/etc/resolv.conf`). Falls back to `st_dev`
+/// matching strictly for superblock-level RO mounts (`attr2 == "ro"`).
 pub fn find_ro_mounts_from_mountinfo(mountinfo: &str, dirs: &[PathBuf]) -> Vec<String> {
-    let mut ro_devs: HashMap<u64, String> = HashMap::new();
+    let mut mounts: Vec<MountInfoEntry> = Vec::new();
+    let mut super_ro_devs: HashMap<u64, String> = HashMap::new();
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
         };
         let mut lfields = left.split(' ');
-        let (Some(mount_point), Some(attr1)) = (lfields.nth(4), lfields.next()) else {
+        let (Some(mount_point_raw), Some(attr1)) = (lfields.nth(4), lfields.next()) else {
             continue;
         };
         let rfields: Vec<&str> = right.split(' ').collect();
-        let Some(attr2) = rfields.get(2).or_else(|| rfields.get(1)) else {
-            continue;
-        };
-        let is_ro = attr1.split(',').any(|o| o == "ro") || attr2.split(',').any(|o| o == "ro");
-        if is_ro && let Ok(st) = fs::metadata(mount_point) {
-            ro_devs.insert(st.dev(), mount_point.to_owned());
+        let mount_ro = attr1.split(',').any(|o| o == "ro");
+        let super_ro = rfields
+            .get(2)
+            .is_some_and(|a| a.split(',').any(|o| o == "ro"));
+        let mp_unescaped = unescape_mountinfo_path(mount_point_raw);
+        let mp_norm = normalize_lexical(Path::new(&mp_unescaped));
+        if super_ro && let Ok(st) = fs::metadata(&mp_norm) {
+            super_ro_devs.insert(st.dev(), mp_unescaped.clone());
         }
+        mounts.push(MountInfoEntry {
+            path: mp_norm,
+            raw_mp: mp_unescaped,
+            mount_ro,
+            super_ro,
+        });
     }
-    if ro_devs.is_empty() {
+    if mounts.is_empty() {
         return Vec::new();
     }
-    let mut hit: Vec<String> = dirs
-        .iter()
-        .filter_map(|d| fs::metadata(d).ok().and_then(|st| ro_devs.get(&st.dev())))
-        .cloned()
-        .collect();
+    let mut hit: Vec<String> = Vec::new();
+    for dir in dirs {
+        let dir_lex = normalize_lexical(dir);
+        let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir_lex.clone());
+        let matched = best_mount_for_dir(&mounts, &dir_canon)
+            .or_else(|| (dir_lex != dir_canon).then(|| best_mount_for_dir(&mounts, &dir_lex))?);
+        if let Some(entry) = matched {
+            if entry.mount_ro || entry.super_ro {
+                hit.push(entry.raw_mp.clone());
+            }
+        } else if !super_ro_devs.is_empty()
+            && let Ok(st) = fs::metadata(dir)
+            && let Some(mp) = super_ro_devs.get(&st.dev())
+        {
+            hit.push(mp.clone());
+        }
+    }
     hit.sort();
     hit.dedup();
     hit
@@ -541,46 +655,71 @@ pub(crate) fn find_slot_instances(
     extra_replacing: &[String],
 ) -> Result<Vec<InstalledInstance>, MergeError> {
     let cat_dir = vdb_dir.join(&new_cpv.category);
-    let rd = match fs::read_dir(&cat_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_err(&cat_dir, e)),
-    };
     let target_slot = base_slot(new_slot);
     let new_cpv_str = new_cpv.to_string();
     let extra_set: HashSet<&str> = extra_replacing.iter().map(String::as_str).collect();
+    let mut seen_cpvs: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.')
-            || name.starts_with("-MERGING-")
-            || !entry.file_type().is_ok_and(|t| t.is_dir())
-        {
+    match fs::read_dir(&cat_dir) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.')
+                    || name.starts_with("-MERGING-")
+                    || !entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    continue;
+                }
+                let cpv_str = format!("{}/{name}", new_cpv.category);
+                if exclude_cpv == Some(cpv_str.as_str()) {
+                    continue;
+                }
+                let Ok(parsed) = cpv_str.parse::<Cpv>() else {
+                    continue;
+                };
+                if parsed.package != new_cpv.package {
+                    continue;
+                }
+                let dir = entry.path();
+                let slot = read_vdb_field(&dir, "SLOT").unwrap_or_else(|| "0".to_owned());
+                // Match Portage `vartree.py:4463-4467`: always include matching same-CPV
+                // regardless of stale on-disk SLOT (multislot / unapplied `slotmove`),
+                // plus any explicitly supplied post-`slotmove` replacing CPVs (`FS-11`).
+                let slot_matches = base_slot(&slot) == target_slot
+                    || cpv_str == new_cpv_str
+                    || extra_set.contains(cpv_str.as_str());
+                if !slot_matches {
+                    continue;
+                }
+                seen_cpvs.insert(cpv_str.clone());
+                out.push(InstalledInstance {
+                    cpv: cpv_str,
+                    parsed,
+                    counter: read_counter(&dir),
+                    defined_phases: resolve_defined_phases(&dir, &[]),
+                    contents: read_vdb_contents(&dir)?,
+                    vdb_dir: dir,
+                });
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(&cat_dir, e)),
+    }
+    // Also honor explicitly supplied replacing CPVs across `move` renames
+    // whose on-disk VDB `(category, package)` differs from `new_cpv` (`FS-11`).
+    for extra_cpv in extra_replacing {
+        if exclude_cpv == Some(extra_cpv.as_str()) || !seen_cpvs.insert(extra_cpv.clone()) {
             continue;
         }
-        let cpv_str = format!("{}/{name}", new_cpv.category);
-        if exclude_cpv == Some(cpv_str.as_str()) {
-            continue;
-        }
-        let Ok(parsed) = cpv_str.parse::<Cpv>() else {
+        let Ok(parsed) = extra_cpv.parse::<Cpv>() else {
             continue;
         };
-        if parsed.package != new_cpv.package {
-            continue;
-        }
-        let dir = entry.path();
-        let slot = read_vdb_field(&dir, "SLOT").unwrap_or_else(|| "0".to_owned());
-        // Match Portage `vartree.py:4463-4467`: always include matching same-CPV
-        // regardless of stale on-disk SLOT (multislot / unapplied `slotmove`),
-        // plus any explicitly supplied post-`slotmove` replacing CPVs (`FS-11`).
-        let slot_matches = base_slot(&slot) == target_slot
-            || cpv_str == new_cpv_str
-            || extra_set.contains(cpv_str.as_str());
-        if !slot_matches {
+        let dir = vdb_dir.join(&parsed.category).join(parsed.pf());
+        if !dir.is_dir() {
             continue;
         }
         out.push(InstalledInstance {
-            cpv: cpv_str,
+            cpv: extra_cpv.clone(),
             parsed,
             counter: read_counter(&dir),
             defined_phases: resolve_defined_phases(&dir, &[]),

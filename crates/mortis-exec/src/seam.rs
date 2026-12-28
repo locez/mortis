@@ -232,6 +232,10 @@ pub trait BuildRunner: Send + Sync {
 /// Seam: serialized merge/unmerge/wave-finalization provider (Portage `dblink`
 /// helper in Phase 3A; drop-in replaceable by pure-Rust `mortis-merge` in 3B).
 pub trait MergeProvider: Send + Sync {
+    /// Supplies per-wave plan context (planned PMS soft-blocker CPVs and
+    /// post-`slotmove`/`move` replacing CPVs) before any merge begins.
+    fn configure_wave_plan(&self, _plan: &mortis_plan::ResolvePlan) {}
+
     /// Merges a staged source build from `${D}` + `build-info/`.
     fn merge_ebuild<'a>(
         &'a self,

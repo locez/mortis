@@ -24,7 +24,7 @@ use std::path::Path;
 
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep, parse_dep_expr};
 use mortis_store::config::{ConfiguredSet, PortageConfig, SetPluginExpander};
-use mortis_store::vdb::{VdbIndex, VdbPkg, vdb_packages_owning};
+use mortis_store::vdb::{VdbIndex, VdbPkg, vdb_packages_owning_in_eroot};
 
 use crate::target::{TargetError, format_set_did_you_mean};
 use crate::updates::{effective_vdb_cpv_slot, rewrite_dep_atom, rewrite_dep_expr};
@@ -133,10 +133,11 @@ impl<'a> SetExpansionCache<'a> {
         let inc_refs: Vec<&str> = key.0.iter().map(String::as_str).collect();
         let exc_refs: Vec<&str> = key.1.iter().map(String::as_str).collect();
         let eroot = config.eroot();
-        let atoms: Vec<DepAtom> = vdb_packages_owning(&eroot, vdb, &inc_refs, &exc_refs)
-            .into_iter()
-            .filter_map(|pkg| vdb_slot_atom(config, pkg))
-            .collect();
+        let atoms: Vec<DepAtom> =
+            vdb_packages_owning_in_eroot(&config.root, &eroot, vdb, &inc_refs, &exc_refs)
+                .into_iter()
+                .filter_map(|pkg| vdb_slot_atom(config, pkg))
+                .collect();
         self.owner_results.insert(key, atoms.clone());
         atoms
     }

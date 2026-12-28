@@ -632,7 +632,7 @@ fn p1_eprefix_variable_set_use_anyof_self_block_and_profiles_updates() {
     write_vdb_pkg(&tmp, "opt/gentoo", "sys-fs/zfs-2.4.0", "0", "");
     tmp.write(
         "opt/gentoo/var/db/pkg/sys-fs/zfs-2.4.0/CONTENTS",
-        "obj /lib/modules/6.12/zfs.ko deadbeef 1700000000\n",
+        "obj /opt/gentoo/lib/modules/6.12/zfs.ko deadbeef 1700000000\n",
     );
 
     let cfg = PortageConfig::load(&LoadOptions {

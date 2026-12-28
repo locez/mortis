@@ -420,8 +420,9 @@ fn keep_going_live_mark_merged_failed_first_pretend_tree_and_resume_completion()
         corrupt: false,
     });
 
-    // Seed an existing Portage mtimedb so rotation into `resume_backup` and
-    // metadata preservation are verified end-to-end.
+    // Seed an existing multi-entry Portage mtimedb (`len > 1`, matching
+    // `_emerge/actions.py:902`) so rotation into `resume_backup` and metadata
+    // preservation are verified end-to-end.
     let eroot = rf.eroot_str();
     rf.write_mtimedb(&json!({
         "info": {"/usr/share/info": 111},
@@ -430,8 +431,11 @@ fn keep_going_live_mark_merged_failed_first_pretend_tree_and_resume_completion()
         "updates": {"/var/db/repos/gentoo/profiles/updates/1Q-2026": 444},
         "version": "3.0.83",
         "resume": {
-            "favorites": ["app-misc/prior"],
-            "mergelist": [["ebuild", eroot, "app-misc/prior-1.0", "merge"]],
+            "favorites": ["app-misc/prior", "app-misc/prior-two"],
+            "mergelist": [
+                ["ebuild", eroot, "app-misc/prior-1.0", "merge"],
+                ["ebuild", eroot, "app-misc/prior-two-1.0", "merge"]
+            ],
             "myopts": {"--update": true}
         }
     }));
@@ -1101,5 +1105,29 @@ fn resume_mtimedb_populates_and_prunes_binpkgs_metadata_with_build_id_pinning() 
         db2["resume"].get("binpkgs").is_none(),
         "ebuild-only resume wave must omit binpkgs: {}",
         db2["resume"]
+    );
+
+    // Strict `len(mergelist) > 1` (`VDB-14`): seeding a 1-entry `resume` with no
+    // `resume_backup` and starting a new failing wave must NOT rotate the 1-entry
+    // list into `resume_backup` (matching Portage `_emerge/actions.py:902`).
+    let eroot = rf.eroot_str();
+    rf.write_mtimedb(&json!({
+        "info": {},
+        "ldpath": {},
+        "starttime": 0,
+        "updates": {},
+        "version": "3.0.83",
+        "resume": {
+            "favorites": ["app-misc/solo-prior"],
+            "mergelist": [["ebuild", eroot, "app-misc/solo-prior-1.0", "merge"]],
+            "myopts": {"--update": true}
+        }
+    }));
+    let solo_out = rf.run_weave(&["app-misc/src-fail"]);
+    assert_eq!(solo_out.status.code(), Some(1));
+    let db_solo = rf.read_mtimedb().expect("mtimedb written");
+    assert!(
+        db_solo.get("resume_backup").is_none(),
+        "1-entry prior resume must NOT rotate into resume_backup: {db_solo}"
     );
 }

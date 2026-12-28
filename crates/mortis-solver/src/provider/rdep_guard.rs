@@ -101,11 +101,13 @@ impl PortageProvider<'_> {
                     kept.pdepend.as_str(),
                 ),
             };
-            let mentions_changed = [rdepend, idepend, pdepend]
-                .iter()
-                .any(|raw| changed_pkgs.iter().any(|pkg| raw.contains(pkg.as_str())));
-            if !mentions_changed {
-                continue;
+            if updates.is_empty() {
+                let mentions_changed = [rdepend, idepend, pdepend]
+                    .iter()
+                    .any(|raw| changed_pkgs.iter().any(|pkg| raw.contains(pkg.as_str())));
+                if !mentions_changed {
+                    continue;
+                }
             }
 
             let mut is_broken = false;

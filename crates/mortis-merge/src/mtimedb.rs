@@ -577,16 +577,14 @@ impl MtimeDb {
 
     /// Rotates any existing multi-entry `resume` (`len(mergelist) > 1`,
     /// matching Portage `_emerge/actions.py:902`) into `resume_backup` so a
-    /// single-package wave never clobbers a prior `resume_backup` (when no
-    /// `resume_backup` exists yet, preserves a single-entry prior list rather
-    /// than discarding it), then sets `resume = Some(list)` when
-    /// `list.mergelist` is non-empty.
+    /// single-package wave never rotates into or clobbers `resume_backup`,
+    /// then sets `resume = Some(list)` when `list.mergelist` is non-empty.
     pub fn begin_resume(&mut self, list: ResumeList) {
         let prev_installed = std::mem::take(&mut self.resume_installed);
         let prev_extra = std::mem::take(&mut self.resume_extra);
         if let Some(prev) = self.resume.take() {
             let prev_len = prev.mergelist.len() + prev_installed.len();
-            if prev_len > 1 || (self.resume_backup.is_none() && prev_len > 0) {
+            if prev_len > 1 {
                 self.resume_backup = Some(prev);
                 self.resume_backup_installed = prev_installed;
                 self.resume_backup_extra = prev_extra;

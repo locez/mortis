@@ -27,9 +27,7 @@ use super::SyncOptions;
 use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_json};
 use super::diff::{WARMED_SNAPSHOT_NOTE, capture_pre_sync_baseline, compute_post_sync_diff};
 use super::git::sync_git;
-use super::postsync::{
-    PostSyncOutcome, load_sync_hooks_only_on_change, run_global_postsync_hooks, run_postsync_hooks,
-};
+use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
 use super::proc::{ActiveProcessRegistry, SyncCtx};
 use super::rsync::{RsyncStrategy, select_rsync_strategy, sync_emaint, sync_rsync};
 use crate::args::Verbosity;
@@ -126,8 +124,9 @@ impl SyncEmergeLogger {
     }
 
     /// Appends a monotonic `( === sync, === Sync completed for <repo>)` pair
-    /// under Portage's `.emerge.log.portage_lockfile` OFD lock for `qlop -s` /
-    /// `emlop` parity. Best-effort: unwritable paths degrade silently.
+    /// under Portage's direct `emerge.log` OFD lock (`wantnewlockfile=False`)
+    /// for `qlop -s` / `emlop` parity. Best-effort: unwritable paths degrade
+    /// silently.
     fn log_sync_completed(&self, repo_name: &str, started_ts: u64) {
         let Ok(mut last) = self.last_ts.lock() else {
             return;
@@ -143,10 +142,10 @@ impl SyncEmergeLogger {
         {
             return;
         }
-        let Ok(_lock) = LockGuard::acquire(&self.path) else {
+        let existed = self.path.exists();
+        let Ok(_lock) = LockGuard::acquire_direct(&self.path) else {
             return;
         };
-        let existed = self.path.exists();
         let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
@@ -508,14 +507,6 @@ pub(crate) fn execute_sync(
     }
 
     let emerge_log = Arc::new(SyncEmergeLogger::from_config(&pre_cfg));
-    let hooks_only_on_change = Arc::new(load_sync_hooks_only_on_change(
-        &opts.config_root,
-        load_opts
-            .env_overrides
-            .get("PORTAGE_REPOSITORIES")
-            .map(String::as_str),
-        &configured,
-    ));
     let want_diff = emit_json || opts.verbosity != Verbosity::Quiet;
     let pre_snapshot = want_diff
         .then(|| capture_pre_sync_baseline(&load_opts, &eprefix, &configured))
@@ -535,7 +526,6 @@ pub(crate) fn execute_sync(
         ctx,
         dash.clone(),
         emerge_log,
-        hooks_only_on_change,
         jobs,
     ));
 
@@ -592,7 +582,6 @@ async fn run_parallel_with_signals(
     ctx: SyncCtx,
     dash: SyncDashboard,
     emerge_log: Arc<SyncEmergeLogger>,
-    hooks_only_on_change: Arc<BTreeSet<String>>,
     jobs: usize,
 ) -> ParallelOutcome {
     let sigs = register_term_signals();
@@ -605,7 +594,7 @@ async fn run_parallel_with_signals(
         let sem = Arc::clone(&sem);
         let postsync_lock = Arc::clone(&postsync_lock);
         let emerge_log = Arc::clone(&emerge_log);
-        let hooks_only = hooks_only_on_change.contains(&repo.name);
+        let hooks_only = repo.sync_hooks_only_on_change;
         let ctx = ctx.clone();
         let dash = dash.clone();
         handles.push(tokio::spawn(async move {

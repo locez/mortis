@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use mortis_solver::SolverConfig;
 use mortis_store::contents::{
-    ContentsEntry, ContentsKind, FileOwnerMatch, find_file_owners, read_vdb_contents,
+    ContentsEntry, ContentsKind, FileOwnerMatch, find_file_owners_in_eroot, read_vdb_contents,
 };
 use mortis_store::fuzzy::suggest_cpns;
 use mortis_store::vdb::{VdbShallowIndex, load_vdb_names, load_vdb_pkg};
@@ -594,8 +594,8 @@ pub(crate) fn run_belongs(mut args: BelongsArgs, cfg: SolverConfig) -> Result<u8
         &args.explicit,
     );
 
-    let raw_results =
-        find_file_owners(&config.eroot(), &args.queries).map_err(|e| format!("vdb: {e}"))?;
+    let raw_results = find_file_owners_in_eroot(&config.root, &config.eroot(), &args.queries)
+        .map_err(|e| format!("vdb: {e}"))?;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
 
     let results: Vec<BelongsQueryResult> = raw_results

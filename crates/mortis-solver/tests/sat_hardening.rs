@@ -855,3 +855,41 @@ fn sat_14_variable_set_excludes_checked_across_all_dep_atoms() {
         "both-1.0 must be excluded even when `includes` matches before `excludes`"
     );
 }
+
+#[test]
+fn rdep_guard_detects_broken_kept_vdb_referencing_moved_source_name() {
+    let mut eco = EcoBuilder::new();
+    eco.config
+        .updates
+        .entries
+        .extend(mortis_store::config::RepoUpdates::parse_str(
+            "move dev-libs/oldlib dev-libs/newlib\n",
+        ));
+    // `dev-libs/newlib-1.0` is already installed under its new name, while kept
+    // `app-misc/consumer-1.0` still has an unrewritten VDB `RDEPEND` pinning
+    // `=dev-libs/oldlib-1.0`. Upgrading `dev-libs/newlib` with `-u1` must NOT
+    // skip `consumer` via the raw-string prefilter; it must co-upgrade `consumer`.
+    eco.vdb("dev-libs/newlib-1.0");
+    eco.vdb("app-misc/consumer-1.0")
+        .rdepend("=dev-libs/oldlib-1.0");
+    eco.world(&["app-misc/consumer"]);
+
+    eco.repo("dev-libs/newlib-1.0");
+    eco.repo("dev-libs/newlib-2.0");
+    eco.repo("app-misc/consumer-1.0")
+        .rdepend("=dev-libs/newlib-1.0");
+    eco.repo("app-misc/consumer-2.0")
+        .rdepend(">=dev-libs/newlib-2.0");
+
+    let data = eco.build();
+    let mut r = req(&["dev-libs/newlib"]);
+    r.update = true;
+    r.oneshot = true;
+    let plan = Engine::resolve_loaded(&data, &r);
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    let planned = cpvs(&plan);
+    assert!(
+        planned.contains(&"dev-libs/newlib-2.0") && planned.contains(&"app-misc/consumer-2.0"),
+        "rdep_guard must co-upgrade consumer whose unrewritten RDEPEND named oldlib: {planned:?}"
+    );
+}

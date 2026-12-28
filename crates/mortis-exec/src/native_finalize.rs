@@ -10,28 +10,26 @@
 //! OFD-locked atomic `@world` updates, `preserved_libs_registry` summary, and
 //! `CONFIG_PROTECT` `._cfgNNNN_*` scanning.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mortis_merge::MergeConfig;
-use mortis_merge::elf::PreservedLibRegistry;
-use mortis_merge::finalize::{find_cfg_updates, regen_info_dirs};
-use mortis_plan::{ElogEntry, PreservedLib};
-use mortis_pms::Cpv;
-use mortis_store::StoreError;
-use mortis_store::lock::LockGuard;
+use mortis_merge::finalize::{
+    find_cfg_updates_in_root, read_preserved_libs_summary_in_root, regen_info_dirs,
+    update_world_locked,
+};
+use mortis_plan::{ActionKind, BlockerKind, DepEdgeKind, ElogEntry, PreservedLib, ResolvePlan};
+use mortis_pms::{Cpv, Slot};
+use mortis_store::config::PortageConfig;
+use mortis_store::vdb::read_vdb_field;
 
-use crate::jobserver::{is_root_euid, lookup_portage_ids};
 use crate::seam::{ExecError, FinalizeOutcome, MergedSummary};
-
-static WORLD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical Portage ebuild phase ordering (`portage.const.EBUILD_PHASES`) used
 /// when draining `<build_dir>/temp/logging/<phase>` on zero-hook source builds.
@@ -284,46 +282,37 @@ pub(crate) fn finalize_wave_pure_rust(
     }
 
     let record_atoms = build_record_atoms(merged);
-    let (pkg_record, set_record) = partition_world_atoms(&record_atoms);
-    let (pkg_deselect, set_deselect) = partition_world_atoms(deselect);
-
-    let mut world_notices = Vec::new();
-    let mut recorded_world = Vec::new();
-    let mut deselected_world = Vec::new();
-
-    update_world_file_locked(
-        &cfg.eroot,
-        "world",
-        &pkg_record,
-        &pkg_deselect,
-        &mut recorded_world,
-        &mut deselected_world,
-        &mut world_notices,
-    )?;
-    update_world_file_locked(
-        &cfg.eroot,
-        "world_sets",
-        &set_record,
-        &set_deselect,
-        &mut recorded_world,
-        &mut deselected_world,
-        &mut world_notices,
-    )?;
+    let world =
+        update_world_locked(&cfg.eroot, &record_atoms, deselect).map_err(|e| ExecError::Merge {
+            cpv: "wave".to_owned(),
+            message: format!("failed to update @world: {e}"),
+        })?;
 
     // Use `cfg.root` for existence checks and `cfg.eroot` for the registry file
     // path so non-empty `EPREFIX` is never doubled when loading preserved libs.
-    let preserved_libs = read_preserved_libs_for_root(&cfg.root, &cfg.eroot)?;
+    let preserved_libs = read_preserved_libs_summary_in_root(&cfg.root, &cfg.eroot)
+        .map_err(|e| ExecError::Merge {
+            cpv: "wave".to_owned(),
+            message: format!("failed to read preserved_libs_registry: {e}"),
+        })?
+        .into_iter()
+        .map(|(cpv, paths)| PreservedLib { cpv, paths })
+        .collect();
 
-    let protected_files =
-        find_cfg_updates(&cfg.eroot, &cfg.config_protect, &cfg.config_protect_mask);
+    let protected_files = find_cfg_updates_in_root(
+        &cfg.root,
+        &cfg.eroot,
+        &cfg.config_protect,
+        &cfg.config_protect_mask,
+    );
 
     Ok(FinalizeOutcome {
         elogs,
         protected_files,
         preserved_libs,
-        world_notices,
-        recorded_world,
-        deselected_world,
+        world_notices: world.world_notices,
+        recorded_world: world.recorded_world,
+        deselected_world: world.deselected_world,
         notices: Vec::new(),
     })
 }
@@ -348,219 +337,6 @@ fn strip_eprefix_from_path(path: &str, eprefix: Option<&str>) -> String {
         };
     }
     path.to_owned()
-}
-
-fn partition_world_atoms(atoms: &[String]) -> (Vec<&str>, Vec<&str>) {
-    let mut pkgs = Vec::new();
-    let mut sets = Vec::new();
-    for raw in atoms {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('@') {
-            sets.push(trimmed);
-        } else {
-            pkgs.push(trimmed);
-        }
-    }
-    (pkgs, sets)
-}
-
-fn update_world_file_locked(
-    eroot: &Path,
-    filename: &str,
-    record_atoms: &[&str],
-    deselect_atoms: &[&str],
-    recorded_world: &mut Vec<String>,
-    deselected_world: &mut Vec<String>,
-    world_notices: &mut Vec<String>,
-) -> Result<(), ExecError> {
-    if record_atoms.is_empty() && deselect_atoms.is_empty() {
-        return Ok(());
-    }
-    let var_portage = eroot.join("var/lib/portage");
-    let file_path = var_portage.join(filename);
-    if record_atoms.is_empty() && fs::symlink_metadata(&file_path).is_err() {
-        return Ok(());
-    }
-    if !var_portage.is_dir() {
-        fs::create_dir_all(&var_portage).map_err(|e| ExecError::Merge {
-            cpv: "wave".to_owned(),
-            message: format!("failed to create {}: {e}", var_portage.display()),
-        })?;
-        let _ = fs::set_permissions(&var_portage, Permissions::from_mode(0o755));
-    }
-
-    let _lock = match LockGuard::acquire(&file_path) {
-        Ok(guard) => Some(guard),
-        Err(StoreError::Io { source, .. })
-            if matches!(
-                source.raw_os_error(),
-                Some(libc::EACCES | libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOLCK)
-            ) =>
-        {
-            None
-        }
-        Err(err) => {
-            return Err(ExecError::Merge {
-                cpv: "wave".to_owned(),
-                message: format!("failed to lock {}: {err}", file_path.display()),
-            });
-        }
-    };
-
-    let (existed, existing_perms, mut entries) = match fs::read_to_string(&file_path) {
-        Ok(text) => {
-            let perms = fs::metadata(&file_path).ok().map(|m| m.permissions());
-            let set: BTreeSet<String> = text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect();
-            (true, perms, set)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => (false, None, BTreeSet::new()),
-        Err(e) => {
-            return Err(ExecError::Merge {
-                cpv: "wave".to_owned(),
-                message: format!("failed to read {}: {e}", file_path.display()),
-            });
-        }
-    };
-
-    let mut dirty = !existed && !record_atoms.is_empty();
-    let mut rec_seen: HashSet<&str> = HashSet::new();
-    let mut des_seen: HashSet<&str> = HashSet::new();
-    for &atom in record_atoms {
-        if entries.insert(atom.to_owned()) {
-            dirty = true;
-        }
-        if rec_seen.insert(atom) {
-            recorded_world.push(atom.to_owned());
-            world_notices.push(format!("recorded {atom} in @world"));
-        }
-    }
-    for &atom in deselect_atoms {
-        if entries.remove(atom) {
-            dirty = true;
-            if des_seen.insert(atom) {
-                deselected_world.push(atom.to_owned());
-                world_notices.push(format!("deselected {atom} from @world"));
-            }
-        }
-    }
-
-    if dirty {
-        let mut content = String::new();
-        for entry in &entries {
-            content.push_str(entry);
-            content.push('\n');
-        }
-        write_following_symlinks_atomic(&file_path, content.as_bytes(), existing_perms).map_err(
-            |e| ExecError::Merge {
-                cpv: "wave".to_owned(),
-                message: format!("failed to write {}: {e}", file_path.display()),
-            },
-        )?;
-    }
-    Ok(())
-}
-
-/// Resolves the real destination of `path`, following symlinks (including
-/// dangling symlinks) so atomic rename updates the link target instead of
-/// replacing a symlinked `world` / `world_sets` with a regular file (matching
-/// Portage `atomic_ofstream(follow_links=True)`).
-fn resolve_symlink_write_target(path: &Path) -> PathBuf {
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return path.to_path_buf();
-    }
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut current = path.to_path_buf();
-    for _ in 0..16 {
-        let Ok(target) = fs::read_link(&current) else {
-            break;
-        };
-        current = if target.is_absolute() {
-            target
-        } else {
-            current
-                .parent()
-                .unwrap_or_else(|| Path::new("/"))
-                .join(target)
-        };
-        if !fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
-            break;
-        }
-    }
-    current
-}
-
-fn write_following_symlinks_atomic(
-    path: &Path,
-    bytes: &[u8],
-    existing_perms: Option<Permissions>,
-) -> std::io::Result<()> {
-    let dest = resolve_symlink_write_target(path);
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
-        fs::create_dir_all(parent)?;
-    }
-    let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("world");
-    let seq = WORLD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.mortis.{}.{seq}", std::process::id()));
-    let perms = existing_perms.unwrap_or_else(|| Permissions::from_mode(0o644));
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.set_permissions(perms)?;
-        if is_root_euid()
-            && let Some((_, gid)) = lookup_portage_ids()
-        {
-            let _ = fchown(&f, None, Some(gid));
-        }
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, &dest)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
-}
-
-fn read_preserved_libs_for_root(root: &Path, eroot: &Path) -> Result<Vec<PreservedLib>, ExecError> {
-    let reg_path = eroot.join("var/lib/portage/preserved_libs_registry");
-    let reg = PreservedLibRegistry::load(root, &reg_path).map_err(|e| ExecError::Merge {
-        cpv: "wave".to_owned(),
-        message: format!("failed to read preserved_libs_registry: {e}"),
-    })?;
-    let mut by_cpv: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for entry in reg.entries.into_values() {
-        let paths = by_cpv.entry(entry.cpv).or_default();
-        for path in entry.paths {
-            if !path.is_empty() {
-                paths.insert(path);
-            }
-        }
-    }
-    Ok(by_cpv
-        .into_iter()
-        .filter(|(_, paths)| !paths.is_empty())
-        .map(|(cpv, paths)| PreservedLib {
-            cpv,
-            paths: paths.into_iter().collect(),
-        })
-        .collect())
 }
 
 /// Builds canonical `@world` record atoms matching `merge_helper.py`: uses
@@ -673,6 +449,224 @@ fn find_executable_in_path(name: &str, path_env: Option<&OsStr>) -> Option<PathB
         }
     }
     None
+}
+
+/// Per-wave merge hints derived from [`ResolvePlan`] (planned PMS soft-blocker
+/// CPVs and post-`slotmove`/`move` replacing CPVs keyed by action CPV).
+#[derive(Debug, Default)]
+pub(crate) struct WaveMergeContext {
+    pub(crate) soft_blockers: BTreeMap<String, Vec<String>>,
+    pub(crate) replacing_cpvs: BTreeMap<String, Vec<String>>,
+}
+
+pub(crate) fn extract_wave_merge_context(plan: &ResolvePlan) -> WaveMergeContext {
+    let mut soft_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut repl_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for action in &plan.actions {
+        if action.kind == ActionKind::Uninstall {
+            for dep in &action.deps {
+                if dep.kind == DepEdgeKind::SoftBlocker
+                    && let Some(owner) = plan.actions.get(dep.target_index)
+                    && owner.kind != ActionKind::Uninstall
+                    && action.cpv != owner.cpv
+                {
+                    soft_sets
+                        .entry(owner.cpv.clone())
+                        .or_default()
+                        .insert(action.cpv.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(old) = action.old_cpv.as_deref()
+            && !old.is_empty()
+            && old != action.cpv
+        {
+            repl_sets
+                .entry(action.cpv.clone())
+                .or_default()
+                .insert(old.to_owned());
+        }
+        for dep in &action.deps {
+            if dep.kind == DepEdgeKind::SoftBlocker
+                && let Some(target) = plan.actions.get(dep.target_index)
+            {
+                let blocked_cpv = if target.kind == ActionKind::Uninstall {
+                    Some(target.cpv.as_str())
+                } else {
+                    target.old_cpv.as_deref()
+                };
+                if let Some(bcpv) = blocked_cpv
+                    && !bcpv.is_empty()
+                    && bcpv != action.cpv
+                {
+                    soft_sets
+                        .entry(action.cpv.clone())
+                        .or_default()
+                        .insert(bcpv.to_owned());
+                }
+            }
+        }
+    }
+
+    for b in &plan.blockers {
+        if b.kind != BlockerKind::Soft || !b.resolved {
+            continue;
+        }
+        if plan
+            .actions
+            .iter()
+            .any(|a| a.kind != ActionKind::Uninstall && a.cpv == b.owner)
+        {
+            let set = soft_sets.entry(b.owner.clone()).or_default();
+            for blocked in &b.blocked {
+                if !blocked.is_empty() && blocked != &b.owner {
+                    set.insert(blocked.clone());
+                }
+            }
+        }
+        for blocked in &b.blocked {
+            if plan
+                .actions
+                .iter()
+                .any(|a| a.kind != ActionKind::Uninstall && a.cpv == *blocked)
+                && !b.owner.is_empty()
+                && b.owner != *blocked
+            {
+                soft_sets
+                    .entry(blocked.clone())
+                    .or_default()
+                    .insert(b.owner.clone());
+            }
+        }
+    }
+
+    WaveMergeContext {
+        soft_blockers: soft_sets
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect(),
+        replacing_cpvs: repl_sets
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect(),
+    }
+}
+
+pub(crate) fn append_update_replacing_cpvs(
+    vdb_dir: &Path,
+    pcfg: &PortageConfig,
+    new_cpv_str: &str,
+    new_slot: &str,
+    out: &mut Vec<String>,
+) {
+    let Ok(new_cpv) = new_cpv_str.parse::<Cpv>() else {
+        return;
+    };
+    let target_cpn = new_cpv.cpn();
+    let target_slot = new_slot.split('/').next().unwrap_or(new_slot).trim();
+    let mut cats: BTreeSet<String> = BTreeSet::new();
+    cats.insert(target_cpn.category.clone());
+    for entry in &pcfg.updates.entries {
+        if let mortis_store::config::UpdateEntry::Move { old, .. } = entry
+            && pcfg.updates.rewrite_cpn(old) == target_cpn
+        {
+            cats.insert(old.category.clone());
+        }
+    }
+    for cat in cats {
+        let Ok(rd) = fs::read_dir(vdb_dir.join(&cat)) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || name.starts_with("-MERGING-")
+                || !ent.file_type().is_ok_and(|t| t.is_dir())
+            {
+                continue;
+            }
+            let cand_str = format!("{cat}/{name}");
+            let Ok(cand_cpv) = cand_str.parse::<Cpv>() else {
+                continue;
+            };
+            if pcfg.updates.rewrite_cpv(&cand_cpv).cpn() != target_cpn {
+                continue;
+            }
+            let raw_slot = read_vdb_field(&ent.path(), "SLOT").unwrap_or_else(|| "0".to_owned());
+            let parsed_slot = raw_slot.parse::<Slot>().unwrap_or(Slot {
+                slot: raw_slot,
+                subslot: None,
+            });
+            let eff_slot = pcfg.updates.rewrite_slot(&cand_cpv, &parsed_slot);
+            if eff_slot.slot == target_slot && cand_str != new_cpv_str {
+                out.push(cand_str);
+            }
+        }
+    }
+}
+
+/// Returns `true` when Portage's Python `dblink` `_pre_merge_backup` (`quickpkg`)
+/// must run for this merge (`FEATURES=unmerge-backup`, or
+/// `FEATURES=downgrade-backup` when replacing a higher installed version).
+pub(crate) fn should_delegate_backup_merge(
+    cfg: &MergeConfig,
+    new_cpv: &str,
+    new_slot: &str,
+    extra_replacing: &[String],
+) -> bool {
+    if cfg.features.unmerge_backup {
+        return true;
+    }
+    cfg.features.downgrade_backup
+        && is_replacing_higher_version(&cfg.vdb_dir, new_cpv, new_slot, extra_replacing)
+}
+
+fn is_replacing_higher_version(
+    vdb_dir: &Path,
+    new_cpv_str: &str,
+    new_slot: &str,
+    extra_replacing: &[String],
+) -> bool {
+    let Ok(new_cpv) = new_cpv_str.parse::<Cpv>() else {
+        return false;
+    };
+    let target_slot = new_slot.split('/').next().unwrap_or(new_slot).trim();
+    if let Ok(rd) = fs::read_dir(vdb_dir.join(&new_cpv.category)) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || name.starts_with("-MERGING-")
+                || !ent.file_type().is_ok_and(|t| t.is_dir())
+            {
+                continue;
+            }
+            let cand_str = format!("{}/{name}", new_cpv.category);
+            let Ok(cand) = cand_str.parse::<Cpv>() else {
+                continue;
+            };
+            if cand.package != new_cpv.package {
+                continue;
+            }
+            let raw_slot = read_vdb_field(&ent.path(), "SLOT").unwrap_or_else(|| "0".to_owned());
+            let base = raw_slot.split('/').next().unwrap_or(&raw_slot).trim();
+            if (base == target_slot || extra_replacing.iter().any(|c| c == &cand_str))
+                && cand.version > new_cpv.version
+            {
+                return true;
+            }
+        }
+    }
+    for extra in extra_replacing {
+        if let Ok(cand) = extra.parse::<Cpv>()
+            && vdb_dir.join(&cand.category).join(cand.pf()).is_dir()
+            && cand.version > new_cpv.version
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_root_slash(path: &Path) -> bool {

@@ -378,19 +378,19 @@ pub fn make_caps(
     caps
 }
 
-/// Counts live leaf staging directories under `<tmpdir>/mortis-merge/<cat>/<pf>-*`.
+/// Counts live per-operation staging trees (`<tmpdir>/mortis-merge-*`).
 pub fn count_staging_dirs(tmpdir: &Path) -> usize {
-    let base = tmpdir.join("mortis-merge");
-    let Ok(cats) = fs::read_dir(&base) else {
+    let Ok(entries) = fs::read_dir(tmpdir) else {
         return 0;
     };
-    let mut count = 0usize;
-    for cat in cats.flatten() {
-        if let Ok(pkgs) = fs::read_dir(cat.path()) {
-            count += pkgs.flatten().count();
-        }
-    }
-    count
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("mortis-merge-"))
+        })
+        .count()
 }
 
 pub fn dep(target_index: usize, kind: DepEdgeKind) -> PlannedDep {

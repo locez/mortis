@@ -195,6 +195,7 @@ impl Scheduler {
             .inject::<Arc<dyn MergeProvider>>("mortis-exec::Scheduler")
             .map_err(|e| ExecError::Aborted(e.to_string()))?
             .clone();
+        merger.configure_wave_plan(plan);
         let fetcher: Arc<dyn ActionFetcher> = caps
             .optional::<Arc<dyn ActionFetcher>>()
             .cloned()

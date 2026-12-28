@@ -697,3 +697,61 @@ fn color_never_and_no_color_env_emit_zero_ansi_escapes() {
         );
     }
 }
+
+#[test]
+fn belongs_resolves_prefix_eroot_and_merged_usr_aliases() {
+    let tmp = TempDir::new("prefix-belongs");
+    let root = tmp.0.join("sys");
+    let eroot = root.join("opt/gentoo");
+    fs::create_dir_all(eroot.join("usr/bin")).unwrap();
+    symlink("usr/bin", eroot.join("bin")).unwrap();
+    let profile = eroot.join("etc/portage/make.profile");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("eapi"), "8\n").unwrap();
+    fs::write(
+        profile.join("make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\n",
+    )
+    .unwrap();
+    write_vdb_pkg(
+        &eroot,
+        "sys-apps",
+        "ripgrep-14.1.1",
+        "0",
+        "gentoo",
+        &format!("obj /opt/gentoo/usr/bin/rg {SAMPLE_MD5} 1700000001\n"),
+    );
+
+    let root_str = root.to_str().unwrap();
+    let cfg_str = eroot.to_str().unwrap();
+    for query in [
+        "/opt/gentoo/usr/bin/rg",
+        "/usr/bin/rg",
+        "/opt/gentoo/bin/rg",
+        "rg",
+    ] {
+        let out = run_with_env(
+            &[
+                "belongs",
+                "-q",
+                "--config-root",
+                cfg_str,
+                "--root",
+                root_str,
+                query,
+            ],
+            &[("PORTAGE_OVERRIDE_EPREFIX", "/opt/gentoo")],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "query={query} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "sys-apps/ripgrep-14.1.1\n",
+            "query={query}"
+        );
+    }
+}

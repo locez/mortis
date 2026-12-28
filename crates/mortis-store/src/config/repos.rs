@@ -403,6 +403,9 @@ fn build_repo_config(
     );
     let sync_user = get_ini_opt(ini, defaults, "sync-user").map(str::to_owned);
     let volatile = get_ini_opt(ini, defaults, "volatile").and_then(parse_ini_bool);
+    let sync_hooks_only_on_change = get_ini_opt(ini, defaults, "sync-hooks-only-on-change")
+        .and_then(parse_ini_bool)
+        .unwrap_or(false);
 
     BuiltRepo {
         repo: RepoConfig {
@@ -429,6 +432,7 @@ fn build_repo_config(
             sync_git_pull_extra_opts,
             sync_user,
             volatile,
+            sync_hooks_only_on_change,
         },
         explicit_priority,
         masters_explicit,

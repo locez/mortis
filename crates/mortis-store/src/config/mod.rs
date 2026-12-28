@@ -144,6 +144,8 @@ pub struct RepoConfig {
     pub sync_user: Option<String>,
     /// Whether the repository may contain local user edits (`volatile`).
     pub volatile: Option<bool>,
+    /// Whether post-sync hooks only run when the repository changed (`sync-hooks-only-on-change`).
+    pub sync_hooks_only_on_change: bool,
 }
 
 impl Default for RepoConfig {
@@ -172,6 +174,7 @@ impl Default for RepoConfig {
             sync_git_pull_extra_opts: Vec::new(),
             sync_user: None,
             volatile: None,
+            sync_hooks_only_on_change: false,
         }
     }
 }

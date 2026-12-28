@@ -630,3 +630,32 @@ fn fuzzy_set_suggestions_include_native_and_configured_sets() {
         "{c_rust:?}"
     );
 }
+
+#[test]
+fn module_rebuild_owner_set_resolves_prefix_eroot_contents() {
+    let dir = std::env::temp_dir().join(format!("mortis-sets-prefix-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let root = dir.join("sys");
+    let eroot = root.join("opt/gentoo");
+    let vdb_pkg = eroot.join("var/db/pkg/sys-fs/zfs-2.4.4");
+    fs::create_dir_all(&vdb_pkg).unwrap();
+    fs::write(vdb_pkg.join("SLOT"), "0\n").unwrap();
+    fs::write(
+        vdb_pkg.join("CONTENTS"),
+        "obj /opt/gentoo/usr/lib/modules/6.12/zfs.ko 00000000000000000000000000000001 100\n",
+    )
+    .unwrap();
+
+    let mut eco = EcoBuilder::new();
+    eco.config.root = root;
+    eco.config.eprefix = "/opt/gentoo".into();
+    eco.vdb("sys-fs/zfs-2.4.4");
+    eco.repo("sys-fs/zfs-2.4.4");
+    let data = eco.build();
+
+    let plan = Engine::resolve_loaded(&data, &req(&["@module-rebuild"]));
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    assert_eq!(cpvs(&plan), ["sys-fs/zfs-2.4.4"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

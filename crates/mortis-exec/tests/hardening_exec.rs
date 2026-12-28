@@ -336,7 +336,7 @@ fn vdb4_eprefix_preserved_libs_and_info_dirs_do_not_double_eprefix() {
         &dir.join("pkgs/app-misc/prefinfo-1.0.gpkg.tar"),
         "app-misc/prefinfo-1.0",
         "0",
-        &[],
+        &[("EPREFIX", "/opt/gentoo\n")],
         &[PkgItem::File(
             "opt/gentoo/usr/share/info/pref.info",
             0o644,
