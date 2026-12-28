@@ -66,6 +66,11 @@ jobs:
             crates/mortis/src/probe.py \
             scripts/*.py
 
+      - name: Run Python script unit tests
+        id: py_test
+        continue-on-error: true
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
       - name: Summarize CI results
         if: always()
         env:
@@ -75,6 +80,7 @@ jobs:
           OUTCOME_TEST: ${{ steps.test.outcome }}
           OUTCOME_BUILD: ${{ steps.build.outcome }}
           OUTCOME_PY_COMPILE: ${{ steps.py_compile.outcome }}
+          OUTCOME_PY_TEST: ${{ steps.py_test.outcome }}
         run: |
           failed=0
           emit() {
@@ -93,7 +99,8 @@ jobs:
             "doc:${OUTCOME_DOC:-skipped}" \
             "test:${OUTCOME_TEST:-skipped}" \
             "build:${OUTCOME_BUILD:-skipped}" \
-            "py_compile:${OUTCOME_PY_COMPILE:-skipped}"; do
+            "py_compile:${OUTCOME_PY_COMPILE:-skipped}" \
+            "py_test:${OUTCOME_PY_TEST:-skipped}"; do
             name="${entry%%:*}"
             outcome="${entry#*:}"
             emit "$(printf '| `%s` | %s |' "$name" "$outcome")"

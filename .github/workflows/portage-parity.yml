@@ -2,7 +2,7 @@ name: Portage Parity
 
 on:
   schedule:
-    - cron: "0 3 * * 1"
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       binhost:
@@ -14,6 +14,16 @@ on:
         type: boolean
         required: false
         default: true
+      test_unstable_portage:
+        description: Also run parity against newer ~amd64 Portage when available in ::gentoo
+        type: boolean
+        required: false
+        default: true
+      file_issues:
+        description: Create/update/close GitHub Issues for Portage drift or parity failures
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [main]
     paths:
@@ -27,19 +37,34 @@ permissions:
   contents: read
 
 concurrency:
-  group: portage-parity-${{ github.ref }}
-  cancel-in-progress: true
+  group: portage-parity-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  PORTAGE_BASELINE: "3.0.83"
+  RUST_TOOLCHAIN: 1.99.1
+  CARGO_TERM_COLOR: always
 
 jobs:
-  parity:
-    name: Gentoo stage3 Portage differential parity
+  parity-stable:
+    name: Portage parity (stable / stage3)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
       image: gentoo/stage3:latest
+    outputs:
+      installed_pv: ${{ steps.portage-probe.outputs.installed_pv }}
+      installed_pvr: ${{ steps.portage-probe.outputs.installed_pvr }}
+      tree_stable_cpv: ${{ steps.portage-probe.outputs.tree_stable_cpv }}
+      tree_testing_cpv: ${{ steps.portage-probe.outputs.tree_testing_cpv }}
+      newest_pv: ${{ steps.portage-probe.outputs.newest_pv }}
+      newest_channel: ${{ steps.portage-probe.outputs.newest_channel }}
+      stable_drifted: ${{ steps.portage-probe.outputs.stable_drifted }}
+      testing_drifted: ${{ steps.portage-probe.outputs.testing_drifted }}
+      any_drifted: ${{ steps.portage-probe.outputs.any_drifted }}
+      should_run_testing: ${{ steps.portage-probe.outputs.should_run_testing }}
+      is_weekly: ${{ steps.portage-probe.outputs.is_weekly }}
     env:
-      CARGO_TERM_COLOR: always
-      RUST_TOOLCHAIN: 1.99.1
       CARGO_HOME: /github/home/.cargo
       RUSTUP_HOME: /github/home/.rustup
       BINHOST: ${{ inputs.binhost || 'https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64' }}
@@ -101,6 +126,14 @@ jobs:
       - name: Sync official Gentoo repository snapshot
         run: emerge-webrsync --quiet
 
+      - name: Probe Portage version & drift
+        id: portage-probe
+        run: |
+          python3 scripts/portage-watch.py probe \
+            --baseline "${PORTAGE_BASELINE}" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --step-summary "${GITHUB_STEP_SUMMARY}"
+
       - name: Install dev-vcs/git from Gentoo binhost for sync parity
         run: |
           set -euo pipefail
@@ -123,9 +156,9 @@ jobs:
         run: |
           cargo test --release --locked -p mortis-store --test store_hardening live_gentoo_full_tree_parse_audit -- --ignored --nocapture
 
-      # ~90s on 32 cores (~10-15m on 4-core runner): run on weekly schedule & manual dispatch so push CI stays fast.
+      # ~90s on 32 cores (~10-15m on 4-core runner): run weekly, on stable Portage drift, or on manual dispatch.
       - name: Audit full ::gentoo tree SAT solving (all ~19k CPNs)
-        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_tree_solve) }}
+        if: ${{ (github.event_name == 'schedule' && (steps.portage-probe.outputs.is_weekly == 'true' || steps.portage-probe.outputs.stable_drifted == 'true')) || (github.event_name == 'workflow_dispatch' && inputs.full_tree_solve) }}
         run: |
           cargo test --release --locked -p mortis-solver --test full_tree_audit live_gentoo_full_tree_solve_audit -- --ignored --nocapture
 
@@ -144,4 +177,183 @@ jobs:
             --mortis target/release/mortis \
             --suite binhost-merge \
             --binhost "${BINHOST}" \
+            --binhost-cache /github/home/.cache/mortis-binhost \
+            --prune-binhost-cache
+
+  parity-testing:
+    name: Portage parity (~amd64 testing)
+    needs: [parity-stable]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.test_unstable_portage)) && needs.parity-stable.outputs.should_run_testing == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: gentoo/stage3:latest
+    env:
+      CARGO_HOME: /github/home/.cargo
+      RUSTUP_HOME: /github/home/.rustup
+      BINHOST: ${{ inputs.binhost || 'https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64' }}
+      TARGET_CPV: ${{ needs.parity-stable.outputs.tree_testing_cpv }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /github/home/.rustup
+            /github/home/.cargo/bin
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+            target
+          key: gentoo-parity-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            gentoo-parity-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Compute binhost cache key
+        id: binhost-cache-key
+        run: |
+          url_hash="$(printf '%s' "${BINHOST}" | sha256sum | cut -c1-16)"
+          bucket="$(date -u +%Y-%m-%d)"
+          echo "key=gentoo-binhost-${url_hash}-${bucket}" >> "${GITHUB_OUTPUT}"
+          echo "prefix=gentoo-binhost-${url_hash}-" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/cache@v4
+        with:
+          path: /github/home/.cache/mortis-binhost
+          key: ${{ steps.binhost-cache-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.binhost-cache-key.outputs.prefix }}
+
+      - name: Ensure Rust toolchain is installed
+        run: |
+          set -euo pipefail
+          if [ ! -x "${CARGO_HOME}/bin/cargo" ]; then
+            rustup_init="$(mktemp)"
+            trap 'rm -f "${rustup_init}"' EXIT
+            if command -v curl >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf -o "${rustup_init}" https://sh.rustup.rs
+            else
+              wget --https-only --secure-protocol=TLSv1_2 -qO "${rustup_init}" https://sh.rustup.rs
+            fi
+            sh "${rustup_init}" -y --no-modify-path --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal
+          fi
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+          "${CARGO_HOME}/bin/rustc" --version
+          "${CARGO_HOME}/bin/cargo" --version
+
+      - name: Build mortis release binary
+        run: cargo build --release --locked
+
+      - name: Sync official Gentoo repository snapshot
+        run: emerge-webrsync --quiet
+
+      - name: Upgrade sys-apps/portage to ~amd64 target
+        run: |
+          set -euo pipefail
+          case "${TARGET_CPV}" in
+            sys-apps/portage-[0-9]*) ;;
+            *)
+              echo "Invalid TARGET_CPV: '${TARGET_CPV}'" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f /etc/portage/package.accept_keywords ]; then
+            printf '=%s ~amd64\n' "${TARGET_CPV}" >> /etc/portage/package.accept_keywords
+          else
+            mkdir -p /etc/portage/package.accept_keywords
+            printf '=%s ~amd64\n' "${TARGET_CPV}" > /etc/portage/package.accept_keywords/portage-testing
+          fi
+          if command -v getuto >/dev/null 2>&1; then
+            getuto
+          fi
+          pkgdir="$(mktemp -d)"
+          chmod 0755 "${pkgdir}"
+          trap 'rm -rf "${pkgdir}"' EXIT
+          PORTAGE_BINHOST="${BINHOST}" \
+            PKGDIR="${pkgdir}" \
+            USE="-apidoc -doc -test" \
+            FEATURES="-sandbox -usersandbox -ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -userfetch -news" \
+            emerge --getbinpkg --binpkg-respect-use=y --binpkg-changed-deps=n \
+              --oneshot --quiet --color=n --ignore-default-opts "=${TARGET_CPV}"
+          emerge --version
+          test -d "/var/db/pkg/${TARGET_CPV}"
+
+      - name: Install dev-vcs/git from Gentoo binhost for sync parity
+        run: |
+          set -euo pipefail
+          if ! command -v git >/dev/null 2>&1; then
+            if command -v getuto >/dev/null 2>&1; then
+              getuto
+            fi
+            pkgdir="$(mktemp -d)"
+            chmod 0755 "${pkgdir}"
+            trap 'rm -rf "${pkgdir}"' EXIT
+            PORTAGE_BINHOST="${BINHOST}" \
+              PKGDIR="${pkgdir}" \
+              FEATURES="-ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -userfetch -news" \
+              emerge --getbinpkgonly --binpkg-respect-use=y --binpkg-changed-deps=n \
+                --oneshot --quiet --color=n --ignore-default-opts dev-vcs/git
+          fi
+          git --version
+
+      - name: Audit full ::gentoo tree parsing against ~amd64 Portage
+        run: |
+          cargo test --release --locked -p mortis-store --test store_hardening live_gentoo_full_tree_parse_audit -- --ignored --nocapture
+
+      - name: Run SAT, multi-profile & native merge differential parity against ~amd64 Portage
+        run: |
+          python3 scripts/portage-parity.py \
+            --mortis target/release/mortis \
+            --suite all \
+            --strict-overlays \
+            --binhost "${BINHOST}" \
             --binhost-cache /github/home/.cache/mortis-binhost
+
+      - name: Run 16-package real binhost full-lifecycle merge parity against ~amd64 Portage
+        run: |
+          python3 scripts/portage-parity.py \
+            --mortis target/release/mortis \
+            --suite binhost-merge \
+            --binhost "${BINHOST}" \
+            --binhost-cache /github/home/.cache/mortis-binhost
+
+  report:
+    name: Report Portage drift & parity failures
+    needs: [parity-stable, parity-testing]
+    if: ${{ always() && !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.file_issues)) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report Portage version drift & parity status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INSTALLED_PV: ${{ needs.parity-stable.outputs.installed_pv }}
+          INSTALLED_PVR: ${{ needs.parity-stable.outputs.installed_pvr }}
+          TREE_STABLE_CPV: ${{ needs.parity-stable.outputs.tree_stable_cpv }}
+          TREE_TESTING_CPV: ${{ needs.parity-stable.outputs.tree_testing_cpv }}
+          NEWEST_PV: ${{ needs.parity-stable.outputs.newest_pv }}
+          NEWEST_CHANNEL: ${{ needs.parity-stable.outputs.newest_channel }}
+          ANY_DRIFTED: ${{ needs.parity-stable.outputs.any_drifted }}
+          STABLE_OUTCOME: ${{ needs.parity-stable.result }}
+          TESTING_OUTCOME: ${{ needs.parity-testing.result }}
+        run: |
+          python3 scripts/portage-watch.py report \
+            --repo "${GH_REPO}" \
+            --event "${GH_EVENT}" \
+            --run-url "${RUN_URL}" \
+            --baseline "${PORTAGE_BASELINE}" \
+            --installed-pv "${INSTALLED_PV}" \
+            --installed-pvr "${INSTALLED_PVR}" \
+            --tree-stable-cpv "${TREE_STABLE_CPV}" \
+            --tree-testing-cpv "${TREE_TESTING_CPV}" \
+            --newest-pv "${NEWEST_PV}" \
+            --newest-channel "${NEWEST_CHANNEL}" \
+            --any-drifted "${ANY_DRIFTED}" \
+            --stable-outcome "${STABLE_OUTCOME}" \
+            --testing-outcome "${TESTING_OUTCOME}"
