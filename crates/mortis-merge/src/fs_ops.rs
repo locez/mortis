@@ -71,6 +71,7 @@ struct InstallCtx<'a> {
     protect: &'a ConfigProtect,
     confmem: &'a mut ConfMem,
     ignore_confmem: bool,
+    rewrite_d_prefixes: Vec<String>,
     old_by_path: HashMap<String, &'a ContentsEntry>,
     old_by_key: HashMap<ParentKey, &'a ContentsEntry>,
     hardlinks: HashMap<(u64, u64), PathBuf>,
@@ -169,8 +170,22 @@ impl<'a> InstallCtx<'a> {
         )?;
         let real_dest = format!("/{}", rel.to_string_lossy().trim_start_matches('/'));
         let dest = resolve_in_root_rel(&self.root_norm, &real_dest, false);
-        let t_str = target.to_string_lossy().into_owned();
-        let md5 = hex_lower(&Md5::digest(target.as_os_str().as_bytes()));
+        let raw_t = target.to_string_lossy();
+        let rewritten = self.rewrite_d_prefixes.iter().find_map(|pfx| {
+            raw_t
+                .strip_prefix(pfx.as_str())
+                .filter(|rest| rest.starts_with('/'))
+                .map(|rest| (pfx.as_str(), rest.to_owned()))
+        });
+        let (effective_target, t_str) = if let Some((pfx, fixed)) = rewritten {
+            self.report.notices.push(format!(
+                "QA Notice: Absolute symlink {real_dest} points to {raw_t} inside image dir; stripped {pfx}"
+            ));
+            (PathBuf::from(&fixed), fixed)
+        } else {
+            (target.to_path_buf(), raw_t.into_owned())
+        };
+        let md5 = hex_lower(&Md5::digest(effective_target.as_os_str().as_bytes()));
         let cfg = self.config;
         let (prot, mtime_sec) = self.place_with_protect(
             &dest,
@@ -179,7 +194,9 @@ impl<'a> InstallCtx<'a> {
             Some(&t_str),
             false,
             meta,
-            |_, _, notices, d| install_symlink(src, d, target, meta, xattrs, cfg, notices),
+            |_, _, notices, d| {
+                install_symlink(src, d, &effective_target, meta, xattrs, cfg, notices)
+            },
         )?;
         self.record(
             ContentsEntry::Sym {
@@ -229,9 +246,11 @@ pub fn install_image_tree(
         old_contents,
         downgrade,
         None,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_image_tree_with_xattrs(
     config: &MergeConfig,
     image_dir: &Path,
@@ -240,6 +259,7 @@ pub(crate) fn install_image_tree_with_xattrs(
     old_contents: Option<&[ContentsEntry]>,
     downgrade: bool,
     extra_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
+    rewrite_d_symlinks: bool,
 ) -> Result<InstallReport, MergeError> {
     if !image_dir.is_dir() {
         return Err(MergeError::InvalidInput(format!(
@@ -257,6 +277,22 @@ pub(crate) fn install_image_tree_with_xattrs(
     // so aliases sorting alphabetically before the primary entry keep all xattrs.
     let merged_hl_xattrs = build_hardlink_xattrs(&items, extra_xattrs);
 
+    let mut rewrite_d_prefixes = Vec::new();
+    if rewrite_d_symlinks {
+        for p in [
+            Some(normalize_lexical(image_dir)),
+            fs::canonicalize(image_dir).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let s = p.to_string_lossy().trim_end_matches('/').to_owned();
+            if !s.is_empty() && !rewrite_d_prefixes.contains(&s) {
+                rewrite_d_prefixes.push(s);
+            }
+        }
+    }
+
     let old = old_contents.unwrap_or(&[]);
     let mut ctx = InstallCtx {
         config,
@@ -264,6 +300,7 @@ pub(crate) fn install_image_tree_with_xattrs(
         protect,
         confmem,
         ignore_confmem: config.features.noconfmem || downgrade,
+        rewrite_d_prefixes,
         old_by_path: old
             .iter()
             .map(|e| (normalize_rel_path(e.path()), e))
@@ -911,63 +948,5 @@ fn io_err(path: &Path, source: io::Error) -> MergeError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn apply_attrs_prefers_live_src_xattrs_over_stale_pax_xattrs() {
-        let dir = std::env::temp_dir().join(format!("mortis-xattr-order-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src");
-        let dst = dir.join("dst");
-        fs::write(&src, b"bin").unwrap();
-        fs::write(&dst, b"bin").unwrap();
-
-        let mut live = BTreeMap::new();
-        live.insert("user.fcaps".to_owned(), b"from-preinst".to_vec());
-        live.insert("user.liveonly".to_owned(), b"live-val".to_vec());
-        let mut warnings = Vec::new();
-        set_xattr_entries(&src, &live, &[], &mut warnings).unwrap();
-        // Skip only if filesystem does not support user.* xattrs (e.g. tmpfs without CONFIG_TMPFS_XATTR).
-        if read_xattrs(&src, &[]).get("user.fcaps").map(Vec::as_slice) != Some(b"from-preinst") {
-            let _ = fs::remove_dir_all(&dir);
-            return;
-        }
-
-        let mut pax = BTreeMap::new();
-        pax.insert("user.fcaps".to_owned(), b"stale-archive".to_vec());
-        pax.insert("user.paxonly".to_owned(), b"from-archive".to_vec());
-        let cfg = MergeConfig {
-            root: dir.clone(),
-            eroot: dir.clone(),
-            config_root: dir.clone(),
-            vdb_dir: dir.join("vdb"),
-            tmpdir: dir.join("tmp"),
-            config_protect: Vec::new(),
-            config_protect_mask: Vec::new(),
-            collision_ignore: Vec::new(),
-            xattr_exclude: Vec::new(),
-            install_mask: Vec::new(),
-            has_user_bashrc: false,
-            features: crate::MergeFeatures::default(),
-        };
-        let meta = fs::symlink_metadata(&src).unwrap();
-        apply_attrs(&src, &dst, &meta, Some(&pax), &cfg, &mut warnings).unwrap();
-
-        let got = read_xattrs(&dst, &[]);
-        assert_eq!(
-            got.get("user.fcaps").map(Vec::as_slice),
-            Some(&b"from-preinst"[..])
-        );
-        assert_eq!(
-            got.get("user.liveonly").map(Vec::as_slice),
-            Some(&b"live-val"[..])
-        );
-        assert_eq!(
-            got.get("user.paxonly").map(Vec::as_slice),
-            Some(&b"from-archive"[..])
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "fs_ops_tests.rs"]
+mod tests;

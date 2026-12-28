@@ -139,8 +139,10 @@ pub struct RepoConfig {
     pub auto_sync: bool,
     /// `profile-formats` from `metadata/layout.conf`.
     pub profile_formats: Vec<String>,
-    /// `profile_eapi_when_unspecified` from `metadata/layout.conf`.
+    /// `profile_eapi_when_unspecified` from `metadata/layout.conf` (or EAPI 9+ `<repo>/profiles/eapi`).
     pub profile_eapi_when_unspecified: Option<String>,
+    /// Banned EAPI strings from `metadata/layout.conf` `eapis-banned`.
+    pub eapis_banned: BTreeSet<String>,
     /// Sync backend type (`sync-type`, e.g. `git`, `rsync`, `webrsync`).
     pub sync_type: Option<String>,
     /// Upstream sync URI (`sync-uri`).
@@ -177,6 +179,7 @@ impl Default for RepoConfig {
             auto_sync: true,
             profile_formats: Vec::new(),
             profile_eapi_when_unspecified: None,
+            eapis_banned: BTreeSet::new(),
             sync_type: None,
             sync_uri: None,
             sync_depth: None,
@@ -230,6 +233,10 @@ pub struct ProfileNode {
     pub package_mask: Vec<String>,
     /// `(atom, flags)` lines from `package.use`.
     pub package_use: Vec<(String, Vec<String>)>,
+    /// EAPI 9+ tokens from `use.stable`.
+    pub use_stable: Vec<String>,
+    /// EAPI 9+ `(atom, flags)` lines from `package.use.stable`.
+    pub package_use_stable: Vec<(String, Vec<String>)>,
     /// `(atom, flags)` lines from `package.use.mask`.
     pub package_use_mask: Vec<(String, Vec<String>)>,
     /// `(atom, flags)` lines from `package.use.force`.
@@ -269,6 +276,10 @@ pub struct RepoProfileRules {
     pub use_stable_force: Vec<String>,
     /// `<repo>/profiles/package.use`.
     pub package_use: Vec<(String, Vec<String>)>,
+    /// EAPI 9+ `<repo>/profiles/use.stable`.
+    pub use_stable: Vec<String>,
+    /// EAPI 9+ `<repo>/profiles/package.use.stable`.
+    pub package_use_stable: Vec<(String, Vec<String>)>,
     /// `<repo>/profiles/package.use.mask`.
     pub package_use_mask: Vec<(String, Vec<String>)>,
     /// `<repo>/profiles/package.use.force`.

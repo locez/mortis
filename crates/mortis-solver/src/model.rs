@@ -296,19 +296,49 @@ pub(crate) enum GroundedExpr {
 }
 
 /// Evaluates `UseCond` nodes in `expr` against `parent_enabled` and flattens
-/// trivial wrappers into a canonical conjunction list.
+/// trivial wrappers into a canonical conjunction list (empty `|| ( )` ignored).
 pub(crate) fn ground_dep_expr(
     expr: &DepExpr<DepAtom>,
     parent_enabled: &BTreeSet<String>,
 ) -> Vec<GroundedExpr> {
     let mut out = Vec::new();
-    ground_into(expr, parent_enabled, &mut out);
+    ground_into(expr, parent_enabled, true, &mut out);
     out
+}
+
+/// Like [`ground_dep_expr`], enforcing EAPI 7+ `empty_groups_always_true = false`
+/// (`portage/dep/__init__.py:804-809`: an `|| ( )` that reduces to 0 active
+/// branches emits Portage's `__const__/empty-any-of` unsatisfiable atom).
+pub(crate) fn ground_dep_expr_for_eapi(
+    expr: &DepExpr<DepAtom>,
+    parent_enabled: &BTreeSet<String>,
+    eapi: &str,
+) -> Vec<GroundedExpr> {
+    let empty_groups_always_true = eapi.parse::<u32>().unwrap_or(0) < 7;
+    let mut out = Vec::new();
+    ground_into(expr, parent_enabled, empty_groups_always_true, &mut out);
+    out
+}
+
+fn empty_any_of_atom() -> GroundedAtom {
+    GroundedAtom {
+        blocker: Blocker::None,
+        op: None,
+        cpn: Cpn {
+            category: "__const__".to_owned(),
+            package: "empty-any-of".to_owned(),
+        },
+        version: None,
+        slot: None,
+        repo: None,
+        use_deps: Vec::new(),
+    }
 }
 
 fn ground_into(
     expr: &DepExpr<DepAtom>,
     parent_enabled: &BTreeSet<String>,
+    empty_groups_always_true: bool,
     out: &mut Vec<GroundedExpr>,
 ) {
     match expr {
@@ -318,7 +348,7 @@ fn ground_into(
         )))),
         DepExpr::AllOf(items) => {
             for item in items {
-                ground_into(item, parent_enabled, out);
+                ground_into(item, parent_enabled, empty_groups_always_true, out);
             }
         }
         DepExpr::UseCond {
@@ -328,7 +358,7 @@ fn ground_into(
         } => {
             if parent_enabled.contains(flag) != *negated {
                 for item in body {
-                    ground_into(item, parent_enabled, out);
+                    ground_into(item, parent_enabled, empty_groups_always_true, out);
                 }
             }
         }
@@ -336,7 +366,7 @@ fn ground_into(
             let mut reduced = Vec::new();
             for b in branches {
                 let mut flat = Vec::new();
-                ground_into(b, parent_enabled, &mut flat);
+                ground_into(b, parent_enabled, empty_groups_always_true, &mut flat);
                 match flat.len() {
                     0 => {}
                     1 => reduced.push(flat.pop().unwrap()),
@@ -344,7 +374,11 @@ fn ground_into(
                 }
             }
             match reduced.len() {
-                0 => {}
+                0 => {
+                    if !empty_groups_always_true {
+                        out.push(GroundedExpr::Atom(Box::new(empty_any_of_atom())));
+                    }
+                }
                 1 => match reduced.pop().unwrap() {
                     GroundedExpr::AllOf(v) => out.extend(v),
                     other => out.push(other),

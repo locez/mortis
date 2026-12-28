@@ -194,10 +194,20 @@ fn build_repo_config(
         .get("profile-formats")
         .map(|s| s.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
-    let profile_eapi_when_unspecified = layout
-        .get("profile_eapi_when_unspecified")
-        .filter(|s| !s.is_empty())
-        .cloned();
+    let repo_profiles_eapi = fs::read_to_string(location.join("profiles/eapi"))
+        .ok()
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
+        .filter(|e| e.parse::<u32>().is_ok_and(|n| n >= 9));
+    let profile_eapi_when_unspecified = repo_profiles_eapi.or_else(|| {
+        layout
+            .get("profile_eapi_when_unspecified")
+            .filter(|s| !s.is_empty())
+            .cloned()
+    });
+    let eapis_banned = layout
+        .get("eapis-banned")
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
     let sync_type = get_ini_opt(ini, defaults, "sync-type").map(str::to_owned);
     let sync_uri = get_ini_opt(ini, defaults, "sync-uri").map(str::to_owned);
     let clone_depth = get_ini_opt(ini, defaults, "clone-depth").and_then(|s| s.parse::<u32>().ok());
@@ -239,6 +249,7 @@ fn build_repo_config(
         auto_sync,
         profile_formats,
         profile_eapi_when_unspecified,
+        eapis_banned,
         sync_type,
         sync_uri,
         sync_depth,

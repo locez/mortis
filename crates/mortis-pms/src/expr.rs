@@ -111,42 +111,75 @@ impl RequiredUseExpr {
     /// Evaluates whether the flag set defined by `is_enabled` satisfies this expression.
     ///
     /// Pass `empty_groups_always_true = true` for EAPI ≤ 6 and `false` for EAPI 7+
-    /// (controls empty `|| ( )` and `^^ ( )`).
+    /// (controls empty `|| ( )` and `^^ ( )`, including groups emptied after
+    /// eliding inactive `flag? ( ... )` conditionals per Portage `check_required_use`).
     pub fn evaluate<F>(&self, empty_groups_always_true: bool, is_enabled: &mut F) -> bool
     where
         F: FnMut(&str) -> bool,
     {
+        self.eval_opt(empty_groups_always_true, is_enabled)
+            .unwrap_or(true)
+    }
+
+    fn eval_opt<F>(&self, empty_groups_always_true: bool, is_enabled: &mut F) -> Option<bool>
+    where
+        F: FnMut(&str) -> bool,
+    {
         match self {
-            Self::Flag { name, negated } => is_enabled(name) != *negated,
-            Self::AllOf(items) => items
-                .iter()
-                .all(|e| e.evaluate(empty_groups_always_true, is_enabled)),
-            Self::AnyOf(items) => {
-                if items.is_empty() {
-                    empty_groups_always_true
-                } else {
-                    items
-                        .iter()
-                        .any(|e| e.evaluate(empty_groups_always_true, is_enabled))
+            Self::Flag { name, negated } => Some(is_enabled(name) != *negated),
+            Self::AllOf(items) => {
+                let mut any_active = false;
+                let mut all_ok = true;
+                for e in items {
+                    if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
+                        any_active = true;
+                        if !ok {
+                            all_ok = false;
+                        }
+                    }
                 }
+                any_active.then_some(all_ok)
+            }
+            Self::AnyOf(items) => {
+                let mut any_active = false;
+                let mut any_ok = false;
+                for e in items {
+                    if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
+                        any_active = true;
+                        any_ok |= ok;
+                    }
+                }
+                Some(if any_active {
+                    any_ok
+                } else {
+                    empty_groups_always_true
+                })
             }
             Self::ExactlyOneOf(items) => {
-                if items.is_empty() {
-                    empty_groups_always_true
-                } else {
-                    items
-                        .iter()
-                        .filter(|e| e.evaluate(empty_groups_always_true, is_enabled))
-                        .count()
-                        == 1
+                let mut any_active = false;
+                let mut true_count = 0usize;
+                for e in items {
+                    if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
+                        any_active = true;
+                        if ok {
+                            true_count += 1;
+                        }
+                    }
                 }
+                Some(if any_active {
+                    true_count == 1
+                } else {
+                    empty_groups_always_true
+                })
             }
             Self::AtMostOneOf(items) => {
-                items
-                    .iter()
-                    .filter(|e| e.evaluate(empty_groups_always_true, is_enabled))
-                    .count()
-                    <= 1
+                let mut true_count = 0usize;
+                for e in items {
+                    if e.eval_opt(empty_groups_always_true, is_enabled) == Some(true) {
+                        true_count += 1;
+                    }
+                }
+                Some(true_count <= 1)
             }
             Self::UseCond {
                 flag,
@@ -154,10 +187,20 @@ impl RequiredUseExpr {
                 body,
             } => {
                 if is_enabled(flag) != *negated {
-                    body.iter()
-                        .all(|e| e.evaluate(empty_groups_always_true, is_enabled))
+                    let mut any_active = false;
+                    let mut all_ok = true;
+                    for e in body {
+                        if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
+                            any_active = true;
+                            if !ok {
+                                all_ok = false;
+                            }
+                        }
+                    }
+                    any_active.then_some(all_ok)
                 } else {
-                    true
+                    // Inactive conditional is elided from parent `||`, `^^`, `??` groups.
+                    None
                 }
             }
         }

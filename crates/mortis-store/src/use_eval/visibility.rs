@@ -225,8 +225,9 @@ impl UseEvaluator {
         collect_license_names(&expr, &mut all_licenses);
         let accepted = self.accepted_licenses_for(pkg, &all_licenses);
 
+        let empty_true = matches!(pkg.eapi.trim(), "0" | "1" | "2" | "3" | "4" | "5" | "6");
         let mut missing = Vec::new();
-        eval_license_expr(&expr, enabled_use, &accepted, &mut missing);
+        eval_license_expr(&expr, empty_true, enabled_use, &accepted, &mut missing);
         if missing.is_empty() {
             Ok(())
         } else {

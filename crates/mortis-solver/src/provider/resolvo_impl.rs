@@ -10,7 +10,9 @@ use resolvo::{
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, OwnedDisplay, SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::model::{
+    DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
+};
 use crate::updates::rewrite_dep_expr;
 
 impl Interner for PortageProvider<'_> {
@@ -431,7 +433,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     }
                     match parse_dep_expr(raw) {
                         Ok(expr) => {
-                            let grounded = ground_dep_expr(&expr, &enabled);
+                            let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
                             self.encode_grounded_exprs(
                                 &grounded,
                                 solvable,
@@ -480,7 +482,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     }
                     match parse_dep_expr(raw) {
                         Ok(expr) => {
-                            let grounded = ground_dep_expr(&expr, &enabled);
+                            let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
                             self.encode_grounded_exprs(
                                 &grounded,
                                 solvable,

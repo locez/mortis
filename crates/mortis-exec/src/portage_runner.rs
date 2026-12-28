@@ -251,6 +251,29 @@ impl PortageBuildRunner {
             })))
         }
     }
+    fn for_each_pkg_env_feature(&self, task: &BuildTask, mut f: impl FnMut(&str)) {
+        let Some(cfg) = self.config.portage_config.as_ref() else {
+            return;
+        };
+        let Ok(cpv) = task.cpv.parse::<Cpv>() else {
+            return;
+        };
+        let slot = task.slot.parse::<Slot>().ok();
+        for (pattern_str, env_names) in &cfg.user_package_env {
+            let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
+                continue;
+            };
+            if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
+                continue;
+            }
+            for env_name in env_names {
+                if let Some(raw) = cfg.env_files.get(env_name).and_then(|m| m.get("FEATURES")) {
+                    raw.split_whitespace().for_each(&mut f);
+                }
+            }
+        }
+    }
+
     /// Returns `true` when `FEATURES=buildpkg` (or `FEATURES=buildsyspkg` for
     /// `@system` packages, including per-package `/etc/portage/package.env`
     /// `FEATURES` overrides) requires running Portage's `package` phase.
@@ -260,31 +283,26 @@ impl PortageBuildRunner {
         };
         let mut buildpkg = cfg.features.contains("buildpkg");
         let mut buildsyspkg = cfg.features.contains("buildsyspkg");
-        if let Ok(cpv) = task.cpv.parse::<Cpv>() {
-            let slot = task.slot.parse::<Slot>().ok();
-            for (pattern_str, env_names) in &cfg.user_package_env {
-                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                    continue;
-                };
-                if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
-                    continue;
-                }
-                for env_name in env_names {
-                    if let Some(raw) = cfg.env_files.get(env_name).and_then(|m| m.get("FEATURES")) {
-                        for tok in raw.split_whitespace() {
-                            match tok {
-                                "buildpkg" => buildpkg = true,
-                                "-buildpkg" => buildpkg = false,
-                                "buildsyspkg" => buildsyspkg = true,
-                                "-buildsyspkg" => buildsyspkg = false,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.for_each_pkg_env_feature(task, |tok| match tok {
+            "buildpkg" => buildpkg = true,
+            "-buildpkg" => buildpkg = false,
+            "buildsyspkg" => buildsyspkg = true,
+            "-buildsyspkg" => buildsyspkg = false,
+            _ => {}
+        });
         buildpkg || (buildsyspkg && task.in_system)
+    }
+
+    /// Resolves effective `FEATURES=test` for `task` including per-package
+    /// `/etc/portage/package.env` overrides (`test` / `-test`).
+    fn should_run_tests(&self, task: &BuildTask) -> bool {
+        let mut run = task.run_tests;
+        self.for_each_pkg_env_feature(task, |tok| match tok {
+            "test" => run = true,
+            "-test" => run = false,
+            _ => {}
+        });
+        run
     }
 }
 
@@ -332,9 +350,10 @@ impl BuildRunner for PortageBuildRunner {
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
+            let run_tests = self.should_run_tests(task);
             let build_pkg = self.should_build_pkg(task);
             let split_pkg = build_pkg && self.needs_split_package_phase(task);
-            let phases = build_phase_args(task.run_tests, build_pkg && !split_pkg);
+            let phases = build_phase_args(run_tests, build_pkg && !split_pkg);
             let log_path = self
                 .run_ebuild_logged(task, "build", &phases, &opts.env_vars, sink)
                 .await?;

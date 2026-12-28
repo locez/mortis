@@ -127,7 +127,9 @@ pub(super) struct UseModifiers {
 #[derive(Debug, Default)]
 pub(super) struct RepoUseTables {
     pub(super) mods: UseModifiers,
+    pub(super) use_stable: Vec<String>,
     pub(super) package_use: RuleTable<Vec<String>>,
+    pub(super) package_use_stable: RuleTable<Vec<String>>,
     pub(super) package_mask: RuleTable<MaskEntry>,
     pub(super) package_unmask: RuleTable<String>,
 }
@@ -340,7 +342,15 @@ pub fn collect_license_names(expr: &DepExpr<String>, out: &mut BTreeSet<String>)
         DepExpr::Item(s) => {
             out.insert(s.clone());
         }
-        DepExpr::AllOf(items) | DepExpr::AnyOf(items) | DepExpr::UseCond { body: items, .. } => {
+        DepExpr::AnyOf(items) => {
+            // Portage pre-reduces EAPI 7+ empty `|| ( )` to `__const__/empty-any-of`,
+            // which wildcard `*` in ACCEPT_LICENSE accepts while explicit lists reject.
+            out.insert("__const__/empty-any-of".to_owned());
+            for e in items {
+                collect_license_names(e, out);
+            }
+        }
+        DepExpr::AllOf(items) | DepExpr::UseCond { body: items, .. } => {
             for e in items {
                 collect_license_names(e, out);
             }
@@ -350,42 +360,73 @@ pub fn collect_license_names(expr: &DepExpr<String>, out: &mut BTreeSet<String>)
 
 pub(super) fn eval_license_expr(
     expr: &DepExpr<String>,
+    empty_groups_always_true: bool,
     use_flags: &BTreeSet<String>,
     accepted: &BTreeSet<String>,
     missing: &mut Vec<String>,
 ) -> bool {
+    eval_license_opt(expr, empty_groups_always_true, use_flags, accepted, missing).unwrap_or(true)
+}
+
+fn eval_license_opt(
+    expr: &DepExpr<String>,
+    empty_groups_always_true: bool,
+    use_flags: &BTreeSet<String>,
+    accepted: &BTreeSet<String>,
+    missing: &mut Vec<String>,
+) -> Option<bool> {
     match expr {
         DepExpr::Item(lic) => {
             if accepted.contains(lic) {
-                true
+                Some(true)
             } else {
                 missing.push(lic.clone());
-                false
+                Some(false)
             }
         }
         DepExpr::AllOf(items) => {
+            let mut any_active = false;
             let mut ok = true;
             for e in items {
-                if !eval_license_expr(e, use_flags, accepted, missing) {
-                    ok = false;
+                if let Some(res) =
+                    eval_license_opt(e, empty_groups_always_true, use_flags, accepted, missing)
+                {
+                    any_active = true;
+                    if !res {
+                        ok = false;
+                    }
                 }
             }
-            ok
+            any_active.then_some(ok)
         }
         DepExpr::AnyOf(items) => {
-            if items.is_empty() {
-                return true;
-            }
+            let mut any_active = false;
             let mut sub_missing = Vec::new();
             for e in items {
                 let mut branch = Vec::new();
-                if eval_license_expr(e, use_flags, accepted, &mut branch) {
-                    return true;
+                if let Some(res) = eval_license_opt(
+                    e,
+                    empty_groups_always_true,
+                    use_flags,
+                    accepted,
+                    &mut branch,
+                ) {
+                    any_active = true;
+                    if res {
+                        return Some(true);
+                    }
+                    sub_missing.extend(branch);
                 }
-                sub_missing.extend(branch);
+            }
+            if !any_active {
+                if empty_groups_always_true || accepted.contains("__const__/empty-any-of") {
+                    return Some(true);
+                }
+                missing.push("__const__/empty-any-of".to_owned());
+                return Some(false);
             }
             missing.extend(sub_missing);
-            false
+            Some(false)
         }
         DepExpr::UseCond {
             flag,
@@ -393,15 +434,22 @@ pub(super) fn eval_license_expr(
             body,
         } => {
             if use_flags.contains(flag) != *negated {
+                let mut any_active = false;
                 let mut ok = true;
                 for e in body {
-                    if !eval_license_expr(e, use_flags, accepted, missing) {
-                        ok = false;
+                    if let Some(res) =
+                        eval_license_opt(e, empty_groups_always_true, use_flags, accepted, missing)
+                    {
+                        any_active = true;
+                        if !res {
+                            ok = false;
+                        }
                     }
                 }
-                ok
+                any_active.then_some(ok)
             } else {
-                true
+                // Inactive USE conditional is elided before evaluating parent `|| ( )`.
+                None
             }
         }
     }

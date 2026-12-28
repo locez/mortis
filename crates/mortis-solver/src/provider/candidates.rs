@@ -174,6 +174,31 @@ impl<'a> PortageProvider<'a> {
         norm
     }
 
+    fn check_eapi_exclusion(&self, eapi: &str, repo: Option<&str>) -> Option<ExclusionTag> {
+        let supported = matches!(
+            eapi,
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        );
+        if !supported {
+            return Some(ExclusionTag::InvalidMetadata {
+                detail: format!("EAPI {eapi} is not supported"),
+            });
+        }
+        if let Some(repo_name) = repo
+            && self
+                .data
+                .config
+                .repos
+                .iter()
+                .any(|r| r.name == repo_name && r.eapis_banned.contains(eapi))
+        {
+            return Some(ExclusionTag::InvalidMetadata {
+                detail: format!("EAPI {eapi} is banned by repository {repo_name}"),
+            });
+        }
+        None
+    }
+
     pub(crate) fn cached_vdb_meta(&self, vdb_idx: usize) -> Rc<CandidateMeta> {
         if let Some(m) = self.state.borrow().vdb_meta_cache.get(&vdb_idx) {
             return Rc::clone(m);
@@ -184,6 +209,9 @@ impl<'a> PortageProvider<'a> {
         let mut raw_eff = vdb.iuse_effective.clone().unwrap_or_else(|| {
             let mut s = explicit.clone();
             s.extend(self.evaluator.profile_iuse_effective().iter().cloned());
+            if vdb.eapi.parse::<u32>().unwrap_or(0) >= 5 {
+                s.extend(vdb.use_enabled.iter().cloned());
+            }
             s
         });
         raw_eff.extend(explicit.iter().cloned());
@@ -234,7 +262,11 @@ impl<'a> PortageProvider<'a> {
         let meta = PkgMeta::from(pkg);
         let eff_use = self.evaluator.eval_use(&meta);
         let norm_iuse = self.normalize_iuse(&eff_use.iuse);
-        let excluded = if let Some(tag) = self
+        let excluded = if let Some(tag) =
+            self.check_eapi_exclusion(&pkg.eapi, Some(pkg.repo.as_str()))
+        {
+            Some(tag)
+        } else if let Some(tag) = self
             .filters
             .check_repo_exclusion(&pkg.cpv, &pkg.slot, &pkg.repo)
         {
@@ -300,6 +332,9 @@ impl<'a> PortageProvider<'a> {
         let mut raw_eff = pkg.iuse_effective.clone().unwrap_or_else(|| {
             let mut s = explicit.clone();
             s.extend(self.evaluator.profile_iuse_effective().iter().cloned());
+            if pkg.eapi.parse::<u32>().unwrap_or(0) >= 5 {
+                s.extend(pkg.use_enabled.iter().cloned());
+            }
             s
         });
         raw_eff.extend(explicit.iter().cloned());
@@ -353,7 +388,9 @@ impl<'a> PortageProvider<'a> {
 
         let binpkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         let is_live = eval_token_expr(&pkg.properties, &enabled).contains("live");
-        let excluded = if let Some(tag) = self.filters.check_binpkg_exclusion(
+        let excluded = if let Some(tag) = self.check_eapi_exclusion(&pkg.eapi, binpkg_repo) {
+            Some(tag)
+        } else if let Some(tag) = self.filters.check_binpkg_exclusion(
             &pkg.cpv,
             &pkg.slot,
             binpkg_repo,

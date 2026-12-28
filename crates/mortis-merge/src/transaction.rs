@@ -227,7 +227,8 @@ pub fn unmerge(
     let (mut preserved_reg, _reg_lock) =
         PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
     let prior_preserved = collect_slot_preserved_paths(&preserved_reg, &cp_slot, &[cpv.to_owned()]);
-    let preserve_strings = if config.features.preserve_libs {
+    let preserve_libs = config.features.preserve_libs && !has_restrict_preserve_libs(&vdb_dir);
+    let preserve_strings = if preserve_libs {
         let linkage = LinkageMap::from_vdb(&config.vdb_dir)?;
         linkage.find_preserved_libs_with_context(
             &config.root,
@@ -467,6 +468,8 @@ pub(crate) fn merge_core(
         .flat_map(|r| r.contents.iter().cloned())
         .collect();
     let old_ref = (!combined_old.is_empty()).then_some(combined_old.as_slice());
+    let eapi_str = read_trimmed(&input.build_info_dir.join("EAPI")).unwrap_or_default();
+    let rewrite_d_symlinks = eapi_str.parse::<u32>().unwrap_or(0) <= 8;
     let install_rep = install_image_tree_with_xattrs(
         config,
         input.image_dir,
@@ -475,6 +478,7 @@ pub(crate) fn merge_core(
         old_ref,
         downgrade,
         input.image_xattrs,
+        rewrite_d_symlinks,
     )?;
     notices.extend(install_rep.notices);
     if confmem != confmem_orig {
@@ -489,7 +493,14 @@ pub(crate) fn merge_core(
 
     // 6. Compute preserved shared libraries for replaced slot instances and
     // scan foreign VDB owners before removing old-slot files.
-    let pre_linkage = if config.features.preserve_libs && !replacing.is_empty() {
+    // Per Portage `vartree.py:4471-4495`, `RESTRICT=preserve-libs` on either
+    // the incoming package or any replaced slot instance disables preservation.
+    let preserve_libs = config.features.preserve_libs
+        && !has_restrict_preserve_libs(input.build_info_dir)
+        && !replacing
+            .iter()
+            .any(|r| has_restrict_preserve_libs(&r.vdb_dir));
+    let pre_linkage = if preserve_libs && !replacing.is_empty() {
         Some(LinkageMap::from_vdb(&config.vdb_dir)?)
     } else {
         None
@@ -900,6 +911,43 @@ pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when `meta_dir/RESTRICT` contains an active `preserve-libs`
+/// token (evaluating any USE conditionals against `meta_dir/USE`, matching
+/// Portage `vartree.py:2575-2579, 4471-4495`).
+fn has_restrict_preserve_libs(meta_dir: &Path) -> bool {
+    let Some(raw) = read_trimmed(&meta_dir.join("RESTRICT")) else {
+        return false;
+    };
+    let enabled: HashSet<String> = read_trimmed(&meta_dir.join("USE"))
+        .map(|u| u.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    if let Ok(expr) = mortis_pms::parse_license(&raw) {
+        return dep_expr_has_token(&expr, &enabled, "preserve-libs");
+    }
+    raw.split_whitespace().any(|t| t == "preserve-libs")
+}
+
+fn dep_expr_has_token(
+    expr: &mortis_pms::DepExpr<String>,
+    enabled: &HashSet<String>,
+    needle: &str,
+) -> bool {
+    match expr {
+        mortis_pms::DepExpr::Item(tok) => tok == needle,
+        mortis_pms::DepExpr::AllOf(v) | mortis_pms::DepExpr::AnyOf(v) => {
+            v.iter().any(|e| dep_expr_has_token(e, enabled, needle))
+        }
+        mortis_pms::DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            (enabled.contains(flag) != *negated)
+                && body.iter().any(|e| dep_expr_has_token(e, enabled, needle))
+        }
+    }
 }
 
 pub(crate) fn io_err(path: &Path, source: std::io::Error) -> MergeError {

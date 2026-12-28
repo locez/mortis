@@ -70,8 +70,10 @@ pub(super) fn analyze_license_gaps(
         free_set.extend(evaluator.expand_license_group(grp));
     }
 
+    let empty_true = matches!(pkg.eapi.trim(), "0" | "1" | "2" | "3" | "4" | "5" | "6");
     let res = eval_license_ast(
         &expr,
+        empty_true,
         enabled_use,
         &accepted,
         &eula_set,
@@ -100,28 +102,52 @@ pub(super) fn analyze_license_gaps(
 
 fn eval_license_ast(
     expr: &DepExpr<String>,
+    empty_groups_always_true: bool,
     enabled_use: &BTreeSet<String>,
     accepted: &BTreeSet<String>,
     eula_set: &BTreeSet<String>,
     rejected_groups: &BTreeSet<String>,
     free_set: &BTreeSet<String>,
 ) -> LicenseEval {
+    eval_license_ast_opt(
+        expr,
+        empty_groups_always_true,
+        enabled_use,
+        accepted,
+        eula_set,
+        rejected_groups,
+        free_set,
+    )
+    .unwrap_or(LicenseEval {
+        satisfied: true,
+        needed: Vec::new(),
+        choices: Vec::new(),
+    })
+}
+
+fn eval_license_ast_opt(
+    expr: &DepExpr<String>,
+    empty_groups_always_true: bool,
+    enabled_use: &BTreeSet<String>,
+    accepted: &BTreeSet<String>,
+    eula_set: &BTreeSet<String>,
+    rejected_groups: &BTreeSet<String>,
+    free_set: &BTreeSet<String>,
+) -> Option<LicenseEval> {
     match expr {
-        DepExpr::Item(lic) => {
-            if accepted.contains(lic) {
-                LicenseEval {
-                    satisfied: true,
-                    needed: Vec::new(),
-                    choices: Vec::new(),
-                }
-            } else {
-                LicenseEval {
-                    satisfied: false,
-                    needed: vec![lic.clone()],
-                    choices: Vec::new(),
-                }
+        DepExpr::Item(lic) => Some(if accepted.contains(lic) {
+            LicenseEval {
+                satisfied: true,
+                needed: Vec::new(),
+                choices: Vec::new(),
             }
-        }
+        } else {
+            LicenseEval {
+                satisfied: false,
+                needed: vec![lic.clone()],
+                choices: Vec::new(),
+            }
+        }),
         DepExpr::UseCond {
             flag,
             negated,
@@ -130,6 +156,7 @@ fn eval_license_ast(
             if enabled_use.contains(flag) != *negated {
                 eval_license_conjunction(
                     body,
+                    empty_groups_always_true,
                     enabled_use,
                     accepted,
                     eula_set,
@@ -137,15 +164,13 @@ fn eval_license_ast(
                     free_set,
                 )
             } else {
-                LicenseEval {
-                    satisfied: true,
-                    needed: Vec::new(),
-                    choices: Vec::new(),
-                }
+                // Elide inactive USE conditional so parent `|| ( )` ignores it.
+                None
             }
         }
         DepExpr::AllOf(items) => eval_license_conjunction(
             items,
+            empty_groups_always_true,
             enabled_use,
             accepted,
             eula_set,
@@ -155,32 +180,45 @@ fn eval_license_ast(
         DepExpr::AnyOf(items) => {
             let mut flattened = Vec::new();
             flatten_any_of_branches(items, &mut flattened);
-            if flattened.is_empty() {
-                return LicenseEval {
-                    satisfied: true,
-                    needed: Vec::new(),
-                    choices: Vec::new(),
-                };
-            }
 
             let mut evaluated = Vec::with_capacity(flattened.len());
             for branch in flattened {
-                let r = eval_license_ast(
+                let Some(r) = eval_license_ast_opt(
                     branch,
+                    empty_groups_always_true,
                     enabled_use,
                     accepted,
                     eula_set,
                     rejected_groups,
                     free_set,
-                );
+                ) else {
+                    continue;
+                };
                 if r.satisfied {
-                    return LicenseEval {
+                    return Some(LicenseEval {
                         satisfied: true,
                         needed: Vec::new(),
                         choices: Vec::new(),
-                    };
+                    });
                 }
                 evaluated.push(r);
+            }
+            if evaluated.is_empty() {
+                return Some(
+                    if empty_groups_always_true || accepted.contains("__const__/empty-any-of") {
+                        LicenseEval {
+                            satisfied: true,
+                            needed: Vec::new(),
+                            choices: Vec::new(),
+                        }
+                    } else {
+                        LicenseEval {
+                            satisfied: false,
+                            needed: vec!["__const__/empty-any-of".to_owned()],
+                            choices: Vec::new(),
+                        }
+                    },
+                );
             }
 
             let mut unique_branches: Vec<Vec<String>> = Vec::new();
@@ -208,43 +246,52 @@ fn eval_license_ast(
             if unique_branches.len() >= 2 {
                 choices.push((best.needed.clone(), unique_branches));
             }
-            LicenseEval {
+            Some(LicenseEval {
                 satisfied: false,
                 needed: best.needed,
                 choices,
-            }
+            })
         }
     }
 }
 
 fn eval_license_conjunction(
     items: &[DepExpr<String>],
+    empty_groups_always_true: bool,
     enabled_use: &BTreeSet<String>,
     accepted: &BTreeSet<String>,
     eula_set: &BTreeSet<String>,
     rejected_groups: &BTreeSet<String>,
     free_set: &BTreeSet<String>,
-) -> LicenseEval {
+) -> Option<LicenseEval> {
+    let mut any_active = false;
     let mut needed = BTreeSet::new();
     let mut choices = Vec::new();
     for item in items {
-        let r = eval_license_ast(
+        let Some(r) = eval_license_ast_opt(
             item,
+            empty_groups_always_true,
             enabled_use,
             accepted,
             eula_set,
             rejected_groups,
             free_set,
-        );
+        ) else {
+            continue;
+        };
+        any_active = true;
         needed.extend(r.needed);
         choices.extend(r.choices);
     }
+    if !any_active {
+        return None;
+    }
     let satisfied = needed.is_empty();
-    LicenseEval {
+    Some(LicenseEval {
         satisfied,
         needed: needed.into_iter().collect(),
         choices,
-    }
+    })
 }
 
 fn flatten_any_of_branches<'a>(items: &'a [DepExpr<String>], out: &mut Vec<&'a DepExpr<String>>) {

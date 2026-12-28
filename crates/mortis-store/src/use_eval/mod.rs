@@ -141,7 +141,9 @@ pub struct RequiredUseFailure {
 #[derive(Debug, Default)]
 struct ProfileDefaults {
     make_defaults_tokens: Vec<String>,
+    use_stable: Vec<String>,
     package_use: RuleTable<Vec<String>>,
+    package_use_stable: RuleTable<Vec<String>>,
 }
 
 /// Pre-indexed evaluator for Portage USE flags, masks, keywords, licenses,
@@ -226,7 +228,9 @@ impl UseEvaluator {
                 &rr.use_stable_force,
                 &rr.package_use_stable_force,
             );
+            rt.use_stable = rr.use_stable.clone();
             insert_pair_rules(&mut rt.package_use, &rr.package_use);
+            insert_pair_rules(&mut rt.package_use_stable, &rr.package_use_stable);
             insert_mask_rules(&mut rt.package_mask, &rr.package_mask);
             for raw in &rr.package_unmask {
                 if let Ok(pat) = raw.parse::<PackagePattern>() {
@@ -283,7 +287,9 @@ impl UseEvaluator {
                 pd.make_defaults_tokens
                     .extend(u.split_whitespace().map(str::to_owned));
             }
+            pd.use_stable = node.use_stable.clone();
             insert_pair_rules(&mut pd.package_use, &node.package_use);
+            insert_pair_rules(&mut pd.package_use_stable, &node.package_use_stable);
             profile_defaults.push(pd);
 
             insert_mask_rules(&mut profile_package_mask, &node.package_mask);
@@ -394,95 +400,37 @@ impl UseEvaluator {
             iuse_effective.insert("bootstrap".to_owned());
         }
 
-        let mut flags = BTreeSet::new();
-        for layer in self.use_order.iter().rev() {
-            match layer.as_str() {
-                "env.d" => {}
-                "repo" => {
-                    for rt in self.repo_chain(pkg.repo) {
-                        for tokens in rt.package_use.matches(pkg) {
-                            apply_use_tokens(
-                                &mut flags,
-                                &expand_colon_syntax(tokens),
-                                &iuse_effective,
-                            );
-                        }
-                    }
-                }
-                "features" => {
-                    if pkg_features.contains("test") {
-                        flags.insert("test".to_owned());
-                    }
-                }
-                "pkginternal" => {
-                    for entry in pkg.iuse {
-                        match entry.default {
-                            Some(true) => {
-                                flags.insert(entry.flag.clone());
-                            }
-                            Some(false) => {
-                                flags.remove(&entry.flag);
-                            }
-                            None => {}
-                        }
-                    }
-                }
-                "defaults" => {
-                    // Per Portage `config.py:1965-1988,2822-2860,2938-2942`:
-                    // interleave each profile's translated `make.defaults` USE
-                    // tokens with its `package.use` rules inside `"defaults"`.
-                    for prof in &self.profile_defaults {
-                        if !prof.make_defaults_tokens.is_empty() {
-                            apply_use_tokens(
-                                &mut flags,
-                                &prof.make_defaults_tokens,
-                                &iuse_effective,
-                            );
-                        }
-                        if !prof.package_use.is_empty() {
-                            for tokens in prof.package_use.matches(pkg) {
-                                apply_use_tokens(
-                                    &mut flags,
-                                    &expand_colon_syntax(tokens),
-                                    &iuse_effective,
-                                );
-                            }
-                        }
-                    }
-                }
-                "conf" => self.apply_var_map(&mut flags, &self.make_conf, &[], &iuse_effective),
-                "pkg" => {
-                    // Per Portage `config.py:2052-2066,2287-2324,2876-3005`:
-                    // stack matching `package.env` files into one layer dict,
-                    // apply `USE_EXPAND_UNPREFIXED`, then `package.env` `USE` +
-                    // `package.use`, then `package.env` `USE_EXPAND`.
-                    let pkg_use = self.user_package_use.matches(pkg);
-                    if env_maps.is_empty() {
-                        for tokens in pkg_use {
-                            apply_use_tokens(
-                                &mut flags,
-                                &expand_colon_syntax(tokens),
-                                &iuse_effective,
-                            );
-                        }
-                    } else if env_maps.len() == 1 {
-                        self.apply_var_map(&mut flags, env_maps[0], &pkg_use, &iuse_effective);
-                    } else {
-                        let stacked = stack_env_maps(&env_maps);
-                        self.apply_var_map(&mut flags, &stacked, &pkg_use, &iuse_effective);
-                    }
-                }
-                "env" => {
-                    self.apply_var_map(&mut flags, &self.env_overrides, &[], &iuse_effective);
-                }
-                _ => {}
-            }
-        }
+        let mut flags = self.eval_use_layers(
+            pkg,
+            stable,
+            &pkg_features,
+            &env_maps,
+            &iuse_effective,
+            false,
+        );
 
-        if pkg_features.contains("test")
-            && self.restrict_disables_test(pkg, &flags, &iuse_effective)
-        {
-            flags.remove("test");
+        // Portage `config.py:2126-2156`: evaluate `RESTRICT`/`PROPERTIES` against
+        // the full first-pass USE set; when `FEATURES=test` and `RESTRICT` disables
+        // tests (not exempted by `ALLOW_TEST`), inject `-test` into `pkginternal`
+        // and re-evaluate layers so explicit `defaults`/`conf`/`pkg`/`env` `USE=test`
+        // still overrides `RESTRICT=test`.
+        if pkg_features.contains("test") {
+            let mut probe = flags.clone();
+            probe.extend(forced_raw.iter().cloned());
+            if let Some(arch) = &self.arch {
+                probe.insert(arch.clone());
+            }
+            probe.retain(|f| !masked_raw.contains(f));
+            if self.restrict_disables_test(pkg, &probe, &iuse_effective, &env_maps) {
+                flags = self.eval_use_layers(
+                    pkg,
+                    stable,
+                    &pkg_features,
+                    &env_maps,
+                    &iuse_effective,
+                    true,
+                );
+            }
         }
 
         flags.extend(forced_raw.iter().cloned());
@@ -513,6 +461,130 @@ impl UseEvaluator {
             forced,
             masked,
         }
+    }
+
+    fn eval_use_layers(
+        &self,
+        pkg: &PkgMeta<'_>,
+        stable: bool,
+        pkg_features: &BTreeSet<String>,
+        env_maps: &[&BTreeMap<String, String>],
+        iuse_effective: &BTreeSet<String>,
+        pkginternal_disable_test: bool,
+    ) -> BTreeSet<String> {
+        let mut flags = BTreeSet::new();
+        for layer in self.use_order.iter().rev() {
+            match layer.as_str() {
+                "env.d" => {}
+                "repo" => {
+                    for rt in self.repo_chain(pkg.repo) {
+                        if stable && !rt.use_stable.is_empty() {
+                            apply_use_tokens(&mut flags, &rt.use_stable, iuse_effective);
+                        }
+                        for tokens in rt.package_use.matches(pkg) {
+                            apply_use_tokens(
+                                &mut flags,
+                                &expand_colon_syntax(tokens),
+                                iuse_effective,
+                            );
+                        }
+                        if stable && !rt.package_use_stable.is_empty() {
+                            for tokens in rt.package_use_stable.matches(pkg) {
+                                apply_use_tokens(
+                                    &mut flags,
+                                    &expand_colon_syntax(tokens),
+                                    iuse_effective,
+                                );
+                            }
+                        }
+                    }
+                }
+                "features" => {
+                    if pkg_features.contains("test") {
+                        flags.insert("test".to_owned());
+                    }
+                }
+                "pkginternal" => {
+                    for entry in pkg.iuse {
+                        match entry.default {
+                            Some(true) => {
+                                flags.insert(entry.flag.clone());
+                            }
+                            Some(false) => {
+                                flags.remove(&entry.flag);
+                            }
+                            None => {}
+                        }
+                    }
+                    if pkginternal_disable_test {
+                        flags.remove("test");
+                    }
+                }
+                "defaults" => {
+                    // Per Portage `config.py:1933-1988,2822-2860,2938-2942`:
+                    // interleave each profile's translated `make.defaults` USE
+                    // tokens, EAPI 9 `use.stable`, `package.use`, and EAPI 9
+                    // `package.use.stable` inside `"defaults"`.
+                    for prof in &self.profile_defaults {
+                        if !prof.make_defaults_tokens.is_empty() {
+                            apply_use_tokens(
+                                &mut flags,
+                                &prof.make_defaults_tokens,
+                                iuse_effective,
+                            );
+                        }
+                        if stable && !prof.use_stable.is_empty() {
+                            apply_use_tokens(&mut flags, &prof.use_stable, iuse_effective);
+                        }
+                        if !prof.package_use.is_empty() {
+                            for tokens in prof.package_use.matches(pkg) {
+                                apply_use_tokens(
+                                    &mut flags,
+                                    &expand_colon_syntax(tokens),
+                                    iuse_effective,
+                                );
+                            }
+                        }
+                        if stable && !prof.package_use_stable.is_empty() {
+                            for tokens in prof.package_use_stable.matches(pkg) {
+                                apply_use_tokens(
+                                    &mut flags,
+                                    &expand_colon_syntax(tokens),
+                                    iuse_effective,
+                                );
+                            }
+                        }
+                    }
+                }
+                "conf" => self.apply_var_map(&mut flags, &self.make_conf, &[], iuse_effective),
+                "pkg" => {
+                    // Per Portage `config.py:2052-2066,2287-2324,2876-3005`:
+                    // stack matching `package.env` files into one layer dict,
+                    // apply `USE_EXPAND_UNPREFIXED`, then `package.env` `USE` +
+                    // `package.use`, then `package.env` `USE_EXPAND`.
+                    let pkg_use = self.user_package_use.matches(pkg);
+                    if env_maps.is_empty() {
+                        for tokens in pkg_use {
+                            apply_use_tokens(
+                                &mut flags,
+                                &expand_colon_syntax(tokens),
+                                iuse_effective,
+                            );
+                        }
+                    } else if env_maps.len() == 1 {
+                        self.apply_var_map(&mut flags, env_maps[0], &pkg_use, iuse_effective);
+                    } else {
+                        let stacked = stack_env_maps(env_maps);
+                        self.apply_var_map(&mut flags, &stacked, &pkg_use, iuse_effective);
+                    }
+                }
+                "env" => {
+                    self.apply_var_map(&mut flags, &self.env_overrides, &[], iuse_effective);
+                }
+                _ => {}
+            }
+        }
+        flags
     }
 
     fn compute_modifier(&self, pkg: &PkgMeta<'_>, stable: bool, force: bool) -> BTreeSet<String> {
@@ -644,8 +716,15 @@ impl UseEvaluator {
         pkg: &PkgMeta<'_>,
         flags: &BTreeSet<String>,
         iuse_effective: &BTreeSet<String>,
+        env_maps: &[&BTreeMap<String, String>],
     ) -> bool {
-        if pkg.restrict.trim().is_empty() || self.allow_test.iter().any(|x| x == "all") {
+        let mut allow_test = self.allow_test.clone();
+        for map in env_maps {
+            if let Some(raw) = map.get("ALLOW_TEST") {
+                allow_test = raw.split_whitespace().map(str::to_owned).collect();
+            }
+        }
+        if pkg.restrict.trim().is_empty() || allow_test.iter().any(|x| x == "all") {
             return false;
         }
         let filtered: BTreeSet<String> = flags
@@ -658,10 +737,9 @@ impl UseEvaluator {
             return false;
         }
         let props = eval_string_expr(pkg.properties, &filtered);
-        let allow_net =
-            props.contains("test_network") && self.allow_test.iter().any(|x| x == "network");
+        let allow_net = props.contains("test_network") && allow_test.iter().any(|x| x == "network");
         let allow_priv =
-            props.contains("test_privileged") && self.allow_test.iter().any(|x| x == "privileged");
+            props.contains("test_privileged") && allow_test.iter().any(|x| x == "privileged");
         !allow_net && !allow_priv
     }
 }

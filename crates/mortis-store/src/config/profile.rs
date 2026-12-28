@@ -200,19 +200,46 @@ fn read_profile_node(
     }
     expand_map.remove("USE");
 
+    let eapi_num = eapi.parse::<u32>().ok();
+    let allow_provided = is_user_profile || eapi_num.is_none_or(|n| n <= 6);
+    let allow_stable_mask = is_user_profile || eapi_num.is_some_and(|n| n >= 5);
+    let allow_use_stable = is_user_profile || eapi_num.is_some_and(|n| n >= 9);
+
     Ok(ProfileNode {
         path: dir.to_path_buf(),
         eapi,
         repo: owning_repo.map(|r| r.name.clone()),
         make_defaults,
         packages: grab_file(&dir.join("packages"), true)?,
-        package_provided: grab_file(&dir.join("package.provided"), true)?,
+        package_provided: if allow_provided {
+            grab_file(&dir.join("package.provided"), true)?
+        } else {
+            Vec::new()
+        },
         package_mask: grab_file(&dir.join("package.mask"), true)?,
         package_use: parse_pair_rules(&dir.join("package.use"), true)?,
+        use_stable: if allow_use_stable {
+            grab_tokens(&dir.join("use.stable"), true)?
+        } else {
+            Vec::new()
+        },
+        package_use_stable: if allow_use_stable {
+            parse_pair_rules(&dir.join("package.use.stable"), true)?
+        } else {
+            Vec::new()
+        },
         package_use_mask: parse_pair_rules(&dir.join("package.use.mask"), true)?,
         package_use_force: parse_pair_rules(&dir.join("package.use.force"), true)?,
-        package_use_stable_mask: parse_pair_rules(&dir.join("package.use.stable.mask"), true)?,
-        package_use_stable_force: parse_pair_rules(&dir.join("package.use.stable.force"), true)?,
+        package_use_stable_mask: if allow_stable_mask {
+            parse_pair_rules(&dir.join("package.use.stable.mask"), true)?
+        } else {
+            Vec::new()
+        },
+        package_use_stable_force: if allow_stable_mask {
+            parse_pair_rules(&dir.join("package.use.stable.force"), true)?
+        } else {
+            Vec::new()
+        },
         package_accept_keywords: {
             let mut kws = parse_pair_rules(&dir.join("package.keywords"), true)?;
             kws.extend(parse_pair_rules(
@@ -223,8 +250,16 @@ fn read_profile_node(
         },
         use_mask: grab_tokens(&dir.join("use.mask"), true)?,
         use_force: grab_tokens(&dir.join("use.force"), true)?,
-        use_stable_mask: grab_tokens(&dir.join("use.stable.mask"), true)?,
-        use_stable_force: grab_tokens(&dir.join("use.stable.force"), true)?,
+        use_stable_mask: if allow_stable_mask {
+            grab_tokens(&dir.join("use.stable.mask"), true)?
+        } else {
+            Vec::new()
+        },
+        use_stable_force: if allow_stable_mask {
+            grab_tokens(&dir.join("use.stable.force"), true)?
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -236,19 +271,63 @@ pub(super) fn load_repo_profile_rules(repo: &RepoConfig) -> Result<RepoProfileRu
             ..Default::default()
         });
     }
+    let repo_eapi = {
+        let f = p.join("eapi");
+        if f.is_file() {
+            read_lossy(&f)?
+                .lines()
+                .next()
+                .unwrap_or("0")
+                .trim()
+                .to_owned()
+        } else {
+            repo.profile_eapi_when_unspecified
+                .clone()
+                .unwrap_or_else(|| "0".to_owned())
+        }
+    };
+    let eapi_num = repo_eapi.parse::<u32>().ok();
+    let allow_stable_mask = eapi_num.is_some_and(|n| n >= 5);
+    let allow_use_stable = eapi_num.is_some_and(|n| n >= 9);
     Ok(RepoProfileRules {
         repo: repo.name.clone(),
         package_mask: grab_file(&p.join("package.mask"), true)?,
         package_unmask: grab_file(&p.join("package.unmask"), true)?,
         use_mask: grab_tokens(&p.join("use.mask"), true)?,
         use_force: grab_tokens(&p.join("use.force"), true)?,
-        use_stable_mask: grab_tokens(&p.join("use.stable.mask"), true)?,
-        use_stable_force: grab_tokens(&p.join("use.stable.force"), true)?,
+        use_stable_mask: if allow_stable_mask {
+            grab_tokens(&p.join("use.stable.mask"), true)?
+        } else {
+            Vec::new()
+        },
+        use_stable_force: if allow_stable_mask {
+            grab_tokens(&p.join("use.stable.force"), true)?
+        } else {
+            Vec::new()
+        },
         package_use: parse_pair_rules(&p.join("package.use"), true)?,
+        use_stable: if allow_use_stable {
+            grab_tokens(&p.join("use.stable"), true)?
+        } else {
+            Vec::new()
+        },
+        package_use_stable: if allow_use_stable {
+            parse_pair_rules(&p.join("package.use.stable"), true)?
+        } else {
+            Vec::new()
+        },
         package_use_mask: parse_pair_rules(&p.join("package.use.mask"), true)?,
         package_use_force: parse_pair_rules(&p.join("package.use.force"), true)?,
-        package_use_stable_mask: parse_pair_rules(&p.join("package.use.stable.mask"), true)?,
-        package_use_stable_force: parse_pair_rules(&p.join("package.use.stable.force"), true)?,
+        package_use_stable_mask: if allow_stable_mask {
+            parse_pair_rules(&p.join("package.use.stable.mask"), true)?
+        } else {
+            Vec::new()
+        },
+        package_use_stable_force: if allow_stable_mask {
+            parse_pair_rules(&p.join("package.use.stable.force"), true)?
+        } else {
+            Vec::new()
+        },
     })
 }
 
