@@ -782,25 +782,94 @@ impl PortageProvider<'_> {
         }
     }
 
-    /// Filters optional `--with-bdeps=auto` VDB build-time expressions down to
-    /// only those currently satisfied in VDB, evaluating top-level `AllOf`
-    /// children independently so installed build tools stay in the solve graph
-    /// without resurrecting uninstalled or stale historical `BDEPEND`s.
+    /// Filters VDB expressions down to those currently satisfied in VDB alone
+    /// (used for non-deep kept-VDB reverse-dependency expansion).
     pub(crate) fn filter_vdb_satisfied_exprs(&self, exprs: &[GroundedExpr]) -> Vec<GroundedExpr> {
         let mut out = Vec::new();
         for expr in exprs {
             match expr {
-                GroundedExpr::AllOf(inner) => {
-                    out.extend(self.filter_vdb_satisfied_exprs(inner));
-                }
-                GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {
-                    if self.is_expr_satisfied_in_vdb(expr) {
-                        out.push(expr.clone());
-                    }
-                }
+                GroundedExpr::AllOf(inner) => out.extend(self.filter_vdb_satisfied_exprs(inner)),
+                _ if self.is_expr_satisfied_in_vdb(expr) => out.push(expr.clone()),
+                _ => {}
             }
         }
         out
+    }
+
+    /// Returns `true` if positive `atom` can be satisfied by `package.provided`,
+    /// an installed VDB package (unless `--emptytree`), a visible binpkg, or a
+    /// visible repo ebuild. Records uncached overlay hits for Stage 2 hydration.
+    pub(super) fn is_atom_satisfiable_for_bdep(&self, atom: &GroundedAtom) -> bool {
+        if self.is_grounded_provided(atom) {
+            return true;
+        }
+        self.record_missed_uncached(&atom.cpn);
+        self.has_matching_vdb(atom, self.request.empty_tree)
+            || self
+                .visible_binpkg_candidates(&atom.cpn, None)
+                .any(|(_, m)| m.matches_atom(atom))
+            || self
+                .visible_repo_candidates(&atom.cpn, None)
+                .any(|(_, m)| m.matches_atom(atom))
+    }
+
+    /// Filters optional build-time (`DEPEND`/`BDEPEND`) expressions of an
+    /// installed VDB package (Portage `depgraph.py:4211,4292,4302,4546`):
+    /// ignores build-time blockers, keeps atoms and `AnyOf` branches satisfiable
+    /// in VDB/binpkgs/repos, and drops unresolvable historical build deps.
+    pub(crate) fn filter_satisfiable_bdep_exprs(
+        &self,
+        exprs: &[GroundedExpr],
+    ) -> Vec<GroundedExpr> {
+        let mut out = Vec::new();
+        for expr in exprs {
+            match expr {
+                GroundedExpr::AllOf(inner) => out.extend(self.filter_satisfiable_bdep_exprs(inner)),
+                _ => out.extend(self.filter_satisfiable_bdep_branch(expr)),
+            }
+        }
+        out
+    }
+
+    fn filter_satisfiable_bdep_branch(&self, expr: &GroundedExpr) -> Option<GroundedExpr> {
+        match expr {
+            GroundedExpr::Atom(a) => (!a.blocker.is_blocker()
+                && self.is_atom_satisfiable_for_bdep(a))
+            .then(|| expr.clone()),
+            GroundedExpr::AllOf(inner) => {
+                let mut kept = Vec::with_capacity(inner.len());
+                for item in inner {
+                    if !is_blocker_only(item) {
+                        kept.push(self.filter_satisfiable_bdep_branch(item)?);
+                    }
+                }
+                match kept.len() {
+                    0 => None,
+                    1 => kept.pop(),
+                    _ => Some(GroundedExpr::AllOf(kept)),
+                }
+            }
+            GroundedExpr::AnyOf(branches) => {
+                let mut kept: Vec<_> = branches
+                    .iter()
+                    .filter_map(|b| self.filter_satisfiable_bdep_branch(b))
+                    .collect();
+                match kept.len() {
+                    0 => None,
+                    1 => kept.pop(),
+                    _ => Some(GroundedExpr::AnyOf(kept)),
+                }
+            }
+        }
+    }
+}
+
+fn is_blocker_only(expr: &GroundedExpr) -> bool {
+    match expr {
+        GroundedExpr::Atom(a) => a.blocker.is_blocker(),
+        GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => {
+            !v.is_empty() && v.iter().all(is_blocker_only)
+        }
     }
 }
 

@@ -319,18 +319,32 @@ impl PortageProvider<'_> {
                         vdb.bdepend.as_str(),
                     ),
                 };
-                let mut raws = vec![rdepend, idepend, pdepend];
-                if self.request.with_bdeps == Some(true) {
-                    raws.push(depend);
-                    raws.push(bdepend);
-                }
-                for raw in raws {
+                for raw in [rdepend, idepend, pdepend] {
                     parse_unconditional_atoms_into(
                         raw,
                         &meta.eff_use.enabled,
                         Some(&self.data.config.updates),
                         out,
                     );
+                }
+                if self.include_vdb_bdeps() {
+                    let start = out.len();
+                    for raw in [depend, bdepend] {
+                        parse_unconditional_atoms_into(
+                            raw,
+                            &meta.eff_use.enabled,
+                            Some(&self.data.config.updates),
+                            out,
+                        );
+                    }
+                    let mut keep_idx = start;
+                    for i in start..out.len() {
+                        if self.is_atom_satisfiable_for_bdep(&out[i]) {
+                            out.swap(keep_idx, i);
+                            keep_idx += 1;
+                        }
+                    }
+                    out.truncate(keep_idx);
                 }
             }
             BfsCandidate::Binpkg { binpkg_idx, meta } => {

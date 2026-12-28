@@ -74,13 +74,24 @@ fn subslot_rebuild_cascade_and_orphaned_vdb_holdback() {
     eco2.world(&["app-misc/app", "app-misc/orphan"]);
     let data2 = eco2.build();
 
-    let plan_hold = Engine::resolve_loaded(&data2, &r);
+    // With `--dynamic-deps=n` (VDB `app-1.0` itself has no BDEPEND), reverting the
+    // speculative sub-slot rebuild of `app-1.0` back to VDB must prune `uninstalled-tool`.
+    let mut r_hold_static = r.clone();
+    r_hold_static.dynamic_deps = false;
+    let plan_hold = Engine::resolve_loaded(&data2, &r_hold_static);
     assert!(plan_hold.is_resolved(), "{:?}", plan_hold.conflict);
     assert!(
         plan_hold.actions.is_empty(),
         "expected icu held back at 0/75 with zero rebuilds or leaked BDEPENDs, got {:?}",
         plan_hold.actions
     );
+
+    // Under default `--dynamic-deps=y` + `bdeps="auto"`, icu is still held back at 0/75
+    // (no app rebuild), while VDB `app-1.0` inherits live `BDEPEND` (`uninstalled-tool`),
+    // matching Portage 3.0.83.
+    let plan_hold_dyn = Engine::resolve_loaded(&data2, &r);
+    assert!(plan_hold_dyn.is_resolved(), "{:?}", plan_hold_dyn.conflict);
+    assert_eq!(cpvs(&plan_hold_dyn), ["dev-build/uninstalled-tool-1.0"]);
 
     // Explicitly forcing =dev-libs/icu-76.1 while orphan pins 0/75= -> SlotConflict UNSAT.
     let plan_unsat = Engine::resolve_loaded(&data2, &req(&["=dev-libs/icu-76.1"]));
@@ -916,55 +927,201 @@ fn non_deep_vdb_cutoff_blocks_stale_bdeps_and_transitive_vdb_expansion() {
 }
 
 #[test]
-fn deep_auto_bdeps_keeps_vdb_installed_tools_and_skips_uninstalled_bdeps() {
+fn deep_auto_bdeps_matches_portage_dynamic_vs_static_deps() {
     let data = stale_vdb_bdeps_ecosystem();
 
-    // `-uDN` (`deep = true`, `with_bdeps = None`, `dynamic_deps = false`):
-    // upgrades installed VDB build tools (`cmake`, `python:3.14`) and source-built
-    // `libnotify-0.8.9` (+ its own live `source-only-tool`), while skipping stale
-    // uninstalled VDB BDEPENDs (`meson-format-array`, `autoconf:2.72`, `python:3.11/3.12`).
-    let mut r_auto = req(&["@world"]);
-    r_auto.update = true;
-    r_auto.deep = true;
-    r_auto.newuse = true;
-    r_auto.dynamic_deps = false;
-    let p_auto = Engine::resolve_loaded(&data, &r_auto);
-    assert!(p_auto.is_resolved(), "{:?}", p_auto.conflict);
-    let auto_cpvs = cpvs(&p_auto);
-    for want in [
-        "dev-build/cmake-3.31",
-        "dev-lang/python-3.14.1",
-        "dev-build/source-only-tool-1.0",
-        "x11-libs/libnotify-0.8.9",
-    ] {
-        assert!(auto_cpvs.contains(&want), "missing {want}: {auto_cpvs:?}");
-    }
-    for unwanted in [
-        "dev-build/autoconf-2.72",
-        "dev-build/meson-format-array-0",
-        "dev-lang/python-3.12.16",
-        "dev-lang/python-3.11.18",
-    ] {
+    // Default `-uDN` (`deep = true`, `dynamic_deps = true`, `with_bdeps = None`):
+    // live ebuild deps replace stale VDB deps, so only live build tools (`cmake`,
+    // `python:3.14`, `source-only-tool`) and `libnotify-0.8.9` are merged.
+    let mut r_dyn = req(&["@world"]);
+    r_dyn.update = true;
+    r_dyn.deep = true;
+    r_dyn.newuse = true;
+    let p_dyn = Engine::resolve_loaded(&data, &r_dyn);
+    assert!(p_dyn.is_resolved(), "{:?}", p_dyn.conflict);
+    assert_eq!(
+        cpvs(&p_dyn),
+        [
+            "dev-build/cmake-3.31",
+            "dev-build/source-only-tool-1.0",
+            "dev-lang/python-3.14.1",
+            "x11-libs/libnotify-0.8.9",
+        ]
+    );
+
+    // Static `-uDN --dynamic-deps=n`: under Portage 3.0.83, both `bdeps="auto"`
+    // (`with_bdeps: None`) and `--with-bdeps=y` traverse VDB `BDEPEND`s against VDB
+    // and visible repos, pulling satisfiable repo tools (`autoconf:2.72`,
+    // `meson-format-array`, `python:3.12`) while keeping already-installed `python:3.14`
+    // for `|| ( python:3.14 python:3.12 )` and never pulling the second branch `python:3.11`.
+    let mut r_static_auto = r_dyn.clone();
+    r_static_auto.dynamic_deps = false;
+    let mut r_static_y = r_static_auto.clone();
+    r_static_y.with_bdeps = Some(true);
+    for r in [&r_static_auto, &r_static_y] {
+        let p = Engine::resolve_loaded(&data, r);
+        assert!(p.is_resolved(), "{:?}", p.conflict);
+        let got = cpvs(&p);
+        for want in [
+            "dev-build/autoconf-2.72",
+            "dev-build/cmake-3.31",
+            "dev-build/meson-format-array-0",
+            "dev-build/source-only-tool-1.0",
+            "dev-lang/python-3.12.16",
+            "dev-lang/python-3.14.1",
+            "dev-libs/ghost-rdep-1.0",
+            "x11-libs/libnotify-0.8.9",
+        ] {
+            assert!(got.contains(&want), "missing {want}: {got:?}");
+        }
         assert!(
-            !auto_cpvs.contains(&unwanted),
-            "spurious {unwanted}: {auto_cpvs:?}"
+            !got.contains(&"dev-lang/python-3.11.18"),
+            "spurious second || branch python:3.11: {got:?}"
         );
     }
 
-    // Explicit `--with-bdeps=y` under `--deep` STILL enforces VDB BDEPENDs strictly.
-    let mut r_strict = r_auto;
-    r_strict.with_bdeps = Some(true);
-    let p_strict = Engine::resolve_loaded(&data, &r_strict);
-    assert!(p_strict.is_resolved(), "{:?}", p_strict.conflict);
-    let strict_cpvs = cpvs(&p_strict);
-    for want in [
-        "dev-build/autoconf-2.72",
-        "dev-build/meson-format-array-0",
-        "dev-lang/python-3.12.16",
-    ] {
+    // Explicit `--with-bdeps=n` drops VDB `BDEPEND`s even under `--dynamic-deps=n`.
+    let mut r_no_bdeps = r_static_auto;
+    r_no_bdeps.with_bdeps = Some(false);
+    let p_no = Engine::resolve_loaded(&data, &r_no_bdeps);
+    assert!(p_no.is_resolved(), "{:?}", p_no.conflict);
+    assert_eq!(
+        cpvs(&p_no),
+        [
+            "dev-build/cmake-3.31",
+            "dev-build/source-only-tool-1.0",
+            "dev-libs/ghost-rdep-1.0",
+            "x11-libs/libnotify-0.8.9",
+        ]
+    );
+}
+
+#[test]
+fn bdeps_auto_pulls_satisfiable_repo_bdeps_and_skips_unresolvable_historic_ones() {
+    // (1) Binpkg-installed `dev-vcs/git` with `USE=rust` and uninstalled repo `BDEPEND`
+    //     `|| ( >=dev-lang/rust-bin-1.90.0:* >=dev-lang/rust-1.90.0:* )` (CI `eco-rust-cli-uDN1-n-git`).
+    let mut eco = EcoBuilder::new();
+    eco.vdb("dev-vcs/git-2.56.1")
+        .iuse("+rust")
+        .use_flags(&["rust"])
+        .bdepend("rust? ( || ( >=dev-lang/rust-bin-1.90.0:* >=dev-lang/rust-1.90.0:* ) )");
+    eco.repo("dev-vcs/git-2.56.1")
+        .iuse("+rust")
+        .bdepend("rust? ( || ( >=dev-lang/rust-bin-1.90.0:* >=dev-lang/rust-1.90.0:* ) )");
+    eco.repo("app-eselect/eselect-rust-20210703");
+    eco.repo("dev-lang/rust-bin-1.99.1")
+        .slot("stable/1.99")
+        .rdepend("app-eselect/eselect-rust");
+    eco.repo("dev-lang/rust-1.99.1")
+        .slot("stable/1.99")
+        .rdepend("app-eselect/eselect-rust");
+    let data = eco.build();
+
+    let mut base = req(&["dev-vcs/git"]);
+    base.update = true;
+    base.deep = true;
+    base.newuse = true;
+    base.oneshot = true;
+    base.dynamic_deps = false;
+
+    // Default (`with_bdeps: None`, non-binpkg -> Portage `bdeps="auto"`): pulls `rust-bin`!
+    let p_auto = Engine::resolve_loaded(&data, &base);
+    assert!(p_auto.is_resolved(), "{:?}", p_auto.conflict);
+    assert_eq!(
+        cpvs(&p_auto),
+        [
+            "app-eselect/eselect-rust-20210703",
+            "dev-lang/rust-bin-1.99.1"
+        ]
+    );
+    // `-t` nomerge parent edge must NOT be tagged `vdb_only` since live ebuild matches.
+    assert_eq!(p_auto.nomerge_nodes.len(), 1);
+    assert_eq!(p_auto.nomerge_nodes[0].cpv, "dev-vcs/git-2.56.1");
+    assert!(
+        p_auto.nomerge_nodes[0].deps.iter().all(|d| !d.vdb_only),
+        "live BDEPEND edge wrongly tagged vdb_only: {:?}",
+        p_auto.nomerge_nodes
+    );
+
+    // Explicit `--with-bdeps=y` (both with and without `-k`): pulls `rust-bin`.
+    for usepkg in [false, true] {
+        let mut r = base.clone();
+        r.usepkg = usepkg;
+        r.with_bdeps = Some(true);
+        let p = Engine::resolve_loaded(&data, &r);
+        assert!(p.is_resolved(), "{:?}", p.conflict);
+        assert_eq!(
+            cpvs(&p),
+            [
+                "app-eselect/eselect-rust-20210703",
+                "dev-lang/rust-bin-1.99.1"
+            ]
+        );
+    }
+
+    // `--with-bdeps=n`, `-k`, `-g`, and non-deep (`-uN1`): none pull `rust-bin`.
+    let mut r_n = base.clone();
+    r_n.with_bdeps = Some(false);
+    let mut r_k = base.clone();
+    r_k.usepkg = true;
+    let mut r_g = base.clone();
+    r_g.getbinpkg = true;
+    let mut r_shallow = base;
+    r_shallow.deep = false;
+    for r in [r_n, r_k, r_g, r_shallow] {
+        let p = Engine::resolve_loaded(&data, &r);
+        assert!(p.is_resolved(), "{:?}", p.conflict);
         assert!(
-            strict_cpvs.contains(&want),
-            "missing {want}: {strict_cpvs:?}"
+            p.actions.is_empty(),
+            "expected no actions, got {:?}",
+            cpvs(&p)
+        );
+    }
+
+    // (2) Unresolvable, masked, USE-mismatched, disjunctive, and blocker VDB `BDEPEND`s
+    //     under both `with_bdeps: None` (`auto`) and `with_bdeps: Some(true)` (`y`):
+    //     Portage marks installed VDB build deps `optional=True` and ignores build blockers.
+    let mut eco2 = EcoBuilder::new();
+    eco2.config
+        .user_package_mask
+        .push("dev-build/masked-tool".into());
+    eco2.repo("dev-build/masked-tool-1.0");
+    eco2.repo("dev-build/use-tool-1.0").iuse("needed");
+    eco2.repo("dev-build/avail-alt-1.0");
+    eco2.repo("dev-build/avail-conj-1.0");
+    eco2.repo("dev-build/avail-unused-1.0");
+    eco2.vdb("dev-libs/kept-pkg-1.0");
+    eco2.repo("dev-libs/kept-pkg-1.0");
+    eco2.vdb("app-misc/legacy-1.0").bdepend(
+        "dev-build/missing-tool \
+         dev-build/masked-tool \
+         dev-build/use-tool[needed] \
+         || ( dev-build/missing-tool dev-build/masked-tool ) \
+         || ( dev-build/masked-tool dev-build/avail-alt ) \
+         || ( ( dev-build/avail-unused dev-build/missing-tool ) dev-build/avail-conj ) \
+         !dev-libs/kept-pkg !!dev-libs/kept-pkg",
+    );
+    eco2.repo("app-misc/legacy-1.0");
+    eco2.world(&["app-misc/legacy", "dev-libs/kept-pkg"]);
+    let data2 = eco2.build();
+
+    for with_bdeps in [None, Some(true)] {
+        let mut r = req(&["@world"]);
+        r.update = true;
+        r.deep = true;
+        r.newuse = true;
+        r.dynamic_deps = false;
+        r.with_bdeps = with_bdeps;
+        let p = Engine::resolve_loaded(&data2, &r);
+        assert!(
+            p.is_resolved(),
+            "with_bdeps={with_bdeps:?} failed: {:?}",
+            p.conflict
+        );
+        assert_eq!(
+            cpvs(&p),
+            ["dev-build/avail-alt-1.0", "dev-build/avail-conj-1.0"],
+            "with_bdeps={with_bdeps:?}"
         );
     }
 }

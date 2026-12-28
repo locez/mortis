@@ -397,17 +397,13 @@ impl DependencyProvider for PortageProvider<'_> {
                         (DepClass::Idepend, idepend, false),
                         (DepClass::Pdepend, pdepend, false),
                     ];
-                    match self.request.with_bdeps {
-                        Some(true) => {
-                            dep_strings.push((DepClass::Depend, depend, false));
-                            dep_strings.push((DepClass::Bdepend, bdepend, false));
-                        }
-                        Some(false) => {}
-                        None if !self.binpkgs_enabled() => {
-                            dep_strings.push((DepClass::Depend, depend, true));
-                            dep_strings.push((DepClass::Bdepend, bdepend, true));
-                        }
-                        None => {}
+                    if self.include_vdb_bdeps() {
+                        // Portage marks VDB DEPEND/BDEPEND `optional=True` under both
+                        // `bdeps="auto"` and `bdeps="y"` (`_emerge/depgraph.py:4211,4292,4302`):
+                        // resolve against VDB/visible repos/binpkgs, ignore build-time blockers,
+                        // and skip unresolvable historical build deps without failing UNSAT.
+                        dep_strings.push((DepClass::Depend, depend, true));
+                        dep_strings.push((DepClass::Bdepend, bdepend, true));
                     }
 
                     for (class, raw, optional_bdep) in dep_strings {
@@ -419,7 +415,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                 rewrite_dep_expr(&self.data.config.updates, &mut expr);
                                 let grounded = ground_dep_expr(&expr, &enabled);
                                 if optional_bdep {
-                                    let filtered = self.filter_vdb_satisfied_exprs(&grounded);
+                                    let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
                                     self.encode_grounded_exprs(
                                         &filtered,
                                         solvable,

@@ -543,35 +543,34 @@ fn live_active_exprs_for_vdb(
     )?;
     let sub = substitute_live_pkg_deps(vdb, live)?;
 
-    let mut fields: Vec<(&str, bool)> = if !provider.request.deep {
+    #[derive(Clone, Copy)]
+    enum LiveExprFilter {
+        All,
+        VdbSatisfied,
+        SatisfiableBdep,
+    }
+
+    let mut fields: Vec<(&str, LiveExprFilter)> = if !provider.request.deep {
         vec![
-            (sub.rdepend.as_str(), true),
-            (sub.idepend.as_str(), true),
-            (sub.pdepend.as_str(), true),
+            (sub.rdepend.as_str(), LiveExprFilter::VdbSatisfied),
+            (sub.idepend.as_str(), LiveExprFilter::VdbSatisfied),
+            (sub.pdepend.as_str(), LiveExprFilter::VdbSatisfied),
         ]
     } else {
         let mut f = vec![
-            (sub.rdepend.as_str(), false),
-            (sub.idepend.as_str(), false),
-            (sub.pdepend.as_str(), false),
+            (sub.rdepend.as_str(), LiveExprFilter::All),
+            (sub.idepend.as_str(), LiveExprFilter::All),
+            (sub.pdepend.as_str(), LiveExprFilter::All),
         ];
-        match provider.request.with_bdeps {
-            Some(true) => {
-                f.push((sub.depend.as_str(), false));
-                f.push((sub.bdepend.as_str(), false));
-            }
-            Some(false) => {}
-            None if !provider.binpkgs_enabled() => {
-                f.push((sub.depend.as_str(), true));
-                f.push((sub.bdepend.as_str(), true));
-            }
-            None => {}
+        if provider.include_vdb_bdeps() {
+            f.push((sub.depend.as_str(), LiveExprFilter::SatisfiableBdep));
+            f.push((sub.bdepend.as_str(), LiveExprFilter::SatisfiableBdep));
         }
         f
     };
 
     let mut out = Vec::new();
-    for (raw, vdb_sat_only) in fields.drain(..) {
+    for (raw, filter) in fields.drain(..) {
         if raw.trim().is_empty() {
             continue;
         }
@@ -580,10 +579,14 @@ fn live_active_exprs_for_vdb(
         };
         rewrite_dep_expr(&data.config.updates, &mut expr);
         let grounded = ground_dep_expr(&expr, enabled);
-        if vdb_sat_only {
-            out.extend(provider.filter_vdb_satisfied_exprs(&grounded));
-        } else {
-            out.extend(grounded);
+        match filter {
+            LiveExprFilter::All => out.extend(grounded),
+            LiveExprFilter::VdbSatisfied => {
+                out.extend(provider.filter_vdb_satisfied_exprs(&grounded))
+            }
+            LiveExprFilter::SatisfiableBdep => {
+                out.extend(provider.filter_satisfiable_bdep_exprs(&grounded));
+            }
         }
     }
     Some(out)
