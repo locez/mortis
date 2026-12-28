@@ -50,6 +50,8 @@ def _build_pkg_custom(
     *,
     codec: str = "zst",
     tar_format: int = tarfile.PAX_FORMAT,
+    eapi: str = "8",
+    restrict: str = "",
     needed2: str = "",
     provides: str = "",
     requires: str = "",
@@ -57,13 +59,15 @@ def _build_pkg_custom(
     rel = Path(helpers["cpv_to_cp"](f"{cat}/{pf}")) / f"{pf}-1.gpkg.tar"
     dest = pkgdir / rel
     size_sum = sum(len(e[3]) for e in img_entries if e[0] == "file")
-    env_bz2 = helpers["xform_bytes"](b'declare -x EAPI="8"\n', ["bzip2", "-1", "-c"])
+    env_bz2 = helpers["xform_bytes"](f'declare -x EAPI="{eapi}"\n'.encode(), ["bzip2", "-1", "-c"])
     meta_kv = [
-        ("CATEGORY", cat), ("PF", pf), ("SLOT", slot), ("EAPI", "8"),
+        ("CATEGORY", cat), ("PF", pf), ("SLOT", slot), ("EAPI", eapi),
         ("KEYWORDS", "amd64"), ("LICENSE", "MIT"), ("DEFINED_PHASES", "-"),
         ("BUILD_ID", "1"), ("BUILD_TIME", "1700000000"), ("CHOST", "x86_64-pc-linux-gnu"),
         ("SIZE", str(size_sum)), ("repository", "gentoo"),
     ]
+    if restrict:
+        meta_kv.append(("RESTRICT", restrict))
     meta = [
         ("file", f"metadata/{k}", 0o644, f"{v}\n".encode()) for k, v in meta_kv
     ] + [
@@ -71,7 +75,7 @@ def _build_pkg_custom(
         ("file", "metadata/PROVIDES", 0o644, provides.encode()),
         ("file", "metadata/REQUIRES", 0o644, requires.encode()),
         ("file", "metadata/environment.bz2", 0o644, env_bz2),
-        ("file", f"metadata/{pf}.ebuild", 0o644, f'EAPI=8\nSLOT="{slot}"\nKEYWORDS="amd64"\n'.encode()),
+        ("file", f"metadata/{pf}.ebuild", 0o644, f'EAPI={eapi}\nSLOT="{slot}"\nKEYWORDS="amd64"\n'.encode()),
     ]
     helpers["build_gpkg"](
         dest,
@@ -81,9 +85,11 @@ def _build_pkg_custom(
         codec,
     )
     base_meta = {
-        "CPV": f"{cat}/{pf}", "SLOT": slot, "BUILD_ID": "1", "DEFINED_PHASES": "-",
+        "CPV": f"{cat}/{pf}", "EAPI": eapi, "SLOT": slot, "BUILD_ID": "1", "DEFINED_PHASES": "-",
         "PROVIDES": provides.strip(), "REQUIRES": requires.strip(),
     }
+    if restrict:
+        base_meta["RESTRICT"] = restrict
     return (base_meta, rel, dest)
 
 
@@ -130,6 +136,46 @@ def _setup_deep_overlay(overlay: Path):
         '\tdodir /usr/share/deep-penv /usr/share/env-masked\n'
         '\techo "base-payload" > "${ED}/usr/share/deep-penv/base.txt" || die\n'
         '\techo "masked-by-package-env" > "${ED}/usr/share/env-masked/drop.txt" || die\n'
+        '}\n'
+    )
+
+    # T11b: EAPI 8 vs EAPI 9 `${D}` symlink rewriting (`eapi_rewrites_symlinks`)
+    for eapi_v in ("8", "9"):
+        sdir = overlay / f"app-misc/deep-sym-eapi{eapi_v}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / f"deep-sym-eapi{eapi_v}-1.0.ebuild").write_text(
+            f'EAPI={eapi_v}\nDESCRIPTION="EAPI {eapi_v} D-symlink rewrite test"\nSLOT="0"\n'
+            'KEYWORDS="amd64 ~amd64"\nLICENSE="MIT"\nS="${WORKDIR}"\n'
+            'src_install() {\n'
+            f'\tdodir /usr/share/sym{eapi_v}\n'
+            f'\techo "ok" > "${{ED}}/usr/share/sym{eapi_v}/real.txt" || die\n'
+            f'\tln -s "${{ED}}/usr/share/sym{eapi_v}/real.txt" "${{ED}}/usr/share/sym{eapi_v}/abs.link" || die\n'
+            '}\n'
+        )
+
+    # T11c: EAPI 8 IDEPEND merge-order verification
+    itool = overlay / "app-misc/deep-itool"
+    itool.mkdir(parents=True, exist_ok=True)
+    (itool / "deep-itool-1.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="IDEPEND helper tool"\nSLOT="0"\nKEYWORDS="amd64 ~amd64"\n'
+        'LICENSE="MIT"\nS="${WORKDIR}"\n'
+        'src_install() {\n'
+        '\tdodir /usr/share/deep-itool\n'
+        '\techo "tool-ready" > "${ED}/usr/share/deep-itool/ready.txt" || die\n'
+        '}\n'
+    )
+    icons = overlay / "app-misc/deep-iconsumer"
+    icons.mkdir(parents=True, exist_ok=True)
+    (icons / "deep-iconsumer-1.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="IDEPEND consumer"\nSLOT="0"\nKEYWORDS="amd64 ~amd64"\n'
+        'LICENSE="MIT"\nIDEPEND="app-misc/deep-itool"\nS="${WORKDIR}"\n'
+        'src_install() {\n'
+        '\tdodir /usr/share/deep-iconsumer\n'
+        '\techo "consumer" > "${ED}/usr/share/deep-iconsumer/ok.txt" || die\n'
+        '}\n'
+        'pkg_postinst() {\n'
+        '\t[[ -f "${EROOT}/usr/share/deep-itool/ready.txt" ]] || die "IDEPEND not merged before consumer postinst"\n'
+        '\techo "verified-idepend" > "${EROOT}/usr/share/deep-iconsumer/idepend-checked.txt" || die\n'
         '}\n'
     )
 
@@ -181,7 +227,7 @@ def run_merge_deep_suite(
     extra_profile_repos: str,
     helpers: dict,
 ) -> list[str]:
-    print("=== Tier 3c: Deep mortis-merge Parity (T6-T10: protect, collision, RO/FIFO/GNU-tar, split-usr, finalize, mask/env) ===")
+    print("=== Tier 3c: Deep mortis-merge Parity (T6-T11: protect, collision, RO/FIFO/GNU-tar, split-usr, finalize, mask/env, EAPI) ===")
     is_root = os.geteuid() == 0
     nonroot_env = portage_nonroot_env()
     base = workdir / "merge_deep"
@@ -440,6 +486,49 @@ def run_merge_deep_suite(
             ],
         )
     )
+
+    # T11a: RESTRICT="preserve-libs" (mirrors dev-java/openjdk-bin)
+    rpl1 = helpers["build_minimal_elf64"](True, soname="librpl.so.1")
+    rpl2 = helpers["build_minimal_elf64"](True, soname="librpl.so.2")
+    rpl_app = helpers["build_minimal_elf64"](False, needed="librpl.so.1")
+    entries.extend([
+        _build_pkg_custom(
+            pkgdir, helpers, "dev-libs", "deep-rpl-1.0", "0/1",
+            [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/lib64")]
+            + [
+                ("file", "image/usr/lib64/librpl.so.1.0.0", 0o755, rpl1),
+                ("sym", "image/usr/lib64/librpl.so.1", "librpl.so.1.0.0"),
+            ],
+            restrict="preserve-libs",
+            needed2="X86_64;/usr/lib64/librpl.so.1.0.0;librpl.so.1;;;x86_64\n",
+            provides="x86_64: librpl.so.1\n",
+        ),
+        _build_pkg_custom(
+            pkgdir, helpers, "dev-libs", "deep-rpl-2.0", "0/2",
+            [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/lib64")]
+            + [
+                ("file", "image/usr/lib64/librpl.so.2.0.0", 0o755, rpl2),
+                ("sym", "image/usr/lib64/librpl.so.2", "librpl.so.2.0.0"),
+            ],
+            restrict="preserve-libs",
+            needed2="X86_64;/usr/lib64/librpl.so.2.0.0;librpl.so.2;;;x86_64\n",
+            provides="x86_64: librpl.so.2\n",
+        ),
+        _build_pkg(
+            pkgdir, helpers, "app-misc", "deep-rpl-app-1.0", "0",
+            [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/bin")]
+            + [("file", "image/usr/bin/rpl-app", 0o755, rpl_app)],
+            needed2="X86_64;/usr/bin/rpl-app;;;librpl.so.1;x86_64\n",
+            requires="x86_64: librpl.so.1\n",
+        ),
+        # T11d: GPKG with RESTRICT=strip for instprep (-binpkg-dostrip -binpkg-docompress)
+        _build_pkg_custom(
+            pkgdir, helpers, "app-misc", "deep-instprep-1.0", "0",
+            [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/share", "image/usr/share/instprep")]
+            + [("file", "image/usr/share/instprep/data.txt", 0o644, b"instprep-ok\n")],
+            restrict="strip",
+        ),
+    ])
 
     helpers["write_packages_index"](pkgdir, entries)
     pkg_idx_snap = (pkgdir / "Packages").read_text()
@@ -741,6 +830,83 @@ def run_merge_deep_suite(
         p = penv_nat / rel_m
         if not p.is_file() or p.read_text() != want:
             failures.append(f"[T10c] native missing expected hook output {rel_m}")
+
+    # =========================================================================
+    # T11: EAPI merge semantics (RESTRICT=preserve-libs, EAPI 8 vs 9 D-symlink, IDEPEND order, instprep)
+    # =========================================================================
+    t11_ref, t11_nat, t11_cfg = base / "t11_ref", base / "t11_nat", base / "t11_cfg"
+    helpers["init_merged_usr_root"](t11_ref)
+    helpers["init_merged_usr_root"](t11_nat)
+    _write_cfg(t11_cfg, profile_target, repos_txt, base, pkgdir, tmpdir)
+
+    # T11a: RESTRICT="preserve-libs" disables preservation on upgrade
+    for side, r in (("ref", t11_ref), ("nat", t11_nat)):
+        run_op(r, t11_cfg, side, "merge", ["=dev-libs/deep-rpl-1.0", "=app-misc/deep-rpl-app-1.0"])
+    for side, r in (("ref", t11_ref), ("nat", t11_nat)):
+        run_op(r, t11_cfg, side, "merge", ["=dev-libs/deep-rpl-2.0"])
+    check_diff("T11a-restrict-preserve-libs", t11_ref, t11_nat)
+    if (t11_nat / "usr/lib64/librpl.so.1.0.0").exists():
+        failures.append("[T11a] RESTRICT=preserve-libs still preserved librpl.so.1.0.0 in native root")
+
+    # T11b: EAPI 8 strips `${D}` from absolute symlinks; EAPI 9 keeps verbatim.
+    # Run in isolated roots so T11d stays independent.
+    t11b_ref, t11b_nat = base / "t11b_ref", base / "t11b_nat"
+    helpers["init_merged_usr_root"](t11b_ref)
+    helpers["init_merged_usr_root"](t11b_nat)
+    for side, r in (("ref", t11b_ref), ("nat", t11b_nat)):
+        run_op(r, t11_cfg, side, "merge", ["=app-misc/deep-sym-eapi9-1.0"], use_binpkg=False)
+    check_diff("T11b-eapi9-d-symlink-verbatim", t11b_ref, t11b_nat)
+    if os.readlink(t11b_nat / "usr/share/sym9/abs.link") == "/usr/share/sym9/real.txt":
+        failures.append("[T11b] EAPI 9 unexpectedly stripped ${D} from symlink target")
+
+    for side, r in (("ref", t11b_ref), ("nat", t11b_nat)):
+        run_op(r, t11_cfg, side, "merge", ["=app-misc/deep-sym-eapi8-1.0"], use_binpkg=False)
+    # Note: Portage 3.0.83 `vartree.py:5630` strips `${D}` in `CONTENTS`, while `movefile.py:228-231`
+    # computes the stripped `target` then calls same-FS `os.rename(src, dest)` before recreating the
+    # symlink (only writing the stripped on-disk link on cross-FS `EXDEV`). Verify full VDB/CONTENTS
+    # parity (both sides record `-> /usr/share/sym8/real.txt`) and that mortis also fixes the on-disk link.
+    all_diffs_11b = [
+        d for d in helpers["diff_roots"](t11b_ref, t11b_nat, is_root)
+        if not d.startswith("fs mismatch usr/share/sym8/abs.link:")
+    ]
+    if all_diffs_11b:
+        print(f"  [DIFF] T11b-eapi8-d-symlink-rewrite: {len(all_diffs_11b)} diff(s)")
+        for d in all_diffs_11b[:10]:
+            print(f"         {d}")
+            failures.append(f"[T11b-eapi8-d-symlink-rewrite] {d}")
+    elif os.readlink(t11b_nat / "usr/share/sym8/abs.link") != "/usr/share/sym8/real.txt":
+        msg = f"[T11b] EAPI 8 did not strip ${{D}}: got {os.readlink(t11b_nat / 'usr/share/sym8/abs.link')!r}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+    elif "-> /usr/share/sym8/real.txt" not in (t11b_ref / "var/db/pkg/app-misc/deep-sym-eapi8-1.0/CONTENTS").read_text():
+        failures.append("[T11b] expected Portage ref CONTENTS to record stripped /usr/share/sym8/real.txt")
+    else:
+        print("  [OK] T11b-eapi8-d-symlink-rewrite: 0 VDB/CONTENTS diffs + stripped on-disk symlink")
+
+    # T11c: EAPI 8 IDEPEND merge ordering (resolve + weave both together -> itool merges before iconsumer postinst)
+    t11c_root = base / "t11c_root"
+    helpers["init_merged_usr_root"](t11c_root)
+    env_11c = {
+        **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(t11_cfg), "ROOT": str(t11c_root),
+        "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
+    }
+    run_cmd(
+        [str(mortis_bin), "weave", "--merge=native", "--ignore-default-opts",
+         "--config-root", str(t11_cfg), "--root", str(t11c_root), "-1", "app-misc/deep-iconsumer"],
+        env=env_11c, check=True,
+    )
+    chk_11c = t11c_root / "usr/share/deep-iconsumer/idepend-checked.txt"
+    if not chk_11c.is_file() or chk_11c.read_text() != "verified-idepend\n":
+        failures.append("[T11c] EAPI 8 IDEPEND tool was not merged before consumer pkg_postinst")
+    else:
+        print("  [OK] T11c-eapi8-idepend-merge-order: dep merged before consumer pkg_postinst")
+
+    # T11d: instprep path (`-binpkg-dostrip -binpkg-docompress`) with RESTRICT=strip
+    t11d_cfg = base / "t11d_cfg"
+    _write_cfg(t11d_cfg, profile_target, repos_txt, base, pkgdir, tmpdir, extra_feats="-binpkg-dostrip -binpkg-docompress")
+    for side, r in (("ref", t11_ref), ("nat", t11_nat)):
+        run_op(r, t11d_cfg, side, "merge", ["=app-misc/deep-instprep-1.0"])
+    check_diff("T11d-instprep-restrict-strip", t11_ref, t11_nat)
 
     _chmod_writable_tree(base)
     return failures

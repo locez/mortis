@@ -16,6 +16,7 @@ import shutil
 import threading
 from pathlib import Path
 
+from parity_eapi import run_eapi_parity_cases
 from parity_extra import (
     compare_sat_case,
     diff_common_sat_actions,
@@ -929,6 +930,8 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         )
         # EAPI 5 `profile-formats = portage-2 profile-set` `@profile` / `@system` / `@world` parity.
         failures.extend(_run_eapi5_profile_set_cases(mortis_bin, base, arch, chost, nonroot))
+        # Targeted EAPI 0–9 semantic differential parity (M78–M88).
+        failures.extend(run_eapi_parity_cases(mortis_bin, base, arch, chost, nonroot))
         return failures
     finally:
         srv.shutdown()
