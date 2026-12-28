@@ -426,7 +426,7 @@ def _render_state_tables(state: dict[str, Any]) -> list[str]:
         val = str(state.get(key) or "").strip()
         return f"`{val}`" if val else "_(unavailable)_"
 
-    return [
+    rows = [
         "#### Detected Portage Versions",
         "",
         "| Source | Version |",
@@ -441,11 +441,38 @@ def _render_state_tables(state: dict[str, Any]) -> list[str]:
         "",
         "| Job | Outcome |",
         "| --- | --- |",
-        f"| `parity-stable` | {cell('stable_outcome')} |",
-        f"| `parity-testing` | {cell('testing_outcome')} |",
-        f"| Trigger | {cell('event')} |",
-        f"| Workflow run | {_run_link(str(state.get('run_url') or ''))} |",
     ]
+    if str(state.get("prep_outcome") or "").strip():
+        rows.append(f"| `prep` | {cell('prep_outcome')} |")
+    rows.append(f"| `parity-stable` | {cell('stable_outcome')} |")
+    if str(state.get("full_tree_outcome") or "").strip():
+        rows.append(f"| `full-tree-solve` | {cell('full_tree_outcome')} |")
+    rows.extend(
+        [
+            f"| `parity-testing` | {cell('testing_outcome')} |",
+            f"| Trigger | {cell('event')} |",
+            f"| Workflow run | {_run_link(str(state.get('run_url') or ''))} |",
+        ]
+    )
+    return rows
+
+
+def _format_outcome_summary(
+    *,
+    prep_outcome: str,
+    stable_outcome: str,
+    full_tree_outcome: str,
+    testing_outcome: str,
+    testing_default: str,
+) -> str:
+    parts: list[str] = []
+    if prep_outcome:
+        parts.append(f"`prep`: `{prep_outcome}`")
+    parts.append(f"`parity-stable`: `{stable_outcome or 'unknown'}`")
+    if full_tree_outcome:
+        parts.append(f"`full-tree-solve`: `{full_tree_outcome}`")
+    parts.append(f"`parity-testing`: `{testing_outcome or testing_default}`")
+    return ", ".join(parts)
 
 
 def _render_version_body(state: dict[str, Any], status: str) -> str:
@@ -501,14 +528,17 @@ def plan_issue_actions(
     any_drifted = parse_bool(state.get("any_drifted"))
     newest_pv = str(state.get("newest_pv") or "").strip()
     newest_channel = str(state.get("newest_channel") or "").strip()
+    prep_outcome = str(state.get("prep_outcome") or "").strip().lower()
     stable_outcome = str(state.get("stable_outcome") or "").strip().lower()
+    full_tree_outcome = str(state.get("full_tree_outcome") or "").strip().lower()
     testing_outcome = str(state.get("testing_outcome") or "").strip().lower()
     run_url = str(state.get("run_url") or "").strip()
 
     # Track 1: Portage version drift
     if any_drifted and newest_pv:
         version_failed = testing_outcome == "failure" or (
-            stable_outcome == "failure" and newest_channel in ("stage3", "stable")
+            newest_channel in ("stage3", "stable")
+            and "failure" in (prep_outcome, stable_outcome, full_tree_outcome)
         )
         status = "FAIL" if version_failed else "PASS"
         title = (
@@ -596,14 +626,16 @@ def plan_issue_actions(
                         }
                     )
 
-    # Track 2: Scheduled parity failure (stable failures + non-drift testing failures)
-    track2_failed = (stable_outcome == "failure") or (
-        testing_outcome == "failure" and not any_drifted
+    # Track 2: Scheduled parity failure (prep/stable/full-tree failures + non-drift testing failures)
+    track2_failed = (
+        "failure" in (prep_outcome, stable_outcome, full_tree_outcome)
+        or (testing_outcome == "failure" and not any_drifted)
     )
-    track2_recovered = stable_outcome == "success" and testing_outcome in (
-        "success",
-        "skipped",
-        "",
+    track2_recovered = (
+        prep_outcome in ("success", "")
+        and stable_outcome == "success"
+        and full_tree_outcome in ("success", "skipped", "")
+        and testing_outcome in ("success", "skipped", "")
     )
     open_failure = _find_matching_issue(
         existing_issues, PARITY_FAILURE_MARKER, open_only=True
@@ -635,30 +667,36 @@ def plan_issue_actions(
                     }
                 )
             if run_url and prev_last_run != run_url:
+                summary = _format_outcome_summary(
+                    prep_outcome=prep_outcome,
+                    stable_outcome=stable_outcome,
+                    full_tree_outcome=full_tree_outcome,
+                    testing_outcome=testing_outcome,
+                    testing_default="unknown",
+                )
                 actions.append(
                     {
                         "action": "comment",
                         "track": "parity-failure",
                         "number": number,
-                        "body": (
-                            f"Still failing in {_run_link(run_url)} "
-                            f"(`parity-stable`: `{stable_outcome or 'unknown'}`, "
-                            f"`parity-testing`: `{testing_outcome or 'unknown'}`)."
-                        ),
+                        "body": f"Still failing in {_run_link(run_url)} ({summary}).",
                     }
                 )
     elif track2_recovered and open_failure is not None:
         number = int(open_failure["number"])
+        summary = _format_outcome_summary(
+            prep_outcome=prep_outcome,
+            stable_outcome=stable_outcome,
+            full_tree_outcome=full_tree_outcome,
+            testing_outcome=testing_outcome,
+            testing_default="skipped",
+        )
         actions.append(
             {
                 "action": "comment",
                 "track": "parity-failure",
                 "number": number,
-                "body": (
-                    f"Portage parity recovered in {_run_link(run_url)} "
-                    f"(`parity-stable`: `{stable_outcome}`, "
-                    f"`parity-testing`: `{testing_outcome or 'skipped'}`). Auto-closing."
-                ),
+                "body": f"Portage parity recovered in {_run_link(run_url)} ({summary}). Auto-closing.",
             }
         )
         actions.append(
@@ -847,7 +885,9 @@ def _cmd_report(args: argparse.Namespace) -> int:
         "newest_pv": args.newest_pv,
         "newest_channel": args.newest_channel,
         "any_drifted": parse_bool(args.any_drifted),
+        "prep_outcome": args.prep_outcome,
         "stable_outcome": args.stable_outcome,
+        "full_tree_outcome": args.full_tree_outcome,
         "testing_outcome": args.testing_outcome,
     }
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -906,7 +946,9 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--newest-pv", default="")
     report.add_argument("--newest-channel", default="")
     report.add_argument("--any-drifted", default="false")
+    report.add_argument("--prep-outcome", default="")
     report.add_argument("--stable-outcome", default="")
+    report.add_argument("--full-tree-outcome", default="")
     report.add_argument("--testing-outcome", default="")
     report.add_argument("--dry-run", action="store_true")
     report.set_defaults(func=_cmd_report)

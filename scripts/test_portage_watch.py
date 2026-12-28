@@ -534,6 +534,170 @@ class TestPlanIssueActions(unittest.TestCase):
         self.assertIn("parity PASS", actions[0]["title"])
         self.assertEqual(actions[1]["title"], pw.PARITY_FAILURE_TITLE)
 
+    def test_track2_prep_failure_creates_issue_with_outcome_table(self) -> None:
+        state = _make_state(
+            installed_pv="",
+            installed_pvr="",
+            tree_stable_cpv="",
+            tree_testing_cpv="",
+            newest_pv="",
+            newest_channel="",
+            any_drifted=False,
+            prep_outcome="failure",
+            stable_outcome="skipped",
+            full_tree_outcome="skipped",
+            testing_outcome="skipped",
+        )
+        actions = pw.plan_issue_actions(state, [])
+        self.assertEqual(len(actions), 1)
+        act = actions[0]
+        self.assertEqual(act["action"], "create")
+        self.assertEqual(act["track"], "parity-failure")
+        self.assertIn("| `prep` | `failure` |", act["body"])
+        self.assertIn("| `parity-stable` | `skipped` |", act["body"])
+        self.assertIn("| `full-tree-solve` | `skipped` |", act["body"])
+        self.assertIn("| `parity-testing` | `skipped` |", act["body"])
+
+    def test_track2_full_tree_failure_creates_and_updates_existing_issue(self) -> None:
+        state = _make_state(
+            newest_pv="3.0.83",
+            newest_channel="stage3",
+            any_drifted=False,
+            prep_outcome="success",
+            stable_outcome="success",
+            full_tree_outcome="failure",
+            testing_outcome="skipped",
+            run_url="https://github.com/locez/mortis/actions/runs/3001",
+        )
+        created = pw.plan_issue_actions(state, [])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["action"], "create")
+        self.assertEqual(created[0]["track"], "parity-failure")
+        self.assertIn("| `prep` | `success` |", created[0]["body"])
+        self.assertIn("| `full-tree-solve` | `failure` |", created[0]["body"])
+
+        existing = [
+            _make_failure_issue(
+                88, last_run="https://github.com/locez/mortis/actions/runs/3000"
+            )
+        ]
+        updated = pw.plan_issue_actions(state, existing)
+        self.assertEqual([a["action"] for a in updated], ["update", "comment"])
+        self.assertIn("`prep`: `success`", updated[1]["body"])
+        self.assertIn("`full-tree-solve`: `failure`", updated[1]["body"])
+
+    def test_track1_stage3_and_stable_fail_on_prep_or_full_tree_failure(self) -> None:
+        for channel in ("stage3", "stable"):
+            for overrides in (
+                {
+                    "prep_outcome": "failure",
+                    "stable_outcome": "skipped",
+                    "full_tree_outcome": "skipped",
+                    "testing_outcome": "skipped",
+                },
+                {
+                    "prep_outcome": "success",
+                    "stable_outcome": "success",
+                    "full_tree_outcome": "failure",
+                    "testing_outcome": "skipped",
+                },
+            ):
+                with self.subTest(channel=channel, overrides=overrides):
+                    state = _make_state(
+                        newest_pv="3.0.84",
+                        newest_channel=channel,
+                        any_drifted=True,
+                        **overrides,
+                    )
+                    actions = pw.plan_issue_actions(state, [])
+                    self.assertEqual(
+                        [a["track"] for a in actions], ["version", "parity-failure"]
+                    )
+                    self.assertEqual(
+                        actions[0]["title"],
+                        f"[Portage 3.0.84] Parity FAILURE ({channel})",
+                    )
+                    self.assertIn(
+                        "<!-- mortis-portage-watch:status:FAIL -->", actions[0]["body"]
+                    )
+
+    def test_track1_tilde_arch_ignores_full_tree_failure_while_track2_reports(self) -> None:
+        state = _make_state(
+            newest_pv="3.0.84",
+            newest_channel="~amd64",
+            any_drifted=True,
+            prep_outcome="success",
+            stable_outcome="success",
+            full_tree_outcome="failure",
+            testing_outcome="success",
+        )
+        actions = pw.plan_issue_actions(state, [])
+        self.assertEqual([a["track"] for a in actions], ["version", "parity-failure"])
+        self.assertIn("parity PASS", actions[0]["title"])
+        self.assertEqual(actions[1]["title"], pw.PARITY_FAILURE_TITLE)
+
+    def test_track2_auto_close_with_all_four_outcomes_and_guards(self) -> None:
+        existing = [_make_failure_issue(77)]
+
+        for full_tree, testing in (
+            ("success", "success"),
+            ("success", "skipped"),
+            ("skipped", "skipped"),
+        ):
+            with self.subTest(full_tree=full_tree, testing=testing):
+                state = _make_state(
+                    any_drifted=False,
+                    newest_pv="3.0.83",
+                    newest_channel="stage3",
+                    prep_outcome="success",
+                    stable_outcome="success",
+                    full_tree_outcome=full_tree,
+                    testing_outcome=testing,
+                )
+                actions = pw.plan_issue_actions(state, existing)
+                self.assertEqual([a["action"] for a in actions], ["comment", "update"])
+                self.assertIn("`prep`: `success`", actions[0]["body"])
+                self.assertIn(f"`full-tree-solve`: `{full_tree}`", actions[0]["body"])
+                self.assertIn("Auto-closing", actions[0]["body"])
+                self.assertEqual(actions[1]["state"], "closed")
+
+        # Non-clean outcomes must NOT auto-close an open Track 2 failure issue.
+        base_recovery = {
+            "any_drifted": False,
+            "newest_pv": "3.0.83",
+            "newest_channel": "stage3",
+            "prep_outcome": "success",
+            "stable_outcome": "success",
+            "full_tree_outcome": "success",
+            "testing_outcome": "skipped",
+        }
+        for bad_overrides in (
+            {"prep_outcome": "cancelled"},
+            {"full_tree_outcome": "cancelled"},
+            {"testing_outcome": "cancelled"},
+            {
+                "any_drifted": True,
+                "newest_pv": "3.0.84",
+                "newest_channel": "~amd64",
+                "testing_outcome": "failure",
+            },
+        ):
+            with self.subTest(bad_overrides=bad_overrides):
+                state = _make_state(**(base_recovery | bad_overrides))
+                actions = pw.plan_issue_actions(state, existing)
+                self.assertFalse(
+                    any(
+                        a.get("track") == "parity-failure" and a.get("state") == "closed"
+                        for a in actions
+                    )
+                )
+
+    def test_legacy_outcome_table_omits_empty_prep_and_full_tree(self) -> None:
+        actions = pw.plan_issue_actions(_make_state(), [])
+        self.assertEqual(len(actions), 1)
+        self.assertNotIn("| `prep` |", actions[0]["body"])
+        self.assertNotIn("| `full-tree-solve` |", actions[0]["body"])
+
 
 class TestGitHubClient(unittest.TestCase):
     def test_pagination_filters_pull_requests_and_sends_headers(self) -> None:
@@ -629,47 +793,61 @@ class TestGitHubClient(unittest.TestCase):
             self.assertEqual(client.list_issues(), [])
         self.assertEqual(attempts, 2)
 
-    def test_report_cli_dry_run_without_token(self) -> None:
+    def _run_report_cli_dry_run(self, **overrides: str) -> dict:
+        flags = {
+            "--repo": "locez/mortis",
+            "--event": "schedule",
+            "--run-url": "https://github.com/locez/mortis/actions/runs/5",
+            "--baseline": "3.0.83",
+            "--installed-pv": "3.0.83",
+            "--installed-pvr": "3.0.83-r2",
+            "--tree-stable-cpv": "sys-apps/portage-3.0.83-r2",
+            "--tree-testing-cpv": "sys-apps/portage-3.0.84-r1",
+            "--newest-pv": "3.0.84",
+            "--newest-channel": "~amd64",
+            "--any-drifted": "true",
+            "--stable-outcome": "success",
+            "--testing-outcome": "success",
+        }
+        for key, val in overrides.items():
+            flags[f"--{key.replace('_', '-')}"] = val
+        argv = ["report"]
+        for flag, val in flags.items():
+            argv.extend([flag, val])
+        argv.append("--dry-run")
+
         buf = io.StringIO()
         env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", buf):
-            rc = pw.main(
-                [
-                    "report",
-                    "--repo",
-                    "locez/mortis",
-                    "--event",
-                    "schedule",
-                    "--run-url",
-                    "https://github.com/locez/mortis/actions/runs/5",
-                    "--baseline",
-                    "3.0.83",
-                    "--installed-pv",
-                    "3.0.83",
-                    "--installed-pvr",
-                    "3.0.83-r2",
-                    "--tree-stable-cpv",
-                    "sys-apps/portage-3.0.83-r2",
-                    "--tree-testing-cpv",
-                    "sys-apps/portage-3.0.84-r1",
-                    "--newest-pv",
-                    "3.0.84",
-                    "--newest-channel",
-                    "~amd64",
-                    "--any-drifted",
-                    "true",
-                    "--stable-outcome",
-                    "success",
-                    "--testing-outcome",
-                    "success",
-                    "--dry-run",
-                ]
-            )
+            rc = pw.main(argv)
         self.assertEqual(rc, 0)
-        out = json.loads(buf.getvalue())
+        return json.loads(buf.getvalue())
+
+    def test_report_cli_dry_run_without_token(self) -> None:
+        out = self._run_report_cli_dry_run()
         self.assertTrue(out["dry_run"])
         self.assertEqual(len(out["actions"]), 1)
         self.assertEqual(out["actions"][0]["action"], "create")
+
+    def test_report_cli_dry_run_with_prep_and_full_tree_outcomes(self) -> None:
+        out = self._run_report_cli_dry_run(
+            run_url="https://github.com/locez/mortis/actions/runs/6",
+            tree_testing_cpv="sys-apps/portage-3.0.83-r2",
+            newest_pv="3.0.83",
+            newest_channel="stage3",
+            any_drifted="false",
+            prep_outcome="success",
+            stable_outcome="success",
+            full_tree_outcome="failure",
+            testing_outcome="skipped",
+        )
+        self.assertTrue(out["dry_run"])
+        self.assertEqual(len(out["actions"]), 1)
+        act = out["actions"][0]
+        self.assertEqual(act["track"], "parity-failure")
+        self.assertEqual(act["action"], "create")
+        self.assertIn("| `prep` | `success` |", act["body"])
+        self.assertIn("| `full-tree-solve` | `failure` |", act["body"])
 
 
 if __name__ == "__main__":
