@@ -94,7 +94,7 @@ jobs:
             PORTAGE_BINHOST="${BINHOST}" \
               PKGDIR="${pkgdir}" \
               FEATURES="-ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -userfetch -news" \
-              emerge --getbinpkgonly --binpkg-respect-use=n --binpkg-changed-deps=n \
+              emerge --getbinpkgonly --binpkg-respect-use=y --binpkg-changed-deps=n \
                 --oneshot --quiet --color=n --ignore-default-opts dev-vcs/git
           fi
           git --version
