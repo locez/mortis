@@ -838,3 +838,217 @@ fn unsat_conflicts_emit_host_arch_config_fixes_humanized_tree_and_no_dup_summary
         Some(c_ss.summary.as_str())
     );
 }
+
+#[test]
+fn verbose_conflicts_expands_skipped_updates_unsat_candidates_and_cycles() {
+    // 1. Skipped updates: >5 rejected candidates AND multiple installed holdbacks.
+    let mut eco = EcoBuilder::new();
+    eco.vdb("app-misc/app-1.0").rdepend("dev-libs/dep");
+    eco.repo("app-misc/app-1.0").rdepend("dev-libs/dep");
+    eco.repo("app-misc/app-2.0").rdepend(">=dev-libs/dep-2.0");
+    eco.vdb("dev-libs/dep-1.0");
+    eco.repo("dev-libs/dep-1.0");
+    for minor in 0..7 {
+        eco.repo(&format!("dev-libs/dep-2.{minor}"))
+            .keywords("~amd64");
+    }
+
+    // Multiple installed VDB orphans holding back a sub-slot upgrade.
+    eco.vdb("dev-libs/icu-75.1").slot("0/75");
+    eco.repo("dev-libs/icu-75.1").slot("0/75");
+    eco.repo("dev-libs/icu-76.1").slot("0/76");
+    for tag in ['a', 'b', 'c'] {
+        eco.vdb(&format!("app-misc/orphan-{tag}-1.0"))
+            .rdepend("dev-libs/icu:0/75=");
+    }
+    eco.world(&[
+        "app-misc/app",
+        "dev-libs/icu",
+        "app-misc/orphan-a",
+        "app-misc/orphan-b",
+        "app-misc/orphan-c",
+    ]);
+    let data = eco.build();
+
+    let mut r_compact = req(&["@world"]);
+    r_compact.update = true;
+    r_compact.deep = true;
+    let p_compact = Engine::resolve_loaded(&data, &r_compact);
+    assert_eq!(p_compact.status, ResolveStatus::Resolved);
+
+    let app_compact = p_compact
+        .skipped_updates
+        .iter()
+        .find(|s| s.cp_slot == "app-misc/app:0")
+        .unwrap();
+    assert_eq!(
+        app_compact.candidates.len(),
+        6,
+        "{:?}",
+        app_compact.candidates
+    );
+    assert!(
+        app_compact.candidates[5].contains("... and 2 more (use --verbose-conflicts"),
+        "{:?}",
+        app_compact.candidates
+    );
+    let icu_compact = p_compact
+        .skipped_updates
+        .iter()
+        .find(|s| s.cp_slot == "dev-libs/icu:0")
+        .unwrap();
+    assert_eq!(
+        icu_compact.candidates.len(),
+        2,
+        "{:?}",
+        icu_compact.candidates
+    );
+    assert!(
+        icu_compact.candidates[1].contains("... and 2 more (use --verbose-conflicts"),
+        "{:?}",
+        icu_compact.candidates
+    );
+
+    let mut r_verbose = r_compact;
+    r_verbose.verbose_conflicts = true;
+    let p_verbose = Engine::resolve_loaded(&data, &r_verbose);
+    assert_eq!(p_verbose.status, ResolveStatus::Resolved);
+
+    let app_verbose = p_verbose
+        .skipped_updates
+        .iter()
+        .find(|s| s.cp_slot == "app-misc/app:0")
+        .unwrap();
+    assert_eq!(
+        app_verbose.candidates.len(),
+        7,
+        "{:?}",
+        app_verbose.candidates
+    );
+    assert!(
+        app_verbose
+            .candidates
+            .iter()
+            .all(|c| !c.contains("... and")),
+        "{:?}",
+        app_verbose.candidates
+    );
+    assert!(
+        app_verbose
+            .candidates
+            .iter()
+            .any(|c| c.contains("dev-libs/dep-2.0::gentoo")),
+        "{:?}",
+        app_verbose.candidates
+    );
+    let icu_verbose = p_verbose
+        .skipped_updates
+        .iter()
+        .find(|s| s.cp_slot == "dev-libs/icu:0")
+        .unwrap();
+    assert_eq!(
+        icu_verbose.candidates.len(),
+        3,
+        "{:?}",
+        icu_verbose.candidates
+    );
+    for tag in ['a', 'b', 'c'] {
+        assert!(
+            icu_verbose
+                .candidates
+                .iter()
+                .any(|c| c.contains(&format!("app-misc/orphan-{tag}-1.0"))),
+            "missing orphan-{tag}: {:?}",
+            icu_verbose.candidates
+        );
+    }
+
+    // 3. UNSAT conflict: `--verbose-conflicts` appends full candidate breakdown (all keywords, USE, parents).
+    let mut eco_unsat = EcoBuilder::new();
+    eco_unsat.make_use("ssl");
+    eco_unsat
+        .repo("dev-libs/foo-2.0")
+        .keywords("~amd64 ~arm64 ~ppc64")
+        .iuse("ssl debug");
+    eco_unsat.repo("dev-libs/foo-1.0").iuse("ssl debug");
+    eco_unsat
+        .config
+        .user_package_mask
+        .push("=dev-libs/foo-1.0".into());
+    eco_unsat
+        .repo("app-misc/bar-1.0")
+        .rdepend("dev-libs/foo[ssl]");
+    let unsat_data = eco_unsat.build();
+
+    let c_norm = Engine::resolve_loaded(&unsat_data, &req(&["app-misc/bar"]))
+        .conflict
+        .unwrap();
+    assert!(
+        !c_norm.explanation.contains("Detailed conflict candidates:"),
+        "{}",
+        c_norm.explanation
+    );
+    assert!(
+        !c_norm.explanation.contains("~arm64"),
+        "{}",
+        c_norm.explanation
+    );
+
+    let mut req_vc = req(&["app-misc/bar"]);
+    req_vc.verbose_conflicts = true;
+    let c_vc = Engine::resolve_loaded(&unsat_data, &req_vc)
+        .conflict
+        .unwrap();
+    assert!(
+        c_vc.explanation.contains("Detailed conflict candidates:"),
+        "{}",
+        c_vc.explanation
+    );
+    assert!(
+        c_vc.explanation.contains("required by:") && c_vc.explanation.contains("dev-libs/foo[ssl]"),
+        "{}",
+        c_vc.explanation
+    );
+    assert!(
+        c_vc.explanation.contains("dev-libs/foo-2.0:0::gentoo")
+            && c_vc.explanation.contains("~arm64")
+            && c_vc.explanation.contains("USE=\"ssl -debug\""),
+        "{}",
+        c_vc.explanation
+    );
+    assert!(
+        c_vc.explanation.contains("dev-libs/foo-1.0:0::gentoo")
+            && c_vc.explanation.contains("package.mask"),
+        "{}",
+        c_vc.explanation
+    );
+
+    // 4. Build-time cycle with 4 single-flag USE breakers: default caps at 3, verbose shows all 4.
+    let mut eco_cyc = EcoBuilder::new();
+    eco_cyc.make_use("f1 f2 f3 f4");
+    eco_cyc.repo("cat/a-1.0").iuse("f1").depend("f1? ( cat/b )");
+    eco_cyc.repo("cat/b-1.0").iuse("f2").depend("f2? ( cat/c )");
+    eco_cyc.repo("cat/c-1.0").iuse("f3").depend("f3? ( cat/d )");
+    eco_cyc.repo("cat/d-1.0").iuse("f4").depend("f4? ( cat/a )");
+    let cyc_data = eco_cyc.build();
+
+    let cyc_norm = Engine::resolve_loaded(&cyc_data, &req(&["cat/a"]))
+        .conflict
+        .unwrap();
+    assert_eq!(cyc_norm.reason, ConflictReason::Cycle);
+    let cyc_norm_hints = cyc_norm.hints.join("\n");
+    assert!(
+        cyc_norm_hints.contains("... and 1 more (use --verbose-conflicts"),
+        "{cyc_norm_hints}"
+    );
+    assert_eq!(cyc_norm_hints.matches("mortis weave -1").count(), 3);
+
+    let mut req_cyc_vc = req(&["cat/a"]);
+    req_cyc_vc.verbose_conflicts = true;
+    let cyc_vc = Engine::resolve_loaded(&cyc_data, &req_cyc_vc)
+        .conflict
+        .unwrap();
+    let cyc_vc_hints = cyc_vc.hints.join("\n");
+    assert!(!cyc_vc_hints.contains("... and"), "{cyc_vc_hints}");
+    assert_eq!(cyc_vc_hints.matches("mortis weave -1").count(), 4);
+}

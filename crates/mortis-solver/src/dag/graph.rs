@@ -72,7 +72,7 @@ pub(super) fn break_cycles(
             provider,
             nodes,
             edges,
-            &strict_sccs[0],
+            &strict_sccs,
         )));
     }
     Ok(())
@@ -269,8 +269,10 @@ fn build_cycle_conflict(
     provider: &PortageProvider<'_>,
     nodes: &[ActionNode],
     edges: &[Vec<DagEdge>],
-    scc: &[usize],
+    strict_sccs: &[Vec<usize>],
 ) -> ConflictReport {
+    let scc = &strict_sccs[0];
+    let verbose = provider.request.verbose_conflicts;
     let view = SccView::new(nodes, edges, scc);
     let mut lines = Vec::new();
     let mut raw_candidates: BTreeSet<(usize, String, bool)> = BTreeSet::new();
@@ -295,6 +297,33 @@ fn build_cycle_conflict(
             let (line, breakers) = analyze_and_format_edge(provider, nodes, u, e);
             lines.push(line);
             raw_candidates.extend(breakers.into_iter().map(|(f, en)| (u, f, en)));
+        }
+    }
+
+    if verbose && strict_sccs.len() > 1 {
+        for (idx, extra_scc) in strict_sccs.iter().enumerate().skip(1) {
+            let extra_view = SccView::new(nodes, edges, extra_scc);
+            let extra_pkgs: Vec<&str> = extra_view
+                .ordered
+                .iter()
+                .map(|&u| nodes[u].action.cpv.as_str())
+                .collect();
+            lines.push(format!(
+                "Additional cycle #{}: {}",
+                idx + 1,
+                extra_pkgs.join(" <-> ")
+            ));
+            for &u in &extra_view.ordered {
+                let mut active: Vec<&DagEdge> = edges[u]
+                    .iter()
+                    .filter(|e| e.active && extra_view.pos.contains_key(&e.prereq))
+                    .collect();
+                active.sort_by_key(|e| (&nodes[e.prereq].action.cpv, e.kind.label()));
+                for e in active {
+                    let (line, _) = analyze_and_format_edge(provider, nodes, u, e);
+                    lines.push(line);
+                }
+            }
         }
     }
 
@@ -323,7 +352,7 @@ fn build_cycle_conflict(
             pkgs.join(" <-> ")
         ),
         explanation: lines.join("\n"),
-        hints: build_cycle_hints(&candidates, &binpkg_cpvs, has_hard_blocker),
+        hints: build_cycle_hints(&candidates, &binpkg_cpvs, has_hard_blocker, verbose),
         config_fixes: Vec::new(),
         config_changes: Vec::new(),
         has_unfixable_conjunctive: true,
@@ -643,9 +672,15 @@ fn build_cycle_hints(
     candidates: &[UseBreakerCandidate],
     binpkg_cpvs: &[String],
     has_hard_blocker: bool,
+    verbose: bool,
 ) -> Vec<String> {
     let mut hints = Vec::new();
-    let top = &candidates[..candidates.len().min(MAX_USE_BREAKER_HINTS)];
+    let limit = if verbose {
+        candidates.len()
+    } else {
+        candidates.len().min(MAX_USE_BREAKER_HINTS)
+    };
+    let top = &candidates[..limit];
     if !top.is_empty() {
         let header = if top[0].remaining_cyclic_nodes == 0 {
             "Temporarily toggle a USE flag on one package to break the build-time cycle:"
@@ -661,6 +696,12 @@ fn build_cycle_hints(
             };
             format!("  USE=\"{v}\" mortis weave -1 {}", c.cpn)
         }));
+        if !verbose && candidates.len() > MAX_USE_BREAKER_HINTS {
+            lines.push(format!(
+                "  ... and {} more (use --verbose-conflicts to display all)",
+                candidates.len() - MAX_USE_BREAKER_HINTS
+            ));
+        }
         lines.push(
             "Then re-run your original command so the package is rebuilt with its full USE flags."
                 .to_owned(),

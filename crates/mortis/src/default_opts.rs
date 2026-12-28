@@ -75,6 +75,8 @@ pub(crate) struct ExplicitFlags {
     pub(crate) autounmask_license: bool,
     /// `-t` / `--tree[=y|n]`
     pub(crate) tree: bool,
+    /// `--verbose-conflicts`
+    pub(crate) verbose_conflicts: bool,
 }
 
 /// Shell-quote-aware tokenization of an `EMERGE_DEFAULT_OPTS` string.
@@ -637,6 +639,16 @@ fn apply_long(
             {
                 dst.req.dynamic_deps = b;
             }
+        }
+        "verbose-conflicts" => set_opt(
+            &mut dst.req.verbose_conflicts,
+            explicit.verbose_conflicts,
+            inline,
+            tokens,
+            idx,
+        ),
+        "backtrack" => {
+            let _ = next_non_flag_val(inline, tokens, idx);
         }
         "binpkg-respect-use" if !explicit.binpkg_respect_use => {
             if let Some(b) = next_non_flag_val(inline, tokens, idx).and_then(parse_bool) {

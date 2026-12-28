@@ -33,6 +33,7 @@ fn base_weave() -> WeaveArgs {
         tree: false,
         resume: false,
         skipfirst: false,
+        backtrack: None,
     }
 }
 
@@ -46,6 +47,7 @@ fn base_resolve() -> ResolveArgs {
         color: ColorChoice::Auto,
         no_hooks: false,
         tree: false,
+        backtrack: None,
     }
 }
 
@@ -711,4 +713,68 @@ fn space_separated_negations_reinstall_changed_use_autounmask_and_pretend() {
         let w = replay_weave_defaults(&base_weave(), &cfg_with(raw), false);
         assert!(w.pretend && !w.ask, "{raw}");
     }
+}
+
+#[test]
+fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
+    for raw in [
+        "--verbose-conflicts --backtrack=30",
+        "--backtrack 30 --verbose-conflicts",
+        "--backtrack=100 --verbose-conflicts --jobs 4",
+    ] {
+        let cfg = cfg_with(raw);
+        let r = replay_resolve_defaults(&base_resolve(), &cfg);
+        assert!(r.request.verbose_conflicts, "resolve {raw:?}");
+        assert_eq!(
+            r.backtrack, None,
+            "EMERGE_DEFAULT_OPTS must never set CLI backtrack: {raw:?}"
+        );
+
+        let w = replay_weave_defaults(&base_weave(), &cfg, false);
+        assert!(w.request.verbose_conflicts, "weave {raw:?}");
+        assert_eq!(w.backtrack, None, "weave {raw:?}");
+
+        let (f_req, _, _) = replay_solver_defaults(
+            &ResolveRequest::default(),
+            Verbosity::Normal,
+            ColorChoice::Auto,
+            &ExplicitFlags::default(),
+            &cfg,
+        );
+        assert!(f_req.verbose_conflicts, "fetch {raw:?}");
+
+        // Non-solver commands cleanly ignore both flags in EMERGE_DEFAULT_OPTS.
+        let p = replay_prune_defaults(&base_prune(), &cfg, false);
+        assert!(p.request.dynamic_deps);
+
+        // `--ignore-default-opts` suppresses inherited `--verbose-conflicts`.
+        let mut r_ign = base_resolve();
+        r_ign.explicit.ignore_default_opts = true;
+        assert!(
+            !replay_resolve_defaults(&r_ign, &cfg)
+                .request
+                .verbose_conflicts
+        );
+
+        let mut w_ign = base_weave();
+        w_ign.explicit.ignore_default_opts = true;
+        assert!(
+            !replay_weave_defaults(&w_ign, &cfg, false)
+                .request
+                .verbose_conflicts
+        );
+    }
+
+    // Explicit CLI `--backtrack=30` survives replay against EMERGE_DEFAULT_OPTS,
+    // and idempotent replay clears inherited `verbose_conflicts` when removed.
+    let mut b_cli = base_weave();
+    b_cli.backtrack = Some(30);
+    let pass1 = replay_weave_defaults(
+        &b_cli,
+        &cfg_with("--verbose-conflicts --backtrack=50"),
+        false,
+    );
+    assert!(pass1.request.verbose_conflicts && pass1.backtrack == Some(30));
+    let pass2 = replay_weave_defaults(&b_cli, &cfg_with("--backtrack 50"), false);
+    assert!(!pass2.request.verbose_conflicts && pass2.backtrack == Some(30));
 }

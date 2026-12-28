@@ -332,3 +332,185 @@ if rc not in (130, -signal.SIGINT):
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn verbose_conflicts_expands_cli_output_and_backtrack_notice_respects_quiet_color_and_default_opts()
+{
+    let fx = CliFixture::with_portage("hardening", "compat-flags");
+    fx.add_pkg("app-misc", "ok-1.0", "amd64", "MIT", "", "");
+    fx.add_pkg(
+        "dev-libs",
+        "masked-2.0",
+        "~amd64 ~arm64",
+        "MIT",
+        "ssl debug",
+        "",
+    );
+    fx.add_pkg("dev-libs", "masked-1.0", "amd64", "PROPRIETARY", "ssl", "");
+    fx.add_pkg(
+        "app-misc",
+        "needs-masked-1.0",
+        "amd64",
+        "MIT",
+        "",
+        "dev-libs/masked",
+    );
+    fx.write_world("app-misc/ok\n");
+
+    // 1. `--verbose-conflicts` expands UNSAT conflict details on stderr (and via EMERGE_DEFAULT_OPTS).
+    let norm = fx.run_rooted("resolve", &["--color=never", "app-misc/needs-masked"], &[]);
+    assert_eq!(norm.status.code(), Some(1));
+    let norm_err = String::from_utf8_lossy(&norm.stderr);
+    assert!(
+        !norm_err.contains("Detailed conflict candidates:"),
+        "{norm_err}"
+    );
+
+    let vc = fx.run_rooted(
+        "resolve",
+        &[
+            "--color=never",
+            "--verbose-conflicts",
+            "app-misc/needs-masked",
+        ],
+        &[],
+    );
+    assert_eq!(vc.status.code(), Some(1));
+    let vc_err = String::from_utf8_lossy(&vc.stderr);
+    assert!(
+        vc_err.contains("Detailed conflict candidates:")
+            && vc_err.contains("dev-libs/masked-2.0:0::test")
+            && vc_err.contains("~arm64")
+            && vc_err.contains("dev-libs/masked-1.0:0::test")
+            && vc_err.contains("PROPRIETARY"),
+        "{vc_err}"
+    );
+
+    // Inherited `--verbose-conflicts` from EMERGE_DEFAULT_OPTS expands conflict output;
+    // `--ignore-default-opts` suppresses it.
+    let env_vc = fx.run_rooted(
+        "resolve",
+        &["--color=never", "app-misc/needs-masked"],
+        &[("EMERGE_DEFAULT_OPTS", "--verbose-conflicts --backtrack=30")],
+    );
+    assert_eq!(env_vc.status.code(), Some(1));
+    let env_vc_err = String::from_utf8_lossy(&env_vc.stderr);
+    assert!(
+        env_vc_err.contains("Detailed conflict candidates:"),
+        "{env_vc_err}"
+    );
+    assert!(
+        !env_vc_err.contains("--backtrack="),
+        "EMERGE_DEFAULT_OPTS --backtrack must stay silent:\n{env_vc_err}"
+    );
+
+    let env_ign = fx.run_rooted(
+        "resolve",
+        &[
+            "--color=never",
+            "--ignore-default-opts",
+            "app-misc/needs-masked",
+        ],
+        &[("EMERGE_DEFAULT_OPTS", "--verbose-conflicts --backtrack 30")],
+    );
+    assert_eq!(env_ign.status.code(), Some(1));
+    let env_ign_err = String::from_utf8_lossy(&env_ign.stderr);
+    assert!(
+        !env_ign_err.contains("Detailed conflict candidates:")
+            && !env_ign_err.contains("--backtrack="),
+        "{env_ign_err}"
+    );
+
+    // 2. Explicit CLI `--backtrack=30` succeeds, emits ONE notice on stderr (respecting --color),
+    //    and keeps `--json` stdout strictly valid single-document JSON.
+    for (sub, extra) in [
+        (
+            "resolve",
+            vec!["--backtrack=30", "--color=never", "app-misc/ok"],
+        ),
+        (
+            "weave",
+            vec!["-p", "--backtrack", "30", "--color=never", "app-misc/ok"],
+        ),
+        ("upgrade", vec!["-p", "--backtrack=30", "--color=never"]),
+        (
+            "fetch",
+            vec![
+                "--dry-run",
+                "--backtrack=30",
+                "--color=never",
+                "app-misc/ok",
+            ],
+        ),
+    ] {
+        let out = fx.run_rooted(sub, &extra, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{sub} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stderr.matches("--backtrack=30 is ignored").count(),
+            1,
+            "{sub} stderr={stderr}"
+        );
+        assert!(stderr.contains("CDCL SAT solver"), "{sub} stderr={stderr}");
+        assert!(!stderr.contains('\x1b'), "{sub} stderr={stderr}");
+        assert!(!stdout.contains("--backtrack="), "{sub} stdout={stdout}");
+    }
+
+    // `--color=always` styles the note prefix on stderr; `--json` stdout stays pure JSON.
+    let bt_json = fx.run_rooted(
+        "resolve",
+        &["--backtrack=30", "--color=always", "--json", "app-misc/ok"],
+        &[],
+    );
+    assert_eq!(bt_json.status.code(), Some(0));
+    let doc = parse_single_json(&bt_json.stdout);
+    assert_eq!(doc["status"], "resolved");
+    let bt_json_err = String::from_utf8_lossy(&bt_json.stderr);
+    assert!(
+        bt_json_err.contains("\x1b[36;1mnote:\x1b[0m --backtrack=30 is ignored"),
+        "{bt_json_err}"
+    );
+
+    // 3. `-q` / `--quiet` suppresses the CLI `--backtrack` notice completely.
+    let quiet = fx.run_rooted(
+        "resolve",
+        &["-q", "--backtrack=30", "--color=never", "app-misc/ok"],
+        &[],
+    );
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&quiet.stderr).contains("--backtrack="),
+        "quiet mode must suppress backtrack notice: {}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+
+    // 4. `EMERGE_DEFAULT_OPTS="--backtrack=30"` / `"--backtrack 30"` stays completely silent on success.
+    for raw in ["--backtrack=30", "--backtrack 30"] {
+        let env_bt = fx.run_rooted(
+            "resolve",
+            &["--color=never", "app-misc/ok"],
+            &[("EMERGE_DEFAULT_OPTS", raw)],
+        );
+        assert_eq!(env_bt.status.code(), Some(0));
+        assert!(
+            !String::from_utf8_lossy(&env_bt.stderr).contains("--backtrack="),
+            "EMERGE_DEFAULT_OPTS={raw:?} must stay silent: {}",
+            String::from_utf8_lossy(&env_bt.stderr)
+        );
+    }
+
+    // 5. Invalid CLI `--backtrack=abc` exits with code 2 (usage error).
+    let bad = fx.run_rooted("resolve", &["--backtrack=abc", "app-misc/ok"], &[]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("non-negative integer"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}

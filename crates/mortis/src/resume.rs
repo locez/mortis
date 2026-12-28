@@ -31,7 +31,7 @@ use crate::spinner::Spinner;
 use crate::startup::{
     ColdStartOutcome, canonicalize_hook_targets, cold_start_writable, empty_exec_report,
 };
-use crate::{prompt, resolve_out, weave_out, wiring};
+use crate::{output, prompt, resolve_out, weave_out, wiring};
 
 /// Live per-merge `mtimedb` tracker shared between pre-exec save, the
 /// [`weave_out::MergeObserverSink`] callback, and post-exec finalization.
@@ -210,6 +210,7 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
     };
 
     let read_only = args.pretend || args.exec.dry_run;
+    output::emit_backtrack_notice(args.backtrack, args.verbosity, args.color);
     let eroot = config.eroot();
     let (mut db, warn) = MtimeDb::load_lenient(&eroot).map_err(|e| e.to_string())?;
     if let Some(msg) = warn {

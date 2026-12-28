@@ -105,6 +105,10 @@ pub struct ResolveRequest {
     /// (`None` = Portage default: disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usepkg_exclude_live: Option<bool>,
+    /// `--verbose-conflicts`: emit full expanded conflict and skipped-update
+    /// candidate diagnostics without truncation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verbose_conflicts: bool,
 }
 
 impl Default for ResolveRequest {
@@ -134,6 +138,7 @@ impl Default for ResolveRequest {
             getbinpkg_exclude: Vec::new(),
             getbinpkg_include: Vec::new(),
             usepkg_exclude_live: None,
+            verbose_conflicts: false,
         }
     }
 }
@@ -842,6 +847,7 @@ mod tests {
         assert!(legacy.getbinpkg_exclude.is_empty());
         assert!(legacy.getbinpkg_include.is_empty());
         assert_eq!(legacy.usepkg_exclude_live, None);
+        assert!(!legacy.verbose_conflicts);
 
         let legacy_val = serde_json::to_value(&legacy).unwrap();
         for key in [
@@ -851,6 +857,7 @@ mod tests {
             "getbinpkg_exclude",
             "getbinpkg_include",
             "usepkg_exclude_live",
+            "verbose_conflicts",
         ] {
             assert!(legacy_val.get(key).is_none(), "expected {key} omitted");
         }
@@ -863,6 +870,7 @@ mod tests {
             getbinpkg_exclude: vec!["dev-libs/bar".into()],
             getbinpkg_include: vec!["*/*".into()],
             usepkg_exclude_live: Some(true),
+            verbose_conflicts: true,
             ..ResolveRequest::default()
         };
         let json = serde_json::to_string(&req).unwrap();

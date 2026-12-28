@@ -55,6 +55,7 @@ pub(super) const MANAGED_MYOPT_KEYS: &[&str] = &[
     "--resume",
     "--dry-run",
     "--verbose",
+    "--verbose-conflicts",
     "--quiet",
 ];
 
@@ -69,6 +70,7 @@ const EPHEMERAL_OPTS: &[&str] = &[
     "--resume",
     "--dry-run",
     "--verbose",
+    "--verbose-conflicts",
     "--quiet",
 ];
 
@@ -702,6 +704,8 @@ mod tests {
             "-t",
             "-v",
             "--color=always",
+            "--verbose-conflicts",
+            "--backtrack=30",
             "--keep-going",
             "--with-bdeps=y",
             "--dynamic-deps=y",
@@ -769,9 +773,13 @@ mod tests {
         myopts.insert("--tree".to_owned(), json!(true));
         myopts.insert("--color".to_owned(), json!("n"));
         myopts.insert("--skipfirst".to_owned(), json!(true));
+        myopts.insert("--verbose-conflicts".to_owned(), json!(true));
+        myopts.insert("--backtrack".to_owned(), json!(30));
 
         let mut plain = parse_weave(&["--resume"]);
         restore_myopts(&mut plain, &myopts);
+        assert!(!plain.request.verbose_conflicts);
+        assert_eq!(plain.backtrack, None);
         assert!(plain.request.update);
         assert!(plain.request.oneshot);
         assert!(plain.exec.oneshot);

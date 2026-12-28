@@ -542,6 +542,9 @@ fn format_candidate(cand: &str, style: Style) -> String {
     if cand.starts_with("All ebuilds") {
         return style.paint("31;1", cand);
     }
+    if cand.starts_with("... ") {
+        return style.paint("2", cand);
+    }
     cand.to_owned()
 }
 
@@ -689,6 +692,12 @@ fn highlight_first(text: &str, needle: &str, code: &str, style: Style) -> Option
 fn format_conflict_line(line: &str, style: Style) -> String {
     let trimmed = line.trim_start();
     let indent = &line[..line.len() - trimmed.len()];
+    if trimmed == "Detailed conflict candidates:" {
+        return format!("{indent}{}", style.paint("36;1", trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("required by:") {
+        return format!("{indent}{}{rest}", style.paint("36", "required by:"));
+    }
     if trimmed.starts_with("All ebuilds") || trimmed.starts_with("!!!") {
         return format!("{indent}{}", style.paint("31;1", trimmed));
     }

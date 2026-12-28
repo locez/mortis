@@ -353,6 +353,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                         paths: r.paths,
                         request: Box::new(r.request),
                         explicit: r.explicit,
+                        backtrack: r.backtrack,
                     }
                 }
                 SolverParse::Help(_) | SolverParse::Version => {

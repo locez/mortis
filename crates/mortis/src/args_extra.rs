@@ -126,6 +126,30 @@ impl Shell {
     }
 }
 
+/// Parses a non-negative integer flag value (`--depth`, `--backtrack`).
+pub(crate) fn parse_nonneg_usize(
+    parser: &mut lexopt::Parser,
+    flag: &str,
+) -> Result<usize, lexopt::Error> {
+    let raw = parser.value()?;
+    let text = raw
+        .to_str()
+        .ok_or_else(|| lexopt::Error::from(format!("--{flag} must be a non-negative integer")))?;
+    text.parse::<usize>().map_err(|_| {
+        lexopt::Error::from(format!(
+            "invalid value '{text}' for --{flag}: expected a non-negative integer"
+        ))
+    })
+}
+
+pub(crate) fn parse_load_average(parser: &mut lexopt::Parser) -> Result<f64, lexopt::Error> {
+    let val: f64 = parser.value()?.parse()?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err("--load-average must be a positive finite number".into());
+    }
+    Ok(val)
+}
+
 /// Parses a filter-atom option value (`--exclude`, `--usepkg-exclude`, etc.),
 /// splitting whitespace-separated atoms inside a single quoted argument and
 /// rejecting empty/whitespace-only inputs.
@@ -226,16 +250,7 @@ pub(crate) fn parse_deps(mut parser: lexopt::Parser) -> Result<Command, lexopt::
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Short('d') | Long("depth") => {
-                let raw = parser.value()?;
-                let text = raw
-                    .to_str()
-                    .ok_or_else(|| lexopt::Error::from("--depth must be a non-negative integer"))?;
-                let n = text.parse::<usize>().map_err(|_| {
-                    lexopt::Error::from(format!(
-                        "invalid value '{text}' for --depth: expected a non-negative integer"
-                    ))
-                })?;
-                max_depth = Some(n);
+                max_depth = Some(parse_nonneg_usize(&mut parser, "depth")?)
             }
             Long("with-bdeps") => {
                 with_bdeps = opt_yes_no(&mut parser, "with-bdeps")?;

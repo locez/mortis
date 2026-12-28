@@ -906,10 +906,12 @@ mod tests {
     fn probe_targets_filters_flags_and_option_values() {
         let args: Vec<OsString> = [
             "-uDN",
+            "--verbose-conflicts",
             "--jobs",
             "4",
             "--backtrack",
             "30",
+            "--backtrack=50",
             "--with-bdeps",
             "y",
             "@world",

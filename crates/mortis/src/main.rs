@@ -232,6 +232,7 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
         ColdStartOutcome::Ready(ready) => (ready.config, ready.args),
         ColdStartOutcome::Stop(code) => return Ok(code),
     };
+    output::emit_backtrack_notice(args.backtrack, args.verbosity, args.color);
     mortis_solver::validate_resolve_filters(&args.request).map_err(format_plan_error)?;
 
     let mut spin = Spinner::start(
@@ -307,6 +308,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             paths,
             request,
             explicit,
+            backtrack,
         } => {
             let t0 = Instant::now();
             let baseline_req = (**request).clone();
@@ -338,6 +340,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             };
             args.verbosity = verbosity;
             args.color = color;
+            output::emit_backtrack_notice(*backtrack, args.verbosity, args.color);
             mortis_solver::validate_resolve_filters(&req).map_err(format_plan_error)?;
 
             let spin_ok = args.output == Output::Human

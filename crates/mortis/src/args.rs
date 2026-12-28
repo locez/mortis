@@ -120,6 +120,8 @@ pub(crate) enum PlanInput {
         request: Box<ResolveRequest>,
         /// Explicit CLI flags (precedence over `EMERGE_DEFAULT_OPTS`).
         explicit: ExplicitFlags,
+        /// Explicit CLI `--backtrack=<N>` (compat no-op with stderr SAT notice).
+        backtrack: Option<usize>,
     },
     /// Read a `FetchManifest` JSON file (`-` = stdin).
     File(PathBuf),
@@ -186,6 +188,8 @@ pub(crate) struct ResolveArgs {
     pub(crate) no_hooks: bool,
     /// Display dependency plan as an indented tree (`-t` / `--tree[=y|n]`).
     pub(crate) tree: bool,
+    /// Explicit CLI `--backtrack=<N>` (compat no-op with stderr SAT notice).
+    pub(crate) backtrack: Option<usize>,
 }
 
 /// `mortis weave` / `mortis upgrade` options.
@@ -225,6 +229,8 @@ pub(crate) struct WeaveArgs {
     pub(crate) resume: bool,
     /// With `--resume`, skip the first remaining package and its dependents (`--skipfirst`).
     pub(crate) skipfirst: bool,
+    /// Explicit CLI `--backtrack=<N>` (compat no-op with stderr SAT notice).
+    pub(crate) backtrack: Option<usize>,
 }
 
 /// Parsed command.
@@ -430,14 +436,6 @@ pub(crate) fn apply_verbosity_token(
     Ok(())
 }
 
-fn parse_load_average(parser: &mut lexopt::Parser) -> Result<f64, lexopt::Error> {
-    let val: f64 = parser.value()?.parse()?;
-    if !val.is_finite() || val <= 0.0 {
-        return Err("--load-average must be a positive finite number".into());
-    }
-    Ok(val)
-}
-
 pub(crate) fn set_output(output: &mut Output, wanted: Output) -> Result<(), lexopt::Error> {
     if *output != Output::Human && *output != wanted {
         return Err("--json and --ndjson are mutually exclusive".into());
@@ -565,6 +563,7 @@ fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 color: r.color,
                 no_hooks: r.no_hooks,
                 tree: r.tree,
+                backtrack: r.backtrack,
             }))
         }
     }
@@ -616,6 +615,7 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
                 tree: r.tree,
                 resume: r.resume,
                 skipfirst: r.skipfirst,
+                backtrack: r.backtrack,
             }))
         }
     }
@@ -646,6 +646,7 @@ pub(crate) struct ParsedSolver {
     pub(crate) tree: bool,
     pub(crate) resume: bool,
     pub(crate) skipfirst: bool,
+    pub(crate) backtrack: Option<usize>,
 }
 
 pub(crate) enum SolverParse {
@@ -674,6 +675,7 @@ pub(crate) fn parse_solver_tokens(
     let mut tree = false;
     let mut resume = false;
     let mut skipfirst = false;
+    let mut backtrack = None;
     if started_as_upgrade {
         req.update = true;
         req.deep = true;
@@ -778,6 +780,13 @@ pub(crate) fn parse_solver_tokens(
             Long("dynamic-deps") => {
                 req.dynamic_deps = parse_yes_no(&parser.value()?, "dynamic-deps")?;
                 explicit.dynamic_deps = true;
+            }
+            Long("verbose-conflicts") => {
+                req.verbose_conflicts = true;
+                explicit.verbose_conflicts = true;
+            }
+            Long("backtrack") => {
+                backtrack = Some(extra::parse_nonneg_usize(&mut parser, "backtrack")?);
             }
             Long("binpkg-respect-use") => {
                 req.binpkg_respect_use =
@@ -898,7 +907,7 @@ pub(crate) fn parse_solver_tokens(
             }
             Long("per-host") if is_weave => exec.per_host = count(&mut parser, "per-host")?,
             Short('l') | Long("load-average") if is_weave => {
-                exec.load_average = Some(parse_load_average(&mut parser)?);
+                exec.load_average = Some(extra::parse_load_average(&mut parser)?);
                 explicit.load_average = true;
             }
             Long("keep-going") if is_weave => {
@@ -967,6 +976,7 @@ pub(crate) fn parse_solver_tokens(
         tree,
         resume,
         skipfirst,
+        backtrack,
     })))
 }
 

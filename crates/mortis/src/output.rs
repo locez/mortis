@@ -407,6 +407,30 @@ pub(crate) fn human_bytes(n: u64) -> String {
     }
 }
 
+/// Formats the one-line compatibility notice emitted to `stderr` when
+/// `--backtrack=<N>` is passed explicitly on the CLI.
+pub(crate) fn format_backtrack_notice(n: usize, style: Style) -> String {
+    format!(
+        "{} --backtrack={n} is ignored: mortis uses a CDCL SAT solver with complete backtracking (no manual backtrack limit needed)",
+        style.paint("36;1", "note:"),
+    )
+}
+
+/// Emits [`format_backtrack_notice`] to `stderr` when `--backtrack=<N>` was
+/// passed explicitly on the CLI and output is not quiet (`-q` / `--quiet`).
+pub(crate) fn emit_backtrack_notice(
+    backtrack: Option<usize>,
+    verbosity: Verbosity,
+    color: ColorChoice,
+) {
+    if let Some(n) = backtrack
+        && verbosity != Verbosity::Quiet
+    {
+        let msg = format_backtrack_notice(n, Style::for_stderr(color));
+        let _ = writeln!(io::stderr().lock(), "{msg}");
+    }
+}
+
 /// Formats a CLI error string with styled `error:` (bold red) and any
 /// `hint:` lines in bold cyan.
 pub(crate) fn format_cli_error(err: &str, style: Style) -> String {
@@ -661,6 +685,19 @@ mod tests {
         assert!(
             styled.contains("\n\x1b[36;1mhint:\x1b[0m did you mean: sys-apps/ripgrep?"),
             "{styled}"
+        );
+
+        let bt_plain = format_backtrack_notice(30, PLAIN);
+        assert!(!bt_plain.contains('\x1b'));
+        assert!(
+            bt_plain.contains("note: --backtrack=30 is ignored"),
+            "{bt_plain}"
+        );
+        assert!(bt_plain.contains("CDCL SAT solver"), "{bt_plain}");
+        let bt_ansi = format_backtrack_notice(0, ANSI);
+        assert!(
+            bt_ansi.contains("\x1b[36;1mnote:\x1b[0m --backtrack=0"),
+            "{bt_ansi}"
         );
     }
 

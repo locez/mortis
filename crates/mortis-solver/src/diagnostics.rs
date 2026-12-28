@@ -420,6 +420,12 @@ fn diagnose_skipped_candidate(
     let mut blocker_hit: Option<SkipDiagnosis> = None;
     let mut conflict_hit: Option<SkipDiagnosis> = None;
 
+    let max_hops = if provider.request.verbose_conflicts {
+        3
+    } else {
+        1
+    };
+
     for raw in [
         &cand_pkg.rdepend,
         &cand_pkg.depend,
@@ -442,7 +448,7 @@ fn diagnose_skipped_candidate(
                 solved_by_cpn,
                 &mut blocker_hit,
                 &mut conflict_hit,
-                1,
+                max_hops,
             ) {
                 return diag;
             }
@@ -663,10 +669,14 @@ fn inspect_single_atom(
     for (_, text) in rejected {
         if !details.contains(&text) {
             details.push(text);
-            if details.len() >= MAX_CANDIDATE_DETAILS {
-                break;
-            }
         }
+    }
+    if !provider.request.verbose_conflicts && details.len() > MAX_CANDIDATE_DETAILS {
+        let omitted = details.len() - MAX_CANDIDATE_DETAILS;
+        details.truncate(MAX_CANDIDATE_DETAILS);
+        details.push(format!(
+            "... and {omitted} more (use --verbose-conflicts to display all)"
+        ));
     }
     if details.is_empty() {
         details.push("no matching ebuild in repositories".to_owned());
@@ -675,6 +685,38 @@ fn inspect_single_atom(
         reason: "unsatisfied dependency".to_owned(),
         required_atom: Some(atom.to_string()),
         candidates: details,
+    })
+}
+
+fn finish_reverse_diag(
+    verbose: bool,
+    mut hits: Vec<(String, String, String)>,
+) -> Option<SkipDiagnosis> {
+    if hits.is_empty() {
+        return None;
+    }
+    hits.sort();
+    hits.dedup();
+    let (reason, first_atom, first_cand) = hits.remove(0);
+    let mut candidates = vec![first_cand];
+    if verbose {
+        for (_, atom, cand) in hits {
+            if atom == first_atom {
+                candidates.push(cand);
+            } else {
+                candidates.push(format!("{cand} ({atom})"));
+            }
+        }
+    } else if !hits.is_empty() {
+        candidates.push(format!(
+            "... and {} more (use --verbose-conflicts to display all)",
+            hits.len()
+        ));
+    }
+    Some(SkipDiagnosis {
+        reason,
+        required_atom: Some(first_atom),
+        candidates,
     })
 }
 
@@ -687,6 +729,7 @@ fn diagnose_reverse_constraints(
 ) -> Option<SkipDiagnosis> {
     let data = provider.data();
     let cand_cpn = cand_meta.cpv.cpn();
+    let verbose = provider.request.verbose_conflicts;
 
     // 1. Check installed VDB bound sub-slot holdbacks (e.g. orphaned VDB pinning old sub-slot).
     let mut hypothetical_subslots: HashMap<(Cpn, String), String> = solved_by_slot
@@ -697,6 +740,7 @@ fn diagnose_reverse_constraints(
         (cand_cpn.clone(), cand_meta.slot.slot.clone()),
         cand_meta.slot.effective_subslot().to_owned(),
     );
+    let mut subslot_hits = Vec::new();
     for b in &provider.subslot_bindings {
         let Some(dep) = b.all_deps().find(|d| {
             d.dep_cpn == cand_cpn
@@ -713,21 +757,19 @@ fn diagnose_reverse_constraints(
             && owner_meta.is_vdb
         {
             let vdb = &data.vdb.packages[b.vdb_idx];
-            return Some(SkipDiagnosis {
-                reason: "held back by installed sub-slot dependency".to_owned(),
-                required_atom: Some(format!(
-                    "{}:{}/{}=",
-                    dep.dep_cpn, dep.dep_slot, dep.bound_subslot
-                )),
-                candidates: vec![format!(
-                    "installed {} binds sub-slot {}",
-                    vdb.cpv, dep.bound_subslot
-                )],
-            });
+            subslot_hits.push((
+                "held back by installed sub-slot dependency".to_owned(),
+                format!("{}:{}/{}=", dep.dep_cpn, dep.dep_slot, dep.bound_subslot),
+                format!("installed {} binds sub-slot {}", vdb.cpv, dep.bound_subslot),
+            ));
         }
+    }
+    if let Some(diag) = finish_reverse_diag(verbose, subslot_hits) {
+        return Some(diag);
     }
 
     // 2. Check resolved deps of selected actions pinning below `cand_meta` or blocking it.
+    let mut rev_hits = Vec::new();
     for (sid, deps) in &solved.resolved_deps {
         let Some(owner) = solved.metas.get(sid) else {
             continue;
@@ -740,10 +782,10 @@ fn diagnose_reverse_constraints(
         }
         let owner_label = owner.cpv.to_string();
         for (_, atom) in deps {
-            if let Some(diag) =
+            if let Some(hit) =
                 check_reverse_atom(atom, &cand_cpn, &owner_label, false, cur_meta, cand_meta)
             {
-                return Some(diag);
+                rev_hits.push(hit);
             }
         }
     }
@@ -782,43 +824,42 @@ fn diagnose_reverse_constraints(
                 continue;
             };
             let grounded = ground_dep_expr(&expr, &owner.eff_use.enabled);
-            if let Some(diag) =
-                find_vdb_reverse_constraint(&grounded, &owner_label, &cand_cpn, cur_meta, cand_meta)
-            {
-                return Some(diag);
-            }
+            collect_vdb_reverse_constraints(
+                &grounded,
+                &owner_label,
+                &cand_cpn,
+                cur_meta,
+                cand_meta,
+                &mut rev_hits,
+            );
         }
     }
-    None
+    finish_reverse_diag(verbose, rev_hits)
 }
 
-fn find_vdb_reverse_constraint(
+fn collect_vdb_reverse_constraints(
     exprs: &[GroundedExpr],
     owner_label: &str,
     cand_cpn: &Cpn,
     cur_meta: &CandidateMeta,
     cand_meta: &CandidateMeta,
-) -> Option<SkipDiagnosis> {
+    out: &mut Vec<(String, String, String)>,
+) {
     for expr in exprs {
         match expr {
             GroundedExpr::AllOf(v) => {
-                if let Some(d) =
-                    find_vdb_reverse_constraint(v, owner_label, cand_cpn, cur_meta, cand_meta)
-                {
-                    return Some(d);
-                }
+                collect_vdb_reverse_constraints(v, owner_label, cand_cpn, cur_meta, cand_meta, out);
             }
             GroundedExpr::Atom(atom) => {
-                if let Some(d) =
+                if let Some(hit) =
                     check_reverse_atom(atom, cand_cpn, owner_label, true, cur_meta, cand_meta)
                 {
-                    return Some(d);
+                    out.push(hit);
                 }
             }
             GroundedExpr::AnyOf(_) => {}
         }
     }
-    None
 }
 
 fn check_reverse_atom(
@@ -828,35 +869,35 @@ fn check_reverse_atom(
     from_vdb: bool,
     cur_meta: &CandidateMeta,
     cand_meta: &CandidateMeta,
-) -> Option<SkipDiagnosis> {
+) -> Option<(String, String, String)> {
     if atom.cpn != *cand_cpn {
         return None;
     }
     let scope = if from_vdb { "installed " } else { "" };
     if atom.blocker.is_blocker() {
         if cand_meta.matches_atom(atom) {
-            return Some(SkipDiagnosis {
-                reason: if from_vdb {
+            return Some((
+                if from_vdb {
                     "blocked by installed package"
                 } else {
                     "blocked by selected package"
                 }
                 .to_owned(),
-                required_atom: Some(atom.to_string()),
-                candidates: vec![format!("declared by {scope}{owner_label}")],
-            });
+                atom.to_string(),
+                format!("declared by {scope}{owner_label}"),
+            ));
         }
     } else if cur_meta.matches_atom(atom) && !cand_meta.matches_atom(atom) {
-        return Some(SkipDiagnosis {
-            reason: if from_vdb {
+        return Some((
+            if from_vdb {
                 "held back by installed dependency constraint"
             } else {
                 "held back by dependency constraint"
             }
             .to_owned(),
-            required_atom: Some(atom.to_string()),
-            candidates: vec![format!("required by {scope}{owner_label}")],
-        });
+            atom.to_string(),
+            format!("required by {scope}{owner_label}"),
+        ));
     }
     None
 }

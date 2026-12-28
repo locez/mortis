@@ -669,6 +669,22 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     ),
     bare(
         None,
+        "verbose-conflicts",
+        SOLVER,
+        Adv,
+        "Show full expanded conflict and skipped-update details",
+    ),
+    flag(
+        None,
+        "backtrack",
+        Some("=<N>"),
+        ValueKind::Num,
+        SOLVER,
+        Adv,
+        "Accepted for emerge compatibility (ignored: CDCL SAT needs no limit)",
+    ),
+    bare(
+        None,
         "dry-run",
         EXEC | PRUNE | DESELECT,
         Adv,

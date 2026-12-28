@@ -10,7 +10,7 @@ mod fixability;
 mod gaps;
 mod license;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use mortis_plan::{
@@ -18,16 +18,16 @@ use mortis_plan::{
     normalize_config_changes,
 };
 use mortis_pms::{Blocker, Cpn};
-use resolvo::conflict::{Conflict, ConflictCause, ConflictEdge, ConflictNode};
+use resolvo::conflict::{Conflict, ConflictCause, ConflictEdge, ConflictGraph, ConflictNode};
 use resolvo::runtime::NowOrNeverRuntime;
-use resolvo::{ConditionalRequirement, Interner, Requirement, Solver};
+use resolvo::{ConditionalRequirement, Interner, NameId, Requirement, SolvableId, Solver};
 
 use self::checks::{
     FILE_ACCEPT_KEYWORDS, FILE_LICENSE, FILE_UNMASK, FILE_USE, config_fix_from_change,
     detect_cross_atom_use_contradiction, hint_from_change, use_fix_target_spec,
 };
 use self::fixability::evaluate_fixability;
-use crate::intern::VersionSetKey;
+use crate::intern::{NameKey, VersionSetKey};
 use crate::model::ExclusionTag;
 use crate::provider::{CandidateMeta, PortageProvider};
 use crate::target::format_did_you_mean;
@@ -590,8 +590,19 @@ pub(crate) fn build_conflict_report(
         .collect();
 
     let reason = acc.primary_reason();
+    let verbose = provider.request.verbose_conflicts;
     let humanized = humanize_explanation(&raw_explanation);
-    let (summary, explanation) = summarize_and_dedup(reason, &acc.summary_subjects, &humanized);
+    let (summary, mut explanation) =
+        summarize_and_dedup(reason, &acc.summary_subjects, &humanized, verbose);
+    if verbose {
+        let extra = format_verbose_conflict_details(&graph, provider, root_reqs);
+        if !extra.is_empty() {
+            if !explanation.is_empty() {
+                explanation.push_str("\n\n");
+            }
+            explanation.push_str(&extra);
+        }
+    }
 
     ConflictReport {
         reason,
@@ -650,6 +661,7 @@ fn summarize_and_dedup(
     reason: ConflictReason,
     subjects: &BTreeSet<String>,
     humanized: &str,
+    verbose_conflicts: bool,
 ) -> (String, String) {
     let prefix = match reason {
         ConflictReason::Missing => "missing package or version",
@@ -674,8 +686,12 @@ fn summarize_and_dedup(
     }
 
     let summary = if !subjects.is_empty() {
-        let mut shown: Vec<&str> = subjects.iter().take(3).map(String::as_str).collect();
-        if subjects.len() > 3 {
+        let mut shown: Vec<&str> = if verbose_conflicts {
+            subjects.iter().map(String::as_str).collect()
+        } else {
+            subjects.iter().take(3).map(String::as_str).collect()
+        };
+        if !verbose_conflicts && subjects.len() > 3 {
             shown.push("...");
         }
         format!("{prefix}: {}", shown.join(", "))
@@ -698,6 +714,190 @@ fn summarize_and_dedup(
     }
 
     (summary, lines.join("\n"))
+}
+
+fn format_verbose_conflict_details(
+    graph: &ConflictGraph<SolvableId>,
+    provider: &PortageProvider<'_>,
+    root_reqs: &[ConditionalRequirement],
+) -> String {
+    let mut slots: BTreeMap<(Cpn, String), NameId> = BTreeMap::new();
+    let mut parents: BTreeMap<NameId, BTreeSet<String>> = BTreeMap::new();
+
+    let mut record_slot = |name_id: NameId| {
+        if let NameKey::PkgSlot { cpn, slot } = provider.name_key(name_id) {
+            slots.insert((cpn, slot), name_id);
+        }
+    };
+
+    for idx in graph.graph.node_indices() {
+        if let ConflictNode::Solvable(sid) = graph.graph[idx] {
+            record_slot(provider.solvable_name(sid));
+        }
+    }
+
+    for edge in graph.graph.edge_indices() {
+        let Some((src, _)) = graph.graph.edge_endpoints(edge) else {
+            continue;
+        };
+        let parent_label = match graph.graph[src] {
+            ConflictNode::Root => "root".to_owned(),
+            ConflictNode::Solvable(sid) => provider.display_solvable(sid).to_string(),
+            ConflictNode::UnresolvedDependency | ConflictNode::Excluded(_) => continue,
+        };
+        match graph.graph[edge] {
+            ConflictEdge::Requires(creq) => {
+                let vs_ids: Vec<_> = match creq.requirement {
+                    Requirement::Single(vs) => vec![vs],
+                    Requirement::Union(u) => provider.version_sets_in_union(u).collect(),
+                };
+                for vs_id in vs_ids {
+                    record_vs_parent(
+                        provider,
+                        vs_id,
+                        &parent_label,
+                        &mut record_slot,
+                        &mut parents,
+                    );
+                }
+            }
+            ConflictEdge::Conflict(ConflictCause::Constrains(vs_id)) => {
+                record_vs_parent(
+                    provider,
+                    vs_id,
+                    &parent_label,
+                    &mut record_slot,
+                    &mut parents,
+                );
+            }
+            ConflictEdge::Conflict(_) => {}
+        }
+    }
+
+    // Also include direct root requirements targeting any already-conflicted slot
+    // so parents omitted from the minimal CDCL core are still visible.
+    for creq in root_reqs {
+        if creq.condition.is_some() {
+            continue;
+        }
+        let vs_ids: Vec<_> = match creq.requirement {
+            Requirement::Single(vs) => vec![vs],
+            Requirement::Union(u) => provider.version_sets_in_union(u).collect(),
+        };
+        for vs_id in vs_ids {
+            if let Some(VersionSetKey::Atom { name, atom }) = provider.version_set_key(vs_id)
+                && slots.values().any(|&id| id == name)
+            {
+                parents
+                    .entry(name)
+                    .or_default()
+                    .insert(format!("root ({atom})"));
+            }
+        }
+    }
+
+    if slots.is_empty() {
+        return String::new();
+    }
+
+    let mut lines = vec!["Detailed conflict candidates:".to_owned()];
+    for ((cpn, slot), name_id) in slots {
+        lines.push(format!("{cpn}:{slot}"));
+        if let Some(req_by) = parents.get(&name_id)
+            && !req_by.is_empty()
+        {
+            let joined: Vec<&str> = req_by.iter().map(String::as_str).collect();
+            lines.push(format!("  required by: {}", joined.join(", ")));
+        }
+
+        let mut cands: Vec<(Rc<CandidateMeta>, String)> = provider
+            .slot_candidate_sids(name_id)
+            .into_iter()
+            .filter_map(|sid| {
+                let meta = provider.solvable_meta(sid)?;
+                let label = provider.display_solvable(sid).to_string();
+                Some((meta, label))
+            })
+            .collect();
+        cands.sort_by(|(ma, la), (mb, lb)| {
+            mb.cpv
+                .version
+                .cmp(&ma.cpv.version)
+                .then_with(|| mb.repo_priority.cmp(&ma.repo_priority))
+                .then_with(|| la.cmp(lb))
+        });
+
+        if cands.is_empty() {
+            lines.push("  candidates (0): none in repositories or VDB".to_owned());
+            continue;
+        }
+        lines.push(format!("  candidates ({}):", cands.len()));
+        for (meta, label) in cands {
+            let status = match &meta.excluded {
+                Some(tag) => format!("excluded: {tag}"),
+                None if meta.is_vdb => "installed".to_owned(),
+                None => "available".to_owned(),
+            };
+            let use_summary = format_candidate_use(&meta);
+            if use_summary.is_empty() {
+                lines.push(format!("    - {label} [{status}]"));
+            } else {
+                lines.push(format!("    - {label} [{status}; USE=\"{use_summary}\"]"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn record_vs_parent(
+    provider: &PortageProvider<'_>,
+    vs_id: resolvo::VersionSetId,
+    parent_label: &str,
+    record_slot: &mut impl FnMut(NameId),
+    parents: &mut BTreeMap<NameId, BTreeSet<String>>,
+) {
+    match provider.version_set_key(vs_id) {
+        Some(VersionSetKey::Atom { name, atom }) => {
+            record_slot(name);
+            parents
+                .entry(name)
+                .or_default()
+                .insert(format!("{parent_label} ({atom})"));
+        }
+        Some(VersionSetKey::Blocker { name, atom, .. }) => {
+            record_slot(name);
+            parents
+                .entry(name)
+                .or_default()
+                .insert(format!("{parent_label} (blocker {atom})"));
+        }
+        Some(VersionSetKey::ProtectedSlot { name, reason }) => {
+            record_slot(name);
+            parents
+                .entry(name)
+                .or_default()
+                .insert(format!("{parent_label} ({reason})"));
+        }
+        _ => {}
+    }
+}
+
+fn format_candidate_use(meta: &CandidateMeta) -> String {
+    if meta.eff_use.iuse.is_empty() {
+        return String::new();
+    }
+    let mut enabled: Vec<&str> = Vec::new();
+    let mut disabled: Vec<String> = Vec::new();
+    for flag in &meta.eff_use.iuse {
+        if meta.eff_use.enabled.contains(flag) {
+            enabled.push(flag.as_str());
+        } else {
+            disabled.push(format!("-{flag}"));
+        }
+    }
+    let mut parts: Vec<&str> = enabled;
+    parts.extend(disabled.iter().map(String::as_str));
+    parts.join(" ")
 }
 
 fn strip_tree_prefix(line: &str) -> &str {

@@ -106,10 +106,12 @@ fn fetch_solver_backend_and_native_bridge() {
         paths,
         request,
         explicit,
+        backtrack,
     } = a.plan
     else {
         panic!("expected native plan input by default");
     };
+    assert_eq!(backtrack, None);
     assert_eq!(paths.root.as_deref(), Some("/mnt".as_ref()));
     assert_eq!(
         paths.repo_overrides,
@@ -989,4 +991,119 @@ fn v04_sync_autounmask_and_no_hooks_flags_parse_cleanly() {
             .unwrap()
             .no_hooks
     );
+}
+
+#[test]
+fn verbose_conflicts_and_backtrack_flags_parse_validate_and_scope_strictly() {
+    use crate::flag_spec::{HelpTopic, render_help};
+
+    // Accepted across resolve, weave, upgrade, fetch, and top-level shorthands.
+    let r = resolve("resolve --verbose-conflicts --backtrack=30 @world").unwrap();
+    assert!(r.request.verbose_conflicts && r.explicit.verbose_conflicts);
+    assert_eq!(r.backtrack, Some(30));
+
+    let r_sep = resolve("resolve --backtrack 0 @world").unwrap();
+    assert!(!r_sep.request.verbose_conflicts && !r_sep.explicit.verbose_conflicts);
+    assert_eq!(r_sep.backtrack, Some(0));
+
+    let w = weave("weave --verbose-conflicts --backtrack 30 @world").unwrap();
+    assert!(w.request.verbose_conflicts && w.explicit.verbose_conflicts);
+    assert_eq!(w.backtrack, Some(30));
+
+    let u = weave("upgrade --verbose-conflicts --backtrack=0").unwrap();
+    assert!(u.request.verbose_conflicts && u.explicit.verbose_conflicts);
+    assert_eq!(u.backtrack, Some(0));
+
+    let top = weave("-pvuDN --verbose-conflicts --backtrack 10 --backtrack=45 @world").unwrap();
+    assert!(top.request.verbose_conflicts && top.backtrack == Some(45));
+
+    let f = fetch("fetch --verbose-conflicts --backtrack=30 @world").unwrap();
+    let PlanInput::Native {
+        request: fq,
+        explicit: fe,
+        backtrack: fb,
+        ..
+    } = f.plan
+    else {
+        panic!("expected native fetch plan");
+    };
+    assert!(fq.verbose_conflicts && fe.verbose_conflicts && fb == Some(30));
+
+    let f_short = fetch("-f --backtrack 12 --verbose-conflicts @world").unwrap();
+    let PlanInput::Native {
+        request: fsq,
+        backtrack: fsb,
+        ..
+    } = f_short.plan
+    else {
+        panic!("expected native fetch plan");
+    };
+    assert!(fsq.verbose_conflicts && fsb == Some(12));
+
+    // `--solver=portage` forwards both flags verbatim to probe.py.
+    let f_probe =
+        fetch("fetch --solver=portage --verbose-conflicts --backtrack 30 @world").unwrap();
+    assert_eq!(
+        f_probe.plan,
+        probe(&["--verbose-conflicts", "--backtrack", "30", "@world"])
+    );
+
+    // Invalid forms: pure boolean `--verbose-conflicts` rejects values; `--backtrack` requires non-negative int.
+    for (line, needle) in [
+        ("resolve --verbose-conflicts=y @world", "unexpected"),
+        ("resolve --backtrack=abc @world", "non-negative integer"),
+        ("resolve --backtrack abc @world", "non-negative integer"),
+        ("resolve --backtrack=-1 @world", "non-negative integer"),
+        ("resolve --backtrack -1 @world", "non-negative integer"),
+        ("resolve --backtrack= @world", "non-negative integer"),
+        ("weave --backtrack @world", "non-negative integer"),
+        ("upgrade --backtrack=abc", "non-negative integer"),
+        ("fetch --backtrack=abc @world", "non-negative integer"),
+    ] {
+        let err = parse_line(line).unwrap_err();
+        assert!(err.contains(needle), "{line:?}: {err}");
+    }
+
+    // Rejected on non-solver subcommands (sync, prune, deselect, query, doctor, completions).
+    for bad in [
+        "sync --verbose-conflicts",
+        "sync --backtrack=30",
+        "--sync --verbose-conflicts",
+        "--sync --backtrack=30",
+        "prune --verbose-conflicts",
+        "prune --backtrack=30",
+        "-pc --verbose-conflicts",
+        "-pc --backtrack 30",
+        "--deselect --verbose-conflicts app-misc/foo",
+        "--deselect --backtrack=30 app-misc/foo",
+        "search --verbose-conflicts foo",
+        "search --backtrack=30 foo",
+        "why --verbose-conflicts foo",
+        "deps --backtrack=30 foo",
+        "show --verbose-conflicts foo",
+        "files --backtrack=30 foo",
+        "belongs --verbose-conflicts /bin/sh",
+        "use --backtrack=30 ssl",
+        "doctor --verbose-conflicts",
+        "completions --backtrack=30 bash",
+    ] {
+        assert!(parse_line(bad).is_err(), "{bad:?} should be rejected");
+    }
+
+    // Help text includes both flags on solver subcommands only.
+    for topic in [
+        HelpTopic::Resolve,
+        HelpTopic::Weave,
+        HelpTopic::Upgrade,
+        HelpTopic::Fetch,
+    ] {
+        let h = render_help(Some(topic));
+        assert!(h.contains("--verbose-conflicts"), "{topic:?}: {h}");
+        assert!(h.contains("--backtrack=<N>"), "{topic:?}: {h}");
+    }
+    for topic in [HelpTopic::Sync, HelpTopic::Prune, HelpTopic::Search] {
+        let h = render_help(Some(topic));
+        assert!(!h.contains("--verbose-conflicts"), "{topic:?}: {h}");
+        assert!(!h.contains("--backtrack"), "{topic:?}: {h}");
+    }
 }

@@ -35,7 +35,7 @@ use crate::startup::{
 };
 use crate::sync::{DEFAULT_SYNC_JOBS, SyncOptions, run_sync_for_upgrade};
 use crate::weave_dash::DashMode;
-use crate::{default_opts, hook_exec, prompt, resolve_out, weave_out, wiring};
+use crate::{default_opts, hook_exec, output, prompt, resolve_out, weave_out, wiring};
 
 /// Resumed `mtimedb` state handed from [`crate::resume::run_resume_weave`] to
 /// [`execute_resolved_weave`].
@@ -124,6 +124,7 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
     };
 
     let read_only = args.pretend || args.exec.dry_run;
+    output::emit_backtrack_notice(args.backtrack, args.verbosity, args.color);
     args.request.autounmask_license = Some(args.autounmask.license);
 
     let spin = Spinner::start(

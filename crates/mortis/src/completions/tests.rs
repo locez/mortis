@@ -936,5 +936,76 @@ fn completes_new_subcommands_triggers_vdb_and_filter_atoms() {
         ["--usepkg-exclude-live=y", "--usepkg-exclude-live=n"]
     );
 
+    // `--verbose-conflicts` and `--backtrack` complete on solver commands & root across bash/zsh/fish.
+    for argv_pfx in [
+        vec!["mortis"],
+        vec!["mortis", "resolve"],
+        vec!["mortis", "weave"],
+        vec!["mortis", "upgrade"],
+        vec!["mortis", "fetch"],
+    ] {
+        let mut vc_words = argv_pfx.clone();
+        vc_words.push("--verbose-c");
+        let vc = complete_words(&vec_s(&vc_words), None, None);
+        assert_eq!(values(&vc), ["--verbose-conflicts"], "{argv_pfx:?}");
+        assert_eq!(format_candidates(Shell::Bash, &vc), "--verbose-conflicts\n");
+        assert!(format_candidates(Shell::Zsh, &vc).starts_with("--verbose-conflicts\t"));
+        assert!(format_candidates(Shell::Fish, &vc).starts_with("--verbose-conflicts\t"));
+
+        let mut bt_words = argv_pfx.clone();
+        bt_words.push("--back");
+        let bt = complete_words(&vec_s(&bt_words), None, None);
+        assert_eq!(values(&bt), ["--backtrack"], "{argv_pfx:?}");
+        assert_eq!(format_candidates(Shell::Bash, &bt), "--backtrack\n");
+        assert!(format_candidates(Shell::Zsh, &bt).starts_with("--backtrack\t"));
+        assert!(format_candidates(Shell::Fish, &bt).starts_with("--backtrack\t"));
+    }
+
+    // Excluded from non-solver commands; `--backtrack` value defers while `--verbose-conflicts` falls through.
+    for sub in ["sync", "prune", "search"] {
+        assert!(complete_words(&vec_s(&["mortis", sub, "--verbose-c"]), None, None).is_empty());
+        assert!(complete_words(&vec_s(&["mortis", sub, "--back"]), None, None).is_empty());
+    }
+    assert!(
+        complete_words(
+            &vec_s(&["mortis", "weave", "--backtrack", ""]),
+            Some(&dir),
+            Some(&dir)
+        )
+        .is_empty()
+    );
+    assert!(
+        complete_words(
+            &vec_s(&["mortis", "weave", "--backtrack="]),
+            Some(&dir),
+            Some(&dir)
+        )
+        .is_empty()
+    );
+    assert!(
+        complete_words(
+            &vec_s(&["mortis", "weave", "--backtrack", "=", ""]),
+            Some(&dir),
+            Some(&dir)
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        values(&complete_words(
+            &vec_s(&["mortis", "weave", "--verbose-conflicts", "open"]),
+            Some(&dir),
+            Some(&dir),
+        )),
+        ["app-i18n/opencc"]
+    );
+    assert_eq!(
+        values(&complete_words(
+            &vec_s(&["mortis", "weave", "--backtrack", "30", "open"]),
+            Some(&dir),
+            Some(&dir),
+        )),
+        ["app-i18n/opencc"]
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -88,6 +88,8 @@ fn is_weave_only_tok(tok: &str) -> bool {
                     | "tree"
                     | "resume"
                     | "skipfirst"
+                    | "verbose-conflicts"
+                    | "backtrack"
             );
     }
     if let Some(cluster) = tok.strip_prefix('-')
