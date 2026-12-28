@@ -115,13 +115,13 @@ fn repos_conf_inherits_default_sync_fields_and_respects_overrides_and_layout() {
     assert_eq!(g.sync_user.as_deref(), Some("portage:portage"));
     assert!(g.auto_sync);
 
-    // Verify `[overlay]` overrides `[DEFAULT]` and preserves `layout.conf`
-    // `masters` and `auto-sync = false`.
+    // Verify `[overlay]` overrides `[DEFAULT]`, preserves `layout.conf`
+    // `masters`, and ignores non-standard `layout.conf` `auto-sync = false`.
     let ov = cfg.repo("overlay").unwrap();
     assert_eq!(ov.masters, vec!["gentoo"]);
     assert!(
-        !ov.auto_sync,
-        "layout.conf auto-sync = false must be preserved"
+        ov.auto_sync,
+        "layout.conf auto-sync = false must be ignored"
     );
     assert_eq!(ov.sync_type.as_deref(), Some("rsync"));
     assert_eq!(
@@ -166,7 +166,7 @@ fn repos_conf_inherits_default_sync_fields_and_respects_overrides_and_layout() {
 }
 
 #[test]
-fn default_auto_sync_is_inherited_unless_overridden_by_repo_or_layout() {
+fn default_auto_sync_is_inherited_and_ignores_layout_conf() {
     let tmp = TempRoot::new("auto-sync");
     let r1 = tmp.0.join("repos/r1");
     let r2 = tmp.0.join("repos/r2");
@@ -204,8 +204,8 @@ fn default_auto_sync_is_inherited_unless_overridden_by_repo_or_layout() {
         "inherits [DEFAULT] auto-sync = no"
     );
     assert!(
-        by_name("r2").auto_sync,
-        "layout.conf auto-sync = true preserved"
+        !by_name("r2").auto_sync,
+        "layout.conf auto-sync = true must be ignored; inherits [DEFAULT] auto-sync = no"
     );
     assert!(by_name("r3").auto_sync, "repo section overrides [DEFAULT]");
 }

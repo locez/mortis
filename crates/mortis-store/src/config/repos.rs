@@ -343,10 +343,8 @@ fn build_repo_config(
 
     let auto_sync = ini
         .get("auto-sync")
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| layout.get("auto-sync").filter(|s| !s.trim().is_empty()))
-        .or_else(|| defaults.get("auto-sync").filter(|s| !s.trim().is_empty()))
-        .is_none_or(|v| parse_ini_bool(v).unwrap_or(false));
+        .or_else(|| defaults.get("auto-sync"))
+        .is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "true"));
     let profile_formats = layout
         .get("profile-formats")
         .map(|s| s.split_whitespace().map(str::to_owned).collect())

@@ -904,3 +904,85 @@ fn eprefix_env_overrides_and_portage_repositories_unification() {
     assert_eq!(cfg2.eprefix, "/alt");
     assert_eq!(cfg2.eroot(), tmp.0.join("alt"));
 }
+
+#[test]
+fn auto_sync_ignores_layout_conf_and_honors_repos_conf_precedence() {
+    let tmp = TempRoot::new("auto-sync-layout-ignore");
+    let cases = [
+        ("gentoo", "", None, true),
+        ("ov-layout-false", "auto-sync = false\n", None, true),
+        ("ov-layout-true", "auto-sync = true\n", None, true),
+        ("ov-empty", "auto-sync = true\n", Some(""), false),
+        ("ov-yes", "auto-sync = false\n", Some("YES"), true),
+        ("ov-true", "auto-sync = false\n", Some("True"), true),
+        ("ov-no", "auto-sync = true\n", Some("no"), false),
+        ("ov-false", "auto-sync = true\n", Some("false"), false),
+        ("ov-one", "", Some("1"), false),
+        ("ov-invalid", "", Some("bogus"), false),
+    ];
+    let loc = |name: &str| tmp.0.join("repos").join(name).display().to_string();
+    let mut ini = String::from("[DEFAULT]\nmain-repo = gentoo\n");
+    for (name, extra, val, _) in cases {
+        let masters = if name == "gentoo" { "" } else { "gentoo" };
+        tmp.write(
+            &format!("repos/{name}/metadata/layout.conf"),
+            &format!("masters = {masters}\n{extra}"),
+        );
+        ini.push_str(&format!("[{name}]\nlocation = {}\n", loc(name)));
+        if let Some(v) = val {
+            ini.push_str(&format!("auto-sync = {v}\n"));
+        }
+    }
+    let opts = LoadOptions {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    };
+
+    // 1. Unset [DEFAULT]: default is true (ignoring layout.conf); only yes/true are true.
+    tmp.write("etc/portage/repos.conf", &ini);
+    let cfg = PortageConfig::load(&opts).unwrap();
+    for (name, _, _, expected) in cases {
+        assert_eq!(
+            cfg.repo(name).unwrap().auto_sync,
+            expected,
+            "unset default: {name}"
+        );
+    }
+
+    // 2. [DEFAULT] auto-sync = no: [section] > [DEFAULT] > default true, ignoring layout.conf.
+    tmp.write(
+        "etc/portage/repos.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = gentoo\nauto-sync = no\n\
+             [gentoo]\nlocation = {}\n\
+             [ov-layout-true]\nlocation = {}\n\
+             [ov-yes]\nlocation = {}\nauto-sync = yes\n\
+             [ov-no]\nlocation = {}\nauto-sync = no\n",
+            loc("gentoo"),
+            loc("ov-layout-true"),
+            loc("ov-yes"),
+            loc("ov-no"),
+        ),
+    );
+    let cfg = PortageConfig::load(&opts).unwrap();
+    assert!(!cfg.repo("gentoo").unwrap().auto_sync);
+    assert!(!cfg.repo("ov-layout-true").unwrap().auto_sync);
+    assert!(cfg.repo("ov-yes").unwrap().auto_sync);
+    assert!(!cfg.repo("ov-no").unwrap().auto_sync);
+
+    // 3. Explicit empty `auto-sync =` in [section] overrides [DEFAULT] auto-sync = yes to false.
+    tmp.write(
+        "etc/portage/repos.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = gentoo\nauto-sync = yes\n\
+             [gentoo]\nlocation = {}\n\
+             [ov-empty]\nlocation = {}\nauto-sync =\n",
+            loc("gentoo"),
+            loc("ov-empty"),
+        ),
+    );
+    let cfg = PortageConfig::load(&opts).unwrap();
+    assert!(cfg.repo("gentoo").unwrap().auto_sync);
+    assert!(!cfg.repo("ov-empty").unwrap().auto_sync);
+}
