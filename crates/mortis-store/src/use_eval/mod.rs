@@ -18,8 +18,9 @@ pub use rules::{collect_license_names, expand_colon_syntax};
 pub use visibility::KeywordStatus;
 
 use rules::{
-    MaskEntry, RepoUseTables, RuleTable, UseModifiers, apply_simple_incremental, apply_use_tokens,
-    calc_profile_iuse_effective, eval_string_expr, insert_mask_rules, insert_pair_rules,
+    RepoUseTables, RuleTable, UseModifiers, append_repo_if_missing, apply_simple_incremental,
+    apply_use_tokens, calc_profile_iuse_effective, eval_string_expr, insert_atom_rules,
+    insert_pair_rules, stack_atom_lists,
 };
 
 /// Borrowed package view accepted by [`UseEvaluator`].
@@ -158,23 +159,25 @@ pub struct UseEvaluator {
     profile_iuse_effective: BTreeSet<String>,
     profile_defaults: Vec<ProfileDefaults>,
     make_conf: BTreeMap<String, String>,
+    conf_global_package_use: Vec<Vec<String>>,
     env_overrides: BTreeMap<String, String>,
     global_features: BTreeSet<String>,
     allow_test: Vec<String>,
+    defaults_accept_keywords: Vec<String>,
     global_accept_keywords: Vec<String>,
+    env_accept_keywords: Vec<String>,
     global_accept_license: Vec<String>,
     license_groups: BTreeMap<String, Vec<String>>,
     repo_masters: HashMap<String, Vec<String>>,
-    all_repo_order: Vec<String>,
     repo_tables: HashMap<String, RepoUseTables>,
     profile_mods: Vec<UseModifiers>,
-    profile_package_mask: RuleTable<MaskEntry>,
-    profile_package_keywords: RuleTable<Vec<String>>,
+    effective_masks: RuleTable<String>,
+    effective_unmasks: RuleTable<String>,
+    profile_ebuild_keywords: Vec<RuleTable<Vec<String>>>,
+    profile_package_keywords: Vec<RuleTable<Vec<String>>>,
     user_package_use: RuleTable<Vec<String>>,
-    user_package_mask: RuleTable<String>,
-    user_package_unmask: RuleTable<String>,
     user_package_keywords: RuleTable<Vec<String>>,
-    user_package_license: RuleTable<Vec<String>>,
+    package_license: RuleTable<Vec<String>>,
     user_package_env: RuleTable<Vec<String>>,
     env_files: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -214,6 +217,8 @@ impl UseEvaluator {
             .map(|r| (r.name.clone(), r.masters.clone()))
             .collect();
         let mut repo_tables = HashMap::new();
+        let mut raw_repo_masks: HashMap<&str, &[String]> = HashMap::new();
+        let mut raw_repo_unmasks: HashMap<&str, &[String]> = HashMap::new();
         for rr in &config.repo_rules {
             let mut rt = RepoUseTables::default();
             rt.mods.mask.extend_from(
@@ -228,23 +233,107 @@ impl UseEvaluator {
                 &rr.use_stable_force,
                 &rr.package_use_stable_force,
             );
+            rt.make_defaults = rr.make_defaults.clone();
             rt.use_stable = rr.use_stable.clone();
             insert_pair_rules(&mut rt.package_use, &rr.package_use);
             insert_pair_rules(&mut rt.package_use_stable, &rr.package_use_stable);
-            insert_mask_rules(&mut rt.package_mask, &rr.package_mask);
-            for raw in &rr.package_unmask {
-                if let Ok(pat) = raw.parse::<PackagePattern>() {
-                    rt.package_unmask.push(pat, raw.clone());
-                }
-            }
+            raw_repo_masks.insert(rr.repo.as_str(), &rr.package_mask);
+            raw_repo_unmasks.insert(rr.repo.as_str(), &rr.package_unmask);
             repo_tables.insert(rr.repo.clone(), rt);
         }
-        let all_repo_order = compute_all_repo_order(config, &repo_masters, &repo_tables);
+
+        // Portage `MaskManager.py:69-260`:
+        // 1. Each repo stacks `(direct master + repo)` for `profiles/package.mask`
+        //    and scopes every surviving atom to `::repo` (so overlay masks and
+        //    `-atom` unmasks never leak across repositories).
+        // 2. Each repo stacks its own `profiles/package.unmask` scoped to `::repo`.
+        // 3. Profiles stack `package.mask` / `package.unmask` incrementally.
+        // 4. Final masks and unmasks stack `[repo, profile, user]` incrementally
+        //    with `ignore_repo=True` so user `-atom` removes `atom::repo` too.
+        let mut repo_names: Vec<&str> = config.repos.iter().map(|r| r.name.as_str()).collect();
+        for rr in &config.repo_rules {
+            if !repo_names.contains(&rr.repo.as_str()) {
+                repo_names.push(rr.repo.as_str());
+            }
+        }
+        let mut repo_pkgmasklines: Vec<String> = Vec::new();
+        let mut repo_pkgunmasklines: Vec<String> = Vec::new();
+        for repo_name in repo_names {
+            let repo_lines = raw_repo_masks.get(repo_name).copied().unwrap_or(&[]);
+            let masters = repo_masters
+                .get(repo_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let stacked_masks = if masters.is_empty() {
+                stack_atom_lists(&[repo_lines], false)
+            } else {
+                let mut per_master: Vec<Vec<String>> = Vec::with_capacity(masters.len());
+                for m in masters {
+                    let master_lines = raw_repo_masks.get(m.as_str()).copied().unwrap_or(&[]);
+                    per_master.push(stack_atom_lists(&[master_lines, repo_lines], false));
+                }
+                let refs: Vec<&[String]> = per_master.iter().map(Vec::as_slice).collect();
+                stack_atom_lists(&refs, false)
+            };
+            repo_pkgmasklines.extend(
+                stacked_masks
+                    .iter()
+                    .map(|a| append_repo_if_missing(a, repo_name)),
+            );
+
+            let repo_unmasks = raw_repo_unmasks.get(repo_name).copied().unwrap_or(&[]);
+            if !repo_unmasks.is_empty() {
+                let stacked_unmasks = stack_atom_lists(&[repo_unmasks], false);
+                repo_pkgunmasklines.extend(
+                    stacked_unmasks
+                        .iter()
+                        .map(|a| append_repo_if_missing(a, repo_name)),
+                );
+            }
+        }
+
+        let profile_mask_slices: Vec<&[String]> = config
+            .profiles
+            .iter()
+            .map(|p| p.package_mask.as_slice())
+            .collect();
+        let profile_unmask_slices: Vec<&[String]> = config
+            .profiles
+            .iter()
+            .map(|p| p.package_unmask.as_slice())
+            .collect();
+        let profile_pkgmasklines = stack_atom_lists(&profile_mask_slices, false);
+        let profile_pkgunmasklines = stack_atom_lists(&profile_unmask_slices, false);
+
+        let final_masks = stack_atom_lists(
+            &[
+                &repo_pkgmasklines,
+                &profile_pkgmasklines,
+                &config.user_package_mask,
+            ],
+            true,
+        );
+        let final_unmasks = stack_atom_lists(
+            &[
+                &repo_pkgunmasklines,
+                &profile_pkgunmasklines,
+                &config.user_package_unmask,
+            ],
+            true,
+        );
+        let mut effective_masks = RuleTable::default();
+        insert_atom_rules(&mut effective_masks, &final_masks);
+        let mut effective_unmasks = RuleTable::default();
+        insert_atom_rules(&mut effective_unmasks, &final_unmasks);
 
         let mut profile_mods = Vec::with_capacity(config.profiles.len());
         let mut profile_defaults = Vec::with_capacity(config.profiles.len());
-        let mut profile_package_mask = RuleTable::default();
-        let mut profile_package_keywords = RuleTable::default();
+        let mut profile_ebuild_keywords = Vec::new();
+        let mut profile_package_keywords = Vec::new();
+        let mut package_license = RuleTable::default();
+        let mut conf_global_license: Vec<String> = Vec::new();
+        let mut defaults_accept_keywords_raw: Vec<String> = Vec::new();
+
         for node in &config.profiles {
             let mut mods = UseModifiers::default();
             mods.mask.extend_from(
@@ -260,6 +349,10 @@ impl UseEvaluator {
                 &node.package_use_stable_force,
             );
             profile_mods.push(mods);
+
+            if let Some(ak) = node.make_defaults.get("ACCEPT_KEYWORDS") {
+                defaults_accept_keywords_raw.extend(ak.split_whitespace().map(str::to_owned));
+            }
 
             // Per Portage `config.py:2822-2860`, translate `make.defaults`
             // `USE_EXPAND_UNPREFIXED`, `USE_EXPAND`, and `USE` into incremental
@@ -292,38 +385,72 @@ impl UseEvaluator {
             insert_pair_rules(&mut pd.package_use_stable, &node.package_use_stable);
             profile_defaults.push(pd);
 
-            insert_mask_rules(&mut profile_package_mask, &node.package_mask);
-            insert_pair_rules(&mut profile_package_keywords, &node.package_accept_keywords);
+            if !node.package_keywords.is_empty() {
+                let mut tbl = RuleTable::default();
+                insert_pair_rules(&mut tbl, &node.package_keywords);
+                profile_ebuild_keywords.push(tbl);
+            }
+            if !node.package_accept_keywords.is_empty() {
+                let mut tbl = RuleTable::default();
+                insert_pair_rules(&mut tbl, &node.package_accept_keywords);
+                profile_package_keywords.push(tbl);
+            }
+            for (raw, vals) in &node.package_license {
+                if raw.trim() == "*/*" {
+                    conf_global_license.extend(vals.iter().cloned());
+                } else if let Ok(pat) = raw.parse::<PackagePattern>() {
+                    package_license.push(pat, vals.clone());
+                }
+            }
         }
 
+        // Per Portage `UseManager.extract_global_USE_changes` (`config.py:831-835`):
+        // extract exact `*/*` entries from `user_package_use` into the `"conf"` layer.
         let mut user_package_use = RuleTable::default();
-        insert_pair_rules(&mut user_package_use, &config.user_package_use);
-        let mut user_package_mask = RuleTable::default();
-        for raw in &config.user_package_mask {
-            if let Ok(pat) = raw.parse::<PackagePattern>() {
-                user_package_mask.push(pat, raw.clone());
+        let mut conf_global_package_use = Vec::new();
+        for (raw, vals) in &config.user_package_use {
+            if raw.trim() == "*/*" {
+                conf_global_package_use.push(vals.clone());
+            } else if let Ok(pat) = raw.parse::<PackagePattern>() {
+                user_package_use.push(pat, vals.clone());
             }
         }
-        let mut user_package_unmask = RuleTable::default();
-        for raw in &config.user_package_unmask {
-            if let Ok(pat) = raw.parse::<PackagePattern>() {
-                user_package_unmask.push(pat, raw.clone());
-            }
-        }
+
         let mut user_package_keywords = RuleTable::default();
         insert_pair_rules(&mut user_package_keywords, &config.user_package_keywords);
-        let mut user_package_license = RuleTable::default();
-        insert_pair_rules(&mut user_package_license, &config.user_package_license);
+
+        // Per Portage `LicenseManager.extract_global_changes` (`config.py:843-847`):
+        // extract exact `*/*` entries from `package.license` into the `"conf"` layer.
+        for (raw, vals) in &config.user_package_license {
+            if raw.trim() == "*/*" {
+                conf_global_license.extend(vals.iter().cloned());
+            } else if let Ok(pat) = raw.parse::<PackagePattern>() {
+                package_license.push(pat, vals.clone());
+            }
+        }
         let mut user_package_env = RuleTable::default();
         insert_pair_rules(&mut user_package_env, &config.user_package_env);
 
+        let defaults_accept_keywords = stack_atom_lists(&[&defaults_accept_keywords_raw], false);
         let global_accept_keywords = split_var("ACCEPT_KEYWORDS");
-        let global_accept_license = config
+        let env_accept_keywords = config
+            .env_overrides
+            .get("ACCEPT_KEYWORDS")
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let mut global_accept_license: Vec<String> = config
             .var("ACCEPT_LICENSE")
             .unwrap_or("* -@EULA")
             .split_whitespace()
             .map(str::to_owned)
             .collect();
+        if !conf_global_license.is_empty() {
+            global_accept_license.extend(conf_global_license);
+            // `env` layer overrides `conf` layer (including `*/*` from `package.license`).
+            if let Some(env_lic) = config.env_overrides.get("ACCEPT_LICENSE") {
+                global_accept_license.extend(env_lic.split_whitespace().map(str::to_owned));
+            }
+        }
 
         Self {
             arch,
@@ -334,23 +461,25 @@ impl UseEvaluator {
             profile_iuse_effective,
             profile_defaults,
             make_conf: config.make_conf.clone(),
+            conf_global_package_use,
             env_overrides: config.env_overrides.clone(),
             global_features: config.features.clone(),
             allow_test: split_var("ALLOW_TEST"),
+            defaults_accept_keywords,
             global_accept_keywords,
+            env_accept_keywords,
             global_accept_license,
             license_groups: config.license_groups.clone(),
             repo_masters,
-            all_repo_order,
             repo_tables,
             profile_mods,
-            profile_package_mask,
+            effective_masks,
+            effective_unmasks,
+            profile_ebuild_keywords,
             profile_package_keywords,
             user_package_use,
-            user_package_mask,
-            user_package_unmask,
             user_package_keywords,
-            user_package_license,
+            package_license,
             user_package_env,
             env_files: config.env_files.clone(),
         }
@@ -477,26 +606,43 @@ impl UseEvaluator {
             match layer.as_str() {
                 "env.d" => {}
                 "repo" => {
+                    // Per Portage `config.py:1919-1960`: stack `[direct_masters..., repo]`
+                    // `<repo>/profiles/make.defaults`, `use.stable`, `package.use`, and
+                    // `package.use.stable` into one `"repo"` layer map and apply it.
+                    let mut repo_maps: Vec<BTreeMap<String, String>> = Vec::new();
                     for rt in self.repo_chain(pkg.repo) {
+                        let mut d = rt.make_defaults.clone();
+                        let mut extra_use: Vec<String> = Vec::new();
                         if stable && !rt.use_stable.is_empty() {
-                            apply_use_tokens(&mut flags, &rt.use_stable, iuse_effective);
+                            extra_use.extend(rt.use_stable.iter().cloned());
                         }
                         for tokens in rt.package_use.matches(pkg) {
-                            apply_use_tokens(
-                                &mut flags,
-                                &expand_colon_syntax(tokens),
-                                iuse_effective,
-                            );
+                            extra_use.extend(expand_colon_syntax(tokens));
                         }
                         if stable && !rt.package_use_stable.is_empty() {
                             for tokens in rt.package_use_stable.matches(pkg) {
-                                apply_use_tokens(
-                                    &mut flags,
-                                    &expand_colon_syntax(tokens),
-                                    iuse_effective,
-                                );
+                                extra_use.extend(expand_colon_syntax(tokens));
                             }
                         }
+                        if !extra_use.is_empty() {
+                            let joined = extra_use.join(" ");
+                            d.entry("USE".to_owned())
+                                .and_modify(|cur| {
+                                    cur.push(' ');
+                                    cur.push_str(&joined);
+                                })
+                                .or_insert(joined);
+                        }
+                        if !d.is_empty() {
+                            repo_maps.push(d);
+                        }
+                    }
+                    if repo_maps.len() == 1 {
+                        self.apply_var_map(&mut flags, &repo_maps[0], &[], iuse_effective);
+                    } else if !repo_maps.is_empty() {
+                        let refs: Vec<&BTreeMap<String, String>> = repo_maps.iter().collect();
+                        let stacked = stack_env_maps(&refs);
+                        self.apply_var_map(&mut flags, &stacked, &[], iuse_effective);
                     }
                 }
                 "features" => {
@@ -556,7 +702,10 @@ impl UseEvaluator {
                         }
                     }
                 }
-                "conf" => self.apply_var_map(&mut flags, &self.make_conf, &[], iuse_effective),
+                "conf" => {
+                    let extra: Vec<&Vec<String>> = self.conf_global_package_use.iter().collect();
+                    self.apply_var_map(&mut flags, &self.make_conf, &extra, iuse_effective);
+                }
                 "pkg" => {
                     // Per Portage `config.py:2052-2066,2287-2324,2876-3005`:
                     // stack matching `package.env` files into one layer dict,
@@ -663,40 +812,29 @@ impl UseEvaluator {
         }
     }
 
+    /// Direct-only repository inheritance chain (`[direct masters..., repo]`),
+    /// matching Portage `repository/config.py:1234-1296` (non-transitive).
     fn repo_chain<'a>(&'a self, repo: Option<&str>) -> Vec<&'a RepoUseTables> {
         let Some(name) = repo else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        let mut visited = BTreeSet::new();
-        self.collect_repo_chain(name, &mut visited, &mut out);
-        out
-    }
-
-    fn collect_repo_chain<'a>(
-        &'a self,
-        name: &str,
-        visited: &mut BTreeSet<String>,
-        out: &mut Vec<&'a RepoUseTables>,
-    ) {
-        if !visited.insert(name.to_owned()) {
-            return;
-        }
+        let mut seen = BTreeSet::new();
         if let Some(masters) = self.repo_masters.get(name) {
             for m in masters {
-                self.collect_repo_chain(m, visited, out);
+                if seen.insert(m.as_str())
+                    && let Some(rt) = self.repo_tables.get(m)
+                {
+                    out.push(rt);
+                }
             }
         }
-        if let Some(rt) = self.repo_tables.get(name) {
+        if seen.insert(name)
+            && let Some(rt) = self.repo_tables.get(name)
+        {
             out.push(rt);
         }
-    }
-
-    fn all_repo_tables(&self) -> Vec<&RepoUseTables> {
-        self.all_repo_order
-            .iter()
-            .filter_map(|name| self.repo_tables.get(name))
-            .collect()
+        out
     }
 
     fn matching_env_maps<'a>(&'a self, pkg: &PkgMeta<'_>) -> Vec<&'a BTreeMap<String, String>> {
@@ -762,46 +900,4 @@ fn stack_env_maps(maps: &[&BTreeMap<String, String>]) -> BTreeMap<String, String
         }
     }
     stacked
-}
-
-fn compute_all_repo_order(
-    config: &PortageConfig,
-    repo_masters: &HashMap<String, Vec<String>>,
-    repo_tables: &HashMap<String, RepoUseTables>,
-) -> Vec<String> {
-    fn visit(
-        name: &str,
-        repo_masters: &HashMap<String, Vec<String>>,
-        repo_tables: &HashMap<String, RepoUseTables>,
-        visited: &mut BTreeSet<String>,
-        out: &mut Vec<String>,
-    ) {
-        if !visited.insert(name.to_owned()) {
-            return;
-        }
-        if let Some(masters) = repo_masters.get(name) {
-            for m in masters {
-                visit(m, repo_masters, repo_tables, visited, out);
-            }
-        }
-        if repo_tables.contains_key(name) {
-            out.push(name.to_owned());
-        }
-    }
-
-    let mut visited = BTreeSet::new();
-    let mut out = Vec::new();
-    for repo in &config.repos {
-        visit(
-            &repo.name,
-            repo_masters,
-            repo_tables,
-            &mut visited,
-            &mut out,
-        );
-    }
-    for rr in &config.repo_rules {
-        visit(&rr.repo, repo_masters, repo_tables, &mut visited, &mut out);
-    }
-    out
 }

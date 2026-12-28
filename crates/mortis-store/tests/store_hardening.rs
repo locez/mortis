@@ -333,7 +333,7 @@ fn use_eval_conf_pkg_env_use_expand_order_and_stacking() {
 }
 
 #[test]
-fn visibility_exact_mask_negation_cross_repo_transitive_masters_license_and_keywords() {
+fn visibility_exact_mask_negation_repo_scoped_direct_masters_license_and_keywords() {
     let mut p0 = ProfileNode {
         eapi: "8".into(),
         ..Default::default()
@@ -357,7 +357,8 @@ fn visibility_exact_mask_negation_cross_repo_transitive_masters_license_and_keyw
 
     let cfg = PortageConfig {
         vars,
-        // Env ACCEPT_KEYWORDS is already merged into vars; must NOT clobber user_package_keywords!
+        // Per Portage `KeywordsManager._getEgroups`, process-env ACCEPT_KEYWORDS
+        // applies AFTER `package.accept_keywords`, so `-* amd64` overrides `~amd64`.
         env_overrides: BTreeMap::from([("ACCEPT_KEYWORDS".into(), "-* amd64".into())]),
         profiles: vec![p0, p1],
         repos: vec![
@@ -387,7 +388,7 @@ fn visibility_exact_mask_negation_cross_repo_transitive_masters_license_and_keyw
             },
             RepoProfileRules {
                 repo: "ov2".into(),
-                // Cross-repo mask targeting a `::gentoo` package.
+                // Scoped strictly to `::ov2` per Portage `MaskManager`.
                 package_mask: vec!["=app-misc/cross-masked-1.0".into()],
                 ..Default::default()
             },
@@ -413,32 +414,46 @@ fn visibility_exact_mask_negation_cross_repo_transitive_masters_license_and_keyw
         ">=dev-libs/foo-2.0"
     );
 
-    // 2. Cross-repo `profiles/package.mask` from `ov2` masks a `::gentoo` package.
+    // 2. Portage `MaskManager`: `<repo>/profiles/package.mask` is scoped to `::ov2`,
+    //    so it masks `::ov2` WITHOUT leaking onto `::gentoo`.
     let cpv_cross: Cpv = "app-misc/cross-masked-1.0".parse().unwrap();
-    let pkg_cross = make_pkg(&cpv_cross, &slot, Some("gentoo"), &kw_amd64, &[], "MIT");
+    let pkg_cross_gentoo = make_pkg(&cpv_cross, &slot, Some("gentoo"), &kw_amd64, &[], "MIT");
+    assert!(eval.check_mask(&pkg_cross_gentoo).is_none());
+    let pkg_cross_ov2 = make_pkg(&cpv_cross, &slot, Some("ov2"), &kw_amd64, &[], "MIT");
     assert_eq!(
-        eval.check_mask(&pkg_cross).unwrap().atom,
-        "=app-misc/cross-masked-1.0"
+        eval.check_mask(&pkg_cross_ov2).unwrap().atom,
+        "=app-misc/cross-masked-1.0::ov2"
     );
 
-    // 3. Transitive 2-hop masters (`ov2 -> ov1 -> gentoo`) applies gentoo `use.mask`.
-    let cpv_ov2: Cpv = "app-misc/from-ov2-1.0".parse().unwrap();
-    let iuse_ov2 = parse_iuse("+masked_in_gentoo").unwrap();
-    let pkg_ov2 = make_pkg(&cpv_ov2, &slot, Some("ov2"), &kw_amd64, &iuse_ov2, "MIT");
+    // 3. Direct-only `masters` (Portage `repository/config.py:1234-1296`):
+    //    `ov1` (direct master `gentoo`) inherits `masked_in_gentoo`, while 2-hop
+    //    `ov2 -> ov1 -> gentoo` does NOT inherit `gentoo`'s `use.mask`.
+    let cpv_ov: Cpv = "app-misc/from-ov-1.0".parse().unwrap();
+    let iuse_ov = parse_iuse("+masked_in_gentoo").unwrap();
+    let pkg_ov1 = make_pkg(&cpv_ov, &slot, Some("ov1"), &kw_amd64, &iuse_ov, "MIT");
+    let eff_ov1 = eval.eval_use(&pkg_ov1);
+    assert!(!eff_ov1.enabled.contains("masked_in_gentoo"));
+    assert!(eff_ov1.masked.contains("masked_in_gentoo"));
+    let pkg_ov2 = make_pkg(&cpv_ov, &slot, Some("ov2"), &kw_amd64, &iuse_ov, "MIT");
     let eff_ov2 = eval.eval_use(&pkg_ov2);
-    assert!(!eff_ov2.enabled.contains("masked_in_gentoo"));
-    assert!(eff_ov2.masked.contains("masked_in_gentoo"));
+    assert!(eff_ov2.enabled.contains("masked_in_gentoo"));
+    assert!(!eff_ov2.masked.contains("masked_in_gentoo"));
 
     // 4. Unparseable LICENSE fails closed instead of returning Ok(()).
     let pkg_bad_lic = make_pkg(&cpv_foo, &slot, Some("gentoo"), &kw_amd64, &[], "GPL-2 (");
     assert!(eval.check_license(&pkg_bad_lic, &BTreeSet::new()).is_err());
 
-    // 5. Env ACCEPT_KEYWORDS does not clobber user_package_keywords.
+    // 5. Process-env `ACCEPT_KEYWORDS="-* amd64"` overrides `user_package_keywords`
+    //    (`~amd64`), matching Portage `KeywordsManager._getEgroups`.
     let cpv_env: Cpv = "dev-libs/env-test-1.0".parse().unwrap();
     let pkg_env = make_pkg(&cpv_env, &slot, Some("gentoo"), &kw_tilde_amd64, &[], "MIT");
-    assert!(eval.check_keywords(&pkg_env).is_ok());
+    assert!(eval.check_keywords(&pkg_env).is_err());
 
-    // 6. Bare atom in package.accept_keywords defaults to ~ARCH (~amd64), not ~arm64.
+    // 6. Without `-*` in process env, bare atom in `package.accept_keywords`
+    //    defaults to ~amd64 (not ~arm64).
+    let mut cfg_no_env = cfg.clone();
+    cfg_no_env.env_overrides.clear();
+    let eval_no_env = UseEvaluator::new(&cfg_no_env);
     let cpv_bare: Cpv = "dev-libs/bare-kw-1.0".parse().unwrap();
     let pkg_bare_amd64 = make_pkg(
         &cpv_bare,
@@ -456,12 +471,12 @@ fn visibility_exact_mask_negation_cross_repo_transitive_masters_license_and_keyw
         &[],
         "MIT",
     );
-    assert!(eval.check_keywords(&pkg_bare_amd64).is_ok());
-    assert!(eval.check_keywords(&pkg_bare_arm64).is_err());
+    assert!(eval_no_env.check_keywords(&pkg_bare_amd64).is_ok());
+    assert!(eval_no_env.check_keywords(&pkg_bare_arm64).is_err());
 }
 
 #[test]
-fn overlay_dep_cache_validates_transitive_master_eclasses_and_eprefix() {
+fn overlay_dep_cache_validates_direct_master_eclasses_and_eprefix() {
     let tmp = TempRoot::new("eclass-fresh");
     let gentoo = tmp.0.join("repos/gentoo");
     let mid = tmp.0.join("repos/mid");
@@ -511,7 +526,7 @@ fn overlay_dep_cache_validates_transitive_master_eclasses_and_eprefix() {
             RepoConfig {
                 name: "overlay".into(),
                 location: overlay,
-                masters: vec!["mid".into()],
+                masters: vec!["gentoo".into(), "mid".into()],
                 priority: 50,
                 ..Default::default()
             },
@@ -519,7 +534,7 @@ fn overlay_dep_cache_validates_transitive_master_eclasses_and_eprefix() {
         ..Default::default()
     };
 
-    // Matching 2-tuple eclass MD5 (`md5-dict`) in transitive master `gentoo` -> fresh!
+    // Matching 2-tuple eclass MD5 (`md5-dict`) in direct master `gentoo` -> fresh!
     let fresh = load_repos(&cfg).unwrap();
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh.uncached_len(), 0);
@@ -545,6 +560,16 @@ fn overlay_dep_cache_validates_transitive_master_eclasses_and_eprefix() {
     assert_eq!(stale.len(), 0);
     assert_eq!(stale.uncached_len(), 1);
     assert!(load_repo_pkgs_for_vdb(&cfg, &q).is_empty());
+
+    // Direct-only `masters` check: removing `gentoo` from `overlay.masters`
+    // (leaving 2-hop `overlay -> mid -> gentoo`) means `overlay` cannot resolve
+    // `gentoo/eclass/demo-ec.eclass`, even after restoring v1!
+    tmp.write("repos/gentoo/eclass/demo-ec.eclass", eclass_v1);
+    let mut cfg_2hop = cfg.clone();
+    cfg_2hop.repos[2].masters = vec!["mid".into()];
+    let no_transitive = load_repos(&cfg_2hop).unwrap();
+    assert_eq!(no_transitive.len(), 0);
+    assert_eq!(no_transitive.uncached_len(), 1);
 }
 
 #[test]

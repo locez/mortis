@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use crate::StoreError;
 
 use super::parse::{
-    grab_file, merge_ini, parse_preserved_libs_json, parse_shell_file, read_lossy,
+    ENV_BLACKLIST, grab_file, merge_ini, parse_preserved_libs_json, parse_shell_file, read_lossy,
     walk_config_files,
 };
+use super::repos::interp_portage_vars;
 use super::{
     ConfiguredSet, DEFAULT_USE_ORDER, INCREMENTALS, LoadOptions, PackageSets, ProfileNode,
     RepoConfig, RepoProfileRules, join_under, resolve_global_config,
@@ -153,7 +154,9 @@ fn resolve_parent_path(
         let repo = if repo_name.is_empty() {
             owning_repo?
         } else {
-            repos.iter().find(|r| r.name == repo_name)?
+            repos
+                .iter()
+                .find(|r| r.name == repo_name || r.aliases.iter().any(|a| a == repo_name))?
         };
         return Some(repo.location.join("profiles").join(rel));
     }
@@ -204,6 +207,16 @@ fn read_profile_node(
     let allow_provided = is_user_profile || eapi_num.is_none_or(|n| n <= 6);
     let allow_stable_mask = is_user_profile || eapi_num.is_some_and(|n| n >= 5);
     let allow_use_stable = is_user_profile || eapi_num.is_some_and(|n| n >= 9);
+    let allow_profile_unmask = is_user_profile
+        || eapi_num.is_some_and(|n| n >= 7)
+        || owning_repo.is_none_or(|r| {
+            r.profile_formats.is_empty()
+                || r.profile_formats
+                    .iter()
+                    .any(|f| matches!(f.as_str(), "portage-1" | "portage-2" | "portage-1-compat"))
+        });
+    let allow_profile_license = is_user_profile
+        || owning_repo.is_some_and(|r| r.profile_formats.iter().any(|f| f == "profile-license"));
 
     Ok(ProfileNode {
         path: dir.to_path_buf(),
@@ -217,6 +230,11 @@ fn read_profile_node(
             Vec::new()
         },
         package_mask: grab_file(&dir.join("package.mask"), true)?,
+        package_unmask: if allow_profile_unmask {
+            grab_file(&dir.join("package.unmask"), true)?
+        } else {
+            Vec::new()
+        },
         package_use: parse_pair_rules(&dir.join("package.use"), true)?,
         use_stable: if allow_use_stable {
             grab_tokens(&dir.join("use.stable"), true)?
@@ -240,13 +258,12 @@ fn read_profile_node(
         } else {
             Vec::new()
         },
-        package_accept_keywords: {
-            let mut kws = parse_pair_rules(&dir.join("package.keywords"), true)?;
-            kws.extend(parse_pair_rules(
-                &dir.join("package.accept_keywords"),
-                true,
-            )?);
-            kws
+        package_keywords: parse_pair_rules(&dir.join("package.keywords"), true)?,
+        package_accept_keywords: parse_pair_rules(&dir.join("package.accept_keywords"), true)?,
+        package_license: if allow_profile_license {
+            parse_pair_rules(&dir.join("package.license"), true)?
+        } else {
+            Vec::new()
         },
         use_mask: grab_tokens(&dir.join("use.mask"), true)?,
         use_force: grab_tokens(&dir.join("use.force"), true)?,
@@ -263,7 +280,11 @@ fn read_profile_node(
     })
 }
 
-pub(super) fn load_repo_profile_rules(repo: &RepoConfig) -> Result<RepoProfileRules, StoreError> {
+pub(super) fn load_repo_profile_rules(
+    repo: &RepoConfig,
+    make_globals: &BTreeMap<String, String>,
+    profile_only_vars: &BTreeSet<String>,
+) -> Result<RepoProfileRules, StoreError> {
     let p = repo.location.join("profiles");
     if !p.is_dir() {
         return Ok(RepoProfileRules {
@@ -289,8 +310,27 @@ pub(super) fn load_repo_profile_rules(repo: &RepoConfig) -> Result<RepoProfileRu
     let eapi_num = repo_eapi.parse::<u32>().ok();
     let allow_stable_mask = eapi_num.is_some_and(|n| n >= 5);
     let allow_use_stable = eapi_num.is_some_and(|n| n >= 9);
+
+    // Per Portage `config.py:806-822`, load `<repo>/profiles/make.defaults`
+    // expanded against `make.globals`, stripping blacklisted/profile-only vars.
+    let mut scope = make_globals.clone();
+    let mut make_defaults = BTreeMap::new();
+    for file in walk_config_files(&p.join("make.defaults"))? {
+        let parsed = parse_shell_file(&file, &scope)?;
+        for (k, v) in parsed {
+            scope.insert(k.clone(), v.clone());
+            if !profile_only_vars.contains(&k)
+                && !ENV_BLACKLIST.contains(&k.as_str())
+                && k != "CONFIG_PROTECT"
+            {
+                make_defaults.insert(k, v);
+            }
+        }
+    }
+
     Ok(RepoProfileRules {
         repo: repo.name.clone(),
+        make_defaults,
         package_mask: grab_file(&p.join("package.mask"), true)?,
         package_unmask: grab_file(&p.join("package.unmask"), true)?,
         use_mask: grab_tokens(&p.join("use.mask"), true)?,
@@ -329,6 +369,24 @@ pub(super) fn load_repo_profile_rules(repo: &RepoConfig) -> Result<RepoProfileRu
             Vec::new()
         },
     })
+}
+
+/// Computes effective `PROFILE_ONLY_VARIABLES` stacked from `make.globals`
+/// and cascading profile `make.defaults` (`config.py:725-754`).
+pub(super) fn collect_profile_only_vars(
+    globals: &BTreeMap<String, String>,
+    profiles: &[ProfileNode],
+) -> BTreeSet<String> {
+    let mut tokens = Vec::new();
+    if let Some(v) = globals.get("PROFILE_ONLY_VARIABLES") {
+        tokens.extend(v.split_whitespace().map(str::to_owned));
+    }
+    for node in profiles {
+        if let Some(v) = node.make_defaults.get("PROFILE_ONLY_VARIABLES") {
+            tokens.extend(v.split_whitespace().map(str::to_owned));
+        }
+    }
+    stack_incremental(&tokens).into_iter().collect()
 }
 
 pub(super) fn merge_effective_vars(
@@ -438,8 +496,11 @@ pub(super) fn collect_package_provided(profiles: &[ProfileNode]) -> Vec<String> 
     set.into_iter().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_sets(
     config_root: &Path,
+    root: &Path,
+    eprefix: &str,
     eroot: &Path,
     etc_portage: &Path,
     repos: &[RepoConfig],
@@ -495,7 +556,18 @@ pub(super) fn load_sets(
     let mut world_sets_atoms = Vec::new();
     let mut seen_sets = BTreeSet::new();
     for set_name in &world_sets {
-        expand_custom_set_atoms(set_name, &custom, &mut seen_sets, &mut world_sets_atoms);
+        expand_world_set_atoms(
+            set_name,
+            &custom,
+            &configured_sets,
+            config_root,
+            root,
+            eprefix,
+            eroot,
+            repos,
+            &mut seen_sets,
+            &mut world_sets_atoms,
+        );
     }
     let mut selected = selected_packages.clone();
     for atom in &world_sets_atoms {
@@ -539,24 +611,79 @@ pub(super) fn load_sets(
     })
 }
 
-fn expand_custom_set_atoms(
+#[allow(clippy::too_many_arguments)]
+fn expand_world_set_atoms(
     set_name: &str,
     custom: &BTreeMap<String, Vec<String>>,
+    configured_sets: &BTreeMap<String, ConfiguredSet>,
+    config_root: &Path,
+    root: &Path,
+    eprefix: &str,
+    eroot: &Path,
+    repos: &[RepoConfig],
     seen_sets: &mut BTreeSet<String>,
     out: &mut Vec<String>,
 ) {
     if !seen_sets.insert(set_name.to_owned()) {
         return;
     }
-    if let Some(entries) = custom.get(set_name) {
+    let entries: Option<Vec<String>> = custom.get(set_name).cloned().or_else(|| {
+        let cfg = configured_sets.get(set_name)?;
+        if cfg.class != DEFAULT_SET_CLASS && !cfg.class.ends_with(".StaticFileSet") {
+            return None;
+        }
+        let raw_filename = cfg.fields.get("filename")?.trim();
+        if raw_filename.is_empty() {
+            return None;
+        }
+        let mut resolved = interp_portage_vars(raw_filename, root, eroot, eprefix, config_root);
+        resolved = substitute_repo_vars(&resolved, repos);
+        grab_file(Path::new(&resolved), false).ok()
+    });
+    if let Some(entries) = entries {
         for raw in entries {
             if let Some(nested) = raw.strip_prefix('@') {
-                expand_custom_set_atoms(nested, custom, seen_sets, out);
-            } else if !out.contains(raw) {
-                out.push(raw.clone());
+                expand_world_set_atoms(
+                    nested,
+                    custom,
+                    configured_sets,
+                    config_root,
+                    root,
+                    eprefix,
+                    eroot,
+                    repos,
+                    seen_sets,
+                    out,
+                );
+            } else if !out.contains(&raw) {
+                out.push(raw);
             }
         }
     }
+}
+
+/// Replaces `${repository:<name>}` placeholders per Portage `StaticFileSet`.
+fn substitute_repo_vars(raw: &str, repos: &[RepoConfig]) -> String {
+    let mut out = raw.to_owned();
+    while let Some(start) = out.find("${repository:") {
+        let rest = &out[start + "${repository:".len()..];
+        let Some(end_rel) = rest.find('}') else {
+            break;
+        };
+        let repo_name = &rest[..end_rel];
+        let Some(repo) = repos
+            .iter()
+            .find(|r| r.name == repo_name || r.aliases.iter().any(|a| a == repo_name))
+        else {
+            break;
+        };
+        let replacement = repo.location.to_string_lossy().into_owned();
+        out.replace_range(
+            start..start + "${repository:".len() + end_rel + 1,
+            &replacement,
+        );
+    }
+    out
 }
 
 /// Loads configured sets following Portage `load_default_config` order:

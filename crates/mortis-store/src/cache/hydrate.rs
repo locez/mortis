@@ -39,8 +39,9 @@ pub struct PortageHydrator;
 
 const HYDRATE_PY: &str = r#"import asyncio
 import atexit
+import configparser
+import io
 import os
-import shlex
 import shutil
 import sys
 import tempfile
@@ -74,13 +75,25 @@ def _clean(val):
     return str(val).replace("\x00", " ").replace("\r", " ").replace("\n", " ")
 
 
+main_repo_hint = ""
+desired_repos = {}
 items = []
 for raw_line in sys.stdin.read().splitlines():
     if not raw_line:
         continue
+    if raw_line.startswith("@MAIN\t"):
+        main_repo_hint = raw_line.split("\t", 1)[1].strip()
+        continue
+    if raw_line.startswith("@REPO\t"):
+        parts = raw_line.split("\t", 4)
+        if len(parts) == 5 and parts[1] and parts[2]:
+            desired_repos[parts[1]] = (parts[2], parts[3], parts[4])
+        continue
     parts = raw_line.split("\t", 2)
     if len(parts) == 3:
         items.append((parts[0], parts[1], parts[2]))
+        if parts[0] and parts[1] and parts[0] not in desired_repos:
+            desired_repos[parts[0]] = (parts[1], "", "")
 
 if not items:
     sys.exit(0)
@@ -100,18 +113,46 @@ if not os.access(probe_dir, os.W_OK | os.X_OK):
     os.environ["PORTAGE_TMPDIR"] = tmp_fallback
     need_reset = True
 
-known_trees = {os.path.realpath(t) for t in portdb.porttrees} | set(portdb.porttrees)
-missing = []
-for _, repo_loc, _ in items:
+# Merge any missing or overridden repositories (e.g. `--repo-override` or
+# synthetic overlays) via `PORTAGE_REPOSITORIES` instead of deprecated
+# `PORTDIR_OVERLAY`, preserving existing repo definitions from config_root.
+repo_updates = []
+for repo_name, (repo_loc, masters, eclass_overrides) in desired_repos.items():
+    if not os.path.isdir(repo_loc):
+        continue
     real_loc = os.path.realpath(repo_loc)
-    if real_loc not in known_trees and os.path.isdir(real_loc):
-        missing.append(real_loc)
-        known_trees.add(real_loc)
+    cur_loc = portdb.treemap.get(repo_name)
+    cur_real = os.path.realpath(cur_loc) if cur_loc else None
+    cur_repo_obj = portdb.repositories[repo_name] if repo_name in portdb.repositories else None
+    cur_ec_ov = (
+        tuple(cur_repo_obj.eclass_overrides)
+        if cur_repo_obj is not None and getattr(cur_repo_obj, "eclass_overrides", None)
+        else ()
+    )
+    want_ec_ov = tuple(eclass_overrides.split()) if eclass_overrides else ()
+    if cur_real != real_loc or (want_ec_ov and cur_ec_ov != want_ec_ov):
+        repo_updates.append((repo_name, real_loc, masters, eclass_overrides))
 
-if missing:
-    prev = portage.settings.get("PORTDIR_OVERLAY", "")
-    extra = " ".join(shlex.quote(p) for p in missing)
-    os.environ["PORTDIR_OVERLAY"] = f"{prev} {extra}".strip()
+if repo_updates:
+    cp = configparser.ConfigParser(interpolation=None)
+    cfg_str = portdb.repositories.config_string()
+    if cfg_str.strip():
+        cp.read_string(cfg_str)
+    for repo_name, real_loc, masters, eclass_overrides in repo_updates:
+        if not cp.has_section(repo_name):
+            cp.add_section(repo_name)
+        cp[repo_name]["location"] = real_loc
+        if masters and not cp.has_option(repo_name, "masters"):
+            cp[repo_name]["masters"] = masters
+        if eclass_overrides:
+            cp[repo_name]["eclass-overrides"] = eclass_overrides
+    if not cp.defaults().get("main-repo"):
+        fallback_main = main_repo_hint or (cp.sections()[0] if cp.sections() else "")
+        if fallback_main:
+            cp["DEFAULT"]["main-repo"] = fallback_main
+    buf = io.StringIO()
+    cp.write(buf)
+    os.environ["PORTAGE_REPOSITORIES"] = buf.getvalue()
     need_reset = True
 
 if need_reset:
@@ -126,6 +167,10 @@ def _resolve_repo(repo_name, repo_loc):
     if cached is not None:
         return cached
     real_loc = os.path.realpath(repo_loc)
+    mapped = portdb.treemap.get(repo_name)
+    if mapped and os.path.realpath(mapped) == real_loc:
+        _repo_cache[(repo_name, repo_loc)] = repo_name
+        return repo_name
     myrepo = None
     for cand in (real_loc, os.path.normpath(repo_loc)):
         try:
@@ -191,7 +236,26 @@ impl EbuildHydrator for PortageHydrator {
             return Ok(HydrateOutput::default());
         }
 
-        let mut payload = String::with_capacity(items.len() * 80);
+        let mut payload = String::with_capacity(items.len() * 80 + config.repos.len() * 64);
+        if !config.main_repo.is_empty() {
+            payload.push_str("@MAIN\t");
+            payload.push_str(&config.main_repo);
+            payload.push('\n');
+        }
+        for repo in &config.repos {
+            if repo.name.is_empty() || !repo.location.is_dir() {
+                continue;
+            }
+            payload.push_str("@REPO\t");
+            payload.push_str(&repo.name);
+            payload.push('\t');
+            payload.push_str(&repo.location.to_string_lossy());
+            payload.push('\t');
+            payload.push_str(&repo.masters.join(" "));
+            payload.push('\t');
+            payload.push_str(&repo.eclass_overrides.join(" "));
+            payload.push('\n');
+        }
         for item in items {
             let loc = item.repo_location.to_string_lossy();
             payload.push_str(&item.repo);
@@ -209,13 +273,25 @@ impl EbuildHydrator for PortageHydrator {
             .stderr(Stdio::piped());
         if !config.config_root.as_os_str().is_empty() && config.config_root != Path::new("/") {
             cmd.env("PORTAGE_CONFIGROOT", &config.config_root);
+        } else {
+            cmd.env_remove("PORTAGE_CONFIGROOT");
         }
         if !config.root.as_os_str().is_empty() && config.root != Path::new("/") {
             cmd.env("ROOT", &config.root);
+        } else {
+            cmd.env_remove("ROOT");
         }
         if !config.eprefix.is_empty() {
             cmd.env("EPREFIX", &config.eprefix);
             cmd.env("PORTAGE_OVERRIDE_EPREFIX", &config.eprefix);
+        } else {
+            cmd.env_remove("EPREFIX");
+            cmd.env_remove("PORTAGE_OVERRIDE_EPREFIX");
+        }
+        if let Some(repos_env) = config.env_overrides.get("PORTAGE_REPOSITORIES") {
+            cmd.env("PORTAGE_REPOSITORIES", repos_env);
+        } else {
+            cmd.env_remove("PORTAGE_REPOSITORIES");
         }
 
         let mut child = cmd.spawn().map_err(|source| StoreError::Io {

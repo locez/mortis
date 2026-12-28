@@ -13,8 +13,8 @@ use crate::StoreError;
 use crate::config::PortageConfig;
 
 use super::scan::{
-    CategoryWork, ScanMode, list_subdirs, parse_md5_cache_entry, resolve_dep_cache_roots,
-    resolve_eclass_dirs, run_parallel_scan,
+    CategoryWork, ScanMode, list_subdirs, parse_md5_cache_entry, pregen_md5_cache_dir,
+    resolve_dep_cache_roots, resolve_eclass_dirs, run_parallel_scan, use_fast_md5_cache,
 };
 use super::{RepoIndex, RepoPkg, UncachedEbuild, snapshot};
 
@@ -159,8 +159,8 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
     let mut loaded_snapshot = false;
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        let md5_cache = repo.location.join("metadata/md5-cache");
-        if md5_cache.is_dir() {
+        if use_fast_md5_cache(config, repo) {
+            let md5_cache = repo.location.join("metadata/md5-cache");
             let fp = snapshot::compute_fingerprint(repo, &md5_cache).ok()?;
             let payload =
                 snapshot::read_snapshot_summary(&config.config_root, &fp, &repo.location)?;
@@ -177,6 +177,7 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
             continue;
         }
         let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let pregen_md5_cache = pregen_md5_cache_dir(repo);
         let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         let cats = list_subdirs(&repo.location, true).ok()?;
         for (category, cat_dir) in cats {
@@ -188,6 +189,7 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
                     repo_location: repo.location.clone(),
                     cat_dir,
                     dep_cache_roots: dep_cache_roots.clone(),
+                    pregen_md5_cache: pregen_md5_cache.clone(),
                     eclass_dirs: eclass_dirs.clone(),
                 },
             });
@@ -269,8 +271,8 @@ pub fn load_repos_for_cpns(
     let mut warnings = Vec::new();
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        let md5_cache = repo.location.join("metadata/md5-cache");
-        if md5_cache.is_dir() {
+        if use_fast_md5_cache(config, repo) {
+            let md5_cache = repo.location.join("metadata/md5-cache");
             if cache_enabled {
                 let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
                 if let Some(payload) =
@@ -292,6 +294,7 @@ pub fn load_repos_for_cpns(
             continue;
         }
         let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let pregen_md5_cache = pregen_md5_cache_dir(repo);
         let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         for &category in cpns_by_cat.keys() {
             let cat_dir = repo.location.join(category);
@@ -304,6 +307,7 @@ pub fn load_repos_for_cpns(
                         repo_location: repo.location.clone(),
                         cat_dir,
                         dep_cache_roots: dep_cache_roots.clone(),
+                        pregen_md5_cache: pregen_md5_cache.clone(),
                         eclass_dirs: eclass_dirs.clone(),
                     },
                 });

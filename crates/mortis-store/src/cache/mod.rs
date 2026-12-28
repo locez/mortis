@@ -24,8 +24,8 @@ pub use hydrate::{EbuildHydrator, HydrateOutput, PortageHydrator};
 pub use scan::parse_md5_cache_entry;
 
 use scan::{
-    CategoryWork, RepoCacheRoot, ScanMode, list_subdirs, lookup_vdb_query, resolve_dep_cache_roots,
-    resolve_eclass_dirs, run_parallel_scan,
+    CategoryWork, RepoCacheRoot, ScanMode, list_subdirs, lookup_vdb_query, pregen_md5_cache_dir,
+    resolve_dep_cache_roots, resolve_eclass_dirs, run_parallel_scan, use_fast_md5_cache,
 };
 
 /// Metadata of a single ebuild loaded from `md5-cache`, `/var/cache/edb/dep`,
@@ -415,8 +415,8 @@ fn load_repos_inner(
         vec![None; config.repos.len()];
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        let md5_cache = repo.location.join("metadata/md5-cache");
-        if md5_cache.is_dir() {
+        if use_fast_md5_cache(config, repo) {
+            let md5_cache = repo.location.join("metadata/md5-cache");
             if cache_enabled {
                 let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
                 let hit = match mode {
@@ -477,6 +477,7 @@ fn load_repos_inner(
             continue;
         }
         let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let pregen_md5_cache = pregen_md5_cache_dir(repo);
         let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         let cats = list_subdirs(&repo.location, true)?;
         for (category, cat_dir) in cats {
@@ -488,6 +489,7 @@ fn load_repos_inner(
                     repo_location: repo.location.clone(),
                     cat_dir,
                     dep_cache_roots: dep_cache_roots.clone(),
+                    pregen_md5_cache: pregen_md5_cache.clone(),
                     eclass_dirs: eclass_dirs.clone(),
                 },
             });
@@ -640,10 +642,9 @@ pub fn warm_repo_snapshot(config_root: &Path, repo: &RepoConfig) -> Result<bool,
     if snapshot::repo_cache_disabled() || config_root.as_os_str().is_empty() {
         return Ok(false);
     }
-    let md5_cache = repo.location.join("metadata/md5-cache");
-    if !md5_cache.is_dir() {
+    let Some(md5_cache) = pregen_md5_cache_dir(repo) else {
         return Ok(false);
-    }
+    };
     if !snapshot::can_write_snapshot_root(config_root) {
         return Ok(false);
     }
@@ -704,14 +705,17 @@ pub fn load_repo_pkgs_for_vdb(
         .repos
         .iter()
         .filter_map(|repo| {
-            let md5 = repo.location.join("metadata/md5-cache");
-            let root = if md5.is_dir() {
-                RepoCacheRoot::Md5Cache(md5)
+            let root = if use_fast_md5_cache(config, repo) {
+                RepoCacheRoot::Md5Cache(repo.location.join("metadata/md5-cache"))
             } else if repo.location.is_dir() {
                 let dep = resolve_dep_cache_roots(&eroot, repo);
-                (!dep.is_empty()).then(|| RepoCacheRoot::DepCache {
-                    roots: dep,
-                    eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
+                let pregen_md5_cache = pregen_md5_cache_dir(repo);
+                (!dep.is_empty() || pregen_md5_cache.is_some()).then(|| {
+                    RepoCacheRoot::DepCache {
+                        roots: dep,
+                        pregen_md5_cache,
+                        eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
+                    }
                 })?
             } else {
                 return None;

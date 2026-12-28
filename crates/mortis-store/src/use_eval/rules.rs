@@ -1,9 +1,10 @@
 //! Indexed rule tables, `USE_EXPAND:` colon expansion, incremental flag
 //! stacking, keyword matching, and `LICENSE`/`RESTRICT` expression evaluation.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mortis_pms::{Cpn, DepExpr, PackagePattern, parse_dep_expr, parse_license};
+use mortis_pms::{Cpn, DepExpr, PackagePattern, VerOp, Version, parse_dep_expr, parse_license};
 
 use super::PkgMeta;
 use crate::config::PortageConfig;
@@ -55,28 +56,226 @@ impl<T> RuleTable<T> {
     }
 
     pub(super) fn matches<'a>(&'a self, pkg: &PkgMeta<'_>) -> Vec<&'a T> {
-        let mut hits: Vec<(usize, &'a T)> = Vec::new();
+        let mut hits: Vec<&'a IndexedRule<T>> = Vec::new();
         if let Some(list) = self.by_cpn.get(&pkg.cpv.cpn()) {
             for r in list {
                 if r.pattern.matches_pkg(pkg.cpv, Some(pkg.slot), pkg.repo) {
-                    hits.push((r.seq, &r.value));
+                    hits.push(r);
                 }
             }
         }
         for r in &self.wildcards {
             if r.pattern.matches_pkg(pkg.cpv, Some(pkg.slot), pkg.repo) {
-                hits.push((r.seq, &r.value));
+                hits.push(r);
             }
         }
-        hits.sort_by_key(|(seq, _)| *seq);
-        hits.into_iter().map(|(_, v)| v).collect()
+        if hits.len() <= 1 {
+            return hits.into_iter().map(|r| &r.value).collect();
+        }
+        // Per Portage `_config/helper.py::ordered_by_atom_specificity` +
+        // `dep/__init__.py::best_match_to_list`: iteratively extract the most
+        // specific matching rule, then reverse so least-specific applies first
+        // and most-specific wins. Using selection extraction avoids any `Ord`
+        // transitivity panic when incomparable `<` and `>` ranges coexist.
+        let mut ordered_desc: Vec<&'a T> = Vec::with_capacity(hits.len());
+        while !hits.is_empty() {
+            let mut best_idx = 0usize;
+            for idx in 1..hits.len() {
+                if is_more_specific(hits[idx], hits[best_idx], &pkg.cpv.version) {
+                    best_idx = idx;
+                }
+            }
+            ordered_desc.push(&hits.swap_remove(best_idx).value);
+        }
+        ordered_desc.reverse();
+        ordered_desc
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct MaskEntry {
-    pub(super) negated: bool,
-    pub(super) raw: String,
+/// Base Portage `best_match_to_list` specificity tier (higher = more specific):
+/// `=cpv` (6) > `~cpv` (5) > `=cpv*` (4) > `cp:slot` / slotted range (3) >
+/// `>`/`<`/`>=`/`<=` (2) > `cp` (1) > versioned wildcard (0) >
+/// slotted wildcard (-1) > unslotted wildcard (-2).
+fn specificity_tier(pat: &PackagePattern) -> i8 {
+    match pat {
+        PackagePattern::Exact(atom) => {
+            let op_val = match atom.op {
+                Some(VerOp::Eq) => 6,
+                Some(VerOp::Tilde) => 5,
+                Some(VerOp::EqGlob) => 4,
+                Some(VerOp::Lt | VerOp::Le | VerOp::Ge | VerOp::Gt) => 2,
+                None => 1,
+            };
+            if atom.slot.is_some() {
+                op_val.max(3)
+            } else {
+                op_val
+            }
+        }
+        PackagePattern::Wildcard {
+            version_substring,
+            slot,
+            ..
+        } => {
+            if version_substring.is_some() {
+                0
+            } else if slot.is_some() {
+                -1
+            } else {
+                -2
+            }
+        }
+    }
+}
+
+/// Secondary specificity rank among wildcard patterns at equal tier:
+/// `*/*` (0) < `dev-*/*` (1) < `dev-libs/*` (2) < `dev-libs/foo*` (3).
+fn wildcard_specificity(pat: &PackagePattern) -> u8 {
+    match pat {
+        PackagePattern::Exact(_) => 4,
+        PackagePattern::Wildcard {
+            category, package, ..
+        } => {
+            let seg = |s: &str| -> u8 {
+                if s == "*" {
+                    0
+                } else if s.contains('*') {
+                    1
+                } else {
+                    2
+                }
+            };
+            seg(category) + seg(package)
+        }
+    }
+}
+
+fn pattern_has_repo(pat: &PackagePattern) -> bool {
+    match pat {
+        PackagePattern::Exact(a) => a.repo.is_some(),
+        PackagePattern::Wildcard { repo, .. } => repo.is_some(),
+    }
+}
+
+fn pattern_has_slot(pat: &PackagePattern) -> bool {
+    match pat {
+        PackagePattern::Exact(a) => a.slot.is_some(),
+        PackagePattern::Wildcard { slot, .. } => slot.is_some(),
+    }
+}
+
+/// For tier-2 unslotted range atoms (`>`, `<`, `>=`, `<=`), returns `Some(Greater)`
+/// when `cand_ver` is strictly closer to `pkg_ver` than `best_ver`, `Some(Less)`
+/// when `best_ver` is strictly closer, and `None` when equal or incomparable
+/// (`pkg_ver` strictly between `best_ver` and `cand_ver`).
+fn cmp_range_closeness(
+    cand_ver: &Version,
+    best_ver: &Version,
+    pkg_ver: &Version,
+) -> Option<Ordering> {
+    if cand_ver == best_ver {
+        return None;
+    }
+    if best_ver == pkg_ver {
+        return Some(Ordering::Less);
+    }
+    if cand_ver == pkg_ver {
+        return Some(Ordering::Greater);
+    }
+    let cand_lt = cand_ver < pkg_ver;
+    let best_lt = best_ver < pkg_ver;
+    match (cand_lt, best_lt) {
+        // Both below `pkg_ver`: larger version is closer.
+        (true, true) => Some(cand_ver.cmp(best_ver)),
+        // Both above `pkg_ver`: smaller version is closer.
+        (false, false) => Some(best_ver.cmp(cand_ver)),
+        // `pkg_ver` lies strictly between them: fall back to tie-breakers.
+        _ => None,
+    }
+}
+
+fn is_more_specific<T>(cand: &IndexedRule<T>, best: &IndexedRule<T>, pkg_ver: &Version) -> bool {
+    let ct = specificity_tier(&cand.pattern);
+    let bt = specificity_tier(&best.pattern);
+    if ct != bt {
+        return ct > bt;
+    }
+    if ct == 2
+        && let (PackagePattern::Exact(ca), PackagePattern::Exact(ba)) =
+            (&cand.pattern, &best.pattern)
+        && let (Some(cv), Some(bv)) = (&ca.version, &ba.version)
+        && let Some(ord) = cmp_range_closeness(cv, bv, pkg_ver)
+    {
+        return ord == Ordering::Greater;
+    }
+    let cw = wildcard_specificity(&cand.pattern);
+    let bw = wildcard_specificity(&best.pattern);
+    if cw != bw {
+        return cw > bw;
+    }
+    let cr = pattern_has_repo(&cand.pattern);
+    let br = pattern_has_repo(&best.pattern);
+    if cr != br {
+        return cr;
+    }
+    let cs = pattern_has_slot(&cand.pattern);
+    let bs = pattern_has_slot(&best.pattern);
+    if cs != bs {
+        return cs;
+    }
+    // Equal specificity: later rule (`higher seq`) wins, so select it first
+    // before `ordered_desc.reverse()` places it last.
+    cand.seq > best.seq
+}
+
+/// Strips `::repo` from a raw package atom string while preserving any trailing
+/// `[use]` constraint (matching Portage `stack_lists(..., ignore_repo=True)`).
+pub(super) fn strip_repo_suffix(atom: &str) -> String {
+    if let Some((before, after)) = atom.split_once("::") {
+        if let Some(bracket) = after.find('[') {
+            format!("{before}{}", &after[bracket..])
+        } else {
+            before.to_owned()
+        }
+    } else {
+        atom.to_owned()
+    }
+}
+
+/// Appends `::repo` to `atom` when no repository qualifier is already present
+/// (matching Portage `portage.util.append_repo`).
+pub(super) fn append_repo_if_missing(atom: &str, repo: &str) -> String {
+    if atom.contains("::") || repo.is_empty() {
+        return atom.to_owned();
+    }
+    if let Some(bracket) = atom.find('[') {
+        format!("{}::{repo}{}", &atom[..bracket], &atom[bracket..])
+    } else {
+        format!("{atom}::{repo}")
+    }
+}
+
+/// Incrementally stacks atom lists (`-*` clears; `-atom` cancels exact atom
+/// entries, matching repo-qualified atoms when `ignore_repo` is `true` and the
+/// removal lacks `::repo`), matching Portage `portage.util.stack_lists`.
+pub(super) fn stack_atom_lists(lists: &[&[String]], ignore_repo: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for list in lists {
+        for raw in *list {
+            if raw == "-*" {
+                out.clear();
+            } else if let Some(neg) = raw.strip_prefix('-') {
+                if ignore_repo && !neg.contains("::") {
+                    out.retain(|existing| strip_repo_suffix(existing) != neg);
+                } else {
+                    out.retain(|existing| existing != neg);
+                }
+            } else if !out.iter().any(|existing| existing == raw) {
+                out.push(raw.clone());
+            }
+        }
+    }
+    out
 }
 
 /// One cascading `use.{mask|force}` + `package.use.{mask|force}` + stable pair.
@@ -127,11 +326,10 @@ pub(super) struct UseModifiers {
 #[derive(Debug, Default)]
 pub(super) struct RepoUseTables {
     pub(super) mods: UseModifiers,
+    pub(super) make_defaults: BTreeMap<String, String>,
     pub(super) use_stable: Vec<String>,
     pub(super) package_use: RuleTable<Vec<String>>,
     pub(super) package_use_stable: RuleTable<Vec<String>>,
-    pub(super) package_mask: RuleTable<MaskEntry>,
-    pub(super) package_unmask: RuleTable<String>,
 }
 
 pub(super) fn calc_profile_iuse_effective(config: &PortageConfig) -> BTreeSet<String> {
@@ -171,20 +369,10 @@ pub(super) fn insert_pair_rules(
     }
 }
 
-pub(super) fn insert_mask_rules(table: &mut RuleTable<MaskEntry>, rules: &[String]) {
+pub(super) fn insert_atom_rules(table: &mut RuleTable<String>, rules: &[String]) {
     for raw in rules {
-        let (negated, atom_str) = match raw.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, raw.as_str()),
-        };
-        if let Ok(pat) = atom_str.parse::<PackagePattern>() {
-            table.push(
-                pat,
-                MaskEntry {
-                    negated,
-                    raw: atom_str.to_owned(),
-                },
-            );
+        if let Ok(pat) = raw.parse::<PackagePattern>() {
+            table.push(pat, raw.clone());
         }
     }
 }

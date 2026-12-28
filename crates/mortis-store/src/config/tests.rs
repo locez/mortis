@@ -244,9 +244,18 @@ fn host_env_forwards_merge_vars_and_make_globals_falls_back() {
         ("COLLISION_IGNORE", "/lib/modules/*"),
         ("PORTAGE_XATTR_EXCLUDE", "security.evm"),
         ("NOCONFMEM", "1"),
-        ("UNRELATED_VAR", "ignored"),
+        ("INPUT_DEVICES", "libinput synaptics"),
+        ("LLVM_TARGETS", "X86 AMDGPU"),
+        ("GRUB_PLATFORMS", "efi-64"),
+        ("PATH", "/usr/bin"),
+        ("HOME", "/home/user"),
+        ("XDG_SESSION_TYPE", "wayland"),
+        ("PF", "spoofed-1.0"),
+        ("PORTAGE_CONFIGROOT", "/spoofed"),
+        ("lowercase_var", "ignored"),
     ]);
-    let opts = LoadOptions::default().with_env_lookup(|k| env.get(k).map(|v| (*v).to_owned()));
+    let opts = LoadOptions::default()
+        .with_env_pairs(env.iter().map(|(&k, &v)| (k.to_owned(), v.to_owned())));
     for key in [
         "INSTALL_MASK",
         "PORTAGE_TMPDIR",
@@ -255,10 +264,25 @@ fn host_env_forwards_merge_vars_and_make_globals_falls_back() {
         "COLLISION_IGNORE",
         "PORTAGE_XATTR_EXCLUDE",
         "NOCONFMEM",
+        "INPUT_DEVICES",
+        "LLVM_TARGETS",
+        "GRUB_PLATFORMS",
     ] {
         assert_eq!(opts.env_overrides[key], env[key]);
     }
-    assert!(!opts.env_overrides.contains_key("UNRELATED_VAR"));
+    for blocked in [
+        "PATH",
+        "HOME",
+        "XDG_SESSION_TYPE",
+        "PF",
+        "PORTAGE_CONFIGROOT",
+        "lowercase_var",
+    ] {
+        assert!(
+            !opts.env_overrides.contains_key(blocked),
+            "{blocked} must be filtered"
+        );
+    }
 
     let tmp = TempRoot::new("globals-fallback");
     let fallback = tmp.0.join("host/make.globals");
@@ -311,13 +335,22 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
     // 1. No local repos.conf anywhere under config_root (stage3 --config-root case):
     //    inherits [gentoo] from host fallback.
     let mut warnings = Vec::new();
-    let (main_repo, repos) =
-        load_repos_conf(&opts, &etc_portage, &host_repos_conf, false, &mut warnings).unwrap();
+    let loaded = load_repos_conf(
+        &opts,
+        &etc_portage,
+        &host_repos_conf,
+        "",
+        &opts.root,
+        None,
+        false,
+        &mut warnings,
+    )
+    .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(main_repo, "gentoo");
-    assert_eq!(repos.len(), 1);
-    assert_eq!(repos[0].name, "gentoo");
-    assert_eq!(repos[0].location, host_repo);
+    assert_eq!(loaded.main_repo, "gentoo");
+    assert_eq!(loaded.repos.len(), 1);
+    assert_eq!(loaded.repos[0].name, "gentoo");
+    assert_eq!(loaded.repos[0].location, host_repo);
 
     // 2. Overlay-only etc/portage/repos.conf merges on top of host fallback [gentoo].
     tmp.write(
@@ -327,8 +360,18 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
             overlay_repo.display()
         ),
     );
-    let (_, merged) =
-        load_repos_conf(&opts, &etc_portage, &host_repos_conf, false, &mut warnings).unwrap();
+    let merged = load_repos_conf(
+        &opts,
+        &etc_portage,
+        &host_repos_conf,
+        "",
+        &opts.root,
+        None,
+        false,
+        &mut warnings,
+    )
+    .unwrap()
+    .repos;
     assert_eq!(
         merged.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
         ["gentoo", "overlay"]
@@ -365,11 +408,21 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         "isolated/usr/share/portage/config/binrepos.conf",
         "[DEFAULT]\nverify-signature = false\n",
     );
-    let (local_main, local_repos) =
-        load_repos_conf(&opts, &etc_portage, &host_repos_conf, false, &mut warnings).unwrap();
-    assert_eq!(local_main, "synth");
+    let local_loaded = load_repos_conf(
+        &opts,
+        &etc_portage,
+        &host_repos_conf,
+        "",
+        &opts.root,
+        None,
+        false,
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(local_loaded.main_repo, "synth");
     assert_eq!(
-        local_repos
+        local_loaded
+            .repos
             .iter()
             .map(|r| r.name.as_str())
             .collect::<Vec<_>>(),
@@ -403,17 +456,21 @@ fn repos_and_binrepos_fall_back_to_host_global_config() {
         root: tmp.0.clone(),
         ..Default::default()
     };
-    let (custom_main, custom_repos) = load_repos_conf(
+    let custom_loaded = load_repos_conf(
         &custom_opts,
         &custom_etc,
         &host_repos_conf,
+        "",
+        &custom_opts.root,
+        None,
         false,
         &mut warnings,
     )
     .unwrap();
-    assert_eq!(custom_main, "synth");
+    assert_eq!(custom_loaded.main_repo, "synth");
     assert_eq!(
-        custom_repos
+        custom_loaded
+            .repos
             .iter()
             .map(|r| r.name.as_str())
             .collect::<Vec<_>>(),
@@ -807,7 +864,7 @@ fn eprefix_env_overrides_and_portage_repositories_unification() {
         root: tmp.0.clone(),
         ..Default::default()
     }
-    .with_env_lookup(|k| env.get(k).map(|v| (*v).to_owned()));
+    .with_env_pairs(env.iter().map(|(&k, &v)| (k.to_owned(), v.to_owned())));
     assert_eq!(opts.env_overrides["PYTHON_TARGETS"], "python3_13");
     assert_eq!(opts.env_overrides["VIDEO_CARDS"], "amdgpu");
     assert_eq!(opts.env_overrides["CPU_FLAGS_X86"], "avx2");

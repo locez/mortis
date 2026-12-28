@@ -1,16 +1,17 @@
 //! Disk scanners and `KEY=VALUE` parsers for `metadata/md5-cache` and
 //! `/var/cache/edb/dep` overlay trees.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use mortis_pms::{Cpv, Slot, parse_iuse, parse_keywords};
 
 use crate::StoreError;
-use crate::config::{RepoConfig, join_under};
+use crate::config::{PortageConfig, RepoConfig, join_under};
 use crate::digest::HashAlgo;
 
 use super::{RepoPkg, UncachedEbuild};
@@ -20,12 +21,14 @@ const NON_CATEGORY_DIRS: [&str; 5] = ["metadata", "profiles", "eclass", "license
 pub(super) enum ScanMode {
     /// Fast path: `<repo>/metadata/md5-cache/<cat>/<pf>` (zero `.ebuild` walks).
     Md5Cache { cat_cache_dir: PathBuf },
-    /// Overlay path without `metadata/md5-cache`: walk `<repo>/<cat>/<pn>/<pf>.ebuild`
-    /// and check `/var/cache/edb/dep` freshness (`_md5_` + `_eclasses_` or mtime fallback).
+    /// Validated tree walk: `<repo>/<cat>/<pn>/<pf>.ebuild`, checking
+    /// `/var/cache/edb/dep` and optional pre-generated `metadata/md5-cache`
+    /// with `_md5_` + `_eclasses_` (or mtime fallback) freshness verification.
     OverlayTree {
         repo_location: PathBuf,
         cat_dir: PathBuf,
         dep_cache_roots: Vec<PathBuf>,
+        pregen_md5_cache: Option<PathBuf>,
         eclass_dirs: Vec<PathBuf>,
     },
 }
@@ -50,37 +53,170 @@ pub(super) enum RepoCacheRoot {
     Md5Cache(PathBuf),
     DepCache {
         roots: Vec<PathBuf>,
+        pregen_md5_cache: Option<PathBuf>,
         eclass_dirs: Vec<PathBuf>,
     },
 }
 
-/// Resolves the ordered list of `eclass/` directories for `repo` and its
-/// transitive `masters` (highest precedence first: `repo/eclass`, then
-/// masters in reverse declaration order so later masters override earlier ones).
-pub(super) fn resolve_eclass_dirs(repo: &RepoConfig, all_repos: &[RepoConfig]) -> Vec<PathBuf> {
-    fn visit(
-        repo: &RepoConfig,
-        all_repos: &[RepoConfig],
-        visited: &mut HashSet<String>,
-        out: &mut Vec<PathBuf>,
-    ) {
-        if !visited.insert(repo.name.clone()) {
-            return;
-        }
-        let dir = repo.location.join("eclass");
-        if dir.is_dir() && !out.contains(&dir) {
-            out.push(dir);
-        }
-        for master_name in repo.masters.iter().rev() {
-            if let Some(master) = all_repos.iter().find(|r| &r.name == master_name) {
-                visit(master, all_repos, visited, out);
+/// Returns `true` when `repo`'s `cache-formats` permits reading `md5-dict`
+/// (`metadata/md5-cache`).
+pub(super) fn md5_dict_allowed(repo: &RepoConfig) -> bool {
+    repo.cache_formats.is_empty() || repo.cache_formats.iter().any(|f| f == "md5-dict")
+}
+
+/// Returns `<repo>/metadata/md5-cache` when `md5-dict` is allowed and the
+/// directory exists on disk.
+pub(super) fn pregen_md5_cache_dir(repo: &RepoConfig) -> Option<PathBuf> {
+    if !md5_dict_allowed(repo) {
+        return None;
+    }
+    let dir = repo.location.join("metadata/md5-cache");
+    dir.is_dir().then_some(dir)
+}
+
+fn cat_has_ebuild(cat_dir: &Path) -> bool {
+    let Ok(pkgs) = list_subdirs(cat_dir, false) else {
+        return false;
+    };
+    for (_, pkg_dir) in pkgs {
+        let Ok(rd) = fs::read_dir(&pkg_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| !n.starts_with('.') && n.ends_with(".ebuild"))
+                && is_entry_file(&entry)
+            {
+                return true;
             }
         }
     }
+    false
+}
 
-    let mut visited = HashSet::new();
+fn dep_cache_newer_than(dep_roots: &[PathBuf], ref_mtime: Option<SystemTime>) -> bool {
+    for root in dep_roots {
+        let Ok(rd) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut has_entries = false;
+        let mut newest = fs::metadata(root).and_then(|m| m.modified()).ok();
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|n| n.starts_with('.')) {
+                continue;
+            }
+            has_entries = true;
+            if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
+                newest = Some(match newest {
+                    Some(cur) if cur >= m => cur,
+                    _ => m,
+                });
+            }
+        }
+        if !has_entries {
+            continue;
+        }
+        match (newest, ref_mtime) {
+            (_, None) => return true,
+            (Some(dep_t), Some(ts_t)) if dep_t > ts_t => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Decides whether `repo` can safely use the fast snapshot / `md5-cache`-only
+/// path without walking `.ebuild` files.
+///
+/// Preserves the fast snapshot path for:
+/// - synthetic `md5-cache`-only repos with zero on-disk `.ebuild` files, and
+/// - clean non-volatile main repositories (`::gentoo`) without
+///   `eclass-overrides`, missing `md5-cache` categories, or newer
+///   `/var/cache/edb/dep` overrides.
+///
+/// Overlays, volatile repositories, repositories with `eclass-overrides`, and
+/// repositories with partial/stale `md5-cache` or disallowed `cache-formats`
+/// walk `.ebuild` files via [`ScanMode::OverlayTree`] and validate `_md5_` +
+/// `_eclasses_` against `/var/cache/edb/dep` and `metadata/md5-cache`.
+pub(super) fn use_fast_md5_cache(config: &PortageConfig, repo: &RepoConfig) -> bool {
+    let Some(md5_cache) = pregen_md5_cache_dir(repo) else {
+        return false;
+    };
+    let Ok(repo_cats) = list_subdirs(&repo.location, true) else {
+        return true;
+    };
+    if repo_cats.is_empty() {
+        return true;
+    }
+
+    let is_clean_main = repo.volatile != Some(true)
+        && repo.eclass_overrides.is_empty()
+        && (repo.name == config.main_repo || repo.priority < 0);
+    if !is_clean_main {
+        return !repo_cats.iter().any(|(_, dir)| cat_has_ebuild(dir));
+    }
+
+    // Partial `md5-cache`: any on-disk category with ebuilds absent from `md5-cache`
+    // forces `.ebuild` walk + freshness validation.
+    for (cat, dir) in &repo_cats {
+        if !md5_cache.join(cat).is_dir() && cat_has_ebuild(dir) {
+            return false;
+        }
+    }
+
+    // If `/var/cache/edb/dep/<repo>` was updated more recently than
+    // `metadata/timestamp.chk` (or `timestamp.chk` is absent), walk `.ebuild`s
+    // so fresh dep-cache entries override stale `md5-cache` entries.
+    let dep_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+    if !dep_roots.is_empty() && repo_cats.iter().any(|(_, dir)| cat_has_ebuild(dir)) {
+        let ts_mtime = fs::metadata(repo.location.join("metadata/timestamp.chk"))
+            .and_then(|m| m.modified())
+            .ok();
+        if dep_cache_newer_than(&dep_roots, ts_mtime) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn find_repo_by_name<'a>(all_repos: &'a [RepoConfig], name: &str) -> Option<&'a RepoConfig> {
+    all_repos
+        .iter()
+        .find(|r| r.name == name || r.aliases.iter().any(|a| a == name))
+}
+
+/// Resolves the ordered list of `eclass/` directories for `repo` matching
+/// Portage `RepoConfigLoader` (`repository/config.py:1249-1296`):
+/// direct `masters` only (non-transitive), then `repo` itself (unless already
+/// listed in `masters`), then `eclass-overrides` — reversed so highest
+/// precedence (`eclass-overrides` -> `repo` -> direct `masters`) is searched first.
+pub(super) fn resolve_eclass_dirs(repo: &RepoConfig, all_repos: &[RepoConfig]) -> Vec<PathBuf> {
+    let mut locations: Vec<&Path> = Vec::new();
+    for master_name in &repo.masters {
+        if let Some(master) = find_repo_by_name(all_repos, master_name) {
+            locations.push(master.location.as_path());
+        }
+    }
+    if !locations.contains(&repo.location.as_path()) {
+        locations.push(repo.location.as_path());
+    }
+    for override_name in &repo.eclass_overrides {
+        if let Some(ov) = find_repo_by_name(all_repos, override_name) {
+            locations.push(ov.location.as_path());
+        }
+    }
+
     let mut out = Vec::new();
-    visit(repo, all_repos, &mut visited, &mut out);
+    for loc in locations.into_iter().rev() {
+        let dir = loc.join("eclass");
+        if dir.is_dir() && !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
     out
 }
 
@@ -145,7 +281,11 @@ pub(super) fn lookup_vdb_query(
             let bytes = fs::read(dir.join(&cpv.category).join(&pf)).ok()?;
             parse_md5_cache_entry(cpv, repo_name, &String::from_utf8_lossy(&bytes)).ok()
         }
-        RepoCacheRoot::DepCache { roots, eclass_dirs } => {
+        RepoCacheRoot::DepCache {
+            roots,
+            pregen_md5_cache,
+            eclass_dirs,
+        } => {
             let ebuild = repo
                 .location
                 .join(&cpv.category)
@@ -154,21 +294,24 @@ pub(super) fn lookup_vdb_query(
             if !ebuild.is_file() {
                 return None;
             }
-            let (cache_path, bytes) = roots.iter().find_map(|r| {
-                let p = r.join(&cpv.category).join(&pf);
-                fs::read(&p).ok().map(|b| (p, b))
-            })?;
-            let text = String::from_utf8_lossy(&bytes);
-            is_cache_fresh(&cache_path, &text, &ebuild, eclass_dirs, |name| {
-                lookup_eclass_md5(
-                    eclass_md5_cache,
-                    (repo_name.to_owned(), name.to_owned()),
-                    name,
-                    eclass_dirs,
-                )
-            })
-            .then(|| parse_md5_cache_entry(cpv, repo_name, &text).ok())
-            .flatten()
+            for root in roots.iter().chain(pregen_md5_cache.iter()) {
+                let cache_path = root.join(&cpv.category).join(&pf);
+                let Ok(bytes) = fs::read(&cache_path) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&bytes);
+                if is_cache_fresh(&cache_path, &text, &ebuild, eclass_dirs, |name| {
+                    lookup_eclass_md5(
+                        eclass_md5_cache,
+                        (repo_name.to_owned(), name.to_owned()),
+                        name,
+                        eclass_dirs,
+                    )
+                }) {
+                    return parse_md5_cache_entry(cpv, repo_name, &text).ok();
+                }
+            }
+            None
         }
     }
 }
@@ -245,6 +388,7 @@ fn scan_category(
             repo_location,
             cat_dir,
             dep_cache_roots,
+            pregen_md5_cache,
             eclass_dirs,
         } => {
             let (pkgs, uncached, warns) = scan_overlay_category(
@@ -252,6 +396,7 @@ fn scan_category(
                 repo_location,
                 cat_dir,
                 dep_cache_roots,
+                pregen_md5_cache.as_deref(),
                 eclass_dirs,
                 eclass_md5_cache,
             );
@@ -309,6 +454,7 @@ fn scan_overlay_category(
     repo_location: &Path,
     cat_dir: &Path,
     dep_cache_roots: &[PathBuf],
+    pregen_md5_cache: Option<&Path>,
     eclass_dirs: &[PathBuf],
     eclass_md5_cache: &mut HashMap<(usize, String), Option<String>>,
 ) -> (Vec<RepoPkg>, Vec<UncachedEbuild>, Vec<String>) {
@@ -344,16 +490,18 @@ fn scan_overlay_category(
             if cpv.package != pn {
                 continue;
             }
-            let cache_path = dep_cache_roots
+            let repo_order = job.repo_order;
+            let mut loaded_fresh = false;
+            for cache_root in dep_cache_roots
                 .iter()
-                .map(|root| root.join(&job.category).join(&pf))
-                .find(|p| p.is_file());
-
-            if let Some(cache_path) = cache_path
-                && let Ok(cache_bytes) = fs::read(&cache_path)
+                .map(PathBuf::as_path)
+                .chain(pregen_md5_cache)
             {
+                let cache_path = cache_root.join(&job.category).join(&pf);
+                let Ok(cache_bytes) = fs::read(&cache_path) else {
+                    continue;
+                };
                 let text = String::from_utf8_lossy(&cache_bytes);
-                let repo_order = job.repo_order;
                 if is_cache_fresh(&cache_path, &text, &ebuild_path, eclass_dirs, |name| {
                     lookup_eclass_md5(
                         eclass_md5_cache,
@@ -368,8 +516,12 @@ fn scan_overlay_category(
                             warnings.push(format!("skipping {}: {reason}", cache_path.display()));
                         }
                     }
-                    continue;
+                    loaded_fresh = true;
+                    break;
                 }
+            }
+            if loaded_fresh {
+                continue;
             }
 
             uncached.push(UncachedEbuild {

@@ -9,15 +9,61 @@ use crate::StoreError;
 use crate::digest::HashAlgo;
 
 use super::parse::{merge_ini, parse_kv_file, read_lossy, split_quoted_tokens, walk_config_files};
+use super::profile::stack_incremental;
 use super::{BinrepoConfig, LoadOptions, RepoConfig, join_under, resolve_global_config};
 
+fn with_trailing_slash(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if s.ends_with('/') {
+        s.into_owned()
+    } else {
+        format!("{s}/")
+    }
+}
+
+/// Shared `%(ROOT)s` / `%(EROOT)s` / `%(EPREFIX)s` / `%(PORTAGE_CONFIGROOT)s`
+/// interpolation matching Portage `SafeConfigParser(defaults=...)` (where
+/// `ROOT`, `EROOT`, and `PORTAGE_CONFIGROOT` carry a trailing `/` so both
+/// `%(PORTAGE_CONFIGROOT)setc/...` and `%(EROOT)s/custom` resolve cleanly).
+pub(super) fn interp_portage_vars(
+    val: &str,
+    root: &Path,
+    eroot: &Path,
+    eprefix: &str,
+    config_root: &Path,
+) -> String {
+    if !val.contains("%(") {
+        return val.to_owned();
+    }
+    let root_s = with_trailing_slash(root);
+    let eroot_s = with_trailing_slash(eroot);
+    let cfg_s = with_trailing_slash(config_root);
+    val.replace("%(ROOT)s/", &root_s)
+        .replace("%(ROOT)s", &root_s)
+        .replace("%(EROOT)s/", &eroot_s)
+        .replace("%(EROOT)s", &eroot_s)
+        .replace("%(PORTAGE_CONFIGROOT)s/", &cfg_s)
+        .replace("%(PORTAGE_CONFIGROOT)s", &cfg_s)
+        .replace("%(EPREFIX)s", eprefix)
+}
+
+pub(super) struct LoadedRepos {
+    pub(super) main_repo: String,
+    pub(super) repos: Vec<RepoConfig>,
+    pub(super) explicit_rsync_opts: BTreeSet<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn load_repos_conf(
     opts: &LoadOptions,
     etc_portage: &Path,
     host_fallback: &Path,
+    eprefix: &str,
+    eroot: &Path,
+    portage_rsync_extra_opts: Option<&str>,
     include_missing: bool,
     warnings: &mut Vec<String>,
-) -> Result<(String, Vec<RepoConfig>), StoreError> {
+) -> Result<LoadedRepos, StoreError> {
     let mut ini = BTreeMap::new();
     if let Some(env_repos) = opts
         .env_overrides
@@ -60,7 +106,14 @@ pub(super) fn load_repos_conf(
             ini.entry(section).or_default().extend(map);
         }
     }
-    let defaults = ini.remove("DEFAULT").unwrap_or_default();
+
+    let interp = |s: &str| interp_portage_vars(s, &opts.root, eroot, eprefix, &opts.config_root);
+    let mut defaults = ini.remove("DEFAULT").unwrap_or_default();
+    if let Some(extra) = portage_rsync_extra_opts.filter(|s| !s.trim().is_empty()) {
+        defaults
+            .entry("sync-rsync-extra-opts".to_owned())
+            .or_insert_with(|| extra.to_owned());
+    }
     let main_repo = defaults
         .get("main-repo")
         .cloned()
@@ -73,55 +126,120 @@ pub(super) fn load_repos_conf(
         .map(|(k, v)| (k.as_str(), v))
         .collect();
 
-    let mut repos_by_name: BTreeMap<String, RepoConfig> = BTreeMap::new();
+    let mut repos_by_name: BTreeMap<String, BuiltRepo> = BTreeMap::new();
     for (section, map) in ini {
         let location = if let Some(ov) = overrides.get(section.as_str()) {
             (*ov).clone()
-        } else if let Some(loc) = map.get("location").filter(|s| !s.is_empty()) {
-            PathBuf::from(loc)
+        } else if let Some(loc) = map.get("location").filter(|s| !s.trim().is_empty()) {
+            PathBuf::from(interp(loc.trim()))
         } else {
             continue;
         };
-        let mut repo = build_repo_config(&section, location, &map, &defaults, &main_repo, warnings);
-        if !repo.location.is_dir() {
+        let mut built = build_repo_config(&section, location, &map, &defaults, &interp, warnings);
+        if !built.repo.location.is_dir() {
             if !include_missing {
                 warnings.push(format!(
                     "repository '{}' location does not exist: {}",
-                    repo.name,
-                    repo.location.display()
+                    built.repo.name,
+                    built.repo.location.display()
                 ));
                 continue;
             }
-        } else if let Some(layout_name) = read_repo_name(&repo.location)
-            && layout_name != repo.name
-            && !overrides.contains_key(section.as_str())
-        {
-            repo.name = layout_name;
+        } else if !overrides.contains_key(section.as_str()) {
+            let disk_name = built
+                .layout_repo_name
+                .clone()
+                .or_else(|| read_repo_name(&built.repo.location));
+            if let Some(disk_name) = disk_name
+                && disk_name != built.repo.name
+            {
+                built.repo.name = disk_name;
+            }
         }
-        repos_by_name.insert(repo.name.clone(), repo);
+        repos_by_name.insert(built.repo.name.clone(), built);
     }
 
     for (name, loc) in &opts.repo_overrides {
         if !repos_by_name.contains_key(name) {
-            let repo = build_repo_config(
+            let built = build_repo_config(
                 name,
                 loc.clone(),
                 &BTreeMap::new(),
                 &defaults,
-                &main_repo,
+                &interp,
                 warnings,
             );
-            repos_by_name.insert(name.clone(), repo);
+            repos_by_name.insert(name.clone(), built);
         }
     }
 
-    let mut repos: Vec<RepoConfig> = repos_by_name.into_values().collect();
+    let mut alias_to_canon: BTreeMap<String, String> = BTreeMap::new();
+    for (canon, built) in &repos_by_name {
+        alias_to_canon.insert(canon.clone(), canon.clone());
+        for alias in &built.repo.aliases {
+            alias_to_canon
+                .entry(alias.clone())
+                .or_insert_with(|| canon.clone());
+        }
+    }
+    let main_repo = alias_to_canon.get(&main_repo).cloned().unwrap_or(main_repo);
+    let has_main = repos_by_name.contains_key(&main_repo);
+    let mut explicit_rsync_opts = BTreeSet::new();
+    let mut repos: Vec<RepoConfig> = repos_by_name
+        .into_values()
+        .map(|mut built| {
+            if built.has_rsync_extra_opt {
+                explicit_rsync_opts.insert(built.repo.name.clone());
+            }
+            // Assign default priority AFTER final `repo.name` resolution
+            // (Portage `repository/config.py:1180-1182`).
+            if built.explicit_priority.is_none() {
+                built.repo.priority = if built.repo.name == main_repo {
+                    -1000
+                } else {
+                    0
+                };
+            }
+            // Per Portage `repository/config.py:1239-1245`, unset `masters`
+            // defaults to `[main_repo]` for non-main repos; explicit empty
+            // `masters =` stays empty `[]`.
+            if !built.masters_explicit && has_main && built.repo.name != main_repo {
+                built.repo.masters = vec![main_repo.clone()];
+            } else {
+                built.repo.masters = built
+                    .repo
+                    .masters
+                    .into_iter()
+                    .map(|m| alias_to_canon.get(&m).cloned().unwrap_or(m))
+                    .collect();
+            }
+            built.repo.eclass_overrides = built
+                .repo
+                .eclass_overrides
+                .into_iter()
+                .map(|r| alias_to_canon.get(&r).cloned().unwrap_or(r))
+                .collect();
+            built.repo
+        })
+        .collect();
     repos.sort_by(|a, b| {
         a.priority
             .cmp(&b.priority)
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok((main_repo, repos))
+    Ok(LoadedRepos {
+        main_repo,
+        repos,
+        explicit_rsync_opts,
+    })
+}
+
+struct BuiltRepo {
+    repo: RepoConfig,
+    explicit_priority: Option<i32>,
+    masters_explicit: bool,
+    layout_repo_name: Option<String>,
+    has_rsync_extra_opt: bool,
 }
 
 fn get_ini_opt<'a>(
@@ -129,8 +247,12 @@ fn get_ini_opt<'a>(
     defaults: &'a BTreeMap<String, String>,
     key: &str,
 ) -> Option<&'a str> {
-    ini.get(key)
-        .or_else(|| defaults.get(key))
+    if let Some(v) = ini.get(key) {
+        let trimmed = v.trim();
+        return (!trimmed.is_empty()).then_some(trimmed);
+    }
+    defaults
+        .get(key)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
 }
@@ -168,22 +290,57 @@ fn build_repo_config(
     location: PathBuf,
     ini: &BTreeMap<String, String>,
     defaults: &BTreeMap<String, String>,
-    main_repo: &str,
+    interp: &impl Fn(&str) -> String,
     warnings: &mut Vec<String>,
-) -> RepoConfig {
+) -> BuiltRepo {
     let layout = fs::read_to_string(location.join("metadata/layout.conf"))
         .map(|s| parse_kv_file(&s))
         .unwrap_or_default();
-    let default_prio = if name == main_repo { -1000 } else { 0 };
-    let priority = ini
-        .get("priority")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_prio);
-    let masters = ini
+    let explicit_priority = get_ini_opt(ini, defaults, "priority").and_then(|s| s.parse().ok());
+    let priority = explicit_priority.unwrap_or(0);
+
+    // Preserve explicit empty `masters =` (Some([])) vs unset (None -> defaults to [main_repo]).
+    let raw_masters = ini
         .get("masters")
-        .or_else(|| layout.get("masters"))
+        .or_else(|| defaults.get("masters"))
+        .or_else(|| layout.get("masters"));
+    let masters_explicit = raw_masters.is_some();
+    let masters = raw_masters
         .map(|s| s.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
+
+    let eclass_overrides = get_ini_opt(ini, defaults, "eclass-overrides")
+        .map(|s| s.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+
+    let mut alias_tokens: Vec<String> = Vec::new();
+    if let Some(la) = layout.get("aliases") {
+        alias_tokens.extend(la.split_whitespace().map(str::to_owned));
+    }
+    if let Some(ra) = get_ini_opt(ini, defaults, "aliases") {
+        alias_tokens.extend(ra.split_whitespace().map(str::to_owned));
+    }
+    let aliases = if alias_tokens.is_empty() {
+        Vec::new()
+    } else {
+        stack_incremental(&alias_tokens)
+    };
+
+    let layout_repo_name = layout
+        .get("repo-name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let cache_formats = layout
+        .get("cache-formats")
+        .map(|s| {
+            s.split_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     let auto_sync = ini
         .get("auto-sync")
         .filter(|s| !s.trim().is_empty())
@@ -209,59 +366,91 @@ fn build_repo_config(
         .map(|s| s.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
     let sync_type = get_ini_opt(ini, defaults, "sync-type").map(str::to_owned);
-    let sync_uri = get_ini_opt(ini, defaults, "sync-uri").map(str::to_owned);
+    let sync_uri = get_ini_opt(ini, defaults, "sync-uri").map(interp);
     let clone_depth = get_ini_opt(ini, defaults, "clone-depth").and_then(|s| s.parse::<u32>().ok());
     let sync_depth = get_ini_opt(ini, defaults, "sync-depth")
         .and_then(|s| s.parse::<u32>().ok())
         .or(clone_depth);
     let sync_git_verify_commit_signature =
         get_ini_opt(ini, defaults, "sync-git-verify-commit-signature").and_then(parse_ini_bool);
-    let sync_openpgp_key_path =
-        get_ini_opt(ini, defaults, "sync-openpgp-key-path").map(PathBuf::from);
+    let sync_openpgp_key_path = get_ini_opt(ini, defaults, "sync-openpgp-key-path")
+        .map(interp)
+        .map(PathBuf::from);
     let sync_rsync_verify_metamanifest =
         get_ini_opt(ini, defaults, "sync-rsync-verify-metamanifest").and_then(parse_ini_bool);
+    let has_rsync_extra_opt =
+        ini.contains_key("sync-rsync-extra-opts") || defaults.contains_key("sync-rsync-extra-opts");
+    let rsync_extra_raw = get_ini_opt(ini, defaults, "sync-rsync-extra-opts").map(interp);
     let sync_rsync_extra_opts = parse_extra_opts(
         name,
         "sync-rsync-extra-opts",
-        get_ini_opt(ini, defaults, "sync-rsync-extra-opts"),
+        rsync_extra_raw.as_deref(),
         warnings,
     );
+    let git_clone_extra_raw = get_ini_opt(ini, defaults, "sync-git-clone-extra-opts").map(interp);
     let sync_git_clone_extra_opts = parse_extra_opts(
         name,
         "sync-git-clone-extra-opts",
-        get_ini_opt(ini, defaults, "sync-git-clone-extra-opts"),
+        git_clone_extra_raw.as_deref(),
         warnings,
     );
+    let git_pull_extra_raw = get_ini_opt(ini, defaults, "sync-git-pull-extra-opts").map(interp);
     let sync_git_pull_extra_opts = parse_extra_opts(
         name,
         "sync-git-pull-extra-opts",
-        get_ini_opt(ini, defaults, "sync-git-pull-extra-opts"),
+        git_pull_extra_raw.as_deref(),
         warnings,
     );
     let sync_user = get_ini_opt(ini, defaults, "sync-user").map(str::to_owned);
     let volatile = get_ini_opt(ini, defaults, "volatile").and_then(parse_ini_bool);
 
-    RepoConfig {
-        name: name.to_owned(),
-        location,
-        priority,
-        masters,
-        auto_sync,
-        profile_formats,
-        profile_eapi_when_unspecified,
-        eapis_banned,
-        sync_type,
-        sync_uri,
-        sync_depth,
-        clone_depth,
-        sync_git_verify_commit_signature,
-        sync_openpgp_key_path,
-        sync_rsync_verify_metamanifest,
-        sync_rsync_extra_opts,
-        sync_git_clone_extra_opts,
-        sync_git_pull_extra_opts,
-        sync_user,
-        volatile,
+    BuiltRepo {
+        repo: RepoConfig {
+            name: name.to_owned(),
+            location,
+            priority,
+            masters,
+            eclass_overrides,
+            aliases,
+            cache_formats,
+            auto_sync,
+            profile_formats,
+            profile_eapi_when_unspecified,
+            eapis_banned,
+            sync_type,
+            sync_uri,
+            sync_depth,
+            clone_depth,
+            sync_git_verify_commit_signature,
+            sync_openpgp_key_path,
+            sync_rsync_verify_metamanifest,
+            sync_rsync_extra_opts,
+            sync_git_clone_extra_opts,
+            sync_git_pull_extra_opts,
+            sync_user,
+            volatile,
+        },
+        explicit_priority,
+        masters_explicit,
+        layout_repo_name,
+        has_rsync_extra_opt,
+    }
+}
+
+pub(super) fn apply_portage_rsync_extra_opts(
+    repos: &mut [RepoConfig],
+    explicit_rsync_opts: &BTreeSet<String>,
+    raw_extra: Option<&str>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(raw) = raw_extra.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    for repo in repos {
+        if !explicit_rsync_opts.contains(&repo.name) && repo.sync_rsync_extra_opts.is_empty() {
+            repo.sync_rsync_extra_opts =
+                parse_extra_opts(&repo.name, "PORTAGE_RSYNC_EXTRA_OPTS", Some(raw), warnings);
+        }
     }
 }
 
@@ -296,15 +485,7 @@ pub(super) fn load_binrepos_conf(
         }
     }
     let defaults = ini.remove("DEFAULT").unwrap_or_default();
-    let root_str = opts.root.to_string_lossy();
-    let eroot_str = eroot.to_string_lossy();
-    let cfg_str = opts.config_root.to_string_lossy();
-    let interp = |v: &str| {
-        v.replace("%(ROOT)s", &root_str)
-            .replace("%(EROOT)s", &eroot_str)
-            .replace("%(EPREFIX)s", eprefix)
-            .replace("%(PORTAGE_CONFIGROOT)s", &cfg_str)
-    };
+    let interp = |v: &str| interp_portage_vars(v, &opts.root, eroot, eprefix, &opts.config_root);
     let opt_bool = |m: &BTreeMap<String, String>, key: &str| {
         m.get(key)
             .or_else(|| defaults.get(key))

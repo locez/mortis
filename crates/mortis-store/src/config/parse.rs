@@ -2,9 +2,10 @@
 //! INI `repos.conf`/`binrepos.conf`, Portage `grabfile` + recursive directory
 //! walker, and `/var/lib/portage/preserved_libs_registry` JSON).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::StoreError;
@@ -25,6 +26,170 @@ pub struct PreservedLib {
 pub(crate) const VCS_DIRS: [&str; 8] = [
     "CVS", "RCS", "SCCS", ".svn", ".git", ".hg", "_darcs", ".bzr",
 ];
+
+/// Portage internal/ebuild environment blacklist (`portage/package/ebuild/config.py`
+/// `config._env_blacklist`, excluding `EPREFIX` which `PortageConfig::load` resolves
+/// explicitly before applying).
+pub(crate) const ENV_BLACKLIST: &[&str] = &[
+    "_",
+    "A",
+    "AA",
+    "BDEPEND",
+    "BROOT",
+    "CATEGORY",
+    "DEPEND",
+    "DESCRIPTION",
+    "DOCS",
+    "EAPI",
+    "EBUILD_FORCE_TEST",
+    "EBUILD_PHASE",
+    "EBUILD_PHASE_FUNC",
+    "EBUILD_SKIP_MANIFEST",
+    "ED",
+    "EMERGE_FROM",
+    "EROOT",
+    "GREP_OPTIONS",
+    "HOMEPAGE",
+    "IDEPEND",
+    "INHERITED",
+    "IUSE",
+    "IUSE_EFFECTIVE",
+    "KEYWORDS",
+    "LICENSE",
+    "MERGE_TYPE",
+    "PDEPEND",
+    "PF",
+    "PKGUSE",
+    "PORTAGE_BACKGROUND",
+    "PORTAGE_BACKGROUND_UNMERGE",
+    "PORTAGE_BUILDDIR_LOCKED",
+    "PORTAGE_BUILT_USE",
+    "PORTAGE_CONFIGROOT",
+    "PORTAGE_EBUILD_EXIT_FD",
+    "PORTAGE_EXPLICIT_INHERIT",
+    "PORTAGE_INTERNAL_CALLER",
+    "PORTAGE_IPC_ALIVE_FD",
+    "PORTAGE_IUSE",
+    "PORTAGE_NONFATAL",
+    "PORTAGE_PIPE_FD",
+    "PORTAGE_REPO_NAME",
+    "PORTAGE_USE",
+    "PROPERTIES",
+    "RDEPEND",
+    "REPOSITORY",
+    "REQUIRED_USE",
+    "RESTRICT",
+    "ROOT",
+    "SANDBOX_LOG",
+    "SLOT",
+    "SRC_URI",
+];
+
+pub(crate) fn is_env_blacklisted(key: &str) -> bool {
+    ENV_BLACKLIST.contains(&key)
+}
+
+fn is_non_portage_host_env(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "ALL_PROXY",
+        "CI",
+        "COLORTERM",
+        "DISPLAY",
+        "EDITOR",
+        "FORCE_COLOR",
+        "GNUPGHOME",
+        "HOME",
+        "HOSTNAME",
+        "HOSTTYPE",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "INFODIR",
+        "INFOPATH",
+        "LANG",
+        "LOGNAME",
+        "LS_COLORS",
+        "MACHTYPE",
+        "MAIL",
+        "MAKEFLAGS",
+        "MANPATH",
+        "NO_COLOR",
+        "NO_PROXY",
+        "OLDPWD",
+        "OSTYPE",
+        "PAGER",
+        "PATH",
+        "PS1",
+        "PS2",
+        "PWD",
+        "PYTHONHOME",
+        "PYTHONIOENCODING",
+        "PYTHONPATH",
+        "PYTHONUNBUFFERED",
+        "PYTHON_COLORS",
+        "REQUESTS_CA_BUNDLE",
+        "SHELL",
+        "SHELLOPTS",
+        "SHLVL",
+        "TEMP",
+        "TERM",
+        "TMP",
+        "TMPDIR",
+        "TZ",
+        "USER",
+        "VIRTUAL_ENV",
+        "VISUAL",
+        "WAYLAND_DISPLAY",
+        "WINDOWID",
+    ];
+    const PREFIXES: &[&str] = &[
+        "ACTIONS_",
+        "ALSA_CONFIG_",
+        "BASH_",
+        "CARGO_",
+        "CLICOLOR",
+        "CONDA_",
+        "DBUS_",
+        "DESKTOP_",
+        "FISH_",
+        "GDK_",
+        "GITHUB_",
+        "GPG_",
+        "GTK_",
+        "HIST",
+        "KDE_",
+        "KWIN_",
+        "LC_",
+        "LESS",
+        "MORTIS_",
+        "MOZ_",
+        "PLASMA_",
+        "PROMPT_",
+        "QT_",
+        "RUNNER_",
+        "RUSTC",
+        "RUSTDOC",
+        "RUSTFLAGS",
+        "RUSTUP_",
+        "RUST_BACKTRACE",
+        "RUST_LOG",
+        "SDL_",
+        "SESSION_",
+        "SSH_",
+        "SSL_CERT_",
+        "SUDO_",
+        "TMUX",
+        "XDG_",
+        "ZSH_",
+    ];
+    EXACT.contains(&key) || PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+pub(crate) fn is_host_portage_var(key: &str) -> bool {
+    let mut b = key.bytes();
+    let valid_upper = b.next().is_some_and(|c| c.is_ascii_uppercase())
+        && b.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+    valid_upper && !is_env_blacklisted(key) && !is_non_portage_host_env(key)
+}
 
 /// Splits a quote-aware token string (`'...'`, `"..."` with `\"`/`\\`, and
 /// outside-quote backslash escapes) into arguments or paths without invoking a
@@ -129,10 +294,17 @@ pub(crate) fn walk_config_files(path: &Path) -> Result<Vec<PathBuf>, StoreError>
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
     let mut stack = vec![(path.to_path_buf(), true)];
     while let Some((cur, is_dir)) = stack.pop() {
         if !is_dir {
             out.push(cur);
+            continue;
+        }
+        let Ok(st) = fs::metadata(&cur) else {
+            continue;
+        };
+        if !visited_dirs.insert((st.dev(), st.ino())) {
             continue;
         }
         let entries = match fs::read_dir(&cur) {

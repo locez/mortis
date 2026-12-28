@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use mortis_pms::{RequiredUseExpr, parse_license};
 
-use super::rules::{collect_license_names, eval_license_expr, missing_keywords};
+use super::rules::{collect_license_names, eval_license_expr, missing_keywords, stack_atom_lists};
 use super::{
     KeywordMismatch, LicenseMismatch, MaskInfo, PkgMeta, RequiredUseFailure, UseEvaluator,
 };
@@ -26,42 +26,17 @@ pub enum KeywordStatus {
 
 impl UseEvaluator {
     fn raw_mask_atom(&self, pkg: &PkgMeta<'_>) -> Option<String> {
-        if let Some(atom) = self.user_package_mask.matches(pkg).into_iter().last() {
-            return Some(atom.clone());
-        }
-        // Per PMS §5.2.8 & Portage `MaskManager`:
-        // 1. `<repo>/profiles/package.mask` stacks globally across all repos.
-        // 2. Track every active mask atom string; `-atom` cancels ONLY the exact
-        //    identical mask atom string (never unrelated masks matching `pkg`).
-        let mut active: Vec<String> = Vec::new();
-        for rt in self.all_repo_tables() {
-            for entry in rt.package_mask.matches(pkg) {
-                if entry.negated {
-                    active.retain(|a| a != &entry.raw);
-                } else {
-                    active.retain(|a| a != &entry.raw);
-                    active.push(entry.raw.clone());
-                }
-            }
-            if !rt.package_unmask.matches(pkg).is_empty() {
-                active.clear();
-            }
-        }
-        for entry in self.profile_package_mask.matches(pkg) {
-            if entry.negated {
-                active.retain(|a| a != &entry.raw);
-            } else {
-                active.retain(|a| a != &entry.raw);
-                active.push(entry.raw.clone());
-            }
-        }
-        active.pop()
+        self.effective_masks
+            .matches(pkg)
+            .into_iter()
+            .last()
+            .cloned()
     }
 
     /// Returns `Some(MaskInfo)` if `pkg` is masked by `package.mask` (repo,
     /// profile, or user) and not cancelled by `-atom` / `package.unmask`.
     pub fn check_mask(&self, pkg: &PkgMeta<'_>) -> Option<MaskInfo> {
-        if !self.user_package_unmask.matches(pkg).is_empty() {
+        if !self.effective_unmasks.matches(pkg).is_empty() {
             return None;
         }
         self.raw_mask_atom(pkg).map(|atom| MaskInfo { atom })
@@ -98,9 +73,30 @@ impl UseEvaluator {
         }
     }
 
+    /// Effective ebuild `KEYWORDS` after stripping `-*` and stacking any
+    /// matching `<profile>/package.keywords` rules (Portage `KeywordsManager.getKeywords`).
+    fn effective_ebuild_keywords(&self, pkg: &PkgMeta<'_>) -> Vec<String> {
+        let initial: Vec<String> = pkg
+            .keywords
+            .iter()
+            .map(ToString::to_string)
+            .filter(|k| k != "-*")
+            .collect();
+        if self.profile_ebuild_keywords.is_empty() {
+            return initial;
+        }
+        let mut layers: Vec<&[String]> = vec![&initial];
+        for tbl in &self.profile_ebuild_keywords {
+            for rule in tbl.matches(pkg) {
+                layers.push(rule.as_slice());
+            }
+        }
+        stack_atom_lists(&layers, false)
+    }
+
     fn raw_keyword_badge(&self, pkg: &PkgMeta<'_>) -> KeywordStatus {
         let global: BTreeSet<String> = self.global_accept_keywords.iter().cloned().collect();
-        let mygroups: Vec<String> = pkg.keywords.iter().map(ToString::to_string).collect();
+        let mygroups = self.effective_ebuild_keywords(pkg);
         let missing = missing_keywords(&global, &mygroups);
         if missing.is_empty() {
             return KeywordStatus::Accepted;
@@ -122,7 +118,7 @@ impl UseEvaluator {
     /// `/etc/portage/package.accept_keywords`.
     pub fn check_keywords(&self, pkg: &PkgMeta<'_>) -> Result<(), KeywordMismatch> {
         let pgroups = self.accepted_keywords_for(pkg);
-        let mygroups: Vec<String> = pkg.keywords.iter().map(ToString::to_string).collect();
+        let mygroups = self.effective_ebuild_keywords(pkg);
         let missing = missing_keywords(&pgroups, &mygroups);
         if missing.is_empty() {
             Ok(())
@@ -137,7 +133,7 @@ impl UseEvaluator {
     /// / `use.stable.force` (`KeywordsManager.isStable`).
     pub fn is_stable(&self, pkg: &PkgMeta<'_>) -> bool {
         let pgroups = self.accepted_keywords_for(pkg);
-        let mygroups: Vec<String> = pkg.keywords.iter().map(ToString::to_string).collect();
+        let mygroups = self.effective_ebuild_keywords(pkg);
         if !missing_keywords(&pgroups, &mygroups).is_empty() {
             return false;
         }
@@ -188,7 +184,7 @@ impl UseEvaluator {
         all_licenses: &BTreeSet<String>,
     ) -> BTreeSet<String> {
         let mut tokens = self.global_accept_license.clone();
-        for rule in self.user_package_license.matches(pkg) {
+        for rule in self.package_license.matches(pkg) {
             tokens.extend(rule.iter().cloned());
         }
         let mut accepted = BTreeSet::new();
@@ -258,37 +254,58 @@ impl UseEvaluator {
     }
 
     pub(super) fn accepted_keywords_for(&self, pkg: &PkgMeta<'_>) -> BTreeSet<String> {
-        // `global_accept_keywords` already includes `env_overrides["ACCEPT_KEYWORDS"]`
-        // merged via `PortageConfig::load`; do NOT re-apply env after
-        // `user_package_keywords` (which would clobber per-package accept rules).
+        // Per Portage `KeywordsManager.py:101-106,194-200,249-260,341-357`:
+        // 1. Start with global `ACCEPT_KEYWORDS`.
+        // 2. Apply `<profile>/package.accept_keywords` (per profile, ordered by
+        //    atom specificity; bare atoms expand from global `ACCEPT_KEYWORDS`).
+        // 3. Apply `/etc/portage/package.{keywords,accept_keywords}` (bare atoms
+        //    expand from profile-defaults `ACCEPT_KEYWORDS`, falling back to
+        //    global `ACCEPT_KEYWORDS` / `~ARCH` when defaults omit it).
+        // 4. Re-apply process-env `ACCEPT_KEYWORDS` last (`_getEgroups`) so
+        //    `ACCEPT_KEYWORDS="-~amd64"` or `"-* amd64"` overrides per-package
+        //    accept rules (Portage bug #139600).
+        let expand_bare = |base: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = base
+                .iter()
+                .filter(|k| !k.starts_with('~') && !k.starts_with('-') && !k.contains('*'))
+                .map(|k| format!("~{k}"))
+                .collect();
+            if out.is_empty()
+                && base.is_empty()
+                && let Some(arch) = self.arch.as_deref().filter(|a| !a.is_empty())
+            {
+                out.push(format!("~{arch}"));
+            }
+            out
+        };
+
         let mut all = self.global_accept_keywords.clone();
-        // Bare atoms in `package.accept_keywords` default strictly to `~<ARCH>`
-        // (falling back to the first non-wildcard arch token only when `ARCH` is unset).
-        let default_kw: Option<String> = self
-            .arch
-            .as_deref()
-            .filter(|a| !a.is_empty())
-            .map(|a| format!("~{a}"))
-            .or_else(|| {
-                self.global_accept_keywords
-                    .iter()
-                    .find(|k| !k.starts_with('~') && !k.starts_with('-') && !k.contains('*'))
-                    .map(|k| format!("~{k}"))
-            });
-        for kws in self
-            .profile_package_keywords
-            .matches(pkg)
-            .into_iter()
-            .chain(self.user_package_keywords.matches(pkg))
-        {
-            if kws.is_empty() {
-                if let Some(def) = &default_kw {
-                    all.push(def.clone());
+        let profile_defaults = expand_bare(&self.global_accept_keywords);
+        for tbl in &self.profile_package_keywords {
+            for kws in tbl.matches(pkg) {
+                if kws.is_empty() {
+                    all.extend(profile_defaults.iter().cloned());
+                } else {
+                    all.extend(kws.iter().cloned());
                 }
+            }
+        }
+
+        let user_base = if self.defaults_accept_keywords.is_empty() {
+            &self.global_accept_keywords
+        } else {
+            &self.defaults_accept_keywords
+        };
+        let user_defaults = expand_bare(user_base);
+        for kws in self.user_package_keywords.matches(pkg) {
+            if kws.is_empty() {
+                all.extend(user_defaults.iter().cloned());
             } else {
                 all.extend(kws.iter().cloned());
             }
         }
+
+        all.extend(self.env_accept_keywords.iter().cloned());
 
         let mut set = BTreeSet::new();
         for kw in all {
