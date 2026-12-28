@@ -28,7 +28,7 @@ fn set_mtime_raw(path: &Path, secs: i64, nanos: i64, flags: libc::c_int) {
             tv_nsec: libc::UTIME_OMIT,
         },
         libc::timespec {
-            tv_sec: secs as libc::time_t,
+            tv_sec: secs as _,
             tv_nsec: nanos as libc::c_long,
         },
     ];

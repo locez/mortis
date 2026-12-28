@@ -134,6 +134,7 @@ pub(crate) fn set_times_fd(file: &File, path: &Path, meta: &Metadata) -> Result<
 
 /// Sets mtime (leaving atime unchanged via `UTIME_OMIT`) without following symlinks.
 #[allow(unsafe_code)]
+#[cfg_attr(target_env = "musl", allow(deprecated))]
 pub(crate) fn set_mtime_nofollow(path: &Path, mtime: SystemTime) -> Result<(), MergeError> {
     let dur = mtime.duration_since(UNIX_EPOCH).unwrap_or_default();
     let Ok(secs) = libc::time_t::try_from(dur.as_secs()) else {

@@ -6,10 +6,9 @@
 //! `cvs`, `tar`).
 
 use std::collections::BTreeSet;
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, chown};
 use std::path::{Component, Path, PathBuf};
 
@@ -371,9 +370,16 @@ fn staged_tree_changed(old_dir: &Path, staged_dir: &Path) -> bool {
 /// Returns `Ok(true)` if exchanged atomically, `Ok(false)` if the kernel or
 /// filesystem does not support `RENAME_EXCHANGE` (`ENOSYS`/`EINVAL`/
 /// `EOPNOTSUPP`/`EPERM`/`EXDEV`), or `Err` on unexpected I/O failure.
+///
+/// Gated on `target_env = "gnu"` because musl 1.2.4 (shipped in Ubuntu 24.04
+/// `musl-tools` release builders) does not export the `renameat2(2)` symbol;
+/// musl builds cleanly fall back to the transactional backup swap path.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
 fn try_rename_exchange(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
     const AT_FDCWD: std::ffi::c_int = -100;
     const RENAME_EXCHANGE: std::ffi::c_uint = 2;
     const ENOSYS: i32 = 38;

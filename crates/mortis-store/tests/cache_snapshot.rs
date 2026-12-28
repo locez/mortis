@@ -194,7 +194,7 @@ fn set_mtime_secs(path: &Path, secs: i64) {
             tv_nsec: libc::UTIME_OMIT,
         },
         libc::timespec {
-            tv_sec: secs as libc::time_t,
+            tv_sec: secs as _,
             tv_nsec: 0,
         },
     ];

@@ -303,7 +303,7 @@ pub(crate) fn futimens_mtime(file: &File, ts: FileTimestamp) -> io::Result<()> {
             tv_nsec: libc::UTIME_OMIT,
         },
         libc::timespec {
-            tv_sec: ts.secs as libc::time_t,
+            tv_sec: ts.secs as _,
             tv_nsec: ts.nanos as libc::c_long,
         },
     ];

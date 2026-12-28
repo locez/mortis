@@ -275,6 +275,7 @@ fn format_root(root: &Path) -> String {
 /// (matching `_emerge/actions.py:4344` `time.strftime("%b %d, %Y %T",
 /// time.localtime(...))`), falling back to UTC if `localtime_r` fails.
 #[allow(unsafe_code)]
+#[cfg_attr(target_env = "musl", allow(deprecated))]
 fn format_local_timestamp(unix_secs: u64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
