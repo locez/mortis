@@ -732,6 +732,9 @@ fn diagnose_reverse_constraints(
         let Some(owner) = solved.metas.get(sid) else {
             continue;
         };
+        if owner.is_vdb {
+            continue;
+        }
         if owner.cpv.cpn() == cand_cpn && owner.slot.slot == cand_meta.slot.slot {
             continue;
         }

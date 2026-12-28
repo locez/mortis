@@ -396,6 +396,7 @@ mod tests {
                     }],
                 ),
             ],
+            nomerge_nodes: Vec::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             conflict: None,

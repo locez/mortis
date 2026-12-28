@@ -317,6 +317,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     ),
                 };
 
+                let mut typed = Vec::new();
                 if !self.request.deep {
                     // Non-deep cutoff: never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
                     // or VDB DEPEND/BDEPEND unless this VDB package was pulled in by
@@ -327,16 +328,16 @@ impl DependencyProvider for PortageProvider<'_> {
                     let expand_runtime = self.complete_graph_vdb_idxs.contains(&vdb_idx);
                     let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
                     let include_bdeps = self.include_vdb_bdeps();
-                    let mut fields: Vec<(&str, bool, bool)> = vec![
-                        (rdepend, true, expand_runtime),
-                        (idepend, true, expand_runtime),
-                        (pdepend, true, expand_runtime),
+                    let mut fields: Vec<(DepClass, &str, bool, bool)> = vec![
+                        (DepClass::Rdepend, rdepend, true, expand_runtime),
+                        (DepClass::Idepend, idepend, true, expand_runtime),
+                        (DepClass::Pdepend, pdepend, true, expand_runtime),
                     ];
                     if include_bdeps {
-                        fields.push((depend, false, false));
-                        fields.push((bdepend, false, false));
+                        fields.push((DepClass::Depend, depend, false, false));
+                        fields.push((DepClass::Bdepend, bdepend, false, false));
                     }
-                    for (raw, check_blockers, full_vdb_sat) in fields {
+                    for (class, raw, check_blockers, full_vdb_sat) in fields {
                         if raw.trim().is_empty() {
                             continue;
                         }
@@ -358,7 +359,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                         meta.as_deref(),
                                         &mut reqs,
                                         &mut constrains,
-                                        None,
+                                        Some((class, &mut typed)),
                                     );
                                 } else {
                                     if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
@@ -391,22 +392,25 @@ impl DependencyProvider for PortageProvider<'_> {
                         }
                     }
                 } else {
-                    let mut dep_strings: Vec<(&str, bool)> =
-                        vec![(rdepend, false), (idepend, false), (pdepend, false)];
+                    let mut dep_strings: Vec<(DepClass, &str, bool)> = vec![
+                        (DepClass::Rdepend, rdepend, false),
+                        (DepClass::Idepend, idepend, false),
+                        (DepClass::Pdepend, pdepend, false),
+                    ];
                     match self.request.with_bdeps {
                         Some(true) => {
-                            dep_strings.push((depend, false));
-                            dep_strings.push((bdepend, false));
+                            dep_strings.push((DepClass::Depend, depend, false));
+                            dep_strings.push((DepClass::Bdepend, bdepend, false));
                         }
                         Some(false) => {}
                         None if !self.binpkgs_enabled() => {
-                            dep_strings.push((depend, true));
-                            dep_strings.push((bdepend, true));
+                            dep_strings.push((DepClass::Depend, depend, true));
+                            dep_strings.push((DepClass::Bdepend, bdepend, true));
                         }
                         None => {}
                     }
 
-                    for (raw, optional_bdep) in dep_strings {
+                    for (class, raw, optional_bdep) in dep_strings {
                         if raw.trim().is_empty() {
                             continue;
                         }
@@ -422,7 +426,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                         meta.as_deref(),
                                         &mut reqs,
                                         &mut constrains,
-                                        None,
+                                        Some((class, &mut typed)),
                                     );
                                 } else {
                                     self.encode_grounded_exprs(
@@ -431,7 +435,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                         meta.as_deref(),
                                         &mut reqs,
                                         &mut constrains,
-                                        None,
+                                        Some((class, &mut typed)),
                                     );
                                 }
                             }
@@ -443,6 +447,12 @@ impl DependencyProvider for PortageProvider<'_> {
                             }
                         }
                     }
+                }
+                if !typed.is_empty() {
+                    self.state
+                        .borrow_mut()
+                        .solvable_typed_deps
+                        .insert(solvable, typed);
                 }
             }
             SolvableEntry::Binpkg { binpkg_idx, .. } => {

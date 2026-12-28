@@ -4,11 +4,12 @@
 
 mod blocker_safety;
 mod graph;
+mod nomerge;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mortis_plan::{
-    ActionKind, BlockerKind, ChangeKind, ConflictReport, DepEdgeKind, PlannedAction,
+    ActionKind, BlockerKind, ChangeKind, ConflictReport, DepEdgeKind, NomergeNode, PlannedAction,
     PlannedBlocker, PlannedDep, RebuildCause, SkippedUpdate, UseFlagState,
 };
 use mortis_pms::{Blocker, Cpn, Cpv, Slot};
@@ -29,6 +30,8 @@ use crate::updates::effective_vdb_cpv_slot;
 pub(crate) struct OrderedPlan {
     /// Final topologically ordered actions.
     pub(crate) actions: Vec<PlannedAction>,
+    /// Minimal unchanged installed VDB parent chains for `-t` / `--tree`.
+    pub(crate) nomerge_nodes: Vec<NomergeNode>,
     /// Blockers observed or resolved in the plan.
     pub(crate) blockers: Vec<PlannedBlocker>,
     /// Non-fatal warnings (e.g. broken `RDEPEND` cycles).
@@ -546,6 +549,7 @@ pub(crate) fn order_plan(
     }
 
     let mut actions = Vec::with_capacity(n);
+    let mut action_metas = Vec::with_capacity(n);
     let mut action_sources = Vec::with_capacity(n);
     let mut action_enabled_use = Vec::with_capacity(n);
     let mut slots_vec: Vec<Option<ActionNode>> = nodes.into_iter().map(Some).collect();
@@ -573,15 +577,32 @@ pub(crate) fn order_plan(
             })
             .collect();
         actions.push(node.action);
+        action_metas.push(nomerge::ActionMatchMeta {
+            cpv: node.cpv,
+            cpn: node.cpn,
+            slot: node.slot,
+            repo: node.repo,
+            iuse_effective: node.iuse_effective,
+        });
         action_sources.push(node.source);
         action_enabled_use.push(node.eff_use);
     }
 
+    let nomerge_nodes = nomerge::compute_nomerge_nodes(
+        provider,
+        solved,
+        &solved_by_slot,
+        &sorted_slots,
+        &actions,
+        &action_metas,
+        &action_enabled_use,
+    );
     let rebuild_causes = compute_rebuild_causes(provider, solved, &solved_by_slot);
     let skipped_updates = compute_skipped_updates(provider, solved, &solved_by_slot, &sorted_slots);
 
     Ok(OrderedPlan {
         actions,
+        nomerge_nodes,
         blockers,
         warnings,
         skipped_updates,

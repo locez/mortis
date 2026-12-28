@@ -786,7 +786,7 @@ impl PortageProvider<'_> {
     /// only those currently satisfied in VDB, evaluating top-level `AllOf`
     /// children independently so installed build tools stay in the solve graph
     /// without resurrecting uninstalled or stale historical `BDEPEND`s.
-    pub(super) fn filter_vdb_satisfied_exprs(&self, exprs: &[GroundedExpr]) -> Vec<GroundedExpr> {
+    pub(crate) fn filter_vdb_satisfied_exprs(&self, exprs: &[GroundedExpr]) -> Vec<GroundedExpr> {
         let mut out = Vec::new();
         for expr in exprs {
             match expr {

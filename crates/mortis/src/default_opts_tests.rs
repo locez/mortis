@@ -324,8 +324,8 @@ fn prune_and_deselect_inherit_defaults_preserving_none_and_suppressing_ask() {
 }
 
 #[test]
-fn solver_and_weave_inherit_dynamic_deps_with_false_default_and_cli_override() {
-    // Without `--dynamic-deps` in EMERGE_DEFAULT_OPTS, solver/weave stay `false`.
+fn solver_and_weave_inherit_dynamic_deps_with_true_default_and_cli_override() {
+    // Without `--dynamic-deps` in EMERGE_DEFAULT_OPTS, solver/weave default to `true`.
     let (req_plain, _, _) = replay_solver_defaults(
         &ResolveRequest::default(),
         Verbosity::Normal,
@@ -333,10 +333,12 @@ fn solver_and_weave_inherit_dynamic_deps_with_false_default_and_cli_override() {
         &ExplicitFlags::default(),
         &cfg_with("--jobs 4 --verbose"),
     );
-    assert!(!req_plain.dynamic_deps);
+    assert!(req_plain.dynamic_deps);
+    let w_plain = replay_weave_defaults(&base_weave(), &cfg_with("--jobs 4 --verbose"), false);
+    assert!(w_plain.request.dynamic_deps);
 
-    // `--dynamic-deps=y` and space-separated `--dynamic-deps y` are inherited by resolve & weave.
-    for raw in ["--dynamic-deps=y", "--dynamic-deps y"] {
+    // `--dynamic-deps=n` and space-separated `--dynamic-deps n` override default `true` -> `false`.
+    for raw in ["--dynamic-deps=n", "--dynamic-deps n"] {
         let cfg = cfg_with(raw);
         let (req_r, _, _) = replay_solver_defaults(
             &ResolveRequest::default(),
@@ -345,18 +347,41 @@ fn solver_and_weave_inherit_dynamic_deps_with_false_default_and_cli_override() {
             &ExplicitFlags::default(),
             &cfg,
         );
-        assert!(req_r.dynamic_deps, "resolve should inherit {raw}");
+        assert!(!req_r.dynamic_deps, "resolve should inherit {raw}");
 
         let w = replay_weave_defaults(&base_weave(), &cfg, false);
-        assert!(w.request.dynamic_deps, "weave should inherit {raw}");
+        assert!(!w.request.dynamic_deps, "weave should inherit {raw}");
 
-        // Explicit CLI `--dynamic-deps=n` overrides `EMERGE_DEFAULT_OPTS="--dynamic-deps=y"`.
+        // Explicit CLI `--dynamic-deps=y` overrides `EMERGE_DEFAULT_OPTS="--dynamic-deps=n"` back to `true`.
         let mut b_ov = base_weave();
+        b_ov.request.dynamic_deps = true;
+        b_ov.explicit.dynamic_deps = true;
+        let w_ov = replay_weave_defaults(&b_ov, &cfg, false);
+        assert!(
+            w_ov.request.dynamic_deps,
+            "CLI --dynamic-deps=y must override {raw}"
+        );
+
+        // `--ignore-default-opts` restores default `true`.
+        let mut b_ign = base_weave();
+        b_ign.explicit.ignore_default_opts = true;
+        let w_ign = replay_weave_defaults(&b_ign, &cfg, false);
+        assert!(
+            w_ign.request.dynamic_deps,
+            "--ignore-default-opts must keep default true for {raw}"
+        );
+    }
+
+    // Explicit CLI `--dynamic-deps=n` overrides default `true` AND `EMERGE_DEFAULT_OPTS="--dynamic-deps=y"`.
+    for raw in ["--dynamic-deps=y", "--dynamic-deps y"] {
+        let cfg = cfg_with(raw);
+        let mut b_ov = base_weave();
+        b_ov.request.dynamic_deps = false;
         b_ov.explicit.dynamic_deps = true;
         let w_ov = replay_weave_defaults(&b_ov, &cfg, false);
         assert!(
             !w_ov.request.dynamic_deps,
-            "CLI override must win for {raw}"
+            "CLI --dynamic-deps=n must override {raw}"
         );
     }
 }

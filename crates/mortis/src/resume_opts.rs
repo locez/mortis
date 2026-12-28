@@ -779,24 +779,33 @@ mod tests {
         assert!(plain.exec.keep_going);
         assert!(plain.request.usepkg);
         assert!(plain.request.getbinpkg);
+        assert!(plain.request.dynamic_deps);
         assert_eq!(plain.request.with_bdeps, Some(true));
         assert_eq!(plain.request.exclude, vec!["dev-libs/saved"]);
         assert!(!plain.ask);
         assert!(!plain.tree);
         assert!(!plain.skipfirst);
 
-        // Explicit CLI negations override saved myopts.
+        // Saved `--dynamic-deps=n` restores false, while explicit CLI `--dynamic-deps=y` wins.
+        myopts.insert("--dynamic-deps".to_owned(), json!("n"));
+        let mut from_static = parse_weave(&["--resume"]);
+        restore_myopts(&mut from_static, &myopts);
+        assert!(!from_static.request.dynamic_deps);
+
+        // Explicit CLI negations/overrides win over saved myopts.
         let mut overridden = parse_weave(&[
             "--resume",
             "--keep-going=n",
             "--usepkg=n",
             "--with-bdeps=n",
+            "--dynamic-deps=y",
             "--exclude=dev-libs/cli",
         ]);
         restore_myopts(&mut overridden, &myopts);
         assert!(!overridden.exec.keep_going);
         assert!(!overridden.request.usepkg);
         assert!(!overridden.request.getbinpkg);
+        assert!(overridden.request.dynamic_deps);
         assert_eq!(overridden.request.with_bdeps, Some(false));
         assert_eq!(overridden.request.exclude, vec!["dev-libs/cli"]);
     }

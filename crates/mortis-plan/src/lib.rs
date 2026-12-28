@@ -24,9 +24,10 @@ pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings,
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
 pub use resolve::{
     ActionKind, BlockerKind, ChangeKind, ConfigChange, ConfigFixHint, ConflictReason,
-    ConflictReport, DepEdgeKind, KeywordTag, LicenseAlternative, PlannedAction, PlannedBlocker,
-    PlannedDep, RebuildCause, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus,
-    SkippedUpdate, UseContradiction, UseFlagState, normalize_config_changes,
+    ConflictReport, DepEdgeKind, KeywordTag, LicenseAlternative, NomergeDep, NomergeNode,
+    NomergeTarget, PlannedAction, PlannedBlocker, PlannedDep, RebuildCause, ResolvePlan,
+    ResolveRequest, ResolveStats, ResolveStatus, SkippedUpdate, UseContradiction, UseFlagState,
+    normalize_config_changes,
 };
 pub use sync::{
     RepoSyncResult, RepoSyncStatus, SyncDiffSummary, SyncRemovedInstalled, SyncReport,
@@ -146,11 +147,11 @@ mod tests {
 
     #[test]
     fn resolve_plan_and_request_round_trip() {
-        // Legacy v1 ResolveRequest JSON omitting `dynamic_deps` defaults to `false`
-        // and omits `dynamic_deps` when re-serialized.
+        // ResolveRequest JSON omitting `dynamic_deps` defaults to `true`
+        // (matching Portage 3.0.83) and omits `dynamic_deps` when re-serialized.
         let legacy_req: ResolveRequest =
             serde_json::from_str(r#"{"targets":["@world"],"update":true}"#).unwrap();
-        assert!(!legacy_req.dynamic_deps);
+        assert!(legacy_req.dynamic_deps);
         assert_eq!(legacy_req.rebuilt_binaries, None);
         assert_eq!(legacy_req.binpkg_changed_deps, None);
         let legacy_val = serde_json::to_value(&legacy_req).unwrap();
@@ -166,12 +167,12 @@ mod tests {
             with_bdeps: Some(false),
             rebuilt_binaries: Some(false),
             binpkg_changed_deps: Some(true),
-            dynamic_deps: true,
+            dynamic_deps: false,
             ..ResolveRequest::default()
         };
         let req_json = serde_json::to_string(&req).unwrap();
         let req_val: serde_json::Value = serde_json::from_str(&req_json).unwrap();
-        assert_eq!(req_val["dynamic_deps"], true);
+        assert_eq!(req_val["dynamic_deps"], false);
         assert_eq!(req_val["rebuilt_binaries"], false);
         assert_eq!(req_val["binpkg_changed_deps"], true);
         let req_again: ResolveRequest = serde_json::from_str(&req_json).unwrap();
@@ -213,6 +214,34 @@ mod tests {
                     satisfied_by_vdb: true,
                 }],
             }],
+            nomerge_nodes: vec![
+                NomergeNode {
+                    cpv: "app-misc/parent-1.0".into(),
+                    slot: "0".into(),
+                    subslot: None,
+                    repo: "gentoo".into(),
+                    in_world: true,
+                    in_system: false,
+                    deps: vec![NomergeDep {
+                        target: NomergeTarget::Nomerge(1),
+                        kind: DepEdgeKind::Rdepend,
+                        vdb_only: false,
+                    }],
+                },
+                NomergeNode {
+                    cpv: "dev-libs/mid-1.0".into(),
+                    slot: "0".into(),
+                    subslot: Some("1".into()),
+                    repo: "gentoo".into(),
+                    in_world: false,
+                    in_system: false,
+                    deps: vec![NomergeDep {
+                        target: NomergeTarget::Action(0),
+                        kind: DepEdgeKind::Bdepend,
+                        vdb_only: true,
+                    }],
+                },
+            ],
             blockers: vec![PlannedBlocker {
                 kind: BlockerKind::Soft,
                 atom: "!<dev-libs/foo-2".into(),
@@ -255,12 +284,20 @@ mod tests {
         assert_eq!(v["actions"][0]["change"], "slot_rebuild");
         assert_eq!(v["actions"][0]["keyword_tag"], "testing");
         assert_eq!(v["actions"][0]["deps"][0]["kind"], "rdepend");
+        assert_eq!(v["nomerge_nodes"][0]["cpv"], "app-misc/parent-1.0");
+        assert_eq!(v["nomerge_nodes"][0]["deps"][0]["target_kind"], "nomerge");
+        assert_eq!(v["nomerge_nodes"][0]["deps"][0]["target_index"], 1);
+        assert!(v["nomerge_nodes"][0]["deps"][0].get("vdb_only").is_none());
+        assert_eq!(v["nomerge_nodes"][1]["deps"][0]["target_kind"], "action");
+        assert_eq!(v["nomerge_nodes"][1]["deps"][0]["target_index"], 0);
+        assert_eq!(v["nomerge_nodes"][1]["deps"][0]["vdb_only"], true);
         assert_eq!(v["blockers"][0]["kind"], "soft");
 
         let unsat = ResolvePlan {
             schema_version: SCHEMA_VERSION,
             status: ResolveStatus::Unsat,
             actions: Vec::new(),
+            nomerge_nodes: Vec::new(),
             blockers: Vec::new(),
             warnings: Vec::new(),
             conflict: Some(ConflictReport {

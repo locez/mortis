@@ -109,6 +109,7 @@ fn sample_plan() -> ResolvePlan {
                 deps: Vec::new(),
             },
         ],
+        nomerge_nodes: Vec::new(),
         blockers: vec![
             PlannedBlocker {
                 kind: BlockerKind::Soft,
@@ -419,6 +420,7 @@ fn renders_empty_plan_conflict_highlights_and_deduplicated_config_fixes() {
         schema_version: SCHEMA_VERSION,
         status: ResolveStatus::Resolved,
         actions: Vec::new(),
+        nomerge_nodes: Vec::new(),
         blockers: Vec::new(),
         warnings: Vec::new(),
         conflict: None,
@@ -548,6 +550,7 @@ fn plan_with_actions(actions: Vec<PlannedAction>) -> ResolvePlan {
         schema_version: SCHEMA_VERSION,
         status: ResolveStatus::Resolved,
         actions,
+        nomerge_nodes: Vec::new(),
         blockers: Vec::new(),
         warnings: Vec::new(),
         conflict: None,
@@ -787,4 +790,146 @@ fn tree_view_deduplicates_diamonds_and_handles_cycles_and_empty_plan() {
     let e_out = resolve_tree::format_plan_tree(&empty, Verbosity::Normal, PLAIN);
     assert!(e_out.starts_with("Nothing to merge.\n"), "{e_out}");
     assert!(!e_out.contains('\x1b'), "{e_out}");
+}
+
+#[test]
+fn tree_view_renders_nomerge_context_chains_vdb_only_and_dedup() {
+    use mortis_plan::{DepEdgeKind, NomergeDep, NomergeNode, NomergeTarget};
+
+    let mut automake = tree_action("dev-build/automake-1.18.0", false, vec![], vec![]);
+    automake.change = ChangeKind::NewSlot;
+    automake.slot = "1.18".into();
+    let stale = tree_action("dev-libs/stale-1.0", false, vec![], vec![]);
+    let leaf = tree_action("dev-libs/leaf-1.0", false, vec![], vec![]);
+
+    let mut plan = plan_with_actions(vec![automake, stale, leaf]);
+    plan.nomerge_nodes = vec![
+        NomergeNode {
+            cpv: "app-misc/world-parent-1.0".into(),
+            slot: "0".into(),
+            subslot: None,
+            repo: "gentoo".into(),
+            in_world: true,
+            in_system: false,
+            deps: vec![
+                NomergeDep {
+                    target: NomergeTarget::Action(0),
+                    kind: DepEdgeKind::Rdepend,
+                    vdb_only: false,
+                },
+                NomergeDep {
+                    target: NomergeTarget::Action(1),
+                    kind: DepEdgeKind::Bdepend,
+                    vdb_only: true,
+                },
+            ],
+        },
+        NomergeNode {
+            cpv: "app-misc/top-1.0".into(),
+            slot: "0".into(),
+            subslot: None,
+            repo: "gentoo".into(),
+            in_world: true,
+            in_system: true,
+            deps: vec![NomergeDep {
+                target: NomergeTarget::Nomerge(2),
+                kind: DepEdgeKind::Rdepend,
+                vdb_only: false,
+            }],
+        },
+        NomergeNode {
+            cpv: "dev-libs/mid-1.0".into(),
+            slot: "0".into(),
+            subslot: Some("2".into()),
+            repo: "gentoo".into(),
+            in_world: false,
+            in_system: false,
+            deps: vec![NomergeDep {
+                target: NomergeTarget::Action(2),
+                kind: DepEdgeKind::Rdepend,
+                vdb_only: true,
+            }],
+        },
+    ];
+
+    let normal = resolve_tree::format_plan_tree(&plan, Verbosity::Normal, PLAIN);
+    assert!(!normal.contains('\x1b'), "{normal}");
+    assert!(
+        normal.contains(
+            "[nomerge     ] app-misc/world-parent-1.0:0::gentoo\n\
+             [ebuild  NS  ] ├─ dev-build/automake-1.18.0:1.18::gentoo (RDEPEND)\n\
+             [ebuild  N   ] └─ dev-libs/stale-1.0:0::gentoo (BDEPEND; VDB only)\n\
+             [nomerge     ] app-misc/top-1.0:0::gentoo\n\
+             [nomerge     ] └─ dev-libs/mid-1.0:0/2::gentoo (RDEPEND)\n\
+             [ebuild  N   ]    └─ dev-libs/leaf-1.0:0::gentoo (RDEPEND; VDB only)\n"
+        ),
+        "unexpected nomerge tree:\n{normal}"
+    );
+    // Pulled children must NOT also appear as duplicate top-level orphan roots.
+    assert_eq!(normal.matches("dev-build/automake-1.18.0").count(), 1);
+    assert_eq!(normal.matches("dev-libs/stale-1.0").count(), 1);
+    assert_eq!(normal.matches("dev-libs/leaf-1.0").count(), 1);
+    // Totals count ONLY planned actions, never nomerge context nodes.
+    assert!(normal.contains("Total: 3 packages"), "{normal}");
+
+    // Quiet mode hides edge annotations including `(VDB only)`, while keeping nomerge structure.
+    let quiet = resolve_tree::format_plan_tree(&plan, Verbosity::Quiet, PLAIN);
+    assert!(quiet.contains("[nomerge     ] app-misc/world-parent-1.0:0::gentoo"));
+    assert!(!quiet.contains("VDB only"), "{quiet}");
+    assert!(!quiet.contains("(RDEPEND)"), "{quiet}");
+
+    // ANSI styles [nomerge     ] badge (cyan), @world/@system CPVs, and yellow VDB-only tag.
+    let ansi = resolve_tree::format_plan_tree(&plan, Verbosity::Normal, ANSI);
+    for needle in [
+        "[\x1b[36mnomerge     \x1b[0m]",
+        "\x1b[32;1mapp-misc/world-parent-1.0\x1b[0m",
+        "\x1b[36;1mapp-misc/top-1.0\x1b[0m",
+        "\x1b[33m(BDEPEND; VDB only)\x1b[0m",
+        "\x1b[33m(RDEPEND; VDB only)\x1b[0m",
+    ] {
+        assert!(ansi.contains(needle), "missing {needle:?} in:\n{ansi}");
+    }
+
+    // Cyclic nomerge nodes pointing to an action still guarantee the action renders.
+    let mut cyclic = plan_with_actions(vec![tree_action("dev-libs/x-1.0", false, vec![], vec![])]);
+    cyclic.nomerge_nodes = vec![
+        NomergeNode {
+            cpv: "app-misc/nm-a-1.0".into(),
+            slot: "0".into(),
+            subslot: None,
+            repo: "gentoo".into(),
+            in_world: false,
+            in_system: false,
+            deps: vec![
+                NomergeDep {
+                    target: NomergeTarget::Nomerge(1),
+                    kind: DepEdgeKind::Rdepend,
+                    vdb_only: false,
+                },
+                NomergeDep {
+                    target: NomergeTarget::Action(0),
+                    kind: DepEdgeKind::Rdepend,
+                    vdb_only: false,
+                },
+            ],
+        },
+        NomergeNode {
+            cpv: "app-misc/nm-b-1.0".into(),
+            slot: "0".into(),
+            subslot: None,
+            repo: "gentoo".into(),
+            in_world: false,
+            in_system: false,
+            deps: vec![NomergeDep {
+                target: NomergeTarget::Nomerge(0),
+                kind: DepEdgeKind::Rdepend,
+                vdb_only: false,
+            }],
+        },
+    ];
+    let cyc_out = resolve_tree::format_plan_tree(&cyclic, Verbosity::Normal, PLAIN);
+    assert!(
+        cyc_out.contains("dev-libs/x-1.0:0::gentoo"),
+        "action must still render under cyclic nomerge nodes:\n{cyc_out}"
+    );
 }

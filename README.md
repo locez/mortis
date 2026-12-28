@@ -11,7 +11,7 @@ A fast Gentoo Portage frontend in Rust with **100% Portage 3.0.83 on-disk compat
 
 | Portage / `eix` / `equery` | `mortis` | Notes |
 | --- | --- | --- |
-| `emerge -pvuDN @world` / `-t` | `mortis -pvuDN @world` / `mortis -pvuDNt @world` | Alias: `mortis upgrade -p` (`-t` tree view) |
+| `emerge -pvuDN @world` / `-t` | `mortis -pvuDN @world` / `mortis -pvuDNt @world` | Alias: `mortis upgrade -p` (`-t` tree view with `[nomerge]` context) |
 | `emerge --sync` / `eix-sync` | `sudo mortis sync` (`--sync`) | Parallel sync, OpenPGP/MetaManifest verify, post-sync diff |
 | `emerge --resume [--skipfirst]` | `sudo mortis --resume [--skipfirst]` | Shared `/var/cache/edb/mtimedb` (bidirectional) |
 | `emerge -ac` / `--deselect` | `sudo mortis prune -a` (`-ac`) / `mortis --deselect` | Reverse-dep-checked safe removal & `@world` deselect |
@@ -28,7 +28,7 @@ A fast Gentoo Portage frontend in Rust with **100% Portage 3.0.83 on-disk compat
 
 - **100% shared on-disk state**: Native `/var/db/pkg`, `@world`, `/var/cache/edb/mtimedb`, `preserved_libs_registry`, `CONFIG_PROTECT`, `/var/log/emerge.log`, `EMERGE_DEFAULT_OPTS`, `repos.conf`, `DISTDIR`/`PKGDIR`, and Portage OFD locks — switch between `mortis` and `emerge` anytime, including bidirectional `--resume`.
 - **Hybrid execution**: Source builds (`ebuild(1)`) and declared bash lifecycle phases delegate to Portage; zero-hook merges and depcleans run natively in Rust (`--merge=portage` fallback available).
-- **Key intentional differences**: `--dynamic-deps=n` by default (sound ABI); unchecked `-C`/`--unmerge` is refused in favor of reverse-dependency-checked `prune`; `--autounmask-write` targets `zz-mortis` (or an external `config-writer` hook) and continues after interactive `--ask` confirmation; USE flags default to diff-only (`-v` for full Portage flags).
+- **Key intentional differences**: unchecked `-C`/`--unmerge` is refused in favor of reverse-dependency-checked `prune`; `--autounmask-write` targets `zz-mortis` (or an external `config-writer` hook) and continues after interactive `--ask` confirmation; USE flags default to diff-only (`-v` for full Portage flags).
 
 See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the complete compatibility contract, option defaults, and `--exclude`/`--usepkg-*` semantics.
 

@@ -409,3 +409,163 @@ fn ask_tree_pty_starts_in_tree_mode_and_toggles_t_and_v() {
     assert_tree_structure(sections[3], "after second t (tree)");
     assert!(sections[3].contains("USE=\"ssl -foo\""), "{}", sections[3]);
 }
+
+fn add_repo_pkg_full(
+    fx: &CliFixture,
+    cat: &str,
+    pf: &str,
+    slot: &str,
+    rdepend: &str,
+    bdepend: &str,
+) {
+    let dir = fx.repo_dir.join("metadata/md5-cache").join(cat);
+    std::fs::create_dir_all(&dir).unwrap();
+    let content = format!(
+        "BDEPEND={bdepend}\nDEFINED_PHASES=-\nEAPI=8\nIUSE=\nKEYWORDS=amd64\nLICENSE=MIT\nRDEPEND={rdepend}\nSLOT={slot}\n_md5_=00000000000000000000000000000000\n"
+    );
+    std::fs::write(dir.join(pf), content).unwrap();
+}
+
+fn add_vdb_pkg(fx: &CliFixture, cat: &str, pf: &str, slot: &str, rdepend: &str, bdepend: &str) {
+    let dir = fx.dir.join("var/db/pkg").join(cat).join(pf);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("EAPI"), "8\n").unwrap();
+    std::fs::write(dir.join("SLOT"), format!("{slot}\n")).unwrap();
+    std::fs::write(dir.join("repository"), "test\n").unwrap();
+    std::fs::write(dir.join("RDEPEND"), format!("{rdepend}\n")).unwrap();
+    std::fs::write(dir.join("BDEPEND"), format!("{bdepend}\n")).unwrap();
+    std::fs::write(dir.join("IUSE"), "\n").unwrap();
+    std::fs::write(dir.join("USE"), "\n").unwrap();
+}
+
+#[test]
+fn nomerge_tree_single_hop_ns_and_multihop_chain_excludes_unrelated_vdb() {
+    let fx = CliFixture::with_portage("tree-cli", "nomerge-chains");
+    std::fs::write(
+        fx.repo_dir.join("profiles/categories"),
+        "app-misc\ndev-build\ndev-libs\n",
+    )
+    .unwrap();
+
+    // 1. Unchanged @world parent pulling `[NS]` dev-build/automake:1.18.
+    add_vdb_pkg(&fx, "dev-build", "automake-1.16.5", "1.16", "", "");
+    add_repo_pkg_full(&fx, "dev-build", "automake-1.16.5", "1.16", "", "");
+    add_repo_pkg_full(&fx, "dev-build", "automake-1.18.0", "1.18", "", "");
+    add_vdb_pkg(
+        &fx,
+        "app-misc",
+        "parent-1.0",
+        "0",
+        "dev-build/automake:1.18",
+        "",
+    );
+    add_repo_pkg_full(
+        &fx,
+        "app-misc",
+        "parent-1.0",
+        "0",
+        "dev-build/automake:1.18",
+        "",
+    );
+
+    // 2. Multi-hop unchanged VDB chain: `@world top` -> unchanged `mid` -> planned `leaf`.
+    add_repo_pkg_full(&fx, "dev-libs", "leaf-1.0", "0", "", "");
+    add_vdb_pkg(&fx, "dev-libs", "mid-1.0", "0", "dev-libs/leaf", "");
+    add_repo_pkg_full(&fx, "dev-libs", "mid-1.0", "0", "dev-libs/leaf", "");
+    add_vdb_pkg(&fx, "app-misc", "top-1.0", "0", "dev-libs/mid", "");
+    add_repo_pkg_full(&fx, "app-misc", "top-1.0", "0", "dev-libs/mid", "");
+
+    // 3. Unrelated installed @world package (must not be dumped into tree).
+    add_vdb_pkg(&fx, "app-misc", "unrelated-1.0", "0", "", "");
+    add_repo_pkg_full(&fx, "app-misc", "unrelated-1.0", "0", "", "");
+
+    fx.write_world("app-misc/parent\napp-misc/top\napp-misc/unrelated\n");
+
+    let out = fx.run_rooted("resolve", &["-uDNt", "--color=never", "@world"], &[]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains('\x1b'), "leaked ANSI:\n{stdout:?}");
+    assert!(
+        stdout.contains(
+            "[nomerge     ] app-misc/parent-1.0:0::test\n\
+             [ebuild  NS  ] └─ dev-build/automake-1.18.0:1.18::test (RDEPEND)\n\
+             [nomerge     ] app-misc/top-1.0:0::test\n\
+             [nomerge     ] └─ dev-libs/mid-1.0:0::test (RDEPEND)\n\
+             [ebuild  N   ]    └─ dev-libs/leaf-1.0:0::test (RDEPEND)\n"
+        ),
+        "unexpected nomerge CLI tree:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("app-misc/unrelated"),
+        "unrelated installed VDB package must not appear:\n{stdout}"
+    );
+    assert_eq!(stdout.matches("dev-build/automake-1.18.0").count(), 1);
+    assert_eq!(stdout.matches("dev-libs/leaf-1.0").count(), 1);
+    assert!(
+        stdout.contains("Total: 2 packages (1 new, 1 in new slot; 2 ebuild)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn dynamic_deps_default_y_drops_stale_dep_and_n_shows_nomerge_vdb_only() {
+    let fx = CliFixture::with_portage("tree-cli", "dyn-vdb-only");
+    add_repo_pkg_full(&fx, "dev-libs", "stale-dep-1.0", "0", "", "");
+    // Installed VDB has stale RDEPEND, live ebuild dropped it.
+    add_vdb_pkg(&fx, "app-misc", "parent-1.0", "0", "dev-libs/stale-dep", "");
+    add_repo_pkg_full(&fx, "app-misc", "parent-1.0", "0", "", "");
+    fx.write_world("app-misc/parent\n");
+
+    // 1. Default `--dynamic-deps=y` (no flag): drops stale VDB dep!
+    let def = fx.run_rooted("resolve", &["-uDNt", "@world"], &[]);
+    assert!(def.status.success());
+    let def_out = String::from_utf8_lossy(&def.stdout);
+    assert!(
+        def_out.contains("Nothing to merge."),
+        "default --dynamic-deps=y must drop stale VDB dep:\n{def_out}"
+    );
+
+    // 2. Explicit `--dynamic-deps=n`: keeps stale dep and renders `[nomerge     ]` + `(RDEPEND; VDB only)`.
+    let static_cli = fx.run_rooted("resolve", &["-uDNt", "--dynamic-deps=n", "@world"], &[]);
+    assert!(static_cli.status.success());
+    let static_out = String::from_utf8_lossy(&static_cli.stdout);
+    assert!(
+        static_out.contains(
+            "[nomerge     ] app-misc/parent-1.0:0::test\n\
+             [ebuild  N   ] └─ dev-libs/stale-dep-1.0:0::test (RDEPEND; VDB only)\n"
+        ),
+        "explicit --dynamic-deps=n must show nomerge + VDB only:\n{static_out}"
+    );
+
+    // 3. `EMERGE_DEFAULT_OPTS="--dynamic-deps=n"` overrides default `y` -> keeps stale dep + `(RDEPEND; VDB only)`.
+    let env_n = &[("EMERGE_DEFAULT_OPTS", "--dynamic-deps=n")];
+    let env_static = fx.run_rooted("resolve", &["-uDNt", "@world"], env_n);
+    assert!(env_static.status.success());
+    let env_out = String::from_utf8_lossy(&env_static.stdout);
+    assert!(
+        env_out.contains("[nomerge     ] app-misc/parent-1.0:0::test")
+            && env_out.contains("(RDEPEND; VDB only)"),
+        "EMERGE_DEFAULT_OPTS=--dynamic-deps=n must keep stale dep:\n{env_out}"
+    );
+
+    // 4. Explicit CLI `--dynamic-deps=y` overrides `EMERGE_DEFAULT_OPTS="--dynamic-deps=n"` back to `y`.
+    let cli_override = fx.run_rooted("resolve", &["-uDNt", "--dynamic-deps=y", "@world"], env_n);
+    assert!(cli_override.status.success());
+    let ov_out = String::from_utf8_lossy(&cli_override.stdout);
+    assert!(
+        ov_out.contains("Nothing to merge."),
+        "CLI --dynamic-deps=y must override EMERGE_DEFAULT_OPTS=--dynamic-deps=n:\n{ov_out}"
+    );
+
+    // 5. Quiet mode `-q` suppresses `(RDEPEND; VDB only)` while preserving `[nomerge     ]` parent.
+    let quiet = fx.run_rooted("resolve", &["-uDNqt", "--dynamic-deps=n", "@world"], &[]);
+    assert!(quiet.status.success());
+    let quiet_out = String::from_utf8_lossy(&quiet.stdout);
+    assert!(quiet_out.contains("[nomerge     ] app-misc/parent-1.0:0::test"));
+    assert!(quiet_out.contains("└─ dev-libs/stale-dep-1.0:0::test"));
+    assert!(!quiet_out.contains("VDB only"), "{quiet_out}");
+}

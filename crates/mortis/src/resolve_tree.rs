@@ -4,11 +4,13 @@
 //!
 //! Reuses [`crate::resolve_out`] badge, identity, USE-flag, blocker, notice,
 //! totals, and timing formatters directly so flat and tree views share a
-//! single source of truth.
+//! single source of truth, and renders unchanged installed VDB context parent
+//! chains (`plan.nomerge_nodes`) with Portage-aligned `[nomerge     ]` badges
+//! and `(KIND; VDB only)` annotations for stale `--dynamic-deps=n` edges.
 
 use std::collections::HashSet;
 
-use mortis_plan::{DepEdgeKind, ResolvePlan};
+use mortis_plan::{DepEdgeKind, NomergeNode, NomergeTarget, ResolvePlan};
 
 use crate::args::Verbosity;
 use crate::output::Style;
@@ -22,12 +24,26 @@ pub(crate) fn format_plan_tree(plan: &ResolvePlan, verbosity: Verbosity, style: 
     resolve_out::format_plan_inner(plan, None, verbosity, true, style)
 }
 
-/// Appends the indented action dependency tree for `plan.actions` onto `buf`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TreeNode {
+    Action(usize),
+    Nomerge(usize),
+}
+
+#[derive(Clone, Copy)]
+struct EdgeMeta {
+    kind: DepEdgeKind,
+    vdb_only: bool,
+}
+
+/// Appends the indented action dependency tree for `plan.actions` (plus any
+/// bridging `[nomerge     ]` VDB parent chains in `plan.nomerge_nodes`) onto
+/// `buf`.
 ///
-/// Roots are top-level actions not referenced as a dependency of any other
-/// planned action (`in_world` targets first), followed by any remaining
-/// unvisited actions (for example disconnected dependency cycles) so no
-/// planned action is ever omitted.
+/// Roots are top-level actions not referenced by any other action or nomerge
+/// parent plus top-level bridging nomerge roots (`in_world` roots first),
+/// followed by any remaining unvisited actions (for example disconnected
+/// dependency cycles) so no planned action is ever omitted.
 pub(crate) fn write_action_tree(
     buf: &mut String,
     plan: &ResolvePlan,
@@ -40,18 +56,46 @@ pub(crate) fn write_action_tree(
     if n == 0 {
         return;
     }
+    let m = plan.nomerge_nodes.len();
 
-    let mut has_parent = vec![false; n];
+    let mut has_action_parent = vec![false; n];
     for (src, action) in plan.actions.iter().enumerate() {
         for dep in &action.deps {
             if dep.target_index < n && dep.target_index != src {
-                has_parent[dep.target_index] = true;
+                has_action_parent[dep.target_index] = true;
             }
         }
     }
 
-    let mut roots: Vec<usize> = (0..n).filter(|&i| !has_parent[i]).collect();
-    roots.sort_by_key(|&i| (!plan.actions[i].in_world, i));
+    let mut has_nomerge_parent = vec![false; m];
+    let mut action_pulled_by_nomerge = vec![false; n];
+    for (src, node) in plan.nomerge_nodes.iter().enumerate() {
+        for dep in &node.deps {
+            match dep.target {
+                NomergeTarget::Action(idx) if idx < n => {
+                    action_pulled_by_nomerge[idx] = true;
+                }
+                NomergeTarget::Nomerge(idx) if idx < m && idx != src => {
+                    has_nomerge_parent[idx] = true;
+                }
+                NomergeTarget::Action(_) | NomergeTarget::Nomerge(_) => {}
+            }
+        }
+    }
+
+    let mut roots: Vec<TreeNode> = (0..n)
+        .filter(|&i| !has_action_parent[i] && !action_pulled_by_nomerge[i])
+        .map(TreeNode::Action)
+        .chain(
+            (0..m)
+                .filter(|&j| !has_nomerge_parent[j])
+                .map(TreeNode::Nomerge),
+        )
+        .collect();
+    roots.sort_by_key(|&node| match node {
+        TreeNode::Action(i) => (!plan.actions[i].in_world, 0u8, i),
+        TreeNode::Nomerge(j) => (!plan.nomerge_nodes[j].in_world, 1u8, j),
+    });
 
     let ctx = TreeRenderCtx {
         plan,
@@ -60,7 +104,7 @@ pub(crate) fn write_action_tree(
         verbosity,
         style,
     };
-    let mut expanded = HashSet::with_capacity(n);
+    let mut expanded: HashSet<TreeNode> = HashSet::with_capacity(n + m);
 
     for root in roots {
         let mut ancestors = HashSet::new();
@@ -77,27 +121,27 @@ pub(crate) fn write_action_tree(
         );
     }
 
-    // Ensure isolated cycles (every member has an incoming edge) still render.
-    if expanded.len() < n {
-        let mut remaining: Vec<usize> = (0..n).filter(|i| !expanded.contains(i)).collect();
-        remaining.sort_by_key(|&i| (!plan.actions[i].in_world, i));
-        for idx in remaining {
-            if expanded.contains(&idx) {
-                continue;
-            }
-            let mut ancestors = HashSet::new();
-            render_tree_node(
-                &ctx,
-                idx,
-                "",
-                None,
-                true,
-                true,
-                &mut ancestors,
-                &mut expanded,
-                buf,
-            );
+    // Ensure every planned action renders at least once (e.g. isolated cycles).
+    let mut remaining: Vec<usize> = (0..n)
+        .filter(|&i| !expanded.contains(&TreeNode::Action(i)))
+        .collect();
+    remaining.sort_by_key(|&i| (!plan.actions[i].in_world, i));
+    for idx in remaining {
+        if expanded.contains(&TreeNode::Action(idx)) {
+            continue;
         }
+        let mut ancestors = HashSet::new();
+        render_tree_node(
+            &ctx,
+            TreeNode::Action(idx),
+            "",
+            None,
+            true,
+            true,
+            &mut ancestors,
+            &mut expanded,
+            buf,
+        );
     }
 }
 
@@ -121,21 +165,74 @@ fn dep_kind_label(kind: DepEdgeKind) -> &'static str {
     }
 }
 
+fn nomerge_badge(style: Style) -> String {
+    format!("[{}]", style.paint("36", "nomerge     "))
+}
+
+fn format_nomerge_identity(node: &NomergeNode, style: Style) -> String {
+    let color = if node.in_system {
+        "36;1"
+    } else if node.in_world {
+        "32;1"
+    } else {
+        "2"
+    };
+    let mut line = style.paint(color, &node.cpv);
+    if !node.slot.is_empty() {
+        let mut slot_str = format!(":{}", node.slot);
+        if let Some(sub) = &node.subslot {
+            slot_str.push('/');
+            slot_str.push_str(sub);
+        }
+        line.push_str(&style.paint("36", &slot_str));
+    }
+    if !node.repo.is_empty() {
+        line.push_str(&style.paint("2", &format!("::{}", node.repo)));
+    }
+    line
+}
+
+fn format_edge_suffix(edge: Option<EdgeMeta>, verbosity: Verbosity, style: Style) -> String {
+    if verbosity == Verbosity::Quiet {
+        return String::new();
+    }
+    let Some(e) = edge else {
+        return String::new();
+    };
+    let label = dep_kind_label(e.kind);
+    if e.vdb_only {
+        format!(" {}", style.paint("33", &format!("({label}; VDB only)")))
+    } else {
+        format!(" {}", style.paint("2", &format!("({label})")))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tree_node(
     ctx: &TreeRenderCtx<'_>,
-    idx: usize,
+    node: TreeNode,
     prefix: &str,
-    edge_kind: Option<DepEdgeKind>,
+    edge: Option<EdgeMeta>,
     is_root: bool,
     is_last: bool,
-    ancestors: &mut HashSet<usize>,
-    expanded: &mut HashSet<usize>,
+    ancestors: &mut HashSet<TreeNode>,
+    expanded: &mut HashSet<TreeNode>,
     out: &mut String,
 ) {
-    let action = &ctx.plan.actions[idx];
     let style = ctx.style;
-    let badge = action_badge(action, style);
+    let (badge, identity) = match node {
+        TreeNode::Action(idx) => {
+            let action = &ctx.plan.actions[idx];
+            (
+                action_badge(action, style),
+                format_action_identity(action, style),
+            )
+        }
+        TreeNode::Nomerge(idx) => {
+            let nm = &ctx.plan.nomerge_nodes[idx];
+            (nomerge_badge(style), format_nomerge_identity(nm, style))
+        }
+    };
     let branch = if is_root {
         String::new()
     } else if is_last {
@@ -143,17 +240,10 @@ fn render_tree_node(
     } else {
         style.paint("2", "├─ ")
     };
-    let identity = format_action_identity(action, style);
-    let kind_suffix = if ctx.verbosity == Verbosity::Quiet {
-        String::new()
-    } else {
-        edge_kind
-            .map(|k| format!(" {}", style.paint("2", &format!("({})", dep_kind_label(k)))))
-            .unwrap_or_default()
-    };
+    let kind_suffix = format_edge_suffix(edge, ctx.verbosity, style);
 
-    let in_cycle = !ancestors.insert(idx);
-    let already = !in_cycle && !expanded.insert(idx);
+    let in_cycle = !ancestors.insert(node);
+    let already = !in_cycle && !expanded.insert(node);
 
     if in_cycle || already {
         let marker = if in_cycle {
@@ -165,28 +255,67 @@ fn render_tree_node(
             "{badge} {prefix}{branch}{identity}{kind_suffix} {marker}\n"
         ));
         if !in_cycle {
-            ancestors.remove(&idx);
+            ancestors.remove(&node);
         }
         return;
     }
 
-    let is_barrier = ctx
-        .barrier_keys
-        .contains(&(action.cpv.as_str(), action_kind_tag(action.kind)));
-    let tail = format_action_tail(action, ctx.expand, is_barrier, ctx.verbosity, style);
+    let tail = match node {
+        TreeNode::Action(idx) => {
+            let action = &ctx.plan.actions[idx];
+            let is_barrier = ctx
+                .barrier_keys
+                .contains(&(action.cpv.as_str(), action_kind_tag(action.kind)));
+            format_action_tail(action, ctx.expand, is_barrier, ctx.verbosity, style)
+        }
+        TreeNode::Nomerge(_) => String::new(),
+    };
     out.push_str(&format!(
         "{badge} {prefix}{branch}{identity}{kind_suffix}{tail}\n"
     ));
 
-    // Deduplicate multiple edge classes pointing to the same child action.
-    let mut children: Vec<(usize, DepEdgeKind)> = Vec::new();
-    let mut seen_child: HashSet<usize> = HashSet::new();
-    for dep in &action.deps {
-        if dep.target_index >= ctx.plan.actions.len() || dep.target_index == idx {
-            continue;
+    // Deduplicate multiple edge classes pointing to the same child node.
+    let mut children: Vec<(TreeNode, EdgeMeta)> = Vec::new();
+    let mut seen_child: HashSet<TreeNode> = HashSet::new();
+    match node {
+        TreeNode::Action(idx) => {
+            let action = &ctx.plan.actions[idx];
+            for dep in &action.deps {
+                if dep.target_index >= ctx.plan.actions.len() || dep.target_index == idx {
+                    continue;
+                }
+                let child = TreeNode::Action(dep.target_index);
+                if seen_child.insert(child) {
+                    children.push((
+                        child,
+                        EdgeMeta {
+                            kind: dep.kind,
+                            vdb_only: false,
+                        },
+                    ));
+                }
+            }
         }
-        if seen_child.insert(dep.target_index) {
-            children.push((dep.target_index, dep.kind));
+        TreeNode::Nomerge(idx) => {
+            let nm = &ctx.plan.nomerge_nodes[idx];
+            for dep in &nm.deps {
+                let child = match dep.target {
+                    NomergeTarget::Action(t) if t < ctx.plan.actions.len() => TreeNode::Action(t),
+                    NomergeTarget::Nomerge(t) if t < ctx.plan.nomerge_nodes.len() && t != idx => {
+                        TreeNode::Nomerge(t)
+                    }
+                    NomergeTarget::Action(_) | NomergeTarget::Nomerge(_) => continue,
+                };
+                if seen_child.insert(child) {
+                    children.push((
+                        child,
+                        EdgeMeta {
+                            kind: dep.kind,
+                            vdb_only: dep.vdb_only,
+                        },
+                    ));
+                }
+            }
         }
     }
 
@@ -198,12 +327,12 @@ fn render_tree_node(
         format!("{prefix}{}", style.paint("2", "│  "))
     };
     let len = children.len();
-    for (pos, (child_idx, kind)) in children.into_iter().enumerate() {
+    for (pos, (child_node, child_edge)) in children.into_iter().enumerate() {
         render_tree_node(
             ctx,
-            child_idx,
+            child_node,
             &child_prefix,
-            Some(kind),
+            Some(child_edge),
             false,
             pos + 1 == len,
             ancestors,
@@ -211,5 +340,5 @@ fn render_tree_node(
             out,
         );
     }
-    ancestors.remove(&idx);
+    ancestors.remove(&node);
 }

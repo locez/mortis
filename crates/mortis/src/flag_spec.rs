@@ -664,13 +664,8 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     ),
     bool_yn(
         "dynamic-deps",
-        PRUNE,
+        SOLVER | PRUNE,
         "Use live repo deps for installed pkgs [default: y]",
-    ),
-    bool_yn(
-        "dynamic-deps",
-        SOLVER,
-        "Use live repo deps for installed pkgs [default: n]",
     ),
     bare(
         None,

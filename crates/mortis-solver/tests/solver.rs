@@ -882,9 +882,13 @@ fn non_deep_vdb_cutoff_blocks_stale_bdeps_and_transitive_vdb_expansion() {
     // pulls ONLY target + its own live `source-only-tool` BDEPEND — zero spurious
     // transitive VDB deps (`ghost-rdep`) or stale VDB BDEPENDs (`autoconf:2.72`,
     // `meson-format-array`, `python:3.11/3.12`)!
-    let mut ru = req(&["x11-libs/libnotify"]);
-    ru.update = true;
-    for r in [req(&["x11-libs/libnotify"]), ru] {
+    let mut r_static = req(&["x11-libs/libnotify"]);
+    r_static.dynamic_deps = false;
+    let mut ru_static = r_static.clone();
+    ru_static.update = true;
+    let mut ru_default = req(&["x11-libs/libnotify"]);
+    ru_default.update = true;
+    for r in [r_static, ru_static, ru_default] {
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         assert_eq!(
@@ -923,6 +927,7 @@ fn deep_auto_bdeps_keeps_vdb_installed_tools_and_skips_uninstalled_bdeps() {
     r_auto.update = true;
     r_auto.deep = true;
     r_auto.newuse = true;
+    r_auto.dynamic_deps = false;
     let p_auto = Engine::resolve_loaded(&data, &r_auto);
     assert!(p_auto.is_resolved(), "{:?}", p_auto.conflict);
     let auto_cpvs = cpvs(&p_auto);
@@ -965,7 +970,7 @@ fn deep_auto_bdeps_keeps_vdb_installed_tools_and_skips_uninstalled_bdeps() {
 }
 
 #[test]
-fn opt_in_dynamic_deps_substitutes_live_deps_and_preserves_subslot_bindings() {
+fn dynamic_deps_defaults_true_substitutes_live_deps_and_preserves_subslot_bindings() {
     let mut eco = EcoBuilder::new();
     eco.vdb("dev-libs/icu-75.1").slot("0/75");
     eco.repo("dev-libs/icu-75.1").slot("0/75");
@@ -983,32 +988,47 @@ fn opt_in_dynamic_deps_substitutes_live_deps_and_preserves_subslot_bindings() {
     eco.world(&["app-misc/app"]);
     let data = eco.build();
 
-    // Default `dynamic_deps = false` with `--deep --with-bdeps=y` reads VDB deps verbatim.
-    let mut r_static = req(&["@world"]);
-    r_static.deep = true;
-    r_static.with_bdeps = Some(true);
-    let p_static = Engine::resolve_loaded(&data, &r_static);
-    assert!(p_static.is_resolved(), "{:?}", p_static.conflict);
-    assert_eq!(
-        cpvs(&p_static),
-        ["dev-build/stale-bdep-1.0", "dev-libs/stale-dep-1.0"]
+    // Default `dynamic_deps = true` substitutes live repo deps onto VDB (`live-*`, NOT `stale-*`).
+    let mut r_dyn = req(&["@world"]);
+    assert!(
+        r_dyn.dynamic_deps,
+        "ResolveRequest must default dynamic_deps to true"
     );
-
-    // Opt-in `dynamic_deps = true` substitutes live repo deps onto VDB (`live-*`, NOT `stale-*`).
-    let mut r_dyn = r_static;
-    r_dyn.dynamic_deps = true;
+    r_dyn.deep = true;
+    r_dyn.with_bdeps = Some(true);
     let p_dyn = Engine::resolve_loaded(&data, &r_dyn);
     assert!(p_dyn.is_resolved(), "{:?}", p_dyn.conflict);
     assert_eq!(
         cpvs(&p_dyn),
         ["dev-build/live-bdep-1.0", "dev-libs/live-dep-1.0"]
     );
+    // Live-declared edges are NOT marked `vdb_only`.
+    assert_eq!(p_dyn.nomerge_nodes.len(), 1);
+    assert_eq!(p_dyn.nomerge_nodes[0].cpv, "app-misc/app-1.0");
+    assert!(p_dyn.nomerge_nodes[0].deps.iter().all(|d| !d.vdb_only));
 
-    // Built `:=` sub-slot binding `dev-libs/icu:0/75=` is preserved under `dynamic_deps = true`.
+    // Explicit `dynamic_deps = false` reads VDB deps verbatim and tags removed live edges `vdb_only`.
+    let mut r_static = r_dyn;
+    r_static.dynamic_deps = false;
+    let p_static = Engine::resolve_loaded(&data, &r_static);
+    assert!(p_static.is_resolved(), "{:?}", p_static.conflict);
+    assert_eq!(
+        cpvs(&p_static),
+        ["dev-build/stale-bdep-1.0", "dev-libs/stale-dep-1.0"]
+    );
+    assert_eq!(p_static.nomerge_nodes.len(), 1);
+    assert_eq!(p_static.nomerge_nodes[0].cpv, "app-misc/app-1.0");
+    assert_eq!(p_static.nomerge_nodes[0].deps.len(), 2);
+    assert!(
+        p_static.nomerge_nodes[0].deps.iter().all(|d| d.vdb_only),
+        "stale VDB deps dropped from live ebuild must be marked vdb_only: {:?}",
+        p_static.nomerge_nodes
+    );
+
+    // Built `:=` sub-slot binding `dev-libs/icu:0/75=` is preserved under default `dynamic_deps = true`.
     let mut r_sub = req(&["@world"]);
     r_sub.update = true;
     r_sub.deep = true;
-    r_sub.dynamic_deps = true;
     let p_sub = Engine::resolve_loaded(&data, &r_sub);
     assert!(p_sub.is_resolved(), "{:?}", p_sub.conflict);
     let app = p_sub
@@ -1017,4 +1037,172 @@ fn opt_in_dynamic_deps_substitutes_live_deps_and_preserves_subslot_bindings() {
         .find(|a| a.cpv == "app-misc/app-1.0")
         .unwrap();
     assert_eq!(app.change, ChangeKind::SlotRebuild);
+}
+
+#[test]
+fn nomerge_nodes_build_minimal_single_and_multihop_chains_and_skip_direct_roots() {
+    use mortis_plan::{DepEdgeKind, NomergeTarget};
+
+    let mut eco = EcoBuilder::new();
+    // 1. Unchanged @world parent pulling a new slot `[NS]` automake:1.18.
+    eco.vdb("dev-build/automake-1.16.5").slot("1.16");
+    eco.repo("dev-build/automake-1.16.5").slot("1.16");
+    eco.repo("dev-build/automake-1.18.0").slot("1.18");
+    eco.vdb("app-misc/ns-parent-1.0")
+        .rdepend("dev-build/automake:1.18");
+    eco.repo("app-misc/ns-parent-1.0")
+        .rdepend("dev-build/automake:1.18");
+
+    // 2. Multi-hop unchanged chain: `@world top` -> unchanged `mid` -> planned `leaf`.
+    eco.repo("dev-libs/leaf-1.0");
+    eco.vdb("dev-libs/mid-1.0").rdepend("dev-libs/leaf");
+    eco.repo("dev-libs/mid-1.0").rdepend("dev-libs/leaf");
+    eco.vdb("app-misc/top-1.0").rdepend("dev-libs/mid");
+    eco.repo("app-misc/top-1.0").rdepend("dev-libs/mid");
+
+    // 3. Unrelated installed @world package (must NEVER appear in nomerge_nodes).
+    eco.vdb("app-misc/unrelated-1.0");
+    eco.repo("app-misc/unrelated-1.0");
+
+    // 4. Direct @world package upgrading itself (must stay a normal root, NOT bridged).
+    eco.vdb("app-misc/direct-1.0");
+    eco.repo("app-misc/direct-1.0");
+    eco.repo("app-misc/direct-2.0");
+
+    eco.world(&[
+        "app-misc/ns-parent",
+        "app-misc/top",
+        "app-misc/unrelated",
+        "app-misc/direct",
+    ]);
+    let data = eco.build();
+
+    let mut r = req(&["@world"]);
+    r.update = true;
+    r.deep = true;
+    r.newuse = true;
+    let plan = Engine::resolve_loaded(&data, &r);
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+
+    let act_idx = |cpv: &str| {
+        plan.actions
+            .iter()
+            .position(|a| a.cpv == cpv)
+            .unwrap_or_else(|| panic!("missing action {cpv} in {:?}", cpvs(&plan)))
+    };
+    let automake_i = act_idx("dev-build/automake-1.18.0");
+    let leaf_i = act_idx("dev-libs/leaf-1.0");
+    let direct_i = act_idx("app-misc/direct-2.0");
+    assert_eq!(plan.actions[automake_i].change, ChangeKind::NewSlot);
+    assert_eq!(plan.actions[direct_i].change, ChangeKind::Upgrade);
+
+    let nm_cpvs: Vec<&str> = plan.nomerge_nodes.iter().map(|n| n.cpv.as_str()).collect();
+    assert_eq!(
+        nm_cpvs,
+        [
+            "app-misc/ns-parent-1.0",
+            "app-misc/top-1.0",
+            "dev-libs/mid-1.0"
+        ],
+        "must include ONLY bridging VDB nodes, never unrelated packages"
+    );
+
+    let ns_parent = &plan.nomerge_nodes[0];
+    assert!(ns_parent.in_world);
+    assert_eq!(ns_parent.deps.len(), 1);
+    assert_eq!(ns_parent.deps[0].target, NomergeTarget::Action(automake_i));
+    assert_eq!(ns_parent.deps[0].kind, DepEdgeKind::Rdepend);
+    assert!(!ns_parent.deps[0].vdb_only);
+
+    let top = &plan.nomerge_nodes[1];
+    assert!(top.in_world);
+    assert_eq!(top.deps.len(), 1);
+    assert_eq!(top.deps[0].target, NomergeTarget::Nomerge(2));
+    assert_eq!(top.deps[0].kind, DepEdgeKind::Rdepend);
+
+    let mid = &plan.nomerge_nodes[2];
+    assert!(!mid.in_world);
+    assert_eq!(mid.deps.len(), 1);
+    assert_eq!(mid.deps[0].target, NomergeTarget::Action(leaf_i));
+    assert_eq!(mid.deps[0].kind, DepEdgeKind::Rdepend);
+
+    // Direct @world upgrade must NOT be targeted by any nomerge node.
+    assert!(
+        plan.nomerge_nodes
+            .iter()
+            .flat_map(|n| &n.deps)
+            .all(|d| d.target != NomergeTarget::Action(direct_i))
+    );
+}
+
+#[test]
+fn nomerge_vdb_only_distinguishes_removed_live_dep_vs_live_kept_vs_missing_ebuild() {
+    use mortis_plan::{DepEdgeKind, NomergeTarget};
+
+    let mut eco = EcoBuilder::new();
+    eco.repo("dev-libs/stale-child-1.0");
+    eco.repo("dev-libs/kept-child-1.0");
+    eco.repo("dev-libs/no-ebuild-child-1.0");
+
+    // 1. Live ebuild exists and dropped `stale-child` (while keeping `kept-child`).
+    eco.vdb("app-misc/drifted-1.0")
+        .rdepend("dev-libs/stale-child dev-libs/kept-child");
+    eco.repo("app-misc/drifted-1.0")
+        .rdepend("dev-libs/kept-child");
+
+    // 2. Installed VDB package with NO live ebuild in repo -> `vdb_only` must stay `false`.
+    eco.vdb("app-misc/removed-from-tree-1.0")
+        .rdepend("dev-libs/no-ebuild-child");
+
+    eco.world(&["app-misc/drifted", "app-misc/removed-from-tree"]);
+    let data = eco.build();
+
+    let mut r = req(&["@world"]);
+    r.deep = true;
+    r.dynamic_deps = false;
+    let plan = Engine::resolve_loaded(&data, &r);
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+
+    let act_idx = |cpv: &str| plan.actions.iter().position(|a| a.cpv == cpv).unwrap();
+    let stale_i = act_idx("dev-libs/stale-child-1.0");
+    let kept_i = act_idx("dev-libs/kept-child-1.0");
+    let no_eb_i = act_idx("dev-libs/no-ebuild-child-1.0");
+
+    let drifted = plan
+        .nomerge_nodes
+        .iter()
+        .find(|n| n.cpv == "app-misc/drifted-1.0")
+        .unwrap();
+    let stale_edge = drifted
+        .deps
+        .iter()
+        .find(|d| d.target == NomergeTarget::Action(stale_i))
+        .unwrap();
+    assert_eq!(stale_edge.kind, DepEdgeKind::Rdepend);
+    assert!(stale_edge.vdb_only, "dropped live dep must be vdb_only");
+
+    let kept_edge = drifted
+        .deps
+        .iter()
+        .find(|d| d.target == NomergeTarget::Action(kept_i))
+        .unwrap();
+    assert!(
+        !kept_edge.vdb_only,
+        "still-declared live dep must not be vdb_only"
+    );
+
+    let removed = plan
+        .nomerge_nodes
+        .iter()
+        .find(|n| n.cpv == "app-misc/removed-from-tree-1.0")
+        .unwrap();
+    let no_eb_edge = removed
+        .deps
+        .iter()
+        .find(|d| d.target == NomergeTarget::Action(no_eb_i))
+        .unwrap();
+    assert!(
+        !no_eb_edge.vdb_only,
+        "missing live ebuild must not claim vdb_only"
+    );
 }

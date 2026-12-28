@@ -198,6 +198,7 @@ fn conflict_report_fixability_and_resolve_plan_autounmask_fields() {
         schema_version: SCHEMA_VERSION,
         status: ResolveStatus::Unsat,
         actions: Vec::new(),
+        nomerge_nodes: Vec::new(),
         blockers: Vec::new(),
         warnings: Vec::new(),
         conflict: Some(fixable),
@@ -227,17 +228,21 @@ fn conflict_report_fixability_and_resolve_plan_autounmask_fields() {
     // Legacy v1 ResolvePlan omitting all new fields deserializes and omits defaults.
     let legacy = r#"{"schema_version":1,"status":"resolved"}"#;
     let parsed = ResolvePlan::from_json(legacy).unwrap();
+    assert!(parsed.nomerge_nodes.is_empty());
     assert!(!parsed.autounmask_applied);
     assert!(parsed.applied_changes.is_empty());
     let re_val = serde_json::to_value(&parsed).unwrap();
+    assert!(re_val.get("nomerge_nodes").is_none());
     assert!(re_val.get("autounmask_applied").is_none());
     assert!(re_val.get("applied_changes").is_none());
 
-    // ResolveRequest.autounmask_license defaults to None (omitted on wire) and round-trips.
+    // ResolveRequest.autounmask_license defaults to None and dynamic_deps defaults to true (omitted on wire).
     let legacy_req: ResolveRequest = serde_json::from_str(r#"{"targets":["@world"]}"#).unwrap();
     assert_eq!(legacy_req.autounmask_license, None);
+    assert!(legacy_req.dynamic_deps);
     let legacy_req_val = serde_json::to_value(&legacy_req).unwrap();
     assert!(legacy_req_val.get("autounmask_license").is_none());
+    assert!(legacy_req_val.get("dynamic_deps").is_none());
 
     let no_lic_req = ResolveRequest {
         targets: vec!["app-misc/eula".into()],

@@ -189,6 +189,7 @@ impl DepcleanPlan {
             schema_version: SCHEMA_VERSION,
             status: ResolveStatus::Resolved,
             actions,
+            nomerge_nodes: Vec::new(),
             blockers: Vec::new(),
             warnings: self.warnings.clone(),
             conflict: None,

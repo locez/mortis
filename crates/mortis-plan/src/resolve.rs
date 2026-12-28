@@ -8,12 +8,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PlanError, SCHEMA_VERSION};
 
+const fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
 /// Input parameters to a dependency resolution run (mirrors emerge flags).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveRequest {
     /// Atoms or sets to resolve (e.g. `@world`, `dev-libs/openssl`).
     #[serde(default)]
@@ -65,8 +73,8 @@ pub struct ResolveRequest {
     pub empty_tree: bool,
     /// `--dynamic-deps=y|n`: substitute live repository cache dependencies onto
     /// installed VDB packages while preserving built `:=` sub-slot atoms
-    /// (default `false` for resolve/weave/upgrade).
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// (default `true`, matching Portage 3.0.83).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub dynamic_deps: bool,
     /// `--autounmask-license[=y|n]`: `None` or `Some(true)` allows license
     /// changes in [`ConflictReport::config_changes`]; `Some(false)` withholds
@@ -97,6 +105,37 @@ pub struct ResolveRequest {
     /// (`None` = Portage default: disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usepkg_exclude_live: Option<bool>,
+}
+
+impl Default for ResolveRequest {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            update: false,
+            deep: false,
+            newuse: false,
+            changed_use: false,
+            with_bdeps: None,
+            noreplace: false,
+            changed_slot: false,
+            usepkg: false,
+            getbinpkg: false,
+            usepkgonly: false,
+            binpkg_respect_use: None,
+            rebuilt_binaries: None,
+            binpkg_changed_deps: None,
+            oneshot: false,
+            empty_tree: false,
+            dynamic_deps: true,
+            autounmask_license: None,
+            exclude: Vec::new(),
+            usepkg_exclude: Vec::new(),
+            usepkg_include: Vec::new(),
+            getbinpkg_exclude: Vec::new(),
+            getbinpkg_include: Vec::new(),
+            usepkg_exclude_live: None,
+        }
+    }
 }
 
 /// Overall outcome of dependency resolution.
@@ -665,6 +704,63 @@ pub struct RebuildCause {
     pub rebuilt: Vec<String>,
 }
 
+/// Target of a [`NomergeDep`] edge emitted by an unchanged installed VDB
+/// context package in [`ResolvePlan::nomerge_nodes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(
+    tag = "target_kind",
+    content = "target_index",
+    rename_all = "snake_case"
+)]
+pub enum NomergeTarget {
+    /// Index into [`ResolvePlan::actions`].
+    Action(usize),
+    /// Index into [`ResolvePlan::nomerge_nodes`].
+    Nomerge(usize),
+}
+
+/// One dependency edge from an unchanged installed [`NomergeNode`] toward
+/// either a planned action or another bridging [`NomergeNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NomergeDep {
+    /// Destination node (either an action index or another nomerge node index).
+    #[serde(flatten)]
+    pub target: NomergeTarget,
+    /// Portage dependency class.
+    pub kind: DepEdgeKind,
+    /// True when `--dynamic-deps=n` is active, a live repository ebuild exists
+    /// for the parent VDB package, and that live ebuild no longer declares a
+    /// matching active dependency on the child (stale VDB metadata only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vdb_only: bool,
+}
+
+/// An unchanged installed VDB package included solely as a `[nomerge     ]`
+/// context parent in `-t` / `--tree` views so pulled non-root actions are not
+/// rendered as unattributed top-level orphans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NomergeNode {
+    /// Installed `category/package-version`.
+    pub cpv: String,
+    /// Installed `SLOT`.
+    pub slot: String,
+    /// Installed `SUBSLOT`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subslot: Option<String>,
+    /// Owning repository recorded in VDB (empty if unknown).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub repo: String,
+    /// True if the package belongs to `@world` (`@selected ∪ @system ∪ @profile`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_world: bool,
+    /// True if the package belongs to `@system`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_system: bool,
+    /// Outgoing dependency edges toward bridging nomerge nodes or planned actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<NomergeDep>,
+}
+
 /// Result of one `mortis resolve` run (`schema_version = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvePlan {
@@ -675,6 +771,10 @@ pub struct ResolvePlan {
     /// Ordered actions (empty on UNSAT).
     #[serde(default)]
     pub actions: Vec<PlannedAction>,
+    /// Minimal unchanged installed VDB parent chains bridging `@world`/requested
+    /// roots to non-root planned actions for `-t` / `--tree` `[nomerge]` display.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nomerge_nodes: Vec<NomergeNode>,
     /// Blockers observed or resolved in the plan.
     #[serde(default)]
     pub blockers: Vec<PlannedBlocker>,
