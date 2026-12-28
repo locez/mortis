@@ -9,17 +9,20 @@ SAT cells against real `emerge -pv`, comparing `(cpv, kind, slot, USE)`.
 
 import hashlib
 import http.server
+import json
 import os
 import platform
 import re
 import shutil
 import threading
+import time
 from pathlib import Path
 
 from parity_eapi import run_eapi_parity_cases
 from parity_extra import (
     compare_sat_case,
     diff_common_sat_actions,
+    parse_emerge_pc,
     parse_emerge_pv,
     parse_mortis_resolve,
     portage_nonroot_env,
@@ -46,6 +49,7 @@ def _write_ebuild_and_cache(
     cat: str,
     pf: str,
     *,
+    eapi: str = "8",
     slot: str = "0",
     iuse: str = "",
     rdepend: str = "",
@@ -53,18 +57,21 @@ def _write_ebuild_and_cache(
     bdepend: str = "",
     pdepend: str = "",
     idepend: str = "",
+    required_use: str = "",
+    restrict: str = "",
     properties: str = "",
+    license: str = "MIT",
     keywords: str = "amd64 arm64",
 ):
     pn = _cpv_to_cp(f"{cat}/{pf}").split("/", 1)[1]
     eb_dir = repo / cat / pn
     eb_dir.mkdir(parents=True, exist_ok=True)
     lines = [
-        "EAPI=8",
+        f"EAPI={eapi}",
         f'DESCRIPTION="synthetic parity package {cat}/{pf}"',
         f'SLOT="{slot}"',
         f'KEYWORDS="{keywords}"',
-        'LICENSE="MIT"',
+        f'LICENSE="{license}"',
     ]
     for key, val in (
         ("IUSE", iuse),
@@ -73,6 +80,8 @@ def _write_ebuild_and_cache(
         ("BDEPEND", bdepend),
         ("PDEPEND", pdepend),
         ("IDEPEND", idepend),
+        ("REQUIRED_USE", required_use),
+        ("RESTRICT", restrict),
         ("PROPERTIES", properties),
     ):
         if val:
@@ -85,9 +94,9 @@ def _write_ebuild_and_cache(
     kv = {
         "DEFINED_PHASES": "-",
         "DESCRIPTION": f"synthetic parity package {cat}/{pf}",
-        "EAPI": "8",
+        "EAPI": eapi,
         "KEYWORDS": keywords,
-        "LICENSE": "MIT",
+        "LICENSE": license,
         "SLOT": slot,
         "_md5_": hashlib.md5(eb_bytes).hexdigest(),
     }
@@ -98,6 +107,8 @@ def _write_ebuild_and_cache(
         ("BDEPEND", bdepend),
         ("PDEPEND", pdepend),
         ("IDEPEND", idepend),
+        ("REQUIRED_USE", required_use),
+        ("RESTRICT", restrict),
         ("PROPERTIES", properties),
     ):
         if val:
@@ -123,12 +134,12 @@ def _write_binpkg_catalog(base_dir: Path, arch: str, chost: str, specs: list[dic
             "CPV": cpv,
             "BUILD_ID": bid,
             "BUILD_TIME": str(sp.get("BUILD_TIME", 1700000000)),
-            "EAPI": "8",
-            "KEYWORDS": arch,
-            "LICENSE": "MIT",
+            "EAPI": sp.get("EAPI", "8"),
+            "KEYWORDS": sp.get("KEYWORDS", arch),
+            "LICENSE": sp.get("LICENSE", "MIT"),
             "SLOT": sp.get("SLOT", "0"),
-            "CHOST": chost,
-            "REPO": "synth",
+            "CHOST": sp.get("CHOST", chost),
+            "REPO": sp.get("REPO", "synth"),
             "USE": sp.get("USE", ""),
             "IUSE": sp.get("IUSE", ""),
             "DEFINED_PHASES": "-",
@@ -932,7 +943,693 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         failures.extend(_run_eapi5_profile_set_cases(mortis_bin, base, arch, chost, nonroot))
         # Targeted EAPI 0–9 semantic differential parity (M78–M88).
         failures.extend(run_eapi_parity_cases(mortis_bin, base, arch, chost, nonroot))
+        # Targeted SAT Safety Matrix (M89–M96).
+        failures.extend(_run_safety_matrix_m89_m96(mortis_bin, base, arch, chost, clean_env, nonroot))
         return failures
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def _init_safety_root(
+    sub: Path,
+    arch: str,
+    chost: str,
+    *,
+    repo_name: str = "safety",
+    extra_make: str = "",
+    features_extra: str = "",
+) -> tuple[Path, Path, Path]:
+    shutil.rmtree(sub, ignore_errors=True)
+    eprefix = sub / "eprefix"
+    repo = sub / "repo"
+    pkgdir = sub / "pkgdir"
+    for d in (
+        eprefix / "usr/share/portage/config",
+        eprefix / "etc/portage/repos.conf",
+        eprefix / "var/db/pkg",
+        eprefix / "var/lib/portage",
+        eprefix / "var/cache/edb",
+        eprefix / "var/tmp",
+        eprefix / "distfiles",
+        pkgdir,
+        repo / "profiles/default",
+        repo / "metadata/md5-cache/app-misc",
+        repo / "metadata/md5-cache/dev-libs",
+        repo / "licenses",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(eprefix / "var/tmp", 0o1777)
+
+    repos_txt = f"[DEFAULT]\nmain-repo = {repo_name}\n\n[{repo_name}]\nlocation = {repo}\n"
+    _mirror_portage_share(eprefix, repos_txt)
+    (repo / "profiles/repo_name").write_text(f"{repo_name}\n")
+    (repo / "profiles/categories").write_text("app-misc\ndev-libs\nsys-devel\n")
+    (repo / "profiles/arch.list").write_text("amd64\narm64\n")
+    (repo / "profiles/profiles.desc").write_text("amd64 default stable\narm64 default stable\n")
+    (repo / "profiles/use.desc").write_text(
+        "a - flag a\nb - flag b\nc - flag c\nfeat - feature\nfoo - foo\nssl - ssl\nx - flag x\n"
+    )
+    for lic in ("MIT", "EULA-TEST"):
+        (repo / "licenses" / lic).write_text(f"{lic}\n")
+    (repo / "metadata/layout.conf").write_text("masters =\nthin-manifests = true\ncache-formats = md5-dict\n")
+    (repo / "profiles/default/eapi").write_text("8\n")
+    (repo / "profiles/default/make.defaults").write_text(
+        f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\n'
+        'USE=""\nUSE_EXPAND="VIDEO_CARDS"\n'
+    )
+    (repo / "profiles/default/packages").write_text("")
+    os.symlink(repo / "profiles/default", eprefix / "etc/portage/make.profile")
+    (eprefix / "var/lib/portage/world").write_text("")
+    (eprefix / "etc/portage/make.conf").write_text(
+        f'PORTAGE_TMPDIR="{eprefix}/var/tmp"\n'
+        f'PKGDIR="{pkgdir}"\n'
+        f'DISTDIR="{eprefix}/distfiles"\n'
+        f'ACCEPT_KEYWORDS="{arch}"\n'
+        'ACCEPT_LICENSE="*"\n'
+        'FEATURES="-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox '
+        '-pid-sandbox -mount-sandbox -news -binpkg-request-signature binpkg-ignore-signature'
+        f'{(" " + features_extra) if features_extra else ""}"\n'
+        f"{extra_make}"
+    )
+    return eprefix, repo, pkgdir
+
+
+def _write_vdb_files(eprefix: Path, cat: str, pf: str, **files: str):
+    vdb_dir = eprefix / "var/db/pkg" / cat / pf
+    for name, content in files.items():
+        (vdb_dir / name).write_text(content)
+
+
+def _compare_depclean_case(
+    name: str,
+    eprefix: Path,
+    mortis_bin: Path,
+    flags: list[str],
+    clean_env: dict,
+    nonroot: dict,
+    *,
+    extra_env: dict | None = None,
+    expect_fail: bool = False,
+    expected_remove: set[str] | None = None,
+) -> list[str]:
+    base_e = {**clean_env, **nonroot, **(extra_env or {})}
+    em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+    t0 = time.monotonic()
+    pe = run_cmd(["emerge", "-pc", "--color=n", "--ignore-default-opts", *flags], env=em_env)
+    te = time.monotonic() - t0
+    t1 = time.monotonic()
+    pm = run_cmd(
+        [str(mortis_bin), "prune", "-p", "--ignore-default-opts", "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags],
+        env=base_e,
+    )
+    tm = time.monotonic() - t1
+
+    if expect_fail:
+        if pe.returncode == 0 or pm.returncode == 0:
+            msg = f"[{name}] expected both to fail closed, got emerge={pe.returncode} mortis={pm.returncode}"
+            print(f"  [FAIL] {msg}")
+            return [msg]
+        print(f"  [OK] {name}: both failed closed (emerge rc={pe.returncode} {te:.2f}s / mortis rc={pm.returncode} {tm:.2f}s)")
+        return []
+
+    if pe.returncode != 0 or pm.returncode != 0:
+        msg = (
+            f"[{name}] unexpected depclean failure: emerge={pe.returncode} mortis={pm.returncode} "
+            f"(emerge={(pe.stderr or pe.stdout).strip().splitlines()[-3:]!r}, "
+            f"mortis={(pm.stderr or pm.stdout).strip().splitlines()[-3:]!r})"
+        )
+        print(f"  [FAIL] {msg}")
+        return [msg]
+
+    e_set = parse_emerge_pc(pe.stdout)
+    m_set = {r["cpv"] for r in json.loads(pm.stdout).get("remove", [])}
+    diffs = []
+    if e_set != m_set:
+        diffs.append(f"only_emerge={sorted(e_set - m_set)} only_mortis={sorted(m_set - e_set)}")
+    if expected_remove is not None and m_set != expected_remove:
+        diffs.append(f"got={sorted(m_set)} expected={sorted(expected_remove)}")
+    if diffs:
+        msg = f"[{name}] {'; '.join(diffs)}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
+    print(f"  [OK] {name}: {len(m_set)} depclean removal(s) exact match {sorted(m_set)} (emerge {te:.2f}s vs mortis {tm:.2f}s)")
+    return []
+
+
+def _compare_ordered_sat_case(
+    name: str,
+    eprefix: Path,
+    mortis_bin: Path,
+    flags: list[str],
+    clean_env: dict,
+    nonroot: dict,
+    *,
+    extra_env: dict | None = None,
+    want_order: list[str] | None = None,
+) -> tuple[list[str], dict | None]:
+    base_e = {**clean_env, **nonroot, **(extra_env or {})}
+    em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+    e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
+    m_cmd = [
+        str(mortis_bin), "resolve", "--ignore-default-opts",
+        "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+    ]
+    pe = run_cmd(e_cmd, env=em_env)
+    pm = run_cmd(m_cmd, env=base_e)
+    if pe.returncode != pm.returncode:
+        msg = f"[{name}] exit code mismatch: emerge={pe.returncode} mortis={pm.returncode}"
+        print(f"  [FAIL] {msg}")
+        return [msg], None
+    if pe.returncode != 0:
+        print(f"  [OK] {name}: both exited {pe.returncode}")
+        return [], None
+    e_map = parse_emerge_pv(pe.stdout)
+    m_doc = json.loads(pm.stdout)
+    m_map = parse_mortis_resolve(pm.stdout)
+    e_order = list(e_map.keys())
+    m_order = [a["cpv"] for a in m_doc.get("actions", [])]
+    diffs = diff_common_sat_actions(e_map, m_map, check_repo=True)
+    if set(e_map) != set(m_map):
+        diffs.append(f"only_emerge={sorted(set(e_map) - set(m_map))} only_mortis={sorted(set(m_map) - set(e_map))}")
+    if e_order != m_order:
+        diffs.append(f"order mismatch: emerge={e_order} mortis={m_order}")
+    if want_order is not None and m_order != want_order:
+        diffs.append(f"unexpected order: got={m_order} want={want_order}")
+    if diffs:
+        msg = f"[{name}] {'; '.join(diffs)}"
+        print(f"  [FAIL] {msg}")
+        return [msg], m_doc
+    print(f"  [OK] {name}: order={m_order} exact match")
+    return [], m_doc
+
+
+def _run_safety_matrix_m89_m96(
+    mortis_bin: Path,
+    base: Path,
+    arch: str,
+    chost: str,
+    clean_env: dict,
+    nonroot: dict,
+) -> list[str]:
+    print("=== Tier 3e: SAT Safety Matrix (M89–M96) ===")
+    sbase = base / "sat_safety_m89_m96"
+    shutil.rmtree(sbase, ignore_errors=True)
+    failures: list[str] = []
+    elf_arch = "aarch64" if arch == "arm64" else "x86_64"
+    elf_desc = "ARM aarch64" if arch == "arm64" else "x86-64"
+    musl_chost = "aarch64-unknown-linux-musl" if arch == "arm64" else "x86_64-pc-linux-musl"
+
+    def run_sat(eprefix: Path, name: str, flags: list[str], extra_env: dict | None = None):
+        base_e = {**clean_env, **nonroot, **(extra_env or {})}
+        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+        failures.extend(
+            compare_sat_case(
+                name,
+                ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags],
+                [
+                    str(mortis_bin), "resolve", "--ignore-default-opts",
+                    "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+                ],
+                emerge_env=em_env,
+                mortis_env=base_e,
+                check_repo=True,
+            )
+        )
+
+    # --- M89: depclean fail-closed on unsatisfied static/dynamic dep + depclean-lib-check ---
+    ep89a, repo89a, _ = _init_safety_root(sbase / "m89a", arch, chost)
+    _write_ebuild_and_cache(repo89a, "app-misc", "dc-app-1.0", rdepend="dev-libs/dc-missing")
+    _write_ebuild_and_cache(repo89a, "app-misc", "dc-orphan-1.0")
+    write_synthetic_vdb(ep89a, "app-misc", "dc-app-1.0", rdepend="dev-libs/dc-missing", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep89a, "app-misc", "dc-orphan-1.0", repo="safety", counter=2, with_bin=False)
+    (ep89a / "var/lib/portage/world").write_text("app-misc/dc-app\n")
+    failures.extend(_compare_depclean_case("M89a-depclean-unsat-static-fail-closed", ep89a, mortis_bin, ["--dynamic-deps=n"], clean_env, nonroot, expect_fail=True))
+
+    ep89b, repo89b, _ = _init_safety_root(sbase / "m89b", arch, chost)
+    _write_ebuild_and_cache(repo89b, "app-misc", "dc-dyn-1.0", rdepend="|| ( dev-libs/dc-miss-a dev-libs/dc-miss-b )")
+    _write_ebuild_and_cache(repo89b, "app-misc", "dc-orphan-1.0")
+    write_synthetic_vdb(ep89b, "app-misc", "dc-dyn-1.0", rdepend="", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep89b, "app-misc", "dc-orphan-1.0", repo="safety", counter=2, with_bin=False)
+    (ep89b / "var/lib/portage/world").write_text("app-misc/dc-dyn\n")
+    failures.extend(_compare_depclean_case("M89b-depclean-unsat-dynamic-anyof-fail-closed", ep89b, mortis_bin, ["--dynamic-deps=y"], clean_env, nonroot, expect_fail=True))
+
+    def _setup_m89_elf(tag: str, *, features_extra: str, restrict_libfoo: str = "") -> Path:
+        ep, rp, _ = _init_safety_root(sbase / tag, arch, chost, features_extra=features_extra)
+        _write_ebuild_and_cache(rp, "app-misc", "dc-elf-app-1.0")
+        _write_ebuild_and_cache(rp, "dev-libs", "dc-libfoo-1.0", rdepend="dev-libs/dc-libbar", restrict=restrict_libfoo)
+        _write_ebuild_and_cache(rp, "dev-libs", "dc-libbar-1.0")
+        _write_ebuild_and_cache(rp, "app-misc", "dc-orphan-1.0")
+        write_synthetic_vdb(ep, "app-misc", "dc-elf-app-1.0", repo="safety", counter=1, with_bin=False)
+        write_synthetic_vdb(ep, "dev-libs", "dc-libfoo-1.0", rdepend="dev-libs/dc-libbar", repo="safety", counter=2, with_bin=False)
+        write_synthetic_vdb(ep, "dev-libs", "dc-libbar-1.0", repo="safety", counter=3, with_bin=False)
+        write_synthetic_vdb(ep, "app-misc", "dc-orphan-1.0", repo="safety", counter=4, with_bin=False)
+        # Populate real on-disk objects, CONTENTS, and ld.so.conf so Portage's LinkageMapELF
+        # and mortis's depclean_libs both inspect real link-level consumers.
+        (ep / "etc/ld.so.conf").write_text(f"{ep}/usr/lib64\n")
+        for rel, cat, pf, needed, extra in (
+            (
+                "usr/bin/dc-elf-app", "app-misc", "dc-elf-app-1.0",
+                f"ELF 64-bit LSB pie executable, {elf_desc};{ep}/usr/bin/dc-elf-app;;{ep}/usr/lib64;libdcfoo.so.1,libc.so.6;{elf_arch}\n",
+                {},
+            ),
+            (
+                "usr/lib64/libdcfoo.so.1", "dev-libs", "dc-libfoo-1.0",
+                f"ELF 64-bit LSB shared object, {elf_desc};{ep}/usr/lib64/libdcfoo.so.1;libdcfoo.so.1;;libc.so.6;{elf_arch}\n",
+                {"RESTRICT": f"{restrict_libfoo}\n"} if restrict_libfoo else {},
+            ),
+            (
+                "usr/lib64/libdcbar.so.1", "dev-libs", "dc-libbar-1.0",
+                f"ELF 64-bit LSB shared object, {elf_desc};{ep}/usr/lib64/libdcbar.so.1;libdcbar.so.1;;libc.so.6;{elf_arch}\n",
+                {},
+            ),
+        ):
+            fp = ep / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            payload = f"synthetic-elf:{pf}\n".encode()
+            fp.write_bytes(payload)
+            md5 = hashlib.md5(payload).hexdigest()
+            mt = int(fp.stat().st_mtime)
+            _write_vdb_files(
+                ep, cat, pf,
+                CONTENTS=f"obj {ep}/{rel} {md5} {mt}\n",
+                **{"NEEDED.ELF.2": needed, **extra},
+            )
+        (ep / "var/lib/portage/world").write_text("app-misc/dc-elf-app\n")
+        return ep
+
+    ep89c = _setup_m89_elf("m89c", features_extra="-preserve-libs")
+    failures.extend(
+        _compare_depclean_case(
+            "M89c-depclean-lib-check-no-preserve-libs",
+            ep89c, mortis_bin, ["--dynamic-deps=n"], clean_env, nonroot,
+            expected_remove={"app-misc/dc-orphan-1.0"},
+        )
+    )
+    ep89d_pl = _setup_m89_elf("m89d_pl", features_extra="preserve-libs")
+    failures.extend(
+        _compare_depclean_case(
+            "M89d-depclean-lib-check-preserve-libs-on",
+            ep89d_pl, mortis_bin, ["--dynamic-deps=n"], clean_env, nonroot,
+            expected_remove={"app-misc/dc-orphan-1.0", "dev-libs/dc-libbar-1.0", "dev-libs/dc-libfoo-1.0"},
+        )
+    )
+    ep89d_rs = _setup_m89_elf("m89d_rs", features_extra="preserve-libs", restrict_libfoo="preserve-libs")
+    failures.extend(
+        _compare_depclean_case(
+            "M89e-depclean-lib-check-restrict-preserve-libs",
+            ep89d_rs, mortis_bin, ["--dynamic-deps=n"], clean_env, nonroot,
+            expected_remove={"app-misc/dc-orphan-1.0"},
+        )
+    )
+
+    # --- M90: non-deep -u1/-1 complete_if_new_ver / complete_if_new_use protecting @world reverse deps ---
+    ep90, repo90, _ = _init_safety_root(sbase / "m90", arch, chost, extra_make='USE="ssl"\n')
+    _write_ebuild_and_cache(repo90, "dev-libs", "nd-lib-1.0", iuse="ssl")
+    _write_ebuild_and_cache(repo90, "dev-libs", "nd-lib-2.0", iuse="ssl")
+    _write_ebuild_and_cache(repo90, "app-misc", "nd-app-1.0", rdepend="<dev-libs/nd-lib-2.0 dev-libs/nd-lib[ssl]")
+    write_synthetic_vdb(ep90, "dev-libs", "nd-lib-1.0", iuse="ssl", use="ssl", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep90, "app-misc", "nd-app-1.0", rdepend="<dev-libs/nd-lib-2.0 dev-libs/nd-lib[ssl]", repo="safety", counter=2, with_bin=False)
+    (ep90 / "var/lib/portage/world").write_text("app-misc/nd-app\n")
+    run_sat(ep90, "M90a-nondeep-u1-holdback-rdep-ceiling", ["-u1", "--dynamic-deps=n", "dev-libs/nd-lib"])
+    run_sat(ep90, "M90b-nondeep-1-pin-rdep-conflict-unsat", ["-1", "--dynamic-deps=n", "=dev-libs/nd-lib-2.0"])
+    run_sat(ep90, "M90d-nondeep-1-use-flip-protects-rdep", ["-1", "--dynamic-deps=n", "dev-libs/nd-lib"], extra_env={"USE": "-ssl"})
+
+    ep90c, repo90c, _ = _init_safety_root(sbase / "m90c", arch, chost)
+    _write_ebuild_and_cache(repo90c, "dev-libs", "nd-co-lib-1.0")
+    _write_ebuild_and_cache(repo90c, "dev-libs", "nd-co-lib-2.0")
+    _write_ebuild_and_cache(repo90c, "app-misc", "nd-co-app-1.0", rdepend="<dev-libs/nd-co-lib-2.0")
+    _write_ebuild_and_cache(repo90c, "app-misc", "nd-co-app-2.0", rdepend=">=dev-libs/nd-co-lib-1.0")
+    write_synthetic_vdb(ep90c, "dev-libs", "nd-co-lib-1.0", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep90c, "app-misc", "nd-co-app-1.0", rdepend="<dev-libs/nd-co-lib-2.0", repo="safety", counter=2, with_bin=False)
+    (ep90c / "var/lib/portage/world").write_text("app-misc/nd-co-app\n")
+    # Strict 1:1 co-upgrade under -uD @world
+    run_sat(ep90c, "M90c-world-uD-co-upgrades-rdep", ["-uD", "--dynamic-deps=n", "@world"])
+    # On non-deep `-1 =dev-libs/nd-co-lib-2.0`, Portage refuses (rc=1) to avoid breaking
+    # installed nd-co-app-1.0 while mortis SAT safely co-upgrades both (never leaving nd-co-app-1.0 broken).
+    pe90 = run_cmd(
+        ["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", "=dev-libs/nd-co-lib-2.0"],
+        env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep90c)},
+    )
+    pm90 = run_cmd(
+        [
+            str(mortis_bin), "resolve", "--ignore-default-opts",
+            "--config-root", str(ep90c), "--root", str(ep90c), "--json",
+            "-1", "--dynamic-deps=n", "=dev-libs/nd-co-lib-2.0",
+        ],
+        env={**clean_env, **nonroot},
+    )
+    m90_cpvs = sorted(parse_mortis_resolve(pm90.stdout)) if pm90.returncode == 0 else []
+    if pe90.returncode == 0 or pm90.returncode != 0 or m90_cpvs != ["app-misc/nd-co-app-2.0", "dev-libs/nd-co-lib-2.0"]:
+        msg = f"[M90e-nondeep-1-pin-co-upgrades-rdep] emerge_rc={pe90.returncode} mortis_rc={pm90.returncode} mortis={m90_cpvs}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+    else:
+        print("  [OK] M90e-nondeep-1-pin-co-upgrades-rdep: emerge refused (rc=1); mortis safely co-upgraded ['app-misc/nd-co-app-2.0', 'dev-libs/nd-co-lib-2.0']")
+
+    # --- M91: CHOST musl-vs-glibc binpkg rejection & ACCEPT_CHOSTS regex ---
+    ep91, repo91, pkgdir91 = _init_safety_root(
+        sbase / "m91", arch, chost,
+        extra_make=f'ACCEPT_CHOSTS="{chost} i[3-6]86-pc-linux-gnu"\n',
+    )
+    _write_ebuild_and_cache(repo91, "app-misc", "chost-musl-1.0")
+    _write_ebuild_and_cache(repo91, "app-misc", "chost-i686-1.0")
+    _write_binpkg_catalog(
+        pkgdir91, arch, chost,
+        [
+            {"CPV": "app-misc/chost-musl-1.0", "BUILD_ID": 1, "CHOST": musl_chost, "REPO": "safety"},
+            {"CPV": "app-misc/chost-i686-1.0", "BUILD_ID": 1, "CHOST": "i686-pc-linux-gnu", "REPO": "safety"},
+        ],
+    )
+    run_sat(ep91, "M91a-chost-musl-k-fallback-ebuild", ["-1k", "--dynamic-deps=n", "app-misc/chost-musl"])
+    run_sat(ep91, "M91b-chost-musl-K-unsat", ["-1K", "--dynamic-deps=n", "app-misc/chost-musl"])
+    run_sat(ep91, "M91c-accept-chosts-regex-accept-i686", ["-1K", "--dynamic-deps=n", "app-misc/chost-i686"])
+    # Verify M91b conflict in mortis is marked unfixable with zero config_changes
+    pm91 = run_cmd(
+        [
+            str(mortis_bin), "resolve", "--ignore-default-opts",
+            "--config-root", str(ep91), "--root", str(ep91), "--json",
+            "-1K", "--dynamic-deps=n", "app-misc/chost-musl",
+        ],
+        env={**clean_env, **nonroot},
+    )
+    conf91 = json.loads(pm91.stdout).get("conflict") or {}
+    if conf91.get("config_changes") or not conf91.get("has_unfixable_conjunctive"):
+        msg = f"[M91b-non-autounmask] expected unfixable CHOST conflict with empty config_changes, got {conf91!r}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+
+    # --- M92: slotmove 0 1 with bound :0/0= + versioned guard + soft-blocker (!) takeover ---
+    ep92, repo92, _ = _init_safety_root(sbase / "m92", arch, chost)
+    upd92 = repo92 / "profiles/updates"
+    upd92.mkdir(parents=True, exist_ok=True)
+    (upd92 / "1Q-2026").write_text(
+        "slotmove dev-libs/sm-foo 0 1\n"
+        "slotmove >=dev-libs/sm-bar-2.0 0 1\n"
+    )
+    _write_ebuild_and_cache(repo92, "dev-libs", "sm-foo-1.0", slot="1")
+    _write_ebuild_and_cache(repo92, "dev-libs", "sm-bar-1.0", slot="0")
+    _write_ebuild_and_cache(repo92, "app-misc", "sm-app-1.0", rdepend="dev-libs/sm-foo:1= dev-libs/sm-bar:0")
+    _write_ebuild_and_cache(repo92, "app-misc", "tk-old-1.0")
+    _write_ebuild_and_cache(repo92, "app-misc", "tk-new-1.0", rdepend="!app-misc/tk-old")
+    _write_ebuild_and_cache(repo92, "app-misc", "tk-app-1.0", rdepend="app-misc/tk-new")
+    write_synthetic_vdb(ep92, "dev-libs", "sm-foo-1.0", slot="0", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep92, "dev-libs", "sm-bar-1.0", slot="0", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(ep92, "app-misc", "sm-app-1.0", rdepend="dev-libs/sm-foo:0/0= dev-libs/sm-bar:0", repo="safety", counter=3, with_bin=False)
+    write_synthetic_vdb(ep92, "app-misc", "tk-old-1.0", repo="safety", counter=4, with_bin=False)
+    (ep92 / "var/lib/portage/world").write_text("app-misc/sm-app\n")
+    run_sat(ep92, "M92a-slotmove-bound-subslot-zero-spurious-rebuilds", ["-uD", "--dynamic-deps=n", "@world"])
+    run_sat(ep92, "M92b-soft-blocker-takeover-resolution", ["-1", "--dynamic-deps=n", "app-misc/tk-app"])
+
+    # --- M93: multi-slot @world (gcc:13+14 -> 15) + -N/-U downgrade prevention ---
+    ep93a, repo93a, _ = _init_safety_root(sbase / "m93a", arch, chost)
+    for ver, sl in (("13.2", "13"), ("14.2", "14"), ("15.1", "15")):
+        _write_ebuild_and_cache(repo93a, "sys-devel", f"ms-gcc-{ver}", slot=sl)
+    write_synthetic_vdb(ep93a, "sys-devel", "ms-gcc-13.2", slot="13", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep93a, "sys-devel", "ms-gcc-14.2", slot="14", repo="safety", counter=2, with_bin=False)
+    (ep93a / "var/lib/portage/world").write_text("sys-devel/ms-gcc\n")
+    run_sat(ep93a, "M93a-multislot-world-installs-new-slot-15", ["-u", "--dynamic-deps=n", "@world"])
+
+    ep93b, repo93b, _ = _init_safety_root(sbase / "m93b", arch, chost)
+    _write_ebuild_and_cache(repo93b, "sys-devel", "ms-gcc-14.2", slot="14")
+    _write_ebuild_and_cache(repo93b, "sys-devel", "ms-gcc-15.1", slot="15", rdepend="!sys-devel/ms-gcc:13")
+    write_synthetic_vdb(ep93b, "sys-devel", "ms-gcc-13.2", slot="13", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep93b, "sys-devel", "ms-gcc-14.2", slot="14", repo="safety", counter=2, with_bin=False)
+    (ep93b / "var/lib/portage/world").write_text("sys-devel/ms-gcc\n")
+    run_sat(ep93b, "M93b-multislot-world-unblocks-obsolete-slot", ["-u", "--dynamic-deps=n", "@world"])
+
+    # M93c/d: SAT-9 downgrade prevention under -uDN/-uDU when 2.0 hits a masked dep (or held-back subslot)
+    ep93c, repo93c, _ = _init_safety_root(sbase / "m93c", arch, chost, extra_make='USE="ssl"\n')
+    (repo93c / "profiles/package.mask").write_text("app-misc/dg-masked\n")
+    _write_ebuild_and_cache(repo93c, "app-misc", "dg-masked-1.0")
+    _write_ebuild_and_cache(repo93c, "app-misc", "dg-pkg-1.0", iuse="ssl")
+    _write_ebuild_and_cache(repo93c, "app-misc", "dg-pkg-2.0", iuse="ssl", rdepend="ssl? ( app-misc/dg-masked )")
+    write_synthetic_vdb(ep93c, "app-misc", "dg-pkg-2.0", iuse="ssl", use="", repo="safety", counter=1, with_bin=False)
+    _write_ebuild_and_cache(repo93c, "dev-libs", "dg-lib-1.0", slot="0/1")
+    _write_ebuild_and_cache(repo93c, "dev-libs", "dg-lib-2.0", slot="0/2")
+    _write_ebuild_and_cache(repo93c, "app-misc", "dg-pin-1.0", rdepend="=dev-libs/dg-lib-1.0")
+    _write_ebuild_and_cache(repo93c, "app-misc", "dg-user-1.0", rdepend="dev-libs/dg-lib:=")
+    _write_ebuild_and_cache(repo93c, "app-misc", "dg-user-2.0", rdepend="dev-libs/dg-lib:=")
+    write_synthetic_vdb(ep93c, "dev-libs", "dg-lib-1.0", slot="0/1", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(ep93c, "app-misc", "dg-pin-1.0", rdepend="=dev-libs/dg-lib-1.0", repo="safety", counter=3, with_bin=False)
+    write_synthetic_vdb(ep93c, "app-misc", "dg-user-2.0", rdepend="dev-libs/dg-lib:0/1=", repo="safety", counter=4, with_bin=False)
+    (ep93c / "var/lib/portage/world").write_text("app-misc/dg-pkg\ndev-libs/dg-lib\napp-misc/dg-pin\napp-misc/dg-user\n")
+    # Strict 1:1 on -uD (both hold back dg-lib and neither rebuilds/downgrades dg-user-2.0).
+    run_sat(ep93c, "M93c-heldback-subslot-no-downgrade-uD", ["-uD", "--dynamic-deps=n", "@world"])
+    # Under -uDN/-uDU when dg-pkg-2.0 +ssl hits masked dep, Portage falls back to downgrading
+    # dg-pkg-2.0 -> 1.0, whereas mortis (SAT-9) intentionally holds back dg-pkg-2.0 (0 actions).
+    for tag, flag in (("M93d-newuse-no-silent-downgrade", "-uDN"), ("M93e-changed-use-no-silent-downgrade", "-uDU")):
+        pe93 = run_cmd(
+            ["emerge", "-pv", "--color=n", "--ignore-default-opts", flag, "--dynamic-deps=n", "@world"],
+            env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep93c)},
+        )
+        pm93 = run_cmd(
+            [
+                str(mortis_bin), "resolve", "--ignore-default-opts",
+                "--config-root", str(ep93c), "--root", str(ep93c), "--json",
+                flag, "--dynamic-deps=n", "@world",
+            ],
+            env={**clean_env, **nonroot},
+        )
+        e93 = sorted(parse_emerge_pv(pe93.stdout)) if pe93.returncode == 0 else None
+        m93 = sorted(parse_mortis_resolve(pm93.stdout)) if pm93.returncode == 0 else None
+        if pe93.returncode != 0 or pm93.returncode != 0 or e93 != ["app-misc/dg-pkg-1.0"] or m93 != []:
+            msg = f"[{tag}] emerge_rc={pe93.returncode}({e93}) mortis_rc={pm93.returncode}({m93})"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            print(f"  [OK] {tag}: mortis held back dg-pkg-2.0 (0 actions; Portage downgraded to {e93})")
+
+    # --- M94: DEPEND+PDEPEND cycle order + RDEPEND(:=)/!! build-order safety ---
+    ep94a, repo94a, _ = _init_safety_root(sbase / "m94a", arch, chost)
+    _write_ebuild_and_cache(repo94a, "app-misc", "cyc-a-2.0", depend=">=app-misc/cyc-b-1.0")
+    _write_ebuild_and_cache(repo94a, "app-misc", "cyc-b-2.0", pdepend=">=app-misc/cyc-a-2.0")
+    write_synthetic_vdb(ep94a, "app-misc", "cyc-a-1.0", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep94a, "app-misc", "cyc-b-1.0", repo="safety", counter=2, with_bin=False)
+    (ep94a / "var/lib/portage/world").write_text("app-misc/cyc-a\napp-misc/cyc-b\n")
+    f94a, _ = _compare_ordered_sat_case(
+        "M94a-depend-pdepend-cycle-order",
+        ep94a, mortis_bin, ["-u", "--dynamic-deps=n", "@world"], clean_env, nonroot,
+        want_order=["app-misc/cyc-b-2.0", "app-misc/cyc-a-2.0"],
+    )
+    failures.extend(f94a)
+
+    ep94b, repo94b, pkgdir94b = _init_safety_root(sbase / "m94b", arch, chost)
+    _write_ebuild_and_cache(repo94b, "dev-libs", "ord-lib-2.0", slot="0/2")
+    _write_ebuild_and_cache(repo94b, "app-misc", "ord-app-1.0", rdepend="dev-libs/ord-lib:=")
+    _write_ebuild_and_cache(repo94b, "app-misc", "hb-old-2.0")
+    _write_ebuild_and_cache(repo94b, "app-misc", "hb-new-1.0", depend="!!<app-misc/hb-old-2.0 >=app-misc/hb-old-2.0")
+    write_synthetic_vdb(ep94b, "dev-libs", "ord-lib-1.0", slot="0/1", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep94b, "app-misc", "ord-app-1.0", rdepend="dev-libs/ord-lib:0/1=", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(ep94b, "app-misc", "hb-old-1.0", repo="safety", counter=3, with_bin=False)
+    _write_binpkg_catalog(
+        pkgdir94b, arch, chost,
+        [
+            {"CPV": "dev-libs/ord-lib-2.0", "BUILD_ID": 1, "SLOT": "0/2", "REPO": "safety"},
+            {"CPV": "app-misc/ord-app-1.0", "BUILD_ID": 1, "RDEPEND": "dev-libs/ord-lib:0/2=", "REPO": "safety"},
+        ],
+    )
+    (ep94b / "var/lib/portage/world").write_text("dev-libs/ord-lib\napp-misc/ord-app\n")
+    f94b_src, doc94b_src = _compare_ordered_sat_case(
+        "M94b-rdepend-subslot-source-order",
+        ep94b, mortis_bin, ["-uD", "--dynamic-deps=n", "@world"], clean_env, nonroot,
+        want_order=["dev-libs/ord-lib-2.0", "app-misc/ord-app-1.0"],
+    )
+    failures.extend(f94b_src)
+    if doc94b_src:
+        app_deps = doc94b_src["actions"][1].get("deps", [])
+        if not any(d.get("target_index") == 0 and d.get("kind") == "depend" for d in app_deps):
+            msg = f"[M94b-rdepend-subslot-dep-edge] expected kind='depend' on ebuild RDEPEND(:=), got {app_deps!r}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+    f94b_bin, doc94b_bin = _compare_ordered_sat_case(
+        "M94c-rdepend-subslot-binpkg-order",
+        ep94b, mortis_bin, ["-uDk", "--dynamic-deps=n", "@world"], clean_env, nonroot,
+        want_order=["dev-libs/ord-lib-2.0", "app-misc/ord-app-1.0"],
+    )
+    failures.extend(f94b_bin)
+    if doc94b_bin:
+        bin_deps = doc94b_bin["actions"][1].get("deps", [])
+        if not any(d.get("target_index") == 0 and d.get("kind") == "rdepend" for d in bin_deps):
+            msg = f"[M94c-rdepend-subslot-binpkg-edge] expected kind='rdepend' on binpkg, got {bin_deps!r}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+
+    f94d, _ = _compare_ordered_sat_case(
+        "M94d-hard-blocker-depend-build-order",
+        ep94b, mortis_bin, ["-1", "--dynamic-deps=n", "app-misc/hb-new"], clean_env, nonroot,
+        want_order=["app-misc/hb-old-2.0", "app-misc/hb-new-1.0"],
+    )
+    failures.extend(f94d)
+    p_hb_dry = run_cmd(
+        [
+            str(mortis_bin), "weave", "--dry-run", "--json", "--no-hooks", "--ignore-default-opts",
+            "--config-root", str(ep94b), "--root", str(ep94b), "-1", "--dynamic-deps=n", "app-misc/hb-new",
+        ],
+        env={**clean_env, **nonroot},
+    )
+    if p_hb_dry.returncode != 0 or not any(i.get("cpv") == "app-misc/hb-old-2.0" and i.get("barrier") for i in json.loads(p_hb_dry.stdout).get("items", [])):
+        msg = f"[M94d-hard-blocker-barrier] expected hb-old-2.0 barrier before hb-new-1.0 build, rc={p_hb_dry.returncode} out={p_hb_dry.stdout[:300]!r}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+
+    # --- M95: depclean_dynamic [!ssl?] round-trip + REQUIRED_USE active vacuous flag? inside ^^/||/?? ---
+    ep95, repo95, _ = _init_safety_root(sbase / "m95", arch, chost)
+    _write_ebuild_and_cache(repo95, "app-misc", "dyn-app-1.0", iuse="ssl", rdepend="dev-libs/dyn-foo:=[!ssl?]")
+    _write_ebuild_and_cache(repo95, "dev-libs", "dyn-foo-1.0", slot="0/1", iuse="ssl")
+    _write_ebuild_and_cache(repo95, "dev-libs", "dyn-orphan-1.0")
+    write_synthetic_vdb(ep95, "app-misc", "dyn-app-1.0", iuse="ssl", use="ssl", rdepend="dev-libs/dyn-foo:0/1=[!ssl?]", repo="safety", counter=1, with_bin=False)
+    _write_vdb_files(ep95, "app-misc", "dyn-app-1.0", IUSE_EFFECTIVE=f"ssl {arch}\n")
+    write_synthetic_vdb(ep95, "dev-libs", "dyn-foo-1.0", slot="0/1", iuse="ssl", use="", repo="safety", counter=2, with_bin=False)
+    _write_vdb_files(ep95, "dev-libs", "dyn-foo-1.0", IUSE_EFFECTIVE=f"ssl {arch}\n")
+    write_synthetic_vdb(ep95, "dev-libs", "dyn-orphan-1.0", repo="safety", counter=3, with_bin=False)
+    (ep95 / "var/lib/portage/world").write_text("app-misc/dyn-app\n")
+    failures.extend(
+        _compare_depclean_case(
+            "M95a-depclean-dynamic-negated-use-roundtrip",
+            ep95, mortis_bin, ["--dynamic-deps=y"], clean_env, nonroot,
+            expected_remove={"dev-libs/dyn-orphan-1.0"},
+        )
+    )
+    run_sat(ep95, "M95a2-resolve-dynamic-negated-use-roundtrip", ["-uD", "--dynamic-deps=y", "@world"])
+
+    _write_ebuild_and_cache(repo95, "app-misc", "req-vac-xor-1.0", iuse="a b c x", required_use="^^ ( a b? ( c? ( x ) ) )")
+    _write_ebuild_and_cache(repo95, "app-misc", "req-vac-or-1.0", iuse="a b c x", required_use="|| ( a b? ( c? ( x ) ) )")
+    _write_ebuild_and_cache(repo95, "app-misc", "req-vac-atmost-1.0", iuse="a b c x", required_use="?? ( a b? ( c? ( x ) ) )")
+    run_sat(ep95, "M95b-requse-vacuous-active-xor-2true-unsat", ["-1", "--dynamic-deps=n", "=app-misc/req-vac-xor-1.0"], extra_env={"USE": "a b"})
+    run_sat(ep95, "M95c-requse-vacuous-active-xor-1true-sat", ["-1", "--dynamic-deps=n", "=app-misc/req-vac-xor-1.0"], extra_env={"USE": "b"})
+    run_sat(ep95, "M95d-requse-vacuous-active-or-sat", ["-1", "--dynamic-deps=n", "=app-misc/req-vac-or-1.0"], extra_env={"USE": "b"})
+    run_sat(ep95, "M95e-requse-vacuous-active-atmost-2true-unsat", ["-1", "--dynamic-deps=n", "=app-misc/req-vac-atmost-1.0"], extra_env={"USE": "a b"})
+
+    # --- M96: --autounmask-write -> emerge -pv end-to-end interop + unfixable refusals ---
+    def _verify_autounmask_to_emerge(
+        name: str,
+        eprefix: Path,
+        targets: list[str],
+        *,
+        extra_env: dict | None = None,
+        max_rounds: int = 4,
+    ):
+        base_e = {**clean_env, **nonroot, **(extra_env or {})}
+        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+        e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", *targets]
+        m_res_cmd = [
+            str(mortis_bin), "resolve", "--ignore-default-opts",
+            "--config-root", str(eprefix), "--root", str(eprefix), "--json",
+            "-1", "--dynamic-deps=n", *targets,
+        ]
+        m_au_cmd = [
+            str(mortis_bin), "weave", "--autounmask-write", "--autounmask-continue=n",
+            "--no-hooks", "--ignore-default-opts",
+            "--config-root", str(eprefix), "--root", str(eprefix), "--json",
+            "-1", "--dynamic-deps=n", *targets,
+        ]
+        # Confirm both reject before autounmask-write
+        if run_cmd(e_cmd, env=em_env).returncode == 0 or run_cmd(m_res_cmd, env=base_e).returncode == 0:
+            msg = f"[{name}] fixture was unexpectedly resolvable before --autounmask-write"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+            return
+        applied_total = 0
+        for _ in range(max_rounds):
+            pau = run_cmd(m_au_cmd, env=base_e)
+            try:
+                doc = json.loads(pau.stdout)
+            except Exception as exc:
+                msg = f"[{name}] autounmask-write produced invalid JSON (rc={pau.returncode}): {exc} stderr={pau.stderr[:200]!r}"
+                print(f"  [FAIL] {msg}")
+                failures.append(msg)
+                return
+            if doc.get("autounmask_applied"):
+                applied_total += len(doc.get("applied_changes", []))
+            if run_cmd(m_res_cmd, env=base_e).returncode == 0:
+                break
+            if not doc.get("autounmask_applied"):
+                break
+        if applied_total == 0:
+            msg = f"[{name}] --autounmask-write applied 0 changes"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+            return
+        # Now BOTH emerge -pv and mortis resolve MUST immediately succeed with identical plans!
+        pe = run_cmd(e_cmd, env=em_env)
+        pm = run_cmd(m_res_cmd, env=base_e)
+        if pe.returncode != 0 or pm.returncode != 0:
+            msg = (
+                f"[{name}] post-autounmask resolve failed: emerge={pe.returncode} mortis={pm.returncode} "
+                f"(emerge={(pe.stderr or pe.stdout).strip().splitlines()[-4:]!r})"
+            )
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+            return
+        failures.extend(compare_sat_case(name, e_cmd, m_res_cmd, emerge_env=em_env, mortis_env=base_e, check_repo=True))
+
+    # M96a: flat-file package.{unmask,accept_keywords,license,use} + USE_EXPAND
+    ep96a, repo96a, _ = _init_safety_root(sbase / "m96a", arch, chost, extra_make='ACCEPT_LICENSE="-* MIT"\n')
+    (repo96a / "profiles/package.mask").write_text("=app-misc/au-full-1.0\n")
+    _write_ebuild_and_cache(repo96a, "dev-libs", "au-dep-1.0", iuse="feat video_cards_amdgpu")
+    _write_ebuild_and_cache(
+        repo96a, "app-misc", "au-full-1.0",
+        keywords=f"~{arch}", license="EULA-TEST",
+        rdepend="dev-libs/au-dep[feat,video_cards_amdgpu]",
+    )
+    for fname in ("package.unmask", "package.accept_keywords", "package.license", "package.use"):
+        (ep96a / "etc/portage" / fname).write_text("# flat file\n")
+    _verify_autounmask_to_emerge("M96a-autounmask-write-flat-all-4-types-to-emerge", ep96a, ["app-misc/au-full"])
+
+    # M96b: overlapping atoms inside directory with zzz-local sorting after zz-mortis (CFG-6)
+    ep96b, repo96b, _ = _init_safety_root(sbase / "m96b", arch, chost)
+    _write_ebuild_and_cache(repo96b, "dev-libs", "au-ov-1.0", iuse="feat")
+    _write_ebuild_and_cache(repo96b, "app-misc", "au-ov-app-1.0", rdepend="dev-libs/au-ov[feat]")
+    pu_dir = ep96b / "etc/portage/package.use"
+    pu_dir.mkdir(parents=True, exist_ok=True)
+    # `dev-libs/au-ov feat` is later negated by `dev-libs/au-ov -feat` in `zzz-local`
+    # (sorting after `zz-mortis`), exercising both CFG-6 overlapping-atom invalidation and last-file targeting.
+    (pu_dir / "zzz-local").write_text("dev-libs/au-ov feat\ndev-libs/au-ov -feat\n")
+    _verify_autounmask_to_emerge("M96b-autounmask-write-overlapping-and-zzz-local-to-emerge", ep96b, ["app-misc/au-ov-app"])
+
+    # M96e: versioned `>=dev-libs/au-ov-1.0 -feat` (Portage's own autounmask format) in `zzz-local`
+    # must not shadow `--autounmask-write` under CFG-3 `ordered_by_atom_specificity`.
+    ep96e, repo96e, _ = _init_safety_root(sbase / "m96e", arch, chost)
+    _write_ebuild_and_cache(repo96e, "dev-libs", "au-ov-1.0", iuse="feat")
+    _write_ebuild_and_cache(repo96e, "app-misc", "au-ov-app-1.0", rdepend="dev-libs/au-ov[feat]")
+    pu_dir_e = ep96e / "etc/portage/package.use"
+    pu_dir_e.mkdir(parents=True, exist_ok=True)
+    (pu_dir_e / "zzz-local").write_text(">=dev-libs/au-ov-1.0 -feat\n")
+    _verify_autounmask_to_emerge("M96e-autounmask-write-versioned-specificity-to-emerge", ep96e, ["app-misc/au-ov-app"])
+
+    # M96c & M96d: -arch and empty EAPI 8 LICENSE must NEVER autounmask-write ** or __const__/empty-any-of
+    ep96c, repo96c, _ = _init_safety_root(sbase / "m96c", arch, chost, extra_make='ACCEPT_LICENSE="-* MIT"\n')
+    _write_ebuild_and_cache(repo96c, "app-misc", "au-neg-arch-1.0", keywords=f"-{arch}")
+    _write_ebuild_and_cache(repo96c, "app-misc", "au-empty-lic-1.0", iuse="ssl", license="|| ( ssl? ( MIT ) )")
+    for tag, target, forbidden_file, forbidden_tok in (
+        ("M96c-autounmask-refuses-minus-arch", "app-misc/au-neg-arch", "package.accept_keywords", "**"),
+        ("M96d-autounmask-refuses-empty-eapi8-license", "app-misc/au-empty-lic", "package.license", "empty-any-of"),
+    ):
+        base_e = {**clean_env, **nonroot}
+        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(ep96c)}
+        pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", target], env=em_env)
+        pau = run_cmd(
+            [
+                str(mortis_bin), "weave", "--autounmask-write", "--autounmask-continue=n",
+                "--no-hooks", "--ignore-default-opts",
+                "--config-root", str(ep96c), "--root", str(ep96c), "--json",
+                "-1", "--dynamic-deps=n", target,
+            ],
+            env=base_e,
+        )
+        doc = json.loads(pau.stdout)
+        cfg_path = ep96c / "etc/portage" / forbidden_file
+        leaked = False
+        if cfg_path.is_file():
+            leaked = forbidden_tok in cfg_path.read_text()
+        elif cfg_path.is_dir():
+            leaked = any(forbidden_tok in f.read_text() for f in cfg_path.rglob("*") if f.is_file())
+        if pe.returncode == 0 or pau.returncode == 0 or doc.get("autounmask_applied") or leaked:
+            msg = f"[{tag}] unexpected autounmask/accept: emerge_rc={pe.returncode} mortis_rc={pau.returncode} applied={doc.get('autounmask_applied')} leaked={leaked}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            print(f"  [OK] {tag}: both rejected (emerge rc={pe.returncode}, mortis applied=False, no {forbidden_tok!r} written)")
+
+    return failures

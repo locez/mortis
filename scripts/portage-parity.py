@@ -28,6 +28,7 @@ from parity_binhost_merge import run_binhost_merge_suite
 from parity_matrix import run_matrix_suite
 from parity_merge_deep import run_merge_deep_suite
 from parity_merge_torture import run_merge_torture_suite
+from parity_overlays_config import run_overlays_config_suite
 from parity_tree import run_tree_parity_suite
 
 DEFAULT_BINHOST = "https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64"
@@ -915,7 +916,7 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
-    ap.add_argument("--suite", choices=("sat", "matrix", "merge", "binhost-merge", "tree", "depclean", "all"), default="all")
+    ap.add_argument("--suite", choices=("sat", "matrix", "overlays-config", "merge", "binhost-merge", "tree", "depclean", "all"), default="all")
     ap.add_argument(
         "--binhost",
         default=DEFAULT_BINHOST,
@@ -1009,6 +1010,8 @@ def main():
             failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir, args.binhost, args.no_real_binpkgs))
         if args.suite in ("matrix", "all"):
             failures.extend(run_matrix_suite(mortis_bin, workdir))
+        if args.suite in ("overlays-config", "all"):
+            failures.extend(run_overlays_config_suite(mortis_bin, workdir))
         if args.suite in ("tree", "all"):
             failures.extend(run_tree_parity_suite(mortis_bin, workdir))
         if args.suite in ("merge", "all"):

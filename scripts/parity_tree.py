@@ -8,14 +8,16 @@ and per-version visibility (mask / missing keyword / license).
 """
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import time
 from pathlib import Path
 
-from parity_extra import portage_nonroot_env, run_cmd
+from parity_extra import parse_mortis_resolve, portage_nonroot_env, run_cmd
 
 PROFILES_AMD64 = (
     ("default-23.0", "default/linux/amd64/23.0", ""),
@@ -64,10 +66,9 @@ SAMPLE_CPNS = (
 )
 
 
-def _portage_eval_profile(cfg_dir: Path, empty_root: Path, cpns: list[str]) -> dict:
-    """Evaluates visibility & effective USE for every version of `cpns` via real Portage."""
+def _portage_eval_profile(cfg_dir: Path, empty_root: Path, cpns: list[str]) -> tuple[dict, list[str], list[str], list[str], list[str]]:
+    """Evaluates visibility, explicit IUSE, and IUSE_EFFECTIVE for every version via real Portage."""
     import portage
-    from portage.versions import catpkgsplit
 
     settings = portage.config(
         config_root=str(cfg_dir),
@@ -76,6 +77,37 @@ def _portage_eval_profile(cfg_dir: Path, empty_root: Path, cpns: list[str]) -> d
     )
     portdb = portage.portdbapi(mysettings=settings)
     keys = ("EAPI", "SLOT", "KEYWORDS", "IUSE", "LICENSE", "RESTRICT", "PROPERTIES")
+
+    # Probe profile-level implicit IUSE_EFFECTIVE & enabled implicit flags on an empty-IUSE EAPI 8 package.
+    probe_meta = {
+        "EAPI": "8",
+        "SLOT": "0",
+        "KEYWORDS": settings.get("ARCH", "amd64"),
+        "IUSE": "",
+        "LICENSE": "MIT",
+        "RESTRICT": "",
+        "PROPERTIES": "",
+        "repository": "gentoo",
+    }
+    settings.setcpv("app-misc/iuse-eff-probe-1.0", mydb=probe_meta)
+    profile_iuse_eff = sorted(settings._iuse_effective)
+    profile_eff_set = set(profile_iuse_eff)
+    profile_implicit_enabled = sorted(f for f in settings["USE"].split() if f in profile_eff_set)
+    # Also compute which probe flags (implicit + sentinels) survive when all are requested in USE
+    # (verifies exact IUSE_EFFECTIVE membership: no missing AND no extraneous implicit flags).
+    probe_sentinels = sorted(
+        profile_eff_set | {"abi_x86_32", "abi_x86_64", "abi_x86_x32", "elibc_glibc", "elibc_musl", "not_in_iuse_eff_sentinel"}
+    )
+    settings_forced_use = portage.config(
+        config_root=str(cfg_dir),
+        target_root=str(empty_root),
+        config_profile_path=str(cfg_dir / "etc/portage/make.profile"),
+        env={"USE": " ".join(probe_sentinels)},
+    )
+    settings_forced_use.setcpv("app-misc/iuse-eff-probe-1.0", mydb=probe_meta)
+    probe_all_enabled = sorted(
+        f for f in settings_forced_use["USE"].split() if f in settings_forced_use._iuse_effective
+    )
 
     out = {}
     for cpn in cpns:
@@ -100,25 +132,74 @@ def _portage_eval_profile(cfg_dir: Path, empty_root: Path, cpns: list[str]) -> d
                 missing_lic = settings._getMissingLicenses(cpv, meta)
                 vis = "unaccepted license" if missing_lic else ""
 
-            iuse_eff = settings._iuse_effective
-            raw_iuse = {t.lstrip("+-") for t in meta["IUSE"].split()}
-            eapi_num = int(meta["EAPI"]) if meta["EAPI"].isdigit() else 0
-            if eapi_num >= 5:
-                in_iuse = lambda f: (f in raw_iuse) or (f in iuse_eff)
-            else:
-                in_iuse = lambda f: (f in raw_iuse) or (f in settings.useforce) or (f in settings.usemask) or f == settings.get("ARCH", "") or f in ("build", "bootstrap")
-
-            enabled = sorted(f for f in settings["USE"].split() if in_iuse(f))
-            forced = sorted(f for f in settings.useforce if in_iuse(f))
-            masked = sorted(f for f in settings.usemask if in_iuse(f))
+            raw_iuse_set = {t.lstrip("+-") for t in meta["IUSE"].split()}
+            raw_iuse = sorted(raw_iuse_set)
+            # Evaluate explicit IUSE flags directly without filtering by mortis's output.
+            enabled = sorted(f for f in settings["USE"].split() if f in raw_iuse_set)
+            forced = sorted(f for f in settings.useforce if f in raw_iuse_set)
+            masked = sorted(f for f in settings.usemask if f in raw_iuse_set)
             versions[cpv] = {
                 "visibility": vis,
+                "raw_iuse": raw_iuse,
                 "enabled": enabled,
                 "forced": forced,
                 "masked": masked,
             }
         out[cpn] = versions
-    return out
+    return out, profile_iuse_eff, profile_implicit_enabled, probe_sentinels, probe_all_enabled
+
+
+def _write_iuse_eff_probe_overlay(probe_repo: Path, flags: list[str], arch: str) -> dict[str, str]:
+    """Create a tiny overlay probing profile-implicit IUSE_EFFECTIVE flags via RDEPEND."""
+    shutil.rmtree(probe_repo, ignore_errors=True)
+    (probe_repo / "profiles").mkdir(parents=True, exist_ok=True)
+    (probe_repo / "metadata/md5-cache/app-misc").mkdir(parents=True, exist_ok=True)
+    (probe_repo / "profiles/repo_name").write_text("iuse-eff-probe\n")
+    (probe_repo / "profiles/categories").write_text("app-misc\n")
+    (probe_repo / "metadata/layout.conf").write_text(
+        "masters = gentoo\nthin-manifests = true\ncache-formats = md5-dict\n"
+    )
+
+    def _emit(pn: str, rdepend: str = ""):
+        pf = f"{pn}-1.0"
+        eb_dir = probe_repo / "app-misc" / pn
+        eb_dir.mkdir(parents=True, exist_ok=True)
+        lines = [
+            "EAPI=8",
+            f'DESCRIPTION="probe {pn}"',
+            'SLOT="0"',
+            f'KEYWORDS="{arch}"',
+            'LICENSE="MIT"',
+        ]
+        if rdepend:
+            lines.append(f'RDEPEND="{rdepend}"')
+        eb_bytes = ("\n".join(lines) + "\n").encode()
+        (eb_dir / f"{pf}.ebuild").write_bytes(eb_bytes)
+        kv = {
+            "DEFINED_PHASES": "-",
+            "DESCRIPTION": f"probe {pn}",
+            "EAPI": "8",
+            "KEYWORDS": arch,
+            "LICENSE": "MIT",
+            "SLOT": "0",
+            "_md5_": hashlib.md5(eb_bytes).hexdigest(),
+        }
+        if rdepend:
+            kv["RDEPEND"] = rdepend
+        (probe_repo / "metadata/md5-cache/app-misc" / pf).write_text(
+            "\n".join(f"{k}={v}" for k, v in sorted(kv.items())) + "\n"
+        )
+
+    dep_to_flag: dict[str, str] = {}
+    rdep_terms = []
+    for idx, flag in enumerate(flags):
+        safe = re.sub(r"[^a-zA-Z0-9+_-]", "_", flag)
+        pn = f"probe-flag-{idx:03d}-{safe}"
+        _emit(pn)
+        dep_to_flag[f"app-misc/{pn}-1.0"] = flag
+        rdep_terms.append(f"{flag}? ( app-misc/{pn} )")
+    _emit("iuse-eff-probe", " ".join(rdep_terms))
+    return dep_to_flag
 
 
 def _normalize_vis(v: str) -> str:
@@ -175,23 +256,44 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         gdir.mkdir(parents=True, exist_ok=True)
         os.symlink("/usr/share/portage/config/make.globals", gdir / "make.globals")
 
-        portage_data = _portage_eval_profile(cfg, empty_root, cpns)
+        portage_data, profile_iuse_eff, profile_implicit_enabled, probe_sentinels, probe_all_enabled = _portage_eval_profile(cfg, empty_root, cpns)
 
         env = {**os.environ, **nonroot}
         for k in ("USE", "ACCEPT_KEYWORDS", "ACCEPT_LICENSE", "ABI_X86", "VIDEO_CARDS", "CPU_FLAGS_X86", "PORTAGE_CONFIGROOT", "ROOT", "EPREFIX", "PORTAGE_OVERRIDE_EPREFIX"):
             env.pop(k, None)
 
-        def _query_mortis(cpn: str):
+        def _query_mortis(target: str):
             p = run_cmd(
-                [str(mortis_bin), "show", "--json", "--config-root", str(cfg), "--root", str(empty_root), cpn],
+                [str(mortis_bin), "show", "--json", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(empty_root), target],
                 env=env, check=False,
             )
-            return cpn, p
+            return target, p
+
+        def _check_use_doc(cpv: str, doc: dict, pv: dict):
+            m_flags = doc.get("use_flags", [])
+            m_names = sorted(f["name"] for f in m_flags)
+            if m_names != pv["raw_iuse"]:
+                only_p = sorted(set(pv["raw_iuse"]) - set(m_names))
+                only_m = sorted(set(m_names) - set(pv["raw_iuse"]))
+                prof_diffs.append(f"{cpv} IUSE set diff: only_portage={only_p} only_mortis={only_m}")
+            m_en = sorted(f["name"] for f in m_flags if f.get("enabled"))
+            m_fo = sorted(f["name"] for f in m_flags if f.get("forced"))
+            m_ma = sorted(f["name"] for f in m_flags if f.get("masked"))
+            if m_en != pv["enabled"]:
+                only_p = sorted(set(pv["enabled"]) - set(m_en))
+                only_m = sorted(set(m_en) - set(pv["enabled"]))
+                prof_diffs.append(f"{cpv} USE diff: only_portage={only_p} only_mortis={only_m}")
+            if m_fo != pv["forced"]:
+                prof_diffs.append(f"{cpv} forced diff: portage={pv['forced']} mortis={m_fo}")
+            if m_ma != pv["masked"]:
+                prof_diffs.append(f"{cpv} masked diff: portage={pv['masked']} mortis={m_ma}")
 
         prof_diffs = []
         checked_versions = 0
         checked_use = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(os.cpu_count() or 4, 8)) as ex:
+        extra_cpv_targets = []
+        max_workers = min(os.cpu_count() or 4, 8)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
             results = list(ex.map(_query_mortis, cpns))
 
         for cpn, proc in results:
@@ -201,6 +303,12 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             doc = json.loads(proc.stdout)
             p_vers = portage_data.get(cpn, {})
             m_avail = doc.get("available", [])
+            m_cpvs = {av["cpv"] for av in m_avail}
+            p_cpvs = set(p_vers)
+            if m_cpvs != p_cpvs:
+                prof_diffs.append(
+                    f"{cpn} version set diff: only_portage={sorted(p_cpvs - m_cpvs)} only_mortis={sorted(m_cpvs - p_cpvs)}"
+                )
 
             # 1. Compare visibility for EVERY version
             chosen_cpv = None
@@ -218,36 +326,69 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             if chosen_cpv is None and m_avail:
                 chosen_cpv = m_avail[0]["cpv"]
 
-            # 2. Compare effective USE flags (enabled / forced / masked) for `chosen_cpv`
+            # 2. Check USE for chosen_cpv (from the CPN card) and queue EVERY remaining version
+            #    (stable, ~arch, and masked) so use.stable.* and version-scoped rules are all verified.
             if chosen_cpv and chosen_cpv in p_vers:
                 checked_use += 1
-                pv = p_vers[chosen_cpv]
-                m_flags = doc.get("use_flags", [])
-                m_names = {f["name"] for f in m_flags}
-                m_en = sorted(f["name"] for f in m_flags if f.get("enabled"))
-                m_fo = sorted(f["name"] for f in m_flags if f.get("forced"))
-                m_ma = sorted(f["name"] for f in m_flags if f.get("masked"))
-                # Compare over the explicit+effective flag universe reported by `mortis show`
-                p_en = sorted(f for f in pv["enabled"] if f in m_names)
-                p_fo = sorted(f for f in pv["forced"] if f in m_names)
-                p_ma = sorted(f for f in pv["masked"] if f in m_names)
-                if m_en != p_en:
-                    only_p = sorted(set(p_en) - set(m_en))
-                    only_m = sorted(set(m_en) - set(p_en))
-                    prof_diffs.append(f"{chosen_cpv} USE diff: only_portage={only_p} only_mortis={only_m}")
-                if m_fo != p_fo:
-                    prof_diffs.append(f"{chosen_cpv} forced diff: portage={p_fo} mortis={m_fo}")
-                if m_ma != p_ma:
-                    prof_diffs.append(f"{chosen_cpv} masked diff: portage={p_ma} mortis={m_ma}")
+                _check_use_doc(chosen_cpv, doc, p_vers[chosen_cpv])
+            for cpv in sorted(p_vers):
+                if cpv != chosen_cpv:
+                    extra_cpv_targets.append((cpn, cpv))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+            extra_results = list(ex.map(lambda item: (item[0], item[1], _query_mortis(f"={item[1]}")[1]), extra_cpv_targets))
+        for cpn, cpv, proc in extra_results:
+            if proc.returncode != 0:
+                prof_diffs.append(f"{cpv}: mortis show failed rc={proc.returncode}: {proc.stderr.strip()}")
+                continue
+            checked_use += 1
+            _check_use_doc(cpv, json.loads(proc.stdout), portage_data[cpn][cpv])
+
+        # 3. Verify profile-implicit IUSE_EFFECTIVE flags (default values + exact membership
+        #    with sentinel rejection) end-to-end against Portage's settings._iuse_effective.
+        arch = "arm64" if mach in ("aarch64", "arm64") else "amd64"
+        probe_repo = base / f"probe_repo_{label}"
+        dep_to_flag = _write_iuse_eff_probe_overlay(probe_repo, probe_sentinels, arch)
+        probe_cfg = base / f"cfg_probe_{label}"
+        (probe_cfg / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
+        os.symlink(prof_dir, probe_cfg / "etc/portage/make.profile")
+        (probe_cfg / "etc/portage/repos.conf/repos.conf").write_text(
+            "[DEFAULT]\nmain-repo = gentoo\n\n"
+            "[gentoo]\nlocation = /var/db/repos/gentoo\n\n"
+            f"[iuse-eff-probe]\nlocation = {probe_repo}\npriority = 50\n"
+        )
+        (probe_cfg / "etc/portage/make.conf").write_text(f'ACCEPT_LICENSE="*"\n{extra_conf}')
+        p_gdir = probe_cfg / "usr/share/portage/config"
+        p_gdir.mkdir(parents=True, exist_ok=True)
+        os.symlink("/usr/share/portage/config/make.globals", p_gdir / "make.globals")
+        probe_cmd = [
+            str(mortis_bin), "resolve", "--json", "--ignore-default-opts",
+            "--config-root", str(probe_cfg), "--root", str(empty_root),
+            "-1", "--dynamic-deps=n", "app-misc/iuse-eff-probe",
+        ]
+        for probe_tag, probe_env, expected_flags in (
+            ("default", env, profile_implicit_enabled),
+            ("membership", {**env, "USE": " ".join(probe_sentinels)}, probe_all_enabled),
+        ):
+            p_res = run_cmd(probe_cmd, env=probe_env, check=False)
+            if p_res.returncode != 0:
+                prof_diffs.append(f"iuse-eff-probe({probe_tag}) resolve failed rc={p_res.returncode}: {(p_res.stderr or p_res.stdout).strip()[:200]}")
+            else:
+                m_actions = parse_mortis_resolve(p_res.stdout)
+                m_implicit_en = sorted(dep_to_flag[c] for c in m_actions if c in dep_to_flag)
+                if m_implicit_en != expected_flags:
+                    only_p = sorted(set(expected_flags) - set(m_implicit_en))
+                    only_m = sorted(set(m_implicit_en) - set(expected_flags))
+                    prof_diffs.append(f"profile IUSE_EFFECTIVE({probe_tag}) diff: only_portage={only_p} only_mortis={only_m}")
 
         dt = time.monotonic() - t0
         if prof_diffs:
-            print(f"  [FAIL] profile={label} ({checked_versions} versions, {checked_use} USE cards, {dt:.2f}s): {len(prof_diffs)} diff(s)")
+            print(f"  [FAIL] profile={label} ({checked_versions} versions, {checked_use} USE cards, {len(profile_iuse_eff)} implicit flags, {dt:.2f}s): {len(prof_diffs)} diff(s)")
             for d in prof_diffs[:10]:
                 print(f"    [DIFF] {d}")
             failures.extend(f"[{label}] {d}" for d in prof_diffs[:10])
         else:
-            print(f"  [OK] profile={label}: {checked_versions} versions + {checked_use} USE cards exact match ({dt:.2f}s)")
+            print(f"  [OK] profile={label}: {checked_versions} versions + {checked_use} USE cards + {len(profile_iuse_eff)} IUSE_EFFECTIVE flags exact match ({dt:.2f}s)")
 
     print(f"  Multi-profile UseEvaluator parity finished in {time.monotonic() - t_total:.2f}s")
     return failures
