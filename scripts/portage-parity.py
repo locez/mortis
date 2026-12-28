@@ -138,6 +138,10 @@ def fetch_binpkg_cached(binhost: str, rel_remote: str, meta: dict, cache_dir: Pa
     """Fetch a `.gpkg.tar` using `cache_dir`, always validating size & digests against fresh `Packages`."""
     dest = _safe_rel_cache_path(cache_dir, rel_remote)
     if verify_binpkg_file(dest, meta, require_digest=True):
+        try:
+            os.utime(dest, None)
+        except OSError:
+            pass
         return dest, True
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = f"{binhost.rstrip('/')}/{rel_remote.lstrip('/')}"
@@ -157,6 +161,92 @@ def fetch_binpkg_cached(binhost: str, rel_remote: str, meta: dict, cache_dir: Pa
                 raise
             time.sleep(2.0 * (attempt + 1))
     raise RuntimeError(f"failed to fetch {url}")
+
+
+def prune_binhost_cache(
+    cache_dir: Path,
+    *,
+    max_age_days: int = 7,
+    max_bytes: int = 1024 * 1024 * 1024,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Prune leftover `.part` temp files and stale/oversized `.gpkg.tar` files from `cache_dir`."""
+    stats = {
+        "pruned_files": 0,
+        "pruned_bytes": 0,
+        "pruned_parts": 0,
+        "kept_files": 0,
+        "kept_bytes": 0,
+    }
+    if max_age_days < 0:
+        raise ValueError(f"max_age_days must be >= 0, got {max_age_days}")
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+    cache_dir = Path(cache_dir)
+    if not cache_dir.is_dir():
+        return stats
+
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - max_age_days * 86400
+    remaining: list[tuple[int, str, Path, int]] = []
+
+    for dirpath, _dirnames, filenames in os.walk(cache_dir, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        for name in filenames:
+            if not (name.endswith(".part") or name.endswith(".gpkg.tar")):
+                continue
+            path = dp / name
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if name.endswith(".part"):
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                stats["pruned_parts"] += 1
+                continue
+            if st.st_mtime < cutoff:
+                try:
+                    path.unlink()
+                except OSError:
+                    remaining.append((st.st_mtime_ns, str(path), path, st.st_size))
+                else:
+                    stats["pruned_files"] += 1
+                    stats["pruned_bytes"] += st.st_size
+            else:
+                remaining.append((st.st_mtime_ns, str(path), path, st.st_size))
+
+    remaining.sort(key=lambda item: (item[0], item[1]))
+    total_bytes = sum(item[3] for item in remaining)
+    for _mtime_ns, _key, path, size in remaining:
+        if total_bytes > max_bytes:
+            try:
+                path.unlink()
+            except OSError:
+                stats["kept_files"] += 1
+                stats["kept_bytes"] += size
+            else:
+                stats["pruned_files"] += 1
+                stats["pruned_bytes"] += size
+                total_bytes -= size
+        else:
+            stats["kept_files"] += 1
+            stats["kept_bytes"] += size
+
+    for dirpath, _dirnames, _filenames in os.walk(cache_dir, topdown=False, followlinks=False):
+        dp = Path(dirpath)
+        if dp == cache_dir or dp.is_symlink():
+            continue
+        try:
+            dp.rmdir()
+        except OSError:
+            pass
+
+    return stats
 
 
 def hash_file(path: Path, algo: str) -> str:
@@ -1130,7 +1220,7 @@ def _make_default_workdir(prefix: str = "mortis-portage-parity-") -> Path:
     return Path(tempfile.mkdtemp(prefix=prefix)).resolve()
 
 
-def main():
+def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
     ap.add_argument("--suite", choices=("sat", "matrix", "overlays-config", "sync", "merge", "binhost-merge", "tree", "depclean", "all"), default="all")
@@ -1140,6 +1230,23 @@ def main():
         help="Gentoo binhost base URL (e.g. https://mirrors.ustc.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64)",
     )
     ap.add_argument("--binhost-cache", type=Path, default=None, help="persistent digest-validated cache dir for binhost .gpkg.tar downloads")
+    ap.add_argument(
+        "--prune-binhost-cache",
+        action="store_true",
+        help="prune stale .gpkg.tar & .part files from --binhost-cache after suites finish",
+    )
+    ap.add_argument(
+        "--binhost-cache-max-age-days",
+        type=int,
+        default=7,
+        help="max age in days for cached .gpkg.tar files when pruning --binhost-cache (default: 7)",
+    )
+    ap.add_argument(
+        "--binhost-cache-max-mib",
+        type=int,
+        default=1024,
+        help="max total size in MiB for cached .gpkg.tar files when pruning --binhost-cache (default: 1024)",
+    )
     ap.add_argument(
         "-j", "--jobs",
         type=int,
@@ -1162,9 +1269,15 @@ def main():
         default=None,
         help="custom unpacked rootfs directory for unroot enter (default: ephemeral read-only host bind rootfs)",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.jobs < 1:
         print(f"error: --jobs must be >= 1, got {args.jobs}", file=sys.stderr)
+        return 2
+    if args.binhost_cache_max_age_days < 0:
+        print(f"error: --binhost-cache-max-age-days must be >= 0, got {args.binhost_cache_max_age_days}", file=sys.stderr)
+        return 2
+    if args.binhost_cache_max_mib < 1:
+        print(f"error: --binhost-cache-max-mib must be >= 1, got {args.binhost_cache_max_mib}", file=sys.stderr)
         return 2
     mortis_bin = args.mortis.resolve()
     if not mortis_bin.is_file():
@@ -1309,6 +1422,18 @@ def main():
             failures.extend(run_depclean_sat_parity(mortis_bin, jobs=args.jobs))
             failures.extend(run_depclean_live_transaction(mortis_bin, workdir))
     finally:
+        if args.prune_binhost_cache and binhost_cache is not None and not in_unroot:
+            stats = prune_binhost_cache(
+                binhost_cache,
+                max_age_days=args.binhost_cache_max_age_days,
+                max_bytes=args.binhost_cache_max_mib * 1024 * 1024,
+            )
+            mib = 1024 * 1024
+            print(
+                f"[binhost-cache] pruned {stats['pruned_files']} stale gpkg(s) "
+                f"({stats['pruned_bytes'] / mib:.1f} MiB), {stats['pruned_parts']} temp file(s); "
+                f"kept {stats['kept_files']} gpkg(s) ({stats['kept_bytes'] / mib:.1f} MiB)"
+            )
         if in_unroot:
             if clean_workdir_inner:
                 for child in list(workdir.iterdir()):
