@@ -177,7 +177,7 @@ pub(crate) fn why_with_expander(
     warnings.extend(vdb.warnings.iter().cloned());
     let mut set_cache = SetExpansionCache::new(expander);
     ctx.seed_world_roots(config, false, &mut set_cache, &mut warnings, false)?;
-    ctx.run_fixed_point(false, &mut warnings)?;
+    ctx.run_fixed_point(false, false, &mut warnings)?;
 
     let dist_to_root = compute_dist_to_root(vdb.packages.len(), &ctx);
 

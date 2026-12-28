@@ -163,6 +163,7 @@ pub(crate) fn compute_depclean(
     }
 
     let targeted_mode = !req.targets.is_empty();
+    let allow_missing_deps = targeted_mode;
     ctx.seed_world_roots(
         config,
         targeted_mode && req.deselect,
@@ -191,8 +192,9 @@ pub(crate) fn compute_depclean(
     }
 
     // Fixed-point reachability: settle unconditional atoms before `|| ( )`.
-    // Fail closed on unparseable or unsatisfied installed VDB dependencies.
-    ctx.run_fixed_point(true, &mut warnings)?;
+    // Always fail closed on unparseable VDB deps; fail closed on missing hard
+    // deps only in global mode (`_emerge/actions.py:1178, 1381, 1410`).
+    ctx.run_fixed_point(true, !allow_missing_deps, &mut warnings)?;
 
     let mut clean_set: HashSet<usize>;
     loop {
@@ -215,7 +217,7 @@ pub(crate) fn compute_depclean(
         ) {
             break;
         }
-        ctx.run_fixed_point(true, &mut warnings)?;
+        ctx.run_fixed_point(true, !allow_missing_deps, &mut warnings)?;
     }
 
     let ordered_clean = order_removals(&ctx, &clean_set);
@@ -550,7 +552,9 @@ impl<'a> DepcleanCtx<'a> {
         if let Some(best) = self.pick_best_match(atom) {
             self.mark_kept(best);
             self.record_rdep(best, source.clone(), atom.to_string());
-        } else if let RevSource::Pkg { idx, class } = source {
+        } else if let RevSource::Pkg { idx, class } = source
+            && is_hard_unmerge_dep(*class)
+        {
             self.unsatisfied_deps
                 .insert((*idx, *class, atom.to_string()));
         }
@@ -558,7 +562,8 @@ impl<'a> DepcleanCtx<'a> {
 
     pub(crate) fn run_fixed_point(
         &mut self,
-        strict_deps: bool,
+        strict_parse: bool,
+        fail_on_missing_deps: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(), PlanError> {
         loop {
@@ -567,7 +572,7 @@ impl<'a> DepcleanCtx<'a> {
                     continue;
                 }
                 self.expanded[idx] = true;
-                self.expand_pkg_deps(idx, strict_deps, warnings)?;
+                self.expand_pkg_deps(idx, strict_parse, warnings)?;
             }
 
             // Phase B1: settle any `|| ( )` already satisfied by currently-kept packages.
@@ -609,7 +614,9 @@ impl<'a> DepcleanCtx<'a> {
                         progressed = true;
                         break;
                     }
-                } else if let RevSource::Pkg { idx, class } = self.pending_any_of[i].parent {
+                } else if let RevSource::Pkg { idx, class } = self.pending_any_of[i].parent
+                    && is_hard_unmerge_dep(class)
+                {
                     let desc = format_any_of_expr(&self.pending_any_of[i].branches);
                     self.unsatisfied_deps.insert((idx, class, desc));
                 }
@@ -619,7 +626,7 @@ impl<'a> DepcleanCtx<'a> {
                 break;
             }
         }
-        if strict_deps && !self.unsatisfied_deps.is_empty() {
+        if fail_on_missing_deps && !self.unsatisfied_deps.is_empty() {
             let mut lines = Vec::with_capacity(self.unsatisfied_deps.len());
             for (idx, class, atom) in &self.unsatisfied_deps {
                 lines.push(format!(
@@ -758,6 +765,16 @@ impl<'a> DepcleanCtx<'a> {
             GroundedExpr::AnyOf(branches) => branches.iter().any(|e| self.expr_satisfied_by_vdb(e)),
         }
     }
+}
+
+/// Matches Portage `dep.priority > UnmergeDepPriority.SOFT` (`_emerge/actions.py:1381`,
+/// `_emerge/UnmergeDepPriority.py`): `IDEPEND` (`0`), `RDEPEND` (`-2`/`-1`), and
+/// `PDEPEND` (`-3`) are hard; `DEPEND`/`BDEPEND` (`-4`, `optional=True`) are soft.
+const fn is_hard_unmerge_dep(class: DepClass) -> bool {
+    matches!(
+        class,
+        DepClass::Rdepend | DepClass::Idepend | DepClass::Pdepend
+    )
 }
 
 fn format_grounded_expr(expr: &GroundedExpr) -> String {

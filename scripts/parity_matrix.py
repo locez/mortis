@@ -1176,6 +1176,66 @@ def _run_safety_matrix_m89_m96(
         )
     )
 
+    ep89f, repo89f, _ = _init_safety_root(sbase / "m89f", arch, chost)
+    _write_ebuild_and_cache(
+        repo89f, "app-misc", "dc-kept-1.0",
+        rdepend="dev-libs/dc-missing dev-libs/dc-needed",
+        bdepend="dev-build/dc-missing-bdep",
+    )
+    _write_ebuild_and_cache(repo89f, "dev-libs", "dc-needed-1.0")
+    _write_ebuild_and_cache(repo89f, "app-misc", "dc-target-1.0")
+    write_synthetic_vdb(
+        ep89f, "app-misc", "dc-kept-1.0",
+        rdepend="dev-libs/dc-missing dev-libs/dc-needed",
+        bdepend="dev-build/dc-missing-bdep",
+        repo="safety", counter=1, with_bin=False,
+    )
+    write_synthetic_vdb(ep89f, "dev-libs", "dc-needed-1.0", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(ep89f, "app-misc", "dc-target-1.0", repo="safety", counter=3, with_bin=False)
+    (ep89f / "var/lib/portage/world").write_text("app-misc/dc-kept\n")
+    failures.extend(
+        _compare_depclean_case(
+            "M89f-global-depclean-missing-rdep-fail-closed",
+            ep89f, mortis_bin, ["--dynamic-deps=n"], clean_env, nonroot,
+            expect_fail=True,
+        )
+    )
+    failures.extend(
+        _compare_depclean_case(
+            "M89f-targeted-depclean-allows-unrelated-missing-rdep",
+            ep89f, mortis_bin, ["--dynamic-deps=n", "=app-misc/dc-target-1.0", "=dev-libs/dc-needed-1.0"],
+            clean_env, nonroot,
+            expected_remove={"app-misc/dc-target-1.0"},
+        )
+    )
+
+    ep89g, repo89g, _ = _init_safety_root(sbase / "m89g", arch, chost)
+    _write_ebuild_and_cache(
+        repo89g, "app-misc", "dc-build-1.0",
+        depend="dev-libs/dc-missing-dep dev-libs/dc-present-dep",
+        bdepend="dev-build/dc-missing-bdep dev-build/dc-present-bdep",
+    )
+    _write_ebuild_and_cache(repo89g, "dev-libs", "dc-present-dep-1.0")
+    _write_ebuild_and_cache(repo89g, "dev-build", "dc-present-bdep-1.0")
+    _write_ebuild_and_cache(repo89g, "app-misc", "dc-orphan-1.0")
+    write_synthetic_vdb(
+        ep89g, "app-misc", "dc-build-1.0",
+        depend="dev-libs/dc-missing-dep dev-libs/dc-present-dep",
+        bdepend="dev-build/dc-missing-bdep dev-build/dc-present-bdep",
+        repo="safety", counter=1, with_bin=False,
+    )
+    write_synthetic_vdb(ep89g, "dev-libs", "dc-present-dep-1.0", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(ep89g, "dev-build", "dc-present-bdep-1.0", repo="safety", counter=3, with_bin=False)
+    write_synthetic_vdb(ep89g, "app-misc", "dc-orphan-1.0", repo="safety", counter=4, with_bin=False)
+    (ep89g / "var/lib/portage/world").write_text("app-misc/dc-build\n")
+    failures.extend(
+        _compare_depclean_case(
+            "M89g-global-depclean-ignores-missing-soft-bdeps",
+            ep89g, mortis_bin, ["--dynamic-deps=n", "--with-bdeps=y"], clean_env, nonroot,
+            expected_remove={"app-misc/dc-orphan-1.0"},
+        )
+    )
+
     # --- M90: non-deep -u1/-1 complete_if_new_ver / complete_if_new_use protecting @world reverse deps ---
     ep90, repo90, _ = _init_safety_root(sbase / "m90", arch, chost, extra_make='USE="ssl"\n')
     _write_ebuild_and_cache(repo90, "dev-libs", "nd-lib-1.0", iuse="ssl")

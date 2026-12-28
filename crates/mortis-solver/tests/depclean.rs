@@ -486,6 +486,180 @@ fn depclean_supports_bare_slot_repo_targets_descriptions_and_fuzzy_warnings() {
     );
 }
 
+#[test]
+fn targeted_depclean_allows_unrelated_missing_deps_while_protecting_rdeps_and_libs() {
+    let tmp = fresh_tmp("targeted-missing-deps");
+    let write_elf = |cat: &str, pf: &str, line: &str| {
+        let dir = tmp.join("var/db/pkg").join(cat).join(pf);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("NEEDED.ELF.2"), line).unwrap();
+    };
+    write_elf(
+        "sys-apps",
+        "shadow-4.20.5",
+        "ELF 64-bit LSB pie executable, x86-64;/usr/bin/passwd;;;libelfonly.so.1,libc.so.6;x86_64\n",
+    );
+    write_elf(
+        "dev-libs",
+        "elfonly-1.0",
+        "ELF 64-bit LSB shared object, x86-64;/usr/lib64/libelfonly.so.1;libelfonly.so.1;;libc.so.6;x86_64\n",
+    );
+
+    let mut eco = EcoBuilder::new();
+    eco.config.root = tmp.clone();
+    eco.config.features.remove("preserve-libs");
+    // Unrelated kept @world package has missing RDEPEND, IDEPEND, PDEPEND, AnyOf,
+    // DEPEND, and BDEPEND — plus a real RDEPEND on `dev-libs/needed` and ELF link on `elfonly`.
+    eco.vdb("sys-apps/shadow-4.20.5")
+        .rdepend("sys-apps/acl dev-libs/needed || ( sys-libs/pam sys-auth/pambase )")
+        .idepend("dev-util/missing-idep")
+        .pdepend("app-misc/missing-pdep")
+        .depend("dev-libs/missing-dep")
+        .bdepend("app-portage/elt-patches");
+    eco.vdb("dev-libs/needed-1.0");
+    eco.vdb("dev-libs/elfonly-1.0");
+    eco.vdb("net-misc/openssh-10.0");
+    eco.vdb("dev-db/sqlite-3.49.0");
+    eco.world(&["sys-apps/shadow", "net-misc/openssh"]);
+    let data = eco.build();
+
+    // 1. Global depclean STILL fails closed on hard missing deps (RDEPEND/IDEPEND/PDEPEND)
+    //    and MUST NOT list soft missing DEPEND/BDEPEND.
+    let err = Engine::depclean_loaded(&data.config, &data.vdb, &DepcleanRequest::default())
+        .expect_err("global depclean must fail closed on missing RDEPEND/IDEPEND/PDEPEND")
+        .to_string();
+    assert!(err.contains("sys-apps/acl"), "{err}");
+    assert!(err.contains("dev-util/missing-idep"), "{err}");
+    assert!(err.contains("app-misc/missing-pdep"), "{err}");
+    assert!(
+        !err.contains("dev-libs/missing-dep") && !err.contains("app-portage/elt-patches"),
+        "soft DEPEND/BDEPEND must not be reported as unresolvable: {err}"
+    );
+
+    // 2. Targeted depclean succeeds when an unrelated kept package has missing deps,
+    //    removes unrelated targets (deselecting @world target), while STILL protecting
+    //    both reverse-dep targets and depclean-lib-check ELF providers.
+    let plan = Engine::depclean_loaded(
+        &data.config,
+        &data.vdb,
+        &DepcleanRequest {
+            targets: vec![
+                "=net-misc/openssh-10.0".into(),
+                "=dev-db/sqlite-3.49.0".into(),
+                "=dev-libs/needed-1.0".into(),
+                "=dev-libs/elfonly-1.0".into(),
+            ],
+            deselect: true,
+            ..DepcleanRequest::default()
+        },
+    )
+    .expect("targeted depclean must allow missing deps of unrelated kept packages");
+    let mut removed = removed_cpvs(&plan);
+    removed.sort();
+    assert_eq!(removed, ["dev-db/sqlite-3.49.0", "net-misc/openssh-10.0"]);
+    assert_eq!(plan.deselect_atoms, ["net-misc/openssh"]);
+    let protected_cpvs: Vec<&str> = plan.protected.iter().map(|p| p.cpv.as_str()).collect();
+    assert_eq!(
+        protected_cpvs,
+        ["dev-libs/elfonly-1.0", "dev-libs/needed-1.0"]
+    );
+    assert!(
+        plan.protected[1]
+            .pulled_by
+            .iter()
+            .any(|r| r.parent == "sys-apps/shadow-4.20.5" && r.atom == "dev-libs/needed"),
+        "{:?}",
+        plan.protected
+    );
+    assert!(
+        !plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("sys-apps/acl") || w.contains("missing-idep")),
+        "targeted depclean must stay clean of missing-dep warnings: {:?}",
+        plan.warnings
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn global_depclean_distinguishes_hard_vs_soft_unmerge_dep_priorities() {
+    // Missing DEPEND/BDEPEND (including built := subslot and AnyOf) are SOFT
+    // (`UnmergeDepPriority.SOFT`) and must NOT abort global depclean under either
+    // `with_bdeps: None` or `Some(true)`, while installed DEPEND/BDEPEND are still kept!
+    let mut eco = EcoBuilder::new();
+    eco.vdb("app-misc/app-1.0")
+        .depend(
+            "dev-libs/missing-hdr dev-libs/missing-slot:0/1= || ( dev-libs/m1 dev-libs/m2 ) dev-libs/present-hdr",
+        )
+        .bdepend("dev-build/missing-tool || ( dev-build/t1 dev-build/t2 ) dev-build/present-tool");
+    eco.vdb("dev-libs/present-hdr-1.0");
+    eco.vdb("dev-build/present-tool-1.0");
+    eco.vdb("app-misc/orphan-1.0");
+    eco.world(&["app-misc/app"]);
+    let data = eco.build();
+
+    for with_bdeps in [None, Some(true)] {
+        let plan = Engine::depclean_loaded(
+            &data.config,
+            &data.vdb,
+            &DepcleanRequest {
+                with_bdeps,
+                ..DepcleanRequest::default()
+            },
+        )
+        .expect("missing soft DEPEND/BDEPEND must not abort global depclean");
+        assert_eq!(removed_cpvs(&plan), ["app-misc/orphan-1.0"]);
+    }
+
+    let plan_no_bdeps = Engine::depclean_loaded(
+        &data.config,
+        &data.vdb,
+        &DepcleanRequest {
+            with_bdeps: Some(false),
+            ..DepcleanRequest::default()
+        },
+    )
+    .expect("with_bdeps=false global depclean must succeed");
+    let mut got_no_bdeps = removed_cpvs(&plan_no_bdeps);
+    got_no_bdeps.sort();
+    assert_eq!(
+        got_no_bdeps,
+        [
+            "app-misc/orphan-1.0",
+            "dev-build/present-tool-1.0",
+            "dev-libs/present-hdr-1.0",
+        ]
+    );
+
+    // Missing IDEPEND and PDEPEND (direct or AnyOf) ARE hard (> SOFT) and MUST fail closed.
+    for (label, set_dep) in [
+        ("idepend-atom", 0u8),
+        ("pdepend-atom", 1u8),
+        ("idepend-anyof", 2u8),
+        ("pdepend-anyof", 3u8),
+    ] {
+        let mut hard_eco = EcoBuilder::new();
+        {
+            let mut b = hard_eco.vdb("app-misc/hard-1.0");
+            match set_dep {
+                0 => b.idepend("dev-util/miss-idep"),
+                1 => b.pdepend("app-misc/miss-pdep"),
+                2 => b.idepend("|| ( dev-util/mi1 dev-util/mi2 )"),
+                _ => b.pdepend("|| ( app-misc/mp1 app-misc/mp2 )"),
+            };
+        }
+        hard_eco.vdb("app-misc/orphan-1.0");
+        hard_eco.world(&["app-misc/hard"]);
+        let d = hard_eco.build();
+        assert!(
+            Engine::depclean_loaded(&d.config, &d.vdb, &DepcleanRequest::default()).is_err(),
+            "global depclean must fail closed for {label}"
+        );
+    }
+}
+
 /// Live read-only diagnostic test comparing `Engine::depclean` against host `/`
 /// (run explicitly via `--ignored --nocapture` during parity oracle checks).
 #[test]
