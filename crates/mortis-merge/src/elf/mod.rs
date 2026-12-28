@@ -17,41 +17,13 @@ use crate::root_path::{
 };
 use crate::vdb_write::ContentsEntry;
 
-use parser::approx_multilib_category;
+pub use mortis_store::elf::{NeededEntry, parse_needed_elf_2_lenient};
 pub use parser::{scan_elf_file, scan_image_elfs};
 use registry::{MAX_SYMLINK_CHAIN_HOPS, resolve_live_symlink_in_root, resolve_symlink_rel};
 pub use registry::{PreservedLibEntry, PreservedLibRegistry};
 use search::{
     DirKey, consumer_search_keys, default_lib_dir_keys, parent_dir_key, same_pkg_provider_dirs,
 };
-
-/// One parsed entry of Portage `NEEDED.ELF.2` (`NeededEntry.py`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NeededEntry {
-    /// ELF machine label (e.g. `X86_64`, `AARCH64`, `386`).
-    pub arch: String,
-    /// Absolute image path (e.g. `/usr/lib64/libfoo.so.1`).
-    pub filename: String,
-    /// `DT_SONAME` (empty if none).
-    pub soname: String,
-    /// `DT_RUNPATH` / `DT_RPATH` directories.
-    pub runpaths: Vec<String>,
-    /// `DT_NEEDED` sonames.
-    pub needed: Vec<String>,
-    /// Multilib category (e.g. `Some("x86_64")`).
-    pub multilib_category: Option<String>,
-}
-
-impl NeededEntry {
-    /// Returns the effective multilib category, falling back to Portage's
-    /// approximate `e_machine` map when column 6 is absent.
-    pub fn effective_category(&self) -> &str {
-        self.multilib_category
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| approx_multilib_category(&self.arch))
-    }
-}
 
 /// Dynamic linkage graph built from VDB `NEEDED.ELF.2` records.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -719,70 +691,7 @@ impl LinkageMap {
 
 /// Parses a `NEEDED.ELF.2` file into [`NeededEntry`] records.
 pub fn parse_needed_elf_2(text: &str) -> Result<Vec<NeededEntry>, MergeError> {
-    let mut out = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            continue;
-        }
-        out.push(parse_needed_elf_2_line(line)?);
-    }
-    Ok(out)
-}
-
-/// Lenient `NEEDED.ELF.2` parser used when scanning unrelated installed VDB
-/// packages (`LinkageMapELF.py:349-362`): skips malformed or NUL-corrupted
-/// lines instead of aborting every merge/unmerge on the system.
-pub(crate) fn parse_needed_elf_2_lenient(text: &str) -> Vec<NeededEntry> {
-    let mut out = Vec::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() || line.contains('\0') {
-            continue;
-        }
-        if let Ok(entry) = parse_needed_elf_2_line(line) {
-            out.push(entry);
-        }
-    }
-    out
-}
-
-fn parse_needed_elf_2_line(line: &str) -> Result<NeededEntry, MergeError> {
-    if line.contains('\0') {
-        return Err(MergeError::Vdb(format!(
-            "NUL byte in NEEDED.ELF.2 line: {line:?}"
-        )));
-    }
-    let fields: Vec<&str> = line.split(';').collect();
-    if fields.len() < 5 {
-        return Err(MergeError::Vdb(format!(
-            "wrong number of fields in NEEDED.ELF.2 line: {line}"
-        )));
-    }
-    let multilib_category = fields
-        .get(5)
-        .copied()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let rpath_raw = if fields[3] == "  -  " { "" } else { fields[3] };
-    let runpaths = rpath_raw
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let needed = fields[4]
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    Ok(NeededEntry {
-        arch: fields[0].to_owned(),
-        filename: fields[1].to_owned(),
-        soname: fields[2].to_owned(),
-        runpaths,
-        needed,
-        multilib_category,
-    })
+    mortis_store::elf::parse_needed_elf_2(text).map_err(|e| MergeError::Vdb(e.to_string()))
 }
 
 /// Formats [`NeededEntry`] records in exact Portage `NEEDED.ELF.2` format.

@@ -918,3 +918,84 @@ fn warm_reload_config_reuses_indexes_and_resolves_cleanly_in_round_two() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn autounmask_use_and_keyword_atoms_upgrade_specificity_when_shadowed_by_user_rules() {
+    // Under Portage `ordered_by_atom_specificity`, an unversioned `dev-libs/au-ov feat`
+    // is shadowed by pre-existing `>=`, `:slot`, `::repo`, or `=` user rules; emitting
+    // `=cpv` (plus `:slot` / `::repo` when a tier-6 user rule specifies them) guarantees
+    // round-2 resolution while keeping unshadowed cases clean (`dev-libs/au-ov`).
+    let cases = [
+        ("dev-libs/au-ov", "dev-libs/au-ov"),
+        (">=dev-libs/au-ov-1.0", "=dev-libs/au-ov-1.0"),
+        ("dev-libs/au-ov:0", "=dev-libs/au-ov-1.0"),
+        ("dev-libs/au-ov::gentoo", "=dev-libs/au-ov-1.0"),
+        ("=dev-libs/au-ov-1.0", "=dev-libs/au-ov-1.0"),
+        ("=dev-libs/au-ov-1.0:0", "=dev-libs/au-ov-1.0:0"),
+        ("=dev-libs/au-ov-1.0::gentoo", "=dev-libs/au-ov-1.0::gentoo"),
+        (
+            "=dev-libs/au-ov-1.0:0::gentoo",
+            "=dev-libs/au-ov-1.0:0::gentoo",
+        ),
+    ];
+
+    for (existing_atom, expected_atom) in cases {
+        let build = || {
+            let mut e = EcoBuilder::new();
+            e.config
+                .user_package_use
+                .push((existing_atom.into(), vec!["-feat".into()]));
+            e.repo("dev-libs/au-ov-1.0").iuse("+feat");
+            e.repo("app-misc/au-top-1.0")
+                .rdepend("dev-libs/au-ov[feat]");
+            e
+        };
+        let c = Engine::resolve_loaded(&build().build(), &req(&["app-misc/au-top"]))
+            .conflict
+            .unwrap_or_else(|| panic!("expected UNSAT for existing rule {existing_atom}"));
+        assert!(c.is_purely_fixable(), "{existing_atom}: {c:?}");
+        assert_eq!(
+            c.config_changes,
+            vec![ConfigChange::Use {
+                atom: expected_atom.into(),
+                flags: vec!["feat".into()],
+                reason: Some("required by dev-libs/au-ov[feat]".into()),
+            }],
+            "existing rule: {existing_atom}"
+        );
+        let mut e2 = build();
+        apply_changes_in_memory(&mut e2, &c.config_changes);
+        let p2 = Engine::resolve_loaded(&e2.build(), &req(&["app-misc/au-top"]));
+        assert!(
+            p2.is_resolved(),
+            "round 2 failed for {existing_atom} -> {expected_atom}: {:?}",
+            p2.conflict
+        );
+    }
+
+    // Tier-6 repo-qualified user `package.accept_keywords` negation `-~amd64` is
+    // also overridden with matching `::gentoo` specificity so round 2 resolves.
+    let build_kw = || {
+        let mut e = EcoBuilder::new();
+        e.config
+            .user_package_keywords
+            .push(("=dev-libs/kw-ov-1.0::gentoo".into(), vec!["-~amd64".into()]));
+        e.repo("dev-libs/kw-ov-1.0").keywords("~amd64");
+        e
+    };
+    let c_kw = Engine::resolve_loaded(&build_kw().build(), &req(&["dev-libs/kw-ov"]))
+        .conflict
+        .unwrap();
+    assert!(c_kw.is_purely_fixable(), "{c_kw:?}");
+    assert_eq!(
+        c_kw.config_changes,
+        vec![ConfigChange::Keyword {
+            atom: "=dev-libs/kw-ov-1.0::gentoo".into(),
+            keyword: "~amd64".into(),
+            reason: Some("accept ~amd64 keyword".into()),
+        }]
+    );
+    let mut e_kw2 = build_kw();
+    apply_changes_in_memory(&mut e_kw2, &c_kw.config_changes);
+    assert!(Engine::resolve_loaded(&e_kw2.build(), &req(&["dev-libs/kw-ov"])).is_resolved());
+}

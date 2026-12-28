@@ -266,33 +266,7 @@ impl EbuildHydrator for PortageHydrator {
             payload.push('\n');
         }
 
-        let mut cmd = Command::new("python3");
-        cmd.args(["-c", HYDRATE_PY])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if !config.config_root.as_os_str().is_empty() && config.config_root != Path::new("/") {
-            cmd.env("PORTAGE_CONFIGROOT", &config.config_root);
-        } else {
-            cmd.env_remove("PORTAGE_CONFIGROOT");
-        }
-        if !config.root.as_os_str().is_empty() && config.root != Path::new("/") {
-            cmd.env("ROOT", &config.root);
-        } else {
-            cmd.env_remove("ROOT");
-        }
-        if !config.eprefix.is_empty() {
-            cmd.env("EPREFIX", &config.eprefix);
-            cmd.env("PORTAGE_OVERRIDE_EPREFIX", &config.eprefix);
-        } else {
-            cmd.env_remove("EPREFIX");
-            cmd.env_remove("PORTAGE_OVERRIDE_EPREFIX");
-        }
-        if let Some(repos_env) = config.env_overrides.get("PORTAGE_REPOSITORIES") {
-            cmd.env("PORTAGE_REPOSITORIES", repos_env);
-        } else {
-            cmd.env_remove("PORTAGE_REPOSITORIES");
-        }
+        let mut cmd = build_hydrate_command(config);
 
         let mut child = cmd.spawn().map_err(|source| StoreError::Io {
             path: PathBuf::from("python3"),
@@ -330,6 +304,48 @@ impl EbuildHydrator for PortageHydrator {
 
         parse_hydrate_output(&output.stdout)
     }
+}
+
+fn build_hydrate_command(config: &PortageConfig) -> Command {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", HYDRATE_PY])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !config.config_root.as_os_str().is_empty() && config.config_root != Path::new("/") {
+        cmd.env("PORTAGE_CONFIGROOT", &config.config_root);
+    } else {
+        cmd.env_remove("PORTAGE_CONFIGROOT");
+    }
+    if !config.root.as_os_str().is_empty() && config.root != Path::new("/") {
+        cmd.env("ROOT", &config.root);
+    } else {
+        cmd.env_remove("ROOT");
+    }
+    if !config.eprefix.is_empty() {
+        cmd.env("EPREFIX", &config.eprefix);
+    } else {
+        cmd.env_remove("EPREFIX");
+    }
+    // Only forward `PORTAGE_OVERRIDE_EPREFIX` when explicitly set in the caller
+    // environment: unconditionally setting it from `config.eprefix` shifts
+    // Portage's own host `EPREFIX` in `create_trees` and fails with
+    // `DirectoryNotFound` when cross-installing into `ROOT` + `EPREFIX`.
+    if let Some(override_ep) = config
+        .env_overrides
+        .get("PORTAGE_OVERRIDE_EPREFIX")
+        .filter(|v| !v.is_empty())
+    {
+        cmd.env("PORTAGE_OVERRIDE_EPREFIX", override_ep);
+    } else {
+        cmd.env_remove("PORTAGE_OVERRIDE_EPREFIX");
+    }
+    if let Some(repos_env) = config.env_overrides.get("PORTAGE_REPOSITORIES") {
+        cmd.env("PORTAGE_REPOSITORIES", repos_env);
+    } else {
+        cmd.env_remove("PORTAGE_REPOSITORIES");
+    }
+    cmd
 }
 
 fn parse_hydrate_output(raw: &[u8]) -> Result<HydrateOutput, StoreError> {
@@ -426,5 +442,55 @@ mod tests {
     fn rejects_unexpected_hydrator_record_prefix() {
         let err = parse_hydrate_output(b"GARBAGE\tfoo\0").unwrap_err();
         assert!(matches!(err, StoreError::Parse { .. }));
+    }
+
+    #[test]
+    fn hydrate_command_only_forwards_explicit_portage_override_eprefix() {
+        use std::ffi::OsStr;
+
+        let envs = |cfg: &PortageConfig| -> std::collections::BTreeMap<String, Option<String>> {
+            build_hydrate_command(cfg)
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|s| s.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // Cross-installing with EPREFIX=/opt/gentoo (without PORTAGE_OVERRIDE_EPREFIX)
+        // must pass EPREFIX and remove PORTAGE_OVERRIDE_EPREFIX.
+        let mut cfg = PortageConfig {
+            root: PathBuf::from("/tmp/pfx-root"),
+            config_root: PathBuf::from("/tmp/pfx-cfg"),
+            eprefix: "/opt/gentoo".into(),
+            ..Default::default()
+        };
+        let env_map = envs(&cfg);
+        assert_eq!(env_map.get("EPREFIX"), Some(&Some("/opt/gentoo".into())));
+        assert_eq!(env_map.get("PORTAGE_OVERRIDE_EPREFIX"), Some(&None));
+        assert_eq!(env_map.get("ROOT"), Some(&Some("/tmp/pfx-root".into())));
+
+        // Explicit PORTAGE_OVERRIDE_EPREFIX in caller env_overrides IS forwarded.
+        cfg.env_overrides
+            .insert("PORTAGE_OVERRIDE_EPREFIX".into(), "/custom/pfx".into());
+        let env_map = envs(&cfg);
+        assert_eq!(env_map.get("EPREFIX"), Some(&Some("/opt/gentoo".into())));
+        assert_eq!(
+            env_map.get("PORTAGE_OVERRIDE_EPREFIX"),
+            Some(&Some("/custom/pfx".into()))
+        );
+
+        // Empty eprefix + absent override removes both.
+        let empty = PortageConfig::default();
+        let env_map = envs(&empty);
+        assert_eq!(env_map.get("EPREFIX"), Some(&None));
+        assert_eq!(env_map.get("PORTAGE_OVERRIDE_EPREFIX"), Some(&None));
+        assert_eq!(
+            build_hydrate_command(&empty).get_program(),
+            OsStr::new("python3")
+        );
     }
 }

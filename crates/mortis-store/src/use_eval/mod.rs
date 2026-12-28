@@ -880,6 +880,24 @@ impl UseEvaluator {
             props.contains("test_privileged") && allow_test.iter().any(|x| x == "privileged");
         !allow_net && !allow_priv
     }
+
+    /// Returns a `/etc/portage/package.use` atom for `pkg` guaranteed not to be
+    /// shadowed by any more-specific matching rule in `user_package_use`.
+    pub fn non_shadowed_use_atom(&self, pkg: &PkgMeta<'_>, base_atom: String) -> String {
+        self.user_package_use.non_shadowed_atom(pkg, base_atom)
+    }
+
+    /// Returns a `/etc/portage/package.accept_keywords` atom for `pkg`
+    /// guaranteed not to be shadowed by any more-specific matching rule.
+    pub fn non_shadowed_keyword_atom(&self, pkg: &PkgMeta<'_>, base_atom: String) -> String {
+        self.user_package_keywords.non_shadowed_atom(pkg, base_atom)
+    }
+
+    /// Returns a `/etc/portage/package.license` atom for `pkg` guaranteed not
+    /// to be shadowed by any more-specific matching rule.
+    pub fn non_shadowed_license_atom(&self, pkg: &PkgMeta<'_>, base_atom: String) -> String {
+        self.package_license.non_shadowed_atom(pkg, base_atom)
+    }
 }
 
 fn stack_env_maps(maps: &[&BTreeMap<String, String>]) -> BTreeMap<String, String> {

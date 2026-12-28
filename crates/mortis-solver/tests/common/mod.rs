@@ -445,3 +445,62 @@ pub(crate) fn req(targets: &[&str]) -> ResolveRequest {
 pub(crate) fn cpvs(plan: &ResolvePlan) -> Vec<&str> {
     plan.actions.iter().map(|a| a.cpv.as_str()).collect()
 }
+
+/// Builds a minimal valid x86_64 LE ELF64 `ET_DYN` shared library carrying
+/// `PT_LOAD`, `PT_DYNAMIC`, `.dynstr`, and `DT_SONAME = soname`.
+pub(crate) fn build_minimal_elf64_so(soname: &str) -> Vec<u8> {
+    let mut strtab = vec![0u8];
+    let soname_off = strtab.len() as u64;
+    strtab.extend_from_slice(soname.as_bytes());
+    strtab.push(0);
+
+    let ehdr_sz: usize = 64;
+    let phdr_sz: usize = 56;
+    let phnum: usize = 2;
+    let dyn_off = ehdr_sz + phnum * phdr_sz;
+    let dyn_entries: [(u64, u64); 4] = [
+        (14, soname_off), // DT_SONAME
+        (5, 0),           // DT_STRTAB (patched below)
+        (10, strtab.len() as u64),
+        (0, 0), // DT_NULL
+    ];
+    let dyn_sz = dyn_entries.len() * 16;
+    let str_off = dyn_off + dyn_sz;
+    let total_sz = str_off + strtab.len();
+
+    let mut buf = vec![0u8; total_sz];
+    buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&(ehdr_sz as u64).to_le_bytes()); // e_phoff
+    buf[52..54].copy_from_slice(&(ehdr_sz as u16).to_le_bytes());
+    buf[54..56].copy_from_slice(&(phdr_sz as u16).to_le_bytes());
+    buf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+
+    // PT_LOAD covering entire file at vaddr 0
+    let p0 = ehdr_sz;
+    buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[p0 + 32..p0 + 40].copy_from_slice(&(total_sz as u64).to_le_bytes());
+    buf[p0 + 40..p0 + 48].copy_from_slice(&(total_sz as u64).to_le_bytes());
+
+    // PT_DYNAMIC
+    let p1 = ehdr_sz + phdr_sz;
+    buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+    buf[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+    buf[p1 + 16..p1 + 24].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+    buf[p1 + 32..p1 + 40].copy_from_slice(&(dyn_sz as u64).to_le_bytes());
+    buf[p1 + 40..p1 + 48].copy_from_slice(&(dyn_sz as u64).to_le_bytes());
+
+    for (i, (tag, val)) in dyn_entries.into_iter().enumerate() {
+        let v = if tag == 5 { str_off as u64 } else { val };
+        let o = dyn_off + i * 16;
+        buf[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+        buf[o + 8..o + 16].copy_from_slice(&v.to_le_bytes());
+    }
+    buf[str_off..str_off + strtab.len()].copy_from_slice(&strtab);
+    buf
+}

@@ -90,6 +90,60 @@ impl<T> RuleTable<T> {
         ordered_desc.reverse();
         ordered_desc
     }
+
+    /// Returns an atom string for `pkg` guaranteed not to be shadowed by any
+    /// more-specific matching rule in `self` under Portage
+    /// `ordered_by_atom_specificity` (`best_match_to_list`). Keeps `base_atom`
+    /// unchanged when no matching rule strictly outranks it.
+    pub(super) fn non_shadowed_atom(&self, pkg: &PkgMeta<'_>, base_atom: String) -> String {
+        let Ok(base_pat) = base_atom.parse::<PackagePattern>() else {
+            return base_atom;
+        };
+        let base_key = (
+            specificity_tier(&base_pat),
+            pattern_has_repo(&base_pat),
+            pattern_has_slot(&base_pat),
+        );
+        let mut shadowed = false;
+        let mut need_slot = false;
+        let mut need_repo = false;
+        let mut visit = |r: &IndexedRule<T>| {
+            if !r.pattern.matches_pkg(pkg.cpv, Some(pkg.slot), pkg.repo) {
+                return;
+            }
+            let tier = specificity_tier(&r.pattern);
+            let has_repo = pattern_has_repo(&r.pattern);
+            let has_slot = pattern_has_slot(&r.pattern);
+            if (tier, has_repo, has_slot) > base_key {
+                shadowed = true;
+            }
+            if tier == 6 {
+                need_repo |= has_repo;
+                need_slot |= has_slot;
+            }
+        };
+        if let Some(list) = self.by_cpn.get(&pkg.cpv.cpn()) {
+            for r in list {
+                visit(r);
+            }
+        }
+        for r in &self.wildcards {
+            visit(r);
+        }
+        if !shadowed {
+            return base_atom;
+        }
+        let mut out = format!("={}", pkg.cpv);
+        if need_slot && !pkg.slot.slot.is_empty() {
+            out.push(':');
+            out.push_str(&pkg.slot.slot);
+        }
+        if need_repo && let Some(repo) = pkg.repo.filter(|r| !r.is_empty()) {
+            out.push_str("::");
+            out.push_str(repo);
+        }
+        out
+    }
 }
 
 /// Base Portage `best_match_to_list` specificity tier (higher = more specific):

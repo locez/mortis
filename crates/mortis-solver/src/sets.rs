@@ -245,31 +245,14 @@ pub(crate) fn expand_set(
             if let Some(err) = &sets.preserved_rebuild_error {
                 out.push_warning(err.clone());
             }
-            for entry in &sets.preserved_rebuild {
-                if let Ok(cpv) = entry.cpv.parse::<Cpv>() {
-                    let (eff_cpv, eff_slot) = if let Some(v) = vdb.find(&cpv) {
-                        let (c, s) = effective_vdb_cpv_slot(&config.updates, v);
-                        (c, s.slot)
-                    } else {
-                        let raw_slot = entry
-                            .key
-                            .split_once(':')
-                            .map(|(_, s)| s.to_owned())
-                            .unwrap_or_else(|| "0".to_owned());
-                        let parsed_slot = raw_slot.parse::<Slot>().unwrap_or(Slot {
-                            slot: raw_slot,
-                            subslot: None,
-                        });
-                        (
-                            config.updates.rewrite_cpv(&cpv),
-                            config.updates.rewrite_slot(&cpv, &parsed_slot).slot,
-                        )
-                    };
-                    out.preserved_slots
-                        .insert((eff_cpv.cpn(), eff_slot.clone()));
-                    if let Ok(atom) = format!("{}:{eff_slot}", eff_cpv.cpn()).parse::<DepAtom>() {
-                        out.push_atom(atom);
-                    }
+            for idx in crate::depclean_libs::preserved_rebuild_consumers(config, vdb) {
+                let pkg = &vdb.packages[idx];
+                let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&config.updates, pkg);
+                out.preserved_slots
+                    .insert((eff_cpv.cpn(), eff_slot.slot.clone()));
+                if let Ok(atom) = format!("{}:{}", eff_cpv.cpn(), eff_slot.slot).parse::<DepAtom>()
+                {
+                    out.push_atom(atom);
                 }
             }
             return Ok(());

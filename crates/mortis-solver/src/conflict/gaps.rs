@@ -339,9 +339,12 @@ fn collect_mask_and_keyword_gaps(
             let (tok, is_wildcard) =
                 ExclusionTag::host_keyword_for(&kw.missing_keywords, host_arch);
             let note = keyword_fix_note(&kw.missing_keywords, host_arch, is_wildcard);
+            let kw_atom = provider
+                .evaluator()
+                .non_shadowed_keyword_atom(pkg_meta, atom_cpv.to_owned());
             plan.fixes.push(PlannedFix {
                 change: ConfigChange::Keyword {
-                    atom: atom_cpv.to_owned(),
+                    atom: kw_atom,
                     keyword: tok.clone(),
                     reason: Some(note),
                 },
@@ -383,9 +386,12 @@ fn collect_license_gap(
     plan.license_alternatives.extend(lic_gap.alternatives);
     if allow_license {
         let subject = format!("{atom_cpv} ({})", lic_gap.licenses.join(", "));
+        let lic_atom = provider
+            .evaluator()
+            .non_shadowed_license_atom(pkg_meta, atom_cpv.to_owned());
         plan.fixes.push(PlannedFix {
             change: ConfigChange::License {
-                atom: atom_cpv.to_owned(),
+                atom: lic_atom,
                 licenses: lic_gap.licenses,
                 reason: Some("accept required license(s)".to_owned()),
             },
@@ -569,11 +575,14 @@ pub(super) fn inspect_repo_pkg_gaps(
         for tok in ru_flips {
             flags_set.insert(tok);
         }
-        let target_use_atom = if !has_visibility_gap && !use_dep_flips.is_empty() {
+        let base_use_atom = if !has_visibility_gap && !use_dep_flips.is_empty() {
             use_atom_override.unwrap_or_else(|| atom_cpv.clone())
         } else {
             atom_cpv.clone()
         };
+        let target_use_atom = provider
+            .evaluator()
+            .non_shadowed_use_atom(&pkg_meta, base_use_atom);
         let reason = match (
             (!use_dep_flips.is_empty()).then_some(use_reason).flatten(),
             ru_reason,

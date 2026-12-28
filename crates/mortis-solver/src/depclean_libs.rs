@@ -1,17 +1,29 @@
-//! ELF shared-library consumer protection (`depclean-lib-check`) matching
-//! Portage 3.0.83 `_emerge/actions.py:1643-1780`.
+//! ELF shared-library linkage checks matching Portage 3.0.83:
 //!
-//! When `FEATURES` does not include `preserve-libs`, OR when a removal
-//! candidate declares `RESTRICT="preserve-libs"`, scans on-disk VDB
-//! `NEEDED.ELF.2` (falling back to `PROVIDES`/`REQUIRES`) and protects any
-//! removal candidate that is the sole remaining provider of an `(abi, soname)`
-//! needed by a kept installed package.
+//! 1. `depclean-lib-check` (`_emerge/actions.py:1643-1780`): when `FEATURES`
+//!    does not include `preserve-libs`, OR when a removal candidate declares
+//!    `RESTRICT="preserve-libs"`, scans on-disk VDB `NEEDED.ELF.2` (falling
+//!    back to `PROVIDES`/`REQUIRES`) and protects any sole provider needed by a
+//!    kept installed package.
+//! 2. `@preserved-rebuild` (`portage/_sets/libs.py:PreservedLibraryConsumerSet`
+//!    and `LinkageMapELF.findConsumers(lib, greedy=False)`): scans on-disk
+//!    preserved shared libraries from `preserved_libs_registry` via
+//!    [`mortis_store::elf::scan_elf_file`] and returns installed VDB packages
+//!    that link an unsatisfied preserved `(abi, soname)` (excluding shadowed
+//!    libraries, live-provider-satisfied consumers, and preserved libraries
+//!    consuming other preserved libraries).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use mortis_store::config::PortageConfig;
+use mortis_store::elf::{
+    NeededEntry, approx_multilib_category, normalize_elf_path, parse_needed_elf_2_lenient,
+    scan_elf_file,
+};
+use mortis_store::vdb::VdbIndex;
 
 use crate::depclean::{DepcleanCtx, RevSource};
 use crate::model::{DepClass, eval_token_expr};
@@ -150,10 +162,399 @@ pub(crate) fn protect_elf_lib_consumers(
     protected_any
 }
 
+/// Resolves installed VDB package indices that consume any preserved shared
+/// library registered in `config.sets.preserved_rebuild` (matching Portage
+/// 3.0.83 `PreservedLibraryConsumerSet.load` + `LinkageMapELF.findConsumers`).
+pub(crate) fn preserved_rebuild_consumers(config: &PortageConfig, vdb: &VdbIndex) -> Vec<usize> {
+    if config.sets.preserved_rebuild.is_empty() {
+        return Vec::new();
+    }
+    let vdb_root = config.eroot().join("var/db/pkg");
+    if !vdb_root.is_dir() {
+        return Vec::new();
+    }
+
+    let root = if config.root.as_os_str().is_empty() {
+        Path::new("/")
+    } else {
+        config.root.as_path()
+    };
+
+    // 1. Scan preserved libraries on disk (they are no longer in VDB NEEDED.ELF.2).
+    let mut preserved_paths: HashSet<String> = HashSet::new();
+    let mut preserved_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut target_dirs: HashMap<(String, String), HashSet<DirKey>> = HashMap::new();
+
+    for entry in &config.sets.preserved_rebuild {
+        for raw_path in &entry.paths {
+            let norm = normalize_elf_path(raw_path);
+            preserved_paths.insert(norm.clone());
+            let disk_path = resolve_in_root(root, &norm);
+            let Ok(meta) = fs::metadata(&disk_path) else {
+                continue;
+            };
+            let dev_ino = (meta.dev(), meta.ino());
+            preserved_inodes.insert(dev_ino);
+            let Ok(Some(ne)) = scan_elf_file(&disk_path, &norm) else {
+                continue;
+            };
+            if ne.soname.is_empty() {
+                continue;
+            }
+            // Shadow check (`LinkageMapELF.findConsumers:872-887`): if
+            // `<dirname>/<soname>` exists and points to a different inode,
+            // this preserved library is shadowed and has no consumers.
+            if let Some(parent) = Path::new(&norm).parent() {
+                let soname_rel =
+                    normalize_elf_path(&format!("{}/{}", parent.to_string_lossy(), ne.soname));
+                let soname_disk = resolve_in_root(root, &soname_rel);
+                if let Ok(soname_meta) = fs::metadata(&soname_disk)
+                    && (soname_meta.dev(), soname_meta.ino()) != dev_ino
+                {
+                    continue;
+                }
+            }
+            let abi = entry_abi(&ne);
+            if abi.is_empty() {
+                continue;
+            }
+            let dir = parent_dir_key(root, &norm);
+            target_dirs.entry((abi, ne.soname)).or_default().insert(dir);
+        }
+    }
+    if target_dirs.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Load installed VDB `NEEDED.ELF.2` entries and index live (non-preserved)
+    //    providers for `greedy=False` satisfaction checks.
+    let pkg_entries: Vec<Vec<NeededEntry>> = vdb
+        .packages
+        .iter()
+        .map(|pkg| {
+            let path = vdb_root
+                .join(&pkg.cpv.category)
+                .join(pkg.cpv.pf())
+                .join("NEEDED.ELF.2");
+            fs::read_to_string(path)
+                .map(|raw| parse_needed_elf_2_lenient(&raw))
+                .unwrap_or_default()
+        })
+        .collect();
+
+    let mut live_providers: HashMap<(String, String), HashSet<DirKey>> = HashMap::new();
+    for entries in &pkg_entries {
+        for obj in entries {
+            if obj.soname.is_empty()
+                || is_preserved_obj(root, &obj.filename, &preserved_paths, &preserved_inodes)
+            {
+                continue;
+            }
+            let abi = entry_abi(obj);
+            if !abi.is_empty() {
+                live_providers
+                    .entry((abi, obj.soname.clone()))
+                    .or_default()
+                    .insert(parent_dir_key(root, &obj.filename));
+            }
+        }
+    }
+
+    // 3. Match non-preserved consumer ELF objects whose search paths include a
+    //    preserved provider directory and are NOT satisfied by a live provider.
+    let defpaths = default_lib_dir_keys(config, root);
+    let mut matched = Vec::new();
+    for (idx, entries) in pkg_entries.iter().enumerate() {
+        if entries.is_empty() {
+            continue;
+        }
+        let mut same_pkg: HashMap<(String, String), Vec<DirKey>> = HashMap::new();
+        for e in entries {
+            if !e.soname.is_empty() {
+                let abi = entry_abi(e);
+                if !abi.is_empty() {
+                    same_pkg
+                        .entry((abi, e.soname.clone()))
+                        .or_default()
+                        .push(parent_dir_key(root, &e.filename));
+                }
+            }
+        }
+
+        let mut is_consumer = false;
+        'pkg_objs: for obj in entries {
+            if obj.needed.is_empty()
+                || is_preserved_obj(root, &obj.filename, &preserved_paths, &preserved_inodes)
+            {
+                continue;
+            }
+            let abi = entry_abi(obj);
+            if abi.is_empty() {
+                continue;
+            }
+            let mut search_keys: Option<HashSet<DirKey>> = None;
+            for req in &obj.needed {
+                let key = (abi.clone(), req.clone());
+                let Some(plib_dirs) = target_dirs.get(&key) else {
+                    continue;
+                };
+                let keys = search_keys
+                    .get_or_insert_with(|| consumer_search_keys(root, obj, &defpaths, &same_pkg));
+                if !plib_dirs.iter().any(|d| keys.contains(d)) {
+                    continue;
+                }
+                let satisfied_by_live = live_providers
+                    .get(&key)
+                    .is_some_and(|dirs| dirs.iter().any(|d| keys.contains(d)));
+                if !satisfied_by_live {
+                    is_consumer = true;
+                    break 'pkg_objs;
+                }
+            }
+        }
+        if is_consumer {
+            matched.push(idx);
+        }
+    }
+    matched
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DirKey {
+    Inode(u64, u64),
+    Path(String),
+}
+
+fn resolve_in_root(root: &Path, norm_rel: &str) -> PathBuf {
+    let mut cur = if root == Path::new("/") {
+        PathBuf::from(norm_rel)
+    } else {
+        root.join(norm_rel.trim_start_matches('/'))
+    };
+    if root != Path::new("/")
+        && let Ok(meta) = fs::symlink_metadata(&cur)
+        && meta.file_type().is_symlink()
+        && let Ok(target) = fs::read_link(&cur)
+        && target.is_absolute()
+    {
+        let norm_t = normalize_elf_path(&target.to_string_lossy());
+        cur = root.join(norm_t.trim_start_matches('/'));
+    }
+    cur
+}
+
+fn dir_key(root: &Path, rel_dir: &str) -> DirKey {
+    let norm = normalize_elf_path(rel_dir);
+    let abs = resolve_in_root(root, &norm);
+    if let Ok(meta) = fs::metadata(&abs)
+        && meta.is_dir()
+    {
+        DirKey::Inode(meta.dev(), meta.ino())
+    } else {
+        DirKey::Path(norm)
+    }
+}
+
+fn parent_dir_key(root: &Path, rel_file: &str) -> DirKey {
+    let norm = normalize_elf_path(rel_file);
+    let parent = Path::new(&norm)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_owned());
+    dir_key(root, &parent)
+}
+
+fn is_preserved_obj(
+    root: &Path,
+    raw_filename: &str,
+    preserved_paths: &HashSet<String>,
+    preserved_inodes: &HashSet<(u64, u64)>,
+) -> bool {
+    let norm = normalize_elf_path(raw_filename);
+    if preserved_paths.contains(&norm) {
+        return true;
+    }
+    let abs = resolve_in_root(root, &norm);
+    fs::metadata(&abs).is_ok_and(|m| preserved_inodes.contains(&(m.dev(), m.ino())))
+}
+
+fn default_lib_dir_keys(config: &PortageConfig, root: &Path) -> HashSet<DirKey> {
+    let eprefix = config.eprefix.trim().trim_matches('/');
+    let with_ep = |rel: &str| -> String {
+        if eprefix.is_empty() {
+            rel.to_owned()
+        } else {
+            format!("/{eprefix}/{}", rel.trim_start_matches('/'))
+        }
+    };
+
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(ld_path) = config.var("LD_LIBRARY_PATH") {
+        for part in ld_path.split(':') {
+            if !part.trim().is_empty() {
+                dirs.push(normalize_elf_path(part));
+            }
+        }
+    }
+
+    let eroot = config.eroot();
+    let ld_conf = eroot.join("etc/ld.so.conf");
+    if ld_conf.is_file() {
+        let mut visited = HashSet::new();
+        read_ld_so_conf(&eroot, &ld_conf, &mut visited, &mut dirs);
+        dirs.push(with_ep("/usr/lib"));
+        dirs.push(with_ep("/lib"));
+    } else {
+        for d in ["/usr/lib", "/lib", "/usr/lib64", "/lib64"] {
+            dirs.push(with_ep(d));
+        }
+    }
+    if !eprefix.is_empty() {
+        dirs.push("/usr/lib".into());
+        dirs.push("/lib".into());
+    }
+    dirs.into_iter().map(|d| dir_key(root, &d)).collect()
+}
+
+fn read_ld_so_conf(
+    eroot: &Path,
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<String>,
+) {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(key) {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let base_dir = path.parent().unwrap_or(eroot);
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("include")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            for pat in rest.split_whitespace() {
+                for matched in expand_simple_include(eroot, base_dir, pat) {
+                    read_ld_so_conf(eroot, &matched, visited, out);
+                }
+            }
+        } else {
+            out.push(normalize_elf_path(line));
+        }
+    }
+}
+
+fn expand_simple_include(eroot: &Path, base_dir: &Path, pattern: &str) -> Vec<PathBuf> {
+    let full = if let Some(stripped) = pattern.strip_prefix('/') {
+        eroot.join(stripped)
+    } else {
+        base_dir.join(pattern)
+    };
+    let Some(file_pat) = full.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    if !file_pat.contains('*') && !file_pat.contains('?') {
+        return full.is_file().then_some(full).into_iter().collect();
+    }
+    let Some(parent) = full.parent() else {
+        return Vec::new();
+    };
+    let Ok(rd) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| wildcard_match(file_pat, n))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn consumer_search_keys(
+    root: &Path,
+    entry: &NeededEntry,
+    defpaths: &HashSet<DirKey>,
+    same_pkg: &HashMap<(String, String), Vec<DirKey>>,
+) -> HashSet<DirKey> {
+    let mut keys = defpaths.clone();
+    let norm = normalize_elf_path(&entry.filename);
+    let origin = Path::new(&norm)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_owned());
+
+    for rp in &entry.runpaths {
+        let s = rp.replace("${ORIGIN}", &origin).replace("$ORIGIN", &origin);
+        let resolved = if s.starts_with('/') {
+            normalize_elf_path(&s)
+        } else {
+            normalize_elf_path(&format!("{origin}/{s}"))
+        };
+        keys.insert(dir_key(root, &resolved));
+    }
+
+    let abi = entry_abi(entry);
+    for req in &entry.needed {
+        if let Some(pdirs) = same_pkg.get(&(abi.clone(), req.clone())) {
+            keys.extend(pdirs.iter().cloned());
+        }
+    }
+    keys
+}
+
 fn read_pkg_elf_info(pkg_dir: &Path) -> ElfLinkInfo {
     let mut info = ElfLinkInfo::default();
     if let Ok(raw) = fs::read_to_string(pkg_dir.join("NEEDED.ELF.2")) {
-        parse_needed_elf_2(&raw, &mut info);
+        for entry in parse_needed_elf_2_lenient(&raw) {
+            let abi = entry_abi(&entry);
+            if abi.is_empty() {
+                continue;
+            }
+            if !entry.soname.is_empty() {
+                info.provides.insert((abi.clone(), entry.soname));
+            }
+            for dep in entry.needed {
+                info.needs.insert((abi.clone(), dep));
+            }
+        }
         return info;
     }
     if let Ok(raw) = fs::read_to_string(pkg_dir.join("PROVIDES")) {
@@ -165,36 +566,15 @@ fn read_pkg_elf_info(pkg_dir: &Path) -> ElfLinkInfo {
     info
 }
 
-fn parse_needed_elf_2(raw: &str, info: &mut ElfLinkInfo) {
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = trimmed.split(';').collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let abi = fields
-            .get(5)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| normalize_elf_arch(fields[0]));
-        if abi.is_empty() {
-            continue;
-        }
-        let soname = fields[2].trim();
-        if !soname.is_empty() {
-            info.provides.insert((abi.clone(), soname.to_owned()));
-        }
-        for needed in fields[4].split(',') {
-            let dep = needed.trim();
-            if !dep.is_empty() {
-                info.needs.insert((abi.clone(), dep.to_owned()));
-            }
-        }
+fn entry_abi(entry: &NeededEntry) -> String {
+    if let Some(cat) = entry.multilib_category.as_deref().filter(|s| !s.is_empty()) {
+        return cat.to_owned();
     }
+    let approx = approx_multilib_category(&entry.arch);
+    if approx != entry.arch {
+        return approx.to_owned();
+    }
+    normalize_elf_arch(&entry.arch)
 }
 
 /// Normalizes legacy 5-field `NEEDED.ELF.2` column 0 (e.g.

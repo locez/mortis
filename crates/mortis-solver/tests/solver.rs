@@ -548,7 +548,34 @@ fn traversal_flags_with_bdeps_noreplace_emptytree_and_repo_affinity() {
 
 #[test]
 fn sets_preserved_rebuild_package_provided_and_changed_slot() {
+    let root = std::env::temp_dir().join(format!(
+        "mortis-solver-preserved-set-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("usr/lib64")).unwrap();
+    std::fs::write(
+        root.join("usr/lib64/libold.so.1"),
+        common::build_minimal_elf64_so("libold.so.1"),
+    )
+    .unwrap();
+    let provider_vdb = root.join("var/db/pkg/dev-libs/oldlib-2.0");
+    std::fs::create_dir_all(&provider_vdb).unwrap();
+    std::fs::write(
+        provider_vdb.join("NEEDED.ELF.2"),
+        "X86_64;/usr/lib64/libold.so.2;libold.so.2;;libc.so.6;x86_64\n",
+    )
+    .unwrap();
+    let consumer_vdb = root.join("var/db/pkg/app-misc/broken-1.0");
+    std::fs::create_dir_all(&consumer_vdb).unwrap();
+    std::fs::write(
+        consumer_vdb.join("NEEDED.ELF.2"),
+        "X86_64;/usr/bin/broken;;;libold.so.1,libc.so.6;x86_64\n",
+    )
+    .unwrap();
+
     let mut eco = EcoBuilder::new();
+    eco.config.root = root.clone();
     eco.config.sets.system.push("sys-apps/base".into());
     eco.config.sets.profile.push("app-misc/prof-pkg".into());
     eco.config
@@ -558,8 +585,8 @@ fn sets_preserved_rebuild_package_provided_and_changed_slot() {
         .sets
         .preserved_rebuild
         .push(mortis_store::config::PreservedLib {
-            key: "app-misc/broken:0".into(),
-            cpv: "app-misc/broken-1.0".into(),
+            key: "dev-libs/oldlib:0".into(),
+            cpv: "dev-libs/oldlib-1.0".into(),
             counter: "1".into(),
             paths: vec!["/usr/lib64/libold.so.1".into()],
         });
@@ -568,6 +595,8 @@ fn sets_preserved_rebuild_package_provided_and_changed_slot() {
     eco.repo("sys-apps/base-2.0");
     eco.repo("app-misc/prof-pkg-1.0")
         .rdepend("virtual/provided");
+    eco.vdb("dev-libs/oldlib-2.0");
+    eco.repo("dev-libs/oldlib-2.0");
     eco.vdb("app-misc/broken-1.0");
     eco.repo("app-misc/broken-1.0");
     eco.vdb("app-misc/slotchg-1.0").slot("0/1");
@@ -585,6 +614,8 @@ fn sets_preserved_rebuild_package_provided_and_changed_slot() {
     assert!(names.contains(&"app-misc/prof-pkg-1.0"));
     assert!(names.contains(&"app-misc/slotchg-1.0"));
 
+    // `@preserved-rebuild` must rebuild the ELF consumer (`app-misc/broken-1.0`),
+    // NOT the library provider (`dev-libs/oldlib-2.0`).
     let p_pres = Engine::resolve_loaded(&data, &req(&["@preserved-rebuild"]));
     assert!(p_pres.is_resolved(), "{:?}", p_pres.conflict);
     assert_eq!(cpvs(&p_pres), ["app-misc/broken-1.0"]);
@@ -596,6 +627,8 @@ fn sets_preserved_rebuild_package_provided_and_changed_slot() {
         cpvs(&Engine::resolve_loaded(&data, &ri)),
         ["sys-apps/base-2.0"]
     );
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

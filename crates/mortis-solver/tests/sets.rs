@@ -659,3 +659,156 @@ fn module_rebuild_owner_set_resolves_prefix_eroot_contents() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preserved_rebuild_resolves_elf_consumers_not_providers_and_honors_shadow_and_live_providers() {
+    use mortis_store::config::PreservedLib;
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempFsRoot::new("preserved-rebuild-elf");
+    tmp.write("etc/ld.so.conf", "/usr/lib64\n");
+
+    // Preserved libraries on disk:
+    // - `/usr/lib64/libplib.so.1`: active preserved library consumed by `app-misc/plib-consumer`
+    // - `/usr/lib64/libchain.so.1`: another preserved library (whose own ELF entry must NOT cause
+    //   a spurious rebuild of its provider when it links `libplib.so.1`)
+    // - `/usr/lib64/libshadow.so.1.0` (DT_SONAME = libshadow.so.1) shadowed by a live symlink
+    //   `libshadow.so.1 -> libshadow.so.1.1` (different inode)
+    // - `/opt/priv/lib/libpriv.so.1`: private dir reached via consumer `$ORIGIN/../lib` DT_RUNPATH
+    let write_so = |rel: &str, soname: &str| {
+        let p = tmp.0.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, common::build_minimal_elf64_so(soname)).unwrap();
+    };
+    write_so("usr/lib64/libplib.so.1", "libplib.so.1");
+    write_so("usr/lib64/libchain.so.1", "libchain.so.1");
+    write_so("usr/lib64/libshadow.so.1.0", "libshadow.so.1");
+    write_so("usr/lib64/libshadow.so.1.1", "libshadow.so.1");
+    symlink("libshadow.so.1.1", tmp.0.join("usr/lib64/libshadow.so.1")).unwrap();
+    write_so("opt/priv/lib/libpriv.so.1", "libpriv.so.1");
+
+    // VDB packages:
+    // 1. `dev-libs/plib-lib-2.0`: upgraded provider (must NOT be rebuilt!)
+    tmp.write(
+        "var/db/pkg/dev-libs/plib-lib-2.0/NEEDED.ELF.2",
+        "X86_64;/usr/lib64/libplib.so.2;libplib.so.2;;libc.so.6;x86_64\n",
+    );
+    // 2. `dev-libs/chain-lib-2.0`: lists a preserved lib path in NEEDED.ELF.2 linking `libplib.so.1`
+    //    -> Portage excludes preserved paths themselves from consumers!
+    tmp.write(
+        "var/db/pkg/dev-libs/chain-lib-2.0/NEEDED.ELF.2",
+        "X86_64;/usr/lib64/libchain.so.1;libchain.so.1;;libplib.so.1;x86_64\n",
+    );
+    // 3. `app-misc/plib-consumer-1.0`: true unsatisfied consumer of `libplib.so.1` -> MUST rebuild!
+    tmp.write(
+        "var/db/pkg/app-misc/plib-consumer-1.0/NEEDED.ELF.2",
+        "X86_64;/usr/bin/plib-consumer;;;libplib.so.1,libc.so.6;x86_64\n",
+    );
+    // 4. `app-misc/shadow-consumer-1.0`: links `libshadow.so.1`, which is shadowed by `1.1` -> skip!
+    tmp.write(
+        "var/db/pkg/app-misc/shadow-consumer-1.0/NEEDED.ELF.2",
+        "X86_64;/usr/bin/shadow-consumer;;;libshadow.so.1;x86_64\n",
+    );
+    // 5. `app-misc/rpath-consumer-1.0`: links `/opt/priv/lib/libpriv.so.1` via `$ORIGIN/../lib` -> rebuild!
+    tmp.write(
+        "var/db/pkg/app-misc/rpath-consumer-1.0/NEEDED.ELF.2",
+        "X86_64;/opt/priv/bin/tool;;$ORIGIN/../lib;libpriv.so.1;x86_64\n",
+    );
+
+    let build_eco = |with_compat: bool| {
+        let mut eco = EcoBuilder::new();
+        eco.config.root = tmp.0.clone();
+        eco.config.sets.preserved_rebuild = vec![
+            PreservedLib {
+                key: "dev-libs/plib-lib:0".into(),
+                cpv: "dev-libs/plib-lib-1.0".into(),
+                counter: "1".into(),
+                paths: vec![
+                    "/usr/lib64/libplib.so.1".into(),
+                    "/usr/lib64/libmissing.so.1".into(),
+                ],
+            },
+            PreservedLib {
+                key: "dev-libs/chain-lib:0".into(),
+                cpv: "dev-libs/chain-lib-1.0".into(),
+                counter: "2".into(),
+                paths: vec!["/usr/lib64/libchain.so.1".into()],
+            },
+            PreservedLib {
+                key: "dev-libs/shadow-lib:0".into(),
+                cpv: "dev-libs/shadow-lib-1.0".into(),
+                counter: "3".into(),
+                paths: vec!["/usr/lib64/libshadow.so.1.0".into()],
+            },
+            PreservedLib {
+                key: "dev-libs/priv-lib:0".into(),
+                cpv: "dev-libs/priv-lib-1.0".into(),
+                counter: "4".into(),
+                paths: vec!["/opt/priv/lib/libpriv.so.1".into()],
+            },
+        ];
+        for c in [
+            "dev-libs/plib-lib-2.0",
+            "dev-libs/chain-lib-2.0",
+            "app-misc/plib-consumer-1.0",
+            "app-misc/shadow-consumer-1.0",
+            "app-misc/rpath-consumer-1.0",
+        ] {
+            eco.vdb(c);
+            eco.repo(c);
+        }
+        if with_compat {
+            eco.vdb("dev-libs/compat-plib-1.0");
+            eco.repo("dev-libs/compat-plib-1.0");
+        }
+        eco.build()
+    };
+
+    let plan = Engine::resolve_loaded(&build_eco(false), &req(&["@preserved-rebuild"]));
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    assert_eq!(
+        cpvs(&plan),
+        ["app-misc/plib-consumer-1.0", "app-misc/rpath-consumer-1.0"]
+    );
+    assert!(
+        plan.actions
+            .iter()
+            .all(|a| a.change == ChangeKind::Reinstall),
+        "{:?}",
+        plan.actions
+    );
+
+    // Adding a live non-preserved VDB provider of `(x86_64, libplib.so.1)` in
+    // `/usr/lib64` satisfies `plib-consumer` (`greedy=False`), leaving only `rpath-consumer`.
+    tmp.write(
+        "var/db/pkg/dev-libs/compat-plib-1.0/NEEDED.ELF.2",
+        "X86_64;/usr/lib64/libplib.so.1.compat;libplib.so.1;;libc.so.6;x86_64\n",
+    );
+    let plan_live = Engine::resolve_loaded(&build_eco(true), &req(&["@preserved-rebuild"]));
+    assert!(plan_live.is_resolved(), "{:?}", plan_live.conflict);
+    assert_eq!(cpvs(&plan_live), ["app-misc/rpath-consumer-1.0"]);
+
+    // Gentoo Prefix (`EPREFIX=/opt/gentoo`) consumer resolution.
+    let pfx = TempFsRoot::new("preserved-rebuild-prefix");
+    let pfx_so = pfx.0.join("opt/gentoo/usr/lib64/libplib.so.1");
+    fs::create_dir_all(pfx_so.parent().unwrap()).unwrap();
+    fs::write(&pfx_so, common::build_minimal_elf64_so("libplib.so.1")).unwrap();
+    pfx.write(
+        "opt/gentoo/var/db/pkg/app-misc/pfx-app-1.0/NEEDED.ELF.2",
+        "X86_64;/opt/gentoo/usr/bin/pfx-app;;;libplib.so.1;x86_64\n",
+    );
+    let mut eco_pfx = EcoBuilder::new();
+    eco_pfx.config.root = pfx.0.clone();
+    eco_pfx.config.eprefix = "/opt/gentoo".into();
+    eco_pfx.config.sets.preserved_rebuild.push(PreservedLib {
+        key: "dev-libs/plib:0".into(),
+        cpv: "dev-libs/plib-1.0".into(),
+        counter: "1".into(),
+        paths: vec!["/opt/gentoo/usr/lib64/libplib.so.1".into()],
+    });
+    eco_pfx.vdb("app-misc/pfx-app-1.0");
+    eco_pfx.repo("app-misc/pfx-app-1.0");
+    let plan_pfx = Engine::resolve_loaded(&eco_pfx.build(), &req(&["@preserved-rebuild"]));
+    assert!(plan_pfx.is_resolved(), "{:?}", plan_pfx.conflict);
+    assert_eq!(cpvs(&plan_pfx), ["app-misc/pfx-app-1.0"]);
+}

@@ -10,6 +10,7 @@ pub mod cache;
 pub mod config;
 pub mod contents;
 pub mod digest;
+pub mod elf;
 pub mod fuzzy;
 pub mod gpkg;
 pub mod hooks;
