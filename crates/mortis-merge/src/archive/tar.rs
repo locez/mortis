@@ -3,19 +3,25 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::MergeError;
-use crate::root_path::resolve_in_root_rel;
+use crate::root_path::{normalize_lexical, resolve_in_root_rel};
 
 use super::{IO_BUF_CAP, IoCtx, arch};
 
 const TAR_BLOCK: usize = 512;
 const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtractPolicy {
+    Full,
+    MetadataOnly,
+}
 
 #[derive(Default)]
 pub(super) struct PaxState {
@@ -247,6 +253,7 @@ pub(super) fn extract_tar_impl(
     dest_dir: &Path,
     strip_prefix: Option<&str>,
     root: &Path,
+    policy: ExtractPolicy,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
     fs::create_dir_all(dest_dir).at(dest_dir)?;
     let real_root = fs::canonicalize(dest_dir).at(dest_dir)?;
@@ -266,9 +273,31 @@ pub(super) fn extract_tar_impl(
             .checked_next_multiple_of(512)
             .ok_or_else(|| arch("tar size"))?;
         let Some(rel) = sanitize_tar_path(&entry.path, strip_prefix)? else {
+            if !matches!(entry.typeflag, b'5') {
+                let kind = if policy == ExtractPolicy::MetadataOnly {
+                    "metadata archive"
+                } else {
+                    "archive"
+                };
+                return Err(arch(format!(
+                    "disallowed root entry type 0x{:02x} in {kind}: '{}'",
+                    entry.typeflag, entry.path
+                )));
+            }
             discard_exact(&mut br, padded)?;
             continue;
         };
+        if policy == ExtractPolicy::MetadataOnly && !matches!(entry.typeflag, b'0' | 0 | b'5') {
+            return Err(arch(format!(
+                "disallowed entry type 0x{:02x} in metadata archive: '{}'",
+                entry.typeflag, entry.path
+            )));
+        }
+        // Reject duplicate normalized member paths (Portage `gpkg.py:722`),
+        // blocking symlink-swap overwrite attacks during extraction.
+        if extracted.contains(&rel) {
+            return Err(arch(format!("duplicate tar entry: '{}'", rel.display())));
+        }
         let dest = dest_dir.join(&rel);
         let parent_safe_real =
             ensure_ancestors_contained(&real_root, dest_dir, &rel, &mut verified_dirs)?;
@@ -288,26 +317,36 @@ pub(super) fn extract_tar_impl(
                         return Err(MergeError::Io { path: dest, source });
                     }
                 }
+                let canon = fs::canonicalize(&dest).at(&dest)?;
+                let canon_rel = canon
+                    .strip_prefix(&real_root)
+                    .map_err(|_| arch("directory symlink escape"))?
+                    .to_path_buf();
                 if parent_safe_real {
                     verified_dirs.insert(rel.clone());
                 }
-                deferred_dirs.push((dest, entry.mode, uid, gid, entry.mtime));
+                deferred_dirs.push((canon_rel, entry.mode, uid, gid, entry.mtime));
             }
             b'0' | 0 => {
-                clear_existing_non_dir(&dest)?;
-                let mut file = File::create(&dest).at(&dest)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&dest)
+                    .at(&dest)?;
                 copy_exact(&mut br, &mut file, entry.size, &mut copy_buf, &dest, &rel)?;
                 discard_exact(&mut br, padded - entry.size)?;
+                crate::sys_unix::fchown_best_effort(&file, &dest, uid, gid)?;
+                file.set_permissions(Permissions::from_mode(entry.mode))
+                    .at(&dest)?;
                 let _ = file.set_modified(entry.mtime);
                 drop(file);
-                crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
-                fs::set_permissions(&dest, Permissions::from_mode(entry.mode)).at(&dest)?;
             }
             b'2' => {
-                if entry.linkpath.is_empty() || entry.linkpath.contains('\0') {
+                if entry.linkpath.is_empty() || entry.linkpath.contains(['\0', '\n', '\r']) {
                     return Err(arch("invalid symlink target"));
                 }
-                clear_existing_non_dir(&dest)?;
                 symlink(&entry.linkpath, &dest).at(&dest)?;
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
                 crate::sys_unix::set_mtime_nofollow(&dest, entry.mtime)?;
@@ -327,8 +366,8 @@ pub(super) fn extract_tar_impl(
                     if !canon.starts_with(&real_root) {
                         return Err(arch("hardlink symlink escape"));
                     }
+                    check_relocated_symlink(&real_root, dest_dir, &src, &dest)?;
                 }
-                clear_existing_non_dir(&dest)?;
                 fs::hard_link(&src, &dest).at(&dest)?;
                 let root_member = resolve_hardlink_root(&link_rel, &hardlink_parent);
                 hardlink_parent.insert(rel.clone(), root_member.clone());
@@ -338,8 +377,7 @@ pub(super) fn extract_tar_impl(
                 members.push(rel.clone());
             }
             b'6' => {
-                clear_existing_non_dir(&dest)?;
-                crate::sys_unix::mkfifo_path(&dest, entry.mode)?;
+                crate::sys_unix::mkfifo_path(&dest, 0o600)?;
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
                 fs::set_permissions(&dest, Permissions::from_mode(entry.mode)).at(&dest)?;
                 crate::sys_unix::set_mtime_nofollow(&dest, entry.mtime)?;
@@ -373,12 +411,65 @@ pub(super) fn extract_tar_impl(
         }
     }
     deferred_dirs.sort_by_key(|a| Reverse(a.0.components().count()));
-    for (dir, mode, uid, gid, mtime) in deferred_dirs {
-        let _ = File::open(&dir).and_then(|f| f.set_modified(mtime));
-        crate::sys_unix::lchown_best_effort(&dir, uid, gid)?;
-        fs::set_permissions(&dir, Permissions::from_mode(mode)).at(&dir)?;
+    for (canon_rel, mode, uid, gid, mtime) in deferred_dirs {
+        let dir_file = crate::sys_unix::open_dir_confined_nofollow(&real_root, &canon_rel)?;
+        let display_path = real_root.join(&canon_rel);
+        let _ = dir_file.set_modified(mtime);
+        crate::sys_unix::fchown_best_effort(&dir_file, &display_path, uid, gid)?;
+        dir_file
+            .set_permissions(Permissions::from_mode(mode))
+            .at(&display_path)?;
     }
     Ok(xattr_map)
+}
+
+/// Verifies a hardlinked symlink's target does not escape `real_root` when
+/// relocated to `dest` (matching Portage `gpkg.py:692-700`).
+fn check_relocated_symlink(
+    real_root: &Path,
+    dest_dir: &Path,
+    src: &Path,
+    dest: &Path,
+) -> Result<(), MergeError> {
+    let target = fs::read_link(src).at(src)?;
+    let dest_parent = dest.parent().unwrap_or(dest_dir);
+    let canon_parent = fs::canonicalize(dest_parent).map_err(|_| arch("hardlink escape"))?;
+    if !canon_parent.starts_with(real_root) {
+        return Err(arch("hardlink symlink escape"));
+    }
+    let relocated = if target.is_absolute() {
+        target
+    } else {
+        canon_parent.join(&target)
+    };
+    let norm = normalize_lexical(&relocated);
+    if !norm.starts_with(real_root) {
+        return Err(arch("hardlink relocated symlink escape"));
+    }
+    // Resolve the longest existing prefix to catch symlinks inside `real_root`
+    // that bounce outside `real_root` (even if the final leaf does not exist).
+    let mut existing = norm.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(existing) {
+            let mut full = canon;
+            for seg in tail.into_iter().rev() {
+                full.push(seg);
+            }
+            if !normalize_lexical(&full).starts_with(real_root) {
+                return Err(arch("hardlink relocated symlink escape"));
+            }
+            return Ok(());
+        }
+        let Some(name) = existing.file_name() else {
+            return Err(arch("hardlink relocated symlink escape"));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(arch("hardlink relocated symlink escape"));
+        };
+        existing = parent;
+    }
 }
 
 fn resolve_hardlink_root(rel: &Path, parents: &HashMap<PathBuf, PathBuf>) -> PathBuf {
@@ -415,7 +506,7 @@ fn copy_exact(
 }
 
 fn sanitize_tar_path(raw: &str, strip_prefix: Option<&str>) -> Result<Option<PathBuf>, MergeError> {
-    if raw.contains('\0') || raw.starts_with('/') {
+    if raw.contains(['\0', '\n', '\r']) || raw.starts_with('/') {
         return Err(arch(format!("invalid tar path: '{raw}'")));
     }
     let mut parts = Vec::new();
@@ -487,16 +578,6 @@ fn ensure_ancestors_contained(
     Ok(all_real)
 }
 
-fn clear_existing_non_dir(dest: &Path) -> Result<(), MergeError> {
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.file_type().is_dir() {
-            return Err(arch("cannot overwrite dir"));
-        }
-        fs::remove_file(dest).at(dest)?;
-    }
-    Ok(())
-}
-
 fn parse_pax_records(mut data: &[u8], state: &mut PaxState) -> Result<(), MergeError> {
     while !data.is_empty() {
         let sp = data
@@ -514,7 +595,11 @@ fn parse_pax_records(mut data: &[u8], state: &mut PaxState) -> Result<(), MergeE
         if let Some(eq) = body.iter().position(|&b| b == b'=') {
             let key = std::str::from_utf8(&body[..eq]).map_err(|_| arch("non-UTF-8 PAX key"))?;
             let val = &body[eq + 1..];
-            if let Some(xattr) = key.strip_prefix("SCHILY.xattr.") {
+            if key.starts_with("GNU.sparse.") {
+                return Err(arch(format!(
+                    "unsupported PAX sparse file attribute '{key}'"
+                )));
+            } else if let Some(xattr) = key.strip_prefix("SCHILY.xattr.") {
                 state.xattrs.insert(xattr.to_owned(), val.to_vec());
             } else if matches!(
                 key,

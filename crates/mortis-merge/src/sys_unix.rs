@@ -7,11 +7,11 @@ use std::collections::hash_map::RandomState;
 use std::ffi::CString;
 use std::fs::{File, Metadata};
 use std::hash::{BuildHasher, Hasher};
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -172,6 +172,187 @@ pub(crate) fn mkfifo_path(path: &Path, mode: u32) -> Result<(), MergeError> {
         .ok_or_else(|| io_err(path, io::Error::last_os_error()))
 }
 
+/// Narrowly scoped POSIX `mknod(2)` for character/block device nodes.
+/// Creates the node with `0o600` permission bits initially (before `apply_attrs`).
+#[allow(unsafe_code)]
+pub(crate) fn mknod_dev(path: &Path, mode: u32, rdev: u64) -> Result<(), MergeError> {
+    let c = c_path(path)?;
+    let node_mode = ((mode & libc::S_IFMT) | 0o600) as libc::mode_t;
+    // SAFETY: `c` is a valid NUL-terminated path string.
+    let ok = unsafe { libc::mknod(c.as_ptr(), node_mode, rdev as libc::dev_t) } == 0;
+    ok.then_some(())
+        .ok_or_else(|| io_err(path, io::Error::last_os_error()))
+}
+
+/// Opens `canon_rel` strictly inside `real_root` by walking component-by-component
+/// with `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+/// Guarantees zero symlink traversal when applying deferred directory metadata.
+#[allow(unsafe_code)]
+pub(crate) fn open_dir_confined_nofollow(
+    real_root: &Path,
+    canon_rel: &Path,
+) -> Result<File, MergeError> {
+    let c_root = c_path(real_root)?;
+    // SAFETY: `c_root` is a valid NUL-terminated path string.
+    let root_fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(io_err(real_root, io::Error::last_os_error()));
+    }
+    // SAFETY: `root_fd` is a newly opened valid file descriptor.
+    let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let mut walked = real_root.to_path_buf();
+
+    for comp in canon_rel.components() {
+        let seg = match comp {
+            Component::Normal(s) => s,
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(MergeError::Archive(format!(
+                    "non-relative deferred dir component: '{}'",
+                    canon_rel.display()
+                )));
+            }
+        };
+        walked.push(seg);
+        let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+            io_err(
+                &walked,
+                io::Error::new(io::ErrorKind::InvalidInput, "NUL byte"),
+            )
+        })?;
+        // SAFETY: `cur` is a valid open directory fd and `c_seg` is NUL-terminated.
+        let next_fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Err(MergeError::Archive(format!(
+                    "symlink or non-directory encountered in deferred dir '{}'",
+                    canon_rel.display()
+                )));
+            }
+            return Err(io_err(&walked, err));
+        }
+        // SAFETY: `next_fd` is a newly opened valid file descriptor.
+        cur = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+    Ok(File::from(cur))
+}
+
+/// Copies `src` to `dst`, preserving sparse holes via `SEEK_DATA`/`SEEK_HOLE`
+/// (matching Portage `file_copy.py`), falling back seamlessly to sequential
+/// copy when the filesystem does not support sparse seeking.
+#[allow(unsafe_code)]
+pub(crate) fn copy_file_sparse(
+    src: &mut File,
+    src_path: &Path,
+    dst: &mut File,
+    dst_path: &Path,
+    buf: &mut [u8],
+) -> Result<(), MergeError> {
+    let file_len = src.metadata().map_err(|e| io_err(src_path, e))?.len();
+    if file_len == 0 {
+        return Ok(());
+    }
+    let src_fd = src.as_raw_fd();
+    let mut off: i64 = 0;
+    let end_i64 = i64::try_from(file_len).unwrap_or(i64::MAX);
+    let mut used_sparse = false;
+
+    while off < end_i64 {
+        // SAFETY: `src_fd` is a valid open file descriptor.
+        let data_off = unsafe { libc::lseek(src_fd, off as libc::off_t, libc::SEEK_DATA) } as i64;
+        if data_off < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENXIO) => {
+                    // Remaining tail of file is a trailing hole.
+                    dst.set_len(file_len).map_err(|e| io_err(dst_path, e))?;
+                    return Ok(());
+                }
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS) if !used_sparse => {
+                    return copy_file_plain(src, src_path, dst, dst_path, buf);
+                }
+                _ => return Err(io_err(src_path, err)),
+            }
+        }
+        // SAFETY: `src_fd` is a valid open file descriptor.
+        let hole_off =
+            unsafe { libc::lseek(src_fd, data_off as libc::off_t, libc::SEEK_HOLE) } as i64;
+        if hole_off < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+            ) && !used_sparse
+            {
+                return copy_file_plain(src, src_path, dst, dst_path, buf);
+            }
+            return Err(io_err(src_path, err));
+        }
+        if hole_off <= data_off {
+            if !used_sparse {
+                return copy_file_plain(src, src_path, dst, dst_path, buf);
+            }
+            break;
+        }
+        used_sparse = true;
+        let data_u64 = data_off as u64;
+        let mut rem = (hole_off - data_off) as u64;
+        src.seek(SeekFrom::Start(data_u64))
+            .map_err(|e| io_err(src_path, e))?;
+        dst.seek(SeekFrom::Start(data_u64))
+            .map_err(|e| io_err(dst_path, e))?;
+        while rem > 0 {
+            let want = (rem as usize).min(buf.len());
+            let n = src
+                .read(&mut buf[..want])
+                .map_err(|e| io_err(src_path, e))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).map_err(|e| io_err(dst_path, e))?;
+            rem -= n as u64;
+        }
+        off = hole_off;
+    }
+
+    if dst.metadata().map_err(|e| io_err(dst_path, e))?.len() < file_len {
+        dst.set_len(file_len).map_err(|e| io_err(dst_path, e))?;
+    }
+    Ok(())
+}
+
+fn copy_file_plain(
+    src: &mut File,
+    src_path: &Path,
+    dst: &mut File,
+    dst_path: &Path,
+    buf: &mut [u8],
+) -> Result<(), MergeError> {
+    src.seek(SeekFrom::Start(0))
+        .map_err(|e| io_err(src_path, e))?;
+    dst.seek(SeekFrom::Start(0))
+        .map_err(|e| io_err(dst_path, e))?;
+    loop {
+        let n = src.read(buf).map_err(|e| io_err(src_path, e))?;
+        if n == 0 {
+            return Ok(());
+        }
+        dst.write_all(&buf[..n]).map_err(|e| io_err(dst_path, e))?;
+    }
+}
+
 /// Checks effective write permission using POSIX `faccessat(..., AT_EACCESS)`.
 #[allow(unsafe_code)]
 pub(crate) fn is_writable(path: &Path) -> bool {
@@ -245,7 +426,7 @@ pub(crate) fn read_xattrs(path: &Path, exclude: &[String]) -> BTreeMap<String, V
         return out;
     };
     for raw in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        if exclude.iter().any(|pat| glob_match(pat.as_bytes(), raw)) {
+        if exclude.iter().any(|pat| fnmatch_bytes(pat.as_bytes(), raw)) {
             continue;
         }
         let Ok(name_str) = std::str::from_utf8(raw) else {
@@ -308,37 +489,6 @@ fn get_xattr_value_retry(sp: *const libc::c_char, np: *const libc::c_char) -> Op
     None
 }
 
-/// Copies xattrs from `src` to `dest`, skipping `exclude` patterns and recording
-/// non-fatal warnings when `security.capability` fails to apply.
-pub(crate) fn copy_xattrs(
-    src: &Path,
-    dest: &Path,
-    exclude: &[String],
-    warnings: &mut Vec<String>,
-) -> Result<(), MergeError> {
-    let attrs = read_xattrs(src, exclude);
-    if attrs.is_empty() {
-        return Ok(());
-    }
-    set_xattr_entries(dest, &attrs, exclude, warnings)
-}
-
-/// Copies xattrs from `src` onto open fd `dest_file` (`fsetxattr`), skipping
-/// `exclude` patterns and recording non-fatal `security.capability` warnings.
-pub(crate) fn copy_xattrs_to_fd(
-    src: &Path,
-    dest_file: &File,
-    dest_path: &Path,
-    exclude: &[String],
-    warnings: &mut Vec<String>,
-) -> Result<(), MergeError> {
-    let attrs = read_xattrs(src, exclude);
-    if attrs.is_empty() {
-        return Ok(());
-    }
-    set_xattr_entries_fd(dest_file, dest_path, &attrs, exclude, warnings)
-}
-
 /// Applies PAX-extracted xattrs (`SCHILY.xattr.*`, e.g. `security.capability`)
 /// to `dest` via `lsetxattr`.
 pub(crate) fn set_xattr_entries(
@@ -350,7 +500,7 @@ pub(crate) fn set_xattr_entries(
     let c_dest = c_path(dest)?;
     for (name, val) in attrs {
         let raw = name.as_bytes();
-        if exclude.iter().any(|pat| glob_match(pat.as_bytes(), raw)) {
+        if exclude.iter().any(|pat| fnmatch_bytes(pat.as_bytes(), raw)) {
             continue;
         }
         let Ok(c_name) = CString::new(raw) else {
@@ -372,7 +522,7 @@ pub(crate) fn set_xattr_entries_fd(
     let fd = dest_file.as_raw_fd();
     for (name, val) in attrs {
         let raw = name.as_bytes();
-        if exclude.iter().any(|pat| glob_match(pat.as_bytes(), raw)) {
+        if exclude.iter().any(|pat| fnmatch_bytes(pat.as_bytes(), raw)) {
             continue;
         }
         let Ok(c_name) = CString::new(raw) else {
@@ -381,6 +531,39 @@ pub(crate) fn set_xattr_entries_fd(
         fset_one_xattr(dest_path, fd, name, c_name.as_ptr(), val, warnings)?;
     }
     Ok(())
+}
+
+/// Splits xattrs into `(user.*, non-user.*)` so `user.*` can be written while
+/// the file is still owner-writable (`0600`) and `security.*`/`system.posix_acl_*`
+/// can be applied after `chmod`.
+pub(crate) fn split_user_xattrs(
+    attrs: impl IntoIterator<Item = (String, Vec<u8>)>,
+) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+    let (mut user, mut post) = (BTreeMap::new(), BTreeMap::new());
+    for (k, v) in attrs {
+        if k.starts_with("user.") {
+            user.insert(k, v);
+        } else {
+            post.insert(k, v);
+        }
+    }
+    (user, post)
+}
+
+/// Combines PAX `extra_xattrs` with live xattrs from `src` (live `src` winning
+/// over stale PAX values) and partitions them via [`split_user_xattrs`].
+pub(crate) fn partition_xattrs(
+    src: &Path,
+    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
+    enabled: bool,
+    exclude: &[String],
+) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+    if !enabled {
+        return Default::default();
+    }
+    let mut combined = extra_xattrs.cloned().unwrap_or_default();
+    combined.extend(read_xattrs(src, exclude));
+    split_user_xattrs(combined)
 }
 
 #[allow(unsafe_code)]
@@ -438,20 +621,65 @@ fn handle_setxattr_rc(
     }
 }
 
-fn glob_match(p: &[u8], t: &[u8]) -> bool {
-    let (mut pi, mut ti, mut sp, mut st) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            (pi, ti) = (pi + 1, ti + 1);
-        } else if pi < p.len() && p[pi] == b'*' {
+/// POSIX `fnmatch`-style byte-glob matcher (`*`, `?`, `[abc]`, `[a-z]`, `[!a]`/`[^a]`),
+/// shared by `PORTAGE_XATTR_EXCLUDE` and `INSTALL_MASK`.
+pub(crate) fn fnmatch_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti, mut sp, mut st) = (0usize, 0usize, None, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == b'*' {
             (sp, st, pi) = (Some(pi), ti, pi + 1);
+        } else if pi < pat.len() && pat[pi] == b'?' {
+            (pi, ti) = (pi + 1, ti + 1);
+        } else if pi < pat.len()
+            && pat[pi] == b'['
+            && let Some((matched, next_pi)) = match_byte_class(pat, pi, text[ti])
+        {
+            if matched {
+                (pi, ti) = (next_pi, ti + 1);
+            } else if let Some(s) = sp {
+                (pi, st, ti) = (s + 1, st + 1, st + 1);
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            (pi, ti) = (pi + 1, ti + 1);
         } else if let Some(s) = sp {
             (pi, st, ti) = (s + 1, st + 1, st + 1);
         } else {
             return false;
         }
     }
-    p[pi..].iter().all(|&c| c == b'*')
+    pat[pi..].iter().all(|&c| c == b'*')
+}
+
+fn match_byte_class(pat: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negate = matches!(pat[i], b'!' | b'^');
+    if negate {
+        i += 1;
+    }
+    let mut found = false;
+    let first = i;
+    while i < pat.len() {
+        if pat[i] == b']' && i > first {
+            return Some((if negate { !found } else { found }, i + 1));
+        }
+        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
+            if ch >= pat[i] && ch <= pat[i + 2] {
+                found = true;
+            }
+            i += 3;
+        } else {
+            if ch == pat[i] {
+                found = true;
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -461,10 +689,17 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn glob_match_handles_xattr_exclude_patterns() {
-        assert!(super::glob_match(b"security.evm", b"security.evm"));
-        assert!(super::glob_match(b"user.pax.*", b"user.pax.flags"));
-        assert!(!super::glob_match(b"security.evm", b"security.capability"));
+    fn fnmatch_bytes_handles_xattr_exclude_patterns_and_char_classes() {
+        assert!(super::fnmatch_bytes(b"security.evm", b"security.evm"));
+        assert!(super::fnmatch_bytes(b"user.pax.*", b"user.pax.flags"));
+        assert!(!super::fnmatch_bytes(
+            b"security.evm",
+            b"security.capability"
+        ));
+        assert!(super::fnmatch_bytes(b"user.slot[0-9]", b"user.slot7"));
+        assert!(!super::fnmatch_bytes(b"user.slot[0-9]", b"user.slota"));
+        assert!(super::fnmatch_bytes(b"user.[!a-z]*", b"user.1cap"));
+        assert!(!super::fnmatch_bytes(b"user.[!a-z]*", b"user.acap"));
     }
 
     #[test]

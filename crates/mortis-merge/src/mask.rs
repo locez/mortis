@@ -7,12 +7,38 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::MergeError;
+use crate::sys_unix::fnmatch_bytes;
 
 #[derive(Debug, Clone)]
 struct MaskRule {
     inclusive: bool,
     anchored: bool,
     pattern: String,
+}
+
+/// Restores read-only directory modes bottom-up on scope exit (silently
+/// skipping directories that were successfully removed by `INSTALL_MASK`).
+struct DirModeRestore(Vec<(PathBuf, u32)>);
+
+impl DirModeRestore {
+    fn unlock_if_readonly(&mut self, dir: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            let mode = meta.mode() & 0o7777;
+            if (mode & 0o200) == 0
+                && fs::set_permissions(dir, Permissions::from_mode(mode | 0o300)).is_ok()
+            {
+                self.0.push((dir.to_path_buf(), mode));
+            }
+        }
+    }
+}
+
+impl Drop for DirModeRestore {
+    fn drop(&mut self) {
+        for (dir, mode) in self.0.iter().rev() {
+            let _ = fs::set_permissions(dir, Permissions::from_mode(*mode));
+        }
+    }
 }
 
 /// Removes files, symlinks, and empty directories under `${ED}` matching
@@ -37,6 +63,8 @@ pub fn apply_install_mask(
         return Ok(());
     }
 
+    let mut mode_guard = DirModeRestore(Vec::new());
+    mode_guard.unlock_if_readonly(&ed_dir);
     let mut todo: Vec<(PathBuf, String)> = vec![(ed_dir.clone(), String::new())];
     let mut dir_stack: Vec<(PathBuf, String)> = Vec::new();
     while let Some((dir, rel_prefix)) = todo.pop() {
@@ -55,6 +83,7 @@ pub fn apply_install_mask(
             };
             let meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
             if meta.file_type().is_dir() {
+                mode_guard.unlock_if_readonly(&path);
                 todo.push((path, rel));
             } else if matches_rules(&rules, &rel, false) {
                 fs::remove_file(&path).map_err(|e| io_err(&path, e))?;
@@ -136,7 +165,7 @@ fn parse_rules(patterns: &[String], eprefix_clean: &str) -> Vec<MaskRule> {
                 continue;
             }
             if let Some(abs) = rest.strip_prefix('/') {
-                let stripped = strip_eprefix(abs, eprefix_clean).trim_start_matches('/');
+                let stripped = strip_synthetic_eprefix(abs, eprefix_clean).trim_start_matches('/');
                 if !stripped.is_empty() {
                     rules.push(MaskRule {
                         inclusive,
@@ -156,15 +185,28 @@ fn parse_rules(patterns: &[String], eprefix_clean: &str) -> Vec<MaskRule> {
     rules
 }
 
-fn strip_eprefix<'a>(abs_no_slash: &'a str, eprefix_clean: &str) -> &'a str {
+/// User `INSTALL_MASK` patterns are always `${ED}`-relative (Portage
+/// `install_mask.py:100`), so never strip `eprefix` from arbitrary user paths
+/// (e.g. `INSTALL_MASK="/opt/app"` under `EPREFIX=/opt`). Only strip `eprefix`
+/// for the synthetic `nodoc`/`noman`/`noinfo` tokens emitted with `${EPREFIX}`
+/// (`misc-functions.sh:392`, `lib.rs:180`, `transaction.rs:757`).
+fn strip_synthetic_eprefix<'a>(abs_no_slash: &'a str, eprefix_clean: &str) -> &'a str {
     if eprefix_clean.is_empty() {
         return abs_no_slash;
     }
-    match abs_no_slash.strip_prefix(eprefix_clean) {
-        Some("") => "",
-        Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/'),
-        _ => abs_no_slash,
+    if let Some(rest) = abs_no_slash
+        .strip_prefix(eprefix_clean)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        let sub = rest.trim_start_matches('/');
+        if matches!(
+            sub.trim_end_matches('/'),
+            "usr/share/doc" | "usr/share/man" | "usr/share/info"
+        ) {
+            return sub;
+        }
     }
+    abs_no_slash
 }
 
 fn matches_rules(rules: &[MaskRule], rel: &str, is_dir: bool) -> bool {
@@ -183,88 +225,16 @@ fn matches_rules(rules: &[MaskRule], rel: &str, is_dir: bool) -> bool {
                 rule.pattern.clone()
             };
             let under = format!("{trimmed}/*");
-            fnmatch(exact.as_bytes(), rel.as_bytes()) || fnmatch(under.as_bytes(), rel.as_bytes())
+            fnmatch_bytes(exact.as_bytes(), rel.as_bytes())
+                || fnmatch_bytes(under.as_bytes(), rel.as_bytes())
         } else {
-            !is_dir && fnmatch(rule.pattern.as_bytes(), basename.as_bytes())
+            !is_dir && fnmatch_bytes(rule.pattern.as_bytes(), basename.as_bytes())
         };
         if hit {
             matched = rule.inclusive;
         }
     }
     matched
-}
-
-/// POSIX `fnmatch`-style wildcard matching (`*`, `?`, `[abc]`, `[a-z]`, `[!a]`).
-fn fnmatch(pat: &[u8], text: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
-    while ti < text.len() {
-        if pi < pat.len() && pat[pi] == b'*' {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if pi < pat.len() && pat[pi] == b'?' {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len()
-            && pat[pi] == b'['
-            && let Some((matched, next_pi)) = match_class(pat, pi, text[ti])
-        {
-            if matched {
-                pi = next_pi;
-                ti += 1;
-            } else if let Some(sp) = star_p {
-                star_t += 1;
-                ti = star_t;
-                pi = sp + 1;
-            } else {
-                return false;
-            }
-        } else if pi < pat.len() && pat[pi] == text[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_p {
-            star_t += 1;
-            ti = star_t;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-fn match_class(pat: &[u8], start: usize, ch: u8) -> Option<(bool, usize)> {
-    let mut i = start + 1;
-    if i >= pat.len() {
-        return None;
-    }
-    let negate = matches!(pat[i], b'!' | b'^');
-    if negate {
-        i += 1;
-    }
-    let mut found = false;
-    let first = i;
-    while i < pat.len() {
-        if pat[i] == b']' && i > first {
-            return Some((if negate { !found } else { found }, i + 1));
-        }
-        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
-            if ch >= pat[i] && ch <= pat[i + 2] {
-                found = true;
-            }
-            i += 3;
-        } else {
-            if ch == pat[i] {
-                found = true;
-            }
-            i += 1;
-        }
-    }
-    None
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> MergeError {
@@ -289,12 +259,15 @@ mod tests {
 
     #[test]
     fn fnmatch_handles_globs_and_character_classes() {
-        assert!(fnmatch(b"*.la", b"libfoo.la"));
-        assert!(fnmatch(b"*.py[co]", b"mod.pyc"));
-        assert!(fnmatch(b"*.py[co]", b"mod.pyo"));
-        assert!(!fnmatch(b"*.py[co]", b"mod.py"));
-        assert!(fnmatch(b"usr/share/doc/*", b"usr/share/doc/pkg/README"));
-        assert!(fnmatch(b"[!a-z]*.txt", b"1abc.txt"));
-        assert!(!fnmatch(b"[!a-z]*.txt", b"abc.txt"));
+        assert!(fnmatch_bytes(b"*.la", b"libfoo.la"));
+        assert!(fnmatch_bytes(b"*.py[co]", b"mod.pyc"));
+        assert!(fnmatch_bytes(b"*.py[co]", b"mod.pyo"));
+        assert!(!fnmatch_bytes(b"*.py[co]", b"mod.py"));
+        assert!(fnmatch_bytes(
+            b"usr/share/doc/*",
+            b"usr/share/doc/pkg/README"
+        ));
+        assert!(fnmatch_bytes(b"[!a-z]*.txt", b"1abc.txt"));
+        assert!(!fnmatch_bytes(b"[!a-z]*.txt", b"abc.txt"));
     }
 }

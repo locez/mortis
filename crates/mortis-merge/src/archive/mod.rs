@@ -5,7 +5,7 @@
 
 mod tar;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use mortis_pms::Cpv;
 use mortis_store::digest::MultiHasher;
 
 use crate::MergeError;
-use tar::{PaxState, discard_exact, extract_tar_impl, next_tar_entry};
+use tar::{ExtractPolicy, PaxState, discard_exact, extract_tar_impl, next_tar_entry};
 
 const IO_BUF_CAP: usize = 128 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -96,7 +96,7 @@ pub fn decompress_reader<'a>(
 /// Extracts a tar stream (ustar/GNU/PAX incl. `SCHILY.xattr.*`, ownership,
 /// hardlinks, symlinks, modes, mtimes) into `dest_dir`, rejecting path traversal.
 pub fn extract_tar_to_dir(reader: &mut dyn Read, dest_dir: &Path) -> Result<(), MergeError> {
-    extract_tar_impl(reader, dest_dir, None, Path::new("/")).map(|_| ())
+    extract_tar_impl(reader, dest_dir, None, Path::new("/"), ExtractPolicy::Full).map(|_| ())
 }
 
 /// Extracts a tar stream into `dest_dir` and returns any extracted
@@ -105,7 +105,7 @@ pub fn extract_tar_with_xattrs(
     reader: &mut dyn Read,
     dest_dir: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
-    extract_tar_impl(reader, dest_dir, None, Path::new("/"))
+    extract_tar_impl(reader, dest_dir, None, Path::new("/"), ExtractPolicy::Full)
 }
 
 /// Like [`extract_tar_with_xattrs`], resolving `uname`/`gname` ownership
@@ -115,7 +115,7 @@ pub fn extract_tar_with_xattrs_for_root(
     dest_dir: &Path,
     root: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
-    extract_tar_impl(reader, dest_dir, None, root)
+    extract_tar_impl(reader, dest_dir, None, root, ExtractPolicy::Full)
 }
 
 /// Extracts a `.gpkg.tar` archive into `work_dir` in a single sequential pass
@@ -331,8 +331,21 @@ fn extract_gpkg_single_pass(
 
     let mut br = BufReader::with_capacity(IO_BUF_CAP, Md5Reader::new(file));
     let (mut pax, mut image_xattrs) = (PaxState::default(), BTreeMap::new());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let (mut got_meta, mut got_img) = (false, false);
     while let Some(entry) = next_tar_entry(&mut br, &mut pax)? {
-        let (_, base) = split_gpkg_path(&entry.path)?;
+        if !matches!(entry.typeflag, b'0' | 0) {
+            return Err(arch(format!(
+                "unsupported gpkg outer tar typeflag 0x{:02x}",
+                entry.typeflag
+            )));
+        }
+        let (dir, base) = split_gpkg_path(&entry.path)?;
+        if dir != prefix {
+            return Err(arch(format!(
+                "inconsistent gpkg prefix between passes: '{prefix}' vs '{dir}'"
+            )));
+        }
         let padded = entry
             .size
             .checked_next_multiple_of(512)
@@ -340,6 +353,9 @@ fn extract_gpkg_single_pass(
         if base == "Manifest" {
             discard_exact(&mut br, padded)?;
             continue;
+        }
+        if !seen.insert(base.to_owned()) {
+            return Err(arch(format!("duplicate gpkg member in pass 2: '{base}'")));
         }
         let (exp_sz, digests) = expected.get(base).ok_or_else(|| MergeError::Io {
             path: pkg_path.to_path_buf(),
@@ -361,13 +377,15 @@ fn extract_gpkg_single_pass(
             });
         }
         let target = if is_tar_stem(base, "metadata.tar") {
-            Some((metadata_dir, "metadata", false))
+            got_meta = true;
+            Some((metadata_dir, "metadata", ExtractPolicy::MetadataOnly, false))
         } else if is_tar_stem(base, "image.tar") {
-            Some((image_dir, "image", true))
+            got_img = true;
+            Some((image_dir, "image", ExtractPolicy::Full, true))
         } else {
             None
         };
-        if let Some((dest, strip, keep_xattrs)) = target {
+        if let Some((dest, strip, policy, keep_xattrs)) = target {
             let (mut magic, n) = ([0u8; 16], entry.size.min(16) as usize);
             br.read_exact(&mut magic[..n]).at(pkg_path)?;
             let comp = probe_compression(&magic[..n]);
@@ -382,7 +400,7 @@ fn extract_gpkg_single_pass(
                 hasher: MultiHasher::for_digests(digests),
             };
             let extract_res = decompress_reader(comp, Box::new(&mut hashed))
-                .and_then(|mut dec| extract_tar_impl(&mut dec, dest, Some(strip), root));
+                .and_then(|mut dec| extract_tar_impl(&mut dec, dest, Some(strip), root, policy));
             // Always drain remaining member bytes and verify digest FIRST so a
             // tampered archive reports a clean digest mismatch.
             io::copy(&mut hashed, &mut io::sink()).at(pkg_path)?;
@@ -402,6 +420,16 @@ fn extract_gpkg_single_pass(
         discard_exact(&mut br, padded - entry.size)?;
     }
 
+    if seen.len() != expected.len() || !got_meta || !got_img {
+        return Err(MergeError::Io {
+            path: pkg_path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gpkg archive mutated between passes: incomplete member set",
+            ),
+        });
+    }
+
     // Drain trailing EOF zero blocks so BINPKGMD5 matches the entire file.
     io::copy(&mut br, &mut io::sink()).at(pkg_path)?;
     let binpkg_md5 = br.into_inner().finish_hex();
@@ -414,6 +442,9 @@ fn is_tar_stem(base: &str, stem: &str) -> bool {
 }
 
 fn split_gpkg_path(full_name: &str) -> Result<(&str, &str), MergeError> {
+    if full_name.contains(['\0', '\n', '\r']) {
+        return Err(arch(format!("invalid gpkg member path: '{full_name}'")));
+    }
     let (dir, base) = full_name
         .split_once('/')
         .ok_or_else(|| arch(format!("invalid gpkg member path: '{full_name}'")))?;
