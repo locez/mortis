@@ -678,3 +678,92 @@ fn weave_bottom_load_row_renders_metrics_thresholds_psi_and_respects_height_cap(
     assert_eq!(prune_lines.len(), 2, "{prune_lines:#?}");
     assert!(!prune_lines.iter().any(|l| l.starts_with("Load")));
 }
+
+#[test]
+fn dashboard_renders_hour_and_day_durations_in_progress_build_merge_and_finalize() {
+    let t0 = Instant::now();
+    let now = t0 + Duration::from_secs(93_784); // 1d 02h 03m 04s
+    let mut s = LiveState::new(4, 2, DashMode::Weave, t0);
+    s.apply(
+        &ExecEvent::BuildStarted {
+            cpv: "sys-devel/llvm-19.1.7",
+            parallel_jobs: 16,
+            using_jobserver: true,
+        },
+        t0,
+    );
+    s.apply(
+        &ExecEvent::BuildStarted {
+            cpv: "dev-lang/rust-1.85.0",
+            parallel_jobs: 16,
+            using_jobserver: true,
+        },
+        now - Duration::from_secs(3_792), // 1h 03m 12s
+    );
+    s.apply(
+        &ExecEvent::MergeStarted {
+            cpv: "www-client/chromium-135.0",
+        },
+        now - Duration::from_secs(3_792),
+    );
+
+    let hour_merge = dashboard_lines(&s, now, PLAIN, 120);
+    assert!(hour_merge[0].ends_with("1d02h03m"), "{}", hour_merge[0]);
+    assert!(
+        hour_merge
+            .iter()
+            .any(|l| l.contains("sys-devel/llvm-19.1.7") && l.ends_with("1d02h03m")),
+        "{hour_merge:#?}"
+    );
+    assert!(
+        hour_merge
+            .iter()
+            .any(|l| l.contains("dev-lang/rust-1.85.0") && l.ends_with("1h03m")),
+        "{hour_merge:#?}"
+    );
+    assert_eq!(
+        hour_merge.last().unwrap(),
+        "Merge    merging www-client/chromium-135.0 (1h03m12s)"
+    );
+
+    // Multi-day merge and 59_950ms rollover boundary.
+    s.merging = Some((
+        "www-client/chromium-135.0".into(),
+        now - Duration::from_secs(93_784),
+    ));
+    assert_eq!(
+        dashboard_lines(&s, now, PLAIN, 120).last().unwrap(),
+        "Merge    merging www-client/chromium-135.0 (1d02h03m04s)"
+    );
+    s.merging = Some((
+        "www-client/chromium-135.0".into(),
+        now - Duration::from_millis(59_950),
+    ));
+    assert_eq!(
+        dashboard_lines(&s, now, PLAIN, 120).last().unwrap(),
+        "Merge    merging www-client/chromium-135.0 (1m00s)"
+    );
+
+    // Finalize row with >= 1h and >= 1d durations.
+    s.finalizing = Some(now - Duration::from_secs(3_792));
+    assert_eq!(
+        dashboard_lines(&s, now, PLAIN, 120).last().unwrap(),
+        "Finalize running env-update & ldconfig... (1h03m12s)"
+    );
+    s.finalizing = Some(now - Duration::from_secs(93_784));
+    assert_eq!(
+        dashboard_lines(&s, now, PLAIN, 120).last().unwrap(),
+        "Finalize running env-update & ldconfig... (1d02h03m04s)"
+    );
+
+    // Prune Unmerge row with >= 1h duration.
+    let mut prune = LiveState::new(1, 1, DashMode::Prune, t0);
+    prune.merging = Some((
+        "sys-devel/llvm-19.1.7".into(),
+        now - Duration::from_secs(3_725),
+    ));
+    assert_eq!(
+        dashboard_lines(&prune, now, PLAIN, 120).last().unwrap(),
+        "Unmerge  unmerging sys-devel/llvm-19.1.7 (1h02m05s)"
+    );
+}

@@ -17,6 +17,7 @@ use mortis_plan::{
 use crate::args::{CommandKind, Verbosity};
 use crate::output::{ColorChoice, Style, human_bytes};
 use crate::resolve_tree;
+use crate::term::format_ms;
 
 /// Prints `plan` in JSON (stdout) or human `-pv` / `-pvt` format (stdout +
 /// conflict details on stderr).
@@ -165,12 +166,7 @@ fn format_dry_run_summary(report: &ExecReport, invoked_as: CommandKind, style: S
         "actions"
     };
     let b_noun = if barriers == 1 { "barrier" } else { "barriers" };
-    let ms = report.summary.elapsed_ms;
-    let time_str = if ms < 1000 {
-        format!("{ms} ms")
-    } else {
-        format!("{:.1} s", ms as f64 / 1000.0)
-    };
+    let time_str = format_ms(report.summary.elapsed_ms);
     let label = format!("mortis {} (dry-run):", invoked_as.label());
     format!(
         "{} {} {noun} planned, {} merge-wait {b_noun} {}",

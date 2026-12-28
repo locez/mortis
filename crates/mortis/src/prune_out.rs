@@ -15,6 +15,7 @@ use crate::args::Verbosity;
 use crate::completions::{split_atom_op, split_pf};
 use crate::output::{ColorChoice, Style, human_bytes};
 use crate::startup::atomic_write_safe;
+use crate::term::format_ms;
 
 /// Maximum `pulled in by:` reverse-dependency entries shown under `Normal`/`Quiet`.
 const MAX_PULLED_BY: usize = 10;
@@ -420,11 +421,7 @@ fn format_summary(plan: &DepcleanPlan, style: Style) -> String {
     } else {
         String::new()
     };
-    let timing = if plan.elapsed_ms < 1000 {
-        format!("{} ms", plan.elapsed_ms)
-    } else {
-        format!("{:.1} s", plan.elapsed_ms as f64 / 1000.0)
-    };
+    let timing = format_ms(plan.elapsed_ms);
     format!(
         "{} {count_str}{freed_str} ({} installed, {} required; {} world, {} system, {} profile)\n{}",
         style.paint("1", "Total:"),

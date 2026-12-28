@@ -978,3 +978,54 @@ fn end_of_run_summary_colorizes_headers_and_adds_clean_vertical_spacing() {
         "mortis upgrade: nothing to do in 0 ms\n"
     );
 }
+
+#[test]
+fn long_durations_render_human_readable_hours_and_days_in_summary_and_milestones() {
+    for (elapsed_ms, expected) in [
+        (59_950, "mortis weave: 2 merged in 1m00s"),
+        (3_725_400, "mortis weave: 2 merged in 1h02m05s"),
+        (93_784_000, "mortis weave: 2 merged in 1d02h03m04s"),
+    ] {
+        let report = ExecReport {
+            summary: ExecSummary {
+                merged: 2,
+                elapsed_ms,
+                ..ExecSummary::default()
+            },
+            ..empty_report()
+        };
+        assert_eq!(format_summary(&report, CommandKind::Weave, PLAIN), expected);
+    }
+
+    let long_ebuild = ExecItemReport {
+        elapsed_ms: 93_784_000,
+        build_elapsed_ms: Some(3_792_000),
+        ..ebuild_item("sys-devel/llvm-19.1.7", ExecItemOutcome::Merged)
+    };
+    assert_eq!(
+        compact_item_line(&long_ebuild, PLAIN),
+        ">>> merged   sys-devel/llvm-19.1.7  (ebuild, build 1h03m12s · merge 1d02h03m04s)"
+    );
+    assert_eq!(
+        format_event_line(
+            &ExecEvent::BuildFinished {
+                cpv: "sys-devel/llvm-19.1.7",
+                ok: true,
+                elapsed_ms: 3_792_000,
+            },
+            ScrollMode::Full,
+            PLAIN
+        )
+        .unwrap(),
+        ">>> built    sys-devel/llvm-19.1.7 (1h03m12s)"
+    );
+    assert_eq!(
+        format_event_line(
+            &ExecEvent::MergeFinished { item: &long_ebuild },
+            ScrollMode::Full,
+            PLAIN
+        )
+        .unwrap(),
+        ">>> merged   sys-devel/llvm-19.1.7 (1d02h03m04s)"
+    );
+}

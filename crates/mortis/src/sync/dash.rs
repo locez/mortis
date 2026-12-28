@@ -17,8 +17,8 @@ use super::diff::format_sync_diff;
 use crate::args::Verbosity;
 use crate::output::{ColorChoice, Style, stderr_interactive_ansi};
 use crate::term::{
-    AnsiFrame, OscProgress, capped_visible_count, clip_ansi, format_secs_short, more_tree_line,
-    render_progress_bar, tree_branch, visible_len,
+    AnsiFrame, OscProgress, capped_visible_count, clip_ansi, format_ms_compact, format_secs_short,
+    more_tree_line, render_progress_bar, tree_branch, visible_len,
 };
 use crate::weave_dash::{term_cols, term_max_rows};
 
@@ -581,7 +581,7 @@ fn format_repo_line(repo: &RepoSyncResult, pfx: &str, style: Style) -> String {
     if repo.status != RepoSyncStatus::DryRun {
         line.push_str(&format!(
             "  {}",
-            style.paint("2", &format!("({})", format_ms(repo.elapsed_ms)))
+            style.paint("2", &format!("({})", format_ms_compact(repo.elapsed_ms)))
         ));
     }
     line
@@ -632,7 +632,7 @@ fn format_totals_line(report: &SyncReport, style: Style) -> String {
         "{} {} {noun}: {detail} {}",
         style.paint("1", "mortis sync:"),
         report.repos.len(),
-        style.paint("2", &format!("({})", format_ms(report.elapsed_ms)))
+        style.paint("2", &format!("({})", format_ms_compact(report.elapsed_ms)))
     )
 }
 
@@ -652,15 +652,4 @@ pub(crate) fn write_sync_human(
 ) -> Result<(), String> {
     let text = format_sync_summary(report, notes, verbosity, style);
     writeln!(out, "{text}").map_err(|e| format!("writing sync summary: {e}"))
-}
-
-fn format_ms(ms: u64) -> String {
-    if ms >= 60_000 {
-        let secs = ms / 1000;
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else if ms >= 1000 {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    } else {
-        format!("{ms}ms")
-    }
 }

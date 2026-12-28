@@ -245,10 +245,83 @@ impl AnsiFrame {
     }
 }
 
-/// Formats a compact elapsed duration (`5s`, `4m12s`, `1h03m`).
+/// Rollover threshold (in milliseconds) where `{:.1}` seconds formatting would
+/// round to `60.0`; values at or above this switch to `m`/`h`/`d` formatting.
+const LONG_DURATION_ROLLOVER_MS: u64 = 59_950;
+
+fn round_ms_to_secs(ms: u64) -> u64 {
+    ms / 1000 + u64::from(ms % 1000 >= 500)
+}
+
+/// Formats a whole-second duration `>= 60s` while always preserving seconds:
+/// `{}m{:02}s`, `{}h{:02}m{:02}s`, or `{}d{:02}h{:02}m{:02}s`.
+fn format_long_secs(secs: u64) -> String {
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let rem = secs % 86_400;
+        format!(
+            "{days}d{:02}h{:02}m{:02}s",
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        )
+    } else if secs >= 3600 {
+        format!(
+            "{}h{:02}m{:02}s",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
+    } else {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Formats elapsed milliseconds in spaced human-readable form (`250 ms`,
+/// `1.5 s`, `4m12s`, `1h03m12s`, `1d02h03m04s`), rolling over at `59_950 ms`
+/// so `60.0 s` is never rendered.
+pub(crate) fn format_ms(ms: u64) -> String {
+    if ms >= LONG_DURATION_ROLLOVER_MS {
+        format_long_secs(round_ms_to_secs(ms))
+    } else if ms >= 1000 {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// Formats elapsed milliseconds in compact form (`250ms`, `1.5s`, `4m12s`,
+/// `1h03m12s`, `1d02h03m04s`), rolling over at `59_950 ms` so `60.0s` is never
+/// rendered.
+pub(crate) fn format_ms_compact(ms: u64) -> String {
+    if ms >= LONG_DURATION_ROLLOVER_MS {
+        format_long_secs(round_ms_to_secs(ms))
+    } else if ms >= 1000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+/// Formats elapsed milliseconds in compact seconds form for TTY milestone and
+/// active-operation timers (`0.4s`, `11.8s`, `4m12s`, `1h03m12s`,
+/// `1d02h03m04s`), rolling over at `59_950 ms` so `60.0s` is never rendered.
+pub(crate) fn format_compact_secs(ms: u64) -> String {
+    if ms >= LONG_DURATION_ROLLOVER_MS {
+        format_long_secs(round_ms_to_secs(ms))
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+/// Formats a compact elapsed duration (`5s`, `4m12s`, `1h03m`, `1d02h03m`).
 pub(crate) fn format_secs_short(d: Duration) -> String {
     let secs = d.as_secs();
-    if secs >= 3600 {
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let rem = secs % 86_400;
+        format!("{days}d{:02}h{:02}m", rem / 3600, (rem % 3600) / 60)
+    } else if secs >= 3600 {
         format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
     } else if secs >= 60 {
         format!("{}m{:02}s", secs / 60, secs % 60)
@@ -522,5 +595,59 @@ mod tests {
             osc_title("mortis: build\x1b[31m\nfoo"),
             "\x1b]0;mortis: build[31mfoo\x07"
         );
+    }
+
+    #[test]
+    fn duration_formatters_cover_subminute_rollover_hours_and_days() {
+        let ms_cases = [
+            (0, "0 ms", "0ms", "0.0s"),
+            (400, "400 ms", "400ms", "0.4s"),
+            (999, "999 ms", "999ms", "1.0s"),
+            (1_000, "1.0 s", "1.0s", "1.0s"),
+            (59_949, "59.9 s", "59.9s", "59.9s"),
+            (59_950, "1m00s", "1m00s", "1m00s"),
+            (60_000, "1m00s", "1m00s", "1m00s"),
+            (60_499, "1m00s", "1m00s", "1m00s"),
+            (60_500, "1m01s", "1m01s", "1m01s"),
+            (252_000, "4m12s", "4m12s", "4m12s"),
+            (3_599_000, "59m59s", "59m59s", "59m59s"),
+            (3_599_500, "1h00m00s", "1h00m00s", "1h00m00s"),
+            (3_600_000, "1h00m00s", "1h00m00s", "1h00m00s"),
+            (3_725_400, "1h02m05s", "1h02m05s", "1h02m05s"),
+            (3_792_000, "1h03m12s", "1h03m12s", "1h03m12s"),
+            (86_399_499, "23h59m59s", "23h59m59s", "23h59m59s"),
+            (86_399_500, "1d00h00m00s", "1d00h00m00s", "1d00h00m00s"),
+            (86_400_000, "1d00h00m00s", "1d00h00m00s", "1d00h00m00s"),
+            (93_784_000, "1d02h03m04s", "1d02h03m04s", "1d02h03m04s"),
+        ];
+        for (ms, spaced, compact, secs_compact) in ms_cases {
+            assert_eq!(format_ms(ms), spaced, "format_ms({ms})");
+            assert_eq!(format_ms_compact(ms), compact, "format_ms_compact({ms})");
+            assert_eq!(
+                format_compact_secs(ms),
+                secs_compact,
+                "format_compact_secs({ms})"
+            );
+        }
+
+        let short_cases = [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m00s"),
+            (252, "4m12s"),
+            (3_599, "59m59s"),
+            (3_600, "1h00m"),
+            (3_792, "1h03m"),
+            (86_399, "23h59m"),
+            (86_400, "1d00h00m"),
+            (93_784, "1d02h03m"),
+        ];
+        for (secs, expected) in short_cases {
+            assert_eq!(
+                format_secs_short(Duration::from_secs(secs)),
+                expected,
+                "format_secs_short({secs}s)"
+            );
+        }
     }
 }

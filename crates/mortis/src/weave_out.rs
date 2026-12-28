@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::args::{CommandKind, Output, Verbosity};
 use crate::output::{ColorChoice, Style, should_clear_finish_line, stderr_interactive_ansi};
+use crate::term::{format_compact_secs, format_ms};
 use crate::weave_dash::{
     DashMode, LiveState, clear_dashboard, draw_dashboard, emit_line_and_draw, term_cols,
     term_max_rows,
@@ -332,15 +333,6 @@ fn fmt_elapsed(ms: u64, style: Style) -> String {
     style.paint("2", &format!("({})", format_ms(ms)))
 }
 
-fn fmt_compact_secs(ms: u64) -> String {
-    if ms >= 60_000 {
-        let total_s = ms / 1000;
-        format!("{}m{:02}s", total_s / 60, total_s % 60)
-    } else {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    }
-}
-
 fn format_event_line(event: &ExecEvent<'_>, mode: ScrollMode, style: Style) -> Option<String> {
     let pfx = style.paint("32;1", ">>>");
     match *event {
@@ -537,15 +529,15 @@ fn compact_item_line(item: &ExecItemReport, style: Style) -> String {
             ActionKind::Ebuild => match item.build_elapsed_ms {
                 Some(b) => format!(
                     "(ebuild, build {} · merge {})",
-                    fmt_compact_secs(b),
-                    fmt_compact_secs(item.elapsed_ms)
+                    format_compact_secs(b),
+                    format_compact_secs(item.elapsed_ms)
                 ),
-                None => format!("(ebuild, {})", fmt_compact_secs(item.elapsed_ms)),
+                None => format!("(ebuild, {})", format_compact_secs(item.elapsed_ms)),
             },
-            ActionKind::Binpkg => format!("(binary, {})", fmt_compact_secs(item.elapsed_ms)),
-            ActionKind::Uninstall => format!("({})", fmt_compact_secs(item.elapsed_ms)),
+            ActionKind::Binpkg => format!("(binary, {})", format_compact_secs(item.elapsed_ms)),
+            ActionKind::Uninstall => format!("({})", format_compact_secs(item.elapsed_ms)),
         },
-        ExecItemOutcome::Unmerged => format!("({})", fmt_compact_secs(item.elapsed_ms)),
+        ExecItemOutcome::Unmerged => format!("({})", format_compact_secs(item.elapsed_ms)),
         _ => return item_line(item, style),
     };
     let (label, tag_code, cpv_code) = outcome_meta(item.outcome);
@@ -580,14 +572,6 @@ fn item_line(item: &ExecItemReport, style: Style) -> String {
         line.push_str(&format!(": {msg}"));
     }
     line
-}
-
-fn format_ms(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms} ms")
-    } else {
-        format!("{:.1} s", ms as f64 / 1000.0)
-    }
 }
 
 /// Prints the final execution report (JSON/NDJSON on stdout, or the unified

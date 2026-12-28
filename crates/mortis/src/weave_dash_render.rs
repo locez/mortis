@@ -8,8 +8,8 @@ use mortis_plan::ExecItemOutcome;
 
 use crate::output::{Style, human_bytes};
 use crate::term::{
-    capped_visible_count, char_display_width, clip_ansi, format_secs_short, more_tree_line,
-    render_progress_bar, tree_branch, visible_len,
+    capped_visible_count, char_display_width, clip_ansi, format_compact_secs, format_secs_short,
+    more_tree_line, render_progress_bar, tree_branch, visible_len,
 };
 use crate::weave_dash::{
     ActiveBuild, ActiveFile, AdmissionView, DashMode, LiveState, MAX_FETCH_SHOWN, PretendState,
@@ -424,9 +424,10 @@ fn bottom_row(s: &LiveState, now: Instant, style: Style) -> String {
     if let Some(since) = s.finalizing {
         let elapsed = now.saturating_duration_since(since);
         let suffix = if elapsed >= Duration::from_millis(500) {
+            let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             format!(
                 " {}",
-                style.paint("2", &format!("({:.1}s)", elapsed.as_secs_f64()))
+                style.paint("2", &format!("({})", format_compact_secs(ms)))
             )
         } else {
             String::new()
@@ -452,12 +453,13 @@ fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
         (row_label("Merge", "32;1", style), "merging", "32;1", "32")
     };
     if let Some((cpv, since)) = &s.merging {
-        let secs = now.saturating_duration_since(*since).as_secs_f64();
+        let ms =
+            u64::try_from(now.saturating_duration_since(*since).as_millis()).unwrap_or(u64::MAX);
         return format!(
             "{pfx}{} {} {}",
             style.paint(verb_code, verb),
             style.paint(cpv_code, cpv),
-            style.paint("2", &format!("({secs:.1}s)"))
+            style.paint("2", &format!("({})", format_compact_secs(ms)))
         );
     }
     if let Some((cpv, snapshot)) = &s.barrier {
