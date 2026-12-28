@@ -354,17 +354,24 @@ def run_eapi_parity_cases(mortis_bin: Path, workdir: Path, arch: str, chost: str
                 [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", f"={cpv}"],
                 emerge_env=em_env, mortis_env=env,
             ))
-        # M88c: Real EAPI 8 fetch+ selective SRC_URI + -> rename via `mortis fetch --dry-run --json`
+        # M88c: Real EAPI 8 fetch+ selective SRC_URI + -> rename via `mortis fetch --dry-run --json`.
+        # On minimal stage3 profiles (`default/linux/amd64/23.0`), `unreal-227k_p15` pulls
+        # `libsdl3[opengl]`, `sdl3-ttf[+harfbuzz]` -> `freetype[harfbuzz]`, and profile-forced
+        # `virtual/opengl[X]` -> `libglvnd[X]`, so enable `opengl harfbuzz X` explicitly.
         ug = sorted(gentoo_cache.glob("games-fps/unreal-gold-data-*"))
         if ug:
             cpv = f"games-fps/{ug[-1].name}"
-            env = {**os.environ, "ACCEPT_KEYWORDS": f"{arch} ~{arch}", "ACCEPT_LICENSE": "*"}
+            use_env = f"{os.environ.get('USE', '')} opengl harfbuzz X".strip()
+            env = {**os.environ, "ACCEPT_KEYWORDS": f"{arch} ~{arch}", "ACCEPT_LICENSE": "*", "USE": use_env}
             pf = subprocess.run(
                 [str(mortis_bin), "fetch", "--dry-run", "--ignore-default-opts", "--json", f"={cpv}"],
                 env=env, text=True, capture_output=True,
             )
             if pf.returncode != 0:
-                failures.append(f"[M88c-live-fetch+-{cpv}] mortis fetch --dry-run failed rc={pf.returncode}: {pf.stderr[:200]}")
+                failures.append(
+                    f"[M88c-live-fetch+-{cpv}] mortis fetch --dry-run failed rc={pf.returncode}: "
+                    f"stderr={pf.stderr[:200]!r} stdout={pf.stdout[:300]!r}"
+                )
             else:
                 fj = json.loads(pf.stdout)
                 items = fj.get("distfiles") or fj.get("files") or fj.get("items") or []

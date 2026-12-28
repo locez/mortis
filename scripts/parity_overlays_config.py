@@ -863,17 +863,40 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
     ]
     if run_cmd(e_cmd, env=em_env).returncode == 0:
         return ["[A01-overlay-autounmask-to-emerge] unexpectedly resolvable before autounmask-write"]
+    applied_total = 0
+    last_pau = None
     for _ in range(4):
         pau = run_cmd(m_au_cmd, env=base_e)
-        doc = json.loads(pau.stdout)
+        last_pau = pau
+        try:
+            doc = json.loads(pau.stdout)
+        except Exception as exc:
+            msg = (
+                f"[A01-overlay-autounmask-to-emerge] autounmask-write produced invalid JSON "
+                f"(rc={pau.returncode}): {exc} stderr={pau.stderr[:200]!r} stdout={pau.stdout[:300]!r}"
+            )
+            print(f"  [FAIL] {msg}")
+            return [msg]
+        if doc.get("autounmask_applied"):
+            applied_total += len(doc.get("applied_changes", []))
         if run_cmd(m_res_cmd, env=base_e).returncode == 0 or not doc.get("autounmask_applied"):
             break
+    if applied_total == 0:
+        err_tail = (
+            f" rc={last_pau.returncode} stderr={last_pau.stderr[:300]!r} stdout={last_pau.stdout[:300]!r}"
+            if last_pau is not None
+            else ""
+        )
+        msg = f"[A01-overlay-autounmask-to-emerge] --autounmask-write applied 0 changes{err_tail}"
+        print(f"  [FAIL] {msg}")
+        return [msg]
     pe = run_cmd(e_cmd, env=em_env)
     pm = run_cmd(m_res_cmd, env=base_e)
     if pe.returncode != 0 or pm.returncode != 0:
+        au_diag = f" last_au_stderr={last_pau.stderr[:200]!r}" if last_pau is not None and last_pau.stderr else ""
         msg = (
             f"[A01-overlay-autounmask-to-emerge] post-autounmask failed: emerge={pe.returncode} mortis={pm.returncode} "
-            f"(emerge={(pe.stderr or pe.stdout).strip().splitlines()[-4:]!r})"
+            f"(emerge={(pe.stderr or pe.stdout).strip().splitlines()[-4:]!r}){au_diag}"
         )
         print(f"  [FAIL] {msg}")
         return [msg]

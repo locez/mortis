@@ -914,6 +914,82 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
     return extra_failures
 
 
+def _is_root_safe_traversable_dir(path: Path) -> bool:
+    """Return True iff `path` and every ancestor/symlink up to `/` satisfies
+    `docs/HOOKS.md` §2.5 `OwnerPolicy::ROOT` (`uid == 0`, `(mode & 0o022) == 0`)
+    and other-execute traversal (`(mode & 0o001) != 0`) for user `portage`."""
+    if not path.is_absolute():
+        return False
+
+    def _safe_dir(st: os.stat_result) -> bool:
+        return (
+            stat.S_ISDIR(st.st_mode)
+            and st.st_uid == 0
+            and (st.st_mode & 0o022) == 0
+            and (st.st_mode & 0o001) != 0
+        )
+
+    try:
+        if not _safe_dir(os.lstat("/")):
+            return False
+    except OSError:
+        return False
+    pending = [p for p in path.parts[1:] if p not in ("", ".")]
+    cur = Path("/")
+    hops = 0
+    while pending:
+        seg = pending.pop(0)
+        if seg == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / seg
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 40 or st.st_uid != 0:
+                return False
+            try:
+                target = Path(os.readlink(nxt))
+            except OSError:
+                return False
+            if target.is_absolute():
+                cur = Path("/")
+            tgt_parts = [p for p in target.parts if p not in ("", "/", ".")]
+            pending = tgt_parts + pending
+            continue
+        if not _safe_dir(st):
+            return False
+        cur = nxt
+    return True
+
+
+def _make_default_workdir(prefix: str = "mortis-portage-parity-") -> Path:
+    """Create the default temporary workdir.
+
+    When running as `euid == 0` (e.g. `gentoo/stage3:latest` CI), `/tmp` (`1777`)
+    is intentionally rejected by `mortis`'s `OwnerPolicy::ROOT` ancestor check
+    (`docs/HOOKS.md` §2.5). Pick a root-safe, `portage`-traversable parent such as
+    `/var/cache` instead so `--autounmask-write` and Portage privilege drops both work.
+    """
+    if os.geteuid() == 0:
+        candidates: list[Path] = []
+        for raw in (tempfile.gettempdir(), "/var/cache", "/var/lib", "/run"):
+            cand = Path(raw)
+            if cand not in candidates:
+                candidates.append(cand)
+        for cand in candidates:
+            if not _is_root_safe_traversable_dir(cand):
+                continue
+            try:
+                return Path(tempfile.mkdtemp(prefix=prefix, dir=str(cand))).resolve()
+            except OSError:
+                continue
+    return Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mortis", type=Path, default=Path("target/release/mortis"))
@@ -981,8 +1057,14 @@ def main():
                 return 2
             unroot_probe = None
 
+    if os.geteuid() == 0:
+        # Ensure directories/files created under workdir are never group/world-writable
+        # even if the host/container inherited a permissive umask (e.g. 0002).
+        prev_umask = os.umask(0o022)
+        os.umask(prev_umask | 0o022)
+
     owned_tmp = args.workdir is None
-    workdir = (args.workdir.resolve() if args.workdir is not None else Path(tempfile.mkdtemp(prefix="mortis-portage-parity-")))
+    workdir = args.workdir.resolve() if args.workdir is not None else _make_default_workdir()
     workdir.mkdir(parents=True, exist_ok=True)
     os.chmod(workdir, 0o755)
     script_path = Path(__file__).resolve()

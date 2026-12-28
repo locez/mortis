@@ -1533,12 +1533,14 @@ def _run_safety_matrix_m89_m96(
             failures.append(msg)
             return
         applied_total = 0
+        last_pau = None
         for _ in range(max_rounds):
             pau = run_cmd(m_au_cmd, env=base_e)
+            last_pau = pau
             try:
                 doc = json.loads(pau.stdout)
             except Exception as exc:
-                msg = f"[{name}] autounmask-write produced invalid JSON (rc={pau.returncode}): {exc} stderr={pau.stderr[:200]!r}"
+                msg = f"[{name}] autounmask-write produced invalid JSON (rc={pau.returncode}): {exc} stderr={pau.stderr[:200]!r} stdout={pau.stdout[:300]!r}"
                 print(f"  [FAIL] {msg}")
                 failures.append(msg)
                 return
@@ -1549,7 +1551,12 @@ def _run_safety_matrix_m89_m96(
             if not doc.get("autounmask_applied"):
                 break
         if applied_total == 0:
-            msg = f"[{name}] --autounmask-write applied 0 changes"
+            err_tail = (
+                f" rc={last_pau.returncode} stderr={last_pau.stderr[:300]!r} stdout={last_pau.stdout[:300]!r}"
+                if last_pau is not None
+                else ""
+            )
+            msg = f"[{name}] --autounmask-write applied 0 changes{err_tail}"
             print(f"  [FAIL] {msg}")
             failures.append(msg)
             return
