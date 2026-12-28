@@ -2,19 +2,21 @@
 //! with merged-usr parent-inode reconciliation, `ROOT`-confined path resolution,
 //! directory-vs-file/symlink conflict detection, and preserved-lib handoff.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
 
 use crate::elf::PreservedLibRegistry;
+use crate::fs_ops::compute_md5;
 use crate::protect::{ConfigProtect, is_protected};
 use crate::root_path::{
     normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
     strip_root_rel,
 };
+use crate::sys_unix::read_xattrs;
 use crate::{MergeConfig, MergeError};
 
 /// Active file collision policy derived from `FEATURES`.
@@ -101,9 +103,28 @@ pub fn check_collisions(
     check_collisions_inner(config, image_dir, policy, replacing_cpvs, preserved, false)
 }
 
+/// Like [`check_collisions`], additionally exempting installed PMS soft-blocker
+/// (`!`) packages whose overlapping files will be safely taken over during
+/// merge (`vartree.py:4706-4722`).
+pub fn check_collisions_with_blockers(
+    config: &MergeConfig,
+    image_dir: &Path,
+    policy: CollisionPolicy,
+    replacing_cpvs: &[String],
+    soft_blockers: &[String],
+    preserved: &PreservedLibRegistry,
+) -> Result<CollisionReport, MergeError> {
+    if policy == CollisionPolicy::None {
+        return Ok(CollisionReport::default());
+    }
+    let mut exempt = replacing_cpvs.to_vec();
+    exempt.extend(soft_blockers.iter().cloned());
+    check_collisions_inner(config, image_dir, policy, &exempt, preserved, false)
+}
+
 /// Merge-transaction collision check: honors `policy` while ALWAYS rejecting
-/// impossible structural non-directory-over-directory conflicts even under
-/// `CollisionPolicy::None` so merges never fail mid-flight with `EISDIR`.
+/// impossible structural non-directory-over-directory conflicts and merged-usr
+/// internal collisions even under `CollisionPolicy::None`.
 pub(crate) fn check_collisions_for_merge(
     config: &MergeConfig,
     image_dir: &Path,
@@ -117,7 +138,9 @@ pub(crate) fn check_collisions_for_merge(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImageKind {
     Dir,
-    NonDir,
+    RegularFile,
+    Symlink,
+    OtherNonDir,
 }
 
 fn check_collisions_inner(
@@ -130,8 +153,9 @@ fn check_collisions_inner(
 ) -> Result<CollisionReport, MergeError> {
     let root_norm = normalize_lexical(&config.root);
     let eroot_norm = normalize_lexical(&config.eroot);
-    let cfg_protect = ConfigProtect::new(
+    let cfg_protect = ConfigProtect::new_in_eroot(
         &root_norm,
+        &eroot_norm,
         &config.config_protect,
         &config.config_protect_mask,
     );
@@ -158,24 +182,40 @@ fn check_collisions_inner(
     // Index installed VDB ownership (files AND dirs) using merged-usr ParentFileKey + rel fallback.
     let ownership = load_vdb_ownership(&config.vdb_dir, &root_norm)?;
 
-    let mut image_items: Vec<(String, ImageKind)> = Vec::new();
+    let mut image_items: Vec<(PathBuf, String, ImageKind)> = Vec::new();
     collect_image_items(image_dir, image_dir, &mut image_items)?;
-    image_items.sort_by(|a, b| a.0.cmp(&b.0));
+    image_items.sort_by(|a, b| a.1.cmp(&b.1));
 
     let mut report = CollisionReport::default();
     let mut seen_collisions: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_handoffs: BTreeSet<PathBuf> = BTreeSet::new();
 
-    for (rel, kind) in image_items {
+    // Detect merged-usr internal collisions where two distinct `${D}` entries
+    // resolve to the same live path with conflicting types, modes, contents,
+    // symlink targets, or xattrs (`vartree.py:4101-4115, 4753-4784`).
+    if structural_when_none || policy != CollisionPolicy::None {
+        check_internal_merged_usr_collisions(
+            config,
+            &root_norm,
+            &image_items,
+            &mut seen_collisions,
+            &mut report,
+        )?;
+    }
+
+    for (_src_path, rel, kind) in image_items {
         let mut dest_path = resolve_in_root_rel(&root_norm, &rel, false);
-        let mut eff_rel = rel;
+        let mut eff_rel = rel.clone();
 
         let dest_meta = match fs::symlink_metadata(&dest_path) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) if e.kind() == ErrorKind::NotADirectory => {
-                // Non-directory ancestor blocks creating a subdirectory (`vartree.py:4030`).
-                let Some((anc_path, anc_meta)) = find_blocking_ancestor(&root_norm, &dest_path)?
+                // Non-directory (or non-dir-symlink) ancestor blocks creating a
+                // subdirectory (`vartree.py:4030`): stop at the FIRST non-dir /
+                // non-dir-symlink component so owned symlink-to-foreign-file ->
+                // dir upgrades check ownership on the symlink, not its target!
+                let Some((anc_path, anc_meta)) = find_first_non_dir_ancestor(&root_norm, &rel)?
                 else {
                     continue;
                 };
@@ -238,9 +278,14 @@ fn check_collisions_inner(
         }
 
         // Incoming non-directory (regular file, symlink, FIFO) over a live directory:
-        // POSIX `rename` cannot replace a directory with a non-directory (`EISDIR`),
-        // and PMS bans replacing directories with non-directories (`vartree.py:4059`).
+        // PMS explicitly bans symlinks over directories (`vartree.py:4059`),
+        // whereas a regular file over a directory under `CONFIG_PROTECT` is
+        // permitted by Portage and safely routed to `._cfg0000_<name>`
+        // (`vartree.py:4059, 5643`).
         if dest_is_dir {
+            if kind == ImageKind::RegularFile && is_protected(&cfg_protect, &dest_path) {
+                continue;
+            }
             if policy != CollisionPolicy::None || structural_when_none {
                 let pkey = canonical_parent_key(&dest_path)?;
                 let foreign =
@@ -492,7 +537,7 @@ fn find_foreign_dir_owner(
 fn collect_image_items(
     root: &Path,
     dir: &Path,
-    out: &mut Vec<(String, ImageKind)>,
+    out: &mut Vec<(PathBuf, String, ImageKind)>,
 ) -> Result<(), MergeError> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -513,28 +558,161 @@ fn collect_image_items(
         };
         let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
         let norm = normalize_rel_path(&rel);
-        if meta.file_type().is_dir() {
-            out.push((norm, ImageKind::Dir));
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            out.push((path.clone(), norm, ImageKind::Dir));
             collect_image_items(root, &path, out)?;
+        } else if ft.is_file() {
+            out.push((path, norm, ImageKind::RegularFile));
+        } else if ft.is_symlink() {
+            out.push((path, norm, ImageKind::Symlink));
         } else {
-            out.push((norm, ImageKind::NonDir));
+            out.push((path, norm, ImageKind::OtherNonDir));
         }
     }
     Ok(())
 }
 
-fn find_blocking_ancestor(
+fn check_internal_merged_usr_collisions(
+    config: &MergeConfig,
     root_norm: &Path,
-    dest_path: &Path,
-) -> Result<Option<(PathBuf, fs::Metadata)>, MergeError> {
-    let mut cur = dest_path.to_path_buf();
-    while cur != root_norm && cur.pop() {
-        if !cur.starts_with(root_norm) {
-            return Ok(None);
+    image_items: &[(PathBuf, String, ImageKind)],
+    seen_collisions: &mut BTreeSet<PathBuf>,
+    report: &mut CollisionReport,
+) -> Result<(), MergeError> {
+    let mut non_dirs_by_dest: BTreeMap<PathBuf, Vec<(&Path, &str, ImageKind)>> = BTreeMap::new();
+    let mut dir_dests: HashSet<PathBuf> = HashSet::new();
+    for (src, rel, kind) in image_items {
+        let dest = resolve_in_root_rel(root_norm, rel, false);
+        if *kind == ImageKind::Dir {
+            dir_dests.insert(dest);
+        } else {
+            non_dirs_by_dest
+                .entry(dest)
+                .or_default()
+                .push((src.as_path(), rel.as_str(), *kind));
         }
+    }
+    for (dest, group) in non_dirs_by_dest {
+        let conflicts_with_dir = dir_dests.contains(&dest);
+        let mut has_conflict = conflicts_with_dir;
+        if !has_conflict && group.len() >= 2 {
+            for win in group.windows(2) {
+                if !image_entries_equivalent(win[0].0, win[0].2, win[1].0, win[1].2, config)? {
+                    has_conflict = true;
+                    break;
+                }
+            }
+        }
+        if has_conflict && seen_collisions.insert(dest.clone()) {
+            report.collisions.push(CollisionItem {
+                path: dest,
+                owner_cpv: None,
+                preserved_lib_owner: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn image_entries_equivalent(
+    a: &Path,
+    kind_a: ImageKind,
+    b: &Path,
+    kind_b: ImageKind,
+    config: &MergeConfig,
+) -> Result<bool, MergeError> {
+    if kind_a != kind_b {
+        return Ok(false);
+    }
+    let ma = fs::symlink_metadata(a).map_err(|source| MergeError::Io {
+        path: a.to_path_buf(),
+        source,
+    })?;
+    let mb = fs::symlink_metadata(b).map_err(|source| MergeError::Io {
+        path: b.to_path_buf(),
+        source,
+    })?;
+    if ma.uid() != mb.uid() || ma.gid() != mb.gid() {
+        return Ok(false);
+    }
+    match kind_a {
+        ImageKind::Symlink => {
+            let ta = fs::read_link(a).map_err(|source| MergeError::Io {
+                path: a.to_path_buf(),
+                source,
+            })?;
+            let tb = fs::read_link(b).map_err(|source| MergeError::Io {
+                path: b.to_path_buf(),
+                source,
+            })?;
+            if ta != tb {
+                return Ok(false);
+            }
+        }
+        ImageKind::RegularFile => {
+            if (ma.mode() & 0o7777) != (mb.mode() & 0o7777) || ma.len() != mb.len() {
+                return Ok(false);
+            }
+            if !(ma.dev() == mb.dev() && ma.ino() == mb.ino()) && compute_md5(a)? != compute_md5(b)?
+            {
+                return Ok(false);
+            }
+        }
+        ImageKind::OtherNonDir => {
+            let fta = ma.file_type();
+            let ftb = mb.file_type();
+            if fta.is_fifo() != ftb.is_fifo()
+                || fta.is_char_device() != ftb.is_char_device()
+                || fta.is_block_device() != ftb.is_block_device()
+                || (ma.mode() & 0o7777) != (mb.mode() & 0o7777)
+                || ma.rdev() != mb.rdev()
+            {
+                return Ok(false);
+            }
+        }
+        ImageKind::Dir => return Ok(true),
+    }
+    if config.features.xattr
+        && read_xattrs(a, &config.xattr_exclude) != read_xattrs(b, &config.xattr_exclude)
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Walks `rel` top-down inside `root_norm`, following symlinks ONLY when their
+/// confined target is a directory, and returns the FIRST ancestor component
+/// that blocks directory traversal (regular file, FIFO, or symlink pointing to
+/// a non-directory / missing target).
+fn find_first_non_dir_ancestor(
+    root_norm: &Path,
+    rel: &str,
+) -> Result<Option<(PathBuf, fs::Metadata)>, MergeError> {
+    let mut cur = root_norm.to_path_buf();
+    let comps: Vec<OsString> = Path::new(rel)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    if comps.len() <= 1 {
+        return Ok(None);
+    }
+    for seg in &comps[..comps.len() - 1] {
+        cur.push(seg);
         match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(m) if m.file_type().is_symlink() => {
+                let resolved = resolve_in_root_path(root_norm, &cur, true);
+                if fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir()) {
+                    cur = resolved;
+                } else {
+                    return Ok(Some((cur, m)));
+                }
+            }
             Ok(m) => return Ok(Some((cur, m))),
-            Err(e) if e.kind() == ErrorKind::NotADirectory => continue,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(MergeError::Io { path: cur, source }),
         }

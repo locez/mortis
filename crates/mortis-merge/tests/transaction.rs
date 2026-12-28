@@ -808,10 +808,12 @@ fn unmerge_prunes_stale_confmem_and_preserves_surviving_or_replaced_entries() {
         merge_staged_one(&eng, &tmp.0, cpv, "0", "-", files).unwrap()
     };
 
-    // 1. Unmerging when var/lib/portage/config does not exist must not create it.
+    // 1. Unmerging when no protected configs exist leaves ConfMem empty and
+    //    uses Portage's direct lock (`wantnewlockfile=False`, no sidecar file).
     m("app-misc/nocfg-1.0", &[("/usr/bin/nocfg", 0o755, b"bin\n")]);
     eng.unmerge("app-misc/nocfg-1.0", "prune").unwrap();
-    assert!(!cm_path.exists());
+    assert!(ConfMem::load(&cm_path).unwrap().entries.is_empty());
+    assert!(!mortis_store::lock::LockGuard::lock_path(&cm_path).exists());
 
     // 2. Populate ConfMem entries for two protected configs in `rem` and one in `keep`.
     m(

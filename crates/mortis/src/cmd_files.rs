@@ -378,6 +378,8 @@ fn kind_str(kind: ContentsKind) -> &'static str {
         ContentsKind::Dir => "dir",
         ContentsKind::Obj => "obj",
         ContentsKind::Sym => "sym",
+        ContentsKind::Fif => "fif",
+        ContentsKind::Dev => "dev",
     }
 }
 
@@ -445,19 +447,31 @@ fn format_files(packages: &[PackageFiles], verbosity: Verbosity, style: Style) -
         let mut files = 0usize;
         let mut dirs = 0usize;
         let mut syms = 0usize;
+        let mut special = 0usize;
         for e in &pkg.entries {
             match e.kind {
                 ContentsKind::Obj => files += 1,
                 ContentsKind::Dir => dirs += 1,
                 ContentsKind::Sym => syms += 1,
+                ContentsKind::Fif | ContentsKind::Dev => special += 1,
             }
         }
-        let summary = format!(
-            "({}, {}, {})",
-            plural(files, "file", "files"),
-            plural(dirs, "dir", "dirs"),
-            plural(syms, "symlink", "symlinks"),
-        );
+        let summary = if special > 0 {
+            format!(
+                "({}, {}, {}, {})",
+                plural(files, "file", "files"),
+                plural(dirs, "dir", "dirs"),
+                plural(syms, "symlink", "symlinks"),
+                plural(special, "special", "special"),
+            )
+        } else {
+            format!(
+                "({}, {}, {})",
+                plural(files, "file", "files"),
+                plural(dirs, "dir", "dirs"),
+                plural(syms, "symlink", "symlinks"),
+            )
+        };
         out.push_str(&format!(
             "{}  {}  {}\n",
             style.paint("32;1", "*"),
@@ -507,6 +521,10 @@ fn format_file_entry_normal(e: &ContentsEntry, style: Style, out: &mut String) {
             out.push_str(&format_symlink(&e.path, e.target.as_deref(), style));
             out.push('\n');
         }
+        ContentsKind::Fif | ContentsKind::Dev => {
+            out.push_str(&style.paint("33", &e.path));
+            out.push('\n');
+        }
     }
 }
 
@@ -536,6 +554,13 @@ fn format_file_entry_verbose(e: &ContentsEntry, style: Style, out: &mut String) 
                 "{}  {}\n",
                 style.paint("36", "sym"),
                 format_symlink(&e.path, e.target.as_deref(), style),
+            ));
+        }
+        ContentsKind::Fif | ContentsKind::Dev => {
+            out.push_str(&format!(
+                "{}  {}\n",
+                style.paint("33", kind_str(e.kind)),
+                style.paint("33", &e.path),
             ));
         }
     }
@@ -669,12 +694,14 @@ fn format_belongs(
                 ContentsKind::Sym => {
                     format_symlink(&m.entry.path, m.entry.target.as_deref(), style)
                 }
+                ContentsKind::Fif | ContentsKind::Dev => style.paint("33", &m.entry.path),
             };
             if verbosity == Verbosity::Verbose {
                 let kind_color = match m.entry.kind {
                     ContentsKind::Dir => "34",
                     ContentsKind::Obj => "2",
                     ContentsKind::Sym => "36",
+                    ContentsKind::Fif | ContentsKind::Dev => "33",
                 };
                 out.push_str(&format!(
                     "{cpv}  {}  {path_part}\n",

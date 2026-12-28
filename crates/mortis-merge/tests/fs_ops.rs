@@ -235,6 +235,7 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
     fs::write(root.join("usr/share/nonempty/owned.txt"), b"bye").unwrap();
     fs::write(root.join("usr/share/nonempty/unowned.txt"), b"stay").unwrap();
 
+    let mtime_of = |p: PathBuf| fs::symlink_metadata(p).unwrap().mtime();
     let old_contents = vec![
         ContentsEntry::Dir {
             path: "/lib64".into(),
@@ -249,12 +250,12 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
         ContentsEntry::Obj {
             path: "/lib64/libshared.so.2".into(),
             md5: compute_md5(&root.join("usr/lib64/libshared.so.2")).unwrap(),
-            mtime_sec: 1,
+            mtime_sec: mtime_of(root.join("usr/lib64/libshared.so.2")),
         },
         ContentsEntry::Obj {
             path: "/usr/lib64/libold.so.1".into(),
             md5: compute_md5(&root.join("usr/lib64/libold.so.1")).unwrap(),
-            mtime_sec: 1,
+            mtime_sec: mtime_of(root.join("usr/lib64/libold.so.1")),
         },
         ContentsEntry::Dir {
             path: "/usr/share/demo".into(),
@@ -265,7 +266,7 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
         ContentsEntry::Obj {
             path: "/usr/share/demo/sub/obsolete.txt".into(),
             md5: compute_md5(&root.join("usr/share/demo/sub/obsolete.txt")).unwrap(),
-            mtime_sec: 1,
+            mtime_sec: mtime_of(root.join("usr/share/demo/sub/obsolete.txt")),
         },
         ContentsEntry::Dir {
             path: "/usr/share/nonempty".into(),
@@ -273,7 +274,7 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
         ContentsEntry::Obj {
             path: "/usr/share/nonempty/owned.txt".into(),
             md5: compute_md5(&root.join("usr/share/nonempty/owned.txt")).unwrap(),
-            mtime_sec: 1,
+            mtime_sec: mtime_of(root.join("usr/share/nonempty/owned.txt")),
         },
     ];
 

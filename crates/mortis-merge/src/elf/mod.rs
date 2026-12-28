@@ -92,8 +92,8 @@ impl LinkageMap {
                     continue;
                 }
                 let needed_path = pkg_ent.path().join("NEEDED.ELF.2");
-                let text = match fs::read_to_string(&needed_path) {
-                    Ok(t) => t,
+                let bytes = match fs::read(&needed_path) {
+                    Ok(b) => b,
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     Err(source) => {
                         return Err(MergeError::Io {
@@ -102,7 +102,8 @@ impl LinkageMap {
                         });
                     }
                 };
-                let entries = parse_needed_elf_2(&text)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let entries = parse_needed_elf_2_lenient(&text);
                 if !entries.is_empty() {
                     by_cpv.insert(format!("{cat_name}/{pf}"), entries);
                 }
@@ -152,8 +153,41 @@ impl LinkageMap {
         prior_preserved_paths: &[String],
         new_elfs: &[NeededEntry],
     ) -> Vec<String> {
+        self.find_preserved_libs_in_eroot(
+            root,
+            root,
+            replacing_cpvs,
+            old_contents,
+            new_contents,
+            prior_preserved_paths,
+            new_elfs,
+            None,
+        )
+    }
+
+    /// Full Prefix-aware and transitive-preserved-lib-aware discovery used by
+    /// merge/unmerge transactions:
+    /// - Reads default library search paths from `<eroot>/etc/ld.so.conf` (and
+    ///   `<eprefix>/usr/lib`, `<eprefix>/lib`).
+    /// - Includes existing preserved libraries owned by OTHER packages in
+    ///   `registry` as both ELF consumers and providers (preserving transitive
+    ///   cross-package dependencies such as `app -> preserved libfoo -> libbar`).
+    /// - Preserves all hardlinked SONAME aliases sharing `(dev, ino)` with any
+    ///   preserved library (`vartree.py:3683-3701`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_preserved_libs_in_eroot(
+        &self,
+        root: &Path,
+        eroot: &Path,
+        replacing_cpvs: &[String],
+        old_contents: &[ContentsEntry],
+        new_contents: &[ContentsEntry],
+        prior_preserved_paths: &[String],
+        new_elfs: &[NeededEntry],
+        registry: Option<&PreservedLibRegistry>,
+    ) -> Vec<String> {
         let replacing: HashSet<&str> = replacing_cpvs.iter().map(String::as_str).collect();
-        let defpaths = default_lib_dir_keys(root);
+        let defpaths = default_lib_dir_keys(root, eroot);
 
         let (new_paths, new_parent_keys, new_typed_dirs, new_untyped_dirs) =
             index_new_providers(root, new_contents, new_elfs);
@@ -185,6 +219,48 @@ impl LinkageMap {
             }
         }
 
+        // Include existing preserved libraries owned by OTHER packages in
+        // `preserved_libs_registry` as live ELF providers & consumers so
+        // transitive preserved chains across packages (`app -> libfoo -> libbar`)
+        // never delete `libbar` while `libfoo` is still preserved.
+        let empty_same = HashMap::new();
+        if let Some(reg) = registry {
+            for entry in reg.entries.values() {
+                if replacing.contains(entry.cpv.as_str()) {
+                    continue;
+                }
+                for raw in &entry.paths {
+                    let p = normalize_rel_path(raw);
+                    let abs = resolve_in_root_rel(root, &p, false);
+                    let Ok(meta) = fs::symlink_metadata(&abs) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let Some(ne) = scan_elf_file(&abs, &p).ok().flatten() else {
+                        continue;
+                    };
+                    let cat = ne.effective_category().to_owned();
+                    if !ne.soname.is_empty() {
+                        other_providers
+                            .entry((cat.clone(), ne.soname.clone()))
+                            .or_default()
+                            .insert(parent_dir_key(root, &p));
+                    }
+                    if !ne.needed.is_empty() {
+                        let c_dirs = consumer_search_keys(root, &ne, &defpaths, &empty_same);
+                        for req in &ne.needed {
+                            other_consumers
+                                .entry((cat.clone(), req.clone()))
+                                .or_default()
+                                .push(c_dirs.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         struct ReplLib {
             category: String,
             soname: String,
@@ -195,7 +271,6 @@ impl LinkageMap {
         }
         let mut repl_libs: Vec<ReplLib> = Vec::new();
         let mut seen_repl_paths: HashSet<String> = HashSet::new();
-        let mut seen_repl_inodes: HashSet<(u64, u64)> = HashSet::new();
 
         for cpv in replacing_cpvs {
             let Some(entries) = self.by_cpv.get(cpv) else {
@@ -209,11 +284,6 @@ impl LinkageMap {
                 let path = normalize_rel_path(&e.filename);
                 let abs = resolve_in_root_rel(root, &path, false);
                 if is_replaced_in_new(&path, &abs, &new_paths, &new_parent_keys) {
-                    continue;
-                }
-                if let Ok(st) = fs::symlink_metadata(&abs)
-                    && !seen_repl_inodes.insert((st.dev(), st.ino()))
-                {
                     continue;
                 }
                 if !seen_repl_paths.insert(path.clone()) {
@@ -233,7 +303,6 @@ impl LinkageMap {
         // Seed previously preserved `.so` files tracked in `preserved_libs_registry`
         // for this `cp:slot` so upgrade 2 (`A-2.0 -> A-3.0`) or rebuilds never drop
         // libraries still needed by live consumers.
-        let empty_same = HashMap::new();
         for raw in prior_preserved_paths {
             let path = normalize_rel_path(raw);
             let abs = resolve_in_root_rel(root, &path, false);
@@ -244,9 +313,6 @@ impl LinkageMap {
                 continue;
             };
             if !meta.file_type().is_file() {
-                continue;
-            }
-            if !seen_repl_inodes.insert((meta.dev(), meta.ino())) {
                 continue;
             }
             if !seen_repl_paths.insert(path.clone()) {
@@ -377,6 +443,24 @@ impl LinkageMap {
         }
 
         let mut out: BTreeSet<String> = preserved_objs.keys().cloned().collect();
+        // Preserve ALL hardlinked regular-file aliases sharing `(dev, ino)` with
+        // any preserved object (matching Portage `vartree.py:3683-3701`, e.g.
+        // hardlinked SONAME aliases like `libfoo.so.1` hardlinked to `libfoo.so.1.2`).
+        if !preserved_inodes.is_empty() {
+            for entry in old_contents {
+                if let ContentsEntry::Obj { path, .. } = entry {
+                    let norm = normalize_rel_path(path);
+                    let abs = resolve_in_root_rel(root, &norm, false);
+                    if !is_replaced_in_new(&norm, &abs, &new_paths, &new_parent_keys)
+                        && let Ok(st) = fs::symlink_metadata(&abs)
+                        && st.file_type().is_file()
+                        && preserved_inodes.contains_key(&(st.dev(), st.ino()))
+                    {
+                        out.insert(norm);
+                    }
+                }
+            }
+        }
         for sym_path in old_syms.keys() {
             let Some(base) = Path::new(sym_path).file_name().and_then(|s| s.to_str()) else {
                 continue;
@@ -419,11 +503,23 @@ impl LinkageMap {
         root: &Path,
         excluding_cpvs: &[String],
     ) -> BTreeMap<String, Vec<String>> {
+        self.find_unused_preserved_libs_in_eroot(registry, root, root, excluding_cpvs)
+    }
+
+    /// Prefix-aware [`Self::find_unused_preserved_libs`] reading default
+    /// library search paths from `<eroot>/etc/ld.so.conf`.
+    pub fn find_unused_preserved_libs_in_eroot(
+        &self,
+        registry: &PreservedLibRegistry,
+        root: &Path,
+        eroot: &Path,
+        excluding_cpvs: &[String],
+    ) -> BTreeMap<String, Vec<String>> {
         if registry.entries.is_empty() {
             return BTreeMap::new();
         }
         let excluded: HashSet<&str> = excluding_cpvs.iter().map(String::as_str).collect();
-        let defpaths = default_lib_dir_keys(root);
+        let defpaths = default_lib_dir_keys(root, eroot);
 
         struct PlibInfo {
             cpv: String,
@@ -629,38 +725,64 @@ pub fn parse_needed_elf_2(text: &str) -> Result<Vec<NeededEntry>, MergeError> {
         if line.trim().is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split(';').collect();
-        if fields.len() < 5 {
-            return Err(MergeError::Vdb(format!(
-                "wrong number of fields in NEEDED.ELF.2 line: {line}"
-            )));
-        }
-        let multilib_category = fields
-            .get(5)
-            .copied()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let rpath_raw = if fields[3] == "  -  " { "" } else { fields[3] };
-        let runpaths = rpath_raw
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let needed = fields[4]
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        out.push(NeededEntry {
-            arch: fields[0].to_owned(),
-            filename: fields[1].to_owned(),
-            soname: fields[2].to_owned(),
-            runpaths,
-            needed,
-            multilib_category,
-        });
+        out.push(parse_needed_elf_2_line(line)?);
     }
     Ok(out)
+}
+
+/// Lenient `NEEDED.ELF.2` parser used when scanning unrelated installed VDB
+/// packages (`LinkageMapELF.py:349-362`): skips malformed or NUL-corrupted
+/// lines instead of aborting every merge/unmerge on the system.
+pub(crate) fn parse_needed_elf_2_lenient(text: &str) -> Vec<NeededEntry> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.contains('\0') {
+            continue;
+        }
+        if let Ok(entry) = parse_needed_elf_2_line(line) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn parse_needed_elf_2_line(line: &str) -> Result<NeededEntry, MergeError> {
+    if line.contains('\0') {
+        return Err(MergeError::Vdb(format!(
+            "NUL byte in NEEDED.ELF.2 line: {line:?}"
+        )));
+    }
+    let fields: Vec<&str> = line.split(';').collect();
+    if fields.len() < 5 {
+        return Err(MergeError::Vdb(format!(
+            "wrong number of fields in NEEDED.ELF.2 line: {line}"
+        )));
+    }
+    let multilib_category = fields
+        .get(5)
+        .copied()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let rpath_raw = if fields[3] == "  -  " { "" } else { fields[3] };
+    let runpaths = rpath_raw
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let needed = fields[4]
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(NeededEntry {
+        arch: fields[0].to_owned(),
+        filename: fields[1].to_owned(),
+        soname: fields[2].to_owned(),
+        runpaths,
+        needed,
+        multilib_category,
+    })
 }
 
 /// Formats [`NeededEntry`] records in exact Portage `NEEDED.ELF.2` format.

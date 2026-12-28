@@ -38,14 +38,45 @@ impl ConfigProtect {
     /// does not yet exist are retained so newly created directories remain
     /// protected.
     pub fn new(root: &Path, protect_list: &[String], mask_list: &[String]) -> Self {
+        Self::new_in_eroot(root, root, protect_list, mask_list)
+    }
+
+    /// Prefix-aware [`ConfigProtect`] builder (`vartree.py:2032,2312`):
+    /// resolves `CONFIG_PROTECT` / `CONFIG_PROTECT_MASK` tokens relative to
+    /// `eroot` (`ROOT + EPREFIX`) while confining symlink traversal strictly to
+    /// `root` (`ROOT`) so absolute symlinks inside Prefix never double-prefix.
+    pub fn new_in_eroot(
+        root: &Path,
+        eroot: &Path,
+        protect_list: &[String],
+        mask_list: &[String],
+    ) -> Self {
         let root_norm = normalize_lexical(root);
+        let eroot_norm = normalize_lexical(eroot);
+        let eprefix = eroot_norm
+            .strip_prefix(&root_norm)
+            .ok()
+            .map(|p| p.to_string_lossy().trim_matches('/').to_owned())
+            .unwrap_or_default();
+        let prefix_token = |tok: &str| -> String {
+            if eprefix.is_empty() {
+                tok.to_owned()
+            } else {
+                let rel = tok.trim_start_matches('/');
+                if rel.is_empty() {
+                    format!("/{eprefix}")
+                } else {
+                    format!("/{eprefix}/{rel}")
+                }
+            }
+        };
         let protect = resolve_tokens(protect_list)
             .into_iter()
-            .map(|p| resolve_protect_token(&root_norm, &p))
+            .map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
             .collect();
         let protect_mask = resolve_tokens(mask_list)
             .into_iter()
-            .map(|p| resolve_protect_token(&root_norm, &p))
+            .map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
             .collect();
         Self {
             root: root_norm,
@@ -94,7 +125,7 @@ impl ConfMem {
             path: parent.to_path_buf(),
             source,
         })?;
-        let guard = LockGuard::acquire(path)?;
+        let guard = LockGuard::acquire_direct(path)?;
         let loaded = Self::load_unlocked(path)?;
         Ok((loaded, guard))
     }
@@ -139,7 +170,7 @@ impl ConfMem {
             path: parent.to_path_buf(),
             source,
         })?;
-        let _guard = LockGuard::acquire(path)?;
+        let _guard = LockGuard::acquire_direct(path)?;
         self.store_unlocked(path)
     }
 
@@ -196,7 +227,7 @@ fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, Merge
     if !path.parent().is_some_and(Path::is_dir) {
         return Ok(None);
     }
-    match LockGuard::acquire(path) {
+    match LockGuard::acquire_direct(path) {
         Ok(guard) => Ok(Some(guard)),
         Err(StoreError::Io { source, .. })
             if matches!(
@@ -499,14 +530,21 @@ fn resolve_protect_dest(root_norm: &Path, dest: &Path) -> PathBuf {
 }
 
 fn resolve_tokens(tokens: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    fn norm(s: &str) -> &str {
+        let t = s.trim_end_matches('/');
+        if t.is_empty() { "/" } else { t }
+    }
+    let mut out: Vec<String> = Vec::new();
     for raw in tokens {
         for tok in raw.split_whitespace() {
             if tok == "-*" {
                 out.clear();
             } else if let Some(neg) = tok.strip_prefix('-') {
-                out.retain(|item| item != neg);
-            } else if !out.iter().any(|item| item == tok) {
+                if !neg.is_empty() {
+                    let target = norm(neg);
+                    out.retain(|item| norm(item) != target);
+                }
+            } else if !out.iter().any(|item| norm(item) == norm(tok)) {
                 out.push(tok.to_owned());
             }
         }

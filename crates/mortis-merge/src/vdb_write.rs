@@ -13,36 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::lock::LockGuard;
+use mortis_store::vdb::{VDB_CONSOLIDATED_FIELDS, read_vdb_consolidated_seed, read_vdb_field};
 
 use crate::MergeError;
-
-/// Exact 23 fields consolidated into Portage 3.0.83 `#format=1` `metadata`
-/// (`portage/dbapi/vartree.py` `_METADATA_FILE_FIELDS`, ASCII-sorted).
-const METADATA_FILE_FIELDS: [&str; 23] = [
-    "BDEPEND",
-    "BUILD_ID",
-    "BUILD_TIME",
-    "CHOST",
-    "COUNTER",
-    "DEFINED_PHASES",
-    "DEPEND",
-    "DESCRIPTION",
-    "EAPI",
-    "HOMEPAGE",
-    "IDEPEND",
-    "IUSE",
-    "KEYWORDS",
-    "LICENSE",
-    "PDEPEND",
-    "PROPERTIES",
-    "PROVIDES",
-    "RDEPEND",
-    "REQUIRES",
-    "RESTRICT",
-    "SLOT",
-    "USE",
-    "repository",
-];
+use crate::preserved::remove_dir_all_writable;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -189,7 +163,40 @@ pub fn parse_contents(text: &str) -> Result<Vec<ContentsEntry>, MergeError> {
     Ok(entries)
 }
 
-/// Formats entries into exact Portage `CONTENTS` lines (`vartree.py:6024`).
+/// Validates that a single [`ContentsEntry`] contains no `\n`, `\r`, or `\0`
+/// line-injection characters in its path or symlink target (`vartree.py:4626`).
+pub fn validate_contents_entry(entry: &ContentsEntry) -> Result<(), MergeError> {
+    let bad = |s: &str| s.contains('\n') || s.contains('\r') || s.contains('\0');
+    let path = entry.path();
+    if path.is_empty() || bad(path) {
+        return Err(MergeError::Vdb(format!(
+            "CONTENTS path contains forbidden line-ending or NUL character: {path:?}"
+        )));
+    }
+    if let ContentsEntry::Sym { target, .. } = entry
+        && (target.is_empty() || bad(target))
+    {
+        return Err(MergeError::Vdb(format!(
+            "CONTENTS symlink target for {path:?} contains forbidden line-ending or NUL character: {target:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and formats entries into exact Portage `CONTENTS` lines
+/// (`vartree.py:6024`), rejecting `\n`/`\r`/`\0` injection and clamping
+/// negative mtimes to `0` (`u64` non-negative integer for Portage `\d+`).
+pub fn try_format_contents(entries: &[ContentsEntry]) -> Result<String, MergeError> {
+    for entry in entries {
+        validate_contents_entry(entry)?;
+    }
+    Ok(format_contents(entries))
+}
+
+/// Formats entries into exact Portage `CONTENTS` lines (`vartree.py:6024`),
+/// clamping negative mtimes to `0` so Portage's unsigned `\d+` regex always
+/// matches. Prefer [`try_format_contents`] whenever paths come from untrusted
+/// or staged input.
 pub fn format_contents(entries: &[ContentsEntry]) -> String {
     let mut out = String::new();
     for entry in entries {
@@ -202,14 +209,16 @@ pub fn format_contents(entries: &[ContentsEntry]) -> String {
                 md5,
                 mtime_sec,
             } => {
-                let _ = writeln!(out, "obj {path} {md5} {mtime_sec}");
+                let mtime = (*mtime_sec).max(0) as u64;
+                let _ = writeln!(out, "obj {path} {md5} {mtime}");
             }
             ContentsEntry::Sym {
                 path,
                 target,
                 mtime_sec,
             } => {
-                let _ = writeln!(out, "sym {path} -> {target} {mtime_sec}");
+                let mtime = (*mtime_sec).max(0) as u64;
+                let _ = writeln!(out, "sym {path} -> {target} {mtime}");
             }
             ContentsEntry::Fif { path } => {
                 let _ = writeln!(out, "fif {path}");
@@ -246,9 +255,18 @@ pub fn next_counter(eroot: &Path, vdb_dir: &Path) -> Result<u64, MergeError> {
 
 /// Consolidates the 23 `_METADATA_FILE_FIELDS` in `dbdir` into `#format=1`
 /// `metadata` and appends `#dir_mtime=<st_mtime_ns>` after the final rename.
+///
+/// Seeds from any existing `#format=1` `metadata` first so Portage
+/// `delete_individual=True` consolidated-only VDB entries preserve all fields
+/// even after directory mutations (`CONTENTS` / `NEEDED.ELF.2` / `postinst`),
+/// then overlays individual per-field files present in `dbdir`.
 pub fn consolidate_metadata_file(dbdir: &Path) -> Result<(), MergeError> {
-    let mut data = BTreeMap::new();
-    for field in METADATA_FILE_FIELDS {
+    let seeded = read_vdb_consolidated_seed(dbdir);
+    let mut data: BTreeMap<&str, String> = BTreeMap::new();
+    for field in VDB_CONSOLIDATED_FIELDS {
+        if let Some(val) = seeded.get(field) {
+            data.insert(field, val.clone());
+        }
         let fpath = dbdir.join(field);
         match fs::read(&fpath) {
             Ok(bytes) => {
@@ -302,7 +320,7 @@ pub fn stage_vdb_dir(
 
     let staging = cat_dir.join(format!("-MERGING-{pf}"));
     if fs::symlink_metadata(&staging).is_ok() {
-        fs::remove_dir_all(&staging).map_err(|e| io_err(&staging, e))?;
+        remove_dir_all_writable(&staging)?;
     }
     fs::create_dir(&staging).map_err(|e| io_err(&staging, e))?;
     fs::set_permissions(&staging, Permissions::from_mode(0o755))
@@ -358,7 +376,7 @@ pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeE
             return Err(io_err(final_dir, e));
         }
         crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
-        fs::remove_dir_all(&backup).map_err(|e| io_err(&backup, e))?;
+        remove_dir_all_writable(&backup)?;
         crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
     } else {
         fs::rename(staging_dir, final_dir).map_err(|e| io_err(final_dir, e))?;
@@ -422,7 +440,7 @@ fn scan_vdb_max_counter(vdb_dir: &Path) -> Result<Option<u64>, MergeError> {
             {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(pkg_entry.path().join("COUNTER"))
+            if let Some(raw) = read_vdb_field(&pkg_entry.path(), "COUNTER")
                 && let Ok(val) = raw.trim().parse::<u64>()
             {
                 max_val = Some(max_val.map_or(val, |m| m.max(val)));
@@ -432,7 +450,7 @@ fn scan_vdb_max_counter(vdb_dir: &Path) -> Result<Option<u64>, MergeError> {
     Ok(max_val)
 }
 
-fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MergeError> {
+pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), MergeError> {
     let parent = path.parent().ok_or_else(|| {
         MergeError::InvalidInput(format!("path has no parent: {}", path.display()))
     })?;

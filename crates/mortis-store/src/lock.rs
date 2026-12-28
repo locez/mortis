@@ -1,7 +1,12 @@
 //! Portage-compatible advisory locks (`locks.py` `lockfile(path,
-//! wantnewlockfile=True)`): the lock lives in `<dir>/.<name>.portage_lockfile`,
-//! is created `0660` (group `portage` when it exists), held with an
-//! exclusive whole-file `fcntl` record lock, and unlinked on release.
+//! wantnewlockfile=True/False)`):
+//! - [`LockGuard::acquire`] / [`LockGuard::try_acquire`] (`wantnewlockfile=True`):
+//!   locks `<dir>/.<name>.portage_lockfile`, creates it `0660` (group `portage`
+//!   when it exists), and unlinks it on release.
+//! - [`LockGuard::acquire_direct`] / [`LockGuard::try_acquire_direct`]
+//!   (`wantnewlockfile=False`): locks `target` itself (matching Portage for
+//!   `preserved_libs_registry`, `var/lib/portage/config`, and `emerge.log`) and
+//!   never unlinks `target` on release.
 //!
 //! Linux open-file-description (OFD) locks are used: they conflict with the
 //! classic POSIX `lockf` locks Portage takes from other processes, and —
@@ -18,23 +23,43 @@ use std::sync::OnceLock;
 
 use crate::StoreError;
 
-/// Held lock; released (and lockfile cleaned up like Portage) on drop.
+/// Held lock; released on drop (and lockfile cleaned up when created as a
+/// separate `.portage_lockfile`).
 #[derive(Debug)]
 pub struct LockGuard {
     path: PathBuf,
     file: File,
+    unlink_on_drop: bool,
 }
 
 impl LockGuard {
-    /// Blocks until the Portage-compatible lock for `target` is held. This
-    /// blocks the calling thread (use `spawn_blocking` from async code).
+    /// Blocks until the Portage-compatible `.portage_lockfile` lock for
+    /// `target` is held (`wantnewlockfile=True`). This blocks the calling
+    /// thread (use `spawn_blocking` from async code).
     pub fn acquire(target: &Path) -> Result<Self, StoreError> {
-        Self::lock(target, true).map(|guard| guard.expect("blocking lock always returns a guard"))
+        Self::lock_path_with(Self::lock_path(target), true, true)
+            .map(|guard| guard.expect("blocking lock always returns a guard"))
     }
 
-    /// Non-blocking variant; `Ok(None)` when another holder has it.
+    /// Non-blocking `.portage_lockfile` variant (`wantnewlockfile=True`);
+    /// `Ok(None)` when another holder has it.
     pub fn try_acquire(target: &Path) -> Result<Option<Self>, StoreError> {
-        Self::lock(target, false)
+        Self::lock_path_with(Self::lock_path(target), false, true)
+    }
+
+    /// Blocks until a Portage-compatible direct lock on `target` itself is
+    /// held (`wantnewlockfile=False`), matching Portage for
+    /// `preserved_libs_registry`, `var/lib/portage/config`, and `emerge.log`.
+    /// Never unlinks `target` on drop.
+    pub fn acquire_direct(target: &Path) -> Result<Self, StoreError> {
+        Self::lock_path_with(target.to_path_buf(), true, false)
+            .map(|guard| guard.expect("blocking lock always returns a guard"))
+    }
+
+    /// Non-blocking direct-lock variant (`wantnewlockfile=False`); `Ok(None)`
+    /// when another holder has `target` locked. Never unlinks `target` on drop.
+    pub fn try_acquire_direct(target: &Path) -> Result<Option<Self>, StoreError> {
+        Self::lock_path_with(target.to_path_buf(), false, false)
     }
 
     /// The lock file guarding `target`.
@@ -43,13 +68,17 @@ impl LockGuard {
         target.with_file_name(format!(".{name}.portage_lockfile"))
     }
 
-    fn lock(target: &Path, wait: bool) -> Result<Option<Self>, StoreError> {
-        let path = Self::lock_path(target);
+    fn lock_path_with(
+        path: PathBuf,
+        wait: bool,
+        unlink_on_drop: bool,
+    ) -> Result<Option<Self>, StoreError> {
         let io_err = |source| StoreError::Io {
             path: path.clone(),
             source,
         };
         let parent = path.parent().unwrap_or(Path::new("."));
+        let create_mode = if unlink_on_drop { 0o660 } else { 0o644 };
         loop {
             if !parent.is_dir() {
                 return Err(io_err(io::Error::new(
@@ -63,7 +92,7 @@ impl LockGuard {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .mode(0o660)
+                .mode(create_mode)
                 .open(&path)
             {
                 Ok(file) => file,
@@ -74,7 +103,7 @@ impl LockGuard {
             if !preexisting {
                 // Portage creates under umask 0 and chgrps to `portage`;
                 // failures are only warnings there, so they are ignored here.
-                let _ = file.set_permissions(Permissions::from_mode(0o660));
+                let _ = file.set_permissions(Permissions::from_mode(create_mode));
                 if let Some(gid) = portage_gid() {
                     let _ = fchown(&file, None, Some(gid));
                 }
@@ -89,12 +118,16 @@ impl LockGuard {
                 Err(e) if !wait && is_contended(&e) => return Ok(None),
                 Err(e) => return Err(io_err(e)),
             }
-            // The previous holder may have unlinked the file while we waited
-            // (`_lockfile_was_removed`); then lock the new file instead.
+            // The previous holder may have unlinked or atomically replaced the
+            // file while we waited; re-acquire on the live inode if so.
             let ours = file.metadata().map_err(io_err)?;
             match std::fs::metadata(&path) {
                 Ok(m) if m.dev() == ours.dev() && m.ino() == ours.ino() => {
-                    return Ok(Some(Self { path, file }));
+                    return Ok(Some(Self {
+                        path,
+                        file,
+                        unlink_on_drop,
+                    }));
                 }
                 Ok(_) => continue,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -105,10 +138,12 @@ impl LockGuard {
 }
 
 impl Drop for LockGuard {
-    /// Unlinks the lock file while still holding the lock (waiters notice the
-    /// unlinked inode and retry, as in Portage), then releases it by closing.
+    /// Unlinks a separate `.portage_lockfile` while still holding the lock
+    /// (waiters notice the unlinked inode and retry, as in Portage), then
+    /// releases the lock by closing. Direct locks (`wantnewlockfile=False`)
+    /// never unlink their target file.
     fn drop(&mut self) {
-        if self.file.metadata().is_ok_and(|m| m.nlink() == 1) {
+        if self.unlink_on_drop && self.file.metadata().is_ok_and(|m| m.nlink() == 1) {
             let _ = std::fs::remove_file(&self.path);
         }
     }

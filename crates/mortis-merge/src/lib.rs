@@ -62,6 +62,34 @@ pub struct MergeFeatures {
     pub unmerge_orphans: bool,
     /// True when `!binpkg-docompress || !binpkg-dostrip` requires `instprep`.
     pub needs_instprep: bool,
+    /// `FEATURES=suidctl`: strip unapproved SUID/SGID bits via `preinst` hook.
+    pub suidctl: bool,
+    /// `FEATURES=selinux`: label staged files via `preinst` hook.
+    pub selinux: bool,
+    /// `FEATURES=unmerge-backup`: preserve backup binpkg via Portage lifecycle hook.
+    pub unmerge_backup: bool,
+    /// `FEATURES=downgrade-backup`: preserve backup binpkg on downgrade via hook.
+    pub downgrade_backup: bool,
+    /// `FEATURES=merge-sync`: invoke `syncfs(2)` on touched filesystems after merge/unmerge.
+    pub merge_sync: bool,
+    /// `PORTAGE_PACKAGE_EMPTY_ABORT=1`: abort when an empty package replaces a non-empty one.
+    pub package_empty_abort: bool,
+    /// `UNINSTALL_IGNORE` fnmatch patterns (default `["/lib/modules/*"]`, Portage `make.globals`).
+    pub uninstall_ignore: Vec<String>,
+    /// Extra GNU info directories from `INFOPATH` / `INFODIR` beyond `/usr/share/info`.
+    pub infopath: Vec<String>,
+    /// Custom `PORTAGE_BASHRC` path when set in config/env.
+    pub portage_bashrc: Option<PathBuf>,
+    /// True when any active cascading profile defines `profile.bashrc`.
+    pub profile_bashrc: bool,
+}
+
+impl MergeFeatures {
+    /// Returns `true` when active `FEATURES` require running the `preinst`
+    /// lifecycle hook even if `DEFINED_PHASES` omits `preinst` (`VDB-2`).
+    pub fn requires_preinst_hook(&self) -> bool {
+        self.suidctl || self.selinux || self.unmerge_backup || self.downgrade_backup
+    }
 }
 
 impl Default for MergeFeatures {
@@ -80,6 +108,16 @@ impl Default for MergeFeatures {
             noinfo: false,
             unmerge_orphans: false,
             needs_instprep: false,
+            suidctl: false,
+            selinux: false,
+            unmerge_backup: false,
+            downgrade_backup: false,
+            merge_sync: false,
+            package_empty_abort: false,
+            uninstall_ignore: vec!["/lib/modules/*".to_owned()],
+            infopath: Vec::new(),
+            portage_bashrc: None,
+            profile_bashrc: false,
         }
     }
 }
@@ -121,12 +159,16 @@ impl MergeConfig {
         } else {
             config.root.clone()
         };
-        let eprefix = config
-            .vars
-            .get("EPREFIX")
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim_start_matches('/');
+        let eprefix = if !config.eprefix.is_empty() {
+            config.eprefix.trim_start_matches('/')
+        } else {
+            config
+                .vars
+                .get("EPREFIX")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim_start_matches('/')
+        };
         let eroot = if eprefix.is_empty() {
             root.clone()
         } else {
@@ -184,6 +226,31 @@ impl MergeConfig {
             }
         }
         let has_user_bashrc = config_root.join("etc/portage/bashrc").is_file();
+        let uninstall_ignore = match config.vars.get("UNINSTALL_IGNORE") {
+            Some(raw) => raw.split_whitespace().map(str::to_owned).collect(),
+            None => vec!["/lib/modules/*".to_owned()],
+        };
+        let mut infopath = Vec::new();
+        for key in ["INFOPATH", "INFODIR"] {
+            if let Some(raw) = config.vars.get(key) {
+                for entry in raw.split(':') {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() && !infopath.iter().any(|s| s == trimmed) {
+                        infopath.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        let portage_bashrc = config
+            .vars
+            .get("PORTAGE_BASHRC")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let profile_bashrc = config
+            .profiles
+            .iter()
+            .any(|p| p.path.join("profile.bashrc").is_file());
 
         let features = MergeFeatures {
             preserve_libs: has("preserve-libs"),
@@ -202,6 +269,19 @@ impl MergeConfig {
             noinfo,
             unmerge_orphans: has("unmerge-orphans"),
             needs_instprep: !has("binpkg-docompress") || !has("binpkg-dostrip"),
+            suidctl: has("suidctl"),
+            selinux: has("selinux"),
+            unmerge_backup: has("unmerge-backup"),
+            downgrade_backup: has("downgrade-backup"),
+            merge_sync: has("merge-sync"),
+            package_empty_abort: config
+                .vars
+                .get("PORTAGE_PACKAGE_EMPTY_ABORT")
+                .is_some_and(|v| v.trim() == "1"),
+            uninstall_ignore,
+            infopath,
+            portage_bashrc,
+            profile_bashrc,
         };
 
         Self {
@@ -220,17 +300,48 @@ impl MergeConfig {
         }
     }
 
-    /// Returns `true` when global `<config_root>/etc/portage/bashrc` OR any
-    /// Portage per-package hook file under `<config_root>/etc/portage/env/<cat>/`
-    /// (`${PN}`, `${PN}:${SLOT%/*}`, `${P}`, `${PF}`, matching `ebuild.sh`
-    /// `__source_env_files`) exists and must fire lifecycle hooks.
+    /// Overrides `UNINSTALL_IGNORE` fnmatch patterns on this [`MergeConfig`].
+    pub fn with_uninstall_ignore(mut self, patterns: Vec<String>) -> Self {
+        self.features.uninstall_ignore = patterns;
+        self
+    }
+
+    /// Overrides extra `INFOPATH` / `INFODIR` directories on this [`MergeConfig`].
+    pub fn with_infopath(mut self, dirs: Vec<String>) -> Self {
+        self.features.infopath = dirs;
+        self
+    }
+
+    /// Sets an explicit custom `PORTAGE_BASHRC` path on this [`MergeConfig`].
+    pub fn with_portage_bashrc(mut self, path: Option<PathBuf>) -> Self {
+        self.features.portage_bashrc = path;
+        self
+    }
+
+    /// Returns `true` when global `<config_root>/etc/portage/bashrc`, a custom
+    /// `PORTAGE_BASHRC`, any active cascading profile `profile.bashrc`, a
+    /// matching `package.bashrc`, OR any Portage per-package hook file under
+    /// `<config_root>/etc/portage/env/<cat>/` (`${PN}`, `${PN}:${SLOT%/*}`,
+    /// `${P}`, `${PF}`, matching `ebuild.sh` `__source_env_files`) exists and
+    /// must fire lifecycle hooks.
     pub fn has_bashrc_for(&self, cpv: &str, slot: &str) -> bool {
-        if self.has_user_bashrc {
+        if self.has_user_bashrc
+            || self.features.profile_bashrc
+            || self
+                .features
+                .portage_bashrc
+                .as_deref()
+                .is_some_and(Path::is_file)
+        {
             return true;
         }
         let Ok(parsed) = cpv.parse::<mortis_pms::Cpv>() else {
             return false;
         };
+        let parsed_slot = slot.parse::<mortis_pms::Slot>().ok();
+        if has_profile_or_package_bashrc(&self.config_root, &parsed, parsed_slot.as_ref()) {
+            return true;
+        }
         let env_cat = self
             .config_root
             .join("etc/portage/env")
@@ -253,9 +364,11 @@ impl MergeConfig {
     }
 
     /// Applies matching `/etc/portage/package.env` overrides (`FEATURES`,
-    /// `INSTALL_MASK`, `CONFIG_PROTECT`, `CONFIG_PROTECT_MASK`,
-    /// `COLLISION_IGNORE`, `PORTAGE_XATTR_EXCLUDE`, `NOCONFMEM`,
-    /// `PORTAGE_TMPDIR`) onto `self`.
+    /// `CONFIG_PROTECT`, `CONFIG_PROTECT_MASK` as Portage incrementals;
+    /// `INSTALL_MASK`, `COLLISION_IGNORE`, `PORTAGE_XATTR_EXCLUDE`,
+    /// `UNINSTALL_IGNORE`, `NOCONFMEM`, `PORTAGE_TMPDIR`,
+    /// `PORTAGE_PACKAGE_EMPTY_ABORT`, `PORTAGE_BASHRC`, `INFOPATH`, `INFODIR`
+    /// as non-incremental replacements) onto `self`.
     pub fn apply_package_env(
         &mut self,
         config: &PortageConfig,
@@ -288,13 +401,22 @@ impl MergeConfig {
             return;
         }
         let mut eff = config.clone();
-        const INCREMENTAL_KEYS: &[&str] = &[
-            "FEATURES",
-            "CONFIG_PROTECT",
-            "CONFIG_PROTECT_MASK",
+        // Per Portage `const.py:125-138`, only `FEATURES`, `CONFIG_PROTECT`,
+        // and `CONFIG_PROTECT_MASK` are incrementals; `INSTALL_MASK`,
+        // `COLLISION_IGNORE`, `PORTAGE_XATTR_EXCLUDE`, `UNINSTALL_IGNORE`, etc.
+        // replace the previous value (so `INSTALL_MASK=""` clears global masks).
+        const INCREMENTAL_KEYS: &[&str] = &["FEATURES", "CONFIG_PROTECT", "CONFIG_PROTECT_MASK"];
+        const REPLACE_KEYS: &[&str] = &[
             "INSTALL_MASK",
             "COLLISION_IGNORE",
             "PORTAGE_XATTR_EXCLUDE",
+            "UNINSTALL_IGNORE",
+            "NOCONFMEM",
+            "PORTAGE_TMPDIR",
+            "PORTAGE_PACKAGE_EMPTY_ABORT",
+            "PORTAGE_BASHRC",
+            "INFOPATH",
+            "INFODIR",
         ];
         for map in matched_files {
             for (k, v) in map {
@@ -308,7 +430,7 @@ impl MergeConfig {
                             cur.push_str(v);
                         })
                         .or_insert_with(|| v.clone());
-                } else if matches!(k.as_str(), "NOCONFMEM" | "PORTAGE_TMPDIR") {
+                } else if REPLACE_KEYS.contains(&k.as_str()) {
                     eff.vars.insert(k.clone(), v.clone());
                 }
                 if k == "FEATURES" {
@@ -331,14 +453,107 @@ impl MergeConfig {
     }
 }
 
+fn has_profile_or_package_bashrc(
+    config_root: &Path,
+    cpv: &mortis_pms::Cpv,
+    slot: Option<&mortis_pms::Slot>,
+) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = Vec::new();
+    for start in [
+        config_root.join("etc/portage/make.profile"),
+        config_root.join("etc/portage/profile"),
+    ] {
+        if start.is_dir() {
+            stack.push(start);
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        if canon.join("profile.bashrc").is_file() {
+            return true;
+        }
+        if matches_package_bashrc(&canon.join("package.bashrc"), cpv, slot) {
+            return true;
+        }
+        if let Ok(parent_txt) = std::fs::read_to_string(canon.join("parent")) {
+            for raw in parent_txt.lines() {
+                let line = raw.split('#').next().unwrap_or("").trim();
+                if line.is_empty() || line.contains(':') {
+                    continue;
+                }
+                let next = canon.join(line);
+                if next.is_dir() {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn matches_package_bashrc(
+    path: &Path,
+    cpv: &mortis_pms::Cpv,
+    slot: Option<&mortis_pms::Slot>,
+) -> bool {
+    let mut files = Vec::new();
+    if path.is_file() {
+        files.push(path.to_path_buf());
+    } else if path.is_dir()
+        && let Ok(rd) = std::fs::read_dir(path)
+    {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+    }
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(atom_str) = parts.next() else {
+                continue;
+            };
+            if parts.next().is_none() {
+                continue;
+            }
+            if let Ok(pat) = atom_str.parse::<mortis_pms::PackagePattern>()
+                && pat.matches_pkg(cpv, slot, None)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_incremental_tokens(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    fn norm(s: &str) -> &str {
+        let t = s.trim_end_matches('/');
+        if t.is_empty() { "/" } else { t }
+    }
+    let mut out: Vec<String> = Vec::new();
     for tok in raw.split_whitespace() {
         if tok == "-*" {
             out.clear();
         } else if let Some(neg) = tok.strip_prefix('-') {
-            out.retain(|item| item != neg);
-        } else if !out.iter().any(|item| item == tok) {
+            if !neg.is_empty() {
+                let target = norm(neg);
+                out.retain(|item| norm(item) != target);
+            }
+        } else if !out.iter().any(|item| norm(item) == norm(tok)) {
             out.push(tok.to_owned());
         }
     }
@@ -525,12 +740,16 @@ impl LifecycleHook for NoopLifecycleHook {
 pub struct MergeEngine<'a> {
     config: &'a MergeConfig,
     hook: &'a dyn LifecycleHook,
+    soft_blockers: Vec<String>,
+    replacing_cpvs: Vec<String>,
 }
 
 impl fmt::Debug for MergeEngine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MergeEngine")
             .field("config", self.config)
+            .field("soft_blockers", &self.soft_blockers)
+            .field("replacing_cpvs", &self.replacing_cpvs)
             .finish_non_exhaustive()
     }
 }
@@ -538,7 +757,28 @@ impl fmt::Debug for MergeEngine<'_> {
 impl<'a> MergeEngine<'a> {
     /// Creates a merge engine targeting `config` with lifecycle provider `hook`.
     pub fn new(config: &'a MergeConfig, hook: &'a dyn LifecycleHook) -> Self {
-        Self { config, hook }
+        Self {
+            config,
+            hook,
+            soft_blockers: Vec::new(),
+            replacing_cpvs: Vec::new(),
+        }
+    }
+
+    /// Declares installed CPVs scheduled as PMS soft blockers (`!`) whose
+    /// overlapping files may be safely taken over during this merge without
+    /// triggering `protect-owned` collisions (`vartree.py:4706-4722,5142-5152`).
+    pub fn with_soft_blockers(mut self, blockers: Vec<String>) -> Self {
+        self.soft_blockers = blockers;
+        self
+    }
+
+    /// Declares additional installed CPVs being replaced in-slot by this merge
+    /// (for example after an in-memory `slotmove` whose stale on-disk VDB `SLOT`
+    /// has not been rewritten).
+    pub fn with_replacing_cpvs(mut self, cpvs: Vec<String>) -> Self {
+        self.replacing_cpvs = cpvs;
+        self
     }
 
     /// Returns the active [`MergeConfig`].
@@ -549,6 +789,14 @@ impl<'a> MergeEngine<'a> {
     /// Returns the active [`LifecycleHook`] seam provider.
     pub fn hook(&self) -> &dyn LifecycleHook {
         self.hook
+    }
+
+    pub(crate) fn soft_blockers(&self) -> &[String] {
+        &self.soft_blockers
+    }
+
+    pub(crate) fn extra_replacing_cpvs(&self) -> &[String] {
+        &self.replacing_cpvs
     }
 
     /// Merges a staged source build (`${D}` + `build-info/`).

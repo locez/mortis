@@ -205,7 +205,24 @@ pub(crate) fn is_ld_so_conf_path(path: &str, eprefix: &str) -> bool {
 }
 
 pub(crate) fn is_info_dir_path(path: &str, eprefix: &str) -> bool {
-    is_under_eroot_dir(path, eprefix, &["usr", "share", "info"])
+    is_info_dir_path_with(path, eprefix, &[])
+}
+
+pub(crate) fn is_info_dir_path_with(path: &str, eprefix: &str, extra_info_dirs: &[String]) -> bool {
+    if is_under_eroot_dir(path, eprefix, &["usr", "share", "info"]) {
+        return true;
+    }
+    for raw_dir in extra_info_dirs {
+        let comps: Vec<&str> = raw_dir
+            .trim()
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !comps.is_empty() && is_under_eroot_dir(path, eprefix, &comps) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn is_shared_lib_path(path: &str) -> bool {

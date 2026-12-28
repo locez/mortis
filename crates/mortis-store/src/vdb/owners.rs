@@ -32,6 +32,31 @@ pub fn vdb_packages_owning<'a>(
     include_globs: &[&str],
     exclude_globs: &[&str],
 ) -> Vec<&'a VdbPkg> {
+    vdb_packages_owning_inner(root, root, vdb, include_globs, exclude_globs, true)
+}
+
+/// Prefix-aware [`vdb_packages_owning`] separating `root` (`ROOT`) from
+/// `eroot` (`EROOT = ROOT + EPREFIX`). Strips `EPREFIX` from `CONTENTS` paths
+/// before matching `EROOT`-relative `OwnerSet` globs (such as `/lib/modules` or
+/// `/usr/lib*/xorg/modules`) and detects merged-usr aliases inside `eroot`.
+pub fn vdb_packages_owning_in_eroot<'a>(
+    root: &Path,
+    eroot: &Path,
+    vdb: &'a VdbIndex,
+    include_globs: &[&str],
+    exclude_globs: &[&str],
+) -> Vec<&'a VdbPkg> {
+    vdb_packages_owning_inner(root, eroot, vdb, include_globs, exclude_globs, false)
+}
+
+fn vdb_packages_owning_inner<'a>(
+    root: &Path,
+    eroot: &Path,
+    vdb: &'a VdbIndex,
+    include_globs: &[&str],
+    exclude_globs: &[&str],
+    allow_optional_eroot_strip: bool,
+) -> Vec<&'a VdbPkg> {
     let includes: Vec<Vec<&str>> = include_globs
         .iter()
         .filter(|g| !g.trim().is_empty())
@@ -46,14 +71,32 @@ pub fn vdb_packages_owning<'a>(
         .map(|g| split_path_segments(g))
         .collect();
 
-    let vdb_root = join_under(root, "var/db/pkg");
-    let aliases = OwnerAliases::detect(root);
+    let vdb_root = join_under(eroot, "var/db/pkg");
+    let aliases = OwnerAliases::detect(eroot);
+    let explicit_eprefix = derive_eprefix_segments(root, eroot);
+    let optional_prefix: Vec<String> =
+        if explicit_eprefix.is_empty() && allow_optional_eroot_strip && eroot != Path::new("/") {
+            eroot
+                .to_string_lossy()
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let eprefix_ctx = EprefixFilter {
+        required: &explicit_eprefix,
+        optional: &optional_prefix,
+    };
 
     if vdb.packages.len() <= 32 {
         return vdb
             .packages
             .iter()
-            .filter(|p| pkg_matches_owner_rules(&vdb_root, p, &includes, &excludes, &aliases))
+            .filter(|p| {
+                pkg_matches_owner_rules(&vdb_root, p, &includes, &excludes, &aliases, &eprefix_ctx)
+            })
             .collect();
     }
 
@@ -66,7 +109,9 @@ pub fn vdb_packages_owning<'a>(
         return vdb
             .packages
             .iter()
-            .filter(|p| pkg_matches_owner_rules(&vdb_root, p, &includes, &excludes, &aliases))
+            .filter(|p| {
+                pkg_matches_owner_rules(&vdb_root, p, &includes, &excludes, &aliases, &eprefix_ctx)
+            })
             .collect();
     }
 
@@ -81,11 +126,19 @@ pub fn vdb_packages_owning<'a>(
                 let excludes = &excludes;
                 let aliases = &aliases;
                 let vdb_root = &vdb_root;
+                let eprefix_ctx = &eprefix_ctx;
                 s.spawn(move || {
                     chunk
                         .iter()
                         .filter(|p| {
-                            pkg_matches_owner_rules(vdb_root, p, includes, excludes, aliases)
+                            pkg_matches_owner_rules(
+                                vdb_root,
+                                p,
+                                includes,
+                                excludes,
+                                aliases,
+                                eprefix_ctx,
+                            )
                         })
                         .collect::<Vec<&'a VdbPkg>>()
                 })
@@ -100,12 +153,38 @@ pub fn vdb_packages_owning<'a>(
     matched
 }
 
+struct EprefixFilter<'a> {
+    required: &'a [String],
+    optional: &'a [String],
+}
+
+fn derive_eprefix_segments(root: &Path, eroot: &Path) -> Vec<String> {
+    let root_segs: Vec<String> = root
+        .to_string_lossy()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let eroot_segs: Vec<String> = eroot
+        .to_string_lossy()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if eroot_segs.len() > root_segs.len() && eroot_segs[..root_segs.len()] == root_segs[..] {
+        eroot_segs[root_segs.len()..].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn pkg_matches_owner_rules(
     vdb_root: &Path,
     pkg: &VdbPkg,
     includes: &[Vec<&str>],
     excludes: &[Vec<&str>],
     aliases: &OwnerAliases,
+    eprefix: &EprefixFilter<'_>,
 ) -> bool {
     let contents_path = vdb_root
         .join(&pkg.cpv.category)
@@ -115,7 +194,7 @@ fn pkg_matches_owner_rules(
         return false;
     };
     let text = String::from_utf8_lossy(&bytes);
-    contents_matches_owner_rules(&text, includes, excludes, aliases)
+    contents_matches_owner_rules(&text, includes, excludes, aliases, eprefix)
 }
 
 fn contents_matches_owner_rules(
@@ -123,16 +202,17 @@ fn contents_matches_owner_rules(
     includes: &[Vec<&str>],
     excludes: &[Vec<&str>],
     aliases: &OwnerAliases,
+    eprefix: &EprefixFilter<'_>,
 ) -> bool {
     let mut included = false;
     for raw_line in text.lines() {
         let Some(path) = extract_contents_path(raw_line) else {
             continue;
         };
-        if !excludes.is_empty() && path_matches_any(path, excludes, aliases) {
+        if !excludes.is_empty() && path_matches_any(path, excludes, aliases, eprefix) {
             return false;
         }
-        if !included && path_matches_any(path, includes, aliases) {
+        if !included && path_matches_any(path, includes, aliases, eprefix) {
             if excludes.is_empty() {
                 return true;
             }
@@ -146,20 +226,49 @@ fn split_path_segments(path: &str) -> Vec<&str> {
     path.trim().split('/').filter(|s| !s.is_empty()).collect()
 }
 
-fn path_matches_any(path: &str, patterns: &[Vec<&str>], aliases: &OwnerAliases) -> bool {
-    let mut segs = path.split('/').filter(|s| !s.is_empty());
-    let first = segs.next();
-    let second = segs.next();
+fn strip_prefix_segments<'a>(segs: &'a [&'a str], prefix: &[String]) -> Option<&'a [&'a str]> {
+    if prefix.is_empty() || segs.len() < prefix.len() {
+        return None;
+    }
+    if segs
+        .iter()
+        .zip(prefix.iter())
+        .all(|(seg, pfx)| *seg == pfx.as_str())
+    {
+        Some(&segs[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn path_matches_any(
+    path: &str,
+    patterns: &[Vec<&str>],
+    aliases: &OwnerAliases,
+    eprefix: &EprefixFilter<'_>,
+) -> bool {
+    let all_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let segs: &[&str] = if !eprefix.required.is_empty() {
+        let Some(stripped) = strip_prefix_segments(&all_segs, eprefix.required) else {
+            return false;
+        };
+        stripped
+    } else if let Some(stripped) = strip_prefix_segments(&all_segs, eprefix.optional) {
+        stripped
+    } else {
+        &all_segs
+    };
 
     for pat in patterns {
-        if segments_match_prefix(path.split('/').filter(|s| !s.is_empty()), pat) {
+        if segments_match_prefix(segs.iter().copied(), pat) {
             return true;
         }
     }
 
-    let Some(first_seg) = first else {
+    let Some(&first_seg) = segs.first() else {
         return false;
     };
+    let second = segs.get(1).copied();
     let Some((prefix_idx, consumed)) = OwnerAliases::prefix_index(first_seg, second) else {
         return false;
     };
@@ -173,7 +282,7 @@ fn path_matches_any(path: &str, patterns: &[Vec<&str>], aliases: &OwnerAliases) 
             continue;
         }
         for pat in patterns {
-            let tail = path.split('/').filter(|s| !s.is_empty()).skip(consumed);
+            let tail = segs.iter().copied().skip(consumed);
             if segments_match_prefix(alt_prefix.iter().copied().chain(tail), pat) {
                 return true;
             }

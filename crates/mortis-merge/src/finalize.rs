@@ -54,33 +54,79 @@ pub fn update_world_locked(
     record: &[String],
     deselect: &[String],
 ) -> Result<WorldUpdateOutcome, MergeError> {
-    let record_atoms: Vec<&str> = record
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let deselect_atoms: Vec<&str> = deselect
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if record_atoms.is_empty() && deselect_atoms.is_empty() {
+    let mut record_pkgs = Vec::new();
+    let mut record_sets = Vec::new();
+    for raw in record {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.starts_with('@') {
+            record_sets.push(tok);
+        } else {
+            record_pkgs.push(tok);
+        }
+    }
+    let mut deselect_pkgs = Vec::new();
+    let mut deselect_sets = Vec::new();
+    for raw in deselect {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.starts_with('@') {
+            deselect_sets.push(tok);
+        } else {
+            deselect_pkgs.push(tok);
+        }
+    }
+    if record_pkgs.is_empty()
+        && deselect_pkgs.is_empty()
+        && record_sets.is_empty()
+        && deselect_sets.is_empty()
+    {
         return Ok(WorldUpdateOutcome::default());
     }
 
     let var_portage = eroot.join("var/lib/portage");
-    let world_path = var_portage.join("world");
+    let mut outcome = WorldUpdateOutcome::default();
+    if !record_pkgs.is_empty() || !deselect_pkgs.is_empty() {
+        update_world_file_locked(
+            &var_portage,
+            &var_portage.join("world"),
+            &record_pkgs,
+            &deselect_pkgs,
+            &mut outcome,
+        )?;
+    }
+    if !record_sets.is_empty() || !deselect_sets.is_empty() {
+        update_world_file_locked(
+            &var_portage,
+            &var_portage.join("world_sets"),
+            &record_sets,
+            &deselect_sets,
+            &mut outcome,
+        )?;
+    }
+    Ok(outcome)
+}
+
+fn update_world_file_locked(
+    var_portage: &Path,
+    world_path: &Path,
+    record_atoms: &[&str],
+    deselect_atoms: &[&str],
+    outcome: &mut WorldUpdateOutcome,
+) -> Result<(), MergeError> {
     if record_atoms.is_empty() && !world_path.exists() {
-        return Ok(WorldUpdateOutcome::default());
+        return Ok(());
     }
     if !var_portage.is_dir() {
-        fs::create_dir_all(&var_portage).map_err(|e| io_err(&var_portage, e))?;
-        let _ = fs::set_permissions(&var_portage, Permissions::from_mode(0o755));
+        fs::create_dir_all(var_portage).map_err(|e| io_err(var_portage, e))?;
+        let _ = fs::set_permissions(var_portage, Permissions::from_mode(0o755));
     }
 
-    let _lock = match LockGuard::acquire(&world_path) {
+    let _lock = match LockGuard::acquire(world_path) {
         Ok(guard) => Some(guard),
         Err(StoreError::Io { source, .. })
             if matches!(
@@ -93,9 +139,9 @@ pub fn update_world_locked(
         Err(err) => return Err(MergeError::Store(err)),
     };
 
-    let (existed, existing_perms, mut atoms) = match fs::read_to_string(&world_path) {
+    let (existed, existing_perms, mut atoms) = match fs::read_to_string(world_path) {
         Ok(text) => {
-            let perms = fs::metadata(&world_path).ok().map(|m| m.permissions());
+            let perms = fs::metadata(world_path).ok().map(|m| m.permissions());
             let set: BTreeSet<String> = text
                 .lines()
                 .map(str::trim)
@@ -105,33 +151,48 @@ pub fn update_world_locked(
             (true, perms, set)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => (false, None, BTreeSet::new()),
-        Err(e) => return Err(io_err(&world_path, e)),
+        Err(e) => return Err(io_err(world_path, e)),
     };
 
     let mut dirty = !existed && !record_atoms.is_empty();
-    let mut recorded_world = Vec::new();
-    let mut recorded_seen = HashSet::new();
-    let mut deselected_world = Vec::new();
-    let mut deselected_seen = HashSet::new();
-    let mut world_notices = Vec::new();
+    let mut recorded_seen: HashSet<&str> =
+        outcome.recorded_world.iter().map(String::as_str).collect();
+    let mut deselected_seen: HashSet<&str> = outcome
+        .deselected_world
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut new_recorded = Vec::new();
+    let mut new_deselected = Vec::new();
 
-    for atom in record_atoms {
+    for &atom in record_atoms {
         if atoms.insert(atom.to_owned()) {
             dirty = true;
         }
         if recorded_seen.insert(atom) {
-            recorded_world.push(atom.to_owned());
-            world_notices.push(format!("recorded {atom} in @world"));
+            new_recorded.push(atom.to_owned());
         }
     }
-    for atom in deselect_atoms {
+    for &atom in deselect_atoms {
         if atoms.remove(atom) {
             dirty = true;
             if deselected_seen.insert(atom) {
-                deselected_world.push(atom.to_owned());
-                world_notices.push(format!("deselected {atom} from @world"));
+                new_deselected.push(atom.to_owned());
             }
         }
+    }
+
+    for atom in new_recorded {
+        outcome
+            .world_notices
+            .push(format!("recorded {atom} in @world"));
+        outcome.recorded_world.push(atom);
+    }
+    for atom in new_deselected {
+        outcome
+            .world_notices
+            .push(format!("deselected {atom} from @world"));
+        outcome.deselected_world.push(atom);
     }
 
     if dirty {
@@ -140,14 +201,9 @@ pub fn update_world_locked(
             content.push_str(atom);
             content.push('\n');
         }
-        write_world_atomic(&world_path, content.as_bytes(), existing_perms)?;
+        write_world_atomic(world_path, content.as_bytes(), existing_perms)?;
     }
-
-    Ok(WorldUpdateOutcome {
-        recorded_world,
-        deselected_world,
-        world_notices,
-    })
+    Ok(())
 }
 
 /// Returns `true` when `<eroot>/etc/env.d` exists as a directory and either
@@ -174,17 +230,47 @@ pub fn find_cfg_updates(
     config_protect: &[String],
     config_protect_mask: &[String],
 ) -> Vec<String> {
+    find_cfg_updates_in_root(eroot, eroot, config_protect, config_protect_mask)
+}
+
+/// Prefix-aware [`find_cfg_updates`] separating `root` (`ROOT`, confining
+/// absolute symlink traversal) from `eroot` (`EROOT = ROOT + EPREFIX`, under
+/// which `CONFIG_PROTECT` / `CONFIG_PROTECT_MASK` tokens are rooted).
+pub fn find_cfg_updates_in_root(
+    root: &Path,
+    eroot: &Path,
+    config_protect: &[String],
+    config_protect_mask: &[String],
+) -> Vec<String> {
     let effective_protect = effective_protect_tokens(config_protect);
     if effective_protect.is_empty() {
         return Vec::new();
     }
     let effective_mask = effective_protect_tokens(config_protect_mask);
+    let root_base = fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical(root));
     let eroot_base = fs::canonicalize(eroot).unwrap_or_else(|_| normalize_lexical(eroot));
+    let eprefix = eroot_base
+        .strip_prefix(&root_base)
+        .ok()
+        .map(|p| p.to_string_lossy().trim_matches('/').to_owned())
+        .unwrap_or_default();
+    let with_ep = |rel: &str| -> String {
+        if eprefix.is_empty() {
+            rel.to_owned()
+        } else {
+            let trimmed = rel.trim_start_matches('/');
+            if trimmed.is_empty() {
+                format!("/{eprefix}")
+            } else {
+                format!("/{eprefix}/{trimmed}")
+            }
+        }
+    };
 
     let protect_rules: Vec<(PathBuf, bool)> = effective_protect
         .iter()
         .map(|rel| {
-            let resolved = resolve_rooted_realpath(&eroot_base, rel);
+            let resolved = resolve_rooted_realpath(&root_base, &with_ep(rel));
             let is_dir = fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_dir());
             (resolved, is_dir)
         })
@@ -192,7 +278,7 @@ pub fn find_cfg_updates(
     let mask_rules: Vec<(PathBuf, bool)> = effective_mask
         .iter()
         .map(|rel| {
-            let resolved = resolve_rooted_realpath(&eroot_base, rel);
+            let resolved = resolve_rooted_realpath(&root_base, &with_ep(rel));
             let is_dir = fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_dir());
             (resolved, is_dir)
         })
@@ -202,20 +288,21 @@ pub fn find_cfg_updates(
     let mut seen_dirs = HashSet::new();
 
     for rel in &effective_protect {
-        let resolved_full = resolve_in_root_rel(&eroot_base, rel, true);
+        let ep_rel = with_ep(rel);
+        let resolved_full = resolve_in_root_rel(&root_base, &ep_rel, true);
         if fs::symlink_metadata(&resolved_full).is_ok_and(|m| m.file_type().is_dir()) {
             if !seen_dirs.insert(resolved_full.clone()) {
                 continue;
             }
             walk_cfg_dir(
-                &eroot_base,
+                &root_base,
                 &resolved_full,
                 &protect_rules,
                 &mask_rules,
                 &mut found,
             );
         } else {
-            let target = resolve_in_root_rel(&eroot_base, rel, false);
+            let target = resolve_in_root_rel(&root_base, &ep_rel, false);
             let (Some(parent), Some(base)) =
                 (target.parent(), target.file_name().and_then(|s| s.to_str()))
             else {
@@ -251,9 +338,27 @@ pub fn find_cfg_updates(
 /// Loads `<eroot>/var/lib/portage/preserved_libs_registry` via
 /// [`PreservedLibRegistry::load`] and returns sorted `(owner_cpv, sorted_paths)`
 /// pairs with deduplicated paths.
+///
+/// For Prefix layouts where `ROOT != /` AND `EPREFIX != ""`, prefer
+/// [`read_preserved_libs_summary_in_root`]. When called with a host-Prefix
+/// `eroot` (`ROOT=/`, `EPREFIX=/opt/gentoo`), automatically detects that
+/// registry paths already include `eroot` so `EPREFIX` is not doubled.
 pub fn read_preserved_libs_summary(eroot: &Path) -> Result<Vec<(String, Vec<String>)>, MergeError> {
     let reg_path = eroot.join("var/lib/portage/preserved_libs_registry");
-    let reg = PreservedLibRegistry::load(eroot, &reg_path)?;
+    let effective_root = detect_preserved_root_for_eroot(eroot, &reg_path);
+    read_preserved_libs_summary_in_root(&effective_root, eroot)
+}
+
+/// Prefix-aware [`read_preserved_libs_summary`] resolving tracked library paths
+/// relative to `root` (`ROOT`) while reading the registry from
+/// `<eroot>/var/lib/portage/preserved_libs_registry` (matching Portage
+/// `PreservedLibsRegistry(settings["ROOT"], ...)`).
+pub fn read_preserved_libs_summary_in_root(
+    root: &Path,
+    eroot: &Path,
+) -> Result<Vec<(String, Vec<String>)>, MergeError> {
+    let reg_path = eroot.join("var/lib/portage/preserved_libs_registry");
+    let reg = PreservedLibRegistry::load(root, &reg_path)?;
     let mut by_cpv: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in reg.entries.into_values() {
         let paths = by_cpv.entry(entry.cpv).or_default();
@@ -270,17 +375,77 @@ pub fn read_preserved_libs_summary(eroot: &Path) -> Result<Vec<(String, Vec<Stri
         .collect())
 }
 
+fn detect_preserved_root_for_eroot(eroot: &Path, reg_path: &Path) -> PathBuf {
+    let eroot_norm = normalize_lexical(eroot);
+    if eroot_norm == Path::new("/") {
+        return eroot_norm;
+    }
+    let eroot_str = eroot_norm.to_string_lossy();
+    let Ok(raw) = fs::read_to_string(reg_path) else {
+        return eroot_norm;
+    };
+    let Ok(parsed) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&raw) else {
+        return eroot_norm;
+    };
+    let mut saw_any = false;
+    let mut all_prefixed = true;
+    for val in parsed.values() {
+        let Some(paths) = val
+            .as_array()
+            .and_then(|a| a.get(2))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for p in paths.iter().filter_map(|v| v.as_str()) {
+            saw_any = true;
+            if !p
+                .strip_prefix(eroot_str.as_ref())
+                .is_some_and(|rest| rest.starts_with('/'))
+            {
+                all_prefixed = false;
+                break;
+            }
+        }
+    }
+    if saw_any && all_prefixed {
+        PathBuf::from("/")
+    } else {
+        eroot_norm
+    }
+}
+
 /// Regenerates GNU info `dir` directory indices under `eroot` matching Portage
 /// 3.0.83's `portage/util/_info_files.py::chk_updated_info_files`.
 ///
 /// Defaults to `&["/usr/share/info"]` when `info_dirs` is empty and acts as a
-/// silent no-op when `/usr/bin/install-info` is absent. Individual malformed
-/// info files are non-fatal, existing `dir<ext>` indices are backed up to
-/// `dir<ext>.old` (restored if no new `dir` is produced, then cleaned up), and
-/// directories containing `.keepinfodir*` or lacking write permission are
-/// skipped.
+/// silent no-op when `install-info` is absent. Resolves `install-info` via
+/// `<eroot>/usr/bin/install-info`, `PATH`, and `/usr/bin/install-info`.
+/// Individual malformed info files are non-fatal, existing `dir<ext>` indices
+/// are backed up to `dir<ext>.old` (restored if no new `dir` is produced, then
+/// cleaned up), and directories containing `.keepinfodir*` or lacking write
+/// permission are skipped.
 pub fn regen_info_dirs(eroot: &Path, info_dirs: &[&str]) {
-    regen_info_dirs_with(eroot, info_dirs, Path::new(INSTALL_INFO_BIN));
+    if let Some(bin) = resolve_install_info_bin(eroot) {
+        regen_info_dirs_with(eroot, info_dirs, &bin);
+    }
+}
+
+fn resolve_install_info_bin(eroot: &Path) -> Option<PathBuf> {
+    let eroot_bin = eroot.join("usr/bin/install-info");
+    if eroot_bin.is_file() {
+        return Some(eroot_bin);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("install-info");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let fallback = PathBuf::from(INSTALL_INFO_BIN);
+    fallback.is_file().then_some(fallback)
 }
 
 fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
@@ -503,8 +668,12 @@ fn write_world_atomic(
     bytes: &[u8],
     existing_perms: Option<Permissions>,
 ) -> Result<(), MergeError> {
-    let parent = world_path.parent().unwrap_or_else(|| Path::new("."));
-    let name = world_path
+    // Match Portage `atomic_ofstream(..., follow_links=True)`: if `world` or
+    // `world_sets` is a symlink, atomically replace the symlink's resolved
+    // target instead of unlinking/replacing the symlink itself.
+    let target_path = resolve_follow_symlink_target(world_path);
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let name = target_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("world");
@@ -529,15 +698,35 @@ fn write_world_atomic(
         }
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, world_path)?;
+        fs::rename(&tmp, &target_path)?;
         fsync_dir(parent)?;
         Ok(())
     })();
     if let Err(source) = res {
         let _ = fs::remove_file(&tmp);
-        return Err(io_err(world_path, source));
+        return Err(io_err(&target_path, source));
     }
     Ok(())
+}
+
+fn resolve_follow_symlink_target(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Ok(link) = fs::read_link(&cur) else {
+                    break;
+                };
+                cur = if link.is_absolute() {
+                    link
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(link)
+                };
+            }
+            _ => break,
+        }
+    }
+    cur
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> MergeError {

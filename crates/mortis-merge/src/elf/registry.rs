@@ -58,7 +58,7 @@ impl PreservedLibRegistry {
             path: parent.to_path_buf(),
             source,
         })?;
-        let guard = LockGuard::acquire(registry_path)?;
+        let guard = LockGuard::acquire_direct(registry_path)?;
         let reg = Self::load_unlocked(root, registry_path)?;
         Ok((reg, guard))
     }
@@ -170,7 +170,7 @@ impl PreservedLibRegistry {
             path: parent.to_path_buf(),
             source,
         })?;
-        let _guard = LockGuard::acquire(registry_path)?;
+        let _guard = LockGuard::acquire_direct(registry_path)?;
         self.store_unlocked(registry_path)
     }
 
@@ -352,7 +352,7 @@ fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, Merge
     if !path.parent().is_some_and(Path::is_dir) {
         return Ok(None);
     }
-    match LockGuard::acquire(path) {
+    match LockGuard::acquire_direct(path) {
         Ok(guard) => Ok(Some(guard)),
         Err(StoreError::Io { source, .. })
             if matches!(

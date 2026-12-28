@@ -104,10 +104,23 @@ impl OwnerAliases {
         }
     }
 
-    fn expand_path_aliases(&self, abs_path: &str, out: &mut HashSet<String>) {
+    fn expand_path_aliases(&self, abs_path: &str, eprefix: &str, out: &mut HashSet<String>) {
         out.insert(abs_path.to_owned());
+        let ep_clean = eprefix.trim_matches('/');
+        let (prefix_str, rel_body) = if !ep_clean.is_empty() {
+            let trimmed = abs_path.trim_start_matches('/');
+            if let Some(rest) = trimmed.strip_prefix(ep_clean)
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                (format!("/{ep_clean}"), rest)
+            } else {
+                (String::new(), abs_path)
+            }
+        } else {
+            (String::new(), abs_path)
+        };
 
-        let mut segs = abs_path.split('/').filter(|s| !s.is_empty());
+        let mut segs = rel_body.split('/').filter(|s| !s.is_empty());
         let Some(first) = segs.next() else {
             return;
         };
@@ -120,7 +133,7 @@ impl OwnerAliases {
             return;
         }
 
-        let tail: Vec<&str> = abs_path
+        let tail: Vec<&str> = rel_body
             .split('/')
             .filter(|s| !s.is_empty())
             .skip(consumed)
@@ -129,7 +142,7 @@ impl OwnerAliases {
             if (mask & (1u16 << alt_idx)) == 0 {
                 continue;
             }
-            let mut alt = String::new();
+            let mut alt = prefix_str.clone();
             for seg in *alt_prefix {
                 alt.push('/');
                 alt.push_str(seg);
@@ -152,12 +165,16 @@ pub enum ContentsKind {
     Obj,
     /// Symbolic link (`sym <path> -> <target> <mtime>`).
     Sym,
+    /// Named pipe / FIFO (`fif <path>`).
+    Fif,
+    /// Block or character device node (`dev <path>`).
+    Dev,
 }
 
 /// One parsed line from `/var/db/pkg/<cat>/<pf>/CONTENTS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentsEntry {
-    /// Entry kind (`dir`, `obj`, or `sym`).
+    /// Entry kind (`dir`, `obj`, `sym`, `fif`, or `dev`).
     pub kind: ContentsKind,
     /// Absolute image path (starting with `/`).
     pub path: String,
@@ -197,6 +214,32 @@ pub fn parse_contents_line(line: &str) -> Option<ContentsEntry> {
         }
         return Some(ContentsEntry {
             kind: ContentsKind::Dir,
+            path: path.to_owned(),
+            md5: None,
+            target: None,
+            mtime: None,
+        });
+    }
+
+    if let Some(path) = line.strip_prefix("fif ") {
+        if path.is_empty() {
+            return None;
+        }
+        return Some(ContentsEntry {
+            kind: ContentsKind::Fif,
+            path: path.to_owned(),
+            md5: None,
+            target: None,
+            mtime: None,
+        });
+    }
+
+    if let Some(path) = line.strip_prefix("dev ") {
+        if path.is_empty() {
+            return None;
+        }
+        return Some(ContentsEntry {
+            kind: ContentsKind::Dev,
             path: path.to_owned(),
             md5: None,
             target: None,
@@ -276,11 +319,26 @@ pub fn find_file_owners(
     root: &Path,
     queries: &[String],
 ) -> Result<Vec<(String, Vec<FileOwnerMatch>)>, StoreError> {
+    find_file_owners_in_eroot(root, root, queries)
+}
+
+/// Prefix-aware [`find_file_owners`] separating `root` (`ROOT`, where
+/// `CONTENTS` paths are rooted) from `eroot` (`EROOT = ROOT + EPREFIX`, where
+/// `var/db/pkg` lives).
+///
+/// Handles both standard `ROOT=/` + `EPREFIX=/opt/gentoo` and cross-root
+/// `ROOT=/mnt/sys` + `EPREFIX=/opt/gentoo` layouts without stripping `EPREFIX`
+/// from queried paths or breaking merged-usr alias expansion inside `EROOT`.
+pub fn find_file_owners_in_eroot(
+    root: &Path,
+    eroot: &Path,
+    queries: &[String],
+) -> Result<Vec<(String, Vec<FileOwnerMatch>)>, StoreError> {
     if queries.is_empty() {
         return Ok(Vec::new());
     }
 
-    let vdb_root = join_under(root, "var/db/pkg");
+    let vdb_root = join_under(eroot, "var/db/pkg");
     let categories = match fs::read_dir(&vdb_root) {
         Ok(rd) => {
             let mut cats: Vec<(String, PathBuf)> = rd
@@ -305,7 +363,7 @@ pub fn find_file_owners(
         }
     };
 
-    let matcher = QueryMatcher::compile(root, queries);
+    let matcher = QueryMatcher::compile(root, eroot, queries);
     if matcher.is_empty() || categories.is_empty() {
         return Ok(queries.iter().map(|q| (q.clone(), Vec::new())).collect());
     }
@@ -379,8 +437,9 @@ struct QueryMatcher {
 }
 
 impl QueryMatcher {
-    fn compile(root: &Path, queries: &[String]) -> Self {
-        let aliases = OwnerAliases::detect(root);
+    fn compile(root: &Path, eroot: &Path, queries: &[String]) -> Self {
+        let aliases = OwnerAliases::detect(eroot);
+        let eprefix = derive_eprefix(root, eroot);
         let root_norms = normalized_root_prefixes(root);
         let cwd = std::env::current_dir().ok();
 
@@ -396,7 +455,8 @@ impl QueryMatcher {
                 continue;
             }
 
-            let expanded = expand_path_query(root, raw, &root_norms, cwd.as_deref(), &aliases);
+            let expanded =
+                expand_path_query(root, &eprefix, raw, &root_norms, cwd.as_deref(), &aliases);
             for path in expanded {
                 by_path.entry(path).or_default().push(qi);
             }
@@ -536,8 +596,29 @@ pub(crate) fn extract_contents_path(raw_line: &str) -> Option<&str> {
     None
 }
 
+fn derive_eprefix(root: &Path, eroot: &Path) -> String {
+    let root_norm = normalize_abs_path(root);
+    let eroot_norm = normalize_abs_path(eroot);
+    if eroot_norm == root_norm {
+        return String::new();
+    }
+    let rel = if root_norm == "/" {
+        eroot_norm.trim_start_matches('/')
+    } else if let Some(rest) = eroot_norm.strip_prefix(root_norm.as_str()) {
+        rest.trim_start_matches('/')
+    } else {
+        ""
+    };
+    if rel.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", rel.trim_matches('/'))
+    }
+}
+
 fn expand_path_query(
     root: &Path,
+    eprefix: &str,
     raw: &str,
     root_norms: &[String],
     cwd: Option<&Path>,
@@ -563,8 +644,30 @@ fn expand_path_query(
             {
                 seeds.insert(c_stripped);
             }
+            // When called via single-arg `find_file_owners(&eroot, ...)` on a
+            // host-Prefix setup (`ROOT=/`, `EPREFIX=<eroot>`), `CONTENTS` paths
+            // carry the prefix verbatim, so keep the unstripped absolute form too.
+            if eprefix.is_empty() {
+                seeds.insert(norm_q.clone());
+                if let Ok(canon) = fs::canonicalize(q_path) {
+                    seeds.insert(normalize_abs_path(&canon));
+                }
+            }
         } else {
-            add_image_path(&mut seeds, norm_q);
+            add_image_path(&mut seeds, norm_q.clone());
+            if !eprefix.is_empty()
+                && norm_q != eprefix
+                && !norm_q
+                    .strip_prefix(eprefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                let prefixed = if norm_q == "/" {
+                    eprefix.to_owned()
+                } else {
+                    format!("{eprefix}{norm_q}")
+                };
+                add_image_path(&mut seeds, prefixed);
+            }
         }
     } else {
         // Relative path containing `/`: first check relative to `cwd` if it
@@ -574,6 +677,9 @@ fn expand_path_query(
             let norm_joined = normalize_abs_path(&joined);
             if !is_host_root && let Some(stripped) = strip_root_prefix(&norm_joined, root_norms) {
                 add_image_path(&mut seeds, stripped);
+                if eprefix.is_empty() {
+                    seeds.insert(norm_joined);
+                }
             } else if fs::symlink_metadata(&joined).is_ok() {
                 if is_host_root {
                     seeds.insert(norm_joined);
@@ -594,13 +700,35 @@ fn expand_path_query(
         // Fallback for image-relative queries such as `./usr/bin/foo` or
         // `usr/bin/../bin/foo` queried against a synthetic or chroot `root`.
         if seeds.is_empty() {
-            add_image_path(&mut seeds, normalize_str_abs(raw));
+            let norm_rel = normalize_str_abs(raw);
+            add_image_path(&mut seeds, norm_rel.clone());
+            if !eprefix.is_empty()
+                && !norm_rel
+                    .strip_prefix(eprefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                let prefixed = if norm_rel == "/" {
+                    eprefix.to_owned()
+                } else {
+                    format!("{eprefix}{norm_rel}")
+                };
+                add_image_path(&mut seeds, prefixed);
+            }
         }
     }
 
+    // For single-arg `find_file_owners(&eroot, ...)` on host-Prefix, detect
+    // any leading `root` prefix as an effective `eprefix` for alias expansion.
+    let alias_eprefix = if !eprefix.is_empty() {
+        eprefix.to_owned()
+    } else if !is_host_root {
+        root_norms.first().cloned().unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut expanded = HashSet::with_capacity(seeds.len() * 2);
     for seed in seeds {
-        aliases.expand_path_aliases(&seed, &mut expanded);
+        aliases.expand_path_aliases(&seed, &alias_eprefix, &mut expanded);
     }
     expanded
 }

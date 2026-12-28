@@ -19,10 +19,108 @@ use mortis_pms::{
 use crate::StoreError;
 use crate::config::join_under;
 
-pub use owners::vdb_packages_owning;
+pub use owners::{vdb_packages_owning, vdb_packages_owning_in_eroot};
 
 const METADATA_FORMAT_1: &str = "#format=1";
 const DIR_MTIME_PREFIX: &str = "#dir_mtime=";
+
+/// Exact 23 metadata keys consolidated into Portage 3.0.83 `#format=1`
+/// `metadata` (`portage/dbapi/vartree.py` `_METADATA_FILE_FIELDS`, ASCII-sorted).
+pub const VDB_CONSOLIDATED_FIELDS: [&str; 23] = [
+    "BDEPEND",
+    "BUILD_ID",
+    "BUILD_TIME",
+    "CHOST",
+    "COUNTER",
+    "DEFINED_PHASES",
+    "DEPEND",
+    "DESCRIPTION",
+    "EAPI",
+    "HOMEPAGE",
+    "IDEPEND",
+    "IUSE",
+    "KEYWORDS",
+    "LICENSE",
+    "PDEPEND",
+    "PROPERTIES",
+    "PROVIDES",
+    "RDEPEND",
+    "REQUIRES",
+    "RESTRICT",
+    "SLOT",
+    "USE",
+    "repository",
+];
+
+/// Reads all consolidated VDB metadata fields from `pkg_dir`, honoring Portage
+/// 3.0.83 `#format=1` consolidated `metadata` (verified against `pkg_dir`'s
+/// `#dir_mtime=`) with automatic fallback to individual per-field files.
+pub fn read_vdb_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
+    if let Ok(st) = fs::metadata(pkg_dir)
+        && let Some(fields) =
+            read_consolidated_metadata(&pkg_dir.join("metadata"), dir_mtime_ns(&st))
+    {
+        return fields;
+    }
+    read_individual_fields(pkg_dir)
+}
+
+/// Reads a single VDB metadata field `key` from `pkg_dir`, checking fresh
+/// `#format=1` consolidated `metadata` first and falling back to the
+/// individual `pkg_dir/<key>` file (which also handles non-consolidated files
+/// like `SIZE`, `BINPKGMD5`, `PF`, `CATEGORY`, `IUSE_EFFECTIVE`).
+pub fn read_vdb_field(pkg_dir: &Path, key: &str) -> Option<String> {
+    if let Ok(st) = fs::metadata(pkg_dir) {
+        let mtime_ns = dir_mtime_ns(&st);
+        let mut found: Option<String> = None;
+        if parse_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns, |k, v| {
+            if k == key {
+                found = Some(v.trim().to_owned());
+            }
+        }) {
+            if let Some(val) = found.filter(|s| !s.is_empty()) {
+                return Some(val);
+            }
+            if VDB_CONSOLIDATED_FIELDS.contains(&key) {
+                // Fresh consolidated metadata is authoritative for the 23
+                // consolidated keys; still allow individual file if present
+                // (e.g. written during staging before final consolidation).
+                return read_opt_trimmed(&pkg_dir.join(key)).filter(|s| !s.is_empty());
+            }
+        }
+    }
+    read_opt_trimmed(&pkg_dir.join(key)).filter(|s| !s.is_empty())
+}
+
+/// Reads all `key=value` fields from an existing `#format=1` `metadata` file
+/// without requiring `#dir_mtime=` to match `pkg_dir`'s current mtime.
+///
+/// Used when re-stamping a consolidated-only (`delete_individual=True`) VDB
+/// directory right after mutating `CONTENTS` / `NEEDED.ELF.2` or running
+/// `pkg_postinst` (which updates `pkg_dir`'s mtime), so consolidated fields are
+/// preserved before overlaying any individual per-field files present on disk.
+pub fn read_vdb_consolidated_seed(pkg_dir: &Path) -> BTreeMap<String, String> {
+    let mut fields = BTreeMap::new();
+    let Ok(bytes) = fs::read(pkg_dir.join("metadata")) else {
+        return fields;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut format_ok = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('#') {
+            if line == METADATA_FORMAT_1 {
+                format_ok = true;
+            } else if rest.starts_with("format=") {
+                return BTreeMap::new();
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            fields.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    if format_ok { fields } else { BTreeMap::new() }
+}
 
 /// One installed package entry from `/var/db/pkg/<cat>/<pf>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,30 +642,8 @@ fn read_consolidated_metadata(path: &Path, dir_mtime_ns: i128) -> Option<BTreeMa
 }
 
 fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
-    const KEYS: [&str; 20] = [
-        "EAPI",
-        "SLOT",
-        "repository",
-        "DEPEND",
-        "RDEPEND",
-        "BDEPEND",
-        "IDEPEND",
-        "PDEPEND",
-        "LICENSE",
-        "DESCRIPTION",
-        "HOMEPAGE",
-        "KEYWORDS",
-        "USE",
-        "IUSE",
-        "COUNTER",
-        "BUILD_TIME",
-        "BUILD_ID",
-        "DEFINED_PHASES",
-        "RESTRICT",
-        "PROPERTIES",
-    ];
     let mut map = BTreeMap::new();
-    for key in KEYS {
+    for key in VDB_CONSOLIDATED_FIELDS {
         if let Some(v) = read_opt_trimmed(&pkg_dir.join(key)) {
             map.insert(key.to_owned(), v);
         }

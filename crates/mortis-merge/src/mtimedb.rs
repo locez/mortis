@@ -29,9 +29,16 @@ const PRESERVED_KEYS: [&str; 5] = ["info", "ldpath", "starttime", "updates", "ve
 /// Monotonic suffix so sibling atomic temp files never collide within a process.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Preserved Portage `["installed", root, cpv, action]` tuple paired with its
-/// original index inside `resume["mergelist"]`.
+/// Preserved Portage `["installed", root, cpv, action]` or cross-root
+/// foreign-root 4-tuple paired with its original index inside
+/// `resume["mergelist"]`.
 type IndexedInstalledTuple = (usize, [String; 4]);
+
+type DecodedResume = (
+    ResumeList,
+    Vec<IndexedInstalledTuple>,
+    BTreeMap<String, Value>,
+);
 
 /// Package source kind recorded in a Portage `mtimedb` resume `mergelist`
 /// 4-tuple (`[pkg_type, root, cpv, action]`).
@@ -119,18 +126,21 @@ pub struct ResumeList {
 impl ResumeList {
     /// Validates and decodes a Portage resume dict against `expected_eroot`
     /// (normalized with trailing `/`), matching `_emerge/actions.py`.
-    /// Also extracts any Portage `["installed", root, cpv, action]` tuples
-    /// (such as blocker `"uninstall"` entries) with their relative position so
-    /// [`MtimeDb`] preserves them verbatim across load/save round-trips.
+    /// Preserves Portage `["installed", root, cpv, action]` tuples, foreign-root
+    /// 4-tuples in mixed cross-root waves (e.g. host `"/"` `BDEPEND` entries
+    /// alongside target `expected_eroot` entries), and unknown sub-keys inside
+    /// `resume`/`resume_backup` verbatim across load/save round-trips.
     fn from_json_value(
         value: &Value,
         expected_eroot: &str,
-    ) -> Option<(Self, Vec<IndexedInstalledTuple>)> {
+        allowed_roots: &[String],
+    ) -> Option<DecodedResume> {
         let obj = value.as_object()?;
 
         let raw_mergelist = obj.get("mergelist")?.as_array()?;
         let mut mergelist = Vec::with_capacity(raw_mergelist.len());
-        let mut installed_entries = Vec::new();
+        let mut preserved_tuples = Vec::new();
+        let mut saw_expected_root = false;
         for item in raw_mergelist {
             let Some(tuple) = item.as_array() else {
                 continue;
@@ -138,12 +148,7 @@ impl ResumeList {
             if tuple.len() != 4 {
                 continue;
             }
-            // Matching Portage `_emerge/actions.py`: if any 4-tuple targets a
-            // different (or non-string) EROOT, the entire list is stale.
             let pkg_root = tuple[1].as_str()?;
-            if pkg_root != expected_eroot {
-                return None;
-            }
             let (Some(raw_type), Some(cpv), Some(action)) =
                 (tuple[0].as_str(), tuple[2].as_str(), tuple[3].as_str())
             else {
@@ -152,8 +157,30 @@ impl ResumeList {
             if cpv.is_empty() || action.is_empty() {
                 continue;
             }
+            if pkg_root != expected_eroot {
+                // Match Portage `_emerge/actions.py:504`: allow cross-root
+                // `trees` entries (such as running host `"/"` BDEPEND entries
+                // or explicit `allowed_roots`) while rejecting unrelated stale
+                // roots (e.g. `"/other/root/"`).
+                let is_allowed_foreign =
+                    pkg_root == "/" || allowed_roots.iter().any(|r| r == pkg_root);
+                if !is_allowed_foreign {
+                    return None;
+                }
+                preserved_tuples.push((
+                    mergelist.len(),
+                    [
+                        raw_type.to_owned(),
+                        pkg_root.to_owned(),
+                        cpv.to_owned(),
+                        action.to_owned(),
+                    ],
+                ));
+                continue;
+            }
+            saw_expected_root = true;
             if raw_type == "installed" {
-                installed_entries.push((
+                preserved_tuples.push((
                     mergelist.len(),
                     [
                         raw_type.to_owned(),
@@ -174,7 +201,7 @@ impl ResumeList {
                 action: action.to_owned(),
             });
         }
-        if mergelist.is_empty() && installed_entries.is_empty() {
+        if !saw_expected_root || (mergelist.is_empty() && preserved_tuples.is_empty()) {
             return None;
         }
 
@@ -208,6 +235,13 @@ impl ResumeList {
             Some(_) => return None,
         };
 
+        let mut extra = BTreeMap::new();
+        for (k, v) in obj {
+            if !matches!(k.as_str(), "binpkgs" | "favorites" | "mergelist" | "myopts") {
+                extra.insert(k.clone(), v.clone());
+            }
+        }
+
         Some((
             Self {
                 mergelist,
@@ -215,14 +249,22 @@ impl ResumeList {
                 myopts,
                 binpkgs,
             },
-            installed_entries,
+            preserved_tuples,
+            extra,
         ))
     }
 
     /// Serializes this resume list to a Portage-compatible JSON object,
-    /// re-interleaving any preserved `["installed", root, cpv, action]` tuples.
-    fn to_json_value(&self, installed_entries: &[IndexedInstalledTuple]) -> Value {
+    /// re-interleaving any preserved tuples and unknown sub-keys.
+    fn to_json_value(
+        &self,
+        installed_entries: &[IndexedInstalledTuple],
+        extra: &BTreeMap<String, Value>,
+    ) -> Value {
         let mut map = Map::new();
+        for (k, v) in extra {
+            map.insert(k.clone(), v.clone());
+        }
         if let Some(ref binpkgs) = self.binpkgs {
             map.insert("binpkgs".to_owned(), Value::Array(binpkgs.clone()));
         }
@@ -277,24 +319,34 @@ pub struct MtimeDb {
     /// Preserved Portage top-level metadata keys (`info`, `ldpath`,
     /// `starttime`, `updates`, `version`).
     pub preserved: BTreeMap<String, Value>,
+    /// Unknown top-level JSON keys written by newer Portage versions, preserved
+    /// verbatim across load/save round-trips.
+    pub extra: BTreeMap<String, Value>,
     /// Active resume list (`mtimedb["resume"]`).
     pub resume: Option<ResumeList>,
     /// Previous resume list backup (`mtimedb["resume_backup"]`).
     pub resume_backup: Option<ResumeList>,
-    /// Preserved Portage `["installed", root, cpv, action]` tuples for `resume`.
+    /// Preserved Portage `["installed", ...]` and foreign-root tuples for `resume`.
     resume_installed: Vec<IndexedInstalledTuple>,
-    /// Preserved Portage `["installed", root, cpv, action]` tuples for `resume_backup`.
+    /// Preserved Portage `["installed", ...]` and foreign-root tuples for `resume_backup`.
     resume_backup_installed: Vec<IndexedInstalledTuple>,
+    /// Unknown JSON sub-keys inside `mtimedb["resume"]`.
+    resume_extra: BTreeMap<String, Value>,
+    /// Unknown JSON sub-keys inside `mtimedb["resume_backup"]`.
+    resume_backup_extra: BTreeMap<String, Value>,
 }
 
 impl Default for MtimeDb {
     fn default() -> Self {
         Self {
             preserved: default_preserved_keys(),
+            extra: BTreeMap::new(),
             resume: None,
             resume_backup: None,
             resume_installed: Vec::new(),
             resume_backup_installed: Vec::new(),
+            resume_extra: BTreeMap::new(),
+            resume_backup_extra: BTreeMap::new(),
         }
     }
 }
@@ -344,11 +396,24 @@ impl MtimeDb {
     /// Loads `<eroot>/var/cache/edb/mtimedb`, returning Portage defaults when
     /// the file is missing or contains corrupt JSON.
     ///
-    /// Both `resume` and `resume_backup` are validated against `eroot`,
-    /// dropping stale lists whose `pkg_root` differs from
-    /// [`Self::normalize_root_str`].
+    /// Both `resume` and `resume_backup` are validated against `eroot` (plus
+    /// running host `"/"` in mixed cross-root waves), dropping stale lists
+    /// targeting unrelated roots.
     pub fn load(eroot: &Path) -> Result<Self, StoreError> {
         Self::load_lenient(eroot).map(|(db, _)| db)
+    }
+
+    /// Like [`Self::load`], allowing additional cross-root `BROOT` / `EROOT`
+    /// paths in `allowed_roots` (matching Portage `_emerge/actions.py:504`
+    /// `pkg_root in trees`).
+    pub fn load_for_roots(eroot: &Path, allowed_roots: &[&Path]) -> Result<Self, StoreError> {
+        let path = Self::path_for(eroot);
+        let _lock = acquire_best_effort_read_lock(&path)?;
+        let extra_roots: Vec<String> = allowed_roots
+            .iter()
+            .map(|p| Self::normalize_root_str(p))
+            .collect();
+        Self::load_lenient_unlocked(eroot, &extra_roots).map(|(db, _)| db)
     }
 
     /// Like [`Self::load`], additionally returning a human-readable warning
@@ -356,10 +421,13 @@ impl MtimeDb {
     pub fn load_lenient(eroot: &Path) -> Result<(Self, Option<String>), StoreError> {
         let path = Self::path_for(eroot);
         let _lock = acquire_best_effort_read_lock(&path)?;
-        Self::load_lenient_unlocked(eroot)
+        Self::load_lenient_unlocked(eroot, &[])
     }
 
-    fn load_lenient_unlocked(eroot: &Path) -> Result<(Self, Option<String>), StoreError> {
+    fn load_lenient_unlocked(
+        eroot: &Path,
+        allowed_roots: &[String],
+    ) -> Result<(Self, Option<String>), StoreError> {
         let path = Self::path_for(eroot);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -409,7 +477,8 @@ impl MtimeDb {
         };
 
         // Match Portage `MtimeDB._load` legacy key migration (`old` -> `updates`,
-        // drop `cur` and any unknown top-level keys).
+        // drop deprecated `cur`). Preserve any other unknown top-level keys in
+        // `extra` so future Portage fields round-trip losslessly.
         if let Some(old) = obj.remove("old") {
             obj.insert("updates".to_owned(), old);
         }
@@ -423,28 +492,35 @@ impl MtimeDb {
         }
 
         let expected_eroot = Self::normalize_root_str(eroot);
-        let (resume, resume_installed) = match obj
-            .get("resume")
-            .and_then(|val| ResumeList::from_json_value(val, &expected_eroot))
+        let raw_resume = obj.remove("resume");
+        let raw_resume_backup = obj.remove("resume_backup");
+        let extra: BTreeMap<String, Value> = obj.into_iter().collect();
+
+        let (resume, resume_installed, resume_extra) = match raw_resume
+            .as_ref()
+            .and_then(|val| ResumeList::from_json_value(val, &expected_eroot, allowed_roots))
         {
-            Some((r, inst)) => (Some(r), inst),
-            None => (None, Vec::new()),
+            Some((r, inst, ex)) => (Some(r), inst, ex),
+            None => (None, Vec::new(), BTreeMap::new()),
         };
-        let (resume_backup, resume_backup_installed) = match obj
-            .get("resume_backup")
-            .and_then(|val| ResumeList::from_json_value(val, &expected_eroot))
+        let (resume_backup, resume_backup_installed, resume_backup_extra) = match raw_resume_backup
+            .as_ref()
+            .and_then(|val| ResumeList::from_json_value(val, &expected_eroot, allowed_roots))
         {
-            Some((r, inst)) => (Some(r), inst),
-            None => (None, Vec::new()),
+            Some((r, inst, ex)) => (Some(r), inst, ex),
+            None => (None, Vec::new(), BTreeMap::new()),
         };
 
         Ok((
             Self {
                 preserved,
+                extra,
                 resume,
                 resume_backup,
                 resume_installed,
                 resume_backup_installed,
+                resume_extra,
+                resume_backup_extra,
             },
             None,
         ))
@@ -479,7 +555,7 @@ impl MtimeDb {
             source,
         })?;
         let _lock = acquire_write_lock(&path)?;
-        let (mut db, _) = Self::load_lenient_unlocked(eroot)?;
+        let (mut db, _) = Self::load_lenient_unlocked(eroot, &[])?;
         let res = f(&mut db);
         db.save_unlocked(&path)?;
         Ok(res)
@@ -499,15 +575,22 @@ impl MtimeDb {
             .collect()
     }
 
-    /// Rotates any existing non-empty `resume` into `resume_backup`, then sets
-    /// `resume = Some(list)` when `list.mergelist` is non-empty.
+    /// Rotates any existing multi-entry `resume` (`len(mergelist) > 1`,
+    /// matching Portage `_emerge/actions.py:902`) into `resume_backup` so a
+    /// single-package wave never clobbers a prior `resume_backup` (when no
+    /// `resume_backup` exists yet, preserves a single-entry prior list rather
+    /// than discarding it), then sets `resume = Some(list)` when
+    /// `list.mergelist` is non-empty.
     pub fn begin_resume(&mut self, list: ResumeList) {
         let prev_installed = std::mem::take(&mut self.resume_installed);
-        if let Some(prev) = self.resume.take()
-            && (!prev.mergelist.is_empty() || !prev_installed.is_empty())
-        {
-            self.resume_backup = Some(prev);
-            self.resume_backup_installed = prev_installed;
+        let prev_extra = std::mem::take(&mut self.resume_extra);
+        if let Some(prev) = self.resume.take() {
+            let prev_len = prev.mergelist.len() + prev_installed.len();
+            if prev_len > 1 || (self.resume_backup.is_none() && prev_len > 0) {
+                self.resume_backup = Some(prev);
+                self.resume_backup_installed = prev_installed;
+                self.resume_backup_extra = prev_extra;
+            }
         }
         if !list.mergelist.is_empty() {
             self.resume = Some(list);
@@ -560,23 +643,46 @@ impl MtimeDb {
             return false;
         };
         let failed_set: HashSet<&str> = failed_cpvs.iter().map(String::as_str).collect();
-        let mut failed = Vec::new();
-        let mut rest = Vec::new();
-        for entry in &resume.mergelist {
+        let orig_len = resume.mergelist.len();
+        let mut failed_indices = Vec::new();
+        let mut rest_indices = Vec::new();
+        for (idx, entry) in resume.mergelist.iter().enumerate() {
             if failed_set.contains(entry.cpv.as_str()) {
-                failed.push(entry.clone());
+                failed_indices.push(idx);
             } else {
-                rest.push(entry.clone());
+                rest_indices.push(idx);
             }
         }
-        if failed.is_empty() {
+        if failed_indices.is_empty() {
             return false;
         }
-        failed.extend(rest);
-        if failed == resume.mergelist {
+        let mut new_order = failed_indices;
+        new_order.extend(rest_indices);
+        if new_order
+            .iter()
+            .enumerate()
+            .all(|(new_i, &old_i)| new_i == old_i)
+        {
             return false;
         }
-        resume.mergelist = failed;
+
+        let mut old_to_new = vec![0usize; orig_len];
+        for (new_i, &old_i) in new_order.iter().enumerate() {
+            old_to_new[old_i] = new_i;
+        }
+        resume.mergelist = new_order
+            .into_iter()
+            .map(|old_i| resume.mergelist[old_i].clone())
+            .collect();
+
+        if !self.resume_installed.is_empty() {
+            for (slot, _) in &mut self.resume_installed {
+                if *slot < orig_len {
+                    *slot = old_to_new[*slot];
+                }
+            }
+            self.resume_installed.sort_by_key(|(slot, _)| *slot);
+        }
         true
     }
 
@@ -597,6 +703,7 @@ impl MtimeDb {
         {
             self.resume = Some(backup);
             self.resume_installed = std::mem::take(&mut self.resume_backup_installed);
+            self.resume_extra = std::mem::take(&mut self.resume_backup_extra);
             return true;
         }
         false
@@ -632,6 +739,9 @@ impl MtimeDb {
 
     fn to_pretty_json_bytes(&self) -> Result<Vec<u8>, StoreError> {
         let mut root = default_preserved_keys();
+        for (k, v) in &self.extra {
+            root.insert(k.clone(), v.clone());
+        }
         for key in PRESERVED_KEYS {
             if let Some(val) = self.preserved.get(key) {
                 root.insert(key.to_owned(), val.clone());
@@ -640,13 +750,14 @@ impl MtimeDb {
         if let Some(ref resume) = self.resume {
             root.insert(
                 "resume".to_owned(),
-                resume.to_json_value(&self.resume_installed),
+                resume.to_json_value(&self.resume_installed, &self.resume_extra),
             );
         }
         if let Some(ref resume_backup) = self.resume_backup {
             root.insert(
                 "resume_backup".to_owned(),
-                resume_backup.to_json_value(&self.resume_backup_installed),
+                resume_backup
+                    .to_json_value(&self.resume_backup_installed, &self.resume_backup_extra),
             );
         }
 

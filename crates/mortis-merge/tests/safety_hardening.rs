@@ -209,10 +209,16 @@ fn unmerge_enforces_md5_sym_and_type_checks_outside_config_protect() {
 
     let rep = eng.unmerge("app-misc/tools-1.0", "test").unwrap();
 
-    // Clean entries are removed.
+    // Clean regular file is removed; Portage (`vartree.py:3153-3159`) preserves
+    // live FIFOs during normal unmerge unless `FEATURES=unmerge-orphans` is set.
     assert!(!cfg.root.join("usr/bin/unmodified").exists());
-    assert!(!cfg.root.join("usr/lib/fifo-clean").exists());
-    assert_eq!(rep.removed_files, 2);
+    assert!(
+        fs::symlink_metadata(cfg.root.join("usr/lib/fifo-clean"))
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+    assert_eq!(rep.removed_files, 1);
 
     // Every modified / type-changed entry outside CONFIG_PROTECT MUST survive!
     assert_eq!(
@@ -231,7 +237,7 @@ fn unmerge_enforces_md5_sym_and_type_checks_outside_config_protect() {
         fs::read(cfg.root.join("usr/lib/fifo-changed")).unwrap(),
         b"now-a-file"
     );
-    assert_eq!(rep.preserved_files.len(), 4);
+    assert_eq!(rep.preserved_files.len(), 5);
 }
 
 #[test]
@@ -483,7 +489,7 @@ fn unmerge_orphans_respects_config_protect_and_eprefix_omits_prefix_ancestors_in
     let mut cfg = make_cfg(&tmp.0);
     cfg.eroot = cfg.root.join("opt/pfx");
     cfg.vdb_dir = cfg.eroot.join("var/db/pkg");
-    cfg.config_protect = vec!["/opt/pfx/etc".into()];
+    cfg.config_protect = vec!["/etc".into()];
     cfg.features.unmerge_orphans = true;
     let eng = MergeEngine::new(&cfg, &NoopLifecycleHook);
 
