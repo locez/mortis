@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -214,7 +215,7 @@ def _normalize_vis(v: str) -> str:
     return v
 
 
-def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
+def run_tree_parity_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str]:
     print("=== Tier 4: Multi-Profile UseEvaluator & Visibility Parity (vs Portage 3.0.83) ===")
     repo_root = Path("/var/db/repos/gentoo")
     if not (repo_root / "metadata/md5-cache").is_dir():
@@ -236,11 +237,16 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
     empty_root = base / "empty_root"
     (empty_root / "var/db/pkg").mkdir(parents=True, exist_ok=True)
     nonroot = portage_nonroot_env()
-
-    failures = []
+    arch = "arm64" if mach in ("aarch64", "arm64") else "amd64"
+    portage_lock = threading.Lock()
     t_total = time.monotonic()
 
-    for label, prof_dir, extra_conf in profiles:
+    def _run_profile(
+        label: str,
+        prof_dir: Path,
+        extra_conf: str,
+        mortis_pool: concurrent.futures.ThreadPoolExecutor | None,
+    ) -> tuple[list[str], list[str]]:
         t0 = time.monotonic()
         cfg = base / f"cfg_{label}"
         (cfg / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
@@ -256,7 +262,10 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         gdir.mkdir(parents=True, exist_ok=True)
         os.symlink("/usr/share/portage/config/make.globals", gdir / "make.globals")
 
-        portage_data, profile_iuse_eff, profile_implicit_enabled, probe_sentinels, probe_all_enabled = _portage_eval_profile(cfg, empty_root, cpns)
+        with portage_lock:
+            portage_data, profile_iuse_eff, profile_implicit_enabled, probe_sentinels, probe_all_enabled = (
+                _portage_eval_profile(cfg, empty_root, cpns)
+            )
 
         env = {**os.environ, **nonroot}
         for k in ("USE", "ACCEPT_KEYWORDS", "ACCEPT_LICENSE", "ABI_X86", "VIDEO_CARDS", "CPU_FLAGS_X86", "PORTAGE_CONFIGROOT", "ROOT", "EPREFIX", "PORTAGE_OVERRIDE_EPREFIX"):
@@ -268,6 +277,12 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                 env=env, check=False,
             )
             return target, p
+
+        def _map_queries(fn, items):
+            if mortis_pool is None:
+                return [fn(it) for it in items]
+            futs = [mortis_pool.submit(fn, it) for it in items]
+            return [f.result() for f in futs]
 
         def _check_use_doc(cpv: str, doc: dict, pv: dict):
             m_flags = doc.get("use_flags", [])
@@ -288,13 +303,11 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             if m_ma != pv["masked"]:
                 prof_diffs.append(f"{cpv} masked diff: portage={pv['masked']} mortis={m_ma}")
 
-        prof_diffs = []
+        prof_diffs: list[str] = []
         checked_versions = 0
         checked_use = 0
         extra_cpv_targets = []
-        max_workers = min(os.cpu_count() or 4, 8)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-            results = list(ex.map(_query_mortis, cpns))
+        results = _map_queries(_query_mortis, cpns)
 
         for cpn, proc in results:
             if proc.returncode != 0:
@@ -335,8 +348,7 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                 if cpv != chosen_cpv:
                     extra_cpv_targets.append((cpn, cpv))
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-            extra_results = list(ex.map(lambda item: (item[0], item[1], _query_mortis(f"={item[1]}")[1]), extra_cpv_targets))
+        extra_results = _map_queries(lambda item: (item[0], item[1], _query_mortis(f"={item[1]}")[1]), extra_cpv_targets)
         for cpn, cpv, proc in extra_results:
             if proc.returncode != 0:
                 prof_diffs.append(f"{cpv}: mortis show failed rc={proc.returncode}: {proc.stderr.strip()}")
@@ -346,7 +358,6 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
 
         # 3. Verify profile-implicit IUSE_EFFECTIVE flags (default values + exact membership
         #    with sentinel rejection) end-to-end against Portage's settings._iuse_effective.
-        arch = "arm64" if mach in ("aarch64", "arm64") else "amd64"
         probe_repo = base / f"probe_repo_{label}"
         dep_to_flag = _write_iuse_eff_probe_overlay(probe_repo, probe_sentinels, arch)
         probe_cfg = base / f"cfg_probe_{label}"
@@ -366,11 +377,15 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             "--config-root", str(probe_cfg), "--root", str(empty_root),
             "-1", "--dynamic-deps=n", "app-misc/iuse-eff-probe",
         ]
-        for probe_tag, probe_env, expected_flags in (
+        probe_specs = (
             ("default", env, profile_implicit_enabled),
             ("membership", {**env, "USE": " ".join(probe_sentinels)}, probe_all_enabled),
-        ):
-            p_res = run_cmd(probe_cmd, env=probe_env, check=False)
+        )
+        probe_results = _map_queries(
+            lambda item: (item[0], item[2], run_cmd(probe_cmd, env=item[1], check=False)),
+            probe_specs,
+        )
+        for probe_tag, expected_flags, p_res in probe_results:
             if p_res.returncode != 0:
                 prof_diffs.append(f"iuse-eff-probe({probe_tag}) resolve failed rc={p_res.returncode}: {(p_res.stderr or p_res.stdout).strip()[:200]}")
             else:
@@ -382,13 +397,36 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                     prof_diffs.append(f"profile IUSE_EFFECTIVE({probe_tag}) diff: only_portage={only_p} only_mortis={only_m}")
 
         dt = time.monotonic() - t0
+        lines: list[str] = []
         if prof_diffs:
-            print(f"  [FAIL] profile={label} ({checked_versions} versions, {checked_use} USE cards, {len(profile_iuse_eff)} implicit flags, {dt:.2f}s): {len(prof_diffs)} diff(s)")
+            lines.append(f"  [FAIL] profile={label} ({checked_versions} versions, {checked_use} USE cards, {len(profile_iuse_eff)} implicit flags, {dt:.2f}s): {len(prof_diffs)} diff(s)")
             for d in prof_diffs[:10]:
-                print(f"    [DIFF] {d}")
-            failures.extend(f"[{label}] {d}" for d in prof_diffs[:10])
-        else:
-            print(f"  [OK] profile={label}: {checked_versions} versions + {checked_use} USE cards + {len(profile_iuse_eff)} IUSE_EFFECTIVE flags exact match ({dt:.2f}s)")
+                lines.append(f"    [DIFF] {d}")
+            return lines, [f"[{label}] {d}" for d in prof_diffs[:10]]
+        lines.append(f"  [OK] profile={label}: {checked_versions} versions + {checked_use} USE cards + {len(profile_iuse_eff)} IUSE_EFFECTIVE flags exact match ({dt:.2f}s)")
+        return lines, []
+
+    failures: list[str] = []
+    if jobs <= 1 or len(profiles) <= 1:
+        for label, prof_dir, extra_conf in profiles:
+            lines, prof_fails = _run_profile(label, prof_dir, extra_conf, None)
+            for ln in lines:
+                print(ln)
+            failures.extend(prof_fails)
+    else:
+        with (
+            concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as mortis_pool,
+            concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(profiles))) as prof_pool,
+        ):
+            futs = [
+                prof_pool.submit(_run_profile, label, prof_dir, extra_conf, mortis_pool)
+                for label, prof_dir, extra_conf in profiles
+            ]
+            for fut in futs:
+                lines, prof_fails = fut.result()
+                for ln in lines:
+                    print(ln)
+                failures.extend(prof_fails)
 
     print(f"  Multi-profile UseEvaluator parity finished in {time.monotonic() - t_total:.2f}s")
     return failures

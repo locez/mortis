@@ -29,7 +29,7 @@ import tarfile
 import time
 from pathlib import Path
 
-from parity_extra import portage_nonroot_env, run_cmd
+from parity_extra import portage_nonroot_env, run_cmd, run_parallel_buffered
 from parity_sync import _hold_portage_lock_subprocess
 
 
@@ -249,14 +249,17 @@ def run_merge_torture_suite(
     profile_target: Path,
     extra_profile_repos: str,
     helpers: dict,
+    jobs: int = 1,
 ) -> list[str]:
     print("=== Tier 3b: High-Risk mortis-merge Torture Parity (T1-T5, T12-T16) ===")
     is_root = os.geteuid() == 0
     base = workdir / "merge_torture"
     shutil.rmtree(base, ignore_errors=True)
     root_ref, root_nat = base / "root_ref", base / "root_nat"
-    cfg, overlay, pkgdir, tmpdir = base / "cfg", base / "overlay", base / "pkgdir", base / "tmp"
-    for d in (pkgdir, tmpdir, base / "distfiles"):
+    cfg, overlay, pkgdir, tmpdir, tmpdir_t12 = (
+        base / "cfg", base / "overlay", base / "pkgdir", base / "tmp", base / "tmp_t12_t16",
+    )
+    for d in (pkgdir, tmpdir, tmpdir_t12, base / "distfiles"):
         d.mkdir(parents=True, exist_ok=True)
     helpers["init_merged_usr_root"](root_ref)
     helpers["init_merged_usr_root"](root_nat)
@@ -267,7 +270,37 @@ def run_merge_torture_suite(
         f"[torture-ov]\nlocation = {overlay}\npriority = 60\n{extra_profile_repos}"
     )
     _write_cfg(cfg, profile_target, repos_txt, base, pkgdir, tmpdir)
+    nonroot_env = portage_nonroot_env()
 
+    tasks = [
+        lambda: _run_merge_torture_t1_t5(
+            mortis_bin, base, root_ref, root_nat, cfg, pkgdir, tmpdir,
+            profile_target, repos_txt, helpers, is_root, nonroot_env,
+        ),
+        lambda: _run_merge_torture_t12_t16(
+            mortis_bin, base, profile_target, repos_txt, tmpdir_t12, helpers, is_root, nonroot_env
+        ),
+    ]
+    failures: list[str] = []
+    for res in run_parallel_buffered(tasks, min(jobs, 2)):
+        failures.extend(res)
+    return failures
+
+
+def _run_merge_torture_t1_t5(
+    mortis_bin: Path,
+    base: Path,
+    root_ref: Path,
+    root_nat: Path,
+    cfg: Path,
+    pkgdir: Path,
+    tmpdir: Path,
+    profile_target: Path,
+    repos_txt: str,
+    helpers: dict,
+    is_root: bool,
+    nonroot_env: dict,
+) -> list[str]:
     xattr_ok = _fs_supports_user_xattr(base)
     xattr_v1 = {"user.mortis_parity": b"alpha-v1"} if xattr_ok else None
     xattr_v2 = {"user.mortis_parity": b"alpha-v2"} if xattr_ok else None
@@ -437,7 +470,6 @@ def run_merge_torture_suite(
     ]
     helpers["write_packages_index"](pkgdir, entries)
     idx_snap = (pkgdir / "Packages").read_text()
-    nonroot_env = portage_nonroot_env()
 
     def merge_both(atoms, *, use_binpkg: bool = True, cfg_dir: Path = cfg, r_ref: Path = root_ref, r_nat: Path = root_nat, pdir: Path = pkgdir, extra_env: dict | None = None):
         timings = {}
@@ -726,11 +758,6 @@ def run_merge_torture_suite(
     else:
         print("  [OK] T5b-preinst-failure-rollback: v1 payload & VDB intact, 0 remnants")
 
-    failures.extend(
-        _run_merge_torture_t12_t16(
-            mortis_bin, base, profile_target, repos_txt, tmpdir, helpers, is_root, nonroot_env
-        )
-    )
     return failures
 
 

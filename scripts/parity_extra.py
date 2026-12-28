@@ -1,8 +1,89 @@
 #!/usr/bin/env python3
 """Extra parity suites (H1/H2 overlay builder, H3 uncached overlay SAT, H4 depclean, H5 mtimedb resume) & unroot helpers."""
 
-import grp, hashlib, io, json, os, pwd, re, shutil, subprocess, tarfile, tempfile, time
+import concurrent.futures, grp, hashlib, io, json, os, pwd, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
+
+_STDOUT_LOCK = threading.Lock()
+_STDOUT_DEPTH = 0
+_STDOUT_ORIG = None
+_STDOUT_TLS = threading.local()
+
+
+class _ThreadLocalStdout:
+    """Thread-local stdout proxy so parallel workers buffer output without interleaving."""
+
+    def __init__(self, orig):
+        self._orig = orig
+
+    def write(self, s):
+        buf = getattr(_STDOUT_TLS, "buf", None)
+        if buf is not None:
+            return buf.write(s)
+        return self._orig.write(s)
+
+    def flush(self):
+        buf = getattr(_STDOUT_TLS, "buf", None)
+        if buf is not None:
+            return buf.flush()
+        return self._orig.flush()
+
+    def isatty(self):
+        if getattr(_STDOUT_TLS, "buf", None) is not None:
+            return False
+        return self._orig.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self._orig, name)
+
+
+def run_parallel_buffered(tasks, jobs: int):
+    """Execute callables across up to `jobs` threads, flushing stdout in deterministic order."""
+    tasks = list(tasks)
+    if jobs <= 1 or len(tasks) <= 1:
+        return [t() for t in tasks]
+
+    global _STDOUT_DEPTH, _STDOUT_ORIG
+    with _STDOUT_LOCK:
+        if _STDOUT_DEPTH == 0:
+            _STDOUT_ORIG = sys.stdout
+            sys.stdout = _ThreadLocalStdout(_STDOUT_ORIG)
+        _STDOUT_DEPTH += 1
+
+    def _wrapped(fn):
+        prev = getattr(_STDOUT_TLS, "buf", None)
+        buf = io.StringIO()
+        _STDOUT_TLS.buf = buf
+        try:
+            return True, fn(), buf.getvalue()
+        except BaseException as exc:
+            return False, exc, buf.getvalue()
+        finally:
+            _STDOUT_TLS.buf = prev
+
+    results = []
+    first_exc = None
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(tasks))) as ex:
+            futs = [ex.submit(_wrapped, t) for t in tasks]
+            for fut in futs:
+                ok, val, text = fut.result()
+                if text:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                if ok:
+                    results.append(val)
+                elif first_exc is None:
+                    first_exc = val
+    finally:
+        with _STDOUT_LOCK:
+            _STDOUT_DEPTH -= 1
+            if _STDOUT_DEPTH == 0 and _STDOUT_ORIG is not None:
+                sys.stdout = _STDOUT_ORIG
+                _STDOUT_ORIG = None
+    if first_exc is not None:
+        raise first_exc
+    return results
 
 UNROOT_PERSIST_ENV = (
     "TERM,LANG,LC_ALL,NO_COLOR,CLICOLOR,"
@@ -279,16 +360,16 @@ def setup_hook_overlay(overlay: Path):
 # --- Suite H4: Depclean Parity (H4a live host oracle + H4b isolated live prune) ---
 
 
-def run_depclean_sat_parity(mortis_bin: Path) -> list[str]:
+def run_depclean_sat_parity(mortis_bin: Path, jobs: int = 1) -> list[str]:
     print("=== Suite H4a: Live Depclean Parity (emerge -pc vs mortis prune -p --json) ===")
     emerge_env = {**os.environ, "FEATURES": f"{os.environ.get('FEATURES', '')} -news".strip()}
-    failures = []
     cases = (
         ("H4a-depclean-default", []),
         ("H4a-depclean-no-dynamic-deps", ["--dynamic-deps=n"]),
         ("H4a-depclean-no-bdeps", ["--with-bdeps=n"]),
     )
-    for label, flags in cases:
+
+    def _run_one(label: str, flags: list[str]) -> list[str]:
         t0 = time.monotonic()
         pe = run_cmd(["emerge", "-pc", "--color=n", "--ignore-default-opts", *flags], env=emerge_env)
         t_e = time.monotonic() - t0
@@ -300,21 +381,24 @@ def run_depclean_sat_parity(mortis_bin: Path) -> list[str]:
             m_tail = (pm.stderr or pm.stdout).strip().splitlines()[-3:]
             msg = f"[{label}] exit code mismatch: emerge={pe.returncode} mortis={pm.returncode} (emerge={e_tail!r}, mortis={m_tail!r})"
             print(f"  [FAIL] {msg}")
-            failures.append(msg)
-            continue
+            return [msg]
         if pe.returncode != 0:
             print(f"  [OK] {label}: both exited {pe.returncode} (emerge {t_e:.2f}s / mortis {t_m:.2f}s)")
-            continue
+            return []
         e_set = parse_emerge_pc(pe.stdout)
         m_set = {r["cpv"] for r in json.loads(pm.stdout).get("remove", [])}
         only_e, only_m = sorted(e_set - m_set), sorted(m_set - e_set)
         if only_e or only_m:
             msg = f"[{label}] removal set mismatch (only_emerge={only_e}, only_mortis={only_m})"
             print(f"  [FAIL] {msg}")
-            failures.append(msg)
-        else:
-            sp = (t_e / t_m) if t_m > 0 else 0.0
-            print(f"  [OK] {label}: {len(m_set)} removals exact match (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x)")
+            return [msg]
+        sp = (t_e / t_m) if t_m > 0 else 0.0
+        print(f"  [OK] {label}: {len(m_set)} removals exact match (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x)")
+        return []
+
+    failures: list[str] = []
+    for res in run_parallel_buffered([lambda l=label, f=flags: _run_one(l, f) for label, flags in cases], jobs):
+        failures.extend(res)
     return failures
 
 
@@ -975,6 +1059,7 @@ def run_in_unroot(
     extra_repo_locs: list[Path],
     probe: dict,
     binhost_cache: Path | None = None,
+    jobs: int | None = None,
 ) -> tuple[int, str | None]:
     """Re-execute `scripts/portage-parity.py` inside a rootless `sys-apps/unroot` namespace.
 
@@ -1095,6 +1180,8 @@ def run_in_unroot(
             child_cmd.append("--strict-overlays")
         if binhost_cache is not None:
             child_cmd.extend(["--binhost-cache", str(binhost_cache)])
+        if jobs is not None:
+            child_cmd.extend(["--jobs", str(jobs)])
 
         if suite in ("merge", "binhost-merge"):
             print(f"[unroot] re-executing --suite {suite} inside rootless unroot namespace for real emerge parity", flush=True)

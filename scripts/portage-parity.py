@@ -5,7 +5,7 @@ Runs read-only SAT checks against the host/container Portage tree and isolated
 merge parity checks inside temporary merged-usr roots under /tmp (never touches /).
 """
 
-import argparse, hashlib, http.server, io, json, os, re, shutil, stat, struct, subprocess, sys
+import argparse, concurrent.futures, hashlib, http.server, io, json, os, re, shutil, stat, struct, subprocess, sys
 import tarfile, tempfile, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
@@ -21,6 +21,7 @@ from parity_extra import (
     run_depclean_sat_parity,
     run_in_unroot,
     run_mtimedb_resume_parity,
+    run_parallel_buffered,
     run_uncached_overlay_sat,
     setup_hook_overlay,
 )
@@ -47,11 +48,22 @@ REAL_BINPKGS = (
 DROP_DEPEND_KEYS = {"DEPEND", "RDEPEND", "BDEPEND", "IDEPEND", "PDEPEND"}
 
 
-def fetch_url(url: str, dest: Path):
+_DIGEST_KEYS = (
+    ("BLAKE2B", "blake2b"),
+    ("SHA512", "sha512"),
+    ("SHA256", "sha256"),
+    ("SHA1", "sha1"),
+    ("MD5", "md5"),
+)
+_PACKAGES_INDEX_LOCK = threading.Lock()
+_PACKAGES_INDEX_FETCHED: dict[tuple[str, str], Path] = {}
+
+
+def fetch_url(url: str, dest: Path, *, force: bool = False):
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size > 0:
+    if not force and dest.is_file() and dest.stat().st_size > 0:
         return
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part")
     for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -60,9 +72,91 @@ def fetch_url(url: str, dest: Path):
             os.replace(tmp, dest)
             return
         except (urllib.error.URLError, TimeoutError, OSError):
+            tmp.unlink(missing_ok=True)
             if attempt == 2:
                 raise
             time.sleep(2.0 * (attempt + 1))
+
+
+def verify_binpkg_file(path: Path, meta: dict | None, *, require_digest: bool = True) -> bool:
+    """Validate file size and every supported Packages digest (BLAKE2B/SHA512/SHA256/SHA1/MD5)."""
+    if not path.is_file():
+        return False
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if st.st_size <= 0 or not meta:
+        return False
+    if "SIZE" in meta:
+        try:
+            want_size = int(meta["SIZE"])
+        except (TypeError, ValueError):
+            return False
+        if want_size <= 0 or st.st_size != want_size:
+            return False
+    checks = []
+    for key, algo in _DIGEST_KEYS:
+        val = (meta.get(key) or "").strip().lower()
+        if val:
+            checks.append((algo, val, hashlib.new(algo)))
+    if not checks:
+        return not require_digest
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(128 * 1024):
+                for _, _, hasher in checks:
+                    hasher.update(chunk)
+    except OSError:
+        return False
+    return all(hasher.hexdigest().lower() == want for _, want, hasher in checks)
+
+
+def _safe_rel_cache_path(cache_dir: Path, rel_remote: str) -> Path:
+    rel = Path(rel_remote.lstrip("/"))
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe binhost relative path: {rel_remote!r}")
+    return cache_dir / rel
+
+
+def fetch_packages_index(binhost: str, workdir: Path, *, force: bool = False) -> Path:
+    """Fetch fresh binhost `Packages` index once per `(binhost, workdir)` inside ephemeral `workdir`."""
+    base_url = binhost.rstrip("/")
+    key = (base_url, str(workdir.resolve()))
+    with _PACKAGES_INDEX_LOCK:
+        cached = _PACKAGES_INDEX_FETCHED.get(key)
+        if not force and cached is not None and cached.is_file() and cached.stat().st_size > 0:
+            return cached
+        slug = hashlib.sha256(base_url.encode()).hexdigest()[:12]
+        dest = workdir / "binhost_index" / f"Packages-{slug}"
+        fetch_url(f"{base_url}/Packages", dest, force=True)
+        _PACKAGES_INDEX_FETCHED[key] = dest
+        return dest
+
+
+def fetch_binpkg_cached(binhost: str, rel_remote: str, meta: dict, cache_dir: Path) -> tuple[Path, bool]:
+    """Fetch a `.gpkg.tar` using `cache_dir`, always validating size & digests against fresh `Packages`."""
+    dest = _safe_rel_cache_path(cache_dir, rel_remote)
+    if verify_binpkg_file(dest, meta, require_digest=True):
+        return dest, True
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    url = f"{binhost.rstrip('/')}/{rel_remote.lstrip('/')}"
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.part")
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+                shutil.copyfileobj(resp, out, 128 * 1024)
+            if not verify_binpkg_file(tmp, meta, require_digest=False):
+                raise RuntimeError(f"digest/size verification failed for downloaded {rel_remote} from {url}")
+            os.replace(tmp, dest)
+            return dest, False
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError):
+            tmp.unlink(missing_ok=True)
+            if attempt == 2:
+                raise
+            time.sleep(2.0 * (attempt + 1))
+    raise RuntimeError(f"failed to fetch {url}")
 
 
 def hash_file(path: Path, algo: str) -> str:
@@ -212,13 +306,11 @@ def _pick_live_pkg_scenarios() -> list[tuple[str, list[str], dict]]:
 
 
 def _run_live_binhost_sat(
-    mortis_bin: Path, binhost: str, workdir: Path, skip_uncached_fn
+    mortis_bin: Path, binhost: str, workdir: Path, skip_uncached_fn, jobs: int = 1
 ) -> list[str]:
     print(f"--- Suite 1b: Live Binhost SAT Parity ({binhost}) ---")
-    cache_dir = workdir / "cache"
-    idx_path = cache_dir / "Packages"
     try:
-        fetch_url(f"{binhost.rstrip('/')}/Packages", idx_path)
+        idx_path = fetch_packages_index(binhost, workdir)
     except Exception as exc:
         msg = f"[live-binhost-fetch] failed to fetch {binhost}/Packages: {exc}"
         print(f"  [FAIL] {msg}")
@@ -310,20 +402,18 @@ def _run_live_binhost_sat(
             ])
             if idx == 0:
                 cases.append((f"binhost-1K-use-n-{slug}", ["-1K", "--binpkg-respect-use=n", "--dynamic-deps=n", cp]))
-        failures = []
+        tasks = []
         for name, flags in cases:
             e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "--config-root", str(cfg), *flags]
             m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--config-root", str(cfg), "--json", *flags]
-            failures.extend(
-                compare_sat_case(
-                    name,
-                    e_cmd,
-                    m_cmd,
-                    emerge_env=emerge_env,
-                    mortis_env=env,
-                    skip_uncached_fn=skip_uncached_fn,
+            tasks.append(
+                lambda n=name, ec=e_cmd, mc=m_cmd: compare_sat_case(
+                    n, ec, mc, emerge_env=emerge_env, mortis_env=env, skip_uncached_fn=skip_uncached_fn,
                 )
             )
+        failures: list[str] = []
+        for res in run_parallel_buffered(tasks, jobs):
+            failures.extend(res)
         return failures
     finally:
         srv.shutdown()
@@ -336,6 +426,7 @@ def run_sat_suite(
     workdir: Path,
     binhost: str = "",
     no_real_binpkgs: bool = False,
+    jobs: int = 1,
 ) -> list[str]:
     print("=== Suite 1: Live SAT Solver Parity (emerge -pv vs mortis resolve --json) ===")
     locs = repo_locations()
@@ -353,26 +444,24 @@ def run_sat_suite(
         ("world-bdeps-n-dyn-y", ["--with-bdeps=n", "-uDN", "--dynamic-deps=y", "@world"], {}),
         *_pick_live_pkg_scenarios(),
     ]
-    failures = []
+    tasks = []
     for name, flags, extra_env in scenarios:
         env = {**os.environ, **extra_env}
         emerge_env = {**env, "FEATURES": f"{env.get('FEATURES', '')} -news".strip()}
         e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
         m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags]
-        failures.extend(
-            compare_sat_case(
-                name,
-                e_cmd,
-                m_cmd,
-                emerge_env=emerge_env,
-                mortis_env=env,
-                skip_uncached_fn=skip_fn,
+        tasks.append(
+            lambda n=name, ec=e_cmd, mc=m_cmd, ee=emerge_env, me=env: compare_sat_case(
+                n, ec, mc, emerge_env=ee, mortis_env=me, skip_uncached_fn=skip_fn,
             )
         )
+    failures: list[str] = []
+    for res in run_parallel_buffered(tasks, jobs):
+        failures.extend(res)
     if binhost and not no_real_binpkgs:
-        failures.extend(_run_live_binhost_sat(mortis_bin, binhost, workdir, skip_fn))
+        failures.extend(_run_live_binhost_sat(mortis_bin, binhost, workdir, skip_fn, jobs=jobs))
     failures.extend(run_uncached_overlay_sat(mortis_bin, workdir))
-    failures.extend(run_depclean_sat_parity(mortis_bin))
+    failures.extend(run_depclean_sat_parity(mortis_bin, jobs=jobs))
     return failures
 
 
@@ -722,7 +811,17 @@ def diff_roots(
     return diffs
 
 
-def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpkgs: bool = False) -> list[str]:
+def _run_core_merge_suite(
+    mortis_bin: Path,
+    binhost: str,
+    workdir: Path,
+    profile_target: Path,
+    extra_profile_repos: str,
+    *,
+    no_real_binpkgs: bool = False,
+    binhost_cache: Path | None = None,
+    jobs: int = 1,
+) -> list[str]:
     print(f"=== Suite 2: Live Native Merge Parity (binhost={'disabled' if no_real_binpkgs else binhost}) ===")
     is_root = os.geteuid() == 0
     in_unroot = os.environ.get("MORTIS_IN_UNROOT") == "1"
@@ -734,7 +833,8 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
         mode_desc = "non-root (reference=mortis --merge=portage)"
     print(f"  running as {mode_desc}")
 
-    cache_dir, pkgdir, cfg, cfg_h2 = workdir / "cache", workdir / "pkgdir", workdir / "cfg", workdir / "cfg_h2"
+    cache_dir = binhost_cache if binhost_cache is not None else (workdir / "cache")
+    pkgdir, cfg, cfg_h2 = workdir / "pkgdir", workdir / "cfg", workdir / "cfg_h2"
     root_ref, root_nat, tmpdir, overlay = workdir / "root_ref", workdir / "root_nat", workdir / "tmp", workdir / "parity_ov"
     shutil.rmtree(pkgdir, ignore_errors=True)
     for d in (cache_dir, pkgdir, workdir / "distfiles", tmpdir):
@@ -744,14 +844,6 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
         init_merged_usr_root(r)
     setup_hook_overlay(overlay)
 
-    profile_target = Path("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0")
-    if not profile_target.is_dir():
-        return [f"missing Gentoo profile at {profile_target}"]
-    extra_profile_repos = "".join(
-        f"\n[{rname}]\nlocation = {rloc}\npriority = -9999\nauto-sync = no\n"
-        for rname, rloc in host_profile_repos(repo_locations())
-        if rname not in ("gentoo", "parity-ov")
-    )
     repos_txt = (
         f"[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n\n"
         f"[parity-ov]\nlocation = {overlay}\npriority = 50\n{extra_profile_repos}"
@@ -779,12 +871,13 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
 
     pkg_entries, wave1_atoms, downloaded_libffi = [], [], None
     if not no_real_binpkgs:
-        idx_path = cache_dir / "Packages"
-        fetch_url(f"{binhost.rstrip('/')}/Packages", idx_path)
+        t_dl = time.monotonic()
+        idx_path = fetch_packages_index(binhost, workdir)
         by_cp = {}
         for st in parse_packages_index(idx_path.read_text(errors="replace")):
             by_cp.setdefault(cpv_to_cp(st["CPV"]), []).append(st)
 
+        selected = []
         for cp in REAL_BINPKGS:
             if not (cands := by_cp.get(cp)):
                 print(f"  [WARN] {cp} not found in binhost index, skipping")
@@ -796,8 +889,23 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
             rel_remote = chosen.get("PATH") or f"{cp}/{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
             if not rel_remote.endswith(".gpkg.tar"):
                 continue
-            cached = cache_dir / rel_remote
-            fetch_url(f"{binhost.rstrip('/')}/{rel_remote.lstrip('/')}", cached)
+            selected.append((cp, cpv, bid, chosen, rel_remote))
+
+        def _fetch_one(item):
+            cp, cpv, bid, chosen, rel_remote = item
+            cached, hit = fetch_binpkg_cached(binhost, rel_remote, chosen, cache_dir)
+            return cp, cpv, bid, chosen, cached, hit
+
+        if jobs > 1 and len(selected) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(selected))) as ex:
+                fetched = list(ex.map(_fetch_one, selected))
+        else:
+            fetched = [_fetch_one(it) for it in selected]
+
+        cache_hits = 0
+        for cp, cpv, bid, chosen, cached, hit in fetched:
+            if hit:
+                cache_hits += 1
             local_rel = Path(cp) / f"{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
             local_dest = pkgdir / local_rel
             local_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -806,6 +914,10 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
             wave1_atoms.append(f"={cpv}")
             if cp == "dev-libs/libffi":
                 downloaded_libffi = local_dest
+        print(
+            f"  Fetched {len(fetched)} real GPKGs "
+            f"({cache_hits} cached, {len(fetched) - cache_hits} downloaded) in {time.monotonic() - t_dl:.1f}s"
+        )
 
         if downloaded_libffi is not None:
             for codec, name in (("zst", "parity-zst-1.0"), ("xz_bcj", "parity-xz-bcj-1.0"), ("bz2", "parity-bz2-1.0"), ("gz", "parity-gz-1.0")):
@@ -893,8 +1005,26 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
         print("\n".join(f"  [DIFF] {d}" for d in diffs[:30]) + (f"\n  ... +{len(diffs) - 30} more" if len(diffs) > 30 else ""))
         return diffs
     print("  [OK] Merge parity: 0 filesystem/VDB/hook/mask/preserved-libs/CONFIG_PROTECT diffs!")
-    extra_failures = run_depclean_live_transaction(mortis_bin, workdir)
-    extra_failures.extend(run_mtimedb_resume_parity(mortis_bin, workdir, repo_locations()))
+    return []
+
+
+def run_merge_suite(
+    mortis_bin: Path,
+    binhost: str,
+    workdir: Path,
+    no_real_binpkgs: bool = False,
+    binhost_cache: Path | None = None,
+    jobs: int = 1,
+) -> list[str]:
+    profile_target = Path("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0")
+    if not profile_target.is_dir():
+        return [f"missing Gentoo profile at {profile_target}"]
+    locs = repo_locations()
+    extra_profile_repos = "".join(
+        f"\n[{rname}]\nlocation = {rloc}\npriority = -9999\nauto-sync = no\n"
+        for rname, rloc in host_profile_repos(locs)
+        if rname not in ("gentoo", "parity-ov")
+    )
     torture_helpers = {
         "build_gpkg": build_gpkg,
         "build_minimal_elf64": build_minimal_elf64,
@@ -905,13 +1035,23 @@ def run_merge_suite(mortis_bin: Path, binhost: str, workdir: Path, no_real_binpk
         "write_packages_index": write_packages_index,
         "xform_bytes": xform_bytes,
     }
-    extra_failures.extend(
-        run_merge_torture_suite(mortis_bin, workdir, profile_target, extra_profile_repos, torture_helpers)
-    )
-    extra_failures.extend(
-        run_merge_deep_suite(mortis_bin, workdir, profile_target, extra_profile_repos, torture_helpers)
-    )
-    return extra_failures
+    torture_jobs = min(jobs, 2) if jobs > 1 else 1
+    sub_tasks = [
+        lambda: _run_core_merge_suite(
+            mortis_bin, binhost, workdir, profile_target, extra_profile_repos,
+            no_real_binpkgs=no_real_binpkgs, binhost_cache=binhost_cache, jobs=jobs,
+        ),
+        lambda: run_depclean_live_transaction(mortis_bin, workdir),
+        lambda: run_mtimedb_resume_parity(mortis_bin, workdir, locs),
+        lambda: run_merge_torture_suite(
+            mortis_bin, workdir, profile_target, extra_profile_repos, torture_helpers, jobs=torture_jobs,
+        ),
+        lambda: run_merge_deep_suite(mortis_bin, workdir, profile_target, extra_profile_repos, torture_helpers),
+    ]
+    failures: list[str] = []
+    for res in run_parallel_buffered(sub_tasks, min(jobs, 4)):
+        failures.extend(res)
+    return failures
 
 
 def _is_root_safe_traversable_dir(path: Path) -> bool:
@@ -999,7 +1139,13 @@ def main():
         default=DEFAULT_BINHOST,
         help="Gentoo binhost base URL (e.g. https://mirrors.ustc.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64)",
     )
-    ap.add_argument("--binhost-cache", type=Path, default=None, help="persistent cache dir for --suite binhost-merge downloads")
+    ap.add_argument("--binhost-cache", type=Path, default=None, help="persistent digest-validated cache dir for binhost .gpkg.tar downloads")
+    ap.add_argument(
+        "-j", "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 4),
+        help="max parallel worker count across independent parity checks (1 = sequential debug; default: min(cpu_count, 4))",
+    )
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--keep", action="store_true", help="keep workdir after completion")
     ap.add_argument("--strict-overlays", action="store_true", help="fail on uncached overlay ebuilds")
@@ -1017,6 +1163,9 @@ def main():
         help="custom unpacked rootfs directory for unroot enter (default: ephemeral read-only host bind rootfs)",
     )
     args = ap.parse_args()
+    if args.jobs < 1:
+        print(f"error: --jobs must be >= 1, got {args.jobs}", file=sys.stderr)
+        return 2
     mortis_bin = args.mortis.resolve()
     if not mortis_bin.is_file():
         print(f"error: mortis binary not found: {mortis_bin}", file=sys.stderr)
@@ -1078,7 +1227,7 @@ def main():
         strict_overlays=args.strict_overlays, unroot_root=unroot_root,
         clean_workdir=owned_tmp and not args.keep, subsuite=subsuite,
         extra_repo_locs=extra_repo_locs, probe=unroot_probe,
-        binhost_cache=binhost_cache,
+        binhost_cache=binhost_cache, jobs=args.jobs,
     )
     failures = []
     try:
@@ -1090,15 +1239,26 @@ def main():
             return rc
 
         if args.suite in ("sat", "all"):
-            failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir, args.binhost, args.no_real_binpkgs))
+            failures.extend(run_sat_suite(mortis_bin, args.strict_overlays, workdir, args.binhost, args.no_real_binpkgs, jobs=args.jobs))
         if args.suite in ("matrix", "all"):
-            failures.extend(run_matrix_suite(mortis_bin, workdir))
-        if args.suite in ("overlays-config", "all"):
-            failures.extend(run_overlays_config_suite(mortis_bin, workdir))
-        if args.suite in ("sync", "all"):
-            failures.extend(run_sync_parity_suite(mortis_bin, workdir))
-        if args.suite in ("tree", "all"):
-            failures.extend(run_tree_parity_suite(mortis_bin, workdir))
+            failures.extend(run_matrix_suite(mortis_bin, workdir, jobs=args.jobs))
+        if args.suite == "all" and args.jobs > 1:
+            ov_jobs = max(1, args.jobs // 2)
+            tree_jobs = max(1, args.jobs - 1)
+            mid_tasks = [
+                lambda: run_overlays_config_suite(mortis_bin, workdir, jobs=ov_jobs),
+                lambda: run_sync_parity_suite(mortis_bin, workdir),
+                lambda: run_tree_parity_suite(mortis_bin, workdir, jobs=tree_jobs),
+            ]
+            for res in run_parallel_buffered(mid_tasks, min(args.jobs, len(mid_tasks))):
+                failures.extend(res)
+        else:
+            if args.suite in ("overlays-config", "all"):
+                failures.extend(run_overlays_config_suite(mortis_bin, workdir, jobs=args.jobs))
+            if args.suite in ("sync", "all"):
+                failures.extend(run_sync_parity_suite(mortis_bin, workdir))
+            if args.suite in ("tree", "all"):
+                failures.extend(run_tree_parity_suite(mortis_bin, workdir, jobs=args.jobs))
         if args.suite in ("merge", "all"):
             ran_merge_in_unroot = False
             if want_unroot_for_merge and unroot_probe is not None:
@@ -1115,7 +1275,12 @@ def main():
                     if rc != 0:
                         failures.append(f"unroot merge suite failed (rc={rc})")
             if not ran_merge_in_unroot:
-                failures.extend(run_merge_suite(mortis_bin, args.binhost, workdir, args.no_real_binpkgs))
+                failures.extend(
+                    run_merge_suite(
+                        mortis_bin, args.binhost, workdir, args.no_real_binpkgs,
+                        binhost_cache=binhost_cache, jobs=args.jobs,
+                    )
+                )
         if args.suite == "binhost-merge":
             if want_unroot_for_merge and unroot_probe is not None:
                 rc, err = exec_unroot("binhost-merge", False)
@@ -1129,15 +1294,19 @@ def main():
             bh_helpers = {
                 "cpv_to_cp": cpv_to_cp,
                 "diff_roots": diff_roots,
+                "fetch_binpkg_cached": fetch_binpkg_cached,
+                "fetch_packages_index": fetch_packages_index,
                 "fetch_url": fetch_url,
                 "init_merged_usr_root": init_merged_usr_root,
                 "parse_packages_index": parse_packages_index,
                 "repo_locations": repo_locations,
                 "write_packages_index": write_packages_index,
             }
-            failures.extend(run_binhost_merge_suite(mortis_bin, args.binhost, workdir, binhost_cache, bh_helpers))
+            failures.extend(
+                run_binhost_merge_suite(mortis_bin, args.binhost, workdir, binhost_cache, bh_helpers, jobs=args.jobs)
+            )
         if args.suite == "depclean":
-            failures.extend(run_depclean_sat_parity(mortis_bin))
+            failures.extend(run_depclean_sat_parity(mortis_bin, jobs=args.jobs))
             failures.extend(run_depclean_live_transaction(mortis_bin, workdir))
     finally:
         if in_unroot:

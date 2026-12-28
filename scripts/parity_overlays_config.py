@@ -39,6 +39,7 @@ from parity_extra import (
     parse_mortis_resolve,
     portage_nonroot_env,
     run_cmd,
+    run_parallel_buffered,
     write_synthetic_vdb,
 )
 from parity_matrix import (
@@ -903,7 +904,7 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
     return compare_sat_case("A01-overlay-autounmask-to-emerge", e_cmd, m_res_cmd, emerge_env=em_env, mortis_env=base_e, check_repo=True)
 
 
-def run_overlays_config_suite(mortis_bin: Path, workdir: Path) -> list[str]:
+def run_overlays_config_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str]:
     t0 = time.monotonic()
     base = workdir / "overlays_config"
     shutil.rmtree(base, ignore_errors=True)
@@ -911,10 +912,14 @@ def run_overlays_config_suite(mortis_bin: Path, workdir: Path) -> list[str]:
     clean_env = _clean_env()
     nonroot = portage_nonroot_env()
 
+    tasks = [
+        lambda: _run_overlay_stacking_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
+        lambda: _run_config_layering_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
+        lambda: _run_sets_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
+        lambda: _run_autounmask_overlay_interop(mortis_bin, base, arch, chost, clean_env, nonroot),
+    ]
     failures: list[str] = []
-    failures.extend(_run_overlay_stacking_cases(mortis_bin, base, arch, chost, clean_env, nonroot))
-    failures.extend(_run_config_layering_cases(mortis_bin, base, arch, chost, clean_env, nonroot))
-    failures.extend(_run_sets_cases(mortis_bin, base, arch, chost, clean_env, nonroot))
-    failures.extend(_run_autounmask_overlay_interop(mortis_bin, base, arch, chost, clean_env, nonroot))
+    for res in run_parallel_buffered(tasks, jobs):
+        failures.extend(res)
     print(f"  Overlays/Config/Sets parity finished in {time.monotonic() - t0:.2f}s")
     return failures

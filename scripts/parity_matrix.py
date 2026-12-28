@@ -27,6 +27,7 @@ from parity_extra import (
     parse_mortis_resolve,
     portage_nonroot_env,
     run_cmd,
+    run_parallel_buffered,
     write_synthetic_vdb,
 )
 
@@ -438,60 +439,10 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
 
 
 # Documented intentional mortis improvements over Portage 3.0.83:
-# 1. Deep `with_bdeps=auto` (omitted, no -k/-g): mortis keeps auto-bdeps VDB-only so
-#    `mortis upgrade` never resurrects depcleaned/stale VDB BDEPEND ghosts under either
-#    `--dynamic-deps=y` or `--dynamic-deps=n` while still upgrading already-installed
-#    BDEPENDs (explicit `--with-bdeps=y` and `--with-bdeps=n` remain strict 1:1 in M14-M17).
-_AUTO_BDEPS_GHOSTS_DYN_N = frozenset({
-    "app-misc/bdep-depcleaned-1.0",
-    "app-misc/bdep-orphan-1.0",
-    "app-misc/bdep-stale-1.0",
-    "app-misc/ensurepip-sim-1.0",
-    "app-misc/py-sim-3.11.0",
-    "app-misc/py-sim-3.12.0",
-})
-_AUTO_BDEPS_GHOSTS_DYN_Y = frozenset({
-    "app-misc/bdep-depcleaned-1.0",
-    "app-misc/bdep-orphan-1.0",
-})
-
-
-def _verify_auto_bdeps_case(
-    name: str,
-    e_cmd: list[str],
-    m_cmd: list[str],
-    *,
-    emerge_env: dict,
-    mortis_env: dict,
-    expected_only_emerge: frozenset[str],
-) -> list[str]:
-    """Assert mortis's intentional VDB-only `with_bdeps=auto` advantage in --deep mode."""
-    pe = run_cmd(e_cmd, env=emerge_env)
-    pm = run_cmd(m_cmd, env=mortis_env)
-    if pe.returncode != 0 or pm.returncode != 0:
-        msg = f"[{name}] unexpected exit code: emerge={pe.returncode} mortis={pm.returncode}"
-        print(f"  [FAIL] {msg}")
-        return [msg]
-    e_map = parse_emerge_pv(pe.stdout)
-    m_map = parse_mortis_resolve(pm.stdout)
-    only_e = frozenset(set(e_map) - set(m_map))
-    only_m = sorted(set(m_map) - set(e_map))
-    diffs = []
-    if only_e != expected_only_emerge:
-        diffs.append(f"only_emerge={sorted(only_e)} expected={sorted(expected_only_emerge)}")
-    if only_m:
-        diffs.append(f"only_mortis={only_m}")
-    if "app-misc/bdep-installed-2.0" not in m_map:
-        diffs.append("missing installed BDEPEND upgrade app-misc/bdep-installed-2.0")
-    diffs.extend(diff_common_sat_actions(e_map, m_map, check_repo=True))
-    if diffs:
-        print(f"  [FAIL] {name}: {'; '.join(diffs)}")
-        return [f"[{name}] {'; '.join(diffs)}"]
-    print(
-        f"  [OK] {name}: {len(m_map)} actions exact match "
-        f"(intentional VDB-only auto-bdeps skipped {len(only_e)} uninstalled ghosts; bdep-installed upgraded)"
-    )
-    return []
+# 1. Non-deep soft blocker (`M24`): mortis SAT auto-upgrades `blk-provider 1.0 -> 2.0`
+#    instead of erroring out like Portage's non-deep depgraph.
+# 2. Versioned `--exclude` (`M54`): mortis accepts version operators in `--exclude`
+#    whereas Portage `_find_bad_atoms(less_strict=False)` rejects them (rc=2).
 
 
 def _verify_nondeep_blocker_sat_upgrade(
@@ -650,7 +601,7 @@ def _run_eapi5_profile_set_cases(
     return failures
 
 
-def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
+def run_matrix_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str]:
     print("=== Tier 2: Synthetic Disposable-Root SAT Matrix (PORTAGE_OVERRIDE_EPREFIX) ===")
     base = workdir / "sat_matrix"
     shutil.rmtree(base, ignore_errors=True)
@@ -840,15 +791,10 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             ),
         ]
 
-        auto_bdeps_expected = {
-            "M09-deep-uDN-dyn-n": _AUTO_BDEPS_GHOSTS_DYN_N,
-            "M10-deep-uDN-dyn-y": _AUTO_BDEPS_GHOSTS_DYN_Y,
-            "M11-deep-uDU-dyn-n": _AUTO_BDEPS_GHOSTS_DYN_N,
-            "M12-deep-uDU-dyn-y": _AUTO_BDEPS_GHOSTS_DYN_Y,
-            "M13-deep-uD-no-use": _AUTO_BDEPS_GHOSTS_DYN_N,
-        }
+        # Pre-create Portage's remote binhost cache dir so concurrent `-g` queries never race on mkdir.
+        (tmp_root / "var/cache/edb/binhost/127.0.0.1").mkdir(parents=True, exist_ok=True)
 
-        failures = []
+        case_tasks = []
         for name, flags in cases:
             e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
             m_cmd = [
@@ -862,46 +808,22 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                 "--json",
                 *flags,
             ]
-            if name in auto_bdeps_expected:
-                failures.extend(
-                    _verify_auto_bdeps_case(
-                        name,
-                        e_cmd,
-                        m_cmd,
-                        emerge_env=emerge_env,
-                        mortis_env=mortis_env,
-                        expected_only_emerge=auto_bdeps_expected[name],
-                    )
-                )
-            elif name == "M24-blocker-soft-nondeep":
-                failures.extend(
-                    _verify_nondeep_blocker_sat_upgrade(
-                        name,
-                        e_cmd,
-                        m_cmd,
-                        emerge_env=emerge_env,
-                        mortis_env=mortis_env,
+            if name == "M24-blocker-soft-nondeep":
+                case_tasks.append(
+                    lambda n=name, ec=e_cmd, mc=m_cmd: _verify_nondeep_blocker_sat_upgrade(
+                        n, ec, mc, emerge_env=emerge_env, mortis_env=mortis_env,
                     )
                 )
             elif name == "M54-exclude-versioned-atom":
-                failures.extend(
-                    _verify_versioned_exclude_extension(
-                        name,
-                        e_cmd,
-                        m_cmd,
-                        emerge_env=emerge_env,
-                        mortis_env=mortis_env,
+                case_tasks.append(
+                    lambda n=name, ec=e_cmd, mc=m_cmd: _verify_versioned_exclude_extension(
+                        n, ec, mc, emerge_env=emerge_env, mortis_env=mortis_env,
                     )
                 )
             else:
-                failures.extend(
-                    compare_sat_case(
-                        name,
-                        e_cmd,
-                        m_cmd,
-                        emerge_env=emerge_env,
-                        mortis_env=mortis_env,
-                        check_repo=True,
+                case_tasks.append(
+                    lambda n=name, ec=e_cmd, mc=m_cmd: compare_sat_case(
+                        n, ec, mc, emerge_env=emerge_env, mortis_env=mortis_env, check_repo=True,
                     )
                 )
         for name, flags, default_opts in default_opts_cases:
@@ -916,21 +838,18 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                 "--json",
                 *flags,
             ]
-            failures.extend(
-                compare_sat_case(
-                    name,
-                    e_cmd,
-                    m_cmd,
-                    emerge_env={**emerge_env, "EMERGE_DEFAULT_OPTS": default_opts},
-                    mortis_env={**mortis_env, "EMERGE_DEFAULT_OPTS": default_opts},
-                    check_repo=True,
+            e_env = {**emerge_env, "EMERGE_DEFAULT_OPTS": default_opts}
+            m_env = {**mortis_env, "EMERGE_DEFAULT_OPTS": default_opts}
+            case_tasks.append(
+                lambda n=name, ec=e_cmd, mc=m_cmd, ee=e_env, me=m_env: compare_sat_case(
+                    n, ec, mc, emerge_env=ee, mortis_env=me, check_repo=True,
                 )
             )
         # True Gentoo Prefix parity: invoke mortis with ONLY `PORTAGE_OVERRIDE_EPREFIX`
         # (no `--root` or `--config-root`), verifying end-to-end EPREFIX config/VDB/world parity.
         eprefix_flags = ["-uDN", "--with-bdeps=n", "--dynamic-deps=n", "@world"]
-        failures.extend(
-            compare_sat_case(
+        case_tasks.append(
+            lambda: compare_sat_case(
                 "M74-eprefix-env-only",
                 ["emerge", "-pv", "--color=n", "--ignore-default-opts", *eprefix_flags],
                 [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *eprefix_flags],
@@ -939,14 +858,26 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
                 check_repo=True,
             )
         )
-        # EAPI 5 `profile-formats = portage-2 profile-set` `@profile` / `@system` / `@world` parity.
-        failures.extend(_run_eapi5_profile_set_cases(mortis_bin, base, arch, chost, nonroot))
-        # Targeted EAPI 0–9 semantic differential parity (M78–M88).
-        failures.extend(run_eapi_parity_cases(mortis_bin, base, arch, chost, nonroot))
-        # Targeted SAT Safety Matrix (M89–M96).
-        failures.extend(_run_safety_matrix_m89_m96(mortis_bin, base, arch, chost, clean_env, nonroot))
-        # Default --dynamic-deps=y and -t [nomerge] tree parity (M97a–c).
-        failures.extend(_run_dynamic_deps_and_nomerge_tree_m97(mortis_bin, base, arch, chost, clean_env, nonroot))
+
+        failures: list[str] = []
+        for res in run_parallel_buffered(case_tasks, jobs):
+            failures.extend(res)
+
+        # Isolated sub-matrices (each owns a distinct subdir under `base`).
+        sub_tasks = [
+            # EAPI 5 `profile-formats = portage-2 profile-set` `@profile` / `@system` / `@world` parity.
+            lambda: _run_eapi5_profile_set_cases(mortis_bin, base, arch, chost, nonroot),
+            # Targeted EAPI 0–9 semantic differential parity (M78–M88).
+            lambda: run_eapi_parity_cases(mortis_bin, base, arch, chost, nonroot),
+            # Targeted SAT Safety Matrix (M89–M96).
+            lambda: _run_safety_matrix_m89_m96(mortis_bin, base, arch, chost, clean_env, nonroot),
+            # Default --dynamic-deps=y and -t [nomerge] tree parity (M97a–c).
+            lambda: _run_dynamic_deps_and_nomerge_tree_m97(mortis_bin, base, arch, chost, clean_env, nonroot),
+            # Portage 3.0.83 bdeps="auto" parity (M98a–c).
+            lambda: _run_bdeps_auto_m98(mortis_bin, base, arch, chost, clean_env, nonroot),
+        ]
+        for res in run_parallel_buffered(sub_tasks, jobs):
+            failures.extend(res)
         return failures
     finally:
         srv.shutdown()
@@ -1875,6 +1806,114 @@ def _run_dynamic_deps_and_nomerge_tree_m97(
             (["app-misc/dyn-parent-1.0"], "dev-libs/stale-vdb-dep-1.0", False, True, "dev-libs/kept-live-dep-2.0"),
             (["app-misc/dyn-parent-1.0"], "dev-libs/kept-live-dep-2.0", False, False, None),
         ],
+    )
+
+    return failures
+
+
+def _run_bdeps_auto_m98(
+    mortis_bin: Path,
+    base: Path,
+    arch: str,
+    chost: str,
+    clean_env: dict,
+    nonroot: dict,
+) -> list[str]:
+    print('=== Tier 3e-3: Portage 3.0.83 bdeps="auto" Parity (M98a–c) ===')
+    sbase = base / "sat_m98"
+    shutil.rmtree(sbase, ignore_errors=True)
+    failures: list[str] = []
+    base_clean = {k: v for k, v in clean_env.items() if k != "EMERGE_DEFAULT_OPTS"}
+
+    def _run_m98_case(name: str, eprefix: Path, flags: list[str], *, want_cpvs: set[str]):
+        base_e = {**base_clean, **nonroot}
+        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+        e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
+        m_cmd = [
+            str(mortis_bin), "resolve", "--ignore-default-opts",
+            "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+        ]
+        t0 = time.monotonic()
+        pe = run_cmd(e_cmd, env=em_env)
+        t_e = time.monotonic() - t0
+        t1 = time.monotonic()
+        pm = run_cmd(m_cmd, env=base_e)
+        t_m = time.monotonic() - t1
+        if pe.returncode != 0 or pm.returncode != 0:
+            msg = (
+                f"[{name}] unexpected rc: emerge={pe.returncode} mortis={pm.returncode} "
+                f"(emerge={(pe.stderr or pe.stdout).strip().splitlines()[-3:]!r}, "
+                f"mortis={(pm.stderr or pm.stdout).strip().splitlines()[-3:]!r})"
+            )
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+            return
+        e_map = parse_emerge_pv(pe.stdout)
+        m_map = parse_mortis_resolve(pm.stdout)
+        diffs = diff_common_sat_actions(e_map, m_map, check_repo=True)
+        if set(e_map) != want_cpvs:
+            diffs.append(f"emerge={sorted(e_map)} want={sorted(want_cpvs)}")
+        if set(m_map) != want_cpvs:
+            diffs.append(f"mortis={sorted(m_map)} want={sorted(want_cpvs)}")
+        if diffs:
+            msg = f"[{name}] {'; '.join(diffs)}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            sp = (t_e / t_m) if t_m > 0 else 0.0
+            print(f"  [OK] {name}: {len(m_map)} actions exact match {sorted(m_map)} (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x)")
+
+    # --- M98a & M98c: Binpkg-installed dev-vcs/git with available repo BDEPEND (not in VDB) ---
+    ep98a, repo98a, _ = _init_safety_root(sbase / "m98a", arch, chost)
+    (repo98a / "profiles/categories").write_text("app-misc\ndev-libs\ndev-lang\ndev-vcs\nsys-devel\n")
+    _write_ebuild_and_cache(repo98a, "dev-lang", "rust-bin-1.99.1", slot="stable/1.99")
+    _write_ebuild_and_cache(repo98a, "dev-lang", "rust-1.99.1", slot="1.99")
+    _write_ebuild_and_cache(
+        repo98a, "dev-vcs", "git-2.56.1",
+        iuse="+rust",
+        bdepend="rust? ( || ( >=dev-lang/rust-bin-1.90.0:* >=dev-lang/rust-1.90.0:* ) )",
+    )
+    write_synthetic_vdb(
+        ep98a, "dev-vcs", "git-2.56.1",
+        iuse="+rust", use="rust",
+        bdepend="|| ( >=dev-lang/rust-bin-1.90.0:* >=dev-lang/rust-1.90.0:* )",
+        repo="safety", counter=1, with_bin=False,
+    )
+    # M98a: default bdeps="auto" (no --with-bdeps, no -k) -> BOTH pull rust-bin
+    _run_m98_case(
+        "M98a-bdeps-auto-pulls-available-repo-bdep",
+        ep98a, ["-uDN1", "--dynamic-deps=n", "dev-vcs/git"],
+        want_cpvs={"dev-lang/rust-bin-1.99.1"},
+    )
+    # M98c: explicit --with-bdeps=n AND separately -k -> NEITHER pulls rust-bin
+    _run_m98_case(
+        "M98c1-with-bdeps-n-skips-repo-bdep",
+        ep98a, ["-uDN1", "--with-bdeps=n", "--dynamic-deps=n", "dev-vcs/git"],
+        want_cpvs=set(),
+    )
+    _run_m98_case(
+        "M98c2-usepkg-k-skips-repo-bdep",
+        ep98a, ["-uDN1k", "--dynamic-deps=n", "dev-vcs/git"],
+        want_cpvs=set(),
+    )
+
+    # --- M98b: Installed package with removed AND masked historic BDEPEND ---
+    ep98b, repo98b, _ = _init_safety_root(sbase / "m98b", arch, chost)
+    _write_ebuild_and_cache(repo98b, "dev-libs", "masked-bdep-1.0")
+    (repo98b / "profiles/package.mask").write_text("dev-libs/masked-bdep\n")
+    _write_ebuild_and_cache(
+        repo98b, "app-misc", "historic-pkg-1.0",
+        bdepend="dev-libs/removed-bdep dev-libs/masked-bdep",
+    )
+    write_synthetic_vdb(
+        ep98b, "app-misc", "historic-pkg-1.0",
+        bdepend="dev-libs/removed-bdep dev-libs/masked-bdep",
+        repo="safety", counter=1, with_bin=False,
+    )
+    _run_m98_case(
+        "M98b-bdeps-auto-skips-removed-and-masked-bdep",
+        ep98b, ["-uDN1", "--dynamic-deps=n", "app-misc/historic-pkg"],
+        want_cpvs=set(),
     )
 
     return failures

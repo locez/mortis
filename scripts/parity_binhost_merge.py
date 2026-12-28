@@ -11,6 +11,7 @@ full lifecycle differential parity against real `emerge -1K --nodeps` & `emerge 
      so preserved libs are reclaimed cleanly -> diff_roots
 """
 
+import concurrent.futures
 import os
 import shutil
 import time
@@ -44,6 +45,7 @@ def run_binhost_merge_suite(
     workdir: Path,
     binhost_cache: Path | None,
     helpers: dict,
+    jobs: int = 1,
 ) -> list[str]:
     print(f"=== Suite 4: Real Gentoo Binhost 16-Pkg Full-Lifecycle Merge Parity ({binhost}) ===")
     is_root = os.geteuid() == 0
@@ -57,10 +59,11 @@ def run_binhost_merge_suite(
     base = workdir / "binhost_merge"
     shutil.rmtree(base, ignore_errors=True)
     cache_dir = binhost_cache if binhost_cache is not None else (base / "cache")
-    pkgdir, cfg, root_ref, root_nat, tmpdir = (
-        base / "pkgdir", base / "cfg", base / "root_ref", base / "root_nat", base / "tmp",
+    pkgdir, cfg_ref, cfg_nat, root_ref, root_nat = (
+        base / "pkgdir", base / "cfg_ref", base / "cfg_nat", base / "root_ref", base / "root_nat",
     )
-    for d in (cache_dir, pkgdir, base / "distfiles", tmpdir):
+    tmpdir_ref, tmpdir_nat = base / "tmp_ref", base / "tmp_nat"
+    for d in (cache_dir, pkgdir, base / "distfiles", tmpdir_ref, tmpdir_nat):
         d.mkdir(parents=True, exist_ok=True)
     helpers["init_merged_usr_root"](root_ref)
     helpers["init_merged_usr_root"](root_nat)
@@ -76,27 +79,26 @@ def run_binhost_merge_suite(
     )
     repos_txt = f"[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\n{extra_profile_repos}"
 
-    (cfg / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
-    os.symlink(profile_target, cfg / "etc/portage/make.profile")
-    (cfg / "etc/portage/repos.conf/repos.conf").write_text(repos_txt)
-    (cfg / "etc/portage/make.conf").write_text(
-        f'DISTDIR="{base}/distfiles"\nPKGDIR="{pkgdir}"\nPORTAGE_TMPDIR="{tmpdir}"\n'
-        'ACCEPT_KEYWORDS="amd64 ~amd64"\nACCEPT_LICENSE="*"\n'
-        'CONFIG_PROTECT="/etc"\nCONFIG_PROTECT_MASK="/etc/env.d"\n'
-        'FEATURES="preserve-libs protect-owned unmerge-orphans xattr config-protect-if-modified '
-        'pkgdir-index-trusted binpkg-docompress binpkg-dostrip -sandbox -usersandbox -userpriv -fakeroot '
-        '-ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -binpkg-request-signature binpkg-ignore-signature"\n'
-    )
+    for cdir, tdir in ((cfg_ref, tmpdir_ref), (cfg_nat, tmpdir_nat)):
+        (cdir / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
+        os.symlink(profile_target, cdir / "etc/portage/make.profile")
+        (cdir / "etc/portage/repos.conf/repos.conf").write_text(repos_txt)
+        (cdir / "etc/portage/make.conf").write_text(
+            f'DISTDIR="{base}/distfiles"\nPKGDIR="{pkgdir}"\nPORTAGE_TMPDIR="{tdir}"\n'
+            'ACCEPT_KEYWORDS="amd64 ~amd64"\nACCEPT_LICENSE="*"\n'
+            'CONFIG_PROTECT="/etc"\nCONFIG_PROTECT_MASK="/etc/env.d"\n'
+            'FEATURES="preserve-libs protect-owned unmerge-orphans xattr config-protect-if-modified '
+            'pkgdir-index-trusted binpkg-docompress binpkg-dostrip -sandbox -usersandbox -userpriv -fakeroot '
+            '-ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -binpkg-request-signature binpkg-ignore-signature"\n'
+        )
 
     t_dl = time.monotonic()
-    idx_path = cache_dir / "Packages"
-    helpers["fetch_url"](f"{binhost.rstrip('/')}/Packages", idx_path)
+    idx_path = helpers["fetch_packages_index"](binhost, workdir)
     by_cp: dict[str, list[dict]] = {}
     for st in helpers["parse_packages_index"](idx_path.read_text(errors="replace")):
         by_cp.setdefault(helpers["cpv_to_cp"](st["CPV"]), []).append(st)
 
-    pkg_entries, atoms_by_cp = [], {}
-    total_bytes = 0
+    selected = []
     for cp in BINHOST_STRESS_PKGS:
         cands = by_cp.get(cp)
         if not cands:
@@ -109,8 +111,24 @@ def run_binhost_merge_suite(
         rel_remote = chosen.get("PATH") or f"{cp}/{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
         if not rel_remote.endswith(".gpkg.tar"):
             continue
-        cached = cache_dir / rel_remote
-        helpers["fetch_url"](f"{binhost.rstrip('/')}/{rel_remote.lstrip('/')}", cached)
+        selected.append((cp, cpv, bid, chosen, rel_remote))
+
+    def _fetch_one(item):
+        cp, cpv, bid, chosen, rel_remote = item
+        cached, hit = helpers["fetch_binpkg_cached"](binhost, rel_remote, chosen, cache_dir)
+        return cp, cpv, bid, chosen, cached, hit
+
+    if jobs > 1 and len(selected) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(selected))) as ex:
+            fetched = list(ex.map(_fetch_one, selected))
+    else:
+        fetched = [_fetch_one(it) for it in selected]
+
+    pkg_entries, atoms_by_cp = [], {}
+    total_bytes, cache_hits = 0, 0
+    for cp, cpv, bid, chosen, cached, hit in fetched:
+        if hit:
+            cache_hits += 1
         total_bytes += cached.stat().st_size
         local_rel = Path(cp) / f"{cpv.split('/', 1)[1]}-{bid}.gpkg.tar"
         local_dest = pkgdir / local_rel
@@ -124,7 +142,11 @@ def run_binhost_merge_suite(
 
     helpers["write_packages_index"](pkgdir, pkg_entries)
     pkg_idx_snap = (pkgdir / "Packages").read_text()
-    print(f"  Fetched {len(atoms_by_cp)} real GPKGs ({total_bytes / (1024 * 1024):.1f} MiB) in {time.monotonic() - t_dl:.1f}s")
+    print(
+        f"  Fetched {len(atoms_by_cp)} real GPKGs "
+        f"({cache_hits} cached, {len(atoms_by_cp) - cache_hits} downloaded, "
+        f"{total_bytes / (1024 * 1024):.1f} MiB) in {time.monotonic() - t_dl:.1f}s"
+    )
 
     nonroot_env = portage_nonroot_env()
     failures: list[str] = []
@@ -140,28 +162,35 @@ def run_binhost_merge_suite(
         return False
 
     def run_both(op: str, atoms: list[str], label: str, *, allow_foreign_owned_empty_dirs: bool = False):
-        timings = {}
-        for side, root in (("ref", root_ref), ("nat", root_nat)):
-            (pkgdir / "Packages").write_text(pkg_idx_snap)
+        (pkgdir / "Packages").write_text(pkg_idx_snap)
+
+        def _run_side(side: str, cfg_side: Path, root: Path, tmp_side: Path) -> tuple[str, float]:
             env = {
-                **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(cfg), "ROOT": str(root),
-                "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
+                **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(cfg_side), "ROOT": str(root),
+                "PORTAGE_TMPDIR": str(tmp_side), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
             }
             if op == "merge":
                 if side == "ref" and is_root:
-                    cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg), "--root", str(root), "-1K", "--nodeps", "--binpkg-respect-use=n"]
+                    cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg_side), "--root", str(root), "-1K", "--nodeps", "--binpkg-respect-use=n"]
                 else:
                     backend = "portage" if side == "ref" else "native"
-                    cmd = [str(mortis_bin), "weave", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root), "-1K", "--binpkg-respect-use=n"]
+                    cmd = [str(mortis_bin), "weave", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg_side), "--root", str(root), "-1K", "--binpkg-respect-use=n"]
             else:
                 if side == "ref" and is_root:
-                    cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg), "--root", str(root), "-c"]
+                    cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg_side), "--root", str(root), "-c"]
                 else:
                     backend = "portage" if side == "ref" else "native"
-                    cmd = [str(mortis_bin), "prune", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg), "--root", str(root), "-c"]
+                    cmd = [str(mortis_bin), "prune", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg_side), "--root", str(root), "-c"]
             t0 = time.monotonic()
             run_cmd([*cmd, *atoms], env=env, check=True)
-            timings[side] = time.monotonic() - t0
+            return side, time.monotonic() - t0
+
+        sides = (("ref", cfg_ref, root_ref, tmpdir_ref), ("nat", cfg_nat, root_nat, tmpdir_nat))
+        if jobs >= 2:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                timings = dict(ex.map(lambda s: _run_side(*s), sides))
+        else:
+            timings = dict(_run_side(*s) for s in sides)
         diffs = helpers["diff_roots"](root_ref, root_nat, check_ownership=is_root, extra_vdb_keys=("PROVIDES", "REQUIRES"))
         if allow_foreign_owned_empty_dirs:
             # Portage _unmerge_dirs only checks others_in_slot and rmdirs empty dirs still owned by

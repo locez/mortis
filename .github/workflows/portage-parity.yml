@@ -9,6 +9,11 @@ on:
         description: Gentoo binhost base URL for real .gpkg.tar parity checks
         required: false
         default: https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64
+      full_tree_solve:
+        description: Run full ~19k-CPN ::gentoo SAT solve audit (~10-15m on 4 cores)
+        type: boolean
+        required: false
+        default: true
   push:
     branches: [main]
     paths:
@@ -58,6 +63,21 @@ jobs:
           restore-keys: |
             gentoo-parity-${{ env.RUST_TOOLCHAIN }}-
 
+      - name: Compute binhost cache key
+        id: binhost-cache-key
+        run: |
+          url_hash="$(printf '%s' "${BINHOST}" | sha256sum | cut -c1-16)"
+          bucket="$(date -u +%Y-%m-%d)"
+          echo "key=gentoo-binhost-${url_hash}-${bucket}" >> "${GITHUB_OUTPUT}"
+          echo "prefix=gentoo-binhost-${url_hash}-" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/cache@v4
+        with:
+          path: /github/home/.cache/mortis-binhost
+          key: ${{ steps.binhost-cache-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.binhost-cache-key.outputs.prefix }}
+
       - name: Ensure Rust toolchain is installed
         run: |
           set -euo pipefail
@@ -103,17 +123,25 @@ jobs:
         run: |
           cargo test --release --locked -p mortis-store --test store_hardening live_gentoo_full_tree_parse_audit -- --ignored --nocapture
 
+      # ~90s on 32 cores (~10-15m on 4-core runner): run on weekly schedule & manual dispatch so push CI stays fast.
+      - name: Audit full ::gentoo tree SAT solving (all ~19k CPNs)
+        if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_tree_solve) }}
+        run: |
+          cargo test --release --locked -p mortis-solver --test full_tree_audit live_gentoo_full_tree_solve_audit -- --ignored --nocapture
+
       - name: Run SAT, multi-profile & native merge differential parity against live Portage
         run: |
           python3 scripts/portage-parity.py \
             --mortis target/release/mortis \
             --suite all \
             --strict-overlays \
-            --binhost "${BINHOST}"
+            --binhost "${BINHOST}" \
+            --binhost-cache /github/home/.cache/mortis-binhost
 
       - name: Run 16-package real binhost full-lifecycle merge parity
         run: |
           python3 scripts/portage-parity.py \
             --mortis target/release/mortis \
             --suite binhost-merge \
-            --binhost "${BINHOST}"
+            --binhost "${BINHOST}" \
+            --binhost-cache /github/home/.cache/mortis-binhost
