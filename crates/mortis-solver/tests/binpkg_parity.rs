@@ -4,7 +4,7 @@
 mod common;
 
 use common::{EcoBuilder, cpvs, req};
-use mortis_plan::{ActionKind, ResolveStatus};
+use mortis_plan::{ActionKind, ChangeKind, ResolveRequest, ResolveStatus};
 use mortis_solver::Engine;
 
 fn rebuilt_binaries_data() -> mortis_solver::SolverData {
@@ -211,4 +211,131 @@ fn binpkg_changed_deps_auto_explicit_strip_slots_libc_and_bdeps() {
     let p_bd_y = Engine::resolve_loaded(&data, &r_bd);
     assert!(p_bd_y.is_resolved(), "{:?}", p_bd_y.conflict);
     assert_eq!(p_bd_y.actions[0].kind, ActionKind::Ebuild);
+}
+
+fn binhost_downgrade_eco(repo_versions: &[&str], binpkg_build_time: u64) -> EcoBuilder {
+    let mut eco = EcoBuilder::new();
+    eco.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "gentoobinhost".into(),
+            sync_uri: "https://binhost.example/amd64".into(),
+            location: None,
+            priority: 10,
+            verify_signature: None,
+            frozen: false,
+        });
+    eco.vdb("sys-apps/portage-3.0.84-r1").build_time(2000);
+    for ver in repo_versions {
+        eco.repo(&format!("sys-apps/portage-{ver}"));
+    }
+    eco.binpkg("sys-apps/portage-3.0.83-r2", 1)
+        .build_time(binpkg_build_time)
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+    eco.world(&["sys-apps/portage"]);
+    eco
+}
+
+fn udng_request(usepkgonly: bool, rebuilt_binaries: Option<bool>) -> ResolveRequest {
+    let mut r = req(&["@world"]);
+    r.update = true;
+    r.deep = true;
+    r.newuse = true;
+    r.getbinpkg = true;
+    r.usepkgonly = usepkgonly;
+    r.rebuilt_binaries = rebuilt_binaries;
+    r
+}
+
+#[test]
+fn rebuilt_binaries_downgrades_to_binhost_version_matching_portage() {
+    // (1) `-uDNG`: installed VDB 3.0.84-r1 (bt=2000), binhost 3.0.83-r2 (bt=1000)
+    //     -> plans ActionKind::Binpkg ChangeKind::Downgrade to 3.0.83-r2.
+    let data_both_repos = binhost_downgrade_eco(&["3.0.84-r1", "3.0.83-r2"], 1000).build();
+    let p_udng = Engine::resolve_loaded(&data_both_repos, &udng_request(true, None));
+    assert!(p_udng.is_resolved(), "{:?}", p_udng.conflict);
+    assert_eq!(p_udng.actions.len(), 1, "{:?}", cpvs(&p_udng));
+    let act = &p_udng.actions[0];
+    assert_eq!(act.cpv, "sys-apps/portage-3.0.83-r2");
+    assert_eq!(act.kind, ActionKind::Binpkg);
+    assert_eq!(act.change, ChangeKind::Downgrade);
+    assert_eq!(act.old_cpv.as_deref(), Some("sys-apps/portage-3.0.84-r1"));
+
+    // (2) `-uDNg` (`!usepkgonly`, source ebuild 3.0.84-r1 visible, auto rebuilt-binaries OFF):
+    //     keeps installed 3.0.84-r1 (0 actions — no downgrade).
+    let p_soft = Engine::resolve_loaded(&data_both_repos, &udng_request(false, None));
+    assert!(p_soft.is_resolved(), "{:?}", p_soft.conflict);
+    assert!(p_soft.actions.is_empty(), "{:?}", cpvs(&p_soft));
+
+    // (3) `-uDNG` when binhost 3.0.83-r2 has build_time == 0 or == vdb.build_time (2000):
+    //     keeps installed 3.0.84-r1 (0 actions).
+    for bt in [0, 2000] {
+        let data_skip = binhost_downgrade_eco(&["3.0.84-r1", "3.0.83-r2"], bt).build();
+        let p_skip = Engine::resolve_loaded(&data_skip, &udng_request(true, None));
+        assert!(p_skip.is_resolved(), "{:?}", p_skip.conflict);
+        assert!(
+            p_skip.actions.is_empty(),
+            "bt={bt} should keep installed VDB, got {:?}",
+            cpvs(&p_skip)
+        );
+    }
+
+    // (4) `-uDNg --rebuilt-binaries` when higher visible source ebuild 3.0.84-r1 exists
+    //     (`unbuilt_pkg > built_pkg`, Portage depgraph.py:8467): keeps 3.0.84-r1 (0 actions).
+    let p_higher_src = Engine::resolve_loaded(&data_both_repos, &udng_request(false, Some(true)));
+    assert!(p_higher_src.is_resolved(), "{:?}", p_higher_src.conflict);
+    assert!(p_higher_src.actions.is_empty(), "{:?}", cpvs(&p_higher_src));
+
+    // (5) `-uDNg --rebuilt-binaries` when NO source ebuild > built_pkg exists
+    //     (only 3.0.83-r2 source + binpkg visible, while VDB has 3.0.84-r1):
+    //     downgrades to binpkg 3.0.83-r2.
+    let data_no_higher = binhost_downgrade_eco(&["3.0.83-r2"], 1000).build();
+    let p_downgrade_src = Engine::resolve_loaded(&data_no_higher, &udng_request(false, Some(true)));
+    assert!(
+        p_downgrade_src.is_resolved(),
+        "{:?}",
+        p_downgrade_src.conflict
+    );
+    assert_eq!(
+        p_downgrade_src.actions.len(),
+        1,
+        "{:?}",
+        cpvs(&p_downgrade_src)
+    );
+    let act2 = &p_downgrade_src.actions[0];
+    assert_eq!(act2.cpv, "sys-apps/portage-3.0.83-r2");
+    assert_eq!(act2.kind, ActionKind::Binpkg);
+    assert_eq!(act2.change, ChangeKind::Downgrade);
+    assert_eq!(act2.old_cpv.as_deref(), Some("sys-apps/portage-3.0.84-r1"));
+}
+
+#[test]
+fn rebuilt_binaries_fallback_never_downgrades_to_ebuild_or_below_visible_ebuild() {
+    // VDB has 3.0.84-r1 (bt=2000); repo has visible 3.0.83-r2 & 3.0.82;
+    // binpkg 3.0.83-r2 (bt=1000) is unsatisfiable due to a missing runtime dep,
+    // while binpkg 3.0.82 (bt=900) and ebuild 3.0.83-r2 are satisfiable.
+    let mut eco = binhost_downgrade_eco(&["3.0.83-r2", "3.0.82"], 1000);
+    eco.binpkgs.last_mut().unwrap().rdepend = "app-misc/missing".into();
+    eco.binpkg("sys-apps/portage-3.0.82", 1)
+        .build_time(900)
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+    let data = eco.build();
+
+    // Under `-uDNg --rebuilt-binaries --binpkg-changed-deps=n`:
+    // `top_meta` is binpkg 3.0.83-r2 (`rebuilt_binpkg_preferred = true`), which fails in SAT;
+    // neither ebuild 3.0.83-r2 nor lower binpkg 3.0.82 (since visible ebuild 3.0.83-r2 > 3.0.82)
+    // may beat installed VDB 3.0.84-r1.
+    let mut r_soft = udng_request(false, Some(true));
+    r_soft.binpkg_changed_deps = Some(false);
+    let p_soft = Engine::resolve_loaded(&data, &r_soft);
+    assert!(p_soft.is_resolved(), "{:?}", p_soft.conflict);
+    assert!(p_soft.actions.is_empty(), "{:?}", cpvs(&p_soft));
+
+    // Under `-uDNG` (no visible source ebuilds): once binpkg 3.0.83-r2 fails in SAT,
+    // binpkg 3.0.82 (bt=900 != 2000) cleanly replaces VDB 3.0.84-r1.
+    let p_only = Engine::resolve_loaded(&data, &udng_request(true, None));
+    assert!(p_only.is_resolved(), "{:?}", p_only.conflict);
+    assert_eq!(cpvs(&p_only), ["sys-apps/portage-3.0.82"]);
+    assert_eq!(p_only.actions[0].kind, ActionKind::Binpkg);
+    assert_eq!(p_only.actions[0].change, ChangeKind::Downgrade);
 }

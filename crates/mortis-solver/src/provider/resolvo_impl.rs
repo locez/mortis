@@ -197,6 +197,19 @@ impl DependencyProvider for PortageProvider<'_> {
                             .find_map(|s| st.meta.get(s).map(|m| m.as_ref()).filter(|m| m.is_vdb))
                     });
                 let installed_repo = vdb_meta_opt.map(|m| m.repo.as_str());
+                let highest_visible_ebuild_ver = if !self.request.usepkgonly
+                    && vdb_meta_opt.is_some_and(|vm| vm.rebuilt_binpkg_preferred)
+                {
+                    solvables
+                        .iter()
+                        .copied()
+                        .filter_map(|s| st.meta.get(&s))
+                        .filter(|m| !m.is_vdb && !m.is_binpkg && m.excluded.is_none())
+                        .map(|m| &m.cpv.version)
+                        .max()
+                } else {
+                    None
+                };
 
                 solvables.sort_by(|a, b| {
                     let (Some(ma), Some(mb)) = (st.meta.get(a), st.meta.get(b)) else {
@@ -209,37 +222,32 @@ impl DependencyProvider for PortageProvider<'_> {
                         let Some(vm) = vdb_meta_opt else {
                             return 0;
                         };
-                        if vm.same_ver_rebuild_preferred || vm.speculative_subslot_rebuild {
-                            // Prefer >= VDB visible replacements over VDB; never
-                            // rank a lower-version downgrade ahead of installed VDB.
-                            if m.is_vdb {
-                                1
-                            } else if m.cpv.version >= vm.cpv.version {
-                                0
-                            } else {
-                                2
-                            }
-                        } else if vm.upgrade_ver_preferred || vm.rebuilt_binpkg_preferred {
-                            // Strictly higher versions (when upgrading) or rebuilt binpkgs
-                            // (`BUILD_TIME != installed`) beat VDB; VDB beats same-version
-                            // source ebuilds and unchanged/lower candidates on holdback.
-                            if m.is_vdb {
-                                1
-                            } else if (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
-                                || (vm.rebuilt_binpkg_preferred
-                                    && m.is_binpkg
-                                    && m.cpv.version >= vm.cpv.version
-                                    && m.build_time != 0
-                                    && m.build_time != vm.build_time)
-                            {
-                                0
-                            } else {
-                                2
-                            }
-                        } else {
+                        let any_pref = vm.same_ver_rebuild_preferred
+                            || vm.speculative_subslot_rebuild
+                            || vm.upgrade_ver_preferred
+                            || vm.rebuilt_binpkg_preferred;
+                        if !any_pref {
                             // No upgrade/rebuild requested: keep VDB first.
-                            if m.is_vdb { 0 } else { 1 }
+                            return if m.is_vdb { 0 } else { 1 };
                         }
+                        if m.is_vdb {
+                            return 1;
+                        }
+                        // Only `rebuilt_binpkg_preferred` may downgrade VDB (binpkgs only,
+                        // with no strictly higher visible source ebuild — Portage
+                        // `depgraph.py:8461-8485`); all other rebuild/upgrade triggers
+                        // require `>=` or `>` installed VDB version.
+                        let beats_vdb = ((vm.same_ver_rebuild_preferred
+                            || vm.speculative_subslot_rebuild)
+                            && m.cpv.version >= vm.cpv.version)
+                            || (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
+                            || (vm.rebuilt_binpkg_preferred
+                                && m.is_binpkg
+                                && m.build_time != 0
+                                && m.build_time != vm.build_time
+                                && highest_visible_ebuild_ver
+                                    .is_none_or(|ev| m.cpv.version >= *ev));
+                        if beats_vdb { 0 } else { 2 }
                     };
                     bucket(ma)
                         .cmp(&bucket(mb))

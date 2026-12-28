@@ -787,11 +787,13 @@ impl<'a> PortageProvider<'a> {
                 let higher_ver = want_check
                     && self.request.update
                     && top_meta.cpv.version > vdb_meta.cpv.version;
+                // Portage `depgraph.py:8449-8485`: rebuilt binaries do NOT require
+                // `built_pkg >= inst_pkg`; only `!(unbuilt_pkg > built_pkg)` (which
+                // `top_meta.is_binpkg` guarantees) and `build_time != 0 && != inst`.
                 let rebuilt_binpkg = want_check
                     && self.rebuilt_binaries_enabled()
                     && !self.request.noreplace
                     && top_meta.is_binpkg
-                    && can_rebuild
                     && top_meta.build_time != 0
                     && top_meta.build_time != vdb_meta.build_time;
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
@@ -799,6 +801,7 @@ impl<'a> PortageProvider<'a> {
                 if (use_rebuild || slot_rebuild) && can_rebuild {
                     vdb_meta.same_ver_rebuild_preferred = true;
                     vdb_meta.upgrade_ver_preferred = higher_ver;
+                    vdb_meta.rebuilt_binpkg_preferred = rebuilt_binpkg;
                     Some(*top_sid)
                 } else if higher_ver {
                     vdb_meta.upgrade_ver_preferred = true;
