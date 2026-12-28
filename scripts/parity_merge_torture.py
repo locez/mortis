@@ -9,16 +9,28 @@ Exercises filesystem/VDB edge cases in isolated `/tmp` merged-usr roots:
 - T4: Intra-package hardlinks, `user.*` xattrs, spaces in paths, and non-empty `EPREFIX` merge parity
 - T5: Bidirectional `FEATURES=buildpkg` interop (`mortis` build -> `emerge -1K` install) +
       `pkg_preinst` failure rollback safety (intact old package, zero `-MERGING-*` remnants)
+- T12: Merged-usr internal collision (`/bin/foo -> /usr/bin/foo` + `/usr/bin/foo`) without `ELOOP`
+- T13: Directory symlink unmerge protection (`/opt/shared -> real` foreign/non-empty) + `UNINSTALL_IGNORE`
+- T14: Transitive `preserved-libs` (`app -> libfoo.so.1 -> libbar.so.1`), hardlinked SONAME alias,
+       and `gcc`-style `env.d` LDPATH update before preserved-lib pruning
+- T15: Consolidated-only `#format=1` VDB (`delete_individual=True`) upgrade/unmerge,
+       `FEATURES=suidctl` zero-hook SUID stripping, and `SkipConfMem` `merge-use-vdb` handoff to Portage
+- T16: Real Gentoo Prefix (`ROOT` + `EPREFIX=/opt/gentoo`) `CONFIG_PROTECT`, `preserved-libs`,
+       `mortis belongs`, `@module-rebuild`, and cross-process Portage `fcntl.lockf` lock contention
 """
 
+import io
+import json
 import os
 import shutil
 import stat
 import struct
+import tarfile
 import time
 from pathlib import Path
 
 from parity_extra import portage_nonroot_env, run_cmd
+from parity_sync import _hold_portage_lock_subprocess
 
 
 def build_minimal_elf32(is_shared: bool, soname: str = "", needed: str = "") -> bytes:
@@ -95,11 +107,17 @@ def _build_pkg(
     provides: str = "",
     requires: str = "",
     eprefix: str = "",
+    defined_phases: str = "-",
+    ebuild_body: str | None = None,
+    env_extra: str = "",
+    repo: str = "gentoo",
+    img_tar_bytes: bytes | None = None,
 ):
     rel = Path(helpers["cpv_to_cp"](f"{cat}/{pf}")) / f"{pf}-1.gpkg.tar"
     dest = pkgdir / rel
     size_sum = sum(len(e[3]) for e in img_entries if e[0] == "file")
-    env_bz2 = helpers["xform_bytes"](b'declare -x EAPI="8"\n', ["bzip2", "-1", "-c"])
+    env_src = f'declare -x EAPI="8"\n{env_extra}'.encode()
+    env_bz2 = helpers["xform_bytes"](env_src, ["bzip2", "-1", "-c"])
     meta_kv = [
         ("CATEGORY", cat),
         ("PF", pf),
@@ -107,15 +125,16 @@ def _build_pkg(
         ("EAPI", "8"),
         ("KEYWORDS", "amd64"),
         ("LICENSE", "MIT"),
-        ("DEFINED_PHASES", "-"),
+        ("DEFINED_PHASES", defined_phases),
         ("BUILD_ID", "1"),
         ("BUILD_TIME", "1700000000"),
         ("CHOST", "x86_64-pc-linux-gnu"),
         ("SIZE", str(size_sum)),
-        ("repository", "gentoo"),
+        ("repository", repo),
     ]
     if eprefix:
         meta_kv.append(("EPREFIX", eprefix))
+    eb_text = ebuild_body if ebuild_body is not None else f'EAPI=8\nSLOT="{slot}"\nKEYWORDS="amd64"\n'
     meta = (
         [("file", f"metadata/{k}", 0o644, f"{v}\n".encode()) for k, v in meta_kv]
         + [
@@ -123,15 +142,17 @@ def _build_pkg(
             ("file", "metadata/PROVIDES", 0o644, provides.encode()),
             ("file", "metadata/REQUIRES", 0o644, requires.encode()),
             ("file", "metadata/environment.bz2", 0o644, env_bz2),
-            ("file", f"metadata/{pf}.ebuild", 0o644, f'EAPI=8\nSLOT="{slot}"\nKEYWORDS="amd64"\n'.encode()),
+            ("file", f"metadata/{pf}.ebuild", 0o644, eb_text.encode()),
         ]
     )
-    helpers["build_gpkg"](dest, f"{pf}-1", helpers["make_tar_bytes"](meta), helpers["make_tar_bytes"](img_entries), "zst")
+    img_tar = img_tar_bytes if img_tar_bytes is not None else helpers["make_tar_bytes"](img_entries)
+    helpers["build_gpkg"](dest, f"{pf}-1", helpers["make_tar_bytes"](meta), img_tar, "zst")
     base_meta = {
         "CPV": f"{cat}/{pf}",
         "SLOT": slot,
         "BUILD_ID": "1",
-        "DEFINED_PHASES": "-",
+        "DEFINED_PHASES": defined_phases,
+        "REPO": repo,
         "PROVIDES": provides.strip(),
         "REQUIRES": requires.strip(),
     }
@@ -142,8 +163,20 @@ def _setup_torture_overlay(overlay: Path):
     (overlay / "profiles").mkdir(parents=True, exist_ok=True)
     (overlay / "metadata").mkdir(parents=True, exist_ok=True)
     (overlay / "profiles/repo_name").write_text("torture-ov\n")
-    (overlay / "profiles/categories").write_text("app-misc\ndev-libs\n")
+    (overlay / "profiles/categories").write_text("app-misc\ndev-libs\nsys-kernel\n")
     (overlay / "metadata/layout.conf").write_text("masters = gentoo\nthin-manifests = true\nsign-manifests = false\n")
+
+    # T16d: kernel module package in overlay so `@module-rebuild` resolves cleanly under Prefix
+    kmod_dir = overlay / "sys-kernel/torture-pfx-mod"
+    kmod_dir.mkdir(parents=True, exist_ok=True)
+    (kmod_dir / "torture-pfx-mod-1.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="Prefix module-rebuild parity"\nSLOT="0"\nKEYWORDS="amd64 ~amd64"\n'
+        'LICENSE="MIT"\nS="${WORKDIR}"\n'
+        'src_install() {\n'
+        '\tdodir /lib/modules/6.12/extra\n'
+        '\techo "kmod" > "${ED}/lib/modules/6.12/extra/pfxmod.ko" || die\n'
+        '}\n'
+    )
 
     # T5a: simple source ebuild for FEATURES=buildpkg interop
     bpkg_dir = overlay / "app-misc/torture-bpkg"
@@ -217,7 +250,7 @@ def run_merge_torture_suite(
     extra_profile_repos: str,
     helpers: dict,
 ) -> list[str]:
-    print("=== Tier 3b: High-Risk mortis-merge Torture Parity (T1-T5) ===")
+    print("=== Tier 3b: High-Risk mortis-merge Torture Parity (T1-T5, T12-T16) ===")
     is_root = os.geteuid() == 0
     base = workdir / "merge_torture"
     shutil.rmtree(base, ignore_errors=True)
@@ -692,5 +725,576 @@ def run_merge_torture_suite(
         failures.append(f"[T5b] VDB corrupted after failed preinst: v1={vdb_v1.is_dir()} v2={vdb_v2.exists()} remnants={remnants}")
     else:
         print("  [OK] T5b-preinst-failure-rollback: v1 payload & VDB intact, 0 remnants")
+
+    failures.extend(
+        _run_merge_torture_t12_t16(
+            mortis_bin, base, profile_target, repos_txt, tmpdir, helpers, is_root, nonroot_env
+        )
+    )
+    return failures
+
+
+def _run_merge_torture_t12_t16(
+    mortis_bin: Path,
+    base: Path,
+    profile_target: Path,
+    repos_txt: str,
+    tmpdir: Path,
+    helpers: dict,
+    is_root: bool,
+    nonroot_env: dict,
+) -> list[str]:
+    """T12-T16 differential parity scenarios against real Portage 3.0.83."""
+    failures: list[str] = []
+    elf64 = helpers["build_minimal_elf64"]
+
+    def fail(tag: str, msg: str):
+        print(f"  [FAIL] {tag}: {msg}")
+        failures.append(f"[{tag}] {msg}")
+
+    def make_env(cfg_dir: Path, root: Path, extra_env: dict | None = None) -> dict[str, str]:
+        env = {
+            **os.environ, **nonroot_env,
+            "PORTAGE_CONFIGROOT": str(cfg_dir), "ROOT": str(root),
+            "PORTAGE_TMPDIR": str(tmpdir),
+            "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
+        }
+        env.pop("EPREFIX", None)
+        env.pop("PORTAGE_OVERRIDE_EPREFIX", None)
+        if extra_env:
+            env.update(extra_env)
+        return env
+
+    def run_side(
+        side: str, op: str, atoms: list[str], *,
+        cfg_dir: Path, root: Path, use_binpkg: bool = True,
+        extra_env: dict | None = None, check: bool = True, force_portage_backend: bool = False,
+    ):
+        env = make_env(cfg_dir, root, extra_env)
+        if op == "merge":
+            if side == "ref" and is_root and not force_portage_backend:
+                cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg_dir), "--root", str(root), "-1", "--nodeps"]
+            else:
+                backend = "portage" if (side == "ref" or force_portage_backend) else "native"
+                cmd = [str(mortis_bin), "weave", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg_dir), "--root", str(root), "-1"]
+            if use_binpkg:
+                cmd.extend(["-K", "--binpkg-respect-use=n"])
+        elif op == "unmerge":
+            if side == "ref" and is_root and not force_portage_backend:
+                cmd = ["emerge", "--ignore-default-opts", "--color=n", "--config-root", str(cfg_dir), "--root", str(root), "-c"]
+            else:
+                backend = "portage" if (side == "ref" or force_portage_backend) else "native"
+                cmd = [str(mortis_bin), "prune", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg_dir), "--root", str(root), "-c"]
+        else:
+            raise ValueError(op)
+        return run_cmd([*cmd, *atoms], env=env, check=check)
+
+    def check_diff(label: str, r_ref: Path, r_nat: Path, *, eprefix: str = "", ignore_vdb_keys: tuple[str, ...] = ()):
+        diffs = helpers["diff_roots"](r_ref, r_nat, check_ownership=is_root, eprefix=eprefix, ignore_vdb_keys=ignore_vdb_keys)
+        if diffs:
+            print(f"  [FAIL] {label}: {len(diffs)} diff(s)")
+            for d in diffs[:15]:
+                print(f"    [DIFF] {d}")
+            failures.extend(f"[{label}] {d}" for d in diffs[:15])
+        else:
+            print(f"  [OK] {label}: 0 diffs")
+
+    def img_with_dirs(items: list) -> list:
+        """Prepend deduplicated ancestor `dir` entries (0o755) for all image entries."""
+        dirs, seen = [], set()
+        for item in items:
+            cur = ""
+            parts = item[1].split("/")
+            limit = len(parts) if item[0] == "dir" else len(parts) - 1
+            for part in parts[:limit]:
+                cur = f"{cur}/{part}" if cur else part
+                if cur not in seen:
+                    seen.add(cur)
+                    dirs.append(("dir", cur, 0o755))
+        return dirs + [it for it in items if it[0] != "dir"]
+
+    def make_so_pkg(pdir: Path, cat: str, pf: str, slot: str, lib_dir: str, soname: str, payload: bytes, *, needed: str = "", eprefix: str = ""):
+        so_ver = f"{soname}.0.0"
+        rel_dir = lib_dir.lstrip("/")
+        return _build_pkg(
+            pdir, helpers, cat, pf, slot,
+            img_with_dirs([
+                ("file", f"image/{rel_dir}/{so_ver}", 0o755, payload),
+                ("sym", f"image/{rel_dir}/{soname}", so_ver),
+            ]),
+            eprefix=eprefix,
+            needed2=f"X86_64;{lib_dir}/{so_ver};{soname};;{needed};x86_64\n",
+            provides=f"x86_64: {soname}\n",
+            requires=f"x86_64: {needed}\n" if needed else "",
+        )
+
+    def make_app_pkg(pdir: Path, pf: str, bin_path: str, payload: bytes, needed: str, *, eprefix: str = ""):
+        return _build_pkg(
+            pdir, helpers, "app-misc", pf, "0",
+            img_with_dirs([("file", f"image/{bin_path.lstrip('/')}", 0o755, payload)]),
+            eprefix=eprefix,
+            needed2=f"X86_64;{bin_path};;;{needed};x86_64\n",
+            requires=f"x86_64: {needed}\n",
+        )
+
+    # Build shared GPKG catalog for T12-T15 (non-Prefix).
+    t12_pkgdir = base / "t12_t15_pkgdir"
+    t12_pkgdir.mkdir(parents=True, exist_ok=True)
+    lib_hl1, lib_hl2 = elf64(True, soname="libthl.so.1"), elf64(True, soname="libthl.so.2")
+
+    vdb1_hooks = (
+        'pkg_prerm() {\n'
+        '    mkdir -p "${EROOT}/usr/share" || die\n'
+        '    echo "prerm-${PF}" >> "${EROOT}/usr/share/vdb1-hooks.log" || die\n'
+        '}\n'
+        'pkg_postrm() {\n'
+        '    mkdir -p "${EROOT}/usr/share" || die\n'
+        '    echo "postrm-${PF}" >> "${EROOT}/usr/share/vdb1-hooks.log" || die\n'
+        '}\n'
+    )
+    vdb1_eb = f'EAPI=8\nSLOT="2"\nKEYWORDS="amd64"\n{vdb1_hooks}'
+
+    def make_hl_so_tar(soname_ver: str, soname_link: str, payload: bytes) -> bytes:
+        """Build a tar with matching 0o755 mode on both the target file and its hardlink (like GNU tar)."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for d in ("image", "image/usr", "image/usr/lib64"):
+                ti = tarfile.TarInfo(d)
+                ti.type, ti.mode, ti.mtime = tarfile.DIRTYPE, 0o755, 1_700_000_000
+                tf.addfile(ti)
+            f_ti = tarfile.TarInfo(f"image/usr/lib64/{soname_ver}")
+            f_ti.type, f_ti.mode, f_ti.size, f_ti.mtime = tarfile.REGTYPE, 0o755, len(payload), 1_700_000_000
+            tf.addfile(f_ti, io.BytesIO(payload))
+            l_ti = tarfile.TarInfo(f"image/usr/lib64/{soname_link}")
+            l_ti.type, l_ti.mode, l_ti.mtime, l_ti.linkname = tarfile.LNKTYPE, 0o755, 1_700_000_000, f"image/usr/lib64/{soname_ver}"
+            tf.addfile(l_ti)
+        return buf.getvalue()
+
+    t12_entries = [
+        # T12: merged-usr internal collision (/bin/foo -> /usr/bin/foo + /usr/bin/foo)
+        _build_pkg(t12_pkgdir, helpers, "app-misc", "torture-musr-coll-1.0", "0", img_with_dirs([
+            ("file", "image/usr/bin/musr-foo", 0o755, b"real-binary\n"),
+            ("sym", "image/bin/musr-foo", "/usr/bin/musr-foo"),
+        ])),
+        _build_pkg(t12_pkgdir, helpers, "app-misc", "torture-musr-live-1.0", "0", img_with_dirs([
+            ("file", "image/usr/bin/musr-live", 0o755, b"intact-v1\n"),
+        ])),
+        _build_pkg(t12_pkgdir, helpers, "app-misc", "torture-musr-live-2.0", "0", img_with_dirs([
+            ("file", "image/usr/bin/musr-live", 0o755, b"v2-binary\n"),
+            ("sym", "image/bin/musr-live", "/usr/bin/musr-live"),
+        ])),
+        # T13: directory symlink unmerge protection (bug #326685) + UNINSTALL_IGNORE
+        _build_pkg(t12_pkgdir, helpers, "app-misc", "torture-dirsym-a-1.0", "0", img_with_dirs([
+            ("file", "image/opt/real-foreign/a.txt", 0o644, b"from-a\n"),
+            ("sym", "image/opt/shared-foreign", "real-foreign"),
+            ("dir", "image/opt/real-empty", 0o755),
+            ("sym", "image/opt/shared-empty", "real-empty"),
+            ("file", "image/opt/ignored/keep.ko", 0o644, b"ignored-opt\n"),
+            ("file", "image/lib/modules/6.12/keep.ko", 0o644, b"ignored-kmod\n"),
+        ])),
+        _build_pkg(t12_pkgdir, helpers, "app-misc", "torture-dirsym-b-1.0", "0", img_with_dirs([
+            # Installed THROUGH the directory symlink `/opt/shared-foreign` (matching bug #326685).
+            ("file", "image/opt/shared-foreign/b.txt", 0o644, b"from-b\n"),
+        ])),
+        _build_pkg(t12_pkgdir, helpers, "app-misc", "torture-dirsym-unowned-1.0", "0", img_with_dirs([
+            ("file", "image/opt/real-unowned/a.txt", 0o644, b"from-a\n"),
+            ("sym", "image/opt/shared-unowned", "real-unowned"),
+        ])),
+        # T14a: transitive preserved-libs (app -> libtfoo.so.1 -> libtbar.so.1)
+        make_so_pkg(t12_pkgdir, "dev-libs", "torture-bar-1.0", "0/1", "/usr/lib64", "libtbar.so.1", elf64(True, soname="libtbar.so.1")),
+        make_so_pkg(t12_pkgdir, "dev-libs", "torture-bar-2.0", "0/2", "/usr/lib64", "libtbar.so.2", elf64(True, soname="libtbar.so.2")),
+        make_so_pkg(t12_pkgdir, "dev-libs", "torture-foo-1.0", "0/1", "/usr/lib64", "libtfoo.so.1", elf64(True, soname="libtfoo.so.1", needed="libtbar.so.1"), needed="libtbar.so.1"),
+        make_so_pkg(t12_pkgdir, "dev-libs", "torture-foo-2.0", "0/2", "/usr/lib64", "libtfoo.so.2", elf64(True, soname="libtfoo.so.2")),
+        make_app_pkg(t12_pkgdir, "torture-tapp-1.0", "/usr/bin/tapp", elf64(False, needed="libtfoo.so.1"), "libtfoo.so.1"),
+        make_app_pkg(t12_pkgdir, "torture-tapp-2.0", "/usr/bin/tapp", elf64(False, needed="libtfoo.so.2"), "libtfoo.so.2"),
+        # T14b: hardlinked SONAME alias
+        _build_pkg(
+            t12_pkgdir, helpers, "dev-libs", "torture-hlsoname-1.0", "0/1",
+            [("file", "image/usr/lib64/libthl.so.1.0.0", 0o755, lib_hl1)],
+            needed2="X86_64;/usr/lib64/libthl.so.1.0.0;libthl.so.1;;;x86_64\nX86_64;/usr/lib64/libthl.so.1;libthl.so.1;;;x86_64\n",
+            provides="x86_64: libthl.so.1\n",
+            img_tar_bytes=make_hl_so_tar("libthl.so.1.0.0", "libthl.so.1", lib_hl1),
+        ),
+        _build_pkg(
+            t12_pkgdir, helpers, "dev-libs", "torture-hlsoname-2.0", "0/2",
+            [("file", "image/usr/lib64/libthl.so.2.0.0", 0o755, lib_hl2)],
+            needed2="X86_64;/usr/lib64/libthl.so.2.0.0;libthl.so.2;;;x86_64\nX86_64;/usr/lib64/libthl.so.2;libthl.so.2;;;x86_64\n",
+            provides="x86_64: libthl.so.2\n",
+            img_tar_bytes=make_hl_so_tar("libthl.so.2.0.0", "libthl.so.2", lib_hl2),
+        ),
+        make_app_pkg(t12_pkgdir, "torture-hlapp-1.0", "/usr/bin/hlapp", elf64(False, needed="libthl.so.1"), "libthl.so.1"),
+        make_app_pkg(t12_pkgdir, "torture-hlapp-2.0", "/usr/bin/hlapp", elf64(False, needed="libthl.so.2"), "libthl.so.2"),
+        # T14c: gcc-style env.d LDPATH upgrade before preserved-lib prune (VDB-7)
+        *(
+            _build_pkg(
+                t12_pkgdir, helpers, "sys-devel", f"torture-gcc-{ver}.0", "0",
+                img_with_dirs([
+                    ("file", "image/etc/env.d/05gcc-torture", 0o644, f'LDPATH="/usr/lib/gcc/torture/{ver}"\n'.encode()),
+                    ("file", f"image/usr/lib/gcc/torture/{ver}/libtgcc.so.1", 0o755, elf64(True, soname="libtgcc.so.1")),
+                ]),
+                needed2=f"X86_64;/usr/lib/gcc/torture/{ver}/libtgcc.so.1;libtgcc.so.1;;;x86_64\n",
+                provides="x86_64: libtgcc.so.1\n",
+            )
+            for ver in ("1", "2")
+        ),
+        make_app_pkg(t12_pkgdir, "torture-gccapp-1.0", "/usr/bin/gccapp", elf64(False, needed="libtgcc.so.1"), "libtgcc.so.1"),
+        # T15a: consolidated-only #format=1 VDB (SLOT="2" + prerm/postrm in environment.bz2)
+        *(
+            _build_pkg(
+                t12_pkgdir, helpers, "app-misc", f"torture-vdb1-{ver}.0", "2",
+                img_with_dirs([("file", "image/usr/share/vdb1.txt", 0o644, f"vdb1-v{ver}\n".encode())]),
+                defined_phases="prerm postrm", ebuild_body=vdb1_eb, env_extra=vdb1_hooks,
+            )
+            for ver in ("1", "2")
+        ),
+        # T15b: zero-hook FEATURES=suidctl SUID stripping
+        _build_pkg(t12_pkgdir, helpers, "app-misc", "torture-suid-1.0", "0", img_with_dirs([
+            ("file", "image/usr/bin/suid-allowed", 0o4755, b"#!/bin/sh\n"),
+            ("file", "image/usr/bin/suid-denied", 0o4755, b"#!/bin/sh\n"),
+        ])),
+        # T15c: SkipConfMem + merge-use-vdb handoff
+        *(
+            _build_pkg(
+                t12_pkgdir, helpers, "app-misc", f"torture-confmem-{ver}.0", "0",
+                img_with_dirs([("file", "image/etc/cm-handoff.conf", 0o644, f"default-v{ver}\n".encode())]),
+            )
+            for ver in ("1", "2")
+        ),
+    ]
+    helpers["write_packages_index"](t12_pkgdir, t12_entries)
+
+    # =========================================================================
+    # T12: Merged-usr internal collision (/bin/foo -> /usr/bin/foo + /usr/bin/foo)
+    # =========================================================================
+    t12_ref, t12_nat, t12_cfg = base / "t12_ref", base / "t12_nat", base / "t12_cfg"
+    helpers["init_merged_usr_root"](t12_ref)
+    helpers["init_merged_usr_root"](t12_nat)
+    _write_cfg(t12_cfg, profile_target, repos_txt, base, t12_pkgdir, tmpdir)
+
+    p12a_ref = run_side("ref", "merge", ["=app-misc/torture-musr-coll-1.0"], cfg_dir=t12_cfg, root=t12_ref, check=False)
+    p12a_nat = run_side("nat", "merge", ["=app-misc/torture-musr-coll-1.0"], cfg_dir=t12_cfg, root=t12_nat, check=False)
+    foo_nat = t12_nat / "usr/bin/musr-foo"
+    if p12a_ref.returncode == 0 or p12a_nat.returncode == 0:
+        fail("T12a-merged-usr-internal-collision-fresh", f"expected both to abort: ref={p12a_ref.returncode} nat={p12a_nat.returncode}")
+    elif foo_nat.is_symlink() or foo_nat.exists():
+        fail("T12a-merged-usr-internal-collision-fresh", f"left ELOOP symlink or file behind: {foo_nat}")
+    else:
+        print("  [OK] T12a-merged-usr-internal-collision-fresh: both aborted without ELOOP self-symlink")
+
+    for side, r in (("ref", t12_ref), ("nat", t12_nat)):
+        run_side(side, "merge", ["=app-misc/torture-musr-live-1.0"], cfg_dir=t12_cfg, root=r)
+    p12b_ref = run_side("ref", "merge", ["=app-misc/torture-musr-live-2.0"], cfg_dir=t12_cfg, root=t12_ref, check=False)
+    p12b_nat = run_side("nat", "merge", ["=app-misc/torture-musr-live-2.0"], cfg_dir=t12_cfg, root=t12_nat, check=False)
+    live_nat = t12_nat / "usr/bin/musr-live"
+    if p12b_ref.returncode == 0 or p12b_nat.returncode == 0:
+        fail("T12b-merged-usr-internal-collision-upgrade", f"expected both to abort upgrade: ref={p12b_ref.returncode} nat={p12b_nat.returncode}")
+    elif live_nat.is_symlink() or not live_nat.is_file() or live_nat.read_text() != "intact-v1\n":
+        fail("T12b-merged-usr-internal-collision-upgrade", "live v1 binary was corrupted or replaced by ELOOP symlink")
+    else:
+        check_diff("T12b-merged-usr-internal-collision-upgrade", t12_ref, t12_nat)
+
+    # =========================================================================
+    # T13: Directory symlink unmerge protection + UNINSTALL_IGNORE
+    # =========================================================================
+    t13_ref, t13_nat, t13_cfg = base / "t13_ref", base / "t13_nat", base / "t13_cfg"
+    helpers["init_merged_usr_root"](t13_ref)
+    helpers["init_merged_usr_root"](t13_nat)
+    _write_cfg(
+        t13_cfg, profile_target, repos_txt, base, t12_pkgdir, tmpdir,
+        extra_conf='UNINSTALL_IGNORE="/lib/modules/* /usr/lib/modules/* /opt/ignored/*"\n',
+    )
+    for side, r in (("ref", t13_ref), ("nat", t13_nat)):
+        run_side(side, "merge", ["=app-misc/torture-dirsym-a-1.0"], cfg_dir=t13_cfg, root=r)
+        run_side(side, "merge", ["=app-misc/torture-dirsym-b-1.0"], cfg_dir=t13_cfg, root=r)
+    for side, r in (("ref", t13_ref), ("nat", t13_nat)):
+        run_side(side, "unmerge", ["=app-misc/torture-dirsym-a-1.0"], cfg_dir=t13_cfg, root=r)
+    check_diff("T13a-dir-symlink-foreign-and-uninstall-ignore", t13_ref, t13_nat)
+    for rel_must, is_sym, desc in (
+        ("opt/shared-foreign", True, "foreign-owned dir symlink"),
+        ("opt/real-foreign/b.txt", False, "foreign package file inside target"),
+        ("opt/ignored/keep.ko", False, "custom UNINSTALL_IGNORE file"),
+        ("usr/lib/modules/6.12/keep.ko", False, "default /lib/modules UNINSTALL_IGNORE file"),
+    ):
+        p = t13_nat / rel_must
+        ok = p.is_symlink() if is_sym else p.is_file()
+        if not ok:
+            fail("T13a-dir-symlink-foreign-and-uninstall-ignore", f"missing protected {desc}: {rel_must}")
+    if (t13_nat / "opt/shared-empty").is_symlink() or (t13_nat / "opt/shared-empty").exists():
+        fail("T13a-dir-symlink-foreign-and-uninstall-ignore", "empty unreferenced dir symlink opt/shared-empty was not removed")
+
+    # T13b: Conservative native safety (unowned file inside dir-symlink target preserves symlink without breaking users)
+    run_side("nat", "merge", ["=app-misc/torture-dirsym-unowned-1.0"], cfg_dir=t13_cfg, root=t13_nat)
+    (t13_nat / "opt/real-unowned/manual.txt").write_text("user-file\n")
+    run_side("nat", "unmerge", ["=app-misc/torture-dirsym-unowned-1.0"], cfg_dir=t13_cfg, root=t13_nat)
+    if not (t13_nat / "opt/shared-unowned").is_symlink() or not (t13_nat / "opt/real-unowned/manual.txt").is_file():
+        fail("T13b-dir-symlink-unowned-child-preserved", "native unmerge did not preserve opt/shared-unowned with unowned child")
+    else:
+        print("  [OK] T13b-dir-symlink-unowned-child-preserved: preserved dir symlink over non-empty unowned target")
+
+    # =========================================================================
+    # T14: Transitive preserved-libs + hardlinked SONAME + env.d LDPATH update before prune
+    # =========================================================================
+    t14_ref, t14_nat, t14_cfg = base / "t14_ref", base / "t14_nat", base / "t14_cfg"
+    helpers["init_merged_usr_root"](t14_ref)
+    helpers["init_merged_usr_root"](t14_nat)
+    _write_cfg(t14_cfg, profile_target, repos_txt, base, t12_pkgdir, tmpdir)
+
+    # T14a: app -> libtfoo.so.1 (preserved) -> libtbar.so.1 (transitively preserved) -> reclaim both
+    for side, r in (("ref", t14_ref), ("nat", t14_nat)):
+        run_side(side, "merge", ["=dev-libs/torture-bar-1.0", "=dev-libs/torture-foo-1.0", "=app-misc/torture-tapp-1.0"], cfg_dir=t14_cfg, root=r)
+        run_side(side, "merge", ["=dev-libs/torture-foo-2.0"], cfg_dir=t14_cfg, root=r)
+        run_side(side, "merge", ["=dev-libs/torture-bar-2.0"], cfg_dir=t14_cfg, root=r)
+    check_diff("T14a-transitive-preserved-libs", t14_ref, t14_nat)
+    for rel_lib in ("usr/lib64/libtfoo.so.1.0.0", "usr/lib64/libtbar.so.1.0.0"):
+        if not (t14_nat / rel_lib).is_file():
+            fail("T14a-transitive-preserved-libs", f"transitive preserved lib missing: {rel_lib}")
+    for side, r in (("ref", t14_ref), ("nat", t14_nat)):
+        run_side(side, "merge", ["=app-misc/torture-tapp-2.0"], cfg_dir=t14_cfg, root=r)
+    check_diff("T14a-transitive-preserved-reclaimed", t14_ref, t14_nat)
+    for stale in ("usr/lib64/libtfoo.so.1.0.0", "usr/lib64/libtbar.so.1.0.0"):
+        if (t14_nat / stale).exists():
+            fail("T14a-transitive-preserved-reclaimed", f"stale transitive lib not reclaimed: {stale}")
+
+    # T14b: hardlinked SONAME alias preserved on upgrade & reclaimed on consumer upgrade
+    for side, r in (("ref", t14_ref), ("nat", t14_nat)):
+        run_side(side, "merge", ["=dev-libs/torture-hlsoname-1.0", "=app-misc/torture-hlapp-1.0"], cfg_dir=t14_cfg, root=r)
+        run_side(side, "merge", ["=dev-libs/torture-hlsoname-2.0"], cfg_dir=t14_cfg, root=r)
+    check_diff("T14b-hardlinked-soname-preserved", t14_ref, t14_nat)
+    if not (t14_nat / "usr/lib64/libthl.so.1").is_file():
+        fail("T14b-hardlinked-soname-preserved", "hardlinked SONAME alias libthl.so.1 was not preserved")
+    for side, r in (("ref", t14_ref), ("nat", t14_nat)):
+        run_side(side, "merge", ["=app-misc/torture-hlapp-2.0"], cfg_dir=t14_cfg, root=r)
+    check_diff("T14b-hardlinked-soname-reclaimed", t14_ref, t14_nat)
+
+    # T14c: env.d LDPATH update runs BEFORE preserved-lib prune (gcc upgrade)
+    for side, r in (("ref", t14_ref), ("nat", t14_nat)):
+        run_side(side, "merge", ["=sys-devel/torture-gcc-1.0", "=app-misc/torture-gccapp-1.0"], cfg_dir=t14_cfg, root=r)
+        run_side(side, "merge", ["=sys-devel/torture-gcc-2.0"], cfg_dir=t14_cfg, root=r)
+    # Note: Portage `vartree.py:removeFromContents` removes the pruned `obj` from CONTENTS but leaves
+    # behind the `dir /usr/lib/gcc/torture/1` entry even after `_remove_preserved_libs` rmdirs it on disk;
+    # mortis (`VDB-5`) prunes the deleted empty dir from CONTENTS cleanly. Verify 0 filesystem/registry/
+    # ld.so.conf diffs AND exact CONTENTS equality modulo that single stale Portage dir entry.
+    t14c_diffs = [
+        d for d in helpers["diff_roots"](t14_ref, t14_nat, check_ownership=is_root)
+        if d != "VDB sys-devel/torture-gcc-2.0 CONTENTS mismatch"
+    ]
+    ref_gcc_c = {ln.rsplit(" ", 1)[0] if ln.startswith(("obj ", "sym ")) else ln for ln in (t14_ref / "var/db/pkg/sys-devel/torture-gcc-2.0/CONTENTS").read_text().splitlines()}
+    nat_gcc_c = {ln.rsplit(" ", 1)[0] if ln.startswith(("obj ", "sym ")) else ln for ln in (t14_nat / "var/db/pkg/sys-devel/torture-gcc-2.0/CONTENTS").read_text().splitlines()}
+    ld_nat = (t14_nat / "etc/ld.so.conf").read_text(errors="replace")
+    if t14c_diffs:
+        for d in t14c_diffs[:10]:
+            fail("T14c-envd-ldpath-update-before-prune", d)
+    elif ref_gcc_c - {"dir /usr/lib/gcc/torture/1"} != nat_gcc_c or "dir /usr/lib/gcc/torture/1" in nat_gcc_c:
+        fail("T14c-envd-ldpath-update-before-prune", f"unexpected CONTENTS diff: ref-nat={ref_gcc_c - nat_gcc_c} nat-ref={nat_gcc_c - ref_gcc_c}")
+    elif "/usr/lib/gcc/torture/2" not in ld_nat or (t14_nat / "usr/lib/gcc/torture/1/libtgcc.so.1").exists():
+        fail("T14c-envd-ldpath-update-before-prune", "env.d LDPATH refresh or preserved-lib prune failed")
+    else:
+        print("  [OK] T14c-envd-ldpath-update-before-prune: 0 FS/registry/ld.so.conf diffs + clean empty-dir CONTENTS prune")
+
+    # =========================================================================
+    # T15: Consolidated-only #format=1 VDB, zero-hook suidctl, SkipConfMem merge-use-vdb
+    # =========================================================================
+    import portage.dbapi.vartree as _vt
+
+    # T15a: Consolidated-only #format=1 VDB (`delete_individual=True`) upgrade & unmerge
+    t15_ref, t15_nat, t15_cfg = base / "t15_ref", base / "t15_nat", base / "t15_cfg"
+    helpers["init_merged_usr_root"](t15_ref)
+    helpers["init_merged_usr_root"](t15_nat)
+    _write_cfg(t15_cfg, profile_target, repos_txt, base, t12_pkgdir, tmpdir)
+    for side, r in (("ref", t15_ref), ("nat", t15_nat)):
+        run_side(side, "merge", ["=app-misc/torture-vdb1-1.0"], cfg_dir=t15_cfg, root=r)
+        vdb_v1 = r / "var/db/pkg/app-misc/torture-vdb1-1.0"
+        _vt._consolidate_to_metadata_file(str(vdb_v1), delete_individual=True)
+        if (vdb_v1 / "SLOT").exists() or not (vdb_v1 / "metadata").is_file():
+            fail("T15a-consolidated-vdb-setup", f"{side} delete_individual=True did not remove SLOT / create metadata")
+    for side, r in (("ref", t15_ref), ("nat", t15_nat)):
+        run_side(side, "merge", ["=app-misc/torture-vdb1-2.0"], cfg_dir=t15_cfg, root=r)
+    check_diff("T15a-consolidated-vdb-upgrade", t15_ref, t15_nat)
+    for side, r in (("ref", t15_ref), ("nat", t15_nat)):
+        vdb_v2 = r / "var/db/pkg/app-misc/torture-vdb1-2.0"
+        _vt._consolidate_to_metadata_file(str(vdb_v2), delete_individual=True)
+        run_side(side, "unmerge", ["=app-misc/torture-vdb1-2.0"], cfg_dir=t15_cfg, root=r)
+    check_diff("T15a-consolidated-vdb-unmerge", t15_ref, t15_nat)
+    hook_log_nat = (t15_nat / "usr/share/vdb1-hooks.log").read_text().splitlines() if (t15_nat / "usr/share/vdb1-hooks.log").is_file() else []
+    want_hooks = [
+        "prerm-torture-vdb1-1.0", "postrm-torture-vdb1-1.0",
+        "prerm-torture-vdb1-2.0", "postrm-torture-vdb1-2.0",
+    ]
+    if hook_log_nat != want_hooks:
+        fail("T15a-consolidated-vdb-hooks", f"expected all prerm/postrm hooks from #format=1 DEFINED_PHASES, got {hook_log_nat!r}")
+    else:
+        print("  [OK] T15a-consolidated-vdb-hooks: prerm/postrm executed for both #format=1 upgrade & unmerge")
+
+    # T15b: FEATURES=suidctl zero-hook SUID stripping (minimal profile WITHOUT profile.bashrc!)
+    t15b_prof = base / "t15b_minimal_profile"
+    t15b_prof.mkdir(parents=True, exist_ok=True)
+    (t15b_prof / "eapi").write_text("8\n")
+    (t15b_prof / "make.defaults").write_text('ARCH="amd64"\nACCEPT_KEYWORDS="amd64"\n')
+    t15b_ref, t15b_nat = base / "t15b_ref", base / "t15b_nat"
+    t15b_cfg_ref, t15b_cfg_nat = base / "t15b_cfg_ref", base / "t15b_cfg_nat"
+    helpers["init_merged_usr_root"](t15b_ref)
+    helpers["init_merged_usr_root"](t15b_nat)
+    for cdir in (t15b_cfg_ref, t15b_cfg_nat):
+        _write_cfg(cdir, t15b_prof, repos_txt, base, t12_pkgdir, tmpdir, extra_feats="suidctl")
+        (cdir / "etc/portage/suidctl.conf").write_text("/usr/bin/suid-allowed\n")
+    run_side("ref", "merge", ["=app-misc/torture-suid-1.0"], cfg_dir=t15b_cfg_ref, root=t15b_ref)
+    run_side("nat", "merge", ["=app-misc/torture-suid-1.0"], cfg_dir=t15b_cfg_nat, root=t15b_nat)
+    check_diff("T15b-suidctl-zero-hook-parity", t15b_ref, t15b_nat)
+    m_allow = stat.S_IMODE((t15b_nat / "usr/bin/suid-allowed").stat().st_mode)
+    m_deny = stat.S_IMODE((t15b_nat / "usr/bin/suid-denied").stat().st_mode)
+    suid_conf_nat = (t15b_cfg_nat / "etc/portage/suidctl.conf").read_text()
+    if m_allow != 0o4755 or m_deny != 0o0755 or "#/usr/bin/suid-denied" not in suid_conf_nat:
+        fail("T15b-suidctl-zero-hook-parity", f"modes allow={oct(m_allow)} deny={oct(m_deny)}, conf={suid_conf_nat!r}")
+
+    # T15c: SkipConfMem records source mtime -> Portage FEATURES=merge-use-vdb handoff preserves admin edit
+    t15c_ref, t15c_nat, t15c_cfg = base / "t15c_ref", base / "t15c_nat", base / "t15c_cfg"
+    helpers["init_merged_usr_root"](t15c_ref)
+    helpers["init_merged_usr_root"](t15c_nat)
+    _write_cfg(t15c_cfg, profile_target, repos_txt, base, t12_pkgdir, tmpdir, extra_feats="merge-use-vdb")
+    for side, r in (("ref", t15c_ref), ("nat", t15c_nat)):
+        run_side(side, "merge", ["=app-misc/torture-confmem-1.0"], cfg_dir=t15c_cfg, root=r)
+        (r / "etc/cm-handoff.conf").write_text("admin-edited\n")
+        # Re-merge v1.0: triggers SkipConfMem; VDB CONTENTS must keep source mtime (1700000000), NOT admin mtime!
+        run_side(side, "merge", ["=app-misc/torture-confmem-1.0"], cfg_dir=t15c_cfg, root=r)
+    vdb_cm_line = [
+        ln for ln in (t15c_nat / "var/db/pkg/app-misc/torture-confmem-1.0/CONTENTS").read_text().splitlines()
+        if "/etc/cm-handoff.conf " in ln
+    ]
+    if not vdb_cm_line or not vdb_cm_line[0].endswith(" 1700000000"):
+        fail("T15c-skipconfmem-vdb-mtime", f"expected source mtime 1700000000 after SkipConfMem, got {vdb_cm_line!r}")
+    # Hand off BOTH roots to real Portage (`emerge -1K` or `--merge=portage`) with FEATURES=merge-use-vdb!
+    for r in (t15c_ref, t15c_nat):
+        run_side("ref", "merge", ["=app-misc/torture-confmem-2.0"], cfg_dir=t15c_cfg, root=r)
+    check_diff("T15c-skipconfmem-merge-use-vdb-handoff", t15c_ref, t15c_nat)
+    if (t15c_nat / "etc/cm-handoff.conf").read_text() != "admin-edited\n" or not (t15c_nat / "etc/._cfg0000_cm-handoff.conf").is_file():
+        fail("T15c-skipconfmem-merge-use-vdb-handoff", "Portage merge-use-vdb clobbered admin-edited config after mortis SkipConfMem")
+
+    # =========================================================================
+    # T16: Real Gentoo Prefix (ROOT + EPREFIX=/opt/gentoo) + cross-process fcntl.lockf contention
+    # =========================================================================
+    eprefix = "/opt/gentoo"
+    pfx_rel = eprefix.lstrip("/")
+    t16_ref, t16_nat, t16_pkgdir, t16_cfg = base / "t16_ref", base / "t16_nat", base / "t16_pkgdir", base / "t16_cfg"
+    t16_pkgdir.mkdir(parents=True, exist_ok=True)
+    for r in (t16_ref, t16_nat):
+        eroot = r / pfx_rel
+        helpers["init_merged_usr_root"](eroot)
+        (eroot / "etc/env.d/00basic").write_text(f'LDPATH="{eprefix}/usr/lib64:{eprefix}/usr/lib"\nINFOPATH="{eprefix}/usr/share/info"\n')
+        (eroot / "etc/ld.so.conf").write_text(f"{eprefix}/usr/lib64\n{eprefix}/usr/lib\n")
+        (eroot / "var/log").mkdir(parents=True, exist_ok=True)
+        gdir = eroot / "usr/share/portage/config"
+        gdir.mkdir(parents=True, exist_ok=True)
+        if not (gdir / "make.globals").exists():
+            os.symlink("/usr/share/portage/config/make.globals", gdir / "make.globals")
+    _write_cfg(t16_cfg, profile_target, repos_txt, base, t16_pkgdir, tmpdir)
+    t16_gcfg = t16_cfg / "usr/share/portage/config"
+    t16_gcfg.mkdir(parents=True, exist_ok=True)
+    if not (t16_gcfg / "make.globals").exists():
+        os.symlink("/usr/share/portage/config/make.globals", t16_gcfg / "make.globals")
+    if Path("/usr/share/portage/config/sets").is_dir() and not (t16_gcfg / "sets").exists():
+        os.symlink("/usr/share/portage/config/sets", t16_gcfg / "sets")
+
+    t16_entries = [
+        *(
+            _build_pkg(
+                t16_pkgdir, helpers, "app-misc", f"torture-pfx-cfg-{ver}.0", "0",
+                img_with_dirs([("file", f"image/{pfx_rel}/etc/pfx.conf", 0o644, f"pfx-v{ver}\n".encode())]),
+                eprefix=eprefix,
+            )
+            for ver in ("1", "2")
+        ),
+        make_so_pkg(t16_pkgdir, "dev-libs", "torture-pfx-lib-1.0", "0/1", f"{eprefix}/usr/lib64", "libtpfx.so.1", elf64(True, soname="libtpfx.so.1"), eprefix=eprefix),
+        make_so_pkg(t16_pkgdir, "dev-libs", "torture-pfx-lib-2.0", "0/2", f"{eprefix}/usr/lib64", "libtpfx.so.2", elf64(True, soname="libtpfx.so.2"), eprefix=eprefix),
+        make_app_pkg(t16_pkgdir, "torture-pfx-app-1.0", f"{eprefix}/usr/bin/pfxapp", elf64(False, needed="libtpfx.so.1"), "libtpfx.so.1", eprefix=eprefix),
+        _build_pkg(
+            t16_pkgdir, helpers, "sys-kernel", "torture-pfx-mod-1.0", "0",
+            img_with_dirs([("file", f"image/{pfx_rel}/lib/modules/6.12/extra/pfxmod.ko", 0o644, b"kmod\n")]),
+            eprefix=eprefix, repo="torture-ov",
+        ),
+    ]
+    helpers["write_packages_index"](t16_pkgdir, t16_entries)
+    t16_env = {"EPREFIX": eprefix}
+
+    # T16a: Prefix CONFIG_PROTECT
+    for side, r in (("ref", t16_ref), ("nat", t16_nat)):
+        run_side(side, "merge", ["=app-misc/torture-pfx-cfg-1.0"], cfg_dir=t16_cfg, root=r, extra_env=t16_env, force_portage_backend=(side == "ref"))
+        (r / pfx_rel / "etc/pfx.conf").write_text("pfx-admin\n")
+        run_side(side, "merge", ["=app-misc/torture-pfx-cfg-2.0"], cfg_dir=t16_cfg, root=r, extra_env=t16_env, force_portage_backend=(side == "ref"))
+    check_diff("T16a-prefix-config-protect", t16_ref, t16_nat, eprefix=eprefix)
+    if (t16_nat / pfx_rel / "etc/pfx.conf").read_text() != "pfx-admin\n" or not (t16_nat / pfx_rel / "etc/._cfg0000_pfx.conf").is_file():
+        fail("T16a-prefix-config-protect", "Prefix CONFIG_PROTECT failed to protect /opt/gentoo/etc/pfx.conf")
+
+    # T16b: Prefix preserved-libs
+    for side, r in (("ref", t16_ref), ("nat", t16_nat)):
+        run_side(side, "merge", ["=dev-libs/torture-pfx-lib-1.0", "=app-misc/torture-pfx-app-1.0", "=sys-kernel/torture-pfx-mod-1.0"], cfg_dir=t16_cfg, root=r, extra_env=t16_env, force_portage_backend=(side == "ref"))
+        run_side(side, "merge", ["=dev-libs/torture-pfx-lib-2.0"], cfg_dir=t16_cfg, root=r, extra_env=t16_env, force_portage_backend=(side == "ref"))
+    check_diff("T16b-prefix-preserved-libs", t16_ref, t16_nat, eprefix=eprefix)
+    if not (t16_nat / pfx_rel / "usr/lib64/libtpfx.so.1.0.0").is_file():
+        fail("T16b-prefix-preserved-libs", "Prefix preserved lib libtpfx.so.1.0.0 missing")
+
+    # T16c: Prefix `mortis belongs` (exercises EROOT-relative, EPREFIX-prefixed, and full host path)
+    t16_eroot = t16_nat / pfx_rel
+    for q_label, q_path in (
+        ("eroot-rel", "/usr/bin/pfxapp"),
+        ("eprefix-abs", f"{eprefix}/usr/bin/pfxapp"),
+        ("full-live", str(t16_eroot / "usr/bin/pfxapp")),
+    ):
+        p_bel = run_cmd(
+            [str(mortis_bin), "belongs", "--config-root", str(t16_cfg), "--root", str(t16_nat), "--json", q_path],
+            env=make_env(t16_cfg, t16_nat, t16_env), check=False,
+        )
+        owners = []
+        if p_bel.returncode == 0 and p_bel.stdout.strip().startswith("{"):
+            data = json.loads(p_bel.stdout)
+            for q in data.get("queries", []):
+                owners.extend(m.get("cpv") for m in q.get("matches", []))
+        if "app-misc/torture-pfx-app-1.0" not in owners:
+            fail(f"T16c-prefix-belongs-{q_label}", f"expected app-misc/torture-pfx-app-1.0 for {q_path!r}, rc={p_bel.returncode} owners={owners}")
+        else:
+            print(f"  [OK] T16c-prefix-belongs-{q_label}: matched app-misc/torture-pfx-app-1.0")
+
+    # T16d: Prefix `@module-rebuild` (differential against real Portage OwnerSet)
+    p_mod = run_cmd(
+        [str(mortis_bin), "resolve", "--ignore-default-opts", "--config-root", str(t16_cfg), "--root", str(t16_nat), "--json", "@module-rebuild"],
+        env=make_env(t16_cfg, t16_nat, t16_env), check=False,
+    )
+    mod_cpvs = [a["cpv"] for a in json.loads(p_mod.stdout).get("actions", [])] if p_mod.returncode == 0 and p_mod.stdout.strip().startswith("{") else []
+    if "sys-kernel/torture-pfx-mod-1.0" not in mod_cpvs:
+        fail("T16d-prefix-module-rebuild", f"expected sys-kernel/torture-pfx-mod-1.0 in @module-rebuild, rc={p_mod.returncode} actions={mod_cpvs}")
+    else:
+        print("  [OK] T16d-prefix-module-rebuild: resolved sys-kernel/torture-pfx-mod-1.0 under EPREFIX=/opt/gentoo")
+
+    # T16e: Cross-process Portage `portage.locks.lockfile` (`fcntl.lockf`, direct lock) contention
+    t16_log_dir = t16_eroot / "var/log"
+    t16_elog = t16_log_dir / "emerge.log"
+    t16_elog.touch()
+    t16_lock_env = {**t16_env, "EMERGE_LOG_DIR": str(t16_log_dir)}
+    lock_cases = (
+        ("confmem", t16_eroot / "var/lib/portage/config", "=app-misc/torture-pfx-cfg-2.0"),
+        ("preserved_libs_registry", t16_eroot / "var/lib/portage/preserved_libs_registry", "=app-misc/torture-pfx-app-1.0"),
+        ("emerge.log", t16_elog, "=app-misc/torture-pfx-app-1.0"),
+    )
+    for lname, target, atom in lock_cases:
+        hold_secs = 1.40
+        proc, ready, rel = _hold_portage_lock_subprocess(target, hold_secs)
+        t0 = time.monotonic()
+        try:
+            run_side("nat", "merge", [atom], cfg_dir=t16_cfg, root=t16_nat, extra_env=t16_lock_env)
+            done_ts = time.monotonic()
+            elapsed = done_ts - t0
+        finally:
+            proc.wait(timeout=5)
+            rel_ts = float(rel.read_text().strip()) if rel.is_file() else 0.0
+            ready.unlink(missing_ok=True)
+            rel.unlink(missing_ok=True)
+        sidecar = target.with_name(f".{target.name}.portage_lockfile")
+        if done_ts < rel_ts or sidecar.exists():
+            fail(
+                f"T16e-lock-contention-{lname}",
+                f"mortis finished {rel_ts - done_ts:.3f}s BEFORE Portage released direct fcntl.lockf({target.name}) "
+                f"(elapsed={elapsed:.3f}s, sidecar={sidecar.exists()})",
+            )
+        else:
+            print(f"  [OK] T16e-lock-contention-{lname}: mortis waited {elapsed:.2f}s past Portage direct fcntl.lockf({target.name}) release")
 
     return failures
