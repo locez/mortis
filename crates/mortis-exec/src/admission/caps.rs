@@ -256,7 +256,8 @@ pub fn scan_ebuild_checkreqs_memory(ebuild_path: &Path) -> Option<u64> {
 }
 
 /// Extracts an explicit `-jN`, `-j N`, `--jobs=N`, or `--jobs N` value from
-/// `MAKEOPTS` or `NINJAOPTS` (last occurrence wins, matching GNU Make / Ninja).
+/// `MAKEOPTS` or `NINJAOPTS` (last occurrence wins, matching GNU Make / Ninja;
+/// bare `-j` / `--jobs` without a numeric argument clears any earlier cap).
 pub fn parse_jobs_flag(flags: &str) -> Option<usize> {
     let tokens: Vec<&str> = flags.split_whitespace().collect();
     let mut found = None;
@@ -272,6 +273,9 @@ pub fn parse_jobs_flag(flags: &str) -> Option<usize> {
                 i += 2;
                 continue;
             }
+            found = None;
+        } else if tok == "--jobs=" {
+            found = None;
         } else if let Some(rest) = tok.strip_prefix("-j") {
             if let Ok(n) = rest.parse::<usize>()
                 && n > 0
@@ -289,8 +293,9 @@ pub fn parse_jobs_flag(flags: &str) -> Option<usize> {
     found
 }
 
-/// Strips `-jN`, `-j N`, `--jobs=N`, and `--jobs N` tokens from `MAKEOPTS` or
-/// `NINJAOPTS` while preserving unrelated flags (`-l`, `--load-average`, `-O`, etc.).
+/// Strips `-j`, `-jN`, `-j N`, `--jobs`, `--jobs=`, `--jobs=N`, and `--jobs N`
+/// tokens from `MAKEOPTS` or `NINJAOPTS` while preserving unrelated flags
+/// (`-l`, `--load-average`, `-O`, etc.).
 pub fn strip_jobs_flag(flags: &str) -> String {
     strip_jobs_tokens(flags).join(" ")
 }
@@ -317,11 +322,14 @@ fn strip_jobs_tokens(raw: &str) -> Vec<&str> {
                 .is_some_and(|next| next.parse::<usize>().is_ok())
             {
                 i += 2;
-                continue;
+            } else {
+                i += 1;
             }
-        } else if tok
-            .strip_prefix("-j")
-            .is_some_and(|r| r.parse::<usize>().is_ok())
+            continue;
+        } else if tok == "--jobs="
+            || tok
+                .strip_prefix("-j")
+                .is_some_and(|r| r.parse::<usize>().is_ok())
             || tok
                 .strip_prefix("--jobs=")
                 .is_some_and(|r| r.parse::<usize>().is_ok())

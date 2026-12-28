@@ -147,7 +147,7 @@ impl EmergeLog {
     }
 
     fn log_wave_start_at(&self, ts: u64, args_summary: &str) {
-        let human = format_utc_timestamp(ts);
+        let human = format_local_timestamp(ts);
         let started = format!("Started emerge on: {human}");
         let summary = args_summary.trim();
         let line = if summary.is_empty() {
@@ -268,6 +268,32 @@ fn format_root(root: &Path) -> String {
     } else {
         format!("{trimmed}/")
     }
+}
+
+/// Formats a Unix timestamp in local time as Portage's `Mon DD, YYYY HH:MM:SS`
+/// (matching `_emerge/actions.py:4344` `time.strftime("%b %d, %Y %T",
+/// time.localtime(...))`), falling back to UTC if `localtime_r` fails.
+#[allow(unsafe_code)]
+fn format_local_timestamp(unix_secs: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Ok(time_t) = libc::time_t::try_from(unix_secs) else {
+        return format_utc_timestamp(unix_secs);
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `time_t` and `tm` are valid stack-allocated values; `localtime_r`
+    // is the POSIX thread-safe local-time conversion.
+    let ptr = unsafe { libc::localtime_r(&time_t, &mut tm) };
+    if ptr.is_null() || !(0..12).contains(&tm.tm_mon) {
+        return format_utc_timestamp(unix_secs);
+    }
+    let mon = MONTHS[tm.tm_mon as usize];
+    let year = tm.tm_year + 1900;
+    format!(
+        "{mon} {:02}, {year:04} {:02}:{:02}:{:02}",
+        tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
+    )
 }
 
 /// Formats a UTC Unix timestamp as Portage's `Mon DD, YYYY HH:MM:SS`
@@ -403,10 +429,23 @@ mod tests {
 
         let body = fs::read_to_string(&log_path).unwrap();
         let lines: Vec<&str> = body.lines().collect();
+        let expected_local = format_local_timestamp(1_735_000_000);
         assert_eq!(
             lines[0],
-            "1735000000: Started emerge on: Dec 24, 2024 00:26:40"
+            format!("1735000000: Started emerge on: {expected_local}")
         );
+        if let Ok(out) = Command::new("date")
+            .args(["-d", "@1735000000", "+%b %d, %Y %T"])
+            .env("LC_ALL", "C")
+            .output()
+            && out.status.success()
+        {
+            assert_eq!(
+                expected_local,
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "Started emerge on: must format in local time matching Portage"
+            );
+        }
         assert_eq!(lines[1], "1735000000:  *** emerge --jobs=4 @world");
         assert_eq!(
             lines[2],

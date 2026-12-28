@@ -251,7 +251,7 @@ impl PortageBuildRunner {
             })))
         }
     }
-    fn for_each_pkg_env_feature(&self, task: &BuildTask, mut f: impl FnMut(&str)) {
+    fn for_each_pkg_env_var(&self, task: &BuildTask, key: &str, mut f: impl FnMut(&str)) {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return;
         };
@@ -267,11 +267,17 @@ impl PortageBuildRunner {
                 continue;
             }
             for env_name in env_names {
-                if let Some(raw) = cfg.env_files.get(env_name).and_then(|m| m.get("FEATURES")) {
-                    raw.split_whitespace().for_each(&mut f);
+                if let Some(val) = cfg.env_files.get(env_name).and_then(|m| m.get(key)) {
+                    f(val);
                 }
             }
         }
+    }
+
+    fn for_each_pkg_env_feature(&self, task: &BuildTask, mut f: impl FnMut(&str)) {
+        self.for_each_pkg_env_var(task, "FEATURES", |raw| {
+            raw.split_whitespace().for_each(&mut f);
+        });
     }
 
     /// Returns `true` when `FEATURES=buildpkg` (or `FEATURES=buildsyspkg` for
@@ -400,6 +406,8 @@ impl BuildRunner for PortageBuildRunner {
 struct RestoreImageGuard {
     image_dir: PathBuf,
     orig_dir: PathBuf,
+    eprefix: String,
+    preserve_packdebug_tarball: bool,
     active: bool,
 }
 
@@ -409,6 +417,18 @@ impl RestoreImageGuard {
             return Ok(());
         }
         self.active = false;
+        if self.preserve_packdebug_tarball {
+            let src_ed = join_eprefix(&self.image_dir, &self.eprefix);
+            let dst_ed = join_eprefix(&self.orig_dir, &self.eprefix);
+            let src_tarball = src_ed.join("usr/lib/debug/.tarball");
+            if src_tarball.is_dir() {
+                let dst_debug = dst_ed.join("usr/lib/debug");
+                let _ = fs::create_dir_all(&dst_debug);
+                let dst_tarball = dst_debug.join(".tarball");
+                let _ = crate::native_merge::remove_dir_all_writable(&dst_tarball);
+                let _ = fs::rename(&src_tarball, &dst_tarball);
+            }
+        }
         let _ = crate::native_merge::remove_dir_all_writable(&self.image_dir);
         fs::rename(&self.orig_dir, &self.image_dir)
     }
@@ -420,47 +440,42 @@ impl Drop for RestoreImageGuard {
     }
 }
 
+fn join_eprefix(base: &Path, eprefix: &str) -> PathBuf {
+    let trimmed = eprefix.trim_matches('/');
+    if trimmed.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(trimmed)
+    }
+}
+
 impl PortageBuildRunner {
-    fn needs_split_package_phase(&self, task: &BuildTask) -> bool {
+    /// Resolves effective `FEATURES=packdebug` honoring global `FEATURES` and
+    /// per-package `/etc/portage/package.env` (`packdebug` / `-packdebug`).
+    fn effective_packdebug(&self, task: &BuildTask) -> bool {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return false;
         };
         let mut packdebug = cfg.features.contains("packdebug");
-        let mut has_mask = cfg
-            .var("PKG_INSTALL_MASK")
-            .is_some_and(|v| !v.trim().is_empty());
-        if let Ok(cpv) = task.cpv.parse::<Cpv>() {
-            let slot = task.slot.parse::<Slot>().ok();
-            for (pattern_str, env_names) in &cfg.user_package_env {
-                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                    continue;
-                };
-                if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
-                    continue;
-                }
-                for env_name in env_names {
-                    let Some(map) = cfg.env_files.get(env_name) else {
-                        continue;
-                    };
-                    if map
-                        .get("PKG_INSTALL_MASK")
-                        .is_some_and(|v| !v.trim().is_empty())
-                    {
-                        has_mask = true;
-                    }
-                    if let Some(raw) = map.get("FEATURES") {
-                        for tok in raw.split_whitespace() {
-                            match tok {
-                                "packdebug" => packdebug = true,
-                                "-packdebug" => packdebug = false,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        has_mask || packdebug
+        self.for_each_pkg_env_feature(task, |tok| match tok {
+            "packdebug" => packdebug = true,
+            "-packdebug" => packdebug = false,
+            _ => {}
+        });
+        packdebug
+    }
+
+    fn effective_pkg_install_mask(&self, task: &BuildTask) -> Vec<String> {
+        let Some(cfg) = self.config.portage_config.as_ref() else {
+            return Vec::new();
+        };
+        let mut mask = cfg.var("PKG_INSTALL_MASK").unwrap_or("").to_owned();
+        self.for_each_pkg_env_var(task, "PKG_INSTALL_MASK", |val| mask = val.to_owned());
+        mask.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn needs_split_package_phase(&self, task: &BuildTask) -> bool {
+        self.effective_packdebug(task) || !self.effective_pkg_install_mask(task).is_empty()
     }
 
     async fn run_package_phase_with_mask(
@@ -472,15 +487,23 @@ impl PortageBuildRunner {
         pcfg: &PortageConfig,
     ) -> Result<(), ExecError> {
         let build_info = build_dir.join("build-info");
-        let mut pkg_mask: Vec<String> = fs::read_to_string(build_info.join("PKG_INSTALL_MASK"))
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if pcfg.features.contains("packdebug") {
+        let packdebug = self.effective_packdebug(task);
+        let mut pkg_mask: Vec<String> =
+            match fs::read_to_string(build_info.join("PKG_INSTALL_MASK")) {
+                Ok(raw) => raw.split_whitespace().map(str::to_owned).collect(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.effective_pkg_install_mask(task)
+                }
+                Err(_) => Vec::new(),
+            };
+        if packdebug {
             pkg_mask.push("/usr/src/debug/".to_owned());
             pkg_mask.push("/usr/lib/debug/".to_owned());
         }
+
+        let eprefix = fs::read_to_string(build_info.join("EPREFIX"))
+            .map(|s| s.trim().trim_matches('/').to_owned())
+            .unwrap_or_else(|_| pcfg.eprefix.trim_matches('/').to_owned());
 
         let mut restore_guard = None;
         if !pkg_mask.is_empty() && image_dir.is_dir() {
@@ -490,12 +513,11 @@ impl PortageBuildRunner {
             let guard = RestoreImageGuard {
                 image_dir: image_dir.to_path_buf(),
                 orig_dir: orig_dir.clone(),
+                eprefix: eprefix.clone(),
+                preserve_packdebug_tarball: packdebug,
                 active: true,
             };
             copy_image_tree_for_pkg(&orig_dir, image_dir).await?;
-            let eprefix = fs::read_to_string(build_info.join("EPREFIX"))
-                .map(|s| s.trim().trim_matches('/').to_owned())
-                .unwrap_or_else(|_| pcfg.eprefix.trim_matches('/').to_owned());
             mortis_merge::mask::apply_install_mask(image_dir, &eprefix, &pkg_mask).map_err(
                 |e| ExecError::Merge {
                     cpv: task.cpv.clone(),
@@ -514,8 +536,87 @@ impl PortageBuildRunner {
         pkg_res?;
 
         backfill_build_id_from_pkgdir(&build_info, &pcfg.pkgdir, &task.cpv);
+
+        if packdebug && image_dir.is_dir() {
+            ensure_packdebug_tarball(build_dir, image_dir, &build_info, &eprefix, &task.cpv)
+                .await?;
+        }
         Ok(())
     }
+}
+
+/// Generates `${PORTAGE_BUILDDIR}/image/${EPREFIX}/usr/lib/debug/.tarball/
+/// ${CATEGORY}/${PN}/${PF}-${BUILD_ID}-debug.tar.xz` when `FEATURES=packdebug`
+/// is active and `ebuild package` ran against a debug-masked staging copy
+/// (matching Portage 3.0.83 `misc-functions.sh::__generate_packdebug`).
+async fn ensure_packdebug_tarball(
+    build_dir: &Path,
+    image_dir: &Path,
+    build_info: &Path,
+    eprefix: &str,
+    cpv_str: &str,
+) -> Result<(), ExecError> {
+    let ed_dir = join_eprefix(image_dir, eprefix);
+    let dst_tarball_dir = ed_dir.join("usr/lib/debug/.tarball");
+    if dst_tarball_dir.is_dir() {
+        return Ok(());
+    }
+    let has_src_debug = ed_dir.join("usr/src/debug").is_dir();
+    let has_lib_debug = ed_dir.join("usr/lib/debug").is_dir();
+    if !has_src_debug && !has_lib_debug {
+        return Ok(());
+    }
+    let Ok(build_id) = fs::read_to_string(build_info.join("BUILD_ID")) else {
+        return Ok(());
+    };
+    let build_id = build_id.trim();
+    if build_id.is_empty() {
+        return Ok(());
+    }
+    let Ok(cpv) = cpv_str.parse::<Cpv>() else {
+        return Ok(());
+    };
+
+    let stage_dir = build_dir.join("temp/.tarball");
+    let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
+    let rel_parent = stage_dir.join(&cpv.category).join(&cpv.package);
+    fs::create_dir_all(&rel_parent).map_err(ExecError::Io)?;
+    let tarfile = rel_parent.join(format!("{}-{build_id}-debug.tar.xz", cpv.pf()));
+
+    let mut cmd = Command::new("tar");
+    cmd.arg("-cJf").arg(&tarfile).arg("-C").arg(&ed_dir);
+    if has_src_debug {
+        cmd.arg("./usr/src/debug");
+    }
+    if has_lib_debug {
+        cmd.arg("./usr/lib/debug");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let out = cmd.output().await.map_err(|e| {
+        let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
+        ExecError::Merge {
+            cpv: cpv_str.to_owned(),
+            message: format!("failed to spawn tar for FEATURES=packdebug: {e}"),
+        }
+    })?;
+    if !out.status.success() {
+        let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(ExecError::Merge {
+            cpv: cpv_str.to_owned(),
+            message: format!("failed to pack up debug info for FEATURES=packdebug: {stderr}"),
+        });
+    }
+
+    let debug_root = ed_dir.join("usr/lib/debug");
+    fs::create_dir_all(&debug_root).map_err(ExecError::Io)?;
+    if let Err(err) = fs::rename(&stage_dir, &dst_tarball_dir) {
+        let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
+        return Err(ExecError::Io(err));
+    }
+    Ok(())
 }
 
 async fn copy_image_tree_for_pkg(src: &Path, dst: &Path) -> Result<(), ExecError> {

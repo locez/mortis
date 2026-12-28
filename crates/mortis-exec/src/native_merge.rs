@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use mortis_merge::{
@@ -16,14 +17,16 @@ use mortis_merge::{
     PhaseRequest, PreparedBinpkg, StagedMergeInput,
 };
 use mortis_plan::PreservedLib;
+use mortis_pms::{Cpv, PackagePattern, Slot};
 use mortis_store::config::PortageConfig;
 use mortis_store::gpkg::{gpkg_has_signature, verify_gpkg};
 use mortis_store::signature::SignatureVerifier;
 
 use crate::native_finalize::{
     WaveFlags, collect_build_dir_elogs, finalize_wave_pure_rust, resolve_info_dirs,
+    run_ldconfig_best_effort,
 };
-use crate::pkgdir_index::register_pkgdir_binpkg;
+use crate::pkgdir_index::{ConsolidatedVdbMeta, read_vdb_field, register_pkgdir_binpkg};
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
@@ -152,30 +155,73 @@ impl NativeMergeProvider {
         cfg
     }
 
+    /// Resolves effective `(binpkg-request-signature, binpkg-ignore-signature)`
+    /// honoring global `FEATURES` plus per-package `/etc/portage/package.env`.
+    fn effective_sig_flags(&self, task: &BinpkgMergeTask) -> (bool, bool) {
+        let mut req = self.binpkg_request_signature;
+        let mut ign = self.binpkg_ignore_signature;
+        if let Some(pcfg) = &self.portage_config
+            && let Ok(cpv) = task.cpv.parse::<Cpv>()
+        {
+            let slot = task.slot.parse::<Slot>().ok();
+            for (pattern_str, env_names) in &pcfg.user_package_env {
+                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
+                    continue;
+                };
+                if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
+                    continue;
+                }
+                for env_name in env_names {
+                    if let Some(raw) = pcfg.env_files.get(env_name).and_then(|m| m.get("FEATURES"))
+                    {
+                        for tok in raw.split_whitespace() {
+                            match tok {
+                                "binpkg-request-signature" => req = true,
+                                "-binpkg-request-signature" => req = false,
+                                "binpkg-ignore-signature" => ign = true,
+                                "-binpkg-ignore-signature" => ign = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (req, ign)
+    }
+
     /// Enforces Portage's `binpkg-request-signature > binpkg-ignore-signature >
-    /// binrepos.conf verify-signature` policy using `mortis_store`'s canonical
-    /// [`gpkg_has_signature`] container inspector (supporting PAX/GNU longnames
-    /// and up to 4 MiB manifests).
+    /// binrepos.conf verify-signature` policy (including per-package
+    /// `/etc/portage/package.env` `FEATURES` overrides) using `mortis_store`'s
+    /// canonical [`gpkg_has_signature`] container inspector (supporting
+    /// PAX/GNU longnames and up to 4 MiB manifests).
     ///
-    /// Under `IfPresent` (optional) policy:
-    /// - Unsigned structurally valid `.gpkg.tar` archives skip the redundant
-    ///   full-archive `verify_gpkg` pre-pass (because `extract_binpkg_for_root`
-    ///   verifies container structure and `Manifest` digests in one pass).
-    /// - Signed archives ALWAYS require verification — failing closed if no
-    ///   OpenPGP verifier is loaded or if container inspection fails.
+    /// Legacy `.tbz2`/`.xpak` archives cannot carry OpenPGP signatures and are
+    /// rejected whenever signature verification is required (`require_sig`).
     fn verify_binpkg_signature(&self, task: &BinpkgMergeTask) -> Result<(), ExecError> {
+        let (req_sig, ign_sig) = self.effective_sig_flags(task);
         let repo_policy = task
             .repo
             .as_deref()
             .and_then(|r| self.binrepo_verify_signature.get(r).copied())
             .flatten();
-        let require_sig = if self.binpkg_request_signature {
+        let require_sig = if req_sig {
             true
-        } else if self.binpkg_ignore_signature || repo_policy == Some(false) {
+        } else if ign_sig || repo_policy == Some(false) {
             return Ok(());
         } else {
             repo_policy == Some(true)
         };
+
+        if is_legacy_xpak(&task.pkg_path) {
+            if require_sig {
+                return Err(ExecError::Merge {
+                    cpv: task.cpv.clone(),
+                    message: "legacy xpak/tbz2 binary package cannot be verified: OpenPGP signatures require GPKG format (binpkg-request-signature / verify-signature)".to_owned(),
+                });
+            }
+            return Ok(());
+        }
 
         let Some(verifier) = &self.verifier else {
             if require_sig {
@@ -220,21 +266,70 @@ impl NativeMergeProvider {
             message: format!("binpkg signature verification failed: {err}"),
         })
     }
-    fn make_hook(&self, slot: String) -> DaemonLifecycleHook {
-        DaemonLifecycleHook {
+
+    fn make_hook(&self, slot: String) -> (DaemonLifecycleHook, Arc<AtomicBool>) {
+        let env_flushed = Arc::new(AtomicBool::new(false));
+        let hook = DaemonLifecycleHook {
             daemon: self.portage_daemon.clone(),
             handle: tokio::runtime::Handle::current(),
             slot,
             wave_flags: Arc::clone(&self.wave_flags),
+            env_flushed: Arc::clone(&env_flushed),
+        };
+        (hook, env_flushed)
+    }
+
+    /// Immediately flushes `env-update` (via warm daemon) when `/etc/env.d/`
+    /// changed or `ldconfig` (pure Rust, zero Python) when shared libraries
+    /// changed, so subsequent mid-wave builds and `preserved_libs_registry`
+    /// pruning see current `ld.so.conf` / `ld.so.cache` (matching Portage
+    /// `vartree.py:5297-5309`).
+    async fn flush_mid_wave_env(
+        &self,
+        cpv: &str,
+        cfg: &MergeConfig,
+        touched_env_d: bool,
+        touched_shared_libs: bool,
+        env_flushed: &AtomicBool,
+        notices: &mut Vec<String>,
+    ) {
+        if touched_env_d {
+            if !env_flushed.load(Ordering::Acquire) {
+                self.wave_flags.mark_daemon_started();
+                match self.portage_daemon.env_update(cpv).await {
+                    Ok(extra) => notices.extend(extra),
+                    Err(err) => notices.push(format!("mid-wave env-update warning: {err}")),
+                }
+            }
+        } else if touched_shared_libs {
+            let root = cfg.root.clone();
+            let eroot = cfg.eroot.clone();
+            let chost = self.chost.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                run_ldconfig_best_effort(&root, &eroot, chost.as_deref());
+            })
+            .await;
         }
     }
 
-    fn finish_merge_result(&self, res: MergeResult, elapsed_ms: u64) -> MergeOutcome {
-        self.wave_flags.record_touch(
+    async fn finish_merge_result(
+        &self,
+        cfg: &MergeConfig,
+        mut res: MergeResult,
+        env_flushed: &AtomicBool,
+        elapsed_ms: u64,
+    ) -> MergeOutcome {
+        self.flush_mid_wave_env(
+            &res.cpv.clone(),
+            cfg,
             res.touched_env_d,
             res.touched_shared_libs,
-            res.touched_info_dir,
-        );
+            env_flushed,
+            &mut res.notices,
+        )
+        .await;
+        self.wave_flags
+            .record_touch(res.touched_env_d, false, res.touched_info_dir);
         merge_result_to_outcome(res, elapsed_ms)
     }
 }
@@ -244,6 +339,7 @@ struct DaemonLifecycleHook {
     handle: tokio::runtime::Handle,
     slot: String,
     wave_flags: Arc<WaveFlags>,
+    env_flushed: Arc<AtomicBool>,
 }
 
 impl LifecycleHook for DaemonLifecycleHook {
@@ -270,8 +366,14 @@ impl LifecycleHook for DaemonLifecycleHook {
     }
 
     fn finalize_env(&self, _root: &Path) -> Result<Vec<String>, MergeError> {
-        // Coalesced once per wave in `MergeProvider::finalize_wave`.
-        Ok(Vec::new())
+        self.wave_flags.mark_daemon_started();
+        self.env_flushed.store(true, Ordering::Release);
+        self.handle
+            .block_on(self.daemon.env_update("env-update"))
+            .map_err(|e| MergeError::Hook {
+                phase: "env-update",
+                message: e.to_string(),
+            })
     }
 }
 
@@ -285,7 +387,8 @@ impl MergeProvider for NativeMergeProvider {
         task: &'a BinpkgMergeTask,
     ) -> BoxFuture<'a, Result<Option<PreparedBinpkg>, ExecError>> {
         Box::pin(async move {
-            if self.merge_config.features.needs_instprep
+            let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
+            if cfg.features.needs_instprep
                 || is_legacy_xpak(&task.pkg_path)
                 || !is_gpkg_path(&task.pkg_path)
             {
@@ -297,11 +400,6 @@ impl MergeProvider for NativeMergeProvider {
             let prepared = tokio::task::spawn_blocking(move || {
                 this.verify_binpkg_signature(&task_owned)?;
                 let input = binpkg_input(&task_owned);
-                let cfg = this.merge_config_for(
-                    &task_owned.cpv,
-                    &task_owned.slot,
-                    task_owned.repo.as_deref(),
-                );
                 mortis_merge::prepare_binpkg(&cfg, &input).map_err(|e| ExecError::Merge {
                     cpv: task_owned.cpv,
                     message: e.to_string(),
@@ -324,10 +422,11 @@ impl MergeProvider for NativeMergeProvider {
         Box::pin(async move {
             let t0 = Instant::now();
             let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
+            let cfg_for_flush = cfg.clone();
             let pkgdir = self.pkgdir.clone();
             let chost = self.chost.clone();
             let task_owned = task.clone();
-            let hook = self.make_hook(task.slot.clone());
+            let (hook, env_flushed) = self.make_hook(task.slot.clone());
             let cpv = task.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let engine = MergeEngine::new(&cfg, &hook);
@@ -355,7 +454,14 @@ impl MergeProvider for NativeMergeProvider {
                 message: e.to_string(),
             })?;
 
-            Ok(self.finish_merge_result(res, t0.elapsed().as_millis() as u64))
+            Ok(self
+                .finish_merge_result(
+                    &cfg_for_flush,
+                    res,
+                    &env_flushed,
+                    t0.elapsed().as_millis() as u64,
+                )
+                .await)
         })
     }
 
@@ -374,6 +480,10 @@ impl MergeProvider for NativeMergeProvider {
                 .clone()
                 .unwrap_or_else(|| build_dir.join("image"));
             let build_info_dir = build_dir.join("build-info");
+            let repo = {
+                let snap = ConsolidatedVdbMeta::load(&build_info_dir);
+                read_vdb_field(&build_info_dir, snap.as_ref(), "repository")
+            };
             let input = StagedMergeInput {
                 cpv: staged.cpv.clone(),
                 slot: staged.slot.clone(),
@@ -383,10 +493,11 @@ impl MergeProvider for NativeMergeProvider {
                 build_info_dir,
                 defined_phases: Vec::new(),
             };
-            let cfg = self.merge_config_for(&staged.cpv, &staged.slot, None);
+            let cfg = self.merge_config_for(&staged.cpv, &staged.slot, repo.as_deref());
+            let cfg_for_flush = cfg.clone();
             let elog_classes = self.elog_classes.clone();
             let wave_flags = Arc::clone(&self.wave_flags);
-            let hook = self.make_hook(staged.slot.clone());
+            let (hook, env_flushed) = self.make_hook(staged.slot.clone());
             let cpv = staged.cpv.clone();
             let cpv_for_elog = staged.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
@@ -415,7 +526,14 @@ impl MergeProvider for NativeMergeProvider {
                 message: e.to_string(),
             })?;
 
-            Ok(self.finish_merge_result(res, t0.elapsed().as_millis() as u64))
+            Ok(self
+                .finish_merge_result(
+                    &cfg_for_flush,
+                    res,
+                    &env_flushed,
+                    t0.elapsed().as_millis() as u64,
+                )
+                .await)
         })
     }
 
@@ -425,8 +543,10 @@ impl MergeProvider for NativeMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
-            // Fall back cleanly to Portage's daemon for legacy `.tbz2`/xpak archives.
+            // Enforce OpenPGP signature policy BEFORE delegating legacy xpak
+            // archives so `.tbz2`/`.xpak` can never bypass signature checks.
             if is_legacy_xpak(&task.pkg_path) {
+                self.verify_binpkg_signature(task)?;
                 self.wave_flags.mark_daemon_started();
                 let outcome = self.portage_daemon.merge_binpkg(task).await?;
                 if self.merge_config.eroot.join("usr/share/info").is_dir() {
@@ -436,7 +556,8 @@ impl MergeProvider for NativeMergeProvider {
             }
             let this = self.clone();
             let task_owned = task.clone();
-            let hook = self.make_hook(task.slot.clone());
+            let cfg_for_flush = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
+            let (hook, env_flushed) = self.make_hook(task.slot.clone());
             let cpv = task.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
                 this.verify_binpkg_signature(&task_owned)?;
@@ -470,7 +591,14 @@ impl MergeProvider for NativeMergeProvider {
                 message: format!("merge worker task panicked: {e}"),
             })??;
 
-            Ok(self.finish_merge_result(res, t0.elapsed().as_millis() as u64))
+            Ok(self
+                .finish_merge_result(
+                    &cfg_for_flush,
+                    res,
+                    &env_flushed,
+                    t0.elapsed().as_millis() as u64,
+                )
+                .await)
         })
     }
 
@@ -481,11 +609,17 @@ impl MergeProvider for NativeMergeProvider {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
-            let cfg = self.merge_config_for(cpv, "0", None);
-            let hook = self.make_hook("0".to_owned());
+            let pkg_vdb = self.merge_config.vdb_dir.join(cpv);
+            let snap = ConsolidatedVdbMeta::load(&pkg_vdb);
+            let slot =
+                read_vdb_field(&pkg_vdb, snap.as_ref(), "SLOT").unwrap_or_else(|| "0".to_owned());
+            let repo = read_vdb_field(&pkg_vdb, snap.as_ref(), "repository");
+            let cfg = self.merge_config_for(cpv, &slot, repo.as_deref());
+            let cfg_for_flush = cfg.clone();
+            let (hook, env_flushed) = self.make_hook(slot);
             let cpv_owned = cpv.to_owned();
             let reason_owned = reason.to_owned();
-            let report = tokio::task::spawn_blocking(move || {
+            let mut report = tokio::task::spawn_blocking(move || {
                 let engine = MergeEngine::new(&cfg, &hook);
                 engine.unmerge(&cpv_owned, &reason_owned)
             })
@@ -498,11 +632,17 @@ impl MergeProvider for NativeMergeProvider {
                 cpv: cpv.to_owned(),
                 message: e.to_string(),
             })?;
-            self.wave_flags.record_touch(
+            self.flush_mid_wave_env(
+                cpv,
+                &cfg_for_flush,
                 report.touched_env_d,
                 report.touched_shared_libs,
-                report.touched_info_dir,
-            );
+                &env_flushed,
+                &mut report.notices,
+            )
+            .await;
+            self.wave_flags
+                .record_touch(report.touched_env_d, false, report.touched_info_dir);
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 protected_files: Vec::new(),
@@ -532,12 +672,17 @@ impl MergeProvider for NativeMergeProvider {
                     outcome.elogs = combined;
                 }
                 if flags.touched_info_dir && !self.merge_config.features.noinfo {
+                    let root = self.merge_config.root.clone();
                     let eroot = self.merge_config.eroot.clone();
                     let infopath = self.infopath.clone();
                     let infodir = self.infodir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let dirs =
-                            resolve_info_dirs(&eroot, infopath.as_deref(), infodir.as_deref());
+                        let dirs = resolve_info_dirs(
+                            &root,
+                            &eroot,
+                            infopath.as_deref(),
+                            infodir.as_deref(),
+                        );
                         let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
                         mortis_merge::finalize::regen_info_dirs(&eroot, &refs);
                     })

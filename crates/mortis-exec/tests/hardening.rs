@@ -234,18 +234,19 @@ fn barrier_waiting_cleared_when_keep_going_cascades_skip_to_barrier_node() {
         }
     }));
 
-    // Node 0: broken dep (builds slowly, then fails).
-    // Node 1: barrier node (`sys-devel/gcc`, Pdepend -> 0, so it builds immediately
-    //         and enters `barrier_waiting = Some(1)` while Node 0 is still building!).
-    // Node 2: unrelated package whose build depends on Node 3's fast merge so it
-    //         only becomes build-ready AFTER Node 1 entered `barrier_waiting`.
-    let n0 = action(ActionKind::Ebuild, "dev-libs/broken-1.0");
-    let mut n1 = action(ActionKind::Ebuild, "sys-devel/gcc-14.2.0");
-    n1.deps.push(PlannedDep {
-        target_index: 0,
-        kind: DepEdgeKind::Pdepend,
+    // Node 0: barrier node (`sys-devel/gcc`, backward Rdepend -> 1 with
+    //         satisfied_by_vdb, so both build_prereqs and merge_prereqs are
+    //         empty and gcc enters `barrier_waiting = Some(0)` while Node 1
+    //         is still building, yet dependents[1] contains 0!).
+    // Node 1: broken dep (builds slowly, then fails).
+    // Node 2: unrelated binpkg; Node 3 builds after Node 2 merges.
+    let mut n0 = action(ActionKind::Ebuild, "sys-devel/gcc-14.2.0");
+    n0.deps.push(PlannedDep {
+        target_index: 1,
+        kind: DepEdgeKind::Rdepend,
         satisfied_by_vdb: true,
     });
+    let n1 = action(ActionKind::Ebuild, "dev-libs/broken-1.0");
     let n2 = action(ActionKind::Binpkg, "app-misc/prep-1.0");
     let mut n3 = action(ActionKind::Ebuild, "app-misc/after-barrier-1.0");
     n3.deps.push(dep(2, DepEdgeKind::Bdepend));
@@ -294,8 +295,8 @@ fn barrier_waiting_cleared_when_keep_going_cascades_skip_to_barrier_node() {
     });
 
     assert!(!report.aborted);
-    assert_eq!(report.items[0].outcome, ExecItemOutcome::Failed);
-    assert_eq!(report.items[1].outcome, ExecItemOutcome::Skipped);
+    assert_eq!(report.items[0].outcome, ExecItemOutcome::Skipped);
+    assert_eq!(report.items[1].outcome, ExecItemOutcome::Failed);
     assert_eq!(report.items[2].outcome, ExecItemOutcome::Merged);
     assert_eq!(report.items[3].outcome, ExecItemOutcome::Merged);
 }

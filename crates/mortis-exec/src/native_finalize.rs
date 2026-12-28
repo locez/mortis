@@ -10,23 +10,28 @@
 //! OFD-locked atomic `@world` updates, `preserved_libs_registry` summary, and
 //! `CONFIG_PROTECT` `._cfgNNNN_*` scanning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mortis_merge::MergeConfig;
-use mortis_merge::finalize::{
-    find_cfg_updates, read_preserved_libs_summary, regen_info_dirs, update_world_locked,
-};
+use mortis_merge::elf::PreservedLibRegistry;
+use mortis_merge::finalize::{find_cfg_updates, regen_info_dirs};
 use mortis_plan::{ElogEntry, PreservedLib};
 use mortis_pms::Cpv;
+use mortis_store::StoreError;
+use mortis_store::lock::LockGuard;
 
+use crate::jobserver::{is_root_euid, lookup_portage_ids};
 use crate::seam::{ExecError, FinalizeOutcome, MergedSummary};
+
+static WORLD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical Portage ebuild phase ordering (`portage.const.EBUILD_PHASES`) used
 /// when draining `<build_dir>/temp/logging/<phase>` on zero-hook source builds.
@@ -189,19 +194,26 @@ pub(crate) fn collect_build_dir_elogs(
 }
 
 /// Resolves GNU info directories from `config_infopath`/`config_infodir` and
-/// `<eroot>/etc/profile.env` (`INFOPATH` + `INFODIR`), deduplicated in order
-/// and defaulting to `["/usr/share/info"]` when empty.
+/// `<eroot>/etc/profile.env` (`INFOPATH` + `INFODIR`), stripping any leading
+/// `EPREFIX` (`eroot.strip_prefix(root)`) so callers targeting `eroot` never
+/// double `EPREFIX`, deduplicated in order and defaulting to `["/usr/share/info"]`.
 pub(crate) fn resolve_info_dirs(
+    root: &Path,
     eroot: &Path,
     config_infopath: Option<&str>,
     config_infodir: Option<&str>,
 ) -> Vec<String> {
+    let eprefix = eprefix_from_roots(root, eroot);
     let mut dirs = Vec::new();
     let mut push_colon_list = |raw: &str| {
         for part in raw.split(':') {
             let trimmed = part.trim();
-            if !trimmed.is_empty() && !dirs.iter().any(|d: &String| d == trimmed) {
-                dirs.push(trimmed.to_owned());
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = strip_eprefix_from_path(trimmed, eprefix.as_deref());
+            if !dirs.iter().any(|d: &String| d == &normalized) {
+                dirs.push(normalized);
             }
         }
     };
@@ -266,26 +278,41 @@ pub(crate) fn finalize_wave_pure_rust(
         run_ldconfig_best_effort(&cfg.root, &cfg.eroot, chost);
     }
     if touched_info_dir && !cfg.features.noinfo {
-        let info_dirs = resolve_info_dirs(&cfg.eroot, infopath, infodir);
+        let info_dirs = resolve_info_dirs(&cfg.root, &cfg.eroot, infopath, infodir);
         let refs: Vec<&str> = info_dirs.iter().map(String::as_str).collect();
         regen_info_dirs(&cfg.eroot, &refs);
     }
 
     let record_atoms = build_record_atoms(merged);
-    let world =
-        update_world_locked(&cfg.eroot, &record_atoms, deselect).map_err(|e| ExecError::Merge {
-            cpv: "wave".to_owned(),
-            message: format!("failed to update @world: {e}"),
-        })?;
+    let (pkg_record, set_record) = partition_world_atoms(&record_atoms);
+    let (pkg_deselect, set_deselect) = partition_world_atoms(deselect);
 
-    let preserved_libs: Vec<PreservedLib> = read_preserved_libs_summary(&cfg.eroot)
-        .map_err(|e| ExecError::Merge {
-            cpv: "wave".to_owned(),
-            message: format!("failed to read preserved_libs_registry: {e}"),
-        })?
-        .into_iter()
-        .map(|(cpv, paths)| PreservedLib { cpv, paths })
-        .collect();
+    let mut world_notices = Vec::new();
+    let mut recorded_world = Vec::new();
+    let mut deselected_world = Vec::new();
+
+    update_world_file_locked(
+        &cfg.eroot,
+        "world",
+        &pkg_record,
+        &pkg_deselect,
+        &mut recorded_world,
+        &mut deselected_world,
+        &mut world_notices,
+    )?;
+    update_world_file_locked(
+        &cfg.eroot,
+        "world_sets",
+        &set_record,
+        &set_deselect,
+        &mut recorded_world,
+        &mut deselected_world,
+        &mut world_notices,
+    )?;
+
+    // Use `cfg.root` for existence checks and `cfg.eroot` for the registry file
+    // path so non-empty `EPREFIX` is never doubled when loading preserved libs.
+    let preserved_libs = read_preserved_libs_for_root(&cfg.root, &cfg.eroot)?;
 
     let protected_files =
         find_cfg_updates(&cfg.eroot, &cfg.config_protect, &cfg.config_protect_mask);
@@ -294,11 +321,246 @@ pub(crate) fn finalize_wave_pure_rust(
         elogs,
         protected_files,
         preserved_libs,
-        world_notices: world.world_notices,
-        recorded_world: world.recorded_world,
-        deselected_world: world.deselected_world,
+        world_notices,
+        recorded_world,
+        deselected_world,
         notices: Vec::new(),
     })
+}
+
+fn eprefix_from_roots(root: &Path, eroot: &Path) -> Option<String> {
+    let rel = eroot.strip_prefix(root).ok()?;
+    let trimmed = rel.to_string_lossy().trim_matches('/').to_owned();
+    (!trimmed.is_empty()).then(|| format!("/{trimmed}"))
+}
+
+fn strip_eprefix_from_path(path: &str, eprefix: Option<&str>) -> String {
+    let Some(ep) = eprefix else {
+        return path.to_owned();
+    };
+    if let Some(rest) = path.strip_prefix(ep)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return if rest.is_empty() {
+            "/".to_owned()
+        } else {
+            rest.to_owned()
+        };
+    }
+    path.to_owned()
+}
+
+fn partition_world_atoms(atoms: &[String]) -> (Vec<&str>, Vec<&str>) {
+    let mut pkgs = Vec::new();
+    let mut sets = Vec::new();
+    for raw in atoms {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('@') {
+            sets.push(trimmed);
+        } else {
+            pkgs.push(trimmed);
+        }
+    }
+    (pkgs, sets)
+}
+
+fn update_world_file_locked(
+    eroot: &Path,
+    filename: &str,
+    record_atoms: &[&str],
+    deselect_atoms: &[&str],
+    recorded_world: &mut Vec<String>,
+    deselected_world: &mut Vec<String>,
+    world_notices: &mut Vec<String>,
+) -> Result<(), ExecError> {
+    if record_atoms.is_empty() && deselect_atoms.is_empty() {
+        return Ok(());
+    }
+    let var_portage = eroot.join("var/lib/portage");
+    let file_path = var_portage.join(filename);
+    if record_atoms.is_empty() && fs::symlink_metadata(&file_path).is_err() {
+        return Ok(());
+    }
+    if !var_portage.is_dir() {
+        fs::create_dir_all(&var_portage).map_err(|e| ExecError::Merge {
+            cpv: "wave".to_owned(),
+            message: format!("failed to create {}: {e}", var_portage.display()),
+        })?;
+        let _ = fs::set_permissions(&var_portage, Permissions::from_mode(0o755));
+    }
+
+    let _lock = match LockGuard::acquire(&file_path) {
+        Ok(guard) => Some(guard),
+        Err(StoreError::Io { source, .. })
+            if matches!(
+                source.raw_os_error(),
+                Some(libc::EACCES | libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOLCK)
+            ) =>
+        {
+            None
+        }
+        Err(err) => {
+            return Err(ExecError::Merge {
+                cpv: "wave".to_owned(),
+                message: format!("failed to lock {}: {err}", file_path.display()),
+            });
+        }
+    };
+
+    let (existed, existing_perms, mut entries) = match fs::read_to_string(&file_path) {
+        Ok(text) => {
+            let perms = fs::metadata(&file_path).ok().map(|m| m.permissions());
+            let set: BTreeSet<String> = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+            (true, perms, set)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (false, None, BTreeSet::new()),
+        Err(e) => {
+            return Err(ExecError::Merge {
+                cpv: "wave".to_owned(),
+                message: format!("failed to read {}: {e}", file_path.display()),
+            });
+        }
+    };
+
+    let mut dirty = !existed && !record_atoms.is_empty();
+    let mut rec_seen: HashSet<&str> = HashSet::new();
+    let mut des_seen: HashSet<&str> = HashSet::new();
+    for &atom in record_atoms {
+        if entries.insert(atom.to_owned()) {
+            dirty = true;
+        }
+        if rec_seen.insert(atom) {
+            recorded_world.push(atom.to_owned());
+            world_notices.push(format!("recorded {atom} in @world"));
+        }
+    }
+    for &atom in deselect_atoms {
+        if entries.remove(atom) {
+            dirty = true;
+            if des_seen.insert(atom) {
+                deselected_world.push(atom.to_owned());
+                world_notices.push(format!("deselected {atom} from @world"));
+            }
+        }
+    }
+
+    if dirty {
+        let mut content = String::new();
+        for entry in &entries {
+            content.push_str(entry);
+            content.push('\n');
+        }
+        write_following_symlinks_atomic(&file_path, content.as_bytes(), existing_perms).map_err(
+            |e| ExecError::Merge {
+                cpv: "wave".to_owned(),
+                message: format!("failed to write {}: {e}", file_path.display()),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolves the real destination of `path`, following symlinks (including
+/// dangling symlinks) so atomic rename updates the link target instead of
+/// replacing a symlinked `world` / `world_sets` with a regular file (matching
+/// Portage `atomic_ofstream(follow_links=True)`).
+fn resolve_symlink_write_target(path: &Path) -> PathBuf {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return path.to_path_buf();
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(target) = fs::read_link(&current) else {
+            break;
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .join(target)
+        };
+        if !fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            break;
+        }
+    }
+    current
+}
+
+fn write_following_symlinks_atomic(
+    path: &Path,
+    bytes: &[u8],
+    existing_perms: Option<Permissions>,
+) -> std::io::Result<()> {
+    let dest = resolve_symlink_write_target(path);
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("world");
+    let seq = WORLD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.mortis.{}.{seq}", std::process::id()));
+    let perms = existing_perms.unwrap_or_else(|| Permissions::from_mode(0o644));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.set_permissions(perms)?;
+        if is_root_euid()
+            && let Some((_, gid)) = lookup_portage_ids()
+        {
+            let _ = fchown(&f, None, Some(gid));
+        }
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &dest)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn read_preserved_libs_for_root(root: &Path, eroot: &Path) -> Result<Vec<PreservedLib>, ExecError> {
+    let reg_path = eroot.join("var/lib/portage/preserved_libs_registry");
+    let reg = PreservedLibRegistry::load(root, &reg_path).map_err(|e| ExecError::Merge {
+        cpv: "wave".to_owned(),
+        message: format!("failed to read preserved_libs_registry: {e}"),
+    })?;
+    let mut by_cpv: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in reg.entries.into_values() {
+        let paths = by_cpv.entry(entry.cpv).or_default();
+        for path in entry.paths {
+            if !path.is_empty() {
+                paths.insert(path);
+            }
+        }
+    }
+    Ok(by_cpv
+        .into_iter()
+        .filter(|(_, paths)| !paths.is_empty())
+        .map(|(cpv, paths)| PreservedLib {
+            cpv,
+            paths: paths.into_iter().collect(),
+        })
+        .collect())
 }
 
 /// Builds canonical `@world` record atoms matching `merge_helper.py`: uses
@@ -337,7 +599,7 @@ pub(crate) fn build_record_atoms(merged: &[MergedSummary]) -> Vec<String> {
 ///   exists in `PATH` or `<eroot>/sbin/ldconfig` / `<eroot>/usr/sbin/ldconfig`
 ///   exists and is executable, skipping cleanly on glibc-less isolated roots so
 ///   no spurious `var/cache/ldconfig/aux-cache` is created.
-fn run_ldconfig_best_effort(root: &Path, eroot: &Path, chost: Option<&str>) {
+pub(crate) fn run_ldconfig_best_effort(root: &Path, eroot: &Path, chost: Option<&str>) {
     let path_env = std::env::var_os("PATH");
     let Some(bin) = resolve_ldconfig_bin(root, eroot, chost, path_env.as_deref()) else {
         return;
@@ -375,7 +637,7 @@ fn resolve_ldconfig_bin(
         return find_executable_in_path("ldconfig", path_env);
     }
 
-    if !root.join("etc").is_dir() {
+    if !root.join("etc").is_dir() && !eroot.join("etc").is_dir() {
         return None;
     }
 
@@ -568,7 +830,12 @@ mod tests {
         )
         .unwrap();
 
-        let dirs = resolve_info_dirs(&tmp, Some("/usr/local/share/info:/usr/share/info"), None);
+        let dirs = resolve_info_dirs(
+            &tmp,
+            &tmp,
+            Some("/usr/local/share/info:/usr/share/info"),
+            None,
+        );
         assert_eq!(
             dirs,
             vec![
@@ -581,7 +848,7 @@ mod tests {
 
         let empty_tmp = mk_tmp("infopath-empty");
         assert_eq!(
-            resolve_info_dirs(&empty_tmp, None, None),
+            resolve_info_dirs(&empty_tmp, &empty_tmp, None, None),
             vec!["/usr/share/info"]
         );
 

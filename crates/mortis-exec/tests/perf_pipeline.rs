@@ -228,7 +228,7 @@ fn touched_env_d_triggers_portage_daemon_and_resets_for_next_wave() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(cmds1, vec!["finalize-wave", "quit"]);
+    assert_eq!(cmds1, vec!["env-update", "finalize-wave", "quit"]);
 
     // Wave 2 on the SAME provider: hookless non-env.d package -> MUST stay pure-Rust!
     let rep2 = run_one_binpkg(

@@ -499,6 +499,19 @@ impl PortageMergeProvider {
         Self::new(PortageMergeConfig::from_config(config))
     }
 
+    /// Runs `portage.env_update(makelinks=1)` over the warm persistent daemon
+    /// without shutting it down (used mid-wave when a merged/unmerged package
+    /// modifies `/etc/env.d/`).
+    pub(crate) async fn env_update(&self, cpv_label: &str) -> Result<Vec<String>, ExecError> {
+        let payload = serde_json::json!({
+            "config_root": self.config.config_root,
+            "root": self.config.root,
+        });
+        self.invoke_helper("env-update", cpv_label, payload, false)
+            .await
+            .map(|r| r.notices)
+    }
+
     /// Executes a single ebuild lifecycle phase (`setup`, `preinst`,
     /// `postinst`, `prerm`, `postrm`) over the warm persistent daemon.
     pub async fn run_phase(
@@ -770,6 +783,7 @@ impl MergeProvider for PortageMergeProvider {
             let eroot = resp.eroot.unwrap_or_else(|| self.config.root.clone());
             if !resp.noinfo && (!merged.is_empty() || state.had_mutation) {
                 let info_dirs = crate::native_finalize::resolve_info_dirs(
+                    &self.config.root,
                     &eroot,
                     resp.infopath.as_deref(),
                     resp.infodir.as_deref(),

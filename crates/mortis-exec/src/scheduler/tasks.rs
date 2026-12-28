@@ -222,13 +222,40 @@ fn replacing_versions_for(action: &PlannedAction, vdb: &VdbIndex) -> Vec<String>
     vers
 }
 
+/// Built-in Portage sets with `world_candidate = False` (never recorded into
+/// `/var/lib/portage/world_sets` when passed as targets).
+const NON_WORLD_CANDIDATE_SETS: &[&str] = &[
+    "changed-deps",
+    "changed-subslot",
+    "deprecated-live-rebuild",
+    "downgrade",
+    "golang-rebuild",
+    "installed",
+    "live-rebuild",
+    "module-rebuild",
+    "preserved-rebuild",
+    "profile",
+    "rebuilt-binaries",
+    "rust-rebuild",
+    "security",
+    "selected",
+    "selected-packages",
+    "selected-sets",
+    "smart-live-rebuild",
+    "system",
+    "unavailable",
+    "world",
+    "x11-module-rebuild",
+];
+
 pub(super) fn build_merged_summaries(
     wave: &CompiledWave,
     state: &WaveState,
     oneshot: bool,
     world_targets: &[String],
 ) -> Vec<MergedSummary> {
-    wave.nodes
+    let mut summaries: Vec<MergedSummary> = wave
+        .nodes
         .iter()
         .enumerate()
         .filter(|(i, _)| {
@@ -247,7 +274,38 @@ pub(super) fn build_merged_summaries(
                 world_atom,
             }
         })
-        .collect()
+        .collect();
+
+    let any_failed = state
+        .reports
+        .iter()
+        .any(|r| matches!(r, Some(rep) if rep.outcome == ExecItemOutcome::Failed));
+    if !oneshot && !summaries.is_empty() && !any_failed {
+        let mut seen_sets = Vec::new();
+        for target in world_targets {
+            let trimmed = target.trim();
+            if is_world_candidate_set(trimmed) && !seen_sets.iter().any(|s| s == trimmed) {
+                seen_sets.push(trimmed.to_owned());
+                summaries.push(MergedSummary {
+                    cpv: trimmed.to_owned(),
+                    slot: String::new(),
+                    record_world: true,
+                    world_atom: Some(trimmed.to_owned()),
+                });
+            }
+        }
+    }
+
+    summaries
+}
+
+fn is_world_candidate_set(target: &str) -> bool {
+    let Some(name) = target.strip_prefix('@') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.chars().any(char::is_whitespace)
+        && !NON_WORLD_CANDIDATE_SETS.contains(&name)
 }
 
 fn matching_world_atom(action: &PlannedAction, targets: &[String]) -> Option<String> {

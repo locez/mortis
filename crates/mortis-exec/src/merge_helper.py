@@ -210,6 +210,17 @@ def _cmd_merge_ebuild(portage, req):
     return True, notices, None
 
 
+def _require_binpkg_signature(settings, gpkg_args):
+    """Portage gpkg.py:818-843 precedence:
+    binpkg-request-signature > binpkg-ignore-signature > verify-signature.
+    """
+    if "binpkg-request-signature" in settings.features:
+        return True
+    if "binpkg-ignore-signature" in settings.features:
+        return False
+    return gpkg_args.get("verify_signature") is True
+
+
 def _resolve_gpkg_verify_signature(req, bintree, cpv_in):
     if req.get("verify_signature") is not None:
         return {"verify_signature": bool(req["verify_signature"])}
@@ -273,27 +284,18 @@ def _cmd_merge_binpkg(portage, req):
     if fmt not in ("gpkg", "xpak"):
         return False, [], f"unsupported binary package format: {fmt}"
 
-    # Register in PKGDIR/Packages if archive lives under PKGDIR so native emerge sees it.
-    pkgdir_real = os.path.realpath(settings["PKGDIR"])
-    pkg_real = os.path.realpath(pkg_path)
-    if pkg_real.startswith(pkgdir_real + os.sep):
-        try:
-            if not _bintree_populated:
-                bintree.populate()
-                _bintree_populated = True
-            bintree.inject(
-                cpv_in,
-                current_pkg_path=pkg_path,
-                allocated_pkg_path=pkg_path,
-            )
-        except Exception:
-            pass
-
     gpkg_args = _resolve_gpkg_verify_signature(req, bintree, cpv_in)
     metadata = _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args)
     settings.setcpv(
         _make_pkg(portage, settings, trees, bintree.dbapi, cpv_in, metadata, "binary")
     )
+
+    if fmt == "xpak" and _require_binpkg_signature(settings, gpkg_args):
+        return (
+            False,
+            [],
+            f"legacy xpak/tbz2 binary package cannot be verified under signature enforcement: {pkg_path}",
+        )
 
     cat, pf = portage.catsplit(cpv_in)
     dir_path = os.path.join(
@@ -330,27 +332,35 @@ def _cmd_merge_binpkg(portage, req):
         if fmt == "gpkg":
             g = portage.gpkg.gpkg(settings, cpv_in, pkg_path, **gpkg_args)
             g.unpack_metadata(infloc)
-            g.decompress(image_dir)
         else:
             portage.xpak.tbz2(pkg_path).unpackinfo(infloc)
-            extractor = BinpkgExtractorAsync(
-                background=False,
-                env=settings.environ(),
-                features=settings.features,
-                image_dir=image_dir,
-                pkg=cpv_in,
-                pkg_path=pkg_path,
-                scheduler=scheduler,
-            )
-            extractor.start()
-            if extractor.wait() != os.EX_OK:
-                return False, [], f"failed to extract xpak archive: {pkg_path}"
+
+        # Register in PKGDIR/Packages only after signature & metadata checks pass.
+        pkgdir_real = os.path.realpath(settings["PKGDIR"])
+        pkg_real = os.path.realpath(pkg_path)
+        if pkg_real.startswith(pkgdir_real + os.sep):
+            try:
+                if not _bintree_populated:
+                    bintree.populate()
+                    _bintree_populated = True
+                bintree.inject(
+                    cpv_in,
+                    current_pkg_path=pkg_path,
+                    allocated_pkg_path=pkg_path,
+                )
+            except Exception:
+                pass
 
         for key, val in (("CATEGORY", cat), ("PF", pf)):
             p = os.path.join(infloc, key)
             if not os.path.exists(p):
                 with open(p, "w", encoding="utf-8") as f:
                     f.write(f"{val}\n")
+        if req.get("build_id") is not None:
+            bid_path = os.path.join(infloc, "BUILD_ID")
+            if not os.path.exists(bid_path):
+                with open(bid_path, "w", encoding="utf-8") as f:
+                    f.write(f"{req['build_id']}\n")
 
         md5sum = portage.checksum.perform_md5(pkg_path)
         with open(os.path.join(infloc, "BINPKGMD5"), "w", encoding="utf-8") as f:
@@ -367,12 +377,65 @@ def _cmd_merge_binpkg(portage, req):
         if env_ext.wait() != os.EX_OK:
             return False, [], f"failed to extract environment for {cpv_in}"
 
+        defined_phases = set(str(metadata.get("DEFINED_PHASES", "")).split())
+        dp_path = os.path.join(infloc, "DEFINED_PHASES")
+        if os.path.isfile(dp_path):
+            try:
+                with open(dp_path, "r", encoding="utf-8", errors="replace") as f:
+                    defined_phases.update(f.read().split())
+            except OSError:
+                pass
+
+        if "pretend" in defined_phases:
+            pretend = EbuildPhase(
+                background=False,
+                phase="pretend",
+                scheduler=scheduler,
+                settings=settings,
+            )
+            pretend.start()
+            if pretend.wait() != os.EX_OK:
+                return False, [], f"pkg_pretend failed for binary {cpv_in}"
+
         setup = EbuildPhase(
             background=False, phase="setup", scheduler=scheduler, settings=settings
         )
         setup.start()
         if setup.wait() != os.EX_OK:
             return False, [], f"pkg_setup failed for binary {cpv_in}"
+
+        if fmt == "gpkg":
+            g.decompress(image_dir)
+        else:
+            extractor = BinpkgExtractorAsync(
+                background=False,
+                env=settings.environ(),
+                features=settings.features,
+                image_dir=image_dir,
+                pkg=cpv_in,
+                pkg_path=pkg_path,
+                scheduler=scheduler,
+            )
+            extractor.start()
+            if extractor.wait() != os.EX_OK:
+                return False, [], f"failed to extract xpak archive: {pkg_path}"
+
+        if (
+            "binpkg-docompress" not in settings.features
+            or "binpkg-dostrip" not in settings.features
+        ):
+            portage.doebuild_environment(
+                ebuild_path, "instprep", settings=settings, db=bintree.dbapi
+            )
+            instprep = EbuildPhase(
+                background=False,
+                phase="instprep",
+                scheduler=scheduler,
+                settings=settings,
+            )
+            instprep.start()
+            if instprep.wait() != os.EX_OK:
+                return False, [], f"instprep failed for binary {cpv_in}"
 
         ldpath_mtimes = {}
         ret = portage.merge(
@@ -638,12 +701,84 @@ def _find_cfg_updates(eroot, config_protect, config_protect_mask=()):
     return sorted(found)
 
 
+_CONSOLIDATED_VDB_FIELDS = frozenset(
+    {
+        "BDEPEND",
+        "BUILD_ID",
+        "BUILD_TIME",
+        "CHOST",
+        "COUNTER",
+        "DEFINED_PHASES",
+        "DEPEND",
+        "DESCRIPTION",
+        "EAPI",
+        "HOMEPAGE",
+        "IDEPEND",
+        "IUSE",
+        "KEYWORDS",
+        "LICENSE",
+        "PDEPEND",
+        "PROPERTIES",
+        "PROVIDES",
+        "RDEPEND",
+        "REQUIRES",
+        "RESTRICT",
+        "SLOT",
+        "USE",
+        "repository",
+    }
+)
+
+
+def _parse_consolidated_metadata(meta_dir):
+    meta_file = os.path.join(meta_dir, "metadata")
+    if not os.path.isfile(meta_file):
+        return None
+    try:
+        from portage.dbapi import vartree as _vartree
+
+        if hasattr(_vartree, "_read_metadata_file"):
+            return _vartree._read_metadata_file(meta_file)
+    except Exception:
+        pass
+    try:
+        dir_mtime_ns = os.stat(meta_dir).st_mtime_ns
+        version = None
+        recorded_mtime = None
+        parsed = {}
+        with open(meta_file, "r", encoding="utf-8", errors="replace") as f:
+            for raw_line in f:
+                line = raw_line.rstrip("\r\n")
+                if line.startswith("#"):
+                    if line.startswith("#format="):
+                        version = int(line[len("#format=") :].strip())
+                        if version != 1:
+                            return None
+                    elif line.startswith("#dir_mtime="):
+                        recorded_mtime = int(line[len("#dir_mtime=") :].strip())
+                    continue
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    parsed[k] = v
+        if version == 1 and recorded_mtime == dir_mtime_ns:
+            return parsed
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _read_metadata_dir(portage, meta_dir, cpv_in):
     from _emerge.Package import Package
 
     raw = {}
     if meta_dir and os.path.isdir(meta_dir):
+        consolidated = _parse_consolidated_metadata(meta_dir)
         for key in Package.metadata_keys:
+            if consolidated is not None and key in _CONSOLIDATED_VDB_FIELDS:
+                val = consolidated.get(key, "").strip()
+                if val:
+                    raw[key] = val
+                continue
             path = os.path.join(meta_dir, key)
             if os.path.isfile(path):
                 try:
@@ -787,11 +922,26 @@ def _cmd_run_phase(portage, req):
             shutil.rmtree(tmp_build_dir, ignore_errors=True)
 
 
+def _cmd_env_update(portage, req):
+    eroot = portage.settings["EROOT"]
+    trees = portage.db[eroot]
+    vardb = trees["vartree"].dbapi
+    settings = portage.config(clone=portage.settings)
+    portage.env_update(
+        makelinks=1,
+        target_root=settings["ROOT"],
+        env=settings,
+        vardbapi=vardb,
+    )
+    return True, [], None
+
+
 def _handlers():
     return {
         "merge-ebuild": _cmd_merge_ebuild,
         "merge-binpkg": _cmd_merge_binpkg,
         "unmerge": _cmd_unmerge,
+        "env-update": _cmd_env_update,
         "finalize-wave": _cmd_finalize_wave,
         "run-phase": _cmd_run_phase,
     }
