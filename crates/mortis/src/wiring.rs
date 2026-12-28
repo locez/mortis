@@ -5,7 +5,6 @@
 
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Instant;
 
 use mortis_exec::{
     BuildRunner, EmergeLog, ExecEventSink, MergeProvider, NativeMergeProvider, PortageBuildRunner,
@@ -38,14 +37,11 @@ pub(crate) fn load_portage_config(cfg: &SolverConfig) -> Result<PortageConfig, S
 }
 
 /// Loads repositories, VDB, and binpkgs in parallel using an already-loaded
-/// [`PortageConfig`], returning `(SolverData, load_ms)` measured from `t0`.
-pub(crate) fn load_solver_data(
-    config: PortageConfig,
-    t0: Instant,
-) -> Result<(SolverData, u64), String> {
-    let (data, _) =
-        SolverEngine::load_data_with_config(config).map_err(output::format_plan_error)?;
-    Ok((data, t0.elapsed().as_millis() as u64))
+/// [`PortageConfig`], returning `(SolverData, load_ms)` measured strictly over
+/// index loading (excluding any preceding interactive prompt, `--sync`, or
+/// `pre-resolve` hook wait).
+pub(crate) fn load_solver_data(config: PortageConfig) -> Result<(SolverData, u64), String> {
+    SolverEngine::load_data_with_config(config).map_err(output::format_plan_error)
 }
 
 /// Builds the fetch engine's capability context from the plan and output mode.

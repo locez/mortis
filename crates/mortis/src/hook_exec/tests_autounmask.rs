@@ -683,3 +683,87 @@ fn render_proposed_changes_reflects_flat_file_and_config_root() {
         "config_root dir header missing:\n{text}"
     );
 }
+
+#[test]
+fn autounmask_ask_prompt_wait_excluded_from_load_ms() {
+    use std::io::{self, BufRead, Read};
+    use std::time::Duration;
+
+    struct DelayedCursor {
+        inner: Cursor<Vec<u8>>,
+        delay: Duration,
+        slept: bool,
+    }
+
+    impl Read for DelayedCursor {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl BufRead for DelayedCursor {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if !self.slept {
+                self.slept = true;
+                std::thread::sleep(self.delay);
+            }
+            self.inner.fill_buf()
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt);
+        }
+    }
+
+    let portage = SyntheticPortage::new("aw-ask-timing");
+    portage.add_pkg("app-misc", "kw-1.0", "~amd64", "MIT", "", "");
+    let (solver, mut data, ctx) = portage.solver_and_data();
+    let req = ResolveRequest {
+        targets: vec!["app-misc/kw".into()],
+        ..Default::default()
+    };
+    let opts = AutounmaskOptions {
+        write: true,
+        continue_mode: AutounmaskContinue::Yes,
+        license: true,
+    };
+    let mut stdin = DelayedCursor {
+        inner: Cursor::new(b"y\n".to_vec()),
+        delay: Duration::from_millis(50),
+        slept: false,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut io_ctx = AutounmaskIo {
+        is_tty: true,
+        stdin: &mut stdin,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        err_style: PLAIN,
+        limits: ExecLimits::DEFAULT,
+    };
+    let res = resolve_with_autounmask_io(
+        &solver,
+        &mut data,
+        &req,
+        0,
+        opts,
+        &HookDiscovery::default(),
+        &ctx,
+        false,
+        true,
+        Output::Human,
+        Verbosity::Normal,
+        &mut io_ctx,
+        || CancelSource::OsSignals,
+    )
+    .unwrap();
+    let AutounmaskOutcome::Resolved(plan) = res else {
+        panic!("expected Resolved");
+    };
+    assert!(
+        plan.stats.load_ms < 50,
+        "autounmask --ask prompt wait leaked into load_ms: {} ms",
+        plan.stats.load_ms
+    );
+}

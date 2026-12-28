@@ -455,13 +455,7 @@ fn autounmask_write_and_continue_cli_smoke() {
 #[test]
 fn live_prune_fires_post_prune_with_canonical_targets_and_single_json_purity() {
     let fx = CliFixture::with_portage("v04-hooks", "post-prune");
-    let vdb_pkg = fx.dir.join("var/db/pkg/app-misc/orphan-1.0");
-    fs::create_dir_all(&vdb_pkg).unwrap();
-    fs::write(vdb_pkg.join("SLOT"), "0\n").unwrap();
-    fs::write(vdb_pkg.join("EAPI"), "8\n").unwrap();
-    fs::write(vdb_pkg.join("DEFINED_PHASES"), "-\n").unwrap();
-    fs::write(vdb_pkg.join("CONTENTS"), "").unwrap();
-    fs::write(vdb_pkg.join("repository"), "test\n").unwrap();
+    let vdb_pkg = fx.add_vdb_pkg("app-misc", "orphan-1.0");
     fx.write_world("app-misc/orphan\n");
 
     let pre_log = fx.dir.join("pre-prune.json");
@@ -572,4 +566,66 @@ fn fetch_native_runs_pre_resolve_with_read_only_for_dry_run_and_emit_plan() {
     assert_eq!(req["command"], "fetch");
     assert_eq!(req["read_only"], true);
     assert_eq!(req["targets"], json!(["app-misc/ok"]));
+}
+
+#[test]
+fn cold_start_pre_resolve_wait_excluded_from_resolve_weave_and_prune_timings() {
+    let fx = CliFixture::with_portage("v04-hooks", "cold-timing");
+    fx.add_pkg("app-misc", "ok-1.0", "amd64", "MIT", "", "");
+    fx.add_vdb_pkg("app-misc", "ok-1.0");
+    fx.add_vdb_pkg("app-misc", "orphan-1.0");
+    fx.write_world("app-misc/ok\n");
+    let script = fx.write_script(
+        "bin/slow-pre",
+        "#!/bin/sh\ncat >/dev/null\nsleep 0.05\nprintf '{\"ok\":true,\"changed\":false}\\n'\n",
+    );
+    fx.write_hook_conf(
+        "10-slow.conf",
+        &format!(
+            "[hook]\nname = slow-pre\nevents = pre-resolve\ncommand = {}\n",
+            script.display()
+        ),
+    );
+
+    let res_out = fx.run_rooted("resolve", &["--json", "app-misc/ok"], &[]);
+    assert_eq!(
+        res_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+    let res_doc = parse_single_json(&res_out.stdout);
+    let res_load_ms = res_doc["stats"]["load_ms"].as_u64().unwrap();
+    assert!(
+        res_load_ms < 50,
+        "resolve load_ms leaked pre-resolve wait: {res_load_ms} ms"
+    );
+
+    let weave_out = fx.run_rooted("weave", &["--pretend", "--json", "app-misc/ok"], &[]);
+    assert_eq!(
+        weave_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&weave_out.stderr)
+    );
+    let weave_doc = parse_single_json(&weave_out.stdout);
+    let weave_load_ms = weave_doc["stats"]["load_ms"].as_u64().unwrap();
+    assert!(
+        weave_load_ms < 50,
+        "weave load_ms leaked cold-start wait: {weave_load_ms} ms"
+    );
+
+    let prune_out = fx.run_rooted("prune", &["--dry-run", "--json"], &[]);
+    assert_eq!(
+        prune_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&prune_out.stderr)
+    );
+    let prune_doc = parse_single_json(&prune_out.stdout);
+    let prune_elapsed_ms = prune_doc["elapsed_ms"].as_u64().unwrap();
+    assert!(
+        prune_elapsed_ms < 50,
+        "prune elapsed_ms leaked cold-start wait: {prune_elapsed_ms} ms"
+    );
 }

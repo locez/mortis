@@ -58,7 +58,6 @@ impl WritableStartupArgs for PruneArgs {
 /// VDB-only safe reverse-dep analysis, optional `--ask` preview, serialized
 /// unmerge, `@world` deselect, and `post-prune` hooks.
 pub(crate) fn prune_cmd(args: PruneArgs) -> Result<u8, String> {
-    let t0 = Instant::now();
     let cfg = solver_config(&args.paths);
 
     let (config, args, discovery, hook_ctx) = match cold_start_writable(&cfg, args, |_| Ok(None))? {
@@ -66,6 +65,7 @@ pub(crate) fn prune_cmd(args: PruneArgs) -> Result<u8, String> {
         ColdStartOutcome::Stop(code) => return Ok(code),
     };
 
+    let t0 = Instant::now();
     let vdb = load_vdb(&config.eroot()).map_err(|e| format!("vdb: {e}"))?;
     let mut plan =
         SolverEngine::depclean_loaded(&config, &vdb, &args.request).map_err(format_plan_error)?;

@@ -212,6 +212,8 @@ fn fs11_scheduler_wires_soft_blockers_and_slotmove_move_replacing_cpvs() {
         tmpdir.to_string_lossy().into_owned(),
     );
     pcfg.features.insert("protect-owned".into());
+    pcfg.features.insert("binpkg-docompress".into());
+    pcfg.features.insert("binpkg-dostrip".into());
     pcfg.updates.entries = RepoUpdates::parse_str("slotmove app-misc/slotted 1 2\n");
     let slot_v3 = build_gpkg(
         &pkgdir.join("app-misc/slotted/slotted-3.0.gpkg.tar"),

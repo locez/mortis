@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use mortis_exec::mtimedb::MtimeDb;
 use mortis_exec::{
@@ -92,7 +91,6 @@ impl WritableStartupArgs for WeaveArgs {
 /// cold-start `pre-resolve` hooks, native resolve / `--autounmask-write` loop,
 /// optional `--ask` confirmation, pipelined wave execution, and `post-weave`.
 pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
-    let t0 = Instant::now();
     let cfg = solver_config(&args.paths);
 
     // Strict pipeline order for `mortis upgrade --sync`:
@@ -132,7 +130,7 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
         args.output == Output::Human && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (mut data, load_ms) = wiring::load_solver_data(config, t0)?;
+    let (mut data, load_ms) = wiring::load_solver_data(config)?;
     let solver = SolverEngine::new(cfg);
 
     let plan = match resolve_weave_plan(

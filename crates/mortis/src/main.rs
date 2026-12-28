@@ -37,7 +37,6 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
 
 use mortis_fetch::http::HttpTransport;
 use mortis_fetch::{Engine, EngineOptions};
@@ -205,7 +204,6 @@ fn sync_cmd(mut args: SyncArgs) -> Result<u8, String> {
 /// recovery), loads Portage config & indexes once, and returns 0 on resolved,
 /// 1 on UNSAT/error.
 fn resolve(args: ResolveArgs) -> Result<u8, String> {
-    let t0 = Instant::now();
     let baseline = args.clone();
     let cfg = solver_config(&args.paths);
     let caps = wiring::resolve_capabilities(cfg.clone()).map_err(|e| e.to_string())?;
@@ -240,7 +238,7 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (mut data, load_ms) = wiring::load_solver_data(config, t0)?;
+    let (mut data, load_ms) = wiring::load_solver_data(config)?;
     spin.set_message("Resolving dependencies...");
     let mut plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
     spin.stop();
@@ -310,7 +308,6 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             explicit,
             backtrack,
         } => {
-            let t0 = Instant::now();
             let baseline_req = (**request).clone();
             let baseline_verbosity = args.verbosity;
             let baseline_color = args.color;
@@ -347,7 +344,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 && !args.emit_plan
                 && args.verbosity != Verbosity::Quiet;
             let mut spin = Spinner::start("Loading repositories...", spin_ok, args.color);
-            let (mut data, load_ms) = wiring::load_solver_data(config, t0)?;
+            let (mut data, load_ms) = wiring::load_solver_data(config)?;
             spin.set_message("Resolving dependencies...");
             let solver = SolverEngine::new(cfg);
             let plan = solver.resolve_with_hydration(&mut data, &req, load_ms);

@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use mortis_exec::ExecEventSink;
 use mortis_exec::mtimedb::{MtimeDb, ResumeEntry, ResumeList, ResumePkgType};
@@ -201,7 +200,6 @@ impl ResumeTracker {
 
 /// Resumes the last interrupted weave/upgrade from `/var/cache/edb/mtimedb`.
 pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8, String> {
-    let t0 = Instant::now();
     let (config, mut args, discovery, hook_ctx) = match cold_start_writable(&cfg, args, |_| {
         Ok(None)
     })? {
@@ -233,7 +231,7 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
         args.output == Output::Human && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (mut data, load_ms) = wiring::load_solver_data(config, t0)?;
+    let (mut data, load_ms) = wiring::load_solver_data(config)?;
     let solver = SolverEngine::new(cfg);
 
     let mut remaining: Vec<ResumeEntry> = saved

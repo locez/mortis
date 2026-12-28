@@ -81,6 +81,24 @@ jobs:
       - name: Sync official Gentoo repository snapshot
         run: emerge-webrsync --quiet
 
+      - name: Install dev-vcs/git from Gentoo binhost for sync parity
+        run: |
+          set -euo pipefail
+          if ! command -v git >/dev/null 2>&1; then
+            if command -v getuto >/dev/null 2>&1; then
+              getuto
+            fi
+            pkgdir="$(mktemp -d)"
+            chmod 0755 "${pkgdir}"
+            trap 'rm -rf "${pkgdir}"' EXIT
+            PORTAGE_BINHOST="${BINHOST}" \
+              PKGDIR="${pkgdir}" \
+              FEATURES="-ipc-sandbox -network-sandbox -pid-sandbox -mount-sandbox -userfetch -news" \
+              emerge --getbinpkgonly --binpkg-respect-use=n --binpkg-changed-deps=n \
+                --oneshot --quiet --color=n --ignore-default-opts dev-vcs/git
+          fi
+          git --version
+
       - name: Audit full ::gentoo tree parsing against Portage
         run: |
           cargo test --release --locked -p mortis-store --test store_hardening live_gentoo_full_tree_parse_audit -- --ignored --nocapture

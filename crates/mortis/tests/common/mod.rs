@@ -135,6 +135,17 @@ impl CliFixture {
         fs::write(dir.join("world"), content).unwrap();
     }
 
+    pub(crate) fn add_vdb_pkg(&self, cat: &str, pf: &str) -> PathBuf {
+        let vdb_pkg = self.dir.join("var/db/pkg").join(cat).join(pf);
+        fs::create_dir_all(&vdb_pkg).unwrap();
+        fs::write(vdb_pkg.join("SLOT"), "0\n").unwrap();
+        fs::write(vdb_pkg.join("EAPI"), "8\n").unwrap();
+        fs::write(vdb_pkg.join("DEFINED_PHASES"), "-\n").unwrap();
+        fs::write(vdb_pkg.join("CONTENTS"), "").unwrap();
+        fs::write(vdb_pkg.join("repository"), "test\n").unwrap();
+        vdb_pkg
+    }
+
     pub(crate) fn write_script(&self, rel: &str, body: &str) -> PathBuf {
         let path = self.dir.join(rel);
         if let Some(parent) = path.parent() {

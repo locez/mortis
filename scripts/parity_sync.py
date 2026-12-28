@@ -522,6 +522,12 @@ def run_sync_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         else:
             print("  [OK] S2a-rsync-volatile-no-parity: emaint & mortis both delete stale + preserve {distfiles,local,packages}")
 
+    if shutil.which("git") is None:
+        print("  [SKIP] S2b-git-*: git binary not found in PATH")
+        print("  [SKIP] S3-postsync-hooks (S3a/S3b/S3c): git binary not found in PATH")
+        print("  [SKIP] S4-eprefix-env-log (S4a/S4b/S4c): git binary not found in PATH")
+        return failures
+
     # S2b: Real `git` volatile parity vs `emaint sync` + CFG-16 dirty `!volatile` + CFG-10 empty-dir bad-sig
     s2g = s2 / "git"
     s2g.mkdir(parents=True, exist_ok=True)
