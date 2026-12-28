@@ -18,7 +18,7 @@ use mortis_plan::{
     ResolveStats, ResolveStatus, SCHEMA_VERSION,
 };
 use mortis_solver::{Engine as SolverEngine, SolverConfig, SolverData};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::args::{Output, Verbosity, WeaveArgs};
 use crate::cmd_weave::{
@@ -59,11 +59,12 @@ impl ResumeTracker {
         }
         let favorites = canonicalize_hook_targets(data, &args.request.targets);
         let myopts = opts::myopts_from_weave_args(&args.request, &args.exec);
+        let binpkgs = build_binpkgs_metadata(eroot, data, plan);
         let list = ResumeList {
             mergelist,
             favorites,
             myopts,
-            binpkgs: None,
+            binpkgs,
         };
         let db = match MtimeDb::update_locked(eroot, |disk| {
             disk.begin_resume(list);
@@ -132,12 +133,15 @@ impl ResumeTracker {
         let eroot = self.eroot.clone();
         Arc::new(weave_out::MergeObserverSink::new(inner, move |cpv| {
             let mut guard = db.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.mark_merged(cpv)
-                && let Err(err) = MtimeDb::update_locked(&eroot, |disk| {
-                    disk.mark_merged(cpv);
-                })
-            {
-                warn_mtimedb(&format!("failed to update mtimedb: {err}"), color);
+            if guard.mark_merged(cpv) {
+                prune_binpkg_cpv(&mut guard, cpv);
+                if let Err(err) = MtimeDb::update_locked(&eroot, |disk| {
+                    if disk.mark_merged(cpv) {
+                        prune_binpkg_cpv(disk, cpv);
+                    }
+                }) {
+                    warn_mtimedb(&format!("failed to update mtimedb: {err}"), color);
+                }
             }
         }))
     }
@@ -160,7 +164,10 @@ impl ResumeTracker {
             match item.outcome {
                 ExecItemOutcome::Merged => {
                     merged_cpvs.push(item.cpv.clone());
-                    dirty |= guard.mark_merged(&item.cpv);
+                    if guard.mark_merged(&item.cpv) {
+                        prune_binpkg_cpv(&mut guard, &item.cpv);
+                        dirty = true;
+                    }
                 }
                 ExecItemOutcome::Failed => failed_cpvs.push(item.cpv.clone()),
                 _ => {}
@@ -176,7 +183,9 @@ impl ResumeTracker {
         if dirty
             && let Err(err) = MtimeDb::update_locked(&self.eroot, |disk| {
                 for cpv in &merged_cpvs {
-                    disk.mark_merged(cpv);
+                    if disk.mark_merged(cpv) {
+                        prune_binpkg_cpv(disk, cpv);
+                    }
                 }
                 if !failed_cpvs.is_empty() {
                     disk.promote_failed_first(&failed_cpvs);
@@ -326,20 +335,71 @@ fn build_mergelist(eroot: &Path, plan: &ResolvePlan) -> Vec<ResumeEntry> {
         .collect()
 }
 
+fn build_binpkgs_metadata(
+    eroot: &Path,
+    data: &SolverData,
+    plan: &ResolvePlan,
+) -> Option<Vec<Value>> {
+    let root = MtimeDb::normalize_root_str(eroot);
+    let entries: Vec<Value> = plan
+        .actions
+        .iter()
+        .filter(|a| a.kind == ActionKind::Binpkg)
+        .filter_map(|action| {
+            let entry = data
+                .binpkgs
+                .packages
+                .iter()
+                .filter(|e| {
+                    e.cpv.to_string() == action.cpv
+                        && (action.build_id.is_none() || e.build_id == action.build_id)
+                })
+                .max_by_key(|e| {
+                    (
+                        u8::from(e.build_id == action.build_id),
+                        u8::from(e.is_remote == action.is_remote_binpkg),
+                        u8::from(e.binhost == action.binhost),
+                        u8::from(e.slot.slot == action.slot && e.slot.subslot == action.subslot),
+                        u8::from(action.repo.as_deref().is_some_and(|r| e.repo == r)),
+                    )
+                })?;
+            Some(json!({
+                "BUILD_ID": entry.build_id,
+                "BUILD_TIME": entry.build_time,
+                "CPV": action.cpv,
+                "EROOT": root,
+                "MTIME": entry.mtime,
+                "SIZE": entry.size,
+            }))
+        })
+        .collect();
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn prune_binpkg_cpv(db: &mut MtimeDb, cpv: &str) {
+    if let Some(resume) = db.resume.as_mut()
+        && let Some(binpkgs) = resume.binpkgs.as_mut()
+    {
+        binpkgs.retain(|v| v.get("CPV").and_then(Value::as_str) != Some(cpv));
+        if binpkgs.is_empty() {
+            resume.binpkgs = None;
+        }
+    }
+}
+
 fn filter_preserved_binpkgs(
     preserved: Option<Vec<Value>>,
     remaining_cpvs: &HashSet<&str>,
 ) -> Option<Vec<Value>> {
-    preserved.map(|items| {
-        items
-            .into_iter()
-            .filter(|v| {
-                v.get("CPV")
-                    .and_then(Value::as_str)
-                    .is_some_and(|cpv| remaining_cpvs.contains(cpv))
-            })
-            .collect()
-    })
+    let filtered: Vec<Value> = preserved?
+        .into_iter()
+        .filter(|v| {
+            v.get("CPV")
+                .and_then(Value::as_str)
+                .is_some_and(|cpv| remaining_cpvs.contains(cpv))
+        })
+        .collect();
+    (!filtered.is_empty()).then_some(filtered)
 }
 
 fn merge_resumed_myopts(

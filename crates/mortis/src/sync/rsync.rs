@@ -5,15 +5,19 @@
 //! rsync and uncommon `sync-type` backends (`webrsync`, `mercurial`, `svn`,
 //! `cvs`, `tar`).
 
-use std::ffi::OsString;
+use std::collections::BTreeSet;
+use std::ffi::{CString, OsString};
 use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, chown};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use mortis_plan::RepoSyncStatus;
 use mortis_store::config::RepoConfig;
 
 use super::engine::{BackendOutcome, StageReporter};
+use super::git::effective_volatile;
 use super::proc::{
     SyncCtx, SyncUserSpec, TempDirGuard, resolve_effective_sync_user, resolve_repo_owner_sync_user,
     resolve_verify_sync_user,
@@ -94,18 +98,105 @@ pub(crate) fn normalize_trailing_slash(raw: &str) -> String {
     format!("{without}/")
 }
 
+/// Parsed exclusion plan for determining whether a verified direct-`rsync`
+/// repository can safely use sibling staging + directory swap without losing
+/// excluded local subtrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RsyncExcludePlan {
+    /// Root-relative paths excluded from `rsync` that must be relocated from
+    /// the live tree into the verified staging tree before swapping.
+    pub(crate) preserve_roots: Vec<PathBuf>,
+    /// `true` when `sync-rsync-extra-opts` contains dynamic/glob/unanchored
+    /// exclusion rules (`--exclude-from`, `--filter`, wildcards, unanchored
+    /// patterns) whose matched files cannot be enumerated statically for safe
+    /// directory replacement.
+    pub(crate) unsafe_to_stage: bool,
+}
+
+/// Analyzes Portage's default rsync excludes (`/distfiles`, `/local`,
+/// `/packages`) together with `sync-rsync-extra-opts` to determine which exact
+/// root-relative subtrees must be preserved across a staged directory swap, or
+/// whether arbitrary exclude/filter rules forbid staged replacement.
+pub(crate) fn analyze_rsync_excludes(extra_opts: &[String]) -> RsyncExcludePlan {
+    let mut roots: BTreeSet<PathBuf> = ["distfiles", "local", "packages"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    let mut unsafe_to_stage = false;
+
+    let mut iter = extra_opts.iter();
+    while let Some(opt) = iter.next() {
+        let pattern = if let Some(rest) = opt.strip_prefix("--exclude=") {
+            Some(rest)
+        } else if opt == "--exclude" {
+            match iter.next() {
+                Some(p) => Some(p.as_str()),
+                None => {
+                    unsafe_to_stage = true;
+                    None
+                }
+            }
+        } else if opt == "--exclude-from"
+            || opt.starts_with("--exclude-from=")
+            || opt == "--filter"
+            || opt.starts_with("--filter=")
+            || opt == "-F"
+            || opt == "-f"
+            || opt.starts_with("-f")
+        {
+            unsafe_to_stage = true;
+            None
+        } else {
+            None
+        };
+
+        let Some(pat) = pattern else {
+            continue;
+        };
+        // Portage uses `--exclude=!` to clear default excludes; ignore it as a
+        // path pattern while still keeping any existing default dirs safe.
+        if pat == "!" {
+            continue;
+        }
+        // Only anchored (`/...`), literal (no glob metacharacters, no `..`)
+        // paths can be statically relocated with certainty; unanchored or glob
+        // patterns can match arbitrary nested files across the tree.
+        let Some(anchored) = pat.strip_prefix('/') else {
+            unsafe_to_stage = true;
+            continue;
+        };
+        let trimmed = anchored.trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.contains(['*', '?', '[', ']'])
+            || Path::new(trimmed)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            unsafe_to_stage = true;
+            continue;
+        }
+        roots.insert(PathBuf::from(trimmed));
+    }
+
+    RsyncExcludePlan {
+        preserve_roots: roots.into_iter().collect(),
+        unsafe_to_stage,
+    }
+}
+
 /// Builds hardened arguments for direct `rsync` synchronization into `dest`
 /// (pure & testable): includes Portage default excludes, omits `--delete` when
-/// `volatile = yes`, optionally passes `--link-dest`, and always separates
+/// `volatile` is true, optionally passes `--link-dest`, and always separates
 /// `uri` and `dest` with `--`.
 pub(crate) fn build_rsync_args(
     repo: &RepoConfig,
     uri: &str,
     dest: &Path,
     link_dest: Option<&Path>,
+    volatile: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = RSYNC_BASE_OPTS.iter().map(OsString::from).collect();
-    if repo.volatile != Some(true) {
+    if !volatile {
         args.push("--delete".into());
     }
     for excl in RSYNC_DEFAULT_EXCLUDES {
@@ -229,13 +320,38 @@ pub(crate) async fn sync_rsync(
     }
 }
 
-fn can_stage_replace_existing(location: &Path, parent: &Path) -> bool {
+fn can_stage_replace_existing(
+    location: &Path,
+    parent: &Path,
+    exclude_plan: &RsyncExcludePlan,
+) -> bool {
+    if exclude_plan.unsafe_to_stage {
+        return false;
+    }
     let (Ok(loc_meta), Ok(parent_meta)) =
         (fs::symlink_metadata(location), fs::symlink_metadata(parent))
     else {
         return false;
     };
-    !loc_meta.file_type().is_symlink() && loc_meta.is_dir() && loc_meta.dev() == parent_meta.dev()
+    if loc_meta.file_type().is_symlink()
+        || !loc_meta.is_dir()
+        || loc_meta.dev() != parent_meta.dev()
+    {
+        return false;
+    }
+    // Every existing excluded entry that must be relocated into the staging
+    // directory must reside on the same filesystem (not a nested mountpoint
+    // that would fail `rename` with `EXDEV`/`EBUSY`).
+    for rel in &exclude_plan.preserve_roots {
+        let entry_path = location.join(rel);
+        match fs::symlink_metadata(&entry_path) {
+            Ok(m) if m.dev() != parent_meta.dev() => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn staged_tree_changed(old_dir: &Path, staged_dir: &Path) -> bool {
@@ -249,11 +365,124 @@ fn staged_tree_changed(old_dir: &Path, staged_dir: &Path) -> bool {
     false
 }
 
+/// Attempts an atomic Linux `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)`
+/// swap between two existing paths on the same filesystem.
+///
+/// Returns `Ok(true)` if exchanged atomically, `Ok(false)` if the kernel or
+/// filesystem does not support `RENAME_EXCHANGE` (`ENOSYS`/`EINVAL`/
+/// `EOPNOTSUPP`/`EPERM`/`EXDEV`), or `Err` on unexpected I/O failure.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+fn try_rename_exchange(a: &Path, b: &Path) -> io::Result<bool> {
+    const AT_FDCWD: std::ffi::c_int = -100;
+    const RENAME_EXCHANGE: std::ffi::c_uint = 2;
+    const ENOSYS: i32 = 38;
+    const EINVAL: i32 = 22;
+    const EOPNOTSUPP: i32 = 95;
+    const EPERM: i32 = 1;
+    const EXDEV: i32 = 18;
+
+    unsafe extern "C" {
+        fn renameat2(
+            olddirfd: std::ffi::c_int,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: std::ffi::c_int,
+            newpath: *const std::ffi::c_char,
+            flags: std::ffi::c_uint,
+        ) -> std::ffi::c_int;
+    }
+
+    let c_a = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    let c_b = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    // SAFETY: `c_a` and `c_b` are valid NUL-terminated C strings live for the
+    // duration of the call; `AT_FDCWD` and `RENAME_EXCHANGE` are Linux ABI constants.
+    let rc = unsafe {
+        renameat2(
+            AT_FDCWD,
+            c_a.as_ptr(),
+            AT_FDCWD,
+            c_b.as_ptr(),
+            RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(ENOSYS | EINVAL | EOPNOTSUPP | EPERM | EXDEV)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn try_rename_exchange(_a: &Path, _b: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+fn rollback_relocated_excludes(relocated: &[(PathBuf, PathBuf)]) {
+    for (orig, moved) in relocated.iter().rev() {
+        let _ = fs::rename(moved, orig);
+    }
+}
+
+fn relocate_excluded_entries(
+    target: &Path,
+    staged_dir: &Path,
+    preserve_roots: &[PathBuf],
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut relocated = Vec::new();
+    for rel in preserve_roots {
+        let src = target.join(rel);
+        match fs::symlink_metadata(&src) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                rollback_relocated_excludes(&relocated);
+                return Err(format!(
+                    "cannot inspect excluded entry {}: {e}",
+                    src.display()
+                ));
+            }
+        }
+        let dst = staged_dir.join(rel);
+        if fs::symlink_metadata(&dst).is_ok() {
+            // Upstream tree already provides this path (e.g. via `--exclude=!`).
+            continue;
+        }
+        if let Some(dst_parent) = dst.parent()
+            && dst_parent != staged_dir
+            && let Err(e) = fs::create_dir_all(dst_parent)
+        {
+            rollback_relocated_excludes(&relocated);
+            return Err(format!(
+                "cannot create parent for preserved entry {}: {e}",
+                dst.display()
+            ));
+        }
+        if let Err(e) = fs::rename(&src, &dst) {
+            rollback_relocated_excludes(&relocated);
+            return Err(format!(
+                "cannot preserve excluded entry {} across staged rsync swap: {e}",
+                src.display()
+            ));
+        }
+        relocated.push((src, dst));
+    }
+    Ok(relocated)
+}
+
 fn swap_staged_dir_into_place(
     staged: &mut TempDirGuard,
     target: &Path,
     parent: &Path,
     tag: &str,
+    preserve_roots: &[PathBuf],
 ) -> Result<(), String> {
     if !target.exists() {
         fs::rename(staged.path(), target).map_err(|e| {
@@ -266,32 +495,60 @@ fn swap_staged_dir_into_place(
         return Ok(());
     }
 
-    let mut backup = TempDirGuard::create_in_with_mode(parent, &format!("old-{tag}"), 0o700)
-        .map_err(|e| {
-            format!(
+    // Relocate preserved excluded subtrees (`distfiles`, `local`, `packages`,
+    // and anchored `--exclude=/...` entries) into the verified staging tree
+    // AFTER MetaManifest verification and BEFORE swapping so they survive
+    // atomically and are rolled back cleanly on any swap failure.
+    let relocated = relocate_excluded_entries(target, staged.path(), preserve_roots)?;
+
+    // Prefer Linux `renameat2(RENAME_EXCHANGE)` so `target` never briefly
+    // disappears (`ENOENT` gap). On success, `staged.path()` holds the old
+    // tree and remains armed so `TempDirGuard::drop` cleans it up.
+    match try_rename_exchange(staged.path(), target) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            rollback_relocated_excludes(&relocated);
+            return Err(format!(
+                "cannot atomically swap verified rsync tree into {}: {e}",
+                target.display()
+            ));
+        }
+    }
+
+    let mut backup = match TempDirGuard::create_in_with_mode(parent, &format!("old-{tag}"), 0o700) {
+        Ok(guard) => guard,
+        Err(e) => {
+            rollback_relocated_excludes(&relocated);
+            return Err(format!(
                 "cannot allocate swap directory under {}: {e}",
                 parent.display()
-            )
-        })?;
+            ));
+        }
+    };
     let backup_path = backup.path().to_path_buf();
     let _ = fs::remove_dir(&backup_path);
 
-    fs::rename(target, &backup_path).map_err(|e| {
-        format!(
+    if let Err(e) = fs::rename(target, &backup_path) {
+        backup.disarm();
+        rollback_relocated_excludes(&relocated);
+        return Err(format!(
             "cannot replace existing repository directory {}: {e}",
             target.display()
-        )
-    })?;
+        ));
+    }
     if let Err(e) = fs::rename(staged.path(), target) {
         let _ = fs::rename(&backup_path, target);
         backup.disarm();
+        rollback_relocated_excludes(&relocated);
         return Err(format!(
             "cannot activate verified rsync tree at {}: {e}",
             target.display()
         ));
     }
     staged.disarm();
-    // `backup` drops here and removes the previous tree cleanly.
+    // `backup` drops here and removes the previous tree cleanly (excluded
+    // entries were already moved into `target`).
     Ok(())
 }
 
@@ -346,12 +603,15 @@ async fn sync_rsync_direct(
 
     // Stage MetaManifest-verified syncs into a sibling directory whenever
     // feasible (fresh sync, or existing non-mountpoint non-volatile dir via
-    // `--link-dest`) so a forged/tampered tree is never left live on disk.
+    // `--link-dest` when all excluded paths can be safely preserved) so a
+    // forged/tampered tree is never left live on disk.
+    let volatile = effective_volatile(repo);
+    let exclude_plan = analyze_rsync_excludes(&repo.sync_rsync_extra_opts);
     let tag = TempDirGuard::sanitize_tag(&repo.name);
     let stage_existing = verify_metamanifest
         && existed
-        && repo.volatile != Some(true)
-        && parent.is_some_and(|p| can_stage_replace_existing(&repo.location, p));
+        && !volatile
+        && parent.is_some_and(|p| can_stage_replace_existing(&repo.location, p, &exclude_plan));
     let use_staging = verify_metamanifest && parent.is_some() && (!existed || stage_existing);
 
     let mut staging_guard = if use_staging && let Some(p) = parent {
@@ -408,7 +668,7 @@ async fn sync_rsync_direct(
     };
 
     stage.set("rsyncing");
-    let args = build_rsync_args(repo, uri, &dest_dir, link_dest.as_deref());
+    let args = build_rsync_args(repo, uri, &dest_dir, link_dest.as_deref(), volatile);
     let envs = [("LC_ALL", OsString::from("C"))];
     let out = match ctx
         .run_command("rsync", &args, &envs, exec_user, false)
@@ -448,7 +708,8 @@ async fn sync_rsync_direct(
     }
 
     if let (Some(guard), Some(p)) = (staging_guard.as_mut(), parent)
-        && let Err(err) = swap_staged_dir_into_place(guard, &repo.location, p, &tag)
+        && let Err(err) =
+            swap_staged_dir_into_place(guard, &repo.location, p, &tag, &exclude_plan.preserve_roots)
     {
         return BackendOutcome::failed(err);
     }

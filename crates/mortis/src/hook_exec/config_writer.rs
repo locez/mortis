@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mortis_plan::{ConfigChange, ConfigWriterRequest, HOOK_SCHEMA_VERSION, HookEvent, HookOnError};
@@ -27,8 +27,9 @@ use mortis_store::hooks::{
 };
 use mortis_store::use_eval::expand_colon_syntax;
 
+use crate::completions::{split_atom_op, split_pf};
 use crate::output::Style;
-use crate::startup::{AtomicFileMeta, atomic_write_safe};
+use crate::startup::{AtomicFileMeta, atomic_write_safe, glob_match};
 
 use super::HookContext;
 use super::runner::{
@@ -216,16 +217,82 @@ impl PackageFileKind {
 }
 
 /// Computes the displayed target path for a proposed [`ConfigChange`] under
-/// `config_root`, reflecting flat-file vs `zz-mortis` directory layouts.
+/// `config_root`, reflecting flat-file vs directory layouts (choosing the
+/// lexicographically last file when entries sort after `zz-mortis`).
 pub(crate) fn display_target_path(config_root: &Path, change: &ConfigChange) -> PathBuf {
     let entry = config_root
         .join("etc/portage")
         .join(PackageFileKind::from_change(change).entry_name());
-    if fs::metadata(&entry).is_ok_and(|m| m.is_file()) {
-        entry
-    } else {
-        entry.join("zz-mortis")
+    match fs::metadata(&entry) {
+        Ok(m) if m.is_file() => entry,
+        Ok(m) if m.is_dir() => choose_dir_target_leaf(&entry),
+        _ => entry.join("zz-mortis"),
     }
+}
+
+/// VCS directories ignored by Portage `_recursive_file_list`.
+const VCS_DIRS: &[&str] = &[
+    "CVS", "RCS", "SCCS", ".svn", ".git", ".hg", "_darcs", ".bzr",
+];
+
+/// Walks `dir` in ascending lexicographic DFS order (matching Portage
+/// `_recursive_file_list`, skipping dotfiles, `*~` backups, VCS directories,
+/// dangling symlinks, and directory cycles) and returns the last regular file.
+fn find_last_config_file(dir: &Path) -> Option<PathBuf> {
+    let root_meta = fs::metadata(dir).ok()?;
+    if !root_meta.is_dir() {
+        return None;
+    }
+    let mut visited = BTreeSet::new();
+    visited.insert((root_meta.dev(), root_meta.ino()));
+    let mut stack = vec![(dir.to_path_buf(), true)];
+    let mut last_file = None;
+
+    while let Some((cur, is_dir)) = stack.pop() {
+        if !is_dir {
+            last_file = Some(cur);
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut children: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (!name.starts_with('.') && !name.ends_with('~')).then(|| (name, e.path()))
+            })
+            .collect();
+        children.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, child) in children {
+            let Ok(meta) = fs::metadata(&child) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if !VCS_DIRS.contains(&name.as_str()) && visited.insert((meta.dev(), meta.ino())) {
+                    stack.push((child, true));
+                }
+            } else if meta.is_file() {
+                stack.push((child, false));
+            }
+        }
+    }
+    last_file
+}
+
+/// Selects `zz-mortis` inside `dir` when it sorts at or after all existing
+/// config files, or the lexicographically last regular file when an existing
+/// entry sorts after `zz-mortis` (matching Portage's last-file semantics so
+/// written autounmask rules are never shadowed by later files like `zzz-local`).
+fn choose_dir_target_leaf(dir: &Path) -> PathBuf {
+    if let Some(last) = find_last_config_file(dir)
+        && let Ok(rel) = last.strip_prefix(dir)
+        && let Some(first) = rel.components().next()
+        && first.as_os_str().to_string_lossy().as_ref() > "zz-mortis"
+    {
+        return last;
+    }
+    dir.join("zz-mortis")
 }
 
 struct RollbackEntry {
@@ -464,7 +531,7 @@ fn resolve_target_spec(
 }
 
 fn resolve_leaf_in_dir(dir: &Path, enforce_root_security: bool) -> Result<TargetSpec, String> {
-    let leaf = dir.join("zz-mortis");
+    let leaf = choose_dir_target_leaf(dir);
     match fs::symlink_metadata(&leaf) {
         Ok(m) if m.file_type().is_file() => {
             let write_path = if enforce_root_security {
@@ -522,8 +589,8 @@ fn resolve_leaf_in_dir(dir: &Path, enforce_root_security: bool) -> Result<Target
     }
 }
 
-fn apply_set_token(set: &mut BTreeSet<String>, tok: &str) {
-    if tok == "-*" {
+fn apply_set_token(set: &mut BTreeSet<String>, tok: &str, clear_on_group_negation: bool) {
+    if tok == "-*" || (clear_on_group_negation && tok.starts_with("-@")) {
         set.clear();
     } else if let Some(neg) = tok.strip_prefix('-') {
         set.remove(neg);
@@ -532,12 +599,116 @@ fn apply_set_token(set: &mut BTreeSet<String>, tok: &str) {
     }
 }
 
-fn collect_atom_token_sets(logical: &[Vec<String>]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+fn invalidate_set_token(set: &mut BTreeSet<String>, tok: &str, clear_on_group_negation: bool) {
+    if tok == "-*" || (clear_on_group_negation && tok.starts_with("-@")) {
+        set.clear();
+    } else if let Some(neg) = tok.strip_prefix('-') {
+        set.remove(neg);
+    }
+}
+
+struct ParsedAtom<'a> {
+    cat: &'a str,
+    pn: &'a str,
+    exact_ver: Option<&'a str>,
+    repo: Option<&'a str>,
+}
+
+fn parse_atom_shape(raw: &str) -> Option<ParsedAtom<'_>> {
+    let (op, rest) = split_atom_op(raw);
+    let (head, repo) = match rest.split_once("::") {
+        Some((h, r)) => (h, Some(r)),
+        None => (rest, None),
+    };
+    let head = head.split([':', '[']).next().unwrap_or(head);
+    let (cat, pkg) = head.split_once('/')?;
+    if cat.is_empty() || pkg.is_empty() {
+        return None;
+    }
+    if op.is_empty() {
+        return Some(ParsedAtom {
+            cat,
+            pn: pkg,
+            exact_ver: None,
+            repo,
+        });
+    }
+    if op == "="
+        && let Some(prefix) = pkg.strip_suffix('*')
+    {
+        let stripped = prefix.trim_end_matches(['.', '_', '-']);
+        let candidate = stripped.strip_suffix("-r").unwrap_or(stripped);
+        let (pn, _) = split_pf(candidate).or_else(|| split_pf(prefix.trim_end_matches('.')))?;
+        return Some(ParsedAtom {
+            cat,
+            pn,
+            exact_ver: None,
+            repo,
+        });
+    }
+    let (pn, ver) = split_pf(pkg)?;
+    Some(ParsedAtom {
+        cat,
+        pn,
+        exact_ver: (op == "=").then_some(ver),
+        repo,
+    })
+}
+
+fn glob_parts_may_overlap(a: &str, b: &str) -> bool {
+    match (a.contains('*'), b.contains('*')) {
+        (false, false) => a == b,
+        (true, false) => glob_match(a, b, false, false),
+        (false, true) => glob_match(b, a, false, false),
+        (true, true) => true,
+    }
+}
+
+/// Conservatively determines whether two Portage atoms can match a common
+/// package (returning `true` on unparseable atoms or `@set` references so
+/// negation/override rules never cause `--autounmask-write` stagnation).
+fn atoms_may_overlap(existing: &str, target: &str) -> bool {
+    if existing == target || existing == "*" || existing == "*/*" {
+        return true;
+    }
+    let (Some(a), Some(b)) = (parse_atom_shape(existing), parse_atom_shape(target)) else {
+        return true;
+    };
+    if !glob_parts_may_overlap(a.cat, b.cat) || !glob_parts_may_overlap(a.pn, b.pn) {
+        return false;
+    }
+    if let (Some(ra), Some(rb)) = (a.repo, b.repo)
+        && ra != rb
+    {
+        return false;
+    }
+    if let (Some(va), Some(vb)) = (a.exact_ver, b.exact_ver)
+        && va != vb
+    {
+        return false;
+    }
+    true
+}
+
+fn eval_atom_token_sets(
+    logical: &[Vec<String>],
+    targets: impl Iterator<Item = String>,
+    clear_on_group_negation: bool,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut active: BTreeMap<String, BTreeSet<String>> =
+        targets.map(|atom| (atom, BTreeSet::new())).collect();
     for tokens in logical {
-        let set = active.entry(tokens[0].clone()).or_default();
-        for tok in &tokens[1..] {
-            apply_set_token(set, tok);
+        let line_atom = &tokens[0];
+        for (target, set) in &mut active {
+            if line_atom == target {
+                for tok in &tokens[1..] {
+                    apply_set_token(set, tok, clear_on_group_negation);
+                }
+            } else if atoms_may_overlap(line_atom, target) {
+                for tok in &tokens[1..] {
+                    invalidate_set_token(set, tok, clear_on_group_negation);
+                }
+            }
         }
     }
     active
@@ -545,7 +716,8 @@ fn collect_atom_token_sets(logical: &[Vec<String>]) -> BTreeMap<String, BTreeSet
 
 /// Computes the minimal lines to append to `existing` after evaluating the
 /// effective final state of the file (handling negations `-atom`, `-kw`,
-/// `-lic`, `-*`, `-flag`, and `USE_EXPAND:` colon syntax).
+/// `-lic`, `-@group`, `-*`, `-flag`, `USE_EXPAND:` colon syntax, and later
+/// overlapping broader/narrower/wildcard atoms).
 fn compute_effective_additions(
     kind: PackageFileKind,
     existing: &str,
@@ -556,20 +728,47 @@ fn compute_effective_additions(
 
     match kind {
         PackageFileKind::Unmask => {
-            let mut active = BTreeSet::<String>::new();
+            let mut active: BTreeMap<String, bool> = changes
+                .iter()
+                .filter_map(|c| match c {
+                    ConfigChange::Unmask { atom, .. } => Some((atom.clone(), false)),
+                    _ => None,
+                })
+                .collect();
             for tokens in &logical {
-                apply_set_token(&mut active, &tokens[0]);
+                let tok = &tokens[0];
+                if tok == "-*" {
+                    for val in active.values_mut() {
+                        *val = false;
+                    }
+                } else if let Some(neg) = tok.strip_prefix('-') {
+                    for (target, val) in &mut active {
+                        if atoms_may_overlap(neg, target) {
+                            *val = false;
+                        }
+                    }
+                } else if let Some(val) = active.get_mut(tok) {
+                    *val = true;
+                }
             }
             for change in changes {
                 if let ConfigChange::Unmask { atom, .. } = change
-                    && active.insert(atom.clone())
+                    && active.get(atom) != Some(&true)
                 {
+                    active.insert(atom.clone(), true);
                     additions.push(atom.clone());
                 }
             }
         }
         PackageFileKind::AcceptKeywords => {
-            let mut active = collect_atom_token_sets(&logical);
+            let mut active = eval_atom_token_sets(
+                &logical,
+                changes.iter().filter_map(|c| match c {
+                    ConfigChange::Keyword { atom, .. } => Some(atom.clone()),
+                    _ => None,
+                }),
+                false,
+            );
             for change in changes {
                 if let ConfigChange::Keyword { atom, keyword, .. } = change {
                     let set = active.entry(atom.clone()).or_default();
@@ -580,7 +779,14 @@ fn compute_effective_additions(
             }
         }
         PackageFileKind::License => {
-            let mut active = collect_atom_token_sets(&logical);
+            let mut active = eval_atom_token_sets(
+                &logical,
+                changes.iter().filter_map(|c| match c {
+                    ConfigChange::License { atom, .. } => Some(atom.clone()),
+                    _ => None,
+                }),
+                true,
+            );
             for change in changes {
                 if let ConfigChange::License { atom, licenses, .. } = change {
                     let set = active.entry(atom.clone()).or_default();
@@ -597,28 +803,64 @@ fn compute_effective_additions(
             }
         }
         PackageFileKind::Use => {
-            let mut active: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
+            let mut active: BTreeMap<String, BTreeMap<String, bool>> = changes
+                .iter()
+                .filter_map(|c| match c {
+                    ConfigChange::Use { atom, .. } => Some((atom.clone(), BTreeMap::new())),
+                    _ => None,
+                })
+                .collect();
             for tokens in &logical {
-                let map = active.entry(tokens[0].clone()).or_default();
-                for tok in expand_colon_syntax(&tokens[1..]) {
-                    if tok == "-*" {
-                        for val in map.values_mut() {
-                            *val = false;
-                        }
-                    } else if let Some(neg) = tok.strip_prefix('-') {
-                        if let Some(prefix) = neg.strip_suffix('*') {
-                            for (k, v) in map.iter_mut() {
-                                if k.starts_with(prefix) {
-                                    *v = false;
+                let line_atom = &tokens[0];
+                let expanded = expand_colon_syntax(&tokens[1..]);
+                for (target, map) in &mut active {
+                    if line_atom == target {
+                        for tok in &expanded {
+                            if tok == "-*" {
+                                for val in map.values_mut() {
+                                    *val = false;
+                                }
+                            } else if let Some(neg) = tok.strip_prefix('-') {
+                                if let Some(prefix) = neg.strip_suffix('*') {
+                                    for (k, v) in map.iter_mut() {
+                                        if k.starts_with(prefix) {
+                                            *v = false;
+                                        }
+                                    }
+                                } else {
+                                    map.insert(neg.to_owned(), false);
+                                }
+                            } else {
+                                let bare = tok.trim_start_matches('+');
+                                if let Some(prefix) = bare.strip_suffix('*') {
+                                    for (k, v) in map.iter_mut() {
+                                        if k.starts_with(prefix) {
+                                            *v = true;
+                                        }
+                                    }
+                                } else if !bare.is_empty() {
+                                    map.insert(bare.to_owned(), true);
                                 }
                             }
-                        } else {
-                            map.insert(neg.to_owned(), false);
                         }
-                    } else {
-                        let bare = tok.trim_start_matches('+');
-                        if !bare.is_empty() {
-                            map.insert(bare.to_owned(), true);
+                    } else if atoms_may_overlap(line_atom, target) {
+                        for tok in &expanded {
+                            if tok == "-*" {
+                                map.retain(|_, v| !*v);
+                            } else if let Some(neg) = tok.strip_prefix('-') {
+                                if let Some(prefix) = neg.strip_suffix('*') {
+                                    map.retain(|k, v| !(k.starts_with(prefix) && *v));
+                                } else if map.get(neg) == Some(&true) {
+                                    map.remove(neg);
+                                }
+                            } else {
+                                let bare = tok.trim_start_matches('+');
+                                if let Some(prefix) = bare.strip_suffix('*') {
+                                    map.retain(|k, v| !(k.starts_with(prefix) && !*v));
+                                } else if !bare.is_empty() && map.get(bare) == Some(&false) {
+                                    map.remove(bare);
+                                }
+                            }
                         }
                     }
                 }

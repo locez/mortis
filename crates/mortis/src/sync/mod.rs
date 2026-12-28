@@ -21,6 +21,8 @@ mod tests_e2e;
 mod tests_git_fastpath;
 #[cfg(test)]
 mod tests_hardening;
+#[cfg(test)]
+mod tests_parity;
 
 use std::path::{Path, PathBuf};
 

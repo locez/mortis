@@ -150,6 +150,40 @@ pub(crate) async fn sync_git(
     }
 }
 
+fn is_empty_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    fs::read_dir(path).is_ok_and(|mut rd| rd.next().is_none())
+}
+
+fn move_dir_contents(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    let rd = fs::read_dir(src_dir)
+        .map_err(|e| format!("cannot read staged clone {}: {e}", src_dir.display()))?;
+    let mut moved = Vec::new();
+    for item in rd {
+        let entry =
+            item.map_err(|e| format!("cannot read staged entry in {}: {e}", src_dir.display()))?;
+        let src = entry.path();
+        let dst = dst_dir.join(entry.file_name());
+        if let Err(e) = fs::rename(&src, &dst) {
+            for (orig, placed) in moved.into_iter().rev() {
+                let _ = fs::rename(placed, orig);
+            }
+            return Err(format!(
+                "cannot move verified clone entry {} into {}: {e}",
+                src.display(),
+                dst_dir.display()
+            ));
+        }
+        moved.push((src, dst));
+    }
+    Ok(())
+}
+
 async fn clone_fresh_repo(
     repo: &RepoConfig,
     uri: &str,
@@ -163,6 +197,7 @@ async fn clone_fresh_repo(
     }
 
     let existed_before = repo.location.exists();
+    let preexisting_empty_dir = existed_before && is_empty_dir(&repo.location);
     if !existed_before
         && let Some(parent) = repo.location.parent()
         && !parent.as_os_str().is_empty()
@@ -174,10 +209,12 @@ async fn clone_fresh_repo(
         ));
     }
 
-    // Stage fresh clones in a sibling directory and rename atomically into
-    // `&repo.location` only after clone + signature verification + checkout
-    // succeed so an unverified/forged repository is never left live on disk.
-    let mut staging_guard = if !existed_before
+    // Stage fresh clones in a sibling directory (for both missing locations
+    // and pre-existing empty directories) and promote into `&repo.location`
+    // only after clone + signature verification + checkout succeed so an
+    // unverified/forged repository is never left live on disk AND a
+    // pre-existing empty directory is never deleted on failure.
+    let mut staging_guard = if (!existed_before || preexisting_empty_dir)
         && let Some(parent) = repo.location.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -273,7 +310,7 @@ async fn clone_fresh_repo(
     if verify_sig {
         stage.set("verifying signature");
         if let Err(err) = verify_commit_signature(repo, &dest_path, "HEAD", ctx, sync_user).await {
-            if !using_staging {
+            if !using_staging && (created_target || !existed_before) {
                 let _ = fs::remove_dir_all(&repo.location);
             }
             return BackendOutcome::failed(err);
@@ -283,20 +320,20 @@ async fn clone_fresh_repo(
         let co_out = match run_repo_git(&dest_path, &co_args, ctx, sync_user).await {
             Ok(o) => o,
             Err(err) => {
-                if !using_staging {
+                if !using_staging && (created_target || !existed_before) {
                     let _ = fs::remove_dir_all(&repo.location);
                 }
                 return BackendOutcome::failed(err);
             }
         };
         if co_out.cancelled {
-            if !using_staging {
+            if !using_staging && (created_target || !existed_before) {
                 let _ = fs::remove_dir_all(&repo.location);
             }
             return BackendOutcome::failed("cancelled".to_owned());
         }
         if !co_out.success {
-            if !using_staging {
+            if !using_staging && (created_target || !existed_before) {
                 let _ = fs::remove_dir_all(&repo.location);
             }
             return BackendOutcome::failed(format!(
@@ -307,13 +344,20 @@ async fn clone_fresh_repo(
     }
 
     if let Some(ref mut guard) = staging_guard {
-        if let Err(e) = fs::rename(guard.path(), &repo.location) {
-            return BackendOutcome::failed(format!(
-                "cannot move verified clone into {}: {e}",
-                repo.location.display()
-            ));
+        if preexisting_empty_dir {
+            if let Err(err) = move_dir_contents(guard.path(), &repo.location) {
+                return BackendOutcome::failed(err);
+            }
+            // Leave `guard` armed to clean up the now-empty staging directory.
+        } else {
+            if let Err(e) = fs::rename(guard.path(), &repo.location) {
+                return BackendOutcome::failed(format!(
+                    "cannot move verified clone into {}: {e}",
+                    repo.location.display()
+                ));
+            }
+            guard.disarm();
         }
-        guard.disarm();
     }
 
     let detail = match git_short_rev(&repo.location, ctx, sync_user).await {
@@ -453,7 +497,7 @@ async fn update_existing_repo(
                         return BackendOutcome::failed(err);
                     }
                 }
-                if !volatile
+                let repaired = !volatile
                     && needs_managed_convergence(
                         &repo.location,
                         old_sha,
@@ -461,8 +505,8 @@ async fn update_existing_repo(
                         ctx,
                         exec_user,
                     )
-                    .await
-                {
+                    .await;
+                if repaired {
                     stage.set("updating");
                     if let Err(err) =
                         converge_managed_repo(&repo.location, "HEAD", ctx, exec_user).await
@@ -470,10 +514,20 @@ async fn update_existing_repo(
                         return BackendOutcome::failed(err);
                     }
                 }
-                let mut outcome = BackendOutcome::native(
-                    RepoSyncStatus::UpToDate,
-                    old_short.map(|r| format!("up to date @ {r}")),
-                );
+                let mut outcome = if repaired {
+                    BackendOutcome::native(
+                        RepoSyncStatus::Updated,
+                        Some(match old_short {
+                            Some(r) => format!("reset dirty working tree @ {r}"),
+                            None => "reset dirty working tree".to_owned(),
+                        }),
+                    )
+                } else {
+                    BackendOutcome::native(
+                        RepoSyncStatus::UpToDate,
+                        old_short.map(|r| format!("up to date @ {r}")),
+                    )
+                };
                 maintain_shallow_entries(repo, volatile, ctx, exec_user, stage, &mut outcome).await;
                 return outcome;
             }

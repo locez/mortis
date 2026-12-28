@@ -167,16 +167,22 @@ impl ResumeFixture {
     /// Writes a `.gpkg.tar` (valid or intentionally corrupt) plus a matching
     /// repo md5-cache entry and updates `$PKGDIR/Packages`.
     fn add_binpkg(&mut self, spec: BinpkgSpec<'_>) {
+        self.add_binpkg_with_build_id(spec, 1);
+    }
+
+    /// Writes a `.gpkg.tar` with an explicit `BUILD_ID` (allowing multi-instance
+    /// binpkgs for the same CPV) and returns the written archive byte length.
+    fn add_binpkg_with_build_id(&mut self, spec: BinpkgSpec<'_>, build_id: u64) -> usize {
         self.fx
             .add_pkg(spec.cat, spec.pf, "amd64", "MIT", spec.iuse, spec.rdepend);
         let cpv = format!("{}/{}", spec.cat, spec.pf);
         let pn = spec.pf.rsplit_once('-').map_or(spec.pf, |(p, _)| p);
-        let rel = format!("{}/{}/{}-1.gpkg.tar", spec.cat, pn, spec.pf);
+        let rel = format!("{}/{}/{}-{build_id}.gpkg.tar", spec.cat, pn, spec.pf);
         let dest = self.pkgdir.join(&rel);
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
 
         let bytes = if spec.corrupt {
-            b"not-a-valid-gpkg-archive".to_vec()
+            format!("not-a-valid-gpkg-archive-build-{build_id}").into_bytes()
         } else {
             build_uncompressed_gpkg(
                 spec.cat,
@@ -185,6 +191,7 @@ impl ResumeFixture {
                 spec.rdepend,
                 spec.iuse,
                 spec.use_enabled,
+                build_id,
             )
         };
         fs::write(&dest, &bytes).unwrap();
@@ -194,7 +201,7 @@ impl ResumeFixture {
 
         let mut stanza = format!(
             "CPV: {cpv}\n\
-             BUILD_ID: 1\n\
+             BUILD_ID: {build_id}\n\
              BUILD_TIME: 1700000000\n\
              EAPI: 8\n\
              KEYWORDS: amd64\n\
@@ -215,14 +222,15 @@ impl ResumeFixture {
             stanza.push_str(&format!("\nRDEPEND: {}", spec.rdepend));
         }
 
-        // Replace existing stanza for the same CPV if repairing a corrupt gpkg.
-        let prefix = format!("CPV: {cpv}\n");
+        // Replace existing stanza for the same (CPV, BUILD_ID) if repairing a corrupt gpkg.
+        let prefix = format!("CPV: {cpv}\nBUILD_ID: {build_id}\n");
         if let Some(existing) = self.stanzas.iter_mut().find(|s| s.starts_with(&prefix)) {
             *existing = stanza;
         } else {
             self.stanzas.push(stanza);
         }
         self.flush_packages_index();
+        size
     }
 
     fn flush_packages_index(&self) {
@@ -253,6 +261,7 @@ fn build_uncompressed_gpkg(
     rdepend: &str,
     iuse: &str,
     use_enabled: &str,
+    build_id: u64,
 ) -> Vec<u8> {
     let payload = format!("#!/bin/sh\necho {pf}\n").into_bytes();
     let mut img = TarBuilder::default();
@@ -264,6 +273,7 @@ fn build_uncompressed_gpkg(
 
     let mut meta = TarBuilder::default();
     meta.dir("metadata", 0o755);
+    let build_id_str = build_id.to_string();
     for (k, v) in [
         ("CATEGORY", cat),
         ("PF", pf),
@@ -272,7 +282,7 @@ fn build_uncompressed_gpkg(
         ("KEYWORDS", "amd64"),
         ("LICENSE", "MIT"),
         ("DEFINED_PHASES", "-"),
-        ("BUILD_ID", "1"),
+        ("BUILD_ID", build_id_str.as_str()),
         ("BUILD_TIME", "1700000000"),
         ("SIZE", &payload.len().to_string()),
         ("repository", "test"),
@@ -304,7 +314,7 @@ fn build_uncompressed_gpkg(
         ));
     }
 
-    let prefix = format!("{pf}-1");
+    let prefix = format!("{pf}-{build_id}");
     let mut outer = TarBuilder::default();
     for (name, bytes) in members {
         outer.file(&format!("{prefix}/{name}"), 0o644, bytes);
@@ -972,5 +982,88 @@ fn parallel_failed_later_package_is_promoted_to_index_zero() {
         remaining.first().copied(),
         Some("dev-libs/zzz-fail-1.0"),
         "failed later package must be promoted to index 0: {remaining:?}"
+    );
+}
+
+#[test]
+fn resume_mtimedb_populates_and_prunes_binpkgs_metadata_with_build_id_pinning() {
+    let mut rf = ResumeFixture::new("binpkgs-build-id");
+    // Multi-instance binpkg for `dev-libs/multi-1.0`: BUILD_ID 1 has USE="",
+    // BUILD_ID 2 has USE="extra" (corrupt so it fails and remains in mtimedb).
+    rf.add_binpkg_with_build_id(
+        BinpkgSpec {
+            cat: "dev-libs",
+            pf: "multi-1.0",
+            rdepend: "",
+            iuse: "extra",
+            use_enabled: "",
+            corrupt: false,
+        },
+        1,
+    );
+    let size_b2 = rf.add_binpkg_with_build_id(
+        BinpkgSpec {
+            cat: "dev-libs",
+            pf: "multi-1.0",
+            rdepend: "",
+            iuse: "extra",
+            use_enabled: "extra",
+            corrupt: true,
+        },
+        2,
+    );
+    rf.add_binpkg_with_build_id(
+        BinpkgSpec {
+            cat: "app-misc",
+            pf: "done-1.0",
+            rdepend: "",
+            iuse: "",
+            use_enabled: "",
+            corrupt: false,
+        },
+        1,
+    );
+    fs::write(
+        rf.fx.dir.join("etc/portage/package.use"),
+        "dev-libs/multi extra\n",
+    )
+    .unwrap();
+
+    let out = rf.run_weave(&["-K", "--keep-going", "dev-libs/multi", "app-misc/done"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(rf.has_vdb("app-misc", "done-1.0"));
+    assert!(!rf.has_vdb("dev-libs", "multi-1.0"));
+
+    // `app-misc/done-1.0` was merged and pruned from `binpkgs`; `dev-libs/multi-1.0`
+    // remains with exact Portage 3.0.83 JSON types pinning `BUILD_ID: 2`.
+    let db = rf.read_mtimedb().expect("mtimedb written");
+    assert_eq!(
+        db["resume"]["binpkgs"],
+        json!([{
+            "BUILD_ID": 2,
+            "BUILD_TIME": 1700000000,
+            "CPV": "dev-libs/multi-1.0",
+            "EROOT": rf.eroot_str(),
+            "MTIME": 1700000000,
+            "SIZE": size_b2,
+        }])
+    );
+
+    // Ebuild-only waves omit `binpkgs` from `mtimedb["resume"]`.
+    rf.fx
+        .add_pkg("app-misc", "src-fail-1.0", "amd64", "MIT", "", "");
+    let src_out = rf.run_weave(&["app-misc/src-fail"]);
+    assert_eq!(src_out.status.code(), Some(1));
+    let db2 = rf.read_mtimedb().expect("mtimedb written");
+    assert!(
+        db2["resume"].get("binpkgs").is_none(),
+        "ebuild-only resume wave must omit binpkgs: {}",
+        db2["resume"]
     );
 }

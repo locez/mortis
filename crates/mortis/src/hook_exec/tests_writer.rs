@@ -11,7 +11,8 @@ use mortis_store::hooks::{HookDiscovery, auto_stamp_path};
 use super::HookContext;
 use super::config_writer::{
     BUILTIN_WRITER_LABEL, ConfigWriteOutcome, apply_config_changes_with,
-    config_writer_target_label, write_builtin_zz_mortis, write_builtin_zz_mortis_with_security,
+    config_writer_target_label, display_target_path, write_builtin_zz_mortis,
+    write_builtin_zz_mortis_with_security,
 };
 use super::runner::{CancelSource, ExecLimits};
 use super::tests_support::{PLAIN, TempTestDir, dir_entries, make_manifest};
@@ -550,4 +551,218 @@ fn zz_mortis_lossy_non_utf8_preserves_bytes_mode_and_rolls_back_on_partial_failu
         assert!(!etc.join("package.unmask").exists());
     }
     let _ = fs::set_permissions(&ro_use_dir, fs::Permissions::from_mode(0o755));
+}
+
+#[test]
+fn zz_mortis_overlapping_atoms_invalidate_prior_rules_without_stagnation() {
+    let tmp = TempTestDir::new("zz-overlap");
+    let etc = tmp.path().join("etc/portage");
+    for d in [
+        "package.unmask",
+        "package.accept_keywords",
+        "package.license",
+        "package.use",
+    ] {
+        fs::create_dir_all(etc.join(d)).unwrap();
+    }
+
+    fs::write(
+        etc.join("package.unmask/zz-mortis"),
+        "=a/b-1.0\n-a/b\n=a/keep-1.0\n-a/other\n",
+    )
+    .unwrap();
+    fs::write(
+        etc.join("package.accept_keywords/zz-mortis"),
+        concat!(
+            "=a/b-1.0 ~amd64\n",
+            "a/b -~amd64\n",
+            "=a/c-1.0 ~amd64\n",
+            "*/* -*\n",
+            "=a/keep-1.0 ~amd64\n",
+            "=a/keep-2.0 -~amd64\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        etc.join("package.license/zz-mortis"),
+        "=a/b-1.0 NVIDIA\n*/* -@EULA\n=a/c-1.0 LicA\na/* -LicA\n",
+    )
+    .unwrap();
+    fs::write(
+        etc.join("package.use/zz-mortis"),
+        concat!(
+            "=a/b-1.0 bar\n",
+            "a/b -bar\n",
+            "=a/c-1.0 -bar\n",
+            "*/* bar\n",
+            "=a/d-1.0 python_targets_python3_13\n",
+            "a/d PYTHON_TARGETS: -*\n",
+            "=a/keep-1.0 bar\n",
+            "a/other -bar\n",
+            "=a/keep-2.0 -bar\n",
+        ),
+    )
+    .unwrap();
+
+    let changes = vec![
+        ConfigChange::Unmask {
+            atom: "=a/b-1.0".into(),
+            reason: None,
+        },
+        ConfigChange::Unmask {
+            atom: "=a/keep-1.0".into(),
+            reason: None,
+        },
+        ConfigChange::Keyword {
+            atom: "=a/b-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        },
+        ConfigChange::Keyword {
+            atom: "=a/c-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        },
+        ConfigChange::Keyword {
+            atom: "=a/keep-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: None,
+        },
+        ConfigChange::License {
+            atom: "=a/b-1.0".into(),
+            licenses: vec!["NVIDIA".into()],
+            reason: None,
+        },
+        ConfigChange::License {
+            atom: "=a/c-1.0".into(),
+            licenses: vec!["LicA".into()],
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=a/b-1.0".into(),
+            flags: vec!["bar".into()],
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=a/c-1.0".into(),
+            flags: vec!["-bar".into()],
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=a/d-1.0".into(),
+            flags: vec!["python_targets_python3_13".into()],
+            reason: None,
+        },
+        ConfigChange::Use {
+            atom: "=a/keep-1.0".into(),
+            flags: vec!["bar".into()],
+            reason: None,
+        },
+    ];
+
+    let written = write_builtin_zz_mortis(tmp.path(), &changes).unwrap();
+    assert_eq!(written.len(), 4);
+
+    let unmask_txt = fs::read_to_string(etc.join("package.unmask/zz-mortis")).unwrap();
+    assert!(unmask_txt.ends_with("=a/b-1.0\n"), "{unmask_txt}");
+    assert_eq!(unmask_txt.matches("=a/keep-1.0").count(), 1);
+
+    let kw_txt = fs::read_to_string(etc.join("package.accept_keywords/zz-mortis")).unwrap();
+    assert!(
+        kw_txt.ends_with("=a/b-1.0 ~amd64\n=a/c-1.0 ~amd64\n"),
+        "{kw_txt}"
+    );
+    assert_eq!(kw_txt.matches("=a/keep-1.0 ~amd64").count(), 1);
+
+    let lic_txt = fs::read_to_string(etc.join("package.license/zz-mortis")).unwrap();
+    assert!(
+        lic_txt.ends_with("=a/b-1.0 NVIDIA\n=a/c-1.0 LicA\n"),
+        "{lic_txt}"
+    );
+
+    let use_txt = fs::read_to_string(etc.join("package.use/zz-mortis")).unwrap();
+    assert!(
+        use_txt.ends_with("=a/b-1.0 bar\n=a/c-1.0 -bar\n=a/d-1.0 python_targets_python3_13\n"),
+        "{use_txt}"
+    );
+    assert_eq!(use_txt.matches("=a/keep-1.0 bar").count(), 1);
+
+    // Second run must be strictly idempotent.
+    assert!(
+        write_builtin_zz_mortis(tmp.path(), &changes)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn zz_mortis_targets_lexicographically_last_file_when_entries_sort_after_zz_mortis() {
+    let tmp = TempTestDir::new("zz-lastfile");
+    let etc = tmp.path().join("etc/portage");
+
+    // 1. Entries sorting <= zz-mortis (plus ignored dot/backup files) keep zz-mortis.
+    let kw_dir = etc.join("package.accept_keywords");
+    fs::create_dir_all(&kw_dir).unwrap();
+    fs::write(kw_dir.join("00-base"), "=a/base-1.0 ~amd64\n").unwrap();
+    fs::write(kw_dir.join("zz-local"), "=a/local-1.0 ~amd64\n").unwrap();
+    fs::write(kw_dir.join(".zzz-hidden"), "=a/hidden-1.0 -~amd64\n").unwrap();
+    fs::write(kw_dir.join("zzz-backup~"), "=a/backup-1.0 -~amd64\n").unwrap();
+    let kw_change = ConfigChange::Keyword {
+        atom: "=a/foo-1.0".into(),
+        keyword: "~amd64".into(),
+        reason: None,
+    };
+    assert_eq!(
+        display_target_path(tmp.path(), &kw_change),
+        kw_dir.join("zz-mortis")
+    );
+
+    // 2. Flat entry `zzz-local` sorting after `zz-mortis` is targeted directly so
+    //    newly written rules are not shadowed by `zzz-local`.
+    let use_dir = etc.join("package.use");
+    fs::create_dir_all(&use_dir).unwrap();
+    fs::write(use_dir.join("zz-mortis"), "=a/b-1.0 bar\n").unwrap();
+    fs::write(use_dir.join("zzz-local"), "a/b -bar\n").unwrap();
+    let use_change = ConfigChange::Use {
+        atom: "=a/b-1.0".into(),
+        flags: vec!["bar".into()],
+        reason: None,
+    };
+    assert_eq!(
+        display_target_path(tmp.path(), &use_change),
+        use_dir.join("zzz-local")
+    );
+
+    // 3. Nested subdirectory `zzz/99-override` (ignoring empty `zzzz-empty/`) is targeted.
+    let lic_dir = etc.join("package.license");
+    fs::create_dir_all(lic_dir.join("zzz")).unwrap();
+    fs::create_dir_all(lic_dir.join("zzzz-empty")).unwrap();
+    fs::write(lic_dir.join("zzz/10-first"), "=a/b-1.0 -LicA\n").unwrap();
+    fs::write(lic_dir.join("zzz/99-override"), "a/b -LicA\n").unwrap();
+    let lic_change = ConfigChange::License {
+        atom: "=a/b-1.0".into(),
+        licenses: vec!["LicA".into()],
+        reason: None,
+    };
+    assert_eq!(
+        display_target_path(tmp.path(), &lic_change),
+        lic_dir.join("zzz/99-override")
+    );
+
+    let written =
+        write_builtin_zz_mortis(tmp.path(), &[kw_change, use_change, lic_change]).unwrap();
+    assert_eq!(written.len(), 3);
+    assert!(
+        fs::read_to_string(kw_dir.join("zz-mortis"))
+            .unwrap()
+            .contains("=a/foo-1.0 ~amd64")
+    );
+    assert_eq!(
+        fs::read_to_string(use_dir.join("zzz-local")).unwrap(),
+        "a/b -bar\n=a/b-1.0 bar\n"
+    );
+    assert_eq!(
+        fs::read_to_string(lic_dir.join("zzz/99-override")).unwrap(),
+        "a/b -LicA\n=a/b-1.0 LicA\n"
+    );
 }

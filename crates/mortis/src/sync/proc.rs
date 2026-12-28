@@ -512,6 +512,8 @@ pub(crate) struct SyncCtx {
     pub(crate) config_root: PathBuf,
     /// Target filesystem root (`ROOT`).
     pub(crate) root: PathBuf,
+    /// Gentoo Prefix offset (`EPREFIX`), empty when unset.
+    pub(crate) eprefix: String,
     /// Shared active child process-group registry for signal safety.
     pub(crate) procs: Arc<ActiveProcessRegistry>,
     /// Optional `PATH` override (used by tests to inject mock tools without
@@ -584,7 +586,7 @@ impl SyncCtx {
             std_cmd.env("PATH", path);
         }
         if pass_portage_roots {
-            apply_portage_root_env(&mut std_cmd, &self.config_root, &self.root);
+            apply_portage_root_env(&mut std_cmd, &self.config_root, &self.root, &self.eprefix);
         }
         if is_effective_root()
             && let Some(user) = sync_user
@@ -754,14 +756,22 @@ fn resolve_program_path(program: &OsStr, path_override: Option<&OsStr>) -> OsStr
     program.to_os_string()
 }
 
-/// Applies non-default `PORTAGE_CONFIGROOT` and `ROOT` environment variables
-/// to a child command.
-pub(crate) fn apply_portage_root_env(cmd: &mut StdCommand, config_root: &Path, root: &Path) {
+/// Applies non-default `PORTAGE_CONFIGROOT`, `ROOT`, and `EPREFIX` environment
+/// variables to a child command.
+pub(crate) fn apply_portage_root_env(
+    cmd: &mut StdCommand,
+    config_root: &Path,
+    root: &Path,
+    eprefix: &str,
+) {
     if config_root != Path::new("/") {
         cmd.env("PORTAGE_CONFIGROOT", config_root);
     }
     if root != Path::new("/") {
         cmd.env("ROOT", root);
+    }
+    if !eprefix.is_empty() {
+        cmd.env("EPREFIX", eprefix);
     }
 }
 

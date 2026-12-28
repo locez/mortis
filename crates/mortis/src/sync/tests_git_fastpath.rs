@@ -202,13 +202,13 @@ fn ls_remote_fast_path_skips_fetch_converges_managed_dirty_tree_and_enforces_sig
         panic!("expected Completed");
     };
     assert!(r2.is_success(), "{r2:?}");
-    assert_eq!(r2.repos[0].status, RepoSyncStatus::UpToDate);
+    assert_eq!(r2.repos[0].status, RepoSyncStatus::Updated);
     assert!(
         r2.repos[0]
             .message
             .as_deref()
             .unwrap_or("")
-            .starts_with("up to date @ "),
+            .starts_with("reset dirty working tree @ "),
         "{:?}",
         r2.repos[0].message
     );

@@ -140,3 +140,34 @@ fn cli_sync_volatile_shallow_preserves_local_commits_and_cleans_unverified_clone
         "failed signature fresh clone must not remain on disk"
     );
 }
+
+#[test]
+fn cli_sync_honors_portage_repositories_env_var() {
+    let fx = CliFixture::bare_sync("portage-repositories-env");
+    let (uri, _) = fx.init_bare_git_repo("envrepo");
+    let loc = fx.dir.join("repos/envrepo");
+
+    // Deliberately omit `/etc/portage/repos.conf` and supply repo exclusively via
+    // `PORTAGE_REPOSITORIES`.
+    let env_conf = format!(
+        "[DEFAULT]\nmain-repo = envrepo\n\n\
+         [envrepo]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\n",
+        loc.display()
+    );
+    let out = fx.run_rooted(
+        "sync",
+        &["--json"],
+        &[("PORTAGE_REPOSITORIES", env_conf.as_str())],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_single_json(&out.stdout);
+    assert_eq!(doc["repos"][0]["repo"], "envrepo");
+    assert_eq!(doc["repos"][0]["status"], "updated");
+    assert!(loc.join(".git").is_dir());
+}

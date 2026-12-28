@@ -46,6 +46,7 @@ struct WorldEntry {
 /// or when any existing `md5-cache` repo lacks a fresh snapshot.
 pub(crate) fn capture_pre_sync_baseline(
     load_opts: &LoadOptions,
+    eprefix: &str,
     configured: &[RepoConfig],
 ) -> Option<RepoIndex> {
     let repos: Vec<RepoConfig> = configured
@@ -59,6 +60,7 @@ pub(crate) fn capture_pre_sync_baseline(
     let pre_config = PortageConfig {
         config_root: load_opts.config_root.clone(),
         root: load_opts.root.clone(),
+        eprefix: eprefix.to_owned(),
         repos,
         ..PortageConfig::default()
     };

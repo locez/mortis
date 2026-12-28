@@ -425,7 +425,7 @@ fn failed_fresh_git_clone_signature_removes_repo_and_staged_rsync_preserves_veri
         "staging dir must be cleaned up on failure: {leftover:?}"
     );
 
-    // 2. Pre-existing empty dir at `&repo.location` is ALSO cleaned up on signature failure.
+    // 2. Pre-existing empty dir at `&repo.location` MUST be preserved empty on signature failure.
     fs::create_dir_all(&git_loc).unwrap();
     let SyncRunOutcome::Completed { report: r2, .. } =
         execute_sync(&fx.sync_opts(), false, None).unwrap()
@@ -434,8 +434,12 @@ fn failed_fresh_git_clone_signature_removes_repo_and_staged_rsync_preserves_veri
     };
     assert_eq!(r2.repos[0].status, RepoSyncStatus::Failed);
     assert!(
-        !git_loc.exists(),
-        "failed verification in pre-created dir must remove unverified repo"
+        git_loc.is_dir(),
+        "pre-existing empty target directory must not be deleted on signature failure"
+    );
+    assert!(
+        fs::read_dir(&git_loc).unwrap().next().is_none(),
+        "failed verification must leave pre-existing empty directory empty"
     );
 
     // 3. Staged rsync with failing `gemato verify`:
@@ -466,6 +470,7 @@ fn failed_fresh_git_clone_signature_removes_repo_and_staged_rsync_preserves_veri
             "[DEFAULT]\nmain-repo = gentoo\n\n\
              [gentoo]\nlocation = {}\nsync-type = rsync\n\
              sync-uri = rsync://mirror.invalid/gentoo\n\
+             volatile = no\n\
              sync-rsync-verify-metamanifest = yes\n\
              sync-openpgp-key-path = {}\n",
             rsync_loc.display(),
@@ -697,6 +702,7 @@ fn proc_bounds_output_enforces_timeout_and_escalates_cancelled_register() {
         let ctx = SyncCtx {
             config_root: PathBuf::from("/"),
             root: PathBuf::from("/"),
+            eprefix: String::new(),
             procs: Arc::clone(&registry),
             path_override: None,
             command_timeout: Some(Duration::from_secs(10)),
@@ -748,6 +754,7 @@ fn proc_bounds_output_enforces_timeout_and_escalates_cancelled_register() {
         let cancel_ctx = SyncCtx {
             config_root: PathBuf::from("/"),
             root: PathBuf::from("/"),
+            eprefix: String::new(),
             procs: Arc::clone(&cancel_reg),
             path_override: None,
             command_timeout: Some(Duration::from_secs(10)),

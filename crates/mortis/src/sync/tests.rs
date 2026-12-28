@@ -461,6 +461,7 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         "rsync://mirror.invalid/gentoo",
         &rsync_repo.location,
         None,
+        false,
     );
     assert!(r_args.contains(&OsString::from("--recursive")));
     assert!(r_args.contains(&OsString::from("--delete")));
@@ -483,7 +484,13 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
 
     // `volatile = yes` omits `--delete` while retaining `--` and Portage excludes.
     rsync_repo.volatile = Some(true);
-    let r_vol = build_rsync_args(&rsync_repo, "-leading-dash-uri", &rsync_repo.location, None);
+    let r_vol = build_rsync_args(
+        &rsync_repo,
+        "-leading-dash-uri",
+        &rsync_repo.location,
+        None,
+        true,
+    );
     assert!(!r_vol.contains(&OsString::from("--delete")));
     assert!(r_vol.contains(&OsString::from("--exclude=/distfiles")));
     assert_eq!(r_vol[r_vol.len() - 3], OsString::from("--"));
@@ -780,6 +787,7 @@ fn process_registry_gracefully_terminates_active_child_process_groups() {
         let ctx = SyncCtx {
             config_root: PathBuf::from("/"),
             root: PathBuf::from("/"),
+            eprefix: String::new(),
             procs: Arc::clone(&registry),
             path_override: None,
             command_timeout: None,

@@ -27,7 +27,9 @@ use super::SyncOptions;
 use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_json};
 use super::diff::{WARMED_SNAPSHOT_NOTE, capture_pre_sync_baseline, compute_post_sync_diff};
 use super::git::sync_git;
-use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
+use super::postsync::{
+    PostSyncOutcome, load_sync_hooks_only_on_change, run_global_postsync_hooks, run_postsync_hooks,
+};
 use super::proc::{ActiveProcessRegistry, SyncCtx};
 use super::rsync::{RsyncStrategy, select_rsync_strategy, sync_emaint, sync_rsync};
 use crate::args::Verbosity;
@@ -116,16 +118,9 @@ struct SyncEmergeLogger {
 }
 
 impl SyncEmergeLogger {
-    fn from_load_opts(load_opts: &LoadOptions) -> Self {
-        let cfg = PortageConfig::load(&load_opts.clone().with_host_env()).unwrap_or_else(|_| {
-            PortageConfig {
-                config_root: load_opts.config_root.clone(),
-                root: load_opts.root.clone(),
-                ..PortageConfig::default()
-            }
-        });
+    fn from_config(cfg: &PortageConfig) -> Self {
         Self {
-            path: EmergeLog::from_config(&cfg).path().to_path_buf(),
+            path: EmergeLog::from_config(cfg).path().to_path_buf(),
             last_ts: Mutex::new(0),
         }
     }
@@ -410,6 +405,21 @@ pub(crate) enum SyncRunOutcome {
     },
 }
 
+fn fallback_eprefix_from_opts(load_opts: &LoadOptions) -> String {
+    let raw = load_opts
+        .env_overrides
+        .get("PORTAGE_OVERRIDE_EPREFIX")
+        .or_else(|| load_opts.env_overrides.get("EPREFIX"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
 /// Core sync execution returning a structured [`SyncRunOutcome`].
 pub(crate) fn execute_sync(
     opts: &SyncOptions,
@@ -422,14 +432,24 @@ pub(crate) fn execute_sync(
         root: opts.root.clone(),
         repo_overrides: opts.repo_overrides.clone(),
         env_overrides: BTreeMap::new(),
-    };
+    }
+    .with_host_env();
     let (_, configured, mut warnings) = load_sync_repos(&load_opts).map_err(|e| e.to_string())?;
     let selected = select_repos(&configured, &opts.repos)?;
+
+    let pre_cfg = PortageConfig::load(&load_opts).unwrap_or_else(|_| PortageConfig {
+        config_root: load_opts.config_root.clone(),
+        root: load_opts.root.clone(),
+        eprefix: fallback_eprefix_from_opts(&load_opts),
+        ..PortageConfig::default()
+    });
+    let eprefix = pre_cfg.eprefix.clone();
 
     let procs = Arc::new(ActiveProcessRegistry::new());
     let ctx = SyncCtx {
         config_root: opts.config_root.clone(),
         root: opts.root.clone(),
+        eprefix: eprefix.clone(),
         procs: Arc::clone(&procs),
         path_override,
         command_timeout: None,
@@ -487,10 +507,18 @@ pub(crate) fn execute_sync(
         });
     }
 
-    let emerge_log = Arc::new(SyncEmergeLogger::from_load_opts(&load_opts));
+    let emerge_log = Arc::new(SyncEmergeLogger::from_config(&pre_cfg));
+    let hooks_only_on_change = Arc::new(load_sync_hooks_only_on_change(
+        &opts.config_root,
+        load_opts
+            .env_overrides
+            .get("PORTAGE_REPOSITORIES")
+            .map(String::as_str),
+        &configured,
+    ));
     let want_diff = emit_json || opts.verbosity != Verbosity::Quiet;
     let pre_snapshot = want_diff
-        .then(|| capture_pre_sync_baseline(&load_opts, &configured))
+        .then(|| capture_pre_sync_baseline(&load_opts, &eprefix, &configured))
         .flatten();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -507,6 +535,7 @@ pub(crate) fn execute_sync(
         ctx,
         dash.clone(),
         emerge_log,
+        hooks_only_on_change,
         jobs,
     ));
 
@@ -563,6 +592,7 @@ async fn run_parallel_with_signals(
     ctx: SyncCtx,
     dash: SyncDashboard,
     emerge_log: Arc<SyncEmergeLogger>,
+    hooks_only_on_change: Arc<BTreeSet<String>>,
     jobs: usize,
 ) -> ParallelOutcome {
     let sigs = register_term_signals();
@@ -575,6 +605,7 @@ async fn run_parallel_with_signals(
         let sem = Arc::clone(&sem);
         let postsync_lock = Arc::clone(&postsync_lock);
         let emerge_log = Arc::clone(&emerge_log);
+        let hooks_only = hooks_only_on_change.contains(&repo.name);
         let ctx = ctx.clone();
         let dash = dash.clone();
         handles.push(tokio::spawn(async move {
@@ -594,11 +625,20 @@ async fn run_parallel_with_signals(
                     },
                     Vec::new(),
                     false,
+                    hooks_only,
                 );
             }
-            let (res, notes, ran_via_emaint) =
-                sync_one_repo(index, &repo, &ctx, &dash, &postsync_lock, &emerge_log).await;
-            (index, res, notes, ran_via_emaint)
+            let (res, notes, ran_via_emaint) = sync_one_repo(
+                index,
+                &repo,
+                &ctx,
+                &dash,
+                &postsync_lock,
+                &emerge_log,
+                hooks_only,
+            )
+            .await;
+            (index, res, notes, ran_via_emaint, hooks_only)
         }));
     }
 
@@ -610,36 +650,40 @@ async fn run_parallel_with_signals(
                 indexed.push(item);
             }
         }
-        indexed.sort_by_key(|(idx, _, _, _)| *idx);
+        indexed.sort_by_key(|(idx, _, _, _, _)| *idx);
         let mut results = Vec::with_capacity(indexed.len());
         let mut per_repo_notes = Vec::with_capacity(indexed.len());
-        let mut any_native_succeeded = false;
-        for (_, res, notes, ran_via_emaint) in indexed {
-            if !ran_via_emaint
-                && matches!(
-                    res.status,
-                    RepoSyncStatus::Updated | RepoSyncStatus::UpToDate
-                )
-            {
-                any_native_succeeded = true;
+        let mut any_native_hooks_enabled = false;
+        let mut any_emaint_ran_global = false;
+        for (_, res, notes, ran_via_emaint, hooks_only) in indexed {
+            let hooks_enabled = res.status == RepoSyncStatus::Updated
+                || (res.status == RepoSyncStatus::UpToDate && !hooks_only);
+            if hooks_enabled {
+                if ran_via_emaint {
+                    any_emaint_ran_global = true;
+                } else {
+                    any_native_hooks_enabled = true;
+                }
             }
             results.push(res);
             per_repo_notes.push(notes);
         }
 
         // `emaint sync -r <repo>` already runs `/etc/portage/postsync.d/*`
-        // internally; only run global `postsync.d/*` once when at least one
-        // native (non-`emaint`) repository succeeded.
-        let global_postsync = if any_native_succeeded && !ctx.procs.is_cancelled() {
-            let out = run_global_postsync_hooks(&ctx, |script| {
-                dash.on_global_hook_started(&format!("postsync.d/{script}"));
-            })
-            .await;
-            dash.on_global_hook_finished();
-            out
-        } else {
-            PostSyncOutcome::default()
-        };
+        // internally whenever hooks are enabled for that repo; run global
+        // `postsync.d/*` once here only when at least one native repo triggered
+        // hooks AND no `emaint` invocation already executed global `postsync.d`.
+        let global_postsync =
+            if any_native_hooks_enabled && !any_emaint_ran_global && !ctx.procs.is_cancelled() {
+                let out = run_global_postsync_hooks(&ctx, |script| {
+                    dash.on_global_hook_started(&format!("postsync.d/{script}"));
+                })
+                .await;
+                dash.on_global_hook_finished();
+                out
+            } else {
+                PostSyncOutcome::default()
+            };
 
         (results, per_repo_notes, global_postsync)
     };
@@ -730,6 +774,7 @@ async fn sync_one_repo(
     dash: &SyncDashboard,
     postsync_lock: &AsyncMutex<()>,
     emerge_log: &Arc<SyncEmergeLogger>,
+    hooks_only_on_change: bool,
 ) -> (RepoSyncResult, Vec<String>, bool) {
     let started = Instant::now();
     let started_ts = now_unix_secs();
@@ -797,29 +842,15 @@ async fn sync_one_repo(
     let mut notes = backend.notes;
     let ran_via_emaint = backend.ran_via_emaint;
 
-    if status == RepoSyncStatus::Updated
-        && !ctx.procs.is_cancelled()
-        && repo.location.join("metadata/md5-cache").is_dir()
-    {
-        stage.set("indexing cache");
-        let config_root = ctx.config_root.clone();
-        let repo_for_warm = repo.clone();
-        if let Ok(Ok(true)) =
-            tokio::task::spawn_blocking(move || warm_repo_snapshot(&config_root, &repo_for_warm))
-                .await
-        {
-            notes.push(WARMED_SNAPSHOT_NOTE.to_owned());
-        }
-    }
-
-    // Release the Portage repository lock cleanly once repo sync & cache
-    // warming finish (before running `repo.postsync.d/*` hooks so hooks cannot
-    // deadlock on Portage locks).
+    // Release the Portage repository lock cleanly once backend sync finishes
+    // (before running `repo.postsync.d/*` hooks so hooks cannot deadlock on
+    // Portage locks).
     drop(repo_lock);
 
-    let should_run_postsync = matches!(status, RepoSyncStatus::Updated | RepoSyncStatus::UpToDate)
-        && !ran_via_emaint
-        && !ctx.procs.is_cancelled();
+    let should_run_postsync = !ran_via_emaint
+        && !ctx.procs.is_cancelled()
+        && (status == RepoSyncStatus::Updated
+            || (status == RepoSyncStatus::UpToDate && !hooks_only_on_change));
 
     if should_run_postsync {
         let _hook_guard = postsync_lock.lock().await;
@@ -836,6 +867,24 @@ async fn sync_one_repo(
                     None => summary,
                 });
             }
+        }
+    }
+
+    // Warm the repository md5-cache snapshot AFTER `repo.postsync.d/*` hooks
+    // complete so cache-generating hooks (such as `egencache --update`) are
+    // reflected in the freshly warmed snapshot rather than immediately staling it.
+    if status == RepoSyncStatus::Updated
+        && !ctx.procs.is_cancelled()
+        && repo.location.join("metadata/md5-cache").is_dir()
+    {
+        stage.set("indexing cache");
+        let config_root = ctx.config_root.clone();
+        let repo_for_warm = repo.clone();
+        if let Ok(Ok(true)) =
+            tokio::task::spawn_blocking(move || warm_repo_snapshot(&config_root, &repo_for_warm))
+                .await
+        {
+            notes.push(WARMED_SNAPSHOT_NOTE.to_owned());
         }
     }
 
