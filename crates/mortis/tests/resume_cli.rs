@@ -1055,6 +1055,42 @@ fn resume_mtimedb_populates_and_prunes_binpkgs_metadata_with_build_id_pinning() 
         }])
     );
 
+    // Binpkg whose `Packages` stanza omits `BUILD_TIME` must emit `"BUILD_TIME": null`
+    // (matching Portage 3.0.83 `_pkg_str` `None` rather than `0`).
+    let size_nobt = rf.add_binpkg_with_build_id(
+        BinpkgSpec {
+            cat: "dev-libs",
+            pf: "no-btime-1.0",
+            rdepend: "",
+            iuse: "",
+            use_enabled: "",
+            corrupt: true,
+        },
+        1,
+    );
+    if let Some(stanza) = rf.stanzas.last_mut() {
+        *stanza = stanza
+            .lines()
+            .filter(|l| !l.starts_with("BUILD_TIME:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    rf.flush_packages_index();
+    let nobt_out = rf.run_weave(&["-K", "dev-libs/no-btime"]);
+    assert_eq!(nobt_out.status.code(), Some(1));
+    let db_nobt = rf.read_mtimedb().expect("mtimedb written");
+    assert_eq!(
+        db_nobt["resume"]["binpkgs"],
+        json!([{
+            "BUILD_ID": 1,
+            "BUILD_TIME": Value::Null,
+            "CPV": "dev-libs/no-btime-1.0",
+            "EROOT": rf.eroot_str(),
+            "MTIME": 1700000000,
+            "SIZE": size_nobt,
+        }])
+    );
+
     // Ebuild-only waves omit `binpkgs` from `mtimedb["resume"]`.
     rf.fx
         .add_pkg("app-misc", "src-fail-1.0", "amd64", "MIT", "", "");

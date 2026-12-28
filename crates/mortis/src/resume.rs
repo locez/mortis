@@ -365,7 +365,7 @@ fn build_binpkgs_metadata(
                 })?;
             Some(json!({
                 "BUILD_ID": entry.build_id,
-                "BUILD_TIME": entry.build_time,
+                "BUILD_TIME": (entry.build_time != 0).then_some(entry.build_time),
                 "CPV": action.cpv,
                 "EROOT": root,
                 "MTIME": entry.mtime,
@@ -776,6 +776,13 @@ mod tests {
 
     #[test]
     fn solved_plan_cascade_skips_transitive_unmet_deps_but_keeps_vdb_satisfied() {
+        let dep = |target_index, kind, satisfied_by_vdb| {
+            vec![PlannedDep {
+                target_index,
+                kind,
+                satisfied_by_vdb,
+            }]
+        };
         let plan = ResolvePlan {
             schema_version: SCHEMA_VERSION,
             status: ResolveStatus::Resolved,
@@ -784,29 +791,17 @@ mod tests {
                 mk_action(
                     "dev-libs/b-1.0",
                     ActionKind::Ebuild,
-                    vec![PlannedDep {
-                        target_index: 0,
-                        kind: DepEdgeKind::Rdepend,
-                        satisfied_by_vdb: false,
-                    }],
+                    dep(0, DepEdgeKind::Rdepend, false),
                 ),
                 mk_action(
                     "app-misc/c-1.0",
                     ActionKind::Ebuild,
-                    vec![PlannedDep {
-                        target_index: 1,
-                        kind: DepEdgeKind::Depend,
-                        satisfied_by_vdb: false,
-                    }],
+                    dep(1, DepEdgeKind::Depend, false),
                 ),
                 mk_action(
                     "app-misc/vdb-ok-1.0",
                     ActionKind::Ebuild,
-                    vec![PlannedDep {
-                        target_index: 0,
-                        kind: DepEdgeKind::Rdepend,
-                        satisfied_by_vdb: true,
-                    }],
+                    dep(0, DepEdgeKind::Rdepend, true),
                 ),
                 mk_action("app-misc/indep-1.0", ActionKind::Binpkg, vec![]),
             ],
@@ -830,6 +825,15 @@ mod tests {
         assert!(!skipped.contains("app-misc/indep-1.0"));
     }
 
+    fn mk_entry(pkg_type: ResumePkgType, root: &str, cpv: &str) -> ResumeEntry {
+        ResumeEntry {
+            pkg_type,
+            root: root.to_owned(),
+            cpv: cpv.to_owned(),
+            action: "merge".to_owned(),
+        }
+    }
+
     #[test]
     fn resume_tracker_observer_updates_live_and_finalizes_failed_first_and_clear() {
         let dir = std::env::temp_dir().join(format!("mortis-resume-unit-{}", std::process::id()));
@@ -840,24 +844,9 @@ mod tests {
         let mut db = MtimeDb::default();
         db.begin_resume(ResumeList {
             mergelist: vec![
-                ResumeEntry {
-                    pkg_type: ResumePkgType::Ebuild,
-                    root: norm.clone(),
-                    cpv: "dev-libs/a-1.0".into(),
-                    action: "merge".into(),
-                },
-                ResumeEntry {
-                    pkg_type: ResumePkgType::Binary,
-                    root: norm.clone(),
-                    cpv: "dev-libs/b-1.0".into(),
-                    action: "merge".into(),
-                },
-                ResumeEntry {
-                    pkg_type: ResumePkgType::Ebuild,
-                    root: norm,
-                    cpv: "dev-libs/c-1.0".into(),
-                    action: "merge".into(),
-                },
+                mk_entry(ResumePkgType::Ebuild, &norm, "dev-libs/a-1.0"),
+                mk_entry(ResumePkgType::Binary, &norm, "dev-libs/b-1.0"),
+                mk_entry(ResumePkgType::Ebuild, &norm, "dev-libs/c-1.0"),
             ],
             favorites: vec!["@world".into()],
             myopts: BTreeMap::new(),
@@ -998,18 +987,8 @@ mod tests {
         args.request.getbinpkg_include = vec!["=dev-libs/src-1.0 dev-libs/*".into()];
 
         let entries = vec![
-            ResumeEntry {
-                pkg_type: ResumePkgType::Ebuild,
-                root: "/".into(),
-                cpv: "dev-libs/src-1.0".into(),
-                action: "merge".into(),
-            },
-            ResumeEntry {
-                pkg_type: ResumePkgType::Binary,
-                root: "/".into(),
-                cpv: "dev-libs/bin-1.0".into(),
-                action: "merge".into(),
-            },
+            mk_entry(ResumePkgType::Ebuild, "/", "dev-libs/src-1.0"),
+            mk_entry(ResumePkgType::Binary, "/", "dev-libs/bin-1.0"),
         ];
         let req = build_resume_resolve_request(&data, &entries, &[], &args, &[]);
         assert!(req.usepkg_exclude.contains(&"=dev-libs/src-1.0".to_owned()));
