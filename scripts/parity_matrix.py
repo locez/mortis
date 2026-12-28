@@ -439,9 +439,9 @@ def _populate_fixture(tmp_root: Path, repo: Path, pkgdir: Path, binhost_dir: Pat
 
 # Documented intentional mortis improvements over Portage 3.0.83:
 # 1. Deep `with_bdeps=auto` (omitted, no -k/-g): mortis keeps auto-bdeps VDB-only so
-#    `mortis upgrade` under default `--dynamic-deps=n` never resurrects depcleaned/stale
-#    VDB BDEPEND ghosts while still upgrading already-installed BDEPENDs (explicit
-#    `--with-bdeps=y` and `--with-bdeps=n` remain strict 1:1 in M14-M17).
+#    `mortis upgrade` never resurrects depcleaned/stale VDB BDEPEND ghosts under either
+#    `--dynamic-deps=y` or `--dynamic-deps=n` while still upgrading already-installed
+#    BDEPENDs (explicit `--with-bdeps=y` and `--with-bdeps=n` remain strict 1:1 in M14-M17).
 _AUTO_BDEPS_GHOSTS_DYN_N = frozenset({
     "app-misc/bdep-depcleaned-1.0",
     "app-misc/bdep-orphan-1.0",
@@ -945,6 +945,8 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         failures.extend(run_eapi_parity_cases(mortis_bin, base, arch, chost, nonroot))
         # Targeted SAT Safety Matrix (M89–M96).
         failures.extend(_run_safety_matrix_m89_m96(mortis_bin, base, arch, chost, clean_env, nonroot))
+        # Default --dynamic-deps=y and -t [nomerge] tree parity (M97a–c).
+        failures.extend(_run_dynamic_deps_and_nomerge_tree_m97(mortis_bin, base, arch, chost, clean_env, nonroot))
         return failures
     finally:
         srv.shutdown()
@@ -1631,5 +1633,241 @@ def _run_safety_matrix_m89_m96(
             failures.append(msg)
         else:
             print(f"  [OK] {tag}: both rejected (emerge rc={pe.returncode}, mortis applied=False, no {forbidden_tok!r} written)")
+
+    return failures
+
+
+def _check_nomerge_tree_output(
+    tool: str,
+    stdout: str,
+    chain_cpvs: list[str],
+    child_cpv: str,
+    *,
+    expect_ns: bool = False,
+    expect_vdb_only: bool = False,
+    forbid_vdb_only_cpv: str | None = None,
+) -> list[str]:
+    """Verify Portage-style `-t` `[nomerge]` parent chain above an indented child (no orphan root)."""
+    lines = stdout.splitlines()
+    errs: list[str] = []
+
+    def _find_line(prefix: str, cpv: str) -> tuple[int, str] | None:
+        for idx, line in enumerate(lines):
+            if line.startswith(prefix) and cpv in line:
+                return idx, line
+        return None
+
+    def _is_indented(line: str, cpv: str, depth: int) -> bool:
+        if "]" not in line:
+            return False
+        after_bracket = line.split("]", 1)[1]
+        before_cpv = after_bracket.split(cpv, 1)[0]
+        if tool == "emerge":
+            return after_bracket.startswith(" " * (depth + 1))
+        return ("└─" in before_cpv) or ("├─" in before_cpv) or after_bracket.startswith("  ")
+
+    prev_idx = -1
+    for depth, parent_cpv in enumerate(chain_cpvs):
+        hit = _find_line("[nomerge", parent_cpv)
+        if hit is None:
+            errs.append(f"{tool} missing [nomerge] line for {parent_cpv}")
+            continue
+        p_idx, p_line = hit
+        if p_idx <= prev_idx:
+            errs.append(f"{tool} [nomerge] order invalid for {parent_cpv} (line {p_idx} <= {prev_idx})")
+        if depth > 0 and not _is_indented(p_line, parent_cpv, depth):
+            errs.append(f"{tool} nested [nomerge] {parent_cpv} is not indented: {p_line!r}")
+        prev_idx = p_idx
+
+    child_hits = [
+        (idx, line)
+        for idx, line in enumerate(lines)
+        if (line.startswith("[ebuild") or line.startswith("[binary")) and child_cpv in line
+    ]
+    if not child_hits:
+        errs.append(f"{tool} missing action line for {child_cpv}")
+        return errs
+    if len(child_hits) != 1:
+        errs.append(f"{tool} expected 1 action line for {child_cpv}, got {len(child_hits)}")
+    c_idx, c_line = child_hits[0]
+    if prev_idx >= 0 and c_idx <= prev_idx:
+        errs.append(f"{tool} child {child_cpv} (line {c_idx}) is not below [nomerge] parent (line {prev_idx})")
+    if expect_ns and "NS" not in c_line.split("]", 1)[0]:
+        errs.append(f"{tool} expected NS badge for {child_cpv}, got: {c_line!r}")
+    if not _is_indented(c_line, child_cpv, len(chain_cpvs)):
+        errs.append(f"{tool} rendered {child_cpv} as orphan root instead of under [nomerge]: {c_line!r}")
+    if expect_vdb_only and "VDB only" not in c_line:
+        errs.append(f"{tool} missing 'VDB only' annotation on stale VDB dep {child_cpv}: {c_line!r}")
+    if forbid_vdb_only_cpv is not None:
+        live_hit = _find_line("[ebuild", forbid_vdb_only_cpv) or _find_line("[binary", forbid_vdb_only_cpv)
+        if live_hit is None:
+            errs.append(f"{tool} missing action line for live dep {forbid_vdb_only_cpv}")
+        elif "VDB only" in live_hit[1]:
+            errs.append(f"{tool} falsely annotated live dep {forbid_vdb_only_cpv} as 'VDB only': {live_hit[1]!r}")
+    return errs
+
+
+def _run_dynamic_deps_and_nomerge_tree_m97(
+    mortis_bin: Path,
+    base: Path,
+    arch: str,
+    chost: str,
+    clean_env: dict,
+    nonroot: dict,
+) -> list[str]:
+    print("=== Tier 3e-2: Default --dynamic-deps=y & -t [nomerge] Tree Parity (M97a–c) ===")
+    sbase = base / "sat_m97"
+    shutil.rmtree(sbase, ignore_errors=True)
+    failures: list[str] = []
+    base_clean = {k: v for k, v in clean_env.items() if k != "EMERGE_DEFAULT_OPTS"}
+
+    def _run_m97_sat(
+        name: str,
+        eprefix: Path,
+        flags: list[str],
+        *,
+        want_cpvs: set[str],
+        ignore_default_opts: bool = True,
+        extra_env: dict | None = None,
+    ):
+        base_e = {**base_clean, **nonroot, **(extra_env or {})}
+        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+        ign = ["--ignore-default-opts"] if ignore_default_opts else []
+        e_cmd = ["emerge", "-pv", "--color=n", *ign, *flags]
+        m_cmd = [
+            str(mortis_bin), "resolve", *ign,
+            "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+        ]
+        t0 = time.monotonic()
+        pe = run_cmd(e_cmd, env=em_env)
+        t_e = time.monotonic() - t0
+        t1 = time.monotonic()
+        pm = run_cmd(m_cmd, env=base_e)
+        t_m = time.monotonic() - t1
+        if pe.returncode != 0 or pm.returncode != 0:
+            msg = f"[{name}] unexpected rc: emerge={pe.returncode} mortis={pm.returncode}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+            return
+        e_map = parse_emerge_pv(pe.stdout)
+        m_map = parse_mortis_resolve(pm.stdout)
+        diffs = diff_common_sat_actions(e_map, m_map, check_repo=True)
+        if set(e_map) != want_cpvs:
+            diffs.append(f"emerge={sorted(e_map)} want={sorted(want_cpvs)}")
+        if set(m_map) != want_cpvs:
+            diffs.append(f"mortis={sorted(m_map)} want={sorted(want_cpvs)}")
+        if diffs:
+            msg = f"[{name}] {'; '.join(diffs)}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            sp = (t_e / t_m) if t_m > 0 else 0.0
+            print(f"  [OK] {name}: {len(m_map)} actions exact match {sorted(m_map)} (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x)")
+
+    # --- M97a & M97b: Live ebuild drops stale VDB dep ---
+    ep97ab, repo97ab, _ = _init_safety_root(sbase / "m97ab", arch, chost)
+    _write_ebuild_and_cache(repo97ab, "dev-libs", "stale-vdb-dep-1.0")
+    _write_ebuild_and_cache(repo97ab, "dev-libs", "kept-live-dep-1.0")
+    _write_ebuild_and_cache(repo97ab, "dev-libs", "kept-live-dep-2.0")
+    _write_ebuild_and_cache(repo97ab, "app-misc", "dyn-parent-1.0", rdepend="dev-libs/kept-live-dep")
+    write_synthetic_vdb(ep97ab, "dev-libs", "kept-live-dep-1.0", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(
+        ep97ab, "app-misc", "dyn-parent-1.0",
+        rdepend="dev-libs/kept-live-dep dev-libs/stale-vdb-dep",
+        repo="safety", counter=2, with_bin=False,
+    )
+    (ep97ab / "var/lib/portage/world").write_text("app-misc/dyn-parent\n")
+
+    # M97a: default (NO --dynamic-deps flag!) drops stale-vdb-dep on BOTH emerge and mortis
+    _run_m97_sat(
+        "M97a-default-dynamic-deps-y-drops-stale-vdb-dep",
+        ep97ab, ["-uDN", "@world"],
+        want_cpvs={"dev-libs/kept-live-dep-2.0"},
+    )
+    # M97b: explicit --dynamic-deps=n AND EMERGE_DEFAULT_OPTS="--dynamic-deps=n" keep/pull stale-vdb-dep
+    _run_m97_sat(
+        "M97b-cli-dynamic-deps-n-keeps-stale-vdb-dep",
+        ep97ab, ["-uDN", "--dynamic-deps=n", "@world"],
+        want_cpvs={"dev-libs/kept-live-dep-2.0", "dev-libs/stale-vdb-dep-1.0"},
+    )
+    _run_m97_sat(
+        "M97b2-default-opts-dynamic-deps-n-keeps-stale-vdb-dep",
+        ep97ab, ["-uDN", "@world"],
+        want_cpvs={"dev-libs/kept-live-dep-2.0", "dev-libs/stale-vdb-dep-1.0"},
+        ignore_default_opts=False,
+        extra_env={"EMERGE_DEFAULT_OPTS": "--dynamic-deps=n"},
+    )
+
+    # --- M97c: -t / --tree [nomerge] differential parity vs emerge -pvuDNt @world ---
+    ep97c, repo97c, _ = _init_safety_root(sbase / "m97c", arch, chost)
+    _write_ebuild_and_cache(repo97c, "dev-libs", "slot-child-1.0", slot="1")
+    _write_ebuild_and_cache(repo97c, "dev-libs", "slot-child-2.0", slot="2")
+    _write_ebuild_and_cache(repo97c, "app-misc", "world-parent-1.0", rdepend="dev-libs/slot-child:2")
+    _write_ebuild_and_cache(repo97c, "dev-libs", "slot-deep-1.0", slot="1")
+    _write_ebuild_and_cache(repo97c, "dev-libs", "slot-deep-2.0", slot="2")
+    _write_ebuild_and_cache(repo97c, "app-misc", "mid-unchanged-1.0", rdepend="dev-libs/slot-deep:2")
+    _write_ebuild_and_cache(repo97c, "app-misc", "world-grandparent-1.0", rdepend="app-misc/mid-unchanged")
+    write_synthetic_vdb(ep97c, "dev-libs", "slot-child-1.0", slot="1", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep97c, "app-misc", "world-parent-1.0", rdepend="dev-libs/slot-child:1", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(ep97c, "dev-libs", "slot-deep-1.0", slot="1", repo="safety", counter=3, with_bin=False)
+    write_synthetic_vdb(ep97c, "app-misc", "mid-unchanged-1.0", rdepend="dev-libs/slot-deep:1", repo="safety", counter=4, with_bin=False)
+    write_synthetic_vdb(ep97c, "app-misc", "world-grandparent-1.0", rdepend="app-misc/mid-unchanged", repo="safety", counter=5, with_bin=False)
+    (ep97c / "var/lib/portage/world").write_text("app-misc/world-parent\napp-misc/world-grandparent\n")
+
+    def _run_m97_tree(
+        name: str,
+        eprefix: Path,
+        flags: list[str],
+        checks: list[tuple[list[str], str, bool, bool, str | None]],
+    ):
+        base_e = {**base_clean, **nonroot}
+        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+        pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags], env=em_env)
+        pm = run_cmd(
+            [
+                str(mortis_bin), "resolve", "--ignore-default-opts", "--color=n",
+                "--config-root", str(eprefix), "--root", str(eprefix), *flags,
+            ],
+            env=base_e,
+        )
+        if pe.returncode != 0 or pm.returncode != 0:
+            msg = f"[{name}] unexpected rc: emerge={pe.returncode} mortis={pm.returncode}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+            return
+        errs: list[str] = []
+        for chain, child, expect_ns, expect_vdb_only, forbid_live in checks:
+            errs.extend(_check_nomerge_tree_output("emerge", pe.stdout, chain, child, expect_ns=expect_ns))
+            errs.extend(
+                _check_nomerge_tree_output(
+                    "mortis", pm.stdout, chain, child,
+                    expect_ns=expect_ns, expect_vdb_only=expect_vdb_only, forbid_vdb_only_cpv=forbid_live,
+                )
+            )
+        if errs:
+            msg = f"[{name}] {'; '.join(errs)}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            print(f"  [OK] {name}: emerge -t & mortis -t both render [nomerge] parent chain(s) cleanly")
+
+    # M97c1: default -uDNt @world shows [nomerge] 1-hop & 2-hop chains above [NS] children (no orphan roots!)
+    _run_m97_tree(
+        "M97c1-tree-nomerge-world-parent-ns-child",
+        ep97c, ["-uDNt", "@world"],
+        [
+            (["app-misc/world-parent-1.0"], "dev-libs/slot-child-2.0", True, False, None),
+            (["app-misc/world-grandparent-1.0", "app-misc/mid-unchanged-1.0"], "dev-libs/slot-deep-2.0", True, False, None),
+        ],
+    )
+    # M97c2: --dynamic-deps=n -uDNt @world shows [nomerge] + parent + 'VDB only' on stale VDB dep (not live dep)
+    _run_m97_tree(
+        "M97c2-tree-nomerge-vdb-only-annotation",
+        ep97ab, ["-uDNt", "--dynamic-deps=n", "@world"],
+        [
+            (["app-misc/dyn-parent-1.0"], "dev-libs/stale-vdb-dep-1.0", False, True, "dev-libs/kept-live-dep-2.0"),
+            (["app-misc/dyn-parent-1.0"], "dev-libs/kept-live-dep-2.0", False, False, None),
+        ],
+    )
 
     return failures
