@@ -187,17 +187,18 @@ impl RequiredUseExpr {
                 body,
             } => {
                 if is_enabled(flag) != *negated {
-                    let mut any_active = false;
                     let mut all_ok = true;
                     for e in body {
-                        if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
-                            any_active = true;
-                            if !ok {
-                                all_ok = false;
-                            }
+                        if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled)
+                            && !ok
+                        {
+                            all_ok = false;
                         }
                     }
-                    any_active.then_some(all_ok)
+                    // Active `flag? ( ... )` always evaluates (vacuously `true` if its
+                    // body only contained inactive nested conditionals), matching Portage
+                    // `check_required_use` (`is_satisfied("flag?", []) == True`).
+                    Some(all_ok)
                 } else {
                     // Inactive conditional is elided from parent `||`, `^^`, `??` groups.
                     None
@@ -582,6 +583,28 @@ mod tests {
         let empty_or = parse_required_use("|| ( )").unwrap();
         assert!(empty_or.evaluate(true, &mut |_| false));
         assert!(!empty_or.evaluate(false, &mut |_| false));
+
+        // Active `foo? ( bar? ( a ) )` with `foo` ON and `bar` OFF evaluates to `true`
+        // (vacuous active conditional, NOT elided), matching Portage `check_required_use`.
+        let xor_nested = parse_required_use("^^ ( foo? ( bar? ( a ) ) b )").unwrap();
+        let any_nested = parse_required_use("|| ( foo? ( bar? ( a ) ) )").unwrap();
+        let amo_nested = parse_required_use("?? ( foo? ( bar? ( a ) ) b )").unwrap();
+        for empty_true in [true, false] {
+            let foo_b = |f: &str| matches!(f, "foo" | "b");
+            let foo_only = |f: &str| f == "foo";
+            let none = |_: &str| false;
+            assert!(!xor_nested.evaluate(empty_true, &mut |f| foo_b(f)));
+            assert!(xor_nested.evaluate(empty_true, &mut |f| foo_only(f)));
+            assert!(!xor_nested.evaluate(empty_true, &mut |f| none(f)));
+            assert!(any_nested.evaluate(empty_true, &mut |f| foo_only(f)));
+            assert_eq!(
+                any_nested.evaluate(empty_true, &mut |f| none(f)),
+                empty_true
+            );
+            assert!(!amo_nested.evaluate(empty_true, &mut |f| foo_b(f)));
+            assert!(amo_nested.evaluate(empty_true, &mut |f| foo_only(f)));
+            assert!(amo_nested.evaluate(empty_true, &mut |f| none(f)));
+        }
 
         for bad in [
             "(", ")", "|| foo", "^^ ( a", "foo? bar", "!? ( a )", "!!foo", "_bad",

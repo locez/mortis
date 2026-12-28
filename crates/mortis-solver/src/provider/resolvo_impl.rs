@@ -210,8 +210,15 @@ impl DependencyProvider for PortageProvider<'_> {
                             return 0;
                         };
                         if vm.same_ver_rebuild_preferred || vm.speculative_subslot_rebuild {
-                            // Prefer any visible replacement over VDB (VDB stays fallback).
-                            if m.is_vdb { 2 } else { 0 }
+                            // Prefer >= VDB visible replacements over VDB; never
+                            // rank a lower-version downgrade ahead of installed VDB.
+                            if m.is_vdb {
+                                1
+                            } else if m.cpv.version >= vm.cpv.version {
+                                0
+                            } else {
+                                2
+                            }
                         } else if vm.upgrade_ver_preferred || vm.rebuilt_binpkg_preferred {
                             // Strictly higher versions (when upgrading) or rebuilt binpkgs
                             // (`BUILD_TIME != installed`) beat VDB; VDB beats same-version
@@ -251,18 +258,20 @@ impl DependencyProvider for PortageProvider<'_> {
             SolvableEntry::AnyOfBranch {
                 items, owner_sid, ..
             } => {
-                let owner_meta = self.state.borrow().meta.get(&owner_sid).cloned();
+                let owner_meta = owner_sid.and_then(|o| self.state.borrow().meta.get(&o).cloned());
                 for item in &items {
                     match item {
                         BranchItem::Atom(atom) => {
                             if atom.blocker.is_blocker() {
-                                self.encode_blocker_with_protection(
-                                    atom,
-                                    owner_sid,
-                                    owner_meta.as_deref(),
-                                    &mut reqs,
-                                    &mut constrains,
-                                );
+                                if let Some(osid) = owner_sid {
+                                    self.encode_blocker_with_protection(
+                                        atom,
+                                        osid,
+                                        owner_meta.as_deref(),
+                                        &mut reqs,
+                                        &mut constrains,
+                                    );
+                                }
                             } else if !self.is_grounded_provided(atom) {
                                 reqs.push(ConditionalRequirement::from(
                                     self.encode_positive_atom(atom),
@@ -310,45 +319,67 @@ impl DependencyProvider for PortageProvider<'_> {
 
                 if !self.request.deep {
                     // Non-deep cutoff: never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
-                    // or VDB DEPEND/BDEPEND. Keep only tracked VDB-satisfied bound `:=`
-                    // sub-slot constraints and unconditional runtime blockers (`constrains`
-                    // only, so non-deep solves never pull unrelated VDB closures).
+                    // or VDB DEPEND/BDEPEND unless this VDB package was pulled in by
+                    // the kept-VDB reverse-dependency integrity guard (`complete_if_new_ver`/
+                    // `complete_if_new_use`). Otherwise keep only tracked VDB-satisfied
+                    // bound `:=` sub-slot constraints (respecting `include_vdb_bdeps`)
+                    // and unconditional runtime blockers (`constrains` only).
+                    let expand_runtime = self.complete_graph_vdb_idxs.contains(&vdb_idx);
                     let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
-                    for (raw, check_blockers) in [
-                        (rdepend, true),
-                        (idepend, true),
-                        (pdepend, true),
-                        (depend, false),
-                        (bdepend, false),
-                    ] {
+                    let include_bdeps = self.include_vdb_bdeps();
+                    let mut fields: Vec<(&str, bool, bool)> = vec![
+                        (rdepend, true, expand_runtime),
+                        (idepend, true, expand_runtime),
+                        (pdepend, true, expand_runtime),
+                    ];
+                    if include_bdeps {
+                        fields.push((depend, false, false));
+                        fields.push((bdepend, false, false));
+                    }
+                    for (raw, check_blockers, full_vdb_sat) in fields {
+                        if raw.trim().is_empty() {
+                            continue;
+                        }
                         let want_bindings =
                             binding_idxs.is_some() && raw.contains('=') && raw.contains('/');
                         let want_blockers = check_blockers && raw.contains('!');
-                        if !want_bindings && !want_blockers {
+                        if !full_vdb_sat && !want_bindings && !want_blockers {
                             continue;
                         }
                         match parse_dep_expr(raw) {
                             Ok(mut expr) => {
                                 rewrite_dep_expr(&self.data.config.updates, &mut expr);
                                 let grounded = ground_dep_expr(&expr, &enabled);
-                                if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
-                                    self.encode_non_deep_vdb_subslot_constraints(
-                                        &grounded,
+                                if full_vdb_sat {
+                                    let filtered = self.filter_vdb_satisfied_exprs(&grounded);
+                                    self.encode_grounded_exprs(
+                                        &filtered,
                                         solvable,
                                         meta.as_deref(),
-                                        bidxs,
                                         &mut reqs,
                                         &mut constrains,
+                                        None,
                                     );
-                                }
-                                if want_blockers {
-                                    collect_unconditional_blockers(&grounded, &mut |atom| {
-                                        constrains.extend(self.encode_blocker_atom(
-                                            atom,
+                                } else {
+                                    if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
+                                        self.encode_non_deep_vdb_subslot_constraints(
+                                            &grounded,
                                             solvable,
                                             meta.as_deref(),
-                                        ));
-                                    });
+                                            bidxs,
+                                            &mut reqs,
+                                            &mut constrains,
+                                        );
+                                    }
+                                    if want_blockers {
+                                        collect_unconditional_blockers(&grounded, &mut |atom| {
+                                            constrains.extend(self.encode_blocker_atom(
+                                                atom,
+                                                solvable,
+                                                meta.as_deref(),
+                                            ));
+                                        });
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -432,7 +463,8 @@ impl DependencyProvider for PortageProvider<'_> {
                         continue;
                     }
                     match parse_dep_expr(raw) {
-                        Ok(expr) => {
+                        Ok(mut expr) => {
+                            rewrite_dep_expr(&self.data.config.updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
                             self.encode_grounded_exprs(
                                 &grounded,
@@ -481,7 +513,8 @@ impl DependencyProvider for PortageProvider<'_> {
                         continue;
                     }
                     match parse_dep_expr(raw) {
-                        Ok(expr) => {
+                        Ok(mut expr) => {
+                            rewrite_dep_expr(&self.data.config.updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
                             self.encode_grounded_exprs(
                                 &grounded,

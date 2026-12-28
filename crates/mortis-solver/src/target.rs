@@ -6,11 +6,12 @@ use std::collections::BTreeSet;
 
 use mortis_plan::{ConflictReason, ConflictReport, PlanError};
 use mortis_pms::{Cpn, DepAtom};
-use mortis_store::config::PortageConfig;
+use mortis_store::config::{PortageConfig, RepoUpdates};
 use mortis_store::fuzzy::{suggest, suggest_cpns};
 use mortis_store::vdb::VdbIndex;
 
 use crate::provider::SolverData;
+use crate::updates::effective_vdb_cpv_slot;
 
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_DESC_CHARS: usize = 96;
@@ -176,16 +177,31 @@ pub(crate) fn resolve_solver_target<'a>(
 }
 
 /// Resolves a package target strictly against installed VDB entries (used by
-/// both `depclean` and `why`, never touching repositories).
-pub(crate) fn resolve_vdb_target(vdb: &VdbIndex, raw: &str, label: &str) -> VdbTargetResult {
+/// both `depclean` and `why`, never touching repositories), honoring
+/// `profiles/updates` moves and slotmoves.
+pub(crate) fn resolve_vdb_target(
+    vdb: &VdbIndex,
+    updates: &RepoUpdates,
+    raw: &str,
+    label: &str,
+) -> VdbTargetResult {
     let trimmed = raw.trim();
     if let Ok(atom) = trimmed.parse::<DepAtom>() {
         return VdbTargetResult::Atom(atom);
     }
 
+    let eff_cpns: BTreeSet<Cpn> = if updates.is_empty() {
+        vdb.by_cpn.keys().cloned().collect()
+    } else {
+        vdb.by_cpn
+            .keys()
+            .flat_map(|cpn| [cpn.clone(), updates.rewrite_cpn(cpn)])
+            .collect()
+    };
+
     if let Some((pkg_name, mut template)) = parse_bare_template(trimmed) {
         let mut matches: BTreeSet<Cpn> = BTreeSet::new();
-        for cpn in vdb.by_cpn.keys() {
+        for cpn in &eff_cpns {
             if cpn.package == pkg_name {
                 matches.insert(cpn.clone());
             }
@@ -194,7 +210,7 @@ pub(crate) fn resolve_vdb_target(vdb: &VdbIndex, raw: &str, label: &str) -> VdbT
         if matches.len() > 1 && (template.slot.is_some() || template.repo.is_some()) {
             let narrowed: BTreeSet<Cpn> = matches
                 .iter()
-                .filter(|cpn| vdb_cpn_matches_qualifiers(vdb, cpn, &template))
+                .filter(|cpn| vdb_cpn_matches_qualifiers(vdb, updates, cpn, &template))
                 .cloned()
                 .collect();
             if !narrowed.is_empty() {
@@ -208,10 +224,10 @@ pub(crate) fn resolve_vdb_target(vdb: &VdbIndex, raw: &str, label: &str) -> VdbT
                 VdbTargetResult::Atom(template)
             }
             0 => VdbTargetResult::NotInstalled {
-                suggestion: format_did_you_mean(vdb.by_cpn.keys(), trimmed),
+                suggestion: format_did_you_mean(eff_cpns.iter(), trimmed),
             },
             _ => VdbTargetResult::Ambiguous(format_ambiguous_vdb(
-                trimmed, label, &matches, &template, vdb,
+                trimmed, label, &matches, &template, vdb, updates,
             )),
         };
     }
@@ -224,7 +240,7 @@ pub(crate) fn resolve_vdb_target(vdb: &VdbIndex, raw: &str, label: &str) -> VdbT
             "Versioned atoms require an operator prefix (e.g. '={trimmed}')"
         ));
     }
-    if let Some(dym) = format_did_you_mean(vdb.by_cpn.keys(), trimmed) {
+    if let Some(dym) = format_did_you_mean(eff_cpns.iter(), trimmed) {
         hints.push(dym);
     }
     VdbTargetResult::Invalid(TargetError {
@@ -297,7 +313,7 @@ fn solver_cpn_matches_qualifiers(data: &SolverData, cpn: &Cpn, template: &DepAto
     if bin_ok {
         return true;
     }
-    if vdb_cpn_matches_qualifiers(&data.vdb, cpn, template) {
+    if vdb_cpn_matches_qualifiers(&data.vdb, &data.config.updates, cpn, template) {
         return true;
     }
     if template.slot.is_none()
@@ -309,9 +325,22 @@ fn solver_cpn_matches_qualifiers(data: &SolverData, cpn: &Cpn, template: &DepAto
     false
 }
 
-fn vdb_cpn_matches_qualifiers(vdb: &VdbIndex, cpn: &Cpn, template: &DepAtom) -> bool {
-    vdb.get(cpn).any(|p| {
-        template.matches_slot(&p.slot)
+fn vdb_cpn_matches_qualifiers(
+    vdb: &VdbIndex,
+    updates: &RepoUpdates,
+    cpn: &Cpn,
+    template: &DepAtom,
+) -> bool {
+    if updates.is_empty() {
+        return vdb.get(cpn).any(|p| {
+            template.matches_slot(&p.slot)
+                && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
+        });
+    }
+    vdb.packages.iter().any(|p| {
+        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, p);
+        (p.cpn == *cpn || eff_cpv.cpn() == *cpn)
+            && (template.matches_slot(&p.slot) || template.matches_slot(&eff_slot))
             && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
     })
 }
@@ -348,10 +377,11 @@ fn format_ambiguous_vdb(
     matches: &BTreeSet<Cpn>,
     template: &DepAtom,
     vdb: &VdbIndex,
+    updates: &RepoUpdates,
 ) -> TargetError {
     let mut lines = Vec::with_capacity(matches.len());
     for cpn in matches {
-        let desc = best_vdb_description(vdb, cpn);
+        let desc = best_vdb_description(vdb, updates, cpn);
         lines.push(format_candidate_line(cpn, true, desc.as_deref()));
     }
     let first = matches.iter().next().unwrap();
@@ -381,12 +411,23 @@ fn best_solver_description(data: &SolverData, cpn: &Cpn) -> Option<String> {
         .filter(|p| !p.description.trim().is_empty())
         .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
         .map(|p| one_line_desc(&p.description));
-    repo_desc.or_else(|| best_vdb_description(&data.vdb, cpn))
+    repo_desc.or_else(|| best_vdb_description(&data.vdb, &data.config.updates, cpn))
 }
 
-fn best_vdb_description(vdb: &VdbIndex, cpn: &Cpn) -> Option<String> {
-    vdb.get(cpn)
-        .filter(|p| !p.description.trim().is_empty())
+fn best_vdb_description(vdb: &VdbIndex, updates: &RepoUpdates, cpn: &Cpn) -> Option<String> {
+    if updates.is_empty() {
+        return vdb
+            .get(cpn)
+            .filter(|p| !p.description.trim().is_empty())
+            .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
+            .map(|p| one_line_desc(&p.description));
+    }
+    vdb.packages
+        .iter()
+        .filter(|p| {
+            (p.cpn == *cpn || updates.rewrite_cpn(&p.cpn) == *cpn)
+                && !p.description.trim().is_empty()
+        })
         .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
         .map(|p| one_line_desc(&p.description))
 }

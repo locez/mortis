@@ -8,13 +8,14 @@ use mortis_pms::{Cpn, Cpv, Slot};
 use mortis_store::use_eval::{EffectiveUse, PkgMeta};
 use resolvo::{Candidates, DenseIndex, HintDependenciesAvailable, NameId, SolvableId, StringId};
 
+use super::exclude::chost_matches_pattern;
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, NameKey, SolvableEntry};
 use crate::model::{
     DepClass, ExclusionTag, GroundedAtom, deps_changed_vs_ebuild, eval_token_expr,
     reinstall_for_flags,
 };
-use crate::updates::effective_vdb_cpv_slot;
+use crate::updates::{effective_binpkg_cpv_slot, effective_vdb_cpv_slot};
 
 impl CandidateMeta {
     /// Returns `Some(repo)` when this candidate has a non-empty repository name.
@@ -46,21 +47,23 @@ impl<'a> PortageProvider<'a> {
         cpn: &Cpn,
         slot: Option<&'s str>,
     ) -> impl Iterator<Item = (usize, Rc<CandidateMeta>)> + use<'s, 'a> {
-        self.binpkgs_enabled()
-            .then(|| self.data.binpkgs.by_cpn.get(cpn))
-            .flatten()
-            .into_iter()
-            .flat_map(|idxs| idxs.iter().copied())
-            .filter_map(move |bi| {
-                let p = &self.data.binpkgs.packages[bi];
-                if slot.is_some_and(|s| p.slot.slot != s)
-                    || (p.is_remote && !self.remote_binpkgs_enabled())
-                {
-                    return None;
-                }
-                let m = self.cached_binpkg_meta(bi);
-                m.excluded.is_none().then_some((bi, m))
-            })
+        let idxs: &[usize] = if self.binpkgs_enabled() {
+            self.binpkg_indices_for_cpn(cpn)
+        } else {
+            &[]
+        };
+        idxs.iter().copied().filter_map(move |bi| {
+            let p = &self.data.binpkgs.packages[bi];
+            if p.is_remote && !self.remote_binpkgs_enabled() {
+                return None;
+            }
+            let (_, eff_slot) = effective_binpkg_cpv_slot(&self.data.config.updates, p);
+            if slot.is_some_and(|s| eff_slot.slot != s) {
+                return None;
+            }
+            let m = self.cached_binpkg_meta(bi);
+            m.excluded.is_none().then_some((bi, m))
+        })
     }
 
     /// Iterates `(repo_idx, meta)` for visible source ebuilds of `cpn`
@@ -323,11 +326,71 @@ impl<'a> PortageProvider<'a> {
         cm
     }
 
+    /// Portage `_equiv_ebuild_visible` parity under `-k`/`-g` (`!usepkgonly`):
+    /// rejects binpkgs whose equivalent repo ebuild is masked/unkeyworded/
+    /// unlicensed/banned, or whose version was treecleaned while the repo
+    /// still provides visible ebuilds for `eff_cpn`.
+    fn equiv_ebuild_exclusion(
+        &self,
+        eff_cpv: &Cpv,
+        eff_cpn: &Cpn,
+        binpkg_repo: Option<&str>,
+    ) -> Option<ExclusionTag> {
+        let repo_idxs = self.data.repos.by_cpn.get(eff_cpn)?;
+        let is_vis = |ri: usize| {
+            !matches!(
+                self.cached_repo_meta(ri).excluded,
+                Some(
+                    ExclusionTag::Masked { .. }
+                        | ExclusionTag::Keyword { .. }
+                        | ExclusionTag::License { .. }
+                        | ExclusionTag::InvalidMetadata { .. }
+                        | ExclusionTag::CliExclude { .. }
+                )
+            )
+        };
+        if let Some(repo) = binpkg_repo
+            && let Some(&ri) = repo_idxs.iter().find(|&&ri| {
+                let p = &self.data.repos.packages[ri];
+                p.cpv == *eff_cpv && p.repo == repo
+            })
+        {
+            return (!is_vis(ri))
+                .then(|| self.cached_repo_meta(ri).excluded.clone())
+                .flatten();
+        }
+        let mut exact_excl: Option<ExclusionTag> = None;
+        let mut found_exact = false;
+        for &ri in repo_idxs {
+            if self.data.repos.packages[ri].cpv == *eff_cpv {
+                found_exact = true;
+                if is_vis(ri) {
+                    return None;
+                }
+                if exact_excl.is_none() {
+                    exact_excl = self.cached_repo_meta(ri).excluded.clone();
+                }
+            }
+        }
+        if found_exact {
+            return exact_excl;
+        }
+        repo_idxs
+            .iter()
+            .copied()
+            .any(is_vis)
+            .then(|| ExclusionTag::BinpkgExcluded {
+                reason: "equivalent ebuild is not available in repository".to_owned(),
+            })
+    }
+
     pub(crate) fn cached_binpkg_meta(&self, binpkg_idx: usize) -> Rc<CandidateMeta> {
         if let Some(m) = self.state.borrow().binpkg_meta_cache.get(&binpkg_idx) {
             return Rc::clone(m);
         }
         let pkg = &self.data.binpkgs.packages[binpkg_idx];
+        let (eff_cpv, eff_slot) = effective_binpkg_cpv_slot(&self.data.config.updates, pkg);
+        let eff_cpn = eff_cpv.cpn();
         let explicit: BTreeSet<String> = pkg.iuse.iter().map(|e| e.flag.clone()).collect();
         let mut raw_eff = pkg.iuse_effective.clone().unwrap_or_else(|| {
             let mut s = explicit.clone();
@@ -346,17 +409,17 @@ impl<'a> PortageProvider<'a> {
             .collect();
         let norm_iuse = self.normalize_iuse(&explicit);
 
-        let meta = PkgMeta::from(pkg);
+        let mut meta = PkgMeta::from(pkg);
+        meta.cpv = &eff_cpv;
+        meta.slot = &eff_slot;
+        let binpkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         let check_changed_deps = self.binpkg_changed_deps_enabled();
         let live_ebuild = (!self.request.usepkgonly || check_changed_deps)
             .then(|| {
                 self.data
                     .repos
-                    .find(
-                        &pkg.cpv,
-                        (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
-                    )
-                    .or_else(|| self.data.repos.find(&pkg.cpv, None))
+                    .find(&eff_cpv, binpkg_repo)
+                    .or_else(|| self.data.repos.find(&eff_cpv, None))
             })
             .flatten();
         // Portage `depgraph.py:8305-8316`: under `--usepkgonly`, `porttree` is
@@ -386,21 +449,59 @@ impl<'a> PortageProvider<'a> {
         );
         let binpkg_use_mismatch = use_diff.len();
 
-        let binpkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         let is_live = eval_token_expr(&pkg.properties, &enabled).contains("live");
+        let kw_check = if pkg.keywords.is_empty()
+            && let Some(eb) = live_ebuild
+        {
+            self.evaluator.check_keywords(&PkgMeta::from(eb))
+        } else {
+            self.evaluator.check_keywords(&meta)
+        };
         let excluded = if let Some(tag) = self.check_eapi_exclusion(&pkg.eapi, binpkg_repo) {
             Some(tag)
-        } else if let Some(tag) = self.filters.check_binpkg_exclusion(
-            &pkg.cpv,
-            &pkg.slot,
-            binpkg_repo,
-            pkg.is_remote,
-            is_live,
-        ) {
+        } else if let Some(tag) = self
+            .filters
+            .check_binpkg_exclusion(&eff_cpv, &eff_slot, binpkg_repo, pkg.is_remote, is_live)
+            .or_else(|| {
+                self.filters.check_binpkg_exclusion(
+                    &pkg.cpv,
+                    &pkg.slot,
+                    binpkg_repo,
+                    pkg.is_remote,
+                    is_live,
+                )
+            })
+        {
             Some(tag)
+        } else if !self.accept_chosts.is_empty()
+            && let Some(chost) = pkg
+                .chost
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !self
+                .accept_chosts
+                .iter()
+                .any(|pat| chost_matches_pattern(chost, pat))
+        {
+            Some(ExclusionTag::ChostMismatch {
+                chost: chost.to_owned(),
+                accepted: self.accept_chosts.join(" "),
+            })
+        } else if !self.request.usepkgonly
+            && self.request.changed_slot
+            && let Some(eb) = live_ebuild
+            && eb.slot != eff_slot
+        {
+            Some(ExclusionTag::BinpkgExcluded {
+                reason: format!(
+                    "binpkg slot {} differs from ebuild slot {} under --changed-slot",
+                    eff_slot, eb.slot
+                ),
+            })
         } else if let Some(mask) = self.evaluator.check_mask(&meta) {
             Some(ExclusionTag::Masked { atom: mask.atom })
-        } else if let Err(kw) = self.evaluator.check_keywords(&meta) {
+        } else if let Err(kw) = kw_check {
             Some(ExclusionTag::Keyword {
                 missing: kw.missing_keywords,
             })
@@ -408,6 +509,10 @@ impl<'a> PortageProvider<'a> {
             Some(ExclusionTag::License {
                 missing: lic.missing_licenses,
             })
+        } else if !self.request.usepkgonly
+            && let Some(tag) = self.equiv_ebuild_exclusion(&eff_cpv, &eff_cpn, binpkg_repo)
+        {
+            Some(tag)
         } else if self.should_check_binpkg_use() && !use_diff.is_empty() {
             Some(ExclusionTag::BinpkgUseMismatch { flags: use_diff })
         } else if check_changed_deps
@@ -425,8 +530,8 @@ impl<'a> PortageProvider<'a> {
             .unwrap_or(if pkg.is_remote { 0 } else { 100 });
 
         let cm = Rc::new(CandidateMeta {
-            cpv: pkg.cpv.clone(),
-            slot: pkg.slot.clone(),
+            cpv: eff_cpv,
+            slot: eff_slot,
             repo: pkg.repo.clone(),
             eff_use: EffectiveUse {
                 enabled,
@@ -473,6 +578,7 @@ impl<'a> PortageProvider<'a> {
                 ],
                 enabled,
                 &self.libc_cpns,
+                &self.data.config.updates,
             )
         } else {
             deps_changed_vs_ebuild(
@@ -483,6 +589,7 @@ impl<'a> PortageProvider<'a> {
                 ],
                 enabled,
                 &self.libc_cpns,
+                &self.data.config.updates,
             )
         }
     }
@@ -549,12 +656,14 @@ impl<'a> PortageProvider<'a> {
             vdb_info = Some((sid, vdb_idx, meta));
         }
 
-        if self.binpkgs_enabled()
-            && let Some(idxs) = self.data.binpkgs.by_cpn.get(cpn)
-        {
-            for &binpkg_idx in idxs {
+        if self.binpkgs_enabled() {
+            for &binpkg_idx in self.binpkg_indices_for_cpn(cpn) {
                 let pkg = &self.data.binpkgs.packages[binpkg_idx];
-                if pkg.slot.slot != slot || (pkg.is_remote && !self.remote_binpkgs_enabled()) {
+                if pkg.is_remote && !self.remote_binpkgs_enabled() {
+                    continue;
+                }
+                let (_, eff_slot) = effective_binpkg_cpv_slot(&self.data.config.updates, pkg);
+                if eff_slot.slot != slot {
                     continue;
                 }
                 let meta = self.cached_binpkg_meta(binpkg_idx);
@@ -674,6 +783,7 @@ impl<'a> PortageProvider<'a> {
                     slot_rebuild = true;
                 }
 
+                let can_rebuild = top_meta.cpv.version >= vdb_meta.cpv.version;
                 let higher_ver = want_check
                     && self.request.update
                     && top_meta.cpv.version > vdb_meta.cpv.version;
@@ -681,12 +791,12 @@ impl<'a> PortageProvider<'a> {
                     && self.rebuilt_binaries_enabled()
                     && !self.request.noreplace
                     && top_meta.is_binpkg
-                    && top_meta.cpv.version >= vdb_meta.cpv.version
+                    && can_rebuild
                     && top_meta.build_time != 0
                     && top_meta.build_time != vdb_meta.build_time;
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
 
-                if use_rebuild || slot_rebuild {
+                if (use_rebuild || slot_rebuild) && can_rebuild {
                     vdb_meta.same_ver_rebuild_preferred = true;
                     vdb_meta.upgrade_ver_preferred = higher_ver;
                     Some(*top_sid)
@@ -697,7 +807,7 @@ impl<'a> PortageProvider<'a> {
                 } else if rebuilt_binpkg {
                     vdb_meta.rebuilt_binpkg_preferred = true;
                     Some(*top_sid)
-                } else if stale_subslot {
+                } else if stale_subslot && can_rebuild {
                     vdb_meta.speculative_subslot_rebuild = true;
                     Some(*top_sid)
                 } else {
@@ -757,119 +867,6 @@ impl<'a> PortageProvider<'a> {
                 (b.repo == main).cmp(&(a.repo == main))
             })
             .then_with(|| a.repo.cmp(&b.repo))
-    }
-
-    /// Scores one `AnyOfBranch` by Portage precedence (lower tuple = preferred):
-    /// installed VDB > root target > already unconditionally pulled in merge
-    /// graph > binpkg (when `-k/-g`) > viable > leftmost.
-    pub(super) fn score_any_of_branch(
-        &self,
-        items: &[BranchItem],
-        branch_idx: usize,
-    ) -> (u8, usize) {
-        self.ensure_required_graph_slots();
-
-        let mut all_vdb = true;
-        let mut all_root_targeted = true;
-        let mut all_in_graph = true;
-        let mut all_binpkg = self.binpkgs_enabled();
-        let mut all_viable = true;
-
-        for item in items {
-            match item {
-                BranchItem::Atom(atom) => {
-                    if atom.blocker.is_blocker() {
-                        continue;
-                    }
-                    let vdb_hit = if self.request.empty_tree {
-                        self.has_matching_vdb(atom, true)
-                    } else {
-                        self.has_matching_vdb(atom, false)
-                    };
-                    if !vdb_hit {
-                        all_vdb = false;
-                    }
-                    let b_hit = self
-                        .visible_binpkg_candidates(&atom.cpn, None)
-                        .any(|(_, m)| m.matches_atom(atom));
-                    if all_binpkg && !vdb_hit && !b_hit {
-                        all_binpkg = false;
-                    }
-                    let viable = vdb_hit
-                        || b_hit
-                        || self
-                            .visible_repo_candidates(&atom.cpn, None)
-                            .any(|(_, m)| m.matches_atom(atom));
-                    if !viable {
-                        all_viable = false;
-                    }
-                    let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
-                    let root_hit = vdb_hit
-                        || (viable
-                            && slots.iter().any(|s| {
-                                self.root_target_slots
-                                    .contains(&(atom.cpn.clone(), s.clone()))
-                            }));
-                    if !root_hit {
-                        all_root_targeted = false;
-                    }
-                    let graph_hit = root_hit || self.matches_required_graph_slot(atom, &slots);
-                    if !graph_hit {
-                        all_in_graph = false;
-                    }
-                }
-                BranchItem::AnyOf(sub_gid) => {
-                    let sub_branches: Vec<(Vec<BranchItem>, usize)> = {
-                        let st = self.state.borrow();
-                        st.arena.any_of_groups[*sub_gid as usize]
-                            .branches
-                            .iter()
-                            .filter_map(|&sid| match &st.arena.solvables[sid.to_index()] {
-                                SolvableEntry::AnyOfBranch {
-                                    items, branch_idx, ..
-                                } => Some((items.clone(), *branch_idx)),
-                                _ => None,
-                            })
-                            .collect()
-                    };
-                    let best_tier = sub_branches
-                        .iter()
-                        .map(|(it, bi)| self.score_any_of_branch(it, *bi).0)
-                        .min()
-                        .unwrap_or(5);
-                    if best_tier > 0 {
-                        all_vdb = false;
-                    }
-                    if best_tier > 1 {
-                        all_root_targeted = false;
-                    }
-                    if best_tier > 2 {
-                        all_in_graph = false;
-                    }
-                    if best_tier > 3 {
-                        all_binpkg = false;
-                    }
-                    if best_tier > 4 {
-                        all_viable = false;
-                    }
-                }
-            }
-        }
-
-        let tier = if all_vdb {
-            0
-        } else if all_root_targeted {
-            1
-        } else if all_in_graph {
-            2
-        } else if all_binpkg {
-            3
-        } else if all_viable {
-            4
-        } else {
-            5
-        };
-        (tier, branch_idx)
     }
 
     /// Returns the highest-version non-excluded candidate CPV matching `atom`

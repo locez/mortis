@@ -146,7 +146,7 @@ pub(crate) fn why_with_expander(
         ));
     }
 
-    let atom = match resolve_vdb_target(vdb, trimmed, "target") {
+    let atom = match resolve_vdb_target(vdb, &config.updates, trimmed, "target") {
         VdbTargetResult::Atom(atom) => rewrite_dep_atom(&config.updates, &atom),
         VdbTargetResult::NotInstalled { suggestion } => {
             let msg = match suggestion {

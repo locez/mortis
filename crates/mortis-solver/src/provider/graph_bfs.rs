@@ -7,8 +7,10 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use mortis_pms::{Cpn, SlotDep, parse_dep_expr};
+use resolvo::DenseIndex;
 
 use super::{CandidateMeta, PortageProvider};
+use crate::intern::{BranchItem, SolvableEntry};
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::updates::rewrite_dep_expr;
 
@@ -38,6 +40,119 @@ impl BfsCandidate {
 }
 
 impl PortageProvider<'_> {
+    /// Scores one `AnyOfBranch` by Portage precedence (lower tuple = preferred):
+    /// installed VDB > root target > already unconditionally pulled in merge
+    /// graph > binpkg (when `-k/-g`) > viable > leftmost.
+    pub(super) fn score_any_of_branch(
+        &self,
+        items: &[BranchItem],
+        branch_idx: usize,
+    ) -> (u8, usize) {
+        self.ensure_required_graph_slots();
+
+        let mut all_vdb = true;
+        let mut all_root_targeted = true;
+        let mut all_in_graph = true;
+        let mut all_binpkg = self.binpkgs_enabled();
+        let mut all_viable = true;
+
+        for item in items {
+            match item {
+                BranchItem::Atom(atom) => {
+                    if atom.blocker.is_blocker() {
+                        continue;
+                    }
+                    let vdb_hit = if self.request.empty_tree {
+                        self.has_matching_vdb(atom, true)
+                    } else {
+                        self.has_matching_vdb(atom, false)
+                    };
+                    if !vdb_hit {
+                        all_vdb = false;
+                    }
+                    let b_hit = self
+                        .visible_binpkg_candidates(&atom.cpn, None)
+                        .any(|(_, m)| m.matches_atom(atom));
+                    if all_binpkg && !vdb_hit && !b_hit {
+                        all_binpkg = false;
+                    }
+                    let viable = vdb_hit
+                        || b_hit
+                        || self
+                            .visible_repo_candidates(&atom.cpn, None)
+                            .any(|(_, m)| m.matches_atom(atom));
+                    if !viable {
+                        all_viable = false;
+                    }
+                    let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+                    let root_hit = vdb_hit
+                        || (viable
+                            && slots.iter().any(|s| {
+                                self.root_target_slots
+                                    .contains(&(atom.cpn.clone(), s.clone()))
+                            }));
+                    if !root_hit {
+                        all_root_targeted = false;
+                    }
+                    let graph_hit = root_hit || self.matches_required_graph_slot(atom, &slots);
+                    if !graph_hit {
+                        all_in_graph = false;
+                    }
+                }
+                BranchItem::AnyOf(sub_gid) => {
+                    let sub_branches: Vec<(Vec<BranchItem>, usize)> = {
+                        let st = self.state.borrow();
+                        st.arena.any_of_groups[*sub_gid as usize]
+                            .branches
+                            .iter()
+                            .filter_map(|&sid| match &st.arena.solvables[sid.to_index()] {
+                                SolvableEntry::AnyOfBranch {
+                                    items, branch_idx, ..
+                                } => Some((items.clone(), *branch_idx)),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    let best_tier = sub_branches
+                        .iter()
+                        .map(|(it, bi)| self.score_any_of_branch(it, *bi).0)
+                        .min()
+                        .unwrap_or(5);
+                    if best_tier > 0 {
+                        all_vdb = false;
+                    }
+                    if best_tier > 1 {
+                        all_root_targeted = false;
+                    }
+                    if best_tier > 2 {
+                        all_in_graph = false;
+                    }
+                    if best_tier > 3 {
+                        all_binpkg = false;
+                    }
+                    if best_tier > 4 {
+                        all_viable = false;
+                    }
+                }
+            }
+        }
+
+        let tier = if all_vdb {
+            0
+        } else if all_root_targeted {
+            1
+        } else if all_in_graph {
+            2
+        } else if all_binpkg {
+            3
+        } else if all_viable {
+            4
+        } else {
+            5
+        };
+        (tier, branch_idx)
+    }
+
     /// Lazily computes the set of `(Cpn, Slot)` pairs unconditionally pulled
     /// into the merge graph from `root_target_slots` (following non-`AnyOf`
     /// edges of each preferred candidate), mapped to that slot's preferred
@@ -225,7 +340,12 @@ impl PortageProvider<'_> {
                     pkg.rdepend.as_str(),
                     pkg.pdepend.as_str(),
                 ] {
-                    parse_unconditional_atoms_into(raw, &meta.eff_use.enabled, None, out);
+                    parse_unconditional_atoms_into(
+                        raw,
+                        &meta.eff_use.enabled,
+                        Some(&self.data.config.updates),
+                        out,
+                    );
                 }
             }
             BfsCandidate::Ebuild { repo_idx, meta } => {

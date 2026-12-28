@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep};
 use mortis_store::config::{RepoUpdates, UpdateEntry};
+use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 /// Applies chronological `move` and `slotmove` directives from `updates` to `atom`.
@@ -25,22 +26,14 @@ pub(crate) fn rewrite_dep_atom(updates: &RepoUpdates, atom: &DepAtom) -> DepAtom
                 old_slot,
                 new_slot,
             } => {
-                if cur.cpn != move_atom.cpn {
+                // Match Portage `portage/update.py:update_dbentry`: skip versioned
+                // `slotmove` atoms when rewriting dependency strings, since version
+                // ranges on dep atoms cannot be matched soundly as concrete CPVs.
+                if cur.cpn != move_atom.cpn || move_atom.op.is_some() || move_atom.version.is_some()
+                {
                     continue;
                 }
-                let ver_ok = if move_atom.op.is_none() {
-                    true
-                } else if let Some(ver) = &cur.version {
-                    let cpv = Cpv {
-                        category: cur.cpn.category.clone(),
-                        package: cur.cpn.package.clone(),
-                        version: ver.clone(),
-                    };
-                    move_atom.matches_cpv(&cpv)
-                } else {
-                    false
-                };
-                if ver_ok && let Some(sd) = &cur.slot {
+                if let Some(sd) = &cur.slot {
                     cur.slot = Some(rewrite_slot_dep(sd, old_slot, new_slot));
                 }
             }
@@ -52,7 +45,14 @@ pub(crate) fn rewrite_dep_atom(updates: &RepoUpdates, atom: &DepAtom) -> DepAtom
 fn rewrite_slot_dep(sd: &SlotDep, old_slot: &Slot, new_slot: &Slot) -> SlotDep {
     let apply_sub = |cur_ss: &str| -> String {
         if old_slot.subslot.is_none() && new_slot.subslot.is_none() {
-            cur_ss.to_owned()
+            // Match Portage `update_dbentry`: implicit sub-slot equal to the
+            // old main slot moves along with it (`:0/0=` -> `:1/1=`), while a
+            // distinct explicit sub-slot (`:0/75=`) is preserved (`:1/75=`).
+            if cur_ss == old_slot.slot {
+                new_slot.slot.clone()
+            } else {
+                cur_ss.to_owned()
+            }
         } else {
             new_slot.effective_subslot().to_owned()
         }
@@ -115,6 +115,47 @@ pub(crate) fn effective_vdb_cpv_slot(updates: &RepoUpdates, vdb: &VdbPkg) -> (Cp
             updates.rewrite_cpv(&vdb.cpv),
             updates.rewrite_slot(&vdb.cpv, &vdb.slot),
         )
+    }
+}
+
+/// Returns the post-`updates` effective `(Cpv, Slot)` for a binary package.
+pub(crate) fn effective_binpkg_cpv_slot(updates: &RepoUpdates, pkg: &BinpkgEntry) -> (Cpv, Slot) {
+    if updates.is_empty() {
+        (pkg.cpv.clone(), pkg.slot.clone())
+    } else {
+        (
+            updates.rewrite_cpv(&pkg.cpv),
+            updates.rewrite_slot(&pkg.cpv, &pkg.slot),
+        )
+    }
+}
+
+/// Builds a `Cpn -> Vec<binpkg_idx>` map keyed by post-`updates` CPN when
+/// `updates` is non-empty; returns `None` when `updates` is empty.
+pub(crate) fn build_effective_binpkg_index(
+    updates: &RepoUpdates,
+    binpkgs: &BinpkgIndex,
+) -> Option<HashMap<Cpn, Vec<usize>>> {
+    if updates.is_empty() {
+        return None;
+    }
+    let mut map: HashMap<Cpn, Vec<usize>> = HashMap::with_capacity(binpkgs.by_cpn.len());
+    for (idx, pkg) in binpkgs.packages.iter().enumerate() {
+        let eff_cpn = updates.rewrite_cpn(&pkg.cpn);
+        map.entry(eff_cpn).or_default().push(idx);
+    }
+    Some(map)
+}
+
+/// Returns the binary package indices matching effective `cpn`.
+pub(crate) fn binpkg_indices_for_effective_cpn<'a>(
+    binpkgs: &'a BinpkgIndex,
+    effective_by_cpn: Option<&'a HashMap<Cpn, Vec<usize>>>,
+    cpn: &Cpn,
+) -> &'a [usize] {
+    match effective_by_cpn {
+        Some(map) => map.get(cpn).map(Vec::as_slice).unwrap_or(&[]),
+        None => binpkgs.by_cpn.get(cpn).map(Vec::as_slice).unwrap_or(&[]),
     }
 }
 

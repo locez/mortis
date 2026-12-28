@@ -638,7 +638,6 @@ fn eval_variable_set(
                     .any(|inc| dep_atom_matches_dep_atom(inc, dep))
                 {
                     matched = true;
-                    break;
                 }
             }
             if matched && let Some(atom) = vdb_slot_atom(config, pkg) {

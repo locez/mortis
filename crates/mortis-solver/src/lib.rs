@@ -18,6 +18,7 @@ mod conflict;
 mod dag;
 mod depclean;
 mod depclean_dynamic;
+mod depclean_libs;
 mod deps_tree;
 mod diagnostics;
 mod fetch_bridge;

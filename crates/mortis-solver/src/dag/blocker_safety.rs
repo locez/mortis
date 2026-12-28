@@ -7,17 +7,20 @@
 use std::collections::{BTreeSet, HashMap};
 
 use mortis_plan::{BlockerKind, ConflictReason, ConflictReport};
-use mortis_pms::{Cpn, parse_dep_expr};
+use mortis_pms::{Cpn, Cpv, Slot, parse_dep_expr};
+use resolvo::SolvableId;
 
 use super::{ActionNode, vdb_effective_iuse};
+use crate::intern::SolvableEntry;
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
-use crate::provider::PortageProvider;
+use crate::provider::{CandidateMeta, PortageProvider};
 use crate::updates::{effective_vdb_cpv_slot, rewrite_dep_expr};
 
 /// Defense-in-depth safety gate before emitting `ActionKind::Uninstall` for an
 /// unreplaced installed VDB package:
 /// 1. Refuses to auto-uninstall any package in `@system`, `@profile`,
-///    `@world_sets`, or `@selected` (`@world`).
+///    `@world_sets`, or `@selected` (`@world`) unless another surviving or
+///    planned slot satisfies every matching protected atom.
 /// 2. Refuses to auto-uninstall any package matched by a hard (`!!`) blocker.
 pub(super) fn validate_blocker_uninstall(
     provider: &PortageProvider<'_>,
@@ -25,9 +28,51 @@ pub(super) fn validate_blocker_uninstall(
     owner_cpv: &str,
     atom: &GroundedAtom,
     bkind: BlockerKind,
+    solved_by_slot: &HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)>,
+    uninstall_by_vdb: &HashMap<usize, usize>,
 ) -> Result<(), Box<ConflictReport>> {
-    let vdb = &provider.data().vdb.packages[vdb_idx];
-    if let Some(set_label) = provider.vdb_protected_set_label(vdb_idx) {
+    let data = provider.data();
+    let updates = &data.config.updates;
+    let vdb = &data.vdb.packages[vdb_idx];
+    let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, vdb);
+    let eff_cpn = eff_cpv.cpn();
+
+    let mut survivors: Vec<(Cpv, Slot, Option<String>)> = Vec::new();
+    for ((cpn, slot), (_, _, meta)) in solved_by_slot {
+        if *cpn == eff_cpn && *slot != eff_slot.slot {
+            survivors.push((
+                meta.cpv.clone(),
+                meta.slot.clone(),
+                meta.repo_opt().map(str::to_owned),
+            ));
+        }
+    }
+    for &other_vi in provider.vdb_indices_for_cpn(&eff_cpn) {
+        if other_vi == vdb_idx || uninstall_by_vdb.contains_key(&other_vi) {
+            continue;
+        }
+        let other = &data.vdb.packages[other_vi];
+        let (ocpv, oslot) = effective_vdb_cpv_slot(updates, other);
+        if oslot.slot == eff_slot.slot
+            || solved_by_slot.contains_key(&(ocpv.cpn(), oslot.slot.clone()))
+        {
+            continue;
+        }
+        let other_iuse = vdb_effective_iuse(provider, other);
+        let orepo = (!other.repo.is_empty()).then_some(other.repo.as_str());
+        if atom.matches_full(&ocpv, &oslot, orepo, &other_iuse, &other.use_enabled) {
+            continue;
+        }
+        survivors.push((ocpv, oslot, orepo.map(str::to_owned)));
+    }
+
+    let protected_label = provider.world().protected_set_label_unless_superseded(
+        &eff_cpv,
+        &eff_slot,
+        (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+        survivors.iter().map(|(c, s, r)| (c, s, r.as_deref())),
+    );
+    if let Some(set_label) = protected_label {
         return Err(Box::new(ConflictReport {
             reason: ConflictReason::Blocker,
             summary: format!(

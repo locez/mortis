@@ -303,6 +303,7 @@ pub fn local_binpkg_entry(cpv: &str, slot: &str, path: PathBuf) -> BinpkgEntry {
         binhost: None,
         is_remote: false,
         verify_signature: None,
+        chost: None,
         repo: "gentoo".into(),
         eapi: "8".into(),
         keywords: parse_keywords("amd64").unwrap(),

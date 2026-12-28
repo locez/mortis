@@ -12,7 +12,9 @@ use crate::depclean_dynamic::substitute_live_pkg_deps;
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::target::{TargetError, resolve_solver_target};
-use crate::updates::{rewrite_dep_atom, rewrite_dep_expr};
+use crate::updates::{
+    effective_binpkg_cpv_slot, effective_vdb_cpv_slot, rewrite_dep_atom, rewrite_dep_expr,
+};
 
 impl PortageProvider<'_> {
     pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, TargetError> {
@@ -45,11 +47,14 @@ impl PortageProvider<'_> {
             .filter(|s| {
                 self.data.repos.get(&atom.cpn).any(|p| {
                     p.slot.slot == **s && atom.matches_pkg(&p.cpv, Some(&p.slot), Some(&p.repo))
-                }) || self.data.binpkgs.get(&atom.cpn).any(|p| {
-                    p.slot.slot == **s
+                }) || self.binpkg_indices_for_cpn(&atom.cpn).iter().any(|&bi| {
+                    let p = &self.data.binpkgs.packages[bi];
+                    let (eff_cpv, eff_slot) =
+                        effective_binpkg_cpv_slot(&self.data.config.updates, p);
+                    eff_slot.slot == **s
                         && atom.matches_pkg(
-                            &p.cpv,
-                            Some(&p.slot),
+                            &eff_cpv,
+                            Some(&eff_slot),
                             (!p.repo.is_empty()).then_some(p.repo.as_str()),
                         )
                 }) || self.vdb_indices_for_cpn(&atom.cpn).iter().any(|&vi| {
@@ -145,13 +150,12 @@ impl PortageProvider<'_> {
                     .get(cpn)
                     .filter(|p| p.slot.slot == slot)
                     .map(|p| p.cpv.version.clone())
-                    .chain(
-                        self.data
-                            .binpkgs
-                            .get(cpn)
-                            .filter(|p| p.slot.slot == slot)
-                            .map(|p| p.cpv.version.clone()),
-                    )
+                    .chain(self.binpkg_indices_for_cpn(cpn).iter().filter_map(|&bi| {
+                        let p = &self.data.binpkgs.packages[bi];
+                        let (eff_cpv, eff_slot) =
+                            effective_binpkg_cpv_slot(&self.data.config.updates, p);
+                        (eff_slot.slot == slot).then_some(eff_cpv.version)
+                    }))
                     .chain(vdb_ver)
                     .max();
                 let is_superseded = superseded_slots.contains(&slot);
@@ -193,13 +197,16 @@ impl PortageProvider<'_> {
     }
 
     /// Encodes a positive root target atom (`@world`/`@system`/`@profile`/CLI):
-    /// for unslotted atoms under `-u`/`-e`/`-N`/`-U`/`--changed-slot`, ensures
-    /// EVERY installed matching slot is upgraded/rebuilt (and remaps any
-    /// `--changed-slot` main-slot upgrade cleanly to its target slot).
+    /// for unslotted atoms under `-u`/`-e`/`-N`/`-U`/`--changed-slot`, keeps
+    /// the true unslotted union as the hard requirement (allowing newer slots
+    /// like `gcc:15` to be installed) while registering each active installed
+    /// slot as a soft requirement so all unblocked installed slots upgrade
+    /// without hard-pinning obsolete or soft-blocked slots.
     pub(super) fn encode_root_positive_atom(
         &self,
         atom: &GroundedAtom,
         reqs: &mut Vec<ConditionalRequirement>,
+        soft_reqs: &mut Vec<SolvableId>,
     ) {
         let multi_slot_mode = self.request.update
             || self.request.empty_tree
@@ -236,18 +243,7 @@ impl PortageProvider<'_> {
                 }
             }
 
-            if self.request.empty_tree && target_slots.len() > 1 {
-                let rebuildable: Vec<String> = target_slots
-                    .iter()
-                    .filter(|s| self.slot_has_visible_match(&atom.cpn, s, atom))
-                    .cloned()
-                    .collect();
-                if !rebuildable.is_empty() {
-                    target_slots = rebuildable;
-                }
-            }
-
-            if (installed_match_count > 1 || remapped_any) && !target_slots.is_empty() {
+            if remapped_any && installed_match_count <= 1 && !target_slots.is_empty() {
                 let mut st = self.state.borrow_mut();
                 for s in target_slots {
                     let name = st.arena.intern_pkg_slot(atom.cpn.clone(), s);
@@ -256,6 +252,31 @@ impl PortageProvider<'_> {
                         atom: atom.clone(),
                     });
                     reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
+                }
+                return;
+            }
+
+            if installed_match_count > 1 && !target_slots.is_empty() {
+                // Hard requirement: at least one matching slot (ranked with
+                // newest visible slot first under `-u`, e.g. `gcc:15`).
+                let hard_req = self.encode_positive_atom(atom);
+                reqs.push(ConditionalRequirement::from(hard_req));
+
+                // Soft requirements: upgrade/rebuild every unblocked installed
+                // slot without hard-pinning obsolete/blocked slots.
+                let mut st = self.state.borrow_mut();
+                for s in target_slots {
+                    let mut slot_atom = atom.clone();
+                    slot_atom.slot = Some(SlotDep::Exact(s, None));
+                    let label = slot_atom.to_string();
+                    let (gid, _) = st.arena.alloc_any_of(
+                        None,
+                        vec![(vec![BranchItem::Atom(Box::new(slot_atom))], label)],
+                    );
+                    if let Some(&branch_sid) = st.arena.any_of_groups[gid as usize].branches.first()
+                    {
+                        soft_reqs.push(branch_sid);
+                    }
                 }
                 return;
             }
@@ -378,7 +399,9 @@ impl PortageProvider<'_> {
             {
                 continue;
             }
-            let reason = if let Some(set_label) = self.vdb_protected_set_label(vdb_idx) {
+            let reason = if let Some(set_label) =
+                self.vdb_protected_set_label_for_blocker(vdb_idx, atom, owner_meta)
+            {
                 format!("protected by {set_label}")
             } else if atom.blocker == Blocker::Hard {
                 "hard blocker cannot auto-uninstall".to_owned()
@@ -427,7 +450,9 @@ impl PortageProvider<'_> {
             if !owner_meta.matches_atom(&rev.atom) {
                 continue;
             }
-            let reason = if let Some(set_label) = self.vdb_protected_set_label(rev.vdb_idx) {
+            let reason = if let Some(set_label) =
+                self.vdb_protected_set_label_for_blocker(rev.vdb_idx, &rev.atom, Some(owner_meta))
+            {
                 format!("protected by {set_label}")
             } else if rev.atom.blocker == Blocker::Hard {
                 "hard blocker cannot auto-uninstall".to_owned()
@@ -661,8 +686,49 @@ impl PortageProvider<'_> {
         if built.is_empty() {
             return None;
         }
-        let (_, name) = self.state.borrow_mut().arena.alloc_any_of(owner_sid, built);
+        let (_, name) = self
+            .state
+            .borrow_mut()
+            .arena
+            .alloc_any_of(Some(owner_sid), built);
         Some(name)
+    }
+
+    /// Like [`Self::vdb_protected_set_label`], but exempts an obsolete slot of
+    /// an unslotted `@world`/`@system` entry when another unblocked installed
+    /// slot (or `owner_meta` itself) already satisfies every matching protected
+    /// atom.
+    fn vdb_protected_set_label_for_blocker(
+        &self,
+        vdb_idx: usize,
+        blocker_atom: &GroundedAtom,
+        owner_meta: Option<&CandidateMeta>,
+    ) -> Option<String> {
+        let m = self.cached_vdb_meta(vdb_idx);
+        let eff_cpn = m.cpv.cpn();
+        let mut others: Vec<std::rc::Rc<CandidateMeta>> = Vec::new();
+        for &other_vi in self.vdb_indices_for_cpn(&eff_cpn) {
+            if other_vi == vdb_idx {
+                continue;
+            }
+            let om = self.cached_vdb_meta(other_vi);
+            if om.slot.slot != m.slot.slot && !om.matches_atom(blocker_atom) {
+                others.push(om);
+            }
+        }
+        let owner_extra = owner_meta.filter(|om| {
+            om.cpv.cpn() == eff_cpn && om.slot.slot != m.slot.slot && !om.matches_atom(blocker_atom)
+        });
+        let iter = others
+            .iter()
+            .map(|om| (&om.cpv, &om.slot, om.repo_opt()))
+            .chain(
+                owner_extra
+                    .into_iter()
+                    .map(|om| (&om.cpv, &om.slot, om.repo_opt())),
+            );
+        self.world
+            .protected_set_label_unless_superseded(&m.cpv, &m.slot, m.repo_opt(), iter)
     }
 
     fn collect_branch_items(
@@ -775,9 +841,10 @@ pub(super) fn collect_vdb_reverse_blockers(
         let has_vdb_bang =
             vdb.rdepend.contains('!') || vdb.idepend.contains('!') || vdb.pdepend.contains('!');
         let live_sub = if dynamic_deps {
+            let (eff_cpv, _) = effective_vdb_cpv_slot(updates, vdb);
             data.repos
                 .find(
-                    &vdb.cpv,
+                    &eff_cpv,
                     (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
                 )
                 .filter(|live| {

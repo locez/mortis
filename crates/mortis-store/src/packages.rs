@@ -73,6 +73,8 @@ pub struct BinpkgEntry {
     /// Tri-state `verify-signature` policy from `binrepos.conf` (`Some(true)` =
     /// required, `Some(false)` = ignore, `None` = unset / if-present).
     pub verify_signature: Option<bool>,
+    /// Target tuple (`CHOST`), inherited from index header or per-package stanza.
+    pub chost: Option<String>,
     /// Source repository (`REPO` / `repository`).
     pub repo: String,
     /// EAPI string.
@@ -319,6 +321,10 @@ fn load_packages_file(
             binhost: binhost.map(str::to_owned),
             is_remote,
             verify_signature,
+            chost: {
+                let c = get("CHOST").trim();
+                (!c.is_empty()).then(|| c.to_owned())
+            },
             repo: raw
                 .get("REPO")
                 .or_else(|| raw.get("repository"))
@@ -614,7 +620,7 @@ mod tests {
 
         fs::write(
             pkgdir.join("Packages"),
-            "VERSION: 0\n\nCPV: app-misc/local-1.0\nSLOT: 0\nEAPI: 8\nBUILD_ID: 2\nSIZE: 100\nSHA1: aa\nUSE: ssl\nIDEPEND: app-misc/tool\n",
+            "VERSION: 0\nCHOST: x86_64-pc-linux-gnu\n\nCPV: app-misc/local-1.0\nSLOT: 0\nEAPI: 8\nBUILD_ID: 2\nSIZE: 100\nSHA1: aa\nUSE: ssl\nIDEPEND: app-misc/tool\n",
         )
         .unwrap();
         // Cached in Portage's var/cache/edb/binhost (even when location is None, i.e. PORTAGE_BINHOST).
@@ -622,7 +628,7 @@ mod tests {
         // Fallback to <location>/Packages when edb/binhost entry is absent.
         fs::write(
             binhost_dir.join("Packages"),
-            "VERSION: 0\n\nCPV: app-misc/fallback-1.0\nSLOT: 0\nSIZE: 50\nSHA1: bb\n",
+            "VERSION: 0\n\nCPV: app-misc/fallback-1.0\nSLOT: 0\nCHOST: x86_64-pc-linux-musl\nSIZE: 50\nSHA1: bb\n",
         )
         .unwrap();
 
@@ -656,6 +662,7 @@ mod tests {
         assert_eq!(local.len(), 1);
         assert!(!local[0].is_remote);
         assert_eq!(local[0].verify_signature, None);
+        assert_eq!(local[0].chost.as_deref(), Some("x86_64-pc-linux-gnu"));
         assert_eq!(local[0].build_id, Some(2));
         assert_eq!(local[0].idepend, "app-misc/tool");
         assert!(local[0].use_enabled.contains("ssl"));
@@ -664,6 +671,7 @@ mod tests {
         assert_eq!(remote.len(), 1);
         assert!(remote[0].is_remote);
         assert_eq!(remote[0].verify_signature, None);
+        assert_eq!(remote[0].chost.as_deref(), Some("x86_64-pc-linux-gnu"));
         assert_eq!(remote[0].binhost.as_deref(), Some("legacy-binhost"));
         assert_eq!(
             remote[0].base_uri.as_deref(),
@@ -674,6 +682,7 @@ mod tests {
         let fb: Vec<_> = idx.get(&"app-misc/fallback".parse().unwrap()).collect();
         assert_eq!(fb.len(), 1);
         assert_eq!(fb[0].verify_signature, Some(true));
+        assert_eq!(fb[0].chost.as_deref(), Some("x86_64-pc-linux-musl"));
         assert_eq!(
             fb[0].base_uri.as_deref(),
             Some("https://fallback.example/x")

@@ -2,6 +2,7 @@
 //! matching Portage 3.0.83 `FakeVartree._apply_dynamic_deps` semantics.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use mortis_pms::{Cpv, SlotDep, parse_dep_expr};
 use mortis_store::cache::{RepoPkg, load_repo_pkgs_for_vdb};
@@ -9,6 +10,7 @@ use mortis_store::config::PortageConfig;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::model::{GroundedExpr, ground_dep_expr};
+use crate::updates::effective_vdb_cpv_slot;
 
 /// Substitutes live repository cache dependency strings (`DEPEND`, `RDEPEND`,
 /// `BDEPEND`, `IDEPEND`, `PDEPEND`) onto matching installed VDB packages while
@@ -27,7 +29,10 @@ pub(crate) fn apply_dynamic_deps<'a>(
     let queries: Vec<(Cpv, String)> = vdb
         .packages
         .iter()
-        .map(|p| (p.cpv.clone(), p.repo.clone()))
+        .map(|p| {
+            let (eff_cpv, _) = effective_vdb_cpv_slot(&config.updates, p);
+            (eff_cpv, p.repo.clone())
+        })
         .collect();
     let live_map = load_repo_pkgs_for_vdb(config, &queries);
     if live_map.is_empty() {
@@ -129,7 +134,21 @@ fn collect_field_built_atoms(raw: &str, vdb_pkg: &VdbPkg) -> Option<Vec<String>>
         return Some(Vec::new());
     }
     let parsed = parse_dep_expr(raw).ok()?;
-    let grounded = ground_dep_expr(&parsed, &vdb_pkg.use_enabled);
+    let enabled: Cow<'_, BTreeSet<String>> = match &vdb_pkg.iuse_effective {
+        Some(eff) => {
+            let explicit: BTreeSet<&str> = vdb_pkg.iuse.iter().map(|e| e.flag.as_str()).collect();
+            Cow::Owned(
+                vdb_pkg
+                    .use_enabled
+                    .iter()
+                    .filter(|f| eff.contains(*f) || explicit.contains(f.as_str()))
+                    .cloned()
+                    .collect(),
+            )
+        }
+        None => Cow::Borrowed(&vdb_pkg.use_enabled),
+    };
+    let grounded = ground_dep_expr(&parsed, &enabled);
     let mut out = Vec::new();
     collect_built_in_exprs(&grounded, &mut out);
     Some(out)

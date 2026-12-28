@@ -204,6 +204,7 @@ impl EcoBuilder {
             restrict: String::new(),
             properties: String::new(),
             defined_phases: Vec::new(),
+            chost: None,
         };
         self.binpkgs.push(pkg);
         BinpkgMut(self.binpkgs.last_mut().unwrap())
@@ -362,6 +363,10 @@ impl VdbMut<'_> {
         self.0.properties = s.into();
         self
     }
+    pub(crate) fn restrict(&mut self, s: &str) -> &mut Self {
+        self.0.restrict = s.into();
+        self
+    }
     pub(crate) fn build_time(&mut self, ts: u64) -> &mut Self {
         self.0.build_time = ts;
         self
@@ -370,6 +375,18 @@ impl VdbMut<'_> {
 
 pub(crate) struct BinpkgMut<'a>(pub(crate) &'a mut BinpkgEntry);
 impl BinpkgMut<'_> {
+    pub(crate) fn slot(&mut self, s: &str) -> &mut Self {
+        self.0.slot = s.parse().unwrap();
+        self
+    }
+    pub(crate) fn keywords(&mut self, kw: &str) -> &mut Self {
+        self.0.keywords = parse_keywords(kw).unwrap();
+        self
+    }
+    pub(crate) fn chost(&mut self, s: &str) -> &mut Self {
+        self.0.chost = Some(s.into());
+        self
+    }
     pub(crate) fn iuse(&mut self, s: &str) -> &mut Self {
         self.0.iuse = parse_iuse(s).unwrap();
         self

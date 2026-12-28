@@ -304,14 +304,15 @@ pub(super) fn inspect_solvable_gaps(
 }
 
 /// Extracts `package.mask` and `ACCEPT_KEYWORDS` gaps for `pkg_meta` into `plan`,
-/// returning `true` if either gap was present.
+/// returning `(has_visibility_gap, unfixable_arch_mask)`.
 fn collect_mask_and_keyword_gaps(
     provider: &PortageProvider<'_>,
     pkg_meta: &PkgMeta<'_>,
     atom_cpv: &str,
     plan: &mut FixPlan,
-) -> bool {
+) -> (bool, bool) {
     let mut found = false;
+    let mut unfixable_arch = false;
     if let Some(mask) = provider.evaluator().check_mask(pkg_meta) {
         found = true;
         plan.fixes.push(PlannedFix {
@@ -327,24 +328,34 @@ fn collect_mask_and_keyword_gaps(
     if let Err(kw) = provider.evaluator().check_keywords(pkg_meta) {
         found = true;
         let host_arch = provider.host_arch();
-        let (tok, is_wildcard) = ExclusionTag::host_keyword_for(&kw.missing_keywords, host_arch);
-        let note = keyword_fix_note(&kw.missing_keywords, host_arch, is_wildcard);
-        plan.fixes.push(PlannedFix {
-            change: ConfigChange::Keyword {
-                atom: atom_cpv.to_owned(),
-                keyword: tok.clone(),
-                reason: Some(note),
-            },
-            target_cpv: Some(pkg_meta.cpv.clone()),
-            is_wildcard_keyword: is_wildcard,
-            summary_subject: Some(format!("{atom_cpv} ({tok})")),
-        });
+        if ExclusionTag::is_explicitly_broken_for_arch(&kw.missing_keywords, host_arch) {
+            unfixable_arch = true;
+            if let Some(arch) = host_arch {
+                plan.extra_hints.push(format!(
+                    "{atom_cpv} explicitly masks host architecture (-{arch}) in KEYWORDS and cannot be auto-unmasked"
+                ));
+            }
+        } else {
+            let (tok, is_wildcard) =
+                ExclusionTag::host_keyword_for(&kw.missing_keywords, host_arch);
+            let note = keyword_fix_note(&kw.missing_keywords, host_arch, is_wildcard);
+            plan.fixes.push(PlannedFix {
+                change: ConfigChange::Keyword {
+                    atom: atom_cpv.to_owned(),
+                    keyword: tok.clone(),
+                    reason: Some(note),
+                },
+                target_cpv: Some(pkg_meta.cpv.clone()),
+                is_wildcard_keyword: is_wildcard,
+                summary_subject: Some(format!("{atom_cpv} ({tok})")),
+            });
+        }
     }
-    found
+    (found, unfixable_arch)
 }
 
 /// Extracts `LICENSE` gaps (including `|| ( LicA LicB )` alternatives and
-/// `--autounmask-license=n` withholding), returning `(has_license_gap, withheld)`.
+/// `--autounmask-license=n` withholding), returning `(has_license_gap, withheld, unfixable)`.
 fn collect_license_gap(
     provider: &PortageProvider<'_>,
     pkg_meta: &PkgMeta<'_>,
@@ -352,10 +363,20 @@ fn collect_license_gap(
     enabled_use: &BTreeSet<String>,
     allow_license: bool,
     plan: &mut FixPlan,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let Some(lic_gap) = analyze_license_gaps(provider.evaluator(), pkg_meta, enabled_use) else {
-        return (false, false);
+        return (false, false, false);
     };
+    if lic_gap
+        .licenses
+        .iter()
+        .any(|l| l == "__const__/empty-any-of")
+    {
+        plan.extra_hints.push(format!(
+            "LICENSE for {atom_cpv} contains an empty EAPI 7+ || ( ) group; enable a USE flag selecting a license branch instead of accepting a synthetic token"
+        ));
+        return (true, false, true);
+    }
     for alt in &lic_gap.alternatives {
         plan.extra_hints.push(format_license_alt_hint(alt));
     }
@@ -372,7 +393,7 @@ fn collect_license_gap(
             is_wildcard_keyword: false,
             summary_subject: Some(subject),
         });
-        (true, false)
+        (true, false, false)
     } else {
         plan.extra_hints.push(format!(
             "License acceptance for {atom_cpv} ({}) was withheld by --autounmask-license=n; configure {FILE_LICENSE} or ACCEPT_LICENSE manually",
@@ -382,7 +403,7 @@ fn collect_license_gap(
             atom: atom_cpv.to_owned(),
             licenses: lic_gap.licenses,
         });
-        (true, true)
+        (true, true, false)
     }
 }
 
@@ -479,8 +500,9 @@ pub(super) fn inspect_repo_pkg_gaps(
     }
 
     // 2. Check package.mask and ACCEPT_KEYWORDS.
-    let mut has_visibility_gap =
+    let (mut has_visibility_gap, unfixable_arch) =
         collect_mask_and_keyword_gaps(provider, &pkg_meta, &atom_cpv, &mut plan);
+    unfixable_conj |= unfixable_arch;
 
     // 3. Check REQUIRED_USE under post_enabled (keeping locked USE-dep flags fixed).
     let mut ru_flips: Vec<String> = Vec::new();
@@ -523,7 +545,7 @@ pub(super) fn inspect_repo_pkg_gaps(
     }
 
     // 4. Check LICENSE under post_enabled.
-    let (has_lic, withheld_license) = collect_license_gap(
+    let (has_lic, withheld_license, unfixable_lic) = collect_license_gap(
         provider,
         &pkg_meta,
         &atom_cpv,
@@ -532,6 +554,7 @@ pub(super) fn inspect_repo_pkg_gaps(
         &mut plan,
     );
     has_visibility_gap |= has_lic;
+    unfixable_conj |= unfixable_lic;
 
     // 5. Emit merged USE-dep + REQUIRED_USE flags on the candidate.
     if !use_dep_flips.is_empty() || !ru_flips.is_empty() {
@@ -599,6 +622,7 @@ pub(super) fn inspect_binpkg_gaps(
         Some(
             ExclusionTag::CliExclude { .. }
                 | ExclusionTag::BinpkgExcluded { .. }
+                | ExclusionTag::ChostMismatch { .. }
                 | ExclusionTag::BinpkgUseMismatch { .. }
                 | ExclusionTag::BinpkgChangedDeps
                 | ExclusionTag::InvalidMetadata { .. }
@@ -640,8 +664,9 @@ pub(super) fn inspect_binpkg_gaps(
         ..Default::default()
     };
 
-    collect_mask_and_keyword_gaps(provider, &pkg_meta, &atom_cpv, &mut plan);
-    let (_, withheld_license) = collect_license_gap(
+    let (_, unfixable_arch) =
+        collect_mask_and_keyword_gaps(provider, &pkg_meta, &atom_cpv, &mut plan);
+    let (_, withheld_license, unfixable_lic) = collect_license_gap(
         provider,
         &pkg_meta,
         &atom_cpv,
@@ -650,10 +675,10 @@ pub(super) fn inspect_binpkg_gaps(
         &mut plan,
     );
 
-    if withheld_license {
+    if unfixable_arch || unfixable_lic || withheld_license {
         FixResult::Unfixable {
-            has_conjunctive_unfixable: false,
-            withheld_license: true,
+            has_conjunctive_unfixable: unfixable_arch || unfixable_lic,
+            withheld_license,
             diag_plan: plan,
         }
     } else {
@@ -760,19 +785,17 @@ pub(super) fn inspect_atom_candidates(
         }
     }
 
-    if provider.binpkgs_enabled()
-        && let Some(idxs) = data.binpkgs.by_cpn.get(&atom.cpn)
-    {
-        for &bi in idxs {
+    if provider.binpkgs_enabled() {
+        for &bi in provider.binpkg_indices_for_cpn(&atom.cpn) {
             let pkg = &data.binpkgs.packages[bi];
+            let m = provider.cached_binpkg_meta(bi);
             if (pkg.is_remote && !provider.remote_binpkgs_enabled())
-                || !atom.matches_cpv(&pkg.cpv)
-                || !atom.matches_slot(&pkg.slot)
-                || !atom.matches_repo((!pkg.repo.is_empty()).then_some(pkg.repo.as_str()))
+                || !atom.matches_cpv(&m.cpv)
+                || !atom.matches_slot(&m.slot)
+                || !atom.matches_repo(m.repo_opt())
             {
                 continue;
             }
-            let m = provider.cached_binpkg_meta(bi);
             let res = inspect_binpkg_gaps(
                 provider,
                 bi,
@@ -803,9 +826,10 @@ fn probe_blocker_atom(
     allow_license: bool,
 ) -> FixResult {
     let data = provider.data();
-    let Some(vdb_idxs) = data.vdb.by_cpn.get(&atom.cpn) else {
+    let vdb_idxs = provider.vdb_indices_for_cpn(&atom.cpn);
+    if vdb_idxs.is_empty() {
         return FixResult::Fixable(FixPlan::default());
-    };
+    }
     for &vi in vdb_idxs {
         let m = provider.cached_vdb_meta(vi);
         if !m.matches_atom(atom) {

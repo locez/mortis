@@ -71,6 +71,7 @@ pub(crate) struct DepcleanCtx<'a> {
     queue: VecDeque<usize>,
     reverse_edges: Vec<BTreeSet<RevEdge>>,
     pending_any_of: Vec<PendingAnyOf>,
+    unsatisfied_deps: BTreeSet<(usize, DepClass, String)>,
     with_bdeps: bool,
 }
 
@@ -190,39 +191,52 @@ pub(crate) fn compute_depclean(
     }
 
     // Fixed-point reachability: settle unconditional atoms before `|| ( )`.
-    // Fail closed on unparseable installed VDB dependency strings.
+    // Fail closed on unparseable or unsatisfied installed VDB dependencies.
     ctx.run_fixed_point(true, &mut warnings)?;
 
-    let clean_set: HashSet<usize> = if targeted_mode {
-        ctx.targeted_vdb
-            .iter()
-            .copied()
-            .filter(|&idx| !ctx.kept[idx])
-            .collect()
-    } else {
-        (0..vdb.packages.len())
-            .filter(|&idx| !ctx.kept[idx])
-            .collect()
-    };
+    let mut clean_set: HashSet<usize>;
+    loop {
+        clean_set = if targeted_mode {
+            ctx.targeted_vdb
+                .iter()
+                .copied()
+                .filter(|&idx| !ctx.kept[idx])
+                .collect()
+        } else {
+            (0..vdb.packages.len())
+                .filter(|&idx| !ctx.kept[idx])
+                .collect()
+        };
+        if !crate::depclean_libs::protect_elf_lib_consumers(
+            config,
+            &mut ctx,
+            &clean_set,
+            &mut warnings,
+        ) {
+            break;
+        }
+        ctx.run_fixed_point(true, &mut warnings)?;
+    }
 
     let ordered_clean = order_removals(&ctx, &clean_set);
     let remove: Vec<DepcleanEntry> = ordered_clean
         .into_iter()
         .map(|idx| {
             let pkg = &vdb.packages[idx];
+            let (eff_cpv, _) = effective_vdb_cpv_slot(&config.updates, pkg);
             let mut protected_versions = Vec::new();
             let mut omitted_versions = Vec::new();
-            if let Some(siblings) = vdb.by_cpn.get(&pkg.cpn) {
-                for &sib in siblings {
-                    if clean_set.contains(&sib) {
-                        continue;
-                    }
-                    let ver = vdb.packages[sib].cpv.version.to_string();
-                    if excluded_vdb.contains(&sib) {
-                        protected_versions.push(ver);
-                    } else {
-                        omitted_versions.push(ver);
-                    }
+            for &sib in
+                vdb_indices_for_effective_cpn(vdb, ctx.effective_by_cpn.as_ref(), &eff_cpv.cpn())
+            {
+                if clean_set.contains(&sib) {
+                    continue;
+                }
+                let ver = vdb.packages[sib].cpv.version.to_string();
+                if excluded_vdb.contains(&sib) {
+                    protected_versions.push(ver);
+                } else {
+                    omitted_versions.push(ver);
                 }
             }
             protected_versions.sort();
@@ -326,8 +340,21 @@ impl<'a> DepcleanCtx<'a> {
             queue: VecDeque::new(),
             reverse_edges: vec![BTreeSet::new(); n],
             pending_any_of: Vec::new(),
+            unsatisfied_deps: BTreeSet::new(),
             with_bdeps,
         }
+    }
+
+    pub(crate) fn vdb_len(&self) -> usize {
+        self.vdb.packages.len()
+    }
+
+    pub(crate) fn vdb_pkg(&self, idx: usize) -> &'a VdbPkg {
+        &self.vdb.packages[idx]
+    }
+
+    pub(crate) fn enabled_use(&self, idx: usize) -> &BTreeSet<String> {
+        &self.metas[idx].enabled
     }
 
     /// Seeds the four Portage world protection roots: `@system`, `@profile`,
@@ -505,14 +532,14 @@ impl<'a> DepcleanCtx<'a> {
         matches.last().copied()
     }
 
-    fn mark_kept(&mut self, idx: usize) {
+    pub(crate) fn mark_kept(&mut self, idx: usize) {
         if !self.kept[idx] {
             self.kept[idx] = true;
             self.queue.push_back(idx);
         }
     }
 
-    fn record_rdep(&mut self, idx: usize, source: RevSource, atom: String) {
+    pub(crate) fn record_rdep(&mut self, idx: usize, source: RevSource, atom: String) {
         self.reverse_edges[idx].insert(RevEdge { source, atom });
     }
 
@@ -523,6 +550,9 @@ impl<'a> DepcleanCtx<'a> {
         if let Some(best) = self.pick_best_match(atom) {
             self.mark_kept(best);
             self.record_rdep(best, source.clone(), atom.to_string());
+        } else if let RevSource::Pkg { idx, class } = source {
+            self.unsatisfied_deps
+                .insert((*idx, *class, atom.to_string()));
         }
     }
 
@@ -579,12 +609,30 @@ impl<'a> DepcleanCtx<'a> {
                         progressed = true;
                         break;
                     }
+                } else if let RevSource::Pkg { idx, class } = self.pending_any_of[i].parent {
+                    let desc = format_any_of_expr(&self.pending_any_of[i].branches);
+                    self.unsatisfied_deps.insert((idx, class, desc));
                 }
             }
 
             if !progressed && self.queue.is_empty() {
                 break;
             }
+        }
+        if strict_deps && !self.unsatisfied_deps.is_empty() {
+            let mut lines = Vec::with_capacity(self.unsatisfied_deps.len());
+            for (idx, class, atom) in &self.unsatisfied_deps {
+                lines.push(format!(
+                    "  {} ({}) requires {}",
+                    self.vdb.packages[*idx].cpv,
+                    class.as_str(),
+                    atom
+                ));
+            }
+            return Err(PlanError::Source(format!(
+                "refusing depclean: dependencies could not be completely resolved due to missing required packages:\n{}\nRun `mortis upgrade -uDN @world` before running depclean.",
+                lines.join("\n")
+            )));
         }
         Ok(())
     }
@@ -712,6 +760,22 @@ impl<'a> DepcleanCtx<'a> {
     }
 }
 
+fn format_grounded_expr(expr: &GroundedExpr) -> String {
+    match expr {
+        GroundedExpr::Atom(a) => a.to_string(),
+        GroundedExpr::AllOf(items) => {
+            let parts: Vec<String> = items.iter().map(format_grounded_expr).collect();
+            format!("( {} )", parts.join(" "))
+        }
+        GroundedExpr::AnyOf(branches) => format_any_of_expr(branches),
+    }
+}
+
+fn format_any_of_expr(branches: &[GroundedExpr]) -> String {
+    let parts: Vec<String> = branches.iter().map(format_grounded_expr).collect();
+    format!("|| ( {} )", parts.join(" "))
+}
+
 fn build_vdb_meta(vdb: &VdbPkg, profile_iuse_eff: &BTreeSet<String>) -> VdbMeta {
     let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
     let mut iuse_effective = match &vdb.iuse_effective {
@@ -775,7 +839,7 @@ fn parse_atom_list(
             }
             continue;
         }
-        match resolve_vdb_target(vdb, trimmed, label) {
+        match resolve_vdb_target(vdb, &config.updates, trimmed, label) {
             VdbTargetResult::Atom(atom) => {
                 out.push((trimmed.to_owned(), rewrite_dep_atom(&config.updates, &atom)))
             }

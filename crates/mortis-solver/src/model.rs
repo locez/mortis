@@ -5,8 +5,12 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use mortis_pms::{
-    Blocker, Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep, UseDep, VerOp, Version, parse_dep_expr,
+    Blocker, Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep, UseDep, UseDepKind, VerOp, Version,
+    parse_dep_expr,
 };
+use mortis_store::config::RepoUpdates;
+
+use crate::updates::rewrite_dep_expr;
 
 /// Dependency class from PMS/Portage metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -47,16 +51,21 @@ pub(crate) struct GroundedUseDep {
     pub(crate) required: Option<bool>,
     /// Missing-flag default (`(+)` = `Some(true)`, `(-)` = `Some(false)`).
     pub(crate) default: Option<bool>,
+    /// Preserves `!flag?` polarity when `required` is `None` so re-formatting
+    /// (e.g. during `--dynamic-deps`) never flips `[!flag?]` into `[flag?]`.
+    pub(crate) cond_negated: bool,
 }
 
 impl GroundedUseDep {
     /// Grounds a PMS [`UseDep`] against the parent's fixed enabled USE set.
     pub(crate) fn ground(dep: &UseDep, parent_enabled: &BTreeSet<String>) -> Self {
         let parent_on = parent_enabled.contains(&dep.flag);
+        let required = dep.required_state(parent_on);
         Self {
             flag: dep.flag.clone(),
-            required: dep.required_state(parent_on),
+            required,
             default: dep.default,
+            cond_negated: required.is_none() && dep.kind == UseDepKind::CondDisabled,
         }
     }
 
@@ -84,7 +93,11 @@ impl fmt::Display for GroundedUseDep {
         match self.required {
             Some(true) => {}
             Some(false) => f.write_str("-")?,
-            None => {}
+            None => {
+                if self.cond_negated {
+                    f.write_str("!")?;
+                }
+            }
         }
         f.write_str(&self.flag)?;
         match self.default {
@@ -412,6 +425,13 @@ pub(crate) enum ExclusionTag {
         /// Raw `REQUIRED_USE` expression.
         expr: String,
     },
+    /// Binary package `CHOST` does not match host `ACCEPT_CHOSTS` / `CHOST`.
+    ChostMismatch {
+        /// Binary package's declared/inherited `CHOST`.
+        chost: String,
+        /// Host's accepted `CHOST` pattern(s).
+        accepted: String,
+    },
     /// Binary package USE flags differ from current config under `--binpkg-respect-use`.
     BinpkgUseMismatch {
         /// Flags that differed.
@@ -446,6 +466,19 @@ pub(crate) enum ExclusionTag {
 }
 
 impl ExclusionTag {
+    /// Returns `true` if `missing` explicitly masks/forbids `host_arch`
+    /// (`-<arch>` in `KEYWORDS`), which Portage never auto-unmasks with `**`.
+    pub(crate) fn is_explicitly_broken_for_arch(
+        missing: &[String],
+        host_arch: Option<&str>,
+    ) -> bool {
+        let Some(arch) = host_arch.filter(|a| !a.is_empty()) else {
+            return false;
+        };
+        let neg = format!("-{arch}");
+        missing.iter().any(|k| k == &neg)
+    }
+
     /// Selects the single host-`ARCH`-relevant keyword token to suggest for a
     /// [`ExclusionTag::Keyword`] exclusion (`~<arch>`, `<arch>`, or `**` for
     /// live/unkeyworded or foreign-arch ebuilds).
@@ -485,6 +518,10 @@ impl ExclusionTag {
                     if missing.iter().any(|k| k == arch) {
                         return format!("missing keyword ({arch})");
                     }
+                    let neg = format!("-{arch}");
+                    if missing.iter().any(|k| k == &neg) {
+                        return format!("masked for {arch} ({neg})");
+                    }
                     return format!(
                         "missing keyword for {arch} (available: {})",
                         missing.join(", ")
@@ -509,6 +546,12 @@ impl fmt::Display for ExclusionTag {
             }
             Self::RequiredUse { expr } => {
                 write!(f, "REQUIRED_USE unsatisfied: {expr}")
+            }
+            Self::ChostMismatch { chost, accepted } => {
+                write!(
+                    f,
+                    "binary package CHOST '{chost}' not accepted (expected: {accepted})"
+                )
             }
             Self::BinpkgUseMismatch { flags } => {
                 write!(
@@ -614,14 +657,16 @@ pub(crate) fn deps_changed_vs_ebuild(
     dep_pairs: &[(&str, &str)],
     binpkg_use: &BTreeSet<String>,
     libc_cpns: &HashSet<Cpn>,
+    updates: &RepoUpdates,
 ) -> bool {
     for &(built_raw, ebuild_raw) in dep_pairs {
-        let Ok(built_parsed) = parse_dep_expr(built_raw) else {
+        let Ok(mut built_parsed) = parse_dep_expr(built_raw) else {
             return true;
         };
         let Ok(ebuild_parsed) = parse_dep_expr(ebuild_raw) else {
             continue;
         };
+        rewrite_dep_expr(updates, &mut built_parsed);
         let built_norm = normalize_changed_deps(&built_parsed, binpkg_use, libc_cpns);
         let ebuild_norm = normalize_changed_deps(&ebuild_parsed, binpkg_use, libc_cpns);
         if built_norm != ebuild_norm {

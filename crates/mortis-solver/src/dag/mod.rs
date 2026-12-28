@@ -58,18 +58,22 @@ pub(super) enum EdgeKind {
 impl EdgeKind {
     /// Relaxation tier for Tarjan SCC cycle breaking (lower = relaxed earlier).
     /// `None` means strictly unbreakable (bootstrap cycle).
+    ///
+    /// `PDEPEND` and `SoftBlocker` are relaxed BEFORE VDB-satisfied build-time
+    /// (`BDEPEND`/`DEPEND`/`IDEPEND`) edges so cycles involving a post-merge
+    /// dependency never compile a package against an outdated installed dep.
     pub(super) fn relax_tier(self, vdb_satisfied: bool) -> Option<u8> {
-        if matches!(self, Self::HardBlocker) {
-            return None;
-        }
-        if vdb_satisfied {
-            return Some(1);
-        }
         match self {
-            Self::Pdepend | Self::SoftBlocker => Some(2),
-            Self::Rdepend => Some(3),
-            Self::RdependSlotOp => Some(4),
-            Self::Bdepend | Self::Depend | Self::Idepend | Self::HardBlocker => None,
+            Self::HardBlocker => None,
+            Self::Pdepend => Some(1),
+            Self::SoftBlocker => Some(2),
+            Self::Rdepend if vdb_satisfied => Some(3),
+            Self::Bdepend | Self::Depend | Self::Idepend | Self::RdependSlotOp if vdb_satisfied => {
+                Some(4)
+            }
+            Self::Rdepend => Some(5),
+            Self::RdependSlotOp => Some(6),
+            Self::Bdepend | Self::Depend | Self::Idepend => None,
         }
     }
 
@@ -86,12 +90,16 @@ impl EdgeKind {
         }
     }
 
-    fn to_plan_dep_kind(self) -> DepEdgeKind {
+    fn to_plan_dep_kind(self, owner_kind: ActionKind) -> DepEdgeKind {
         match self {
             Self::HardBlocker => DepEdgeKind::HardBlocker,
             Self::Bdepend => DepEdgeKind::Bdepend,
             Self::Depend => DepEdgeKind::Depend,
             Self::Idepend => DepEdgeKind::Idepend,
+            // Ebuild `RDEPEND` with `:=` subslot operator binds against the
+            // installed dep during build/install, so emit `Depend` to gate
+            // parallel compilation until the prerequisite merges.
+            Self::RdependSlotOp if owner_kind == ActionKind::Ebuild => DepEdgeKind::Depend,
             Self::Rdepend | Self::RdependSlotOp => DepEdgeKind::Rdepend,
             Self::Pdepend => DepEdgeKind::Pdepend,
             Self::SoftBlocker => DepEdgeKind::SoftBlocker,
@@ -323,10 +331,20 @@ pub(crate) fn order_plan(
                     };
                     blocker_edges.push((owner_idx, repl_node, edge_kind));
                 } else if !solved_by_slot.contains_key(&vdb_slot_key) {
-                    validate_blocker_uninstall(provider, vdb_idx, &owner_cpv, &atom, bkind)?;
+                    validate_blocker_uninstall(
+                        provider,
+                        vdb_idx,
+                        &owner_cpv,
+                        &atom,
+                        bkind,
+                        &solved_by_slot,
+                        &uninstall_by_vdb,
+                    )?;
                     let uninst_idx = ensure_uninstall_node(
                         vdb_idx,
                         vdb,
+                        &eff_cpv,
+                        &eff_slot,
                         &vdb_eff_iuse,
                         bkind,
                         world,
@@ -408,11 +426,15 @@ pub(crate) fn order_plan(
                     &vdb.cpv.to_string(),
                     &rev.atom,
                     bkind,
+                    &solved_by_slot,
+                    &uninstall_by_vdb,
                 )?;
                 let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
                 let uninst_idx = ensure_uninstall_node(
                     vdb_idx,
                     vdb,
+                    &eff_vdb_cpv,
+                    &eff_vdb_slot,
                     &vdb_eff_iuse,
                     bkind,
                     world,
@@ -535,7 +557,7 @@ pub(crate) fn order_plan(
                 continue;
             }
             let target_index = old_to_new[e.prereq];
-            let kind = e.kind.to_plan_dep_kind();
+            let kind = e.kind.to_plan_dep_kind(node.action.kind);
             let key = (target_index, dep_edge_rank(kind));
             dep_map
                 .entry(key)
@@ -594,24 +616,27 @@ fn is_atom_vdb_satisfied(
     uninstall_by_vdb: &HashMap<usize, usize>,
 ) -> bool {
     let data = provider.data();
-    let Some(idxs) = data.vdb.by_cpn.get(&atom.cpn) else {
+    let updates = &data.config.updates;
+    let idxs = provider.vdb_indices_for_cpn(&atom.cpn);
+    if idxs.is_empty() {
         return false;
-    };
+    }
     for &vdb_idx in idxs {
         if uninstall_by_vdb.contains_key(&vdb_idx) {
             continue;
         }
         let vdb = &data.vdb.packages[vdb_idx];
+        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, vdb);
         if let Some(target_slot) = require_target_slot
-            && (vdb.slot.slot != target_slot.slot
-                || vdb.slot.effective_subslot() != target_slot.effective_subslot())
+            && (eff_slot.slot != target_slot.slot
+                || eff_slot.effective_subslot() != target_slot.effective_subslot())
         {
             continue;
         }
         let eff_iuse = vdb_effective_iuse(provider, vdb);
         if atom.matches_full(
-            &vdb.cpv,
-            &vdb.slot,
+            &eff_cpv,
+            &eff_slot,
             (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
             &eff_iuse,
             &vdb.use_enabled,
@@ -622,9 +647,12 @@ fn is_atom_vdb_satisfied(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_uninstall_node(
     vdb_idx: usize,
     vdb: &VdbPkg,
+    eff_cpv: &Cpv,
+    eff_slot: &Slot,
     vdb_eff_iuse: &BTreeSet<String>,
     bkind: BlockerKind,
     world: &WorldMatcher,
@@ -634,8 +662,8 @@ fn ensure_uninstall_node(
     let idx = *uninstall_by_vdb.entry(vdb_idx).or_insert_with(|| {
         let uidx = nodes.len();
         let repo_opt = (!vdb.repo.is_empty()).then(|| vdb.repo.clone());
-        let in_world = world.is_in_world(&vdb.cpv, &vdb.slot, repo_opt.as_deref());
-        let in_system = world.is_in_system(&vdb.cpv, &vdb.slot, repo_opt.as_deref());
+        let in_world = world.is_in_world(eff_cpv, eff_slot, repo_opt.as_deref());
+        let in_system = world.is_in_system(eff_cpv, eff_slot, repo_opt.as_deref());
         nodes.push(ActionNode {
             action: PlannedAction {
                 kind: ActionKind::Uninstall,

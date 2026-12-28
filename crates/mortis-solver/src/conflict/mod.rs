@@ -66,10 +66,18 @@ impl ConflictAcc {
             ExclusionTag::Keyword { missing } => {
                 self.saw_keyword = true;
                 self.reasons.insert(2);
-                let (kw, _) = ExclusionTag::host_keyword_for(missing, host_arch);
-                if meta.is_none() {
-                    self.hints
-                        .insert(format!("Accept keyword {kw} in {FILE_ACCEPT_KEYWORDS}"));
+                if ExclusionTag::is_explicitly_broken_for_arch(missing, host_arch) {
+                    if let Some(arch) = host_arch {
+                        self.hints.insert(format!(
+                            "Package explicitly masks host architecture (-{arch}) in KEYWORDS and cannot be auto-unmasked"
+                        ));
+                    }
+                } else {
+                    let (kw, _) = ExclusionTag::host_keyword_for(missing, host_arch);
+                    if meta.is_none() {
+                        self.hints
+                            .insert(format!("Accept keyword {kw} in {FILE_ACCEPT_KEYWORDS}"));
+                    }
                 }
             }
             ExclusionTag::License { missing } => {
@@ -90,6 +98,16 @@ impl ConflictAcc {
                         "Adjust USE flags in {FILE_USE} to satisfy REQUIRED_USE ({expr})"
                     ));
                 }
+            }
+            ExclusionTag::ChostMismatch { chost, accepted } => {
+                self.reasons.insert(8);
+                if let Some(m) = meta.as_ref() {
+                    self.summary_subjects
+                        .insert(format!("{} (CHOST '{chost}' mismatch)", m.cpv));
+                }
+                self.hints.insert(format!(
+                    "Binary package CHOST '{chost}' does not match host ACCEPT_CHOSTS/CHOST ({accepted}); use a matching binhost or build from source"
+                ));
             }
             ExclusionTag::BinpkgUseMismatch { flags } => {
                 self.saw_use = true;
@@ -177,13 +195,26 @@ impl ConflictAcc {
                         self.saw_use = true;
                         self.reasons.insert(4);
                         self.summary_subjects.insert(atom.to_string());
-                        if atom.use_deps.iter().all(|u| u.required.is_none()) {
+                        let missing_iuse_flags: Vec<String> = atom
+                            .use_deps
+                            .iter()
+                            .filter(|u| {
+                                u.default.is_none()
+                                    && !provider.slot_candidate_sids(name).into_iter().any(|sid| {
+                                        provider.solvable_meta(sid).is_some_and(|m| {
+                                            m.excluded.is_none()
+                                                && m.matches_atom_ignoring_use(&atom)
+                                                && m.eff_use.iuse_effective.contains(&u.flag)
+                                        })
+                                    })
+                            })
+                            .map(|u| u.flag.clone())
+                            .collect();
+                        if !missing_iuse_flags.is_empty() {
                             let target_spec = use_fix_target_spec(provider, name, &atom);
-                            let flags: Vec<String> =
-                                atom.use_deps.iter().map(ToString::to_string).collect();
                             self.hints.insert(format!(
-                                "Enable/adjust USE [{}] for {target_spec} in {FILE_USE}",
-                                flags.join(", "),
+                                "Target {target_spec} lacks required IUSE flag(s) [{}] (cannot be fixed via {FILE_USE})",
+                                missing_iuse_flags.join(", "),
                             ));
                         }
                         classified = true;
@@ -283,7 +314,11 @@ fn has_excluded_candidate_ignoring_use(
             !m.is_vdb
                 && !matches!(
                     m.excluded,
-                    Some(ExclusionTag::CliExclude { .. } | ExclusionTag::BinpkgExcluded { .. })
+                    Some(
+                        ExclusionTag::CliExclude { .. }
+                            | ExclusionTag::BinpkgExcluded { .. }
+                            | ExclusionTag::ChostMismatch { .. }
+                    )
                 )
                 && m.matches_atom_ignoring_use(atom)
         })
@@ -349,26 +384,24 @@ pub(crate) fn build_conflict_report(
                         acc.reasons.insert(6);
                         acc.summary_subjects.insert(atom.to_string());
                         let mut specific = false;
-                        if let Some(vdb_idxs) = provider.data().vdb.by_cpn.get(&atom.cpn) {
-                            for &vdb_idx in vdb_idxs {
-                                let vdb = &provider.data().vdb.packages[vdb_idx];
-                                let m = provider.cached_vdb_meta(vdb_idx);
-                                if !m.matches_atom(&atom) {
-                                    continue;
-                                }
-                                if let Some(set_label) = provider.vdb_protected_set_label(vdb_idx) {
-                                    acc.hints.insert(format!(
-                                        "Blocker {atom} conflicts with installed {} (protected by {set_label}); refusing to auto-uninstall",
-                                        vdb.cpv
-                                    ));
-                                    specific = true;
-                                } else if atom.blocker == Blocker::Hard {
-                                    acc.hints.insert(format!(
-                                        "Hard blocker {atom} cannot auto-uninstall installed {}; unmerge it manually or upgrade to an unblocked version",
-                                        vdb.cpv
-                                    ));
-                                    specific = true;
-                                }
+                        for &vdb_idx in provider.vdb_indices_for_cpn(&atom.cpn) {
+                            let vdb = &provider.data().vdb.packages[vdb_idx];
+                            let m = provider.cached_vdb_meta(vdb_idx);
+                            if !m.matches_atom(&atom) {
+                                continue;
+                            }
+                            if let Some(set_label) = provider.vdb_protected_set_label(vdb_idx) {
+                                acc.hints.insert(format!(
+                                    "Blocker {atom} conflicts with installed {} (protected by {set_label}); refusing to auto-uninstall",
+                                    vdb.cpv
+                                ));
+                                specific = true;
+                            } else if atom.blocker == Blocker::Hard {
+                                acc.hints.insert(format!(
+                                    "Hard blocker {atom} cannot auto-uninstall installed {}; unmerge it manually or upgrade to an unblocked version",
+                                    vdb.cpv
+                                ));
+                                specific = true;
                             }
                         }
                         if !specific {
@@ -410,15 +443,35 @@ pub(crate) fn build_conflict_report(
                     Requirement::Union(u) => provider.version_sets_in_union(u).collect(),
                 };
                 for vs_id in vs_ids {
-                    if let Some(VersionSetKey::ProtectedSlot { name, reason }) =
-                        provider.version_set_key(vs_id)
-                    {
-                        acc.saw_blocker = true;
-                        acc.reasons.insert(6);
-                        let pkg_name = provider.display_name(name).to_string();
-                        acc.hints.insert(format!(
-                            "Installed {pkg_name} cannot be auto-uninstalled ({reason})"
-                        ));
+                    match provider.version_set_key(vs_id) {
+                        Some(VersionSetKey::ProtectedSlot { name, reason }) => {
+                            acc.saw_blocker = true;
+                            acc.reasons.insert(6);
+                            let pkg_name = provider.display_name(name).to_string();
+                            acc.hints.insert(format!(
+                                "Installed {pkg_name} cannot be auto-uninstalled ({reason})"
+                            ));
+                        }
+                        Some(VersionSetKey::Atom { name, atom })
+                            if !atom.use_deps.is_empty()
+                                && matches!(
+                                    graph.graph[dst],
+                                    ConflictNode::Solvable(sid)
+                                        if provider.solvable_meta(sid).is_some_and(|m| {
+                                            m.is_vdb
+                                                && matches!(
+                                                    m.excluded,
+                                                    Some(ExclusionTag::ForceRebuild { .. })
+                                                )
+                                        })
+                                )
+                                && provider.has_candidate_ignoring_use(name, &atom) =>
+                        {
+                            acc.saw_use = true;
+                            acc.reasons.insert(4);
+                            acc.summary_subjects.insert(atom.to_string());
+                        }
+                        _ => {}
                     }
                 }
                 if matches!(graph.graph[dst], ConflictNode::UnresolvedDependency) {
@@ -506,6 +559,10 @@ pub(crate) fn build_conflict_report(
     // Derive human-readable `config_fixes` and `hints` directly from structured
     // `config_changes` + withheld manual license hints (never regex-parsing strings).
     for change in &config_changes {
+        if matches!(change, ConfigChange::Use { .. }) {
+            acc.saw_use = true;
+            acc.reasons.insert(4);
+        }
         acc.config_fixes.insert(config_fix_from_change(change));
         acc.hints.insert(hint_from_change(change));
     }

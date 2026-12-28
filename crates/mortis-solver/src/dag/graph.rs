@@ -28,7 +28,7 @@ pub(super) fn break_cycles(
     warnings: &mut Vec<String>,
 ) -> Result<(), Box<ConflictReport>> {
     let n = nodes.len();
-    for tier in 1..=4u8 {
+    for tier in 1..=6u8 {
         let sccs = tarjan_cyclic_sccs(n, edges);
         if sccs.is_empty() {
             break;
@@ -607,20 +607,23 @@ fn find_available_binpkgs(provider: &PortageProvider<'_>, view: &SccView<'_>) ->
                     && view.pos.contains_key(&e.prereq)
                     && matches!(e.kind, EdgeKind::Bdepend | EdgeKind::Depend)
             });
-        let Some(idxs) = has_build
-            .then(|| provider.data().binpkgs.by_cpn.get(&node.cpn))
-            .flatten()
-        else {
-            continue;
+        let idxs = if has_build {
+            provider.binpkg_indices_for_cpn(&node.cpn)
+        } else {
+            &[]
         };
+        if idxs.is_empty() {
+            continue;
+        }
         let has_matching = idxs.iter().copied().any(|bi| {
             let bp = &provider.data().binpkgs.packages[bi];
             let would_activate = (!bp.is_remote && !provider.binpkgs_enabled())
                 || (bp.is_remote && !provider.remote_binpkgs_enabled());
+            let meta = provider.cached_binpkg_meta(bi);
             would_activate
-                && bp.cpv == node.cpv
-                && bp.slot.slot == node.slot.slot
-                && provider.cached_binpkg_meta(bi).excluded.is_none()
+                && meta.cpv == node.cpv
+                && meta.slot.slot == node.slot.slot
+                && meta.excluded.is_none()
         });
         if has_matching {
             let non_build = view.local_edges_of(u, |e| {

@@ -20,7 +20,7 @@ use crate::intern::SolvableEntry;
 use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
-use crate::updates::rewrite_dep_atom;
+use crate::updates::{effective_binpkg_cpv_slot, rewrite_dep_atom};
 
 const MAX_CANDIDATE_DETAILS: usize = 5;
 
@@ -132,32 +132,54 @@ impl WorldMatcher {
         slot: &Slot,
         repo: Option<&str>,
     ) -> Option<String> {
+        self.protected_set_label_unless_superseded(cpv, slot, repo, std::iter::empty())
+    }
+
+    /// Like [`Self::protected_set_label`], but treats a matching protected-set
+    /// atom as superseded (not blocking auto-uninstall of an obsolete slot)
+    /// when at least one surviving candidate in `others` also satisfies that
+    /// exact atom (e.g. unslotted `@world` `sys-devel/gcc` satisfied by `gcc:14`
+    /// or `gcc:15` while `gcc:13` is soft-blocked).
+    pub(crate) fn protected_set_label_unless_superseded<'a>(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+        others: impl IntoIterator<Item = (&'a Cpv, &'a Slot, Option<&'a str>)> + Clone,
+    ) -> Option<String> {
         let cpn = cpv.cpn();
+        let unsuperseded = |a: &DepAtom| {
+            a.matches_pkg(cpv, Some(slot), repo)
+                && !others
+                    .clone()
+                    .into_iter()
+                    .any(|(ocpv, oslot, orepo)| a.matches_pkg(ocpv, Some(oslot), orepo))
+        };
         if self
             .system_by_cpn
             .get(&cpn)
-            .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+            .is_some_and(|atoms| atoms.iter().any(unsuperseded))
         {
             return Some("@system".to_owned());
         }
         if self
             .profile_by_cpn
             .get(&cpn)
-            .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+            .is_some_and(|atoms| atoms.iter().any(unsuperseded))
         {
             return Some("@profile".to_owned());
         }
-        if let Some((set_name, _)) = self.world_sets_by_cpn.get(&cpn).and_then(|atoms| {
-            atoms
-                .iter()
-                .find(|(_, a)| a.matches_pkg(cpv, Some(slot), repo))
-        }) {
+        if let Some((set_name, _)) = self
+            .world_sets_by_cpn
+            .get(&cpn)
+            .and_then(|atoms| atoms.iter().find(|(_, a)| unsuperseded(a)))
+        {
             return Some(format!("@{set_name} (@world)"));
         }
         if self
             .selected_by_cpn
             .get(&cpn)
-            .is_some_and(|atoms| atoms.iter().any(|a| a.matches_pkg(cpv, Some(slot), repo)))
+            .is_some_and(|atoms| atoms.iter().any(unsuperseded))
         {
             return Some("@selected (@world)".to_owned());
         }
@@ -192,18 +214,22 @@ pub(crate) fn compute_keyword_tag(
         }
         SolvableEntry::Binpkg { binpkg_idx, .. } => {
             let pkg = &data.binpkgs.packages[binpkg_idx];
+            let (eff_cpv, eff_slot) = effective_binpkg_cpv_slot(&data.config.updates, pkg);
             if pkg.keywords.is_empty()
                 && let Some(eb) = data
                     .repos
                     .find(
-                        &pkg.cpv,
+                        &eff_cpv,
                         (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
                     )
-                    .or_else(|| data.repos.find(&pkg.cpv, None))
+                    .or_else(|| data.repos.find(&eff_cpv, None))
             {
                 provider.evaluator().keyword_status(&PkgMeta::from(eb))
             } else {
-                provider.evaluator().keyword_status(&PkgMeta::from(pkg))
+                let mut pm = PkgMeta::from(pkg);
+                pm.cpv = &eff_cpv;
+                pm.slot = &eff_slot;
+                provider.evaluator().keyword_status(&pm)
             }
         }
         SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => return None,
@@ -856,6 +882,7 @@ fn format_short_exclusion(tag: &ExclusionTag, arch: Option<&str>) -> String {
             format!("binpkg USE mismatch ({})", flags.join(", "))
         }
         ExclusionTag::BinpkgChangedDeps => "binpkg changed deps".to_owned(),
+        ExclusionTag::ChostMismatch { chost, .. } => format!("incompatible CHOST ({chost})"),
         ExclusionTag::UsepkgOnly => "--usepkgonly".to_owned(),
         ExclusionTag::CliExclude { pattern } => format!("--exclude '{pattern}'"),
         ExclusionTag::BinpkgExcluded { reason } => reason.clone(),

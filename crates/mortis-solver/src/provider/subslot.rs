@@ -15,9 +15,10 @@ use resolvo::{
 
 use super::{CandidateMeta, PortageProvider, SolverData};
 use crate::intern::VersionSetKey;
-use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
 use crate::updates::{
-    canonical_vdb_idx, effective_vdb_cpv_slot, rewrite_dep_expr, vdb_indices_for_effective_cpn,
+    canonical_vdb_idx, effective_binpkg_cpv_slot, effective_vdb_cpv_slot, rewrite_dep_expr,
+    vdb_indices_for_effective_cpn,
 };
 
 /// One concrete bound `:slot/subslot=` dependency atom on a target `(Cpn, Slot)`.
@@ -239,6 +240,7 @@ pub(super) fn collect_subslot_bindings(
     evaluator: &UseEvaluator,
     provided_cpvs: &[Cpv],
     vdb_effective_by_cpn: Option<&HashMap<Cpn, Vec<usize>>>,
+    include_vdb_bdeps: bool,
 ) -> (Vec<VdbSubslotBinding>, HashMap<usize, Vec<usize>>) {
     let updates = &data.config.updates;
     let mut subslots_by_slot: HashMap<(Cpn, String), HashSet<String>> = HashMap::new();
@@ -256,10 +258,11 @@ pub(super) fn collect_subslot_bindings(
             .insert(p.slot.effective_subslot().to_owned());
     }
     for p in &data.binpkgs.packages {
+        let (cpv, slot) = effective_binpkg_cpv_slot(updates, p);
         subslots_by_slot
-            .entry((p.cpn.clone(), p.slot.slot.clone()))
+            .entry((cpv.cpn(), slot.slot.clone()))
             .or_default()
-            .insert(p.slot.effective_subslot().to_owned());
+            .insert(slot.effective_subslot().to_owned());
     }
 
     let profile_iuse = evaluator.profile_iuse_effective();
@@ -289,7 +292,12 @@ pub(super) fn collect_subslot_bindings(
         }
         let (_, enabled) = vdb_use_sets(vdb, profile_iuse);
         let mut seen: HashSet<Vec<Vec<BoundSubslotDep>>> = HashSet::new();
-        for raw in [&vdb.rdepend, &vdb.depend, &vdb.bdepend, &vdb.idepend] {
+        let mut raws = vec![&vdb.rdepend, &vdb.idepend, &vdb.pdepend];
+        if include_vdb_bdeps {
+            raws.push(&vdb.depend);
+            raws.push(&vdb.bdepend);
+        }
+        for raw in raws {
             if !raw.contains('=') || !raw.contains('/') {
                 continue;
             }
@@ -409,10 +417,22 @@ impl PortageProvider<'_> {
         false
     }
 
+    /// Returns `true` only when every branch's breaking sub-slot deps have at
+    /// least one visible replacement and EVERY visible non-`old_ss` candidate
+    /// (across repos and binpkgs) unconditionally blocks `binding.vdb_idx`.
     pub(super) fn binding_dep_blocks_vdb(&self, binding: &VdbSubslotBinding) -> bool {
-        binding.all_deps().any(|d| {
-            self.dep_blocks_vdb(&d.dep_cpn, &d.dep_slot, &d.bound_subslot, binding.vdb_idx)
-        })
+        !binding.branches.is_empty()
+            && binding.branches.iter().all(|br| {
+                !br.is_empty()
+                    && br.iter().all(|d| {
+                        self.dep_blocks_vdb(
+                            &d.dep_cpn,
+                            &d.dep_slot,
+                            &d.bound_subslot,
+                            binding.vdb_idx,
+                        )
+                    })
+            })
     }
 
     pub(super) fn dep_blocks_vdb(
@@ -423,36 +443,59 @@ impl PortageProvider<'_> {
         vdb_idx: usize,
     ) -> bool {
         let vdb_meta = self.cached_vdb_meta(vdb_idx);
-        let Some(idxs) = self.data.repos.by_cpn.get(dep_cpn) else {
-            return false;
-        };
-        for &repo_idx in idxs {
+        let updates = &self.data.config.updates;
+        let mut saw_candidate = false;
+
+        for (repo_idx, meta) in self.visible_repo_candidates(dep_cpn, Some(dep_slot)) {
+            if meta.slot.effective_subslot() == old_ss {
+                continue;
+            }
+            saw_candidate = true;
             let pkg = &self.data.repos.packages[repo_idx];
-            if pkg.slot.slot != dep_slot || pkg.slot.effective_subslot() == old_ss {
-                continue;
-            }
-            if !pkg.rdepend.contains('!') && !pkg.depend.contains('!') {
-                continue;
-            }
-            let meta = self.cached_repo_meta(repo_idx);
-            if meta.excluded.is_some() {
-                continue;
-            }
-            for raw in [&pkg.rdepend, &pkg.depend] {
-                if let Ok(expr) = parse_dep_expr(raw) {
-                    for g in ground_dep_expr(&expr, &meta.eff_use.enabled) {
-                        if let GroundedExpr::Atom(a) = g
-                            && a.blocker.is_blocker()
-                            && a.matches_cpv(&vdb_meta.cpv)
-                            && a.matches_slot(&vdb_meta.slot)
-                        {
-                            return true;
-                        }
-                    }
-                }
+            let blocks = [
+                &pkg.bdepend,
+                &pkg.depend,
+                &pkg.idepend,
+                &pkg.rdepend,
+                &pkg.pdepend,
+            ]
+            .into_iter()
+            .any(|raw| {
+                raw.contains('!')
+                    && parse_dep_expr(raw).is_ok_and(|expr| {
+                        let grounded =
+                            ground_dep_expr_for_eapi(&expr, &meta.eff_use.enabled, &pkg.eapi);
+                        exprs_block_meta(&grounded, &vdb_meta)
+                    })
+            });
+            if !blocks {
+                return false;
             }
         }
-        false
+
+        for (binpkg_idx, meta) in self.visible_binpkg_candidates(dep_cpn, Some(dep_slot)) {
+            if meta.slot.effective_subslot() == old_ss {
+                continue;
+            }
+            saw_candidate = true;
+            let pkg = &self.data.binpkgs.packages[binpkg_idx];
+            let blocks = [&pkg.idepend, &pkg.rdepend, &pkg.pdepend]
+                .into_iter()
+                .any(|raw| {
+                    raw.contains('!')
+                        && parse_dep_expr(raw).is_ok_and(|mut expr| {
+                            rewrite_dep_expr(updates, &mut expr);
+                            let grounded =
+                                ground_dep_expr_for_eapi(&expr, &meta.eff_use.enabled, &pkg.eapi);
+                            exprs_block_meta(&grounded, &vdb_meta)
+                        })
+                });
+            if !blocks {
+                return false;
+            }
+        }
+
+        saw_candidate
     }
 
     fn is_tracked_bound_atom(&self, atom: &GroundedAtom, bidxs: &[usize]) -> bool {
@@ -570,6 +613,14 @@ impl PortageProvider<'_> {
             }
         }
     }
+}
+
+fn exprs_block_meta(exprs: &[GroundedExpr], target: &CandidateMeta) -> bool {
+    exprs.iter().any(|g| match g {
+        GroundedExpr::Atom(a) => a.blocker.is_blocker() && target.matches_atom(a),
+        GroundedExpr::AllOf(v) => exprs_block_meta(v, target),
+        GroundedExpr::AnyOf(_) => false,
+    })
 }
 
 /// Collects installed `virtual/libc` provider `Cpn`s from VDB `RDEPEND`

@@ -159,11 +159,8 @@ pub(crate) fn compile_wave(
                     }
                 }
                 DepEdgeKind::Pdepend => {
-                    // PDEPEND does not block merging `u`, nor does failure of a
-                    // post-dep skip `u`, though downstream ordering is tracked.
-                    if is_forward {
-                        dependents[v].insert(u);
-                    }
+                    // PDEPEND does not block building or merging `u`, nor does
+                    // failure of a post-merge dep skip `u` under `--keep-going`.
                 }
                 DepEdgeKind::HardBlocker => {
                     hard_blocker_pair[u] = true;
@@ -178,6 +175,11 @@ pub(crate) fn compile_wave(
                         // and if `u` fails to build, `v` is skipped!
                         hard_blocker_owners[v].insert(u);
                         dependents[u].insert(v);
+                    } else if action.kind == ActionKind::Ebuild {
+                        // In-slot replacement upgrade of a hard-blocked package:
+                        // block `u`'s build until `v` replaces the conflicting
+                        // package on disk (required for `DEPEND`/`BDEPEND` `!!`).
+                        build_prereqs[u].insert(v);
                     }
                 }
                 DepEdgeKind::SoftBlocker => {
@@ -501,5 +503,52 @@ mod tests {
         assert!(wave.nodes[1].merge_prereqs.contains(&0));
         // `old` uninstall waits for `new` to finish building first.
         assert!(wave.nodes[0].hard_blocker_owners.contains(&1));
+    }
+
+    #[test]
+    fn hard_blocker_replacement_gates_build_and_pdepend_does_not_cascade_skip() {
+        let repl = dummy_action(ActionKind::Ebuild, "cat/b-2.0");
+        let pdep_target = dummy_action(ActionKind::Ebuild, "cat/post-1.0");
+        let mut owner = dummy_action(ActionKind::Ebuild, "cat/a-1.0");
+        owner.deps.push(PlannedDep {
+            target_index: 0,
+            kind: DepEdgeKind::HardBlocker,
+            satisfied_by_vdb: false,
+        });
+        owner.deps.push(PlannedDep {
+            target_index: 1,
+            kind: DepEdgeKind::Pdepend,
+            satisfied_by_vdb: false,
+        });
+        let plan = ResolvePlan {
+            schema_version: SCHEMA_VERSION,
+            status: ResolveStatus::Resolved,
+            actions: vec![repl, pdep_target, owner],
+            blockers: Vec::new(),
+            warnings: Vec::new(),
+            conflict: None,
+            stats: ResolveStats::default(),
+            skipped_updates: Vec::new(),
+            rebuild_causes: Vec::new(),
+            use_expand: Vec::new(),
+            use_expand_hidden: Vec::new(),
+            autounmask_applied: false,
+            applied_changes: Vec::new(),
+        };
+        let data = SolverData {
+            config: mortis_store::config::PortageConfig::default(),
+            repos: mortis_store::cache::RepoIndex::default(),
+            vdb: mortis_store::vdb::VdbIndex::default(),
+            binpkgs: mortis_store::packages::BinpkgIndex::default(),
+        };
+        let wave = compile_wave(&data, &plan, None).unwrap();
+        // Hard-blocker in-slot replacement `cat/b-2.0` gates BOTH build and merge of `cat/a-1.0`.
+        assert!(wave.nodes[2].build_prereqs.contains(&0));
+        assert!(wave.nodes[2].merge_prereqs.contains(&0));
+        assert!(wave.nodes[0].dependents.contains(&2));
+        // PDEPEND `cat/post-1.0` must NOT block build/merge OR cascade `--keep-going` skips onto `cat/a-1.0`.
+        assert!(!wave.nodes[2].build_prereqs.contains(&1));
+        assert!(!wave.nodes[2].merge_prereqs.contains(&1));
+        assert!(!wave.nodes[1].dependents.contains(&2));
     }
 }
