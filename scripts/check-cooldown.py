@@ -170,6 +170,37 @@ class Client:
             raise
 
 
+def load_allowlist(allow_path):
+    """Load exact `(name, version) -> reason` security-fix exemptions from TOML."""
+    if allow_path is None or not allow_path.exists():
+        return {}
+    with open(allow_path, "rb") as f:
+        data = tomllib.load(f)
+    allowed_top = {"allow"}
+    unknown_top = set(data) - allowed_top
+    if unknown_top:
+        raise ValueError(f"unknown top-level key(s) in {allow_path}: {sorted(unknown_top)}")
+    entries = data.get("allow", [])
+    if not isinstance(entries, list):
+        raise ValueError(f"{allow_path}: 'allow' must be an array of tables")
+    out = {}
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict):
+            raise ValueError(f"{allow_path}: allow[{idx}] must be a table")
+        unknown = set(item) - {"name", "version", "reason"}
+        if unknown:
+            raise ValueError(f"{allow_path}: allow[{idx}] has unknown key(s): {sorted(unknown)}")
+        name = item.get("name")
+        version = item.get("version")
+        reason = item.get("reason")
+        if not all(isinstance(v, str) and v.strip() for v in (name, version, reason)):
+            raise ValueError(
+                f"{allow_path}: allow[{idx}] requires non-empty string name, version, and reason"
+            )
+        out[(name.strip(), version.strip())] = reason.strip()
+    return out
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -179,6 +210,12 @@ def main():
     ap.add_argument("--cache", type=Path, default=root / ".cooldown-cache.json")
     ap.add_argument("--no-cache", action="store_true", help="neither read nor write the cache")
     ap.add_argument("--max-cache-age", type=float, default=24.0, help="hours (default 24)")
+    ap.add_argument(
+        "--allow-file",
+        type=Path,
+        default=root / ".cargo" / "cooldown-allow.toml",
+        help="TOML file of exact (name, version, reason) security-fix exemptions",
+    )
     ap.add_argument("--json", action="store_true", help="machine-readable report on stdout")
     args = ap.parse_args()
 
@@ -191,9 +228,15 @@ def main():
     except (OSError, tomllib.TOMLDecodeError) as e:
         print(f"check-cooldown: cannot read {args.lock}: {e}", file=sys.stderr)
         return 2
+    try:
+        allowlist = load_allowlist(args.allow_file)
+    except (OSError, tomllib.TOMLDecodeError, ValueError) as e:
+        print(f"check-cooldown: invalid allowlist {args.allow_file}: {e}", file=sys.stderr)
+        return 2
 
     client = Client(None if args.no_cache else args.cache, args.max_cache_age, now)
-    violations, checked = [], []
+    violations, exempted, checked = [], [], []
+    used_allows = set()
     try:
         for name, version in packages:
             info = client.lookup(name, version)
@@ -205,7 +248,16 @@ def main():
                 violations.append({**row, "reason": "yanked"})
             elif published > cutoff:
                 age = (now - published).days
-                violations.append({**row, "reason": f"published {age}d ago (< {args.days}d)"})
+                allow_reason = allowlist.get((name, version))
+                if allow_reason is not None:
+                    used_allows.add((name, version))
+                    exempted.append({
+                        **row,
+                        "age_days": age,
+                        "reason": allow_reason,
+                    })
+                else:
+                    violations.append({**row, "reason": f"published {age}d ago (< {args.days}d)"})
     except (urllib.error.URLError, OSError, KeyError, ValueError) as e:
         print(f"check-cooldown: crates.io query failed: {e}", file=sys.stderr)
         return 2
@@ -213,12 +265,29 @@ def main():
         client.save()
 
     violations += [{"name": f, "reason": "non-crates.io source (unvetted)"} for f in foreign]
+    stale_allows = sorted(set(allowlist) - used_allows)
     if args.json:
-        json.dump({"cutoff": cutoff.isoformat(), "checked": checked, "violations": violations},
-                  sys.stdout, indent=1)
+        json.dump(
+            {
+                "cutoff": cutoff.isoformat(),
+                "checked": checked,
+                "exempted": exempted,
+                "stale_allowlist": [f"{n}@{v}" for n, v in stale_allows],
+                "violations": violations,
+            },
+            sys.stdout,
+            indent=1,
+        )
         print()
     else:
         newest = max(checked, key=lambda r: r["published"], default=None)
+        for ex in exempted:
+            print(
+                f"EXEMPT {ex['name']} {ex['version']}: published {ex['age_days']}d ago "
+                f"(< {args.days}d) — {ex['reason']}"
+            )
+        for n, v in stale_allows:
+            print(f"NOTE stale/expired allowlist entry {n} {v} (safe to remove)")
         for v in violations:
             print(f"VIOLATION {v['name']} {v.get('version', '')}: {v['reason']}")
         print(f"checked {len(checked)} crates.io packages; cutoff {cutoff:%Y-%m-%dT%H:%M:%SZ}; "

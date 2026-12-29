@@ -1,0 +1,9 @@
+# Exact `name@version` cooldown exemptions for audited upstream security fixes.
+# Read automatically by `scripts/check-cooldown.py`.
+# Yanked crates and non-crates.io sources are NEVER exempted.
+# Remove each entry once it clears the 15-day release cooldown.
+
+[[allow]]
+name = "pgp"
+version = "0.23.1"
+reason = "Upstream security upgrade bringing rsa 0.10.0, crypto-bigint 0.7.12, and curve25519-dalek 5.1.0 (fixes RUSTSEC-2023-0071, RUSTSEC-2026-0387, RUSTSEC-2026-0620)"

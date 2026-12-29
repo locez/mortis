@@ -5,8 +5,11 @@ from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -454,6 +457,73 @@ class ParityOracleAndSupplyChainTests(unittest.TestCase):
                 seen_urls,
                 ["https://crates.io/api/v1/crates/bad%2Fname/1.0.0%2Bbuild%201"],
             )
+
+    def test_check_cooldown_allowlist_exact_version_and_yanked_enforcement(self):
+        script = Path(__file__).resolve().with_name("check-cooldown.py")
+        with tempfile.TemporaryDirectory(prefix="mortis-cooldown-allow-") as td:
+            root = Path(td)
+            (root / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+            lock = root / "Cargo.lock"
+            lock.write_text(
+                '[[package]]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[[package]]\nname = "pgp"\nversion = "0.23.1"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            )
+            allow = root / "allow.toml"
+            allow.write_text(
+                '[[allow]]\nname = "pgp"\nversion = "0.23.1"\n'
+                'reason = "Security fix for RUSTSEC-2023-0071"\n'
+            )
+            cache = root / "cache.json"
+            cache.write_text(json.dumps({
+                "pgp@0.23.1": {
+                    "created_at": "2026-12-23T16:00:00Z",
+                    "yanked": False,
+                    "checked_at": "2026-12-29T00:00:00+00:00",
+                }
+            }))
+
+            base_cmd = [
+                sys.executable, str(script),
+                "--lock", str(lock),
+                "--cache", str(cache),
+                "--allow-file", str(allow),
+                "--now", "2026-12-29T05:00:00Z",
+                "--json",
+            ]
+            ok = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            report = json.loads(ok.stdout)
+            self.assertEqual(report["violations"], [])
+            self.assertEqual(len(report["exempted"]), 1)
+            self.assertEqual(report["exempted"][0]["name"], "pgp")
+
+            # Wrong version is NOT exempted.
+            allow.write_text(
+                '[[allow]]\nname = "pgp"\nversion = "0.23.0"\nreason = "older"\n'
+            )
+            wrong_ver = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(wrong_ver.returncode, 1, wrong_ver.stdout)
+
+            # Yanked crate is NEVER exempted even when allowlisted.
+            allow.write_text(
+                '[[allow]]\nname = "pgp"\nversion = "0.23.1"\nreason = "security fix"\n'
+            )
+            cache.write_text(json.dumps({
+                "pgp@0.23.1": {
+                    "created_at": "2026-12-23T16:00:00Z",
+                    "yanked": True,
+                    "checked_at": "2026-12-29T00:00:00+00:00",
+                }
+            }))
+            yanked = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(yanked.returncode, 1, yanked.stdout)
+            self.assertIn("yanked", yanked.stdout)
+
+            # Missing reason is rejected with exit code 2.
+            allow.write_text('[[allow]]\nname = "pgp"\nversion = "0.23.1"\nreason = "   "\n')
+            bad = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(bad.returncode, 2, bad.stderr)
 
 
 if __name__ == "__main__":
