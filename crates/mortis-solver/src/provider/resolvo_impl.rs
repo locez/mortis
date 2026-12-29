@@ -153,14 +153,7 @@ impl DependencyProvider for PortageProvider<'_> {
                         })
                         .collect()
                 };
-                let mut scored: Vec<((u8, usize), SolvableId)> = branches
-                    .into_iter()
-                    .map(|(sid, owner_sid, items, bidx)| {
-                        (self.score_any_of_branch(owner_sid, &items, bidx), sid)
-                    })
-                    .collect();
-                scored.sort_by_key(|(score, _)| *score);
-                let ranked: Vec<SolvableId> = scored.into_iter().map(|(_, sid)| sid).collect();
+                let ranked = self.rank_any_of_branches(&branches);
                 let favored = ranked.first().copied();
                 self.state.borrow_mut().arena.any_of_groups[gid as usize].ranked = ranked.clone();
                 Some(Candidates {
@@ -201,6 +194,13 @@ impl DependencyProvider for PortageProvider<'_> {
                             .iter()
                             .find_map(|s| st.meta.get(s).map(|m| m.as_ref()).filter(|m| m.is_vdb))
                     });
+                let has_verified_non_vdb = st.slot_candidates.get(&first_name).is_some_and(|c| {
+                    c.candidates.iter().any(|s| {
+                        st.meta.get(s).is_some_and(|m| {
+                            !m.is_vdb && m.excluded.is_none() && !m.binpkg_no_equiv_ebuild
+                        })
+                    })
+                });
                 let installed_repo = vdb_meta_opt.map(|m| m.repo.as_str());
                 let highest_visible_ebuild_ver = if !self.request.usepkgonly
                     && vdb_meta_opt.is_some_and(|vm| vm.rebuilt_binpkg_preferred)
@@ -223,6 +223,9 @@ impl DependencyProvider for PortageProvider<'_> {
                     let bucket = |m: &CandidateMeta| -> u8 {
                         if m.excluded.is_some() {
                             return 3;
+                        }
+                        if has_verified_non_vdb && m.binpkg_no_equiv_ebuild {
+                            return 2;
                         }
                         let Some(vm) = vdb_meta_opt else {
                             return 0;
@@ -480,7 +483,9 @@ impl DependencyProvider for PortageProvider<'_> {
                 }
             }
             SolvableEntry::Binpkg { binpkg_idx, .. } => {
-                // Invariant 2: Binpkg requires IDEPEND + RDEPEND + PDEPEND ONLY!
+                // Invariant 2: Binpkg strictly requires IDEPEND + RDEPEND + PDEPEND;
+                // when `--with-bdeps=y` (`include_vdb_bdeps()`), Portage (`depgraph.py:4210-4219`,
+                // `pkg.built == True`) also pulls DEPEND/BDEPEND as `optional=True`.
                 let pkg = &self.data.binpkgs.packages[binpkg_idx];
                 let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
                 let pkg_updates = self.updates.for_repo(pkg_repo);
@@ -489,12 +494,20 @@ impl DependencyProvider for PortageProvider<'_> {
                     .as_ref()
                     .map(|m| m.eff_use.enabled.clone())
                     .unwrap_or_else(|| pkg.use_enabled.clone());
+                let cross_root = self.is_cross_root();
+                let mut dep_strings: Vec<(DepClass, &str, bool)> = vec![
+                    (DepClass::Idepend, pkg.idepend.as_str(), false),
+                    (DepClass::Rdepend, pkg.rdepend.as_str(), false),
+                    (DepClass::Pdepend, pkg.pdepend.as_str(), false),
+                ];
+                if self.include_vdb_bdeps() {
+                    dep_strings.push((DepClass::Depend, pkg.depend.as_str(), true));
+                    if !cross_root {
+                        dep_strings.push((DepClass::Bdepend, pkg.bdepend.as_str(), true));
+                    }
+                }
                 let mut typed = Vec::new();
-                for (class, raw) in [
-                    (DepClass::Idepend, pkg.idepend.as_str()),
-                    (DepClass::Rdepend, pkg.rdepend.as_str()),
-                    (DepClass::Pdepend, pkg.pdepend.as_str()),
-                ] {
+                for (class, raw, optional_bdep) in dep_strings {
                     if raw.trim().is_empty() {
                         continue;
                     }
@@ -502,6 +515,18 @@ impl DependencyProvider for PortageProvider<'_> {
                         Ok(mut expr) => {
                             rewrite_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
+                            if optional_bdep {
+                                let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
+                                self.encode_grounded_exprs(
+                                    &filtered,
+                                    solvable,
+                                    meta.as_deref(),
+                                    &mut reqs,
+                                    &mut constrains,
+                                    Some((class, &mut typed)),
+                                );
+                                continue;
+                            }
                             // D-03: In cross-root mode, IDEPEND runs on host BROOT.
                             if class == DepClass::Idepend
                                 && let Some(broot) = &self.broot
@@ -532,6 +557,14 @@ impl DependencyProvider for PortageProvider<'_> {
                             );
                         }
                         Err(e) => {
+                            if optional_bdep {
+                                self.state.borrow_mut().warnings.push(format!(
+                                    "binpkg {} has unparseable optional {} string: {e}",
+                                    pkg.cpv,
+                                    class.as_str()
+                                ));
+                                continue;
+                            }
                             let sid = self.state.borrow_mut().arena.intern_exclusion(
                                 ExclusionTag::InvalidMetadata {
                                     detail: format!("binpkg {} deps: {e}", pkg.cpv),

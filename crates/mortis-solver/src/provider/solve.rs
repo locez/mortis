@@ -39,11 +39,16 @@ impl PortageProvider<'_> {
     ) -> (SolveOutcome, BTreeSet<Cpn>) {
         let t_solve = std::time::Instant::now();
         let mut complete_graph_vdb_idxs: HashSet<usize> = self.complete_graph_vdb_idxs.clone();
+        let mut banned_unequiv_binpkg_idxs: HashSet<usize> =
+            self.banned_unequiv_binpkg_idxs.clone();
         let mut provider = self;
         let mut all_missed = BTreeSet::new();
 
         const MAX_COMPLETE_GRAPH_PASSES: usize = 8;
-        for pass in 0..=MAX_COMPLETE_GRAPH_PASSES {
+        const MAX_BINPKG_BAN_PASSES: usize = 16;
+        let mut complete_graph_passes: usize = 0;
+        let mut binpkg_ban_passes: usize = 0;
+        loop {
             let (reqs, soft_reqs) = match provider.build_root_requirements(set_cache) {
                 Ok(r) => r,
                 Err(err) => {
@@ -138,6 +143,61 @@ impl PortageProvider<'_> {
                 );
             }
 
+            // Atom-scoped `_equiv_ebuild_visible` enforcement (`_emerge/depgraph.py:8059-8076`):
+            // under `-k`/`-g` (`!usepkgonly`), a `binpkg_no_equiv_ebuild` candidate
+            // may be selected only if at least one reachable active positive atom
+            // matches it AND has zero matching visible repo ebuilds. Otherwise ban
+            // the unrequested binpkg and re-solve so CDCL picks a valid alternative
+            // or emits the real conflict report.
+            let unjustified_binpkgs = solver
+                .provider()
+                .find_unjustified_unequiv_binpkgs(&solution);
+            if !unjustified_binpkgs.is_empty() {
+                all_missed.extend(solver.provider().take_missed_uncached());
+                if binpkg_ban_passes < MAX_BINPKG_BAN_PASSES {
+                    binpkg_ban_passes += 1;
+                    banned_unequiv_binpkg_idxs.extend(unjustified_binpkgs);
+                    provider = solver.provider().rebuild_with_passes(
+                        complete_graph_vdb_idxs.clone(),
+                        banned_unequiv_binpkg_idxs.clone(),
+                        set_cache,
+                    );
+                    continue;
+                }
+                let cpvs: Vec<String> = unjustified_binpkgs
+                    .iter()
+                    .map(|&bi| solver.provider().data.binpkgs.packages[bi].cpv.to_string())
+                    .collect();
+                let solve_ms = t_solve.elapsed().as_millis() as u64;
+                return (
+                    Err((
+                        mortis_plan::ConflictReport {
+                            reason: mortis_plan::ConflictReason::Unsatisfiable,
+                            summary: format!(
+                                "unverified binpkg validation pass limit ({MAX_BINPKG_BAN_PASSES}) exceeded for {}",
+                                cpvs.join(", ")
+                            ),
+                            explanation: format!(
+                                "Refusing to fall back to binary package(s) without visible equivalent ebuilds: {}",
+                                cpvs.join(", ")
+                            ),
+                            hints: vec![
+                                "Pass --usepkgonly (-K/-G) or unmask/keyword the matching ebuild(s)"
+                                    .to_owned(),
+                            ],
+                            config_fixes: Vec::new(),
+                            config_changes: Vec::new(),
+                            has_unfixable_conjunctive: true,
+                            withheld_license_conflict: false,
+                            license_alternatives: Vec::new(),
+                        },
+                        solve_ms,
+                        0,
+                    )),
+                    all_missed,
+                );
+            }
+
             // Portage `complete_if_new_ver` / `complete_if_new_use` / `--complete-graph`
             // guard: if planned changes would break any kept installed VDB package's
             // runtime deps, pull those VDB packages into SAT and re-solve. Fail closed
@@ -145,11 +205,14 @@ impl PortageProvider<'_> {
             let newly_broken = solver.provider().find_broken_kept_vdb_deps(&solution);
             if !newly_broken.is_empty() {
                 all_missed.extend(solver.provider().take_missed_uncached());
-                if pass < MAX_COMPLETE_GRAPH_PASSES {
+                if complete_graph_passes < MAX_COMPLETE_GRAPH_PASSES {
+                    complete_graph_passes += 1;
                     complete_graph_vdb_idxs.extend(newly_broken);
-                    provider = solver
-                        .provider()
-                        .rebuild_with_complete_graph(complete_graph_vdb_idxs.clone(), set_cache);
+                    provider = solver.provider().rebuild_with_passes(
+                        complete_graph_vdb_idxs.clone(),
+                        banned_unequiv_binpkg_idxs.clone(),
+                        set_cache,
+                    );
                     continue;
                 }
                 let broken_cpvs: Vec<String> = newly_broken
@@ -196,17 +259,111 @@ impl PortageProvider<'_> {
             all_missed.extend(solver.provider().take_missed_uncached());
             return (ordered_res, all_missed);
         }
-        unreachable!("complete-graph loop always returns on final pass")
+    }
+
+    /// Returns `binpkg_idx`s of selected `binpkg_no_equiv_ebuild` binary
+    /// packages not justified by any reachable active positive atom with
+    /// `!self.atom_has_visible_ebuild(atom)`. Fixed-point reachability from
+    /// root targets and already-justified solvables prevents cycles of
+    /// unverified binpkgs from self-justifying.
+    fn find_unjustified_unequiv_binpkgs(&self, solution: &[SolvableId]) -> Vec<usize> {
+        if self.request.usepkgonly {
+            return Vec::new();
+        }
+        let mut chosen_branch: HashMap<u32, SolvableId> = HashMap::new();
+        let mut unequiv: Vec<(SolvableId, usize, Rc<CandidateMeta>)> = Vec::new();
+        let mut justified: HashSet<SolvableId> = HashSet::new();
+        let mut worklist: Vec<SolvableId> = Vec::new();
+
+        {
+            let st = self.state.borrow();
+            for &sid in solution {
+                match st.arena.solvables[sid.to_index()] {
+                    SolvableEntry::AnyOfBranch { group_id, .. } => {
+                        chosen_branch.insert(group_id, sid);
+                    }
+                    SolvableEntry::Binpkg { binpkg_idx, .. } => {
+                        if let Some(m) = st.meta.get(&sid) {
+                            if m.binpkg_no_equiv_ebuild {
+                                unequiv.push((sid, binpkg_idx, Rc::clone(m)));
+                            } else if justified.insert(sid) {
+                                worklist.push(sid);
+                            }
+                        }
+                    }
+                    _ => {
+                        if justified.insert(sid) {
+                            worklist.push(sid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if unequiv.is_empty() {
+            return Vec::new();
+        }
+
+        let justify_by_atom = |atom: &GroundedAtom,
+                               justified: &mut HashSet<SolvableId>,
+                               worklist: &mut Vec<SolvableId>| {
+            if atom.blocker.is_blocker() || self.is_grounded_provided(atom) {
+                return;
+            }
+            let matching: Vec<SolvableId> = unequiv
+                .iter()
+                .filter(|(sid, _, m)| !justified.contains(sid) && m.matches_atom(atom))
+                .map(|(sid, _, _)| *sid)
+                .collect();
+            if !matching.is_empty() && !self.atom_has_visible_ebuild(atom) {
+                for sid in matching {
+                    if justified.insert(sid) {
+                        worklist.push(sid);
+                    }
+                }
+            }
+        };
+
+        for atom in &self.root_positive_atoms {
+            justify_by_atom(atom, &mut justified, &mut worklist);
+        }
+
+        while let Some(sid) = worklist.pop() {
+            let flat = {
+                let st = self.state.borrow();
+                let Some(typed) = st.solvable_typed_deps.get(&sid) else {
+                    continue;
+                };
+                let mut atoms = Vec::new();
+                for (class, item) in typed {
+                    expand_chosen_branch_item(&st.arena, &chosen_branch, *class, item, &mut atoms);
+                }
+                atoms
+            };
+            for (_, atom) in &flat {
+                justify_by_atom(atom, &mut justified, &mut worklist);
+            }
+        }
+
+        unequiv
+            .into_iter()
+            .filter(|(sid, _, _)| !justified.contains(sid))
+            .map(|(_, binpkg_idx, _)| binpkg_idx)
+            .collect()
     }
 
     fn find_tightenable_any_of(
         &self,
         solution: &[SolvableId],
         tried_groups: &HashSet<u32>,
-    ) -> Option<(u32, VersionSetId, usize)> {
+    ) -> Option<(u32, Option<SolvableId>, VersionSetId, usize)> {
         let mut st = self.state.borrow_mut();
         for &sid in solution {
-            let SolvableEntry::AnyOfBranch { group_id, .. } = st.arena.solvables[sid.to_index()]
+            let SolvableEntry::AnyOfBranch {
+                owner_sid,
+                group_id,
+                ..
+            } = st.arena.solvables[sid.to_index()]
             else {
                 continue;
             };
@@ -224,7 +381,7 @@ impl PortageProvider<'_> {
                 let vs = st
                     .arena
                     .intern_vs(VersionSetKey::PinBranches { name, allowed });
-                return Some((group_id, vs, pos));
+                return Some((group_id, owner_sid, vs, pos));
             }
         }
         None
@@ -377,8 +534,8 @@ impl PortageProvider<'_> {
         for s in slots {
             let best_non_vdb = self
                 .visible_repo_candidates(&atom.cpn, Some(&s))
-                .chain(self.visible_binpkg_candidates(&atom.cpn, Some(&s)))
                 .filter(|(_, m)| m.matches_atom(atom))
+                .chain(self.visible_binpkg_candidates_for_atom(atom, Some(&s)))
                 .map(|(_, m)| m.cpv.version.clone())
                 .max();
             let vdb_ver = self
@@ -628,7 +785,7 @@ fn tighten_any_of(
     // no progress) or when the trial is UNSAT.
     const MAX_TIGHTEN_PASSES: usize = 16;
     for _ in 0..MAX_TIGHTEN_PASSES {
-        let Some((gid, pin_vs, prev_pos)) = solver
+        let Some((gid, owner_sid, pin_vs, prev_pos)) = solver
             .provider()
             .find_tightenable_any_of(solution, tried_groups)
         else {
@@ -642,10 +799,17 @@ fn tighten_any_of(
                 .constraints(trial.clone())
                 .soft_requirements(soft_reqs.to_vec()),
         ) {
+            // Reject trials where CDCL evaded `PinBranches` by dropping or
+            // reverting `owner_sid` instead of tightening the `|| ( )` choice.
+            let owner_kept = owner_sid.is_none_or(|osid| better.contains(&osid));
             let new_pos = solver.provider().any_of_chosen_pos(&better, gid);
-            *pinned_constraints = trial;
-            *solution = better;
-            if new_pos == Some(0) || new_pos.is_none_or(|p| p >= prev_pos) {
+            if owner_kept && new_pos.is_some_and(|p| p < prev_pos) {
+                *pinned_constraints = trial;
+                *solution = better;
+                if new_pos == Some(0) {
+                    tried_groups.insert(gid);
+                }
+            } else {
                 tried_groups.insert(gid);
             }
         } else {

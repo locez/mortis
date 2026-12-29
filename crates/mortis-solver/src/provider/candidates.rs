@@ -48,6 +48,9 @@ impl<'a> PortageProvider<'a> {
             &[]
         };
         idxs.iter().copied().filter_map(move |bi| {
+            if self.banned_unequiv_binpkg_idxs.contains(&bi) {
+                return None;
+            }
             let p = &self.data.binpkgs.packages[bi];
             if p.is_remote && !self.remote_binpkgs_enabled() {
                 return None;
@@ -91,6 +94,30 @@ impl<'a> PortageProvider<'a> {
         })
     }
 
+    /// Returns `true` if `atom` is matched by at least one visible repository
+    /// ebuild (Portage `_emerge/depgraph.py:8062`: `matched_packages` non-empty
+    /// after scanning `porttree`, which gates `_equiv_ebuild_visible`).
+    pub(super) fn atom_has_visible_ebuild(&self, atom: &GroundedAtom) -> bool {
+        self.visible_repo_candidates(&atom.cpn, None)
+            .any(|(_, m)| m.matches_atom(atom))
+    }
+
+    /// Iterates visible binary packages matching `atom` (optionally restricted
+    /// to `slot`), enforcing Portage's atom-scoped `_equiv_ebuild_visible` rule:
+    /// binpkgs without a visible equivalent ebuild are skipped only when at
+    /// least one visible repo ebuild already matches `atom`.
+    pub(super) fn visible_binpkg_candidates_for_atom<'s>(
+        &'s self,
+        atom: &'s GroundedAtom,
+        slot: Option<&'s str>,
+    ) -> impl Iterator<Item = (usize, Rc<CandidateMeta>)> + use<'s, 'a> {
+        let ebuild_matched = !self.request.usepkgonly && self.atom_has_visible_ebuild(atom);
+        self.visible_binpkg_candidates(&atom.cpn, slot)
+            .filter(move |(_, m)| {
+                m.matches_atom(atom) && (!ebuild_matched || !m.binpkg_no_equiv_ebuild)
+            })
+    }
+
     /// Returns `true` if `slot` has at least one visible non-VDB candidate
     /// matching `atom`.
     pub(super) fn slot_has_visible_match(
@@ -100,8 +127,11 @@ impl<'a> PortageProvider<'a> {
         atom: &GroundedAtom,
     ) -> bool {
         self.visible_repo_candidates(cpn, Some(slot))
-            .chain(self.visible_binpkg_candidates(cpn, Some(slot)))
             .any(|(_, m)| m.matches_atom(atom))
+            || self
+                .visible_binpkg_candidates_for_atom(atom, Some(slot))
+                .next()
+                .is_some()
     }
 
     /// Returns the `Slot` of a visible repo/binpkg candidate with the exact same
@@ -147,9 +177,13 @@ impl<'a> PortageProvider<'a> {
         //    if the old slot has no visible `>= installed` candidate AND the
         //    highest visible candidate across all slots is `>= installed` in a
         //    different main slot.
+        let has_any_repo_vis = self.visible_repo_candidates(&cpn, None).next().is_some();
         let old_slot_active = self
             .visible_repo_candidates(&cpn, Some(old_slot))
-            .chain(self.visible_binpkg_candidates(&cpn, Some(old_slot)))
+            .chain(
+                self.visible_binpkg_candidates(&cpn, Some(old_slot))
+                    .filter(|(_, m)| !has_any_repo_vis || !m.binpkg_no_equiv_ebuild),
+            )
             .any(|(_, m)| m.cpv.version >= vdb_meta.cpv.version);
         if old_slot_active {
             return None;
@@ -239,6 +273,7 @@ impl<'a> PortageProvider<'a> {
             excluded: None,
             is_vdb: true,
             is_binpkg: false,
+            binpkg_no_equiv_ebuild: false,
             speculative_subslot_rebuild: false,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
@@ -316,6 +351,7 @@ impl<'a> PortageProvider<'a> {
             excluded,
             is_vdb: false,
             is_binpkg: false,
+            binpkg_no_equiv_ebuild: false,
             speculative_subslot_rebuild: false,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
@@ -523,6 +559,9 @@ impl<'a> PortageProvider<'a> {
 
         if self.binpkgs_enabled() {
             for &binpkg_idx in self.binpkg_indices_for_cpn(cpn) {
+                if self.banned_unequiv_binpkg_idxs.contains(&binpkg_idx) {
+                    continue;
+                }
                 let pkg = &self.data.binpkgs.packages[binpkg_idx];
                 if pkg.is_remote && !self.remote_binpkgs_enabled() {
                     continue;
@@ -682,9 +721,9 @@ impl<'a> PortageProvider<'a> {
         b: &CandidateMeta,
         installed_repo: Option<&str>,
     ) -> std::cmp::Ordering {
-        b.cpv
-            .version
-            .cmp(&a.cpv.version)
+        a.binpkg_no_equiv_ebuild
+            .cmp(&b.binpkg_no_equiv_ebuild)
+            .then_with(|| b.cpv.version.cmp(&a.cpv.version))
             .then_with(|| b.is_binpkg.cmp(&a.is_binpkg))
             .then_with(|| {
                 if a.is_binpkg && b.is_binpkg {

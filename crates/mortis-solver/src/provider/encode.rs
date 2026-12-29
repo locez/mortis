@@ -135,6 +135,7 @@ impl PortageProvider<'_> {
         struct SlotRank {
             is_superseded: bool,
             is_changed_target: bool,
+            has_verified_viable: bool,
             has_viable: bool,
             has_vdb: bool,
             max_viable_ver: Option<mortis_pms::Version>,
@@ -149,17 +150,33 @@ impl PortageProvider<'_> {
                     .canonical_vdb_idx_for_slot(cpn, &slot)
                     .map(|vi| self.cached_vdb_meta(vi).cpv.version.clone());
                 let has_vdb = vdb_ver.is_some();
-                let visible_non_vdb_max = self
+                let mut verified_non_vdb_max: Option<mortis_pms::Version> = None;
+                let mut unverified_binpkg_max: Option<mortis_pms::Version> = None;
+                for (_, m) in self
                     .visible_repo_candidates(cpn, Some(&slot))
                     .chain(self.visible_binpkg_candidates(cpn, Some(&slot)))
-                    .map(|(_, m)| m.cpv.version.clone())
-                    .max();
-                let has_viable =
-                    visible_non_vdb_max.is_some() || (has_vdb && !self.request.empty_tree);
-                let max_viable_ver = if self.request.empty_tree {
-                    visible_non_vdb_max
+                {
+                    let slot_max = if m.binpkg_no_equiv_ebuild {
+                        &mut unverified_binpkg_max
+                    } else {
+                        &mut verified_non_vdb_max
+                    };
+                    if slot_max.as_ref().is_none_or(|cur| m.cpv.version > *cur) {
+                        *slot_max = Some(m.cpv.version.clone());
+                    }
+                }
+                let has_verified_viable =
+                    verified_non_vdb_max.is_some() || (has_vdb && !self.request.empty_tree);
+                let has_viable = has_verified_viable || unverified_binpkg_max.is_some();
+                let non_vdb_max = if has_verified_viable {
+                    verified_non_vdb_max
                 } else {
-                    visible_non_vdb_max.into_iter().chain(vdb_ver.clone()).max()
+                    unverified_binpkg_max
+                };
+                let max_viable_ver = if self.request.empty_tree {
+                    non_vdb_max
+                } else {
+                    non_vdb_max.into_iter().chain(vdb_ver.clone()).max()
                 };
                 let max_any_ver = self
                     .data
@@ -179,6 +196,7 @@ impl PortageProvider<'_> {
                 SlotRank {
                     is_superseded,
                     is_changed_target,
+                    has_verified_viable,
                     has_viable,
                     has_vdb,
                     max_viable_ver,
@@ -191,6 +209,7 @@ impl PortageProvider<'_> {
             a.is_superseded
                 .cmp(&b.is_superseded)
                 .then_with(|| b.is_changed_target.cmp(&a.is_changed_target))
+                .then_with(|| b.has_verified_viable.cmp(&a.has_verified_viable))
                 .then_with(|| b.has_viable.cmp(&a.has_viable))
                 .then_with(|| {
                     if prefer_installed_slot {
@@ -752,11 +771,12 @@ impl PortageProvider<'_> {
         self.record_missed_uncached(&atom.cpn);
         self.has_matching_vdb(atom, self.request.empty_tree)
             || self
-                .visible_binpkg_candidates(&atom.cpn, None)
-                .any(|(_, m)| m.matches_atom(atom))
-            || self
                 .visible_repo_candidates(&atom.cpn, None)
                 .any(|(_, m)| m.matches_atom(atom))
+            || self
+                .visible_binpkg_candidates_for_atom(atom, None)
+                .next()
+                .is_some()
     }
 
     /// Filters optional build-time (`DEPEND`/`BDEPEND`) expressions of an

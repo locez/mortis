@@ -80,6 +80,11 @@ pub(crate) struct CandidateMeta {
     pub(crate) is_vdb: bool,
     /// True if this is a binary package candidate.
     pub(crate) is_binpkg: bool,
+    /// True for a binary package under `-k`/`-g` (`!usepkgonly`) whose exact
+    /// equivalent repo ebuild is absent or masked/unkeyworded (Portage
+    /// `_equiv_ebuild_visible == False`; eligible only when no visible repo
+    /// ebuild matches the queried atom).
+    pub(crate) binpkg_no_equiv_ebuild: bool,
     /// True if VDB was demoted ONLY due to a speculative sub-slot trigger.
     pub(crate) speculative_subslot_rebuild: bool,
     /// True if VDB had a USE (`-N`/`-U`) or `--changed-slot` same-version rebuild trigger.
@@ -182,6 +187,9 @@ pub(crate) struct PortageProvider<'a> {
     pub(crate) root_target_slots: HashSet<(Cpn, String)>,
     /// Positive unslotted/`*` multi-slot root atoms eligible for post-solve tightening.
     pub(super) root_unslotted_atoms: Vec<GroundedAtom>,
+    /// All positive non-provided root atoms (CLI + expanded `@sets`), used to
+    /// validate atom-scoped `_equiv_ebuild_visible` justification on binpkgs.
+    pub(super) root_positive_atoms: Vec<GroundedAtom>,
     /// `(Cpn, Slot)` pairs forced by `@preserved-rebuild`.
     pub(super) preserved_slots: HashSet<(Cpn, String)>,
     /// Installed VDB bound sub-slot deps where repos contain another sub-slot.
@@ -208,6 +216,10 @@ pub(crate) struct PortageProvider<'a> {
     /// Installed VDB indices pulled into SAT by the post-solve kept-VDB
     /// reverse-dependency integrity guard (`complete_if_new_ver`/`complete_if_new_use`).
     pub(super) complete_graph_vdb_idxs: HashSet<usize>,
+    /// Binary packages (`binpkg_idx`) with `binpkg_no_equiv_ebuild == true`
+    /// that were selected only by atoms with visible repo ebuilds and banned
+    /// for re-solve so CDCL picks a valid fallback or emits the real conflict.
+    pub(super) banned_unequiv_binpkg_idxs: HashSet<usize>,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
 }
@@ -321,6 +333,7 @@ impl<'a> PortageProvider<'a> {
             reinstall_target_slots: HashSet::new(),
             root_target_slots: HashSet::new(),
             root_unslotted_atoms: Vec::new(),
+            root_positive_atoms: Vec::new(),
             preserved_slots: HashSet::new(),
             subslot_bindings,
             vdb_bindings_by_idx,
@@ -334,6 +347,7 @@ impl<'a> PortageProvider<'a> {
             binpkg_effective_by_cpn,
             accept_chosts,
             complete_graph_vdb_idxs: HashSet::new(),
+            banned_unequiv_binpkg_idxs: HashSet::new(),
             state: RefCell::new(ProviderState {
                 arena,
                 slot_candidates: HashMap::new(),
@@ -389,9 +403,10 @@ impl<'a> PortageProvider<'a> {
         &self.updates
     }
 
-    fn rebuild_with_complete_graph(
+    fn rebuild_with_passes(
         &self,
         complete_graph_vdb_idxs: HashSet<usize>,
+        banned_unequiv_binpkg_idxs: HashSet<usize>,
         set_cache: &mut SetExpansionCache<'_>,
     ) -> Self {
         let mut next = Self::new(
@@ -402,6 +417,7 @@ impl<'a> PortageProvider<'a> {
             set_cache,
         );
         next.complete_graph_vdb_idxs = complete_graph_vdb_idxs;
+        next.banned_unequiv_binpkg_idxs = banned_unequiv_binpkg_idxs;
         next
     }
 
@@ -501,6 +517,7 @@ impl<'a> PortageProvider<'a> {
         }
 
         self.root_unslotted_atoms.clear();
+        self.root_positive_atoms.clear();
         let mut reqs = Vec::new();
         let mut soft_reqs = Vec::new();
         let empty_use = BTreeSet::new();
@@ -512,6 +529,7 @@ impl<'a> PortageProvider<'a> {
             if grounded.blocker.is_blocker() {
                 continue;
             }
+            self.root_positive_atoms.push(grounded.clone());
             if grounded.slot.as_ref().and_then(SlotDep::slot).is_none()
                 && self
                     .state

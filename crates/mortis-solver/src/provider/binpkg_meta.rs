@@ -13,17 +13,18 @@ use super::{CandidateMeta, PortageProvider};
 use crate::model::{ExclusionTag, deps_changed_vs_ebuild, eval_token_expr, reinstall_for_flags};
 
 impl PortageProvider<'_> {
-    /// Portage `_equiv_ebuild_visible` parity under `-k`/`-g` (`!usepkgonly`):
-    /// rejects binpkgs whose equivalent repo ebuild is masked/unkeyworded/
-    /// unlicensed/banned, or whose version was treecleaned while the repo
-    /// still provides visible ebuilds for `eff_cpn`.
-    fn equiv_ebuild_exclusion(
+    /// Portage `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:7427-7445`):
+    /// returns `true` when the binpkg has an exact-CPV visible repository ebuild
+    /// (checking the binpkg's own repo first, then any repo if absent there).
+    fn has_visible_equiv_ebuild(
         &self,
         eff_cpv: &Cpv,
         eff_cpn: &Cpn,
         binpkg_repo: Option<&str>,
-    ) -> Option<ExclusionTag> {
-        let repo_idxs = self.data.repos.by_cpn.get(eff_cpn)?;
+    ) -> bool {
+        let Some(repo_idxs) = self.data.repos.by_cpn.get(eff_cpn) else {
+            return false;
+        };
         let is_vis = |ri: usize| {
             !matches!(
                 self.cached_repo_meta(ri).excluded,
@@ -44,33 +45,12 @@ impl PortageProvider<'_> {
                 p.cpv == *eff_cpv && p.repo == repo
             })
         {
-            return (!is_vis(ri))
-                .then(|| self.cached_repo_meta(ri).excluded.clone())
-                .flatten();
-        }
-        let mut exact_excl: Option<ExclusionTag> = None;
-        let mut found_exact = false;
-        for &ri in repo_idxs {
-            if self.data.repos.packages[ri].cpv == *eff_cpv {
-                found_exact = true;
-                if is_vis(ri) {
-                    return None;
-                }
-                if exact_excl.is_none() {
-                    exact_excl = self.cached_repo_meta(ri).excluded.clone();
-                }
-            }
-        }
-        if found_exact {
-            return exact_excl;
+            return is_vis(ri);
         }
         repo_idxs
             .iter()
             .copied()
-            .any(is_vis)
-            .then(|| ExclusionTag::BinpkgExcluded {
-                reason: "equivalent ebuild is not available in repository".to_owned(),
-            })
+            .any(|ri| self.data.repos.packages[ri].cpv == *eff_cpv && is_vis(ri))
     }
 
     pub(crate) fn cached_binpkg_meta(&self, binpkg_idx: usize) -> Rc<CandidateMeta> {
@@ -206,10 +186,6 @@ impl PortageProvider<'_> {
             Some(ExclusionTag::Restrict {
                 missing: rest.missing_restrict,
             })
-        } else if !self.request.usepkgonly
-            && let Some(tag) = self.equiv_ebuild_exclusion(&eff_cpv, &eff_cpn, binpkg_repo)
-        {
-            Some(tag)
         } else if self.should_check_binpkg_use() && !use_diff.is_empty() {
             Some(ExclusionTag::BinpkgUseMismatch { flags: use_diff })
         } else if check_changed_deps
@@ -219,6 +195,9 @@ impl PortageProvider<'_> {
         } else {
             None
         };
+
+        let binpkg_no_equiv_ebuild = !self.request.usepkgonly
+            && !self.has_visible_equiv_ebuild(&eff_cpv, &eff_cpn, binpkg_repo);
 
         let prio = pkg
             .binhost
@@ -241,6 +220,7 @@ impl PortageProvider<'_> {
             excluded,
             is_vdb: false,
             is_binpkg: true,
+            binpkg_no_equiv_ebuild,
             speculative_subslot_rebuild: false,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,

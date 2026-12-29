@@ -863,6 +863,8 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str
             lambda: _run_dynamic_deps_and_nomerge_tree_m97(mortis_bin, base, arch, chost, clean_env, nonroot),
             # Portage 3.0.83 bdeps="auto" parity (M98a–c).
             lambda: _run_bdeps_auto_m98(mortis_bin, base, arch, chost, clean_env, nonroot),
+            # Atom-scoped _equiv_ebuild_visible, AnyOf same-CPN slot upgrades, & binpkg --with-bdeps=y (M99a–c).
+            lambda: _run_binpkg_bdeps_and_anyof_m99(mortis_bin, base, arch, chost, clean_env, nonroot),
         ]
         for res in run_parallel_buffered(sub_tasks, jobs):
             failures.extend(res)
@@ -1853,6 +1855,68 @@ def _run_dynamic_deps_and_nomerge_tree_m97(
     return failures
 
 
+def _run_exact_sat_case(
+    mortis_bin: Path,
+    name: str,
+    eprefix: Path,
+    flags: list[str],
+    base_clean: dict,
+    nonroot: dict,
+    failures: list[str],
+    *,
+    want_cpvs: set[str] | None,
+):
+    em_env = {**base_clean, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
+    e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
+    m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags]
+    t0 = time.monotonic()
+    pe = run_cmd(e_cmd, env=em_env)
+    t_e = time.monotonic() - t0
+    t1 = time.monotonic()
+    pm = run_cmd(m_cmd, env=em_env)
+    t_m = time.monotonic() - t1
+    if want_cpvs is None:
+        m_unsat = pm.returncode == 1
+        if m_unsat:
+            try:
+                m_unsat = json.loads(pm.stdout).get("status") == "unsat"
+            except Exception:
+                m_unsat = False
+        if pe.returncode == 0 or not m_unsat:
+            msg = (
+                f"[{name}] expected UNSAT: emerge={pe.returncode} mortis={pm.returncode} "
+                f"(mortis={(pm.stderr or pm.stdout).strip().splitlines()[-3:]!r})"
+            )
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            print(f"  [OK] {name}: both exited UNSAT (emerge {t_e:.2f}s / mortis {t_m:.2f}s)")
+        return
+    if pe.returncode != 0 or pm.returncode != 0:
+        msg = (
+            f"[{name}] unexpected rc: emerge={pe.returncode} mortis={pm.returncode} "
+            f"(emerge={(pe.stderr or pe.stdout).strip().splitlines()[-3:]!r}, "
+            f"mortis={(pm.stderr or pm.stdout).strip().splitlines()[-3:]!r})"
+        )
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+        return
+    e_map = parse_emerge_pv(pe.stdout)
+    m_map = parse_mortis_resolve(pm.stdout)
+    diffs = diff_common_sat_actions(e_map, m_map, check_repo=True)
+    if set(e_map) != want_cpvs:
+        diffs.append(f"emerge={sorted(e_map)} want={sorted(want_cpvs)}")
+    if set(m_map) != want_cpvs:
+        diffs.append(f"mortis={sorted(m_map)} want={sorted(want_cpvs)}")
+    if diffs:
+        msg = f"[{name}] {'; '.join(diffs)}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+    else:
+        sp = (t_e / t_m) if t_m > 0 else 0.0
+        print(f"  [OK] {name}: {len(m_map)} actions exact match {sorted(m_map)} (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x)")
+
+
 def _run_bdeps_auto_m98(
     mortis_bin: Path,
     base: Path,
@@ -1868,41 +1932,9 @@ def _run_bdeps_auto_m98(
     base_clean = {k: v for k, v in clean_env.items() if k != "EMERGE_DEFAULT_OPTS"}
 
     def _run_m98_case(name: str, eprefix: Path, flags: list[str], *, want_cpvs: set[str]):
-        base_e = {**base_clean, **nonroot}
-        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
-        e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
-        m_cmd = [
-            str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags,
-        ]
-        t0 = time.monotonic()
-        pe = run_cmd(e_cmd, env=em_env)
-        t_e = time.monotonic() - t0
-        t1 = time.monotonic()
-        pm = run_cmd(m_cmd, env=em_env)
-        t_m = time.monotonic() - t1
-        if pe.returncode != 0 or pm.returncode != 0:
-            msg = (
-                f"[{name}] unexpected rc: emerge={pe.returncode} mortis={pm.returncode} "
-                f"(emerge={(pe.stderr or pe.stdout).strip().splitlines()[-3:]!r}, "
-                f"mortis={(pm.stderr or pm.stdout).strip().splitlines()[-3:]!r})"
-            )
-            print(f"  [FAIL] {msg}")
-            failures.append(msg)
-            return
-        e_map = parse_emerge_pv(pe.stdout)
-        m_map = parse_mortis_resolve(pm.stdout)
-        diffs = diff_common_sat_actions(e_map, m_map, check_repo=True)
-        if set(e_map) != want_cpvs:
-            diffs.append(f"emerge={sorted(e_map)} want={sorted(want_cpvs)}")
-        if set(m_map) != want_cpvs:
-            diffs.append(f"mortis={sorted(m_map)} want={sorted(want_cpvs)}")
-        if diffs:
-            msg = f"[{name}] {'; '.join(diffs)}"
-            print(f"  [FAIL] {msg}")
-            failures.append(msg)
-        else:
-            sp = (t_e / t_m) if t_m > 0 else 0.0
-            print(f"  [OK] {name}: {len(m_map)} actions exact match {sorted(m_map)} (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x)")
+        _run_exact_sat_case(
+            mortis_bin, name, eprefix, flags, base_clean, nonroot, failures, want_cpvs=want_cpvs
+        )
 
     # --- M98a & M98c: Binpkg-installed dev-vcs/git with available repo BDEPEND (not in VDB) ---
     ep98a, repo98a, _ = _init_safety_root(sbase / "m98a", arch, chost)
@@ -1955,6 +1987,219 @@ def _run_bdeps_auto_m98(
         "M98b-bdeps-auto-skips-removed-and-masked-bdep",
         ep98b, ["-uDN1", "--dynamic-deps=n", "app-misc/historic-pkg"],
         want_cpvs=set(),
+    )
+
+    return failures
+
+
+def _run_binpkg_bdeps_and_anyof_m99(
+    mortis_bin: Path,
+    base: Path,
+    arch: str,
+    chost: str,
+    clean_env: dict,
+    nonroot: dict,
+) -> list[str]:
+    print("=== Tier 3e-4: Atom-Scoped _equiv_ebuild_visible, AnyOf Multi-Slot & Binpkg BDEPEND (M99a–c) ===")
+    sbase = base / "sat_m99"
+    shutil.rmtree(sbase, ignore_errors=True)
+    failures: list[str] = []
+    base_clean = {k: v for k, v in clean_env.items() if k != "EMERGE_DEFAULT_OPTS"}
+
+    def _run_m99(name: str, eprefix: Path, flags: list[str], *, want_cpvs: set[str] | None):
+        _run_exact_sat_case(
+            mortis_bin, name, eprefix, flags, base_clean, nonroot, failures, want_cpvs=want_cpvs
+        )
+
+    # M99a: Live binpkg ahead of repo snapshot (`automake-1.20` + `automake-wrapper` mirror)
+    ep99a, repo99a, pkg99a = _init_safety_root(sbase / "m99a", arch, chost)
+    _write_ebuild_and_cache(repo99a, "app-misc", "wrap-1", slot="0")
+    _write_ebuild_and_cache(repo99a, "app-misc", "wrap-2", slot="0", keywords=f"~{arch}")
+    _write_ebuild_and_cache(repo99a, "app-misc", "am-1.0", slot="1", rdepend=">=app-misc/wrap-1")
+    _write_ebuild_and_cache(repo99a, "app-misc", "am-2.0", slot="2", keywords=f"~{arch}", rdepend=">=app-misc/wrap-2")
+    _write_ebuild_and_cache(
+        repo99a, "app-misc", "zlib-sim-1.0",
+        bdepend="|| ( >=app-misc/am-2.0:2 >=app-misc/am-1.0:1 )",
+    )
+    _write_ebuild_and_cache(repo99a, "app-misc", "libtool-sim-1.0", rdepend=">=app-misc/am-1.0:*")
+    _write_ebuild_and_cache(repo99a, "app-misc", "ahead-1.0")
+    write_synthetic_vdb(ep99a, "app-misc", "wrap-1", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep99a, "app-misc", "am-1.0", slot="1", rdepend=">=app-misc/wrap-1", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(
+        ep99a, "app-misc", "zlib-sim-1.0",
+        bdepend="|| ( >=app-misc/am-2.0:2 >=app-misc/am-1.0:1 )",
+        repo="safety", counter=3, with_bin=False,
+    )
+    write_synthetic_vdb(ep99a, "app-misc", "libtool-sim-1.0", rdepend=">=app-misc/am-1.0:*", repo="safety", counter=4, with_bin=False)
+    write_synthetic_vdb(ep99a, "app-misc", "ahead-1.0", repo="safety", counter=5, with_bin=False)
+    _write_binpkg_catalog(
+        pkg99a,
+        arch,
+        chost,
+        [
+            {"CPV": "app-misc/am-2.0", "SLOT": "2", "REPO": "safety", "KEYWORDS": arch, "RDEPEND": ">=app-misc/wrap-2"},
+            {"CPV": "app-misc/wrap-2", "SLOT": "0", "REPO": "safety", "KEYWORDS": arch},
+            {"CPV": "app-misc/ahead-2.0", "SLOT": "0", "REPO": "safety", "KEYWORDS": arch},
+        ],
+    )
+    (ep99a / "var/lib/portage/world").write_text("app-misc/zlib-sim\napp-misc/am:1\napp-misc/ahead\n")
+    _run_m99(
+        "M99a1-binhost-ahead-anyof-uDNk-bdeps-y",
+        ep99a, ["-uDNk", "--with-bdeps=y", "--dynamic-deps=n", "@world"],
+        want_cpvs={"app-misc/am-2.0", "app-misc/wrap-2"},
+    )
+    _run_m99(
+        "M99a2-binhost-ahead-uDNk-default-skips-bdeps",
+        ep99a, ["-uDNk", "--dynamic-deps=n", "@world"],
+        want_cpvs=set(),
+    )
+    _run_m99(
+        "M99a3-binhost-ahead-source-uDN-bdeps-y",
+        ep99a, ["-uDN", "--with-bdeps=y", "--dynamic-deps=n", "@world"],
+        want_cpvs=set(),
+    )
+    _run_m99(
+        "M99a4-star-atom-visible-repo-blocks-binpkg-ahead",
+        ep99a, ["-uDN1k", "--with-bdeps=y", "--dynamic-deps=n", "app-misc/libtool-sim"],
+        want_cpvs=set(),
+    )
+    # Blocked visible repo ebuild must NOT silently fall back to unverified binpkg,
+    # unless another active atom has zero visible repo ebuilds (`need2`).
+    _write_ebuild_and_cache(repo99a, "app-misc", "foo-1.0")
+    _write_ebuild_and_cache(repo99a, "app-misc", "foo-2.0", keywords=f"~{arch}")
+    _write_ebuild_and_cache(repo99a, "app-misc", "blk-1.0", rdepend="!<=app-misc/foo-1.0")
+    _write_ebuild_and_cache(repo99a, "app-misc", "need2-1.0", rdepend=">=app-misc/foo-2.0")
+    _write_ebuild_and_cache(repo99a, "app-misc", "ms-1.0", slot="1")
+    _write_ebuild_and_cache(repo99a, "app-misc", "ms-2.0", slot="2", keywords=f"~{arch}")
+    _write_ebuild_and_cache(repo99a, "app-misc", "msblk-1.0", rdepend="!app-misc/ms:1")
+    _write_binpkg_catalog(
+        pkg99a,
+        arch,
+        chost,
+        [
+            {"CPV": "app-misc/am-2.0", "SLOT": "2", "REPO": "safety", "KEYWORDS": arch, "RDEPEND": ">=app-misc/wrap-2"},
+            {"CPV": "app-misc/wrap-2", "SLOT": "0", "REPO": "safety", "KEYWORDS": arch},
+            {"CPV": "app-misc/ahead-2.0", "SLOT": "0", "REPO": "safety", "KEYWORDS": arch},
+            {"CPV": "app-misc/foo-2.0", "SLOT": "0", "REPO": "safety", "KEYWORDS": arch},
+            {"CPV": "app-misc/ms-2.0", "SLOT": "2", "REPO": "safety", "KEYWORDS": arch},
+        ],
+    )
+    _run_m99(
+        "M99a5-same-slot-blocked-no-unequiv-binpkg-fallback",
+        ep99a, ["-1k", "app-misc/foo", "app-misc/blk"],
+        want_cpvs=None,
+    )
+    _run_m99(
+        "M99a6-multi-slot-blocked-no-unequiv-binpkg-fallback",
+        ep99a, ["-1k", "app-misc/ms", "app-misc/msblk"],
+        want_cpvs=None,
+    )
+    _run_m99(
+        "M99a7-shared-slot-justified-unequiv-binpkg",
+        ep99a, ["-1k", "app-misc/foo", "app-misc/need2", "app-misc/blk"],
+        want_cpvs={"app-misc/blk-1.0", "app-misc/foo-2.0", "app-misc/need2-1.0"},
+    )
+
+    # M99b: Same-CPN multi-slot AnyOf upgrade (forward, reversed, non-deep keep,
+    # no-downgrade, in-graph tier 2/3, --exclude slot scope, virtual/* multi-slot)
+    ep99b, repo99b, _ = _init_safety_root(sbase / "m99b", arch, chost)
+    (repo99b / "profiles/categories").write_text("app-misc\ndev-libs\nsys-devel\nvirtual\n")
+    (repo99b / "metadata/md5-cache/virtual").mkdir(parents=True, exist_ok=True)
+    _write_ebuild_and_cache(repo99b, "app-misc", "am-1.0", slot="1")
+    _write_ebuild_and_cache(repo99b, "app-misc", "am-2.0", slot="2")
+    _write_ebuild_and_cache(repo99b, "app-misc", "sd-1.0", slot="1")
+    _write_ebuild_and_cache(repo99b, "app-misc", "sd-2.0", slot="2")
+    _write_ebuild_and_cache(repo99b, "app-misc", "rev-parent-1.0", rdepend="|| ( >=app-misc/am-1.0:1 >=app-misc/am-2.0:2 )")
+    _write_ebuild_and_cache(repo99b, "app-misc", "sd-parent-1.0", rdepend="|| ( app-misc/sd:1 app-misc/sd:2 )")
+    _write_ebuild_and_cache(repo99b, "app-misc", "up-parent-1.0")
+    _write_ebuild_and_cache(repo99b, "app-misc", "up-parent-2.0", rdepend="|| ( >=app-misc/am-2.0:2 >=app-misc/am-1.0:1 )")
+    _write_ebuild_and_cache(repo99b, "app-misc", "ingraph-1.0")
+    _write_ebuild_and_cache(repo99b, "app-misc", "bar-1.0", slot="1")
+    _write_ebuild_and_cache(repo99b, "app-misc", "bar-1.5", slot="1")
+    _write_ebuild_and_cache(repo99b, "app-misc", "bar-2.0", slot="2")
+    _write_ebuild_and_cache(repo99b, "app-misc", "pfwd-1.0", rdepend="|| ( app-misc/ingraph app-misc/bar:2 )")
+    _write_ebuild_and_cache(repo99b, "app-misc", "prev-1.0", rdepend="|| ( app-misc/bar:2 app-misc/ingraph )")
+    _write_ebuild_and_cache(repo99b, "virtual", "vam-1.0", slot="1")
+    _write_ebuild_and_cache(repo99b, "virtual", "vam-2.0", slot="2")
+    _write_ebuild_and_cache(repo99b, "app-misc", "vpar-1.0", rdepend="|| ( >=virtual/vam-1.0:1 >=virtual/vam-2.0:2 )")
+    write_synthetic_vdb(ep99b, "app-misc", "am-1.0", slot="1", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep99b, "app-misc", "sd-2.0", slot="2", repo="safety", counter=2, with_bin=False)
+    write_synthetic_vdb(ep99b, "app-misc", "rev-parent-1.0", rdepend="|| ( >=app-misc/am-1.0:1 >=app-misc/am-2.0:2 )", repo="safety", counter=3, with_bin=False)
+    write_synthetic_vdb(ep99b, "app-misc", "sd-parent-1.0", rdepend="|| ( app-misc/sd:1 app-misc/sd:2 )", repo="safety", counter=4, with_bin=False)
+    write_synthetic_vdb(ep99b, "app-misc", "up-parent-1.0", repo="safety", counter=5, with_bin=False)
+    write_synthetic_vdb(ep99b, "app-misc", "bar-1.0", slot="1", repo="safety", counter=6, with_bin=False)
+    write_synthetic_vdb(ep99b, "virtual", "vam-1.0", slot="1", repo="safety", counter=7, with_bin=False)
+    write_synthetic_vdb(ep99b, "app-misc", "vpar-1.0", rdepend="|| ( >=virtual/vam-1.0:1 >=virtual/vam-2.0:2 )", repo="safety", counter=8, with_bin=False)
+    (ep99b / "var/lib/portage/world").write_text("app-misc/rev-parent\napp-misc/am:1\napp-misc/sd-parent\n")
+    _run_m99(
+        "M99b1-anyof-reversed-same-cpn-upgrades-no-downgrade",
+        ep99b, ["-uDN", "--dynamic-deps=n", "@world"],
+        want_cpvs={"app-misc/am-2.0"},
+    )
+    _run_m99(
+        "M99b2-anyof-nondeep-u1-keeps-installed-slot",
+        ep99b, ["-u1", "--dynamic-deps=n", "app-misc/up-parent"],
+        want_cpvs={"app-misc/up-parent-2.0"},
+    )
+    _run_m99(
+        "M99b3a-anyof-ingraph-beats-orphan-vdb-fwd",
+        ep99b, ["-uD1", "--dynamic-deps=n", "app-misc/ingraph", "app-misc/pfwd"],
+        want_cpvs={"app-misc/ingraph-1.0", "app-misc/pfwd-1.0"},
+    )
+    _run_m99(
+        "M99b3b-anyof-ingraph-beats-orphan-vdb-rev",
+        ep99b, ["-uD1", "--dynamic-deps=n", "app-misc/ingraph", "app-misc/prev"],
+        want_cpvs={"app-misc/ingraph-1.0", "app-misc/prev-1.0"},
+    )
+    _run_m99(
+        "M99b4a-anyof-exclude-old-slot-still-upgrades-new-slot",
+        ep99b, ["-uDN", "--exclude", "app-misc/am:1", "--dynamic-deps=n", "@world"],
+        want_cpvs={"app-misc/am-2.0"},
+    )
+    _run_m99(
+        "M99b4b-anyof-exclude-new-slot-keeps-installed-slot",
+        ep99b, ["-uDN", "--exclude", "app-misc/am:2", "--dynamic-deps=n", "@world"],
+        want_cpvs=set(),
+    )
+    _run_m99(
+        "M99b5-anyof-virtual-multislot-upgrades",
+        ep99b, ["-uDN1", "--dynamic-deps=n", "app-misc/vpar"],
+        want_cpvs={"virtual/vam-2.0"},
+    )
+
+    # M99c: Binpkg optional DEPEND/BDEPEND under --with-bdeps=y (skipping ghost/blocker) vs default
+    ep99c, repo99c, pkg99c = _init_safety_root(sbase / "m99c", arch, chost)
+    _write_ebuild_and_cache(repo99c, "app-misc", "blk-victim-1.0")
+    _write_ebuild_and_cache(repo99c, "app-misc", "real-bdep-1.0")
+    _write_ebuild_and_cache(repo99c, "app-misc", "real-dep-1.0")
+    _write_ebuild_and_cache(repo99c, "app-misc", "bin-cons-1.0")
+    _write_ebuild_and_cache(repo99c, "app-misc", "bin-cons-2.0", depend="app-misc/real-dep", bdepend="app-misc/real-bdep")
+    write_synthetic_vdb(ep99c, "app-misc", "blk-victim-1.0", repo="safety", counter=1, with_bin=False)
+    write_synthetic_vdb(ep99c, "app-misc", "bin-cons-1.0", repo="safety", counter=2, with_bin=False)
+    _write_binpkg_catalog(
+        pkg99c,
+        arch,
+        chost,
+        [
+            {
+                "CPV": "app-misc/bin-cons-2.0", "REPO": "safety", "KEYWORDS": arch,
+                "DEPEND": "app-misc/real-dep",
+                "BDEPEND": "app-misc/real-bdep app-misc/ghost-missing !app-misc/blk-victim",
+            },
+            {"CPV": "app-misc/real-bdep-1.0", "REPO": "safety", "KEYWORDS": arch},
+            {"CPV": "app-misc/real-dep-1.0", "REPO": "safety", "KEYWORDS": arch},
+        ],
+    )
+    (ep99c / "var/lib/portage/world").write_text("app-misc/bin-cons\napp-misc/blk-victim\n")
+    _run_m99(
+        "M99c1-binpkg-bdeps-y-pulls-optional-bdep-and-dep",
+        ep99c, ["-uDNk", "--binpkg-changed-deps=n", "--with-bdeps=y", "--dynamic-deps=n", "@world"],
+        want_cpvs={"app-misc/bin-cons-2.0", "app-misc/real-bdep-1.0", "app-misc/real-dep-1.0"},
+    )
+    _run_m99(
+        "M99c2-binpkg-default-skips-bdep-and-dep",
+        ep99c, ["-uDNk", "--binpkg-changed-deps=n", "--dynamic-deps=n", "@world"],
+        want_cpvs={"app-misc/bin-cons-2.0"},
     )
 
     return failures

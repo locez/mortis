@@ -72,6 +72,10 @@ impl EdgeKind {
         match self {
             Self::HardBlocker => None,
             Self::Pdepend => Some(1),
+            // Portage `depgraph.py:4211-4219`: binpkg `DEPEND`/`BDEPEND` pulled
+            // under `--with-bdeps=y` are `optional=True` and relax freely to
+            // avoid spurious build-order cycles on already-built binaries.
+            Self::Bdepend | Self::Depend if owner_kind == ActionKind::Binpkg => Some(1),
             Self::SoftBlocker => Some(2),
             Self::Rdepend if vdb_satisfied => Some(3),
             Self::Bdepend | Self::Depend | Self::Idepend | Self::RdependSlotOp if vdb_satisfied => {

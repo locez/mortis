@@ -658,33 +658,69 @@ fn sat_10_changed_slot_binpkg_no_loop_and_equiv_ebuild_visible() {
     assert_eq!(p_cs.actions[0].kind, ActionKind::Ebuild);
     assert_eq!(p_cs.actions[0].subslot.as_deref(), Some("2"));
 
-    // (b) `_equiv_ebuild_visible`: unkeyworded live ebuild rejects stale stable binpkg under `-k`,
-    //     while `-K` (`usepkgonly`) still allows it; treecleaned binpkg rejected when repo has
-    //     other visible versions, while binpkg-only packages (zero repo ebuilds) stay accepted.
+    // (b) Atom-scoped `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:8059-8076`):
+    //     under default `-k` (`--use-ebuild-visibility=n`), a binpkg whose exact ebuild is
+    //     unkeyworded/absent in repo is skipped when a visible repo ebuild already matches
+    //     the queried atom (bare `demoted` picks visible `0.9`, bare `treecleaned` picks `2.0`,
+    //     bare `ahead` picks repo `1.0` instead of binhost-ahead `2.0`), while exact atoms
+    //     with zero matching visible repo ebuilds (`=demoted-1.0`, `=treecleaned-1.0`,
+    //     `>=ahead-2.0`, and binpkg-only `binonly`) accept the visible binpkg.
     let mut eco2 = EcoBuilder::new();
+    eco2.repo("app-misc/demoted-0.9").keywords("amd64");
     eco2.repo("app-misc/demoted-1.0").keywords("~amd64");
     eco2.binpkg("app-misc/demoted-1.0", 1).keywords("amd64");
     eco2.repo("app-misc/treecleaned-2.0");
     eco2.binpkg("app-misc/treecleaned-1.0", 1);
+    eco2.repo("app-misc/ahead-1.0");
+    eco2.binpkg("app-misc/ahead-2.0", 1);
     eco2.binpkg("app-misc/binonly-1.0", 1);
     let data2 = eco2.build();
 
-    let mut rk_dem = req(&["=app-misc/demoted-1.0"]);
-    rk_dem.usepkg = true;
-    assert_eq!(
-        Engine::resolve_loaded(&data2, &rk_dem).status,
-        ResolveStatus::Unsat
-    );
-    let mut rko_dem = rk_dem.clone();
+    let mut rk_dem_bare = req(&["app-misc/demoted"]);
+    rk_dem_bare.usepkg = true;
+    let p_dem_bare = Engine::resolve_loaded(&data2, &rk_dem_bare);
+    assert!(p_dem_bare.is_resolved(), "{:?}", p_dem_bare.conflict);
+    assert_eq!(cpvs(&p_dem_bare), ["app-misc/demoted-0.9"]);
+    assert_eq!(p_dem_bare.actions[0].kind, ActionKind::Ebuild);
+
+    let mut rk_dem_exact = req(&["=app-misc/demoted-1.0"]);
+    rk_dem_exact.usepkg = true;
+    let p_dem_exact = Engine::resolve_loaded(&data2, &rk_dem_exact);
+    assert!(p_dem_exact.is_resolved(), "{:?}", p_dem_exact.conflict);
+    assert_eq!(cpvs(&p_dem_exact), ["app-misc/demoted-1.0"]);
+    assert_eq!(p_dem_exact.actions[0].kind, ActionKind::Binpkg);
+
+    let mut rko_dem = rk_dem_exact.clone();
     rko_dem.usepkgonly = true;
     assert!(Engine::resolve_loaded(&data2, &rko_dem).is_resolved());
 
-    let mut rk_tc = req(&["=app-misc/treecleaned-1.0"]);
-    rk_tc.usepkg = true;
-    assert_eq!(
-        Engine::resolve_loaded(&data2, &rk_tc).status,
-        ResolveStatus::Unsat
-    );
+    let mut rk_tc_bare = req(&["app-misc/treecleaned"]);
+    rk_tc_bare.usepkg = true;
+    let p_tc_bare = Engine::resolve_loaded(&data2, &rk_tc_bare);
+    assert!(p_tc_bare.is_resolved(), "{:?}", p_tc_bare.conflict);
+    assert_eq!(cpvs(&p_tc_bare), ["app-misc/treecleaned-2.0"]);
+    assert_eq!(p_tc_bare.actions[0].kind, ActionKind::Ebuild);
+
+    let mut rk_tc_exact = req(&["=app-misc/treecleaned-1.0"]);
+    rk_tc_exact.usepkg = true;
+    let p_tc_exact = Engine::resolve_loaded(&data2, &rk_tc_exact);
+    assert!(p_tc_exact.is_resolved(), "{:?}", p_tc_exact.conflict);
+    assert_eq!(cpvs(&p_tc_exact), ["app-misc/treecleaned-1.0"]);
+    assert_eq!(p_tc_exact.actions[0].kind, ActionKind::Binpkg);
+
+    let mut rk_ahead_bare = req(&["app-misc/ahead"]);
+    rk_ahead_bare.usepkg = true;
+    let p_ahead_bare = Engine::resolve_loaded(&data2, &rk_ahead_bare);
+    assert!(p_ahead_bare.is_resolved(), "{:?}", p_ahead_bare.conflict);
+    assert_eq!(cpvs(&p_ahead_bare), ["app-misc/ahead-1.0"]);
+    assert_eq!(p_ahead_bare.actions[0].kind, ActionKind::Ebuild);
+
+    let mut rk_ahead_ge2 = req(&[">=app-misc/ahead-2.0"]);
+    rk_ahead_ge2.usepkg = true;
+    let p_ahead_ge2 = Engine::resolve_loaded(&data2, &rk_ahead_ge2);
+    assert!(p_ahead_ge2.is_resolved(), "{:?}", p_ahead_ge2.conflict);
+    assert_eq!(cpvs(&p_ahead_ge2), ["app-misc/ahead-2.0"]);
+    assert_eq!(p_ahead_ge2.actions[0].kind, ActionKind::Binpkg);
 
     let mut rk_bo = req(&["app-misc/binonly"]);
     rk_bo.usepkg = true;
