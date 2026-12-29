@@ -4,32 +4,32 @@
 //! fallback, and coalesced wave finalization (`env-update`/`ldconfig`/`@world`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, Permissions};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mortis_merge::{
-    BinpkgMergeInput, LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult,
-    PhaseRequest, PreparedBinpkg, StagedMergeInput,
+    LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseRequest, PreparedBinpkg,
+    StagedMergeInput,
 };
-use mortis_plan::{PreservedLib, ResolvePlan};
+use mortis_plan::ResolvePlan;
 use mortis_pms::{Cpv, PackagePattern, Slot};
 use mortis_store::config::PortageConfig;
-use mortis_store::gpkg::{gpkg_has_signature, verify_gpkg};
 use mortis_store::signature::SignatureVerifier;
 use mortis_store::vdb::{read_vdb_field, read_vdb_fields};
 
 use crate::native_finalize::{
-    WaveFlags, WaveMergeContext, append_update_replacing_cpvs, collect_build_dir_elogs,
-    extract_wave_merge_context, finalize_wave_pure_rust, resolve_info_dirs,
+    WaveFlags, WaveMergeContext, append_update_replacing_cpvs, binpkg_input,
+    collect_build_dir_elogs, extract_wave_merge_context, finalize_wave_pure_rust,
+    has_non_echo_elog_modules, has_non_empty_build_dir_elogs, is_gpkg_path,
+    merge_result_to_outcome, open_and_verify_binpkg_fd, resolve_info_dirs,
     run_ldconfig_best_effort, should_delegate_backup_merge,
 };
 use crate::pkgdir_index::register_pkgdir_binpkg;
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
+use crate::safe_fs::remove_dir_all_writable;
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
     MergedSummary, StagedBuild,
@@ -51,6 +51,7 @@ pub struct NativeMergeProvider {
     chost: Option<String>,
     pkgdir: Option<PathBuf>,
     elog_classes: Option<String>,
+    elog_system: Option<String>,
     infopath: Option<String>,
     infodir: Option<String>,
     wave_flags: Arc<WaveFlags>,
@@ -90,11 +91,18 @@ impl NativeMergeProvider {
             chost: None,
             pkgdir: None,
             elog_classes: None,
+            elog_system: None,
             infopath: None,
             infodir: None,
             wave_flags: Arc::new(WaveFlags::default()),
             wave_context: Arc::new(Mutex::new(WaveMergeContext::default())),
         }
+    }
+
+    /// Configures `PORTAGE_ELOG_SYSTEM` handling for natively merged source builds.
+    pub fn with_elog_system(mut self, elog_system: Option<String>) -> Self {
+        self.elog_system = elog_system;
+        self
     }
 
     /// Configures `FEATURES=binpkg-ignore-signature` handling.
@@ -146,6 +154,7 @@ impl NativeMergeProvider {
         .with_pkgdir(config.pkgdir.clone());
         provider.portage_config = Some(Arc::new(config.clone()));
         provider.elog_classes = config.vars.get("PORTAGE_ELOG_CLASSES").cloned();
+        provider.elog_system = config.vars.get("PORTAGE_ELOG_SYSTEM").cloned();
         provider.infopath = config.vars.get("INFOPATH").cloned();
         provider.infodir = config.vars.get("INFODIR").cloned();
         provider
@@ -191,11 +200,64 @@ impl NativeMergeProvider {
         }
     }
 
-    fn mark_daemon_delegated(&self, cfg: &MergeConfig) {
-        self.wave_flags.mark_daemon_started();
-        if cfg.eroot.join("usr/share/info").is_dir() {
+    fn check_delegated_info_dirs(&self, cfg: &MergeConfig) {
+        let mut info_dirs = resolve_info_dirs(
+            &cfg.root,
+            &cfg.eroot,
+            self.infopath.as_deref(),
+            self.infodir.as_deref(),
+        );
+        for extra in &cfg.features.infopath {
+            if !extra.is_empty() && !info_dirs.iter().any(|d| d == extra) {
+                info_dirs.push(extra.clone());
+            }
+        }
+        let any_info_dir = info_dirs.iter().any(|dir| {
+            let rel = dir.trim_start_matches('/');
+            let cand = if rel.is_empty() {
+                cfg.eroot.clone()
+            } else {
+                cfg.eroot.join(rel)
+            };
+            cand.is_dir()
+        });
+        if any_info_dir {
             self.wave_flags.record_touch(false, false, true);
         }
+    }
+
+    fn effective_elog_settings(
+        &self,
+        cpv_str: &str,
+        slot_str: &str,
+        repo: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let mut system = self.elog_system.clone();
+        let mut classes = self.elog_classes.clone();
+        if let Some(pcfg) = &self.portage_config
+            && let Ok(cpv) = cpv_str.parse::<Cpv>()
+        {
+            let slot = slot_str.parse::<Slot>().ok();
+            for (pattern_str, env_names) in &pcfg.user_package_env {
+                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
+                    continue;
+                };
+                if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
+                    continue;
+                }
+                for env_name in env_names {
+                    if let Some(env_map) = pcfg.env_files.get(env_name) {
+                        if let Some(val) = env_map.get("PORTAGE_ELOG_SYSTEM") {
+                            system = Some(val.clone());
+                        }
+                        if let Some(val) = env_map.get("PORTAGE_ELOG_CLASSES") {
+                            classes = Some(val.clone());
+                        }
+                    }
+                }
+            }
+        }
+        (system, classes)
     }
 
     /// Resolves effective `(binpkg-request-signature, binpkg-ignore-signature)`
@@ -233,81 +295,20 @@ impl NativeMergeProvider {
         (req, ign)
     }
 
-    /// Enforces Portage's `binpkg-request-signature > binpkg-ignore-signature >
-    /// binrepos.conf verify-signature` policy (including per-package
-    /// `/etc/portage/package.env` `FEATURES` overrides) using `mortis_store`'s
-    /// canonical [`gpkg_has_signature`] container inspector (supporting
-    /// PAX/GNU longnames and up to 4 MiB manifests).
-    ///
-    /// Legacy `.tbz2`/`.xpak` archives cannot carry OpenPGP signatures and are
-    /// rejected whenever signature verification is required (`require_sig`).
-    fn verify_binpkg_signature(&self, task: &BinpkgMergeTask) -> Result<(), ExecError> {
+    fn open_and_verify_binpkg(&self, task: &BinpkgMergeTask) -> Result<(File, bool), ExecError> {
         let (req_sig, ign_sig) = self.effective_sig_flags(task);
         let repo_policy = task
             .repo
             .as_deref()
             .and_then(|r| self.binrepo_verify_signature.get(r).copied())
             .flatten();
-        let require_sig = if req_sig {
-            true
-        } else if ign_sig || repo_policy == Some(false) {
-            return Ok(());
-        } else {
-            repo_policy == Some(true)
-        };
-
-        if is_legacy_xpak(&task.pkg_path) {
-            if require_sig {
-                return Err(ExecError::Merge {
-                    cpv: task.cpv.clone(),
-                    message: "legacy xpak/tbz2 binary package cannot be verified: OpenPGP signatures require GPKG format (binpkg-request-signature / verify-signature)".to_owned(),
-                });
-            }
-            return Ok(());
-        }
-
-        let Some(verifier) = &self.verifier else {
-            if require_sig {
-                return Err(ExecError::Merge {
-                    cpv: task.cpv.clone(),
-                    message: "binpkg signature verification required but no OpenPGP keyring loaded"
-                        .to_owned(),
-                });
-            }
-            // Fail closed under IfPresent: never silently accept a signed or
-            // malformed `.gpkg.tar` when no verifier/keyring is loaded!
-            return match gpkg_has_signature(&task.pkg_path) {
-                Ok(false) => Ok(()),
-                Ok(true) => Err(ExecError::Merge {
-                    cpv: task.cpv.clone(),
-                    message:
-                        "signed binpkg cannot be verified because no OpenPGP keyring is loaded"
-                            .to_owned(),
-                }),
-                Err(err) => Err(ExecError::Merge {
-                    cpv: task.cpv.clone(),
-                    message: format!("binpkg signature inspection failed: {err}"),
-                }),
-            };
-        };
-
-        if !require_sig {
-            match gpkg_has_signature(&task.pkg_path) {
-                Ok(false) => return Ok(()),
-                Ok(true) => {}
-                Err(err) => {
-                    return Err(ExecError::Merge {
-                        cpv: task.cpv.clone(),
-                        message: format!("binpkg signature inspection failed: {err}"),
-                    });
-                }
-            }
-        }
-
-        verify_gpkg(&task.pkg_path, verifier.as_ref()).map_err(|err| ExecError::Merge {
-            cpv: task.cpv.clone(),
-            message: format!("binpkg signature verification failed: {err}"),
-        })
+        open_and_verify_binpkg_fd(
+            task,
+            req_sig,
+            ign_sig,
+            repo_policy,
+            self.verifier.as_deref(),
+        )
     }
 
     fn make_hook(&self, slot: String) -> (DaemonLifecycleHook, Arc<AtomicBool>) {
@@ -440,7 +441,6 @@ impl MergeProvider for NativeMergeProvider {
             let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
             let (_, replacing_cpvs) = self.merge_hints_for(&cfg, &task.cpv, &task.slot);
             if cfg.features.needs_instprep
-                || is_legacy_xpak(&task.pkg_path)
                 || !is_gpkg_path(&task.pkg_path)
                 || should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs)
             {
@@ -449,20 +449,24 @@ impl MergeProvider for NativeMergeProvider {
             let this = self.clone();
             let task_owned = task.clone();
             let cpv = task.cpv.clone();
-            let prepared = tokio::task::spawn_blocking(move || {
-                this.verify_binpkg_signature(&task_owned)?;
+            tokio::task::spawn_blocking(move || {
+                let (file, is_xpak) = this.open_and_verify_binpkg(&task_owned)?;
+                if is_xpak {
+                    return Ok(None);
+                }
                 let input = binpkg_input(&task_owned);
-                mortis_merge::prepare_binpkg(&cfg, &input).map_err(|e| ExecError::Merge {
-                    cpv: task_owned.cpv,
-                    message: e.to_string(),
-                })
+                mortis_merge::prepare_binpkg_from_file(&cfg, &input, file)
+                    .map(Some)
+                    .map_err(|e| ExecError::Merge {
+                        cpv: task_owned.cpv,
+                        message: e.to_string(),
+                    })
             })
             .await
             .map_err(|e| ExecError::Merge {
                 cpv,
                 message: format!("binpkg staging task panicked: {e}"),
-            })??;
-            Ok(Some(prepared))
+            })?
         })
     }
 
@@ -477,9 +481,13 @@ impl MergeProvider for NativeMergeProvider {
             let (soft_blockers, replacing_cpvs) = self.merge_hints_for(&cfg, &task.cpv, &task.slot);
             if should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs) {
                 drop(prepared);
-                self.verify_binpkg_signature(task)?;
-                self.mark_daemon_delegated(&cfg);
-                return self.portage_daemon.merge_binpkg(task).await;
+                let _ = self.open_and_verify_binpkg(task)?;
+                self.wave_flags.mark_daemon_started();
+                let res = self.portage_daemon.merge_binpkg(task).await;
+                if res.is_ok() {
+                    self.check_delegated_info_dirs(&cfg);
+                }
+                return res;
             }
             let cfg_for_flush = cfg.clone();
             let pkgdir = self.pkgdir.clone();
@@ -546,8 +554,12 @@ impl MergeProvider for NativeMergeProvider {
             let (soft_blockers, replacing_cpvs) =
                 self.merge_hints_for(&cfg, &staged.cpv, &staged.slot);
             if should_delegate_backup_merge(&cfg, &staged.cpv, &staged.slot, &replacing_cpvs) {
-                self.mark_daemon_delegated(&cfg);
-                return self.portage_daemon.merge_ebuild(staged).await;
+                self.wave_flags.mark_daemon_started();
+                let res = self.portage_daemon.merge_ebuild(staged).await;
+                if res.is_ok() {
+                    self.check_delegated_info_dirs(&cfg);
+                }
+                return res;
             }
             let input = StagedMergeInput {
                 cpv: staged.cpv.clone(),
@@ -559,28 +571,37 @@ impl MergeProvider for NativeMergeProvider {
                 defined_phases: Vec::new(),
             };
             let cfg_for_flush = cfg.clone();
-            let elog_classes = self.elog_classes.clone();
+            let (eff_elog_system, eff_elog_classes) =
+                self.effective_elog_settings(&staged.cpv, &staged.slot, repo.as_deref());
+            let has_non_echo_elog = has_non_echo_elog_modules(eff_elog_system.as_deref());
+            let elog_classes_fallback = eff_elog_classes.clone();
             let wave_flags = Arc::clone(&self.wave_flags);
             let (hook, env_flushed) = self.make_hook(staged.slot.clone());
             let cpv = staged.cpv.clone();
             let cpv_for_elog = staged.cpv.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let build_dir_for_post = build_dir.clone();
+            let (mut res, needs_daemon_elog) = tokio::task::spawn_blocking(move || {
                 let engine = MergeEngine::new(&cfg, &hook)
                     .with_soft_blockers(soft_blockers)
                     .with_replacing_cpvs(replacing_cpvs);
                 let out = engine.merge_staged(&input)?;
-                // Drain build-phase elog/ewarn files in `temp/logging/` BEFORE
-                // cleaning `build_dir` so zero-hook source builds never discard
-                // build-phase warnings!
-                if let Some(entry) =
-                    collect_build_dir_elogs(&build_dir, &cpv_for_elog, elog_classes.as_deref())
-                {
-                    wave_flags.record_elog(entry);
+                let defer_elog = has_non_echo_elog && has_non_empty_build_dir_elogs(&build_dir);
+                if !defer_elog {
+                    // Drain build-phase elog/ewarn files in `temp/logging/` BEFORE
+                    // cleaning `build_dir` so zero-hook source builds never discard
+                    // build-phase warnings!
+                    if let Some(entry) = collect_build_dir_elogs(
+                        &build_dir,
+                        &cpv_for_elog,
+                        eff_elog_classes.as_deref(),
+                    ) {
+                        wave_flags.record_elog(entry);
+                    }
+                    if !cfg.features.noclean && build_dir.is_dir() {
+                        let _ = remove_dir_all_writable(&build_dir);
+                    }
                 }
-                if !cfg.features.noclean && build_dir.is_dir() {
-                    let _ = remove_dir_all_writable(&build_dir);
-                }
-                Ok::<_, MergeError>(out)
+                Ok::<_, MergeError>((out, defer_elog))
             })
             .await
             .map_err(|e| ExecError::Merge {
@@ -591,6 +612,40 @@ impl MergeProvider for NativeMergeProvider {
                 cpv,
                 message: e.to_string(),
             })?;
+
+            if needs_daemon_elog {
+                self.wave_flags.mark_daemon_started();
+                match self
+                    .portage_daemon
+                    .elog_process(
+                        &staged.cpv,
+                        &staged.slot,
+                        &build_dir_for_post,
+                        staged.log_path.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(extra) => res.notices.extend(extra),
+                    Err(err) => {
+                        res.notices
+                            .push(format!("elog_process delegation warning: {err}"));
+                        if let Some(entry) = collect_build_dir_elogs(
+                            &build_dir_for_post,
+                            &staged.cpv,
+                            elog_classes_fallback.as_deref(),
+                        ) {
+                            self.wave_flags.record_elog(entry);
+                        }
+                    }
+                }
+                if !cfg_for_flush.features.noclean && build_dir_for_post.is_dir() {
+                    let bd = build_dir_for_post;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = remove_dir_all_writable(&bd);
+                    })
+                    .await;
+                }
+            }
 
             Ok(self
                 .finish_merge_result(
@@ -611,31 +666,51 @@ impl MergeProvider for NativeMergeProvider {
             let t0 = Instant::now();
             let cfg = self.merge_config_for(&task.cpv, &task.slot, task.repo.as_deref());
             let (soft_blockers, replacing_cpvs) = self.merge_hints_for(&cfg, &task.cpv, &task.slot);
-            // Enforce OpenPGP signature policy BEFORE delegating legacy xpak
-            // archives or `unmerge-backup` / `downgrade-backup` merges so
-            // signature enforcement can never be bypassed.
-            if is_legacy_xpak(&task.pkg_path)
-                || should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs)
-            {
-                self.verify_binpkg_signature(task)?;
-                self.mark_daemon_delegated(&cfg);
-                return self.portage_daemon.merge_binpkg(task).await;
+            let delegate_backup =
+                should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs);
+
+            // Open `&task.pkg_path` ONCE (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`) and
+            // enforce OpenPGP signature policy on that exact fd (`S-05`) before
+            // either delegating legacy xpak/backup merges or extracting natively.
+            let this_verify = self.clone();
+            let task_verify = task.clone();
+            let cpv_verify = task.cpv.clone();
+            let (file, is_xpak) = tokio::task::spawn_blocking(move || {
+                this_verify.open_and_verify_binpkg(&task_verify)
+            })
+            .await
+            .map_err(|e| ExecError::Merge {
+                cpv: cpv_verify,
+                message: format!("binpkg verification task panicked: {e}"),
+            })??;
+
+            if is_xpak || delegate_backup {
+                drop(file);
+                self.wave_flags.mark_daemon_started();
+                let res = self.portage_daemon.merge_binpkg(task).await;
+                if res.is_ok() {
+                    self.check_delegated_info_dirs(&cfg);
+                }
+                return res;
             }
+
             let this = self.clone();
             let task_owned = task.clone();
             let cfg_for_flush = cfg.clone();
             let (hook, env_flushed) = self.make_hook(task.slot.clone());
             let cpv = task.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
-                this.verify_binpkg_signature(&task_owned)?;
                 let input = binpkg_input(&task_owned);
                 let engine = MergeEngine::new(&cfg, &hook)
                     .with_soft_blockers(soft_blockers)
                     .with_replacing_cpvs(replacing_cpvs);
-                let out = engine.merge_binpkg(&input).map_err(|e| ExecError::Merge {
-                    cpv: task_owned.cpv.clone(),
-                    message: e.to_string(),
-                })?;
+                let out =
+                    engine
+                        .merge_binpkg_from_file(&input, file)
+                        .map_err(|e| ExecError::Merge {
+                            cpv: task_owned.cpv.clone(),
+                            message: e.to_string(),
+                        })?;
                 if let Some(dir) = this.pkgdir.as_deref() {
                     register_pkgdir_binpkg(
                         dir,
@@ -688,8 +763,12 @@ impl MergeProvider for NativeMergeProvider {
                 .map(str::to_owned);
             let cfg = self.merge_config_for(cpv, &slot, repo.as_deref());
             if cfg.features.unmerge_backup {
-                self.mark_daemon_delegated(&cfg);
-                return self.portage_daemon.unmerge(cpv, reason).await;
+                self.wave_flags.mark_daemon_started();
+                let res = self.portage_daemon.unmerge(cpv, reason).await;
+                if res.is_ok() {
+                    self.check_delegated_info_dirs(&cfg);
+                }
+                return res;
             }
             let cfg_for_flush = cfg.clone();
             let (hook, env_flushed) = self.make_hook(slot);
@@ -748,18 +827,38 @@ impl MergeProvider for NativeMergeProvider {
                     combined.extend(outcome.elogs);
                     outcome.elogs = combined;
                 }
+                // Prefer pure-Rust ROOT-confined `find_cfg_updates_in_root` (`M-02`)
+                // over Python's scan whenever `root`/`eroot` exist on disk.
+                let cfg_scan = self.merge_config.clone();
+                let rust_protected = tokio::task::spawn_blocking(move || {
+                    mortis_merge::finalize::find_cfg_updates_in_root(
+                        &cfg_scan.root,
+                        &cfg_scan.eroot,
+                        &cfg_scan.config_protect,
+                        &cfg_scan.config_protect_mask,
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                outcome.protected_files = rust_protected;
                 if flags.touched_info_dir && !self.merge_config.features.noinfo {
                     let root = self.merge_config.root.clone();
                     let eroot = self.merge_config.eroot.clone();
                     let infopath = self.infopath.clone();
                     let infodir = self.infodir.clone();
+                    let extra_infopath = self.merge_config.features.infopath.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let dirs = resolve_info_dirs(
+                        let mut dirs = resolve_info_dirs(
                             &root,
                             &eroot,
                             infopath.as_deref(),
                             infodir.as_deref(),
                         );
+                        for extra in extra_infopath {
+                            if !extra.is_empty() && !dirs.iter().any(|d| d == &extra) {
+                                dirs.push(extra);
+                            }
+                        }
                         let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
                         mortis_merge::finalize::regen_info_dirs(&eroot, &refs);
                     })
@@ -794,91 +893,6 @@ impl MergeProvider for NativeMergeProvider {
             })?
         })
     }
-}
-
-fn binpkg_input(task: &BinpkgMergeTask) -> BinpkgMergeInput {
-    BinpkgMergeInput {
-        cpv: task.cpv.clone(),
-        slot: task.slot.clone(),
-        pkg_path: task.pkg_path.clone(),
-        build_id: task.build_id,
-        repo: task.repo.clone(),
-        defined_phases: Vec::new(),
-    }
-}
-
-fn is_gpkg_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| name.ends_with(".gpkg.tar"))
-}
-
-fn merge_result_to_outcome(res: MergeResult, elapsed_ms: u64) -> MergeOutcome {
-    let mut protected_files: Vec<String> = res
-        .protected_files
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    protected_files.sort();
-    protected_files.dedup();
-    let preserved_libs = if res.preserved_libs.is_empty() {
-        Vec::new()
-    } else {
-        let mut paths: Vec<String> = res
-            .preserved_libs
-            .into_iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        paths.sort();
-        paths.dedup();
-        vec![PreservedLib {
-            cpv: res.cpv,
-            paths,
-        }]
-    };
-    MergeOutcome {
-        elapsed_ms,
-        protected_files,
-        preserved_libs,
-        notices: res.notices,
-    }
-}
-
-fn is_legacy_xpak(path: &Path) -> bool {
-    if let Some(name) = path.file_name().and_then(|s| s.to_str())
-        && (name.ends_with(".tbz2") || name.ends_with(".xpak"))
-    {
-        return true;
-    }
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = f.metadata() else {
-        return false;
-    };
-    if meta.len() < 16 {
-        return false;
-    }
-    let mut trailer = [0u8; 16];
-    f.seek(SeekFrom::End(-16)).is_ok()
-        && f.read_exact(&mut trailer).is_ok()
-        && &trailer[..8] == b"XPAKSTOP"
-        && &trailer[12..] == b"STOP"
-}
-
-pub(crate) fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
-    fn make_writable(p: &Path) {
-        let _ = fs::set_permissions(p, Permissions::from_mode(0o700));
-        if let Ok(rd) = fs::read_dir(p) {
-            for entry in rd.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    make_writable(&entry.path());
-                }
-            }
-        }
-    }
-    make_writable(dir);
-    fs::remove_dir_all(dir)
 }
 
 #[cfg(test)]

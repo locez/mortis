@@ -12,24 +12,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mortis_merge::MergeConfig;
 use mortis_merge::finalize::{
     find_cfg_updates_in_root, read_preserved_libs_summary_in_root, regen_info_dirs,
     update_world_locked_in_root,
 };
+use mortis_merge::{BinpkgMergeInput, MergeConfig, MergeResult};
 use mortis_plan::{ActionKind, BlockerKind, DepEdgeKind, ElogEntry, PreservedLib, ResolvePlan};
 use mortis_pms::{Cpv, Slot};
+use mortis_store::StoreError;
 use mortis_store::config::PortageConfig;
+use mortis_store::gpkg::{gpkg_has_signature, verify_gpkg};
+use mortis_store::signature::SignatureVerifier;
 use mortis_store::vdb::read_vdb_field;
 
-use crate::seam::{ExecError, FinalizeOutcome, MergedSummary};
+use crate::safe_fs::open_regular_nofollow;
+use crate::seam::{BinpkgMergeTask, ExecError, FinalizeOutcome, MergeOutcome, MergedSummary};
 
 /// Canonical Portage ebuild phase ordering (`portage.const.EBUILD_PHASES`) used
 /// when draining `<build_dir>/temp/logging/<phase>` on zero-hook source builds.
@@ -126,6 +132,32 @@ impl WaveFlags {
             elogs,
         }
     }
+}
+
+/// Returns `true` when `PORTAGE_ELOG_SYSTEM` specifies any module other than
+/// `echo` (e.g. `save`, `save_summary`, `mail`, `mail_summary`, `syslog`,
+/// `custom`), requiring Portage's `elog_process` to persist/dispatch logs (`M-14`).
+pub(crate) fn has_non_echo_elog_modules(elog_system: Option<&str>) -> bool {
+    let Some(raw) = elog_system.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    raw.split_whitespace().any(|tok| {
+        let module = tok.split(':').next().unwrap_or("").trim();
+        !module.is_empty() && module != "echo"
+    })
+}
+
+/// Returns `true` when `<build_dir>/temp/logging/` contains at least one
+/// non-empty Portage phase log file (`M-14`).
+pub(crate) fn has_non_empty_build_dir_elogs(build_dir: &Path) -> bool {
+    let logging_dir = build_dir.join("temp/logging");
+    if !logging_dir.is_dir() {
+        return false;
+    }
+    EBUILD_PHASES.iter().any(|&phase| {
+        fs::symlink_metadata(logging_dir.join(phase))
+            .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
+    })
 }
 
 /// Collects build-phase `elog`/`ewarn`/`eerror`/`eqawarn`/`einfo` messages from
@@ -276,7 +308,12 @@ pub(crate) fn finalize_wave_pure_rust(
         run_ldconfig_best_effort(&cfg.root, &cfg.eroot, chost);
     }
     if touched_info_dir && !cfg.features.noinfo {
-        let info_dirs = resolve_info_dirs(&cfg.root, &cfg.eroot, infopath, infodir);
+        let mut info_dirs = resolve_info_dirs(&cfg.root, &cfg.eroot, infopath, infodir);
+        for extra in &cfg.features.infopath {
+            if !extra.is_empty() && !info_dirs.iter().any(|d| d == extra) {
+                info_dirs.push(extra.clone());
+            }
+        }
         let refs: Vec<&str> = info_dirs.iter().map(String::as_str).collect();
         regen_info_dirs(&cfg.eroot, &refs);
     }
@@ -677,288 +714,177 @@ fn is_root_slash(path: &Path) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs::Permissions;
-    use std::sync::atomic::AtomicU64;
+/// Opens `&task.pkg_path` ONCE (`O_NOFOLLOW | O_NONBLOCK`, `fstat(S_ISREG)`),
+/// inspects whether it is a legacy `.tbz2`/`.xpak` archive on that exact fd,
+/// enforces the resolved OpenPGP signature policy on `/proc/self/fd/<fd>`, and
+/// returns `(verified_file_at_offset_0, is_legacy_xpak)` (`S-05`).
+pub(crate) fn open_and_verify_binpkg_fd(
+    task: &BinpkgMergeTask,
+    req_sig: bool,
+    ign_sig: bool,
+    repo_policy: Option<bool>,
+    verifier: Option<&dyn SignatureVerifier>,
+) -> Result<(File, bool), ExecError> {
+    let mut file = open_regular_nofollow(&task.pkg_path).map_err(|err| ExecError::Merge {
+        cpv: task.cpv.clone(),
+        message: format!(
+            "failed to safely open binpkg '{}': {err}",
+            task.pkg_path.display()
+        ),
+    })?;
+    let is_xpak = is_legacy_xpak_file(&mut file, &task.pkg_path);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| ExecError::Merge {
+            cpv: task.cpv.clone(),
+            message: format!(
+                "failed to rewind binpkg '{}': {err}",
+                task.pkg_path.display()
+            ),
+        })?;
 
-    fn mk_tmp(tag: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-nfin-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    let require_sig = if req_sig {
+        true
+    } else if ign_sig || repo_policy == Some(false) {
+        return Ok((file, is_xpak));
+    } else {
+        repo_policy == Some(true)
+    };
 
-    fn write_exec_stub(path: &Path, body: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn build_record_atoms_matches_merge_helper_canonicalization() {
-        let merged = vec![
-            MergedSummary {
-                cpv: "app-misc/foo-1.0".into(),
-                slot: "0".into(),
-                record_world: true,
-                world_atom: Some("  app-misc/foo  ".into()),
-            },
-            MergedSummary {
-                cpv: "dev-lang/python-3.13.1".into(),
-                slot: "3.13".into(),
-                record_world: true,
-                world_atom: Some("dev-lang/python:3.13".into()),
-            },
-            MergedSummary {
-                cpv: "app-misc/fallback-1.2.3-r1".into(),
-                slot: "0".into(),
-                record_world: true,
-                world_atom: None,
-            },
-            MergedSummary {
-                cpv: "app-misc/blank-atom-2.0".into(),
-                slot: "0".into(),
-                record_world: true,
-                world_atom: Some("   ".into()),
-            },
-            MergedSummary {
-                cpv: "dev-libs/implicit-1.0".into(),
-                slot: "0".into(),
-                record_world: false,
-                world_atom: Some("dev-libs/implicit".into()),
-            },
-        ];
-
-        assert_eq!(
-            build_record_atoms(&merged),
-            vec![
-                "app-misc/foo",
-                "dev-lang/python:3.13",
-                "app-misc/fallback",
-                "app-misc/blank-atom",
-            ]
-        );
-    }
-
-    #[test]
-    fn wave_flags_reset_cleanly_on_take_all() {
-        let flags = WaveFlags::default();
-        assert_eq!(flags.take_all(), WaveFlagsSnapshot::default());
-
-        flags.mark_daemon_started();
-        flags.record_touch(true, false, true);
-        assert_eq!(
-            flags.take_all(),
-            WaveFlagsSnapshot {
-                daemon_started: true,
-                touched_env_d: true,
-                touched_shared_libs: false,
-                touched_info_dir: true,
-                elogs: Vec::new(),
-            }
-        );
-        assert_eq!(flags.take_all(), WaveFlagsSnapshot::default());
-
-        flags.record_touch(false, true, false);
-        assert_eq!(
-            flags.take_all(),
-            WaveFlagsSnapshot {
-                daemon_started: false,
-                touched_env_d: false,
-                touched_shared_libs: true,
-                touched_info_dir: false,
-                elogs: Vec::new(),
-            }
-        );
-        assert_eq!(flags.take_all(), WaveFlagsSnapshot::default());
-    }
-
-    #[test]
-    fn collect_build_dir_elogs_parses_filters_and_cleans_logging_files() {
-        let tmp = mk_tmp("elogs");
-        let log_dir = tmp.join("temp/logging");
-        fs::create_dir_all(&log_dir).unwrap();
-        fs::write(
-            log_dir.join("compile"),
-            "INFO compiling fast\nWARN deprecated api\nLOG note to user\n",
-        )
-        .unwrap();
-        fs::write(
-            log_dir.join("install"),
-            "ERROR missing helper\nQA bad rpath\n",
-        )
-        .unwrap();
-
-        let entry = collect_build_dir_elogs(&tmp, "app-misc/demo-1.0", None).unwrap();
-        assert_eq!(entry.cpv, "app-misc/demo-1.0");
-        assert_eq!(
-            entry.messages,
-            vec![
-                "  * [WARN] deprecated api",
-                "  * [LOG] note to user",
-                "  * [ERROR] missing helper",
-            ]
-        );
-        // Processed files are unlinked to prevent duplicate emission.
-        assert!(!log_dir.join("compile").exists());
-        assert!(!log_dir.join("install").exists());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn resolve_info_dirs_parses_profile_env_and_config_infopath() {
-        let tmp = mk_tmp("infopath");
-        fs::create_dir_all(tmp.join("etc")).unwrap();
-        fs::write(
-            tmp.join("etc/profile.env"),
-            "export INFOPATH='/usr/share/info:/usr/share/gcc-data/x86_64-pc-linux-gnu/14/info'\n\
-             export INFODIR=\"/usr/share/binutils-data/x86_64-pc-linux-gnu/2.43/info\"\n",
-        )
-        .unwrap();
-
-        let dirs = resolve_info_dirs(
-            &tmp,
-            &tmp,
-            Some("/usr/local/share/info:/usr/share/info"),
-            None,
-        );
-        assert_eq!(
-            dirs,
-            vec![
-                "/usr/local/share/info",
-                "/usr/share/info",
-                "/usr/share/gcc-data/x86_64-pc-linux-gnu/14/info",
-                "/usr/share/binutils-data/x86_64-pc-linux-gnu/2.43/info",
-            ]
-        );
-
-        let empty_tmp = mk_tmp("infopath-empty");
-        assert_eq!(
-            resolve_info_dirs(&empty_tmp, &empty_tmp, None, None),
-            vec!["/usr/share/info"]
-        );
-
-        let _ = fs::remove_dir_all(&tmp);
-        let _ = fs::remove_dir_all(&empty_tmp);
-    }
-
-    #[test]
-    fn is_root_slash_handles_root_and_isolated_paths() {
-        assert!(is_root_slash(Path::new("/")));
-        assert!(is_root_slash(Path::new("//")));
-        assert!(!is_root_slash(Path::new("/tmp/root")));
-        assert!(!is_root_slash(Path::new("relative")));
-    }
-
-    #[test]
-    fn ldconfig_resolution_for_root_slash_uses_sbin_or_path_fallback() {
-        let tmp = mk_tmp("ldcfg-slash");
-        let fake_ldc = tmp.join("bin/ldconfig");
-        write_exec_stub(&fake_ldc, "#!/bin/sh\nexit 0\n");
-
-        let resolved = resolve_ldconfig_bin(
-            Path::new("/"),
-            Path::new("/"),
-            None,
-            Some(tmp.join("bin").as_os_str()),
-        );
-        if is_executable_file(Path::new("/sbin/ldconfig")) {
-            assert_eq!(resolved, Some(PathBuf::from("/sbin/ldconfig")));
-        } else {
-            assert_eq!(resolved, Some(fake_ldc));
+    if is_xpak {
+        if require_sig {
+            return Err(ExecError::Merge {
+                cpv: task.cpv.clone(),
+                message: "legacy xpak/tbz2 binary package cannot be verified: OpenPGP signatures require GPKG format (binpkg-request-signature / verify-signature)".to_owned(),
+            });
         }
-
-        let _ = fs::remove_dir_all(&tmp);
+        return Ok((file, true));
     }
 
-    #[test]
-    fn ldconfig_skipped_for_non_slash_root_without_target_or_cross_binary() {
-        let tmp = mk_tmp("ldcfg-skip");
-        let root = tmp.join("root");
-        fs::create_dir_all(root.join("etc")).unwrap();
-        fs::write(root.join("etc/ld.so.conf"), b"/usr/lib64\n").unwrap();
+    let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let fmt_verify_err = |err: StoreError| {
+        let detail = match err {
+            StoreError::Unsigned(_) => format!("unsigned gpkg: {}", task.pkg_path.display()),
+            other => other.to_string(),
+        };
+        ExecError::Merge {
+            cpv: task.cpv.clone(),
+            message: format!("binpkg signature verification failed: {detail}"),
+        }
+    };
 
-        // Non-executable stub must still be ignored.
-        fs::create_dir_all(root.join("sbin")).unwrap();
-        fs::write(root.join("sbin/ldconfig"), b"not-exec").unwrap();
-        fs::set_permissions(root.join("sbin/ldconfig"), Permissions::from_mode(0o644)).unwrap();
+    let Some(verifier) = verifier else {
+        if require_sig {
+            return Err(ExecError::Merge {
+                cpv: task.cpv.clone(),
+                message: "binpkg signature verification required but no OpenPGP keyring loaded"
+                    .to_owned(),
+            });
+        }
+        return match gpkg_has_signature(&fd_path) {
+            Ok(false) => {
+                file.seek(SeekFrom::Start(0)).map_err(ExecError::Io)?;
+                Ok((file, false))
+            }
+            Ok(true) => Err(ExecError::Merge {
+                cpv: task.cpv.clone(),
+                message: "signed binpkg cannot be verified because no OpenPGP keyring is loaded"
+                    .to_owned(),
+            }),
+            Err(err) => Err(ExecError::Merge {
+                cpv: task.cpv.clone(),
+                message: format!("binpkg signature inspection failed: {err}"),
+            }),
+        };
+    };
 
-        assert_eq!(
-            resolve_ldconfig_bin(
-                &root,
-                &root,
-                Some("x86_64-pc-linux-gnu"),
-                Some(OsStr::new(""))
-            ),
-            None
-        );
-
-        run_ldconfig_best_effort(&root, &root, None);
-        assert!(
-            !root.join("var/cache/ldconfig/aux-cache").exists(),
-            "isolated glibc-less root must not get spurious aux-cache"
-        );
-        assert!(!root.join("etc/ld.so.cache").exists());
-
-        let _ = fs::remove_dir_all(&tmp);
+    if !require_sig {
+        match gpkg_has_signature(&fd_path) {
+            Ok(false) => {
+                file.seek(SeekFrom::Start(0)).map_err(ExecError::Io)?;
+                return Ok((file, false));
+            }
+            Ok(true) => {}
+            Err(err) => {
+                return Err(ExecError::Merge {
+                    cpv: task.cpv.clone(),
+                    message: format!("binpkg signature inspection failed: {err}"),
+                });
+            }
+        }
     }
 
-    #[test]
-    fn ldconfig_runs_for_non_slash_root_with_target_sbin_usr_sbin_or_chost_binary() {
-        let tmp = mk_tmp("ldcfg-present");
-        let root = tmp.join("root");
-        fs::create_dir_all(root.join("etc")).unwrap();
-        let marker = tmp.join("args.txt");
+    verify_gpkg(&fd_path, verifier).map_err(fmt_verify_err)?;
+    file.seek(SeekFrom::Start(0)).map_err(ExecError::Io)?;
+    Ok((file, false))
+}
 
-        // 1. `<eroot>/sbin/ldconfig` present -> resolved and invoked with `-X -r <root>`.
-        let target_sbin = root.join("sbin/ldconfig");
-        write_exec_stub(
-            &target_sbin,
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\n",
-                marker.display()
-            ),
-        );
-        assert_eq!(
-            resolve_ldconfig_bin(&root, &root, None, Some(OsStr::new(""))),
-            Some(target_sbin.clone())
-        );
-        run_ldconfig_best_effort(&root, &root, None);
-        assert_eq!(
-            fs::read_to_string(&marker).unwrap().trim(),
-            format!("-X -r {}", root.display())
-        );
+pub(crate) fn is_legacy_xpak_file(file: &mut File, path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|s| s.to_str())
+        && (name.ends_with(".tbz2") || name.ends_with(".xpak"))
+    {
+        return true;
+    }
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() < 16 {
+        return false;
+    }
+    let mut trailer = [0u8; 16];
+    file.seek(SeekFrom::End(-16)).is_ok()
+        && file.read_exact(&mut trailer).is_ok()
+        && &trailer[..8] == b"XPAKSTOP"
+        && &trailer[12..] == b"STOP"
+}
 
-        // 2. `<eroot>/usr/sbin/ldconfig` fallback when `sbin/ldconfig` is absent.
-        fs::remove_file(&target_sbin).unwrap();
-        let target_usr_sbin = root.join("usr/sbin/ldconfig");
-        write_exec_stub(&target_usr_sbin, "#!/bin/sh\nexit 0\n");
-        assert_eq!(
-            resolve_ldconfig_bin(&root, &root, None, Some(OsStr::new(""))),
-            Some(target_usr_sbin)
-        );
+pub(crate) fn is_gpkg_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.ends_with(".gpkg.tar"))
+}
 
-        // 3. `{chost}-ldconfig` in PATH takes precedence for cross-compile roots.
-        let cross_bin = tmp.join("cross/aarch64-unknown-linux-gnu-ldconfig");
-        write_exec_stub(&cross_bin, "#!/bin/sh\nexit 0\n");
-        assert_eq!(
-            resolve_ldconfig_bin(
-                &root,
-                &root,
-                Some("aarch64-unknown-linux-gnu"),
-                Some(tmp.join("cross").as_os_str()),
-            ),
-            Some(cross_bin)
-        );
-
-        let _ = fs::remove_dir_all(&tmp);
+pub(crate) fn binpkg_input(task: &BinpkgMergeTask) -> BinpkgMergeInput {
+    BinpkgMergeInput {
+        cpv: task.cpv.clone(),
+        slot: task.slot.clone(),
+        pkg_path: task.pkg_path.clone(),
+        build_id: task.build_id,
+        repo: task.repo.clone(),
+        defined_phases: Vec::new(),
     }
 }
+
+pub(crate) fn merge_result_to_outcome(res: MergeResult, elapsed_ms: u64) -> MergeOutcome {
+    let mut protected_files: Vec<String> = res
+        .protected_files
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    protected_files.sort();
+    protected_files.dedup();
+    let preserved_libs = if res.preserved_libs.is_empty() {
+        Vec::new()
+    } else {
+        let mut paths: Vec<String> = res
+            .preserved_libs
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        vec![PreservedLib {
+            cpv: res.cpv,
+            paths,
+        }]
+    };
+    MergeOutcome {
+        elapsed_ms,
+        protected_files,
+        preserved_libs,
+        notices: res.notices,
+    }
+}
+
+#[cfg(test)]
+#[path = "native_finalize_tests.rs"]
+mod tests;

@@ -11,28 +11,41 @@
 //! Serialized merge types ([`PortageMergeConfig`], [`PortageMergeProvider`])
 //! live in [`crate::portage_merge`] and are re-exported here for convenience.
 
-use std::fs::{self, File};
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mortis_pms::{Cpv, PackagePattern, Slot};
 use mortis_store::config::PortageConfig;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::admission::portage_tmpdir_for_pkg;
 pub use crate::build_log::{FAILURE_LOG_TAIL_LINES, append_log_note, read_log_tail};
 use crate::build_log::{PhaseWatcherGuard, extract_failure_details, format_build_failure};
 pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
+use crate::safe_fs::{
+    ensure_real_dir_chain, ensure_safe_log_dir, random_u64, read_regular_to_string_nofollow,
+    remove_path_nofollow, sanitize_eprefix, validate_build_id, verify_existing_real_dir_chain,
+    verify_real_dir,
+};
 use crate::seam::{
     BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError, ExecEventSink,
     StagedBuild,
 };
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Upper bound when reading small `build-info/` control files (`S-06`).
+const MAX_BUILD_INFO_BYTES: u64 = 1024 * 1024;
+
+/// Maximum attempts to create a unique random-nonce log file (`S-03`).
+const LOG_CREATE_ATTEMPTS: usize = 32;
 
 /// RAII guard terminating an entire child process group (`-pgid`) if a build
 /// future is dropped before `child.wait()` finishes (fatal failure,
@@ -98,9 +111,16 @@ impl PortageRunnerConfig {
         );
         let log_dir = config
             .var("PORTAGE_LOGDIR")
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| portage_tmpdir.join("mortis-logs"));
+            .unwrap_or_else(|| {
+                portage_tmpdir.join(format!(
+                    "mortis-logs-{}-{:016x}",
+                    std::process::id(),
+                    random_u64()
+                ))
+            });
         Self {
             ebuild_bin: PathBuf::from("ebuild"),
             config_root: config.config_root.clone(),
@@ -145,18 +165,57 @@ impl PortageBuildRunner {
         (Some(build_dir), Some(image_dir))
     }
 
-    fn allocate_log_path(&self, cpv: &str, phase_tag: &str) -> io::Result<PathBuf> {
-        fs::create_dir_all(&self.config.log_dir)?;
+    /// Ensures `self.config.log_dir` is a safe non-symlink directory (creating
+    /// a private `0700` dir when absent, rejecting symlinks, world-writable
+    /// dirs, or untrusted owners) and atomically creates a fresh `0640` log
+    /// file with `O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK` and a random
+    /// nonce suffix (`S-03`).
+    fn create_log_file(&self, cpv: &str, phase_tag: &str) -> io::Result<(PathBuf, File)> {
+        ensure_safe_log_dir(&self.config.log_dir)?;
         let safe_cpv = cpv.replace('/', ":");
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
-        Ok(self
-            .config
-            .log_dir
-            .join(format!("{safe_cpv}-{phase_tag}-{ts}-{seq}.log")))
+        for _ in 0..LOG_CREATE_ATTEMPTS {
+            let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = random_u64();
+            let fname = format!("{safe_cpv}-{phase_tag}-{ts}-{seq}-{nonce:016x}.log");
+            let mut comps = Path::new(&fname).components();
+            if !matches!(
+                (comps.next(), comps.next()),
+                (Some(Component::Normal(_)), None)
+            ) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid log filename for CPV '{cpv}'"),
+                ));
+            }
+            let candidate = self.config.log_dir.join(&fname);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o640)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    if !file.metadata()?.file_type().is_file() {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "created log path is not a regular file",
+                        ));
+                    }
+                    return Ok((candidate, file));
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "exhausted unique build log filename attempts",
+        ))
     }
 
     async fn run_ebuild_logged(
@@ -167,10 +226,9 @@ impl PortageBuildRunner {
         extra_env: &[(String, String)],
         sink: Option<Arc<dyn ExecEventSink>>,
     ) -> Result<PathBuf, ExecError> {
-        let log_path = self
-            .allocate_log_path(&task.cpv, phase_tag)
+        let (log_path, log_file) = self
+            .create_log_file(&task.cpv, phase_tag)
             .map_err(ExecError::Io)?;
-        let log_file = File::create(&log_path).map_err(ExecError::Io)?;
         let stderr_file = log_file.try_clone().map_err(ExecError::Io)?;
 
         let mut cmd = Command::new(&self.config.ebuild_bin);
@@ -406,7 +464,7 @@ impl BuildRunner for PortageBuildRunner {
 struct RestoreImageGuard {
     image_dir: PathBuf,
     orig_dir: PathBuf,
-    eprefix: String,
+    eprefix_rel: PathBuf,
     preserve_packdebug_tarball: bool,
     active: bool,
 }
@@ -417,19 +475,22 @@ impl RestoreImageGuard {
             return Ok(());
         }
         self.active = false;
-        if self.preserve_packdebug_tarball {
-            let src_ed = join_eprefix(&self.image_dir, &self.eprefix);
-            let dst_ed = join_eprefix(&self.orig_dir, &self.eprefix);
-            let src_tarball = src_ed.join("usr/lib/debug/.tarball");
-            if src_tarball.is_dir() {
-                let dst_debug = dst_ed.join("usr/lib/debug");
-                let _ = fs::create_dir_all(&dst_debug);
+        if self.preserve_packdebug_tarball
+            && verify_real_dir(&self.image_dir).is_ok()
+            && verify_real_dir(&self.orig_dir).is_ok()
+        {
+            let tarball_rel = self.eprefix_rel.join("usr/lib/debug/.tarball");
+            let debug_rel = self.eprefix_rel.join("usr/lib/debug");
+            if let Ok(Some(src_tarball)) =
+                verify_existing_real_dir_chain(&self.image_dir, &tarball_rel)
+                && let Ok(dst_debug) = ensure_real_dir_chain(&self.orig_dir, &debug_rel)
+            {
                 let dst_tarball = dst_debug.join(".tarball");
-                let _ = crate::native_merge::remove_dir_all_writable(&dst_tarball);
+                let _ = remove_path_nofollow(&dst_tarball);
                 let _ = fs::rename(&src_tarball, &dst_tarball);
             }
         }
-        let _ = crate::native_merge::remove_dir_all_writable(&self.image_dir);
+        let _ = remove_path_nofollow(&self.image_dir);
         fs::rename(&self.orig_dir, &self.image_dir)
     }
 }
@@ -440,13 +501,68 @@ impl Drop for RestoreImageGuard {
     }
 }
 
-fn join_eprefix(base: &Path, eprefix: &str) -> PathBuf {
-    let trimmed = eprefix.trim_matches('/');
-    if trimmed.is_empty() {
-        base.to_path_buf()
-    } else {
-        base.join(trimmed)
+/// RAII cleanup guard for temporary staging directories created during
+/// `FEATURES=packdebug` tarball assembly. Declared BEFORE the child command's
+/// [`ProcessGroupGuard`] so abort kills `tar` first, then cleans up.
+struct StageDirCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StageDirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StageDirCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = remove_path_nofollow(&self.path);
+        }
+    }
+}
+
+/// Runs `cmd` in an isolated process group with `.kill_on_drop(true)` and
+/// [`ProcessGroupGuard`] so future cancellation never orphans descendants (`O-03`).
+async fn run_command_pgrp_status(cmd: &mut Command) -> io::Result<ExitStatus> {
+    cmd.process_group(0).kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+    let status = child.wait().await;
+    if let Some(guard) = pg_guard.as_mut() {
+        guard.disarm();
+    }
+    status
+}
+
+/// Like [`run_command_pgrp_status`], capturing bounded stderr while `child` runs.
+async fn run_command_pgrp_stderr(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>)> {
+    cmd.stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let stderr_task = child.stderr.take().map(|s| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = s.take(64 * 1024).read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+    let status = child.wait().await;
+    if let Some(guard) = pg_guard.as_mut() {
+        guard.disarm();
+    }
+    let stderr_bytes = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok((status?, stderr_bytes))
 }
 
 impl PortageBuildRunner {
@@ -486,39 +602,69 @@ impl PortageBuildRunner {
         image_dir: &Path,
         pcfg: &PortageConfig,
     ) -> Result<(), ExecError> {
+        verify_real_dir(build_dir).map_err(ExecError::Io)?;
         let build_info = build_dir.join("build-info");
         let packdebug = self.effective_packdebug(task);
-        let mut pkg_mask: Vec<String> =
-            match fs::read_to_string(build_info.join("PKG_INSTALL_MASK")) {
-                Ok(raw) => raw.split_whitespace().map(str::to_owned).collect(),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    self.effective_pkg_install_mask(task)
-                }
-                Err(_) => Vec::new(),
-            };
+        let mut pkg_mask: Vec<String> = match read_regular_to_string_nofollow(
+            &build_info.join("PKG_INSTALL_MASK"),
+            MAX_BUILD_INFO_BYTES,
+        ) {
+            Ok(raw) => raw.split_whitespace().map(str::to_owned).collect(),
+            Err(err) if err.kind() == ErrorKind::NotFound => self.effective_pkg_install_mask(task),
+            Err(err) => return Err(ExecError::Io(err)),
+        };
         if packdebug {
             pkg_mask.push("/usr/src/debug/".to_owned());
             pkg_mask.push("/usr/lib/debug/".to_owned());
         }
 
-        let eprefix = fs::read_to_string(build_info.join("EPREFIX"))
-            .map(|s| s.trim().trim_matches('/').to_owned())
-            .unwrap_or_else(|_| pcfg.eprefix.trim_matches('/').to_owned());
+        let eprefix_raw = match read_regular_to_string_nofollow(
+            &build_info.join("EPREFIX"),
+            MAX_BUILD_INFO_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == ErrorKind::NotFound => pcfg.eprefix.clone(),
+            Err(err) => return Err(ExecError::Io(err)),
+        };
+        let eprefix_rel = sanitize_eprefix(&eprefix_raw).map_err(|e| ExecError::Merge {
+            cpv: task.cpv.clone(),
+            message: format!("invalid build-info/EPREFIX: {e}"),
+        })?;
+        let eprefix_str = eprefix_rel.to_string_lossy().into_owned();
+
+        let has_real_image = match fs::symlink_metadata(image_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(ExecError::Io(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing symlink or non-directory image_dir: {}",
+                        image_dir.display()
+                    ),
+                )));
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Err(err) => return Err(ExecError::Io(err)),
+        };
 
         let mut restore_guard = None;
-        if !pkg_mask.is_empty() && image_dir.is_dir() {
+        if !pkg_mask.is_empty() && has_real_image {
+            verify_existing_real_dir_chain(image_dir, &eprefix_rel).map_err(ExecError::Io)?;
             let orig_dir = build_dir.join("image.mortis-orig");
-            let _ = crate::native_merge::remove_dir_all_writable(&orig_dir);
+            remove_path_nofollow(&orig_dir).map_err(ExecError::Io)?;
             fs::rename(image_dir, &orig_dir).map_err(ExecError::Io)?;
+            // `guard` lives in this outer frame so inner `copy_image_tree_for_pkg`
+            // and `run_ebuild_logged` drop their `ProcessGroupGuard` BEFORE
+            // `RestoreImageGuard::drop` restores `image_dir` (`O-03`).
             let guard = RestoreImageGuard {
                 image_dir: image_dir.to_path_buf(),
                 orig_dir: orig_dir.clone(),
-                eprefix: eprefix.clone(),
+                eprefix_rel: eprefix_rel.clone(),
                 preserve_packdebug_tarball: packdebug,
                 active: true,
             };
             copy_image_tree_for_pkg(&orig_dir, image_dir).await?;
-            mortis_merge::mask::apply_install_mask(image_dir, &eprefix, &pkg_mask).map_err(
+            mortis_merge::mask::apply_install_mask(image_dir, &eprefix_str, &pkg_mask).map_err(
                 |e| ExecError::Merge {
                     cpv: task.cpv.clone(),
                     message: format!("PKG_INSTALL_MASK failed: {e}"),
@@ -537,8 +683,8 @@ impl PortageBuildRunner {
 
         backfill_build_id_from_pkgdir(&build_info, &pcfg.pkgdir, &task.cpv);
 
-        if packdebug && image_dir.is_dir() {
-            ensure_packdebug_tarball(build_dir, image_dir, &build_info, &eprefix, &task.cpv)
+        if packdebug && has_real_image {
+            ensure_packdebug_tarball(build_dir, image_dir, &build_info, &eprefix_rel, &task.cpv)
                 .await?;
         }
         Ok(())
@@ -553,34 +699,63 @@ async fn ensure_packdebug_tarball(
     build_dir: &Path,
     image_dir: &Path,
     build_info: &Path,
-    eprefix: &str,
+    eprefix_rel: &Path,
     cpv_str: &str,
 ) -> Result<(), ExecError> {
-    let ed_dir = join_eprefix(image_dir, eprefix);
-    let dst_tarball_dir = ed_dir.join("usr/lib/debug/.tarball");
-    if dst_tarball_dir.is_dir() {
+    verify_real_dir(build_dir).map_err(ExecError::Io)?;
+    let Some(ed_dir) =
+        verify_existing_real_dir_chain(image_dir, eprefix_rel).map_err(ExecError::Io)?
+    else {
+        return Ok(());
+    };
+    if verify_existing_real_dir_chain(&ed_dir, Path::new("usr/lib/debug/.tarball"))
+        .map_err(ExecError::Io)?
+        .is_some()
+    {
         return Ok(());
     }
-    let has_src_debug = ed_dir.join("usr/src/debug").is_dir();
-    let has_lib_debug = ed_dir.join("usr/lib/debug").is_dir();
+    let has_src_debug = verify_existing_real_dir_chain(&ed_dir, Path::new("usr/src/debug"))
+        .map_err(ExecError::Io)?
+        .is_some();
+    let has_lib_debug = verify_existing_real_dir_chain(&ed_dir, Path::new("usr/lib/debug"))
+        .map_err(ExecError::Io)?
+        .is_some();
     if !has_src_debug && !has_lib_debug {
         return Ok(());
     }
-    let Ok(build_id) = fs::read_to_string(build_info.join("BUILD_ID")) else {
+    let raw_build_id =
+        match read_regular_to_string_nofollow(&build_info.join("BUILD_ID"), MAX_BUILD_INFO_BYTES) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(ExecError::Merge {
+                    cpv: cpv_str.to_owned(),
+                    message: format!("refusing unsafe build-info/BUILD_ID: {err}"),
+                });
+            }
+        };
+    let Some(build_id) = validate_build_id(&raw_build_id).map_err(|err| ExecError::Merge {
+        cpv: cpv_str.to_owned(),
+        message: err.to_string(),
+    })?
+    else {
         return Ok(());
     };
-    let build_id = build_id.trim();
-    if build_id.is_empty() {
-        return Ok(());
-    }
     let Ok(cpv) = cpv_str.parse::<Cpv>() else {
         return Ok(());
     };
 
-    let stage_dir = build_dir.join("temp/.tarball");
-    let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
-    let rel_parent = stage_dir.join(&cpv.category).join(&cpv.package);
-    fs::create_dir_all(&rel_parent).map_err(ExecError::Io)?;
+    let temp_dir = ensure_real_dir_chain(build_dir, Path::new("temp")).map_err(ExecError::Io)?;
+    let stage_dir = temp_dir.join(".tarball");
+    remove_path_nofollow(&stage_dir).map_err(ExecError::Io)?;
+    let rel_parent = ensure_real_dir_chain(
+        &temp_dir,
+        &Path::new(".tarball").join(&cpv.category).join(&cpv.package),
+    )
+    .map_err(ExecError::Io)?;
+    // Declared BEFORE spawning `tar` so `tar`'s `ProcessGroupGuard` drops first
+    // on abort, then `stage_guard` removes `temp/.tarball` (`O-03`).
+    let mut stage_guard = StageDirCleanupGuard::new(stage_dir.clone());
     let tarfile = rel_parent.join(format!("{}-{build_id}-debug.tar.xz", cpv.pf()));
 
     let mut cmd = Command::new("tar");
@@ -591,57 +766,64 @@ async fn ensure_packdebug_tarball(
     if has_lib_debug {
         cmd.arg("./usr/lib/debug");
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let out = cmd.output().await.map_err(|e| {
-        let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
-        ExecError::Merge {
-            cpv: cpv_str.to_owned(),
-            message: format!("failed to spawn tar for FEATURES=packdebug: {e}"),
-        }
-    })?;
-    if !out.status.success() {
-        let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    let (status, stderr_bytes) =
+        run_command_pgrp_stderr(&mut cmd)
+            .await
+            .map_err(|e| ExecError::Merge {
+                cpv: cpv_str.to_owned(),
+                message: format!("failed to spawn tar for FEATURES=packdebug: {e}"),
+            })?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(ExecError::Merge {
             cpv: cpv_str.to_owned(),
             message: format!("failed to pack up debug info for FEATURES=packdebug: {stderr}"),
         });
     }
 
-    let debug_root = ed_dir.join("usr/lib/debug");
-    fs::create_dir_all(&debug_root).map_err(ExecError::Io)?;
-    if let Err(err) = fs::rename(&stage_dir, &dst_tarball_dir) {
-        let _ = crate::native_merge::remove_dir_all_writable(&stage_dir);
-        return Err(ExecError::Io(err));
+    let debug_root =
+        ensure_real_dir_chain(&ed_dir, Path::new("usr/lib/debug")).map_err(ExecError::Io)?;
+    let dst_tarball_dir = debug_root.join(".tarball");
+    if let Ok(meta) = fs::symlink_metadata(&dst_tarball_dir) {
+        return Err(ExecError::Io(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "refusing to overwrite existing .tarball ({:?}): {}",
+                meta.file_type(),
+                dst_tarball_dir.display()
+            ),
+        )));
     }
+    fs::rename(&stage_dir, &dst_tarball_dir).map_err(ExecError::Io)?;
+    stage_guard.disarm();
     Ok(())
 }
 
 async fn copy_image_tree_for_pkg(src: &Path, dst: &Path) -> Result<(), ExecError> {
-    let ok_hl = Command::new("cp")
+    let mut cmd_hl = Command::new("cp");
+    cmd_hl
         .args(["-pPR", "-l"])
         .arg(src)
         .arg(dst)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::null());
+    if run_command_pgrp_status(&mut cmd_hl)
         .await
-        .is_ok_and(|s| s.success());
-    if ok_hl {
+        .is_ok_and(|s| s.success())
+    {
         return Ok(());
     }
-    let _ = crate::native_merge::remove_dir_all_writable(dst);
-    let status = Command::new("cp")
-        .args(["-pPR"])
+    let _ = remove_path_nofollow(dst);
+    let mut cmd = Command::new("cp");
+    cmd.args(["-pPR"])
         .arg(src)
         .arg(dst)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::null());
+    let status = run_command_pgrp_status(&mut cmd)
         .await
         .map_err(ExecError::Io)?;
     if !status.success() {
@@ -657,10 +839,13 @@ async fn copy_image_tree_for_pkg(src: &Path, dst: &Path) -> Result<(), ExecError
 /// `build-info/BUILD_ID` (matching `emerge`'s `EbuildBuild` VDB metadata).
 fn backfill_build_id_from_pkgdir(build_info: &Path, pkgdir: &Path, cpv: &str) {
     let bid_path = build_info.join("BUILD_ID");
-    if bid_path.is_file() {
+    if fs::symlink_metadata(&bid_path).is_ok() {
         return;
     }
-    let md5 = match fs::read_to_string(build_info.join("BINPKGMD5")) {
+    let md5 = match read_regular_to_string_nofollow(
+        &build_info.join("BINPKGMD5"),
+        MAX_BUILD_INFO_BYTES,
+    ) {
         Ok(s) if !s.trim().is_empty() => s.trim().to_owned(),
         _ => return,
     };
@@ -682,16 +867,26 @@ fn backfill_build_id_from_pkgdir(build_info: &Path, pkgdir: &Path, cpv: &str) {
             }
         }
         if b_cpv == Some(cpv) && b_md5 == Some(md5.as_str()) {
-            let resolved = b_id.filter(|s| !s.is_empty()).or_else(|| {
-                let fname = b_path?.rsplit('/').next()?;
-                let stem = fname
-                    .strip_suffix(".gpkg.tar")
-                    .or_else(|| fname.strip_suffix(".xpak"))?;
-                let rest = stem.strip_prefix(pf)?.strip_prefix('-')?;
-                (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
-            });
+            let resolved = b_id
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .or_else(|| {
+                    let fname = b_path?.rsplit('/').next()?;
+                    let stem = fname
+                        .strip_suffix(".gpkg.tar")
+                        .or_else(|| fname.strip_suffix(".xpak"))?;
+                    let rest = stem.strip_prefix(pf)?.strip_prefix('-')?;
+                    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
+                });
             if let Some(id) = resolved {
-                let _ = fs::write(&bid_path, format!("{id}\n"));
+                if let Ok(mut f) = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&bid_path)
+                {
+                    let _ = writeln!(f, "{id}");
+                }
                 return;
             }
         }
@@ -699,292 +894,5 @@ fn backfill_build_id_from_pkgdir(build_info: &Path, pkgdir: &Path, cpv: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::seam::ExecEvent;
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::Mutex;
-
-    fn make_fake_runner(label: &str, script: &str) -> (PathBuf, PortageBuildRunner, BuildTask) {
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-runner-{label}-{}-{}",
-            std::process::id(),
-            LOG_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let fake_bin = dir.join("fake-ebuild.sh");
-        fs::write(&fake_bin, script).unwrap();
-        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let runner = PortageBuildRunner::new(PortageRunnerConfig {
-            ebuild_bin: fake_bin,
-            config_root: dir.join("cfg"),
-            root: dir.join("root"),
-            portage_tmpdir: dir.join("tmp"),
-            log_dir: dir.join("logs"),
-            portage_config: None,
-        });
-        let task = BuildTask {
-            cpv: "app-misc/demo-1.0".into(),
-            slot: "0".into(),
-            ebuild_path: dir.join("demo-1.0.ebuild"),
-            repo: Some("gentoo".into()),
-            defined_phases: vec!["compile".into(), "install".into()],
-            run_tests: false,
-            replacing_versions: Vec::new(),
-            in_system: false,
-        };
-        (dir, runner, task)
-    }
-
-    #[test]
-    fn build_phase_args_never_include_merge_or_qmerge_and_support_buildpkg() {
-        for run_tests in [false, true] {
-            for build_pkg in [false, true] {
-                let phases = build_phase_args(run_tests, build_pkg);
-                assert!(!phases.contains(&"merge"), "must never invoke ebuild merge");
-                assert!(
-                    !phases.contains(&"qmerge"),
-                    "must never invoke ebuild qmerge"
-                );
-                assert_eq!(phases.first(), Some(&"clean"));
-                assert_eq!(phases.contains(&"test"), run_tests);
-                assert_eq!(phases.contains(&"package"), build_pkg);
-                assert_eq!(
-                    phases.last(),
-                    Some(if build_pkg { &"package" } else { &"install" })
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn should_build_pkg_honors_buildpkg_buildsyspkg_and_package_env() {
-        let mut cfg = PortageConfig::default();
-        cfg.features.insert("buildsyspkg".into());
-        let runner = PortageBuildRunner::from_config(&cfg);
-        let mut task = BuildTask {
-            cpv: "sys-apps/coreutils-9.5".into(),
-            slot: "0".into(),
-            ebuild_path: PathBuf::from("/tmp/coreutils-9.5.ebuild"),
-            repo: Some("gentoo".into()),
-            defined_phases: vec!["compile".into(), "install".into()],
-            run_tests: false,
-            replacing_versions: Vec::new(),
-            in_system: false,
-        };
-        assert!(!runner.should_build_pkg(&task));
-        task.in_system = true;
-        assert!(runner.should_build_pkg(&task));
-
-        // Explicit package.env `-buildsyspkg` disables it per package.
-        cfg.user_package_env
-            .push(("sys-apps/coreutils".into(), vec!["nobin".into()]));
-        cfg.env_files.insert(
-            "nobin".into(),
-            std::collections::BTreeMap::from([("FEATURES".into(), "-buildsyspkg".into())]),
-        );
-        let runner_env = PortageBuildRunner::from_config(&cfg);
-        assert!(!runner_env.should_build_pkg(&task));
-
-        // `buildpkg` enables package phase for non-@system packages too.
-        let mut cfg2 = PortageConfig::default();
-        cfg2.features.insert("buildpkg".into());
-        task.in_system = false;
-        assert!(PortageBuildRunner::from_config(&cfg2).should_build_pkg(&task));
-    }
-
-    #[test]
-    fn process_group_guard_disarm_prevents_signal_and_source_order_is_safe() {
-        // Verify disarm sets armed=false without signalling an arbitrary pid.
-        let mut guard = ProcessGroupGuard::new(999_999).expect("valid pid");
-        assert!(guard.armed);
-        guard.disarm();
-        assert!(!guard.armed);
-        drop(guard);
-
-        // Verify pid <= 1 is refused.
-        assert!(ProcessGroupGuard::new(0).is_none());
-        assert!(ProcessGroupGuard::new(1).is_none());
-
-        // Regression guard: `guard.disarm()` must appear BEFORE `watcher.stop()`
-        // in `run_ebuild_logged` so cancellation during watcher teardown never
-        // kills a reaped PID.
-        let src = include_str!("portage_runner.rs");
-        let wait_pos = src.find("let wait_res = child.wait().await;").unwrap();
-        let after_wait = &src[wait_pos..];
-        let disarm_pos = after_wait.find("guard.disarm();").unwrap();
-        let stop_pos = after_wait.find("guard.stop().await;").unwrap();
-        assert!(
-            disarm_pos < stop_pos,
-            "pg_guard.disarm() must execute before watcher.stop().await"
-        );
-    }
-
-    #[test]
-    fn portage_build_runner_logs_and_tails_on_failure_with_fake_ebuild() {
-        let args_dir = std::env::temp_dir().join(format!(
-            "mortis-runner-args-{}-{}",
-            std::process::id(),
-            LOG_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&args_dir).unwrap();
-        let args_record = args_dir.join("args.txt");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n\
-             printf 'NINJA=%s CARGO=%s\\n' \"$NINJAOPTS\" \"$CARGO_BUILD_JOBS\"\n\
-             if [ \"$FAIL_BUILD\" = \"1\" ]; then\n\
-               echo '>>> Unpacking source...'\n\
-               echo '>>> Compiling source in /tmp/work ...'\n\
-               i=1; while [ $i -le 50 ]; do echo \"err-line-$i\"; i=$((i+1)); done\n\
-               echo 'src/main.c:12:5: fatal error: missing.h: No such file or directory'\n\
-               echo ' * ERROR: app-misc/demo-1.0::gentoo failed (compile phase):'\n\
-               echo ' *   emake failed'\n\
-               exit 1\n\
-             fi\nexit 0\n",
-            args_record.display()
-        );
-        let (dir, runner, task_no_pretend) = make_fake_runner("fail", &script);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-
-        // Skips subprocess when "pretend" is absent.
-        rt.block_on(runner.pretend(&task_no_pretend)).unwrap();
-        assert!(!args_record.exists());
-
-        // Build captures log + passes clean..install (never merge/qmerge).
-        let env = BuildEnv {
-            parallel_jobs: 3,
-            jobserver_fifo: None,
-            env_vars: vec![
-                ("NINJAOPTS".into(), "-j3".into()),
-                ("CARGO_BUILD_JOBS".into(), "3".into()),
-            ],
-        };
-        let staged = rt
-            .block_on(runner.build(&task_no_pretend, &env, None))
-            .unwrap();
-        let recorded = fs::read_to_string(&args_record).unwrap();
-        assert!(recorded.contains("clean setup unpack prepare configure compile install"));
-        assert!(!recorded.contains("merge"));
-        let log_body = fs::read_to_string(staged.log_path.unwrap()).unwrap();
-        assert!(log_body.contains("NINJA=-j3 CARGO=3"));
-
-        // Failure captures concise phase + exit_code + headline + log_path without inlining raw tail.
-        let mut fail_env = env;
-        fail_env.env_vars.push(("FAIL_BUILD".into(), "1".into()));
-        let err = rt
-            .block_on(runner.build(&task_no_pretend, &fail_env, None))
-            .unwrap_err();
-        match &err {
-            ExecError::Build(fail) => {
-                assert_eq!(fail.phase.as_deref(), Some("compile"));
-                assert_eq!(fail.exit_code, Some(1));
-                assert_eq!(
-                    fail.headline.as_deref(),
-                    Some("src/main.c:12:5: fatal error: missing.h: No such file or directory")
-                );
-                let lp = fail.log_path.as_ref().expect("log_path present");
-                assert!(!fail.message.contains("--- last "));
-                assert!(!fail.message.contains(&lp.display().to_string()));
-                assert!(!fail.message.contains('\n'));
-                assert!(fail.message.contains("compile phase failed (exit 1)"));
-                assert!(fail.message.contains("missing.h"));
-                assert!(!err.to_string().contains(&lp.display().to_string()));
-                let disk_tail = read_log_tail(lp, FAILURE_LOG_TAIL_LINES);
-                assert!(disk_tail.contains("err-line-50"));
-                assert!(!disk_tail.contains("err-line-1\n"));
-            }
-            other => panic!("expected Build error, got {other:?}"),
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&args_dir);
-    }
-
-    #[test]
-    fn portage_build_runner_emits_live_build_phase_transitions() {
-        struct PhaseCollector(Mutex<Vec<(String, String)>>);
-        impl ExecEventSink for PhaseCollector {
-            fn event(&self, event: &ExecEvent<'_>) {
-                if let ExecEvent::BuildPhase { cpv, phase } = event {
-                    self.0
-                        .lock()
-                        .unwrap()
-                        .push(((*cpv).to_owned(), (*phase).to_owned()));
-                }
-            }
-        }
-
-        let script = "#!/bin/sh\n\
-            echo '>>> Unpacking source...'\n\
-            echo '>>> Unpacking demo-1.0.tar.xz to /work'\n\
-            sleep 0.38\n\
-            echo '>>> Compiling source in /work ...'\n\
-            sleep 0.38\n\
-            echo '>>> Install app-misc/demo-1.0 into /image'\n\
-            sleep 0.38\n";
-        let (dir, runner, task) = make_fake_runner("phases", script);
-        let collector = Arc::new(PhaseCollector(Mutex::new(Vec::new())));
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(runner.build(
-            &task,
-            &BuildEnv::default(),
-            Some(Arc::clone(&collector) as Arc<dyn ExecEventSink>),
-        ))
-        .unwrap();
-
-        let seen: Vec<String> = collector
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(cpv, ph)| {
-                assert_eq!(cpv, "app-misc/demo-1.0");
-                ph.clone()
-            })
-            .collect();
-        assert_eq!(seen, vec!["unpack", "compile", "install"]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn backfill_build_id_reads_matching_cpv_and_md5_from_packages_index() {
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-bid-{}-{}",
-            std::process::id(),
-            LOG_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let binfo = dir.join("build-info");
-        let pkgdir = dir.join("pkgdir");
-        fs::create_dir_all(&binfo).unwrap();
-        fs::create_dir_all(&pkgdir).unwrap();
-        fs::write(
-            binfo.join("BINPKGMD5"),
-            "deadbeef0123456789abcdef01234567\n",
-        )
-        .unwrap();
-        fs::write(
-            pkgdir.join("Packages"),
-            "VERSION: 0\n\nCPV: app-misc/demo-1.0\nBUILD_ID: 1\nMD5: 0000\n\nCPV: app-misc/demo-1.0\nBUILD_ID: 3\nMD5: deadbeef0123456789abcdef01234567\n",
-        )
-        .unwrap();
-        backfill_build_id_from_pkgdir(&binfo, &pkgdir, "app-misc/demo-1.0");
-        assert_eq!(fs::read_to_string(binfo.join("BUILD_ID")).unwrap(), "3\n");
-
-        // Also falls back to parsing `-<id>.gpkg.tar` from `PATH:` when `BUILD_ID:` is absent.
-        fs::remove_file(binfo.join("BUILD_ID")).unwrap();
-        fs::write(
-            pkgdir.join("Packages"),
-            "VERSION: 0\n\nCPV: app-misc/demo-1.0\nPATH: app-misc/demo/demo-1.0-7.gpkg.tar\nMD5: deadbeef0123456789abcdef01234567\n",
-        )
-        .unwrap();
-        backfill_build_id_from_pkgdir(&binfo, &pkgdir, "app-misc/demo-1.0");
-        assert_eq!(fs::read_to_string(binfo.join("BUILD_ID")).unwrap(), "7\n");
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "portage_runner_tests.rs"]
+mod tests;

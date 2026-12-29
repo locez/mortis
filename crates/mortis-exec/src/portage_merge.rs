@@ -52,8 +52,23 @@ pub struct PortageMergeConfig {
     pub config_root: PathBuf,
     /// Target `ROOT`.
     pub root: PathBuf,
+    /// Target `EPREFIX` (empty string for non-prefix hosts; propagated to
+    /// `merge_helper.py` so `EROOT` matches native merges) (`M-08`).
+    pub eprefix: String,
     /// Per-binhost `verify-signature` policy from `binrepos.conf` (`binhost -> policy`).
     pub binrepo_verify_signature: BTreeMap<String, Option<bool>>,
+}
+
+impl Default for PortageMergeConfig {
+    fn default() -> Self {
+        Self {
+            python_bin: PathBuf::from("python3"),
+            config_root: PathBuf::from("/"),
+            root: PathBuf::from("/"),
+            eprefix: String::new(),
+            binrepo_verify_signature: BTreeMap::new(),
+        }
+    }
 }
 
 impl PortageMergeConfig {
@@ -64,11 +79,27 @@ impl PortageMergeConfig {
             .iter()
             .map(|b| (b.name.clone(), b.verify_signature))
             .collect();
+        let eprefix = if !config.eprefix.is_empty() {
+            config.eprefix.clone()
+        } else {
+            config.vars.get("EPREFIX").cloned().unwrap_or_default()
+        };
         Self {
             python_bin: PathBuf::from("python3"),
             config_root: config.config_root.clone(),
             root: config.root.clone(),
+            eprefix,
             binrepo_verify_signature,
+        }
+    }
+
+    /// Returns effective `EROOT` (`root` joined with `eprefix` when non-empty).
+    pub fn eroot(&self) -> PathBuf {
+        let ep = self.eprefix.trim().trim_matches('/');
+        if ep.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(ep)
         }
     }
 }
@@ -145,6 +176,7 @@ impl MergeWorker {
             .arg("daemon")
             .env("PORTAGE_CONFIGROOT", &config.config_root)
             .env("ROOT", &config.root)
+            .env("EPREFIX", &config.eprefix)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -153,13 +185,27 @@ impl MergeWorker {
             .process_group(0)
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|e| ExecError::Merge {
-            cpv: cpv_label.to_owned(),
-            message: format!(
-                "failed to spawn {} daemon for {subcommand}: {e}",
-                config.python_bin.display()
-            ),
-        })?;
+        let mut child = {
+            let mut attempt = 0u8;
+            loop {
+                match cmd.spawn() {
+                    Ok(child) => break child,
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 4 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        return Err(ExecError::Merge {
+                            cpv: cpv_label.to_owned(),
+                            message: format!(
+                                "failed to spawn {} daemon for {subcommand}: {e}",
+                                config.python_bin.display()
+                            ),
+                        });
+                    }
+                }
+            }
+        };
 
         let stdin = child.stdin.take().ok_or_else(|| ExecError::Merge {
             cpv: cpv_label.to_owned(),
@@ -426,7 +472,7 @@ impl PortageMergeProvider {
         if let Ok(mut st) = self.wave_state.lock()
             && st.pre_info_mtime.is_none()
         {
-            st.pre_info_mtime = Some(dir_mtime_ns(&self.config.root.join("usr/share/info")));
+            st.pre_info_mtime = Some(dir_mtime_ns(&self.config.eroot().join("usr/share/info")));
         }
     }
 
@@ -478,6 +524,7 @@ impl PortageMergeProvider {
             "deselect": deselect,
             "config_root": self.config.config_root,
             "root": self.config.root,
+            "eprefix": self.config.eprefix,
         });
         let resp = self
             .invoke_helper("finalize-wave", "wave", payload, true)
@@ -506,8 +553,33 @@ impl PortageMergeProvider {
         let payload = serde_json::json!({
             "config_root": self.config.config_root,
             "root": self.config.root,
+            "eprefix": self.config.eprefix,
         });
         self.invoke_helper("env-update", cpv_label, payload, false)
+            .await
+            .map(|r| r.notices)
+    }
+
+    /// Runs `portage.elog.elog_process` over the warm persistent daemon for a
+    /// natively merged source build when `PORTAGE_ELOG_SYSTEM` includes
+    /// non-`echo` modules (`save`, `save_summary`, `mail`, `syslog`, etc.) (`M-14`).
+    pub(crate) async fn elog_process(
+        &self,
+        cpv: &str,
+        slot: &str,
+        build_dir: &Path,
+        log_path: Option<&Path>,
+    ) -> Result<Vec<String>, ExecError> {
+        let payload = serde_json::json!({
+            "cpv": cpv,
+            "slot": slot,
+            "build_dir": build_dir,
+            "log_path": log_path,
+            "config_root": self.config.config_root,
+            "root": self.config.root,
+            "eprefix": self.config.eprefix,
+        });
+        self.invoke_helper("elog-process", cpv, payload, false)
             .await
             .map(|r| r.notices)
     }
@@ -524,6 +596,8 @@ impl PortageMergeProvider {
                 .or_insert_with(|| serde_json::json!(self.config.config_root));
             obj.entry("root")
                 .or_insert_with(|| serde_json::json!(self.config.root));
+            obj.entry("eprefix")
+                .or_insert_with(|| serde_json::json!(self.config.eprefix));
         }
         self.invoke_helper("run-phase", cpv_label, req, false)
             .await
@@ -698,6 +772,7 @@ impl MergeProvider for PortageMergeProvider {
                 "log_path": staged.log_path,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
+                "eprefix": self.config.eprefix,
             });
             let resp = self
                 .invoke_helper("merge-ebuild", &staged.cpv, payload, false)
@@ -733,6 +808,7 @@ impl MergeProvider for PortageMergeProvider {
                 "verify_signature": verify_signature,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
+                "eprefix": self.config.eprefix,
             });
             let resp = self
                 .invoke_helper("merge-binpkg", &task.cpv, payload, false)
@@ -760,6 +836,7 @@ impl MergeProvider for PortageMergeProvider {
                 "reason": reason,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
+                "eprefix": self.config.eprefix,
             });
             let resp = self.invoke_helper("unmerge", cpv, payload, false).await?;
             self.mark_mutated();
@@ -780,7 +857,7 @@ impl MergeProvider for PortageMergeProvider {
         Box::pin(async move {
             let state = self.take_wave_state();
             let (outcome, resp) = self.invoke_finalize_wave(merged, deselect).await?;
-            let eroot = resp.eroot.unwrap_or_else(|| self.config.root.clone());
+            let eroot = resp.eroot.unwrap_or_else(|| self.config.eroot());
             if !resp.noinfo && (!merged.is_empty() || state.had_mutation) {
                 let info_dirs = crate::native_finalize::resolve_info_dirs(
                     &self.config.root,
@@ -795,7 +872,7 @@ impl MergeProvider for PortageMergeProvider {
                 });
                 let should_regen = has_extra_dir
                     || (default_info.is_dir()
-                        && (eroot != self.config.root
+                        && (eroot != self.config.eroot()
                             || !default_info.join("dir").exists()
                             || state
                                 .pre_info_mtime
@@ -824,7 +901,12 @@ mod tests {
         assert!(MERGE_HELPER_PY.contains("def _cmd_unmerge"));
         assert!(MERGE_HELPER_PY.contains("def _cmd_finalize_wave"));
         assert!(MERGE_HELPER_PY.contains("def _cmd_run_phase"));
+        assert!(MERGE_HELPER_PY.contains("def _cmd_elog_process"));
+        assert!(MERGE_HELPER_PY.contains("def _setup_posixish_locale"));
+        assert!(MERGE_HELPER_PY.contains("split_LC_ALL"));
         assert!(MERGE_HELPER_PY.contains("\"run-phase\": _cmd_run_phase"));
+        assert!(MERGE_HELPER_PY.contains("\"elog-process\": _cmd_elog_process"));
+        assert!(MERGE_HELPER_PY.contains("def _resolve_in_root"));
         assert!(MERGE_HELPER_PY.contains("def _run_daemon"));
         assert!(MERGE_HELPER_PY.contains("if cmd == \"daemon\":"));
         assert!(MERGE_HELPER_PY.contains("if cmd == \"quit\":"));

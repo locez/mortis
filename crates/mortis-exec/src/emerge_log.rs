@@ -12,9 +12,9 @@
 //! lazy (zero disk touch until the first wave line) and best-effort (unwritable
 //! paths degrade silently without failing a wave).
 
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -205,35 +205,80 @@ impl EmergeLog {
         {
             return;
         }
-        let existed = self.path.exists();
-        // Portage-compatible direct `fcntl` OFD lock on `emerge.log` itself
-        // (`locks.py` `wantnewlockfile=False`, matching `_emerge/emergelog.py`)
-        // so `mortis` interlocks with concurrent `emerge` processes on Linux.
-        let Ok(_portage_lock) = LockGuard::acquire_direct(&self.path) else {
-            return;
-        };
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o660)
-            .open(&self.path)
-        else {
-            return;
-        };
-        if !existed && is_root_euid() {
-            if let Some((uid, gid)) = lookup_portage_ids() {
-                let _ = fchown(&file, uid, Some(gid));
-            }
-            let _ = file.set_permissions(Permissions::from_mode(0o660));
-        }
+        // Open/create BEFORE `LockGuard::acquire_direct` so we atomically detect
+        // whether we created the regular inode (`O_CREAT | O_EXCL | O_NOFOLLOW |
+        // O_NONBLOCK`) and apply `fchown`/`fchmod` ONLY to newly created regular
+        // inodes (`S-02`). Retry up to 4 times if the live path rotates while
+        // waiting on Portage's direct OFD lock (`wantnewlockfile=False`).
         let mut buf = String::new();
         for msg in msgs {
             use std::fmt::Write as _;
             let _ = writeln!(buf, "{ts}: {msg}");
         }
-        let _ = file.write_all(buf.as_bytes());
-        let _ = file.flush();
+        for _ in 0..4 {
+            let Ok((mut file, created)) = open_or_create_log_nofollow(&self.path) else {
+                return;
+            };
+            let Ok(ours) = file.metadata() else {
+                return;
+            };
+            if created && is_root_euid() {
+                if let Some((uid, gid)) = lookup_portage_ids() {
+                    let _ = fchown(&file, uid, Some(gid));
+                }
+                let _ = file.set_permissions(Permissions::from_mode(0o660));
+            }
+            let Ok(_portage_lock) = LockGuard::acquire_direct(&self.path) else {
+                return;
+            };
+            match fs::symlink_metadata(&self.path) {
+                Ok(live)
+                    if live.file_type().is_file()
+                        && live.dev() == ours.dev()
+                        && live.ino() == ours.ino() =>
+                {
+                    let _ = file.write_all(buf.as_bytes());
+                    let _ = file.flush();
+                    return;
+                }
+                Ok(live) if !live.file_type().is_file() => return,
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(_) => return,
+            }
+        }
     }
+}
+
+/// Atomically creates a new regular log file (`O_CREAT | O_EXCL | O_NOFOLLOW |
+/// O_NONBLOCK`) or opens an existing regular file without following symlinks or
+/// blocking on FIFOs, returning `(file, created)`.
+fn open_or_create_log_nofollow(path: &Path) -> io::Result<(File, bool)> {
+    let (file, created) = match OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o660)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let f = OpenOptions::new()
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            (f, false)
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "emerge.log path is not a regular file",
+        ));
+    }
+    Ok((file, created))
 }
 
 /// Formats `ExecOptions` + targets into a compact `*** emerge ...` summary.
@@ -499,6 +544,57 @@ mod tests {
         let unwritable = EmergeLog::open("/proc/mortis-cannot-write/emerge.log");
         unwritable.log_wave_start("--jobs=1");
         unwritable.log_wave_end(false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s02_emerge_log_refuses_symlinks_and_fifos_and_preserves_existing_file_mode() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("mortis-emerge-s02-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Dangling symlink must NEVER create target file.
+        let dangling_target = dir.join("should-not-be-created");
+        let dangling_link = dir.join("emerge-dangling.log");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        EmergeLog::open(&dangling_link).log_wave_start_at(1_735_000_000, "--jobs=1");
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must never be created"
+        );
+
+        // 2. Live symlink must NEVER be written or chmodded.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "ORIGINAL\n").unwrap();
+        fs::set_permissions(&victim, Permissions::from_mode(0o600)).unwrap();
+        let live_link = dir.join("emerge-live.log");
+        symlink(&victim, &live_link).unwrap();
+        EmergeLog::open(&live_link).log_wave_start_at(1_735_000_000, "--jobs=1");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "ORIGINAL\n");
+        assert_eq!(fs::metadata(&victim).unwrap().mode() & 0o777, 0o600);
+
+        // 3. Pre-existing FIFO must NOT block or hang the writer.
+        let fifo = dir.join("emerge-fifo.log");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        EmergeLog::open(&fifo).log_wave_start_at(1_735_000_000, "--jobs=1");
+
+        // 4. Pre-existing regular file appends cleanly without altering existing mode.
+        let existing = dir.join("emerge-existing.log");
+        fs::write(&existing, "prior-line\n").unwrap();
+        fs::set_permissions(&existing, Permissions::from_mode(0o600)).unwrap();
+        EmergeLog::open(&existing).log_wave_start_at(1_735_000_000, "--jobs=1");
+        let body = fs::read_to_string(&existing).unwrap();
+        assert!(body.starts_with("prior-line\n"));
+        assert!(body.contains("Started emerge on:"));
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o600);
 
         let _ = fs::remove_dir_all(&dir);
     }

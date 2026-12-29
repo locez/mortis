@@ -3,8 +3,9 @@
 //! extraction, and bounded log tailing.
 
 use std::borrow::Cow;
-use std::fs;
-use std::io::{SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +27,12 @@ const MAX_HEADLINE_CHARS: usize = 200;
 
 /// Upper bound on an unterminated single line buffered by the phase watcher.
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum trailing bytes read from EOF when extracting log tails/headlines (`O-02`).
+const MAX_TAIL_READ_BYTES: u64 = 256 * 1024;
+
+/// Chunk size for streaming phase-banner scans across arbitrarily large logs (`O-02`).
+const PHASE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
 /// RAII guard ensuring the background phase-watcher task is always aborted if
 /// the build future is cancelled/dropped, and cleanly aborted + joined on
@@ -187,18 +194,104 @@ fn detect_error_phase(line: &str) -> Option<&'static str> {
     }
 }
 
-/// Extracts `(detected_phase, concise_headline)` from a failed build log.
+/// Extracts `(detected_phase, concise_headline)` from a failed build log using
+/// bounded chunked streaming for phase banners and a bounded EOF seek for the
+/// trailing headline (never loading multi-hundred-MiB logs into memory, and
+/// decoding invalid UTF-8 bytes lossily).
 pub(crate) fn extract_failure_details(
     log_path: &Path,
     phase_tag: &str,
 ) -> (Option<String>, Option<String>) {
-    let Ok(text) = fs::read_to_string(log_path) else {
+    let Ok(mut file) = open_log_for_read(log_path) else {
         let fallback_phase = (phase_tag == "pretend").then(|| "pretend".to_owned());
         return (fallback_phase, None);
     };
-    extract_failure_details_from_str(&text, phase_tag)
+    let last_phase = scan_last_phase_streaming(&mut file);
+    let tail_text = read_bounded_tail_from_file(&mut file, MAX_TAIL_READ_BYTES).unwrap_or_default();
+    let phase = last_phase
+        .map(str::to_owned)
+        .or_else(|| (phase_tag == "pretend").then(|| "pretend".to_owned()));
+    let tail = tail_str(&tail_text, FAILURE_LOG_TAIL_LINES);
+    let headline = extract_headline(&tail).map(truncate_headline);
+    (phase, headline)
 }
 
+fn open_log_for_read(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "build log path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn scan_last_phase_streaming(file: &mut File) -> Option<&'static str> {
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut chunk = vec![0u8; PHASE_SCAN_CHUNK_BYTES];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut last_phase: Option<&'static str> = None;
+    let mut inspect_line = |raw: &[u8]| {
+        let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let line = String::from_utf8_lossy(trimmed);
+        if let Some(p) = detect_phase_banner(&line).or_else(|| detect_error_phase(&line)) {
+            last_phase = Some(p);
+        }
+    };
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&chunk[..n]);
+                let mut start = 0usize;
+                while let Some(rel_nl) = pending[start..].iter().position(|&b| b == b'\n') {
+                    let end = start + rel_nl;
+                    inspect_line(&pending[start..end]);
+                    start = end + 1;
+                }
+                if start > 0 {
+                    pending.drain(..start);
+                } else if pending.len() > MAX_PENDING_LINE_BYTES {
+                    pending.clear();
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        inspect_line(&pending);
+    }
+    last_phase
+}
+
+fn read_bounded_tail_from_file(file: &mut File, max_bytes: u64) -> io::Result<String> {
+    let len = file.metadata()?.len();
+    let truncated = len > max_bytes;
+    let read_len = len.min(max_bytes);
+    if truncated {
+        file.seek(SeekFrom::End(-(read_len as i64)))?;
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut buf = Vec::with_capacity(read_len as usize);
+    file.take(read_len).read_to_end(&mut buf)?;
+    let slice = if truncated
+        && let Some(first_nl) = buf.iter().position(|&b| b == b'\n')
+        && first_nl + 1 < buf.len()
+    {
+        &buf[first_nl + 1..]
+    } else {
+        buf.as_slice()
+    };
+    Ok(String::from_utf8_lossy(slice).into_owned())
+}
+
+#[cfg(test)]
 fn extract_failure_details_from_str(
     text: &str,
     phase_tag: &str,
@@ -335,9 +428,16 @@ pub(crate) fn format_build_failure(
     }
 }
 
-/// Reads the last `max_lines` lines from a build log file.
+/// Reads the last `max_lines` lines from a build log file using a bounded EOF
+/// seek (last 256 KiB) and lossy UTF-8 decoding.
 pub fn read_log_tail(path: &Path, max_lines: usize) -> String {
-    let Ok(text) = fs::read_to_string(path) else {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let Ok(mut file) = open_log_for_read(path) else {
+        return String::new();
+    };
+    let Ok(text) = read_bounded_tail_from_file(&mut file, MAX_TAIL_READ_BYTES) else {
         return String::new();
     };
     tail_str(&text, max_lines)
@@ -361,7 +461,12 @@ fn tail_str(text: &str, max_lines: usize) -> String {
 
 /// Appends a diagnostic line to a per-package log file (best-effort helper).
 pub fn append_log_note(path: &Path, line: &str) {
-    if let Ok(mut f) = fs::OpenOptions::new().append(true).open(path) {
+    if let Ok(mut f) = OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        && f.metadata().is_ok_and(|m| m.file_type().is_file())
+    {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -426,5 +531,76 @@ mod tests {
             headline.as_deref(),
             Some("Not enough free disk space in /var/tmp/portage")
         );
+    }
+
+    #[test]
+    fn o02_bounded_seek_and_streaming_scan_handle_large_non_utf8_logs() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("mortis-buildlog-o02-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("huge.log");
+
+        // Phase banner at byte 0 (> 300 KiB before EOF) + raw non-UTF-8 bytes in
+        // body AND tail + concrete fatal error in last lines.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b">>> Unpacking source...\n>>> Compiling source in /work ...\n");
+        let pad_line = b"noise-line-\xff\xfe-0123456789abcdef0123456789abcdef\n";
+        for _ in 0..7000 {
+            raw.extend_from_slice(pad_line);
+        }
+        assert!(
+            raw.len() as u64 > MAX_TAIL_READ_BYTES,
+            "test log must exceed 256 KiB EOF seek window"
+        );
+        raw.extend_from_slice(b"bad-bytes-\x80\xff-in-tail\n");
+        raw.extend_from_slice(b"src/foo.c:42: fatal error: missing_hdr.h: No such file\n");
+        raw.extend_from_slice(b" * ERROR: app-misc/demo-1.0 failed (compile phase):\n");
+        raw.extend_from_slice(b" *   emake failed\n");
+        std::fs::write(&log_path, &raw).unwrap();
+
+        let (phase, headline) = extract_failure_details(&log_path, "build");
+        assert_eq!(phase.as_deref(), Some("compile"));
+        assert_eq!(
+            headline.as_deref(),
+            Some("src/foo.c:42: fatal error: missing_hdr.h: No such file")
+        );
+
+        let tail = read_log_tail(&log_path, 4);
+        let tail_lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(tail_lines.len(), 4);
+        assert!(tail_lines[0].contains("bad-bytes-"));
+        assert!(tail_lines[0].contains('\u{FFFD}'));
+        assert_eq!(
+            tail_lines[1],
+            "src/foo.c:42: fatal error: missing_hdr.h: No such file"
+        );
+
+        // Also test a log where the ONLY phase banner is > 256 KiB before EOF (no ERROR phase line).
+        let banner_only = dir.join("early-banner.log");
+        let mut raw2 = Vec::new();
+        raw2.extend_from_slice(b">>> Configuring source in /work ...\n");
+        for _ in 0..7000 {
+            raw2.extend_from_slice(pad_line);
+        }
+        raw2.extend_from_slice(b"configure: error: missing libfoo\n");
+        std::fs::write(&banner_only, &raw2).unwrap();
+        let (phase2, headline2) = extract_failure_details(&banner_only, "build");
+        assert_eq!(phase2.as_deref(), Some("configure"));
+        assert_eq!(
+            headline2.as_deref(),
+            Some("configure: error: missing libfoo")
+        );
+
+        // `append_log_note` must refuse to follow symlinks.
+        let target = dir.join("victim.log");
+        std::fs::write(&target, "SAFE\n").unwrap();
+        let link = dir.join("link.log");
+        symlink(&target, &link).unwrap();
+        append_log_note(&link, "SHOULD NOT APPEND");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "SAFE\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

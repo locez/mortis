@@ -60,6 +60,7 @@ pub(super) struct ActiveBuildMeta {
     pub(super) counted_cores: usize,
     pub(super) ram_reservation_bytes: u64,
     pub(super) tmpfs_reservation_bytes: u64,
+    pub(super) tmpdir_reservation_bytes: u64,
     pub(super) is_mega: bool,
 }
 
@@ -215,12 +216,16 @@ impl WaveState {
     }
 
     /// Cascades `Skipped` to all transitive dependents of `failed_idx`,
-    /// returning any indices that were actively `Building` or `Staging` so the
-    /// coordinator can abort their tasks and release resources immediately.
+    /// emitting `MergeFinished`/`UnmergeFinished` (`ExecItemOutcome::Skipped`)
+    /// immediately for non-building skipped nodes (`O-07`) and returning any
+    /// indices that were actively `Building` or `Staging` so the coordinator
+    /// can abort their tasks, release resources, and emit their `Skipped`
+    /// completion event cleanly after teardown.
     pub(super) fn cascade_skip_dependents(
         &mut self,
         wave: &CompiledWave,
         failed_idx: usize,
+        sink: Option<&dyn ExecEventSink>,
     ) -> CascadeAborts {
         let root_cpv = wave.nodes[failed_idx].action.cpv.clone();
         let mut queue = VecDeque::new();
@@ -233,7 +238,8 @@ impl WaveState {
         }
         while let Some(idx) = queue.pop_front() {
             if self.phase[idx] != ActionPhase::Done && self.phase[idx] != ActionPhase::Merging {
-                if self.phase[idx] == ActionPhase::Building {
+                let was_building = self.phase[idx] == ActionPhase::Building;
+                if was_building {
                     aborts.builds.push(idx);
                 } else if self.phase[idx] == ActionPhase::Staging {
                     aborts.stagings.push(idx);
@@ -242,7 +248,7 @@ impl WaveState {
                 self.phase[idx] = ActionPhase::Done;
                 self.staged[idx] = None;
                 self.prepared_binpkgs[idx] = None;
-                self.reports[idx] = Some(ExecItemReport {
+                let report = ExecItemReport {
                     kind: node.action.kind,
                     cpv: node.action.cpv.clone(),
                     slot: node.action.slot.clone(),
@@ -252,7 +258,11 @@ impl WaveState {
                     elapsed_ms: 0,
                     build_elapsed_ms: None,
                     message: Some(format!("upstream dependency failed: {root_cpv}")),
-                });
+                };
+                if !was_building {
+                    emit_item_finished(sink, &report);
+                }
+                self.reports[idx] = Some(report);
             }
             for &next in &wave.nodes[idx].dependents {
                 if visited.insert(next) {
@@ -496,7 +506,7 @@ pub(super) fn handle_fetch_result(
                 );
                 state.mark_failed(wave, idx, None, 0, format!("fetch failed: {msg}"));
                 if keep_going {
-                    to_abort.extend(state.cascade_skip_dependents(wave, idx));
+                    to_abort.extend(state.cascade_skip_dependents(wave, idx, sink));
                 } else {
                     *fatal_stop = true;
                 }
@@ -548,7 +558,7 @@ pub(super) fn handle_build_result(
             };
             state.mark_failed(wave, idx, log_path, res.elapsed_ms, msg);
             if keep_going {
-                state.cascade_skip_dependents(wave, idx)
+                state.cascade_skip_dependents(wave, idx, sink)
             } else {
                 *fatal_stop = true;
                 CascadeAborts::default()
@@ -644,7 +654,7 @@ pub(super) async fn handle_merge_result(
                 }
             }
             if keep_going {
-                to_abort = state.cascade_skip_dependents(wave, idx);
+                to_abort = state.cascade_skip_dependents(wave, idx, sink);
             } else {
                 *fatal_stop = true;
             }
@@ -781,6 +791,17 @@ pub(super) fn release_active_build(
         active_builds.reserved_tmpfs_bytes = active_builds
             .reserved_tmpfs_bytes
             .saturating_sub(m.tmpfs_reservation_bytes);
+        active_builds.reserved_tmpdir_bytes = active_builds
+            .reserved_tmpdir_bytes
+            .saturating_sub(m.tmpdir_reservation_bytes);
+    }
+}
+
+pub(super) fn emit_item_finished(sink: Option<&dyn ExecEventSink>, report: &ExecItemReport) {
+    if report.kind == ActionKind::Uninstall {
+        emit(sink, &ExecEvent::UnmergeFinished { item: report });
+    } else {
+        emit(sink, &ExecEvent::MergeFinished { item: report });
     }
 }
 

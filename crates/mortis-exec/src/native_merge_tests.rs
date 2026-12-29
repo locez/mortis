@@ -1,5 +1,9 @@
 use super::*;
 use mortis_store::StoreError;
+use mortis_store::gpkg::gpkg_has_signature;
+use std::fs::{self, Permissions};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -103,6 +107,7 @@ fn native_merge_provider_merges_staged_zero_hook_and_collects_elogs_without_daem
         python_bin: PathBuf::from("/nonexistent/must-not-spawn-python"),
         config_root: root.clone(),
         root: root.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let provider = NativeMergeProvider::new(merge_cfg, daemon, None, BTreeMap::new(), false);
@@ -179,6 +184,7 @@ fn verify_binpkg_signature_skips_prepass_when_disabled_or_unsigned() {
         python_bin: PathBuf::from("/nonexistent"),
         config_root: dir.clone(),
         root: dir.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let task = BinpkgMergeTask {
@@ -197,13 +203,13 @@ fn verify_binpkg_signature_skips_prepass_when_disabled_or_unsigned() {
         BTreeMap::new(),
         false,
     );
-    p_opt.verify_binpkg_signature(&task).unwrap();
+    p_opt.open_and_verify_binpkg(&task).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // 1b. Optional (`IfPresent`) with verifier == None accepts structurally valid unsigned archive.
     let p_opt_none =
         NativeMergeProvider::new(cfg.clone(), daemon.clone(), None, BTreeMap::new(), false);
-    p_opt_none.verify_binpkg_signature(&task).unwrap();
+    p_opt_none.open_and_verify_binpkg(&task).unwrap();
 
     // 2. `binpkg-ignore-signature` skips verify_gpkg even when repo has verify=true.
     let mut req_map = BTreeMap::new();
@@ -216,12 +222,12 @@ fn verify_binpkg_signature_skips_prepass_when_disabled_or_unsigned() {
         false,
     )
     .with_ignore_signature(true);
-    p_ign.verify_binpkg_signature(&task).unwrap();
+    p_ign.open_and_verify_binpkg(&task).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // 3. Required policy rejects unsigned archive cleanly.
     let p_req = NativeMergeProvider::new(cfg, daemon, Some(verifier), req_map, false);
-    assert!(p_req.verify_binpkg_signature(&task).is_err());
+    assert!(p_req.open_and_verify_binpkg(&task).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -270,6 +276,7 @@ fn verify_binpkg_signature_fails_closed_on_ifpresent_without_verifier_and_over_6
         python_bin: PathBuf::from("/nonexistent"),
         config_root: dir.clone(),
         root: dir.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
 
@@ -284,7 +291,7 @@ fn verify_binpkg_signature_fails_closed_on_ifpresent_without_verifier_and_over_6
             build_id: None,
             repo: None,
         };
-        let err = p_no_verifier.verify_binpkg_signature(&task).unwrap_err();
+        let err = p_no_verifier.open_and_verify_binpkg(&task).unwrap_err();
         assert!(
             err.to_string().contains("no OpenPGP keyring"),
             "expected fail-closed error for {}: {err}",
@@ -305,7 +312,7 @@ fn verify_binpkg_signature_fails_closed_on_ifpresent_without_verifier_and_over_6
         build_id: None,
         repo: None,
     };
-    assert!(p_with_verifier.verify_binpkg_signature(&big_task).is_err());
+    assert!(p_with_verifier.open_and_verify_binpkg(&big_task).is_err());
     assert!(
         calls.load(Ordering::SeqCst) >= 1,
         ">64 KiB signed manifest must invoke OpenPGP verifier under IfPresent"
@@ -339,6 +346,7 @@ fn native_merge_provider_finalize_wave_forwards_structured_world_fields() {
         python_bin: fake_py,
         config_root: dir.clone(),
         root: dir.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let provider = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false);
@@ -424,6 +432,7 @@ fn prepare_binpkg_returns_none_for_tbz2_and_needs_instprep() {
         python_bin: PathBuf::from("/nonexistent/must-not-run"),
         config_root: dir.clone(),
         root: dir.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let mut cfg = MergeConfig::from_portage_config(&PortageConfig::default());

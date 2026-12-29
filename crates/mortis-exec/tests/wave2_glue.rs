@@ -271,6 +271,7 @@ fn vdb2_unmerge_backup_and_downgrade_backup_delegate_to_portage_daemon() {
             python_bin: fake_py.clone(),
             config_root: root.clone(),
             root: root.clone(),
+            eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
         })
     };
@@ -285,6 +286,7 @@ fn vdb2_unmerge_backup_and_downgrade_backup_delegate_to_portage_daemon() {
         python_bin: PathBuf::from("/nonexistent/must-not-spawn-on-upgrade"),
         config_root: root.clone(),
         root: root.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let prov_upgrade =

@@ -18,14 +18,18 @@ All Portage console chatter is redirected to stderr before importing portage
 so stdout remains strictly machine-readable JSON.
 """
 
+import bz2
+from collections import deque
 import json
 import os
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 
 _bintree_populated = False
+_MAX_SYMLINK_HOPS = 40
 
 
 def _setup_io():
@@ -53,6 +57,8 @@ def _apply_roots(req):
     root = req.get("root")
     if root:
         os.environ["ROOT"] = root
+    if "eprefix" in req and req["eprefix"] is not None:
+        os.environ["EPREFIX"] = str(req["eprefix"])
 
 
 def _import_portage():
@@ -60,6 +66,29 @@ def _import_portage():
 
     portage._internal_caller = True
     return portage
+
+
+def _setup_posixish_locale(portage, settings, loop=None):
+    """Applies Portage's EAPI >= 6 `posixish_locale` (`split_LC_ALL` +
+    `async_check_locale`) before any `settings.environ()` call so non-empty
+    `LC_ALL` (e.g. `LC_ALL=C.UTF-8`) never raises `config.environ()`'s
+    `AssertionError`, while keeping `settings["LC_ALL"] = ""` so
+    `settings.reset()` restores the original state cleanly.
+    """
+    from portage.eapi import eapi_requires_posixish_locale
+    from portage.util.locale import split_LC_ALL
+
+    if not eapi_requires_posixish_locale(settings.get("EAPI", "0")):
+        return
+    split_LC_ALL(settings)
+    try:
+        from _emerge.EbuildPhase import _setup_locale
+        from portage.util._eventloop.global_event_loop import global_event_loop
+
+        ev_loop = loop if loop is not None else global_event_loop()
+        ev_loop.run_until_complete(_setup_locale(settings))
+    except Exception:
+        pass
 
 
 def _ensure_repo_in_portdb(portage, ebuild_path):
@@ -151,63 +180,67 @@ def _cmd_merge_ebuild(portage, req):
     settings.setcpv(
         _make_pkg(portage, settings, trees, portdb, cpv_in, metadata, "ebuild")
     )
-    portage.doebuild_environment(ebuild, "setup", settings=settings, db=portdb)
+    try:
+        portage.doebuild_environment(ebuild, "setup", settings=settings, db=portdb)
+        _setup_posixish_locale(portage, settings)
 
-    req_build = req.get("build_dir")
-    build_dir = (
-        req_build
-        if (req_build and os.path.isdir(req_build))
-        else settings["PORTAGE_BUILDDIR"]
-    )
-    req_image = req.get("image_dir")
-    pkgloc = req_image if (req_image and os.path.isdir(req_image)) else settings["D"]
-    infloc = os.path.join(build_dir, "build-info")
-    if not os.path.isdir(pkgloc):
-        return False, [], f"staged image dir missing: {pkgloc}"
-    if not os.path.isdir(infloc):
-        return False, [], f"staged build-info dir missing: {infloc}"
-
-    if req.get("log_path"):
-        settings["PORTAGE_LOG_FILE"] = req["log_path"]
-    settings.configdict["pkg"]["EMERGE_FROM"] = "ebuild"
-    settings.configdict["pkg"]["MERGE_TYPE"] = "source"
-    _set_replacing_versions(portage, settings, vartree.dbapi, cpv_in, req.get("slot"))
-
-    cat, pf = portage.catsplit(cpv_in)
-    ldpath_mtimes = {}
-    ret = portage.merge(
-        cat,
-        pf,
-        pkgloc,
-        infloc,
-        settings=settings,
-        myebuild=ebuild,
-        mytree="porttree",
-        mydbapi=portdb,
-        vartree=vartree,
-        prev_mtimes=ldpath_mtimes,
-    )
-    notices = []
-    if ret in (os.EX_OK, portage.const.RETURNCODE_POSTINST_FAILURE):
-        import portage.elog
-
-        portage.elog.elog_process(cpv_in, settings)
-    if ret == portage.const.RETURNCODE_POSTINST_FAILURE:
-        notices.append(f"pkg_postinst reported non-zero status for {cpv_in}")
-        return True, notices, None
-    if ret != os.EX_OK:
-        return False, notices, f"portage.merge returned exit code {ret}"
-    if "noclean" not in settings.features and os.path.isdir(build_dir):
-        portage.doebuild(
-            ebuild,
-            "clean",
-            settings=settings,
-            tree="porttree",
-            vartree=vartree,
+        req_build = req.get("build_dir")
+        build_dir = (
+            req_build
+            if (req_build and os.path.isdir(req_build))
+            else settings["PORTAGE_BUILDDIR"]
         )
-        if os.path.isdir(build_dir):
-            shutil.rmtree(build_dir, ignore_errors=True)
-    return True, notices, None
+        req_image = req.get("image_dir")
+        pkgloc = req_image if (req_image and os.path.isdir(req_image)) else settings["D"]
+        infloc = os.path.join(build_dir, "build-info")
+        if not os.path.isdir(pkgloc):
+            return False, [], f"staged image dir missing: {pkgloc}"
+        if not os.path.isdir(infloc):
+            return False, [], f"staged build-info dir missing: {infloc}"
+
+        if req.get("log_path"):
+            settings["PORTAGE_LOG_FILE"] = req["log_path"]
+        settings.configdict["pkg"]["EMERGE_FROM"] = "ebuild"
+        settings.configdict["pkg"]["MERGE_TYPE"] = "source"
+        _set_replacing_versions(portage, settings, vartree.dbapi, cpv_in, req.get("slot"))
+
+        cat, pf = portage.catsplit(cpv_in)
+        ldpath_mtimes = {}
+        ret = portage.merge(
+            cat,
+            pf,
+            pkgloc,
+            infloc,
+            settings=settings,
+            myebuild=ebuild,
+            mytree="porttree",
+            mydbapi=portdb,
+            vartree=vartree,
+            prev_mtimes=ldpath_mtimes,
+        )
+        notices = []
+        if ret in (os.EX_OK, portage.const.RETURNCODE_POSTINST_FAILURE):
+            import portage.elog
+
+            portage.elog.elog_process(cpv_in, settings)
+        if ret == portage.const.RETURNCODE_POSTINST_FAILURE:
+            notices.append(f"pkg_postinst reported non-zero status for {cpv_in}")
+            return True, notices, None
+        if ret != os.EX_OK:
+            return False, notices, f"portage.merge returned exit code {ret}"
+        if "noclean" not in settings.features and os.path.isdir(build_dir):
+            portage.doebuild(
+                ebuild,
+                "clean",
+                settings=settings,
+                tree="porttree",
+                vartree=vartree,
+            )
+            if os.path.isdir(build_dir):
+                shutil.rmtree(build_dir, ignore_errors=True)
+        return True, notices, None
+    finally:
+        settings.reset()
 
 
 def _require_binpkg_signature(settings, gpkg_args):
@@ -233,13 +266,21 @@ def _resolve_gpkg_verify_signature(req, bintree, cpv_in):
     return {}
 
 
-def _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args):
+def _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt):
+    """Reads binary package metadata solely to populate `settings.setcpv(...)`.
+
+    GPKG OpenPGP signature enforcement is deferred until after `setcpv()` so
+    per-package `/etc/portage/package.env` `FEATURES` overrides apply (`M-13`).
+    """
     from _emerge.Package import Package
 
     raw = {}
     if fmt == "gpkg":
+        meta_settings = portage.config(clone=settings)
+        meta_settings.features.discard("binpkg-request-signature")
+        meta_settings.features.add("binpkg-ignore-signature")
         meta_bytes = portage.gpkg.gpkg(
-            settings, cpv_in, pkg_path, **gpkg_args
+            meta_settings, cpv_in, pkg_path, verify_signature=False
         ).unpack_metadata()
         for k, v in meta_bytes.items():
             if isinstance(v, bytes):
@@ -285,7 +326,7 @@ def _cmd_merge_binpkg(portage, req):
         return False, [], f"unsupported binary package format: {fmt}"
 
     gpkg_args = _resolve_gpkg_verify_signature(req, bintree, cpv_in)
-    metadata = _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt, gpkg_args)
+    metadata = _read_binpkg_metadata(portage, settings, cpv_in, pkg_path, fmt)
     settings.setcpv(
         _make_pkg(portage, settings, trees, bintree.dbapi, cpv_in, metadata, "binary")
     )
@@ -314,6 +355,7 @@ def _cmd_merge_binpkg(portage, req):
     )
 
     loop = global_event_loop()
+    _setup_posixish_locale(portage, settings, loop=loop)
     scheduler = SchedulerInterface(loop)
     build_dir = EbuildBuildDir(scheduler=scheduler, settings=settings)
     loop.run_until_complete(build_dir.async_lock())
@@ -427,6 +469,7 @@ def _cmd_merge_binpkg(portage, req):
             portage.doebuild_environment(
                 ebuild_path, "instprep", settings=settings, db=bintree.dbapi
             )
+            _setup_posixish_locale(portage, settings, loop=loop)
             instprep = EbuildPhase(
                 background=False,
                 phase="instprep",
@@ -469,6 +512,7 @@ def _cmd_merge_binpkg(portage, req):
             loop.run_until_complete(build_dir.async_unlock())
         except Exception:
             pass
+        settings.reset()
 
 
 def _cmd_unmerge(portage, req):
@@ -477,10 +521,20 @@ def _cmd_unmerge(portage, req):
     vartree = portage.db[eroot]["vartree"]
     settings = portage.config(clone=portage.settings)
     cat, pf = portage.catsplit(cpv_in)
-    ret = portage.unmerge(cat, pf, settings=settings, vartree=vartree)
-    if ret != os.EX_OK:
-        return False, [], f"portage.unmerge returned exit code {ret}"
-    return True, [], None
+    try:
+        try:
+            (vdb_eapi,) = vartree.dbapi.aux_get(cpv_in, ["EAPI"])
+            if vdb_eapi:
+                settings["EAPI"] = vdb_eapi
+        except Exception:
+            pass
+        _setup_posixish_locale(portage, settings)
+        ret = portage.unmerge(cat, pf, settings=settings, vartree=vartree)
+        if ret != os.EX_OK:
+            return False, [], f"portage.unmerge returned exit code {ret}"
+        return True, [], None
+    finally:
+        settings.reset()
 
 
 def _drain_elogs(portage):
@@ -583,7 +637,10 @@ def _cmd_finalize_wave(portage, req):
     config_protect = settings.get("CONFIG_PROTECT", "").split()
     config_protect_mask = settings.get("CONFIG_PROTECT_MASK", "").split()
     protected_files = _find_cfg_updates(
-        settings["EROOT"], config_protect, config_protect_mask
+        settings["EROOT"],
+        config_protect,
+        config_protect_mask,
+        root=settings["ROOT"],
     )
     return True, notices, None, {
         "elogs": elogs,
@@ -626,13 +683,82 @@ def _is_cfg_update_file(fname):
     )
 
 
-def _resolve_rule_path(eroot, rel):
-    raw = os.path.join(eroot, rel.lstrip(os.sep))
-    real = os.path.realpath(raw)
-    return real, os.path.isdir(real)
+def _normalize_rel_components(rel):
+    parts = []
+    for comp in str(rel).split(os.sep):
+        if not comp or comp == ".":
+            continue
+        if comp == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(comp)
+    return parts
+
+
+def _eprefix_rel_parts(root, eroot):
+    root_norm = os.path.normpath(os.path.abspath(root))
+    eroot_norm = os.path.normpath(os.path.abspath(eroot))
+    if eroot_norm == root_norm:
+        return []
+    prefix = os.sep if root_norm == os.sep else root_norm + os.sep
+    if eroot_norm.startswith(prefix):
+        return _normalize_rel_components(eroot_norm[len(prefix) :])
+    return []
+
+
+def _resolve_in_root(root, rel_parts, follow_final=True):
+    """Resolves `rel_parts` strictly inside `root` without escaping via symlinks
+    or `..` components, failing closed (`None`) after `_MAX_SYMLINK_HOPS` (`M-02`).
+    """
+    root_norm = os.path.normpath(os.path.abspath(root))
+    stack = []
+    pending = deque(rel_parts)
+    hops = 0
+    while pending:
+        comp = pending.popleft()
+        if not comp or comp == ".":
+            continue
+        if comp == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(comp)
+        is_last = not pending
+        cur = root_norm if not stack else os.path.join(root_norm, *stack)
+        if not is_last or follow_final:
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                hops += 1
+                if hops > _MAX_SYMLINK_HOPS:
+                    return None
+                try:
+                    target = os.readlink(cur)
+                except OSError:
+                    return None
+                stack.pop()
+                if target.startswith(os.sep):
+                    stack.clear()
+                target_parts = [p for p in target.split(os.sep) if p and p != "."]
+                for p in reversed(target_parts):
+                    pending.appendleft(p)
+    return root_norm if not stack else os.path.join(root_norm, *stack)
+
+
+def _resolve_rule_path(root, eprefix_parts, rel):
+    rel_parts = eprefix_parts + _normalize_rel_components(rel)
+    resolved = _resolve_in_root(root, rel_parts, follow_final=True)
+    if resolved is None:
+        return None, False
+    return resolved, os.path.isdir(resolved)
 
 
 def _rule_matches(rule, rule_is_dir, target):
+    if rule is None:
+        return False
     if target == rule:
         return True
     if not rule_is_dir:
@@ -656,26 +782,40 @@ def _is_path_masked(target, protect_rules, mask_rules):
     return best_mask > 0 and best_mask >= best_protect
 
 
-def _find_cfg_updates(eroot, config_protect, config_protect_mask=()):
+def _find_cfg_updates(eroot, config_protect, config_protect_mask=(), root=None):
+    if root is None:
+        root = eroot
     effective_protect = _effective_config_protect(config_protect)
     if not effective_protect:
         return []
     effective_mask = _effective_config_protect(config_protect_mask)
-    protect_rules = [_resolve_rule_path(eroot, rel) for rel in effective_protect]
-    mask_rules = [_resolve_rule_path(eroot, rel) for rel in effective_mask]
+    eprefix_parts = _eprefix_rel_parts(root, eroot)
+    protect_rules = [
+        _resolve_rule_path(root, eprefix_parts, rel) for rel in effective_protect
+    ]
+    mask_rules = [
+        _resolve_rule_path(root, eprefix_parts, rel) for rel in effective_mask
+    ]
 
     found = set()
     seen_dirs = set()
     for rel in effective_protect:
-        target = os.path.join(eroot, rel.lstrip(os.sep))
-        if os.path.isdir(target):
-            real = os.path.realpath(target)
-            if real in seen_dirs:
+        rel_parts = eprefix_parts + _normalize_rel_components(rel)
+        resolved = _resolve_in_root(root, rel_parts, follow_final=True)
+        if resolved is None:
+            continue
+        if os.path.isdir(resolved):
+            if resolved in seen_dirs:
                 continue
-            seen_dirs.add(real)
+            seen_dirs.add(resolved)
             try:
-                for dirpath, dirs, files in os.walk(real):
-                    dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for dirpath, dirs, files in os.walk(resolved, followlinks=False):
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if not d.startswith(".")
+                        and not os.path.islink(os.path.join(dirpath, d))
+                    ]
                     for fname in files:
                         if not _is_cfg_update_file(fname):
                             continue
@@ -685,9 +825,11 @@ def _find_cfg_updates(eroot, config_protect, config_protect_mask=()):
             except OSError:
                 pass
         else:
-            parent, base = os.path.split(target.rstrip(os.sep))
-            if base and os.path.isdir(parent):
-                real_parent = os.path.realpath(parent)
+            if not rel_parts:
+                continue
+            parent_parts, base = rel_parts[:-1], rel_parts[-1]
+            real_parent = _resolve_in_root(root, parent_parts, follow_final=True)
+            if real_parent is not None and os.path.isdir(real_parent):
                 real_target = os.path.join(real_parent, base)
                 if _is_path_masked(real_target, protect_rules, mask_rules):
                     continue
@@ -799,7 +941,6 @@ def _is_under_dir(path, base):
 def _cmd_run_phase(portage, req):
     from portage.util._async.SchedulerInterface import SchedulerInterface
     from portage.util._eventloop.global_event_loop import global_event_loop
-    from _emerge.BinpkgEnvExtractor import BinpkgEnvExtractor
     from _emerge.EbuildPhase import EbuildPhase
 
     phase = req.get("phase")
@@ -876,6 +1017,8 @@ def _cmd_run_phase(portage, req):
     settings["SANDBOX_LOG"] = os.path.join(settings["T"], "sandbox.log")
     settings["FILESDIR"] = os.path.join(eff_build_dir, "files")
     try:
+        loop = global_event_loop()
+        _setup_posixish_locale(portage, settings, loop=loop)
         portage.prepare_build_dirs(settings["ROOT"], settings, cleanup=False)
         if image_dir:
             settings["D"] = image_dir.rstrip(os.sep) + os.sep
@@ -891,20 +1034,34 @@ def _cmd_run_phase(portage, req):
             settings["PORTAGE_UPDATE_ENV"] = os.path.join(vdb_dir, "environment.bz2")
             settings.backup_changes("PORTAGE_UPDATE_ENV")
 
-        scheduler = SchedulerInterface(global_event_loop())
-        if not os.path.isfile(os.path.join(settings["T"], "environment")):
+        scheduler = SchedulerInterface(loop)
+        env_dest = os.path.join(settings["T"], "environment")
+        if not os.path.isfile(env_dest):
             cands = (vdb_dir,) if is_rm else (os.path.join(eff_build_dir, "build-info"), vdb_dir)
-            env_bz2 = next((os.path.join(d, "environment.bz2") for d in cands if d and os.path.isfile(os.path.join(d, "environment.bz2"))), None)
+            env_bz2 = next(
+                (
+                    os.path.join(d, "environment.bz2")
+                    for d in cands
+                    if d and os.path.isfile(os.path.join(d, "environment.bz2"))
+                ),
+                None,
+            )
             if env_bz2:
-                infloc = os.path.join(eff_build_dir, "build-info")
-                portage.util.ensure_dirs(infloc)
-                dst_bz2 = os.path.join(infloc, "environment.bz2")
-                if os.path.realpath(env_bz2) != os.path.realpath(dst_bz2):
-                    shutil.copy2(env_bz2, dst_bz2)
-                ext = BinpkgEnvExtractor(background=False, scheduler=scheduler, settings=settings)
-                ext.start()
-                if ext.wait() != os.EX_OK:
-                    return False, [], f"failed to extract environment for {phase} ({cpv_in})"
+                try:
+                    with bz2.open(env_bz2, "rb") as src_f, open(env_dest, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f, length=65536)
+                    with open(env_dest + ".raw", "wb"):
+                        pass
+                except OSError as exc:
+                    try:
+                        os.unlink(env_dest)
+                    except OSError:
+                        pass
+                    return (
+                        False,
+                        [],
+                        f"failed to extract environment for {phase} ({cpv_in}): {exc}",
+                    )
 
         task = EbuildPhase(background=False, phase=phase, scheduler=scheduler, settings=settings)
         task.start()
@@ -918,8 +1075,47 @@ def _cmd_run_phase(portage, req):
             return True, [f"pkg_{phase} reported non-zero status {ret} for {cpv_in}"], None
         return False, [], f"pkg_{phase} failed with exit code {ret} for {cpv_in}"
     finally:
+        settings.reset()
         if tmp_build_dir:
             shutil.rmtree(tmp_build_dir, ignore_errors=True)
+
+
+def _cmd_elog_process(portage, req):
+    """Runs `portage.elog.elog_process` for a natively merged source build so
+    non-`echo` `PORTAGE_ELOG_SYSTEM` modules (`save`, `save_summary`, `mail`,
+    `syslog`, etc.) receive build-phase messages (`M-14`).
+    """
+    import portage.elog
+
+    cpv_in = req["cpv"]
+    build_dir = req.get("build_dir")
+    if not build_dir or not os.path.isdir(build_dir):
+        return True, [], None
+
+    eroot = portage.settings["EROOT"]
+    trees = portage.db[eroot]
+    vardb = trees["vartree"].dbapi
+    settings = portage.config(clone=portage.settings)
+    meta_dir = os.path.join(build_dir, "build-info")
+    if not os.path.isdir(meta_dir):
+        cat, pf = portage.catsplit(cpv_in)
+        meta_dir = os.path.join(eroot, portage.const.VDB_PATH, cat, pf)
+    metadata = _read_metadata_dir(portage, meta_dir, cpv_in)
+    if req.get("slot") and not metadata.get("SLOT"):
+        metadata["SLOT"] = req["slot"]
+    try:
+        settings.setcpv(
+            _make_pkg(portage, settings, trees, vardb, cpv_in, metadata, "installed")
+        )
+        _setup_posixish_locale(portage, settings)
+        settings["PORTAGE_BUILDDIR"] = build_dir
+        settings["T"] = os.path.join(build_dir, "temp")
+        if req.get("log_path"):
+            settings["PORTAGE_LOG_FILE"] = req["log_path"]
+        portage.elog.elog_process(cpv_in, settings)
+        return True, [], None
+    finally:
+        settings.reset()
 
 
 def _cmd_env_update(portage, req):
@@ -942,6 +1138,7 @@ def _handlers():
         "merge-binpkg": _cmd_merge_binpkg,
         "unmerge": _cmd_unmerge,
         "env-update": _cmd_env_update,
+        "elog-process": _cmd_elog_process,
         "finalize-wave": _cmd_finalize_wave,
         "run-phase": _cmd_run_phase,
     }
@@ -992,6 +1189,7 @@ def _run_daemon(out):
     handlers = _handlers()
     cur_config_root = os.environ.get("PORTAGE_CONFIGROOT")
     cur_root = os.environ.get("ROOT")
+    cur_eprefix = os.environ.get("EPREFIX", "")
     while True:
         raw_line = sys.stdin.readline()
         if not raw_line:
@@ -1008,14 +1206,19 @@ def _run_daemon(out):
                 return 0
             req_cfg = req.get("config_root")
             req_root = req.get("root")
-            if (req_cfg and req_cfg != cur_config_root) or (
-                req_root and req_root != cur_root
+            has_eprefix = "eprefix" in req and req["eprefix"] is not None
+            req_eprefix = str(req["eprefix"]) if has_eprefix else cur_eprefix
+            if (
+                (req_cfg and req_cfg != cur_config_root)
+                or (req_root and req_root != cur_root)
+                or (has_eprefix and req_eprefix != cur_eprefix)
             ):
                 _apply_roots(req)
                 portage._reset_legacy_globals()
                 _bintree_populated = False
                 cur_config_root = os.environ.get("PORTAGE_CONFIGROOT")
                 cur_root = os.environ.get("ROOT")
+                cur_eprefix = os.environ.get("EPREFIX", "")
             _dispatch_one(out, portage, handlers, cmd, req)
         except Exception as exc:
             _flush_logs()

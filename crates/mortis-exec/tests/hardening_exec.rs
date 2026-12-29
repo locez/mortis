@@ -255,6 +255,7 @@ fn vdb1_xpak_rejected_under_signature_policy_and_package_env_in_native_and_porta
             python_bin: PathBuf::from("python3"),
             config_root: env.cfg_root.clone(),
             root: env.root.clone(),
+            eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::from([("strict".into(), Some(true))]),
         });
         let err = rt
@@ -327,6 +328,7 @@ fn vdb4_eprefix_preserved_libs_and_info_dirs_do_not_double_eprefix() {
         python_bin: PathBuf::from("/nonexistent/must-not-spawn"),
         config_root: root.clone(),
         root: root.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let provider = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false);
@@ -423,6 +425,7 @@ fn vdb5_and_vdb10_pkgdir_index_consolidated_metadata_sha1_gz_cleanup_and_fail_cl
         python_bin: PathBuf::from("/nonexistent"),
         config_root: root.clone(),
         root: root.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let provider = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false)

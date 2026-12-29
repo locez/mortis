@@ -9,18 +9,23 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions, Permissions};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mortis_store::digest::HashAlgo;
+use md5::{Digest as _, Md5};
 use mortis_store::lock::LockGuard;
 use mortis_store::packages::{PackagesIndex, parse_packages};
 use mortis_store::vdb::{VDB_CONSOLIDATED_FIELDS, read_vdb_field, read_vdb_fields};
+use sha1::Sha1;
 
 use crate::jobserver::{is_root_euid, lookup_portage_ids};
+use crate::safe_fs::open_regular_nofollow;
+
+/// Chunk size for streaming binary package hashing (`S-12`: avoids multi-GiB RAM spikes).
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -171,11 +176,12 @@ pub(crate) fn register_pkgdir_binpkg(
             stanza.insert(idx_key.to_owned(), val);
         }
     }
-    if let Ok(bytes) = fs::read(&pkg_real) {
-        stanza.insert("SHA1".to_owned(), HashAlgo::Sha1.hex_digest(&bytes));
-        stanza
-            .entry("MD5".to_owned())
-            .or_insert_with(|| HashAlgo::Md5.hex_digest(&bytes));
+    let need_md5 = !stanza.contains_key("MD5");
+    if let Ok((sha1_hex, md5_hex)) = hash_pkg_streaming(&pkg_real, need_md5) {
+        stanza.insert("SHA1".to_owned(), sha1_hex);
+        if let Some(md5) = md5_hex {
+            stanza.entry("MD5".to_owned()).or_insert(md5);
+        }
     }
     if !stanza.contains_key("SLOT") && !slot.trim().is_empty() {
         stanza.insert("SLOT".to_owned(), slot.trim().to_owned());
@@ -262,6 +268,31 @@ fn serialize_packages(index: &PackagesIndex) -> String {
     out
 }
 
+fn hash_pkg_streaming(path: &Path, compute_md5: bool) -> io::Result<(String, Option<String>)> {
+    let mut file = open_regular_nofollow(path)?;
+    let mut sha1 = Sha1::new();
+    let mut md5 = compute_md5.then(Md5::new);
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                sha1.update(slice);
+                if let Some(m) = md5.as_mut() {
+                    m.update(slice);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let sha1_hex = to_hex(&sha1.finalize());
+    let md5_hex = md5.map(|m| to_hex(&m.finalize()));
+    Ok((sha1_hex, md5_hex))
+}
+
 fn write_packages_atomic(pkgdir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = pkgdir.join(format!(".Packages.mortis.{}.{seq}", std::process::id()));
@@ -269,6 +300,7 @@ fn write_packages_atomic(pkgdir: &Path, target: &Path, bytes: &[u8]) -> std::io:
         .write(true)
         .create_new(true)
         .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&tmp)?;
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
@@ -393,6 +425,54 @@ mod tests {
                 .len(),
             1
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s12_streaming_pkgdir_hashing_matches_full_digests_across_multi_chunk_archive() {
+        use mortis_store::digest::HashAlgo;
+        use std::os::unix::fs::symlink;
+
+        let dir = mk_tmp("stream-hash");
+        let pkgdir = dir.join("packages");
+        let eroot = dir.join("root");
+        // > 256 KiB payload spans 5 x 64 KiB streaming chunks.
+        let payload: Vec<u8> = (0..(300 * 1024usize))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        let pkg_path = pkgdir.join("app-misc/big/big-1.0-1.gpkg.tar");
+        fs::create_dir_all(pkg_path.parent().unwrap()).unwrap();
+        fs::write(&pkg_path, &payload).unwrap();
+
+        let vdb = eroot.join("var/db/pkg/app-misc/big-1.0");
+        fs::create_dir_all(&vdb).unwrap();
+        fs::write(vdb.join("SLOT"), "0\n").unwrap();
+
+        register_pkgdir_binpkg(
+            &pkgdir,
+            &eroot,
+            "app-misc/big-1.0",
+            "0",
+            &pkg_path,
+            Some(1),
+            None,
+        );
+        let parsed = parse_packages(&fs::read_to_string(pkgdir.join("Packages")).unwrap()).unwrap();
+        assert_eq!(parsed.packages.len(), 1);
+        assert_eq!(
+            parsed.packages[0].get("SHA1").map(String::as_str),
+            Some(HashAlgo::Sha1.hex_digest(&payload).as_str())
+        );
+        assert_eq!(
+            parsed.packages[0].get("MD5").map(String::as_str),
+            Some(HashAlgo::Md5.hex_digest(&payload).as_str())
+        );
+
+        // `hash_pkg_streaming` refuses symlinks (`O_NOFOLLOW`).
+        let sym = dir.join("link.gpkg.tar");
+        symlink(&pkg_path, &sym).unwrap();
+        assert!(hash_pkg_streaming(&sym, true).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

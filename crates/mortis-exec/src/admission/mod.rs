@@ -23,6 +23,7 @@ use crate::jobserver::FifoJobserver;
 use crate::seam::BuildEnv;
 
 use caps::apply_jobs_flag;
+pub(crate) use caps::strip_jobs_tokens;
 pub use caps::{
     ExistingCaps, existing_caps_for_pkg, is_mega_package, parse_checkreqs_memory, parse_jobs_flag,
     portage_tmpdir_for_pkg, portage_tmpdir_override, sandbox_write_for_pkg,
@@ -144,8 +145,12 @@ pub struct ActiveBuilds {
     pub allocated_cores: usize,
     /// Sum of RAM reservations across in-flight builds (bytes).
     pub reserved_ram_bytes: u64,
-    /// Sum of `tmpfs` build-space reservations across in-flight builds (bytes).
+    /// Sum of `tmpfs` build-space reservations across in-flight builds (bytes;
+    /// deducted from RAM headroom).
     pub reserved_tmpfs_bytes: u64,
+    /// Sum of `PORTAGE_TMPDIR` build-space reservations across ALL in-flight
+    /// builds, including disk-backed filesystems (`ext4`/`btrfs`/`xfs`) (`O-09`).
+    pub reserved_tmpdir_bytes: u64,
 }
 
 /// Reason a build admission was deferred.
@@ -174,8 +179,10 @@ pub enum AdmissionDecision {
         parallel_jobs: usize,
         /// RAM reservation to account while in flight.
         ram_reservation_bytes: u64,
-        /// `tmpfs` reservation to account while in flight (`0` if not tmpfs).
+        /// `tmpfs` reservation to account against RAM while in flight (`0` if not tmpfs).
         tmpfs_reservation_bytes: u64,
+        /// `PORTAGE_TMPDIR` space reservation to account while in flight (all filesystems).
+        tmpdir_reservation_bytes: u64,
         /// True when classified as `MEGA`.
         is_mega: bool,
     },
@@ -270,10 +277,12 @@ impl AdmissionController {
         let is_tmpfs = metrics.tmpdir.is_some_and(|t| t.is_tmpfs);
         let tmpfs_deduct = if is_tmpfs { pkg_tmp } else { 0 };
 
-        // Gate 2: PORTAGE_TMPDIR free space check.
+        // Gate 2: PORTAGE_TMPDIR free space check (both tmpfs and disk-backed).
         if let Some(tmp) = metrics.tmpdir {
-            let needed_tmp = active
-                .reserved_tmpfs_bytes
+            let reserved_tmp = active
+                .reserved_tmpdir_bytes
+                .max(active.reserved_tmpfs_bytes);
+            let needed_tmp = reserved_tmp
                 .saturating_add(pkg_tmp)
                 .min(tmp.free_bytes.saturating_add(1));
             if tmp.free_bytes < needed_tmp && active.total > 0 {
@@ -322,6 +331,7 @@ impl AdmissionController {
             parallel_jobs,
             ram_reservation_bytes: pkg_ram,
             tmpfs_reservation_bytes: tmpfs_deduct,
+            tmpdir_reservation_bytes: pkg_tmp,
             is_mega,
         }
     }
@@ -420,7 +430,10 @@ impl AdmissionController {
             },
             AdmissionReason::LowTmpdirSpace => match metrics.tmpdir {
                 Some(tmp) => {
-                    let avail = tmp.free_bytes.saturating_sub(active.reserved_tmpfs_bytes);
+                    let reserved_tmp = active
+                        .reserved_tmpdir_bytes
+                        .max(active.reserved_tmpfs_bytes);
+                    let avail = tmp.free_bytes.saturating_sub(reserved_tmp);
                     let label = if tmp.is_tmpfs { "tmpfs" } else { "tmpdir" };
                     Some(format!("{label} {} free", format_bytes_short(avail)))
                 }
@@ -547,6 +560,7 @@ mod tests {
             allocated_cores: 4,
             reserved_ram_bytes: DEFAULT_MEGA_RAM_BYTES,
             reserved_tmpfs_bytes: DEFAULT_MEGA_TMP_BYTES,
+            reserved_tmpdir_bytes: DEFAULT_MEGA_TMP_BYTES,
         };
         let metrics_tight = HostMetrics {
             psi: Some(PsiSnapshot {
@@ -681,6 +695,7 @@ mod tests {
             allocated_cores: 4,
             reserved_ram_bytes: GIB,
             reserved_tmpfs_bytes: 512 * MIB,
+            reserved_tmpdir_bytes: 512 * MIB,
         };
         let metrics = HostMetrics {
             psi: Some(PsiSnapshot {
@@ -757,5 +772,96 @@ mod tests {
             );
         }
         assert!((1..=8).contains(&auto_build_jobs()));
+    }
+
+    #[test]
+    fn o09_disk_backed_tmpdir_tracks_reserved_tmpdir_bytes_without_ram_deduction() {
+        let ctrl = AdmissionController::new(AdmissionConfig {
+            max_jobs: 4,
+            ..Default::default()
+        });
+        let pkg = hint("dev-libs/foo-1.0");
+        let disk_metrics = HostMetrics {
+            psi: None,
+            mem: Some(MemSnapshot {
+                total_bytes: 32 * GIB,
+                available_bytes: 16 * GIB,
+            }),
+            // Disk-backed ext4/btrfs with 400 MiB free (fits 1 x 256 MiB, NOT 2 x 256 MiB).
+            tmpdir: Some(TmpdirSnapshot {
+                free_bytes: 400 * MIB,
+                is_tmpfs: false,
+            }),
+            load_avg_1m: Some(0.5),
+            total_cores: 8,
+        };
+
+        // First build is admitted with tmpfs_reservation=0 and tmpdir_reservation=256 MiB.
+        let first = ctrl.evaluate(&pkg, &ActiveBuilds::default(), &disk_metrics);
+        let (ram_res, tmpfs_res, tmpdir_res) = match first {
+            AdmissionDecision::Admit {
+                ram_reservation_bytes,
+                tmpfs_reservation_bytes,
+                tmpdir_reservation_bytes,
+                ..
+            } => (
+                ram_reservation_bytes,
+                tmpfs_reservation_bytes,
+                tmpdir_reservation_bytes,
+            ),
+            other => panic!("expected first build admitted, got {other:?}"),
+        };
+        assert_eq!(tmpfs_res, 0, "disk-backed tmpdir must not deduct from RAM");
+        assert_eq!(tmpdir_res, DEFAULT_STANDARD_TMP_BYTES);
+
+        // Second concurrent build sees active.reserved_tmpdir_bytes=256 MiB -> 512 MiB > 400 MiB free!
+        let active_one = ActiveBuilds {
+            total: 1,
+            mega_count: 0,
+            allocated_cores: 2,
+            reserved_ram_bytes: ram_res,
+            reserved_tmpfs_bytes: tmpfs_res,
+            reserved_tmpdir_bytes: tmpdir_res,
+        };
+        assert_eq!(
+            ctrl.evaluate(&pkg, &active_one, &disk_metrics),
+            AdmissionDecision::Deny(AdmissionReason::LowTmpdirSpace)
+        );
+        assert_eq!(
+            ctrl.format_throttle_reason(
+                AdmissionReason::LowTmpdirSpace,
+                &active_one,
+                &disk_metrics
+            )
+            .as_deref(),
+            Some("tmpdir 144 MiB free")
+        );
+
+        // Verify disk-backed reservation is NOT deducted from RAM headroom:
+        // with 3.2 GiB RAM available (margin 2 GiB + 512 MiB active + 512 MiB next = 3.0 GiB),
+        // even a 6 GiB disk tmpdir reservation must NOT trigger LowMemory!
+        let ample_disk_tight_ram = HostMetrics {
+            mem: Some(MemSnapshot {
+                total_bytes: 8 * GIB,
+                available_bytes: 3200 * MIB,
+            }),
+            tmpdir: Some(TmpdirSnapshot {
+                free_bytes: 100 * GIB,
+                is_tmpfs: false,
+            }),
+            ..disk_metrics
+        };
+        let active_big_disk = ActiveBuilds {
+            total: 1,
+            mega_count: 0,
+            allocated_cores: 1,
+            reserved_ram_bytes: 512 * MIB,
+            reserved_tmpfs_bytes: 0,
+            reserved_tmpdir_bytes: 6 * GIB,
+        };
+        assert!(matches!(
+            ctrl.evaluate(&pkg, &active_big_disk, &ample_disk_tight_ram),
+            AdmissionDecision::Admit { .. }
+        ));
     }
 }

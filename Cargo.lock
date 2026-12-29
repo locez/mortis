@@ -1236,6 +1236,7 @@ name = "mortis-exec"
 version = "0.4.3"
 dependencies = [
  "libc",
+ "md-5",
  "mortis-fetch",
  "mortis-kernel",
  "mortis-merge",
@@ -1244,6 +1245,7 @@ dependencies = [
  "mortis-solver",
  "mortis-store",
  "serde_json",
+ "sha1",
  "tokio",
 ]
 

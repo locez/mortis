@@ -50,6 +50,7 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
         python_bin: fake_py,
         config_root: dir.join("cfg"),
         root: dir.join("root"),
+        eprefix: String::new(),
         binrepo_verify_signature: verify_map,
     });
 
@@ -159,6 +160,7 @@ fn heavy_stderr_above_128kib_does_not_deadlock_and_preserves_error_tail() {
         python_bin: fake_py,
         config_root: dir.join("cfg"),
         root: dir.join("root"),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
 
@@ -220,6 +222,7 @@ fn crashed_worker_is_detected_and_subsequent_call_respawns_fresh_worker() {
         python_bin: fake_py,
         config_root: dir.join("cfg"),
         root: dir.join("root"),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
 
@@ -272,6 +275,7 @@ fn run_phase_uses_warm_daemon_and_injects_roots() {
         python_bin: fake_py,
         config_root: cfg_root.clone(),
         root: target_root.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
 
@@ -474,6 +478,7 @@ fn portage_merge_provider_parses_structured_finalize_payload() {
         python_bin: fake_py,
         config_root: dir.join("cfg"),
         root: dir.join("root"),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let fin = rt().block_on(provider.finalize_wave(&[], &[])).unwrap();
@@ -671,6 +676,7 @@ fn portage_merge_provider_finalize_wave_regenerates_info_dir_unless_noinfo() {
             python_bin: fake_py,
             config_root: dir.join("cfg"),
             root: root.clone(),
+            eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
         })
     };

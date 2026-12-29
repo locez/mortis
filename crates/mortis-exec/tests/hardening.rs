@@ -860,6 +860,7 @@ fn portage_merge_provider_handles_rpc_timeout_and_midflight_cancellation_without
         python_bin: fake_py,
         config_root: dir.clone(),
         root: dir.clone(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     })
     .with_rpc_timeout(Duration::from_millis(180));

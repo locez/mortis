@@ -800,6 +800,7 @@ impl RealPortageEnv {
             python_bin: PathBuf::from("python3"),
             config_root: self.cfg_root.clone(),
             root: self.root.clone(),
+            eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
         })
     }

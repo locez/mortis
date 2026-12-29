@@ -12,11 +12,13 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_kernel::{EffectKey, Journal};
+
+use crate::safe_fs::random_u64;
 
 /// Maximum tokens pre-loaded into a single FIFO write (stays well within Linux
 /// `PIPE_BUF` = 4096 so non-blocking initialization never returns `EAGAIN`).
@@ -54,25 +56,23 @@ impl FifoJobserver {
             return Err(err);
         }
 
-        if let Err(err) =
-            configure_userpriv_access(&dir, &fifo_path, is_root_euid(), lookup_portage_ids())
-        {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(err);
-        }
-
-        let mut handle = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo_path)
-        {
+        // Open the FIFO while `dir` is still private `0700` with `O_NOFOLLOW |
+        // O_NONBLOCK` and verify `S_ISFIFO` via `fstat` BEFORE widening
+        // directory/FIFO group permissions (`S-13`).
+        let mut handle = match open_fifo_nofollow(&fifo_path) {
             Ok(f) => f,
             Err(err) => {
                 let _ = fs::remove_dir_all(&dir);
                 return Err(err);
             }
         };
+
+        if let Err(err) =
+            configure_userpriv_access(&dir, &handle, is_root_euid(), lookup_portage_ids())
+        {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
 
         let initial_tokens = capacity.saturating_sub(1).min(MAX_FIFO_TOKENS);
         if initial_tokens > 0 {
@@ -156,43 +156,20 @@ impl FifoJobserver {
     }
 
     /// Builds the `MAKEFLAGS` value with `-j<jobs> --jobserver-auth=fifo:<path>`,
-    /// stripping any prior `--jobserver-auth=...` or `-j`/`--jobs` flags.
+    /// stripping any prior `--jobserver-auth=...`, `--jobserver-fds=...`, or
+    /// `-j`/`--jobs` flags (including bare `-j`, `--jobs`, `--jobs=`) (`O-15`).
     pub fn makeflags_value(&self, existing: Option<&str>, jobs: usize) -> String {
         let j_flag = format!("-j{}", jobs.max(1));
         let auth = format!("--jobserver-auth=fifo:{}", self.fifo_path.display());
         let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
             return format!("{j_flag} {auth}");
         };
-        let tokens: Vec<&str> = prev.split_whitespace().collect();
-        let mut parts: Vec<&str> = Vec::with_capacity(tokens.len() + 2);
-        let mut i = 0;
-        while i < tokens.len() {
-            let tok = tokens[i];
-            if tok.starts_with("--jobserver-auth=") {
-                i += 1;
-                continue;
-            }
-            if tok == "-j" || tok == "--jobs" {
-                if tokens
-                    .get(i + 1)
-                    .is_some_and(|next| next.parse::<usize>().is_ok())
-                {
-                    i += 2;
-                    continue;
-                }
-            } else if tok
-                .strip_prefix("-j")
-                .is_some_and(|r| r.parse::<usize>().is_ok())
-                || tok
-                    .strip_prefix("--jobs=")
-                    .is_some_and(|r| r.parse::<usize>().is_ok())
-            {
-                i += 1;
-                continue;
-            }
-            parts.push(tok);
-            i += 1;
-        }
+        let mut parts: Vec<&str> = crate::admission::strip_jobs_tokens(prev)
+            .into_iter()
+            .filter(|tok| {
+                !tok.starts_with("--jobserver-auth=") && !tok.starts_with("--jobserver-fds=")
+            })
+            .collect();
         parts.push(&j_flag);
         parts.push(&auth);
         parts.join(" ")
@@ -253,7 +230,8 @@ fn create_private_dir(base_dir: &Path) -> io::Result<PathBuf> {
     let pid = std::process::id();
     for _ in 0..64 {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = base_dir.join(format!("mortis-jobserver-{pid}-{n}"));
+        let nonce = random_u64();
+        let candidate = base_dir.join(format!("mortis-jobserver-{pid}-{n}-{nonce:08x}"));
         match fs::DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -264,6 +242,21 @@ fn create_private_dir(base_dir: &Path) -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "failed to allocate unique jobserver directory",
     ))
+}
+
+fn open_fifo_nofollow(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_fifo() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "jobserver path is not a FIFO",
+        ));
+    }
+    Ok(file)
 }
 
 /// Narrowly scoped `unsafe` wrapper around POSIX `mkfifo(3)`.
@@ -301,32 +294,43 @@ pub(crate) fn lookup_portage_ids() -> Option<(Option<u32>, u32)> {
 
 /// Ensures Portage `FEATURES=userpriv` (`portage:portage`) builds can traverse
 /// the jobserver directory and open the FIFO `O_RDWR` when `mortis` runs as
-/// `root`. Uses `0750` dir + `0660` FIFO owned by `portage`; refuses to fall
-/// back to a world-writable `0666` FIFO if the `portage` group is absent or
-/// `chown` fails (callers fall back gracefully to bounded per-job `-jK`).
-/// Non-root runs keep strict `0700` / `0600`.
+/// `root`. Keeps `dir` owned by `root:portage 0750` (group `r-x` only, NEVER
+/// writable by `portage`) and sets the already-opened verified FIFO fd to
+/// `root:portage 0660` via `fchown`/`fchmod` (`S-13`). Refuses to fall back to
+/// a world-writable `0666` FIFO if the `portage` group is absent or `fchown`
+/// fails. Non-root runs keep strict `0700` / `0600`.
 pub(crate) fn configure_userpriv_access(
     dir: &Path,
-    fifo: &Path,
+    fifo: &File,
     as_root: bool,
     portage_ids: Option<(Option<u32>, u32)>,
 ) -> io::Result<()> {
+    if !fifo.metadata()?.file_type().is_fifo() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "jobserver handle is not a FIFO",
+        ));
+    }
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
     if !as_root {
-        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
-        fs::set_permissions(fifo, Permissions::from_mode(0o600))?;
+        dir_fd.set_permissions(Permissions::from_mode(0o700))?;
+        fifo.set_permissions(Permissions::from_mode(0o600))?;
         return Ok(());
     }
-    if let Some((uid, gid)) = portage_ids
-        && chown(dir, uid, Some(gid)).is_ok()
-        && chown(fifo, uid, Some(gid)).is_ok()
+    if let Some((_, gid)) = portage_ids
+        && fchown(&dir_fd, None, Some(gid)).is_ok()
+        && fchown(fifo, None, Some(gid)).is_ok()
     {
-        fs::set_permissions(dir, Permissions::from_mode(0o750))?;
-        fs::set_permissions(fifo, Permissions::from_mode(0o660))?;
+        dir_fd.set_permissions(Permissions::from_mode(0o750))?;
+        fifo.set_permissions(Permissions::from_mode(0o660))?;
         return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "cannot configure portage-owned jobserver FIFO without portage group",
+        "cannot configure portage-group jobserver FIFO without portage group",
     ))
 }
 
@@ -405,6 +409,14 @@ mod tests {
             js.makeflags_value(Some("-w -j12 --jobserver-auth=3,4 -s"), 4),
             format!("-w -s -j4 --jobserver-auth=fifo:{p}")
         );
+        // O-15: strip bare `-j`, `--jobs`, `--jobs=`, and legacy `--jobserver-fds=*`.
+        assert_eq!(
+            js.makeflags_value(
+                Some("-w -j --jobs --jobs= --jobserver-fds=3,4 --keep-going"),
+                4
+            ),
+            format!("-w --keep-going -j4 --jobserver-auth=fifo:{p}")
+        );
 
         assert_eq!(js.sandbox_write_value(None), p);
         assert_eq!(
@@ -463,25 +475,44 @@ mod tests {
         let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
 
         // Non-root stays strictly 0700 / 0600.
-        configure_userpriv_access(js.dir(), js.path(), false, Some((Some(250), 250))).unwrap();
+        configure_userpriv_access(js.dir(), &js.handle, false, Some((Some(250), 250))).unwrap();
         assert_eq!(mode_of(js.dir()), 0o700);
         assert_eq!(mode_of(js.path()), 0o600);
 
-        // Root with accessible chown target applies 0750 dir + 0660 FIFO.
+        // Root with accessible group keeps dir owned by original UID (not switched to
+        // portage UID!) with 0750 dir + 0660 FIFO.
         let self_meta = fs::metadata(js.dir()).unwrap();
         configure_userpriv_access(
             js.dir(),
-            js.path(),
+            &js.handle,
             true,
-            Some((Some(self_meta.uid()), self_meta.gid())),
+            Some((Some(self_meta.uid().wrapping_add(1)), self_meta.gid())),
         )
         .unwrap();
+        assert_eq!(fs::metadata(js.dir()).unwrap().uid(), self_meta.uid());
         assert_eq!(mode_of(js.dir()), 0o750);
         assert_eq!(mode_of(js.path()), 0o660);
 
+        // Non-FIFO handle MUST be rejected fail-closed (`S-13`).
+        let reg_path = js.dir().join("not-a-fifo");
+        let reg_file = File::create(&reg_path).unwrap();
+        assert_eq!(
+            configure_userpriv_access(js.dir(), &reg_file, false, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let _ = fs::remove_file(&reg_path);
+
         // Root without portage group MUST fail closed (never chmod to world-writable 0666).
-        let err = configure_userpriv_access(js.dir(), js.path(), true, None).unwrap_err();
+        let err = configure_userpriv_access(js.dir(), &js.handle, true, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_ne!(mode_of(js.path()), 0o666);
+
+        // `open_fifo_nofollow` MUST reject a symlink pointing to the FIFO (`S-13`).
+        let sym_fifo = js.dir().join("symlink.fifo");
+        std::os::unix::fs::symlink(js.path(), &sym_fifo).unwrap();
+        assert!(open_fifo_nofollow(&sym_fifo).is_err());
+        let _ = fs::remove_file(&sym_fifo);
     }
 }

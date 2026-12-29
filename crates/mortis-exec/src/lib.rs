@@ -25,7 +25,7 @@
 //!   serialized merge orchestrator sharing its planner with `--dry-run`.
 
 pub mod admission;
-mod build_log;
+pub mod build_log;
 pub mod emerge_log;
 pub mod jobserver;
 mod native_finalize;
@@ -34,6 +34,7 @@ mod pkgdir_index;
 mod plan_dag;
 pub mod portage_merge;
 pub mod portage_runner;
+mod safe_fs;
 pub mod scheduler;
 pub mod seam;
 

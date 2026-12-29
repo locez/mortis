@@ -310,7 +310,7 @@ pub(super) fn apply_jobs_flag(existing: Option<&str>, k: usize) -> String {
     out.join(" ")
 }
 
-fn strip_jobs_tokens(raw: &str) -> Vec<&str> {
+pub(crate) fn strip_jobs_tokens(raw: &str) -> Vec<&str> {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;

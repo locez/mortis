@@ -51,8 +51,8 @@ use staging::{BinpkgStager, admit_staging_tasks, handle_staging_result, max_stag
 use state::{
     ActionPhase, ActiveBuildMeta, BarrierState, BuildTaskResult, CascadeAborts, LoopEvent,
     MergeTaskResult, WaveState, clear_done_barrier, collect_build_candidates, emit,
-    handle_build_result, handle_fetch_result, handle_merge_result, release_active_build,
-    select_merge_candidate,
+    emit_item_finished, handle_build_result, handle_fetch_result, handle_merge_result,
+    release_active_build, select_merge_candidate,
 };
 use tasks::{
     build_merged_summaries, build_task_for, default_admission_config, finish_dry_run,
@@ -139,6 +139,9 @@ impl Scheduler {
         caps: &Capabilities,
     ) -> Result<ExecReport, ExecError> {
         let wave_start = Instant::now();
+        self.options
+            .validate()
+            .map_err(|e| ExecError::Aborted(e.to_string()))?;
         if !plan.is_resolved() {
             return Err(ExecError::Aborted(
                 "cannot execute an unresolved dependency plan".to_owned(),
@@ -534,6 +537,7 @@ impl Scheduler {
                                 parallel_jobs,
                                 ram_reservation_bytes,
                                 tmpfs_reservation_bytes,
+                                tmpdir_reservation_bytes,
                                 is_mega,
                             } => {
                                 waiting_count = waiting_count.saturating_sub(1);
@@ -571,12 +575,16 @@ impl Scheduler {
                                 active_builds.reserved_tmpfs_bytes = active_builds
                                     .reserved_tmpfs_bytes
                                     .saturating_add(tmpfs_reservation_bytes);
+                                active_builds.reserved_tmpdir_bytes = active_builds
+                                    .reserved_tmpdir_bytes
+                                    .saturating_add(tmpdir_reservation_bytes);
                                 active_meta.insert(
                                     idx,
                                     ActiveBuildMeta {
                                         counted_cores,
                                         ram_reservation_bytes,
                                         tmpfs_reservation_bytes,
+                                        tmpdir_reservation_bytes,
                                         is_mega,
                                     },
                                 );
@@ -772,6 +780,9 @@ impl Scheduler {
                         let _ = h.await;
                     }
                     release_active_build(idx, &mut active_builds, &mut active_meta);
+                    if let Some(report) = state.reports[idx].as_ref() {
+                        emit_item_finished(svc.sink.as_deref(), report);
+                    }
                 }
                 for idx in aborts.stagings {
                     stager.abort_node(idx);
@@ -882,13 +893,14 @@ impl Scheduler {
         emit(svc.sink.as_deref(), &ev_start);
         let sem = Arc::new(Semaphore::new(self.options.jobs.max(1)));
         let mut set: JoinSet<(usize, Result<(), ExecError>, u64)> = JoinSet::new();
+        let mut id_to_idx: BTreeMap<tokio::task::Id, usize> = BTreeMap::new();
         for idx in pretend_indices {
             if self.cancel.load(Ordering::Relaxed) {
                 break;
             }
             let (sem, runner) = (Arc::clone(&sem), Arc::clone(&svc.runner));
             let task = build_task_for(&wave.nodes[idx], vdb, self.options.run_tests);
-            set.spawn(async move {
+            let handle = set.spawn(async move {
                 let _permit = sem.acquire_owned().await;
                 let p0 = Instant::now();
                 (
@@ -897,6 +909,7 @@ impl Scheduler {
                     p0.elapsed().as_millis() as u64,
                 )
             });
+            id_to_idx.insert(handle.id(), idx);
         }
 
         let mut done = 0usize;
@@ -912,9 +925,24 @@ impl Scheduler {
                 Ok(None) => break,
                 Err(_) => continue,
             };
-            let Ok((idx, res, elapsed_ms)) = joined else {
-                any_failed = true;
-                continue;
+            let (idx, res, elapsed_ms) = match joined {
+                Ok((idx, res, elapsed_ms)) => {
+                    id_to_idx.retain(|_, &mut v| v != idx);
+                    (idx, res, elapsed_ms)
+                }
+                Err(err) => {
+                    any_failed = true;
+                    let Some(idx) = id_to_idx.remove(&err.id()) else {
+                        continue;
+                    };
+                    (
+                        idx,
+                        Err(ExecError::Aborted(format!(
+                            "pkg_pretend task panicked: {err}"
+                        ))),
+                        0,
+                    )
+                }
             };
             done += 1;
             emit(
@@ -932,7 +960,17 @@ impl Scheduler {
                     _ => (None, err.to_string()),
                 };
                 state.mark_failed(wave, idx, log_path, elapsed_ms, msg);
-                state.cascade_skip_dependents(wave, idx);
+                if self.options.keep_going
+                    && let Some(report) = state.reports[idx].as_ref()
+                {
+                    emit_item_finished(svc.sink.as_deref(), report);
+                }
+                let skip_sink = self
+                    .options
+                    .keep_going
+                    .then_some(svc.sink.as_deref())
+                    .flatten();
+                state.cascade_skip_dependents(wave, idx, skip_sink);
             }
         }
         let ev_done = ExecEvent::PretendFinished {

@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use mortis_merge::PreparedBinpkg;
 use mortis_plan::ActionKind;
+use mortis_pms::Cpv;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, Id, JoinSet};
 
@@ -244,7 +245,7 @@ pub(super) fn handle_staging_result(
                 emit(sink, &ExecEvent::MergeFinished { item: report });
             }
             if keep_going {
-                state.cascade_skip_dependents(wave, idx)
+                state.cascade_skip_dependents(wave, idx, sink)
             } else {
                 *fatal_stop = true;
                 CascadeAborts::default()
@@ -253,19 +254,60 @@ pub(super) fn handle_staging_result(
     }
 }
 
-/// Returns `true` when `cpv` is an `acct-user/*` or `acct-group/*` package
-/// that mutates `<ROOT>/etc/{passwd,group}` during merge.
-pub(super) fn is_acct_package(cpv: &str) -> bool {
-    cpv.starts_with("acct-user/") || cpv.starts_with("acct-group/")
+/// Returns `true` when `cpv` is `sys-apps/baselayout`, which installs/updates
+/// baseline `<ROOT>/etc/{passwd,group}` entries for packages across the tree.
+pub(super) fn is_baselayout_package(cpv: &str) -> bool {
+    cpv.parse::<Cpv>()
+        .map(|c| c.cp() == "sys-apps/baselayout")
+        .unwrap_or_else(|_| cpv == "sys-apps/baselayout" || cpv.starts_with("sys-apps/baselayout-"))
 }
 
-/// Returns `true` when any unmerged transitive prerequisite (`merge_prereqs`
-/// or `build_prereqs`) of `idx` in `wave` is an `acct-user/*` or
-/// `acct-group/*` package.
-///
-/// Pre-staging a binpkg before its account prerequisites merge would read a
-/// stale `<ROOT>/etc/{passwd,group}` in `OwnerTable::load_etc` and stamp the
-/// binhost's raw numeric UID/GID onto staged files.
+/// Returns `true` when `cpv` is an `acct-user/*`, `acct-group/*`, or
+/// `sys-apps/baselayout` package that mutates `<ROOT>/etc/{passwd,group}`
+/// during merge (`M-07`).
+pub(super) fn is_acct_package(cpv: &str) -> bool {
+    cpv.starts_with("acct-user/") || cpv.starts_with("acct-group/") || is_baselayout_package(cpv)
+}
+
+/// Returns `true` when `candidate` is a transitive `merge_prereqs` or
+/// `build_prereqs` dependency of `root_idx`.
+fn is_transitive_prereq(wave: &CompiledWave, root_idx: usize, candidate: usize) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for &p in wave.nodes[root_idx]
+        .merge_prereqs
+        .iter()
+        .chain(wave.nodes[root_idx].build_prereqs.iter())
+    {
+        if visited.insert(p) {
+            queue.push_back(p);
+        }
+    }
+    while let Some(p) = queue.pop_front() {
+        if p == candidate {
+            return true;
+        }
+        for &next in wave.nodes[p]
+            .merge_prereqs
+            .iter()
+            .chain(wave.nodes[p].build_prereqs.iter())
+        {
+            if visited.insert(next) {
+                queue.push_back(next);
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when any unmerged account-providing package should finish
+/// merging before `idx` pre-stages (`M-07`):
+/// 1. Any unmerged transitive `acct-user/*`, `acct-group/*`, or
+///    `sys-apps/baselayout` prerequisite of `idx`;
+/// 2. Any unmerged `sys-apps/baselayout` in the wave that does not depend on
+///    `idx` (baseline `/etc/{passwd,group}` provider);
+/// 3. In `--nodeps` waves (zero dependency edges across the wave), any unmerged
+///    `acct-*` / `sys-apps/baselayout` package that can merge ahead of `idx`.
 pub(super) fn has_unmerged_acct_prereq(wave: &CompiledWave, state: &WaveState, idx: usize) -> bool {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -290,6 +332,31 @@ pub(super) fn has_unmerged_acct_prereq(wave: &CompiledWave, state: &WaveState, i
             if visited.insert(next) {
                 queue.push_back(next);
             }
+        }
+    }
+
+    let is_nodeps_wave = wave
+        .nodes
+        .iter()
+        .all(|n| n.merge_prereqs.is_empty() && n.build_prereqs.is_empty());
+    let self_is_acct = is_acct_package(&wave.nodes[idx].action.cpv);
+    let self_is_baselayout = is_baselayout_package(&wave.nodes[idx].action.cpv);
+
+    for (p, node) in wave.nodes.iter().enumerate() {
+        if p == idx
+            || node.action.kind == ActionKind::Uninstall
+            || state.phase[p] == ActionPhase::Done
+        {
+            continue;
+        }
+        if is_baselayout_package(&node.action.cpv)
+            && (!self_is_baselayout || p < idx)
+            && !is_transitive_prereq(wave, p, idx)
+        {
+            return true;
+        }
+        if is_nodeps_wave && is_acct_package(&node.action.cpv) && (!self_is_acct || p < idx) {
+            return true;
         }
     }
     false

@@ -530,6 +530,7 @@ pub fn make_no_python_native_provider(
         python_bin: PathBuf::from("/nonexistent/python3-must-not-run"),
         config_root: cfg_root.to_path_buf(),
         root: root.to_path_buf(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     Arc::new(NativeMergeProvider::new(
@@ -574,6 +575,7 @@ pub fn mock_finalize_provider(
         python_bin: fake_py,
         config_root: root.to_path_buf(),
         root: root.to_path_buf(),
+        eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
     });
     let provider = Arc::new(NativeMergeProvider::new(

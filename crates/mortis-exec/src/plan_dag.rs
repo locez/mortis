@@ -137,18 +137,16 @@ pub(crate) fn compile_wave(
             match dep.kind {
                 DepEdgeKind::Bdepend | DepEdgeKind::Depend => {
                     dependents[v].insert(u);
-                    if is_forward || !dep.satisfied_by_vdb {
+                    if is_forward {
                         if action.kind == ActionKind::Ebuild {
                             build_prereqs[u].insert(v);
                         }
-                        if is_forward {
-                            merge_prereqs[u].insert(v);
-                        }
+                        merge_prereqs[u].insert(v);
                     }
                 }
                 DepEdgeKind::Idepend => {
                     dependents[v].insert(u);
-                    if is_forward || !dep.satisfied_by_vdb {
+                    if is_forward {
                         merge_prereqs[u].insert(v);
                     }
                 }
@@ -552,5 +550,66 @@ mod tests {
         assert!(!wave.nodes[2].build_prereqs.contains(&1));
         assert!(!wave.nodes[2].merge_prereqs.contains(&1));
         assert!(!wave.nodes[1].dependents.contains(&2));
+    }
+
+    #[test]
+    fn o16_backward_relaxed_edges_never_create_scheduler_cycles() {
+        // Node 0 has Stage B relaxed backward BDEPEND/DEPEND/IDEPEND edges to node 1
+        // with `satisfied_by_vdb = false`, while node 1 has forward DEPEND to node 0.
+        let mut a = dummy_action(ActionKind::Ebuild, "cat/a-1.0");
+        a.deps.push(PlannedDep {
+            target_index: 1,
+            kind: DepEdgeKind::Depend,
+            satisfied_by_vdb: false,
+        });
+        a.deps.push(PlannedDep {
+            target_index: 1,
+            kind: DepEdgeKind::Bdepend,
+            satisfied_by_vdb: false,
+        });
+        a.deps.push(PlannedDep {
+            target_index: 1,
+            kind: DepEdgeKind::Idepend,
+            satisfied_by_vdb: false,
+        });
+        let mut b = dummy_action(ActionKind::Ebuild, "cat/b-1.0");
+        b.deps.push(PlannedDep {
+            target_index: 0,
+            kind: DepEdgeKind::Depend,
+            satisfied_by_vdb: false,
+        });
+        let plan = ResolvePlan {
+            schema_version: SCHEMA_VERSION,
+            status: ResolveStatus::Resolved,
+            actions: vec![a, b],
+            nomerge_nodes: Vec::new(),
+            blockers: Vec::new(),
+            warnings: Vec::new(),
+            conflict: None,
+            stats: ResolveStats::default(),
+            skipped_updates: Vec::new(),
+            rebuild_causes: Vec::new(),
+            use_expand: Vec::new(),
+            use_expand_hidden: Vec::new(),
+            autounmask_applied: false,
+            applied_changes: Vec::new(),
+        };
+        let data = SolverData {
+            config: mortis_store::config::PortageConfig::default(),
+            repos: mortis_store::cache::RepoIndex::default(),
+            vdb: mortis_store::vdb::VdbIndex::default(),
+            binpkgs: mortis_store::packages::BinpkgIndex::default(),
+        };
+        let wave = compile_wave(&data, &plan, None).unwrap();
+        assert!(
+            wave.nodes[0].build_prereqs.is_empty(),
+            "backward Depend/Bdepend must not gate build_prereqs"
+        );
+        assert!(
+            wave.nodes[0].merge_prereqs.is_empty(),
+            "backward Depend/Bdepend/Idepend must not gate merge_prereqs"
+        );
+        assert!(wave.nodes[1].build_prereqs.contains(&0));
+        assert!(wave.nodes[1].merge_prereqs.contains(&0));
     }
 }
