@@ -210,16 +210,9 @@ fn is_clearsigned_bytes(bytes: &[u8]) -> bool {
     trimmed == CLEARSIGN_BEGIN.as_bytes()
 }
 
-/// Loads and parses a `Packages` index from `path` with bounded memory usage
-/// ([`MAX_PACKAGES_BYTES`]) and fail-closed OpenPGP cleartext verification.
-///
-/// When `ignore_signature` is `false` and either the file is PGP-clearsigned or
-/// `require_signature` is `true`, the file MUST carry a valid cleartext
-/// signature verified by `verifier` (failing closed with [`StoreError::Unsigned`]
-/// or [`StoreError::Signature`] if unsigned, unverified, or lacking a verifier).
-pub fn load_packages_file_verified(
+fn load_packages_file_verified_with(
     path: &Path,
-    verifier: Option<&dyn SignatureVerifier>,
+    verifier: &mut dyn VerifierProvider,
     require_signature: bool,
     ignore_signature: bool,
 ) -> Result<PackagesIndex, StoreError> {
@@ -229,7 +222,7 @@ pub fn load_packages_file_verified(
         if !clearsigned {
             return Err(StoreError::Unsigned(path.to_path_buf()));
         }
-        let Some(v) = verifier else {
+        let Some(v) = verifier.get_verifier() else {
             return Err(StoreError::Signature(format!(
                 "{}: cannot verify clearsigned Packages index without a trusted keyring",
                 path.display()
@@ -247,33 +240,88 @@ pub fn load_packages_file_verified(
     parse_packages(&text)
 }
 
+/// Loads and parses a `Packages` index from `path` with bounded memory usage
+/// ([`MAX_PACKAGES_BYTES`]) and fail-closed OpenPGP cleartext verification.
+///
+/// When `ignore_signature` is `false` and either the file is PGP-clearsigned or
+/// `require_signature` is `true`, the file MUST carry a valid cleartext
+/// signature verified by `verifier` (failing closed with [`StoreError::Unsigned`]
+/// or [`StoreError::Signature`] if unsigned, unverified, or lacking a verifier).
+pub fn load_packages_file_verified(
+    path: &Path,
+    verifier: Option<&dyn SignatureVerifier>,
+    require_signature: bool,
+    ignore_signature: bool,
+) -> Result<PackagesIndex, StoreError> {
+    let mut fixed = FixedVerifier(verifier);
+    load_packages_file_verified_with(path, &mut fixed, require_signature, ignore_signature)
+}
+
 /// Loads binary package entries from local `$PKGDIR/Packages` and each
 /// configured binrepo's cached `Packages` index (no network I/O).
 ///
-/// Automatically loads the trusted keyring from `config.gpg_dir` when present
-/// so clearsigned or signature-required `Packages` indexes are verified via
-/// [`SignatureVerifier::verify_cleartext`].
+/// Lazily loads the trusted keyring from `config.gpg_dir` only when a `Packages`
+/// file actually requires OpenPGP cleartext verification, avoiding ~100 ms of
+/// eager keyring self-signature verification on hosts with no signed binhosts.
 ///
 /// For remote binhosts (both `binrepos.conf` and `PORTAGE_BINHOST`), checks
 /// Portage's exact cache path `<root>/var/cache/edb/binhost/<host>/<path>/Packages`
 /// first (`bintree.py:1478-1485`), falling back to `<location>/Packages` if
 /// absent.
 pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
-    let verifier = config
-        .gpg_dir
-        .as_deref()
-        .and_then(|dir| load_keyblocks(dir).ok())
-        .and_then(|keys| PgpVerifier::from_keyblocks(keys).ok());
-    load_binpkgs_with_verifier(
-        config,
-        verifier.as_ref().map(|v| v as &dyn SignatureVerifier),
-    )
+    let mut lazy = LazyPgpVerifier::new(config.gpg_dir.as_deref());
+    load_binpkgs_inner(config, &mut lazy)
 }
 
 /// Like [`load_binpkgs`], using an explicit optional [`SignatureVerifier`].
 pub fn load_binpkgs_with_verifier(
     config: &PortageConfig,
     verifier: Option<&dyn SignatureVerifier>,
+) -> Result<BinpkgIndex, StoreError> {
+    let mut fixed = FixedVerifier(verifier);
+    load_binpkgs_inner(config, &mut fixed)
+}
+
+trait VerifierProvider {
+    fn get_verifier(&mut self) -> Option<&dyn SignatureVerifier>;
+}
+
+struct FixedVerifier<'a>(Option<&'a dyn SignatureVerifier>);
+
+impl VerifierProvider for FixedVerifier<'_> {
+    fn get_verifier(&mut self) -> Option<&dyn SignatureVerifier> {
+        self.0
+    }
+}
+
+struct LazyPgpVerifier<'a> {
+    gpg_dir: Option<&'a Path>,
+    loaded: Option<Option<PgpVerifier>>,
+}
+
+impl<'a> LazyPgpVerifier<'a> {
+    fn new(gpg_dir: Option<&'a Path>) -> Self {
+        Self {
+            gpg_dir,
+            loaded: None,
+        }
+    }
+}
+
+impl VerifierProvider for LazyPgpVerifier<'_> {
+    fn get_verifier(&mut self) -> Option<&dyn SignatureVerifier> {
+        let slot = self.loaded.get_or_insert_with(|| {
+            self.gpg_dir
+                .and_then(|dir| load_keyblocks(dir).ok())
+                .and_then(|keys| PgpVerifier::from_keyblocks(keys).ok())
+        });
+        slot.as_ref().map(|v| v as &dyn SignatureVerifier)
+    }
+}
+
+fn load_binpkgs_inner(
+    config: &PortageConfig,
+    verifier: &mut dyn VerifierProvider,
 ) -> Result<BinpkgIndex, StoreError> {
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
@@ -391,11 +439,11 @@ struct PackagesLoadSpec<'a> {
 fn load_packages_file(
     path: &Path,
     spec: PackagesLoadSpec<'_>,
-    verifier: Option<&dyn SignatureVerifier>,
+    verifier: &mut dyn VerifierProvider,
     out: &mut Vec<BinpkgEntry>,
     warnings: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let parsed = match load_packages_file_verified(
+    let parsed = match load_packages_file_verified_with(
         path,
         verifier,
         spec.require_index_sig,

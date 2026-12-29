@@ -11,11 +11,11 @@ use std::collections::{BTreeSet, HashSet};
 
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, SlotDep, parse_dep_expr};
 use mortis_store::cache::{RepoPkg, load_repo_pkgs_for_vdb};
-use mortis_store::config::{PortageConfig, RepoUpdates};
+use mortis_store::config::PortageConfig;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::model::{GroundedExpr, ground_dep_expr};
-use crate::updates::{ScopedUpdates, rewrite_dep_expr};
+use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
 
 /// Substitutes live repository cache dependency strings (`DEPEND`, `RDEPEND`,
 /// `BDEPEND`, `IDEPEND`, `PDEPEND`) onto matching installed VDB packages while
@@ -73,7 +73,7 @@ pub(crate) struct SubstitutedDeps {
 pub(crate) fn substitute_live_pkg_deps(
     vdb_pkg: &VdbPkg,
     live: &RepoPkg,
-    updates: &RepoUpdates,
+    updates: &IndexedUpdates,
 ) -> Option<SubstitutedDeps> {
     if !eapi_is_supported(&vdb_pkg.eapi) || !eapi_is_supported(&live.eapi) {
         return None;
@@ -99,7 +99,7 @@ pub(crate) fn substitute_live_pkg_deps(
     })
 }
 
-fn apply_live_pkg_deps(vdb_pkg: &mut VdbPkg, live: &RepoPkg, updates: &RepoUpdates) {
+fn apply_live_pkg_deps(vdb_pkg: &mut VdbPkg, live: &RepoPkg, updates: &IndexedUpdates) {
     if let Some(sub) = substitute_live_pkg_deps(vdb_pkg, live, updates) {
         vdb_pkg.depend = sub.depend;
         vdb_pkg.rdepend = sub.rdepend;
@@ -161,7 +161,7 @@ fn vdb_enabled_use(vdb_pkg: &VdbPkg) -> BTreeSet<String> {
 fn find_built_slot_operator_atoms(
     vdb_pkg: &VdbPkg,
     enabled: &BTreeSet<String>,
-    updates: &RepoUpdates,
+    updates: &IndexedUpdates,
 ) -> Option<PreservedBuiltAtoms> {
     Some(PreservedBuiltAtoms {
         depend: collect_field_built_atoms(&vdb_pkg.depend, enabled, updates)?,
@@ -172,12 +172,28 @@ fn find_built_slot_operator_atoms(
     })
 }
 
+fn has_possible_slot_op(raw: &str, require_subslot_slash: bool) -> bool {
+    if !raw.contains(':') || !raw.contains('=') {
+        return false;
+    }
+    raw.split_ascii_whitespace().any(|tok| {
+        tok.split_once(':').is_some_and(|(_, after_colon)| {
+            let slot_part = after_colon
+                .split(['[', ':'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(')');
+            slot_part.ends_with('=') && (!require_subslot_slash || slot_part.contains('/'))
+        })
+    })
+}
+
 fn collect_field_built_atoms(
     raw: &str,
     enabled: &BTreeSet<String>,
-    updates: &RepoUpdates,
+    updates: &IndexedUpdates,
 ) -> Option<Vec<PreservedEntry>> {
-    if !raw.contains('=') || !raw.contains('/') {
+    if !has_possible_slot_op(raw, true) {
         return Some(Vec::new());
     }
     let mut parsed = parse_dep_expr(raw).ok()?;
@@ -267,7 +283,9 @@ fn merge_live_with_preserved(
     let mut matched_cpns: HashSet<Cpn> = HashSet::new();
     let mut rewrote_any = false;
 
-    let base_live = if let Ok(mut parsed) = parse_dep_expr(live) {
+    let base_live = if has_possible_slot_op(live, false)
+        && let Ok(mut parsed) = parse_dep_expr(live)
+    {
         rewrite_unbound_slot_ops(
             &mut parsed,
             enabled,
@@ -412,7 +430,7 @@ fn format_grounded_expr(expr: &GroundedExpr) -> String {
     }
 }
 
-fn eapi_is_supported(eapi: &str) -> bool {
+pub(crate) fn eapi_is_supported(eapi: &str) -> bool {
     matches!(
         eapi.trim(),
         "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"

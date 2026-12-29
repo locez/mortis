@@ -64,7 +64,9 @@ impl PortageProvider<'_> {
                 || meta.eff_use.enabled != vdb_meta.eff_use.enabled
                 || meta.eff_use.iuse_effective != vdb_meta.eff_use.iuse_effective;
             if changed {
-                changed_pkgs.insert(cpn.package);
+                for alias in self.updates.reverse_move_aliases(&cpn) {
+                    changed_pkgs.insert(alias.package);
+                }
                 changed_pkgs.insert(self.data.vdb.packages[vdb_idx].cpn.package.clone());
             }
         }
@@ -95,7 +97,7 @@ impl PortageProvider<'_> {
                 continue;
             }
 
-            let live_sub = self.dynamic_vdb_deps(kept);
+            let live_sub = self.dynamic_vdb_deps(kept_idx);
             let (rdepend, idepend, pdepend) = match &live_sub {
                 Some(sub) => (
                     sub.rdepend.as_str(),
@@ -115,7 +117,7 @@ impl PortageProvider<'_> {
             } else {
                 &[rdepend, idepend, pdepend]
             };
-            if !full_complete_graph && kept_updates.is_empty() {
+            if !full_complete_graph {
                 let mentions_changed = fields
                     .iter()
                     .any(|raw| changed_pkgs.iter().any(|pkg| raw.contains(pkg.as_str())));

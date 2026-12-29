@@ -538,8 +538,20 @@ impl UseEvaluator {
     /// `/etc/portage/package.env` `FEATURES`, then process-env `FEATURES`
     /// re-applied last).
     pub fn pkg_features(&self, pkg: &PkgMeta<'_>) -> BTreeSet<String> {
+        let env_maps = self.matching_env_maps(pkg);
+        self.pkg_features_cow(&env_maps).into_owned()
+    }
+
+    fn pkg_features_cow(
+        &self,
+        env_maps: &[&BTreeMap<String, String>],
+    ) -> std::borrow::Cow<'_, BTreeSet<String>> {
+        let has_pkg_features = env_maps.iter().any(|m| m.contains_key("FEATURES"));
+        if !has_pkg_features && self.env_features.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.pre_env_features);
+        }
         let mut features = self.pre_env_features.clone();
-        for vars in self.matching_env_maps(pkg) {
+        for vars in env_maps {
             if let Some(f) = vars.get("FEATURES") {
                 apply_simple_incremental(&mut features, f.split_whitespace());
             }
@@ -547,7 +559,7 @@ impl UseEvaluator {
         if !self.env_features.is_empty() {
             apply_simple_incremental(&mut features, self.env_features.iter().map(String::as_str));
         }
-        features
+        std::borrow::Cow::Owned(features)
     }
 
     /// Evaluates effective USE flags for `pkg` per PMS `USE_ORDER`,
@@ -555,8 +567,8 @@ impl UseEvaluator {
     /// `package.use.*`.
     pub fn eval_use(&self, pkg: &PkgMeta<'_>) -> EffectiveUse {
         let explicit_iuse: BTreeSet<String> = pkg.iuse.iter().map(|e| e.flag.clone()).collect();
-        let pkg_features = self.pkg_features(pkg);
         let env_maps = self.matching_env_maps(pkg);
+        let pkg_features = self.pkg_features_cow(&env_maps);
 
         let stable = self.is_stable(pkg);
         let forced_raw = self.compute_modifier(pkg, stable, true);

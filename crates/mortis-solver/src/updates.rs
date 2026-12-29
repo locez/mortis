@@ -9,127 +9,295 @@ use mortis_store::config::{PortageConfig, RepoUpdates, UpdateEntry};
 use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
-static EMPTY_UPDATES: LazyLock<RepoUpdates> = LazyLock::new(RepoUpdates::default);
+static EMPTY_UPDATES: LazyLock<IndexedUpdates> = LazyLock::new(IndexedUpdates::default);
+
+/// O(1)-prefiltered, CPN-indexed view over [`RepoUpdates`]: records the exact
+/// chronological entry indices touching each `Cpn` (`Move::old` or
+/// `SlotMove::atom.cpn`) so unaffected atoms (99%+ on real Gentoo) bypass
+/// linear scans over historical `profiles/updates` entries with zero cloning.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IndexedUpdates {
+    raw: RepoUpdates,
+    by_cpn: HashMap<Cpn, Vec<usize>>,
+}
+
+impl IndexedUpdates {
+    fn new(raw: RepoUpdates) -> Self {
+        let mut by_cpn: HashMap<Cpn, Vec<usize>> = HashMap::new();
+        for (idx, entry) in raw.entries.iter().enumerate() {
+            match entry {
+                UpdateEntry::Move { old, .. } => {
+                    by_cpn.entry(old.clone()).or_default().push(idx);
+                }
+                UpdateEntry::SlotMove { atom, .. } => {
+                    by_cpn.entry(atom.cpn.clone()).or_default().push(idx);
+                }
+            }
+        }
+        Self { raw, by_cpn }
+    }
+
+    /// Applies chronological `move` directives to `cpn` in O(chain) time.
+    pub(crate) fn rewrite_cpn(&self, cpn: &Cpn) -> Cpn {
+        let Some(mut idxs) = self.by_cpn.get(cpn) else {
+            return cpn.clone();
+        };
+        let mut cur = cpn.clone();
+        let mut after: Option<usize> = None;
+        loop {
+            let start = match after {
+                None => 0,
+                Some(prev) => idxs.partition_point(|&i| i <= prev),
+            };
+            let Some(&idx) = idxs.get(start) else {
+                break;
+            };
+            after = Some(idx);
+            if let UpdateEntry::Move { old, new } = &self.raw.entries[idx]
+                && cur == *old
+            {
+                cur = new.clone();
+                let Some(next) = self.by_cpn.get(&cur) else {
+                    break;
+                };
+                idxs = next;
+            }
+        }
+        cur
+    }
+
+    /// Applies chronological `move` directives to `cpv` in O(chain) time.
+    pub(crate) fn rewrite_cpv(&self, cpv: &Cpv) -> Cpv {
+        let cpn = cpv.cpn();
+        if !self.by_cpn.contains_key(&cpn) {
+            return cpv.clone();
+        }
+        let moved = self.rewrite_cpn(&cpn);
+        Cpv {
+            category: moved.category,
+            package: moved.package,
+            version: cpv.version.clone(),
+        }
+    }
+
+    /// Applies chronological `move` and `slotmove` directives to `atom` in O(chain) time.
+    pub(crate) fn rewrite_dep_atom(&self, atom: &DepAtom) -> DepAtom {
+        let Some(mut idxs) = self.by_cpn.get(&atom.cpn) else {
+            return atom.clone();
+        };
+        let mut cur = atom.clone();
+        let mut after: Option<usize> = None;
+        loop {
+            let start = match after {
+                None => 0,
+                Some(prev) => idxs.partition_point(|&i| i <= prev),
+            };
+            let Some(&idx) = idxs.get(start) else {
+                break;
+            };
+            after = Some(idx);
+            match &self.raw.entries[idx] {
+                UpdateEntry::Move { old, new } => {
+                    if cur.cpn == *old {
+                        cur.cpn = new.clone();
+                        let Some(next) = self.by_cpn.get(&cur.cpn) else {
+                            break;
+                        };
+                        idxs = next;
+                    }
+                }
+                UpdateEntry::SlotMove {
+                    atom: move_atom,
+                    old_slot,
+                    new_slot,
+                } => {
+                    // Match Portage `portage/update.py:update_dbentry`: skip versioned
+                    // `slotmove` atoms when rewriting dependency strings, since version
+                    // ranges on dep atoms cannot be matched soundly as concrete CPVs.
+                    if cur.cpn == move_atom.cpn
+                        && move_atom.op.is_none()
+                        && move_atom.version.is_none()
+                        && let Some(sd) = &cur.slot
+                    {
+                        cur.slot = Some(rewrite_slot_dep(sd, old_slot, new_slot));
+                    }
+                }
+            }
+        }
+        cur
+    }
+
+    /// Applies `move`/`slotmove` directives in place across `expr`, skipping
+    /// unaffected atoms in O(1) without cloning.
+    pub(crate) fn rewrite_dep_expr(&self, expr: &mut DepExpr<DepAtom>) {
+        if self.by_cpn.is_empty() {
+            return;
+        }
+        match expr {
+            DepExpr::Item(atom) => {
+                if self.by_cpn.contains_key(&atom.cpn) {
+                    *atom = self.rewrite_dep_atom(atom);
+                }
+            }
+            DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
+                for item in items {
+                    self.rewrite_dep_expr(item);
+                }
+            }
+            DepExpr::UseCond { body, .. } => {
+                for item in body {
+                    self.rewrite_dep_expr(item);
+                }
+            }
+        }
+    }
+
+    fn effective_vdb_cpv_slot(&self, vdb: &VdbPkg) -> (Cpv, Slot) {
+        if !self.by_cpn.contains_key(&vdb.cpn) {
+            return (vdb.cpv.clone(), vdb.slot.clone());
+        }
+        (
+            self.raw.rewrite_cpv(&vdb.cpv),
+            self.raw.rewrite_slot(&vdb.cpv, &vdb.slot),
+        )
+    }
+
+    fn effective_binpkg_cpv_slot(&self, pkg: &BinpkgEntry) -> (Cpv, Slot) {
+        if !self.by_cpn.contains_key(&pkg.cpn) {
+            return (pkg.cpv.clone(), pkg.slot.clone());
+        }
+        (
+            self.raw.rewrite_cpv(&pkg.cpv),
+            self.raw.rewrite_slot(&pkg.cpv, &pkg.slot),
+        )
+    }
+}
 
 /// Precomputed per-repository `profiles/updates` index (P-12) so hot solver,
 /// depclean, and query loops perform O(1) borrowed lookups without cloning
 /// `RepoUpdates` and without leaking unrelated overlays' moves across repos.
 #[derive(Debug, Clone)]
 pub(crate) struct ScopedUpdates {
-    global: RepoUpdates,
-    by_repo: HashMap<String, RepoUpdates>,
+    global: IndexedUpdates,
+    by_repo: HashMap<String, IndexedUpdates>,
+    /// Precomputed O(1) reverse move index (`final_cpn -> all historical old CPNs`).
+    reverse_moves: HashMap<Cpn, Vec<Cpn>>,
     scoped_active: bool,
+}
+
+fn collect_reverse_moves_into(u: &RepoUpdates, out: &mut HashMap<Cpn, BTreeSet<Cpn>>) {
+    if u.is_empty() {
+        return;
+    }
+    // Single O(E) pass computing final destination of every moved CPN.
+    let mut forward: HashMap<Cpn, Cpn> = HashMap::new();
+    let mut by_dest: HashMap<Cpn, Vec<Cpn>> = HashMap::new();
+    for entry in &u.entries {
+        if let UpdateEntry::Move { old, new } = entry {
+            let mut movers = by_dest.remove(old).unwrap_or_default();
+            movers.push(old.clone());
+            let dest_list = by_dest.entry(new.clone()).or_default();
+            for m in movers {
+                forward.insert(m.clone(), new.clone());
+                dest_list.push(m);
+            }
+        }
+    }
+    for (old, final_cpn) in forward {
+        out.entry(final_cpn).or_default().insert(old);
+    }
 }
 
 impl ScopedUpdates {
     /// Builds a per-repo scoped updates table from `config`.
     pub(crate) fn from_config(config: &PortageConfig) -> Self {
         let scoped_active = !config.repo_updates.is_empty();
-        let mut by_repo: HashMap<String, RepoUpdates> = HashMap::new();
+        let mut by_repo: HashMap<String, IndexedUpdates> = HashMap::new();
+        let mut rev_sets: HashMap<Cpn, BTreeSet<Cpn>> = HashMap::new();
+        collect_reverse_moves_into(&config.updates, &mut rev_sets);
         if scoped_active {
             for rc in &config.repos {
-                let scoped = config.updates_for_repo(Some(&rc.name));
+                let scoped = IndexedUpdates::new(config.updates_for_repo(Some(&rc.name)));
+                collect_reverse_moves_into(&scoped.raw, &mut rev_sets);
                 for alias in &rc.aliases {
                     by_repo.insert(alias.clone(), scoped.clone());
                 }
                 by_repo.insert(rc.name.clone(), scoped);
             }
             for name in config.repo_updates.keys() {
-                by_repo
-                    .entry(name.clone())
-                    .or_insert_with(|| config.updates_for_repo(Some(name)));
+                by_repo.entry(name.clone()).or_insert_with(|| {
+                    let scoped = IndexedUpdates::new(config.updates_for_repo(Some(name)));
+                    collect_reverse_moves_into(&scoped.raw, &mut rev_sets);
+                    scoped
+                });
             }
         }
+        let reverse_moves = rev_sets
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
         Self {
-            global: config.updates.clone(),
+            global: IndexedUpdates::new(config.updates.clone()),
             by_repo,
+            reverse_moves,
             scoped_active,
         }
     }
 
     /// Returns `true` when neither global nor per-repo updates contain entries.
     pub(crate) fn is_empty(&self) -> bool {
-        self.global.is_empty() && self.by_repo.values().all(RepoUpdates::is_empty)
+        self.global.raw.is_empty() && self.by_repo.values().all(|u| u.raw.is_empty())
+    }
+
+    fn indexed_for_repo(&self, repo: Option<&str>) -> Option<&IndexedUpdates> {
+        let Some(name) = repo.filter(|r| !r.is_empty()) else {
+            return Some(&self.global);
+        };
+        if !self.scoped_active {
+            return Some(&self.global);
+        }
+        self.by_repo.get(name)
     }
 
     /// Returns updates scoped to `repo` (`[direct masters..., repo]`) when
     /// per-repo updates are active, or `global` for unqualified/synthetic data.
-    pub(crate) fn for_repo(&self, repo: Option<&str>) -> &RepoUpdates {
-        let Some(name) = repo.filter(|r| !r.is_empty()) else {
-            return &self.global;
-        };
-        if !self.scoped_active {
-            return &self.global;
-        }
-        self.by_repo.get(name).unwrap_or(&EMPTY_UPDATES)
+    pub(crate) fn for_repo(&self, repo: Option<&str>) -> &IndexedUpdates {
+        self.indexed_for_repo(repo).unwrap_or(&EMPTY_UPDATES)
     }
 
     /// Returns the post-updates effective `(Cpv, Slot)` for an installed VDB package.
     pub(crate) fn effective_vdb_cpv_slot(&self, vdb: &VdbPkg) -> (Cpv, Slot) {
         let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-        effective_vdb_cpv_slot(self.for_repo(repo), vdb)
+        match self.indexed_for_repo(repo) {
+            Some(idx) => idx.effective_vdb_cpv_slot(vdb),
+            None => (vdb.cpv.clone(), vdb.slot.clone()),
+        }
     }
 
     /// Returns the post-updates effective `(Cpv, Slot)` for a binary package.
     pub(crate) fn effective_binpkg_cpv_slot(&self, pkg: &BinpkgEntry) -> (Cpv, Slot) {
         let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-        effective_binpkg_cpv_slot(self.for_repo(repo), pkg)
+        match self.indexed_for_repo(repo) {
+            Some(idx) => idx.effective_binpkg_cpv_slot(pkg),
+            None => (pkg.cpv.clone(), pkg.slot.clone()),
+        }
     }
 
     /// Returns all known pre-move CPN aliases that map onto `target` under any
-    /// configured repository's `move` directives (for substring pre-filters in `why_all`).
+    /// configured repository's `move` directives (O(1) precomputed lookup).
     pub(crate) fn reverse_move_aliases(&self, target: &Cpn) -> BTreeSet<Cpn> {
         let mut out = BTreeSet::new();
         out.insert(target.clone());
-        let scan = |u: &RepoUpdates, set: &mut BTreeSet<Cpn>| {
-            for entry in &u.entries {
-                if let UpdateEntry::Move { old, new } = entry
-                    && (new == target || u.rewrite_cpn(old) == *target)
-                {
-                    set.insert(old.clone());
-                }
-            }
-        };
-        scan(&self.global, &mut out);
-        for u in self.by_repo.values() {
-            scan(u, &mut out);
+        if let Some(olds) = self.reverse_moves.get(target) {
+            out.extend(olds.iter().cloned());
         }
         out
     }
 }
 
 /// Applies chronological `move` and `slotmove` directives from `updates` to `atom`.
-pub(crate) fn rewrite_dep_atom(updates: &RepoUpdates, atom: &DepAtom) -> DepAtom {
-    if updates.is_empty() {
-        return atom.clone();
-    }
-    let mut cur = atom.clone();
-    for entry in &updates.entries {
-        match entry {
-            UpdateEntry::Move { old, new } => {
-                if cur.cpn == *old {
-                    cur.cpn = new.clone();
-                }
-            }
-            UpdateEntry::SlotMove {
-                atom: move_atom,
-                old_slot,
-                new_slot,
-            } => {
-                // Match Portage `portage/update.py:update_dbentry`: skip versioned
-                // `slotmove` atoms when rewriting dependency strings, since version
-                // ranges on dep atoms cannot be matched soundly as concrete CPVs.
-                if cur.cpn != move_atom.cpn || move_atom.op.is_some() || move_atom.version.is_some()
-                {
-                    continue;
-                }
-                if let Some(sd) = &cur.slot {
-                    cur.slot = Some(rewrite_slot_dep(sd, old_slot, new_slot));
-                }
-            }
-        }
-    }
-    cur
+pub(crate) fn rewrite_dep_atom(updates: &IndexedUpdates, atom: &DepAtom) -> DepAtom {
+    updates.rewrite_dep_atom(atom)
 }
 
 fn rewrite_slot_dep(sd: &SlotDep, old_slot: &Slot, new_slot: &Slot) -> SlotDep {
@@ -177,47 +345,8 @@ fn rewrite_slot_dep(sd: &SlotDep, old_slot: &Slot, new_slot: &Slot) -> SlotDep {
 }
 
 /// Applies `updates` in-place to every `DepAtom` inside a parsed `DepExpr`.
-pub(crate) fn rewrite_dep_expr(updates: &RepoUpdates, expr: &mut DepExpr<DepAtom>) {
-    if updates.is_empty() {
-        return;
-    }
-    match expr {
-        DepExpr::Item(atom) => *atom = rewrite_dep_atom(updates, atom),
-        DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
-            for item in items {
-                rewrite_dep_expr(updates, item);
-            }
-        }
-        DepExpr::UseCond { body, .. } => {
-            for item in body {
-                rewrite_dep_expr(updates, item);
-            }
-        }
-    }
-}
-
-/// Returns the post-`updates` effective `(Cpv, Slot)` for an installed VDB package.
-pub(crate) fn effective_vdb_cpv_slot(updates: &RepoUpdates, vdb: &VdbPkg) -> (Cpv, Slot) {
-    if updates.is_empty() {
-        (vdb.cpv.clone(), vdb.slot.clone())
-    } else {
-        (
-            updates.rewrite_cpv(&vdb.cpv),
-            updates.rewrite_slot(&vdb.cpv, &vdb.slot),
-        )
-    }
-}
-
-/// Returns the post-`updates` effective `(Cpv, Slot)` for a binary package.
-pub(crate) fn effective_binpkg_cpv_slot(updates: &RepoUpdates, pkg: &BinpkgEntry) -> (Cpv, Slot) {
-    if updates.is_empty() {
-        (pkg.cpv.clone(), pkg.slot.clone())
-    } else {
-        (
-            updates.rewrite_cpv(&pkg.cpv),
-            updates.rewrite_slot(&pkg.cpv, &pkg.slot),
-        )
-    }
+pub(crate) fn rewrite_dep_expr(updates: &IndexedUpdates, expr: &mut DepExpr<DepAtom>) {
+    updates.rewrite_dep_expr(expr);
 }
 
 /// Builds a `Cpn -> Vec<binpkg_idx>` map keyed by post-`updates` CPN when

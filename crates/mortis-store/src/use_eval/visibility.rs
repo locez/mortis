@@ -271,12 +271,19 @@ impl UseEvaluator {
         pkg: &PkgMeta<'_>,
         enabled_use: &BTreeSet<String>,
     ) -> Result<(), PropertiesMismatch> {
-        if pkg.properties.trim().is_empty() {
+        let raw = pkg.properties.trim();
+        if raw.is_empty() {
             return Ok(());
         }
-        let Ok(active) = eval_token_expr(pkg.properties, enabled_use) else {
+        if self.global_accept_properties.as_slice() == ["*"]
+            && self.package_properties.is_empty()
+            && !raw.contains(['(', ')', '|', '?'])
+        {
+            return Ok(());
+        }
+        let Ok(active) = eval_token_expr(raw, enabled_use) else {
             return Err(PropertiesMismatch {
-                missing_properties: vec![format!("invalid PROPERTIES: {}", pkg.properties.trim())],
+                missing_properties: vec![format!("invalid PROPERTIES: {raw}")],
             });
         };
         if active.is_empty() {
@@ -318,12 +325,19 @@ impl UseEvaluator {
         pkg: &PkgMeta<'_>,
         enabled_use: &BTreeSet<String>,
     ) -> Result<(), RestrictMismatch> {
-        if pkg.restrict.trim().is_empty() {
+        let raw = pkg.restrict.trim();
+        if raw.is_empty() {
             return Ok(());
         }
-        let Ok(active) = eval_token_expr(pkg.restrict, enabled_use) else {
+        if self.global_accept_restrict.as_slice() == ["*"]
+            && self.package_accept_restrict.is_empty()
+            && !raw.contains(['(', ')', '|', '?'])
+        {
+            return Ok(());
+        }
+        let Ok(active) = eval_token_expr(raw, enabled_use) else {
             return Err(RestrictMismatch {
-                missing_restrict: vec![format!("invalid RESTRICT: {}", pkg.restrict.trim())],
+                missing_restrict: vec![format!("invalid RESTRICT: {raw}")],
             });
         };
         if active.is_empty() {

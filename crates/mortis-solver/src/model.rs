@@ -8,9 +8,8 @@ use mortis_pms::{
     Blocker, Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep, UseDep, UseDepKind, VerOp, Version,
     parse_dep_expr,
 };
-use mortis_store::config::RepoUpdates;
 
-use crate::updates::rewrite_dep_expr;
+use crate::updates::{IndexedUpdates, rewrite_dep_expr};
 
 /// Dependency class from PMS/Portage metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -655,7 +654,7 @@ pub(crate) fn deps_changed_vs_ebuild(
     dep_pairs: &[(&str, &str)],
     binpkg_use: &BTreeSet<String>,
     libc_cpns: &HashSet<Cpn>,
-    updates: &RepoUpdates,
+    updates: &IndexedUpdates,
 ) -> bool {
     for &(built_raw, ebuild_raw) in dep_pairs {
         let Ok(mut built_parsed) = parse_dep_expr(built_raw) else {

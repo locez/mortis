@@ -312,7 +312,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     .map(|m| m.eff_use.enabled.clone())
                     .unwrap_or_else(|| vdb.use_enabled.clone());
 
-                let live_sub = self.dynamic_vdb_deps(vdb);
+                let live_sub = self.dynamic_vdb_deps(vdb_idx);
                 let (rdepend, idepend, pdepend, depend, bdepend) = match &live_sub {
                     Some(sub) => (
                         sub.rdepend.as_str(),

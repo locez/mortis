@@ -12,7 +12,7 @@ use resolvo::{DenseIndex, SolvableId};
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, SolvableEntry};
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
-use crate::updates::rewrite_dep_expr;
+use crate::updates::{IndexedUpdates, rewrite_dep_expr};
 
 const MAX_REQUIRED_GRAPH_SLOTS: usize = 8192;
 
@@ -365,7 +365,7 @@ impl PortageProvider<'_> {
                     return;
                 }
                 let vdb = &self.data.vdb.packages[*vdb_idx];
-                let live_sub = self.dynamic_vdb_deps(vdb);
+                let live_sub = self.dynamic_vdb_deps(*vdb_idx);
                 let (rdepend, idepend, pdepend, depend, bdepend) = match &live_sub {
                     Some(sub) => (
                         sub.rdepend.as_str(),
@@ -499,7 +499,7 @@ impl PortageProvider<'_> {
 fn parse_unconditional_atoms_into(
     raw: &str,
     enabled: &BTreeSet<String>,
-    updates: Option<&mortis_store::config::RepoUpdates>,
+    updates: Option<&IndexedUpdates>,
     out: &mut Vec<GroundedAtom>,
 ) {
     if raw.trim().is_empty() {

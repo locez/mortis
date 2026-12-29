@@ -24,7 +24,7 @@ use mortis_store::cache::RepoIndex;
 use mortis_store::config::PortageConfig;
 use mortis_store::packages::BinpkgIndex;
 use mortis_store::use_eval::{EffectiveUse, UseEvaluator};
-use mortis_store::vdb::{VdbIndex, VdbPkg};
+use mortis_store::vdb::VdbIndex;
 use resolvo::{
     Candidates, ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableId, StringId,
     VersionSetId,
@@ -157,6 +157,8 @@ pub(super) struct ProviderState {
     /// for non-deep soft-blocker protection.
     pub(super) vdb_kept_dependents_cache:
         HashMap<usize, Vec<(usize, Vec<crate::model::GroundedExpr>)>>,
+    /// Memoized `--dynamic-deps` live substitutions keyed by `vdb_idx`.
+    pub(super) dynamic_vdb_deps_cache: HashMap<usize, Option<Rc<SubstitutedDeps>>>,
 }
 
 /// Result of Stage A + Stage B resolution (`OrderedPlan` or `ConflictReport` plus timings).
@@ -339,6 +341,7 @@ impl<'a> PortageProvider<'a> {
                 missed_uncached_cpns: BTreeSet::new(),
                 required_graph_slots: None,
                 vdb_kept_dependents_cache: HashMap::new(),
+                dynamic_vdb_deps_cache: HashMap::new(),
             }),
         }
     }
@@ -619,18 +622,30 @@ impl<'a> PortageProvider<'a> {
         )
     }
 
-    /// Lazily substitutes live repository cache dependencies onto `vdb` when
-    /// `--dynamic-deps=y` is enabled, preserving built `:=` sub-slot atoms.
-    pub(crate) fn dynamic_vdb_deps(&self, vdb: &VdbPkg) -> Option<SubstitutedDeps> {
+    /// Lazily substitutes (and memoizes per `vdb_idx`) live repository cache
+    /// dependencies onto `vdb_idx` when `--dynamic-deps=y` is enabled,
+    /// preserving built `:=` sub-slot atoms.
+    pub(crate) fn dynamic_vdb_deps(&self, vdb_idx: usize) -> Option<Rc<SubstitutedDeps>> {
         if !self.request.dynamic_deps {
             return None;
         }
+        if let Some(cached) = self.state.borrow().dynamic_vdb_deps_cache.get(&vdb_idx) {
+            return cached.clone();
+        }
+        let vdb = &self.data.vdb.packages[vdb_idx];
         let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
         let (eff_cpv, _) = self.updates.effective_vdb_cpv_slot(vdb);
-        self.data
+        let computed = self
+            .data
             .repos
             .find(&eff_cpv, vdb_repo)
             .and_then(|live| substitute_live_pkg_deps(vdb, live, self.updates.for_repo(vdb_repo)))
+            .map(Rc::new);
+        self.state
+            .borrow_mut()
+            .dynamic_vdb_deps_cache
+            .insert(vdb_idx, computed.clone());
+        computed
     }
 
     pub(crate) fn binpkgs_enabled(&self) -> bool {

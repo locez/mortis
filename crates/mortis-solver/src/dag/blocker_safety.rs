@@ -128,14 +128,18 @@ pub(super) fn verify_no_kept_vdb_broken(
     uninstall_causes: &HashMap<usize, (String, GroundedAtom)>,
 ) -> Result<(), Box<ConflictReport>> {
     let data = provider.data();
-    let uninstalled_pkgs: Vec<(usize, String, &str)> = uninstall_by_vdb
-        .keys()
-        .map(|&vi| {
+    let uninstalled_pkg_names: Vec<String> = {
+        let mut names = BTreeSet::new();
+        for &vi in uninstall_by_vdb.keys() {
             let p = &data.vdb.packages[vi];
             let (eff_cpv, _) = provider.updates().effective_vdb_cpv_slot(p);
-            (vi, eff_cpv.package, p.cpn.package.as_str())
-        })
-        .collect();
+            names.insert(p.cpn.package.clone());
+            for alias in provider.updates().reverse_move_aliases(&eff_cpv.cpn()) {
+                names.insert(alias.package);
+            }
+        }
+        names.into_iter().collect()
+    };
 
     for (kept_idx, kept) in data.vdb.packages.iter().enumerate() {
         let (eff_kept_cpv, eff_kept_slot) = provider.updates().effective_vdb_cpv_slot(kept);
@@ -144,7 +148,7 @@ pub(super) fn verify_no_kept_vdb_broken(
         {
             continue;
         }
-        let live_sub = provider.dynamic_vdb_deps(kept);
+        let live_sub = provider.dynamic_vdb_deps(kept_idx);
         let (rdepend, idepend, pdepend) = match &live_sub {
             Some(sub) => (
                 sub.rdepend.as_str(),
@@ -159,12 +163,11 @@ pub(super) fn verify_no_kept_vdb_broken(
         };
         let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
         let kept_updates = provider.updates().for_repo(kept_repo);
-        let mentions_any = !kept_updates.is_empty()
-            || uninstalled_pkgs.iter().any(|(_, eff_pkg, raw_pkg)| {
-                [rdepend, idepend, pdepend]
-                    .iter()
-                    .any(|raw| raw.contains(eff_pkg.as_str()) || raw.contains(raw_pkg))
-            });
+        let mentions_any = uninstalled_pkg_names.iter().any(|pkg| {
+            [rdepend, idepend, pdepend]
+                .iter()
+                .any(|raw| raw.contains(pkg.as_str()))
+        });
         if !mentions_any {
             continue;
         }

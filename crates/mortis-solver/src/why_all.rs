@@ -12,7 +12,7 @@ use std::time::Instant;
 use mortis_plan::PlanError;
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Slot, VerOp, parse_dep_expr};
 use mortis_store::cache::{RepoIndex, RepoPkg};
-use mortis_store::config::{PortageConfig, RepoUpdates};
+use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 use serde::Serialize;
@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::model::DepClass;
 use crate::target::{TargetError, format_did_you_mean, one_line_desc, parse_bare_template};
 use crate::updates::{
-    ScopedUpdates, build_effective_vdb_index, rewrite_dep_atom, rewrite_dep_expr,
+    IndexedUpdates, ScopedUpdates, build_effective_vdb_index, rewrite_dep_atom, rewrite_dep_expr,
     vdb_indices_for_effective_cpn,
 };
 
@@ -409,7 +409,7 @@ fn scan_vdb_only_packages(
 
 fn collect_pkg_edges(
     deps: [(DepClass, &str); 5],
-    pkg_updates: &RepoUpdates,
+    pkg_updates: &IndexedUpdates,
     matcher: &TargetMatcher<'_>,
     conds: &mut Vec<String>,
 ) -> Vec<WhyAllEdge> {

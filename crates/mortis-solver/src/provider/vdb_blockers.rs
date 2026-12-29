@@ -7,7 +7,7 @@ use mortis_pms::{Cpn, parse_dep_expr};
 use mortis_store::use_eval::UseEvaluator;
 
 use super::{CandidateMeta, PortageProvider, SolverData, VdbReverseBlocker};
-use crate::depclean_dynamic::substitute_live_pkg_deps;
+use crate::depclean_dynamic::eapi_is_supported;
 use crate::model::{GroundedExpr, ground_dep_expr};
 use crate::updates::{ScopedUpdates, rewrite_dep_expr};
 
@@ -56,8 +56,16 @@ impl PortageProvider<'_> {
         }
         let target_meta = self.cached_vdb_meta(vdb_idx);
         let target_cpn = target_meta.cpv.cpn();
-        let target_raw_pkg = self.data.vdb.packages[vdb_idx].cpn.package.as_str();
-        let target_eff_pkg = target_cpn.package.as_str();
+        let target_aliases: Vec<String> = {
+            let mut names: BTreeSet<String> = self
+                .updates
+                .reverse_move_aliases(&target_cpn)
+                .into_iter()
+                .map(|c| c.package)
+                .collect();
+            names.insert(self.data.vdb.packages[vdb_idx].cpn.package.clone());
+            names.into_iter().collect()
+        };
 
         let mut dependents = Vec::new();
         for (kept_idx, kept) in self.data.vdb.packages.iter().enumerate() {
@@ -68,7 +76,7 @@ impl PortageProvider<'_> {
             if kept_meta.cpv.cpn() == target_cpn && kept_meta.slot.slot == target_meta.slot.slot {
                 continue;
             }
-            let live_sub = self.dynamic_vdb_deps(kept);
+            let live_sub = self.dynamic_vdb_deps(kept_idx);
             let (rdepend, idepend, pdepend) = match &live_sub {
                 Some(sub) => (
                     sub.rdepend.as_str(),
@@ -83,10 +91,11 @@ impl PortageProvider<'_> {
             };
             let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
             let kept_updates = self.updates.for_repo(kept_repo);
-            let mentions = !kept_updates.is_empty()
-                || [rdepend, idepend, pdepend]
+            let mentions = target_aliases.iter().any(|pkg| {
+                [rdepend, idepend, pdepend]
                     .iter()
-                    .any(|raw| raw.contains(target_eff_pkg) || raw.contains(target_raw_pkg));
+                    .any(|raw| raw.contains(pkg.as_str()))
+            });
             if !mentions {
                 continue;
             }
@@ -163,31 +172,32 @@ pub(super) fn collect_vdb_reverse_blockers(
         let vdb_updates = updates.for_repo(vdb_repo);
         let has_vdb_bang =
             vdb.rdepend.contains('!') || vdb.idepend.contains('!') || vdb.pdepend.contains('!');
-        let live_sub = if dynamic_deps {
+        // Fast path: blockers never carry `:=` slot-op bindings, so reading the
+        // live ebuild's runtime dep fields directly avoids full 5-field `DepExpr`
+        // parsing/rewriting in `substitute_live_pkg_deps` across all 1,300+ VDB pkgs.
+        let (rdepend, idepend, pdepend) = if dynamic_deps {
             let (eff_cpv, _) = updates.effective_vdb_cpv_slot(vdb);
-            data.repos
-                .find(&eff_cpv, vdb_repo)
-                .filter(|live| {
-                    has_vdb_bang
-                        || live.rdepend.contains('!')
-                        || live.idepend.contains('!')
-                        || live.pdepend.contains('!')
-                })
-                .and_then(|live| substitute_live_pkg_deps(vdb, live, vdb_updates))
-        } else {
-            None
-        };
-        let (rdepend, idepend, pdepend) = match &live_sub {
-            Some(sub) => (
-                sub.rdepend.as_str(),
-                sub.idepend.as_str(),
-                sub.pdepend.as_str(),
-            ),
-            None => (
+            match data.repos.find(&eff_cpv, vdb_repo) {
+                Some(live) if eapi_is_supported(&vdb.eapi) && eapi_is_supported(&live.eapi) => (
+                    live.rdepend.as_str(),
+                    live.idepend.as_str(),
+                    live.pdepend.as_str(),
+                ),
+                _ if has_vdb_bang => (
+                    vdb.rdepend.as_str(),
+                    vdb.idepend.as_str(),
+                    vdb.pdepend.as_str(),
+                ),
+                _ => continue,
+            }
+        } else if has_vdb_bang {
+            (
                 vdb.rdepend.as_str(),
                 vdb.idepend.as_str(),
                 vdb.pdepend.as_str(),
-            ),
+            )
+        } else {
+            continue;
         };
         if !rdepend.contains('!') && !idepend.contains('!') && !pdepend.contains('!') {
             continue;

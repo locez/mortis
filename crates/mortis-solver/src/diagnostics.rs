@@ -838,6 +838,12 @@ fn diagnose_reverse_constraints(
 
     // 3. Check installed VDB packages that stayed installed and declare a
     //    version upper bound or blocker rejecting `cand_meta`.
+    let cand_pkg_names: Vec<String> = provider
+        .updates()
+        .reverse_move_aliases(&cand_cpn)
+        .into_iter()
+        .map(|c| c.package)
+        .collect();
     for (_, _, owner) in solved_by_slot.values() {
         if !owner.is_vdb {
             continue;
@@ -851,7 +857,7 @@ fn diagnose_reverse_constraints(
         };
         let vdb = &data.vdb.packages[vdb_idx];
         let owner_label = vdb.cpv.to_string();
-        let live_sub = provider.dynamic_vdb_deps(vdb);
+        let live_sub = provider.dynamic_vdb_deps(vdb_idx);
         let (rdepend, idepend, pdepend) = match &live_sub {
             Some(sub) => (
                 sub.rdepend.as_str(),
@@ -867,7 +873,7 @@ fn diagnose_reverse_constraints(
         let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
         let vdb_updates = provider.updates().for_repo(vdb_repo);
         for raw in [rdepend, idepend, pdepend] {
-            if vdb_updates.is_empty() && !raw.contains(&cand_cpn.package) {
+            if !cand_pkg_names.iter().any(|pkg| raw.contains(pkg.as_str())) {
                 continue;
             }
             let Ok(mut expr) = parse_dep_expr(raw) else {
