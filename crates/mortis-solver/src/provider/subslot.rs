@@ -568,7 +568,7 @@ impl PortageProvider<'_> {
                 GroundedExpr::Atom(atom) => {
                     if self.is_tracked_bound_atom(atom, bidxs) && self.has_matching_vdb(atom, false)
                     {
-                        match self.encode_positive_atom(atom) {
+                        match self.encode_positive_atom(atom, false) {
                             Requirement::Single(vs) => {
                                 if !constrains.contains(&vs) {
                                     constrains.push(vs);

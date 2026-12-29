@@ -111,7 +111,11 @@ impl PortageProvider<'_> {
                     if !viable {
                         all_viable = false;
                     }
-                    let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+                    let slots = self.matching_slots_for_cpn(
+                        &atom.cpn,
+                        atom.slot.as_ref(),
+                        self.prefer_installed_slot(false),
+                    );
                     let is_root_target_slot = slots.iter().any(|s| {
                         self.root_target_slots
                             .contains(&(atom.cpn.clone(), s.clone()))
@@ -501,7 +505,11 @@ impl PortageProvider<'_> {
         if let Some(exact) = atom.slot.as_ref().and_then(SlotDep::slot) {
             return Some(exact.to_owned());
         }
-        let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+        let slots = self.matching_slots_for_cpn(
+            &atom.cpn,
+            atom.slot.as_ref(),
+            self.prefer_installed_slot(false),
+        );
         if slots.len() <= 1 {
             return slots.into_iter().next();
         }

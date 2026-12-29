@@ -138,8 +138,8 @@ pub(super) struct ProviderState {
     pub(super) binpkg_meta_cache: HashMap<usize, Rc<CandidateMeta>>,
     /// Known slots per `Cpn` across VDB, Repo, and Binpkg.
     pub(super) known_slots: HashMap<Cpn, Vec<String>>,
-    /// Cached preference-ordered slots per `Cpn` for unslotted `Requirement::Union`.
-    pub(super) ranked_slots_cache: HashMap<Cpn, Vec<String>>,
+    /// Cached preference-ordered slots per `(Cpn, prefer_installed_slot)` for unslotted `Requirement::Union`.
+    pub(super) ranked_slots_cache: HashMap<(Cpn, bool), Vec<String>>,
     /// Best visible candidate's effective subslot per `(Cpn, Slot)` when upgrading.
     pub(super) preferred_subslot_cache: HashMap<(Cpn, String), Option<String>>,
     /// Typed dependencies (`DepClass`, `BranchItem`) recorded during `get_dependencies`
@@ -180,6 +180,8 @@ pub(crate) struct PortageProvider<'a> {
     pub(super) reinstall_target_slots: HashSet<(Cpn, String)>,
     /// `(Cpn, Slot)` pairs in root targets (sets + explicit atoms).
     pub(crate) root_target_slots: HashSet<(Cpn, String)>,
+    /// Positive unslotted/`*` multi-slot root atoms eligible for post-solve tightening.
+    pub(super) root_unslotted_atoms: Vec<GroundedAtom>,
     /// `(Cpn, Slot)` pairs forced by `@preserved-rebuild`.
     pub(super) preserved_slots: HashSet<(Cpn, String)>,
     /// Installed VDB bound sub-slot deps where repos contain another sub-slot.
@@ -318,6 +320,7 @@ impl<'a> PortageProvider<'a> {
             provided_cpvs,
             reinstall_target_slots: HashSet::new(),
             root_target_slots: HashSet::new(),
+            root_unslotted_atoms: Vec::new(),
             preserved_slots: HashSet::new(),
             subslot_bindings,
             vdb_bindings_by_idx,
@@ -497,6 +500,7 @@ impl<'a> PortageProvider<'a> {
             }
         }
 
+        self.root_unslotted_atoms.clear();
         let mut reqs = Vec::new();
         let mut soft_reqs = Vec::new();
         let empty_use = BTreeSet::new();
@@ -507,6 +511,16 @@ impl<'a> PortageProvider<'a> {
             let grounded = GroundedAtom::from_dep_atom(atom, &empty_use);
             if grounded.blocker.is_blocker() {
                 continue;
+            }
+            if grounded.slot.as_ref().and_then(SlotDep::slot).is_none()
+                && self
+                    .state
+                    .borrow()
+                    .known_slots
+                    .get(&grounded.cpn)
+                    .is_some_and(|s| s.len() > 1)
+            {
+                self.root_unslotted_atoms.push(grounded.clone());
             }
             self.encode_root_positive_atom(&grounded, &mut reqs, &mut soft_reqs);
         }

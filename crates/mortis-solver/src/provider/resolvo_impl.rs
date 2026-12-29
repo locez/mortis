@@ -287,7 +287,7 @@ impl DependencyProvider for PortageProvider<'_> {
                                 }
                             } else if !self.is_grounded_provided(atom) {
                                 reqs.push(ConditionalRequirement::from(
-                                    self.encode_positive_atom(atom),
+                                    self.encode_positive_atom(atom, owner_sid.is_none()),
                                 ));
                             }
                         }

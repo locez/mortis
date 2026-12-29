@@ -5,16 +5,28 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use mortis_pms::Cpn;
+use mortis_pms::{Cpn, SlotDep, Version};
 use resolvo::{
-    DenseIndex, NameId, Problem, SolvableId, Solver, UnsolvableOrCancelled, VersionSetId,
+    Condition, ConditionalRequirement, DenseIndex, NameId, Problem, SolvableId, Solver,
+    UnsolvableOrCancelled, VersionSetId,
 };
 
 use super::encode::expand_chosen_branch_item;
-use super::{PortageProvider, SolveOutcome, SolveOutput};
+use super::{CandidateMeta, PortageProvider, SolveOutcome, SolveOutput};
 use crate::intern::{SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom};
 use crate::sets::SetExpansionCache;
+
+/// One tightenable unslotted/`*` multi-slot `Requirement::Union` candidate
+/// whose currently selected slot can be upgraded to a higher-ranked slot.
+struct MultislotUnionTrial {
+    parent_sid: Option<SolvableId>,
+    atom: GroundedAtom,
+    viable_slots: Vec<String>,
+    untried_prefix: Vec<String>,
+    prev_pos: usize,
+    trial_req: ConditionalRequirement,
+}
 
 impl PortageProvider<'_> {
     /// Runs Stage A SAT solve (with VSIDS tightening, speculative-rebuild
@@ -79,62 +91,51 @@ impl PortageProvider<'_> {
                 }
             };
 
-            // Invariant 3: bounded post-solve preference-tightening check against CDCL VSIDS drift.
-            // D-14: mark `gid` exhausted only when tightened to `pos == 0` (or
-            // no progress) or when the trial is UNSAT.
+            // Invariant 3: bounded post-solve preference-tightening against CDCL
+            // VSIDS / decision-order drift (`|| ( )` groups and multi-slot unions)
+            // plus speculative sub-slot rebuild pruning.
+            let mut effective_reqs = reqs.clone();
             let mut solution = initial;
             let mut pinned_constraints: Vec<VersionSetId> = Vec::new();
             let mut tried_groups: HashSet<u32> = HashSet::new();
-            const MAX_TIGHTEN_PASSES: usize = 16;
-            for _ in 0..MAX_TIGHTEN_PASSES {
-                let Some((gid, pin_vs, prev_pos)) = solver
-                    .provider()
-                    .find_tightenable_any_of(&solution, &tried_groups)
-                else {
-                    break;
-                };
-                let mut trial = pinned_constraints.clone();
-                trial.push(pin_vs);
-                if let Ok(better) = solver.solve(
-                    Problem::new()
-                        .requirements(reqs.clone())
-                        .constraints(trial.clone())
-                        .soft_requirements(soft_reqs.clone()),
-                ) {
-                    let new_pos = solver.provider().any_of_chosen_pos(&better, gid);
-                    pinned_constraints = trial;
-                    solution = better;
-                    if new_pos == Some(0) || new_pos.is_none_or(|p| p >= prev_pos) {
-                        tried_groups.insert(gid);
-                    }
-                } else {
-                    tried_groups.insert(gid);
-                }
-            }
 
-            // Re-solve with unnecessary speculative sub-slot rebuilds pinned back to VDB
-            // so transitive BDEPEND/DEPEND pulled solely by the reverted Ebuild are pruned!
-            const MAX_SPECULATIVE_REVERT_PASSES: usize = 4;
-            for _ in 0..MAX_SPECULATIVE_REVERT_PASSES {
-                let revert_pins = solver
-                    .provider()
-                    .find_unneeded_speculative_rebuild_pins(&solution);
-                if revert_pins.is_empty() {
-                    break;
-                }
-                let mut trial = pinned_constraints.clone();
-                trial.extend(revert_pins);
-                if let Ok(pruned) = solver.solve(
-                    Problem::new()
-                        .requirements(reqs.clone())
-                        .constraints(trial.clone())
-                        .soft_requirements(soft_reqs.clone()),
-                ) {
-                    pinned_constraints = trial;
-                    solution = pruned;
-                } else {
-                    break;
-                }
+            tighten_any_of(
+                &mut solver,
+                &effective_reqs,
+                &soft_reqs,
+                &mut pinned_constraints,
+                &mut tried_groups,
+                &mut solution,
+            );
+            prune_speculative_rebuilds(
+                &mut solver,
+                &effective_reqs,
+                &soft_reqs,
+                &mut pinned_constraints,
+                &mut solution,
+            );
+            if tighten_multislot_unions(
+                &mut solver,
+                &mut effective_reqs,
+                &soft_reqs,
+                &pinned_constraints,
+                &mut solution,
+            ) {
+                tighten_any_of(
+                    &mut solver,
+                    &effective_reqs,
+                    &soft_reqs,
+                    &mut pinned_constraints,
+                    &mut tried_groups,
+                    &mut solution,
+                );
+                prune_speculative_rebuilds(
+                    &mut solver,
+                    &effective_reqs,
+                    &soft_reqs,
+                    &mut pinned_constraints,
+                    &mut solution,
+                );
             }
 
             // Portage `complete_if_new_ver` / `complete_if_new_use` / `--complete-graph`
@@ -227,6 +228,213 @@ impl PortageProvider<'_> {
             }
         }
         None
+    }
+
+    /// Finds one unslotted/`*` positive multi-slot atom in `solution` (root or
+    /// selected solvable dependency) whose `Requirement::Union` was satisfied
+    /// only by a lower-ranked slot (e.g. pre-decided `automake:1.19`) even
+    /// though a higher-ranked viable slot (e.g. `automake:1.20`) is available
+    /// under Portage `_want_update_pkg` (`depgraph.py:8203-8213, 8525`).
+    fn find_tightenable_multislot_union(
+        &self,
+        solution: &[SolvableId],
+        tried_slots: &HashSet<(GroundedAtom, String)>,
+    ) -> Option<MultislotUnionTrial> {
+        let tighten_root = self.request.update || self.request.empty_tree;
+        let tighten_dep = self.request.empty_tree || (self.request.update && self.request.deep);
+        if !tighten_root && !tighten_dep {
+            return None;
+        }
+
+        let mut chosen_branch: HashMap<u32, SolvableId> = HashMap::new();
+        let mut selected_by_cpn: HashMap<Cpn, Vec<(String, Rc<CandidateMeta>)>> = HashMap::new();
+        {
+            let st = self.state.borrow();
+            for &sid in solution {
+                match st.arena.solvables[sid.to_index()] {
+                    SolvableEntry::AnyOfBranch { group_id, .. } => {
+                        chosen_branch.insert(group_id, sid);
+                    }
+                    _ => {
+                        if let Some(m) = st.meta.get(&sid) {
+                            selected_by_cpn
+                                .entry(m.cpv.cpn())
+                                .or_default()
+                                .push((m.slot.slot.clone(), Rc::clone(m)));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut candidates: Vec<(Option<SolvableId>, GroundedAtom)> = Vec::new();
+        let mut seen: HashSet<(bool, GroundedAtom)> = HashSet::new();
+        if tighten_root {
+            for atom in &self.root_unslotted_atoms {
+                if seen.insert((true, atom.clone())) {
+                    candidates.push((None, atom.clone()));
+                }
+            }
+        }
+        if tighten_dep {
+            let st = self.state.borrow();
+            let mut flat = Vec::new();
+            for &sid in solution {
+                if matches!(
+                    st.arena.solvables[sid.to_index()],
+                    SolvableEntry::AnyOfBranch { .. }
+                ) {
+                    continue;
+                }
+                let Some(typed) = st.solvable_typed_deps.get(&sid) else {
+                    continue;
+                };
+                flat.clear();
+                for (class, item) in typed {
+                    expand_chosen_branch_item(&st.arena, &chosen_branch, *class, item, &mut flat);
+                }
+                for (_, atom) in flat.drain(..) {
+                    if atom.blocker.is_blocker()
+                        || atom.slot.as_ref().and_then(SlotDep::slot).is_some()
+                        || self.is_grounded_provided(&atom)
+                        || !st
+                            .known_slots
+                            .get(&atom.cpn)
+                            .is_some_and(|slots| slots.len() > 1)
+                    {
+                        continue;
+                    }
+                    if seen.insert((false, atom.clone())) {
+                        candidates.push((Some(sid), atom));
+                    }
+                }
+            }
+        }
+
+        for (parent_sid, atom) in candidates {
+            let is_root = parent_sid.is_none();
+            if !is_root && self.highest_matching_vdb_excluded_slot(&atom).is_some() {
+                continue;
+            }
+            let viable_slots = self.viable_slots_for_multislot_atom(&atom, is_root);
+            if viable_slots.len() <= 1 {
+                continue;
+            }
+            let Some(cur_pos) = best_matching_slot_pos(&selected_by_cpn, &atom, &viable_slots)
+            else {
+                continue;
+            };
+            if cur_pos == 0 {
+                continue;
+            }
+            let untried_prefix: Vec<String> = viable_slots[..cur_pos]
+                .iter()
+                .filter(|s| !tried_slots.contains(&(atom.clone(), (*s).clone())))
+                .cloned()
+                .collect();
+            if untried_prefix.is_empty() {
+                continue;
+            }
+            let trial_req = self.build_multislot_trial_req(parent_sid, &atom, &untried_prefix);
+            return Some(MultislotUnionTrial {
+                parent_sid,
+                atom,
+                viable_slots,
+                untried_prefix,
+                prev_pos: cur_pos,
+                trial_req,
+            });
+        }
+        None
+    }
+
+    /// Ranks slots with at least one viable non-excluded candidate matching
+    /// `atom` by `--changed-slot` target priority, highest matching candidate
+    /// version DESC (keeping newer installed VDB slots above older binpkgs),
+    /// and slot name DESC.
+    fn viable_slots_for_multislot_atom(&self, atom: &GroundedAtom, is_root: bool) -> Vec<String> {
+        let mut changed_targets: HashSet<String> = HashSet::new();
+        if self.request.changed_slot {
+            // Inspect canonical VDB slots BEFORE `effective_slots_for_atom`
+            // drops superseded old slots so `--changed-slot` targets retain
+            // priority matching `matching_slots_for_cpn`.
+            let vdb_slots: Vec<String> = self
+                .vdb_indices_for_cpn(&atom.cpn)
+                .iter()
+                .map(|&vi| self.cached_vdb_meta(vi).slot.slot.clone())
+                .collect();
+            for s in vdb_slots {
+                if let Some(vi) = self.canonical_vdb_idx_for_slot(&atom.cpn, &s)
+                    && let Some(new_slot) = self.changed_main_slot_for_vdb(vi)
+                {
+                    changed_targets.insert(new_slot);
+                }
+            }
+        }
+
+        let slots = self.effective_slots_for_atom(atom, is_root);
+        let mut ranked: Vec<(bool, Version, String)> = Vec::new();
+        for s in slots {
+            let best_non_vdb = self
+                .visible_repo_candidates(&atom.cpn, Some(&s))
+                .chain(self.visible_binpkg_candidates(&atom.cpn, Some(&s)))
+                .filter(|(_, m)| m.matches_atom(atom))
+                .map(|(_, m)| m.cpv.version.clone())
+                .max();
+            let vdb_ver = self
+                .canonical_vdb_idx_for_slot(&atom.cpn, &s)
+                .filter(|&vi| !self.is_vdb_force_rebuilt(vi))
+                .map(|vi| self.cached_vdb_meta(vi))
+                .filter(|vm| vm.matches_atom(atom))
+                .map(|vm| vm.cpv.version.clone());
+            let Some(best_ver) = best_non_vdb.into_iter().chain(vdb_ver).max() else {
+                continue;
+            };
+            ranked.push((changed_targets.contains(&s), best_ver, s));
+        }
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        ranked.into_iter().map(|(_, _, s)| s).collect()
+    }
+
+    fn build_multislot_trial_req(
+        &self,
+        parent_sid: Option<SolvableId>,
+        atom: &GroundedAtom,
+        slots: &[String],
+    ) -> ConditionalRequirement {
+        let req = self.intern_atom_slots_req(atom, slots);
+        match parent_sid {
+            None => ConditionalRequirement::from(req),
+            Some(psid) => {
+                let mut st = self.state.borrow_mut();
+                let parent_name = st.arena.solvables[psid.to_index()].name();
+                let cond_vs = st.arena.intern_vs(VersionSetKey::PinBranches {
+                    name: parent_name,
+                    allowed: vec![psid],
+                });
+                let cond_id = st.arena.intern_condition(Condition::Requirement(cond_vs));
+                req.with_condition(cond_id)
+            }
+        }
+    }
+
+    fn solution_best_slot_pos(
+        &self,
+        solution: &[SolvableId],
+        atom: &GroundedAtom,
+        viable_slots: &[String],
+    ) -> Option<usize> {
+        let st = self.state.borrow();
+        solution
+            .iter()
+            .filter_map(|sid| st.meta.get(sid))
+            .filter(|m| m.cpv.cpn() == atom.cpn && m.matches_atom(atom))
+            .filter_map(|m| viable_slots.iter().position(|s| s == &m.slot.slot))
+            .min()
     }
 
     fn any_of_chosen_pos(&self, solution: &[SolvableId], gid: u32) -> Option<usize> {
@@ -393,4 +601,145 @@ impl PortageProvider<'_> {
             warnings: st.warnings.clone(),
         }
     }
+}
+
+fn best_matching_slot_pos(
+    selected_by_cpn: &HashMap<Cpn, Vec<(String, Rc<CandidateMeta>)>>,
+    atom: &GroundedAtom,
+    viable_slots: &[String],
+) -> Option<usize> {
+    let selected = selected_by_cpn.get(&atom.cpn)?;
+    selected
+        .iter()
+        .filter(|(_, m)| m.matches_atom(atom))
+        .filter_map(|(slot, _)| viable_slots.iter().position(|s| s == slot))
+        .min()
+}
+
+fn tighten_any_of(
+    solver: &mut Solver<PortageProvider<'_>>,
+    reqs: &[ConditionalRequirement],
+    soft_reqs: &[SolvableId],
+    pinned_constraints: &mut Vec<VersionSetId>,
+    tried_groups: &mut HashSet<u32>,
+    solution: &mut Vec<SolvableId>,
+) {
+    // D-14: mark `gid` exhausted only when tightened to `pos == 0` (or
+    // no progress) or when the trial is UNSAT.
+    const MAX_TIGHTEN_PASSES: usize = 16;
+    for _ in 0..MAX_TIGHTEN_PASSES {
+        let Some((gid, pin_vs, prev_pos)) = solver
+            .provider()
+            .find_tightenable_any_of(solution, tried_groups)
+        else {
+            break;
+        };
+        let mut trial = pinned_constraints.clone();
+        trial.push(pin_vs);
+        if let Ok(better) = solver.solve(
+            Problem::new()
+                .requirements(reqs.to_vec())
+                .constraints(trial.clone())
+                .soft_requirements(soft_reqs.to_vec()),
+        ) {
+            let new_pos = solver.provider().any_of_chosen_pos(&better, gid);
+            *pinned_constraints = trial;
+            *solution = better;
+            if new_pos == Some(0) || new_pos.is_none_or(|p| p >= prev_pos) {
+                tried_groups.insert(gid);
+            }
+        } else {
+            tried_groups.insert(gid);
+        }
+    }
+}
+
+fn prune_speculative_rebuilds(
+    solver: &mut Solver<PortageProvider<'_>>,
+    reqs: &[ConditionalRequirement],
+    soft_reqs: &[SolvableId],
+    pinned_constraints: &mut Vec<VersionSetId>,
+    solution: &mut Vec<SolvableId>,
+) {
+    // Re-solve with unnecessary speculative sub-slot rebuilds pinned back to VDB
+    // so transitive BDEPEND/DEPEND pulled solely by the reverted Ebuild are pruned.
+    const MAX_SPECULATIVE_REVERT_PASSES: usize = 4;
+    for _ in 0..MAX_SPECULATIVE_REVERT_PASSES {
+        let revert_pins = solver
+            .provider()
+            .find_unneeded_speculative_rebuild_pins(solution);
+        if revert_pins.is_empty() {
+            break;
+        }
+        let mut trial = pinned_constraints.clone();
+        trial.extend(revert_pins);
+        if let Ok(pruned) = solver.solve(
+            Problem::new()
+                .requirements(reqs.to_vec())
+                .constraints(trial.clone())
+                .soft_requirements(soft_reqs.to_vec()),
+        ) {
+            *pinned_constraints = trial;
+            *solution = pruned;
+        } else {
+            break;
+        }
+    }
+}
+
+fn tighten_multislot_unions(
+    solver: &mut Solver<PortageProvider<'_>>,
+    effective_reqs: &mut Vec<ConditionalRequirement>,
+    soft_reqs: &[SolvableId],
+    pinned_constraints: &[VersionSetId],
+    solution: &mut Vec<SolvableId>,
+) -> bool {
+    const MAX_UNION_TIGHTEN_PASSES: usize = 16;
+    let mut tried_slots: HashSet<(GroundedAtom, String)> = HashSet::new();
+    let mut changed = false;
+
+    for _ in 0..MAX_UNION_TIGHTEN_PASSES {
+        let Some(trial_spec) = solver
+            .provider()
+            .find_tightenable_multislot_union(solution, &tried_slots)
+        else {
+            break;
+        };
+        let mut trial_reqs = effective_reqs.clone();
+        trial_reqs.push(trial_spec.trial_req);
+        let accepted = match solver.solve(
+            Problem::new()
+                .requirements(trial_reqs.clone())
+                .constraints(pinned_constraints.to_vec())
+                .soft_requirements(soft_reqs.to_vec()),
+        ) {
+            Ok(better) => {
+                // Reject trials where CDCL evaded the parent condition by
+                // dropping or downgrading `parent_sid` instead of upgrading the slot.
+                let parent_kept = trial_spec
+                    .parent_sid
+                    .is_none_or(|psid| better.contains(&psid));
+                let new_pos = solver.provider().solution_best_slot_pos(
+                    &better,
+                    &trial_spec.atom,
+                    &trial_spec.viable_slots,
+                );
+                if parent_kept && new_pos.is_some_and(|p| p < trial_spec.prev_pos) {
+                    *effective_reqs = trial_reqs;
+                    *solution = better;
+                    changed = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !accepted {
+            for s in trial_spec.untried_prefix {
+                tried_slots.insert((trial_spec.atom.clone(), s));
+            }
+        }
+    }
+    changed
 }

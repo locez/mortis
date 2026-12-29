@@ -35,7 +35,11 @@ impl PortageProvider<'_> {
     /// if none exist), preventing versioned unslotted targets like
     /// `=sys-devel/gcc-14.2` from marking unrelated installed slots.
     pub(super) fn matching_slots_for_atom(&self, atom: &DepAtom) -> Vec<String> {
-        let all = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+        let all = self.matching_slots_for_cpn(
+            &atom.cpn,
+            atom.slot.as_ref(),
+            self.prefer_installed_slot(true),
+        );
         if atom.slot.as_ref().and_then(SlotDep::slot).is_some()
             || (atom.op.is_none() && atom.repo.is_none())
         {
@@ -78,16 +82,31 @@ impl PortageProvider<'_> {
         std::mem::take(&mut self.state.borrow_mut().missed_uncached_cpns)
     }
 
+    /// Whether unslotted/`*` slot ranking prefers already-installed slots over
+    /// uninstalled higher-version slots (matching Portage `_want_update_pkg`).
+    pub(super) fn prefer_installed_slot(&self, is_root: bool) -> bool {
+        if self.request.empty_tree {
+            return false;
+        }
+        if is_root {
+            !self.request.update
+        } else {
+            !(self.request.update && self.request.deep)
+        }
+    }
+
     pub(super) fn matching_slots_for_cpn(
         &self,
         cpn: &Cpn,
         slot_dep: Option<&SlotDep>,
+        prefer_installed_slot: bool,
     ) -> Vec<String> {
         self.record_missed_uncached(cpn);
         if let Some(exact_slot) = slot_dep.and_then(SlotDep::slot) {
             return vec![exact_slot.to_owned()];
         }
-        if let Some(cached) = self.state.borrow().ranked_slots_cache.get(cpn) {
+        let cache_key = (cpn.clone(), prefer_installed_slot);
+        if let Some(cached) = self.state.borrow().ranked_slots_cache.get(&cache_key) {
             return cached.clone();
         }
         let slots = self
@@ -168,7 +187,6 @@ impl PortageProvider<'_> {
                 }
             })
             .collect();
-        let prefer_installed_slot = !self.request.update && !self.request.empty_tree;
         ranked.sort_by(|a, b| {
             a.is_superseded
                 .cmp(&b.is_superseded)
@@ -189,7 +207,7 @@ impl PortageProvider<'_> {
         self.state
             .borrow_mut()
             .ranked_slots_cache
-            .insert(cpn.clone(), ordered.clone());
+            .insert(cache_key, ordered.clone());
         ordered
     }
 
@@ -212,7 +230,11 @@ impl PortageProvider<'_> {
             || self.request.changed_slot
             || self.request.changed_deps;
         if multi_slot_mode && atom.slot.as_ref().and_then(SlotDep::slot).is_none() {
-            let ranked = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+            let ranked = self.matching_slots_for_cpn(
+                &atom.cpn,
+                atom.slot.as_ref(),
+                self.prefer_installed_slot(true),
+            );
             let mut target_slots: Vec<String> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             let mut remapped_any = false;
@@ -268,7 +290,7 @@ impl PortageProvider<'_> {
             if needs_installed_soft_reqs {
                 // Hard requirement: at least one matching slot (ranked with
                 // newest visible slot first under `-u`, e.g. `gcc:15`).
-                let hard_req = self.encode_positive_atom(atom);
+                let hard_req = self.encode_positive_atom(atom, true);
                 reqs.push(ConditionalRequirement::from(hard_req));
 
                 // Soft requirements: upgrade/rebuild every unblocked installed
@@ -291,12 +313,39 @@ impl PortageProvider<'_> {
             }
         }
 
-        let req = self.encode_positive_atom(atom);
+        let req = self.encode_positive_atom(atom, true);
         reqs.push(ConditionalRequirement::from(req));
     }
 
-    pub(super) fn encode_positive_atom(&self, atom: &GroundedAtom) -> Requirement {
-        let mut slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+    /// If the highest-version installed VDB package matching `atom` is exempt
+    /// via `--exclude`, returns its slot (Portage `_want_update_pkg == False`
+    /// keeps that installed slot for non-root dependencies).
+    pub(super) fn highest_matching_vdb_excluded_slot(&self, atom: &GroundedAtom) -> Option<String> {
+        let (vi, meta) = self
+            .vdb_indices_for_cpn(&atom.cpn)
+            .iter()
+            .copied()
+            .filter_map(|vi| {
+                let m = self.cached_vdb_meta(vi);
+                m.matches_atom(atom).then_some((vi, m))
+            })
+            .max_by(|a, b| a.1.cpv.version.cmp(&b.1.cpv.version))?;
+        self.is_vdb_cli_excluded(vi).then(|| meta.slot.slot.clone())
+    }
+
+    /// Returns preference-ordered candidate slots for positive `atom` after
+    /// applying `--changed-slot` supersession pruning and non-root `--exclude`
+    /// installed-VDB preservation.
+    pub(super) fn effective_slots_for_atom(
+        &self,
+        atom: &GroundedAtom,
+        is_root: bool,
+    ) -> Vec<String> {
+        let mut slots = self.matching_slots_for_cpn(
+            &atom.cpn,
+            atom.slot.as_ref(),
+            self.prefer_installed_slot(is_root),
+        );
         if self.request.changed_slot && atom.slot.as_ref().and_then(SlotDep::slot).is_none() {
             let mut drop_slots: HashSet<String> = HashSet::new();
             for s in &slots {
@@ -318,11 +367,26 @@ impl PortageProvider<'_> {
                 slots.retain(|s| !drop_slots.contains(s));
             }
         }
+        if !is_root
+            && slots.len() > 1
+            && let Some(excl_slot) = self.highest_matching_vdb_excluded_slot(atom)
+            && let Some(pos) = slots.iter().position(|s| s == &excl_slot)
+            && pos > 0
+        {
+            let s = slots.remove(pos);
+            slots.insert(0, s);
+        }
+        slots
+    }
+
+    pub(super) fn intern_atom_slots_req(
+        &self,
+        atom: &GroundedAtom,
+        slots: &[String],
+    ) -> Requirement {
         let mut st = self.state.borrow_mut();
         if slots.len() == 1 {
-            let name = st
-                .arena
-                .intern_pkg_slot(atom.cpn.clone(), slots.into_iter().next().unwrap());
+            let name = st.arena.intern_pkg_slot(atom.cpn.clone(), slots[0].clone());
             let vs = st.arena.intern_vs(VersionSetKey::Atom {
                 name,
                 atom: atom.clone(),
@@ -330,9 +394,9 @@ impl PortageProvider<'_> {
             Requirement::Single(vs)
         } else {
             let sets: Vec<VersionSetId> = slots
-                .into_iter()
+                .iter()
                 .map(|s| {
-                    let name = st.arena.intern_pkg_slot(atom.cpn.clone(), s);
+                    let name = st.arena.intern_pkg_slot(atom.cpn.clone(), s.clone());
                     st.arena.intern_vs(VersionSetKey::Atom {
                         name,
                         atom: atom.clone(),
@@ -343,13 +407,18 @@ impl PortageProvider<'_> {
         }
     }
 
+    pub(super) fn encode_positive_atom(&self, atom: &GroundedAtom, is_root: bool) -> Requirement {
+        let slots = self.effective_slots_for_atom(atom, is_root);
+        self.intern_atom_slots_req(atom, &slots)
+    }
+
     pub(super) fn encode_blocker_atom(
         &self,
         atom: &GroundedAtom,
         owner_sid: SolvableId,
         owner_meta: Option<&CandidateMeta>,
     ) -> Vec<VersionSetId> {
-        let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
+        let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref(), false);
         let mut st = self.state.borrow_mut();
         let mut out = Vec::with_capacity(slots.len());
         for s in slots {
@@ -508,7 +577,7 @@ impl PortageProvider<'_> {
                         );
                     } else if !self.is_grounded_provided(atom) {
                         reqs.push(ConditionalRequirement::from(
-                            self.encode_positive_atom(atom),
+                            self.encode_positive_atom(atom, false),
                         ));
                     }
                 }
