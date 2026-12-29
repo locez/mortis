@@ -8,11 +8,14 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-/// Linux `MAXSYMLINKS` upper bound for confined symlink traversal.
-const MAX_SYMLINK_HOPS: usize = 40;
+use crate::MergeError;
+
+/// Linux `MAXSYMLINK` (`MAXSYMLINKS`) upper bound for confined symlink traversal.
+pub(crate) const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Merged-usr parent directory + filename identity key.
 pub(crate) type ParentKey = (u64, u64, OsString);
@@ -68,31 +71,58 @@ pub(crate) fn normalize_rel_path(raw: &str) -> String {
 /// are expanded iteratively:
 /// - Absolute symlink targets reset resolution to `root` (never host `/`).
 /// - `..` components clamp at `root` (never escaping above `root`).
-/// - Symlink loops stop cleanly after [`MAX_SYMLINK_HOPS`] hops.
+/// - Exceeding [`MAX_SYMLINK_HOPS`] when encountering another symlink fails
+///   closed with `ELOOP` (never pushing an unexpanded symlink onto the path).
 /// - Non-existent trailing components are preserved lexically inside `root`.
-pub(crate) fn resolve_in_root_rel(root: &Path, rel: &str, follow_final: bool) -> PathBuf {
+pub(crate) fn resolve_in_root_rel(
+    root: &Path,
+    rel: &str,
+    follow_final: bool,
+) -> Result<PathBuf, MergeError> {
     let root_norm = normalize_lexical(root);
     let mut pending = VecDeque::new();
     push_path_components_back(&mut pending, Path::new(rel));
-    resolve_pending(&root_norm, pending, follow_final)
+    let mut hops = 0usize;
+    resolve_pending(&root_norm, pending, follow_final, &mut hops)
 }
 
 /// Resolves `path` strictly inside `root` when `path` is under `root` (or
-/// relative). If `path` is an absolute path outside `root`, returns its
-/// lexical normalization unchanged without following symlinks.
-pub(crate) fn resolve_in_root_path(root: &Path, path: &Path, follow_final: bool) -> PathBuf {
+/// relative). Absolute paths outside `root` fail closed with `PermissionDenied`.
+pub(crate) fn resolve_in_root_path(
+    root: &Path,
+    path: &Path,
+    follow_final: bool,
+) -> Result<PathBuf, MergeError> {
+    let mut hops = 0usize;
+    resolve_in_root_path_budget(root, path, follow_final, &mut hops)
+}
+
+/// Like [`resolve_in_root_path`], sharing a caller-owned symlink hop counter so
+/// multi-segment directory walks enforce one combined [`MAX_SYMLINK_HOPS`] budget.
+pub(crate) fn resolve_in_root_path_budget(
+    root: &Path,
+    path: &Path,
+    follow_final: bool,
+    hops: &mut usize,
+) -> Result<PathBuf, MergeError> {
     let root_norm = normalize_lexical(root);
     let path_norm = normalize_lexical(path);
     if let Ok(rel) = path_norm.strip_prefix(&root_norm) {
         let mut pending = VecDeque::new();
         push_path_components_back(&mut pending, rel);
-        resolve_pending(&root_norm, pending, follow_final)
+        resolve_pending(&root_norm, pending, follow_final, hops)
     } else if !path.is_absolute() {
         let mut pending = VecDeque::new();
         push_path_components_back(&mut pending, path);
-        resolve_pending(&root_norm, pending, follow_final)
+        resolve_pending(&root_norm, pending, follow_final, hops)
     } else {
-        path_norm
+        Err(MergeError::Io {
+            path: path_norm,
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path escapes root '{}'", root_norm.display()),
+            ),
+        })
     }
 }
 
@@ -100,7 +130,7 @@ pub(crate) fn resolve_in_root_path(root: &Path, path: &Path, follow_final: bool)
 /// root-relative path without allowing symlinks inside `root` to escape onto
 /// the host filesystem.
 pub(crate) fn parent_key_in_root(root: &Path, rel: &str) -> Option<ParentKey> {
-    let resolved = resolve_in_root_rel(root, rel, false);
+    let resolved = resolve_in_root_rel(root, rel, false).ok()?;
     let root_norm = normalize_lexical(root);
     if resolved == root_norm {
         return None;
@@ -232,6 +262,37 @@ pub(crate) fn is_shared_lib_path(path: &str) -> bool {
     name.ends_with(".so") || name.contains(".so.")
 }
 
+/// Returns true when `eprefix` is non-empty and `path` equals `eprefix` or is
+/// an ancestor directory above `eprefix` (Portage never records or unmerges the
+/// prefix offset directories themselves in VDB `CONTENTS`, `vartree.py:2969`).
+pub(crate) fn is_eprefix_or_ancestor(path: &str, eprefix: &str) -> bool {
+    let ep = eprefix.trim_matches('/');
+    if ep.is_empty() {
+        return false;
+    }
+    let norm = normalize_rel_path(path);
+    let rel = norm.trim_start_matches('/');
+    rel.is_empty()
+        || rel == ep
+        || ep
+            .strip_prefix(rel)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn symlink_target_exists(root_norm: &Path, dest: &Path, target: &Path) -> bool {
+    let resolved = if target.is_absolute() {
+        resolve_in_root_rel(root_norm, &target.to_string_lossy(), false)
+    } else {
+        let base_rel = dest
+            .parent()
+            .and_then(|p| p.strip_prefix(root_norm).ok())
+            .unwrap_or(Path::new(""));
+        let joined = base_rel.join(target);
+        resolve_in_root_rel(root_norm, &joined.to_string_lossy(), false)
+    };
+    resolved.is_ok_and(|p| fs::symlink_metadata(p).is_ok())
+}
+
 #[derive(Debug, Clone)]
 enum PendingComp {
     Parent,
@@ -266,9 +327,9 @@ fn resolve_pending(
     root_norm: &Path,
     mut pending: VecDeque<PendingComp>,
     follow_final: bool,
-) -> PathBuf {
+    hops: &mut usize,
+) -> Result<PathBuf, MergeError> {
     let mut stack: Vec<OsString> = Vec::new();
-    let mut hops = 0usize;
 
     while let Some(comp) = pending.pop_front() {
         match comp {
@@ -277,18 +338,36 @@ fn resolve_pending(
             }
             PendingComp::Normal(seg) => {
                 let should_follow = follow_final || !pending.is_empty();
-                if should_follow && hops < MAX_SYMLINK_HOPS {
+                if should_follow {
                     let cand = join_stack(root_norm, &stack, Some(&seg));
-                    if let Ok(meta) = fs::symlink_metadata(&cand)
-                        && meta.file_type().is_symlink()
-                        && let Ok(target) = fs::read_link(&cand)
-                    {
-                        hops += 1;
-                        if target.is_absolute() {
-                            stack.clear();
+                    match fs::symlink_metadata(&cand) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            if *hops >= MAX_SYMLINK_HOPS {
+                                return Err(MergeError::Io {
+                                    path: cand,
+                                    source: io::Error::from_raw_os_error(libc::ELOOP),
+                                });
+                            }
+                            let target = fs::read_link(&cand).map_err(|source| MergeError::Io {
+                                path: cand.clone(),
+                                source,
+                            })?;
+                            *hops += 1;
+                            if target.is_absolute() {
+                                stack.clear();
+                            }
+                            push_path_components_front(&mut pending, &target);
+                            continue;
                         }
-                        push_path_components_front(&mut pending, &target);
-                        continue;
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(source) => {
+                            return Err(MergeError::Io { path: cand, source });
+                        }
                     }
                 }
                 stack.push(seg);
@@ -296,7 +375,7 @@ fn resolve_pending(
         }
     }
 
-    join_stack(root_norm, &stack, None)
+    Ok(join_stack(root_norm, &stack, None))
 }
 
 fn join_stack(root_norm: &Path, stack: &[OsString], extra: Option<&OsString>) -> PathBuf {
@@ -341,27 +420,27 @@ mod tests {
         symlink("../../../etc/passwd", root.join("var/escape")).unwrap();
 
         assert_eq!(
-            resolve_in_root_rel(&root, "/var/run/daemon.pid", false),
+            resolve_in_root_rel(&root, "/var/run/daemon.pid", false).unwrap(),
             root.join("run/daemon.pid")
         );
         assert_eq!(
-            resolve_in_root_rel(&root, "/bin/sh", false),
+            resolve_in_root_rel(&root, "/bin/sh", false).unwrap(),
             root.join("usr/bin/sh")
         );
         assert_eq!(
-            resolve_in_root_rel(&root, "/mtab", false),
+            resolve_in_root_rel(&root, "/mtab", false).unwrap(),
             root.join("mtab")
         );
         assert_eq!(
-            resolve_in_root_rel(&root, "/mtab", true),
+            resolve_in_root_rel(&root, "/mtab", true).unwrap(),
             root.join("proc/self/mounts")
         );
         assert_eq!(
-            resolve_in_root_rel(&root, "/var/escape", true),
+            resolve_in_root_rel(&root, "/var/escape", true).unwrap(),
             root.join("etc/passwd")
         );
         assert_eq!(
-            resolve_in_root_rel(&root, "/../../etc/shadow", false),
+            resolve_in_root_rel(&root, "/../../etc/shadow", false).unwrap(),
             root.join("etc/shadow")
         );
 
@@ -369,13 +448,40 @@ mod tests {
     }
 
     #[test]
-    fn symlink_loops_terminate_cleanly_inside_root() {
+    fn symlink_loops_and_40_hop_overflow_fail_closed_with_eloop() {
         let root = mk_tmp("loop");
         symlink("/b", root.join("a")).unwrap();
         symlink("/a", root.join("b")).unwrap();
 
-        let res = resolve_in_root_rel(&root, "/a/file", false);
-        assert!(res.starts_with(&root), "escaped root: {}", res.display());
+        let err = resolve_in_root_rel(&root, "/a/file", false).unwrap_err();
+        assert!(
+            matches!(&err, MergeError::Io { source, .. } if source.raw_os_error() == Some(libc::ELOOP)),
+            "expected ELOOP on symlink cycle, got {err:?}"
+        );
+
+        // Exact M-01 40-hop chain: d0 -> d1 -> ... -> d39 -> real_dir, real_dir/escape -> /outside.
+        fs::create_dir_all(root.join("real_dir")).unwrap();
+        for i in 0..MAX_SYMLINK_HOPS {
+            let target = if i + 1 == MAX_SYMLINK_HOPS {
+                "real_dir".to_owned()
+            } else {
+                format!("d{}", i + 1)
+            };
+            symlink(&target, root.join(format!("d{i}"))).unwrap();
+        }
+        symlink("/outside", root.join("real_dir/escape")).unwrap();
+
+        // 40 hops alone (no further symlink) resolves cleanly inside root.
+        assert_eq!(
+            resolve_in_root_rel(&root, "/d0/file", false).unwrap(),
+            root.join("real_dir/file")
+        );
+        // 41st hop (`escape`) MUST fail closed with ELOOP (never leave unexpanded symlink).
+        let err41 = resolve_in_root_rel(&root, "/d0/escape/pwn", false).unwrap_err();
+        assert!(
+            matches!(&err41, MergeError::Io { source, .. } if source.raw_os_error() == Some(libc::ELOOP)),
+            "expected ELOOP on 41st symlink hop, got {err41:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

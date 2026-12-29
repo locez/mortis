@@ -57,8 +57,9 @@ pub(crate) fn prune_unused_preserved(
     let mut candidate_dirs: HashSet<String> = HashSet::new();
     for (owner_cpv, paths) in unused {
         for rel in &paths {
-            let live = resolve_in_root_rel(&root_norm, rel, false);
-            if fs::symlink_metadata(&live).is_ok_and(|m| !m.file_type().is_dir()) {
+            if let Ok(live) = resolve_in_root_rel(&root_norm, rel, false)
+                && fs::symlink_metadata(&live).is_ok_and(|m| !m.file_type().is_dir())
+            {
                 let _ = fs::remove_file(&live);
             }
             let norm = normalize_rel_path(rel);
@@ -91,7 +92,9 @@ pub(crate) fn prune_unused_preserved(
             if is_eprefix_or_ancestor(&dir_rel, &eprefix) {
                 continue;
             }
-            let live = resolve_in_root_rel(&root_norm, &dir_rel, false);
+            let Ok(live) = resolve_in_root_rel(&root_norm, &dir_rel, false) else {
+                continue;
+            };
             if live == root_norm {
                 continue;
             }
@@ -207,7 +210,7 @@ fn remove_paths_from_vdb_contents_inner(
     let rm_set: HashSet<String> = remove_paths.iter().map(|p| normalize_rel_path(p)).collect();
     let rm_resolved: HashSet<PathBuf> = rm_set
         .iter()
-        .map(|p| resolve_in_root_rel(&config.root, p, false))
+        .filter_map(|p| resolve_in_root_rel(&config.root, p, false).ok())
         .collect();
     let rm_keys: HashSet<ParentKey> = rm_resolved
         .iter()
@@ -223,7 +226,9 @@ fn remove_paths_from_vdb_contents_inner(
             if rm_set.contains(&norm) {
                 return false;
             }
-            let res = resolve_in_root_rel(&config.root, &norm, false);
+            let Ok(res) = resolve_in_root_rel(&config.root, &norm, false) else {
+                return true;
+            };
             if rm_resolved.contains(&res) {
                 return false;
             }
@@ -279,7 +284,7 @@ fn remove_paths_from_vdb_contents_inner(
                 .collect();
             let keep_res: HashSet<PathBuf> = keep_norm
                 .iter()
-                .map(|r| resolve_in_root_rel(&config.root, r, false))
+                .filter_map(|r| resolve_in_root_rel(&config.root, r, false).ok())
                 .collect();
             let keep_keys: HashSet<ParentKey> = keep_res
                 .iter()
@@ -292,7 +297,9 @@ fn remove_paths_from_vdb_contents_inner(
                     if keep_norm.contains(&norm) {
                         return true;
                     }
-                    let res = resolve_in_root_rel(&config.root, &norm, false);
+                    let Ok(res) = resolve_in_root_rel(&config.root, &norm, false) else {
+                        return false;
+                    };
                     keep_res.contains(&res)
                         || parent_key_confined(&res).is_some_and(|k| keep_keys.contains(&k))
                 })
@@ -332,8 +339,11 @@ pub(crate) fn remove_dir_all_writable(dir: &Path) -> Result<(), MergeError> {
             }
         }
     }
-    if fs::symlink_metadata(dir).is_err() {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
         return Ok(());
+    };
+    if !meta.file_type().is_dir() {
+        return fs::remove_file(dir).map_err(|e| io_err(dir, e));
     }
     make_writable(dir);
     fs::remove_dir_all(dir).map_err(|e| io_err(dir, e))

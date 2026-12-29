@@ -543,8 +543,25 @@ impl MtimeDb {
 
     /// Performs an atomic Portage-locked load-modify-save on
     /// `<eroot>/var/cache/edb/mtimedb`, eliminating lost-update races with
-    /// concurrent `emerge`/`env-update` processes.
+    /// concurrent `emerge`/`env-update` processes and skipping disk rewrites
+    /// when serialized state is unchanged.
     pub fn update_locked<F, R>(eroot: &Path, f: F) -> Result<R, StoreError>
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        Self::update_locked_for_roots(eroot, &[], f).map(|(res, _)| res)
+    }
+
+    /// Like [`Self::update_locked`], additionally preserving cross-root
+    /// `mergelist` entries whose root matches `allowed_roots` (like
+    /// [`Self::load_for_roots`]), skipping disk rewrites when serialized state
+    /// is unchanged, and returning any lenient-load warning alongside the
+    /// closure result.
+    pub fn update_locked_for_roots<F, R>(
+        eroot: &Path,
+        allowed_roots: &[&Path],
+        f: F,
+    ) -> Result<(R, Option<String>), StoreError>
     where
         F: FnOnce(&mut Self) -> R,
     {
@@ -555,10 +572,18 @@ impl MtimeDb {
             source,
         })?;
         let _lock = acquire_write_lock(&path)?;
-        let (mut db, _) = Self::load_lenient_unlocked(eroot, &[])?;
+        let extra_roots: Vec<String> = allowed_roots
+            .iter()
+            .map(|p| Self::normalize_root_str(p))
+            .collect();
+        let (mut db, warning) = Self::load_lenient_unlocked(eroot, &extra_roots)?;
+        let before = db.to_pretty_json_bytes()?;
         let res = f(&mut db);
-        db.save_unlocked(&path)?;
-        Ok(res)
+        let after = db.to_pretty_json_bytes()?;
+        if after != before {
+            write_atomic_mtimedb(&path, &after)?;
+        }
+        Ok((res, warning))
     }
 
     fn save_unlocked(&self, path: &Path) -> Result<(), StoreError> {

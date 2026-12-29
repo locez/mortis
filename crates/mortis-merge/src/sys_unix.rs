@@ -185,6 +185,69 @@ pub(crate) fn mknod_dev(path: &Path, mode: u32, rdev: u64) -> Result<(), MergeEr
         .ok_or_else(|| io_err(path, io::Error::last_os_error()))
 }
 
+/// Atomically exchanges two directory entries via Linux
+/// `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)`.
+///
+/// Returns `Ok(true)` if the swap succeeded, `Ok(false)` only when the kernel
+/// or filesystem does not support `RENAME_EXCHANGE` (`ENOSYS`/`EINVAL`), and
+/// `Err` on any other OS failure.
+#[allow(unsafe_code)]
+pub(crate) fn renameat2_exchange(a: &Path, b: &Path) -> Result<bool, MergeError> {
+    let ca = c_path(a)?;
+    let cb = c_path(b)?;
+    // SAFETY: `ca` and `cb` are valid NUL-terminated path strings for Linux `SYS_renameat2`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            ca.as_ptr(),
+            libc::AT_FDCWD,
+            cb.as_ptr(),
+            libc::RENAME_EXCHANGE as libc::c_uint,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+        return Ok(false);
+    }
+    Err(io_err(b, err))
+}
+
+/// Disarms a SUID/SGID regular file by opening with `O_RDONLY | O_NOFOLLOW |
+/// O_NONBLOCK | O_CLOEXEC`, verifying `S_ISREG` via `fstat(2)`, and calling
+/// `fchmod(fd, 0)` before unlink (eliminating symlink-following `chmod` races).
+#[allow(unsafe_code)]
+pub(crate) fn disarm_suid_nofollow(path: &Path) {
+    let Ok(c) = c_path(path) else {
+        return;
+    };
+    // SAFETY: `c` is NUL-terminated; `O_NOFOLLOW | O_NONBLOCK` never follows
+    // symlinks and never blocks on FIFOs.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fd` is a valid newly opened descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `libc::stat` is initialized by `fstat(2)` on valid `owned`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } == 0
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && (st.st_mode & 0o6000) != 0
+    {
+        // SAFETY: `owned` is a valid open regular-file descriptor.
+        let _ = unsafe { libc::fchmod(owned.as_raw_fd(), 0) };
+    }
+}
+
 /// Opens `canon_rel` strictly inside `real_root` by walking component-by-component
 /// with `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
 /// Guarantees zero symlink traversal when applying deferred directory metadata.
@@ -551,6 +614,28 @@ pub(crate) fn split_user_xattrs(
     (user, post)
 }
 
+/// Combines PAX `extra_xattrs` (filtered by `exclude`) with live xattrs from
+/// `src` (live `src` winning over stale PAX values).
+pub(crate) fn effective_xattrs(
+    src: &Path,
+    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
+    exclude: &[String],
+) -> BTreeMap<String, Vec<u8>> {
+    let mut combined = BTreeMap::new();
+    if let Some(attrs) = extra_xattrs {
+        for (name, val) in attrs {
+            if !exclude
+                .iter()
+                .any(|pat| fnmatch_bytes(pat.as_bytes(), name.as_bytes()))
+            {
+                combined.insert(name.clone(), val.clone());
+            }
+        }
+    }
+    combined.extend(read_xattrs(src, exclude));
+    combined
+}
+
 /// Combines PAX `extra_xattrs` with live xattrs from `src` (live `src` winning
 /// over stale PAX values) and partitions them via [`split_user_xattrs`].
 pub(crate) fn partition_xattrs(
@@ -562,9 +647,7 @@ pub(crate) fn partition_xattrs(
     if !enabled {
         return Default::default();
     }
-    let mut combined = extra_xattrs.cloned().unwrap_or_default();
-    combined.extend(read_xattrs(src, exclude));
-    split_user_xattrs(combined)
+    split_user_xattrs(effective_xattrs(src, extra_xattrs, exclude))
 }
 
 #[allow(unsafe_code)]
@@ -723,5 +806,49 @@ mod tests {
             super::check_lchown_err(Path::new("/x"), io::Error::from_raw_os_error(libc::ENOENT))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn renameat2_exchange_swaps_dirs_atomically_and_disarm_suid_ignores_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!("mortis-sysunix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("tag"), b"from-a").unwrap();
+        fs::write(dir_b.join("tag"), b"from-b").unwrap();
+
+        if super::renameat2_exchange(&dir_a, &dir_b).unwrap() {
+            assert_eq!(fs::read(dir_a.join("tag")).unwrap(), b"from-b");
+            assert_eq!(fs::read(dir_b.join("tag")).unwrap(), b"from-a");
+        }
+
+        // M-10: `disarm_suid_nofollow` disarms regular SGID file but NEVER follows a symlink.
+        let target = base.join("victim");
+        let link = base.join("link");
+        let regular = base.join("regular");
+        fs::write(&target, b"victim").unwrap();
+        fs::write(&regular, b"reg").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o2755)).unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o2755)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        super::disarm_suid_nofollow(&link);
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().mode() & 0o7777,
+            0o2755,
+            "disarm_suid_nofollow must never follow symlinks"
+        );
+        super::disarm_suid_nofollow(&regular);
+        assert_eq!(
+            fs::symlink_metadata(&regular).unwrap().mode() & 0o7777,
+            0o000,
+            "disarm_suid_nofollow must zero mode on regular SGID file"
+        );
+        let _ = fs::set_permissions(&regular, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&base);
     }
 }

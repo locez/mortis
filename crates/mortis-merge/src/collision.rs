@@ -16,7 +16,7 @@ use crate::root_path::{
     normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
     strip_root_rel,
 };
-use crate::sys_unix::read_xattrs;
+use crate::sys_unix::effective_xattrs;
 use crate::{MergeConfig, MergeError};
 
 /// Active file collision policy derived from `FEATURES`.
@@ -100,7 +100,15 @@ pub fn check_collisions(
     if policy == CollisionPolicy::None {
         return Ok(CollisionReport::default());
     }
-    check_collisions_inner(config, image_dir, policy, replacing_cpvs, preserved, false)
+    check_collisions_inner(
+        config,
+        image_dir,
+        policy,
+        replacing_cpvs,
+        preserved,
+        false,
+        None,
+    )
 }
 
 /// Like [`check_collisions`], additionally exempting installed PMS soft-blocker
@@ -119,7 +127,7 @@ pub fn check_collisions_with_blockers(
     }
     let mut exempt = replacing_cpvs.to_vec();
     exempt.extend(soft_blockers.iter().cloned());
-    check_collisions_inner(config, image_dir, policy, &exempt, preserved, false)
+    check_collisions_inner(config, image_dir, policy, &exempt, preserved, false, None)
 }
 
 /// Merge-transaction collision check: honors `policy` while ALWAYS rejecting
@@ -131,8 +139,17 @@ pub(crate) fn check_collisions_for_merge(
     policy: CollisionPolicy,
     replacing_cpvs: &[String],
     preserved: &PreservedLibRegistry,
+    image_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
 ) -> Result<CollisionReport, MergeError> {
-    check_collisions_inner(config, image_dir, policy, replacing_cpvs, preserved, true)
+    check_collisions_inner(
+        config,
+        image_dir,
+        policy,
+        replacing_cpvs,
+        preserved,
+        true,
+        image_xattrs,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +167,7 @@ fn check_collisions_inner(
     replacing_cpvs: &[String],
     preserved: &PreservedLibRegistry,
     structural_when_none: bool,
+    image_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
 ) -> Result<CollisionReport, MergeError> {
     let root_norm = normalize_lexical(&config.root);
     let eroot_norm = normalize_lexical(&config.eroot);
@@ -167,7 +185,9 @@ fn check_collisions_inner(
     let mut plib_by_key: HashMap<ParentFileKey, String> = HashMap::new();
     for entry in preserved.entries.values() {
         for raw in &entry.paths {
-            let abs = resolve_in_root_rel(&root_norm, raw, false);
+            let Ok(abs) = resolve_in_root_rel(&root_norm, raw, false) else {
+                continue;
+            };
             if let Ok(st) = fs::symlink_metadata(&abs) {
                 plib_by_inode
                     .entry((st.dev(), st.ino()))
@@ -198,13 +218,14 @@ fn check_collisions_inner(
             config,
             &root_norm,
             &image_items,
+            image_xattrs,
             &mut seen_collisions,
             &mut report,
         )?;
     }
 
     for (_src_path, rel, kind) in image_items {
-        let mut dest_path = resolve_in_root_rel(&root_norm, &rel, false);
+        let mut dest_path = resolve_in_root_rel(&root_norm, &rel, false)?;
         let mut eff_rel = rel.clone();
 
         let dest_meta = match fs::symlink_metadata(&dest_path) {
@@ -238,11 +259,11 @@ fn check_collisions_inner(
             if dest_is_dir {
                 continue;
             }
-            if dest_meta.file_type().is_symlink() {
-                let resolved = resolve_in_root_path(&root_norm, &dest_path, true);
-                if fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir()) {
-                    continue;
-                }
+            if dest_meta.file_type().is_symlink()
+                && let Ok(resolved) = resolve_in_root_path(&root_norm, &dest_path, true)
+                && fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir())
+            {
+                continue;
             }
             // Directory replacing a live non-directory (file, FIFO, or non-dir/broken symlink):
             // permit owned-by-replacing upgrades (handled by `ensure_dest_dir`),
@@ -401,7 +422,9 @@ fn load_vdb_ownership(vdb_dir: &Path, root_norm: &Path) -> Result<VdbOwnership, 
             };
             let cpv = format!("{cat}/{pf}");
             for (rel, is_dir) in parse_contents_paths(&text) {
-                let abs = resolve_in_root_rel(root_norm, &rel, false);
+                let Ok(abs) = resolve_in_root_rel(root_norm, &rel, false) else {
+                    continue;
+                };
                 if is_dir {
                     if let Ok(Some(key)) = canonical_parent_key(&abs) {
                         out.dir_by_key.entry(key).or_default().push(cpv.clone());
@@ -556,8 +579,14 @@ fn collect_image_items(
             Ok(m) => m,
             Err(_) => continue,
         };
-        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
-        let norm = normalize_rel_path(&rel);
+        let raw_rel = path.strip_prefix(root).unwrap_or(&path);
+        let rel = raw_rel.to_str().ok_or_else(|| {
+            MergeError::InvalidInput(format!(
+                "image path contains non-UTF-8 bytes: {:?}",
+                raw_rel
+            ))
+        })?;
+        let norm = normalize_rel_path(rel);
         let ft = meta.file_type();
         if ft.is_dir() {
             out.push((path.clone(), norm, ImageKind::Dir));
@@ -577,13 +606,14 @@ fn check_internal_merged_usr_collisions(
     config: &MergeConfig,
     root_norm: &Path,
     image_items: &[(PathBuf, String, ImageKind)],
+    image_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
     seen_collisions: &mut BTreeSet<PathBuf>,
     report: &mut CollisionReport,
 ) -> Result<(), MergeError> {
     let mut non_dirs_by_dest: BTreeMap<PathBuf, Vec<(&Path, &str, ImageKind)>> = BTreeMap::new();
     let mut dir_dests: HashSet<PathBuf> = HashSet::new();
     for (src, rel, kind) in image_items {
-        let dest = resolve_in_root_rel(root_norm, rel, false);
+        let dest = resolve_in_root_rel(root_norm, rel, false)?;
         if *kind == ImageKind::Dir {
             dir_dests.insert(dest);
         } else {
@@ -598,7 +628,16 @@ fn check_internal_merged_usr_collisions(
         let mut has_conflict = conflicts_with_dir;
         if !has_conflict && group.len() >= 2 {
             for win in group.windows(2) {
-                if !image_entries_equivalent(win[0].0, win[0].2, win[1].0, win[1].2, config)? {
+                if !image_entries_equivalent(
+                    win[0].0,
+                    win[0].1,
+                    win[0].2,
+                    win[1].0,
+                    win[1].1,
+                    win[1].2,
+                    config,
+                    image_xattrs,
+                )? {
                     has_conflict = true;
                     break;
                 }
@@ -615,12 +654,16 @@ fn check_internal_merged_usr_collisions(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn image_entries_equivalent(
     a: &Path,
+    rel_a: &str,
     kind_a: ImageKind,
     b: &Path,
+    rel_b: &str,
     kind_b: ImageKind,
     config: &MergeConfig,
+    image_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
 ) -> Result<bool, MergeError> {
     if kind_a != kind_b {
         return Ok(false);
@@ -673,10 +716,14 @@ fn image_entries_equivalent(
         }
         ImageKind::Dir => return Ok(true),
     }
-    if config.features.xattr
-        && read_xattrs(a, &config.xattr_exclude) != read_xattrs(b, &config.xattr_exclude)
-    {
-        return Ok(false);
+    if config.features.xattr {
+        let xa = image_xattrs.and_then(|m| m.get(Path::new(rel_a.trim_start_matches('/'))));
+        let xb = image_xattrs.and_then(|m| m.get(Path::new(rel_b.trim_start_matches('/'))));
+        if effective_xattrs(a, xa, &config.xattr_exclude)
+            != effective_xattrs(b, xb, &config.xattr_exclude)
+        {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -705,8 +752,9 @@ fn find_first_non_dir_ancestor(
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_dir() => {}
             Ok(m) if m.file_type().is_symlink() => {
-                let resolved = resolve_in_root_path(root_norm, &cur, true);
-                if fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir()) {
+                if let Ok(resolved) = resolve_in_root_path(root_norm, &cur, true)
+                    && fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir())
+                {
                     cur = resolved;
                 } else {
                     return Ok(Some((cur, m)));
@@ -729,8 +777,9 @@ fn build_ignore_patterns(config: &MergeConfig) -> Vec<String> {
         }
         let norm = normalize_rel_path(trimmed);
         patterns.push(norm.clone());
-        let on_disk = resolve_in_root_rel(&config.eroot, &norm, true);
-        if on_disk.is_dir() || (!norm.contains('*') && !norm.contains('?') && !norm.contains('[')) {
+        let on_disk_is_dir =
+            resolve_in_root_rel(&config.eroot, &norm, true).is_ok_and(|p| p.is_dir());
+        if on_disk_is_dir || (!norm.contains('*') && !norm.contains('?') && !norm.contains('[')) {
             let dir_glob = if norm == "/" {
                 "/*".to_owned()
             } else {

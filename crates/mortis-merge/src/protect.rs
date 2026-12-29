@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,11 +73,11 @@ impl ConfigProtect {
         };
         let protect = resolve_tokens(protect_list)
             .into_iter()
-            .map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
+            .filter_map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
             .collect();
         let protect_mask = resolve_tokens(mask_list)
             .into_iter()
-            .map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
+            .filter_map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
             .collect();
         Self {
             root: root_norm,
@@ -253,13 +254,17 @@ fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, Merge
 /// with `ROOT`-confined symlink resolution).
 pub fn is_protected(protect: &ConfigProtect, dest: &Path) -> bool {
     let root_norm = normalize_lexical(&protect.root);
-    let obj_path = resolve_protect_dest(&root_norm, dest);
+    let Some(obj_path) = resolve_protect_dest(&root_norm, dest) else {
+        return false;
+    };
     let obj = obj_path.to_string_lossy();
     let mut masked = 0usize;
     let mut protected = 0usize;
 
     for ppath in &protect.protect {
-        let p_norm = resolve_protect_rule(&root_norm, ppath);
+        let Some(p_norm) = resolve_protect_rule(&root_norm, ppath) else {
+            continue;
+        };
         let p_str = p_norm.to_string_lossy();
         if p_str.len() <= masked
             || p_str.len() <= protected
@@ -269,7 +274,9 @@ pub fn is_protected(protect: &ConfigProtect, dest: &Path) -> bool {
         }
         protected = p_str.len();
         for pmpath in &protect.protect_mask {
-            let pm_norm = resolve_protect_rule(&root_norm, pmpath);
+            let Some(pm_norm) = resolve_protect_rule(&root_norm, pmpath) else {
+                continue;
+            };
             let pm_str = pm_norm.to_string_lossy();
             if pm_str.len() >= protected
                 && pm_str.len() > masked
@@ -368,8 +375,11 @@ pub fn decide_protect(
         return Ok(ProtectDecision::Overwrite);
     }
 
-    let dedup_token = src_link.or(Some(src_md5));
-    let target = new_protect_filename(dest, dedup_token, force)?;
+    let dedup = match src_link {
+        Some(link) => Some(ProtectDedup::SymlinkTarget(link)),
+        None => Some(ProtectDedup::FileMd5(src_md5)),
+    };
+    let target = new_protect_filename_typed(dest, dedup, force)?;
     if target == normalize_path(dest) {
         Ok(ProtectDecision::Overwrite)
     } else {
@@ -377,11 +387,25 @@ pub fn decide_protect(
     }
 }
 
+enum ProtectDedup<'a> {
+    FileMd5(&'a str),
+    SymlinkTarget(&'a str),
+    Untyped(&'a str),
+}
+
 /// Allocates the next `._cfgNNNN_<name>` filename, deduplicating against the
 /// highest existing `._cfg*` entry when `new_md5` matches (`portage/util/__init__.py:1818`).
 pub fn new_protect_filename(
     dest: &Path,
     new_md5: Option<&str>,
+    force: bool,
+) -> Result<PathBuf, MergeError> {
+    new_protect_filename_typed(dest, new_md5.map(ProtectDedup::Untyped), force)
+}
+
+fn new_protect_filename_typed(
+    dest: &Path,
+    dedup: Option<ProtectDedup<'_>>,
     force: bool,
 ) -> Result<PathBuf, MergeError> {
     let dest_norm = normalize_path(dest);
@@ -419,21 +443,32 @@ pub fn new_protect_filename(
         }
     }
 
-    if let (Some(last_name), Some(want)) = (last_pfile, new_md5) {
+    if let (Some(last_name), Some(want)) = (last_pfile, dedup) {
         let old_pfile = normalize_path(&real_dirname.join(&last_name));
         match fs::symlink_metadata(&old_pfile) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    if let Ok(link) = fs::read_link(&old_pfile) {
-                        let link_s = link.to_string_lossy();
-                        if link_s == want || md5_bytes_hex(link_s.as_bytes()) == want {
-                            return Ok(old_pfile);
+                let matched = match want {
+                    ProtectDedup::SymlinkTarget(target) => {
+                        meta.file_type().is_symlink()
+                            && fs::read_link(&old_pfile)
+                                .is_ok_and(|link| link.as_os_str().as_bytes() == target.as_bytes())
+                    }
+                    ProtectDedup::FileMd5(md5) => {
+                        meta.file_type().is_file()
+                            && md5_file_hex(&old_pfile).is_ok_and(|digest| digest == md5)
+                    }
+                    ProtectDedup::Untyped(tok) => {
+                        if meta.file_type().is_symlink() {
+                            fs::read_link(&old_pfile)
+                                .is_ok_and(|link| link.as_os_str().as_bytes() == tok.as_bytes())
+                        } else if meta.file_type().is_file() {
+                            md5_file_hex(&old_pfile).is_ok_and(|digest| digest == tok)
+                        } else {
+                            false
                         }
                     }
-                } else if meta.is_file()
-                    && let Ok(digest) = md5_file_hex(&old_pfile)
-                    && digest == want
-                {
+                };
+                if matched {
                     return Ok(old_pfile);
                 }
             }
@@ -503,30 +538,30 @@ fn prefix_matches(prefix_path: &Path, prefix_str: &str, obj: &str) -> bool {
     }
 }
 
-fn resolve_protect_token(root_norm: &Path, rel: &str) -> PathBuf {
-    let parent_resolved = resolve_in_root_rel(root_norm, rel, false);
-    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink()) {
-        let full = resolve_in_root_rel(root_norm, rel, true);
-        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir()) {
-            return full;
-        }
+fn resolve_protect_token(root_norm: &Path, rel: &str) -> Option<PathBuf> {
+    let parent_resolved = resolve_in_root_rel(root_norm, rel, false).ok()?;
+    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(full) = resolve_in_root_rel(root_norm, rel, true)
+        && fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Some(full);
     }
-    parent_resolved
+    Some(parent_resolved)
 }
 
-fn resolve_protect_rule(root_norm: &Path, rule_path: &Path) -> PathBuf {
-    let parent_resolved = resolve_in_root_path(root_norm, rule_path, false);
-    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink()) {
-        let full = resolve_in_root_path(root_norm, rule_path, true);
-        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir()) {
-            return full;
-        }
+fn resolve_protect_rule(root_norm: &Path, rule_path: &Path) -> Option<PathBuf> {
+    let parent_resolved = resolve_in_root_path(root_norm, rule_path, false).ok()?;
+    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(full) = resolve_in_root_path(root_norm, rule_path, true)
+        && fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Some(full);
     }
-    parent_resolved
+    Some(parent_resolved)
 }
 
-fn resolve_protect_dest(root_norm: &Path, dest: &Path) -> PathBuf {
-    resolve_in_root_path(root_norm, dest, false)
+fn resolve_protect_dest(root_norm: &Path, dest: &Path) -> Option<PathBuf> {
+    resolve_in_root_path(root_norm, dest, false).ok()
 }
 
 fn resolve_tokens(tokens: &[String]) -> Vec<String> {

@@ -228,7 +228,9 @@ fn matches_rules(rules: &[MaskRule], rel: &str, is_dir: bool) -> bool {
             fnmatch_bytes(exact.as_bytes(), rel.as_bytes())
                 || fnmatch_bytes(under.as_bytes(), rel.as_bytes())
         } else {
-            !is_dir && fnmatch_bytes(rule.pattern.as_bytes(), basename.as_bytes())
+            // For directories `basename` is `""`, matching Portage
+            // `install_mask.py` `fnmatch("", pattern)` (e.g. `*` removes empty dirs).
+            fnmatch_bytes(rule.pattern.as_bytes(), basename.as_bytes())
         };
         if hit {
             matched = rule.inclusive;

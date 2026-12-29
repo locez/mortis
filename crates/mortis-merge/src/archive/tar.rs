@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,11 +16,103 @@ use super::{IO_BUF_CAP, IoCtx, arch};
 
 const TAR_BLOCK: usize = 512;
 const MAX_CONTROL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_EXT_HEADERS_PER_ENTRY: usize = 64;
+
+/// Upper bounds protecting extraction against tar/decompression bombs (`S-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExtractLimits {
+    pub(super) max_entries: usize,
+    pub(super) max_total_bytes: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExtractPolicy {
     Full,
     MetadataOnly,
+}
+
+impl ExtractPolicy {
+    pub(super) fn default_limits(self) -> ExtractLimits {
+        match self {
+            // Generous ceiling over largest Gentoo packages (~300k entries / ~15 GiB).
+            Self::Full => ExtractLimits {
+                max_entries: 1_000_000,
+                max_total_bytes: 32 * 1024 * 1024 * 1024,
+            },
+            // `metadata.tar` holds ~30-100 small VDB files.
+            Self::MetadataOnly => ExtractLimits {
+                max_entries: 4_096,
+                max_total_bytes: 128 * 1024 * 1024,
+            },
+        }
+    }
+}
+
+/// Snapshot of `<root>/etc/{passwd,group}` stat metadata for detecting account
+/// changes between parallel Phase 1 staging and Phase 2 commit (`M-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EtcAccountsFingerprint {
+    passwd: Option<(u64, u64, i64, i64, u64)>,
+    group: Option<(u64, u64, i64, i64, u64)>,
+}
+
+/// Archive ownership metadata captured for entries with symbolic `uname`/`gname`
+/// so Phase 2 commit can re-resolve and re-apply ownership if `/etc/{passwd,group}`
+/// changed after Phase 1 extraction (`M-07`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractedOwnerEntry {
+    pub(crate) rel_path: PathBuf,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) uname: String,
+    pub(crate) gname: String,
+    pub(crate) resolved_uid: u32,
+    pub(crate) resolved_gid: u32,
+}
+
+pub(crate) fn etc_accounts_fingerprint(root: &Path) -> EtcAccountsFingerprint {
+    let stat_key = |rel: &str| {
+        let p = resolve_in_root_rel(root, rel, true).ok()?;
+        let m = fs::metadata(&p).ok()?;
+        Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+    };
+    EtcAccountsFingerprint {
+        passwd: stat_key("/etc/passwd"),
+        group: stat_key("/etc/group"),
+    }
+}
+
+/// Re-resolves `uname`/`gname` against `<root>/etc/{passwd,group}` and
+/// re-applies `lchown` (preserving SUID/SGID permission bits) on any staged
+/// `image_dir` entry whose resolved `(uid, gid)` changed since Phase 1 (`M-07`).
+pub(crate) fn reapply_image_ownership(
+    root: &Path,
+    image_dir: &Path,
+    owners: &[ExtractedOwnerEntry],
+) -> Result<Vec<(PathBuf, u32, u32)>, MergeError> {
+    if owners.is_empty() {
+        return Ok(Vec::new());
+    }
+    let table = OwnerTable::load_etc(root);
+    let mut updated = Vec::new();
+    for entry in owners {
+        let (new_uid, new_gid) = table.resolve(entry.uid, entry.gid, &entry.uname, &entry.gname);
+        if (new_uid, new_gid) == (entry.resolved_uid, entry.resolved_gid) {
+            continue;
+        }
+        let path = image_dir.join(&entry.rel_path);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let mode = meta.mode() & 0o7777;
+        crate::sys_unix::lchown_best_effort(&path, new_uid, new_gid)?;
+        // Linux `lchown(2)` strips SUID/SGID on regular files; restore mode!
+        if !meta.file_type().is_symlink() && (mode & 0o6000) != 0 {
+            fs::set_permissions(&path, Permissions::from_mode(mode)).at(&path)?;
+        }
+        updated.push((entry.rel_path.clone(), new_uid, new_gid));
+    }
+    Ok(updated)
 }
 
 #[derive(Default)]
@@ -72,12 +164,15 @@ struct OwnerTable {
 
 impl OwnerTable {
     fn load_etc(root: &Path) -> Self {
-        let passwd_path = resolve_in_root_rel(root, "/etc/passwd", true);
-        let group_path = resolve_in_root_rel(root, "/etc/group", true);
-        Self::parse(
-            &fs::read_to_string(passwd_path).unwrap_or_default(),
-            &fs::read_to_string(group_path).unwrap_or_default(),
-        )
+        let passwd = resolve_in_root_rel(root, "/etc/passwd", true)
+            .ok()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let group = resolve_in_root_rel(root, "/etc/group", true)
+            .ok()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        Self::parse(&passwd, &group)
     }
 
     fn parse(passwd: &str, group: &str) -> Self {
@@ -122,6 +217,7 @@ pub(super) fn next_tar_entry(
     global_pax: &mut PaxState,
 ) -> Result<Option<TarEntryMeta>, MergeError> {
     let (mut next_pax, mut hdr) = (PaxState::default(), [0u8; TAR_BLOCK]);
+    let mut ext_headers = 0usize;
     loop {
         let mut total = 0;
         while total < TAR_BLOCK {
@@ -145,6 +241,10 @@ pub(super) fn next_tar_entry(
         let raw_size = parse_tar_num(&hdr[124..136])?;
         match hdr[156] {
             b'L' | b'K' | b'x' | b'g' => {
+                ext_headers += 1;
+                if ext_headers > MAX_EXT_HEADERS_PER_ENTRY {
+                    return Err(arch("excessive consecutive tar extended headers"));
+                }
                 if raw_size > MAX_CONTROL_BYTES {
                     return Err(arch("tar ext header exceeds size limit"));
                 }
@@ -221,9 +321,13 @@ pub(super) fn next_tar_entry(
                 }
                 .to_owned(),
             );
-        let raw_mtime = UNIX_EPOCH
-            .checked_add(Duration::from_secs(parse_octal(&hdr[136..148], true)?))
-            .ok_or_else(|| arch("tar mtime overflow"))?;
+        let raw_mtime = if hdr[136] == 0xff {
+            UNIX_EPOCH
+        } else {
+            UNIX_EPOCH
+                .checked_add(Duration::from_secs(parse_tar_num(&hdr[136..148])?))
+                .ok_or_else(|| arch("tar mtime overflow"))?
+        };
         let mtime = next_pax.mtime.or(global_pax.mtime).unwrap_or(raw_mtime);
         let mut xattrs = global_pax.xattrs.clone();
         xattrs.extend(next_pax.xattrs);
@@ -248,13 +352,36 @@ pub(super) fn next_tar_entry(
     }
 }
 
+pub(super) type TarExtractOutput = (
+    BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>,
+    Vec<ExtractedOwnerEntry>,
+);
+
 pub(super) fn extract_tar_impl(
     reader: &mut dyn Read,
     dest_dir: &Path,
     strip_prefix: Option<&str>,
     root: &Path,
     policy: ExtractPolicy,
-) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
+) -> Result<TarExtractOutput, MergeError> {
+    extract_tar_with_limits(
+        reader,
+        dest_dir,
+        strip_prefix,
+        root,
+        policy,
+        policy.default_limits(),
+    )
+}
+
+fn extract_tar_with_limits(
+    reader: &mut dyn Read,
+    dest_dir: &Path,
+    strip_prefix: Option<&str>,
+    root: &Path,
+    policy: ExtractPolicy,
+    limits: ExtractLimits,
+) -> Result<TarExtractOutput, MergeError> {
     fs::create_dir_all(dest_dir).at(dest_dir)?;
     let real_root = fs::canonicalize(dest_dir).at(dest_dir)?;
     let owners = OwnerTable::load_etc(root);
@@ -262,12 +389,31 @@ pub(super) fn extract_tar_impl(
     let mut copy_buf = vec![0u8; IO_BUF_CAP];
     let (mut global_pax, mut extracted, mut xattr_map) =
         (PaxState::default(), BTreeSet::new(), BTreeMap::new());
+    let mut owner_entries: Vec<ExtractedOwnerEntry> = Vec::new();
     let mut hardlink_parent: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut hardlink_groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     let mut deferred_dirs: Vec<(PathBuf, u32, u32, u32, SystemTime)> = Vec::new();
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
 
     while let Some(entry) = next_tar_entry(&mut br, &mut global_pax)? {
+        entry_count += 1;
+        if entry_count > limits.max_entries {
+            return Err(arch(format!(
+                "tar archive exceeds entry limit ({})",
+                limits.max_entries
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.size)
+            .filter(|&sum| sum <= limits.max_total_bytes)
+            .ok_or_else(|| {
+                arch(format!(
+                    "tar archive exceeds decompressed size limit ({} bytes)",
+                    limits.max_total_bytes
+                ))
+            })?;
         let padded = entry
             .size
             .checked_next_multiple_of(512)
@@ -384,6 +530,20 @@ pub(super) fn extract_tar_impl(
             }
             other => return Err(arch(format!("unsupported tar typeflag 0x{other:02x}"))),
         }
+        if policy == ExtractPolicy::Full
+            && entry.typeflag != b'1'
+            && (!entry.uname.is_empty() || !entry.gname.is_empty())
+        {
+            owner_entries.push(ExtractedOwnerEntry {
+                rel_path: rel.clone(),
+                uid: entry.uid,
+                gid: entry.gid,
+                uname: entry.uname,
+                gname: entry.gname,
+                resolved_uid: uid,
+                resolved_gid: gid,
+            });
+        }
         if !entry.xattrs.is_empty() {
             xattr_map
                 .entry(rel.clone())
@@ -420,7 +580,7 @@ pub(super) fn extract_tar_impl(
             .set_permissions(Permissions::from_mode(mode))
             .at(&display_path)?;
     }
-    Ok(xattr_map)
+    Ok((xattr_map, owner_entries))
 }
 
 /// Verifies a hardlinked symlink's target does not escape `real_root` when
@@ -711,133 +871,5 @@ pub(super) fn discard_exact(reader: &mut dyn Read, n: u64) -> Result<(), MergeEr
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::Cursor;
-
-    use super::*;
-
-    fn mk_hdr(
-        name: &str,
-        typeflag: u8,
-        uid: &[u8; 8],
-        gid: &[u8; 8],
-        uname: &str,
-        gname: &str,
-        size: usize,
-    ) -> [u8; TAR_BLOCK] {
-        let mut h = [0u8; TAR_BLOCK];
-        h[..name.len()].copy_from_slice(name.as_bytes());
-        h[100..108].copy_from_slice(b"0002755\0");
-        h[108..116].copy_from_slice(uid);
-        h[116..124].copy_from_slice(gid);
-        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
-        h[136..148].copy_from_slice(b"00000000000\0");
-        h[148..156].fill(b' ');
-        h[156] = typeflag;
-        h[257..265].copy_from_slice(b"ustar\x0000");
-        h[265..265 + uname.len()].copy_from_slice(uname.as_bytes());
-        h[297..297 + gname.len()].copy_from_slice(gname.as_bytes());
-        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
-        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        h
-    }
-
-    fn mk_pax(typeflag: u8, records: &[(&str, &str)]) -> Vec<u8> {
-        let mut body = Vec::new();
-        for &(k, v) in records {
-            let tail = format!("{k}={v}\n");
-            let mut len = tail.len() + 2;
-            while format!("{len} {tail}").len() != len {
-                len = format!("{len} {tail}").len();
-            }
-            body.extend_from_slice(format!("{len} {tail}").as_bytes());
-        }
-        let mut out = mk_hdr(
-            "Pax/0",
-            typeflag,
-            b"0000000\0",
-            b"0000000\0",
-            "",
-            "",
-            body.len(),
-        )
-        .to_vec();
-        out.extend_from_slice(&body);
-        out.resize(out.len().next_multiple_of(TAR_BLOCK), 0);
-        out
-    }
-
-    #[test]
-    fn owner_table_resolves_names_and_falls_back_to_numeric_ids() {
-        let table = OwnerTable::parse(
-            "# comment\nroot:x:0:0:root:/root:/bin/bash\nportage:x:250:250::/var/tmp:/sbin/nologin\nportage:x:999:999:::\n",
-            "root:x:0:\nshadow:x:978:\nwheel:x:10:root\n",
-        );
-        // Host group `shadow` has GID 978, overriding binpkg numeric GID 42.
-        assert_eq!(table.resolve(0, 42, "root", "shadow"), (0, 978));
-        // First entry wins on duplicate user names.
-        assert_eq!(table.resolve(1, 2, "portage", "wheel"), (250, 10));
-        // Unknown or empty names fall back to numeric tar uid/gid.
-        assert_eq!(table.resolve(123, 456, "missing", "missing"), (123, 456));
-        assert_eq!(table.resolve(0, 42, "", ""), (0, 42));
-    }
-
-    #[test]
-    fn tar_and_pax_parse_ustar_base256_and_pax_ownership_fields() {
-        let mut stream = Vec::new();
-        // 1. Classic ustar shadow/chage entry: 0:42 root:shadow
-        stream.extend_from_slice(&mk_hdr(
-            "usr/bin/chage",
-            b'0',
-            b"0000000\0",
-            b"0000052\0",
-            "root",
-            "shadow",
-            0,
-        ));
-        // 2. GNU base-256 uid/gid (> 2097151)
-        let mut big_uid = [0u8; 8];
-        big_uid[0] = 0x80;
-        big_uid[4..8].copy_from_slice(&10_000_000u32.to_be_bytes());
-        let mut big_gid = [0u8; 8];
-        big_gid[0] = 0x80;
-        big_gid[4..8].copy_from_slice(&20_000_000u32.to_be_bytes());
-        stream.extend_from_slice(&mk_hdr("usr/bin/big", b'0', &big_uid, &big_gid, "", "", 0));
-        // 3. Global PAX sets gname=wheel/gid=10; per-entry PAX overrides uid/uname
-        stream.extend_from_slice(&mk_pax(b'g', &[("gid", "10"), ("gname", "wheel")]));
-        stream.extend_from_slice(&mk_pax(b'x', &[("uid", "250"), ("uname", "portage")]));
-        stream.extend_from_slice(&mk_hdr(
-            "usr/bin/pax",
-            b'0',
-            b"0000000\0",
-            b"0000000\0",
-            "root",
-            "root",
-            0,
-        ));
-        stream.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
-
-        let mut cur = Cursor::new(stream);
-        let mut gpax = PaxState::default();
-
-        let e1 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
-        assert_eq!(
-            (e1.uid, e1.gid, e1.uname.as_str(), e1.gname.as_str()),
-            (0, 42, "root", "shadow")
-        );
-
-        let e2 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
-        assert_eq!(
-            (e2.uid, e2.gid, e2.uname.as_str(), e2.gname.as_str()),
-            (10_000_000, 20_000_000, "", "")
-        );
-
-        let e3 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
-        assert_eq!(
-            (e3.uid, e3.gid, e3.uname.as_str(), e3.gname.as_str()),
-            (250, 10, "portage", "wheel")
-        );
-
-        assert!(next_tar_entry(&mut cur, &mut gpax).unwrap().is_none());
-    }
-}
+#[path = "tar_tests.rs"]
+mod tests;

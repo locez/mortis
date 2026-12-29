@@ -132,7 +132,9 @@ impl PreservedLibRegistry {
 
             for raw in &entry.paths {
                 let p = normalize_rel_path(raw);
-                let abs = resolve_in_root_rel(root, &p, false);
+                let Ok(abs) = resolve_in_root_rel(root, &p, false) else {
+                    continue;
+                };
                 let Ok(meta) = fs::symlink_metadata(&abs) else {
                     continue;
                 };
@@ -140,7 +142,9 @@ impl PreservedLibRegistry {
                     symlinks.push(p);
                 } else if meta.is_file() {
                     hardlink_paths.insert(p.clone());
-                    hardlink_canon.insert(resolve_in_root_rel(root, &p, true));
+                    if let Ok(canon) = resolve_in_root_rel(root, &p, true) {
+                        hardlink_canon.insert(canon);
+                    }
                     hardlink_inodes.insert((meta.dev(), meta.ino()));
                     if reg_seen.insert(p.clone()) {
                         reg_paths.push(p);
@@ -286,7 +290,7 @@ impl PreservedLibRegistry {
         let rm_norm: HashSet<String> = paths.iter().map(|p| normalize_rel_path(p)).collect();
         let rm_resolved: HashSet<PathBuf> = rm_norm
             .iter()
-            .map(|p| resolve_in_root_rel(root, p, false))
+            .filter_map(|p| resolve_in_root_rel(root, p, false).ok())
             .collect();
         let rm_keys: HashSet<ParentKey> = rm_resolved
             .iter()
@@ -298,7 +302,9 @@ impl PreservedLibRegistry {
                 if rm_norm.contains(&norm) {
                     return false;
                 }
-                let res = resolve_in_root_rel(root, &norm, false);
+                let Ok(res) = resolve_in_root_rel(root, &norm, false) else {
+                    return true;
+                };
                 if rm_resolved.contains(&res) {
                     return false;
                 }
@@ -324,14 +330,47 @@ pub(super) fn resolve_live_symlink_in_root(
         if !visited.insert(cur.clone()) {
             return None;
         }
-        let abs = resolve_in_root_rel(root, &cur, false);
+        let abs = resolve_in_root_rel(root, &cur, false).ok()?;
         let meta = fs::symlink_metadata(&abs).ok()?;
         if !meta.file_type().is_symlink() {
-            let canon = resolve_in_root_rel(root, &cur, true);
+            let canon = resolve_in_root_rel(root, &cur, true).ok()?;
             return Some((cur, canon, Some((meta.dev(), meta.ino()))));
         }
         let target = fs::read_link(&abs).ok()?;
         cur = resolve_symlink_rel(&cur, &target.to_string_lossy());
+    }
+    None
+}
+
+/// Follows a symlink chain starting at `start` (up to [`MAX_SYMLINK_CHAIN_HOPS`]
+/// with cycle detection), returning `(final_target_rel, visited_owned_hops)`.
+pub(super) fn resolve_symlink_chain_hops(
+    root: &Path,
+    start: &str,
+    syms: &std::collections::HashMap<String, String>,
+) -> Option<(String, Vec<String>)> {
+    let mut cur = normalize_rel_path(start);
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut hops: Vec<String> = Vec::new();
+
+    for _ in 0..=MAX_SYMLINK_CHAIN_HOPS {
+        if !visited.insert(cur.clone()) {
+            return None;
+        }
+        let target = if let Some(t) = syms.get(&cur) {
+            hops.push(cur.clone());
+            t.clone()
+        } else {
+            let abs = resolve_in_root_rel(root, &cur, false).ok()?;
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(t) = fs::read_link(&abs)
+            {
+                t.to_string_lossy().into_owned()
+            } else {
+                return (!hops.is_empty()).then_some((cur, hops));
+            }
+        };
+        cur = resolve_symlink_rel(&cur, &target);
     }
     None
 }

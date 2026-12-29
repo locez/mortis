@@ -45,11 +45,26 @@ pub struct WorldUpdateOutcome {
 /// advisory lock (`.world.portage_lockfile`), recording `record` atoms and
 /// removing `deselect` atoms with deterministic sorted output.
 ///
+/// Confines symlink resolution strictly inside `eroot`. For Prefix layouts
+/// where `ROOT != EROOT`, prefer [`update_world_locked_in_root`].
+///
 /// Fast no-op when both `record` and `deselect` are empty. Creates
 /// `<eroot>/var/lib/portage` (`0755`) if needed when recording new atoms,
 /// preserves existing permissions (`0644` for new files), and writes via a
 /// dot-prefixed sibling temp file + `fsync` + atomic `rename`.
 pub fn update_world_locked(
+    eroot: &Path,
+    record: &[String],
+    deselect: &[String],
+) -> Result<WorldUpdateOutcome, MergeError> {
+    update_world_locked_in_root(eroot, eroot, record, deselect)
+}
+
+/// Prefix-aware [`update_world_locked`] confining all symlink traversal for
+/// `var/lib/portage/{world,world_sets}` strictly inside `root` (`ROOT`) while
+/// targeting `<eroot>/var/lib/portage/{world,world_sets}` (`EROOT = ROOT + EPREFIX`).
+pub fn update_world_locked_in_root(
+    root: &Path,
     eroot: &Path,
     record: &[String],
     deselect: &[String],
@@ -88,10 +103,20 @@ pub fn update_world_locked(
         return Ok(WorldUpdateOutcome::default());
     }
 
-    let var_portage = eroot.join("var/lib/portage");
+    let root_norm = normalize_lexical(root);
+    let eroot_norm = normalize_lexical(eroot);
+    if eroot_norm.strip_prefix(&root_norm).is_err() {
+        return Err(MergeError::InvalidInput(format!(
+            "eroot '{}' is not under root '{}'",
+            eroot_norm.display(),
+            root_norm.display()
+        )));
+    }
+    let var_portage = resolve_in_root_path(&root_norm, &eroot_norm.join("var/lib/portage"), true)?;
     let mut outcome = WorldUpdateOutcome::default();
     if !record_pkgs.is_empty() || !deselect_pkgs.is_empty() {
         update_world_file_locked(
+            &root_norm,
             &var_portage,
             &var_portage.join("world"),
             &record_pkgs,
@@ -101,6 +126,7 @@ pub fn update_world_locked(
     }
     if !record_sets.is_empty() || !deselect_sets.is_empty() {
         update_world_file_locked(
+            &root_norm,
             &var_portage,
             &var_portage.join("world_sets"),
             &record_sets,
@@ -112,13 +138,15 @@ pub fn update_world_locked(
 }
 
 fn update_world_file_locked(
+    root_norm: &Path,
     var_portage: &Path,
     world_path: &Path,
     record_atoms: &[&str],
     deselect_atoms: &[&str],
     outcome: &mut WorldUpdateOutcome,
 ) -> Result<(), MergeError> {
-    if record_atoms.is_empty() && !world_path.exists() {
+    let target_path = resolve_in_root_path(root_norm, world_path, true)?;
+    if record_atoms.is_empty() && fs::symlink_metadata(&target_path).is_err() {
         return Ok(());
     }
     if !var_portage.is_dir() {
@@ -139,9 +167,13 @@ fn update_world_file_locked(
         Err(err) => return Err(MergeError::Store(err)),
     };
 
-    let (existed, existing_perms, mut atoms) = match fs::read_to_string(world_path) {
+    // Re-resolve under lock in case the symlink changed before lock acquisition.
+    let target_path = resolve_in_root_path(root_norm, world_path, true)?;
+    let (existed, existing_perms, mut atoms) = match fs::read_to_string(&target_path) {
         Ok(text) => {
-            let perms = fs::metadata(world_path).ok().map(|m| m.permissions());
+            let perms = fs::symlink_metadata(&target_path)
+                .ok()
+                .map(|m| m.permissions());
             let set: BTreeSet<String> = text
                 .lines()
                 .map(str::trim)
@@ -151,7 +183,7 @@ fn update_world_file_locked(
             (true, perms, set)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => (false, None, BTreeSet::new()),
-        Err(e) => return Err(io_err(world_path, e)),
+        Err(e) => return Err(io_err(&target_path, e)),
     };
 
     let mut dirty = !existed && !record_atoms.is_empty();
@@ -201,7 +233,7 @@ fn update_world_file_locked(
             content.push_str(atom);
             content.push('\n');
         }
-        write_world_atomic(world_path, content.as_bytes(), existing_perms)?;
+        write_world_atomic(root_norm, &target_path, content.as_bytes(), existing_perms)?;
     }
     Ok(())
 }
@@ -210,13 +242,17 @@ fn update_world_file_locked(
 /// `/etc/profile.env` or `/etc/csh.env` is absent inside `eroot`, requiring an
 /// initial `env-update` pass.
 pub fn needs_initial_env_update(eroot: &Path) -> bool {
-    let env_d = resolve_in_root_rel(eroot, "/etc/env.d", true);
+    let Ok(env_d) = resolve_in_root_rel(eroot, "/etc/env.d", true) else {
+        return false;
+    };
     if !fs::symlink_metadata(&env_d).is_ok_and(|m| m.file_type().is_dir()) {
         return false;
     }
-    let profile_env = resolve_in_root_rel(eroot, "/etc/profile.env", false);
-    let csh_env = resolve_in_root_rel(eroot, "/etc/csh.env", false);
-    fs::symlink_metadata(&profile_env).is_err() || fs::symlink_metadata(&csh_env).is_err()
+    let profile_ok = resolve_in_root_rel(eroot, "/etc/profile.env", false)
+        .is_ok_and(|p| fs::symlink_metadata(&p).is_ok());
+    let csh_ok = resolve_in_root_rel(eroot, "/etc/csh.env", false)
+        .is_ok_and(|p| fs::symlink_metadata(&p).is_ok());
+    !profile_ok || !csh_ok
 }
 
 /// Scans `CONFIG_PROTECT` targets under `eroot` for pending `._cfgNNNN_*`
@@ -269,18 +305,18 @@ pub fn find_cfg_updates_in_root(
 
     let protect_rules: Vec<(PathBuf, bool)> = effective_protect
         .iter()
-        .map(|rel| {
-            let resolved = resolve_rooted_realpath(&root_base, &with_ep(rel));
+        .filter_map(|rel| {
+            let resolved = resolve_rooted_realpath(&root_base, &with_ep(rel))?;
             let is_dir = fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_dir());
-            (resolved, is_dir)
+            Some((resolved, is_dir))
         })
         .collect();
     let mask_rules: Vec<(PathBuf, bool)> = effective_mask
         .iter()
-        .map(|rel| {
-            let resolved = resolve_rooted_realpath(&root_base, &with_ep(rel));
+        .filter_map(|rel| {
+            let resolved = resolve_rooted_realpath(&root_base, &with_ep(rel))?;
             let is_dir = fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_dir());
-            (resolved, is_dir)
+            Some((resolved, is_dir))
         })
         .collect();
 
@@ -289,8 +325,9 @@ pub fn find_cfg_updates_in_root(
 
     for rel in &effective_protect {
         let ep_rel = with_ep(rel);
-        let resolved_full = resolve_in_root_rel(&root_base, &ep_rel, true);
-        if fs::symlink_metadata(&resolved_full).is_ok_and(|m| m.file_type().is_dir()) {
+        if let Ok(resolved_full) = resolve_in_root_rel(&root_base, &ep_rel, true)
+            && fs::symlink_metadata(&resolved_full).is_ok_and(|m| m.file_type().is_dir())
+        {
             if !seen_dirs.insert(resolved_full.clone()) {
                 continue;
             }
@@ -302,7 +339,9 @@ pub fn find_cfg_updates_in_root(
                 &mut found,
             );
         } else {
-            let target = resolve_in_root_rel(&root_base, &ep_rel, false);
+            let Ok(target) = resolve_in_root_rel(&root_base, &ep_rel, false) else {
+                continue;
+            };
             let (Some(parent), Some(base)) =
                 (target.parent(), target.file_name().and_then(|s| s.to_str()))
             else {
@@ -463,7 +502,9 @@ fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
         if dir.is_empty() {
             continue;
         }
-        let inforoot = resolve_in_root_rel(eroot, dir, true);
+        let Ok(inforoot) = resolve_in_root_rel(eroot, dir, true) else {
+            continue;
+        };
         if !seen.insert(inforoot.clone())
             || !fs::symlink_metadata(&inforoot).is_ok_and(|m| m.file_type().is_dir())
             || !is_writable(&inforoot)
@@ -575,8 +616,9 @@ fn walk_cfg_dir(
                 }
             } else if ft.is_file()
                 || (ft.is_symlink() && {
-                    let target = resolve_in_root_path(eroot_base, &path, true);
-                    !fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_dir())
+                    resolve_in_root_path(eroot_base, &path, true).is_ok_and(|t| {
+                        !fs::symlink_metadata(&t).is_ok_and(|m| m.file_type().is_dir())
+                    })
                 })
             {
                 if !is_cfg_update_file(fname) {
@@ -652,26 +694,28 @@ fn rule_matches(rule: &Path, rule_is_dir: bool, target: &Path) -> bool {
     target == rule || (rule_is_dir && target.starts_with(rule))
 }
 
-fn resolve_rooted_realpath(eroot_base: &Path, rel: &str) -> PathBuf {
-    let parent_resolved = resolve_in_root_rel(eroot_base, rel, false);
-    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink()) {
-        let full = resolve_in_root_rel(eroot_base, rel, true);
-        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir()) {
-            return full;
-        }
+fn resolve_rooted_realpath(eroot_base: &Path, rel: &str) -> Option<PathBuf> {
+    let parent_resolved = resolve_in_root_rel(eroot_base, rel, false).ok()?;
+    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(full) = resolve_in_root_rel(eroot_base, rel, true)
+        && fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Some(full);
     }
-    parent_resolved
+    Some(parent_resolved)
 }
 
 fn write_world_atomic(
+    root_norm: &Path,
     world_path: &Path,
     bytes: &[u8],
     existing_perms: Option<Permissions>,
 ) -> Result<(), MergeError> {
-    // Match Portage `atomic_ofstream(..., follow_links=True)`: if `world` or
-    // `world_sets` is a symlink, atomically replace the symlink's resolved
-    // target instead of unlinking/replacing the symlink itself.
-    let target_path = resolve_follow_symlink_target(world_path);
+    // Match Portage `atomic_ofstream(..., follow_links=True)` strictly confined
+    // to `root_norm`: if `world` or `world_sets` is a symlink, atomically
+    // replace its `ROOT`-confined resolved target instead of unlinking the
+    // symlink or escaping onto host `/`.
+    let target_path = resolve_in_root_path(root_norm, world_path, true)?;
     let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
     let name = target_path
         .file_name()
@@ -707,26 +751,6 @@ fn write_world_atomic(
         return Err(io_err(&target_path, source));
     }
     Ok(())
-}
-
-fn resolve_follow_symlink_target(path: &Path) -> PathBuf {
-    let mut cur = path.to_path_buf();
-    for _ in 0..40 {
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let Ok(link) = fs::read_link(&cur) else {
-                    break;
-                };
-                cur = if link.is_absolute() {
-                    link
-                } else {
-                    cur.parent().unwrap_or_else(|| Path::new(".")).join(link)
-                };
-            }
-            _ => break,
-        }
-    }
-    cur
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> MergeError {

@@ -1060,9 +1060,11 @@ fn vdb11_world_sets_routing_and_symlinked_world_preserved() {
     let fx = Fx::new("vdb11");
     let var_portage = fx.cfg.eroot.join("var/lib/portage");
     fs::create_dir_all(&var_portage).unwrap();
-    let real_world = fx.dir.join("real-world");
+    // Confined absolute symlink inside ROOT (`/etc/portage/real-world`).
+    let real_world = fx.cfg.root.join("etc/portage/real-world");
+    fs::create_dir_all(real_world.parent().unwrap()).unwrap();
     fs::write(&real_world, "sys-apps/existing\n").unwrap();
-    symlink(&real_world, var_portage.join("world")).unwrap();
+    symlink("/etc/portage/real-world", var_portage.join("world")).unwrap();
 
     let out = update_world_locked(
         &fx.cfg.eroot,
@@ -1073,7 +1075,7 @@ fn vdb11_world_sets_routing_and_symlinked_world_preserved() {
     assert_eq!(out.recorded_world, vec!["app-misc/foo", "@desktop"]);
     assert_eq!(out.deselected_world, vec!["sys-apps/existing"]);
 
-    // Symlink MUST remain a symlink and target file gets updated!
+    // Symlink MUST remain a symlink and its ROOT-confined target gets updated!
     assert!(
         fs::symlink_metadata(var_portage.join("world"))
             .unwrap()

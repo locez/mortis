@@ -18,11 +18,13 @@ use crate::root_path::{
 use crate::vdb_write::ContentsEntry;
 
 pub use mortis_store::elf::{NeededEntry, parse_needed_elf_2_lenient};
+pub(crate) use parser::refresh_needed_elf_2;
 pub use parser::{scan_elf_file, scan_image_elfs};
-use registry::{MAX_SYMLINK_CHAIN_HOPS, resolve_live_symlink_in_root, resolve_symlink_rel};
 pub use registry::{PreservedLibEntry, PreservedLibRegistry};
+use registry::{resolve_live_symlink_in_root, resolve_symlink_chain_hops};
 use search::{
-    DirKey, consumer_search_keys, default_lib_dir_keys, parent_dir_key, same_pkg_provider_dirs,
+    DirKey, collect_obj_provider_dirs, consumer_search_keys, default_lib_dir_keys, parent_dir_key,
+    parse_vdb_contents_symlinks, same_pkg_provider_dirs,
 };
 
 /// Dynamic linkage graph built from VDB `NEEDED.ELF.2` records.
@@ -30,15 +32,23 @@ use search::{
 pub struct LinkageMap {
     /// Entries indexed by owning package CPV.
     pub by_cpv: BTreeMap<String, Vec<NeededEntry>>,
+    /// Installed `CONTENTS` symlinks per CPV for cross-dir SONAME provider lookup (`M-03`).
+    syms_by_cpv: BTreeMap<String, HashMap<String, String>>,
 }
 
 impl LinkageMap {
     /// Scans all installed VDB entries under `vdb_dir` into a [`LinkageMap`].
     pub fn from_vdb(vdb_dir: &Path) -> Result<Self, MergeError> {
         let mut by_cpv = BTreeMap::new();
+        let mut syms_by_cpv = BTreeMap::new();
         let cats = match fs::read_dir(vdb_dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self { by_cpv }),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    by_cpv,
+                    syms_by_cpv,
+                });
+            }
             Err(source) => {
                 return Err(MergeError::Io {
                     path: vdb_dir.to_path_buf(),
@@ -77,11 +87,24 @@ impl LinkageMap {
                 let text = String::from_utf8_lossy(&bytes);
                 let entries = parse_needed_elf_2_lenient(&text);
                 if !entries.is_empty() {
-                    by_cpv.insert(format!("{cat_name}/{pf}"), entries);
+                    let cpv = format!("{cat_name}/{pf}");
+                    if entries.iter().any(|e| !e.soname.is_empty())
+                        && let Ok(contents_txt) =
+                            fs::read_to_string(pkg_ent.path().join("CONTENTS"))
+                    {
+                        let syms = parse_vdb_contents_symlinks(&contents_txt);
+                        if !syms.is_empty() {
+                            syms_by_cpv.insert(cpv.clone(), syms);
+                        }
+                    }
+                    by_cpv.insert(cpv, entries);
                 }
             }
         }
-        Ok(Self { by_cpv })
+        Ok(Self {
+            by_cpv,
+            syms_by_cpv,
+        })
     }
 
     /// Identifies old shared libraries (and strictly their `basename == soname`
@@ -170,16 +193,17 @@ impl LinkageMap {
             if replacing.contains(cpv.as_str()) {
                 continue;
             }
-            let same_pkg = same_pkg_provider_dirs(root, entries);
+            let pkg_syms = self.syms_by_cpv.get(cpv);
+            let same_pkg = same_pkg_provider_dirs(root, entries, pkg_syms);
+            for ((cat, soname), dirs) in &same_pkg {
+                other_providers
+                    .entry((cat.clone(), soname.clone()))
+                    .or_default()
+                    .extend(dirs.iter().cloned());
+            }
             for e in entries {
-                let cat = e.effective_category().to_owned();
-                if !e.soname.is_empty() {
-                    other_providers
-                        .entry((cat.clone(), e.soname.clone()))
-                        .or_default()
-                        .insert(parent_dir_key(root, &e.filename));
-                }
                 if !e.needed.is_empty() {
+                    let cat = e.effective_category().to_owned();
                     let c_dirs = consumer_search_keys(root, e, &defpaths, &same_pkg);
                     for req in &e.needed {
                         other_consumers
@@ -201,12 +225,22 @@ impl LinkageMap {
                 if replacing.contains(entry.cpv.as_str()) {
                     continue;
                 }
+                let mut reg_objs: Vec<(String, String, String)> = Vec::new();
+                let mut reg_syms: HashMap<String, String> = HashMap::new();
                 for raw in &entry.paths {
                     let p = normalize_rel_path(raw);
-                    let abs = resolve_in_root_rel(root, &p, false);
+                    let Ok(abs) = resolve_in_root_rel(root, &p, false) else {
+                        continue;
+                    };
                     let Ok(meta) = fs::symlink_metadata(&abs) else {
                         continue;
                     };
+                    if meta.file_type().is_symlink() {
+                        if let Ok(tgt) = fs::read_link(&abs) {
+                            reg_syms.insert(p, tgt.to_string_lossy().into_owned());
+                        }
+                        continue;
+                    }
                     if !meta.file_type().is_file() {
                         continue;
                     }
@@ -215,10 +249,7 @@ impl LinkageMap {
                     };
                     let cat = ne.effective_category().to_owned();
                     if !ne.soname.is_empty() {
-                        other_providers
-                            .entry((cat.clone(), ne.soname.clone()))
-                            .or_default()
-                            .insert(parent_dir_key(root, &p));
+                        reg_objs.push((cat.clone(), p, ne.soname.clone()));
                     }
                     if !ne.needed.is_empty() {
                         let c_dirs = consumer_search_keys(root, &ne, &defpaths, &empty_same);
@@ -230,15 +261,49 @@ impl LinkageMap {
                         }
                     }
                 }
+                let obj_pairs: Vec<(String, String)> = reg_objs
+                    .iter()
+                    .map(|(_, p, sn)| (p.clone(), sn.clone()))
+                    .collect();
+                let sym_opt = (!reg_syms.is_empty()).then_some(&reg_syms);
+                for ((cat, _, sn), dirs) in reg_objs
+                    .into_iter()
+                    .zip(collect_obj_provider_dirs(root, &obj_pairs, sym_opt, false))
+                {
+                    other_providers.entry((cat, sn)).or_default().extend(dirs);
+                }
             }
         }
+
+        let mut old_syms: HashMap<String, String> = old_contents
+            .iter()
+            .filter_map(|e| match e {
+                ContentsEntry::Sym { path, target, .. } => {
+                    Some((normalize_rel_path(path), target.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for raw in prior_preserved_paths {
+            let p = normalize_rel_path(raw);
+            if old_syms.contains_key(&p) {
+                continue;
+            }
+            if let Ok(abs) = resolve_in_root_rel(root, &p, false)
+                && fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(tgt) = fs::read_link(&abs)
+            {
+                old_syms.insert(p, tgt.to_string_lossy().into_owned());
+            }
+        }
+        let old_syms_opt = (!old_syms.is_empty()).then_some(&old_syms);
 
         struct ReplLib {
             category: String,
             soname: String,
             needed: Vec<String>,
             path: String,
-            prov_dir: DirKey,
+            prov_dirs: HashSet<DirKey>,
             search_keys: HashSet<DirKey>,
         }
         let mut repl_libs: Vec<ReplLib> = Vec::new();
@@ -248,13 +313,16 @@ impl LinkageMap {
             let Some(entries) = self.by_cpv.get(cpv) else {
                 continue;
             };
-            let same_pkg = same_pkg_provider_dirs(root, entries);
+            let pkg_syms = self.syms_by_cpv.get(cpv).or(old_syms_opt);
+            let same_pkg = same_pkg_provider_dirs(root, entries, pkg_syms);
             for e in entries {
                 if e.soname.is_empty() {
                     continue;
                 }
                 let path = normalize_rel_path(&e.filename);
-                let abs = resolve_in_root_rel(root, &path, false);
+                let Ok(abs) = resolve_in_root_rel(root, &path, false) else {
+                    continue;
+                };
                 if is_replaced_in_new(&path, &abs, &new_paths, &new_parent_keys) {
                     continue;
                 }
@@ -265,7 +333,7 @@ impl LinkageMap {
                     category: e.effective_category().to_owned(),
                     soname: e.soname.clone(),
                     needed: e.needed.clone(),
-                    prov_dir: parent_dir_key(root, &path),
+                    prov_dirs: HashSet::from([parent_dir_key(root, &path)]),
                     search_keys: consumer_search_keys(root, e, &defpaths, &same_pkg),
                     path,
                 });
@@ -277,7 +345,9 @@ impl LinkageMap {
         // libraries still needed by live consumers.
         for raw in prior_preserved_paths {
             let path = normalize_rel_path(raw);
-            let abs = resolve_in_root_rel(root, &path, false);
+            let Ok(abs) = resolve_in_root_rel(root, &path, false) else {
+                continue;
+            };
             if is_replaced_in_new(&path, &abs, &new_paths, &new_parent_keys) {
                 continue;
             }
@@ -301,10 +371,25 @@ impl LinkageMap {
                 category: ne.effective_category().to_owned(),
                 soname: ne.soname,
                 needed: ne.needed,
-                prov_dir: parent_dir_key(root, &path),
+                prov_dirs: HashSet::from([parent_dir_key(root, &path)]),
                 search_keys,
                 path,
             });
+        }
+
+        // Merge parent directories of cross-dir SONAME symlinks (and hardlinked
+        // SONAME aliases) resolving to each candidate object (`M-03`).
+        let repl_pairs: Vec<(String, String)> = repl_libs
+            .iter()
+            .map(|lib| (lib.path.clone(), lib.soname.clone()))
+            .collect();
+        for (lib, extra_dirs) in repl_libs.iter_mut().zip(collect_obj_provider_dirs(
+            root,
+            &repl_pairs,
+            old_syms_opt,
+            false,
+        )) {
+            lib.prov_dirs.extend(extra_dirs);
         }
 
         let mut repl_by_key: HashMap<(String, String), Vec<usize>> = HashMap::new();
@@ -324,14 +409,12 @@ impl LinkageMap {
             };
             let alt_vdb = other_providers.get(&key);
             let alt_new = new_typed_dirs.get(&key);
-            let untyped_same_dir = new_untyped_dirs
-                .get(&lib.soname)
-                .is_some_and(|dirs| dirs.contains(&lib.prov_dir));
+            let alt_untyped = new_untyped_dirs.get(&lib.soname);
             if consumers.iter().any(|c_dirs| {
-                c_dirs.contains(&lib.prov_dir)
+                lib.prov_dirs.iter().any(|pd| c_dirs.contains(pd))
                     && !alt_vdb.is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
                     && !alt_new.is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
-                    && !untyped_same_dir
+                    && !alt_untyped.is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
             }) {
                 keep_flags[idx] = true;
                 queue.push_back(idx);
@@ -354,13 +437,16 @@ impl LinkageMap {
                     continue;
                 }
                 if let Some(deps) = repl_by_key.get(&key) {
+                    let alt_untyped = new_untyped_dirs.get(&req);
                     for &dep_idx in deps {
-                        let untyped_same_dir = new_untyped_dirs
-                            .get(&req)
-                            .is_some_and(|dirs| dirs.contains(&repl_libs[dep_idx].prov_dir));
+                        let untyped_covered =
+                            alt_untyped.is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)));
                         if !keep_flags[dep_idx]
-                            && !untyped_same_dir
-                            && c_dirs.contains(&repl_libs[dep_idx].prov_dir)
+                            && !untyped_covered
+                            && repl_libs[dep_idx]
+                                .prov_dirs
+                                .iter()
+                                .any(|pd| c_dirs.contains(pd))
                         {
                             keep_flags[dep_idx] = true;
                             queue.push_back(dep_idx);
@@ -377,41 +463,17 @@ impl LinkageMap {
             if !keep_flags[idx] {
                 continue;
             }
-            let abs = resolve_in_root_rel(root, &lib.path, true);
-            if let Ok(st) = fs::symlink_metadata(&abs) {
-                preserved_inodes.insert((st.dev(), st.ino()), lib.soname.clone());
+            if let Ok(abs) = resolve_in_root_rel(root, &lib.path, true) {
+                if let Ok(st) = fs::symlink_metadata(&abs) {
+                    preserved_inodes.insert((st.dev(), st.ino()), lib.soname.clone());
+                }
+                preserved_canon.insert(abs, lib.soname.clone());
             }
-            preserved_canon.insert(abs, lib.soname.clone());
             preserved_objs.insert(lib.path, lib.soname);
         }
 
         if preserved_objs.is_empty() {
             return Vec::new();
-        }
-
-        // Preserve ONLY symlinks whose basename equals the preserved library's SONAME
-        // (matching `vartree.py:3672-3701`; never preserve unversioned `.so` linker links),
-        // plus any intermediate hops along multi-hop SONAME symlink chains.
-        let mut old_syms: HashMap<String, String> = old_contents
-            .iter()
-            .filter_map(|e| match e {
-                ContentsEntry::Sym { path, target, .. } => {
-                    Some((normalize_rel_path(path), target.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        for raw in prior_preserved_paths {
-            let p = normalize_rel_path(raw);
-            if old_syms.contains_key(&p) {
-                continue;
-            }
-            let abs = resolve_in_root_rel(root, &p, false);
-            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
-                && let Ok(tgt) = fs::read_link(&abs)
-            {
-                old_syms.insert(p, tgt.to_string_lossy().into_owned());
-            }
         }
 
         let mut out: BTreeSet<String> = preserved_objs.keys().cloned().collect();
@@ -422,7 +484,9 @@ impl LinkageMap {
             for entry in old_contents {
                 if let ContentsEntry::Obj { path, .. } = entry {
                     let norm = normalize_rel_path(path);
-                    let abs = resolve_in_root_rel(root, &norm, false);
+                    let Ok(abs) = resolve_in_root_rel(root, &norm, false) else {
+                        continue;
+                    };
                     if !is_replaced_in_new(&norm, &abs, &new_paths, &new_parent_keys)
                         && let Ok(st) = fs::symlink_metadata(&abs)
                         && st.file_type().is_file()
@@ -433,11 +497,16 @@ impl LinkageMap {
                 }
             }
         }
+        // Preserve ONLY symlinks whose basename equals the preserved library's SONAME
+        // (matching `vartree.py:3672-3701`; never preserve unversioned `.so` linker links),
+        // plus any intermediate hops along multi-hop SONAME symlink chains.
         for sym_path in old_syms.keys() {
             let Some(base) = Path::new(sym_path).file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let sym_abs = resolve_in_root_rel(root, sym_path, false);
+            let Ok(sym_abs) = resolve_in_root_rel(root, sym_path, false) else {
+                continue;
+            };
             if is_replaced_in_new(sym_path, &sym_abs, &new_paths, &new_parent_keys) {
                 continue;
             }
@@ -445,19 +514,21 @@ impl LinkageMap {
             else {
                 continue;
             };
-            let resolved_abs = resolve_in_root_rel(root, &resolved_rel, true);
+            let resolved_abs = resolve_in_root_rel(root, &resolved_rel, true).ok();
             let target_soname = preserved_objs
                 .get(&resolved_rel)
-                .or_else(|| preserved_canon.get(&resolved_abs))
+                .or_else(|| resolved_abs.as_ref().and_then(|a| preserved_canon.get(a)))
                 .or_else(|| {
-                    fs::symlink_metadata(&resolved_abs)
-                        .ok()
+                    resolved_abs
+                        .as_deref()
+                        .and_then(|a| fs::symlink_metadata(a).ok())
                         .and_then(|st| preserved_inodes.get(&(st.dev(), st.ino())))
                 });
             if target_soname.is_some_and(|sn| sn == base) {
                 for hop in hops {
-                    let hop_abs = resolve_in_root_rel(root, &hop, false);
-                    if !is_replaced_in_new(&hop, &hop_abs, &new_paths, &new_parent_keys) {
+                    if let Ok(hop_abs) = resolve_in_root_rel(root, &hop, false)
+                        && !is_replaced_in_new(&hop, &hop_abs, &new_paths, &new_parent_keys)
+                    {
                         out.insert(hop);
                     }
                 }
@@ -496,7 +567,7 @@ impl LinkageMap {
         struct PlibInfo {
             cpv: String,
             path: String,
-            prov_dir: DirKey,
+            prov_dirs: HashSet<DirKey>,
             category: String,
             soname: String,
             needed: Vec<String>,
@@ -515,7 +586,13 @@ impl LinkageMap {
 
             for raw in &entry.paths {
                 let p = normalize_rel_path(raw);
-                let abs = resolve_in_root_rel(root, &p, false);
+                let Ok(abs) = resolve_in_root_rel(root, &p, false) else {
+                    missing_by_cpv
+                        .entry(entry.cpv.clone())
+                        .or_default()
+                        .insert(p);
+                    continue;
+                };
                 let Ok(meta) = fs::symlink_metadata(&abs) else {
                     missing_by_cpv
                         .entry(entry.cpv.clone())
@@ -526,15 +603,16 @@ impl LinkageMap {
                 if meta.file_type().is_symlink() {
                     syms.push(p);
                 } else if meta.is_file() {
-                    let canon = resolve_in_root_rel(root, &p, true);
+                    if let Ok(canon) = resolve_in_root_rel(root, &p, true) {
+                        reg_by_canon.insert(canon, p.clone());
+                    }
                     reg_by_path.insert(p.clone(), p.clone());
-                    reg_by_canon.insert(canon, p.clone());
                     reg_by_inode.insert((meta.dev(), meta.ino()), p.clone());
                     let basename = Path::new(&p)
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let prov_dir = parent_dir_key(root, &p);
+                    let prov_dirs = HashSet::from([parent_dir_key(root, &p)]);
                     let (category, soname, needed, search_keys) =
                         match scan_elf_file(&abs, &p).ok().flatten() {
                             Some(ne) => {
@@ -552,7 +630,7 @@ impl LinkageMap {
                     plib_objs.push(PlibInfo {
                         cpv: entry.cpv.clone(),
                         path: p,
-                        prov_dir,
+                        prov_dirs,
                         category,
                         soname,
                         needed,
@@ -584,23 +662,44 @@ impl LinkageMap {
             }
         }
 
+        // Include parent directories of preserved SONAME symlinks targeting each
+        // preserved object (`M-03`, e.g. `/usr/lib64/libfoo.so.1 -> pkg/libfoo.so.1.0.0`).
+        for info in &mut plib_objs {
+            if let Some(syms) = symlinks_by_target.get(&info.path) {
+                for (_, sym_path) in syms {
+                    if Path::new(sym_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|base| base == info.soname)
+                    {
+                        info.prov_dirs.insert(parent_dir_key(root, sym_path));
+                    }
+                }
+            }
+        }
+
         let mut live_providers: HashMap<(String, String), HashSet<DirKey>> = HashMap::new();
         let mut live_consumers: HashMap<(String, String), Vec<HashSet<DirKey>>> = HashMap::new();
         for (cpv, entries) in &self.by_cpv {
             if excluded.contains(cpv.as_str()) {
                 continue;
             }
-            let same_pkg = same_pkg_provider_dirs(root, entries);
+            let pkg_syms = self.syms_by_cpv.get(cpv);
+            let same_pkg = same_pkg_provider_dirs(root, entries, pkg_syms);
+            let mut live_objs: Vec<(String, String, String)> = Vec::new();
             for e in entries {
-                if fs::symlink_metadata(resolve_in_root_rel(root, &e.filename, false)).is_err() {
+                if !resolve_in_root_rel(root, &e.filename, false)
+                    .is_ok_and(|p| fs::symlink_metadata(&p).is_ok())
+                {
                     continue;
                 }
                 let cat = e.effective_category().to_owned();
                 if !e.soname.is_empty() {
-                    live_providers
-                        .entry((cat.clone(), e.soname.clone()))
-                        .or_default()
-                        .insert(parent_dir_key(root, &e.filename));
+                    live_objs.push((
+                        cat.clone(),
+                        normalize_rel_path(&e.filename),
+                        e.soname.clone(),
+                    ));
                 }
                 if !e.needed.is_empty() {
                     let c_dirs = consumer_search_keys(root, e, &defpaths, &same_pkg);
@@ -611,6 +710,16 @@ impl LinkageMap {
                             .push(c_dirs.clone());
                     }
                 }
+            }
+            let obj_pairs: Vec<(String, String)> = live_objs
+                .iter()
+                .map(|(_, p, sn)| (p.clone(), sn.clone()))
+                .collect();
+            for ((cat, _, sn), dirs) in live_objs
+                .into_iter()
+                .zip(collect_obj_provider_dirs(root, &obj_pairs, pkg_syms, true))
+            {
+                live_providers.entry((cat, sn)).or_default().extend(dirs);
             }
         }
 
@@ -636,7 +745,7 @@ impl LinkageMap {
             };
             let alt = live_providers.get(&key);
             let needed = consumers.iter().any(|c_dirs| {
-                c_dirs.contains(&info.prov_dir)
+                info.prov_dirs.iter().any(|pd| c_dirs.contains(pd))
                     && !alt.is_some_and(|dirs| dirs.iter().any(|d| c_dirs.contains(d)))
             });
             if needed {
@@ -658,7 +767,11 @@ impl LinkageMap {
                 }
                 if let Some(dep_idxs) = by_soname.get(&key) {
                     for &dep_idx in dep_idxs {
-                        if !needed_flags[dep_idx] && cur_dirs.contains(&plib_objs[dep_idx].prov_dir)
+                        if !needed_flags[dep_idx]
+                            && plib_objs[dep_idx]
+                                .prov_dirs
+                                .iter()
+                                .any(|pd| cur_dirs.contains(pd))
                         {
                             needed_flags[dep_idx] = true;
                             queue.push_back(dep_idx);
@@ -729,8 +842,25 @@ fn index_new_providers(
 ) {
     let mut new_paths: HashSet<String> = HashSet::new();
     let mut new_parent_keys: HashSet<ParentKey> = HashSet::new();
+    let mut new_non_dir_paths: HashSet<String> = HashSet::new();
+    let mut new_non_dir_keys: HashSet<ParentKey> = HashSet::new();
     let mut new_typed_dirs: HashMap<(String, String), HashSet<DirKey>> = HashMap::new();
     let mut new_untyped_dirs: HashMap<String, HashSet<DirKey>> = HashMap::new();
+
+    for entry in new_contents {
+        let p = normalize_rel_path(entry.path());
+        let key = parent_key_in_root(root, &p);
+        if !matches!(entry, ContentsEntry::Dir { .. }) {
+            if let Some(ref k) = key {
+                new_non_dir_keys.insert(k.clone());
+            }
+            new_non_dir_paths.insert(p.clone());
+        }
+        if let Some(k) = key {
+            new_parent_keys.insert(k);
+        }
+        new_paths.insert(p);
+    }
 
     let mut elf_by_path: HashMap<String, (String, String)> = HashMap::new();
     let mut elf_by_canon: HashMap<PathBuf, (String, String)> = HashMap::new();
@@ -739,6 +869,12 @@ fn index_new_providers(
             continue;
         }
         let p = normalize_rel_path(&e.filename);
+        // Never index stale/ghost `new_elfs` entries absent from `new_contents` (`M-04`).
+        if !new_non_dir_paths.contains(&p)
+            && !parent_key_in_root(root, &p).is_some_and(|k| new_non_dir_keys.contains(&k))
+        {
+            continue;
+        }
         let cat = e.effective_category().to_owned();
         let pdir = parent_dir_key(root, &p);
         new_typed_dirs
@@ -751,10 +887,9 @@ fn index_new_providers(
                 .or_default()
                 .insert(pdir);
         }
-        elf_by_canon.insert(
-            resolve_in_root_rel(root, &p, true),
-            (cat.clone(), e.soname.clone()),
-        );
+        if let Ok(canon) = resolve_in_root_rel(root, &p, true) {
+            elf_by_canon.insert(canon, (cat.clone(), e.soname.clone()));
+        }
         elf_by_path.insert(p, (cat, e.soname.clone()));
     }
 
@@ -769,15 +904,10 @@ fn index_new_providers(
         .collect();
 
     for entry in new_contents {
-        let p = normalize_rel_path(entry.path());
-        if let Some(key) = parent_key_in_root(root, &p) {
-            new_parent_keys.insert(key);
-        }
-        new_paths.insert(p.clone());
-
         if matches!(entry, ContentsEntry::Dir { .. }) {
             continue;
         }
+        let p = normalize_rel_path(entry.path());
         let pdir = parent_dir_key(root, &p);
         let Some(name) = Path::new(&p).file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -791,9 +921,9 @@ fn index_new_providers(
                     .get(&tgt)
                     .cloned()
                     .or_else(|| {
-                        elf_by_canon
-                            .get(&resolve_in_root_rel(root, &tgt, true))
-                            .cloned()
+                        resolve_in_root_rel(root, &tgt, true)
+                            .ok()
+                            .and_then(|c| elf_by_canon.get(&c).cloned())
                     })
                     .or_else(|| scan_elf_cat_soname(root, &tgt))
             })
@@ -811,7 +941,8 @@ fn index_new_providers(
                 .or_default()
                 .insert(pdir);
         } else if new_elfs.is_empty()
-            && fs::symlink_metadata(resolve_in_root_rel(root, &p, false)).is_err()
+            && resolve_in_root_rel(root, &p, false)
+                .is_ok_and(|abs| fs::symlink_metadata(&abs).is_err())
         {
             // Purely synthetic `ContentsEntry` unit tests (where replacement files
             // were not materialized on disk and no `new_elfs` were provided):
@@ -827,7 +958,7 @@ fn index_new_providers(
 }
 
 fn scan_elf_cat_soname(root: &Path, rel: &str) -> Option<(String, String)> {
-    let abs = resolve_in_root_rel(root, rel, true);
+    let abs = resolve_in_root_rel(root, rel, true).ok()?;
     if !fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_file()) {
         return None;
     }
@@ -846,38 +977,4 @@ fn is_replaced_in_new(
 ) -> bool {
     new_paths.contains(norm_path)
         || parent_key_confined(abs_confined).is_some_and(|k| new_parent_keys.contains(&k))
-}
-
-/// Follows a symlink chain starting at `start` (up to [`MAX_SYMLINK_CHAIN_HOPS`]
-/// with cycle detection), returning `(final_target_rel, visited_owned_hops)`.
-fn resolve_symlink_chain_hops(
-    root: &Path,
-    start: &str,
-    syms: &HashMap<String, String>,
-) -> Option<(String, Vec<String>)> {
-    let mut cur = normalize_rel_path(start);
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut hops: Vec<String> = Vec::new();
-
-    for _ in 0..=MAX_SYMLINK_CHAIN_HOPS {
-        if !visited.insert(cur.clone()) {
-            return None;
-        }
-        let target = if let Some(t) = syms.get(&cur) {
-            hops.push(cur.clone());
-            t.clone()
-        } else {
-            let abs = resolve_in_root_rel(root, &cur, false);
-            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
-                && let Ok(t) = fs::read_link(&abs)
-            {
-                t.to_string_lossy().into_owned()
-            } else {
-                return (!hops.is_empty()).then_some((cur, hops));
-            }
-        };
-        let next = resolve_symlink_rel(&cur, &target);
-        cur = next;
-    }
-    None
 }

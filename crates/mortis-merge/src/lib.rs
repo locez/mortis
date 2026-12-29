@@ -14,6 +14,7 @@ pub mod finalize;
 pub mod fs_ops;
 pub mod mask;
 pub mod mtimedb;
+mod preflight;
 pub mod prepare;
 mod preserved;
 pub mod protect;
@@ -25,12 +26,15 @@ pub mod vdb_write;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use mortis_store::StoreError;
 use mortis_store::config::PortageConfig;
 
-pub use prepare::{PreparedBinpkg, commit_prepared_binpkg, prepare_binpkg};
+pub use prepare::{
+    PreparedBinpkg, commit_prepared_binpkg, prepare_binpkg, prepare_binpkg_from_file,
+};
 pub use transaction::{BinpkgMergeInput, StagedMergeInput};
 
 /// Feature flags relevant to package merging and unmerging.
@@ -811,6 +815,16 @@ impl<'a> MergeEngine<'a> {
     /// Unpacks and merges a verified binary package archive (`.gpkg.tar` / `.tbz2`).
     pub fn merge_binpkg(&self, input: &BinpkgMergeInput) -> Result<MergeResult, MergeError> {
         transaction::merge_binpkg(self, input)
+    }
+
+    /// Unpacks and merges a caller-opened verified binary package [`File`]
+    /// without reopening `input.pkg_path` (`S-05` single-fd boundary).
+    pub fn merge_binpkg_from_file(
+        &self,
+        input: &BinpkgMergeInput,
+        file: File,
+    ) -> Result<MergeResult, MergeError> {
+        transaction::merge_binpkg_from_file(self, input, file)
     }
 
     /// Commits a pre-extracted [`PreparedBinpkg`] against live `/` and VDB.

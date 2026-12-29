@@ -6,7 +6,8 @@
 //! Owner: `exec` worker.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,23 +17,21 @@ use mortis_store::lock::LockGuard;
 use mortis_store::vdb::read_vdb_field;
 
 use crate::collision::{CollisionPolicy, check_collisions_for_merge};
-use crate::elf::{
-    LinkageMap, NeededEntry, PreservedLibEntry, PreservedLibRegistry, format_needed_elf_2,
-    parse_needed_elf_2, scan_image_elfs,
-};
+use crate::elf::{LinkageMap, NeededEntry, PreservedLibEntry, PreservedLibRegistry};
 use crate::fs_ops::{
     UnmergeReport, eprefix_for, install_image_tree_with_xattrs, is_env_d_path, is_info_dir_path,
     is_ld_so_conf_path, is_shared_lib_path,
 };
 use crate::mask;
-pub use crate::prepare::find_ro_mounts_from_mountinfo;
-use crate::prepare::{
-    abort_on_collisions, alloc_secure_staging_dir, base_slot, check_empty_package_abort,
-    check_target_mounts_writable, collect_replacing_versions, effective_install_mask,
-    ensure_required_meta, existing_soft_blockers, find_ebuild_in, find_slot_instances, has_phase,
+pub use crate::preflight::find_ro_mounts_from_mountinfo;
+use crate::preflight::{
+    abort_on_collisions, base_slot, check_empty_package_abort, check_target_mounts_writable,
+    collect_replacing_versions, effective_install_mask, ensure_required_meta,
+    existing_soft_blockers, find_ebuild_in, find_slot_instances, has_phase,
     has_restrict_preserve_libs, read_counter, read_trimmed, resolve_defined_phases,
-    sync_touched_mounts, validate_image_no_newlines,
+    sync_touched_mounts, validate_image_paths,
 };
+use crate::prepare::alloc_secure_staging_dir;
 use crate::preserved::{
     append_preserved_contents, collect_slot_preserved_paths, prune_unused_preserved,
     read_vdb_contents, reconcile_preserved_handoffs, remove_dir_all_writable,
@@ -45,8 +44,8 @@ use crate::unmerge_ops::{
     unmerge_contents_diff_with_owners,
 };
 use crate::vdb_write::{
-    ContentsEntry, commit_vdb_dir, consolidate_metadata_file, next_counter, stage_vdb_dir,
-    try_format_contents, write_atomic_file, write_binpkg_md5,
+    ContentsEntry, ContentsStream, commit_vdb_dir_with_notices, consolidate_metadata_file,
+    next_counter, stage_vdb_dir, try_format_contents, write_atomic_file, write_binpkg_md5,
 };
 use crate::{
     LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseKind, PhaseRequest,
@@ -166,6 +165,17 @@ pub fn merge_binpkg(
     input: &BinpkgMergeInput,
 ) -> Result<MergeResult, MergeError> {
     let prepared = crate::prepare::prepare_binpkg(engine.config(), input)?;
+    crate::prepare::commit_prepared_binpkg(engine, prepared)
+}
+
+/// Unpacks a caller-opened verified binary package [`File`] without reopening
+/// `input.pkg_path` (`S-05` single-fd boundary) and runs the full merge transaction.
+pub fn merge_binpkg_from_file(
+    engine: &MergeEngine<'_>,
+    input: &BinpkgMergeInput,
+    file: File,
+) -> Result<MergeResult, MergeError> {
+    let prepared = crate::prepare::prepare_binpkg_from_file(engine.config(), input, file)?;
     crate::prepare::commit_prepared_binpkg(engine, prepared)
 }
 
@@ -372,14 +382,30 @@ pub(crate) fn merge_core(
         .iter()
         .any(|r| r.parsed.version > parsed.version);
 
-    // Ensure required VDB keys, run `instprep` (NO locks held!), and apply
-    // `INSTALL_MASK` before preflight checks.
+    // Ensure required VDB keys, then for binpkgs run `pkg_pretend`, `pkg_setup`
+    // (including when `has_bashrc` is active), and `instprep` (strictly binpkg-only!)
+    // BEFORE `INSTALL_MASK` and collision checks, with ZERO locks held (`M-06`).
     ensure_required_meta(input.build_info_dir, &parsed, input.slot)?;
     let mut notices = Vec::new();
-    if config.features.needs_instprep {
+    let has_bashrc = config.has_bashrc_for(input.cpv, input.slot);
+    let run_pretend = input.is_binpkg && has_phase(input.defined_phases, "pretend");
+    let run_setup = input.is_binpkg && (has_phase(input.defined_phases, "setup") || has_bashrc);
+    let run_instprep = input.is_binpkg && config.features.needs_instprep;
+    let run_preinst = has_phase(input.defined_phases, "preinst")
+        || has_bashrc
+        || config.features.requires_preinst_hook();
+
+    for (enabled, kind) in [
+        (run_pretend, PhaseKind::Pretend),
+        (run_setup, PhaseKind::Setup),
+        (run_instprep, PhaseKind::Instprep),
+    ] {
+        if !enabled {
+            continue;
+        }
         notices.extend(engine.hook().run_phase(&PhaseRequest {
             cpv: input.cpv.to_owned(),
-            phase: PhaseKind::Instprep,
+            phase: kind,
             ebuild_path: input.ebuild_path.clone(),
             build_dir: Some(input.build_dir.to_path_buf()),
             image_dir: Some(input.image_dir.to_path_buf()),
@@ -395,11 +421,10 @@ pub(crate) fn merge_core(
         mask::apply_install_mask(input.image_dir, &eprefix, &effective_mask)?;
     }
 
-    // 1. Preflight checks before mutating `/` (`FS-12` newline/CR scan, `FS-19`
-    // empty-replaces-non-empty guard + RO-mount check, `FS-13` SUID hardlink
-    // `_security_check`, and `FS-4`/`FS-11`/`FS-15` collision check under
-    // `plib -> vdb_dir` lock order, released before hooks!).
-    validate_image_no_newlines(input.image_dir)?;
+    // 1. Preflight checks before mutating `/` (`FS-12` newline/CR/UTF-8 scan,
+    // `FS-19` empty-replaces-non-empty guard + RO-mount check, and collision
+    // check under `plib -> vdb_dir` lock order, released before `pkg_preinst`!).
+    validate_image_paths(input.image_dir)?;
     check_empty_package_abort(config, input.cpv, input.image_dir, &initial_replacing)?;
     check_target_mounts_writable(config, input.image_dir)?;
 
@@ -417,30 +442,17 @@ pub(crate) fn merge_core(
             collision_policy(config),
             &exempt_cpvs,
             &preserved_reg,
+            input.image_xattrs,
         )?;
         abort_on_collisions(&coll.collisions)?;
         live_blockers
     };
 
-    // 2. Run binpkg `pkg_pretend`/`pkg_setup`, `pkg_preinst` (or bashrc /
-    // `suidctl` / `selinux` / `*-backup`) with ZERO locks held!
-    let run_pretend = input.is_binpkg && has_phase(input.defined_phases, "pretend");
-    let run_setup = input.is_binpkg && has_phase(input.defined_phases, "setup");
-    let has_bashrc = config.has_bashrc_for(input.cpv, input.slot);
-    let run_preinst = has_phase(input.defined_phases, "preinst")
-        || has_bashrc
-        || config.features.requires_preinst_hook();
-    for (enabled, kind) in [
-        (run_pretend, PhaseKind::Pretend),
-        (run_setup, PhaseKind::Setup),
-        (run_preinst, PhaseKind::Preinst),
-    ] {
-        if !enabled {
-            continue;
-        }
+    // 2. Run `pkg_preinst` (or bashrc / `suidctl` / `selinux`) with ZERO locks held!
+    if run_preinst {
         notices.extend(engine.hook().run_phase(&PhaseRequest {
             cpv: input.cpv.to_owned(),
-            phase: kind,
+            phase: PhaseKind::Preinst,
             ebuild_path: input.ebuild_path.clone(),
             build_dir: Some(input.build_dir.to_path_buf()),
             image_dir: Some(input.image_dir.to_path_buf()),
@@ -449,38 +461,37 @@ pub(crate) fn merge_core(
             replaced_by_version: None,
             is_binpkg: input.is_binpkg,
         })?);
-    }
-    if run_preinst {
         // Re-validate in case `pkg_preinst` created new files inside `${D}`.
-        validate_image_no_newlines(input.image_dir)?;
-    } else if !effective_mask.is_empty() {
-        // Persist `INSTALL_MASK` into `build-info/INSTALL_MASK` on zero-hook path (`VDB-15`).
-        let mask_file = input.build_info_dir.join("INSTALL_MASK");
-        if !mask_file.is_file() {
-            fs::write(&mask_file, format!("{}\n", effective_mask.join(" ")))
-                .map_err(|e| io_err(&mask_file, e))?;
+        validate_image_paths(input.image_dir)?;
+    }
+    // Always sync `build-info/INSTALL_MASK` to local host `effective_mask`
+    // (never skip on `run_preinst` and never retain stale binhost masks, `M-09`).
+    let mask_file = input.build_info_dir.join("INSTALL_MASK");
+    if effective_mask.is_empty() {
+        match fs::remove_file(&mask_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&mask_file, e)),
         }
+    } else {
+        fs::write(&mask_file, format!("{}\n", effective_mask.join(" ")))
+            .map_err(|e| io_err(&mask_file, e))?;
     }
     if config.features.sfperms && !run_preinst && !input.sfperms_applied {
         mask::apply_sfperms(input.image_dir)?;
     }
 
-    // 3. Ensure NEEDED.ELF.2 exists in build-info before staging VDB (after pkg_preinst).
-    let needed_file = input.build_info_dir.join("NEEDED.ELF.2");
-    let new_elfs: Vec<NeededEntry> = if needed_file.is_file() {
-        let text = fs::read_to_string(&needed_file).map_err(|e| io_err(&needed_file, e))?;
-        parse_needed_elf_2(&text)?
-    } else {
-        let elfs = match input.pre_scanned_elfs {
-            Some(elfs) if !run_preinst && !config.features.needs_instprep => elfs,
-            _ => scan_image_elfs(input.image_dir)?,
-        };
-        if !elfs.is_empty() {
-            fs::write(&needed_file, format_needed_elf_2(&elfs))
-                .map_err(|e| io_err(&needed_file, e))?;
-        }
-        elfs
-    };
+    // 3. Refresh `build-info/NEEDED.ELF.2` against files actually present in
+    //    `image_dir` after `INSTALL_MASK`/`instprep`/`pkg_preinst` (`M-04`).
+    let pre_scanned = input
+        .pre_scanned_elfs
+        .filter(|_| input.install_mask_applied || effective_mask.is_empty());
+    let new_elfs = crate::elf::refresh_needed_elf_2(
+        input.build_info_dir,
+        input.image_dir,
+        run_preinst || run_instprep,
+        pre_scanned,
+    )?;
 
     // 4-6. Critical merge phase under strict Portage lock order:
     //      `confmem -> preserved_libs_registry -> vdb_dir`.
@@ -531,6 +542,7 @@ pub(crate) fn merge_core(
             collision_policy(config),
             &exempt_cpvs,
             &preserved_reg,
+            input.image_xattrs,
         )?;
         abort_on_collisions(&coll.collisions)?;
 
@@ -557,8 +569,10 @@ pub(crate) fn merge_core(
         let eapi_str = read_vdb_field(input.build_info_dir, "EAPI").unwrap_or_default();
         let rewrite_d_symlinks = eapi_str.parse::<u32>().unwrap_or(0) <= 8;
 
-        // Disarm cleanup guard once live `/` mutation begins (`FS-9`) so crash
-        // remnants in `-MERGING-<pf>` survive for recovery rather than losing VDB state.
+        // Open streaming `-MERGING-<pf>/CONTENTS` and disarm cleanup guard once
+        // live `/` mutation begins (`FS-9`, `M-05`) so crash remnants carry
+        // every already-placed entry for recovery.
+        let mut contents_stream = ContentsStream::create(&merging_dir.join("CONTENTS"))?;
         merging_guard.1 = false;
         let install_rep = install_image_tree_with_xattrs(
             config,
@@ -569,7 +583,9 @@ pub(crate) fn merge_core(
             downgrade,
             input.image_xattrs,
             rewrite_d_symlinks,
+            Some(&mut contents_stream),
         )?;
+        drop(contents_stream);
         notices.extend(install_rep.notices);
         if confmem != confmem_orig {
             confmem.store_unlocked(&cm_path)?;
@@ -753,7 +769,7 @@ pub(crate) fn merge_core(
             PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
         let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
 
-        commit_vdb_dir(&merging_dir, &final_vdb_dir)?;
+        commit_vdb_dir_with_notices(&merging_dir, &final_vdb_dir, &mut notices)?;
         merging_guard.1 = false;
 
         for old in &replacing {
@@ -859,7 +875,12 @@ pub(crate) fn merge_core(
     }
 
     if config.features.merge_sync {
-        sync_touched_mounts(config, &final_contents);
+        sync_touched_mounts(
+            config,
+            final_contents
+                .iter()
+                .chain(replacing.iter().flat_map(|old| old.contents.iter())),
+        );
     }
 
     Ok(MergeResult {

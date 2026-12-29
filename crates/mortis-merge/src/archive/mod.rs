@@ -16,10 +16,16 @@ use mortis_pms::Cpv;
 use mortis_store::digest::MultiHasher;
 
 use crate::MergeError;
+pub(crate) use tar::{
+    EtcAccountsFingerprint, ExtractedOwnerEntry, etc_accounts_fingerprint, reapply_image_ownership,
+};
 use tar::{ExtractPolicy, PaxState, discard_exact, extract_tar_impl, next_tar_entry};
 
 const IO_BUF_CAP: usize = 128 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Default safe zstd decompression window cap (2^27 = 128 MiB), preventing
+/// multi-GiB per-worker RAM exhaustion from crafted zstd frames (`S-12`).
+const ZSTD_WINDOW_LOG_MAX: u32 = 27;
 
 /// Detected archive compression format (matching Portage `compression_probe.py`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,11 +85,9 @@ pub fn decompress_reader<'a>(
             let mut decoder =
                 zstd::stream::read::Decoder::new(BufReader::with_capacity(IO_BUF_CAP, reader))
                     .map_err(|e| arch(format!("zstd init: {e}")))?;
-            if usize::BITS >= 64 {
-                decoder
-                    .window_log_max(31)
-                    .map_err(|e| arch(format!("zstd window_log_max: {e}")))?;
-            }
+            decoder
+                .window_log_max(ZSTD_WINDOW_LOG_MAX)
+                .map_err(|e| arch(format!("zstd window_log_max: {e}")))?;
             Ok(Box::new(decoder))
         }
         Compression::Xz => Ok(Box::new(lzma_rust2::XzReader::new(
@@ -106,6 +110,7 @@ pub fn extract_tar_with_xattrs(
     dest_dir: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
     extract_tar_impl(reader, dest_dir, None, Path::new("/"), ExtractPolicy::Full)
+        .map(|(xattrs, _)| xattrs)
 }
 
 /// Like [`extract_tar_with_xattrs`], resolving `uname`/`gname` ownership
@@ -115,7 +120,7 @@ pub fn extract_tar_with_xattrs_for_root(
     dest_dir: &Path,
     root: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
-    extract_tar_impl(reader, dest_dir, None, root, ExtractPolicy::Full)
+    extract_tar_impl(reader, dest_dir, None, root, ExtractPolicy::Full).map(|(xattrs, _)| xattrs)
 }
 
 /// Extracts a `.gpkg.tar` archive into `work_dir` in a single sequential pass
@@ -133,12 +138,42 @@ pub fn extract_binpkg_for_root(
     work_dir: &Path,
     root: &Path,
 ) -> Result<ExtractedBinpkg, MergeError> {
+    let file = File::open(pkg_path).at(pkg_path)?;
+    extract_binpkg_from_file(file, pkg_path, work_dir, root)
+}
+
+/// Like [`extract_binpkg_for_root`], extracting directly from a caller-opened
+/// [`File`] descriptor without reopening `pkg_path` (`S-05` single-fd boundary).
+///
+/// `pkg_path` is used strictly for error diagnostics and fallback `CATEGORY`
+/// inference when `build-info/CATEGORY` is absent from the archive.
+pub fn extract_binpkg_from_file(
+    file: File,
+    pkg_path: &Path,
+    work_dir: &Path,
+    root: &Path,
+) -> Result<ExtractedBinpkg, MergeError> {
+    extract_binpkg_from_file_with_owners(file, pkg_path, work_dir, root).map(|(ext, _)| ext)
+}
+
+pub(crate) fn extract_binpkg_from_file_with_owners(
+    mut file: File,
+    pkg_path: &Path,
+    work_dir: &Path,
+    root: &Path,
+) -> Result<(ExtractedBinpkg, Vec<ExtractedOwnerEntry>), MergeError> {
     let (metadata_dir, image_dir) = (work_dir.join("build-info"), work_dir.join("image"));
     fs::create_dir_all(&metadata_dir).at(&metadata_dir)?;
     fs::create_dir_all(&image_dir).at(&image_dir)?;
 
-    let mut file = File::open(pkg_path).at(pkg_path)?;
-    let file_len = file.metadata().at(pkg_path)?.len();
+    let meta = file.metadata().at(pkg_path)?;
+    if !meta.file_type().is_file() {
+        return Err(arch(format!(
+            "binary package is not a regular file: '{}'",
+            pkg_path.display()
+        )));
+    }
+    let file_len = meta.len();
     if file_len >= 16 {
         let mut t = [0u8; 16];
         file.seek(SeekFrom::End(-16)).at(pkg_path)?;
@@ -147,15 +182,18 @@ pub fn extract_binpkg_for_root(
             return Err(arch("unsupported legacy .tbz2/xpak format (use .gpkg.tar)"));
         }
     }
-    let (prefix, binpkg_md5, image_xattrs) =
+    let (prefix, binpkg_md5, image_xattrs, image_owners) =
         extract_gpkg_single_pass(file, pkg_path, file_len, &metadata_dir, &image_dir, root)?;
     ensure_category_and_pf(&metadata_dir, pkg_path, &prefix)?;
-    Ok(ExtractedBinpkg {
-        metadata_dir,
-        image_dir,
-        binpkg_md5,
-        image_xattrs,
-    })
+    Ok((
+        ExtractedBinpkg {
+            metadata_dir,
+            image_dir,
+            binpkg_md5,
+            image_xattrs,
+        },
+        image_owners,
+    ))
 }
 
 type XattrMap = BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>;
@@ -325,12 +363,13 @@ fn extract_gpkg_single_pass(
     metadata_dir: &Path,
     image_dir: &Path,
     root: &Path,
-) -> Result<(String, String, XattrMap), MergeError> {
+) -> Result<(String, String, XattrMap, Vec<ExtractedOwnerEntry>), MergeError> {
     let (prefix, expected) = index_gpkg_manifest(&mut file, pkg_path, file_len)?;
     file.seek(SeekFrom::Start(0)).at(pkg_path)?;
 
     let mut br = BufReader::with_capacity(IO_BUF_CAP, Md5Reader::new(file));
-    let (mut pax, mut image_xattrs) = (PaxState::default(), BTreeMap::new());
+    let (mut pax, mut image_xattrs, mut image_owners) =
+        (PaxState::default(), BTreeMap::new(), Vec::new());
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let (mut got_meta, mut got_img) = (false, false);
     while let Some(entry) = next_tar_entry(&mut br, &mut pax)? {
@@ -405,9 +444,10 @@ fn extract_gpkg_single_pass(
             // tampered archive reports a clean digest mismatch.
             io::copy(&mut hashed, &mut io::sink()).at(pkg_path)?;
             hashed.hasher.verify(Some(*exp_sz), digests)?;
-            let xattrs = extract_res?;
+            let (xattrs, owners) = extract_res?;
             if keep_xattrs {
                 image_xattrs = xattrs;
+                image_owners = owners;
             }
         } else {
             let mut hashed = MemberHasher {
@@ -433,7 +473,7 @@ fn extract_gpkg_single_pass(
     // Drain trailing EOF zero blocks so BINPKGMD5 matches the entire file.
     io::copy(&mut br, &mut io::sink()).at(pkg_path)?;
     let binpkg_md5 = br.into_inner().finish_hex();
-    Ok((prefix, binpkg_md5, image_xattrs))
+    Ok((prefix, binpkg_md5, image_xattrs, image_owners))
 }
 
 fn is_tar_stem(base: &str, stem: &str) -> bool {

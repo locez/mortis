@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::NeededEntry;
+use super::registry::resolve_symlink_chain_hops;
 use crate::collision::glob_matches;
 use crate::root_path::{
     normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
@@ -23,8 +24,8 @@ pub(super) enum DirKey {
 
 pub(super) fn dir_key(root: &Path, rel_dir: &str) -> DirKey {
     let norm = normalize_rel_path(rel_dir);
-    let abs = resolve_in_root_rel(root, &norm, true);
-    if let Ok(meta) = fs::symlink_metadata(&abs)
+    if let Ok(abs) = resolve_in_root_rel(root, &norm, true)
+        && let Ok(meta) = fs::symlink_metadata(&abs)
         && meta.file_type().is_dir()
     {
         DirKey::Inode(meta.dev(), meta.ino())
@@ -64,9 +65,10 @@ pub(super) fn default_lib_dir_keys(root: &Path, eroot: &Path) -> HashSet<DirKey>
         }
     };
 
-    let ld_conf = resolve_in_root_rel(&root_norm, &with_ep("/etc/ld.so.conf"), true);
     let mut dirs: Vec<String> = Vec::new();
-    if ld_conf.is_file() {
+    if let Ok(ld_conf) = resolve_in_root_rel(&root_norm, &with_ep("/etc/ld.so.conf"), true)
+        && ld_conf.is_file()
+    {
         let mut visited = HashSet::new();
         read_ld_so_conf(&root_norm, &eroot_norm, &ld_conf, &mut visited, &mut dirs);
         dirs.push(with_ep("/usr/lib"));
@@ -109,19 +111,115 @@ pub(super) fn consumer_search_keys(
     keys
 }
 
+/// Extracts `sym <path> -> <target> <mtime>` entries from VDB `CONTENTS`.
+pub(super) fn parse_vdb_contents_symlinks(text: &str) -> HashMap<String, String> {
+    let mut syms = HashMap::new();
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("sym ") else {
+            continue;
+        };
+        let Some((before_mtime, _)) = rest.rsplit_once(' ') else {
+            continue;
+        };
+        let Some((path, target)) = before_mtime.rsplit_once(" -> ") else {
+            continue;
+        };
+        if !path.is_empty() && !target.is_empty() {
+            syms.insert(normalize_rel_path(path), target.to_owned());
+        }
+    }
+    syms
+}
+
+/// Computes provider [`DirKey`]s for every library object in `objs` (each
+/// `(path, soname)`): union of `parent_dir_key(obj)` and `parent_dir_key(sym)`
+/// for every SONAME symlink in `syms` whose chain resolves to `obj` (`M-03`).
+///
+/// When `require_live_sym` is true, ignores symlinks that no longer exist under
+/// `root` on disk.
+pub(super) fn collect_obj_provider_dirs(
+    root: &Path,
+    objs: &[(String, String)],
+    syms: Option<&HashMap<String, String>>,
+    require_live_sym: bool,
+) -> Vec<HashSet<DirKey>> {
+    let mut dirs: Vec<HashSet<DirKey>> = objs
+        .iter()
+        .map(|(path, _)| HashSet::from([parent_dir_key(root, path)]))
+        .collect();
+    let Some(syms) = syms.filter(|m| !m.is_empty()) else {
+        return dirs;
+    };
+    let mut by_rel: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_canon: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    let mut by_inode: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    for (idx, (path, _)) in objs.iter().enumerate() {
+        by_rel.entry(path.as_str()).or_default().push(idx);
+        if let Ok(canon) = resolve_in_root_rel(root, path, true) {
+            if let Ok(st) = fs::symlink_metadata(&canon) {
+                by_inode.entry((st.dev(), st.ino())).or_default().push(idx);
+            }
+            by_canon.entry(canon).or_default().push(idx);
+        }
+    }
+    for sym_path in syms.keys() {
+        let Some(base) = Path::new(sym_path).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if require_live_sym {
+            let live_ok = resolve_in_root_rel(root, sym_path, false)
+                .is_ok_and(|p| fs::symlink_metadata(&p).is_ok());
+            if !live_ok {
+                continue;
+            }
+        }
+        let Some((resolved_rel, _)) = resolve_symlink_chain_hops(root, sym_path, syms) else {
+            continue;
+        };
+        let resolved_canon = resolve_in_root_rel(root, &resolved_rel, true).ok();
+        let resolved_ino = resolved_canon
+            .as_deref()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .map(|st| (st.dev(), st.ino()));
+        let matched = by_rel
+            .get(resolved_rel.as_str())
+            .or_else(|| resolved_canon.as_ref().and_then(|c| by_canon.get(c)))
+            .or_else(|| resolved_ino.and_then(|ino| by_inode.get(&ino)));
+        if let Some(idxs) = matched {
+            let sym_dir = parent_dir_key(root, sym_path);
+            for &idx in idxs {
+                if objs[idx].1 == base {
+                    dirs[idx].insert(sym_dir.clone());
+                }
+            }
+        }
+    }
+    dirs
+}
+
 /// Builds per-package `(category, soname) -> provider DirKeys` for Portage's
-/// implicit same-package bundled-library runpath rule (`LinkageMapELF.py:386-412`).
+/// implicit same-package bundled-library runpath rule (`LinkageMapELF.py:386-412`),
+/// including parent directories of cross-directory SONAME symlinks (`M-03`).
 pub(super) fn same_pkg_provider_dirs(
     root: &Path,
     entries: &[NeededEntry],
+    syms: Option<&HashMap<String, String>>,
 ) -> HashMap<(String, String), Vec<DirKey>> {
+    let objs: Vec<(String, String)> = entries
+        .iter()
+        .filter(|e| !e.soname.is_empty())
+        .map(|e| (normalize_rel_path(&e.filename), e.soname.clone()))
+        .collect();
+    let cats: Vec<String> = entries
+        .iter()
+        .filter(|e| !e.soname.is_empty())
+        .map(|e| e.effective_category().to_owned())
+        .collect();
+    let prov_dirs = collect_obj_provider_dirs(root, &objs, syms, false);
     let mut map: HashMap<(String, String), Vec<DirKey>> = HashMap::new();
-    for e in entries {
-        if !e.soname.is_empty() {
-            map.entry((e.effective_category().to_owned(), e.soname.clone()))
-                .or_default()
-                .push(parent_dir_key(root, &e.filename));
-        }
+    for ((cat, (_, soname)), dirs) in cats.into_iter().zip(objs).zip(prov_dirs) {
+        map.entry((cat, soname)).or_default().extend(dirs);
     }
     map
 }
@@ -142,7 +240,9 @@ fn read_ld_so_conf(
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
-    let canon = resolve_in_root_path(root, path, true);
+    let Ok(canon) = resolve_in_root_path(root, path, true) else {
+        return;
+    };
     if !visited.insert(canon.clone()) {
         return;
     }
@@ -198,8 +298,9 @@ fn expand_include_glob(root: &Path, eroot: &Path, base_dir: &Path, pattern: &str
             let has_glob = part.contains('*') || part.contains('?') || part.contains('[');
             for dir in current {
                 if !has_glob {
-                    let cand = resolve_in_root_path(&root_norm, &dir.join(part), true);
-                    if cand.exists() {
+                    if let Ok(cand) = resolve_in_root_path(&root_norm, &dir.join(part), true)
+                        && cand.exists()
+                    {
                         next.push(cand);
                     }
                     continue;
@@ -210,7 +311,7 @@ fn expand_include_glob(root: &Path, eroot: &Path, base_dir: &Path, pattern: &str
                 let mut entries: Vec<PathBuf> = rd
                     .flatten()
                     .filter(|e| glob_matches(part, &e.file_name().to_string_lossy()))
-                    .map(|e| resolve_in_root_path(&root_norm, &e.path(), true))
+                    .filter_map(|e| resolve_in_root_path(&root_norm, &e.path(), true).ok())
                     .collect();
                 entries.sort();
                 next.extend(entries);

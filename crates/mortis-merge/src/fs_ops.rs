@@ -24,18 +24,19 @@ use mortis_kernel::{EffectKey, Journal};
 use crate::protect::{ConfMem, ConfigProtect, ProtectDecision};
 use crate::root_path::{
     ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, parent_key_in_root,
-    resolve_in_root_path, resolve_in_root_rel,
+    resolve_in_root_path_budget, resolve_in_root_rel, symlink_target_exists,
 };
 use crate::sys_unix::{
     copy_file_sparse, fchown_best_effort, lchown_best_effort, mkfifo_path, mknod_dev,
     partition_xattrs, random_u64, read_xattrs, set_times_fd, set_times_nofollow, set_xattr_entries,
     set_xattr_entries_fd, split_user_xattrs,
 };
-use crate::vdb_write::ContentsEntry;
+use crate::vdb_write::{ContentsEntry, ContentsStream};
 use crate::{MergeConfig, MergeError};
 
 pub(crate) use crate::root_path::{
-    eprefix_for, is_env_d_path, is_info_dir_path, is_ld_so_conf_path, is_shared_lib_path,
+    eprefix_for, is_env_d_path, is_eprefix_or_ancestor, is_info_dir_path, is_ld_so_conf_path,
+    is_shared_lib_path,
 };
 pub use crate::unmerge_ops::{UnmergeReport, unmerge_contents_diff};
 
@@ -72,6 +73,7 @@ struct InstallCtx<'a> {
     root_norm: PathBuf,
     protect: &'a ConfigProtect,
     confmem: &'a mut ConfMem,
+    contents_stream: Option<&'a mut ContentsStream>,
     ignore_confmem: bool,
     rewrite_d_prefixes: Vec<String>,
     old_by_path: HashMap<String, &'a ContentsEntry>,
@@ -82,7 +84,14 @@ struct InstallCtx<'a> {
 }
 
 impl<'a> InstallCtx<'a> {
-    fn record(&mut self, entry: ContentsEntry, protected_path: Option<PathBuf>) {
+    fn record(
+        &mut self,
+        entry: ContentsEntry,
+        protected_path: Option<PathBuf>,
+    ) -> Result<(), MergeError> {
+        if let Some(stream) = self.contents_stream.as_deref_mut() {
+            stream.append(&entry)?;
+        }
         if let Some(p) = &protected_path {
             self.report.protected_files.push(p.clone());
         }
@@ -91,6 +100,7 @@ impl<'a> InstallCtx<'a> {
             entry,
             protected_path,
         });
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -157,9 +167,9 @@ impl<'a> InstallCtx<'a> {
         }
     }
 
-    fn ensure_parent(&mut self, rel: &Path) -> Result<(), MergeError> {
+    fn ensure_parent_dest(&mut self, rel: &Path) -> Result<PathBuf, MergeError> {
         let parent = rel.parent().unwrap_or(Path::new(""));
-        ensure_dest_dir(
+        let (confined_parent, _) = ensure_dest_dir(
             &self.root_norm,
             parent,
             None,
@@ -167,7 +177,10 @@ impl<'a> InstallCtx<'a> {
             self.config,
             &mut self.report.notices,
         )?;
-        Ok(())
+        let file_name = rel.file_name().ok_or_else(|| {
+            MergeError::InvalidInput(format!("image entry has no filename: {}", rel.display()))
+        })?;
+        Ok(confined_parent.join(file_name))
     }
 
     fn install_symlink_item(
@@ -178,9 +191,8 @@ impl<'a> InstallCtx<'a> {
         meta: &Metadata,
         xattrs: Option<&BTreeMap<String, Vec<u8>>>,
     ) -> Result<(), MergeError> {
-        self.ensure_parent(rel)?;
+        let dest = self.ensure_parent_dest(rel)?;
         let real_dest = rel_to_abs(rel);
-        let dest = resolve_in_root_rel(&self.root_norm, &real_dest, false);
         let raw_t = target.to_string_lossy();
         let rewritten = self.rewrite_d_prefixes.iter().find_map(|pfx| {
             raw_t
@@ -216,8 +228,7 @@ impl<'a> InstallCtx<'a> {
                 mtime_sec,
             },
             prot,
-        );
-        Ok(())
+        )
     }
 }
 
@@ -258,6 +269,7 @@ pub fn install_image_tree(
         downgrade,
         None,
         true,
+        None,
     )
 }
 
@@ -271,6 +283,7 @@ pub(crate) fn install_image_tree_with_xattrs(
     downgrade: bool,
     extra_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
     rewrite_d_symlinks: bool,
+    contents_stream: Option<&mut ContentsStream>,
 ) -> Result<InstallReport, MergeError> {
     if !image_dir.is_dir() {
         return Err(MergeError::InvalidInput(format!(
@@ -310,6 +323,7 @@ pub(crate) fn install_image_tree_with_xattrs(
         root_norm: root_norm.clone(),
         protect,
         confmem,
+        contents_stream,
         ignore_confmem: config.features.noconfmem || downgrade,
         rewrite_d_prefixes,
         old_by_path: old
@@ -353,11 +367,10 @@ pub(crate) fn install_image_tree_with_xattrs(
                 deferred_ro_dirs.push((dest_dir, src, meta, xattrs));
             }
             if !is_eprefix_or_ancestor(&real_dest, &eprefix) {
-                ctx.record(ContentsEntry::Dir { path: real_dest }, None);
+                ctx.record(ContentsEntry::Dir { path: real_dest }, None)?;
             }
         } else if ft.is_file() {
-            ctx.ensure_parent(&rel)?;
-            let dest = resolve_in_root_rel(&root_norm, &real_dest, false);
+            let dest = ctx.ensure_parent_dest(&rel)?;
             let md5 = compute_md5_with_buf(&src, &mut ctx.copy_buf)?;
             let is_keep = meta.len() == 0
                 && dest
@@ -383,33 +396,31 @@ pub(crate) fn install_image_tree_with_xattrs(
                     mtime_sec,
                 },
                 prot,
-            );
+            )?;
         } else if ft.is_fifo() {
-            ctx.ensure_parent(&rel)?;
-            let dest = resolve_in_root_rel(&root_norm, &real_dest, false);
+            let dest = ctx.ensure_parent_dest(&rel)?;
             let leaf = (&src as &Path, &meta, xattrs);
             install_special_node(leaf, &dest, config, &mut ctx.report.notices, "FIFO", |p| {
                 mkfifo_path(p, 0o600)
             })?;
-            ctx.record(ContentsEntry::Fif { path: real_dest }, None);
+            ctx.record(ContentsEntry::Fif { path: real_dest }, None)?;
         } else if ft.is_symlink() {
             let target = fs::read_link(&src).map_err(|e| io_err(&src, e))?;
-            let dest = resolve_in_root_rel(&root_norm, &real_dest, false);
+            let dest = resolve_in_root_rel(&root_norm, &real_dest, false)?;
             if symlink_target_exists(&root_norm, &dest, &target) {
                 ctx.install_symlink_item(&src, &rel, &target, &meta, xattrs)?;
             } else {
                 deferred.push((src, rel, target, meta, xattrs));
             }
         } else if ft.is_char_device() || ft.is_block_device() {
-            ctx.ensure_parent(&rel)?;
-            let dest = resolve_in_root_rel(&root_norm, &real_dest, false);
+            let dest = ctx.ensure_parent_dest(&rel)?;
             install_device(
                 (&src, &meta, xattrs),
                 &dest,
                 config,
                 &mut ctx.report.notices,
             )?;
-            ctx.record(ContentsEntry::Dev { path: real_dest }, None);
+            ctx.record(ContentsEntry::Dev { path: real_dest }, None)?;
         } else {
             return Err(MergeError::InvalidInput(format!(
                 "unsupported special file type in install image: {real_dest}"
@@ -423,7 +434,7 @@ pub(crate) fn install_image_tree_with_xattrs(
         last_len = deferred.len();
         let mut next = Vec::new();
         for (src, rel, target, meta, xattrs) in deferred {
-            let dest = resolve_in_root_rel(&root_norm, &rel_to_abs(&rel), false);
+            let dest = resolve_in_root_rel(&root_norm, &rel_to_abs(&rel), false)?;
             if symlink_target_exists(&root_norm, &dest, &target) {
                 ctx.install_symlink_item(&src, &rel, &target, &meta, xattrs)?;
             } else {
@@ -508,6 +519,12 @@ fn reject_forbidden_bytes(bytes: &[u8], kind: &str, rel: &Path) -> Result<(), Me
             rel.display()
         )));
     }
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(MergeError::InvalidInput(format!(
+            "{kind} contains non-UTF-8 bytes: {:?}",
+            rel
+        )));
+    }
     Ok(())
 }
 
@@ -540,6 +557,7 @@ fn ensure_dest_dir(
     };
     let mut stack: Vec<OsString> = Vec::new();
     let mut created_leaf = false;
+    let mut hops = 0usize;
 
     for comp in rel_dir.components() {
         let seg = match comp {
@@ -560,7 +578,7 @@ fn ensure_dest_dir(
                 // Blocking non-dir / dangling symlink / regular file / FIFO -> dir upgrade:
                 // move out of the way to `<path>.backup.0000` (matching Portage `vartree.py:5763`).
                 let kind = if m.file_type().is_symlink() {
-                    let resolved = resolve_in_root_path(root_norm, &cand, true);
+                    let resolved = resolve_in_root_path_budget(root_norm, &cand, true, &mut hops)?;
                     if fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir()) {
                         stack.clear();
                         if let Ok(rel) = resolved.strip_prefix(root_norm) {
@@ -608,23 +626,6 @@ fn create_dir_mode(path: &Path, mode: u32) -> Result<(), MergeError> {
         .mode(mode)
         .create(path)
         .map_err(|err| io_err(path, err))
-}
-
-/// Returns true when `eprefix` is non-empty and `path` equals `eprefix` or is
-/// an ancestor directory above `eprefix` (Portage never records or unmerges the
-/// prefix offset directories themselves in VDB `CONTENTS`, `vartree.py:2969`).
-pub(crate) fn is_eprefix_or_ancestor(path: &str, eprefix: &str) -> bool {
-    let ep = eprefix.trim_matches('/');
-    if ep.is_empty() {
-        return false;
-    }
-    let norm = normalize_rel_path(path);
-    let rel = norm.trim_start_matches('/');
-    rel.is_empty()
-        || rel == ep
-        || ep
-            .strip_prefix(rel)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Allocates `<path>.backup.0000` (first unused 4-digit slot), matching
@@ -943,20 +944,6 @@ fn temp_file_journal(tmp: &Path) -> Journal {
         }),
     );
     j
-}
-
-fn symlink_target_exists(root_norm: &Path, dest: &Path, target: &Path) -> bool {
-    let resolved = if target.is_absolute() {
-        resolve_in_root_rel(root_norm, &target.to_string_lossy(), false)
-    } else {
-        let base_rel = dest
-            .parent()
-            .and_then(|p| p.strip_prefix(root_norm).ok())
-            .unwrap_or(Path::new(""));
-        let joined = base_rel.join(target);
-        resolve_in_root_rel(root_norm, &joined.to_string_lossy(), false)
-    };
-    fs::symlink_metadata(resolved).is_ok()
 }
 
 fn read_mtime_sec(dest: &Path, fallback: &Metadata) -> i64 {

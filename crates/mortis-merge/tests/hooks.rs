@@ -769,18 +769,37 @@ fn binpkg_pretend_and_instprep_abort_before_touching_root_or_vdb() {
     assert!(!cfg.root.join("usr/bin/chk").exists());
     assert!(!cfg.vdb_dir.join("app-misc/chk-1.0").exists());
 
-    // 2. `needs_instprep` invokes `Instprep` before collision check and aborts on failure.
+    // 2. `needs_instprep` invokes `Instprep` strictly on binpkgs (NEVER on source
+    //    builds, M-06) and aborts on failure before touching `/` or VDB.
     let tmp2 = TempDir::new("instprep");
     let mut cfg2 = make_config(&tmp2.0);
     cfg2.features.needs_instprep = true;
     let hook2 = FlexibleHook::failing([PhaseKind::Instprep]);
-    let err2 = MergeEngine::new(&cfg2, &hook2)
+    // Source build with `needs_instprep = true` MUST NOT invoke `Instprep`!
+    MergeEngine::new(&cfg2, &hook2)
         .merge_staged(&stage_pkg(
             &tmp2.0,
-            "app-misc/prep-1.0",
-            "preinst",
-            &[("/usr/bin/prep", 0o755, b"bin")],
+            "app-misc/srcbuild-1.0",
+            "-",
+            &[("/usr/bin/srcbuild", 0o755, b"src")],
         ))
+        .unwrap();
+    assert!(
+        hook2.calls().is_empty(),
+        "source build must never run Instprep, got: {:?}",
+        hook2.calls()
+    );
+    assert!(cfg2.root.join("usr/bin/srcbuild").is_file());
+
+    // Binpkg with `needs_instprep = true` runs `Instprep` and aborts before `/` or VDB.
+    let gpkg2 = build_gpkg_with_pax(
+        &tmp2.0.join("pkgs/app-misc/prep-1.0-1.gpkg.tar"),
+        "app-misc/prep-1.0",
+        "preinst",
+        &[("/usr/bin/prep", 0o755, b"bin", &[])],
+    );
+    let err2 = MergeEngine::new(&cfg2, &hook2)
+        .merge_binpkg(&gpkg2)
         .unwrap_err();
     assert!(matches!(
         err2,

@@ -193,6 +193,32 @@ pub fn try_format_contents(entries: &[ContentsEntry]) -> Result<String, MergeErr
     Ok(format_contents(entries))
 }
 
+/// Formats a single [`ContentsEntry`] into its exact Portage `CONTENTS` line
+/// (including trailing `\n`), clamping negative mtimes to `0`.
+pub fn format_contents_entry(entry: &ContentsEntry) -> String {
+    match entry {
+        ContentsEntry::Dir { path } => format!("dir {path}\n"),
+        ContentsEntry::Obj {
+            path,
+            md5,
+            mtime_sec,
+        } => {
+            let mtime = (*mtime_sec).max(0) as u64;
+            format!("obj {path} {md5} {mtime}\n")
+        }
+        ContentsEntry::Sym {
+            path,
+            target,
+            mtime_sec,
+        } => {
+            let mtime = (*mtime_sec).max(0) as u64;
+            format!("sym {path} -> {target} {mtime}\n")
+        }
+        ContentsEntry::Fif { path } => format!("fif {path}\n"),
+        ContentsEntry::Dev { path } => format!("dev {path}\n"),
+    }
+}
+
 /// Formats entries into exact Portage `CONTENTS` lines (`vartree.py:6024`),
 /// clamping negative mtimes to `0` so Portage's unsigned `\d+` regex always
 /// matches. Prefer [`try_format_contents`] whenever paths come from untrusted
@@ -200,35 +226,44 @@ pub fn try_format_contents(entries: &[ContentsEntry]) -> Result<String, MergeErr
 pub fn format_contents(entries: &[ContentsEntry]) -> String {
     let mut out = String::new();
     for entry in entries {
-        match entry {
-            ContentsEntry::Dir { path } => {
-                let _ = writeln!(out, "dir {path}");
-            }
-            ContentsEntry::Obj {
-                path,
-                md5,
-                mtime_sec,
-            } => {
-                let mtime = (*mtime_sec).max(0) as u64;
-                let _ = writeln!(out, "obj {path} {md5} {mtime}");
-            }
-            ContentsEntry::Sym {
-                path,
-                target,
-                mtime_sec,
-            } => {
-                let mtime = (*mtime_sec).max(0) as u64;
-                let _ = writeln!(out, "sym {path} -> {target} {mtime}");
-            }
-            ContentsEntry::Fif { path } => {
-                let _ = writeln!(out, "fif {path}");
-            }
-            ContentsEntry::Dev { path } => {
-                let _ = writeln!(out, "dev {path}");
-            }
-        }
+        out.push_str(&format_contents_entry(entry));
     }
     out
+}
+
+/// Streaming writer appending and flushing each installed entry into
+/// `-MERGING-<pf>/CONTENTS` as files land on live `/` (matching Portage
+/// `vartree.py` crash recoverability).
+pub(crate) struct ContentsStream {
+    path: PathBuf,
+    file: fs::File,
+}
+
+impl ContentsStream {
+    pub(crate) fn create(path: &Path) -> Result<Self, MergeError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| io_err(path, e))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    pub(crate) fn append(&mut self, entry: &ContentsEntry) -> Result<(), MergeError> {
+        validate_contents_entry(entry)?;
+        let line = format_contents_entry(entry);
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(|e| io_err(&self.path, e))?;
+        self.file.flush().map_err(|e| io_err(&self.path, e))?;
+        Ok(())
+    }
 }
 
 /// Atomically increments `<eroot>/var/cache/edb/counter` (with VDB fallback).
@@ -348,7 +383,21 @@ pub fn stage_vdb_dir(
 /// mtime so `metadata`'s `#dir_mtime` stays valid) and `fsync`s both the
 /// staging directory and parent directory around the swap to minimize
 /// power-loss windows.
+///
+/// When `final_dir` already exists (same-version reinstall), prefers Linux
+/// `renameat2(..., RENAME_EXCHANGE)` so `final_dir` is never absent even for
+/// an instant, falling back to a backup-rename sequence only on `ENOSYS`/
+/// `EINVAL`. Post-commit cleanup of the replaced backup directory is non-fatal.
 pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeError> {
+    let mut ignored = Vec::new();
+    commit_vdb_dir_with_notices(staging_dir, final_dir, &mut ignored)
+}
+
+pub(crate) fn commit_vdb_dir_with_notices(
+    staging_dir: &Path,
+    final_dir: &Path,
+    notices: &mut Vec<String>,
+) -> Result<(), MergeError> {
     let parent = final_dir.parent().ok_or_else(|| {
         MergeError::InvalidInput(format!(
             "VDB final_dir has no parent: {}",
@@ -359,25 +408,41 @@ pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeE
     fsync_dir_entries(staging_dir)?;
 
     if fs::symlink_metadata(final_dir).is_ok() {
-        let name = final_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("pkg");
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let rand = crate::sys_unix::random_u64();
-        let backup = parent.join(format!(
-            ".mortis-old-{name}-{}-{seq}-{rand:016x}",
-            std::process::id()
-        ));
-        fs::rename(final_dir, &backup).map_err(|e| io_err(final_dir, e))?;
-        if let Err(e) = fs::rename(staging_dir, final_dir) {
-            let _ = fs::rename(&backup, final_dir);
+        let old_to_clean = if crate::sys_unix::renameat2_exchange(staging_dir, final_dir)? {
+            // `final_dir` now points to the committed new VDB entry; `staging_dir`
+            // holds the replaced old VDB entry.
+            crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
+            staging_dir.to_path_buf()
+        } else {
+            let name = final_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pkg");
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let rand = crate::sys_unix::random_u64();
+            let backup = parent.join(format!(
+                ".mortis-old-{name}-{}-{seq}-{rand:016x}",
+                std::process::id()
+            ));
+            fs::rename(final_dir, &backup).map_err(|e| io_err(final_dir, e))?;
+            if let Err(e) = fs::rename(staging_dir, final_dir) {
+                let _ = fs::rename(&backup, final_dir);
+                let _ = crate::sys_unix::fsync_dir(parent);
+                return Err(io_err(final_dir, e));
+            }
+            crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
+            backup
+        };
+        // Post-commit backup removal is strictly best-effort so a cleanup glitch
+        // never aborts `pkg_postinst`, preserved-libs, or soft-blocker updates.
+        if let Err(err) = remove_dir_all_writable(&old_to_clean) {
+            notices.push(format!(
+                "warning: failed to remove replaced VDB backup '{}': {err}",
+                old_to_clean.display()
+            ));
+        } else {
             let _ = crate::sys_unix::fsync_dir(parent);
-            return Err(io_err(final_dir, e));
         }
-        crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
-        remove_dir_all_writable(&backup)?;
-        crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
     } else {
         fs::rename(staging_dir, final_dir).map_err(|e| io_err(final_dir, e))?;
         crate::sys_unix::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
