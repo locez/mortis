@@ -20,6 +20,86 @@ pub(super) const CHUNK_DESC_LEN: usize = 24;
 pub(super) const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 pub(super) const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_TOC_BYTES: u64 = 64 * 1024 * 1024;
+/// Minimum encoded hot record bytes: 4 non-empty 1B+ strings (cat, pkg, ver, slot)
+/// + subslot tag + keywords count + empty description.
+pub(super) const MIN_HOT_REC_BYTES: u64 = 11;
+/// Minimum encoded cold record bytes: eapi + iuse count + 11 empty strings + phases count.
+pub(super) const MIN_COLD_REC_BYTES: u64 = 14;
+/// Minimum bytes per package in a hot chunk (4B offset entry + hot record).
+pub(super) const MIN_HOT_PKG_BYTES: u64 = 4 + MIN_HOT_REC_BYTES;
+/// Minimum bytes per package in a cold chunk (4B offset entry + cold record).
+pub(super) const MIN_COLD_PKG_BYTES: u64 = 4 + MIN_COLD_REC_BYTES;
+/// Minimum total chunk bytes per package across hot + cold chunks.
+pub(super) const MIN_PKG_TOTAL_BYTES: u64 = MIN_HOT_PKG_BYTES + MIN_COLD_PKG_BYTES;
+/// Minimum bytes per CPN directory entry: 2B+ non-empty pkg + 3 varuints.
+pub(super) const MIN_CPN_DIR_ENTRY_BYTES: usize = 5;
+/// Hard ceiling on any single upfront `Vec::with_capacity` pre-allocation.
+pub(super) const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+/// Maximum byte length of PMS identifiers (category, package, version, slot, keyword, USE).
+pub(super) const MAX_IDENT_BYTES: usize = 256;
+pub(super) const MAX_FP_CATEGORIES: usize = 4_096;
+pub(super) const MAX_META_WARNINGS: usize = 65_536;
+const MAX_KEYWORDS_PER_PKG: usize = 1_024;
+const MAX_IUSE_PER_PKG: usize = 8_192;
+const MAX_DEFINED_PHASES_PER_PKG: usize = 64;
+
+/// Bounds upfront `Vec::with_capacity` allocations to [`MAX_PREALLOC_BYTES`] so
+/// malformed count headers cannot trigger multi-gigabyte OOM aborts before
+/// decoding the first item.
+#[inline]
+pub(super) fn capped_capacity<T>(count: usize) -> usize {
+    let elem = std::mem::size_of::<T>().max(1);
+    count.min((MAX_PREALLOC_BYTES / elem).max(1))
+}
+
+fn valid_ident(s: &str, allow_leading_underscore: bool, extra: &[u8]) -> bool {
+    if s.len() > MAX_IDENT_BYTES {
+        return false;
+    }
+    let mut bytes = s.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || (allow_leading_underscore && b == b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+}
+
+fn ends_in_version(pn: &str) -> bool {
+    let Some((rest, last)) = pn.rsplit_once('-') else {
+        return false;
+    };
+    let is_rev = last
+        .strip_prefix('r')
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    let ver = if is_rev && let Some((base, _)) = rest.rsplit_once('-') {
+        &pn[base.len() + 1..]
+    } else {
+        last
+    };
+    ver.parse::<Version>().is_ok()
+}
+
+/// Validates a PMS §3.1.1 category name (`[A-Za-z0-9_][A-Za-z0-9+_.-]*`, capped).
+pub(super) fn is_valid_category(s: &str) -> bool {
+    valid_ident(s, true, b"+_.-")
+}
+
+/// Validates a PMS §3.1.2 package name (`[A-Za-z0-9_][A-Za-z0-9+_-]*`, not
+/// ending in `-<version>`, capped).
+pub(super) fn is_valid_package_name(s: &str) -> bool {
+    valid_ident(s, true, b"+_-") && !ends_in_version(s)
+}
+
+fn is_valid_slot_name(s: &str) -> bool {
+    valid_ident(s, true, b"+_.-")
+}
+
+fn is_valid_keyword_arch(s: &str) -> bool {
+    valid_ident(s, true, b"_-")
+}
+
+fn is_valid_use_flag(s: &str) -> bool {
+    valid_ident(s, false, b"+_@-")
+}
 
 // XXH64 primes for fast, deterministic pure-Rust 64-bit word-wise checksums.
 const P1: u64 = 0x9e37_79b1_85eb_ca87;
@@ -418,13 +498,17 @@ impl<'a> BinReader<'a> {
             }
             val |= u64::from(b & 0x7f) << shift;
             if b < 0x80 {
+                // Reject non-canonical overlong varuint encodings (trailing 0x00 byte).
+                if b == 0 {
+                    return None;
+                }
                 return usize::try_from(val).ok();
             }
             shift += 7;
         }
     }
 
-    fn read_str(&mut self) -> Option<&'a str> {
+    pub(super) fn read_str(&mut self) -> Option<&'a str> {
         let len = self.read_varuint()?;
         let bytes = self.read_exact(len)?;
         std::str::from_utf8(bytes).ok()
@@ -445,13 +529,14 @@ impl<'a> BinReader<'a> {
     pub(super) fn read_vec<T>(
         &mut self,
         min_item_bytes: usize,
+        max_count: usize,
         mut f: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<Vec<T>> {
         let count = self.read_varuint()?;
-        if count > self.remaining() / min_item_bytes.max(1) {
+        if count > max_count || count > self.remaining() / min_item_bytes.max(1) {
             return None;
         }
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(capped_capacity::<T>(count));
         for _ in 0..count {
             out.push(f(self)?);
         }
@@ -529,7 +614,7 @@ impl<'a> BinReader<'a> {
         let layout_conf = self.read_opt(Self::read_layout_stamp)?;
         let git = self.read_opt(Self::read_git_fingerprint)?;
         let md5_cache_dir = self.read_dir_stamp()?;
-        let md5_cache_categories = self.read_vec(33, |r| {
+        let md5_cache_categories = self.read_vec(33, MAX_FP_CATEGORIES, |r| {
             let cat = r.read_string()?;
             let stamp = r.read_cat_stamp()?;
             Some((cat, stamp))
@@ -550,9 +635,21 @@ impl<'a> BinReader<'a> {
     }
 
     pub(super) fn read_hot_pkg(&mut self, repo_name: &str) -> Option<RepoPkg> {
-        let category = self.read_string()?;
-        let package = self.read_string()?;
-        let version: Version = self.read_str()?.parse().ok()?;
+        let cat_str = self.read_str()?;
+        if !is_valid_category(cat_str) {
+            return None;
+        }
+        let pkg_str = self.read_str()?;
+        if !is_valid_package_name(pkg_str) {
+            return None;
+        }
+        let ver_str = self.read_str()?;
+        if ver_str.len() > MAX_IDENT_BYTES {
+            return None;
+        }
+        let version: Version = ver_str.parse().ok()?;
+        let category = cat_str.to_owned();
+        let package = pkg_str.to_owned();
         let cpn = Cpn {
             category: category.clone(),
             package: package.clone(),
@@ -562,14 +659,31 @@ impl<'a> BinReader<'a> {
             package,
             version,
         };
+        let slot_str = self.read_str()?;
+        if !is_valid_slot_name(slot_str) {
+            return None;
+        }
+        let subslot = self.read_opt(|r| {
+            let s = r.read_str()?;
+            is_valid_slot_name(s).then(|| s.to_owned())
+        })?;
         let slot = Slot {
-            slot: self.read_string()?,
-            subslot: self.read_opt(Self::read_string)?,
+            slot: slot_str.to_owned(),
+            subslot,
         };
-        let keywords = self.read_vec(1, |r| match r.read_u8()? {
-            0 => Some(Keyword::Stable(r.read_string()?)),
-            1 => Some(Keyword::Testing(r.read_string()?)),
-            2 => Some(Keyword::Masked(r.read_string()?)),
+        let keywords = self.read_vec(1, MAX_KEYWORDS_PER_PKG, |r| match r.read_u8()? {
+            0 => {
+                let arch = r.read_str()?;
+                is_valid_keyword_arch(arch).then(|| Keyword::Stable(arch.to_owned()))
+            }
+            1 => {
+                let arch = r.read_str()?;
+                is_valid_keyword_arch(arch).then(|| Keyword::Testing(arch.to_owned()))
+            }
+            2 => {
+                let arch = r.read_str()?;
+                is_valid_keyword_arch(arch).then(|| Keyword::Masked(arch.to_owned()))
+            }
             3 => Some(Keyword::AllStable),
             4 => Some(Keyword::AllTesting),
             5 => Some(Keyword::All),
@@ -604,15 +718,21 @@ impl<'a> BinReader<'a> {
 
     pub(super) fn read_cold_into(&mut self, pkg: &mut RepoPkg) -> Option<()> {
         pkg.eapi = self.read_string()?;
-        pkg.iuse = self.read_vec(2, |r| {
+        pkg.iuse = self.read_vec(2, MAX_IUSE_PER_PKG, |r| {
             let default = match r.read_u8()? {
                 0 => None,
                 1 => Some(false),
                 2 => Some(true),
                 _ => return None,
             };
-            let flag = r.read_string()?;
-            Some(IuseEntry { flag, default })
+            let flag = r.read_str()?;
+            if !is_valid_use_flag(flag) {
+                return None;
+            }
+            Some(IuseEntry {
+                flag: flag.to_owned(),
+                default,
+            })
         })?;
         pkg.depend = self.read_string()?;
         pkg.rdepend = self.read_string()?;
@@ -625,7 +745,7 @@ impl<'a> BinReader<'a> {
         pkg.required_use = self.read_string()?;
         pkg.restrict = self.read_string()?;
         pkg.properties = self.read_string()?;
-        pkg.defined_phases = self.read_vec(1, Self::read_string)?;
+        pkg.defined_phases = self.read_vec(1, MAX_DEFINED_PHASES_PER_PKG, Self::read_string)?;
         Some(())
     }
 }

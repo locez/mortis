@@ -23,7 +23,10 @@ use crate::config::RepoConfig;
 use crate::hooks::{is_effective_root, normalize_abs_path, verify_root_safe_dir};
 
 use super::RepoPkg;
-use super::snapshot_bin::{ChunkDesc, HEADER_LEN, MAX_SNAPSHOT_BYTES, MetaPayload, SnapshotHeader};
+use super::snapshot_bin::{
+    ChunkDesc, CpnDirEntry, HEADER_LEN, MAX_SNAPSHOT_BYTES, MetaPayload, SnapshotHeader,
+    capped_capacity,
+};
 use super::snapshot_codec::{
     decode_chunk_pair_indices, decode_cold_toc, decode_full_parallel, decode_header,
     decode_hot_toc_chunks, decode_hot_toc_directory, decode_meta, decode_summary_parallel,
@@ -666,16 +669,18 @@ fn read_matched_chunks(
     file: &mut File,
     hot_chunks: &[ChunkDesc],
     cold_chunks: &[ChunkDesc],
-    matched_by_chunk: BTreeMap<usize, Vec<usize>>,
+    entries: &[CpnDirEntry],
+    matched_by_chunk: BTreeMap<usize, Vec<(usize, usize)>>,
     matched_total: usize,
     repo_name: &str,
 ) -> Option<Vec<RepoPkg>> {
-    let mut packages = Vec::with_capacity(matched_total);
-    for (chunk_idx, local_indices) in matched_by_chunk {
+    let mut packages = Vec::with_capacity(capped_capacity::<RepoPkg>(matched_total));
+    for (chunk_idx, pairs) in matched_by_chunk {
         let hd = *hot_chunks.get(chunk_idx)?;
         let cd = *cold_chunks.get(chunk_idx)?;
         let hot_bytes = read_at_exact(file, hd.offset, u64::from(hd.len))?;
         let cold_bytes = read_at_exact(file, cd.offset, u64::from(cd.len))?;
+        let local_indices: Vec<usize> = pairs.iter().map(|&(local, _)| local).collect();
         let mut decoded = decode_chunk_pair_indices(
             &hot_bytes,
             &hd,
@@ -684,6 +689,14 @@ fn read_matched_chunks(
             &local_indices,
             repo_name,
         )?;
+        if decoded.len() != pairs.len() {
+            return None;
+        }
+        for (pkg, &(_, entry_idx)) in decoded.iter().zip(&pairs) {
+            if pkg.cpn != entries.get(entry_idx)?.cpn {
+                return None;
+            }
+        }
         packages.append(&mut decoded);
     }
     Some(packages)
@@ -706,46 +719,45 @@ pub(super) fn read_snapshot_for_query(
     let hot_toc = decode_hot_toc_directory(&hot_toc_buf, &header)?;
     let cold_chunks = decode_cold_toc(&cold_toc_buf, &header, &hot_toc.chunks)?;
 
-    let mut matched_by_chunk: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut matched_by_chunk: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     let mut matched_total = 0usize;
     if let Some(target) = exact_cpn {
         if let Ok(pos) = hot_toc.entries.binary_search_by(|e| e.cpn.cmp(target)) {
             let e = &hot_toc.entries[pos];
+            let end = e.start_in_chunk.checked_add(e.count)?;
             matched_by_chunk
                 .entry(e.chunk_idx)
                 .or_default()
-                .extend(e.start_in_chunk..e.start_in_chunk + e.count);
-            matched_total += e.count;
+                .extend((e.start_in_chunk..end).map(|local| (local, pos)));
+            matched_total = matched_total.checked_add(e.count)?;
         }
     } else if let Some(name) = bare_name {
-        for e in &hot_toc.entries {
+        for (pos, e) in hot_toc.entries.iter().enumerate() {
             if e.cpn.package == name {
+                let end = e.start_in_chunk.checked_add(e.count)?;
                 matched_by_chunk
                     .entry(e.chunk_idx)
                     .or_default()
-                    .extend(e.start_in_chunk..e.start_in_chunk + e.count);
-                matched_total += e.count;
+                    .extend((e.start_in_chunk..end).map(|local| (local, pos)));
+                matched_total = matched_total.checked_add(e.count)?;
             }
         }
     }
 
+    let packages = if matched_by_chunk.is_empty() {
+        Vec::new()
+    } else {
+        read_matched_chunks(
+            &mut file,
+            &hot_toc.chunks,
+            &cold_chunks,
+            &hot_toc.entries,
+            matched_by_chunk,
+            matched_total,
+            meta.fingerprint.repo_name.as_str(),
+        )?
+    };
     let all_cpns: Vec<Cpn> = hot_toc.entries.into_iter().map(|e| e.cpn).collect();
-    if matched_by_chunk.is_empty() {
-        return Some(SnapshotQueryPayload {
-            packages: Vec::new(),
-            all_cpns,
-            warnings: meta.warnings,
-        });
-    }
-
-    let packages = read_matched_chunks(
-        &mut file,
-        &hot_toc.chunks,
-        &cold_chunks,
-        matched_by_chunk,
-        matched_total,
-        meta.fingerprint.repo_name.as_str(),
-    )?;
 
     Some(SnapshotQueryPayload {
         packages,
@@ -772,16 +784,17 @@ pub(super) fn read_snapshot_for_cpns(
     let mut sorted_cpns: Vec<&Cpn> = cpns.iter().collect();
     sorted_cpns.sort();
 
-    let mut matched_by_chunk: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut matched_by_chunk: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     let mut matched_total = 0usize;
     for target in sorted_cpns {
         if let Ok(pos) = hot_toc.entries.binary_search_by(|e| e.cpn.cmp(target)) {
             let e = &hot_toc.entries[pos];
+            let end = e.start_in_chunk.checked_add(e.count)?;
             matched_by_chunk
                 .entry(e.chunk_idx)
                 .or_default()
-                .extend(e.start_in_chunk..e.start_in_chunk + e.count);
-            matched_total += e.count;
+                .extend((e.start_in_chunk..end).map(|local| (local, pos)));
+            matched_total = matched_total.checked_add(e.count)?;
         }
     }
 
@@ -796,6 +809,7 @@ pub(super) fn read_snapshot_for_cpns(
         &mut file,
         &hot_toc.chunks,
         &cold_chunks,
+        &hot_toc.entries,
         matched_by_chunk,
         matched_total,
         meta.fingerprint.repo_name.as_str(),
@@ -868,78 +882,5 @@ pub(super) fn write_snapshot(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fnv1a64_matches_standard_reference_vectors() {
-        assert_eq!(fnv1a64(&[b""]), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a64(&[b"a"]), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a64(&[b"foobar"]), 0x8594_4171_f739_67e8);
-        assert_eq!(fnv1a64(&[b"foo", b"bar"]), fnv1a64(&[b"foobar"]));
-    }
-
-    #[test]
-    fn root_safety_check_refuses_tmp_without_creating_dirs() {
-        let base =
-            std::env::temp_dir().join(format!("mortis-snap-root-guard-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let target = base.join("var/cache/mortis");
-
-        assert!(!can_write_cache_dir(&target, true));
-        assert!(!ensure_writable_cache_dir_checked(&target, true));
-        assert!(
-            !base.join("var").exists(),
-            "unsafe root ancestor must abort before creating subdirectories"
-        );
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn git_worktree_gitdir_and_commondir_fingerprint_tracks_refs() {
-        let base =
-            std::env::temp_dir().join(format!("mortis-snap-worktree-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let common = base.join("common.git");
-        let worktree_git = common.join("worktrees/wt1");
-        let repo_dir = base.join("wt1-repo");
-        fs::create_dir_all(&worktree_git).unwrap();
-        fs::create_dir_all(repo_dir.join("metadata/md5-cache")).unwrap();
-        fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
-        fs::write(worktree_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(
-            common.join("packed-refs"),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main\n",
-        )
-        .unwrap();
-        fs::write(
-            repo_dir.join(".git"),
-            format!("gitdir: {}\n", worktree_git.display()),
-        )
-        .unwrap();
-
-        let repo = RepoConfig {
-            name: "wt".into(),
-            location: repo_dir.clone(),
-            ..RepoConfig::default()
-        };
-        let md5 = repo_dir.join("metadata/md5-cache");
-        let fp1 = compute_fingerprint(&repo, &md5).unwrap();
-        assert_eq!(
-            fp1.git.as_ref().and_then(|g| g.packed_ref_line.as_deref()),
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main")
-        );
-
-        fs::write(
-            common.join("packed-refs"),
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/main\n",
-        )
-        .unwrap();
-        let fp2 = compute_fingerprint(&repo, &md5).unwrap();
-        assert_ne!(fp1, fp2);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-}
+#[path = "snapshot_tests.rs"]
+mod tests;

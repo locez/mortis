@@ -25,9 +25,11 @@ use super::RepoPkg;
 use super::snapshot::{RepoFingerprint, SnapshotPayload};
 use super::snapshot_bin::{
     BinReader, BinWriter, CHUNK_DESC_LEN, ChunkDesc, CpnDirEntry, HEADER_LEN, HotTocChunks,
-    HotTocWithDir, MAGIC, MAX_CHUNKS, MAX_META_BYTES, MAX_SNAPSHOT_BYTES, MAX_TOC_BYTES,
-    MetaPayload, NUM_CHUNKS, SNAPSHOT_VERSION, SectionSpan, SnapshotHeader, fast_hash64,
-    run_parallel_chunks,
+    HotTocWithDir, MAGIC, MAX_CHUNKS, MAX_FP_CATEGORIES, MAX_META_BYTES, MAX_META_WARNINGS,
+    MAX_SNAPSHOT_BYTES, MAX_TOC_BYTES, MIN_COLD_PKG_BYTES, MIN_COLD_REC_BYTES,
+    MIN_CPN_DIR_ENTRY_BYTES, MIN_HOT_PKG_BYTES, MIN_HOT_REC_BYTES, MIN_PKG_TOTAL_BYTES,
+    MetaPayload, NUM_CHUNKS, SNAPSHOT_VERSION, SectionSpan, SnapshotHeader, capped_capacity,
+    fast_hash64, is_valid_category, is_valid_package_name, run_parallel_chunks,
 };
 
 fn encode_chunk_records(
@@ -37,7 +39,8 @@ fn encode_chunk_records(
     mut write_one: impl FnMut(&mut BinWriter, &RepoPkg),
 ) -> Option<(Vec<u8>, u64)> {
     let offset_table_bytes = indices.len().checked_mul(4)?;
-    let mut w = BinWriter::with_capacity(offset_table_bytes + indices.len() * est_per_pkg);
+    let cap = offset_table_bytes.saturating_add(indices.len().saturating_mul(est_per_pkg));
+    let mut w = BinWriter::with_capacity(cap);
     w.buf.resize(offset_table_bytes, 0);
 
     for (slot_idx, &pkg_idx) in indices.iter().enumerate() {
@@ -201,6 +204,14 @@ pub(super) fn encode_snapshot(
     let hot_toc_len = (chunk_count * CHUNK_DESC_LEN + dir_bytes.len()) as u64;
     let cold_toc_offset = hot_toc_offset.checked_add(hot_toc_len)?;
     let cold_toc_len = (chunk_count * CHUNK_DESC_LEN) as u64;
+    if meta_len > MAX_META_BYTES
+        || hot_toc_len > MAX_TOC_BYTES
+        || cold_toc_len > MAX_TOC_BYTES
+        || warnings.len() > MAX_META_WARNINGS
+        || fp.md5_cache_categories.len() > MAX_FP_CATEGORIES
+    {
+        return None;
+    }
 
     let mut cursor = cold_toc_offset.checked_add(cold_toc_len)?;
     let mut hot_descs = Vec::with_capacity(chunk_count);
@@ -324,15 +335,24 @@ pub(super) fn decode_header(
         return None;
     }
     let meta_end = meta.end()?;
-    if hot_toc.offset != meta_end || hot_toc.len > MAX_TOC_BYTES {
+    let min_hot_toc_len = u64::from(chunk_count) * CHUNK_DESC_LEN as u64 + 5;
+    if hot_toc.offset != meta_end || hot_toc.len < min_hot_toc_len || hot_toc.len > MAX_TOC_BYTES {
         return None;
     }
     let hot_toc_end = hot_toc.end()?;
-    if cold_toc.offset != hot_toc_end || cold_toc.len > MAX_TOC_BYTES {
+    let expected_cold_toc_len = u64::from(chunk_count) * CHUNK_DESC_LEN as u64;
+    if cold_toc.offset != hot_toc_end
+        || cold_toc.len != expected_cold_toc_len
+        || cold_toc.len > MAX_TOC_BYTES
+    {
         return None;
     }
     let cold_toc_end = cold_toc.end()?;
-    if cold_toc_end > total_file_len || (chunk_count == 0 && cold_toc_end != total_file_len) {
+    let chunks_bytes = total_file_len.checked_sub(cold_toc_end)?;
+    if chunk_count == 0 && chunks_bytes != 0 {
+        return None;
+    }
+    if u64::from(total_pkgs).checked_mul(MIN_PKG_TOTAL_BYTES)? > chunks_bytes {
         return None;
     }
 
@@ -353,7 +373,7 @@ pub(super) fn decode_meta(bytes: &[u8], expected_hash: u64) -> Option<MetaPayloa
     }
     let mut r = BinReader::new(bytes);
     let fingerprint = r.read_fingerprint()?;
-    let warnings = r.read_vec(1, BinReader::read_string)?;
+    let warnings = r.read_vec(1, MAX_META_WARNINGS, BinReader::read_string)?;
     if r.remaining() != 0 {
         return None;
     }
@@ -365,13 +385,16 @@ pub(super) fn decode_meta(bytes: &[u8], expected_hash: u64) -> Option<MetaPayloa
 
 fn validate_hot_descs(chunks: &[ChunkDesc], header: &SnapshotHeader) -> Option<()> {
     let mut expected_off = header.cold_toc.end()?;
+    let min_cold_bytes = u64::from(header.total_pkgs).checked_mul(MIN_COLD_PKG_BYTES)?;
+    let max_hot_end = header.total_file_len.checked_sub(min_cold_bytes)?;
     let mut pkg_sum = 0u64;
     for &d in chunks {
-        if d.offset != expected_off || d.pkg_count == 0 {
+        let min_len = u64::from(d.pkg_count).checked_mul(MIN_HOT_PKG_BYTES)?;
+        if d.offset != expected_off || d.pkg_count == 0 || u64::from(d.len) < min_len {
             return None;
         }
         expected_off = d.end()?;
-        if expected_off > header.total_file_len {
+        if expected_off > max_hot_end {
             return None;
         }
         pkg_sum = pkg_sum.checked_add(u64::from(d.pkg_count))?;
@@ -395,7 +418,7 @@ pub(super) fn decode_hot_toc_chunks(bytes: &[u8], header: &SnapshotHeader) -> Op
         chunks.push(r.read_chunk_desc()?);
     }
     let cpn_count = r.read_u32_le()?;
-    if cpn_count > header.total_pkgs {
+    if cpn_count > header.total_pkgs || (cpn_count == 0) != (header.total_pkgs == 0) {
         return None;
     }
     validate_hot_descs(&chunks, header)?;
@@ -420,45 +443,75 @@ pub(super) fn decode_hot_toc_directory(
     validate_hot_descs(&chunks, header)?;
 
     let cpn_count = r.read_u32_le()? as usize;
-    if cpn_count > header.total_pkgs as usize || cpn_count > r.remaining() {
+    if cpn_count > header.total_pkgs as usize || (cpn_count == 0) != (header.total_pkgs == 0) {
         return None;
     }
     let cat_count = r.read_varuint()?;
-    if cat_count > r.remaining() {
+    if (cat_count == 0) != (cpn_count == 0)
+        || cat_count > cpn_count
+        || cpn_count > r.remaining() / MIN_CPN_DIR_ENTRY_BYTES
+    {
         return None;
     }
 
-    let mut entries = Vec::with_capacity(cpn_count);
+    let mut entries = Vec::with_capacity(capped_capacity::<CpnDirEntry>(cpn_count));
     let mut prev_cat: Option<String> = None;
     let mut pkg_sum = 0u64;
+    let mut expected_chunk = 0usize;
+    let mut expected_in_chunk = 0usize;
 
     for _ in 0..cat_count {
-        let cat = r.read_string()?;
+        let cat_str = r.read_str()?;
+        if !is_valid_category(cat_str) {
+            return None;
+        }
         if let Some(ref prev) = prev_cat
-            && cat <= *prev
+            && cat_str <= prev.as_str()
         {
             return None;
         }
+        let cat = cat_str.to_owned();
         let pkg_name_count = r.read_varuint()?;
-        if pkg_name_count == 0 || pkg_name_count > r.remaining() / 4 {
+        if pkg_name_count == 0
+            || pkg_name_count > r.remaining() / MIN_CPN_DIR_ENTRY_BYTES
+            || entries.len().checked_add(pkg_name_count)? > cpn_count
+        {
             return None;
         }
         let mut prev_pkg: Option<String> = None;
         for _ in 0..pkg_name_count {
-            let pkg = r.read_string()?;
+            let pkg_str = r.read_str()?;
+            if !is_valid_package_name(pkg_str) {
+                return None;
+            }
             if let Some(ref prev) = prev_pkg
-                && pkg <= *prev
+                && pkg_str <= prev.as_str()
             {
                 return None;
             }
+            let pkg = pkg_str.to_owned();
             let chunk_idx = r.read_varuint()?;
             let start_in_chunk = r.read_varuint()?;
             let item_count = r.read_varuint()?;
-            let chunk = chunks.get(chunk_idx)?;
-            if item_count == 0 || start_in_chunk.checked_add(item_count)? > chunk.pkg_count as usize
-            {
+            if item_count == 0 {
                 return None;
             }
+            // Enforce exact contiguous non-overlapping sequential chunk partitioning.
+            if expected_chunk < chunks.len()
+                && expected_in_chunk == chunks[expected_chunk].pkg_count as usize
+            {
+                expected_chunk += 1;
+                expected_in_chunk = 0;
+            }
+            let chunk = chunks.get(chunk_idx)?;
+            if chunk_idx != expected_chunk || start_in_chunk != expected_in_chunk {
+                return None;
+            }
+            let next_in_chunk = start_in_chunk.checked_add(item_count)?;
+            if next_in_chunk > chunk.pkg_count as usize {
+                return None;
+            }
+            expected_in_chunk = next_in_chunk;
             pkg_sum = pkg_sum.checked_add(item_count as u64)?;
             prev_pkg = Some(pkg.clone());
             entries.push(CpnDirEntry {
@@ -474,7 +527,17 @@ pub(super) fn decode_hot_toc_directory(
         prev_cat = Some(cat);
     }
 
-    if r.remaining() != 0 || entries.len() != cpn_count || pkg_sum != u64::from(header.total_pkgs) {
+    let chunks_complete = if chunks.is_empty() {
+        expected_chunk == 0 && expected_in_chunk == 0
+    } else {
+        expected_chunk + 1 == chunks.len()
+            && expected_in_chunk == chunks[expected_chunk].pkg_count as usize
+    };
+    if !chunks_complete
+        || r.remaining() != 0
+        || entries.len() != cpn_count
+        || pkg_sum != u64::from(header.total_pkgs)
+    {
         return None;
     }
     Some(HotTocWithDir { chunks, entries })
@@ -503,7 +566,8 @@ pub(super) fn decode_cold_toc(
     let mut cold_chunks = Vec::with_capacity(count);
     for &hot in hot_chunks {
         let d = r.read_chunk_desc()?;
-        if d.offset != expected_off || d.pkg_count != hot.pkg_count {
+        let min_len = u64::from(d.pkg_count).checked_mul(MIN_COLD_PKG_BYTES)?;
+        if d.offset != expected_off || d.pkg_count != hot.pkg_count || u64::from(d.len) < min_len {
             return None;
         }
         expected_off = d.end()?;
@@ -515,9 +579,15 @@ pub(super) fn decode_cold_toc(
     Some(cold_chunks)
 }
 
-fn split_chunk_offsets(chunk_bytes: &[u8], pkg_count: usize) -> Option<(&[u8], &[u8])> {
+fn split_chunk_offsets(
+    chunk_bytes: &[u8],
+    pkg_count: usize,
+    min_rec_bytes: usize,
+) -> Option<(&[u8], &[u8])> {
     let table_len = pkg_count.checked_mul(4)?;
-    if chunk_bytes.len() < table_len {
+    let min_records = pkg_count.checked_mul(min_rec_bytes)?;
+    let min_total = table_len.checked_add(min_records)?;
+    if chunk_bytes.len() < min_total {
         return None;
     }
     Some(chunk_bytes.split_at(table_len))
@@ -526,7 +596,8 @@ fn split_chunk_offsets(chunk_bytes: &[u8], pkg_count: usize) -> Option<(&[u8], &
 #[inline]
 fn offset_at(table: &[u8], idx: usize) -> Option<usize> {
     let pos = idx.checked_mul(4)?;
-    let bytes: [u8; 4] = table.get(pos..pos + 4)?.try_into().ok()?;
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = table.get(pos..end)?.try_into().ok()?;
     usize::try_from(u32::from_le_bytes(bytes)).ok()
 }
 
@@ -541,9 +612,9 @@ pub(super) fn decode_hot_chunk_summary(
         return None;
     }
     let count = hot_desc.pkg_count as usize;
-    let (offsets, records) = split_chunk_offsets(hot_bytes, count)?;
+    let (offsets, records) = split_chunk_offsets(hot_bytes, count, MIN_HOT_REC_BYTES as usize)?;
     let mut r = BinReader::new(records);
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(capped_capacity::<RepoPkg>(count));
     for idx in 0..count {
         if r.pos != offset_at(offsets, idx)? {
             return None;
@@ -574,11 +645,13 @@ pub(super) fn decode_full_chunk_pair(
         return None;
     }
     let count = hot_desc.pkg_count as usize;
-    let (hot_offsets, hot_records) = split_chunk_offsets(hot_bytes, count)?;
-    let (cold_offsets, cold_records) = split_chunk_offsets(cold_bytes, count)?;
+    let (hot_offsets, hot_records) =
+        split_chunk_offsets(hot_bytes, count, MIN_HOT_REC_BYTES as usize)?;
+    let (cold_offsets, cold_records) =
+        split_chunk_offsets(cold_bytes, count, MIN_COLD_REC_BYTES as usize)?;
     let mut hr = BinReader::new(hot_records);
     let mut cr = BinReader::new(cold_records);
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(capped_capacity::<RepoPkg>(count));
     for idx in 0..count {
         if hr.pos != offset_at(hot_offsets, idx)? || cr.pos != offset_at(cold_offsets, idx)? {
             return None;
@@ -594,7 +667,8 @@ pub(super) fn decode_full_chunk_pair(
 }
 
 /// Verifies one `(hot_chunk, cold_chunk)` pair and uses its per-package offset
-/// tables to O(1)-decode ONLY the requested local package `indices`.
+/// tables to O(1)-decode ONLY the requested strictly increasing local package
+/// `indices` (rejecting overlapping or non-monotonic offset ranges).
 pub(super) fn decode_chunk_pair_indices(
     hot_bytes: &[u8],
     hot_desc: &ChunkDesc,
@@ -612,14 +686,20 @@ pub(super) fn decode_chunk_pair_indices(
         return None;
     }
     let count = hot_desc.pkg_count as usize;
-    let (hot_offsets, hot_records) = split_chunk_offsets(hot_bytes, count)?;
-    let (cold_offsets, cold_records) = split_chunk_offsets(cold_bytes, count)?;
-    let mut out = Vec::with_capacity(indices.len());
+    let (hot_offsets, hot_records) =
+        split_chunk_offsets(hot_bytes, count, MIN_HOT_REC_BYTES as usize)?;
+    let (cold_offsets, cold_records) =
+        split_chunk_offsets(cold_bytes, count, MIN_COLD_REC_BYTES as usize)?;
+    let mut out = Vec::with_capacity(capped_capacity::<RepoPkg>(indices.len()));
+    let mut prev_idx: Option<usize> = None;
+    let mut prev_h_end = 0usize;
+    let mut prev_c_end = 0usize;
 
     for &idx in indices {
-        if idx >= count {
+        if idx >= count || prev_idx.is_some_and(|p| idx <= p) {
             return None;
         }
+        prev_idx = Some(idx);
         let h_start = offset_at(hot_offsets, idx)?;
         let h_end = if idx + 1 < count {
             offset_at(hot_offsets, idx + 1)?
@@ -632,6 +712,11 @@ pub(super) fn decode_chunk_pair_indices(
         } else {
             cold_records.len()
         };
+        if h_start < prev_h_end || h_start >= h_end || c_start < prev_c_end || c_start >= c_end {
+            return None;
+        }
+        prev_h_end = h_end;
+        prev_c_end = c_end;
         let mut hr = BinReader::new(hot_records.get(h_start..h_end)?);
         let mut cr = BinReader::new(cold_records.get(c_start..c_end)?);
         let mut pkg = hr.read_hot_pkg(repo_name)?;
@@ -678,7 +763,11 @@ pub(super) fn decode_full_parallel(
         decode_full_chunk_pair(h_bytes, &hd, c_bytes, &cd, repo_name)
     })?;
 
-    let mut packages = Vec::with_capacity(header.total_pkgs as usize);
+    let total_decoded: usize = per_chunk.iter().map(Vec::len).sum();
+    if total_decoded != header.total_pkgs as usize {
+        return None;
+    }
+    let mut packages = Vec::with_capacity(total_decoded);
     for mut chunk in per_chunk {
         packages.append(&mut chunk);
     }
@@ -704,7 +793,11 @@ pub(super) fn decode_summary_parallel(
         decode_hot_chunk_summary(h_bytes, &hd, repo_name)
     })?;
 
-    let mut packages = Vec::with_capacity(total_pkgs);
+    let total_decoded: usize = per_chunk.iter().map(Vec::len).sum();
+    if total_decoded != total_pkgs {
+        return None;
+    }
+    let mut packages = Vec::with_capacity(total_decoded);
     for mut chunk in per_chunk {
         packages.append(&mut chunk);
     }
@@ -712,181 +805,5 @@ pub(super) fn decode_summary_parallel(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cache::parse_md5_cache_entry;
-    use crate::cache::snapshot::{
-        CatStamp, DirStamp, FileStamp, GitFingerprint, LayoutStamp, StampedText,
-    };
-
-    fn sample_fingerprint() -> RepoFingerprint {
-        RepoFingerprint {
-            repo_name: "test-repo".into(),
-            repo_location: "/var/db/repos/test-repo".into(),
-            timestamp_chk: Some(StampedText {
-                stamp: FileStamp {
-                    mtime_sec: 1_735_000_000,
-                    mtime_nsec: 123_456_789,
-                    size: 32,
-                },
-                text: "Fri, 26 Dec 2026 12:00:00 +0000".into(),
-            }),
-            layout_conf: Some(LayoutStamp {
-                stamp: FileStamp {
-                    mtime_sec: 1_735_000_001,
-                    mtime_nsec: 0,
-                    size: 48,
-                },
-                content_hash: Some(0xdead_beef_cafe_babe),
-            }),
-            git: Some(GitFingerprint {
-                head: Some(StampedText {
-                    stamp: FileStamp {
-                        mtime_sec: 1_735_000_002,
-                        mtime_nsec: 42,
-                        size: 21,
-                    },
-                    text: "ref: refs/heads/main".into(),
-                }),
-                loose_ref: None,
-                packed_refs_stamp: Some(FileStamp {
-                    mtime_sec: 1_735_000_003,
-                    mtime_nsec: 99,
-                    size: 128,
-                }),
-                packed_ref_line: Some(
-                    "0123456789abcdef0123456789abcdef01234567 refs/heads/main".into(),
-                ),
-                index_stamp: Some(FileStamp {
-                    mtime_sec: 1_735_000_003,
-                    mtime_nsec: 123,
-                    size: 512,
-                }),
-            }),
-            md5_cache_dir: DirStamp {
-                mtime_sec: 1_735_000_004,
-                mtime_nsec: 10,
-            },
-            md5_cache_categories: vec![
-                (
-                    "app-misc".into(),
-                    CatStamp {
-                        dir: DirStamp {
-                            mtime_sec: 1_735_000_005,
-                            mtime_nsec: 20,
-                        },
-                        file_count: 1,
-                        files_hash: 0x1111_2222_3333_4444,
-                    },
-                ),
-                (
-                    "dev-libs".into(),
-                    CatStamp {
-                        dir: DirStamp {
-                            mtime_sec: 1_735_000_006,
-                            mtime_nsec: 30,
-                        },
-                        file_count: 2,
-                        files_hash: 0x5555_6666_7777_8888,
-                    },
-                ),
-            ],
-            eclass_stamp: None,
-            repo_root_dir: DirStamp {
-                mtime_sec: 1_735_000_007,
-                mtime_nsec: 40,
-            },
-        }
-    }
-
-    fn decode_full_bytes(bytes: &[u8], expected_fp: &RepoFingerprint) -> Option<SnapshotPayload> {
-        let hdr_arr: &[u8; HEADER_LEN] = bytes.get(..HEADER_LEN)?.try_into().ok()?;
-        let header = decode_header(hdr_arr, bytes.len() as u64)?;
-        let meta_start = header.meta.offset as usize;
-        let meta_end = header.meta.end()? as usize;
-        let meta = decode_meta(bytes.get(meta_start..meta_end)?, header.meta.hash)?;
-        if &meta.fingerprint != expected_fp {
-            return None;
-        }
-        decode_full_parallel(bytes.get(meta_end..)?, header.hot_toc.offset, &header, meta)
-    }
-
-    #[test]
-    fn snapshot_codec_round_trips_sorted_multi_chunk_and_empty_repos() {
-        let fp = sample_fingerprint();
-        let pkg1 = parse_md5_cache_entry(
-            &"dev-libs/openssl-3.4.0-r01".parse().unwrap(),
-            "test-repo",
-            "EAPI=8\nSLOT=0/3\nKEYWORDS=-* amd64 ~arm64 -sparc * ~* **\n\
-             IUSE=+asm -debug static-libs\n\
-             DEPEND=sys-libs/zlib\nRDEPEND=sys-libs/zlib:0=\nBDEPEND=dev-lang/perl\n\
-             IDEPEND=app-misc/ca-certificates\nPDEPEND=app-misc/post\n\
-             SRC_URI=https://example.invalid/openssl.tar.gz\n\
-             LICENSE=Apache-2.0\nDESCRIPTION=Crypto library — naïve UTF-8 ✓\n\
-             HOMEPAGE=https://example.invalid/\nREQUIRED_USE=asm? ( !debug )\n\
-             RESTRICT=test\nPROPERTIES=live\nDEFINED_PHASES=compile configure install\n",
-        )
-        .unwrap();
-        let pkg2 = parse_md5_cache_entry(
-            &"app-misc/minimal-1.0".parse().unwrap(),
-            "test-repo",
-            "SLOT=0\n",
-        )
-        .unwrap();
-        let warnings = vec!["non-fatal warning".to_owned()];
-
-        let encoded = encode_snapshot(&fp, &[pkg1.clone(), pkg2.clone()], &warnings).unwrap();
-        assert_eq!(&encoded[0..4], MAGIC);
-        assert_eq!(
-            u32::from_le_bytes(encoded[4..8].try_into().unwrap()),
-            SNAPSHOT_VERSION
-        );
-
-        let decoded = decode_full_bytes(&encoded, &fp).expect("valid snapshot must decode");
-        assert_eq!(decoded.packages, vec![pkg2, pkg1]);
-        assert_eq!(decoded.warnings, warnings);
-        assert_eq!(decoded.packages[1].cpv.version.as_str(), "3.4.0-r01");
-
-        let empty = encode_snapshot(&fp, &[], &warnings).unwrap();
-        let empty_decoded = decode_full_bytes(&empty, &fp).expect("empty repo must decode");
-        assert!(empty_decoded.packages.is_empty());
-        assert_eq!(empty_decoded.warnings, warnings);
-    }
-
-    #[test]
-    fn decoder_rejects_truncation_bitflips_unsupported_version_trailing_bytes_and_huge_counts() {
-        let fp = sample_fingerprint();
-        let pkg = parse_md5_cache_entry(
-            &"app-misc/hello-1.0".parse().unwrap(),
-            "test-repo",
-            "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=Hello\n",
-        )
-        .unwrap();
-        let valid = encode_snapshot(&fp, &[pkg], &[]).unwrap();
-
-        for cut in 0..valid.len() {
-            assert_eq!(decode_full_bytes(&valid[..cut], &fp), None, "cut={cut}");
-        }
-        for pos in 0..valid.len() {
-            let mut flipped = valid.clone();
-            flipped[pos] ^= 0x01;
-            assert_eq!(decode_full_bytes(&flipped, &fp), None, "pos={pos}");
-        }
-
-        let mut unsupported_ver = valid.clone();
-        unsupported_ver[4..8].copy_from_slice(&(SNAPSHOT_VERSION + 1).to_le_bytes());
-        let h = fast_hash64(&unsupported_ver[..HEADER_LEN - 8]);
-        unsupported_ver[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&h.to_le_bytes());
-        assert_eq!(decode_full_bytes(&unsupported_ver, &fp), None);
-
-        let mut trailing = valid.clone();
-        trailing.push(0x00);
-        assert_eq!(decode_full_bytes(&trailing, &fp), None);
-
-        let mut bad_meta = BinWriter::with_capacity(128);
-        bad_meta.write_fingerprint(&fp);
-        bad_meta.write_varuint(usize::MAX);
-        let bad_hash = fast_hash64(&bad_meta.buf);
-        assert_eq!(decode_meta(&bad_meta.buf, bad_hash), None);
-    }
-}
+#[path = "snapshot_codec_tests.rs"]
+mod tests;
