@@ -1599,3 +1599,75 @@ fn newrepo_unslotted_checks_best_visible_origin_across_slots_without_update() {
         );
     }
 }
+
+#[test]
+fn emptytree_any_of_reuses_in_graph_slot_and_preserves_standalone_vdb_slot() {
+    const AUTOMAKE_ANY_OF: &str =
+        "|| ( >=dev-build/automake-1.20:1.20 >=dev-build/automake-1.19:1.19 )";
+
+    let mut eco = EcoBuilder::new();
+    eco.vdb("dev-build/automake-1.19").slot("1.19");
+    eco.repo("dev-build/automake-1.19").slot("1.19");
+    eco.repo("dev-build/automake-1.20").slot("1.20");
+    eco.vdb("dev-build/libtool-2.5.4")
+        .rdepend("dev-build/automake:1.20");
+    eco.repo("dev-build/libtool-2.5.4")
+        .rdepend("dev-build/automake:1.20");
+    eco.vdb("app-misc/consumer-1.0").bdepend(AUTOMAKE_ANY_OF);
+    eco.repo("app-misc/consumer-1.0").bdepend(AUTOMAKE_ANY_OF);
+    let data = eco.build();
+
+    // (a) When `libtool` already pulls `automake:1.20` into the merge graph (Tier 3),
+    // `--emptytree` (without `-u`) reuses `1.20` instead of redundantly rebuilding
+    // installed `automake:1.19` (Tier 4).
+    let mut r_in_graph = req(&["dev-build/libtool", "app-misc/consumer"]);
+    r_in_graph.empty_tree = true;
+    r_in_graph.update = false;
+    let plan_in_graph = Engine::resolve_loaded(&data, &r_in_graph);
+    assert!(plan_in_graph.is_resolved(), "{:?}", plan_in_graph.conflict);
+    let got_in_graph = cpvs(&plan_in_graph);
+    assert_eq!(got_in_graph.len(), 3, "{got_in_graph:?}");
+    assert!(
+        got_in_graph.contains(&"dev-build/automake-1.20"),
+        "{got_in_graph:?}"
+    );
+    assert!(
+        got_in_graph.contains(&"dev-build/libtool-2.5.4"),
+        "{got_in_graph:?}"
+    );
+    assert!(
+        got_in_graph.contains(&"app-misc/consumer-1.0"),
+        "{got_in_graph:?}"
+    );
+    assert!(
+        !got_in_graph.contains(&"dev-build/automake-1.19"),
+        "should not redundantly rebuild automake:1.19 alongside in-graph 1.20: {got_in_graph:?}"
+    );
+    assert_eq!(
+        plan_in_graph
+            .actions
+            .iter()
+            .find(|a| a.cpv == "dev-build/automake-1.20")
+            .unwrap()
+            .change,
+        ChangeKind::NewSlot
+    );
+
+    // (b) When nothing pulls `automake:1.20` into the graph, `--emptytree` (without `-u`)
+    // still preserves and rebuilds user-installed `automake:1.19` (Tier 4) rather than
+    // switching to uninstalled `automake:1.20` (Tier 6).
+    let mut r_standalone = req(&["app-misc/consumer"]);
+    r_standalone.empty_tree = true;
+    r_standalone.update = false;
+    let plan_standalone = Engine::resolve_loaded(&data, &r_standalone);
+    assert!(
+        plan_standalone.is_resolved(),
+        "{:?}",
+        plan_standalone.conflict
+    );
+    assert_eq!(
+        cpvs(&plan_standalone),
+        ["dev-build/automake-1.19", "app-misc/consumer-1.0"]
+    );
+    assert_eq!(plan_standalone.actions[0].change, ChangeKind::Reinstall);
+}

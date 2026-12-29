@@ -4,6 +4,8 @@
 import concurrent.futures, grp, hashlib, io, json, os, pwd, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
 from pathlib import Path
 
+import parity_non_goals
+
 _STDOUT_LOCK = threading.Lock()
 _STDOUT_DEPTH = 0
 _STDOUT_ORIG = None
@@ -91,7 +93,9 @@ UNROOT_PERSIST_ENV = (
     "SSL_CERT_FILE,SSL_CERT_DIR,REQUESTS_CA_BUNDLE"
 )
 
-EMERGE_LINE_RE = re.compile(r"^\[(?P<kind>ebuild|binary|uninstall)[^\]]*\]\s+(?P<spec>\S+)(?P<rest>.*)$")
+EMERGE_LINE_RE = re.compile(
+    r"^\[(?P<kind>ebuild|binary|uninstall)(?P<flags>[^\]]*)\]\s+(?P<spec>\S+)(?P<rest>.*)$"
+)
 USE_EXPAND_ATTR_RE = re.compile(r'\b([A-Z0-9_]+)="([^"]*)"')
 _PMS_CPV_RE = re.compile(
     r"^[A-Za-z0-9+_.-]+/[A-Za-z0-9+_][A-Za-z0-9+_.-]*-\d+(?:\.\d+)*[a-z]?(?:_(?:alpha|beta|pre|rc|p)\d*)*(?:-r\d+)?$"
@@ -126,21 +130,11 @@ def portage_nonroot_env() -> dict:
     return env
 
 
-def _strip_binary_build_id(cpv: str) -> str:
-    """Strip Portage's binpkg-multi-instance trailing -<BUILD_ID> suffix."""
+def _split_binary_build_id(cpv: str) -> tuple[str, str | None]:
+    """Split Portage's binpkg-multi-instance trailing -<BUILD_ID> suffix."""
     if (m := _TRAILING_BUILD_ID_RE.match(cpv)) and _PMS_CPV_RE.match(m.group(1)):
-        return m.group(1)
-    return cpv
-
-
-def _canonical_slot(slot: str, subslot: str | None = None) -> str:
-    """Canonicalize `(slot, subslot)` to `slot` when `subslot == slot` else `slot/subslot`."""
-    if subslot is None and "/" in slot:
-        base, _, sub = slot.partition("/")
-    else:
-        base, sub = slot, (subslot or "")
-    base = base or "0"
-    return f"{base}/{sub}" if (sub and sub != base) else base
+        return m.group(1), m.group(2)
+    return cpv, None
 
 
 def parse_emerge_pv(stdout: str):
@@ -149,10 +143,12 @@ def parse_emerge_pv(stdout: str):
         if not (m := EMERGE_LINE_RE.match(line)):
             continue
         kind = m.group("kind")
+        flags = "".join(m.group("flags").split())
         spec, _, repo = m.group("spec").partition("::")
         cpv, _, slot_part = spec.partition(":")
+        build_id = None
         if kind == "binary":
-            cpv = _strip_binary_build_id(cpv)
+            cpv, build_id = _split_binary_build_id(cpv)
         en, dis, printed_vars = set(), set(), set()
         for am in USE_EXPAND_ATTR_RE.finditer(m.group("rest")):
             var, raw_vals = am.group(1), am.group(2)
@@ -169,7 +165,10 @@ def parse_emerge_pv(stdout: str):
                 (dis if is_dis else en).add(f"{prefix}{flag}")
         actions[cpv] = {
             "kind": kind,
-            "slot": _canonical_slot(slot_part),
+            "flags": flags,
+            "cpn": parity_non_goals.cpv_to_cpn(cpv),
+            "build_id": build_id,
+            "slot": parity_non_goals.canonical_slot(slot_part),
             "repo": repo or None,
             "enabled": en,
             "disabled": dis,
@@ -187,7 +186,7 @@ def parse_mortis_resolve(stdout: str):
         kind = "binary" if raw_kind == "binpkg" else raw_kind
         actions[a["cpv"]] = {
             "kind": kind,
-            "slot": _canonical_slot(a["slot"], a.get("subslot")),
+            "slot": parity_non_goals.canonical_slot(a["slot"], a.get("subslot")),
             "repo": a.get("repo"),
             "enabled": {u["name"] for u in a.get("use_flags", []) if u.get("enabled")},
             "disabled": {u["name"] for u in a.get("use_flags", []) if not u.get("enabled")},
@@ -248,6 +247,10 @@ def compare_sat_case(
     mortis_env: dict,
     skip_uncached_fn=None,
     check_repo: bool = False,
+    vdb_entries=None,
+    dep_lookup=None,
+    set_lookup=None,
+    implicit_use: frozenset[str] | set[str] | None = None,
 ) -> list[str]:
     """Run emerge and mortis symmetrically and compare (cpv, kind, slot, USE[, repo])."""
     t0 = time.monotonic()
@@ -278,15 +281,34 @@ def compare_sat_case(
         skipped = [f"{c}::{e_map[c]['repo']}" for c in only_e if skip_uncached_fn(c, e_map[c]["repo"])]
         only_e = [c for c in only_e if not skip_uncached_fn(c, e_map[c]["repo"])]
 
+    waived_by_rule: dict[str, list[str]] = {}
+    if only_e:
+        only_e, waived_by_rule = parity_non_goals.classify_sat_non_goals(
+            only_e,
+            e_map,
+            m_map,
+            emerge_cmd,
+            emerge_env=emerge_env,
+            vdb_entries=vdb_entries,
+            dep_lookup=dep_lookup,
+            set_lookup=set_lookup,
+            implicit_use=implicit_use,
+        )
+
     diffs = (
         ([f"only_emerge={only_e}"] if only_e else [])
         + ([f"only_mortis={only_m}"] if only_m else [])
         + diff_common_sat_actions(e_map, m_map, check_repo=check_repo)
     )
 
-    note = f" (skipped uncached overlay: {', '.join(skipped)})" if skipped else ""
+    notes: list[str] = []
+    if skipped:
+        notes.append(f"skipped uncached overlay: {', '.join(skipped)}")
+    for rule_id, cpvs in waived_by_rule.items():
+        notes.append(f"known non-goal {parity_non_goals.NON_GOAL_DOC_REF} [{rule_id}]: {', '.join(cpvs)}")
+    note = f" ({'; '.join(notes)})" if notes else ""
     if diffs:
-        print(f"  [FAIL] {name}: {'; '.join(diffs)}")
+        print(f"  [FAIL] {name}: {'; '.join(diffs)}{note}")
         return [f"[{name}] {'; '.join(diffs)}"]
     n_bin = sum(1 for a in m_map.values() if a["kind"] == "binary")
     n_un = sum(1 for a in m_map.values() if a["kind"] == "uninstall")
@@ -294,7 +316,8 @@ def compare_sat_case(
         f" [{n_bin} binary]" if n_bin else ""
     ) + (f" [{n_un} uninstall]" if n_un else "")
     sp = (t_e / t_m) if t_m > 0 else 0.0
-    print(f"  [OK] {name}: {len(m_map)} actions{extra} exact match (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x){note}")
+    match_lbl = "match" if waived_by_rule else "exact match"
+    print(f"  [OK] {name}: {len(m_map)} actions{extra} {match_lbl} (emerge {t_e:.2f}s vs mortis {t_m:.2f}s, {sp:.1f}x){note}")
     return []
 
 

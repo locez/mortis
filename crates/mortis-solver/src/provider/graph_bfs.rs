@@ -93,6 +93,9 @@ impl PortageProvider<'_> {
                         }
                         continue;
                     }
+                    // Under `--emptytree` (`docs/COMPATIBILITY.md` §5), skip force-rebuilt VDB
+                    // entries so an already-in-graph slot (Tier 3) beats redundantly rebuilding
+                    // an older installed slot, while Tier 4 still preserves standalone VDB slots.
                     let vdb_hit = self.has_matching_vdb(atom, self.request.empty_tree);
                     if !vdb_hit {
                         all_vdb = false;

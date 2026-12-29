@@ -6,7 +6,7 @@ For architecture and full compatibility details, see `docs/ARCHITECTURE.md`, `do
 ## 1. Portage Oracle & Anti-Bloat Boundary
 
 - **Oracle:** Behavioral fixes and parity checks MUST be verified against **PMS + the live modern Portage installed on the dev host / `gentoo/stage3:latest`** (tracked via `scripts/portage-watch.py`). Never guess Portage behavior or hardcode ephemeral Portage version numbers into rules or comments.
-- **No Portage legacy bloat:** Honor `docs/COMPATIBILITY.md` §5. Never clone rejected historical quirks (e.g., `cache-formats=pms`, `profile-formats=pms`, `/etc/env.d` in `USE_ORDER`, `PORTDIR`/`SYNC`/`FETCHCOMMAND`, earliest-wins config ties, or cross-slot older-slot `--rebuilt-binaries` `[NS]` oscillation).
+- **No Portage legacy bloat:** Honor `docs/COMPATIBILITY.md` §5. Never clone rejected historical quirks (e.g., `cache-formats=pms`, `profile-formats=pms`, `/etc/env.d` in `USE_ORDER`, `PORTDIR`/`SYNC`/`FETCHCOMMAND`, earliest-wins config ties, cross-slot older-slot `--rebuilt-binaries` `[NS]` oscillation, or `--emptytree` (without `-u`) redundant older-slot `|| ( ... )` rebuilds).
 - **Cordis microkernel purity:** `crates/mortis-kernel` stays generic and domain-free (`EffectPlan`, `Effect`, `Journal`, `Capabilities`). Never leak Gentoo/Portage types into `mortis-kernel`.
 
 ## 2. Single-Source-of-Truth Map (Do Not Reimplement)
