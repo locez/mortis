@@ -783,16 +783,21 @@ mod tests {
 
     #[test]
     fn open_temp_file_recreates_shared_mode_or_foreign_owner_on_resume_and_fresh() {
+        use std::io::Read as _;
+
         let dir = scratch("temp-owner-mode");
         let euid = current_effective_uid();
         let other_euid = euid.wrapping_add(1);
 
         // 1. Group/world-accessible (0o644) existing temp file on resume is
-        //    unlinked and recreated as an empty private 0o600 inode.
+        //    unlinked and recreated as an empty private 0o600 inode. Hold an
+        //    open handle (matching the N-01 shared-DISTDIR attacker model) so
+        //    ext4 cannot recycle the just-unlinked inode number immediately.
         let shared = dir.join("shared.__download__");
         fs::write(&shared, b"partial-data").unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
-        let old_id = file_id(&fs::symlink_metadata(&shared).unwrap());
+        let mut attacker_fd = File::open(&shared).unwrap();
+        let old_id = file_id(&attacker_fd.metadata().unwrap());
         let (recreated, new_id) = open_temp_file_for_uid(&shared, true, euid).unwrap();
         assert_ne!(
             new_id, old_id,
@@ -801,6 +806,10 @@ mod tests {
         let new_meta = recreated.metadata().unwrap();
         assert_eq!(new_meta.mode() & 0o777, 0o600);
         assert_eq!(new_meta.len(), 0);
+        let mut old_bytes = Vec::new();
+        attacker_fd.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, b"partial-data");
+        drop(attacker_fd);
         drop(recreated);
 
         // 2. Private 0o600 owned by current euid IS preserved intact on resume.
@@ -817,7 +826,8 @@ mod tests {
         for resume in [true, false] {
             fs::write(&shared, b"foreign-data").unwrap();
             fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
-            let foreign_id = file_id(&fs::symlink_metadata(&shared).unwrap());
+            let mut foreign_fd = File::open(&shared).unwrap();
+            let foreign_id = file_id(&foreign_fd.metadata().unwrap());
             let (fresh, fresh_id) = open_temp_file_for_uid(&shared, resume, other_euid).unwrap();
             assert_ne!(
                 fresh_id, foreign_id,
@@ -825,6 +835,10 @@ mod tests {
             );
             assert_eq!(fresh.metadata().unwrap().mode() & 0o777, 0o600);
             assert_eq!(fresh.metadata().unwrap().len(), 0);
+            let mut foreign_bytes = Vec::new();
+            foreign_fd.read_to_end(&mut foreign_bytes).unwrap();
+            assert_eq!(foreign_bytes, b"foreign-data");
+            drop(foreign_fd);
         }
 
         let _ = fs::remove_dir_all(&dir);
