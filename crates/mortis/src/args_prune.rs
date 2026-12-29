@@ -245,6 +245,7 @@ fn takes_optional_yes_no(tok: &str) -> bool {
             | "--tree"
             | "--autounmask-write"
             | "--autounmask-license"
+            | "--changed-slot"
             | "--changed-deps"
             | "--complete-graph"
             | "--selective"

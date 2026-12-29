@@ -508,6 +508,8 @@ fn o12_flag_token_scanner_handles_optional_choice_lookahead_without_eating_targe
     );
     assert_eq!(
         collect_positionals(&[
+            "--changed-slot",
+            "n",
             "--changed-deps",
             "y",
             "--complete-graph",

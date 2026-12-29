@@ -167,6 +167,22 @@ fn fetch_pretend_sets_dry_run_across_all_forms() {
 }
 
 #[test]
+fn changed_slot_accepts_optional_yes_no() {
+    for (flag, expected) in [
+        ("--changed-slot", true),
+        ("--changed-slot=y", true),
+        ("--changed-slot=n", false),
+        ("--changed-slot n", false),
+    ] {
+        let args = resolve(&format!("resolve {flag} @world")).unwrap();
+        assert_eq!(args.request.changed_slot, expected);
+        assert!(args.explicit.changed_slot);
+        assert_eq!(args.request.targets, ["@world"]);
+    }
+    assert!(weave("weave --changed-slot=invalid @world").is_err());
+}
+
+#[test]
 fn resolve_parses_all_emerge_solver_flags() {
     let r = resolve(
         "resolve -pv -uDNUk1e --noreplace --changed-slot --with-bdeps=y \
