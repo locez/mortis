@@ -22,6 +22,7 @@ const ET_DYN: u16 = 3;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const SHT_STRTAB: u32 = 3;
 const SHT_DYNAMIC: u32 = 6;
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -33,11 +34,17 @@ const DT_RUNPATH: u64 = 29;
 const DT_FLAGS_1: u64 = 0x6fff_fffb;
 const DF_1_PIE: u64 = 0x0800_0000;
 
-/// Safety caps on individual metadata tables read from untrusted ELF binaries.
+/// Safety caps on individual metadata tables and extracted dynamic strings
+/// read from untrusted ELF binaries.
 const MAX_PHDR_TABLE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SHDR_TABLE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DYNAMIC_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STRTAB_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_NEEDED_ENTRIES: usize = 4_096;
+const MAX_RUNPATH_ENTRIES: usize = 1_024;
+const MAX_DYNSTR_TOKEN_BYTES: usize = 4_096;
+const MAX_RPATH_RAW_BYTES: usize = 65_536;
+const MAX_TOTAL_DYNSTR_BYTES: usize = 1024 * 1024;
 
 /// One parsed entry of Portage `NEEDED.ELF.2` (`NeededEntry.py`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,10 +315,10 @@ pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededE
     let step = if is_64 { 16usize } else { 8usize };
     let mut strtab_vaddr: Option<u64> = None;
     let mut strtab_sz: Option<u64> = None;
-    let mut soname_off: Option<usize> = None;
+    let mut soname_off: Option<u64> = None;
     let mut needed_offs: Vec<usize> = Vec::new();
-    let mut rpath_off: Option<usize> = None;
-    let mut runpath_off: Option<usize> = None;
+    let mut rpath_off: Option<u64> = None;
+    let mut runpath_off: Option<u64> = None;
     let mut is_pie = false;
 
     let mut pos = 0usize;
@@ -339,23 +346,26 @@ pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededE
         match tag {
             DT_STRTAB => strtab_vaddr = Some(val),
             DT_STRSZ => strtab_sz = Some(val),
-            DT_SONAME => soname_off = usize::try_from(val).ok(),
+            DT_SONAME => soname_off = Some(val),
             DT_NEEDED => {
-                if let Ok(o) = usize::try_from(val) {
+                if needed_offs.len() < MAX_NEEDED_ENTRIES
+                    && let Ok(o) = usize::try_from(val)
+                {
                     needed_offs.push(o);
                 }
             }
-            DT_RPATH => rpath_off = usize::try_from(val).ok(),
-            DT_RUNPATH => runpath_off = usize::try_from(val).ok(),
+            DT_RPATH => rpath_off = Some(val),
+            DT_RUNPATH => runpath_off = Some(val),
             DT_FLAGS_1 if (val & DF_1_PIE) != 0 => is_pie = true,
             _ => {}
         }
     }
+    drop(dyn_buf);
 
     let mut strtab_range = strtab_vaddr
         .and_then(|va| vaddr_to_offset(&loads, va))
-        .and_then(|fo| {
-            let avail = file_len.checked_sub(fo)?;
+        .and_then(|(fo, seg_avail)| {
+            let avail = file_len.checked_sub(fo)?.min(seg_avail);
             let sz = strtab_sz
                 .map_or(avail, |s| s.min(avail))
                 .min(MAX_STRTAB_BYTES);
@@ -383,38 +393,71 @@ pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededE
     let filename = normalize_elf_path(image_rel_path);
     // Live Portage `misc-functions.sh` (bug #715162): infer implicit `soname = basename`
     // for non-PIE `ET_DYN` shared objects lacking an explicit `DT_SONAME`.
-    // Reject `.dynstr` tokens containing `\n`, `\r`, or `;` so `NEEDED.ELF.2`
-    // always round-trips cleanly.
-    let soname = match soname_off.and_then(|o| read_cstr(&strtab, o)) {
-        Some(s) if !s.is_empty() => {
-            if is_valid_dynstr_token(&s) {
-                s
-            } else {
-                String::new()
-            }
+    // Reject `.dynstr` tokens containing delimiters or untrimmed whitespace so
+    // `NEEDED.ELF.2` always round-trips cleanly.
+    let implicit_soname = || -> String {
+        if hdr.e_type == ET_DYN && !has_interp && !is_pie {
+            Path::new(&filename)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| is_valid_soname_or_needed_token(s))
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            String::new()
         }
-        _ if hdr.e_type == ET_DYN && !has_interp && !is_pie => Path::new(&filename)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| is_valid_dynstr_token(s))
-            .unwrap_or_default()
-            .to_owned(),
-        _ => String::new(),
     };
-    let needed = needed_offs
-        .into_iter()
-        .filter_map(|o| read_cstr(&strtab, o))
-        .filter(|s| is_valid_dynstr_token(s))
-        .collect();
+    let soname = match soname_off {
+        None => implicit_soname(),
+        Some(raw_off) => match usize::try_from(raw_off)
+            .ok()
+            .and_then(|o| read_cstr(&strtab, o, MAX_DYNSTR_TOKEN_BYTES))
+        {
+            Some(s) if s.is_empty() => implicit_soname(),
+            Some(s) if is_valid_soname_or_needed_token(&s) => s,
+            _ => String::new(),
+        },
+    };
+    let mut total_dynstr_bytes = soname.len();
+    let mut needed = Vec::new();
+    for o in needed_offs {
+        let Some(s) = read_cstr(&strtab, o, MAX_DYNSTR_TOKEN_BYTES) else {
+            continue;
+        };
+        if !is_valid_soname_or_needed_token(&s) {
+            continue;
+        }
+        let Some(next_total) = total_dynstr_bytes.checked_add(s.len()) else {
+            break;
+        };
+        if next_total > MAX_TOTAL_DYNSTR_BYTES {
+            break;
+        }
+        total_dynstr_bytes = next_total;
+        needed.push(s);
+    }
     let rpath_str = runpath_off
         .or(rpath_off)
-        .and_then(|o| read_cstr(&strtab, o))
+        .and_then(|o| usize::try_from(o).ok())
+        .and_then(|o| read_cstr(&strtab, o, MAX_RPATH_RAW_BYTES))
         .unwrap_or_default();
-    let runpaths = rpath_str
-        .split(':')
-        .filter(|s| is_valid_dynstr_token(s))
-        .map(str::to_owned)
-        .collect();
+    let mut runpaths = Vec::new();
+    for part in rpath_str.split(':') {
+        if runpaths.len() >= MAX_RUNPATH_ENTRIES {
+            break;
+        }
+        if !is_valid_dynstr_token(part) {
+            continue;
+        }
+        let Some(next_total) = total_dynstr_bytes.checked_add(part.len()) else {
+            break;
+        };
+        if next_total > MAX_TOTAL_DYNSTR_BYTES {
+            break;
+        }
+        total_dynstr_bytes = next_total;
+        runpaths.push(part.to_owned());
+    }
 
     Ok(Some(NeededEntry {
         arch: elf_arch_label(hdr.e_machine),
@@ -478,10 +521,42 @@ fn read_sht_dynamic(
     is_le: bool,
 ) -> Result<(Option<(u64, u64)>, Option<(u64, u64)>), StoreError> {
     let min_shdr = if is_64 { 64u16 } else { 40u16 };
-    if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shentsize < min_shdr {
+    if hdr.e_shoff == 0 || hdr.e_shentsize < min_shdr {
         return Ok((None, None));
     }
-    let Some(sh_total) = u64::from(hdr.e_shnum).checked_mul(u64::from(hdr.e_shentsize)) else {
+    let shnum_u64 = if hdr.e_shnum > 0 {
+        u64::from(hdr.e_shnum)
+    } else {
+        // ELF extended section numbering (SHN_XINDEX): when `e_shnum == 0` and
+        // `e_shoff != 0`, the real section count lives in `shdr[0].sh_size`.
+        let Some(sh0) = read_bounded_region(
+            file,
+            path,
+            file_len,
+            hdr.e_shoff,
+            u64::from(hdr.e_shentsize),
+            MAX_SHDR_TABLE_BYTES,
+        )?
+        else {
+            return Ok((None, None));
+        };
+        if r32(&sh0, 4, is_le) != Some(0) {
+            return Ok((None, None));
+        }
+        let sh0_size = if is_64 {
+            r64(&sh0, 32, is_le)
+        } else {
+            r32(&sh0, 20, is_le).map(u64::from)
+        };
+        match sh0_size {
+            Some(n) if n > 0 => n,
+            _ => return Ok((None, None)),
+        }
+    };
+    let Some(sh_total) = shnum_u64.checked_mul(u64::from(hdr.e_shentsize)) else {
+        return Ok((None, None));
+    };
+    let Ok(shnum) = usize::try_from(shnum_u64) else {
         return Ok((None, None));
     };
     let Some(sh_buf) = read_bounded_region(
@@ -497,7 +572,6 @@ fn read_sht_dynamic(
     };
 
     let entsz = usize::from(hdr.e_shentsize);
-    let shnum = usize::from(hdr.e_shnum);
     for i in 0..shnum {
         let Some(off) = i.checked_mul(entsz) else {
             break;
@@ -526,8 +600,10 @@ fn read_sht_dynamic(
         };
         let mut sh_strtab = None;
         if let Ok(sh_link) = usize::try_from(sh_link_u32)
+            && sh_link != 0
             && sh_link < shnum
             && let Some(loff) = sh_link.checked_mul(entsz)
+            && loff.checked_add(4).and_then(|o| r32(&sh_buf, o, is_le)) == Some(SHT_STRTAB)
         {
             sh_strtab = if is_64 {
                 loff.checked_add(24)
@@ -553,9 +629,6 @@ fn read_bounded_region(
     len: u64,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    if len == 0 {
-        return Ok(Some(Vec::new()));
-    }
     if len > max_bytes {
         return Ok(None);
     }
@@ -564,6 +637,9 @@ fn read_bounded_region(
     };
     if end > file_len {
         return Ok(None);
+    }
+    if len == 0 {
+        return Ok(Some(Vec::new()));
     }
     let Ok(cap) = usize::try_from(len) else {
         return Ok(None);
@@ -615,25 +691,36 @@ fn r64(bytes: &[u8], off: usize, is_le: bool) -> Option<u64> {
     })
 }
 
-fn vaddr_to_offset(loads: &[(u64, u64, u64)], vaddr: u64) -> Option<u64> {
+fn vaddr_to_offset(loads: &[(u64, u64, u64)], vaddr: u64) -> Option<(u64, u64)> {
     for &(pv, po, ps) in loads {
         let Some(pv_end) = pv.checked_add(ps) else {
             continue;
         };
         if vaddr >= pv && vaddr < pv_end {
-            return po.checked_add(vaddr - pv);
+            let Some(fo) = po.checked_add(vaddr - pv) else {
+                continue;
+            };
+            return Some((fo, pv_end - vaddr));
         }
     }
     None
 }
 
 fn is_valid_dynstr_token(s: &str) -> bool {
-    !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b';'))
+    !s.is_empty()
+        && s.len() <= MAX_DYNSTR_TOKEN_BYTES
+        && s.trim() == s
+        && !s.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r' | b';'))
 }
 
-fn read_cstr(buf: &[u8], off: usize) -> Option<String> {
+fn is_valid_soname_or_needed_token(s: &str) -> bool {
+    is_valid_dynstr_token(s) && !s.contains(',')
+}
+
+fn read_cstr(buf: &[u8], off: usize, max_bytes: usize) -> Option<String> {
     let tail = buf.get(off..)?;
-    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    let scan_len = tail.len().min(max_bytes.saturating_add(1));
+    let end = tail[..scan_len].iter().position(|&b| b == 0)?;
     Some(String::from_utf8_lossy(&tail[..end]).into_owned())
 }
 
@@ -733,9 +820,26 @@ mod tests {
     fn valid_dynstr_token_rejects_needed_elf_2_delimiters() {
         assert!(is_valid_dynstr_token("libfoo.so.1"));
         assert!(is_valid_dynstr_token("$ORIGIN/../lib64"));
+        assert!(is_valid_dynstr_token("/opt/a,b/lib"));
         assert!(!is_valid_dynstr_token(""));
+        assert!(!is_valid_dynstr_token("   "));
+        assert!(!is_valid_dynstr_token("  -  "));
+        assert!(!is_valid_dynstr_token(" libfoo.so"));
+        assert!(!is_valid_dynstr_token("libfoo.so "));
         assert!(!is_valid_dynstr_token("libbad.so;injected"));
         assert!(!is_valid_dynstr_token("libbad.so\nX86_64;/evil;;"));
         assert!(!is_valid_dynstr_token("libbad.so\r"));
+        assert!(is_valid_soname_or_needed_token("libfoo.so.1"));
+        assert!(!is_valid_soname_or_needed_token("liba.so,libb.so"));
+    }
+
+    #[test]
+    fn read_cstr_requires_nul_within_bound_and_vaddr_skips_overflow() {
+        assert_eq!(read_cstr(b"abcd\0", 0, 4).as_deref(), Some("abcd"));
+        assert_eq!(read_cstr(b"abcde\0", 0, 4), None);
+        assert_eq!(read_cstr(b"nonul", 0, 16), None);
+        assert_eq!(read_cstr(b"a\0", 2, 16), None);
+        let loads = [(0x1000, u64::MAX - 2, 0x100), (0x1000, 0x200, 0x100)];
+        assert_eq!(vaddr_to_offset(&loads, 0x1010), Some((0x210, 0xf0)));
     }
 }
