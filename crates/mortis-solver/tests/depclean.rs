@@ -28,6 +28,36 @@ fn removed_cpvs(plan: &mortis_plan::DepcleanPlan) -> Vec<&str> {
     plan.remove.iter().map(|e| e.cpv.as_str()).collect()
 }
 
+fn sorted_removed(eco: EcoBuilder, req: &DepcleanRequest) -> Vec<String> {
+    let data = eco.build();
+    let plan = Engine::depclean_loaded(&data.config, &data.vdb, req).unwrap();
+    let mut out: Vec<String> = plan.remove.into_iter().map(|e| e.cpv).collect();
+    out.sort();
+    out
+}
+
+fn any_of_eco(
+    app_rdepend: &str,
+    keeper_rdepend: Option<&str>,
+    pkgs: &[(&str, Option<&str>)],
+) -> EcoBuilder {
+    let mut eco = EcoBuilder::new();
+    eco.vdb("app-misc/app-1.0").rdepend(app_rdepend);
+    let mut world = vec!["app-misc/app"];
+    if let Some(kdep) = keeper_rdepend {
+        eco.vdb("app-misc/keeper-1.0").rdepend(kdep);
+        world.push("app-misc/keeper");
+    }
+    for &(cpv, slot) in pkgs {
+        let mut b = eco.vdb(cpv);
+        if let Some(s) = slot {
+            b.slot(s);
+        }
+    }
+    eco.world(&world);
+    eco
+}
+
 #[test]
 fn whole_system_orphan_removal_and_with_bdeps_toggle() {
     let mut eco = EcoBuilder::new();
@@ -142,6 +172,486 @@ fn any_of_prefers_already_kept_branch_before_leftmost_vdb_branch() {
     let mut got = removed_cpvs(&plan);
     got.sort();
     assert_eq!(got, ["dev-libs/alt-a-1.0", "dev-libs/right-1.0"]);
+}
+
+#[test]
+fn any_of_same_cpn_no_downgrade_and_ascending_upgrade_parity() {
+    let def = DepcleanRequest::default();
+
+    // (a) H4a-depclean-no-dynamic-deps regression: descending same-CPN `||`
+    // MUST NOT downgrade to an already-kept older slot when the newer slot is
+    // installed (Portage `dep_check.py:803`).
+    let mut h4a = EcoBuilder::new();
+    h4a.vdb("net-print/cups-2.4")
+        .bdepend("|| ( >=dev-build/automake-1.19:1.19 >=dev-build/automake-1.18.1:1.18 )");
+    h4a.vdb("sys-process/procps-4.0")
+        .bdepend(">=dev-build/automake-1.18.1:1.18");
+    h4a.vdb("dev-build/libtool-2.6")
+        .rdepend(">=dev-build/automake-1.13:*");
+    h4a.vdb("dev-build/automake-1.18.1-r1").slot("1.18");
+    h4a.vdb("dev-build/automake-1.19").slot("1.19");
+    h4a.vdb("dev-build/automake-1.20").slot("1.20");
+    h4a.world(&["net-print/cups", "sys-process/procps", "dev-build/libtool"]);
+    assert!(
+        sorted_removed(
+            h4a,
+            &DepcleanRequest {
+                dynamic_deps: false,
+                ..DepcleanRequest::default()
+            }
+        )
+        .is_empty(),
+        "automake-1.19 must stay kept under --dynamic-deps=n"
+    );
+
+    // (b) Phase B2 ascending same-CPN with neither slot kept prefers higher
+    // version (`foo:2`) and prunes older slot (`foo:1`).
+    let foo_slots = [
+        ("dev-libs/foo-1.0", Some("1")),
+        ("dev-libs/foo-2.0", Some("2")),
+    ];
+    assert_eq!(
+        sorted_removed(
+            any_of_eco("|| ( dev-libs/foo:1 dev-libs/foo:2 )", None, &foo_slots),
+            &def
+        ),
+        ["dev-libs/foo-1.0"]
+    );
+
+    // (c) Distinct-CPN already-kept preference is preserved (no intersecting CPN).
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/alt-a dev-libs/alt-b )",
+                Some("dev-libs/alt-b"),
+                &[("dev-libs/alt-a-1.0", None), ("dev-libs/alt-b-1.0", None)],
+            ),
+            &def
+        ),
+        ["dev-libs/alt-a-1.0"]
+    );
+
+    // (d) Ascending `|| ( foo:1 foo:2 )` with `foo:1` ALREADY KEPT still
+    // promotes higher-version `foo:2` (`has_upgrade && !has_downgrade`),
+    // matching live Portage `dep_zapdeps`.
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/foo:1 dev-libs/foo:2 )",
+                Some("dev-libs/foo:1"),
+                &foo_slots,
+            ),
+            &def
+        )
+        .is_empty()
+    );
+
+    // Targeted depclean on `|| ( foo:1 foo:2 )`: targeting `foo:2` protects it,
+    // while targeting `foo:1` removes it.
+    assert!(
+        sorted_removed(
+            any_of_eco("|| ( dev-libs/foo:1 dev-libs/foo:2 )", None, &foo_slots),
+            &DepcleanRequest {
+                targets: vec!["dev-libs/foo:2".into()],
+                ..DepcleanRequest::default()
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        sorted_removed(
+            any_of_eco("|| ( dev-libs/foo:1 dev-libs/foo:2 )", None, &foo_slots),
+            &DepcleanRequest {
+                targets: vec!["dev-libs/foo:1".into()],
+                ..DepcleanRequest::default()
+            }
+        ),
+        ["dev-libs/foo-1.0"]
+    );
+
+    // Chaining: because `app1`'s `|| ( foo:1 foo:2 )` promotes unkept `foo:2`
+    // in Phase B2 (not falsely settled on kept `foo:1` in Phase B1), `foo:2`'s
+    // dep `bar` expands and satisfies `app2`'s `|| ( alt-a bar )`, pruning `alt-a`.
+    let mut chain = EcoBuilder::new();
+    chain
+        .vdb("app-misc/app1-1.0")
+        .rdepend("|| ( dev-libs/foo:1 dev-libs/foo:2 )");
+    chain
+        .vdb("app-misc/app2-1.0")
+        .rdepend("|| ( dev-libs/alt-a dev-libs/bar )");
+    chain.vdb("app-misc/keeper-1.0").rdepend("dev-libs/foo:1");
+    chain.vdb("dev-libs/foo-1.0").slot("1");
+    chain
+        .vdb("dev-libs/foo-2.0")
+        .slot("2")
+        .rdepend("dev-libs/bar");
+    chain.vdb("dev-libs/bar-1.0");
+    chain.vdb("dev-libs/alt-a-1.0");
+    chain.world(&["app-misc/app1", "app-misc/app2", "app-misc/keeper"]);
+    assert_eq!(sorted_removed(chain, &def), ["dev-libs/alt-a-1.0"]);
+}
+
+#[test]
+fn any_of_multi_branch_and_mixed_cpn_ranking_parity() {
+    let def = DepcleanRequest::default();
+
+    // 3-branch same-CPN `|| ( foo:1 foo:3 foo:2 )` always selects `foo:3`.
+    let three_foo = [
+        ("dev-libs/foo-1.0", Some("1")),
+        ("dev-libs/foo-2.0", Some("2")),
+        ("dev-libs/foo-3.0", Some("3")),
+    ];
+    for (kept, expect_clean) in [
+        (None, vec!["dev-libs/foo-1.0", "dev-libs/foo-2.0"]),
+        (Some("dev-libs/foo:1"), vec!["dev-libs/foo-2.0"]),
+        (Some("dev-libs/foo:2"), vec!["dev-libs/foo-1.0"]),
+        (
+            Some("dev-libs/foo:3"),
+            vec!["dev-libs/foo-1.0", "dev-libs/foo-2.0"],
+        ),
+    ] {
+        assert_eq!(
+            sorted_removed(
+                any_of_eco(
+                    "|| ( dev-libs/foo:1 dev-libs/foo:3 dev-libs/foo:2 )",
+                    kept,
+                    &three_foo,
+                ),
+                &def,
+            ),
+            expect_clean,
+            "3-branch same-CPN kept={kept:?}"
+        );
+    }
+
+    // 3-branch mixed CPNs: verbatim pairwise promotion order matters!
+    let foo_bar = [
+        ("dev-libs/foo-1.0", Some("1")),
+        ("dev-libs/foo-2.0", Some("2")),
+        ("dev-libs/bar-1.0", None),
+    ];
+    for (expr, kept, expect_clean) in [
+        (
+            "|| ( dev-libs/foo:1 dev-libs/bar dev-libs/foo:2 )",
+            None,
+            vec!["dev-libs/bar-1.0", "dev-libs/foo-1.0"],
+        ),
+        (
+            "|| ( dev-libs/foo:1 dev-libs/bar dev-libs/foo:2 )",
+            Some("dev-libs/bar"),
+            vec!["dev-libs/foo-1.0", "dev-libs/foo-2.0"],
+        ),
+        (
+            "|| ( dev-libs/foo:1 dev-libs/bar dev-libs/foo:2 )",
+            Some("dev-libs/foo:1"),
+            vec!["dev-libs/bar-1.0"],
+        ),
+        // Critical pairwise promotion trace: `foo:1` (kept) promotes ahead of
+        // `bar`, then `foo:2` upgrades ahead of `foo:1`, cleaning `bar`!
+        (
+            "|| ( dev-libs/bar dev-libs/foo:1 dev-libs/foo:2 )",
+            Some("dev-libs/foo:1"),
+            vec!["dev-libs/bar-1.0"],
+        ),
+        (
+            "|| ( dev-libs/bar dev-libs/foo:1 dev-libs/foo:2 )",
+            None,
+            vec!["dev-libs/foo-1.0", "dev-libs/foo-2.0"],
+        ),
+        (
+            "|| ( dev-libs/foo:2 dev-libs/bar dev-libs/foo:1 )",
+            Some("dev-libs/bar"),
+            vec!["dev-libs/foo-1.0", "dev-libs/foo-2.0"],
+        ),
+        (
+            "|| ( dev-libs/foo:2 dev-libs/bar dev-libs/foo:1 )",
+            Some("dev-libs/foo:1"),
+            vec!["dev-libs/bar-1.0"],
+        ),
+    ] {
+        assert_eq!(
+            sorted_removed(any_of_eco(expr, kept, &foo_bar), &def),
+            expect_clean,
+            "{expr} kept={kept:?}"
+        );
+    }
+
+    // Mixed-CPN conjunctions with opposing version directions:
+    // `has_upgrade && has_downgrade` neither promotes without `all_in_graph`,
+    // nor blocks `all_in_graph` promotion (`!(has_downgrade && !has_upgrade)`).
+    let ab = [
+        ("dev-libs/a-1.0", Some("1")),
+        ("dev-libs/a-2.0", Some("2")),
+        ("dev-libs/b-1.0", Some("1")),
+        ("dev-libs/b-2.0", Some("2")),
+    ];
+    let ab_expr = "|| ( ( dev-libs/a:1 dev-libs/b:2 ) ( dev-libs/a:2 dev-libs/b:1 ) )";
+    assert_eq!(
+        sorted_removed(any_of_eco(ab_expr, None, &ab), &def),
+        ["dev-libs/a-2.0", "dev-libs/b-1.0"]
+    );
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(ab_expr, Some("dev-libs/a:2 dev-libs/b:1"), &ab),
+            &def
+        ),
+        ["dev-libs/a-1.0", "dev-libs/b-2.0"]
+    );
+    assert_eq!(
+        sorted_removed(any_of_eco(ab_expr, Some("dev-libs/a:2"), &ab), &def),
+        ["dev-libs/b-1.0"]
+    );
+
+    // Pure downgrade on intersecting CPN `a` blocks `all_in_graph` even when
+    // all packages in the second conjunction (`a:1` + `d`) are already kept.
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( ( dev-libs/a:2 dev-libs/c ) ( dev-libs/a:1 dev-libs/d ) )",
+                Some("dev-libs/a:1 dev-libs/d"),
+                &[
+                    ("dev-libs/a-1.0", Some("1")),
+                    ("dev-libs/a-2.0", Some("2")),
+                    ("dev-libs/c-1.0", None),
+                    ("dev-libs/d-1.0", None),
+                ],
+            ),
+            &def,
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn any_of_nested_multi_atom_missing_provided_and_blocker_parity() {
+    let def = DepcleanRequest::default();
+    let foo_slots = [
+        ("dev-libs/foo-1.0", Some("1")),
+        ("dev-libs/foo-2.0", Some("2")),
+    ];
+
+    // Multiple atoms of the same CPN in one branch: `cp_map` picks highest
+    // version (`foo:2`), so `( foo:1 foo:2 )` upgrades `foo:1`, while ties
+    // (`vercmp == 0`) defer to `all_in_graph`.
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/foo:1 ( dev-libs/foo:1 dev-libs/foo:2 ) )",
+                None,
+                &foo_slots,
+            ),
+            &def,
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( ( dev-libs/foo:1 dev-libs/foo:2 ) dev-libs/foo:2 )",
+                Some("dev-libs/foo:2"),
+                &foo_slots,
+            ),
+            &def,
+        ),
+        ["dev-libs/foo-1.0"]
+    );
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( ( dev-libs/foo:1 dev-libs/foo:2 ) dev-libs/foo:2 )",
+                None,
+                &foo_slots,
+            ),
+            &def,
+        )
+        .is_empty()
+    );
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( ( >=dev-libs/foo-1.0:1 <dev-libs/foo-2.0:1 ) >=dev-libs/foo-2.0:2 )",
+                Some("dev-libs/foo:1"),
+                &[
+                    ("dev-libs/foo-1.5", Some("1")),
+                    ("dev-libs/foo-2.0", Some("2")),
+                ],
+            ),
+            &def,
+        )
+        .is_empty()
+    );
+
+    // Nested `||` inside `||` and inside `AllOf` (matching recursive `dep_zapdeps`).
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( || ( dev-libs/foo:1 dev-libs/foo:2 ) dev-libs/bar )",
+                None,
+                &[
+                    ("dev-libs/foo-1.0", Some("1")),
+                    ("dev-libs/foo-2.0", Some("2")),
+                    ("dev-libs/bar-1.0", None),
+                ],
+            ),
+            &def,
+        ),
+        ["dev-libs/bar-1.0", "dev-libs/foo-1.0"]
+    );
+    let xy_foo = [
+        ("dev-libs/x-1.0", None),
+        ("dev-libs/y-1.0", None),
+        ("dev-libs/foo-1.0", Some("1")),
+        ("dev-libs/foo-2.0", Some("2")),
+    ];
+    for expr in [
+        "|| ( ( dev-libs/x || ( dev-libs/foo:1 dev-libs/foo:2 ) ) ( dev-libs/y dev-libs/foo:1 ) )",
+        "|| ( ( dev-libs/y dev-libs/foo:1 ) ( dev-libs/x || ( dev-libs/foo:1 dev-libs/foo:2 ) ) )",
+    ] {
+        assert!(
+            sorted_removed(
+                any_of_eco(expr, Some("dev-libs/y dev-libs/foo:1"), &xy_foo),
+                &def
+            )
+            .is_empty(),
+            "nested AnyOf inside AllOf failed for {expr}"
+        );
+    }
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( || ( dev-libs/missing dev-libs/foo:2 ) dev-libs/foo:1 )",
+                Some("dev-libs/foo:1"),
+                &foo_slots,
+            ),
+            &def,
+        )
+        .is_empty()
+    );
+
+    // Direct nested `||` inside `||` (including single-element `( || ( ... ) )`)
+    // flattens before ranking (matching Portage `use_reduce(..., opconvert=True)`),
+    // while multi-element `AllOf` containing `||` MUST NOT flatten.
+    let bar_a = [
+        ("dev-libs/bar-1.0", None),
+        ("dev-libs/a-1.0", Some("1")),
+        ("dev-libs/a-2.0", Some("2")),
+    ];
+    for expr in [
+        "|| ( dev-libs/bar || ( dev-libs/a:2 dev-libs/a:1 ) )",
+        "|| ( dev-libs/bar ( || ( dev-libs/a:2 dev-libs/a:1 ) ) )",
+    ] {
+        assert_eq!(
+            sorted_removed(any_of_eco(expr, Some("dev-libs/a:1"), &bar_a), &def),
+            ["dev-libs/a-2.0", "dev-libs/bar-1.0"],
+            "direct nested AnyOf must flatten for {expr}"
+        );
+    }
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/bar || ( dev-libs/a:1 dev-libs/a:2 ) )",
+                Some("dev-libs/a:1"),
+                &bar_a,
+            ),
+            &def,
+        ),
+        ["dev-libs/bar-1.0"]
+    );
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/bar ( dev-libs/x || ( dev-libs/a:2 dev-libs/a:1 ) ) )",
+                Some("dev-libs/x dev-libs/a:1"),
+                &[
+                    ("dev-libs/bar-1.0", None),
+                    ("dev-libs/x-1.0", None),
+                    ("dev-libs/a-1.0", Some("1")),
+                    ("dev-libs/a-2.0", Some("2")),
+                ],
+            ),
+            &def,
+        ),
+        ["dev-libs/a-2.0"]
+    );
+
+    // Non-installed branch mixed with installed branches must never block them.
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( ( dev-libs/foo:3 dev-libs/missing ) dev-libs/foo:1 dev-libs/foo:2 )",
+                None,
+                &[
+                    ("dev-libs/foo-1.0", Some("1")),
+                    ("dev-libs/foo-2.0", Some("2")),
+                    ("dev-libs/foo-3.0", Some("3")),
+                ],
+            ),
+            &def,
+        ),
+        ["dev-libs/foo-1.0", "dev-libs/foo-3.0"]
+    );
+
+    // `package.provided` inside `||`: whole-branch satisfaction prunes `foo:2`;
+    // partial-conjunction `provided` is stripped so `foo:2` upgrades `foo:1`.
+    let mut prov1 = any_of_eco(
+        "|| ( dev-libs/foo:2 dev-libs/prov )",
+        None,
+        &[("dev-libs/foo-2.0", Some("2"))],
+    );
+    prov1
+        .config
+        .package_provided
+        .push("dev-libs/prov-1.0".into());
+    assert_eq!(sorted_removed(prov1, &def), ["dev-libs/foo-2.0"]);
+
+    let mut prov2 = any_of_eco(
+        "|| ( ( dev-libs/prov dev-libs/foo:1 ) dev-libs/foo:2 )",
+        None,
+        &foo_slots,
+    );
+    prov2
+        .config
+        .package_provided
+        .push("dev-libs/prov-1.0".into());
+    assert_eq!(sorted_removed(prov2, &def), ["dev-libs/foo-1.0"]);
+
+    // Blocker-only branch has `all_in_graph = true` with empty `cp_map`.
+    assert_eq!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/foo:1 !dev-libs/other )",
+                None,
+                &[("dev-libs/foo-1.0", Some("1"))],
+            ),
+            &def,
+        ),
+        ["dev-libs/foo-1.0"]
+    );
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/foo:1 !dev-libs/other )",
+                Some("dev-libs/foo:1"),
+                &[("dev-libs/foo-1.0", Some("1"))],
+            ),
+            &def,
+        )
+        .is_empty()
+    );
+
+    // Unslotted `dev-libs/foo` vs slotted `dev-libs/foo:1` with `foo:1` kept:
+    // selects `dev-libs/foo` (highest installed `foo:2`) and keeps `foo:2` too.
+    assert!(
+        sorted_removed(
+            any_of_eco(
+                "|| ( dev-libs/foo:1 dev-libs/foo )",
+                Some("dev-libs/foo:1"),
+                &foo_slots,
+            ),
+            &def,
+        )
+        .is_empty()
+    );
 }
 
 #[test]

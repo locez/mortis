@@ -9,11 +9,12 @@ use mortis_plan::{
     DepcleanEntry, DepcleanPlan, DepcleanRequest, PlanError, ProtectedTarget, ReverseDep,
     SCHEMA_VERSION,
 };
-use mortis_pms::{Cpn, Cpv, DepAtom, parse_dep_expr};
+use mortis_pms::{Cpn, Cpv, DepAtom, Slot, parse_dep_expr};
 use mortis_store::config::{PortageConfig, SetPluginExpander};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
+use crate::depclean_anyof::{all_selected_already_kept, format_any_of_expr, select_any_of_atoms};
 use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::depclean_order::order_removals;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
@@ -547,8 +548,25 @@ impl<'a> DepcleanCtx<'a> {
         set.into_iter().collect()
     }
 
-    fn is_provided(&self, atom: &GroundedAtom) -> bool {
+    pub(crate) fn is_provided(&self, atom: &GroundedAtom) -> bool {
         self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
+    }
+
+    pub(crate) fn effective_vdb_cpv_slot(&self, idx: usize) -> (Cpv, Slot) {
+        self.updates.effective_vdb_cpv_slot(&self.vdb.packages[idx])
+    }
+
+    pub(crate) fn vdb_matches_atom(&self, idx: usize, atom: &GroundedAtom) -> bool {
+        let p = &self.vdb.packages[idx];
+        let m = &self.metas[idx];
+        let (cpv, slot) = self.updates.effective_vdb_cpv_slot(p);
+        atom.matches_full(
+            &cpv,
+            &slot,
+            (!p.repo.is_empty()).then_some(p.repo.as_str()),
+            &m.iuse_effective,
+            &m.enabled,
+        )
     }
 
     /// Returns all installed VDB indices matching `atom`, sorted ascending by
@@ -562,18 +580,7 @@ impl<'a> DepcleanCtx<'a> {
         let mut out: Vec<usize> = idxs
             .iter()
             .copied()
-            .filter(|&i| {
-                let p = &self.vdb.packages[i];
-                let m = &self.metas[i];
-                let (cpv, slot) = self.updates.effective_vdb_cpv_slot(p);
-                atom.matches_full(
-                    &cpv,
-                    &slot,
-                    (!p.repo.is_empty()).then_some(p.repo.as_str()),
-                    &m.iuse_effective,
-                    &m.enabled,
-                )
-            })
+            .filter(|&i| self.vdb_matches_atom(i, atom))
             .collect();
         out.sort_by(|&a, &b| {
             let pa = &self.vdb.packages[a];
@@ -590,7 +597,7 @@ impl<'a> DepcleanCtx<'a> {
     /// match if any exists (so targeted removal of one slot succeeds when
     /// another kept slot satisfies an unslotted dep), otherwise highest match
     /// (`matches.last()`).
-    fn pick_best_match(&self, atom: &GroundedAtom) -> Option<usize> {
+    pub(crate) fn pick_best_match(&self, atom: &GroundedAtom) -> Option<usize> {
         let matches = self.matching_vdb_indices(atom);
         if matches.is_empty() {
             return None;
@@ -647,42 +654,45 @@ impl<'a> DepcleanCtx<'a> {
                 self.expand_pkg_deps(idx, strict_parse, warnings)?;
             }
 
-            // Phase B1: settle any `|| ( )` already satisfied by currently-kept packages.
+            // Phase B1: settle any `|| ( )` whose Portage-ranked winning branch
+            // is already satisfied by currently-kept packages (zero new keeps).
             for i in 0..self.pending_any_of.len() {
                 if self.pending_any_of[i].resolved {
                     continue;
                 }
-                let satisfied_branch = self.pending_any_of[i]
-                    .branches
-                    .iter()
-                    .position(|expr| self.expr_satisfied_by_kept(expr));
-                if let Some(bi) = satisfied_branch {
-                    self.pending_any_of[i].resolved = true;
-                    let parent = self.pending_any_of[i].parent.clone();
-                    let expr = self.pending_any_of[i].branches[bi].clone();
-                    self.record_kept_witness(&parent, &expr);
+                let Some(chosen) = select_any_of_atoms(self, &self.pending_any_of[i].branches)
+                else {
+                    continue;
+                };
+                if !all_selected_already_kept(self, &chosen) {
+                    continue;
+                }
+                let parent = self.pending_any_of[i].parent.clone();
+                let owned: Vec<GroundedAtom> = chosen.into_iter().cloned().collect();
+                self.pending_any_of[i].resolved = true;
+                for atom in &owned {
+                    self.protect_atom(&parent, atom);
                 }
             }
 
-            // Phase B2: resolve the first still-unsatisfied `|| ( )` by picking
-            // the leftmost branch fully satisfied by installed VDB packages.
+            // Phase B2: resolve the first still-unsatisfied `|| ( )` using
+            // Portage `dep_zapdeps` branch ranking, then return to expand any
+            // newly kept packages before evaluating subsequent disjunctions.
             let mut progressed = false;
             let pending_before = self.pending_any_of.len();
             for i in 0..pending_before {
                 if self.pending_any_of[i].resolved {
                     continue;
                 }
-                let chosen = self.pending_any_of[i]
-                    .branches
-                    .iter()
-                    .position(|expr| self.expr_satisfied_by_vdb(expr));
+                let chosen = select_any_of_atoms(self, &self.pending_any_of[i].branches)
+                    .map(|atoms| atoms.into_iter().cloned().collect::<Vec<_>>());
                 self.pending_any_of[i].resolved = true;
-                if let Some(bi) = chosen {
+                if let Some(atoms) = chosen {
                     let parent = self.pending_any_of[i].parent.clone();
-                    let expr = self.pending_any_of[i].branches[bi].clone();
-                    let len_before = self.pending_any_of.len();
-                    self.apply_grounded_exprs(&parent, &[expr]);
-                    if !self.queue.is_empty() || self.pending_any_of.len() > len_before {
+                    for atom in &atoms {
+                        self.protect_atom(&parent, atom);
+                    }
+                    if !self.queue.is_empty() {
                         progressed = true;
                         break;
                     }
@@ -786,63 +796,6 @@ impl<'a> DepcleanCtx<'a> {
             }
         }
     }
-
-    fn expr_satisfied_by_kept(&self, expr: &GroundedExpr) -> bool {
-        match expr {
-            GroundedExpr::Atom(a) => {
-                a.blocker.is_blocker()
-                    || self.is_provided(a)
-                    || self
-                        .matching_vdb_indices(a)
-                        .into_iter()
-                        .any(|idx| self.kept[idx])
-            }
-            GroundedExpr::AllOf(items) => items.iter().all(|e| self.expr_satisfied_by_kept(e)),
-            GroundedExpr::AnyOf(branches) => {
-                branches.iter().any(|e| self.expr_satisfied_by_kept(e))
-            }
-        }
-    }
-
-    fn record_kept_witness(&mut self, parent: &RevSource, expr: &GroundedExpr) {
-        match expr {
-            GroundedExpr::Atom(atom) => {
-                if atom.blocker.is_blocker() || self.is_provided(atom) {
-                    return;
-                }
-                if let Some(hit) = self
-                    .matching_vdb_indices(atom)
-                    .into_iter()
-                    .rev()
-                    .find(|&idx| self.kept[idx])
-                {
-                    self.record_rdep(hit, parent.clone(), atom.to_string());
-                }
-            }
-            GroundedExpr::AllOf(items) => {
-                for item in items {
-                    self.record_kept_witness(parent, item);
-                }
-            }
-            GroundedExpr::AnyOf(branches) => {
-                if let Some(branch) = branches.iter().find(|b| self.expr_satisfied_by_kept(b)) {
-                    self.record_kept_witness(parent, branch);
-                }
-            }
-        }
-    }
-
-    fn expr_satisfied_by_vdb(&self, expr: &GroundedExpr) -> bool {
-        match expr {
-            GroundedExpr::Atom(a) => {
-                a.blocker.is_blocker()
-                    || self.is_provided(a)
-                    || !self.matching_vdb_indices(a).is_empty()
-            }
-            GroundedExpr::AllOf(items) => items.iter().all(|e| self.expr_satisfied_by_vdb(e)),
-            GroundedExpr::AnyOf(branches) => branches.iter().any(|e| self.expr_satisfied_by_vdb(e)),
-        }
-    }
 }
 
 /// Matches Portage `dep.priority > UnmergeDepPriority.SOFT` (`_emerge/actions.py:1381`,
@@ -853,22 +806,6 @@ const fn is_hard_unmerge_dep(class: DepClass) -> bool {
         class,
         DepClass::Rdepend | DepClass::Idepend | DepClass::Pdepend
     )
-}
-
-fn format_grounded_expr(expr: &GroundedExpr) -> String {
-    match expr {
-        GroundedExpr::Atom(a) => a.to_string(),
-        GroundedExpr::AllOf(items) => {
-            let parts: Vec<String> = items.iter().map(format_grounded_expr).collect();
-            format!("( {} )", parts.join(" "))
-        }
-        GroundedExpr::AnyOf(branches) => format_any_of_expr(branches),
-    }
-}
-
-fn format_any_of_expr(branches: &[GroundedExpr]) -> String {
-    let parts: Vec<String> = branches.iter().map(format_grounded_expr).collect();
-    format!("|| ( {} )", parts.join(" "))
 }
 
 fn build_vdb_meta(vdb: &VdbPkg, profile_iuse_eff: &BTreeSet<String>) -> VdbMeta {

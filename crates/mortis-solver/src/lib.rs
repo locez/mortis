@@ -17,6 +17,7 @@
 mod conflict;
 mod dag;
 mod depclean;
+mod depclean_anyof;
 mod depclean_dynamic;
 mod depclean_libs;
 mod depclean_order;
