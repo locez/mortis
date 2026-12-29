@@ -251,7 +251,7 @@ pub(crate) enum Command {
     /// `mortis prune ...` / `mortis -c ...` / `mortis --depclean ...`
     Prune(PruneArgs),
     /// Validated arguments for an interactive `emerge --config` invocation.
-    Config(Vec<OsString>),
+    Config(Vec<OsString>, NativePaths),
     /// Standalone `mortis --deselect [OPTIONS] <atoms...>`
     Deselect(DeselectArgs),
     /// `mortis search ...` / `mortis -s` / `-S` / `-I` / `--upgradable` / `--overlay` / `--repo`
@@ -564,11 +564,13 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
 /// Rebuild argv from allowed options so a target can never change the action.
 fn parse_config(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut args = Vec::<OsString>::new();
+    let mut paths = NativePaths::default();
     let mut target = None;
     let mut color = ColorChoice::Auto;
     while let Some(arg) = parser.next()? {
         match arg {
             Long("config") => {}
+            Short('C') | Long("unmerge") => return Err(prune::UNMERGE_REFUSED.into()),
             Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Config), color)),
             Short('V') | Long("version") => return Ok(Command::Version),
             Short('p') | Long("pretend" | "dry-run") => {
@@ -592,12 +594,19 @@ fn parse_config(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
             Long(name @ ("root" | "config-root")) => {
                 let name = name.to_owned();
                 let raw = parser.value()?;
-                if raw.is_empty() || raw.as_encoded_bytes().starts_with(b"-") {
+                let trimmed = raw
+                    .to_str()
+                    .map(|s| s.trim().as_bytes())
+                    .unwrap_or_else(|| raw.as_encoded_bytes().trim_ascii());
+                if trimmed.is_empty() || trimmed.starts_with(b"-") {
                     return Err(format!("expected a path for --{name}").into());
                 }
-                let mut opt = OsString::from(format!("--{name}="));
-                opt.push(crate::startup::parse_cli_root_path(raw));
-                args.push(opt);
+                let path = Some(crate::startup::parse_cli_root_path(raw));
+                if name == "root" {
+                    paths.root = path;
+                } else {
+                    paths.config_root = path;
+                }
             }
             Value(value) => {
                 if target.is_some()
@@ -618,7 +627,7 @@ fn parse_config(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
         ColorChoice::Auto => {}
     }
     args.push(target.ok_or("--config requires exactly one installed package atom")?);
-    Ok(Command::Config(args))
+    Ok(Command::Config(args, paths))
 }
 
 fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {

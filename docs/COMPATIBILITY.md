@@ -76,10 +76,10 @@ All six Portage 3.0.83 package filter flags are supported on `resolve`, `weave`,
 `mortis` focuses on everyday Gentoo package-management, query, and health-audit workflows rather than cloning every legacy `emerge` flag:
 
 - **Subcommands**:
-  - Transactions & sync: `upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `--deselect`.
+  - Transactions & sync: `config`, `upgrade`, `weave`, `prune`, `resolve`, `fetch`, `sync`, `--deselect`.
   - Queries & diagnostics: `search`, `show`, `why` (VDB-only reverse-dependency trace to `@world`, or `-a`/`--all` for parallel full-repository reverse-dependency lookup replacing `equery d -a`), `deps` (USE-evaluated forward dependency tree with `-d`/`--depth` and `--with-bdeps[=y|n]`, replacing `equery g`), `files` (VDB-only `CONTENTS` listing, replacing `equery f` / `qlist`), `belongs` (parallel VDB reverse owner lookup with merged-usr alias resolution and basename matching, replacing `equery b` / `qfile`), `use` (`profiles/{use.desc,use.local.desc,desc/*.desc}` lookup, replacing `equery u` / `quse`), `doctor` (read-only audit of obsolete/redundant `/etc/portage/package.*` & `zz-mortis` rules, installed orphans, uninstalled `@world` entries, pending `@preserved-rebuild`, pending `CONFIG_PROTECT` updates, and stale VDB crash remnants `-MERGING-*`/`.mortis-old-*` under `<eroot>/var/db/pkg` via `vdb_remnants`, replacing `eix-test-obsolete`), and `completions` (`fish` / `zsh` / `bash`).
 - **Top-level CLI shortcuts & conflict-avoidance rules** (checked before `--` in exact order):
-  1. `--config <atom>` -> `config`. Mortis hands one installed package to `emerge --config` for interactive `pkg_config`. Portage handles matching, prompts and defaults. Neither `--pretend` nor `--dry-run` is supported for this action.
+  1. `--config <atom>` -> `config`. Mortis hands one installed package to `emerge --config` for interactive `pkg_config`. Portage handles matching, prompts and defaults. Mortis checks the Prefix installation first, then absolute `PATH` entries outside the active virtual environment. Neither `--pretend` nor `--dry-run` is supported for this action.
   2. `-c` / `--depclean` -> `prune`
   3. standalone `--deselect` -> `deselect`
   4. standalone `--sync [repos...]` (without weave-only flags) -> `sync` (matching `emerge --sync`)

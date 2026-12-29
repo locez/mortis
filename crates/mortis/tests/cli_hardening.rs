@@ -696,15 +696,23 @@ fn config_preserves_emerge_arguments_and_status_and_rejects_pretend() {
     fx.write_script(
         "bin/emerge",
         r#"#!/bin/sh
-test -z "$PYTHONPATH" || exit 99
+test "$PWD" = / || exit 98
+test -z "$PYTHONPATH$EPYTHON$BASH_FUNC_test" || exit 99
+test "$PYTHONNOUSERSITE:$PYTHONDONTWRITEBYTECODE:$PYTHONSAFEPATH" = 1:1:1 || exit 97
+test "$ROOT:$SYSROOT" = /:/ || exit 96
 printf '%s\n' "$@"
 exit 37
 "#,
     );
     let run = |args: &[&str]| {
         Command::new(BIN)
+            .env_clear()
             .env("PATH", fx.dir.join("bin"))
             .env("PYTHONPATH", "/ignored")
+            .env("BASH_FUNC_test", "ignored")
+            .env("EPYTHON", "ignored")
+            .env("SYSROOT", "/cross")
+            .env("ROOT", "/tmp/..")
             .args(args)
             .output()
             .unwrap()
@@ -724,4 +732,61 @@ exit 37
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--pretend"));
+}
+
+#[test]
+fn config_uses_prefix_and_absolute_path_outside_virtualenv_and_normalizes_roots() {
+    let fx = CliFixture::with_portage("hardening", "config-path");
+    for name in ["emerge", "relative/emerge", "venv/bin/emerge"] {
+        fx.write_script(name, "#!/bin/sh\nexit 88\n");
+    }
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(&fx.dir)
+        .env_clear()
+        .env("VIRTUAL_ENV", fx.dir.join("venv"))
+        .env(
+            "PATH",
+            format!(
+                ":.:relative:{}/venv/bin:{}/bin",
+                fx.dir.display(),
+                fx.dir.display()
+            ),
+        )
+        .env("ROOT", "old")
+        .env("PORTAGE_CONFIGROOT", "settings")
+        .env("SYSROOT", "/cross")
+        .arg("config");
+    let missing = cmd.arg("demo").output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot execute emerge"));
+    fx.write_script(
+        "bin/emerge",
+        "#!/bin/sh\necho \"$ROOT $PORTAGE_CONFIGROOT $SYSROOT\"\n",
+    );
+    let ambient = cmd.output().unwrap();
+    let dir = fx.dir.display();
+    assert_eq!(
+        String::from_utf8(ambient.stdout).unwrap(),
+        format!("{dir}/old {dir}/settings /cross\n")
+    );
+    fx.write_script(
+        "prefix/usr/bin/emerge",
+        r#"#!/bin/sh
+echo "$ROOT $PORTAGE_CONFIGROOT $SYSROOT"
+echo "$@"
+"#,
+    );
+    cmd.env("PORTAGE_OVERRIDE_EPREFIX", fx.dir.join("prefix"))
+        .args(["--root", "/", "--config-root", "./cfg", "-a", "-y"]);
+    let explicit = cmd.output().unwrap();
+    assert_eq!(
+        String::from_utf8(explicit.stdout).unwrap(),
+        format!("/ {dir}/cfg /\n--config --root / --config-root {dir}/cfg --ask=y --ask=n demo\n")
+    );
+    let last_ask = cmd.arg("-a").output().unwrap();
+    assert!(
+        String::from_utf8(last_ask.stdout)
+            .unwrap()
+            .ends_with("--ask=n --ask=y demo\n")
+    );
 }

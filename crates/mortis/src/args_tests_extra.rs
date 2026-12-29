@@ -558,6 +558,7 @@ fn config_validates_one_installed_target_and_only_config_options() {
         ["--ask=y", "--verbose=y", "=app-misc/demo-1:0"]
             .map(OsString::from)
             .to_vec(),
+        Default::default(),
     );
     for line in [
         "config -av =app-misc/demo-1:0",
@@ -574,17 +575,28 @@ fn config_validates_one_installed_target_and_only_config_options() {
         parse_line("config --config-root /etc/test --root=/tmp/root -y --color=never demo")
             .unwrap(),
         Command::Config(
-            [
-                "--config-root=/etc/test",
-                "--root=/tmp/root",
-                "--ask=n",
-                "--color=n",
-                "demo"
-            ]
-            .map(OsString::from)
-            .to_vec()
+            ["--ask=n", "--color=n", "demo"]
+                .map(OsString::from)
+                .to_vec(),
+            crate::args::NativePaths {
+                config_root: Some("/etc/test".into()),
+                root: Some("/tmp/root".into()),
+                ..Default::default()
+            }
         )
     );
+    for flag in ["--root", "--config-root"] {
+        for value in ["", "  ", " -foo", "\t--pretend"] {
+            assert!(parse_tokens(&["config", flag, value, "demo"]).is_err());
+        }
+    }
+    for flag in ["-C", "--unmerge"] {
+        assert!(
+            parse_tokens(&["config", flag, "demo"])
+                .unwrap_err()
+                .contains("intentionally omitted")
+        );
+    }
     for line in [
         "config",
         "--config @world",

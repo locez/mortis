@@ -58,15 +58,21 @@ const PORTAGE_SHELL_SANDBOX_SCRUB: &[&str] = &[
 /// Scrubs ambient Python, shell, sandbox, Make, and `BASH_FUNC_*` variables
 /// from `cmd` before spawning Portage subprocesses (`MergeWorker`, `emerge --config` and
 /// `PortageBuildRunner`).
-pub fn scrub_portage_subprocess_env(cmd: &mut Command) {
+pub fn scrub_portage_subprocess_env(cmd: &mut std::process::Command) {
     for key in PYTHON_ENV_SCRUB {
         cmd.env_remove(key);
     }
     for key in PORTAGE_SHELL_SANDBOX_SCRUB {
         cmd.env_remove(key);
     }
+    cmd.env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONSAFEPATH", "1")
+        .env_remove("EPYTHON");
+    let root = crate::safe_fs::current_euid() == 0;
     for (key, _) in std::env::vars_os() {
-        if key.as_bytes().starts_with(b"BASH_FUNC_") {
+        if key.as_bytes().starts_with(b"BASH_FUNC_") || (root && key.as_bytes().starts_with(b"LD_"))
+        {
             cmd.env_remove(&key);
         }
     }
@@ -120,13 +126,43 @@ pub(super) fn resolve_system_python_with(
     if is_executable_file(default_usr_bin) {
         return default_usr_bin.to_path_buf();
     }
+    find_portage_tool("python3", path_env, virtual_env).unwrap_or_else(|| PathBuf::from("python3"))
+}
+
+/// Prefer the Prefix installation. Never fall back to execvp's implicit CWD lookup.
+pub fn resolve_emerge() -> std::io::Result<PathBuf> {
+    let prefix = std::env::var_os("EPREFIX")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("PORTAGE_OVERRIDE_EPREFIX"));
+    if let Some(prefix) = prefix.as_deref().map(Path::new)
+        && prefix.is_absolute()
+        && prefix != Path::new("/")
+    {
+        let candidate = prefix.join("usr/bin/emerge");
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    find_portage_tool(
+        "emerge",
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("VIRTUAL_ENV").as_deref(),
+    )
+    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+}
+
+fn find_portage_tool(
+    name: &str,
+    path_env: Option<&OsStr>,
+    virtual_env: Option<&OsStr>,
+) -> Option<PathBuf> {
     let venv_bin = virtual_env
         .filter(|v| !v.is_empty())
         .map(|v| PathBuf::from(v).join("bin"));
     let venv_bin_canon = venv_bin.as_deref().and_then(|p| fs::canonicalize(p).ok());
     if let Some(path_var) = path_env {
         for dir in std::env::split_paths(path_var) {
-            if dir.as_os_str().is_empty() {
+            if !dir.is_absolute() {
                 continue;
             }
             if venv_bin.as_deref() == Some(dir.as_path())
@@ -136,13 +172,13 @@ pub(super) fn resolve_system_python_with(
             {
                 continue;
             }
-            let cand = dir.join("python3");
+            let cand = dir.join(name);
             if is_executable_file(&cand) {
-                return cand;
+                return Some(cand);
             }
         }
     }
-    PathBuf::from("python3")
+    None
 }
 
 #[derive(Default)]
@@ -362,14 +398,12 @@ impl MergeWorker {
         };
 
         let mut cmd = Command::new(&python_bin);
-        scrub_portage_subprocess_env(&mut cmd);
+        scrub_portage_subprocess_env(cmd.as_std_mut());
         cmd.args(["-I", "-X", "utf8", "-c", MERGE_HELPER_PY, "daemon"])
             .current_dir("/")
             .env("PORTAGE_CONFIGROOT", eff_config_root)
             .env("ROOT", eff_root)
             .env("EPREFIX", &config.eprefix)
-            .env("PYTHONNOUSERSITE", "1")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

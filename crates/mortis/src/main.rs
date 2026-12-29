@@ -100,14 +100,8 @@ fn main() -> ExitCode {
             };
             res.unwrap_or_else(|err| report_error(&err, json_err, color))
         }
-        Ok(Command::Config(args)) => {
-            use std::os::unix::process::CommandExt;
-
-            // pkg_config can prompt on the controlling terminal. Replace Mortis
-            // so emerge keeps the foreground process group and owns the exit status.
-            let mut cmd = tokio::process::Command::new("emerge");
-            mortis_exec::portage_merge::scrub_portage_subprocess_env(&mut cmd);
-            let err = cmd.arg("--config").args(args).as_std_mut().exec();
+        Ok(Command::Config(args, paths)) => {
+            let err = exec_config(args, paths);
             report_error(
                 &format!("cannot execute emerge --config: {err}"),
                 false,
@@ -178,6 +172,45 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(code)
+}
+
+/// Keep the foreground terminal and return Portage's exit status directly.
+/// Resolve relative roots before changing directory for the interactive phase.
+fn exec_config(args: Vec<OsString>, paths: NativePaths) -> io::Error {
+    use mortis_exec::portage_merge::{resolve_emerge, scrub_portage_subprocess_env};
+    use std::os::unix::process::CommandExt;
+
+    let bin = match resolve_emerge() {
+        Ok(bin) => bin,
+        Err(err) => return err,
+    };
+    let mut cmd = std::process::Command::new(bin);
+    scrub_portage_subprocess_env(&mut cmd);
+    cmd.arg("--config");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    for (key, flag, explicit) in [
+        ("ROOT", "--root", paths.root),
+        ("PORTAGE_CONFIGROOT", "--config-root", paths.config_root),
+    ] {
+        if let Some(path) = &explicit {
+            cmd.arg(flag).arg(path);
+        }
+        let effective = explicit
+            .or_else(|| startup::normalize_root_opt(std::env::var_os(key).as_deref(), &cwd));
+        if key == "ROOT"
+            && effective
+                .as_deref()
+                .is_none_or(|p| p == std::path::Path::new("/"))
+        {
+            cmd.env("SYSROOT", "/");
+        }
+        if let Some(path) = effective {
+            cmd.env(key, path);
+        } else {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.current_dir("/").args(args).exec()
 }
 
 fn report_error(err: &str, json: bool, color: ColorChoice) -> u8 {

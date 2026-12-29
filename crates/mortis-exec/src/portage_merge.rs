@@ -32,13 +32,13 @@ use crate::seam::{
 };
 
 pub(crate) use worker::resolve_system_python;
-pub use worker::scrub_portage_subprocess_env;
 use worker::{
     HelperResponse, MAX_RPC_RESPONSE_BYTES, MergeWorker, ResponseLine, format_crash_error,
     parse_elogs_field, parse_helper_response,
 };
 #[cfg(test)]
 use worker::{MERGE_HELPER_PY, resolve_system_python_with};
+pub use worker::{resolve_emerge, scrub_portage_subprocess_env};
 
 /// Default per-RPC timeout protecting against a wedged Portage daemon while
 /// remaining generous for heavy `dblink.merge` / `pkg_postinst` hooks.
