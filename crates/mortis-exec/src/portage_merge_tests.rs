@@ -157,7 +157,7 @@ fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
     use std::collections::BTreeSet;
 
     let mut cmd = tokio::process::Command::new("/bin/true");
-    scrub_portage_subprocess_env(&mut cmd);
+    scrub_portage_subprocess_env(cmd.as_std_mut());
     let removed: BTreeSet<String> = cmd
         .as_std()
         .get_envs()

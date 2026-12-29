@@ -671,8 +671,9 @@ fn query_subcommands_and_emerge_search_shorthands_parse_cleanly() {
 #[test]
 fn help_and_version() {
     use crate::flag_spec::{
-        BELONGS, COMPLETIONS, DEPS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, HelpTopic, PRUNE,
-        RESOLVE, SEARCH, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY, render_help,
+        BELONGS, COMPLETIONS, CONFIG, DEPS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, HelpTopic,
+        PRUNE, RESOLVE, SEARCH, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY,
+        render_help,
     };
 
     assert_eq!(
@@ -895,6 +896,7 @@ fn help_and_version() {
         (WEAVE, "weave", true),
         (UPGRADE, "upgrade", false),
         (PRUNE, "prune", false),
+        (CONFIG, "config", true),
         (DESELECT, "--deselect", true),
         (FETCH, "fetch", true),
         (SYNC, "sync", false),
@@ -926,7 +928,11 @@ fn help_and_version() {
                     argv.push(OsString::from(val));
                 }
                 if needs_target && !matches!(flag.long, "plan" | "resume" | "skipfirst") {
-                    argv.push(OsString::from("@world"));
+                    argv.push(OsString::from(if scope == CONFIG {
+                        "app-misc/hello"
+                    } else {
+                        "@world"
+                    }));
                 }
                 let res = parse(argv.clone());
                 assert!(

@@ -340,6 +340,13 @@ fn completes_fuzzy_repo_atoms_sets_and_vdb_prune_targets() {
             "sys-libs/libstdc++-v3"
         ]
     );
+    for words in [
+        vec_s(&["mortis", "config", ""]),
+        vec_s(&["mortis", "-av", "--config", ""]),
+    ] {
+        let config = complete_words(&words, Some(&dir), Some(&dir));
+        assert_eq!(values(&config), values(&prune_all));
+    }
     assert_eq!(prune_all[0].desc, "installed: 2.72-r7, 2.73-r2");
     assert_eq!(prune_all[3].desc, "installed: 3.3.6-r2");
 
