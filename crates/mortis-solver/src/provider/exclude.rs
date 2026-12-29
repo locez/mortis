@@ -19,7 +19,6 @@ use mortis_store::config::PortageConfig;
 use super::PortageProvider;
 use crate::model::ExclusionTag;
 use crate::target::TargetError;
-use crate::updates::effective_vdb_cpv_slot;
 
 const SYNTHETIC_CAT: &str = "synthetic-cat";
 
@@ -292,6 +291,13 @@ impl FilterSet {
     }
 }
 
+/// Per-repository `repos.conf` `usepkg-exclude` / `usepkg-include` filter pair (P-07).
+#[derive(Debug, Default, Clone)]
+struct RepoBinpkgFilters {
+    usepkg_exclude: FilterSet,
+    usepkg_include: FilterSet,
+}
+
 /// Compiled Portage 3.0.83 exclude/include filters for one [`ResolveRequest`].
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ResolveFilters {
@@ -301,6 +307,7 @@ pub(crate) struct ResolveFilters {
     getbinpkg_exclude: FilterSet,
     getbinpkg_include: FilterSet,
     usepkg_exclude_live: bool,
+    repo_binpkg: HashMap<String, RepoBinpkgFilters>,
 }
 
 impl ResolveFilters {
@@ -347,9 +354,42 @@ impl ResolveFilters {
                 getbinpkg_exclude,
                 getbinpkg_include,
                 usepkg_exclude_live,
+                repo_binpkg: HashMap::new(),
             },
             warnings,
         ))
+    }
+
+    /// Attaches per-repository `repos.conf` `usepkg-exclude` / `usepkg-include`
+    /// rules (P-07), resolving repo aliases and cancelling exact overlaps.
+    pub(crate) fn with_repo_config(
+        mut self,
+        config: &PortageConfig,
+        warnings: &mut Vec<String>,
+    ) -> Self {
+        for repo in &config.repos {
+            if repo.usepkg_exclude.is_empty() && repo.usepkg_include.is_empty() {
+                continue;
+            }
+            let excl_flag = format!("repos.conf [{}] usepkg-exclude", repo.name);
+            let incl_flag = format!("repos.conf [{}] usepkg-include", repo.name);
+            let excl = parse_repo_filter_set(&repo.usepkg_exclude, &excl_flag, warnings);
+            let incl = parse_repo_filter_set(&repo.usepkg_include, &incl_flag, warnings);
+            let (usepkg_exclude, usepkg_include) =
+                cancel_exact_overlaps(excl, incl, &excl_flag, &incl_flag, warnings);
+            if usepkg_exclude.is_empty() && usepkg_include.is_empty() {
+                continue;
+            }
+            let entry = RepoBinpkgFilters {
+                usepkg_exclude,
+                usepkg_include,
+            };
+            for alias in &repo.aliases {
+                self.repo_binpkg.insert(alias.clone(), entry.clone());
+            }
+            self.repo_binpkg.insert(repo.name.clone(), entry);
+        }
+        self
     }
 
     /// Returns the matching `--exclude` pattern if `(cpv, slot, repo)` is excluded.
@@ -424,6 +464,26 @@ impl ResolveFilters {
                 reason: "binpkg not matched by --usepkg-include".to_owned(),
             });
         }
+        if let Some(repo_name) = repo.filter(|r| !r.is_empty())
+            && let Some(rf) = self.repo_binpkg.get(repo_name)
+        {
+            if let Some(pat) = rf.usepkg_exclude.matches(cpv, Some(slot), repo) {
+                return Some(ExclusionTag::BinpkgExcluded {
+                    reason: format!(
+                        "binpkg excluded by repos.conf [{repo_name}] usepkg-exclude '{pat}'"
+                    ),
+                });
+            }
+            if !rf.usepkg_include.is_empty()
+                && rf.usepkg_include.matches(cpv, Some(slot), repo).is_none()
+            {
+                return Some(ExclusionTag::BinpkgExcluded {
+                    reason: format!(
+                        "binpkg not matched by repos.conf [{repo_name}] usepkg-include"
+                    ),
+                });
+            }
+        }
         if self.usepkg_exclude_live && is_live {
             return Some(ExclusionTag::BinpkgExcluded {
                 reason: "live binary package excluded by --usepkg-exclude-live".to_owned(),
@@ -447,11 +507,30 @@ impl PortageProvider<'_> {
         {
             return true;
         }
-        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&self.data.config.updates, vdb);
+        let (eff_cpv, eff_slot) = self.updates.effective_vdb_cpv_slot(vdb);
         self.filters
             .match_exclude(&eff_cpv, Some(&eff_slot), repo)
             .is_some()
     }
+}
+
+fn parse_repo_filter_set(raws: &[String], flag: &str, warnings: &mut Vec<String>) -> FilterSet {
+    let mut entries = Vec::new();
+    for raw in raws {
+        for tok in raw.split_ascii_whitespace() {
+            let norm = if tok == "*" { "*/*" } else { tok };
+            match FilterPattern::parse(norm, flag) {
+                Ok(pattern) => entries.push(CompiledFilter {
+                    raw: tok.to_owned(),
+                    pattern,
+                }),
+                Err(err) => {
+                    warnings.push(format!("ignoring {flag} entry '{tok}': {}", err.summary))
+                }
+            }
+        }
+    }
+    FilterSet::from_entries(entries)
 }
 
 /// Extracts accepted `CHOST` regex patterns from `ACCEPT_CHOSTS`, falling back

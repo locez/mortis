@@ -5,7 +5,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mortis_pms::{Blocker, Cpn, Cpv, SlotDep, parse_dep_expr};
-use mortis_store::config::RepoUpdates;
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::VdbIndex;
 use resolvo::{
@@ -17,8 +16,7 @@ use super::{CandidateMeta, PortageProvider, SolverData};
 use crate::intern::VersionSetKey;
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
 use crate::updates::{
-    canonical_vdb_idx, effective_binpkg_cpv_slot, effective_vdb_cpv_slot, rewrite_dep_expr,
-    vdb_indices_for_effective_cpn,
+    ScopedUpdates, canonical_vdb_idx, rewrite_dep_expr, vdb_indices_for_effective_cpn,
 };
 
 /// One concrete bound `:slot/subslot=` dependency atom on a target `(Cpn, Slot)`.
@@ -67,6 +65,7 @@ impl VdbSubslotBinding {
 
 struct BindingScanCtx<'a> {
     data: &'a SolverData,
+    updates: &'a ScopedUpdates,
     profile_iuse: &'a BTreeSet<String>,
     provided_cpvs: &'a [Cpv],
     vdb_effective_by_cpn: Option<&'a HashMap<Cpn, Vec<usize>>>,
@@ -88,12 +87,11 @@ impl BindingScanCtx<'_> {
         if atom.blocker.is_blocker() || self.is_provided(atom) {
             return true;
         }
-        let updates = &self.data.config.updates;
         vdb_indices_for_effective_cpn(&self.data.vdb, self.vdb_effective_by_cpn, &atom.cpn)
             .iter()
             .any(|&vi| {
                 let p = &self.data.vdb.packages[vi];
-                let (cpv, slot) = effective_vdb_cpv_slot(updates, p);
+                let (cpv, slot) = self.updates.effective_vdb_cpv_slot(p);
                 let (eff_iuse, enabled) = vdb_use_sets(p, self.profile_iuse);
                 atom.matches_full(
                     &cpv,
@@ -237,15 +235,16 @@ impl BindingScanCtx<'_> {
 /// into unconditional conjunctions.
 pub(super) fn collect_subslot_bindings(
     data: &SolverData,
+    updates: &ScopedUpdates,
     evaluator: &UseEvaluator,
     provided_cpvs: &[Cpv],
     vdb_effective_by_cpn: Option<&HashMap<Cpn, Vec<usize>>>,
     include_vdb_bdeps: bool,
+    cross_root: bool,
 ) -> (Vec<VdbSubslotBinding>, HashMap<usize, Vec<usize>>) {
-    let updates = &data.config.updates;
     let mut subslots_by_slot: HashMap<(Cpn, String), HashSet<String>> = HashMap::new();
     for p in &data.vdb.packages {
-        let (cpv, slot) = effective_vdb_cpv_slot(updates, p);
+        let (cpv, slot) = updates.effective_vdb_cpv_slot(p);
         subslots_by_slot
             .entry((cpv.cpn(), slot.slot.clone()))
             .or_default()
@@ -258,7 +257,7 @@ pub(super) fn collect_subslot_bindings(
             .insert(p.slot.effective_subslot().to_owned());
     }
     for p in &data.binpkgs.packages {
-        let (cpv, slot) = effective_binpkg_cpv_slot(updates, p);
+        let (cpv, slot) = updates.effective_binpkg_cpv_slot(p);
         subslots_by_slot
             .entry((cpv.cpn(), slot.slot.clone()))
             .or_default()
@@ -268,6 +267,7 @@ pub(super) fn collect_subslot_bindings(
     let profile_iuse = evaluator.profile_iuse_effective();
     let scan = BindingScanCtx {
         data,
+        updates,
         profile_iuse,
         provided_cpvs,
         vdb_effective_by_cpn,
@@ -278,7 +278,7 @@ pub(super) fn collect_subslot_bindings(
     let mut by_idx: HashMap<usize, Vec<usize>> = HashMap::new();
 
     for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
-        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, vdb);
+        let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(vdb);
         let eff_cpn = eff_cpv.cpn();
         if canonical_vdb_idx(
             &data.vdb,
@@ -290,12 +290,19 @@ pub(super) fn collect_subslot_bindings(
         {
             continue;
         }
+        let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+        let vdb_updates = updates.for_repo(vdb_repo);
         let (_, enabled) = vdb_use_sets(vdb, profile_iuse);
         let mut seen: HashSet<Vec<Vec<BoundSubslotDep>>> = HashSet::new();
-        let mut raws = vec![&vdb.rdepend, &vdb.idepend, &vdb.pdepend];
+        let mut raws = vec![&vdb.rdepend, &vdb.pdepend];
+        if !cross_root {
+            raws.push(&vdb.idepend);
+        }
         if include_vdb_bdeps {
             raws.push(&vdb.depend);
-            raws.push(&vdb.bdepend);
+            if !cross_root {
+                raws.push(&vdb.bdepend);
+            }
         }
         for raw in raws {
             if !raw.contains('=') || !raw.contains('/') {
@@ -304,7 +311,7 @@ pub(super) fn collect_subslot_bindings(
             let Ok(mut expr) = parse_dep_expr(raw) else {
                 continue;
             };
-            rewrite_dep_expr(updates, &mut expr);
+            rewrite_dep_expr(vdb_updates, &mut expr);
             let grounded = ground_dep_expr(&expr, &enabled);
             let mut found = Vec::new();
             scan.collect_bindings_from_exprs(&grounded, &mut found);
@@ -443,7 +450,6 @@ impl PortageProvider<'_> {
         vdb_idx: usize,
     ) -> bool {
         let vdb_meta = self.cached_vdb_meta(vdb_idx);
-        let updates = &self.data.config.updates;
         let mut saw_candidate = false;
 
         for (repo_idx, meta) in self.visible_repo_candidates(dep_cpn, Some(dep_slot)) {
@@ -452,6 +458,7 @@ impl PortageProvider<'_> {
             }
             saw_candidate = true;
             let pkg = &self.data.repos.packages[repo_idx];
+            let pkg_updates = self.updates.for_repo(Some(&pkg.repo));
             let blocks = [
                 &pkg.bdepend,
                 &pkg.depend,
@@ -462,7 +469,8 @@ impl PortageProvider<'_> {
             .into_iter()
             .any(|raw| {
                 raw.contains('!')
-                    && parse_dep_expr(raw).is_ok_and(|expr| {
+                    && parse_dep_expr(raw).is_ok_and(|mut expr| {
+                        rewrite_dep_expr(pkg_updates, &mut expr);
                         let grounded =
                             ground_dep_expr_for_eapi(&expr, &meta.eff_use.enabled, &pkg.eapi);
                         exprs_block_meta(&grounded, &vdb_meta)
@@ -479,12 +487,14 @@ impl PortageProvider<'_> {
             }
             saw_candidate = true;
             let pkg = &self.data.binpkgs.packages[binpkg_idx];
+            let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+            let pkg_updates = self.updates.for_repo(pkg_repo);
             let blocks = [&pkg.idepend, &pkg.rdepend, &pkg.pdepend]
                 .into_iter()
                 .any(|raw| {
                     raw.contains('!')
                         && parse_dep_expr(raw).is_ok_and(|mut expr| {
-                            rewrite_dep_expr(updates, &mut expr);
+                            rewrite_dep_expr(pkg_updates, &mut expr);
                             let grounded =
                                 ground_dep_expr_for_eapi(&expr, &meta.eff_use.enabled, &pkg.eapi);
                             exprs_block_meta(&grounded, &vdb_meta)
@@ -625,7 +635,7 @@ fn exprs_block_meta(exprs: &[GroundedExpr], target: &CandidateMeta) -> bool {
 
 /// Collects installed `virtual/libc` provider `Cpn`s from VDB `RDEPEND`
 /// (matching Portage `find_libc_deps(vartree.dbapi, realized=False)`).
-pub(super) fn collect_installed_libc_cpns(vdb: &VdbIndex, updates: &RepoUpdates) -> HashSet<Cpn> {
+pub(super) fn collect_installed_libc_cpns(vdb: &VdbIndex, updates: &ScopedUpdates) -> HashSet<Cpn> {
     let mut out = HashSet::new();
     let Ok(virt_libc) = "virtual/libc".parse::<Cpn>() else {
         return out;
@@ -635,8 +645,9 @@ pub(super) fn collect_installed_libc_cpns(vdb: &VdbIndex, updates: &RepoUpdates)
     };
     for &vi in idxs {
         let pkg = &vdb.packages[vi];
+        let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         if let Ok(mut expr) = parse_dep_expr(&pkg.rdepend) {
-            rewrite_dep_expr(updates, &mut expr);
+            rewrite_dep_expr(updates.for_repo(pkg_repo), &mut expr);
             let grounded = ground_dep_expr(&expr, &pkg.use_enabled);
             collect_non_blocker_cpns(&grounded, &mut out);
         }

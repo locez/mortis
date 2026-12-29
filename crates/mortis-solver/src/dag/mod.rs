@@ -23,7 +23,6 @@ use crate::diagnostics::{
 use crate::intern::SolvableEntry;
 use crate::model::{DepClass, GroundedAtom};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
-use crate::updates::effective_vdb_cpv_slot;
 
 /// Ordered merge/uninstall plan paired with metadata needed by `NativePlanSource`.
 #[derive(Debug)]
@@ -65,7 +64,11 @@ impl EdgeKind {
     /// `PDEPEND` and `SoftBlocker` are relaxed BEFORE VDB-satisfied build-time
     /// (`BDEPEND`/`DEPEND`/`IDEPEND`) edges so cycles involving a post-merge
     /// dependency never compile a package against an outdated installed dep.
-    pub(super) fn relax_tier(self, vdb_satisfied: bool) -> Option<u8> {
+    ///
+    /// D-05: `RdependSlotOp` (`:=`) with `!vdb_satisfied` is unbreakable (`None`)
+    /// for `ActionKind::Ebuild` (compiling before the sub-slot library upgrades
+    /// binds the wrong ABI) and relaxable (`Some(6)`) only for pre-bound `Binpkg`.
+    pub(super) fn relax_tier(self, vdb_satisfied: bool, owner_kind: ActionKind) -> Option<u8> {
         match self {
             Self::HardBlocker => None,
             Self::Pdepend => Some(1),
@@ -75,7 +78,8 @@ impl EdgeKind {
                 Some(4)
             }
             Self::Rdepend => Some(5),
-            Self::RdependSlotOp => Some(6),
+            Self::RdependSlotOp if owner_kind == ActionKind::Binpkg => Some(6),
+            Self::RdependSlotOp => None,
             Self::Bdepend | Self::Depend | Self::Idepend => None,
         }
     }
@@ -289,18 +293,26 @@ pub(crate) fn order_plan(
         let owner_cpv = nodes[owner_idx].cpv.to_string();
         let owner_cpn = nodes[owner_idx].cpn.clone();
         let owner_slot = nodes[owner_idx].slot.slot.clone();
-        let blocker_atoms: Vec<GroundedAtom> = nodes[owner_idx]
+        // D-06(b): preserve `DepClass` on blocker atoms so build-time blockers
+        // (`DEPEND`/`BDEPEND`) unmerge/replace conflicting packages BEFORE `owner` compiles.
+        let blocker_atoms: Vec<(DepClass, GroundedAtom)> = nodes[owner_idx]
             .deps
             .iter()
             .filter(|(_, a)| a.blocker.is_blocker())
-            .map(|(_, a)| a.clone())
+            .cloned()
             .collect();
 
-        for atom in blocker_atoms {
+        for (dep_class, atom) in blocker_atoms {
             let bkind = match atom.blocker {
                 Blocker::Hard => BlockerKind::Hard,
                 Blocker::Soft => BlockerKind::Soft,
                 Blocker::None => continue,
+            };
+            let is_build_blocker = matches!(dep_class, DepClass::Depend | DepClass::Bdepend);
+            let build_edge_kind = if dep_class == DepClass::Bdepend {
+                EdgeKind::Bdepend
+            } else {
+                EdgeKind::Depend
             };
             let mut blocked_cpvs = Vec::new();
             let vdb_idxs = provider.vdb_indices_for_cpn(&atom.cpn);
@@ -309,7 +321,7 @@ pub(crate) fn order_plan(
             }
             for &vdb_idx in vdb_idxs {
                 let vdb = &data.vdb.packages[vdb_idx];
-                let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&data.config.updates, vdb);
+                let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(vdb);
                 let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
                 if !atom.matches_full(
                     &eff_cpv,
@@ -322,15 +334,47 @@ pub(crate) fn order_plan(
                 }
                 let eff_cpn = eff_cpv.cpn();
                 if eff_cpn == owner_cpn && eff_slot.slot == owner_slot {
+                    // D-06(a): same-slot soft blockers (`!<cat/pkg-2.0`) resolve
+                    // via normal in-place upgrade, whereas same-slot HARD blockers
+                    // (`!!<cat/pkg-2.0`) require an explicit pre-merge Uninstall +
+                    // PlannedBlocker before `owner` merges/compiles.
+                    if bkind == BlockerKind::Soft {
+                        continue;
+                    }
+                    blocked_cpvs.push(vdb.cpv.to_string());
+                    let uninst_idx = ensure_uninstall_node(
+                        vdb_idx,
+                        vdb,
+                        &eff_cpv,
+                        &eff_slot,
+                        &vdb_eff_iuse,
+                        bkind,
+                        world,
+                        &mut uninstall_by_vdb,
+                        &mut nodes,
+                    );
+                    uninstall_causes
+                        .entry(vdb_idx)
+                        .or_insert_with(|| (owner_cpv.clone(), atom.clone()));
+                    let edge_kind = if is_build_blocker {
+                        build_edge_kind
+                    } else {
+                        EdgeKind::HardBlocker
+                    };
+                    blocker_edges.push((owner_idx, uninst_idx, edge_kind));
                     continue;
                 }
                 blocked_cpvs.push(vdb.cpv.to_string());
 
                 let vdb_slot_key = (eff_cpn, eff_slot.slot.clone());
                 if let Some(&repl_node) = slot_to_node.get(&vdb_slot_key) {
-                    let edge_kind = match bkind {
-                        BlockerKind::Hard => EdgeKind::HardBlocker,
-                        BlockerKind::Soft => EdgeKind::SoftBlocker,
+                    let edge_kind = if is_build_blocker {
+                        build_edge_kind
+                    } else {
+                        match bkind {
+                            BlockerKind::Hard => EdgeKind::HardBlocker,
+                            BlockerKind::Soft => EdgeKind::SoftBlocker,
+                        }
                     };
                     blocker_edges.push((owner_idx, repl_node, edge_kind));
                 } else if !solved_by_slot.contains_key(&vdb_slot_key) {
@@ -357,7 +401,14 @@ pub(crate) fn order_plan(
                     uninstall_causes
                         .entry(vdb_idx)
                         .or_insert_with(|| (owner_cpv.clone(), atom.clone()));
-                    blocker_edges.push((uninst_idx, owner_idx, EdgeKind::SoftBlocker));
+                    if is_build_blocker {
+                        // D-06(b): orient DEPEND/BDEPEND blocker uninstalls so the
+                        // conflicting package is unmerged BEFORE `owner` compiles.
+                        nodes[uninst_idx].hard_uninstall = true;
+                        blocker_edges.push((owner_idx, uninst_idx, build_edge_kind));
+                    } else {
+                        blocker_edges.push((uninst_idx, owner_idx, EdgeKind::SoftBlocker));
+                    }
                 }
             }
 
@@ -390,16 +441,13 @@ pub(crate) fn order_plan(
         for rev in revs {
             let vdb_idx = rev.vdb_idx;
             let vdb = &data.vdb.packages[vdb_idx];
-            let (eff_vdb_cpv, eff_vdb_slot) = effective_vdb_cpv_slot(&data.config.updates, vdb);
+            let (eff_vdb_cpv, eff_vdb_slot) = provider.updates().effective_vdb_cpv_slot(vdb);
             let eff_vdb_cpn = eff_vdb_cpv.cpn();
             let bkind = match rev.atom.blocker {
                 Blocker::Hard => BlockerKind::Hard,
                 Blocker::Soft => BlockerKind::Soft,
                 Blocker::None => continue,
             };
-            if target_cpn == eff_vdb_cpn && target_slot.slot == eff_vdb_slot.slot {
-                continue;
-            }
             if !rev.atom.matches_full(
                 &target_cpv,
                 &target_slot,
@@ -407,6 +455,32 @@ pub(crate) fn order_plan(
                 &target_iuse,
                 &target_use,
             ) {
+                continue;
+            }
+            if target_cpn == eff_vdb_cpn && target_slot.slot == eff_vdb_slot.slot {
+                if bkind == BlockerKind::Soft {
+                    continue;
+                }
+                reverse_grouped
+                    .entry((vdb_idx, rev.atom.to_string(), true))
+                    .or_default()
+                    .push(target_cpv.to_string());
+                let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
+                let uninst_idx = ensure_uninstall_node(
+                    vdb_idx,
+                    vdb,
+                    &eff_vdb_cpv,
+                    &eff_vdb_slot,
+                    &vdb_eff_iuse,
+                    bkind,
+                    world,
+                    &mut uninstall_by_vdb,
+                    &mut nodes,
+                );
+                uninstall_causes
+                    .entry(vdb_idx)
+                    .or_insert_with(|| (vdb.cpv.to_string(), rev.atom.clone()));
+                blocker_edges.push((target_idx, uninst_idx, EdgeKind::HardBlocker));
                 continue;
             }
             reverse_grouped
@@ -490,6 +564,10 @@ pub(crate) fn order_plan(
         }
     }
 
+    // Pass 1: emit all unambiguous single-target dep edges and defer multi-slot
+    // unslotted dep groups so Pass 2 selects a single non-cycling satisfier (D-04).
+    type DisjunctiveDepGroup = (usize, EdgeKind, Vec<(usize, bool)>);
+    let mut disjunctive_deps: Vec<DisjunctiveDepGroup> = Vec::new();
     for u in 0..merge_count {
         for (dep_class, atom) in &nodes[u].deps {
             if atom.blocker.is_blocker() {
@@ -508,6 +586,7 @@ pub(crate) fn order_plan(
                 DepClass::Pdepend => EdgeKind::Pdepend,
             };
 
+            let mut matched: Vec<(usize, bool)> = Vec::new();
             for ((cpn, _), &v) in &slot_to_node {
                 if *cpn != atom.cpn || v == u {
                     continue;
@@ -528,6 +607,12 @@ pub(crate) fn order_plan(
                     is_slot_op.then_some(&target.slot),
                     &uninstall_by_vdb,
                 );
+                matched.push((v, vdb_sat));
+            }
+            matched.sort_unstable_by_key(|&(v, _)| v);
+
+            if matched.len() == 1 {
+                let (v, vdb_sat) = matched[0];
                 if edge_seen.insert((u, v, kind as u8)) {
                     edges[u].push(DagEdge {
                         prereq: v,
@@ -536,7 +621,29 @@ pub(crate) fn order_plan(
                         active: true,
                     });
                 }
+            } else if matched.len() >= 2 {
+                disjunctive_deps.push((u, kind, matched));
             }
+        }
+    }
+
+    // Pass 2 (D-04): resolve multi-slot unslotted deps disjunctively — omit
+    // edges to slots that would form a cycle or are redundant when another
+    // matching slot already satisfies the atom with no back-path.
+    disjunctive_deps.sort_by_key(|(u, kind, _)| {
+        let strict = kind.relax_tier(false, nodes[*u].action.kind).is_none();
+        (!strict, *u, *kind as u8)
+    });
+    for (u, kind, candidates) in disjunctive_deps {
+        let chosen = graph::select_disjunctive_prereq(&nodes, &edges, u, &candidates);
+        let (v, vdb_sat) = chosen;
+        if edge_seen.insert((u, v, kind as u8)) {
+            edges[u].push(DagEdge {
+                prereq: v,
+                kind,
+                vdb_satisfied: vdb_sat,
+                active: true,
+            });
         }
     }
 
@@ -637,7 +744,6 @@ fn is_atom_vdb_satisfied(
     uninstall_by_vdb: &HashMap<usize, usize>,
 ) -> bool {
     let data = provider.data();
-    let updates = &data.config.updates;
     let idxs = provider.vdb_indices_for_cpn(&atom.cpn);
     if idxs.is_empty() {
         return false;
@@ -647,10 +753,9 @@ fn is_atom_vdb_satisfied(
             continue;
         }
         let vdb = &data.vdb.packages[vdb_idx];
-        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, vdb);
+        let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(vdb);
         if let Some(target_slot) = require_target_slot
-            && (eff_slot.slot != target_slot.slot
-                || eff_slot.effective_subslot() != target_slot.effective_subslot())
+            && !eff_slot.same_effective(target_slot)
         {
             continue;
         }

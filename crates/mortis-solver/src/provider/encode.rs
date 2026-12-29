@@ -3,24 +3,23 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Blocker, Cpn, DepAtom, SlotDep, parse_dep_expr};
-use mortis_store::use_eval::UseEvaluator;
+use mortis_pms::{Blocker, Cpn, DepAtom, SlotDep};
 use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableId, VersionSetId};
 
-use super::{CandidateMeta, PortageProvider, SolverData, VdbReverseBlocker};
-use crate::depclean_dynamic::substitute_live_pkg_deps;
+use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::model::{DepClass, GroundedAtom, GroundedExpr};
 use crate::target::{TargetError, resolve_solver_target};
-use crate::updates::{
-    effective_binpkg_cpv_slot, effective_vdb_cpv_slot, rewrite_dep_atom, rewrite_dep_expr,
-};
+use crate::updates::rewrite_dep_atom;
 
 impl PortageProvider<'_> {
     pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, TargetError> {
         let st = self.state.borrow();
         let atom = resolve_solver_target(self.data, st.known_slots.keys(), raw)?;
-        Ok(rewrite_dep_atom(&self.data.config.updates, &atom))
+        Ok(rewrite_dep_atom(
+            self.updates.for_repo(atom.repo.as_deref()),
+            &atom,
+        ))
     }
 
     pub(super) fn is_provided(&self, atom: &DepAtom) -> bool {
@@ -49,8 +48,7 @@ impl PortageProvider<'_> {
                     p.slot.slot == **s && atom.matches_pkg(&p.cpv, Some(&p.slot), Some(&p.repo))
                 }) || self.binpkg_indices_for_cpn(&atom.cpn).iter().any(|&bi| {
                     let p = &self.data.binpkgs.packages[bi];
-                    let (eff_cpv, eff_slot) =
-                        effective_binpkg_cpv_slot(&self.data.config.updates, p);
+                    let (eff_cpv, eff_slot) = self.updates.effective_binpkg_cpv_slot(p);
                     eff_slot.slot == **s
                         && atom.matches_pkg(
                             &eff_cpv,
@@ -152,8 +150,7 @@ impl PortageProvider<'_> {
                     .map(|p| p.cpv.version.clone())
                     .chain(self.binpkg_indices_for_cpn(cpn).iter().filter_map(|&bi| {
                         let p = &self.data.binpkgs.packages[bi];
-                        let (eff_cpv, eff_slot) =
-                            effective_binpkg_cpv_slot(&self.data.config.updates, p);
+                        let (eff_cpv, eff_slot) = self.updates.effective_binpkg_cpv_slot(p);
                         (eff_slot.slot == slot).then_some(eff_cpv.version)
                     }))
                     .chain(vdb_ver)
@@ -212,7 +209,8 @@ impl PortageProvider<'_> {
             || self.request.empty_tree
             || self.request.newuse
             || self.request.changed_use
-            || self.request.changed_slot;
+            || self.request.changed_slot
+            || self.request.changed_deps;
         if multi_slot_mode && atom.slot.as_ref().and_then(SlotDep::slot).is_none() {
             let ranked = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
             let mut target_slots: Vec<String> = Vec::new();
@@ -256,7 +254,18 @@ impl PortageProvider<'_> {
                 return;
             }
 
-            if installed_match_count > 1 && !target_slots.is_empty() {
+            // D-07: also emit soft requirements when `installed_match_count >= 1`
+            // and any installed matching slot differs from `ranked[0]` (e.g. only
+            // `python:3.12` installed while repo offers newer slot `python:3.13`),
+            // so the older installed slot still receives `-uDN`/`-e` upgrades.
+            let needs_installed_soft_reqs = !target_slots.is_empty()
+                && (installed_match_count > 1
+                    || (installed_match_count >= 1
+                        && ranked
+                            .first()
+                            .is_some_and(|top| target_slots.iter().any(|s| s != top))));
+
+            if needs_installed_soft_reqs {
                 // Hard requirement: at least one matching slot (ranked with
                 // newest visible slot first under `-u`, e.g. `gcc:15`).
                 let hard_req = self.encode_positive_atom(atom);
@@ -475,138 +484,6 @@ impl PortageProvider<'_> {
                 .arena
                 .intern_vs(VersionSetKey::ProtectedSlot { name, reason });
             reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
-        }
-    }
-
-    /// Returns `Some("required by installed <cpv>")` when another kept VDB
-    /// package depends on `vdb_idx` at runtime (`RDEPEND`/`IDEPEND`/`PDEPEND`)
-    /// and installing `owner_meta` would not itself satisfy that expression
-    /// (e.g. `|| ( old-alt new-alt )`), so non-deep soft blockers pull `vdb_idx`
-    /// into SAT for upgrade rather than aborting in Stage B `verify_no_kept_vdb_broken`.
-    fn vdb_required_by_kept_label(
-        &self,
-        vdb_idx: usize,
-        owner_meta: Option<&CandidateMeta>,
-    ) -> Option<String> {
-        let dependents = self.cached_vdb_kept_dependents(vdb_idx);
-        let owner_cpn = owner_meta.map(|om| om.cpv.cpn());
-        for (kept_idx, needed_exprs) in dependents {
-            let kept_meta = self.cached_vdb_meta(kept_idx);
-            if let (Some(om), Some(ocpn)) = (owner_meta, owner_cpn.as_ref()) {
-                if kept_meta.cpv.cpn() == *ocpn && kept_meta.slot.slot == om.slot.slot {
-                    continue;
-                }
-                if self.vdb_reverse_blockers.get(ocpn).is_some_and(|revs| {
-                    revs.iter()
-                        .any(|r| r.vdb_idx == kept_idx && om.matches_atom(&r.atom))
-                }) {
-                    continue;
-                }
-            }
-            if needed_exprs
-                .iter()
-                .any(|g| !self.is_expr_satisfied_with_swap(g, vdb_idx, owner_meta))
-            {
-                return Some(format!(
-                    "required by installed {}",
-                    self.data.vdb.packages[kept_idx].cpv
-                ));
-            }
-        }
-        None
-    }
-
-    fn cached_vdb_kept_dependents(&self, vdb_idx: usize) -> Vec<(usize, Vec<GroundedExpr>)> {
-        if let Some(cached) = self.state.borrow().vdb_kept_dependents_cache.get(&vdb_idx) {
-            return cached.clone();
-        }
-        let target_meta = self.cached_vdb_meta(vdb_idx);
-        let target_cpn = target_meta.cpv.cpn();
-        let target_raw_pkg = self.data.vdb.packages[vdb_idx].cpn.package.as_str();
-        let target_eff_pkg = target_cpn.package.as_str();
-        let updates = &self.data.config.updates;
-
-        let mut dependents = Vec::new();
-        for (kept_idx, kept) in self.data.vdb.packages.iter().enumerate() {
-            if kept_idx == vdb_idx {
-                continue;
-            }
-            let kept_meta = self.cached_vdb_meta(kept_idx);
-            if kept_meta.cpv.cpn() == target_cpn && kept_meta.slot.slot == target_meta.slot.slot {
-                continue;
-            }
-            let live_sub = self.dynamic_vdb_deps(kept);
-            let (rdepend, idepend, pdepend) = match &live_sub {
-                Some(sub) => (
-                    sub.rdepend.as_str(),
-                    sub.idepend.as_str(),
-                    sub.pdepend.as_str(),
-                ),
-                None => (
-                    kept.rdepend.as_str(),
-                    kept.idepend.as_str(),
-                    kept.pdepend.as_str(),
-                ),
-            };
-            let mentions = [rdepend, idepend, pdepend]
-                .iter()
-                .any(|raw| raw.contains(target_eff_pkg) || raw.contains(target_raw_pkg));
-            if !mentions {
-                continue;
-            }
-            let mut needed_exprs = Vec::new();
-            for raw in [rdepend, idepend, pdepend] {
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                let Ok(mut expr) = parse_dep_expr(raw) else {
-                    continue;
-                };
-                rewrite_dep_expr(updates, &mut expr);
-                let grounded = ground_dep_expr(&expr, &kept_meta.eff_use.enabled);
-                for g in grounded {
-                    if self.is_expr_satisfied_in_vdb(&g)
-                        && !self.is_expr_satisfied_with_swap(&g, vdb_idx, None)
-                    {
-                        needed_exprs.push(g);
-                    }
-                }
-            }
-            if !needed_exprs.is_empty() {
-                dependents.push((kept_idx, needed_exprs));
-            }
-        }
-        self.state
-            .borrow_mut()
-            .vdb_kept_dependents_cache
-            .insert(vdb_idx, dependents.clone());
-        dependents
-    }
-
-    fn is_expr_satisfied_with_swap(
-        &self,
-        expr: &GroundedExpr,
-        excluded_vdb_idx: usize,
-        added_owner: Option<&CandidateMeta>,
-    ) -> bool {
-        match expr {
-            GroundedExpr::Atom(atom) => {
-                if atom.blocker.is_blocker() || self.is_grounded_provided(atom) {
-                    return true;
-                }
-                if added_owner.is_some_and(|om| om.matches_atom(atom)) {
-                    return true;
-                }
-                self.vdb_indices_for_cpn(&atom.cpn).iter().any(|&vi| {
-                    vi != excluded_vdb_idx && self.cached_vdb_meta(vi).matches_atom(atom)
-                })
-            }
-            GroundedExpr::AllOf(v) => v
-                .iter()
-                .all(|e| self.is_expr_satisfied_with_swap(e, excluded_vdb_idx, added_owner)),
-            GroundedExpr::AnyOf(v) => v
-                .iter()
-                .any(|e| self.is_expr_satisfied_with_swap(e, excluded_vdb_idx, added_owner)),
         }
     }
 
@@ -891,102 +768,6 @@ pub(super) fn expand_chosen_branch_item(
                     expand_chosen_branch_item(arena, chosen, class, sub, out);
                 }
             }
-        }
-    }
-}
-
-/// Collects unconditional runtime blocker atoms (`RDEPEND`/`IDEPEND`/`PDEPEND`)
-/// declared by installed VDB packages, indexed by the blocked `Cpn`.
-pub(super) fn collect_vdb_reverse_blockers(
-    data: &SolverData,
-    evaluator: &UseEvaluator,
-    dynamic_deps: bool,
-) -> HashMap<Cpn, Vec<VdbReverseBlocker>> {
-    let mut by_cpn: HashMap<Cpn, Vec<VdbReverseBlocker>> = HashMap::new();
-    let profile_iuse = evaluator.profile_iuse_effective();
-    let updates = &data.config.updates;
-
-    for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
-        let has_vdb_bang =
-            vdb.rdepend.contains('!') || vdb.idepend.contains('!') || vdb.pdepend.contains('!');
-        let live_sub = if dynamic_deps {
-            let (eff_cpv, _) = effective_vdb_cpv_slot(updates, vdb);
-            data.repos
-                .find(
-                    &eff_cpv,
-                    (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
-                )
-                .filter(|live| {
-                    has_vdb_bang
-                        || live.rdepend.contains('!')
-                        || live.idepend.contains('!')
-                        || live.pdepend.contains('!')
-                })
-                .and_then(|live| substitute_live_pkg_deps(vdb, live))
-        } else {
-            None
-        };
-        let (rdepend, idepend, pdepend) = match &live_sub {
-            Some(sub) => (
-                sub.rdepend.as_str(),
-                sub.idepend.as_str(),
-                sub.pdepend.as_str(),
-            ),
-            None => (
-                vdb.rdepend.as_str(),
-                vdb.idepend.as_str(),
-                vdb.pdepend.as_str(),
-            ),
-        };
-        if !rdepend.contains('!') && !idepend.contains('!') && !pdepend.contains('!') {
-            continue;
-        }
-        let mut eff_iuse = vdb.iuse_effective.clone().unwrap_or_else(|| {
-            let mut s: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-            s.extend(profile_iuse.iter().cloned());
-            s
-        });
-        for e in &vdb.iuse {
-            eff_iuse.insert(e.flag.clone());
-        }
-        let enabled: BTreeSet<String> = vdb
-            .use_enabled
-            .iter()
-            .filter(|f| eff_iuse.contains(*f))
-            .cloned()
-            .collect();
-        for raw in [rdepend, idepend, pdepend] {
-            if !raw.contains('!') {
-                continue;
-            }
-            if let Ok(mut expr) = parse_dep_expr(raw) {
-                rewrite_dep_expr(updates, &mut expr);
-                let grounded = ground_dep_expr(&expr, &enabled);
-                collect_unconditional_vdb_blockers(&grounded, vdb_idx, &mut by_cpn);
-            }
-        }
-    }
-    by_cpn
-}
-
-fn collect_unconditional_vdb_blockers(
-    exprs: &[GroundedExpr],
-    vdb_idx: usize,
-    by_cpn: &mut HashMap<Cpn, Vec<VdbReverseBlocker>>,
-) {
-    for expr in exprs {
-        match expr {
-            GroundedExpr::Atom(a) if a.blocker.is_blocker() => {
-                by_cpn
-                    .entry(a.cpn.clone())
-                    .or_default()
-                    .push(VdbReverseBlocker {
-                        vdb_idx,
-                        atom: (**a).clone(),
-                    });
-            }
-            GroundedExpr::AllOf(v) => collect_unconditional_vdb_blockers(v, vdb_idx, by_cpn),
-            GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {}
         }
     }
 }

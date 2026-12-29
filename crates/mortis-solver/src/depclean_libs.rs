@@ -29,14 +29,22 @@ use crate::depclean::{DepcleanCtx, RevSource};
 use crate::model::{DepClass, eval_token_expr};
 
 #[derive(Default)]
-struct ElfLinkInfo {
-    provides: BTreeSet<(String, String)>,
-    needs: BTreeSet<(String, String)>,
+struct PkgElfObjects {
+    /// Structured `NEEDED.ELF.2` entries with paths & `DT_RUNPATH`s when present.
+    needed_entries: Vec<NeededEntry>,
+    /// Legacy `PROVIDES`/`REQUIRES` fallback used only when `NEEDED.ELF.2` is absent.
+    fallback_provides: BTreeSet<(String, String)>,
+    fallback_needs: BTreeSet<(String, String)>,
 }
 
 /// Inspects `clean_set` for sole ELF library providers required by kept
 /// installed packages, marking any such candidates kept in `ctx` and
 /// returning `true` if at least one package was newly protected.
+///
+/// D-10: reuses `default_lib_dir_keys`, `parent_dir_key`, and
+/// `consumer_search_keys` so private bundled `.so` libraries in non-search
+/// directories can neither mask missing system libraries nor spuriously protect
+/// unrelated packages.
 pub(crate) fn protect_elf_lib_consumers(
     config: &PortageConfig,
     ctx: &mut DepcleanCtx<'_>,
@@ -66,34 +74,106 @@ pub(crate) fn protect_elf_lib_consumers(
         return false;
     }
 
+    let root = if config.root.as_os_str().is_empty() {
+        Path::new("/")
+    } else {
+        config.root.as_path()
+    };
+    let defpaths = default_lib_dir_keys(config, root);
+
     let n = ctx.vdb_len();
-    let mut infos: Vec<ElfLinkInfo> = (0..n)
+    let infos: Vec<PkgElfObjects> = (0..n)
         .map(|idx| {
             let pkg = ctx.vdb_pkg(idx);
             let pkg_dir = vdb_root.join(&pkg.cpv.category).join(pkg.cpv.pf());
-            read_pkg_elf_info(&pkg_dir)
+            read_pkg_elf_objects(&pkg_dir)
         })
         .collect();
 
-    // Map each `(abi, soname)` to all installed VDB indices providing it.
-    let mut providers: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    // Map each `(abi, soname)` to `(provider_idx, Option<DirKey>)`.
+    // `Some(dir)` comes from `NEEDED.ELF.2`; `None` is legacy `PROVIDES` fallback.
+    type LibKey = (String, String);
+    type ProviderList = Vec<(usize, Option<DirKey>)>;
+    type ConsumerList = Vec<(usize, HashSet<DirKey>)>;
+    let mut providers: HashMap<LibKey, ProviderList> = HashMap::new();
+    let mut pkg_provides: Vec<Vec<(String, String, Option<DirKey>)>> = vec![Vec::new(); n];
     for (idx, info) in infos.iter().enumerate() {
-        for key in &info.provides {
-            providers.entry(key.clone()).or_default().push(idx);
+        if !info.needed_entries.is_empty() {
+            let mut seen = HashSet::new();
+            for entry in &info.needed_entries {
+                if entry.soname.is_empty() {
+                    continue;
+                }
+                let abi = entry_abi(entry);
+                if abi.is_empty() {
+                    continue;
+                }
+                let dir = parent_dir_key(root, &entry.filename);
+                if seen.insert((abi.clone(), entry.soname.clone(), dir.clone())) {
+                    providers
+                        .entry((abi.clone(), entry.soname.clone()))
+                        .or_default()
+                        .push((idx, Some(dir.clone())));
+                    pkg_provides[idx].push((abi, entry.soname.clone(), Some(dir)));
+                }
+            }
+        } else {
+            for (abi, soname) in &info.fallback_provides {
+                providers
+                    .entry((abi.clone(), soname.clone()))
+                    .or_default()
+                    .push((idx, None));
+                pkg_provides[idx].push((abi.clone(), soname.clone(), None));
+            }
         }
     }
     if providers.is_empty() {
         return false;
     }
 
-    // Map each `(abi, soname)` to kept installed consumers (`!clean_set`).
-    let mut kept_consumers: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    for (idx, info) in infos.iter_mut().enumerate() {
+    // Map each `(abi, soname)` to kept installed consumers paired with each
+    // consumer object's effective ELF search directory set.
+    let mut kept_consumers: HashMap<LibKey, ConsumerList> = HashMap::new();
+    for (idx, info) in infos.iter().enumerate() {
         if !ctx.is_kept(idx) || clean_set.contains(&idx) {
             continue;
         }
-        for key in &info.needs {
-            kept_consumers.entry(key.clone()).or_default().push(idx);
+        if !info.needed_entries.is_empty() {
+            let mut same_pkg: HashMap<(String, String), Vec<DirKey>> = HashMap::new();
+            for e in &info.needed_entries {
+                if !e.soname.is_empty() {
+                    let abi = entry_abi(e);
+                    if !abi.is_empty() {
+                        same_pkg
+                            .entry((abi, e.soname.clone()))
+                            .or_default()
+                            .push(parent_dir_key(root, &e.filename));
+                    }
+                }
+            }
+            for obj in &info.needed_entries {
+                if obj.needed.is_empty() {
+                    continue;
+                }
+                let abi = entry_abi(obj);
+                if abi.is_empty() {
+                    continue;
+                }
+                let keys = consumer_search_keys(root, obj, &defpaths, &same_pkg);
+                for req in &obj.needed {
+                    kept_consumers
+                        .entry((abi.clone(), req.clone()))
+                        .or_default()
+                        .push((idx, keys.clone()));
+                }
+            }
+        } else {
+            for key in &info.fallback_needs {
+                kept_consumers
+                    .entry(key.clone())
+                    .or_default()
+                    .push((idx, defpaths.clone()));
+            }
         }
     }
     if kept_consumers.is_empty() {
@@ -115,19 +195,31 @@ pub(crate) fn protect_elf_lib_consumers(
     let mut protected_any = false;
     for cand_idx in checked_candidates {
         let mut needed_hits: Vec<(usize, String, String)> = Vec::new();
-        for key in &infos[cand_idx].provides {
-            let Some(consumers) = kept_consumers.get(key) else {
+        for (abi, soname, cand_dir_opt) in &pkg_provides[cand_idx] {
+            let key = (abi.clone(), soname.clone());
+            let Some(consumers) = kept_consumers.get(&key) else {
                 continue;
             };
-            let has_other_kept_provider = providers
-                .get(key)
-                .is_some_and(|ps| ps.iter().any(|&p| p != cand_idx && ctx.is_kept(p)));
-            if has_other_kept_provider {
-                continue;
-            }
-            for &consumer_idx in consumers {
-                if consumer_idx != cand_idx {
-                    needed_hits.push((consumer_idx, key.0.clone(), key.1.clone()));
+            for (consumer_idx, search_keys) in consumers {
+                if *consumer_idx == cand_idx {
+                    continue;
+                }
+                // Candidate must actually lie in this consumer's library search path.
+                if let Some(cand_dir) = cand_dir_opt
+                    && !search_keys.contains(cand_dir)
+                {
+                    continue;
+                }
+                // Only count another kept provider if IT is also reachable by this consumer!
+                let has_other_kept_provider = providers.get(&key).is_some_and(|ps| {
+                    ps.iter().any(|(p, p_dir_opt)| {
+                        *p != cand_idx
+                            && ctx.is_kept(*p)
+                            && p_dir_opt.as_ref().is_none_or(|d| search_keys.contains(d))
+                    })
+                });
+                if !has_other_kept_provider {
+                    needed_hits.push((*consumer_idx, abi.clone(), soname.clone()));
                 }
             }
         }
@@ -540,28 +632,17 @@ fn consumer_search_keys(
     keys
 }
 
-fn read_pkg_elf_info(pkg_dir: &Path) -> ElfLinkInfo {
-    let mut info = ElfLinkInfo::default();
+fn read_pkg_elf_objects(pkg_dir: &Path) -> PkgElfObjects {
+    let mut info = PkgElfObjects::default();
     if let Ok(raw) = fs::read_to_string(pkg_dir.join("NEEDED.ELF.2")) {
-        for entry in parse_needed_elf_2_lenient(&raw) {
-            let abi = entry_abi(&entry);
-            if abi.is_empty() {
-                continue;
-            }
-            if !entry.soname.is_empty() {
-                info.provides.insert((abi.clone(), entry.soname));
-            }
-            for dep in entry.needed {
-                info.needs.insert((abi.clone(), dep));
-            }
-        }
+        info.needed_entries = parse_needed_elf_2_lenient(&raw);
         return info;
     }
     if let Ok(raw) = fs::read_to_string(pkg_dir.join("PROVIDES")) {
-        parse_soname_map(&raw, &mut info.provides);
+        parse_soname_map(&raw, &mut info.fallback_provides);
     }
     if let Ok(raw) = fs::read_to_string(pkg_dir.join("REQUIRES")) {
-        parse_soname_map(&raw, &mut info.needs);
+        parse_soname_map(&raw, &mut info.fallback_needs);
     }
     info
 }

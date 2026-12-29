@@ -247,26 +247,37 @@ fn reverse_dependency_unmerge_order_and_resolve_plan_chaining() {
     assert!(pos("app-misc/mid-1.0") < pos("app-misc/base-1.0"));
     assert!(pos("app-misc/cyc-a-1.0") < pos("app-misc/cyc-b-1.0"));
 
-    // Verify `to_uninstall_resolve_plan` chains sequential Uninstall actions in exact order.
+    // Verify `to_uninstall_resolve_plan` preserves real reverse-dependency DAG
+    // edges (D-19) rather than artificially chaining independent components.
+    plan.validate().unwrap();
     let rplan = plan.to_uninstall_resolve_plan();
     assert!(rplan.is_resolved());
     assert_eq!(rplan.actions.len(), 5);
+    let rdep = |target_index| {
+        vec![PlannedDep {
+            target_index,
+            kind: DepEdgeKind::Rdepend,
+            satisfied_by_vdb: false,
+        }]
+    };
     for (i, action) in rplan.actions.iter().enumerate() {
         assert_eq!(action.kind, ActionKind::Uninstall);
         assert_eq!(action.cpv, order[i]);
-        if i == 0 {
-            assert!(action.deps.is_empty());
-        } else {
-            assert_eq!(
-                action.deps,
-                vec![PlannedDep {
-                    target_index: i - 1,
-                    kind: DepEdgeKind::Rdepend,
-                    satisfied_by_vdb: false,
-                }]
-            );
-        }
     }
+    assert!(rplan.actions[pos("app-misc/top-1.0")].deps.is_empty());
+    assert_eq!(
+        rplan.actions[pos("app-misc/mid-1.0")].deps,
+        rdep(pos("app-misc/top-1.0"))
+    );
+    assert_eq!(
+        rplan.actions[pos("app-misc/base-1.0")].deps,
+        rdep(pos("app-misc/mid-1.0"))
+    );
+    assert!(rplan.actions[pos("app-misc/cyc-a-1.0")].deps.is_empty());
+    assert_eq!(
+        rplan.actions[pos("app-misc/cyc-b-1.0")].deps,
+        rdep(pos("app-misc/cyc-a-1.0"))
+    );
 }
 
 #[test]

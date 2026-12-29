@@ -18,9 +18,96 @@ use crate::provider::PortageProvider;
 /// for a single unbreakable build-time cycle.
 const MAX_USE_BREAKER_HINTS: usize = 3;
 
+/// Selects a single best prerequisite node for a multi-slot unslotted dep
+/// (`D-04`), omitting slots that form a cycle (`v ->* u`) or are redundant
+/// when another matching slot already satisfies the atom with no back-path.
+pub(super) fn select_disjunctive_prereq(
+    nodes: &[ActionNode],
+    edges: &[Vec<DagEdge>],
+    u: usize,
+    candidates: &[(usize, bool)],
+) -> (usize, bool) {
+    let has_path = |start: usize, goal: usize, strict_only: bool| -> bool {
+        let mut stack = vec![start];
+        let mut visited = vec![false; nodes.len()];
+        visited[start] = true;
+        while let Some(cur) = stack.pop() {
+            for e in &edges[cur] {
+                if !e.active {
+                    continue;
+                }
+                if strict_only
+                    && e.kind
+                        .relax_tier(e.vdb_satisfied, nodes[cur].action.kind)
+                        .is_some()
+                {
+                    continue;
+                }
+                if e.prereq == goal {
+                    return true;
+                }
+                if !visited[e.prereq] {
+                    visited[e.prereq] = true;
+                    stack.push(e.prereq);
+                }
+            }
+        }
+        false
+    };
+
+    let already_direct: HashSet<usize> = edges[u]
+        .iter()
+        .filter(|e| e.active)
+        .map(|e| e.prereq)
+        .collect();
+
+    let acyclic_active: Vec<(usize, bool)> = candidates
+        .iter()
+        .copied()
+        .filter(|&(v, _)| !has_path(v, u, false))
+        .collect();
+    let pool: &[(usize, bool)] = if !acyclic_active.is_empty() {
+        &acyclic_active
+    } else {
+        let acyclic_strict: Vec<(usize, bool)> = candidates
+            .iter()
+            .copied()
+            .filter(|&(v, _)| !has_path(v, u, true))
+            .collect();
+        if !acyclic_strict.is_empty() {
+            return pick_best_slot_cand(nodes, &already_direct, &acyclic_strict);
+        }
+        candidates
+    };
+    pick_best_slot_cand(nodes, &already_direct, pool)
+}
+
+fn pick_best_slot_cand(
+    nodes: &[ActionNode],
+    already_direct: &HashSet<usize>,
+    pool: &[(usize, bool)],
+) -> (usize, bool) {
+    *pool
+        .iter()
+        .min_by(|&&(va, sat_a), &&(vb, sat_b)| {
+            let dir_a = already_direct.contains(&va);
+            let dir_b = already_direct.contains(&vb);
+            dir_b
+                .cmp(&dir_a)
+                .then_with(|| sat_b.cmp(&sat_a))
+                .then_with(|| nodes[vb].cpv.version.cmp(&nodes[va].cpv.version))
+                .then_with(|| va.cmp(&vb))
+        })
+        .expect("disjunctive candidate pool is non-empty")
+}
+
 /// Runs tiered cycle relaxation on `edges` until the graph is a DAG, or returns
 /// a [`ConflictReport`] with [`ConflictReason::Cycle`] if an unbreakable
-/// `BDEPEND ∪ DEPEND ∪ IDEPEND ∪ HardBlocker` cycle remains.
+/// `BDEPEND ∪ DEPEND ∪ IDEPEND ∪ Ebuild-RdependSlotOp ∪ HardBlocker` cycle remains.
+///
+/// D-15: relaxes a single minimum-impact edge per SCC and re-runs Tarjan SCC
+/// before dropping additional edges in the same tier so sibling ordering edges
+/// inside multi-node cycles are preserved.
 pub(super) fn break_cycles(
     provider: &PortageProvider<'_>,
     nodes: &[ActionNode],
@@ -28,42 +115,56 @@ pub(super) fn break_cycles(
     warnings: &mut Vec<String>,
 ) -> Result<(), Box<ConflictReport>> {
     let n = nodes.len();
+    let mut broke_rdepend = Vec::new();
     for tier in 1..=6u8 {
-        let sccs = tarjan_cyclic_sccs(n, edges);
-        if sccs.is_empty() {
-            break;
-        }
-        for scc in sccs {
-            let members: HashSet<usize> = scc.iter().copied().collect();
-            let mut broke_rdepend = Vec::new();
-            for &u in &scc {
-                for e in &mut edges[u] {
-                    if !e.active || !members.contains(&e.prereq) {
-                        continue;
-                    }
-                    if e.kind.relax_tier(e.vdb_satisfied) == Some(tier) {
-                        e.active = false;
-                        if matches!(e.kind, EdgeKind::Rdepend | EdgeKind::RdependSlotOp)
-                            && !e.vdb_satisfied
+        loop {
+            let sccs = tarjan_cyclic_sccs(n, edges);
+            if sccs.is_empty() {
+                break;
+            }
+            let mut relaxed_any = false;
+            for scc in sccs {
+                let members: HashSet<usize> = scc.iter().copied().collect();
+                let mut candidates: Vec<(usize, usize)> = Vec::new();
+                for &u in &scc {
+                    for (ei, e) in edges[u].iter().enumerate() {
+                        if e.active
+                            && members.contains(&e.prereq)
+                            && e.kind.relax_tier(e.vdb_satisfied, nodes[u].action.kind)
+                                == Some(tier)
                         {
-                            broke_rdepend.push(format!(
-                                "{} --[{}]--> {}",
-                                nodes[u].action.cpv,
-                                e.kind.label(),
-                                nodes[e.prereq].action.cpv
-                            ));
+                            candidates.push((u, ei));
                         }
                     }
                 }
+                if candidates.is_empty() {
+                    continue;
+                }
+                let (u, ei) = pick_min_impact_edge(nodes, edges, &scc, &candidates);
+                edges[u][ei].active = false;
+                let e = &edges[u][ei];
+                if matches!(e.kind, EdgeKind::Rdepend | EdgeKind::RdependSlotOp) && !e.vdb_satisfied
+                {
+                    broke_rdepend.push(format!(
+                        "{} --[{}]--> {}",
+                        nodes[u].action.cpv,
+                        e.kind.label(),
+                        nodes[e.prereq].action.cpv
+                    ));
+                }
+                relaxed_any = true;
             }
-            if !broke_rdepend.is_empty() {
-                broke_rdepend.sort();
-                warnings.push(format!(
-                    "broke circular runtime dependency by relaxing: {}",
-                    broke_rdepend.join(", ")
-                ));
+            if !relaxed_any {
+                break;
             }
         }
+    }
+    if !broke_rdepend.is_empty() {
+        broke_rdepend.sort();
+        warnings.push(format!(
+            "broke circular runtime dependency by relaxing: {}",
+            broke_rdepend.join(", ")
+        ));
     }
 
     let strict_sccs = tarjan_cyclic_sccs(n, edges);
@@ -76,6 +177,105 @@ pub(super) fn break_cycles(
         )));
     }
     Ok(())
+}
+
+/// Picks the single minimum-impact in-SCC edge to deactivate in the current
+/// relaxation tier: prefers cuts leaving the fewest remaining cyclic nodes in
+/// the SCC, then relaxing edges out of higher-priority nodes (e.g. core
+/// headers/libc so glibc merges before gcc), then deterministic CPV order.
+fn pick_min_impact_edge(
+    nodes: &[ActionNode],
+    edges: &[Vec<DagEdge>],
+    scc: &[usize],
+    candidates: &[(usize, usize)],
+) -> (usize, usize) {
+    if candidates.len() == 1 {
+        return candidates[0];
+    }
+    const MAX_SIM_SCC: usize = 64;
+    if scc.len() <= MAX_SIM_SCC {
+        let pos: HashMap<usize, usize> = scc.iter().enumerate().map(|(i, &u)| (u, i)).collect();
+        let base_local: Vec<Vec<DagEdge>> = scc
+            .iter()
+            .map(|&u| {
+                edges[u]
+                    .iter()
+                    .filter(|e| e.active)
+                    .filter_map(|e| {
+                        pos.get(&e.prereq).map(|&p| DagEdge {
+                            prereq: p,
+                            ..e.clone()
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+
+        return *candidates
+            .iter()
+            .min_by(|&&(ua, eia), &&(ub, eib)| {
+                let score = |u: usize, ei: usize| {
+                    let local_u = pos[&u];
+                    let prereq = edges[u][ei].prereq;
+                    let target_local = pos[&prereq];
+                    let mut sim = base_local.clone();
+                    if let Some(edge) = sim[local_u].iter_mut().find(|e| {
+                        e.active
+                            && e.prereq == target_local
+                            && e.kind == edges[u][ei].kind
+                            && e.vdb_satisfied == edges[u][ei].vdb_satisfied
+                    }) {
+                        edge.active = false;
+                    }
+                    let rem: usize = tarjan_cyclic_sccs(scc.len(), &sim)
+                        .iter()
+                        .map(Vec::len)
+                        .sum();
+                    (
+                        rem,
+                        node_priority_bucket(&nodes[u]),
+                        Reverse(node_priority_bucket(&nodes[prereq])),
+                        nodes[u].action.cpv.as_str(),
+                        nodes[prereq].action.cpv.as_str(),
+                        u,
+                        ei,
+                    )
+                };
+                score(ua, eia).cmp(&score(ub, eib))
+            })
+            .expect("candidates is non-empty");
+    }
+
+    *candidates
+        .iter()
+        .min_by_key(|&&(u, ei)| {
+            let prereq = edges[u][ei].prereq;
+            (
+                node_priority_bucket(&nodes[u]),
+                Reverse(node_priority_bucket(&nodes[prereq])),
+                nodes[u].action.cpv.as_str(),
+                nodes[prereq].action.cpv.as_str(),
+                u,
+                ei,
+            )
+        })
+        .expect("candidates is non-empty")
+}
+
+/// Priority bucket for deterministic ordering and tie-breaking:
+/// hard-blocker uninstalls (0) -> core headers/libc (1) -> merges (2) ->
+/// soft-blocker uninstalls (3).
+fn node_priority_bucket(node: &ActionNode) -> u8 {
+    if node.action.kind == ActionKind::Uninstall {
+        if node.hard_uninstall { 0 } else { 3 }
+    } else if matches!(
+        node.cpn.to_string().as_str(),
+        "sys-kernel/linux-headers" | "sys-libs/glibc" | "sys-libs/musl"
+    ) {
+        1
+    } else {
+        2
+    }
 }
 
 /// Tarjan SCC finder returning all strongly connected components with `size >= 2`
@@ -161,17 +361,7 @@ pub(super) fn topo_sort_deterministic(nodes: &[ActionNode], edges: &[Vec<DagEdge
 
     let priority_of = |i: usize| -> (u8, &str, usize) {
         let node = &nodes[i];
-        let bucket = if node.action.kind == ActionKind::Uninstall {
-            if node.hard_uninstall { 0 } else { 3 }
-        } else if matches!(
-            node.cpn.to_string().as_str(),
-            "sys-kernel/linux-headers" | "sys-libs/glibc" | "sys-libs/musl"
-        ) {
-            1
-        } else {
-            2
-        };
-        (bucket, node.action.cpv.as_str(), i)
+        (node_priority_bucket(node), node.action.cpv.as_str(), i)
     };
 
     let mut ready: BinaryHeap<Reverse<(u8, String, usize)>> = BinaryHeap::new();
@@ -398,6 +588,7 @@ fn parse_repo_strict_ast(pkg: &RepoPkg, kind: EdgeKind) -> Option<DepExpr<DepAto
         EdgeKind::Bdepend => pkg.parse_bdepend().ok(),
         EdgeKind::Depend => pkg.parse_depend().ok(),
         EdgeKind::Idepend => pkg.parse_idepend().ok(),
+        EdgeKind::RdependSlotOp => pkg.parse_rdepend().ok(),
         _ => None,
     }
 }
@@ -518,12 +709,16 @@ fn has_active_matching_atom(
     expr: &DepExpr<DepAtom>,
     active_use: &BTreeSet<String>,
     target: &ActionNode,
+    slot_op_only: bool,
 ) -> bool {
     let mut found = false;
     visit_active_atoms(expr, active_use, &mut Vec::new(), &mut |atom, _| {
         if !found {
             let g = GroundedAtom::from_dep_atom(atom, active_use);
+            let slot_op_ok =
+                !slot_op_only || g.slot.as_ref().is_some_and(|s| s.is_slot_operator_equal());
             found = !g.blocker.is_blocker()
+                && slot_op_ok
                 && g.matches_cpv(&target.cpv)
                 && g.matches_slot(&target.slot)
                 && g.matches_repo(node_repo(target));
@@ -564,7 +759,10 @@ fn evaluate_use_breaker(
         eval.check_required_use(&pkg.eapi, &req, &pkg.required_use, &flipped)
             .ok()?;
     }
-    eval.check_license(&PkgMeta::from(pkg), &flipped).ok()?;
+    let pkg_meta = PkgMeta::from(pkg);
+    eval.check_license(&pkg_meta, &flipped).ok()?;
+    eval.check_properties(&pkg_meta, &flipped).ok()?;
+    eval.check_restrict(&pkg_meta, &flipped).ok()?;
 
     let mut other_use_conflict = false;
     for (other, other_node) in view.nodes.iter().enumerate() {
@@ -598,10 +796,17 @@ fn evaluate_use_breaker(
     }
 
     let mut u_edges = view.local_edges_of(u, |e| e.kind == EdgeKind::HardBlocker);
-    for kind in [EdgeKind::Bdepend, EdgeKind::Depend, EdgeKind::Idepend] {
+    for kind in [
+        EdgeKind::Bdepend,
+        EdgeKind::Depend,
+        EdgeKind::Idepend,
+        EdgeKind::RdependSlotOp,
+    ] {
         if let Some(ast) = parse_repo_strict_ast(pkg, kind) {
+            let slot_op_only = kind == EdgeKind::RdependSlotOp;
             for (local_t, &global_t) in view.ordered.iter().enumerate() {
-                if global_t != u && has_active_matching_atom(&ast, &flipped, &view.nodes[global_t])
+                if global_t != u
+                    && has_active_matching_atom(&ast, &flipped, &view.nodes[global_t], slot_op_only)
                 {
                     u_edges.push(DagEdge {
                         prereq: local_t,
@@ -634,7 +839,10 @@ fn find_available_binpkgs(provider: &PortageProvider<'_>, view: &SccView<'_>) ->
             && view.edges[u].iter().any(|e| {
                 e.active
                     && view.pos.contains_key(&e.prereq)
-                    && matches!(e.kind, EdgeKind::Bdepend | EdgeKind::Depend)
+                    && matches!(
+                        e.kind,
+                        EdgeKind::Bdepend | EdgeKind::Depend | EdgeKind::RdependSlotOp
+                    )
             });
         let idxs = if has_build {
             provider.binpkg_indices_for_cpn(&node.cpn)
@@ -656,7 +864,10 @@ fn find_available_binpkgs(provider: &PortageProvider<'_>, view: &SccView<'_>) ->
         });
         if has_matching {
             let non_build = view.local_edges_of(u, |e| {
-                !matches!(e.kind, EdgeKind::Bdepend | EdgeKind::Depend)
+                !matches!(
+                    e.kind,
+                    EdgeKind::Bdepend | EdgeKind::Depend | EdgeKind::RdependSlotOp
+                )
             });
             if view.remaining_cyclic_nodes(u, non_build) < view.ordered.len() {
                 available.push(node.action.cpv.clone());

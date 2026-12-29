@@ -137,22 +137,27 @@ impl DependencyProvider for PortageProvider<'_> {
                 Some(built)
             }
             NameKey::AnyOfGroup(gid) => {
-                let branches: Vec<(SolvableId, Vec<BranchItem>, usize)> = {
+                let branches: Vec<(SolvableId, Option<SolvableId>, Vec<BranchItem>, usize)> = {
                     let st = self.state.borrow();
                     st.arena.any_of_groups[gid as usize]
                         .branches
                         .iter()
                         .filter_map(|&sid| match &st.arena.solvables[sid.to_index()] {
                             SolvableEntry::AnyOfBranch {
-                                items, branch_idx, ..
-                            } => Some((sid, items.clone(), *branch_idx)),
+                                owner_sid,
+                                items,
+                                branch_idx,
+                                ..
+                            } => Some((sid, *owner_sid, items.clone(), *branch_idx)),
                             _ => None,
                         })
                         .collect()
                 };
                 let mut scored: Vec<((u8, usize), SolvableId)> = branches
                     .into_iter()
-                    .map(|(sid, items, bidx)| (self.score_any_of_branch(&items, bidx), sid))
+                    .map(|(sid, owner_sid, items, bidx)| {
+                        (self.score_any_of_branch(owner_sid, &items, bidx), sid)
+                    })
                     .collect();
                 scored.sort_by_key(|(score, _)| *score);
                 let ranked: Vec<SolvableId> = scored.into_iter().map(|(_, sid)| sid).collect();
@@ -325,25 +330,32 @@ impl DependencyProvider for PortageProvider<'_> {
                     ),
                 };
 
+                let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+                let vdb_updates = self.updates.for_repo(vdb_repo);
+                let cross_root = self.is_cross_root();
                 let mut typed = Vec::new();
                 if !self.request.deep {
                     // Non-deep cutoff: never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
                     // or VDB DEPEND/BDEPEND unless this VDB package was pulled in by
                     // the kept-VDB reverse-dependency integrity guard (`complete_if_new_ver`/
-                    // `complete_if_new_use`). Otherwise keep only tracked VDB-satisfied
-                    // bound `:=` sub-slot constraints (respecting `include_vdb_bdeps`)
+                    // `complete_if_new_use` / `--complete-graph`). Otherwise keep only tracked
+                    // VDB-satisfied bound `:=` sub-slot constraints (respecting `include_vdb_bdeps`)
                     // and unconditional runtime blockers (`constrains` only).
                     let expand_runtime = self.complete_graph_vdb_idxs.contains(&vdb_idx);
                     let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
                     let include_bdeps = self.include_vdb_bdeps();
                     let mut fields: Vec<(DepClass, &str, bool, bool)> = vec![
                         (DepClass::Rdepend, rdepend, true, expand_runtime),
-                        (DepClass::Idepend, idepend, true, expand_runtime),
                         (DepClass::Pdepend, pdepend, true, expand_runtime),
                     ];
+                    if !cross_root {
+                        fields.push((DepClass::Idepend, idepend, true, expand_runtime));
+                    }
                     if include_bdeps {
                         fields.push((DepClass::Depend, depend, false, false));
-                        fields.push((DepClass::Bdepend, bdepend, false, false));
+                        if !cross_root {
+                            fields.push((DepClass::Bdepend, bdepend, false, false));
+                        }
                     }
                     for (class, raw, check_blockers, full_vdb_sat) in fields {
                         if raw.trim().is_empty() {
@@ -357,10 +369,14 @@ impl DependencyProvider for PortageProvider<'_> {
                         }
                         match parse_dep_expr(raw) {
                             Ok(mut expr) => {
-                                rewrite_dep_expr(&self.data.config.updates, &mut expr);
+                                rewrite_dep_expr(vdb_updates, &mut expr);
                                 let grounded = ground_dep_expr(&expr, &enabled);
                                 if full_vdb_sat {
-                                    let filtered = self.filter_vdb_satisfied_exprs(&grounded);
+                                    let filtered = if self.request.complete_graph == Some(true) {
+                                        grounded
+                                    } else {
+                                        self.filter_vdb_satisfied_exprs(&grounded)
+                                    };
                                     self.encode_grounded_exprs(
                                         &filtered,
                                         solvable,
@@ -402,16 +418,20 @@ impl DependencyProvider for PortageProvider<'_> {
                 } else {
                     let mut dep_strings: Vec<(DepClass, &str, bool)> = vec![
                         (DepClass::Rdepend, rdepend, false),
-                        (DepClass::Idepend, idepend, false),
                         (DepClass::Pdepend, pdepend, false),
                     ];
+                    if !cross_root {
+                        dep_strings.push((DepClass::Idepend, idepend, false));
+                    }
                     if self.include_vdb_bdeps() {
                         // Portage marks VDB DEPEND/BDEPEND `optional=True` under both
                         // `bdeps="auto"` and `bdeps="y"` (`_emerge/depgraph.py:4211,4292,4302`):
                         // resolve against VDB/visible repos/binpkgs, ignore build-time blockers,
                         // and skip unresolvable historical build deps without failing UNSAT.
                         dep_strings.push((DepClass::Depend, depend, true));
-                        dep_strings.push((DepClass::Bdepend, bdepend, true));
+                        if !cross_root {
+                            dep_strings.push((DepClass::Bdepend, bdepend, true));
+                        }
                     }
 
                     for (class, raw, optional_bdep) in dep_strings {
@@ -420,7 +440,7 @@ impl DependencyProvider for PortageProvider<'_> {
                         }
                         match parse_dep_expr(raw) {
                             Ok(mut expr) => {
-                                rewrite_dep_expr(&self.data.config.updates, &mut expr);
+                                rewrite_dep_expr(vdb_updates, &mut expr);
                                 let grounded = ground_dep_expr(&expr, &enabled);
                                 if optional_bdep {
                                     let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
@@ -462,6 +482,8 @@ impl DependencyProvider for PortageProvider<'_> {
             SolvableEntry::Binpkg { binpkg_idx, .. } => {
                 // Invariant 2: Binpkg requires IDEPEND + RDEPEND + PDEPEND ONLY!
                 let pkg = &self.data.binpkgs.packages[binpkg_idx];
+                let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+                let pkg_updates = self.updates.for_repo(pkg_repo);
                 let meta = self.state.borrow().meta.get(&solvable).cloned();
                 let enabled = meta
                     .as_ref()
@@ -478,8 +500,29 @@ impl DependencyProvider for PortageProvider<'_> {
                     }
                     match parse_dep_expr(raw) {
                         Ok(mut expr) => {
-                            rewrite_dep_expr(&self.data.config.updates, &mut expr);
+                            rewrite_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
+                            // D-03: In cross-root mode, IDEPEND runs on host BROOT.
+                            if class == DepClass::Idepend
+                                && let Some(broot) = &self.broot
+                            {
+                                if let Some(missing) = broot.first_unsatisfied(
+                                    &grounded,
+                                    &self.updates,
+                                    &self.evaluator,
+                                    &|a| self.is_grounded_provided(a),
+                                ) {
+                                    let sid = self.state.borrow_mut().arena.intern_exclusion(
+                                        ExclusionTag::BrootUnsatisfied {
+                                            dep_class: class.as_str(),
+                                            expr: missing,
+                                            broot: broot.broot_path().display().to_string(),
+                                        },
+                                    );
+                                    return Dependencies::Unknown(sid);
+                                }
+                                continue;
+                            }
                             self.encode_grounded_exprs(
                                 &grounded,
                                 solvable,
@@ -510,6 +553,7 @@ impl DependencyProvider for PortageProvider<'_> {
             SolvableEntry::Ebuild { repo_idx, .. } => {
                 // Invariant 2: Source Ebuild requires all 5 dep classes!
                 let pkg = &self.data.repos.packages[repo_idx];
+                let pkg_updates = self.updates.for_repo(Some(pkg.repo.as_str()));
                 let meta = self.state.borrow().meta.get(&solvable).cloned();
                 let enabled = meta
                     .as_ref()
@@ -528,8 +572,30 @@ impl DependencyProvider for PortageProvider<'_> {
                     }
                     match parse_dep_expr(raw) {
                         Ok(mut expr) => {
-                            rewrite_dep_expr(&self.data.config.updates, &mut expr);
+                            rewrite_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
+                            // D-03: In cross-root mode, resolve BDEPEND/IDEPEND against host
+                            // BROOT VDB instead of merging build tools into target ROOT.
+                            if matches!(class, DepClass::Bdepend | DepClass::Idepend)
+                                && let Some(broot) = &self.broot
+                            {
+                                if let Some(missing) = broot.first_unsatisfied(
+                                    &grounded,
+                                    &self.updates,
+                                    &self.evaluator,
+                                    &|a| self.is_grounded_provided(a),
+                                ) {
+                                    let sid = self.state.borrow_mut().arena.intern_exclusion(
+                                        ExclusionTag::BrootUnsatisfied {
+                                            dep_class: class.as_str(),
+                                            expr: missing,
+                                            broot: broot.broot_path().display().to_string(),
+                                        },
+                                    );
+                                    return Dependencies::Unknown(sid);
+                                }
+                                continue;
+                            }
                             self.encode_grounded_exprs(
                                 &grounded,
                                 solvable,

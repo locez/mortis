@@ -4,20 +4,22 @@
 //! reachability and `|| ( )` branch settlement agree 100% with `mortis prune`,
 //! without touching repository `md5-cache` or invoking the SAT solver.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::time::Instant;
 
 use mortis_plan::PlanError;
+use mortis_pms::Cpn;
 use mortis_store::config::{PortageConfig, PortageSetExpander, SetPluginExpander};
 use mortis_store::vdb::VdbIndex;
 use serde::Serialize;
 
 use crate::depclean::{DepcleanCtx, RevEdge, RevSource};
+use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::model::{DepClass, GroundedAtom};
 use crate::sets::SetExpansionCache;
 use crate::target::{VdbTargetResult, format_did_you_mean, one_line_desc, resolve_vdb_target};
-use crate::updates::rewrite_dep_atom;
+use crate::updates::{ScopedUpdates, rewrite_dep_atom};
 
 /// Maximum reverse-dependency hops traced from a target up toward a root.
 const MAX_DEPTH: usize = 16;
@@ -146,8 +148,14 @@ pub(crate) fn why_with_expander(
         ));
     }
 
-    let atom = match resolve_vdb_target(vdb, &config.updates, trimmed, "target") {
-        VdbTargetResult::Atom(atom) => rewrite_dep_atom(&config.updates, &atom),
+    let effective_vdb = apply_dynamic_deps(config, vdb);
+    let vdb = effective_vdb.as_ref();
+    let updates = ScopedUpdates::from_config(config);
+
+    let atom = match resolve_vdb_target(vdb, &updates, trimmed, "target") {
+        VdbTargetResult::Atom(atom) => {
+            rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom)
+        }
         VdbTargetResult::NotInstalled { suggestion } => {
             let msg = match suggestion {
                 Some(dym) => format!("no installed package matching '{trimmed}' ({dym})"),
@@ -165,7 +173,15 @@ pub(crate) fn why_with_expander(
     let grounded = GroundedAtom::from_dep_atom(&atom, &empty_use);
     let mut hits = ctx.matching_vdb_indices(&grounded);
     if hits.is_empty() {
-        let msg = match format_did_you_mean(vdb.by_cpn.keys(), trimmed) {
+        let eff_cpns: BTreeSet<Cpn> = if updates.is_empty() {
+            vdb.by_cpn.keys().cloned().collect()
+        } else {
+            vdb.packages
+                .iter()
+                .flat_map(|p| [p.cpn.clone(), updates.effective_vdb_cpv_slot(p).0.cpn()])
+                .collect()
+        };
+        let msg = match format_did_you_mean(eff_cpns.iter(), trimmed) {
             Some(dym) => format!("no installed package matching '{trimmed}' ({dym})"),
             None => format!("no installed package matching '{trimmed}'"),
         };
@@ -178,6 +194,23 @@ pub(crate) fn why_with_expander(
     let mut set_cache = SetExpansionCache::new(expander);
     ctx.seed_world_roots(config, false, &mut set_cache, &mut warnings, false)?;
     ctx.run_fixed_point(false, false, &mut warnings)?;
+
+    // D-21: align ELF library retention chains (`needed-elf:<soname>`) with
+    // `depclean` so libraries kept by `depclean-lib-check` are explained.
+    loop {
+        let clean_set: HashSet<usize> = (0..vdb.packages.len())
+            .filter(|&idx| !ctx.is_kept(idx))
+            .collect();
+        if !crate::depclean_libs::protect_elf_lib_consumers(
+            config,
+            &mut ctx,
+            &clean_set,
+            &mut warnings,
+        ) {
+            break;
+        }
+        ctx.run_fixed_point(false, false, &mut warnings)?;
+    }
 
     let dist_to_root = compute_dist_to_root(vdb.packages.len(), &ctx);
 

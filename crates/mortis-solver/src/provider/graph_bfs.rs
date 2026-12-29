@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use mortis_pms::{Cpn, SlotDep, parse_dep_expr};
-use resolvo::DenseIndex;
+use resolvo::{DenseIndex, SolvableId};
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, SolvableEntry};
@@ -41,25 +41,51 @@ impl BfsCandidate {
 
 impl PortageProvider<'_> {
     /// Scores one `AnyOfBranch` by Portage precedence (lower tuple = preferred):
-    /// installed VDB > root target > already unconditionally pulled in merge
-    /// graph > binpkg (when `-k/-g`) > viable > leftmost.
+    /// 0: already satisfied by installed VDB (without blocking another installed VDB pkg)
+    /// 1: root target
+    /// 2: already unconditionally pulled in merge graph
+    /// 3: upgradable installed `(Cpn, Slot)` provider (D-17)
+    /// 4: binpkg (when `-k/-g`)
+    /// 5: viable positive branch
+    /// 6: viable branch containing a blocker matching another installed VDB package (D-17)
+    /// 7: unviable
     pub(super) fn score_any_of_branch(
         &self,
+        owner_sid: Option<SolvableId>,
         items: &[BranchItem],
         branch_idx: usize,
     ) -> (u8, usize) {
         self.ensure_required_graph_slots();
+        let owner_meta = owner_sid.and_then(|o| self.state.borrow().meta.get(&o).cloned());
 
         let mut all_vdb = true;
         let mut all_root_targeted = true;
         let mut all_in_graph = true;
+        let mut all_upgradable_vdb = true;
         let mut all_binpkg = self.binpkgs_enabled();
         let mut all_viable = true;
+        let mut blocks_installed_vdb = false;
 
         for item in items {
             match item {
                 BranchItem::Atom(atom) => {
                     if atom.blocker.is_blocker() {
+                        let hits_other_vdb =
+                            self.vdb_indices_for_cpn(&atom.cpn).iter().any(|&vi| {
+                                let vm = self.cached_vdb_meta(vi);
+                                let same_slot_self = owner_meta.as_ref().is_some_and(|om| {
+                                    om.cpv.cpn() == vm.cpv.cpn() && om.slot.slot == vm.slot.slot
+                                });
+                                !same_slot_self && vm.matches_atom(atom)
+                            });
+                        if hits_other_vdb {
+                            blocks_installed_vdb = true;
+                            all_vdb = false;
+                            all_root_targeted = false;
+                            all_in_graph = false;
+                            all_upgradable_vdb = false;
+                            all_binpkg = false;
+                        }
                         continue;
                     }
                     let vdb_hit = if self.request.empty_tree {
@@ -98,26 +124,53 @@ impl PortageProvider<'_> {
                     if !graph_hit {
                         all_in_graph = false;
                     }
+                    let upgradable_vdb_hit = graph_hit
+                        || (viable
+                            && slots.iter().any(|s| {
+                                self.canonical_vdb_idx_for_slot(&atom.cpn, s)
+                                    .is_some_and(|vi| {
+                                        let vm = self.cached_vdb_meta(vi);
+                                        !self.is_vdb_cli_excluded(vi)
+                                            && self
+                                                .visible_repo_candidates(&atom.cpn, Some(s))
+                                                .chain(
+                                                    self.visible_binpkg_candidates(
+                                                        &atom.cpn,
+                                                        Some(s),
+                                                    ),
+                                                )
+                                                .any(|(_, m)| {
+                                                    m.cpv.version >= vm.cpv.version
+                                                        && m.matches_atom(atom)
+                                                })
+                                    })
+                            }));
+                    if !upgradable_vdb_hit {
+                        all_upgradable_vdb = false;
+                    }
                 }
                 BranchItem::AnyOf(sub_gid) => {
-                    let sub_branches: Vec<(Vec<BranchItem>, usize)> = {
+                    let sub_branches: Vec<(Option<SolvableId>, Vec<BranchItem>, usize)> = {
                         let st = self.state.borrow();
                         st.arena.any_of_groups[*sub_gid as usize]
                             .branches
                             .iter()
                             .filter_map(|&sid| match &st.arena.solvables[sid.to_index()] {
                                 SolvableEntry::AnyOfBranch {
-                                    items, branch_idx, ..
-                                } => Some((items.clone(), *branch_idx)),
+                                    owner_sid: sub_owner,
+                                    items,
+                                    branch_idx,
+                                    ..
+                                } => Some((*sub_owner, items.clone(), *branch_idx)),
                                 _ => None,
                             })
                             .collect()
                     };
                     let best_tier = sub_branches
                         .iter()
-                        .map(|(it, bi)| self.score_any_of_branch(it, *bi).0)
+                        .map(|(own, it, bi)| self.score_any_of_branch(*own, it, *bi).0)
                         .min()
-                        .unwrap_or(5);
+                        .unwrap_or(7);
                     if best_tier > 0 {
                         all_vdb = false;
                     }
@@ -128,9 +181,15 @@ impl PortageProvider<'_> {
                         all_in_graph = false;
                     }
                     if best_tier > 3 {
-                        all_binpkg = false;
+                        all_upgradable_vdb = false;
                     }
                     if best_tier > 4 {
+                        all_binpkg = false;
+                    }
+                    if best_tier == 6 {
+                        blocks_installed_vdb = true;
+                    }
+                    if best_tier > 6 {
                         all_viable = false;
                     }
                 }
@@ -143,12 +202,16 @@ impl PortageProvider<'_> {
             1
         } else if all_in_graph {
             2
-        } else if all_binpkg {
+        } else if all_upgradable_vdb {
             3
-        } else if all_viable {
+        } else if all_binpkg {
             4
-        } else {
+        } else if all_viable && !blocks_installed_vdb {
             5
+        } else if all_viable {
+            6
+        } else {
+            7
         };
         (tier, branch_idx)
     }
@@ -319,21 +382,38 @@ impl PortageProvider<'_> {
                         vdb.bdepend.as_str(),
                     ),
                 };
-                for raw in [rdepend, idepend, pdepend] {
+                let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+                let vdb_updates = self.updates.for_repo(vdb_repo);
+                let cross_root = self.is_cross_root();
+                for raw in [rdepend, pdepend] {
                     parse_unconditional_atoms_into(
                         raw,
                         &meta.eff_use.enabled,
-                        Some(&self.data.config.updates),
+                        Some(vdb_updates),
+                        out,
+                    );
+                }
+                if !cross_root {
+                    parse_unconditional_atoms_into(
+                        idepend,
+                        &meta.eff_use.enabled,
+                        Some(vdb_updates),
                         out,
                     );
                 }
                 if self.include_vdb_bdeps() {
                     let start = out.len();
-                    for raw in [depend, bdepend] {
+                    parse_unconditional_atoms_into(
+                        depend,
+                        &meta.eff_use.enabled,
+                        Some(vdb_updates),
+                        out,
+                    );
+                    if !cross_root {
                         parse_unconditional_atoms_into(
-                            raw,
+                            bdepend,
                             &meta.eff_use.enabled,
-                            Some(&self.data.config.updates),
+                            Some(vdb_updates),
                             out,
                         );
                     }
@@ -349,29 +429,49 @@ impl PortageProvider<'_> {
             }
             BfsCandidate::Binpkg { binpkg_idx, meta } => {
                 let pkg = &self.data.binpkgs.packages[*binpkg_idx];
-                for raw in [
-                    pkg.idepend.as_str(),
-                    pkg.rdepend.as_str(),
-                    pkg.pdepend.as_str(),
-                ] {
+                let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+                let pkg_updates = self.updates.for_repo(pkg_repo);
+                for raw in [pkg.rdepend.as_str(), pkg.pdepend.as_str()] {
                     parse_unconditional_atoms_into(
                         raw,
                         &meta.eff_use.enabled,
-                        Some(&self.data.config.updates),
+                        Some(pkg_updates),
+                        out,
+                    );
+                }
+                if !self.is_cross_root() {
+                    parse_unconditional_atoms_into(
+                        pkg.idepend.as_str(),
+                        &meta.eff_use.enabled,
+                        Some(pkg_updates),
                         out,
                     );
                 }
             }
             BfsCandidate::Ebuild { repo_idx, meta } => {
                 let pkg = &self.data.repos.packages[*repo_idx];
+                let pkg_updates = self.updates.for_repo(Some(pkg.repo.as_str()));
                 for raw in [
-                    pkg.bdepend.as_str(),
                     pkg.depend.as_str(),
-                    pkg.idepend.as_str(),
                     pkg.rdepend.as_str(),
                     pkg.pdepend.as_str(),
                 ] {
-                    parse_unconditional_atoms_into(raw, &meta.eff_use.enabled, None, out);
+                    parse_unconditional_atoms_into(
+                        raw,
+                        &meta.eff_use.enabled,
+                        Some(pkg_updates),
+                        out,
+                    );
+                }
+                if !self.is_cross_root() {
+                    for raw in [pkg.bdepend.as_str(), pkg.idepend.as_str()] {
+                        parse_unconditional_atoms_into(
+                            raw,
+                            &meta.eff_use.enabled,
+                            Some(pkg_updates),
+                            out,
+                        );
+                    }
                 }
             }
         }

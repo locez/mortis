@@ -15,7 +15,7 @@ use mortis_store::cache::EbuildHydrator;
 use crate::provider::SolverData;
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
 use crate::target::parse_bare_template;
-use crate::updates::rewrite_dep_atom;
+use crate::updates::{ScopedUpdates, rewrite_dep_atom, rewrite_dep_expr};
 
 /// Maximum BFS expansion rounds per hydration closure call.
 pub(crate) const MAX_HYDRATE_ROUNDS: usize = 8;
@@ -45,6 +45,7 @@ pub(crate) fn collect_initial_seeds(
         return seeds;
     }
 
+    let updates = ScopedUpdates::from_config(&data.config);
     let mut visited_sets = HashSet::new();
     let mut expanded = ExpandedSet::default();
     for raw in &request.targets {
@@ -61,10 +62,11 @@ pub(crate) fn collect_initial_seeds(
                 set_name,
                 &mut visited_sets,
                 set_cache,
+                false,
                 &mut expanded,
             );
         } else {
-            add_atom_or_bare_seed(data, trimmed, &mut seeds);
+            add_atom_or_bare_seed(data, &updates, trimmed, &mut seeds);
         }
     }
     for atom in expanded.atoms {
@@ -77,11 +79,13 @@ pub(crate) fn collect_initial_seeds(
         || request.deep
         || request.newuse
         || request.changed_use
+        || request.changed_deps
         || request.changed_slot
         || request.empty_tree
     {
         for vdb in &data.vdb.packages {
-            let eff_cpn = data.config.updates.rewrite_cpn(&vdb.cpn);
+            let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+            let eff_cpn = updates.for_repo(repo).rewrite_cpn(&vdb.cpn);
             if data.repos.has_uncached(&eff_cpn) {
                 seeds.insert(eff_cpn);
             }
@@ -104,6 +108,7 @@ pub(crate) fn hydrate_closure(
         return summary;
     }
 
+    let updates = ScopedUpdates::from_config(&data.config);
     for _ in 0..MAX_HYDRATE_ROUNDS {
         pending.retain(|cpn| data.repos.has_uncached(cpn));
         if pending.is_empty() {
@@ -123,6 +128,7 @@ pub(crate) fn hydrate_closure(
                     data.repos.warnings.extend(out.warnings);
                 }
                 for pkg in &out.packages {
+                    let pkg_updates = updates.for_repo(Some(pkg.repo.as_str()));
                     for raw in [
                         &pkg.depend,
                         &pkg.rdepend,
@@ -133,7 +139,8 @@ pub(crate) fn hydrate_closure(
                         if raw.trim().is_empty() {
                             continue;
                         }
-                        if let Ok(expr) = parse_dep_expr(raw) {
+                        if let Ok(mut expr) = parse_dep_expr(raw) {
+                            rewrite_dep_expr(pkg_updates, &mut expr);
                             collect_expr_uncached(&expr, data, &mut pending);
                         }
                     }
@@ -154,13 +161,18 @@ pub(crate) fn hydrate_closure(
     summary
 }
 
-fn add_atom_or_bare_seed(data: &SolverData, raw: &str, seeds: &mut BTreeSet<Cpn>) {
+fn add_atom_or_bare_seed(
+    data: &SolverData,
+    updates: &ScopedUpdates,
+    raw: &str,
+    seeds: &mut BTreeSet<Cpn>,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return;
     }
     if let Ok(atom) = trimmed.parse::<DepAtom>() {
-        let rewritten = rewrite_dep_atom(&data.config.updates, &atom);
+        let rewritten = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
         if data.repos.has_uncached(&rewritten.cpn) {
             seeds.insert(rewritten.cpn);
         }

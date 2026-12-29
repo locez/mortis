@@ -25,6 +25,7 @@ use resolvo::{ConditionalRequirement, Interner, NameId, Requirement, SolvableId,
 use self::checks::{
     FILE_ACCEPT_KEYWORDS, FILE_LICENSE, FILE_UNMASK, FILE_USE, config_fix_from_change,
     detect_cross_atom_use_contradiction, hint_from_change, use_fix_target_spec,
+    verify_merged_use_changes,
 };
 use self::fixability::evaluate_fixability;
 use crate::intern::{NameKey, VersionSetKey};
@@ -90,6 +91,36 @@ impl ConflictAcc {
                     ));
                 }
             }
+            ExclusionTag::Properties { missing } => {
+                self.saw_masked = true;
+                self.reasons.insert(1);
+                if let Some(m) = meta.as_ref() {
+                    self.summary_subjects.insert(format!(
+                        "{} (PROPERTIES: {})",
+                        m.cpv,
+                        missing.join(", ")
+                    ));
+                }
+                self.hints.insert(format!(
+                    "Accept PROPERTIES [{}] in /etc/portage/package.properties or ACCEPT_PROPERTIES",
+                    missing.join(", ")
+                ));
+            }
+            ExclusionTag::Restrict { missing } => {
+                self.saw_masked = true;
+                self.reasons.insert(1);
+                if let Some(m) = meta.as_ref() {
+                    self.summary_subjects.insert(format!(
+                        "{} (RESTRICT: {})",
+                        m.cpv,
+                        missing.join(", ")
+                    ));
+                }
+                self.hints.insert(format!(
+                    "Accept RESTRICT [{}] in /etc/portage/package.accept_restrict or ACCEPT_RESTRICT",
+                    missing.join(", ")
+                ));
+            }
             ExclusionTag::RequiredUse { expr } => {
                 self.saw_use = true;
                 self.reasons.insert(4);
@@ -98,6 +129,26 @@ impl ConflictAcc {
                         "Adjust USE flags in {FILE_USE} to satisfy REQUIRED_USE ({expr})"
                     ));
                 }
+            }
+            ExclusionTag::BrootUnsatisfied {
+                dep_class,
+                expr,
+                broot,
+            } => {
+                self.saw_missing = true;
+                self.reasons.insert(7);
+                if let Some(m) = meta.as_ref() {
+                    self.summary_subjects
+                        .insert(format!("{} (missing BROOT {dep_class}: {expr})", m.cpv));
+                } else {
+                    self.summary_subjects
+                        .insert(format!("missing BROOT {dep_class}: {expr}"));
+                }
+                self.hints.insert(format!(
+                    "Install host {dep_class} '{expr}' into BROOT ({broot}) before cross-root merging into {}",
+                    // The conflict explanation already names the package and root.
+                    "target ROOT"
+                ));
             }
             ExclusionTag::ChostMismatch { chost, accepted } => {
                 self.reasons.insert(8);
@@ -495,7 +546,9 @@ pub(crate) fn build_conflict_report(
     // Run structured AND/OR fixability + single-pass multi-gap extraction.
     let summary_eval = evaluate_fixability(&graph, provider, root_reqs);
     let mut has_unfixable_conjunctive = summary_eval.has_unfixable_conjunctive;
-    let withheld_license_conflict = summary_eval.withheld_license_conflict;
+    let mut withheld_license_conflict = summary_eval.withheld_license_conflict;
+    let allow_license = provider.request.autounmask_license != Some(false);
+    let mut extra_withheld_licenses = Vec::new();
 
     for hint in summary_eval.plan.extra_hints {
         acc.hints.insert(hint);
@@ -539,6 +592,31 @@ pub(crate) fn build_conflict_report(
                 acc.reasons.insert(4);
                 has_unfixable_conjunctive = true;
                 Vec::new()
+            } else if let Some(viol) = verify_merged_use_changes(
+                provider,
+                &summary_eval.plan.fixes,
+                &normalized,
+                allow_license,
+            ) {
+                acc.hints.insert(viol.hint);
+                if viol.is_license {
+                    acc.saw_license = true;
+                    acc.reasons.insert(3);
+                    if viol.withheld_license {
+                        withheld_license_conflict = true;
+                    }
+                    if let Some((atom, licenses)) = viol.withheld_atom {
+                        extra_withheld_licenses.push(gaps::WithheldLicenseFix { atom, licenses });
+                    }
+                } else if viol.is_masked_attr {
+                    acc.saw_masked = true;
+                    acc.reasons.insert(1);
+                } else {
+                    acc.saw_use = true;
+                    acc.reasons.insert(4);
+                }
+                has_unfixable_conjunctive = true;
+                Vec::new()
             } else {
                 normalized
             }
@@ -566,7 +644,12 @@ pub(crate) fn build_conflict_report(
         acc.config_fixes.insert(config_fix_from_change(change));
         acc.hints.insert(hint_from_change(change));
     }
-    for wl in &summary_eval.plan.withheld_licenses {
+    for wl in summary_eval
+        .plan
+        .withheld_licenses
+        .iter()
+        .chain(extra_withheld_licenses.iter())
+    {
         let joined = wl.licenses.join(" ");
         acc.summary_subjects
             .insert(format!("{} ({})", wl.atom, wl.licenses.join(", ")));

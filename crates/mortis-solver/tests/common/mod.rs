@@ -3,13 +3,15 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_plan::{Digests, ResolvePlan, ResolveRequest};
 use mortis_pms::{Cpv, parse_iuse, parse_keywords};
 use mortis_solver::SolverData;
 use mortis_store::cache::{RepoIndex, RepoPkg};
-use mortis_store::config::{PortageConfig, ProfileNode, RepoConfig};
+use mortis_store::config::{ConfiguredSet, PortageConfig, ProfileNode, RepoConfig};
 use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
@@ -371,6 +373,10 @@ impl VdbMut<'_> {
         self.0.build_time = ts;
         self
     }
+    pub(crate) fn license(&mut self, s: &str) -> &mut Self {
+        self.0.license = s.into();
+        self
+    }
 }
 
 pub(crate) struct BinpkgMut<'a>(pub(crate) &'a mut BinpkgEntry);
@@ -419,6 +425,22 @@ impl BinpkgMut<'_> {
     }
     pub(crate) fn build_time(&mut self, ts: u64) -> &mut Self {
         self.0.build_time = ts;
+        self
+    }
+    pub(crate) fn repo_name(&mut self, r: &str) -> &mut Self {
+        self.0.repo = r.into();
+        self
+    }
+    pub(crate) fn size(&mut self, bytes: Option<u64>) -> &mut Self {
+        self.0.size = bytes;
+        self
+    }
+    pub(crate) fn properties(&mut self, s: &str) -> &mut Self {
+        self.0.properties = s.into();
+        self
+    }
+    pub(crate) fn restrict(&mut self, s: &str) -> &mut Self {
+        self.0.restrict = s.into();
         self
     }
     pub(crate) fn remote(
@@ -503,4 +525,93 @@ pub(crate) fn build_minimal_elf64_so(soname: &str) -> Vec<u8> {
     }
     buf[str_off..str_off + strtab.len()].copy_from_slice(&strtab);
     buf
+}
+
+pub(crate) struct TempFsRoot(pub(crate) PathBuf);
+
+impl TempFsRoot {
+    pub(crate) fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mortis-solver-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn write(&self, rel: &str, body: &str) {
+        let path = self.0.join(rel.trim_start_matches('/'));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+    }
+}
+
+impl Drop for TempFsRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn configured_set(class: &str, pairs: &[(&str, &str)]) -> ConfiguredSet {
+    ConfiguredSet {
+        class: class.to_owned(),
+        fields: pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    }
+}
+
+pub(crate) fn write_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+}
+
+pub(crate) fn write_vdb_pkg(root: &Path, cat: &str, pf: &str, slot: &str, rdepend: &str) {
+    let dir = root.join("var/db/pkg").join(cat).join(pf);
+    write_file(&dir.join("EAPI"), "8\n");
+    write_file(&dir.join("SLOT"), &format!("{slot}\n"));
+    write_file(&dir.join("KEYWORDS"), "amd64\n");
+    write_file(&dir.join("LICENSE"), "MIT\n");
+    write_file(&dir.join("USE"), "amd64 kernel_linux elibc_glibc\n");
+    write_file(&dir.join("IUSE"), "\n");
+    write_file(&dir.join("repository"), "gentoo\n");
+    if !rdepend.is_empty() {
+        write_file(&dir.join("RDEPEND"), &format!("{rdepend}\n"));
+    }
+}
+
+/// Initializes a minimal on-disk Portage `config_root` + `repo_dir` (`::gentoo`)
+/// with a valid EAPI 8 profile and `repos.conf`.
+pub(crate) fn setup_minimal_portage_root(cfg_root: &Path, repo_dir: &Path) {
+    let prof_dir = repo_dir.join("profiles/default/linux/amd64/23.0");
+    write_file(&prof_dir.join("eapi"), "8\n");
+    write_file(
+        &prof_dir.join("make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nACCEPT_LICENSE=\"*\"\nUSE=\"amd64\"\n",
+    );
+    write_file(&repo_dir.join("profiles/repo_name"), "gentoo\n");
+    write_file(&repo_dir.join("metadata/layout.conf"), "masters =\n");
+
+    let etc_portage = cfg_root.join("etc/portage");
+    fs::create_dir_all(&etc_portage).unwrap();
+    std::os::unix::fs::symlink(&prof_dir, etc_portage.join("make.profile")).unwrap();
+    write_file(
+        &etc_portage.join("repos.conf"),
+        &format!(
+            "[DEFAULT]\nmain-repo = gentoo\n[gentoo]\nlocation = {}\n",
+            repo_dir.display()
+        ),
+    );
 }

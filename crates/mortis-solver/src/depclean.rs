@@ -2,7 +2,7 @@
 //! unmerge scheduler matching Portage 3.0.83 `_calc_depclean` semantics.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use mortis_plan::{
@@ -10,17 +10,19 @@ use mortis_plan::{
     SCHEMA_VERSION,
 };
 use mortis_pms::{Cpn, Cpv, DepAtom, parse_dep_expr};
-use mortis_store::config::{PortageConfig, RepoUpdates, SetPluginExpander};
+use mortis_store::config::{PortageConfig, SetPluginExpander};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean_dynamic::apply_dynamic_deps;
+use crate::depclean_order::order_removals;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::provider::broot::is_cross_root;
 use crate::provider::exclude::FilterPattern;
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
 use crate::target::{VdbTargetResult, format_did_you_mean, resolve_vdb_target};
 use crate::updates::{
-    build_effective_vdb_index, effective_vdb_cpv_slot, rewrite_dep_atom, rewrite_dep_expr,
+    ScopedUpdates, build_effective_vdb_index, rewrite_dep_atom, rewrite_dep_expr,
     vdb_indices_for_effective_cpn,
 };
 
@@ -61,7 +63,7 @@ struct PendingAnyOf {
 
 pub(crate) struct DepcleanCtx<'a> {
     vdb: &'a VdbIndex,
-    updates: &'a RepoUpdates,
+    updates: ScopedUpdates,
     effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
     metas: Vec<VdbMeta>,
     provided_cpvs: Vec<Cpv>,
@@ -73,6 +75,7 @@ pub(crate) struct DepcleanCtx<'a> {
     pending_any_of: Vec<PendingAnyOf>,
     unsatisfied_deps: BTreeSet<(usize, DepClass, String)>,
     with_bdeps: bool,
+    cross_root: bool,
 }
 
 /// Computes a safe [`DepcleanPlan`] purely from `config` and `vdb` (no repo
@@ -110,6 +113,7 @@ pub(crate) fn compute_depclean(
 
     let target_atoms = parse_atom_list(
         config,
+        &ctx.updates,
         vdb,
         &req.targets,
         &mut set_cache,
@@ -138,6 +142,7 @@ pub(crate) fn compute_depclean(
                     set_name,
                     &mut visited,
                     &mut set_cache,
+                    true,
                     &mut expanded,
                 )
                 .map_err(|err| PlanError::Source(err.format_flat()))?;
@@ -151,7 +156,7 @@ pub(crate) fn compute_depclean(
                     .map_err(|err| PlanError::Source(err.format_flat()))?;
                 for (idx, pkg) in vdb.packages.iter().enumerate() {
                     let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-                    let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(&config.updates, pkg);
+                    let (eff_cpv, eff_slot) = ctx.updates.effective_vdb_cpv_slot(pkg);
                     if pat.matches_pkg(&pkg.cpv, Some(&pkg.slot), repo)
                         || pat.matches_pkg(&eff_cpv, Some(&eff_slot), repo)
                     {
@@ -220,12 +225,13 @@ pub(crate) fn compute_depclean(
         ctx.run_fixed_point(true, !allow_missing_deps, &mut warnings)?;
     }
 
-    let ordered_clean = order_removals(&ctx, &clean_set);
+    let (ordered_clean, removal_deps) = order_removals(&ctx, &clean_set);
     let remove: Vec<DepcleanEntry> = ordered_clean
         .into_iter()
-        .map(|idx| {
+        .zip(removal_deps)
+        .map(|(idx, entry_deps)| {
             let pkg = &vdb.packages[idx];
-            let (eff_cpv, _) = effective_vdb_cpv_slot(&config.updates, pkg);
+            let (eff_cpv, _) = ctx.updates.effective_vdb_cpv_slot(pkg);
             let mut protected_versions = Vec::new();
             let mut omitted_versions = Vec::new();
             for &sib in
@@ -252,7 +258,7 @@ pub(crate) fn compute_depclean(
                 omitted_versions,
                 size_bytes: pkg.size,
                 defined_phases: pkg.defined_phases.clone(),
-                deps: None,
+                deps: Some(entry_deps),
             }
         })
         .collect();
@@ -281,7 +287,7 @@ pub(crate) fn compute_depclean(
             let Ok(atom) = raw.parse::<DepAtom>() else {
                 continue;
             };
-            let rewritten = rewrite_dep_atom(&config.updates, &atom);
+            let rewritten = rewrite_dep_atom(ctx.updates.for_repo(atom.repo.as_deref()), &atom);
             let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             let hits = ctx.matching_vdb_indices(&g);
             if !hits.is_empty()
@@ -325,17 +331,19 @@ impl<'a> DepcleanCtx<'a> {
             .iter()
             .map(|p| build_vdb_meta(p, &profile_iuse_eff))
             .collect();
+        let updates = ScopedUpdates::from_config(config);
+        let global_updates = updates.for_repo(None);
         let provided_cpvs: Vec<Cpv> = config
             .package_provided
             .iter()
             .filter_map(|s| s.parse::<Cpv>().ok())
-            .map(|cpv| config.updates.rewrite_cpv(&cpv))
+            .map(|cpv| global_updates.rewrite_cpv(&cpv))
             .collect();
-        let effective_by_cpn = build_effective_vdb_index(&config.updates, vdb);
+        let effective_by_cpn = build_effective_vdb_index(&updates, vdb);
         let n = vdb.packages.len();
         Self {
             vdb,
-            updates: &config.updates,
+            updates,
             effective_by_cpn,
             metas,
             provided_cpvs,
@@ -347,7 +355,16 @@ impl<'a> DepcleanCtx<'a> {
             pending_any_of: Vec::new(),
             unsatisfied_deps: BTreeSet::new(),
             with_bdeps,
+            cross_root: is_cross_root(config),
         }
+    }
+
+    pub(crate) fn updates(&self) -> &ScopedUpdates {
+        &self.updates
+    }
+
+    pub(crate) fn include_host_bdeps(&self) -> bool {
+        self.with_bdeps && !self.cross_root
     }
 
     pub(crate) fn vdb_len(&self) -> usize {
@@ -366,9 +383,10 @@ impl<'a> DepcleanCtx<'a> {
     /// `@world_sets`, and `@selected` (skipping `@selected` atoms that match
     /// targeted packages when `deselect_targeted` is `true`).
     ///
-    /// When `strict_sets` is `true` (used by `depclean`), any failure to expand
-    /// a `@world_sets` entry (including plugin-backed sets) fails closed so
-    /// protected packages can never be unmerged.
+    /// When `strict_sets` is `true` (used by `depclean`, D-01), ANY unrecognized
+    /// or unparseable entry in `@system`, `@profile`, `@selected`, or
+    /// `@world_sets` (including plugin-returned invalid/wildcard atoms) fails
+    /// closed so protected packages can never be unmerged.
     pub(crate) fn seed_world_roots(
         &mut self,
         config: &PortageConfig,
@@ -379,17 +397,51 @@ impl<'a> DepcleanCtx<'a> {
     ) -> Result<(), PlanError> {
         let empty_use = BTreeSet::new();
         for raw in &config.sets.system {
-            if let Ok(atom) = raw.parse::<DepAtom>() {
-                let rewritten = rewrite_dep_atom(self.updates, &atom);
-                let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
-                self.protect_atom(&RevSource::System, &g);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.parse::<DepAtom>() {
+                Ok(atom) => {
+                    let rewritten =
+                        rewrite_dep_atom(self.updates.for_repo(atom.repo.as_deref()), &atom);
+                    let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
+                    self.protect_atom(&RevSource::System, &g);
+                }
+                Err(err) if strict_sets => {
+                    return Err(PlanError::Source(format!(
+                        "refusing depclean: invalid atom '{trimmed}' in @system: {err}"
+                    )));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "ignoring invalid atom '{trimmed}' in @system: {err}"
+                    ));
+                }
             }
         }
         for raw in &config.sets.profile {
-            if let Ok(atom) = raw.parse::<DepAtom>() {
-                let rewritten = rewrite_dep_atom(self.updates, &atom);
-                let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
-                self.protect_atom(&RevSource::Profile, &g);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.parse::<DepAtom>() {
+                Ok(atom) => {
+                    let rewritten =
+                        rewrite_dep_atom(self.updates.for_repo(atom.repo.as_deref()), &atom);
+                    let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
+                    self.protect_atom(&RevSource::Profile, &g);
+                }
+                Err(err) if strict_sets => {
+                    return Err(PlanError::Source(format!(
+                        "refusing depclean: invalid atom '{trimmed}' in @profile: {err}"
+                    )));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "ignoring invalid atom '{trimmed}' in @profile: {err}"
+                    ));
+                }
             }
         }
         for set_name in &config.sets.world_sets {
@@ -405,6 +457,7 @@ impl<'a> DepcleanCtx<'a> {
                 clean_name,
                 &mut visited,
                 set_cache,
+                strict_sets,
                 &mut expanded,
             ) {
                 Ok(()) => {
@@ -430,10 +483,25 @@ impl<'a> DepcleanCtx<'a> {
             }
         }
         for raw in selected_only_atoms(config) {
-            let Ok(atom) = raw.parse::<DepAtom>() else {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 continue;
+            }
+            let atom = match trimmed.parse::<DepAtom>() {
+                Ok(atom) => atom,
+                Err(err) if strict_sets => {
+                    return Err(PlanError::Source(format!(
+                        "refusing depclean: invalid atom '{trimmed}' in @selected: {err}"
+                    )));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "ignoring invalid atom '{trimmed}' in @selected: {err}"
+                    ));
+                    continue;
+                }
             };
-            let rewritten = rewrite_dep_atom(self.updates, &atom);
+            let rewritten = rewrite_dep_atom(self.updates.for_repo(atom.repo.as_deref()), &atom);
             let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             if deselect_targeted
                 && self
@@ -496,7 +564,7 @@ impl<'a> DepcleanCtx<'a> {
             .filter(|&i| {
                 let p = &self.vdb.packages[i];
                 let m = &self.metas[i];
-                let (cpv, slot) = effective_vdb_cpv_slot(self.updates, p);
+                let (cpv, slot) = self.updates.effective_vdb_cpv_slot(p);
                 atom.matches_full(
                     &cpv,
                     &slot,
@@ -655,6 +723,7 @@ impl<'a> DepcleanCtx<'a> {
     ) -> Result<(), PlanError> {
         let pkg = &self.vdb.packages[idx];
         let enabled = self.metas[idx].enabled.clone();
+        let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         let mut raws: Vec<(DepClass, &str)> = vec![
             (DepClass::Rdepend, &pkg.rdepend),
             (DepClass::Pdepend, &pkg.pdepend),
@@ -662,7 +731,10 @@ impl<'a> DepcleanCtx<'a> {
         ];
         if self.with_bdeps {
             raws.push((DepClass::Depend, &pkg.depend));
-            raws.push((DepClass::Bdepend, &pkg.bdepend));
+            // D-03: exclude host `BDEPEND` when depcleaning an alternate `ROOT != /`.
+            if !self.cross_root {
+                raws.push((DepClass::Bdepend, &pkg.bdepend));
+            }
         }
         for (class, raw) in raws {
             if raw.trim().is_empty() {
@@ -670,7 +742,7 @@ impl<'a> DepcleanCtx<'a> {
             }
             match parse_dep_expr(raw) {
                 Ok(mut parsed) => {
-                    rewrite_dep_expr(self.updates, &mut parsed);
+                    rewrite_dep_expr(self.updates.for_repo(pkg_repo), &mut parsed);
                     let grounded = ground_dep_expr(&parsed, &enabled);
                     let source = RevSource::Pkg { idx, class };
                     self.apply_grounded_exprs(&source, &grounded);
@@ -829,6 +901,7 @@ fn format_not_installed_warning(vdb: &VdbIndex, raw: &str) -> String {
 
 fn parse_atom_list(
     config: &PortageConfig,
+    updates: &ScopedUpdates,
     vdb: &VdbIndex,
     raws: &[String],
     set_cache: &mut SetExpansionCache<'_>,
@@ -850,6 +923,7 @@ fn parse_atom_list(
                 set_name,
                 &mut visited,
                 set_cache,
+                true,
                 &mut expanded,
             )
             .map_err(|err| PlanError::Source(err.format_flat()))?;
@@ -859,9 +933,10 @@ fn parse_atom_list(
             }
             continue;
         }
-        match resolve_vdb_target(vdb, &config.updates, trimmed, label) {
+        match resolve_vdb_target(vdb, updates, trimmed, label) {
             VdbTargetResult::Atom(atom) => {
-                out.push((trimmed.to_owned(), rewrite_dep_atom(&config.updates, &atom)))
+                let rewritten = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
+                out.push((trimmed.to_owned(), rewritten));
             }
             VdbTargetResult::NotInstalled { suggestion } => {
                 let msg = match suggestion {
@@ -876,125 +951,4 @@ fn parse_atom_list(
         }
     }
     Ok(out)
-}
-
-/// Topologically orders `clean_set` so dependents are unmerged BEFORE their
-/// dependencies (`u -> v` means `u` depends on `v`, so `u` is removed first).
-/// Cycles break in priority order `PDEPEND(0) -> DEPEND/BDEPEND(1) -> RDEPEND(2) -> IDEPEND(3)`.
-fn order_removals(ctx: &DepcleanCtx<'_>, clean_set: &HashSet<usize>) -> Vec<usize> {
-    if clean_set.is_empty() {
-        return Vec::new();
-    }
-    // Map (parent u, dep v) -> highest priority edge between u and v.
-    let mut edges: BTreeMap<(usize, usize), u8> = BTreeMap::new();
-    for &u in clean_set {
-        let pkg = &ctx.vdb.packages[u];
-        let enabled = &ctx.metas[u].enabled;
-        let classes: [(&str, u8); 5] = [
-            (&pkg.pdepend, 0),
-            (&pkg.depend, 1),
-            (&pkg.bdepend, 1),
-            (&pkg.rdepend, 2),
-            (&pkg.idepend, 3),
-        ];
-        for (raw, prio) in classes {
-            if raw.trim().is_empty() {
-                continue;
-            }
-            let Ok(mut parsed) = parse_dep_expr(raw) else {
-                continue;
-            };
-            rewrite_dep_expr(ctx.updates, &mut parsed);
-            let grounded = ground_dep_expr(&parsed, enabled);
-            collect_removal_edges(ctx, clean_set, u, prio, &grounded, &mut edges);
-        }
-    }
-
-    let mut remaining: BTreeSet<usize> = clean_set.iter().copied().collect();
-    let mut order = Vec::with_capacity(clean_set.len());
-
-    while !remaining.is_empty() {
-        let mut chosen_tier: Option<u8> = None;
-        let mut ready: Vec<usize> = Vec::new();
-        for tier in [None, Some(0u8), Some(1), Some(2), Some(3)] {
-            let mut in_deg: HashMap<usize, usize> =
-                remaining.iter().map(|&n| (n, 0usize)).collect();
-            for (&(u, v), &prio) in &edges {
-                if !remaining.contains(&u) || !remaining.contains(&v) {
-                    continue;
-                }
-                if tier.is_some_and(|drop_max| prio <= drop_max) {
-                    continue;
-                }
-                *in_deg.get_mut(&v).unwrap() += 1;
-            }
-            let roots: Vec<usize> = in_deg
-                .into_iter()
-                .filter_map(|(n, deg)| (deg == 0).then_some(n))
-                .collect();
-            if !roots.is_empty() {
-                chosen_tier = tier;
-                ready = roots;
-                break;
-            }
-        }
-
-        if chosen_tier.is_some() {
-            // Cycle-breaking tier: pop only one node (lowest full in-degree)
-            // to minimize broken edges (matching Portage `actions.py:1995`).
-            let mut full_in: HashMap<usize, usize> = ready.iter().map(|&n| (n, 0usize)).collect();
-            for &(u, v) in edges.keys() {
-                if remaining.contains(&u)
-                    && let Some(d) = full_in.get_mut(&v)
-                {
-                    *d += 1;
-                }
-            }
-            ready.sort_by(|&a, &b| {
-                full_in[&a]
-                    .cmp(&full_in[&b])
-                    .then_with(|| ctx.vdb.packages[a].cpv.cmp(&ctx.vdb.packages[b].cpv))
-            });
-            ready.truncate(1);
-        } else {
-            ready.sort_by(|&a, &b| ctx.vdb.packages[a].cpv.cmp(&ctx.vdb.packages[b].cpv));
-        }
-
-        for node in ready {
-            remaining.remove(&node);
-            order.push(node);
-        }
-    }
-
-    order
-}
-
-fn collect_removal_edges(
-    ctx: &DepcleanCtx<'_>,
-    clean_set: &HashSet<usize>,
-    u: usize,
-    prio: u8,
-    exprs: &[GroundedExpr],
-    edges: &mut BTreeMap<(usize, usize), u8>,
-) {
-    for expr in exprs {
-        match expr {
-            GroundedExpr::Atom(atom) => {
-                if atom.blocker.is_blocker() {
-                    continue;
-                }
-                for v in ctx.matching_vdb_indices(atom) {
-                    if v != u && clean_set.contains(&v) {
-                        edges
-                            .entry((u, v))
-                            .and_modify(|p| *p = (*p).max(prio))
-                            .or_insert(prio);
-                    }
-                }
-            }
-            GroundedExpr::AllOf(inner) | GroundedExpr::AnyOf(inner) => {
-                collect_removal_edges(ctx, clean_set, u, prio, inner, edges);
-            }
-        }
-    }
 }

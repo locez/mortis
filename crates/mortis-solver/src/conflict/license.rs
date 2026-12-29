@@ -100,6 +100,49 @@ pub(super) fn analyze_license_gaps(
     })
 }
 
+/// Verifies `pkg.license` under `enabled_use` when `extra_accepted` license
+/// names (e.g. from already-planned `ConfigChange::License` entries) are added
+/// to `evaluator`'s accepted license set (D-11).
+pub(super) fn check_license_with_extra(
+    evaluator: &UseEvaluator,
+    pkg: &PkgMeta<'_>,
+    enabled_use: &BTreeSet<String>,
+    extra_accepted: &BTreeSet<String>,
+) -> Result<(), Vec<String>> {
+    if pkg.license.trim().is_empty() {
+        return Ok(());
+    }
+    let Ok(expr) = parse_license(pkg.license) else {
+        return Err(vec![format!("invalid LICENSE: {}", pkg.license.trim())]);
+    };
+    let mut all_licenses = BTreeSet::new();
+    use_eval::collect_license_names(&expr, &mut all_licenses);
+    let mut accepted = evaluator.accepted_licenses_for(pkg, &all_licenses);
+    for tok in extra_accepted {
+        if let Some(grp) = tok.strip_prefix('@') {
+            accepted.extend(evaluator.expand_license_group(grp));
+        } else {
+            accepted.insert(tok.clone());
+        }
+    }
+    let empty_true = matches!(pkg.eapi.trim(), "0" | "1" | "2" | "3" | "4" | "5" | "6");
+    let empty_set = BTreeSet::new();
+    let res = eval_license_ast(
+        &expr,
+        empty_true,
+        enabled_use,
+        &accepted,
+        &empty_set,
+        &empty_set,
+        &empty_set,
+    );
+    if res.satisfied {
+        Ok(())
+    } else {
+        Err(res.needed)
+    }
+}
+
 fn eval_license_ast(
     expr: &DepExpr<String>,
     empty_groups_always_true: bool,
@@ -310,8 +353,18 @@ fn flatten_any_of_branches<'a>(items: &'a [DepExpr<String>], out: &mut Vec<&'a D
     }
 }
 
-/// Searches for a minimal 1- or 2-flag flip satisfying `REQUIRED_USE` while
+/// Maximum number of flag flips searched by clause-directed backtracking (D-16).
+const MAX_REQUIRED_USE_FLIPS: usize = 4;
+/// Hard cap on search states visited per `REQUIRED_USE` expression.
+const MAX_REQUIRED_USE_NODES: usize = 1024;
+
+/// Searches for a minimal set of flag flips satisfying `REQUIRED_USE` while
 /// leaving forced, masked, and `locked_flags` untouched.
+///
+/// D-16: uses bounded clause-directed iterative-deepening backtracking that
+/// branches only on mutable flags appearing inside currently-unsatisfied
+/// `RequiredUseExpr` clauses, avoiding the old 24/12 alphabetical truncation
+/// on large real-world `REQUIRED_USE` expressions (`python-single-r1`, `ffmpeg`, `boost`).
 pub(super) fn suggest_required_use_fix(
     eapi: &str,
     expr_raw: &str,
@@ -325,9 +378,9 @@ pub(super) fn suggest_required_use_fix(
         return Some(Vec::new());
     }
 
-    let mut flags = BTreeSet::new();
-    collect_required_use_flags(&parsed, &mut flags);
-    let mutable: Vec<String> = flags
+    let mut all_flags = BTreeSet::new();
+    collect_required_use_flags(&parsed, &mut all_flags);
+    let mutable: BTreeSet<String> = all_flags
         .into_iter()
         .filter(|f| {
             eff_use.iuse_effective.contains(f)
@@ -335,56 +388,260 @@ pub(super) fn suggest_required_use_fix(
                 && !eff_use.masked.contains(f)
                 && !locked_flags.contains(f)
         })
-        .take(24)
         .collect();
     if mutable.is_empty() {
         return None;
     }
 
-    let mut single_fixes: Vec<(bool, String)> = Vec::new();
-    for f in &mutable {
-        let was_on = current_enabled.contains(f);
-        let ok = parsed.evaluate(empty_true, &mut |name| {
-            if name == f {
-                !was_on
-            } else {
-                current_enabled.contains(name)
-            }
-        });
-        if ok {
-            let token = if was_on { format!("-{f}") } else { f.clone() };
-            single_fixes.push((was_on, token));
-        }
-    }
-    if let Some((_, best)) = single_fixes.into_iter().min() {
-        return Some(vec![best]);
-    }
+    let mut state = current_enabled.clone();
+    let mut flipped: BTreeSet<String> = BTreeSet::new();
+    let mut nodes_left = MAX_REQUIRED_USE_NODES;
 
-    if mutable.len() <= 12 {
-        for i in 0..mutable.len() {
-            for j in (i + 1)..mutable.len() {
-                let f1 = &mutable[i];
-                let f2 = &mutable[j];
-                let on1 = current_enabled.contains(f1);
-                let on2 = current_enabled.contains(f2);
-                let ok = parsed.evaluate(empty_true, &mut |name| {
-                    if name == f1 {
-                        !on1
-                    } else if name == f2 {
-                        !on2
+    for max_depth in 1..=MAX_REQUIRED_USE_FLIPS {
+        if nodes_left == 0 {
+            break;
+        }
+        let mut path = Vec::new();
+        if search_required_use(
+            &parsed,
+            empty_true,
+            &mutable,
+            &mut state,
+            &mut flipped,
+            max_depth,
+            &mut nodes_left,
+            &mut path,
+        ) {
+            let mut tokens: Vec<String> = path
+                .into_iter()
+                .map(|f| {
+                    if current_enabled.contains(&f) {
+                        format!("-{f}")
                     } else {
-                        current_enabled.contains(name)
+                        f
                     }
-                });
-                if ok {
-                    let t1 = if on1 { format!("-{f1}") } else { f1.clone() };
-                    let t2 = if on2 { format!("-{f2}") } else { f2.clone() };
-                    return Some(vec![t1, t2]);
-                }
-            }
+                })
+                .collect();
+            tokens.sort_by(|a, b| {
+                a.trim_start_matches('-')
+                    .cmp(b.trim_start_matches('-'))
+                    .then_with(|| a.cmp(b))
+            });
+            return Some(tokens);
         }
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_required_use(
+    expr: &RequiredUseExpr,
+    empty_true: bool,
+    mutable: &BTreeSet<String>,
+    state: &mut BTreeSet<String>,
+    flipped: &mut BTreeSet<String>,
+    depth_left: usize,
+    nodes_left: &mut usize,
+    path: &mut Vec<String>,
+) -> bool {
+    let mut cand_flags = BTreeSet::new();
+    let satisfied = find_unsatisfied_clause_flags(expr, empty_true, state, &mut cand_flags);
+    if satisfied {
+        return true;
+    }
+    if depth_left == 0 || *nodes_left == 0 {
+        return false;
+    }
+    *nodes_left = nodes_left.saturating_sub(1);
+
+    // Order candidate flags deterministically: prefer enabling off-flags over
+    // disabling on-flags, then alphabetical.
+    let mut choices: Vec<(bool, String)> = cand_flags
+        .into_iter()
+        .filter(|f| mutable.contains(f) && !flipped.contains(f))
+        .map(|f| (state.contains(&f), f))
+        .collect();
+    if choices.is_empty() {
+        return false;
+    }
+    choices.sort();
+
+    for (was_on, flag) in choices {
+        if *nodes_left == 0 {
+            break;
+        }
+        if was_on {
+            state.remove(&flag);
+        } else {
+            state.insert(flag.clone());
+        }
+        flipped.insert(flag.clone());
+        path.push(flag.clone());
+
+        if search_required_use(
+            expr,
+            empty_true,
+            mutable,
+            state,
+            flipped,
+            depth_left - 1,
+            nodes_left,
+            path,
+        ) {
+            return true;
+        }
+
+        path.pop();
+        flipped.remove(&flag);
+        if was_on {
+            state.insert(flag);
+        } else {
+            state.remove(&flag);
+        }
+    }
+    false
+}
+
+/// Evaluates `expr` against `state`. Returns `true` if satisfied; otherwise
+/// populates `out` with the flags appearing in the first unsatisfied clause
+/// that could flip its truth value.
+fn find_unsatisfied_clause_flags(
+    expr: &RequiredUseExpr,
+    empty_true: bool,
+    state: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    eval_unsatisfied_opt(expr, empty_true, state, out).unwrap_or(true)
+}
+
+fn eval_unsatisfied_opt(
+    expr: &RequiredUseExpr,
+    empty_true: bool,
+    state: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) -> Option<bool> {
+    match expr {
+        RequiredUseExpr::Flag { name, negated } => {
+            let ok = state.contains(name) != *negated;
+            if !ok {
+                out.insert(name.clone());
+            }
+            Some(ok)
+        }
+        RequiredUseExpr::AllOf(items) => {
+            let mut any_active = false;
+            for item in items {
+                let mut sub_flags = BTreeSet::new();
+                if let Some(ok) = eval_unsatisfied_opt(item, empty_true, state, &mut sub_flags) {
+                    any_active = true;
+                    if !ok {
+                        // Conjunctive clause failed: ANY valid assignment must
+                        // touch at least one flag in this failing conjunct.
+                        out.extend(sub_flags);
+                        return Some(false);
+                    }
+                }
+            }
+            any_active.then_some(true)
+        }
+        RequiredUseExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            if state.contains(flag) == *negated {
+                return None;
+            }
+            let mut any_active = false;
+            for item in body {
+                let mut sub_flags = BTreeSet::new();
+                if let Some(ok) = eval_unsatisfied_opt(item, empty_true, state, &mut sub_flags) {
+                    any_active = true;
+                    if !ok {
+                        // Either deactivate the guard flag or fix the failing body clause.
+                        out.insert(flag.clone());
+                        out.extend(sub_flags);
+                        return Some(false);
+                    }
+                }
+            }
+            any_active.then_some(true)
+        }
+        RequiredUseExpr::AnyOf(items) => {
+            let mut any_active = false;
+            let mut sub_flags = BTreeSet::new();
+            for item in items {
+                match eval_unsatisfied_opt(item, empty_true, state, &mut sub_flags) {
+                    Some(true) => return Some(true),
+                    Some(false) => any_active = true,
+                    None => collect_guard_flag(item, &mut sub_flags),
+                }
+            }
+            if !any_active && empty_true {
+                return Some(true);
+            }
+            out.extend(sub_flags);
+            Some(false)
+        }
+        RequiredUseExpr::ExactlyOneOf(items) => {
+            let mut any_active = false;
+            let mut true_items: Vec<&RequiredUseExpr> = Vec::new();
+            let mut false_flags = BTreeSet::new();
+            for item in items {
+                match eval_unsatisfied_opt(item, empty_true, state, &mut false_flags) {
+                    Some(true) => {
+                        any_active = true;
+                        true_items.push(item);
+                    }
+                    Some(false) => any_active = true,
+                    None => collect_guard_flag(item, &mut false_flags),
+                }
+            }
+            if !any_active {
+                if empty_true {
+                    return Some(true);
+                }
+                out.extend(false_flags);
+                return Some(false);
+            }
+            match true_items.len() {
+                1 => Some(true),
+                0 => {
+                    out.extend(false_flags);
+                    Some(false)
+                }
+                _ => {
+                    for ti in true_items {
+                        collect_required_use_flags(ti, out);
+                    }
+                    Some(false)
+                }
+            }
+        }
+        RequiredUseExpr::AtMostOneOf(items) => {
+            let mut true_items: Vec<&RequiredUseExpr> = Vec::new();
+            let mut dummy = BTreeSet::new();
+            for item in items {
+                if eval_unsatisfied_opt(item, empty_true, state, &mut dummy) == Some(true) {
+                    true_items.push(item);
+                }
+            }
+            if true_items.len() <= 1 {
+                Some(true)
+            } else {
+                for ti in true_items {
+                    collect_required_use_flags(ti, out);
+                }
+                Some(false)
+            }
+        }
+    }
+}
+
+fn collect_guard_flag(expr: &RequiredUseExpr, out: &mut BTreeSet<String>) {
+    if let RequiredUseExpr::UseCond { flag, .. } = expr {
+        out.insert(flag.clone());
+    }
 }
 
 fn collect_required_use_flags(expr: &RequiredUseExpr, out: &mut BTreeSet<String>) {

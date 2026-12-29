@@ -420,10 +420,29 @@ pub(crate) enum ExclusionTag {
         /// Unaccepted license names.
         missing: Vec<String>,
     },
+    /// Rejected by `ACCEPT_PROPERTIES` / `package.properties`.
+    Properties {
+        /// Unaccepted `PROPERTIES` tokens.
+        missing: Vec<String>,
+    },
+    /// Rejected by `ACCEPT_RESTRICT` / `package.accept_restrict`.
+    Restrict {
+        /// Unaccepted `RESTRICT` tokens.
+        missing: Vec<String>,
+    },
     /// Violated `REQUIRED_USE` under fixed effective USE.
     RequiredUse {
         /// Raw `REQUIRED_USE` expression.
         expr: String,
+    },
+    /// Cross-root `BDEPEND` or `IDEPEND` is not satisfied in host `BROOT` VDB.
+    BrootUnsatisfied {
+        /// Dependency class (`"BDEPEND"` or `"IDEPEND"`).
+        dep_class: &'static str,
+        /// Unsatisfied grounded expression.
+        expr: String,
+        /// Host `BROOT` path checked.
+        broot: String,
     },
     /// Binary package `CHOST` does not match host `ACCEPT_CHOSTS` / `CHOST`.
     ChostMismatch {
@@ -544,8 +563,24 @@ impl fmt::Display for ExclusionTag {
             Self::License { missing } => {
                 write!(f, "unaccepted license ({})", missing.join(", "))
             }
+            Self::Properties { missing } => {
+                write!(f, "unaccepted PROPERTIES ({})", missing.join(", "))
+            }
+            Self::Restrict { missing } => {
+                write!(f, "unaccepted RESTRICT ({})", missing.join(", "))
+            }
             Self::RequiredUse { expr } => {
                 write!(f, "REQUIRED_USE unsatisfied: {expr}")
+            }
+            Self::BrootUnsatisfied {
+                dep_class,
+                expr,
+                broot,
+            } => {
+                write!(
+                    f,
+                    "missing host BROOT ({broot}) {dep_class} requirement: {expr}"
+                )
             }
             Self::ChostMismatch { chost, accepted } => {
                 write!(
@@ -606,47 +641,10 @@ pub(crate) fn reinstall_for_flags(
     diff.into_iter().collect()
 }
 
-/// Evaluates USE-conditional token lists such as `RESTRICT` or `PROPERTIES`
-/// (e.g. `test? ( test ) !bindist? ( mirror )`) against `enabled`.
+/// Evaluates PMS `RESTRICT` or `PROPERTIES` expressions against `enabled`
+/// using the authoritative `mortis-store` parser (`eval_token_expr`).
 pub(crate) fn eval_token_expr(raw: &str, enabled: &BTreeSet<String>) -> BTreeSet<String> {
-    let tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
-    let mut pos = 0;
-    let mut out = BTreeSet::new();
-    eval_token_group(&tokens, &mut pos, enabled, true, &mut out);
-    out
-}
-
-fn eval_token_group(
-    tokens: &[&str],
-    pos: &mut usize,
-    enabled: &BTreeSet<String>,
-    active: bool,
-    out: &mut BTreeSet<String>,
-) {
-    while let Some(&tok) = tokens.get(*pos) {
-        *pos += 1;
-        match tok {
-            ")" => return,
-            "(" => eval_token_group(tokens, pos, enabled, active, out),
-            _ if tok.ends_with('?') => {
-                let cond_body = &tok[..tok.len() - 1];
-                let (neg, flag) = match cond_body.strip_prefix('!') {
-                    Some(f) => (true, f),
-                    None => (false, cond_body),
-                };
-                let holds = active && (enabled.contains(flag) != neg);
-                if tokens.get(*pos) == Some(&"(") {
-                    *pos += 1;
-                    eval_token_group(tokens, pos, enabled, holds, out);
-                }
-            }
-            _ => {
-                if active {
-                    out.insert(tok.to_owned());
-                }
-            }
-        }
-    }
+    mortis_store::use_eval::eval_token_expr(raw, enabled).unwrap_or_default()
 }
 
 /// Exact Portage `_changed_deps` comparison (`_emerge/depgraph.py`), evaluating

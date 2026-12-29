@@ -1,12 +1,102 @@
 //! Pure `profiles/updates` (`move` / `slotmove`) rewriting helpers shared across
 //! SAT resolution, `depclean`, `why`, `WorldMatcher`, sets, and hydration.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Slot, SlotDep};
-use mortis_store::config::{RepoUpdates, UpdateEntry};
+use mortis_store::config::{PortageConfig, RepoUpdates, UpdateEntry};
 use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
+
+static EMPTY_UPDATES: LazyLock<RepoUpdates> = LazyLock::new(RepoUpdates::default);
+
+/// Precomputed per-repository `profiles/updates` index (P-12) so hot solver,
+/// depclean, and query loops perform O(1) borrowed lookups without cloning
+/// `RepoUpdates` and without leaking unrelated overlays' moves across repos.
+#[derive(Debug, Clone)]
+pub(crate) struct ScopedUpdates {
+    global: RepoUpdates,
+    by_repo: HashMap<String, RepoUpdates>,
+    scoped_active: bool,
+}
+
+impl ScopedUpdates {
+    /// Builds a per-repo scoped updates table from `config`.
+    pub(crate) fn from_config(config: &PortageConfig) -> Self {
+        let scoped_active = !config.repo_updates.is_empty();
+        let mut by_repo: HashMap<String, RepoUpdates> = HashMap::new();
+        if scoped_active {
+            for rc in &config.repos {
+                let scoped = config.updates_for_repo(Some(&rc.name));
+                for alias in &rc.aliases {
+                    by_repo.insert(alias.clone(), scoped.clone());
+                }
+                by_repo.insert(rc.name.clone(), scoped);
+            }
+            for name in config.repo_updates.keys() {
+                by_repo
+                    .entry(name.clone())
+                    .or_insert_with(|| config.updates_for_repo(Some(name)));
+            }
+        }
+        Self {
+            global: config.updates.clone(),
+            by_repo,
+            scoped_active,
+        }
+    }
+
+    /// Returns `true` when neither global nor per-repo updates contain entries.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.global.is_empty() && self.by_repo.values().all(RepoUpdates::is_empty)
+    }
+
+    /// Returns updates scoped to `repo` (`[direct masters..., repo]`) when
+    /// per-repo updates are active, or `global` for unqualified/synthetic data.
+    pub(crate) fn for_repo(&self, repo: Option<&str>) -> &RepoUpdates {
+        let Some(name) = repo.filter(|r| !r.is_empty()) else {
+            return &self.global;
+        };
+        if !self.scoped_active {
+            return &self.global;
+        }
+        self.by_repo.get(name).unwrap_or(&EMPTY_UPDATES)
+    }
+
+    /// Returns the post-updates effective `(Cpv, Slot)` for an installed VDB package.
+    pub(crate) fn effective_vdb_cpv_slot(&self, vdb: &VdbPkg) -> (Cpv, Slot) {
+        let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+        effective_vdb_cpv_slot(self.for_repo(repo), vdb)
+    }
+
+    /// Returns the post-updates effective `(Cpv, Slot)` for a binary package.
+    pub(crate) fn effective_binpkg_cpv_slot(&self, pkg: &BinpkgEntry) -> (Cpv, Slot) {
+        let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+        effective_binpkg_cpv_slot(self.for_repo(repo), pkg)
+    }
+
+    /// Returns all known pre-move CPN aliases that map onto `target` under any
+    /// configured repository's `move` directives (for substring pre-filters in `why_all`).
+    pub(crate) fn reverse_move_aliases(&self, target: &Cpn) -> BTreeSet<Cpn> {
+        let mut out = BTreeSet::new();
+        out.insert(target.clone());
+        let scan = |u: &RepoUpdates, set: &mut BTreeSet<Cpn>| {
+            for entry in &u.entries {
+                if let UpdateEntry::Move { old, new } = entry
+                    && (new == target || u.rewrite_cpn(old) == *target)
+                {
+                    set.insert(old.clone());
+                }
+            }
+        };
+        scan(&self.global, &mut out);
+        for u in self.by_repo.values() {
+            scan(u, &mut out);
+        }
+        out
+    }
+}
 
 /// Applies chronological `move` and `slotmove` directives from `updates` to `atom`.
 pub(crate) fn rewrite_dep_atom(updates: &RepoUpdates, atom: &DepAtom) -> DepAtom {
@@ -133,7 +223,7 @@ pub(crate) fn effective_binpkg_cpv_slot(updates: &RepoUpdates, pkg: &BinpkgEntry
 /// Builds a `Cpn -> Vec<binpkg_idx>` map keyed by post-`updates` CPN when
 /// `updates` is non-empty; returns `None` when `updates` is empty.
 pub(crate) fn build_effective_binpkg_index(
-    updates: &RepoUpdates,
+    updates: &ScopedUpdates,
     binpkgs: &BinpkgIndex,
 ) -> Option<HashMap<Cpn, Vec<usize>>> {
     if updates.is_empty() {
@@ -141,7 +231,8 @@ pub(crate) fn build_effective_binpkg_index(
     }
     let mut map: HashMap<Cpn, Vec<usize>> = HashMap::with_capacity(binpkgs.by_cpn.len());
     for (idx, pkg) in binpkgs.packages.iter().enumerate() {
-        let eff_cpn = updates.rewrite_cpn(&pkg.cpn);
+        let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+        let eff_cpn = updates.for_repo(repo).rewrite_cpn(&pkg.cpn);
         map.entry(eff_cpn).or_default().push(idx);
     }
     Some(map)
@@ -162,7 +253,7 @@ pub(crate) fn binpkg_indices_for_effective_cpn<'a>(
 /// Builds a `Cpn -> Vec<vdb_idx>` map keyed by post-`updates` CPN when `updates`
 /// is non-empty; returns `None` when `updates` is empty (zero allocation fast path).
 pub(crate) fn build_effective_vdb_index(
-    updates: &RepoUpdates,
+    updates: &ScopedUpdates,
     vdb: &VdbIndex,
 ) -> Option<HashMap<Cpn, Vec<usize>>> {
     if updates.is_empty() {
@@ -170,7 +261,8 @@ pub(crate) fn build_effective_vdb_index(
     }
     let mut map: HashMap<Cpn, Vec<usize>> = HashMap::with_capacity(vdb.by_cpn.len());
     for (idx, pkg) in vdb.packages.iter().enumerate() {
-        let eff_cpn = updates.rewrite_cpn(&pkg.cpn);
+        let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+        let eff_cpn = updates.for_repo(repo).rewrite_cpn(&pkg.cpn);
         map.entry(eff_cpn).or_default().push(idx);
     }
     Some(map)
@@ -193,7 +285,7 @@ pub(crate) fn vdb_indices_for_effective_cpn<'a>(
 /// from creating ghost solvables or inconsistent slot lookups.
 pub(crate) fn canonical_vdb_idx(
     vdb: &VdbIndex,
-    updates: &RepoUpdates,
+    updates: &ScopedUpdates,
     effective_by_cpn: Option<&HashMap<Cpn, Vec<usize>>>,
     cpn: &Cpn,
     slot: &str,
@@ -206,7 +298,7 @@ pub(crate) fn canonical_vdb_idx(
             if updates.is_empty() {
                 p.slot.slot == slot
             } else {
-                updates.rewrite_slot(&p.cpv, &p.slot).slot == slot
+                updates.effective_vdb_cpv_slot(p).1.slot == slot
             }
         })
         .max_by(|&a, &b| {

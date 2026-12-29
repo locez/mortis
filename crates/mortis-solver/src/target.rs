@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 
 use mortis_plan::{ConflictReason, ConflictReport, PlanError};
 use mortis_pms::{Cpn, DepAtom};
-use mortis_store::config::{PortageConfig, RepoUpdates};
+use mortis_store::config::PortageConfig;
 use mortis_store::fuzzy::{suggest, suggest_cpns};
 use mortis_store::vdb::VdbIndex;
 
 use crate::provider::SolverData;
-use crate::updates::effective_vdb_cpv_slot;
+use crate::updates::ScopedUpdates;
 
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_DESC_CHARS: usize = 96;
@@ -112,6 +112,7 @@ pub(crate) fn resolve_solver_target<'a>(
         return Ok(atom);
     }
 
+    let updates = ScopedUpdates::from_config(&data.config);
     let mut all_cpns: Vec<&Cpn> = known_cpns.into_iter().collect();
     for cpn in data.repos.uncached_by_cpn.keys() {
         all_cpns.push(cpn);
@@ -130,7 +131,7 @@ pub(crate) fn resolve_solver_target<'a>(
         if matches.len() > 1 && (template.slot.is_some() || template.repo.is_some()) {
             let narrowed: BTreeSet<Cpn> = matches
                 .iter()
-                .filter(|cpn| solver_cpn_matches_qualifiers(data, cpn, &template))
+                .filter(|cpn| solver_cpn_matches_qualifiers(data, &updates, cpn, &template))
                 .cloned()
                 .collect();
             if !narrowed.is_empty() {
@@ -154,7 +155,9 @@ pub(crate) fn resolve_solver_target<'a>(
                     hints,
                 })
             }
-            _ => Err(format_ambiguous_solver(trimmed, &matches, &template, data)),
+            _ => Err(format_ambiguous_solver(
+                trimmed, &matches, &template, data, &updates,
+            )),
         };
     }
 
@@ -181,7 +184,7 @@ pub(crate) fn resolve_solver_target<'a>(
 /// `profiles/updates` moves and slotmoves.
 pub(crate) fn resolve_vdb_target(
     vdb: &VdbIndex,
-    updates: &RepoUpdates,
+    updates: &ScopedUpdates,
     raw: &str,
     label: &str,
 ) -> VdbTargetResult {
@@ -193,9 +196,12 @@ pub(crate) fn resolve_vdb_target(
     let eff_cpns: BTreeSet<Cpn> = if updates.is_empty() {
         vdb.by_cpn.keys().cloned().collect()
     } else {
-        vdb.by_cpn
-            .keys()
-            .flat_map(|cpn| [cpn.clone(), updates.rewrite_cpn(cpn)])
+        vdb.packages
+            .iter()
+            .flat_map(|p| {
+                let (eff_cpv, _) = updates.effective_vdb_cpv_slot(p);
+                [p.cpn.clone(), eff_cpv.cpn()]
+            })
             .collect()
     };
 
@@ -298,7 +304,12 @@ pub(crate) fn format_set_did_you_mean(config: &PortageConfig, query: &str) -> Op
     Some(format!("did you mean: {}?", list.join(", ")))
 }
 
-fn solver_cpn_matches_qualifiers(data: &SolverData, cpn: &Cpn, template: &DepAtom) -> bool {
+fn solver_cpn_matches_qualifiers(
+    data: &SolverData,
+    updates: &ScopedUpdates,
+    cpn: &Cpn,
+    template: &DepAtom,
+) -> bool {
     let repo_ok = data
         .repos
         .get(cpn)
@@ -306,14 +317,23 @@ fn solver_cpn_matches_qualifiers(data: &SolverData, cpn: &Cpn, template: &DepAto
     if repo_ok {
         return true;
     }
-    let bin_ok = data.binpkgs.get(cpn).any(|p| {
-        template.matches_slot(&p.slot)
-            && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
-    });
+    let bin_ok = if updates.is_empty() {
+        data.binpkgs.get(cpn).any(|p| {
+            template.matches_slot(&p.slot)
+                && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
+        })
+    } else {
+        data.binpkgs.packages.iter().any(|p| {
+            let (eff_cpv, eff_slot) = updates.effective_binpkg_cpv_slot(p);
+            (p.cpn == *cpn || eff_cpv.cpn() == *cpn)
+                && (template.matches_slot(&p.slot) || template.matches_slot(&eff_slot))
+                && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
+        })
+    };
     if bin_ok {
         return true;
     }
-    if vdb_cpn_matches_qualifiers(&data.vdb, &data.config.updates, cpn, template) {
+    if vdb_cpn_matches_qualifiers(&data.vdb, updates, cpn, template) {
         return true;
     }
     if template.slot.is_none()
@@ -327,7 +347,7 @@ fn solver_cpn_matches_qualifiers(data: &SolverData, cpn: &Cpn, template: &DepAto
 
 fn vdb_cpn_matches_qualifiers(
     vdb: &VdbIndex,
-    updates: &RepoUpdates,
+    updates: &ScopedUpdates,
     cpn: &Cpn,
     template: &DepAtom,
 ) -> bool {
@@ -338,7 +358,7 @@ fn vdb_cpn_matches_qualifiers(
         });
     }
     vdb.packages.iter().any(|p| {
-        let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, p);
+        let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(p);
         (p.cpn == *cpn || eff_cpv.cpn() == *cpn)
             && (template.matches_slot(&p.slot) || template.matches_slot(&eff_slot))
             && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
@@ -350,11 +370,12 @@ fn format_ambiguous_solver(
     matches: &BTreeSet<Cpn>,
     template: &DepAtom,
     data: &SolverData,
+    updates: &ScopedUpdates,
 ) -> TargetError {
     let mut lines = Vec::with_capacity(matches.len());
     for cpn in matches {
         let installed = data.vdb.by_cpn.contains_key(cpn);
-        let desc = best_solver_description(data, cpn);
+        let desc = best_solver_description(data, updates, cpn);
         lines.push(format_candidate_line(cpn, installed, desc.as_deref()));
     }
     let first = matches.iter().next().unwrap();
@@ -377,7 +398,7 @@ fn format_ambiguous_vdb(
     matches: &BTreeSet<Cpn>,
     template: &DepAtom,
     vdb: &VdbIndex,
-    updates: &RepoUpdates,
+    updates: &ScopedUpdates,
 ) -> TargetError {
     let mut lines = Vec::with_capacity(matches.len());
     for cpn in matches {
@@ -404,17 +425,21 @@ fn with_cpn(template: &DepAtom, cpn: &Cpn) -> DepAtom {
     atom
 }
 
-fn best_solver_description(data: &SolverData, cpn: &Cpn) -> Option<String> {
+fn best_solver_description(
+    data: &SolverData,
+    updates: &ScopedUpdates,
+    cpn: &Cpn,
+) -> Option<String> {
     let repo_desc = data
         .repos
         .get(cpn)
         .filter(|p| !p.description.trim().is_empty())
         .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
         .map(|p| one_line_desc(&p.description));
-    repo_desc.or_else(|| best_vdb_description(&data.vdb, &data.config.updates, cpn))
+    repo_desc.or_else(|| best_vdb_description(&data.vdb, updates, cpn))
 }
 
-fn best_vdb_description(vdb: &VdbIndex, updates: &RepoUpdates, cpn: &Cpn) -> Option<String> {
+fn best_vdb_description(vdb: &VdbIndex, updates: &ScopedUpdates, cpn: &Cpn) -> Option<String> {
     if updates.is_empty() {
         return vdb
             .get(cpn)
@@ -425,7 +450,7 @@ fn best_vdb_description(vdb: &VdbIndex, updates: &RepoUpdates, cpn: &Cpn) -> Opt
     vdb.packages
         .iter()
         .filter(|p| {
-            (p.cpn == *cpn || updates.rewrite_cpn(&p.cpn) == *cpn)
+            (p.cpn == *cpn || updates.effective_vdb_cpv_slot(p).0.cpn() == *cpn)
                 && !p.description.trim().is_empty()
         })
         .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))

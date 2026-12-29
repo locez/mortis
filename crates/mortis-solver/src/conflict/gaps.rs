@@ -432,6 +432,9 @@ pub(super) fn inspect_repo_pkg_gaps(
             Some(
                 ExclusionTag::CliExclude { .. }
                     | ExclusionTag::BinpkgExcluded { .. }
+                    | ExclusionTag::Properties { .. }
+                    | ExclusionTag::Restrict { .. }
+                    | ExclusionTag::BrootUnsatisfied { .. }
                     | ExclusionTag::InvalidMetadata { .. }
                     | ExclusionTag::UsepkgOnly
                     | ExclusionTag::ForceRebuild { .. }
@@ -550,7 +553,7 @@ pub(super) fn inspect_repo_pkg_gaps(
         }
     }
 
-    // 4. Check LICENSE under post_enabled.
+    // 4. Check LICENSE, PROPERTIES, and RESTRICT under post_enabled.
     let (has_lic, withheld_license, unfixable_lic) = collect_license_gap(
         provider,
         &pkg_meta,
@@ -561,6 +564,26 @@ pub(super) fn inspect_repo_pkg_gaps(
     );
     has_visibility_gap |= has_lic;
     unfixable_conj |= unfixable_lic;
+    if let Err(prop) = provider
+        .evaluator()
+        .check_properties(&pkg_meta, &post_enabled)
+    {
+        unfixable_conj = true;
+        plan.extra_hints.push(format!(
+            "Accept PROPERTIES [{}] for {atom_cpv} in /etc/portage/package.properties or ACCEPT_PROPERTIES",
+            prop.missing_properties.join(", ")
+        ));
+    }
+    if let Err(rest) = provider
+        .evaluator()
+        .check_restrict(&pkg_meta, &post_enabled)
+    {
+        unfixable_conj = true;
+        plan.extra_hints.push(format!(
+            "Accept RESTRICT [{}] for {atom_cpv} in /etc/portage/package.accept_restrict or ACCEPT_RESTRICT",
+            rest.missing_restrict.join(", ")
+        ));
+    }
 
     // 5. Emit merged USE-dep + REQUIRED_USE flags on the candidate.
     if !use_dep_flips.is_empty() || !ru_flips.is_empty() {
@@ -634,6 +657,9 @@ pub(super) fn inspect_binpkg_gaps(
                 | ExclusionTag::ChostMismatch { .. }
                 | ExclusionTag::BinpkgUseMismatch { .. }
                 | ExclusionTag::BinpkgChangedDeps
+                | ExclusionTag::Properties { .. }
+                | ExclusionTag::Restrict { .. }
+                | ExclusionTag::BrootUnsatisfied { .. }
                 | ExclusionTag::InvalidMetadata { .. }
         )
     ) {
@@ -649,24 +675,27 @@ pub(super) fn inspect_binpkg_gaps(
     if provider.should_check_binpkg_use() && cm.binpkg_use_mismatch > 0 {
         return FixResult::unfixable_conj();
     }
+    let (eff_cpv, eff_slot) = provider.updates().effective_binpkg_cpv_slot(pkg);
     if provider.binpkg_changed_deps_enabled() {
         let live_ebuild = data
             .repos
             .find(
-                &pkg.cpv,
+                &eff_cpv,
                 (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
             )
-            .or_else(|| data.repos.find(&pkg.cpv, None));
+            .or_else(|| data.repos.find(&eff_cpv, None));
         if live_ebuild.is_some_and(|eb| provider.binpkg_deps_differ(pkg, eb, &cm.eff_use.enabled)) {
             return FixResult::unfixable_conj();
         }
     }
 
-    let pkg_meta = PkgMeta::from(pkg);
-    let atom_cpv = format!("={}", pkg.cpv);
+    let mut pkg_meta = PkgMeta::from(pkg);
+    pkg_meta.cpv = &eff_cpv;
+    pkg_meta.slot = &eff_slot;
+    let atom_cpv = format!("={eff_cpv}");
     let mut plan = FixPlan {
         selected_candidate_rank: Some(CandidateSortKey {
-            version: pkg.cpv.version.clone(),
+            version: eff_cpv.version.clone(),
             repo_priority: cm.repo_priority,
             repo: pkg.repo.clone(),
         }),

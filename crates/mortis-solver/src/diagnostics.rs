@@ -20,7 +20,7 @@ use crate::intern::SolvableEntry;
 use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
-use crate::updates::{effective_binpkg_cpv_slot, rewrite_dep_atom};
+use crate::updates::{ScopedUpdates, rewrite_dep_atom, rewrite_dep_expr};
 
 const MAX_CANDIDATE_DETAILS: usize = 5;
 
@@ -31,6 +31,10 @@ pub(crate) struct WorldMatcher {
     system_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
     profile_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
     world_sets_by_cpn: HashMap<Cpn, Vec<(String, DepAtom)>>,
+    /// `@world_sets` entries that failed to expand (e.g. plugin failure): used
+    /// to fail closed when a blocker attempts to auto-uninstall an installed
+    /// package (D-02).
+    world_set_errors: Vec<(String, String)>,
     selected_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
     explicit_by_cpn: HashMap<Cpn, Vec<DepAtom>>,
     oneshot: bool,
@@ -38,15 +42,21 @@ pub(crate) struct WorldMatcher {
 
 impl WorldMatcher {
     /// Builds a matcher from loaded Portage sets (`@system`, `@profile`,
-    /// `@world_sets`, `@selected`). Explicit CLI targets are added via
-    /// [`Self::push_explicit`] once resolved.
-    pub(crate) fn from_config(config: &PortageConfig, vdb: &VdbIndex, oneshot: bool) -> Self {
+    /// `@world_sets`, `@selected`), sharing `set_cache` with `Engine`'s active
+    /// `set_expander` so plugin-backed `@world_sets` are expanded once and
+    /// plugin errors fail closed on blocker uninstall checks (D-02).
+    pub(crate) fn from_config(
+        config: &PortageConfig,
+        updates: &ScopedUpdates,
+        vdb: &VdbIndex,
+        oneshot: bool,
+        set_cache: &mut SetExpansionCache<'_>,
+    ) -> Self {
         let sets = &config.sets;
-        let updates = &config.updates;
         let mut system_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in &sets.system {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let atom = rewrite_dep_atom(updates, &atom);
+                let atom = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
                 system_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -56,7 +66,7 @@ impl WorldMatcher {
         let mut profile_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in &sets.profile {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let atom = rewrite_dep_atom(updates, &atom);
+                let atom = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
                 profile_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -64,26 +74,34 @@ impl WorldMatcher {
             }
         }
         let mut world_sets_by_cpn: HashMap<Cpn, Vec<(String, DepAtom)>> = HashMap::new();
+        let mut world_set_errors: Vec<(String, String)> = Vec::new();
         if !sets.world_sets.is_empty() {
-            let mut native_cache = SetExpansionCache::native_only();
             for set_name in &sets.world_sets {
+                let clean_name = set_name.trim().trim_start_matches('@');
+                if clean_name.is_empty() {
+                    continue;
+                }
                 let mut visited = HashSet::new();
                 let mut expanded = ExpandedSet::default();
-                if expand_set(
+                match expand_set(
                     config,
                     vdb,
-                    set_name,
+                    clean_name,
                     &mut visited,
-                    &mut native_cache,
+                    set_cache,
+                    false,
                     &mut expanded,
-                )
-                .is_ok()
-                {
-                    for atom in expanded.atoms {
-                        world_sets_by_cpn
-                            .entry(atom.cpn.clone())
-                            .or_default()
-                            .push((set_name.clone(), atom));
+                ) {
+                    Ok(()) => {
+                        for atom in expanded.atoms {
+                            world_sets_by_cpn
+                                .entry(atom.cpn.clone())
+                                .or_default()
+                                .push((clean_name.to_owned(), atom));
+                        }
+                    }
+                    Err(err) => {
+                        world_set_errors.push((clean_name.to_owned(), err.format_flat()));
                     }
                 }
             }
@@ -91,7 +109,7 @@ impl WorldMatcher {
         let mut selected_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in selected_only_atoms(config) {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let atom = rewrite_dep_atom(updates, &atom);
+                let atom = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
                 selected_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -102,6 +120,7 @@ impl WorldMatcher {
             system_by_cpn,
             profile_by_cpn,
             world_sets_by_cpn,
+            world_set_errors,
             selected_by_cpn,
             explicit_by_cpn: HashMap::new(),
             oneshot,
@@ -125,7 +144,8 @@ impl WorldMatcher {
 
     /// Returns the owning protected set label (`@system`, `@profile`,
     /// `@<world_set> (@world)`, or `@selected (@world)`) if `(cpv, slot, repo)`
-    /// is protected against blocker-induced auto-uninstall.
+    /// is protected against blocker-induced auto-uninstall, or fails closed if
+    /// any `@world_sets` entry failed to expand (D-02).
     pub(crate) fn protected_set_label(
         &self,
         cpv: &Cpv,
@@ -141,6 +161,24 @@ impl WorldMatcher {
     /// exact atom (e.g. unslotted `@world` `sys-devel/gcc` satisfied by `gcc:14`
     /// or `gcc:15` while `gcc:13` is soft-blocked).
     pub(crate) fn protected_set_label_unless_superseded<'a>(
+        &self,
+        cpv: &Cpv,
+        slot: &Slot,
+        repo: Option<&str>,
+        others: impl IntoIterator<Item = (&'a Cpv, &'a Slot, Option<&'a str>)> + Clone,
+    ) -> Option<String> {
+        if let Some(label) = self.known_protected_set_label(cpv, slot, repo, others) {
+            return Some(label);
+        }
+        if let Some((set_name, err)) = self.world_set_errors.first() {
+            return Some(format!(
+                "unverified @world_sets entry '@{set_name}' ({err})"
+            ));
+        }
+        None
+    }
+
+    fn known_protected_set_label<'a>(
         &self,
         cpv: &Cpv,
         slot: &Slot,
@@ -189,7 +227,10 @@ impl WorldMatcher {
     /// Returns `true` if `(cpv, slot, repo)` belongs to `@world` or (when
     /// `!oneshot`) matches an explicit CLI target.
     pub(crate) fn is_in_world(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
-        if self.protected_set_label(cpv, slot, repo).is_some() {
+        if self
+            .known_protected_set_label(cpv, slot, repo, std::iter::empty())
+            .is_some()
+        {
             return true;
         }
         !self.oneshot
@@ -214,7 +255,7 @@ pub(crate) fn compute_keyword_tag(
         }
         SolvableEntry::Binpkg { binpkg_idx, .. } => {
             let pkg = &data.binpkgs.packages[binpkg_idx];
-            let (eff_cpv, eff_slot) = effective_binpkg_cpv_slot(&data.config.updates, pkg);
+            let (eff_cpv, eff_slot) = provider.updates().effective_binpkg_cpv_slot(pkg);
             if pkg.keywords.is_empty()
                 && let Some(eb) = data
                     .repos
@@ -436,9 +477,10 @@ fn diagnose_skipped_candidate(
         if raw.trim().is_empty() {
             continue;
         }
-        let Ok(expr) = parse_dep_expr(raw) else {
+        let Ok(mut expr) = parse_dep_expr(raw) else {
             continue;
         };
+        rewrite_dep_expr(provider.updates().for_repo(Some(&cand_pkg.repo)), &mut expr);
         let grounded = ground_dep_expr(&expr, &cand_meta.eff_use.enabled);
         for item in &grounded {
             if let Some(diag) = inspect_grounded_expr(
@@ -620,7 +662,11 @@ fn inspect_single_atom(
                 if raw.trim().is_empty() {
                     continue;
                 }
-                if let Ok(sub_expr) = parse_dep_expr(raw) {
+                if let Ok(mut sub_expr) = parse_dep_expr(raw) {
+                    rewrite_dep_expr(
+                        provider.updates().for_repo(Some(&dep_pkg.repo)),
+                        &mut sub_expr,
+                    );
                     let sub_g = ground_dep_expr(&sub_expr, &dep_meta.eff_use.enabled);
                     let mut sub_blk = None;
                     let mut sub_conf = None;
@@ -799,9 +845,11 @@ fn diagnose_reverse_constraints(
         if owner.cpv.cpn() == cand_cpn && owner.slot.slot == cand_meta.slot.slot {
             continue;
         }
-        let Some(vdb) = data.vdb.find(&owner.cpv) else {
+        let Some(vdb_idx) = provider.canonical_vdb_idx_for_slot(&owner.cpv.cpn(), &owner.slot.slot)
+        else {
             continue;
         };
+        let vdb = &data.vdb.packages[vdb_idx];
         let owner_label = vdb.cpv.to_string();
         let live_sub = provider.dynamic_vdb_deps(vdb);
         let (rdepend, idepend, pdepend) = match &live_sub {
@@ -816,13 +864,16 @@ fn diagnose_reverse_constraints(
                 vdb.pdepend.as_str(),
             ),
         };
+        let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+        let vdb_updates = provider.updates().for_repo(vdb_repo);
         for raw in [rdepend, idepend, pdepend] {
-            if !raw.contains(&cand_cpn.package) {
+            if vdb_updates.is_empty() && !raw.contains(&cand_cpn.package) {
                 continue;
             }
-            let Ok(expr) = parse_dep_expr(raw) else {
+            let Ok(mut expr) = parse_dep_expr(raw) else {
                 continue;
             };
+            rewrite_dep_expr(vdb_updates, &mut expr);
             let grounded = ground_dep_expr(&expr, &owner.eff_use.enabled);
             collect_vdb_reverse_constraints(
                 &grounded,
@@ -921,7 +972,12 @@ fn format_short_exclusion(tag: &ExclusionTag, arch: Option<&str>) -> String {
         }
         ExclusionTag::Masked { atom } => format!("package.mask ({atom})"),
         ExclusionTag::License { missing } => format!("{} license", missing.join(", ")),
+        ExclusionTag::Properties { missing } => format!("PROPERTIES ({})", missing.join(", ")),
+        ExclusionTag::Restrict { missing } => format!("RESTRICT ({})", missing.join(", ")),
         ExclusionTag::RequiredUse { expr } => format!("REQUIRED_USE ({expr})"),
+        ExclusionTag::BrootUnsatisfied {
+            dep_class, expr, ..
+        } => format!("missing BROOT {dep_class} ({expr})"),
         ExclusionTag::BinpkgUseMismatch { flags } => {
             format!("binpkg USE mismatch ({})", flags.join(", "))
         }

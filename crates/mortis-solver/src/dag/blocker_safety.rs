@@ -14,7 +14,7 @@ use super::{ActionNode, vdb_effective_iuse};
 use crate::intern::SolvableEntry;
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider};
-use crate::updates::{effective_vdb_cpv_slot, rewrite_dep_expr};
+use crate::updates::rewrite_dep_expr;
 
 /// Defense-in-depth safety gate before emitting `ActionKind::Uninstall` for an
 /// unreplaced installed VDB package:
@@ -32,9 +32,8 @@ pub(super) fn validate_blocker_uninstall(
     uninstall_by_vdb: &HashMap<usize, usize>,
 ) -> Result<(), Box<ConflictReport>> {
     let data = provider.data();
-    let updates = &data.config.updates;
     let vdb = &data.vdb.packages[vdb_idx];
-    let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, vdb);
+    let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(vdb);
     let eff_cpn = eff_cpv.cpn();
 
     let mut survivors: Vec<(Cpv, Slot, Option<String>)> = Vec::new();
@@ -52,7 +51,7 @@ pub(super) fn validate_blocker_uninstall(
             continue;
         }
         let other = &data.vdb.packages[other_vi];
-        let (ocpv, oslot) = effective_vdb_cpv_slot(updates, other);
+        let (ocpv, oslot) = provider.updates().effective_vdb_cpv_slot(other);
         if oslot.slot == eff_slot.slot
             || solved_by_slot.contains_key(&(ocpv.cpn(), oslot.slot.clone()))
         {
@@ -129,18 +128,17 @@ pub(super) fn verify_no_kept_vdb_broken(
     uninstall_causes: &HashMap<usize, (String, GroundedAtom)>,
 ) -> Result<(), Box<ConflictReport>> {
     let data = provider.data();
-    let updates = &data.config.updates;
     let uninstalled_pkgs: Vec<(usize, String, &str)> = uninstall_by_vdb
         .keys()
         .map(|&vi| {
             let p = &data.vdb.packages[vi];
-            let (eff_cpv, _) = effective_vdb_cpv_slot(updates, p);
+            let (eff_cpv, _) = provider.updates().effective_vdb_cpv_slot(p);
             (vi, eff_cpv.package, p.cpn.package.as_str())
         })
         .collect();
 
     for (kept_idx, kept) in data.vdb.packages.iter().enumerate() {
-        let (eff_kept_cpv, eff_kept_slot) = effective_vdb_cpv_slot(updates, kept);
+        let (eff_kept_cpv, eff_kept_slot) = provider.updates().effective_vdb_cpv_slot(kept);
         if uninstall_by_vdb.contains_key(&kept_idx)
             || slot_to_node.contains_key(&(eff_kept_cpv.cpn(), eff_kept_slot.slot))
         {
@@ -159,11 +157,14 @@ pub(super) fn verify_no_kept_vdb_broken(
                 kept.pdepend.as_str(),
             ),
         };
-        let mentions_any = uninstalled_pkgs.iter().any(|(_, eff_pkg, raw_pkg)| {
-            [rdepend, idepend, pdepend]
-                .iter()
-                .any(|raw| raw.contains(eff_pkg.as_str()) || raw.contains(raw_pkg))
-        });
+        let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
+        let kept_updates = provider.updates().for_repo(kept_repo);
+        let mentions_any = !kept_updates.is_empty()
+            || uninstalled_pkgs.iter().any(|(_, eff_pkg, raw_pkg)| {
+                [rdepend, idepend, pdepend]
+                    .iter()
+                    .any(|raw| raw.contains(eff_pkg.as_str()) || raw.contains(raw_pkg))
+            });
         if !mentions_any {
             continue;
         }
@@ -181,7 +182,7 @@ pub(super) fn verify_no_kept_vdb_broken(
             let Ok(mut expr) = parse_dep_expr(raw) else {
                 continue;
             };
-            rewrite_dep_expr(updates, &mut expr);
+            rewrite_dep_expr(kept_updates, &mut expr);
             let grounded = ground_dep_expr(&expr, &enabled);
             for g in &grounded {
                 if expr_needs_uninstalled_vdb(
@@ -265,14 +266,13 @@ fn expr_satisfied_post_plan(
                 return true;
             }
             let data = provider.data();
-            let updates = &data.config.updates;
             let idxs = provider.vdb_indices_for_cpn(&atom.cpn);
             idxs.iter().any(|&vi| {
                 if excluded_vdb.is_some_and(|ex| ex.contains_key(&vi)) {
                     return false;
                 }
                 let v = &data.vdb.packages[vi];
-                let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, v);
+                let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(v);
                 if slot_to_node.contains_key(&(eff_cpv.cpn(), eff_slot.slot.clone())) {
                     return false;
                 }
@@ -306,7 +306,6 @@ fn find_uninstalled_vdb_in_expr(
                 return None;
             }
             let data = provider.data();
-            let updates = &data.config.updates;
             provider
                 .vdb_indices_for_cpn(&atom.cpn)
                 .iter()
@@ -316,7 +315,7 @@ fn find_uninstalled_vdb_in_expr(
                         return false;
                     }
                     let v = &data.vdb.packages[vi];
-                    let (eff_cpv, eff_slot) = effective_vdb_cpv_slot(updates, v);
+                    let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(v);
                     let eff_iuse = vdb_effective_iuse(provider, v);
                     atom.matches_full(
                         &eff_cpv,

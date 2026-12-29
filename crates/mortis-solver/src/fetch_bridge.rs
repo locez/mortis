@@ -5,6 +5,7 @@
 //! Manifest digest verification via Cordis [`EffectPlan`], and remote GPKG
 //! paths/mtimes/digests/[`SignaturePolicy`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -26,6 +27,7 @@ use crate::dag::OrderedPlan;
 use crate::intern::SolvableEntry;
 use crate::model::eval_token_expr;
 use crate::provider::SolverData;
+use crate::updates::ScopedUpdates;
 
 type ManifestDistMap = BTreeMap<String, (u64, Digests)>;
 type ManifestCache = HashMap<(String, Cpn), ManifestDistMap>;
@@ -95,6 +97,7 @@ pub(crate) fn collect_src_uri_filenames(
 #[derive(Debug)]
 pub struct FetchPlanner<'a> {
     data: &'a SolverData,
+    updates: ScopedUpdates,
     evaluator: UseEvaluator,
     repo_locations: HashMap<&'a str, &'a Path>,
     manifest_cache: ManifestCache,
@@ -104,6 +107,7 @@ impl<'a> FetchPlanner<'a> {
     /// Creates a planner backed by `data` with a shared `Manifest` cache and
     /// pre-indexed [`UseEvaluator`].
     pub fn new(data: &'a SolverData) -> Self {
+        let updates = ScopedUpdates::from_config(&data.config);
         let evaluator = UseEvaluator::new(&data.config);
         let repo_locations = data
             .config
@@ -113,6 +117,7 @@ impl<'a> FetchPlanner<'a> {
             .collect();
         Self {
             data,
+            updates,
             evaluator,
             repo_locations,
             manifest_cache: HashMap::new(),
@@ -206,12 +211,13 @@ impl<'a> FetchPlanner<'a> {
                 let cpv: Cpv = action.cpv.parse().map_err(|e| {
                     PlanError::Source(format!("invalid CPV '{}' in plan: {e}", action.cpv))
                 })?;
-                let pkg = find_binpkg_for_action(self.data, &cpv, action).ok_or_else(|| {
-                    PlanError::Source(format!(
-                        "binary package {} not found in loaded binpkg index",
-                        action.cpv
-                    ))
-                })?;
+                let pkg = find_binpkg_for_action(self.data, &self.updates, &cpv, action)
+                    .ok_or_else(|| {
+                        PlanError::Source(format!(
+                            "binary package {} not found in loaded binpkg index",
+                            action.cpv
+                        ))
+                    })?;
                 if pkg.is_remote {
                     binpkgs.push(build_remote_binpkg(&self.data.config, pkg)?);
                 }
@@ -223,23 +229,64 @@ impl<'a> FetchPlanner<'a> {
 
 fn find_binpkg_for_action<'a>(
     data: &'a SolverData,
+    updates: &ScopedUpdates,
     cpv: &Cpv,
     action: &PlannedAction,
 ) -> Option<&'a BinpkgEntry> {
-    let want_remote = action.download_size > 0;
-    let mut matches: Vec<&BinpkgEntry> = data
-        .binpkgs
-        .get(&cpv.cpn())
-        .filter(|p| {
-            p.cpv == *cpv
-                && p.slot.slot == action.slot
-                && p.build_id == action.build_id
-                && action
-                    .repo
-                    .as_deref()
-                    .is_none_or(|r| p.repo.is_empty() || p.repo == r)
-        })
-        .collect();
+    // D-12: honor explicit `is_remote_binpkg` and `binhost` from `PlannedAction`
+    // (preserving legacy v1 JSON plans where `is_remote_binpkg` defaulted to
+    // false while `download_size > 0`), and match post-updates effective
+    // `(Cpv, Slot)` so `profiles/updates`-moved binpkgs are found cleanly.
+    let explicit_remote = action.is_remote_binpkg || action.binhost.is_some();
+    let legacy_remote_hint = !explicit_remote && action.download_size > 0;
+    let want_remote = explicit_remote || legacy_remote_hint;
+
+    let matches_entry = |p: &BinpkgEntry| -> bool {
+        let (eff_cpv, eff_slot) = if updates.is_empty() {
+            (Cow::Borrowed(&p.cpv), Cow::Borrowed(&p.slot))
+        } else {
+            let (c, s) = updates.effective_binpkg_cpv_slot(p);
+            (Cow::Owned(c), Cow::Owned(s))
+        };
+        if eff_cpv.as_ref() != cpv || eff_slot.slot != action.slot || p.build_id != action.build_id
+        {
+            return false;
+        }
+        if action
+            .repo
+            .as_deref()
+            .is_some_and(|r| !p.repo.is_empty() && p.repo != r)
+        {
+            return false;
+        }
+        if action
+            .binhost
+            .as_deref()
+            .is_some_and(|bh| p.binhost.as_deref() != Some(bh))
+        {
+            return false;
+        }
+        if explicit_remote && !p.is_remote {
+            return false;
+        }
+        if !want_remote && p.is_remote {
+            return false;
+        }
+        true
+    };
+
+    let mut matches: Vec<&BinpkgEntry> = if updates.is_empty() {
+        data.binpkgs
+            .get(&cpv.cpn())
+            .filter(|p| matches_entry(p))
+            .collect()
+    } else {
+        data.binpkgs
+            .packages
+            .iter()
+            .filter(|p| matches_entry(p))
+            .collect()
+    };
     if matches.is_empty() {
         return None;
     }
@@ -249,8 +296,14 @@ fn find_binpkg_for_action<'a>(
             .iter()
             .any(|u| !u.removed && u.enabled != p.use_enabled.contains(&u.name));
         let remote_mismatch = p.is_remote != want_remote;
+        let binhost_mismatch = p.binhost != action.binhost;
         let repo_mismatch = action.repo.as_deref().is_some_and(|r| p.repo != r);
-        (use_mismatch, remote_mismatch, repo_mismatch)
+        (
+            remote_mismatch,
+            binhost_mismatch,
+            use_mismatch,
+            repo_mismatch,
+        )
     });
     matches.into_iter().next()
 }
@@ -526,7 +579,7 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
         (pkg.path.clone(), Some(loc.clone()))
     } else {
         // PORTAGE_BINHOST: relative to PKGDIR (Portage `bintree._allocate_filename{,_multi}`).
-        (allocate_pkgdir_path(config, pkg, &rel_str), None)
+        (allocate_pkgdir_path(config, pkg, &rel_str)?, None)
     };
 
     let signature = resolve_signature_policy(&config.features, pkg.verify_signature);
@@ -551,19 +604,28 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
 /// - With `FEATURES=binpkg-multi-instance`: `<cat>/<pkg>/<pf>-<build_id>.<xpak|gpkg.tar>`,
 ///   idempotently reusing an existing file with matching `(SIZE, MTIME)` and
 ///   bumping `build_id` past collisions.
-fn allocate_pkgdir_path(config: &PortageConfig, pkg: &BinpkgEntry, remote_rel: &str) -> PathBuf {
+fn allocate_pkgdir_path(
+    config: &PortageConfig,
+    pkg: &BinpkgEntry,
+    remote_rel: &str,
+) -> Result<PathBuf, PlanError> {
     let is_xpak = remote_rel.ends_with(".tbz2") || remote_rel.ends_with(".xpak");
     if !config.features.contains("binpkg-multi-instance") {
         let ext = if is_xpak { ".tbz2" } else { ".gpkg.tar" };
-        return PathBuf::from(format!("{}{ext}", pkg.cpv));
+        return Ok(PathBuf::from(format!("{}{ext}", pkg.cpv)));
     }
 
     let suffix = if is_xpak { "xpak" } else { "gpkg.tar" };
-    let is_free = |abs: &Path| -> bool {
+    // D-12: propagate any non-NotFound I/O error (e.g. PermissionDenied,
+    // NotADirectory) immediately instead of spinning forever on `bid += 1`.
+    let check_free = |abs: &Path| -> Result<bool, PlanError> {
         match fs::metadata(abs) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(_) => false,
-            Ok(meta) => pkg.size == Some(meta.len()) && pkg.mtime == Some(meta.mtime()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(PlanError::Source(format!(
+                "cannot inspect PKGDIR path {}: {e}",
+                abs.display()
+            ))),
+            Ok(meta) => Ok(pkg.size == Some(meta.len()) && pkg.mtime == Some(meta.mtime())),
         }
     };
 
@@ -571,35 +633,49 @@ fn allocate_pkgdir_path(config: &PortageConfig, pkg: &BinpkgEntry, remote_rel: &
     let pf = pkg.cpv.pf();
     if let Some(bid) = pkg.build_id.filter(|&b| b > 0) {
         let candidate = PathBuf::from(format!("{cp_dir}/{pf}-{bid}.{suffix}"));
-        if is_free(&config.pkgdir.join(&candidate)) {
-            return candidate;
+        if check_free(&config.pkgdir.join(&candidate))? {
+            return Ok(candidate);
         }
     }
 
     let mut max_bid = pkg.build_id.unwrap_or(0);
     let prefix = format!("{pf}-");
     let dot_suffix = format!(".{suffix}");
-    if let Ok(rd) = fs::read_dir(config.pkgdir.join(&cp_dir)) {
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else { continue };
-            if let Some(mid) = s
-                .strip_prefix(&prefix)
-                .and_then(|r| r.strip_suffix(&dot_suffix))
-                && let Ok(n) = mid.parse::<u64>()
-            {
-                max_bid = max_bid.max(n);
+    let cp_abs = config.pkgdir.join(&cp_dir);
+    match fs::read_dir(&cp_abs) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else { continue };
+                if let Some(mid) = s
+                    .strip_prefix(&prefix)
+                    .and_then(|r| r.strip_suffix(&dot_suffix))
+                    && let Ok(n) = mid.parse::<u64>()
+                {
+                    max_bid = max_bid.max(n);
+                }
             }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(PlanError::Source(format!(
+                "cannot read PKGDIR directory {}: {e}",
+                cp_abs.display()
+            )));
         }
     }
 
-    let mut bid = max_bid + 1;
+    let mut bid = max_bid
+        .checked_add(1)
+        .ok_or_else(|| PlanError::Source(format!("PKGDIR build_id overflow for {}", pkg.cpv)))?;
     loop {
         let candidate = PathBuf::from(format!("{cp_dir}/{pf}-{bid}.{suffix}"));
-        if is_free(&config.pkgdir.join(&candidate)) {
-            return candidate;
+        if check_free(&config.pkgdir.join(&candidate))? {
+            return Ok(candidate);
         }
-        bid += 1;
+        bid = bid.checked_add(1).ok_or_else(|| {
+            PlanError::Source(format!("PKGDIR build_id overflow for {}", pkg.cpv))
+        })?;
     }
 }
 

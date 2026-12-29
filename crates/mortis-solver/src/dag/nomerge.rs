@@ -21,7 +21,7 @@ use crate::depclean_dynamic::substitute_live_pkg_deps;
 use crate::intern::SolvableEntry;
 use crate::model::{DepClass, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
-use crate::updates::{effective_vdb_cpv_slot, rewrite_dep_expr};
+use crate::updates::rewrite_dep_expr;
 
 /// Lightweight parsed metadata for one finalized action at its topological index.
 pub(super) struct ActionMatchMeta {
@@ -536,12 +536,11 @@ fn live_active_exprs_for_vdb(
 ) -> Option<Vec<GroundedExpr>> {
     let data = provider.data();
     let vdb = &data.vdb.packages[vdb_idx];
-    let (eff_cpv, _) = effective_vdb_cpv_slot(&data.config.updates, vdb);
-    let live = data.repos.find(
-        &eff_cpv,
-        (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
-    )?;
-    let sub = substitute_live_pkg_deps(vdb, live)?;
+    let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+    let vdb_updates = provider.updates().for_repo(vdb_repo);
+    let (eff_cpv, _) = provider.updates().effective_vdb_cpv_slot(vdb);
+    let live = data.repos.find(&eff_cpv, vdb_repo)?;
+    let sub = substitute_live_pkg_deps(vdb, live, vdb_updates)?;
 
     #[derive(Clone, Copy)]
     enum LiveExprFilter {
@@ -577,7 +576,7 @@ fn live_active_exprs_for_vdb(
         let Ok(mut expr) = parse_dep_expr(raw) else {
             continue;
         };
-        rewrite_dep_expr(&data.config.updates, &mut expr);
+        rewrite_dep_expr(vdb_updates, &mut expr);
         let grounded = ground_dep_expr(&expr, enabled);
         match filter {
             LiveExprFilter::All => out.extend(grounded),

@@ -19,6 +19,7 @@ mod dag;
 mod depclean;
 mod depclean_dynamic;
 mod depclean_libs;
+mod depclean_order;
 mod deps_tree;
 mod diagnostics;
 mod fetch_bridge;
@@ -27,6 +28,7 @@ mod intern;
 mod model;
 mod provider;
 mod sets;
+mod sets_var;
 mod target;
 mod updates;
 mod why;
@@ -140,21 +142,33 @@ impl Engine {
 
     /// Loads repositories, VDB, and binary package indexes in parallel using an
     /// already-loaded [`PortageConfig`], returning `(SolverData, load_ms)`.
+    ///
+    /// When `config.root != "/"` (cross-root, D-03), also loads the build-host
+    /// `BROOT` VDB in parallel and caches it for cross-root `BDEPEND`/`IDEPEND`
+    /// resolution.
     pub fn load_data_with_config(config: PortageConfig) -> Result<(SolverData, u64), PlanError> {
         let t0 = Instant::now();
-        let (repos_res, vdb_res, binpkgs_res) = std::thread::scope(|s| {
+        let broot_path =
+            provider::broot::is_cross_root(&config).then(|| provider::broot::broot_eroot(&config));
+        let (repos_res, vdb_res, binpkgs_res, broot_res) = std::thread::scope(|s| {
             let h_repos = s.spawn(|| load_repos(&config));
             let h_vdb = s.spawn(|| load_vdb(&config.eroot()));
             let h_bin = s.spawn(|| load_binpkgs(&config));
+            let h_broot = broot_path.as_ref().map(|bp| s.spawn(|| load_vdb(bp)));
             (
                 h_repos.join().expect("repo loader thread panicked"),
                 h_vdb.join().expect("vdb loader thread panicked"),
                 h_bin.join().expect("binpkg loader thread panicked"),
+                h_broot.map(|h| h.join().expect("broot vdb loader thread panicked")),
             )
         });
         let repos = repos_res.map_err(|e| PlanError::Source(format!("repos: {e}")))?;
         let vdb = vdb_res.map_err(|e| PlanError::Source(format!("vdb: {e}")))?;
         let binpkgs = binpkgs_res.map_err(|e| PlanError::Source(format!("binpkgs: {e}")))?;
+        if let (Some(bp), Some(res)) = (broot_path, broot_res) {
+            let broot_vdb = res.map_err(|e| PlanError::Source(format!("broot vdb: {e}")))?;
+            provider::broot::cache_broot_vdb(bp, broot_vdb);
+        }
         let load_ms = t0.elapsed().as_millis() as u64;
         Ok((
             SolverData {
@@ -431,6 +445,7 @@ fn resolve_internal(
             );
         }
     };
+    let filters = filters.with_repo_config(&data.config, &mut base_warnings);
     base_warnings.extend(filter_warnings);
 
     if request.targets.is_empty() {
@@ -465,7 +480,44 @@ fn resolve_internal(
         );
     }
 
-    let provider = provider::PortageProvider::new(data, request, filters);
+    let broot_vdb = match provider::broot::resolve_broot_vdb(&data.config) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                ResolvePlan {
+                    schema_version: SCHEMA_VERSION,
+                    status: ResolveStatus::Unsat,
+                    actions: Vec::new(),
+                    nomerge_nodes: Vec::new(),
+                    blockers: Vec::new(),
+                    warnings: base_warnings,
+                    conflict: Some(ConflictReport {
+                        reason: mortis_plan::ConflictReason::Missing,
+                        summary: format!("cannot load host BROOT VDB: {err}"),
+                        explanation: String::new(),
+                        hints: vec![
+                            "Ensure the host BROOT /var/db/pkg is readable before cross-root resolution".to_owned(),
+                        ],
+                        config_fixes: Vec::new(),
+                        config_changes: Vec::new(),
+                        has_unfixable_conjunctive: true,
+                        withheld_license_conflict: false,
+                        license_alternatives: Vec::new(),
+                    }),
+                    stats,
+                    skipped_updates: Vec::new(),
+                    rebuild_causes: Vec::new(),
+                    use_expand,
+                    use_expand_hidden,
+                    autounmask_applied: false,
+                    applied_changes: Vec::new(),
+                },
+                None,
+                BTreeSet::new(),
+            );
+        }
+    };
+    let provider = provider::PortageProvider::new(data, request, filters, broot_vdb, set_cache);
     let (result, missed) = provider.solve_and_order(set_cache);
     match result {
         Ok((ordered, solve_ms, order_ms)) => {

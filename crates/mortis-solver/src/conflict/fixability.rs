@@ -18,6 +18,7 @@ use super::gaps::{
 use crate::intern::{BranchItem, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{GroundedAtom, GroundedExpr, GroundedUseDep, ground_dep_expr};
 use crate::provider::PortageProvider;
+use crate::updates::rewrite_dep_expr;
 
 /// Cap on unconditional root requirements for 1-hop visible-target dependency
 /// probing (keeps large `@world` solves fast).
@@ -463,7 +464,8 @@ impl GraphEval<'_> {
             if raw.trim().is_empty() {
                 continue;
             }
-            if let Ok(expr) = parse_dep_expr(raw) {
+            if let Ok(mut expr) = parse_dep_expr(raw) {
+                rewrite_dep_expr(self.provider.updates().for_repo(Some(&pkg.repo)), &mut expr);
                 let grounded = ground_dep_expr(&expr, &meta.eff_use.enabled);
                 for g in &grounded {
                     results.push(self.probe_grounded_expr(g));
