@@ -1,3 +1,5 @@
+use pgp::composed::DetachedSignature;
+
 use super::*;
 
 macro_rules! fixture {
@@ -365,5 +367,96 @@ fn explicit_zero_key_flags_forbids_signing_unlike_absent_subpacket() {
     assert!(
         primary_allows_signing(&absent_sig, primary),
         "absent KeyFlags subpacket should defer to primary.algorithm().can_sign()"
+    );
+}
+
+#[test]
+fn detached_rejects_trailing_corrupt_packets_and_unexpected_tags() {
+    let v = verifier(&[fixture!("signer.pub.gpg")]);
+
+    // 1. Valid signature + trailing truncated packet body fails closed.
+    let mut with_corrupt = fixture!("data.txt.sig").to_vec();
+    with_corrupt.extend_from_slice(&[0xC2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x04, 0x00]);
+    assert!(detached(&v, DATA, &with_corrupt).is_err());
+
+    // 2. Valid signature + trailing truncated 1-byte packet header fails closed.
+    let mut with_trunc_hdr = fixture!("data.txt.sig").to_vec();
+    with_trunc_hdr.push(0xC2);
+    let err = signature_err(detached(&v, DATA, &with_trunc_hdr));
+    assert!(err.contains("truncated packet header"), "{err}");
+
+    // 3. Valid signature + unexpected non-signature packet (PublicKey) fails closed.
+    let with_pubkey = [fixture!("data.txt.sig"), fixture!("other.pub.gpg")].concat();
+    let err = signature_err(detached(&v, DATA, &with_pubkey));
+    assert!(err.contains("unexpected packet"), "{err}");
+}
+
+#[test]
+fn cleartext_scanner_rejects_spoofed_delimiters_and_oversized_headers() {
+    let v = verifier(&[fixture!("signer.pub.gpg")]);
+    let orig = std::str::from_utf8(fixture!("cleartext.asc")).unwrap();
+
+    // 1. Unescaped `-----SPOOFED` before `-----BEGIN PGP SIGNATURE-----` fails closed.
+    let smuggled = orig.replace(
+        "-----BEGIN PGP SIGNATURE-----",
+        "-----SPOOFED\nDIST evil.tar.gz 1 SHA512 deadbeef\n-----BEGIN PGP SIGNATURE-----",
+    );
+    let err = match v.verify_cleartext(smuggled.as_bytes()) {
+        Err(StoreError::Signature(m)) => m,
+        other => panic!("expected signature error, got {other:?}"),
+    };
+    assert!(err.contains("unexpected armor delimiter"), "{err}");
+
+    // 2. Oversized cleartext header (> 64 KiB) is rejected pre-parse.
+    let mut huge_hdr = b"-----BEGIN PGP SIGNED MESSAGE-----\n".to_vec();
+    for _ in 0..6_000 {
+        huge_hdr.extend_from_slice(b"Hash: SHA512\n");
+    }
+    huge_hdr.extend_from_slice(b"\nDATA a 1\n");
+    huge_hdr.extend_from_slice(fixture!("data.txt.asc"));
+    let err = match locate_cleartext_signature_start(&huge_hdr) {
+        Err(StoreError::Signature(m)) => m,
+        other => panic!("expected header limit error, got {other:?}"),
+    };
+    assert!(err.contains("header exceeds"), "{err}");
+
+    // 3. Oversized armored keyblock header (> 64 KiB) is safely rejected by dearmor_to_vec.
+    let huge_key_hdr = format!(
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n{}\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        "Comment: x\n".repeat(7_000)
+    );
+    assert!(parse_keyblock(huge_key_hdr.as_bytes()).is_empty());
+
+    // 4. Cleartext multi-candidate path (`[tampered_sig, valid_sig]`) exercises
+    //    `verify_candidates` + `StreamHasher` deduplication and succeeds.
+    let ct = fixture!("cleartext.asc");
+    let sig_start = locate_cleartext_signature_start(ct).unwrap();
+    let valid_sig_raw = dearmor_to_vec(
+        &ct[sig_start..],
+        &[BlockType::Signature],
+        MAX_DETACHED_SIG_BYTES,
+    )
+    .unwrap();
+    let mut bad_sig_raw = valid_sig_raw.clone();
+    *bad_sig_raw.last_mut().unwrap() ^= 0xFF;
+    let combined_raw = [bad_sig_raw.as_slice(), valid_sig_raw.as_slice()].concat();
+    let combined_sigs: Vec<DetachedSignature> = parse_detached_signatures(&combined_raw)
+        .unwrap()
+        .into_iter()
+        .map(DetachedSignature::new)
+        .collect();
+    let mut armored = Vec::new();
+    pgp::armor::write(
+        &combined_sigs.as_slice(),
+        BlockType::Signature,
+        &mut armored,
+        None,
+        true,
+    )
+    .unwrap();
+    let multi_ct = [&ct[..sig_start], armored.as_slice()].concat();
+    assert_eq!(
+        v.verify_cleartext(&multi_ct).unwrap(),
+        b"DATA a 1\n- dashed line\nFrom here\n"
     );
 }

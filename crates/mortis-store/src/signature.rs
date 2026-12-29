@@ -9,12 +9,12 @@ use std::fmt::Display;
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::{Arc, Mutex};
 
-use pgp::armor::{BlockType, Dearmor};
-use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::armor::{BlockType, Dearmor, DearmorOptions};
+use pgp::composed::{CleartextSignedMessage, Deserializable, SignedPublicKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{
-    Packet, PacketParser, PublicKey, PublicSubkey, Signature, SignatureConfig, SignatureType,
-    SignatureVersion, SignatureVersionSpecific, SubpacketData,
+    Packet, PacketParser, PacketTrait, PublicKey, PublicSubkey, Signature, SignatureConfig,
+    SignatureType, SignatureVersion, SignatureVersionSpecific, SubpacketData,
 };
 use pgp::types::{
     ExpirationDuration, KeyDetails, KeyVersion, SignatureBytes, Tag, Timestamp, VerifyingKey,
@@ -131,6 +131,178 @@ impl PgpVerifier {
             Ok(out)
         }
     }
+
+    /// Verifies `data` in a single pass against up to `MAX_DETACHED_CANDIDATES`
+    /// issuer-matching, policy-compliant signatures, deduplicating payload
+    /// hashers by `(HashAlgorithm, text_mode, v6_salt)`.
+    fn verify_candidates(&self, data: &mut dyn Read, sigs: &[Signature]) -> Result<(), StoreError> {
+        let candidates = self.select_all(sigs, Timestamp::now())?;
+        if candidates.len() == 1 {
+            let (sig, signer) = candidates[0];
+            return signer.key.verify(sig, data).map_err(sig_err);
+        }
+
+        // Single-pass, zero-thread streaming: deduplicate payload hashers by
+        // `(HashAlgorithm, text_mode, v6_salt)` so even 64 candidate signatures
+        // hash the payload at most once per unique hash algorithm.
+        let mut keys: Vec<HashStreamKey> = Vec::new();
+        let mut hashers: Vec<StreamHasher> = Vec::new();
+        let mut cand_hasher_idx: Vec<Option<usize>> = Vec::with_capacity(candidates.len());
+        let mut last_err =
+            StoreError::Signature("no signature from a trusted signing key".to_owned());
+
+        for &(sig, _) in &candidates {
+            let Some(config) = sig.config() else {
+                cand_hasher_idx.push(None);
+                last_err = StoreError::Signature("unsupported signature version".to_owned());
+                continue;
+            };
+            let key = stream_key_for(config);
+            if let Some(pos) = keys.iter().position(|k| k == &key) {
+                cand_hasher_idx.push(Some(pos));
+            } else {
+                match StreamHasher::new(&key) {
+                    Ok(sh) => {
+                        let pos = hashers.len();
+                        keys.push(key);
+                        hashers.push(sh);
+                        cand_hasher_idx.push(Some(pos));
+                    }
+                    Err(e) => {
+                        cand_hasher_idx.push(None);
+                        last_err = e;
+                    }
+                }
+            }
+        }
+
+        if hashers.is_empty() {
+            return Err(last_err);
+        }
+
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match data.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for sh in &mut hashers {
+                        sh.update(&buf[..n]);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(StoreError::Signature(format!("read error: {e}"))),
+            }
+        }
+
+        for (&(sig, signer), maybe_idx) in candidates.iter().zip(cand_hasher_idx) {
+            let Some(idx) = maybe_idx else {
+                continue;
+            };
+            match verify_candidate_with_base_hasher(signer, sig, hashers[idx].hasher.as_ref()) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+}
+
+/// Dearmors an ASCII-armored OpenPGP block into raw packet bytes, enforcing
+/// `allowed_types`, `pgp`'s 64 KiB armor header/footer cap (via [`BufReader`]),
+/// and a hard `max_bytes` output ceiling.
+///
+/// Draining `Dearmor` with `read_to_end` guarantees `Dearmor::read` is never
+/// polled again after an error (preventing `pgp`'s `Part::Temp` panic) and
+/// fails closed on missing, truncated, or mismatched armor footers.
+fn dearmor_to_vec(
+    input: &[u8],
+    allowed_types: &[BlockType],
+    max_bytes: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let opts = DearmorOptions::default().set_limit(max_bytes);
+    let mut dearmor = Dearmor::with_options(BufReader::new(input), opts);
+    dearmor.read_header().map_err(sig_err)?;
+    let Some(typ) = dearmor.typ else {
+        return Err(StoreError::Signature(
+            "missing OpenPGP armor block type".to_owned(),
+        ));
+    };
+    if !allowed_types.contains(&typ) {
+        return Err(StoreError::Signature(format!(
+            "unexpected OpenPGP armor block type: {typ}"
+        )));
+    }
+    let mut out = Vec::new();
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    (&mut dearmor)
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(sig_err)?;
+    if out.len() > max_bytes {
+        return Err(StoreError::Signature(format!(
+            "armored OpenPGP payload exceeds {max_bytes}-byte limit"
+        )));
+    }
+    Ok(out)
+}
+
+/// Parses a binary or ASCII-armored detached signature payload fail-closed:
+/// enforces [`MAX_DETACHED_SIG_BYTES`], validates armor footers before packet
+/// parsing, rejects corrupt/truncated/unexpected packets instead of silently
+/// dropping errors, and caps parsed signature packets at
+/// [`MAX_PARSED_SIGNATURES`].
+fn parse_detached_signatures(signature: &[u8]) -> Result<Vec<Signature>, StoreError> {
+    if signature.len() > MAX_DETACHED_SIG_BYTES {
+        return Err(StoreError::Signature(format!(
+            "detached signature exceeds {MAX_DETACHED_SIG_BYTES}-byte limit"
+        )));
+    }
+    let Some(&first) = signature.first() else {
+        return Err(StoreError::Signature("empty detached signature".to_owned()));
+    };
+    let decoded;
+    let mut rest: &[u8] = if first & 0x80 != 0 {
+        signature
+    } else {
+        decoded = dearmor_to_vec(signature, &[BlockType::Signature], MAX_DETACHED_SIG_BYTES)?;
+        &decoded
+    };
+    let mut sigs = Vec::new();
+    let mut skipped_packets = 0usize;
+    while !rest.is_empty() {
+        let mut parser = PacketParser::new(&mut rest);
+        match parser.next() {
+            Some(Ok(Packet::Signature(sig))) => {
+                if sigs.len() >= MAX_PARSED_SIGNATURES {
+                    return Err(StoreError::Signature(format!(
+                        "detached signature exceeds {MAX_PARSED_SIGNATURES}-packet limit"
+                    )));
+                }
+                sigs.push(sig);
+            }
+            Some(Ok(Packet::Marker(_) | Packet::Padding(_))) => {
+                skipped_packets += 1;
+                if skipped_packets > MAX_PARSED_SIGNATURES {
+                    return Err(StoreError::Signature(format!(
+                        "detached signature exceeds {MAX_PARSED_SIGNATURES}-packet limit"
+                    )));
+                }
+            }
+            Some(Ok(other)) => {
+                return Err(StoreError::Signature(format!(
+                    "unexpected packet {:?} in detached signature",
+                    other.tag()
+                )));
+            }
+            Some(Err(e)) => return Err(sig_err(e)),
+            None => {
+                return Err(StoreError::Signature(
+                    "truncated packet header in detached signature".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(sigs)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -314,130 +486,38 @@ fn stream_key_for(config: &SignatureConfig) -> HashStreamKey {
 
 impl SignatureVerifier for PgpVerifier {
     fn verify_detached(&self, data: &mut dyn Read, signature: &[u8]) -> Result<(), StoreError> {
-        if signature.len() > MAX_DETACHED_SIG_BYTES {
-            return Err(StoreError::Signature(format!(
-                "detached signature exceeds {MAX_DETACHED_SIG_BYTES}-byte limit"
-            )));
-        }
-        let (sigs, _) = DetachedSignature::from_reader_many(signature).map_err(sig_err)?;
-        let sigs: Vec<Signature> = sigs
-            .flatten()
-            .take(MAX_PARSED_SIGNATURES + 1)
-            .map(|d| d.signature)
-            .collect();
-        if sigs.len() > MAX_PARSED_SIGNATURES {
-            return Err(StoreError::Signature(format!(
-                "detached signature exceeds {MAX_PARSED_SIGNATURES}-packet limit"
-            )));
-        }
-        let candidates = self.select_all(&sigs, Timestamp::now())?;
-        if candidates.len() == 1 {
-            let (sig, signer) = candidates[0];
-            return signer.key.verify(sig, data).map_err(sig_err);
-        }
-
-        // Single-pass, zero-thread streaming: deduplicate payload hashers by
-        // `(HashAlgorithm, text_mode, v6_salt)` so even 64 candidate signatures
-        // hash the payload at most once per unique hash algorithm.
-        let mut keys: Vec<HashStreamKey> = Vec::new();
-        let mut hashers: Vec<StreamHasher> = Vec::new();
-        let mut cand_hasher_idx: Vec<Option<usize>> = Vec::with_capacity(candidates.len());
-        let mut last_err =
-            StoreError::Signature("no signature from a trusted signing key".to_owned());
-
-        for &(sig, _) in &candidates {
-            let Some(config) = sig.config() else {
-                cand_hasher_idx.push(None);
-                last_err = StoreError::Signature("unsupported signature version".to_owned());
-                continue;
-            };
-            let key = stream_key_for(config);
-            if let Some(pos) = keys.iter().position(|k| k == &key) {
-                cand_hasher_idx.push(Some(pos));
-            } else {
-                match StreamHasher::new(&key) {
-                    Ok(sh) => {
-                        let pos = hashers.len();
-                        keys.push(key);
-                        hashers.push(sh);
-                        cand_hasher_idx.push(Some(pos));
-                    }
-                    Err(e) => {
-                        cand_hasher_idx.push(None);
-                        last_err = e;
-                    }
-                }
-            }
-        }
-
-        if hashers.is_empty() {
-            return Err(last_err);
-        }
-
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            match data.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    for sh in &mut hashers {
-                        sh.update(&buf[..n]);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(StoreError::Signature(format!("read error: {e}"))),
-            }
-        }
-
-        for (&(sig, signer), maybe_idx) in candidates.iter().zip(cand_hasher_idx) {
-            let Some(idx) = maybe_idx else {
-                continue;
-            };
-            match verify_candidate_with_base_hasher(signer, sig, hashers[idx].hasher.as_ref()) {
-                Ok(()) => return Ok(()),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        let sigs = parse_detached_signatures(signature)?;
+        self.verify_candidates(data, &sigs)
     }
 
     fn verify_cleartext(&self, message: &[u8]) -> Result<Vec<u8>, StoreError> {
         let sig_start = locate_cleartext_signature_start(message)?;
-        if message.len() - sig_start > MAX_DETACHED_SIG_BYTES {
+        let sig_tail = &message[sig_start..];
+        if sig_tail.len() > MAX_DETACHED_SIG_BYTES {
             return Err(StoreError::Signature(format!(
                 "cleartext signature exceeds {MAX_DETACHED_SIG_BYTES}-byte limit"
             )));
         }
-        let (msg, _) = CleartextSignedMessage::from_armor(message).map_err(sig_err)?;
+        // Pre-validate and packet-cap the bounded signature armor tail before
+        // buffering/normalizing a potentially multi-MiB cleartext body.
+        let _ = parse_detached_signatures(sig_tail)?;
+
+        let opts = DearmorOptions::default().set_limit(MAX_DETACHED_SIG_BYTES);
+        let (msg, _) = CleartextSignedMessage::from_armor_buf(BufReader::new(message), opts)
+            .map_err(sig_err)?;
         if msg.signatures().len() > MAX_PARSED_SIGNATURES {
             return Err(StoreError::Signature(format!(
                 "cleartext signature exceeds {MAX_PARSED_SIGNATURES}-packet limit"
             )));
         }
-        let now = Timestamp::now();
         let signed = msg.signed_text();
-        let mut last_err =
-            StoreError::Signature("no signature from a trusted signing key".to_owned());
-        for sig in msg.signatures() {
-            if !matches!(sig.typ(), Some(SignatureType::Binary | SignatureType::Text)) {
-                continue;
-            }
-            for signer in self.signers.iter().filter(|s| s.key.issued(sig)) {
-                match signer.check_policy(sig, now) {
-                    Ok(()) => match signer.key.verify(sig, signed.as_bytes()) {
-                        Ok(()) => {
-                            let mut text = signed.replace("\r\n", "\n");
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            return Ok(text.into_bytes());
-                        }
-                        Err(e) => last_err = sig_err(e),
-                    },
-                    Err(reason) => last_err = StoreError::Signature(reason.to_owned()),
-                }
-            }
+        let mut cursor = signed.as_bytes();
+        self.verify_candidates(&mut cursor, msg.signatures())?;
+        let mut text = signed.replace("\r\n", "\n");
+        if !text.is_empty() {
+            text.push('\n');
         }
-        Err(last_err)
+        Ok(text.into_bytes())
     }
 }
 
@@ -530,13 +610,12 @@ fn parse_keyblock(blob: &[u8]) -> Vec<SignedPublicKey> {
     if first & 0x80 != 0 {
         parse_public_keys(blob)
     } else {
-        let mut dearmor = Dearmor::new(blob);
-        if dearmor.read_header().is_err()
-            || !matches!(dearmor.typ, Some(BlockType::PublicKey | BlockType::File))
-        {
+        let Ok(decoded) =
+            dearmor_to_vec(blob, &[BlockType::PublicKey, BlockType::File], blob.len())
+        else {
             return Vec::new();
-        }
-        parse_public_keys(BufReader::new(dearmor))
+        };
+        parse_public_keys(decoded.as_slice())
     }
 }
 
@@ -713,19 +792,26 @@ fn primary_allows_signing(self_sig: &Signature, primary: &PublicKey) -> bool {
 /// Locates the byte offset where the signature armor block begins in a
 /// cleartext-signed OpenPGP message, matching RFC 9580 §7.1 and `pgp`'s
 /// `read_cleartext_body` without false-matching dash-escaped body lines.
+///
+/// Enforces a [`MAX_DETACHED_SIG_BYTES`] cap on the cleartext header section
+/// and requires the first unescaped `-----`-prefixed body line to be an exact
+/// `-----BEGIN PGP SIGNATURE-----` header line so arbitrary unverified text
+/// cannot be smuggled between the body and signature block.
 fn locate_cleartext_signature_start(message: &[u8]) -> Result<usize, StoreError> {
     const HEADER: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----";
-    let next_line = |start: usize| -> Option<(&[u8], usize)> {
-        if start >= message.len() {
+    const SIG_HEADER: &[u8] = b"-----BEGIN PGP SIGNATURE-----";
+    let header_slice = &message[..message.len().min(MAX_DETACHED_SIG_BYTES + 1)];
+    let next_header_line = |start: usize| -> Option<(&[u8], usize)> {
+        if start >= header_slice.len() {
             return None;
         }
-        let rel_nl = message[start..].iter().position(|&b| b == b'\n')?;
-        let raw_line = &message[start..start + rel_nl];
+        let rel_nl = header_slice[start..].iter().position(|&b| b == b'\n')?;
+        let raw_line = &header_slice[start..start + rel_nl];
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         Some((line, start + rel_nl + 1))
     };
 
-    let Some((first_line, mut pos)) = next_line(0) else {
+    let Some((first_line, mut pos)) = next_header_line(0) else {
         return Err(StoreError::Signature(
             "invalid cleartext message: missing header".to_owned(),
         ));
@@ -740,11 +826,21 @@ fn locate_cleartext_signature_start(message: &[u8]) -> Result<usize, StoreError>
     }
 
     let body_start = loop {
-        let Some((line, next_pos)) = next_line(pos) else {
+        let Some((line, next_pos)) = next_header_line(pos) else {
+            if message.len() > MAX_DETACHED_SIG_BYTES {
+                return Err(StoreError::Signature(format!(
+                    "cleartext header exceeds {MAX_DETACHED_SIG_BYTES}-byte limit"
+                )));
+            }
             return Err(StoreError::Signature(
                 "invalid cleartext message: missing header/body blank line".to_owned(),
             ));
         };
+        if next_pos > MAX_DETACHED_SIG_BYTES {
+            return Err(StoreError::Signature(format!(
+                "cleartext header exceeds {MAX_DETACHED_SIG_BYTES}-byte limit"
+            )));
+        }
         pos = next_pos;
         if line.iter().all(|&b| b == b' ' || b == b'\t') {
             break pos;
@@ -754,6 +850,18 @@ fn locate_cleartext_signature_start(message: &[u8]) -> Result<usize, StoreError>
     let mut scan = body_start;
     while scan < message.len() {
         if message[scan..].starts_with(b"-----") {
+            let line_end = message[scan..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(message.len(), |rel| scan + rel);
+            let raw_line = &message[scan..line_end];
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if line != SIG_HEADER {
+                return Err(StoreError::Signature(
+                    "invalid cleartext message: unexpected armor delimiter before PGP signature"
+                        .to_owned(),
+                ));
+            }
             return Ok(scan);
         }
         match message[scan..].iter().position(|&b| b == b'\n') {
