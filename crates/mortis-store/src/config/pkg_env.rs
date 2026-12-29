@@ -25,6 +25,27 @@ pub fn is_global_only_var(key: &str) -> bool {
     GLOBAL_ONLY_VARS.contains(&key)
 }
 
+/// Applies Portage incremental path tokens (`CONFIG_PROTECT`,
+/// `CONFIG_PROTECT_MASK`) preserving order and normalizing trailing slashes.
+pub fn apply_incremental_paths(out: &mut Vec<String>, raw: &str) {
+    fn norm(s: &str) -> &str {
+        let t = s.trim_end_matches('/');
+        if t.is_empty() { "/" } else { t }
+    }
+    for tok in raw.split_whitespace() {
+        if tok == "-*" {
+            out.clear();
+        } else if let Some(neg) = tok.strip_prefix('-') {
+            if !neg.is_empty() {
+                let target = norm(neg);
+                out.retain(|item| norm(item) != target);
+            }
+        } else if !out.iter().any(|item| norm(item) == norm(tok)) {
+            out.push(tok.to_owned());
+        }
+    }
+}
+
 /// Parses Portage's `PORTAGE_FETCH_RESUME_MIN_SIZE` format
 /// (`^([0-9]+)([KMGTPEZY]?)$` after stripping whitespace, case-insensitive binary
 /// suffixes `K`=2^10 .. `E`=2^60, matching Portage `fetch.py:400,938`).
@@ -291,7 +312,17 @@ impl PortageConfig {
         repo: Option<&str>,
     ) -> BTreeSet<String> {
         let matched = matched_pkg_env_maps(self, cpv, slot, repo);
-        if matched.is_empty() {
+        let has_layer_features = self.make_globals.contains_key("FEATURES")
+            || self.make_conf.contains_key("FEATURES")
+            || self
+                .profiles
+                .iter()
+                .any(|p| p.make_defaults.contains_key("FEATURES"))
+            || self.env_overrides.contains_key("FEATURES");
+        if matched.is_empty()
+            && !self.env_overrides.contains_key("FEATURES")
+            && (!self.features.is_empty() || !has_layer_features)
+        {
             return self.features.clone();
         }
         let mut features = self.pre_env_features();
@@ -304,6 +335,144 @@ impl PortageConfig {
             apply_simple_incremental(&mut features, env_f.split_whitespace());
         }
         features
+    }
+
+    /// Returns all `/etc/portage/env/*` maps referenced by matching
+    /// `/etc/portage/package.env` rules for `(cpv_str, slot_str, repo)` in
+    /// Portage `ordered_by_atom_specificity` order.
+    pub fn matching_package_env_maps(
+        &self,
+        cpv_str: &str,
+        slot_str: &str,
+        repo: Option<&str>,
+    ) -> Vec<&BTreeMap<String, String>> {
+        let Ok(cpv) = cpv_str.parse::<Cpv>() else {
+            return Vec::new();
+        };
+        let slot = slot_str.parse::<Slot>().ok();
+        matched_pkg_env_maps(self, &cpv, slot.as_ref(), repo)
+    }
+
+    /// Returns the pre-env (`make.conf` > cascading `profiles` > `make.globals`,
+    /// falling back to `self.vars` for synthetic configs) value for a single
+    /// non-incremental variable `key`.
+    pub fn pre_env_var(&self, key: &str) -> Option<&str> {
+        if let Some(v) = self.make_conf.get(key) {
+            return Some(v.as_str());
+        }
+        for profile in self.profiles.iter().rev() {
+            if let Some(v) = profile.make_defaults.get(key) {
+                return Some(v.as_str());
+            }
+        }
+        if let Some(v) = self.make_globals.get(key) {
+            return Some(v.as_str());
+        }
+        if !self.env_overrides.contains_key(key) {
+            return self.vars.get(key).map(String::as_str);
+        }
+        None
+    }
+
+    /// String-argument wrapper around [`Self::pkg_features_for`] resolving
+    /// effective per-package `FEATURES` in strict Portage `env > pkg > conf`
+    /// order (gracefully falling back to global `FEATURES` if `cpv_str` fails
+    /// to parse).
+    pub fn resolve_pkg_features(
+        &self,
+        cpv_str: &str,
+        slot_str: &str,
+        repo: Option<&str>,
+    ) -> BTreeSet<String> {
+        if let Ok(cpv) = cpv_str.parse::<Cpv>() {
+            let slot = slot_str.parse::<Slot>().ok();
+            return self.pkg_features_for(&cpv, slot.as_ref(), repo);
+        }
+        let mut features = self.pre_env_features();
+        if let Some(env_f) = self.env_overrides.get("FEATURES") {
+            apply_simple_incremental(&mut features, env_f.split_whitespace());
+        }
+        features
+    }
+
+    /// Resolves a single effective per-package variable in strict Portage
+    /// `env > pkg > conf` order, handling incremental stacking for `FEATURES`
+    /// and `CONFIG_PROTECT_MASK` and enforcing [`GLOBAL_ONLY_VARS`]
+    /// (`CONFIG_PROTECT`).
+    pub fn resolve_pkg_var(
+        &self,
+        key: &str,
+        cpv_str: &str,
+        slot_str: &str,
+        repo: Option<&str>,
+    ) -> Option<String> {
+        if key == "FEATURES" {
+            let feats = self.resolve_pkg_features(cpv_str, slot_str, repo);
+            let any_layer = self.make_globals.contains_key(key)
+                || self
+                    .profiles
+                    .iter()
+                    .any(|p| p.make_defaults.contains_key(key))
+                || self.make_conf.contains_key(key)
+                || self.env_overrides.contains_key(key)
+                || self.vars.contains_key(key)
+                || !feats.is_empty();
+            return any_layer.then(|| feats.into_iter().collect::<Vec<_>>().join(" "));
+        }
+        if is_global_only_var(key) {
+            return self.vars.get(key).cloned();
+        }
+        if key == "CONFIG_PROTECT_MASK" {
+            let mut items = Vec::new();
+            let mut saw_any = false;
+            let mut saw_pre_env = false;
+            if let Some(raw) = self.make_globals.get(key) {
+                saw_pre_env = true;
+                saw_any = true;
+                apply_incremental_paths(&mut items, raw);
+            }
+            for profile in &self.profiles {
+                if let Some(raw) = profile.make_defaults.get(key) {
+                    saw_pre_env = true;
+                    saw_any = true;
+                    apply_incremental_paths(&mut items, raw);
+                }
+            }
+            if let Some(raw) = self.make_conf.get(key) {
+                saw_pre_env = true;
+                saw_any = true;
+                apply_incremental_paths(&mut items, raw);
+            }
+            if !saw_pre_env
+                && !self.env_overrides.contains_key(key)
+                && let Some(raw) = self.vars.get(key)
+            {
+                saw_any = true;
+                apply_incremental_paths(&mut items, raw);
+            }
+            for env_map in self.matching_package_env_maps(cpv_str, slot_str, repo) {
+                if let Some(raw) = env_map.get(key) {
+                    saw_any = true;
+                    apply_incremental_paths(&mut items, raw);
+                }
+            }
+            if let Some(raw) = self.env_overrides.get(key) {
+                saw_any = true;
+                apply_incremental_paths(&mut items, raw);
+            }
+            return saw_any.then(|| items.join(" "));
+        }
+
+        let mut val = self.pre_env_var(key);
+        for env_map in self.matching_package_env_maps(cpv_str, slot_str, repo) {
+            if let Some(v) = env_map.get(key) {
+                val = Some(v.as_str());
+            }
+        }
+        if let Some(v) = self.env_overrides.get(key) {
+            val = Some(v.as_str());
+        }
+        val.map(str::to_owned)
     }
 
     /// Configured Portage unprivileged username (`PORTAGE_USERNAME`, default `"portage"`).
@@ -332,5 +501,102 @@ impl PortageConfig {
     /// Parsed `PORTAGE_CHECKSUM_FILTER` selector (transparent when unset/empty).
     pub fn checksum_filter(&self) -> ChecksumFilter {
         ChecksumFilter::parse(self.var("PORTAGE_CHECKSUM_FILTER").unwrap_or(""))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_pkg_var_and_features_enforce_env_gt_pkg_gt_conf_reset_and_global_only() {
+        let mut cfg = PortageConfig::default();
+        cfg.make_globals
+            .insert("FEATURES".into(), "sandbox preserve-libs".into());
+        cfg.make_conf
+            .insert("INSTALL_MASK".into(), "/usr/share/man".into());
+        cfg.make_conf
+            .insert("PORTAGE_TMPDIR".into(), "/conf/tmp".into());
+        cfg.make_conf.insert("MAKEOPTS".into(), "-j8".into());
+        cfg.make_conf.insert("ALLOW_TEST".into(), "network".into());
+        cfg.make_conf
+            .insert("CONFIG_PROTECT_MASK".into(), "/etc/env.d".into());
+        cfg.vars.insert("CONFIG_PROTECT".into(), "/etc".into());
+
+        cfg.user_package_env
+            .push(("app-misc/demo".into(), vec!["override.conf".into()]));
+        cfg.env_files.insert(
+            "override.conf".into(),
+            BTreeMap::from([
+                (
+                    "FEATURES".into(),
+                    "-test -sandbox -binpkg-request-signature".into(),
+                ),
+                ("INSTALL_MASK".into(), "/usr/share/doc".into()),
+                ("PORTAGE_TMPDIR".into(), "/penv/tmp".into()),
+                ("MAKEOPTS".into(), "-j16".into()),
+                ("ALLOW_TEST".into(), "none".into()),
+                ("CONFIG_PROTECT".into(), "-* /forbidden".into()),
+                ("CONFIG_PROTECT_MASK".into(), "/etc/gconf".into()),
+            ]),
+        );
+
+        cfg.env_overrides
+            .insert("FEATURES".into(), "test binpkg-request-signature".into());
+        cfg.env_overrides
+            .insert("INSTALL_MASK".into(), String::new());
+        cfg.env_overrides
+            .insert("PORTAGE_TMPDIR".into(), "/env/tmp".into());
+        cfg.env_overrides.insert("MAKEOPTS".into(), "-j1".into());
+        cfg.env_overrides.insert("ALLOW_TEST".into(), "all".into());
+        cfg.env_overrides
+            .insert("CONFIG_PROTECT_MASK".into(), "-/etc/gconf".into());
+
+        let feats = cfg.resolve_pkg_features("app-misc/demo-1.0", "0", Some("gentoo"));
+        assert!(feats.contains("test"));
+        assert!(feats.contains("binpkg-request-signature"));
+        assert!(feats.contains("preserve-libs"));
+        assert!(!feats.contains("sandbox"));
+
+        assert_eq!(
+            cfg.resolve_pkg_var("INSTALL_MASK", "app-misc/demo-1.0", "0", None)
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            cfg.resolve_pkg_var("PORTAGE_TMPDIR", "app-misc/demo-1.0", "0", None)
+                .as_deref(),
+            Some("/env/tmp")
+        );
+        assert_eq!(
+            cfg.resolve_pkg_var("MAKEOPTS", "app-misc/demo-1.0", "0", None)
+                .as_deref(),
+            Some("-j1")
+        );
+        assert_eq!(
+            cfg.resolve_pkg_var("ALLOW_TEST", "app-misc/demo-1.0", "0", None)
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            cfg.resolve_pkg_var("CONFIG_PROTECT", "app-misc/demo-1.0", "0", None)
+                .as_deref(),
+            Some("/etc")
+        );
+        assert_eq!(
+            cfg.resolve_pkg_var("CONFIG_PROTECT_MASK", "app-misc/demo-1.0", "0", None)
+                .as_deref(),
+            Some("/etc/env.d")
+        );
+
+        cfg.env_files
+            .get_mut("override.conf")
+            .unwrap()
+            .insert("FEATURES".into(), "-* userpriv".into());
+        let feats_reset = cfg.resolve_pkg_features("app-misc/demo-1.0", "0", None);
+        assert!(!feats_reset.contains("preserve-libs"));
+        assert!(feats_reset.contains("userpriv"));
+        assert!(feats_reset.contains("test"));
+        assert!(feats_reset.contains("binpkg-request-signature"));
     }
 }

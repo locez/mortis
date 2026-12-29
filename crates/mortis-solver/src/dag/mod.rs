@@ -368,13 +368,13 @@ pub(crate) fn order_plan(
 
                 let vdb_slot_key = (eff_cpn, eff_slot.slot.clone());
                 if let Some(&repl_node) = slot_to_node.get(&vdb_slot_key) {
-                    let edge_kind = if is_build_blocker {
-                        build_edge_kind
-                    } else {
-                        match bkind {
-                            BlockerKind::Hard => EdgeKind::HardBlocker,
-                            BlockerKind::Soft => EdgeKind::SoftBlocker,
-                        }
+                    let edge_kind = match bkind {
+                        // `HardBlocker` on a replacement node enforces both merge
+                        // barrier (`barrier = true`) and pre-build ordering in
+                        // `plan_dag` (required for `DEPEND`/`BDEPEND` `!!`).
+                        BlockerKind::Hard => EdgeKind::HardBlocker,
+                        BlockerKind::Soft if is_build_blocker => build_edge_kind,
+                        BlockerKind::Soft => EdgeKind::SoftBlocker,
                     };
                     blocker_edges.push((owner_idx, repl_node, edge_kind));
                 } else if !solved_by_slot.contains_key(&vdb_slot_key) {

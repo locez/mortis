@@ -34,14 +34,15 @@ fn solver_config_honors_cli_then_non_empty_env_then_root() {
     assert_eq!(merged.root, PathBuf::from("/env-root"));
     assert_eq!(merged.repo_overrides.len(), 1);
 
-    // `PORTAGE_OVERRIDE_EPREFIX` defaults `config_root` while keeping `root` at `/`,
-    // matching Portage `LocationsManager.__init__`; explicit `PORTAGE_CONFIGROOT` wins.
+    // `PORTAGE_OVERRIDE_EPREFIX` defaults `config_root` while leaving `root` unset
+    // (empty) so `LoadOptions::with_unset_root()` honors `make.conf` `ROOT` (or `/`);
+    // explicit `PORTAGE_CONFIGROOT` wins over `PORTAGE_OVERRIDE_EPREFIX`.
     let from_eprefix = solver_config_with(&empty, |k| match k {
         "PORTAGE_OVERRIDE_EPREFIX" => Some(OsString::from("/opt/prefix")),
         _ => None,
     });
     assert_eq!(from_eprefix.config_root, PathBuf::from("/opt/prefix"));
-    assert_eq!(from_eprefix.root, PathBuf::from("/"));
+    assert_eq!(from_eprefix.root, PathBuf::new());
 
     let cfgroot_beats_eprefix = solver_config_with(&empty, |k| match k {
         "PORTAGE_CONFIGROOT" => Some(OsString::from("/explicit-cr")),
@@ -52,7 +53,7 @@ fn solver_config_honors_cli_then_non_empty_env_then_root() {
         cfgroot_beats_eprefix.config_root,
         PathBuf::from("/explicit-cr")
     );
-    assert_eq!(cfgroot_beats_eprefix.root, PathBuf::from("/"));
+    assert_eq!(cfgroot_beats_eprefix.root, PathBuf::new());
 }
 
 #[test]
@@ -269,4 +270,52 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
         probe_root_overrides(&args),
         (Some(PathBuf::from("/mnt/cr")), Some(PathBuf::from("/")))
     );
+
+    // 5. Unset CLI `--root` and unset env `ROOT` yield empty `SolverConfig.root`,
+    //    so `Engine::load_config` uses `LoadOptions::with_unset_root()` and honors
+    //    `make.conf` `ROOT`, while explicit `--root ""` / `ROOT=""` stays `"/"`.
+    let tmp =
+        std::env::temp_dir().join(format!("mortis-e2-07-makeconf-root-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let etc = tmp.join("etc/portage");
+    let target_root = tmp.join("stage3");
+    let repo = tmp.join("repo");
+    let prof = repo.join("profiles/default");
+    fs::create_dir_all(&etc).unwrap();
+    fs::create_dir_all(&target_root).unwrap();
+    fs::create_dir_all(&prof).unwrap();
+    fs::write(prof.join("eapi"), "8\n").unwrap();
+    fs::write(prof.join("make.defaults"), "ARCH=\"amd64\"\n").unwrap();
+    std::os::unix::fs::symlink(&prof, etc.join("make.profile")).unwrap();
+    fs::write(
+        etc.join("make.conf"),
+        format!("ROOT=\"{}\"\n", target_root.display()),
+    )
+    .unwrap();
+    let cfg_unset = solver_config_with_cwd(
+        &NativePaths {
+            config_root: Some(tmp.clone()),
+            root: None,
+            repo_overrides: vec![("gentoo".into(), repo.clone())],
+        },
+        cwd,
+        |_| None,
+    );
+    assert_eq!(cfg_unset.root, PathBuf::new());
+    let loaded_unset = SolverEngine::new(cfg_unset).load_config().unwrap();
+    assert_eq!(loaded_unset.root, target_root);
+
+    let cfg_explicit_empty = solver_config_with_cwd(
+        &NativePaths {
+            config_root: Some(tmp.clone()),
+            root: Some(PathBuf::from("")),
+            repo_overrides: vec![("gentoo".into(), repo)],
+        },
+        cwd,
+        |_| None,
+    );
+    assert_eq!(cfg_explicit_empty.root, PathBuf::from("/"));
+    let loaded_explicit = SolverEngine::new(cfg_explicit_empty).load_config().unwrap();
+    assert_eq!(loaded_explicit.root, PathBuf::from("/"));
+    let _ = fs::remove_dir_all(&tmp);
 }

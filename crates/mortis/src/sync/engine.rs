@@ -462,12 +462,15 @@ pub(crate) fn execute_sync(
     path_override: Option<OsString>,
 ) -> Result<SyncRunOutcome, String> {
     let t0 = Instant::now();
-    let base_opts = LoadOptions {
+    let mut base_opts = LoadOptions {
         config_root: opts.config_root.clone(),
         root: opts.root.clone(),
         repo_overrides: opts.repo_overrides.clone(),
         env_overrides: BTreeMap::new(),
     };
+    if opts.root.as_os_str().is_empty() {
+        base_opts = base_opts.with_unset_root();
+    }
     #[cfg(test)]
     let load_opts = if opts.ignore_host_env {
         base_opts
@@ -482,7 +485,7 @@ pub(crate) fn execute_sync(
     let empty_map = BTreeMap::new();
     let pre_cfg = PortageConfig::load(&load_opts).unwrap_or_else(|_| PortageConfig {
         config_root: load_opts.config_root.clone(),
-        root: load_opts.root.clone(),
+        root: crate::startup::effective_root_or_slash(&load_opts.root).to_path_buf(),
         eprefix: resolve_fallback_eprefix(&load_opts.env_overrides, &empty_map),
         ..PortageConfig::default()
     });
@@ -493,7 +496,7 @@ pub(crate) fn execute_sync(
     let procs = Arc::new(ActiveProcessRegistry::new());
     let ctx = SyncCtx {
         config_root: opts.config_root.clone(),
-        root: opts.root.clone(),
+        root: pre_cfg.root.clone(),
         eprefix: eprefix.clone(),
         proxy_envs,
         procs: Arc::clone(&procs),

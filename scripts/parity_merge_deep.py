@@ -1097,16 +1097,18 @@ def run_merge_deep_suite(
     else:
         print("  [OK] T11b-eapi8-d-symlink-rewrite: 0 VDB/CONTENTS diffs + stripped on-disk symlink")
 
-    # T11c: EAPI 8 IDEPEND merge ordering (resolve + weave both together -> itool merges before iconsumer postinst)
+    # T11c: EAPI 8 IDEPEND merge ordering (isolated same-root `config_root == root`
+    # so D-03 treats it as in-root rather than cross-root BROOT; itool merges before iconsumer postinst).
     t11c_root = base / "t11c_root"
     helpers["init_merged_usr_root"](t11c_root)
+    _write_cfg(t11c_root, profile_target, repos_txt, base, pkgdir, tmpdir)
     env_11c = {
-        **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(t11_cfg), "ROOT": str(t11c_root),
+        **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(t11c_root), "ROOT": str(t11c_root),
         "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
     }
     run_cmd(
         [str(mortis_bin), "weave", "--merge=native", "--ignore-default-opts",
-         "--config-root", str(t11_cfg), "--root", str(t11c_root), "-1", "app-misc/deep-iconsumer"],
+         "--config-root", str(t11c_root), "--root", str(t11c_root), "-1", "app-misc/deep-iconsumer"],
         env=env_11c, check=True,
     )
     chk_11c = t11c_root / "usr/share/deep-iconsumer/idepend-checked.txt"

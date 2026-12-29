@@ -92,6 +92,7 @@ impl Default for SolverConfig {
 #[derive(Debug, Clone)]
 pub struct Engine {
     config: SolverConfig,
+    inherit_host_env: bool,
     hydrator: Arc<dyn EbuildHydrator>,
     set_expander: Arc<dyn SetPluginExpander>,
 }
@@ -102,9 +103,17 @@ impl Engine {
     pub fn new(config: SolverConfig) -> Self {
         Self {
             config,
+            inherit_host_env: true,
             hydrator: Arc::new(PortageHydrator),
             set_expander: Arc::new(PortageSetExpander),
         }
+    }
+
+    /// Controls whether [`Self::load_config`] inherits host environment
+    /// overrides (default `true`; pass `false` for hermetic isolated fixtures).
+    pub fn with_host_env(mut self, inherit: bool) -> Self {
+        self.inherit_host_env = inherit;
+        self
     }
 
     /// Overrides the Cordis [`EbuildHydrator`] used for demand-driven lazy
@@ -130,13 +139,18 @@ impl Engine {
     /// Loads only [`PortageConfig`] from disk for `self.config` plus host
     /// environment overrides (fast ~5 ms config-only load).
     pub fn load_config(&self) -> Result<PortageConfig, PlanError> {
-        let opts = LoadOptions {
+        let mut opts = LoadOptions {
             config_root: self.config.config_root.clone(),
             root: self.config.root.clone(),
             repo_overrides: self.config.repo_overrides.clone(),
             env_overrides: Default::default(),
+        };
+        if self.inherit_host_env {
+            opts = opts.with_host_env();
         }
-        .with_host_env();
+        if self.config.root.as_os_str().is_empty() {
+            opts = opts.with_unset_root();
+        }
         PortageConfig::load(&opts).map_err(|e| PlanError::Source(format!("config: {e}")))
     }
 
@@ -366,19 +380,31 @@ impl Resolver for Engine {
 pub struct NativePlanSource {
     config: SolverConfig,
     request: ResolveRequest,
+    inherit_host_env: bool,
 }
 
 impl NativePlanSource {
     /// Creates a native plan source for `request` against `config`.
     pub fn new(config: SolverConfig, request: ResolveRequest) -> Self {
-        Self { config, request }
+        Self {
+            config,
+            request,
+            inherit_host_env: true,
+        }
+    }
+
+    /// Controls whether config loading inherits host environment overrides
+    /// (default `true`; pass `false` for hermetic isolated fixtures).
+    pub fn with_host_env(mut self, inherit: bool) -> Self {
+        self.inherit_host_env = inherit;
+        self
     }
 }
 
 impl PlanSource for NativePlanSource {
     fn load(&self) -> Result<FetchManifest, PlanError> {
         validate_resolve_filters(&self.request)?;
-        let engine = Engine::new(self.config.clone());
+        let engine = Engine::new(self.config.clone()).with_host_env(self.inherit_host_env);
         let (mut data, load_ms) = engine.load_data()?;
         let (plan, ordered) =
             engine.resolve_with_hydration_internal(&mut data, &self.request, load_ms);

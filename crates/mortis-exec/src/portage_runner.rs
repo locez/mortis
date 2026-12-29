@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mortis_merge::pkg_env::{matching_package_env_maps, resolve_pkg_features, resolve_pkg_var};
 use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
 use tokio::io::AsyncReadExt;
@@ -383,8 +382,7 @@ impl PortageBuildRunner {
     }
     fn effective_niceness(&self, task: &BuildTask) -> Option<libc::c_int> {
         let cfg = self.config.portage_config.as_ref()?;
-        let raw = resolve_pkg_var(
-            cfg,
+        let raw = cfg.resolve_pkg_var(
             "PORTAGE_NICENESS",
             &task.cpv,
             &task.slot,
@@ -395,8 +393,7 @@ impl PortageBuildRunner {
 
     fn effective_ionice_command(&self, task: &BuildTask) -> Option<String> {
         let cfg = self.config.portage_config.as_ref()?;
-        resolve_pkg_var(
-            cfg,
+        cfg.resolve_pkg_var(
             "PORTAGE_IONICE_COMMAND",
             &task.cpv,
             &task.slot,
@@ -412,7 +409,7 @@ impl PortageBuildRunner {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return false;
         };
-        let feats = resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref());
+        let feats = cfg.resolve_pkg_features(&task.cpv, &task.slot, task.repo.as_deref());
         feats.contains("buildpkg") || (feats.contains("buildsyspkg") && task.in_system)
     }
 
@@ -422,7 +419,7 @@ impl PortageBuildRunner {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return false;
         };
-        let feats = resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref());
+        let feats = cfg.resolve_pkg_features(&task.cpv, &task.slot, task.repo.as_deref());
         feats.contains("fail-clean") && !feats.contains("noclean")
     }
 
@@ -436,10 +433,11 @@ impl PortageBuildRunner {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return true;
         };
-        let feats = resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref());
+        let feats = cfg.resolve_pkg_features(&task.cpv, &task.slot, task.repo.as_deref());
         let has_feat_cfg = cfg.features.contains("test")
             || cfg.env_overrides.contains_key("FEATURES")
-            || matching_package_env_maps(cfg, &task.cpv, &task.slot, task.repo.as_deref())
+            || cfg
+                .matching_package_env_maps(&task.cpv, &task.slot, task.repo.as_deref())
                 .iter()
                 .any(|m| m.contains_key("FEATURES"));
         if has_feat_cfg && !feats.contains("test") {
@@ -692,15 +690,15 @@ impl PortageBuildRunner {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return false;
         };
-        resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref()).contains("packdebug")
+        cfg.resolve_pkg_features(&task.cpv, &task.slot, task.repo.as_deref())
+            .contains("packdebug")
     }
 
     fn effective_pkg_install_mask(&self, task: &BuildTask) -> Vec<String> {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return Vec::new();
         };
-        resolve_pkg_var(
-            cfg,
+        cfg.resolve_pkg_var(
             "PKG_INSTALL_MASK",
             &task.cpv,
             &task.slot,

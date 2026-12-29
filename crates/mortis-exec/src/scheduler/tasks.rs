@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mortis_merge::pkg_env::resolve_pkg_features;
 use mortis_plan::{
     ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary,
     PlannedAction, SCHEMA_VERSION,
@@ -216,12 +215,9 @@ pub(super) fn should_run_tests_for_action(
     data: &SolverData,
     run_tests: bool,
 ) -> bool {
-    let pkg_features = resolve_pkg_features(
-        &data.config,
-        &action.cpv,
-        &action.slot,
-        action.repo.as_deref(),
-    );
+    let pkg_features =
+        data.config
+            .resolve_pkg_features(&action.cpv, &action.slot, action.repo.as_deref());
     let feat_test = if data.config.features.contains("test") && !pkg_features.contains("test") {
         false
     } else {

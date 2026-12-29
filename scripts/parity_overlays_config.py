@@ -709,13 +709,17 @@ def _run_wave13_config_and_env_cases(
         "SSL_CERT_FILE": "",
     }
     common = ["--ignore-default-opts", "--config-root", str(ep), "--root", str(ep)]
-    for tag, cmd, expect_substr in (
-        ("H_ENV-resolve", [str(mortis_bin), "resolve", *common, "--json", "-1", "--dynamic-deps=n", "app-misc/star-penv"], '"app-misc/star-penv-1.0"'),
-        ("H_ENV-show", [str(mortis_bin), "show", *common, "app-misc/star-penv"], "app-misc/star-penv"),
-        ("H_ENV-doctor", [str(mortis_bin), "doctor", *common, "--json"], '"healthy"'),
+    for tag, cmd, expect_substr, ok_rcs in (
+        ("H_ENV-resolve", [str(mortis_bin), "resolve", *common, "--json", "-1", "--dynamic-deps=n", "app-misc/star-penv"], '"app-misc/star-penv-1.0"', (0,)),
+        ("H_ENV-show", [str(mortis_bin), "show", *common, "app-misc/star-penv"], "app-misc/star-penv", (0,)),
+        # `doctor --json` exits 1 whenever health findings are reported (e.g. C11b's uninstalled package.env atom).
+        ("H_ENV-doctor", [str(mortis_bin), "doctor", *common, "--json"], '"healthy"', (0, 1)),
     ):
         p = __import__("subprocess").run(cmd, env=hostile_env, cwd=str(poison_dir), text=True, capture_output=True)
-        if p.returncode != 0 or expect_substr not in p.stdout:
+        bad_rc = p.returncode not in ok_rcs
+        hijacked = "HIJACKED_" in p.stdout or "HIJACKED_" in p.stderr
+        bad_stderr = tag == "H_ENV-doctor" and p.stderr.strip() != ""
+        if bad_rc or expect_substr not in p.stdout or hijacked or bad_stderr:
             msg = f"[{tag}] hostile env failed rc={p.returncode}: stderr={p.stderr[-300:]!r} stdout={p.stdout[-200:]!r}"
             print(f"  [FAIL] {msg}")
             failures.append(msg)

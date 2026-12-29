@@ -263,12 +263,12 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
         scrub_outer_portage_env: false,
     };
     let read_only = args.dry_run || args.emit_plan;
-    let (mut manifest, allowed_pkgdirs) = match &args.plan {
+    let (mut manifest, fetch_cfg) = match &args.plan {
         // `fetch --plan <file>` NEVER invokes lifecycle hooks (`docs/HOOKS.md` §2.4)
         // and never trusts arbitrary `base_dir` overrides from external plan JSON.
         PlanInput::File(path) => (
             FilePlan(path.clone()).load().map_err(format_plan_error)?,
-            Vec::new(),
+            None,
         ),
         PlanInput::Probe(emerge_args) => {
             let (probe_cr, probe_root) = probe_root_overrides(emerge_args);
@@ -293,7 +293,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 return Ok(code);
             }
             env.config_root = Some(cfg.config_root.clone());
-            env.root = Some(cfg.root.clone());
+            env.root = (!cfg.root.as_os_str().is_empty()).then(|| cfg.root.clone());
             let spin_ok = args.output == Output::Human
                 && !args.emit_plan
                 && args.verbosity != Verbosity::Quiet;
@@ -305,15 +305,12 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             .load()
             .map_err(format_plan_error);
             spin.stop();
-            let cfg_for_allow = if !hook_exec::hooks_disabled(args.no_hooks) && !read_only {
+            let cfg_for_fetch = if !hook_exec::hooks_disabled(args.no_hooks) && !read_only {
                 wiring::load_portage_config(&cfg).ok().or(loaded_cfg)
             } else {
                 loaded_cfg
             };
-            let allowed_pkgdirs = cfg_for_allow
-                .map(|c| c.binrepos.into_iter().filter_map(|b| b.location).collect())
-                .unwrap_or_default();
-            (res?, allowed_pkgdirs)
+            (res?, cfg_for_fetch)
         }
         PlanInput::Native {
             paths,
@@ -326,7 +323,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             let baseline_color = args.color;
             let cfg = solver_config(paths);
             env.config_root = Some(cfg.config_root.clone());
-            env.root = Some(cfg.root.clone());
+            env.root = (!cfg.root.as_os_str().is_empty()).then(|| cfg.root.clone());
 
             let (config, (req, verbosity, color)) = match cold_start_readonly(
                 "fetch",
@@ -384,15 +381,9 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 }
                 return Ok(1);
             }
-            let allowed_pkgdirs = data
-                .config
-                .binrepos
-                .iter()
-                .filter_map(|b| b.location.clone())
-                .collect();
             let manifest =
                 SolverEngine::build_manifest_for_plan(&data, &plan).map_err(format_plan_error)?;
-            (manifest, allowed_pkgdirs)
+            (manifest, Some(data.config))
         }
     };
     if let Some(distdir) = args.distdir {
@@ -412,8 +403,21 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
         .inject::<FetchManifest>("fetch")
         .map_err(|e| e.to_string())?;
     let dashboard = caps.optional::<output::FetchDashboard>().cloned();
-    let engine = Engine::new(
-        HttpTransport::new(),
+    let allowed_pkgdirs = fetch_cfg
+        .as_ref()
+        .map(|c| {
+            c.binrepos
+                .iter()
+                .filter_map(|b| b.location.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let transport = match &fetch_cfg {
+        Some(c) => HttpTransport::from_make_conf(&c.make_conf),
+        None => HttpTransport::new(),
+    };
+    let mut engine = Engine::new(
+        transport,
         EngineOptions {
             jobs: args.jobs,
             per_host: args.per_host,
@@ -422,6 +426,11 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             allowed_pkgdirs,
         },
     );
+    if let Some(c) = &fetch_cfg {
+        engine = engine
+            .with_resume_min_size(c.fetch_resume_min_size())
+            .with_checksum_filter(c.checksum_filter());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

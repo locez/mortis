@@ -818,7 +818,7 @@ def _read_path_xattrs(p: Path, check_ownership: bool) -> tuple[tuple[str, bytes]
     return tuple(out)
 
 
-def snapshot_tree(root: Path, check_ownership: bool, eprefix: str = ""):
+def snapshot_tree(root: Path, check_ownership: bool, eprefix: str = "", check_xattrs: bool = True):
     entries, inodes = {}, {}
     pfx = eprefix.strip("/")
     ignored = IGNORED_REL_PREFIXES + (tuple(f"{pfx}/{x}" for x in IGNORED_REL_PREFIXES) if pfx else ())
@@ -835,11 +835,11 @@ def snapshot_tree(root: Path, check_ownership: bool, eprefix: str = ""):
             if stat.S_ISLNK(st.st_mode):
                 entries[rel] = ("sym", os.readlink(p))
             elif stat.S_ISDIR(st.st_mode):
-                xattrs = _read_path_xattrs(p, check_ownership)
+                xattrs = _read_path_xattrs(p, check_ownership) if check_xattrs else ()
                 rec = ("dir", mode, st.st_uid, st.st_gid) if check_ownership else ("dir", mode)
                 entries[rel] = (*rec, xattrs) if xattrs else rec
             elif stat.S_ISREG(st.st_mode):
-                xattrs = _read_path_xattrs(p, check_ownership)
+                xattrs = _read_path_xattrs(p, check_ownership) if check_xattrs else ()
                 rec = ("reg", mode, hash_file(p, "sha256"), xattrs)
                 entries[rel] = (*rec, st.st_uid, st.st_gid) if check_ownership else rec
                 if st.st_nlink > 1:
@@ -884,9 +884,10 @@ def diff_roots(
     eprefix: str = "",
     extra_vdb_keys: tuple[str, ...] = (),
     ignore_vdb_keys: tuple[str, ...] = (),
+    check_xattrs: bool = True,
 ) -> list[str]:
-    e_ref, hl_ref = snapshot_tree(root_ref, check_ownership, eprefix=eprefix)
-    e_nat, hl_nat = snapshot_tree(root_nat, check_ownership, eprefix=eprefix)
+    e_ref, hl_ref = snapshot_tree(root_ref, check_ownership, eprefix=eprefix, check_xattrs=check_xattrs)
+    e_nat, hl_nat = snapshot_tree(root_nat, check_ownership, eprefix=eprefix, check_xattrs=check_xattrs)
     diffs = (
         [f"missing in native: {p}" for p in sorted(set(e_ref) - set(e_nat))]
         + [f"extra in native: {p}" for p in sorted(set(e_nat) - set(e_ref))]

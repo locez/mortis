@@ -59,7 +59,7 @@ pub(crate) fn capture_pre_sync_baseline(
     }
     let pre_config = PortageConfig {
         config_root: load_opts.config_root.clone(),
-        root: load_opts.root.clone(),
+        root: crate::startup::effective_root_or_slash(&load_opts.root).to_path_buf(),
         eprefix: eprefix.to_owned(),
         repos,
         ..PortageConfig::default()

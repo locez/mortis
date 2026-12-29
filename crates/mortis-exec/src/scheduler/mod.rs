@@ -209,8 +209,8 @@ impl Scheduler {
                     .iter()
                     .filter_map(|b| b.location.clone())
                     .collect();
-                Arc::new(MortisFetcher::new(
-                    HttpTransport::new(),
+                let engine = mortis_fetch::Engine::new(
+                    HttpTransport::from_make_conf(&data.config.make_conf),
                     EngineOptions {
                         jobs: self.options.fetch_jobs.max(1),
                         per_host: self.options.per_host.max(1),
@@ -218,7 +218,10 @@ impl Scheduler {
                         dry_run: false,
                         allowed_pkgdirs,
                     },
-                ))
+                )
+                .with_resume_min_size(data.config.fetch_resume_min_size())
+                .with_checksum_filter(data.config.checksum_filter());
+                Arc::new(MortisFetcher::from_engine(engine))
             });
         let verifier = caps.optional::<Arc<dyn SignatureVerifier>>().cloned();
         let host_probe: Arc<dyn HostProbe> = caps

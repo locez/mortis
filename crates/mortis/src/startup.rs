@@ -77,6 +77,17 @@ pub(crate) fn solver_config_with(
     solver_config_with_cwd(paths, &cwd, env)
 }
 
+/// Returns `root` when non-empty, or `"/"` when `SolverConfig.root` was left
+/// unset (empty) so [`mortis_store::config::LoadOptions::with_unset_root`] can
+/// honor `make.conf` `ROOT`.
+pub(crate) fn effective_root_or_slash(root: &Path) -> &Path {
+    if root.as_os_str().is_empty() {
+        Path::new("/")
+    } else {
+        root
+    }
+}
+
 pub(crate) fn solver_config_with_cwd(
     paths: &NativePaths,
     cwd: &Path,
@@ -95,7 +106,14 @@ pub(crate) fn solver_config_with_cwd(
         Some(p) => {
             normalize_root_opt(Some(p.as_os_str()), cwd).unwrap_or_else(|| PathBuf::from("/"))
         }
-        None => env_norm("ROOT").unwrap_or_else(|| PathBuf::from("/")),
+        None => match env("ROOT") {
+            Some(raw) => {
+                normalize_root_opt(Some(raw.as_os_str()), cwd).unwrap_or_else(|| PathBuf::from("/"))
+            }
+            // Neither `--root` nor env `ROOT` was supplied: leave unset so
+            // `LoadOptions::with_unset_root()` honors `make.conf` `ROOT`.
+            None => PathBuf::new(),
+        },
     };
     SolverConfig {
         config_root,
@@ -310,7 +328,11 @@ pub(crate) fn run_pre_resolve_phase(
     let fail_closed = is_effective_root() || !read_only;
     let discovery =
         hook_exec::discover_for_command(&cfg.config_root, no_hooks, fail_closed, color)?;
-    let ctx = HookContext::new(command, &cfg.root, &cfg.config_root);
+    let ctx = HookContext::new(
+        command,
+        effective_root_or_slash(&cfg.root),
+        &cfg.config_root,
+    );
     match hook_exec::run_pre_resolve(
         &discovery,
         &ctx,
@@ -404,7 +426,7 @@ pub(crate) fn cold_start_writable<A: WritableStartupArgs>(
             args = A::replay_defaults(&baseline, config, false);
             config.eroot()
         }
-        Err(_) => cfg.root.clone(),
+        Err(_) => effective_root_or_slash(&cfg.root).to_path_buf(),
     };
     if !args.is_read_only() {
         if !preflight_vdb(&mut args, &initial_eroot, &mut preflight_downgraded_pretend)? {

@@ -498,8 +498,14 @@ pub struct MortisFetcher<T> {
 impl<T: Transport + 'static> MortisFetcher<T> {
     /// Wraps `transport` and `options` in a reusable [`mortis_fetch::Engine`].
     pub fn new(transport: T, options: EngineOptions) -> Self {
+        Self::from_engine(FetchEngine::new(transport, options))
+    }
+
+    /// Wraps a pre-configured [`mortis_fetch::Engine`] (e.g., with
+    /// `PORTAGE_FETCH_RESUME_MIN_SIZE` and `PORTAGE_CHECKSUM_FILTER`).
+    pub fn from_engine(engine: FetchEngine<T>) -> Self {
         Self {
-            engine: Arc::new(FetchEngine::new(transport, options)),
+            engine: Arc::new(engine),
         }
     }
 }

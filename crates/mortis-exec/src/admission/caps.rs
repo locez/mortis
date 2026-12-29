@@ -7,7 +7,6 @@ use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use mortis_merge::pkg_env::{matching_package_env_maps, pre_env_var, resolve_pkg_var};
 use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
 
@@ -41,16 +40,10 @@ pub fn existing_caps_for_pkg(
     slot_str: &str,
     repo: Option<&str>,
 ) -> ExistingCaps {
-    let raw_makeopts = resolve_pkg_var(config, "MAKEOPTS", cpv_str, slot_str, repo);
-    let raw_ninjaopts = resolve_pkg_var(config, "NINJAOPTS", cpv_str, slot_str, repo);
-    let cmake_raw = resolve_pkg_var(
-        config,
-        "CMAKE_BUILD_PARALLEL_LEVEL",
-        cpv_str,
-        slot_str,
-        repo,
-    );
-    let cargo_raw = resolve_pkg_var(config, "CARGO_BUILD_JOBS", cpv_str, slot_str, repo);
+    let raw_makeopts = config.resolve_pkg_var("MAKEOPTS", cpv_str, slot_str, repo);
+    let raw_ninjaopts = config.resolve_pkg_var("NINJAOPTS", cpv_str, slot_str, repo);
+    let cmake_raw = config.resolve_pkg_var("CMAKE_BUILD_PARALLEL_LEVEL", cpv_str, slot_str, repo);
+    let cargo_raw = config.resolve_pkg_var("CARGO_BUILD_JOBS", cpv_str, slot_str, repo);
 
     ExistingCaps {
         make_jobs: raw_makeopts.as_deref().and_then(parse_jobs_flag),
@@ -82,7 +75,7 @@ pub fn portage_tmpdir_override(
         return None;
     }
     let mut found: Option<&str> = None;
-    for env_map in matching_package_env_maps(config, cpv_str, slot_str, repo) {
+    for env_map in config.matching_package_env_maps(cpv_str, slot_str, repo) {
         if let Some(val) = env_map.get("PORTAGE_TMPDIR").filter(|s| !s.is_empty()) {
             found = Some(val.as_str());
         }
@@ -137,10 +130,10 @@ pub(crate) fn sandbox_write_for_pkg_os(
     if let Some(val) = env_sandbox_write {
         push_bytes(val.as_bytes());
     }
-    if let Some(val) = pre_env_var(config, "SANDBOX_WRITE") {
+    if let Some(val) = config.pre_env_var("SANDBOX_WRITE") {
         push_bytes(val.as_bytes());
     }
-    for env_map in matching_package_env_maps(config, cpv_str, slot_str, repo) {
+    for env_map in config.matching_package_env_maps(cpv_str, slot_str, repo) {
         if let Some(val) = env_map.get("SANDBOX_WRITE") {
             push_bytes(val.as_bytes());
         }
@@ -189,7 +182,8 @@ pub fn portage_tmpdir_for_pkg(
     slot_str: &str,
     repo: Option<&str>,
 ) -> PathBuf {
-    resolve_pkg_var(config, "PORTAGE_TMPDIR", cpv_str, slot_str, repo)
+    config
+        .resolve_pkg_var("PORTAGE_TMPDIR", cpv_str, slot_str, repo)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/tmp"))

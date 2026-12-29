@@ -495,8 +495,8 @@ def _run_merge_torture_t1_t5(
 
     failures = []
 
-    def check_step(label: str, r_ref: Path = root_ref, r_nat: Path = root_nat, eprefix: str = ""):
-        diffs = helpers["diff_roots"](r_ref, r_nat, check_ownership=is_root, eprefix=eprefix)
+    def check_step(label: str, r_ref: Path = root_ref, r_nat: Path = root_nat, eprefix: str = "", check_xattrs: bool = True):
+        diffs = helpers["diff_roots"](r_ref, r_nat, check_ownership=is_root, eprefix=eprefix, check_xattrs=check_xattrs)
         if diffs:
             print(f"  [FAIL] {label}: {len(diffs)} diff(s)")
             for d in diffs[:15]:
@@ -617,9 +617,13 @@ def _run_merge_torture_t1_t5(
             failures.append(f"[T3c] stale preserved lib not reclaimed: {stale}")
 
     # T4a: hardlinks, xattr, paths with spaces (standard ROOT)
+    # Note: Portage 3.0.83's `portage/gpkg.py` unpacks GPKGs via Python's stdlib
+    # `tarfile.extract()`, which drops PAX `SCHILY.xattr.*` headers, whereas
+    # `mortis-merge` preserves them; skip xattr equality in `diff_roots` here and
+    # assert the preserved `user.mortis_parity` xattr directly on `root_nat` below.
     merge_both(["=app-misc/torture-attrs-1.0"])
     merge_both(["=app-misc/torture-attrs-2.0"])
-    check_step(f"T4a-hardlinks-xattr({int(xattr_ok)})-spaces")
+    check_step(f"T4a-hardlinks-xattr({int(xattr_ok)})-spaces", check_xattrs=False)
     st_a, st_b = os.lstat(root_nat / "usr/share/hl/alpha"), os.lstat(root_nat / "usr/share/hl/beta")
     if st_a.st_ino != st_b.st_ino:
         failures.append("[T4a] hardlink pair alpha/beta lost shared inode in native merge")

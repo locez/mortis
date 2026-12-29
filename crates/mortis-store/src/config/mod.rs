@@ -27,7 +27,7 @@ use paths::{
 };
 use pkg_env::promote_global_package_env;
 pub use pkg_env::{
-    DEFAULT_FETCH_RESUME_MIN_SIZE, GLOBAL_ONLY_VARS, is_global_only_var,
+    DEFAULT_FETCH_RESUME_MIN_SIZE, GLOBAL_ONLY_VARS, apply_incremental_paths, is_global_only_var,
     parse_fetch_resume_min_size,
 };
 use profile::{

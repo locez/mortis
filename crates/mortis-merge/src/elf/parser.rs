@@ -1,6 +1,7 @@
 //! Image ELF walker delegating single-file ELF32/ELF64 parsing to
 //! [`mortis_store::elf::scan_elf_file`].
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,11 +15,16 @@ use crate::root_path::{normalize_rel_path, resolve_in_root_rel};
 /// Refreshes `build-info/NEEDED.ELF.2` against files actually present in
 /// `image_dir` after `INSTALL_MASK`, `instprep`, and `pkg_preinst` (`M-04`).
 ///
-/// - When `must_rescan` is true (`pkg_preinst` or `instprep` ran), always
-///   re-scans `image_dir` and overwrites (or removes if empty) `NEEDED.ELF.2`.
+/// - When `must_rescan` is true (`pkg_preinst` or `instprep` ran), scans
+///   `image_dir` and reconciles against any pre-existing `NEEDED.ELF.2`:
+///   unchanged ELF entries keep their original line order and `arch` label
+///   verbatim, while removed, added, or mutated ELFs update the file (keeping
+///   empty `""` if `NEEDED.ELF.2` already existed on disk).
 /// - Otherwise, if `NEEDED.ELF.2` already exists, filters out any entries whose
-///   files are absent from `image_dir` and rewrites (or removes) it when changed.
-/// - Otherwise, reuses `pre_scanned` when valid or scans `image_dir`.
+///   files are absent from `image_dir` and rewrites it (possibly empty `""`)
+///   when changed.
+/// - Otherwise, reuses `pre_scanned` when valid or scans `image_dir`, writing
+///   `NEEDED.ELF.2` only when non-empty.
 pub(crate) fn refresh_needed_elf_2(
     build_info_dir: &Path,
     image_dir: &Path,
@@ -26,31 +32,63 @@ pub(crate) fn refresh_needed_elf_2(
     pre_scanned: Option<Vec<NeededEntry>>,
 ) -> Result<Vec<NeededEntry>, MergeError> {
     let needed_file = build_info_dir.join("NEEDED.ELF.2");
-    let write_or_remove = |elfs: &[NeededEntry]| -> Result<(), MergeError> {
-        if elfs.is_empty() {
-            match fs::remove_file(&needed_file) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-                Err(source) => Err(MergeError::Io {
-                    path: needed_file.clone(),
-                    source,
-                }),
-            }
-        } else {
-            fs::write(&needed_file, format_needed_elf_2(elfs)).map_err(|source| MergeError::Io {
-                path: needed_file.clone(),
-                source,
-            })
+    let existed = needed_file.is_file();
+    let write_needed = |elfs: &[NeededEntry]| -> Result<(), MergeError> {
+        if elfs.is_empty() && !existed {
+            return Ok(());
         }
+        fs::write(&needed_file, format_needed_elf_2(elfs)).map_err(|source| MergeError::Io {
+            path: needed_file.clone(),
+            source,
+        })
     };
 
     if must_rescan {
-        let elfs = scan_image_elfs(image_dir)?;
-        write_or_remove(&elfs)?;
-        return Ok(elfs);
+        let scanned = scan_image_elfs(image_dir)?;
+        if existed {
+            let text = fs::read_to_string(&needed_file).map_err(|source| MergeError::Io {
+                path: needed_file.clone(),
+                source,
+            })?;
+            let existing = parse_needed_elf_2(&text)?;
+            let mut by_path: BTreeMap<String, NeededEntry> = scanned
+                .into_iter()
+                .map(|e| (normalize_rel_path(&e.filename), e))
+                .collect();
+            let mut merged = Vec::with_capacity(existing.len());
+            let mut changed = false;
+            for old in existing {
+                let key = normalize_rel_path(&old.filename);
+                match by_path.remove(&key) {
+                    Some(fresh) => {
+                        if old.soname == fresh.soname
+                            && old.runpaths == fresh.runpaths
+                            && old.needed == fresh.needed
+                            && old.effective_category() == fresh.effective_category()
+                        {
+                            merged.push(old);
+                        } else {
+                            changed = true;
+                            merged.push(fresh);
+                        }
+                    }
+                    None => changed = true,
+                }
+            }
+            if !by_path.is_empty() {
+                changed = true;
+                merged.extend(by_path.into_values());
+            }
+            if changed {
+                write_needed(&merged)?;
+            }
+            return Ok(merged);
+        }
+        write_needed(&scanned)?;
+        return Ok(scanned);
     }
 
-    if needed_file.is_file() {
+    if existed {
         let text = fs::read_to_string(&needed_file).map_err(|source| MergeError::Io {
             path: needed_file.clone(),
             source,
@@ -66,7 +104,7 @@ pub(crate) fn refresh_needed_elf_2(
             .cloned()
             .collect();
         if filtered.len() != parsed.len() {
-            write_or_remove(&filtered)?;
+            write_needed(&filtered)?;
         }
         return Ok(filtered);
     }
@@ -76,7 +114,7 @@ pub(crate) fn refresh_needed_elf_2(
         None => scan_image_elfs(image_dir)?,
     };
     if !elfs.is_empty() {
-        write_or_remove(&elfs)?;
+        write_needed(&elfs)?;
     }
     Ok(elfs)
 }

@@ -41,12 +41,28 @@ pub(crate) fn broot_eroot(config: &PortageConfig) -> PathBuf {
     }
 }
 
-/// Returns `true` when `config` targets an alternate `ROOT != /` whose
-/// effective root differs from build-host [`broot_eroot`].
+/// Returns `true` when `config` targets an alternate cross-root `ROOT != /`
+/// whose build host [`broot_eroot`] differs from `config.eroot()`.
+///
+/// An isolated self-contained prefix/fixture where `config.root == config.config_root`
+/// (without an explicit differing `BROOT`) represents a single-root environment
+/// (`BROOT == ROOT`, like `PORTAGE_OVERRIDE_EPREFIX`) and is NOT cross-root.
 pub(crate) fn is_cross_root(config: &PortageConfig) -> bool {
-    !config.root.as_os_str().is_empty()
-        && config.root != Path::new("/")
-        && broot_eroot(config) != config.eroot()
+    if config.root.as_os_str().is_empty() || config.root == Path::new("/") {
+        return false;
+    }
+    if let Some(broot) = config
+        .var("BROOT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        return broot != config.eroot();
+    }
+    if !config.config_root.as_os_str().is_empty() && config.root == config.config_root {
+        return false;
+    }
+    broot_eroot(config) != config.eroot()
 }
 
 /// Stores a freshly loaded `BROOT` VDB snapshot for `broot_path`, evicting old

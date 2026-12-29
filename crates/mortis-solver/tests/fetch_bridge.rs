@@ -230,7 +230,8 @@ fn native_plan_source_fetch_manifest_parity() {
             repo_overrides: Vec::new(),
         },
         req(&["app-misc/diskpkg"]),
-    );
+    )
+    .with_host_env(false);
     let disk_manifest = nps.load().unwrap();
     assert_eq!(disk_manifest.distfiles.len(), 1);
     assert_eq!(disk_manifest.distfiles[0].filename, "diskpkg-1.0.tar.xz");

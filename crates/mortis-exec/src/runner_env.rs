@@ -10,7 +10,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use mortis_merge::pkg_env::{resolve_pkg_features, resolve_pkg_var};
 use mortis_pms::{Cpv, IuseEntry, Keyword, Slot, parse_iuse};
 use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator, eval_token_expr};
@@ -147,8 +146,9 @@ pub(crate) fn restrict_blocks_test(
     if restrict.trim().is_empty() {
         return false;
     }
-    let allow_raw =
-        resolve_pkg_var(config, "ALLOW_TEST", cpv_str, slot_str, repo).unwrap_or_default();
+    let allow_raw = config
+        .resolve_pkg_var("ALLOW_TEST", cpv_str, slot_str, repo)
+        .unwrap_or_default();
     let allow_test: Vec<&str> = allow_raw.split_whitespace().collect();
     if allow_test.contains(&"all") {
         return false;
@@ -203,8 +203,8 @@ pub(crate) fn pkg_test_allowed(
     // lightweight config view so `UseEvaluator::eval_use` uses exact Portage
     // precedence while preserving any `package.env` `USE` overrides.
     let mut eff_cfg = config.clone();
-    eff_cfg.features = resolve_pkg_features(config, cpv_str, slot_str, repo);
-    if let Some(allow_test) = resolve_pkg_var(config, "ALLOW_TEST", cpv_str, slot_str, repo) {
+    eff_cfg.features = config.resolve_pkg_features(cpv_str, slot_str, repo);
+    if let Some(allow_test) = config.resolve_pkg_var("ALLOW_TEST", cpv_str, slot_str, repo) {
         eff_cfg.vars.insert("ALLOW_TEST".to_owned(), allow_test);
     } else {
         eff_cfg.vars.remove("ALLOW_TEST");

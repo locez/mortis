@@ -760,6 +760,41 @@ fn m04_stale_needed_elf_2_filtered_after_mask_rescanned_after_preinst_and_ghosts
         "NEEDED.ELF.2 must be rescanned after pkg_preinst: {mut_needed}"
     );
 
+    // 3b. Existing empty `NEEDED.ELF.2` on a non-ELF package with `pkg_preinst`
+    //     must be preserved as empty `""` (matching Portage `ref=''`) instead of unlinked,
+    //     and unchanged ELFs under `pkg_preinst` must keep their original line order/arch.
+    let staged_non_elf = fx.stage("app-misc/noelf-1.0", "0", "preinst", |img, bi| {
+        put(img, "/usr/share/noelf/readme.txt", 0o644, b"plain text\n");
+        fs::write(bi.join("NEEDED.ELF.2"), "").unwrap();
+    });
+    MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
+        .merge_staged(&staged_non_elf)
+        .unwrap();
+    let noelf_needed = fx.cfg.vdb_dir.join("app-misc/noelf-1.0/NEEDED.ELF.2");
+    assert!(
+        noelf_needed.is_file(),
+        "pre-existing empty NEEDED.ELF.2 must be kept on disk"
+    );
+    assert_eq!(fs::read_to_string(&noelf_needed).unwrap(), "");
+
+    let lib_keep_z = build_elf64_le(Some("libkeepz.so.1"), &[]);
+    let lib_keep_a = build_elf64_le(Some("libkeepa.so.1"), &[]);
+    let custom_order = "X86_64;/usr/lib64/libz_first.so.1;libkeepz.so.1;;;x86_64\n\
+                        X86_64;/usr/lib64/liba_second.so.1;libkeepa.so.1;;;x86_64\n";
+    let staged_keep = fx.stage("app-misc/keeporder-1.0", "0", "preinst", |img, bi| {
+        put(img, "/usr/lib64/libz_first.so.1", 0o755, &lib_keep_z);
+        put(img, "/usr/lib64/liba_second.so.1", 0o755, &lib_keep_a);
+        fs::write(bi.join("NEEDED.ELF.2"), custom_order).unwrap();
+    });
+    MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
+        .merge_staged(&staged_keep)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(fx.cfg.vdb_dir.join("app-misc/keeporder-1.0/NEEDED.ELF.2")).unwrap(),
+        custom_order,
+        "unchanged ELFs under pkg_preinst must preserve original NEEDED.ELF.2 verbatim"
+    );
+
     // 4. `index_new_providers` directly skips ghost `new_elfs` absent from `new_contents`.
     let lm = LinkageMap::from_vdb(&fx.cfg.vdb_dir).unwrap();
     let ghost = vec![NeededEntry {

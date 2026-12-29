@@ -235,7 +235,7 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     if removed.is_empty() {
         return Ok(0);
     }
-    let hook_ctx = HookContext::new("deselect", &cfg.root, &cfg.config_root);
+    let hook_ctx = HookContext::new("deselect", &config.root, &config.config_root);
     let out_mode = if args.json {
         Output::Json
     } else {

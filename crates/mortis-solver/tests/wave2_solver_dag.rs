@@ -182,6 +182,7 @@ fn d01_depclean_fails_closed_on_unparseable_or_wildcard_root_atoms() {
         root: plug_root,
         repo_overrides: Vec::new(),
     })
+    .with_host_env(false)
     .with_set_expander(wild_expander);
     let err = plug_engine
         .depclean(&DepcleanRequest::default())
@@ -229,7 +230,8 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
         config_root: cfg_root,
         root: target_root.clone(),
         repo_overrides: Vec::new(),
-    });
+    })
+    .with_host_env(false);
     let mut cfg = engine.load_config().unwrap();
     // Inject hermetic BROOT (Portage blacklists BROOT from make.conf/env).
     cfg.vars
@@ -284,6 +286,30 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
         removed,
         ["dev-build/orphan-bdep-1.0"],
         "cross-root depclean must not protect BDEPEND inside target ROOT"
+    );
+
+    // Part D: Isolated same-root fixture (`config_root == root`, no explicit BROOT)
+    // is NOT cross-root: `BDEPEND`/`IDEPEND` resolve normally in-root.
+    let same_root = tmp.path().join("same_root");
+    setup_minimal_portage_root(&same_root, &repo_dir);
+    let same_engine = Engine::new(SolverConfig {
+        config_root: same_root.clone(),
+        root: same_root,
+        repo_overrides: Vec::new(),
+    })
+    .with_host_env(false);
+    let (same_data, _) = same_engine.load_data().unwrap();
+    let same_plan = Engine::resolve_loaded(&same_data, &req(&["app-misc/cross-app"]));
+    assert!(same_plan.is_resolved(), "{:?}", same_plan.conflict);
+    assert_eq!(
+        cpvs(&same_plan),
+        [
+            "dev-build/host-itool-1.0",
+            "dev-build/host-tool-1.0",
+            "dev-libs/target-lib-1.0",
+            "app-misc/cross-app-1.0",
+        ],
+        "isolated same-root (`config_root == root`) must resolve BDEPEND/IDEPEND in-root"
     );
 }
 
@@ -426,6 +452,30 @@ fn d06_same_slot_hard_blocker_and_build_time_soft_blocker_orientation() {
             .deps
             .iter()
             .any(|d| d.target_index == 0 && d.kind == DepEdgeKind::SoftBlocker)
+    );
+
+    // Part C: DEPEND hard blocker (`!!<app-misc/hb-old-2.0`) against an in-slot
+    // replacement upgrade MUST emit `DepEdgeKind::HardBlocker` so the scheduler
+    // marks the replacement as a merge barrier (`M94d-hard-blocker-barrier`).
+    let mut eco_hb = EcoBuilder::new();
+    eco_hb.vdb("app-misc/hb-old-1.0");
+    eco_hb.repo("app-misc/hb-old-2.0");
+    eco_hb
+        .repo("app-misc/hb-new-1.0")
+        .depend("!!<app-misc/hb-old-2.0");
+    let plan_hb = Engine::resolve_loaded(&eco_hb.build(), &req(&["app-misc/hb-new"]));
+    assert!(plan_hb.is_resolved(), "{:?}", plan_hb.conflict);
+    assert_eq!(
+        cpvs(&plan_hb),
+        ["app-misc/hb-old-2.0", "app-misc/hb-new-1.0"]
+    );
+    assert!(
+        plan_hb.actions[1]
+            .deps
+            .iter()
+            .any(|d| d.target_index == 0 && d.kind == DepEdgeKind::HardBlocker),
+        "DEPEND hard blocker replacement must keep HardBlocker edge for barrier: {:?}",
+        plan_hb.actions[1].deps
     );
 }
 

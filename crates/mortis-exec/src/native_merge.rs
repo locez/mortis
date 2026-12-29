@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mortis_merge::pkg_env::{resolve_pkg_features, resolve_pkg_var};
 use mortis_merge::{
     LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseRequest, PreparedBinpkg,
     StagedMergeInput,
@@ -246,9 +245,11 @@ impl NativeMergeProvider {
         repo: Option<&str>,
     ) -> (Option<String>, Option<String>) {
         if let Some(pcfg) = &self.portage_config {
-            let system = resolve_pkg_var(pcfg, "PORTAGE_ELOG_SYSTEM", cpv_str, slot_str, repo)
+            let system = pcfg
+                .resolve_pkg_var("PORTAGE_ELOG_SYSTEM", cpv_str, slot_str, repo)
                 .or_else(|| self.elog_system.clone());
-            let classes = resolve_pkg_var(pcfg, "PORTAGE_ELOG_CLASSES", cpv_str, slot_str, repo)
+            let classes = pcfg
+                .resolve_pkg_var("PORTAGE_ELOG_CLASSES", cpv_str, slot_str, repo)
                 .or_else(|| self.elog_classes.clone());
             return (system, classes);
         }
@@ -259,7 +260,7 @@ impl NativeMergeProvider {
     /// in strict Portage `env > package.env > make.conf` order (honoring `-*`) (`E2-01`).
     fn effective_sig_flags(&self, task: &BinpkgMergeTask) -> (bool, bool) {
         if let Some(pcfg) = &self.portage_config {
-            let feats = resolve_pkg_features(pcfg, &task.cpv, &task.slot, task.repo.as_deref());
+            let feats = pcfg.resolve_pkg_features(&task.cpv, &task.slot, task.repo.as_deref());
             return (
                 feats.contains("binpkg-request-signature"),
                 feats.contains("binpkg-ignore-signature"),

@@ -272,7 +272,8 @@ fn engine_why_loads_only_config_and_vdb_without_repos() {
         config_root: root.clone(),
         root: root.clone(),
         repo_overrides: Vec::new(),
-    });
+    })
+    .with_host_env(false);
     let report = engine.why("lib").unwrap();
     assert_eq!(report.resolved_atom, "dev-libs/lib");
     assert_eq!(report.targets.len(), 1);

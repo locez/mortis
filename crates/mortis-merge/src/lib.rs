@@ -14,7 +14,6 @@ pub mod finalize;
 pub mod fs_ops;
 pub mod mask;
 pub mod mtimedb;
-pub mod pkg_env;
 mod preflight;
 pub mod prepare;
 mod preserved;
@@ -385,12 +384,12 @@ impl MergeConfig {
         slot: &str,
         repo: Option<&str>,
     ) {
-        if pkg_env::matching_package_env_maps(config, cpv, slot, repo).is_empty() {
+        if config.matching_package_env_maps(cpv, slot, repo).is_empty() {
             return;
         }
         let mut eff = config.clone();
-        eff.features = pkg_env::resolve_pkg_features(config, cpv, slot, repo);
-        if let Some(val) = pkg_env::resolve_pkg_var(config, "FEATURES", cpv, slot, repo) {
+        eff.features = config.resolve_pkg_features(cpv, slot, repo);
+        if let Some(val) = config.resolve_pkg_var("FEATURES", cpv, slot, repo) {
             eff.vars.insert("FEATURES".to_owned(), val);
         }
         // Per Portage `const.py:125-138` & `special_env_vars.py:354`,
@@ -411,7 +410,7 @@ impl MergeConfig {
             "INFODIR",
         ];
         for &key in PKG_ENV_KEYS {
-            if let Some(val) = pkg_env::resolve_pkg_var(config, key, cpv, slot, repo) {
+            if let Some(val) = config.resolve_pkg_var(key, cpv, slot, repo) {
                 eff.vars.insert(key.to_owned(), val);
             }
         }
@@ -512,7 +511,7 @@ fn matches_package_bashrc(
 
 fn resolve_incremental_tokens(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    pkg_env::apply_incremental_paths(&mut out, raw);
+    mortis_store::config::apply_incremental_paths(&mut out, raw);
     out
 }
 

@@ -132,7 +132,9 @@ fn p0_depclean_plugin_world_sets_protection_and_fail_closed() {
         "my-plugin",
         Ok(vec!["app-misc/plugin-kept".to_owned()]),
     )]));
-    let ok_engine = Engine::new(solver_cfg.clone()).with_set_expander(ok_exp);
+    let ok_engine = Engine::new(solver_cfg.clone())
+        .with_host_env(false)
+        .with_set_expander(ok_exp);
     let plan = ok_engine.depclean(&DepcleanRequest::default()).unwrap();
     let removed: Vec<&str> = plan.remove.iter().map(|e| e.cpv.as_str()).collect();
     assert_eq!(removed, ["app-misc/orphan-1.0"]);
@@ -150,7 +152,9 @@ fn p0_depclean_plugin_world_sets_protection_and_fail_closed() {
         "my-plugin",
         Err("RuntimeError: plugin database unreachable".to_owned()),
     )]));
-    let bad_engine = Engine::new(solver_cfg.clone()).with_set_expander(bad_exp);
+    let bad_engine = Engine::new(solver_cfg.clone())
+        .with_host_env(false)
+        .with_set_expander(bad_exp);
     let err = bad_engine
         .depclean(&DepcleanRequest::default())
         .unwrap_err()

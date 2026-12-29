@@ -839,7 +839,8 @@ fn warm_reload_config_reuses_indexes_and_resolves_cleanly_in_round_two() {
         config_root: root.clone(),
         root: root.clone(),
         repo_overrides: Vec::new(),
-    });
+    })
+    .with_host_env(false);
 
     // Verify load_config + load_data_with_config startup path as well.
     let initial_cfg = engine.load_config().unwrap();
