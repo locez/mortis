@@ -2,11 +2,14 @@
 //! local inspection, candidate download, signature policy, atomic landing.
 //! Dry runs share the planner and inspection but never write.
 
+use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mortis_kernel::{Capabilities, Effect, EffectCollision, Journal};
+use mortis_kernel::{Capabilities, Effect, Journal};
 use mortis_plan::{FetchManifest, FetchReport, ItemKind, ItemReport, Outcome, SignaturePolicy};
 use mortis_store::digest::HashAlgo;
 use mortis_store::gpkg::verify_gpkg;
@@ -18,7 +21,7 @@ use tokio::task::JoinSet;
 
 use crate::auth::redact_url;
 use crate::download::{Failure, fetch_candidates};
-use crate::effect::{self, Candidate, FetchEffect};
+use crate::effect::{self, Candidate, FetchEffect, FetchPlanError};
 use crate::events::{Event, EventSink, Meter};
 use crate::land::{self, Local};
 use crate::limiter::HostLimits;
@@ -103,13 +106,13 @@ impl<T: Transport + 'static> Engine<T> {
     /// `Arc<dyn EventSink>` (absent ⇒ silent) and `Arc<dyn SignatureVerifier>`
     /// (absent ⇒ `Required` binpkgs and signed `IfPresent` `.gpkg.tar` binpkgs
     /// are invalid; unsigned `IfPresent` `.gpkg.tar` binpkgs still verify
-    /// inner GPKG `Manifest` digests). Fails only when the plan itself is
-    /// contradictory.
+    /// inner GPKG `Manifest` digests). Fails fast when the plan itself is
+    /// contradictory or contains an invalid/escaping path.
     pub async fn run(
         &self,
         manifest: &FetchManifest,
         caps: &Capabilities,
-    ) -> Result<FetchReport, EffectCollision> {
+    ) -> Result<FetchReport, FetchPlanError> {
         let effects = effect::plan(manifest)?.into_effects();
         let shared = Arc::new(Shared {
             transport: Arc::clone(&self.transport),
@@ -158,12 +161,20 @@ async fn process<T: Transport + 'static>(
     effect: &FetchEffect,
 ) -> ItemReport {
     let meter = Arc::new(Meter::default());
-    let verdict = if let Some(reason) = unverifiable(effect) {
-        Ok((Outcome::Failed, None, Some(reason)))
-    } else if shared.options.dry_run {
-        dry_run(shared, effect).await
-    } else {
-        fetch(shared, effect, &meter).await
+    let (root, dest) = (effect.root.clone(), effect.dest.clone());
+    let verdict = match blocking(move || land::verify_containment(&root, &dest)).await {
+        Err(e) => Err(e),
+        Ok(()) => {
+            if let Some(reason) = unverifiable(effect) {
+                Ok((Outcome::Failed, None, Some(reason)))
+            } else if let Some(reason) = signature_precheck(shared, effect) {
+                Ok((Outcome::Invalid, None, Some(reason)))
+            } else if shared.options.dry_run {
+                dry_run(shared, effect).await
+            } else {
+                fetch(shared, effect, &meter).await
+            }
+        }
     };
     let (outcome, uri, message) =
         verdict.unwrap_or_else(|e| (Outcome::Failed, None, Some(e.to_string())));
@@ -176,6 +187,30 @@ async fn process<T: Transport + 'static>(
         uri,
         message,
     }
+}
+
+/// True only for binpkgs whose final filename is a verifiable `.gpkg.tar` archive.
+fn is_verifiable_gpkg(effect: &FetchEffect) -> bool {
+    effect.kind == ItemKind::Binpkg
+        && effect.dest.file_name().is_some_and(|name| {
+            let bytes = name.as_bytes();
+            bytes.len() > b".gpkg.tar".len() && bytes.ends_with(b".gpkg.tar")
+        })
+}
+
+/// Fails closed for `SignaturePolicy::Required` before touching disk or network
+/// when the target is not a verifiable `.gpkg.tar` or no trusted keyring exists.
+fn signature_precheck<T>(shared: &Shared<T>, effect: &FetchEffect) -> Option<String> {
+    if effect.signature != SignaturePolicy::Required {
+        return None;
+    }
+    if !is_verifiable_gpkg(effect) {
+        return Some("signature required but only gpkg binpkgs can be signed".into());
+    }
+    if shared.verifier.is_none() {
+        return Some("signature required but no trusted keyring is available".into());
+    }
+    None
 }
 
 /// Portage refuses to fetch what it cannot verify: distfiles need a supported
@@ -225,8 +260,8 @@ async fn dry_run<T: Transport + 'static>(
     effect: &FetchEffect,
 ) -> io::Result<Verdict> {
     let (resume, corrupt) = match inspect(effect, false).await? {
-        Local::Present => {
-            return match check_signature(shared, effect, &effect.dest).await {
+        Local::Present { file, .. } => {
+            return match check_signature(shared, effect, &file).await {
                 Ok(()) => Ok((Outcome::Present, None, None)),
                 Err(reason) => Ok((Outcome::Invalid, None, Some(reason))),
             };
@@ -262,10 +297,23 @@ async fn dry_run<T: Transport + 'static>(
 struct AsyncLockGuard(Option<LockGuard>);
 
 impl AsyncLockGuard {
-    async fn acquire(target: PathBuf) -> io::Result<Self> {
+    async fn acquire(root: PathBuf, target: PathBuf) -> io::Result<Self> {
         let guard = blocking(move || {
-            if let Some(dir) = target.parent() {
-                std::fs::create_dir_all(dir)?;
+            land::ensure_contained_parent_dirs(&root, &target)?;
+            let lock_path = LockGuard::lock_path(&target);
+            match std::fs::symlink_metadata(&lock_path) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing non-regular or symlink lockfile: {}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             LockGuard::acquire(&target).map_err(store_io)
         })
@@ -295,7 +343,7 @@ async fn fetch<T: Transport + 'static>(
     effect: &FetchEffect,
     meter: &Arc<Meter>,
 ) -> io::Result<Verdict> {
-    let lock = AsyncLockGuard::acquire(effect.lock_target()).await?;
+    let lock = AsyncLockGuard::acquire(effect.root.clone(), effect.lock_target()).await?;
     let verdict = fetch_locked(shared, effect, meter).await;
     lock.release().await;
     verdict
@@ -307,13 +355,14 @@ async fn fetch_locked<T: Transport + 'static>(
     meter: &Arc<Meter>,
 ) -> io::Result<Verdict> {
     let (resume, corrupt) = match inspect(effect, true).await? {
-        Local::Present => {
-            if let Err(reason) = check_signature(shared, effect, &effect.dest).await {
+        Local::Present { file, id } => {
+            if let Err(reason) = check_signature(shared, effect, &file).await {
                 return Ok((Outcome::Invalid, None, Some(reason)));
             }
+            drop(file);
             if let Some(mtime) = effect.mtime {
                 let dest = effect.dest.clone();
-                blocking(move || land::touch(&dest, mtime)).await?;
+                blocking(move || land::touch(&dest, mtime, Some(id))).await?;
             }
             return Ok((Outcome::Present, None, None));
         }
@@ -350,8 +399,8 @@ async fn download_and_land<T: Transport + 'static>(
     resume: u64,
     meter: &Arc<Meter>,
 ) -> io::Result<Verdict> {
-    let uri = match fetch_candidates(shared, effect, resume, meter).await {
-        Ok(uri) => uri,
+    let (uri, verified_file) = match fetch_candidates(shared, effect, resume, meter).await {
+        Ok(res) => res,
         Err(Failure::Local(e)) => return Err(e),
         Err(Failure::Exhausted { invalid, reasons }) => {
             let outcome = match (effect.fetch_restricted, invalid) {
@@ -363,13 +412,14 @@ async fn download_and_land<T: Transport + 'static>(
         }
     };
     let temp = effect.temp_path();
-    if let Err(reason) = check_signature(shared, effect, &temp).await {
+    if let Err(reason) = check_signature(shared, effect, &verified_file).await {
+        drop(verified_file);
         let temp_rm = temp.clone();
         blocking(move || land::remove_if_exists(&temp_rm)).await?;
         return Ok((Outcome::Invalid, Some(uri), Some(reason)));
     }
-    let (dest, mtime) = (effect.dest.clone(), effect.mtime);
-    blocking(move || land::land(&temp, &dest, mtime)).await?;
+    let (root, dest, mtime) = (effect.root.clone(), effect.dest.clone(), effect.mtime);
+    blocking(move || land::land(&verified_file, &root, &temp, &dest, mtime)).await?;
     Ok((Outcome::Fetched, Some(uri), None))
 }
 
@@ -395,57 +445,71 @@ impl SignatureVerifier for NoKeyringVerifier {
     }
 }
 
-/// Applies the binpkg signature policy to the verified temp file (#23).
+/// Applies the binpkg signature policy directly to the open verified `file`
+/// handle via `/proc/self/fd/<fd>`, eliminating path-reopen TOCTOU.
 async fn check_signature<T>(
     shared: &Shared<T>,
     effect: &FetchEffect,
-    temp: &Path,
+    file: &File,
 ) -> Result<(), String> {
     let policy = effect.signature;
-    let gpkg = effect.dest.to_string_lossy().ends_with(".gpkg.tar");
+    if let Some(reason) = signature_precheck(shared, effect) {
+        return Err(reason);
+    }
+    let gpkg = is_verifiable_gpkg(effect);
     match policy {
         SignaturePolicy::Ignore => return Ok(()),
-        SignaturePolicy::Required if !gpkg => {
-            return Err("signature required but only gpkg binpkgs can be signed".into());
-        }
-        SignaturePolicy::Required if shared.verifier.is_none() => {
-            return Err("signature required but no trusted keyring is available".into());
-        }
         SignaturePolicy::IfPresent if !gpkg => return Ok(()),
         _ => {}
     }
 
-    let path = PathBuf::from(temp);
+    let fd_keepalive = file
+        .try_clone()
+        .map_err(|e| format!("duplicating verified file descriptor failed: {e}"))?;
+    let dest_display = effect.dest.display().to_string();
     let verifier = shared.verifier.clone();
     tokio::task::spawn_blocking(move || {
-        if policy == SignaturePolicy::IfPresent {
-            let signed = gpkg_has_signature(&path)
+        let meta = fd_keepalive
+            .metadata()
+            .map_err(|e| format!("fstat verified gpkg failed: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err("refusing non-regular file during gpkg signature check".into());
+        }
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", fd_keepalive.as_raw_fd()));
+        let fmt_verify_err = |e: StoreError| match e {
+            StoreError::Unsigned(_) => {
+                format!("gpkg verification failed: unsigned gpkg: {dest_display}")
+            }
+            other => format!("gpkg verification failed: {other}"),
+        };
+        let res = if policy == SignaturePolicy::IfPresent {
+            let signed = gpkg_has_signature(&fd_path)
                 .map_err(|e| format!("gpkg signature inspection failed: {e}"))?;
-            return match (signed, verifier.as_deref()) {
+            match (signed, verifier.as_deref()) {
                 (true, None) => {
                     Err("gpkg binpkg is signed but no trusted OpenPGP keyring is available".into())
                 }
-                (true, Some(v)) => {
-                    verify_gpkg(&path, v).map_err(|e| format!("gpkg verification failed: {e}"))
-                }
-                (false, None) => match verify_gpkg(&path, &NoKeyringVerifier) {
+                (true, Some(v)) => verify_gpkg(&fd_path, v).map_err(fmt_verify_err),
+                (false, None) => match verify_gpkg(&fd_path, &NoKeyringVerifier) {
                     Err(StoreError::Unsigned(_)) => Ok(()),
                     Ok(()) => Err(
                         "gpkg binpkg is signed but no trusted OpenPGP keyring is available".into(),
                     ),
-                    Err(e) => Err(format!("gpkg verification failed: {e}")),
+                    Err(e) => Err(fmt_verify_err(e)),
                 },
-                (false, Some(v)) => match verify_gpkg(&path, v) {
+                (false, Some(v)) => match verify_gpkg(&fd_path, v) {
                     Ok(()) | Err(StoreError::Unsigned(_)) => Ok(()),
-                    Err(e) => Err(format!("gpkg verification failed: {e}")),
+                    Err(e) => Err(fmt_verify_err(e)),
                 },
+            }
+        } else {
+            let Some(v) = verifier.as_deref() else {
+                return Err("signature required but no trusted keyring is available".into());
             };
-        }
-
-        let Some(v) = verifier.as_deref() else {
-            return Err("signature required but no trusted keyring is available".into());
+            verify_gpkg(&fd_path, v).map_err(fmt_verify_err)
         };
-        verify_gpkg(&path, v).map_err(|e| format!("gpkg verification failed: {e}"))
+        drop(fd_keepalive);
+        res
     })
     .await
     .map_err(|e| e.to_string())?
@@ -477,7 +541,9 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let target = dir.join("dist.tar.gz");
 
-            let first = AsyncLockGuard::acquire(target.clone()).await.unwrap();
+            let first = AsyncLockGuard::acquire(dir.clone(), target.clone())
+                .await
+                .unwrap();
             assert!(LockGuard::lock_path(&target).exists());
 
             // Contend from another task on the SAME single-threaded runtime:
@@ -485,9 +551,10 @@ mod tests {
             // never run to release `first`.
             let acquired = Arc::new(AtomicBool::new(false));
             let acq_bg = Arc::clone(&acquired);
+            let dir_bg = dir.clone();
             let target_bg = target.clone();
             let waiter = tokio::spawn(async move {
-                let guard = AsyncLockGuard::acquire(target_bg).await.unwrap();
+                let guard = AsyncLockGuard::acquire(dir_bg, target_bg).await.unwrap();
                 acq_bg.store(true, Ordering::SeqCst);
                 guard.release().await;
             });

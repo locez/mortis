@@ -15,8 +15,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mortis_store::StoreError;
-use mortis_store::digest::verify_file;
-use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::task::JoinSet;
 
@@ -25,7 +23,10 @@ use crate::download::{AttemptError, StreamError};
 use crate::effect::FetchEffect;
 use crate::engine::Shared;
 use crate::events::{Event, Meter};
-use crate::land::remove_if_exists;
+use crate::land::{
+    FileId, ensure_contained_parent_dirs, open_regular_write_matching, open_temp_file,
+    remove_if_exists, verify_open_file,
+};
 use crate::limiter::Permit;
 use crate::transport::{Body, ByteRange, Request, Response, Transport};
 
@@ -47,8 +48,8 @@ pub(crate) fn eligible<B>(resp: &Response<B>, size: Option<u64>) -> bool {
 /// Result of a chunked attempt that did not hit a hard error.
 #[derive(Debug)]
 pub(crate) enum Chunked {
-    /// Temp file complete and verified.
-    Done,
+    /// Temp file complete and verified; carries the open verified `File`.
+    Done(std::fs::File),
     /// Ranges unusable; retry as a single stream.
     Fallback(String),
 }
@@ -87,14 +88,15 @@ pub(crate) async fn download<T: Transport + 'static>(
     let etag = probe.strong_etag().unwrap_or_default().to_owned();
     let temp = effect.temp_path();
     let result = async {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)
-            .await?;
-        file.set_len(size).await?;
-        drop(file);
+        let (root_owned, temp_owned) = (effect.root.clone(), temp.clone());
+        let (mut master_file, expected_id) = tokio::task::spawn_blocking(move || {
+            ensure_contained_parent_dirs(&root_owned, &temp_owned)?;
+            let (file, id) = open_temp_file(&temp_owned, false)?;
+            file.set_len(size)?;
+            Ok::<_, io::Error>((file, id))
+        })
+        .await
+        .map_err(io::Error::other)??;
         meter.set_position(0, &effect.name, shared.sink());
         let n = (size / CHUNK_TARGET).clamp(2, shared.options.per_host.max(2) as u64);
         let mut first = Some((probe.body, permit));
@@ -106,6 +108,7 @@ pub(crate) async fn download<T: Transport + 'static>(
                 etag: etag.clone(),
                 size,
                 temp: temp.clone(),
+                expected_id,
                 name: effect.name.clone(),
                 meter: Arc::clone(meter),
             };
@@ -126,18 +129,19 @@ pub(crate) async fn download<T: Transport + 'static>(
         }
         meter.finish(&effect.name, shared.sink());
         let (path, digests) = (temp.clone(), effect.digests.clone());
-        let verified =
-            tokio::task::spawn_blocking(move || verify_file(&path, Some(size), &digests))
-                .await
-                .map_err(io::Error::other)?;
+        let verified = tokio::task::spawn_blocking(move || {
+            verify_open_file(&mut master_file, &path, Some(size), &digests).map(|()| master_file)
+        })
+        .await
+        .map_err(io::Error::other)?;
         match verified {
-            Ok(()) => Ok(Chunked::Done),
+            Ok(file) => Ok(Chunked::Done(file)),
             Err(StoreError::Io { source, .. }) => Err(AttemptError::Local(source)),
             Err(e) => Err(AttemptError::Checksum(e.to_string())),
         }
     }
     .await;
-    if !matches!(result, Ok(Chunked::Done)) {
+    if !matches!(result, Ok(Chunked::Done(_))) {
         remove_if_exists(&temp)?;
     }
     result
@@ -150,6 +154,7 @@ struct RangeJob<T> {
     etag: String,
     size: u64,
     temp: PathBuf,
+    expected_id: FileId,
     name: String,
     meter: Arc<Meter>,
 }
@@ -163,11 +168,16 @@ impl<T: Transport + 'static> RangeJob<T> {
         mut first: Option<(T::Body, Permit)>,
     ) -> Result<(), RangeError> {
         let local = |e: io::Error| RangeError::Attempt(AttemptError::Local(e));
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&self.temp)
-            .await
-            .map_err(local)?;
+        let temp_owned = self.temp.clone();
+        let expected_id = self.expected_id;
+        let std_file = tokio::task::spawn_blocking(move || {
+            open_regular_write_matching(&temp_owned, expected_id)
+        })
+        .await
+        .map_err(io::Error::other)
+        .map_err(local)?
+        .map_err(local)?;
+        let file = tokio::fs::File::from_std(std_file);
         let mut file = BufWriter::new(file);
         file.seek(SeekFrom::Start(start)).await.map_err(local)?;
         let host = self.shared.hosts.for_url(&self.url);

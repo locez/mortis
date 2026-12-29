@@ -2,12 +2,14 @@
 //! RFC 4648 Base64 encoding, and credential redaction for logs and errors.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use hyper::Uri;
+
+use crate::land::O_NONBLOCK;
 
 /// Maximum `.netrc` file size read into memory (1 MiB).
 const MAX_NETRC_BYTES: u64 = 1024 * 1024;
@@ -91,7 +93,11 @@ pub(crate) fn lookup_netrc(host: &str, path: Option<&Path>) -> Option<Credential
             &owned
         }
     };
-    let file = File::open(path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_NETRC_BYTES {
         return None;
@@ -105,8 +111,9 @@ pub(crate) fn lookup_netrc(host: &str, path: Option<&Path>) -> Option<Credential
     parse_netrc(&text, host)
 }
 
-/// Parses `.netrc` text and returns credentials for `host` (`machine <host>`
-/// preferred over `default`).
+/// Parses `.netrc` text and returns credentials for an explicit
+/// `machine <host>` entry. `default` stanzas are intentionally ignored so
+/// credentials are never sent automatically to arbitrary hosts.
 pub(crate) fn parse_netrc(text: &str, host: &str) -> Option<Credentials> {
     let want = host.trim_start_matches('[').trim_end_matches(']');
     let tokens = tokenize_netrc(text);
@@ -115,26 +122,20 @@ pub(crate) fn parse_netrc(text: &str, host: &str) -> Option<Credentials> {
     enum Section {
         None,
         Machine(bool),
-        Default,
     }
 
     let mut section = Section::None;
     let mut cur_login: Option<String> = None;
     let mut cur_pass: Option<String> = None;
     let mut matched: Option<Credentials> = None;
-    let mut default_creds: Option<Credentials> = None;
 
     let flush = |section: &Section,
                  login: &mut Option<String>,
                  pass: &mut Option<String>,
-                 matched: &mut Option<Credentials>,
-                 default_creds: &mut Option<Credentials>| {
+                 matched: &mut Option<Credentials>| {
         if let (Some(u), Some(p)) = (login.take(), pass.take()) {
-            let creds = Credentials { user: u, pass: p };
-            match section {
-                Section::Machine(true) if matched.is_none() => *matched = Some(creds),
-                Section::Default if default_creds.is_none() => *default_creds = Some(creds),
-                _ => {}
+            if matches!(section, Section::Machine(true)) && matched.is_none() {
+                *matched = Some(Credentials { user: u, pass: p });
             }
         } else {
             *login = None;
@@ -145,13 +146,7 @@ pub(crate) fn parse_netrc(text: &str, host: &str) -> Option<Credentials> {
     while idx < tokens.len() {
         match tokens[idx].as_str() {
             "machine" => {
-                flush(
-                    &section,
-                    &mut cur_login,
-                    &mut cur_pass,
-                    &mut matched,
-                    &mut default_creds,
-                );
+                flush(&section, &mut cur_login, &mut cur_pass, &mut matched);
                 let Some(name) = tokens.get(idx + 1) else {
                     break;
                 };
@@ -160,14 +155,9 @@ pub(crate) fn parse_netrc(text: &str, host: &str) -> Option<Credentials> {
                 idx += 2;
             }
             "default" => {
-                flush(
-                    &section,
-                    &mut cur_login,
-                    &mut cur_pass,
-                    &mut matched,
-                    &mut default_creds,
-                );
-                section = Section::Default;
+                // Close any active machine section; ignore `default` credentials.
+                flush(&section, &mut cur_login, &mut cur_pass, &mut matched);
+                section = Section::None;
                 idx += 1;
             }
             "login" => {
@@ -190,14 +180,8 @@ pub(crate) fn parse_netrc(text: &str, host: &str) -> Option<Credentials> {
             }
         }
     }
-    flush(
-        &section,
-        &mut cur_login,
-        &mut cur_pass,
-        &mut matched,
-        &mut default_creds,
-    );
-    matched.or(default_creds)
+    flush(&section, &mut cur_login, &mut cur_pass, &mut matched);
+    matched
 }
 
 /// Tokenizes `.netrc` text, stripping `#` comments (at token boundaries),
@@ -388,10 +372,18 @@ default login fallback password defpass
         assert_eq!(c2.user, "u2");
         assert_eq!(c2.pass, "p#2");
 
-        // macdef body must not match as a machine stanza; falls through to default.
-        let c3 = parse_netrc(text, "fake.example").unwrap();
-        assert_eq!(c3.user, "fallback");
-        assert_eq!(c3.pass, "defpass");
+        // macdef body must not match as a machine stanza, and `default` must
+        // NEVER be returned for arbitrary hosts.
+        assert!(parse_netrc(text, "fake.example").is_none());
+        assert!(parse_netrc(text, "unlisted.example").is_none());
+
+        // `default` appearing before a matching `machine` must neither match
+        // nor leak orphan tokens into the subsequent `machine` stanza.
+        let before = "default login orphan\nmachine after.example login ok password pw\n";
+        assert!(parse_netrc(before, "unlisted.example").is_none());
+        let c_after = parse_netrc(before, "after.example").unwrap();
+        assert_eq!(c_after.user, "ok");
+        assert_eq!(c_after.pass, "pw");
     }
 
     #[test]

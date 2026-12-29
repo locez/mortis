@@ -2,7 +2,9 @@
 //! kernel [`EffectPlan`] so duplicate entries merge owners and conflicting
 //! digests fail fast. The same plan drives `--dry-run` and real runs.
 
-use std::path::PathBuf;
+use std::fmt;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
 use mortis_kernel::{Effect, EffectCollision, EffectKey, EffectPlan};
 use mortis_plan::{Digests, FetchManifest, ItemKind, SignaturePolicy};
@@ -11,6 +13,48 @@ use mortis_plan::{Digests, FetchManifest, ItemKind, SignaturePolicy};
 pub const DISTFILE_TEMP_SUFFIX: &str = ".__download__";
 /// Portage's in-progress suffix for binpkgs (`BinpkgFetcher.pkg_path`).
 pub const BINPKG_TEMP_SUFFIX: &str = ".partial";
+
+/// Failure while validating and planning a [`FetchManifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchPlanError {
+    /// Two manifest entries target the same destination with conflicting metadata.
+    Collision(EffectCollision),
+    /// A distfile filename, binpkg path, or containment root is invalid or escapes containment.
+    InvalidPath {
+        /// Manifest item identifier (e.g. `"distfile ../pwn"` or `"binpkg cat/pkg-1"`).
+        item: String,
+        /// Rejected path value.
+        path: PathBuf,
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+impl fmt::Display for FetchPlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Collision(c) => fmt::Display::fmt(c, f),
+            Self::InvalidPath { item, path, reason } => {
+                write!(f, "invalid path for {item} ({}): {reason}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for FetchPlanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Collision(c) => Some(c),
+            Self::InvalidPath { .. } => None,
+        }
+    }
+}
+
+impl From<EffectCollision> for FetchPlanError {
+    fn from(c: EffectCollision) -> Self {
+        Self::Collision(c)
+    }
+}
 
 /// Where a candidate URL comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -28,7 +72,9 @@ pub struct FetchEffect {
     pub kind: ItemKind,
     /// Distfile name or binpkg CPV (report name).
     pub name: String,
-    /// Absolute destination path (canonical key).
+    /// Containment root directory (`DISTDIR` for distfiles, `PKGDIR` for binpkgs).
+    pub root: PathBuf,
+    /// Destination path contained under [`Self::root`].
     pub dest: PathBuf,
     /// Candidates in Portage try order.
     pub candidates: Vec<Candidate>,
@@ -75,6 +121,7 @@ impl Effect for FetchEffect {
 
     fn same_content(&self, other: &Self) -> bool {
         self.kind == other.kind
+            && self.root == other.root
             && self.size == other.size
             && self.digests == other.digests
             && self.signature == other.signature
@@ -96,6 +143,82 @@ impl Effect for FetchEffect {
     }
 }
 
+/// Validates that a containment root (`DISTDIR` / `PKGDIR`) is non-empty and
+/// contains no NUL bytes.
+pub(crate) fn validate_root(root: &Path) -> Result<(), String> {
+    let bytes = root.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err("containment root directory must not be empty".into());
+    }
+    if bytes.contains(&0) {
+        return Err("containment root directory must not contain NUL bytes".into());
+    }
+    Ok(())
+}
+
+/// Validates that `filename` is strictly a single `Component::Normal`
+/// (no `/`, `\`, `.`, `..`, or NUL).
+pub(crate) fn validate_distfile_name(filename: &str) -> Result<(), String> {
+    if filename.is_empty() {
+        return Err("distfile filename must not be empty".into());
+    }
+    if filename.contains('\0') {
+        return Err("distfile filename must not contain NUL".into());
+    }
+    if filename.contains('/') || filename.contains('\\') {
+        return Err("distfile filename must not contain path separators".into());
+    }
+    if filename == "." || filename == ".." {
+        return Err("distfile filename must not be '.' or '..'".into());
+    }
+    let mut comps = Path::new(filename).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err("distfile filename must be a single normal path component".into()),
+    }
+}
+
+/// Validates that `path` is strictly relative and composed exclusively of
+/// `Component::Normal` segments (no leading/trailing `/`, empty segments, `.`,
+/// `..`, `\`, or NUL).
+pub(crate) fn validate_relative_normal_path(path: &Path) -> Result<(), String> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err("path must not be empty".into());
+    }
+    if bytes.contains(&0) {
+        return Err("path must not contain NUL".into());
+    }
+    if bytes.contains(&b'\\') {
+        return Err("path must not contain backslashes".into());
+    }
+    if bytes.starts_with(b"/") {
+        return Err("path must be relative (no leading '/')".into());
+    }
+    if bytes.ends_with(b"/") {
+        return Err("path must not end with '/'".into());
+    }
+    for seg in bytes.split(|&b| b == b'/') {
+        if seg.is_empty() {
+            return Err("path must not contain empty segments".into());
+        }
+        if seg == b"." || seg == b".." {
+            return Err("path must not contain '.' or '..' segments".into());
+        }
+    }
+    let mut count = 0usize;
+    for comp in path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("path must contain only normal relative components".into());
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("path must contain at least one normal component".into());
+    }
+    Ok(())
+}
+
 /// Builds the deterministic effect plan for `manifest`.
 ///
 /// Distfile order follows `fetch.py:1125-1192`: `local_mirrors` (always
@@ -104,10 +227,39 @@ impl Effect for FetchEffect {
 /// then `uris` — or `uris` first under `RESTRICT=primaryuri`. `uris` are
 /// taken verbatim: the plan source already applied Portage's per-URI rules
 /// (`mirror://` expansion, `fetch+`/`mirror+`).
-pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, EffectCollision> {
+pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, FetchPlanError> {
     let settings = &manifest.settings;
+    if !manifest.distfiles.is_empty() {
+        validate_root(&settings.distdir).map_err(|reason| FetchPlanError::InvalidPath {
+            item: "settings.distdir".into(),
+            path: settings.distdir.clone(),
+            reason,
+        })?;
+    }
+    if !manifest.binpkgs.is_empty() {
+        validate_root(&settings.pkgdir).map_err(|reason| FetchPlanError::InvalidPath {
+            item: "settings.pkgdir".into(),
+            path: settings.pkgdir.clone(),
+            reason,
+        })?;
+    }
     let mut plan = EffectPlan::default();
     for d in &manifest.distfiles {
+        let item = format!("distfile {}", d.filename);
+        validate_distfile_name(&d.filename).map_err(|reason| FetchPlanError::InvalidPath {
+            item: item.clone(),
+            path: PathBuf::from(&d.filename),
+            reason,
+        })?;
+        let dest = settings.distdir.join(&d.filename);
+        if !dest.starts_with(&settings.distdir) || dest.parent() != Some(settings.distdir.as_path())
+        {
+            return Err(FetchPlanError::InvalidPath {
+                item,
+                path: dest,
+                reason: format!("escapes distdir {}", settings.distdir.display()),
+            });
+        }
         let direct = d.uris.iter().cloned().map(Candidate::Direct);
         let mut mirrors: Vec<_> = settings
             .local_mirrors
@@ -126,7 +278,8 @@ pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, EffectC
         let effect = FetchEffect {
             kind: ItemKind::Distfile,
             name: d.filename.clone(),
-            dest: settings.distdir.join(&d.filename),
+            root: settings.distdir.clone(),
+            dest,
             candidates,
             // Zero-byte distfiles are always invalid: Portage drops their digests.
             size: d.size.filter(|&s| s > 0),
@@ -140,13 +293,28 @@ pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, EffectC
             mtime: None,
             owners: d.owners.clone(),
         };
-        plan.insert(&format!("distfile {}", d.filename), effect)?;
+        plan.insert(&item, effect)?;
     }
     for b in &manifest.binpkgs {
+        let item = format!("binpkg {}", b.cpv);
+        validate_relative_normal_path(&b.path).map_err(|reason| FetchPlanError::InvalidPath {
+            item: item.clone(),
+            path: b.path.clone(),
+            reason,
+        })?;
+        let dest = settings.pkgdir.join(&b.path);
+        if !dest.starts_with(&settings.pkgdir) || dest == settings.pkgdir {
+            return Err(FetchPlanError::InvalidPath {
+                item,
+                path: dest,
+                reason: format!("escapes pkgdir {}", settings.pkgdir.display()),
+            });
+        }
         let effect = FetchEffect {
             kind: ItemKind::Binpkg,
             name: b.cpv.clone(),
-            dest: settings.pkgdir.join(&b.path),
+            root: settings.pkgdir.clone(),
+            dest,
             candidates: b.uris.iter().cloned().map(Candidate::Direct).collect(),
             size: b.size,
             digests: b.digests.clone(),
@@ -155,7 +323,7 @@ pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, EffectC
             mtime: b.mtime,
             owners: vec![b.cpv.clone()],
         };
-        plan.insert(&format!("binpkg {}", b.cpv), effect)?;
+        plan.insert(&item, effect)?;
     }
     Ok(plan)
 }
@@ -225,18 +393,71 @@ mod tests {
         dup.digests.insert("BLAKE2B".into(), "ff".into());
         m.distfiles.push(dup);
         let err = super::plan(&m).unwrap_err();
-        assert_eq!(err.first, "distfile a.tgz");
+        assert!(
+            matches!(err, FetchPlanError::Collision(ref c) if c.first == "distfile a.tgz"),
+            "{err:?}"
+        );
 
         let mut mb = manifest("{}");
         let mut b2 = mb.binpkgs[0].clone();
         b2.signature = SignaturePolicy::Required;
         mb.binpkgs.push(b2);
-        assert!(super::plan(&mb).is_err());
+        assert!(matches!(
+            super::plan(&mb),
+            Err(FetchPlanError::Collision(_))
+        ));
 
         let mut mb2 = manifest("{}");
         let mut b3 = mb2.binpkgs[0].clone();
         b3.mtime = Some(99);
         mb2.binpkgs.push(b3);
-        assert!(super::plan(&mb2).is_err());
+        assert!(matches!(
+            super::plan(&mb2),
+            Err(FetchPlanError::Collision(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_traversal_absolute_and_malformed_paths() {
+        for bad_dist in [
+            "",
+            ".",
+            "..",
+            "/etc/cron.d/pwn",
+            "../../../../etc/cron.d/pwn",
+            "sub/a.tgz",
+            "a.tgz/",
+            "a\\b.tgz",
+            "a\0.tgz",
+        ] {
+            let mut m = manifest("{}");
+            m.distfiles[0].filename = bad_dist.into();
+            assert!(
+                matches!(super::plan(&m), Err(FetchPlanError::InvalidPath { .. })),
+                "distfile {bad_dist:?} must be rejected"
+            );
+        }
+
+        for bad_bin in [
+            "",
+            ".",
+            "..",
+            "/etc/cron.d/pwn",
+            "../../../../etc/cron.d/pwn",
+            "x/../../etc/cron.d/pwn",
+            "x/./b.gpkg.tar",
+            "./b.gpkg.tar",
+            "x//b.gpkg.tar",
+            "x/b/",
+            "x\\b.gpkg.tar",
+            "x/b\0.gpkg.tar",
+        ] {
+            let mut m = manifest("{}");
+            m.binpkgs[0].path = PathBuf::from(bad_bin);
+            assert!(
+                matches!(super::plan(&m), Err(FetchPlanError::InvalidPath { .. })),
+                "binpkg path {bad_bin:?} must be rejected"
+            );
+        }
     }
 }

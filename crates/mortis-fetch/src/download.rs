@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mortis_plan::{Digests, ItemKind};
 use mortis_store::digest::MultiHasher;
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::auth::redact_url;
@@ -19,7 +19,9 @@ use crate::chunking::{self, Chunked};
 use crate::effect::{Candidate, FetchEffect};
 use crate::engine::Shared;
 use crate::events::{Event, Meter};
-use crate::land::{RESUME_MIN_SIZE, remove_if_exists};
+use crate::land::{
+    RESUME_MIN_SIZE, ensure_contained_parent_dirs, open_temp_file, remove_if_exists,
+};
 use crate::transport::{Body, ByteRange, Request, Response, Transport};
 
 /// Checksum failures after which upstream URIs are tried next (`fetch.py`
@@ -65,13 +67,13 @@ pub(crate) enum Failure {
 }
 
 /// Tries candidates in order until one yields a verified temp file; returns
-/// the winning URL.
+/// the winning URL and the open verified `File` handle.
 pub(crate) async fn fetch_candidates<T: Transport + 'static>(
     shared: &Arc<Shared<T>>,
     effect: &FetchEffect,
     mut resume: u64,
     meter: &Arc<Meter>,
-) -> Result<String, Failure> {
+) -> Result<(String, std::fs::File), Failure> {
     let temp = effect.temp_path();
     let mut queue: VecDeque<Candidate> = effect.candidates.iter().cloned().collect();
     let mut tried = HashSet::new();
@@ -93,7 +95,7 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
         }
         let safe_url = redact_url(&url);
         let reason = match fetch_url(shared, effect, &url, resume, meter).await {
-            Ok(()) => return Ok(safe_url),
+            Ok(file) => return Ok((safe_url, file)),
             Err(AttemptError::Local(e)) => return Err(Failure::Local(e)),
             Err(AttemptError::Checksum(reason)) => {
                 checksum_failures += 1;
@@ -103,7 +105,11 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
             Err(AttemptError::Transfer(reason)) => reason,
         };
         reasons.push(format!("{safe_url}: {reason}"));
-        let len = tokio::fs::metadata(&temp).await.map_or(0, |m| m.len());
+        let len = tokio::fs::symlink_metadata(&temp)
+            .await
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map_or(0, |m| m.len());
         resume = if resumable(effect, len) { len } else { 0 };
         if checksum_failures >= CHECKSUM_FAILURE_MAX_TRIES {
             break;
@@ -143,11 +149,11 @@ async fn fetch_url<T: Transport + 'static>(
     url: &str,
     resume: u64,
     meter: &Arc<Meter>,
-) -> Result<(), AttemptError> {
+) -> Result<std::fs::File, AttemptError> {
     let temp = effect.temp_path();
     let safe_url = redact_url(url);
     let host = shared.hosts.for_url(url);
-    let mut sink = Sink::open(&temp, resume, &effect.digests).await?;
+    let mut sink = Sink::open(&effect.root, &temp, resume, &effect.digests).await?;
     let mut resumed_prefix = resume > 0;
     let mut use_range = true;
     let mut failures = 0;
@@ -197,9 +203,9 @@ async fn fetch_url<T: Transport + 'static>(
             Ok(r) if r.status == 206 && probe && chunking::eligible(&r, effect.size) => {
                 drop(sink);
                 match chunking::download(shared, effect, url, r, permit, meter).await? {
-                    Chunked::Done => return Ok(()),
+                    Chunked::Done(file) => return Ok(file),
                     Chunked::Fallback(reason) => {
-                        sink = Sink::open(&temp, 0, &effect.digests).await?;
+                        sink = Sink::open(&effect.root, &temp, 0, &effect.digests).await?;
                         resumed_prefix = false;
                         use_range = false;
                         // A refused range is a protocol answer, not a failure.
@@ -268,7 +274,7 @@ async fn fetch_url<T: Transport + 'static>(
                         host.success();
                         drop(permit);
                         match sink.verify(effect.size, &effect.digests).await {
-                            Ok(()) => return Ok(()),
+                            Ok(()) => return Ok(sink.into_std_file().await?),
                             Err(AttemptError::Checksum(_)) if resumed_prefix => {
                                 // Resumed prefix (from disk or an earlier cut attempt)
                                 // may no longer match the remote file; retry from 0.
@@ -424,18 +430,17 @@ struct Sink {
 }
 
 impl Sink {
-    /// Opens `path` fresh, or continues a `resume`-byte prefix (hashed first).
-    async fn open(path: &Path, resume: u64, digests: &Digests) -> io::Result<Self> {
-        if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(resume == 0)
-            .open(path)
-            .await?;
+    /// Opens `path` fresh (`0600`), or continues a `resume`-byte prefix (hashed
+    /// first), using `O_NOFOLLOW | O_NONBLOCK` + `fstat(S_ISREG)`.
+    async fn open(root: &Path, path: &Path, resume: u64, digests: &Digests) -> io::Result<Self> {
+        let (root_owned, path_owned) = (root.to_owned(), path.to_owned());
+        let std_file = tokio::task::spawn_blocking(move || {
+            ensure_contained_parent_dirs(&root_owned, &path_owned)?;
+            open_temp_file(&path_owned, resume > 0).map(|(f, _)| f)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let mut file = File::from_std(std_file);
         let mut hasher = MultiHasher::for_digests(digests);
         let mut len = 0;
         if resume > 0 {
@@ -456,6 +461,11 @@ impl Sink {
             digests: digests.clone(),
             len,
         })
+    }
+
+    async fn into_std_file(mut self) -> io::Result<std::fs::File> {
+        self.file.flush().await?;
+        Ok(self.file.into_inner().into_std().await)
     }
 
     async fn write(&mut self, data: &[u8]) -> io::Result<()> {
@@ -537,6 +547,7 @@ mod tests {
             let effect = FetchEffect {
                 kind: ItemKind::Distfile,
                 name: "unbounded.bin".into(),
+                root: dir.clone(),
                 dest,
                 candidates: Vec::new(),
                 size: None,
@@ -548,7 +559,7 @@ mod tests {
             };
             let shared = Shared::for_test(Arc::new(DummyTransport), EngineOptions::default());
             let meter = Meter::default();
-            let mut sink = Sink::open(&temp, 0, &digests).await.unwrap();
+            let mut sink = Sink::open(&dir, &temp, 0, &digests).await.unwrap();
             let body = VecBody(VecDeque::from([
                 Bytes::from(vec![b'a'; 600]),
                 Bytes::from(vec![b'b'; 600]),

@@ -4,14 +4,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mortis_fetch::{EngineOptions, Event, EventSink};
-use mortis_plan::{Binpkg, Digests, Distfile, FetchManifest, Restrict, SCHEMA_VERSION, Settings};
+use mortis_plan::{
+    Binpkg, Digests, Distfile, FetchManifest, Restrict, SCHEMA_VERSION, Settings, SignaturePolicy,
+};
+use mortis_store::StoreError;
 use mortis_store::digest::HashAlgo;
+use mortis_store::signature::SignatureVerifier;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -264,6 +269,10 @@ impl TempDir {
         Self(dir)
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub(crate) fn distdir(&self) -> PathBuf {
         self.0.join("distfiles")
     }
@@ -355,4 +364,124 @@ pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 8)) as u8))
         .collect()
+}
+
+pub(crate) fn binpkg(
+    cpv: &str,
+    url: String,
+    path: &str,
+    bytes: &[u8],
+    sig: SignaturePolicy,
+) -> Binpkg {
+    Binpkg {
+        cpv: cpv.into(),
+        build_id: Some(1),
+        binhost: "main".into(),
+        uris: vec![url],
+        path: PathBuf::from(path),
+        size: Some(bytes.len() as u64),
+        digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
+        signature: sig,
+        mtime: None,
+    }
+}
+
+/// Deterministic mock verifier: accepts `GOODSIG:<len>` detached sigs and
+/// cleartext messages tagged with `GOODSIG` in the signature footer.
+pub(crate) struct MockVerifier;
+
+impl SignatureVerifier for MockVerifier {
+    fn verify_detached(&self, data: &mut dyn Read, signature: &[u8]) -> Result<(), StoreError> {
+        let mut buf = Vec::new();
+        data.read_to_end(&mut buf).unwrap();
+        if signature == format!("GOODSIG:{}", buf.len()).as_bytes() {
+            Ok(())
+        } else {
+            Err(StoreError::Signature("bad detached sig".into()))
+        }
+    }
+
+    fn verify_cleartext(&self, message: &[u8]) -> Result<Vec<u8>, StoreError> {
+        let text = std::str::from_utf8(message).unwrap();
+        let (_, rest) = text
+            .split_once("\n\n")
+            .ok_or_else(|| StoreError::Signature("bad cleartext".into()))?;
+        let (body, sig) = rest
+            .split_once("-----BEGIN PGP SIGNATURE-----\n")
+            .ok_or_else(|| StoreError::Signature("missing sig".into()))?;
+        if sig.contains("GOODSIG") {
+            Ok(body.as_bytes().to_vec())
+        } else {
+            Err(StoreError::Signature("bad manifest sig".into()))
+        }
+    }
+}
+
+/// Packs `members` into a minimal ustar archive under `prefix/` with a
+/// `Manifest` (optionally signed with `GOODSIG` or `BADSIG`).
+pub(crate) fn pack_gpkg_tar(
+    prefix: &str,
+    mut members: Vec<(String, Vec<u8>)>,
+    signed: Option<bool>,
+) -> Vec<u8> {
+    let mut manifest = String::new();
+    for (name, bytes) in &members {
+        let b2 = HashAlgo::Blake2b.hex_digest(bytes);
+        let s5 = HashAlgo::Sha512.hex_digest(bytes);
+        manifest.push_str(&format!(
+            "DATA {name} {} BLAKE2B {b2} SHA512 {s5}\n",
+            bytes.len()
+        ));
+    }
+    let manifest_bytes = match signed {
+        Some(good) => {
+            let tag = if good { "GOODSIG" } else { "BADSIG" };
+            format!(
+                "-----BEGIN PGP SIGNED MESSAGE-----\n\n{manifest}-----BEGIN PGP SIGNATURE-----\n{tag}\n-----END PGP SIGNATURE-----\n"
+            )
+            .into_bytes()
+        }
+        None => manifest.into_bytes(),
+    };
+    members.push(("Manifest".into(), manifest_bytes));
+
+    let mut tar = Vec::new();
+    for (name, data) in members {
+        let mut hdr = [0u8; 512];
+        let full = format!("{prefix}/{name}");
+        hdr[..full.len()].copy_from_slice(full.as_bytes());
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(size.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..265].copy_from_slice(b"ustar\x0000");
+        let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        hdr[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        tar.extend_from_slice(&hdr);
+        tar.extend_from_slice(&data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        tar.resize(tar.len() + pad, 0);
+    }
+    tar.resize(tar.len() + 1024, 0);
+    tar
+}
+
+/// Builds a minimal valid Portage gpkg-1 outer ustar archive.
+pub(crate) fn build_gpkg(prefix: &str, signed: Option<bool>) -> Vec<u8> {
+    let mut members: Vec<(String, Vec<u8>)> = vec![
+        ("gpkg-1".into(), Vec::new()),
+        ("metadata.tar".into(), b"meta".to_vec()),
+        ("image.tar".into(), b"img-data".to_vec()),
+    ];
+    if let Some(good) = signed {
+        let tag = if good { "GOODSIG" } else { "BADSIG" };
+        for (name, len) in [("metadata.tar", 4usize), ("image.tar", 8)] {
+            members.push((format!("{name}.sig"), format!("{tag}:{len}").into_bytes()));
+        }
+    }
+    pack_gpkg_tar(prefix, members, signed)
 }

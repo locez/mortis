@@ -82,6 +82,14 @@ impl Origin {
     }
 }
 
+/// Per-request credential state across redirect hops.
+#[derive(Debug, Default)]
+struct AuthState {
+    initial_origin: Option<Origin>,
+    origin_auth: Option<(Origin, String)>,
+    cross_origin: bool,
+}
+
 impl HttpTransport {
     /// Builds a transport trusting the system certificate store. Unreadable
     /// certificates are skipped; with no roots, HTTPS handshakes fail cleanly.
@@ -131,39 +139,48 @@ impl HttpTransport {
         default_netrc_path()
     }
 
-    async fn resolve_auth(
-        &self,
-        uri: &Uri,
-        origin_auth: &mut Option<(Origin, String)>,
-    ) -> Option<String> {
+    async fn resolve_auth(&self, uri: &Uri, state: &mut AuthState) -> Option<String> {
         let origin = Origin::from_uri(uri);
+        match &state.initial_origin {
+            None => state.initial_origin = origin.clone(),
+            Some(initial) if origin.as_ref() != Some(initial) => {
+                // Cross-origin redirect: drop prior credentials and permanently
+                // disable `.netrc` lookups for the remainder of this request.
+                state.cross_origin = true;
+                state.origin_auth = None;
+            }
+            Some(_) => {}
+        }
         if let Some(creds) = credentials_from_uri(uri) {
             let header = creds.basic_header_value();
-            if let Some(orig) = origin {
-                *origin_auth = Some((orig, header.clone()));
+            if !state.cross_origin
+                && let Some(orig) = origin
+            {
+                state.origin_auth = Some((orig, header.clone()));
             }
             return Some(header);
         }
-        if let (Some(cur), Some((orig, header))) = (&origin, origin_auth.as_ref()) {
-            if cur == orig {
-                return Some(header.clone());
-            }
-            // Cross-origin redirect: drop prior URL credentials so they cannot
-            // be sent to a third-party host or bounced back later.
-            *origin_auth = None;
+        if !state.cross_origin
+            && let (Some(cur), Some((orig, header))) = (&origin, state.origin_auth.as_ref())
+            && cur == orig
+        {
+            return Some(header.clone());
         }
-        let host = uri.authority().map(|a| {
-            a.host()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_owned()
-        })?;
+        // `.netrc` Basic auth is strictly restricted to HTTPS requests that
+        // have never crossed an origin boundary.
+        if state.cross_origin {
+            return None;
+        }
+        let orig = origin.filter(|o| o.https)?;
+        let host = orig.host.clone();
         let netrc_path = self.netrc_path()?;
-        tokio::task::spawn_blocking(move || lookup_netrc(&host, Some(&netrc_path)))
+        let header = tokio::task::spawn_blocking(move || lookup_netrc(&host, Some(&netrc_path)))
             .await
             .ok()
             .flatten()
-            .map(|c| c.basic_header_value())
+            .map(|c| c.basic_header_value())?;
+        state.origin_auth = Some((orig, header.clone()));
+        Some(header)
     }
 
     async fn connect_tls<S>(
@@ -485,12 +502,12 @@ impl Transport for HttpTransport {
 
     async fn get(&self, request: &Request) -> Result<Response<HttpBody>, TransportError> {
         let mut url = strip_fragment(&request.url).to_owned();
-        let mut origin_auth: Option<(Origin, String)> = None;
+        let mut auth_state = AuthState::default();
         for _ in 0..=MAX_REDIRECTS {
             let uri: Uri = url
                 .parse()
                 .map_err(|_| TransportError::Unsupported(redact_url(&url)))?;
-            let auth = self.resolve_auth(&uri, &mut origin_auth).await;
+            let auth = self.resolve_auth(&uri, &mut auth_state).await;
             let (sender, resp) = self.send(&uri, request, auth.as_deref()).await?;
             let headers = resp.headers();
             let status = resp.status();
@@ -816,7 +833,18 @@ mod tests {
                 "cross-origin redirect must NOT forward userinfo@ credentials:\n{h2}"
             );
 
-            // Request without userinfo@ uses 0600 .netrc fallback.
+            // Plaintext `http://` MUST NOT send `.netrc` credentials (neither
+            // explicit `machine` nor `default` stanzas).
+            std::fs::write(
+                &netrc,
+                "machine 127.0.0.1 login nuser password npass\n\
+                 machine a.example login auser password apass\n\
+                 machine b.example login buser password bpass\n\
+                 default login duser password dpass\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&netrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+
             let (addr3, s3) = spawn_one_shot(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
             )
@@ -829,8 +857,54 @@ mod tests {
             assert_eq!(resp3.status, 200);
             let h3 = s3.await.unwrap();
             assert!(
-                h3.contains("authorization: Basic bnVzZXI6bnBhc3M=\r\n"),
-                ".netrc fallback must send Basic auth:\n{h3}"
+                !h3.to_ascii_lowercase().contains("authorization:"),
+                "plaintext http:// must NOT send .netrc credentials:\n{h3}"
+            );
+
+            // (a) HTTPS `.netrc` ignores `default` stanza for unlisted hosts.
+            let mut st_def = AuthState::default();
+            let u_def: Uri = "https://other.example/file".parse().unwrap();
+            assert_eq!(t2.resolve_auth(&u_def, &mut st_def).await, None);
+
+            // (b) Plaintext `http://` never reads `.netrc` even for a matching machine.
+            let mut st_http = AuthState::default();
+            let u_http: Uri = "http://a.example/file".parse().unwrap();
+            assert_eq!(t2.resolve_auth(&u_http, &mut st_http).await, None);
+
+            // (c) HTTPS same-origin sends `a.example` creds, cross-origin redirect
+            //     `https://a.example -> https://b.example` does NOT attach `b.example`'s
+            //     `.netrc` creds, and bounce-back to `https://a.example` stays stripped.
+            let mut st_redir = AuthState::default();
+            let u_a1: Uri = "https://a.example/start".parse().unwrap();
+            assert_eq!(
+                t2.resolve_auth(&u_a1, &mut st_redir).await.as_deref(),
+                Some("Basic YXVzZXI6YXBhc3M=")
+            );
+            let u_a2: Uri = validate_redirect(&u_a1, "/same-origin")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                t2.resolve_auth(&u_a2, &mut st_redir).await.as_deref(),
+                Some("Basic YXVzZXI6YXBhc3M=")
+            );
+            let u_b: Uri = validate_redirect(&u_a2, "https://b.example/target")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                t2.resolve_auth(&u_b, &mut st_redir).await,
+                None,
+                "cross-origin redirect https://a -> https://b must NOT attach b's .netrc creds"
+            );
+            let u_bounce: Uri = validate_redirect(&u_b, "https://a.example/bounce")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                t2.resolve_auth(&u_bounce, &mut st_redir).await,
+                None,
+                "bounce-back after cross-origin redirect must NOT re-attach .netrc creds"
             );
 
             let _ = std::fs::remove_dir_all(&dir);
