@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "mortis"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "lexopt",
  "libc",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "mortis-exec"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "libc",
  "md-5",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "mortis-fetch"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -1263,11 +1263,11 @@ dependencies = [
 
 [[package]]
 name = "mortis-kernel"
-version = "0.4.3"
+version = "0.4.4"
 
 [[package]]
 name = "mortis-merge"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "bzip2",
  "flate2",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "mortis-plan"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1293,11 +1293,11 @@ dependencies = [
 
 [[package]]
 name = "mortis-pms"
-version = "0.4.3"
+version = "0.4.4"
 
 [[package]]
 name = "mortis-solver"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "mortis-kernel",
  "mortis-plan",
@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "mortis-store"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "blake2",
  "libc",
