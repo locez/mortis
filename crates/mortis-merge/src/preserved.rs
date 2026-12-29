@@ -11,17 +11,20 @@ use mortis_pms::Cpv;
 
 use crate::collision::CollisionItem;
 use crate::elf::{
-    LinkageMap, PreservedLibRegistry, format_needed_elf_2, parse_needed_elf_2_lenient,
+    LinkageMap, PreservedLibEntry, PreservedLibRegistry, format_needed_elf_2,
+    parse_needed_elf_2_lenient,
 };
-use crate::fs_ops::{eprefix_for, is_eprefix_or_ancestor};
+use crate::fs_ops::{UnmergeReport, eprefix_for, is_eprefix_or_ancestor};
+use crate::preflight::InstalledInstance;
 use crate::root_path::{
     ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, resolve_in_root_rel,
     strip_root_rel,
 };
+use crate::transaction::acquire_vdb_lock;
 use crate::unmerge_ops::ForeignVdbOwners;
 use crate::vdb_write::{
-    ContentsEntry, consolidate_metadata_file, parse_contents, try_format_contents,
-    write_atomic_file,
+    ContentsEntry, commit_vdb_dir_with_notices, consolidate_metadata_file, parse_contents,
+    try_format_contents, write_atomic_file,
 };
 use crate::{MergeConfig, MergeError};
 
@@ -45,6 +48,7 @@ pub(crate) fn collect_slot_preserved_paths(
 pub(crate) fn prune_unused_preserved(
     config: &MergeConfig,
     reg: &mut PreservedLibRegistry,
+    notices: &mut Vec<String>,
 ) -> Result<bool, MergeError> {
     let linkage = LinkageMap::from_vdb(&config.vdb_dir)?;
     let unused = linkage.find_unused_preserved_libs_in_eroot(reg, &config.root, &config.eroot, &[]);
@@ -53,32 +57,94 @@ pub(crate) fn prune_unused_preserved(
     }
     let root_norm = normalize_lexical(&config.root);
     let eprefix = eprefix_for(config);
-    let mut all_unused = Vec::new();
+    let mut all_removed = Vec::new();
     let mut candidate_dirs: HashSet<String> = HashSet::new();
     for (owner_cpv, paths) in unused {
+        let candidates: Vec<ContentsEntry> = paths
+            .iter()
+            .map(|p| ContentsEntry::Obj {
+                path: normalize_rel_path(p),
+                md5: String::new(),
+                mtime_sec: 0,
+            })
+            .collect();
+        let mut exclude_owner = HashSet::new();
+        exclude_owner.insert(owner_cpv.as_str());
+        let foreign_owners =
+            ForeignVdbOwners::scan_vdb(&config.vdb_dir, &root_norm, &exclude_owner, &candidates)?;
+
+        let mut removed_paths = Vec::new();
         for rel in &paths {
-            if let Ok(live) = resolve_in_root_rel(&root_norm, rel, false)
-                && fs::symlink_metadata(&live).is_ok_and(|m| !m.file_type().is_dir())
-            {
-                let _ = fs::remove_file(&live);
-            }
             let norm = normalize_rel_path(rel);
-            for anc in Path::new(&norm).ancestors().skip(1) {
-                let s = anc.to_string_lossy();
-                if s.is_empty() || s == "/" {
-                    break;
+            let live = match resolve_in_root_rel(&root_norm, &norm, false) {
+                Ok(p) => p,
+                Err(err) => {
+                    notices.push(format!(
+                        "warning: failed to resolve unused preserved library '{norm}': {err}"
+                    ));
+                    continue;
                 }
-                candidate_dirs.insert(s.into_owned());
+            };
+            let key = parent_key_confined(&live);
+            // If another live VDB package owns this path (e.g. crash between
+            // Step 8a VDB commit and Step 8b handoff reconciliation), never
+            // unlink the live file; only strip stale tracking (`M-01`).
+            if foreign_owners.owns_file(&norm, key.as_ref()) {
+                removed_paths.push(rel.clone());
+                continue;
+            }
+            let unlinked_or_absent = match fs::symlink_metadata(&live) {
+                Ok(m) if m.file_type().is_dir() => true,
+                Ok(_) => match fs::remove_file(&live) {
+                    Ok(()) => true,
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                    {
+                        true
+                    }
+                    Err(e) => {
+                        notices.push(format!(
+                            "warning: failed to remove unused preserved library '{}': {e}",
+                            live.display()
+                        ));
+                        false
+                    }
+                },
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    true
+                }
+                Err(e) => {
+                    notices.push(format!(
+                        "warning: failed to inspect unused preserved library '{}': {e}",
+                        live.display()
+                    ));
+                    false
+                }
+            };
+            if unlinked_or_absent {
+                removed_paths.push(rel.clone());
+                for anc in Path::new(&norm).ancestors().skip(1) {
+                    let s = anc.to_string_lossy();
+                    if s.is_empty() || s == "/" {
+                        break;
+                    }
+                    candidate_dirs.insert(s.into_owned());
+                }
             }
         }
-        remove_paths_from_vdb_contents_inner(config, &owner_cpv, &paths, true)?;
-        all_unused.extend(paths);
+        if !removed_paths.is_empty() {
+            remove_paths_from_vdb_contents_inner(config, &owner_cpv, &removed_paths, true)?;
+            all_removed.extend(removed_paths);
+        }
     }
-    reg.unregister_paths_in_root(&config.root, &all_unused);
+    if all_removed.is_empty() {
+        return Ok(false);
+    }
+    reg.unregister_paths_in_root(&config.root, &all_removed);
 
     // Prune newly empty parent directories left behind by removed preserved
-    // libraries, matching Portage `_remove_preserved_libs` (`vartree.py:3895-3930`)
-    // while respecting VDB directory ownership and EPREFIX ancestors.
+    // libraries, matching live Portage `_remove_preserved_libs` while
+    // respecting VDB directory ownership and EPREFIX ancestors.
     if !candidate_dirs.is_empty() {
         let dir_entries: Vec<ContentsEntry> = candidate_dirs
             .iter()
@@ -113,6 +179,169 @@ pub(crate) fn prune_unused_preserved(
         }
     }
     Ok(true)
+}
+
+/// Phase 3 of `unmerge`: persists `preserved_libs_registry` (releasing its
+/// direct inode lock immediately after atomic rename) BEFORE removing `vdb_dir`
+/// and `fsync`ing the category directory while holding `_vdb_lock` (`M-01`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_unmerge_vdb_and_preserved(
+    config: &MergeConfig,
+    reg_path: &Path,
+    vdb_dir: &Path,
+    cp_slot: String,
+    cpv: &str,
+    counter: u64,
+    preserve_strings: Vec<String>,
+    report: &mut UnmergeReport,
+) -> Result<bool, MergeError> {
+    let (mut preserved_reg, reg_lock) = PreservedLibRegistry::load_locked(&config.root, reg_path)?;
+    let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
+
+    let before_reg = preserved_reg.entries.clone();
+    preserved_reg.prune_non_existing(&config.root);
+    let mut reg_dirty = preserved_reg.entries != before_reg;
+    if !preserve_strings.is_empty() {
+        preserved_reg.register(
+            cp_slot,
+            PreservedLibEntry {
+                cpv: cpv.to_owned(),
+                counter,
+                paths: preserve_strings,
+            },
+        );
+        reg_dirty = true;
+    }
+    let has_entries = !preserved_reg.entries.is_empty();
+    if reg_dirty {
+        preserved_reg.store_unlocked(reg_path)?;
+        report.touched_shared_libs = true;
+    }
+    drop(reg_lock);
+
+    remove_dir_all_writable(vdb_dir)?;
+    if let Some(cat_dir) = vdb_dir.parent()
+        && cat_dir.is_dir()
+    {
+        crate::sys_unix::fsync_dir(cat_dir).map_err(|e| io_err(cat_dir, e))?;
+    }
+    Ok(report.touched_env_d && config.features.preserve_libs && has_entries)
+}
+
+pub(crate) struct MergeCommitCtx<'a> {
+    pub(crate) config: &'a MergeConfig,
+    pub(crate) reg_path: &'a Path,
+    pub(crate) cpv: &'a str,
+    pub(crate) cp_slot: String,
+    pub(crate) counter: u64,
+    pub(crate) merging_dir: &'a Path,
+    pub(crate) final_vdb_dir: &'a Path,
+    pub(crate) replacing: &'a [InstalledInstance],
+    pub(crate) replacing_cpvs: &'a [String],
+    pub(crate) live_soft_blockers: &'a [String],
+    pub(crate) keep_contents: &'a [ContentsEntry],
+    pub(crate) handoffs: &'a [CollisionItem],
+    pub(crate) slot_preserved: Vec<String>,
+}
+
+/// Two-phase Step 8 commit maintaining strict `plib -> vdb_dir` lock order (`M-01`):
+/// - **Step 8a:** persist any newly preserved libraries into `preserved_libs_registry`
+///   and immediately drop `_reg_lock` BEFORE committing `final_vdb_dir`, deleting
+///   cross-version old VDB dirs + `fsync_dir(cat_dir)`, and stripping soft blockers.
+/// - **Step 8b:** re-acquire `plib -> vdb_dir` to reconcile preserved-lib handoffs
+///   and prune non-existing paths post-VDB-commit.
+pub(crate) fn commit_merge_vdb_and_preserved(
+    ctx: MergeCommitCtx<'_>,
+    merging_guard_active: &mut bool,
+    notices: &mut Vec<String>,
+) -> Result<(bool, bool, Vec<String>), MergeError> {
+    let mut reg_dirty = false;
+    let mut unmerged_old_cpvs = Vec::new();
+
+    {
+        let pending_reg = if !ctx.slot_preserved.is_empty() {
+            Some(PreservedLibRegistry::load_locked(
+                &ctx.config.root,
+                ctx.reg_path,
+            )?)
+        } else {
+            None
+        };
+        let _vdb_lock = acquire_vdb_lock(&ctx.config.vdb_dir)?;
+
+        if let Some((mut preserved_reg, reg_lock)) = pending_reg {
+            preserved_reg.register(
+                ctx.cp_slot,
+                PreservedLibEntry {
+                    cpv: ctx.cpv.to_owned(),
+                    counter: ctx.counter,
+                    paths: ctx.slot_preserved,
+                },
+            );
+            preserved_reg.store_unlocked(ctx.reg_path)?;
+            reg_dirty = true;
+            drop(reg_lock);
+        }
+
+        commit_vdb_dir_with_notices(ctx.merging_dir, ctx.final_vdb_dir, notices)?;
+        *merging_guard_active = false;
+
+        let mut synced_cats: HashSet<PathBuf> = HashSet::new();
+        for old in ctx.replacing {
+            if old.cpv != ctx.cpv {
+                remove_dir_all_writable(&old.vdb_dir)?;
+                if let Some(cat_dir) = old.vdb_dir.parent()
+                    && cat_dir.is_dir()
+                {
+                    synced_cats.insert(cat_dir.to_path_buf());
+                }
+                unmerged_old_cpvs.push(old.cpv.clone());
+            }
+        }
+        for cat_dir in synced_cats {
+            crate::sys_unix::fsync_dir(&cat_dir).map_err(|e| io_err(&cat_dir, e))?;
+        }
+
+        // Strip files taken over from surviving PMS soft-blocker packages (`FS-11`).
+        if !ctx.live_soft_blockers.is_empty() {
+            let merged_non_dirs: Vec<String> = ctx
+                .keep_contents
+                .iter()
+                .filter(|e| !matches!(e, ContentsEntry::Dir { .. }))
+                .map(|e| normalize_rel_path(e.path()))
+                .collect();
+            for blocker_cpv in ctx.live_soft_blockers {
+                if blocker_cpv != ctx.cpv && !ctx.replacing_cpvs.contains(blocker_cpv) {
+                    remove_paths_from_vdb_contents(ctx.config, blocker_cpv, &merged_non_dirs)?;
+                }
+            }
+        }
+    }
+
+    let has_preserved_entries = {
+        let (mut preserved_reg, _reg_lock) =
+            PreservedLibRegistry::load_locked(&ctx.config.root, ctx.reg_path)?;
+        let _vdb_lock = acquire_vdb_lock(&ctx.config.vdb_dir)?;
+        let mut dirty = reconcile_preserved_handoffs(
+            ctx.config,
+            &mut preserved_reg,
+            ctx.keep_contents,
+            ctx.handoffs,
+            ctx.cpv,
+            ctx.replacing_cpvs,
+        )?;
+        let before_prune = preserved_reg.entries.clone();
+        preserved_reg.prune_non_existing(&ctx.config.root);
+        dirty |= preserved_reg.entries != before_prune;
+        let has_entries = !preserved_reg.entries.is_empty();
+        if dirty {
+            preserved_reg.store_unlocked(ctx.reg_path)?;
+            reg_dirty = true;
+        }
+        has_entries
+    };
+
+    Ok((reg_dirty, has_preserved_entries, unmerged_old_cpvs))
 }
 
 pub(crate) fn append_preserved_contents(

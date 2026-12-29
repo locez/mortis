@@ -189,8 +189,8 @@ pub(crate) fn mknod_dev(path: &Path, mode: u32, rdev: u64) -> Result<(), MergeEr
 /// `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)`.
 ///
 /// Returns `Ok(true)` if the swap succeeded, `Ok(false)` only when the kernel
-/// or filesystem does not support `RENAME_EXCHANGE` (`ENOSYS`/`EINVAL`), and
-/// `Err` on any other OS failure.
+/// or filesystem does not support `RENAME_EXCHANGE`
+/// (`ENOSYS`/`EINVAL`/`EOPNOTSUPP`), and `Err` on any other OS failure.
 #[allow(unsafe_code)]
 pub(crate) fn renameat2_exchange(a: &Path, b: &Path) -> Result<bool, MergeError> {
     let ca = c_path(a)?;
@@ -210,10 +210,17 @@ pub(crate) fn renameat2_exchange(a: &Path, b: &Path) -> Result<bool, MergeError>
         return Ok(true);
     }
     let err = io::Error::last_os_error();
-    if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+    if is_rename_exchange_unsupported(&err) {
         return Ok(false);
     }
     Err(io_err(b, err))
+}
+
+fn is_rename_exchange_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    )
 }
 
 /// Disarms a SUID/SGID regular file by opening with `O_RDONLY | O_NOFOLLOW |
@@ -850,5 +857,21 @@ mod tests {
         );
         let _ = fs::set_permissions(&regular, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn renameat2_exchange_treats_eopnotsupp_enosys_einval_as_unsupported() {
+        for errno in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP] {
+            assert!(
+                super::is_rename_exchange_unsupported(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} must fall back"
+            );
+        }
+        for errno in [libc::EACCES, libc::EXDEV, libc::ENOENT, libc::EROFS] {
+            assert!(
+                !super::is_rename_exchange_unsupported(&io::Error::from_raw_os_error(errno)),
+                "errno {errno} must propagate as error"
+            );
+        }
     }
 }

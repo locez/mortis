@@ -387,7 +387,8 @@ pub fn stage_vdb_dir(
 /// When `final_dir` already exists (same-version reinstall), prefers Linux
 /// `renameat2(..., RENAME_EXCHANGE)` so `final_dir` is never absent even for
 /// an instant, falling back to a backup-rename sequence only on `ENOSYS`/
-/// `EINVAL`. Post-commit cleanup of the replaced backup directory is non-fatal.
+/// `EINVAL`/`EOPNOTSUPP`. Post-commit cleanup of the replaced backup directory
+/// is non-fatal.
 pub fn commit_vdb_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), MergeError> {
     let mut ignored = Vec::new();
     commit_vdb_dir_with_notices(staging_dir, final_dir, &mut ignored)

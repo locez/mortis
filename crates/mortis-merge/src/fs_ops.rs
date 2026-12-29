@@ -6,33 +6,34 @@
 //!
 //! Owner: `exec` worker.
 
+#[path = "fs_ops_attrs.rs"]
+mod attrs;
+
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read};
+use std::fs::{self, DirBuilder, File, Metadata};
+use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{
-    DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink,
-};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use md5::{Digest, Md5};
-use mortis_kernel::{EffectKey, Journal};
 
 use crate::protect::{ConfMem, ConfigProtect, ProtectDecision};
 use crate::root_path::{
     ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, parent_key_in_root,
     resolve_in_root_path_budget, resolve_in_root_rel, symlink_target_exists,
 };
-use crate::sys_unix::{
-    copy_file_sparse, fchown_best_effort, lchown_best_effort, mkfifo_path, mknod_dev,
-    partition_xattrs, random_u64, read_xattrs, set_times_fd, set_times_nofollow, set_xattr_entries,
-    set_xattr_entries_fd, split_user_xattrs,
-};
+#[cfg(test)]
+use crate::sys_unix::{copy_file_sparse, read_xattrs, set_xattr_entries};
+use crate::sys_unix::{mkfifo_path, random_u64, set_times_nofollow};
 use crate::vdb_write::{ContentsEntry, ContentsStream};
 use crate::{MergeConfig, MergeError};
+use attrs::*;
+#[cfg(test)]
+use std::fs::Permissions;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 
 pub(crate) use crate::root_path::{
     eprefix_for, is_env_d_path, is_eprefix_or_ancestor, is_info_dir_path, is_ld_so_conf_path,
@@ -40,9 +41,7 @@ pub(crate) use crate::root_path::{
 };
 pub use crate::unmerge_ops::{UnmergeReport, unmerge_contents_diff};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const IO_BUF_CAP: usize = 128 * 1024;
-const TEMP_CREATE_ATTEMPTS: usize = 16;
 
 /// One merged item together with any allocated `._cfgNNNN_` path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,7 +363,15 @@ pub(crate) fn install_image_tree_with_xattrs(
                 &mut ctx.report.notices,
             )?;
             if created && defer_ro {
-                deferred_ro_dirs.push((dest_dir, src, meta, xattrs));
+                let post_xattrs = apply_ro_dir_initial_attrs(
+                    &src,
+                    &dest_dir,
+                    &meta,
+                    xattrs,
+                    config,
+                    &mut ctx.report.notices,
+                )?;
+                deferred_ro_dirs.push((dest_dir, meta, post_xattrs));
             }
             if !is_eprefix_or_ancestor(&real_dest, &eprefix) {
                 ctx.record(ContentsEntry::Dir { path: real_dest }, None)?;
@@ -447,17 +454,15 @@ pub(crate) fn install_image_tree_with_xattrs(
         ctx.install_symlink_item(&src, &rel, &target, &meta, xattrs)?;
     }
     // Apply read-only directory modes bottom-up after children are installed.
-    deferred_ro_dirs.sort_by_key(|(p, _, _, _)| std::cmp::Reverse(p.components().count()));
-    for (dest_dir, src_dir, meta, xattrs) in deferred_ro_dirs {
-        apply_attrs(
-            &src_dir,
+    deferred_ro_dirs.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
+    for (dest_dir, meta, post_xattrs) in deferred_ro_dirs {
+        finalize_ro_dir_attrs(
             &dest_dir,
             &meta,
-            xattrs,
+            &post_xattrs,
             config,
             &mut ctx.report.notices,
         )?;
-        set_times_nofollow(&dest_dir, &meta)?;
     }
     Ok(ctx.report)
 }
@@ -527,12 +532,6 @@ fn reject_forbidden_bytes(bytes: &[u8], kind: &str, rel: &Path) -> Result<(), Me
     }
     Ok(())
 }
-
-type LeafAttr<'a> = (
-    &'a Path,
-    &'a Metadata,
-    Option<&'a BTreeMap<String, Vec<u8>>>,
-);
 
 /// Walks `rel_dir` strictly inside `root_norm`, following existing directory
 /// symlinks confined to `root_norm` (merged-usr `/bin -> /usr/bin`,
@@ -689,9 +688,23 @@ fn install_regular(
         }
     }
 
-    // Cross-FS (`EXDEV`) or read-only staging fallback: try linking from any
-    // previously placed candidate (supporting multi-mount hardlink groups),
-    // otherwise copy into a `0600` `O_NOFOLLOW` temp file and atomically rename.
+    // Cross-FS (`EXDEV`) or read-only staging fallback: if `dest` already shares
+    // `(dev, ino)` with a previously placed candidate (e.g. merged-usr hardlink
+    // alias resolving to the same destination), skip `hard_link` + `rename` so
+    // POSIX same-inode `rename(2)` no-op never leaks `.mortis-tmp.*` (`M-04`).
+    if let Some(list) = candidates
+        && let Ok(dm) = fs::symlink_metadata(dest)
+        && list.iter().any(|ex| {
+            fs::symlink_metadata(ex).is_ok_and(|em| em.dev() == dm.dev() && em.ino() == dm.ino())
+        })
+    {
+        set_times_nofollow(dest, meta)?;
+        return Ok(read_mtime_sec(dest, meta));
+    }
+
+    // Try linking from any previously placed candidate (supporting multi-mount
+    // hardlink groups), otherwise copy into a `0600` `O_NOFOLLOW` temp file and
+    // atomically rename.
     let linked_tmp = candidates.and_then(|list| {
         list.iter().find_map(|ex| {
             let (tmp, ()) = retry_temp_sibling(dest, "hardlink", |tmp| {
@@ -712,271 +725,14 @@ fn install_regular(
     fs::rename(&tmp, dest).map_err(|e| io_err(dest, e))?;
     let _ = journal.commit();
     if linked {
+        // Defensively unlink `tmp` in case `rename(2)` was a POSIX same-inode no-op.
+        let _ = fs::remove_file(&tmp);
         set_times_nofollow(dest, meta)?;
     }
     if meta.nlink() > 1 && !linked {
         hardlinks.entry(key).or_default().push(dest.to_path_buf());
     }
     Ok(read_mtime_sec(dest, meta))
-}
-
-fn copy_to_secure_temp(
-    src: &Path,
-    dest: &Path,
-    meta: &Metadata,
-    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
-    config: &MergeConfig,
-    copy_buf: &mut [u8],
-    notices: &mut Vec<String>,
-) -> Result<(PathBuf, Journal), MergeError> {
-    let mut r = File::open(src).map_err(|e| io_err(src, e))?;
-    let (tmp, mut w) = retry_temp_sibling(dest, "file", |tmp| {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(tmp)
-            .map_err(|e| io_err(tmp, e))
-    })?;
-    let journal = temp_file_journal(&tmp);
-
-    copy_file_sparse(&mut r, src, &mut w, &tmp, copy_buf)?;
-
-    // Apply ownership -> `user.*` xattrs (while fd mode is `0600` writable) ->
-    // final mode (after chown to keep SUID/SGID) -> non-`user.*` xattrs
-    // (`security.capability`, POSIX ACLs after chmod) -> timestamps BEFORE `rename`.
-    fchown_best_effort(&w, &tmp, meta.uid(), meta.gid())?;
-    let (user_xattrs, post_xattrs) = partition_xattrs(
-        src,
-        extra_xattrs,
-        config.features.xattr,
-        &config.xattr_exclude,
-    );
-    if !user_xattrs.is_empty() {
-        set_xattr_entries_fd(&w, &tmp, &user_xattrs, &config.xattr_exclude, notices)?;
-    }
-    w.set_permissions(Permissions::from_mode(meta.mode() & 0o7777))
-        .map_err(|e| io_err(&tmp, e))?;
-    if !post_xattrs.is_empty() {
-        set_xattr_entries_fd(&w, &tmp, &post_xattrs, &config.xattr_exclude, notices)?;
-    }
-    set_times_fd(&w, &tmp, meta)?;
-    drop(w);
-    Ok((tmp, journal))
-}
-
-fn retry_temp_sibling<T>(
-    dest: &Path,
-    label: &str,
-    mut create: impl FnMut(&Path) -> Result<T, MergeError>,
-) -> Result<(PathBuf, T), MergeError> {
-    for _ in 0..TEMP_CREATE_ATTEMPTS {
-        let tmp = alloc_temp_sibling(dest);
-        match create(&tmp) {
-            Ok(val) => return Ok((tmp, val)),
-            Err(MergeError::Io { ref source, .. }) if source.kind() == ErrorKind::AlreadyExists => {
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    let msg = format!("exhausted unique temp {label} attempts");
-    Err(io_err(dest, io::Error::new(ErrorKind::AlreadyExists, msg)))
-}
-
-/// Installs a special node (FIFO or device node) atomically when `dest` does
-/// not already exist (matching Portage `vartree.py:5894`, never disrupting live
-/// FIFOs or device nodes).
-fn install_special_node(
-    (src, meta, extra_xattrs): LeafAttr<'_>,
-    dest: &Path,
-    config: &MergeConfig,
-    notices: &mut Vec<String>,
-    label: &str,
-    create: impl FnMut(&Path) -> Result<(), MergeError>,
-) -> Result<(), MergeError> {
-    if fs::symlink_metadata(dest).is_ok() {
-        return Ok(());
-    }
-    let (tmp, ()) = retry_temp_sibling(dest, label, create)?;
-    let journal = temp_file_journal(&tmp);
-    apply_attrs(src, &tmp, meta, extra_xattrs, config, notices)?;
-    set_times_nofollow(&tmp, meta)?;
-    fs::rename(&tmp, dest).map_err(|e| io_err(dest, e))?;
-    let _ = journal.commit();
-    Ok(())
-}
-
-fn install_device(
-    leaf @ (src, meta, _): LeafAttr<'_>,
-    dest: &Path,
-    config: &MergeConfig,
-    notices: &mut Vec<String>,
-) -> Result<(), MergeError> {
-    if fs::symlink_metadata(dest).is_ok() {
-        return Ok(());
-    }
-    if is_same_fs(dest, meta) && fs::rename(src, dest).is_ok() {
-        set_times_nofollow(dest, meta)?;
-        return Ok(());
-    }
-    install_special_node(leaf, dest, config, notices, "device", |p| {
-        mknod_dev(p, meta.mode(), meta.rdev())
-    })
-}
-
-fn install_symlink(
-    src: &Path,
-    dest: &Path,
-    target: &Path,
-    meta: &Metadata,
-    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
-    config: &MergeConfig,
-    notices: &mut Vec<String>,
-) -> Result<i64, MergeError> {
-    let (tmp, ()) = retry_temp_sibling(dest, "symlink", |cand| {
-        symlink(target, cand).map_err(|e| io_err(cand, e))
-    })?;
-    let journal = temp_file_journal(&tmp);
-    lchown_best_effort(&tmp, meta.uid(), meta.gid())?;
-    if config.features.xattr {
-        let mut combined = extra_xattrs.cloned().unwrap_or_default();
-        combined.extend(read_xattrs(src, &config.xattr_exclude));
-        if !combined.is_empty() {
-            set_xattr_entries(&tmp, &combined, &config.xattr_exclude, notices)?;
-        }
-    }
-    set_times_nofollow(&tmp, meta)?;
-    fs::rename(&tmp, dest).map_err(|e| io_err(dest, e))?;
-    let _ = journal.commit();
-    Ok(read_mtime_sec(dest, meta))
-}
-
-/// Applies only missing PAX xattrs (and mode if changed) directly on `path`
-/// prior to same-FS `rename`. Intentionally skips `lchown` because `path`
-/// already owns `meta.uid()`/`meta.gid()` and Linux `lchown(2)` strips
-/// `security.capability` (e.g. set by `pkg_preinst` / `fcaps.eclass`).
-fn apply_attrs_inplace(
-    path: &Path,
-    meta: &Metadata,
-    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
-    cfg: &MergeConfig,
-    notices: &mut Vec<String>,
-) -> Result<(), MergeError> {
-    let target_mode = meta.mode() & 0o7777;
-    let mut mode_now = fs::symlink_metadata(path)
-        .map_err(|e| io_err(path, e))?
-        .mode()
-        & 0o7777;
-    let (missing_user, missing_post) = if cfg.features.xattr
-        && let Some(attrs) = extra_xattrs
-    {
-        let live = read_xattrs(path, &cfg.xattr_exclude);
-        split_user_xattrs(
-            attrs
-                .iter()
-                .filter(|(k, _)| !live.contains_key(k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone())),
-        )
-    } else {
-        (BTreeMap::new(), BTreeMap::new())
-    };
-    if !missing_user.is_empty() {
-        if (mode_now & 0o200) == 0 {
-            fs::set_permissions(path, Permissions::from_mode(mode_now | 0o200))
-                .map_err(|e| io_err(path, e))?;
-            mode_now |= 0o200;
-        }
-        set_xattr_entries(path, &missing_user, &cfg.xattr_exclude, notices)?;
-    }
-    if mode_now != target_mode {
-        fs::set_permissions(path, Permissions::from_mode(target_mode))
-            .map_err(|e| io_err(path, e))?;
-    }
-    if !missing_post.is_empty() {
-        set_xattr_entries(path, &missing_post, &cfg.xattr_exclude, notices)?;
-    }
-    Ok(())
-}
-
-/// Applies `lchown` -> `user.*` xattrs -> `chmod` (strictly after `chown` to
-/// keep SUID/SGID, and before `system.posix_acl_*`/`security.*`) -> remaining
-/// xattrs, with live `src` xattrs taking precedence over stale PAX xattrs.
-fn apply_attrs(
-    src: &Path,
-    dest: &Path,
-    meta: &Metadata,
-    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
-    cfg: &MergeConfig,
-    notices: &mut Vec<String>,
-) -> Result<(), MergeError> {
-    lchown_best_effort(dest, meta.uid(), meta.gid())?;
-    let (user_xattrs, post_xattrs) =
-        partition_xattrs(src, extra_xattrs, cfg.features.xattr, &cfg.xattr_exclude);
-    if !user_xattrs.is_empty() {
-        set_xattr_entries(dest, &user_xattrs, &cfg.xattr_exclude, notices)?;
-    }
-    fs::set_permissions(dest, Permissions::from_mode(meta.mode() & 0o7777))
-        .map_err(|e| io_err(dest, e))?;
-    if !post_xattrs.is_empty() {
-        set_xattr_entries(dest, &post_xattrs, &cfg.xattr_exclude, notices)?;
-    }
-    Ok(())
-}
-
-fn is_same_fs(dest: &Path, meta: &Metadata) -> bool {
-    dest.parent()
-        .and_then(|p| fs::metadata(p).ok())
-        .is_some_and(|m| m.dev() == meta.dev())
-}
-
-fn rel_to_abs(rel: &Path) -> String {
-    format!("/{}", rel.to_string_lossy().trim_start_matches('/'))
-}
-
-fn temp_file_journal(tmp: &Path) -> Journal {
-    let (mut j, p) = (Journal::default(), tmp.to_path_buf());
-    j.record(
-        EffectKey::new("fs-tmp", tmp.to_string_lossy()),
-        Box::new(move || {
-            let _ = fs::remove_file(&p);
-            Ok(())
-        }),
-    );
-    j
-}
-
-fn read_mtime_sec(dest: &Path, fallback: &Metadata) -> i64 {
-    fs::symlink_metadata(dest)
-        .map_or_else(|_| fallback.mtime(), |m| m.mtime())
-        .max(0)
-}
-
-fn alloc_temp_sibling(dest: &Path) -> PathBuf {
-    let n = format!(
-        ".mortis-tmp.{}.{}.{:016x}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed),
-        random_u64()
-    );
-    dest.parent()
-        .map_or_else(|| PathBuf::from(&n), |p| p.join(&n))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(&mut s, "{b:02x}");
-            s
-        })
-}
-
-fn io_err(path: &Path, source: io::Error) -> MergeError {
-    MergeError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
 }
 
 #[cfg(test)]

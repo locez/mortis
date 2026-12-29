@@ -1227,7 +1227,8 @@ fn fs13_mtime_check_fifo_guard_and_suid_hardlink_protection() {
         .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
         .unwrap();
 
-    // External hardlink to installed SUID binary -> upgrade aborts via `_security_check`!
+    // External hardlink to installed SUID binary -> BOTH upgrade AND standalone
+    // unmerge abort via `_security_check` (`M-09`)!
     let suid = fx.cfg.root.join("usr/bin/suid-bin");
     let ext_link = fx.cfg.root.join("tmp-ext-suid");
     fs::hard_link(&suid, &ext_link).unwrap();
@@ -1238,10 +1239,28 @@ fn fs13_mtime_check_fifo_guard_and_suid_hardlink_protection() {
         .unwrap_err();
     assert!(matches!(up_err, MergeError::Vdb(m) if m.contains("suid/sgid")));
 
-    // Standalone unmerge: disarms SUID hardlink via chmod(0) before unlink, preserves !mtime & FIFO!
-    let rep = MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
+    let rm_err = MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
         .unmerge("app-misc/sec-1.0", "test")
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(rm_err, MergeError::Vdb(m) if m.contains("suid/sgid")));
+    assert!(suid.is_file());
+    assert!(fx.cfg.vdb_dir.join("app-misc/sec-1.0").is_dir());
+
+    // Defense-in-depth in `unmerge_contents_diff`: if an external hardlink to an
+    // unmerged SUID file exists during unlink, it is disarmed via `chmod(0)` first.
+    let contents = mortis_merge::vdb_write::parse_contents(
+        &fs::read_to_string(fx.cfg.vdb_dir.join("app-misc/sec-1.0/CONTENTS")).unwrap(),
+    )
+    .unwrap();
+    let protect = ConfigProtect::new_in_eroot(
+        &fx.cfg.root,
+        &fx.cfg.eroot,
+        &fx.cfg.config_protect,
+        &fx.cfg.config_protect_mask,
+    );
+    let diff_rep =
+        mortis_merge::fs_ops::unmerge_contents_diff(&fx.cfg, &contents, &[], &[], &protect)
+            .unwrap();
     assert!(touched.is_file(), "!mtime must preserve touched file");
     assert!(
         fs::symlink_metadata(fx.cfg.root.join("usr/lib/pipe"))
@@ -1256,7 +1275,22 @@ fn fs13_mtime_check_fifo_guard_and_suid_hardlink_protection() {
         0,
         "external hardlink to unmerged SUID binary must be chmod(0)'d"
     );
-    assert_eq!(rep.removed_files, 1);
+    assert_eq!(diff_rep.removed_files, 1);
+
+    // Once the suspicious external hardlink is gone (or file already unlinked),
+    // standalone `unmerge` completes cleanly while preserving `!mtime` & FIFO!
+    let _ = fs::remove_file(&ext_link);
+    MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
+        .unmerge("app-misc/sec-1.0", "test")
+        .unwrap();
+    assert!(!fx.cfg.vdb_dir.join("app-misc/sec-1.0").exists());
+    assert!(touched.is_file());
+    assert!(
+        fs::symlink_metadata(fx.cfg.root.join("usr/lib/pipe"))
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
 
     // With `unmerge-orphans`, live FIFO IS unlinked!
     fx.cfg.features.unmerge_orphans = true;

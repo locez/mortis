@@ -10,6 +10,7 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -564,7 +565,8 @@ fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
                 .env("LANG", "C")
                 .env("LANGUAGE", "C")
                 .current_dir("/")
-                .stdin(Stdio::null());
+                .stdin(Stdio::null())
+                .process_group(0);
             for attempt in 0..5 {
                 match cmd.output() {
                     Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 4 => {

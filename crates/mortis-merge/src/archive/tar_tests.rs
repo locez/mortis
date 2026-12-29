@@ -141,30 +141,44 @@ fn tar_and_pax_parse_ustar_base256_uid_gid_mtime_and_pax_fields() {
 
     let mut cur = Cursor::new(stream);
     let mut gpax = PaxState::default();
+    let mut budget =
+        TarReadBudget::from_policy(ExtractPolicy::Full, ExtractPolicy::Full.default_limits());
 
-    let e1 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
+    let e1 = next_tar_entry(&mut cur, &mut gpax, &mut budget)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (e1.uid, e1.gid, e1.uname.as_str(), e1.gname.as_str()),
         (0, 42, "root", "shadow")
     );
 
-    let e2 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
+    let e2 = next_tar_entry(&mut cur, &mut gpax, &mut budget)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (e2.uid, e2.gid, e2.uname.as_str(), e2.gname.as_str()),
         (10_000_000, 20_000_000, "", "")
     );
     assert_eq!(e2.mtime, UNIX_EPOCH + Duration::from_secs(future_secs));
 
-    let e_neg = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
+    let e_neg = next_tar_entry(&mut cur, &mut gpax, &mut budget)
+        .unwrap()
+        .unwrap();
     assert_eq!(e_neg.mtime, UNIX_EPOCH);
 
-    let e3 = next_tar_entry(&mut cur, &mut gpax).unwrap().unwrap();
+    let e3 = next_tar_entry(&mut cur, &mut gpax, &mut budget)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (e3.uid, e3.gid, e3.uname.as_str(), e3.gname.as_str()),
         (250, 10, "portage", "wheel")
     );
 
-    assert!(next_tar_entry(&mut cur, &mut gpax).unwrap().is_none());
+    assert!(
+        next_tar_entry(&mut cur, &mut gpax, &mut budget)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -195,6 +209,7 @@ fn extract_tar_enforces_entry_count_total_bytes_and_ext_header_limits() {
         ExtractLimits {
             max_entries: 3,
             max_total_bytes: 1024 * 1024,
+            max_xattr_bytes: 64 * 1024,
         },
     )
     .unwrap_err();
@@ -225,6 +240,7 @@ fn extract_tar_enforces_entry_count_total_bytes_and_ext_header_limits() {
         ExtractLimits {
             max_entries: 100,
             max_total_bytes: 2048,
+            max_xattr_bytes: 64 * 1024,
         },
     )
     .unwrap_err();
@@ -299,6 +315,195 @@ fn reapply_image_ownership_reresolves_changed_etc_group_and_keeps_sgid() {
             & 0o7777,
         0o2755,
         "SGID bit must survive ownership re-resolution"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn m03_control_headers_pax_xattr_amplification_metadata_skip_and_hardlink_budget() {
+    let tmp = mk_tmp("m03-budget");
+
+    // 1. Control-header decompression bomb: 0-byte regular files padded with
+    //    `b'x'` headers must count `512 + padded_raw_size` against `max_total_bytes`.
+    let big_val = "A".repeat(1500);
+    let mut ctrl_bomb = Vec::new();
+    for i in 0..4 {
+        ctrl_bomb.extend_from_slice(&mk_pax(b'x', &[("comment", &big_val)]));
+        ctrl_bomb.extend_from_slice(&mk_hdr(
+            &format!("f{i}"),
+            b'0',
+            b"0000000\0",
+            b"0000000\0",
+            "",
+            "",
+            0,
+        ));
+    }
+    ctrl_bomb.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+    let err = extract_tar_with_limits(
+        &mut Cursor::new(ctrl_bomb),
+        &tmp.join("ctrl"),
+        None,
+        &tmp,
+        ExtractPolicy::Full,
+        ExtractLimits {
+            max_entries: 100,
+            max_total_bytes: 4096,
+            max_xattr_bytes: 64 * 1024,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, MergeError::Archive(ref m) if m.contains("size limit")),
+        "expected control-header size limit error, got {err:?}"
+    );
+
+    // 2. PAX `b'g'` `SCHILY.xattr.*` amplification under Full policy hits xattr budget,
+    //    while `MetadataOnly` skips storing `SCHILY.xattr.*` completely (0 xattr RAM).
+    let xval = "X".repeat(512);
+    let mut pax_amp = Vec::new();
+    pax_amp.extend_from_slice(&mk_pax(b'g', &[("SCHILY.xattr.user.blob", &xval)]));
+    for i in 0..6 {
+        pax_amp.extend_from_slice(&mk_hdr(
+            &format!("m{i}"),
+            b'0',
+            b"0000000\0",
+            b"0000000\0",
+            "",
+            "",
+            0,
+        ));
+    }
+    pax_amp.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+    let err_amp = extract_tar_with_limits(
+        &mut Cursor::new(&pax_amp),
+        &tmp.join("amp-full"),
+        None,
+        &tmp,
+        ExtractPolicy::Full,
+        ExtractLimits {
+            max_entries: 100,
+            max_total_bytes: 1024 * 1024,
+            max_xattr_bytes: 1024,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_amp, MergeError::Archive(ref m) if m.contains("xattr memory limit")),
+        "expected xattr budget error on global PAX amplification, got {err_amp:?}"
+    );
+    let (meta_xattrs, _) = extract_tar_with_limits(
+        &mut Cursor::new(&pax_amp),
+        &tmp.join("amp-meta"),
+        None,
+        &tmp,
+        ExtractPolicy::MetadataOnly,
+        ExtractPolicy::MetadataOnly.default_limits(),
+    )
+    .unwrap();
+    assert!(
+        meta_xattrs.is_empty(),
+        "MetadataOnly must skip storing SCHILY.xattr.* entirely"
+    );
+
+    // 3. Post-loop hardlink-group xattr cloning must enforce `max_xattr_bytes`.
+    let mut hl_bomb = Vec::new();
+    hl_bomb.extend_from_slice(&mk_pax(b'x', &[("SCHILY.xattr.user.cap", &xval)]));
+    hl_bomb.extend_from_slice(&mk_hdr(
+        "primary",
+        b'0',
+        b"0000000\0",
+        b"0000000\0",
+        "",
+        "",
+        0,
+    ));
+    for i in 0..4 {
+        let mut h = mk_hdr(
+            &format!("alias{i}"),
+            b'1',
+            b"0000000\0",
+            b"0000000\0",
+            "",
+            "",
+            0,
+        );
+        h[157..157 + "primary".len()].copy_from_slice(b"primary");
+        finalize_hdr(&mut h);
+        hl_bomb.extend_from_slice(&h);
+    }
+    hl_bomb.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+    let err_hl = extract_tar_with_limits(
+        &mut Cursor::new(hl_bomb),
+        &tmp.join("hl-bomb"),
+        None,
+        &tmp,
+        ExtractPolicy::Full,
+        ExtractLimits {
+            max_entries: 100,
+            max_total_bytes: 1024 * 1024,
+            max_xattr_bytes: 1024,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_hl, MergeError::Archive(ref m) if m.contains("xattr memory limit")),
+        "expected xattr budget error on hardlink cloning, got {err_hl:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn m12_hardlink_sibling_inherits_primary_owner_when_primary_is_masked_before_reapply() {
+    let tmp = mk_tmp("m12-hl-owner");
+    let root = tmp.join("root");
+    let img = tmp.join("img");
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::write(root.join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
+    fs::write(root.join("etc/group"), "root:x:0:\n").unwrap();
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&mk_hdr(
+        "usr/bin/primary",
+        b'0',
+        b"0000000\0",
+        b"0000052\0", // binhost gid 42
+        "root",
+        "shadow",
+        0,
+    ));
+    // Hardlink sibling has zeroed uid/gid/uname/gname in its tar header.
+    let mut alias = mk_hdr("usr/bin/alias", b'1', b"0000000\0", b"0000000\0", "", "", 0);
+    alias[157..157 + "usr/bin/primary".len()].copy_from_slice(b"usr/bin/primary");
+    finalize_hdr(&mut alias);
+    stream.extend_from_slice(&alias);
+    stream.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+
+    let (_, owners) = extract_tar_impl(
+        &mut Cursor::new(stream),
+        &img,
+        None,
+        &root,
+        ExtractPolicy::Full,
+    )
+    .unwrap();
+    assert_eq!(owners.len(), 2);
+
+    // Simulate Phase 1 `INSTALL_MASK` deleting primary, then `acct-group/shadow` landing.
+    fs::remove_file(img.join("usr/bin/primary")).unwrap();
+    fs::write(root.join("etc/group"), "root:x:0:\nshadow:x:978:\n").unwrap();
+
+    let updated = reapply_image_ownership(&root, &img, &owners).unwrap();
+    assert_eq!(updated, vec![(PathBuf::from("usr/bin/alias"), 0, 978)]);
+    assert_eq!(
+        fs::symlink_metadata(img.join("usr/bin/alias"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o2755,
+        "SGID bit must survive re-resolution on surviving hardlink sibling"
     );
 
     let _ = fs::remove_dir_all(&tmp);

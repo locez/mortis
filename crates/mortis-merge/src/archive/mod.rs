@@ -3,6 +3,7 @@
 //!
 //! Owner: `store` worker.
 
+mod pax;
 mod tar;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,16 +17,20 @@ use mortis_pms::Cpv;
 use mortis_store::digest::MultiHasher;
 
 use crate::MergeError;
+use pax::{ExtractPolicy, PaxState, TarReadBudget, discard_exact, next_tar_entry};
+use tar::extract_tar_impl;
 pub(crate) use tar::{
     EtcAccountsFingerprint, ExtractedOwnerEntry, etc_accounts_fingerprint, reapply_image_ownership,
 };
-use tar::{ExtractPolicy, PaxState, discard_exact, extract_tar_impl, next_tar_entry};
 
 const IO_BUF_CAP: usize = 128 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Default safe zstd decompression window cap (2^27 = 128 MiB), preventing
 /// multi-GiB per-worker RAM exhaustion from crafted zstd frames (`S-12`).
 const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+/// Default safe XZ/LZMA2 decoder memory cap (256 MiB), covering `xz -9e`
+/// dictionaries while blocking crafted multi-GiB dictionary frames (`M-02`).
+const XZ_MEM_LIMIT_KB: u32 = 256 * 1024;
 
 /// Detected archive compression format (matching Portage `compression_probe.py`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,9 +95,10 @@ pub fn decompress_reader<'a>(
                 .map_err(|e| arch(format!("zstd window_log_max: {e}")))?;
             Ok(Box::new(decoder))
         }
-        Compression::Xz => Ok(Box::new(lzma_rust2::XzReader::new(
+        Compression::Xz => Ok(Box::new(lzma_rust2::XzReader::new_mem_limit(
             BufReader::with_capacity(IO_BUF_CAP, reader),
             true,
+            XZ_MEM_LIMIT_KB,
         ))),
     }
 }
@@ -273,7 +279,8 @@ fn index_gpkg_manifest(
 ) -> Result<(String, ManifestMap), MergeError> {
     file.seek(SeekFrom::Start(0)).at(pkg_path)?;
     let (mut pax, mut prefix, mut members) = (PaxState::default(), None, BTreeMap::new());
-    while let Some(entry) = next_tar_entry(file, &mut pax)? {
+    let mut budget = TarReadBudget::outer(file_len);
+    while let Some(entry) = next_tar_entry(file, &mut pax, &mut budget)? {
         if !matches!(entry.typeflag, b'0' | 0) {
             return Err(arch(format!(
                 "unsupported gpkg outer tar typeflag 0x{:02x}",
@@ -370,9 +377,10 @@ fn extract_gpkg_single_pass(
     let mut br = BufReader::with_capacity(IO_BUF_CAP, Md5Reader::new(file));
     let (mut pax, mut image_xattrs, mut image_owners) =
         (PaxState::default(), BTreeMap::new(), Vec::new());
+    let mut budget = TarReadBudget::outer(file_len);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let (mut got_meta, mut got_img) = (false, false);
-    while let Some(entry) = next_tar_entry(&mut br, &mut pax)? {
+    while let Some(entry) = next_tar_entry(&mut br, &mut pax, &mut budget)? {
         if !matches!(entry.typeflag, b'0' | 0) {
             return Err(arch(format!(
                 "unsupported gpkg outer tar typeflag 0x{:02x}",

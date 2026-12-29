@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use mortis_pms::Cpv;
@@ -16,7 +16,9 @@ use mortis_store::vdb::read_vdb_field;
 
 use crate::collision::CollisionItem;
 use crate::preserved::read_vdb_contents;
-use crate::root_path::{normalize_lexical, normalize_rel_path, resolve_in_root_rel};
+use crate::root_path::{
+    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
+};
 use crate::transaction::io_err;
 use crate::vdb_write::ContentsEntry;
 use crate::{MergeConfig, MergeError};
@@ -56,7 +58,8 @@ pub(crate) fn validate_image_paths(image_dir: &Path) -> Result<(), MergeError> {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
                 let target = fs::read_link(&path).map_err(|e| io_err(&path, e))?;
                 if target
                     .as_os_str()
@@ -77,8 +80,18 @@ pub(crate) fn validate_image_paths(image_dir: &Path) -> Result<(), MergeError> {
                         rel
                     )));
                 }
-            } else if meta.file_type().is_dir() {
+            } else if ft.is_dir() {
                 walk(root, &path)?;
+            } else if !ft.is_file()
+                && !ft.is_fifo()
+                && !ft.is_char_device()
+                && !ft.is_block_device()
+            {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                return Err(MergeError::InvalidInput(format!(
+                    "unsupported special file type in install image: /{}",
+                    rel.display()
+                )));
             }
         }
         Ok(())
@@ -117,8 +130,24 @@ pub(crate) fn check_target_mounts_writable(
     image_dir: &Path,
 ) -> Result<(), MergeError> {
     let root_norm = normalize_lexical(&config.root);
-    let mut dirs: Vec<PathBuf> = vec![deepest_existing_dir(&config.vdb_dir)];
+    let mut dirs = vec![
+        deepest_existing_dir_in_root(&root_norm, &config.vdb_dir),
+        deepest_existing_dir_in_root(&root_norm, &root_norm),
+    ];
     collect_target_existing_dirs(&root_norm, image_dir, image_dir, &mut dirs);
+    check_dirs_writable(dirs)
+}
+
+/// Checks every mount touched by `contents` (plus `vdb_dir` and `root`) for
+/// read-only filesystems BEFORE unmerging or mutating `/` (`M-05`).
+pub(crate) fn check_contents_mounts_writable<'a>(
+    config: &MergeConfig,
+    contents: impl IntoIterator<Item = &'a ContentsEntry>,
+) -> Result<(), MergeError> {
+    check_dirs_writable(collect_sync_target_dirs(config, contents))
+}
+
+fn check_dirs_writable(dirs: Vec<PathBuf>) -> Result<(), MergeError> {
     let mut seen = HashSet::new();
     for dir in dirs {
         if seen.insert(dir.clone()) && is_dir_readonly_mount(&dir) {
@@ -266,6 +295,35 @@ fn deepest_existing_dir(path: &Path) -> PathBuf {
     PathBuf::from("/")
 }
 
+/// Walks ancestors strictly inside `root_norm` using `symlink_metadata` +
+/// `resolve_in_root_path(root_norm, anc, true)` so absolute symlinks inside
+/// `ROOT != /` (e.g. `/mnt/target/lib64 -> /usr/lib64`) never escape onto host
+/// `/` during read-only mount preflight or `merge-sync` (`M-05`).
+fn deepest_existing_dir_in_root(root_norm: &Path, path: &Path) -> PathBuf {
+    let path_norm = normalize_lexical(path);
+    if !path_norm.starts_with(root_norm) {
+        return deepest_existing_dir(&path_norm);
+    }
+    let resolved = resolve_in_root_path(root_norm, &path_norm, true).unwrap_or(path_norm);
+    for anc in resolved.ancestors() {
+        if !anc.starts_with(root_norm) {
+            break;
+        }
+        match fs::symlink_metadata(anc) {
+            Ok(m) if m.file_type().is_dir() => return anc.to_path_buf(),
+            Ok(m) if m.file_type().is_symlink() => {
+                if let Ok(target) = resolve_in_root_path(root_norm, anc, true)
+                    && fs::symlink_metadata(&target).is_ok_and(|tm| tm.file_type().is_dir())
+                {
+                    return target;
+                }
+            }
+            _ => {}
+        }
+    }
+    deepest_existing_dir(root_norm)
+}
+
 fn collect_target_existing_dirs(
     root_norm: &Path,
     image_root: &Path,
@@ -282,8 +340,8 @@ fn collect_target_existing_dirs(
         };
         if m.file_type().is_dir() {
             let rel = p.strip_prefix(image_root).unwrap_or(&p).to_string_lossy();
-            if let Ok(dest) = resolve_in_root_rel(root_norm, &normalize_rel_path(&rel), false) {
-                out.push(deepest_existing_dir(&dest));
+            if let Ok(dest) = resolve_in_root_rel(root_norm, &normalize_rel_path(&rel), true) {
+                out.push(deepest_existing_dir_in_root(root_norm, &dest));
             }
             collect_target_existing_dirs(root_norm, image_root, &p, out);
         }
@@ -295,10 +353,19 @@ pub(crate) fn collect_sync_target_dirs<'a>(
     contents: impl IntoIterator<Item = &'a ContentsEntry>,
 ) -> Vec<PathBuf> {
     let root_norm = normalize_lexical(&config.root);
-    let mut dirs = vec![deepest_existing_dir(&config.vdb_dir)];
+    let mut dirs = vec![
+        deepest_existing_dir_in_root(&root_norm, &config.vdb_dir),
+        deepest_existing_dir_in_root(&root_norm, &root_norm),
+    ];
     for entry in contents {
-        if let Ok(live) = resolve_in_root_rel(&root_norm, entry.path(), false) {
-            dirs.push(deepest_existing_dir(live.parent().unwrap_or(&root_norm)));
+        let follow_final = matches!(entry, ContentsEntry::Dir { .. });
+        if let Ok(live) = resolve_in_root_rel(&root_norm, entry.path(), follow_final) {
+            let target = if follow_final {
+                live.as_path()
+            } else {
+                live.parent().unwrap_or(&root_norm)
+            };
+            dirs.push(deepest_existing_dir_in_root(&root_norm, target));
         }
     }
     dirs
@@ -648,6 +715,81 @@ mod tests {
             dirs.contains(&boot),
             "missing replaced unmerged /boot mount dir: {dirs:?}"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m05_ro_preflight_stays_confined_to_root_and_m12_rejects_unix_socket() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let base =
+            std::env::temp_dir().join(format!("mortis-preflight-m05-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let img = base.join("img");
+        fs::create_dir_all(root.join("usr")).unwrap();
+        fs::create_dir_all(root.join("var/db/pkg")).unwrap();
+        // Absolute symlink inside ROOT != / pointing to `/usr/lib64` (does not exist inside root).
+        symlink("/usr/lib64", root.join("lib64")).unwrap();
+        fs::create_dir_all(img.join("lib64")).unwrap();
+        fs::write(img.join("lib64/libdemo.so"), b"x").unwrap();
+
+        let root_norm = normalize_lexical(&root);
+        let mut target_dirs = vec![
+            deepest_existing_dir_in_root(&root_norm, &root.join("var/db/pkg")),
+            deepest_existing_dir_in_root(&root_norm, &root_norm),
+        ];
+        collect_target_existing_dirs(&root_norm, &img, &img, &mut target_dirs);
+        assert!(
+            target_dirs.iter().all(|d| d.starts_with(&root_norm)),
+            "preflight dirs must never escape ROOT onto host /: {target_dirs:?}"
+        );
+        assert!(target_dirs.contains(&root_norm));
+        assert!(target_dirs.contains(&root_norm.join("usr")));
+
+        let cfg = MergeConfig {
+            root: root.clone(),
+            eroot: root.clone(),
+            config_root: root.clone(),
+            vdb_dir: root.join("var/db/pkg"),
+            tmpdir: base.join("tmp"),
+            config_protect: Vec::new(),
+            config_protect_mask: Vec::new(),
+            collision_ignore: Vec::new(),
+            xattr_exclude: Vec::new(),
+            install_mask: Vec::new(),
+            has_user_bashrc: false,
+            features: crate::MergeFeatures::default(),
+        };
+        let contents = [
+            ContentsEntry::Dir {
+                path: "/lib64".into(),
+            },
+            ContentsEntry::Obj {
+                path: "/lib64/libdemo.so".into(),
+                md5: "0".repeat(32),
+                mtime_sec: 1,
+            },
+        ];
+        let sync_dirs = collect_sync_target_dirs(&cfg, &contents);
+        assert!(
+            sync_dirs.iter().all(|d| d.starts_with(&root_norm)),
+            "sync/unmerge mount dirs must never escape ROOT: {sync_dirs:?}"
+        );
+        assert!(sync_dirs.contains(&root_norm));
+        assert!(sync_dirs.contains(&root_norm.join("usr")));
+
+        // M-12: `validate_image_paths` rejects S_IFSOCK before any `/` mutation.
+        let sock_dir = img.join("run");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let _sock = UnixListener::bind(sock_dir.join("bad.sock")).unwrap();
+        let err = validate_image_paths(&img).unwrap_err();
+        assert!(
+            matches!(err, MergeError::InvalidInput(ref m) if m.contains("unsupported special file type")),
+            "expected unsupported special file error, got {err:?}"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

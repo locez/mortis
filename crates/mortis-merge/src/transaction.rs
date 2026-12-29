@@ -17,7 +17,7 @@ use mortis_store::lock::LockGuard;
 use mortis_store::vdb::read_vdb_field;
 
 use crate::collision::{CollisionPolicy, check_collisions_for_merge};
-use crate::elf::{LinkageMap, NeededEntry, PreservedLibEntry, PreservedLibRegistry};
+use crate::elf::{LinkageMap, NeededEntry, PreservedLibRegistry};
 use crate::fs_ops::{
     UnmergeReport, eprefix_for, install_image_tree_with_xattrs, is_env_d_path, is_info_dir_path,
     is_ld_so_conf_path, is_shared_lib_path,
@@ -25,27 +25,27 @@ use crate::fs_ops::{
 use crate::mask;
 pub use crate::preflight::find_ro_mounts_from_mountinfo;
 use crate::preflight::{
-    abort_on_collisions, base_slot, check_empty_package_abort, check_target_mounts_writable,
-    collect_replacing_versions, effective_install_mask, ensure_required_meta,
-    existing_soft_blockers, find_ebuild_in, find_slot_instances, has_phase,
+    abort_on_collisions, base_slot, check_contents_mounts_writable, check_empty_package_abort,
+    check_target_mounts_writable, collect_replacing_versions, effective_install_mask,
+    ensure_required_meta, existing_soft_blockers, find_ebuild_in, find_slot_instances, has_phase,
     has_restrict_preserve_libs, read_counter, read_trimmed, resolve_defined_phases,
     sync_touched_mounts, validate_image_paths,
 };
 use crate::prepare::alloc_secure_staging_dir;
 use crate::preserved::{
-    append_preserved_contents, collect_slot_preserved_paths, prune_unused_preserved,
-    read_vdb_contents, reconcile_preserved_handoffs, remove_dir_all_writable,
-    remove_paths_from_vdb_contents,
+    MergeCommitCtx, append_preserved_contents, collect_slot_preserved_paths,
+    commit_merge_vdb_and_preserved, commit_unmerge_vdb_and_preserved, prune_unused_preserved,
+    read_vdb_contents, remove_dir_all_writable,
 };
 use crate::protect::{ConfMem, ConfigProtect};
-use crate::root_path::{is_info_dir_path_with, normalize_rel_path};
+use crate::root_path::is_info_dir_path_with;
 use crate::unmerge_ops::{
     ForeignVdbOwners, collect_stale_confmem, security_check_replacing,
     unmerge_contents_diff_with_owners,
 };
 use crate::vdb_write::{
-    ContentsEntry, ContentsStream, commit_vdb_dir_with_notices, consolidate_metadata_file,
-    next_counter, stage_vdb_dir, try_format_contents, write_atomic_file, write_binpkg_md5,
+    ContentsEntry, ContentsStream, consolidate_metadata_file, next_counter, stage_vdb_dir,
+    try_format_contents, write_atomic_file, write_binpkg_md5,
 };
 use crate::{
     LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseKind, PhaseRequest,
@@ -125,7 +125,7 @@ pub(crate) fn parse_cpv(cpv: &str) -> Result<Cpv, MergeError> {
         .map_err(|e| MergeError::InvalidInput(format!("invalid CPV '{cpv}': {e}")))
 }
 
-fn acquire_vdb_lock(vdb_dir: &Path) -> Result<LockGuard, MergeError> {
+pub(crate) fn acquire_vdb_lock(vdb_dir: &Path) -> Result<LockGuard, MergeError> {
     let parent = vdb_dir.parent().unwrap_or(vdb_dir);
     fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
     Ok(LockGuard::acquire(vdb_dir)?)
@@ -208,6 +208,8 @@ pub fn unmerge(
             )));
         }
         let contents = read_vdb_contents(&vdb_dir)?;
+        security_check_replacing(&config.root, &contents)?;
+        check_contents_mounts_writable(config, &contents)?;
         let slot = read_vdb_field(&vdb_dir, "SLOT").unwrap_or_else(|| "0".to_owned());
         let cp_slot = format!(
             "{}/{}:{}",
@@ -232,6 +234,7 @@ pub fn unmerge(
                 &prior_preserved,
                 &[],
                 Some(&preserved_reg),
+                Some(&cp_slot),
             )
         } else {
             Vec::new()
@@ -302,34 +305,17 @@ pub fn unmerge(
         run_nonfatal_phase(engine.hook(), &rm_phase(PhaseKind::Postrm), &mut notices);
     }
 
-    // Phase 3: remove VDB dir and update preserved_libs_registry under `plib -> vdb_dir`.
-    let needs_env_flush = {
-        let (mut preserved_reg, _reg_lock) =
-            PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
-        let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
-        remove_dir_all_writable(&vdb_dir)?;
-
-        let before_reg = preserved_reg.entries.clone();
-        preserved_reg.prune_non_existing(&config.root);
-        let mut reg_dirty = preserved_reg.entries != before_reg;
-        if !preserve_strings.is_empty() {
-            preserved_reg.register(
-                cp_slot,
-                PreservedLibEntry {
-                    cpv: cpv.to_owned(),
-                    counter,
-                    paths: preserve_strings,
-                },
-            );
-            reg_dirty = true;
-        }
-        let has_entries = !preserved_reg.entries.is_empty();
-        if reg_dirty {
-            preserved_reg.store_unlocked(&reg_path)?;
-            report.touched_shared_libs = true;
-        }
-        report.touched_env_d && config.features.preserve_libs && has_entries
-    };
+    // Phase 3: persist preserved_libs_registry BEFORE removing VDB dir (`M-01`).
+    let needs_env_flush = commit_unmerge_vdb_and_preserved(
+        config,
+        &reg_path,
+        &vdb_dir,
+        cp_slot,
+        cpv,
+        counter,
+        preserve_strings,
+        &mut report,
+    )?;
 
     // Refresh `ld.so.conf` before pruning unused preserved libs when `env.d` changed (`VDB-7`).
     if needs_env_flush {
@@ -340,7 +326,8 @@ pub fn unmerge(
         let (mut preserved_reg, _reg_lock) =
             PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
         let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
-        if !preserved_reg.entries.is_empty() && prune_unused_preserved(config, &mut preserved_reg)?
+        if !preserved_reg.entries.is_empty()
+            && prune_unused_preserved(config, &mut preserved_reg, &mut notices)?
         {
             preserved_reg.store_unlocked(&reg_path)?;
             report.touched_shared_libs = true;
@@ -427,6 +414,12 @@ pub(crate) fn merge_core(
     validate_image_paths(input.image_dir)?;
     check_empty_package_abort(config, input.cpv, input.image_dir, &initial_replacing)?;
     check_target_mounts_writable(config, input.image_dir)?;
+    if !initial_replacing.is_empty() {
+        check_contents_mounts_writable(
+            config,
+            initial_replacing.iter().flat_map(|r| r.contents.iter()),
+        )?;
+    }
 
     let live_soft_blockers = {
         let (preserved_reg, _reg_lock) =
@@ -443,6 +436,7 @@ pub(crate) fn merge_core(
             &exempt_cpvs,
             &preserved_reg,
             input.image_xattrs,
+            Some(input.cpv),
         )?;
         abort_on_collisions(&coll.collisions)?;
         live_blockers
@@ -533,6 +527,9 @@ pub(crate) fn merge_core(
             .flat_map(|r| r.contents.iter().cloned())
             .collect();
         security_check_replacing(&config.root, &combined_old)?;
+        if !combined_old.is_empty() {
+            check_contents_mounts_writable(config, &combined_old)?;
+        }
 
         let mut exempt_cpvs = replacing_cpvs.clone();
         exempt_cpvs.extend(live_soft_blockers.iter().cloned());
@@ -543,6 +540,7 @@ pub(crate) fn merge_core(
             &exempt_cpvs,
             &preserved_reg,
             input.image_xattrs,
+            Some(input.cpv),
         )?;
         abort_on_collisions(&coll.collisions)?;
 
@@ -567,7 +565,13 @@ pub(crate) fn merge_core(
         );
         let old_ref = (!combined_old.is_empty()).then_some(combined_old.as_slice());
         let eapi_str = read_vdb_field(input.build_info_dir, "EAPI").unwrap_or_default();
-        let rewrite_d_symlinks = eapi_str.parse::<u32>().unwrap_or(0) <= 8;
+        let trimmed = eapi_str.trim();
+        let rewrite_d_symlinks = trimmed.is_empty()
+            || trimmed
+                .split('-')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|v| v <= 8);
 
         // Open streaming `-MERGING-<pf>/CONTENTS` and disarm cleanup guard once
         // live `/` mutation begins (`FS-9`, `M-05`) so crash remnants carry
@@ -587,9 +591,6 @@ pub(crate) fn merge_core(
         )?;
         drop(contents_stream);
         notices.extend(install_rep.notices);
-        if confmem != confmem_orig {
-            confmem.store_unlocked(&cm_path)?;
-        }
 
         let size_path = merging_dir.join("SIZE");
         if !size_path.is_file() {
@@ -650,6 +651,7 @@ pub(crate) fn merge_core(
                         &prior_slot_preserved,
                         &new_elfs,
                         Some(&preserved_reg),
+                        Some(&cp_slot),
                     )
                 })
                 .unwrap_or_default();
@@ -669,6 +671,12 @@ pub(crate) fn merge_core(
             0o644,
         )?;
         consolidate_metadata_file(&merging_dir)?;
+        // Persist `ConfMem` immediately before `_cm_lock` drops so atomic
+        // rename never exposes an unlocked `var/lib/portage/config` inode
+        // mid-critical-section (`M-07`).
+        if confmem != confmem_orig {
+            confmem.store_unlocked(&cm_path)?;
+        }
 
         (
             counter,
@@ -755,73 +763,31 @@ pub(crate) fn merge_core(
         }
     }
 
-    // 8. Commit `-MERGING-<pf>` -> `final_vdb_dir` BEFORE removing cross-version
-    //    old VDB directories (`FS-9`), strip taken-over soft-blocker paths (`FS-11`),
-    //    and update `preserved_libs_registry` under `plib -> vdb_dir` lock order.
+    // 8. Two-phase VDB commit + `preserved_libs_registry` persistence (`M-01`).
     let final_vdb_dir = config.vdb_dir.join(&parsed.category).join(&pf);
     let mut slot_preserved = slot_preserved;
     slot_preserved.sort();
     slot_preserved.dedup();
     let preserved_libs: Vec<PathBuf> = slot_preserved.iter().map(PathBuf::from).collect();
-    let mut unmerged_old_cpvs = Vec::new();
-    let (mut reg_dirty, has_preserved_entries) = {
-        let (mut preserved_reg, _reg_lock) =
-            PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
-        let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
-
-        commit_vdb_dir_with_notices(&merging_dir, &final_vdb_dir, &mut notices)?;
-        merging_guard.1 = false;
-
-        for old in &replacing {
-            if old.cpv != input.cpv {
-                remove_dir_all_writable(&old.vdb_dir)?;
-                unmerged_old_cpvs.push(old.cpv.clone());
-            }
-        }
-
-        // Strip files taken over from surviving PMS soft-blocker packages (`FS-11`).
-        if !live_soft_blockers.is_empty() {
-            let merged_non_dirs: Vec<String> = keep_contents
-                .iter()
-                .filter(|e| !matches!(e, ContentsEntry::Dir { .. }))
-                .map(|e| normalize_rel_path(e.path()))
-                .collect();
-            for blocker_cpv in &live_soft_blockers {
-                if blocker_cpv != input.cpv && !replacing_cpvs.contains(blocker_cpv) {
-                    remove_paths_from_vdb_contents(config, blocker_cpv, &merged_non_dirs)?;
-                }
-            }
-        }
-
-        let mut dirty = reconcile_preserved_handoffs(
+    let (mut reg_dirty, has_preserved_entries, unmerged_old_cpvs) = commit_merge_vdb_and_preserved(
+        MergeCommitCtx {
             config,
-            &mut preserved_reg,
-            &keep_contents,
-            &handoffs,
-            input.cpv,
-            &replacing_cpvs,
-        )?;
-        let before_prune = preserved_reg.entries.clone();
-        preserved_reg.prune_non_existing(&config.root);
-        dirty |= preserved_reg.entries != before_prune;
-
-        if !slot_preserved.is_empty() {
-            preserved_reg.register(
-                cp_slot,
-                PreservedLibEntry {
-                    cpv: input.cpv.to_owned(),
-                    counter,
-                    paths: slot_preserved,
-                },
-            );
-            dirty = true;
-        }
-        let has_entries = !preserved_reg.entries.is_empty();
-        if dirty {
-            preserved_reg.store_unlocked(&reg_path)?;
-        }
-        (dirty, has_entries)
-    };
+            reg_path: &reg_path,
+            cpv: input.cpv,
+            cp_slot,
+            counter,
+            merging_dir: &merging_dir,
+            final_vdb_dir: &final_vdb_dir,
+            replacing: &replacing,
+            replacing_cpvs: &replacing_cpvs,
+            live_soft_blockers: &live_soft_blockers,
+            keep_contents: &keep_contents,
+            handoffs: &handoffs,
+            slot_preserved,
+        },
+        &mut merging_guard.1,
+        &mut notices,
+    )?;
 
     // 9. Run `pkg_postinst` with ZERO locks held; refresh `#dir_mtime` if VDB changed.
     if has_phase(input.defined_phases, "postinst") || has_bashrc {
@@ -864,7 +830,8 @@ pub(crate) fn merge_core(
         let (mut preserved_reg, _reg_lock) =
             PreservedLibRegistry::load_locked(&config.root, &reg_path)?;
         let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
-        if !preserved_reg.entries.is_empty() && prune_unused_preserved(config, &mut preserved_reg)?
+        if !preserved_reg.entries.is_empty()
+            && prune_unused_preserved(config, &mut preserved_reg, &mut notices)?
         {
             preserved_reg.store_unlocked(&reg_path)?;
             reg_dirty = true;

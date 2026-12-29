@@ -235,3 +235,47 @@ fn regen_info_dirs_real_install_info_generates_valid_dir_index() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn e09_regen_info_dirs_spawns_install_info_in_own_process_group() {
+    let tmp = mk_tmp("info-pgrp");
+    let eroot = tmp.join("eroot");
+    let info = eroot.join("usr/share/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("demo.info"), b"info").unwrap();
+
+    let log = tmp.join("pgrp.log");
+    let script = tmp.join("fake-install-info");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             stat=$(cat /proc/$$/stat)\n\
+             rest=${{stat#*) }}\n\
+             set -- $rest\n\
+             printf '%s|%s\\n' \"$$\" \"$3\" >> \"{}\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+
+    regen_info_dirs_with(&eroot, &[], &script);
+
+    let line = fs::read_to_string(&log).unwrap();
+    let (pid_s, pgrp_s) = line.trim().split_once('|').unwrap();
+    let child_pid: i32 = pid_s.parse().unwrap();
+    let child_pgrp: i32 = pgrp_s.parse().unwrap();
+    #[allow(unsafe_code)]
+    let self_pgrp = unsafe { libc::getpgrp() };
+    assert_eq!(
+        child_pid, child_pgrp,
+        "install-info must lead its own process group (pid={child_pid}, pgrp={child_pgrp})"
+    );
+    assert_ne!(
+        child_pgrp, self_pgrp,
+        "install-info must not share the parent process group"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -2,6 +2,9 @@
 //! with merged-usr parent-inode reconciliation, `ROOT`-confined path resolution,
 //! directory-vs-file/symlink conflict detection, and preserved-lib handoff.
 
+#[path = "collision_vdb.rs"]
+mod vdb;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -18,6 +21,10 @@ use crate::root_path::{
 };
 use crate::sys_unix::effective_xattrs;
 use crate::{MergeConfig, MergeError};
+use vdb::{
+    MergingRemnant, find_foreign_dir_owner, find_foreign_file_owner, is_owned_by_replacing,
+    load_merging_remnant, load_vdb_ownership, merging_remnant_matches_live,
+};
 
 /// Active file collision policy derived from `FEATURES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,6 +115,7 @@ pub fn check_collisions(
         preserved,
         false,
         None,
+        None,
     )
 }
 
@@ -127,12 +135,15 @@ pub fn check_collisions_with_blockers(
     }
     let mut exempt = replacing_cpvs.to_vec();
     exempt.extend(soft_blockers.iter().cloned());
-    check_collisions_inner(config, image_dir, policy, &exempt, preserved, false, None)
+    check_collisions_inner(
+        config, image_dir, policy, &exempt, preserved, false, None, None,
+    )
 }
 
 /// Merge-transaction collision check: honors `policy` while ALWAYS rejecting
 /// impossible structural non-directory-over-directory conflicts and merged-usr
 /// internal collisions even under `CollisionPolicy::None`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_collisions_for_merge(
     config: &MergeConfig,
     image_dir: &Path,
@@ -140,6 +151,7 @@ pub(crate) fn check_collisions_for_merge(
     replacing_cpvs: &[String],
     preserved: &PreservedLibRegistry,
     image_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
+    merging_cpv: Option<&str>,
 ) -> Result<CollisionReport, MergeError> {
     check_collisions_inner(
         config,
@@ -149,6 +161,7 @@ pub(crate) fn check_collisions_for_merge(
         preserved,
         true,
         image_xattrs,
+        merging_cpv,
     )
 }
 
@@ -160,6 +173,7 @@ enum ImageKind {
     OtherNonDir,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_collisions_inner(
     config: &MergeConfig,
     image_dir: &Path,
@@ -168,6 +182,7 @@ fn check_collisions_inner(
     preserved: &PreservedLibRegistry,
     structural_when_none: bool,
     image_xattrs: Option<&BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>>,
+    merging_cpv: Option<&str>,
 ) -> Result<CollisionReport, MergeError> {
     let root_norm = normalize_lexical(&config.root);
     let eroot_norm = normalize_lexical(&config.eroot);
@@ -201,6 +216,11 @@ fn check_collisions_inner(
 
     // Index installed VDB ownership (files AND dirs) using merged-usr ParentFileKey + rel fallback.
     let ownership = load_vdb_ownership(&config.vdb_dir, &root_norm)?;
+    let merging_remnant = if policy == CollisionPolicy::CollisionProtect {
+        load_merging_remnant(&config.vdb_dir, &root_norm, merging_cpv)
+    } else {
+        MergingRemnant::default()
+    };
 
     let mut image_items: Vec<(PathBuf, String, ImageKind)> = Vec::new();
     collect_image_items(image_dir, image_dir, &mut image_items)?;
@@ -224,7 +244,7 @@ fn check_collisions_inner(
         )?;
     }
 
-    for (_src_path, rel, kind) in image_items {
+    for (src_path, rel, kind) in image_items {
         let mut dest_path = resolve_in_root_rel(&root_norm, &rel, false)?;
         let mut eff_rel = rel.clone();
 
@@ -301,10 +321,18 @@ fn check_collisions_inner(
         // Incoming non-directory (regular file, symlink, FIFO) over a live directory:
         // PMS explicitly bans symlinks over directories (`vartree.py:4059`),
         // whereas a regular file over a directory under `CONFIG_PROTECT` is
-        // permitted by Portage and safely routed to `._cfg0000_<name>`
-        // (`vartree.py:4059, 5643`).
+        // permitted by live Portage and routed to `._cfg0000_<name>` — EXCEPT
+        // zero-byte `.keep*` sentinel files which bypass `CONFIG_PROTECT` in
+        // `fs_ops` and would otherwise fail `EISDIR` mid-merge (`M-12`).
         if dest_is_dir {
-            if kind == ImageKind::RegularFile && is_protected(&cfg_protect, &dest_path) {
+            let is_keep = kind == ImageKind::RegularFile
+                && dest_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".keep"))
+                && fs::symlink_metadata(&src_path).is_ok_and(|m| m.len() == 0);
+            if kind == ImageKind::RegularFile && !is_keep && is_protected(&cfg_protect, &dest_path)
+            {
                 continue;
             }
             if policy != CollisionPolicy::None || structural_when_none {
@@ -363,6 +391,19 @@ fn check_collisions_inner(
         }
 
         let foreign = find_foreign_file_owner(&ownership, pkey.as_ref(), &eff_rel, &replacing);
+        if foreign.is_none()
+            && policy == CollisionPolicy::CollisionProtect
+            && merging_remnant_matches_live(
+                &merging_remnant,
+                kind,
+                pkey.as_ref(),
+                &eff_rel,
+                &dest_path,
+                &dest_meta,
+            )?
+        {
+            continue;
+        }
         let blocked = match policy {
             CollisionPolicy::None => false,
             CollisionPolicy::ProtectOwned => foreign.is_some(),
@@ -378,183 +419,6 @@ fn check_collisions_inner(
     }
 
     Ok(report)
-}
-
-#[derive(Default)]
-struct VdbOwnership {
-    by_key: HashMap<ParentFileKey, Vec<String>>,
-    by_rel: HashMap<String, Vec<String>>,
-    dir_by_key: HashMap<ParentFileKey, Vec<String>>,
-    dir_by_rel: HashMap<String, Vec<String>>,
-}
-
-fn load_vdb_ownership(vdb_dir: &Path, root_norm: &Path) -> Result<VdbOwnership, MergeError> {
-    let mut out = VdbOwnership::default();
-    let cats = match fs::read_dir(vdb_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
-        Err(source) => {
-            return Err(MergeError::Io {
-                path: vdb_dir.to_path_buf(),
-                source,
-            });
-        }
-    };
-    for cat_ent in cats.flatten() {
-        let cat = cat_ent.file_name().to_string_lossy().into_owned();
-        if cat.starts_with('.') || !cat_ent.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let Ok(pkgs) = fs::read_dir(cat_ent.path()) else {
-            continue;
-        };
-        for pkg_ent in pkgs.flatten() {
-            let pf = pkg_ent.file_name().to_string_lossy().into_owned();
-            if pf.starts_with('.')
-                || pf.starts_with("-MERGING-")
-                || !pkg_ent.file_type().is_ok_and(|t| t.is_dir())
-            {
-                continue;
-            }
-            let contents_path = pkg_ent.path().join("CONTENTS");
-            let Ok(text) = fs::read_to_string(&contents_path) else {
-                continue;
-            };
-            let cpv = format!("{cat}/{pf}");
-            for (rel, is_dir) in parse_contents_paths(&text) {
-                let Ok(abs) = resolve_in_root_rel(root_norm, &rel, false) else {
-                    continue;
-                };
-                if is_dir {
-                    if let Ok(Some(key)) = canonical_parent_key(&abs) {
-                        out.dir_by_key.entry(key).or_default().push(cpv.clone());
-                    }
-                    out.dir_by_rel.entry(rel).or_default().push(cpv.clone());
-                } else {
-                    if let Ok(Some(key)) = canonical_parent_key(&abs) {
-                        out.by_key.entry(key).or_default().push(cpv.clone());
-                    }
-                    out.by_rel.entry(rel).or_default().push(cpv.clone());
-                }
-            }
-        }
-    }
-    for map in [&mut out.by_key, &mut out.dir_by_key] {
-        for owners in map.values_mut() {
-            owners.sort();
-            owners.dedup();
-        }
-    }
-    for map in [&mut out.by_rel, &mut out.dir_by_rel] {
-        for owners in map.values_mut() {
-            owners.sort();
-            owners.dedup();
-        }
-    }
-    Ok(out)
-}
-
-/// Parses all paths (`dir`, `obj`, `sym`, `fif`, `dev`) from a Portage
-/// `CONTENTS` file, preserving spaces in filenames and symlink targets.
-fn parse_contents_paths(text: &str) -> Vec<(String, bool)> {
-    let mut paths = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("dir ") {
-            if !rest.is_empty() {
-                paths.push((normalize_rel_path(rest), true));
-            }
-        } else if let Some(rest) = line.strip_prefix("obj ") {
-            // `obj <path> <md5> <mtime>` parsed from the right to allow spaces in `<path>`.
-            if let Some((before_mtime, _)) = rest.rsplit_once(' ')
-                && let Some((path, _md5)) = before_mtime.rsplit_once(' ')
-                && !path.is_empty()
-            {
-                paths.push((normalize_rel_path(path), false));
-            }
-        } else if let Some(rest) = line.strip_prefix("sym ") {
-            if let Some((before_mtime, _)) = rest.rsplit_once(' ')
-                && let Some((path, _)) = before_mtime.rsplit_once(" -> ")
-                && !path.is_empty()
-            {
-                paths.push((normalize_rel_path(path), false));
-            } else if let Some((path, _)) = rest.split_once(" -> ")
-                && !path.is_empty()
-            {
-                paths.push((normalize_rel_path(path), false));
-            }
-        } else if let Some(rest) = line
-            .strip_prefix("fif ")
-            .or_else(|| line.strip_prefix("dev "))
-            && !rest.is_empty()
-        {
-            paths.push((normalize_rel_path(rest), false));
-        }
-    }
-    paths
-}
-
-fn is_owned_by_replacing(
-    ownership: &VdbOwnership,
-    pkey: Option<&ParentFileKey>,
-    rel: &str,
-    replacing: &HashSet<&str>,
-) -> bool {
-    if let Some(k) = pkey
-        && ownership
-            .by_key
-            .get(k)
-            .is_some_and(|v| v.iter().any(|c| replacing.contains(c.as_str())))
-    {
-        return true;
-    }
-    ownership
-        .by_rel
-        .get(rel)
-        .is_some_and(|v| v.iter().any(|c| replacing.contains(c.as_str())))
-}
-
-fn find_foreign_file_owner(
-    ownership: &VdbOwnership,
-    pkey: Option<&ParentFileKey>,
-    rel: &str,
-    replacing: &HashSet<&str>,
-) -> Option<String> {
-    if let Some(k) = pkey
-        && let Some(owner) = ownership
-            .by_key
-            .get(k)
-            .and_then(|v| v.iter().find(|c| !replacing.contains(c.as_str())))
-    {
-        return Some(owner.clone());
-    }
-    ownership
-        .by_rel
-        .get(rel)
-        .and_then(|v| v.iter().find(|c| !replacing.contains(c.as_str())))
-        .cloned()
-}
-
-fn find_foreign_dir_owner(
-    ownership: &VdbOwnership,
-    pkey: Option<&ParentFileKey>,
-    rel: &str,
-    replacing: &HashSet<&str>,
-) -> Option<String> {
-    if let Some(k) = pkey
-        && let Some(owner) = ownership
-            .dir_by_key
-            .get(k)
-            .and_then(|v| v.iter().find(|c| !replacing.contains(c.as_str())))
-    {
-        return Some(owner.clone());
-    }
-    ownership
-        .dir_by_rel
-        .get(rel)
-        .and_then(|v| v.iter().find(|c| !replacing.contains(c.as_str())))
-        .cloned()
-        .or_else(|| find_foreign_file_owner(ownership, pkey, rel, replacing))
 }
 
 fn collect_image_items(

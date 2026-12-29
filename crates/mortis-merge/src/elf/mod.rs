@@ -157,6 +157,7 @@ impl LinkageMap {
             prior_preserved_paths,
             new_elfs,
             None,
+            None,
         )
     }
 
@@ -180,6 +181,7 @@ impl LinkageMap {
         prior_preserved_paths: &[String],
         new_elfs: &[NeededEntry],
         registry: Option<&PreservedLibRegistry>,
+        cp_slot: Option<&str>,
     ) -> Vec<String> {
         let replacing: HashSet<&str> = replacing_cpvs.iter().map(String::as_str).collect();
         let defpaths = default_lib_dir_keys(root, eroot);
@@ -221,8 +223,8 @@ impl LinkageMap {
         // never delete `libbar` while `libfoo` is still preserved.
         let empty_same = HashMap::new();
         if let Some(reg) = registry {
-            for entry in reg.entries.values() {
-                if replacing.contains(entry.cpv.as_str()) {
+            for (slot_key, entry) in &reg.entries {
+                if Some(slot_key.as_str()) == cp_slot || replacing.contains(entry.cpv.as_str()) {
                     continue;
                 }
                 let mut reg_objs: Vec<(String, String, String)> = Vec::new();

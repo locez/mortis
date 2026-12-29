@@ -148,3 +148,110 @@ fn create_dir_mode_sets_0700_and_copy_file_sparse_preserves_holes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn test_cfg(dir: &Path) -> MergeConfig {
+    MergeConfig {
+        root: dir.to_path_buf(),
+        eroot: dir.to_path_buf(),
+        config_root: dir.to_path_buf(),
+        vdb_dir: dir.join("vdb"),
+        tmpdir: dir.join("tmp"),
+        config_protect: Vec::new(),
+        config_protect_mask: Vec::new(),
+        collision_ignore: Vec::new(),
+        xattr_exclude: Vec::new(),
+        install_mask: Vec::new(),
+        has_user_bashrc: false,
+        features: crate::MergeFeatures::default(),
+    }
+}
+
+#[test]
+fn m04_cross_fs_merged_usr_hardlink_does_not_leak_tmp_file() {
+    let dir = std::env::temp_dir().join(format!("mortis-m04-hl-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let src_dir = dir.join("stage/usr/bin");
+    let dst_dir = dir.join("root/usr/bin");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // Stage two intra-package hardlinks (`nlink == 2`) in `stage`.
+    let src1 = src_dir.join("tool1");
+    let src2 = src_dir.join("tool2");
+    fs::write(&src1, b"binary-payload").unwrap();
+    fs::hard_link(&src1, &src2).unwrap();
+    let meta = fs::symlink_metadata(&src2).unwrap();
+    assert_eq!(meta.nlink(), 2);
+
+    // Pre-place `dest` as a distinct inode (simulating Entry 1 already copied
+    // across mounts onto `root/usr/bin/tool`, with `hardlinks[key] = [dest]`).
+    let dest = dst_dir.join("tool");
+    fs::write(&dest, b"binary-payload").unwrap();
+    let mut hardlinks: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+    hardlinks.insert((meta.dev(), meta.ino()), vec![dest.clone()]);
+
+    let cfg = test_cfg(&dir.join("root"));
+    let mut buf = vec![0u8; 4096];
+    let mut notices = Vec::new();
+    install_regular(
+        &src2,
+        &dest,
+        &meta,
+        None,
+        &cfg,
+        &mut hardlinks,
+        &mut buf,
+        &mut notices,
+    )
+    .unwrap();
+
+    let entries: Vec<String> = fs::read_dir(&dst_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["tool".to_owned()],
+        "cross-FS merged-usr hardlink must not leak .mortis-tmp.* siblings: {entries:?}"
+    );
+    assert_eq!(fs::symlink_metadata(&dest).unwrap().nlink(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m08_deferred_ro_dir_applies_writable_target_mode_immediately_before_finalize() {
+    let dir = std::env::temp_dir().join(format!("mortis-m08-rodir-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = test_cfg(&dir);
+
+    for (src_mode, expected_initial) in [(0o555, 0o755), (0o550, 0o750), (0o500, 0o700)] {
+        let src = dir.join(format!("src-{src_mode:o}"));
+        let dst = dir.join(format!("dst-{src_mode:o}"));
+        fs::create_dir(&src).unwrap();
+        fs::set_permissions(&src, Permissions::from_mode(src_mode)).unwrap();
+        create_dir_mode(&dst, 0o700).unwrap();
+
+        let meta = fs::symlink_metadata(&src).unwrap();
+        let mut notices = Vec::new();
+        let post_xattrs =
+            apply_ro_dir_initial_attrs(&src, &dst, &meta, None, &cfg, &mut notices).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().mode() & 0o7777,
+            expected_initial,
+            "initial mode for {src_mode:o} must widen only owner-write bit"
+        );
+
+        finalize_ro_dir_attrs(&dst, &meta, &post_xattrs, &cfg, &mut notices).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().mode() & 0o7777,
+            src_mode,
+            "finalized mode must restore exact {src_mode:o}"
+        );
+        let _ = fs::set_permissions(&src, Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&dst, Permissions::from_mode(0o700));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -381,13 +381,22 @@ pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededE
     };
 
     let filename = normalize_elf_path(image_rel_path);
-    // Portage `misc-functions.sh:227` (bug #715162): infer implicit `soname = basename`
+    // Live Portage `misc-functions.sh` (bug #715162): infer implicit `soname = basename`
     // for non-PIE `ET_DYN` shared objects lacking an explicit `DT_SONAME`.
+    // Reject `.dynstr` tokens containing `\n`, `\r`, or `;` so `NEEDED.ELF.2`
+    // always round-trips cleanly.
     let soname = match soname_off.and_then(|o| read_cstr(&strtab, o)) {
-        Some(s) if !s.is_empty() => s,
+        Some(s) if !s.is_empty() => {
+            if is_valid_dynstr_token(&s) {
+                s
+            } else {
+                String::new()
+            }
+        }
         _ if hdr.e_type == ET_DYN && !has_interp && !is_pie => Path::new(&filename)
             .file_name()
             .and_then(|s| s.to_str())
+            .filter(|s| is_valid_dynstr_token(s))
             .unwrap_or_default()
             .to_owned(),
         _ => String::new(),
@@ -395,7 +404,7 @@ pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededE
     let needed = needed_offs
         .into_iter()
         .filter_map(|o| read_cstr(&strtab, o))
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_dynstr_token(s))
         .collect();
     let rpath_str = runpath_off
         .or(rpath_off)
@@ -403,7 +412,7 @@ pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededE
         .unwrap_or_default();
     let runpaths = rpath_str
         .split(':')
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_dynstr_token(s))
         .map(str::to_owned)
         .collect();
 
@@ -618,6 +627,10 @@ fn vaddr_to_offset(loads: &[(u64, u64, u64)], vaddr: u64) -> Option<u64> {
     None
 }
 
+fn is_valid_dynstr_token(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b';'))
+}
+
 fn read_cstr(buf: &[u8], off: usize) -> Option<String> {
     let tail = buf.get(off..)?;
     let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
@@ -710,4 +723,19 @@ fn compute_multilib_category(ei_class: u8, e_machine: u16, e_flags: u32) -> Opti
         _ => return None,
     };
     Some(format!("{prefix}_{suffix}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_dynstr_token_rejects_needed_elf_2_delimiters() {
+        assert!(is_valid_dynstr_token("libfoo.so.1"));
+        assert!(is_valid_dynstr_token("$ORIGIN/../lib64"));
+        assert!(!is_valid_dynstr_token(""));
+        assert!(!is_valid_dynstr_token("libbad.so;injected"));
+        assert!(!is_valid_dynstr_token("libbad.so\nX86_64;/evil;;"));
+        assert!(!is_valid_dynstr_token("libbad.so\r"));
+    }
 }

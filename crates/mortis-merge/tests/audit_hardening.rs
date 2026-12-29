@@ -654,6 +654,7 @@ fn m03_cross_dir_soname_symlinks_preserved_and_pruned_accurately() {
         &[],
         &[],
         None,
+        Some("dev-libs/foo:0"),
     );
     assert!(
         preserved_on_rm.is_empty(),
@@ -830,26 +831,26 @@ fn m04_stale_needed_elf_2_filtered_after_mask_rescanned_after_preinst_and_ghosts
 
 #[test]
 fn m05_streaming_merging_contents_survives_mid_install_failure() {
-    use std::os::unix::net::UnixListener;
+    let mut fx = Fx::new("m05-stream");
+    fx.cfg.features.collision_protect = false;
+    fx.cfg.features.protect_owned = false;
 
-    let fx = Fx::new("m05-stream");
-
-    // Stage `/aaa/first.txt` (installs first) followed by a Unix domain socket
-    // `/zzz/fail.sock` (which passes collision checks and aborts midway inside
-    // `install_image_tree_with_xattrs`, proving `/aaa/first.txt` was already
-    // streamed & flushed into `-MERGING-<pf>/CONTENTS` before failure!).
+    // Pre-plant a dangling symlink `/zzz -> /bbb` in `root`, then stage:
+    // 1. `/aaa/first.txt` (installs & streams into `-MERGING-*/CONTENTS` first)
+    // 2. `/bbb -> /zzz` (closes a symlink loop `/zzz -> /bbb -> /zzz` mid-install)
+    // 3. `/zzz/fail.txt` (aborts with `ELOOP` mid-install after `/aaa/first.txt` landed).
+    symlink("/bbb", fx.cfg.root.join("zzz")).unwrap();
     let staged = fx.stage("app-misc/crash-1.0", "0", "-", |img, _| {
         put(img, "/aaa/first.txt", 0o644, b"already-on-disk");
-        let sock_dir = img.join("zzz");
-        fs::create_dir_all(&sock_dir).unwrap();
-        let _listener = UnixListener::bind(sock_dir.join("fail.sock")).unwrap();
+        symlink("/zzz", img.join("bbb")).unwrap();
+        put(img, "/zzz/fail.txt", 0o644, b"unreachable");
     });
     let err = MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
         .merge_staged(&staged)
         .unwrap_err();
     assert!(
-        matches!(&err, MergeError::InvalidInput(msg) if msg.contains("unsupported special file type")),
-        "expected mid-install unsupported special file error, got {err:?}"
+        matches!(&err, MergeError::Io { source, .. } if source.raw_os_error() == Some(libc::ELOOP)),
+        "expected mid-install ELOOP error, got {err:?}"
     );
     assert!(fx.cfg.root.join("aaa/first.txt").is_file());
 
@@ -859,7 +860,7 @@ fn m05_streaming_merging_contents_survives_mid_install_failure() {
         recorded.contains("obj /aaa/first.txt "),
         "streamed -MERGING-*/CONTENTS must record already-placed files before mid-install abort: {recorded}"
     );
-    assert!(!recorded.contains("fail.sock"));
+    assert!(!recorded.contains("fail.txt"));
 }
 
 // ---------------------------------------------------------------------------
