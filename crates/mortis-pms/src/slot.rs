@@ -22,6 +22,12 @@ impl Slot {
     pub fn effective_subslot(&self) -> &str {
         self.subslot.as_deref().unwrap_or(&self.slot)
     }
+
+    /// Returns `true` if `self` and `other` have the same main slot and
+    /// effective sub-slot per PMS §7.2 (so `0` and `0/0` are equivalent).
+    pub fn same_effective(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.effective_subslot() == other.effective_subslot()
+    }
 }
 
 impl FromStr for Slot {
@@ -179,6 +185,25 @@ mod tests {
         for bad in ["", "-0", ".0", "+0", "0/", "/0", "0/1/2", "0=1"] {
             assert!(bad.parse::<Slot>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn slot_same_effective_treats_implicit_and_explicit_subslot_equal() {
+        let s0: Slot = "0".parse().unwrap();
+        let s00: Slot = "0/0".parse().unwrap();
+        let s01: Slot = "0/1".parse().unwrap();
+        let s02: Slot = "0/2".parse().unwrap();
+        let s1: Slot = "1".parse().unwrap();
+        let s11: Slot = "1/1".parse().unwrap();
+
+        assert_ne!(s0, s00);
+        assert!(s0.same_effective(&s00));
+        assert!(s00.same_effective(&s0));
+        assert!(s1.same_effective(&s11));
+        assert!(!s0.same_effective(&s01));
+        assert!(!s00.same_effective(&s01));
+        assert!(!s01.same_effective(&s02));
+        assert!(!s01.same_effective(&s11));
     }
 
     #[test]

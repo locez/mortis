@@ -62,6 +62,36 @@ impl Default for ExecOptions {
     }
 }
 
+impl ExecOptions {
+    /// Validates concurrency limits and optional load-average threshold.
+    ///
+    /// Rejects `jobs == 0`, `fetch_jobs == 0`, `per_host == 0`, and non-finite
+    /// (`NaN`/`±inf`) or non-positive (`<= 0.0`) `load_average` values.
+    pub fn validate(&self) -> Result<(), PlanError> {
+        if self.jobs == 0 {
+            return Err(PlanError::Source("exec options: jobs must be >= 1".into()));
+        }
+        if self.fetch_jobs == 0 {
+            return Err(PlanError::Source(
+                "exec options: fetch_jobs must be >= 1".into(),
+            ));
+        }
+        if self.per_host == 0 {
+            return Err(PlanError::Source(
+                "exec options: per_host must be >= 1".into(),
+            ));
+        }
+        if let Some(load) = self.load_average
+            && (!load.is_finite() || load <= 0.0)
+        {
+            return Err(PlanError::Source(
+                "exec options: load_average must be a positive finite number".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Final execution state of one planned action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

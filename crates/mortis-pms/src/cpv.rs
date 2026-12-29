@@ -68,6 +68,11 @@ pub(crate) fn valid_license_name(s: &str) -> bool {
     valid_ident(s, true, b"+_.-")
 }
 
+/// PMS §8.2 `RESTRICT`/`PROPERTIES` token: `[A-Za-z0-9_][A-Za-z0-9+_.-]*`.
+pub(crate) fn valid_restrict_or_property(s: &str) -> bool {
+    valid_ident(s, true, b"+_.-")
+}
+
 /// PMS §3.1.7: `[A-Za-z0-9_][A-Za-z0-9_-]*`.
 pub(crate) fn valid_keyword_arch(s: &str) -> bool {
     valid_ident(s, true, b"_-")

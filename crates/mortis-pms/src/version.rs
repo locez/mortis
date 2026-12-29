@@ -75,8 +75,11 @@ impl Version {
     }
 
     /// Revision-insensitive match for the PMS `~` operator (`~cat/pkg-1.2`).
+    ///
+    /// Matches Portage `match_from_list`, requiring exact base-version string
+    /// equality (so `1.0` matches `1.0-r1`, but not `1.00` or `01.0`).
     pub fn matches_tilde(&self, base: &Self) -> bool {
-        self.cmp_without_revision(base) == Ordering::Equal
+        self.without_revision() == base.without_revision()
     }
 
     /// Version-prefix glob match for the PMS `=*` operator (`=cat/pkg-1.2*`).
@@ -317,6 +320,11 @@ mod tests {
         assert!(v("1.0").matches_tilde(&v("1.0")));
         assert!(v("1.0-r0").matches_tilde(&v("1.0")));
         assert!(v("1.0-r15").matches_tilde(&v("1.0")));
+        assert!(v("1.00-r1").matches_tilde(&v("1.00")));
+        assert!(!v("1.00").matches_tilde(&v("1.0")));
+        assert!(!v("1.00-r1").matches_tilde(&v("1.0")));
+        assert!(!v("01.0").matches_tilde(&v("1.0")));
+        assert!(!v("1.0_p0").matches_tilde(&v("1.0_p")));
         assert!(!v("1.0.0").matches_tilde(&v("1.0")));
         assert!(!v("1.0_p1").matches_tilde(&v("1.0")));
         assert!(!v("1.1").matches_tilde(&v("1.0")));

@@ -246,10 +246,13 @@ pub(crate) fn compute_depclean(
             DepcleanEntry {
                 cpv: pkg.cpv.to_string(),
                 slot: pkg.slot.slot.clone(),
+                subslot: pkg.slot.subslot.clone(),
                 repo: pkg.repo.clone(),
                 protected_versions,
                 omitted_versions,
                 size_bytes: pkg.size,
+                defined_phases: pkg.defined_phases.clone(),
+                deps: None,
             }
         })
         .collect();

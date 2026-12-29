@@ -3,7 +3,8 @@
 
 use std::fmt;
 
-use crate::cpv::{valid_license_name, valid_use_flag};
+use crate::atom::parse_eapi_version;
+use crate::cpv::{valid_license_name, valid_restrict_or_property, valid_use_flag};
 use crate::{DepAtom, ParseError};
 
 const MAX_NESTING_DEPTH: usize = 256;
@@ -28,6 +29,42 @@ pub enum DepExpr<T> {
         /// Sub-expressions active when the condition holds.
         body: Vec<Self>,
     },
+}
+
+impl DepExpr<DepAtom> {
+    /// Validates that every [`DepAtom`] in this expression uses only syntax
+    /// permitted in `eapi` (0–9).
+    pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
+        let ver = parse_eapi_version(eapi)?;
+        self.validate_atoms_eapi_num(ver)
+    }
+
+    fn validate_atoms_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
+        match self {
+            Self::Item(atom) => atom.validate_eapi_num(ver),
+            Self::AllOf(items) | Self::AnyOf(items) | Self::UseCond { body: items, .. } => items
+                .iter()
+                .try_for_each(|e| e.validate_atoms_eapi_num(ver)),
+        }
+    }
+}
+
+impl DepExpr<SrcUriEntry> {
+    /// Validates that every [`SrcUriEntry`] in this expression uses only syntax
+    /// permitted in `eapi` (0–9).
+    pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
+        let ver = parse_eapi_version(eapi)?;
+        self.validate_src_uri_eapi_num(ver)
+    }
+
+    fn validate_src_uri_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
+        match self {
+            Self::Item(entry) => entry.validate_eapi_num(ver),
+            Self::AllOf(items) | Self::AnyOf(items) | Self::UseCond { body: items, .. } => items
+                .iter()
+                .try_for_each(|e| e.validate_src_uri_eapi_num(ver)),
+        }
+    }
 }
 
 /// EAPI 8 selective `SRC_URI` restriction prefix (`fetch+` / `mirror+`).
@@ -58,6 +95,28 @@ impl SrcUriEntry {
         self.rename
             .as_deref()
             .unwrap_or_else(|| self.url.rsplit('/').next().unwrap_or(&self.url))
+    }
+
+    /// Validates that this `SRC_URI` entry uses only PMS syntax permitted in `eapi` (0–9).
+    pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
+        let ver = parse_eapi_version(eapi)?;
+        self.validate_eapi_num(ver)
+    }
+
+    pub(crate) fn validate_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
+        if self.rename.is_some() && ver < 2 {
+            return Err(ParseError::new(
+                self.to_string(),
+                "SRC_URI '->' rename requires EAPI 2 or newer",
+            ));
+        }
+        if self.restrict.is_some() && ver < 8 {
+            return Err(ParseError::new(
+                self.to_string(),
+                "SRC_URI fetch+/mirror+ prefixes require EAPI 8 or newer",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -108,6 +167,43 @@ pub enum RequiredUseExpr {
 }
 
 impl RequiredUseExpr {
+    /// Validates that this `REQUIRED_USE` expression uses only PMS syntax
+    /// permitted in `eapi` (0–9): non-empty requires EAPI 4+, `??` requires EAPI 5+.
+    pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
+        let ver = parse_eapi_version(eapi)?;
+        if matches!(self, Self::AllOf(items) if items.is_empty()) {
+            return Ok(());
+        }
+        if ver < 4 {
+            return Err(ParseError::new(
+                eapi,
+                "REQUIRED_USE requires EAPI 4 or newer",
+            ));
+        }
+        self.validate_eapi_num(ver)
+    }
+
+    fn validate_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
+        match self {
+            Self::Flag { .. } => Ok(()),
+            Self::AtMostOneOf(items) => {
+                if ver < 5 {
+                    return Err(ParseError::new(
+                        "??",
+                        "REQUIRED_USE '??' requires EAPI 5 or newer",
+                    ));
+                }
+                items.iter().try_for_each(|e| e.validate_eapi_num(ver))
+            }
+            Self::AllOf(items)
+            | Self::AnyOf(items)
+            | Self::ExactlyOneOf(items)
+            | Self::UseCond { body: items, .. } => {
+                items.iter().try_for_each(|e| e.validate_eapi_num(ver))
+            }
+        }
+    }
+
     /// Evaluates whether the flag set defined by `is_enabled` satisfies this expression.
     ///
     /// Pass `empty_groups_always_true = true` for EAPI ≤ 6 and `false` for EAPI 7+
@@ -324,8 +420,21 @@ pub fn parse_dep_expr(input: &str) -> Result<DepExpr<DepAtom>, ParseError> {
     Ok(DepExpr::AllOf(items))
 }
 
+fn valid_src_uri_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
 /// Parses a Portage `SRC_URI` string (supporting `->` renames, `mirror://`,
 /// EAPI 8 `fetch+`/`mirror+` prefixes, bare filenames, and USE conditionals).
+///
+/// Rejects unsafe local distfile filenames (`.`, `..`, empty, or containing
+/// `/`, `\`, or NUL) in `->` renames, trailing URL path segments, and bare
+/// filenames.
 pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
     let mut cur = Cursor::new(input);
     let items = parse_dep_group(&mut cur, false, true, 0, &mut |c, tok| {
@@ -343,6 +452,9 @@ pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
         } else {
             (None, tok)
         };
+        if url.contains('\0') {
+            return Err(c.err("invalid NUL byte in SRC_URI"));
+        }
         let rename = if c.peek() == Some("->") {
             // PMS §8.2.5: `-> filename` rename is only valid on a URI containing `://`.
             if !url.contains("://") {
@@ -352,7 +464,7 @@ pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
             let target = c
                 .next()
                 .ok_or_else(|| c.err("missing filename after '->'"))?;
-            if target.contains('/')
+            if !valid_src_uri_filename(target)
                 || matches!(target, "(" | ")" | "->" | "||")
                 || target.ends_with('?')
             {
@@ -360,6 +472,14 @@ pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
             }
             Some(target.to_owned())
         } else {
+            if let Some((_, after_scheme)) = url.split_once("://") {
+                let tail = after_scheme.rsplit_once('/').map(|(_, t)| t).unwrap_or("");
+                if !valid_src_uri_filename(tail) {
+                    return Err(c.err("invalid trailing filename in SRC_URI URL"));
+                }
+            } else if !valid_src_uri_filename(url) {
+                return Err(c.err("invalid bare filename in SRC_URI"));
+            }
             None
         };
         Ok(SrcUriEntry {
@@ -377,6 +497,22 @@ pub fn parse_license(input: &str) -> Result<DepExpr<String>, ParseError> {
     let items = parse_dep_group(&mut cur, true, false, 0, &mut |c, tok| {
         if !valid_license_name(tok) {
             return Err(c.err("invalid license name"));
+        }
+        Ok(tok.to_owned())
+    })?;
+    Ok(DepExpr::AllOf(items))
+}
+
+/// Parses a Portage `RESTRICT` or `PROPERTIES` string (`all-of` and USE
+/// conditionals per PMS §8.2, explicitly rejecting `|| ( ... )`).
+pub fn parse_restrict_or_properties(input: &str) -> Result<DepExpr<String>, ParseError> {
+    let mut cur = Cursor::new(input);
+    let items = parse_dep_group(&mut cur, false, false, 0, &mut |c, tok| {
+        if matches!(tok, "^^" | "??" | "->") {
+            return Err(c.err("unexpected operator in RESTRICT/PROPERTIES"));
+        }
+        if !valid_restrict_or_property(tok) {
+            return Err(c.err("invalid RESTRICT/PROPERTIES token"));
         }
         Ok(tok.to_owned())
     })?;
@@ -543,6 +679,99 @@ mod tests {
         assert!(parse_src_uri("https://a/b -> sub/file").is_err());
         assert!(parse_src_uri("-> foo.tar.gz").is_err());
         assert!(parse_src_uri("bare-file.tar.gz -> renamed.tar.gz").is_err());
+        // S-01: unsafe rename, trailing URL segment, or bare filename traversal.
+        for bad in [
+            "https://a/b -> .",
+            "https://a/b -> ..",
+            "https://a/b -> a\\b",
+            "https://a/b -> a\0b",
+            "https://a/.",
+            "https://a/..",
+            "https://a/",
+            "https://example.com",
+            "https://a/b\\c",
+            "https://a/b\0c",
+            "https://a/b\0c -> safe.tar.gz",
+            ".",
+            "..",
+            "../escape.tar.gz",
+            "sub/file.tar.gz",
+            "sub\\file.tar.gz",
+            "bad\0file.tar.gz",
+        ] {
+            assert!(parse_src_uri(bad).is_err(), "expected err for {bad:?}");
+        }
+        // Trailing slash / non-filename URL IS allowed when renamed to a safe filename.
+        let renamed = parse_src_uri("https://example.com/download/ -> safe-1.0.tar.gz").unwrap();
+        let DepExpr::AllOf(items) = renamed else {
+            panic!("expected AllOf");
+        };
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], DepExpr::Item(e) if e.filename() == "safe-1.0.tar.gz"));
+    }
+
+    #[test]
+    fn parses_restrict_or_properties_and_rejects_any_of() {
+        let DepExpr::AllOf(top) = parse_restrict_or_properties(
+            "mirror !test? ( test ) ( network-sandbox preserve-libs ) live? ( test_network )",
+        )
+        .unwrap() else {
+            panic!("expected AllOf");
+        };
+        assert_eq!(top.len(), 4);
+        assert_eq!(top[0], DepExpr::Item("mirror".into()));
+        assert!(matches!(
+            &top[1],
+            DepExpr::UseCond { flag, negated: true, body }
+            if flag == "test" && body == &[DepExpr::Item("test".into())]
+        ));
+        assert!(matches!(&top[2], DepExpr::AllOf(v) if v.len() == 2));
+        assert!(parse_restrict_or_properties("").unwrap() == DepExpr::AllOf(Vec::new()));
+
+        for bad in [
+            "|| ( mirror fetch )",
+            "foo? ( || ( test strip ) )",
+            "^^ ( test strip )",
+            "?? ( test strip )",
+            "foo -> bar",
+            "-test",
+            "!test",
+            "test?",
+            "( mirror",
+            "mirror )",
+        ] {
+            assert!(
+                parse_restrict_or_properties(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expr_eapi_validation_gates_dep_src_uri_and_required_use() {
+        let dep = parse_dep_expr("foo? ( dev-libs/a:0/1=[ssl(+)] )").unwrap();
+        assert!(dep.validate_eapi("4").is_err());
+        assert!(dep.validate_eapi("5").is_ok());
+
+        let src_rename = parse_src_uri("https://example.com/a -> b.tar.gz").unwrap();
+        assert!(src_rename.validate_eapi("1").is_err());
+        assert!(src_rename.validate_eapi("2").is_ok());
+
+        let src_fetch = parse_src_uri("fetch+https://example.com/a.tar.gz").unwrap();
+        assert!(src_fetch.validate_eapi("7").is_err());
+        assert!(src_fetch.validate_eapi("8").is_ok());
+
+        let empty_ru = parse_required_use("").unwrap();
+        assert!(empty_ru.validate_eapi("0").is_ok());
+        assert!(empty_ru.validate_eapi("99").is_err());
+
+        let ru_xor = parse_required_use("^^ ( a b )").unwrap();
+        assert!(ru_xor.validate_eapi("3").is_err());
+        assert!(ru_xor.validate_eapi("4").is_ok());
+
+        let ru_amo = parse_required_use("foo? ( ?? ( a b ) )").unwrap();
+        assert!(ru_amo.validate_eapi("4").is_err());
+        assert!(ru_amo.validate_eapi("5").is_ok());
     }
 
     #[test]

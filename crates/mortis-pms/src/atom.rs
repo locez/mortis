@@ -244,6 +244,66 @@ impl DepAtom {
             && self.matches_repo(repo)
             && matches_slot_opt(self.slot.as_ref(), slot)
     }
+
+    /// Validates that this atom uses only PMS syntax permitted in `eapi` (0–9).
+    ///
+    /// Rejects unsupported EAPI strings, `::repo` repository atoms (Portage
+    /// config extension, disallowed in ebuild `*DEPEND`), and syntax gated on
+    /// newer EAPIs (`:slot` >= 1, `!!` / `[use]` >= 2, `(+)`/`(-)` >= 4,
+    /// sub-slots / slot operators >= 5).
+    pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
+        let ver = parse_eapi_version(eapi)?;
+        self.validate_eapi_num(ver)
+    }
+
+    pub(crate) fn validate_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
+        let err = |reason| ParseError::new(self.to_string(), reason);
+        if self.repo.is_some() {
+            return Err(err(
+                "repository atoms are not allowed in ebuild dependencies",
+            ));
+        }
+        if self.blocker == Blocker::Hard && ver < 2 {
+            return Err(err("hard blockers require EAPI 2 or newer"));
+        }
+        if let Some(slot) = &self.slot {
+            if ver < 1 {
+                return Err(err("slot dependencies require EAPI 1 or newer"));
+            }
+            if ver < 5
+                && (slot.subslot().is_some()
+                    || slot.is_slot_operator_equal()
+                    || matches!(slot, SlotDep::Star))
+            {
+                return Err(err(
+                    "sub-slot dependencies and slot operators require EAPI 5 or newer",
+                ));
+            }
+        }
+        if !self.use_deps.is_empty() {
+            if ver < 2 {
+                return Err(err("USE dependencies require EAPI 2 or newer"));
+            }
+            if ver < 4 && self.use_deps.iter().any(|u| u.default.is_some()) {
+                return Err(err("USE dependency defaults require EAPI 4 or newer"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn parse_eapi_version(eapi: &str) -> Result<u32, ParseError> {
+    let trimmed = eapi.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ParseError::new(eapi, "unsupported EAPI"));
+    }
+    let ver: u32 = trimmed
+        .parse()
+        .map_err(|_| ParseError::new(eapi, "unsupported EAPI"))?;
+    if ver > 9 {
+        return Err(ParseError::new(eapi, "unsupported EAPI"));
+    }
+    Ok(ver)
 }
 
 pub(crate) fn matches_ver_op(op: VerOp, target: &Version, candidate: &Version) -> bool {
@@ -575,5 +635,45 @@ mod tests {
         let neg_def: UseDep = "-y(+)".parse().unwrap();
         assert!(neg_def.matches_target(false, true, false));
         assert!(!neg_def.matches_target(false, false, false));
+    }
+
+    #[test]
+    fn dep_atom_validate_eapi_gates_pms_capabilities() {
+        let plain: DepAtom = ">=dev-libs/foo-1.0".parse().unwrap();
+        let slot: DepAtom = "dev-libs/foo:0".parse().unwrap();
+        let hard: DepAtom = "!!dev-libs/foo".parse().unwrap();
+        let use_dep: DepAtom = "dev-libs/foo[ssl]".parse().unwrap();
+        let use_def: DepAtom = "dev-libs/foo[ssl(+)]".parse().unwrap();
+        let subslot: DepAtom = "dev-libs/foo:0/1".parse().unwrap();
+        let slot_eq: DepAtom = "dev-libs/foo:=".parse().unwrap();
+        let slot_star: DepAtom = "dev-libs/foo:*".parse().unwrap();
+        let repo_atom: DepAtom = "dev-libs/foo::gentoo".parse().unwrap();
+
+        assert!(plain.validate_eapi("0").is_ok());
+        assert!(plain.validate_eapi("8").is_ok());
+        assert!(plain.validate_eapi("9").is_ok());
+        for bad_eapi in ["", "10", "foo", "-1", "8-r1"] {
+            assert!(plain.validate_eapi(bad_eapi).is_err(), "{bad_eapi:?}");
+        }
+
+        assert!(slot.validate_eapi("0").is_err());
+        assert!(slot.validate_eapi("1").is_ok());
+
+        assert!(hard.validate_eapi("1").is_err());
+        assert!(hard.validate_eapi("2").is_ok());
+
+        assert!(use_dep.validate_eapi("1").is_err());
+        assert!(use_dep.validate_eapi("2").is_ok());
+
+        assert!(use_def.validate_eapi("3").is_err());
+        assert!(use_def.validate_eapi("4").is_ok());
+
+        for s in [&subslot, &slot_eq, &slot_star] {
+            assert!(s.validate_eapi("4").is_err(), "{s}");
+            assert!(s.validate_eapi("5").is_ok(), "{s}");
+        }
+
+        assert!(repo_atom.validate_eapi("8").is_err());
+        assert!(repo_atom.validate_eapi("0").is_err());
     }
 }

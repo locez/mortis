@@ -17,9 +17,12 @@ pub use cpn::Cpn;
 pub use cpv::Cpv;
 pub use expr::{
     DepExpr, RequiredUseExpr, SrcUriEntry, SrcUriRestrict, parse_dep_expr, parse_license,
-    parse_required_use, parse_src_uri,
+    parse_required_use, parse_restrict_or_properties, parse_src_uri,
 };
-pub use meta::{IuseEntry, Keyword, parse_iuse, parse_keywords};
+pub use meta::{
+    AcceptKeyword, IuseEntry, Keyword, parse_accept_keywords, parse_ebuild_keywords, parse_iuse,
+    parse_keywords,
+};
 pub use pattern::{PackagePattern, glob_match};
 pub use slot::{Slot, SlotDep};
 pub use version::Version;

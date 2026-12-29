@@ -1,7 +1,7 @@
 //! `FetchManifest`: the input contract of `mortis fetch`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +27,7 @@ pub struct FetchManifest {
 }
 
 impl FetchManifest {
-    /// Parses and schema-checks a JSON manifest.
+    /// Parses, schema-checks, and validates a JSON manifest.
     pub fn from_json(text: &str) -> Result<Self, PlanError> {
         let manifest: Self = serde_json::from_str(text).map_err(PlanError::Json)?;
         if manifest.schema_version != SCHEMA_VERSION {
@@ -35,8 +35,75 @@ impl FetchManifest {
                 found: manifest.schema_version,
             });
         }
+        manifest.validate()?;
         Ok(manifest)
     }
+
+    /// Validates path-safety invariants on all manifest entries.
+    ///
+    /// Ensures every [`Distfile::filename`] is a single safe [`Component::Normal`]
+    /// filename (no `/`, `\`, `.`, `..`, or NUL) and every [`Binpkg::path`] is a
+    /// non-empty relative path consisting strictly of [`Component::Normal`]
+    /// segments.
+    pub fn validate(&self) -> Result<(), PlanError> {
+        for d in &self.distfiles {
+            if !is_safe_single_filename(&d.filename) {
+                return Err(PlanError::Source(format!(
+                    "invalid distfile filename {:?}: must be a single normal filename",
+                    d.filename
+                )));
+            }
+        }
+        for b in &self.binpkgs {
+            if !is_safe_relative_normal_path(&b.path) {
+                return Err(PlanError::Source(format!(
+                    "invalid binpkg path {:?} for {}: must be a relative path with normal components only",
+                    b.path, b.cpv
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_safe_relative_normal_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty()
+        || bytes.starts_with(b"/")
+        || bytes.ends_with(b"/")
+        || bytes.contains(&0)
+        || bytes.contains(&b'\\')
+    {
+        return false;
+    }
+    if bytes
+        .split(|&b| b == b'/')
+        .any(|seg| seg.is_empty() || seg == b"." || seg == b"..")
+    {
+        return false;
+    }
+    let mut count = 0usize;
+    for comp in path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
 }
 
 /// Global settings (resolved from the configuration root by the plan source).
@@ -121,8 +188,8 @@ pub struct Binpkg {
     pub binhost: String,
     /// Absolute remote URLs in order.
     pub uris: Vec<String>,
-    /// Destination: relative to `PKGDIR`, or absolute (binrepos.conf
-    /// `location`); resolve with `pkgdir.join(path)`.
+    /// Destination relative to `PKGDIR` (or binhost cache root); must consist
+    /// solely of normal path segments (no leading `/`, `.`, `..`, `\`, or NUL).
     pub path: PathBuf,
     /// Expected size from the `Packages` index.
     #[serde(default)]

@@ -4,6 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::ParseError;
+use crate::atom::parse_eapi_version;
 use crate::cpv::{valid_keyword_arch, valid_use_flag};
 
 /// A single Portage keyword entry (`KEYWORDS`, `ACCEPT_KEYWORDS`, `package.accept_keywords`).
@@ -23,6 +24,14 @@ pub enum Keyword {
     All,
     /// `-*` — package does not work on unlisted architectures / resets `ACCEPT_KEYWORDS`.
     Reset,
+}
+
+impl Keyword {
+    /// Returns `true` if this token is permitted in ebuild `KEYWORDS` per PMS §7.2
+    /// (`arch`, `~arch`, `-arch`, or `-*`; disallows `*`, `~*`, `**`).
+    pub fn is_valid_ebuild_keyword(&self) -> bool {
+        !matches!(self, Self::AllStable | Self::AllTesting | Self::All)
+    }
 }
 
 impl FromStr for Keyword {
@@ -75,6 +84,113 @@ pub fn parse_keywords(input: &str) -> Result<Vec<Keyword>, ParseError> {
     input.split_ascii_whitespace().map(str::parse).collect()
 }
 
+/// Parses an ebuild `KEYWORDS` string per PMS §7.2, allowing `arch`, `~arch`,
+/// `-arch`, and `-*` while rejecting wildcard tokens (`*`, `~*`, `**`).
+pub fn parse_ebuild_keywords(input: &str) -> Result<Vec<Keyword>, ParseError> {
+    input
+        .split_ascii_whitespace()
+        .map(|tok| {
+            let kw: Keyword = tok.parse()?;
+            if !kw.is_valid_ebuild_keyword() {
+                return Err(ParseError::new(
+                    tok,
+                    "wildcard keyword is not allowed in ebuild KEYWORDS",
+                ));
+            }
+            Ok(kw)
+        })
+        .collect()
+}
+
+/// A single Portage `ACCEPT_KEYWORDS` or `/etc/portage/package.accept_keywords`
+/// token, supporting wildcards (`*`, `~*`, `**`) and incremental removals
+/// (`-arch`, `-~arch`, `-*`, `-~*`, `-**`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AcceptKeyword {
+    /// Stable architecture keyword, e.g. `amd64`, `amd64-linux`.
+    Stable(String),
+    /// Testing architecture keyword, e.g. `~amd64`.
+    Testing(String),
+    /// Remove stable architecture keyword, e.g. `-amd64`.
+    RemoveStable(String),
+    /// Remove testing architecture keyword, e.g. `-~amd64`.
+    RemoveTesting(String),
+    /// `*` — accept any stable keyword.
+    AllStable,
+    /// `~*` — accept any testing keyword.
+    AllTesting,
+    /// `**` — accept any keyword, including packages with empty `KEYWORDS`.
+    All,
+    /// `-*` — reset previously accepted keywords.
+    Reset,
+    /// `-~*` — remove `~*` from accepted keywords.
+    RemoveAllTesting,
+    /// `-**` — remove `**` from accepted keywords.
+    RemoveAll,
+}
+
+impl FromStr for AcceptKeyword {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let err = |reason| ParseError::new(s, reason);
+        match s {
+            "*" => return Ok(Self::AllStable),
+            "~*" => return Ok(Self::AllTesting),
+            "**" => return Ok(Self::All),
+            "-*" => return Ok(Self::Reset),
+            "-~*" => return Ok(Self::RemoveAllTesting),
+            "-**" => return Ok(Self::RemoveAll),
+            _ => {}
+        }
+        if let Some(arch) = s.strip_prefix("-~") {
+            if !valid_keyword_arch(arch) {
+                return Err(err("invalid negated testing keyword arch"));
+            }
+            return Ok(Self::RemoveTesting(arch.to_owned()));
+        }
+        if let Some(arch) = s.strip_prefix('~') {
+            if !valid_keyword_arch(arch) {
+                return Err(err("invalid testing keyword arch"));
+            }
+            return Ok(Self::Testing(arch.to_owned()));
+        }
+        if let Some(arch) = s.strip_prefix('-') {
+            if !valid_keyword_arch(arch) {
+                return Err(err("invalid negated keyword arch"));
+            }
+            return Ok(Self::RemoveStable(arch.to_owned()));
+        }
+        if !valid_keyword_arch(s) {
+            return Err(err("invalid keyword arch"));
+        }
+        Ok(Self::Stable(s.to_owned()))
+    }
+}
+
+impl fmt::Display for AcceptKeyword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stable(arch) => f.write_str(arch),
+            Self::Testing(arch) => write!(f, "~{arch}"),
+            Self::RemoveStable(arch) => write!(f, "-{arch}"),
+            Self::RemoveTesting(arch) => write!(f, "-~{arch}"),
+            Self::AllStable => f.write_str("*"),
+            Self::AllTesting => f.write_str("~*"),
+            Self::All => f.write_str("**"),
+            Self::Reset => f.write_str("-*"),
+            Self::RemoveAllTesting => f.write_str("-~*"),
+            Self::RemoveAll => f.write_str("-**"),
+        }
+    }
+}
+
+/// Parses a whitespace-separated `ACCEPT_KEYWORDS` or `package.accept_keywords`
+/// token list.
+pub fn parse_accept_keywords(input: &str) -> Result<Vec<AcceptKeyword>, ParseError> {
+    input.split_ascii_whitespace().map(str::parse).collect()
+}
+
 /// A single `IUSE` entry with optional `+`/`-` EAPI 1+ default (PMS §7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IuseEntry {
@@ -82,6 +198,21 @@ pub struct IuseEntry {
     pub flag: String,
     /// Optional default state: `Some(true)` for `+flag`, `Some(false)` for `-flag`.
     pub default: Option<bool>,
+}
+
+impl IuseEntry {
+    /// Validates that this `IUSE` entry uses only PMS syntax permitted in `eapi`
+    /// (0–9): `+`/`-` IUSE defaults require EAPI 1 or newer.
+    pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
+        let ver = parse_eapi_version(eapi)?;
+        if self.default.is_some() && ver < 1 {
+            return Err(ParseError::new(
+                self.to_string(),
+                "IUSE defaults require EAPI 1 or newer",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl FromStr for IuseEntry {
@@ -148,6 +279,52 @@ mod tests {
         for bad in ["~", "-", "~~amd64", "--amd64", "-~amd64", "~-amd64", "***"] {
             assert!(bad.parse::<Keyword>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn ebuild_keywords_reject_wildcards_and_accept_keywords_supports_negations() {
+        let eb = parse_ebuild_keywords("-* amd64 ~arm64 -sparc amd64-linux").unwrap();
+        assert_eq!(eb.len(), 5);
+        assert!(eb.iter().all(Keyword::is_valid_ebuild_keyword));
+        for bad in ["*", "~*", "**", "amd64 *", "-~amd64", "-~*", "-**"] {
+            assert!(parse_ebuild_keywords(bad).is_err(), "ebuild {bad:?}");
+        }
+
+        let raw = "-* amd64 ~arm64 -sparc -~amd64 * ~* ** -~* -**";
+        let acc = parse_accept_keywords(raw).unwrap();
+        assert_eq!(
+            acc,
+            vec![
+                AcceptKeyword::Reset,
+                AcceptKeyword::Stable("amd64".into()),
+                AcceptKeyword::Testing("arm64".into()),
+                AcceptKeyword::RemoveStable("sparc".into()),
+                AcceptKeyword::RemoveTesting("amd64".into()),
+                AcceptKeyword::AllStable,
+                AcceptKeyword::AllTesting,
+                AcceptKeyword::All,
+                AcceptKeyword::RemoveAllTesting,
+                AcceptKeyword::RemoveAll,
+            ]
+        );
+        let rendered: Vec<String> = acc.iter().map(ToString::to_string).collect();
+        assert_eq!(rendered.join(" "), raw);
+
+        for bad in [
+            "", "~", "-", "-~", "~~amd64", "--amd64", "~-amd64", "-~~amd64", "***", "-***", "~**",
+            "-~**",
+        ] {
+            assert!(bad.parse::<AcceptKeyword>().is_err(), "accept {bad:?}");
+        }
+    }
+
+    #[test]
+    fn iuse_validate_eapi_gates_defaults() {
+        let plain: IuseEntry = "ssl".parse().unwrap();
+        let def: IuseEntry = "+ssl".parse().unwrap();
+        assert!(plain.validate_eapi("0").is_ok());
+        assert!(def.validate_eapi("0").is_err());
+        assert!(def.validate_eapi("1").is_ok());
     }
 
     #[test]

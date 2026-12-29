@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::{PlanError, SCHEMA_VERSION};
+
 /// Which manifest section an item came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,10 +62,22 @@ pub struct FetchReport {
     /// Equals [`crate::SCHEMA_VERSION`].
     pub schema_version: u32,
     /// Per-item results.
+    #[serde(default)]
     pub items: Vec<ItemReport>,
 }
 
 impl FetchReport {
+    /// Parses and schema-checks a JSON fetch report.
+    pub fn from_json(text: &str) -> Result<Self, PlanError> {
+        let report: Self = serde_json::from_str(text).map_err(PlanError::Json)?;
+        if report.schema_version != SCHEMA_VERSION {
+            return Err(PlanError::Schema {
+                found: report.schema_version,
+            });
+        }
+        Ok(report)
+    }
+
     /// True when no item failed, is invalid, or is fetch-restricted and missing.
     pub fn is_success(&self) -> bool {
         self.items.iter().all(|i| {

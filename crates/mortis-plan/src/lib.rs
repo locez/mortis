@@ -181,39 +181,62 @@ mod tests {
         let plan = ResolvePlan {
             schema_version: SCHEMA_VERSION,
             status: ResolveStatus::Resolved,
-            actions: vec![PlannedAction {
-                kind: ActionKind::Ebuild,
-                change: ChangeKind::SlotRebuild,
-                cpv: "dev-libs/foo-2.0".into(),
-                old_cpv: Some("dev-libs/foo-1.0".into()),
-                old_repo: Some("gentoo".into()),
-                slot: "0".into(),
-                subslot: Some("2".into()),
-                repo: Some("gentoo".into()),
-                binhost: None,
-                is_remote_binpkg: false,
-                build_id: None,
-                use_flags: vec![UseFlagState {
-                    name: "ssl".into(),
-                    enabled: true,
-                    changed: true,
-                    added: false,
-                    removed: false,
-                    forced: false,
-                    masked: false,
-                }],
-                download_size: 4096,
-                keyword_tag: Some(KeywordTag::Testing),
-                in_world: true,
-                in_system: false,
-                defined_phases: vec!["compile".into(), "install".into()],
-                ebuild_path: Some("/var/db/repos/gentoo/dev-libs/foo/foo-2.0.ebuild".into()),
-                deps: vec![PlannedDep {
-                    target_index: 0,
-                    kind: DepEdgeKind::Rdepend,
-                    satisfied_by_vdb: true,
-                }],
-            }],
+            actions: vec![
+                PlannedAction {
+                    kind: ActionKind::Ebuild,
+                    change: ChangeKind::New,
+                    cpv: "dev-libs/base-1.0".into(),
+                    old_cpv: None,
+                    old_repo: None,
+                    slot: "0".into(),
+                    subslot: None,
+                    repo: Some("gentoo".into()),
+                    binhost: None,
+                    is_remote_binpkg: false,
+                    build_id: None,
+                    use_flags: Vec::new(),
+                    download_size: 1024,
+                    keyword_tag: None,
+                    in_world: false,
+                    in_system: false,
+                    defined_phases: Vec::new(),
+                    ebuild_path: None,
+                    deps: Vec::new(),
+                },
+                PlannedAction {
+                    kind: ActionKind::Ebuild,
+                    change: ChangeKind::SlotRebuild,
+                    cpv: "dev-libs/foo-2.0".into(),
+                    old_cpv: Some("dev-libs/foo-1.0".into()),
+                    old_repo: Some("gentoo".into()),
+                    slot: "0".into(),
+                    subslot: Some("2".into()),
+                    repo: Some("gentoo".into()),
+                    binhost: None,
+                    is_remote_binpkg: false,
+                    build_id: None,
+                    use_flags: vec![UseFlagState {
+                        name: "ssl".into(),
+                        enabled: true,
+                        changed: true,
+                        added: false,
+                        removed: false,
+                        forced: false,
+                        masked: false,
+                    }],
+                    download_size: 4096,
+                    keyword_tag: Some(KeywordTag::Testing),
+                    in_world: true,
+                    in_system: false,
+                    defined_phases: vec!["compile".into(), "install".into()],
+                    ebuild_path: Some("/var/db/repos/gentoo/dev-libs/foo/foo-2.0.ebuild".into()),
+                    deps: vec![PlannedDep {
+                        target_index: 0,
+                        kind: DepEdgeKind::Rdepend,
+                        satisfied_by_vdb: true,
+                    }],
+                },
+            ],
             nomerge_nodes: vec![
                 NomergeNode {
                     cpv: "app-misc/parent-1.0".into(),
@@ -281,9 +304,9 @@ mod tests {
         assert_eq!(ResolvePlan::from_json(&json).unwrap(), plan);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["status"], "resolved");
-        assert_eq!(v["actions"][0]["change"], "slot_rebuild");
-        assert_eq!(v["actions"][0]["keyword_tag"], "testing");
-        assert_eq!(v["actions"][0]["deps"][0]["kind"], "rdepend");
+        assert_eq!(v["actions"][1]["change"], "slot_rebuild");
+        assert_eq!(v["actions"][1]["keyword_tag"], "testing");
+        assert_eq!(v["actions"][1]["deps"][0]["kind"], "rdepend");
         assert_eq!(v["nomerge_nodes"][0]["cpv"], "app-misc/parent-1.0");
         assert_eq!(v["nomerge_nodes"][0]["deps"][0]["target_kind"], "nomerge");
         assert_eq!(v["nomerge_nodes"][0]["deps"][0]["target_index"], 1);
@@ -412,18 +435,24 @@ mod tests {
                 DepcleanEntry {
                     cpv: "app-misc/top-1.0".into(),
                     slot: "0".into(),
+                    subslot: None,
                     repo: "gentoo".into(),
                     protected_versions: Vec::new(),
                     omitted_versions: Vec::new(),
                     size_bytes: 4096,
+                    defined_phases: Vec::new(),
+                    deps: None,
                 },
                 DepcleanEntry {
                     cpv: "dev-libs/lib-1.0".into(),
                     slot: "1".into(),
+                    subslot: None,
                     repo: "gentoo".into(),
                     protected_versions: vec!["2.0".into()],
                     omitted_versions: vec!["3.0".into()],
                     size_bytes: 8192,
+                    defined_phases: Vec::new(),
+                    deps: None,
                 },
             ],
             protected: vec![ProtectedTarget {

@@ -176,6 +176,11 @@ fn order<E>(
                         indegree[i] += 1;
                     }
                 }
+                Some(_) if mandatory && !caps.has(cap) => {
+                    if consumers[i].insert(i) {
+                        indegree[i] += 1;
+                    }
+                }
                 Some(_) => {}
                 None if mandatory && !caps.has(cap) => {
                     return Err(CoeffectError::Missing {
@@ -202,14 +207,76 @@ fn order<E>(
         }
     }
     if sorted.len() < fibers.len() {
-        let mut stuck: Vec<String> = (0..fibers.len())
-            .filter(|&i| indegree[i] > 0)
+        let mut stuck: Vec<String> = cyclic_nodes(&consumers)
+            .into_iter()
             .map(|i| fibers[i].name().to_owned())
             .collect();
         stuck.sort();
         return Err(CoeffectError::Cycle(stuck));
     }
     Ok(sorted)
+}
+
+/// Returns indices of all fibers participating in a true cycle: any strongly
+/// connected component of size > 1, or any node with a direct self-loop.
+fn cyclic_nodes(consumers: &[BTreeSet<usize>]) -> Vec<usize> {
+    let n = consumers.len();
+    let mut index = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack = Vec::new();
+    let mut next_index = 0usize;
+    let mut cyclic = Vec::new();
+    let mut frames: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+
+    for start in 0..n {
+        if index[start].is_some() {
+            continue;
+        }
+        index[start] = Some(next_index);
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        frames.push((start, 0, consumers[start].iter().copied().collect()));
+
+        while let Some((v, pos, neighbors)) = frames.last_mut() {
+            let v = *v;
+            if *pos < neighbors.len() {
+                let w = neighbors[*pos];
+                *pos += 1;
+                if index[w].is_none() {
+                    index[w] = Some(next_index);
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    frames.push((w, 0, consumers[w].iter().copied().collect()));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w].unwrap());
+                }
+            } else {
+                frames.pop();
+                if let Some((parent, _, _)) = frames.last() {
+                    lowlink[*parent] = lowlink[*parent].min(lowlink[v]);
+                }
+                if lowlink[v] == index[v].unwrap() {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if comp.len() > 1 || consumers[v].contains(&v) {
+                        cyclic.extend(comp);
+                    }
+                }
+            }
+        }
+    }
+    cyclic
 }
 
 #[cfg(test)]
@@ -333,5 +400,126 @@ mod tests {
             caps.inject::<String>("t"),
             Err(CoeffectError::Missing { .. })
         ));
+    }
+
+    #[test]
+    fn weave_rejects_self_requiring_fiber_before_running_any_fiber() {
+        static LOG: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        LOG.lock().unwrap().clear();
+        struct SideEffect;
+        struct SelfCap;
+        struct Downstream;
+
+        let side = fiber(
+            "a_side_effect",
+            &LOG,
+            [vec![CapId::of::<SideEffect>()], vec![], vec![]],
+        );
+        let self_req = fiber(
+            "self_req",
+            &LOG,
+            [
+                vec![CapId::of::<SelfCap>()],
+                vec![CapId::of::<SelfCap>()],
+                vec![],
+            ],
+        );
+        let downstream = fiber(
+            "downstream",
+            &LOG,
+            [
+                vec![CapId::of::<Downstream>()],
+                vec![CapId::of::<SelfCap>()],
+                vec![],
+            ],
+        );
+        let dyns: Vec<&dyn Fiber<Error = CoeffectError>> = vec![&side, &self_req, &downstream];
+        let mut caps = Capabilities::default();
+        let err = weave(&mut caps, &dyns).unwrap_err();
+        assert_eq!(err, CoeffectError::Cycle(vec!["self_req".into()]));
+        assert!(
+            LOG.lock().unwrap().is_empty(),
+            "no side-effecting fiber may run before upfront cycle rejection"
+        );
+    }
+
+    #[test]
+    fn weave_allows_optional_self_capability() {
+        static LOG: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        LOG.lock().unwrap().clear();
+        let t = CapId::of::<Transport>();
+        let http = fiber("http", &LOG, [vec![t], vec![], vec![t]]);
+        let dyns: Vec<&dyn Fiber<Error = CoeffectError>> = vec![&http];
+        let mut caps = Capabilities::default();
+        weave(&mut caps, &dyns).unwrap();
+        assert_eq!(*LOG.lock().unwrap(), ["http"]);
+        assert!(caps.optional::<Transport>().is_some());
+    }
+
+    #[test]
+    fn cycle_error_reports_only_true_cyclic_scc_members() {
+        static LOG: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        LOG.lock().unwrap().clear();
+        struct U;
+        struct A;
+        struct B;
+        struct Bridge;
+        struct C;
+        struct D;
+        struct Leaf;
+
+        let u = fiber("u_root", &LOG, [vec![CapId::of::<U>()], vec![], vec![]]);
+        let a = fiber(
+            "cyc1_a",
+            &LOG,
+            [
+                vec![CapId::of::<A>()],
+                vec![CapId::of::<U>(), CapId::of::<B>()],
+                vec![],
+            ],
+        );
+        let b = fiber(
+            "cyc1_b",
+            &LOG,
+            [vec![CapId::of::<B>()], vec![CapId::of::<A>()], vec![]],
+        );
+        let bridge = fiber(
+            "bridge_noncyclic",
+            &LOG,
+            [vec![CapId::of::<Bridge>()], vec![CapId::of::<B>()], vec![]],
+        );
+        let c = fiber(
+            "cyc2_c",
+            &LOG,
+            [
+                vec![CapId::of::<C>()],
+                vec![CapId::of::<Bridge>(), CapId::of::<D>()],
+                vec![],
+            ],
+        );
+        let d = fiber(
+            "cyc2_d",
+            &LOG,
+            [vec![CapId::of::<D>()], vec![CapId::of::<C>()], vec![]],
+        );
+        let leaf = fiber(
+            "leaf_noncyclic",
+            &LOG,
+            [vec![CapId::of::<Leaf>()], vec![CapId::of::<D>()], vec![]],
+        );
+
+        let dyns: Vec<&dyn Fiber<Error = CoeffectError>> = vec![&u, &a, &b, &bridge, &c, &d, &leaf];
+        let mut caps = Capabilities::default();
+        let err = weave(&mut caps, &dyns).unwrap_err();
+        assert_eq!(
+            err,
+            CoeffectError::Cycle(vec![
+                "cyc1_a".into(),
+                "cyc1_b".into(),
+                "cyc2_c".into(),
+                "cyc2_d".into(),
+            ])
+        );
+        assert!(LOG.lock().unwrap().is_empty());
     }
 }

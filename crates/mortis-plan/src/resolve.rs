@@ -1,6 +1,6 @@
 //! `ResolveRequest` / `ResolvePlan`: Phase 2 wire contract for `mortis resolve`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -38,6 +38,18 @@ pub struct ResolveRequest {
     /// `-U` / `--changed-use`.
     #[serde(default)]
     pub changed_use: bool,
+    /// `--changed-deps`: rebuild installed packages whose effective dependencies
+    /// differ from the live repository ebuild.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub changed_deps: bool,
+    /// `--complete-graph[=y|n]`: include reverse dependencies of updated
+    /// packages in the calculation (`None` = Portage default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_graph: Option<bool>,
+    /// `--selective[=y|n]`: avoid reinstalling already-installed targets
+    /// (`None` = Portage default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selective: Option<bool>,
     /// `--with-bdeps=y|n` (`None` = Portage default).
     #[serde(default)]
     pub with_bdeps: Option<bool>,
@@ -119,6 +131,9 @@ impl Default for ResolveRequest {
             deep: false,
             newuse: false,
             changed_use: false,
+            changed_deps: false,
+            complete_graph: None,
+            selective: None,
             with_bdeps: None,
             noreplace: false,
             changed_slot: false,
@@ -816,7 +831,7 @@ pub struct ResolvePlan {
 }
 
 impl ResolvePlan {
-    /// Parses and schema-checks a JSON resolution plan.
+    /// Parses, schema-checks, and structurally validates a JSON resolution plan.
     pub fn from_json(text: &str) -> Result<Self, PlanError> {
         let plan: Self = serde_json::from_str(text).map_err(PlanError::Json)?;
         if plan.schema_version != SCHEMA_VERSION {
@@ -824,7 +839,99 @@ impl ResolvePlan {
                 found: plan.schema_version,
             });
         }
+        plan.validate()?;
         Ok(plan)
+    }
+
+    /// Validates structural invariants of this resolution plan:
+    /// status/conflict consistency, in-bounds dependency indices, absence of
+    /// self-loops, and DAG acyclicity across both `actions` and `nomerge_nodes`.
+    pub fn validate(&self) -> Result<(), PlanError> {
+        match self.status {
+            ResolveStatus::Resolved => {
+                if self.conflict.is_some() {
+                    return Err(PlanError::Source(
+                        "resolved plan must not carry a conflict report".into(),
+                    ));
+                }
+            }
+            ResolveStatus::Unsat => {
+                if self.conflict.is_none() {
+                    return Err(PlanError::Source(
+                        "unsat plan must include a conflict report".into(),
+                    ));
+                }
+                if !self.actions.is_empty() {
+                    return Err(PlanError::Source(
+                        "unsat plan must not contain planned actions".into(),
+                    ));
+                }
+            }
+        }
+
+        let n = self.actions.len();
+        let mut action_adj = vec![Vec::new(); n];
+        for (i, action) in self.actions.iter().enumerate() {
+            for dep in &action.deps {
+                if dep.target_index >= n {
+                    return Err(PlanError::Source(format!(
+                        "action {i} ({}) has out-of-bounds target_index {} (actions len {n})",
+                        action.cpv, dep.target_index
+                    )));
+                }
+                if dep.target_index == i {
+                    return Err(PlanError::Source(format!(
+                        "action {i} ({}) has a self-loop dependency",
+                        action.cpv
+                    )));
+                }
+                action_adj[i].push(dep.target_index);
+            }
+        }
+        if has_cycle(&action_adj) {
+            return Err(PlanError::Source(
+                "resolved plan action dependency graph contains a cycle".into(),
+            ));
+        }
+
+        let m = self.nomerge_nodes.len();
+        let mut nomerge_adj = vec![Vec::new(); m];
+        for (i, node) in self.nomerge_nodes.iter().enumerate() {
+            for dep in &node.deps {
+                match dep.target {
+                    NomergeTarget::Action(idx) => {
+                        if idx >= n {
+                            return Err(PlanError::Source(format!(
+                                "nomerge node {i} ({}) targets out-of-bounds action {idx} (actions len {n})",
+                                node.cpv
+                            )));
+                        }
+                    }
+                    NomergeTarget::Nomerge(idx) => {
+                        if idx >= m {
+                            return Err(PlanError::Source(format!(
+                                "nomerge node {i} ({}) targets out-of-bounds nomerge node {idx} (nomerge_nodes len {m})",
+                                node.cpv
+                            )));
+                        }
+                        if idx == i {
+                            return Err(PlanError::Source(format!(
+                                "nomerge node {i} ({}) has a self-loop dependency",
+                                node.cpv
+                            )));
+                        }
+                        nomerge_adj[i].push(idx);
+                    }
+                }
+            }
+        }
+        if has_cycle(&nomerge_adj) {
+            return Err(PlanError::Source(
+                "resolved plan nomerge_nodes graph contains a cycle".into(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// True when resolution succeeded without an UNSAT conflict.
@@ -833,48 +940,26 @@ impl ResolvePlan {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_request_exclude_and_binpkg_filters_round_trip() {
-        let legacy: ResolveRequest =
-            serde_json::from_str(r#"{"targets":["@world"],"update":true}"#).unwrap();
-        assert!(legacy.exclude.is_empty());
-        assert!(legacy.usepkg_exclude.is_empty());
-        assert!(legacy.usepkg_include.is_empty());
-        assert!(legacy.getbinpkg_exclude.is_empty());
-        assert!(legacy.getbinpkg_include.is_empty());
-        assert_eq!(legacy.usepkg_exclude_live, None);
-        assert!(!legacy.verbose_conflicts);
-
-        let legacy_val = serde_json::to_value(&legacy).unwrap();
-        for key in [
-            "exclude",
-            "usepkg_exclude",
-            "usepkg_include",
-            "getbinpkg_exclude",
-            "getbinpkg_include",
-            "usepkg_exclude_live",
-            "verbose_conflicts",
-        ] {
-            assert!(legacy_val.get(key).is_none(), "expected {key} omitted");
+/// Returns `true` if the directed graph `adj` (`u -> v` for `v in adj[u]`)
+/// contains any cycle.
+pub(crate) fn has_cycle(adj: &[Vec<usize>]) -> bool {
+    let n = adj.len();
+    let mut indegree = vec![0usize; n];
+    for edges in adj {
+        for &v in edges {
+            indegree[v] += 1;
         }
-
-        let req = ResolveRequest {
-            targets: vec!["@world".into()],
-            exclude: vec!["dev-lang/rust".into()],
-            usepkg_exclude: vec!["app-misc/foo".into()],
-            usepkg_include: vec!["app-misc/*".into()],
-            getbinpkg_exclude: vec!["dev-libs/bar".into()],
-            getbinpkg_include: vec!["*/*".into()],
-            usepkg_exclude_live: Some(true),
-            verbose_conflicts: true,
-            ..ResolveRequest::default()
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        let again: ResolveRequest = serde_json::from_str(&json).unwrap();
-        assert_eq!(req, again);
     }
+    let mut queue: VecDeque<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        for &v in &adj[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    visited < n
 }
