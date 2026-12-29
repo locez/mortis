@@ -1097,18 +1097,25 @@ def run_merge_deep_suite(
     else:
         print("  [OK] T11b-eapi8-d-symlink-rewrite: 0 VDB/CONTENTS diffs + stripped on-disk symlink")
 
-    # T11c: EAPI 8 IDEPEND merge ordering (isolated same-root `config_root == root`
-    # so D-03 treats it as in-root rather than cross-root BROOT; itool merges before iconsumer postinst).
+    # T11c: EAPI 8 IDEPEND merge ordering (isolated single-root Prefix via
+    # PORTAGE_OVERRIDE_EPREFIX so BROOT == EROOT and itool merges before iconsumer postinst).
     t11c_root = base / "t11c_root"
     helpers["init_merged_usr_root"](t11c_root)
     _write_cfg(t11c_root, profile_target, repos_txt, base, pkgdir, tmpdir)
+    t11c_gdir = t11c_root / "usr/share/portage/config"
+    t11c_gdir.mkdir(parents=True, exist_ok=True)
+    if not (t11c_gdir / "make.globals").exists():
+        os.symlink("/usr/share/portage/config/make.globals", t11c_gdir / "make.globals")
     env_11c = {
-        **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(t11c_root), "ROOT": str(t11c_root),
-        "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
+        k: v for k, v in os.environ.items()
+        if k not in ("ROOT", "PORTAGE_CONFIGROOT", "EPREFIX", "PORTAGE_OVERRIDE_EPREFIX")
     }
+    env_11c.update({
+        **nonroot_env, "PORTAGE_OVERRIDE_EPREFIX": str(t11c_root),
+        "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
+    })
     run_cmd(
-        [str(mortis_bin), "weave", "--merge=native", "--ignore-default-opts",
-         "--config-root", str(t11c_root), "--root", str(t11c_root), "-1", "app-misc/deep-iconsumer"],
+        [str(mortis_bin), "weave", "--merge=native", "--ignore-default-opts", "-1", "app-misc/deep-iconsumer"],
         env=env_11c, check=True,
     )
     chk_11c = t11c_root / "usr/share/deep-iconsumer/idepend-checked.txt"
