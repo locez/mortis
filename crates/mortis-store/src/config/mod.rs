@@ -5,6 +5,7 @@ pub(crate) mod parse;
 mod profile;
 mod repos;
 mod set_plugin;
+mod sets;
 mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,13 +17,14 @@ pub use parse::{PreservedLib, parse_logical_lines};
 use parse::{
     grab_file, is_env_blacklisted, is_host_portage_var, parse_shell_file, walk_config_files,
 };
-pub use profile::discover_set_names;
 use profile::{
     collect_package_provided, collect_profile_only_vars, load_profiles, load_repo_profile_rules,
-    load_sets, merge_effective_vars, parse_pair_rules,
+    merge_effective_vars, parse_pair_rules,
 };
 use repos::{apply_portage_rsync_extra_opts, load_binrepos_conf, load_repos_conf};
 pub use set_plugin::{PortageSetExpander, SetPluginExpander};
+pub use sets::discover_set_names;
+use sets::load_sets;
 pub use updates::{RepoUpdates, UpdateEntry};
 
 /// Portage incremental variables (`portage/const.py` `INCREMENTALS`).
@@ -146,6 +148,10 @@ pub struct RepoConfig {
     pub volatile: Option<bool>,
     /// Whether post-sync hooks only run when the repository changed (`sync-hooks-only-on-change`).
     pub sync_hooks_only_on_change: bool,
+    /// Package atoms excluded from binpkg usage for this repo (`repos.conf` `usepkg-exclude`).
+    pub usepkg_exclude: Vec<String>,
+    /// Package atoms explicitly included for binpkg usage for this repo (`repos.conf` `usepkg-include`).
+    pub usepkg_include: Vec<String>,
 }
 
 impl Default for RepoConfig {
@@ -175,6 +181,8 @@ impl Default for RepoConfig {
             sync_user: None,
             volatile: None,
             sync_hooks_only_on_change: false,
+            usepkg_exclude: Vec::new(),
+            usepkg_include: Vec::new(),
         }
     }
 }
@@ -206,6 +214,9 @@ pub struct ProfileNode {
     pub eapi: String,
     /// Owning repository name, when inside a known repository.
     pub repo: Option<String>,
+    /// `true` strictly for user configuration (`/etc/portage/profile` without
+    /// an explicit `eapi` file), enabling `USE_EXPAND:` colon syntax.
+    pub user_config: bool,
     /// Variables set in this node's `make.defaults`.
     pub make_defaults: BTreeMap<String, String>,
     /// Raw lines from `packages` (`*atom`, `-*atom`, `atom`, `-atom`).
@@ -385,6 +396,10 @@ pub struct PortageConfig {
     pub user_package_keywords: Vec<(String, Vec<String>)>,
     /// `/etc/portage/package.license`.
     pub user_package_license: Vec<(String, Vec<String>)>,
+    /// `/etc/portage/package.properties`.
+    pub user_package_properties: Vec<(String, Vec<String>)>,
+    /// `/etc/portage/package.accept_restrict`.
+    pub user_package_accept_restrict: Vec<(String, Vec<String>)>,
     /// `/etc/portage/package.env` (`(atom, env_file_names)`).
     pub user_package_env: Vec<(String, Vec<String>)>,
     /// Parsed `/etc/portage/env/<relpath>` files.
@@ -413,8 +428,12 @@ pub struct PortageConfig {
     pub emerge_default_opts: Vec<String>,
     /// Sets (`@system`, `@profile`, `@selected`, `@world`, `@preserved-rebuild`).
     pub sets: PackageSets,
-    /// Parsed `<repo>/profiles/updates/*` (`move`/`slotmove`) history.
+    /// Parsed `<repo>/profiles/updates/*` (`move`/`slotmove`) history across all
+    /// configured repositories (used for repo-unqualified atoms such as `@world`).
     pub updates: RepoUpdates,
+    /// Per-repository `profiles/updates/*` entries keyed by canonical repo name;
+    /// query via [`Self::updates_for_repo`] for repo + direct-master scoping.
+    pub repo_updates: BTreeMap<String, RepoUpdates>,
     /// Non-fatal diagnostics collected during loading.
     pub warnings: Vec<String>,
 }
@@ -447,12 +466,11 @@ impl PortageConfig {
         let profiles = load_profiles(opts, &etc_portage, &repos, &make_globals, &mut warnings)?;
         let profile_only_vars = collect_profile_only_vars(&make_globals, &profiles);
 
-        let mut defaults_scope = make_globals.clone();
-        for node in &profiles {
-            for (k, v) in &node.make_defaults {
-                defaults_scope.insert(k.clone(), v.clone());
-            }
-        }
+        // Stack non-`USE` `INCREMENTALS` across `make.globals` and cascading
+        // profiles so `make.conf` expansions like `FEATURES="${FEATURES} test"`
+        // see the full stacked profile defaults (Portage `config.py`).
+        let mut defaults_scope =
+            merge_effective_vars(&make_globals, &profiles, &BTreeMap::new(), &BTreeMap::new());
         // Prevent `USE="${USE} ..."` in make.conf from pulling a child
         // profile's `-*` into the conf layer and wiping parent/pkginternal USE.
         defaults_scope.remove("USE");
@@ -501,11 +519,13 @@ impl PortageConfig {
         let mut license_groups = BTreeMap::new();
         let mut thirdparty_mirrors = BTreeMap::new();
         let mut update_entries = Vec::new();
+        let mut repo_updates = BTreeMap::new();
         for repo in &repos {
             repo_rules.push(load_repo_profile_rules(
                 repo,
                 &make_globals,
                 &profile_only_vars,
+                &mut warnings,
             )?);
             load_token_map(
                 &repo.location.join("profiles/license_groups"),
@@ -515,9 +535,11 @@ impl PortageConfig {
                 &repo.location.join("profiles/thirdpartymirrors"),
                 &mut thirdparty_mirrors,
             )?;
-            update_entries.extend(RepoUpdates::load_repo_dir(
-                &repo.location.join("profiles/updates"),
-            )?);
+            let per_repo = RepoUpdates::load_repo_dir(&repo.location.join("profiles/updates"))?;
+            update_entries.extend(per_repo.iter().cloned());
+            if !per_repo.is_empty() {
+                repo_updates.insert(repo.name.clone(), RepoUpdates { entries: per_repo });
+            }
         }
         // Per Portage `LicenseManager.py:24-27`, also load profile-dir and
         // `/etc/portage/license_groups`.
@@ -541,6 +563,10 @@ impl PortageConfig {
             true,
         )?);
         let user_package_license = parse_pair_rules(&etc_portage.join("package.license"), true)?;
+        let user_package_properties =
+            parse_pair_rules(&etc_portage.join("package.properties"), true)?;
+        let user_package_accept_restrict =
+            parse_pair_rules(&etc_portage.join("package.accept_restrict"), true)?;
         let user_package_env = parse_pair_rules(&etc_portage.join("package.env"), true)?;
         // Per Portage `config.py:2295`, expand `/etc/portage/env/*` against a
         // pre-`env_overrides` scope (`globals + make.defaults + make.conf`) and
@@ -635,6 +661,8 @@ impl PortageConfig {
             user_package_unmask,
             user_package_keywords,
             user_package_license,
+            user_package_properties,
+            user_package_accept_restrict,
             user_package_env,
             env_files,
             package_provided,
@@ -650,8 +678,29 @@ impl PortageConfig {
             emerge_default_opts,
             sets,
             updates,
+            repo_updates,
             warnings,
         })
+    }
+
+    /// Returns `profiles/updates` scoped to `repo` plus its direct (non-transitive)
+    /// `masters` (`[direct masters..., repo]`), preventing unrelated overlays'
+    /// moves/slotmoves from leaking across repositories.
+    ///
+    /// When `repo` is `None` or empty (e.g. unqualified `@world` atoms), or when
+    /// `repo_updates` was not populated (synthetic unit tests), returns
+    /// `self.updates`.
+    pub fn updates_for_repo(&self, repo: Option<&str>) -> RepoUpdates {
+        let Some(name) = repo.filter(|r| !r.is_empty()) else {
+            return self.updates.clone();
+        };
+        if self.repo_updates.is_empty() {
+            return self.updates.clone();
+        }
+        if let Some(rc) = self.repo(name) {
+            return RepoUpdates::scoped_for_repo(&self.repo_updates, &rc.masters, &rc.name);
+        }
+        self.repo_updates.get(name).cloned().unwrap_or_default()
     }
 
     /// Returns effective `EROOT` (`<root>/<eprefix>` when `eprefix` or

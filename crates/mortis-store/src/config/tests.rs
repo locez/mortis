@@ -609,7 +609,7 @@ fn discover_set_names_falls_back_to_global_dir_when_local_absent() {
     let cfg_root = tmp.0.join("isolated");
     fs::create_dir_all(cfg_root.join("etc/portage")).unwrap();
 
-    let names = profile::discover_set_names_with_fallback(&cfg_root, &tmp.0.join("host-sets"));
+    let names = sets::discover_set_names_with_fallback(&cfg_root, &tmp.0.join("host-sets"));
     assert!(names.contains_key("rust-rebuild"));
     assert_eq!(names["my-plugin"], "vendor.sets.CustomPlugin");
     assert!(!names.contains_key("usersets"));
@@ -619,8 +619,7 @@ fn discover_set_names_falls_back_to_global_dir_when_local_absent() {
         "isolated/usr/share/portage/config/sets/only.conf",
         "[local-only]\nclass = local.Set\n",
     );
-    let local_names =
-        profile::discover_set_names_with_fallback(&cfg_root, &tmp.0.join("host-sets"));
+    let local_names = sets::discover_set_names_with_fallback(&cfg_root, &tmp.0.join("host-sets"));
     assert_eq!(local_names["local-only"], "local.Set");
     assert!(!local_names.contains_key("my-plugin"));
     assert!(!local_names.contains_key("rust-rebuild"));
@@ -671,24 +670,30 @@ fn parse_logical_lines_strips_comments_and_normalizes_whitespace() {
 }
 
 #[test]
-fn shell_parser_handles_utf8_escapes_midword_hashes_and_json_surrogates() {
+fn shell_parser_handles_utf8_escapes_comments_multi_assign_and_json_surrogates() {
     let vars = parse::parse_shell_vars(
         concat!(
             "UTF8_ESC=\\é\n",
             "EMOJI_ESC=\\😀tail\n",
             "URL=https://example.org/a/b#frag\n",
-            "URL_COMMENT=https://example.org/a#frag # trailing comment\n",
+            "URL_QUOTED=\"https://example.org/a/b#frag\"\n",
+            "URL_ESC=https://example.org/a/b\\#frag # trailing comment\n",
             "QUOTED_HASH=\"a\"#b\n",
             "EMPTY_HASH=# whole value commented\n",
+            "FIRST=\"one two\" SECOND='three' THIRD=four # comment\n",
         ),
         &BTreeMap::new(),
     );
     assert_eq!(vars["UTF8_ESC"], "é");
     assert_eq!(vars["EMOJI_ESC"], "😀tail");
-    assert_eq!(vars["URL"], "https://example.org/a/b#frag");
-    assert_eq!(vars["URL_COMMENT"], "https://example.org/a#frag");
-    assert_eq!(vars["QUOTED_HASH"], "a#b");
+    assert_eq!(vars["URL"], "https://example.org/a/b");
+    assert_eq!(vars["URL_QUOTED"], "https://example.org/a/b#frag");
+    assert_eq!(vars["URL_ESC"], "https://example.org/a/b#frag");
+    assert_eq!(vars["QUOTED_HASH"], "a");
     assert_eq!(vars["EMPTY_HASH"], "");
+    assert_eq!(vars["FIRST"], "one two");
+    assert_eq!(vars["SECOND"], "three");
+    assert_eq!(vars["THIRD"], "four");
 
     // UTF-16 surrogate pair `\uD83D\uDE00` decodes to U+1F600 (`😀`), while
     // unpaired surrogates are rejected cleanly.

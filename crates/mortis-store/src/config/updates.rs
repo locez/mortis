@@ -1,6 +1,7 @@
 //! Parser and pure translation helpers for `<repo>/profiles/updates/*`
 //! (`move` and `slotmove` directives per PMS §5.2.9 / Portage `update.py`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -133,6 +134,31 @@ impl RepoUpdates {
         Ok(out)
     }
 
+    /// Combines update directives scoped to `repo` and its direct (non-transitive)
+    /// `masters` in `[direct masters..., repo]` order, preventing unrelated
+    /// overlays' moves/slotmoves from leaking across repositories.
+    pub fn scoped_for_repo(
+        by_repo: &BTreeMap<String, Self>,
+        direct_masters: &[String],
+        repo: &str,
+    ) -> Self {
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        for master in direct_masters {
+            if seen.insert(master.as_str())
+                && let Some(u) = by_repo.get(master)
+            {
+                entries.extend(u.entries.iter().cloned());
+            }
+        }
+        if seen.insert(repo)
+            && let Some(u) = by_repo.get(repo)
+        {
+            entries.extend(u.entries.iter().cloned());
+        }
+        Self { entries }
+    }
+
     /// Applies all `move` directives sequentially to `cpn` (resolving chained
     /// moves `A -> B -> C` transitively in chronological order).
     pub fn rewrite_cpn(&self, cpn: &Cpn) -> Cpn {
@@ -191,7 +217,7 @@ fn slot_matches_old(cur: &Slot, old: &Slot) -> bool {
     }
     match &old.subslot {
         None => true,
-        Some(sub) => cur.subslot.as_deref() == Some(sub.as_str()),
+        Some(sub) => cur.effective_subslot() == sub.as_str(),
     }
 }
 

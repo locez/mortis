@@ -458,28 +458,34 @@ fn parse_shell_str_inner(
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Skip leading whitespace and newlines.
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        // Skip leading whitespace, newlines, and `;` statement separators.
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
             i += 1;
         }
         if i >= bytes.len() {
             break;
         }
-        // Full-line comment.
+        // Comment extending to end of line.
         if bytes[i] == b'#' {
             skip_to_eol(bytes, &mut i);
             continue;
         }
         // Optional `export ` or `source ` prefix.
         let word_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b';' | b'#')
+        {
             i += 1;
         }
         let word = &text[word_start..i];
         if word == "export" {
             skip_hspaces(bytes, &mut i);
             let kstart = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b';' | b'#')
+            {
                 i += 1;
             }
             let key = &text[kstart..i];
@@ -548,7 +554,6 @@ fn read_shell_value(
 ) -> String {
     let bytes = text.as_bytes();
     let mut val = String::new();
-    let mut at_token_start = true;
     while *i < bytes.len() {
         match bytes[*i] {
             b'\n' => {
@@ -558,30 +563,19 @@ fn read_shell_value(
             b'\r' => {
                 *i += 1;
             }
-            b'#' if at_token_start => {
-                // Unquoted `#` starts a trailing comment only at start of token
-                // or after whitespace (never mid-word such as `URL=https://a/b#c`).
+            b'#' => {
+                // Any unquoted `#` begins a comment to EOL (matching Portage
+                // `getconfig` / Python `shlex`).
                 skip_to_eol(bytes, i);
                 break;
             }
-            b' ' | b'\t' => {
-                // Skip trailing whitespace before `#` or EOL, otherwise preserve
-                // and mark the next character as start-of-token.
-                let start = *i;
-                skip_hspaces(bytes, i);
-                if *i >= bytes.len() || matches!(bytes[*i], b'\n' | b'\r' | b'#') {
-                    if *i < bytes.len() && bytes[*i] == b'#' {
-                        skip_to_eol(bytes, i);
-                    } else if *i < bytes.len() && bytes[*i] == b'\n' {
-                        *i += 1;
-                    }
-                    break;
-                }
-                val.push_str(&text[start..*i]);
-                at_token_start = true;
+            b' ' | b'\t' | b';' => {
+                // Unquoted whitespace or `;` terminates this value word so
+                // subsequent assignments on the same line (`FOO="a" BAR="b"`)
+                // are parsed by the outer statement loop.
+                break;
             }
             b'\'' => {
-                at_token_start = false;
                 *i += 1;
                 let start = *i;
                 while *i < bytes.len() && bytes[*i] != b'\'' {
@@ -593,7 +587,6 @@ fn read_shell_value(
                 }
             }
             b'"' => {
-                at_token_start = false;
                 *i += 1;
                 while *i < bytes.len() && bytes[*i] != b'"' {
                     match bytes[*i] {
@@ -631,7 +624,6 @@ fn read_shell_value(
                 } else if next == b'\r' && bytes.get(*i + 2) == Some(&b'\n') {
                     *i += 3;
                 } else if let Some(ch) = text[*i + 1..].chars().next() {
-                    at_token_start = false;
                     val.push(ch);
                     *i += 1 + ch.len_utf8();
                 } else {
@@ -639,11 +631,9 @@ fn read_shell_value(
                 }
             }
             b'$' => {
-                at_token_start = false;
                 expand_var(text, i, base, local, &mut val);
             }
             _ => {
-                at_token_start = false;
                 let ch = text[*i..].chars().next().unwrap();
                 val.push(ch);
                 *i += ch.len_utf8();

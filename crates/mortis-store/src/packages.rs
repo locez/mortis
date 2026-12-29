@@ -3,16 +3,20 @@
 //! presence rule.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mortis_plan::Digests;
-use mortis_pms::{Cpn, Cpv, IuseEntry, Keyword, Slot, parse_iuse, parse_keywords};
+use mortis_pms::{Cpn, Cpv, IuseEntry, Keyword, Slot};
 
-use crate::StoreError;
 use crate::config::{PortageConfig, join_under};
 use crate::digest::HashAlgo;
+use crate::keyring::load_keyblocks;
+use crate::signature::{PgpVerifier, SignatureVerifier};
+use crate::{StoreError, parse_iuse_lenient, parse_keywords_lenient, read_file_capped};
+
+/// Maximum size of a `Packages` index file read from disk (64 MiB).
+pub const MAX_PACKAGES_BYTES: u64 = 64 * 1024 * 1024;
 
 const CLEARSIGN_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
 const SIG_BEGIN: &str = "-----BEGIN PGP SIGNATURE-----";
@@ -151,23 +155,146 @@ impl BinpkgIndex {
     }
 }
 
+/// Validates that a `Packages` `PATH:` value is a strictly relative path
+/// consisting solely of normal path segments (rejecting empty paths, leading or
+/// trailing `/`, empty segments `//`, `.`, `..`, `\`, and NUL bytes).
+pub fn validate_binpkg_rel_path(raw: &str) -> Result<PathBuf, StoreError> {
+    let bad = |reason: &str| StoreError::Parse {
+        what: "Packages PATH".to_owned(),
+        line: None,
+        reason: format!("invalid binpkg relative path {raw:?}: {reason}"),
+    };
+    if raw.is_empty() {
+        return Err(bad("path is empty"));
+    }
+    if raw.contains('\0') {
+        return Err(bad("path contains NUL byte"));
+    }
+    if raw.contains('\\') {
+        return Err(bad("path contains backslash"));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(bad("path must be relative without leading/trailing slash"));
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(bad("path contains disallowed segment"));
+        }
+    }
+    let path = PathBuf::from(raw);
+    let mut has_any = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_any = true,
+            _ => return Err(bad("path contains non-normal component")),
+        }
+    }
+    if !has_any {
+        return Err(bad("path has no normal components"));
+    }
+    Ok(path)
+}
+
+fn is_gpkg_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".gpkg.tar"))
+}
+
+fn is_clearsigned_bytes(bytes: &[u8]) -> bool {
+    let first_line = match bytes.iter().position(|&b| b == b'\n') {
+        Some(idx) => &bytes[..idx],
+        None => bytes,
+    };
+    let trimmed = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    trimmed == CLEARSIGN_BEGIN.as_bytes()
+}
+
+/// Loads and parses a `Packages` index from `path` with bounded memory usage
+/// ([`MAX_PACKAGES_BYTES`]) and fail-closed OpenPGP cleartext verification.
+///
+/// When `ignore_signature` is `false` and either the file is PGP-clearsigned or
+/// `require_signature` is `true`, the file MUST carry a valid cleartext
+/// signature verified by `verifier` (failing closed with [`StoreError::Unsigned`]
+/// or [`StoreError::Signature`] if unsigned, unverified, or lacking a verifier).
+pub fn load_packages_file_verified(
+    path: &Path,
+    verifier: Option<&dyn SignatureVerifier>,
+    require_signature: bool,
+    ignore_signature: bool,
+) -> Result<PackagesIndex, StoreError> {
+    let bytes = read_file_capped(path, MAX_PACKAGES_BYTES, "Packages")?;
+    let clearsigned = is_clearsigned_bytes(&bytes);
+    if !ignore_signature && (clearsigned || require_signature) {
+        if !clearsigned {
+            return Err(StoreError::Unsigned(path.to_path_buf()));
+        }
+        let Some(v) = verifier else {
+            return Err(StoreError::Signature(format!(
+                "{}: cannot verify clearsigned Packages index without a trusted keyring",
+                path.display()
+            )));
+        };
+        let verified = v.verify_cleartext(&bytes)?;
+        let verified_str = std::str::from_utf8(&verified).map_err(|_| StoreError::Parse {
+            what: "Packages".to_owned(),
+            line: None,
+            reason: "verified Packages body is not valid UTF-8".to_owned(),
+        })?;
+        return Ok(parse_packages_body(verified_str));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    parse_packages(&text)
+}
+
 /// Loads binary package entries from local `$PKGDIR/Packages` and each
 /// configured binrepo's cached `Packages` index (no network I/O).
+///
+/// Automatically loads the trusted keyring from `config.gpg_dir` when present
+/// so clearsigned or signature-required `Packages` indexes are verified via
+/// [`SignatureVerifier::verify_cleartext`].
 ///
 /// For remote binhosts (both `binrepos.conf` and `PORTAGE_BINHOST`), checks
 /// Portage's exact cache path `<root>/var/cache/edb/binhost/<host>/<path>/Packages`
 /// first (`bintree.py:1478-1485`), falling back to `<location>/Packages` if
 /// absent.
 pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
+    let verifier = config
+        .gpg_dir
+        .as_deref()
+        .and_then(|dir| load_keyblocks(dir).ok())
+        .and_then(|keys| PgpVerifier::from_keyblocks(keys).ok());
+    load_binpkgs_with_verifier(
+        config,
+        verifier.as_ref().map(|v| v as &dyn SignatureVerifier),
+    )
+}
+
+/// Like [`load_binpkgs`], using an explicit optional [`SignatureVerifier`].
+pub fn load_binpkgs_with_verifier(
+    config: &PortageConfig,
+    verifier: Option<&dyn SignatureVerifier>,
+) -> Result<BinpkgIndex, StoreError> {
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
 
+    let global_req_sig = config.features.contains("binpkg-request-signature");
+    let global_ign_sig = !global_req_sig && config.features.contains("binpkg-ignore-signature");
+    let default_binpkg_format = config.var("BINPKG_FORMAT");
+
     load_packages_file(
         &config.pkgdir.join("Packages"),
-        None,
-        None,
-        false,
-        None,
+        PackagesLoadSpec {
+            binhost: None,
+            default_uri: None,
+            is_remote: false,
+            verify_signature: None,
+            require_index_sig: false,
+            ignore_index_sig: global_ign_sig,
+            gpkg_only: global_req_sig,
+            default_binpkg_format,
+        },
+        verifier,
         &mut entries,
         &mut warnings,
     )?;
@@ -187,12 +314,22 @@ pub fn load_binpkgs(config: &PortageConfig) -> Result<BinpkgIndex, StoreError> {
         let Some(path) = index_path else {
             continue;
         };
+        let ign_sig =
+            !global_req_sig && (global_ign_sig || binrepo.verify_signature == Some(false));
+        let req_sig = global_req_sig || (!ign_sig && binrepo.verify_signature == Some(true));
         load_packages_file(
             &path,
-            Some(&binrepo.name),
-            Some(&binrepo.sync_uri),
-            true,
-            binrepo.verify_signature,
+            PackagesLoadSpec {
+                binhost: Some(&binrepo.name),
+                default_uri: Some(&binrepo.sync_uri),
+                is_remote: true,
+                verify_signature: binrepo.verify_signature,
+                require_index_sig: req_sig,
+                ignore_index_sig: ign_sig,
+                gpkg_only: req_sig,
+                default_binpkg_format,
+            },
+            verifier,
             &mut entries,
             &mut warnings,
         )?;
@@ -240,43 +377,57 @@ fn split_uri_host_path(uri: &str) -> (String, &str) {
     (host.to_ascii_lowercase(), path)
 }
 
-fn load_packages_file(
-    path: &Path,
-    binhost: Option<&str>,
-    default_uri: Option<&str>,
+struct PackagesLoadSpec<'a> {
+    binhost: Option<&'a str>,
+    default_uri: Option<&'a str>,
     is_remote: bool,
     verify_signature: Option<bool>,
+    require_index_sig: bool,
+    ignore_index_sig: bool,
+    gpkg_only: bool,
+    default_binpkg_format: Option<&'a str>,
+}
+
+fn load_packages_file(
+    path: &Path,
+    spec: PackagesLoadSpec<'_>,
+    verifier: Option<&dyn SignatureVerifier>,
     out: &mut Vec<BinpkgEntry>,
     warnings: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(StoreError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let parsed = match parse_packages(&text) {
+    let parsed = match load_packages_file_verified(
+        path,
+        verifier,
+        spec.require_index_sig,
+        spec.ignore_index_sig,
+    ) {
         Ok(p) => p,
+        Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(StoreError::Io { path, source }) => {
+            return Err(StoreError::Io { path, source });
+        }
         Err(e) => {
             warnings.push(format!("ignoring {}: {e}", path.display()));
             return Ok(());
         }
     };
-    let base_uri = if is_remote {
+    let base_uri = if spec.is_remote {
         parsed
             .header
             .get("URI")
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_end_matches('/').to_owned())
-            .or_else(|| default_uri.map(|u| u.trim_end_matches('/').to_owned()))
+            .or_else(|| spec.default_uri.map(|u| u.trim_end_matches('/').to_owned()))
     } else {
         None
     };
+    let header_binpkg_format = parsed
+        .header
+        .get("BINPKG_FORMAT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
 
     for raw in parsed.packages {
         let Some(cpv_str) = raw.get("CPV") else {
@@ -295,9 +446,41 @@ fn load_packages_file(
             },
         };
         let rel_path = match get("PATH").trim() {
-            "" => PathBuf::from(format!("{cpv_str}.tbz2")),
-            p => PathBuf::from(p),
+            "" => {
+                let fmt = raw
+                    .get("BINPKG_FORMAT")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .or(header_binpkg_format)
+                    .or(spec.default_binpkg_format);
+                let default_rel = if fmt.is_some_and(|f| f.trim().eq_ignore_ascii_case("gpkg")) {
+                    format!("{cpv_str}.gpkg.tar")
+                } else {
+                    format!("{cpv_str}.tbz2")
+                };
+                match validate_binpkg_rel_path(&default_rel) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warnings.push(format!("skipping binpkg {cpv_str}: {e}"));
+                        continue;
+                    }
+                }
+            }
+            p => match validate_binpkg_rel_path(p) {
+                Ok(valid) => valid,
+                Err(e) => {
+                    warnings.push(format!("skipping binpkg {cpv_str}: {e}"));
+                    continue;
+                }
+            },
         };
+        if spec.gpkg_only && !is_gpkg_path(&rel_path) {
+            warnings.push(format!(
+                "skipping non-GPKG binpkg {cpv_str} ({}) because signature verification is required",
+                rel_path.display()
+            ));
+            continue;
+        }
         let digests: Digests = raw
             .iter()
             .filter(|(k, v)| !v.is_empty() && HashAlgo::from_portage_name(k).is_some())
@@ -307,6 +490,9 @@ fn load_packages_file(
             .get("IUSE_EFFECTIVE")
             .filter(|s| !s.is_empty())
             .map(|s| s.split_whitespace().map(str::to_owned).collect());
+        let ctx = format!("Packages ({cpv_str})");
+        let keywords = parse_keywords_lenient(get("KEYWORDS"), &ctx, warnings);
+        let iuse = parse_iuse_lenient(get("IUSE"), &ctx, warnings);
         out.push(BinpkgEntry {
             cpn: cpv.cpn(),
             cpv,
@@ -318,9 +504,9 @@ fn load_packages_file(
             digests,
             path: rel_path,
             base_uri: base_uri.clone(),
-            binhost: binhost.map(str::to_owned),
-            is_remote,
-            verify_signature,
+            binhost: spec.binhost.map(str::to_owned),
+            is_remote: spec.is_remote,
+            verify_signature: spec.verify_signature,
             chost: {
                 let c = get("CHOST").trim();
                 (!c.is_empty()).then(|| c.to_owned())
@@ -334,8 +520,8 @@ fn load_packages_file(
                 "" => "0".to_owned(),
                 s => s.to_owned(),
             },
-            keywords: parse_keywords(get("KEYWORDS")).unwrap_or_default(),
-            iuse: parse_iuse(get("IUSE")).unwrap_or_default(),
+            keywords,
+            iuse,
             iuse_effective,
             use_enabled: get("USE").split_whitespace().map(str::to_owned).collect(),
             rdepend: get("RDEPEND").to_owned(),
@@ -361,10 +547,15 @@ fn load_packages_file(
 ///
 /// When given a PGP-clearsigned index, this strips the armor envelope and
 /// undoes RFC 4880 §7.1 dash-escaping without verifying the signature; callers
-/// requiring cryptographic verification should first pass the raw bytes
-/// through [`crate::signature::SignatureVerifier::verify_cleartext`].
+/// requiring cryptographic verification should use [`load_packages_file_verified`]
+/// or pass raw bytes through
+/// [`crate::signature::SignatureVerifier::verify_cleartext`].
 pub fn parse_packages(text: &str) -> Result<PackagesIndex, StoreError> {
     let body = unwrap_clearsigned(text)?;
+    Ok(parse_packages_body(&body))
+}
+
+fn parse_packages_body(body: &str) -> PackagesIndex {
     let mut lines = body.lines();
     let header = read_stanza(&mut lines);
     let mut packages = Vec::new();
@@ -395,7 +586,7 @@ pub fn parse_packages(text: &str) -> Result<PackagesIndex, StoreError> {
         }
         packages.push(entry);
     }
-    Ok(PackagesIndex { header, packages })
+    PackagesIndex { header, packages }
 }
 
 /// Extracts `SIZE` and cryptographic digests from a `Packages` stanza,
@@ -605,6 +796,7 @@ mod tests {
 
     #[test]
     fn load_binpkgs_reads_local_pkgdir_edb_binhost_and_location_fallback() {
+        use std::fs;
         let dir = std::env::temp_dir().join(format!("mortis-binpkgs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let pkgdir = dir.join("pkgdir");
@@ -649,7 +841,7 @@ mod tests {
                     sync_uri: "https://fallback.example/x".into(),
                     location: Some(binhost_dir),
                     priority: 5,
-                    verify_signature: Some(true),
+                    verify_signature: Some(false),
                     frozen: false,
                 },
             ],
@@ -681,7 +873,7 @@ mod tests {
 
         let fb: Vec<_> = idx.get(&"app-misc/fallback".parse().unwrap()).collect();
         assert_eq!(fb.len(), 1);
-        assert_eq!(fb[0].verify_signature, Some(true));
+        assert_eq!(fb[0].verify_signature, Some(false));
         assert_eq!(fb[0].chost.as_deref(), Some("x86_64-pc-linux-musl"));
         assert_eq!(
             fb[0].base_uri.as_deref(),

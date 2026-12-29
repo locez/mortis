@@ -29,6 +29,9 @@ pub use watch::{
     WatchVerdict, check_watch_freshness, refresh_auto_stamp_after_write, update_auto_stamp,
 };
 
+/// Maximum size of a single lifecycle hook `.conf` manifest (256 KiB).
+pub const MAX_HOOK_MANIFEST_BYTES: u64 = 256 * 1024;
+
 /// Result of discovering lifecycle hook manifests under
 /// `<config_root>/etc/mortis/hooks.d/*.conf`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -286,13 +289,33 @@ fn read_hook_manifest(
     path: &Path,
     policy: Option<OwnerPolicy>,
 ) -> Result<(HookManifest, Vec<String>), HookLoadError> {
-    let mut file = open_manifest_with_policy(path, policy)?;
+    let file = open_manifest_with_policy(path, policy)?;
+    let meta = file.metadata().map_err(|source| HookLoadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > MAX_HOOK_MANIFEST_BYTES {
+        return Err(HookLoadError::ManifestSchema {
+            path: path.to_path_buf(),
+            reason: format!(
+                "manifest exceeds {MAX_HOOK_MANIFEST_BYTES}-byte size limit ({} bytes)",
+                meta.len()
+            ),
+        });
+    }
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
+    file.take(MAX_HOOK_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
         .map_err(|source| HookLoadError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+    if raw.len() as u64 > MAX_HOOK_MANIFEST_BYTES {
+        return Err(HookLoadError::ManifestSchema {
+            path: path.to_path_buf(),
+            reason: format!("manifest exceeds {MAX_HOOK_MANIFEST_BYTES}-byte size limit"),
+        });
+    }
     parse_hook_manifest(path, &raw)
 }
 

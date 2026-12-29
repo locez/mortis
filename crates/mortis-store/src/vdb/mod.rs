@@ -12,12 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mortis_pms::{
-    Cpn, Cpv, DepAtom, DepExpr, IuseEntry, Keyword, ParseError, Slot, parse_dep_expr, parse_iuse,
-    parse_keywords, parse_license,
+    Cpn, Cpv, DepAtom, DepExpr, IuseEntry, Keyword, ParseError, Slot, parse_dep_expr, parse_license,
 };
 
-use crate::StoreError;
 use crate::config::join_under;
+use crate::{StoreError, parse_iuse_lenient, parse_keywords_lenient};
 
 pub use owners::{vdb_packages_owning, vdb_packages_owning_in_eroot};
 
@@ -78,14 +77,15 @@ pub fn read_vdb_field(pkg_dir: &Path, key: &str) -> Option<String> {
                 found = Some(v.trim().to_owned());
             }
         }) {
+            if VDB_CONSOLIDATED_FIELDS.contains(&key) {
+                // Fresh consolidated `#format=1` metadata is authoritative for
+                // all 23 consolidated keys (Portage `vartree.py:122-125`): an
+                // omitted or empty key is absent and must NOT fall back to a
+                // stale leftover individual file.
+                return found.filter(|s| !s.is_empty());
+            }
             if let Some(val) = found.filter(|s| !s.is_empty()) {
                 return Some(val);
-            }
-            if VDB_CONSOLIDATED_FIELDS.contains(&key) {
-                // Fresh consolidated metadata is authoritative for the 23
-                // consolidated keys; still allow individual file if present
-                // (e.g. written during staging before final consolidation).
-                return read_opt_trimmed(&pkg_dir.join(key)).filter(|s| !s.is_empty());
             }
         }
     }
@@ -387,7 +387,8 @@ pub fn load_vdb_pkg(root: &Path, cpv: &Cpv) -> Result<Option<VdbPkg>, StoreError
     if !dir_st.is_dir() {
         return Ok(None);
     }
-    read_vdb_pkg_at(cpv, &pkg_dir, dir_mtime_ns(&dir_st))
+    let mut warnings = Vec::new();
+    read_vdb_pkg_at(cpv, &pkg_dir, dir_mtime_ns(&dir_st), &mut warnings)
         .map(Some)
         .map_err(|reason| StoreError::Parse {
             what: pkg_dir.display().to_string(),
@@ -447,6 +448,11 @@ pub fn load_vdb(root: &Path) -> Result<VdbIndex, StoreError> {
     Ok(index)
 }
 
+fn is_entry_dir(e: &fs::DirEntry) -> bool {
+    e.file_type()
+        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()))
+}
+
 fn list_vdb_categories(vdb_root: &Path) -> Result<Option<Vec<(String, PathBuf)>>, StoreError> {
     let entries = match fs::read_dir(vdb_root) {
         Ok(rd) => rd,
@@ -463,8 +469,7 @@ fn list_vdb_categories(vdb_root: &Path) -> Result<Option<Vec<(String, PathBuf)>>
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            (!name.starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir()))
-                .then(|| (name, e.path()))
+            (!name.starts_with('.') && is_entry_dir(&e)).then(|| (name, e.path()))
         })
         .collect();
     cats.sort_by(|a, b| a.0.cmp(&b.0));
@@ -476,7 +481,7 @@ fn scan_vdb_category_names(category: &str, cat_dir: &Path, out: &mut Vec<Cpv>) {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if !is_entry_dir(&entry) {
             continue;
         }
         let name = entry.file_name();
@@ -507,10 +512,8 @@ fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            (!name.starts_with('.')
-                && !name.starts_with("-MERGING-")
-                && e.file_type().is_ok_and(|t| t.is_dir()))
-            .then(|| (name, e.path()))
+            (!name.starts_with('.') && !name.starts_with("-MERGING-") && is_entry_dir(&e))
+                .then(|| (name, e.path()))
         })
         .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -520,7 +523,7 @@ fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String
         let Ok(cpv) = cpv_str.parse::<Cpv>() else {
             continue;
         };
-        match read_vdb_pkg(&cpv, &pkg_dir) {
+        match read_vdb_pkg(&cpv, &pkg_dir, &mut warnings) {
             Ok(pkg) => pkgs.push(pkg),
             Err(reason) => warnings.push(format!("skipping VDB {}: {reason}", pkg_dir.display())),
         }
@@ -528,12 +531,17 @@ fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String
     (pkgs, warnings)
 }
 
-fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path) -> Result<VdbPkg, String> {
+fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path, warnings: &mut Vec<String>) -> Result<VdbPkg, String> {
     let dir_st = fs::metadata(pkg_dir).map_err(|e| format!("stat failed: {e}"))?;
-    read_vdb_pkg_at(cpv, pkg_dir, dir_mtime_ns(&dir_st))
+    read_vdb_pkg_at(cpv, pkg_dir, dir_mtime_ns(&dir_st), warnings)
 }
 
-fn read_vdb_pkg_at(cpv: &Cpv, pkg_dir: &Path, mtime_ns: i128) -> Result<VdbPkg, String> {
+fn read_vdb_pkg_at(
+    cpv: &Cpv,
+    pkg_dir: &Path,
+    mtime_ns: i128,
+    warnings: &mut Vec<String>,
+) -> Result<VdbPkg, String> {
     let fields = read_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns)
         .unwrap_or_else(|| read_individual_fields(pkg_dir));
 
@@ -548,8 +556,9 @@ fn read_vdb_pkg_at(cpv: &Cpv, pkg_dir: &Path, mtime_ns: i128) -> Result<VdbPkg, 
     } else {
         slot_raw.parse().map_err(|e| format!("bad SLOT: {e}"))?
     };
-    let keywords = parse_keywords(get("KEYWORDS")).unwrap_or_default();
-    let iuse = parse_iuse(get("IUSE")).unwrap_or_default();
+    let ctx = format!("VDB ({cpv})");
+    let keywords = parse_keywords_lenient(get("KEYWORDS"), &ctx, warnings);
+    let iuse = parse_iuse_lenient(get("IUSE"), &ctx, warnings);
     let use_enabled = get("USE").split_whitespace().map(str::to_owned).collect();
 
     // Non-consolidated VDB files (Portage _METADATA_FILE_FIELDS intentionally omits these).

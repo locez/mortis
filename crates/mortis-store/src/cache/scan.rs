@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -97,6 +98,11 @@ fn cat_has_ebuild(cat_dir: &Path) -> bool {
 }
 
 fn dep_cache_newer_than(dep_roots: &[PathBuf], ref_mtime: Option<SystemTime>) -> bool {
+    let update_newest = |newest: &mut Option<SystemTime>, candidate: SystemTime| {
+        if newest.is_none_or(|cur| candidate > cur) {
+            *newest = Some(candidate);
+        }
+    };
     for root in dep_roots {
         let Ok(rd) = fs::read_dir(root) else {
             continue;
@@ -109,11 +115,30 @@ fn dep_cache_newer_than(dep_roots: &[PathBuf], ref_mtime: Option<SystemTime>) ->
                 continue;
             }
             has_entries = true;
-            if let Ok(m) = entry.metadata().and_then(|m| m.modified()) {
-                newest = Some(match newest {
-                    Some(cur) if cur >= m => cur,
-                    _ => m,
-                });
+            let path = entry.path();
+            if let Ok(meta) = fs::metadata(&path) {
+                if let Ok(m) = meta.modified() {
+                    update_newest(&mut newest, m);
+                    if ref_mtime.is_some_and(|ts_t| m > ts_t) {
+                        return true;
+                    }
+                }
+                if meta.is_dir()
+                    && let Ok(cat_rd) = fs::read_dir(&path)
+                {
+                    for file_entry in cat_rd.flatten() {
+                        let fname = file_entry.file_name();
+                        if fname.to_str().is_some_and(|n| n.starts_with('.')) {
+                            continue;
+                        }
+                        if let Ok(m) = fs::metadata(file_entry.path()).and_then(|m| m.modified()) {
+                            update_newest(&mut newest, m);
+                            if ref_mtime.is_some_and(|ts_t| m > ts_t) {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
         if !has_entries {
@@ -123,6 +148,34 @@ fn dep_cache_newer_than(dep_roots: &[PathBuf], ref_mtime: Option<SystemTime>) ->
             (_, None) => return true,
             (Some(dep_t), Some(ts_t)) if dep_t > ts_t => return true,
             _ => {}
+        }
+    }
+    false
+}
+
+fn eclass_dir_newer_than(eclass_dir: &Path, ref_mtime: SystemTime) -> bool {
+    let Ok(dir_meta) = fs::metadata(eclass_dir) else {
+        return false;
+    };
+    if !dir_meta.is_dir() {
+        return false;
+    }
+    if dir_meta.modified().is_ok_and(|m| m > ref_mtime) {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(eclass_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| n.starts_with('.')) {
+            continue;
+        }
+        if fs::metadata(entry.path())
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m > ref_mtime)
+        {
+            return true;
         }
     }
     false
@@ -167,17 +220,27 @@ pub(super) fn use_fast_md5_cache(config: &PortageConfig, repo: &RepoConfig) -> b
         }
     }
 
+    let ts_mtime = fs::metadata(repo.location.join("metadata/timestamp.chk"))
+        .and_then(|m| m.modified())
+        .ok();
+    // If `eclass/` (or any `.eclass` file inside it) was modified after
+    // `metadata/timestamp.chk`, fall back to `OverlayTree` so `_eclasses_`
+    // freshness validation catches stale `md5-cache` entries.
+    if let Some(ts_t) = ts_mtime
+        && eclass_dir_newer_than(&repo.location.join("eclass"), ts_t)
+    {
+        return false;
+    }
+
     // If `/var/cache/edb/dep/<repo>` was updated more recently than
     // `metadata/timestamp.chk` (or `timestamp.chk` is absent), walk `.ebuild`s
     // so fresh dep-cache entries override stale `md5-cache` entries.
     let dep_roots = resolve_dep_cache_roots(&config.eroot(), repo);
-    if !dep_roots.is_empty() && repo_cats.iter().any(|(_, dir)| cat_has_ebuild(dir)) {
-        let ts_mtime = fs::metadata(repo.location.join("metadata/timestamp.chk"))
-            .and_then(|m| m.modified())
-            .ok();
-        if dep_cache_newer_than(&dep_roots, ts_mtime) {
-            return false;
-        }
+    if !dep_roots.is_empty()
+        && repo_cats.iter().any(|(_, dir)| cat_has_ebuild(dir))
+        && dep_cache_newer_than(&dep_roots, ts_mtime)
+    {
+        return false;
     }
 
     true
@@ -220,6 +283,12 @@ pub(super) fn resolve_eclass_dirs(repo: &RepoConfig, all_repos: &[RepoConfig]) -
     out
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct EclassMeta {
+    md5: String,
+    mtime: i64,
+}
+
 pub(super) fn run_parallel_scan(work: &[CategoryWork]) -> Vec<CatChunk> {
     if work.is_empty() {
         return Vec::new();
@@ -235,14 +304,14 @@ pub(super) fn run_parallel_scan(work: &[CategoryWork]) -> Vec<CatChunk> {
         for slot in &mut chunks {
             let next_idx = &next_idx;
             s.spawn(move || {
-                let mut eclass_md5_cache: HashMap<(usize, String), Option<String>> = HashMap::new();
+                let mut eclass_cache: HashMap<(usize, String), Option<EclassMeta>> = HashMap::new();
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = work.get(i) else {
                         break;
                     };
                     let (packages, uncached, warnings, had_io_error) =
-                        scan_category(job, &mut eclass_md5_cache);
+                        scan_category(job, &mut eclass_cache);
                     slot.push(CatChunk {
                         repo_order: job.repo_order,
                         category: job.category.clone(),
@@ -269,7 +338,7 @@ pub(super) fn lookup_vdb_query(
     repo_map: &HashMap<&str, (&RepoConfig, RepoCacheRoot)>,
     cpv: &Cpv,
     repo_name: &str,
-    eclass_md5_cache: &mut HashMap<(String, String), Option<String>>,
+    eclass_cache: &mut HashMap<(String, String), Option<EclassMeta>>,
 ) -> Option<RepoPkg> {
     if repo_name.is_empty() {
         return None;
@@ -301,8 +370,8 @@ pub(super) fn lookup_vdb_query(
                 };
                 let text = String::from_utf8_lossy(&bytes);
                 if is_cache_fresh(&cache_path, &text, &ebuild, eclass_dirs, |name| {
-                    lookup_eclass_md5(
-                        eclass_md5_cache,
+                    lookup_eclass_meta(
+                        eclass_cache,
                         (repo_name.to_owned(), name.to_owned()),
                         name,
                         eclass_dirs,
@@ -377,7 +446,7 @@ pub(super) fn resolve_dep_cache_roots(root: &Path, repo: &RepoConfig) -> Vec<Pat
 
 fn scan_category(
     job: &CategoryWork,
-    eclass_md5_cache: &mut HashMap<(usize, String), Option<String>>,
+    eclass_cache: &mut HashMap<(usize, String), Option<EclassMeta>>,
 ) -> (Vec<RepoPkg>, Vec<UncachedEbuild>, Vec<String>, bool) {
     match &job.mode {
         ScanMode::Md5Cache { cat_cache_dir } => {
@@ -398,7 +467,7 @@ fn scan_category(
                 dep_cache_roots,
                 pregen_md5_cache.as_deref(),
                 eclass_dirs,
-                eclass_md5_cache,
+                eclass_cache,
             );
             (pkgs, uncached, warns, false)
         }
@@ -456,7 +525,7 @@ fn scan_overlay_category(
     dep_cache_roots: &[PathBuf],
     pregen_md5_cache: Option<&Path>,
     eclass_dirs: &[PathBuf],
-    eclass_md5_cache: &mut HashMap<(usize, String), Option<String>>,
+    eclass_cache: &mut HashMap<(usize, String), Option<EclassMeta>>,
 ) -> (Vec<RepoPkg>, Vec<UncachedEbuild>, Vec<String>) {
     let mut pkgs = Vec::new();
     let mut uncached = Vec::new();
@@ -503,8 +572,8 @@ fn scan_overlay_category(
                 };
                 let text = String::from_utf8_lossy(&cache_bytes);
                 if is_cache_fresh(&cache_path, &text, &ebuild_path, eclass_dirs, |name| {
-                    lookup_eclass_md5(
-                        eclass_md5_cache,
+                    lookup_eclass_meta(
+                        eclass_cache,
                         (repo_order, name.to_owned()),
                         name,
                         eclass_dirs,
@@ -535,23 +604,33 @@ fn scan_overlay_category(
     (pkgs, uncached, warnings)
 }
 
-fn lookup_eclass_md5<K: Eq + std::hash::Hash>(
-    cache: &mut HashMap<K, Option<String>>,
+fn lookup_eclass_meta<K: Eq + std::hash::Hash>(
+    cache: &mut HashMap<K, Option<EclassMeta>>,
     key: K,
     name: &str,
     eclass_dirs: &[PathBuf],
-) -> Option<String> {
+) -> Option<EclassMeta> {
     if let Some(cached) = cache.get(&key) {
         return cached.clone();
     }
     let fname = format!("{name}.eclass");
     let computed = eclass_dirs.iter().find_map(|dir| {
         let p = dir.join(&fname);
-        let bytes = fs::read(p).ok()?;
-        Some(HashAlgo::Md5.hex_digest(&bytes))
+        let meta = fs::metadata(&p).ok()?;
+        let bytes = fs::read(&p).ok()?;
+        Some(EclassMeta {
+            md5: HashAlgo::Md5.hex_digest(&bytes),
+            mtime: meta.mtime(),
+        })
     });
     cache.insert(key, computed.clone());
     computed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EclassCheck<'a> {
+    Md5(&'a str),
+    Mtime(i64),
 }
 
 fn is_cache_fresh(
@@ -559,15 +638,21 @@ fn is_cache_fresh(
     cache_text: &str,
     ebuild_path: &Path,
     eclass_dirs: &[PathBuf],
-    mut get_eclass_md5: impl FnMut(&str) -> Option<String>,
+    mut get_eclass_meta: impl FnMut(&str) -> Option<EclassMeta>,
 ) -> bool {
     let mut cached_md5: Option<&str> = None;
+    let mut cached_mtime: Option<Result<i64, ()>> = None;
     let mut cached_eclasses: Option<&str> = None;
     for line in cache_text.lines() {
         if let Some(v) = line.strip_prefix("_md5_=") {
             let v = v.trim();
             if !v.is_empty() {
                 cached_md5 = Some(v);
+            }
+        } else if let Some(v) = line.strip_prefix("_mtime_=") {
+            let v = v.trim();
+            if !v.is_empty() {
+                cached_mtime = Some(v.parse::<i64>().map_err(|_| ()));
             }
         } else if let Some(v) = line.strip_prefix("_eclasses_=") {
             let v = v.trim();
@@ -581,6 +666,13 @@ fn is_cache_fresh(
         fs::read(ebuild_path)
             .ok()
             .is_some_and(|bytes| expected.eq_ignore_ascii_case(&HashAlgo::Md5.hex_digest(&bytes)))
+    } else if let Some(recorded) = cached_mtime {
+        let Ok(recorded_mtime) = recorded else {
+            return false;
+        };
+        fs::metadata(ebuild_path)
+            .ok()
+            .is_some_and(|m| m.mtime() == recorded_mtime)
     } else {
         let Ok(eb_mtime) = fs::metadata(ebuild_path).and_then(|m| m.modified()) else {
             return false;
@@ -598,14 +690,18 @@ fn is_cache_fresh(
         let Some(entries) = parse_eclasses_entries(raw_eclasses) else {
             return false;
         };
-        for (name, expected_md5) in entries {
+        for (name, check) in entries {
             if eclass_dirs.is_empty() {
                 return false;
             }
-            let Some(actual_md5) = get_eclass_md5(name) else {
+            let Some(actual) = get_eclass_meta(name) else {
                 return false;
             };
-            if !expected_md5.eq_ignore_ascii_case(&actual_md5) {
+            let matched = match check {
+                EclassCheck::Md5(expected_md5) => expected_md5.eq_ignore_ascii_case(&actual.md5),
+                EclassCheck::Mtime(expected_mtime) => actual.mtime == expected_mtime,
+            };
+            if !matched {
                 return false;
             }
         }
@@ -617,10 +713,21 @@ fn is_md5_hex(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn parse_eclass_check(s: &str) -> Option<EclassCheck<'_>> {
+    if is_md5_hex(s) {
+        Some(EclassCheck::Md5(s))
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<i64>().ok().map(EclassCheck::Mtime)
+    } else {
+        None
+    }
+}
+
 /// Parses Portage `_eclasses_` entries supporting both 3-tuple `flat_hash`
-/// (`/var/cache/edb/dep`: `name \t eclass_dir \t md5`) and 2-tuple `md5-dict`
-/// (`metadata/md5-cache`: `name \t md5`) layouts per `portage.cache.template`.
-fn parse_eclasses_entries(raw: &str) -> Option<Vec<(&str, &str)>> {
+/// (`/var/cache/edb/dep`: `name \t eclass_dir \t md5_or_mtime`) and 2-tuple
+/// `md5-dict` (`metadata/md5-cache`: `name \t md5_or_mtime`) layouts per
+/// `portage.cache.template`.
+fn parse_eclasses_entries(raw: &str) -> Option<Vec<(&str, EclassCheck<'_>)>> {
     let tokens: Vec<&str> = if raw.contains('\t') {
         raw.split('\t').collect()
     } else {
@@ -630,16 +737,32 @@ fn parse_eclasses_entries(raw: &str) -> Option<Vec<(&str, &str)>> {
         return Some(Vec::new());
     }
     let (triples, rem3) = tokens.as_chunks::<3>();
-    if rem3.is_empty()
-        && triples
-            .iter()
-            .all(|[_, mid, md5]| !is_md5_hex(mid) && is_md5_hex(md5))
-    {
-        return Some(triples.iter().map(|&[name, _, md5]| (name, md5)).collect());
+    if rem3.is_empty() {
+        let mut parsed = Vec::with_capacity(triples.len());
+        let mut ok = true;
+        for &[name, mid, val] in triples {
+            if parse_eclass_check(mid).is_some() {
+                ok = false;
+                break;
+            }
+            let Some(check) = parse_eclass_check(val) else {
+                ok = false;
+                break;
+            };
+            parsed.push((name, check));
+        }
+        if ok {
+            return Some(parsed);
+        }
     }
     let (pairs, rem2) = tokens.as_chunks::<2>();
-    if rem2.is_empty() && pairs.iter().all(|[_, md5]| is_md5_hex(md5)) {
-        return Some(pairs.iter().map(|&[name, md5]| (name, md5)).collect());
+    if rem2.is_empty() {
+        let mut parsed = Vec::with_capacity(pairs.len());
+        for &[name, val] in pairs {
+            let check = parse_eclass_check(val)?;
+            parsed.push((name, check));
+        }
+        return Some(parsed);
     }
     None
 }

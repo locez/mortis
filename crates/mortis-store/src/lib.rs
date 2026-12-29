@@ -28,8 +28,95 @@ pub mod vdb;
 pub use gpkg::gpkg_has_signature;
 
 use std::fmt;
-use std::io;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use mortis_pms::{IuseEntry, Keyword, parse_iuse, parse_keywords};
+
+/// Reads a file into memory enforcing a hard `max_bytes` upper bound on both
+/// `fstat` size and bytes actually streamed (so FIFOs or concurrently growing
+/// files cannot trigger OOM).
+pub(crate) fn read_file_capped(
+    path: &Path,
+    max_bytes: u64,
+    what: &str,
+) -> Result<Vec<u8>, StoreError> {
+    let io_err = |source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = File::open(path).map_err(io_err)?;
+    let meta = file.metadata().map_err(io_err)?;
+    if meta.len() > max_bytes {
+        return Err(StoreError::Parse {
+            what: what.to_owned(),
+            line: None,
+            reason: format!(
+                "{} exceeds {max_bytes}-byte size limit ({} bytes)",
+                path.display(),
+                meta.len()
+            ),
+        });
+    }
+    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(io_err)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(StoreError::Parse {
+            what: what.to_owned(),
+            line: None,
+            reason: format!("{} exceeds {max_bytes}-byte size limit", path.display()),
+        });
+    }
+    Ok(buf)
+}
+
+/// Parses `KEYWORDS` token-by-token on fallback so a single malformed token
+/// emits a warning instead of wiping all valid keywords.
+pub(crate) fn parse_keywords_lenient(
+    raw: &str,
+    context: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<Keyword> {
+    if let Ok(kws) = parse_keywords(raw) {
+        return kws;
+    }
+    let mut out = Vec::new();
+    for tok in raw.split_ascii_whitespace() {
+        match tok.parse::<Keyword>() {
+            Ok(kw) => out.push(kw),
+            Err(e) => warnings.push(format!(
+                "{context}: skipping invalid KEYWORDS token {tok:?}: {e}"
+            )),
+        }
+    }
+    out
+}
+
+/// Parses `IUSE` token-by-token on fallback so a single malformed token emits a
+/// warning instead of wiping all valid IUSE entries.
+pub(crate) fn parse_iuse_lenient(
+    raw: &str,
+    context: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<IuseEntry> {
+    if let Ok(entries) = parse_iuse(raw) {
+        return entries;
+    }
+    let mut out = Vec::new();
+    for tok in raw.split_ascii_whitespace() {
+        match tok.parse::<IuseEntry>() {
+            Ok(entry) => out.push(entry),
+            Err(e) => warnings.push(format!(
+                "{context}: skipping invalid IUSE token {tok:?}: {e}"
+            )),
+        }
+    }
+    out
+}
 
 /// Store-level failure.
 #[derive(Debug)]

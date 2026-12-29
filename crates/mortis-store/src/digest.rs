@@ -54,6 +54,12 @@ impl HashAlgo {
         }
     }
 
+    /// Returns `true` for collision-resistant digests required for ebuild
+    /// distfile `Manifest`s and GPKG `Manifest`s (`BLAKE2B`, `SHA512`, `SHA256`).
+    pub const fn is_strong(self) -> bool {
+        matches!(self, Self::Blake2b | Self::Sha512 | Self::Sha256)
+    }
+
     /// Lowercase hex digest of `data` (Portage `checksum_str`).
     pub fn hex_digest(self, data: &[u8]) -> String {
         let mut state = State::new(self);
@@ -104,6 +110,28 @@ impl State {
     }
 }
 
+/// Digest strength policy for [`MultiHasher::verify_with_policy`] and
+/// [`verify_file_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestPolicy {
+    /// Require at least one strong digest (`BLAKE2B`, `SHA512`, or `SHA256`),
+    /// while still verifying any `SHA1`/`MD5` digests if present. Default for
+    /// ebuild distfile `Manifest`s and GPKG `Manifest`s.
+    StrongRequired,
+    /// Allow `SHA1`/`MD5`-only verification strictly for legacy binhost
+    /// `Packages` indexes that lack strong digests.
+    AllowLegacyWeak,
+}
+
+/// Returns `true` when `digests` contains at least one strong digest algorithm
+/// (`BLAKE2B`, `SHA512`, or `SHA256`).
+pub fn has_strong_digest(digests: &Digests) -> bool {
+    digests
+        .keys()
+        .filter_map(|name| HashAlgo::from_portage_name(name))
+        .any(HashAlgo::is_strong)
+}
+
 /// Incremental hasher computing several digests in one pass.
 #[derive(Debug)]
 pub struct MultiHasher {
@@ -131,14 +159,31 @@ impl MultiHasher {
         }
     }
 
-    /// Checks `size` (if given) and then every computed digest against
-    /// `expected` (hex compared case-insensitively). Fails when no supported
-    /// digest is available, like Portage's "Insufficient data for checksum
-    /// verification".
+    /// Checks `size` (if given), requires at least one strong digest
+    /// (`BLAKE2B`, `SHA512`, or `SHA256`), and then checks every computed
+    /// digest against `expected` (including any `MD5`/`SHA1` if present,
+    /// compared case-insensitively).
     pub fn verify(self, size: Option<u64>, expected: &Digests) -> Result<(), StoreError> {
+        self.verify_with_policy(size, expected, DigestPolicy::StrongRequired)
+    }
+
+    /// Like [`Self::verify`], with an explicit [`DigestPolicy`] allowing legacy
+    /// binhost `Packages` indexes (`SHA1`/`MD5`-only) to opt in via
+    /// [`DigestPolicy::AllowLegacyWeak`].
+    pub fn verify_with_policy(
+        self,
+        size: Option<u64>,
+        expected: &Digests,
+        policy: DigestPolicy,
+    ) -> Result<(), StoreError> {
         check_size(size, self.size)?;
         if self.states.is_empty() {
             return Err(insufficient(expected));
+        }
+        if policy == DigestPolicy::StrongRequired
+            && !self.states.iter().any(|(algo, _)| algo.is_strong())
+        {
+            return Err(weak_only(expected));
         }
         for (algo, state) in self.states {
             let name = algo.portage_name();
@@ -179,9 +224,31 @@ fn insufficient(expected: &Digests) -> StoreError {
     }
 }
 
+fn weak_only(expected: &Digests) -> StoreError {
+    let got: Vec<&str> = expected.keys().map(String::as_str).collect();
+    StoreError::Parse {
+        what: "digests".to_owned(),
+        line: None,
+        reason: format!(
+            "no strong cryptographic digest (require BLAKE2B, SHA512, or SHA256; got [{}])",
+            got.join(" ")
+        ),
+    }
+}
+
 /// Verifies an existing file's size (checked first, from metadata, without
-/// hashing) and digests.
+/// hashing) and digests under [`DigestPolicy::StrongRequired`].
 pub fn verify_file(path: &Path, size: Option<u64>, expected: &Digests) -> Result<(), StoreError> {
+    verify_file_with_policy(path, size, expected, DigestPolicy::StrongRequired)
+}
+
+/// Like [`verify_file`], with an explicit [`DigestPolicy`].
+pub fn verify_file_with_policy(
+    path: &Path,
+    size: Option<u64>,
+    expected: &Digests,
+    policy: DigestPolicy,
+) -> Result<(), StoreError> {
     let io_err = |source| StoreError::Io {
         path: path.to_owned(),
         source,
@@ -198,7 +265,7 @@ pub fn verify_file(path: &Path, size: Option<u64>, expected: &Digests) -> Result
             Err(e) => return Err(io_err(e)),
         }
     }
-    hasher.verify(size, expected)
+    hasher.verify_with_policy(size, expected, policy)
 }
 
 #[cfg(test)]

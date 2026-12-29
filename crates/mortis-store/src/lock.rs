@@ -86,21 +86,42 @@ impl LockGuard {
                     "lock directory does not exist",
                 )));
             }
-            let preexisting = path.exists();
-            let file = match OpenOptions::new()
+            // Atomically distinguish fresh creation (`O_CREAT | O_EXCL`) from
+            // opening an existing regular file, refusing symlinks (`O_NOFOLLOW`)
+            // and never blocking on FIFOs (`O_NONBLOCK`).
+            let (file, created) = match OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(false)
+                .create_new(true)
                 .mode(create_mode)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
             {
-                Ok(file) => file,
-                // Raced with an unlinking holder (or NFS, bug 636798): retry.
+                Ok(file) => (file, true),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    match OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path)
+                    {
+                        Ok(file) => (file, false),
+                        // Raced with an unlinking holder (or NFS, bug 636798): retry.
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(io_err(e)),
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(io_err(e)),
             };
-            if !preexisting {
+            let ours = file.metadata().map_err(io_err)?;
+            if !ours.file_type().is_file() {
+                return Err(io_err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "lock path is not a regular file",
+                )));
+            }
+            if created {
                 // Portage creates under umask 0 and chgrps to `portage`;
                 // failures are only warnings there, so they are ignored here.
                 let _ = file.set_permissions(Permissions::from_mode(create_mode));
@@ -119,15 +140,25 @@ impl LockGuard {
                 Err(e) => return Err(io_err(e)),
             }
             // The previous holder may have unlinked or atomically replaced the
-            // file while we waited; re-acquire on the live inode if so.
-            let ours = file.metadata().map_err(io_err)?;
-            match std::fs::metadata(&path) {
-                Ok(m) if m.dev() == ours.dev() && m.ino() == ours.ino() => {
+            // file while we waited; re-acquire on the live inode if so, without
+            // following symlinks.
+            match std::fs::symlink_metadata(&path) {
+                Ok(m)
+                    if m.file_type().is_file()
+                        && m.dev() == ours.dev()
+                        && m.ino() == ours.ino() =>
+                {
                     return Ok(Some(Self {
                         path,
                         file,
                         unlink_on_drop,
                     }));
+                }
+                Ok(m) if !m.file_type().is_file() => {
+                    return Err(io_err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "lock path is not a regular file",
+                    )));
                 }
                 Ok(_) => continue,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -143,7 +174,13 @@ impl Drop for LockGuard {
     /// releases the lock by closing. Direct locks (`wantnewlockfile=False`)
     /// never unlink their target file.
     fn drop(&mut self) {
-        if self.unlink_on_drop && self.file.metadata().is_ok_and(|m| m.nlink() == 1) {
+        if self.unlink_on_drop
+            && let Ok(ours) = self.file.metadata()
+            && ours.nlink() == 1
+            && std::fs::symlink_metadata(&self.path).is_ok_and(|m| {
+                m.file_type().is_file() && m.dev() == ours.dev() && m.ino() == ours.ino()
+            })
+        {
             let _ = std::fs::remove_file(&self.path);
         }
     }

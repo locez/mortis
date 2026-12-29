@@ -21,30 +21,106 @@ fn with_trailing_slash(p: &Path) -> String {
     }
 }
 
-/// Shared `%(ROOT)s` / `%(EROOT)s` / `%(EPREFIX)s` / `%(PORTAGE_CONFIGROOT)s`
-/// interpolation matching Portage `SafeConfigParser(defaults=...)` (where
-/// `ROOT`, `EROOT`, and `PORTAGE_CONFIGROOT` carry a trailing `/` so both
-/// `%(PORTAGE_CONFIGROOT)setc/...` and `%(EROOT)s/custom` resolve cleanly).
-pub(super) fn interp_portage_vars(
+const MAX_INTERP_DEPTH: usize = 10;
+
+/// General Python `SafeConfigParser`-compatible INI interpolation supporting
+/// arbitrary `%(key)s` references (section -> `[DEFAULT]` -> built-in
+/// `ROOT`/`EROOT`/`PORTAGE_CONFIGROOT`/`EPREFIX`) and `%%` -> `%` unescaping.
+pub(super) fn interp_ini_value(
     val: &str,
+    section: &BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
     root: &Path,
     eroot: &Path,
     eprefix: &str,
     config_root: &Path,
 ) -> String {
-    if !val.contains("%(") {
+    if !val.contains('%') {
         return val.to_owned();
     }
     let root_s = with_trailing_slash(root);
     let eroot_s = with_trailing_slash(eroot);
     let cfg_s = with_trailing_slash(config_root);
-    val.replace("%(ROOT)s/", &root_s)
-        .replace("%(ROOT)s", &root_s)
-        .replace("%(EROOT)s/", &eroot_s)
-        .replace("%(EROOT)s", &eroot_s)
-        .replace("%(PORTAGE_CONFIGROOT)s/", &cfg_s)
-        .replace("%(PORTAGE_CONFIGROOT)s", &cfg_s)
-        .replace("%(EPREFIX)s", eprefix)
+    interp_ini_inner(
+        val, section, defaults, &root_s, &eroot_s, eprefix, &cfg_s, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interp_ini_inner(
+    val: &str,
+    section: &BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+    root_s: &str,
+    eroot_s: &str,
+    eprefix: &str,
+    cfg_s: &str,
+    depth: usize,
+) -> String {
+    let mut out = String::with_capacity(val.len());
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'%') {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'(')
+                && let Some(end_rel) = val[i + 2..].find(")s")
+            {
+                let key = &val[i + 2..i + 2 + end_rel];
+                let after = i + 2 + end_rel + 2;
+                let key_lc = key.to_ascii_lowercase();
+                if let Some(raw_ref) = section.get(&key_lc).or_else(|| defaults.get(&key_lc)) {
+                    if depth < MAX_INTERP_DEPTH {
+                        out.push_str(&interp_ini_inner(
+                            raw_ref,
+                            section,
+                            defaults,
+                            root_s,
+                            eroot_s,
+                            eprefix,
+                            cfg_s,
+                            depth + 1,
+                        ));
+                    } else {
+                        out.push_str(raw_ref);
+                    }
+                    i = after;
+                    continue;
+                }
+                let builtin = match key {
+                    "ROOT" => Some((root_s, true)),
+                    "EROOT" => Some((eroot_s, true)),
+                    "PORTAGE_CONFIGROOT" => Some((cfg_s, true)),
+                    "EPREFIX" => Some((eprefix, false)),
+                    _ => match key_lc.as_str() {
+                        "root" => Some((root_s, true)),
+                        "eroot" => Some((eroot_s, true)),
+                        "portage_configroot" => Some((cfg_s, true)),
+                        "eprefix" => Some((eprefix, false)),
+                        _ => None,
+                    },
+                };
+                if let Some((rep, has_trailing_slash)) = builtin {
+                    out.push_str(rep);
+                    // Preserve `%(EROOT)s/custom` without doubling `/`.
+                    i = if has_trailing_slash && bytes.get(after) == Some(&b'/') {
+                        after + 1
+                    } else {
+                        after
+                    };
+                    continue;
+                }
+            }
+        }
+        let ch = val[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub(super) struct LoadedRepos {
@@ -107,7 +183,6 @@ pub(super) fn load_repos_conf(
         }
     }
 
-    let interp = |s: &str| interp_portage_vars(s, &opts.root, eroot, eprefix, &opts.config_root);
     let mut defaults = ini.remove("DEFAULT").unwrap_or_default();
     if let Some(extra) = portage_rsync_extra_opts.filter(|s| !s.trim().is_empty()) {
         defaults
@@ -128,6 +203,17 @@ pub(super) fn load_repos_conf(
 
     let mut repos_by_name: BTreeMap<String, BuiltRepo> = BTreeMap::new();
     for (section, map) in ini {
+        let interp = |s: &str| {
+            interp_ini_value(
+                s,
+                &map,
+                &defaults,
+                &opts.root,
+                eroot,
+                eprefix,
+                &opts.config_root,
+            )
+        };
         let location = if let Some(ov) = overrides.get(section.as_str()) {
             (*ov).clone()
         } else if let Some(loc) = map.get("location").filter(|s| !s.trim().is_empty()) {
@@ -159,14 +245,26 @@ pub(super) fn load_repos_conf(
         repos_by_name.insert(built.repo.name.clone(), built);
     }
 
+    let empty_section = BTreeMap::new();
+    let default_interp = |s: &str| {
+        interp_ini_value(
+            s,
+            &empty_section,
+            &defaults,
+            &opts.root,
+            eroot,
+            eprefix,
+            &opts.config_root,
+        )
+    };
     for (name, loc) in &opts.repo_overrides {
         if !repos_by_name.contains_key(name) {
             let built = build_repo_config(
                 name,
                 loc.clone(),
-                &BTreeMap::new(),
+                &empty_section,
                 &defaults,
-                &interp,
+                &default_interp,
                 warnings,
             );
             repos_by_name.insert(name.clone(), built);
@@ -405,6 +503,38 @@ fn build_repo_config(
         .and_then(parse_ini_bool)
         .unwrap_or(false);
 
+    let parse_unique_tokens = |key: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        if let Some(raw) = get_ini_opt(ini, defaults, key) {
+            for tok in interp(raw).split_whitespace() {
+                if seen.insert(tok.to_owned()) {
+                    out.push(tok.to_owned());
+                }
+            }
+        }
+        out
+    };
+    let mut usepkg_exclude = parse_unique_tokens("usepkg-exclude");
+    let mut usepkg_include = parse_unique_tokens("usepkg-include");
+    if !usepkg_exclude.is_empty() && !usepkg_include.is_empty() {
+        let inc_set: BTreeSet<&str> = usepkg_include.iter().map(String::as_str).collect();
+        let overlap: Vec<String> = usepkg_exclude
+            .iter()
+            .filter(|a| inc_set.contains(a.as_str()))
+            .cloned()
+            .collect();
+        if !overlap.is_empty() {
+            warnings.push(format!(
+                "repository '{name}' has overlapping entries in usepkg-exclude and usepkg-include ({}); ignoring overlapping entries in both",
+                overlap.join(" ")
+            ));
+            let ov_set: BTreeSet<&str> = overlap.iter().map(String::as_str).collect();
+            usepkg_exclude.retain(|a| !ov_set.contains(a.as_str()));
+            usepkg_include.retain(|a| !ov_set.contains(a.as_str()));
+        }
+    }
+
     BuiltRepo {
         repo: RepoConfig {
             name: name.to_owned(),
@@ -431,6 +561,8 @@ fn build_repo_config(
             sync_user,
             volatile,
             sync_hooks_only_on_change,
+            usepkg_exclude,
+            usepkg_include,
         },
         explicit_priority,
         masters_explicit,
@@ -487,7 +619,6 @@ pub(super) fn load_binrepos_conf(
         }
     }
     let defaults = ini.remove("DEFAULT").unwrap_or_default();
-    let interp = |v: &str| interp_portage_vars(v, &opts.root, eroot, eprefix, &opts.config_root);
     let opt_bool = |m: &BTreeMap<String, String>, key: &str| {
         m.get(key)
             .or_else(|| defaults.get(key))
@@ -497,6 +628,17 @@ pub(super) fn load_binrepos_conf(
     let mut repos = Vec::new();
     let mut seen_uris = BTreeSet::new();
     for (name, map) in ini {
+        let interp = |v: &str| {
+            interp_ini_value(
+                v,
+                &map,
+                &defaults,
+                &opts.root,
+                eroot,
+                eprefix,
+                &opts.config_root,
+            )
+        };
         let Some(uri) = map
             .get("sync-uri")
             .filter(|s| !s.is_empty())

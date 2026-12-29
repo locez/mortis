@@ -1,7 +1,15 @@
 //! Ebuild repository `Manifest` (`DIST` entries), parsed like Portage
 //! `manifest.py` `parseManifest2` + `Manifest._parseDigests`.
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use mortis_plan::Digests;
+
+use crate::{StoreError, read_file_capped};
+
+/// Upper bound on an ebuild `Manifest` file read from disk (16 MiB).
+pub const MAX_MANIFEST_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One `DIST <file> <size> <HASH> <hex>...` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,12 +22,21 @@ pub struct DistEntry {
     pub digests: Digests,
 }
 
+/// Reads and parses an ebuild `Manifest` file from disk, enforcing the
+/// [`MAX_MANIFEST_FILE_BYTES`] upper size cap.
+pub fn load_manifest(path: &Path) -> Result<Vec<DistEntry>, StoreError> {
+    let bytes = read_file_capped(path, MAX_MANIFEST_FILE_BYTES, "Manifest")?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(parse_manifest(&text))
+}
+
 /// Parses the `DIST` entries of a Manifest in first-seen order. Like Portage,
 /// lines not matching `^(AUX|MISC|DIST|EBUILD) (\S+)( \d+( \S+ \S+)+)$` are
 /// silently ignored, other entry types are skipped, and repeated names are
 /// merged (later size and digests win). Sizes beyond `u64` are ignored.
 pub fn parse_manifest(text: &str) -> Vec<DistEntry> {
     let mut entries: Vec<DistEntry> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
     for line in text.lines() {
         let tokens: Vec<&str> = line.split(' ').collect();
         let well_formed = tokens.len() >= 5
@@ -44,16 +61,17 @@ pub fn parse_manifest(text: &str) -> Vec<DistEntry> {
             .0
             .iter()
             .map(|&[algo, hex]| (algo.to_owned(), hex.to_owned()));
-        match entries.iter_mut().find(|e| e.filename == name) {
-            Some(entry) => {
-                entry.size = size;
-                entry.digests.extend(pairs);
-            }
-            None => entries.push(DistEntry {
+        if let Some(&idx) = by_name.get(name) {
+            entries[idx].size = size;
+            entries[idx].digests.extend(pairs);
+        } else {
+            let idx = entries.len();
+            by_name.insert(name.to_owned(), idx);
+            entries.push(DistEntry {
                 filename: name.to_owned(),
                 size,
                 digests: pairs.collect(),
-            }),
+            });
         }
     }
     entries

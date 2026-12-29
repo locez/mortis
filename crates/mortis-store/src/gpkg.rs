@@ -19,9 +19,10 @@ const TAR_BLOCK: usize = 512;
 const TAR_BLOCK_U64: u64 = 512;
 const USTAR_MAGIC: &[u8; 8] = b"ustar\x0000";
 const GNU_MAGIC: &[u8; 8] = b"ustar  \0";
-/// Upper bound for control members read into memory (`Manifest`, `*.sig`,
-/// tar extension headers).
+/// Upper bound for `Manifest` and tar extension headers read into memory (4 MiB).
 pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound for detached `*.sig` signature members read into memory (64 KiB).
+pub const MAX_SIGNATURE_BYTES: u64 = 64 * 1024;
 const MAX_CONTROL_BYTES: u64 = MAX_MANIFEST_BYTES;
 
 /// Inspects a `.gpkg.tar` outer tar container (including GNU longname and
@@ -103,7 +104,13 @@ pub fn verify_gpkg(path: &Path, verifier: &dyn SignatureVerifier) -> Result<(), 
         let detached_sig = if is_signed && !name.ends_with(".sig") {
             let sig_name = format!("{name}.sig");
             match members.get(&sig_name) {
-                Some(&e) => Some(read_bytes(&mut file, path, e, &sig_name)?),
+                Some(&e) => Some(read_bytes_capped(
+                    &mut file,
+                    path,
+                    e,
+                    &sig_name,
+                    MAX_SIGNATURE_BYTES,
+                )?),
                 None if name == GPKG_VERSION_FILE => None,
                 None => {
                     return Err(StoreError::Signature(format!(
@@ -363,7 +370,17 @@ fn read_bytes(
     entry: TarMember,
     what: &str,
 ) -> Result<Vec<u8>, StoreError> {
-    if entry.size > MAX_CONTROL_BYTES {
+    read_bytes_capped(file, path, entry, what, MAX_CONTROL_BYTES)
+}
+
+fn read_bytes_capped(
+    file: &mut File,
+    path: &Path,
+    entry: TarMember,
+    what: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, StoreError> {
+    if entry.size > max_bytes {
         return Err(parse_err(format!("{what} exceeds size limit")));
     }
     file.seek(SeekFrom::Start(entry.offset))

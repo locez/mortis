@@ -5,9 +5,12 @@ use std::collections::BTreeSet;
 
 use mortis_pms::{RequiredUseExpr, parse_license};
 
-use super::rules::{collect_license_names, eval_license_expr, missing_keywords, stack_atom_lists};
+use super::rules::{
+    collect_license_names, eval_license_expr, eval_token_expr, missing_keywords, stack_atom_lists,
+};
 use super::{
-    KeywordMismatch, LicenseMismatch, MaskInfo, PkgMeta, RequiredUseFailure, UseEvaluator,
+    KeywordMismatch, LicenseMismatch, MaskInfo, PkgMeta, PropertiesMismatch, RequiredUseFailure,
+    RestrictMismatch, UseEvaluator,
 };
 
 /// Portage `_emerge/resolver/output.py` mask/keyword status badge for a visible
@@ -155,6 +158,16 @@ impl UseEvaluator {
         &self.global_accept_license
     }
 
+    /// Global `ACCEPT_PROPERTIES` tokens (defaults to `["*"]` when unset).
+    pub fn global_accept_properties(&self) -> &[String] {
+        &self.global_accept_properties
+    }
+
+    /// Global `ACCEPT_RESTRICT` tokens (defaults to `["*"]` when unset).
+    pub fn global_accept_restrict(&self) -> &[String] {
+        &self.global_accept_restrict
+    }
+
     /// Expands a `profiles/license_groups` group name (with or without a leading
     /// `@`) into its effective set of license names, handling nested `@group`
     /// references, cycles, and nested negations (`-lic`, `-@sub`).
@@ -231,6 +244,101 @@ impl UseEvaluator {
             missing.dedup();
             Err(LicenseMismatch {
                 missing_licenses: missing,
+            })
+        }
+    }
+
+    /// Computes the effective set of accepted `PROPERTIES` tokens for `pkg` from
+    /// global `ACCEPT_PROPERTIES` and `/etc/portage/package.properties`,
+    /// expanding `*` against `all_tokens`.
+    pub fn accepted_properties_for(
+        &self,
+        pkg: &PkgMeta<'_>,
+        all_tokens: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        eval_accept_tokens(
+            &self.global_accept_properties,
+            self.package_properties.matches(pkg),
+            all_tokens,
+        )
+    }
+
+    /// Evaluates `pkg.properties` under `enabled_use` against
+    /// `ACCEPT_PROPERTIES` and `/etc/portage/package.properties` (Portage
+    /// `_getMissingProperties`).
+    pub fn check_properties(
+        &self,
+        pkg: &PkgMeta<'_>,
+        enabled_use: &BTreeSet<String>,
+    ) -> Result<(), PropertiesMismatch> {
+        if pkg.properties.trim().is_empty() {
+            return Ok(());
+        }
+        let Ok(active) = eval_token_expr(pkg.properties, enabled_use) else {
+            return Err(PropertiesMismatch {
+                missing_properties: vec![format!("invalid PROPERTIES: {}", pkg.properties.trim())],
+            });
+        };
+        if active.is_empty() {
+            return Ok(());
+        }
+        let accepted = self.accepted_properties_for(pkg, &active);
+        let missing: Vec<String> = active
+            .into_iter()
+            .filter(|tok| !accepted.contains(tok))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(PropertiesMismatch {
+                missing_properties: missing,
+            })
+        }
+    }
+
+    /// Computes the effective set of accepted `RESTRICT` tokens for `pkg` from
+    /// global `ACCEPT_RESTRICT` and `/etc/portage/package.accept_restrict`,
+    /// expanding `*` against `all_tokens`.
+    pub fn accepted_restrict_for(
+        &self,
+        pkg: &PkgMeta<'_>,
+        all_tokens: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        eval_accept_tokens(
+            &self.global_accept_restrict,
+            self.package_accept_restrict.matches(pkg),
+            all_tokens,
+        )
+    }
+
+    /// Evaluates `pkg.restrict` under `enabled_use` against `ACCEPT_RESTRICT`
+    /// and `/etc/portage/package.accept_restrict` (Portage `_getMissingRestrict`).
+    pub fn check_restrict(
+        &self,
+        pkg: &PkgMeta<'_>,
+        enabled_use: &BTreeSet<String>,
+    ) -> Result<(), RestrictMismatch> {
+        if pkg.restrict.trim().is_empty() {
+            return Ok(());
+        }
+        let Ok(active) = eval_token_expr(pkg.restrict, enabled_use) else {
+            return Err(RestrictMismatch {
+                missing_restrict: vec![format!("invalid RESTRICT: {}", pkg.restrict.trim())],
+            });
+        };
+        if active.is_empty() {
+            return Ok(());
+        }
+        let accepted = self.accepted_restrict_for(pkg, &active);
+        let missing: Vec<String> = active
+            .into_iter()
+            .filter(|tok| !accepted.contains(tok))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(RestrictMismatch {
+                missing_restrict: missing,
             })
         }
     }
@@ -355,6 +463,29 @@ impl UseEvaluator {
         }
         seen.remove(group);
     }
+}
+
+fn eval_accept_tokens(
+    global: &[String],
+    per_pkg: Vec<&Vec<String>>,
+    all_tokens: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut accepted = BTreeSet::new();
+    for tok in global
+        .iter()
+        .chain(per_pkg.into_iter().flat_map(|v| v.iter()))
+    {
+        if tok == "*" {
+            accepted.extend(all_tokens.iter().cloned());
+        } else if tok == "-*" {
+            accepted.clear();
+        } else if let Some(neg) = tok.strip_prefix('-') {
+            accepted.remove(neg);
+        } else {
+            accepted.insert(tok.clone());
+        }
+    }
+    accepted
 }
 
 #[cfg(test)]

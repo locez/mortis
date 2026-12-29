@@ -4,10 +4,82 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mortis_pms::{Cpn, DepExpr, PackagePattern, VerOp, Version, parse_dep_expr, parse_license};
+use mortis_pms::{Cpn, DepExpr, PackagePattern, VerOp, Version, parse_license};
 
 use super::PkgMeta;
-use crate::config::PortageConfig;
+use crate::StoreError;
+use crate::cache::RepoPkg;
+use crate::config::{INCREMENTALS, PortageConfig};
+use crate::packages::BinpkgEntry;
+use crate::vdb::VdbPkg;
+
+impl<'a> From<&'a RepoPkg> for PkgMeta<'a> {
+    fn from(p: &'a RepoPkg) -> Self {
+        Self {
+            cpv: &p.cpv,
+            slot: &p.slot,
+            repo: Some(&p.repo),
+            eapi: &p.eapi,
+            keywords: &p.keywords,
+            iuse: &p.iuse,
+            restrict: &p.restrict,
+            properties: &p.properties,
+            license: &p.license,
+        }
+    }
+}
+
+impl<'a> From<&'a VdbPkg> for PkgMeta<'a> {
+    fn from(p: &'a VdbPkg) -> Self {
+        Self {
+            cpv: &p.cpv,
+            slot: &p.slot,
+            repo: (!p.repo.is_empty()).then_some(p.repo.as_str()),
+            eapi: &p.eapi,
+            keywords: &p.keywords,
+            iuse: &p.iuse,
+            restrict: &p.restrict,
+            properties: &p.properties,
+            license: &p.license,
+        }
+    }
+}
+
+impl<'a> From<&'a BinpkgEntry> for PkgMeta<'a> {
+    fn from(p: &'a BinpkgEntry) -> Self {
+        Self {
+            cpv: &p.cpv,
+            slot: &p.slot,
+            repo: (!p.repo.is_empty()).then_some(p.repo.as_str()),
+            eapi: &p.eapi,
+            keywords: &p.keywords,
+            iuse: &p.iuse,
+            restrict: &p.restrict,
+            properties: &p.properties,
+            license: &p.license,
+        }
+    }
+}
+
+pub(super) fn stack_env_maps(maps: &[&BTreeMap<String, String>]) -> BTreeMap<String, String> {
+    let mut stacked = BTreeMap::new();
+    for map in maps {
+        for (k, v) in *map {
+            if INCREMENTALS.contains(&k.as_str()) {
+                stacked
+                    .entry(k.clone())
+                    .and_modify(|cur: &mut String| {
+                        cur.push(' ');
+                        cur.push_str(v);
+                    })
+                    .or_insert_with(|| v.clone());
+            } else {
+                stacked.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    stacked
+}
 
 #[derive(Debug, Clone)]
 struct IndexedRule<T> {
@@ -335,6 +407,7 @@ pub(super) fn stack_atom_lists(lists: &[&[String]], ignore_repo: bool) -> Vec<St
 /// One cascading `use.{mask|force}` + `package.use.{mask|force}` + stable pair.
 #[derive(Debug, Default)]
 pub(super) struct UseRuleLayer {
+    pub(super) allow_colon_syntax: bool,
     pub(super) global: Vec<String>,
     pub(super) pkg: RuleTable<Vec<String>>,
     pub(super) stable_global: Vec<String>,
@@ -360,12 +433,28 @@ impl UseRuleLayer {
         if stable {
             apply_simple_incremental(out, self.stable_global.iter().map(String::as_str));
         }
+        let apply_pkg = |tokens: &[String], out: &mut BTreeSet<String>| {
+            if self.allow_colon_syntax {
+                apply_simple_incremental(
+                    out,
+                    expand_colon_syntax(tokens).iter().map(String::as_str),
+                );
+            } else {
+                apply_simple_incremental(
+                    out,
+                    tokens
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|t| !t.ends_with(':')),
+                );
+            }
+        };
         for t in self.pkg.matches(pkg) {
-            apply_simple_incremental(out, expand_colon_syntax(t).iter().map(String::as_str));
+            apply_pkg(t, out);
         }
         if stable {
             for t in self.stable_pkg.matches(pkg) {
-                apply_simple_incremental(out, expand_colon_syntax(t).iter().map(String::as_str));
+                apply_pkg(t, out);
             }
         }
     }
@@ -493,7 +582,11 @@ pub(super) fn apply_simple_incremental<'a>(
         if tok == "-*" {
             set.clear();
         } else if let Some(neg) = tok.strip_prefix('-') {
-            set.remove(neg);
+            if let Some(prefix) = neg.strip_suffix('*') {
+                set.retain(|f| !f.starts_with(prefix));
+            } else {
+                set.remove(neg);
+            }
         } else {
             set.insert(tok.trim_start_matches('+').to_owned());
         }
@@ -539,29 +632,69 @@ pub(super) fn missing_keywords(pgroups: &BTreeSet<String>, mygroups: &[String]) 
     }
 }
 
-pub(super) fn eval_string_expr(raw: &str, use_flags: &BTreeSet<String>) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    if let Ok(expr) = parse_license(raw) {
-        collect_active_strings(&expr, use_flags, &mut out);
-    } else if parse_dep_expr(raw).is_err() {
-        out.extend(raw.split_whitespace().map(str::to_owned));
+/// Evaluates a PMS `RESTRICT` or `PROPERTIES` expression under `use_flags`.
+///
+/// Rejects `|| ( ... )` (`AnyOf`, forbidden in `RESTRICT` and `PROPERTIES` per
+/// PMS §8.2) and malformed expressions without falling back to whitespace
+/// splitting (which would leak tokens inside inactive USE conditionals).
+pub fn eval_token_expr(
+    raw: &str,
+    use_flags: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, StoreError> {
+    if raw.trim().is_empty() {
+        return Ok(BTreeSet::new());
     }
-    out
+    let expr = parse_license(raw).map_err(|e| StoreError::Parse {
+        what: "RESTRICT/PROPERTIES".to_owned(),
+        line: None,
+        reason: e.to_string(),
+    })?;
+    let mut out = BTreeSet::new();
+    collect_active_tokens(&expr, use_flags, &mut out)?;
+    Ok(out)
 }
 
-fn collect_active_strings(
+pub(super) fn eval_string_expr(raw: &str, use_flags: &BTreeSet<String>) -> BTreeSet<String> {
+    eval_token_expr(raw, use_flags).unwrap_or_default()
+}
+
+fn validate_no_any_of(expr: &DepExpr<String>) -> Result<(), StoreError> {
+    match expr {
+        DepExpr::Item(_) => Ok(()),
+        DepExpr::AnyOf(_) => Err(StoreError::Parse {
+            what: "RESTRICT/PROPERTIES".to_owned(),
+            line: None,
+            reason: "'||' (any-of) is not allowed in RESTRICT or PROPERTIES".to_owned(),
+        }),
+        DepExpr::AllOf(items) | DepExpr::UseCond { body: items, .. } => {
+            for e in items {
+                validate_no_any_of(e)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn collect_active_tokens(
     expr: &DepExpr<String>,
     use_flags: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
-) {
+) -> Result<(), StoreError> {
     match expr {
         DepExpr::Item(s) => {
             out.insert(s.clone());
+            Ok(())
         }
-        DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
+        DepExpr::AnyOf(_) => Err(StoreError::Parse {
+            what: "RESTRICT/PROPERTIES".to_owned(),
+            line: None,
+            reason: "'||' (any-of) is not allowed in RESTRICT or PROPERTIES".to_owned(),
+        }),
+        DepExpr::AllOf(items) => {
             for e in items {
-                collect_active_strings(e, use_flags, out);
+                collect_active_tokens(e, use_flags, out)?;
             }
+            Ok(())
         }
         DepExpr::UseCond {
             flag,
@@ -570,9 +703,14 @@ fn collect_active_strings(
         } => {
             if use_flags.contains(flag) != *negated {
                 for e in body {
-                    collect_active_strings(e, use_flags, out);
+                    collect_active_tokens(e, use_flags, out)?;
+                }
+            } else {
+                for e in body {
+                    validate_no_any_of(e)?;
                 }
             }
+            Ok(())
         }
     }
 }

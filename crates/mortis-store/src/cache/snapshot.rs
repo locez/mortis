@@ -472,15 +472,11 @@ pub(super) fn compute_fingerprint(
             .collect()
     };
 
-    let eclass_stamp = if repo.volatile == Some(true) {
-        let eclass_dir = repo.location.join("eclass");
-        fs::metadata(&eclass_dir)
-            .ok()
-            .filter(fs::Metadata::is_dir)
-            .map(|m| scan_dir_files_stamp(&eclass_dir, dir_stamp(&m)))
-    } else {
-        None
-    };
+    let eclass_dir = repo.location.join("eclass");
+    let eclass_stamp = fs::metadata(&eclass_dir)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .map(|m| scan_dir_files_stamp(&eclass_dir, dir_stamp(&m)));
 
     let metadata_dir = repo.location.join("metadata");
     let timestamp_chk =

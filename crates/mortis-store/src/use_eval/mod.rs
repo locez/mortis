@@ -9,18 +9,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mortis_pms::{Cpv, IuseEntry, Keyword, PackagePattern, Slot};
 
-use crate::cache::RepoPkg;
 use crate::config::{DEFAULT_USE_ORDER, INCREMENTALS, PortageConfig};
-use crate::packages::BinpkgEntry;
-use crate::vdb::VdbPkg;
 
-pub use rules::{collect_license_names, expand_colon_syntax};
+pub use rules::{collect_license_names, eval_token_expr, expand_colon_syntax};
 pub use visibility::KeywordStatus;
 
 use rules::{
     RepoUseTables, RuleTable, UseModifiers, append_repo_if_missing, apply_simple_incremental,
     apply_use_tokens, calc_profile_iuse_effective, eval_string_expr, insert_atom_rules,
-    insert_pair_rules, stack_atom_lists,
+    insert_pair_rules, stack_atom_lists, stack_env_maps,
 };
 
 /// Borrowed package view accepted by [`UseEvaluator`].
@@ -44,54 +41,6 @@ pub struct PkgMeta<'a> {
     pub properties: &'a str,
     /// Raw `LICENSE` string.
     pub license: &'a str,
-}
-
-impl<'a> From<&'a RepoPkg> for PkgMeta<'a> {
-    fn from(p: &'a RepoPkg) -> Self {
-        Self {
-            cpv: &p.cpv,
-            slot: &p.slot,
-            repo: Some(&p.repo),
-            eapi: &p.eapi,
-            keywords: &p.keywords,
-            iuse: &p.iuse,
-            restrict: &p.restrict,
-            properties: &p.properties,
-            license: &p.license,
-        }
-    }
-}
-
-impl<'a> From<&'a VdbPkg> for PkgMeta<'a> {
-    fn from(p: &'a VdbPkg) -> Self {
-        Self {
-            cpv: &p.cpv,
-            slot: &p.slot,
-            repo: (!p.repo.is_empty()).then_some(p.repo.as_str()),
-            eapi: &p.eapi,
-            keywords: &p.keywords,
-            iuse: &p.iuse,
-            restrict: &p.restrict,
-            properties: &p.properties,
-            license: &p.license,
-        }
-    }
-}
-
-impl<'a> From<&'a BinpkgEntry> for PkgMeta<'a> {
-    fn from(p: &'a BinpkgEntry) -> Self {
-        Self {
-            cpv: &p.cpv,
-            slot: &p.slot,
-            repo: (!p.repo.is_empty()).then_some(p.repo.as_str()),
-            eapi: &p.eapi,
-            keywords: &p.keywords,
-            iuse: &p.iuse,
-            restrict: &p.restrict,
-            properties: &p.properties,
-            license: &p.license,
-        }
-    }
 }
 
 /// Deterministic effective USE state for one package candidate.
@@ -130,6 +79,20 @@ pub struct LicenseMismatch {
     pub missing_licenses: Vec<String>,
 }
 
+/// Package `PROPERTIES` is not satisfied by `ACCEPT_PROPERTIES` / `package.properties`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertiesMismatch {
+    /// Unaccepted `PROPERTIES` tokens.
+    pub missing_properties: Vec<String>,
+}
+
+/// Package `RESTRICT` is not satisfied by `ACCEPT_RESTRICT` / `package.accept_restrict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestrictMismatch {
+    /// Unaccepted `RESTRICT` tokens.
+    pub missing_restrict: Vec<String>,
+}
+
 /// Package `REQUIRED_USE` failed under its effective USE flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequiredUseFailure {
@@ -141,6 +104,7 @@ pub struct RequiredUseFailure {
 /// applied interleaved inside the `"defaults"` layer of `USE_ORDER`.
 #[derive(Debug, Default)]
 struct ProfileDefaults {
+    allow_colon_syntax: bool,
     make_defaults_tokens: Vec<String>,
     use_stable: Vec<String>,
     package_use: RuleTable<Vec<String>>,
@@ -148,7 +112,7 @@ struct ProfileDefaults {
 }
 
 /// Pre-indexed evaluator for Portage USE flags, masks, keywords, licenses,
-/// `REQUIRED_USE`, and per-package `FEATURES`.
+/// `PROPERTIES`, `RESTRICT`, `REQUIRED_USE`, and per-package `FEATURES`.
 #[derive(Debug)]
 pub struct UseEvaluator {
     arch: Option<String>,
@@ -156,6 +120,7 @@ pub struct UseEvaluator {
     use_expand: Vec<String>,
     use_expand_unprefixed: Vec<String>,
     use_expand_hidden: Vec<String>,
+    use_expand_hidden_values: BTreeSet<String>,
     profile_iuse_effective: BTreeSet<String>,
     profile_defaults: Vec<ProfileDefaults>,
     make_conf: BTreeMap<String, String>,
@@ -167,6 +132,8 @@ pub struct UseEvaluator {
     global_accept_keywords: Vec<String>,
     env_accept_keywords: Vec<String>,
     global_accept_license: Vec<String>,
+    global_accept_properties: Vec<String>,
+    global_accept_restrict: Vec<String>,
     license_groups: BTreeMap<String, Vec<String>>,
     repo_masters: HashMap<String, Vec<String>>,
     repo_tables: HashMap<String, RepoUseTables>,
@@ -178,6 +145,8 @@ pub struct UseEvaluator {
     user_package_use: RuleTable<Vec<String>>,
     user_package_keywords: RuleTable<Vec<String>>,
     package_license: RuleTable<Vec<String>>,
+    package_properties: RuleTable<Vec<String>>,
+    package_accept_restrict: RuleTable<Vec<String>>,
     user_package_env: RuleTable<Vec<String>>,
     env_files: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -209,6 +178,25 @@ impl UseEvaluator {
         let use_expand = split_var("USE_EXPAND");
         let use_expand_unprefixed = split_var("USE_EXPAND_UNPREFIXED");
         let use_expand_hidden = split_var("USE_EXPAND_HIDDEN");
+        let mut use_expand_hidden_values = BTreeSet::new();
+        for var in &use_expand_hidden {
+            let unprefixed = use_expand_unprefixed.iter().any(|u| u == var);
+            let prefix = format!("{}_", var.to_ascii_lowercase());
+            for tok in split_var(&format!("USE_EXPAND_VALUES_{var}"))
+                .into_iter()
+                .chain(split_var(var))
+            {
+                let clean = tok.trim_start_matches(['-', '+']);
+                if clean.is_empty() || clean == "*" {
+                    continue;
+                }
+                if unprefixed {
+                    use_expand_hidden_values.insert(clean.to_owned());
+                } else {
+                    use_expand_hidden_values.insert(format!("{prefix}{clean}"));
+                }
+            }
+        }
         let profile_iuse_effective = calc_profile_iuse_effective(config);
 
         let repo_masters: HashMap<String, Vec<String>> = config
@@ -336,6 +324,8 @@ impl UseEvaluator {
 
         for node in &config.profiles {
             let mut mods = UseModifiers::default();
+            mods.mask.allow_colon_syntax = node.user_config;
+            mods.force.allow_colon_syntax = node.user_config;
             mods.mask.extend_from(
                 &node.use_mask,
                 &node.package_use_mask,
@@ -357,7 +347,10 @@ impl UseEvaluator {
             // Per Portage `config.py:2822-2860`, translate `make.defaults`
             // `USE_EXPAND_UNPREFIXED`, `USE_EXPAND`, and `USE` into incremental
             // USE tokens (never a non-incremental `USE_EXPAND` wipe).
-            let mut pd = ProfileDefaults::default();
+            let mut pd = ProfileDefaults {
+                allow_colon_syntax: node.user_config,
+                ..Default::default()
+            };
             for k in &use_expand_unprefixed {
                 if let Some(v) = node.make_defaults.get(k) {
                     pd.make_defaults_tokens
@@ -428,6 +421,24 @@ impl UseEvaluator {
                 package_license.push(pat, vals.clone());
             }
         }
+        let mut package_properties = RuleTable::default();
+        let mut conf_global_properties = Vec::new();
+        for (raw, vals) in &config.user_package_properties {
+            if raw.trim() == "*/*" {
+                conf_global_properties.extend(vals.iter().cloned());
+            } else if let Ok(pat) = raw.parse::<PackagePattern>() {
+                package_properties.push(pat, vals.clone());
+            }
+        }
+        let mut package_accept_restrict = RuleTable::default();
+        let mut conf_global_restrict = Vec::new();
+        for (raw, vals) in &config.user_package_accept_restrict {
+            if raw.trim() == "*/*" {
+                conf_global_restrict.extend(vals.iter().cloned());
+            } else if let Ok(pat) = raw.parse::<PackagePattern>() {
+                package_accept_restrict.push(pat, vals.clone());
+            }
+        }
         let mut user_package_env = RuleTable::default();
         insert_pair_rules(&mut user_package_env, &config.user_package_env);
 
@@ -438,19 +449,25 @@ impl UseEvaluator {
             .get("ACCEPT_KEYWORDS")
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
-        let mut global_accept_license: Vec<String> = config
-            .var("ACCEPT_LICENSE")
-            .unwrap_or("* -@EULA")
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if !conf_global_license.is_empty() {
-            global_accept_license.extend(conf_global_license);
-            // `env` layer overrides `conf` layer (including `*/*` from `package.license`).
-            if let Some(env_lic) = config.env_overrides.get("ACCEPT_LICENSE") {
-                global_accept_license.extend(env_lic.split_whitespace().map(str::to_owned));
+        let build_accept = |key: &str, default: &str, conf_global: Vec<String>| -> Vec<String> {
+            let mut out: Vec<String> = config
+                .var(key)
+                .unwrap_or(default)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            if !conf_global.is_empty() {
+                out.extend(conf_global);
+                if let Some(env_val) = config.env_overrides.get(key) {
+                    out.extend(env_val.split_whitespace().map(str::to_owned));
+                }
             }
-        }
+            out
+        };
+        let global_accept_license = build_accept("ACCEPT_LICENSE", "* -@EULA", conf_global_license);
+        let global_accept_properties =
+            build_accept("ACCEPT_PROPERTIES", "*", conf_global_properties);
+        let global_accept_restrict = build_accept("ACCEPT_RESTRICT", "*", conf_global_restrict);
 
         Self {
             arch,
@@ -458,6 +475,7 @@ impl UseEvaluator {
             use_expand,
             use_expand_unprefixed,
             use_expand_hidden,
+            use_expand_hidden_values,
             profile_iuse_effective,
             profile_defaults,
             make_conf: config.make_conf.clone(),
@@ -469,6 +487,8 @@ impl UseEvaluator {
             global_accept_keywords,
             env_accept_keywords,
             global_accept_license,
+            global_accept_properties,
+            global_accept_restrict,
             license_groups: config.license_groups.clone(),
             repo_masters,
             repo_tables,
@@ -480,6 +500,8 @@ impl UseEvaluator {
             user_package_use,
             user_package_keywords,
             package_license,
+            package_properties,
+            package_accept_restrict,
             user_package_env,
             env_files: config.env_files.clone(),
         }
@@ -517,12 +539,21 @@ impl UseEvaluator {
 
         let mut iuse_effective = explicit_iuse.clone();
         let eapi_num = pkg.eapi.parse::<u32>().unwrap_or(0);
+        let hidden_prefixes: Vec<String> = if eapi_num < 5 {
+            self.use_expand_hidden
+                .iter()
+                .map(|v| format!("{}_", v.to_ascii_lowercase()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if eapi_num >= 5 {
             iuse_effective.extend(self.profile_iuse_effective.iter().cloned());
         } else {
             if let Some(arch) = &self.arch {
                 iuse_effective.insert(arch.clone());
             }
+            iuse_effective.extend(self.use_expand_hidden_values.iter().cloned());
             iuse_effective.extend(forced_raw.iter().cloned());
             iuse_effective.extend(masked_raw.iter().cloned());
             iuse_effective.insert("build".to_owned());
@@ -537,6 +568,16 @@ impl UseEvaluator {
             &iuse_effective,
             false,
         );
+        if !hidden_prefixes.is_empty() {
+            // Ensure any EAPI < 5 hidden USE_EXPAND flag enabled via profile/conf/env
+            // is also present in `iuse_effective` so `enabled ⊆ iuse_effective` holds
+            // and `RESTRICT="kernel_linux? ( test )"` evaluates accurately.
+            for f in &flags {
+                if hidden_prefixes.iter().any(|p| f.starts_with(p)) {
+                    iuse_effective.insert(f.clone());
+                }
+            }
+        }
 
         // Portage `config.py:2126-2156`: evaluate `RESTRICT`/`PROPERTIES` against
         // the full first-pass USE set; when `FEATURES=test` and `RESTRICT` disables
@@ -568,21 +609,18 @@ impl UseEvaluator {
         }
         flags.retain(|f| !masked_raw.contains(f));
 
-        let hidden_prefixes: Vec<String> = if eapi_num < 5 {
-            self.use_expand_hidden
-                .iter()
-                .map(|v| format!("{}_", v.to_ascii_lowercase()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let in_iuse = |f: &str| {
-            iuse_effective.contains(f) || hidden_prefixes.iter().any(|p| f.starts_with(p))
-        };
-
-        let enabled: BTreeSet<String> = flags.into_iter().filter(|f| in_iuse(f)).collect();
-        let forced: BTreeSet<String> = forced_raw.into_iter().filter(|f| in_iuse(f)).collect();
-        let masked: BTreeSet<String> = masked_raw.into_iter().filter(|f| in_iuse(f)).collect();
+        let enabled: BTreeSet<String> = flags
+            .into_iter()
+            .filter(|f| iuse_effective.contains(f))
+            .collect();
+        let forced: BTreeSet<String> = forced_raw
+            .into_iter()
+            .filter(|f| iuse_effective.contains(f))
+            .collect();
+        let masked: BTreeSet<String> = masked_raw
+            .into_iter()
+            .filter(|f| iuse_effective.contains(f))
+            .collect();
         EffectiveUse {
             enabled,
             iuse: explicit_iuse,
@@ -617,11 +655,12 @@ impl UseEvaluator {
                             extra_use.extend(rt.use_stable.iter().cloned());
                         }
                         for tokens in rt.package_use.matches(pkg) {
-                            extra_use.extend(expand_colon_syntax(tokens));
+                            extra_use.extend(tokens.iter().filter(|t| !t.ends_with(':')).cloned());
                         }
                         if stable && !rt.package_use_stable.is_empty() {
                             for tokens in rt.package_use_stable.matches(pkg) {
-                                extra_use.extend(expand_colon_syntax(tokens));
+                                extra_use
+                                    .extend(tokens.iter().filter(|t| !t.ends_with(':')).cloned());
                             }
                         }
                         if !extra_use.is_empty() {
@@ -682,22 +721,30 @@ impl UseEvaluator {
                         if stable && !prof.use_stable.is_empty() {
                             apply_use_tokens(&mut flags, &prof.use_stable, iuse_effective);
                         }
-                        if !prof.package_use.is_empty() {
-                            for tokens in prof.package_use.matches(pkg) {
+                        let apply_prof_pkg = |flags: &mut BTreeSet<String>, tokens: &[String]| {
+                            if prof.allow_colon_syntax {
                                 apply_use_tokens(
-                                    &mut flags,
+                                    flags,
                                     &expand_colon_syntax(tokens),
                                     iuse_effective,
                                 );
+                            } else {
+                                let plain: Vec<String> = tokens
+                                    .iter()
+                                    .filter(|t| !t.ends_with(':'))
+                                    .cloned()
+                                    .collect();
+                                apply_use_tokens(flags, &plain, iuse_effective);
+                            }
+                        };
+                        if !prof.package_use.is_empty() {
+                            for tokens in prof.package_use.matches(pkg) {
+                                apply_prof_pkg(&mut flags, tokens);
                             }
                         }
                         if stable && !prof.package_use_stable.is_empty() {
                             for tokens in prof.package_use_stable.matches(pkg) {
-                                apply_use_tokens(
-                                    &mut flags,
-                                    &expand_colon_syntax(tokens),
-                                    iuse_effective,
-                                );
+                                apply_prof_pkg(&mut flags, tokens);
                             }
                         }
                     }
@@ -898,24 +945,4 @@ impl UseEvaluator {
     pub fn non_shadowed_license_atom(&self, pkg: &PkgMeta<'_>, base_atom: String) -> String {
         self.package_license.non_shadowed_atom(pkg, base_atom)
     }
-}
-
-fn stack_env_maps(maps: &[&BTreeMap<String, String>]) -> BTreeMap<String, String> {
-    let mut stacked = BTreeMap::new();
-    for map in maps {
-        for (k, v) in *map {
-            if INCREMENTALS.contains(&k.as_str()) {
-                stacked
-                    .entry(k.clone())
-                    .and_modify(|cur: &mut String| {
-                        cur.push(' ');
-                        cur.push_str(v);
-                    })
-                    .or_insert_with(|| v.clone());
-            } else {
-                stacked.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    stacked
 }
