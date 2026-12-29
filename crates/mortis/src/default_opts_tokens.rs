@@ -34,7 +34,7 @@ pub(crate) struct ExplicitFlags {
     pub(crate) oneshot: bool,
     /// `-n` / `--noreplace`
     pub(crate) noreplace: bool,
-    /// `--changed-slot`
+    /// `--changed-slot[=y|n]`
     pub(crate) changed_slot: bool,
     /// `--with-bdeps`
     pub(crate) with_bdeps: bool,

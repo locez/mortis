@@ -116,7 +116,7 @@ pub(crate) fn parse_solver_tokens(
                 explicit.noreplace = true;
             }
             Long("changed-slot") => {
-                req.changed_slot = true;
+                req.changed_slot = opt_yes_no(&mut parser, "changed-slot")?;
                 explicit.changed_slot = true;
             }
             Long("changed-deps") => {

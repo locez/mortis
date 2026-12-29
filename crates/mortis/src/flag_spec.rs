@@ -600,7 +600,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         Adv,
         "Skip already-installed targets",
     ),
-    bare(
+    opt_yn(
         None,
         "changed-slot",
         SOLVER,
