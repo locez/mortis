@@ -4,8 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 
@@ -17,22 +16,19 @@ use super::proc::{
 };
 use super::resolve_openpgp_key_path;
 
-/// Maximum bytes read from `.git/config` when scanning custom `[filter "..."]`
-/// sections to neutralize via `-c` overrides.
-const MAX_GIT_CONFIG_SCAN_BYTES: u64 = 256 * 1024;
-
 /// Security-critical Git `-c` config overrides pinned on every git command so
 /// an untrusted repository's `.git/config` can never execute arbitrary
-/// commands (via `gpg.program`, `core.fsmonitor`, hooks, SSH/proxy/askpass,
+/// commands (via `gpg.program`, `core.fsmonitor`, hooks, pager, SSH/proxy/askpass,
 /// credential helpers, `ext::` transport, or LFS filter drivers), corrupt line
 /// endings (`core.autocrlf`), recurse into submodules, plant templates, or
 /// bypass OpenPGP signature verification.
-pub(crate) const GIT_SECURITY_CONFIG: [(&str, &str); 18] = [
+pub(crate) const GIT_SECURITY_CONFIG: [(&str, &str); 19] = [
     ("gpg.format", "openpgp"),
     ("gpg.program", "gpg"),
     ("gpg.openpgp.program", "gpg"),
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
+    ("core.pager", ""),
     ("core.sshCommand", "false"),
     ("core.gitProxy", ""),
     ("core.askPass", ""),
@@ -47,6 +43,26 @@ pub(crate) const GIT_SECURITY_CONFIG: [(&str, &str); 18] = [
     ("filter.lfs.process", ""),
     ("filter.lfs.required", "false"),
 ];
+
+/// Hardened `gpg.conf` written into the ephemeral `GNUPGHOME` for
+/// `git verify-commit`: enforces non-interactive batch mode, forbids network
+/// key retrieval, trusts only the pinned keyring, and rejects weak digest
+/// algorithms (`MD5`, `SHA1`, `RIPEMD160`).
+pub(crate) const EPHEMERAL_GPG_CONF: &str = "\
+batch\n\
+no-tty\n\
+trust-model always\n\
+auto-key-locate local\n\
+no-auto-key-retrieve\n\
+weak-digest MD5\n\
+weak-digest SHA1\n\
+weak-digest RIPEMD160\n";
+
+/// Returns `true` when `oid` is a valid 40-char (SHA-1) or 64-char (SHA-256)
+/// hexadecimal Git commit object ID.
+pub(crate) fn is_valid_commit_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 /// Rejects git positional operands (`remote`, `remote_ref`, `upstream`, `uri`)
 /// that are empty, begin with `-` (option injection such as `--upload-pack=`),
@@ -151,68 +167,98 @@ pub(super) fn ensure_safe_root_git_repo(
     Ok(())
 }
 
-/// Scans `<location>/.git/config` (regular non-symlink file, bounded read) for
-/// custom `[filter "<driver>"]` sections and appends `-c` pins neutralizing
-/// their `smudge`/`clean`/`process`/`required` keys.
-fn push_repo_filter_disable_flags(location: &Path, args: &mut Vec<OsString>) {
-    let cfg_path = location.join(".git/config");
-    let Ok(meta) = fs::symlink_metadata(&cfg_path) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return;
+/// Parses NUL-delimited keys from
+/// `git config --local --includes --null --name-only --get-regexp '^filter\.'`
+/// into deduplicated custom filter driver names (excluding `"lfs"`, which is
+/// already pinned in [`GIT_SECURITY_CONFIG`]).
+///
+/// Fails closed if the NUL-delimited stream is truncated/unterminated or if
+/// any driver name is empty, non-UTF-8 (lossy `\u{FFFD}`), or contains
+/// `=` / `\0` / `\n` / `\r`.
+pub(crate) fn parse_git_filter_drivers(raw: &str) -> Result<Vec<String>, String> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
     }
-    let Ok(file) = File::open(&cfg_path) else {
-        return;
-    };
-    let mut raw = Vec::new();
-    if file
-        .take(MAX_GIT_CONFIG_SCAN_BYTES)
-        .read_to_end(&mut raw)
-        .is_err()
-    {
-        return;
+    if !raw.ends_with('\0') {
+        return Err("unterminated or truncated git filter config output".to_owned());
     }
-    let text = String::from_utf8_lossy(&raw);
     let mut drivers = BTreeSet::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.split(']').next()) else {
+    for key in raw[..raw.len() - 1].split('\0') {
+        let Some(rest) = key.strip_prefix("filter.") else {
             continue;
         };
-        let mut parts = inner.trim().splitn(2, char::is_whitespace);
-        let Some(section) = parts.next() else {
+        let Some((driver, _subkey)) = rest.rsplit_once('.') else {
             continue;
         };
-        if !section.eq_ignore_ascii_case("filter") {
-            continue;
-        }
-        let Some(rest) = parts.next().map(str::trim) else {
-            continue;
-        };
-        let driver = rest
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(rest);
-        if !driver.is_empty()
-            && !driver.eq_ignore_ascii_case("lfs")
-            && !driver
+        if driver.is_empty()
+            || driver.contains('\u{FFFD}')
+            || driver
                 .bytes()
                 .any(|b| matches!(b, 0 | b'\n' | b'\r' | b'='))
         {
+            return Err(format!(
+                "refusing unsafe git filter driver name in repository config: {driver:?}"
+            ));
+        }
+        if driver != "lfs" {
             drivers.insert(driver.to_owned());
         }
     }
-    for driver in drivers {
-        for (subkey, val) in [
-            ("smudge", ""),
-            ("clean", ""),
-            ("process", ""),
-            ("required", "false"),
-        ] {
-            args.push(OsString::from("-c"));
-            args.push(OsString::from(format!("filter.{driver}.{subkey}={val}")));
-        }
+    Ok(drivers.into_iter().collect())
+}
+
+/// Discovers all custom `filter.<driver>.*` drivers configured in `location`'s
+/// local Git config (including `[include]` / `[includeIf]`) by invoking Git's
+/// own parser once under `sync_user` with security pins and isolated
+/// global/system config.
+pub(crate) async fn discover_repo_filter_drivers(
+    location: &Path,
+    ctx: &SyncCtx,
+    sync_user: Option<&SyncUserSpec>,
+) -> Result<Vec<String>, String> {
+    ensure_safe_root_git_repo(location, sync_user)?;
+    let include_safe_dir = should_pass_safe_directory(
+        effective_git_exec_uid(sync_user),
+        verified_repo_owner_uid(location),
+    );
+    let mut args = vec![OsString::from("--no-pager")];
+    args.extend(build_git_repo_prefix(location, include_safe_dir, &[]));
+    args.extend(
+        [
+            "config",
+            "--local",
+            "--includes",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            "^filter\\.",
+        ]
+        .into_iter()
+        .map(OsString::from),
+    );
+    let mut envs = repo_git_envs(location);
+    envs.push(("GIT_CONFIG_GLOBAL", OsString::from("/dev/null")));
+    envs.push(("GIT_CONFIG_NOSYSTEM", OsString::from("1")));
+
+    let out = ctx
+        .run_command("git", &args, &envs, sync_user, ToolEnv::Git)
+        .await
+        .map_err(|e| {
+            format!(
+                "git filter config inspection failed: {}",
+                e.format_message()
+            )
+        })?;
+    if out.cancelled {
+        return Err("cancelled".to_owned());
+    }
+    match out.status_code {
+        Some(0) => parse_git_filter_drivers(&out.stdout),
+        Some(1) => Ok(Vec::new()),
+        code => Err(format!(
+            "failed to inspect repository git filter config (exit {code:?}): {}",
+            out.concise_error()
+        )),
     }
 }
 
@@ -238,13 +284,33 @@ fn git_safe_dir_config(location: &Path) -> OsString {
 }
 
 /// Builds the hardened top-level `git` prefix (`-c` security pins, custom
-/// repo filter neutralization, optional ownership-validated
-/// `-c safe.directory=<loc>`, and `-C <loc>`).
-pub(crate) fn build_git_repo_prefix(location: &Path, include_safe_dir: bool) -> Vec<OsString> {
-    let mut args =
-        Vec::with_capacity(GIT_SECURITY_CONFIG.len() * 2 + if include_safe_dir { 4 } else { 2 });
+/// repo filter neutralization for `filter_drivers`, optional
+/// ownership-validated `-c safe.directory=<loc>`, and `-C <loc>`).
+pub(crate) fn build_git_repo_prefix(
+    location: &Path,
+    include_safe_dir: bool,
+    filter_drivers: &[String],
+) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(
+        GIT_SECURITY_CONFIG.len() * 2
+            + filter_drivers.len() * 8
+            + if include_safe_dir { 4 } else { 2 },
+    );
     push_git_security_flags(&mut args);
-    push_repo_filter_disable_flags(location, &mut args);
+    for driver in filter_drivers {
+        if driver.is_empty() || driver == "lfs" {
+            continue;
+        }
+        for (subkey, val) in [
+            ("smudge", ""),
+            ("clean", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            args.push(OsString::from("-c"));
+            args.push(OsString::from(format!("filter.{driver}.{subkey}={val}")));
+        }
+    }
     if include_safe_dir {
         args.push(OsString::from("-c"));
         args.push(git_safe_dir_config(location));
@@ -254,12 +320,20 @@ pub(crate) fn build_git_repo_prefix(location: &Path, include_safe_dir: bool) -> 
     args
 }
 
-pub(super) fn git_repo_prefix(location: &Path, sync_user: Option<&SyncUserSpec>) -> Vec<OsString> {
+pub(super) fn git_repo_prefix_for(
+    location: &Path,
+    sync_user: Option<&SyncUserSpec>,
+    filter_drivers: &[String],
+) -> Vec<OsString> {
     let include_safe_dir = should_pass_safe_directory(
         effective_git_exec_uid(sync_user),
         verified_repo_owner_uid(location),
     );
-    build_git_repo_prefix(location, include_safe_dir)
+    build_git_repo_prefix(location, include_safe_dir, filter_drivers)
+}
+
+pub(super) fn git_repo_prefix(location: &Path, sync_user: Option<&SyncUserSpec>) -> Vec<OsString> {
+    git_repo_prefix_for(location, sync_user, &[])
 }
 
 pub(super) fn repo_git_envs(location: &Path) -> Vec<(&'static str, OsString)> {
@@ -274,47 +348,81 @@ pub(super) fn repo_git_envs(location: &Path) -> Vec<(&'static str, OsString)> {
 }
 
 /// Builds hardened arguments for `git verify-commit -- <target_ref>` with all
-/// security config flags pinned (pure & testable).
+/// security config flags and custom filter overrides pinned (pure & testable).
 pub(crate) fn build_git_verify_commit_args(
     location: &Path,
     target_ref: &str,
     include_safe_dir: bool,
+    filter_drivers: &[String],
 ) -> Vec<OsString> {
-    let mut args = build_git_repo_prefix(location, include_safe_dir);
+    let mut args = build_git_repo_prefix(location, include_safe_dir, filter_drivers);
     args.push("verify-commit".into());
     args.push("--".into());
     args.push(target_ref.into());
     args
 }
 
-/// Verifies the OpenPGP commit signature of `target_ref` in `repo_dir` using
-/// a fail-closed pinned OpenPGP key file imported into an atomic `0o700`
-/// ephemeral `GNUPGHOME`, running both `gpg` and `git verify-commit` under
-/// dropped privileges (`sync_user` / repo owner / `portage`) with all
-/// security-critical Git config flags pinned.
+/// Resolves `target_ref` in `repo_dir` to its exact 40- or 64-hex commit OID,
+/// verifies its OpenPGP commit signature using a fail-closed pinned OpenPGP
+/// key file imported into an atomic `0o700` ephemeral `GNUPGHOME` (rejecting
+/// weak digests), and returns the verified commit OID so callers can pin
+/// subsequent `reset`/`merge`/`checkout` operations against ref TOCTOU.
 pub(super) async fn verify_commit_signature(
     repo: &RepoConfig,
     repo_dir: &Path,
     target_ref: &str,
+    filter_drivers: &[String],
     ctx: &SyncCtx,
     sync_user: Option<&SyncUserSpec>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     validate_git_operand("verify-commit ref", target_ref)?;
     let key = resolve_openpgp_key_path(repo)?;
     let verify_user = resolve_verify_sync_user(repo_dir, sync_user);
     ensure_safe_root_git_repo(repo_dir, verify_user.as_ref())?;
 
+    let include_safe_dir = should_pass_safe_directory(
+        effective_git_exec_uid(verify_user.as_ref()),
+        verified_repo_owner_uid(repo_dir),
+    );
+    let mut rev_args = build_git_repo_prefix(repo_dir, include_safe_dir, filter_drivers);
+    rev_args.extend([
+        OsString::from("rev-parse"),
+        OsString::from("--verify"),
+        OsString::from("--end-of-options"),
+        OsString::from(format!("{target_ref}^{{commit}}")),
+    ]);
+    let rev_envs = repo_git_envs(repo_dir);
+    let rev_out = ctx
+        .run_command(
+            "git",
+            &rev_args,
+            &rev_envs,
+            verify_user.as_ref(),
+            ToolEnv::Git,
+        )
+        .await
+        .map_err(|e| format!("git rev-parse failed: {}", e.format_message()))?;
+    if rev_out.cancelled {
+        return Err("cancelled".to_owned());
+    }
+    if !rev_out.success {
+        return Err(format!(
+            "failed to resolve commit OID for '{target_ref}': {}",
+            rev_out.concise_error()
+        ));
+    }
+    let oid = rev_out.stdout.trim().to_owned();
+    if !is_valid_commit_oid(&oid) {
+        return Err(format!(
+            "invalid commit OID resolved for '{target_ref}': '{oid}'"
+        ));
+    }
+
     let gnupg_dir = TempDirGuard::create_for_user("sync-gnupg", verify_user.as_ref())
         .map_err(|e| format!("failed to create temporary GNUPGHOME for verification: {e}"))?;
     let gpg_conf = gnupg_dir.path().join("gpg.conf");
-    // Ephemeral keyring contains only the pinned OpenPGP key file; enforce
-    // non-interactive batch mode, forbid network key retrieval, and trust the
-    // pinned keyring regardless of host `~/.gitconfig` `gpg.minTrustLevel`.
-    fs::write(
-        &gpg_conf,
-        "batch\nno-tty\ntrust-model always\nauto-key-locate local\nno-auto-key-retrieve\n",
-    )
-    .map_err(|e| format!("failed to write temporary gpg.conf: {e}"))?;
+    fs::write(&gpg_conf, EPHEMERAL_GPG_CONF)
+        .map_err(|e| format!("failed to write temporary gpg.conf: {e}"))?;
     let _ = fs::set_permissions(&gpg_conf, fs::Permissions::from_mode(0o600));
     if let Some(ref user) = verify_user
         && is_effective_root()
@@ -366,11 +474,8 @@ pub(super) async fn verify_commit_signature(
         ));
     }
 
-    let include_safe_dir = should_pass_safe_directory(
-        effective_git_exec_uid(verify_user.as_ref()),
-        verified_repo_owner_uid(repo_dir),
-    );
-    let verify_args = build_git_verify_commit_args(repo_dir, target_ref, include_safe_dir);
+    let verify_args =
+        build_git_verify_commit_args(repo_dir, &oid, include_safe_dir, filter_drivers);
     let mut envs = repo_git_envs(repo_dir);
     envs.push(("GNUPGHOME", homedir));
 
@@ -389,9 +494,9 @@ pub(super) async fn verify_commit_signature(
     }
     if !verify_out.success {
         return Err(format!(
-            "commit signature verification failed for '{target_ref}': {}",
+            "commit signature verification failed for '{target_ref}' ({oid}): {}",
             verify_out.concise_error()
         ));
     }
-    Ok(())
+    Ok(oid)
 }

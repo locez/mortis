@@ -200,19 +200,19 @@ fn git_verify_commit_pins_security_flags_and_blocks_repo_config_rce_and_bypass()
     }
 }
 
-#[test]
-fn signed_fresh_git_clone_stages_verifies_checks_out_and_renames_cleanly() {
-    let fx = SyncFixture::new("git-signed-ok");
-    let Some(key_file) = generate_throwaway_openpgp_key(&fx, "trusted-key.asc") else {
-        return;
-    };
-    let gnupg = fx.path("gpg-gen");
-    let (uri, _, work) = fx.init_bare_git_repo("signedok");
-    fs::write(work.join("signed-marker.txt"), "verified-content\n").unwrap();
-    run_git_ok(&work, &["add", "signed-marker.txt"]);
-    let sign_out = Command::new("git")
+fn sign_git_commit(
+    work: &Path,
+    gnupg: &Path,
+    file: &str,
+    content: &str,
+    msg: &str,
+    gpg_program: &str,
+) -> std::process::Output {
+    fs::write(work.join(file), content).unwrap();
+    run_git_ok(work, &["add", file]);
+    Command::new("git")
         .arg("-C")
-        .arg(&work)
+        .arg(work)
         .args([
             "-c",
             "user.name=Mortis Sync Test",
@@ -223,16 +223,34 @@ fn signed_fresh_git_clone_stages_verifies_checks_out_and_renames_cleanly() {
             "-c",
             "gpg.format=openpgp",
             "-c",
-            "gpg.program=gpg",
+            &format!("gpg.program={gpg_program}"),
             "commit",
             "-S",
             "-m",
-            "signed commit",
+            msg,
         ])
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GNUPGHOME", &gnupg)
+        .env("GNUPGHOME", gnupg)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn signed_fresh_git_clone_stages_verifies_checks_out_and_renames_cleanly() {
+    let fx = SyncFixture::new("git-signed-ok");
+    let Some(key_file) = generate_throwaway_openpgp_key(&fx, "trusted-key.asc") else {
+        return;
+    };
+    let gnupg = fx.path("gpg-gen");
+    let (uri, _, work) = fx.init_bare_git_repo("signedok");
+    let sign_out = sign_git_commit(
+        &work,
+        &gnupg,
+        "signed-marker.txt",
+        "verified-content\n",
+        "signed commit",
+        "gpg",
+    );
     assert!(
         sign_out.status.success(),
         "git commit -S failed: {}",
@@ -241,12 +259,14 @@ fn signed_fresh_git_clone_stages_verifies_checks_out_and_renames_cleanly() {
     run_git_ok(&work, &["push", "origin", "HEAD:refs/heads/main"]);
 
     let loc = fx.path("repos/signedok");
+    let spy_log = fx.path("signed-spy.log");
+    let spy_path = install_git_spy(&fx, &spy_log);
     fx.write_repos_conf(
         "signedok.conf",
         &format!(
             "[DEFAULT]\nmain-repo = signedok\n\n\
              [signedok]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\n\
-             sync-git-verify-commit-signature = yes\n\
+             volatile = no\nsync-git-verify-commit-signature = yes\n\
              sync-openpgp-key-path = {}\n",
             loc.display(),
             key_file.display(),
@@ -254,7 +274,7 @@ fn signed_fresh_git_clone_stages_verifies_checks_out_and_renames_cleanly() {
     );
 
     let SyncRunOutcome::Completed { report, .. } =
-        execute_sync(&fx.sync_opts(), false, None).unwrap()
+        execute_sync(&fx.sync_opts(), false, Some(spy_path.clone())).unwrap()
     else {
         panic!("expected Completed");
     };
@@ -265,6 +285,91 @@ fn signed_fresh_git_clone_stages_verifies_checks_out_and_renames_cleanly() {
         "verified-content\n",
         "post-verify checkout must populate the working tree cleanly"
     );
+    // N-06: fresh signed clone keeps branch attached (not detached HEAD) and
+    // passes the exact verified commit OID to `verify-commit` and `reset --hard`.
+    let cloned_oid = run_git_stdout(&loc, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        run_git_stdout(&loc, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    let spy1 = fs::read_to_string(&spy_log).unwrap();
+    assert!(
+        spy1.contains(&format!("verify-commit -- {cloned_oid}")),
+        "verify-commit must target pinned commit OID {cloned_oid}:\n{spy1}"
+    );
+    assert!(
+        spy1.contains(&format!("reset --hard {cloned_oid}")),
+        "post-verify checkout must pin verified OID {cloned_oid}:\n{spy1}"
+    );
+
+    // Push a second signed commit and verify incremental update also pins the
+    // exact verified OID into `verify-commit -- <oid>` and `reset --hard <oid>`.
+    let sign2 = sign_git_commit(
+        &work,
+        &gnupg,
+        "signed-marker.txt",
+        "verified-v2\n",
+        "signed commit 2",
+        "gpg",
+    );
+    assert!(sign2.status.success());
+    run_git_ok(&work, &["push", "origin", "HEAD:refs/heads/main"]);
+    let expected_v2_oid = run_git_stdout(&work, &["rev-parse", "HEAD"]);
+    let _ = fs::remove_file(&spy_log);
+
+    let SyncRunOutcome::Completed { report: r2, .. } =
+        execute_sync(&fx.sync_opts(), false, Some(spy_path)).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(r2.is_success(), "{r2:?}");
+    assert_eq!(
+        fs::read_to_string(loc.join("signed-marker.txt")).unwrap(),
+        "verified-v2\n"
+    );
+    let spy2 = fs::read_to_string(&spy_log).unwrap();
+    assert!(
+        spy2.contains(&format!("verify-commit -- {expected_v2_oid}")),
+        "incremental verify-commit must target pinned OID {expected_v2_oid}:\n{spy2}"
+    );
+    assert!(
+        spy2.contains(&format!("reset --hard {expected_v2_oid}")),
+        "incremental reset must pin verified OID {expected_v2_oid}:\n{spy2}"
+    );
+
+    // N-06: SHA-1 signed commit must be rejected by `weak-digest SHA1` in gpg.conf.
+    let sha1_wrapper = fx.write_script(
+        "gpg-sha1.sh",
+        "#!/bin/sh\nexec gpg --digest-algo SHA1 \"$@\"\n",
+        true,
+    );
+    let sign_sha1 = sign_git_commit(
+        &work,
+        &gnupg,
+        "signed-marker.txt",
+        "weak-sha1\n",
+        "weak sha1 commit",
+        sha1_wrapper.to_str().unwrap(),
+    );
+    if sign_sha1.status.success() {
+        run_git_ok(&work, &["push", "origin", "HEAD:refs/heads/main"]);
+        let SyncRunOutcome::Completed { report: r_sha1, .. } =
+            execute_sync(&fx.sync_opts(), false, None).unwrap()
+        else {
+            panic!("expected Completed");
+        };
+        assert_eq!(
+            r_sha1.repos[0].status,
+            RepoSyncStatus::Failed,
+            "SHA-1 signed commit must be rejected by weak-digest SHA1: {r_sha1:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(loc.join("signed-marker.txt")).unwrap(),
+            "verified-v2\n",
+            "rejected weak-digest commit must not mutate working tree"
+        );
+    }
+
     let entries: Vec<_> = fs::read_dir(fx.path("repos"))
         .unwrap()
         .flatten()

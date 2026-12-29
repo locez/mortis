@@ -209,7 +209,7 @@ fn e2_13_engine_honors_resume_min_size_and_checksum_filter_with_strong_floor() {
             Restrict::default(),
         );
         let temp_path = dir.distdir().join("small.tar.__download__");
-        fs::write(&temp_path, &payload[..1000]).unwrap();
+        common::write_partial(&temp_path, &payload[..1000]);
         let m = manifest(&dir, vec![], vec![d], vec![]);
         let report = Engine::new(
             HttpTransport::new().with_proxy(ProxyConfig::default()),

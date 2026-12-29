@@ -25,7 +25,7 @@ use super::resolve_openpgp_key_path;
 
 /// Portage-compatible base flags passed to direct `rsync` invocations
 /// (`--delete` is added separately only when `volatile != Some(true)`).
-const RSYNC_BASE_OPTS: [&str; 11] = [
+const RSYNC_BASE_OPTS: [&str; 12] = [
     "--recursive",
     "--links",
     "--safe-links",
@@ -37,6 +37,7 @@ const RSYNC_BASE_OPTS: [&str; 11] = [
     "--whole-file",
     "--stats",
     "--timeout=180",
+    "--chmod=ug-s",
 ];
 
 /// Portage default rsync excludes protecting local distfiles, overlays, and
@@ -208,6 +209,9 @@ pub(crate) fn build_rsync_args(
     }
     for opt in &repo.sync_rsync_extra_opts {
         args.push(opt.into());
+    }
+    if !repo.sync_rsync_extra_opts.is_empty() {
+        args.push("--chmod=ug-s".into());
     }
     args.push("--".into());
     args.push(normalize_trailing_slash(uri).into());

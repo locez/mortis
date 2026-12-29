@@ -37,6 +37,7 @@ const GIT_REPO_OVERRIDE_VARS: &[&str] = &[
 /// spawn (E1-05).
 const GIT_CONFIG_HIJACK_VARS: &[&str] = &[
     "GIT_CONFIG",
+    "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_EXEC_PATH",
@@ -49,6 +50,9 @@ const GIT_CONFIG_HIJACK_VARS: &[&str] = &[
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
     "GIT_EDITOR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
 ];
 
 /// Python interpreter hijack/noise env vars scrubbed before spawning Gentoo

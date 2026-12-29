@@ -178,7 +178,7 @@ pub(super) fn run_git_stdout(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn sample_repo(name: &str, auto_sync: bool, sync_type: Option<&str>) -> RepoConfig {
+pub(super) fn sample_repo(name: &str, auto_sync: bool, sync_type: Option<&str>) -> RepoConfig {
     RepoConfig {
         name: name.to_owned(),
         location: PathBuf::from(format!("/nonexistent/mortis-test-repos/{name}")),
@@ -353,7 +353,7 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     assert!(verified_clone_args.contains(&OsString::from("--no-checkout")));
     git_repo.sync_git_verify_commit_signature = None;
 
-    let fetch_args = build_git_fetch_args(&git_repo, "origin", false, false, None);
+    let fetch_args = build_git_fetch_args(&git_repo, "origin", false, false, None, &[]);
     let mut expected_fetch = expected_sec.clone();
     expected_fetch.extend(
         [
@@ -383,10 +383,10 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     assert!(should_pass_safe_directory(250, Some(0)));
     assert!(!should_pass_safe_directory(250, Some(1000)));
 
-    let pfx_safe = build_git_repo_prefix(Path::new("/var/db/repos/gentoo"), true);
+    let pfx_safe = build_git_repo_prefix(Path::new("/var/db/repos/gentoo"), true, &[]);
     assert!(pfx_safe.contains(&OsString::from("safe.directory=/var/db/repos/gentoo")));
     let verify_args =
-        build_git_verify_commit_args(Path::new("/var/db/repos/gentoo"), "HEAD", false);
+        build_git_verify_commit_args(Path::new("/var/db/repos/gentoo"), "HEAD", false, &[]);
     let mut expected_verify = expected_sec;
     expected_verify.extend(
         ["-C", "/var/db/repos/gentoo", "verify-commit", "--", "HEAD"]
@@ -402,7 +402,7 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
         !build_git_clone_args(&git_repo, "u", &git_repo.location)
             .contains(&OsString::from("--depth"))
     );
-    let full_fetch = build_git_fetch_args(&git_repo, "origin", true, false, None);
+    let full_fetch = build_git_fetch_args(&git_repo, "origin", true, false, None, &[]);
     assert!(!full_fetch.contains(&OsString::from("--depth")));
     assert!(!full_fetch.contains(&OsString::from("--no-tags")));
 
@@ -419,10 +419,11 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     assert_eq!(effective_fetch_depth(&git_repo, false, false), 1);
     assert_eq!(effective_fetch_depth(&git_repo, true, true), 1);
     assert_eq!(effective_fetch_depth(&git_repo, false, true), 0);
-    let default_managed_fetch = build_git_fetch_args(&git_repo, "upstream", false, false, None);
+    let default_managed_fetch =
+        build_git_fetch_args(&git_repo, "upstream", false, false, None, &[]);
     assert!(default_managed_fetch.ends_with(&[OsString::from("upstream")]));
     assert!(default_managed_fetch.contains(&OsString::from("--no-tags")));
-    let volatile_full_fetch = build_git_fetch_args(&git_repo, "origin", false, true, None);
+    let volatile_full_fetch = build_git_fetch_args(&git_repo, "origin", false, true, None, &[]);
     assert!(!volatile_full_fetch.contains(&OsString::from("--depth")));
     assert!(!volatile_full_fetch.contains(&OsString::from("--no-tags")));
 
@@ -459,8 +460,11 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     assert!(r_args.contains(&OsString::from("--exclude=/packages")));
     assert!(r_args.contains(&OsString::from("--stats")));
     assert!(r_args.contains(&OsString::from("--timeout=180")));
+    assert!(r_args.contains(&OsString::from("--chmod=ug-s")));
     assert!(r_args.contains(&OsString::from("--bwlimit=500")));
     assert!(r_args.contains(&OsString::from("--exclude=*.tmp")));
+    // `--chmod=ug-s` must also be enforced AFTER sync-rsync-extra-opts.
+    assert_eq!(r_args[r_args.len() - 4], OsString::from("--chmod=ug-s"));
     assert_eq!(r_args[r_args.len() - 3], OsString::from("--"));
     assert_eq!(
         r_args[r_args.len() - 2],

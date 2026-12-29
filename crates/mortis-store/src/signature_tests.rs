@@ -273,3 +273,97 @@ fn strong_hash_allowlist_and_binding_policy_and_detached_limits() {
     let pkt_err = signature_err(detached(&v, DATA, &many_sigs));
     assert!(pkt_err.contains("packet limit"), "{pkt_err}");
 }
+
+#[test]
+fn cleartext_preparse_signature_cap_handles_crlf_empty_body_and_dash_escaping() {
+    let v = verifier(&[fixture!("signer.pub.gpg")]);
+
+    // 1. Oversized signature armor block (> 64 KiB) is rejected pre-parse for
+    //    both LF and CRLF messages, including empty cleartext bodies.
+    let huge_sig = format!(
+        "-----BEGIN PGP SIGNATURE-----\n\n{}\n-----END PGP SIGNATURE-----\n",
+        "A".repeat(MAX_DETACHED_SIG_BYTES + 128)
+    );
+    for msg in [
+        format!("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nbody\n{huge_sig}"),
+        format!("-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA512\r\n\r\nbody\r\n{huge_sig}"),
+        format!("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n{huge_sig}"),
+        format!("-----BEGIN PGP SIGNED MESSAGE-----\r\n\r\n{huge_sig}"),
+    ] {
+        let err = match v.verify_cleartext(msg.as_bytes()) {
+            Err(StoreError::Signature(m)) => m,
+            other => panic!("expected signature limit error, got {other:?}"),
+        };
+        assert!(err.contains("limit"), "{err}");
+    }
+
+    // 2. Dash-escaped `- -----BEGIN PGP SIGNATURE-----` inside a > 64 KiB body
+    //    must NEVER falsely trigger the signature cap; scanner must locate the
+    //    real unescaped signature block at the end.
+    let mut big_body = String::from(
+        "-----BEGIN PGP SIGNED MESSAGE-----\r\nHash: SHA512\r\n\r\n\
+         - -----BEGIN PGP SIGNATURE-----\r\n",
+    );
+    for _ in 0..1024 {
+        big_body.push_str(
+            "DATA a 1 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n",
+        );
+    }
+    let expected_sig_start = big_body.len();
+    big_body
+        .push_str("-----BEGIN PGP SIGNATURE-----\r\n\r\nabcd\r\n-----END PGP SIGNATURE-----\r\n");
+    assert!(big_body.len() > MAX_DETACHED_SIG_BYTES);
+    assert_eq!(
+        locate_cleartext_signature_start(big_body.as_bytes()).unwrap(),
+        expected_sig_start
+    );
+
+    // 3. Valid CRLF fixture still passes pre-parse scan and verifies cleanly.
+    let valid_crlf = String::from_utf8(fixture!("cleartext.asc").to_vec())
+        .unwrap()
+        .replace('\n', "\r\n");
+    assert_eq!(
+        v.verify_cleartext(valid_crlf.as_bytes()).unwrap(),
+        b"DATA a 1\n- dashed line\nFrom here\n"
+    );
+}
+
+#[test]
+fn explicit_zero_key_flags_forbids_signing_unlike_absent_subpacket() {
+    use pgp::packet::{KeyFlags, Subpacket};
+
+    let keys = parse_keyblock(fixture!("other.pub.gpg"));
+    let key = &keys[0];
+    let primary = &key.primary_key;
+    assert!(primary.algorithm().can_sign());
+    let base_sig = &key.details.users[0].signatures[0];
+    let sig_bytes = base_sig.signature().unwrap().clone();
+    let hash_prefix = base_sig.signed_hash_value().unwrap();
+
+    // 1. Explicit KeyFlags([0x00]) subpacket MUST be rejected (not treated as absent).
+    let mut zero_cfg = base_sig.config().unwrap().clone();
+    zero_cfg
+        .hashed_subpackets
+        .retain(|s| !matches!(s.data, SubpacketData::KeyFlags(_)));
+    let zero_flags = KeyFlags::try_from_reader(&[0x00][..]).unwrap();
+    assert_eq!(zero_flags, KeyFlags::default());
+    zero_cfg
+        .hashed_subpackets
+        .push(Subpacket::regular(SubpacketData::KeyFlags(zero_flags)).unwrap());
+    let zero_sig = Signature::from_config(zero_cfg, hash_prefix, sig_bytes.clone()).unwrap();
+    assert!(
+        !primary_allows_signing(&zero_sig, primary),
+        "explicit KeyFlags([0x00]) must NOT allow signing"
+    );
+
+    // 2. Absent KeyFlags subpacket falls back to algorithm.can_sign() (RFC 9580 §5.2.3.29).
+    let mut absent_cfg = base_sig.config().unwrap().clone();
+    absent_cfg
+        .hashed_subpackets
+        .retain(|s| !matches!(s.data, SubpacketData::KeyFlags(_)));
+    let absent_sig = Signature::from_config(absent_cfg, hash_prefix, sig_bytes).unwrap();
+    assert!(
+        primary_allows_signing(&absent_sig, primary),
+        "absent KeyFlags subpacket should defer to primary.algorithm().can_sign()"
+    );
+}

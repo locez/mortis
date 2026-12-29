@@ -5,7 +5,7 @@
 //! redirect handling up to [`MAX_REDIRECTS`] while blocking HTTPS -> HTTP
 //! downgrades.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +33,12 @@ use crate::transport::{Body, ContentRange, Request, Response, Transport, Transpo
 pub const MAX_REDIRECTS: usize = 10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Aggregate deadline covering the redirect and response-header chain.
+const REDIRECT_CHAIN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Rolling window for low-speed stall detection on response bodies.
+const LOW_SPEED_WINDOW: Duration = Duration::from_secs(60);
+/// Minimum rolling average throughput (bytes/sec) required after [`LOW_SPEED_WINDOW`].
+const LOW_SPEED_MIN_BYTES_PER_SEC: u64 = 512;
 const USER_AGENT: &str = concat!("mortis/", env!("CARGO_PKG_VERSION"));
 
 /// Production transport.
@@ -43,6 +49,12 @@ pub struct HttpTransport {
     proxy: Option<ProxyConfig>,
     #[cfg(test)]
     netrc_override: Option<PathBuf>,
+    #[cfg(test)]
+    redirect_timeout_override: Option<Duration>,
+    #[cfg(test)]
+    idle_timeout_override: Option<Duration>,
+    #[cfg(test)]
+    low_speed_override: Option<(Duration, u64)>,
 }
 
 impl std::fmt::Debug for HttpTransport {
@@ -139,6 +151,12 @@ impl HttpTransport {
             proxy: None,
             #[cfg(test)]
             netrc_override: None,
+            #[cfg(test)]
+            redirect_timeout_override: None,
+            #[cfg(test)]
+            idle_timeout_override: None,
+            #[cfg(test)]
+            low_speed_override: None,
         }
     }
 
@@ -148,6 +166,30 @@ impl HttpTransport {
         t.proxy = proxy;
         t.netrc_override = netrc;
         t
+    }
+
+    fn redirect_chain_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.redirect_timeout_override {
+            return d;
+        }
+        REDIRECT_CHAIN_TIMEOUT
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.idle_timeout_override {
+            return d;
+        }
+        IDLE_TIMEOUT
+    }
+
+    fn low_speed_policy(&self) -> (Duration, u64) {
+        #[cfg(test)]
+        if let Some(p) = self.low_speed_override {
+            return p;
+        }
+        (LOW_SPEED_WINDOW, LOW_SPEED_MIN_BYTES_PER_SEC)
     }
 
     fn proxy_config(&self) -> ProxyConfig {
@@ -495,10 +537,90 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Streaming hyper body with an idle timeout per chunk.
+fn is_followed_redirect(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+/// Rolling-window low-speed stall detector guarding against slow-loris trickle
+/// responses (including burst-then-trickle streams) without false-aborting slow
+/// TTFB before `window` elapses.
+#[derive(Debug, Clone)]
+pub(crate) struct LowSpeedDetector {
+    started_at: tokio::time::Instant,
+    window: Duration,
+    min_bytes_per_sec: u64,
+    bucket_span: Duration,
+    samples: VecDeque<(tokio::time::Instant, tokio::time::Instant, u64)>,
+    window_bytes: u64,
+}
+
+impl LowSpeedDetector {
+    pub(crate) fn new(
+        started_at: tokio::time::Instant,
+        window: Duration,
+        min_bytes_per_sec: u64,
+    ) -> Self {
+        let bucket_span = (window / 16).max(Duration::from_millis(1));
+        Self {
+            started_at,
+            window,
+            min_bytes_per_sec,
+            bucket_span,
+            samples: VecDeque::with_capacity(20),
+            window_bytes: 0,
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        now: tokio::time::Instant,
+        bytes: u64,
+    ) -> Result<(), TransportError> {
+        while let Some(&(_, end, n)) = self.samples.front() {
+            if now.saturating_duration_since(end) > self.window {
+                self.samples.pop_front();
+                self.window_bytes = self.window_bytes.saturating_sub(n);
+            } else {
+                break;
+            }
+        }
+        if bytes > 0 {
+            if let Some(back) = self.samples.back_mut()
+                && now.saturating_duration_since(back.0) < self.bucket_span
+            {
+                back.1 = now;
+                back.2 = back.2.saturating_add(bytes);
+            } else {
+                self.samples.push_back((now, now, bytes));
+            }
+            self.window_bytes = self.window_bytes.saturating_add(bytes);
+        }
+        if now.saturating_duration_since(self.started_at) >= self.window {
+            let received_scaled = u128::from(self.window_bytes).saturating_mul(1_000_000_000);
+            let required_scaled =
+                u128::from(self.min_bytes_per_sec).saturating_mul(self.window.as_nanos());
+            if received_scaled < required_scaled {
+                return Err(TransportError::Timeout);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streaming hyper body with per-chunk idle timeout and rolling low-speed stall
+/// protection.
 pub struct HttpBody {
     inner: Incoming,
     _sender: SendRequest<Empty<Bytes>>,
+    idle_timeout: Duration,
+    low_speed: LowSpeedDetector,
 }
 
 impl std::fmt::Debug for HttpBody {
@@ -510,26 +632,27 @@ impl std::fmt::Debug for HttpBody {
 impl Body for HttpBody {
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
         loop {
-            let frame = timeout(IDLE_TIMEOUT, self.inner.frame())
+            let frame = timeout(self.idle_timeout, self.inner.frame())
                 .await
                 .map_err(|_| TransportError::Timeout)?;
             match frame {
                 None => return Ok(None),
                 Some(Err(e)) => return Err(net(e)),
                 Some(Ok(frame)) => {
+                    let now = tokio::time::Instant::now();
                     if let Ok(data) = frame.into_data() {
+                        self.low_speed.record(now, data.len() as u64)?;
                         return Ok(Some(data));
                     }
+                    self.low_speed.record(now, 0)?;
                 }
             }
         }
     }
 }
 
-impl Transport for HttpTransport {
-    type Body = HttpBody;
-
-    async fn get(&self, request: &Request) -> Result<Response<HttpBody>, TransportError> {
+impl HttpTransport {
+    async fn get_inner(&self, request: &Request) -> Result<Response<HttpBody>, TransportError> {
         let mut url = strip_fragment(&request.url).to_owned();
         let mut auth_state = AuthState::default();
         for _ in 0..=MAX_REDIRECTS {
@@ -540,8 +663,7 @@ impl Transport for HttpTransport {
             let (sender, resp) = self.send(&uri, request, auth.as_deref()).await?;
             let headers = resp.headers();
             let status = resp.status();
-            if status.is_redirection()
-                && status != StatusCode::NOT_MODIFIED
+            if is_followed_redirect(status)
                 && let Some(location) = header_str(headers, header::LOCATION)
             {
                 url = validate_redirect(&uri, location)?;
@@ -549,6 +671,7 @@ impl Transport for HttpTransport {
             }
             let content_range =
                 header_str(headers, header::CONTENT_RANGE).and_then(ContentRange::parse);
+            let (window, min_bps) = self.low_speed_policy();
             let response = Response {
                 status: status.as_u16(),
                 content_length: header_str(headers, header::CONTENT_LENGTH)
@@ -563,6 +686,8 @@ impl Transport for HttpTransport {
                 body: HttpBody {
                     inner: resp.into_body(),
                     _sender: sender,
+                    idle_timeout: self.idle_timeout(),
+                    low_speed: LowSpeedDetector::new(tokio::time::Instant::now(), window, min_bps),
                 },
             };
             return Ok(response);
@@ -570,6 +695,16 @@ impl Transport for HttpTransport {
         Err(TransportError::Network(format!(
             "more than {MAX_REDIRECTS} redirects"
         )))
+    }
+}
+
+impl Transport for HttpTransport {
+    type Body = HttpBody;
+
+    async fn get(&self, request: &Request) -> Result<Response<HttpBody>, TransportError> {
+        timeout(self.redirect_chain_timeout(), self.get_inner(request))
+            .await
+            .map_err(|_| TransportError::Timeout)?
     }
 }
 

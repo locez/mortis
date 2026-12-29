@@ -351,3 +351,151 @@ fn netrc_auth_fallback_and_cross_origin_redirect_strips_url_credentials() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+#[test]
+fn redirect_status_allowlist_blocks_300_304_and_305_use_proxy() {
+    for allowed in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::SEE_OTHER,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        assert!(is_followed_redirect(allowed), "{allowed} should follow");
+    }
+    for blocked in [
+        StatusCode::MULTIPLE_CHOICES,
+        StatusCode::NOT_MODIFIED,
+        StatusCode::USE_PROXY,
+    ] {
+        assert!(!is_followed_redirect(blocked), "{blocked} must NOT follow");
+    }
+
+    run_rt(async {
+        let (target_addr, target_task) = spawn_one_shot(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+        )
+        .await;
+        let (redir_addr, redir_task) = spawn_one_shot(format!(
+            "HTTP/1.1 305 Use Proxy\r\nLocation: http://{target_addr}/hijack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+
+        let transport = HttpTransport::with_test_config(Some(ProxyConfig::default()), None);
+        let resp = transport
+            .get(&Request::get(format!("http://{redir_addr}/start")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 305, "305 Use Proxy must not be followed");
+        redir_task.await.unwrap();
+        assert!(
+            !target_task.is_finished(),
+            "305 Location target must never be contacted"
+        );
+        target_task.abort();
+    });
+}
+
+#[test]
+fn aggregate_redirect_chain_deadline_aborts_slow_redirect_hops() {
+    run_rt(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for hop in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let _ = read_head(&mut sock).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/hop-{hop}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut transport = HttpTransport::with_test_config(Some(ProxyConfig::default()), None);
+        transport.redirect_timeout_override = Some(Duration::from_millis(120));
+        let err = transport
+            .get(&Request::get(format!("http://{addr}/start")))
+            .await
+            .unwrap_err();
+        assert_eq!(err, TransportError::Timeout);
+        srv.abort();
+    });
+}
+
+#[test]
+fn low_speed_detector_aborts_trickle_and_burst_then_trickle_without_false_ttfb_abort() {
+    run_rt(async {
+        let t0 = tokio::time::Instant::now();
+        let win = Duration::from_secs(60);
+
+        // 1. Slow TTFB (50s) followed by healthy chunk -> accepted.
+        let mut d_ttfb = LowSpeedDetector::new(t0, win, 512);
+        assert_eq!(d_ttfb.record(t0 + Duration::from_secs(50), 65_536), Ok(()));
+        assert_eq!(d_ttfb.record(t0 + Duration::from_secs(65), 65_536), Ok(()));
+
+        // 2. Pure slow-loris trickle (10 B every 5s) -> allowed before 60s, aborts at 60s.
+        let mut d_trickle = LowSpeedDetector::new(t0, win, 512);
+        for s in (5..60).step_by(5) {
+            assert_eq!(d_trickle.record(t0 + Duration::from_secs(s), 10), Ok(()));
+        }
+        assert_eq!(
+            d_trickle.record(t0 + Duration::from_secs(60), 10),
+            Err(TransportError::Timeout)
+        );
+
+        // 3. Burst (1 MiB at t=0) then trickle (1 B every 10s) -> aborts once burst
+        //    rolls out of the 60s window!
+        let mut d_burst = LowSpeedDetector::new(t0, win, 512);
+        assert_eq!(d_burst.record(t0, 1 << 20), Ok(()));
+        for s in (10..=60).step_by(10) {
+            assert_eq!(d_burst.record(t0 + Duration::from_secs(s), 1), Ok(()));
+        }
+        assert_eq!(
+            d_burst.record(t0 + Duration::from_secs(61), 1),
+            Err(TransportError::Timeout)
+        );
+
+        // 4. End-to-end HttpBody slow-loris trickle over TCP aborts in ~100ms.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut sock).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n")
+                .await;
+            for _ in 0..50 {
+                if sock.write_all(b"x").await.is_err() {
+                    break;
+                }
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let mut transport = HttpTransport::with_test_config(Some(ProxyConfig::default()), None);
+        transport.idle_timeout_override = Some(Duration::from_secs(2));
+        transport.low_speed_override = Some((Duration::from_millis(100), 512));
+        let mut resp = transport
+            .get(&Request::get(format!("http://{addr}/trickle")))
+            .await
+            .unwrap();
+        let mut got = None;
+        loop {
+            match resp.body.next_chunk().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    got = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(got, Some(TransportError::Timeout));
+        srv.abort();
+    });
+}

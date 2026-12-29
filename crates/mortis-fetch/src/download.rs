@@ -20,7 +20,7 @@ use crate::effect::{Candidate, FetchEffect};
 use crate::engine::Shared;
 use crate::events::{Event, Meter};
 use crate::land::{ensure_contained_parent_dirs, open_temp_file, remove_if_exists};
-use crate::transport::{Body, ByteRange, Request, Response, Transport};
+use crate::transport::{Body, ByteRange, Request, Response, Transport, TransportError};
 
 /// Checksum failures after which upstream URIs are tried next (`fetch.py`
 /// `checksum_failure_primaryuri`).
@@ -164,14 +164,16 @@ async fn fetch_url<T: Transport + 'static>(
         effect.digest_policy(),
     )
     .await?;
-    let mut resumed_prefix = resume > 0;
+    let mut resumed_prefix = sink.len > 0;
     let mut use_range = true;
     let mut failures = 0;
     let mut known_total = effect.size;
+    let mut strong_etag: Option<String> = None;
     loop {
         if !use_range && sink.len > 0 {
             sink.restart().await?;
             resumed_prefix = false;
+            strong_etag = None;
         }
         let offset = sink.len;
         let probe = offset == 0
@@ -182,6 +184,11 @@ async fn fetch_url<T: Transport + 'static>(
             start: offset,
             end: None,
         });
+        let if_range = if offset > 0 && range.is_some() {
+            strong_etag.clone()
+        } else {
+            None
+        };
         let permit = host.acquire().await;
         shared.emit(&Event::Started {
             name: &effect.name,
@@ -191,15 +198,22 @@ async fn fetch_url<T: Transport + 'static>(
         let request = Request {
             url: url.to_owned(),
             range,
-            if_range: None,
+            if_range,
         };
         let reason = match shared.transport.get(&request).await {
+            Err(TransportError::Unsupported(u)) => {
+                let _ = sink.flush().await;
+                return Err(AttemptError::Transfer(
+                    TransportError::Unsupported(u).to_string(),
+                ));
+            }
             Err(e) => e.to_string(),
             Ok(r) if r.status == 206 && !range_matches(&r, offset, effect.size) => {
                 if use_range {
                     drop(permit);
                     sink.restart().await?;
                     resumed_prefix = false;
+                    strong_etag = None;
                     use_range = false;
                     shared.emit(&Event::Retry {
                         name: &effect.name,
@@ -225,6 +239,7 @@ async fn fetch_url<T: Transport + 'static>(
                         )
                         .await?;
                         resumed_prefix = false;
+                        strong_etag = None;
                         use_range = false;
                         // A refused range is a protocol answer, not a failure.
                         shared.emit(&Event::Retry {
@@ -257,6 +272,9 @@ async fn fetch_url<T: Transport + 'static>(
                     // on disk or written by an earlier cut attempt) requires a
                     // clean byte-0 retry if verification fails.
                     resumed_prefix = true;
+                }
+                if r.status == 200 || offset == 0 {
+                    strong_etag = r.strong_etag().map(str::to_owned);
                 }
                 if effect.size.is_none()
                     && let Some(total) = response_total(&r, sink.len)
@@ -301,6 +319,7 @@ async fn fetch_url<T: Transport + 'static>(
                                 // may no longer match the remote file; retry from 0.
                                 sink.restart().await?;
                                 resumed_prefix = false;
+                                strong_etag = None;
                                 use_range = false;
                                 shared.emit(&Event::Retry {
                                     name: &effect.name,
@@ -317,6 +336,7 @@ async fn fetch_url<T: Transport + 'static>(
                         drop(permit);
                         sink.restart().await?;
                         resumed_prefix = false;
+                        strong_etag = None;
                         use_range = false;
                         shared.emit(&Event::Retry {
                             name: &effect.name,
@@ -333,6 +353,7 @@ async fn fetch_url<T: Transport + 'static>(
                 drop(permit);
                 sink.restart().await?;
                 resumed_prefix = false;
+                strong_etag = None;
                 use_range = false;
                 shared.emit(&Event::Retry {
                     name: &effect.name,
@@ -552,6 +573,8 @@ mod tests {
     use crate::engine::EngineOptions;
     use crate::transport::TransportError;
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     struct VecBody(VecDeque<Bytes>);
 
     impl Body for VecBody {
@@ -560,13 +583,32 @@ mod tests {
         }
     }
 
-    struct DummyTransport;
+    struct DummyTransport(AtomicUsize);
 
     impl Transport for DummyTransport {
         type Body = VecBody;
 
-        async fn get(&self, _request: &Request) -> Result<Response<VecBody>, TransportError> {
-            Err(TransportError::Unsupported("dummy".into()))
+        async fn get(&self, request: &Request) -> Result<Response<VecBody>, TransportError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(TransportError::Unsupported(request.url.clone()))
+        }
+    }
+
+    fn test_effect(dir: &Path, name: &str, size: Option<u64>) -> FetchEffect {
+        let mut digests = Digests::new();
+        digests.insert("SHA512".into(), HashAlgo::Sha512.hex_digest(b"x"));
+        FetchEffect {
+            kind: ItemKind::Distfile,
+            name: name.into(),
+            root: dir.to_path_buf(),
+            dest: dir.join(name),
+            candidates: Vec::new(),
+            size,
+            digests,
+            fetch_restricted: false,
+            signature: SignaturePolicy::Ignore,
+            mtime: None,
+            owners: Vec::new(),
         }
     }
 
@@ -580,31 +622,19 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("mortis-dl-cap-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let dest = dir.join("unbounded.bin");
             let temp = dir.join("unbounded.bin.__download__");
 
-            let mut digests = Digests::new();
-            digests.insert("SHA512".into(), HashAlgo::Sha512.hex_digest(b"x"));
-            let effect = FetchEffect {
-                kind: ItemKind::Distfile,
-                name: "unbounded.bin".into(),
-                root: dir.clone(),
-                dest,
-                candidates: Vec::new(),
-                size: None,
-                digests: digests.clone(),
-                fetch_restricted: false,
-                signature: SignaturePolicy::Ignore,
-                mtime: None,
-                owners: Vec::new(),
-            };
-            let shared = Shared::for_test(Arc::new(DummyTransport), EngineOptions::default());
+            let effect = test_effect(&dir, "unbounded.bin", None);
+            let shared = Shared::for_test(
+                Arc::new(DummyTransport(AtomicUsize::new(0))),
+                EngineOptions::default(),
+            );
             let meter = Meter::default();
             let mut sink = Sink::open(
                 &dir,
                 &temp,
                 0,
-                &digests,
+                &effect.digests,
                 &ChecksumFilter::default(),
                 DigestPolicy::StrongRequired,
             )
@@ -626,6 +656,46 @@ mod tests {
             }
             assert_eq!(sink.len, 600, "chunk exceeding limit must not be written");
             drop(sink);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn unsupported_url_fails_immediately_without_retries_or_sleep() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("mortis-dl-unsup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let effect = test_effect(&dir, "unsup.bin", Some(1));
+            let transport = Arc::new(DummyTransport(AtomicUsize::new(0)));
+            let opts = EngineOptions {
+                retries: 3,
+                ..EngineOptions::default()
+            };
+            let shared = Arc::new(Shared::for_test(Arc::clone(&transport), opts));
+            let meter = Arc::new(Meter::default());
+
+            let started = std::time::Instant::now();
+            let err = fetch_url(&shared, &effect, "ftp://mirror.invalid/a.tar", 0, &meter)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AttemptError::Transfer(ref msg) if msg.contains("unsupported")),
+                "expected immediate Transfer(unsupported), got {err:?}"
+            );
+            assert_eq!(
+                transport.0.load(Ordering::SeqCst),
+                1,
+                "TransportError::Unsupported must not retry"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "TransportError::Unsupported must not sleep for retry backoff"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

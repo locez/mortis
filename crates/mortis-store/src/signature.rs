@@ -13,8 +13,8 @@ use pgp::armor::{BlockType, Dearmor};
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{
-    KeyFlags, Packet, PacketParser, PublicKey, PublicSubkey, Signature, SignatureConfig,
-    SignatureType, SignatureVersion, SignatureVersionSpecific,
+    Packet, PacketParser, PublicKey, PublicSubkey, Signature, SignatureConfig, SignatureType,
+    SignatureVersion, SignatureVersionSpecific, SubpacketData,
 };
 use pgp::types::{
     ExpirationDuration, KeyDetails, KeyVersion, SignatureBytes, Tag, Timestamp, VerifyingKey,
@@ -401,6 +401,12 @@ impl SignatureVerifier for PgpVerifier {
     }
 
     fn verify_cleartext(&self, message: &[u8]) -> Result<Vec<u8>, StoreError> {
+        let sig_start = locate_cleartext_signature_start(message)?;
+        if message.len() - sig_start > MAX_DETACHED_SIG_BYTES {
+            return Err(StoreError::Signature(format!(
+                "cleartext signature exceeds {MAX_DETACHED_SIG_BYTES}-byte limit"
+            )));
+        }
         let (msg, _) = CleartextSignedMessage::from_armor(message).map_err(sig_err)?;
         if msg.signatures().len() > MAX_PARSED_SIGNATURES {
             return Err(StoreError::Signature(format!(
@@ -637,10 +643,8 @@ fn signers_of_at(key: &SignedPublicKey, now: Timestamp) -> Vec<Signer> {
         .and_then(|c| expiry(c, self_sig.signature_expiration_time()));
     let key_exp = expiry(primary.created_at(), self_sig.key_expiration_time());
     let expires = [key_exp, self_sig_exp].into_iter().flatten().min();
-    let flags = self_sig.key_flags();
     let mut signers = Vec::new();
-    // Without a key-flags subpacket the algorithm decides (RFC 9580 §5.2.3.29).
-    if flags.sign() || (flags == KeyFlags::default() && primary.algorithm().can_sign()) {
+    if primary_allows_signing(self_sig, primary) {
         signers.push(Signer {
             key: SignerKey::Primary(primary.clone()),
             expires,
@@ -687,6 +691,79 @@ fn signers_of_at(key: &SignedPublicKey, now: Timestamp) -> Vec<Signer> {
         });
     }
     signers
+}
+
+/// Returns whether `primary` may issue data signatures under `self_sig`.
+///
+/// Without a `KeyFlags` hashed subpacket, the key algorithm decides
+/// (RFC 9580 §5.2.3.29); an explicit `KeyFlags` subpacket with the sign bit
+/// cleared (including `KeyFlags([0x00])`) forbids data signing.
+fn primary_allows_signing(self_sig: &Signature, primary: &PublicKey) -> bool {
+    match self_sig.config().and_then(|c| {
+        c.hashed_subpackets().find_map(|p| match &p.data {
+            SubpacketData::KeyFlags(flags) => Some(flags),
+            _ => None,
+        })
+    }) {
+        Some(flags) => flags.sign(),
+        None => primary.algorithm().can_sign(),
+    }
+}
+
+/// Locates the byte offset where the signature armor block begins in a
+/// cleartext-signed OpenPGP message, matching RFC 9580 §7.1 and `pgp`'s
+/// `read_cleartext_body` without false-matching dash-escaped body lines.
+fn locate_cleartext_signature_start(message: &[u8]) -> Result<usize, StoreError> {
+    const HEADER: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----";
+    let next_line = |start: usize| -> Option<(&[u8], usize)> {
+        if start >= message.len() {
+            return None;
+        }
+        let rel_nl = message[start..].iter().position(|&b| b == b'\n')?;
+        let raw_line = &message[start..start + rel_nl];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        Some((line, start + rel_nl + 1))
+    };
+
+    let Some((first_line, mut pos)) = next_line(0) else {
+        return Err(StoreError::Signature(
+            "invalid cleartext message: missing header".to_owned(),
+        ));
+    };
+    if !first_line
+        .strip_prefix(HEADER)
+        .is_some_and(|rest| rest.iter().all(|&b| b == b' ' || b == b'\t'))
+    {
+        return Err(StoreError::Signature(
+            "invalid cleartext message: missing PGP signed message header".to_owned(),
+        ));
+    }
+
+    let body_start = loop {
+        let Some((line, next_pos)) = next_line(pos) else {
+            return Err(StoreError::Signature(
+                "invalid cleartext message: missing header/body blank line".to_owned(),
+            ));
+        };
+        pos = next_pos;
+        if line.iter().all(|&b| b == b' ' || b == b'\t') {
+            break pos;
+        }
+    };
+
+    let mut scan = body_start;
+    while scan < message.len() {
+        if message[scan..].starts_with(b"-----") {
+            return Ok(scan);
+        }
+        match message[scan..].iter().position(|&b| b == b'\n') {
+            Some(rel_nl) => scan += rel_nl + 1,
+            None => break,
+        }
+    }
+    Err(StoreError::Signature(
+        "invalid cleartext message: missing PGP signature block".to_owned(),
+    ))
 }
 
 fn issued_by(sig: &Signature, key: &impl KeyDetails) -> bool {

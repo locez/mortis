@@ -374,6 +374,14 @@ pub(crate) fn direct_engine(opts: EngineOptions) -> Engine<HttpTransport> {
     .with_checksum_filter(ChecksumFilter::default())
 }
 
+/// Writes a private (`0o600`) pre-existing partial download file matching
+/// production `open_temp_file` ownership/mode invariants.
+pub(crate) fn write_partial(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 8)) as u8))

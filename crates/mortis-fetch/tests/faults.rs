@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use common::{
     HttpReply, MockServer, TempDir, direct_engine, dist, fast_opts, manifest, pattern, run_async,
+    write_partial,
 };
 use mortis_kernel::Capabilities;
 use mortis_plan::{Outcome, Restrict};
@@ -151,11 +152,10 @@ fn resume_handles_200_instead_of_206_and_416_fallback() {
         let d1 = data.clone();
         let srv_200 = MockServer::start(move |_, _| HttpReply::ok(d1.clone())).await;
         let dir = TempDir::new("resume-200");
-        fs::write(
-            dir.distdir().join("r.bin.__download__"),
-            vec![0xFF; 360 * 1024],
-        )
-        .unwrap();
+        write_partial(
+            &dir.distdir().join("r.bin.__download__"),
+            &vec![0xFF; 360 * 1024],
+        );
         let m = manifest(
             &dir,
             vec![],
@@ -185,11 +185,10 @@ fn resume_handles_200_instead_of_206_and_416_fallback() {
         })
         .await;
         let dir2 = TempDir::new("resume-416");
-        fs::write(
-            dir2.distdir().join("r.bin.__download__"),
-            vec![0xEE; 360 * 1024],
-        )
-        .unwrap();
+        write_partial(
+            &dir2.distdir().join("r.bin.__download__"),
+            &vec![0xEE; 360 * 1024],
+        );
         let m2 = manifest(
             &dir2,
             vec![],
@@ -227,11 +226,10 @@ fn corrupt_partial_prefix_restarts_from_zero_and_truncated_206_falls_back() {
         })
         .await;
         let dir1 = TempDir::new("corrupt-partial");
-        fs::write(
-            dir1.distdir().join("c.bin.__download__"),
-            vec![0xAA; 360 * 1024],
-        )
-        .unwrap();
+        write_partial(
+            &dir1.distdir().join("c.bin.__download__"),
+            &vec![0xAA; 360 * 1024],
+        );
         let m1 = manifest(
             &dir1,
             vec![],
@@ -277,11 +275,10 @@ fn corrupt_partial_prefix_restarts_from_zero_and_truncated_206_falls_back() {
         })
         .await;
         let dir2 = TempDir::new("trunc-206");
-        fs::write(
-            dir2.distdir().join("t.bin.__download__"),
+        write_partial(
+            &dir2.distdir().join("t.bin.__download__"),
             &data[..360 * 1024],
-        )
-        .unwrap();
+        );
         let m2 = manifest(
             &dir2,
             vec![],
@@ -463,6 +460,133 @@ fn attempt_zero_mid_cut_resumed_into_changed_remote_retries_from_zero() {
         assert!(
             reqs[2].range.is_none(),
             "third request must refetch cleanly from byte 0"
+        );
+    });
+}
+
+#[test]
+fn shared_mode_partial_restarts_from_zero_and_single_stream_resume_sends_strong_if_range() {
+    use std::os::unix::fs::PermissionsExt;
+
+    run_async(async {
+        let data = pattern(420 * 1024, 71);
+        let cut_at = 200 * 1024;
+
+        // 1. N-01: pre-existing 0o644 partial temp file is unlinked & recreated
+        //    empty (0o600), so download restarts cleanly from byte 0 (no Range).
+        let d_shared = data.clone();
+        let srv_shared = MockServer::start(move |req, _| {
+            HttpReply::ranged(&d_shared, req.range.as_deref(), None, true)
+        })
+        .await;
+        let dir_shared = TempDir::new("shared-partial-restart");
+        let temp_shared = dir_shared.distdir().join("s.bin.__download__");
+        fs::write(&temp_shared, vec![0xBB; 360 * 1024]).unwrap();
+        fs::set_permissions(&temp_shared, fs::Permissions::from_mode(0o644)).unwrap();
+        let m_shared = manifest(
+            &dir_shared,
+            vec![],
+            vec![dist(
+                "s.bin",
+                &data,
+                vec![srv_shared.url("/s.bin")],
+                Restrict::default(),
+            )],
+            vec![],
+        );
+        let r_shared = direct_engine(fast_opts())
+            .run(&m_shared, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(r_shared.items[0].outcome, Outcome::Fetched);
+        assert_eq!(fs::read(dir_shared.distdir().join("s.bin")).unwrap(), data);
+        let reqs_shared = srv_shared.requests();
+        assert_eq!(reqs_shared.len(), 1);
+        assert!(
+            reqs_shared[0].range.is_none(),
+            "recreated empty temp file must fetch from byte 0 without Range: {reqs_shared:?}"
+        );
+
+        // 2. N-08: strong ETag captured on attempt 0 is sent as If-Range on resume;
+        //    when remote changed (server answers 200 OK), download recovers in 2 reqs.
+        let stale = pattern(420 * 1024, 19);
+        let (s_body, f_body) = (stale.clone(), data.clone());
+        let srv_etag = MockServer::start(move |req, seq| match seq {
+            0 => HttpReply::ok(s_body.clone())
+                .header("ETag", "\"v1\"")
+                .cut(cut_at),
+            _ => {
+                if req.if_range.as_deref() == Some("\"v1\"") {
+                    HttpReply::ok(f_body.clone()).header("ETag", "\"v2\"")
+                } else {
+                    HttpReply::ranged(&f_body, req.range.as_deref(), Some("\"v2\""), true)
+                }
+            }
+        })
+        .await;
+        let dir_etag = TempDir::new("single-if-range");
+        let m_etag = manifest(
+            &dir_etag,
+            vec![],
+            vec![dist(
+                "etag.bin",
+                &data,
+                vec![srv_etag.url("/etag.bin")],
+                Restrict::default(),
+            )],
+            vec![],
+        );
+        let mut opts = fast_opts();
+        opts.retries = 1;
+        let r_etag = direct_engine(opts.clone())
+            .run(&m_etag, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(r_etag.items[0].outcome, Outcome::Fetched);
+        assert_eq!(fs::read(dir_etag.distdir().join("etag.bin")).unwrap(), data);
+        let reqs_etag = srv_etag.requests();
+        assert_eq!(
+            reqs_etag.len(),
+            2,
+            "expected cut + 200 reset: {reqs_etag:?}"
+        );
+        assert_eq!(
+            reqs_etag[1].range.as_deref(),
+            Some(format!("bytes={cut_at}-").as_str())
+        );
+        assert_eq!(reqs_etag[1].if_range.as_deref(), Some("\"v1\""));
+
+        // 3. N-08: weak ETag on attempt 0 must NOT be sent in If-Range.
+        let w_body = data.clone();
+        let srv_weak = MockServer::start(move |req, seq| match seq {
+            0 => HttpReply::ok(w_body.clone())
+                .header("ETag", "W/\"weak1\"")
+                .cut(cut_at),
+            _ => HttpReply::ranged(&w_body, req.range.as_deref(), Some("W/\"weak1\""), true),
+        })
+        .await;
+        let dir_weak = TempDir::new("single-weak-etag");
+        let m_weak = manifest(
+            &dir_weak,
+            vec![],
+            vec![dist(
+                "weak.bin",
+                &data,
+                vec![srv_weak.url("/weak.bin")],
+                Restrict::default(),
+            )],
+            vec![],
+        );
+        let r_weak = direct_engine(opts)
+            .run(&m_weak, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(r_weak.items[0].outcome, Outcome::Fetched);
+        let reqs_weak = srv_weak.requests();
+        assert_eq!(reqs_weak.len(), 2);
+        assert_eq!(
+            reqs_weak[1].if_range, None,
+            "weak ETag must never be sent in If-Range"
         );
     });
 }

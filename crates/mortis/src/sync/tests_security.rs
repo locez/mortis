@@ -19,16 +19,18 @@ use mortis_plan::RepoSyncStatus;
 use super::engine::{SyncEmergeLogger, SyncRunOutcome, execute_sync, resolve_fallback_eprefix};
 use super::git_fastpath::{build_git_ls_remote_args, parse_tracking_remote_ref};
 use super::git_verify::{
-    GIT_SECURITY_CONFIG, build_git_repo_prefix, build_git_verify_commit_args, validate_git_operand,
-    verified_repo_owner_uid,
+    EPHEMERAL_GPG_CONF, GIT_SECURITY_CONFIG, build_git_repo_prefix, build_git_verify_commit_args,
+    discover_repo_filter_drivers, is_valid_commit_oid, parse_git_filter_drivers,
+    validate_git_operand, verified_repo_owner_uid,
 };
 use super::postsync::discover_executable_scripts_with;
 use super::proc::{
-    SyncUserSpec, ToolEnv, apply_portage_root_env, apply_sync_user_drop, apply_tool_env,
-    collect_make_conf_proxy_envs, current_effective_uid, select_temp_base_for_user,
+    ActiveProcessRegistry, SyncCtx, SyncUserSpec, ToolEnv, apply_portage_root_env,
+    apply_sync_user_drop, apply_tool_env, collect_make_conf_proxy_envs, current_effective_uid,
+    select_temp_base_for_user,
 };
-use super::rsync::relocate_excluded_entries;
-use super::tests::{SyncFixture, run_git_ok};
+use super::rsync::{build_rsync_args, relocate_excluded_entries};
+use super::tests::{SyncFixture, run_git_ok, sample_repo};
 
 #[test]
 fn s02_sync_emerge_logger_rejects_symlinks_and_fifos_and_preserves_existing_mode() {
@@ -245,11 +247,30 @@ fn s04_git_rejects_dash_operands_and_neutralizes_poisoned_config_on_host_git() {
         ],
     );
 
-    // Checkout through our hardened repo prefix must disable both `filter.lfs`
-    // and custom `filter.evil` drivers without running either command.
+    // Checkout through our hardened repo prefix (fed by Git's own `--local
+    // --includes` filter discovery) must disable both `filter.lfs` and custom
+    // `filter.evil` drivers without running either command.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sync_ctx = SyncCtx {
+        config_root: PathBuf::from("/"),
+        root: PathBuf::from("/"),
+        eprefix: String::new(),
+        proxy_envs: Vec::new(),
+        procs: std::sync::Arc::new(ActiveProcessRegistry::new()),
+        path_override: None,
+        command_timeout: Some(std::time::Duration::from_secs(10)),
+    };
+    let discovered = rt
+        .block_on(discover_repo_filter_drivers(&repo_dir, &sync_ctx, None))
+        .unwrap();
+    assert_eq!(discovered, vec!["evil".to_owned()]);
+
     fs::remove_file(repo_dir.join("data.txt")).unwrap();
     fs::remove_file(repo_dir.join("blob.bin")).unwrap();
-    let mut co_args = build_git_repo_prefix(&repo_dir, false);
+    let mut co_args = build_git_repo_prefix(&repo_dir, false, &discovered);
     co_args.extend(["checkout", "--force", "HEAD"].into_iter().map(Into::into));
     let co_out = Command::new("git")
         .args(&co_args)
@@ -277,7 +298,7 @@ fn s04_git_rejects_dash_operands_and_neutralizes_poisoned_config_on_host_git() {
     );
 
     // `protocol.ext.allow=never` blocks `ext::` even when `.git/config` sets `always`.
-    let mut ext_args = build_git_repo_prefix(&repo_dir, false);
+    let mut ext_args = build_git_repo_prefix(&repo_dir, false, &discovered);
     ext_args.extend(
         [
             "ls-remote".to_owned(),
@@ -296,7 +317,7 @@ fn s04_git_rejects_dash_operands_and_neutralizes_poisoned_config_on_host_git() {
     assert!(!pwn_ext.exists(), "ext:: transport executed!");
 
     // `core.sshCommand=false` blocks poisoned `core.sshCommand`.
-    let mut ssh_args = build_git_repo_prefix(&repo_dir, false);
+    let mut ssh_args = build_git_repo_prefix(&repo_dir, false, &discovered);
     ssh_args.extend(
         ["ls-remote", "--", "ssh://example.invalid/repo.git"]
             .into_iter()
@@ -311,7 +332,7 @@ fn s04_git_rejects_dash_operands_and_neutralizes_poisoned_config_on_host_git() {
     assert!(!pwn_ssh.exists(), "poisoned core.sshCommand executed!");
 
     // `verify-commit --` passes `--` before target_ref and pins all security keys.
-    let vc_args = build_git_verify_commit_args(&repo_dir, "HEAD", false);
+    let vc_args = build_git_verify_commit_args(&repo_dir, "HEAD", false, &discovered);
     assert!(vc_args.windows(2).any(|w| w == ["--", "HEAD"]));
     for (k, v) in GIT_SECURITY_CONFIG {
         assert!(vc_args.contains(&format!("{k}={v}").into()));
@@ -431,6 +452,7 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         "GIT_GRAFT_FILE",
         "GIT_SUPER_PREFIX",
         "GIT_CONFIG",
+        "GIT_CONFIG_SYSTEM",
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
         "GIT_EXEC_PATH",
@@ -443,6 +465,9 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         "GIT_EXTERNAL_DIFF",
         "GIT_PAGER",
         "GIT_EDITOR",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
         "GPG_TTY",
         "GPG_AGENT_INFO",
         "PINENTRY_USER_DATA",
@@ -463,6 +488,7 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
     }
     for required in [
         ("gpg.openpgp.program", "gpg"),
+        ("core.pager", ""),
         ("core.autocrlf", "false"),
         ("core.eol", "lf"),
         ("submodule.recurse", "false"),
@@ -723,6 +749,168 @@ fn e2_03_e2_05_make_conf_proxy_forwarding_and_eprefix_precedence() {
         assert!(
             logged.trim_end().ends_with("|http://mc-https.invalid:3128"),
             "{logged:?}"
+        );
+    }
+}
+
+#[test]
+fn n02_n03_n06_git_include_filters_rsync_suid_strip_and_gpg_weak_digests() {
+    // 1. Pure filter-key parser handles dotted driver names, skips lowercase `lfs`,
+    //    preserves case-distinct `LFS`, and fails closed on `=`, newlines, or truncation.
+    assert_eq!(parse_git_filter_drivers("").unwrap(), Vec::<String>::new());
+    assert_eq!(
+        parse_git_filter_drivers(
+            "filter.lfs.smudge\0filter.LFS.smudge\0filter.my.dotted.drv.process\0filter.my.dotted.drv.clean\0"
+        )
+        .unwrap(),
+        vec!["LFS".to_owned(), "my.dotted.drv".to_owned()]
+    );
+    for bad in [
+        "filter.has=eq.smudge\0",
+        "filter.bad\nline.smudge\0",
+        "filter.bad\rline.smudge\0",
+        "filter..smudge\0",
+        "filter.unterminated.smudge",
+    ] {
+        assert!(
+            parse_git_filter_drivers(bad).is_err(),
+            "must reject {bad:?}"
+        );
+    }
+
+    // 2. Real Git filter discovery follows `[include]` and configs padded >256 KiB,
+    //    neutralizes dotted filter drivers during real `mortis sync`, and fails
+    //    closed on unsafe driver names or malformed `.git/config`.
+    let fx = SyncFixture::new("n02-git-include-filter");
+    let (uri, _, work) = fx.init_bare_git_repo("incfilt");
+    fs::write(work.join(".gitattributes"), "*.dat filter=inc.dotted\n").unwrap();
+    fs::write(work.join("payload.dat"), "v1\n").unwrap();
+    run_git_ok(&work, &["add", ".gitattributes", "payload.dat"]);
+    run_git_ok(&work, &["commit", "-m", "v1"]);
+    run_git_ok(&work, &["push", "origin", "HEAD"]);
+
+    let repo_dir = fx.path("repos/incfilt");
+    assert!(
+        Command::new("git")
+            .args(["clone", "-q", &uri, repo_dir.to_str().unwrap()])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let pwn_inc = fx.path("pwn-inc-filter");
+    fs::write(
+        repo_dir.join(".git/extra.cfg"),
+        format!(
+            "[filter \"inc.dotted\"]\n\tsmudge = touch '{}'; cat\n\tclean = touch '{}'; cat\n\trequired = true\n",
+            pwn_inc.display(),
+            pwn_inc.display()
+        ),
+    )
+    .unwrap();
+    let mut cfg = fs::read_to_string(repo_dir.join(".git/config")).unwrap();
+    // Pad past 256 KiB (defeating naive bounded line scanners) and hide via `[include]`.
+    cfg.push_str(&"# padding-comment-line\n".repeat(13_000));
+    cfg.push_str("[include]\n\tpath = extra.cfg\n");
+    fs::write(repo_dir.join(".git/config"), &cfg).unwrap();
+
+    fx.commit_and_push(&work, "payload.dat", "v2\n", "v2");
+    fx.write_repos_conf(
+        "incfilt.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = incfilt\n\n\
+             [incfilt]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\nvolatile = no\n",
+            repo_dir.display(),
+        ),
+    );
+    let SyncRunOutcome::Completed { report, .. } =
+        execute_sync(&fx.sync_opts(), false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(report.is_success(), "{report:?}");
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("payload.dat")).unwrap(),
+        "v2\n"
+    );
+    assert!(
+        !pwn_inc.exists(),
+        "included >256 KiB dotted filter driver must NEVER execute"
+    );
+
+    // Unsafe `=` driver name fails closed on sync!
+    fs::write(
+        repo_dir.join(".git/extra.cfg"),
+        "[filter \"evil=drv\"]\n\tsmudge = true\n",
+    )
+    .unwrap();
+    let SyncRunOutcome::Completed { report: r_bad, .. } =
+        execute_sync(&fx.sync_opts(), false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(r_bad.repos[0].status, RepoSyncStatus::Failed);
+
+    // Malformed `.git/config` (git config exit 128) fails closed!
+    fs::write(repo_dir.join(".git/extra.cfg"), "[broken\n").unwrap();
+    let SyncRunOutcome::Completed {
+        report: r_corrupt, ..
+    } = execute_sync(&fx.sync_opts(), false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert_eq!(r_corrupt.repos[0].status, RepoSyncStatus::Failed);
+
+    // 3. N-03: direct rsync builder enforces `--chmod=ug-s` even after extra opts
+    //    trying to re-enable SUID/SGID.
+    let mut r_repo = sample_repo("ov", true, Some("rsync"));
+    r_repo.volatile = Some(false);
+    r_repo.sync_rsync_extra_opts = vec!["--chmod=ug+s".into()];
+    r_repo.sync_rsync_verify_metamanifest = Some(false);
+    let r_args = build_rsync_args(
+        &r_repo,
+        "rsync://example.invalid/ov",
+        &r_repo.location,
+        None,
+        false,
+    );
+    let ug_plus = r_args
+        .iter()
+        .position(|a| a == "--chmod=ug+s")
+        .expect("extra opt present");
+    let ug_minus_last = r_args
+        .iter()
+        .rposition(|a| a == "--chmod=ug-s")
+        .expect("--chmod=ug-s present");
+    assert!(
+        ug_minus_last > ug_plus,
+        "--chmod=ug-s must appear after sync-rsync-extra-opts: {r_args:?}"
+    );
+    r_repo.sync_rsync_extra_opts.clear();
+    let r_base = build_rsync_args(
+        &r_repo,
+        "rsync://example.invalid/ov",
+        &r_repo.location,
+        None,
+        false,
+    );
+    assert!(r_base.contains(&OsString::from("--chmod=ug-s")));
+
+    // 4. N-06: commit OID validator (SHA-1 & SHA-256) and ephemeral gpg.conf weak digests.
+    assert!(is_valid_commit_oid(&"a".repeat(40)));
+    assert!(is_valid_commit_oid(&"0123456789abcdef".repeat(4)));
+    assert!(!is_valid_commit_oid("HEAD"));
+    assert!(!is_valid_commit_oid(&"a".repeat(39)));
+    assert!(!is_valid_commit_oid(&format!("-{}", "a".repeat(39))));
+    for directive in [
+        "weak-digest MD5",
+        "weak-digest SHA1",
+        "weak-digest RIPEMD160",
+    ] {
+        assert!(
+            EPHEMERAL_GPG_CONF.contains(directive),
+            "missing {directive} in EPHEMERAL_GPG_CONF"
         );
     }
 }

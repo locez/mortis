@@ -5,7 +5,6 @@
 mod common;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -145,7 +144,7 @@ fn run_mock(
 ) -> (FetchReport, Vec<Recorded>) {
     let dir = TempDir::new(tag);
     if let Some(prefix) = partial {
-        fs::write(dir.distdir().join(format!("{name}.__download__")), prefix).unwrap();
+        common::write_partial(&dir.distdir().join(format!("{name}.__download__")), prefix);
     }
     let m = manifest(
         &dir,

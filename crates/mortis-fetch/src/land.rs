@@ -254,14 +254,40 @@ fn create_private_temp(path: &Path) -> io::Result<(File, FileId)> {
     Ok((file, file_id(&meta)))
 }
 
+fn current_effective_uid() -> u32 {
+    if mortis_store::hooks::is_effective_root() {
+        return 0;
+    }
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:")
+                && let Some(euid_str) = rest.split_whitespace().nth(1)
+                && let Ok(uid) = euid_str.parse::<u32>()
+            {
+                return uid;
+            }
+        }
+    }
+    fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(u32::MAX)
+}
+
 /// Opens or atomically creates a temp download file (`0600`) with
 /// `O_NOFOLLOW | O_NONBLOCK` and `fstat(S_ISREG)`.
 ///
 /// Creation uses `O_CREAT | O_EXCL` first; on `EEXIST`, falls back to a
-/// non-creating open (rejecting symlinks and FIFOs!). When `!resume`, any
-/// pre-existing shared/hardlinked regular file is unlinked and recreated as a
-/// private `0600` inode so no other user holds a writable fd to it.
+/// non-creating open (rejecting symlinks and FIFOs!). For both fresh and
+/// resumed opens, any pre-existing file not exclusively owned by the current
+/// effective UID with private `0600` permissions (or hardlinked when `!resume`)
+/// is verified by `(dev, ino)`, unlinked, and recreated as a private `0600`
+/// inode so no other user holds a writable fd to it; hardlinked temp files on
+/// resume fail closed.
 pub(crate) fn open_temp_file(path: &Path, resume: bool) -> io::Result<(File, FileId)> {
+    open_temp_file_for_uid(path, resume, current_effective_uid())
+}
+
+fn open_temp_file_for_uid(path: &Path, resume: bool, euid: u32) -> io::Result<(File, FileId)> {
     match create_private_temp(path) {
         Ok(res) => return Ok(res),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -275,26 +301,27 @@ pub(crate) fn open_temp_file(path: &Path, resume: bool) -> io::Result<(File, Fil
         .open(path)?;
     let meta = verify_regular(&file, path)?;
     let id = file_id(&meta);
-    if !resume {
-        if (meta.mode() & 0o077) != 0 || meta.nlink() > 1 {
-            drop(file);
-            let cur = fs::symlink_metadata(path)?;
-            if !cur.file_type().is_file() || file_id(&cur) != id {
-                return Err(invalid_input(format!(
-                    "temp file changed unexpectedly: {}",
-                    path.display()
-                )));
-            }
-            fs::remove_file(path)?;
-            return create_private_temp(path);
-        }
-        file.set_len(0)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    } else if meta.nlink() > 1 {
+    if resume && meta.nlink() > 1 {
         return Err(invalid_input(format!(
             "refusing hardlinked temp file: {}",
             path.display()
         )));
+    }
+    if meta.uid() != euid || (meta.mode() & 0o077) != 0 || meta.nlink() > 1 {
+        drop(file);
+        let cur = fs::symlink_metadata(path)?;
+        if !cur.file_type().is_file() || file_id(&cur) != id {
+            return Err(invalid_input(format!(
+                "temp file changed unexpectedly: {}",
+                path.display()
+            )));
+        }
+        fs::remove_file(path)?;
+        return create_private_temp(path);
+    }
+    if !resume {
+        file.set_len(0)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok((file, id))
 }
@@ -750,6 +777,55 @@ mod tests {
         );
         assert_eq!(fresh_file.metadata().unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::read(&orig).unwrap(), b"shared");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_temp_file_recreates_shared_mode_or_foreign_owner_on_resume_and_fresh() {
+        let dir = scratch("temp-owner-mode");
+        let euid = current_effective_uid();
+        let other_euid = euid.wrapping_add(1);
+
+        // 1. Group/world-accessible (0o644) existing temp file on resume is
+        //    unlinked and recreated as an empty private 0o600 inode.
+        let shared = dir.join("shared.__download__");
+        fs::write(&shared, b"partial-data").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+        let old_id = file_id(&fs::symlink_metadata(&shared).unwrap());
+        let (recreated, new_id) = open_temp_file_for_uid(&shared, true, euid).unwrap();
+        assert_ne!(
+            new_id, old_id,
+            "0o644 temp file on resume must be replaced with a fresh private inode"
+        );
+        let new_meta = recreated.metadata().unwrap();
+        assert_eq!(new_meta.mode() & 0o777, 0o600);
+        assert_eq!(new_meta.len(), 0);
+        drop(recreated);
+
+        // 2. Private 0o600 owned by current euid IS preserved intact on resume.
+        fs::write(&shared, b"owned-prefix").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
+        let priv_id = file_id(&fs::symlink_metadata(&shared).unwrap());
+        let (resumed, resumed_id) = open_temp_file_for_uid(&shared, true, euid).unwrap();
+        assert_eq!(resumed_id, priv_id);
+        assert_eq!(resumed.metadata().unwrap().len(), 12);
+        drop(resumed);
+
+        // 3. Foreign-owned (meta.uid() != euid) private 0o600 file is replaced
+        //    on BOTH resume == true and resume == false.
+        for resume in [true, false] {
+            fs::write(&shared, b"foreign-data").unwrap();
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
+            let foreign_id = file_id(&fs::symlink_metadata(&shared).unwrap());
+            let (fresh, fresh_id) = open_temp_file_for_uid(&shared, resume, other_euid).unwrap();
+            assert_ne!(
+                fresh_id, foreign_id,
+                "foreign-owned temp file (resume={resume}) must be unlinked and recreated"
+            );
+            assert_eq!(fresh.metadata().unwrap().mode() & 0o777, 0o600);
+            assert_eq!(fresh.metadata().unwrap().len(), 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
