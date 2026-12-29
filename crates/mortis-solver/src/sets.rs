@@ -28,7 +28,7 @@ use mortis_store::vdb::{VdbIndex, vdb_packages_owning_in_eroot};
 
 use crate::sets_var::{eval_variable_set, vdb_slot_atom};
 use crate::target::{TargetError, format_set_did_you_mean};
-use crate::updates::{ScopedUpdates, rewrite_dep_atom};
+use crate::updates::ScopedUpdates;
 
 const CORE_BUILTINS: [&str; 8] = [
     "installed",
@@ -229,6 +229,7 @@ fn expand_set_inner(
         "system" => {
             return push_raw_atoms(
                 updates,
+                vdb,
                 "@system",
                 sets.system.iter().map(String::as_str),
                 strict,
@@ -238,6 +239,7 @@ fn expand_set_inner(
         "profile" => {
             return push_raw_atoms(
                 updates,
+                vdb,
                 "@profile",
                 sets.profile.iter().map(String::as_str),
                 strict,
@@ -248,6 +250,7 @@ fn expand_set_inner(
             let pkg_atoms = selected_package_atoms(config);
             push_raw_atoms(
                 updates,
+                vdb,
                 "@selected",
                 pkg_atoms.iter().map(String::as_str),
                 strict,
@@ -259,6 +262,7 @@ fn expand_set_inner(
             let pkg_atoms = selected_package_atoms(config);
             return push_raw_atoms(
                 updates,
+                vdb,
                 "@selected-packages",
                 pkg_atoms.iter().map(String::as_str),
                 strict,
@@ -457,6 +461,7 @@ fn expand_configured_set(
         "portage.sets.profiles.PackagesSystemSet" => {
             return push_raw_atoms(
                 updates,
+                vdb,
                 "@system",
                 config.sets.system.iter().map(String::as_str),
                 strict,
@@ -466,6 +471,7 @@ fn expand_configured_set(
         "portage.sets.ProfilePackageSet.ProfilePackageSet" => {
             return push_raw_atoms(
                 updates,
+                vdb,
                 "@profile",
                 config.sets.profile.iter().map(String::as_str),
                 strict,
@@ -476,6 +482,7 @@ fn expand_configured_set(
             let pkg_atoms = selected_package_atoms(config);
             push_raw_atoms(
                 updates,
+                vdb,
                 "@selected",
                 pkg_atoms.iter().map(String::as_str),
                 strict,
@@ -487,6 +494,7 @@ fn expand_configured_set(
             let pkg_atoms = selected_package_atoms(config);
             return push_raw_atoms(
                 updates,
+                vdb,
                 "@selected-packages",
                 pkg_atoms.iter().map(String::as_str),
                 strict,
@@ -536,8 +544,7 @@ fn expand_configured_set(
         if let Some(sub) = t.strip_prefix('@') {
             expand_set_inner(config, updates, vdb, sub, visited, cache, strict, out)?;
         } else if let Ok(atom) = t.parse::<DepAtom>() {
-            let u = updates.for_repo(atom.repo.as_deref());
-            out.push_atom(rewrite_dep_atom(u, &atom));
+            out.push_atom(updates.rewrite_root_atom(vdb, &atom));
         } else if strict {
             return Err(TargetError {
                 summary: format!(
@@ -649,8 +656,7 @@ fn expand_raw_entries<'a>(
         if let Some(sub) = t.strip_prefix('@') {
             expand_set_inner(config, updates, vdb, sub, visited, cache, strict, out)?;
         } else if let Ok(atom) = t.parse::<DepAtom>() {
-            let u = updates.for_repo(atom.repo.as_deref());
-            out.push_atom(rewrite_dep_atom(u, &atom));
+            out.push_atom(updates.rewrite_root_atom(vdb, &atom));
         } else if strict {
             return Err(TargetError {
                 summary: format!("invalid or unrecognized entry '{t}' in {source_label}"),
@@ -666,6 +672,7 @@ fn expand_raw_entries<'a>(
 
 fn push_raw_atoms<'a>(
     updates: &ScopedUpdates,
+    vdb: &VdbIndex,
     source_label: &str,
     raws: impl IntoIterator<Item = &'a str>,
     strict: bool,
@@ -677,8 +684,7 @@ fn push_raw_atoms<'a>(
             continue;
         }
         if let Ok(atom) = t.parse::<DepAtom>() {
-            let u = updates.for_repo(atom.repo.as_deref());
-            out.push_atom(rewrite_dep_atom(u, &atom));
+            out.push_atom(updates.rewrite_root_atom(vdb, &atom));
         } else if strict {
             return Err(TargetError {
                 summary: format!("invalid or unrecognized entry '{t}' in {source_label}"),

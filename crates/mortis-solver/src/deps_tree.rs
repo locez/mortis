@@ -18,8 +18,7 @@ use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::SolverData;
 use crate::target::{format_did_you_mean, resolve_solver_target};
 use crate::updates::{
-    ScopedUpdates, build_effective_vdb_index, rewrite_dep_atom, rewrite_dep_expr,
-    vdb_indices_for_effective_cpn,
+    ScopedUpdates, build_effective_vdb_index, rewrite_dep_expr, vdb_indices_for_effective_cpn,
 };
 
 /// Options controlling forward dependency tree expansion in [`deps_tree`].
@@ -125,7 +124,7 @@ pub fn deps_tree(
             "invalid target atom '{trimmed}': blockers are not supported"
         )));
     }
-    let target_atom = rewrite_dep_atom(updates.for_repo(target_atom.repo.as_deref()), &target_atom);
+    let target_atom = updates.rewrite_root_atom(&data.vdb, &target_atom);
 
     let empty_use = BTreeSet::new();
     let root_grounded = GroundedAtom::from_dep_atom(&target_atom, &empty_use);

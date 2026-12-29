@@ -15,7 +15,7 @@ use mortis_store::cache::EbuildHydrator;
 use crate::provider::SolverData;
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set};
 use crate::target::parse_bare_template;
-use crate::updates::{ScopedUpdates, rewrite_dep_atom, rewrite_dep_expr};
+use crate::updates::{ScopedUpdates, rewrite_dep_expr};
 
 /// Maximum BFS expansion rounds per hydration closure call.
 pub(crate) const MAX_HYDRATE_ROUNDS: usize = 8;
@@ -172,7 +172,7 @@ fn add_atom_or_bare_seed(
         return;
     }
     if let Ok(atom) = trimmed.parse::<DepAtom>() {
-        let rewritten = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
+        let rewritten = updates.rewrite_root_atom(&data.vdb, &atom);
         if data.repos.has_uncached(&rewritten.cpn) {
             seeds.insert(rewritten.cpn);
         }

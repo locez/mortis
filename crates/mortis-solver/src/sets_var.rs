@@ -74,30 +74,18 @@ pub(crate) fn eval_variable_set(
         ) {
             return None;
         }
-        let inc_atoms: Vec<DepAtom> = includes
-            .iter()
-            .map(|s| {
-                s.parse::<DepAtom>()
-                    .ok()
-                    .map(|a| rewrite_dep_atom(updates.for_repo(a.repo.as_deref()), &a))
-            })
-            .collect::<Option<_>>()?;
-        let exc_atoms: Vec<DepAtom> = excludes
-            .iter()
-            .map(|s| {
-                s.parse::<DepAtom>()
-                    .ok()
-                    .map(|a| rewrite_dep_atom(updates.for_repo(a.repo.as_deref()), &a))
-            })
-            .collect::<Option<_>>()?;
-        let exc_out_atoms: Vec<DepAtom> = excludes_output
-            .iter()
-            .map(|s| {
-                s.parse::<DepAtom>()
-                    .ok()
-                    .map(|a| rewrite_dep_atom(updates.for_repo(a.repo.as_deref()), &a))
-            })
-            .collect::<Option<_>>()?;
+        let filters = |values: &[&str]| {
+            values
+                .iter()
+                .map(|s| {
+                    let atom = s.parse::<DepAtom>().ok()?;
+                    Some(updates.rewrite_root_atom(vdb, &atom))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let inc_atoms = filters(&includes)?;
+        let exc_atoms = filters(&excludes)?;
+        let exc_out_atoms = filters(&excludes_output)?;
 
         let prof = profile_iuse_eff.as_ref().unwrap();
         let mut out = Vec::new();

@@ -23,7 +23,7 @@ use resolvo::SolvableId;
 use crate::intern::SolvableEntry;
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
-use crate::updates::{ScopedUpdates, rewrite_dep_atom};
+use crate::updates::ScopedUpdates;
 
 /// Matches packages against `@system`, `@profile`, `@world_sets`, `@selected`,
 /// and explicit non-`--oneshot` CLI targets (Portage `_emerge/resolver/output.py:check_system_world`).
@@ -57,7 +57,7 @@ impl WorldMatcher {
         let mut system_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in &sets.system {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let atom = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
+                let atom = updates.rewrite_root_atom(vdb, &atom);
                 system_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -67,7 +67,7 @@ impl WorldMatcher {
         let mut profile_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in &sets.profile {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let atom = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
+                let atom = updates.rewrite_root_atom(vdb, &atom);
                 profile_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()
@@ -110,7 +110,7 @@ impl WorldMatcher {
         let mut selected_by_cpn: HashMap<Cpn, Vec<DepAtom>> = HashMap::new();
         for raw in selected_only_atoms(config) {
             if let Ok(atom) = raw.parse::<DepAtom>() {
-                let atom = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
+                let atom = updates.rewrite_root_atom(vdb, &atom);
                 selected_by_cpn
                     .entry(atom.cpn.clone())
                     .or_default()

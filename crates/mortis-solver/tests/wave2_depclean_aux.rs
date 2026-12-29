@@ -511,3 +511,221 @@ fn p12_and_d21_per_repo_updates_isolation_and_secondary_query_paths() {
         tree.root.children
     );
 }
+
+#[test]
+fn world_move_uses_the_installed_packages_repository() {
+    for (origin, expected) in [("gentoo", "legacy"), ("overlay", "modern")] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 10);
+        scoped_move(&mut eco, "overlay", "dev-libs/legacy", "dev-libs/modern");
+        eco.vdb("dev-libs/legacy-1.0").repo_name(origin);
+        eco.repo("dev-libs/legacy-2.0").repo_name("gentoo");
+        eco.repo("dev-libs/modern-2.0").repo_name("overlay");
+        eco.world(&["dev-libs/legacy"]);
+        let data = eco.build();
+
+        let clean =
+            Engine::depclean_loaded(&data.config, &data.vdb, &DepcleanRequest::default()).unwrap();
+        assert!(clean.remove.is_empty(), "{origin}: {:?}", clean.remove);
+        let report = why(&data.config, &data.vdb, "dev-libs/legacy").unwrap();
+        assert!(report.targets[0].protected);
+        for target in ["@world", "dev-libs/legacy", "=dev-libs/legacy-2.0"] {
+            let mut request = req(&[target]);
+            request.update = true;
+            let plan = Engine::resolve_loaded(&data, &request);
+            assert_eq!(
+                cpvs(&plan),
+                [format!("dev-libs/{expected}-2.0")],
+                "{origin}, {target}"
+            );
+        }
+    }
+}
+
+fn scoped_move(eco: &mut EcoBuilder, repo: &str, old: &str, new: &str) {
+    let entry = UpdateEntry::Move {
+        old: old.parse().unwrap(),
+        new: new.parse().unwrap(),
+    };
+    eco.config.updates.entries.push(entry.clone());
+    eco.config
+        .repo_updates
+        .entry(repo.into())
+        .or_default()
+        .entries
+        .push(entry);
+}
+
+#[test]
+fn post_update_roots_match_unmigrated_vdb_before_unrelated_moves() {
+    for slot_move in [true, false] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 10);
+        let target = if slot_move {
+            let entry = UpdateEntry::SlotMove {
+                atom: Box::new("dev-libs/mid".parse().unwrap()),
+                old_slot: "0".parse().unwrap(),
+                new_slot: "1".parse().unwrap(),
+            };
+            eco.config.updates.entries.push(entry.clone());
+            eco.config
+                .repo_updates
+                .entry("gentoo".into())
+                .or_default()
+                .entries
+                .push(entry);
+            eco.vdb("dev-libs/mid-1");
+            "dev-libs/mid:1"
+        } else {
+            scoped_move(&mut eco, "gentoo", "dev-libs/old", "dev-libs/mid");
+            eco.vdb("dev-libs/old-1").slot("1");
+            "dev-libs/mid"
+        };
+        scoped_move(&mut eco, "overlay", "dev-libs/mid", "dev-libs/other");
+        eco.repo("dev-libs/mid-2").slot("1");
+        eco.repo("dev-libs/other-2").slot("1").repo_name("overlay");
+        eco.world(&[target]);
+        let data = eco.build();
+        let clean =
+            Engine::depclean_loaded(&data.config, &data.vdb, &DepcleanRequest::default()).unwrap();
+        assert!(clean.remove.is_empty(), "{target}: {:?}", clean.remove);
+        assert!(why(&data.config, &data.vdb, target).unwrap().targets[0].protected);
+        let mut r = req(&["@world"]);
+        r.update = true;
+        assert_eq!(cpvs(&Engine::resolve_loaded(&data, &r)), ["dev-libs/mid-2"]);
+        assert_eq!(
+            deps_tree(&data, target, DepsTreeOptions::default())
+                .unwrap()
+                .root
+                .cpn,
+            "dev-libs/mid"
+        );
+        assert_eq!(
+            why_all(&data.config, &data.repos, &data.vdb, target)
+                .unwrap()
+                .target_cpn,
+            "dev-libs/mid"
+        );
+        let targeted = DepcleanRequest {
+            targets: vec![target.into()],
+            deselect: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Engine::depclean_loaded(&data.config, &data.vdb, &targeted)
+                .unwrap()
+                .deselect_atoms,
+            [target]
+        );
+    }
+}
+
+#[test]
+fn upgrade_and_fresh_targets_do_not_inherit_unrelated_moves() {
+    for repo in [Some("gentoo"), Some(""), Some("removed"), None] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 10);
+        scoped_move(&mut eco, "overlay", "dev-libs/legacy", "dev-libs/modern");
+        if let Some(origin) = repo {
+            eco.vdb("dev-libs/legacy-1").repo_name(origin);
+            eco.world(&["dev-libs/legacy"]);
+        }
+        eco.repo("dev-libs/legacy-2").slot("2");
+        eco.repo("dev-libs/modern-2").slot("2").repo_name("overlay");
+        eco.repo("app-misc/block-1").rdepend("!dev-libs/legacy");
+        let data = eco.build();
+        for atom in [
+            "=dev-libs/legacy-2",
+            ">=dev-libs/legacy-2",
+            "dev-libs/legacy:2",
+        ] {
+            let mut r = req(&[atom]);
+            r.update = true;
+            let plan = Engine::resolve_loaded(&data, &r);
+            assert_eq!(cpvs(&plan), ["dev-libs/legacy-2"], "{atom} {repo:?}");
+        }
+        assert_eq!(
+            cpvs(&Engine::resolve_loaded(
+                &data,
+                &req(&["dev-libs/legacy::overlay"])
+            )),
+            ["dev-libs/modern-2"]
+        );
+        if repo.is_some() {
+            assert!(
+                why(&data.config, &data.vdb, "dev-libs/legacy")
+                    .unwrap()
+                    .targets[0]
+                    .protected
+            );
+            let plan = Engine::resolve_loaded(&data, &req(&["app-misc/block"]));
+            assert_eq!(plan.conflict.unwrap().reason, ConflictReason::Blocker);
+        }
+    }
+}
+
+#[test]
+fn unslotted_mixed_origins_follow_best_match_but_slot_pins_win() {
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 10);
+    scoped_move(&mut eco, "overlay", "dev-libs/legacy", "dev-libs/modern");
+    eco.vdb("dev-libs/legacy-1").slot("1");
+    eco.vdb("dev-libs/legacy-2").slot("2").repo_name("overlay");
+    eco.repo("dev-libs/legacy-1.1").slot("1");
+    eco.repo("dev-libs/modern-2.1")
+        .slot("2")
+        .repo_name("overlay");
+    eco.world(&["dev-libs/legacy"]);
+    let data = eco.build();
+    for (atom, expected) in [
+        ("@world", "dev-libs/modern-2.1"),
+        ("dev-libs/legacy:1", "dev-libs/legacy-1.1"),
+    ] {
+        let mut r = req(&[atom]);
+        r.update = true;
+        assert_eq!(cpvs(&Engine::resolve_loaded(&data, &r)), [expected]);
+    }
+}
+
+#[test]
+fn variable_set_filters_follow_installed_repositories() {
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 10);
+    for pkg in ["rust", "skip", "excluded"] {
+        scoped_move(
+            &mut eco,
+            "overlay",
+            &format!("dev-lang/{pkg}"),
+            &format!("dev-lang/{pkg}-other"),
+        );
+    }
+    eco.config.sets.configured_sets.insert(
+        "rust-filter".into(),
+        configured_set(
+            "portage.sets.dbapi.VariableSet",
+            &[
+                ("variable", "BDEPEND"),
+                ("includes", "dev-lang/rust"),
+                ("excludes", "dev-lang/skip"),
+                ("excludes_output", "dev-lang/excluded"),
+            ],
+        ),
+    );
+    eco.vdb("dev-lang/rust-1");
+    eco.vdb("dev-lang/skip-1");
+    for (pkg, dep) in [
+        ("app-misc/keep-1", "dev-lang/rust"),
+        ("app-misc/drop-1", "dev-lang/rust dev-lang/skip"),
+        ("dev-lang/excluded-1", "dev-lang/rust"),
+    ] {
+        eco.vdb(pkg).bdepend(dep);
+        eco.repo(pkg);
+    }
+    assert_eq!(
+        cpvs(&Engine::resolve_loaded(
+            &eco.build(),
+            &req(&["@rust-filter"])
+        )),
+        ["app-misc/keep-1"]
+    );
+}

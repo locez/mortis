@@ -19,7 +19,7 @@ use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::model::{DepClass, GroundedAtom};
 use crate::sets::SetExpansionCache;
 use crate::target::{VdbTargetResult, format_did_you_mean, one_line_desc, resolve_vdb_target};
-use crate::updates::{ScopedUpdates, rewrite_dep_atom};
+use crate::updates::ScopedUpdates;
 
 /// Maximum reverse-dependency hops traced from a target up toward a root.
 const MAX_DEPTH: usize = 16;
@@ -153,9 +153,7 @@ pub(crate) fn why_with_expander(
     let updates = ScopedUpdates::from_config(config);
 
     let atom = match resolve_vdb_target(vdb, &updates, trimmed, "target") {
-        VdbTargetResult::Atom(atom) => {
-            rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom)
-        }
+        VdbTargetResult::Atom(atom) => updates.rewrite_root_atom(vdb, &atom),
         VdbTargetResult::NotInstalled { suggestion } => {
             let msg = match suggestion {
                 Some(dym) => format!("no installed package matching '{trimmed}' ({dym})"),

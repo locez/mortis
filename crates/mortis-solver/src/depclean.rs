@@ -22,8 +22,7 @@ use crate::provider::exclude::FilterPattern;
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
 use crate::target::{VdbTargetResult, format_did_you_mean, resolve_vdb_target};
 use crate::updates::{
-    ScopedUpdates, build_effective_vdb_index, rewrite_dep_atom, rewrite_dep_expr,
-    vdb_indices_for_effective_cpn,
+    ScopedUpdates, build_effective_vdb_index, rewrite_dep_expr, vdb_indices_for_effective_cpn,
 };
 
 /// Origin of a reverse-dependency protection edge in [`DepcleanCtx`].
@@ -287,7 +286,7 @@ pub(crate) fn compute_depclean(
             let Ok(atom) = raw.parse::<DepAtom>() else {
                 continue;
             };
-            let rewritten = rewrite_dep_atom(ctx.updates.for_repo(atom.repo.as_deref()), &atom);
+            let rewritten = ctx.updates.rewrite_root_atom(vdb, &atom);
             let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             let hits = ctx.matching_vdb_indices(&g);
             if !hits.is_empty()
@@ -407,8 +406,7 @@ impl<'a> DepcleanCtx<'a> {
             }
             match trimmed.parse::<DepAtom>() {
                 Ok(atom) => {
-                    let rewritten =
-                        rewrite_dep_atom(self.updates.for_repo(atom.repo.as_deref()), &atom);
+                    let rewritten = self.updates.rewrite_root_atom(self.vdb, &atom);
                     let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
                     self.protect_atom(&RevSource::System, &g);
                 }
@@ -431,8 +429,7 @@ impl<'a> DepcleanCtx<'a> {
             }
             match trimmed.parse::<DepAtom>() {
                 Ok(atom) => {
-                    let rewritten =
-                        rewrite_dep_atom(self.updates.for_repo(atom.repo.as_deref()), &atom);
+                    let rewritten = self.updates.rewrite_root_atom(self.vdb, &atom);
                     let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
                     self.protect_atom(&RevSource::Profile, &g);
                 }
@@ -505,7 +502,7 @@ impl<'a> DepcleanCtx<'a> {
                     continue;
                 }
             };
-            let rewritten = rewrite_dep_atom(self.updates.for_repo(atom.repo.as_deref()), &atom);
+            let rewritten = self.updates.rewrite_root_atom(self.vdb, &atom);
             let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             if deselect_targeted
                 && self
@@ -941,7 +938,7 @@ fn parse_atom_list(
         }
         match resolve_vdb_target(vdb, updates, trimmed, label) {
             VdbTargetResult::Atom(atom) => {
-                let rewritten = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
+                let rewritten = updates.rewrite_root_atom(vdb, &atom);
                 out.push((trimmed.to_owned(), rewritten));
             }
             VdbTargetResult::NotInstalled { suggestion } => {

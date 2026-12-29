@@ -10,16 +10,12 @@ use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr};
 use crate::target::{TargetError, resolve_solver_target};
-use crate::updates::rewrite_dep_atom;
 
 impl PortageProvider<'_> {
     pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, TargetError> {
         let st = self.state.borrow();
         let atom = resolve_solver_target(self.data, st.known_slots.keys(), raw)?;
-        Ok(rewrite_dep_atom(
-            self.updates.for_repo(atom.repo.as_deref()),
-            &atom,
-        ))
+        Ok(self.updates.rewrite_root_atom(&self.data.vdb, &atom))
     }
 
     pub(super) fn is_provided(&self, atom: &DepAtom) -> bool {

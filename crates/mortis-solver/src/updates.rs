@@ -183,6 +183,7 @@ pub(crate) struct ScopedUpdates {
     /// Precomputed O(1) reverse move index (`final_cpn -> all historical old CPNs`).
     reverse_moves: HashMap<Cpn, Vec<Cpn>>,
     scoped_active: bool,
+    main_repo: String,
 }
 
 fn collect_reverse_moves_into(u: &RepoUpdates, out: &mut HashMap<Cpn, BTreeSet<Cpn>>) {
@@ -241,6 +242,7 @@ impl ScopedUpdates {
             by_repo,
             reverse_moves,
             scoped_active,
+            main_repo: config.main_repo.clone(),
         }
     }
 
@@ -249,38 +251,62 @@ impl ScopedUpdates {
         self.global.raw.is_empty() && self.by_repo.values().all(|u| u.raw.is_empty())
     }
 
-    fn indexed_for_repo(&self, repo: Option<&str>) -> Option<&IndexedUpdates> {
-        let Some(name) = repo.filter(|r| !r.is_empty()) else {
-            return Some(&self.global);
-        };
+    /// Portage uses the main repository's updates for installed packages
+    /// whose original repository is missing or no longer configured.
+    pub(crate) fn for_repo(&self, repo: Option<&str>) -> &IndexedUpdates {
         if !self.scoped_active {
-            return Some(&self.global);
+            return &self.global;
         }
-        self.by_repo.get(name)
+        repo.and_then(|name| self.by_repo.get(name))
+            .or_else(|| self.by_repo.get(&self.main_repo))
+            .unwrap_or(&EMPTY_UPDATES)
     }
 
-    /// Returns updates scoped to `repo` (`[direct masters..., repo]`) when
-    /// per-repo updates are active, or `global` for unqualified/synthetic data.
-    pub(crate) fn for_repo(&self, repo: Option<&str>) -> &IndexedUpdates {
-        self.indexed_for_repo(repo).unwrap_or(&EMPTY_UPDATES)
+    /// Like Portage's world update, rewrite one root using the best installed
+    /// match. An unslotted atom spanning repositories follows one origin only.
+    /// Slot-qualified roots select their own origin before comparing versions.
+    pub(crate) fn rewrite_root_atom(&self, vdb: &VdbIndex, atom: &DepAtom) -> DepAtom {
+        if !self.scoped_active {
+            return self.global.rewrite_dep_atom(atom);
+        }
+        if let Some(repo) = &atom.repo {
+            return self
+                .by_repo
+                .get(repo)
+                .unwrap_or(&EMPTY_UPDATES)
+                .rewrite_dep_atom(atom);
+        }
+        // The VDB may still store the name and slot from before a move.
+        // A bumped version or a new slot can still identify the installed
+        // origin by name. Never borrow moves from an unrelated alias.
+        let best = std::iter::once(&atom.cpn)
+            .chain(self.reverse_moves.get(&atom.cpn).into_iter().flatten())
+            .flat_map(|cpn| vdb.get(cpn))
+            .filter_map(|pkg| {
+                let (cpv, slot) = self.effective_vdb_cpv_slot(pkg);
+                if pkg.cpn != atom.cpn && cpv.cpn() != atom.cpn {
+                    return None;
+                }
+                let strict = atom.matches_pkg(&pkg.cpv, Some(&pkg.slot), Some(&pkg.repo))
+                    || atom.matches_pkg(&cpv, Some(&slot), Some(&pkg.repo));
+                Some((strict, pkg))
+            })
+            .max_by_key(|(strict, pkg)| (*strict, &pkg.cpv.version, pkg.counter));
+        match best {
+            Some((_, pkg)) => self.for_repo(Some(&pkg.repo)).rewrite_dep_atom(atom),
+            None => atom.clone(),
+        }
     }
 
     /// Returns the post-updates effective `(Cpv, Slot)` for an installed VDB package.
     pub(crate) fn effective_vdb_cpv_slot(&self, vdb: &VdbPkg) -> (Cpv, Slot) {
-        let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-        match self.indexed_for_repo(repo) {
-            Some(idx) => idx.effective_vdb_cpv_slot(vdb),
-            None => (vdb.cpv.clone(), vdb.slot.clone()),
-        }
+        self.for_repo(Some(&vdb.repo)).effective_vdb_cpv_slot(vdb)
     }
 
     /// Returns the post-updates effective `(Cpv, Slot)` for a binary package.
     pub(crate) fn effective_binpkg_cpv_slot(&self, pkg: &BinpkgEntry) -> (Cpv, Slot) {
-        let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-        match self.indexed_for_repo(repo) {
-            Some(idx) => idx.effective_binpkg_cpv_slot(pkg),
-            None => (pkg.cpv.clone(), pkg.slot.clone()),
-        }
+        self.for_repo(Some(&pkg.repo))
+            .effective_binpkg_cpv_slot(pkg)
     }
 
     /// Returns all known pre-move CPN aliases that map onto `target` under any
