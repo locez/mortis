@@ -1,14 +1,16 @@
 //! Post-solve `-u` skipped-update diagnostics explaining why higher visible
 //! repository versions could not be selected.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use mortis_plan::SkippedUpdate;
 use mortis_pms::{Cpn, DepAtom, parse_dep_expr};
 use resolvo::SolvableId;
 
 use crate::intern::SolvableEntry;
-use crate::model::{ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::model::{
+    ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
+};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
 use crate::updates::rewrite_dep_expr;
 
@@ -137,14 +139,32 @@ fn diagnose_skipped_candidate(
     } else {
         1
     };
+    let cross_root = provider.is_cross_root();
+    if cross_root
+        && let Some(diag) = diagnose_broot_deps(provider, cand_pkg, &cand_meta.eff_use.enabled)
+    {
+        return diag;
+    }
 
-    for raw in [
-        &cand_pkg.rdepend,
-        &cand_pkg.depend,
-        &cand_pkg.bdepend,
-        &cand_pkg.idepend,
-        &cand_pkg.pdepend,
-    ] {
+    let dep_fields: [&str; 5] = if cross_root {
+        [
+            &cand_pkg.rdepend,
+            &cand_pkg.depend,
+            "",
+            "",
+            &cand_pkg.pdepend,
+        ]
+    } else {
+        [
+            &cand_pkg.rdepend,
+            &cand_pkg.depend,
+            &cand_pkg.bdepend,
+            &cand_pkg.idepend,
+            &cand_pkg.pdepend,
+        ]
+    };
+
+    for raw in dep_fields {
         if raw.trim().is_empty() {
             continue;
         }
@@ -329,7 +349,35 @@ fn inspect_single_atom(
         // A visible repo candidate satisfies `atom` — inspect 1 hop deeper or record conflict.
         if hops_left > 0 {
             let dep_pkg = &data.repos.packages[dep_ri];
-            for raw in [&dep_pkg.rdepend, &dep_pkg.depend, &dep_pkg.bdepend] {
+            let cross_root = provider.is_cross_root();
+            if cross_root
+                && let Some(sub_diag) =
+                    diagnose_broot_deps(provider, dep_pkg, &dep_meta.eff_use.enabled)
+            {
+                let mut cands = vec![format!(
+                    "via {}::{} requiring {}",
+                    dep_pkg.cpv,
+                    dep_pkg.repo,
+                    sub_diag.required_atom.as_deref().unwrap_or("dependency")
+                )];
+                cands.extend(sub_diag.candidates);
+                return Some(SkipDiagnosis {
+                    reason: sub_diag.reason,
+                    required_atom: Some(atom.to_string()),
+                    candidates: cands,
+                });
+            }
+            let sub_fields: [&str; 4] = if cross_root {
+                [&dep_pkg.rdepend, &dep_pkg.depend, "", ""]
+            } else {
+                [
+                    &dep_pkg.rdepend,
+                    &dep_pkg.depend,
+                    &dep_pkg.bdepend,
+                    &dep_pkg.idepend,
+                ]
+            };
+            for raw in sub_fields {
                 if raw.trim().is_empty() {
                     continue;
                 }
@@ -543,7 +591,12 @@ fn diagnose_reverse_constraints(
         };
         let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
         let vdb_updates = provider.updates().for_repo(vdb_repo);
-        for raw in [rdepend, idepend, pdepend] {
+        let idep = if provider.is_cross_root() {
+            ""
+        } else {
+            idepend
+        };
+        for raw in [rdepend, idep, pdepend] {
             if !cand_pkg_names.iter().any(|pkg| raw.contains(pkg.as_str())) {
                 continue;
             }
@@ -626,6 +679,38 @@ fn check_reverse_atom(
             atom.to_string(),
             format!("required by {scope}{owner_label}"),
         ));
+    }
+    None
+}
+
+fn diagnose_broot_deps(
+    provider: &PortageProvider<'_>,
+    pkg: &mortis_store::cache::RepoPkg,
+    enabled: &BTreeSet<String>,
+) -> Option<SkipDiagnosis> {
+    let broot = provider.broot()?;
+    let pkg_updates = provider.updates().for_repo(Some(&pkg.repo));
+    for (dep_class, raw) in [("BDEPEND", &pkg.bdepend), ("IDEPEND", &pkg.idepend)] {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(mut expr) = parse_dep_expr(raw) else {
+            continue;
+        };
+        rewrite_dep_expr(pkg_updates, &mut expr);
+        let grounded = ground_dep_expr_for_eapi(&expr, enabled, &pkg.eapi);
+        if let Some(missing) =
+            broot.first_unsatisfied(&grounded, provider.updates(), provider.evaluator())
+        {
+            return Some(SkipDiagnosis {
+                reason: format!("unsatisfied host BROOT {dep_class}"),
+                required_atom: Some(missing),
+                candidates: vec![format!(
+                    "not installed in BROOT {}",
+                    broot.broot_path().display()
+                )],
+            });
+        }
     }
     None
 }

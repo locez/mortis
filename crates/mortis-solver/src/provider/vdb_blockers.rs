@@ -89,10 +89,11 @@ impl PortageProvider<'_> {
                     kept.pdepend.as_str(),
                 ),
             };
+            let idep = if self.is_cross_root() { "" } else { idepend };
             let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
             let kept_updates = self.updates.for_repo(kept_repo);
             let mentions = target_aliases.iter().any(|pkg| {
-                [rdepend, idepend, pdepend]
+                [rdepend, idep, pdepend]
                     .iter()
                     .any(|raw| raw.contains(pkg.as_str()))
             });
@@ -100,7 +101,7 @@ impl PortageProvider<'_> {
                 continue;
             }
             let mut needed_exprs = Vec::new();
-            for raw in [rdepend, idepend, pdepend] {
+            for raw in [rdepend, idep, pdepend] {
                 if raw.trim().is_empty() {
                     continue;
                 }
@@ -163,6 +164,7 @@ pub(super) fn collect_vdb_reverse_blockers(
     updates: &ScopedUpdates,
     evaluator: &UseEvaluator,
     dynamic_deps: bool,
+    cross_root: bool,
 ) -> HashMap<Cpn, Vec<VdbReverseBlocker>> {
     let mut by_cpn: HashMap<Cpn, Vec<VdbReverseBlocker>> = HashMap::new();
     let profile_iuse = evaluator.profile_iuse_effective();
@@ -170,8 +172,9 @@ pub(super) fn collect_vdb_reverse_blockers(
     for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
         let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
         let vdb_updates = updates.for_repo(vdb_repo);
-        let has_vdb_bang =
-            vdb.rdepend.contains('!') || vdb.idepend.contains('!') || vdb.pdepend.contains('!');
+        let has_vdb_bang = vdb.rdepend.contains('!')
+            || (!cross_root && vdb.idepend.contains('!'))
+            || vdb.pdepend.contains('!');
         // Fast path: blockers never carry `:=` slot-op bindings, so reading the
         // live ebuild's runtime dep fields directly avoids full 5-field `DepExpr`
         // parsing/rewriting in `substitute_live_pkg_deps` across all 1,300+ VDB pkgs.
@@ -199,7 +202,8 @@ pub(super) fn collect_vdb_reverse_blockers(
         } else {
             continue;
         };
-        if !rdepend.contains('!') && !idepend.contains('!') && !pdepend.contains('!') {
+        let idep = if cross_root { "" } else { idepend };
+        if !rdepend.contains('!') && !idep.contains('!') && !pdepend.contains('!') {
             continue;
         }
         let mut eff_iuse = vdb.iuse_effective.clone().unwrap_or_else(|| {
@@ -216,7 +220,7 @@ pub(super) fn collect_vdb_reverse_blockers(
             .filter(|f| eff_iuse.contains(*f))
             .cloned()
             .collect();
-        for raw in [rdepend, idepend, pdepend] {
+        for raw in [rdepend, idep, pdepend] {
             if !raw.contains('!') {
                 continue;
             }

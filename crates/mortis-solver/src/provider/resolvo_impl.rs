@@ -510,7 +510,6 @@ impl DependencyProvider for PortageProvider<'_> {
                                     &grounded,
                                     &self.updates,
                                     &self.evaluator,
-                                    &|a| self.is_grounded_provided(a),
                                 ) {
                                     let sid = self.state.borrow_mut().arena.intern_exclusion(
                                         ExclusionTag::BrootUnsatisfied {
@@ -583,7 +582,6 @@ impl DependencyProvider for PortageProvider<'_> {
                                     &grounded,
                                     &self.updates,
                                     &self.evaluator,
-                                    &|a| self.is_grounded_provided(a),
                                 ) {
                                     let sid = self.state.borrow_mut().arena.intern_exclusion(
                                         ExclusionTag::BrootUnsatisfied {

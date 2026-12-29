@@ -294,8 +294,13 @@ impl<'a> PortageProvider<'a> {
             request.oneshot,
             set_cache,
         );
-        let vdb_reverse_blockers =
-            collect_vdb_reverse_blockers(data, &updates, &evaluator, request.dynamic_deps);
+        let vdb_reverse_blockers = collect_vdb_reverse_blockers(
+            data,
+            &updates,
+            &evaluator,
+            request.dynamic_deps,
+            cross_root,
+        );
         let libc_cpns = collect_installed_libc_cpns(&data.vdb, &updates);
         let broot = broot_vdb
             .as_ref()
@@ -369,6 +374,11 @@ impl<'a> PortageProvider<'a> {
     /// Returns `true` when cross-root (`ROOT != /`) build-host `BROOT` separation is active.
     pub(crate) fn is_cross_root(&self) -> bool {
         self.broot.is_some()
+    }
+
+    /// Accesses the active host `BROOT` resolver when cross-root mode is enabled.
+    pub(crate) fn broot(&self) -> Option<&BrootResolver> {
+        self.broot.as_ref()
     }
 
     /// Accesses the precomputed per-repository scoped `profiles/updates` index.

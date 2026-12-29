@@ -1052,3 +1052,86 @@ fn verbose_conflicts_expands_skipped_updates_unsat_candidates_and_cycles() {
     assert!(!cyc_vc_hints.contains("... and"), "{cyc_vc_hints}");
     assert_eq!(cyc_vc_hints.matches("mortis weave -1").count(), 4);
 }
+
+#[test]
+fn skipped_updates_respect_cross_root_broot_and_include_idepend_in_single_root() {
+    // (1) Single-root 1-hop deeper skipped-update inspection includes `IDEPEND`.
+    let mut eco_single = EcoBuilder::new();
+    eco_single.vdb("app-misc/app-1.0");
+    eco_single.repo("app-misc/app-1.0");
+    eco_single.repo("app-misc/app-2.0").rdepend("dev-libs/mid");
+    eco_single
+        .repo("dev-libs/mid-1.0")
+        .idepend("dev-build/masked-itool");
+    eco_single
+        .repo("dev-build/masked-itool-1.0")
+        .keywords("~amd64");
+    eco_single.world(&["app-misc/app"]);
+    let mut r_single = req(&["@world"]);
+    r_single.update = true;
+    r_single.deep = true;
+    let p_single = Engine::resolve_loaded(&eco_single.build(), &r_single);
+    assert_eq!(p_single.status, ResolveStatus::Resolved);
+    let sk_single = p_single
+        .skipped_updates
+        .iter()
+        .find(|s| s.cp_slot == "app-misc/app:0")
+        .expect("expected skipped update for app-misc/app");
+    assert_eq!(sk_single.required_atom.as_deref(), Some("dev-libs/mid"));
+    assert!(
+        sk_single
+            .candidates
+            .iter()
+            .any(|c| c.contains("dev-build/masked-itool")),
+        "expected 1-hop IDEPEND root cause, got: {sk_single:?}"
+    );
+
+    // (2) Cross-root: satisfied host BROOT BDEPEND/IDEPEND and kept target VDB IDEPEND
+    //     must NOT misattribute skipped updates; missing BROOT BDEPEND IS diagnosed cleanly.
+    let tmp = common::TempFsRoot::new("s07-skipped");
+    let target_root = tmp.path().join("target_root");
+    let broot = tmp.path().join("broot");
+    common::write_vdb_pkg(&broot, "dev-build", "host-tool-1.0", "0", "");
+
+    let mut eco_cr = EcoBuilder::new();
+    eco_cr.config.root = target_root;
+    eco_cr.config.broot = Some(broot);
+    eco_cr.vdb("app-misc/kept-1.0").idepend("<app-misc/app-2.0");
+    eco_cr.vdb("app-misc/app-1.0");
+    eco_cr.repo("app-misc/app-1.0");
+    eco_cr
+        .repo("app-misc/app-2.0")
+        .bdepend("dev-build/host-tool")
+        .rdepend("dev-libs/missing-target");
+    // Masked in target repo so a naive target-ROOT BDEPEND check would falsely blame it.
+    eco_cr.repo("dev-build/host-tool-1.0").keywords("~amd64");
+    eco_cr.vdb("app-misc/broot-held-1.0");
+    eco_cr.repo("app-misc/broot-held-1.0");
+    eco_cr
+        .repo("app-misc/broot-held-2.0")
+        .bdepend("dev-build/not-on-broot");
+    eco_cr.world(&["app-misc/kept", "app-misc/app", "app-misc/broot-held"]);
+
+    let p_cr = Engine::resolve_loaded(&eco_cr.build(), &r_single);
+    assert_eq!(p_cr.status, ResolveStatus::Resolved, "{:?}", p_cr.conflict);
+    let sk_app = p_cr
+        .skipped_updates
+        .iter()
+        .find(|s| s.cp_slot == "app-misc/app:0")
+        .expect("expected skipped update for app-misc/app");
+    assert_eq!(
+        sk_app.required_atom.as_deref(),
+        Some("dev-libs/missing-target"),
+        "must blame target RDEPEND rather than satisfied BROOT BDEPEND or kept IDEPEND: {sk_app:?}"
+    );
+    let sk_bh = p_cr
+        .skipped_updates
+        .iter()
+        .find(|s| s.cp_slot == "app-misc/broot-held:0")
+        .expect("expected skipped update for app-misc/broot-held");
+    assert!(
+        sk_bh.reason.contains("BROOT BDEPEND")
+            && sk_bh.required_atom.as_deref() == Some("dev-build/not-on-broot"),
+        "expected BROOT BDEPEND diagnosis, got: {sk_bh:?}"
+    );
+}

@@ -1000,3 +1000,52 @@ fn autounmask_use_and_keyword_atoms_upgrade_specificity_when_shadowed_by_user_ru
     apply_changes_in_memory(&mut e_kw2, &c_kw.config_changes);
     assert!(Engine::resolve_loaded(&e_kw2.build(), &req(&["dev-libs/kw-ov"])).is_resolved());
 }
+
+#[test]
+fn usepkgonly_mixed_unsat_blocker_with_unblocked_binpkg_replacement_stays_fixable() {
+    let build = || {
+        let mut eco = EcoBuilder::new();
+        eco.world(&["dev-libs/old"]);
+        eco.vdb("dev-libs/old-1.0");
+        eco.binpkg("dev-libs/old-2.0", 1);
+        eco.binpkg("dev-libs/kw-dep-1.0", 1).keywords("~amd64");
+        eco.binpkg("app-misc/top-1.0", 1)
+            .rdepend("!<dev-libs/old-2.0 dev-libs/kw-dep");
+        eco
+    };
+    let mut r = req(&["app-misc/top"]);
+    r.oneshot = true;
+    r.usepkg = true;
+    r.usepkgonly = true;
+
+    let c = Engine::resolve_loaded(&build().build(), &r)
+        .conflict
+        .expect("expected keyword UNSAT under --usepkgonly");
+    assert!(
+        c.is_purely_fixable(),
+        "unblocked binpkg replacement dev-libs/old-2.0 must keep sibling keyword fixable: {c:?}"
+    );
+    assert_eq!(
+        c.config_changes,
+        vec![ConfigChange::Keyword {
+            atom: "=dev-libs/kw-dep-1.0".into(),
+            keyword: "~amd64".into(),
+            reason: Some("accept ~amd64 keyword".into()),
+        }]
+    );
+
+    let mut eco2 = build();
+    apply_changes_in_memory(&mut eco2, &c.config_changes);
+    let p2 = Engine::resolve_loaded(&eco2.build(), &r);
+    assert!(p2.is_resolved(), "{:?}", p2.conflict);
+    let mut got = cpvs(&p2);
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "app-misc/top-1.0",
+            "dev-libs/kw-dep-1.0",
+            "dev-libs/old-2.0"
+        ]
+    );
+}

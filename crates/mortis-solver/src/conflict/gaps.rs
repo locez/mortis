@@ -904,7 +904,32 @@ fn probe_blocker_atom(
                         )
                 })
             });
-        if !has_unblocked_repo {
+        let has_unblocked_binpkg = provider.binpkgs_enabled()
+            && provider
+                .binpkg_indices_for_cpn(&atom.cpn)
+                .iter()
+                .any(|&bi| {
+                    let p = &data.binpkgs.packages[bi];
+                    if p.is_remote && !provider.remote_binpkgs_enabled() {
+                        return false;
+                    }
+                    let cm = provider.cached_binpkg_meta(bi);
+                    if cm.slot.slot != m.slot.slot || cm.matches_atom(atom) {
+                        return false;
+                    }
+                    cm.excluded.is_none()
+                        || matches!(
+                            inspect_binpkg_gaps(
+                                provider,
+                                bi,
+                                &[],
+                                cm.excluded.as_ref(),
+                                allow_license,
+                            ),
+                            FixResult::Fixable(_)
+                        )
+                });
+        if !has_unblocked_repo && !has_unblocked_binpkg {
             return FixResult::unfixable_conj();
         }
     }

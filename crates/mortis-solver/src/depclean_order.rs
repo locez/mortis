@@ -32,12 +32,11 @@ pub(crate) fn order_removals(
         let enabled = ctx.enabled_use(u);
         let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         let pkg_updates = ctx.updates().for_repo(pkg_repo);
-        let mut classes: Vec<(&str, u8)> = vec![
-            (&pkg.pdepend, 0),
-            (&pkg.depend, 1),
-            (&pkg.rdepend, 2),
-            (&pkg.idepend, 3),
-        ];
+        let mut classes: Vec<(&str, u8)> =
+            vec![(&pkg.pdepend, 0), (&pkg.depend, 1), (&pkg.rdepend, 2)];
+        if !ctx.is_cross_root() {
+            classes.push((&pkg.idepend, 3));
+        }
         if ctx.include_host_bdeps() {
             classes.push((&pkg.bdepend, 1));
         }

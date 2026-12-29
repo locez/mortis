@@ -367,6 +367,10 @@ impl<'a> DepcleanCtx<'a> {
         self.with_bdeps && !self.cross_root
     }
 
+    pub(crate) fn is_cross_root(&self) -> bool {
+        self.cross_root
+    }
+
     pub(crate) fn vdb_len(&self) -> usize {
         self.vdb.packages.len()
     }
@@ -727,11 +731,13 @@ impl<'a> DepcleanCtx<'a> {
         let mut raws: Vec<(DepClass, &str)> = vec![
             (DepClass::Rdepend, &pkg.rdepend),
             (DepClass::Pdepend, &pkg.pdepend),
-            (DepClass::Idepend, &pkg.idepend),
         ];
+        // D-03: exclude host `IDEPEND`/`BDEPEND` when depcleaning an alternate `ROOT != /`.
+        if !self.cross_root {
+            raws.push((DepClass::Idepend, &pkg.idepend));
+        }
         if self.with_bdeps {
             raws.push((DepClass::Depend, &pkg.depend));
-            // D-03: exclude host `BDEPEND` when depcleaning an alternate `ROOT != /`.
             if !self.cross_root {
                 raws.push((DepClass::Bdepend, &pkg.bdepend));
             }

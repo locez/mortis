@@ -365,3 +365,136 @@ fn any_of_prefers_in_graph_pdepend_and_rdepend_on_fresh_and_emptytree() {
     assert!(plan_fallback.is_resolved(), "{:?}", plan_fallback.conflict);
     assert!(cpvs(&plan_fallback).contains(&"app-misc/anyof-heavy-1.0"));
 }
+
+#[test]
+fn any_of_prefers_in_graph_vdb_over_orphan_vdb_and_preserves_nested_blocker_tiers() {
+    // (1) `virtual/secret-service` pattern: orphan VDB `gnome-keyring` (branch 0) vs
+    //     in-graph VDB `kwallet-runtime[keyring]` (branch 1, pulled by `@world` `plasma-workspace`).
+    let mut eco_ss = EcoBuilder::new();
+    eco_ss.vdb("virtual/secret-service-0-r2").rdepend(
+        "|| ( gnome-base/gnome-keyring >=kde-frameworks/kwallet-runtime-6.18.0[keyring] )",
+    );
+    eco_ss.repo("virtual/secret-service-0-r2").rdepend(
+        "|| ( gnome-base/gnome-keyring >=kde-frameworks/kwallet-runtime-6.18.0[keyring] )",
+    );
+    eco_ss
+        .binpkg("virtual/secret-service-0-r2", 1)
+        .build_time(1_700_000_000)
+        .rdepend(
+            "|| ( gnome-base/gnome-keyring >=kde-frameworks/kwallet-runtime-6.18.0[keyring] )",
+        );
+    eco_ss
+        .vdb("gnome-base/gnome-keyring-50.0")
+        .build_time(1_700_000_000);
+    eco_ss
+        .repo("gnome-base/gnome-keyring-50.0")
+        .rdepend("app-crypt/gcr");
+    eco_ss
+        .binpkg("gnome-base/gnome-keyring-50.0", 2)
+        .build_time(1_700_000_900)
+        .rdepend("app-crypt/gcr");
+    eco_ss.repo("app-crypt/gcr-3.41.2-r2");
+    eco_ss
+        .binpkg("app-crypt/gcr-3.41.2-r2", 1)
+        .build_time(1_700_000_900);
+    eco_ss
+        .vdb("kde-frameworks/kwallet-runtime-6.32.0")
+        .iuse("+keyring")
+        .use_flags(&["keyring"])
+        .build_time(1_700_000_000);
+    eco_ss
+        .binpkg("kde-frameworks/kwallet-runtime-6.32.0", 1)
+        .iuse("+keyring")
+        .use_flags(&["keyring"])
+        .build_time(1_700_000_000);
+    eco_ss
+        .vdb("kde-plasma/plasma-workspace-6.3.0")
+        .rdepend("kde-frameworks/kwallet-runtime[keyring]")
+        .build_time(1_700_000_000);
+    eco_ss
+        .binpkg("kde-plasma/plasma-workspace-6.3.0", 1)
+        .rdepend("kde-frameworks/kwallet-runtime[keyring]")
+        .build_time(1_700_000_000);
+    eco_ss.world(&["virtual/secret-service", "kde-plasma/plasma-workspace"]);
+    let data_ss = eco_ss.build();
+
+    let mut r_world = req(&["@world"]);
+    r_world.update = true;
+    r_world.deep = true;
+    r_world.newuse = true;
+    r_world.usepkg = true;
+    r_world.usepkgonly = true;
+    let p_world = Engine::resolve_loaded(&data_ss, &r_world);
+    assert!(p_world.is_resolved(), "{:?}", p_world.conflict);
+    assert!(
+        p_world.actions.is_empty(),
+        "in-graph kwallet-runtime (Tier 0) must beat orphan gnome-keyring (Tier 1): {:?}",
+        cpvs(&p_world)
+    );
+
+    // Without `plasma-workspace` in the graph, neither branch is in-graph, so leftmost
+    // VDB branch `gnome-keyring` (Tier 1) wins and pulls its rebuilt binpkg + `gcr`.
+    let mut r_solo = r_world.clone();
+    r_solo.targets = vec!["virtual/secret-service".into()];
+    let p_solo = Engine::resolve_loaded(&data_ss, &r_solo);
+    assert!(p_solo.is_resolved(), "{:?}", p_solo.conflict);
+    let solo_cpvs = cpvs(&p_solo);
+    assert!(
+        solo_cpvs.contains(&"gnome-base/gnome-keyring-50.0")
+            && solo_cpvs.contains(&"app-crypt/gcr-3.41.2-r2"),
+        "expected leftmost VDB gnome-keyring when kwallet-runtime is not in graph: {solo_cpvs:?}"
+    );
+
+    // (2) `adwaita-icon-theme` pattern: orphan `gtk:4` vs in-graph `librsvg:2` (via `gtk+:3`).
+    let mut eco_adw = EcoBuilder::new();
+    eco_adw.vdb("gui-libs/gtk-4.22.0").slot("4");
+    eco_adw.repo("gui-libs/gtk-4.22.1").slot("4");
+    eco_adw.vdb("gnome-base/librsvg-2.50.0").slot("2");
+    eco_adw.repo("gnome-base/librsvg-2.50.0").slot("2");
+    eco_adw
+        .vdb("x11-libs/gtk+-3.24.0")
+        .slot("3")
+        .rdepend(">=gnome-base/librsvg-2.48:2");
+    eco_adw
+        .repo("x11-libs/gtk+-3.24.0")
+        .slot("3")
+        .rdepend(">=gnome-base/librsvg-2.48:2");
+    eco_adw
+        .vdb("x11-themes/adwaita-icon-theme-50.0")
+        .rdepend("|| ( >=gui-libs/gtk-4.22 >=gnome-base/librsvg-2.48:2 )");
+    eco_adw
+        .repo("x11-themes/adwaita-icon-theme-50.0")
+        .rdepend("|| ( >=gui-libs/gtk-4.22 >=gnome-base/librsvg-2.48:2 )");
+    eco_adw.world(&["x11-themes/adwaita-icon-theme", "x11-libs/gtk+:3"]);
+    let mut r_adw = req(&["@world"]);
+    r_adw.update = true;
+    r_adw.deep = true;
+    let p_adw = Engine::resolve_loaded(&eco_adw.build(), &r_adw);
+    assert!(p_adw.is_resolved(), "{:?}", p_adw.conflict);
+    assert!(
+        p_adw.actions.is_empty(),
+        "in-graph librsvg must beat orphan gtk:4 without pulling gtk-4.22.1: {:?}",
+        cpvs(&p_adw)
+    );
+
+    // (3) Nested `AnyOf` + blocker-on-VDB tier cutoffs (shifted 0..=8):
+    //     blocker branch (Tier 7) loses to viable branch (Tier 6), and nested orphan VDB
+    //     (Tier 1) loses to in-graph VDB (Tier 0).
+    let mut eco_nested = EcoBuilder::new();
+    eco_nested.vdb("app-misc/installed-x-1.0");
+    eco_nested.repo("app-misc/viable-y-1.0");
+    eco_nested
+        .repo("app-misc/nested-blk-1.0")
+        .rdepend("|| ( || ( !app-misc/installed-x app-misc/nonexistent ) app-misc/viable-y )");
+    let p_nblk = Engine::resolve_loaded(&eco_nested.build(), &req(&["app-misc/nested-blk"]));
+    assert!(p_nblk.is_resolved(), "{:?}", p_nblk.conflict);
+    assert!(
+        !p_nblk
+            .actions
+            .iter()
+            .any(|a| a.kind == ActionKind::Uninstall),
+        "nested blocker branch must demote to Tier 7 behind viable branch: {:?}",
+        p_nblk.actions
+    );
+    assert!(cpvs(&p_nblk).contains(&"app-misc/viable-y-1.0"));
+}

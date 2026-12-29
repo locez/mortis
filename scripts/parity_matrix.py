@@ -567,7 +567,6 @@ def _run_eapi5_profile_set_cases(
         if k not in ("ROOT", "PORTAGE_CONFIGROOT", "EPREFIX", "PORTAGE_OVERRIDE_EPREFIX")
     }
     emerge_env = {**base_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
-    mortis_env = {**base_env, **nonroot}
 
     failures = []
     for name, target in (
@@ -580,10 +579,6 @@ def _run_eapi5_profile_set_cases(
             str(mortis_bin),
             "resolve",
             "--ignore-default-opts",
-            "--config-root",
-            str(eprefix),
-            "--root",
-            str(eprefix),
             "--json",
             "--dynamic-deps=n",
             target,
@@ -594,7 +589,7 @@ def _run_eapi5_profile_set_cases(
                 e_cmd,
                 m_cmd,
                 emerge_env=emerge_env,
-                mortis_env=mortis_env,
+                mortis_env=emerge_env,
                 check_repo=True,
             )
         )
@@ -636,7 +631,7 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str
             if k not in ("ROOT", "PORTAGE_CONFIGROOT", "EPREFIX", "PORTAGE_OVERRIDE_EPREFIX")
         }
         emerge_env = {**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(tmp_root)}
-        mortis_env = {**clean_env, **nonroot}
+        mortis_env = emerge_env
 
         cases = [
             # Non-deep single-target & sub-slot cascade
@@ -801,10 +796,6 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str
                 str(mortis_bin),
                 "resolve",
                 "--ignore-default-opts",
-                "--config-root",
-                str(tmp_root),
-                "--root",
-                str(tmp_root),
                 "--json",
                 *flags,
             ]
@@ -831,10 +822,6 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str
             m_cmd = [
                 str(mortis_bin),
                 "resolve",
-                "--config-root",
-                str(tmp_root),
-                "--root",
-                str(tmp_root),
                 "--json",
                 *flags,
             ]
@@ -973,8 +960,8 @@ def _compare_depclean_case(
     te = time.monotonic() - t0
     t1 = time.monotonic()
     pm = run_cmd(
-        [str(mortis_bin), "prune", "-p", "--ignore-default-opts", "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags],
-        env=base_e,
+        [str(mortis_bin), "prune", "-p", "--ignore-default-opts", "--json", *flags],
+        env=em_env,
     )
     tm = time.monotonic() - t1
 
@@ -1025,11 +1012,10 @@ def _compare_ordered_sat_case(
     em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
     e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
     m_cmd = [
-        str(mortis_bin), "resolve", "--ignore-default-opts",
-        "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+        str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags,
     ]
     pe = run_cmd(e_cmd, env=em_env)
-    pm = run_cmd(m_cmd, env=base_e)
+    pm = run_cmd(m_cmd, env=em_env)
     if pe.returncode != pm.returncode:
         msg = f"[{name}] exit code mismatch: emerge={pe.returncode} mortis={pm.returncode}"
         print(f"  [FAIL] {msg}")
@@ -1081,11 +1067,10 @@ def _run_safety_matrix_m89_m96(
                 name,
                 ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags],
                 [
-                    str(mortis_bin), "resolve", "--ignore-default-opts",
-                    "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+                    str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags,
                 ],
                 emerge_env=em_env,
-                mortis_env=base_e,
+                mortis_env=em_env,
                 check_repo=True,
             )
         )
@@ -1266,11 +1251,10 @@ def _run_safety_matrix_m89_m96(
     )
     pm90 = run_cmd(
         [
-            str(mortis_bin), "resolve", "--ignore-default-opts",
-            "--config-root", str(ep90c), "--root", str(ep90c), "--json",
+            str(mortis_bin), "resolve", "--ignore-default-opts", "--json",
             "-1", "--dynamic-deps=n", "=dev-libs/nd-co-lib-2.0",
         ],
-        env={**clean_env, **nonroot},
+        env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep90c)},
     )
     m90_cpvs = sorted(parse_mortis_resolve(pm90.stdout)) if pm90.returncode == 0 else []
     if pe90.returncode == 0 or pm90.returncode != 0 or m90_cpvs != ["app-misc/nd-co-app-2.0", "dev-libs/nd-co-lib-2.0"]:
@@ -1300,11 +1284,10 @@ def _run_safety_matrix_m89_m96(
     # Verify M91b conflict in mortis is marked unfixable with zero config_changes
     pm91 = run_cmd(
         [
-            str(mortis_bin), "resolve", "--ignore-default-opts",
-            "--config-root", str(ep91), "--root", str(ep91), "--json",
+            str(mortis_bin), "resolve", "--ignore-default-opts", "--json",
             "-1K", "--dynamic-deps=n", "app-misc/chost-musl",
         ],
-        env={**clean_env, **nonroot},
+        env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep91)},
     )
     conf91 = json.loads(pm91.stdout).get("conflict") or {}
     if conf91.get("config_changes") or not conf91.get("has_unfixable_conjunctive"):
@@ -1378,11 +1361,10 @@ def _run_safety_matrix_m89_m96(
         )
         pm93 = run_cmd(
             [
-                str(mortis_bin), "resolve", "--ignore-default-opts",
-                "--config-root", str(ep93c), "--root", str(ep93c), "--json",
+                str(mortis_bin), "resolve", "--ignore-default-opts", "--json",
                 flag, "--dynamic-deps=n", "@world",
             ],
-            env={**clean_env, **nonroot},
+            env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep93c)},
         )
         e93 = sorted(parse_emerge_pv(pe93.stdout)) if pe93.returncode == 0 else None
         m93 = sorted(parse_mortis_resolve(pm93.stdout)) if pm93.returncode == 0 else None
@@ -1457,9 +1439,9 @@ def _run_safety_matrix_m89_m96(
     p_hb_dry = run_cmd(
         [
             str(mortis_bin), "weave", "--dry-run", "--json", "--no-hooks", "--ignore-default-opts",
-            "--config-root", str(ep94b), "--root", str(ep94b), "-1", "--dynamic-deps=n", "app-misc/hb-new",
+            "-1", "--dynamic-deps=n", "app-misc/hb-new",
         ],
-        env={**clean_env, **nonroot},
+        env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep94b)},
     )
     if p_hb_dry.returncode != 0 or not any(i.get("cpv") == "app-misc/hb-old-2.0" and i.get("barrier") for i in json.loads(p_hb_dry.stdout).get("items", [])):
         msg = f"[M94d-hard-blocker-barrier] expected hb-old-2.0 barrier before hb-new-1.0 build, rc={p_hb_dry.returncode} out={p_hb_dry.stdout[:300]!r}"
@@ -1507,18 +1489,16 @@ def _run_safety_matrix_m89_m96(
         em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
         e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", *targets]
         m_res_cmd = [
-            str(mortis_bin), "resolve", "--ignore-default-opts",
-            "--config-root", str(eprefix), "--root", str(eprefix), "--json",
+            str(mortis_bin), "resolve", "--ignore-default-opts", "--json",
             "-1", "--dynamic-deps=n", *targets,
         ]
         m_au_cmd = [
             str(mortis_bin), "weave", "--autounmask-write", "--autounmask-continue=n",
-            "--no-hooks", "--ignore-default-opts",
-            "--config-root", str(eprefix), "--root", str(eprefix), "--json",
+            "--no-hooks", "--ignore-default-opts", "--json",
             "-1", "--dynamic-deps=n", *targets,
         ]
         # Confirm both reject before autounmask-write
-        if run_cmd(e_cmd, env=em_env).returncode == 0 or run_cmd(m_res_cmd, env=base_e).returncode == 0:
+        if run_cmd(e_cmd, env=em_env).returncode == 0 or run_cmd(m_res_cmd, env=em_env).returncode == 0:
             msg = f"[{name}] fixture was unexpectedly resolvable before --autounmask-write"
             print(f"  [FAIL] {msg}")
             failures.append(msg)
@@ -1526,7 +1506,7 @@ def _run_safety_matrix_m89_m96(
         applied_total = 0
         last_pau = None
         for _ in range(max_rounds):
-            pau = run_cmd(m_au_cmd, env=base_e)
+            pau = run_cmd(m_au_cmd, env=em_env)
             last_pau = pau
             try:
                 doc = json.loads(pau.stdout)
@@ -1537,7 +1517,7 @@ def _run_safety_matrix_m89_m96(
                 return
             if doc.get("autounmask_applied"):
                 applied_total += len(doc.get("applied_changes", []))
-            if run_cmd(m_res_cmd, env=base_e).returncode == 0:
+            if run_cmd(m_res_cmd, env=em_env).returncode == 0:
                 break
             if not doc.get("autounmask_applied"):
                 break
@@ -1553,7 +1533,7 @@ def _run_safety_matrix_m89_m96(
             return
         # Now BOTH emerge -pv and mortis resolve MUST immediately succeed with identical plans!
         pe = run_cmd(e_cmd, env=em_env)
-        pm = run_cmd(m_res_cmd, env=base_e)
+        pm = run_cmd(m_res_cmd, env=em_env)
         if pe.returncode != 0 or pm.returncode != 0:
             msg = (
                 f"[{name}] post-autounmask resolve failed: emerge={pe.returncode} mortis={pm.returncode} "
@@ -1562,7 +1542,7 @@ def _run_safety_matrix_m89_m96(
             print(f"  [FAIL] {msg}")
             failures.append(msg)
             return
-        failures.extend(compare_sat_case(name, e_cmd, m_res_cmd, emerge_env=em_env, mortis_env=base_e, check_repo=True))
+        failures.extend(compare_sat_case(name, e_cmd, m_res_cmd, emerge_env=em_env, mortis_env=em_env, check_repo=True))
 
     # M96a: flat-file package.{unmask,accept_keywords,license,use} + USE_EXPAND
     ep96a, repo96a, _ = _init_safety_root(sbase / "m96a", arch, chost, extra_make='ACCEPT_LICENSE="-* MIT"\n')
@@ -1612,11 +1592,10 @@ def _run_safety_matrix_m89_m96(
         pau = run_cmd(
             [
                 str(mortis_bin), "weave", "--autounmask-write", "--autounmask-continue=n",
-                "--no-hooks", "--ignore-default-opts",
-                "--config-root", str(ep96c), "--root", str(ep96c), "--json",
+                "--no-hooks", "--ignore-default-opts", "--json",
                 "-1", "--dynamic-deps=n", target,
             ],
-            env=base_e,
+            env=em_env,
         )
         doc = json.loads(pau.stdout)
         cfg_path = ep96c / "etc/portage" / forbidden_file
@@ -1733,14 +1712,13 @@ def _run_dynamic_deps_and_nomerge_tree_m97(
         ign = ["--ignore-default-opts"] if ignore_default_opts else []
         e_cmd = ["emerge", "-pv", "--color=n", *ign, *flags]
         m_cmd = [
-            str(mortis_bin), "resolve", *ign,
-            "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+            str(mortis_bin), "resolve", *ign, "--json", *flags,
         ]
         t0 = time.monotonic()
         pe = run_cmd(e_cmd, env=em_env)
         t_e = time.monotonic() - t0
         t1 = time.monotonic()
-        pm = run_cmd(m_cmd, env=base_e)
+        pm = run_cmd(m_cmd, env=em_env)
         t_m = time.monotonic() - t1
         if pe.returncode != 0 or pm.returncode != 0:
             msg = f"[{name}] unexpected rc: emerge={pe.returncode} mortis={pm.returncode}"
@@ -1823,10 +1801,9 @@ def _run_dynamic_deps_and_nomerge_tree_m97(
         pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags], env=em_env)
         pm = run_cmd(
             [
-                str(mortis_bin), "resolve", "--ignore-default-opts", "--color=n",
-                "--config-root", str(eprefix), "--root", str(eprefix), *flags,
+                str(mortis_bin), "resolve", "--ignore-default-opts", "--color=n", *flags,
             ],
-            env=base_e,
+            env=em_env,
         )
         if pe.returncode != 0 or pm.returncode != 0:
             msg = f"[{name}] unexpected rc: emerge={pe.returncode} mortis={pm.returncode}"
@@ -1890,14 +1867,13 @@ def _run_bdeps_auto_m98(
         em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
         e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
         m_cmd = [
-            str(mortis_bin), "resolve", "--ignore-default-opts",
-            "--config-root", str(eprefix), "--root", str(eprefix), "--json", *flags,
+            str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *flags,
         ]
         t0 = time.monotonic()
         pe = run_cmd(e_cmd, env=em_env)
         t_e = time.monotonic() - t0
         t1 = time.monotonic()
-        pm = run_cmd(m_cmd, env=base_e)
+        pm = run_cmd(m_cmd, env=em_env)
         t_m = time.monotonic() - t1
         if pe.returncode != 0 or pm.returncode != 0:
             msg = (

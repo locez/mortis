@@ -41,14 +41,17 @@ impl BfsCandidate {
 
 impl PortageProvider<'_> {
     /// Scores one `AnyOfBranch` by Portage precedence (lower tuple = preferred):
-    /// 0: already satisfied by installed VDB (without blocking another installed VDB pkg)
-    /// 1: root target
-    /// 2: already unconditionally pulled in merge graph
-    /// 3: upgradable installed `(Cpn, Slot)` provider (D-17)
-    /// 4: binpkg (when `-k/-g`)
-    /// 5: viable positive branch
-    /// 6: viable branch containing a blocker matching another installed VDB package (D-17)
-    /// 7: unviable
+    /// 0: already satisfied by installed VDB AND already in root/merge graph
+    ///    (without blocking another installed VDB pkg)
+    /// 1: already satisfied by installed VDB (orphan VDB, without blocking
+    ///    another installed VDB pkg)
+    /// 2: root target
+    /// 3: already unconditionally pulled in merge graph
+    /// 4: upgradable installed `(Cpn, Slot)` provider (D-17)
+    /// 5: binpkg (when `-k/-g`)
+    /// 6: viable positive branch
+    /// 7: viable branch containing a blocker matching another installed VDB package (D-17)
+    /// 8: unviable
     pub(super) fn score_any_of_branch(
         &self,
         owner_sid: Option<SolvableId>,
@@ -58,6 +61,7 @@ impl PortageProvider<'_> {
         self.ensure_required_graph_slots();
         let owner_meta = owner_sid.and_then(|o| self.state.borrow().meta.get(&o).cloned());
 
+        let mut all_vdb_in_graph = true;
         let mut all_vdb = true;
         let mut all_root_targeted = true;
         let mut all_in_graph = true;
@@ -80,6 +84,7 @@ impl PortageProvider<'_> {
                             });
                         if hits_other_vdb {
                             blocks_installed_vdb = true;
+                            all_vdb_in_graph = false;
                             all_vdb = false;
                             all_root_targeted = false;
                             all_in_graph = false;
@@ -88,11 +93,7 @@ impl PortageProvider<'_> {
                         }
                         continue;
                     }
-                    let vdb_hit = if self.request.empty_tree {
-                        self.has_matching_vdb(atom, true)
-                    } else {
-                        self.has_matching_vdb(atom, false)
-                    };
+                    let vdb_hit = self.has_matching_vdb(atom, self.request.empty_tree);
                     if !vdb_hit {
                         all_vdb = false;
                     }
@@ -111,16 +112,30 @@ impl PortageProvider<'_> {
                         all_viable = false;
                     }
                     let slots = self.matching_slots_for_cpn(&atom.cpn, atom.slot.as_ref());
-                    let root_hit = vdb_hit
-                        || (viable
-                            && slots.iter().any(|s| {
-                                self.root_target_slots
-                                    .contains(&(atom.cpn.clone(), s.clone()))
-                            }));
+                    let is_root_target_slot = slots.iter().any(|s| {
+                        self.root_target_slots
+                            .contains(&(atom.cpn.clone(), s.clone()))
+                    });
+                    let matches_graph_slot = self.matches_required_graph_slot(atom, &slots);
+                    let vdb_in_root_slot = vdb_hit
+                        && slots.iter().any(|s| {
+                            self.root_target_slots
+                                .contains(&(atom.cpn.clone(), s.clone()))
+                                && self
+                                    .canonical_vdb_idx_for_slot(&atom.cpn, s)
+                                    .is_some_and(|vi| {
+                                        (!self.request.empty_tree || !self.is_vdb_force_rebuilt(vi))
+                                            && self.cached_vdb_meta(vi).matches_atom(atom)
+                                    })
+                        });
+                    if !(vdb_hit && (vdb_in_root_slot || matches_graph_slot)) {
+                        all_vdb_in_graph = false;
+                    }
+                    let root_hit = vdb_hit || (viable && is_root_target_slot);
                     if !root_hit {
                         all_root_targeted = false;
                     }
-                    let graph_hit = root_hit || self.matches_required_graph_slot(atom, &slots);
+                    let graph_hit = root_hit || matches_graph_slot;
                     if !graph_hit {
                         all_in_graph = false;
                     }
@@ -170,48 +185,53 @@ impl PortageProvider<'_> {
                         .iter()
                         .map(|(own, it, bi)| self.score_any_of_branch(*own, it, *bi).0)
                         .min()
-                        .unwrap_or(7);
+                        .unwrap_or(8);
                     if best_tier > 0 {
-                        all_vdb = false;
+                        all_vdb_in_graph = false;
                     }
                     if best_tier > 1 {
-                        all_root_targeted = false;
+                        all_vdb = false;
                     }
                     if best_tier > 2 {
-                        all_in_graph = false;
+                        all_root_targeted = false;
                     }
                     if best_tier > 3 {
-                        all_upgradable_vdb = false;
+                        all_in_graph = false;
                     }
                     if best_tier > 4 {
+                        all_upgradable_vdb = false;
+                    }
+                    if best_tier > 5 {
                         all_binpkg = false;
                     }
-                    if best_tier == 6 {
+                    if best_tier == 7 {
                         blocks_installed_vdb = true;
                     }
-                    if best_tier > 6 {
+                    if best_tier > 7 {
                         all_viable = false;
                     }
                 }
             }
         }
 
-        let tier = if all_vdb {
+        let tier = if all_vdb_in_graph {
             0
-        } else if all_root_targeted {
+        } else if all_vdb {
             1
-        } else if all_in_graph {
+        } else if all_root_targeted {
             2
-        } else if all_upgradable_vdb {
+        } else if all_in_graph {
             3
-        } else if all_binpkg {
+        } else if all_upgradable_vdb {
             4
-        } else if all_viable && !blocks_installed_vdb {
+        } else if all_binpkg {
             5
-        } else if all_viable {
+        } else if all_viable && !blocks_installed_vdb {
             6
-        } else {
+        } else if all_viable {
             7
+        } else {
+            8
         };
         (tier, branch_idx)
     }

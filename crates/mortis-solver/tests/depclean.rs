@@ -518,6 +518,7 @@ fn targeted_depclean_allows_unrelated_missing_deps_while_protecting_rdeps_and_li
 
     let mut eco = EcoBuilder::new();
     eco.config.root = tmp.clone();
+    eco.config.broot = Some(tmp.clone());
     eco.config.features.remove("preserve-libs");
     // Unrelated kept @world package has missing RDEPEND, IDEPEND, PDEPEND, AnyOf,
     // DEPEND, and BDEPEND — plus a real RDEPEND on `dev-libs/needed` and ELF link on `elfonly`.

@@ -333,23 +333,149 @@ impl<'a> PortageProvider<'a> {
         cm
     }
 
-    /// Computes the effective sub-slot of the preferred visible upgrade candidate
-    /// for `(cpn, slot)` (used to detect pending `:=` rebuild triggers).
+    /// Returns `true` if installed `vdb_idx` has a same-version rebuild trigger
+    /// (`-N`/`-U`, `--changed-deps`, or `--changed-slot` sub-slot change) that
+    /// `top_meta` (`>= installed`) can satisfy.
+    fn has_same_ver_rebuild_trigger(
+        &self,
+        vdb_idx: usize,
+        vdb_meta: &CandidateMeta,
+        top_meta: &CandidateMeta,
+        equiv_cand: Option<&CandidateMeta>,
+        want_check: bool,
+    ) -> bool {
+        if !want_check || top_meta.cpv.version < vdb_meta.cpv.version {
+            return false;
+        }
+        if self.request.newuse || self.request.changed_use {
+            let (cur_eff, cur_norm_iuse) = if let Some(em) = equiv_cand {
+                (em.eff_use.clone(), em.norm_iuse.clone())
+            } else {
+                let e = self
+                    .evaluator
+                    .eval_use(&PkgMeta::from(&self.data.vdb.packages[vdb_idx]));
+                let n = self.normalize_iuse(&e.iuse);
+                (e, n)
+            };
+            let forced_or_masked: BTreeSet<String> =
+                cur_eff.forced.union(&cur_eff.masked).cloned().collect();
+            if !reinstall_for_flags(
+                self.request.newuse,
+                &forced_or_masked,
+                &vdb_meta.eff_use.enabled,
+                &vdb_meta.norm_iuse,
+                &cur_eff.enabled,
+                &cur_norm_iuse,
+            )
+            .is_empty()
+            {
+                return true;
+            }
+        }
+        if self.request.changed_deps {
+            let vdb_pkg = &self.data.vdb.packages[vdb_idx];
+            let live_eb = self
+                .data
+                .repos
+                .find(&vdb_meta.cpv, vdb_meta.repo_opt())
+                .or_else(|| self.data.repos.find(&vdb_meta.cpv, None));
+            if let Some(eb) = live_eb
+                && self.vdb_deps_differ(vdb_pkg, eb, &vdb_meta.eff_use.enabled)
+            {
+                return true;
+            }
+        }
+        if self.request.changed_slot
+            && let Some(eb_slot) = self.same_cpv_visible_slot(&vdb_meta.cpv, &vdb_meta.repo)
+            && eb_slot.slot == vdb_meta.slot.slot
+            && !eb_slot.same_effective(&vdb_meta.slot)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Computes the effective sub-slot that `(cpn, slot)` is expected to settle
+    /// on (used to detect pending `:=` rebuild triggers without falsely
+    /// triggering speculative downgrades when installed VDB is newer than the
+    /// highest visible candidate).
     pub(super) fn preferred_visible_subslot(&self, cpn: &Cpn, slot: &str) -> Option<String> {
         let key = (cpn.clone(), slot.to_owned());
         if let Some(cached) = self.state.borrow().preferred_subslot_cache.get(&key) {
             return cached.clone();
         }
-        let mut best: Option<(mortis_pms::Version, String)> = None;
+        let vdb_info = self
+            .canonical_vdb_idx_for_slot(cpn, slot)
+            .map(|vi| (vi, self.cached_vdb_meta(vi)));
+        if let Some((vdb_idx, vdb_meta)) = &vdb_info
+            && self.is_vdb_cli_excluded(*vdb_idx)
+        {
+            let res = Some(vdb_meta.slot.effective_subslot().to_owned());
+            self.state
+                .borrow_mut()
+                .preferred_subslot_cache
+                .insert(key, res.clone());
+            return res;
+        }
+
+        let installed_repo = vdb_info.as_ref().map(|(_, m)| m.repo.as_str());
+        let mut best: Option<Rc<CandidateMeta>> = None;
+        let mut equiv_cand: Option<Rc<CandidateMeta>> = None;
         for (_, m) in self
             .visible_repo_candidates(cpn, Some(slot))
             .chain(self.visible_binpkg_candidates(cpn, Some(slot)))
         {
-            if best.as_ref().is_none_or(|(v, _)| m.cpv.version > *v) {
-                best = Some((m.cpv.version.clone(), m.slot.effective_subslot().to_owned()));
+            if let Some((_, vm)) = &vdb_info
+                && m.cpv == vm.cpv
+                && equiv_cand
+                    .as_ref()
+                    .is_none_or(|e| e.is_binpkg && !m.is_binpkg)
+            {
+                equiv_cand = Some(Rc::clone(&m));
+            }
+            if best
+                .as_ref()
+                .is_none_or(|cur| self.cmp_replacement(&m, cur, installed_repo).is_lt())
+            {
+                best = Some(m);
             }
         }
-        let res = best.map(|(_, ss)| ss);
+
+        let res = match (vdb_info, best) {
+            (Some((vdb_idx, vdb_meta)), Some(best_meta)) => {
+                let is_root = self.root_target_slots.contains(&key);
+                let is_reinstall_target = self.reinstall_target_slots.contains(&key);
+                let is_preserved = self.preserved_slots.contains(&key);
+                let want_check = is_root || self.request.deep;
+                let force_replace = self.request.empty_tree
+                    || is_preserved
+                    || (is_reinstall_target && !self.is_selective());
+                let upgrade = best_meta.cpv.version > vdb_meta.cpv.version;
+                let same_ver_rebuild = best_meta.cpv.version == vdb_meta.cpv.version
+                    && self.has_same_ver_rebuild_trigger(
+                        vdb_idx,
+                        &vdb_meta,
+                        &best_meta,
+                        equiv_cand.as_deref(),
+                        want_check,
+                    );
+                // `cmp_replacement` ranks by version desc first across both ebuilds
+                // and binpkgs, so `best_meta.is_binpkg` guarantees no visible ebuild
+                // has a strictly higher version (`highest_visible_ebuild <= best`).
+                let rebuilt_binpkg = self.rebuilt_binaries_enabled()
+                    && best_meta.is_binpkg
+                    && best_meta.build_time != 0
+                    && best_meta.build_time != vdb_meta.build_time;
+                if force_replace || upgrade || same_ver_rebuild || rebuilt_binpkg {
+                    Some(best_meta.slot.effective_subslot().to_owned())
+                } else {
+                    Some(vdb_meta.slot.effective_subslot().to_owned())
+                }
+            }
+            (Some((_, vdb_meta)), None) => Some(vdb_meta.slot.effective_subslot().to_owned()),
+            (None, Some(best_meta)) => Some(best_meta.slot.effective_subslot().to_owned()),
+            (None, None) => None,
+        };
         self.state
             .borrow_mut()
             .preferred_subslot_cache
@@ -480,80 +606,30 @@ impl<'a> PortageProvider<'a> {
                 Some(vdb_sid)
             } else {
                 let (top_sid, top_meta) = top_replacement.as_ref().unwrap();
-                let mut use_rebuild = false;
-                let mut slot_rebuild = false;
-
-                if want_check && (self.request.newuse || self.request.changed_use) {
-                    let equiv = visible_non_vdb
-                        .iter()
-                        .find(|(_, m)| m.cpv == vdb_meta.cpv && !m.is_binpkg)
-                        .or_else(|| visible_non_vdb.iter().find(|(_, m)| m.cpv == vdb_meta.cpv));
-                    let (cur_eff, cur_norm_iuse) = if let Some((_, em)) = equiv {
-                        (em.eff_use.clone(), em.norm_iuse.clone())
-                    } else {
-                        let e = self
-                            .evaluator
-                            .eval_use(&PkgMeta::from(&self.data.vdb.packages[vdb_idx]));
-                        let n = self.normalize_iuse(&e.iuse);
-                        (e, n)
-                    };
-                    let forced_or_masked: BTreeSet<String> =
-                        cur_eff.forced.union(&cur_eff.masked).cloned().collect();
-                    let diff = reinstall_for_flags(
-                        self.request.newuse,
-                        &forced_or_masked,
-                        &vdb_meta.eff_use.enabled,
-                        &vdb_meta.norm_iuse,
-                        &cur_eff.enabled,
-                        &cur_norm_iuse,
-                    );
-                    if !diff.is_empty() {
-                        use_rebuild = true;
-                    }
-                }
-
-                let mut deps_rebuild = false;
-                if want_check && self.request.changed_deps {
-                    let vdb_pkg = &self.data.vdb.packages[vdb_idx];
-                    let live_eb = self
-                        .data
-                        .repos
-                        .find(&vdb_meta.cpv, vdb_meta.repo_opt())
-                        .or_else(|| self.data.repos.find(&vdb_meta.cpv, None));
-                    if let Some(eb) = live_eb
-                        && self.vdb_deps_differ(vdb_pkg, eb, &vdb_meta.eff_use.enabled)
-                        && top_meta.cpv.version >= vdb_meta.cpv.version
-                    {
-                        deps_rebuild = true;
-                    }
-                }
-
-                if want_check
-                    && self.request.changed_slot
-                    && let Some(eb_slot) = self.same_cpv_visible_slot(&vdb_meta.cpv, &vdb_meta.repo)
-                    && eb_slot.slot == vdb_meta.slot.slot
-                    && !eb_slot.same_effective(&vdb_meta.slot)
-                    && top_meta.cpv.version >= vdb_meta.cpv.version
-                {
-                    slot_rebuild = true;
-                }
+                let equiv = visible_non_vdb
+                    .iter()
+                    .find(|(_, m)| m.cpv == vdb_meta.cpv && !m.is_binpkg)
+                    .or_else(|| visible_non_vdb.iter().find(|(_, m)| m.cpv == vdb_meta.cpv))
+                    .map(|(_, m)| m.as_ref());
+                let same_ver_rebuild = self
+                    .has_same_ver_rebuild_trigger(vdb_idx, &vdb_meta, top_meta, equiv, want_check);
 
                 let can_rebuild = top_meta.cpv.version >= vdb_meta.cpv.version;
                 let higher_ver = want_check
                     && self.request.update
                     && top_meta.cpv.version > vdb_meta.cpv.version;
-                // Portage `depgraph.py:8449-8485`: rebuilt binaries do NOT require
-                // `built_pkg >= inst_pkg`; only `!(unbuilt_pkg > built_pkg)` (which
-                // `top_meta.is_binpkg` guarantees) and `build_time != 0 && != inst`.
+                // Modern Portage `depgraph.py`: rebuilt binaries do NOT require
+                // `built_pkg >= inst_pkg` (only no strictly higher visible ebuild,
+                // guaranteed by `top_meta.is_binpkg`) and are NOT disabled by
+                // `--noreplace`, only requiring `build_time != 0 && != inst`.
                 let rebuilt_binpkg = want_check
                     && self.rebuilt_binaries_enabled()
-                    && !self.request.noreplace
                     && top_meta.is_binpkg
                     && top_meta.build_time != 0
                     && top_meta.build_time != vdb_meta.build_time;
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
 
-                if (use_rebuild || slot_rebuild || deps_rebuild) && can_rebuild {
+                if same_ver_rebuild && can_rebuild {
                     vdb_meta.same_ver_rebuild_preferred = true;
                     vdb_meta.upgrade_ver_preferred = higher_ver;
                     vdb_meta.rebuilt_binpkg_preferred = rebuilt_binpkg;

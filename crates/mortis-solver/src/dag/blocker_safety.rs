@@ -141,6 +141,7 @@ pub(super) fn verify_no_kept_vdb_broken(
         names.into_iter().collect()
     };
 
+    let cross_root = provider.is_cross_root();
     for (kept_idx, kept) in data.vdb.packages.iter().enumerate() {
         let (eff_kept_cpv, eff_kept_slot) = provider.updates().effective_vdb_cpv_slot(kept);
         if uninstall_by_vdb.contains_key(&kept_idx)
@@ -161,10 +162,11 @@ pub(super) fn verify_no_kept_vdb_broken(
                 kept.pdepend.as_str(),
             ),
         };
+        let idep = if cross_root { "" } else { idepend };
         let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
         let kept_updates = provider.updates().for_repo(kept_repo);
         let mentions_any = uninstalled_pkg_names.iter().any(|pkg| {
-            [rdepend, idepend, pdepend]
+            [rdepend, idep, pdepend]
                 .iter()
                 .any(|raw| raw.contains(pkg.as_str()))
         });
@@ -178,7 +180,7 @@ pub(super) fn verify_no_kept_vdb_broken(
             .filter(|f| eff_iuse.contains(*f))
             .cloned()
             .collect();
-        for raw in [rdepend, idepend, pdepend] {
+        for raw in [rdepend, idep, pdepend] {
             if raw.trim().is_empty() {
                 continue;
             }

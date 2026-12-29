@@ -399,6 +399,9 @@ pub struct PortageConfig {
     pub config_root: PathBuf,
     /// Target filesystem root (`ROOT`).
     pub root: PathBuf,
+    /// Explicit build-host root (`BROOT`) override; when `None`, cross-root
+    /// detection derives host `BROOT` from `/` plus any host Prefix offset.
+    pub broot: Option<PathBuf>,
     /// Gentoo Prefix offset (`EPREFIX` / `PORTAGE_OVERRIDE_EPREFIX`, empty when unset).
     pub eprefix: String,
     /// Default main repository name from `[DEFAULT] main-repo`.
@@ -773,6 +776,7 @@ impl PortageConfig {
         Ok(Self {
             config_root,
             root: effective_root,
+            broot: None,
             eprefix,
             main_repo,
             repos,

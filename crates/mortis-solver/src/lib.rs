@@ -156,33 +156,21 @@ impl Engine {
 
     /// Loads repositories, VDB, and binary package indexes in parallel using an
     /// already-loaded [`PortageConfig`], returning `(SolverData, load_ms)`.
-    ///
-    /// When `config.root != "/"` (cross-root, D-03), also loads the build-host
-    /// `BROOT` VDB in parallel and caches it for cross-root `BDEPEND`/`IDEPEND`
-    /// resolution.
     pub fn load_data_with_config(config: PortageConfig) -> Result<(SolverData, u64), PlanError> {
         let t0 = Instant::now();
-        let broot_path =
-            provider::broot::is_cross_root(&config).then(|| provider::broot::broot_eroot(&config));
-        let (repos_res, vdb_res, binpkgs_res, broot_res) = std::thread::scope(|s| {
+        let (repos_res, vdb_res, binpkgs_res) = std::thread::scope(|s| {
             let h_repos = s.spawn(|| load_repos(&config));
             let h_vdb = s.spawn(|| load_vdb(&config.eroot()));
             let h_bin = s.spawn(|| load_binpkgs(&config));
-            let h_broot = broot_path.as_ref().map(|bp| s.spawn(|| load_vdb(bp)));
             (
                 h_repos.join().expect("repo loader thread panicked"),
                 h_vdb.join().expect("vdb loader thread panicked"),
                 h_bin.join().expect("binpkg loader thread panicked"),
-                h_broot.map(|h| h.join().expect("broot vdb loader thread panicked")),
             )
         });
         let repos = repos_res.map_err(|e| PlanError::Source(format!("repos: {e}")))?;
         let vdb = vdb_res.map_err(|e| PlanError::Source(format!("vdb: {e}")))?;
         let binpkgs = binpkgs_res.map_err(|e| PlanError::Source(format!("binpkgs: {e}")))?;
-        if let (Some(bp), Some(res)) = (broot_path, broot_res) {
-            let broot_vdb = res.map_err(|e| PlanError::Source(format!("broot vdb: {e}")))?;
-            provider::broot::cache_broot_vdb(bp, broot_vdb);
-        }
         let load_ms = t0.elapsed().as_millis() as u64;
         Ok((
             SolverData {

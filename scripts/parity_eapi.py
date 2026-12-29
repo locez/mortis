@@ -146,9 +146,9 @@ def _eval_portage_use(root: Path, cpv: str, env_extra: dict, nonroot: dict) -> l
 
 
 def _eval_mortis_use(mortis_bin: Path, root: Path, cpv: str, env_extra: dict) -> list[str]:
-    env = {**_clean_env(), **env_extra}
+    env = {**_clean_env(), **env_extra, "PORTAGE_OVERRIDE_EPREFIX": str(root)}
     p = subprocess.run(
-        [str(mortis_bin), "show", "--config-root", str(root), "--root", str(root), "--json", f"={cpv}"],
+        [str(mortis_bin), "show", "--json", f"={cpv}"],
         env=env, text=True, capture_output=True, check=True,
     )
     j = json.loads(p.stdout)
@@ -238,8 +238,8 @@ def run_eapi_parity_cases(mortis_bin: Path, workdir: Path, arch: str, chost: str
         base_e = {**_clean_env(), **nonroot, **(extra_env or {})}
         em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(root)}
         e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *atoms]
-        m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--config-root", str(root), "--root", str(root), "--json", *atoms]
-        failures.extend(compare_sat_case(name, e_cmd, m_cmd, emerge_env=em_env, mortis_env=base_e, check_repo=True))
+        m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *atoms]
+        failures.extend(compare_sat_case(name, e_cmd, m_cmd, emerge_env=em_env, mortis_env=em_env, check_repo=True))
 
     # M78
     run_sat("M78a-license-usecond-ssl-on-reject", ["=app-misc/eapi-lic-1.0"], {"USE": "ssl", "ACCEPT_LICENSE": "-* GPL-2-eCos"})
@@ -298,8 +298,8 @@ def run_eapi_parity_cases(mortis_bin: Path, workdir: Path, arch: str, chost: str
         failures.extend(compare_sat_case(
             label,
             ["emerge", "-pv", "--color=n", "--ignore-default-opts", "app-misc/prov-app"],
-            [str(mortis_bin), "resolve", "--ignore-default-opts", "--config-root", str(rr), "--root", str(rr), "--json", "app-misc/prov-app"],
-            emerge_env=em_env, mortis_env=base_e, check_repo=True,
+            [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", "app-misc/prov-app"],
+            emerge_env=em_env, mortis_env=em_env, check_repo=True,
         ))
 
     # M85: EAPI 9 profile use.stable / package.use.stable + use.stable.force

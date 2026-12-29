@@ -549,21 +549,29 @@ fn live_active_exprs_for_vdb(
         SatisfiableBdep,
     }
 
+    let cross_root = provider.is_cross_root();
     let mut fields: Vec<(&str, LiveExprFilter)> = if !provider.request.deep {
-        vec![
+        let mut f = vec![
             (sub.rdepend.as_str(), LiveExprFilter::VdbSatisfied),
-            (sub.idepend.as_str(), LiveExprFilter::VdbSatisfied),
             (sub.pdepend.as_str(), LiveExprFilter::VdbSatisfied),
-        ]
+        ];
+        if !cross_root {
+            f.push((sub.idepend.as_str(), LiveExprFilter::VdbSatisfied));
+        }
+        f
     } else {
         let mut f = vec![
             (sub.rdepend.as_str(), LiveExprFilter::All),
-            (sub.idepend.as_str(), LiveExprFilter::All),
             (sub.pdepend.as_str(), LiveExprFilter::All),
         ];
+        if !cross_root {
+            f.push((sub.idepend.as_str(), LiveExprFilter::All));
+        }
         if provider.include_vdb_bdeps() {
             f.push((sub.depend.as_str(), LiveExprFilter::SatisfiableBdep));
-            f.push((sub.bdepend.as_str(), LiveExprFilter::SatisfiableBdep));
+            if !cross_root {
+                f.push((sub.bdepend.as_str(), LiveExprFilter::SatisfiableBdep));
+            }
         }
         f
     };

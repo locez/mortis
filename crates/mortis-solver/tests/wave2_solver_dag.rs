@@ -233,9 +233,10 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
     })
     .with_host_env(false);
     let mut cfg = engine.load_config().unwrap();
-    // Inject hermetic BROOT (Portage blacklists BROOT from make.conf/env).
-    cfg.vars
-        .insert("BROOT".into(), broot.to_string_lossy().into_owned());
+    cfg.broot = Some(broot.clone());
+    // S-08: Target `package.provided` must NEVER satisfy host `BROOT` checks!
+    cfg.package_provided
+        .push("dev-build/missing-host-tool-1.0".into());
     let (data, _) = Engine::load_data_with_config(cfg).unwrap();
 
     // Part A: Satisfied BDEPEND/IDEPEND in host BROOT are NOT merged into target ROOT.
@@ -247,7 +248,8 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
         "host BROOT tools must not be scheduled into target ROOT"
     );
 
-    // Part B: Missing BDEPEND in host BROOT fails cleanly instead of merging into target ROOT.
+    // Part B: Missing BDEPEND in host BROOT fails cleanly (even when listed in target
+    // `package.provided`) instead of merging into target ROOT.
     let unsat = Engine::resolve_loaded(&data, &req(&["app-misc/needs-missing"]));
     assert_eq!(unsat.status, ResolveStatus::Unsat);
     let c = unsat.conflict.as_ref().unwrap();
@@ -257,18 +259,32 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
         "expected BROOT unsatisfied diagnostic, got: {msg}"
     );
 
-    // Part C: depclean excludes BDEPEND when ROOT != /.
+    // S-08: Fresh host BROOT VDB reload (no stale process-global BROOT_VDB_CACHE):
+    // once `missing-host-tool-1.0` is installed into host BROOT on disk, re-solving
+    // with the same `SolverData` succeeds immediately.
+    write_vdb_pkg(&broot, "dev-build", "missing-host-tool-1.0", "0", "");
+    let after_broot_install = Engine::resolve_loaded(&data, &req(&["app-misc/needs-missing"]));
+    assert!(
+        after_broot_install.is_resolved(),
+        "expected fresh BROOT VDB load without stale cache: {:?}",
+        after_broot_install.conflict
+    );
+    assert_eq!(cpvs(&after_broot_install), ["app-misc/needs-missing-1.0"]);
+
+    // Part C (S-04): cross-root depclean excludes both BDEPEND and IDEPEND (does not fail
+    // on missing host IDEPEND, prunes orphan target IDEPEND, and drops IDEPEND removal edge).
     let mut eco_dc = EcoBuilder::new();
-    eco_dc.config.root = target_root;
-    eco_dc
-        .config
-        .vars
-        .insert("BROOT".into(), broot.to_string_lossy().into_owned());
+    eco_dc.config.root = target_root.clone();
+    eco_dc.config.broot = Some(broot.clone());
     eco_dc
         .vdb("app-misc/kept-1.0")
         .bdepend("dev-build/orphan-bdep")
+        .idepend("dev-build/orphan-idep dev-build/host-only-missing-idep")
         .rdepend("dev-libs/kept-rdep");
     eco_dc.vdb("dev-build/orphan-bdep-1.0");
+    eco_dc
+        .vdb("dev-build/orphan-idep-1.0")
+        .idepend("dev-build/orphan-bdep");
     eco_dc.vdb("dev-libs/kept-rdep-1.0");
     eco_dc.world(&["app-misc/kept"]);
     let d_dc = eco_dc.build();
@@ -281,24 +297,35 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
         },
     )
     .unwrap();
-    let removed: Vec<&str> = dc_plan.remove.iter().map(|e| e.cpv.as_str()).collect();
+    let mut removed: Vec<&str> = dc_plan.remove.iter().map(|e| e.cpv.as_str()).collect();
+    removed.sort();
     assert_eq!(
         removed,
-        ["dev-build/orphan-bdep-1.0"],
-        "cross-root depclean must not protect BDEPEND inside target ROOT"
+        ["dev-build/orphan-bdep-1.0", "dev-build/orphan-idep-1.0"],
+        "cross-root depclean must prune orphan BDEPEND and IDEPEND and ignore missing host IDEPEND"
+    );
+    assert!(
+        dc_plan
+            .remove
+            .iter()
+            .all(|e| e.deps.as_deref().unwrap_or(&[]).is_empty()),
+        "cross-root depclean_order must not add IDEPEND removal prerequisites: {:?}",
+        dc_plan.remove
     );
 
-    // Part D: Isolated same-root fixture (`config_root == root`, no explicit BROOT)
-    // is NOT cross-root: `BDEPEND`/`IDEPEND` resolve normally in-root.
+    // Part D (S-05 + S-08):
+    // (D1) Explicit single-root (`broot = Some(eroot)`) resolves BDEPEND/IDEPEND in-root.
     let same_root = tmp.path().join("same_root");
     setup_minimal_portage_root(&same_root, &repo_dir);
     let same_engine = Engine::new(SolverConfig {
         config_root: same_root.clone(),
-        root: same_root,
+        root: same_root.clone(),
         repo_overrides: Vec::new(),
     })
     .with_host_env(false);
-    let (same_data, _) = same_engine.load_data().unwrap();
+    let mut same_cfg = same_engine.load_config().unwrap();
+    same_cfg.broot = Some(same_cfg.eroot());
+    let (same_data, _) = Engine::load_data_with_config(same_cfg).unwrap();
     let same_plan = Engine::resolve_loaded(&same_data, &req(&["app-misc/cross-app"]));
     assert!(same_plan.is_resolved(), "{:?}", same_plan.conflict);
     assert_eq!(
@@ -309,8 +336,65 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
             "dev-libs/target-lib-1.0",
             "app-misc/cross-app-1.0",
         ],
-        "isolated same-root (`config_root == root`) must resolve BDEPEND/IDEPEND in-root"
+        "explicit single-root (`broot == eroot`) must resolve BDEPEND/IDEPEND in-root"
     );
+
+    // (D2) Canonical `--root /tmp/x --config-root /tmp/x` (without explicit `broot` or
+    // `PORTAGE_OVERRIDE_EPREFIX`) IS cross-root against host `/` — even when target `eprefix`
+    // is set, host `broot_eroot` remains `/` (decoupled from target `eprefix`).
+    write_md5_cache_pkg(
+        &repo_dir,
+        "dev-build",
+        "mortis-unique-absent-host-tool-99.0",
+        "",
+    );
+    write_md5_cache_pkg(
+        &repo_dir,
+        "app-misc",
+        "cross-same-cfgroot-1.0",
+        "BDEPEND=dev-build/mortis-unique-absent-host-tool\n",
+    );
+    let mut cross_same_cfg = same_engine.load_config().unwrap();
+    cross_same_cfg.eprefix = "/opt/target-only-prefix".into();
+    let (cross_same_data, _) = Engine::load_data_with_config(cross_same_cfg).unwrap();
+    let cross_same_unsat =
+        Engine::resolve_loaded(&cross_same_data, &req(&["app-misc/cross-same-cfgroot"]));
+    assert_eq!(cross_same_unsat.status, ResolveStatus::Unsat);
+    let cs_c = cross_same_unsat.conflict.as_ref().unwrap();
+    let cs_msg = format!("{}\n{}", cs_c.summary, cs_c.explanation);
+    assert!(
+        cs_msg.contains("BROOT (/)")
+            && cs_msg.contains("dev-build/mortis-unique-absent-host-tool")
+            && !cs_msg.contains("/opt/target-only-prefix"),
+        "expected cross-root against host BROOT `/` decoupled from target eprefix, got: {cs_msg}"
+    );
+
+    // Part E (S-07): Cross-root kept target VDB `IDEPEND` must neither block uninstall of
+    // an orphan target package nor inject a false reverse blocker into target `ROOT`.
+    let mut eco_blk = EcoBuilder::new();
+    eco_blk.config.root = target_root;
+    eco_blk.config.broot = Some(broot);
+    eco_blk.world(&["app-misc/kept-idep"]);
+    eco_blk
+        .vdb("app-misc/kept-idep-1.0")
+        .idepend("dev-build/orphan-tool !app-misc/target-new");
+    eco_blk.vdb("dev-build/orphan-tool-1.0");
+    eco_blk
+        .repo("app-misc/target-new-1.0")
+        .rdepend("!dev-build/orphan-tool");
+    let mut r_blk = req(&["app-misc/target-new"]);
+    r_blk.oneshot = true;
+    let p_blk = Engine::resolve_loaded(&eco_blk.build(), &r_blk);
+    assert!(
+        p_blk.is_resolved(),
+        "cross-root kept VDB IDEPEND must not block target soft-blocker or trigger reverse blocker: {:?}",
+        p_blk.conflict
+    );
+    assert_eq!(
+        cpvs(&p_blk),
+        ["app-misc/target-new-1.0", "dev-build/orphan-tool-1.0"]
+    );
+    assert_eq!(p_blk.actions[1].kind, ActionKind::Uninstall);
 }
 
 #[test]

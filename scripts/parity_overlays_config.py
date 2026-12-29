@@ -157,23 +157,13 @@ def _sat_pair(
     clean_env: dict,
     nonroot: dict,
     extra_env: dict | None = None,
-    eprefix_env_only: bool = False,
     mortis_extra_args: list[str] | None = None,
 ) -> list[str]:
     base_e = {**clean_env, **nonroot, **(extra_env or {})}
     em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
     e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
-    if eprefix_env_only:
-        m_env = em_env
-        m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *(mortis_extra_args or []), *flags]
-    else:
-        m_env = base_e
-        m_cmd = [
-            str(mortis_bin), "resolve", "--ignore-default-opts",
-            "--config-root", str(eprefix), "--root", str(eprefix), "--json",
-            *(mortis_extra_args or []), *flags,
-        ]
-    return compare_sat_case(name, e_cmd, m_cmd, emerge_env=em_env, mortis_env=m_env, check_repo=True)
+    m_cmd = [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *(mortis_extra_args or []), *flags]
+    return compare_sat_case(name, e_cmd, m_cmd, emerge_env=em_env, mortis_env=em_env, check_repo=True)
 
 
 # ---------------------------------------------------------------------------
@@ -370,13 +360,12 @@ def _run_overlay_stacking_cases(mortis_bin: Path, base: Path, arch: str, chost: 
             "O04g-repo-override-shadows-existing-repo",
             ["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", "app-misc/shadow-pkg"],
             [
-                str(mortis_bin), "resolve", "--ignore-default-opts",
-                "--config-root", str(ep4), "--root", str(ep4), "--json",
+                str(mortis_bin), "resolve", "--ignore-default-opts", "--json",
                 "--repo-override", f"ov-cache={ov_alt}",
                 "-1", "--dynamic-deps=n", "app-misc/shadow-pkg",
             ],
             emerge_env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep4), "PORTAGE_REPOSITORIES": alt_repos_txt},
-            mortis_env={**clean_env, **nonroot},
+            mortis_env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep4)},
             check_repo=True,
         )
     )
@@ -415,7 +404,7 @@ def _run_overlay_stacking_cases(mortis_bin: Path, base: Path, arch: str, chost: 
         ("O05b-layout-conf-repo-name-explicit", ["-1", "--dynamic-deps=n", "app-misc/prio-pkg::custom-named"]),
         ("O05c-repos-conf-alias-in-masters", ["-1", "--dynamic-deps=n", "app-misc/alias-master-pkg"]),
     ):
-        failures.extend(_sat_pair(mortis_bin, ep5, name, flags, clean_env=clean_env, nonroot=nonroot, eprefix_env_only=True))
+        failures.extend(_sat_pair(mortis_bin, ep5, name, flags, clean_env=clean_env, nonroot=nonroot))
 
     return failures
 
@@ -703,12 +692,13 @@ def _run_wave13_config_and_env_cases(
     hostile_env = {
         **clean_env,
         **nonroot,
+        "PORTAGE_OVERRIDE_EPREFIX": str(ep),
         "LC_ALL": "C.UTF-8",
         "MORTIS_NONUTF8_TEST": os.fsdecode(b"\xff\xfe"),
         "PYTHONPATH": f"/tmp/nonexistent:{poison_dir}",
         "SSL_CERT_FILE": "",
     }
-    common = ["--ignore-default-opts", "--config-root", str(ep), "--root", str(ep)]
+    common = ["--ignore-default-opts"]
     for tag, cmd, expect_substr, ok_rcs in (
         ("H_ENV-resolve", [str(mortis_bin), "resolve", *common, "--json", "-1", "--dynamic-deps=n", "app-misc/star-penv"], '"app-misc/star-penv-1.0"', (0,)),
         ("H_ENV-show", [str(mortis_bin), "show", *common, "app-misc/star-penv"], "app-misc/star-penv", (0,)),
@@ -902,19 +892,19 @@ def _run_sets_cases(mortis_bin: Path, base: Path, arch: str, chost: str, clean_e
     )
     (ep / "var/lib/portage/world_sets").write_text("@my-tools\n@my-static\n")
 
-    for name, flags, eprefix_only in (
-        ("S01-etc-portage-sets-nested", ["-1", "--dynamic-deps=n", "@my-tools"], False),
-        ("S02a-sets-conf-static-file-set", ["-1", "--dynamic-deps=n", "@my-static"], False),
-        ("S02b-sets-conf-variable-set-non-depend-excludes", ["-1", "--dynamic-deps=n", "@my-inh-only"], False),
-        ("S03a-world-sets-upgrade-via-world", ["-uDN", "--with-bdeps=n", "--dynamic-deps=n", "@world"], False),
-        ("S03b-world-sets-selected-sets", ["-u", "--dynamic-deps=n", "@selected-sets"], False),
-        ("S04-builtin-preserved-rebuild", ["-1", "--dynamic-deps=n", "@preserved-rebuild"], True),
-        ("S05-builtin-live-rebuild", ["-1", "--dynamic-deps=n", "@live-rebuild"], False),
-        ("S06a-builtin-golang-rebuild", ["-1", "--dynamic-deps=n", "@golang-rebuild"], False),
-        ("S06b-builtin-rust-rebuild", ["-1", "--dynamic-deps=n", "@rust-rebuild"], False),
+    for name, flags in (
+        ("S01-etc-portage-sets-nested", ["-1", "--dynamic-deps=n", "@my-tools"]),
+        ("S02a-sets-conf-static-file-set", ["-1", "--dynamic-deps=n", "@my-static"]),
+        ("S02b-sets-conf-variable-set-non-depend-excludes", ["-1", "--dynamic-deps=n", "@my-inh-only"]),
+        ("S03a-world-sets-upgrade-via-world", ["-uDN", "--with-bdeps=n", "--dynamic-deps=n", "@world"]),
+        ("S03b-world-sets-selected-sets", ["-u", "--dynamic-deps=n", "@selected-sets"]),
+        ("S04-builtin-preserved-rebuild", ["-1", "--dynamic-deps=n", "@preserved-rebuild"]),
+        ("S05-builtin-live-rebuild", ["-1", "--dynamic-deps=n", "@live-rebuild"]),
+        ("S06a-builtin-golang-rebuild", ["-1", "--dynamic-deps=n", "@golang-rebuild"]),
+        ("S06b-builtin-rust-rebuild", ["-1", "--dynamic-deps=n", "@rust-rebuild"]),
     ):
         failures.extend(
-            _sat_pair(mortis_bin, ep, name, flags, clean_env=clean_env, nonroot=nonroot, eprefix_env_only=eprefix_only)
+            _sat_pair(mortis_bin, ep, name, flags, clean_env=clean_env, nonroot=nonroot)
         )
 
     # S02b2: VariableSet *DEPEND excludes (Portage 3.0.83 early-returns on includes before checking later
@@ -923,8 +913,8 @@ def _run_sets_cases(mortis_bin: Path, base: Path, arch: str, chost: str, clean_e
     em_env_v = {**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep)}
     pe_v = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", "@my-cmake-only"], env=em_env_v)
     pm_v = run_cmd(
-        [str(mortis_bin), "resolve", "--ignore-default-opts", "--config-root", str(ep), "--root", str(ep), "--json", "-1", "--dynamic-deps=n", "@my-cmake-only"],
-        env={**clean_env, **nonroot},
+        [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", "-1", "--dynamic-deps=n", "@my-cmake-only"],
+        env=em_env_v,
     )
     e_v = sorted(parse_emerge_pv(pe_v.stdout)) if pe_v.returncode == 0 else None
     m_v = sorted(parse_mortis_resolve(pm_v.stdout)) if pm_v.returncode == 0 else None
@@ -984,8 +974,8 @@ def _run_sets_cases(mortis_bin: Path, base: Path, arch: str, chost: str, clean_e
     em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(ep)}
     pe = run_cmd(["emerge", "-pc", "--color=n", "--ignore-default-opts", "--dynamic-deps=n", "--with-bdeps=n"], env=em_env)
     pm = run_cmd(
-        [str(mortis_bin), "prune", "-p", "--ignore-default-opts", "--config-root", str(ep), "--root", str(ep), "--json", "--dynamic-deps=n", "--with-bdeps=n"],
-        env=base_e,
+        [str(mortis_bin), "prune", "-p", "--ignore-default-opts", "--json", "--dynamic-deps=n", "--with-bdeps=n"],
+        env=em_env,
     )
     if pe.returncode != 0 or pm.returncode != 0:
         msg = f"[S03c-world-sets-depclean-protection] rc mismatch: emerge={pe.returncode} mortis={pm.returncode}"
@@ -1041,14 +1031,12 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
     em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(ep)}
     e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", "app-misc/au-ov-target"]
     m_res_cmd = [
-        str(mortis_bin), "resolve", "--ignore-default-opts",
-        "--config-root", str(ep), "--root", str(ep), "--json",
+        str(mortis_bin), "resolve", "--ignore-default-opts", "--json",
         "-1", "--dynamic-deps=n", "app-misc/au-ov-target",
     ]
     m_au_cmd = [
         str(mortis_bin), "weave", "--autounmask-write", "--autounmask-continue=n",
-        "--no-hooks", "--ignore-default-opts",
-        "--config-root", str(ep), "--root", str(ep), "--json",
+        "--no-hooks", "--ignore-default-opts", "--json",
         "-1", "--dynamic-deps=n", "app-misc/au-ov-target",
     ]
     if run_cmd(e_cmd, env=em_env).returncode == 0:
@@ -1056,7 +1044,7 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
     applied_total = 0
     last_pau = None
     for _ in range(4):
-        pau = run_cmd(m_au_cmd, env=base_e)
+        pau = run_cmd(m_au_cmd, env=em_env)
         last_pau = pau
         try:
             doc = json.loads(pau.stdout)
@@ -1069,7 +1057,7 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
             return [msg]
         if doc.get("autounmask_applied"):
             applied_total += len(doc.get("applied_changes", []))
-        if run_cmd(m_res_cmd, env=base_e).returncode == 0 or not doc.get("autounmask_applied"):
+        if run_cmd(m_res_cmd, env=em_env).returncode == 0 or not doc.get("autounmask_applied"):
             break
     if applied_total == 0:
         err_tail = (
@@ -1081,7 +1069,7 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
         print(f"  [FAIL] {msg}")
         return [msg]
     pe = run_cmd(e_cmd, env=em_env)
-    pm = run_cmd(m_res_cmd, env=base_e)
+    pm = run_cmd(m_res_cmd, env=em_env)
     if pe.returncode != 0 or pm.returncode != 0:
         au_diag = f" last_au_stderr={last_pau.stderr[:200]!r}" if last_pau is not None and last_pau.stderr else ""
         msg = (
@@ -1090,7 +1078,7 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
         )
         print(f"  [FAIL] {msg}")
         return [msg]
-    return compare_sat_case("A01-overlay-autounmask-to-emerge", e_cmd, m_res_cmd, emerge_env=em_env, mortis_env=base_e, check_repo=True)
+    return compare_sat_case("A01-overlay-autounmask-to-emerge", e_cmd, m_res_cmd, emerge_env=em_env, mortis_env=em_env, check_repo=True)
 
 
 def run_overlays_config_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str]:

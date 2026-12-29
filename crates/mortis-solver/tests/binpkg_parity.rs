@@ -339,3 +339,95 @@ fn rebuilt_binaries_fallback_never_downgrades_to_ebuild_or_below_visible_ebuild(
     assert_eq!(p_only.actions[0].kind, ActionKind::Binpkg);
     assert_eq!(p_only.actions[0].change, ChangeKind::Downgrade);
 }
+
+#[test]
+fn preferred_visible_subslot_respects_vdb_and_noreplace_allows_rebuilt_binaries() {
+    // S-03: Installed `libx86emu-3.7:0/3.7` > binhost `3.5-r1:0/3.5` with consumer `hwinfo`.
+    let mut eco = EcoBuilder::new();
+    eco.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "gentoobinhost".into(),
+            sync_uri: "https://binhost.example/amd64".into(),
+            location: None,
+            priority: 10,
+            verify_signature: None,
+            frozen: false,
+        });
+    eco.vdb("dev-libs/libx86emu-3.7")
+        .slot("0/3.7")
+        .build_time(2000);
+    eco.vdb("sys-apps/hwinfo-23.0")
+        .rdepend("dev-libs/libx86emu:0/3.7=")
+        .build_time(2000);
+    eco.repo("dev-libs/libx86emu-3.5-r1").slot("0/3.5");
+    eco.repo("sys-apps/hwinfo-23.0")
+        .rdepend("dev-libs/libx86emu:=");
+    eco.binpkg("dev-libs/libx86emu-3.5-r1", 1)
+        .slot("0/3.5")
+        .build_time(1000)
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+    eco.binpkg("sys-apps/hwinfo-23.0", 1)
+        .rdepend("dev-libs/libx86emu:0/3.5=")
+        .build_time(2000)
+        .remote("gentoobinhost", "https://binhost.example/amd64", None);
+    eco.world(&["sys-apps/hwinfo"]);
+    let data = eco.build();
+
+    // (1) `-uDNG --rebuilt-binaries=n @world`: installed libx86emu-3.7 stays -> 0 actions!
+    let p_no_rb = Engine::resolve_loaded(&data, &udng_request(true, Some(false)));
+    assert!(p_no_rb.is_resolved(), "{:?}", p_no_rb.conflict);
+    assert!(
+        p_no_rb.actions.is_empty(),
+        "must not speculatively downgrade libx86emu or rebuild hwinfo: {:?}",
+        cpvs(&p_no_rb)
+    );
+
+    // (2) `-uDNG @world` (auto `--rebuilt-binaries=y`): downgrades libx86emu & rebuilds hwinfo.
+    let p_auto_rb = Engine::resolve_loaded(&data, &udng_request(true, None));
+    assert!(p_auto_rb.is_resolved(), "{:?}", p_auto_rb.conflict);
+    assert_eq!(
+        cpvs(&p_auto_rb),
+        ["dev-libs/libx86emu-3.5-r1", "sys-apps/hwinfo-23.0"]
+    );
+
+    // (3) `--emptytree` still forces both `libx86emu-3.5-r1` and `hwinfo-23.0`.
+    let mut r_et = udng_request(true, Some(false));
+    r_et.empty_tree = true;
+    let p_et = Engine::resolve_loaded(&data, &r_et);
+    assert!(p_et.is_resolved(), "{:?}", p_et.conflict);
+    assert_eq!(
+        cpvs(&p_et),
+        ["dev-libs/libx86emu-3.5-r1", "sys-apps/hwinfo-23.0"]
+    );
+
+    // (4) Explicit hard-pin downgrade `=dev-libs/libx86emu-3.5-r1` still rebuilds `hwinfo`
+    //     via lazy `NotSubslot` conditional requirement.
+    let mut r_pin = req(&["=dev-libs/libx86emu-3.5-r1"]);
+    r_pin.oneshot = true;
+    r_pin.getbinpkg = true;
+    r_pin.usepkgonly = true;
+    r_pin.rebuilt_binaries = Some(false);
+    let p_pin = Engine::resolve_loaded(&data, &r_pin);
+    assert!(p_pin.is_resolved(), "{:?}", p_pin.conflict);
+    assert_eq!(
+        cpvs(&p_pin),
+        ["dev-libs/libx86emu-3.5-r1", "sys-apps/hwinfo-23.0"]
+    );
+
+    // S-06: `--noreplace` (`-n`) must NOT disable `--rebuilt-binaries=y` (or auto `-uDNG`).
+    let rb_data = rebuilt_binaries_data();
+    for (usepkgonly, rb_opt) in [(false, Some(true)), (true, None)] {
+        let mut r_nr = udng_request(usepkgonly, rb_opt);
+        r_nr.noreplace = true;
+        let p_nr = Engine::resolve_loaded(&rb_data, &r_nr);
+        assert!(p_nr.is_resolved(), "{:?}", p_nr.conflict);
+        let mut got = cpvs(&p_nr);
+        got.sort();
+        assert_eq!(
+            got,
+            ["app-misc/rebuilt-newer-1.0", "app-misc/rebuilt-older-1.0"],
+            "usepkgonly={usepkgonly} rb={rb_opt:?} with --noreplace must still install rebuilt binpkgs"
+        );
+    }
+}

@@ -127,7 +127,11 @@ impl TempAuditRoot {
             repo_overrides: Vec::new(),
             env_overrides: BTreeMap::new(),
         };
-        PortageConfig::load(&opts).expect("load hermetic PortageConfig")
+        let mut cfg = PortageConfig::load(&opts).expect("load hermetic PortageConfig");
+        // Explicitly pin BROOT == EROOT so this isolated audit root is strictly
+        // single-root and never reads the host's `/var/db/pkg` VDB.
+        cfg.broot = Some(cfg.eroot());
+        cfg
     }
 }
 
