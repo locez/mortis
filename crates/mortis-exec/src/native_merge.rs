@@ -22,7 +22,7 @@ use mortis_store::vdb::{read_vdb_field, read_vdb_fields};
 use crate::native_finalize::{
     WaveFlags, WaveMergeContext, append_update_replacing_cpvs, binpkg_input,
     collect_build_dir_elogs, extract_wave_merge_context, finalize_wave_pure_rust,
-    has_non_echo_elog_modules, has_non_empty_build_dir_elogs, is_gpkg_path,
+    has_non_echo_elog_modules, has_non_empty_build_dir_elogs, is_gpkg_path, merge_elogs,
     merge_result_to_outcome, open_and_verify_binpkg_fd, resolve_info_dirs,
     run_ldconfig_best_effort, should_delegate_backup_merge,
 };
@@ -801,9 +801,7 @@ impl MergeProvider for NativeMergeProvider {
                     .finalize_wave_daemon_only(merged, deselect)
                     .await?;
                 if !flags.elogs.is_empty() {
-                    let mut combined = flags.elogs;
-                    combined.extend(outcome.elogs);
-                    outcome.elogs = combined;
+                    outcome.elogs = merge_elogs(flags.elogs.into_iter().chain(outcome.elogs));
                 }
                 // Prefer pure-Rust ROOT-confined `find_cfg_updates_in_root` (`M-02`)
                 // over Python's scan whenever `root`/`eroot` exist on disk.
@@ -851,7 +849,12 @@ impl MergeProvider for NativeMergeProvider {
             let infodir = self.infodir.clone();
             let merged_owned = merged.to_vec();
             let deselect_owned = deselect.to_vec();
-            let elogs = flags.elogs;
+            let elogs = merge_elogs(
+                flags
+                    .elogs
+                    .into_iter()
+                    .chain(self.portage_daemon.take_elogs()),
+            );
             tokio::task::spawn_blocking(move || {
                 finalize_wave_pure_rust(
                     &cfg,
@@ -872,6 +875,15 @@ impl MergeProvider for NativeMergeProvider {
                 message: format!("finalize worker task panicked: {e}"),
             })?
         })
+    }
+
+    fn drain_elogs(&self) -> Vec<mortis_plan::ElogEntry> {
+        merge_elogs(
+            self.wave_flags
+                .take_elogs()
+                .into_iter()
+                .chain(self.portage_daemon.take_elogs()),
+        )
     }
 }
 

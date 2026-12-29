@@ -178,6 +178,9 @@ pub enum AdmissionDecision {
     Admit {
         /// Bounded parallelism (`K`) allocated to this build.
         parallel_jobs: usize,
+        /// RAM-derived parallelism ceiling (`ram_headroom / per_thread_ram_bytes`),
+        /// or `None` when memory metrics or per-thread estimate are unavailable.
+        max_ram_jobs: Option<usize>,
         /// RAM reservation to account while in flight.
         ram_reservation_bytes: u64,
         /// `tmpfs` reservation to account against RAM while in flight (`0` if not tmpfs).
@@ -320,16 +323,18 @@ impl AdmissionController {
         // Gate 3: Build-system-aware parallelism K = min(free_cores, ram_headroom / per_thread).
         let total_cores = metrics.total_cores.max(1);
         let free_cores = total_cores.saturating_sub(active.allocated_cores).max(1);
-        let ram_jobs = match ram_headroom {
+        let max_ram_jobs = match ram_headroom {
             Some(headroom) if self.config.per_thread_ram_bytes > 0 => {
-                (headroom / self.config.per_thread_ram_bytes).max(1) as usize
+                Some((headroom / self.config.per_thread_ram_bytes).max(1) as usize)
             }
-            _ => free_cores,
+            _ => None,
         };
+        let ram_jobs = max_ram_jobs.unwrap_or(free_cores);
         let parallel_jobs = free_cores.min(ram_jobs).clamp(1, total_cores);
 
         AdmissionDecision::Admit {
             parallel_jobs,
+            max_ram_jobs,
             ram_reservation_bytes: pkg_ram,
             tmpfs_reservation_bytes: tmpfs_deduct,
             tmpdir_reservation_bytes: pkg_tmp,
@@ -357,6 +362,7 @@ impl AdmissionController {
     ) -> BuildEnv {
         self.build_env_os(
             allocated_jobs,
+            None,
             caps,
             jobserver,
             existing_sandbox_write.map(OsStr::new),
@@ -366,6 +372,7 @@ impl AdmissionController {
     pub(crate) fn build_env_os(
         &self,
         allocated_jobs: usize,
+        max_ram_jobs: Option<usize>,
         caps: &ExistingCaps,
         jobserver: Option<&FifoJobserver>,
         existing_sandbox_write: Option<&OsStr>,
@@ -390,11 +397,15 @@ impl AdmissionController {
         // in `MAKEFLAGS`. Gentoo's `multiprocessing.eclass` (`_get_all_makeopts`)
         // reads `${MAKEOPTS} ${GNUMAKEFLAGS} ${MAKEFLAGS}`, so `makeopts_jobs`
         // / `get_makeopts_jobs` still recover `<base_k>` cleanly.
-        // Attach the FIFO only when `base_k > 1` and any explicit `MAKEOPTS -j`
-        // cap is >= `js.capacity()`; otherwise remove `MAKEFLAGS` and tighten
-        // `MAKEOPTS` (or remove ambient `MAKEOPTS` when deferring to config).
-        let attach_jobserver =
-            jobserver.filter(|js| base_k > 1 && caps.make_jobs.is_none_or(|m| m >= js.capacity()));
+        // Attach the FIFO only when `base_k > 1`, any explicit `MAKEOPTS -j` cap
+        // is `>= js.capacity()`, AND the Gate 3 RAM bound `max_ram_jobs` is
+        // `>= js.capacity()` (never gating on `base_k >= js.capacity()`, so
+        // `MAKEOPTS > cores`, mixed waves, and `counted_cores = 1` keep sharing).
+        let attach_jobserver = jobserver.filter(|js| {
+            base_k > 1
+                && caps.make_jobs.is_none_or(|m| m >= js.capacity())
+                && max_ram_jobs.is_none_or(|r| r >= js.capacity())
+        });
         if let Some(js) = attach_jobserver {
             let sanitized = strip_jobs_flag(caps.raw_makeopts.as_deref().unwrap_or_default());
             env_vars.push(("MAKEOPTS".to_owned(), sanitized));
@@ -738,6 +749,18 @@ mod tests {
         let env3 = ctrl.build_env(6, &caps_default_ninja, Some(&js), None, None);
         assert!(env3.jobserver_fifo.is_some());
         assert_eq!(get_env(&env3, "NINJAOPTS"), None);
+
+        // 6. E-04: RAM-throttled `max_ram_jobs = Some(4) < FIFO 8` detaches FIFO and bounds MAKEOPTS,
+        //    while unthrottled `max_ram_jobs = Some(16) >= FIFO 8` keeps FIFO even when `base_k < 8`
+        //    (e.g. MAKEOPTS > cores, mixed wave, or `counted_cores = 1`).
+        let env_ram_cap = ctrl.build_env_os(4, Some(4), &caps_default_ninja, Some(&js), None);
+        assert!(env_ram_cap.jobserver_fifo.is_none());
+        assert_eq!(get_env(&env_ram_cap, "MAKEOPTS"), Some("-l28 -j4"));
+        assert_eq!(get_env(&env_ram_cap, "NINJAOPTS"), Some("-j4"));
+        let env_unthrottled_mixed =
+            ctrl.build_env_os(6, Some(16), &caps_default_ninja, Some(&js), None);
+        assert!(env_unthrottled_mixed.jobserver_fifo.is_some());
+        assert_eq!(get_env(&env_unthrottled_mixed, "MAKEOPTS"), Some("-l28"));
     }
 
     #[test]

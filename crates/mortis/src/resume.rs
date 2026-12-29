@@ -8,6 +8,7 @@ mod opts;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mortis_exec::ExecEventSink;
@@ -32,14 +33,43 @@ use crate::startup::{
 };
 use crate::{output, prompt, resolve_out, weave_out, wiring};
 
+/// Runs blocking `mtimedb` lock/fsync I/O via `tokio::task::block_in_place`
+/// when invoked on a multi-threaded Tokio worker, falling back to direct
+/// execution on sync or `current_thread` contexts.
+fn run_blocking_mtimedb<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Live per-merge `mtimedb` tracker shared between pre-exec save, the
 /// [`weave_out::MergeObserverSink`] callback, and post-exec finalization.
 pub(crate) struct ResumeTracker {
     eroot: PathBuf,
     db: Arc<Mutex<MtimeDb>>,
+    failed_cpvs: Arc<Mutex<Vec<String>>>,
+    merged_cpvs: Arc<Mutex<Vec<String>>>,
+    disk_dirty: Arc<AtomicBool>,
 }
 
 impl ResumeTracker {
+    #[cfg(test)]
+    fn from_db(eroot: PathBuf, db: MtimeDb) -> Self {
+        Self {
+            eroot,
+            db: Arc::new(Mutex::new(db)),
+            failed_cpvs: Arc::new(Mutex::new(Vec::new())),
+            merged_cpvs: Arc::new(Mutex::new(Vec::new())),
+            disk_dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Initializes live `mtimedb` tracking for a fresh `weave` / `upgrade`
     /// wave, rotating any prior non-empty `resume` into `resume_backup`.
     ///
@@ -78,11 +108,15 @@ impl ResumeTracker {
         Some(Self {
             eroot: eroot.to_path_buf(),
             db: Arc::new(Mutex::new(db)),
+            failed_cpvs: Arc::new(Mutex::new(Vec::new())),
+            merged_cpvs: Arc::new(Mutex::new(Vec::new())),
+            disk_dirty: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// Initializes live `mtimedb` tracking for a `--resume` wave, updating
-    /// `db.resume` in place without rotating/clobbering `db.resume_backup`.
+    /// Initializes live `mtimedb` tracking for a `--resume` wave, replacing
+    /// `db.resume` in place (clearing stale `resume_installed`/`resume_extra`)
+    /// without rotating/clobbering `db.resume_backup`.
     pub(crate) fn begin_resumed(
         eroot: &Path,
         mut db: MtimeDb,
@@ -105,95 +139,194 @@ impl ResumeTracker {
             myopts,
             binpkgs,
         };
-        db.resume = Some(list.clone());
+        db.replace_resume(list.clone());
+        let mut initial_dirty = false;
         match MtimeDb::update_locked(eroot, |disk| {
             disk.promote_backup_if_needed();
-            disk.resume = Some(list);
+            disk.replace_resume(list);
             disk.clone()
         }) {
             Ok(updated) => db = updated,
-            Err(err) => warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color),
+            Err(err) => {
+                initial_dirty = true;
+                warn_mtimedb(&format!("failed to save mtimedb: {err}"), args.color);
+            }
         }
         Some(Self {
             eroot: eroot.to_path_buf(),
             db: Arc::new(Mutex::new(db)),
+            failed_cpvs: Arc::new(Mutex::new(Vec::new())),
+            merged_cpvs: Arc::new(Mutex::new(Vec::new())),
+            disk_dirty: Arc::new(AtomicBool::new(initial_dirty)),
         })
     }
 
     /// Wraps an optional UI/NDJSON [`ExecEventSink`] so every completed merge
-    /// immediately calls `mtimedb.mark_merged(&cpv)` under Portage's OFD lock
-    /// without clobbering concurrent `ldpath`/`updates` writes.
+    /// immediately persists `mtimedb.mark_merged(&cpv)` under Portage's OFD
+    /// lock (mutating in-memory state ONLY on disk success so transient errors
+    /// are retried by [`Self::finalize`]) and records failed CPVs for
+    /// [`Self::finalize_on_err`].
     pub(crate) fn observer_sink(
         &self,
         inner: Option<Arc<dyn ExecEventSink>>,
+        dashboard: Option<weave_out::LiveDashboard>,
         color: ColorChoice,
     ) -> Arc<dyn ExecEventSink> {
         let db = Arc::clone(&self.db);
+        let failed_cpvs = Arc::clone(&self.failed_cpvs);
+        let merged_cpvs = Arc::clone(&self.merged_cpvs);
+        let disk_dirty = Arc::clone(&self.disk_dirty);
         let eroot = self.eroot.clone();
-        Arc::new(weave_out::MergeObserverSink::new(inner, move |cpv| {
-            let mut guard = db.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.mark_merged(cpv) {
-                prune_binpkg_cpv(&mut guard, cpv);
-                if let Err(err) = MtimeDb::update_locked(&eroot, |disk| {
-                    if disk.mark_merged(cpv) {
-                        prune_binpkg_cpv(disk, cpv);
+        Arc::new(weave_out::MergeObserverSink::new(
+            inner,
+            move |ev| match ev {
+                weave_out::ObservedPkgEvent::Failed(cpv) => {
+                    let mut failed = failed_cpvs.lock().unwrap_or_else(|e| e.into_inner());
+                    if !failed.iter().any(|c| c == cpv) {
+                        failed.push(cpv.to_owned());
                     }
-                }) {
-                    warn_mtimedb(&format!("failed to update mtimedb: {err}"), color);
                 }
-            }
-        }))
+                weave_out::ObservedPkgEvent::Merged(cpv) => {
+                    {
+                        let mut merged = merged_cpvs.lock().unwrap_or_else(|e| e.into_inner());
+                        if !merged.iter().any(|c| c == cpv) {
+                            merged.push(cpv.to_owned());
+                        }
+                    }
+                    let present_in_mem = {
+                        let guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .resume
+                            .as_ref()
+                            .is_some_and(|r| r.mergelist.iter().any(|e| e.cpv == cpv))
+                    };
+                    if !present_in_mem {
+                        return;
+                    }
+                    let res = run_blocking_mtimedb(|| {
+                        MtimeDb::update_locked(&eroot, |disk| {
+                            if disk.mark_merged(cpv) {
+                                prune_binpkg_cpv(disk, cpv);
+                            }
+                        })
+                    });
+                    match res {
+                        Ok(()) => {
+                            let mut guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.mark_merged(cpv) {
+                                prune_binpkg_cpv(&mut guard, cpv);
+                            }
+                        }
+                        Err(err) => {
+                            disk_dirty.store(true, Ordering::Release);
+                            warn_mtimedb_with(
+                                dashboard.as_ref(),
+                                &format!("failed to update mtimedb: {err}"),
+                                color,
+                            );
+                        }
+                    }
+                }
+            },
+        ))
     }
 
     /// Finalizes `mtimedb` after scheduler completion:
-    /// - defensively marks any `Merged` items in `report`,
+    /// - defensively marks any `Merged` items in `report` (retrying any
+    ///   transiently failed `observer_sink` updates),
     /// - promotes any failed merge CPVs to index `0` of remaining `mergelist`
     ///   (so `--resume --skipfirst` skips the failing package even after
     ///   parallel builds),
     /// - clears `resume = None` (preserving `resume_backup`) on full success.
     pub(crate) fn finalize(&self, report: &ExecReport, color: ColorChoice) {
-        let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        let mut dirty = false;
-        let mut merged_cpvs = Vec::new();
+        let mut merged_cpvs = self
+            .merged_cpvs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut failed_cpvs = Vec::new();
         for item in &report.items {
             if item.kind == ActionKind::Uninstall {
                 continue;
             }
             match item.outcome {
-                ExecItemOutcome::Merged => {
+                ExecItemOutcome::Merged if !merged_cpvs.iter().any(|c| c == &item.cpv) => {
                     merged_cpvs.push(item.cpv.clone());
-                    if guard.mark_merged(&item.cpv) {
-                        prune_binpkg_cpv(&mut guard, &item.cpv);
-                        dirty = true;
-                    }
                 }
-                ExecItemOutcome::Failed => failed_cpvs.push(item.cpv.clone()),
+                ExecItemOutcome::Failed if !failed_cpvs.iter().any(|c| c == &item.cpv) => {
+                    failed_cpvs.push(item.cpv.clone());
+                }
                 _ => {}
             }
         }
         let clear_on_success = failed_cpvs.is_empty() && report.is_success();
+        self.persist_final_state(&merged_cpvs, &failed_cpvs, clear_on_success, color);
+    }
+
+    /// Best-effort `mtimedb` persistence when `Scheduler::run` returns `Err`
+    /// (for example a `finalize_wave` error), flushing any unpersisted merged
+    /// CPVs and promoting tracked failed CPVs to index `0` for `--skipfirst`.
+    pub(crate) fn finalize_on_err(&self, color: ColorChoice) {
+        let merged_cpvs = self
+            .merged_cpvs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let failed_cpvs = self
+            .failed_cpvs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.persist_final_state(&merged_cpvs, &failed_cpvs, false, color);
+    }
+
+    fn persist_final_state(
+        &self,
+        merged_cpvs: &[String],
+        failed_cpvs: &[String],
+        clear_on_success: bool,
+        color: ColorChoice,
+    ) {
+        let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = guard.clone();
+        let mut dirty = self.disk_dirty.load(Ordering::Acquire);
+        for cpv in merged_cpvs {
+            if candidate.mark_merged(cpv) {
+                prune_binpkg_cpv(&mut candidate, cpv);
+                dirty = true;
+            }
+        }
         if !failed_cpvs.is_empty() {
-            dirty |= guard.promote_failed_first(&failed_cpvs);
-        } else if clear_on_success && guard.resume.is_some() {
-            guard.resume = None;
+            dirty |= candidate.promote_failed_first(failed_cpvs);
+        } else if clear_on_success && candidate.resume.is_some() {
+            candidate.resume = None;
             dirty = true;
         }
-        if dirty
-            && let Err(err) = MtimeDb::update_locked(&self.eroot, |disk| {
-                for cpv in &merged_cpvs {
-                    if disk.mark_merged(cpv) {
-                        prune_binpkg_cpv(disk, cpv);
+        if dirty {
+            let res = run_blocking_mtimedb(|| {
+                MtimeDb::update_locked(&self.eroot, |disk| {
+                    for cpv in merged_cpvs {
+                        if disk.mark_merged(cpv) {
+                            prune_binpkg_cpv(disk, cpv);
+                        }
                     }
+                    if !failed_cpvs.is_empty() {
+                        disk.promote_failed_first(failed_cpvs);
+                    } else if clear_on_success {
+                        disk.resume = None;
+                    }
+                })
+            });
+            match res {
+                Ok(()) => {
+                    *guard = candidate;
+                    self.disk_dirty.store(false, Ordering::Release);
                 }
-                if !failed_cpvs.is_empty() {
-                    disk.promote_failed_first(&failed_cpvs);
-                } else if clear_on_success {
-                    disk.resume = None;
+                Err(err) => {
+                    self.disk_dirty.store(true, Ordering::Release);
+                    warn_mtimedb(&format!("failed to save mtimedb: {err}"), color);
                 }
-            })
-        {
-            warn_mtimedb(&format!("failed to save mtimedb: {err}"), color);
+            }
         }
     }
 }
@@ -499,8 +632,21 @@ pub(crate) fn clear_active_resume_locked(eroot: &Path) -> Result<(), mortis_stor
 }
 
 pub(crate) fn warn_mtimedb(msg: &str, color: ColorChoice) {
+    warn_mtimedb_with(None, msg, color);
+}
+
+pub(crate) fn warn_mtimedb_with(
+    dashboard: Option<&weave_out::LiveDashboard>,
+    msg: &str,
+    color: ColorChoice,
+) {
     let warn = Style::for_stderr(color).paint("33;1", "warning:");
-    eprintln!("mortis: {warn} {msg}");
+    let line = format!("mortis: {warn} {msg}");
+    if let Some(dash) = dashboard {
+        dash.print_line(&line);
+    } else {
+        eprintln!("{line}");
+    }
 }
 
 /// Builds a solver [`ResolveRequest`] for `entries`, preserving each entry's

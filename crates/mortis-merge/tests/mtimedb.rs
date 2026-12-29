@@ -603,3 +603,68 @@ fn missing_empty_and_corrupt_files_recover_to_portage_defaults() {
     assert!(warn.is_some());
     assert_eq!(bad_utf8, MtimeDb::default());
 }
+
+#[test]
+fn replace_resume_clears_stale_installed_and_extra_while_preserving_backup() {
+    let eroot = TempEroot::new("replace-resume");
+    let norm = MtimeDb::normalize_root_str(eroot.path());
+    let raw = json!({
+        "info": {},
+        "ldpath": {},
+        "starttime": 0,
+        "updates": {},
+        "version": "",
+        "resume": {
+            "favorites": ["@world"],
+            "mergelist": [
+                ["installed", norm, "app-misc/blocker-1.0", "uninstall"],
+                ["ebuild", norm, "app-misc/a-1.0", "merge"],
+                ["ebuild", norm, "app-misc/b-1.0", "merge"]
+            ],
+            "myopts": {},
+            "custom_emerge_key": "stale"
+        },
+        "resume_backup": {
+            "favorites": ["dev-libs/prev"],
+            "mergelist": [
+                ["ebuild", norm, "dev-libs/prev-1.0", "merge"],
+                ["ebuild", norm, "dev-libs/prev2-1.0", "merge"]
+            ],
+            "myopts": {}
+        }
+    });
+    eroot.write_raw(serde_json::to_string_pretty(&raw).unwrap().as_bytes());
+
+    let mut db = MtimeDb::load(eroot.path()).unwrap();
+    assert_eq!(db.resume_installed_entries().len(), 1);
+    db.replace_resume(ResumeList {
+        mergelist: vec![ResumeEntry {
+            pkg_type: ResumePkgType::Ebuild,
+            root: norm.clone(),
+            cpv: "app-misc/b-1.0".into(),
+            action: "merge".into(),
+        }],
+        favorites: vec!["@world".into()],
+        myopts: Default::default(),
+        binpkgs: None,
+    });
+    assert!(db.resume_installed_entries().is_empty());
+    assert!(
+        db.resume_backup.is_some(),
+        "replace_resume must preserve resume_backup"
+    );
+    db.save(eroot.path()).unwrap();
+
+    let mut reloaded = MtimeDb::load(eroot.path()).unwrap();
+    assert!(reloaded.resume_installed_entries().is_empty());
+    assert!(reloaded.resume_backup.is_some());
+    assert!(reloaded.mark_merged("app-misc/b-1.0"));
+    assert!(
+        reloaded.resume.is_none(),
+        "clearing stale resume_installed lets mark_merged clear resume to None"
+    );
+    let raw_saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(MtimeDb::path_for(eroot.path())).unwrap())
+            .unwrap();
+    assert!(raw_saved["resume"].get("custom_emerge_key").is_none());
+}

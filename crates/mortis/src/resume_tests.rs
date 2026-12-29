@@ -110,11 +110,8 @@ fn resume_tracker_observer_updates_live_and_finalizes_failed_first_and_clear() {
     });
     db.save(&dir).unwrap();
 
-    let tracker = ResumeTracker {
-        eroot: dir.clone(),
-        db: Arc::new(Mutex::new(db)),
-    };
-    let sink = tracker.observer_sink(None, ColorChoice::Never);
+    let tracker = ResumeTracker::from_db(dir.clone(), db);
+    let sink = tracker.observer_sink(None, None, ColorChoice::Never);
     let merged_a = ExecItemReport {
         kind: ActionKind::Ebuild,
         cpv: "dev-libs/a-1.0".into(),
@@ -278,4 +275,87 @@ fn filter_mergelist_for_root_drops_cross_root_entries() {
     assert_eq!(kept_stage3[0].cpv, "dev-libs/stage3-1.0");
     assert_eq!(kept_stage3[1].cpv, "dev-libs/stage3-bin-1.0");
     assert_eq!(skipped_stage3, 1);
+}
+
+#[test]
+fn observer_sink_transient_error_keeps_mem_and_finalize_retries_and_finalize_on_err_promotes() {
+    let dir = std::env::temp_dir().join(format!("mortis-resume-e07-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let norm = MtimeDb::normalize_root_str(&dir);
+
+    let mut db = MtimeDb::default();
+    db.begin_resume(ResumeList {
+        mergelist: vec![
+            mk_entry(ResumePkgType::Ebuild, &norm, "dev-libs/x-1.0"),
+            mk_entry(ResumePkgType::Ebuild, &norm, "dev-libs/a-1.0"),
+            mk_entry(ResumePkgType::Ebuild, &norm, "dev-libs/b-1.0"),
+        ],
+        favorites: vec!["@world".into()],
+        myopts: BTreeMap::new(),
+        binpkgs: None,
+    });
+    db.save(&dir).unwrap();
+
+    let tracker = ResumeTracker::from_db(dir.clone(), db);
+    let sink = tracker.observer_sink(None, None, ColorChoice::Never);
+
+    // Simulate transient I/O failure during observer_sink by replacing `var/cache/edb`
+    // with a regular file temporarily (works even if tests run as root!).
+    let edb_dir = dir.join("var/cache/edb");
+    let edb_bak = dir.join("var/cache/edb.bak");
+    std::fs::rename(&edb_dir, &edb_bak).unwrap();
+    std::fs::write(&edb_dir, b"blocker").unwrap();
+
+    let merged_b = ExecItemReport {
+        kind: ActionKind::Ebuild,
+        cpv: "dev-libs/b-1.0".into(),
+        slot: "0".into(),
+        outcome: ExecItemOutcome::Merged,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 5,
+        build_elapsed_ms: None,
+        message: None,
+    };
+    sink.event(&mortis_exec::ExecEvent::MergeFinished { item: &merged_b });
+    // In-memory state must NOT drop `dev-libs/b-1.0` when disk update failed!
+    assert!(
+        tracker.disk_dirty.load(Ordering::Acquire),
+        "transient observer_sink failure must mark disk_dirty"
+    );
+    {
+        let guard = tracker.db.lock().unwrap();
+        assert_eq!(guard.resume.as_ref().unwrap().mergelist.len(), 3);
+    }
+
+    // Observe `dev-libs/a-1.0` failing a build.
+    sink.event(&mortis_exec::ExecEvent::BuildFinished {
+        cpv: "dev-libs/a-1.0",
+        ok: false,
+        elapsed_ms: 10,
+    });
+
+    // Restore writable `var/cache/edb` and invoke `finalize_on_err` (e.g. finalize_wave Err).
+    std::fs::remove_file(&edb_dir).unwrap();
+    std::fs::rename(&edb_bak, &edb_dir).unwrap();
+    tracker.finalize_on_err(ColorChoice::Never);
+
+    let persisted = MtimeDb::load(&dir).unwrap();
+    let cpvs: Vec<&str> = persisted
+        .resume
+        .as_ref()
+        .unwrap()
+        .mergelist
+        .iter()
+        .map(|e| e.cpv.as_str())
+        .collect();
+    assert_eq!(
+        cpvs,
+        vec!["dev-libs/a-1.0", "dev-libs/x-1.0"],
+        "finalize_on_err must flush retried merged b-1.0 and promote failed a-1.0 to index 0"
+    );
+    assert!(!tracker.disk_dirty.load(Ordering::Acquire));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

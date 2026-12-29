@@ -29,7 +29,7 @@ use mortis_exec::{
 use mortis_kernel::Capabilities;
 use mortis_plan::{
     ActionKind, DepEdgeKind, Distfile, ExecItemOutcome, ExecOptions, FetchManifest, FetchReport,
-    PlannedDep, Restrict, SCHEMA_VERSION, Settings,
+    Restrict, SCHEMA_VERSION, Settings,
 };
 use mortis_store::config::PortageConfig;
 use mortis_store::packages::parse_packages;
@@ -224,6 +224,9 @@ fn barrier_waiting_cleared_when_keep_going_cascades_skip_to_barrier_node() {
         .build_gates
         .insert("dev-libs/broken-1.0".into(), Arc::clone(&fail_broken));
     runner
+        .build_gates
+        .insert("app-misc/new-2.0".into(), Arc::clone(&broken_started));
+    runner
         .fail_build
         .insert("dev-libs/broken-1.0".into(), "boom".into());
     let broken_cb = Arc::clone(&broken_started);
@@ -233,22 +236,27 @@ fn barrier_waiting_cleared_when_keep_going_cascades_skip_to_barrier_node() {
         }
     }));
 
-    // Node 0: barrier node (`sys-devel/gcc`, backward Rdepend -> 1 with
-    //         satisfied_by_vdb, so both build_prereqs and merge_prereqs are
-    //         empty and gcc enters `barrier_waiting = Some(0)` while Node 1
-    //         is still building, yet dependents[1] contains 0!).
-    // Node 1: broken dep (builds slowly, then fails).
-    // Node 2: unrelated binpkg; Node 3 builds after Node 2 merges.
-    let mut n0 = action(ActionKind::Ebuild, "sys-devel/gcc-14.2.0");
-    n0.deps.push(PlannedDep {
-        target_index: 1,
-        kind: DepEdgeKind::Rdepend,
-        satisfied_by_vdb: true,
-    });
-    let n1 = action(ActionKind::Ebuild, "dev-libs/broken-1.0");
-    let n2 = action(ActionKind::Binpkg, "app-misc/prep-1.0");
-    let mut n3 = action(ActionKind::Ebuild, "app-misc/after-barrier-1.0");
-    n3.deps.push(dep(2, DepEdgeKind::Bdepend));
+    // Forward-DAG scenario where a `barrier_waiting` target is cascade-skipped
+    // under `--keep-going`:
+    // Node 0: `dev-libs/broken-1.0` (builds slowly, then fails).
+    // Node 1: `app-misc/old-1.0` (HardBlocker Uninstall -> barrier=true;
+    //         owner Node 2 finishes building after Node 0 starts, so Node 1
+    //         becomes merge-ready and enters `barrier_waiting = Some(1)` while
+    //         Node 0 is still building).
+    // Node 2: `app-misc/new-2.0` (Ebuild with HardBlocker -> Node 1 AND
+    //         forward Rdepend -> Node 0; Rdepend doesn't block build, so Node 2
+    //         builds while Node 0 is active, then when Node 0 fails, cascade
+    //         skips Node 2 and its hard-blocker Uninstall Node 1!).
+    // Node 3: unrelated binpkg; Node 4 builds after Node 3 merges (proving
+    //         clearing `barrier_waiting` unblocks subsequent builds).
+    let n0 = action(ActionKind::Ebuild, "dev-libs/broken-1.0");
+    let n1 = action(ActionKind::Uninstall, "app-misc/old-1.0");
+    let mut n2 = action(ActionKind::Ebuild, "app-misc/new-2.0");
+    n2.deps.push(dep(0, DepEdgeKind::Rdepend));
+    n2.deps.push(dep(1, DepEdgeKind::HardBlocker));
+    let n3 = action(ActionKind::Binpkg, "app-misc/prep-1.0");
+    let mut n4 = action(ActionKind::Ebuild, "app-misc/after-barrier-1.0");
+    n4.deps.push(dep(3, DepEdgeKind::Bdepend));
 
     let caps = base_caps(
         &trace,
@@ -260,14 +268,14 @@ fn barrier_waiting_cleared_when_keep_going_cascades_skip_to_barrier_node() {
     let report = rt().block_on(async move {
         let ctrl = tokio::spawn(async move {
             broken_started.wait("broken_started").await;
-            // Wait until gcc enters `barrier_wait:sys-devel/gcc-14.2.0`.
+            // Wait until hard-blocker uninstall enters `barrier_wait:app-misc/old-1.0`.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             while !trace_bg
                 .events
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|e| e.starts_with("barrier_wait:sys-devel/gcc-14.2.0:"))
+                .any(|e| e.starts_with("barrier_wait:app-misc/old-1.0:"))
             {
                 assert!(tokio::time::Instant::now() < deadline);
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -284,7 +292,7 @@ fn barrier_waiting_cleared_when_keep_going_cascades_skip_to_barrier_node() {
         );
         let rep = tokio::time::timeout(
             Duration::from_secs(5),
-            sched.run(&empty_solver_data(), &plan(vec![n0, n1, n2, n3]), &caps),
+            sched.run(&empty_solver_data(), &plan(vec![n0, n1, n2, n3, n4]), &caps),
         )
         .await
         .expect("scheduler must NOT deadlock on skipped barrier_waiting")
@@ -294,10 +302,11 @@ fn barrier_waiting_cleared_when_keep_going_cascades_skip_to_barrier_node() {
     });
 
     assert!(!report.aborted);
-    assert_eq!(report.items[0].outcome, ExecItemOutcome::Skipped);
-    assert_eq!(report.items[1].outcome, ExecItemOutcome::Failed);
-    assert_eq!(report.items[2].outcome, ExecItemOutcome::Merged);
+    assert_eq!(report.items[0].outcome, ExecItemOutcome::Failed);
+    assert_eq!(report.items[1].outcome, ExecItemOutcome::Skipped);
+    assert_eq!(report.items[2].outcome, ExecItemOutcome::Skipped);
     assert_eq!(report.items[3].outcome, ExecItemOutcome::Merged);
+    assert_eq!(report.items[4].outcome, ExecItemOutcome::Merged);
 }
 
 struct PanickingFetcher;
@@ -912,7 +921,7 @@ fn portage_merge_provider_handles_rpc_timeout_and_midflight_cancellation_without
 }
 
 #[test]
-fn merge_helper_py_honors_config_protect_mask_and_4digit_cfg_check() {
+fn portage_finalize_honors_config_protect_mask_and_4digit_cfg_check() {
     let dir = temp_dir("py-cfg-mask");
     fs::create_dir_all(dir.join("etc/env.d/keep")).unwrap();
     fs::write(dir.join("etc/._cfg0000_foo.conf"), b"a").unwrap();
@@ -920,25 +929,31 @@ fn merge_helper_py_honors_config_protect_mask_and_4digit_cfg_check() {
     fs::write(dir.join("etc/env.d/._cfg0000_masked.conf"), b"c").unwrap();
     fs::write(dir.join("etc/env.d/keep/._cfg0001_reprot.conf"), b"d").unwrap();
 
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
-    let out = clean_python_cmd()
-        .arg("-c")
-        .arg(
-            "import json, runpy, sys\n\
-             ns = runpy.run_path(sys.argv[1], run_name='merge_helper')\n\
-             res = ns['_find_cfg_updates'](sys.argv[2], ['/etc/env.d/keep', '/etc'], ['/etc/env.d'])\n\
-             print(json.dumps(res))\n",
-        )
-        .arg(&helper_path)
-        .arg(&dir)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "python check failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let fake_py = dir.join("fake-py.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+             *) printf '{{\"ok\":true,\"notices\":[],\"eroot\":\"{}\",\"noinfo\":true,\"config_protect\":[\"/etc/env.d/keep\",\"/etc\"],\"config_protect_mask\":[\"/etc/env.d\"]}}\\n' ;;\n\
+           esac\n\
+         done\n",
+        dir.display()
     );
-    let found: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+    fs::write(&fake_py, script).unwrap();
+    fs::set_permissions(&fake_py, Permissions::from_mode(0o755)).unwrap();
+
+    let provider = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: dir.clone(),
+        root: dir.clone(),
+        eprefix: String::new(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let found = rt()
+        .block_on(provider.finalize_wave(&[], &[]))
+        .unwrap()
+        .protected_files;
     assert_eq!(found.len(), 2, "found={found:?}");
     assert!(found.iter().any(|p| p.ends_with("etc/._cfg0000_foo.conf")));
     assert!(

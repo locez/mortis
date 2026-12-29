@@ -805,31 +805,34 @@ fn m02_merge_helper_cfg_updates_confined_to_root_and_native_finalize_prefers_rus
         symlink(&next, loop_dir.join(format!("h{i}"))).unwrap();
     }
 
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
-    let py = r#"
-import json, sys
-ns = {}
-exec(open(sys.argv[1], encoding="utf-8").read(), ns)
-res = ns["_find_cfg_updates"](
-    sys.argv[2],
-    ["/etc", "/etc/abs-escape", "/etc/rel-escape", "/etc/loop/h0"],
-    [],
-    root=sys.argv[2],
-)
-print(json.dumps(res))
-"#;
-    let out = clean_python_cmd()
-        .args(["-c", py])
-        .arg(&helper_path)
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "python M-02 check failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    // PortageMergeProvider::finalize_wave delegates CONFIG_PROTECT scanning to
+    // unified Rust `find_cfg_updates_in_root` when the daemon returns
+    // `config_protect` / `config_protect_mask` (sunk from Python in E-12).
+    let fake_py_cfg = dir.join("fake-py-cfg.sh");
+    write_exec_stub(
+        &fake_py_cfg,
+        &format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+                 *) printf '{{\"ok\":true,\"notices\":[],\"eroot\":\"{}\",\"noinfo\":true,\"config_protect\":[\"/etc\",\"/etc/abs-escape\",\"/etc/rel-escape\",\"/etc/loop/h0\"],\"config_protect_mask\":[]}}\\n' ;;\n\
+               esac\n\
+             done\n",
+            root.display()
+        ),
     );
-    let found: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+    let portage_prov = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py_cfg,
+        config_root: root.clone(),
+        root: root.clone(),
+        eprefix: String::new(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let found = rt()
+        .block_on(portage_prov.finalize_wave(&[], &[]))
+        .unwrap()
+        .protected_files;
     assert!(
         found
             .iter()
@@ -840,7 +843,7 @@ print(json.dumps(res))
         !found
             .iter()
             .any(|p| p.contains("outside") || p.contains("secret")),
-        "symlinks MUST NOT escape ROOT in _find_cfg_updates: {found:?}"
+        "symlinks MUST NOT escape ROOT in unified find_cfg_updates_in_root: {found:?}"
     );
 
     // NativeMergeProvider::finalize_wave daemon path prefers pure-Rust

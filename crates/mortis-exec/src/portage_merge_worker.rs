@@ -4,13 +4,15 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mortis_plan::{ElogEntry, PreservedLib};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
@@ -35,14 +37,58 @@ pub(crate) const PYTHON_ENV_SCRUB: &[&str] = &[
     "PYTHONBREAKPOINT",
 ];
 
-/// Embedded Portage 3.0.83 merge helper script (supports single-shot & `daemon`).
+/// Ambient shell, sandbox, Make, and Portage CLI variables scrubbed before
+/// spawning Gentoo `ebuild` processes and the embedded `merge_helper.py` daemon.
+const PORTAGE_SHELL_SANDBOX_SCRUB: &[&str] = &[
+    "SANDBOX_ACTIVE",
+    "SANDBOX_ON",
+    "PORTAGE_QUIET",
+    "EBUILD_DEFAULT_OPTS",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "MFLAGS",
+];
+
+/// Scrubs ambient Python, shell, sandbox, Make, and `BASH_FUNC_*` variables
+/// from `cmd` before spawning Portage subprocesses (`MergeWorker` and
+/// `PortageBuildRunner`).
+pub(crate) fn scrub_portage_subprocess_env(cmd: &mut Command) {
+    for key in PYTHON_ENV_SCRUB {
+        cmd.env_remove(key);
+    }
+    for key in PORTAGE_SHELL_SANDBOX_SCRUB {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if key.as_bytes().starts_with(b"BASH_FUNC_") {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Embedded live Portage merge helper script (supports single-shot & `daemon`).
 pub(super) const MERGE_HELPER_PY: &str = include_str!("merge_helper.py");
 
 /// Maximum trailing child `stderr` lines retained per request in the ring buffer.
 const STDERR_RING_CAP: usize = 200;
 
+/// Maximum bytes retained for a single child `stderr` line before draining to `\n`.
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+
+/// Maximum bytes accepted for a single JSON-RPC response line on child `stdout`.
+pub(super) const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Grace period waiting for the daemon to exit cleanly after `{"cmd":"quit"}`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded wait for a child process to be reaped after `SIGKILL`.
+const POST_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Resolves the system Python 3 interpreter carrying `portage`, checking
 /// `${EPREFIX}/usr/bin/python3`, `/usr/bin/python3`, and `PATH` (skipping empty
@@ -134,8 +180,110 @@ impl StderrRing {
     }
 }
 
+pub(super) enum ResponseLine {
+    /// Complete `\n`-terminated JSON-RPC response line.
+    Complete(String),
+    /// Clean EOF or truncated mid-line EOF (missing trailing `\n`).
+    TruncatedEof,
+    /// Response exceeded [`MAX_RPC_RESPONSE_BYTES`].
+    TooLarge,
+}
+
+enum BoundedLine {
+    Eof,
+    Line {
+        bytes: Vec<u8>,
+        ended_with_newline: bool,
+        truncated: bool,
+    },
+    TooLarge,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    drain_on_overflow: bool,
+) -> std::io::Result<BoundedLine> {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if bytes.is_empty() && !truncated {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line {
+                    bytes,
+                    ended_with_newline: false,
+                    truncated,
+                }
+            });
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if !truncated {
+                if bytes.len() + take <= max_bytes {
+                    bytes.extend_from_slice(&available[..take]);
+                } else if drain_on_overflow {
+                    let rem = max_bytes.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&available[..rem.min(nl_pos)]);
+                    truncated = true;
+                } else {
+                    reader.consume(take);
+                    return Ok(BoundedLine::TooLarge);
+                }
+            }
+            reader.consume(take);
+            return Ok(BoundedLine::Line {
+                bytes,
+                ended_with_newline: true,
+                truncated,
+            });
+        }
+        let take = available.len();
+        if !truncated {
+            if bytes.len() + take <= max_bytes {
+                bytes.extend_from_slice(available);
+            } else if drain_on_overflow {
+                let rem = max_bytes.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&available[..rem]);
+                truncated = true;
+            } else {
+                reader.consume(take);
+                return Ok(BoundedLine::TooLarge);
+            }
+        }
+        reader.consume(take);
+    }
+}
+
+#[allow(unsafe_code)]
+fn is_leader_zombie(pgid: libc::pid_t) -> bool {
+    // SAFETY: `waitid(P_PID, pgid, &mut info, WEXITED | WNOHANG | WNOWAIT)`
+    // inspects whether the direct child leader has exited WITHOUT reaping it,
+    // keeping its PID/PGID pinned against reuse while we kill `-pgid`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            pgid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.si_pid() == pgid
+    }
+}
+
+async fn wait_leader_zombie_briefly(pgid: libc::pid_t) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+    while !is_leader_zombie(pgid) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 pub(super) struct MergeWorker {
     child: Child,
+    pgid: Option<libc::pid_t>,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr_buf: Arc<StdMutex<StderrRing>>,
@@ -146,20 +294,52 @@ impl std::fmt::Debug for MergeWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MergeWorker")
             .field("pid", &self.child.id())
+            .field("pgid", &self.pgid)
             .finish()
     }
 }
 
 impl Drop for MergeWorker {
     fn drop(&mut self) {
-        // Closing stdin signals EOF to an idle daemon; `kill_on_drop(true)`
-        // ensures no orphan child process survives drop.
+        // Closing stdin signals EOF to an idle daemon; kill the entire process
+        // group before `child` drops/reaps so no root hooks or extractors
+        // survive timeout, cancellation, or drop.
         let _ = self.stdin.take();
+        self.kill_process_group();
         self.stderr_task.abort();
     }
 }
 
 impl MergeWorker {
+    #[allow(unsafe_code)]
+    fn kill_process_group(&self) {
+        if let Some(pgid) = self.pgid
+            && pgid > 1
+        {
+            // SAFETY: `pgid > 1`, so `-pgid <= -2` targets strictly the
+            // `.process_group(0)` daemon process group while the direct child
+            // leader has not yet been reaped (disarmed immediately after
+            // `child.wait()` / `try_wait()` reaps the leader).
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    async fn wait_and_disarm(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        match tokio::time::timeout(timeout, self.child.wait()).await {
+            Ok(Ok(status)) => {
+                self.pgid = None;
+                Some(status)
+            }
+            Ok(Err(_)) => {
+                self.pgid = None;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     pub(super) fn spawn(
         config: &PortageMergeConfig,
         subcommand: &str,
@@ -182,6 +362,7 @@ impl MergeWorker {
         };
 
         let mut cmd = Command::new(&python_bin);
+        scrub_portage_subprocess_env(&mut cmd);
         cmd.args(["-I", "-X", "utf8", "-c", MERGE_HELPER_PY, "daemon"])
             .current_dir("/")
             .env("PORTAGE_CONFIGROOT", eff_config_root)
@@ -196,9 +377,6 @@ impl MergeWorker {
             // (SIGINT) cannot interrupt dblink.merge/unmerge mid-transaction.
             .process_group(0)
             .kill_on_drop(true);
-        for key in PYTHON_ENV_SCRUB {
-            cmd.env_remove(key);
-        }
         if is_root_slash(eff_root) {
             cmd.env("SYSROOT", "/");
         }
@@ -225,6 +403,11 @@ impl MergeWorker {
             }
         };
 
+        let pgid = child
+            .id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .filter(|&p| p > 1);
+
         let stdin = child.stdin.take().ok_or_else(|| ExecError::Merge {
             cpv: cpv_label.to_owned(),
             message: "merge daemon missing stdin pipe".to_owned(),
@@ -242,15 +425,18 @@ impl MergeWorker {
         let bg_buf = Arc::clone(&stderr_buf);
         let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
-            let mut raw = Vec::new();
             loop {
-                raw.clear();
-                match reader.read_until(b'\n', &mut raw).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&raw)
+                match read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES, true).await {
+                    Ok(BoundedLine::Eof) | Ok(BoundedLine::TooLarge) | Err(_) => break,
+                    Ok(BoundedLine::Line {
+                        bytes, truncated, ..
+                    }) => {
+                        let mut line = String::from_utf8_lossy(&bytes)
                             .trim_end_matches(['\r', '\n'])
                             .to_owned();
+                        if truncated {
+                            line.push_str(" ... [truncated]");
+                        }
                         if let Ok(mut ring) = bg_buf.lock() {
                             ring.push(line);
                         }
@@ -261,6 +447,7 @@ impl MergeWorker {
 
         Ok(Self {
             child,
+            pgid,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             stderr_buf,
@@ -269,7 +456,13 @@ impl MergeWorker {
     }
 
     pub(super) fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.pgid = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn clear_stderr(&self) {
@@ -316,51 +509,63 @@ impl MergeWorker {
         stdin.flush().await
     }
 
-    pub(super) async fn read_response_line(&mut self) -> std::io::Result<Option<String>> {
-        let mut raw = Vec::new();
-        let n = self.stdout.read_until(b'\n', &mut raw).await?;
-        if n == 0 {
-            return Ok(None);
+    pub(super) async fn read_response_line(&mut self) -> std::io::Result<ResponseLine> {
+        match read_bounded_line(&mut self.stdout, MAX_RPC_RESPONSE_BYTES, false).await? {
+            BoundedLine::Eof => Ok(ResponseLine::TruncatedEof),
+            BoundedLine::TooLarge => Ok(ResponseLine::TooLarge),
+            BoundedLine::Line {
+                bytes,
+                ended_with_newline,
+                ..
+            } => {
+                if !ended_with_newline {
+                    return Ok(ResponseLine::TruncatedEof);
+                }
+                Ok(ResponseLine::Complete(
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ))
+            }
         }
-        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
     }
 
-    /// Kills and reaps a timed-out worker, draining trailing stderr.
+    /// Kills the entire daemon process group (`-pgid`) and reaps a timed-out or
+    /// misbehaving worker, draining trailing stderr.
     pub(super) async fn kill_and_reap(mut self) -> String {
         let _ = self.stdin.take();
-        let _ = self.child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        self.kill_process_group();
+        let _ = self.child.start_kill();
+        let _ = self.wait_and_disarm(POST_KILL_WAIT_TIMEOUT).await;
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr_task).await;
         self.stderr_tail()
     }
 
-    /// Reaps a dead/crashed worker and awaits full stderr drain for diagnostics.
-    pub(super) async fn reap_crashed(mut self) -> (Option<i32>, String) {
+    /// Kills any surviving daemon descendants (`-pgid`), reaps the crashed
+    /// leader with a bounded wait, and awaits trailing stderr drain.
+    pub(super) async fn reap_crashed(mut self) -> (Option<ExitStatus>, String) {
         let _ = self.stdin.take();
-        let code = match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await {
-            Ok(Ok(st)) => st.code(),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
-                None
-            }
-        };
+        if let Some(pgid) = self.pgid {
+            // Allow a crashing leader that already closed stdout to finish
+            // `_exit(status)` into a zombie (without reaping) so its true exit
+            // status is preserved while `-pgid` kills all surviving descendants.
+            wait_leader_zombie_briefly(pgid).await;
+            self.kill_process_group();
+            let _ = self.child.start_kill();
+        }
+        let status = self.wait_and_disarm(POST_KILL_WAIT_TIMEOUT).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.stderr_task).await;
         let tail = self.stderr_tail();
-        (code, tail)
+        (status, tail)
     }
 
-    /// Sends `{"cmd":"quit"}` and cleanly reaps the daemon process.
+    /// Sends `{"cmd":"quit"}` and cleanly reaps the daemon process (escalating
+    /// to `-pgid` `SIGKILL` with bounded wait on timeout).
     pub(super) async fn shutdown(mut self) {
         let _ = self.send_request_line(b"{\"cmd\":\"quit\"}\n").await;
         let _ = self.stdin.take();
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+        if self.wait_and_disarm(SHUTDOWN_TIMEOUT).await.is_none() {
+            self.kill_process_group();
+            let _ = self.child.start_kill();
+            let _ = self.wait_and_disarm(POST_KILL_WAIT_TIMEOUT).await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr_task).await;
     }
@@ -375,6 +580,11 @@ pub(super) struct HelperResponse {
     pub(super) world_notices: Vec<String>,
     pub(super) recorded_world: Vec<String>,
     pub(super) deselected_world: Vec<String>,
+    pub(super) has_world_fields: bool,
+    pub(super) has_protected_files: bool,
+    pub(super) has_preserved_libs: bool,
+    pub(super) config_protect: Option<Vec<String>>,
+    pub(super) config_protect_mask: Option<Vec<String>>,
     pub(super) eroot: Option<PathBuf>,
     pub(super) noinfo: bool,
     pub(super) infopath: Option<String>,
@@ -392,6 +602,14 @@ fn parse_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn parse_opt_string_vec(val: &serde_json::Value, key: &str) -> Option<Vec<String>> {
+    val.get(key).and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    })
+}
+
 fn parse_dedup_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -406,11 +624,15 @@ fn parse_dedup_string_vec(val: &serde_json::Value, key: &str) -> Vec<String> {
     out
 }
 
-pub(super) fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
-    let elogs = parsed
+pub(super) fn parse_elogs_field(parsed: &serde_json::Value) -> Vec<ElogEntry> {
+    parsed
         .get("elogs")
         .and_then(|v| serde_json::from_value::<Vec<ElogEntry>>(v.clone()).ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub(super) fn parse_helper_response(parsed: &serde_json::Value) -> HelperResponse {
+    let elogs = parse_elogs_field(parsed);
     let preserved_libs = parsed
         .get("preserved_libs")
         .and_then(|v| serde_json::from_value::<Vec<PreservedLib>>(v.clone()).ok())
@@ -423,6 +645,13 @@ pub(super) fn parse_helper_response(parsed: &serde_json::Value) -> HelperRespons
         world_notices: parse_string_vec(parsed, "world_notices"),
         recorded_world: parse_dedup_string_vec(parsed, "recorded_world"),
         deselected_world: parse_dedup_string_vec(parsed, "deselected_world"),
+        has_world_fields: parsed.get("recorded_world").is_some()
+            || parsed.get("deselected_world").is_some()
+            || parsed.get("world_notices").is_some(),
+        has_protected_files: parsed.get("protected_files").is_some(),
+        has_preserved_libs: parsed.get("preserved_libs").is_some(),
+        config_protect: parse_opt_string_vec(parsed, "config_protect"),
+        config_protect_mask: parse_opt_string_vec(parsed, "config_protect_mask"),
         eroot: parsed
             .get("eroot")
             .and_then(|v| v.as_str())
@@ -448,16 +677,26 @@ pub(super) fn parse_helper_response(parsed: &serde_json::Value) -> HelperRespons
 pub(super) fn format_crash_error(
     subcommand: &str,
     cpv_label: &str,
-    code: Option<i32>,
+    status: Option<ExitStatus>,
     tail: &str,
     io_detail: Option<&str>,
 ) -> ExecError {
-    let header = match (code, io_detail) {
-        (Some(c), _) => format!("merge_helper {subcommand} exited unexpectedly (status {c})"),
-        (None, Some(detail)) => {
+    let header = match (
+        status.and_then(|s| s.signal()),
+        status.and_then(|s| s.code()),
+        io_detail,
+    ) {
+        (Some(sig), _, _) if sig == libc::SIGKILL => {
+            format!("merge_helper {subcommand} killed by signal {sig} (SIGKILL)")
+        }
+        (Some(sig), _, _) => {
+            format!("merge_helper {subcommand} killed by signal {sig}")
+        }
+        (None, Some(c), _) => format!("merge_helper {subcommand} exited unexpectedly (status {c})"),
+        (None, None, Some(detail)) => {
             format!("merge_helper {subcommand} terminated unexpectedly ({detail})")
         }
-        (None, None) => format!("merge_helper {subcommand} terminated unexpectedly (EOF)"),
+        (None, None, None) => format!("merge_helper {subcommand} terminated unexpectedly (EOF)"),
     };
     let message = if tail.is_empty() {
         header

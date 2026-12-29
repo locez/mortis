@@ -123,26 +123,46 @@ pub(crate) fn sink_and_dashboard(
     }
 }
 
-/// [`ExecEventSink`] decorator that invokes `on_merged(cpv)` immediately when
-/// a package finishes merging (`ExecItemOutcome::Merged`) and forwards every
-/// event to an optional inner sink (supporting Human, NDJSON, and silent JSON).
-pub(crate) struct MergeObserverSink<F> {
-    inner: Option<Arc<dyn ExecEventSink>>,
-    on_merged: F,
+/// Non-uninstall package outcome observed live by [`MergeObserverSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservedPkgEvent<'a> {
+    Merged(&'a str),
+    Failed(&'a str),
 }
 
-impl<F: Fn(&str) + Send + Sync> MergeObserverSink<F> {
-    pub(crate) fn new(inner: Option<Arc<dyn ExecEventSink>>, on_merged: F) -> Self {
-        Self { inner, on_merged }
+/// [`ExecEventSink`] decorator that invokes `on_event` immediately when a
+/// non-uninstall package merges or fails (fetch/build/staging/merge) and
+/// forwards every event to an optional inner sink (Human, NDJSON, or JSON).
+pub(crate) struct MergeObserverSink<F> {
+    inner: Option<Arc<dyn ExecEventSink>>,
+    on_event: F,
+}
+
+impl<F: Fn(ObservedPkgEvent<'_>) + Send + Sync> MergeObserverSink<F> {
+    pub(crate) fn new(inner: Option<Arc<dyn ExecEventSink>>, on_event: F) -> Self {
+        Self { inner, on_event }
     }
 }
 
-impl<F: Fn(&str) + Send + Sync> ExecEventSink for MergeObserverSink<F> {
+impl<F: Fn(ObservedPkgEvent<'_>) + Send + Sync> ExecEventSink for MergeObserverSink<F> {
     fn event(&self, event: &ExecEvent<'_>) {
-        if let ExecEvent::MergeFinished { item } = *event
-            && item.outcome == ExecItemOutcome::Merged
-        {
-            (self.on_merged)(&item.cpv);
+        match *event {
+            ExecEvent::MergeFinished { item } if item.kind != ActionKind::Uninstall => {
+                match item.outcome {
+                    ExecItemOutcome::Merged => {
+                        (self.on_event)(ObservedPkgEvent::Merged(&item.cpv));
+                    }
+                    ExecItemOutcome::Failed => {
+                        (self.on_event)(ObservedPkgEvent::Failed(&item.cpv));
+                    }
+                    _ => {}
+                }
+            }
+            ExecEvent::BuildFinished { cpv, ok: false, .. }
+            | ExecEvent::FetchFinished { cpv, ok: false } => {
+                (self.on_event)(ObservedPkgEvent::Failed(cpv));
+            }
+            _ => {}
         }
         if let Some(inner) = &self.inner {
             inner.event(event);

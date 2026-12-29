@@ -302,6 +302,13 @@ pub trait MergeProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
         self.merge_binpkg(task)
     }
+
+    /// Drains any accumulated per-package elog entries buffered during the
+    /// wave when `finalize_wave` is skipped (e.g. zero merged packages after a
+    /// failed lifecycle hook that emitted `eerror` messages).
+    fn drain_elogs(&self) -> Vec<ElogEntry> {
+        Vec::new()
+    }
 }
 
 /// Streaming execution progress event for [`ExecEventSink`].

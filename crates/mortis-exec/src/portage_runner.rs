@@ -28,7 +28,7 @@ use tokio::process::Command;
 use crate::admission::portage_tmpdir_for_pkg;
 pub use crate::build_log::{FAILURE_LOG_TAIL_LINES, append_log_note, read_log_tail};
 use crate::build_log::{PhaseWatcherGuard, extract_failure_details, format_build_failure};
-use crate::portage_merge::PYTHON_ENV_SCRUB;
+use crate::portage_merge::scrub_portage_subprocess_env;
 pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use crate::runner_env::{
     MAX_BUILD_INFO_BYTES, apply_ionice_best_effort, backfill_build_id_from_pkgdir,
@@ -249,22 +249,9 @@ impl PortageBuildRunner {
         for phase in phases {
             cmd.arg(phase);
         }
-        // E1-02 / E1-08 / E3-07 / E3-08 / E3-10: scrub ambient Python, Make,
-        // sandbox, quiet, and default-opts env vars before applying BuildEnv.
-        for key in PYTHON_ENV_SCRUB {
-            cmd.env_remove(key);
-        }
-        for key in [
-            "GNUMAKEFLAGS",
-            "MFLAGS",
-            "MAKEFLAGS",
-            "SANDBOX_ACTIVE",
-            "SANDBOX_ON",
-            "PORTAGE_QUIET",
-            "EBUILD_DEFAULT_OPTS",
-        ] {
-            cmd.env_remove(key);
-        }
+        // Scrub ambient Python, shell, Make, sandbox, quiet, and default-opts
+        // env vars (including `BASH_FUNC_*`) before applying `BuildEnv`.
+        scrub_portage_subprocess_env(&mut cmd);
         cmd.env("PYTHONNOUSERSITE", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PORTAGE_CONFIGROOT", eff_config_root)

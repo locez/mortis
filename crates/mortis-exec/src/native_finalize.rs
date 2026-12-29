@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -71,6 +72,29 @@ pub(crate) struct WaveFlagsSnapshot {
     pub(crate) elogs: Vec<ElogEntry>,
 }
 
+/// Groups `ElogEntry` blocks by `cpv` preserving first-seen package order and
+/// dropping empty entries (matching live Portage `mod_echo` grouping).
+pub(crate) fn merge_elogs(entries: impl IntoIterator<Item = ElogEntry>) -> Vec<ElogEntry> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_cpv: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in entries {
+        if entry.messages.is_empty() {
+            continue;
+        }
+        if !by_cpv.contains_key(&entry.cpv) {
+            order.push(entry.cpv.clone());
+        }
+        by_cpv.entry(entry.cpv).or_default().extend(entry.messages);
+    }
+    order
+        .into_iter()
+        .filter_map(|cpv| {
+            let messages = by_cpv.remove(&cpv)?;
+            (!messages.is_empty()).then_some(ElogEntry { cpv, messages })
+        })
+        .collect()
+}
+
 /// Per-wave atomic state shared across clones of [`crate::NativeMergeProvider`].
 #[derive(Debug, Default)]
 pub(crate) struct WaveFlags {
@@ -115,14 +139,18 @@ impl WaveFlags {
         }
     }
 
+    /// Drains buffered build-phase elog entries without touching wave flags.
+    pub(crate) fn take_elogs(&self) -> Vec<ElogEntry> {
+        self.elogs
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default()
+    }
+
     /// Atomically reads and resets all per-wave flags and collected elogs so a
     /// reused provider always begins the next wave cleanly.
     pub(crate) fn take_all(&self) -> WaveFlagsSnapshot {
-        let elogs = self
-            .elogs
-            .lock()
-            .map(|mut list| std::mem::take(&mut *list))
-            .unwrap_or_default();
+        let elogs = self.take_elogs();
         WaveFlagsSnapshot {
             daemon_started: self.daemon_started.swap(false, Ordering::AcqRel),
             touched_env_d: self.touched_env_d.swap(false, Ordering::AcqRel),
@@ -477,7 +505,8 @@ pub(crate) fn run_ldconfig_best_effort(
     cmd.current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     for attempt in 0..5 {
         match cmd.status() {
             Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 4 => {

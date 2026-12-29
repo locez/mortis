@@ -8,12 +8,14 @@ use std::time::Instant;
 
 use mortis_merge::PreparedBinpkg;
 use mortis_plan::{
-    ActionKind, ElogEntry, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, PreservedLib,
+    ActionKind, ExecItemOutcome, ExecItemReport, ExecReport, ExecSummary, PreservedLib,
     SCHEMA_VERSION,
 };
 
 use crate::admission::ActiveBuilds;
 use crate::emerge_log::EmergeLog;
+use crate::jobserver::JobserverTokenGuard;
+use crate::native_finalize::merge_elogs;
 use crate::plan_dag::CompiledWave;
 use crate::seam::{
     ExecError, ExecEvent, ExecEventSink, FinalizeOutcome, MergeOutcome, StagedBuild,
@@ -52,16 +54,18 @@ pub(super) struct BarrierState {
     pub(super) waited: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) struct ActiveBuildMeta {
-    /// Core budget subtracted from `ActiveBuilds::allocated_cores` (`0` for
-    /// builds attached to the shared FIFO jobserver so sibling FIFO jobs never
-    /// starve each other down to `-j1`).
+    /// Core budget subtracted from `ActiveBuilds::allocated_cores` (`1` for
+    /// builds attached to the shared FIFO jobserver so non-FIFO sibling builds
+    /// cannot overcommit on top of the active FIFO pool).
     pub(super) counted_cores: usize,
     pub(super) ram_reservation_bytes: u64,
     pub(super) tmpfs_reservation_bytes: u64,
     pub(super) tmpdir_reservation_bytes: u64,
     pub(super) is_mega: bool,
+    pub(super) using_jobserver: bool,
+    pub(super) fifo_token: Option<JobserverTokenGuard>,
 }
 
 #[derive(Debug)]
@@ -263,10 +267,10 @@ impl WaveState {
                     emit_item_finished(sink, &report);
                 }
                 self.reports[idx] = Some(report);
-            }
-            for &next in &wave.nodes[idx].dependents {
-                if visited.insert(next) {
-                    queue.push_back(next);
+                for &next in &wave.nodes[idx].dependents {
+                    if visited.insert(next) {
+                        queue.push_back(next);
+                    }
                 }
             }
         }
@@ -353,7 +357,7 @@ impl WaveState {
             .collect();
         summary.elapsed_ms = wave_start.elapsed().as_millis() as u64;
 
-        let elogs = dedup_elogs(finalize.elogs);
+        let elogs = merge_elogs(finalize.elogs);
         let protected_files = dedup_sorted(
             self.protected_files
                 .into_iter()
@@ -392,27 +396,6 @@ impl WaveState {
             deselected_world,
         }
     }
-}
-
-fn dedup_elogs(entries: Vec<ElogEntry>) -> Vec<ElogEntry> {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_cpv: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for entry in entries {
-        if entry.messages.is_empty() {
-            continue;
-        }
-        if !by_cpv.contains_key(&entry.cpv) {
-            order.push(entry.cpv.clone());
-        }
-        by_cpv.entry(entry.cpv).or_default().extend(entry.messages);
-    }
-    order
-        .into_iter()
-        .filter_map(|cpv| {
-            let messages = by_cpv.remove(&cpv)?;
-            (!messages.is_empty()).then_some(ElogEntry { cpv, messages })
-        })
-        .collect()
 }
 
 fn dedup_sorted(items: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -794,6 +777,24 @@ pub(super) fn release_active_build(
         active_builds.reserved_tmpdir_bytes = active_builds
             .reserved_tmpdir_bytes
             .saturating_sub(m.tmpdir_reservation_bytes);
+        drop(m.fifo_token);
+
+        let active_fifo = active_meta.values().filter(|v| v.using_jobserver).count();
+        let max_held = active_fifo.saturating_sub(1);
+        let mut held = active_meta
+            .values()
+            .filter(|v| v.fifo_token.is_some())
+            .count();
+        if held > max_held {
+            for meta in active_meta.values_mut() {
+                if held <= max_held {
+                    break;
+                }
+                if meta.fifo_token.take().is_some() {
+                    held -= 1;
+                }
+            }
+        }
     }
 }
 

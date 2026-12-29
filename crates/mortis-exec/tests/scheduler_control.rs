@@ -617,7 +617,7 @@ fn fifo_parallel_builds_do_not_starve_third_job_to_j1() {
         }),
         mem: Some(MemSnapshot {
             total_bytes: 96 * GIB,
-            available_bytes: 20 * GIB,
+            available_bytes: 32 * GIB,
         }),
         tmpdir: Some(TmpdirSnapshot {
             free_bytes: 40 * GIB,

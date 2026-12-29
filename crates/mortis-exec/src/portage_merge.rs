@@ -21,18 +21,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use mortis_plan::{ElogEntry, PreservedLib};
 use mortis_store::config::PortageConfig;
 use tokio::sync::Mutex;
 
+use crate::native_finalize::{build_record_atoms, merge_elogs};
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
     MergedSummary, StagedBuild,
 };
 
-use worker::{HelperResponse, MergeWorker, format_crash_error, parse_helper_response};
+use worker::{
+    HelperResponse, MAX_RPC_RESPONSE_BYTES, MergeWorker, ResponseLine, format_crash_error,
+    parse_elogs_field, parse_helper_response,
+};
 #[cfg(test)]
 use worker::{MERGE_HELPER_PY, resolve_system_python_with};
-pub(crate) use worker::{PYTHON_ENV_SCRUB, resolve_system_python};
+pub(crate) use worker::{resolve_system_python, scrub_portage_subprocess_env};
 
 /// Default per-RPC timeout protecting against a wedged Portage daemon while
 /// remaining generous for heavy `dblink.merge` / `pkg_postinst` hooks.
@@ -103,6 +108,7 @@ impl PortageMergeConfig {
 struct WaveMutationState {
     had_mutation: bool,
     pre_info_mtime: Option<Option<(i64, i64)>>,
+    elogs: Vec<ElogEntry>,
 }
 
 fn dir_mtime_ns(path: &Path) -> Option<(i64, i64)> {
@@ -154,10 +160,32 @@ impl PortageMergeProvider {
         }
     }
 
-    fn take_wave_state(&self) -> WaveMutationState {
+    fn record_elogs(&self, entries: Vec<ElogEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Ok(mut st) = self.wave_state.lock() {
+            st.elogs.extend(entries);
+        }
+    }
+
+    pub(crate) fn take_elogs(&self) -> Vec<ElogEntry> {
+        let raw = self
+            .wave_state
+            .lock()
+            .map(|mut st| std::mem::take(&mut st.elogs))
+            .unwrap_or_default();
+        merge_elogs(raw)
+    }
+
+    fn take_mutation_flags(&self) -> (bool, Option<Option<(i64, i64)>>) {
         self.wave_state
             .lock()
-            .map(|mut st| std::mem::take(&mut *st))
+            .map(|mut st| {
+                let had = std::mem::take(&mut st.had_mutation);
+                let mtime = st.pre_info_mtime.take();
+                (had, mtime)
+            })
             .unwrap_or_default()
     }
 
@@ -169,7 +197,7 @@ impl PortageMergeProvider {
         merged: &[MergedSummary],
         deselect: &[String],
     ) -> Result<FinalizeOutcome, ExecError> {
-        let _ = self.take_wave_state();
+        let _ = self.take_mutation_flags();
         self.invoke_finalize_wave(merged, deselect)
             .await
             .map(|(outcome, _)| outcome)
@@ -201,13 +229,118 @@ impl PortageMergeProvider {
         let resp = self
             .invoke_helper("finalize-wave", "wave", payload, true)
             .await?;
+
+        let elogs = merge_elogs(self.take_elogs().into_iter().chain(resp.elogs.clone()));
+
+        let cfg_root = if self.config.root.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            self.config.root.clone()
+        };
+        let eroot = resp.eroot.clone().unwrap_or_else(|| self.config.eroot());
+        let eff_root = if eroot.starts_with(&cfg_root) {
+            cfg_root
+        } else {
+            eroot.clone()
+        };
+        let root_exists = eroot.is_dir() || eff_root.is_dir();
+
+        let need_rust_world = !resp.has_world_fields && root_exists;
+        let need_rust_plibs = !resp.has_preserved_libs && eroot.is_dir();
+        let rust_cfg_protect = resp.config_protect.clone().filter(|_| root_exists);
+        let rust_cfg_mask = resp.config_protect_mask.clone().unwrap_or_default();
+
+        let (world_outcome, rust_plibs, rust_protected) =
+            if need_rust_world || need_rust_plibs || rust_cfg_protect.is_some() {
+                let record_atoms = if need_rust_world {
+                    build_record_atoms(merged)
+                } else {
+                    Vec::new()
+                };
+                let deselect_owned = if need_rust_world {
+                    deselect.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let eff_root_bg = eff_root.clone();
+                let eroot_bg = eroot.clone();
+                tokio::task::spawn_blocking(move || {
+                    let world = if need_rust_world {
+                        Some(
+                            mortis_merge::finalize::update_world_locked_in_root(
+                                &eff_root_bg,
+                                &eroot_bg,
+                                &record_atoms,
+                                &deselect_owned,
+                            )
+                            .map_err(|e| ExecError::Merge {
+                                cpv: "wave".to_owned(),
+                                message: format!("failed to update @world: {e}"),
+                            })?,
+                        )
+                    } else {
+                        None
+                    };
+                    let plibs = if need_rust_plibs {
+                        Some(
+                            mortis_merge::finalize::read_preserved_libs_summary_in_root(
+                                &eff_root_bg,
+                                &eroot_bg,
+                            )
+                            .map_err(|e| ExecError::Merge {
+                                cpv: "wave".to_owned(),
+                                message: format!("failed to read preserved_libs_registry: {e}"),
+                            })?
+                            .into_iter()
+                            .map(|(cpv, paths)| PreservedLib { cpv, paths })
+                            .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        None
+                    };
+                    let protected = rust_cfg_protect.map(|cp| {
+                        mortis_merge::finalize::find_cfg_updates_in_root(
+                            &eff_root_bg,
+                            &eroot_bg,
+                            &cp,
+                            &rust_cfg_mask,
+                        )
+                    });
+                    Ok::<_, ExecError>((world, plibs, protected))
+                })
+                .await
+                .map_err(|e| ExecError::Merge {
+                    cpv: "wave".to_owned(),
+                    message: format!("finalize worker task panicked: {e}"),
+                })??
+            } else {
+                (None, None, None)
+            };
+
+        let (world_notices, recorded_world, deselected_world) = match world_outcome {
+            Some(w) => (w.world_notices, w.recorded_world, w.deselected_world),
+            None => (
+                resp.world_notices.clone(),
+                resp.recorded_world.clone(),
+                resp.deselected_world.clone(),
+            ),
+        };
+        let preserved_libs = rust_plibs.unwrap_or_else(|| resp.preserved_libs.clone());
+        let protected_files = rust_protected.unwrap_or_else(|| {
+            if resp.has_protected_files {
+                resp.protected_files.clone()
+            } else {
+                Vec::new()
+            }
+        });
+
         let outcome = FinalizeOutcome {
-            elogs: resp.elogs.clone(),
-            protected_files: resp.protected_files.clone(),
-            preserved_libs: resp.preserved_libs.clone(),
-            world_notices: resp.world_notices.clone(),
-            recorded_world: resp.recorded_world.clone(),
-            deselected_world: resp.deselected_world.clone(),
+            elogs,
+            protected_files,
+            preserved_libs,
+            world_notices,
+            recorded_world,
+            deselected_world,
             notices: resp.notices.clone(),
         };
         Ok((outcome, resp))
@@ -318,17 +451,35 @@ impl PortageMergeProvider {
         .await;
 
         let resp_line = match rpc_res {
-            Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) => {
-                let (code, tail) = worker.reap_crashed().await;
-                return Err(format_crash_error(subcommand, cpv_label, code, &tail, None));
+            Ok(Ok(ResponseLine::Complete(line))) => line,
+            Ok(Ok(ResponseLine::TruncatedEof)) => {
+                let (status, tail) = worker.reap_crashed().await;
+                return Err(format_crash_error(
+                    subcommand, cpv_label, status, &tail, None,
+                ));
+            }
+            Ok(Ok(ResponseLine::TooLarge)) => {
+                let tail = worker.kill_and_reap().await;
+                let header = format!(
+                    "merge_helper {subcommand} response exceeded {} byte framing limit",
+                    MAX_RPC_RESPONSE_BYTES
+                );
+                let message = if tail.is_empty() {
+                    header
+                } else {
+                    format!("{header}:\n{tail}")
+                };
+                return Err(ExecError::Merge {
+                    cpv: cpv_label.to_owned(),
+                    message,
+                });
             }
             Ok(Err(io_err)) => {
-                let (code, tail) = worker.reap_crashed().await;
+                let (status, tail) = worker.reap_crashed().await;
                 return Err(format_crash_error(
                     subcommand,
                     cpv_label,
-                    code,
+                    status,
                     &tail,
                     Some(&io_err.to_string()),
                 ));
@@ -356,8 +507,16 @@ impl PortageMergeProvider {
             Ok(parsed) => {
                 let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ok {
-                    Ok(parse_helper_response(&parsed))
+                    let resp = parse_helper_response(&parsed);
+                    if subcommand != "finalize-wave" && !resp.elogs.is_empty() {
+                        self.record_elogs(resp.elogs.clone());
+                    }
+                    Ok(resp)
                 } else {
+                    let err_elogs = parse_elogs_field(&parsed);
+                    if !err_elogs.is_empty() {
+                        self.record_elogs(err_elogs);
+                    }
                     let err_msg = match parsed.get("error").and_then(|v| v.as_str()) {
                         Some(msg) if !msg.is_empty() => msg.to_owned(),
                         _ => {
@@ -502,10 +661,10 @@ impl MergeProvider for PortageMergeProvider {
         deselect: &'a [String],
     ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
-            let state = self.take_wave_state();
+            let (had_mutation, pre_info_mtime) = self.take_mutation_flags();
             let (outcome, resp) = self.invoke_finalize_wave(merged, deselect).await?;
             let eroot = resp.eroot.unwrap_or_else(|| self.config.eroot());
-            if !resp.noinfo && (!merged.is_empty() || state.had_mutation) {
+            if !resp.noinfo && (!merged.is_empty() || had_mutation) {
                 let info_dirs = crate::native_finalize::resolve_info_dirs(
                     &self.config.root,
                     &eroot,
@@ -521,8 +680,7 @@ impl MergeProvider for PortageMergeProvider {
                     || (default_info.is_dir()
                         && (eroot != self.config.eroot()
                             || !default_info.join("dir").exists()
-                            || state
-                                .pre_info_mtime
+                            || pre_info_mtime
                                 .is_none_or(|pre| pre != dir_mtime_ns(&default_info))));
                 if should_regen {
                     let _ = tokio::task::spawn_blocking(move || {
@@ -534,6 +692,10 @@ impl MergeProvider for PortageMergeProvider {
             }
             Ok(outcome)
         })
+    }
+
+    fn drain_elogs(&self) -> Vec<ElogEntry> {
+        self.take_elogs()
     }
 }
 

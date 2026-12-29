@@ -620,6 +620,20 @@ impl MtimeDb {
         }
     }
 
+    /// Replaces the active `resume` list in place (for `--resume` waves)
+    /// without rotating or modifying `resume_backup`, clearing any stale
+    /// `resume_installed` tuples and `resume_extra` keys carried over from a
+    /// prior `emerge` resume list.
+    pub fn replace_resume(&mut self, list: ResumeList) {
+        self.resume_installed.clear();
+        self.resume_extra.clear();
+        if list.mergelist.is_empty() {
+            self.resume = None;
+        } else {
+            self.resume = Some(list);
+        }
+    }
+
     /// Removes `cpv` from `self.resume.mergelist`. If `mergelist` (and any
     /// preserved `installed` entries) become empty, clears `self.resume = None`
     /// while keeping `self.resume_backup` intact.

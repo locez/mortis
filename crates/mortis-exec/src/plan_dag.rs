@@ -136,23 +136,17 @@ pub(crate) fn compile_wave(
             let is_forward = v < u;
             match dep.kind {
                 DepEdgeKind::Bdepend | DepEdgeKind::Depend => {
-                    dependents[v].insert(u);
                     if is_forward {
+                        dependents[v].insert(u);
                         if action.kind == ActionKind::Ebuild {
                             build_prereqs[u].insert(v);
                         }
                         merge_prereqs[u].insert(v);
                     }
                 }
-                DepEdgeKind::Idepend => {
-                    dependents[v].insert(u);
+                DepEdgeKind::Idepend | DepEdgeKind::Rdepend => {
                     if is_forward {
-                        merge_prereqs[u].insert(v);
-                    }
-                }
-                DepEdgeKind::Rdepend => {
-                    dependents[v].insert(u);
-                    if is_forward {
+                        dependents[v].insert(u);
                         merge_prereqs[u].insert(v);
                     }
                 }
@@ -183,8 +177,8 @@ pub(crate) fn compile_wave(
                 DepEdgeKind::SoftBlocker => {
                     // For `!`: Uninstall(old) has SoftBlocker pointing to new_pkg,
                     // so Merge(new) happens first and Uninstall(old) runs after.
-                    dependents[v].insert(u);
                     if is_forward || action.kind == ActionKind::Uninstall {
+                        dependents[v].insert(u);
                         merge_prereqs[u].insert(v);
                     }
                 }

@@ -269,8 +269,8 @@ pub(super) fn is_acct_package(cpv: &str) -> bool {
     cpv.starts_with("acct-user/") || cpv.starts_with("acct-group/") || is_baselayout_package(cpv)
 }
 
-/// Returns `true` when `candidate` is a transitive `merge_prereqs` or
-/// `build_prereqs` dependency of `root_idx`.
+/// Returns `true` when `candidate` is a transitive `merge_prereqs`,
+/// `build_prereqs`, or `hard_blocker_owners` dependency of `root_idx`.
 fn is_transitive_prereq(wave: &CompiledWave, root_idx: usize, candidate: usize) -> bool {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -278,6 +278,7 @@ fn is_transitive_prereq(wave: &CompiledWave, root_idx: usize, candidate: usize) 
         .merge_prereqs
         .iter()
         .chain(wave.nodes[root_idx].build_prereqs.iter())
+        .chain(wave.nodes[root_idx].hard_blocker_owners.iter())
     {
         if visited.insert(p) {
             queue.push_back(p);
@@ -291,6 +292,7 @@ fn is_transitive_prereq(wave: &CompiledWave, root_idx: usize, candidate: usize) 
             .merge_prereqs
             .iter()
             .chain(wave.nodes[p].build_prereqs.iter())
+            .chain(wave.nodes[p].hard_blocker_owners.iter())
         {
             if visited.insert(next) {
                 queue.push_back(next);
@@ -355,7 +357,11 @@ pub(super) fn has_unmerged_acct_prereq(wave: &CompiledWave, state: &WaveState, i
         {
             return true;
         }
-        if is_nodeps_wave && is_acct_package(&node.action.cpv) && (!self_is_acct || p < idx) {
+        if is_nodeps_wave
+            && !self_is_baselayout
+            && is_acct_package(&node.action.cpv)
+            && (!self_is_acct || p < idx)
+        {
             return true;
         }
     }

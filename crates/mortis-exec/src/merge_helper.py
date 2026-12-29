@@ -1,25 +1,25 @@
-"""Audited Portage 3.0.83 serialized merge helper for mortis-exec.
+"""Audited live Portage serialized merge helper for mortis-exec.
 
 Protocol:
   Single-shot:
     python3 -c <script> <merge-ebuild|merge-binpkg|unmerge|finalize-wave>
     stdin:  JSON object with command parameters
     stdout: single JSON object {"ok": bool, "notices": [str], "error": str?,
-            "elogs": [...]?, "protected_files": [...]?, "preserved_libs": [...]?,
-            "world_notices": [...]?, "recorded_world": [...]?,
-            "deselected_world": [...]?}
+            "elogs": [...]?, "config_protect": [...]?,
+            "config_protect_mask": [...]?, "eroot": str?, "noinfo": bool?,
+            "infopath": str?, "infodir": str?}
 
   Persistent daemon (warm portage import + db + bintree across an entire wave):
     python3 -c <script> daemon
     stdin:  newline-delimited JSON objects {"cmd": "...", ...} ("quit" exits 0)
     stdout: one JSON line per request with the same JSON object shape above.
 
-All Portage console chatter is redirected to stderr before importing portage
-so stdout remains strictly machine-readable JSON.
+All Portage console chatter is redirected to stderr and fd 0 is redirected to
+/dev/null before importing portage so child processes never inherit live
+JSON-RPC pipes and stdout remains strictly machine-readable JSON.
 """
 
 import bz2
-from collections import deque
 import json
 import os
 import shutil
@@ -29,7 +29,6 @@ import sys
 import tempfile
 
 _bintree_populated = False
-_MAX_SYMLINK_HOPS = 40
 _INITIAL_PORTDIR_OVERLAY = os.environ.get("PORTDIR_OVERLAY")
 
 
@@ -73,10 +72,20 @@ def _drain_orphaned_elogs(portage, key):
 
 
 def _setup_io():
-    """Reserve original stdout fd strictly for final JSON response."""
+    """Isolate RPC stdin/stdout before importing portage so child processes
+    never inherit the live JSON-RPC pipes (fd 0 -> /dev/null, fd 1 -> stderr).
+    """
+    req_fd = os.dup(0)
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull_fd, 0)
+    finally:
+        os.close(devnull_fd)
     result_fd = os.dup(1)
     os.dup2(2, 1)
-    return os.fdopen(result_fd, "w", encoding="utf-8")
+    in_stream = os.fdopen(req_fd, "r", encoding="utf-8", errors="replace")
+    out_stream = os.fdopen(result_fd, "w", encoding="utf-8")
+    return in_stream, out_stream
 
 
 def _ignore_termination_signals():
@@ -85,9 +94,60 @@ def _ignore_termination_signals():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
+def _sanitize_str(text):
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _sanitize_json_value(val):
+    if isinstance(val, str):
+        return _sanitize_str(val)
+    if isinstance(val, dict):
+        return {
+            _sanitize_str(k) if isinstance(k, str) else k: _sanitize_json_value(v)
+            for k, v in val.items()
+        }
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
 def _emit(out_stream, payload):
-    out_stream.write(json.dumps(payload) + "\n")
+    out_stream.write(json.dumps(_sanitize_json_value(payload)) + "\n")
     out_stream.flush()
+
+
+def _make_writable_and_retry(func, path, _exc):
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+    except OSError:
+        pass
+    try:
+        if not os.path.islink(path):
+            st = os.lstat(path)
+            mode = st.st_mode | stat.S_IWUSR
+            if stat.S_ISDIR(st.st_mode):
+                mode |= stat.S_IRUSR | stat.S_IXUSR
+            os.chmod(path, mode)
+    except OSError:
+        pass
+    func(path)
+
+
+def _rmtree_force(path, ignore_errors=False):
+    if not os.path.isdir(path):
+        return
+    kw = (
+        {"onexc": _make_writable_and_retry}
+        if sys.version_info >= (3, 12)
+        else {"onerror": _make_writable_and_retry}
+    )
+    try:
+        shutil.rmtree(path, **kw)
+    except OSError:
+        if not ignore_errors:
+            raise
 
 
 def _apply_roots(req):
@@ -323,7 +383,7 @@ def _cmd_merge_ebuild(portage, req):
                 vartree=vartree,
             )
             if os.path.isdir(build_dir):
-                shutil.rmtree(build_dir, ignore_errors=True)
+                _rmtree_force(build_dir, ignore_errors=True)
         return True, notices, None
     finally:
         _drain_orphaned_elogs(portage, cpv_in)
@@ -449,7 +509,7 @@ def _cmd_merge_binpkg(portage, req):
     loop.run_until_complete(build_dir.async_lock())
     try:
         if os.path.isdir(dir_path):
-            shutil.rmtree(dir_path)
+            _rmtree_force(dir_path)
         for d in (dir_path, image_dir, infloc):
             portage.util.ensure_dirs(
                 d,
@@ -593,7 +653,7 @@ def _cmd_merge_binpkg(portage, req):
         if ret != os.EX_OK:
             return False, notices, f"portage.merge(bintree) returned {ret}"
         if "noclean" not in settings.features and os.path.isdir(dir_path):
-            shutil.rmtree(dir_path, ignore_errors=True)
+            _rmtree_force(dir_path, ignore_errors=True)
         return True, notices, None
     finally:
         _drain_orphaned_elogs(portage, cpv_in)
@@ -658,20 +718,12 @@ def _drain_elogs(portage):
 
 
 def _cmd_finalize_wave(portage, req):
-    from portage._sets import load_default_config
-    from portage.util._dyn_libs.display_preserved_libs import display_preserved_libs
-
     eroot = portage.settings["EROOT"]
     trees = portage.db[eroot]
     vardb = trees["vartree"].dbapi
     _clear_vardb_cache(vardb)
     settings = portage.config(clone=portage.settings)
     notices = []
-    world_notices = []
-    recorded_world = []
-    recorded_seen = set()
-    deselected_world = []
-    deselected_seen = set()
 
     portage.env_update(
         makelinks=1,
@@ -682,70 +734,13 @@ def _cmd_finalize_wave(portage, req):
     _reload_portage_settings(portage)
     settings = portage.config(clone=portage.settings)
 
-    merged = req.get("merged") or []
-    to_record = [item for item in merged if item.get("record_world")]
-    deselect = [str(a).strip() for a in (req.get("deselect") or []) if str(a).strip()]
-    if to_record or deselect:
-        setconfig = load_default_config(settings, trees)
-        world_set = setconfig.getSets().get("selected")
-        if world_set is not None:
-            locked = False
-            try:
-                if hasattr(world_set, "lock"):
-                    world_set.lock()
-                    locked = True
-                if hasattr(world_set, "load"):
-                    world_set.load()
-                for item in to_record:
-                    atom = str(item.get("world_atom") or "").strip()
-                    if not atom:
-                        ps = portage.catpkgsplit(item["cpv"])
-                        atom = f"{ps[0]}/{ps[1]}" if ps else str(item["cpv"]).strip()
-                    if atom and hasattr(world_set, "add"):
-                        world_set.add(atom)
-                        if atom not in recorded_seen:
-                            recorded_seen.add(atom)
-                            recorded_world.append(atom)
-                        world_notices.append(f"recorded {atom} in @world")
-                for atom in deselect:
-                    if atom in world_set and hasattr(world_set, "remove"):
-                        world_set.remove(atom)
-                        if atom not in deselected_seen:
-                            deselected_seen.add(atom)
-                            deselected_world.append(atom)
-                        world_notices.append(f"deselected {atom} from @world")
-            finally:
-                if locked:
-                    world_set.unlock()
-
     elogs = _drain_elogs(portage)
-
-    # Structured preserved libraries (consumers run `mortis weave @preserved-rebuild`).
-    preserved_libs = []
-    if vardb._plib_registry is not None:
-        vardb._plib_registry.load()
-        if vardb._plib_registry.hasEntries():
-            display_preserved_libs(vardb, verbose=False)
-            plib_map = vardb._plib_registry.getPreservedLibs()
-            for owner in sorted(plib_map.keys()):
-                paths = sorted({str(p) for p in plib_map[owner] if p})
-                preserved_libs.append({"cpv": str(owner), "paths": paths})
-
     config_protect = settings.get("CONFIG_PROTECT", "").split()
     config_protect_mask = settings.get("CONFIG_PROTECT_MASK", "").split()
-    protected_files = _find_cfg_updates(
-        settings["EROOT"],
-        config_protect,
-        config_protect_mask,
-        root=settings["ROOT"],
-    )
     return True, notices, None, {
         "elogs": elogs,
-        "protected_files": protected_files,
-        "preserved_libs": preserved_libs,
-        "world_notices": world_notices,
-        "recorded_world": recorded_world,
-        "deselected_world": deselected_world,
+        "config_protect": config_protect,
+        "config_protect_mask": config_protect_mask,
         "eroot": settings["EROOT"],
         "noinfo": "noinfo" in settings.features,
         "infopath": settings.get("INFOPATH", ""),
@@ -753,257 +748,17 @@ def _cmd_finalize_wave(portage, req):
     }
 
 
-def _effective_config_protect(config_protect):
-    active = []
-    for tok in config_protect:
-        if not tok:
-            continue
-        if tok == "-*":
-            active.clear()
-        elif tok.startswith("-"):
-            target = tok[1:].rstrip(os.sep) or os.sep
-            active = [p for p in active if (p.rstrip(os.sep) or os.sep) != target]
-        else:
-            active.append(tok)
-    return active
-
-
-def _is_cfg_update_file(fname):
-    return (
-        fname.startswith("._cfg")
-        and len(fname) > 10
-        and fname[5:9].isascii()
-        and fname[5:9].isdigit()
-        and fname[9] == "_"
-        and not fname.endswith("~")
-        and not fname.lower().endswith(".bak")
-    )
-
-
-def _normalize_rel_components(rel):
-    parts = []
-    for comp in str(rel).split(os.sep):
-        if not comp or comp == ".":
-            continue
-        if comp == "..":
-            if parts:
-                parts.pop()
-        else:
-            parts.append(comp)
-    return parts
-
-
-def _eprefix_rel_parts(root, eroot):
-    root_norm = os.path.normpath(os.path.abspath(root))
-    eroot_norm = os.path.normpath(os.path.abspath(eroot))
-    if eroot_norm == root_norm:
-        return []
-    prefix = os.sep if root_norm == os.sep else root_norm + os.sep
-    if eroot_norm.startswith(prefix):
-        return _normalize_rel_components(eroot_norm[len(prefix) :])
-    return []
-
-
-def _resolve_in_root(root, rel_parts, follow_final=True):
-    """Resolves `rel_parts` strictly inside `root` without escaping via symlinks
-    or `..` components, failing closed (`None`) after `_MAX_SYMLINK_HOPS` (`M-02`).
-    """
-    root_norm = os.path.normpath(os.path.abspath(root))
-    stack = []
-    pending = deque(rel_parts)
-    hops = 0
-    while pending:
-        comp = pending.popleft()
-        if not comp or comp == ".":
-            continue
-        if comp == "..":
-            if stack:
-                stack.pop()
-            continue
-        stack.append(comp)
-        is_last = not pending
-        cur = root_norm if not stack else os.path.join(root_norm, *stack)
-        if not is_last or follow_final:
-            try:
-                st = os.lstat(cur)
-            except OSError:
-                continue
-            if stat.S_ISLNK(st.st_mode):
-                hops += 1
-                if hops > _MAX_SYMLINK_HOPS:
-                    return None
-                try:
-                    target = os.readlink(cur)
-                except OSError:
-                    return None
-                stack.pop()
-                if target.startswith(os.sep):
-                    stack.clear()
-                target_parts = [p for p in target.split(os.sep) if p and p != "."]
-                for p in reversed(target_parts):
-                    pending.appendleft(p)
-    return root_norm if not stack else os.path.join(root_norm, *stack)
-
-
-def _resolve_rule_path(root, eprefix_parts, rel):
-    rel_parts = eprefix_parts + _normalize_rel_components(rel)
-    resolved = _resolve_in_root(root, rel_parts, follow_final=True)
-    if resolved is None:
-        return None, False
-    return resolved, os.path.isdir(resolved)
-
-
-def _rule_matches(rule, rule_is_dir, target):
-    if rule is None:
-        return False
-    if target == rule:
-        return True
-    if not rule_is_dir:
-        return False
-    if rule == os.sep:
-        return target.startswith(os.sep)
-    return target.startswith(rule + os.sep)
-
-
-def _is_path_masked(target, protect_rules, mask_rules):
-    if not mask_rules:
-        return False
-    best_protect = 0
-    for rule, is_dir in protect_rules:
-        if _rule_matches(rule, is_dir, target):
-            best_protect = max(best_protect, len(rule))
-    best_mask = 0
-    for rule, is_dir in mask_rules:
-        if _rule_matches(rule, is_dir, target):
-            best_mask = max(best_mask, len(rule))
-    return best_mask > 0 and best_mask >= best_protect
-
-
-def _find_cfg_updates(eroot, config_protect, config_protect_mask=(), root=None):
-    if root is None:
-        root = eroot
-    effective_protect = _effective_config_protect(config_protect)
-    if not effective_protect:
-        return []
-    effective_mask = _effective_config_protect(config_protect_mask)
-    eprefix_parts = _eprefix_rel_parts(root, eroot)
-    protect_rules = [
-        _resolve_rule_path(root, eprefix_parts, rel) for rel in effective_protect
-    ]
-    mask_rules = [
-        _resolve_rule_path(root, eprefix_parts, rel) for rel in effective_mask
-    ]
-
-    found = set()
-    seen_dirs = set()
-    for rel in effective_protect:
-        rel_parts = eprefix_parts + _normalize_rel_components(rel)
-        resolved = _resolve_in_root(root, rel_parts, follow_final=True)
-        if resolved is None:
-            continue
-        if os.path.isdir(resolved):
-            if resolved in seen_dirs:
-                continue
-            seen_dirs.add(resolved)
-            try:
-                for dirpath, dirs, files in os.walk(resolved, followlinks=False):
-                    dirs[:] = [
-                        d
-                        for d in dirs
-                        if not d.startswith(".")
-                        and not os.path.islink(os.path.join(dirpath, d))
-                    ]
-                    for fname in files:
-                        if not _is_cfg_update_file(fname):
-                            continue
-                        real_target = os.path.join(dirpath, fname[10:])
-                        if not _is_path_masked(real_target, protect_rules, mask_rules):
-                            found.add(os.path.join(dirpath, fname))
-            except OSError:
-                pass
-        else:
-            if not rel_parts:
-                continue
-            parent_parts, base = rel_parts[:-1], rel_parts[-1]
-            real_parent = _resolve_in_root(root, parent_parts, follow_final=True)
-            if real_parent is not None and os.path.isdir(real_parent):
-                real_target = os.path.join(real_parent, base)
-                if _is_path_masked(real_target, protect_rules, mask_rules):
-                    continue
-                suffix = f"_{base}"
-                try:
-                    for fname in os.listdir(real_parent):
-                        if _is_cfg_update_file(fname) and fname[9:] == suffix:
-                            found.add(os.path.join(real_parent, fname))
-                except OSError:
-                    pass
-    return sorted(found)
-
-
-_CONSOLIDATED_VDB_FIELDS = frozenset(
-    {
-        "BDEPEND",
-        "BUILD_ID",
-        "BUILD_TIME",
-        "CHOST",
-        "COUNTER",
-        "DEFINED_PHASES",
-        "DEPEND",
-        "DESCRIPTION",
-        "EAPI",
-        "HOMEPAGE",
-        "IDEPEND",
-        "IUSE",
-        "KEYWORDS",
-        "LICENSE",
-        "PDEPEND",
-        "PROPERTIES",
-        "PROVIDES",
-        "RDEPEND",
-        "REQUIRES",
-        "RESTRICT",
-        "SLOT",
-        "USE",
-        "repository",
-    }
-)
-
-
-def _parse_consolidated_metadata(meta_dir):
-    meta_file = os.path.join(meta_dir, "metadata")
-    if not os.path.isfile(meta_file):
-        return None
+def _get_consolidated_vdb_reader():
     try:
         from portage.dbapi import vartree as _vartree
 
-        if hasattr(_vartree, "_read_metadata_file"):
-            return _vartree._read_metadata_file(meta_file)
+        fields = getattr(_vartree, "_METADATA_FILE_FIELDS", None)
+        reader = getattr(_vartree, "_read_metadata_file", None)
+        if fields is not None and callable(reader):
+            return fields, reader
     except Exception:
         pass
-    try:
-        dir_mtime_ns = os.stat(meta_dir).st_mtime_ns
-        version = None
-        recorded_mtime = None
-        parsed = {}
-        with open(meta_file, "r", encoding="utf-8", errors="replace") as f:
-            for raw_line in f:
-                line = raw_line.rstrip("\r\n")
-                if line.startswith("#"):
-                    if line.startswith("#format="):
-                        version = int(line[len("#format=") :].strip())
-                        if version != 1:
-                            return None
-                    elif line.startswith("#dir_mtime="):
-                        recorded_mtime = int(line[len("#dir_mtime=") :].strip())
-                    continue
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    parsed[k] = v
-        if version == 1 and recorded_mtime == dir_mtime_ns:
-            return parsed
-    except (OSError, ValueError):
-        pass
-    return None
+    return (), None
 
 
 def _read_metadata_dir(portage, meta_dir, cpv_in):
@@ -1011,10 +766,17 @@ def _read_metadata_dir(portage, meta_dir, cpv_in):
 
     raw = {}
     if meta_dir and os.path.isdir(meta_dir):
-        consolidated = _parse_consolidated_metadata(meta_dir)
+        consolidated = None
+        consolidated_fields, reader = _get_consolidated_vdb_reader()
+        meta_file = os.path.join(meta_dir, "metadata")
+        if reader is not None and os.path.isfile(meta_file):
+            try:
+                consolidated = reader(meta_file)
+            except Exception:
+                consolidated = None
         for key in Package.metadata_keys:
-            if consolidated is not None and key in _CONSOLIDATED_VDB_FIELDS:
-                val = consolidated.get(key, "").strip()
+            if consolidated is not None and key in consolidated_fields:
+                val = str(consolidated.get(key, "")).strip()
                 if val:
                     raw[key] = val
                 continue
@@ -1178,7 +940,7 @@ def _cmd_run_phase(portage, req):
         _drain_orphaned_elogs(portage, cpv_in)
         settings.reset()
         if tmp_build_dir:
-            shutil.rmtree(tmp_build_dir, ignore_errors=True)
+            _rmtree_force(tmp_build_dir, ignore_errors=True)
 
 
 def _cmd_elog_process(portage, req):
@@ -1278,9 +1040,18 @@ def _dispatch_one(out, portage, handlers, cmd, req):
     else:
         ok, notices, err = res
         extra = None
+    # Drain mod_echo._items on every RPC that may invoke elog_process so
+    # accumulated elogs survive mid-wave daemon respawn or skipped finalize-wave.
+    extra_elogs = _drain_elogs(portage)
     payload = {"ok": bool(ok), "notices": notices}
     if extra:
         payload.update(extra)
+    if extra_elogs:
+        existing = payload.get("elogs")
+        if existing:
+            payload["elogs"] = list(existing) + extra_elogs
+        else:
+            payload["elogs"] = extra_elogs
     if err:
         payload["error"] = err
     _flush_logs()
@@ -1288,7 +1059,7 @@ def _dispatch_one(out, portage, handlers, cmd, req):
     return bool(ok)
 
 
-def _run_daemon(out):
+def _run_daemon(in_stream, out):
     global _bintree_populated
     _sanitize_sysroot()
     portage = _import_portage()
@@ -1297,7 +1068,7 @@ def _run_daemon(out):
     cur_root = os.environ.get("ROOT")
     cur_eprefix = os.environ.get("EPREFIX", "")
     while True:
-        raw_line = sys.stdin.readline()
+        raw_line = in_stream.readline()
         if not raw_line:
             return 0
         line = raw_line.strip()
@@ -1327,28 +1098,41 @@ def _run_daemon(out):
                 cur_root = os.environ.get("ROOT")
                 cur_eprefix = os.environ.get("EPREFIX", "")
             _dispatch_one(out, portage, handlers, cmd, req)
+        except BrokenPipeError:
+            return 0
         except Exception as exc:
             _flush_logs()
-            _emit(out, {"ok": False, "notices": [], "error": f"{type(exc).__name__}: {exc}"})
+            try:
+                _emit(out, {"ok": False, "notices": [], "error": f"{type(exc).__name__}: {exc}"})
+            except BrokenPipeError:
+                return 0
 
 
 def main():
-    out = _setup_io()
+    in_stream, out = _setup_io()
     _ignore_termination_signals()
     if len(sys.argv) < 2:
-        _emit(out, {"ok": False, "notices": [], "error": "missing command"})
+        try:
+            _emit(out, {"ok": False, "notices": [], "error": "missing command"})
+        except BrokenPipeError:
+            return 0
         return 2
     cmd = sys.argv[1]
     try:
         if cmd == "daemon":
-            return _run_daemon(out)
-        req = json.loads(sys.stdin.read() or "{}")
+            return _run_daemon(in_stream, out)
+        req = json.loads(in_stream.read() or "{}")
         _apply_roots(req)
         ok = _dispatch_one(out, _import_portage(), _handlers(), cmd, req)
         return 0 if ok else 1
+    except BrokenPipeError:
+        return 0
     except Exception as exc:
         _flush_logs()
-        _emit(out, {"ok": False, "notices": [], "error": f"{type(exc).__name__}: {exc}"})
+        try:
+            _emit(out, {"ok": False, "notices": [], "error": f"{type(exc).__name__}: {exc}"})
+        except BrokenPipeError:
+            return 0
         return 1
     finally:
         _close_event_loop()

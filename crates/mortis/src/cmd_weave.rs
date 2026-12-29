@@ -350,7 +350,8 @@ pub(crate) fn execute_resolved_weave(
     };
     if let Some(ref tracker) = tracker {
         let inner = caps.optional::<Arc<dyn ExecEventSink>>().cloned();
-        let wrapped = tracker.observer_sink(inner, args.color);
+        let dash = caps.optional::<weave_out::LiveDashboard>().cloned();
+        let wrapped = tracker.observer_sink(inner, dash, args.color);
         caps = replace_exec_sink(&caps, wrapped);
     }
 
@@ -365,12 +366,10 @@ pub(crate) fn execute_resolved_weave(
         args.tree,
         args.color,
         &caps,
+        tracker.as_ref(),
     )?;
     if report.dry_run {
         return Ok(base_exit);
-    }
-    if let Some(ref tracker) = tracker {
-        tracker.finalize(&report, args.color);
     }
     let payload = PostWeavePayload::from_report(&report, oneshot, hook_targets);
     Ok(finish_post_hook_result(
@@ -421,7 +420,7 @@ pub(crate) fn run_scheduler(
     caps: &Capabilities,
 ) -> Result<(u8, ExecReport), String> {
     run_scheduler_inner(
-        data, plan, exec, output, invoked_as, verbosity, false, color, caps,
+        data, plan, exec, output, invoked_as, verbosity, false, color, caps, None,
     )
 }
 
@@ -436,6 +435,7 @@ fn run_scheduler_inner(
     tree: bool,
     color: ColorChoice,
     caps: &Capabilities,
+    tracker: Option<&ResumeTracker>,
 ) -> Result<(u8, ExecReport), String> {
     run_scheduler_with_hub(
         signal_hub(),
@@ -448,6 +448,7 @@ fn run_scheduler_inner(
         tree,
         color,
         caps,
+        tracker,
     )
 }
 
@@ -463,6 +464,7 @@ fn run_scheduler_with_hub(
     tree: bool,
     color: ColorChoice,
     caps: &Capabilities,
+    tracker: Option<&ResumeTracker>,
 ) -> Result<(u8, ExecReport), String> {
     let dashboard = caps.optional::<weave_out::LiveDashboard>().cloned();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -480,39 +482,55 @@ fn run_scheduler_with_hub(
             .map(weave_out::LiveDashboard::start_ticker)
     };
     let received_sig: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
-    let report = runtime
-        .block_on(async {
-            let sigs = hub.register(None);
-            let c = Arc::clone(&cancel);
-            let d = dashboard.clone();
-            let first_sig = Arc::clone(&received_sig);
-            let sig_task = tokio::spawn(async move {
-                loop {
-                    let sig = sigs.next_signal().await;
-                    if !c.swap(true, Ordering::SeqCst) {
-                        *first_sig.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
-                        emit_signal_notice(&d, invoked_as, color, sig);
-                    } else {
-                        emit_signal_wait_notice(&d, invoked_as, color, sig);
-                    }
+    // Keep `TermSignals` (`sig_task`) registered across `scheduler.run`,
+    // `weave_out::finish`, AND `tracker.finalize` / `finalize_on_err` so a
+    // second `SIGINT`/`SIGTERM` cannot hard-exit mid-`mtimedb` persistence.
+    let report = runtime.block_on(async {
+        let sigs = hub.register(None);
+        let c = Arc::clone(&cancel);
+        let d = dashboard.clone();
+        let first_sig = Arc::clone(&received_sig);
+        let sig_task = tokio::spawn(async move {
+            loop {
+                let sig = sigs.next_signal().await;
+                if !c.swap(true, Ordering::SeqCst) {
+                    *first_sig.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
+                    emit_signal_notice(&d, invoked_as, color, sig);
+                } else {
+                    emit_signal_wait_notice(&d, invoked_as, color, sig);
                 }
-            });
-            let res = scheduler.run(data, plan, caps).await;
-            sig_task.abort();
-            let _ = sig_task.await;
-            res
-        })
-        .map_err(|e| e.to_string());
-    drop(ticker);
-    if let Some(dash) = &dashboard {
-        dash.close();
-    }
-    let report = report?;
-    if output == Output::Human && report.dry_run {
-        resolve_out::render_dry_run(plan, &report, invoked_as, verbosity, tree, color)?;
-    } else {
-        weave_out::finish(output, &report, invoked_as, verbosity, color)?;
-    }
+            }
+        });
+        let run_res = scheduler.run(data, plan, caps).await;
+        drop(ticker);
+        if let Some(dash) = &dashboard {
+            dash.close();
+        }
+        let final_res = match run_res {
+            Ok(report) => {
+                let render_res = if output == Output::Human && report.dry_run {
+                    resolve_out::render_dry_run(plan, &report, invoked_as, verbosity, tree, color)
+                } else {
+                    weave_out::finish(output, &report, invoked_as, verbosity, color)
+                };
+                if !report.dry_run
+                    && let Some(tracker) = tracker
+                {
+                    tracker.finalize(&report, color);
+                }
+                render_res.map(|()| report)
+            }
+            Err(err) => {
+                if let Some(tracker) = tracker {
+                    tracker.finalize_on_err(color);
+                }
+                Err(err.to_string())
+            }
+        };
+        sig_task.abort();
+        let _ = sig_task.await;
+        final_res
+    })?;
     let caught_sig = *received_sig.lock().unwrap_or_else(|e| e.into_inner());
     let code = if report.aborted {
         caught_sig.map_or(1, term_signal_exit_code)

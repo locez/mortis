@@ -111,7 +111,7 @@ struct WaveServices<'a> {
     sink: Option<Arc<dyn ExecEventSink>>,
     host_probe: Arc<dyn HostProbe>,
     admission: AdmissionController,
-    jobserver: Option<&'a FifoJobserver>,
+    jobserver: Option<&'a Arc<FifoJobserver>>,
     emerge_log: Option<Arc<EmergeLog>>,
     world_targets: &'a [String],
     world_deselect: &'a [String],
@@ -248,7 +248,7 @@ impl Scheduler {
         // Create pure-Rust Linux FIFO jobserver + register cleanup in Cordis Journal.
         let mut journal = Journal::default();
         let js_capacity = jobserver_capacity(&self.options, data);
-        let jobserver = FifoJobserver::new(js_capacity).ok();
+        let jobserver = FifoJobserver::new(js_capacity).ok().map(Arc::new);
         if let Some(js) = &jobserver {
             js.register_in_journal(&mut journal);
         }
@@ -422,6 +422,7 @@ impl Scheduler {
                 for (_, h) in std::mem::take(&mut build_handles) {
                     let _ = h.await;
                 }
+                active_meta.clear();
                 let reason = if cancelled {
                     "aborted by signal"
                 } else {
@@ -535,6 +536,7 @@ impl Scheduler {
                         match svc.admission.evaluate(&hint, &active_builds, metrics) {
                             AdmissionDecision::Admit {
                                 parallel_jobs,
+                                max_ram_jobs,
                                 ram_reservation_bytes,
                                 tmpfs_reservation_bytes,
                                 tmpdir_reservation_bytes,
@@ -556,13 +558,22 @@ impl Scheduler {
                                 );
                                 let build_env = svc.admission.build_env_os(
                                     parallel_jobs,
+                                    max_ram_jobs,
                                     &caps_pkg,
-                                    svc.jobserver,
+                                    svc.jobserver.map(Arc::as_ref),
                                     merged_sandbox.as_deref(),
                                 );
                                 let eff_jobs = build_env.parallel_jobs;
                                 let using_jobserver = build_env.jobserver_fifo.is_some();
-                                let counted_cores = if using_jobserver { 0 } else { eff_jobs };
+                                let counted_cores = if using_jobserver { 1 } else { eff_jobs };
+                                let active_fifo =
+                                    active_meta.values().filter(|v| v.using_jobserver).count();
+                                let fifo_token = if using_jobserver && active_fifo > 0 {
+                                    svc.jobserver
+                                        .and_then(|js| js.try_acquire_guard().ok().flatten())
+                                } else {
+                                    None
+                                };
                                 active_builds.total += 1;
                                 if is_mega {
                                     active_builds.mega_count += 1;
@@ -585,6 +596,8 @@ impl Scheduler {
                                         tmpfs_reservation_bytes,
                                         tmpdir_reservation_bytes,
                                         is_mega,
+                                        using_jobserver,
+                                        fifo_token,
                                     },
                                 );
                                 state.phase[idx] = ActionPhase::Building;
@@ -786,6 +799,22 @@ impl Scheduler {
                 for idx in aborts.stagings {
                     stager.abort_node(idx);
                 }
+                let stale_fetches: Vec<usize> = fetch_handles
+                    .keys()
+                    .copied()
+                    .filter(|&unit_idx| {
+                        wave.fetch_units[unit_idx]
+                            .owners
+                            .iter()
+                            .all(|&owner| state.phase[owner] == ActionPhase::Done)
+                    })
+                    .collect();
+                for unit_idx in stale_fetches {
+                    if let Some(h) = fetch_handles.remove(&unit_idx) {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                }
             }
             // Whenever all in-flight builds finish (including OOM/SIGKILL aborts),
             // replenish any leaked FIFO jobserver tokens before admitting more.
@@ -836,7 +865,10 @@ impl Scheduler {
             let _guard = merge_mutex.lock().await;
             svc.merger.finalize_wave(&merged_summaries, deselect).await
         } else {
-            Ok(FinalizeOutcome::default())
+            Ok(FinalizeOutcome {
+                elogs: svc.merger.drain_elogs(),
+                ..FinalizeOutcome::default()
+            })
         };
         match finalize_res {
             Ok(mut finalize) => {

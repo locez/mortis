@@ -16,6 +16,7 @@ use std::os::unix::fs::{
     DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_kernel::{EffectKey, Journal};
@@ -27,6 +28,22 @@ use crate::safe_fs::random_u64;
 const MAX_FIFO_TOKENS: usize = 4096;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard holding one explicit FIFO jobserver token byte, returning it to
+/// the pipe on [`Drop`] (including task cancellation, abort, or panic).
+#[derive(Debug)]
+pub(crate) struct JobserverTokenGuard {
+    jobserver: Arc<FifoJobserver>,
+    token: Option<u8>,
+}
+
+impl Drop for JobserverTokenGuard {
+    fn drop(&mut self) {
+        if let Some(tok) = self.token.take() {
+            let _ = self.jobserver.release_token(tok);
+        }
+    }
+}
 
 /// Pure-Rust POSIX FIFO jobserver with RAII and Cordis [`Journal`] teardown.
 #[derive(Debug)]
@@ -139,16 +156,28 @@ impl FifoJobserver {
         self.initial_tokens
     }
 
-    /// Attempts to acquire one token byte without blocking.
+    /// Attempts to acquire one token byte without blocking (retrying `EINTR`).
     /// Returns `Ok(Some(byte))` if a token was read, `Ok(None)` on `WouldBlock`.
     pub fn try_acquire_token(&self) -> io::Result<Option<u8>> {
         let mut buf = [0u8; 1];
-        match (&self.handle).read(&mut buf) {
-            Ok(1) => Ok(Some(buf[0])),
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
+        loop {
+            match (&self.handle).read(&mut buf) {
+                Ok(1) => return Ok(Some(buf[0])),
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
+    }
+
+    /// Non-blockingly acquires one token wrapped in an RAII
+    /// [`JobserverTokenGuard`] that releases the byte back into the FIFO on drop.
+    pub(crate) fn try_acquire_guard(self: &Arc<Self>) -> io::Result<Option<JobserverTokenGuard>> {
+        Ok(self.try_acquire_token()?.map(|tok| JobserverTokenGuard {
+            jobserver: Arc::clone(self),
+            token: Some(tok),
+        }))
     }
 
     /// Releases a previously acquired token byte back into the FIFO.
@@ -193,8 +222,12 @@ impl FifoJobserver {
             return format!("{j_flag} {auth}");
         };
         let mut parts = strip_makeflags_job_tokens(prev);
-        parts.push(j_flag);
-        parts.push(auth);
+        if let Some(dd_pos) = parts.iter().position(|t| t == "--") {
+            parts.splice(dd_pos..dd_pos, [j_flag, auth]);
+        } else {
+            parts.push(j_flag);
+            parts.push(auth);
+        }
         parts.join(" ")
     }
 
@@ -651,7 +684,11 @@ mod tests {
         );
         assert_eq!(
             js.makeflags_value(Some("-kj 8 -- -j9"), 4),
-            format!("-k -- -j9 -j4 --jobserver-auth=fifo:{p}")
+            format!("-k -j4 --jobserver-auth=fifo:{p} -- -j9")
+        );
+        assert_eq!(
+            js.makeflags_value(Some("-- FOO=1"), 4),
+            format!("-j4 --jobserver-auth=fifo:{p} -- FOO=1")
         );
 
         assert_eq!(js.sandbox_write_value(None), p);

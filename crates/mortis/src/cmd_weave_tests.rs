@@ -347,6 +347,7 @@ fn run_scheduler_absorbs_repeated_signals_during_merge_and_returns_posix_code() 
             false,
             ColorChoice::Never,
             &caps,
+            None,
         )
         .unwrap();
         assert!(report.aborted, "wave should be marked aborted on {sig}");
@@ -362,4 +363,249 @@ fn run_scheduler_absorbs_repeated_signals_during_merge_and_returns_posix_code() 
             "TermSignals must unregister once scheduler.run + finalize_wave return"
         );
     }
+}
+
+#[test]
+fn run_scheduler_promotes_failed_cpv_on_finalize_wave_err_and_unregisters_signals() {
+    use mortis_exec::mtimedb::{ResumeEntry, ResumeList, ResumePkgType};
+
+    struct FailOneBuilder;
+    impl BuildRunner for FailOneBuilder {
+        fn pretend<'a>(&'a self, _task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn build<'a>(
+            &'a self,
+            task: &'a BuildTask,
+            _env: &'a BuildEnv,
+            _sink: Option<Arc<dyn ExecEventSink>>,
+        ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
+            let cpv = task.cpv.clone();
+            let slot = task.slot.clone();
+            let ebuild_path = task.ebuild_path.clone();
+            Box::pin(async move {
+                if cpv == "app-misc/a-1.0" {
+                    return Err(ExecError::Aborted("compile boom".into()));
+                }
+                Ok(StagedBuild {
+                    cpv,
+                    slot,
+                    ebuild_path,
+                    image_dir: None,
+                    build_dir: None,
+                    log_path: None,
+                    elapsed_ms: 1,
+                })
+            })
+        }
+        fn clean<'a>(&'a self, _task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct ErrFinalizeMerger;
+    impl MergeProvider for ErrFinalizeMerger {
+        fn merge_ebuild<'a>(
+            &'a self,
+            _staged: &'a StagedBuild,
+        ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+            Box::pin(async { Ok(MergeOutcome::default()) })
+        }
+        fn merge_binpkg<'a>(
+            &'a self,
+            _task: &'a BinpkgMergeTask,
+        ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+            Box::pin(async { Ok(MergeOutcome::default()) })
+        }
+        fn unmerge<'a>(
+            &'a self,
+            _cpv: &'a str,
+            _reason: &'a str,
+        ) -> BoxFuture<'a, Result<MergeOutcome, ExecError>> {
+            Box::pin(async { Ok(MergeOutcome::default()) })
+        }
+        fn finalize_wave<'a>(
+            &'a self,
+            _merged: &'a [MergedSummary],
+            _deselect: &'a [String],
+        ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
+            Box::pin(async {
+                Err(ExecError::Merge {
+                    cpv: "wave".into(),
+                    message: "simulated finalize_wave failure".into(),
+                })
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("mortis-weave-e07-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let norm = MtimeDb::normalize_root_str(&dir);
+
+    let mut data = sample_solver_data();
+    data.config.root = dir.clone();
+    let mk_ebuild = |cpv: &str| PlannedAction {
+        kind: ActionKind::Ebuild,
+        change: ChangeKind::New,
+        cpv: cpv.into(),
+        old_cpv: None,
+        old_repo: None,
+        slot: "0".into(),
+        subslot: None,
+        repo: Some("gentoo".into()),
+        binhost: None,
+        is_remote_binpkg: false,
+        build_id: None,
+        use_flags: Vec::new(),
+        download_size: 0,
+        keyword_tag: None,
+        in_world: false,
+        in_system: false,
+        defined_phases: Vec::new(),
+        ebuild_path: Some(dir.join(format!("{cpv}.ebuild"))),
+        deps: Vec::new(),
+    };
+    // Wave: X depends on A (so X is skipped when A fails), A fails, B merges -> finalize_wave Err!
+    let plan = ResolvePlan {
+        schema_version: SCHEMA_VERSION,
+        status: ResolveStatus::Resolved,
+        actions: vec![
+            mk_ebuild("app-misc/a-1.0"),
+            mk_ebuild("app-misc/b-1.0"),
+            PlannedAction {
+                deps: vec![PlannedDep {
+                    target_index: 0,
+                    kind: DepEdgeKind::Depend,
+                    satisfied_by_vdb: false,
+                }],
+                ..mk_ebuild("app-misc/x-1.0")
+            },
+        ],
+        nomerge_nodes: Vec::new(),
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+        conflict: None,
+        stats: ResolveStats::default(),
+        skipped_updates: Vec::new(),
+        rebuild_causes: Vec::new(),
+        use_expand: Vec::new(),
+        use_expand_hidden: Vec::new(),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
+    };
+
+    // Put `x-1.0` ahead of `a-1.0` in mtimedb so promotion of `a-1.0` to index 0 is observable.
+    let mut db = MtimeDb::default();
+    db.begin_resume(ResumeList {
+        mergelist: vec![
+            ResumeEntry {
+                pkg_type: ResumePkgType::Ebuild,
+                root: norm.clone(),
+                cpv: "app-misc/x-1.0".into(),
+                action: "merge".into(),
+            },
+            ResumeEntry {
+                pkg_type: ResumePkgType::Ebuild,
+                root: norm.clone(),
+                cpv: "app-misc/a-1.0".into(),
+                action: "merge".into(),
+            },
+            ResumeEntry {
+                pkg_type: ResumePkgType::Ebuild,
+                root: norm,
+                cpv: "app-misc/b-1.0".into(),
+                action: "merge".into(),
+            },
+        ],
+        favorites: vec!["@world".into()],
+        myopts: BTreeMap::new(),
+        binpkgs: None,
+    });
+    db.save(&dir).unwrap();
+
+    let args =
+        match crate::args::parse(["weave", "app-misc/a"].into_iter().map(Into::into)).unwrap() {
+            crate::args::Command::Weave(w) => w,
+            other => panic!("expected Weave, got {other:?}"),
+        };
+    let tracker = ResumeTracker::begin_resumed(
+        &dir,
+        db,
+        &ResolvePlan {
+            actions: vec![
+                mk_ebuild("app-misc/x-1.0"),
+                mk_ebuild("app-misc/a-1.0"),
+                mk_ebuild("app-misc/b-1.0"),
+            ],
+            ..plan.clone()
+        },
+        vec!["@world".into()],
+        BTreeMap::new(),
+        None,
+        &args,
+    )
+    .unwrap();
+
+    let hub = Arc::new(SignalHub::new());
+    let mut caps = Capabilities::default();
+    let _ = caps.provide(Arc::new(FailOneBuilder) as Arc<dyn BuildRunner>);
+    let _ = caps.provide(Arc::new(ErrFinalizeMerger) as Arc<dyn MergeProvider>);
+    let _ = caps.provide(FetchManifest {
+        schema_version: SCHEMA_VERSION,
+        settings: mortis_plan::Settings {
+            distdir: dir.join("distfiles"),
+            pkgdir: dir.join("packages"),
+            mirrors: Vec::new(),
+            local_mirrors: Vec::new(),
+            gpg_dir: None,
+        },
+        distfiles: Vec::new(),
+        binpkgs: Vec::new(),
+    });
+    let wrapped = tracker.observer_sink(None, None, ColorChoice::Never);
+    caps = replace_exec_sink(&caps, wrapped);
+
+    let err = run_scheduler_with_hub(
+        &hub,
+        &data,
+        &plan,
+        ExecOptions {
+            jobs: 2,
+            keep_going: true,
+            oneshot: true,
+            ..ExecOptions::default()
+        },
+        Output::Human,
+        CommandKind::Weave,
+        Verbosity::Quiet,
+        false,
+        ColorChoice::Never,
+        &caps,
+        Some(&tracker),
+    )
+    .unwrap_err();
+    assert!(err.contains("simulated finalize_wave failure"), "{err}");
+    assert_eq!(
+        hub.active_count(),
+        0,
+        "TermSignals must unregister even on scheduler Err"
+    );
+
+    let saved = MtimeDb::load(&dir).unwrap();
+    let cpvs: Vec<&str> = saved
+        .resume
+        .as_ref()
+        .unwrap()
+        .mergelist
+        .iter()
+        .map(|e| e.cpv.as_str())
+        .collect();
+    assert_eq!(
+        cpvs,
+        vec!["app-misc/a-1.0", "app-misc/x-1.0"],
+        "finalize_on_err must promote failed a-1.0 ahead of x-1.0 and drop merged b-1.0"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

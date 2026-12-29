@@ -32,7 +32,13 @@ fn embedded_merge_helper_has_daemon_cleanup_elog_signal_and_binpkg_guards() {
     assert!(MERGE_HELPER_PY.contains("def _sanitize_sysroot"));
     assert!(MERGE_HELPER_PY.contains("\"run-phase\": _cmd_run_phase"));
     assert!(MERGE_HELPER_PY.contains("\"elog-process\": _cmd_elog_process"));
-    assert!(MERGE_HELPER_PY.contains("def _resolve_in_root"));
+    assert!(MERGE_HELPER_PY.contains("os.dup(0)"));
+    assert!(MERGE_HELPER_PY.contains("os.devnull"));
+    assert!(MERGE_HELPER_PY.contains("def _sanitize_json_value"));
+    assert!(MERGE_HELPER_PY.contains("BrokenPipeError"));
+    assert!(MERGE_HELPER_PY.contains("def _rmtree_force"));
+    assert!(MERGE_HELPER_PY.contains("_METADATA_FILE_FIELDS"));
+    assert!(MERGE_HELPER_PY.contains("_read_metadata_file"));
     assert!(MERGE_HELPER_PY.contains("def _run_daemon"));
     assert!(MERGE_HELPER_PY.contains("if cmd == \"daemon\":"));
     assert!(MERGE_HELPER_PY.contains("if cmd == \"quit\":"));
@@ -48,16 +54,16 @@ fn embedded_merge_helper_has_daemon_cleanup_elog_signal_and_binpkg_guards() {
     assert!(MERGE_HELPER_PY.contains("verify_signature"));
     assert!(MERGE_HELPER_PY.contains("tempfile.mkdtemp"));
     assert!(MERGE_HELPER_PY.contains("\"mortis-phase\""));
-    assert!(MERGE_HELPER_PY.contains("shutil.rmtree(tmp_build_dir"));
+    assert!(MERGE_HELPER_PY.contains("_rmtree_force(tmp_build_dir"));
     assert!(!MERGE_HELPER_PY.contains("emerge @preserved-rebuild"));
-    assert!(MERGE_HELPER_PY.contains("mortis weave @preserved-rebuild"));
+    assert!(!MERGE_HELPER_PY.contains("def _find_cfg_updates"));
+    assert!(!MERGE_HELPER_PY.contains("def _resolve_in_root"));
+    assert!(!MERGE_HELPER_PY.contains("display_preserved_libs"));
+    assert!(!MERGE_HELPER_PY.contains("_plib_registry"));
+    assert!(!MERGE_HELPER_PY.contains("_CONSOLIDATED_VDB_FIELDS"));
     assert!(MERGE_HELPER_PY.contains("\"elogs\""));
-    assert!(MERGE_HELPER_PY.contains("\"protected_files\""));
-    assert!(MERGE_HELPER_PY.contains("\"preserved_libs\""));
-    assert!(MERGE_HELPER_PY.contains("\"world_notices\""));
-    assert!(MERGE_HELPER_PY.contains("\"recorded_world\""));
-    assert!(MERGE_HELPER_PY.contains("\"deselected_world\""));
-    assert!(MERGE_HELPER_PY.contains("def _find_cfg_updates"));
+    assert!(MERGE_HELPER_PY.contains("\"config_protect\""));
+    assert!(MERGE_HELPER_PY.contains("\"config_protect_mask\""));
 }
 
 #[test]
@@ -144,4 +150,59 @@ fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices()
     let legacy_resp = parse_helper_response(&legacy);
     assert!(legacy_resp.recorded_world.is_empty());
     assert!(legacy_resp.deselected_world.is_empty());
+}
+
+#[test]
+fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
+    use std::collections::BTreeSet;
+
+    let mut cmd = tokio::process::Command::new("/bin/true");
+    scrub_portage_subprocess_env(&mut cmd);
+    let removed: BTreeSet<String> = cmd
+        .as_std()
+        .get_envs()
+        .filter(|&(_, v)| v.is_none())
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    for expected in [
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "SANDBOX_ACTIVE",
+        "SANDBOX_ON",
+        "PORTAGE_QUIET",
+        "EBUILD_DEFAULT_OPTS",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "CDPATH",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "MAKEFLAGS",
+        "GNUMAKEFLAGS",
+        "MFLAGS",
+    ] {
+        assert!(
+            removed.contains(expected),
+            "scrub_portage_subprocess_env must remove {expected}"
+        );
+    }
+}
+
+#[test]
+fn format_crash_error_reports_sigkill_signal_number_clearly() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    let sigkill_status = ExitStatus::from_raw(libc::SIGKILL);
+    let err = format_crash_error(
+        "merge-ebuild",
+        "app-misc/foo-1.0",
+        Some(sigkill_status),
+        "oom line",
+        None,
+    )
+    .to_string();
+    assert!(err.contains("signal 9") && err.contains("SIGKILL"), "{err}");
+    assert!(err.contains("oom line"), "{err}");
 }
