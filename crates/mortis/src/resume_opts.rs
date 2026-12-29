@@ -25,6 +25,7 @@ pub(super) const MANAGED_MYOPT_KEYS: &[&str] = &[
     "--update",
     "--deep",
     "--newuse",
+    "--newrepo",
     "--changed-use",
     "--changed-deps",
     "--complete-graph",
@@ -97,6 +98,7 @@ pub(super) fn myopts_from_weave_args(
     record_bool("--update", req.update, explicit.update);
     record_bool("--deep", req.deep, explicit.deep);
     record_bool("--newuse", req.newuse, explicit.newuse);
+    record_bool("--newrepo", req.newrepo, explicit.newrepo);
     record_bool("--changed-use", req.changed_use, explicit.changed_use);
     record_bool("--changed-deps", req.changed_deps, explicit.changed_deps);
     record_bool("--oneshot", req.oneshot || exec.oneshot, explicit.oneshot);
@@ -168,6 +170,11 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
             "--newuse" if !explicit.newuse => {
                 if let Some(b) = parse_opt_bool(val) {
                     args.request.newuse = b;
+                }
+            }
+            "--newrepo" if !explicit.newrepo => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.newrepo = b;
                 }
             }
             "--changed-use" if !explicit.changed_use => {

@@ -454,6 +454,7 @@ fn apply_long(
         "update" => set_opt(&mut dst.req.update, explicit.update, inline, tokens, idx),
         "deep" => set_opt(&mut dst.req.deep, explicit.deep, inline, tokens, idx),
         "newuse" => set_opt(&mut dst.req.newuse, explicit.newuse, inline, tokens, idx),
+        "newrepo" if !explicit.newrepo && inline.is_none() => dst.req.newrepo = true,
         "changed-use" => set_opt(
             &mut dst.req.changed_use,
             explicit.changed_use,

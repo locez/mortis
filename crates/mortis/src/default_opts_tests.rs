@@ -781,9 +781,11 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
 
 #[test]
 fn d14_and_o17_default_opts_cover_solver_modes_and_deps_with_bdeps() {
-    let cfg = cfg_with("--changed-deps=y --complete-graph=y --selective=n --with-bdeps=y");
+    let cfg =
+        cfg_with("--newrepo --changed-deps=y --complete-graph=y --selective=n --with-bdeps=y");
 
     let w = replay_weave_defaults(&base_weave(), &cfg, false);
+    assert!(w.request.newrepo);
     assert!(w.request.changed_deps);
     assert_eq!(w.request.complete_graph, Some(true));
     assert_eq!(w.request.selective, Some(false));

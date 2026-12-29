@@ -12,6 +12,8 @@ pub(crate) struct ExplicitFlags {
     pub(crate) deep: bool,
     /// `-N` / `--newuse`
     pub(crate) newuse: bool,
+    /// `--newrepo`
+    pub(crate) newrepo: bool,
     /// `-U` / `--changed-use`
     pub(crate) changed_use: bool,
     /// `--changed-deps[=y|n]`

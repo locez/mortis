@@ -57,6 +57,7 @@ fn is_weave_only_tok(tok: &str) -> bool {
                 "update"
                     | "deep"
                     | "newuse"
+                    | "newrepo"
                     | "changed-use"
                     | "ask"
                     | "yes"

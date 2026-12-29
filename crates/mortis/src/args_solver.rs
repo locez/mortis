@@ -99,6 +99,10 @@ pub(crate) fn parse_solver_tokens(
                 req.newuse = true;
                 explicit.newuse = true;
             }
+            Long("newrepo") => {
+                req.newrepo = true;
+                explicit.newrepo = true;
+            }
             Short('U') | Long("changed-use") => {
                 req.changed_use = true;
                 explicit.changed_use = true;

@@ -245,6 +245,7 @@ impl PortageProvider<'_> {
         let multi_slot_mode = self.request.update
             || self.request.empty_tree
             || self.request.newuse
+            || self.request.newrepo
             || self.request.changed_use
             || self.request.changed_slot
             || self.request.changed_deps;

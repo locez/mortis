@@ -230,7 +230,8 @@ impl DependencyProvider for PortageProvider<'_> {
                         let Some(vm) = vdb_meta_opt else {
                             return 0;
                         };
-                        let any_pref = vm.same_ver_rebuild_preferred
+                        let any_pref = vm.repo_change_preferred
+                            || vm.same_ver_rebuild_preferred
                             || vm.speculative_subslot_rebuild
                             || vm.upgrade_ver_preferred
                             || vm.rebuilt_binpkg_preferred;
@@ -241,13 +242,11 @@ impl DependencyProvider for PortageProvider<'_> {
                         if m.is_vdb {
                             return 1;
                         }
-                        // Only `rebuilt_binpkg_preferred` may downgrade VDB (binpkgs only,
-                        // with no strictly higher visible source ebuild — Portage
-                        // `depgraph.py:8461-8485`); all other rebuild/upgrade triggers
-                        // require `>=` or `>` installed VDB version.
-                        let beats_vdb = ((vm.same_ver_rebuild_preferred
-                            || vm.speculative_subslot_rebuild)
-                            && m.cpv.version >= vm.cpv.version)
+                        // A repository switch can also select an older version.
+                        // A fallback from the installed repo needs its own rebuild trigger.
+                        let beats_vdb = (vm.repo_change_preferred && m.repo != vm.repo)
+                            || ((vm.same_ver_rebuild_preferred || vm.speculative_subslot_rebuild)
+                                && m.cpv.version >= vm.cpv.version)
                             || (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
                             || (vm.rebuilt_binpkg_preferred
                                 && m.is_binpkg

@@ -344,6 +344,13 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         "Rebuild packages whose USE flags changed",
     ),
     bare(
+        None,
+        "newrepo",
+        SOLVER,
+        Adv,
+        "Rebuild when the preferred repository changes",
+    ),
+    bare(
         Some('U'),
         "changed-use",
         SOLVER,

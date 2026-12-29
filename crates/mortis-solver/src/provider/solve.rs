@@ -649,6 +649,7 @@ impl PortageProvider<'_> {
             };
             if !vdb_meta.speculative_subslot_rebuild
                 || vdb_meta.excluded.is_some()
+                || vdb_meta.repo_change_preferred
                 || vdb_meta.same_ver_rebuild_preferred
                 || cur_meta.cpv != vdb_meta.cpv
                 || !cur_meta.slot.same_effective(&vdb_meta.slot)

@@ -275,6 +275,7 @@ impl<'a> PortageProvider<'a> {
             is_binpkg: false,
             binpkg_no_equiv_ebuild: false,
             speculative_subslot_rebuild: false,
+            repo_change_preferred: false,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
@@ -353,6 +354,7 @@ impl<'a> PortageProvider<'a> {
             is_binpkg: false,
             binpkg_no_equiv_ebuild: false,
             speculative_subslot_rebuild: false,
+            repo_change_preferred: false,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
@@ -502,7 +504,9 @@ impl<'a> PortageProvider<'a> {
                     && best_meta.is_binpkg
                     && best_meta.build_time != 0
                     && best_meta.build_time != vdb_meta.build_time;
-                if force_replace || upgrade || same_ver_rebuild || rebuilt_binpkg {
+                let repo_change =
+                    want_check && self.request.newrepo && best_meta.repo != vdb_meta.repo;
+                if force_replace || upgrade || same_ver_rebuild || repo_change || rebuilt_binpkg {
                     Some(best_meta.slot.effective_subslot().to_owned())
                 } else {
                     Some(vdb_meta.slot.effective_subslot().to_owned())
@@ -668,8 +672,11 @@ impl<'a> PortageProvider<'a> {
                     && top_meta.build_time != vdb_meta.build_time;
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
 
-                if same_ver_rebuild && can_rebuild {
-                    vdb_meta.same_ver_rebuild_preferred = true;
+                let repo_change =
+                    want_check && self.request.newrepo && top_meta.repo != vdb_meta.repo;
+                if repo_change || (same_ver_rebuild && can_rebuild) {
+                    vdb_meta.repo_change_preferred = repo_change;
+                    vdb_meta.same_ver_rebuild_preferred = same_ver_rebuild && can_rebuild;
                     vdb_meta.upgrade_ver_preferred = higher_ver;
                     vdb_meta.rebuilt_binpkg_preferred = rebuilt_binpkg;
                     Some(*top_sid)
@@ -741,6 +748,16 @@ impl<'a> PortageProvider<'a> {
                             .then_with(|| b.build_id.cmp(&a.build_id))
                             .then_with(|| a.is_remote.cmp(&b.is_remote))
                     }
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| {
+                // Portage orders ebuilds by priority and then repository name.
+                if self.request.newrepo && !a.is_binpkg && !b.is_binpkg {
+                    b.repo_priority
+                        .cmp(&a.repo_priority)
+                        .then_with(|| b.repo.cmp(&a.repo))
                 } else {
                     std::cmp::Ordering::Equal
                 }
