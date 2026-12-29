@@ -88,7 +88,10 @@ fn canonicalize_hook_targets_normalizes_bare_sets_and_atoms() {
         root: tmp.0.clone(),
         repo_overrides: vec![("test".into(), tmp.0.join("repo"))],
     };
-    let (data, _) = SolverEngine::new(cfg).load_data().unwrap();
+    let (data, _) = SolverEngine::new(cfg)
+        .with_host_env(false)
+        .load_data()
+        .unwrap();
     let raw: Vec<String> = [
         "world",
         "system",
@@ -302,7 +305,10 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
         |_| None,
     );
     assert_eq!(cfg_unset.root, PathBuf::new());
-    let loaded_unset = SolverEngine::new(cfg_unset).load_config().unwrap();
+    let loaded_unset = SolverEngine::new(cfg_unset)
+        .with_host_env(false)
+        .load_config()
+        .unwrap();
     assert_eq!(loaded_unset.root, target_root);
 
     let cfg_explicit_empty = solver_config_with_cwd(
@@ -315,7 +321,10 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
         |_| None,
     );
     assert_eq!(cfg_explicit_empty.root, PathBuf::from("/"));
-    let loaded_explicit = SolverEngine::new(cfg_explicit_empty).load_config().unwrap();
+    let loaded_explicit = SolverEngine::new(cfg_explicit_empty)
+        .with_host_env(false)
+        .load_config()
+        .unwrap();
     assert_eq!(loaded_explicit.root, PathBuf::from("/"));
     let _ = fs::remove_dir_all(&tmp);
 }

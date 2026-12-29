@@ -214,7 +214,7 @@ impl SyntheticPortage {
             root: self.root().to_path_buf(),
             repo_overrides: vec![("test".into(), self.repo_dir.clone())],
         };
-        let solver = SolverEngine::new(cfg);
+        let solver = SolverEngine::new(cfg).with_host_env(false);
         let portage_cfg = mortis_store::config::PortageConfig::load(&self.load_opts()).unwrap();
         let (data, _) = SolverEngine::load_data_with_config(portage_cfg).unwrap();
         let ctx =
