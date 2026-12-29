@@ -542,9 +542,9 @@ fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warni
 
     let expected_note = "note: skipped @preserved-rebuild check (requires root or 'portage' group)";
 
-    // 1. Healthy + --color=never: no `!!!` banner, calm note right after summary, zero ANSI.
+    // 1. Skipped check + --color=never: no `!!!` banner, calm incomplete summary + note, exit 1.
     let human = fx.run_rooted("doctor", &["--color=never"], &[]);
-    assert_eq!(human.status.code(), Some(0));
+    assert_eq!(human.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&human.stdout);
     let stderr = String::from_utf8_lossy(&human.stderr);
     assert!(
@@ -558,12 +558,17 @@ fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warni
     assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 2, "expected summary + note lines:\n{stdout}");
-    assert!(lines[0].starts_with("* System healthy: no issues found (checked in "));
+    assert!(
+        lines[0]
+            .starts_with("* Audit incomplete: no issues found in completed checks (checked in "),
+        "unexpected summary line: {}",
+        lines[0]
+    );
     assert_eq!(lines[1], expected_note);
 
     // 2. NO_COLOR=1 (with CLICOLOR_FORCE=1): zero ANSI escapes and calm note preserved.
     let no_color = fx.run_rooted("doctor", &[], &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")]);
-    assert_eq!(no_color.status.code(), Some(0));
+    assert_eq!(no_color.status.code(), Some(1));
     let nc_out = String::from_utf8_lossy(&no_color.stdout);
     assert!(!nc_out.contains("!!!"), "unexpected warning:\n{nc_out}");
     assert!(nc_out.contains(expected_note), "missing note:\n{nc_out}");
@@ -575,7 +580,7 @@ fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warni
 
     // 3. --color=always paints the note with dim SGR (`2`).
     let colored = fx.run_rooted("doctor", &["--color=always"], &[]);
-    assert_eq!(colored.status.code(), Some(0));
+    assert_eq!(colored.status.code(), Some(1));
     let col_out = String::from_utf8_lossy(&colored.stdout);
     assert!(!col_out.contains("!!!"), "unexpected warning:\n{col_out}");
     assert!(
@@ -583,21 +588,20 @@ fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warni
         "expected dim-painted note:\n{col_out:?}"
     );
 
-    // 4. -q omits the note (empty stdout when healthy).
+    // 4. -q reports the skipped check cleanly and exits 1.
     let quiet = fx.run_rooted("doctor", &["-q"], &[]);
-    assert_eq!(quiet.status.code(), Some(0));
-    assert!(
-        quiet.stdout.is_empty(),
-        "quiet healthy output must omit skipped note, got: {:?}",
-        String::from_utf8_lossy(&quiet.stdout)
+    assert_eq!(quiet.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&quiet.stdout),
+        "skipped: preserved_libs (requires root or 'portage' group)\n"
     );
 
-    // 5. --json emits valid single-doc JSON with skipped_checks and zero stderr.
+    // 5. --json emits valid single-doc JSON with healthy=false, skipped_checks, and zero stderr.
     let json_out = fx.run_rooted("doctor", &["--json"], &[]);
-    assert_eq!(json_out.status.code(), Some(0));
+    assert_eq!(json_out.status.code(), Some(1));
     assert!(json_out.stderr.is_empty());
     let doc = parse_single_json(&json_out.stdout);
-    assert_eq!(doc["healthy"], true);
+    assert_eq!(doc["healthy"], false);
     assert_eq!(doc["issue_count"], 0);
     assert_eq!(
         doc["skipped_checks"],
@@ -607,7 +611,7 @@ fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warni
         }])
     );
 
-    // 6. Unhealthy system: note appears after summary line in Normal & -v, omitted in -q.
+    // 6. Unhealthy system: note appears after summary line in Normal & -v, skipped line in -q.
     write_file(&fx.dir, "etc/._cfg0000_foo.conf", "new");
     for flag_set in [&["--color=never"][..], &["-v", "--color=never"][..]] {
         let out = fx.run_rooted("doctor", flag_set, &[]);
@@ -625,8 +629,9 @@ fn unreadable_preserved_libs_registry_reports_calm_skipped_note_instead_of_warni
     let quiet_unhealthy = fx.run_rooted("doctor", &["-q"], &[]);
     assert_eq!(quiet_unhealthy.status.code(), Some(1));
     let q_text = String::from_utf8_lossy(&quiet_unhealthy.stdout);
-    assert!(!q_text.contains(expected_note));
-    assert_eq!(q_text.lines().count(), 1, "quiet output:\n{q_text}");
+    assert!(q_text.contains("config-protect:"));
+    assert!(q_text.contains("skipped: preserved_libs"));
+    assert_eq!(q_text.lines().count(), 2, "quiet output:\n{q_text}");
 }
 
 #[test]
@@ -951,4 +956,94 @@ fn doctor_detects_uninstalled_rules_license_env_and_stale_installed() {
     assert!(q_out.contains(
         "stale: net-im/telegram-desktop-bin-7.5.3:0 (installed version no longer in repos (latest visible: 7.5.4))"
     ));
+}
+
+#[test]
+fn doctor_handles_line_continuations_negated_unmask_world_sets_and_unreadable_warnings() {
+    let fx = CliFixture::with_portage("doctor", "o11-hardening");
+    populate_base_healthy_system(&fx);
+
+    // 1. Backslash logical line continuation in package.use: starting line is line 2,
+    //    continuation line 3 supplies the flags (including one stale flag), NOT treated as a new atom!
+    write_file(
+        &fx.dir,
+        "etc/portage/package.use/continued",
+        "# header\napp-misc/with-flags \\\n  ssl \\\n  bogus_continued_flag\n",
+    );
+
+    // 2. Negated `-atom` in package.unmask must NEVER trigger RedundantUnmask
+    //    or UninstalledPackage.
+    write_file(
+        &fx.dir,
+        "etc/portage/package.unmask/remask",
+        "-dev-libs/not-masked\n",
+    );
+
+    // 3. world_sets: `@my-set` defines an installed pkg + a missing pkg, and
+    //    `@ghost-set` is undefined.
+    write_file(
+        &fx.dir,
+        "etc/portage/sets/my-set",
+        "sys-apps/stable-pkg\napp-misc/from-set-missing\n",
+    );
+    write_file(
+        &fx.dir,
+        "var/lib/portage/world_sets",
+        "@my-set\n@ghost-set\n",
+    );
+
+    // 4. ROOT-escaping preserved_libs_registry symlink (pointing to valid JSON
+    //    outside ROOT so config loading succeeds while X-01 ROOT confinement
+    //    rejects it) emits a warning in JSON & `-q` and marks the report unhealthy.
+    let outside_reg = std::env::temp_dir().join(format!(
+        "mortis-doctor-outside-reg-{}.json",
+        std::process::id()
+    ));
+    fs::write(&outside_reg, "{}\n").unwrap();
+    let reg_path = fx.dir.join("var/lib/portage/preserved_libs_registry");
+    let _ = fs::remove_file(&reg_path);
+    symlink(&outside_reg, &reg_path).unwrap();
+
+    let json_out = fx.run_rooted("doctor", &["--json"], &[]);
+    assert_eq!(json_out.status.code(), Some(1));
+    let doc = parse_single_json(&json_out.stdout);
+    assert_eq!(doc["healthy"], false);
+
+    let obs = doc["obsolete_rules"].as_array().unwrap();
+    assert_eq!(obs.len(), 1, "unexpected obsolete_rules: {obs:#?}");
+    assert_eq!(obs[0]["kind"], "stale_use_flag");
+    assert_eq!(obs[0]["atom"], "app-misc/with-flags");
+    assert_eq!(obs[0]["line"], 2);
+    assert_eq!(
+        obs[0]["stale_flags"],
+        serde_json::json!(["bogus_continued_flag"])
+    );
+
+    let wm: Vec<&str> = doc["world_missing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(wm, vec!["app-misc/from-set-missing", "@ghost-set"]);
+
+    let warns = doc["warnings"].as_array().unwrap();
+    assert!(
+        !warns.is_empty(),
+        "expected registry confinement warning: {doc}"
+    );
+
+    let quiet = fx.run_rooted("doctor", &["-q"], &[]);
+    assert_eq!(quiet.status.code(), Some(1));
+    let q_out = String::from_utf8_lossy(&quiet.stdout);
+    assert!(
+        q_out.contains("warning:"),
+        "quiet output missed warnings:\n{q_out}"
+    );
+    assert!(
+        q_out.contains("world: @ghost-set (not installed)"),
+        "{q_out}"
+    );
+
+    let _ = fs::remove_file(&outside_reg);
 }

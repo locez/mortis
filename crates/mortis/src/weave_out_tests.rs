@@ -1,6 +1,8 @@
 //! Unit tests for `weave_out` (event formatting, Q4 compact TTY scrollback,
 //! redraw cursor math, multiline elog notices, and unified End-of-Run Summary).
 
+use std::fs;
+
 use mortis_plan::{ExecSummary, SCHEMA_VERSION};
 
 use crate::weave_dash::{

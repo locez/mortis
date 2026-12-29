@@ -22,6 +22,7 @@ use crate::default_opts;
 use crate::output::{Style, format_plan_error};
 use crate::query::default_repo_name;
 use crate::spinner::Spinner;
+use crate::startup::join_loader;
 use crate::wiring::load_portage_config;
 
 /// Default tree recursion depth in Normal human mode when `--depth` is omitted.
@@ -51,8 +52,9 @@ const fn effective_max_depth(
 pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, String> {
     let t0 = Instant::now();
     let config = load_portage_config(&cfg)?;
-    default_opts::apply_display_defaults(
+    default_opts::apply_deps_defaults(
         &config,
+        &mut args.with_bdeps,
         &mut args.verbosity,
         &mut args.color,
         &args.explicit,
@@ -67,8 +69,8 @@ pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, Stri
     let (repos, vdb) = std::thread::scope(|s| -> Result<_, String> {
         let hr = s.spawn(|| load_repos(&config));
         let hv = s.spawn(|| load_vdb(&eroot));
-        let repos = hr.join().unwrap().map_err(|e| format!("repos: {e}"))?;
-        let vdb = hv.join().unwrap().map_err(|e| format!("vdb: {e}"))?;
+        let repos = join_loader(hr, "repo")?.map_err(|e| format!("repos: {e}"))?;
+        let vdb = join_loader(hv, "vdb")?.map_err(|e| format!("vdb: {e}"))?;
         Ok((repos, vdb))
     })?;
 

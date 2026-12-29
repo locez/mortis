@@ -106,25 +106,26 @@ fn git_fastpath_parsers_builders_and_shallow_counter_work() {
         "refs/heads/stable",
         None,
     );
-    assert_eq!(
-        args,
-        vec![
-            "-c",
-            "gpg.format=openpgp",
-            "-c",
-            "gpg.program=gpg",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
+    let mut expected: Vec<OsString> = Vec::new();
+    for (k, v) in super::git_verify::GIT_SECURITY_CONFIG {
+        expected.push(OsString::from("-c"));
+        expected.push(OsString::from(format!("{k}={v}")));
+    }
+    expected.extend(
+        [
             "-C",
             "/nonexistent/mortis-test-repos/gentoo",
             "ls-remote",
             "--heads",
+            "--upload-pack=git-upload-pack",
+            "--",
             "origin",
             "refs/heads/stable",
         ]
+        .into_iter()
+        .map(OsString::from),
     );
+    assert_eq!(args, expected);
 
     let ls_out = format!(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/heads/stable-old\n\
@@ -224,7 +225,8 @@ fn ls_remote_fast_path_skips_fetch_converges_managed_dirty_tree_and_enforces_sig
 
     let log_fast = fs::read_to_string(&spy_log).unwrap();
     assert!(
-        log_fast.contains("ls-remote --heads origin refs/heads/main"),
+        log_fast
+            .contains("ls-remote --heads --upload-pack=git-upload-pack -- origin refs/heads/main"),
         "expected ls-remote tip check:\n{log_fast}"
     );
     assert!(
@@ -263,7 +265,8 @@ fn ls_remote_fast_path_skips_fetch_converges_managed_dirty_tree_and_enforces_sig
     );
     let log_sig = fs::read_to_string(&spy_log).unwrap();
     assert!(
-        log_sig.contains("ls-remote --heads origin refs/heads/main"),
+        log_sig
+            .contains("ls-remote --heads --upload-pack=git-upload-pack -- origin refs/heads/main"),
         "{log_sig}"
     );
     assert!(
@@ -291,7 +294,7 @@ fn ls_remote_fast_path_skips_fetch_converges_managed_dirty_tree_and_enforces_sig
     let log_upd = fs::read_to_string(&spy_log).unwrap();
     assert!(log_upd.contains("ls-remote --heads"), "{log_upd}");
     assert!(
-        log_upd.contains("fetch --depth 1 --no-tags origin"),
+        log_upd.contains("fetch --upload-pack=git-upload-pack --depth 1 --no-tags -- origin"),
         "expected shallow fetch with --no-tags:\n{log_upd}"
     );
     assert!(
@@ -313,7 +316,9 @@ fn ls_remote_fast_path_skips_fetch_converges_managed_dirty_tree_and_enforces_sig
         !log_detached.contains("ls-remote --heads"),
         "detached HEAD must skip ls-remote:\n{log_detached}"
     );
-    assert!(log_detached.contains("fetch --depth 1 --no-tags origin"));
+    assert!(
+        log_detached.contains("fetch --upload-pack=git-upload-pack --depth 1 --no-tags -- origin")
+    );
 }
 
 #[test]

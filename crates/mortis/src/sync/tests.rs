@@ -26,8 +26,8 @@ use super::git::{
 };
 use super::git_fastpath::is_transient_git_error;
 use super::git_verify::{
-    build_git_ceiling_directories, build_git_repo_prefix, build_git_verify_commit_args,
-    should_pass_safe_directory,
+    GIT_SECURITY_CONFIG, build_git_ceiling_directories, build_git_repo_prefix,
+    build_git_verify_commit_args, should_pass_safe_directory,
 };
 use super::proc::{
     ActiveProcessRegistry, SyncCtx, SyncUserSpec, TempDirGuard, apply_sync_user_drop,
@@ -315,22 +315,20 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     git_repo.sync_git_clone_extra_opts = vec!["--quiet".into(), "--branch=main".into()];
     git_repo.sync_git_pull_extra_opts = vec!["--prune".into()];
 
+    let mut expected_sec: Vec<OsString> = Vec::new();
+    for (k, v) in GIT_SECURITY_CONFIG {
+        expected_sec.push(OsString::from("-c"));
+        expected_sec.push(OsString::from(format!("{k}={v}")));
+    }
+
     let clone_args = build_git_clone_args(
         &git_repo,
         "https://example.invalid/ov.git",
         &git_repo.location,
     );
-    assert_eq!(
-        clone_args,
-        vec![
-            "-c",
-            "gpg.format=openpgp",
-            "-c",
-            "gpg.program=gpg",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
+    let mut expected_clone = expected_sec.clone();
+    expected_clone.extend(
+        [
             "clone",
             "--depth",
             "1",
@@ -340,7 +338,10 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
             "https://example.invalid/ov.git",
             "/nonexistent/mortis-test-repos/overlay",
         ]
+        .into_iter()
+        .map(OsString::from),
     );
+    assert_eq!(clone_args, expected_clone);
 
     git_repo.sync_git_verify_commit_signature = Some(true);
     let verified_clone_args = build_git_clone_args(
@@ -352,30 +353,27 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     git_repo.sync_git_verify_commit_signature = None;
 
     let fetch_args = build_git_fetch_args(&git_repo, "origin", false, false, None);
-    assert_eq!(
-        fetch_args,
-        vec![
-            "-c",
-            "gpg.format=openpgp",
-            "-c",
-            "gpg.program=gpg",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
+    let mut expected_fetch = expected_sec.clone();
+    expected_fetch.extend(
+        [
             "-C",
             "/nonexistent/mortis-test-repos/overlay",
             "fetch",
+            "--upload-pack=git-upload-pack",
             "--depth",
             "2",
             "--no-tags",
             "--prune",
+            "--",
             "origin",
         ]
+        .into_iter()
+        .map(OsString::from),
     );
+    assert_eq!(fetch_args, expected_fetch);
 
     // Ownership gating for `safe.directory` never bypasses CVE-2022-24765 as root
-    // on non-root-owned or unverified repos, and verify-commit pins all 4 flags.
+    // on non-root-owned or unverified repos, and verify-commit pins all security flags.
     assert!(!should_pass_safe_directory(0, Some(1000)));
     assert!(!should_pass_safe_directory(0, Some(250)));
     assert!(!should_pass_safe_directory(0, None));
@@ -388,23 +386,13 @@ fn git_and_rsync_command_builders_and_stats_parser_work() {
     assert!(pfx_safe.contains(&OsString::from("safe.directory=/var/db/repos/gentoo")));
     let verify_args =
         build_git_verify_commit_args(Path::new("/var/db/repos/gentoo"), "HEAD", false);
-    assert_eq!(
-        verify_args,
-        vec![
-            "-c",
-            "gpg.format=openpgp",
-            "-c",
-            "gpg.program=gpg",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-C",
-            "/var/db/repos/gentoo",
-            "verify-commit",
-            "HEAD",
-        ]
+    let mut expected_verify = expected_sec;
+    expected_verify.extend(
+        ["-C", "/var/db/repos/gentoo", "verify-commit", "--", "HEAD"]
+            .into_iter()
+            .map(OsString::from),
     );
+    assert_eq!(verify_args, expected_verify);
 
     // Explicit `0` disables `--depth` and `--no-tags` on fetch (and `--depth` on clone).
     git_repo.clone_depth = Some(0);

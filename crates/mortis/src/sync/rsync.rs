@@ -437,14 +437,80 @@ fn rollback_relocated_excludes(relocated: &[(PathBuf, PathBuf)]) {
     }
 }
 
-fn relocate_excluded_entries(
+pub(super) fn relocate_excluded_entries(
     target: &Path,
     staged_dir: &Path,
     preserve_roots: &[PathBuf],
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let check_root_dir = |dir: &Path, label: &str| -> Result<(), String> {
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("cannot inspect {label} {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing excluded relocation: {label} {} is not a real directory",
+                dir.display()
+            ));
+        }
+        Ok(())
+    };
+    check_root_dir(target, "target")?;
+    check_root_dir(staged_dir, "staging directory")?;
+
     let mut relocated = Vec::new();
     for rel in preserve_roots {
-        let src = target.join(rel);
+        let mut comps = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => comps.push(seg),
+                _ => {
+                    rollback_relocated_excludes(&relocated);
+                    return Err(format!(
+                        "refusing non-relative excluded entry path: {}",
+                        rel.display()
+                    ));
+                }
+            }
+        }
+        if comps.is_empty() {
+            continue;
+        }
+
+        // Verify every intermediate component inside `target` is a real
+        // non-symlink directory before touching the leaf entry.
+        let mut src_cur = target.to_path_buf();
+        let mut missing_src = false;
+        for seg in &comps[..comps.len() - 1] {
+            src_cur.push(seg);
+            match fs::symlink_metadata(&src_cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    rollback_relocated_excludes(&relocated);
+                    return Err(format!(
+                        "refusing to traverse symlink component {} while preserving excluded entries",
+                        src_cur.display()
+                    ));
+                }
+                Ok(m) if !m.is_dir() => {
+                    missing_src = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    missing_src = true;
+                    break;
+                }
+                Err(e) => {
+                    rollback_relocated_excludes(&relocated);
+                    return Err(format!(
+                        "cannot inspect excluded entry ancestor {}: {e}",
+                        src_cur.display()
+                    ));
+                }
+            }
+        }
+        if missing_src {
+            continue;
+        }
+        let src = src_cur.join(comps[comps.len() - 1]);
         match fs::symlink_metadata(&src) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -456,20 +522,51 @@ fn relocate_excluded_entries(
                 ));
             }
         }
-        let dst = staged_dir.join(rel);
+
+        // Verify and materialize intermediate components inside `staged_dir`
+        // step-by-step without ever traversing a symlink component.
+        let mut dst_cur = staged_dir.to_path_buf();
+        for seg in &comps[..comps.len() - 1] {
+            dst_cur.push(seg);
+            match fs::symlink_metadata(&dst_cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    rollback_relocated_excludes(&relocated);
+                    return Err(format!(
+                        "refusing to traverse symlink component {} in staging tree",
+                        dst_cur.display()
+                    ));
+                }
+                Ok(m) if !m.is_dir() => {
+                    rollback_relocated_excludes(&relocated);
+                    return Err(format!(
+                        "cannot create parent for preserved entry {}: {} is not a directory",
+                        rel.display(),
+                        dst_cur.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if let Err(ce) = fs::create_dir(&dst_cur) {
+                        rollback_relocated_excludes(&relocated);
+                        return Err(format!(
+                            "cannot create parent for preserved entry {}: {ce}",
+                            dst_cur.display()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    rollback_relocated_excludes(&relocated);
+                    return Err(format!(
+                        "cannot inspect staging parent {}: {e}",
+                        dst_cur.display()
+                    ));
+                }
+            }
+        }
+        let dst = dst_cur.join(comps[comps.len() - 1]);
         if fs::symlink_metadata(&dst).is_ok() {
             // Upstream tree already provides this path (e.g. via `--exclude=!`).
             continue;
-        }
-        if let Some(dst_parent) = dst.parent()
-            && dst_parent != staged_dir
-            && let Err(e) = fs::create_dir_all(dst_parent)
-        {
-            rollback_relocated_excludes(&relocated);
-            return Err(format!(
-                "cannot create parent for preserved entry {}: {e}",
-                dst.display()
-            ));
         }
         if let Err(e) = fs::rename(&src, &dst) {
             rollback_relocated_excludes(&relocated);

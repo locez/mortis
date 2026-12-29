@@ -80,6 +80,7 @@ pub(super) fn report_json(report: &DoctorReport) -> Value {
         "preserved_libs": preserved_libs,
         "config_protect": report.config_protect,
         "vdb_remnants": report.vdb_remnants,
+        "warnings": report.warnings,
         "elapsed_ms": report.elapsed_ms,
     });
     if !report.skipped_checks.is_empty()
@@ -115,6 +116,20 @@ pub(super) fn format_report(report: &DoctorReport, verbosity: Verbosity, style: 
             "{} {} {}\n",
             style.paint("32;1", "*"),
             style.paint("32;1", "System healthy: no issues found"),
+            style.paint("2", &format!("(checked in {} ms).", report.elapsed_ms)),
+        ));
+    } else if report.issue_count() == 0 {
+        let summary = if !report.warnings.is_empty() {
+            let n = report.warnings.len();
+            let noun = if n == 1 { "warning" } else { "warnings" };
+            format!("Audit incomplete: {n} {noun} encountered")
+        } else {
+            "Audit incomplete: no issues found in completed checks".to_owned()
+        };
+        out.push_str(&format!(
+            "{} {} {}\n",
+            style.paint("33;1", "*"),
+            style.paint("33;1", &summary),
             style.paint("2", &format!("(checked in {} ms).", report.elapsed_ms)),
         ));
     } else {
@@ -232,6 +247,12 @@ fn format_quiet(report: &DoctorReport) -> String {
     }
     for path in &report.vdb_remnants {
         out.push_str(&format!("vdb-remnant: {path}\n"));
+    }
+    for warning in &report.warnings {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
+    for s in &report.skipped_checks {
+        out.push_str(&format!("skipped: {} ({})\n", s.check, s.reason));
     }
     out
 }
@@ -453,19 +474,34 @@ mod tests {
             elapsed_ms: 9,
             ..Default::default()
         };
+        assert!(!report.is_healthy());
         assert_eq!(
             format_report(&report, Verbosity::Normal, PLAIN),
-            format!("* System healthy: no issues found (checked in 9 ms).\n{NOTE}\n")
+            format!(
+                "* Audit incomplete: no issues found in completed checks (checked in 9 ms).\n{NOTE}\n"
+            )
         );
         let ansi = format_report(&report, Verbosity::Normal, ANSI);
         assert!(ansi.contains(&format!("\x1b[2m{NOTE}\x1b[0m\n")));
-        assert_eq!(format_report(&report, Verbosity::Quiet, PLAIN), "");
+        assert_eq!(
+            format_report(&report, Verbosity::Quiet, PLAIN),
+            "skipped: preserved_libs (requires root or 'portage' group)\n"
+        );
+        assert_eq!(report_json(&report)["healthy"], false);
         assert_eq!(
             report_json(&report)["skipped_checks"],
             json!([{ "check": "preserved_libs", "reason": "requires root or 'portage' group" }])
         );
         report.warnings = warnings;
         assert!(format_report(&report, Verbosity::Normal, PLAIN).starts_with("!!! invalid "));
+        assert_eq!(
+            report_json(&report)["warnings"],
+            json!(["invalid preserved_libs_registry JSON: expected '{'"])
+        );
+        assert!(
+            format_report(&report, Verbosity::Quiet, PLAIN)
+                .contains("warning: invalid preserved_libs_registry JSON: expected '{'\n")
+        );
     }
 
     #[test]

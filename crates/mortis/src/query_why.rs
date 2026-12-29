@@ -20,6 +20,7 @@ use crate::args::{Verbosity, WhyArgs};
 use crate::default_opts;
 use crate::output::{Style, format_plan_error};
 use crate::spinner::Spinner;
+use crate::startup::join_loader;
 use crate::wiring::load_portage_config;
 
 /// Maximum grouped edge summaries shown inline per dependent in Normal mode.
@@ -74,8 +75,8 @@ fn run_why_all(
     let (repos, vdb) = std::thread::scope(|s| -> Result<_, String> {
         let hr = s.spawn(|| load_repos(&config));
         let hv = s.spawn(|| load_vdb(&eroot));
-        let repos = hr.join().unwrap().map_err(|e| format!("repos: {e}"))?;
-        let vdb = hv.join().unwrap().map_err(|e| format!("vdb: {e}"))?;
+        let repos = join_loader(hr, "repo")?.map_err(|e| format!("repos: {e}"))?;
+        let vdb = join_loader(hv, "vdb")?.map_err(|e| format!("vdb: {e}"))?;
         Ok((repos, vdb))
     })?;
     let res = why_all(&config, &repos, &vdb, &args.target).map_err(format_plan_error);

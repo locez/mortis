@@ -216,18 +216,16 @@ pub(super) fn check_package_rules(
             let file_display = file.display().to_string();
             let zz_mortis = file.file_name().and_then(|n| n.to_str()) == Some("zz-mortis");
 
-            for (idx, raw_line) in text.lines().enumerate() {
-                let Some(tokens) = parse_line_tokens(raw_line) else {
-                    continue;
-                };
+            for (start_line, tokens) in parse_logical_lines_with_lineno(&text) {
+                let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
                 let loc = RuleLoc {
                     category: kind.dir_name(),
                     file: &file_display,
-                    line: idx + 1,
-                    atom: tokens[0],
+                    line: start_line,
+                    atom: token_refs[0],
                     zz_mortis,
                 };
-                inspect_rule_line(kind, &loc, &tokens[1..], &mut ctx, &mut findings);
+                inspect_rule_line(kind, &loc, &token_refs[1..], &mut ctx, &mut findings);
             }
         }
     }
@@ -242,7 +240,9 @@ fn inspect_rule_line(
     ctx: &mut RuleCheckCtx<'_>,
     findings: &mut Vec<ObsoleteRule>,
 ) {
-    let effective_atom = if matches!(kind, RuleFileKind::Mask | RuleFileKind::Unmask) {
+    let is_negated =
+        matches!(kind, RuleFileKind::Mask | RuleFileKind::Unmask) && loc.atom.starts_with('-');
+    let effective_atom = if is_negated {
         loc.atom.strip_prefix('-').unwrap_or(loc.atom)
     } else {
         loc.atom
@@ -318,7 +318,10 @@ fn inspect_rule_line(
                     })
             }
             RuleFileKind::Unmask => {
-                let redundant = !matched_repo.is_empty()
+                // Negated `-atom` in `package.unmask` removes a profile unmask
+                // (re-masking); never flag it as a redundant unmask.
+                let redundant = !is_negated
+                    && !matched_repo.is_empty()
                     && matched_repo.iter().all(|rp| {
                         ctx.evals
                             .no_user_unmask
@@ -359,6 +362,11 @@ fn inspect_rule_line(
             findings.push(finding);
             return;
         }
+    }
+
+    // Preventive `-atom` re-mask in `package.unmask` behaves like `package.mask`.
+    if kind == RuleFileKind::Unmask && is_negated {
+        return;
     }
 
     // Explicit single-package rule matching repo ebuild(s) but zero installed VDB packages.
@@ -665,16 +673,55 @@ fn parse_rule_atom(raw: &str) -> Option<ParsedRuleAtom> {
     })
 }
 
-fn parse_line_tokens(line: &str) -> Option<Vec<&str>> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
+/// Parses logical lines handling `\` line continuations while preserving the
+/// 1-based starting line number of each logical entry and stripping `#` comments.
+fn parse_logical_lines_with_lineno(text: &str) -> Vec<(usize, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut start_line: Option<usize> = None;
+
+    for (idx, raw) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if start_line.is_none() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            start_line = Some(lineno);
+        }
+        let trailing_bs = line.bytes().rev().take_while(|&b| b == b'\\').count();
+        let continued = trailing_bs % 2 == 1;
+        if continued {
+            buf.push_str(&line[..line.len() - 1]);
+            buf.push(' ');
+            continue;
+        }
+        buf.push_str(line);
+        if let Some(sl) = start_line.take() {
+            let tokens: Vec<String> = buf
+                .split_whitespace()
+                .take_while(|tok| !tok.starts_with('#'))
+                .map(str::to_owned)
+                .collect();
+            if !tokens.is_empty() {
+                out.push((sl, tokens));
+            }
+        }
+        buf.clear();
     }
-    let tokens: Vec<&str> = trimmed
-        .split_whitespace()
-        .take_while(|tok| !tok.starts_with('#'))
-        .collect();
-    (!tokens.is_empty()).then_some(tokens)
+
+    if let Some(sl) = start_line {
+        let tokens: Vec<String> = buf
+            .split_whitespace()
+            .take_while(|tok| !tok.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        if !tokens.is_empty() {
+            out.push((sl, tokens));
+        }
+    }
+    out
 }
 
 /// Walks a Portage config path (file or directory) in exact Portage
@@ -828,40 +875,101 @@ fn latest_visible_version(
         .map(|rp| rp.cpv.version.as_str().to_owned())
 }
 
-/// Check 3: reads `<eroot>/var/lib/portage/world` and reports entries that are
-/// not currently installed in `vdb`.
+/// Check 3: reads `<eroot>/var/lib/portage/world` and `world_sets` and reports
+/// entries that are not currently installed in `vdb` (or undefined `@sets`).
 pub(super) fn check_world_missing(
     config: &PortageConfig,
     vdb: &VdbIndex,
-) -> (Vec<String>, Option<String>) {
-    let world_path = join_under(&config.eroot(), "var/lib/portage/world");
-    let text = match fs::read_to_string(&world_path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return (Vec::new(), None),
-        Err(err) => {
-            return (
-                Vec::new(),
-                Some(format!("cannot read {}: {err}", world_path.display())),
-            );
-        }
-    };
-
+) -> (Vec<String>, Vec<String>) {
     let mut missing = Vec::new();
+    let mut warnings = Vec::new();
     let mut seen = HashSet::new();
     let mut matchers = AtomMatcherCache::default();
 
-    for tokens in parse_logical_lines(&text) {
-        let Some(atom) = tokens.first() else {
-            continue;
-        };
-        if atom.starts_with('@') || !seen.insert(atom.clone()) {
-            continue;
+    let world_path = join_under(&config.eroot(), "var/lib/portage/world");
+    match fs::read_to_string(&world_path) {
+        Ok(text) => {
+            for tokens in parse_logical_lines(&text) {
+                let Some(atom) = tokens.first() else {
+                    continue;
+                };
+                if atom.starts_with('@') || !seen.insert(atom.clone()) {
+                    continue;
+                }
+                if !world_atom_installed(atom, vdb, &mut matchers) {
+                    missing.push(atom.clone());
+                }
+            }
         }
-        if !world_atom_installed(atom, vdb, &mut matchers) {
-            missing.push(atom.clone());
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(err) => warnings.push(format!("cannot read {}: {err}", world_path.display())),
+    }
+
+    let world_sets_path = join_under(&config.eroot(), "var/lib/portage/world_sets");
+    match fs::read_to_string(&world_sets_path) {
+        Ok(text) => {
+            let mut audit = WorldAudit {
+                config,
+                vdb,
+                matchers: &mut matchers,
+                visited_sets: HashSet::new(),
+                seen_missing: &mut seen,
+                missing: &mut missing,
+            };
+            for tokens in parse_logical_lines(&text) {
+                if let Some(raw) = tokens.first() {
+                    let set_name = raw.trim().trim_start_matches('@');
+                    if !set_name.is_empty() {
+                        audit.visit_set(set_name);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(err) => warnings.push(format!("cannot read {}: {err}", world_sets_path.display())),
+    }
+
+    (missing, warnings)
+}
+
+struct WorldAudit<'a> {
+    config: &'a PortageConfig,
+    vdb: &'a VdbIndex,
+    matchers: &'a mut AtomMatcherCache,
+    visited_sets: HashSet<String>,
+    seen_missing: &'a mut HashSet<String>,
+    missing: &'a mut Vec<String>,
+}
+
+impl WorldAudit<'_> {
+    fn visit_set(&mut self, set_name: &str) {
+        if !self.visited_sets.insert(set_name.to_owned()) {
+            return;
+        }
+        if let Some(entries) = self.config.sets.custom.get(set_name) {
+            for raw in entries {
+                let tok = raw.trim();
+                if let Some(nested) = tok.strip_prefix('@') {
+                    if !nested.is_empty() {
+                        self.visit_set(nested);
+                    }
+                } else if !tok.is_empty()
+                    && self.seen_missing.insert(tok.to_owned())
+                    && !world_atom_installed(tok, self.vdb, self.matchers)
+                {
+                    self.missing.push(tok.to_owned());
+                }
+            }
+            return;
+        }
+        if self.config.sets.configured_sets.contains_key(set_name) {
+            return;
+        }
+        let display = format!("@{set_name}");
+        if self.seen_missing.insert(display.clone()) {
+            self.missing.push(display);
         }
     }
-    (missing, None)
 }
 
 fn world_atom_installed(atom: &str, vdb: &VdbIndex, matchers: &mut AtomMatcherCache) -> bool {
@@ -883,97 +991,5 @@ fn world_atom_installed(atom: &str, vdb: &VdbIndex, matchers: &mut AtomMatcherCa
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_rule_atom_handles_exact_versioned_globs_and_skips_wildcards() {
-        let plain = parse_rule_atom("app-misc/ripgrep").unwrap();
-        assert_eq!(plain.cpn_str, "app-misc/ripgrep");
-        assert!(plain.is_plain_cpn);
-
-        let pinned = parse_rule_atom("=sys-apps/pkg-1.2.3-r1:0::gentoo").unwrap();
-        assert_eq!(pinned.cpn_str, "sys-apps/pkg");
-        assert_eq!(pinned.op, "=");
-        assert_eq!(pinned.repo.as_deref(), Some("gentoo"));
-        assert!(pinned.has_slot && !pinned.is_plain_cpn);
-
-        let ver_glob = parse_rule_atom("=dev-lang/python-3.13*").unwrap();
-        assert_eq!(ver_glob.cpn_str, "dev-lang/python");
-        assert_eq!(ver_glob.op, "=");
-
-        let live_glob = parse_rule_atom("=app-misc/foo-*9999*").unwrap();
-        assert_eq!(live_glob.cpn_str, "app-misc/foo");
-
-        for skip in [
-            "*/*",
-            "*/*::overlay",
-            "dev-python/*",
-            "*/foo",
-            "@world",
-            "-*",
-        ] {
-            assert!(parse_rule_atom(skip).is_none(), "expected skip for {skip}");
-        }
-    }
-
-    #[test]
-    fn rule_unlocks_keywords_handles_testing_live_and_default_arch() {
-        let global = vec!["amd64".to_owned()];
-        let no_env: Vec<String> = Vec::new();
-        let empty: &[&str] = &[];
-        assert!(rule_unlocks_keywords(
-            &global,
-            &no_env,
-            &["~amd64".into()],
-            &["~amd64"]
-        ));
-        assert!(!rule_unlocks_keywords(
-            &global,
-            &no_env,
-            &["~amd64".into()],
-            empty
-        ));
-        assert!(rule_unlocks_keywords(
-            &global,
-            &no_env,
-            &["**".into()],
-            empty
-        ));
-        assert!(rule_unlocks_keywords(&global, &no_env, &[], &["~amd64"]));
-        assert!(!rule_unlocks_keywords(&global, &no_env, &[], &["~arm64"]));
-    }
-
-    #[test]
-    fn check_missing_env_files_flags_missing_and_dirs_with_dedup() {
-        let dir = std::env::temp_dir().join(format!("mortis-doctor-env-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        fs::write(dir.join("ok.conf"), "CFLAGS=\"-O2\"\n").unwrap();
-        let loc = RuleLoc {
-            category: "package.env",
-            file: "/etc/portage/package.env/test",
-            line: 4,
-            atom: "sys-apps/foo",
-            zz_mortis: false,
-        };
-        let mut out = Vec::new();
-        let hit = check_missing_env_files(
-            &loc,
-            &["ok.conf", "gone.conf", "gone.conf", "sub"],
-            &dir,
-            &mut out,
-        );
-        let _ = fs::remove_dir_all(&dir);
-        assert!(hit && out.len() == 2);
-        assert_eq!(out[0].kind, ObsoleteRuleKind::MissingEnvFile);
-        assert_eq!(
-            out[0].reason,
-            "env file '/etc/portage/env/gone.conf' does not exist"
-        );
-        assert_eq!(
-            out[1].reason,
-            "env file '/etc/portage/env/sub' does not exist"
-        );
-    }
-}
+#[path = "doctor_checks_tests.rs"]
+mod tests;

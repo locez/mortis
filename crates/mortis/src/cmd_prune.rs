@@ -167,8 +167,12 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     default_opts::apply_deselect_defaults(&config, &mut args);
     let eroot = config.eroot();
     let world_file = eroot.join("var/lib/portage/world");
+    let world_sets_file = eroot.join("var/lib/portage/world_sets");
     if !args.dry_run {
-        let check_target = if world_file.exists() {
+        let wants_set = args.targets.iter().any(|t| t.trim().starts_with('@'));
+        let check_target = if wants_set && world_sets_file.exists() {
+            world_sets_file.clone()
+        } else if world_file.exists() {
             world_file.clone()
         } else {
             eroot.join("var/lib/portage")
@@ -190,8 +194,11 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     let discovery =
         hook_exec::discover_for_command(&cfg.config_root, args.no_hooks, fail_closed, args.color)?;
 
-    let (matched, warnings) =
-        prune_out::match_deselect_targets(&config.sets.selected_packages, &args.targets)?;
+    let (matched, warnings) = prune_out::match_deselect_targets(
+        &config.sets.selected_packages,
+        &config.sets.world_sets,
+        &args.targets,
+    )?;
     if args.dry_run || matched.is_empty() {
         prune_out::render_deselect(
             args.dry_run,
@@ -213,7 +220,13 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
             return Ok(0);
         }
     }
-    let removed = prune_out::deselect_world_file(&world_file, &matched)?;
+    let (pkg_targets, set_targets): (Vec<String>, Vec<String>) =
+        matched.iter().cloned().partition(|t| !t.starts_with('@'));
+    let mut removed = prune_out::deselect_world_file(&world_file, &pkg_targets)?;
+    removed.extend(prune_out::deselect_world_file(
+        &world_sets_file,
+        &set_targets,
+    )?);
     let notices: Vec<String> = removed
         .iter()
         .map(|a| format!("deselected {a} from @world"))

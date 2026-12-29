@@ -13,7 +13,7 @@ use mortis_store::vdb::{VdbPkg, load_vdb};
 use serde_json::{Value, json};
 
 use super::card::{
-    CardUseFlag, PkgCard, build_pkg_card, paint_use_flag, paint_use_flag_list,
+    CardUseFlag, PkgCard, build_pkg_card, extract_atom_cpn, paint_use_flag, paint_use_flag_list,
     partition_use_expand_flags, plain_use_flag_text,
 };
 use crate::args::{ShowArgs, Verbosity};
@@ -21,6 +21,7 @@ use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts;
 use crate::output::{Style, format_plan_error, human_bytes};
 use crate::spinner::Spinner;
+use crate::startup::join_loader;
 use crate::wiring::load_portage_config;
 use mortis_store::config::PortageConfig;
 
@@ -160,18 +161,18 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
         args.color,
     );
     let eroot = config.eroot();
-    let (repos_res, vdb_res, bin_res, use_desc) = std::thread::scope(|s| {
+    let (repos_res, vdb_res, bin_res, use_desc) = std::thread::scope(|s| -> Result<_, String> {
         let hr = s.spawn(|| load_repos_for_query(&config, exact_cpn.as_ref(), bare_name));
         let hv = s.spawn(|| load_vdb(&eroot));
         let hb = s.spawn(|| load_binpkgs(&config));
         let hd = load_use_desc.then(|| s.spawn(|| UseDescIndex::load(&config)));
-        (
-            hr.join().expect("repo loader thread panicked"),
-            hv.join().expect("vdb loader thread panicked"),
-            hb.join().expect("binpkg loader thread panicked"),
-            hd.map(|h| h.join().expect("use_desc loader thread panicked")),
-        )
-    });
+        Ok((
+            join_loader(hr, "repo")?,
+            join_loader(hv, "vdb")?,
+            join_loader(hb, "binpkg")?,
+            hd.map(|h| join_loader(h, "use_desc")).transpose()?,
+        ))
+    })?;
     spin.stop();
 
     let show_load = repos_res.map_err(|e| format!("repos: {e}"))?;
@@ -268,12 +269,20 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
     }
 
     let eval = UseEvaluator::new(&data.config);
+    let cpn_str = cpn.to_string();
+    let in_world = data
+        .config
+        .sets
+        .selected
+        .iter()
+        .filter_map(|raw| extract_atom_cpn(raw))
+        .any(|w| w == cpn_str);
     let card = build_pkg_card(
         &data.config,
         &eval,
-        &cpn.to_string(),
+        &cpn_str,
         None,
-        false,
+        in_world,
         &vdb_pkgs,
         &repo_pkgs,
         &uncached,
@@ -335,6 +344,7 @@ fn host_keyword_summary(keywords: &str, arch: Option<&str>, is_masked: bool) -> 
 fn show_card_json(card: &PkgCard) -> Value {
     json!({
         "cpn": card.cpn,
+        "in_world": card.in_world,
         "description": card.description,
         "homepage": card.homepage,
         "license": card.license,

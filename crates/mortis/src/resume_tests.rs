@@ -1,0 +1,281 @@
+//! Unit tests for `resume` (`--resume`, cross-root filtering, live `mtimedb`
+//! observer, and `--skipfirst` DAG cascade).
+
+use mortis_plan::{ChangeKind, ExecItemReport, ExecSummary, PlannedAction, PlannedDep};
+
+use super::*;
+
+fn mk_action(cpv: &str, kind: ActionKind, deps: Vec<PlannedDep>) -> PlannedAction {
+    PlannedAction {
+        kind,
+        change: ChangeKind::New,
+        cpv: cpv.to_owned(),
+        old_cpv: None,
+        old_repo: None,
+        slot: "0".to_owned(),
+        subslot: None,
+        repo: Some("test".to_owned()),
+        binhost: None,
+        is_remote_binpkg: false,
+        build_id: None,
+        use_flags: Vec::new(),
+        download_size: 0,
+        keyword_tag: None,
+        in_world: false,
+        in_system: false,
+        defined_phases: Vec::new(),
+        ebuild_path: None,
+        deps,
+    }
+}
+
+fn mk_entry(pkg_type: ResumePkgType, root: &str, cpv: &str) -> ResumeEntry {
+    ResumeEntry {
+        pkg_type,
+        root: root.to_owned(),
+        cpv: cpv.to_owned(),
+        action: "merge".to_owned(),
+    }
+}
+
+#[test]
+fn solved_plan_cascade_skips_transitive_unmet_deps_but_keeps_vdb_satisfied() {
+    let dep = |target_index, kind, satisfied_by_vdb| {
+        vec![PlannedDep {
+            target_index,
+            kind,
+            satisfied_by_vdb,
+        }]
+    };
+    let plan = ResolvePlan {
+        schema_version: SCHEMA_VERSION,
+        status: ResolveStatus::Resolved,
+        actions: vec![
+            mk_action("dev-libs/a-1.0", ActionKind::Ebuild, vec![]),
+            mk_action(
+                "dev-libs/b-1.0",
+                ActionKind::Ebuild,
+                dep(0, DepEdgeKind::Rdepend, false),
+            ),
+            mk_action(
+                "app-misc/c-1.0",
+                ActionKind::Ebuild,
+                dep(1, DepEdgeKind::Depend, false),
+            ),
+            mk_action(
+                "app-misc/vdb-ok-1.0",
+                ActionKind::Ebuild,
+                dep(0, DepEdgeKind::Rdepend, true),
+            ),
+            mk_action("app-misc/indep-1.0", ActionKind::Binpkg, vec![]),
+        ],
+        nomerge_nodes: Vec::new(),
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+        conflict: None,
+        stats: ResolveStats::default(),
+        skipped_updates: Vec::new(),
+        rebuild_causes: Vec::new(),
+        use_expand: Vec::new(),
+        use_expand_hidden: Vec::new(),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
+    };
+
+    let skipped = cascade_from_solved_plan(&plan, "dev-libs/a-1.0");
+    assert!(skipped.contains("dev-libs/b-1.0"));
+    assert!(skipped.contains("app-misc/c-1.0"));
+    assert!(!skipped.contains("dev-libs/a-1.0"));
+    assert!(!skipped.contains("app-misc/vdb-ok-1.0"));
+    assert!(!skipped.contains("app-misc/indep-1.0"));
+}
+
+#[test]
+fn resume_tracker_observer_updates_live_and_finalizes_failed_first_and_clear() {
+    let dir = std::env::temp_dir().join(format!("mortis-resume-unit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let norm = MtimeDb::normalize_root_str(&dir);
+
+    let mut db = MtimeDb::default();
+    db.begin_resume(ResumeList {
+        mergelist: vec![
+            mk_entry(ResumePkgType::Ebuild, &norm, "dev-libs/a-1.0"),
+            mk_entry(ResumePkgType::Binary, &norm, "dev-libs/b-1.0"),
+            mk_entry(ResumePkgType::Ebuild, &norm, "dev-libs/c-1.0"),
+        ],
+        favorites: vec!["@world".into()],
+        myopts: BTreeMap::new(),
+        binpkgs: None,
+    });
+    db.save(&dir).unwrap();
+
+    let tracker = ResumeTracker {
+        eroot: dir.clone(),
+        db: Arc::new(Mutex::new(db)),
+    };
+    let sink = tracker.observer_sink(None, ColorChoice::Never);
+    let merged_a = ExecItemReport {
+        kind: ActionKind::Ebuild,
+        cpv: "dev-libs/a-1.0".into(),
+        slot: "0".into(),
+        outcome: ExecItemOutcome::Merged,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 10,
+        build_elapsed_ms: None,
+        message: None,
+    };
+    sink.event(&mortis_exec::ExecEvent::MergeFinished { item: &merged_a });
+
+    let live = MtimeDb::load(&dir).unwrap();
+    let live_cpvs: Vec<&str> = live
+        .resume
+        .as_ref()
+        .unwrap()
+        .mergelist
+        .iter()
+        .map(|e| e.cpv.as_str())
+        .collect();
+    assert_eq!(live_cpvs, vec!["dev-libs/b-1.0", "dev-libs/c-1.0"]);
+
+    MtimeDb::update_locked(&dir, |disk| {
+        disk.preserved.insert(
+            "ldpath".to_owned(),
+            serde_json::json!({"/usr/lib64": 123456}),
+        );
+    })
+    .unwrap();
+    let merged_b = ExecItemReport {
+        cpv: "dev-libs/b-1.0".into(),
+        ..merged_a.clone()
+    };
+    sink.event(&mortis_exec::ExecEvent::MergeFinished { item: &merged_b });
+    let after_obs = MtimeDb::load(&dir).unwrap();
+    assert_eq!(
+        after_obs.preserved.get("ldpath"),
+        Some(&serde_json::json!({"/usr/lib64": 123456}))
+    );
+
+    let report = ExecReport {
+        schema_version: SCHEMA_VERSION,
+        dry_run: false,
+        items: vec![
+            merged_a,
+            merged_b,
+            ExecItemReport {
+                kind: ActionKind::Ebuild,
+                cpv: "dev-libs/c-1.0".into(),
+                slot: "0".into(),
+                outcome: ExecItemOutcome::Failed,
+                barrier: false,
+                log_path: None,
+                elapsed_ms: 5,
+                build_elapsed_ms: None,
+                message: Some("boom".into()),
+            },
+        ],
+        summary: ExecSummary {
+            merged: 2,
+            failed: 1,
+            ..ExecSummary::default()
+        },
+        aborted: false,
+        elogs: Vec::new(),
+        protected_files: Vec::new(),
+        preserved_libs: Vec::new(),
+        world_notices: Vec::new(),
+        recorded_world: Vec::new(),
+        deselected_world: Vec::new(),
+    };
+    tracker.finalize(&report, ColorChoice::Never);
+    let after_fail = MtimeDb::load(&dir).unwrap();
+    let fail_cpvs: Vec<&str> = after_fail
+        .resume
+        .as_ref()
+        .unwrap()
+        .mergelist
+        .iter()
+        .map(|e| e.cpv.as_str())
+        .collect();
+    assert_eq!(fail_cpvs, vec!["dev-libs/c-1.0"]);
+    assert_eq!(
+        after_fail.preserved.get("ldpath"),
+        Some(&serde_json::json!({"/usr/lib64": 123456}))
+    );
+
+    let ok_report = ExecReport {
+        items: Vec::new(),
+        summary: ExecSummary::default(),
+        ..report
+    };
+    tracker.finalize(&ok_report, ColorChoice::Never);
+    let after_ok = MtimeDb::load(&dir).unwrap();
+    assert!(after_ok.resume.is_none());
+    assert_eq!(
+        after_ok.preserved.get("ldpath"),
+        Some(&serde_json::json!({"/usr/lib64": 123456}))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mixed_ebuild_binary_resume_excludes_ebuild_from_usepkg_and_getbinpkg() {
+    let data = SolverData {
+        config: Default::default(),
+        repos: Default::default(),
+        vdb: Default::default(),
+        binpkgs: Default::default(),
+    };
+    let mut args = match crate::args::parse(["--resume"].into_iter().map(Into::into)).unwrap() {
+        crate::args::Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    args.request.usepkg = true;
+    args.request.getbinpkg = true;
+    args.request.usepkg_include = vec!["dev-libs/*".into(), "=dev-libs/src-1.0".into()];
+    args.request.getbinpkg_include = vec!["=dev-libs/src-1.0 dev-libs/*".into()];
+
+    let entries = vec![
+        mk_entry(ResumePkgType::Ebuild, "/", "dev-libs/src-1.0"),
+        mk_entry(ResumePkgType::Binary, "/", "dev-libs/bin-1.0"),
+    ];
+    let req = build_resume_resolve_request(&data, &entries, &[], &args, &[]);
+    assert!(req.usepkg_exclude.contains(&"=dev-libs/src-1.0".to_owned()));
+    assert!(
+        req.getbinpkg_exclude
+            .contains(&"=dev-libs/src-1.0".to_owned())
+    );
+    assert_eq!(req.usepkg_include, vec!["dev-libs/*"]);
+    assert_eq!(req.getbinpkg_include, vec!["dev-libs/*"]);
+}
+
+#[test]
+fn filter_mergelist_for_root_drops_cross_root_entries() {
+    let entries = vec![
+        mk_entry(ResumePkgType::Ebuild, "/", "dev-libs/host-1.0"),
+        mk_entry(ResumePkgType::Ebuild, "/mnt/stage3/", "dev-libs/stage3-1.0"),
+        mk_entry(
+            ResumePkgType::Binary,
+            "/mnt/stage3",
+            "dev-libs/stage3-bin-1.0",
+        ),
+        ResumeEntry {
+            pkg_type: ResumePkgType::Ebuild,
+            root: "/mnt/stage3/".into(),
+            cpv: "dev-libs/nomerge-1.0".into(),
+            action: "nomerge".into(),
+        },
+    ];
+    let (kept_host, skipped_host) = filter_mergelist_for_root(&entries, "/");
+    assert_eq!(kept_host.len(), 1);
+    assert_eq!(kept_host[0].cpv, "dev-libs/host-1.0");
+    assert_eq!(skipped_host, 2);
+
+    let (kept_stage3, skipped_stage3) = filter_mergelist_for_root(&entries, "/mnt/stage3/");
+    assert_eq!(kept_stage3.len(), 2);
+    assert_eq!(kept_stage3[0].cpv, "dev-libs/stage3-1.0");
+    assert_eq!(kept_stage3[1].cpv, "dev-libs/stage3-bin-1.0");
+    assert_eq!(skipped_stage3, 1);
+}

@@ -309,7 +309,7 @@ pub(super) fn complete_repo_atoms(
     prioritize_installed: bool,
 ) -> Vec<Candidate> {
     let (op, atom) = split_atom_op(cur);
-    let repos = discover_repos(config_root, overrides);
+    let repos = discover_repos(config_root, root, overrides);
     if repos.is_empty() {
         return Vec::new();
     }
@@ -528,74 +528,112 @@ where
     merged
 }
 
-/// Fast `< 1 ms` repository `(name, path)` discovery from `repos.conf` + `--repo-override`.
-fn discover_repos(config_root: &Path, overrides: &[(String, PathBuf)]) -> Vec<(String, PathBuf)> {
-    let mut by_name: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let repos_conf = config_root.join("etc/portage/repos.conf");
-    if repos_conf.is_file() {
-        parse_repos_conf_file(&repos_conf, &mut by_name);
-    } else if repos_conf.is_dir()
-        && let Ok(entries) = fs::read_dir(&repos_conf)
-    {
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| !n.starts_with('.'))
+/// Repository discovery reusing `mortis_store::config::load_sync_repos`
+/// (reading `/usr/share/portage/config/repos.conf`, `etc/portage/repos.conf`,
+/// and `--repo-override`), while suppressing host `/var/db/repos/gentoo`
+/// fallback whenever `config_root != "/"`.
+pub(super) fn discover_repo_configs(
+    config_root: &Path,
+    root: &Path,
+    overrides: &[(String, PathBuf)],
+) -> (String, Vec<mortis_store::config::RepoConfig>) {
+    let is_host_root = config_root == Path::new("/");
+    let local_etc = config_root.join("etc/portage/repos.conf");
+    let local_global = config_root.join("usr/share/portage/config/repos.conf");
+    let has_local_etc = local_etc.exists();
+    let has_local_global = local_global.exists();
+
+    if !is_host_root && !has_local_etc && !has_local_global {
+        let repos: Vec<mortis_store::config::RepoConfig> = overrides
+            .iter()
+            .filter(|(_, p)| p.is_dir())
+            .map(|(name, loc)| mortis_store::config::RepoConfig {
+                name: name.clone(),
+                location: loc.clone(),
+                ..Default::default()
             })
             .collect();
-        files.sort();
-        for path in files {
-            parse_repos_conf_file(&path, &mut by_name);
+        let main_repo = repos
+            .first()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "gentoo".to_owned());
+        return (main_repo, repos);
+    }
+
+    let opts = mortis_store::config::LoadOptions {
+        config_root: config_root.to_path_buf(),
+        root: root.to_path_buf(),
+        repo_overrides: overrides.to_vec(),
+        env_overrides: BTreeMap::new(),
+    };
+    let (main_repo, mut repos) = match mortis_store::config::load_sync_repos(&opts) {
+        Ok((main, repos, _)) => (main, repos),
+        Err(_) => ("gentoo".to_owned(), Vec::new()),
+    };
+
+    // Suppress implicit host `/usr/share/portage/config/repos.conf` fallback
+    // to `/var/db/repos/gentoo` when `config_root != "/"` and the alternate
+    // config root did not configure `gentoo` itself.
+    if !is_host_root && !has_local_global {
+        let override_has_gentoo = overrides.iter().any(|(n, _)| n == "gentoo");
+        if !override_has_gentoo && !local_repos_conf_mentions_section(&local_etc, "gentoo") {
+            repos.retain(|r| {
+                !(r.name == "gentoo" && r.location == Path::new("/var/db/repos/gentoo"))
+            });
         }
     }
-    for (name, path) in overrides {
-        by_name.insert(name.clone(), path.clone());
-    }
-    let mut seen_paths = HashSet::new();
-    let mut out: Vec<(String, PathBuf)> = by_name
-        .into_iter()
-        .filter(|(_, p)| p.is_dir() && seen_paths.insert(p.clone()))
-        .collect();
-    if out.is_empty() {
+
+    if repos.is_empty() && is_host_root {
         let fallback = PathBuf::from("/var/db/repos/gentoo");
         if fallback.is_dir() {
-            out.push(("gentoo".to_owned(), fallback));
+            repos.push(mortis_store::config::RepoConfig {
+                name: "gentoo".to_owned(),
+                location: fallback,
+                ..Default::default()
+            });
         }
     }
-    out
+
+    (main_repo, repos)
 }
 
-fn parse_repos_conf_file(path: &Path, out: &mut BTreeMap<String, PathBuf>) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
+pub(super) fn discover_repos(
+    config_root: &Path,
+    root: &Path,
+    overrides: &[(String, PathBuf)],
+) -> Vec<(String, PathBuf)> {
+    let (_, repos) = discover_repo_configs(config_root, root, overrides);
+    let mut seen_paths = HashSet::new();
+    repos
+        .into_iter()
+        .filter(|r| r.location.is_dir() && seen_paths.insert(r.location.clone()))
+        .map(|r| (r.name, r.location))
+        .collect()
+}
+
+fn local_repos_conf_mentions_section(path: &Path, want: &str) -> bool {
+    let check_file = |f: &Path| -> bool {
+        fs::read_to_string(f).is_ok_and(|text| {
+            text.lines().any(|raw| {
+                let line = raw.trim();
+                line.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .is_some_and(|sec| sec.trim() == want)
+            })
+        })
     };
-    let mut section: Option<String> = None;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let name = inner.trim();
-            section = if name.is_empty() || name.eq_ignore_ascii_case("DEFAULT") {
-                None
-            } else {
-                Some(name.to_owned())
-            };
-            continue;
-        }
-        if let Some(sec) = &section
-            && let Some((k, v)) = line.split_once('=')
-            && k.trim().eq_ignore_ascii_case("location")
-        {
-            let loc = v.trim().trim_matches('"').trim_matches('\'');
-            if !loc.is_empty() {
-                out.insert(sec.clone(), PathBuf::from(loc));
+    if path.is_file() {
+        return check_file(path);
+    }
+    if path.is_dir()
+        && let Ok(rd) = fs::read_dir(path)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && check_file(&p) {
+                return true;
             }
         }
     }
+    false
 }

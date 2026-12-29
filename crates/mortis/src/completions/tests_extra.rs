@@ -291,3 +291,59 @@ fn completes_tree_resume_and_skipfirst_flags_and_scopes() {
         assert_eq!(values(&hits), ["app-i18n/opencc"], "{argv:?}");
     }
 }
+
+#[test]
+fn o13_config_root_isolation_top_scope_and_use_flag_completion() {
+    // 1. Non-`/` --config-root with no repos.conf must NOT fall back to host `/var/db/repos/gentoo`.
+    let empty_cfg =
+        std::env::temp_dir().join(format!("mortis-comp-o13-empty-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&empty_cfg);
+    fs::create_dir_all(empty_cfg.join("etc/portage")).unwrap();
+    let leaked = complete_words(
+        &vec_s(&["mortis", "weave", "sys-apps/"]),
+        Some(&empty_cfg),
+        Some(&empty_cfg),
+    );
+    assert!(
+        leaked.is_empty(),
+        "non-/ config_root leaked host repo atoms: {leaked:?}"
+    );
+    let _ = fs::remove_dir_all(&empty_cfg);
+
+    // 2. Top-level scope drops incompatible trigger flags once weave-only flags appear.
+    assert!(
+        complete_words(&vec_s(&["mortis", "-a", "--syn"]), None, None).is_empty(),
+        "`-a` must not suggest `--sync`"
+    );
+    assert!(
+        complete_words(&vec_s(&["mortis", "--tree", "--des"]), None, None).is_empty(),
+        "`--tree` must not suggest `--deselect`"
+    );
+    assert!(
+        complete_words(&vec_s(&["mortis", "--tree", "--syn"]), None, None).is_empty(),
+        "`--tree` must not suggest `--sync`"
+    );
+
+    // 3. `mortis use` and `mortis search --use`/`-U` complete USE flags from UseDescIndex.
+    let fx = TempPortage::new("o13-use");
+    let profiles = fx.0.join("repos/gentoo/profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    fs::write(
+        profiles.join("use.desc"),
+        "wayland - Enable Wayland display server support\nwebp - Enable WebP image support\n",
+    )
+    .unwrap();
+    for argv in [
+        vec_s(&["mortis", "use", "way"]),
+        vec_s(&["mortis", "search", "--use", "way"]),
+        vec_s(&["mortis", "search", "-U", "way"]),
+        vec_s(&["mortis", "search", "--use=way"]),
+    ] {
+        let hits = complete_words(&argv, Some(&fx.0), Some(&fx.0));
+        let vals = values(&hits);
+        assert!(
+            vals.iter().any(|v| v.ends_with("wayland")),
+            "expected wayland USE completion for {argv:?}, got {vals:?}"
+        );
+    }
+}

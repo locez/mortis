@@ -23,6 +23,8 @@ mod tests_git_fastpath;
 mod tests_hardening;
 #[cfg(test)]
 mod tests_parity;
+#[cfg(test)]
+mod tests_security;
 
 use std::path::{Path, PathBuf};
 

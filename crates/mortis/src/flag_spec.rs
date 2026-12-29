@@ -607,6 +607,27 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         Adv,
         "Rebuild on slot/subslot changes",
     ),
+    opt_yn(
+        None,
+        "changed-deps",
+        SOLVER,
+        Adv,
+        "Rebuild installed packages whose dependencies changed [default: n]",
+    ),
+    opt_yn(
+        None,
+        "complete-graph",
+        SOLVER,
+        Adv,
+        "Include reverse dependencies of updated packages in the calculation",
+    ),
+    opt_yn(
+        None,
+        "selective",
+        SOLVER,
+        Adv,
+        "Avoid reinstalling already-installed targets [default: auto]",
+    ),
     bool_yn(
         "with-bdeps",
         SOLVER | PRUNE,

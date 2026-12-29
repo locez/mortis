@@ -55,23 +55,15 @@ pub(crate) fn solver_config_with(
     }
 }
 
-/// Architecture-specific Linux `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "m68k",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "m68k",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-)))]
-const O_NOFOLLOW: i32 = 0o400_000;
+/// Joins a scoped loader thread cleanly without panicking on thread failure.
+pub(crate) fn join_loader<T>(
+    handle: thread::ScopedJoinHandle<'_, T>,
+    label: &str,
+) -> Result<T, String> {
+    handle
+        .join()
+        .map_err(|_| format!("{label} loader thread panicked"))
+}
 
 static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -128,7 +120,7 @@ pub(crate) fn atomic_write_safe(
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&candidate)
             {
                 Ok(f) => {
@@ -605,6 +597,24 @@ pub(crate) fn emit_signal_notice(
     }
 }
 
+pub(crate) fn emit_signal_wait_notice(
+    dash: &Option<weave_out::LiveDashboard>,
+    invoked_as: CommandKind,
+    color: ColorChoice,
+    sig: &str,
+) {
+    let prefix = format!("mortis {}:", invoked_as.label());
+    let msg = format!(
+        "{} {sig} received again; waiting for active merge/finalization to finish...",
+        Style::for_stderr(color).paint("33;1", &prefix)
+    );
+    if let Some(d) = dash {
+        d.print_line(&msg);
+    } else {
+        eprintln!("\n{msg}");
+    }
+}
+
 #[derive(Default)]
 struct SignalSlotState {
     sig: Option<&'static str>,
@@ -612,12 +622,72 @@ struct SignalSlotState {
     sync_tx: Option<mpsc::Sender<&'static str>>,
 }
 
-struct SignalHub {
+pub(crate) struct SignalHub {
     active: Mutex<Vec<(u64, Arc<Mutex<SignalSlotState>>)>>,
     next_id: AtomicU64,
 }
 
-static SIGNAL_HUB: OnceLock<SignalHub> = OnceLock::new();
+impl SignalHub {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        sync_tx: Option<mpsc::Sender<&'static str>>,
+    ) -> TermSignals {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(Mutex::new(SignalSlotState {
+            sig: None,
+            waker: None,
+            sync_tx,
+        }));
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::clone(&slot)));
+        TermSignals {
+            id,
+            hub: Arc::clone(self),
+            slot,
+        }
+    }
+
+    /// Delivers `sig` to all active subscribers. Returns `false` if no
+    /// subscribers are currently registered (caller should terminate).
+    pub(crate) fn dispatch(&self, sig: &'static str) -> bool {
+        let subscribers: Vec<Arc<Mutex<SignalSlotState>>> = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(_, slot)| Arc::clone(slot)).collect()
+        };
+        if subscribers.is_empty() {
+            return false;
+        }
+        for slot in subscribers {
+            let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if st.sig.is_none() {
+                st.sig = Some(sig);
+            }
+            if let Some(waker) = st.waker.take() {
+                waker.wake();
+            }
+            if let Some(tx) = st.sync_tx.take() {
+                let _ = tx.send(sig);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+static SIGNAL_HUB: OnceLock<Arc<SignalHub>> = OnceLock::new();
 
 /// Lazily spawns one persistent process-lifetime signal dispatcher thread so
 /// `tokio::signal` handlers installed once are NEVER orphaned when an ephemeral
@@ -626,13 +696,10 @@ static SIGNAL_HUB: OnceLock<SignalHub> = OnceLock::new();
 /// Whenever no subscriber (`TermSignals`) is active — such as during repository
 /// loading, SAT solving, or blocking `prompt::confirm_plan` reads — an incoming
 /// `SIGINT`/`SIGTERM` immediately terminates the process cleanly (`130`/`143`).
-fn signal_hub() -> &'static SignalHub {
+pub(crate) fn signal_hub() -> &'static Arc<SignalHub> {
     SIGNAL_HUB.get_or_init(|| {
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
-        let hub = SignalHub {
-            active: Mutex::new(Vec::new()),
-            next_id: AtomicU64::new(1),
-        };
+        let hub = Arc::new(SignalHub::new());
         let _ = thread::Builder::new()
             .name("mortis-signal".into())
             .spawn(move || {
@@ -676,29 +743,11 @@ fn signal_hub() -> &'static SignalHub {
 }
 
 fn dispatch_term_signal(sig: &'static str) {
-    let Some(hub) = SIGNAL_HUB.get() else {
-        std::process::exit(i32::from(term_signal_exit_code(sig)));
-    };
-    let subscribers: Vec<Arc<Mutex<SignalSlotState>>> = {
-        let guard = hub.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().map(|(_, slot)| Arc::clone(slot)).collect()
-    };
-    if subscribers.is_empty() {
+    let delivered = SIGNAL_HUB.get().is_some_and(|hub| hub.dispatch(sig));
+    if !delivered {
         // Never touch Rust stdio locks here (the main thread may hold stdin/stderr
         // locks inside `prompt::confirm_plan`); exit immediately with POSIX code.
         std::process::exit(i32::from(term_signal_exit_code(sig)));
-    }
-    for slot in subscribers {
-        let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if st.sig.is_none() {
-            st.sig = Some(sig);
-        }
-        if let Some(waker) = st.waker.take() {
-            waker.wake();
-        }
-        if let Some(tx) = st.sync_tx.take() {
-            let _ = tx.send(sig);
-        }
     }
 }
 
@@ -709,15 +758,32 @@ fn dispatch_term_signal(sig: &'static str) {
 /// `130`/`143` termination when no other subscribers remain.
 pub(crate) struct TermSignals {
     id: u64,
+    hub: Arc<SignalHub>,
     slot: Arc<Mutex<SignalSlotState>>,
+}
+
+impl TermSignals {
+    /// Waits for the next `SIGINT`/`SIGTERM` delivered to this subscription
+    /// without dropping the registration so repeated signals during atomic
+    /// merge/finalization are absorbed instead of hard-exiting the process.
+    pub(crate) async fn next_signal(&self) -> &'static str {
+        std::future::poll_fn(|cx| {
+            let mut st = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sig) = st.sig.take() {
+                return Poll::Ready(sig);
+            }
+            st.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 impl Drop for TermSignals {
     fn drop(&mut self) {
-        if let Some(hub) = SIGNAL_HUB.get() {
-            let mut guard = hub.active.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|(id, _)| *id != self.id);
-        }
+        let mut guard = self.hub.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(id, _)| *id != self.id);
+        drop(guard);
         let mut st = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         st.sync_tx = None;
         st.waker = None;
@@ -727,28 +793,13 @@ impl Drop for TermSignals {
 /// Synchronously registers an async `SIGINT`/`SIGTERM` subscription backed by
 /// the persistent signal hub (safe to drop and re-register across phases).
 pub(crate) fn register_term_signals() -> TermSignals {
-    register_term_slot(None)
+    signal_hub().register(None)
 }
 
 /// Synchronously registers a channel-backed `SIGINT`/`SIGTERM` subscription
 /// for synchronous supervisors such as lifecycle hook execution.
 pub(crate) fn register_term_channel(tx: mpsc::Sender<&'static str>) -> TermSignals {
-    register_term_slot(Some(tx))
-}
-
-fn register_term_slot(sync_tx: Option<mpsc::Sender<&'static str>>) -> TermSignals {
-    let hub = signal_hub();
-    let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
-    let slot = Arc::new(Mutex::new(SignalSlotState {
-        sig: None,
-        waker: None,
-        sync_tx,
-    }));
-    hub.active
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((id, Arc::clone(&slot)));
-    TermSignals { id, slot }
+    signal_hub().register(Some(tx))
 }
 
 pub(crate) async fn race_term_signal<F, T>(fut: F, sigs: TermSignals) -> Result<T, &'static str>
@@ -771,206 +822,11 @@ where
 }
 
 /// Maps `"SIGINT"` / `"SIGTERM"` returned by [`race_term_signal`] /
-/// [`wait_term_signal`] to standard POSIX shell exit codes (`130` / `143`).
+/// [`TermSignals::next_signal`] to standard POSIX shell exit codes (`130` / `143`).
 pub(crate) fn term_signal_exit_code(sig: &str) -> u8 {
     if sig == "SIGINT" { 130 } else { 143 }
 }
 
-pub(crate) async fn wait_term_signal(sigs: TermSignals) -> &'static str {
-    match race_term_signal(std::future::pending::<()>(), sigs).await {
-        Ok(()) => unreachable!(),
-        Err(sig) => sig,
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use mortis_solver::Engine as SolverEngine;
-
-    use super::*;
-
-    #[test]
-    fn solver_config_honors_cli_then_non_empty_env_then_root() {
-        let empty = NativePaths::default();
-        let from_env = solver_config_with(&empty, |k| match k {
-            "PORTAGE_CONFIGROOT" => Some(OsString::from("/env-cr")),
-            "ROOT" => Some(OsString::from("/env-root")),
-            _ => None,
-        });
-        assert_eq!(from_env.config_root, PathBuf::from("/env-cr"));
-        assert_eq!(from_env.root, PathBuf::from("/env-root"));
-
-        let empty_env = solver_config_with(&empty, |_| Some(OsString::new()));
-        assert_eq!(empty_env.config_root, PathBuf::from("/"));
-        assert_eq!(empty_env.root, PathBuf::from("/"));
-
-        let cli = NativePaths {
-            config_root: Some(PathBuf::from("/cli-cr")),
-            root: None,
-            repo_overrides: vec![("r".into(), PathBuf::from("/repo"))],
-        };
-        let merged = solver_config_with(&cli, |k| match k {
-            "PORTAGE_CONFIGROOT" => Some(OsString::from("/env-cr")),
-            "ROOT" => Some(OsString::from("/env-root")),
-            _ => None,
-        });
-        assert_eq!(merged.config_root, PathBuf::from("/cli-cr"));
-        assert_eq!(merged.root, PathBuf::from("/env-root"));
-        assert_eq!(merged.repo_overrides.len(), 1);
-
-        // `PORTAGE_OVERRIDE_EPREFIX` defaults `config_root` while keeping `root` at `/`,
-        // matching Portage `LocationsManager.__init__`; explicit `PORTAGE_CONFIGROOT` wins.
-        let from_eprefix = solver_config_with(&empty, |k| match k {
-            "PORTAGE_OVERRIDE_EPREFIX" => Some(OsString::from("/opt/prefix")),
-            _ => None,
-        });
-        assert_eq!(from_eprefix.config_root, PathBuf::from("/opt/prefix"));
-        assert_eq!(from_eprefix.root, PathBuf::from("/"));
-
-        let cfgroot_beats_eprefix = solver_config_with(&empty, |k| match k {
-            "PORTAGE_CONFIGROOT" => Some(OsString::from("/explicit-cr")),
-            "PORTAGE_OVERRIDE_EPREFIX" => Some(OsString::from("/opt/prefix")),
-            _ => None,
-        });
-        assert_eq!(
-            cfgroot_beats_eprefix.config_root,
-            PathBuf::from("/explicit-cr")
-        );
-        assert_eq!(cfgroot_beats_eprefix.root, PathBuf::from("/"));
-    }
-
-    #[test]
-    fn canonicalize_hook_targets_normalizes_bare_sets_and_atoms() {
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        fn copy_tree(from: &Path, to: &Path) {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let dest = to.join(entry.file_name());
-                if entry.file_type().unwrap().is_dir() {
-                    copy_tree(&entry.path(), &dest);
-                } else {
-                    std::fs::copy(entry.path(), dest).unwrap();
-                }
-            }
-        }
-
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/portage");
-        let tmp = TempDir(
-            std::env::temp_dir().join(format!("mortis-startup-canon-{}", std::process::id())),
-        );
-        let _ = std::fs::remove_dir_all(&tmp.0);
-        copy_tree(&fixture, &tmp.0);
-
-        let cfg = SolverConfig {
-            config_root: tmp.0.clone(),
-            root: tmp.0.clone(),
-            repo_overrides: vec![("test".into(), tmp.0.join("repo"))],
-        };
-        let (data, _) = SolverEngine::new(cfg).load_data().unwrap();
-        let raw: Vec<String> = [
-            "world",
-            "system",
-            "@world",
-            "@selected",
-            "delta",
-            "delta:0",
-            "delta::test",
-            "app-misc/alpha",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        let canon = canonicalize_hook_targets(&data, &raw);
-        assert_eq!(
-            canon,
-            [
-                "@world",
-                "@system",
-                "@world",
-                "@selected",
-                "dev-libs/delta",
-                "dev-libs/delta:0",
-                "dev-libs/delta::test",
-                "app-misc/alpha",
-            ]
-        );
-    }
-
-    #[test]
-    fn probe_targets_filters_flags_and_option_values() {
-        let args: Vec<OsString> = [
-            "-uDN",
-            "--verbose-conflicts",
-            "--jobs",
-            "4",
-            "--backtrack",
-            "30",
-            "--backtrack=50",
-            "--with-bdeps",
-            "y",
-            "@world",
-            "app-misc/hello",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-        assert_eq!(probe_targets(&args), ["@world", "app-misc/hello"]);
-
-        let bare_j: Vec<OsString> = ["-j", "@system"].into_iter().map(OsString::from).collect();
-        assert_eq!(probe_targets(&bare_j), ["@system"]);
-    }
-
-    #[test]
-    fn probe_root_overrides_extracts_last_roots_and_stops_at_double_dash() {
-        let args: Vec<OsString> = [
-            "-uDN",
-            "--config-root",
-            "/cr1",
-            "--root=/r1",
-            "--config-root=/cr2",
-            "--",
-            "--root=/ignored",
-            "@world",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-        assert_eq!(
-            probe_root_overrides(&args),
-            (Some(PathBuf::from("/cr2")), Some(PathBuf::from("/r1")))
-        );
-    }
-
-    #[test]
-    fn atomic_write_safe_uses_unique_nofollow_temp_and_preserves_mode() {
-        let dir = std::env::temp_dir().join(format!("mortis-atomic-safe-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("world");
-        fs::write(&target, b"old\n").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
-
-        // Pre-seed a predictable legacy `.world.mortis.<pid>.tmp` symlink trap:
-        // `atomic_write_safe` must never touch or follow it.
-        let trap_dest = dir.join("trap-victim");
-        fs::write(&trap_dest, b"untouched").unwrap();
-        let legacy_tmp = dir.join(format!(".world.mortis.{}.tmp", std::process::id()));
-        std::os::unix::fs::symlink(&trap_dest, &legacy_tmp).unwrap();
-
-        atomic_write_safe(&target, b"new\n", 0o644, None, None).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new\n");
-        assert_eq!(
-            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-        assert_eq!(fs::read(&trap_dest).unwrap(), b"untouched");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+#[path = "startup_tests.rs"]
+mod tests;

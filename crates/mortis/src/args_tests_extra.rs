@@ -436,3 +436,118 @@ fn clustered_short_j_splits_bare_flags_and_preserves_values_and_double_dash() {
             .contains("[bare: CPUs; default: EMERGE_DEFAULT_OPTS or auto (1..8 by CPU/RAM)]")
     );
 }
+
+#[test]
+fn o10_native_fetch_accepts_fetch_and_meta_flags_after_solver_flags() {
+    use crate::args::PlanInput;
+
+    let Command::Fetch(f1) =
+        parse_line("fetch -uDN @world --per-host 2 --distdir /tmp/d --pkgdir /tmp/p --emit-plan")
+            .unwrap()
+    else {
+        panic!("expected Fetch");
+    };
+    let PlanInput::Native { request: req1, .. } = &f1.plan else {
+        panic!("expected PlanInput::Native");
+    };
+    assert!(req1.update && req1.deep && req1.newuse);
+    assert_eq!(req1.targets, ["@world"]);
+    assert_eq!(f1.per_host, 2);
+    assert_eq!(f1.distdir, Some(PathBuf::from("/tmp/d")));
+    assert_eq!(f1.pkgdir, Some(PathBuf::from("/tmp/p")));
+    assert!(f1.emit_plan);
+
+    let Command::Fetch(f2) = parse_line("-fuDN @world --per-host 3 --emit-plan").unwrap() else {
+        panic!("expected Fetch");
+    };
+    let PlanInput::Native { request: req2, .. } = &f2.plan else {
+        panic!("expected PlanInput::Native");
+    };
+    assert_eq!(f2.per_host, 3);
+    assert!(f2.emit_plan);
+    assert_eq!(req2.targets, ["@world"]);
+
+    assert!(matches!(
+        parse_line("fetch -uDN --help").unwrap(),
+        Command::Help(Some(HelpTopic::Fetch), _)
+    ));
+    assert!(matches!(
+        parse_line("-fuDN -h").unwrap(),
+        Command::Help(Some(HelpTopic::Fetch), _)
+    ));
+    assert!(matches!(
+        parse_line("fetch -uDN --version").unwrap(),
+        Command::Version
+    ));
+    assert!(matches!(parse_line("-fuDN -V").unwrap(), Command::Version));
+}
+
+#[test]
+fn o12_flag_token_scanner_handles_optional_choice_lookahead_without_eating_targets() {
+    use crate::args::prune::{FlagTokenScanner, ScannedToken};
+
+    let collect_positionals = |argv: &[&str]| -> Vec<String> {
+        let mut scanner = FlagTokenScanner::default();
+        argv.iter()
+            .filter(|&&tok| scanner.classify(Some(tok)) == ScannedToken::Positional)
+            .map(|&tok| tok.to_owned())
+            .collect()
+    };
+
+    assert_eq!(
+        collect_positionals(&["--ask", "y", "app-misc/hello"]),
+        ["app-misc/hello"]
+    );
+    assert_eq!(
+        collect_positionals(&["--ask", "n", "--keep-going", "y", "app-misc/hello"]),
+        ["app-misc/hello"]
+    );
+    assert_eq!(
+        collect_positionals(&["--autounmask-continue", "auto", "app-misc/hello"]),
+        ["app-misc/hello"]
+    );
+    assert_eq!(
+        collect_positionals(&[
+            "--changed-deps",
+            "y",
+            "--complete-graph",
+            "n",
+            "app-misc/hello"
+        ]),
+        ["app-misc/hello"]
+    );
+    // Non-choice tokens immediately after optional-value flags remain targets.
+    assert_eq!(
+        collect_positionals(&["--ask", "app-misc/hello"]),
+        ["app-misc/hello"]
+    );
+    assert_eq!(
+        collect_positionals(&["--autounmask-continue", "app-misc/hello"]),
+        ["app-misc/hello"]
+    );
+}
+
+#[test]
+fn d14_changed_deps_complete_graph_and_selective_cli_flags() {
+    let Command::Weave(w1) =
+        parse_line("weave --changed-deps --complete-graph --selective=n @world").unwrap()
+    else {
+        panic!("expected Weave");
+    };
+    assert!(w1.request.changed_deps && w1.explicit.changed_deps);
+    assert_eq!(w1.request.complete_graph, Some(true));
+    assert!(w1.explicit.complete_graph);
+    assert_eq!(w1.request.selective, Some(false));
+    assert!(w1.explicit.selective);
+
+    let Command::Resolve(r1) =
+        parse_line("resolve --changed-deps=n --complete-graph=n --selective=y @world").unwrap()
+    else {
+        panic!("expected Resolve");
+    };
+    assert!(!r1.request.changed_deps && r1.explicit.changed_deps);
+    assert_eq!(r1.request.complete_graph, Some(false));
+    assert!(r1.explicit.complete_graph);
+    assert_eq!(r1.request.selective, Some(true));
+    assert!(r1.explicit.selective);
+}

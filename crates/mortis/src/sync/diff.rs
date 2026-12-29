@@ -87,14 +87,14 @@ pub(crate) fn compute_post_sync_diff(
         let h_bin = s.spawn(|| load_binpkgs(&config));
         let h_eval = s.spawn(|| UseEvaluator::new(&config));
         let world_index = build_world_index(&config.sets.selected_packages, &config.sets.selected);
-        (
-            h_after.join().expect("repo summary thread panicked"),
-            h_vdb.join().expect("vdb loader thread panicked"),
-            h_bin.join().expect("binpkg loader thread panicked"),
-            h_eval.join().expect("use evaluator thread panicked"),
+        Some((
+            h_after.join().ok()?,
+            h_vdb.join().ok()?,
+            h_bin.join().ok()?,
+            h_eval.join().ok()?,
             world_index,
-        )
-    });
+        ))
+    })?;
 
     let mut after = after_res.ok()?;
     let vdb = vdb_res.unwrap_or_default();

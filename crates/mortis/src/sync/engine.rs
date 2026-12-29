@@ -110,7 +110,7 @@ impl StageReporter {
 /// Best-effort Portage-compatible `emerge.log` sync completion recorder
 /// targeting [`EmergeLog::from_config`]'s resolved path.
 #[derive(Debug)]
-struct SyncEmergeLogger {
+pub(super) struct SyncEmergeLogger {
     path: PathBuf,
     last_ts: Mutex<u64>,
 }
@@ -123,11 +123,20 @@ impl SyncEmergeLogger {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn for_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            last_ts: Mutex::new(0),
+        }
+    }
+
     /// Appends a monotonic `( === sync, === Sync completed for <repo>)` pair
     /// under Portage's direct `emerge.log` OFD lock (`wantnewlockfile=False`)
-    /// for `qlop -s` / `emlop` parity. Best-effort: unwritable paths degrade
-    /// silently.
-    fn log_sync_completed(&self, repo_name: &str, started_ts: u64) {
+    /// for `qlop -s` / `emlop` parity. Best-effort: unwritable paths, symlinks,
+    /// and non-regular files (e.g. FIFOs) degrade cleanly without following
+    /// symlinks or modifying existing inode permissions/ownership.
+    pub(super) fn log_sync_completed(&self, repo_name: &str, started_ts: u64) {
         let Ok(mut last) = self.last_ts.lock() else {
             return;
         };
@@ -142,19 +151,34 @@ impl SyncEmergeLogger {
         {
             return;
         }
-        let existed = self.path.exists();
-        let Ok(_lock) = LockGuard::acquire_direct(&self.path) else {
-            return;
-        };
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
+        // Atomically distinguish fresh creation (`O_CREAT | O_EXCL`) from
+        // opening an existing regular file, refusing symlinks (`O_NOFOLLOW`)
+        // and never blocking on FIFOs (`O_NONBLOCK`).
+        let (mut file, created) = match OpenOptions::new()
             .append(true)
+            .create_new(true)
             .mode(0o660)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.path)
-        else {
+        {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match OpenOptions::new()
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&self.path)
+            {
+                Ok(file) => (file, false),
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        let Ok(meta) = file.metadata() else {
             return;
         };
-        if !existed && is_effective_root() {
+        if !meta.file_type().is_file() {
+            return;
+        }
+        if created && is_effective_root() {
             let root = Path::new("/");
             let uid = user_db::lookup_uid(root, "portage");
             if let Some(gid) = user_db::lookup_gid(root, "portage") {
@@ -162,6 +186,9 @@ impl SyncEmergeLogger {
             }
             let _ = file.set_permissions(Permissions::from_mode(0o660));
         }
+        let Ok(_lock) = LockGuard::acquire_direct(&self.path) else {
+            return;
+        };
         let entry = format!("{start}:  === sync\n{end}: === Sync completed for {repo_name}\n");
         let _ = file.write_all(entry.as_bytes());
         let _ = file.flush();

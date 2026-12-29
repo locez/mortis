@@ -850,4 +850,36 @@ fn search_filter_first_handles_format1_vdb_fallbacks_merging_and_visibility() {
         .collect();
     assert!(inst_lines.contains(&"app-misc/format1-only"));
     assert!(!inst_lines.iter().any(|l| l.contains("MERGING")));
+
+    // O-17: `mortis show --json` computes real `in_world` membership.
+    fs::write(
+        tmp.0.join("var/lib/portage/world"),
+        "app-misc/format1-only\n",
+    )
+    .unwrap();
+    let in_w = run(&[
+        "show",
+        "--json",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "app-misc/format1-only",
+    ]);
+    assert_eq!(in_w.status.code(), Some(0));
+    let in_w_doc: Value = serde_json::from_slice(&in_w.stdout).unwrap();
+    assert_eq!(in_w_doc["in_world"], true, "{in_w_doc}");
+
+    let not_w = run(&[
+        "show",
+        "--json",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "app-misc/empty-repo-desc",
+    ]);
+    assert_eq!(not_w.status.code(), Some(0));
+    let not_w_doc: Value = serde_json::from_slice(&not_w.stdout).unwrap();
+    assert_eq!(not_w_doc["in_world"], false, "{not_w_doc}");
 }

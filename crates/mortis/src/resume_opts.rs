@@ -26,6 +26,9 @@ pub(super) const MANAGED_MYOPT_KEYS: &[&str] = &[
     "--deep",
     "--newuse",
     "--changed-use",
+    "--changed-deps",
+    "--complete-graph",
+    "--selective",
     "--reinstall",
     "--oneshot",
     "--emptytree",
@@ -76,50 +79,44 @@ const EPHEMERAL_OPTS: &[&str] = &[
 
 /// Serializes active [`ResolveRequest`] and [`ExecOptions`] flags into Portage
 /// 3.0.83-compatible `mtimedb["resume"]["myopts"]` entries, omitting ephemeral
-/// UI flags.
+/// UI flags and preserving explicit `false` negations so `EMERGE_DEFAULT_OPTS`
+/// cannot override them on `--resume`.
 pub(super) fn myopts_from_weave_args(
     req: &ResolveRequest,
     exec: &ExecOptions,
+    explicit: &ExplicitFlags,
 ) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
-    if req.update {
-        map.insert("--update".to_owned(), Value::Bool(true));
+    let mut record_bool = |key: &str, val: bool, was_explicit: bool| {
+        if val {
+            map.insert(key.to_owned(), Value::Bool(true));
+        } else if was_explicit {
+            map.insert(key.to_owned(), yn_val(false));
+        }
+    };
+    record_bool("--update", req.update, explicit.update);
+    record_bool("--deep", req.deep, explicit.deep);
+    record_bool("--newuse", req.newuse, explicit.newuse);
+    record_bool("--changed-use", req.changed_use, explicit.changed_use);
+    record_bool("--changed-deps", req.changed_deps, explicit.changed_deps);
+    record_bool("--oneshot", req.oneshot || exec.oneshot, explicit.oneshot);
+    record_bool("--emptytree", req.empty_tree, explicit.empty_tree);
+    record_bool("--noreplace", req.noreplace, explicit.noreplace);
+    record_bool("--changed-slot", req.changed_slot, explicit.changed_slot);
+    record_bool("--usepkg", req.usepkg, explicit.usepkg);
+    record_bool("--getbinpkg", req.getbinpkg, explicit.getbinpkg);
+    record_bool("--usepkgonly", req.usepkgonly, explicit.usepkgonly);
+    record_bool(
+        "--getbinpkgonly",
+        req.usepkgonly && req.getbinpkg,
+        explicit.getbinpkgonly,
+    );
+    record_bool("--keep-going", exec.keep_going, explicit.keep_going);
+    if let Some(b) = req.complete_graph {
+        map.insert("--complete-graph".to_owned(), opt_bool_portage_val(b));
     }
-    if req.deep {
-        map.insert("--deep".to_owned(), Value::Bool(true));
-    }
-    if req.newuse {
-        map.insert("--newuse".to_owned(), Value::Bool(true));
-    }
-    if req.changed_use {
-        map.insert("--changed-use".to_owned(), Value::Bool(true));
-    }
-    if req.oneshot || exec.oneshot {
-        map.insert("--oneshot".to_owned(), Value::Bool(true));
-    }
-    if req.empty_tree {
-        map.insert("--emptytree".to_owned(), Value::Bool(true));
-    }
-    if req.noreplace {
-        map.insert("--noreplace".to_owned(), Value::Bool(true));
-    }
-    if req.changed_slot {
-        map.insert("--changed-slot".to_owned(), Value::Bool(true));
-    }
-    if req.usepkg {
-        map.insert("--usepkg".to_owned(), Value::Bool(true));
-    }
-    if req.getbinpkg {
-        map.insert("--getbinpkg".to_owned(), Value::Bool(true));
-    }
-    if req.usepkgonly {
-        map.insert("--usepkgonly".to_owned(), Value::Bool(true));
-    }
-    if req.usepkgonly && req.getbinpkg {
-        map.insert("--getbinpkgonly".to_owned(), Value::Bool(true));
-    }
-    if exec.keep_going {
-        map.insert("--keep-going".to_owned(), Value::Bool(true));
+    if let Some(b) = req.selective {
+        map.insert("--selective".to_owned(), opt_bool_portage_val(b));
     }
     if let Some(b) = req.with_bdeps {
         map.insert("--with-bdeps".to_owned(), yn_val(b));
@@ -178,6 +175,21 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                     args.request.changed_use = b;
                 }
             }
+            "--changed-deps" if !explicit.changed_deps => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.changed_deps = b;
+                }
+            }
+            "--complete-graph" if !explicit.complete_graph => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.complete_graph = Some(b);
+                }
+            }
+            "--selective" if !explicit.selective => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.selective = Some(b);
+                }
+            }
             // Portage 3.0.83 stores `-U` / `--changed-use` as `--reinstall: "changed-use"`.
             "--reinstall" if !explicit.changed_use => {
                 if val.as_str() == Some("changed-use") {
@@ -189,7 +201,7 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                     args.request.oneshot = b;
                 }
             }
-            "--emptytree" if !args.request.empty_tree => {
+            "--emptytree" if !explicit.empty_tree => {
                 if let Some(b) = parse_opt_bool(val) {
                     args.request.empty_tree = b;
                 }
@@ -298,19 +310,19 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                     args.request.usepkg_exclude_live = Some(b);
                 }
             }
-            "--exclude" if args.request.exclude.is_empty() => {
+            "--exclude" if !explicit.exclude => {
                 args.request.exclude = parse_opt_atoms(val);
             }
-            "--usepkg-exclude" if args.request.usepkg_exclude.is_empty() => {
+            "--usepkg-exclude" if !explicit.usepkg_exclude => {
                 args.request.usepkg_exclude = parse_opt_atoms(val);
             }
-            "--usepkg-include" if args.request.usepkg_include.is_empty() => {
+            "--usepkg-include" if !explicit.usepkg_include => {
                 args.request.usepkg_include = parse_opt_atoms(val);
             }
-            "--getbinpkg-exclude" if args.request.getbinpkg_exclude.is_empty() => {
+            "--getbinpkg-exclude" if !explicit.getbinpkg_exclude => {
                 args.request.getbinpkg_exclude = parse_opt_atoms(val);
             }
-            "--getbinpkg-include" if args.request.getbinpkg_include.is_empty() => {
+            "--getbinpkg-include" if !explicit.getbinpkg_include => {
                 args.request.getbinpkg_include = parse_opt_atoms(val);
             }
             _ => {}
@@ -359,6 +371,10 @@ fn insert_atom_list(map: &mut BTreeMap<String, Value>, key: &str, atoms: &[Strin
             Value::Array(atoms.iter().cloned().map(Value::String).collect()),
         );
     }
+}
+
+pub(super) fn is_explicit_false_bool_opt(key: &str, val: &Value) -> bool {
+    !EPHEMERAL_OPTS.contains(&key) && parse_opt_bool(val) == Some(false)
 }
 
 fn parse_opt_bool(val: &Value) -> Option<bool> {
@@ -420,7 +436,14 @@ pub(super) fn cascade_from_metadata(
                 continue;
             };
             let broken = raw_deps.iter().any(|raw| {
-                dep_string_broken_by_skipped(raw, enabled, &skipped, &remaining_cpvs, data)
+                dep_string_broken_by_skipped(
+                    raw,
+                    enabled,
+                    &skipped,
+                    &remaining_cpvs,
+                    data,
+                    &evaluator,
+                )
             });
             if broken {
                 skipped.insert(entry.cpv.clone());
@@ -490,11 +513,19 @@ fn dep_string_broken_by_skipped(
     skipped_cpvs: &HashSet<String>,
     remaining_cpvs: &HashSet<&str>,
     data: &SolverData,
+    evaluator: &UseEvaluator,
 ) -> bool {
     let tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
     let mut pos = 0;
     let nodes = parse_dep_nodes(&tokens, &mut pos, enabled_use, true);
-    dep_node_broken(&DepNode::AllOf(nodes), skipped_cpvs, remaining_cpvs, data)
+    dep_node_broken(
+        &DepNode::AllOf(nodes),
+        enabled_use,
+        skipped_cpvs,
+        remaining_cpvs,
+        data,
+        evaluator,
+    )
 }
 
 fn parse_dep_nodes<'a>(
@@ -545,67 +576,205 @@ fn parse_dep_nodes<'a>(
 
 fn dep_node_broken(
     node: &DepNode<'_>,
+    parent_use: &BTreeSet<String>,
     skipped_cpvs: &HashSet<String>,
     remaining_cpvs: &HashSet<&str>,
     data: &SolverData,
+    evaluator: &UseEvaluator,
 ) -> bool {
     match node {
         DepNode::Atom(atom) => {
-            !vdb_satisfies_dep_atom(atom, data)
+            !vdb_satisfies_dep_atom(atom, parent_use, data)
                 && skipped_cpvs
                     .iter()
-                    .any(|cpv| dep_atom_matches_cpv(atom, cpv))
+                    .any(|cpv| candidate_cpv_matches_atom(atom, cpv, parent_use, data, evaluator))
         }
         DepNode::AllOf(items) => items
             .iter()
-            .any(|c| dep_node_broken(c, skipped_cpvs, remaining_cpvs, data)),
+            .any(|c| dep_node_broken(c, parent_use, skipped_cpvs, remaining_cpvs, data, evaluator)),
         DepNode::AnyOf(branches) => {
             if branches.is_empty() {
                 return false;
             }
-            let hits_skipped = branches
-                .iter()
-                .any(|b| dep_node_broken(b, skipped_cpvs, remaining_cpvs, data));
+            let hits_skipped = branches.iter().any(|b| {
+                dep_node_broken(b, parent_use, skipped_cpvs, remaining_cpvs, data, evaluator)
+            });
             if !hits_skipped {
                 return false;
             }
             !branches
                 .iter()
-                .any(|b| dep_node_satisfied(b, remaining_cpvs, data))
+                .any(|b| dep_node_satisfied(b, parent_use, remaining_cpvs, data, evaluator))
         }
     }
 }
 
 fn dep_node_satisfied(
     node: &DepNode<'_>,
+    parent_use: &BTreeSet<String>,
     remaining_cpvs: &HashSet<&str>,
     data: &SolverData,
+    evaluator: &UseEvaluator,
 ) -> bool {
     match node {
         DepNode::Atom(atom) => {
-            vdb_satisfies_dep_atom(atom, data)
+            vdb_satisfies_dep_atom(atom, parent_use, data)
                 || remaining_cpvs
                     .iter()
-                    .any(|cpv| dep_atom_matches_cpv(atom, cpv))
+                    .any(|cpv| candidate_cpv_matches_atom(atom, cpv, parent_use, data, evaluator))
         }
         DepNode::AllOf(items) => items
             .iter()
-            .all(|c| dep_node_satisfied(c, remaining_cpvs, data)),
+            .all(|c| dep_node_satisfied(c, parent_use, remaining_cpvs, data, evaluator)),
         DepNode::AnyOf(branches) => branches
             .iter()
-            .any(|b| dep_node_satisfied(b, remaining_cpvs, data)),
+            .any(|b| dep_node_satisfied(b, parent_use, remaining_cpvs, data, evaluator)),
     }
 }
 
-fn vdb_satisfies_dep_atom(atom: &str, data: &SolverData) -> bool {
+fn vdb_satisfies_dep_atom(atom: &str, parent_use: &BTreeSet<String>, data: &SolverData) -> bool {
+    let use_bracket = extract_use_bracket(atom);
     data.vdb.packages.iter().any(|pkg| {
         let cpv_s = pkg.cpv.to_string();
-        dep_atom_matches_cpv_and_slot(atom, &cpv_s, &pkg.slot.slot)
+        if !dep_atom_matches_cpv_and_slot(atom, &cpv_s, &pkg.slot.slot) {
+            return false;
+        }
+        let Some(bracket) = use_bracket else {
+            return true;
+        };
+        let iuse_set = vdb_iuse_set(pkg);
+        use_deps_satisfied(bracket, parent_use, &pkg.use_enabled, iuse_set.as_ref())
     })
 }
 
-fn dep_atom_matches_cpv(atom: &str, cpv: &str) -> bool {
+fn vdb_iuse_set(pkg: &mortis_store::vdb::VdbPkg) -> Option<HashSet<String>> {
+    if let Some(eff) = &pkg.iuse_effective {
+        return Some(eff.iter().cloned().collect());
+    }
+    if pkg.iuse.is_empty() {
+        return None;
+    }
+    let mut set: HashSet<String> = pkg.iuse.iter().map(|e| e.flag.clone()).collect();
+    set.extend(pkg.use_enabled.iter().cloned());
+    Some(set)
+}
+
+fn candidate_cpv_matches_atom(
+    atom: &str,
+    cpv: &str,
+    parent_use: &BTreeSet<String>,
+    data: &SolverData,
+    evaluator: &UseEvaluator,
+) -> bool {
+    let use_bracket = extract_use_bracket(atom);
+    if let Some(rp) = data
+        .repos
+        .packages
+        .iter()
+        .find(|p| p.cpv.to_string() == cpv)
+    {
+        if !dep_atom_matches_cpv_and_slot(atom, cpv, &rp.slot.slot) {
+            return false;
+        }
+        let Some(bracket) = use_bracket else {
+            return true;
+        };
+        let eval = evaluator.eval_use(&PkgMeta::from(rp));
+        let iuse: HashSet<String> = eval.iuse_effective.into_iter().collect();
+        return use_deps_satisfied(bracket, parent_use, &eval.enabled, Some(&iuse));
+    }
+    if let Some(bp) = data
+        .binpkgs
+        .packages
+        .iter()
+        .find(|p| p.cpv.to_string() == cpv)
+    {
+        if !dep_atom_matches_cpv_and_slot(atom, cpv, &bp.slot.slot) {
+            return false;
+        }
+        let Some(bracket) = use_bracket else {
+            return true;
+        };
+        let iuse = (!bp.iuse.is_empty()).then(|| {
+            let mut s: HashSet<String> = bp.iuse.iter().map(|e| e.flag.clone()).collect();
+            s.extend(bp.use_enabled.iter().cloned());
+            s
+        });
+        return use_deps_satisfied(bracket, parent_use, &bp.use_enabled, iuse.as_ref());
+    }
     dep_atom_matches_cpv_and_slot(atom, cpv, "")
+}
+
+fn extract_use_bracket(atom: &str) -> Option<&str> {
+    let (_, after) = atom.split_once('[')?;
+    let (inner, _) = after.split_once(']')?;
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Evaluates PMS §8.2.6.4 `[use]` dependency constraints (`flag`, `-flag`,
+/// `flag?`, `!flag?`, `flag=`, `!flag=`, with optional `(+)`/`(-)` defaults).
+fn use_deps_satisfied(
+    bracket: &str,
+    parent_use: &BTreeSet<String>,
+    cand_use: &BTreeSet<String>,
+    cand_iuse: Option<&HashSet<String>>,
+) -> bool {
+    for raw in bracket.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let (mode, body) = if let Some(rest) = tok.strip_suffix('?') {
+            if let Some(r) = rest.strip_prefix('!') {
+                ('n', r) // !flag?: if !parent -> cand disabled
+            } else {
+                ('q', rest) // flag?: if parent -> cand enabled
+            }
+        } else if let Some(rest) = tok.strip_suffix('=') {
+            if let Some(r) = rest.strip_prefix('!') {
+                ('x', r) // !flag=: cand == !parent
+            } else {
+                ('e', rest) // flag=: cand == parent
+            }
+        } else if let Some(rest) = tok.strip_prefix('-') {
+            ('-', rest) // -flag: cand disabled
+        } else {
+            ('+', tok) // flag: cand enabled
+        };
+
+        let (flag, default) = if let Some(f) = body.strip_suffix("(+)") {
+            (f, Some(true))
+        } else if let Some(f) = body.strip_suffix("(-)") {
+            (f, Some(false))
+        } else {
+            (body, None)
+        };
+        if flag.is_empty() {
+            continue;
+        }
+
+        let cand_on = match cand_iuse {
+            Some(iuse) if !iuse.contains(flag) => match default {
+                Some(d) => d,
+                None => return false,
+            },
+            _ => cand_use.contains(flag),
+        };
+        let parent_on = parent_use.contains(flag);
+        let ok = match mode {
+            '+' => cand_on,
+            '-' => !cand_on,
+            'q' => !parent_on || cand_on,
+            'n' => parent_on || !cand_on,
+            'e' => cand_on == parent_on,
+            'x' => cand_on != parent_on,
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn dep_atom_matches_cpv_and_slot(atom: &str, cpv: &str, cand_slot: &str) -> bool {
@@ -681,281 +850,5 @@ fn strip_revision(ver: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-    use crate::args::{Command, parse};
-
-    fn parse_weave(argv: &[&str]) -> WeaveArgs {
-        match parse(argv.iter().map(Into::into)).unwrap() {
-            Command::Weave(w) => w,
-            other => panic!("expected Weave, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn myopts_serializes_active_flags_and_omits_ephemeral_ui_flags() {
-        let args = parse_weave(&[
-            "weave",
-            "-uDN1e",
-            "-G",
-            "-p",
-            "-t",
-            "-v",
-            "--color=always",
-            "--verbose-conflicts",
-            "--backtrack=30",
-            "--keep-going",
-            "--with-bdeps=y",
-            "--dynamic-deps=y",
-            "--rebuilt-binaries=y",
-            "--binpkg-changed-deps=n",
-            "--binpkg-respect-use=n",
-            "--changed-slot",
-            "--exclude=dev-libs/foo",
-            "--usepkg-exclude=app-misc/bar",
-            "--usepkg-include=app-misc/*",
-            "--getbinpkg-exclude=sys-apps/baz",
-            "--getbinpkg-include=*/*",
-            "--usepkg-exclude-live=y",
-            "@world",
-        ]);
-        let opts = myopts_from_weave_args(&args.request, &args.exec);
-
-        for k in [
-            "--update",
-            "--deep",
-            "--newuse",
-            "--oneshot",
-            "--emptytree",
-            "--changed-slot",
-            "--usepkg",
-            "--getbinpkg",
-            "--usepkgonly",
-            "--getbinpkgonly",
-            "--keep-going",
-            "--rebuilt-binaries",
-            "--usepkg-exclude-live",
-        ] {
-            assert_eq!(opts.get(k), Some(&Value::Bool(true)), "missing {k}");
-        }
-        assert_eq!(opts.get("--with-bdeps"), Some(&json!("y")));
-        assert_eq!(opts.get("--dynamic-deps"), Some(&json!("y")));
-        assert_eq!(opts.get("--binpkg-changed-deps"), Some(&json!("n")));
-        assert_eq!(opts.get("--binpkg-respect-use"), Some(&json!("n")));
-        assert_eq!(opts.get("--exclude"), Some(&json!(["dev-libs/foo"])));
-        assert_eq!(opts.get("--usepkg-exclude"), Some(&json!(["app-misc/bar"])));
-        assert_eq!(opts.get("--usepkg-include"), Some(&json!(["app-misc/*"])));
-        assert_eq!(
-            opts.get("--getbinpkg-exclude"),
-            Some(&json!(["sys-apps/baz"]))
-        );
-        assert_eq!(opts.get("--getbinpkg-include"), Some(&json!(["*/*"])));
-        for ephemeral in EPHEMERAL_OPTS {
-            assert!(!opts.contains_key(*ephemeral), "leaked {ephemeral}");
-        }
-    }
-
-    #[test]
-    fn restore_myopts_honors_cli_precedence_negations_and_ignores_ephemeral() {
-        let mut myopts = BTreeMap::new();
-        myopts.insert("--update".to_owned(), json!(true));
-        myopts.insert("--oneshot".to_owned(), json!(true));
-        myopts.insert("--keep-going".to_owned(), json!(true));
-        myopts.insert("--usepkg".to_owned(), json!(true));
-        myopts.insert("--getbinpkg".to_owned(), json!(true));
-        myopts.insert("--reinstall".to_owned(), json!("changed-use"));
-        myopts.insert("--with-bdeps".to_owned(), json!("y"));
-        myopts.insert("--exclude".to_owned(), json!(["dev-libs/saved"]));
-        // Ephemeral flags must be ignored on restore.
-        myopts.insert("--ask".to_owned(), json!(true));
-        myopts.insert("--tree".to_owned(), json!(true));
-        myopts.insert("--color".to_owned(), json!("n"));
-        myopts.insert("--skipfirst".to_owned(), json!(true));
-        myopts.insert("--verbose-conflicts".to_owned(), json!(true));
-        myopts.insert("--backtrack".to_owned(), json!(30));
-
-        let mut plain = parse_weave(&["--resume"]);
-        restore_myopts(&mut plain, &myopts);
-        assert!(!plain.request.verbose_conflicts);
-        assert_eq!(plain.backtrack, None);
-        assert!(plain.request.update);
-        assert!(plain.request.oneshot);
-        assert!(plain.exec.oneshot);
-        assert!(plain.request.changed_use);
-        assert!(plain.exec.keep_going);
-        assert!(plain.request.usepkg);
-        assert!(plain.request.getbinpkg);
-        assert!(plain.request.dynamic_deps);
-        assert_eq!(plain.request.with_bdeps, Some(true));
-        assert_eq!(plain.request.exclude, vec!["dev-libs/saved"]);
-        assert!(!plain.ask);
-        assert!(!plain.tree);
-        assert!(!plain.skipfirst);
-
-        // Saved `--dynamic-deps=n` restores false, while explicit CLI `--dynamic-deps=y` wins.
-        myopts.insert("--dynamic-deps".to_owned(), json!("n"));
-        let mut from_static = parse_weave(&["--resume"]);
-        restore_myopts(&mut from_static, &myopts);
-        assert!(!from_static.request.dynamic_deps);
-
-        // Explicit CLI negations/overrides win over saved myopts.
-        let mut overridden = parse_weave(&[
-            "--resume",
-            "--keep-going=n",
-            "--usepkg=n",
-            "--with-bdeps=n",
-            "--dynamic-deps=y",
-            "--exclude=dev-libs/cli",
-        ]);
-        restore_myopts(&mut overridden, &myopts);
-        assert!(!overridden.exec.keep_going);
-        assert!(!overridden.request.usepkg);
-        assert!(!overridden.request.getbinpkg);
-        assert!(overridden.request.dynamic_deps);
-        assert_eq!(overridden.request.with_bdeps, Some(false));
-        assert_eq!(overridden.request.exclude, vec!["dev-libs/cli"]);
-    }
-
-    #[test]
-    fn fallback_dep_walker_respects_use_conditionals_and_any_of_vdb() {
-        let data = SolverData {
-            config: Default::default(),
-            repos: Default::default(),
-            vdb: mortis_store::vdb::VdbIndex::from_packages(vec![mortis_store::vdb::VdbPkg {
-                cpn: "dev-libs/alt".parse().unwrap(),
-                cpv: "dev-libs/alt-1.0".parse().unwrap(),
-                slot: "0".parse().unwrap(),
-                eapi: "8".into(),
-                repo: "test".into(),
-                depend: String::new(),
-                rdepend: String::new(),
-                bdepend: String::new(),
-                idepend: String::new(),
-                pdepend: String::new(),
-                license: String::new(),
-                description: String::new(),
-                homepage: String::new(),
-                keywords: Vec::new(),
-                use_enabled: Default::default(),
-                iuse: Vec::new(),
-                iuse_effective: None,
-                counter: 1,
-                build_time: 0,
-                build_id: None,
-                binpkg_md5: None,
-                size: 0,
-                defined_phases: Vec::new(),
-                restrict: String::new(),
-                properties: String::new(),
-            }]),
-            binpkgs: Default::default(),
-        };
-        let skipped = HashSet::from(["dev-libs/a-2.0".to_owned()]);
-        let rem = HashSet::from(["dev-libs/ok-1.0"]);
-        let empty_use = BTreeSet::new();
-        let foo_use = BTreeSet::from(["foo".to_owned()]);
-
-        assert!(!dep_string_broken_by_skipped(
-            "foo? ( >=dev-libs/a-2.0 )",
-            &empty_use,
-            &skipped,
-            &rem,
-            &data,
-        ));
-        assert!(dep_string_broken_by_skipped(
-            "foo? ( >=dev-libs/a-2.0 )",
-            &foo_use,
-            &skipped,
-            &rem,
-            &data,
-        ));
-        assert!(!dep_string_broken_by_skipped(
-            "|| ( dev-libs/a dev-libs/alt )",
-            &empty_use,
-            &skipped,
-            &rem,
-            &data,
-        ));
-        assert!(!dep_string_broken_by_skipped(
-            "|| ( dev-libs/a dev-libs/ok )",
-            &empty_use,
-            &skipped,
-            &rem,
-            &data,
-        ));
-        assert!(dep_string_broken_by_skipped(
-            "|| ( dev-libs/a dev-libs/missing )",
-            &empty_use,
-            &skipped,
-            &rem,
-            &data,
-        ));
-    }
-
-    #[test]
-    fn fallback_dep_walker_orders_pms_prerelease_versions_accurately() {
-        let mk_vdb = |cpv: &str| mortis_store::vdb::VdbPkg {
-            cpn: "dev-libs/a".parse().unwrap(),
-            cpv: cpv.parse().unwrap(),
-            slot: "0".parse().unwrap(),
-            eapi: "8".into(),
-            repo: "test".into(),
-            depend: String::new(),
-            rdepend: String::new(),
-            bdepend: String::new(),
-            idepend: String::new(),
-            pdepend: String::new(),
-            license: String::new(),
-            description: String::new(),
-            homepage: String::new(),
-            keywords: Vec::new(),
-            use_enabled: Default::default(),
-            iuse: Vec::new(),
-            iuse_effective: None,
-            counter: 1,
-            build_time: 0,
-            build_id: None,
-            binpkg_md5: None,
-            size: 0,
-            defined_phases: Vec::new(),
-            restrict: String::new(),
-            properties: String::new(),
-        };
-        let skipped = HashSet::from(["dev-libs/a-1.0".to_owned()]);
-        let rem = HashSet::new();
-        let empty_use = BTreeSet::new();
-
-        // Installed `1.0_rc1` < `1.0`: does NOT satisfy `>=dev-libs/a-1.0`, so
-        // skipping `dev-libs/a-1.0` MUST cascade-skip the dependent.
-        let rc_data = SolverData {
-            config: Default::default(),
-            repos: Default::default(),
-            vdb: mortis_store::vdb::VdbIndex::from_packages(vec![mk_vdb("dev-libs/a-1.0_rc1")]),
-            binpkgs: Default::default(),
-        };
-        assert!(dep_string_broken_by_skipped(
-            ">=dev-libs/a-1.0",
-            &empty_use,
-            &skipped,
-            &rem,
-            &rc_data,
-        ));
-
-        // Installed `1.0_p1` > `1.0`: DOES satisfy `>=dev-libs/a-1.0`.
-        let p1_data = SolverData {
-            config: Default::default(),
-            repos: Default::default(),
-            vdb: mortis_store::vdb::VdbIndex::from_packages(vec![mk_vdb("dev-libs/a-1.0_p1")]),
-            binpkgs: Default::default(),
-        };
-        assert!(!dep_string_broken_by_skipped(
-            ">=dev-libs/a-1.0",
-            &empty_use,
-            &skipped,
-            &rem,
-            &p1_data,
-        ));
-    }
-}
+#[path = "resume_opts_tests.rs"]
+mod tests;

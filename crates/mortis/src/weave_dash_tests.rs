@@ -767,3 +767,101 @@ fn dashboard_renders_hour_and_day_durations_in_progress_build_merge_and_finalize
         "Unmerge  unmerging sys-devel/llvm-19.1.7 (1h02m05s)"
     );
 }
+
+#[test]
+fn cascade_skipped_building_node_clears_building_and_reaches_full_progress() {
+    let t0 = Instant::now();
+    let mut s = LiveState::new(2, 4, DashMode::Weave, t0);
+    s.apply(
+        &ExecEvent::BuildStarted {
+            cpv: "dev-libs/a-1.0",
+            parallel_jobs: 2,
+            using_jobserver: false,
+        },
+        t0,
+    );
+    s.apply(
+        &ExecEvent::BuildStarted {
+            cpv: "app-misc/b-1.0",
+            parallel_jobs: 2,
+            using_jobserver: false,
+        },
+        t0,
+    );
+    s.apply(
+        &ExecEvent::FetchProgress {
+            cpv: "app-misc/b-1.0",
+            name: "b-1.0.tar.gz",
+            bytes: 100,
+            total: Some(200),
+            done: false,
+        },
+        t0,
+    );
+    s.apply(
+        &ExecEvent::BarrierWaiting {
+            cpv: "app-misc/b-1.0",
+            active_builds: 2,
+        },
+        t0,
+    );
+
+    // `a` fails, then `--keep-going` cascade-skips actively building `b`.
+    s.apply(
+        &ExecEvent::BuildFinished {
+            cpv: "dev-libs/a-1.0",
+            ok: false,
+            elapsed_ms: 500,
+        },
+        t0 + Duration::from_secs(1),
+    );
+    let skipped_b = ExecItemReport {
+        kind: ActionKind::Ebuild,
+        cpv: "app-misc/b-1.0".into(),
+        slot: "0".into(),
+        outcome: ExecItemOutcome::Skipped,
+        barrier: false,
+        log_path: None,
+        elapsed_ms: 0,
+        build_elapsed_ms: None,
+        message: Some("skipped: prerequisite dev-libs/a-1.0 failed".into()),
+    };
+    assert!(s.apply(
+        &ExecEvent::MergeFinished { item: &skipped_b },
+        t0 + Duration::from_secs(1),
+    ));
+
+    assert!(s.building.is_empty(), "aborted build must leave building");
+    assert!(s.active_files.is_empty(), "aborted fetch must be cleared");
+    assert!(s.barrier.is_none(), "skipped barrier must clear");
+    assert_eq!(
+        s.outcomes.get("dev-libs/a-1.0"),
+        Some(&ExecItemOutcome::Failed)
+    );
+    assert_eq!(
+        s.outcomes.get("app-misc/b-1.0"),
+        Some(&ExecItemOutcome::Skipped)
+    );
+    assert_eq!(s.osc_progress_state(), OscProgress::Normal(100));
+    assert_eq!(s.osc_title_text(), "mortis weave: 2/2");
+
+    let lines = dashboard_lines(&s, t0 + Duration::from_secs(1), PLAIN, 120);
+    assert!(
+        lines[0].contains("1 skipped"),
+        "missing skipped count: {lines:?}"
+    );
+    assert!(
+        lines[0].contains("1 failed"),
+        "missing failed count: {lines:?}"
+    );
+    assert!(
+        lines[0].contains(&"█".repeat(20)),
+        "progress bar must reach 100%: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("Build") && l.contains("idle")),
+        "Build row must return to idle: {lines:?}"
+    );
+}

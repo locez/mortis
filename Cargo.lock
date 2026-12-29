@@ -1221,9 +1221,11 @@ name = "mortis"
 version = "0.4.3"
 dependencies = [
  "lexopt",
+ "libc",
  "mortis-exec",
  "mortis-fetch",
  "mortis-kernel",
+ "mortis-merge",
  "mortis-plan",
  "mortis-solver",
  "mortis-store",

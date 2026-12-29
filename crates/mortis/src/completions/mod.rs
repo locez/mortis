@@ -160,8 +160,10 @@ pub(crate) fn complete_words(
     let scope = ctx.scope();
     let is_top_shorthand = ctx == Context::Root
         || (ctx == Context::Weave && prev.first().is_some_and(|s| s.starts_with('-')));
-    let lookup_scope = if is_top_shorthand {
+    let lookup_scope = if ctx == Context::Root {
         TOP_LEVEL_FLAG_SCOPE
+    } else if is_top_shorthand {
+        top_shorthand_scope(prev)
     } else {
         scope
     };
@@ -258,12 +260,11 @@ pub(crate) fn complete_words(
     }
 
     // 4. Flag completion when current token starts with `-`.
-    //    Top-level emerge shorthand (`mortis -a --des<TAB>`) offers all top-level trigger flags too.
+    //    Top-level emerge shorthand offers only flags compatible with every
+    //    prior flag already on the command line (e.g. `-a` keeps `--deselect`
+    //    and `-c`, drops `--sync`; weave-only flags drop all other triggers).
     if cur.starts_with('-') {
-        if is_top_shorthand {
-            return complete_root_flags(cur);
-        }
-        return complete_flags(scope, cur);
+        return complete_flags(lookup_scope, cur);
     }
 
     // 5. Gentoo `@sets` completion (only for solver/prune commands; never after `--resume`).
@@ -296,7 +297,8 @@ pub(crate) fn complete_words(
             atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, true)
         }
         Context::Why => atoms::complete_vdb_atoms(&root, cur),
-        Context::Belongs | Context::Use | Context::Doctor => Vec::new(),
+        Context::Use => spec::complete_use_flags(&config_root, &root, &repo_overrides, cur),
+        Context::Belongs | Context::Doctor => Vec::new(),
         Context::Search if search_args_restrict_vdb(sub_args) => {
             atoms::complete_vdb_atoms(&root, cur)
         }
@@ -517,6 +519,16 @@ fn complete_inline_value(
             None => items,
         };
     }
+    if spec.value_kind == ValueKind::UseFlag {
+        let items = spec::complete_use_flags(config_root, root, overrides, val);
+        return match prefix_opt {
+            Some(opt) => items
+                .into_iter()
+                .map(|c| Candidate::new(format!("{opt}={}", c.value), c.desc))
+                .collect(),
+            None => items,
+        };
+    }
     let choices: &[(&str, &str)] = match spec.value_kind {
         ValueKind::Choices(choices) | ValueKind::OptChoices(choices) => choices,
         ValueKind::BoolYn | ValueKind::OptBoolYn => BOOL_YN_VALUES,
@@ -557,12 +569,12 @@ fn complete_prev_value(
         ValueKind::BoolYn => Some(filter_pairs(BOOL_YN_VALUES, cur)),
         ValueKind::RepoName => Some(spec::complete_sync_repos(config_root, root, overrides, cur)),
         ValueKind::Atom => Some(complete_atom_value(ctx, config_root, root, overrides, cur)),
+        ValueKind::UseFlag => Some(spec::complete_use_flags(config_root, root, overrides, cur)),
         ValueKind::Dir
         | ValueKind::File
         | ValueKind::Num
         | ValueKind::Float
-        | ValueKind::RepoOverride
-        | ValueKind::UseFlag => Some(Vec::new()),
+        | ValueKind::RepoOverride => Some(Vec::new()),
         // Optional values fall through so positional targets still complete.
         ValueKind::None | ValueKind::OptBoolYn | ValueKind::OptChoices(_) | ValueKind::OptNum => {
             None
@@ -580,6 +592,46 @@ fn insert_flag_spec(map: &mut BTreeMap<String, &'static str>, spec: &flag_spec::
         format!("--{}", spec.long)
     };
     map.entry(long).or_insert(spec.help);
+}
+
+/// Computes the intersection of top-level dispatch scopes compatible with
+/// every flag already present in `prev` (disabling incompatible top-level
+/// triggers once weave-only or non-sync flags appear).
+fn top_shorthand_scope(prev: &[String]) -> u32 {
+    let mut compat = TOP_LEVEL_FLAG_SCOPE;
+    let mut scanner = FlagTokenScanner::default();
+    for tok in prev {
+        match scanner.classify(Some(tok.as_str())) {
+            ScannedToken::DoubleDash => break,
+            ScannedToken::Flag => {
+                if let Some(long) = tok.strip_prefix("--") {
+                    let name = long.split_once('=').map_or(long, |(n, _)| n);
+                    let mask = FLAGS
+                        .iter()
+                        .filter(|f| f.long == name)
+                        .fold(0u32, |acc, f| acc | f.scopes);
+                    if mask != 0 {
+                        compat &= mask;
+                    }
+                } else if let Some(cluster) = tok.strip_prefix('-') {
+                    for ch in cluster.chars() {
+                        let mask = FLAGS
+                            .iter()
+                            .filter(|f| f.short == Some(ch))
+                            .fold(0u32, |acc, f| acc | f.scopes);
+                        if mask != 0 {
+                            compat &= mask;
+                        }
+                        if matches!(ch, 'j' | 'l') {
+                            break;
+                        }
+                    }
+                }
+            }
+            ScannedToken::FlagValue | ScannedToken::Positional => {}
+        }
+    }
+    if compat == 0 { WEAVE } else { compat }
 }
 
 fn complete_flags(scope: u32, cur: &str) -> Vec<Candidate> {

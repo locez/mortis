@@ -6,12 +6,13 @@ mod checks;
 #[path = "doctor_out.rs"]
 mod out;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use mortis_merge::finalize::{find_cfg_updates_in_root, read_preserved_libs_summary_in_root};
 use mortis_solver::SolverConfig;
 use mortis_store::cache::load_repos;
 use mortis_store::config::PortageConfig;
@@ -21,6 +22,7 @@ use crate::args::{DoctorArgs, Verbosity};
 use crate::default_opts;
 use crate::output::Style;
 use crate::spinner::Spinner;
+use crate::startup::join_loader;
 use crate::wiring::load_portage_config;
 
 use checks::{
@@ -146,12 +148,12 @@ impl DoctorReport {
     }
 
     fn is_healthy(&self) -> bool {
-        self.issue_count() == 0
+        self.issue_count() == 0 && self.warnings.is_empty() && self.skipped_checks.is_empty()
     }
 }
 
 /// Runs `mortis doctor [OPTIONS]`: strictly read-only audit returning exit `0`
-/// when healthy and `1` when findings exist.
+/// when healthy and `1` when findings, warnings, or skipped checks exist.
 pub(crate) fn run_doctor(mut args: DoctorArgs, cfg: SolverConfig) -> Result<u8, String> {
     let t0 = Instant::now();
     let config = load_portage_config(&cfg)?;
@@ -169,36 +171,48 @@ pub(crate) fn run_doctor(mut args: DoctorArgs, cfg: SolverConfig) -> Result<u8, 
     );
 
     let eroot = config.eroot();
-    let (repos_res, vdb_res, evals, config_protect, vdb_remnants) = std::thread::scope(|s| {
-        let hr = s.spawn(|| load_repos(&config));
-        let hv = s.spawn(|| load_vdb(&eroot));
-        let he = s.spawn(|| DoctorEvaluators::new(&config));
-        let hc = s.spawn(|| check_config_protect(&config));
-        let hm = s.spawn(|| check_vdb_remnants(&eroot));
-        (
-            hr.join().expect("repo loader thread panicked"),
-            hv.join().expect("vdb loader thread panicked"),
-            he.join().expect("evaluator thread panicked"),
-            hc.join().expect("config-protect thread panicked"),
-            hm.join().expect("vdb-remnants thread panicked"),
-        )
-    });
+    let (repos_res, vdb_res, evals, config_protect, preserved_res, vdb_remnants) =
+        std::thread::scope(|s| -> Result<_, String> {
+            let hr = s.spawn(|| load_repos(&config));
+            let hv = s.spawn(|| load_vdb(&eroot));
+            let he = s.spawn(|| DoctorEvaluators::new(&config));
+            let hc = s.spawn(|| check_config_protect(&config));
+            let hp = s.spawn(|| check_preserved_libs(&config));
+            let hm = s.spawn(|| check_vdb_remnants(&eroot));
+            Ok((
+                join_loader(hr, "repo")?,
+                join_loader(hv, "vdb")?,
+                join_loader(he, "evaluator")?,
+                join_loader(hc, "config-protect")?,
+                join_loader(hp, "preserved-libs")?,
+                join_loader(hm, "vdb-remnants")?,
+            ))
+        })?;
 
     let repos = repos_res.map_err(|e| format!("repos: {e}"))?;
     let vdb = vdb_res.map_err(|e| format!("vdb: {e}"))?;
 
     let (obsolete_rules, mut warnings) = check_package_rules(&config, &repos, &vdb, &evals);
     let mut skipped_checks = Vec::new();
-    if let Some(err) = &config.sets.preserved_rebuild_error {
+    let preserved_libs = match preserved_res {
+        Ok(libs) => libs,
+        Err(err) => {
+            record_preserved_rebuild_error(&err, &mut warnings, &mut skipped_checks);
+            Vec::new()
+        }
+    };
+    if skipped_checks.is_empty()
+        && let Some(err) = &config.sets.preserved_rebuild_error
+        && !warnings
+            .iter()
+            .any(|w| w.contains("preserved_libs_registry"))
+    {
         record_preserved_rebuild_error(err, &mut warnings, &mut skipped_checks);
     }
     let orphan_packages = check_orphan_packages(&repos, &vdb);
     let stale_installed = check_stale_installed(&repos, &vdb, &evals);
-    let (world_missing, world_warn) = check_world_missing(&config, &vdb);
-    if let Some(err) = world_warn {
-        warnings.push(err);
-    }
-    let preserved_libs = check_preserved_libs(&config);
+    let (world_missing, world_warns) = check_world_missing(&config, &vdb);
+    warnings.extend(world_warns);
 
     spin.stop();
 
@@ -259,71 +273,17 @@ fn record_preserved_rebuild_error(
 }
 
 /// Summarizes live preserved shared libraries from
-/// `<eroot>/var/lib/portage/preserved_libs_registry`, pruning paths absent from
-/// disk and grouping sorted deduplicated paths by owning CPV.
-fn check_preserved_libs(config: &PortageConfig) -> Vec<PreservedLibFinding> {
-    let eroot = config.eroot();
-    let mut by_cpv: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
-    for entry in &config.sets.preserved_rebuild {
-        let mut hardlinks: HashSet<String> = HashSet::new();
-        let mut symlinks: Vec<(String, String)> = Vec::new();
-        let mut live: Vec<String> = Vec::new();
-
-        for raw in &entry.paths {
-            let trimmed = raw.trim().trim_start_matches('/');
-            if trimmed.is_empty() {
-                continue;
-            }
-            let norm = format!("/{trimmed}");
-            let abs = join_under(&eroot, trimmed);
-            let Ok(meta) = fs::symlink_metadata(&abs) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = fs::read_link(&abs) {
-                    symlinks.push((norm, target.to_string_lossy().into_owned()));
-                }
-            } else if meta.is_file() {
-                hardlinks.insert(norm.clone());
-                live.push(norm);
-            }
-        }
-        for (sym_path, target) in symlinks {
-            if hardlinks.contains(&resolve_symlink_rel(&sym_path, &target)) {
-                live.push(sym_path);
-            }
-        }
-        if !live.is_empty() {
-            by_cpv.entry(entry.cpv.clone()).or_default().extend(live);
-        }
-    }
-
-    by_cpv
-        .into_iter()
-        .map(|(cpv, paths)| PreservedLibFinding {
-            cpv,
-            paths: paths.into_iter().collect(),
+/// `<eroot>/var/lib/portage/preserved_libs_registry` via `mortis-merge`'s
+/// `ROOT`-confined implementation (`X-01`).
+fn check_preserved_libs(config: &PortageConfig) -> Result<Vec<PreservedLibFinding>, String> {
+    read_preserved_libs_summary_in_root(&config.root, &config.eroot())
+        .map(|pairs| {
+            pairs
+                .into_iter()
+                .map(|(cpv, paths)| PreservedLibFinding { cpv, paths })
+                .collect()
         })
-        .collect()
-}
-
-fn resolve_symlink_rel(sym_path: &str, target: &str) -> String {
-    let combined = if target.starts_with('/') {
-        PathBuf::from(target)
-    } else {
-        Path::new(sym_path)
-            .parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .join(target)
-    };
-    let norm = normalize_lexical(&combined);
-    let s = norm.to_string_lossy();
-    if s.starts_with('/') {
-        s.into_owned()
-    } else {
-        format!("/{s}")
-    }
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -331,210 +291,21 @@ fn resolve_symlink_rel(sym_path: &str, target: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Scans `CONFIG_PROTECT` targets under `config.eroot()` for pending
-/// `._cfgNNNN_*` updates, honoring `CONFIG_PROTECT_MASK`, `-*`, and `-<dir>`.
+/// `._cfgNNNN_*` updates via `mortis-merge`'s `ROOT`-confined walker (`X-01`).
 fn check_config_protect(config: &PortageConfig) -> Vec<String> {
-    let protect = match config.vars.get("CONFIG_PROTECT") {
-        Some(raw) => effective_protect_tokens(raw),
+    let protect: Vec<String> = match config.vars.get("CONFIG_PROTECT") {
+        Some(raw) => raw.split_whitespace().map(str::to_owned).collect(),
         None => vec!["/etc".to_owned()],
     };
     if protect.is_empty() {
         return Vec::new();
     }
-    let mask = config
+    let mask: Vec<String> = config
         .vars
         .get("CONFIG_PROTECT_MASK")
-        .map(|raw| effective_protect_tokens(raw))
+        .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
-
-    let eroot = config.eroot();
-    let protect_rules = compile_protect_rules(&eroot, &protect);
-    let mask_rules = compile_protect_rules(&eroot, &mask);
-
-    let mut found = BTreeSet::new();
-    let mut seen_dirs = HashSet::new();
-
-    for rel in &protect {
-        let target = join_under(&eroot, rel);
-        if target.is_dir() {
-            let real = fs::canonicalize(&target).unwrap_or_else(|_| normalize_lexical(&target));
-            if seen_dirs.insert(real.clone()) {
-                walk_cfg_dir(&real, &protect_rules, &mask_rules, &mut found);
-            }
-            continue;
-        }
-        let trimmed = target.to_string_lossy();
-        let trimmed_path = Path::new(trimmed.trim_end_matches('/'));
-        let (Some(parent), Some(base)) = (
-            trimmed_path.parent(),
-            trimmed_path.file_name().and_then(|s| s.to_str()),
-        ) else {
-            continue;
-        };
-        if base.is_empty() || !parent.is_dir() {
-            continue;
-        }
-        let real_parent = fs::canonicalize(parent).unwrap_or_else(|_| normalize_lexical(parent));
-        if is_path_masked(&real_parent.join(base), &protect_rules, &mask_rules) {
-            continue;
-        }
-        let suffix = format!("_{base}");
-        if let Ok(rd) = fs::read_dir(&real_parent) {
-            for entry in rd.flatten() {
-                let name = entry.file_name();
-                if let Some(fname) = name.to_str()
-                    && is_cfg_update_file(fname)
-                    && fname.as_bytes()[9..] == *suffix.as_bytes()
-                {
-                    found.insert(real_parent.join(fname).to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-
-    found.into_iter().collect()
-}
-
-fn compile_protect_rules(eroot: &Path, tokens: &[String]) -> Vec<(PathBuf, bool)> {
-    tokens
-        .iter()
-        .map(|rel| {
-            let resolved = resolve_rooted_realpath(eroot, rel);
-            let is_dir = fs::metadata(&resolved).is_ok_and(|m| m.is_dir());
-            (resolved, is_dir)
-        })
-        .collect()
-}
-
-fn walk_cfg_dir(
-    root_dir: &Path,
-    protect_rules: &[(PathBuf, bool)],
-    mask_rules: &[(PathBuf, bool)],
-    found: &mut BTreeSet<String>,
-) {
-    let mut stack = vec![root_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if is_path_masked(&dir, protect_rules, mask_rules) {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let name = entry.file_name();
-            let Some(fname) = name.to_str() else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                if !fname.starts_with('.') {
-                    stack.push(path);
-                }
-            } else if (ft.is_file()
-                || (ft.is_symlink() && !fs::metadata(&path).is_ok_and(|m| m.is_dir())))
-                && is_cfg_update_file(fname)
-                && !is_path_masked(&dir.join(&fname[10..]), protect_rules, mask_rules)
-            {
-                found.insert(path.to_string_lossy().into_owned());
-            }
-        }
-    }
-}
-
-fn effective_protect_tokens(raw: &str) -> Vec<String> {
-    fn norm(tok: &str) -> &str {
-        let t = tok.trim_end_matches('/');
-        if t.is_empty() { "/" } else { t }
-    }
-    let mut active = Vec::new();
-    for tok in raw.split_whitespace() {
-        if tok == "-*" {
-            active.clear();
-        } else if let Some(neg) = tok.strip_prefix('-') {
-            if !neg.is_empty() {
-                let target = norm(neg);
-                active.retain(|p: &String| norm(p) != target);
-            }
-        } else {
-            active.push(tok.to_owned());
-        }
-    }
-    active
-}
-
-fn is_cfg_update_file(fname: &str) -> bool {
-    let bytes = fname.as_bytes();
-    bytes.len() > 10
-        && bytes.starts_with(b"._cfg")
-        && bytes[5..9].iter().all(u8::is_ascii_digit)
-        && bytes[9] == b'_'
-        && !fname.ends_with('~')
-        && !fname.to_ascii_lowercase().ends_with(".bak")
-}
-
-fn is_path_masked(
-    target: &Path,
-    protect_rules: &[(PathBuf, bool)],
-    mask_rules: &[(PathBuf, bool)],
-) -> bool {
-    if mask_rules.is_empty() {
-        return false;
-    }
-    let best = |rules: &[(PathBuf, bool)]| {
-        rules
-            .iter()
-            .filter(|(p, is_dir)| target == p || (*is_dir && target.starts_with(p)))
-            .map(|(p, _)| p.as_os_str().len())
-            .max()
-            .unwrap_or(0)
-    };
-    let best_mask = best(mask_rules);
-    best_mask > 0 && best_mask >= best(protect_rules)
-}
-
-fn resolve_rooted_realpath(eroot: &Path, rel: &str) -> PathBuf {
-    let joined = join_under(eroot, rel);
-    if let Ok(canon) = fs::canonicalize(&joined) {
-        return canon;
-    }
-    let mut tail = Vec::new();
-    let mut cur = joined.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        }
-        if let Ok(mut canon) = fs::canonicalize(parent) {
-            for comp in tail.into_iter().rev() {
-                canon.push(comp);
-            }
-            return canon;
-        }
-        cur = parent;
-    }
-    normalize_lexical(&joined)
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
+    find_cfg_updates_in_root(&config.root, &config.eroot(), &protect, &mask)
 }
 
 fn join_under(root: &Path, rel: &str) -> PathBuf {
@@ -576,14 +347,59 @@ fn check_vdb_remnants(eroot: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_cfg_update_file;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
 
     #[test]
-    fn validates_cfg_update_filenames() {
-        assert!(is_cfg_update_file("._cfg0000_foo.conf"));
-        assert!(!is_cfg_update_file("._cfg000_short.conf"));
-        assert!(!is_cfg_update_file("._cfgabcd_bad.conf"));
-        assert!(!is_cfg_update_file("._cfg0000_foo.conf~"));
-        assert!(!is_cfg_update_file("._cfg0000_foo.conf.BAK"));
+    fn x01_config_protect_and_preserved_libs_confine_symlinks_inside_root() {
+        let base = std::env::temp_dir().join(format!("mortis-doctor-x01-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(root.join("var/lib/portage")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Plant a host file outside `root` and an absolute symlink inside `root/etc`.
+        fs::write(outside.join("._cfg0000_host.conf"), "secret\n").unwrap();
+        fs::write(root.join("etc/._cfg0000_local.conf"), "local\n").unwrap();
+        symlink(&outside, root.join("etc/escape")).unwrap();
+
+        let mut cfg = PortageConfig {
+            root: root.clone(),
+            ..PortageConfig::default()
+        };
+        cfg.vars
+            .insert("CONFIG_PROTECT".into(), "/etc /etc/escape".into());
+
+        let found = check_config_protect(&cfg);
+        assert!(
+            found.iter().any(|p| p.ends_with("._cfg0000_local.conf")),
+            "expected local cfg update: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|p| p.contains("host.conf")),
+            "symlink escaped ROOT: {found:?}"
+        );
+
+        // Preserved-libs registry confining symlinked lib strictly inside ROOT.
+        fs::create_dir_all(root.join("usr/lib64")).unwrap();
+        fs::write(root.join("usr/lib64/libok.so.1.0"), "elf").unwrap();
+        symlink("libok.so.1.0", root.join("usr/lib64/libok.so.1")).unwrap();
+        fs::write(
+            root.join("var/lib/portage/preserved_libs_registry"),
+            r#"{"dev-libs/ok:0":["dev-libs/ok-1.0","1",["/usr/lib64/libok.so.1","/usr/lib64/libok.so.1.0","/usr/lib64/libgone.so.9"]]}"#,
+        )
+        .unwrap();
+        let libs = check_preserved_libs(&cfg).unwrap();
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].cpv, "dev-libs/ok-1.0");
+        assert_eq!(
+            libs[0].paths,
+            vec!["/usr/lib64/libok.so.1", "/usr/lib64/libok.so.1.0"]
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

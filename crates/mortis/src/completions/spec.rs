@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use super::Candidate;
 use super::atoms::{
-    MAX_ATOMS, dir_subdirs, fuzzy_tier, split_atom_op, split_pf, valid_slash_parts,
+    MAX_ATOMS, dir_subdirs, discover_repo_configs, fuzzy_tier, split_atom_op, split_pf,
+    valid_slash_parts,
 };
 
 /// Compares two PMS 3.2 version strings per PMS 3.3 (oldest < newest).
@@ -391,17 +392,33 @@ pub(super) fn complete_repo_version(
         .collect()
 }
 
-/// Fast `< 0.5 ms` `@world` completion for standalone `mortis --deselect <TAB>`.
+/// Fast `< 0.5 ms` `@world` + `@world_sets` completion for standalone
+/// `mortis --deselect <TAB>`.
 pub(super) fn complete_world_atoms(root: &Path, cur: &str) -> Vec<Candidate> {
-    let Ok(text) = fs::read_to_string(root.join("var/lib/portage/world")) else {
-        return Vec::new();
-    };
     let mut atoms: BTreeSet<String> = BTreeSet::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if !line.is_empty() && !line.starts_with('#') {
-            atoms.insert(line.to_owned());
+    if let Ok(text) = fs::read_to_string(root.join("var/lib/portage/world")) {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                atoms.insert(line.to_owned());
+            }
         }
+    }
+    if let Ok(text) = fs::read_to_string(root.join("var/lib/portage/world_sets")) {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                let set_tok = if line.starts_with('@') {
+                    line.to_owned()
+                } else {
+                    format!("@{line}")
+                };
+                atoms.insert(set_tok);
+            }
+        }
+    }
+    if atoms.is_empty() {
+        return Vec::new();
     }
     if cur.is_empty() {
         return atoms
@@ -450,22 +467,15 @@ fn match_world_atom(raw: &str, q: &str) -> Option<u8> {
 
 /// Dynamic repository name completion for `mortis sync <prefix>`, backed by
 /// `mortis_store::config::load_sync_repos` (respecting `--config-root`,
-/// `--root`, and `--repo-override` already present on the command line).
+/// `--root`, and `--repo-override` already present on the command line, and
+/// suppressing host `/var/db/repos/gentoo` fallback when `config_root != "/"`).
 pub(super) fn complete_sync_repos(
     config_root: &Path,
     root: &Path,
     repo_overrides: &[(String, PathBuf)],
     cur: &str,
 ) -> Vec<Candidate> {
-    let opts = mortis_store::config::LoadOptions {
-        config_root: config_root.to_path_buf(),
-        root: root.to_path_buf(),
-        repo_overrides: repo_overrides.to_vec(),
-        env_overrides: BTreeMap::new(),
-    };
-    let Ok((_, repos, _)) = mortis_store::config::load_sync_repos(&opts) else {
-        return Vec::new();
-    };
+    let (_, repos) = discover_repo_configs(config_root, root, repo_overrides);
     let cur_lower = cur.to_ascii_lowercase();
     let mut out: Vec<Candidate> = repos
         .into_iter()
@@ -480,4 +490,111 @@ pub(super) fn complete_sync_repos(
         .collect();
     out.sort_by(|a, b| a.value.cmp(&b.value));
     out
+}
+
+/// Dynamic USE flag completion backed by [`mortis_store::use_desc::UseDescIndex`]
+/// for `mortis use <flag>` and `mortis search --use <flag>`.
+pub(super) fn complete_use_flags(
+    config_root: &Path,
+    root: &Path,
+    repo_overrides: &[(String, PathBuf)],
+    cur: &str,
+) -> Vec<Candidate> {
+    let (main_repo, repos) = discover_repo_configs(config_root, root, repo_overrides);
+    let cfg = mortis_store::config::PortageConfig {
+        config_root: config_root.to_path_buf(),
+        root: root.to_path_buf(),
+        main_repo,
+        repos,
+        ..Default::default()
+    };
+    let index = mortis_store::use_desc::UseDescIndex::load(&cfg);
+    let (sign, raw_prefix) = if let Some(rest) = cur.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = cur.strip_prefix('+') {
+        ("+", rest)
+    } else {
+        ("", cur)
+    };
+    let prefix_lower = raw_prefix.to_ascii_lowercase();
+
+    if prefix_lower.is_empty() {
+        let mut names = BTreeSet::new();
+        for repo in &cfg.repos {
+            collect_desc_flag_names(&repo.location.join("profiles"), &mut names);
+        }
+        collect_desc_flag_names(&config_root.join("etc/portage/profile"), &mut names);
+        return names
+            .into_iter()
+            .take(MAX_ATOMS)
+            .map(|flag| {
+                let desc = index.describe(None, &flag).unwrap_or("USE flag");
+                Candidate::new(format!("{sign}{flag}"), desc)
+            })
+            .collect();
+    }
+
+    let mut ranked: Vec<(u8, String, String)> = index
+        .search_descriptions(&prefix_lower)
+        .into_iter()
+        .filter_map(|(flag, desc)| {
+            let lower = flag.to_ascii_lowercase();
+            let tier = if lower.starts_with(&prefix_lower) {
+                0
+            } else if lower.contains(&prefix_lower) {
+                1
+            } else {
+                return None;
+            };
+            Some((tier, flag, desc))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .take(MAX_ATOMS)
+        .map(|(_, flag, desc)| Candidate::new(format!("{sign}{flag}"), desc))
+        .collect()
+}
+
+fn collect_desc_flag_names(profile_dir: &Path, out: &mut BTreeSet<String>) {
+    let parse_file = |path: &Path, prefix: Option<&str>, out: &mut BTreeSet<String>| {
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((lhs, _)) = line.split_once(" - ") {
+                let key = lhs.trim();
+                if !key.is_empty() {
+                    match prefix {
+                        Some(p) => {
+                            out.insert(format!("{p}_{key}"));
+                        }
+                        None => {
+                            out.insert(key.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    };
+    parse_file(&profile_dir.join("use.desc"), None, out);
+    if let Ok(rd) = fs::read_dir(profile_dir.join("desc")) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(fname) = entry.file_name().to_str()
+                && let Some(pfx) = fname.strip_suffix(".desc")
+                && !pfx.is_empty()
+                && !pfx.starts_with('.')
+            {
+                parse_file(&path, Some(&pfx.to_ascii_lowercase()), out);
+            }
+        }
+    }
 }

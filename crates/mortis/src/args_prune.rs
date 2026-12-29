@@ -109,14 +109,24 @@ pub(crate) enum ScannedToken {
     Positional,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PendingValue {
+    #[default]
+    None,
+    Always,
+    Digits,
+    YesNo,
+    AutounmaskContinue,
+}
+
 /// Stateful scanner for emerge-style top-level flags and positional targets,
-/// handling `--`, separate-value flags, and optional numeric arguments after
-/// bare `-j`/`--jobs`.
+/// handling `--`, separate-value flags, optional numeric arguments after bare
+/// `-j`/`--jobs`, and optional `y`/`n`/`auto` lookahead matching `opt_yes_no`
+/// and `opt_autounmask_continue`.
 #[derive(Debug, Default)]
 pub(crate) struct FlagTokenScanner {
     after_dd: bool,
-    skip_next: bool,
-    skip_next_if_digits: bool,
+    pending: PendingValue,
 }
 
 impl FlagTokenScanner {
@@ -125,29 +135,48 @@ impl FlagTokenScanner {
         if self.after_dd {
             return ScannedToken::Positional;
         }
-        if self.skip_next {
-            self.skip_next = false;
-            return ScannedToken::FlagValue;
+        match std::mem::take(&mut self.pending) {
+            PendingValue::Always => return ScannedToken::FlagValue,
+            PendingValue::Digits => {
+                if let Some(t) = tok
+                    && !t.is_empty()
+                    && t.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return ScannedToken::FlagValue;
+                }
+            }
+            PendingValue::YesNo => {
+                if let Some(t) = tok
+                    && matches!(t, "y" | "n")
+                {
+                    return ScannedToken::FlagValue;
+                }
+            }
+            PendingValue::AutounmaskContinue => {
+                if let Some(t) = tok
+                    && matches!(t, "y" | "n" | "auto")
+                {
+                    return ScannedToken::FlagValue;
+                }
+            }
+            PendingValue::None => {}
         }
         let Some(tok) = tok else {
-            self.skip_next_if_digits = false;
             return ScannedToken::Positional;
         };
-        if self.skip_next_if_digits {
-            self.skip_next_if_digits = false;
-            if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
-                return ScannedToken::FlagValue;
-            }
-        }
         if tok == "--" {
             self.after_dd = true;
             return ScannedToken::DoubleDash;
         }
         if tok.starts_with('-') {
             if matches!(tok, "-j" | "--jobs") {
-                self.skip_next_if_digits = true;
+                self.pending = PendingValue::Digits;
+            } else if tok == "--autounmask-continue" {
+                self.pending = PendingValue::AutounmaskContinue;
+            } else if takes_optional_yes_no(tok) {
+                self.pending = PendingValue::YesNo;
             } else if takes_separate_value(tok) {
-                self.skip_next = true;
+                self.pending = PendingValue::Always;
             }
             return ScannedToken::Flag;
         }
@@ -197,6 +226,30 @@ fn short_cluster_has_depclean(cluster: &str) -> bool {
         }
     }
     false
+}
+
+fn takes_optional_yes_no(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--ask"
+            | "--verbose"
+            | "--quiet"
+            | "--deselect"
+            | "--keep-going"
+            | "--usepkg"
+            | "--getbinpkg"
+            | "--usepkgonly"
+            | "--getbinpkgonly"
+            | "--rebuilt-binaries"
+            | "--binpkg-changed-deps"
+            | "--usepkg-exclude-live"
+            | "--tree"
+            | "--autounmask-write"
+            | "--autounmask-license"
+            | "--changed-deps"
+            | "--complete-graph"
+            | "--selective"
+    )
 }
 
 fn takes_separate_value(tok: &str) -> bool {

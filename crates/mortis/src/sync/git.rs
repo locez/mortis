@@ -19,8 +19,11 @@ use super::git_fastpath::{
     GIT_RETRY_DELAYS, LsRemoteCheck, check_remote_tip_matches_head, is_valid_commit_sha,
     maintain_shallow_entries, parse_tracking_remote_ref, run_git_with_retry,
 };
+use super::git_verify::{
+    ensure_safe_root_git_repo, push_git_security_flags, validate_git_operand,
+    verify_commit_signature,
+};
 pub(super) use super::git_verify::{git_repo_prefix, repo_git_envs};
-use super::git_verify::{push_git_security_flags, verify_commit_signature};
 use super::proc::{
     CmdOutput, SyncCtx, SyncUserSpec, TempDirGuard, portage_uid, resolve_effective_sync_user,
     resolve_repo_owner_sync_user,
@@ -107,6 +110,7 @@ pub(crate) fn build_git_fetch_args(
 ) -> Vec<OsString> {
     let mut args = git_repo_prefix(&repo.location, sync_user);
     args.push("fetch".into());
+    args.push("--upload-pack=git-upload-pack".into());
     let depth = effective_fetch_depth(repo, is_shallow, volatile);
     if depth > 0 {
         args.push("--depth".into());
@@ -116,6 +120,7 @@ pub(crate) fn build_git_fetch_args(
     for opt in &repo.sync_git_pull_extra_opts {
         args.push(opt.into());
     }
+    args.push("--".into());
     args.push(remote.into());
     args
 }
@@ -137,6 +142,9 @@ pub(crate) async fn sync_git(
             repo.name
         ));
     };
+    if let Err(err) = validate_git_operand("sync-uri", uri) {
+        return BackendOutcome::failed(err);
+    }
 
     let sync_user = match resolve_effective_sync_user(repo.sync_user.as_deref()) {
         Ok(u) => u,
@@ -397,6 +405,9 @@ async fn update_existing_repo(
         None
     };
     let exec_user = sync_user.or(owner_fallback.as_ref());
+    if let Err(err) = ensure_safe_root_git_repo(&repo.location, exec_user) {
+        return BackendOutcome::failed(err);
+    }
 
     let volatile = effective_volatile(repo);
     let old_rev = git_full_rev(&repo.location, ctx, exec_user).await;
@@ -419,6 +430,14 @@ async fn update_existing_repo(
             None,
         ),
     };
+    if let Err(err) = validate_git_operand("remote", &remote) {
+        return BackendOutcome::failed(err);
+    }
+    if let Some(remote_ref) = tracking_remote_ref.as_deref()
+        && let Err(err) = validate_git_operand("remote ref", remote_ref)
+    {
+        return BackendOutcome::failed(err);
+    }
 
     // Snapshot the pre-fetch remote tracking tip BEFORE `git fetch` mutates
     // `refs/remotes/<remote>/*` so `volatile = yes` shallow repos can tell
@@ -444,7 +463,7 @@ async fn update_existing_repo(
     if !volatile {
         let current_url = git_stdout_trimmed(
             &repo.location,
-            &["ls-remote", "--get-url", &remote],
+            &["ls-remote", "--get-url", "--", &remote],
             ctx,
             exec_user,
         )
@@ -453,6 +472,7 @@ async fn update_existing_repo(
             let set_url_args: Vec<OsString> = vec![
                 "remote".into(),
                 "set-url".into(),
+                "--".into(),
                 remote.clone().into(),
                 uri.into(),
             ];
@@ -571,6 +591,9 @@ async fn update_existing_repo(
         Some(u) => u,
         None => resolve_upstream_ref(&repo.location, &remote, ctx, exec_user).await,
     };
+    if let Err(err) = validate_git_operand("upstream ref", &upstream) {
+        return BackendOutcome::failed(err);
+    }
 
     // Verify commit signature BEFORE mutating the working tree so an invalid
     // signature never cleans, resets, or advances the checked-out HEAD.
@@ -685,7 +708,12 @@ async fn update_volatile_repo(
     ctx: &SyncCtx,
     sync_user: Option<&SyncUserSpec>,
 ) -> Result<(), String> {
-    let merge_args: Vec<OsString> = vec!["merge".into(), "--ff-only".into(), upstream.into()];
+    let merge_args: Vec<OsString> = vec![
+        "merge".into(),
+        "--ff-only".into(),
+        "--".into(),
+        upstream.into(),
+    ];
     let merge_out = run_repo_git(location, &merge_args, ctx, sync_user).await?;
     if merge_out.cancelled {
         return Err("cancelled".to_owned());
@@ -905,6 +933,7 @@ pub(super) async fn run_repo_git(
     ctx: &SyncCtx,
     sync_user: Option<&SyncUserSpec>,
 ) -> Result<CmdOutput, String> {
+    ensure_safe_root_git_repo(location, sync_user)?;
     let mut args = git_repo_prefix(location, sync_user);
     args.extend_from_slice(sub_args);
     let envs = repo_git_envs(location);

@@ -759,6 +759,107 @@ fn standalone_deselect_preview_live_mutation_completion_and_permission_preflight
 }
 
 #[test]
+fn o04_empty_plan_records_noreplace_and_custom_set_and_deselect_removes_world_sets() {
+    let tmp = setup_fixture("o04-world-sets", "", &[]);
+    let root = tmp.0.to_str().unwrap();
+
+    // Install dev-libs/delta-1.0 into VDB (not yet in @world or @world_sets).
+    let vdb_dir = tmp.0.join("var/db/pkg/dev-libs/delta-1.0");
+    fs::create_dir_all(&vdb_dir).unwrap();
+    for (k, v) in [
+        ("EAPI", "8"),
+        ("SLOT", "0"),
+        ("KEYWORDS", "amd64"),
+        ("LICENSE", "MIT"),
+        ("repository", "test"),
+    ] {
+        fs::write(vdb_dir.join(k), format!("{v}\n")).unwrap();
+    }
+    fs::create_dir_all(tmp.0.join("etc/portage/sets")).unwrap();
+    fs::write(tmp.0.join("etc/portage/sets/my-tools"), "dev-libs/delta\n").unwrap();
+
+    // 1. `--oneshot --noreplace` on empty plan must NOT record to @world.
+    let one = run(&[
+        "weave",
+        "-1",
+        "--noreplace",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "dev-libs/delta",
+    ]);
+    assert_eq!(one.status.code(), Some(0));
+    let world0 = fs::read_to_string(tmp.0.join("var/lib/portage/world")).unwrap();
+    assert!(!world0.contains("dev-libs/delta"), "{world0}");
+
+    // 2. Non-oneshot `--noreplace` on already-installed pkg records to @world even on empty plan.
+    let nr = run(&[
+        "weave",
+        "--noreplace",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "dev-libs/delta",
+    ]);
+    assert_eq!(
+        nr.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&nr.stderr)
+    );
+    let world1 = fs::read_to_string(tmp.0.join("var/lib/portage/world")).unwrap();
+    assert!(
+        world1.lines().any(|l| l.trim() == "dev-libs/delta"),
+        "expected dev-libs/delta in world:\n{world1}"
+    );
+
+    // 3. Satisfied `@my-tools` custom set records `@my-tools` to `world_sets` on empty plan.
+    let ws_out = run(&[
+        "weave",
+        "--noreplace",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "@my-tools",
+    ]);
+    assert_eq!(
+        ws_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ws_out.stderr)
+    );
+    let world_sets_after = fs::read_to_string(tmp.0.join("var/lib/portage/world_sets")).unwrap();
+    assert!(
+        world_sets_after.lines().any(|l| l.trim() == "@my-tools"),
+        "expected @my-tools in world_sets:\n{world_sets_after}"
+    );
+
+    // 4. `--deselect @my-tools` removes `@my-tools` from `world_sets`.
+    let des = run(&[
+        "--deselect",
+        "--config-root",
+        root,
+        "--root",
+        root,
+        "@my-tools",
+    ]);
+    assert_eq!(
+        des.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&des.stderr)
+    );
+    let world_sets_final = fs::read_to_string(tmp.0.join("var/lib/portage/world_sets")).unwrap();
+    assert!(
+        !world_sets_final.contains("my-tools"),
+        "expected @my-tools removed from world_sets:\n{world_sets_final}"
+    );
+}
+
+#[test]
 fn color_never_and_no_color_emit_zero_ansi_on_help_and_parse_errors() {
     // `CLICOLOR_FORCE=1` simulates an ANSI-capable terminal even over pipes so any
     // forgotten `ColorChoice::Auto` or ignored `--color=never` leaks `\x1b` immediately.

@@ -11,6 +11,7 @@ use mortis_store::config::RepoConfig;
 
 use super::engine::{BackendOutcome, StageReporter};
 use super::git::{git_repo_prefix, repo_git_envs, run_repo_git};
+use super::git_verify::validate_git_operand;
 use super::proc::{CmdOutput, SyncCtx, SyncUserSpec};
 
 /// Retry backoff delays for transient `git clone` / `git fetch` / `git ls-remote`
@@ -55,13 +56,19 @@ pub(crate) fn is_valid_commit_sha(rev: &str) -> bool {
 pub(crate) fn parse_tracking_remote_ref(upstream_full_ref: &str) -> Option<(String, String)> {
     let rest = upstream_full_ref.trim().strip_prefix("refs/remotes/")?;
     let (remote, branch) = rest.split_once('/')?;
-    if remote.is_empty() || branch.is_empty() || branch == "HEAD" {
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || branch.is_empty()
+        || branch == "HEAD"
+        || branch.starts_with('-')
+    {
         return None;
     }
     Some((remote.to_owned(), format!("refs/heads/{branch}")))
 }
 
-/// Builds hardened arguments for `git ... -C <loc> ls-remote --heads <remote> <remote_ref>`.
+/// Builds hardened arguments for
+/// `git ... -C <loc> ls-remote --heads --upload-pack=git-upload-pack -- <remote> <remote_ref>`.
 pub(crate) fn build_git_ls_remote_args(
     location: &Path,
     remote: &str,
@@ -71,6 +78,8 @@ pub(crate) fn build_git_ls_remote_args(
     let mut args = git_repo_prefix(location, sync_user);
     args.push("ls-remote".into());
     args.push("--heads".into());
+    args.push("--upload-pack=git-upload-pack".into());
+    args.push("--".into());
     args.push(remote.into());
     args.push(remote_ref.into());
     args
@@ -248,6 +257,8 @@ pub(crate) async fn check_remote_tip_matches_head(
     sync_user: Option<&SyncUserSpec>,
     stage: &StageReporter,
 ) -> Result<LsRemoteCheck, String> {
+    validate_git_operand("remote", remote)?;
+    validate_git_operand("remote ref", remote_ref)?;
     let args = build_git_ls_remote_args(location, remote, remote_ref, sync_user);
     let envs = repo_git_envs(location);
     let out = run_git_with_retry(

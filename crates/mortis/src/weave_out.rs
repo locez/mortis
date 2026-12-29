@@ -3,9 +3,7 @@
 //! with 250ms ticker and compact Q4 milestone scrollback, verbose/non-TTY full
 //! lines, NDJSON event stream on stdout) and the unified End-of-Run Summary.
 
-use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -833,7 +831,10 @@ fn format_failure(item: &ExecItemReport, style: Style) -> String {
         let start = lines.len().saturating_sub(LOG_TAIL_LINES);
         lines[start..].iter().map(|s| (*s).to_owned()).collect()
     } else if let Some(path) = &item.log_path {
-        read_log_tail(path, LOG_TAIL_LINES).unwrap_or_default()
+        mortis_exec::portage_runner::read_log_tail(path, LOG_TAIL_LINES)
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
     } else {
         Vec::new()
     };
@@ -865,16 +866,6 @@ fn split_embedded_tail(msg: &str) -> (&str, Option<Vec<&str>>) {
     } else {
         (head, Some(tail_lines))
     }
-}
-
-fn read_log_tail(path: &Path, max_lines: usize) -> Option<Vec<String>> {
-    let text = fs::read_to_string(path).ok()?;
-    let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let start = lines.len().saturating_sub(max_lines);
-    Some(lines[start..].to_vec())
 }
 
 #[cfg(test)]

@@ -375,6 +375,19 @@ impl LiveState {
                 {
                     self.merging = None;
                 }
+                if self.building.remove(item.cpv.as_str()).is_some()
+                    && let Some((_, remaining)) = &mut self.barrier
+                {
+                    *remaining = self.building.len();
+                }
+                if self
+                    .barrier
+                    .as_ref()
+                    .is_some_and(|(c, _)| c == item.cpv.as_str())
+                {
+                    self.barrier = None;
+                }
+                self.active_files.retain(|_, f| f.cpv != item.cpv);
                 self.outcomes.insert(item.cpv.clone(), item.outcome);
                 true
             }

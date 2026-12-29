@@ -60,10 +60,12 @@ pub(crate) fn print_protected_stderr(
 }
 
 /// Matches standalone `--deselect` target specs (exact raw string, qualified
-/// `DepAtom`, or unambiguous bare package name) against `@world` (`selected`).
+/// `DepAtom`, unambiguous bare package name, or `@set` in `world_sets`) against
+/// `@world` (`selected_packages` + `world_sets`).
 /// Returns `(deduped_matched_raw_atoms, warnings)` or an ambiguity error.
 pub(crate) fn match_deselect_targets(
     selected: &[String],
+    selected_sets: &[String],
     targets: &[String],
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let mut matched = Vec::new();
@@ -75,6 +77,22 @@ pub(crate) fn match_deselect_targets(
         .collect();
 
     for target in targets {
+        let trimmed = target.trim();
+        if let Some(set_name) = trimmed.strip_prefix('@') {
+            if !set_name.is_empty()
+                && selected_sets
+                    .iter()
+                    .any(|s| s.trim().trim_start_matches('@') == set_name)
+            {
+                let canonical = format!("@{set_name}");
+                if seen.insert(canonical.clone()) {
+                    matched.push(canonical);
+                }
+            } else {
+                warnings.push(format!("target '{target}' is not in @world_sets"));
+            }
+            continue;
+        }
         let mut hits: Vec<&str> = Vec::new();
         for raw in selected {
             if raw == target {
@@ -215,9 +233,17 @@ pub(crate) fn deselect_world_file(
     let mut seen_removed = HashSet::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if !trimmed.is_empty() && targets.contains(trimmed) {
-            if seen_removed.insert(trimmed.to_owned()) {
-                removed.push(trimmed.to_owned());
+        let matched_set_bare = !trimmed.is_empty()
+            && !trimmed.starts_with('@')
+            && targets.iter().any(|t| t.strip_prefix('@') == Some(trimmed));
+        if !trimmed.is_empty() && (targets.contains(trimmed) || matched_set_bare) {
+            let canonical = if matched_set_bare {
+                format!("@{trimmed}")
+            } else {
+                trimmed.to_owned()
+            };
+            if seen_removed.insert(canonical.clone()) {
+                removed.push(canonical);
             }
         } else {
             kept.push(line);
@@ -618,10 +644,13 @@ mod tests {
 
         let (matched, warns) = match_deselect_targets(
             &world,
+            &["my-tools".into()],
             &[
                 "magpie-bin".into(),
                 "dev-build/autoconf:2.72".into(),
                 "=app-portage/mortis-bin-0.2.1".into(),
+                "@my-tools".into(),
+                "@missing-set".into(),
                 "app-misc/absent".into(),
             ],
         )
@@ -632,11 +661,18 @@ mod tests {
                 "dev-util/magpie-bin",
                 "dev-build/autoconf:2.72",
                 "app-portage/mortis-bin::locez",
+                "@my-tools",
             ]
         );
-        assert_eq!(warns, ["target 'app-misc/absent' is not in @world"]);
+        assert_eq!(
+            warns,
+            [
+                "target '@missing-set' is not in @world_sets",
+                "target 'app-misc/absent' is not in @world",
+            ]
+        );
 
-        let err = match_deselect_targets(&world, &["foo".into()]).unwrap_err();
+        let err = match_deselect_targets(&world, &[], &["foo".into()]).unwrap_err();
         assert!(
             err.contains("ambiguous") && err.contains("app-misc/foo"),
             "{err}"

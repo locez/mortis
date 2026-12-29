@@ -766,3 +766,48 @@ fn deps_any_of_overflow_and_why_all_cap_30_with_installed_first() {
     let doc = parse_single_json(&why_json.stdout);
     assert_eq!(doc["dependents"].as_array().unwrap().len(), 35);
 }
+
+#[test]
+fn o17_deps_inherits_with_bdeps_from_emerge_default_opts_and_honors_cli_override() {
+    let fx = CliFixture::with_portage("deps", "o17-bdeps");
+    write_repo_pkg(&fx.repo_dir, &RepoPkgSpec::new("dev-build", "cmake-3.30"));
+    write_repo_pkg(
+        &fx.repo_dir,
+        &RepoPkgSpec {
+            bdepend: "dev-build/cmake",
+            ..RepoPkgSpec::new("app-misc", "app-1.0")
+        },
+    );
+
+    // Without EMERGE_DEFAULT_OPTS, BDEPEND is excluded by default.
+    let plain = fx.run_rooted("deps", &["--json", "app-misc/app"], &[]);
+    assert!(plain.status.success());
+    let plain_doc = parse_single_json(&plain.stdout);
+    assert_eq!(plain_doc["root"]["children"].as_array().unwrap().len(), 0);
+
+    // EMERGE_DEFAULT_OPTS="--with-bdeps=y" enables BDEPEND traversal.
+    let inherited = fx.run_rooted(
+        "deps",
+        &["--json", "app-misc/app"],
+        &[("EMERGE_DEFAULT_OPTS", "--with-bdeps=y")],
+    );
+    assert!(inherited.status.success());
+    let inh_doc = parse_single_json(&inherited.stdout);
+    let inh_deps = inh_doc["root"]["children"].as_array().unwrap();
+    assert_eq!(inh_deps.len(), 1, "{inh_doc}");
+    assert_eq!(inh_deps[0]["cpn"], "dev-build/cmake");
+
+    // Explicit CLI `--with-bdeps=n` overrides EMERGE_DEFAULT_OPTS.
+    let overridden = fx.run_rooted(
+        "deps",
+        &["--json", "--with-bdeps=n", "app-misc/app"],
+        &[("EMERGE_DEFAULT_OPTS", "--with-bdeps=y")],
+    );
+    assert!(overridden.status.success());
+    let ov_doc = parse_single_json(&overridden.stdout);
+    assert_eq!(
+        ov_doc["root"]["children"].as_array().unwrap().len(),
+        0,
+        "{ov_doc}"
+    );
+}

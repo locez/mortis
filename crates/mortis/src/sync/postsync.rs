@@ -3,11 +3,15 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use mortis_store::config::RepoConfig;
+use mortis_store::hooks::{
+    HookSecurityError, is_effective_root, verify_root_safe_dir, verify_root_safe_target,
+};
 
 use super::proc::{DEFAULT_HOOK_TIMEOUT, SyncCtx};
 
@@ -25,29 +29,81 @@ pub(crate) struct PostSyncOutcome {
 ///
 /// Non-recursive; skips dotfiles (`.foo`), backup files ending in `~`,
 /// subdirectories (and broken symlinks), and non-executable files
-/// (`mode & 0o111 == 0`).
+/// (`mode & 0o111 == 0`). When running as effective root, validates `dir` and
+/// every candidate script fail-closed via `verify_root_safe_dir` /
+/// `verify_root_safe_target` without symlink-following `fs::metadata`.
 pub(crate) fn discover_executable_scripts(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let rd = fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    discover_executable_scripts_with(dir, is_effective_root())
+}
+
+pub(super) fn discover_executable_scripts_with(
+    dir: &Path,
+    enforce_root_safety: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let dir_lmeta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("inspecting {}: {e}", dir.display())),
+    };
+    let scan_dir = if enforce_root_safety {
+        if !dir_lmeta.file_type().is_symlink() && !dir_lmeta.is_dir() {
+            return Ok(Vec::new());
+        }
+        verify_root_safe_dir(dir)
+            .map_err(|e| format!("unsafe postsync directory {}: {e}", dir.display()))?
+    } else {
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        dir.to_path_buf()
+    };
+
+    let rd = fs::read_dir(&scan_dir).map_err(|e| format!("reading {}: {e}", scan_dir.display()))?;
 
     let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
     for item in rd {
-        let entry = item.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        let entry = item.map_err(|e| format!("reading {}: {e}", scan_dir.display()))?;
         let fname = entry.file_name();
         let bytes = fname.as_bytes();
         if bytes.starts_with(b".") || bytes.ends_with(b"~") {
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
-            continue;
+        if enforce_root_safety {
+            let Ok(lmeta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !lmeta.file_type().is_symlink() && lmeta.is_dir() {
+                continue;
+            }
+            let resolved = match verify_root_safe_target(&path) {
+                Ok(p) => p,
+                Err(HookSecurityError::NotARegularFile { .. }) => continue,
+                Err(HookSecurityError::Io { source, .. })
+                    if source.kind() == ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!("unsafe postsync script {}: {e}", path.display()));
+                }
+            };
+            let Ok(rmeta) = fs::symlink_metadata(&resolved) else {
+                continue;
+            };
+            if !rmeta.is_file() || (rmeta.permissions().mode() & 0o111) == 0 {
+                continue;
+            }
+            entries.push((bytes.to_vec(), resolved));
+        } else {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+                continue;
+            }
+            entries.push((bytes.to_vec(), path));
         }
-        entries.push((bytes.to_vec(), path));
     }
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));

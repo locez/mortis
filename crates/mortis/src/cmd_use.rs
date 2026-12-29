@@ -205,6 +205,10 @@ fn eval_global_use_status(
 
     let mut forced = BTreeSet::new();
     let mut masked = BTreeSet::new();
+    for rr in &config.repo_rules {
+        apply_simple_modifier(&mut forced, &rr.use_force);
+        apply_simple_modifier(&mut masked, &rr.use_mask);
+    }
     for node in &config.profiles {
         apply_simple_modifier(&mut forced, &node.use_force);
         apply_simple_modifier(&mut masked, &node.use_mask);
@@ -566,7 +570,7 @@ mod tests {
         let mut vars = BTreeMap::new();
         vars.insert("USE_EXPAND".into(), "VIDEO_CARDS".into());
 
-        let config = PortageConfig {
+        let mut config = PortageConfig {
             profiles: vec![profile],
             make_conf,
             env_overrides,
@@ -640,6 +644,40 @@ mod tests {
         );
         assert_eq!(
             eval_global_use_status(&config, "debug", None),
+            GlobalUseStatus {
+                state: GlobalUseState::NotSet,
+                source: None,
+            }
+        );
+
+        // O-17: repository-level profiles/use.mask and profiles/use.force apply
+        // before profile nodes and can be overridden by profile negations.
+        config
+            .repo_rules
+            .push(mortis_store::config::RepoProfileRules {
+                use_mask: vec!["repo_masked".into(), "unmasked_by_profile".into()],
+                use_force: vec!["repo_forced".into()],
+                ..Default::default()
+            });
+        config.profiles[0]
+            .use_mask
+            .push("-unmasked_by_profile".into());
+        assert_eq!(
+            eval_global_use_status(&config, "repo_masked", None),
+            GlobalUseStatus {
+                state: GlobalUseState::Masked,
+                source: Some("profile use.mask"),
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "repo_forced", None),
+            GlobalUseStatus {
+                state: GlobalUseState::Forced,
+                source: Some("profile use.force"),
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "unmasked_by_profile", None),
             GlobalUseStatus {
                 state: GlobalUseState::NotSet,
                 source: None,

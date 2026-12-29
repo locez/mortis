@@ -899,9 +899,10 @@ fn cli_keep_going_override_takes_precedence_over_saved_myopts() {
     assert_eq!(out.status.code(), Some(1));
     assert!(!rf.has_vdb("dev-libs", "zzz-ok-1.0"));
     let db = rf.read_mtimedb().unwrap();
-    assert!(
-        db["resume"]["myopts"].get("--keep-going").is_none(),
-        "explicit --keep-going=n must clear saved --keep-going: {}",
+    assert_eq!(
+        db["resume"]["myopts"].get("--keep-going"),
+        Some(&json!("n")),
+        "explicit --keep-going=n must persist \"n\" so EMERGE_DEFAULT_OPTS cannot re-enable it: {}",
         db["resume"]["myopts"]
     );
     assert_eq!(
@@ -1129,5 +1130,80 @@ fn resume_mtimedb_populates_and_prunes_binpkgs_metadata_with_build_id_pinning() 
     assert!(
         db_solo.get("resume_backup").is_none(),
         "1-entry prior resume must NOT rotate into resume_backup: {db_solo}"
+    );
+}
+
+#[test]
+fn o05_resume_filters_cross_root_and_prioritizes_saved_myopts_over_default_opts() {
+    let mut rf = ResumeFixture::new("o05-root-myopts");
+    rf.add_binpkg(BinpkgSpec {
+        cat: "app-misc",
+        pf: "aaa-fail-1.0",
+        rdepend: "",
+        iuse: "",
+        use_enabled: "",
+        corrupt: true,
+    });
+    rf.add_binpkg(BinpkgSpec {
+        cat: "dev-libs",
+        pf: "zzz-ok-1.0",
+        rdepend: "",
+        iuse: "",
+        use_enabled: "",
+        corrupt: false,
+    });
+    rf.add_binpkg(BinpkgSpec {
+        cat: "app-misc",
+        pf: "other-root-1.0",
+        rdepend: "",
+        iuse: "",
+        use_enabled: "",
+        corrupt: false,
+    });
+    let eroot = rf.eroot_str();
+    rf.write_mtimedb(&json!({
+        "info": {},
+        "ldpath": {},
+        "starttime": 0,
+        "updates": {},
+        "version": "3.0.83",
+        "resume": {
+            "favorites": ["app-misc/aaa-fail", "dev-libs/zzz-ok"],
+            "mergelist": [
+                ["binary", "/", "app-misc/other-root-1.0", "merge"],
+                ["binary", eroot, "app-misc/aaa-fail-1.0", "merge"],
+                ["binary", eroot, "dev-libs/zzz-ok-1.0", "merge"]
+            ],
+            "myopts": {"--keep-going": "n", "--usepkgonly": true}
+        }
+    }));
+
+    // Even with EMERGE_DEFAULT_OPTS="--keep-going=y", saved `"--keep-going": "n"`
+    // wins (so `zzz-ok-1.0` is NOT merged after `aaa-fail-1.0` fails), and the
+    // cross-root `"/"` entry (from a mixed Portage BROOT/ROOT wave) is NOT
+    // merged into `eroot`.
+    let root = rf.fx.root_str();
+    let out = rf.fx.run(
+        &["--config-root", root, "--root", root, "--resume", "-j1"],
+        &[("EMERGE_DEFAULT_OPTS", "--keep-going=y")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!rf.has_vdb("app-misc", "other-root-1.0"));
+    assert!(!rf.has_vdb("dev-libs", "zzz-ok-1.0"));
+
+    // Persisted `myopts` retains `"--keep-going": "n"` across repeated `--resume`,
+    // and the foreign-root entry is never rewritten into `eroot`.
+    let db = rf.read_mtimedb().expect("mtimedb written");
+    assert_eq!(
+        db["resume"]["myopts"].get("--keep-going"),
+        Some(&json!("n")),
+        "saved false --keep-going must survive repeated --resume: {}",
+        db["resume"]["myopts"]
+    );
+    let ml = db["resume"]["mergelist"].as_array().unwrap();
+    assert!(
+        !ml.iter()
+            .any(|e| e[1] == eroot && e[2] == "app-misc/other-root-1.0"),
+        "foreign-root entry must never be retargeted to eroot: {ml:?}"
     );
 }

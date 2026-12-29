@@ -778,3 +778,49 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
     let pass2 = replay_weave_defaults(&b_cli, &cfg_with("--backtrack 50"), false);
     assert!(!pass2.request.verbose_conflicts && pass2.backtrack == Some(30));
 }
+
+#[test]
+fn d14_and_o17_default_opts_cover_solver_modes_and_deps_with_bdeps() {
+    let cfg = cfg_with("--changed-deps=y --complete-graph=y --selective=n --with-bdeps=y");
+
+    let w = replay_weave_defaults(&base_weave(), &cfg, false);
+    assert!(w.request.changed_deps);
+    assert_eq!(w.request.complete_graph, Some(true));
+    assert_eq!(w.request.selective, Some(false));
+    assert_eq!(w.request.with_bdeps, Some(true));
+
+    // Explicit CLI overrides take precedence over EMERGE_DEFAULT_OPTS.
+    let mut w_cli = base_weave();
+    w_cli.request.changed_deps = false;
+    w_cli.explicit.changed_deps = true;
+    w_cli.request.complete_graph = Some(false);
+    w_cli.explicit.complete_graph = true;
+    w_cli.request.selective = Some(true);
+    w_cli.explicit.selective = true;
+    let w2 = replay_weave_defaults(&w_cli, &cfg, false);
+    assert!(!w2.request.changed_deps);
+    assert_eq!(w2.request.complete_graph, Some(false));
+    assert_eq!(w2.request.selective, Some(true));
+
+    // O-17: `mortis deps` inherits `--with-bdeps=y` from EMERGE_DEFAULT_OPTS
+    // unless explicitly overridden on the CLI.
+    let mut with_bdeps = false;
+    let mut verbosity = Verbosity::Normal;
+    let mut color = ColorChoice::Auto;
+    apply_deps_defaults(
+        &cfg,
+        &mut with_bdeps,
+        &mut verbosity,
+        &mut color,
+        &ExplicitFlags::default(),
+    );
+    assert!(with_bdeps);
+
+    let mut overridden = false;
+    let explicit = ExplicitFlags {
+        with_bdeps: true,
+        ..ExplicitFlags::default()
+    };
+    apply_deps_defaults(&cfg, &mut overridden, &mut verbosity, &mut color, &explicit);
+    assert!(!overridden);
+}

@@ -2,9 +2,10 @@
 //! runner with cold-start recovery, `upgrade --sync`, `pre-resolve`,
 //! `--autounmask-write` / `config-writer`, and `post-weave` hook integration.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use mortis_exec::mtimedb::MtimeDb;
 use mortis_exec::{
@@ -28,9 +29,9 @@ use crate::output::ColorChoice;
 use crate::resume::{ResumeTracker, clear_active_resume_locked, warn_mtimedb};
 use crate::spinner::Spinner;
 use crate::startup::{
-    ColdStartOutcome, WritableStartupArgs, canonicalize_hook_targets, cold_start_writable,
-    emit_signal_notice, empty_exec_report, finish_post_hook_result, glob_match,
-    register_term_signals, solver_config, wait_term_signal,
+    ColdStartOutcome, SignalHub, WritableStartupArgs, canonicalize_hook_targets,
+    cold_start_writable, emit_signal_notice, emit_signal_wait_notice, empty_exec_report,
+    finish_post_hook_result, glob_match, signal_hub, solver_config, term_signal_exit_code,
 };
 use crate::sync::{DEFAULT_SYNC_JOBS, SyncOptions, run_sync_for_upgrade};
 use crate::weave_dash::DashMode;
@@ -240,14 +241,35 @@ pub(crate) fn execute_resolved_weave(
         resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
     }
     if plan.actions.is_empty() {
-        if !args.exec.dry_run && matches!(resume_ctx, WeaveResumeContext::Resumed(_)) {
-            let eroot = data.config.eroot();
-            if let Err(err) = clear_active_resume_locked(&eroot) {
-                warn_mtimedb(&format!("failed to clear mtimedb: {err}"), args.color);
+        let mut world_outcome = mortis_merge::finalize::WorldUpdateOutcome::default();
+        if !args.exec.dry_run {
+            if matches!(resume_ctx, WeaveResumeContext::Resumed(_)) {
+                let eroot = data.config.eroot();
+                if let Err(err) = clear_active_resume_locked(&eroot) {
+                    warn_mtimedb(&format!("failed to clear mtimedb: {err}"), args.color);
+                }
+            }
+            if !args.exec.oneshot {
+                let target_source: &[String] = match &resume_ctx {
+                    WeaveResumeContext::Fresh => &args.request.targets,
+                    WeaveResumeContext::Resumed(resumed) => &resumed.favorites,
+                };
+                let to_record = empty_plan_world_records(&data, target_source);
+                if !to_record.is_empty() {
+                    world_outcome = mortis_merge::finalize::update_world_locked_in_root(
+                        &data.config.root,
+                        &data.config.eroot(),
+                        &to_record,
+                        &[],
+                    )
+                    .map_err(|e| format!("world update: {e}"))?;
+                }
             }
         }
         if args.output != Output::Human {
-            let report = empty_exec_report(args.exec.dry_run);
+            let mut report = empty_exec_report(args.exec.dry_run);
+            report.recorded_world = world_outcome.recorded_world;
+            report.world_notices = world_outcome.world_notices;
             weave_out::finish(
                 args.output,
                 &report,
@@ -255,8 +277,17 @@ pub(crate) fn execute_resolved_weave(
                 args.verbosity,
                 args.color,
             )?;
-        } else if !args.ask {
-            resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
+        } else {
+            if !args.ask {
+                resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
+            }
+            if !world_outcome.world_notices.is_empty() {
+                let style = output::Style::for_stdout(args.color);
+                let mut out = io::stdout().lock();
+                for notice in &world_outcome.world_notices {
+                    let _ = writeln!(out, "{} {notice}", style.paint("32;1", ">>>"));
+                }
+            }
         }
         return Ok(0);
     }
@@ -404,6 +435,33 @@ fn run_scheduler_inner(
     color: ColorChoice,
     caps: &Capabilities,
 ) -> Result<(u8, ExecReport), String> {
+    run_scheduler_with_hub(
+        signal_hub(),
+        data,
+        plan,
+        exec,
+        output,
+        invoked_as,
+        verbosity,
+        tree,
+        color,
+        caps,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scheduler_with_hub(
+    hub: &Arc<SignalHub>,
+    data: &SolverData,
+    plan: &ResolvePlan,
+    exec: ExecOptions,
+    output: Output,
+    invoked_as: CommandKind,
+    verbosity: Verbosity,
+    tree: bool,
+    color: ColorChoice,
+    caps: &Capabilities,
+) -> Result<(u8, ExecReport), String> {
     let dashboard = caps.optional::<weave_out::LiveDashboard>().cloned();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -419,19 +477,27 @@ fn run_scheduler_inner(
             .as_ref()
             .map(weave_out::LiveDashboard::start_ticker)
     };
+    let received_sig: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
     let report = runtime
         .block_on(async {
-            let sigs = register_term_signals();
+            let sigs = hub.register(None);
             let c = Arc::clone(&cancel);
             let d = dashboard.clone();
+            let first_sig = Arc::clone(&received_sig);
             let sig_task = tokio::spawn(async move {
-                let sig = wait_term_signal(sigs).await;
-                if !c.swap(true, Ordering::SeqCst) {
-                    emit_signal_notice(&d, invoked_as, color, sig);
+                loop {
+                    let sig = sigs.next_signal().await;
+                    if !c.swap(true, Ordering::SeqCst) {
+                        *first_sig.lock().unwrap_or_else(|e| e.into_inner()) = Some(sig);
+                        emit_signal_notice(&d, invoked_as, color, sig);
+                    } else {
+                        emit_signal_wait_notice(&d, invoked_as, color, sig);
+                    }
                 }
             });
             let res = scheduler.run(data, plan, caps).await;
             sig_task.abort();
+            let _ = sig_task.await;
             res
         })
         .map_err(|e| e.to_string());
@@ -445,19 +511,170 @@ fn run_scheduler_inner(
     } else {
         weave_out::finish(output, &report, invoked_as, verbosity, color)?;
     }
-    let code = if report.is_success() { 0 } else { 1 };
+    let caught_sig = *received_sig.lock().unwrap_or_else(|e| e.into_inner());
+    let code = if report.aborted {
+        caught_sig.map_or(1, term_signal_exit_code)
+    } else if report.is_success() {
+        0
+    } else {
+        1
+    };
     Ok((code, report))
 }
 
-/// Canonicalizes explicit non-set CLI targets against `data` so bare targets
-/// (`ripgrep`, `python:3.13`, `mortis-bin::locez`) record canonical `cat/pkg`
-/// entries in `@world`, excluding unslotted `@system` packages without explicit
-/// `:slot` or `::repo` qualifiers (matching Portage `_emerge/create_world_atom.py`).
+/// Built-in Portage sets with `world_candidate = False` (never recorded into
+/// `/var/lib/portage/world_sets`), matching `mortis_exec::scheduler::tasks`.
+const NON_WORLD_CANDIDATE_SETS: &[&str] = &[
+    "changed-deps",
+    "changed-subslot",
+    "deprecated-live-rebuild",
+    "downgrade",
+    "golang-rebuild",
+    "installed",
+    "live-rebuild",
+    "module-rebuild",
+    "preserved-rebuild",
+    "profile",
+    "rebuilt-binaries",
+    "rust-rebuild",
+    "security",
+    "selected",
+    "selected-packages",
+    "selected-sets",
+    "smart-live-rebuild",
+    "system",
+    "unavailable",
+    "world",
+    "x11-module-rebuild",
+];
+
+fn is_world_candidate_set(target: &str) -> bool {
+    let Some(name) = target.strip_prefix('@') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.chars().any(char::is_whitespace)
+        && !NON_WORLD_CANDIDATE_SETS.contains(&name)
+}
+
+/// Canonicalizes explicit CLI targets against `data` so bare targets
+/// (`ripgrep`, `python:3.13`, `mortis-bin::locez`) and custom `@sets` pass
+/// through to `Scheduler` (which filters built-in non-world-candidate sets),
+/// excluding unslotted `@system` packages without explicit `:slot` or `::repo`
+/// qualifiers (matching Portage `_emerge/create_world_atom.py`).
 fn explicit_world_targets(data: &SolverData, targets: &[String]) -> Vec<String> {
     canonicalize_hook_targets(data, targets)
         .into_iter()
-        .filter(|t| !t.starts_with('@') && !is_excluded_system_world_target(data, t))
+        .filter(|t| !is_excluded_system_world_target(data, t))
         .collect()
+}
+
+/// Computes `@world` and `@world_sets` entries to record on an empty
+/// non-oneshot, non-pretend weave plan (e.g. `--noreplace` on an already
+/// installed package, or an already-satisfied `@custom-set`).
+fn empty_plan_world_records(data: &SolverData, targets: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for target in explicit_world_targets(data, targets) {
+        if target.starts_with('@') {
+            if is_world_candidate_set(&target) && seen.insert(target.clone()) {
+                out.push(target);
+            }
+            continue;
+        }
+        if let Some(atom) = matching_installed_world_atom(data, &target)
+            && seen.insert(atom.clone())
+        {
+            out.push(atom);
+        }
+    }
+    out
+}
+
+fn matching_installed_world_atom(data: &SolverData, target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    let (op, rest) = split_atom_op(trimmed);
+    if matches!(op, "!" | "!!") {
+        return None;
+    }
+    let rest = rest.split('[').next().unwrap_or(rest);
+    let (rest, req_repo) = match rest.split_once("::") {
+        Some((h, r)) if !r.is_empty() => (h, Some(r)),
+        _ => (rest, None),
+    };
+    let (head, req_slot) = match rest.split_once(':') {
+        Some((h, s)) => {
+            let base = s
+                .trim_end_matches(['=', '*'])
+                .split('/')
+                .next()
+                .unwrap_or("");
+            (h, (!base.is_empty()).then_some(base))
+        }
+        None => (rest, None),
+    };
+    let (cat, tail) = head.split_once('/')?;
+    if cat.is_empty() || tail.is_empty() || tail.contains('/') {
+        return None;
+    }
+    let (pn, req_ver, ver_glob) = if op.is_empty() {
+        (tail, None, false)
+    } else {
+        let glob = op == "=" && tail.ends_with('*');
+        let stripped = if glob {
+            tail.trim_end_matches('*')
+        } else {
+            tail
+        };
+        let (name, ver) = split_pf(stripped)?;
+        (name, Some(ver), glob)
+    };
+    let cpn = format!("{cat}/{pn}").parse().ok()?;
+    let matched = data.vdb.get(&cpn).any(|pkg| {
+        if let Some(r) = req_repo
+            && pkg.repo != r
+        {
+            return false;
+        }
+        if let Some(s) = req_slot
+            && pkg.slot.slot != s
+        {
+            return false;
+        }
+        if let Some(want_ver) = req_ver {
+            let have = pkg.cpv.version.as_str();
+            if ver_glob {
+                return have.starts_with(want_ver);
+            }
+            let cmp = crate::completions::cmp_pms_version(have, want_ver);
+            let ok = match op {
+                "=" => have == want_ver,
+                "~" => strip_rev(have) == strip_rev(want_ver),
+                ">=" => cmp.is_ge(),
+                "<=" => cmp.is_le(),
+                ">" => cmp.is_gt(),
+                "<" => cmp.is_lt(),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    });
+    if !matched {
+        return None;
+    }
+    Some(match req_slot {
+        Some(slot) => format!("{cat}/{pn}:{slot}"),
+        None => format!("{cat}/{pn}"),
+    })
+}
+
+fn strip_rev(v: &str) -> &str {
+    v.rsplit_once("-r")
+        .filter(|(_, r)| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(v, |(b, _)| b)
 }
 
 fn is_excluded_system_world_target(data: &SolverData, target: &str) -> bool {
@@ -553,157 +770,5 @@ fn slots_indicate_slotted<'a>(slots: impl Iterator<Item = &'a str>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use mortis_store::cache::{RepoIndex, RepoPkg};
-    use mortis_store::packages::BinpkgIndex;
-    use mortis_store::vdb::{VdbIndex, VdbPkg};
-
-    use super::*;
-
-    fn cpn_from_cpv_str(cpv: &str) -> String {
-        let (cat, pf) = cpv.split_once('/').unwrap();
-        let (pn, _) = split_pf(pf).unwrap();
-        format!("{cat}/{pn}")
-    }
-
-    fn repo_pkg(cpv: &str, slot: &str, repo: &str) -> RepoPkg {
-        RepoPkg {
-            cpn: cpn_from_cpv_str(cpv).parse().unwrap(),
-            cpv: cpv.parse().unwrap(),
-            repo: repo.to_owned(),
-            eapi: "8".to_owned(),
-            slot: slot.parse().unwrap(),
-            keywords: Vec::new(),
-            iuse: Vec::new(),
-            depend: String::new(),
-            rdepend: String::new(),
-            bdepend: String::new(),
-            idepend: String::new(),
-            pdepend: String::new(),
-            src_uri: String::new(),
-            license: String::new(),
-            description: String::new(),
-            homepage: String::new(),
-            required_use: String::new(),
-            restrict: String::new(),
-            properties: String::new(),
-            defined_phases: Vec::new(),
-        }
-    }
-
-    fn vdb_pkg(cpv: &str, slot: &str, repo: &str) -> VdbPkg {
-        VdbPkg {
-            cpn: cpn_from_cpv_str(cpv).parse().unwrap(),
-            cpv: cpv.parse().unwrap(),
-            slot: slot.parse().unwrap(),
-            eapi: "8".to_owned(),
-            repo: repo.to_owned(),
-            depend: String::new(),
-            rdepend: String::new(),
-            bdepend: String::new(),
-            idepend: String::new(),
-            pdepend: String::new(),
-            license: String::new(),
-            description: String::new(),
-            homepage: String::new(),
-            keywords: Vec::new(),
-            use_enabled: Default::default(),
-            iuse: Vec::new(),
-            iuse_effective: None,
-            counter: 0,
-            build_time: 0,
-            build_id: None,
-            binpkg_md5: None,
-            size: 0,
-            defined_phases: Vec::new(),
-            restrict: String::new(),
-            properties: String::new(),
-        }
-    }
-
-    fn sample_solver_data() -> SolverData {
-        let mut config = PortageConfig::default();
-        config.sets.system = vec![
-            "sys-apps/coreutils".to_owned(),
-            ">=sys-libs/ncurses-6.0".to_owned(),
-            "sys-devel/gcc".to_owned(),
-            "sys-devel/llvm".to_owned(),
-            "sys-apps/multislot-tool".to_owned(),
-            "virtual/libc".to_owned(),
-        ];
-
-        let repos = RepoIndex::from_packages(vec![
-            repo_pkg("sys-apps/coreutils-9.5", "0", "gentoo"),
-            repo_pkg("sys-libs/ncurses-6.5", "0/6", "gentoo"),
-            repo_pkg("sys-devel/gcc-14.2.0", "14", "gentoo"),
-            repo_pkg("sys-devel/gcc-15.1.0", "15", "gentoo"),
-            repo_pkg("sys-devel/llvm-19.1.0", "19", "gentoo"),
-            repo_pkg("sys-apps/multislot-tool-1.0", "0", "gentoo"),
-            repo_pkg("virtual/libc-1-r1", "0", "gentoo"),
-            repo_pkg("app-misc/ripgrep-14.1.1", "0", "gentoo"),
-        ]);
-        let vdb =
-            VdbIndex::from_packages(vec![vdb_pkg("sys-apps/multislot-tool-1.0", "1", "gentoo")]);
-
-        SolverData {
-            config,
-            repos,
-            vdb,
-            binpkgs: BinpkgIndex::default(),
-        }
-    }
-
-    #[test]
-    fn explicit_world_targets_excludes_unslotted_system_and_keeps_exceptions() {
-        let data = sample_solver_data();
-
-        // Unslotted @system packages (plain, bare, versioned, and subslot 0/6) -> excluded.
-        assert!(
-            explicit_world_targets(
-                &data,
-                &[
-                    "sys-apps/coreutils".into(),
-                    "coreutils".into(),
-                    "=sys-apps/coreutils-9.5".into(),
-                    "sys-libs/ncurses".into(),
-                    "@world".into(),
-                ]
-            )
-            .is_empty()
-        );
-
-        // Slotted @system packages (multiple slots OR single non-"0" slot OR VDB multislot) -> kept.
-        assert_eq!(
-            explicit_world_targets(
-                &data,
-                &[
-                    "sys-devel/gcc".into(),
-                    "sys-devel/llvm".into(),
-                    "sys-apps/multislot-tool".into(),
-                ]
-            ),
-            vec!["sys-devel/gcc", "sys-devel/llvm", "sys-apps/multislot-tool"]
-        );
-
-        // ::repo-pinned, :slot-pinned, virtual/* @system, and non-@system packages -> kept.
-        assert_eq!(
-            explicit_world_targets(
-                &data,
-                &[
-                    "sys-apps/coreutils::gentoo".into(),
-                    "sys-apps/coreutils:0".into(),
-                    "virtual/libc".into(),
-                    "app-misc/ripgrep".into(),
-                    "ripgrep".into(),
-                ]
-            ),
-            vec![
-                "sys-apps/coreutils::gentoo",
-                "sys-apps/coreutils:0",
-                "virtual/libc",
-                "app-misc/ripgrep",
-                "app-misc/ripgrep",
-            ]
-        );
-    }
-}
+#[path = "cmd_weave_tests.rs"]
+mod tests;

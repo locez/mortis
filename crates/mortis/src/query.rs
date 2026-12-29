@@ -40,6 +40,7 @@ use crate::args::{SearchArgs, SearchScope, Verbosity};
 use crate::default_opts;
 use crate::output::Style;
 use crate::spinner::Spinner;
+use crate::startup::join_loader;
 use crate::wiring::load_portage_config;
 use card::{
     SearchHit, SlotUpgrade, best_visible_or_first, build_pkg_card, extract_atom_cpn, format_search,
@@ -105,11 +106,11 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
         });
         let hb = s.spawn(|| load_binpkgs(&config));
         let repos = hr
-            .map(|h| h.join().unwrap().map_err(|e| format!("repos: {e}")))
+            .map(|h| join_loader(h, "repo")?.map_err(|e| format!("repos: {e}")))
             .transpose()?
             .unwrap_or_default();
-        let vdb = hv.join().unwrap().map_err(|e| format!("vdb: {e}"))?;
-        let binpkgs = hb.join().unwrap().map_err(|e| format!("binpkgs: {e}"))?;
+        let vdb = join_loader(hv, "vdb")?.map_err(|e| format!("vdb: {e}"))?;
+        let binpkgs = join_loader(hb, "binpkg")?.map_err(|e| format!("binpkgs: {e}"))?;
         Ok((repos, vdb, binpkgs))
     })?;
     if args.upgradable
@@ -670,7 +671,7 @@ fn hydrate_detailed_cards(
         return Ok(());
     }
     let matched_cpns: HashSet<_> = hits.iter().filter_map(|h| h.cpn.parse().ok()).collect();
-    let (hydrated_repos, loaded_vdb) = std::thread::scope(|s| {
+    let (hydrated_repos, loaded_vdb) = std::thread::scope(|s| -> Result<_, String> {
         let hr =
             (!already_full_repos).then(|| s.spawn(|| load_repos_for_cpns(config, &matched_cpns)));
         let hv = s.spawn(|| -> HashMap<String, Vec<VdbPkg>> {
@@ -692,11 +693,11 @@ fn hydrate_detailed_cards(
                 .collect()
         });
         let r = hr
-            .map(|h| h.join().unwrap().map_err(|e| format!("repos: {e}")))
-            .transpose();
-        (r, hv.join().unwrap())
-    });
-    let hydrated_repos = hydrated_repos?;
+            .map(|h| join_loader(h, "repo")?.map_err(|e| format!("repos: {e}")))
+            .transpose()?;
+        let loaded = join_loader(hv, "vdb")?;
+        Ok((r, loaded))
+    })?;
     let repos_ref = hydrated_repos.as_ref().unwrap_or(existing_repos);
     let eval = UseEvaluator::new(config);
 

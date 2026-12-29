@@ -118,17 +118,34 @@ impl PreFilters {
     }
 
     fn merge_into(self, req: &mut ResolveRequest, explicit: &mut ExplicitFlags) {
-        fn prepend(dst: &mut Vec<String>, mut pre: Vec<String>) {
+        fn prepend(dst: &mut Vec<String>, mut pre: Vec<String>, flag: &mut bool) {
             if !pre.is_empty() {
+                *flag = true;
                 pre.extend(std::mem::take(dst));
                 *dst = pre;
             }
         }
-        prepend(&mut req.exclude, self.exclude);
-        prepend(&mut req.usepkg_exclude, self.usepkg_exclude);
-        prepend(&mut req.usepkg_include, self.usepkg_include);
-        prepend(&mut req.getbinpkg_exclude, self.getbinpkg_exclude);
-        prepend(&mut req.getbinpkg_include, self.getbinpkg_include);
+        prepend(&mut req.exclude, self.exclude, &mut explicit.exclude);
+        prepend(
+            &mut req.usepkg_exclude,
+            self.usepkg_exclude,
+            &mut explicit.usepkg_exclude,
+        );
+        prepend(
+            &mut req.usepkg_include,
+            self.usepkg_include,
+            &mut explicit.usepkg_include,
+        );
+        prepend(
+            &mut req.getbinpkg_exclude,
+            self.getbinpkg_exclude,
+            &mut explicit.getbinpkg_exclude,
+        );
+        prepend(
+            &mut req.getbinpkg_include,
+            self.getbinpkg_include,
+            &mut explicit.getbinpkg_include,
+        );
         if !explicit.usepkg_exclude_live && self.usepkg_exclude_live.is_some() {
             req.usepkg_exclude_live = self.usepkg_exclude_live;
             explicit.usepkg_exclude_live = true;
@@ -339,6 +356,16 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                     if r.explicit.jobs {
                         args.jobs = r.exec.jobs;
                     }
+                    if let Some(per_host) = r.fetch_per_host {
+                        args.per_host = per_host;
+                    }
+                    if let Some(distdir) = r.fetch_distdir {
+                        args.distdir = Some(distdir);
+                    }
+                    if let Some(pkgdir) = r.fetch_pkgdir {
+                        args.pkgdir = Some(pkgdir);
+                    }
+                    args.emit_plan |= r.fetch_emit_plan;
                     if r.explicit.verbosity {
                         args.verbosity = r.verbosity;
                     }
@@ -356,9 +383,15 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                         backtrack: r.backtrack,
                     }
                 }
-                SolverParse::Help(_) | SolverParse::Version => {
-                    return Err("unexpected --help/--version in native fetch arguments".into());
+                SolverParse::Help(c) => {
+                    let color = if c != ColorChoice::Auto {
+                        c
+                    } else {
+                        args.color
+                    };
+                    return Ok(Command::Help(Some(HelpTopic::Fetch), color));
                 }
+                SolverParse::Version => return Ok(Command::Version),
             }
         }
     };
