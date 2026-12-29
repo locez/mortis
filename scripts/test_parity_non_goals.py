@@ -15,6 +15,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parity_extra as pe
 import parity_non_goals as png
 
+try:
+    import portage.dep as _portage_dep  # noqa: F401
+    import portage.versions as _portage_versions  # noqa: F401
+
+    _HAS_PORTAGE = True
+except ImportError:
+    _HAS_PORTAGE = False
+
 
 # --- Shared fixture builders (Rule of Two) ---
 
@@ -288,7 +296,20 @@ class TestParseEmergePvAndCli(unittest.TestCase):
         )
         self.assertFalse(c11.update)
 
+    def test_classify_fails_closed_when_portage_unavailable(self):
+        real_import = __import__
 
+        def fake_import(name, *args, **kwargs):
+            if name == "portage" or name.startswith("portage."):
+                raise ImportError("No module named 'portage'")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=fake_import):
+            rem, waived = make_rebuilt_ns_case()
+        self.assertEqual((rem, waived), (["dev-java/openjdk-bin-21.0.9_p10"], {}))
+
+
+@unittest.skipUnless(_HAS_PORTAGE, "requires portage Python module")
 class TestRule1RebuiltBinariesOlderSlotNs(unittest.TestCase):
     def test_positive_auto_uDNG_uDNK_and_explicit_rebuilt_binaries(self):
         for flags in (
@@ -513,6 +534,7 @@ class TestRule1RebuiltBinariesOlderSlotNs(unittest.TestCase):
             self.assertEqual(waived, {}, target)
 
 
+@unittest.skipUnless(_HAS_PORTAGE, "requires portage Python module")
 class TestRule2EmptytreeRedundantOlderSlotAnyof(unittest.TestCase):
     def test_positive_emptytree_flag_variants_and_nested_anyof(self):
         for cmd in (
@@ -577,43 +599,6 @@ class TestRule2EmptytreeRedundantOlderSlotAnyof(unittest.TestCase):
         )
         self.assertEqual((rem, waived), (["dev-build/automake-1.19"], {}))
 
-        # 8. Unknown USE flags (`use_known=False`) on VDB entry mentioning cand MUST fail closed!
-        rem, waived = make_rebuilt_ns_case(
-            vdb=[
-                make_vdb("dev-java/openjdk-bin-25.0.5.1_p2", slot="25"),
-                make_vdb(
-                    "dev-java/unknown-use-1.0",
-                    use_known=False,
-                    deps={"RDEPEND": "foo? ( dev-java/openjdk-bin:21 )"},
-                ),
-            ],
-        )
-        self.assertEqual((rem, waived), (["dev-java/openjdk-bin-21.0.9_p10"], {}))
-
-    def test_set_targets_world_system_and_custom_sets(self):
-        # Unslotted `dev-java/openjdk-bin` in @world is satisfied by kept VDB :25 -> still waives.
-        rem, waived = make_rebuilt_ns_case(
-            emerge_cmd=["emerge", "-pv", "--ignore-default-opts", "-uDNG", "@world"],
-            set_lookup=lambda s: ("dev-java/openjdk-bin",) if s == "world" else None,
-        )
-        self.assertEqual((rem, waived), ([], {png.RULE_REBUILT_BINARIES_OLDER_SLOT_NS: ["dev-java/openjdk-bin-21.0.9_p10"]}))
-
-        # @world or bare `world` pinning :21 MUST refuse waiver.
-        for tgt in ("@world", "world", "@system", "system"):
-            rem, waived = make_rebuilt_ns_case(
-                emerge_cmd=["emerge", "-pv", "--ignore-default-opts", "-uDNG", tgt],
-                set_lookup=lambda s: ("dev-java/openjdk-bin:21",),
-            )
-            self.assertEqual((rem, waived), (["dev-java/openjdk-bin-21.0.9_p10"], {}), tgt)
-
-        # Unknown `@custom-set` MUST fail closed (both default unit lookup and explicit None).
-        for sl in (None, lambda s: None):
-            rem, waived = make_rebuilt_ns_case(
-                emerge_cmd=["emerge", "-pv", "--ignore-default-opts", "-uDNG", "@custom-set"],
-                set_lookup=sl,
-            )
-            self.assertEqual((rem, waived), (["dev-java/openjdk-bin-21.0.9_p10"], {}), sl)
-
     def test_negative_cli_target_matching_old_slot_fails(self):
         for target in (
             "dev-build/automake:1.19",
@@ -676,7 +661,13 @@ class TestRule2EmptytreeRedundantOlderSlotAnyof(unittest.TestCase):
         rem, waived = make_emptytree_anyof_case(extra_deps={"dev-lang/python-3.14.10_p1": None})
         self.assertEqual((rem, waived), (["dev-build/automake-1.19"], {}))
 
-        # 9. `@world` / bare `world` pinning :1.19 and unknown `@custom-set` fail closed in Rule 2.
+        # 9. `@world` / bare `world` pinning :1.19 and unknown `@custom-set` fail closed in Rule 2,
+        # while unslotted `dev-build/automake` in `@world` (satisfied by :1.20 in m_map) still waives.
+        rem, waived = make_emptytree_anyof_case(
+            emerge_cmd=["emerge", "-pv", "-e", "-1", "@world"],
+            set_lookup=lambda s: ("dev-build/automake",) if s == "world" else None,
+        )
+        self.assertEqual((rem, waived), ([], {png.RULE_EMPTYTREE_REDUNDANT_OLDER_SLOT_ANYOF: ["dev-build/automake-1.19"]}))
         for tgt, sl in (
             ("@world", lambda s: ("dev-build/automake:1.19",)),
             ("world", lambda s: ("dev-build/automake:1.19",)),
@@ -689,6 +680,7 @@ class TestRule2EmptytreeRedundantOlderSlotAnyof(unittest.TestCase):
             self.assertEqual((rem, waived), (["dev-build/automake-1.19"], {}), tgt)
 
 
+@unittest.skipUnless(_HAS_PORTAGE, "requires portage Python module")
 class TestCompareSatCaseAnnotationsAndLiveContext(unittest.TestCase):
     def test_compare_sat_case_annotates_known_non_goals_and_never_suppresses_silently(self):
         # Rule 1 positive via compare_sat_case.

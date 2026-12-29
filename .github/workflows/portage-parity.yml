@@ -206,6 +206,9 @@ jobs:
             cfg13_portage_hydrator_handles_repo_override_via_portage_repositories \
             -- --exact --nocapture
 
+      - name: Run Python script unit tests (with Portage)
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
       - name: Probe Portage version & drift
         id: portage-probe
         run: |
