@@ -516,3 +516,176 @@ fn verbose_conflicts_expands_cli_output_and_backtrack_notice_respects_quiet_colo
         String::from_utf8_lossy(&bad.stderr)
     );
 }
+
+#[test]
+fn deselect_confines_symlinks_inside_root_and_protects_host_files() {
+    use std::os::unix::fs::symlink;
+
+    let fx = CliFixture::with_portage("hardening", "deselect-jail");
+    let host_dir = fx.dir.with_file_name(format!(
+        "{}-host-outside",
+        fx.dir.file_name().unwrap().to_string_lossy()
+    ));
+    let _ = fs::remove_dir_all(&host_dir);
+    fs::create_dir_all(&host_dir).unwrap();
+
+    let host_world = host_dir.join("world");
+    let host_sets = host_dir.join("world_sets");
+    fs::write(&host_world, "app-misc/escape\napp-misc/stay\n").unwrap();
+    fs::write(&host_sets, "@escape-set\n").unwrap();
+
+    let var_portage = fx.dir.join("var/lib/portage");
+    symlink(&host_world, var_portage.join("world")).unwrap();
+    symlink(&host_sets, var_portage.join("world_sets")).unwrap();
+
+    let esc = fx.run_rooted("--deselect", &["app-misc/escape"], &[]);
+    assert_eq!(
+        esc.status.code(),
+        Some(1),
+        "expected confined failure on escaping symlink; stdout={} stderr={}",
+        String::from_utf8_lossy(&esc.stdout),
+        String::from_utf8_lossy(&esc.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&host_world).unwrap(),
+        "app-misc/escape\napp-misc/stay\n",
+        "host file outside ROOT must remain untouched"
+    );
+
+    let esc_set = fx.run_rooted("--deselect", &["@escape-set"], &[]);
+    assert_eq!(esc_set.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(&host_sets).unwrap(),
+        "@escape-set\n",
+        "host world_sets outside ROOT must remain untouched"
+    );
+
+    // Symlink pointing to a file INSIDE ROOT works end-to-end.
+    fs::remove_file(var_portage.join("world")).unwrap();
+    let dots = fx.dir.join("etc/dots");
+    fs::create_dir_all(&dots).unwrap();
+    let inner_world = dots.join("world");
+    fs::write(
+        &inner_world,
+        "# kept comment\napp-misc/drop\napp-misc/keep\n",
+    )
+    .unwrap();
+    symlink("../../../etc/dots/world", var_portage.join("world")).unwrap();
+    let ok = fx.run_rooted("--deselect", &["--json", "app-misc/drop"], &[]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let doc = parse_single_json(&ok.stdout);
+    assert_eq!(doc["deselected"], serde_json::json!(["app-misc/drop"]));
+    assert_eq!(
+        fs::read_to_string(&inner_world).unwrap(),
+        "# kept comment\napp-misc/keep\n"
+    );
+
+    let _ = fs::remove_dir_all(&host_dir);
+}
+
+#[test]
+fn empty_plan_ask_fail_fast_custom_set_post_weave_and_json_purity() {
+    let fx = CliFixture::with_portage("hardening", "empty-plan-c03");
+    fx.add_pkg("app-misc", "done-1.0", "amd64", "MIT", "", "");
+    write_vdb_pkg(&fx.dir, "app-misc", "done-1.0");
+    let sets_dir = fx.dir.join("etc/portage/sets");
+    fs::create_dir_all(&sets_dir).unwrap();
+    fs::write(sets_dir.join("mytools"), "app-misc/done\n").unwrap();
+
+    // 1. `-an` on non-TTY fails fast BEFORE mutating `@world`.
+    let an_fail = fx.run_rooted("weave", &["-an", "app-misc/done"], &[]);
+    assert_eq!(an_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&an_fail.stderr).contains("interactive terminal"),
+        "stderr={}",
+        String::from_utf8_lossy(&an_fail.stderr)
+    );
+    assert!(!fx.dir.join("var/lib/portage/world").exists());
+
+    // 2. `--resume -a` empty plan on non-TTY fails fast BEFORE clearing `mtimedb["resume"]`.
+    let norm = MtimeDb::normalize_root_str(&fx.dir);
+    let mut db = MtimeDb::default();
+    db.begin_resume(ResumeList {
+        mergelist: vec![ResumeEntry {
+            pkg_type: ResumePkgType::Ebuild,
+            root: norm,
+            cpv: "app-misc/done-1.0".into(),
+            action: "merge".into(),
+        }],
+        favorites: vec!["@world".into()],
+        myopts: BTreeMap::new(),
+        binpkgs: None,
+    });
+    db.save(&fx.dir).unwrap();
+    let res_fail = fx.run_rooted("weave", &["--resume", "-a", "--exclude=app-misc/done"], &[]);
+    assert_eq!(res_fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&res_fail.stderr).contains("interactive terminal"),
+        "stderr={}",
+        String::from_utf8_lossy(&res_fail.stderr)
+    );
+    assert!(
+        MtimeDb::load(&fx.dir).unwrap().resume.is_some(),
+        "--resume -a non-TTY fail-fast must keep mtimedb['resume'] intact"
+    );
+
+    // 3. Live `-n --json` with `@mytools` and an aborting `post-weave` hook:
+    //    - records `@mytools` into `world_sets`
+    //    - invokes `post-weave` with `recorded_world: ["@mytools"]`
+    //    - emits strictly ONE valid ExecReport JSON doc on stdout (zero second error doc)
+    //    - exits 1 due to `on_error = abort`
+    let hook_seen = fx.dir.join("hook_seen.json");
+    let abort_hook = fx.write_script(
+        "hooks/post_abort.py",
+        &format!(
+            "#!/usr/bin/env python3\nimport json, sys\nreq = json.loads(sys.stdin.read())\n\
+             open({:?}, 'w').write(json.dumps(req))\n\
+             print(json.dumps({{'ok': False, 'message': 'post-weave abort check'}}))\n",
+            hook_seen.display().to_string()
+        ),
+    );
+    fx.write_hook_conf(
+        "10-post.conf",
+        &format!(
+            "[hook]\nname = post-abort\nevents = post-weave\non_error = abort\ncommand = {}\n",
+            abort_hook.display()
+        ),
+    );
+
+    let json_run = fx.run_rooted("weave", &["-n", "--json", "@mytools"], &[]);
+    assert_eq!(
+        json_run.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&json_run.stdout),
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+    let doc = parse_single_json(&json_run.stdout);
+    assert_eq!(doc["recorded_world"], serde_json::json!(["@mytools"]));
+    let req: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&hook_seen).unwrap()).unwrap();
+    assert_eq!(req["event"], "post-weave");
+    assert_eq!(req["recorded_world"], serde_json::json!(["@mytools"]));
+    assert_eq!(req["merged"], serde_json::json!([]));
+
+    // 4. Under `--ndjson`, `finish` is emitted first followed by `hook_error`.
+    let ndjson_run = fx.run_rooted("weave", &["-n", "--ndjson", "app-misc/done"], &[]);
+    assert_eq!(ndjson_run.status.code(), Some(1));
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&ndjson_run.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON line"))
+        .collect();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["event"], "report");
+    assert_eq!(
+        events[0]["report"]["recorded_world"],
+        serde_json::json!(["app-misc/done"])
+    );
+    assert_eq!(events[1]["event"], "hook_error");
+    assert_eq!(events[1]["hook"], "post-abort");
+}

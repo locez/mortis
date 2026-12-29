@@ -88,7 +88,12 @@ pub(crate) fn resolve_in_root_rel(
 
 /// Resolves `path` strictly inside `root` when `path` is under `root` (or
 /// relative). Absolute paths outside `root` fail closed with `PermissionDenied`.
-pub(crate) fn resolve_in_root_path(
+///
+/// Intermediate symlinks (and the final component when `follow_final` is `true`)
+/// are expanded iteratively while confining absolute targets and `..` clamping
+/// strictly inside `root`, failing closed with `ELOOP` if symlink hops exceed
+/// the kernel symlink limit.
+pub fn resolve_in_root_path(
     root: &Path,
     path: &Path,
     follow_final: bool,

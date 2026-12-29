@@ -637,30 +637,50 @@ fn e3_03_hook_env_hygiene_scrubs_shell_and_root_vars_and_aligns_roots() {
         "PORTAGE_CONFIGROOT misaligned: {stdout}"
     );
 
-    // 2. When effective_root == true, dynamic linker and interpreter preload
-    //    vars are also scrubbed cleanly while preserving PATH/HOME.
+    // 2. When effective_root == true, all `LD_*` dynamic-linker keys plus
+    //    glibc and interpreter preload/injection vars are scrubbed cleanly
+    //    while preserving unrelated env vars (`PATH`/`HOME`/custom).
     let root_vars = [
         "LD_PRELOAD",
         "LD_AUDIT",
         "LD_LIBRARY_PATH",
+        "LD_ORIGIN_PATH",
+        "LD_DEBUG_OUTPUT",
+        "LD_DYNAMIC_WEAK",
+        "LD_PROFILE_OUTPUT",
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+        "PYTHONBREAKPOINT",
         "PERL5OPT",
         "PERL5LIB",
+        "PERLLIB",
+        "PERL5DB",
         "RUBYOPT",
+        "RUBYLIB",
         "NODE_OPTIONS",
+        "GCONV_PATH",
+        "LOCPATH",
+        "NLSPATH",
+        "MALLOC_TRACE",
     ];
     let mut root_cmd = Command::new("/bin/sh");
-    let script = root_vars
-        .iter()
-        .map(|v| format!("printf '%s\\n' \"${{{v}:-<unset>}}\""))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let script = format!(
+        "{}; printf '%s\\n' \"${{MORTIS_TEST_KEEP:-<unset>}}\"",
+        root_vars
+            .iter()
+            .map(|v| format!("printf '%s\\n' \"${{{v}:-<unset>}}\""))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
     root_cmd.args(["-c", &script]);
     for v in root_vars {
         root_cmd.env(v, "poisoned");
     }
+    root_cmd.env("BASH_FUNC_evil%%", "() { echo pwn; }");
+    root_cmd.env("MORTIS_TEST_KEEP", "preserved");
     sanitize_hook_cmd_env(&mut root_cmd, &ctx, true);
     let root_out = root_cmd.output().unwrap();
     assert!(root_out.status.success());
@@ -668,10 +688,31 @@ fn e3_03_hook_env_hygiene_scrubs_shell_and_root_vars_and_aligns_roots() {
         .unwrap()
         .lines()
         .collect();
+    assert_eq!(lines.len(), root_vars.len() + 1, "stdout={lines:?}");
     for (var, val) in root_vars.iter().zip(lines.iter()) {
         assert_eq!(
             *val, "<unset>",
             "sanitize_hook_cmd_env(root=true) failed to scrub {var}"
         );
     }
+    assert_eq!(lines[root_vars.len()], "preserved");
+
+    // 3. When effective_root == false, BASH_FUNC_* is still scrubbed while
+    //    unprivileged LD_* / PYTHONUSERBASE are left intact.
+    let mut nonroot_cmd = Command::new("/bin/sh");
+    nonroot_cmd
+        .args([
+            "-c",
+            "printf '%s|%s|' \"${LD_ORIGIN_PATH:-<unset>}\" \"${PYTHONUSERBASE:-<unset>}\"; env | grep -c '^BASH_FUNC_' || true",
+        ])
+        .env("LD_ORIGIN_PATH", "/custom/lib")
+        .env("PYTHONUSERBASE", "/custom/py")
+        .env("BASH_FUNC_evil%%", "() { echo pwn; }");
+    sanitize_hook_cmd_env(&mut nonroot_cmd, &ctx, false);
+    let nonroot_out = nonroot_cmd.output().unwrap();
+    assert!(nonroot_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&nonroot_out.stdout).trim(),
+        "/custom/lib|/custom/py|0"
+    );
 }

@@ -609,3 +609,193 @@ fn run_scheduler_promotes_failed_cpv_on_finalize_wave_err_and_unregisters_signal
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn empty_plan_prompts_before_world_or_resume_mutation_and_runs_post_weave() {
+    use mortis_exec::mtimedb::{ResumeEntry, ResumeList, ResumePkgType};
+    use mortis_plan::{HookEvent, HookOnError};
+    use mortis_store::hooks::HookManifest;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("mortis-empty-plan-c03-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("var/lib/portage")).unwrap();
+
+    let mut data = sample_solver_data();
+    data.config.root = dir.clone();
+    data.config.config_root = dir.clone();
+    data.vdb = VdbIndex::from_packages(vec![vdb_pkg("app-misc/ripgrep-14.1.1", "0", "gentoo")]);
+
+    let empty_plan = ResolvePlan {
+        schema_version: SCHEMA_VERSION,
+        status: ResolveStatus::Resolved,
+        actions: Vec::new(),
+        nomerge_nodes: Vec::new(),
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+        conflict: None,
+        stats: ResolveStats::default(),
+        skipped_updates: Vec::new(),
+        rebuild_causes: Vec::new(),
+        use_expand: Vec::new(),
+        use_expand_hidden: Vec::new(),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
+    };
+    let parse_weave = |argv: &[&str]| match crate::args::parse(argv.iter().map(Into::into)).unwrap()
+    {
+        crate::args::Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    let ctx = HookContext::new("weave", &dir, &dir);
+    let no_hooks = HookDiscovery::default();
+
+    // 1. Declining `-an` on an already-installed package leaves `@world` untouched.
+    let args_an = parse_weave(&["weave", "-an", "--color=never", "app-misc/ripgrep"]);
+    let mut saw_question = String::new();
+    let code = execute_empty_plan(
+        &data,
+        &empty_plan,
+        &args_an,
+        &no_hooks,
+        &ctx,
+        &WeaveResumeContext::Fresh,
+        |q| {
+            saw_question = q.to_owned();
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(saw_question.contains("@world"), "{saw_question}");
+    assert!(!dir.join("var/lib/portage/world").exists());
+
+    // 2. Confirming `-an` with `@my-tools` records both `@world` + `@world_sets`
+    //    and invokes `post-weave` hooks with populated `recorded_world`.
+    let hook_log = dir.join("post_weave.json");
+    let hook_script = dir.join("post_weave.py");
+    std::fs::write(
+        &hook_script,
+        r#"#!/usr/bin/env python3
+import json, sys
+req = json.loads(sys.stdin.read())
+with open(sys.argv[1], "w") as f:
+    json.dump(req, f)
+print(json.dumps({"ok": True}))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let discovery = HookDiscovery {
+        hooks: vec![HookManifest {
+            path: dir.join("etc/mortis/hooks.d/10-post.conf"),
+            name: "record-check".into(),
+            events: vec![HookEvent::PostWeave],
+            command: vec![
+                hook_script.display().to_string(),
+                hook_log.display().to_string(),
+            ],
+            watch: Vec::new(),
+            stamp: None,
+            timeout: 10,
+            on_error: Some(HookOnError::Abort),
+        }],
+        warnings: Vec::new(),
+    };
+
+    let args_both = parse_weave(&[
+        "weave",
+        "-an",
+        "--color=never",
+        "app-misc/ripgrep",
+        "@my-tools",
+    ]);
+    let code2 = execute_empty_plan(
+        &data,
+        &empty_plan,
+        &args_both,
+        &discovery,
+        &ctx,
+        &WeaveResumeContext::Fresh,
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(code2, 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("var/lib/portage/world")).unwrap(),
+        "app-misc/ripgrep\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("var/lib/portage/world_sets")).unwrap(),
+        "@my-tools\n"
+    );
+    let logged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hook_log).unwrap()).unwrap();
+    assert_eq!(logged["event"], "post-weave");
+    assert_eq!(
+        logged["recorded_world"],
+        serde_json::json!(["app-misc/ripgrep", "@my-tools"])
+    );
+    assert_eq!(logged["merged"], serde_json::json!([]));
+
+    // 3. `--resume -a` empty plan prompts BEFORE clearing `mtimedb["resume"]`.
+    let norm = MtimeDb::normalize_root_str(&dir);
+    let mut db = MtimeDb::default();
+    db.begin_resume(ResumeList {
+        mergelist: vec![ResumeEntry {
+            pkg_type: ResumePkgType::Ebuild,
+            root: norm,
+            cpv: "app-misc/ripgrep-14.1.1".into(),
+            action: "merge".into(),
+        }],
+        favorites: vec!["@world".into()],
+        myopts: BTreeMap::new(),
+        binpkgs: None,
+    });
+    db.save(&dir).unwrap();
+    let resumed_ctx = WeaveResumeContext::Resumed(Box::new(ResumedContext {
+        db,
+        favorites: vec!["@world".into()],
+        original_myopts: BTreeMap::new(),
+        preserved_binpkgs: None,
+    }));
+    let args_resume = parse_weave(&["weave", "--resume", "-a", "--color=never"]);
+    let mut resume_q = String::new();
+    let code3 = execute_empty_plan(
+        &data,
+        &empty_plan,
+        &args_resume,
+        &no_hooks,
+        &ctx,
+        &resumed_ctx,
+        |q| {
+            resume_q = q.to_owned();
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(code3, 0);
+    assert!(resume_q.contains("Clear saved resume list?"), "{resume_q}");
+    assert!(
+        MtimeDb::load(&dir).unwrap().resume.is_some(),
+        "declining --resume -a must keep mtimedb['resume'] intact"
+    );
+
+    let code4 = execute_empty_plan(
+        &data,
+        &empty_plan,
+        &args_resume,
+        &no_hooks,
+        &ctx,
+        &resumed_ctx,
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(code4, 0);
+    assert!(
+        MtimeDb::load(&dir).unwrap().resume.is_none(),
+        "confirming --resume -a must clear mtimedb['resume']"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

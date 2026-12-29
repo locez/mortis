@@ -7,6 +7,7 @@ merge parity checks inside temporary merged-usr roots under /tmp (never touches 
 
 import argparse, concurrent.futures, hashlib, http.server, io, json, os, re, shutil, stat, struct, subprocess, sys
 import tarfile, tempfile, threading, time, urllib.error, urllib.request
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -849,17 +850,32 @@ def snapshot_tree(root: Path, check_ownership: bool, eprefix: str = "", check_xa
     return entries, sorted(sorted(v) for v in inodes.values() if len(v) > 1)
 
 
-def parse_contents_norm(path: Path):
-    items = set()
-    for line in path.read_text(errors="replace").splitlines():
-        if line.startswith(("dir ", "fif ")):
-            items.add((line[:3], line[4:]))
+def parse_contents_norm(path: Path) -> Counter:
+    items: Counter = Counter()
+    for lineno, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+        if not line:
+            continue
+        if line.startswith(("dir ", "fif ", "dev ")):
+            target = line[4:]
+            if not target:
+                raise ValueError(f"{path}:{lineno}: empty path in {line[:3]!r} CONTENTS line")
+            items[(line[:3], target)] += 1
         elif line.startswith("obj "):
             parts = line[4:].rsplit(" ", 2)
-            items.add(("obj", parts[0], parts[1]))
+            if len(parts) != 3 or not parts[0] or not parts[1]:
+                raise ValueError(f"{path}:{lineno}: malformed obj CONTENTS line: {line!r}")
+            items[("obj", parts[0], parts[1])] += 1
         elif line.startswith("sym "):
-            left, right = line[4:].split(" -> ", 1)
-            items.add(("sym", left, right.rsplit(" ", 1)[0]))
+            body = line[4:]
+            if " -> " not in body:
+                raise ValueError(f"{path}:{lineno}: malformed sym CONTENTS line: {line!r}")
+            left, right = body.split(" -> ", 1)
+            rparts = right.rsplit(" ", 1)
+            if len(rparts) != 2 or not left or not rparts[0]:
+                raise ValueError(f"{path}:{lineno}: malformed sym CONTENTS line: {line!r}")
+            items[("sym", left, rparts[0])] += 1
+        else:
+            raise ValueError(f"{path}:{lineno}: unknown CONTENTS line: {line!r}")
     return items
 
 
@@ -905,8 +921,14 @@ def diff_roots(
         diffs.append(f"VDB pkg set mismatch: ref={sorted(vdb_ref)} nat={sorted(vdb_nat)}")
     for cpv in sorted(set(vdb_ref) & set(vdb_nat)):
         dr, dn = vdb_ref[cpv], vdb_nat[cpv]
-        if parse_contents_norm(dr / "CONTENTS") != parse_contents_norm(dn / "CONTENTS"):
-            diffs.append(f"VDB {cpv} CONTENTS mismatch")
+        try:
+            ref_contents = parse_contents_norm(dr / "CONTENTS")
+            nat_contents = parse_contents_norm(dn / "CONTENTS")
+        except ValueError as exc:
+            diffs.append(f"VDB {cpv} invalid CONTENTS: {exc}")
+        else:
+            if ref_contents != nat_contents:
+                diffs.append(f"VDB {cpv} CONTENTS mismatch")
         for key in (*VDB_CHECK_KEYS, *extra_vdb_keys):
             if key in ignore_vdb_keys:
                 continue
@@ -955,6 +977,7 @@ def _run_core_merge_suite(
     no_real_binpkgs: bool = False,
     binhost_cache: Path | None = None,
     jobs: int = 1,
+    allow_skips: bool = False,
 ) -> list[str]:
     print(f"=== Suite 2: Live Native Merge Parity (binhost={'disabled' if no_real_binpkgs else binhost}) ===")
     is_root = os.geteuid() == 0
@@ -1060,6 +1083,12 @@ def _run_core_merge_suite(
                 repack_real_gpkg(downloaded_libffi, dest, "dev-libs", name, codec)
                 pkg_entries.append(({"CPV": f"dev-libs/{name}", "SLOT": "0", "BUILD_ID": "1", "DEFINED_PHASES": "-"}, rel, dest))
                 wave1_atoms.append(f"=dev-libs/{name}")
+        elif allow_skips:
+            print("  [SKIP] real-GPKG codec repack (zst/xz_bcj/bz2/gz): dev-libs/libffi missing from binhost")
+        else:
+            msg = "[Suite2-codec-repack] dev-libs/libffi missing from binhost (pass --allow-skips to allow)"
+            print(f"  [FAIL] {msg}")
+            return [msg]
 
     pkg_entries.extend(build_synthetic_parity_gpkgs(pkgdir))
     write_packages_index(pkgdir, pkg_entries)
@@ -1149,6 +1178,7 @@ def run_merge_suite(
     no_real_binpkgs: bool = False,
     binhost_cache: Path | None = None,
     jobs: int = 1,
+    allow_skips: bool = False,
 ) -> list[str]:
     profile_target = Path("/var/db/repos/gentoo/profiles/default/linux/amd64/23.0")
     if not profile_target.is_dir():
@@ -1174,6 +1204,7 @@ def run_merge_suite(
         lambda: _run_core_merge_suite(
             mortis_bin, binhost, workdir, profile_target, extra_profile_repos,
             no_real_binpkgs=no_real_binpkgs, binhost_cache=binhost_cache, jobs=jobs,
+            allow_skips=allow_skips,
         ),
         lambda: run_depclean_live_transaction(mortis_bin, workdir),
         lambda: run_mtimedb_resume_parity(mortis_bin, workdir, locs),
@@ -1302,6 +1333,11 @@ def main(argv: list[str] | None = None):
     ap.add_argument("--strict-overlays", action="store_true", help="fail on uncached overlay ebuilds")
     ap.add_argument("--no-real-binpkgs", action="store_true", help="skip downloading Gentoo binhost GPKGs")
     ap.add_argument(
+        "--allow-skips",
+        action="store_true",
+        help="allow skipping checks when optional host tools or binhost packages are unavailable",
+    )
+    ap.add_argument(
         "--unroot",
         choices=("auto", "always", "never"),
         default="auto",
@@ -1384,7 +1420,7 @@ def main(argv: list[str] | None = None):
         strict_overlays=args.strict_overlays, unroot_root=unroot_root,
         clean_workdir=owned_tmp and not args.keep, subsuite=subsuite,
         extra_repo_locs=extra_repo_locs, probe=unroot_probe,
-        binhost_cache=binhost_cache, jobs=args.jobs,
+        binhost_cache=binhost_cache, jobs=args.jobs, allow_skips=args.allow_skips,
     )
     failures = []
     try:
@@ -1404,7 +1440,7 @@ def main(argv: list[str] | None = None):
             tree_jobs = max(1, args.jobs - 1)
             mid_tasks = [
                 lambda: run_overlays_config_suite(mortis_bin, workdir, jobs=ov_jobs),
-                lambda: run_sync_parity_suite(mortis_bin, workdir),
+                lambda: run_sync_parity_suite(mortis_bin, workdir, allow_skips=args.allow_skips),
                 lambda: run_tree_parity_suite(mortis_bin, workdir, jobs=tree_jobs),
             ]
             for res in run_parallel_buffered(mid_tasks, min(args.jobs, len(mid_tasks))):
@@ -1413,7 +1449,7 @@ def main(argv: list[str] | None = None):
             if args.suite in ("overlays-config", "all"):
                 failures.extend(run_overlays_config_suite(mortis_bin, workdir, jobs=args.jobs))
             if args.suite in ("sync", "all"):
-                failures.extend(run_sync_parity_suite(mortis_bin, workdir))
+                failures.extend(run_sync_parity_suite(mortis_bin, workdir, allow_skips=args.allow_skips))
             if args.suite in ("tree", "all"):
                 failures.extend(run_tree_parity_suite(mortis_bin, workdir, jobs=args.jobs))
         if args.suite in ("merge", "all"):
@@ -1435,7 +1471,7 @@ def main(argv: list[str] | None = None):
                 failures.extend(
                     run_merge_suite(
                         mortis_bin, args.binhost, workdir, args.no_real_binpkgs,
-                        binhost_cache=binhost_cache, jobs=args.jobs,
+                        binhost_cache=binhost_cache, jobs=args.jobs, allow_skips=args.allow_skips,
                     )
                 )
         if args.suite == "binhost-merge":
@@ -1460,7 +1496,10 @@ def main(argv: list[str] | None = None):
                 "write_packages_index": write_packages_index,
             }
             failures.extend(
-                run_binhost_merge_suite(mortis_bin, args.binhost, workdir, binhost_cache, bh_helpers, jobs=args.jobs)
+                run_binhost_merge_suite(
+                    mortis_bin, args.binhost, workdir, binhost_cache, bh_helpers,
+                    jobs=args.jobs, allow_skips=args.allow_skips,
+                )
             )
         if args.suite == "depclean":
             failures.extend(run_depclean_sat_parity(mortis_bin, jobs=args.jobs))

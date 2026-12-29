@@ -118,6 +118,9 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
             #[cfg(test)]
             ignore_host_env: false,
         })?;
+        if code == 1 && a.output != Output::Human {
+            return Err("repository sync failed".to_owned());
+        }
         Ok((code != 0).then_some(code))
     })? {
         ColdStartOutcome::Ready(ready) => (ready.config, ready.args, ready.discovery, ready.ctx),
@@ -243,55 +246,15 @@ pub(crate) fn execute_resolved_weave(
         resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
     }
     if plan.actions.is_empty() {
-        let mut world_outcome = mortis_merge::finalize::WorldUpdateOutcome::default();
-        if !args.exec.dry_run {
-            if matches!(resume_ctx, WeaveResumeContext::Resumed(_)) {
-                let eroot = data.config.eroot();
-                if let Err(err) = clear_active_resume_locked(&eroot) {
-                    warn_mtimedb(&format!("failed to clear mtimedb: {err}"), args.color);
-                }
-            }
-            if !args.exec.oneshot {
-                let target_source: &[String] = match &resume_ctx {
-                    WeaveResumeContext::Fresh => &args.request.targets,
-                    WeaveResumeContext::Resumed(resumed) => &resumed.favorites,
-                };
-                let to_record = empty_plan_world_records(&data, target_source);
-                if !to_record.is_empty() {
-                    world_outcome = mortis_merge::finalize::update_world_locked_in_root(
-                        &data.config.root,
-                        &data.config.eroot(),
-                        &to_record,
-                        &[],
-                    )
-                    .map_err(|e| format!("world update: {e}"))?;
-                }
-            }
-        }
-        if args.output != Output::Human {
-            let mut report = empty_exec_report(args.exec.dry_run);
-            report.recorded_world = world_outcome.recorded_world;
-            report.world_notices = world_outcome.world_notices;
-            weave_out::finish(
-                args.output,
-                &report,
-                args.invoked_as,
-                args.verbosity,
-                args.color,
-            )?;
-        } else {
-            if !args.ask {
-                resolve_out::render(&plan, false, args.verbosity, args.tree, args.color)?;
-            }
-            if !world_outcome.world_notices.is_empty() {
-                let style = output::Style::for_stdout(args.color);
-                let mut out = io::stdout().lock();
-                for notice in &world_outcome.world_notices {
-                    let _ = writeln!(out, "{} {notice}", style.paint("32;1", ">>>"));
-                }
-            }
-        }
-        return Ok(0);
+        return execute_empty_plan(
+            &data,
+            &plan,
+            &args,
+            &discovery,
+            &hook_ctx,
+            &resume_ctx,
+            |q| prompt::confirm(q, args.color),
+        );
     }
     if args.ask
         && !prompt::confirm_plan(
@@ -377,6 +340,106 @@ pub(crate) fn execute_resolved_weave(
         args.output,
         base_exit,
     ))
+}
+
+fn execute_empty_plan(
+    data: &SolverData,
+    plan: &ResolvePlan,
+    args: &WeaveArgs,
+    discovery: &HookDiscovery,
+    hook_ctx: &HookContext,
+    resume_ctx: &WeaveResumeContext,
+    confirm_fn: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<u8, String> {
+    let is_resumed = matches!(resume_ctx, WeaveResumeContext::Resumed(_));
+    let target_source: &[String] = match resume_ctx {
+        WeaveResumeContext::Fresh => &args.request.targets,
+        WeaveResumeContext::Resumed(resumed) => &resumed.favorites,
+    };
+    let to_record = if !args.exec.dry_run && !args.exec.oneshot {
+        empty_plan_world_records(data, target_source)
+    } else {
+        Vec::new()
+    };
+
+    if args.ask && !args.exec.dry_run && (!to_record.is_empty() || is_resumed) {
+        if args.output == Output::Human && !to_record.is_empty() {
+            let style = output::Style::for_stdout(args.color);
+            let _ = writeln!(
+                io::stdout().lock(),
+                "{} {} {}",
+                style.paint("32;1", ">>>"),
+                style.paint("1", "Would record in @world:"),
+                style.paint("36", &to_record.join(" ")),
+            );
+        }
+        let question = match (!to_record.is_empty(), is_resumed) {
+            (true, true) => {
+                "Would you like to record these targets in @world and clear the saved resume list?"
+            }
+            (true, false) => "Would you like to record these targets in @world?",
+            (false, true) => "Nothing left to merge. Clear saved resume list?",
+            (false, false) => unreachable!(),
+        };
+        if !confirm_fn(question)? {
+            eprintln!("Quitting.");
+            return Ok(0);
+        }
+    }
+
+    let mut world_outcome = mortis_merge::finalize::WorldUpdateOutcome::default();
+    if !args.exec.dry_run {
+        if is_resumed {
+            let eroot = data.config.eroot();
+            if let Err(err) = clear_active_resume_locked(&eroot) {
+                warn_mtimedb(&format!("failed to clear mtimedb: {err}"), args.color);
+            }
+        }
+        if !to_record.is_empty() {
+            world_outcome = mortis_merge::finalize::update_world_locked_in_root(
+                &data.config.root,
+                &data.config.eroot(),
+                &to_record,
+                &[],
+            )
+            .map_err(|e| format!("world update: {e}"))?;
+        }
+    }
+
+    let mut report = empty_exec_report(args.exec.dry_run);
+    report.recorded_world = world_outcome.recorded_world;
+    report.world_notices = world_outcome.world_notices;
+    if args.output != Output::Human {
+        weave_out::finish(
+            args.output,
+            &report,
+            args.invoked_as,
+            args.verbosity,
+            args.color,
+        )?;
+    } else {
+        if !args.ask {
+            resolve_out::render(plan, false, args.verbosity, args.tree, args.color)?;
+        }
+        if !report.world_notices.is_empty() {
+            let style = output::Style::for_stdout(args.color);
+            let mut out = io::stdout().lock();
+            for notice in &report.world_notices {
+                let _ = writeln!(out, "{} {notice}", style.paint("32;1", ">>>"));
+            }
+        }
+    }
+
+    if !args.exec.dry_run && !report.recorded_world.is_empty() {
+        let hook_targets = canonicalize_hook_targets(data, target_source);
+        let payload = PostWeavePayload::from_report(&report, args.exec.oneshot, hook_targets);
+        return Ok(finish_post_hook_result(
+            hook_exec::run_post_weave(discovery, hook_ctx, &payload, args.color),
+            args.output,
+            0,
+        ));
+    }
+    Ok(0)
 }
 
 fn copy_cap<T: 'static + Send + Sync + Clone>(src: &Capabilities, dst: &mut Capabilities) {

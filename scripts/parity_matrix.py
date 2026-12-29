@@ -28,6 +28,7 @@ from parity_extra import (
     portage_nonroot_env,
     run_cmd,
     run_parallel_buffered,
+    verify_mortis_unsat_json,
     write_synthetic_vdb,
 )
 
@@ -1021,6 +1022,10 @@ def _compare_ordered_sat_case(
         print(f"  [FAIL] {msg}")
         return [msg], None
     if pe.returncode != 0:
+        if pe.returncode == 1 and pm.returncode == 1:
+            if (err := verify_mortis_unsat_json(name, pm)) is not None:
+                print(f"  [FAIL] {err}")
+                return [err], None
         print(f"  [OK] {name}: both exited {pe.returncode}")
         return [], None
     e_map = parse_emerge_pv(pe.stdout)

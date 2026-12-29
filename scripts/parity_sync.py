@@ -99,6 +99,16 @@ class _LocalRsyncDaemon:
                 self._proc.wait(timeout=5)
 
 
+def _kill_gpg_agent(gnupg_home: Path) -> None:
+    if shutil.which("gpgconf") is None or not gnupg_home.exists():
+        return
+    subprocess.run(
+        ["gpgconf", "--homedir", str(gnupg_home), "--kill", "gpg-agent"],
+        capture_output=True,
+        check=False,
+    )
+
+
 def _make_openpgp_key(base: Path) -> tuple[Path, Path]:
     gnupg_home = base / "gnupg"
     gnupg_home.mkdir(parents=True, exist_ok=True)
@@ -109,13 +119,17 @@ def _make_openpgp_key(base: Path) -> tuple[Path, Path]:
         "Name-Real: Mortis Sync Parity\nName-Email: sync-parity@mortis.local\n"
         "%no-protection\n%commit\n"
     )
-    p = subprocess.run(["gpg", "--batch", "--gen-key"], input=batch, text=True, env=env, capture_output=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"gpg --gen-key failed: {p.stderr[-500:]}")
-    pub_key = base / "sync-parity-pub.asc"
-    exp = subprocess.run(["gpg", "--armor", "--export", "sync-parity@mortis.local"], env=env, capture_output=True, check=True)
-    pub_key.write_bytes(exp.stdout)
-    return gnupg_home, pub_key
+    try:
+        p = subprocess.run(["gpg", "--batch", "--gen-key"], input=batch, text=True, env=env, capture_output=True)
+        if p.returncode != 0:
+            raise RuntimeError(f"gpg --gen-key failed: {p.stderr[-500:]}")
+        pub_key = base / "sync-parity-pub.asc"
+        exp = subprocess.run(["gpg", "--armor", "--export", "sync-parity@mortis.local"], env=env, capture_output=True, check=True)
+        pub_key.write_bytes(exp.stdout)
+        return gnupg_home, pub_key
+    except BaseException:
+        _kill_gpg_agent(gnupg_home)
+        raise
 
 
 def _sign_repo_manifest(repo_dir: Path, gnupg_home: Path):
@@ -311,8 +325,8 @@ def _hold_portage_lock_subprocess(target: Path, hold_secs: float) -> tuple[subpr
     return proc, ready, released
 
 
-def run_sync_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
-    print("=== Suite S: Sync & Post-Sync Differential Parity (S1-S4 vs Portage 3.0.83 / emaint / rsync / git / gemato) ===")
+def run_sync_parity_suite(mortis_bin: Path, workdir: Path, *, allow_skips: bool = False) -> list[str]:
+    print("=== Suite S: Sync & Post-Sync Differential Parity (S1-S4 vs live Portage oracle / emaint / rsync / git / gemato) ===")
     base = workdir / "sync_parity"
     shutil.rmtree(base, ignore_errors=True)
     base.mkdir(parents=True, exist_ok=True)
@@ -323,6 +337,21 @@ def run_sync_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
         failures.append(f"[{tag}] {msg}")
 
     gnupg_home, pub_key = _make_openpgp_key(base)
+    try:
+        return _run_sync_parity_body(mortis_bin, base, gnupg_home, pub_key, failures, fail, allow_skips)
+    finally:
+        _kill_gpg_agent(gnupg_home)
+
+
+def _run_sync_parity_body(
+    mortis_bin: Path,
+    base: Path,
+    gnupg_home: Path,
+    pub_key: Path,
+    failures: list[str],
+    fail,
+    allow_skips: bool,
+) -> list[str]:
     no_emaint_path = _make_no_emaint_path(base / "bin_no_emaint")
 
     # =========================================================================
@@ -523,9 +552,15 @@ def run_sync_parity_suite(mortis_bin: Path, workdir: Path) -> list[str]:
             print("  [OK] S2a-rsync-volatile-no-parity: emaint & mortis both delete stale + preserve {distfiles,local,packages}")
 
     if shutil.which("git") is None:
-        print("  [SKIP] S2b-git-*: git binary not found in PATH")
-        print("  [SKIP] S3-postsync-hooks (S3a/S3b/S3c): git binary not found in PATH")
-        print("  [SKIP] S4-eprefix-env-log (S4a/S4b/S4c): git binary not found in PATH")
+        if allow_skips:
+            print("  [SKIP] S2b-git-*: git binary not found in PATH")
+            print("  [SKIP] S3-postsync-hooks (S3a/S3b/S3c): git binary not found in PATH")
+            print("  [SKIP] S4-eprefix-env-log (S4a/S4b/S4c): git binary not found in PATH")
+        else:
+            fail(
+                "S2b-S4-git-missing",
+                "git binary not found in PATH (pass --allow-skips to skip git/postsync/eprefix checks)",
+            )
         return failures
 
     # S2b: Real `git` volatile parity vs `emaint sync` + CFG-16 dirty `!volatile` + CFG-10 empty-dir bad-sig
@@ -933,6 +968,11 @@ def main() -> int:
     ap.add_argument("--mortis", type=Path, default=Path("target/debug/mortis"))
     ap.add_argument("--workdir", type=Path, default=None)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument(
+        "--allow-skips",
+        action="store_true",
+        help="allow skipping optional checks when host tools (e.g. git) are absent",
+    )
     args = ap.parse_args()
     mortis_bin = args.mortis.resolve()
     if not mortis_bin.is_file():
@@ -942,7 +982,7 @@ def main() -> int:
     workdir = args.workdir.resolve() if args.workdir is not None else Path(tempfile.mkdtemp(prefix="mortis-sync-parity-"))
     workdir.mkdir(parents=True, exist_ok=True)
     try:
-        failures = run_sync_parity_suite(mortis_bin, workdir)
+        failures = run_sync_parity_suite(mortis_bin, workdir, allow_skips=args.allow_skips)
     finally:
         if owned and not args.keep:
             shutil.rmtree(workdir, ignore_errors=True)

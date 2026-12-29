@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 
+use mortis_merge::resolve_in_root_path;
 use mortis_plan::{DepcleanEntry, DepcleanPlan, ProtectedTarget};
 use mortis_store::lock::LockGuard;
 use serde_json::json;
@@ -181,10 +182,14 @@ fn parse_simple_atom(raw: &str) -> ParsedAtom<'_> {
 }
 
 /// Atomically removes `remove_atoms` from a Portage `@world` file (`world_path`)
-/// under a Portage-compatible advisory lock (`LockGuard`), preserving file
-/// permissions, remaining line order, and trailing newline when non-empty.
+/// under a Portage-compatible advisory lock (`LockGuard`), confining all
+/// intermediate and leaf symlink traversal strictly inside `root` (`ROOT == "/"`
+/// preserves host dotfile symlinks; `ROOT != "/"` jails resolution inside `root`),
+/// while preserving comments, file permissions, remaining line order, and
+/// trailing newline when non-empty.
 /// Returns the deduplicated list of atoms actually removed from disk.
 pub(crate) fn deselect_world_file(
+    root: &Path,
     world_path: &Path,
     remove_atoms: &[String],
 ) -> Result<Vec<String>, String> {
@@ -196,23 +201,25 @@ pub(crate) fn deselect_world_file(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let parent = world_path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
+    let lock_target = resolve_in_root_path(root, world_path, false)
+        .map_err(|e| format!("resolve {}: {e}", world_path.display()))?;
+    let parent = lock_target.parent().unwrap_or_else(|| Path::new("."));
+    if !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir()) {
         return Ok(Vec::new());
     }
-    let _guard = LockGuard::acquire(world_path)
-        .map_err(|e| format!("lock {}: {e}", world_path.display()))?;
-    let lmeta = match fs::symlink_metadata(world_path) {
+    let _guard = LockGuard::acquire(&lock_target)
+        .map_err(|e| format!("lock {}: {e}", lock_target.display()))?;
+    let lmeta = match fs::symlink_metadata(&lock_target) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("inspect {}: {e}", world_path.display())),
+        Err(e) => return Err(format!("inspect {}: {e}", lock_target.display())),
     };
     let target_path = if lmeta.file_type().is_symlink() {
-        let resolved = fs::canonicalize(world_path)
+        let resolved = resolve_in_root_path(root, &lock_target, true)
             .map_err(|e| format!("resolve symlink {}: {e}", world_path.display()))?;
-        let tmeta =
-            fs::metadata(&resolved).map_err(|e| format!("inspect {}: {e}", resolved.display()))?;
-        if !tmeta.is_file() {
+        let tmeta = fs::symlink_metadata(&resolved)
+            .map_err(|e| format!("resolve symlink {}: {e}", world_path.display()))?;
+        if !tmeta.file_type().is_file() {
             return Err(format!(
                 "symlink {} does not point to a regular file",
                 world_path.display()
@@ -220,7 +227,7 @@ pub(crate) fn deselect_world_file(
         }
         resolved
     } else {
-        world_path.to_path_buf()
+        lock_target
     };
     let raw = match fs::read_to_string(&target_path) {
         Ok(text) => text,
@@ -691,7 +698,7 @@ mod tests {
 
         // Missing file is a clean no-op.
         assert!(
-            deselect_world_file(&world, &["app-misc/foo".into()])
+            deselect_world_file(&dir, &world, &["app-misc/foo".into()])
                 .unwrap()
                 .is_empty()
         );
@@ -700,6 +707,7 @@ mod tests {
         fs::set_permissions(&world, fs::Permissions::from_mode(0o640)).unwrap();
 
         let removed = deselect_world_file(
+            &dir,
             &world,
             &["dev-libs/beta:2".into(), "app-misc/missing".into()],
         )
@@ -721,8 +729,12 @@ mod tests {
         assert_eq!(entries, ["world"]);
 
         // Removing the remaining atoms yields an empty file (no stray newline).
-        let rest = deselect_world_file(&world, &["app-misc/alpha".into(), "sys-apps/gamma".into()])
-            .unwrap();
+        let rest = deselect_world_file(
+            &dir,
+            &world,
+            &["app-misc/alpha".into(), "sys-apps/gamma".into()],
+        )
+        .unwrap();
         assert_eq!(rest, ["app-misc/alpha", "sys-apps/gamma"]);
         assert_eq!(fs::read_to_string(&world).unwrap(), "");
 
@@ -756,7 +768,9 @@ mod tests {
         )
         .unwrap();
 
-        let removed = deselect_world_file(&link_world, &["app-misc/drop".into()]).unwrap();
+        // ROOT == "/" preserves host dotfile symlinks pointing anywhere on `/`.
+        let removed =
+            deselect_world_file(Path::new("/"), &link_world, &["app-misc/drop".into()]).unwrap();
         assert_eq!(removed, ["app-misc/drop"]);
         assert!(
             fs::symlink_metadata(&link_world)
@@ -773,5 +787,88 @@ mod tests {
         assert_eq!(fs::read(&trap_victim).unwrap(), b"untouched");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deselect_world_file_confines_symlinks_inside_non_slash_root() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("mortis-world-root-jail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let portage_dir = root.join("var/lib/portage");
+        let in_root_dots = root.join("dotfiles");
+        fs::create_dir_all(&portage_dir).unwrap();
+        fs::create_dir_all(&in_root_dots).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Host files outside ROOT must NEVER be modified when symlinks attempt to escape.
+        let host_world = outside.join("world");
+        let host_sets = outside.join("world_sets");
+        fs::write(&host_world, "app-misc/drop\napp-misc/keep\n").unwrap();
+        fs::write(&host_sets, "@drop-set\n@keep-set\n").unwrap();
+
+        let esc_world = portage_dir.join("world");
+        let esc_sets = portage_dir.join("world_sets");
+        symlink(&host_world, &esc_world).unwrap();
+        symlink("../../../../outside/world_sets", &esc_sets).unwrap();
+
+        let err_w = deselect_world_file(&root, &esc_world, &["app-misc/drop".into()]).unwrap_err();
+        assert!(err_w.contains("resolve symlink"), "{err_w}");
+        let err_s = deselect_world_file(&root, &esc_sets, &["@drop-set".into()]).unwrap_err();
+        assert!(err_s.contains("resolve symlink"), "{err_s}");
+        assert_eq!(
+            fs::read_to_string(&host_world).unwrap(),
+            "app-misc/drop\napp-misc/keep\n",
+            "host world outside ROOT must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(&host_sets).unwrap(),
+            "@drop-set\n@keep-set\n",
+            "host world_sets outside ROOT must remain untouched"
+        );
+
+        // Symlinks targeting files INSIDE ROOT (absolute root-relative or relative) work cleanly.
+        fs::remove_file(&esc_world).unwrap();
+        fs::remove_file(&esc_sets).unwrap();
+        let inner_world = in_root_dots.join("world");
+        let inner_sets = in_root_dots.join("world_sets");
+        fs::write(&inner_world, "# comment\napp-misc/drop\napp-misc/keep\n").unwrap();
+        fs::write(&inner_sets, "# sets\ndrop-set\n@keep-set\n").unwrap();
+        symlink("/dotfiles/world", &esc_world).unwrap();
+        symlink("../../../dotfiles/world_sets", &esc_sets).unwrap();
+
+        assert_eq!(
+            deselect_world_file(&root, &esc_world, &["app-misc/drop".into()]).unwrap(),
+            ["app-misc/drop"]
+        );
+        assert_eq!(
+            deselect_world_file(&root, &esc_sets, &["@drop-set".into()]).unwrap(),
+            ["@drop-set"]
+        );
+        assert_eq!(
+            fs::read_to_string(&inner_world).unwrap(),
+            "# comment\napp-misc/keep\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&inner_sets).unwrap(),
+            "# sets\n@keep-set\n"
+        );
+        assert!(
+            fs::symlink_metadata(&esc_world)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&esc_sets)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

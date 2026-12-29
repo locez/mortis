@@ -766,3 +766,101 @@ fn zz_mortis_targets_lexicographically_last_file_when_entries_sort_after_zz_mort
         "a/b -LicA\n=a/b-1.0 LicA\n"
     );
 }
+
+#[test]
+fn zz_mortis_intermediate_dirs_use_0755_under_umask_0002_and_rollback_completely() {
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "MORTIS_ZZ_UMASK_0002_CHILD";
+
+    let tmp = TempTestDir::new("zz-umask-0002");
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 0002 && exec \"$1\" --exact hook_exec::tests_writer::zz_mortis_umask_0002_child --nocapture",
+            "--",
+        ])
+        .arg(&exe)
+        .env(CHILD_ENV, tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "umask 0002 child failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Every newly created intermediate directory (`etc`, `etc/portage`, `package.use`)
+    // must have explicit mode 0755 despite `umask 0002`.
+    for rel in ["etc", "etc/portage", "etc/portage/package.use"] {
+        let p = tmp.path().join(rel);
+        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "expected 0755 for {rel} under umask 0002, got {mode:04o}"
+        );
+    }
+
+    // Rollback cleans up ALL newly created intermediate dirs (`etc`, `etc/portage`,
+    // `package.unmask`) when a subsequent root-security check fails on `/tmp`.
+    let rb_tmp = TempTestDir::new("zz-rb-interm");
+    let err = write_builtin_zz_mortis_with_security(
+        rb_tmp.path(),
+        &[ConfigChange::Unmask {
+            atom: "=app-misc/foo-1.0".into(),
+            reason: None,
+        }],
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("unsafe target ancestry"), "{err}");
+    assert!(!rb_tmp.path().join("etc").exists());
+}
+
+#[test]
+fn zz_mortis_umask_0002_child() {
+    let Some(root) = std::env::var_os("MORTIS_ZZ_UMASK_0002_CHILD") else {
+        return;
+    };
+    let root = Path::new(&root);
+    let written = write_builtin_zz_mortis(
+        root,
+        &[ConfigChange::Use {
+            atom: "=app-misc/umask-1.0".into(),
+            flags: vec!["ssl".into()],
+            reason: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(written.len(), 1);
+
+    // Also verify multi-level intermediate directory creation & rollback under
+    // umask 0002 when `etc/portage` does not yet exist.
+    let abs_root = root.join("abs-rb");
+    fs::create_dir_all(&abs_root).unwrap();
+    let mut created = Vec::new();
+    super::config_writer::create_dir_all_0755(
+        &abs_root.join("etc/portage/package.unmask"),
+        &mut created,
+    )
+    .unwrap();
+    assert_eq!(
+        created,
+        vec![
+            abs_root.join("etc"),
+            abs_root.join("etc/portage"),
+            abs_root.join("etc/portage/package.unmask"),
+        ]
+    );
+    for dir in &created {
+        let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "dir={} mode={mode:04o}", dir.display());
+    }
+    super::config_writer::rollback_writes(&[], &created);
+    assert!(
+        !abs_root.join("etc").exists(),
+        "rollback must remove all newly created intermediate dirs"
+    );
+}

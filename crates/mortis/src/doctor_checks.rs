@@ -11,7 +11,7 @@ mod vdb_checks;
 
 pub(super) use vdb_checks::*;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -70,8 +70,6 @@ pub(super) struct DoctorEvaluators {
     full: UseEvaluator,
     no_user_keywords: UseEvaluator,
     no_user_unmask: UseEvaluator,
-    global_accept_keywords: Vec<String>,
-    env_accept_keywords: Vec<String>,
     arch: Option<String>,
 }
 
@@ -87,10 +85,6 @@ impl DoctorEvaluators {
         cfg_no_unmask.user_package_unmask.clear();
         let no_user_unmask = UseEvaluator::new(&cfg_no_unmask);
 
-        let split_ws = |raw: Option<&str>| -> Vec<String> {
-            raw.map(|s| s.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default()
-        };
         let arch = config
             .profiles
             .iter()
@@ -104,13 +98,6 @@ impl DoctorEvaluators {
             full,
             no_user_keywords,
             no_user_unmask,
-            global_accept_keywords: split_ws(config.var("ACCEPT_KEYWORDS")),
-            env_accept_keywords: split_ws(
-                config
-                    .env_overrides
-                    .get("ACCEPT_KEYWORDS")
-                    .map(String::as_str),
-            ),
             arch,
         }
     }
@@ -423,7 +410,6 @@ fn check_redundant_accept_keywords(
         return None;
     }
 
-    let rule_kws: Vec<String> = rule_args.iter().map(|s| (*s).to_owned()).collect();
     let repo_cpvs: HashSet<String> = matched_repo.iter().map(|p| p.cpv.to_string()).collect();
 
     let mut checked = 0usize;
@@ -434,12 +420,11 @@ fn check_redundant_accept_keywords(
         checked += 1;
         if evals.no_user_keywords.check_keywords(&meta).is_err() {
             all_baseline_accepted = false;
-            if rule_unlocks_keywords(
-                &evals.global_accept_keywords,
-                &evals.env_accept_keywords,
-                &rule_kws,
-                meta.keywords,
-            ) {
+            if evals
+                .no_user_keywords
+                .check_keywords_with_extra_rule(&meta, rule_args)
+                .is_ok()
+            {
                 any_unlocked = true;
             }
         }
@@ -465,59 +450,6 @@ fn check_redundant_accept_keywords(
     } else {
         "does not unlock any unaccepted matching ebuild on this host".to_owned()
     })
-}
-
-fn rule_unlocks_keywords(
-    global_accept_keywords: &[String],
-    env_accept_keywords: &[String],
-    rule_kws: &[String],
-    pkg_kws: &[impl ToString],
-) -> bool {
-    let mut all = global_accept_keywords.to_vec();
-    if rule_kws.is_empty() {
-        for k in global_accept_keywords {
-            if !k.starts_with('~') && !k.starts_with('-') {
-                all.push(format!("~{k}"));
-            }
-        }
-    } else {
-        all.extend(rule_kws.iter().cloned());
-    }
-    all.extend(env_accept_keywords.iter().cloned());
-
-    let mut accepted = BTreeSet::new();
-    for kw in all {
-        if kw == "-*" {
-            accepted.clear();
-        } else if let Some(neg) = kw.strip_prefix('-') {
-            accepted.remove(neg);
-        } else {
-            accepted.insert(kw);
-        }
-    }
-
-    let mygroups: Vec<String> = pkg_kws.iter().map(ToString::to_string).collect();
-    let mut has_stable = false;
-    let mut has_testing = false;
-    for gp in &mygroups {
-        if gp == "*" {
-            return true;
-        } else if gp == "~*" {
-            has_testing = true;
-            if accepted.iter().any(|x| x.starts_with('~')) {
-                return true;
-            }
-        } else if accepted.contains(gp) {
-            return true;
-        } else if gp.starts_with('~') {
-            has_testing = true;
-        } else if !gp.starts_with('-') {
-            has_stable = true;
-        }
-    }
-    (has_testing && accepted.contains("~*"))
-        || (has_stable && accepted.contains("*"))
-        || accepted.contains("**")
 }
 
 fn find_stale_use_flags(

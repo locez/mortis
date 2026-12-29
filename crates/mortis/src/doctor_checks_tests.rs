@@ -35,30 +35,105 @@ fn parse_rule_atom_handles_exact_versioned_globs_and_skips_wildcards() {
 }
 
 #[test]
-fn rule_unlocks_keywords_handles_testing_live_and_default_arch() {
-    let global = vec!["amd64".to_owned()];
-    let no_env: Vec<String> = Vec::new();
-    let empty: &[&str] = &[];
-    assert!(rule_unlocks_keywords(
-        &global,
-        &no_env,
-        &["~amd64".into()],
-        &["~amd64"]
+fn check_redundant_accept_keywords_uses_evaluator_for_testing_live_default_and_profile_rules() {
+    use mortis_store::config::ProfileNode;
+
+    let mut p0 = ProfileNode {
+        eapi: "8".into(),
+        ..Default::default()
+    };
+    p0.make_defaults.insert("ARCH".into(), "amd64".into());
+    p0.make_defaults
+        .insert("ACCEPT_KEYWORDS".into(), "amd64".into());
+    // Profile `package.keywords` overrides an ebuild's KEYWORDS from `amd64` to `~amd64`.
+    p0.package_keywords.push((
+        "app-misc/prof-kw".into(),
+        vec!["-amd64".into(), "~amd64".into()],
     ));
-    assert!(!rule_unlocks_keywords(
-        &global,
-        &no_env,
-        &["~amd64".into()],
-        empty
-    ));
-    assert!(rule_unlocks_keywords(
-        &global,
-        &no_env,
-        &["**".into()],
-        empty
-    ));
-    assert!(rule_unlocks_keywords(&global, &no_env, &[], &["~amd64"]));
-    assert!(!rule_unlocks_keywords(&global, &no_env, &[], &["~arm64"]));
+
+    let mut cfg = PortageConfig {
+        profiles: vec![p0],
+        ..PortageConfig::default()
+    };
+    cfg.vars.insert("ARCH".into(), "amd64".into());
+    cfg.vars.insert("ACCEPT_KEYWORDS".into(), "amd64".into());
+    let evals = DoctorEvaluators::new(&cfg);
+
+    let mk_pkg = |cpv_str: &str, kws: &str| RepoPkg {
+        cpn: cpv_str.rsplit_once('-').unwrap().0.parse().unwrap(),
+        cpv: cpv_str.parse().unwrap(),
+        repo: "gentoo".into(),
+        eapi: "8".into(),
+        slot: "0".parse().unwrap(),
+        keywords: kws.split_whitespace().map(|k| k.parse().unwrap()).collect(),
+        iuse: Vec::new(),
+        depend: String::new(),
+        rdepend: String::new(),
+        bdepend: String::new(),
+        idepend: String::new(),
+        pdepend: String::new(),
+        src_uri: String::new(),
+        license: String::new(),
+        description: String::new(),
+        homepage: String::new(),
+        required_use: String::new(),
+        restrict: String::new(),
+        properties: String::new(),
+        defined_phases: Vec::new(),
+    };
+
+    let testing = mk_pkg("app-misc/testing-1.0", "~amd64");
+    let live = mk_pkg("app-misc/live-9999", "");
+    let arm_only = mk_pkg("app-misc/arm-1.0", "~arm64");
+    let prof_kw = mk_pkg("app-misc/prof-kw-1.0", "amd64");
+
+    assert!(check_redundant_accept_keywords(&["~amd64"], &[&testing], &[], &evals).is_none());
+    assert!(check_redundant_accept_keywords(&[], &[&testing], &[], &evals).is_none());
+    assert!(check_redundant_accept_keywords(&["~amd64"], &[&live], &[], &evals).is_some());
+    assert!(check_redundant_accept_keywords(&["**"], &[&live], &[], &evals).is_none());
+    assert!(check_redundant_accept_keywords(&[], &[&arm_only], &[], &evals).is_some());
+    assert!(check_redundant_accept_keywords(&["~amd64"], &[&prof_kw], &[], &evals).is_none());
+}
+
+#[test]
+fn check_world_missing_allows_builtin_sets_without_global_portage_conf() {
+    let dir = std::env::temp_dir().join(format!("mortis-doctor-sets-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("var/lib/portage")).unwrap();
+    fs::write(
+        dir.join("var/lib/portage/world_sets"),
+        concat!(
+            "@system\n",
+            "@profile\n",
+            "@selected\n",
+            "@selected-packages\n",
+            "@selected-sets\n",
+            "@installed\n",
+            "@preserved-rebuild\n",
+            "@module-rebuild\n",
+            "@live-rebuild\n",
+            "@x11-module-rebuild\n",
+            "@golang-rebuild\n",
+            "@rust-rebuild\n",
+            "@my-wrapper\n",
+            "@truly-undefined\n",
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = PortageConfig {
+        root: dir.clone(),
+        ..PortageConfig::default()
+    };
+    cfg.sets
+        .custom
+        .insert("my-wrapper".into(), vec!["@live-rebuild".into()]);
+    assert!(cfg.sets.configured_sets.is_empty());
+
+    let (missing, warnings) = check_world_missing(&cfg, &VdbIndex::default());
+    let _ = fs::remove_dir_all(&dir);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(missing, vec!["@truly-undefined"]);
 }
 
 #[test]

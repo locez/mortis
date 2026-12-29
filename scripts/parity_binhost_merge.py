@@ -47,6 +47,7 @@ def run_binhost_merge_suite(
     binhost_cache: Path | None,
     helpers: dict,
     jobs: int = 1,
+    allow_skips: bool = False,
 ) -> list[str]:
     print(f"=== Suite 4: Real Gentoo Binhost 16-Pkg Full-Lifecycle Merge Parity ({binhost}) ===")
     is_root = os.geteuid() == 0
@@ -287,6 +288,17 @@ def run_binhost_merge_suite(
             failures.append(
                 f"[Phase3a] expected preserved libcrypto/libssl in native preserved_libs_registry, got {reg_nat!r}"
             )
+    else:
+        missing = [cp for cp in ("dev-libs/openssl", "net-misc/openssh") if cp not in atoms_by_cp]
+        if allow_skips:
+            print(f"  [SKIP] Phase3a/3c-openssl-preserved-libs: missing {', '.join(missing)} from binhost")
+        else:
+            msg = (
+                f"[Phase3a] missing required binhost package(s) for preserved-libs check: "
+                f"{', '.join(missing)} (pass --allow-skips to allow)"
+            )
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
 
     # Phase 3b: Safe depclean unmerge of non-@system real packages (verifies VDB cleanup + CONFIG_PROTECT on unmerge)
     unmerge_atoms = [

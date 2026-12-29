@@ -525,6 +525,127 @@ class ParityOracleAndSupplyChainTests(unittest.TestCase):
             bad = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
             self.assertEqual(bad.returncode, 2, bad.stderr)
 
+    def test_check_cooldown_non_dict_cache_falls_back_to_empty_dict(self):
+        script = Path(__file__).resolve().with_name("check-cooldown.py")
+        spec = importlib.util.spec_from_file_location("check_cooldown_nondict", script)
+        assert spec is not None and spec.loader is not None
+        cc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cc)
+
+        now = cc.parse_time("2026-12-29T00:00:00Z")
+        with tempfile.TemporaryDirectory(prefix="mortis-cooldown-nondict-") as td:
+            for payload in ("[]", "null", '"not-a-dict"', "42"):
+                cache_file = Path(td) / "cache.json"
+                cache_file.write_text(payload)
+                client = cc.Client(cache_file, 24.0, now)
+                self.assertEqual(client.cache, {})
+
+    def test_parse_contents_norm_counts_duplicates_parses_dev_and_rejects_unknown(self):
+        with tempfile.TemporaryDirectory(prefix="mortis-contents-test-") as td:
+            p1 = Path(td) / "CONTENTS1"
+            p2 = Path(td) / "CONTENTS2"
+            p1.write_text(
+                "dir /usr\n"
+                "dev /dev/null\n"
+                "fif /run/pipe\n"
+                "obj /usr/bin/a 0123456789abcdef0123456789abcdef 1700000000\n"
+                "sym /usr/bin/b -> a 1700000000\n"
+            )
+            p2.write_text(p1.read_text() + "dir /usr\n")
+
+            c1 = MOD.parse_contents_norm(p1)
+            c2 = MOD.parse_contents_norm(p2)
+            self.assertEqual(c1[("dev", "/dev/null")], 1)
+            self.assertEqual(c1[("dir", "/usr")], 1)
+            self.assertEqual(c2[("dir", "/usr")], 2)
+            self.assertNotEqual(c1, c2)
+
+            for bad_line in ("bogus /etc/foo\n", "obj /only/path\n", "sym /no/arrow 123\n", "dev \n"):
+                p_bad = Path(td) / "BAD"
+                p_bad.write_text(bad_line)
+                with self.assertRaises(ValueError, msg=bad_line):
+                    MOD.parse_contents_norm(p_bad)
+
+    def test_compare_sat_case_requires_json_unsat_status_on_rc_1(self):
+        import parity_extra as pe
+
+        def _cp(rc: int, stdout: str = "", stderr: str = ""):
+            return subprocess.CompletedProcess(args=["cmd"], returncode=rc, stdout=stdout, stderr=stderr)
+
+        # True UNSAT (`status == "unsat"`) passes.
+        with mock.patch.object(
+            pe,
+            "run_cmd",
+            side_effect=[_cp(1, "", "emerge unsat"), _cp(1, '{"status": "unsat"}', "")],
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                errs = pe.compare_sat_case("t-unsat", ["emerge"], ["mortis"], emerge_env={}, mortis_env={})
+            self.assertEqual(errs, [])
+
+        # Crash / generic JSON error / wrong status on rc=1 MUST fail.
+        for bad_out in ('{"error": {"message": "boom"}}', '{"status": "resolved"}', "panic: not json", "[]"):
+            with mock.patch.object(
+                pe,
+                "run_cmd",
+                side_effect=[_cp(1, "", "emerge unsat"), _cp(1, bad_out, "err")],
+            ):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    errs = pe.compare_sat_case("t-bad", ["emerge"], ["mortis"], emerge_env={}, mortis_env={})
+                self.assertEqual(len(errs), 1, bad_out)
+
+    def test_parity_sync_fails_closed_on_missing_git_and_kills_gpg_agent(self):
+        import parity_sync as ps
+
+        with tempfile.TemporaryDirectory(prefix="mortis-sync-skip-test-") as td:
+            gnupg_home = Path(td) / "gnupg"
+            gnupg_home.mkdir()
+            calls = []
+
+            def _fake_subproc(cmd, **kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=b"", stderr=b"")
+
+            with (
+                mock.patch.object(ps.shutil, "which", return_value="/usr/bin/gpgconf"),
+                mock.patch.object(ps.subprocess, "run", side_effect=_fake_subproc),
+            ):
+                ps._kill_gpg_agent(gnupg_home)
+            self.assertEqual(calls, [["gpgconf", "--homedir", str(gnupg_home), "--kill", "gpg-agent"]])
+
+            # Verify `_kill_gpg_agent` always runs in finally even on exception.
+            with (
+                mock.patch.object(ps, "_make_openpgp_key", return_value=(gnupg_home, Path(td) / "pub.asc")),
+                mock.patch.object(ps, "_kill_gpg_agent") as kill_mock,
+                mock.patch.object(ps, "_run_sync_parity_body", side_effect=RuntimeError("boom")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    ps.run_sync_parity_suite(Path("/bin/true"), Path(td))
+                kill_mock.assert_called_once_with(gnupg_home)
+
+            # Verify `--allow-skips` is accepted and forwarded by portage-parity.py CLI.
+            root = Path(td)
+            fake_mortis = root / "fake-mortis"
+            fake_mortis.write_text("#!/bin/sh\n")
+            seen_allow = []
+            with mock.patch.object(
+                MOD,
+                "run_sync_parity_suite",
+                side_effect=lambda _b, _w, allow_skips=False: (seen_allow.append(allow_skips), [])[1],
+            ):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(
+                        MOD.main(["--mortis", str(fake_mortis), "--suite", "sync", "--unroot", "never", "--workdir", str(root / "w1")]),
+                        0,
+                    )
+                    self.assertEqual(
+                        MOD.main(["--mortis", str(fake_mortis), "--suite", "sync", "--unroot", "never", "--workdir", str(root / "w2"), "--allow-skips"]),
+                        0,
+                    )
+            self.assertEqual(seen_allow, [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

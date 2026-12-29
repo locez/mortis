@@ -255,9 +255,9 @@ pub(crate) fn verify_hook_executable(
 const HOOK_SHELL_SCRUB_VARS: &[&str] =
     &["BASH_ENV", "ENV", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS"];
 
-/// Linker and language-runtime injection env vars additionally scrubbed when
-/// spawning verified hooks under `euid == 0` (E3-03, preserving `docs/HOOKS.md`
-/// §2.5 root-safety boundary).
+/// Linker, glibc, and language-runtime injection env vars additionally scrubbed
+/// when spawning verified hooks under `euid == 0` (preserving `docs/HOOKS.md`
+/// §2.5 root-safety boundary). All `LD_*` env keys are also scrubbed by prefix.
 const HOOK_ROOT_SCRUB_VARS: &[&str] = &[
     "LD_PRELOAD",
     "LD_AUDIT",
@@ -265,17 +265,32 @@ const HOOK_ROOT_SCRUB_VARS: &[&str] = &[
     "PYTHONPATH",
     "PYTHONHOME",
     "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "PYTHONINSPECT",
+    "PYTHONBREAKPOINT",
     "PERL5OPT",
     "PERL5LIB",
+    "PERLLIB",
+    "PERL5DB",
     "RUBYOPT",
+    "RUBYLIB",
     "NODE_OPTIONS",
+    "GCONV_PATH",
+    "LOCPATH",
+    "NLSPATH",
+    "MALLOC_TRACE",
 ];
+
+fn should_scrub_prefix_env(key: &std::ffi::OsStr, effective_root: bool) -> bool {
+    let bytes = key.as_bytes();
+    bytes.starts_with(b"BASH_FUNC_") || (effective_root && bytes.starts_with(b"LD_"))
+}
 
 /// Applies E3-03 environment hygiene to a lifecycle hook command:
 /// - Unconditionally removes shell startup/parsing hijack vars and all
 ///   `BASH_FUNC_*` exported shell functions (via `vars_os`, safe on non-UTF-8).
-/// - When `effective_root` is true, removes dynamic-linker and interpreter
-///   preload/injection vars.
+/// - When `effective_root` is true, removes all `LD_*` dynamic-linker keys plus
+///   glibc and interpreter preload/injection vars.
 /// - Aligns `ROOT` and `PORTAGE_CONFIGROOT` with the resolved `HookContext`
 ///   roots so CLI `--root`/`--config-root` overrides never conflict with
 ///   inherited shell values.
@@ -284,9 +299,17 @@ pub(crate) fn sanitize_hook_cmd_env(cmd: &mut Command, ctx: &HookContext, effect
         cmd.env_remove(var);
     }
     for (k, _) in std::env::vars_os() {
-        if k.as_bytes().starts_with(b"BASH_FUNC_") {
+        if should_scrub_prefix_env(&k, effective_root) {
             cmd.env_remove(&k);
         }
+    }
+    let staged_scrub: Vec<std::ffi::OsString> = cmd
+        .get_envs()
+        .filter(|&(k, v)| v.is_some() && should_scrub_prefix_env(k, effective_root))
+        .map(|(k, _)| k.to_os_string())
+        .collect();
+    for k in staged_scrub {
+        cmd.env_remove(&k);
     }
     if effective_root {
         for var in HOOK_ROOT_SCRUB_VARS {

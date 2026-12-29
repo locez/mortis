@@ -617,6 +617,40 @@ pub fn verify_root_safe_ancestry(path: &Path) -> Result<(), HookSecurityError> {
     walk_and_verify_chain(path, Some(OwnerPolicy::ROOT), MissingMode::StopAtMissing).map(|_| ())
 }
 
+/// Inspects an auto-managed `pre-resolve` stamp file without following leaf
+/// symlinks (`docs/HOOKS.md` §2.3 rule 4 & §2.5 rule 5).
+///
+/// Rejects symlinks and non-regular files unconditionally. When `policy` is
+/// `Some` (e.g. `euid == 0`), also verifies the full parent directory chain
+/// (all ancestors and intermediate symlinks up to `/`) and requires the stamp
+/// leaf to satisfy `policy` ownership and mode constraints. Any missing path
+/// or security violation returns `None` so callers treat the hook as dirty and
+/// reach fail-closed [`open_auto_stamp_with_policy`].
+pub(crate) fn inspect_auto_stamp_with_policy(
+    stamp_path: &Path,
+    policy: Option<OwnerPolicy>,
+) -> Option<libc::stat> {
+    if !stamp_path.is_absolute() {
+        return None;
+    }
+    let parent = stamp_path.parent()?;
+    let file_name = stamp_path.file_name()?;
+    let leaf = if let Some(pol) = policy {
+        let verified_parent = verify_dir_with_policy(parent, Some(pol)).ok()?;
+        verified_parent.join(file_name)
+    } else {
+        stamp_path.to_path_buf()
+    };
+    let st = lstat_raw(&leaf).ok()?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return None;
+    }
+    if let Some(pol) = policy {
+        check_owner_and_mode(&leaf, &st, pol).ok()?;
+    }
+    Some(st)
+}
+
 /// Ensures every ancestor directory of `stamp_path` exists safely (creating
 /// missing components with mode `0755` after verifying existing ancestors under
 /// `policy`) and opens/creates the stamp file itself with

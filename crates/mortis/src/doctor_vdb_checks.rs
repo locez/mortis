@@ -184,6 +184,23 @@ struct WorldAudit<'a> {
     missing: &'a mut Vec<String>,
 }
 
+/// Built-in Portage package sets recognized even when global
+/// `/usr/share/portage/config/sets/portage.conf` is absent.
+const BUILTIN_PORTAGE_SETS: &[&str] = &[
+    "system",
+    "profile",
+    "selected",
+    "selected-packages",
+    "selected-sets",
+    "installed",
+    "preserved-rebuild",
+    "module-rebuild",
+    "live-rebuild",
+    "x11-module-rebuild",
+    "golang-rebuild",
+    "rust-rebuild",
+];
+
 impl WorldAudit<'_> {
     fn visit_set(&mut self, set_name: &str) {
         if !self.visited_sets.insert(set_name.to_owned()) {
@@ -205,7 +222,9 @@ impl WorldAudit<'_> {
             }
             return;
         }
-        if self.config.sets.configured_sets.contains_key(set_name) {
+        if self.config.sets.configured_sets.contains_key(set_name)
+            || BUILTIN_PORTAGE_SETS.contains(&set_name)
+        {
             return;
         }
         let display = format!("@{set_name}");

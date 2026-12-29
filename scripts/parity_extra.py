@@ -224,6 +224,21 @@ def diff_common_sat_actions(e_map: dict, m_map: dict, *, check_repo: bool = Fals
     return diffs
 
 
+def verify_mortis_unsat_json(name: str, pm: subprocess.CompletedProcess) -> str | None:
+    """When both emerge and mortis exit 1 on a JSON resolve case, verify mortis
+    emitted a structured UNSAT report (`status == 'unsat'`) rather than an error."""
+    try:
+        doc = json.loads(pm.stdout)
+    except ValueError as exc:
+        m_tail = (pm.stderr or pm.stdout).strip().splitlines()[-4:]
+        return f"[{name}] mortis rc=1 did not emit valid JSON ({exc}; output={m_tail!r})"
+    if not isinstance(doc, dict) or doc.get("status") != "unsat":
+        got = doc.get("status") if isinstance(doc, dict) else type(doc).__name__
+        m_tail = (pm.stderr or pm.stdout).strip().splitlines()[-4:]
+        return f"[{name}] mortis rc=1 expected JSON status='unsat', got {got!r} (output={m_tail!r})"
+    return None
+
+
 def compare_sat_case(
     name: str,
     emerge_cmd: list[str],
@@ -249,6 +264,10 @@ def compare_sat_case(
         print(f"  [FAIL] {msg}")
         return [msg]
     if pe.returncode != 0:
+        if pe.returncode == 1 and pm.returncode == 1:
+            if (err := verify_mortis_unsat_json(name, pm)) is not None:
+                print(f"  [FAIL] {err}")
+                return [err]
         print(f"  [OK] {name}: both exited {pe.returncode} (emerge {t_e:.2f}s / mortis {t_m:.2f}s)")
         return []
 
@@ -1063,14 +1082,16 @@ def _write_ephemeral_skeleton_tar(tar_path: Path, extra_dirs: list[str], links: 
 
 def _cleanup_ephemeral_unroot(unroot_bin: str, base: Path, root: Path, is_rich: bool):
     if is_rich and root.is_dir():
-        # Must clean subuid-owned dirs (e.g. /var/log/portage) inside the namespace
-        # BEFORE host shutil.rmtree deletes root/.unroot/meta.json.
+        # Must clean subuid-owned dirs (e.g. /var/log/portage) AND dotfiles in
+        # /tmp & /root inside the namespace BEFORE host shutil.rmtree deletes
+        # root/.unroot/meta.json.
         subprocess.run(
             [
                 unroot_bin, "enter", str(root),
                 "--map-ro", "/usr",
                 "--", "/bin/sh", "-c",
-                "rm -rf /var/cache /var/lib /var/log /var/tmp /tmp/* /root/* 2>/dev/null || true",
+                "rm -rf /var/cache /var/lib /var/log /var/tmp 2>/dev/null || true; "
+                "find /tmp /root -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true",
             ],
             capture_output=True,
         )
@@ -1093,6 +1114,7 @@ def run_in_unroot(
     probe: dict,
     binhost_cache: Path | None = None,
     jobs: int | None = None,
+    allow_skips: bool = False,
 ) -> tuple[int, str | None]:
     """Re-execute `scripts/portage-parity.py` inside a rootless `sys-apps/unroot` namespace.
 
@@ -1211,6 +1233,8 @@ def run_in_unroot(
             child_cmd.append("--no-real-binpkgs")
         if strict_overlays:
             child_cmd.append("--strict-overlays")
+        if allow_skips:
+            child_cmd.append("--allow-skips")
         if binhost_cache is not None:
             child_cmd.extend(["--binhost-cache", str(binhost_cache)])
         if jobs is not None:

@@ -14,8 +14,8 @@ use crate::config::parse::VCS_DIRS;
 use super::auto_stamp_path;
 use super::manifest::HookManifest;
 use super::security::{
-    HookSecurityError, OwnerPolicy, futimens_mtime, is_effective_root, lstat_raw,
-    open_auto_stamp_with_policy, stat_raw,
+    HookSecurityError, OwnerPolicy, futimens_mtime, inspect_auto_stamp_with_policy,
+    is_effective_root, lstat_raw, open_auto_stamp_with_policy, stat_raw,
 };
 
 /// Bounded per-hook traversal limit (`docs/HOOKS.md` §2.3 rule 5).
@@ -146,7 +146,14 @@ pub fn check_watch_freshness(
     config_root: &Path,
     initial_config_ok: bool,
 ) -> WatchCheck {
-    check_watch_freshness_with_cap(hook, config_root, initial_config_ok, WATCH_ENTRY_CAP)
+    let policy = is_effective_root().then_some(OwnerPolicy::ROOT);
+    check_watch_freshness_with_cap(
+        hook,
+        config_root,
+        initial_config_ok,
+        WATCH_ENTRY_CAP,
+        policy,
+    )
 }
 
 pub(crate) fn check_watch_freshness_with_cap(
@@ -154,6 +161,7 @@ pub(crate) fn check_watch_freshness_with_cap(
     config_root: &Path,
     initial_config_ok: bool,
     entry_cap: usize,
+    policy: Option<OwnerPolicy>,
 ) -> WatchCheck {
     let scan_start = FileTimestamp::now();
     if hook.watch.is_empty() {
@@ -167,10 +175,16 @@ pub(crate) fn check_watch_freshness_with_cap(
     }
 
     let stamp_path = hook.effective_stamp_path(config_root);
-    // `stat(stamp)` follows symlinks per §2.3 rule 4.
-    let t_stamp = stat_raw(&stamp_path)
-        .ok()
-        .map(|st| FileTimestamp::from_stat(&st));
+    // Explicit stamps follow symlinks via `stat(stamp)` (§2.3 rule 4);
+    // auto-managed stamps use `lstat(stamp)`, reject symlinks/non-regular
+    // files, and enforce §2.5 ancestry/ownership checks when `policy` is set.
+    let t_stamp = if hook.stamp.is_some() {
+        stat_raw(&stamp_path)
+            .ok()
+            .map(|st| FileTimestamp::from_stat(&st))
+    } else {
+        inspect_auto_stamp_with_policy(&stamp_path, policy).map(|st| FileTimestamp::from_stat(&st))
+    };
 
     // When an explicit stamp is configured (mortis never updates it) and either
     // the stamp is missing/unreadable or initial config failed, short-circuit
@@ -471,7 +485,7 @@ mod tests {
         };
 
         // 1 dir + 6 files = 7 entries: within cap of 10 (proving 20 .git files were skipped).
-        let ok_check = check_watch_freshness_with_cap(&hook, &root, true, 10);
+        let ok_check = check_watch_freshness_with_cap(&hook, &root, true, 10, None);
         assert!(ok_check.scan_complete);
         assert!(ok_check.max_watch_mtime.is_some());
         assert!(ok_check.warnings.is_empty());
@@ -482,7 +496,7 @@ mod tests {
         assert!(matches!(updated, StampUpdateOutcome::Updated(_)));
 
         // Exceeding cap of 4: dirty, incomplete, warning names hook and watched path.
-        let capped = check_watch_freshness_with_cap(&hook, &root, true, 4);
+        let capped = check_watch_freshness_with_cap(&hook, &root, true, 4, None);
         assert_eq!(capped.verdict, WatchVerdict::Dirty);
         assert!(!capped.scan_complete);
         assert!(capped.max_watch_mtime.is_none());
@@ -496,5 +510,140 @@ mod tests {
         assert_eq!(refresh.warnings.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_stamp_rejects_symlinks_non_regular_and_unsafe_ancestry_while_explicit_follows() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use super::super::security::current_euid;
+
+        let root: &'static Path = Box::leak(super::super::tmp_dir("stamp-sec").into_boxed_path());
+        let watched = root.join("watched.conf");
+        fs::write(&watched, "v1\n").unwrap();
+
+        let future_target = root.join("future-stamp");
+        fs::write(&future_target, b"").unwrap();
+        let future_ts = FileTimestamp {
+            secs: FileTimestamp::now().secs + 3_600,
+            nanos: 0,
+        };
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&future_target)
+            .unwrap();
+        futimens_mtime(&f, future_ts).unwrap();
+        drop(f);
+
+        let auto_hook = HookManifest {
+            path: root.join("etc/mortis/hooks.d/10-auto.conf"),
+            name: "auto-sec".into(),
+            events: vec![HookEvent::PreResolve],
+            command: vec!["/bin/true".into()],
+            watch: vec![watched.clone()],
+            stamp: None,
+            timeout: 30,
+            on_error: None,
+        };
+        let auto_stamp = auto_stamp_path(root, &auto_hook.name);
+        let stamp_dir = auto_stamp.parent().unwrap();
+        fs::create_dir_all(stamp_dir).unwrap();
+        for anc in [
+            root.join("var"),
+            root.join("var/cache"),
+            root.join("var/cache/mortis"),
+            stamp_dir.to_path_buf(),
+        ] {
+            fs::set_permissions(&anc, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 1. Symlink at auto-managed stamp pointing to a future file MUST register Dirty
+        //    so `update_auto_stamp` runs and fails closed on `O_NOFOLLOW`.
+        symlink(&future_target, &auto_stamp).unwrap();
+        let sym_check = check_watch_freshness_with_cap(&auto_hook, root, true, 64, None);
+        assert_eq!(sym_check.verdict, WatchVerdict::Dirty);
+        assert!(matches!(
+            update_auto_stamp_with_policy(&auto_hook, root, &sym_check, false, true, None),
+            Err(HookSecurityError::SymlinkNotAllowed { .. })
+        ));
+        fs::remove_file(&auto_stamp).unwrap();
+
+        // 2. Non-regular file (directory) at auto-managed stamp MUST register Dirty.
+        fs::create_dir(&auto_stamp).unwrap();
+        assert_eq!(
+            check_watch_freshness_with_cap(&auto_hook, root, true, 64, None).verdict,
+            WatchVerdict::Dirty
+        );
+        fs::remove_dir(&auto_stamp).unwrap();
+
+        // 3. Regular auto-managed stamp with future mtime: Clean under matching OwnerPolicy,
+        //    Dirty on group-writable stamp, group-writable parent dir, wrong owner UID, or
+        //    OwnerPolicy::ROOT under `/tmp`.
+        fs::write(&auto_stamp, b"").unwrap();
+        fs::set_permissions(&auto_stamp, fs::Permissions::from_mode(0o644)).unwrap();
+        let sf = fs::OpenOptions::new()
+            .write(true)
+            .open(&auto_stamp)
+            .unwrap();
+        futimens_mtime(&sf, future_ts).unwrap();
+        drop(sf);
+
+        let pol = OwnerPolicy {
+            required_uid: current_euid(),
+            forbid_mode_bits: 0o022,
+            enforce_from: Some(root),
+        };
+        assert_eq!(
+            check_watch_freshness_with_cap(&auto_hook, root, true, 64, Some(pol)).verdict,
+            WatchVerdict::Clean
+        );
+
+        // Group-writable stamp -> Dirty.
+        fs::set_permissions(&auto_stamp, fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(
+            check_watch_freshness_with_cap(&auto_hook, root, true, 64, Some(pol)).verdict,
+            WatchVerdict::Dirty
+        );
+        fs::set_permissions(&auto_stamp, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Group-writable parent dir -> Dirty.
+        fs::set_permissions(stamp_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(
+            check_watch_freshness_with_cap(&auto_hook, root, true, 64, Some(pol)).verdict,
+            WatchVerdict::Dirty
+        );
+        fs::set_permissions(stamp_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Wrong owner UID -> Dirty.
+        let wrong_uid = OwnerPolicy {
+            required_uid: current_euid().wrapping_add(1),
+            ..pol
+        };
+        assert_eq!(
+            check_watch_freshness_with_cap(&auto_hook, root, true, 64, Some(wrong_uid)).verdict,
+            WatchVerdict::Dirty
+        );
+
+        // Production OwnerPolicy::ROOT under `/tmp` (01777) -> Dirty.
+        assert_eq!(
+            check_watch_freshness_with_cap(&auto_hook, root, true, 64, Some(OwnerPolicy::ROOT))
+                .verdict,
+            WatchVerdict::Dirty
+        );
+
+        // 4. Explicit `hook.stamp = Some(...)` continues to follow symlinks via `stat`.
+        let explicit_link = root.join("explicit.stamp");
+        symlink(&future_target, &explicit_link).unwrap();
+        let explicit_hook = HookManifest {
+            stamp: Some(explicit_link),
+            ..auto_hook
+        };
+        assert_eq!(
+            check_watch_freshness_with_cap(&explicit_hook, root, true, 64, Some(OwnerPolicy::ROOT))
+                .verdict,
+            WatchVerdict::Clean
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

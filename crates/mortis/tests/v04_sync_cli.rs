@@ -292,3 +292,43 @@ fn sync_cli_global_postsync_json_purity_and_non_root_preflight() {
         );
     }
 }
+
+#[test]
+fn upgrade_sync_failure_emits_machine_error_for_json_and_ndjson_only() {
+    let fx = CliFixture::bare_sync("upg-sync-fail");
+    fx.init_profile("");
+    let missing_remote = fx.dir.join("does-not-exist.git");
+    let loc = fx.dir.join("repos/broken");
+    fx.write_repos_conf(&format!(
+        "[DEFAULT]\nmain-repo = broken\n\n\
+         [broken]\nlocation = {}\nsync-type = git\nsync-uri = file://{}\n",
+        loc.display(),
+        missing_remote.display(),
+    ));
+
+    // 1. `--json`: exit 1 with single machine-readable JSON error on stdout.
+    let fail_json = fx.run_rooted("upgrade", &["--sync", "--json", "--color=never"], &[]);
+    assert_eq!(fail_json.status.code(), Some(1));
+    let doc = parse_single_json(&fail_json.stdout);
+    assert_eq!(doc["error"]["message"], "repository sync failed");
+
+    // 2. `--ndjson`: exit 1 with single-line JSON error on stdout.
+    let fail_ndjson = fx.run_rooted("upgrade", &["--sync", "--ndjson", "--color=never"], &[]);
+    assert_eq!(fail_ndjson.status.code(), Some(1));
+    let nd_doc = parse_single_json(&fail_ndjson.stdout);
+    assert_eq!(nd_doc["error"]["message"], "repository sync failed");
+
+    // 3. Human mode: exit 1, empty stdout, NO duplicate `error: repository sync failed` on stderr.
+    let fail_human = fx.run_rooted("upgrade", &["--sync", "--color=never"], &[]);
+    assert_eq!(fail_human.status.code(), Some(1));
+    assert!(
+        fail_human.stdout.is_empty(),
+        "unexpected human stdout: {}",
+        String::from_utf8_lossy(&fail_human.stdout)
+    );
+    let human_err = String::from_utf8_lossy(&fail_human.stderr);
+    assert!(
+        !human_err.contains("error: repository sync failed"),
+        "human mode must not emit duplicate error line:\n{human_err}"
+    );
+}

@@ -295,12 +295,50 @@ fn choose_dir_target_leaf(dir: &Path) -> PathBuf {
     dir.join("zz-mortis")
 }
 
-struct RollbackEntry {
+pub(super) struct RollbackEntry {
     path: PathBuf,
     original: Option<(Vec<u8>, Option<AtomicFileMeta>)>,
 }
 
-fn rollback_writes(backups: &[RollbackEntry], created_dirs: &[PathBuf]) {
+pub(super) fn create_dir_all_0755(
+    dir: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() && parent != cur => {
+                        cur = parent;
+                    }
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for component_dir in missing.into_iter().rev() {
+        match fs::create_dir(&component_dir) {
+            Ok(()) => {
+                created_dirs.push(component_dir.clone());
+                fs::set_permissions(&component_dir, fs::Permissions::from_mode(0o755))?;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if !fs::metadata(&component_dir).is_ok_and(|m| m.is_dir()) {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn rollback_writes(backups: &[RollbackEntry], created_dirs: &[PathBuf]) {
     for entry in backups.iter().rev() {
         match &entry.original {
             Some((bytes, meta)) => {
@@ -363,12 +401,10 @@ pub(crate) fn write_builtin_zz_mortis_with_security(
 
     for (kind, spec, group) in resolved_targets {
         if let Some(dir_to_create) = &spec.create_dir {
-            if let Err(e) = fs::create_dir_all(dir_to_create) {
+            if let Err(e) = create_dir_all_0755(dir_to_create, &mut created_dirs) {
                 rollback_writes(&backups, &created_dirs);
                 return Err(format!("create directory {}: {e}", dir_to_create.display()));
             }
-            let _ = fs::set_permissions(dir_to_create, fs::Permissions::from_mode(0o755));
-            created_dirs.push(dir_to_create.clone());
             if enforce_root_security && let Err(e) = verify_root_safe_dir(dir_to_create) {
                 rollback_writes(&backups, &created_dirs);
                 return Err(format!(

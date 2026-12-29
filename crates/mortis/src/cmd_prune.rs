@@ -2,8 +2,10 @@
 //! command handlers with cold-start recovery, `pre-resolve`, `post-prune`,
 //! and `post-deselect` lifecycle hook integration.
 
+use std::fs;
 use std::time::Instant;
 
+use mortis_merge::resolve_in_root_path;
 use mortis_plan::ExecOptions;
 use mortis_solver::{Engine as SolverEngine, SolverData};
 use mortis_store::cache::RepoIndex;
@@ -165,17 +167,24 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     let cfg = solver_config(&args.paths);
     let config = wiring::load_portage_config(&cfg)?;
     default_opts::apply_deselect_defaults(&config, &mut args);
+    let root = &config.root;
     let eroot = config.eroot();
-    let world_file = eroot.join("var/lib/portage/world");
-    let world_sets_file = eroot.join("var/lib/portage/world_sets");
+    let var_portage = resolve_in_root_path(root, &eroot.join("var/lib/portage"), true)
+        .map_err(|e| format!("resolve var/lib/portage: {e}"))?;
+    let world_file = var_portage.join("world");
+    let world_sets_file = var_portage.join("world_sets");
     if !args.dry_run {
         let wants_set = args.targets.iter().any(|t| t.trim().starts_with('@'));
-        let check_target = if wants_set && world_sets_file.exists() {
-            world_sets_file.clone()
-        } else if world_file.exists() {
-            world_file.clone()
+        let resolved_world_sets = resolve_in_root_path(root, &world_sets_file, true)
+            .map_err(|e| format!("resolve {}: {e}", world_sets_file.display()))?;
+        let resolved_world = resolve_in_root_path(root, &world_file, true)
+            .map_err(|e| format!("resolve {}: {e}", world_file.display()))?;
+        let check_target = if wants_set && fs::symlink_metadata(&resolved_world_sets).is_ok() {
+            resolved_world_sets
+        } else if fs::symlink_metadata(&resolved_world).is_ok() {
+            resolved_world
         } else {
-            eroot.join("var/lib/portage")
+            var_portage.clone()
         };
         if !prompt::preflight_writable(
             &check_target,
@@ -222,8 +231,9 @@ pub(crate) fn deselect_cmd(mut args: DeselectArgs) -> Result<u8, String> {
     }
     let (pkg_targets, set_targets): (Vec<String>, Vec<String>) =
         matched.iter().cloned().partition(|t| !t.starts_with('@'));
-    let mut removed = prune_out::deselect_world_file(&world_file, &pkg_targets)?;
+    let mut removed = prune_out::deselect_world_file(root, &world_file, &pkg_targets)?;
     removed.extend(prune_out::deselect_world_file(
+        root,
         &world_sets_file,
         &set_targets,
     )?);

@@ -105,7 +105,9 @@ class Client:
         self.cache = {}
         if cache_path and cache_path.exists():
             try:
-                self.cache = json.loads(cache_path.read_text())
+                loaded = json.loads(cache_path.read_text())
+                if isinstance(loaded, dict):
+                    self.cache = loaded
             except (OSError, ValueError):
                 self.cache = {}
 

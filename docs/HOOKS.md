@@ -220,12 +220,22 @@ freshness check (`<0.2 ms` for typical config trees):
 3. **Stamp path:** Uses explicit `stamp` if configured; otherwise uses the
    auto-managed path `<config_root>/var/cache/mortis/hooks/<name>.stamp`
    (`/var/cache/mortis/hooks/<name>.stamp` on default `/`).
-4. **Pre-scan timestamp & missing stamp:** Record `T_start` (current system
-   clock timestamp) **before** scanning any watched paths. `stat(stamp)`
-   (following symlinks). If missing or unreadable, mark as **dirty** (still
-   scanning `watch` to capture `T_watch` when using an auto-managed stamp) and
-   spawn the hook. Otherwise record `T_stamp = mtime(stamp)` at full filesystem
-   nanosecond precision.
+4. **Pre-scan timestamp & missing/unsafe stamp:** Record `T_start` (current
+   system clock timestamp) **before** scanning any watched paths.
+   - **Explicit `stamp` (`stamp` configured):** Call `stat(stamp)` (following
+     symlinks). If missing or unreadable, mark as **dirty** and spawn the hook.
+     Otherwise record `T_stamp = mtime(stamp)` at full filesystem nanosecond
+     precision.
+   - **Auto-managed `stamp` (`stamp` omitted):** Call `lstat(stamp)`, rejecting
+     symlinks and non-regular files unconditionally. When `euid == 0`, also
+     verify every ancestor directory and intermediate symlink up to `/` and
+     require the stamp file itself to satisfy [Section 2.5](#25-security-checks)
+     root ownership (`uid 0`) and non-group/world-writable mode
+     (`mode & 0o022 == 0`). If the stamp is missing, unreadable, a symlink, a
+     non-regular file, or violates §2.5 root security, mark as **dirty** (still
+     scanning `watch` to capture `T_watch`) so the hook runs and the post-run
+     auto-stamp update fails closed on any tampered stamp path. Otherwise record
+     `T_stamp = mtime(stamp)` at full filesystem nanosecond precision.
 5. **Watching paths (symlinks, VCS skips, and entry cap):** For each path `p`
    in `watch`:
    - `lstat(p)` and `stat(p)`. If missing, dangling, or unreadable,
@@ -333,7 +343,7 @@ Hooks are **never** invoked for:
 
 | Command | `pre-resolve` | `config-writer` | `post-weave` | `post-prune` | `post-deselect` |
 | --- | --- | --- | --- | --- | --- |
-| `upgrade` / `weave` (live) | Yes (`read_only: false`) | If `--autounmask-write` + purely fixable UNSAT | Yes (when wave runs) | No | No |
+| `upgrade` / `weave` (live) | Yes (`read_only: false`) | If `--autounmask-write` + purely fixable UNSAT | Yes (when wave runs or `@world` targets are recorded) | No | No |
 | `upgrade` / `weave` (`-p` / `--dry-run` / non-root pretend) | Yes (`read_only: true`) | Never | Never | No | No |
 | `resolve` | Yes (`read_only: true`) | Never | Never | No | No |
 | `fetch` (native) | Yes (`read_only: dry_run \|\| emit_plan`) | Never | Never | No | No |
@@ -347,8 +357,14 @@ Hooks are **never** invoked for:
 
 Post-transaction hooks never fire when `--ask` is declined (`Quitting.`), when
 non-root write preflight converts a command to `--pretend` or aborts, when
-dependency resolution fails (UNSAT), or when the action list is empty
-(`Nothing to merge.` / `Nothing to clean.` / `Nothing to deselect from @world.`).
+dependency resolution fails (UNSAT), or when the transaction makes no package
+or `@world` changes (`Nothing to merge.` with no `@world` / `@world_sets`
+records, `Nothing to clean.`, or `Nothing to deselect from @world.`). On a
+live non-oneshot `weave` / `upgrade` whose merge action list is empty (for
+example `--noreplace` on an already-installed package or an already-satisfied
+`@custom-set`), `post-weave` DOES fire when `@world` / `@world_sets` targets
+are recorded, after confirming `--ask` (if enabled) and emitting final
+`--json` / `--ndjson` output.
 
 ### 2.5 Security Checks
 
@@ -500,11 +516,14 @@ without requiring `canonicalize`, so cold-start nonexistent paths such as
   `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, and all exported Bash function
   variables (`BASH_FUNC_*`), preventing pre-line-1 shell injection into script
   hooks.
-- **Additionally scrubbed when `euid == 0`:** dynamic-linker and interpreter
-  hijack variables `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `PYTHONPATH`,
-  `PYTHONHOME`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, and
-  `NODE_OPTIONS` (matching `sudo env_reset` hygiene while preserving `PATH`,
-  `HOME`, and `SUDO_USER` / `DOAS_USER`).
+- **Additionally scrubbed when `euid == 0`:** all `LD_*` dynamic-linker
+  environment variables (including `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`,
+  `LD_ORIGIN_PATH`, `LD_DEBUG_OUTPUT`, etc.) plus glibc and interpreter hijack
+  variables `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE`,
+  `PYTHONINSPECT`, `PYTHONBREAKPOINT`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`,
+  `PERL5DB`, `RUBYOPT`, `RUBYLIB`, `NODE_OPTIONS`, `GCONV_PATH`, `LOCPATH`,
+  `NLSPATH`, and `MALLOC_TRACE` (matching `sudo env_reset` hygiene while
+  preserving `PATH`, `HOME`, and `SUDO_USER` / `DOAS_USER`).
 - **Root / config-root alignment:** when CLI `--root` or `--config-root`
   overrides are supplied, `ROOT` / `PORTAGE_CONFIGROOT` are aligned with the
   effective normalized values alongside `MORTIS_ROOT` / `MORTIS_CONFIG_ROOT` so
@@ -700,11 +719,16 @@ Portage configuration in-process and re-solves without re-running `pre-resolve`.
 #### 3.4.3 `post-weave`
 
 Fires after a live `weave` / `upgrade` execution wave finishes
-`finalize_wave()` (`env-update`, `ldconfig`, `@world` recording, `emerge.log`).
-Also fires when a wave ends with partial failures or `aborted: true` so control
-planes can reconcile partial system changes. `weave` / `upgrade` never
-deselects `@world` atoms, so `post-weave` has no `deselected` field (`@world`
-removals are reported exclusively by `post-prune` and `post-deselect`).
+`finalize_wave()` (`env-update`, `ldconfig`, `@world` recording, `emerge.log`),
+or after a live non-oneshot empty-plan `weave` / `upgrade` records explicit
+targets into `@world` / `@world_sets` (such as `--noreplace` on an
+already-installed package or an already-satisfied `@custom-set`, in which case
+`merged`, `unmerged`, and `failed` are empty while `recorded_world` lists the
+recorded entries). Also fires when a wave ends with partial failures or
+`aborted: true` so control planes can reconcile partial system changes. `weave`
+/ `upgrade` never deselects `@world` atoms, so `post-weave` has no `deselected`
+field (`@world` removals are reported exclusively by `post-prune` and
+`post-deselect`).
 
 **Request** (common envelope with `command` in `upgrade|weave`, plus):
 
