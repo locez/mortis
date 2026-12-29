@@ -511,3 +511,39 @@ fn p12_and_d21_per_repo_updates_isolation_and_secondary_query_paths() {
         tree.root.children
     );
 }
+
+#[test]
+fn world_move_uses_the_installed_packages_repository() {
+    for (origin, expected) in [("gentoo", "legacy"), ("overlay", "modern")] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 10);
+        eco.config.updates.entries.push(UpdateEntry::Move {
+            old: "dev-libs/legacy".parse().unwrap(),
+            new: "dev-libs/modern".parse().unwrap(),
+        });
+        eco.config
+            .repo_updates
+            .insert("overlay".into(), eco.config.updates.clone());
+        eco.vdb("dev-libs/legacy-1.0").repo_name(origin);
+        eco.repo("dev-libs/legacy-2.0").repo_name("gentoo");
+        eco.repo("dev-libs/modern-2.0").repo_name("overlay");
+        eco.world(&["dev-libs/legacy"]);
+        let data = eco.build();
+
+        let clean =
+            Engine::depclean_loaded(&data.config, &data.vdb, &DepcleanRequest::default()).unwrap();
+        assert!(clean.remove.is_empty(), "{origin}: {:?}", clean.remove);
+        let report = why(&data.config, &data.vdb, "dev-libs/legacy").unwrap();
+        assert!(report.targets[0].protected);
+        for target in ["@world", "dev-libs/legacy"] {
+            let mut request = req(&[target]);
+            request.update = true;
+            let plan = Engine::resolve_loaded(&data, &request);
+            assert_eq!(
+                cpvs(&plan),
+                [format!("dev-libs/{expected}-2.0")],
+                "{origin}, {target}"
+            );
+        }
+    }
+}

@@ -20,7 +20,7 @@ use serde::Serialize;
 use crate::model::DepClass;
 use crate::target::{TargetError, format_did_you_mean, one_line_desc, parse_bare_template};
 use crate::updates::{
-    IndexedUpdates, ScopedUpdates, build_effective_vdb_index, rewrite_dep_atom, rewrite_dep_expr,
+    IndexedUpdates, ScopedUpdates, build_effective_vdb_index, rewrite_dep_expr,
     vdb_indices_for_effective_cpn,
 };
 
@@ -588,7 +588,7 @@ fn resolve_why_all_target(
                 "invalid target atom '{trimmed}': blockers are not supported"
             )));
         }
-        let atom = rewrite_dep_atom(updates.for_repo(atom.repo.as_deref()), &atom);
+        let atom = updates.rewrite_root_atom(vdb, &atom);
         let exists = repos.by_cpn.contains_key(&atom.cpn)
             || repos.uncached_by_cpn.contains_key(&atom.cpn)
             || !vdb_indices_for_effective_cpn(vdb, vdb_eff, &atom.cpn).is_empty();
@@ -624,10 +624,7 @@ fn resolve_why_all_target(
         return match matches.len() {
             1 => {
                 template.cpn = matches.into_iter().next().unwrap();
-                Ok(rewrite_dep_atom(
-                    updates.for_repo(template.repo.as_deref()),
-                    &template,
-                ))
+                Ok(updates.rewrite_root_atom(vdb, &template))
             }
             0 => {
                 let msg = match format_did_you_mean(all_cpns, trimmed) {

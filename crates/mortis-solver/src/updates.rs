@@ -265,6 +265,21 @@ impl ScopedUpdates {
         self.indexed_for_repo(repo).unwrap_or(&EMPTY_UPDATES)
     }
 
+    /// Unqualified world entries and targets follow the best matching installed
+    /// package. A different overlay may have moved the same name independently.
+    pub(crate) fn rewrite_root_atom(&self, vdb: &VdbIndex, atom: &DepAtom) -> DepAtom {
+        let repo = atom.repo.as_deref().or_else(|| {
+            if !self.scoped_active {
+                return None;
+            }
+            vdb.get(&atom.cpn)
+                .filter(|pkg| atom.matches_pkg(&pkg.cpv, Some(&pkg.slot), Some(&pkg.repo)))
+                .max_by_key(|pkg| (&pkg.cpv.version, pkg.counter))
+                .map(|pkg| pkg.repo.as_str())
+        });
+        self.for_repo(repo).rewrite_dep_atom(atom)
+    }
+
     /// Returns the post-updates effective `(Cpv, Slot)` for an installed VDB package.
     pub(crate) fn effective_vdb_cpv_slot(&self, vdb: &VdbPkg) -> (Cpv, Slot) {
         let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
