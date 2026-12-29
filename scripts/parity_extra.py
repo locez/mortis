@@ -1062,12 +1062,9 @@ def _write_ephemeral_skeleton_tar(tar_path: Path, extra_dirs: list[str], links: 
 
 
 def _cleanup_ephemeral_unroot(unroot_bin: str, base: Path, root: Path, is_rich: bool):
-    try:
-        shutil.rmtree(base)
-        return
-    except OSError:
-        pass
     if is_rich and root.is_dir():
+        # Must clean subuid-owned dirs (e.g. /var/log/portage) inside the namespace
+        # BEFORE host shutil.rmtree deletes root/.unroot/meta.json.
         subprocess.run(
             [
                 unroot_bin, "enter", str(root),
