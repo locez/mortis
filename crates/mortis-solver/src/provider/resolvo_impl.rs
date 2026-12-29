@@ -96,9 +96,9 @@ impl DependencyProvider for PortageProvider<'_> {
             .copied()
             .filter(|&sid| {
                 let matches = match &key {
-                    VersionSetKey::Atom { atom, .. } => {
-                        st.meta.get(&sid).is_some_and(|m| m.matches_atom(atom))
-                    }
+                    VersionSetKey::Atom { atom, .. } => st.meta.get(&sid).is_some_and(|m| {
+                        m.matches_atom(atom) && self.binary_matches_origin(atom, m)
+                    }),
                     VersionSetKey::Blocker {
                         atom, exempt_self, ..
                     } => {
@@ -220,7 +220,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     let (Some(ma), Some(mb)) = (st.meta.get(a), st.meta.get(b)) else {
                         return std::cmp::Ordering::Equal;
                     };
-                    let bucket = |m: &CandidateMeta| -> u8 {
+                    let bucket = |sid: SolvableId, m: &CandidateMeta| -> u8 {
                         if m.excluded.is_some() {
                             return 3;
                         }
@@ -230,7 +230,7 @@ impl DependencyProvider for PortageProvider<'_> {
                         let Some(vm) = vdb_meta_opt else {
                             return 0;
                         };
-                        let any_pref = vm.repo_change_preferred
+                        let any_pref = vm.repo_change_preferred.is_some()
                             || vm.same_ver_rebuild_preferred
                             || vm.speculative_subslot_rebuild
                             || vm.upgrade_ver_preferred
@@ -242,9 +242,9 @@ impl DependencyProvider for PortageProvider<'_> {
                         if m.is_vdb {
                             return 1;
                         }
-                        // A repository switch can also select an older version.
-                        // A fallback from the installed repo needs its own rebuild trigger.
-                        let beats_vdb = (vm.repo_change_preferred && m.repo != vm.repo)
+                        // If the preferred switch fails SAT, no other origin
+                        // or older version inherits its priority over the VDB.
+                        let beats_vdb = vm.repo_change_preferred == Some(sid)
                             || ((vm.same_ver_rebuild_preferred || vm.speculative_subslot_rebuild)
                                 && m.cpv.version >= vm.cpv.version)
                             || (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
@@ -256,8 +256,8 @@ impl DependencyProvider for PortageProvider<'_> {
                                     .is_none_or(|ev| m.cpv.version >= *ev));
                         if beats_vdb { 0 } else { 2 }
                     };
-                    bucket(ma)
-                        .cmp(&bucket(mb))
+                    bucket(*a, ma)
+                        .cmp(&bucket(*b, mb))
                         .then_with(|| self.cmp_replacement(ma, mb, installed_repo))
                 });
             }

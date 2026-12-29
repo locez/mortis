@@ -530,6 +530,27 @@ fn o12_flag_token_scanner_handles_optional_choice_lookahead_without_eating_targe
 }
 
 #[test]
+fn newrepo_is_a_bare_solver_flag_and_does_not_trigger_standalone_sync() {
+    let Command::Weave(w) = parse_line("-pu --newrepo @world").unwrap() else {
+        panic!("expected weave");
+    };
+    assert!(w.request.newrepo && w.explicit.newrepo);
+    assert_eq!(w.request.targets, ["@world"]);
+    for line in [
+        "--newrepo=y @world",
+        "resolve --newrepo=n @world",
+        "--sync --newrepo",
+        "--newrepo --sync @world",
+    ] {
+        assert!(parse_line(line).is_err(), "{line}");
+    }
+    let Command::Weave(w) = parse_line("upgrade --sync --newrepo").unwrap() else {
+        panic!("expected upgrade");
+    };
+    assert!(w.sync && w.request.newrepo);
+}
+
+#[test]
 fn d14_changed_deps_complete_graph_and_selective_cli_flags() {
     let Command::Weave(w1) =
         parse_line("weave --changed-deps --complete-graph --selective=n @world").unwrap()

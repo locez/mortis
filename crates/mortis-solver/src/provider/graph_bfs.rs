@@ -508,7 +508,7 @@ impl PortageProvider<'_> {
                 if !force_rebuild {
                     let upgrade = best_repl.as_ref().is_some_and(|r| {
                         (self.request.update && r.meta().cpv.version > vdb_meta.cpv.version)
-                            || (self.request.newrepo && r.meta().repo != vdb_meta.repo)
+                            || self.repo_change(vdb_meta, r.meta())
                     });
                     if !upgrade {
                         return Some(BfsCandidate::Vdb {

@@ -870,3 +870,15 @@ fn e2_13_make_conf_nocolor_disables_auto_color_unless_overridden() {
     apply_display_defaults(&cfg, &mut v, &mut c_false, &ExplicitFlags::default());
     assert_eq!(c_false, ColorChoice::Auto);
 }
+
+#[test]
+fn newrepo_default_is_a_switch_and_ignores_invalid_assignments() {
+    for (opts, expected) in [
+        ("--newrepo", true),
+        ("--newrepo=y", false),
+        ("--newrepo --newrepo=n", true),
+    ] {
+        let w = replay_weave_defaults(&base_weave(), &cfg_with(opts), false);
+        assert_eq!(w.request.newrepo, expected, "{opts}");
+    }
+}

@@ -409,7 +409,7 @@ impl PortageProvider<'_> {
                     let dep_key = (dep.dep_cpn.clone(), dep.dep_slot.clone());
                     let dep_will_upgrade = self.request.empty_tree
                         || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
-                        || (self.request.update
+                        || ((self.request.update || self.request.newrepo)
                             && (self.request.deep || self.root_target_slots.contains(&dep_key)));
                     dep_will_upgrade
                         && self

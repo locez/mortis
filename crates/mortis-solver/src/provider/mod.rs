@@ -89,8 +89,8 @@ pub(crate) struct CandidateMeta {
     pub(crate) speculative_subslot_rebuild: bool,
     /// True if VDB had a USE (`-N`/`-U`) or `--changed-slot` same-version rebuild trigger.
     pub(crate) same_ver_rebuild_preferred: bool,
-    /// Prefer a replacement from a different repository under `--newrepo`.
-    pub(crate) repo_change_preferred: bool,
+    /// Only this chosen replacement may outrank the VDB on origin alone.
+    pub(crate) repo_change_preferred: Option<SolvableId>,
     /// True if a rebuilt binpkg (`BUILD_TIME != installed BUILD_TIME`) is preferred over VDB.
     pub(crate) rebuilt_binpkg_preferred: bool,
     /// True if a strictly higher version is preferred over VDB (`-u`).

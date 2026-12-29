@@ -664,12 +664,13 @@ fn build_resume_resolve_request(
     req.update = false;
     req.deep = false;
     req.newuse = false;
-    req.newrepo = false;
     req.changed_use = false;
     req.changed_deps = false;
     req.empty_tree = false;
     req.noreplace = false;
-    req.selective = None;
+    // Keep --newrepo ordering for unpinned CPVs, but always replay a
+    // pending merge even if the same version is already installed.
+    req.selective = req.newrepo.then_some(false);
 
     let mut targets = Vec::with_capacity(entries.len());
     let mut seen = HashSet::with_capacity(entries.len());

@@ -157,17 +157,6 @@ impl PortageProvider<'_> {
                 chost: chost.to_owned(),
                 accepted: self.accept_chosts.join(" "),
             })
-        } else if self.request.newrepo
-            && !self.request.usepkgonly
-            && let Some((_, preferred)) = self
-                .visible_repo_candidates(&eff_cpn, Some(&eff_slot.slot))
-                .filter(|(_, meta)| meta.cpv == eff_cpv)
-                .min_by(|(_, a), (_, b)| self.cmp_replacement(a, b, None))
-            && preferred.repo != pkg.repo
-        {
-            Some(ExclusionTag::BinpkgExcluded {
-                reason: format!("--newrepo prefers the ebuild from {}", preferred.repo),
-            })
         } else if !self.request.usepkgonly
             && self.request.changed_slot
             && let Some(eb) = live_ebuild
@@ -233,7 +222,7 @@ impl PortageProvider<'_> {
             is_binpkg: true,
             binpkg_no_equiv_ebuild,
             speculative_subslot_rebuild: false,
-            repo_change_preferred: false,
+            repo_change_preferred: None,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,

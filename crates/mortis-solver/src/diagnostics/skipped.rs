@@ -81,7 +81,13 @@ pub(crate) fn compute_skipped_updates(
                     .version
                     .cmp(&bm.cpv.version)
                     .then_with(|| cm.repo_priority.cmp(&bm.repo_priority))
-                    .then_with(|| bm.repo.cmp(&cm.repo))
+                    .then_with(|| {
+                        if provider.request.newrepo {
+                            cm.repo.cmp(&bm.repo)
+                        } else {
+                            bm.repo.cmp(&cm.repo)
+                        }
+                    })
                     .is_gt()
             });
             if better {
