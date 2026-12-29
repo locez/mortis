@@ -1207,3 +1207,29 @@ fn o05_resume_filters_cross_root_and_prioritizes_saved_myopts_over_default_opts(
         "foreign-root entry must never be retargeted to eroot: {ml:?}"
     );
 }
+
+#[test]
+fn resume_newrepo_keeps_preferred_origin_and_explicit_pins() {
+    let rf = ResumeFixture::new("newrepo");
+    rf.fx.add_pkg("app-misc", "demo-1", "amd64", "MIT", "", "");
+    rf.add_vdb("app-misc", "demo-1", "");
+    let overlay = rf.fx.dir.join("overlay");
+    let rel = "metadata/md5-cache/app-misc/demo-1";
+    fs::create_dir_all(overlay.join("metadata/md5-cache/app-misc")).unwrap();
+    fs::create_dir_all(overlay.join("profiles")).unwrap();
+    fs::write(overlay.join("profiles/repo_name"), "overlay\n").unwrap();
+    fs::write(overlay.join("metadata/layout.conf"), "masters = test\n").unwrap();
+    fs::copy(rf.fx.repo_dir.join(rel), overlay.join(rel)).unwrap();
+    rf.fx.write_repos_conf(&format!("[DEFAULT]\nmain-repo = test\n[test]\nlocation = {}\npriority = 10\n[overlay]\nlocation = {}\npriority = 20\n",rf.fx.repo_dir.display(),overlay.display()));
+    for (favorite, expected) in [("@world", "overlay"), ("app-misc/demo::test", "test")] {
+        rf.write_mtimedb(&json!({"resume":{"favorites":[favorite],"mergelist":[["ebuild",rf.eroot_str(),"app-misc/demo-1","merge"]],"myopts":{"--newrepo":true}}}));
+        let out = rf.run_top(&["--resume", "-p", "--json"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc = parse_single_json(&out.stdout);
+        assert_eq!(doc["actions"][0]["repo"], expected, "{doc}");
+    }
+}

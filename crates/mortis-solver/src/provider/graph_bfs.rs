@@ -497,7 +497,8 @@ impl PortageProvider<'_> {
             }
             if !self.request.empty_tree {
                 let force_rebuild = is_preserved || (is_reinstall_target && !self.is_selective());
-                if !force_rebuild && !(want_check && self.request.update) {
+                if !force_rebuild && !(want_check && (self.request.update || self.request.newrepo))
+                {
                     return Some(BfsCandidate::Vdb {
                         vdb_idx: *vdb_idx,
                         meta: Rc::clone(vdb_meta),
@@ -505,9 +506,10 @@ impl PortageProvider<'_> {
                 }
                 let best_repl = self.best_visible_bfs_replacement(cpn, slot, installed_repo);
                 if !force_rebuild {
-                    let upgrade = best_repl
-                        .as_ref()
-                        .is_some_and(|r| r.meta().cpv.version > vdb_meta.cpv.version);
+                    let upgrade = best_repl.as_ref().is_some_and(|r| {
+                        (self.request.update && r.meta().cpv.version > vdb_meta.cpv.version)
+                            || self.repo_change(vdb_meta, r.meta())
+                    });
                     if !upgrade {
                         return Some(BfsCandidate::Vdb {
                             vdb_idx: *vdb_idx,

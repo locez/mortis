@@ -16,12 +16,13 @@ use crate::model::{ExclusionTag, GroundedAtom, GroundedUseDep};
 use crate::provider::PortageProvider;
 
 /// Tie-breaker ranking concrete candidates in the same slot (higher version,
-/// higher repo priority, lexicographically smaller repo name wins).
+/// higher repo priority, then repository name in the requested order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CandidateSortKey {
     pub(super) version: mortis_pms::Version,
     pub(super) repo_priority: i32,
     pub(super) repo: String,
+    newrepo: bool,
 }
 
 impl CandidateSortKey {
@@ -31,7 +32,13 @@ impl CandidateSortKey {
             .version
             .cmp(&self.version)
             .then_with(|| other.repo_priority.cmp(&self.repo_priority))
-            .then_with(|| self.repo.cmp(&other.repo))
+            .then_with(|| {
+                if self.newrepo {
+                    other.repo.cmp(&self.repo)
+                } else {
+                    self.repo.cmp(&other.repo)
+                }
+            })
     }
 }
 
@@ -451,6 +458,7 @@ pub(super) fn inspect_repo_pkg_gaps(
         selected_candidate_rank: Some(CandidateSortKey {
             version: pkg.cpv.version.clone(),
             repo_priority: cm.repo_priority,
+            newrepo: provider.request.newrepo,
             repo: pkg.repo.clone(),
         }),
         ..Default::default()
@@ -697,6 +705,7 @@ pub(super) fn inspect_binpkg_gaps(
         selected_candidate_rank: Some(CandidateSortKey {
             version: eff_cpv.version.clone(),
             repo_priority: cm.repo_priority,
+            newrepo: provider.request.newrepo,
             repo: pkg.repo.clone(),
         }),
         ..Default::default()

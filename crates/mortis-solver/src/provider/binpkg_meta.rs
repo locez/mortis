@@ -222,6 +222,7 @@ impl PortageProvider<'_> {
             is_binpkg: true,
             binpkg_no_equiv_ebuild,
             speculative_subslot_rebuild: false,
+            repo_change_preferred: None,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,

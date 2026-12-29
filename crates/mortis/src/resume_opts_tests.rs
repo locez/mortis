@@ -65,6 +65,7 @@ fn myopts_serializes_active_flags_explicit_false_and_omits_ephemeral_ui_flags() 
         "--binpkg-changed-deps=n",
         "--binpkg-respect-use=n",
         "--changed-slot",
+        "--newrepo",
         "--changed-deps=y",
         "--complete-graph=y",
         "--selective=n",
@@ -81,6 +82,7 @@ fn myopts_serializes_active_flags_explicit_false_and_omits_ephemeral_ui_flags() 
     for k in [
         "--update",
         "--deep",
+        "--newrepo",
         "--newuse",
         "--changed-deps",
         "--complete-graph",
@@ -140,6 +142,7 @@ fn restore_myopts_beats_emerge_default_opts_and_yields_to_explicit_cli() {
     myopts.insert("--with-bdeps".to_owned(), json!("y"));
     myopts.insert("--exclude".to_owned(), json!(["dev-libs/saved"]));
     myopts.insert("--usepkg-exclude".to_owned(), json!(["dev-libs/savedpkg"]));
+    myopts.insert("--newrepo".to_owned(), json!(true));
     myopts.insert("--changed-deps".to_owned(), json!(true));
     myopts.insert("--complete-graph".to_owned(), json!(true));
     myopts.insert("--selective".to_owned(), json!("n"));
@@ -168,6 +171,7 @@ fn restore_myopts_beats_emerge_default_opts_and_yields_to_explicit_cli() {
     assert!(resumed.request.oneshot);
     assert!(resumed.exec.oneshot);
     assert!(resumed.request.changed_use);
+    assert!(resumed.request.newrepo);
     assert!(resumed.request.changed_deps);
     assert_eq!(resumed.request.complete_graph, Some(true));
     assert_eq!(resumed.request.selective, Some(false));

@@ -114,8 +114,63 @@ impl<'a> PortageProvider<'a> {
         let ebuild_matched = !self.request.usepkgonly && self.atom_has_visible_ebuild(atom);
         self.visible_binpkg_candidates(&atom.cpn, slot)
             .filter(move |(_, m)| {
-                m.matches_atom(atom) && (!ebuild_matched || !m.binpkg_no_equiv_ebuild)
+                m.matches_atom(atom)
+                    && (!ebuild_matched || !m.binpkg_no_equiv_ebuild)
+                    && self.binary_matches_origin(atom, m)
             })
+    }
+
+    /// Compare a binary with the ebuild visible to this atom. A pinned
+    /// repository or USE requirement can change the preferred origin.
+    pub(super) fn binary_matches_origin(
+        &self,
+        atom: &GroundedAtom,
+        binary: &CandidateMeta,
+    ) -> bool {
+        !self.request.newrepo
+            || self.request.usepkgonly
+            || !binary.is_binpkg
+            || self
+                .visible_repo_candidates(&atom.cpn, Some(&binary.slot.slot))
+                .filter(|(_, m)| m.cpv == binary.cpv && m.matches_atom(atom))
+                .min_by(|(_, a), (_, b)| self.cmp_replacement(a, b, None))
+                .is_none_or(|(_, m)| m.repo == binary.repo)
+    }
+
+    /// Without a source ebuild, origin alone can trigger only a reinstall
+    /// of the installed CPV. Other version changes need their own trigger.
+    pub(super) fn repo_change(&self, installed: &CandidateMeta, best: &CandidateMeta) -> bool {
+        if !self.request.newrepo
+            || best.repo == installed.repo
+            || ((self.request.usepkgonly || best.binpkg_no_equiv_ebuild)
+                && best.cpv != installed.cpv)
+        {
+            return false;
+        }
+        // Without -u an unslotted root checks the best ebuild across slots
+        // once, rather than rebuilding every installed slot separately.
+        if !self.request.update
+            && !self.request.usepkgonly
+            && self
+                .root_unslotted_atoms
+                .iter()
+                .any(|a| installed.matches_atom(a))
+        {
+            return self.root_positive_atoms.iter().any(|a| {
+                installed.matches_atom(a)
+                    && self
+                        .best_newrepo_ebuild(a)
+                        .is_some_and(|m| m.slot.slot == best.slot.slot && m.repo == best.repo)
+            });
+        }
+        true
+    }
+
+    pub(super) fn best_newrepo_ebuild(&self, atom: &GroundedAtom) -> Option<Rc<CandidateMeta>> {
+        self.visible_repo_candidates(&atom.cpn, None)
+            .map(|(_, m)| m)
+            .filter(|m| m.matches_atom(atom))
+            .min_by(|a, b| self.cmp_replacement(a, b, None))
     }
 
     /// Returns `true` if `slot` has at least one visible non-VDB candidate
@@ -275,6 +330,7 @@ impl<'a> PortageProvider<'a> {
             is_binpkg: false,
             binpkg_no_equiv_ebuild: false,
             speculative_subslot_rebuild: false,
+            repo_change_preferred: None,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
@@ -353,6 +409,7 @@ impl<'a> PortageProvider<'a> {
             is_binpkg: false,
             binpkg_no_equiv_ebuild: false,
             speculative_subslot_rebuild: false,
+            repo_change_preferred: None,
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
@@ -486,7 +543,9 @@ impl<'a> PortageProvider<'a> {
                 let force_replace = self.request.empty_tree
                     || is_preserved
                     || (is_reinstall_target && !self.is_selective());
-                let upgrade = best_meta.cpv.version > vdb_meta.cpv.version;
+                let upgrade = want_check
+                    && self.request.update
+                    && best_meta.cpv.version > vdb_meta.cpv.version;
                 let same_ver_rebuild = best_meta.cpv.version == vdb_meta.cpv.version
                     && self.has_same_ver_rebuild_trigger(
                         vdb_idx,
@@ -502,7 +561,8 @@ impl<'a> PortageProvider<'a> {
                     && best_meta.is_binpkg
                     && best_meta.build_time != 0
                     && best_meta.build_time != vdb_meta.build_time;
-                if force_replace || upgrade || same_ver_rebuild || rebuilt_binpkg {
+                let repo_change = want_check && self.repo_change(&vdb_meta, &best_meta);
+                if force_replace || upgrade || same_ver_rebuild || repo_change || rebuilt_binpkg {
                     Some(best_meta.slot.effective_subslot().to_owned())
                 } else {
                     Some(vdb_meta.slot.effective_subslot().to_owned())
@@ -668,8 +728,10 @@ impl<'a> PortageProvider<'a> {
                     && top_meta.build_time != vdb_meta.build_time;
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
 
-                if same_ver_rebuild && can_rebuild {
-                    vdb_meta.same_ver_rebuild_preferred = true;
+                let repo_change = want_check && self.repo_change(&vdb_meta, top_meta);
+                if repo_change || (same_ver_rebuild && can_rebuild) {
+                    vdb_meta.repo_change_preferred = repo_change.then_some(*top_sid);
+                    vdb_meta.same_ver_rebuild_preferred = same_ver_rebuild && can_rebuild;
                     vdb_meta.upgrade_ver_preferred = higher_ver;
                     vdb_meta.rebuilt_binpkg_preferred = rebuilt_binpkg;
                     Some(*top_sid)
@@ -724,6 +786,19 @@ impl<'a> PortageProvider<'a> {
         a.binpkg_no_equiv_ebuild
             .cmp(&b.binpkg_no_equiv_ebuild)
             .then_with(|| b.cpv.version.cmp(&a.cpv.version))
+            .then_with(|| {
+                // Choose the ebuild origin before preferring a binary from
+                // that origin. Binary host priority is a separate tie-breaker.
+                if self.request.newrepo && !self.request.usepkgonly && !a.binpkg_no_equiv_ebuild {
+                    let priority =
+                        |m: &CandidateMeta| self.repo_priorities.get(&m.repo).copied().unwrap_or(0);
+                    priority(b)
+                        .cmp(&priority(a))
+                        .then_with(|| b.repo.cmp(&a.repo))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| b.is_binpkg.cmp(&a.is_binpkg))
             .then_with(|| {
                 if a.is_binpkg && b.is_binpkg {

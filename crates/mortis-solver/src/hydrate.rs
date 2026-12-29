@@ -78,6 +78,7 @@ pub(crate) fn collect_initial_seeds(
     if request.update
         || request.deep
         || request.newuse
+        || request.newrepo
         || request.changed_use
         || request.changed_deps
         || request.changed_slot

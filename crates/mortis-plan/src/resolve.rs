@@ -35,6 +35,9 @@ pub struct ResolveRequest {
     /// `-N` / `--newuse`.
     #[serde(default)]
     pub newuse: bool,
+    /// `--newrepo`: rebuild when the preferred repository changes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub newrepo: bool,
     /// `-U` / `--changed-use`.
     #[serde(default)]
     pub changed_use: bool,
@@ -130,6 +133,7 @@ impl Default for ResolveRequest {
             update: false,
             deep: false,
             newuse: false,
+            newrepo: false,
             changed_use: false,
             changed_deps: false,
             complete_graph: None,

@@ -361,6 +361,27 @@ impl PortageProvider<'_> {
             atom.slot.as_ref(),
             self.prefer_installed_slot(is_root),
         );
+        // In selective mode the highest visible ebuild can pull in a new
+        // slot only when it changes the installed package's origin.
+        if self.request.newrepo
+            && !self.request.update
+            && !self.request.usepkgonly
+            && (is_root || self.request.deep)
+            && slots.len() > 1
+            && let Some(best) = self.best_newrepo_ebuild(atom)
+            && let Some((vi, installed)) = self
+                .vdb_indices_for_cpn(&atom.cpn)
+                .iter()
+                .copied()
+                .map(|vi| (vi, self.cached_vdb_meta(vi)))
+                .filter(|(_, m)| m.matches_atom(atom))
+                .max_by(|(_, a), (_, b)| a.cpv.version.cmp(&b.cpv.version))
+            && !self.is_vdb_cli_excluded(vi)
+            && best.repo != installed.repo
+            && let Some(pos) = slots.iter().position(|s| *s == best.slot.slot)
+        {
+            slots[..=pos].rotate_right(1);
+        }
         if self.request.changed_slot && atom.slot.as_ref().and_then(SlotDep::slot).is_none() {
             let mut drop_slots: HashSet<String> = HashSet::new();
             for s in &slots {

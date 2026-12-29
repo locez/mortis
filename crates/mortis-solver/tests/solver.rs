@@ -1363,3 +1363,239 @@ fn nomerge_vdb_only_distinguishes_removed_live_dep_vs_live_kept_vs_missing_ebuil
         "missing live ebuild must not claim vdb_only"
     );
 }
+
+#[test]
+fn newrepo_prefers_visible_ebuild_origin_and_respects_pins() {
+    for (priority, expected) in [(-1100, false), (-1000, true), (50, true)] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), priority);
+        eco.vdb("app-misc/top-1");
+        eco.repo("app-misc/top-1");
+        eco.repo("app-misc/top-1").repo_name("overlay");
+        eco.binpkg("app-misc/top-1", 1);
+        let mut data = eco.build();
+        let mut request = req(&["app-misc/top"]);
+        request.newrepo = true;
+        request.usepkg = true;
+        let plan = Engine::resolve_loaded(&data, &request);
+        if expected {
+            assert_eq!(cpvs(&plan), ["app-misc/top-1"]);
+            assert_eq!(plan.actions[0].repo.as_deref(), Some("overlay"));
+            assert_eq!(plan.actions[0].kind, ActionKind::Ebuild);
+            assert_eq!(plan.actions[0].change, ChangeKind::Reinstall);
+        } else {
+            assert!(plan.actions.is_empty());
+        }
+
+        request.targets = vec!["app-misc/top::gentoo".into()];
+        assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
+        request.targets = vec!["app-misc/top".into()];
+        request.exclude = request.targets.clone();
+        assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
+        request.exclude.clear();
+        data.config
+            .user_package_mask
+            .push("app-misc/top::overlay".into());
+        assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
+    }
+}
+
+#[test]
+fn newrepo_only_traverses_dependencies_when_deep() {
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 50);
+    eco.vdb("app-misc/top-1").rdepend("dev-libs/dep");
+    eco.repo("app-misc/top-1").rdepend("dev-libs/dep");
+    eco.vdb("dev-libs/dep-2");
+    eco.repo("dev-libs/dep-1").repo_name("overlay");
+    eco.world(&["app-misc/top"]);
+    let data = eco.build();
+    let mut request = req(&["@world"]);
+    request.newrepo = true;
+    assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
+    request.deep = true;
+    let plan = Engine::resolve_loaded(&data, &request);
+    assert_eq!(cpvs(&plan), ["dev-libs/dep-1"]);
+    assert_eq!(plan.actions[0].change, ChangeKind::Downgrade);
+    request.newrepo = false;
+    assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
+}
+
+#[test]
+fn newrepo_backtracking_keeps_installed_before_other_repositories_and_older_versions() {
+    for fallback in ["low", "old", "both"] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("high", "/nonexistent/high".into(), 50);
+        eco.add_repo_cfg("low", "/nonexistent/low".into(), -2000);
+        eco.vdb("app-misc/pkg-2");
+        eco.repo("app-misc/pkg-2");
+        eco.repo("app-misc/pkg-2")
+            .repo_name("high")
+            .rdepend("app-misc/missing");
+        if fallback != "old" {
+            eco.repo("app-misc/pkg-2").repo_name("low");
+        }
+        if fallback != "low" {
+            eco.repo("app-misc/pkg-1").repo_name("high");
+        }
+        let data = eco.build();
+        for update in [false, true] {
+            let mut r = req(&["app-misc/pkg"]);
+            r.update = update;
+            r.newrepo = true;
+            let plan = Engine::resolve_loaded(&data, &r);
+            assert!(
+                plan.is_resolved() && plan.actions.is_empty(),
+                "{fallback}, update={update}: {:?} {:?}",
+                plan.conflict,
+                cpvs(&plan)
+            );
+        }
+    }
+}
+
+#[test]
+fn newrepo_binary_only_rebuilds_only_identical_cpvs() {
+    for (version, update, expected) in [
+        (1, false, false),
+        (1, true, false),
+        (2, false, true),
+        (3, false, false),
+        (3, true, true),
+    ] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 50);
+        eco.vdb("app-misc/pkg-2");
+        let binary = format!("app-misc/pkg-{version}");
+        eco.binpkg(&binary, 1).repo_name("overlay");
+        let mut r = req(&["app-misc/pkg"]);
+        r.newrepo = true;
+        r.update = update;
+        r.usepkg = true;
+        r.usepkgonly = true;
+        let plan = Engine::resolve_loaded(&eco.build(), &r);
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        if expected {
+            assert_eq!(cpvs(&plan), [binary]);
+            assert_eq!(plan.actions[0].kind, ActionKind::Binpkg);
+        } else {
+            assert!(
+                plan.actions.is_empty(),
+                "{version}, update={update}: {:?}",
+                cpvs(&plan)
+            );
+        }
+    }
+}
+
+#[test]
+fn newrepo_matches_binary_origin_after_repo_and_use_constraints() {
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 50);
+    eco.repo("app-misc/pkg-1").iuse("+foo");
+    eco.repo("app-misc/pkg-1").repo_name("overlay").iuse("-foo");
+    eco.binpkg("app-misc/pkg-1", 1)
+        .iuse("+foo")
+        .use_flags(&["foo"]);
+    eco.repo("app-misc/parent-1").rdepend("app-misc/pkg[foo]");
+    let data = eco.build();
+    for (target, kind, repo) in [
+        ("app-misc/pkg", ActionKind::Ebuild, "overlay"),
+        ("app-misc/pkg::gentoo", ActionKind::Binpkg, "gentoo"),
+        ("app-misc/parent", ActionKind::Binpkg, "gentoo"),
+    ] {
+        let mut r = req(&[target]);
+        r.newrepo = true;
+        r.usepkg = true;
+        let plan = Engine::resolve_loaded(&data, &r);
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        let action = plan
+            .actions
+            .iter()
+            .find(|a| a.cpv == "app-misc/pkg-1")
+            .unwrap();
+        assert_eq!(action.kind, kind, "{target}");
+        assert_eq!(action.repo.as_deref(), Some(repo));
+    }
+}
+
+#[test]
+fn newrepo_binary_without_equivalent_requires_a_justifying_atom() {
+    let mut eco = EcoBuilder::new();
+    eco.repo("app-misc/pkg-1");
+    eco.binpkg("app-misc/pkg-2", 1).repo_name("overlay");
+    eco.repo("app-misc/block-1")
+        .rdepend("!app-misc/pkg:0::gentoo");
+    let data = eco.build();
+    let mut r = req(&["app-misc/pkg", "app-misc/block"]);
+    r.newrepo = true;
+    r.usepkg = true;
+    assert!(!Engine::resolve_loaded(&data, &r).is_resolved());
+    r.targets[0] = "=app-misc/pkg-2".into();
+    let plan = Engine::resolve_loaded(&data, &r);
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    assert!(
+        plan.actions
+            .iter()
+            .any(|a| a.cpv == "app-misc/pkg-2" && a.kind == ActionKind::Binpkg)
+    );
+}
+
+#[test]
+fn newrepo_subslot_rebuild_without_update() {
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 50);
+    eco.vdb("dev-libs/lib-1").slot("0/1");
+    eco.repo("dev-libs/lib-1").slot("0/1");
+    eco.repo("dev-libs/lib-1").slot("0/2").repo_name("overlay");
+    eco.vdb("app-misc/consumer-1").rdepend("dev-libs/lib:0/1=");
+    eco.repo("app-misc/consumer-1").rdepend("dev-libs/lib:=");
+    let data = eco.build();
+    for (target, deep) in [("dev-libs/lib", false), ("app-misc/consumer", true)] {
+        let mut r = req(&[target]);
+        r.newrepo = true;
+        r.deep = deep;
+        let plan = Engine::resolve_loaded(&data, &r);
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        assert_eq!(
+            cpvs(&plan),
+            ["dev-libs/lib-1", "app-misc/consumer-1"],
+            "{target}"
+        );
+        assert_eq!(plan.actions[1].change, ChangeKind::SlotRebuild);
+    }
+}
+
+#[test]
+fn newrepo_unslotted_checks_best_visible_origin_across_slots_without_update() {
+    for (same_slot_overlay, new_origin) in [
+        (false, "overlay"),
+        (true, "gentoo"),
+        (true, "overlay"),
+        (false, "gentoo"),
+    ] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", "/nonexistent/overlay".into(), 50);
+        eco.vdb("app-misc/ms-1").slot("1");
+        eco.repo("app-misc/ms-1").slot("1");
+        if same_slot_overlay {
+            eco.repo("app-misc/ms-1").slot("1").repo_name("overlay");
+        }
+        eco.repo("app-misc/ms-2").slot("2").repo_name(new_origin);
+        let data = eco.build();
+        let mut r = req(&["app-misc/ms"]);
+        r.newrepo = true;
+        let plan = Engine::resolve_loaded(&data, &r);
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        if new_origin == "overlay" {
+            assert_eq!(cpvs(&plan), ["app-misc/ms-2"]);
+        } else {
+            assert!(plan.actions.is_empty(), "{:?}", cpvs(&plan));
+        }
+        r.targets = vec!["app-misc/ms:1".into()];
+        assert_eq!(
+            Engine::resolve_loaded(&data, &r).actions.len(),
+            usize::from(same_slot_overlay)
+        );
+    }
+}

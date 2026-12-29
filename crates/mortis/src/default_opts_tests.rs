@@ -781,9 +781,11 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
 
 #[test]
 fn d14_and_o17_default_opts_cover_solver_modes_and_deps_with_bdeps() {
-    let cfg = cfg_with("--changed-deps=y --complete-graph=y --selective=n --with-bdeps=y");
+    let cfg =
+        cfg_with("--newrepo --changed-deps=y --complete-graph=y --selective=n --with-bdeps=y");
 
     let w = replay_weave_defaults(&base_weave(), &cfg, false);
+    assert!(w.request.newrepo);
     assert!(w.request.changed_deps);
     assert_eq!(w.request.complete_graph, Some(true));
     assert_eq!(w.request.selective, Some(false));
@@ -867,4 +869,16 @@ fn e2_13_make_conf_nocolor_disables_auto_color_unless_overridden() {
     let mut c_false = ColorChoice::Auto;
     apply_display_defaults(&cfg, &mut v, &mut c_false, &ExplicitFlags::default());
     assert_eq!(c_false, ColorChoice::Auto);
+}
+
+#[test]
+fn newrepo_default_is_a_switch_and_ignores_invalid_assignments() {
+    for (opts, expected) in [
+        ("--newrepo", true),
+        ("--newrepo=y", false),
+        ("--newrepo --newrepo=n", true),
+    ] {
+        let w = replay_weave_defaults(&base_weave(), &cfg_with(opts), false);
+        assert_eq!(w.request.newrepo, expected, "{opts}");
+    }
 }
