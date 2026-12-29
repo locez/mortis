@@ -12,7 +12,7 @@
 //! live in [`crate::portage_merge`] and are re-exported here for convenience.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mortis_pms::{Cpv, PackagePattern, Slot};
+use mortis_merge::pkg_env::{matching_package_env_maps, resolve_pkg_features, resolve_pkg_var};
+use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -28,11 +29,16 @@ use tokio::process::Command;
 use crate::admission::portage_tmpdir_for_pkg;
 pub use crate::build_log::{FAILURE_LOG_TAIL_LINES, append_log_note, read_log_tail};
 use crate::build_log::{PhaseWatcherGuard, extract_failure_details, format_build_failure};
+use crate::portage_merge::PYTHON_ENV_SCRUB;
 pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
+use crate::runner_env::{
+    MAX_BUILD_INFO_BYTES, apply_ionice_best_effort, backfill_build_id_from_pkgdir,
+    parse_portage_niceness, pkg_test_allowed, scan_ebuild_test_meta, target_nice_priority,
+};
 use crate::safe_fs::{
-    ensure_real_dir_chain, ensure_safe_log_dir, random_u64, read_regular_to_string_nofollow,
-    remove_path_nofollow, sanitize_eprefix, validate_build_id, verify_existing_real_dir_chain,
-    verify_real_dir,
+    ensure_real_dir_chain, ensure_safe_log_dir, is_root_slash, random_u64,
+    read_regular_to_string_nofollow, remove_dir_all_writable, remove_path_nofollow,
+    sanitize_eprefix, validate_build_id, verify_existing_real_dir_chain, verify_real_dir,
 };
 use crate::seam::{
     BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError, ExecEventSink,
@@ -40,9 +46,6 @@ use crate::seam::{
 };
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Upper bound when reading small `build-info/` control files (`S-06`).
-const MAX_BUILD_INFO_BYTES: u64 = 1024 * 1024;
 
 /// Maximum attempts to create a unique random-nonce log file (`S-03`).
 const LOG_CREATE_ATTEMPTS: usize = 32;
@@ -223,7 +226,7 @@ impl PortageBuildRunner {
         task: &BuildTask,
         phase_tag: &str,
         phases: &[&str],
-        extra_env: &[(String, String)],
+        opts: &BuildEnv,
         sink: Option<Arc<dyn ExecEventSink>>,
     ) -> Result<PathBuf, ExecError> {
         let (log_path, log_file) = self
@@ -231,24 +234,90 @@ impl PortageBuildRunner {
             .map_err(ExecError::Io)?;
         let stderr_file = log_file.try_clone().map_err(ExecError::Io)?;
 
+        let eff_config_root = if self.config.config_root.as_os_str().is_empty() {
+            Path::new("/")
+        } else {
+            self.config.config_root.as_path()
+        };
+        let eff_root = if self.config.root.as_os_str().is_empty() {
+            Path::new("/")
+        } else {
+            self.config.root.as_path()
+        };
+
         let mut cmd = Command::new(&self.config.ebuild_bin);
-        cmd.arg(&task.ebuild_path);
+        cmd.arg("--ignore-default-opts").arg(&task.ebuild_path);
         for phase in phases {
             cmd.arg(phase);
         }
-        cmd.env("PORTAGE_CONFIGROOT", &self.config.config_root)
-            .env("ROOT", &self.config.root)
+        // E1-02 / E1-08 / E3-07 / E3-08 / E3-10: scrub ambient Python, Make,
+        // sandbox, quiet, and default-opts env vars before applying BuildEnv.
+        for key in PYTHON_ENV_SCRUB {
+            cmd.env_remove(key);
+        }
+        for key in [
+            "GNUMAKEFLAGS",
+            "MFLAGS",
+            "MAKEFLAGS",
+            "SANDBOX_ACTIVE",
+            "SANDBOX_ON",
+            "PORTAGE_QUIET",
+            "EBUILD_DEFAULT_OPTS",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PORTAGE_CONFIGROOT", eff_config_root)
+            .env("ROOT", eff_root)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(stderr_file))
             .process_group(0)
             .kill_on_drop(true);
+        if is_root_slash(eff_root) {
+            cmd.env("SYSROOT", "/");
+        }
+        if let Some(cfg) = self.config.portage_config.as_ref() {
+            let eprefix = if !cfg.eprefix.is_empty() {
+                cfg.eprefix.as_str()
+            } else {
+                cfg.vars.get("EPREFIX").map(String::as_str).unwrap_or("")
+            };
+            cmd.env("EPREFIX", eprefix);
+            if !cfg.env_overrides.contains_key("MAKEOPTS")
+                && !opts.env_vars.iter().any(|(k, _)| k == "MAKEOPTS")
+            {
+                cmd.env_remove("MAKEOPTS");
+            }
+        }
         if !task.replacing_versions.is_empty() {
             cmd.env("REPLACING_VERSIONS", task.replacing_versions.join(" "));
         }
-        for (k, v) in extra_env {
+        for key in &opts.env_remove {
+            cmd.env_remove(key);
+        }
+        for (k, v) in &opts.env_vars {
             cmd.env(k, v);
         }
+        for (k, v) in &opts.env_vars_os {
+            cmd.env(k, v);
+        }
+
+        // E2-12: apply PORTAGE_NICENESS via setpriority(2) in pre_exec.
+        if let Some(target_nice) = self.effective_niceness(task) {
+            #[allow(unsafe_code)]
+            // SAFETY: `setpriority(2)` is async-signal-safe and mutates only
+            // the newly forked child process prior to `execve`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, target_nice);
+                    Ok(())
+                });
+            }
+        }
+
+        let ionice_cmd = self.effective_ionice_command(task);
 
         let mut child = cmd.spawn().map_err(|e| {
             ExecError::Build(Box::new(BuildFailure {
@@ -263,6 +332,9 @@ impl PortageBuildRunner {
         // Declared after `child` so on future drop/abort `pg_guard` signals
         // `-pgid` before `child` is dropped/reaped (immune to PID recycling).
         let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+        if let (Some(pid), Some(ionice)) = (child.id(), ionice_cmd.as_deref()) {
+            apply_ionice_best_effort(ionice, pid).await;
+        }
         let watcher = (phase_tag == "build")
             .then_some(sink)
             .flatten()
@@ -309,64 +381,100 @@ impl PortageBuildRunner {
             })))
         }
     }
-    fn for_each_pkg_env_var(&self, task: &BuildTask, key: &str, mut f: impl FnMut(&str)) {
-        let Some(cfg) = self.config.portage_config.as_ref() else {
-            return;
-        };
-        let Ok(cpv) = task.cpv.parse::<Cpv>() else {
-            return;
-        };
-        let slot = task.slot.parse::<Slot>().ok();
-        for (pattern_str, env_names) in &cfg.user_package_env {
-            let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                continue;
-            };
-            if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
-                continue;
-            }
-            for env_name in env_names {
-                if let Some(val) = cfg.env_files.get(env_name).and_then(|m| m.get(key)) {
-                    f(val);
-                }
-            }
-        }
+    fn effective_niceness(&self, task: &BuildTask) -> Option<libc::c_int> {
+        let cfg = self.config.portage_config.as_ref()?;
+        let raw = resolve_pkg_var(
+            cfg,
+            "PORTAGE_NICENESS",
+            &task.cpv,
+            &task.slot,
+            task.repo.as_deref(),
+        )?;
+        parse_portage_niceness(&raw).and_then(target_nice_priority)
     }
 
-    fn for_each_pkg_env_feature(&self, task: &BuildTask, mut f: impl FnMut(&str)) {
-        self.for_each_pkg_env_var(task, "FEATURES", |raw| {
-            raw.split_whitespace().for_each(&mut f);
-        });
+    fn effective_ionice_command(&self, task: &BuildTask) -> Option<String> {
+        let cfg = self.config.portage_config.as_ref()?;
+        resolve_pkg_var(
+            cfg,
+            "PORTAGE_IONICE_COMMAND",
+            &task.cpv,
+            &task.slot,
+            task.repo.as_deref(),
+        )
+        .filter(|s| !s.trim().is_empty())
     }
 
     /// Returns `true` when `FEATURES=buildpkg` (or `FEATURES=buildsyspkg` for
-    /// `@system` packages, including per-package `/etc/portage/package.env`
-    /// `FEATURES` overrides) requires running Portage's `package` phase.
+    /// `@system` packages, in strict Portage `env > pkg > conf` order honoring
+    /// `FEATURES="-*"`) requires running Portage's `package` phase.
     fn should_build_pkg(&self, task: &BuildTask) -> bool {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return false;
         };
-        let mut buildpkg = cfg.features.contains("buildpkg");
-        let mut buildsyspkg = cfg.features.contains("buildsyspkg");
-        self.for_each_pkg_env_feature(task, |tok| match tok {
-            "buildpkg" => buildpkg = true,
-            "-buildpkg" => buildpkg = false,
-            "buildsyspkg" => buildsyspkg = true,
-            "-buildsyspkg" => buildsyspkg = false,
-            _ => {}
-        });
-        buildpkg || (buildsyspkg && task.in_system)
+        let feats = resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref());
+        feats.contains("buildpkg") || (feats.contains("buildsyspkg") && task.in_system)
     }
 
-    /// Resolves effective `FEATURES=test` for `task` including per-package
-    /// `/etc/portage/package.env` overrides (`test` / `-test`).
+    /// Returns `true` when `FEATURES=fail-clean` is active and `noclean` is not
+    /// (in strict `env > pkg > conf` order honoring `FEATURES="-*"`) (`E3-10`).
+    fn should_fail_clean(&self, task: &BuildTask) -> bool {
+        let Some(cfg) = self.config.portage_config.as_ref() else {
+            return false;
+        };
+        let feats = resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref());
+        feats.contains("fail-clean") && !feats.contains("noclean")
+    }
+
+    /// Resolves whether `"test"` should be passed to `ebuild` (`E2-01`/`E3-06`).
+    /// Never passes `"test"` when `USE=-test`, `use.mask`, or `RESTRICT=test`
+    /// disabled tests (preventing `ebuild(1)` `EBUILD_FORCE_TEST=1` override).
     fn should_run_tests(&self, task: &BuildTask) -> bool {
-        let mut run = task.run_tests;
-        self.for_each_pkg_env_feature(task, |tok| match tok {
-            "test" => run = true,
-            "-test" => run = false,
-            _ => {}
-        });
-        run
+        if !task.run_tests {
+            return false;
+        }
+        let Some(cfg) = self.config.portage_config.as_ref() else {
+            return true;
+        };
+        let feats = resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref());
+        let has_feat_cfg = cfg.features.contains("test")
+            || cfg.env_overrides.contains_key("FEATURES")
+            || matching_package_env_maps(cfg, &task.cpv, &task.slot, task.repo.as_deref())
+                .iter()
+                .any(|m| m.contains_key("FEATURES"));
+        if has_feat_cfg && !feats.contains("test") {
+            return false;
+        }
+        if let Some(meta) = scan_ebuild_test_meta(&task.ebuild_path) {
+            return pkg_test_allowed(
+                cfg,
+                &task.cpv,
+                &task.slot,
+                task.repo.as_deref(),
+                &meta.eapi,
+                &meta.keywords,
+                &meta.iuse,
+                &meta.restrict,
+                &meta.properties,
+                None,
+            );
+        }
+        true
+    }
+
+    async fn cleanup_failed_build_dir(&self, task: &BuildTask) {
+        if !self.should_fail_clean(task) {
+            return;
+        }
+        let (Some(bdir), _) = self.staged_paths(task) else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            if verify_real_dir(&bdir).is_ok() {
+                let _ = remove_dir_all_writable(&bdir);
+            }
+        })
+        .await;
     }
 }
 
@@ -400,7 +508,7 @@ impl BuildRunner for PortageBuildRunner {
                 return Ok(());
             }
             let _ = self
-                .run_ebuild_logged(task, "pretend", &["pretend"], &[], None)
+                .run_ebuild_logged(task, "pretend", &["pretend"], &BuildEnv::default(), None)
                 .await?;
             Ok(())
         })
@@ -418,16 +526,28 @@ impl BuildRunner for PortageBuildRunner {
             let build_pkg = self.should_build_pkg(task);
             let split_pkg = build_pkg && self.needs_split_package_phase(task);
             let phases = build_phase_args(run_tests, build_pkg && !split_pkg);
-            let log_path = self
-                .run_ebuild_logged(task, "build", &phases, &opts.env_vars, sink)
-                .await?;
+            let log_path = match self
+                .run_ebuild_logged(task, "build", &phases, opts, sink)
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    self.cleanup_failed_build_dir(task).await;
+                    return Err(err);
+                }
+            };
             let (build_dir, image_dir) = self.staged_paths(task);
             if let (Some(bdir), Some(pcfg)) =
                 (build_dir.as_deref(), self.config.portage_config.as_ref())
             {
                 if split_pkg && let Some(idir) = image_dir.as_deref() {
-                    self.run_package_phase_with_mask(task, opts, bdir, idir, pcfg)
-                        .await?;
+                    if let Err(err) = self
+                        .run_package_phase_with_mask(task, opts, bdir, idir, pcfg)
+                        .await
+                    {
+                        self.cleanup_failed_build_dir(task).await;
+                        return Err(err);
+                    }
                 } else if build_pkg {
                     backfill_build_id_from_pkgdir(
                         &bdir.join("build-info"),
@@ -451,7 +571,7 @@ impl BuildRunner for PortageBuildRunner {
     fn clean<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
         Box::pin(async move {
             let _ = self
-                .run_ebuild_logged(task, "clean", &["clean"], &[], None)
+                .run_ebuild_logged(task, "clean", &["clean"], &BuildEnv::default(), None)
                 .await?;
             Ok(())
         })
@@ -566,28 +686,28 @@ async fn run_command_pgrp_stderr(cmd: &mut Command) -> io::Result<(ExitStatus, V
 }
 
 impl PortageBuildRunner {
-    /// Resolves effective `FEATURES=packdebug` honoring global `FEATURES` and
-    /// per-package `/etc/portage/package.env` (`packdebug` / `-packdebug`).
+    /// Resolves effective `FEATURES=packdebug` in strict Portage `env > pkg > conf`
+    /// order honoring `FEATURES="-*"` (`E2-01`).
     fn effective_packdebug(&self, task: &BuildTask) -> bool {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return false;
         };
-        let mut packdebug = cfg.features.contains("packdebug");
-        self.for_each_pkg_env_feature(task, |tok| match tok {
-            "packdebug" => packdebug = true,
-            "-packdebug" => packdebug = false,
-            _ => {}
-        });
-        packdebug
+        resolve_pkg_features(cfg, &task.cpv, &task.slot, task.repo.as_deref()).contains("packdebug")
     }
 
     fn effective_pkg_install_mask(&self, task: &BuildTask) -> Vec<String> {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return Vec::new();
         };
-        let mut mask = cfg.var("PKG_INSTALL_MASK").unwrap_or("").to_owned();
-        self.for_each_pkg_env_var(task, "PKG_INSTALL_MASK", |val| mask = val.to_owned());
-        mask.split_whitespace().map(str::to_owned).collect()
+        resolve_pkg_var(
+            cfg,
+            "PKG_INSTALL_MASK",
+            &task.cpv,
+            &task.slot,
+            task.repo.as_deref(),
+        )
+        .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
     }
 
     fn needs_split_package_phase(&self, task: &BuildTask) -> bool {
@@ -674,7 +794,7 @@ impl PortageBuildRunner {
         }
 
         let pkg_res = self
-            .run_ebuild_logged(task, "package", &["package"], &opts.env_vars, None)
+            .run_ebuild_logged(task, "package", &["package"], opts, None)
             .await;
         if let Some(mut guard) = restore_guard {
             guard.restore_now().map_err(ExecError::Io)?;
@@ -766,7 +886,12 @@ async fn ensure_packdebug_tarball(
     if has_lib_debug {
         cmd.arg("./usr/lib/debug");
     }
-    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    cmd.env_remove("TAR_OPTIONS")
+        .env_remove("XZ_OPT")
+        .env_remove("XZ_DEFAULTS")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     let (status, stderr_bytes) =
         run_command_pgrp_stderr(&mut cmd)
             .await
@@ -832,65 +957,6 @@ async fn copy_image_tree_for_pkg(src: &Path, dst: &Path) -> Result<(), ExecError
         )));
     }
     Ok(())
-}
-
-/// Backfills `build-info/BUILD_ID` from `$PKGDIR/Packages` when `ebuild package`
-/// allocated a multi-instance `BUILD_ID` via `bintree.inject()` without writing
-/// `build-info/BUILD_ID` (matching `emerge`'s `EbuildBuild` VDB metadata).
-fn backfill_build_id_from_pkgdir(build_info: &Path, pkgdir: &Path, cpv: &str) {
-    let bid_path = build_info.join("BUILD_ID");
-    if fs::symlink_metadata(&bid_path).is_ok() {
-        return;
-    }
-    let md5 = match read_regular_to_string_nofollow(
-        &build_info.join("BINPKGMD5"),
-        MAX_BUILD_INFO_BYTES,
-    ) {
-        Ok(s) if !s.trim().is_empty() => s.trim().to_owned(),
-        _ => return,
-    };
-    let Ok(index) = fs::read_to_string(pkgdir.join("Packages")) else {
-        return;
-    };
-    let pf = cpv.split_once('/').map(|(_, pf)| pf).unwrap_or(cpv);
-    for block in index.split("\n\n").skip(1) {
-        let (mut b_cpv, mut b_md5, mut b_id, mut b_path) = (None, None, None, None);
-        for line in block.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                match k.trim() {
-                    "CPV" => b_cpv = Some(v.trim()),
-                    "MD5" => b_md5 = Some(v.trim()),
-                    "BUILD_ID" => b_id = Some(v.trim()),
-                    "PATH" => b_path = Some(v.trim()),
-                    _ => {}
-                }
-            }
-        }
-        if b_cpv == Some(cpv) && b_md5 == Some(md5.as_str()) {
-            let resolved = b_id
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                .or_else(|| {
-                    let fname = b_path?.rsplit('/').next()?;
-                    let stem = fname
-                        .strip_suffix(".gpkg.tar")
-                        .or_else(|| fname.strip_suffix(".xpak"))?;
-                    let rest = stem.strip_prefix(pf)?.strip_prefix('-')?;
-                    (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
-                });
-            if let Some(id) = resolved {
-                if let Ok(mut f) = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o644)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&bid_path)
-                {
-                    let _ = writeln!(f, "{id}");
-                }
-                return;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

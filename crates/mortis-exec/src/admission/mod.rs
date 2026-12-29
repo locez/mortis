@@ -17,13 +17,14 @@
 mod caps;
 mod probe;
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::jobserver::FifoJobserver;
 use crate::seam::BuildEnv;
 
 use caps::apply_jobs_flag;
-pub(crate) use caps::strip_jobs_tokens;
+pub(crate) use caps::sandbox_write_for_pkg_os;
 pub use caps::{
     ExistingCaps, existing_caps_for_pkg, is_mega_package, parse_checkreqs_memory, parse_jobs_flag,
     portage_tmpdir_for_pkg, portage_tmpdir_override, sandbox_write_for_pkg,
@@ -341,13 +342,33 @@ impl AdmissionController {
     /// jobserver `MAKEFLAGS` + `SANDBOX_WRITE` while **never overriding an
     /// explicit user `-j` cap (especially `-j1`)** from `make.conf` or
     /// `/etc/portage/package.env`.
+    ///
+    /// Never inherits arbitrary ambient `MAKEFLAGS` (`E1-08`): emits clean
+    /// `MAKEFLAGS="-j<base_k> --jobserver-auth=fifo:<path>"` when attached,
+    /// and marks `MAKEFLAGS`, `GNUMAKEFLAGS`, `MFLAGS` (plus `MAKEOPTS` when
+    /// deferring to `make.conf`/`package.env`) in [`BuildEnv::env_remove`].
     pub fn build_env(
         &self,
         allocated_jobs: usize,
         caps: &ExistingCaps,
         jobserver: Option<&FifoJobserver>,
-        existing_makeflags: Option<&str>,
+        _existing_makeflags: Option<&str>,
         existing_sandbox_write: Option<&str>,
+    ) -> BuildEnv {
+        self.build_env_os(
+            allocated_jobs,
+            caps,
+            jobserver,
+            existing_sandbox_write.map(OsStr::new),
+        )
+    }
+
+    pub(crate) fn build_env_os(
+        &self,
+        allocated_jobs: usize,
+        caps: &ExistingCaps,
+        jobserver: Option<&FifoJobserver>,
+        existing_sandbox_write: Option<&OsStr>,
     ) -> BuildEnv {
         let base_k = allocated_jobs
             .max(1)
@@ -358,24 +379,32 @@ impl AdmissionController {
         let k_cargo = base_k.min(caps.cargo_jobs.unwrap_or(usize::MAX)).max(1);
 
         let mut env_vars = Vec::with_capacity(6);
+        let mut env_vars_os = Vec::new();
+        let mut env_remove = vec!["GNUMAKEFLAGS".to_owned(), "MFLAGS".to_owned()];
         env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
         env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
 
         // GNU Make 4.4+ resets/disables the FIFO jobserver if `-jN` is passed on
         // the command line via `emake` (`MAKEOPTS`), so we strip `-j` from
-        // `MAKEOPTS` while exporting `-j<base_k> --jobserver-auth=fifo:<path>`
+        // `MAKEOPTS` while exporting clean `-j<base_k> --jobserver-auth=fifo:<path>`
         // in `MAKEFLAGS`. Gentoo's `multiprocessing.eclass` (`_get_all_makeopts`)
         // reads `${MAKEOPTS} ${GNUMAKEFLAGS} ${MAKEFLAGS}`, so `makeopts_jobs`
         // / `get_makeopts_jobs` still recover `<base_k>` cleanly.
         // Attach the FIFO only when `base_k > 1` and any explicit `MAKEOPTS -j`
-        // cap is >= `js.capacity()`; otherwise omit the FIFO and tighten
-        // `MAKEOPTS` when `make_jobs != Some(base_k)`.
+        // cap is >= `js.capacity()`; otherwise remove `MAKEFLAGS` and tighten
+        // `MAKEOPTS` (or remove ambient `MAKEOPTS` when deferring to config).
         let attach_jobserver =
             jobserver.filter(|js| base_k > 1 && caps.make_jobs.is_none_or(|m| m >= js.capacity()));
         if let Some(js) = attach_jobserver {
             let sanitized = strip_jobs_flag(caps.raw_makeopts.as_deref().unwrap_or_default());
             env_vars.push(("MAKEOPTS".to_owned(), sanitized));
-            env_vars.extend(js.env_overrides(base_k, existing_makeflags, existing_sandbox_write));
+            env_vars.push(("MAKEFLAGS".to_owned(), js.makeflags_value(None, base_k)));
+            let sb_os = js.sandbox_write_value_os(existing_sandbox_write);
+            if let Some(sb_utf8) = sb_os.to_str() {
+                env_vars.push(("SANDBOX_WRITE".to_owned(), sb_utf8.to_owned()));
+            } else {
+                env_vars_os.push((OsString::from("SANDBOX_WRITE"), sb_os));
+            }
             // Gentoo's `ninja-utils.eclass` connects Ninja 1.13+ to the shared
             // FIFO jobserver only when `NINJAOPTS` omits `-j`; keep `-j` only
             // when the user explicitly capped Ninja below FIFO capacity.
@@ -386,11 +415,20 @@ impl AdmissionController {
                 env_vars.push(("NINJAOPTS".to_owned(), strip_jobs_flag(raw_ninja)));
             }
         } else {
+            env_remove.push("MAKEFLAGS".to_owned());
             let ninjaopts = apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja);
             env_vars.push(("NINJAOPTS".to_owned(), ninjaopts));
             if caps.make_jobs != Some(base_k) {
                 let bounded = apply_jobs_flag(caps.raw_makeopts.as_deref(), base_k);
                 env_vars.push(("MAKEOPTS".to_owned(), bounded));
+            } else if caps.makeopts_from_env {
+                if let Some(raw) = caps.raw_makeopts.as_deref() {
+                    env_vars.push(("MAKEOPTS".to_owned(), raw.to_owned()));
+                }
+            } else {
+                // Defer to `make.conf`/`package.env` without letting ambient
+                // process `MAKEOPTS` shadow `package.env` (`E3-07`).
+                env_remove.push("MAKEOPTS".to_owned());
             }
         }
 
@@ -398,6 +436,8 @@ impl AdmissionController {
             parallel_jobs: base_k,
             jobserver_fifo: attach_jobserver.map(|js| js.path().to_path_buf()),
             env_vars,
+            env_vars_os,
+            env_remove,
         }
     }
 
@@ -615,6 +655,22 @@ mod tests {
         assert_eq!(get_env(&env, "CARGO_BUILD_JOBS"), Some("1"));
         assert_eq!(get_env(&env, "MAKEFLAGS"), None);
         assert_eq!(get_env(&env, "MAKEOPTS"), None);
+        assert!(env.env_remove.contains(&"MAKEFLAGS".to_owned()));
+        assert!(env.env_remove.contains(&"GNUMAKEFLAGS".to_owned()));
+        assert!(env.env_remove.contains(&"MFLAGS".to_owned()));
+        assert!(env.env_remove.contains(&"MAKEOPTS".to_owned()));
+
+        // 1b. Explicit env_overrides MAKEOPTS="-j1" emits MAKEOPTS instead of removing it.
+        let caps_env_j1 = ExistingCaps {
+            make_jobs: Some(1),
+            raw_makeopts: Some("-j1".into()),
+            makeopts_from_env: true,
+            ..ExistingCaps::default()
+        };
+        let env_explicit = ctrl.build_env(8, &caps_env_j1, Some(&js), Some("-j32"), None);
+        assert_eq!(get_env(&env_explicit, "MAKEOPTS"), Some("-j1"));
+        assert!(!env_explicit.env_remove.contains(&"MAKEOPTS".to_owned()));
+        assert!(env_explicit.env_remove.contains(&"MAKEFLAGS".to_owned()));
 
         // 2. Explicit package.env -j2 (< FIFO capacity 8): omit FIFO so Make cannot grab 8 tokens.
         let caps_j2 = ExistingCaps {
@@ -638,6 +694,7 @@ mod tests {
             raw_ninjaopts: Some("-l 8 -j2".into()),
             cmake_jobs: Some(3),
             cargo_jobs: None,
+            ..ExistingCaps::default()
         };
         let env_throttled = ctrl.build_env(1, &caps_12, Some(&js), None, None);
         assert_eq!(
@@ -653,7 +710,8 @@ mod tests {
         );
 
         // 4. Normal parallel build (make_jobs 12 >= FIFO 8, base_k=6): attach FIFO & strip -j from MAKEOPTS.
-        let env2 = ctrl.build_env(6, &caps_12, Some(&js), None, Some("/dev/null"));
+        // Arbitrary ambient MAKEFLAGS (`-k --foo`) must NOT leak into clean FIFO MAKEFLAGS (`E1-08`).
+        let env2 = ctrl.build_env(6, &caps_12, Some(&js), Some("-k -j32"), Some("/dev/null"));
         assert_eq!(
             (env2.parallel_jobs, env2.jobserver_fifo.is_some()),
             (6, true)

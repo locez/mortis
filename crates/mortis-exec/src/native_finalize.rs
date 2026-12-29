@@ -15,7 +15,6 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -34,7 +33,7 @@ use mortis_store::gpkg::{gpkg_has_signature, verify_gpkg};
 use mortis_store::signature::SignatureVerifier;
 use mortis_store::vdb::read_vdb_field;
 
-use crate::safe_fs::open_regular_nofollow;
+use crate::safe_fs::{is_executable_file, is_root_slash, open_regular_nofollow};
 use crate::seam::{BinpkgMergeTask, ExecError, FinalizeOutcome, MergeOutcome, MergedSummary};
 
 /// Canonical Portage ebuild phase ordering (`portage.const.EBUILD_PHASES`) used
@@ -160,22 +159,47 @@ pub(crate) fn has_non_empty_build_dir_elogs(build_dir: &Path) -> bool {
     })
 }
 
-/// Collects build-phase `elog`/`ewarn`/`eerror`/`eqawarn`/`einfo` messages from
-/// `<build_dir>/temp/logging/<phase>` before `build_dir` cleanup on zero-hook
-/// source builds (matching Portage's `collect_ebuild_messages` + `mod_echo`).
+/// Resolves the active uppercase elog class set for Portage's `echo` module
+/// from `(PORTAGE_ELOG_SYSTEM, PORTAGE_ELOG_CLASSES)` (`E2-12`).
 ///
-/// Unlinks processed phase log files so they cannot be emitted twice.
-pub(crate) fn collect_build_dir_elogs(
-    build_dir: &Path,
-    cpv: &str,
+/// - Explicit `PORTAGE_ELOG_SYSTEM=""` (or a value with no `echo` module) returns `None`.
+/// - Per-module `echo:warn,error` overrides `PORTAGE_ELOG_CLASSES`.
+/// - Explicit `PORTAGE_ELOG_CLASSES=""` yields an empty set (emits nothing), NOT
+///   the unset default `LOG WARN ERROR`.
+/// - Unset `PORTAGE_ELOG_SYSTEM` (`None`) preserves default `echo` behavior.
+pub(crate) fn resolve_echo_elog_classes(
+    elog_system: Option<&str>,
     elog_classes: Option<&str>,
-) -> Option<ElogEntry> {
-    let logging_dir = build_dir.join("temp/logging");
-    if !logging_dir.is_dir() {
-        return None;
+) -> Option<BTreeSet<String>> {
+    if let Some(sys_raw) = elog_system {
+        let mut has_echo = false;
+        let mut echo_levels = BTreeSet::new();
+        for tok in sys_raw.split_whitespace() {
+            let (module_raw, levels_raw) = match tok.split_once(':') {
+                Some((m, lvls)) => (m, Some(lvls)),
+                None => (tok, None),
+            };
+            if module_raw.trim().replace('-', "_") == "echo" {
+                has_echo = true;
+                if let Some(lvls) = levels_raw {
+                    for lvl in lvls.split(',') {
+                        let t = lvl.trim();
+                        if !t.is_empty() {
+                            echo_levels.insert(t.to_ascii_uppercase());
+                        }
+                    }
+                }
+            }
+        }
+        if !has_echo {
+            return None;
+        }
+        if !echo_levels.is_empty() {
+            return Some(echo_levels);
+        }
     }
 
-    let allowed: BTreeSet<String> = match elog_classes.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(match elog_classes {
         Some(raw) => raw
             .split_whitespace()
             .map(|tok| tok.to_ascii_uppercase())
@@ -184,8 +208,27 @@ pub(crate) fn collect_build_dir_elogs(
             .into_iter()
             .map(str::to_owned)
             .collect(),
-    };
-    let allow_all = allowed.contains("*");
+    })
+}
+
+/// Collects build-phase `elog`/`ewarn`/`eerror`/`eqawarn`/`einfo` messages from
+/// `<build_dir>/temp/logging/<phase>` before `build_dir` cleanup on zero-hook
+/// source builds (matching Portage's `collect_ebuild_messages` + `mod_echo`).
+///
+/// Unlinks processed phase log files so they cannot be emitted twice.
+pub(crate) fn collect_build_dir_elogs(
+    build_dir: &Path,
+    cpv: &str,
+    elog_system: Option<&str>,
+    elog_classes: Option<&str>,
+) -> Option<ElogEntry> {
+    let logging_dir = build_dir.join("temp/logging");
+    if !logging_dir.is_dir() {
+        return None;
+    }
+
+    let allowed = resolve_echo_elog_classes(elog_system, elog_classes);
+    let allow_all = allowed.as_ref().is_some_and(|s| s.contains("*"));
 
     let mut messages = Vec::new();
     for &phase in EBUILD_PHASES {
@@ -193,7 +236,10 @@ pub(crate) fn collect_build_dir_elogs(
         if !path.is_file() {
             continue;
         }
-        if let Ok(bytes) = fs::read(&path) {
+        if let Some(allowed_set) = allowed.as_ref()
+            && (allow_all || !allowed_set.is_empty())
+            && let Ok(bytes) = fs::read(&path)
+        {
             let text = String::from_utf8_lossy(&bytes);
             for line in text.split('\n') {
                 if line.is_empty() {
@@ -205,7 +251,7 @@ pub(crate) fn collect_build_dir_elogs(
                 if !VALID_ELOG_LEVELS.contains(&level) {
                     continue;
                 }
-                if !allow_all && !allowed.contains(level) {
+                if !allow_all && !allowed_set.contains(level) {
                     continue;
                 }
                 let trimmed = body.trim();
@@ -296,6 +342,7 @@ fn parse_profile_env_var(text: &str, key: &str) -> Option<String> {
 pub(crate) fn finalize_wave_pure_rust(
     cfg: &MergeConfig,
     chost: Option<&str>,
+    cbuild: Option<&str>,
     infopath: Option<&str>,
     infodir: Option<&str>,
     touched_shared_libs: bool,
@@ -305,7 +352,7 @@ pub(crate) fn finalize_wave_pure_rust(
     deselect: &[String],
 ) -> Result<FinalizeOutcome, ExecError> {
     if touched_shared_libs {
-        run_ldconfig_best_effort(&cfg.root, &cfg.eroot, chost);
+        run_ldconfig_best_effort(&cfg.root, &cfg.eroot, chost, cbuild);
     }
     if touched_info_dir && !cfg.features.noinfo {
         let mut info_dirs = resolve_info_dirs(&cfg.root, &cfg.eroot, infopath, infodir);
@@ -408,13 +455,18 @@ pub(crate) fn build_record_atoms(merged: &[MergedSummary]) -> Vec<String> {
 /// `portage/util/env_update.py::_env_update`) when shared libraries changed
 /// during the wave:
 /// - `ROOT == /`: invokes `/sbin/ldconfig -X` (falling back to `ldconfig` in `PATH`).
-/// - `ROOT != /`: invokes `<bin> -X -r <root>` ONLY when `{chost}-ldconfig`
-///   exists in `PATH` or `<eroot>/sbin/ldconfig` / `<eroot>/usr/sbin/ldconfig`
-///   exists and is executable, skipping cleanly on glibc-less isolated roots so
-///   no spurious `var/cache/ldconfig/aux-cache` is created.
-pub(crate) fn run_ldconfig_best_effort(root: &Path, eroot: &Path, chost: Option<&str>) {
+/// - `ROOT != /`: invokes `{chost}-ldconfig -X -r <root>` from `PATH` when present;
+///   only falls back to `<eroot>/sbin/ldconfig` / `<eroot>/usr/sbin/ldconfig` when
+///   `CHOST == CBUILD` (or either is unset, never executing cross-arch target
+///   binaries (`E3-12`)), skipping cleanly on glibc-less isolated roots.
+pub(crate) fn run_ldconfig_best_effort(
+    root: &Path,
+    eroot: &Path,
+    chost: Option<&str>,
+    cbuild: Option<&str>,
+) {
     let path_env = std::env::var_os("PATH");
-    let Some(bin) = resolve_ldconfig_bin(root, eroot, chost, path_env.as_deref()) else {
+    let Some(bin) = resolve_ldconfig_bin(root, eroot, chost, cbuild, path_env.as_deref()) else {
         return;
     };
     let mut cmd = Command::new(&bin);
@@ -440,6 +492,7 @@ fn resolve_ldconfig_bin(
     root: &Path,
     eroot: &Path,
     chost: Option<&str>,
+    cbuild: Option<&str>,
     path_env: Option<&OsStr>,
 ) -> Option<PathBuf> {
     if is_root_slash(root) {
@@ -454,10 +507,18 @@ fn resolve_ldconfig_bin(
         return None;
     }
 
-    if let Some(chost) = chost.map(str::trim).filter(|s| !s.is_empty())
+    let chost = chost.map(str::trim).filter(|s| !s.is_empty());
+    let cbuild = cbuild.map(str::trim).filter(|s| !s.is_empty());
+    let is_cross = matches!((chost, cbuild), (Some(h), Some(b)) if h != b);
+
+    if let Some(chost) = chost
         && let Some(cross) = find_executable_in_path(&format!("{chost}-ldconfig"), path_env)
     {
         return Some(cross);
+    }
+
+    if is_cross {
+        return None;
     }
 
     for rel in ["sbin/ldconfig", "usr/sbin/ldconfig"] {
@@ -468,10 +529,6 @@ fn resolve_ldconfig_bin(
     }
 
     None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
 fn find_executable_in_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
@@ -704,14 +761,6 @@ fn is_replacing_higher_version(
         }
     }
     false
-}
-
-fn is_root_slash(path: &Path) -> bool {
-    let mut comps = path.components();
-    matches!(
-        (comps.next(), comps.next()),
-        (Some(std::path::Component::RootDir), None)
-    )
 }
 
 /// Opens `&task.pkg_path` ONCE (`O_NOFOLLOW | O_NONBLOCK`, `fstat(S_ISREG)`),

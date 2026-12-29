@@ -1,10 +1,12 @@
 //! Task builders, merge/unmerge spawner, `@world` summary builder, and
 //! admission/jobserver sizing helpers for [`super::Scheduler`].
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use mortis_merge::pkg_env::resolve_pkg_features;
 use mortis_plan::{
     ActionKind, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary,
     PlannedAction, SCHEMA_VERSION,
@@ -18,6 +20,7 @@ use tokio::task::JoinHandle;
 use crate::admission::{AdmissionConfig, parse_jobs_flag, portage_tmpdir_for_pkg};
 use crate::emerge_log::EmergeLog;
 use crate::plan_dag::{CompiledWave, ExecNode};
+use crate::runner_env::pkg_test_allowed;
 use crate::seam::{
     BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeProvider, MergedSummary,
     StagedBuild,
@@ -190,17 +193,87 @@ pub(super) fn binpkg_task_for(
     }
 }
 
-pub(super) fn build_task_for(node: &ExecNode, vdb: &VdbIndex, run_tests: bool) -> BuildTask {
+pub(super) fn build_task_for(node: &ExecNode, data: &SolverData, run_tests: bool) -> BuildTask {
+    let eff_run_tests = should_run_tests_for_action(&node.action, data, run_tests);
     BuildTask {
         cpv: node.action.cpv.clone(),
         slot: node.action.slot.clone(),
         ebuild_path: node.action.ebuild_path.clone().unwrap_or_default(),
         repo: node.action.repo.clone(),
         defined_phases: node.action.defined_phases.clone(),
-        run_tests,
-        replacing_versions: replacing_versions_for(&node.action, vdb),
+        run_tests: eff_run_tests,
+        replacing_versions: replacing_versions_for(&node.action, &data.vdb),
         in_system: node.action.in_system,
     }
+}
+
+/// Resolves whether `src_test` should execute for `action` (`E3-06`/`E2-01`):
+/// requires effective `FEATURES=test` (or explicit `--test`) AND either
+/// `test` enabled in resolved USE flags (when `IUSE` contains `test`) or
+/// `test` absent from `IUSE`, with `RESTRICT=test` not blocking tests.
+pub(super) fn should_run_tests_for_action(
+    action: &PlannedAction,
+    data: &SolverData,
+    run_tests: bool,
+) -> bool {
+    let pkg_features = resolve_pkg_features(
+        &data.config,
+        &action.cpv,
+        &action.slot,
+        action.repo.as_deref(),
+    );
+    let feat_test = if data.config.features.contains("test") && !pkg_features.contains("test") {
+        false
+    } else {
+        run_tests || pkg_features.contains("test")
+    };
+    if !feat_test {
+        return false;
+    }
+
+    if let Some(test_flag) = action.use_flags.iter().find(|f| f.name == "test")
+        && !test_flag.enabled
+    {
+        return false;
+    }
+
+    let precomputed_use: Option<BTreeSet<String>> = (!action.use_flags.is_empty()).then(|| {
+        action
+            .use_flags
+            .iter()
+            .filter(|f| f.enabled)
+            .map(|f| f.name.clone())
+            .collect()
+    });
+
+    if let Ok(cpv) = action.cpv.parse::<Cpv>()
+        && let Some(idxs) = data.repos.by_cpn.get(&cpv.cpn())
+        && let Some(meta) = idxs
+            .iter()
+            .filter_map(|&i| data.repos.packages.get(i))
+            .find(|p| {
+                p.cpv == cpv
+                    && action
+                        .repo
+                        .as_deref()
+                        .is_none_or(|r| r.is_empty() || p.repo == r)
+            })
+    {
+        return pkg_test_allowed(
+            &data.config,
+            &action.cpv,
+            &action.slot,
+            action.repo.as_deref(),
+            &meta.eapi,
+            &meta.keywords,
+            &meta.iuse,
+            &meta.restrict,
+            &meta.properties,
+            precomputed_use.as_ref(),
+        );
+    }
+
+    true
 }
 
 fn replacing_versions_for(action: &PlannedAction, vdb: &VdbIndex) -> Vec<String> {
@@ -532,5 +605,82 @@ mod tests {
             matching_world_atom(&py313, &["dev-lang/python:3.13".into()]).as_deref(),
             Some("dev-lang/python:3.13")
         );
+    }
+
+    #[test]
+    fn e3_06_should_run_tests_for_action_honors_use_flags_restrict_and_env_precedence() {
+        use mortis_plan::UseFlagState;
+        use mortis_pms::parse_iuse;
+        use mortis_store::cache::{RepoIndex, RepoPkg};
+        use mortis_store::config::PortageConfig;
+        use mortis_store::packages::BinpkgIndex;
+
+        let mut cfg = PortageConfig::default();
+        cfg.make_conf.insert("FEATURES".into(), "test".into());
+        cfg.features.insert("test".into());
+        let repo_pkg = |cpv_s: &str, iuse_s: &str, restrict_s: &str| {
+            let cpv: Cpv = cpv_s.parse().unwrap();
+            RepoPkg {
+                cpn: cpv.cpn(),
+                cpv,
+                repo: "gentoo".into(),
+                eapi: "8".into(),
+                slot: Slot {
+                    slot: "0".into(),
+                    subslot: None,
+                },
+                keywords: Vec::new(),
+                iuse: parse_iuse(iuse_s).unwrap(),
+                depend: String::new(),
+                rdepend: String::new(),
+                bdepend: String::new(),
+                idepend: String::new(),
+                pdepend: String::new(),
+                src_uri: String::new(),
+                license: String::new(),
+                description: String::new(),
+                homepage: String::new(),
+                required_use: String::new(),
+                restrict: restrict_s.into(),
+                properties: String::new(),
+                defined_phases: vec!["test".into()],
+            }
+        };
+        let data = SolverData {
+            config: cfg,
+            repos: RepoIndex::from_packages(vec![
+                repo_pkg("app-misc/with-iuse-1.0", "test", ""),
+                repo_pkg("app-misc/restricted-1.0", "", "test"),
+                repo_pkg("app-misc/plain-1.0", "ssl", ""),
+            ]),
+            vdb: VdbIndex::default(),
+            binpkgs: BinpkgIndex::default(),
+        };
+
+        // 1. IUSE=test disabled in resolved action.use_flags -> MUST NOT run test phase.
+        let mut disabled = sample_action("app-misc/with-iuse-1.0", "0", Some("gentoo"));
+        disabled.use_flags.push(UseFlagState {
+            name: "test".into(),
+            enabled: false,
+            changed: false,
+            added: false,
+            removed: false,
+            forced: false,
+            masked: true,
+        });
+        assert!(!should_run_tests_for_action(&disabled, &data, true));
+
+        // 2. IUSE=test enabled -> runs test phase.
+        disabled.use_flags[0].enabled = true;
+        disabled.use_flags[0].masked = false;
+        assert!(should_run_tests_for_action(&disabled, &data, true));
+
+        // 3. RESTRICT=test without ALLOW_TEST -> MUST NOT run test phase.
+        let restricted = sample_action("app-misc/restricted-1.0", "0", Some("gentoo"));
+        assert!(!should_run_tests_for_action(&restricted, &data, true));
+
+        // 4. Package lacking IUSE=test and RESTRICT=test -> runs test phase under FEATURES=test.
+        let plain = sample_action("app-misc/plain-1.0", "0", Some("gentoo"));
+        assert!(should_run_tests_for_action(&plain, &data, true));
     }
 }

@@ -36,8 +36,8 @@ use common::gpkg::{
     solver_data_with_binpkgs,
 };
 use common::{
-    RealPortageEnv, StaticProbe, TraceState, action, ample_metrics, has_python_portage, plan, rt,
-    temp_dir,
+    RealPortageEnv, StaticProbe, TraceState, action, ample_metrics, clean_python_cmd,
+    has_python_portage, plan, rt, temp_dir,
 };
 
 fn write_exec_stub(path: &Path, body: &str) {
@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory() as td:
             tf.add(os.path.join(img, rel), arcname=rel)
         portage.xpak.tbz2(pkg_path).recompose(binfo, cleanup=0)
 "#;
-    let out = Command::new("python3")
+    let out = clean_python_cmd()
         .args(["-c", script, fmt])
         .arg(pkg_path)
         .arg(cpv)
@@ -252,7 +252,7 @@ fn vdb1_xpak_rejected_under_signature_policy_and_package_env_in_native_and_porta
 
         // (a) verify_signature = Some(true)
         let prov_verify = PortageMergeProvider::new(PortageMergeConfig {
-            python_bin: PathBuf::from("python3"),
+            python_bin: env.clean_python_bin(),
             config_root: env.cfg_root.clone(),
             root: env.root.clone(),
             eprefix: String::new(),
@@ -556,7 +556,7 @@ md2 = ns['_read_metadata_dir'](portage, sys.argv[2], 'dev-lang/python-3.13.1')
 assert md2['SLOT'] == '99', md2
 assert md2['repository'] == '', md2
 "#;
-        let py = Command::new("python3")
+        let py = clean_python_cmd()
             .args(["-c", py_script])
             .arg(&helper_path)
             .arg(&cons_dir)
@@ -766,6 +766,9 @@ fn vdb8_packdebug_preserves_tarball_and_honors_package_env() {
     let tarball = img1.join("usr/lib/debug/.tarball/app-misc/dbgdemo/dbgdemo-1.0-4-debug.tar.xz");
     assert!(tarball.is_file(), "packdebug .tarball must exist");
     let list = Command::new("tar")
+        .env_remove("TAR_OPTIONS")
+        .env_remove("XZ_OPT")
+        .env_remove("XZ_DEFAULTS")
         .args(["-tJf"])
         .arg(&tarball)
         .output()

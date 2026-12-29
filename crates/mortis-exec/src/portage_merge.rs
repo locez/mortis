@@ -10,6 +10,7 @@
 //! down cleanly via `{"cmd":"quit"}` after `finalize_wave` (or on drop).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -25,10 +26,82 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::portage_runner::FAILURE_LOG_TAIL_LINES;
+use crate::safe_fs::{is_executable_file, is_root_slash};
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
     MergedSummary, StagedBuild,
 };
+
+/// Ambient Python environment variables scrubbed before spawning Gentoo
+/// Python tools (`ebuild`) and the embedded `merge_helper.py` daemon (`E1-02`/`E3-02`).
+pub(crate) const PYTHON_ENV_SCRUB: &[&str] = &[
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+    "PYTHONWARNINGS",
+    "PYTHONIOENCODING",
+    "PYTHONVERBOSE",
+    "PYTHONPROFILEIMPORTTIME",
+    "PYTHONDEVMODE",
+    "PYTHONBREAKPOINT",
+];
+
+/// Resolves the system Python 3 interpreter carrying `portage`, checking
+/// `${EPREFIX}/usr/bin/python3`, `/usr/bin/python3`, and `PATH` (skipping empty
+/// segments and any active `VIRTUAL_ENV/bin`) (`E1-02`).
+pub(crate) fn resolve_system_python(eprefix: &str) -> PathBuf {
+    let path_env = std::env::var_os("PATH");
+    let virtual_env = std::env::var_os("VIRTUAL_ENV");
+    resolve_system_python_with(
+        eprefix,
+        path_env.as_deref(),
+        virtual_env.as_deref(),
+        Path::new("/usr/bin/python3"),
+    )
+}
+
+fn resolve_system_python_with(
+    eprefix: &str,
+    path_env: Option<&OsStr>,
+    virtual_env: Option<&OsStr>,
+    default_usr_bin: &Path,
+) -> PathBuf {
+    let ep = eprefix.trim().trim_matches('/');
+    if !ep.is_empty() {
+        let prefixed = PathBuf::from(format!("/{ep}/usr/bin/python3"));
+        if is_executable_file(&prefixed) {
+            return prefixed;
+        }
+    }
+    if is_executable_file(default_usr_bin) {
+        return default_usr_bin.to_path_buf();
+    }
+    let venv_bin = virtual_env
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("bin"));
+    let venv_bin_canon = venv_bin.as_deref().and_then(|p| fs::canonicalize(p).ok());
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if venv_bin.as_deref() == Some(dir.as_path())
+                || venv_bin_canon
+                    .as_deref()
+                    .is_some_and(|vc| fs::canonicalize(&dir).ok().as_deref() == Some(vc))
+            {
+                continue;
+            }
+            let cand = dir.join("python3");
+            if is_executable_file(&cand) {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("python3")
+}
 
 /// Embedded Portage 3.0.83 merge helper script (supports single-shot & `daemon`).
 const MERGE_HELPER_PY: &str = include_str!("merge_helper.py");
@@ -85,7 +158,7 @@ impl PortageMergeConfig {
             config.vars.get("EPREFIX").cloned().unwrap_or_default()
         };
         Self {
-            python_bin: PathBuf::from("python3"),
+            python_bin: resolve_system_python(&eprefix),
             config_root: config.config_root.clone(),
             root: config.root.clone(),
             eprefix,
@@ -170,13 +243,30 @@ impl MergeWorker {
         subcommand: &str,
         cpv_label: &str,
     ) -> Result<Self, ExecError> {
-        let mut cmd = Command::new(&config.python_bin);
-        cmd.arg("-c")
-            .arg(MERGE_HELPER_PY)
-            .arg("daemon")
-            .env("PORTAGE_CONFIGROOT", &config.config_root)
-            .env("ROOT", &config.root)
+        let python_bin = if config.python_bin == Path::new("python3") {
+            resolve_system_python(&config.eprefix)
+        } else {
+            config.python_bin.clone()
+        };
+        let eff_config_root = if config.config_root.as_os_str().is_empty() {
+            Path::new("/")
+        } else {
+            config.config_root.as_path()
+        };
+        let eff_root = if config.root.as_os_str().is_empty() {
+            Path::new("/")
+        } else {
+            config.root.as_path()
+        };
+
+        let mut cmd = Command::new(&python_bin);
+        cmd.args(["-I", "-X", "utf8", "-c", MERGE_HELPER_PY, "daemon"])
+            .current_dir("/")
+            .env("PORTAGE_CONFIGROOT", eff_config_root)
+            .env("ROOT", eff_root)
             .env("EPREFIX", &config.eprefix)
+            .env("PYTHONNOUSERSITE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -184,6 +274,12 @@ impl MergeWorker {
             // (SIGINT) cannot interrupt dblink.merge/unmerge mid-transaction.
             .process_group(0)
             .kill_on_drop(true);
+        for key in PYTHON_ENV_SCRUB {
+            cmd.env_remove(key);
+        }
+        if is_root_slash(eff_root) {
+            cmd.env("SYSROOT", "/");
+        }
 
         let mut child = {
             let mut attempt = 0u8;
@@ -891,87 +987,5 @@ impl MergeProvider for PortageMergeProvider {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn embedded_merge_helper_has_daemon_cleanup_elog_signal_and_binpkg_guards() {
-        assert!(MERGE_HELPER_PY.contains("def _cmd_merge_ebuild"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_merge_binpkg"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_unmerge"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_finalize_wave"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_run_phase"));
-        assert!(MERGE_HELPER_PY.contains("def _cmd_elog_process"));
-        assert!(MERGE_HELPER_PY.contains("def _setup_posixish_locale"));
-        assert!(MERGE_HELPER_PY.contains("split_LC_ALL"));
-        assert!(MERGE_HELPER_PY.contains("\"run-phase\": _cmd_run_phase"));
-        assert!(MERGE_HELPER_PY.contains("\"elog-process\": _cmd_elog_process"));
-        assert!(MERGE_HELPER_PY.contains("def _resolve_in_root"));
-        assert!(MERGE_HELPER_PY.contains("def _run_daemon"));
-        assert!(MERGE_HELPER_PY.contains("if cmd == \"daemon\":"));
-        assert!(MERGE_HELPER_PY.contains("if cmd == \"quit\":"));
-        assert!(MERGE_HELPER_PY.contains("_bintree_populated"));
-        assert!(MERGE_HELPER_PY.contains("portage.merge("));
-        assert!(MERGE_HELPER_PY.contains("portage.unmerge("));
-        assert!(MERGE_HELPER_PY.contains("portage.env_update("));
-        assert!(MERGE_HELPER_PY.contains("signal.SIG_IGN"));
-        assert!(MERGE_HELPER_PY.contains("portage.elog.elog_process"));
-        assert!(MERGE_HELPER_PY.contains("\"noclean\" not in settings.features"));
-        assert!(MERGE_HELPER_PY.contains("bintree.populate()"));
-        assert!(MERGE_HELPER_PY.contains("allocated_pkg_path=pkg_path"));
-        assert!(MERGE_HELPER_PY.contains("verify_signature"));
-        assert!(MERGE_HELPER_PY.contains("tempfile.mkdtemp"));
-        assert!(MERGE_HELPER_PY.contains("\"mortis-phase\""));
-        assert!(MERGE_HELPER_PY.contains("shutil.rmtree(tmp_build_dir"));
-        assert!(!MERGE_HELPER_PY.contains("emerge @preserved-rebuild"));
-        assert!(MERGE_HELPER_PY.contains("mortis weave @preserved-rebuild"));
-        assert!(MERGE_HELPER_PY.contains("\"elogs\""));
-        assert!(MERGE_HELPER_PY.contains("\"protected_files\""));
-        assert!(MERGE_HELPER_PY.contains("\"preserved_libs\""));
-        assert!(MERGE_HELPER_PY.contains("\"world_notices\""));
-        assert!(MERGE_HELPER_PY.contains("\"recorded_world\""));
-        assert!(MERGE_HELPER_PY.contains("\"deselected_world\""));
-        assert!(MERGE_HELPER_PY.contains("def _find_cfg_updates"));
-    }
-
-    #[test]
-    fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices() {
-        let payload = serde_json::json!({
-            "ok": true,
-            "notices": [],
-            "world_notices": [
-                "recorded app-misc/from-notice-only in @world",
-                "deselected app-misc/from-notice-only from @world"
-            ],
-            "recorded_world": [
-                "app-misc/existing",
-                "dev-lang/python:3.13",
-                "app-misc/existing",
-                "   "
-            ],
-            "deselected_world": [
-                "app-misc/removed",
-                "",
-                "app-misc/removed"
-            ]
-        });
-        let resp = parse_helper_response(&payload);
-        assert_eq!(
-            resp.recorded_world,
-            vec!["app-misc/existing", "dev-lang/python:3.13"]
-        );
-        assert_eq!(resp.deselected_world, vec!["app-misc/removed"]);
-
-        // Missing structured arrays must yield empty vectors, never regex-fallback to notices.
-        let legacy = serde_json::json!({
-            "ok": true,
-            "world_notices": [
-                "recorded app-misc/should-not-be-parsed in @world",
-                "deselected app-misc/should-not-be-parsed from @world"
-            ]
-        });
-        let legacy_resp = parse_helper_response(&legacy);
-        assert!(legacy_resp.recorded_world.is_empty());
-        assert!(legacy_resp.deselected_world.is_empty());
-    }
-}
+#[path = "portage_merge_tests.rs"]
+mod tests;

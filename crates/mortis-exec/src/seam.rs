@@ -3,6 +3,7 @@
 //! Owner: `exec` worker. Signatures are the Phase 3A handoff contract;
 //! `BoxFuture` keeps the async seams dyn-compatible for `mortis_kernel::Capabilities`.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -114,6 +115,10 @@ pub struct BuildEnv {
     pub jobserver_fifo: Option<PathBuf>,
     /// Extra environment variables to inject into the `ebuild` subprocess.
     pub env_vars: Vec<(String, String)>,
+    /// Lossless OS-string environment overrides (e.g. non-UTF-8 `SANDBOX_WRITE`).
+    pub env_vars_os: Vec<(OsString, OsString)>,
+    /// Environment variables to explicitly remove from the `ebuild` subprocess.
+    pub env_remove: Vec<String>,
 }
 
 /// Output of a completed `ebuild ... clean..install` staged build (`${D}` +

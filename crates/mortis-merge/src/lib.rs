@@ -14,6 +14,7 @@ pub mod finalize;
 pub mod fs_ops;
 pub mod mask;
 pub mod mtimedb;
+pub mod pkg_env;
 mod preflight;
 pub mod prepare;
 mod preserved;
@@ -24,7 +25,6 @@ pub mod transaction;
 mod unmerge_ops;
 pub mod vdb_write;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -371,12 +371,13 @@ impl MergeConfig {
             .any(|name| env_cat.join(name).is_file())
     }
 
-    /// Applies matching `/etc/portage/package.env` overrides (`FEATURES`,
-    /// `CONFIG_PROTECT`, `CONFIG_PROTECT_MASK` as Portage incrementals;
-    /// `INSTALL_MASK`, `COLLISION_IGNORE`, `PORTAGE_XATTR_EXCLUDE`,
-    /// `UNINSTALL_IGNORE`, `NOCONFMEM`, `PORTAGE_TMPDIR`,
-    /// `PORTAGE_PACKAGE_EMPTY_ABORT`, `PORTAGE_BASHRC`, `INFOPATH`, `INFODIR`
-    /// as non-incremental replacements) onto `self`.
+    /// Applies matching `/etc/portage/package.env` overrides in strict Portage
+    /// `env > pkg > conf` order (`FEATURES` and `CONFIG_PROTECT_MASK` as
+    /// incrementals honoring `-*`; `INSTALL_MASK`, `COLLISION_IGNORE`,
+    /// `PORTAGE_XATTR_EXCLUDE`, `UNINSTALL_IGNORE`, `NOCONFMEM`,
+    /// `PORTAGE_TMPDIR`, `PORTAGE_PACKAGE_EMPTY_ABORT`, `PORTAGE_BASHRC`,
+    /// `INFOPATH`, `INFODIR` as replacements; `CONFIG_PROTECT` forbidden per
+    /// Portage `global_only_vars`).
     pub fn apply_package_env(
         &mut self,
         config: &PortageConfig,
@@ -384,37 +385,20 @@ impl MergeConfig {
         slot: &str,
         repo: Option<&str>,
     ) {
-        if config.user_package_env.is_empty() {
-            return;
-        }
-        let Ok(parsed) = cpv.parse::<mortis_pms::Cpv>() else {
-            return;
-        };
-        let parsed_slot = slot.parse::<mortis_pms::Slot>().ok();
-        let mut matched_files: Vec<&BTreeMap<String, String>> = Vec::new();
-        for (pattern_str, env_names) in &config.user_package_env {
-            let Ok(pat) = pattern_str.parse::<mortis_pms::PackagePattern>() else {
-                continue;
-            };
-            if !pat.matches_pkg(&parsed, parsed_slot.as_ref(), repo) {
-                continue;
-            }
-            for env_name in env_names {
-                if let Some(vars) = config.env_files.get(env_name) {
-                    matched_files.push(vars);
-                }
-            }
-        }
-        if matched_files.is_empty() {
+        if pkg_env::matching_package_env_maps(config, cpv, slot, repo).is_empty() {
             return;
         }
         let mut eff = config.clone();
-        // Per Portage `const.py:125-138`, only `FEATURES`, `CONFIG_PROTECT`,
-        // and `CONFIG_PROTECT_MASK` are incrementals; `INSTALL_MASK`,
-        // `COLLISION_IGNORE`, `PORTAGE_XATTR_EXCLUDE`, `UNINSTALL_IGNORE`, etc.
-        // replace the previous value (so `INSTALL_MASK=""` clears global masks).
-        const INCREMENTAL_KEYS: &[&str] = &["FEATURES", "CONFIG_PROTECT", "CONFIG_PROTECT_MASK"];
-        const REPLACE_KEYS: &[&str] = &[
+        eff.features = pkg_env::resolve_pkg_features(config, cpv, slot, repo);
+        if let Some(val) = pkg_env::resolve_pkg_var(config, "FEATURES", cpv, slot, repo) {
+            eff.vars.insert("FEATURES".to_owned(), val);
+        }
+        // Per Portage `const.py:125-138` & `special_env_vars.py:354`,
+        // `CONFIG_PROTECT` is `global_only_vars` (ignored in `package.env`);
+        // `CONFIG_PROTECT_MASK` is incremental; the remaining keys replace
+        // pre-env values and are then overridden by `config.env_overrides`.
+        const PKG_ENV_KEYS: &[&str] = &[
+            "CONFIG_PROTECT_MASK",
             "INSTALL_MASK",
             "COLLISION_IGNORE",
             "PORTAGE_XATTR_EXCLUDE",
@@ -426,30 +410,9 @@ impl MergeConfig {
             "INFOPATH",
             "INFODIR",
         ];
-        for map in matched_files {
-            for (k, v) in map {
-                if INCREMENTAL_KEYS.contains(&k.as_str()) {
-                    eff.vars
-                        .entry(k.clone())
-                        .and_modify(|cur| {
-                            if !cur.is_empty() {
-                                cur.push(' ');
-                            }
-                            cur.push_str(v);
-                        })
-                        .or_insert_with(|| v.clone());
-                } else if REPLACE_KEYS.contains(&k.as_str()) {
-                    eff.vars.insert(k.clone(), v.clone());
-                }
-                if k == "FEATURES" {
-                    for tok in v.split_whitespace() {
-                        if let Some(neg) = tok.strip_prefix('-') {
-                            eff.features.remove(neg);
-                        } else if !tok.is_empty() {
-                            eff.features.insert(tok.to_owned());
-                        }
-                    }
-                }
+        for &key in PKG_ENV_KEYS {
+            if let Some(val) = pkg_env::resolve_pkg_var(config, key, cpv, slot, repo) {
+                eff.vars.insert(key.to_owned(), val);
             }
         }
         let mut updated = Self::from_portage_config(&eff);
@@ -548,23 +511,8 @@ fn matches_package_bashrc(
 }
 
 fn resolve_incremental_tokens(raw: &str) -> Vec<String> {
-    fn norm(s: &str) -> &str {
-        let t = s.trim_end_matches('/');
-        if t.is_empty() { "/" } else { t }
-    }
-    let mut out: Vec<String> = Vec::new();
-    for tok in raw.split_whitespace() {
-        if tok == "-*" {
-            out.clear();
-        } else if let Some(neg) = tok.strip_prefix('-') {
-            if !neg.is_empty() {
-                let target = norm(neg);
-                out.retain(|item| norm(item) != target);
-            }
-        } else if !out.iter().any(|item| norm(item) == norm(tok)) {
-            out.push(tok.to_owned());
-        }
-    }
+    let mut out = Vec::new();
+    pkg_env::apply_incremental_paths(&mut out, raw);
     out
 }
 
@@ -901,17 +849,47 @@ mod tests {
         .unwrap();
         cfg.user_package_env
             .push(("app-misc/foo".into(), vec!["extra.conf".into()]));
-        let mut ev = BTreeMap::new();
+        let mut ev = std::collections::BTreeMap::new();
         ev.insert("INSTALL_MASK".into(), "/usr/share/drop".into());
         ev.insert("FEATURES".into(), "-sfperms unmerge-orphans".into());
+        ev.insert("CONFIG_PROTECT".into(), "-* /forbidden".into());
         cfg.env_files.insert("extra.conf".into(), ev);
         let mut m2 = m.clone();
         m2.config_root = tmp.clone();
         m2.apply_package_env(&cfg, "app-misc/foo-1.0-r1", "0", None);
         assert!(m2.install_mask.iter().any(|p| p == "/usr/share/drop"));
         assert!(!m2.features.sfperms && m2.features.unmerge_orphans);
+        assert_eq!(
+            m2.config_protect,
+            vec!["/etc", "/var/lib"],
+            "CONFIG_PROTECT must ignore package.env (global_only_vars)"
+        );
         assert!(m2.has_bashrc_for("app-misc/foo-1.0-r1", "0"));
         assert!(!m2.has_bashrc_for("app-misc/other-1.0", "0"));
+
+        // Process env_overrides beat package.env (env > pkg > conf) and FEATURES="-*".
+        cfg.make_conf
+            .insert("INSTALL_MASK".into(), "/usr/share/conf".into());
+        cfg.make_conf
+            .insert("FEATURES".into(), "preserve-libs sfperms".into());
+        cfg.env_overrides
+            .insert("INSTALL_MASK".into(), String::new());
+        cfg.env_overrides
+            .insert("FEATURES".into(), "sfperms".into());
+        cfg.env_files
+            .get_mut("extra.conf")
+            .unwrap()
+            .insert("FEATURES".into(), "-* unmerge-orphans".into());
+        let mut m3 = m.clone();
+        m3.apply_package_env(&cfg, "app-misc/foo-1.0-r1", "0", None);
+        assert!(
+            m3.install_mask.is_empty(),
+            "env INSTALL_MASK=\"\" must clear package.env INSTALL_MASK"
+        );
+        assert!(
+            !m3.features.preserve_libs && m3.features.unmerge_orphans && m3.features.sfperms,
+            "FEATURES=\"-*\" clears pre-env then env_overrides re-applies sfperms"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

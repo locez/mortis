@@ -34,6 +34,7 @@ mod pkgdir_index;
 mod plan_dag;
 pub mod portage_merge;
 pub mod portage_runner;
+mod runner_env;
 mod safe_fs;
 pub mod scheduler;
 pub mod seam;

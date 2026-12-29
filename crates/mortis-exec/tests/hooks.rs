@@ -283,13 +283,13 @@ fn build_task_replacing_versions_populated_from_vdb_and_exported_to_ebuild() {
     assert_eq!(pretend[0].replacing_versions, vec!["1.0", "1.1"]);
     assert_eq!(built[0].replacing_versions, vec!["1.0", "1.1"]);
 
-    // Verify PortageBuildRunner passes REPLACING_VERSIONS env var to fake `ebuild`.
+    // Verify PortageBuildRunner passes --ignore-default-opts and REPLACING_VERSIONS to fake `ebuild`.
     let fake_bin = dir.join("fake-ebuild.sh");
     let env_log = dir.join("env.log");
     fs::write(
         &fake_bin,
         format!(
-            "#!/bin/sh\nprintf '%s|%s\\n' \"$2\" \"$REPLACING_VERSIONS\" >> \"{}\"\n",
+            "#!/bin/sh\n[ \"$1\" = \"--ignore-default-opts\" ] || exit 88\nprintf '%s|%s\\n' \"$3\" \"$REPLACING_VERSIONS\" >> \"{}\"\n",
             env_log.display()
         ),
     )

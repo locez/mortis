@@ -514,7 +514,19 @@ mod tests {
 
         // If `qlop` is installed on this host, verify live parsing of merges,
         // unmerges, durations, and `-l` last-merge session boundary!
-        if let Ok(out) = Command::new("qlop")
+        let mut qlop_cmd = Command::new("qlop");
+        for key in [
+            "ROOT",
+            "EROOT",
+            "EPREFIX",
+            "PORTAGE_CONFIGROOT",
+            "PORTAGE_OVERRIDE_EPREFIX",
+            "EMERGE_LOG_DIR",
+            "PORTAGE_LOGDIR",
+        ] {
+            qlop_cmd.env_remove(key);
+        }
+        if let Ok(out) = qlop_cmd
             .args(["-C", "-f"])
             .arg(&log_path)
             .args(["-l", "-m", "-u", "-t", "-v"])

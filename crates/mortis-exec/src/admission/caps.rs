@@ -2,23 +2,27 @@
 //! `CMAKE_BUILD_PARALLEL_LEVEL`, `CARGO_BUILD_JOBS`, `PORTAGE_TMPDIR` via
 //! `/etc/portage/package.env`), `MEGA`-class classification, and flag parsers.
 
-use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use mortis_pms::{Cpv, PackagePattern, Slot};
+use mortis_merge::pkg_env::{matching_package_env_maps, pre_env_var, resolve_pkg_var};
+use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
 
 use super::{GIB, MEGA_CHECKREQS_THRESHOLD, MIB};
 
-/// Existing user-configured parallelism caps extracted from `make.conf` and
-/// `/etc/portage/package.env` (never overridden upward).
+/// Existing user-configured parallelism caps extracted from `make.conf`,
+/// `/etc/portage/package.env`, and process `env_overrides` (never overridden upward).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExistingCaps {
     /// Explicit `-j` cap in `MAKEOPTS`, if any.
     pub make_jobs: Option<usize>,
     /// Raw existing `MAKEOPTS` value (preserving non-`-j` flags like `-l`/`-O`).
     pub raw_makeopts: Option<String>,
+    /// True when `MAKEOPTS` was explicitly overridden via process `env_overrides`.
+    pub makeopts_from_env: bool,
     /// Explicit `-j` cap in `NINJAOPTS`, if any.
     pub ninja_jobs: Option<usize>,
     /// Raw existing `NINJAOPTS` value (preserving non-`-j` flags).
@@ -29,103 +33,67 @@ pub struct ExistingCaps {
     pub cargo_jobs: Option<usize>,
 }
 
-/// Resolves per-package existing parallelism caps from `PortageConfig`
-/// (`make.conf` / `vars` + matching `/etc/portage/package.env` entries).
+/// Resolves per-package existing parallelism caps from `PortageConfig` in
+/// strict Portage precedence order (`env > package.env > make.conf`).
 pub fn existing_caps_for_pkg(
     config: &PortageConfig,
     cpv_str: &str,
     slot_str: &str,
     repo: Option<&str>,
 ) -> ExistingCaps {
-    let mut vars: BTreeMap<&str, &str> = BTreeMap::new();
-    for key in [
-        "MAKEOPTS",
-        "NINJAOPTS",
+    let raw_makeopts = resolve_pkg_var(config, "MAKEOPTS", cpv_str, slot_str, repo);
+    let raw_ninjaopts = resolve_pkg_var(config, "NINJAOPTS", cpv_str, slot_str, repo);
+    let cmake_raw = resolve_pkg_var(
+        config,
         "CMAKE_BUILD_PARALLEL_LEVEL",
-        "CARGO_BUILD_JOBS",
-    ] {
-        if let Some(val) = config.var(key) {
-            vars.insert(key, val);
-        }
-    }
-
-    if let Ok(cpv) = cpv_str.parse::<Cpv>() {
-        let slot = slot_str.parse::<Slot>().ok();
-        for (pattern_str, env_names) in &config.user_package_env {
-            let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                continue;
-            };
-            if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
-                continue;
-            }
-            for env_name in env_names {
-                if let Some(env_map) = config.env_files.get(env_name) {
-                    for key in [
-                        "MAKEOPTS",
-                        "NINJAOPTS",
-                        "CMAKE_BUILD_PARALLEL_LEVEL",
-                        "CARGO_BUILD_JOBS",
-                    ] {
-                        if let Some(val) = env_map.get(key) {
-                            vars.insert(key, val.as_str());
-                        }
-                    }
-                }
-            }
-        }
-    }
+        cpv_str,
+        slot_str,
+        repo,
+    );
+    let cargo_raw = resolve_pkg_var(config, "CARGO_BUILD_JOBS", cpv_str, slot_str, repo);
 
     ExistingCaps {
-        make_jobs: vars.get("MAKEOPTS").and_then(|v| parse_jobs_flag(v)),
-        raw_makeopts: vars.get("MAKEOPTS").map(|v| (*v).to_owned()),
-        ninja_jobs: vars.get("NINJAOPTS").and_then(|v| parse_jobs_flag(v)),
-        raw_ninjaopts: vars.get("NINJAOPTS").map(|v| (*v).to_owned()),
-        cmake_jobs: vars
-            .get("CMAKE_BUILD_PARALLEL_LEVEL")
+        make_jobs: raw_makeopts.as_deref().and_then(parse_jobs_flag),
+        raw_makeopts,
+        makeopts_from_env: config.env_overrides.contains_key("MAKEOPTS"),
+        ninja_jobs: raw_ninjaopts.as_deref().and_then(parse_jobs_flag),
+        raw_ninjaopts,
+        cmake_jobs: cmake_raw
+            .as_deref()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0),
-        cargo_jobs: vars
-            .get("CARGO_BUILD_JOBS")
+        cargo_jobs: cargo_raw
+            .as_deref()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0),
     }
 }
 
 /// Returns a per-package `PORTAGE_TMPDIR` override from `/etc/portage/package.env`,
-/// or `None` when no matching `package.env` entry overrides `PORTAGE_TMPDIR`.
+/// or `None` when process `env_overrides` sets `PORTAGE_TMPDIR` (Portage
+/// `env > pkg`) or no matching `package.env` entry overrides it.
 pub fn portage_tmpdir_override(
     config: &PortageConfig,
     cpv_str: &str,
     slot_str: &str,
     repo: Option<&str>,
 ) -> Option<PathBuf> {
-    let cpv = cpv_str.parse::<Cpv>().ok()?;
-    let slot = slot_str.parse::<Slot>().ok();
+    if config.env_overrides.contains_key("PORTAGE_TMPDIR") {
+        return None;
+    }
     let mut found: Option<&str> = None;
-    for (pattern_str, env_names) in &config.user_package_env {
-        let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-            continue;
-        };
-        if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
-            continue;
-        }
-        for env_name in env_names {
-            if let Some(val) = config
-                .env_files
-                .get(env_name)
-                .and_then(|m| m.get("PORTAGE_TMPDIR"))
-                .filter(|s| !s.is_empty())
-            {
-                found = Some(val.as_str());
-            }
+    for env_map in matching_package_env_maps(config, cpv_str, slot_str, repo) {
+        if let Some(val) = env_map.get("PORTAGE_TMPDIR").filter(|s| !s.is_empty()) {
+            found = Some(val.as_str());
         }
     }
     found.map(PathBuf::from)
 }
 
 /// Resolves effective `SANDBOX_WRITE` for a package by merging process env,
-/// `make.conf`, and matching `/etc/portage/package.env` entries (colon-separated,
-/// deduplicated in order) so jobserver FIFO injection never clobbers user paths.
+/// `make.conf`, matching `/etc/portage/package.env` entries, and
+/// `config.env_overrides` (colon-separated, deduplicated in order) so jobserver
+/// FIFO injection never clobbers user paths.
 pub fn sandbox_write_for_pkg(
     config: &PortageConfig,
     cpv_str: &str,
@@ -133,65 +101,98 @@ pub fn sandbox_write_for_pkg(
     repo: Option<&str>,
     env_sandbox_write: Option<&str>,
 ) -> Option<String> {
-    let mut entries: Vec<String> = Vec::new();
-    let mut push_list = |raw: &str| {
-        for part in raw.split(':') {
-            let trimmed = part.trim();
+    sandbox_write_for_pkg_os(
+        config,
+        cpv_str,
+        slot_str,
+        repo,
+        env_sandbox_write.map(OsStr::new),
+    )
+    .map(|os| os.to_string_lossy().into_owned())
+}
+
+/// Lossless `OsString` variant of [`sandbox_write_for_pkg`] preserving any
+/// non-UTF-8 ambient `SANDBOX_WRITE` path bytes (`E1-01`).
+pub(crate) fn sandbox_write_for_pkg_os(
+    config: &PortageConfig,
+    cpv_str: &str,
+    slot_str: &str,
+    repo: Option<&str>,
+    env_sandbox_write: Option<&OsStr>,
+) -> Option<OsString> {
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut push_bytes = |raw: &[u8]| {
+        for part in raw.split(|&b| b == b':') {
+            let trimmed = trim_ascii_ws(part);
             if trimmed.is_empty()
-                || matches!(trimmed, "$SANDBOX_WRITE" | "${SANDBOX_WRITE}")
-                || entries.iter().any(|e| e == trimmed)
+                || matches!(trimmed, b"$SANDBOX_WRITE" | b"${SANDBOX_WRITE}")
+                || entries.iter().any(|e| e.as_slice() == trimmed)
             {
                 continue;
             }
-            entries.push(trimmed.to_owned());
+            entries.push(trimmed.to_vec());
         }
     };
 
     if let Some(val) = env_sandbox_write {
-        push_list(val);
+        push_bytes(val.as_bytes());
     }
-    if let Some(val) = config.var("SANDBOX_WRITE") {
-        push_list(val);
+    if let Some(val) = pre_env_var(config, "SANDBOX_WRITE") {
+        push_bytes(val.as_bytes());
     }
-    if let Ok(cpv) = cpv_str.parse::<Cpv>() {
-        let slot = slot_str.parse::<Slot>().ok();
-        for (pattern_str, env_names) in &config.user_package_env {
-            let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                continue;
-            };
-            if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
-                continue;
-            }
-            for env_name in env_names {
-                if let Some(val) = config
-                    .env_files
-                    .get(env_name)
-                    .and_then(|m| m.get("SANDBOX_WRITE"))
-                {
-                    push_list(val);
-                }
-            }
+    for env_map in matching_package_env_maps(config, cpv_str, slot_str, repo) {
+        if let Some(val) = env_map.get("SANDBOX_WRITE") {
+            push_bytes(val.as_bytes());
         }
     }
+    if let Some(val) = config.env_overrides.get("SANDBOX_WRITE") {
+        push_bytes(val.as_bytes());
+    }
 
-    (!entries.is_empty()).then(|| entries.join(":"))
+    if entries.is_empty() {
+        return None;
+    }
+    let total_len: usize = entries.iter().map(Vec::len).sum::<usize>() + entries.len() - 1;
+    let mut out = Vec::with_capacity(total_len);
+    for (idx, item) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(b':');
+        }
+        out.extend_from_slice(item);
+    }
+    Some(OsString::from_vec(out))
 }
 
-/// Resolves effective `PORTAGE_TMPDIR` for a package (honoring `package.env`).
+fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Resolves effective `PORTAGE_TMPDIR` for a package in strict Portage
+/// `env > package.env > make.conf` precedence order (`E2-01`).
 pub fn portage_tmpdir_for_pkg(
     config: &PortageConfig,
     cpv_str: &str,
     slot_str: &str,
     repo: Option<&str>,
 ) -> PathBuf {
-    portage_tmpdir_override(config, cpv_str, slot_str, repo).unwrap_or_else(|| {
-        PathBuf::from(
-            config
-                .var("PORTAGE_TMPDIR")
-                .filter(|s| !s.is_empty())
-                .unwrap_or("/var/tmp"),
-        )
-    })
+    resolve_pkg_var(config, "PORTAGE_TMPDIR", cpv_str, slot_str, repo)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/tmp"))
 }
 
 /// Returns `true` when `cpv` is a known `MEGA`-class package or declares
@@ -359,6 +360,59 @@ mod tests {
         assert_eq!(
             strip_jobs_flag("--jobs 24 --load-average 28 -O"),
             "--load-average 28 -O"
+        );
+    }
+
+    #[test]
+    fn e2_01_env_overrides_beat_package_env_for_caps_and_tmpdir_and_non_utf8_sandbox_write() {
+        let mut cfg = PortageConfig::default();
+        cfg.make_conf.insert("MAKEOPTS".into(), "-j12".into());
+        cfg.make_conf
+            .insert("PORTAGE_TMPDIR".into(), "/conf/tmp".into());
+        cfg.user_package_env
+            .push(("app-misc/demo".into(), vec!["pkg.conf".into()]));
+        cfg.env_files.insert(
+            "pkg.conf".into(),
+            std::collections::BTreeMap::from([
+                ("MAKEOPTS".into(), "-j16".into()),
+                ("PORTAGE_TMPDIR".into(), "/penv/tmp".into()),
+                ("SANDBOX_WRITE".into(), "/var/cache/pkg".into()),
+            ]),
+        );
+
+        // Without env_overrides, package.env wins over make.conf.
+        let caps_pkg = existing_caps_for_pkg(&cfg, "app-misc/demo-1.0", "0", None);
+        assert_eq!(caps_pkg.make_jobs, Some(16));
+        assert!(!caps_pkg.makeopts_from_env);
+        assert_eq!(
+            portage_tmpdir_for_pkg(&cfg, "app-misc/demo-1.0", "0", None),
+            PathBuf::from("/penv/tmp")
+        );
+
+        // With env_overrides, process env beats package.env (Portage env > pkg > conf).
+        cfg.env_overrides.insert("MAKEOPTS".into(), "-j1".into());
+        cfg.env_overrides
+            .insert("PORTAGE_TMPDIR".into(), "/env/tmp".into());
+        let caps_env = existing_caps_for_pkg(&cfg, "app-misc/demo-1.0", "0", None);
+        assert_eq!(caps_env.make_jobs, Some(1));
+        assert_eq!(caps_env.raw_makeopts.as_deref(), Some("-j1"));
+        assert!(caps_env.makeopts_from_env);
+        assert_eq!(
+            portage_tmpdir_override(&cfg, "app-misc/demo-1.0", "0", None),
+            None
+        );
+        assert_eq!(
+            portage_tmpdir_for_pkg(&cfg, "app-misc/demo-1.0", "0", None),
+            PathBuf::from("/env/tmp")
+        );
+
+        // E1-01: non-UTF-8 ambient SANDBOX_WRITE survives merge with package.env intact.
+        let raw = OsString::from_vec(b"/tmp/dir\xff\xfe:/dev/shm".to_vec());
+        let merged = sandbox_write_for_pkg_os(&cfg, "app-misc/demo-1.0", "0", None, Some(&raw))
+            .expect("non-empty SANDBOX_WRITE");
+        assert_eq!(
+            merged.as_bytes(),
+            b"/tmp/dir\xff\xfe:/dev/shm:/var/cache/pkg"
         );
     }
 }

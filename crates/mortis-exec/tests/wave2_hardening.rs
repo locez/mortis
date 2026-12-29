@@ -40,8 +40,8 @@ use mortis_store::signature::SignatureVerifier;
 use common::gpkg::{DEMO_INFO_FILE, PkgItem, build_gpkg, dep, make_caps, make_merge_config};
 use common::{
     GIB, Gate, MockMerger, MockRunner, RealPortageEnv, StaticProbe, TraceState, action,
-    ample_metrics, empty_solver_data, has_python_portage, init_portage_repo, plan, rt, temp_dir,
-    write_build_info,
+    ample_metrics, clean_python_cmd, empty_solver_data, has_python_portage, init_portage_repo,
+    plan, rt, temp_dir, write_build_info,
 };
 
 fn caps_with_runner(
@@ -113,7 +113,7 @@ with tarfile.open(tmp, "w:", format=tarfile.USTAR_FORMAT) as out:
         out.addfile(ti, io.BytesIO(data))
 os.replace(tmp, path)
 "#;
-    let out = Command::new("python3")
+    let out = clean_python_cmd()
         .args(["-c", script])
         .arg(&base)
         .output()
@@ -818,7 +818,7 @@ res = ns["_find_cfg_updates"](
 )
 print(json.dumps(res))
 "#;
-    let out = Command::new("python3")
+    let out = clean_python_cmd()
         .args(["-c", py])
         .arg(&helper_path)
         .arg(&root)
@@ -958,7 +958,7 @@ fn m08_eprefix_propagated_to_daemon_env_rpc_and_eroot_info_check() {
     if has_python_portage() {
         let env = RealPortageEnv::new("m08-real", "");
         let p1 = PortageMergeProvider::new(PortageMergeConfig {
-            python_bin: PathBuf::from("python3"),
+            python_bin: env.clean_python_bin(),
             config_root: env.cfg_root.clone(),
             root: env.root.clone(),
             eprefix: "/opt/pfx".into(),
@@ -1028,7 +1028,7 @@ with open(sys.argv[1], "wb") as f:
     f.write(bz2.compress(data))
 "#;
     assert!(
-        Command::new("python3")
+        clean_python_cmd()
             .args(["-c", bz_script])
             .arg(binfo.join("environment.bz2"))
             .arg(&marker)
@@ -1301,11 +1301,8 @@ fn lc_all_c_utf8_succeeds_across_eapi8_lifecycle_hooks_binpkg_and_unmerge() {
         return;
     }
     let env = RealPortageEnv::new("lc-all-c-utf8", "");
-    let py_wrapper = env.dir.join("python3-lc-all.sh");
-    write_exec_stub(
-        &py_wrapper,
-        "#!/bin/sh\nexport LC_ALL=C.UTF-8\nexec python3 \"$@\"\n",
-    );
+    let py_wrapper =
+        env.write_clean_python_wrapper(&env.dir.join("python3-lc-all.sh"), "export LC_ALL=C.UTF-8");
 
     let daemon = PortageMergeProvider::new(PortageMergeConfig {
         python_bin: py_wrapper.clone(),
@@ -1364,7 +1361,7 @@ with tempfile.TemporaryDirectory() as td:
     settings["BINPKG_COMPRESS"] = "gzip"
     portage.gpkg.gpkg(settings, cpv, pkg_path).compress(img, meta)
 "#;
-    let out = Command::new("python3")
+    let out = clean_python_cmd()
         .args(["-c", build_py])
         .arg(&pkg_path)
         .arg("app-misc/locdemo-1.0")

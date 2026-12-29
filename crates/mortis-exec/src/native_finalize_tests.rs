@@ -1,5 +1,6 @@
 use super::*;
 use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicU64;
 
 fn mk_tmp(tag: &str) -> PathBuf {
@@ -116,7 +117,7 @@ fn collect_build_dir_elogs_parses_filters_and_cleans_logging_files() {
     .unwrap();
     assert!(has_non_empty_build_dir_elogs(&tmp));
 
-    let entry = collect_build_dir_elogs(&tmp, "app-misc/demo-1.0", None).unwrap();
+    let entry = collect_build_dir_elogs(&tmp, "app-misc/demo-1.0", None, None).unwrap();
     assert_eq!(entry.cpv, "app-misc/demo-1.0");
     assert_eq!(
         entry.messages,
@@ -130,6 +131,29 @@ fn collect_build_dir_elogs_parses_filters_and_cleans_logging_files() {
     assert!(!log_dir.join("compile").exists());
     assert!(!log_dir.join("install").exists());
     assert!(!has_non_empty_build_dir_elogs(&tmp));
+
+    // E2-12: explicit PORTAGE_ELOG_CLASSES="" emits nothing (does NOT fall back to LOG WARN ERROR).
+    fs::write(log_dir.join("compile"), "WARN warn-msg\nERROR err-msg\n").unwrap();
+    assert!(collect_build_dir_elogs(&tmp, "app-misc/demo-1.0", Some("echo"), Some("")).is_none());
+    assert!(!log_dir.join("compile").exists());
+
+    // E2-12: explicit PORTAGE_ELOG_SYSTEM="" suppresses echo even when PORTAGE_ELOG_CLASSES="*".
+    fs::write(log_dir.join("compile"), "WARN warn-msg\nERROR err-msg\n").unwrap();
+    assert!(collect_build_dir_elogs(&tmp, "app-misc/demo-1.0", Some(""), Some("*")).is_none());
+
+    // E2-12: per-module `echo:warn,error` filters classes and overrides empty PORTAGE_ELOG_CLASSES.
+    fs::write(
+        log_dir.join("compile"),
+        "INFO info-msg\nLOG log-msg\nWARN warn-msg\nERROR err-msg\nQA qa-msg\n",
+    )
+    .unwrap();
+    let filtered =
+        collect_build_dir_elogs(&tmp, "app-misc/demo-1.0", Some("echo:warn,error"), Some(""))
+            .unwrap();
+    assert_eq!(
+        filtered.messages,
+        vec!["  * [WARN] warn-msg", "  * [ERROR] err-msg"]
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -202,6 +226,7 @@ fn ldconfig_resolution_for_root_slash_uses_sbin_or_path_fallback() {
         Path::new("/"),
         Path::new("/"),
         None,
+        None,
         Some(tmp.join("bin").as_os_str()),
     );
     if is_executable_file(Path::new("/sbin/ldconfig")) {
@@ -230,12 +255,13 @@ fn ldconfig_skipped_for_non_slash_root_without_target_or_cross_binary() {
             &root,
             &root,
             Some("x86_64-pc-linux-gnu"),
+            Some("x86_64-pc-linux-gnu"),
             Some(OsStr::new(""))
         ),
         None
     );
 
-    run_ldconfig_best_effort(&root, &root, None);
+    run_ldconfig_best_effort(&root, &root, None, None);
     assert!(
         !root.join("var/cache/ldconfig/aux-cache").exists(),
         "isolated glibc-less root must not get spurious aux-cache"
@@ -262,13 +288,36 @@ fn ldconfig_runs_for_non_slash_root_with_target_sbin_usr_sbin_or_chost_binary() 
         ),
     );
     assert_eq!(
-        resolve_ldconfig_bin(&root, &root, None, Some(OsStr::new(""))),
+        resolve_ldconfig_bin(&root, &root, None, None, Some(OsStr::new(""))),
         Some(target_sbin.clone())
     );
-    run_ldconfig_best_effort(&root, &root, None);
+    run_ldconfig_best_effort(&root, &root, None, None);
     assert_eq!(
         fs::read_to_string(&marker).unwrap().trim(),
         format!("-X -r {}", root.display())
+    );
+
+    // 1b. E3-12: when CHOST != CBUILD (cross-arch root), MUST NOT fall back to target `<eroot>/sbin/ldconfig`!
+    assert_eq!(
+        resolve_ldconfig_bin(
+            &root,
+            &root,
+            Some("aarch64-unknown-linux-gnu"),
+            Some("x86_64-pc-linux-gnu"),
+            Some(OsStr::new("")),
+        ),
+        None
+    );
+    // Same-arch CHOST == CBUILD still allows `<eroot>/sbin/ldconfig`.
+    assert_eq!(
+        resolve_ldconfig_bin(
+            &root,
+            &root,
+            Some("x86_64-pc-linux-gnu"),
+            Some("x86_64-pc-linux-gnu"),
+            Some(OsStr::new("")),
+        ),
+        Some(target_sbin.clone())
     );
 
     // 2. `<eroot>/usr/sbin/ldconfig` fallback when `sbin/ldconfig` is absent.
@@ -276,7 +325,7 @@ fn ldconfig_runs_for_non_slash_root_with_target_sbin_usr_sbin_or_chost_binary() 
     let target_usr_sbin = root.join("usr/sbin/ldconfig");
     write_exec_stub(&target_usr_sbin, "#!/bin/sh\nexit 0\n");
     assert_eq!(
-        resolve_ldconfig_bin(&root, &root, None, Some(OsStr::new(""))),
+        resolve_ldconfig_bin(&root, &root, None, None, Some(OsStr::new(""))),
         Some(target_usr_sbin)
     );
 
@@ -288,6 +337,7 @@ fn ldconfig_runs_for_non_slash_root_with_target_sbin_usr_sbin_or_chost_binary() 
             &root,
             &root,
             Some("aarch64-unknown-linux-gnu"),
+            Some("x86_64-pc-linux-gnu"),
             Some(tmp.join("cross").as_os_str()),
         ),
         Some(cross_bin)

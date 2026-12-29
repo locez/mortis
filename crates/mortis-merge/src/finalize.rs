@@ -5,7 +5,7 @@
 //! - [`regen_info_dirs`]: Portage-exact GNU info `dir` index regeneration
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -458,33 +458,42 @@ fn detect_preserved_root_for_eroot(eroot: &Path, reg_path: &Path) -> PathBuf {
 /// 3.0.83's `portage/util/_info_files.py::chk_updated_info_files`.
 ///
 /// Defaults to `&["/usr/share/info"]` when `info_dirs` is empty and acts as a
-/// silent no-op when `install-info` is absent. Resolves `install-info` via
-/// `<eroot>/usr/bin/install-info`, `PATH`, and `/usr/bin/install-info`.
-/// Individual malformed info files are non-fatal, existing `dir<ext>` indices
-/// are backed up to `dir<ext>.old` (restored if no new `dir` is produced, then
-/// cleaned up), and directories containing `.keepinfodir*` or lacking write
-/// permission are skipped.
+/// silent no-op when `install-info` is absent. Resolves host `install-info` via
+/// `/usr/bin/install-info` then `PATH` (skipping empty segments and checking
+/// execute bits, matching `_info_files.py:15` and avoiding cross-arch target
+/// binaries). Individual malformed info files are non-fatal, existing
+/// `dir<ext>` indices are backed up to `dir<ext>.old` (restored if no new `dir`
+/// is produced, then cleaned up), and directories containing `.keepinfodir*` or
+/// lacking write permission are skipped.
 pub fn regen_info_dirs(eroot: &Path, info_dirs: &[&str]) {
-    if let Some(bin) = resolve_install_info_bin(eroot) {
+    let path_env = std::env::var_os("PATH");
+    if let Some(bin) =
+        resolve_install_info_bin_with(Path::new(INSTALL_INFO_BIN), path_env.as_deref())
+    {
         regen_info_dirs_with(eroot, info_dirs, &bin);
     }
 }
 
-fn resolve_install_info_bin(eroot: &Path) -> Option<PathBuf> {
-    let eroot_bin = eroot.join("usr/bin/install-info");
-    if eroot_bin.is_file() {
-        return Some(eroot_bin);
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+fn resolve_install_info_bin_with(default_bin: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if is_executable_file(default_bin) {
+        return Some(default_bin.to_path_buf());
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
             let cand = dir.join("install-info");
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
     }
-    let fallback = PathBuf::from(INSTALL_INFO_BIN);
-    fallback.is_file().then_some(fallback)
+    None
 }
 
 fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
@@ -551,8 +560,10 @@ fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
             let mut cmd = Command::new(install_info);
             cmd.arg(&dir_arg)
                 .arg(&full)
+                .env("LC_ALL", "C")
                 .env("LANG", "C")
                 .env("LANGUAGE", "C")
+                .current_dir("/")
                 .stdin(Stdio::null());
             for attempt in 0..5 {
                 match cmd.output() {
@@ -761,182 +772,5 @@ fn io_err(path: &Path, source: std::io::Error) -> MergeError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_tmp(tag: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mortis-finalize-{tag}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn write_fake_install_info(path: &Path, log: &Path, create_dir_file: bool) {
-        let body = if create_dir_file {
-            format!(
-                "#!/bin/sh\n\
-                 printf '%s|%s|%s|%s\\n' \"$LANG\" \"$LANGUAGE\" \"$1\" \"$2\" >> \"{}\"\n\
-                 df=\"${{1#--dir-file=}}\"\n\
-                 printf '%s\\n' \"$(basename \"$2\")\" >> \"$df\"\n",
-                log.display()
-            )
-        } else {
-            format!(
-                "#!/bin/sh\n\
-                 printf '%s|%s\\n' \"$1\" \"$2\" >> \"{}\"\n\
-                 echo 'install-info: malformed input' >&2\n\
-                 exit 1\n",
-                log.display()
-            )
-        };
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn regen_info_dirs_matches_portage_filtering_backup_cleanup_and_env() {
-        let tmp = mk_tmp("info-filter");
-        let eroot = tmp.join("eroot");
-        let info = eroot.join("usr/share/info");
-        fs::create_dir_all(info.join("subdir")).unwrap();
-
-        // Real info files (unsorted) + files that MUST be skipped.
-        fs::write(info.join("zeta.info.gz"), b"z").unwrap();
-        fs::write(info.join("alpha.info"), b"a").unwrap();
-        fs::write(info.join("dircolors.info"), b"dc").unwrap();
-        fs::write(info.join(".hidden.info"), b"h").unwrap();
-        fs::write(info.join("dir"), b"stale-dir").unwrap();
-        fs::write(info.join("dir.gz"), b"stale-dir-gz").unwrap();
-        fs::write(info.join("dir.xz.old"), b"stale-old").unwrap();
-
-        let fake_bin = tmp.join("install-info");
-        let log = tmp.join("calls.log");
-        write_fake_install_info(&fake_bin, &log, true);
-
-        // Missing install-info binary is a silent no-op.
-        regen_info_dirs_with(&eroot, &[], &tmp.join("missing-install-info"));
-        assert_eq!(fs::read_to_string(info.join("dir")).unwrap(), "stale-dir");
-
-        // Run with fake install-info and empty info_dirs (defaults to /usr/share/info).
-        regen_info_dirs_with(&eroot, &[], &fake_bin);
-
-        let lines: Vec<String> = fs::read_to_string(&log)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        let expected_df = format!("--dir-file={}", info.join("dir").display());
-        assert_eq!(
-            lines,
-            vec![
-                format!("C|C|{expected_df}|{}", info.join("alpha.info").display()),
-                format!(
-                    "C|C|{expected_df}|{}",
-                    info.join("dircolors.info").display()
-                ),
-                format!("C|C|{expected_df}|{}", info.join("zeta.info.gz").display()),
-            ]
-        );
-        assert_eq!(
-            fs::read_to_string(info.join("dir")).unwrap(),
-            "alpha.info\ndircolors.info\nzeta.info.gz\n"
-        );
-        // Old dir backups & stale .old cruft must all be removed.
-        for gone in ["dir.old", "dir.gz", "dir.gz.old", "dir.xz.old"] {
-            assert!(!info.join(gone).exists(), "{gone} should have been removed");
-        }
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn regen_info_dirs_skips_keepinfodir_and_restores_old_dir_when_all_fail() {
-        let tmp = mk_tmp("info-guards");
-        let eroot = tmp.join("eroot");
-        let kept = eroot.join("usr/share/info-keep");
-        let broken = eroot.join("usr/share/info-broken");
-        fs::create_dir_all(&kept).unwrap();
-        fs::create_dir_all(&broken).unwrap();
-
-        fs::write(kept.join(".keepinfodir-custom"), b"").unwrap();
-        fs::write(kept.join("foo.info"), b"f").unwrap();
-        fs::write(kept.join("dir"), b"original-kept").unwrap();
-
-        fs::write(broken.join("bad.info"), b"bad").unwrap();
-        fs::write(broken.join("dir"), b"original-broken").unwrap();
-
-        let fake_fail = tmp.join("install-info-fail");
-        let log = tmp.join("fail.log");
-        write_fake_install_info(&fake_fail, &log, false);
-
-        regen_info_dirs_with(
-            &eroot,
-            &["/usr/share/info-keep", "/usr/share/info-broken"],
-            &fake_fail,
-        );
-
-        let recorded = fs::read_to_string(&log).unwrap();
-        assert!(!recorded.contains("info-keep"), ".keepinfodir must skip");
-        assert!(recorded.contains("bad.info"));
-        assert_eq!(
-            fs::read_to_string(kept.join("dir")).unwrap(),
-            "original-kept"
-        );
-        // Malformed info produced no new `dir` -> old `dir` restored and `dir.old` cleaned!
-        assert_eq!(
-            fs::read_to_string(broken.join("dir")).unwrap(),
-            "original-broken"
-        );
-        assert!(!broken.join("dir.old").exists());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn regen_info_dirs_real_install_info_generates_valid_dir_index() {
-        if !Path::new(INSTALL_INFO_BIN).exists() {
-            return;
-        }
-        let tmp = mk_tmp("info-real");
-        let eroot = tmp.join("eroot");
-        let info = eroot.join("usr/share/info");
-        fs::create_dir_all(&info).unwrap();
-        fs::write(
-            info.join("mortis-demo.info"),
-            b"This is mortis-demo.info, produced by test.\n\n\
-              INFO-DIR-SECTION Miscellaneous\n\
-              START-INFO-DIR-ENTRY\n\
-              * MortisDemo: (mortis-demo).    Demo entry for parity test.\n\
-              END-INFO-DIR-ENTRY\n\n\
-              File: mortis-demo.info,  Node: Top,  Up: (dir)\n",
-        )
-        .unwrap();
-
-        regen_info_dirs(&eroot, &[]);
-
-        let dir_txt = fs::read_to_string(info.join("dir")).unwrap();
-        assert!(
-            dir_txt.contains("* MortisDemo: (mortis-demo)."),
-            "unexpected dir content: {dir_txt}"
-        );
-        assert!(!info.join("dir.old").exists());
-
-        // Read-only directory is skipped cleanly when non-writable.
-        let ro_info = eroot.join("usr/share/info-ro");
-        fs::create_dir_all(&ro_info).unwrap();
-        fs::write(ro_info.join("ro.info"), b"not-processed").unwrap();
-        fs::set_permissions(&ro_info, Permissions::from_mode(0o555)).unwrap();
-        if !is_writable(&ro_info) {
-            regen_info_dirs(&eroot, &["/usr/share/info-ro"]);
-            assert!(!ro_info.join("dir").exists());
-        }
-        fs::set_permissions(&ro_info, Permissions::from_mode(0o755)).unwrap();
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-}
+#[path = "finalize_tests.rs"]
+mod tests;

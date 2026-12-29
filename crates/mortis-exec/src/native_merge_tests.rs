@@ -480,3 +480,37 @@ fn prepare_binpkg_returns_none_for_tbz2_and_needs_instprep() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2_01_effective_sig_flags_respect_env_over_package_env_and_features_reset() {
+    let mut cfg = PortageConfig::default();
+    cfg.make_conf
+        .insert("FEATURES".into(), "binpkg-ignore-signature".into());
+    cfg.user_package_env
+        .push(("app-misc/demo".into(), vec!["nosig.conf".into()]));
+    cfg.env_files.insert(
+        "nosig.conf".into(),
+        BTreeMap::from([("FEATURES".into(), "-* -binpkg-request-signature".into())]),
+    );
+    cfg.env_overrides
+        .insert("FEATURES".into(), "binpkg-request-signature".into());
+    cfg.features.insert("binpkg-request-signature".into());
+
+    let provider = NativeMergeProvider::from_config(&cfg, None);
+    let task = BinpkgMergeTask {
+        cpv: "app-misc/demo-1.0".into(),
+        slot: "0".into(),
+        pkg_path: PathBuf::from("/tmp/demo-1.0.gpkg.tar"),
+        build_id: None,
+        repo: Some("gentoo".into()),
+    };
+    let (req_sig, ign_sig) = provider.effective_sig_flags(&task);
+    assert!(
+        req_sig,
+        "env FEATURES=\"binpkg-request-signature\" must beat package.env -binpkg-request-signature"
+    );
+    assert!(
+        !ign_sig,
+        "package.env FEATURES=\"-*\" must clear pre-env binpkg-ignore-signature"
+    );
+}

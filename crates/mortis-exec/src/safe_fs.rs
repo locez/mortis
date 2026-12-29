@@ -11,6 +11,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::jobserver::lookup_portage_ids;
 
+/// Returns `true` when `path` denotes the host root directory (`/`).
+pub(crate) fn is_root_slash(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::RootDir), None)
+    )
+}
+
+/// Returns `true` when `path` resolves via `stat(2)` to an executable regular file.
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
 /// Returns the calling process's effective UID.
 #[allow(unsafe_code)]
 pub(crate) fn current_euid() -> u32 {

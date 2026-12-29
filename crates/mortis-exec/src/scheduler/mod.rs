@@ -36,7 +36,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
     HostMetrics, HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg,
-    portage_tmpdir_override, sandbox_write_for_pkg, scan_ebuild_checkreqs_memory,
+    portage_tmpdir_override, sandbox_write_for_pkg_os, scan_ebuild_checkreqs_memory,
 };
 use crate::emerge_log::{EmergeLog, format_wave_args};
 use crate::jobserver::FifoJobserver;
@@ -299,10 +299,7 @@ impl Scheduler {
         }
 
         // Phase 1: Batch upfront pkg_pretend ONLY for ebuilds declaring "pretend".
-        if self
-            .run_pretend_batch(wave, &data.vdb, &mut state, &svc)
-            .await
-        {
+        if self.run_pretend_batch(wave, data, &mut state, &svc).await {
             if let Some(log) = &svc.emerge_log {
                 log.log_wave_end_async(false).await;
             }
@@ -505,8 +502,7 @@ impl Scheduler {
                 let candidates = collect_build_candidates(wave, &state);
                 if !candidates.is_empty() {
                     let mut metrics_cache: BTreeMap<PathBuf, HostMetrics> = BTreeMap::new();
-                    let existing_makeflags = std::env::var("MAKEFLAGS").ok();
-                    let existing_sandbox = std::env::var("SANDBOX_WRITE").ok();
+                    let existing_sandbox = std::env::var_os("SANDBOX_WRITE");
                     let mut waiting_count = candidates.len();
 
                     for idx in candidates {
@@ -547,18 +543,17 @@ impl Scheduler {
                                     &node.action.slot,
                                     node.action.repo.as_deref(),
                                 );
-                                let merged_sandbox = sandbox_write_for_pkg(
+                                let merged_sandbox = sandbox_write_for_pkg_os(
                                     &data.config,
                                     &node.action.cpv,
                                     &node.action.slot,
                                     node.action.repo.as_deref(),
                                     existing_sandbox.as_deref(),
                                 );
-                                let build_env = svc.admission.build_env(
+                                let build_env = svc.admission.build_env_os(
                                     parallel_jobs,
                                     &caps_pkg,
                                     svc.jobserver,
-                                    existing_makeflags.as_deref(),
                                     merged_sandbox.as_deref(),
                                 );
                                 let eff_jobs = build_env.parallel_jobs;
@@ -607,7 +602,7 @@ impl Scheduler {
                                         using_jobserver,
                                     },
                                 );
-                                let task = build_task_for(node, &data.vdb, self.options.run_tests);
+                                let task = build_task_for(node, data, self.options.run_tests);
                                 let runner = Arc::clone(&svc.runner);
                                 let build_sink = svc.sink.clone();
                                 let btx = tx.clone();
@@ -870,7 +865,7 @@ impl Scheduler {
     async fn run_pretend_batch(
         &self,
         wave: &CompiledWave,
-        vdb: &mortis_store::vdb::VdbIndex,
+        data: &SolverData,
         state: &mut WaveState,
         svc: &WaveServices<'_>,
     ) -> bool {
@@ -899,7 +894,7 @@ impl Scheduler {
                 break;
             }
             let (sem, runner) = (Arc::clone(&sem), Arc::clone(&svc.runner));
-            let task = build_task_for(&wave.nodes[idx], vdb, self.options.run_tests);
+            let task = build_task_for(&wave.nodes[idx], data, self.options.run_tests);
             let handle = set.spawn(async move {
                 let _permit = sem.acquire_owned().await;
                 let p0 = Instant::now();

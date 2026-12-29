@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,7 +41,7 @@ use common::gpkg::{
 };
 use common::{
     Gate, MockMerger, MockRunner, StaticProbe, TraceSink, TraceState, action, ample_metrics,
-    base_caps, empty_solver_data, has_python_portage, plan, rt, temp_dir,
+    base_caps, clean_python_cmd, empty_solver_data, has_python_portage, plan, rt, temp_dir,
 };
 
 fn custom_caps<R, M>(trace: &Arc<TraceState>, runner: R, merger: M) -> Capabilities
@@ -724,7 +723,7 @@ fn native_merge_registers_pkgdir_binpkg_for_portage_pkgdir_index_trusted() {
     );
 
     if has_python_portage() {
-        let out = Command::new("python3")
+        let out = clean_python_cmd()
             .arg("-c")
             .arg(
                 "import sys, portage, portage.dbapi.bintree; \
@@ -922,7 +921,7 @@ fn merge_helper_py_honors_config_protect_mask_and_4digit_cfg_check() {
     fs::write(dir.join("etc/env.d/keep/._cfg0001_reprot.conf"), b"d").unwrap();
 
     let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
-    let out = Command::new("python3")
+    let out = clean_python_cmd()
         .arg("-c")
         .arg(
             "import json, runpy, sys\n\

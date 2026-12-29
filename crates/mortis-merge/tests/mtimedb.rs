@@ -264,7 +264,37 @@ fn round_trip_save_produces_tab_indented_sorted_portage_json_and_python_interop(
     assert_eq!(reloaded, db);
 
     // Cross-check with host Python `json.loads` and Portage `MtimeDB` when present.
-    if let Ok(output) = Command::new("python3")
+    let mut py_cmd = Command::new(if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    });
+    py_cmd.args(["-I", "-X", "utf8"]);
+    for (k, _) in std::env::vars_os() {
+        if let Some(ks) = k.to_str()
+            && (ks.starts_with("PORTAGE_")
+                || ks.starts_with("SANDBOX_")
+                || matches!(
+                    ks,
+                    "ROOT"
+                        | "EROOT"
+                        | "EPREFIX"
+                        | "SYSROOT"
+                        | "BROOT"
+                        | "ESYSROOT"
+                        | "ARCH"
+                        | "CHOST"
+                        | "CBUILD"
+                        | "USE"
+                        | "FEATURES"
+                        | "DISTDIR"
+                        | "PKGDIR"
+                ))
+        {
+            py_cmd.env_remove(ks);
+        }
+    }
+    if let Ok(output) = py_cmd
         .arg("-c")
         .arg(
             r#"

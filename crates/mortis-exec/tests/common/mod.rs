@@ -686,8 +686,110 @@ pub fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// Outer Portage `ebuild src_test` environment variables scrubbed from hermetic
+/// integration test subprocesses (excluding `PORTAGE_CONFIGROOT`, `ROOT`,
+/// `EPREFIX` which `MergeWorker::spawn` sets explicitly).
+pub const OUTER_PORTAGE_ENV_SCRUB: &[&str] = &[
+    "ABI",
+    "ACCEPT_KEYWORDS",
+    "ACCEPT_LICENSE",
+    "ACCEPT_PROPERTIES",
+    "ACCEPT_RESTRICT",
+    "ALLOW_TEST",
+    "ARCH",
+    "BINPKG_FORMAT",
+    "BINPKG_GPG_VERIFY_GPG_HOME",
+    "BROOT",
+    "CBUILD",
+    "CHOST",
+    "COLLISION_IGNORE",
+    "CONFIG_PROTECT",
+    "CONFIG_PROTECT_MASK",
+    "DEFAULT_ABI",
+    "DISTDIR",
+    "EBUILD_DEFAULT_OPTS",
+    "ELIBC",
+    "EMERGE_DEFAULT_OPTS",
+    "EROOT",
+    "ESYSROOT",
+    "FEATURES",
+    "GENTOO_MIRRORS",
+    "GNUMAKEFLAGS",
+    "INSTALL_MASK",
+    "KERNEL",
+    "MAKEFLAGS",
+    "MAKEOPTS",
+    "MFLAGS",
+    "MULTILIB_ABIS",
+    "NOCONFMEM",
+    "PKG_INSTALL_MASK",
+    "PKGDIR",
+    "PORTAGE_ACTUAL_DISTDIR",
+    "PORTAGE_BINHOST",
+    "PORTAGE_ELOG_CLASSES",
+    "PORTAGE_ELOG_SYSTEM",
+    "PORTAGE_GPG_DIR",
+    "PORTAGE_IONICE_COMMAND",
+    "PORTAGE_LOGDIR",
+    "PORTAGE_NICENESS",
+    "PORTAGE_OVERRIDE_EPREFIX",
+    "PORTAGE_QUIET",
+    "PORTAGE_REPOSITORIES",
+    "PORTAGE_RSYNC_EXTRA_OPTS",
+    "PORTAGE_TMPDIR",
+    "PORTAGE_XATTR_EXCLUDE",
+    "PORTDIR",
+    "PORTDIR_OVERLAY",
+    "REPLACED_BY_VERSION",
+    "REPLACING_VERSIONS",
+    "SANDBOX_ACTIVE",
+    "SANDBOX_DENY",
+    "SANDBOX_LOG",
+    "SANDBOX_ON",
+    "SANDBOX_PID",
+    "SANDBOX_PREDICT",
+    "SANDBOX_READ",
+    "SANDBOX_VERBOSE",
+    "SANDBOX_WRITE",
+    "USE",
+    "USERLAND",
+];
+
+/// Removes outer Portage `ebuild src_test` env vars (including `PORTAGE_CONFIGROOT`,
+/// `ROOT`, `EPREFIX`, `SYSROOT`, and any ambient `PORTAGE_*`/`SANDBOX_*`) from `cmd`.
+pub fn scrub_portage_env(cmd: &mut Command) -> &mut Command {
+    for &key in OUTER_PORTAGE_ENV_SCRUB {
+        cmd.env_remove(key);
+    }
+    for key in ["PORTAGE_CONFIGROOT", "ROOT", "EPREFIX", "SYSROOT"] {
+        cmd.env_remove(key);
+    }
+    for (k, _) in std::env::vars_os() {
+        if let Some(ks) = k.to_str()
+            && (ks.starts_with("PORTAGE_") || ks.starts_with("SANDBOX_"))
+        {
+            cmd.env_remove(ks);
+        }
+    }
+    cmd
+}
+
+/// Builds a hermetic isolated `python3 -I -X utf8` command with outer Portage
+/// ebuild environment variables scrubbed.
+pub fn clean_python_cmd() -> Command {
+    let bin = if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["-I", "-X", "utf8"]);
+    scrub_portage_env(&mut cmd);
+    cmd
+}
+
 pub fn has_python_portage() -> bool {
-    Command::new("python3")
+    clean_python_cmd()
         .args(["-c", "import portage"])
         .status()
         .is_ok_and(|s| s.success())
@@ -795,9 +897,43 @@ impl RealPortageEnv {
         self
     }
 
+    /// Writes a hermetic system `python3` wrapper script that unsets outer
+    /// Portage ebuild env vars while preserving `PORTAGE_CONFIGROOT`, `ROOT`,
+    /// and `EPREFIX` supplied by [`PortageMergeProvider`], optionally running
+    /// `extra_sh` before `exec`.
+    pub fn write_clean_python_wrapper(&self, path: &Path, extra_sh: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let py_bin = if Path::new("/usr/bin/python3").is_file() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let unset_list = OUTER_PORTAGE_ENV_SCRUB.join(" ");
+        let script = format!(
+            "#!/bin/sh\n\
+             unset {unset_list}\n\
+             if [ \"${{ROOT:-/}}\" != \"/\" ]; then unset SYSROOT; fi\n\
+             {extra_sh}\n\
+             exec {py_bin} \"$@\"\n"
+        );
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    /// Returns a reusable hermetic `python3` wrapper under `self.dir`.
+    pub fn clean_python_bin(&self) -> PathBuf {
+        let p = self.dir.join("clean-python3.sh");
+        if !p.exists() {
+            self.write_clean_python_wrapper(&p, "");
+        }
+        p
+    }
+
     pub fn portage_provider(&self) -> PortageMergeProvider {
         PortageMergeProvider::new(PortageMergeConfig {
-            python_bin: PathBuf::from("python3"),
+            python_bin: self.clean_python_bin(),
             config_root: self.cfg_root.clone(),
             root: self.root.clone(),
             eprefix: String::new(),

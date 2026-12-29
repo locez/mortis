@@ -31,7 +31,7 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
     let log_file = dir.join("requests.jsonl");
     let script = format!(
         "#!/bin/sh\n\
-         [ \"$3\" = \"daemon\" ] || exit 99\n\
+         [ \"$1\" = \"-I\" ] && [ \"$2\" = \"-X\" ] && [ \"$3\" = \"utf8\" ] && [ \"$4\" = \"-c\" ] && [ \"$6\" = \"daemon\" ] || exit 99\n\
          PGID=$(ps -o pgid= -p $$ | tr -d ' ')\n\
          while IFS= read -r line; do\n\
            printf '%s\\n' \"$line\" >> \"{}\"\n\

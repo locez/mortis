@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use mortis_merge::pkg_env::{resolve_pkg_features, resolve_pkg_var};
 use mortis_merge::{
     LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseRequest, PreparedBinpkg,
     StagedMergeInput,
 };
 use mortis_plan::ResolvePlan;
-use mortis_pms::{Cpv, PackagePattern, Slot};
 use mortis_store::config::PortageConfig;
 use mortis_store::signature::SignatureVerifier;
 use mortis_store::vdb::{read_vdb_field, read_vdb_fields};
@@ -49,6 +49,7 @@ pub struct NativeMergeProvider {
     binpkg_request_signature: bool,
     binpkg_ignore_signature: bool,
     chost: Option<String>,
+    cbuild: Option<String>,
     pkgdir: Option<PathBuf>,
     elog_classes: Option<String>,
     elog_system: Option<String>,
@@ -89,6 +90,7 @@ impl NativeMergeProvider {
             binpkg_request_signature,
             binpkg_ignore_signature: false,
             chost: None,
+            cbuild: None,
             pkgdir: None,
             elog_classes: None,
             elog_system: None,
@@ -120,6 +122,15 @@ impl NativeMergeProvider {
         self
     }
 
+    /// Configures host `CBUILD` to guard `<eroot>/sbin/ldconfig` on `CHOST == CBUILD`.
+    pub fn with_cbuild(mut self, cbuild: Option<String>) -> Self {
+        self.cbuild = cbuild.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+        self
+    }
+
     /// Configures local `PKGDIR` so merged binpkgs landed under `$PKGDIR` are
     /// registered in `$PKGDIR/Packages` under Portage's OFD lock.
     pub fn with_pkgdir(mut self, pkgdir: impl Into<PathBuf>) -> Self {
@@ -142,6 +153,7 @@ impl NativeMergeProvider {
         let req_sig = config.features.contains("binpkg-request-signature");
         let ign_sig = config.features.contains("binpkg-ignore-signature");
         let chost = config.vars.get("CHOST").cloned();
+        let cbuild = config.vars.get("CBUILD").cloned();
         let mut provider = Self::new(
             merge_config,
             PortageMergeProvider::new(portage_cfg),
@@ -151,6 +163,7 @@ impl NativeMergeProvider {
         )
         .with_ignore_signature(ign_sig)
         .with_chost(chost)
+        .with_cbuild(cbuild)
         .with_pkgdir(config.pkgdir.clone());
         provider.portage_config = Some(Arc::new(config.clone()));
         provider.elog_classes = config.vars.get("PORTAGE_ELOG_CLASSES").cloned();
@@ -232,67 +245,27 @@ impl NativeMergeProvider {
         slot_str: &str,
         repo: Option<&str>,
     ) -> (Option<String>, Option<String>) {
-        let mut system = self.elog_system.clone();
-        let mut classes = self.elog_classes.clone();
-        if let Some(pcfg) = &self.portage_config
-            && let Ok(cpv) = cpv_str.parse::<Cpv>()
-        {
-            let slot = slot_str.parse::<Slot>().ok();
-            for (pattern_str, env_names) in &pcfg.user_package_env {
-                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                    continue;
-                };
-                if !pat.matches_pkg(&cpv, slot.as_ref(), repo) {
-                    continue;
-                }
-                for env_name in env_names {
-                    if let Some(env_map) = pcfg.env_files.get(env_name) {
-                        if let Some(val) = env_map.get("PORTAGE_ELOG_SYSTEM") {
-                            system = Some(val.clone());
-                        }
-                        if let Some(val) = env_map.get("PORTAGE_ELOG_CLASSES") {
-                            classes = Some(val.clone());
-                        }
-                    }
-                }
-            }
+        if let Some(pcfg) = &self.portage_config {
+            let system = resolve_pkg_var(pcfg, "PORTAGE_ELOG_SYSTEM", cpv_str, slot_str, repo)
+                .or_else(|| self.elog_system.clone());
+            let classes = resolve_pkg_var(pcfg, "PORTAGE_ELOG_CLASSES", cpv_str, slot_str, repo)
+                .or_else(|| self.elog_classes.clone());
+            return (system, classes);
         }
-        (system, classes)
+        (self.elog_system.clone(), self.elog_classes.clone())
     }
 
     /// Resolves effective `(binpkg-request-signature, binpkg-ignore-signature)`
-    /// honoring global `FEATURES` plus per-package `/etc/portage/package.env`.
+    /// in strict Portage `env > package.env > make.conf` order (honoring `-*`) (`E2-01`).
     fn effective_sig_flags(&self, task: &BinpkgMergeTask) -> (bool, bool) {
-        let mut req = self.binpkg_request_signature;
-        let mut ign = self.binpkg_ignore_signature;
-        if let Some(pcfg) = &self.portage_config
-            && let Ok(cpv) = task.cpv.parse::<Cpv>()
-        {
-            let slot = task.slot.parse::<Slot>().ok();
-            for (pattern_str, env_names) in &pcfg.user_package_env {
-                let Ok(pat) = pattern_str.parse::<PackagePattern>() else {
-                    continue;
-                };
-                if !pat.matches_pkg(&cpv, slot.as_ref(), task.repo.as_deref()) {
-                    continue;
-                }
-                for env_name in env_names {
-                    if let Some(raw) = pcfg.env_files.get(env_name).and_then(|m| m.get("FEATURES"))
-                    {
-                        for tok in raw.split_whitespace() {
-                            match tok {
-                                "binpkg-request-signature" => req = true,
-                                "-binpkg-request-signature" => req = false,
-                                "binpkg-ignore-signature" => ign = true,
-                                "-binpkg-ignore-signature" => ign = false,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(pcfg) = &self.portage_config {
+            let feats = resolve_pkg_features(pcfg, &task.cpv, &task.slot, task.repo.as_deref());
+            return (
+                feats.contains("binpkg-request-signature"),
+                feats.contains("binpkg-ignore-signature"),
+            );
         }
-        (req, ign)
+        (self.binpkg_request_signature, self.binpkg_ignore_signature)
     }
 
     fn open_and_verify_binpkg(&self, task: &BinpkgMergeTask) -> Result<(File, bool), ExecError> {
@@ -349,8 +322,9 @@ impl NativeMergeProvider {
             let root = cfg.root.clone();
             let eroot = cfg.eroot.clone();
             let chost = self.chost.clone();
+            let cbuild = self.cbuild.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                run_ldconfig_best_effort(&root, &eroot, chost.as_deref());
+                run_ldconfig_best_effort(&root, &eroot, chost.as_deref(), cbuild.as_deref());
             })
             .await;
         }
@@ -574,6 +548,7 @@ impl MergeProvider for NativeMergeProvider {
             let (eff_elog_system, eff_elog_classes) =
                 self.effective_elog_settings(&staged.cpv, &staged.slot, repo.as_deref());
             let has_non_echo_elog = has_non_echo_elog_modules(eff_elog_system.as_deref());
+            let elog_system_fallback = eff_elog_system.clone();
             let elog_classes_fallback = eff_elog_classes.clone();
             let wave_flags = Arc::clone(&self.wave_flags);
             let (hook, env_flushed) = self.make_hook(staged.slot.clone());
@@ -593,6 +568,7 @@ impl MergeProvider for NativeMergeProvider {
                     if let Some(entry) = collect_build_dir_elogs(
                         &build_dir,
                         &cpv_for_elog,
+                        eff_elog_system.as_deref(),
                         eff_elog_classes.as_deref(),
                     ) {
                         wave_flags.record_elog(entry);
@@ -632,6 +608,7 @@ impl MergeProvider for NativeMergeProvider {
                         if let Some(entry) = collect_build_dir_elogs(
                             &build_dir_for_post,
                             &staged.cpv,
+                            elog_system_fallback.as_deref(),
                             elog_classes_fallback.as_deref(),
                         ) {
                             self.wave_flags.record_elog(entry);
@@ -868,6 +845,7 @@ impl MergeProvider for NativeMergeProvider {
             }
             let cfg = self.merge_config.clone();
             let chost = self.chost.clone();
+            let cbuild = self.cbuild.clone();
             let infopath = self.infopath.clone();
             let infodir = self.infodir.clone();
             let merged_owned = merged.to_vec();
@@ -877,6 +855,7 @@ impl MergeProvider for NativeMergeProvider {
                 finalize_wave_pure_rust(
                     &cfg,
                     chost.as_deref(),
+                    cbuild.as_deref(),
                     infopath.as_deref(),
                     infodir.as_deref(),
                     flags.touched_shared_libs,

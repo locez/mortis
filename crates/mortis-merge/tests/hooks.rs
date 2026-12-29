@@ -519,6 +519,7 @@ fn postinst_vdb_mutation_refreshes_dir_mtime_in_metadata() {
 fn same_fs_rename_preserves_live_preinst_xattrs_over_pax_archive_xattrs() {
     let py_xattr = |args: &[&str]| {
         Command::new("python3")
+            .args(["-I", "-X", "utf8"])
             .args(args)
             .output()
             .expect("python3 available for xattr check")
@@ -571,6 +572,9 @@ fn same_fs_rename_preserves_live_preinst_xattrs_over_pax_archive_xattrs() {
             let target = req.image_dir.as_ref().unwrap().join("usr/bin/tool");
             let status = Command::new("python3")
                     .args([
+                        "-I",
+                        "-X",
+                        "utf8",
                         "-c",
                         "import os, sys; os.setxattr(sys.argv[1], 'user.fcaps', b'from-preinst'); os.setxattr(sys.argv[1], 'user.liveonly', b'live-val')",
                         target.to_str().unwrap(),

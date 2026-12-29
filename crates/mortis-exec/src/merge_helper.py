@@ -30,6 +30,46 @@ import tempfile
 
 _bintree_populated = False
 _MAX_SYMLINK_HOPS = 40
+_INITIAL_PORTDIR_OVERLAY = os.environ.get("PORTDIR_OVERLAY")
+
+
+def _restore_initial_portdir_overlay():
+    if _INITIAL_PORTDIR_OVERLAY is None:
+        os.environ.pop("PORTDIR_OVERLAY", None)
+    else:
+        os.environ["PORTDIR_OVERLAY"] = _INITIAL_PORTDIR_OVERLAY
+
+
+def _sanitize_sysroot():
+    if os.path.normpath(os.environ.get("ROOT") or "/") == "/":
+        os.environ["SYSROOT"] = "/"
+
+
+def _reload_portage_settings(portage):
+    settings = portage.settings
+    was_locked = bool(getattr(settings, "locked", 0))
+    if was_locked:
+        settings.unlock()
+    try:
+        settings.reload()
+        settings.regenerate()
+    finally:
+        if was_locked:
+            settings.lock()
+
+
+def _clear_vardb_cache(vardb):
+    if vardb is not None and hasattr(vardb, "_clear_cache"):
+        vardb._clear_cache()
+
+
+def _drain_orphaned_elogs(portage, key):
+    try:
+        import portage.elog.messages as elog_messages
+
+        elog_messages.collect_messages(key=key)
+    except Exception:
+        pass
 
 
 def _setup_io():
@@ -53,12 +93,13 @@ def _emit(out_stream, payload):
 def _apply_roots(req):
     config_root = req.get("config_root")
     if config_root:
-        os.environ["PORTAGE_CONFIGROOT"] = config_root
+        os.environ["PORTAGE_CONFIGROOT"] = str(config_root)
     root = req.get("root")
     if root:
-        os.environ["ROOT"] = root
+        os.environ["ROOT"] = str(root)
     if "eprefix" in req and req["eprefix"] is not None:
         os.environ["EPREFIX"] = str(req["eprefix"])
+    _sanitize_sysroot()
 
 
 def _import_portage():
@@ -113,18 +154,23 @@ def _ensure_repo_in_portdb(portage, ebuild_path):
 def _set_replacing_versions(portage, settings, vardb, cpv_str, slot):
     from portage.eapi import eapi_exports_replace_vars
 
+    settings.pop("REPLACED_BY_VERSION", None)
     eapi = settings.get("EAPI", "0")
     if not eapi_exports_replace_vars(eapi):
+        settings.pop("REPLACING_VERSIONS", None)
         return
     cat, pf = portage.catsplit(cpv_str)
     ps = portage.catpkgsplit(cpv_str)
     cp = f"{ps[0]}/{ps[1]}" if ps else f"{cat}/{pf}"
     matches = list(vardb.match(f"={cpv_str}"))
     if slot:
-        matches.extend(vardb.match(f"{cp}:{slot}"))
+        base_slot = str(slot).split("/", 1)[0].strip()
+        if base_slot:
+            matches.extend(vardb.match(f"{cp}:{base_slot}"))
     settings["REPLACING_VERSIONS"] = " ".join(
         sorted({portage.versions.cpv_getversion(x) for x in matches})
     )
+    settings.backup_changes("REPLACING_VERSIONS")
 
 
 def _normalize_metadata(portage, cpv_in, raw):
@@ -168,6 +214,7 @@ def _cmd_merge_ebuild(portage, req):
     trees = portage.db[eroot]
     portdb = trees["porttree"].dbapi
     vartree = trees["vartree"]
+    _clear_vardb_cache(vartree.dbapi)
     myrepo = portdb.getRepositoryName(ebuild_portdir)
 
     settings = portage.config(clone=portdb.doebuild_settings)
@@ -198,13 +245,52 @@ def _cmd_merge_ebuild(portage, req):
         if not os.path.isdir(infloc):
             return False, [], f"staged build-info dir missing: {infloc}"
 
+        cat, pf = portage.catsplit(cpv_in)
+        norm_default_bdir = os.path.normpath(settings["PORTAGE_BUILDDIR"])
+        norm_build_dir = os.path.normpath(build_dir)
+        if norm_build_dir != norm_default_bdir:
+            expected_tail = os.path.join("portage", cat, pf)
+            if norm_build_dir.endswith(os.sep + expected_tail):
+                derived_tmpdir = (
+                    norm_build_dir[: -(len(expected_tail) + 1)] or os.sep
+                )
+                settings["PORTAGE_TMPDIR"] = derived_tmpdir
+                settings.backup_changes("PORTAGE_TMPDIR")
+                portage.doebuild_environment(
+                    ebuild, "setup", settings=settings, db=portdb
+                )
+                _setup_posixish_locale(portage, settings)
+            else:
+                portage.prepare_build_dirs(settings["ROOT"], settings, cleanup=False)
+                settings["PORTAGE_BUILDDIR"] = norm_build_dir
+                settings["T"] = os.path.join(norm_build_dir, "temp")
+                settings["HOME"] = os.path.join(norm_build_dir, "homedir")
+                settings["WORKDIR"] = os.path.join(norm_build_dir, "work")
+                settings["SANDBOX_LOG"] = os.path.join(settings["T"], "sandbox.log")
+                settings["FILESDIR"] = os.path.join(norm_build_dir, "files")
+            settings["D"] = pkgloc.rstrip(os.sep) + os.sep
+            eprefix = settings.get("EPREFIX", "").lstrip(os.sep)
+            settings["ED"] = (
+                os.path.join(pkgloc, eprefix).rstrip(os.sep) + os.sep
+                if eprefix
+                else settings["D"]
+            )
+            portage.prepare_build_dirs(settings["ROOT"], settings, cleanup=False)
+        elif os.path.normpath(pkgloc) != os.path.normpath(settings["D"]):
+            settings["D"] = pkgloc.rstrip(os.sep) + os.sep
+            eprefix = settings.get("EPREFIX", "").lstrip(os.sep)
+            settings["ED"] = (
+                os.path.join(pkgloc, eprefix).rstrip(os.sep) + os.sep
+                if eprefix
+                else settings["D"]
+            )
+
         if req.get("log_path"):
             settings["PORTAGE_LOG_FILE"] = req["log_path"]
         settings.configdict["pkg"]["EMERGE_FROM"] = "ebuild"
         settings.configdict["pkg"]["MERGE_TYPE"] = "source"
         _set_replacing_versions(portage, settings, vartree.dbapi, cpv_in, req.get("slot"))
 
-        cat, pf = portage.catsplit(cpv_in)
         ldpath_mtimes = {}
         ret = portage.merge(
             cat,
@@ -240,6 +326,7 @@ def _cmd_merge_ebuild(portage, req):
                 shutil.rmtree(build_dir, ignore_errors=True)
         return True, notices, None
     finally:
+        _drain_orphaned_elogs(portage, cpv_in)
         settings.reset()
 
 
@@ -319,6 +406,7 @@ def _cmd_merge_binpkg(portage, req):
     trees = portage.db[eroot]
     bintree = trees["bintree"]
     vartree = trees["vartree"]
+    _clear_vardb_cache(vartree.dbapi)
     settings = portage.config(clone=portage.settings)
 
     fmt = get_binpkg_format(pkg_path)
@@ -508,6 +596,7 @@ def _cmd_merge_binpkg(portage, req):
             shutil.rmtree(dir_path, ignore_errors=True)
         return True, notices, None
     finally:
+        _drain_orphaned_elogs(portage, cpv_in)
         try:
             loop.run_until_complete(build_dir.async_unlock())
         except Exception:
@@ -519,6 +608,7 @@ def _cmd_unmerge(portage, req):
     cpv_in = req["cpv"]
     eroot = portage.settings["EROOT"]
     vartree = portage.db[eroot]["vartree"]
+    _clear_vardb_cache(vartree.dbapi)
     settings = portage.config(clone=portage.settings)
     cat, pf = portage.catsplit(cpv_in)
     try:
@@ -528,12 +618,16 @@ def _cmd_unmerge(portage, req):
                 settings["EAPI"] = vdb_eapi
         except Exception:
             pass
+        settings.pop("REPLACING_VERSIONS", None)
+        settings["REPLACED_BY_VERSION"] = str(req.get("replaced_by_version") or "")
+        settings.backup_changes("REPLACED_BY_VERSION")
         _setup_posixish_locale(portage, settings)
         ret = portage.unmerge(cat, pf, settings=settings, vartree=vartree)
         if ret != os.EX_OK:
             return False, [], f"portage.unmerge returned exit code {ret}"
         return True, [], None
     finally:
+        _drain_orphaned_elogs(portage, cpv_in)
         settings.reset()
 
 
@@ -570,6 +664,7 @@ def _cmd_finalize_wave(portage, req):
     eroot = portage.settings["EROOT"]
     trees = portage.db[eroot]
     vardb = trees["vartree"].dbapi
+    _clear_vardb_cache(vardb)
     settings = portage.config(clone=portage.settings)
     notices = []
     world_notices = []
@@ -584,6 +679,8 @@ def _cmd_finalize_wave(portage, req):
         env=settings,
         vardbapi=vardb,
     )
+    _reload_portage_settings(portage)
+    settings = portage.config(clone=portage.settings)
 
     merged = req.get("merged") or []
     to_record = [item for item in merged if item.get("record_world")]
@@ -977,6 +1074,7 @@ def _cmd_run_phase(portage, req):
             trees = portage.db[portage.settings["EROOT"]]
     else:
         trees = portage.db[portage.settings["EROOT"]]
+    _clear_vardb_cache(trees["vartree"].dbapi)
 
     if is_rm:
         dbapi = trees["vartree"].dbapi
@@ -1024,12 +1122,14 @@ def _cmd_run_phase(portage, req):
             settings["D"] = image_dir.rstrip(os.sep) + os.sep
             eprefix = settings.get("EPREFIX", "").lstrip(os.sep)
             settings["ED"] = os.path.join(image_dir, eprefix).rstrip(os.sep) + os.sep if eprefix else settings["D"]
-        if req.get("replacing_versions"):
-            settings["REPLACING_VERSIONS"] = str(req["replacing_versions"])
-            settings.backup_changes("REPLACING_VERSIONS")
-        if req.get("replaced_by_version"):
-            settings["REPLACED_BY_VERSION"] = str(req["replaced_by_version"])
+        if is_rm:
+            settings.pop("REPLACING_VERSIONS", None)
+            settings["REPLACED_BY_VERSION"] = str(req.get("replaced_by_version") or "")
             settings.backup_changes("REPLACED_BY_VERSION")
+        else:
+            settings.pop("REPLACED_BY_VERSION", None)
+            settings["REPLACING_VERSIONS"] = str(req.get("replacing_versions") or "")
+            settings.backup_changes("REPLACING_VERSIONS")
         if phase == "postinst" and vdb_dir:
             settings["PORTAGE_UPDATE_ENV"] = os.path.join(vdb_dir, "environment.bz2")
             settings.backup_changes("PORTAGE_UPDATE_ENV")
@@ -1075,6 +1175,7 @@ def _cmd_run_phase(portage, req):
             return True, [f"pkg_{phase} reported non-zero status {ret} for {cpv_in}"], None
         return False, [], f"pkg_{phase} failed with exit code {ret} for {cpv_in}"
     finally:
+        _drain_orphaned_elogs(portage, cpv_in)
         settings.reset()
         if tmp_build_dir:
             shutil.rmtree(tmp_build_dir, ignore_errors=True)
@@ -1095,6 +1196,7 @@ def _cmd_elog_process(portage, req):
     eroot = portage.settings["EROOT"]
     trees = portage.db[eroot]
     vardb = trees["vartree"].dbapi
+    _clear_vardb_cache(vardb)
     settings = portage.config(clone=portage.settings)
     meta_dir = os.path.join(build_dir, "build-info")
     if not os.path.isdir(meta_dir):
@@ -1115,6 +1217,7 @@ def _cmd_elog_process(portage, req):
         portage.elog.elog_process(cpv_in, settings)
         return True, [], None
     finally:
+        _drain_orphaned_elogs(portage, cpv_in)
         settings.reset()
 
 
@@ -1122,6 +1225,7 @@ def _cmd_env_update(portage, req):
     eroot = portage.settings["EROOT"]
     trees = portage.db[eroot]
     vardb = trees["vartree"].dbapi
+    _clear_vardb_cache(vardb)
     settings = portage.config(clone=portage.settings)
     portage.env_update(
         makelinks=1,
@@ -1129,6 +1233,7 @@ def _cmd_env_update(portage, req):
         env=settings,
         vardbapi=vardb,
     )
+    _reload_portage_settings(portage)
     return True, [], None
 
 
@@ -1185,6 +1290,7 @@ def _dispatch_one(out, portage, handlers, cmd, req):
 
 def _run_daemon(out):
     global _bintree_populated
+    _sanitize_sysroot()
     portage = _import_portage()
     handlers = _handlers()
     cur_config_root = os.environ.get("PORTAGE_CONFIGROOT")
@@ -1213,6 +1319,7 @@ def _run_daemon(out):
                 or (req_root and req_root != cur_root)
                 or (has_eprefix and req_eprefix != cur_eprefix)
             ):
+                _restore_initial_portdir_overlay()
                 _apply_roots(req)
                 portage._reset_legacy_globals()
                 _bintree_populated = False

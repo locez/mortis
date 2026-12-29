@@ -554,7 +554,10 @@ fn scheduler_writes_portage_compatible_emerge_log_and_skips_in_dry_run() {
     );
     assert!(content.contains(":  *** terminating."), "{content}");
 
-    if let Ok(out) = std::process::Command::new("qlop")
+    let mut qlop_cmd = std::process::Command::new("qlop");
+    common::scrub_portage_env(&mut qlop_cmd);
+    qlop_cmd.env_remove("EMERGE_LOG_DIR");
+    if let Ok(out) = qlop_cmd
         .args(["-C", "-f"])
         .arg(&log_path)
         .args(["-l", "-m", "-u", "-t", "-v"])

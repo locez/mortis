@@ -157,7 +157,7 @@ fn portage_build_runner_logs_and_tails_on_failure_with_fake_ebuild() {
     rt.block_on(runner.pretend(&task_no_pretend)).unwrap();
     assert!(!args_record.exists());
 
-    // Build captures log + passes clean..install (never merge/qmerge).
+    // Build captures log + passes --ignore-default-opts and clean..install (never merge/qmerge).
     let env = BuildEnv {
         parallel_jobs: 3,
         jobserver_fifo: None,
@@ -165,11 +165,13 @@ fn portage_build_runner_logs_and_tails_on_failure_with_fake_ebuild() {
             ("NINJAOPTS".into(), "-j3".into()),
             ("CARGO_BUILD_JOBS".into(), "3".into()),
         ],
+        ..BuildEnv::default()
     };
     let staged = rt
         .block_on(runner.build(&task_no_pretend, &env, None))
         .unwrap();
     let recorded = fs::read_to_string(&args_record).unwrap();
+    assert!(recorded.contains("--ignore-default-opts"));
     assert!(recorded.contains("clean setup unpack prepare configure compile install"));
     assert!(!recorded.contains("merge"));
     let log_path = staged.log_path.unwrap();
@@ -543,6 +545,272 @@ fn o03_pgrp_command_helpers_kill_descendants_on_abort() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
+    use std::collections::BTreeMap;
+
+    let base = std::env::temp_dir().join(format!(
+        "mortis-w3-runner-{}-{}",
+        std::process::id(),
+        LOG_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // 1. Verify env scrubbing (E1-02/E1-08/E3-07/E3-08/E3-10), --ignore-default-opts,
+    //    PORTAGE_NICENESS (E2-12), and PORTAGE_IONICE_COMMAND (E2-12).
+    let env_dump = base.join("env.txt");
+    let ionice_log = base.join("ionice.txt");
+    let fake_ionice = base.join("fake-ionice.sh");
+    fs::write(
+        &fake_ionice,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\n",
+            ionice_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ionice, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_ebuild = base.join("fake-ebuild.sh");
+    fs::write(
+        &fake_ebuild,
+        format!(
+            "#!/bin/sh\n\
+             NICE_VAL=$(cut -d' ' -f19 /proc/self/stat 2>/dev/null || echo unknown)\n\
+             printf 'ARGS=%s\\nPID=%s\\nNICE=%s\\n' \"$*\" \"$$\" \"$NICE_VAL\" > \"{out}\"\n\
+             for k in PYTHONPATH PYTHONHOME PYTHONUSERBASE PYTHONWARNINGS PYTHONIOENCODING \
+               PYTHONNOUSERSITE PYTHONDONTWRITEBYTECODE GNUMAKEFLAGS MFLAGS MAKEFLAGS MAKEOPTS \
+               SANDBOX_ACTIVE SANDBOX_ON PORTAGE_QUIET EBUILD_DEFAULT_OPTS \
+               PORTAGE_CONFIGROOT ROOT EPREFIX SYSROOT; do\n\
+               eval \"v=\\${{$k-__UNSET__}}\"\n\
+               printf '%s=%s\\n' \"$k\" \"$v\" >> \"{out}\"\n\
+             done\n\
+             sleep 0.15\n",
+            out = env_dump.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ebuild, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = PortageConfig {
+        config_root: PathBuf::from("/"),
+        root: PathBuf::from("/"),
+        eprefix: "/opt/pfx".into(),
+        ..PortageConfig::default()
+    };
+    cfg.make_conf.insert("PORTAGE_NICENESS".into(), "5".into());
+    cfg.make_conf.insert(
+        "PORTAGE_IONICE_COMMAND".into(),
+        format!("{} -c 3 -p ${{PID}}", fake_ionice.display()),
+    );
+    let parent_nice = {
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::getpriority(libc::PRIO_PROCESS, 0)
+        }
+    };
+    let expected_nice = parent_nice.saturating_add(5).clamp(-20, 19);
+
+    let runner = PortageBuildRunner::new(PortageRunnerConfig {
+        ebuild_bin: fake_ebuild.clone(),
+        config_root: PathBuf::from("/"),
+        root: PathBuf::from("/"),
+        portage_tmpdir: base.join("tmp"),
+        log_dir: base.join("logs"),
+        portage_config: Some(cfg),
+    });
+    let task = BuildTask {
+        cpv: "app-misc/demo-1.0".into(),
+        slot: "0".into(),
+        ebuild_path: base.join("demo-1.0.ebuild"),
+        repo: Some("gentoo".into()),
+        defined_phases: vec!["compile".into(), "install".into()],
+        run_tests: false,
+        replacing_versions: Vec::new(),
+        in_system: false,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(runner.build(&task, &BuildEnv::default(), None))
+        .unwrap();
+
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert!(dumped.contains("ARGS=--ignore-default-opts "));
+    assert!(dumped.contains("PYTHONNOUSERSITE=1\n"), "{dumped}");
+    assert!(dumped.contains("PYTHONDONTWRITEBYTECODE=1\n"), "{dumped}");
+    for scrubbed in [
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONWARNINGS",
+        "PYTHONIOENCODING",
+        "GNUMAKEFLAGS",
+        "MFLAGS",
+        "MAKEFLAGS",
+        "MAKEOPTS",
+        "SANDBOX_ACTIVE",
+        "SANDBOX_ON",
+        "PORTAGE_QUIET",
+        "EBUILD_DEFAULT_OPTS",
+    ] {
+        assert!(
+            dumped.contains(&format!("{scrubbed}=__UNSET__\n")),
+            "expected {scrubbed} scrubbed, got:\n{dumped}"
+        );
+    }
+    assert!(dumped.contains("PORTAGE_CONFIGROOT=/\n"), "{dumped}");
+    assert!(dumped.contains("ROOT=/\n"), "{dumped}");
+    assert!(dumped.contains("EPREFIX=/opt/pfx\n"), "{dumped}");
+    assert!(dumped.contains("SYSROOT=/\n"), "{dumped}");
+    assert!(
+        dumped.contains(&format!("NICE={expected_nice}\n")),
+        "expected child nice={expected_nice}, got:\n{dumped}"
+    );
+    let child_pid = dumped.lines().find_map(|l| l.strip_prefix("PID=")).unwrap();
+    let ionice_args = fs::read_to_string(&ionice_log).unwrap();
+    assert_eq!(ionice_args.trim(), format!("-c 3 -p {child_pid}"));
+
+    // 2. E3-10 fail-clean: deletes build_dir on failure when fail-clean is active
+    //    and noclean is not; retains when noclean is enabled.
+    let tmpdir = base.join("fc-tmp");
+    let bdir = tmpdir.join("portage/app-misc/failpkg-1.0");
+    let fail_bin = base.join("fail-ebuild.sh");
+    fs::write(
+        &fail_bin,
+        format!(
+            "#!/bin/sh\nmkdir -p \"{}\"\necho dirty > \"{}/marker\"\nexit 1\n",
+            bdir.display(),
+            bdir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut fc_cfg = PortageConfig::default();
+    fc_cfg
+        .make_conf
+        .insert("PORTAGE_TMPDIR".into(), tmpdir.display().to_string());
+    fc_cfg
+        .make_conf
+        .insert("FEATURES".into(), "fail-clean".into());
+    fc_cfg.features.insert("fail-clean".into());
+    let fc_runner = PortageBuildRunner::new(PortageRunnerConfig {
+        ebuild_bin: fail_bin.clone(),
+        config_root: base.join("cfg"),
+        root: base.join("root"),
+        portage_tmpdir: tmpdir.clone(),
+        log_dir: base.join("fc-logs"),
+        portage_config: Some(fc_cfg.clone()),
+    });
+    let fc_task = BuildTask {
+        cpv: "app-misc/failpkg-1.0".into(),
+        slot: "0".into(),
+        ebuild_path: base.join("failpkg-1.0.ebuild"),
+        repo: Some("gentoo".into()),
+        defined_phases: vec!["compile".into()],
+        run_tests: false,
+        replacing_versions: Vec::new(),
+        in_system: false,
+    };
+    assert!(
+        rt.block_on(fc_runner.build(&fc_task, &BuildEnv::default(), None))
+            .is_err()
+    );
+    assert!(
+        !bdir.exists(),
+        "FEATURES=fail-clean must remove failed build_dir"
+    );
+
+    // With noclean active (via env_overrides), build_dir MUST be preserved.
+    fc_cfg
+        .env_overrides
+        .insert("FEATURES".into(), "noclean".into());
+    let noclean_runner = PortageBuildRunner::new(PortageRunnerConfig {
+        ebuild_bin: fail_bin,
+        config_root: base.join("cfg"),
+        root: base.join("root"),
+        portage_tmpdir: tmpdir,
+        log_dir: base.join("fc-logs"),
+        portage_config: Some(fc_cfg),
+    });
+    assert!(
+        rt.block_on(noclean_runner.build(&fc_task, &BuildEnv::default(), None))
+            .is_err()
+    );
+    assert!(
+        bdir.join("marker").is_file(),
+        "FEATURES=noclean must preserve failed build_dir even with fail-clean"
+    );
+
+    // 3. E3-06: should_run_tests must NOT force "test" when IUSE="test" is
+    //    disabled via package.use `-test`, profile use.mask, or RESTRICT="test".
+    let eb_iuse = base.join("iuse-test-1.0.ebuild");
+    fs::write(&eb_iuse, "EAPI=8\nIUSE=\"test foo\"\nSLOT=\"0\"\n").unwrap();
+    let eb_restrict = base.join("restrict-test-1.0.ebuild");
+    fs::write(
+        &eb_restrict,
+        "EAPI=8\nIUSE=\"test\"\nRESTRICT=\"test\"\nSLOT=\"0\"\n",
+    )
+    .unwrap();
+    let eb_no_iuse = base.join("no-iuse-1.0.ebuild");
+    fs::write(&eb_no_iuse, "EAPI=8\nIUSE=\"foo\"\nSLOT=\"0\"\n").unwrap();
+
+    let mut tcfg = PortageConfig::default();
+    tcfg.make_conf.insert("FEATURES".into(), "test".into());
+    tcfg.features.insert("test".into());
+    tcfg.user_package_use
+        .push(("app-misc/iuse-test".into(), vec!["-test".into()]));
+    let trunner = PortageBuildRunner::from_config(&tcfg);
+    let mk_t = |cpv: &str, eb: &Path| BuildTask {
+        cpv: cpv.into(),
+        slot: "0".into(),
+        ebuild_path: eb.to_path_buf(),
+        repo: Some("gentoo".into()),
+        defined_phases: vec!["compile".into(), "test".into(), "install".into()],
+        run_tests: true,
+        replacing_versions: Vec::new(),
+        in_system: false,
+    };
+    assert!(
+        !trunner.should_run_tests(&mk_t("app-misc/iuse-test-1.0", &eb_iuse)),
+        "package.use `-test` must prevent passing `test` to ebuild(1)"
+    );
+    assert!(
+        !trunner.should_run_tests(&mk_t("app-misc/restrict-test-1.0", &eb_restrict)),
+        "RESTRICT=test must prevent passing `test` to ebuild(1)"
+    );
+    assert!(
+        trunner.should_run_tests(&mk_t("app-misc/no-iuse-1.0", &eb_no_iuse)),
+        "ebuild without IUSE=test or RESTRICT=test runs tests under FEATURES=test"
+    );
+
+    // ALLOW_TEST="all" in env_overrides beats package.env ALLOW_TEST="none" (E2-01 + E3-06).
+    tcfg.user_package_env
+        .push(("app-misc/restrict-test".into(), vec!["notest.conf".into()]));
+    tcfg.env_files.insert(
+        "notest.conf".into(),
+        BTreeMap::from([("ALLOW_TEST".into(), "none".into())]),
+    );
+    tcfg.env_overrides.insert("ALLOW_TEST".into(), "all".into());
+    let trunner_allow = PortageBuildRunner::from_config(&tcfg);
+    assert!(
+        trunner_allow.should_run_tests(&mk_t("app-misc/restrict-test-1.0", &eb_restrict)),
+        "env ALLOW_TEST=all must beat package.env ALLOW_TEST=none"
+    );
+
+    // E1-09 regression guard: ensure_packdebug_tarball scrubs TAR_OPTIONS/XZ_OPT/XZ_DEFAULTS & sets LC_ALL=C.
+    let src = include_str!("portage_runner.rs");
+    assert!(src.contains(".env_remove(\"TAR_OPTIONS\")"));
+    assert!(src.contains(".env_remove(\"XZ_OPT\")"));
+    assert!(src.contains(".env_remove(\"XZ_DEFAULTS\")"));
+    assert!(src.contains(".env(\"LC_ALL\", \"C\")"));
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -8,11 +8,13 @@
 //! Cleaned up deterministically on [`Drop`] and optionally via a Cordis
 //! [`mortis_kernel::Journal`].
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{
+    DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,17 +41,42 @@ pub struct FifoJobserver {
 
 impl FifoJobserver {
     /// Creates a new FIFO jobserver under the OS temporary directory with
-    /// global concurrency `capacity` (writes `capacity.saturating_sub(1)` tokens).
+    /// global concurrency `capacity` (writes `capacity.saturating_sub(1)` tokens),
+    /// falling back to `/tmp` if `$TMPDIR` contains whitespace/`:` or is not
+    /// traversable by `portage` when running as root (`E1-07`).
     pub fn new(capacity: usize) -> io::Result<Self> {
-        Self::new_in(&std::env::temp_dir(), capacity)
+        Self::new_with_fallback(&std::env::temp_dir(), Path::new("/tmp"), capacity)
+    }
+
+    pub(crate) fn new_with_fallback(
+        preferred: &Path,
+        fallback: &Path,
+        capacity: usize,
+    ) -> io::Result<Self> {
+        match Self::new_in(preferred, capacity) {
+            Ok(js) => Ok(js),
+            Err(_) if preferred != fallback => Self::new_in(fallback, capacity),
+            Err(err) => Err(err),
+        }
     }
 
     /// Creates a new FIFO jobserver under `base_dir` (useful for tests or
-    /// custom `PORTAGE_TMPDIR`).
+    /// custom `PORTAGE_TMPDIR`). Rejects base dirs containing ASCII whitespace
+    /// or `:` (which break GNU Make `MAKEFLAGS` and `SANDBOX_WRITE`) or, when
+    /// running as root, base dirs not traversable by `portage` (`E1-07`).
     pub fn new_in(base_dir: &Path, capacity: usize) -> io::Result<Self> {
         let capacity = capacity.max(1);
-        let dir = create_private_dir(base_dir)?;
+        let safe_base =
+            validate_jobserver_base_dir(base_dir, is_root_euid(), lookup_portage_ids())?;
+        let dir = create_private_dir(&safe_base)?;
         let fifo_path = dir.join("jobserver.fifo");
+        if !is_safe_jobserver_path(&fifo_path) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "jobserver FIFO path contains unsafe whitespace or ':'",
+            ));
+        }
 
         if let Err(err) = create_fifo(&fifo_path) {
             let _ = fs::remove_dir_all(&dir);
@@ -156,37 +183,45 @@ impl FifoJobserver {
     }
 
     /// Builds the `MAKEFLAGS` value with `-j<jobs> --jobserver-auth=fifo:<path>`,
-    /// stripping any prior `--jobserver-auth=...`, `--jobserver-fds=...`, or
-    /// `-j`/`--jobs` flags (including bare `-j`, `--jobs`, `--jobs=`) (`O-15`).
+    /// stripping any prior `--jobserver-auth=...`, `--jobserver-fds=...`,
+    /// `--jobserver-style=...`, packed short `-j` flags (`-kwj4`, `kwj4`, `kj`),
+    /// or `-j`/`--jobs` flags (including bare `-j`, `--jobs`, `--jobs=`) (`O-15`/`E1-08`).
     pub fn makeflags_value(&self, existing: Option<&str>, jobs: usize) -> String {
         let j_flag = format!("-j{}", jobs.max(1));
         let auth = format!("--jobserver-auth=fifo:{}", self.fifo_path.display());
         let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
             return format!("{j_flag} {auth}");
         };
-        let mut parts: Vec<&str> = crate::admission::strip_jobs_tokens(prev)
-            .into_iter()
-            .filter(|tok| {
-                !tok.starts_with("--jobserver-auth=") && !tok.starts_with("--jobserver-fds=")
-            })
-            .collect();
-        parts.push(&j_flag);
-        parts.push(&auth);
+        let mut parts = strip_makeflags_job_tokens(prev);
+        parts.push(j_flag);
+        parts.push(auth);
         parts.join(" ")
     }
 
     /// Builds the `SANDBOX_WRITE` value with `<fifo_path>` appended (colon-separated,
     /// deduplicated) so Portage's sandbox permits child `make`/`cargo` token I/O.
     pub fn sandbox_write_value(&self, existing: Option<&str>) -> String {
-        let fifo = self.fifo_path.to_string_lossy();
+        self.sandbox_write_value_os(existing.map(OsStr::new))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Lossless `OsString` variant of [`Self::sandbox_write_value`] preserving
+    /// any non-UTF-8 ambient `SANDBOX_WRITE` path entries (`E1-01`).
+    pub(crate) fn sandbox_write_value_os(&self, existing: Option<&OsStr>) -> OsString {
+        let fifo = self.fifo_path.as_os_str().as_bytes();
         let Some(prev) = existing.filter(|s| !s.is_empty()) else {
-            return fifo.into_owned();
+            return self.fifo_path.as_os_str().to_os_string();
         };
-        if prev.split(':').any(|entry| entry == fifo.as_ref()) {
-            prev.to_owned()
-        } else {
-            format!("{prev}:{fifo}")
+        let prev_bytes = prev.as_bytes();
+        if prev_bytes.split(|&b| b == b':').any(|entry| entry == fifo) {
+            return prev.to_os_string();
         }
+        let mut out = Vec::with_capacity(prev_bytes.len() + 1 + fifo.len());
+        out.extend_from_slice(prev_bytes);
+        out.push(b':');
+        out.extend_from_slice(fifo);
+        OsString::from_vec(out)
     }
 
     /// Returns the `(MAKEFLAGS, SANDBOX_WRITE)` environment overrides to inject
@@ -222,6 +257,196 @@ impl FifoJobserver {
 impl Drop for FifoJobserver {
     fn drop(&mut self) {
         let _ = cleanup_paths(&self.fifo_path, &self.dir);
+    }
+}
+
+fn is_safe_jobserver_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    !bytes.is_empty()
+        && !bytes
+            .iter()
+            .any(|&b| b.is_ascii_whitespace() || b == b':' || b == 0)
+}
+
+fn is_traversable_by(dir: &Path, uid: Option<u32>, gid: u32) -> bool {
+    let mut check = dir;
+    loop {
+        let Ok(meta) = fs::metadata(check) else {
+            return false;
+        };
+        let mode = meta.permissions().mode();
+        let ok = (mode & 0o001) != 0
+            || (meta.gid() == gid && (mode & 0o010) != 0)
+            || (uid.is_some_and(|u| meta.uid() == u) && (mode & 0o100) != 0);
+        if !ok {
+            return false;
+        }
+        match check.parent() {
+            Some(parent) if parent != check => check = parent,
+            _ => break,
+        }
+    }
+    true
+}
+
+pub(crate) fn validate_jobserver_base_dir(
+    base_dir: &Path,
+    as_root: bool,
+    portage_ids: Option<(Option<u32>, u32)>,
+) -> io::Result<PathBuf> {
+    if !is_safe_jobserver_path(base_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "jobserver base dir contains whitespace or ':': {}",
+                base_dir.display()
+            ),
+        ));
+    }
+    let resolved = if base_dir.exists() {
+        fs::canonicalize(base_dir)?
+    } else if base_dir.is_absolute() {
+        base_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(base_dir)
+    };
+    if !is_safe_jobserver_path(&resolved) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "resolved jobserver base dir contains whitespace or ':': {}",
+                resolved.display()
+            ),
+        ));
+    }
+    if as_root {
+        let Some((uid, gid)) = portage_ids else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot validate jobserver base dir traversability without portage group",
+            ));
+        };
+        let mut existing = resolved.as_path();
+        while !existing.exists() {
+            match existing.parent() {
+                Some(p) if p != existing => existing = p,
+                _ => break,
+            }
+        }
+        if !is_traversable_by(existing, uid, gid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "jobserver base dir '{}' is not traversable by portage",
+                    resolved.display()
+                ),
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Strips `-j`/`--jobs`, `--jobserver-{auth,fds,style}`, and packed short flags
+/// containing `j` (e.g. `-kwj4`, `kwj4`, `kj`, `-kj 4`) from `MAKEFLAGS`.
+fn strip_makeflags_job_tokens(raw: &str) -> Vec<String> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "--" {
+            after_double_dash = true;
+            out.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if after_double_dash {
+            out.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if tok == "-j" || tok == "--jobs" {
+            if tokens
+                .get(i + 1)
+                .is_some_and(|next| next.parse::<usize>().is_ok())
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if tok == "--jobserver-style" {
+            i += if tokens.get(i + 1).is_some() { 2 } else { 1 };
+            continue;
+        }
+        if tok == "--jobs="
+            || tok
+                .strip_prefix("-j")
+                .is_some_and(|r| r.parse::<usize>().is_ok())
+            || tok
+                .strip_prefix("--jobs=")
+                .is_some_and(|r| r.parse::<usize>().is_ok())
+            || tok.starts_with("--jobserver-auth=")
+            || tok.starts_with("--jobserver-fds=")
+            || tok.starts_with("--jobserver-style=")
+        {
+            i += 1;
+            continue;
+        }
+        // Packed short flags containing `j` (`-kwj4`, `-kj`, or Make's dashless
+        // first short-flag word `kwj4` / `kj`).
+        if let Some(stripped) = strip_packed_short_j(tok, i == 0) {
+            let ended_with_bare_j = tok.ends_with('j');
+            if !stripped.is_empty() {
+                out.push(stripped);
+            }
+            if ended_with_bare_j
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|next| next.parse::<usize>().is_ok())
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tok.to_owned());
+        i += 1;
+    }
+    out
+}
+
+fn strip_packed_short_j(tok: &str, allow_dashless: bool) -> Option<String> {
+    if tok.contains('=') || tok.starts_with("--") {
+        return None;
+    }
+    let (prefix, flags) = if let Some(rest) = tok.strip_prefix('-') {
+        ("-", rest)
+    } else if allow_dashless
+        && tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && tok.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        ("", tok)
+    } else {
+        return None;
+    };
+    let j_pos = flags.find('j')?;
+    let before = &flags[..j_pos];
+    let after = &flags[j_pos + 1..];
+    // `-j` consumes any immediately following digits; reject non-flag words
+    // unless `before` is purely ASCII letters and `after` is purely digits.
+    if !before.bytes().all(|b| b.is_ascii_alphabetic())
+        || !after.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if before.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("{prefix}{before}"))
     }
 }
 
@@ -409,13 +634,24 @@ mod tests {
             js.makeflags_value(Some("-w -j12 --jobserver-auth=3,4 -s"), 4),
             format!("-w -s -j4 --jobserver-auth=fifo:{p}")
         );
-        // O-15: strip bare `-j`, `--jobs`, `--jobs=`, and legacy `--jobserver-fds=*`.
+        // O-15 / E1-08: strip bare `-j`, `--jobs`, `--jobs=`, packed short flags,
+        // legacy `--jobserver-fds=*`, and `--jobserver-style=*`.
         assert_eq!(
             js.makeflags_value(
-                Some("-w -j --jobs --jobs= --jobserver-fds=3,4 --keep-going"),
+                Some(
+                    "-w -j --jobs --jobs= --jobserver-fds=3,4 --jobserver-style=fifo --keep-going"
+                ),
                 4
             ),
             format!("-w --keep-going -j4 --jobserver-auth=fifo:{p}")
+        );
+        assert_eq!(
+            js.makeflags_value(Some("kwj4 --jobserver-style pipe -s"), 4),
+            format!("kw -s -j4 --jobserver-auth=fifo:{p}")
+        );
+        assert_eq!(
+            js.makeflags_value(Some("-kj 8 -- -j9"), 4),
+            format!("-k -- -j9 -j4 --jobserver-auth=fifo:{p}")
         );
 
         assert_eq!(js.sandbox_write_value(None), p);
@@ -428,6 +664,62 @@ mod tests {
             js.sandbox_write_value(Some(&format!("/dev/null:{p}"))),
             format!("/dev/null:{p}")
         );
+        // E1-01: lossless non-UTF-8 SANDBOX_WRITE preservation.
+        let raw_non_utf8 = OsString::from_vec(b"/dev/null:/tmp/bad\xff\xfedir".to_vec());
+        let joined = js.sandbox_write_value_os(Some(&raw_non_utf8));
+        assert!(
+            joined
+                .as_bytes()
+                .starts_with(b"/dev/null:/tmp/bad\xff\xfedir:")
+        );
+        assert!(
+            joined
+                .as_bytes()
+                .ends_with(js.path().as_os_str().as_bytes())
+        );
+    }
+
+    #[test]
+    fn e1_07_rejects_unsafe_tmpdir_chars_and_untraversable_root_dir_with_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "mortis-js-e107-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let space_dir = base.join("has space");
+        let colon_dir = base.join("has:colon");
+        let private_dir = base.join("root-only");
+        fs::create_dir_all(&space_dir).unwrap();
+        fs::create_dir_all(&colon_dir).unwrap();
+        fs::create_dir_all(&private_dir).unwrap();
+        fs::set_permissions(&private_dir, Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            FifoJobserver::new_in(&space_dir, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            FifoJobserver::new_in(&colon_dir, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Simulate root running with a 0700 TMPDIR that portage (different uid/gid) cannot traverse.
+        let other_gid = fs::metadata(&private_dir).unwrap().gid().wrapping_add(1);
+        let other_uid = fs::metadata(&private_dir).unwrap().uid().wrapping_add(1);
+        assert_eq!(
+            validate_jobserver_base_dir(&private_dir, true, Some((Some(other_uid), other_gid)))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Fallback cleanly recovers on `/tmp` when preferred base dir has whitespace/`:`.
+        let js = FifoJobserver::new_with_fallback(&space_dir, Path::new("/tmp"), 2).unwrap();
+        assert!(js.dir().starts_with("/tmp"));
+        drop(js);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
