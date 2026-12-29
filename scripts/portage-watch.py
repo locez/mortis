@@ -259,11 +259,32 @@ def probe_portage(
     tree_testing_pv = strip_revision(tree_testing_pvr) if tree_testing_pvr else ""
     tree_testing_cpv = f"sys-apps/portage-{tree_testing_pvr}" if tree_testing_pvr else ""
 
-    stable_drifted = (
-        (bool(installed_pv) and vercmp(installed_pv, baseline) > 0)
-        or (bool(tree_stable_pv) and vercmp(tree_stable_pv, baseline) > 0)
-    )
-    testing_drifted = bool(tree_testing_pv) and vercmp(tree_testing_pv, baseline) > 0
+    baseline_has_rev = bool(_REV_STRIP_RE.search(baseline))
+
+    if baseline_has_rev:
+        stable_drifted = (
+            (bool(installed_pvr) and vercmp(installed_pvr, baseline) > 0)
+            or (bool(tree_stable_pvr) and vercmp(tree_stable_pvr, baseline) > 0)
+        )
+        testing_drifted = bool(tree_testing_pvr) and vercmp(tree_testing_pvr, baseline) > 0
+    else:
+        stable_drifted = (
+            (bool(installed_pv) and vercmp(installed_pv, baseline) > 0)
+            or (bool(tree_stable_pv) and vercmp(tree_stable_pv, baseline) > 0)
+            or (
+                bool(installed_pvr)
+                and bool(tree_stable_pvr)
+                and vercmp(tree_stable_pvr, installed_pvr) > 0
+            )
+        )
+        testing_drifted = (
+            (bool(tree_testing_pv) and vercmp(tree_testing_pv, baseline) > 0)
+            or (
+                bool(installed_pvr)
+                and bool(tree_testing_pvr)
+                and vercmp(tree_testing_pvr, installed_pvr) > 0
+            )
+        )
     any_drifted = stable_drifted or testing_drifted
     should_run_testing = (
         bool(tree_testing_pvr)
@@ -271,13 +292,14 @@ def probe_portage(
         and vercmp(tree_testing_pvr, installed_pvr) > 0
     )
 
-    candidates = [v for v in (installed_pv, tree_stable_pv, tree_testing_pv) if v]
-    newest_pv = max(candidates, key=functools.cmp_to_key(vercmp)) if candidates else ""
-    if not newest_pv:
+    pvr_candidates = [v for v in (installed_pvr, tree_stable_pvr, tree_testing_pvr) if v]
+    newest_pvr = max(pvr_candidates, key=functools.cmp_to_key(vercmp)) if pvr_candidates else ""
+    newest_pv = strip_revision(newest_pvr) if newest_pvr else ""
+    if not newest_pvr:
         newest_channel = ""
-    elif installed_pv == newest_pv:
+    elif installed_pvr == newest_pvr:
         newest_channel = "stage3"
-    elif tree_stable_pv == newest_pv:
+    elif tree_stable_pvr == newest_pvr:
         newest_channel = "stable"
     else:
         newest_channel = f"~{resolved_arch}"
@@ -297,6 +319,7 @@ def probe_portage(
         "tree_testing_cpv": tree_testing_cpv,
         "tree_testing_pvr": tree_testing_pvr,
         "tree_testing_pv": tree_testing_pv,
+        "newest_pvr": newest_pvr,
         "newest_pv": newest_pv,
         "newest_channel": newest_channel,
         "stable_drifted": stable_drifted,
@@ -325,9 +348,10 @@ def format_probe_markdown(data: dict[str, Any]) -> str:
         text = _format_output_value(val)
         return f"`{text}`" if text else "_(none)_"
 
+    newest_disp = data.get("newest_pvr") or data["newest_pv"]
     newest = (
-        f"`{data['newest_pv']}` (`{data['newest_channel']}`)"
-        if data["newest_pv"]
+        f"`{newest_disp}` (`{data['newest_channel']}`)"
+        if newest_disp
         else "_(none)_"
     )
     drift = (
@@ -421,10 +445,36 @@ def _run_link(run_url: str) -> str:
     return f"[Actions run]({run_url})" if run_url else "_(run URL unavailable)_"
 
 
+def _report_version(state: dict[str, Any]) -> str:
+    """Select the canonical Track 1 version string (PV vs PVR) for issue deduplication.
+
+    Uses PVR when `baseline` explicitly pins a `-rN` revision or when drift came from a
+    revision bump within the baseline PV (e.g. `3.0.83` -> `3.0.83-r1` / `3.0.83-r3`);
+    otherwise uses upstream PV (`3.0.84`) so `-rN` rebuilds of the same upstream release
+    deduplicate cleanly onto one issue.
+    """
+    baseline = str(state.get("baseline") or "").strip()
+    newest_pv = str(state.get("newest_pv") or "").strip()
+    newest_pvr = str(state.get("newest_pvr") or "").strip()
+    if newest_pvr and (
+        bool(_REV_STRIP_RE.search(baseline))
+        or (
+            baseline
+            and strip_revision(newest_pvr) == strip_revision(baseline)
+            and newest_pvr != strip_revision(newest_pvr)
+        )
+    ):
+        return newest_pvr
+    return newest_pv or newest_pvr
+
+
 def _render_state_tables(state: dict[str, Any]) -> list[str]:
     def cell(key: str) -> str:
         val = str(state.get(key) or "").strip()
         return f"`{val}`" if val else "_(unavailable)_"
+
+    newest_label = _report_version(state)
+    newest_cell = f"`{newest_label}`" if newest_label else "_(unavailable)_"
 
     rows = [
         "#### Detected Portage Versions",
@@ -435,7 +485,7 @@ def _render_state_tables(state: dict[str, Any]) -> list[str]:
         f"| Installed (`stage3`) | {cell('installed_pvr')} |",
         f"| `::gentoo` stable | {cell('tree_stable_cpv')} |",
         f"| `::gentoo` testing | {cell('tree_testing_cpv')} |",
-        f"| Newest detected | {cell('newest_pv')} ({cell('newest_channel')}) |",
+        f"| Newest detected | {newest_cell} ({cell('newest_channel')}) |",
         "",
         "#### Parity Job Outcomes",
         "",
@@ -476,12 +526,12 @@ def _format_outcome_summary(
 
 
 def _render_version_body(state: dict[str, Any], status: str) -> str:
-    newest_pv = str(state.get("newest_pv") or "")
+    report_ver = _report_version(state)
     newest_channel = str(state.get("newest_channel") or "")
     run_url = str(state.get("run_url") or "")
 
     summary = (
-        f"Automated Portage watch detected **`sys-apps/portage-{newest_pv}`** "
+        f"Automated Portage watch detected **`sys-apps/portage-{report_ver}`** "
         f"(channel: `{newest_channel}`), newer than baseline `{state.get('baseline') or 'unknown'}`. "
         f"Latest parity status: **`{status}`**."
     )
@@ -492,11 +542,11 @@ def _render_version_body(state: dict[str, Any], status: str) -> str:
         "",
         "#### Baseline Update Checklist",
         "",
-        f"- [ ] Inspect upstream Portage `{newest_pv}` changes and verify any parity diffs",
+        f"- [ ] Inspect upstream Portage `{report_ver}` changes and verify any parity diffs",
         "- [ ] Update `PORTAGE_BASELINE` in `.github/workflows/portage-parity.yml`",
         "- [ ] Update Portage version references in `docs/COMPATIBILITY.md`",
         "",
-        _marker("version", newest_pv),
+        _marker("version", report_ver),
         _marker("channel", newest_channel),
         _marker("status", status),
         _marker("last-run", run_url),
@@ -526,7 +576,7 @@ def plan_issue_actions(
     actions: list[dict[str, Any]] = []
 
     any_drifted = parse_bool(state.get("any_drifted"))
-    newest_pv = str(state.get("newest_pv") or "").strip()
+    report_ver = _report_version(state)
     newest_channel = str(state.get("newest_channel") or "").strip()
     prep_outcome = str(state.get("prep_outcome") or "").strip().lower()
     stable_outcome = str(state.get("stable_outcome") or "").strip().lower()
@@ -535,19 +585,19 @@ def plan_issue_actions(
     run_url = str(state.get("run_url") or "").strip()
 
     # Track 1: Portage version drift
-    if any_drifted and newest_pv:
+    if any_drifted and report_ver:
         version_failed = testing_outcome == "failure" or (
             newest_channel in ("stage3", "stable")
             and "failure" in (prep_outcome, stable_outcome, full_tree_outcome)
         )
         status = "FAIL" if version_failed else "PASS"
         title = (
-            f"[Portage {newest_pv}] Parity FAILURE ({newest_channel})"
+            f"[Portage {report_ver}] Parity FAILURE ({newest_channel})"
             if version_failed
-            else f"[Portage {newest_pv}] New Portage version detected ({newest_channel}) — parity PASS"
+            else f"[Portage {report_ver}] New Portage version detected ({newest_channel}) — parity PASS"
         )
         body = _render_version_body(state, status)
-        marker = _marker("version", newest_pv)
+        marker = _marker("version", report_ver)
         existing = _find_matching_issue(existing_issues, marker, open_only=False)
 
         if existing is None:
@@ -589,7 +639,7 @@ def plan_issue_actions(
                             "track": "version",
                             "number": number,
                             "body": (
-                                f"Update for Portage `{newest_pv}`: "
+                                f"Update for Portage `{report_ver}`: "
                                 f"{', '.join(changes)} ({_run_link(run_url)})."
                             ),
                         }
@@ -620,7 +670,7 @@ def plan_issue_actions(
                             "track": "version",
                             "number": number,
                             "body": (
-                                f"Reopening for Portage `{newest_pv}`: "
+                                f"Reopening for Portage `{report_ver}`: "
                                 f"{', '.join(reasons)} ({_run_link(run_url)})."
                             ),
                         }
@@ -882,6 +932,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         "installed_pvr": args.installed_pvr,
         "tree_stable_cpv": args.tree_stable_cpv,
         "tree_testing_cpv": args.tree_testing_cpv,
+        "newest_pvr": args.newest_pvr,
         "newest_pv": args.newest_pv,
         "newest_channel": args.newest_channel,
         "any_drifted": parse_bool(args.any_drifted),
@@ -943,6 +994,7 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--installed-pvr", default="")
     report.add_argument("--tree-stable-cpv", default="")
     report.add_argument("--tree-testing-cpv", default="")
+    report.add_argument("--newest-pvr", default="")
     report.add_argument("--newest-pv", default="")
     report.add_argument("--newest-channel", default="")
     report.add_argument("--any-drifted", default="false")

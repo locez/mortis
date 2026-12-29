@@ -2,9 +2,10 @@
 """Lightweight runtime smoke test for released static musl mortis binaries.
 
 Builds a self-contained synthetic Portage root under a temporary directory (no
-host /etc/portage or /usr/share/portage required) and verifies core read-only
-commands against the compiled binary:
-  resolve --json, search, doctor --json, deps, why, files, belongs.
+host /etc/portage or /usr/share/portage required) and verifies core commands
+against the compiled binary:
+  resolve --json, weave --dry-run, prune --dry-run, search, show, use,
+  doctor --json, deps, why, files, belongs, completions, --deselect -p.
 """
 
 import argparse
@@ -23,7 +24,7 @@ def _target_arch(target: str) -> str:
     return "amd64"
 
 
-def _write_pkg(repo: Path, pn: str, ver: str, rdepend: str = ""):
+def _write_pkg(repo: Path, pn: str, ver: str, rdepend: str = "", iuse: str = ""):
     pf = f"{pn}-{ver}"
     eb_lines = [
         "EAPI=8",
@@ -32,6 +33,8 @@ def _write_pkg(repo: Path, pn: str, ver: str, rdepend: str = ""):
         'KEYWORDS="amd64 arm64"',
         'LICENSE="MIT"',
     ]
+    if iuse:
+        eb_lines.append(f'IUSE="{iuse}"')
     if rdepend:
         eb_lines.append(f'RDEPEND="{rdepend}"')
     eb_bytes = ("\n".join(eb_lines) + "\n").encode()
@@ -48,6 +51,8 @@ def _write_pkg(repo: Path, pn: str, ver: str, rdepend: str = ""):
         "SLOT=0",
         f"_md5_={hashlib.md5(eb_bytes).hexdigest()}",
     ]
+    if iuse:
+        kv.append(f"IUSE={iuse}")
     if rdepend:
         kv.append(f"RDEPEND={rdepend}")
     cache_dir = repo / "metadata/md5-cache/app-misc"
@@ -106,14 +111,15 @@ def run_smoke(mortis_bin: Path, target: str) -> int:
         (repo / "profiles/repo_name").write_text("smoke\n")
         (repo / "profiles/categories").write_text("app-misc\n")
         (repo / "profiles/arch.list").write_text("amd64\narm64\n")
+        (repo / "profiles/use.desc").write_text("feat - synthetic smoke feature\n")
         (repo / "metadata/layout.conf").write_text("thin-manifests = true\ncache-formats = md5-dict\n")
         (repo / "profiles/default/eapi").write_text("8\n")
         (repo / "profiles/default/make.defaults").write_text(f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\n')
         os.symlink(repo / "profiles/default", root / "etc/portage/make.profile")
 
         _write_pkg(repo, "smoke-lib", "1.0")
-        _write_pkg(repo, "smoke-app", "1.0", "app-misc/smoke-lib")
-        _write_pkg(repo, "smoke-app", "2.0", "app-misc/smoke-lib")
+        _write_pkg(repo, "smoke-app", "1.0", "app-misc/smoke-lib", iuse="feat")
+        _write_pkg(repo, "smoke-app", "2.0", "app-misc/smoke-lib", iuse="feat")
 
         payload = b"#!/bin/sh\necho smoke\n"
         (root / "usr/bin/smoke-app").write_bytes(payload)
@@ -169,7 +175,39 @@ def run_smoke(mortis_bin: Path, target: str) -> int:
         if "app-misc/smoke-app" not in belongs_out:
             raise RuntimeError(f"[belongs] missing app-misc/smoke-app in:\n{belongs_out}")
 
-    print(f"[OK] release smoke passed for {mortis_bin} (arch={arch}): resolve, search, doctor, deps, why, files, belongs")
+        weave_dry = invoke("weave --dry-run", "weave", "--dry-run", *common, "-uDN", "@world")
+        if "app-misc/smoke-app-2.0" not in weave_dry or "dry-run" not in weave_dry:
+            raise RuntimeError(f"[weave --dry-run] unexpected output:\n{weave_dry}")
+
+        prune_dry = json.loads(invoke("prune --dry-run", "prune", "--dry-run", *common, "--json"))
+        if prune_dry.get("remove") != []:
+            raise RuntimeError(f"[prune --dry-run] expected empty remove list, got: {prune_dry}")
+
+        show_out = invoke("show", "show", *common, "app-misc/smoke-app")
+        if "app-misc/smoke-app" not in show_out:
+            raise RuntimeError(f"[show] missing app-misc/smoke-app in:\n{show_out}")
+
+        use_out = invoke("use", "use", *common, "feat")
+        if "synthetic smoke feature" not in use_out:
+            raise RuntimeError(f"[use] missing feat description in:\n{use_out}")
+
+        for shell in ("bash", "zsh", "fish"):
+            comp_out = invoke(f"completions {shell}", "completions", shell)
+            if "mortis" not in comp_out or len(comp_out.strip()) < 64:
+                raise RuntimeError(f"[completions {shell}] unexpectedly short output")
+
+        world_before = (root / "var/lib/portage/world").read_text()
+        deselect_out = invoke("--deselect -p", "--deselect", "-p", *common, "app-misc/smoke-app")
+        if "app-misc/smoke-app" not in deselect_out:
+            raise RuntimeError(f"[--deselect -p] missing app-misc/smoke-app in:\n{deselect_out}")
+        if (root / "var/lib/portage/world").read_text() != world_before:
+            raise RuntimeError("[--deselect -p] unexpectedly mutated var/lib/portage/world")
+
+    print(
+        f"[OK] release smoke passed for {mortis_bin} (arch={arch}): "
+        "resolve, weave --dry-run, prune --dry-run, search, show, use, doctor, "
+        "deps, why, files, belongs, completions, --deselect -p"
+    )
     return 0
 
 

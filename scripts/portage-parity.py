@@ -39,7 +39,7 @@ IGNORED_REL_PREFIXES = (
     "tmp/", "var/lib/gentoo/", "var/cache/edb/", "var/lib/portage/", "var/log/", "var/tmp/",
     "etc/ld.so.cache", "etc/profile.env", "etc/csh.env", "etc/env.d/00basic",
 )
-VDB_CHECK_KEYS = ("SIZE", "BINPKGMD5", "SLOT", "EAPI", "DEFINED_PHASES", "NEEDED.ELF.2", "CATEGORY", "PF")
+VDB_CHECK_KEYS = ("SIZE", "BINPKGMD5", "SLOT", "EAPI", "DEFINED_PHASES", "NEEDED.ELF.2", "CATEGORY", "PF", "INSTALL_MASK")
 REAL_BINPKGS = (
     "app-arch/zstd", "sys-libs/zlib", "dev-libs/libffi", "sys-apps/gawk",
     "sys-apps/less", "app-misc/ca-certificates", "sys-apps/shadow",
@@ -558,9 +558,34 @@ def run_sat_suite(
 # --- Suite 2: Live Native Merge Parity (Portage vs mortis --merge=native) ---
 
 
+def _unwrap_clearsigned(text: str) -> str:
+    """Strip an RFC 4880 PGP clearsign envelope (and dash-escaping) when present."""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm.splitlines()
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start >= len(lines) or lines[start].strip() != "-----BEGIN PGP SIGNED MESSAGE-----":
+        return norm
+    idx = start + 1
+    while idx < len(lines) and lines[idx].strip():
+        idx += 1
+    if idx < len(lines):
+        idx += 1  # skip blank separator after Hash/armor headers
+    body: list[str] = []
+    for line in lines[idx:]:
+        if line.strip() == "-----BEGIN PGP SIGNATURE-----":
+            break
+        if line.startswith("- "):
+            line = line[2:]
+        body.append(line)
+    return "\n".join(body)
+
+
 def parse_packages_index(text: str):
     out = []
-    for blk in text.strip().split("\n\n")[1:]:
+    body = _unwrap_clearsigned(text)
+    for blk in re.split(r"\n[ \t]*\n+", body.strip()):
         d = {k.strip(): v.strip() for line in blk.splitlines() if ":" in line for k, v in [line.split(":", 1)]}
         if "CPV" in d:
             out.append(d)
@@ -772,6 +797,27 @@ def init_merged_usr_root(root: Path):
     (root / "etc/ld.so.conf").write_text("/usr/lib64\n/usr/lib\n")
 
 
+def _read_path_xattrs(p: Path, check_ownership: bool) -> tuple[tuple[str, bytes], ...]:
+    if not hasattr(os, "listxattr"):
+        return ()
+    try:
+        names = os.listxattr(p, follow_symlinks=False)
+    except OSError:
+        return ()
+    out = []
+    for k in sorted(names):
+        if k in ("security.selinux", "security.evm", "security.ima") or k.startswith("trusted.overlay."):
+            continue
+        if k == "security.capability" and not check_ownership:
+            continue
+        if k.startswith(("user.", "system.posix_acl_")) or k == "security.capability":
+            try:
+                out.append((k, os.getxattr(p, k, follow_symlinks=False)))
+            except OSError:
+                pass
+    return tuple(out)
+
+
 def snapshot_tree(root: Path, check_ownership: bool, eprefix: str = ""):
     entries, inodes = {}, {}
     pfx = eprefix.strip("/")
@@ -789,16 +835,13 @@ def snapshot_tree(root: Path, check_ownership: bool, eprefix: str = ""):
             if stat.S_ISLNK(st.st_mode):
                 entries[rel] = ("sym", os.readlink(p))
             elif stat.S_ISDIR(st.st_mode):
-                entries[rel] = ("dir", mode, st.st_uid, st.st_gid) if check_ownership else ("dir", mode)
+                xattrs = _read_path_xattrs(p, check_ownership)
+                rec = ("dir", mode, st.st_uid, st.st_gid) if check_ownership else ("dir", mode)
+                entries[rel] = (*rec, xattrs) if xattrs else rec
             elif stat.S_ISREG(st.st_mode):
-                xattrs = ()
-                if check_ownership and hasattr(os, "listxattr"):
-                    try:
-                        xattrs = tuple(sorted((k, os.getxattr(p, k, follow_symlinks=False)) for k in os.listxattr(p, follow_symlinks=False) if k == "security.capability"))
-                    except OSError:
-                        pass
-                rec = ("reg", mode, hash_file(p, "sha256"))
-                entries[rel] = (*rec, st.st_uid, st.st_gid, xattrs) if check_ownership else rec
+                xattrs = _read_path_xattrs(p, check_ownership)
+                rec = ("reg", mode, hash_file(p, "sha256"), xattrs)
+                entries[rel] = (*rec, st.st_uid, st.st_gid) if check_ownership else rec
                 if st.st_nlink > 1:
                     inodes.setdefault((st.st_dev, st.st_ino), []).append(rel)
             else:

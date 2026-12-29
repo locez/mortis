@@ -285,11 +285,41 @@ class TestProbe(unittest.TestCase):
         res = pw.probe_portage("3.0.83", repo_dir, vdb_dir, arch="amd64")
         self.assertEqual(res["tree_testing_cpv"], "sys-apps/portage-3.0.83-r3")
         self.assertFalse(res["stable_drifted"])
-        self.assertFalse(res["testing_drifted"])
-        self.assertFalse(res["any_drifted"])
+        self.assertTrue(res["testing_drifted"])
+        self.assertTrue(res["any_drifted"])
         self.assertTrue(res["should_run_testing"])
+        self.assertEqual(res["newest_pvr"], "3.0.83-r3")
         self.assertEqual(res["newest_pv"], "3.0.83")
-        self.assertEqual(res["newest_channel"], "stage3")
+        self.assertEqual(res["newest_channel"], "~amd64")
+
+    def test_revision_bump_r1_and_explicit_rev_baseline_alignment(self) -> None:
+        # Baseline 3.0.83 with stage3=3.0.83 and ~amd64=3.0.83-r1:
+        # PVR drift detection and should_run_testing must agree and route to Track 1.
+        repo_dir, vdb_dir = self._build_fixture(
+            ["3.0.83"],
+            {"3.0.83": "amd64", "3.0.83-r1": "~amd64"},
+        )
+        res = pw.probe_portage("3.0.83", repo_dir, vdb_dir, arch="amd64")
+        self.assertFalse(res["stable_drifted"])
+        self.assertTrue(res["testing_drifted"])
+        self.assertTrue(res["any_drifted"])
+        self.assertTrue(res["should_run_testing"])
+        self.assertEqual(res["newest_pvr"], "3.0.83-r1")
+        self.assertEqual(res["newest_pv"], "3.0.83")
+        self.assertEqual(res["newest_channel"], "~amd64")
+
+        # Explicit revision baseline (`3.0.83-r1`) detects stage3 bump to `3.0.83-r2`.
+        repo_dir2, vdb_dir2 = self._build_fixture(
+            ["3.0.83-r2"],
+            {"3.0.83-r2": "amd64"},
+        )
+        res2 = pw.probe_portage("3.0.83-r1", repo_dir2, vdb_dir2, arch="amd64")
+        self.assertTrue(res2["stable_drifted"])
+        self.assertTrue(res2["testing_drifted"])
+        self.assertTrue(res2["any_drifted"])
+        self.assertFalse(res2["should_run_testing"])
+        self.assertEqual(res2["newest_pvr"], "3.0.83-r2")
+        self.assertEqual(res2["newest_channel"], "stage3")
 
     def test_github_output_and_step_summary_files(self) -> None:
         repo_dir, vdb_dir = self._build_fixture(
@@ -444,6 +474,36 @@ class TestPlanIssueActions(unittest.TestCase):
         self.assertEqual(actions[0]["track"], "parity-failure")
         self.assertEqual(actions[0]["title"], pw.PARITY_FAILURE_TITLE)
         self.assertIn(pw.PARITY_FAILURE_MARKER, actions[0]["body"])
+
+    def test_track1_revision_bump_routes_consistently_on_pass_and_fail(self) -> None:
+        base = _make_state(
+            baseline="3.0.83",
+            installed_pv="3.0.83",
+            installed_pvr="3.0.83",
+            tree_stable_cpv="sys-apps/portage-3.0.83",
+            tree_testing_cpv="sys-apps/portage-3.0.83-r1",
+            newest_pvr="3.0.83-r1",
+            newest_pv="3.0.83",
+            newest_channel="~amd64",
+            any_drifted=True,
+            stable_outcome="success",
+            testing_outcome="failure",
+        )
+        acts_fail = pw.plan_issue_actions(base, [])
+        self.assertEqual(len(acts_fail), 1)
+        self.assertEqual(acts_fail[0]["track"], "version")
+        self.assertEqual(acts_fail[0]["title"], "[Portage 3.0.83-r1] Parity FAILURE (~amd64)")
+        self.assertIn("<!-- mortis-portage-watch:version:3.0.83-r1 -->", acts_fail[0]["body"])
+        self.assertIn("<!-- mortis-portage-watch:status:FAIL -->", acts_fail[0]["body"])
+
+        acts_pass = pw.plan_issue_actions({**base, "testing_outcome": "success"}, [])
+        self.assertEqual(len(acts_pass), 1)
+        self.assertEqual(acts_pass[0]["track"], "version")
+        self.assertEqual(
+            acts_pass[0]["title"],
+            "[Portage 3.0.83-r1] New Portage version detected (~amd64) — parity PASS",
+        )
+        self.assertIn("<!-- mortis-portage-watch:version:3.0.83-r1 -->", acts_pass[0]["body"])
 
     def test_track2_testing_failure_without_drift_creates_issue(self) -> None:
         state = _make_state(

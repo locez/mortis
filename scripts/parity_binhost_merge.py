@@ -12,6 +12,7 @@ full lifecycle differential parity against real `emerge -1K --nodeps` & `emerge 
 """
 
 import concurrent.futures
+import json
 import os
 import shutil
 import time
@@ -161,7 +162,14 @@ def run_binhost_merge_suite(
                 return True
         return False
 
-    def run_both(op: str, atoms: list[str], label: str, *, allow_foreign_owned_empty_dirs: bool = False):
+    def run_both(
+        op: str,
+        atoms: list[str],
+        label: str,
+        *,
+        allow_foreign_owned_empty_dirs: bool = False,
+        extra_flags: tuple[str, ...] = (),
+    ):
         (pkgdir / "Packages").write_text(pkg_idx_snap)
 
         def _run_side(side: str, cfg_side: Path, root: Path, tmp_side: Path) -> tuple[str, float]:
@@ -182,7 +190,7 @@ def run_binhost_merge_suite(
                     backend = "portage" if side == "ref" else "native"
                     cmd = [str(mortis_bin), "prune", f"--merge={backend}", "--ignore-default-opts", "--config-root", str(cfg_side), "--root", str(root), "-c"]
             t0 = time.monotonic()
-            run_cmd([*cmd, *atoms], env=env, check=True)
+            run_cmd([*cmd, *extra_flags, *atoms], env=env, check=True)
             return side, time.monotonic() - t0
 
         sides = (("ref", cfg_ref, root_ref, tmpdir_ref), ("nat", cfg_nat, root_nat, tmpdir_nat))
@@ -223,7 +231,64 @@ def run_binhost_merge_suite(
     if reinstall_atoms:
         run_both("merge", reinstall_atoms, f"Phase2-reinstall-CONFIG_PROTECT({len(edited)} edited)")
 
-    # Phase 3: Safe depclean unmerge of non-@system real packages (verifies VDB cleanup + CONFIG_PROTECT on unmerge)
+    def _clear_openssl_rdeps_in_vdb(root: Path):
+        """Drop openssl *DEPEND strings from surviving VDB entries so `-c --dynamic-deps=n`
+        can unmerge real `dev-libs/openssl` while real ELF linkage (`NEEDED.ELF.2`) remains intact."""
+        dep_keys = ("DEPEND", "RDEPEND", "BDEPEND", "IDEPEND", "PDEPEND")
+        for vdir in sorted((root / "var/db/pkg").glob("*/*")):
+            if not vdir.is_dir() or (vdir.parent.name == "dev-libs" and vdir.name.startswith("openssl-")):
+                continue
+            touched = False
+            for k in dep_keys:
+                fp = vdir / k
+                if fp.is_file() and "openssl" in fp.read_text(errors="replace"):
+                    fp.write_text("")
+                    touched = True
+            meta = vdir / "metadata"
+            if meta.is_file() and (touched or "openssl" in meta.read_text(errors="replace")):
+                lines = []
+                for line in meta.read_text(errors="replace").splitlines():
+                    if line.startswith("#dir_mtime="):
+                        continue
+                    key = line.split("=", 1)[0] if "=" in line and not line.startswith("#") else ""
+                    if key in dep_keys and "openssl" in line:
+                        continue
+                    lines.append(line)
+                lines.insert(1 if lines and lines[0].startswith("#format=") else 0, f"#dir_mtime={vdir.stat().st_mtime_ns}")
+                meta.write_text("\n".join(lines) + "\n")
+        (root / "var/cache/edb/vdb_metadata.pickle").unlink(missing_ok=True)
+
+    def _load_plib_reg(root: Path) -> dict:
+        p = root / "var/lib/portage/preserved_libs_registry"
+        txt = p.read_text(errors="replace").strip() if p.is_file() else ""
+        return json.loads(txt) if txt else {}
+
+    # Phase 3a: Unmerge real `dev-libs/openssl` while `net-misc/openssh` (and `coreutils`) are
+    # installed -> triggers real upstream `preserved-libs` for `libcrypto`/`libssl`!
+    if "dev-libs/openssl" in atoms_by_cp and "net-misc/openssh" in atoms_by_cp:
+        for r in (root_ref, root_nat):
+            _clear_openssl_rdeps_in_vdb(r)
+        run_both(
+            "unmerge",
+            [atoms_by_cp["dev-libs/openssl"]],
+            "Phase3a-unmerge-openssl-preserved-libs",
+            allow_foreign_owned_empty_dirs=True,
+            extra_flags=("--dynamic-deps=n",),
+        )
+        openssl_pf = atoms_by_cp["dev-libs/openssl"].lstrip("=").split("/", 1)[1]
+        for side, r in (("ref", root_ref), ("nat", root_nat)):
+            if (r / "var/db/pkg/dev-libs" / openssl_pf).exists():
+                failures.append(f"[Phase3a] {side} failed to unmerge dev-libs/{openssl_pf}")
+        reg_nat = _load_plib_reg(root_nat)
+        openssl_plibs = [
+            p for k, v in reg_nat.items() if k.startswith("dev-libs/openssl:") for p in v[2]
+        ]
+        if not any("libcrypto" in p or "libssl" in p for p in openssl_plibs):
+            failures.append(
+                f"[Phase3a] expected preserved libcrypto/libssl in native preserved_libs_registry, got {reg_nat!r}"
+            )
+
+    # Phase 3b: Safe depclean unmerge of non-@system real packages (verifies VDB cleanup + CONFIG_PROTECT on unmerge)
     unmerge_atoms = [
         atoms_by_cp[cp]
         for cp in ("net-misc/openssh", "dev-db/sqlite", "net-misc/iputils", "dev-libs/expat")
@@ -233,8 +298,23 @@ def run_binhost_merge_suite(
         run_both(
             "unmerge",
             unmerge_atoms,
-            f"Phase3-prune-{len(unmerge_atoms)}-real-GPKGs",
+            f"Phase3b-prune-{len(unmerge_atoms)}-real-GPKGs",
             allow_foreign_owned_empty_dirs=True,
+            extra_flags=("--dynamic-deps=n",),
         )
+
+    # Phase 3c: Verify `preserved-libs` reclamation — if surviving @system packages (e.g. coreutils
+    # built with USE=openssl) still link libcrypto.so.3, re-merge dev-libs/openssl to reclaim cleanly.
+    if "dev-libs/openssl" in atoms_by_cp and "net-misc/openssh" in atoms_by_cp:
+        if any(k.startswith("dev-libs/openssl:") for k in _load_plib_reg(root_nat)):
+            run_both(
+                "merge",
+                [atoms_by_cp["dev-libs/openssl"]],
+                "Phase3c-remerge-openssl-reclaim-preserved-libs",
+            )
+        for side, r in (("ref", root_ref), ("nat", root_nat)):
+            rem = {k: v for k, v in _load_plib_reg(r).items() if k.startswith("dev-libs/openssl:")}
+            if rem:
+                failures.append(f"[Phase3c] {side} did not reclaim openssl preserved-libs: {rem!r}")
 
     return failures

@@ -488,12 +488,27 @@ enforced per [Section 2.1](#21-discovery--execution-order).
 
 ### 3.2 Environment Variables
 
-`mortis` inherits the caller's environment and sets these variables on every
-hook process (`MORTIS_ROOT` and `MORTIS_CONFIG_ROOT` are **normalized absolute
-paths** — relative paths joined against startup `cwd`, `.` and `..` lexically
-collapsed, trailing slashes stripped except `/` — without requiring
-`canonicalize`, so cold-start nonexistent paths such as `--root /mnt/newroot`
-do not fail with `ENOENT`):
+`mortis` inherits the caller's environment after scrubbing shell and
+root-privilege injection hazards, then sets the `MORTIS_*` contract variables
+below on every hook process (`MORTIS_ROOT` and `MORTIS_CONFIG_ROOT` are
+**normalized absolute paths** — relative paths joined against startup `cwd`,
+`.` and `..` lexically collapsed, trailing slashes stripped except `/` —
+without requiring `canonicalize`, so cold-start nonexistent paths such as
+`--root /mnt/newroot` do not fail with `ENOENT`):
+
+- **Unconditionally scrubbed before `execve` (all users):** `BASH_ENV`, `ENV`,
+  `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, and all exported Bash function
+  variables (`BASH_FUNC_*`), preventing pre-line-1 shell injection into script
+  hooks.
+- **Additionally scrubbed when `euid == 0`:** dynamic-linker and interpreter
+  hijack variables `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, `PYTHONPATH`,
+  `PYTHONHOME`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, and
+  `NODE_OPTIONS` (matching `sudo env_reset` hygiene while preserving `PATH`,
+  `HOME`, and `SUDO_USER` / `DOAS_USER`).
+- **Root / config-root alignment:** when CLI `--root` or `--config-root`
+  overrides are supplied, `ROOT` / `PORTAGE_CONFIGROOT` are aligned with the
+  effective normalized values alongside `MORTIS_ROOT` / `MORTIS_CONFIG_ROOT` so
+  hooks never observe conflicting ambient shell values.
 
 | Variable | Value |
 | --- | --- |
@@ -945,12 +960,13 @@ lose track of already-applied mutations.
      `-prefix*`, and `USE_EXPAND:` colon syntax), so a previously written rule
      that was later negated is still appended cleanly while repeated identical
      runs remain idempotent.
-   - **Dot-prefixed atomic staging:** Writes atomically via a dot-prefixed
-     sibling temporary file (`.<filename>.mortis.<pid>.tmp`, e.g.
-     `.zz-mortis.mortis.<pid>.tmp`) + `fsync` + `rename`, preserving existing
-     file permissions (`0644` for newly created files). Because both Portage
-     and `mortis` ignore dotfiles under `/etc/portage`, crash remnants never
-     corrupt `/etc/portage` parsing.
+   - **Dot-prefixed atomic staging:** Writes atomically via a nonce-hardened,
+     `O_CREAT | O_EXCL | O_NOFOLLOW` dot-prefixed sibling temporary file
+     (`.<filename>.mortis.<pid>.<nonce:016x>.tmp`, e.g.
+     `.zz-mortis.mortis.<pid>.<nonce>.tmp`) + `fsync` + `rename`, preserving
+     existing file permissions (`0644` for newly created files). Because both
+     Portage and `mortis` ignore dotfiles under `/etc/portage`, crash remnants
+     never corrupt `/etc/portage` parsing.
    - `zz-mortis` sorts after ordinary user config files while remaining
      distinct from Portage's `zz-autounmask`.
 

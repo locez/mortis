@@ -179,6 +179,66 @@ def _setup_deep_overlay(overlay: Path):
         '}\n'
     )
 
+    # T17c (M-06): zero-hook source ebuild merged with `-binpkg-dostrip -binpkg-docompress`
+    snostrip = overlay / "app-misc/deep-src-nostrip"
+    snostrip.mkdir(parents=True, exist_ok=True)
+    (snostrip / "deep-src-nostrip-1.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="source build with -binpkg-dostrip"\nSLOT="0"\nKEYWORDS="amd64 ~amd64"\n'
+        'LICENSE="MIT"\nS="${WORKDIR}"\n'
+        'src_install() {\n'
+        '\tdodir /usr/share/deep-src-nostrip\n'
+        '\techo "src-nostrip-ok" > "${ED}/usr/share/deep-src-nostrip/ok.txt" || die\n'
+        '}\n'
+    )
+
+    # T17d (M-09): source ebuild WITH pkg_preinst() to verify VDB/INSTALL_MASK persistence
+    m09dir = overlay / "app-misc/deep-m09-preinst"
+    m09dir.mkdir(parents=True, exist_ok=True)
+    (m09dir / "deep-m09-preinst-1.0.ebuild").write_text(
+        'EAPI=8\nDESCRIPTION="INSTALL_MASK VDB with pkg_preinst"\nSLOT="0"\nKEYWORDS="amd64 ~amd64"\n'
+        'LICENSE="MIT"\nS="${WORKDIR}"\n'
+        'src_install() {\n'
+        '\tdodir /usr/share/m09-drop /usr/share/m09-keep\n'
+        '\techo "drop" > "${ED}/usr/share/m09-drop/junk.txt" || die\n'
+        '\techo "keep" > "${ED}/usr/share/m09-keep/ok.txt" || die\n'
+        '}\n'
+        'pkg_preinst() {\n'
+        '\t: # non-empty preinst hook\n'
+        '}\n'
+    )
+
+    # T17e (#43 / E3-01): EAPI 8 source package exercising all 6 lifecycle hooks under LC_ALL=C.UTF-8
+    lcdir = overlay / "app-misc/deep-lcall"
+    lcdir.mkdir(parents=True, exist_ok=True)
+    for ver in ("1.0", "2.0"):
+        (lcdir / f"deep-lcall-{ver}.ebuild").write_text(
+            f'EAPI=8\nDESCRIPTION="LC_ALL=C.UTF-8 lifecycle hooks v{ver}"\nSLOT="0"\nKEYWORDS="amd64 ~amd64"\n'
+            'LICENSE="MIT"\nS="${WORKDIR}"\n'
+            'pkg_pretend() { :; }\n'
+            'pkg_setup() { :; }\n'
+            'src_install() {\n'
+            '\tdodir /usr/share/deep-lcall\n'
+            f'\techo "v{ver}" > "${{ED}}/usr/share/deep-lcall/ver.txt" || die\n'
+            '}\n'
+            'pkg_preinst() { :; }\n'
+            f'pkg_postinst() {{ echo "postinst-{ver}" >> "${{EROOT}}/usr/share/deep-lcall/hooks.log" || die; }}\n'
+            f'pkg_prerm() {{ echo "prerm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall/hooks.log" || die; }}\n'
+            f'pkg_postrm() {{ echo "postrm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall/hooks.log" || die; }}\n'
+        )
+    lcbin = overlay / "app-misc/deep-lcall-bin"
+    lcbin.mkdir(parents=True, exist_ok=True)
+    for ver in ("1.0", "2.0"):
+        (lcbin / f"deep-lcall-bin-{ver}.ebuild").write_text(
+            f'EAPI=8\nDESCRIPTION="LC_ALL=C.UTF-8 binpkg hooks v{ver}"\nSLOT="0"\nKEYWORDS="amd64 ~amd64"\n'
+            'LICENSE="MIT"\nS="${WORKDIR}"\n'
+            'pkg_pretend() { :; }\n'
+            'pkg_setup() { :; }\n'
+            'pkg_preinst() { :; }\n'
+            f'pkg_postinst() {{ echo "bin-postinst-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+            f'pkg_prerm() {{ echo "bin-prerm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+            f'pkg_postrm() {{ echo "bin-postrm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+        )
+
 
 def _make_info_gz(entry_desc: str) -> bytes:
     body = (
@@ -530,16 +590,170 @@ def run_merge_deep_suite(
         ),
     ])
 
+    # T17a (M-03): Cross-dir SONAME symlink preserved-libs (`/usr/lib64/libxdir.so.1 -> xdirpkg/libxdir.so.1.0.0`)
+    xlib1 = helpers["build_minimal_elf64"](True, soname="libxdir.so.1")
+    xlib2 = helpers["build_minimal_elf64"](True, soname="libxdir.so.2")
+    xapp1 = helpers["build_minimal_elf64"](False, needed="libxdir.so.1")
+    xapp2 = helpers["build_minimal_elf64"](False, needed="libxdir.so.2")
+    xdir_dirs = [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/lib64", "image/usr/lib64/xdirpkg")]
+    entries.extend([
+        _build_pkg(
+            pkgdir, helpers, "dev-libs", "deep-xdir-1.0", "0/1",
+            xdir_dirs + [
+                ("file", "image/usr/lib64/xdirpkg/libxdir.so.1.0.0", 0o755, xlib1),
+                ("sym", "image/usr/lib64/libxdir.so.1", "xdirpkg/libxdir.so.1.0.0"),
+            ],
+            needed2="X86_64;/usr/lib64/xdirpkg/libxdir.so.1.0.0;libxdir.so.1;;;x86_64\n",
+            provides="x86_64: libxdir.so.1\n",
+        ),
+        _build_pkg(
+            pkgdir, helpers, "dev-libs", "deep-xdir-2.0", "0/2",
+            xdir_dirs + [
+                ("file", "image/usr/lib64/xdirpkg/libxdir.so.2.0.0", 0o755, xlib2),
+                ("sym", "image/usr/lib64/libxdir.so.2", "xdirpkg/libxdir.so.2.0.0"),
+            ],
+            needed2="X86_64;/usr/lib64/xdirpkg/libxdir.so.2.0.0;libxdir.so.2;;;x86_64\n",
+            provides="x86_64: libxdir.so.2\n",
+        ),
+        _build_pkg(
+            pkgdir, helpers, "app-misc", "deep-xdir-app-1.0", "0",
+            [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/bin")]
+            + [("file", "image/usr/bin/xdir-app", 0o755, xapp1)],
+            needed2="X86_64;/usr/bin/xdir-app;;;libxdir.so.1;x86_64\n",
+            requires="x86_64: libxdir.so.1\n",
+        ),
+        _build_pkg(
+            pkgdir, helpers, "app-misc", "deep-xdir-app-2.0", "0",
+            [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/bin")]
+            + [("file", "image/usr/bin/xdir-app", 0o755, xapp2)],
+            needed2="X86_64;/usr/bin/xdir-app;;;libxdir.so.2;x86_64\n",
+            requires="x86_64: libxdir.so.2\n",
+        ),
+    ])
+
+    # T17b (M-04): INSTALL_MASK stripping a .so already present in binpkg NEEDED.ELF.2
+    m04_lib1 = helpers["build_minimal_elf64"](True, soname="libm04.so.1")
+    m04_lib2 = helpers["build_minimal_elf64"](True, soname="libm04.so.2")
+    m04_app = helpers["build_minimal_elf64"](False, needed="libm04.so.1")
+    m04_dirs = [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/lib64")]
+    entries.extend([
+        _build_pkg(
+            pkgdir, helpers, "dev-libs", "deep-m04-1.0", "0/1",
+            m04_dirs + [
+                ("file", "image/usr/lib64/libm04.so.1.0.0", 0o755, m04_lib1),
+                ("sym", "image/usr/lib64/libm04.so.1", "libm04.so.1.0.0"),
+            ],
+            needed2="X86_64;/usr/lib64/libm04.so.1.0.0;libm04.so.1;;;x86_64\n",
+            provides="x86_64: libm04.so.1\n",
+        ),
+        _build_pkg(
+            pkgdir, helpers, "dev-libs", "deep-m04-2.0", "0/2",
+            m04_dirs + [
+                ("file", "image/usr/lib64/libm04.so.1.0.0", 0o755, m04_lib1),
+                ("sym", "image/usr/lib64/libm04.so.1", "libm04.so.1.0.0"),
+                ("file", "image/usr/lib64/libm04.so.2.0.0", 0o755, m04_lib2),
+                ("sym", "image/usr/lib64/libm04.so.2", "libm04.so.2.0.0"),
+            ],
+            needed2=(
+                "X86_64;/usr/lib64/libm04.so.1.0.0;libm04.so.1;;;x86_64\n"
+                "X86_64;/usr/lib64/libm04.so.2.0.0;libm04.so.2;;;x86_64\n"
+            ),
+            provides="x86_64: libm04.so.1 libm04.so.2\n",
+        ),
+        _build_pkg(
+            pkgdir, helpers, "app-misc", "deep-m04-app-1.0", "0",
+            [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/bin")]
+            + [("file", "image/usr/bin/m04-app", 0o755, m04_app)],
+            needed2="X86_64;/usr/bin/m04-app;;;libm04.so.1;x86_64\n",
+            requires="x86_64: libm04.so.1\n",
+        ),
+    ])
+
+    # T17d-bin (M-09): GPKG carrying stale binhost `metadata/INSTALL_MASK`
+    m09_rel = Path("app-misc/deep-m09-stale/deep-m09-stale-1.0-1.gpkg.tar")
+    m09_dest = pkgdir / m09_rel
+    m09_img = [
+        ("dir", p, 0o755)
+        for p in ("image", "image/usr", "image/usr/share", "image/usr/share/m09-local", "image/usr/share/m09-keep")
+    ] + [
+        ("file", "image/usr/share/m09-local/drop.txt", 0o644, b"drop\n"),
+        ("file", "image/usr/share/m09-keep/stale-ok.txt", 0o644, b"keep\n"),
+    ]
+    m09_env_bz2 = helpers["xform_bytes"](b'declare -x EAPI="8"\n', ["bzip2", "-1", "-c"])
+    m09_meta = [
+        ("file", f"metadata/{k}", 0o644, f"{v}\n".encode())
+        for k, v in (
+            ("CATEGORY", "app-misc"), ("PF", "deep-m09-stale-1.0"), ("SLOT", "0"), ("EAPI", "8"),
+            ("KEYWORDS", "amd64"), ("LICENSE", "MIT"), ("DEFINED_PHASES", "-"),
+            ("BUILD_ID", "1"), ("BUILD_TIME", "1700000000"), ("CHOST", "x86_64-pc-linux-gnu"),
+            ("SIZE", "10"), ("repository", "gentoo"), ("INSTALL_MASK", "/usr/share/stale-binhost/*"),
+        )
+    ] + [
+        ("file", "metadata/NEEDED.ELF.2", 0o644, b""),
+        ("file", "metadata/PROVIDES", 0o644, b""),
+        ("file", "metadata/REQUIRES", 0o644, b""),
+        ("file", "metadata/environment.bz2", 0o644, m09_env_bz2),
+        ("file", "metadata/deep-m09-stale-1.0.ebuild", 0o644, b'EAPI=8\nSLOT="0"\nKEYWORDS="amd64"\n'),
+    ]
+    helpers["build_gpkg"](
+        m09_dest, "deep-m09-stale-1.0-1", helpers["make_tar_bytes"](m09_meta), helpers["make_tar_bytes"](m09_img), "zst"
+    )
+    entries.append((
+        {"CPV": "app-misc/deep-m09-stale-1.0", "EAPI": "8", "SLOT": "0", "BUILD_ID": "1", "DEFINED_PHASES": "-"},
+        m09_rel, m09_dest,
+    ))
+
+    # T17e-bin (#43 / E3-01): EAPI 8 binpkg with full lifecycle hooks (merged under LC_ALL=C.UTF-8)
+    for ver in ("1.0", "2.0"):
+        eb_body = (
+            f'EAPI=8\nSLOT="0"\nKEYWORDS="amd64"\n'
+            'pkg_pretend() { :; }\n'
+            'pkg_setup() { :; }\n'
+            'pkg_preinst() { :; }\n'
+            f'pkg_postinst() {{ echo "bin-postinst-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+            f'pkg_prerm() {{ echo "bin-prerm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+            f'pkg_postrm() {{ echo "bin-postrm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+        )
+        entries.append(
+            _build_pkg(
+                pkgdir, helpers, "app-misc", f"deep-lcall-bin-{ver}", "0",
+                [("dir", p, 0o755) for p in ("image", "image/usr", "image/usr/share", "image/usr/share/deep-lcall-bin")]
+                + [("file", "image/usr/share/deep-lcall-bin/ver.txt", 0o644, f"v{ver}\n".encode())],
+                defined_phases="pretend setup preinst postinst prerm postrm",
+                ebuild_body=eb_body,
+                env_extra=(
+                    'pkg_pretend() { :; }\n'
+                    'pkg_setup() { :; }\n'
+                    'pkg_preinst() { :; }\n'
+                    f'pkg_postinst() {{ echo "bin-postinst-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+                    f'pkg_prerm() {{ echo "bin-prerm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+                    f'pkg_postrm() {{ echo "bin-postrm-{ver}" >> "${{EROOT}}/usr/share/deep-lcall-bin/hooks.log" || die; }}\n'
+                ),
+                repo="deep-ov",
+            )
+        )
+
     helpers["write_packages_index"](pkgdir, entries)
     pkg_idx_snap = (pkgdir / "Packages").read_text()
 
     failures: list[str] = []
 
-    def run_op(root: Path, cfg_dir: Path, side: str, op: str, atoms: list[str], *, use_binpkg: bool = True, check: bool = True):
+    def run_op(
+        root: Path,
+        cfg_dir: Path,
+        side: str,
+        op: str,
+        atoms: list[str],
+        *,
+        use_binpkg: bool = True,
+        check: bool = True,
+        extra_env: dict | None = None,
+    ):
         (pkgdir / "Packages").write_text(pkg_idx_snap)
         env = {
             **os.environ, **nonroot_env, "PORTAGE_CONFIGROOT": str(cfg_dir), "ROOT": str(root),
             "PORTAGE_TMPDIR": str(tmpdir), "PORTAGE_INST_UID": str(os.getuid()), "PORTAGE_INST_GID": str(os.getgid()),
+            **(extra_env or {}),
         }
         if op == "merge":
             if side == "ref" and is_root:
@@ -907,6 +1121,103 @@ def run_merge_deep_suite(
     for side, r in (("ref", t11_ref), ("nat", t11_nat)):
         run_op(r, t11d_cfg, side, "merge", ["=app-misc/deep-instprep-1.0"])
     check_diff("T11d-instprep-restrict-strip", t11_ref, t11_nat)
+
+    # =========================================================================
+    # T17: Wave 1-3 Merge Differential Regressions (M-03, M-04, M-06, M-09, #43/E3-01)
+    # =========================================================================
+    # T17a (M-03): Cross-dir SONAME symlink preserved-libs (`/usr/lib64/libxdir.so.1 -> xdirpkg/libxdir.so.1.0.0`)
+    # Note: Portage 3.0.83 `LinkageMapELF.findConsumers` documents its own limitation when the SONAME
+    # symlink is in `ld.so.conf` (`/usr/lib64`) while the target ELF lives outside it (`/usr/lib64/xdirpkg`):
+    # Portage sees `hardlinks == set()` in `_find_libs_to_preserve` and drops the lib, breaking `xdir-app`,
+    # whereas `mortis-merge` (M-03) preserves both the target ELF and SONAME symlink, then reclaims both cleanly.
+    t17a_ref, t17a_nat, t17a_cfg = base / "t17a_ref", base / "t17a_nat", base / "t17a_cfg"
+    helpers["init_merged_usr_root"](t17a_ref)
+    helpers["init_merged_usr_root"](t17a_nat)
+    _write_cfg(t17a_cfg, profile_target, repos_txt, base, pkgdir, tmpdir)
+    for side, r in (("ref", t17a_ref), ("nat", t17a_nat)):
+        run_op(r, t17a_cfg, side, "merge", ["=dev-libs/deep-xdir-1.0", "=app-misc/deep-xdir-app-1.0"])
+        run_op(r, t17a_cfg, side, "merge", ["=dev-libs/deep-xdir-2.0"])
+    if not (t17a_nat / "usr/lib64/xdirpkg/libxdir.so.1.0.0").is_file() or not (t17a_nat / "usr/lib64/libxdir.so.1").is_symlink():
+        failures.append("[T17a-m03] cross-dir SONAME symlink or target lib missing in native root")
+    else:
+        reg_17a = __import__("json").loads((t17a_nat / "var/lib/portage/preserved_libs_registry").read_text())
+        if sorted(reg_17a.get("dev-libs/deep-xdir:0", [None, None, []])[2]) != [
+            "/usr/lib64/libxdir.so.1", "/usr/lib64/xdirpkg/libxdir.so.1.0.0"
+        ]:
+            failures.append(f"[T17a-m03] unexpected native preserved_libs_registry: {reg_17a!r}")
+        else:
+            print("  [OK] T17a-m03-cross-dir-soname-preserved: native preserved both target ELF and cross-dir SONAME symlink")
+    for side, r in (("ref", t17a_ref), ("nat", t17a_nat)):
+        run_op(r, t17a_cfg, side, "merge", ["=app-misc/deep-xdir-app-2.0"])
+    check_diff("T17a-m03-cross-dir-soname-reclaimed", t17a_ref, t17a_nat)
+
+    # T17b (M-04): INSTALL_MASK stripping a shared lib already listed in binpkg NEEDED.ELF.2
+    t17b_ref, t17b_nat = base / "t17b_ref", base / "t17b_nat"
+    t17b_cfg_base, t17b_cfg_mask = base / "t17b_cfg_base", base / "t17b_cfg_mask"
+    helpers["init_merged_usr_root"](t17b_ref)
+    helpers["init_merged_usr_root"](t17b_nat)
+    _write_cfg(t17b_cfg_base, profile_target, repos_txt, base, pkgdir, tmpdir)
+    _write_cfg(
+        t17b_cfg_mask, profile_target, repos_txt, base, pkgdir, tmpdir,
+        extra_conf='INSTALL_MASK="/usr/lib64/libm04.so.1*"\n',
+    )
+    for side, r in (("ref", t17b_ref), ("nat", t17b_nat)):
+        run_op(r, t17b_cfg_base, side, "merge", ["=dev-libs/deep-m04-1.0", "=app-misc/deep-m04-app-1.0"])
+        run_op(r, t17b_cfg_mask, side, "merge", ["=dev-libs/deep-m04-2.0"])
+    # Portage 3.0.83 copies binpkg build-info/NEEDED.ELF.2 verbatim even after INSTALL_MASK removes
+    # libm04.so.1.0.0, whereas mortis-merge (M-04) refreshes NEEDED.ELF.2 to omit masked files.
+    check_diff("T17b-m04-install-mask-needed-elf2", t17b_ref, t17b_nat, ignore_vdb_keys=("NEEDED.ELF.2",))
+    m04_needed_nat = (t17b_nat / "var/db/pkg/dev-libs/deep-m04-2.0/NEEDED.ELF.2").read_text(errors="replace")
+    if "libm04.so.1.0.0" in m04_needed_nat or "libm04.so.2.0.0" not in m04_needed_nat:
+        failures.append(f"[T17b-m04] native NEEDED.ELF.2 did not strip masked libm04.so.1.0.0: {m04_needed_nat!r}")
+    if not (t17b_nat / "usr/lib64/libm04.so.1.0.0").is_file():
+        failures.append("[T17b-m04] expected preserved libm04.so.1.0.0 in native root")
+
+    # T17c (M-06): `-binpkg-dostrip -binpkg-docompress` must NOT run instprep on source builds
+    for side, r in (("ref", t11_ref), ("nat", t11_nat)):
+        run_op(r, t11d_cfg, side, "merge", ["=app-misc/deep-src-nostrip-1.0"], use_binpkg=False)
+    check_diff("T17c-m06-source-build-neg-binpkg-dostrip", t11_ref, t11_nat)
+
+    # T17d (M-09): INSTALL_MASK persisted in VDB on pkg_preinst source build AND overrides stale binhost INSTALL_MASK
+    t17d_ref, t17d_nat, t17d_cfg = base / "t17d_ref", base / "t17d_nat", base / "t17d_cfg"
+    helpers["init_merged_usr_root"](t17d_ref)
+    helpers["init_merged_usr_root"](t17d_nat)
+    _write_cfg(
+        t17d_cfg, profile_target, repos_txt, base, pkgdir, tmpdir,
+        extra_conf='INSTALL_MASK="/usr/share/m09-drop/* /usr/share/m09-local/*"\n',
+    )
+    for side, r in (("ref", t17d_ref), ("nat", t17d_nat)):
+        run_op(r, t17d_cfg, side, "merge", ["=app-misc/deep-m09-preinst-1.0"], use_binpkg=False)
+        run_op(r, t17d_cfg, side, "merge", ["=app-misc/deep-m09-stale-1.0"], use_binpkg=True)
+    check_diff("T17d-m09-install-mask-vdb-preinst-and-stale-binhost", t17d_ref, t17d_nat)
+    for pf in ("deep-m09-preinst-1.0", "deep-m09-stale-1.0"):
+        im_path = t17d_nat / "var/db/pkg/app-misc" / pf / "INSTALL_MASK"
+        got_im = im_path.read_text(errors="replace").strip() if im_path.is_file() else None
+        if got_im != "/usr/share/m09-drop/* /usr/share/m09-local/*":
+            failures.append(f"[T17d-m09] {pf} native VDB/INSTALL_MASK={got_im!r}")
+
+    # T17e (#43 / E3-01): LC_ALL=C.UTF-8 EAPI 8 lifecycle hooks (source + binpkg install, upgrade, unmerge)
+    t17e_ref, t17e_nat, t17e_cfg = base / "t17e_ref", base / "t17e_nat", base / "t17e_cfg"
+    helpers["init_merged_usr_root"](t17e_ref)
+    helpers["init_merged_usr_root"](t17e_nat)
+    _write_cfg(t17e_cfg, profile_target, repos_txt, base, pkgdir, tmpdir)
+    lcall_env = {"LC_ALL": "C.UTF-8"}
+    for side, r in (("ref", t17e_ref), ("nat", t17e_nat)):
+        run_op(r, t17e_cfg, side, "merge", ["=app-misc/deep-lcall-1.0"], use_binpkg=False, extra_env=lcall_env)
+        run_op(r, t17e_cfg, side, "merge", ["=app-misc/deep-lcall-2.0"], use_binpkg=False, extra_env=lcall_env)
+        run_op(r, t17e_cfg, side, "unmerge", ["=app-misc/deep-lcall-2.0"], extra_env=lcall_env)
+        run_op(r, t17e_cfg, side, "merge", ["=app-misc/deep-lcall-bin-1.0"], use_binpkg=True, extra_env=lcall_env)
+        run_op(r, t17e_cfg, side, "merge", ["=app-misc/deep-lcall-bin-2.0"], use_binpkg=True, extra_env=lcall_env)
+        run_op(r, t17e_cfg, side, "unmerge", ["=app-misc/deep-lcall-bin-2.0"], extra_env=lcall_env)
+    check_diff("T17e-e301-lcall-utf8-eapi8-hooks-and-binpkg", t17e_ref, t17e_nat)
+    for rel_log, want_lines in (
+        ("usr/share/deep-lcall/hooks.log", ["postinst-1.0", "prerm-1.0", "postrm-1.0", "postinst-2.0", "prerm-2.0", "postrm-2.0"]),
+        ("usr/share/deep-lcall-bin/hooks.log", ["bin-postinst-1.0", "bin-prerm-1.0", "bin-postrm-1.0", "bin-postinst-2.0", "bin-prerm-2.0", "bin-postrm-2.0"]),
+    ):
+        lp = t17e_nat / rel_log
+        got_lines = lp.read_text(errors="replace").splitlines() if lp.is_file() else []
+        if got_lines != want_lines:
+            failures.append(f"[T17e-e301] {rel_log} mismatch: got={got_lines!r} want={want_lines!r}")
 
     _chmod_writable_tree(base)
     return failures

@@ -298,5 +298,163 @@ class BinhostCacheTests(unittest.TestCase):
             self.assertTrue(fresh.is_file())
 
 
+class ParityOracleAndSupplyChainTests(unittest.TestCase):
+    def test_parse_packages_index_handles_pgp_clearsigned_and_crlf(self):
+        clearsigned = (
+            "-----BEGIN PGP SIGNED MESSAGE-----\r\n"
+            "Hash: SHA512\r\n"
+            "\r\n"
+            "VERSION: 0\r\n"
+            "TIMESTAMP: 1700000000\r\n"
+            "PACKAGES: 2\r\n"
+            "\r\n"
+            "CPV: dev-libs/foo-1.0\r\n"
+            "SLOT: 0/1\r\n"
+            "DESC: - dash-escaped line\r\n"
+            "\r\n"
+            "CPV: app-misc/bar-2.0\r\n"
+            "SLOT: 0\r\n"
+            "-----BEGIN PGP SIGNATURE-----\r\n"
+            "\r\n"
+            "iQIzBAEBCgAdFiEEdeadbeef\r\n"
+            "CPV: should/not-be-parsed-9.9\r\n"
+            "-----END PGP SIGNATURE-----\r\n"
+        )
+        entries = MOD.parse_packages_index(clearsigned)
+        self.assertEqual([e["CPV"] for e in entries], ["dev-libs/foo-1.0", "app-misc/bar-2.0"])
+        self.assertEqual(entries[0]["SLOT"], "0/1")
+
+    def test_parse_emerge_pv_use_expand_symmetric_and_subslots(self):
+        import json as _json
+        import parity_extra as pe
+
+        emerge_out = (
+            '[ebuild  N     ] app-misc/use-expand-env-1.0:0/2::cfg-repo  '
+            'USE="feat -debug" INPUT_DEVICES="libinput -evdev" '
+            'LLVM_TARGETS="(X86) -AArch64" ABI_X86="(64) -32 (-x32)" 0 KiB\n'
+        )
+        e_map = pe.parse_emerge_pv(emerge_out)
+        ea = e_map["app-misc/use-expand-env-1.0"]
+        self.assertEqual(ea["slot"], "0/2")
+        self.assertEqual(
+            ea["enabled"],
+            {"feat", "input_devices_libinput", "llvm_targets_X86", "abi_x86_64"},
+        )
+        self.assertEqual(
+            ea["disabled"],
+            {"debug", "input_devices_evdev", "llvm_targets_AArch64", "abi_x86_32", "abi_x86_x32"},
+        )
+
+        # Matching mortis plan (with an unprinted USE_EXPAND_HIDDEN flag elibc_glibc) -> 0 diffs.
+        m_ok = _json.dumps({
+            "use_expand_hidden": ["ELIBC", "KERNEL"],
+            "actions": [{
+                "kind": "ebuild",
+                "cpv": "app-misc/use-expand-env-1.0",
+                "slot": "0",
+                "subslot": "2",
+                "repo": "cfg-repo",
+                "use_flags": [
+                    {"name": "feat", "enabled": True},
+                    {"name": "debug", "enabled": False},
+                    {"name": "input_devices_libinput", "enabled": True},
+                    {"name": "input_devices_evdev", "enabled": False},
+                    {"name": "llvm_targets_X86", "enabled": True},
+                    {"name": "llvm_targets_AArch64", "enabled": False},
+                    {"name": "abi_x86_64", "enabled": True},
+                    {"name": "abi_x86_32", "enabled": False},
+                    {"name": "abi_x86_x32", "enabled": False},
+                    {"name": "elibc_glibc", "enabled": True},
+                ],
+            }],
+        })
+        self.assertEqual(pe.diff_common_sat_actions(e_map, pe.parse_mortis_resolve(m_ok), check_repo=True), [])
+
+        # Inverted USE_EXPAND, extra visible flag, or wrong subslot MUST fail symmetrically!
+        m_bad = _json.dumps({
+            "use_expand_hidden": ["ELIBC"],
+            "actions": [{
+                "kind": "ebuild",
+                "cpv": "app-misc/use-expand-env-1.0",
+                "slot": "0",
+                "subslot": "1",
+                "repo": "cfg-repo",
+                "use_flags": [
+                    {"name": "feat", "enabled": True},
+                    {"name": "debug", "enabled": False},
+                    {"name": "extra_visible", "enabled": True},
+                    {"name": "input_devices_libinput", "enabled": False},
+                    {"name": "input_devices_evdev", "enabled": True},
+                    {"name": "llvm_targets_X86", "enabled": True},
+                    {"name": "llvm_targets_AArch64", "enabled": False},
+                    {"name": "abi_x86_64", "enabled": True},
+                    {"name": "abi_x86_32", "enabled": False},
+                    {"name": "abi_x86_x32", "enabled": False},
+                ],
+            }],
+        })
+        diffs = pe.diff_common_sat_actions(e_map, pe.parse_mortis_resolve(m_bad), check_repo=True)
+        self.assertTrue(any("slot emerge=0/2 mortis=0/1" in d for d in diffs), diffs)
+        self.assertTrue(any("extra_visible" in d and "input_devices_libinput" in d for d in diffs), diffs)
+
+    def test_check_cooldown_workspace_cross_check_quote_and_atomic_save(self):
+        script = Path(__file__).resolve().with_name("check-cooldown.py")
+        spec = importlib.util.spec_from_file_location("check_cooldown", script)
+        assert spec is not None and spec.loader is not None
+        cc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cc)
+
+        with tempfile.TemporaryDirectory(prefix="mortis-cooldown-test-") as td:
+            root = Path(td)
+            (root / "crates/member-a").mkdir(parents=True)
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+            (root / "crates/member-a/Cargo.toml").write_text('[package]\nname = "member-a"\nversion = "0.1.0"\n')
+            (root / "Cargo.lock").write_text(
+                '[[package]]\nname = "member-a"\nversion = "0.1.0"\n\n'
+                '[[package]]\nname = "rogue-local"\nversion = "0.1.0"\n\n'
+                '[[package]]\nname = "serde"\nversion = "1.0.228"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            )
+            pkgs, foreign = cc.registry_packages(root / "Cargo.lock")
+            self.assertEqual(pkgs, [("serde", "1.0.228")])
+            self.assertEqual(len(foreign), 1)
+            self.assertIn("rogue-local", foreign[0])
+
+            # Verify atomic cache write leaves no lingering temp files.
+            cache_file = root / ".cooldown-cache.json"
+            now = cc.parse_time("2026-12-29T00:00:00Z")
+            client = cc.Client(cache_file, 24.0, now)
+            client.cache["serde@1.0.228"] = {
+                "created_at": "2026-01-01T00:00:00Z",
+                "yanked": False,
+                "checked_at": now.isoformat(),
+            }
+            client.save()
+            self.assertTrue(cache_file.is_file())
+            self.assertEqual([p.name for p in root.glob(".cooldown-cache.json*.tmp")], [])
+
+            # Verify URL-encoding of crate name/version in lookup().
+            seen_urls = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return None
+                def read(self):
+                    return b'{"version":{"created_at":"2026-01-01T00:00:00Z","yanked":false}}'
+
+            def _fake_urlopen(req, timeout=30):
+                seen_urls.append(req.full_url)
+                return _FakeResp()
+
+            with mock.patch.object(cc.urllib.request, "urlopen", side_effect=_fake_urlopen):
+                client.lookup("bad/name", "1.0.0+build 1")
+            self.assertEqual(
+                seen_urls,
+                ["https://crates.io/api/v1/crates/bad%2Fname/1.0.0%2Bbuild%201"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

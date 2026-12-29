@@ -89,6 +89,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -97,12 +99,21 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and create GitHub Release
+      - name: Generate SHA256SUMS
+        run: (cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
           gh release create "${GITHUB_REF_NAME}" \
             dist/*.tar.gz \
             dist/SHA256SUMS \

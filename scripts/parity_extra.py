@@ -92,7 +92,7 @@ UNROOT_PERSIST_ENV = (
 )
 
 EMERGE_LINE_RE = re.compile(r"^\[(?P<kind>ebuild|binary|uninstall)[^\]]*\]\s+(?P<spec>\S+)(?P<rest>.*)$")
-USE_ATTR_RE = re.compile(r'\bUSE="([^"]*)"')
+USE_EXPAND_ATTR_RE = re.compile(r'\b([A-Z0-9_]+)="([^"]*)"')
 _PMS_CPV_RE = re.compile(
     r"^[A-Za-z0-9+_.-]+/[A-Za-z0-9+_][A-Za-z0-9+_.-]*-\d+(?:\.\d+)*[a-z]?(?:_(?:alpha|beta|pre|rc|p)\d*)*(?:-r\d+)?$"
 )
@@ -133,6 +133,16 @@ def _strip_binary_build_id(cpv: str) -> str:
     return cpv
 
 
+def _canonical_slot(slot: str, subslot: str | None = None) -> str:
+    """Canonicalize `(slot, subslot)` to `slot` when `subslot == slot` else `slot/subslot`."""
+    if subslot is None and "/" in slot:
+        base, _, sub = slot.partition("/")
+    else:
+        base, sub = slot, (subslot or "")
+    base = base or "0"
+    return f"{base}/{sub}" if (sub and sub != base) else base
+
+
 def parse_emerge_pv(stdout: str):
     actions = {}
     for line in stdout.splitlines():
@@ -143,31 +153,45 @@ def parse_emerge_pv(stdout: str):
         cpv, _, slot_part = spec.partition(":")
         if kind == "binary":
             cpv = _strip_binary_build_id(cpv)
-        en, dis = set(), set()
-        if um := USE_ATTR_RE.search(m.group("rest")):
-            for tok in (t.strip("()*%") for t in um.group(1).split()):
-                (dis if tok.startswith("-") else en).add(tok.lstrip("+-")) if tok else None
+        en, dis, printed_vars = set(), set(), set()
+        for am in USE_EXPAND_ATTR_RE.finditer(m.group("rest")):
+            var, raw_vals = am.group(1), am.group(2)
+            printed_vars.add(var)
+            prefix = "" if var == "USE" else f"{var.lower()}_"
+            for raw_tok in raw_vals.split():
+                tok = raw_tok.strip("()*%")
+                if not tok:
+                    continue
+                is_dis = tok.startswith("-")
+                flag = tok.lstrip("+-")
+                if not flag:
+                    continue
+                (dis if is_dis else en).add(f"{prefix}{flag}")
         actions[cpv] = {
             "kind": kind,
-            "slot": slot_part.split("/", 1)[0] if slot_part else "0",
+            "slot": _canonical_slot(slot_part),
             "repo": repo or None,
             "enabled": en,
             "disabled": dis,
+            "printed_vars": printed_vars,
         }
     return actions
 
 
 def parse_mortis_resolve(stdout: str):
+    doc = json.loads(stdout)
+    hidden_vars = {v.upper() for v in doc.get("use_expand_hidden", []) if v}
     actions = {}
-    for a in json.loads(stdout).get("actions", []):
+    for a in doc.get("actions", []):
         raw_kind = a.get("kind", "ebuild")
         kind = "binary" if raw_kind == "binpkg" else raw_kind
         actions[a["cpv"]] = {
             "kind": kind,
-            "slot": a["slot"],
+            "slot": _canonical_slot(a["slot"], a.get("subslot")),
             "repo": a.get("repo"),
             "enabled": {u["name"] for u in a.get("use_flags", []) if u.get("enabled")},
             "disabled": {u["name"] for u in a.get("use_flags", []) if not u.get("enabled")},
+            "hidden_vars": hidden_vars,
         }
     return actions
 
@@ -182,9 +206,21 @@ def diff_common_sat_actions(e_map: dict, m_map: dict, *, check_repo: bool = Fals
             diffs.append(f"{cpv} slot emerge={ea['slot']} mortis={ma['slot']}")
         if check_repo and ea["repo"] != ma["repo"]:
             diffs.append(f"{cpv} repo emerge={ea['repo']} mortis={ma['repo']}")
-        w_en, w_dis = sorted(ea["enabled"] - ma["enabled"]), sorted(ea["disabled"] - ma["disabled"])
-        if w_en or w_dis:
-            diffs.append(f"{cpv} USE mismatch (missing_en={w_en}, missing_dis={w_dis})")
+        hidden_vars = ma.get("hidden_vars", set())
+        printed_vars = ea.get("printed_vars", set())
+        omitted_pfxs = tuple(f"{v.lower()}_" for v in (hidden_vars - printed_vars))
+        m_en = {f for f in ma["enabled"] if not f.startswith(omitted_pfxs)} if omitted_pfxs else ma["enabled"]
+        m_dis = {f for f in ma["disabled"] if not f.startswith(omitted_pfxs)} if omitted_pfxs else ma["disabled"]
+        if ea["enabled"] != m_en or ea["disabled"] != m_dis:
+            e_only_en = sorted(ea["enabled"] - m_en)
+            m_only_en = sorted(m_en - ea["enabled"])
+            e_only_dis = sorted(ea["disabled"] - m_dis)
+            m_only_dis = sorted(m_dis - ea["disabled"])
+            diffs.append(
+                f"{cpv} USE mismatch ("
+                f"emerge_only_en={e_only_en}, mortis_only_en={m_only_en}, "
+                f"emerge_only_dis={e_only_dis}, mortis_only_dis={m_only_dis})"
+            )
     return diffs
 
 

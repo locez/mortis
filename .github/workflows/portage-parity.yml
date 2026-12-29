@@ -32,6 +32,14 @@ on:
       - crates/**
       - scripts/*.py
       - .github/workflows/portage-parity.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - scripts/*.py
+      - .github/workflows/portage-parity.yml
 
 permissions:
   contents: read
@@ -57,6 +65,7 @@ jobs:
       installed_pvr: ${{ steps.portage-probe.outputs.installed_pvr }}
       tree_stable_cpv: ${{ steps.portage-probe.outputs.tree_stable_cpv }}
       tree_testing_cpv: ${{ steps.portage-probe.outputs.tree_testing_cpv }}
+      newest_pvr: ${{ steps.portage-probe.outputs.newest_pvr }}
       newest_pv: ${{ steps.portage-probe.outputs.newest_pv }}
       newest_channel: ${{ steps.portage-probe.outputs.newest_channel }}
       stable_drifted: ${{ steps.portage-probe.outputs.stable_drifted }}
@@ -168,7 +177,9 @@ jobs:
             install -m 0755 "${exe}" "${dest}"
           }
 
-          stage_test_bin mortis-store store_hardening ci-bins/store_hardening
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            stage_test_bin mortis-store store_hardening ci-bins/store_hardening
+          fi
           if [ "${BUILD_FULL_TREE_AUDIT}" = "true" ]; then
             stage_test_bin mortis-solver full_tree_audit ci-bins/full_tree_audit
           fi
@@ -176,6 +187,24 @@ jobs:
 
       - name: Sync official Gentoo repository snapshot
         run: emerge-webrsync --quiet
+
+      - name: Run Portage-gated Rust test suites
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p mortis --bin mortis probe::tests:: -- --nocapture
+          cargo test --release --locked -p mortis-exec \
+            --test hooks --test portage_merge --test perf_pipeline \
+            --test hardening_exec --test hardening --test telemetry \
+            --test wave2_hardening -- --nocapture
+          cargo test --release --locked -p mortis-store --lib \
+            config::set_plugin::tests::real_portage_set_expander_handles_known_and_unknown_sets \
+            -- --exact --nocapture
+          cargo test --release --locked -p mortis-store --test cache \
+            real_portage_hydrator_hydrates_temp_minimal_overlay \
+            -- --exact --nocapture
+          cargo test --release --locked -p mortis-store --test hardening_cfg_overlay \
+            cfg13_portage_hydrator_handles_repo_override_via_portage_repositories \
+            -- --exact --nocapture
 
       - name: Probe Portage version & drift
         id: portage-probe
@@ -193,9 +222,44 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  parity-pr:
+    name: Portage parity (PR fast subset)
+    needs: [prep]
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: gentoo/stage3:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download CI binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: mortis-ci-bins
+          path: ci-bins
+
+      - name: Mark CI binaries executable
+        run: |
+          set -euo pipefail
+          chmod +x ci-bins/*
+          test -x ci-bins/mortis
+          ls -lh ci-bins
+
+      - name: Sync official Gentoo repository snapshot
+        run: emerge-webrsync --quiet
+
+      - name: Run fast PR differential parity (matrix, overlays-config, offline merge)
+        run: |
+          set -euo pipefail
+          python3 scripts/portage-parity.py --mortis ci-bins/mortis --suite matrix
+          python3 scripts/portage-parity.py --mortis ci-bins/mortis --suite overlays-config
+          python3 scripts/portage-parity.py --mortis ci-bins/mortis --suite merge --no-real-binpkgs
+
   parity-stable:
     name: Portage parity (stable / stage3)
     needs: [prep]
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
@@ -440,6 +504,7 @@ jobs:
           INSTALLED_PVR: ${{ needs.prep.outputs.installed_pvr }}
           TREE_STABLE_CPV: ${{ needs.prep.outputs.tree_stable_cpv }}
           TREE_TESTING_CPV: ${{ needs.prep.outputs.tree_testing_cpv }}
+          NEWEST_PVR: ${{ needs.prep.outputs.newest_pvr }}
           NEWEST_PV: ${{ needs.prep.outputs.newest_pv }}
           NEWEST_CHANNEL: ${{ needs.prep.outputs.newest_channel }}
           ANY_DRIFTED: ${{ needs.prep.outputs.any_drifted }}
@@ -457,6 +522,7 @@ jobs:
             --installed-pvr "${INSTALLED_PVR}" \
             --tree-stable-cpv "${TREE_STABLE_CPV}" \
             --tree-testing-cpv "${TREE_TESTING_CPV}" \
+            --newest-pvr "${NEWEST_PVR}" \
             --newest-pv "${NEWEST_PV}" \
             --newest-channel "${NEWEST_CHANNEL}" \
             --any-drifted "${ANY_DRIFTED}" \

@@ -512,11 +512,6 @@ def _run_config_layering_cases(mortis_bin: Path, base: Path, arch: str, chost: s
         ("C02b-user-profile-package-unmask", ["-1", "--dynamic-deps=n", "app-misc/um-prof"], None),
         ("C03-profile-only-variables-blocks-make-conf-arch", ["-1", "--dynamic-deps=n", "app-misc/arch-check"], None),
         (
-            "C04-process-env-arbitrary-use-expand",
-            ["-1", "--dynamic-deps=n", "app-misc/use-expand-env"],
-            {"INPUT_DEVICES": "libinput", "LLVM_TARGETS": "X86"},
-        ),
-        (
             "C05-env-accept-keywords-overrides-pkg-accept-kw",
             ["-1", "--dynamic-deps=n", "app-misc/env-kw"],
             {"ACCEPT_KEYWORDS": f"-~{arch}"},
@@ -536,6 +531,196 @@ def _run_config_layering_cases(mortis_bin: Path, base: Path, arch: str, chost: s
         ),
     ):
         failures.extend(_sat_pair(mortis_bin, ep, name, flags, clean_env=clean_env, nonroot=nonroot, extra_env=extra_env))
+
+    # C04: Verify process-env USE_EXPAND parity AND assert non-empty USE_EXPAND flags were parsed
+    # symmetrically (preventing P-17 vacuous passes if USE_EXPAND parsing ever regresses).
+    c04_env = {"INPUT_DEVICES": "libinput", "LLVM_TARGETS": "X86"}
+    c04_flags = ["-1", "--dynamic-deps=n", "app-misc/use-expand-env"]
+    failures.extend(
+        _sat_pair(
+            mortis_bin, ep, "C04-process-env-arbitrary-use-expand", c04_flags,
+            clean_env=clean_env, nonroot=nonroot, extra_env=c04_env,
+        )
+    )
+    pe_c04 = run_cmd(
+        ["emerge", "-pv", "--color=n", "--ignore-default-opts", *c04_flags],
+        env={**clean_env, **nonroot, **c04_env, "PORTAGE_OVERRIDE_EPREFIX": str(ep)},
+    )
+    e_c04 = parse_emerge_pv(pe_c04.stdout).get("app-misc/use-expand-env-1.0", {})
+    want_en = {"input_devices_libinput", "llvm_targets_X86"}
+    want_dis = {"input_devices_evdev", "llvm_targets_AArch64"}
+    if e_c04.get("enabled") != want_en or e_c04.get("disabled") != want_dis:
+        msg = (
+            f"[C04-nonvacuous-check] parse_emerge_pv missed USE_EXPAND flags: "
+            f"en={sorted(e_c04.get('enabled', ()))} dis={sorted(e_c04.get('disabled', ()))}"
+        )
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+
+    return failures
+
+
+# ---------------------------------------------------------------------------
+# Section 2b: Wave 1-3 Config, Binpkg, Nested Sets & Hostile Env Parity
+# (P-06, P-07, P-11, E2-01, E2-09, E1-01/E1-02/E2-02/E3-01)
+# ---------------------------------------------------------------------------
+
+
+def _run_wave13_config_and_env_cases(
+    mortis_bin: Path, base: Path, arch: str, chost: str, clean_env: dict, nonroot: dict
+) -> list[str]:
+    print("=== Tier 3f-5: Wave 1-3 Config, Nested Sets & Hostile Env Parity (C09-C12, S08, H_ENV) ===")
+    failures: list[str] = []
+
+    sub = base / "wave13_cfg"
+    repo = sub / "repo"
+    pkgdir = sub / "pkgdir"
+    _init_repo_dir(repo, "w13-repo", masters="")
+    prof = repo / "profiles/default"
+    prof.mkdir(parents=True, exist_ok=True)
+    (prof / "eapi").write_text("8\n")
+    (prof / "make.defaults").write_text(
+        f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\nUSE=""\nUSE_EXPAND="VIDEO_CARDS"\n'
+    )
+    (repo / "licenses/EULA-STAR").write_text("EULA-STAR\n")
+    (repo / "profiles/use.desc").write_text(
+        "feat - feature\ntest - run tests\nstar_flag - star global flag\n"
+    )
+
+    _write_ebuild_and_cache(repo, "app-misc", "prop-blk-1.0", properties="interactive", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "prop-ok-1.0", properties="interactive", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "res-blk-1.0", restrict="fetch", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "res-ok-1.0", restrict="fetch", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "repo-usepkg-ex-1.0", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "repo-usepkg-ok-1.0", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "sub-pkg-1.0", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "penv-use-1.0", iuse="feat", keywords=arch)
+    _write_ebuild_and_cache(repo, "app-misc", "test-dep-1.0", keywords=arch)
+    _write_ebuild_and_cache(
+        repo, "app-misc", "penv-test-1.0", iuse="test", depend="test? ( app-misc/test-dep )", keywords=arch
+    )
+    _write_ebuild_and_cache(
+        repo, "app-misc", "star-penv-1.0",
+        iuse="star_flag video_cards_nouveau video_cards_intel",
+        license="EULA-STAR",
+        keywords=arch,
+    )
+
+    # Local $PKGDIR binpkgs for P-07 per-repo `usepkg-exclude` parity.
+    pkg_blocks = []
+    for pn in ("repo-usepkg-ex", "repo-usepkg-ok"):
+        pf = f"{pn}-1.0"
+        rel = Path("app-misc") / pn / f"{pf}-1.gpkg.tar"
+        dest = pkgdir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = f"w13-dummy:{pf}\n".encode()
+        dest.write_bytes(payload)
+        st = dest.stat()
+        pkg_blocks.append("\n".join([
+            f"CPV: app-misc/{pf}",
+            "BUILD_ID: 1",
+            "BUILD_TIME: 1700000000",
+            "EAPI: 8",
+            f"KEYWORDS: {arch}",
+            "LICENSE: MIT",
+            "SLOT: 0",
+            f"CHOST: {chost}",
+            "REPO: w13-repo",
+            "USE: ",
+            "IUSE: ",
+            "DEFINED_PHASES: -",
+            f"PATH: {rel.as_posix()}",
+            f"SIZE: {st.st_size}",
+            f"MD5: {hashlib.md5(payload).hexdigest()}",
+            f"SHA1: {hashlib.sha1(payload).hexdigest()}",
+            f"MTIME: {int(st.st_mtime)}",
+        ]))
+    (pkgdir / "Packages").write_text(
+        f"VERSION: 0\nTIMESTAMP: 1700000000\nPACKAGES: {len(pkg_blocks)}\n\n"
+        + "\n\n".join(pkg_blocks)
+        + "\n"
+    )
+
+    ep = sub / "eprefix"
+    repos_txt = (
+        "[DEFAULT]\nmain-repo = w13-repo\n\n"
+        f"[w13-repo]\nlocation = {repo}\nusepkg-exclude = app-misc/repo-usepkg-ex\n"
+    )
+    _init_eprefix(
+        ep, repos_txt, prof, arch, chost,
+        accept_license="-* MIT",
+        make_conf_extra=(
+            f'PKGDIR="{pkgdir}"\n'
+            'ACCEPT_PROPERTIES="* -interactive"\n'
+            'ACCEPT_RESTRICT="* -fetch"\n'
+            'FEATURES="${FEATURES} -binpkg-request-signature binpkg-ignore-signature"\n'
+        ),
+    )
+    # P-06: package.properties & package.accept_restrict
+    (ep / "etc/portage/package.properties").write_text("app-misc/prop-ok interactive\n")
+    (ep / "etc/portage/package.accept_restrict").write_text("app-misc/res-ok fetch\n")
+    # P-11: nested /etc/portage/sets/sub/myset + ignored *.metadata
+    (ep / "etc/portage/sets/sub").mkdir(parents=True, exist_ok=True)
+    (ep / "etc/portage/sets/sub/myset").write_text("app-misc/sub-pkg\n")
+    (ep / "etc/portage/sets/sub/myset.metadata").write_text("description = ignored\n")
+    # E2-01 + E2-09: package.env vs env precedence + `*/*` promotion to `"conf"` layer
+    (ep / "etc/portage/env").mkdir(parents=True, exist_ok=True)
+    (ep / "etc/portage/env/penv-off.conf").write_text('USE="-feat"\n')
+    (ep / "etc/portage/env/no-test.conf").write_text('FEATURES="-test"\n')
+    (ep / "etc/portage/env/star-global.conf").write_text(
+        'USE="star_flag"\nVIDEO_CARDS="nouveau"\nACCEPT_LICENSE="${ACCEPT_LICENSE} EULA-STAR"\n'
+    )
+    (ep / "etc/portage/package.env").write_text(
+        "*/* star-global.conf\n"
+        "app-misc/penv-use penv-off.conf\n"
+        "app-misc/penv-test no-test.conf\n"
+    )
+    (ep / "etc/portage/package.use").write_text(
+        "app-misc/star-penv VIDEO_CARDS: -nouveau intel\n"
+    )
+
+    for name, flags, extra_env in (
+        ("C09a-p06-accept-properties-blocks-interactive", ["-1", "--dynamic-deps=n", "app-misc/prop-blk"], None),
+        ("C09b-p06-package-properties-unblocks", ["-1", "--dynamic-deps=n", "app-misc/prop-ok"], None),
+        ("C09c-p06-accept-restrict-blocks-fetch", ["-1", "--dynamic-deps=n", "app-misc/res-blk"], None),
+        ("C09d-p06-package-accept-restrict-unblocks", ["-1", "--dynamic-deps=n", "app-misc/res-ok"], None),
+        ("C10a-p07-repo-usepkg-exclude-falls-back-ebuild", ["-1k", "--binpkg-respect-use=n", "--dynamic-deps=n", "app-misc/repo-usepkg-ex"], None),
+        ("C10b-p07-repo-usepkg-exclude-allows-sibling-binpkg", ["-1k", "--binpkg-respect-use=n", "--dynamic-deps=n", "app-misc/repo-usepkg-ok"], None),
+        ("S08a-p11-nested-etc-portage-sets-sub-myset", ["-1", "--dynamic-deps=n", "@sub/myset"], None),
+        ("S08b-p11-nested-set-not-folded-to-basename", ["-1", "--dynamic-deps=n", "@myset"], None),
+        ("C11a-e201-env-use-overrides-package-env", ["-1", "--dynamic-deps=n", "app-misc/penv-use"], {"USE": "feat"}),
+        ("C11b-e201-env-features-overrides-package-env-test", ["-1", "--dynamic-deps=n", "app-misc/penv-test"], {"FEATURES": "test"}),
+        ("C12a-e209-package-env-star-promotes-to-conf-layer", ["-1", "--dynamic-deps=n", "app-misc/star-penv"], None),
+    ):
+        failures.extend(_sat_pair(mortis_bin, ep, name, flags, clean_env=clean_env, nonroot=nonroot, extra_env=extra_env))
+
+    # Hostile environment matrix smoke test: non-UTF-8 ambient env var, LC_ALL=C.UTF-8,
+    # poison PYTHONPATH/CWD, and empty SSL_CERT_FILE="" must never crash or hijack mortis.
+    poison_dir = sub / "poison_py"
+    poison_dir.mkdir(parents=True, exist_ok=True)
+    (poison_dir / "portage.py").write_text('raise SystemExit("HIJACKED_PORTAGE_PY")\n')
+    (poison_dir / "json.py").write_text('raise SystemExit("HIJACKED_JSON_PY")\n')
+    hostile_env = {
+        **clean_env,
+        **nonroot,
+        "LC_ALL": "C.UTF-8",
+        "MORTIS_NONUTF8_TEST": os.fsdecode(b"\xff\xfe"),
+        "PYTHONPATH": f"/tmp/nonexistent:{poison_dir}",
+        "SSL_CERT_FILE": "",
+    }
+    common = ["--ignore-default-opts", "--config-root", str(ep), "--root", str(ep)]
+    for tag, cmd, expect_substr in (
+        ("H_ENV-resolve", [str(mortis_bin), "resolve", *common, "--json", "-1", "--dynamic-deps=n", "app-misc/star-penv"], '"app-misc/star-penv-1.0"'),
+        ("H_ENV-show", [str(mortis_bin), "show", *common, "app-misc/star-penv"], "app-misc/star-penv"),
+        ("H_ENV-doctor", [str(mortis_bin), "doctor", *common, "--json"], '"healthy"'),
+    ):
+        p = __import__("subprocess").run(cmd, env=hostile_env, cwd=str(poison_dir), text=True, capture_output=True)
+        if p.returncode != 0 or expect_substr not in p.stdout:
+            msg = f"[{tag}] hostile env failed rc={p.returncode}: stderr={p.stderr[-300:]!r} stdout={p.stdout[-200:]!r}"
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+        else:
+            print(f"  [OK] {tag}: survived hostile env (LC_ALL=C.UTF-8, non-UTF-8 var, poison PYTHONPATH/CWD, SSL_CERT_FILE='')")
 
     return failures
 
@@ -915,6 +1100,7 @@ def run_overlays_config_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) ->
     tasks = [
         lambda: _run_overlay_stacking_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
         lambda: _run_config_layering_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
+        lambda: _run_wave13_config_and_env_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
         lambda: _run_sets_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
         lambda: _run_autounmask_overlay_interop(mortis_bin, base, arch, chost, clean_env, nonroot),
     ]

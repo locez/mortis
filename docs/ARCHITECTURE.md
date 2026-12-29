@@ -4,7 +4,8 @@
 architecture: pure-Rust configuration, metadata loading, CDCL SAT dependency
 resolution, async prefetching, pipelined DAG execution, and native package
 merging/VDB writing, paired with Portage's own `ebuild(1)` build phases
-(`clean..install`, never `ebuild merge`/`qmerge`) and persistent lifecycle hook
+(`clean..install`, plus `package` when `FEATURES=buildpkg`/`buildsyspkg`
+applies — never `ebuild merge`/`qmerge`) and persistent lifecycle hook
 helper.
 
 Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
@@ -47,6 +48,7 @@ flowchart TD
     cli --> exec
     cli --> fetch
     cli --> solver
+    cli --> merge
     cli --> store
     cli --> plan
     cli --> kernel
@@ -283,14 +285,21 @@ fetching, bounded parallel source builds, and strictly serialized merges:
 - **Upfront `pkg_pretend` & delegated source builds (`portage_runner.rs`)**:
   Batches `pkg_pretend` exclusively for ebuilds declaring `"pretend"` in
   `defined_phases`. Source builds invoke only
-  `ebuild <path> clean setup unpack prepare configure compile [test] install`
-  — never `ebuild merge` or `qmerge` — capturing per-package logs and printing
-  log paths plus the last 40 lines on failure.
+  `ebuild <path> clean setup unpack prepare configure compile [test] install [package]`
+  (appending `package` — or running a split `package` phase when
+  `PKG_INSTALL_MASK` / `FEATURES=packdebug` applies — whenever
+  `FEATURES=buildpkg` or `buildsyspkg` on `@system` is active; never
+  `ebuild merge` or `qmerge`), capturing per-package logs, scanning the last
+  `FAILURE_LOG_TAIL_LINES = 40` lines internally for failure headlines, and
+  printing log paths plus the last `LOG_TAIL_LINES = 25` lines on failure in
+  `weave_out.rs` via bounded UTF-8-lossy tail reads.
 - **Process-group isolation (`ProcessGroupGuard`)**:
-  Every `ebuild` subprocess runs in its own process group (`process_group(0)`).
-  On cancellation (`SIGINT`/`SIGTERM`), build failure, or `--keep-going` abort,
-  `ProcessGroupGuard` signals the entire process group (`SIGTERM` then
-  `SIGKILL`) so no orphan `sandbox`/`cargo`/`ninja`/`gcc` trees survive.
+  Every `ebuild` subprocess (plus `cp` and `tar` helpers during split
+  `package` / `packdebug` staging) runs in its own process group
+  (`process_group(0)`). On cancellation (`SIGINT`/`SIGTERM`), build failure, or
+  `--keep-going` abort, `ProcessGroupGuard` immediately sends `SIGKILL` to the
+  entire process group (`kill(-pgid, SIGKILL)`) on drop so no orphan
+  `sandbox`/`cargo`/`ninja`/`gcc` trees survive.
 - **4-gate OOM-proof admission & FIFO jobserver (`admission/`, `jobserver.rs`)**:
   1. **PSI**: Reads `/proc/pressure/memory` and pauses new build admissions
      when `some avg10 > 5.0` or `full avg10 > 2.0` (clean no-op if
@@ -404,8 +413,8 @@ fetching, bounded parallel source builds, and strictly serialized merges:
   `mortis_store::contents`; `cmd_use.rs` implements `use` via
   `mortis_store::use_desc`; and `cmd_doctor.rs` + `doctor_checks.rs` implement
   read-only `doctor` audits combining `mortis-store` (`config`, `cache`, `vdb`,
-  `use_eval`) with `mortis-merge::finalize` (`read_preserved_libs_summary`,
-  `find_cfg_updates`).
+  `use_eval`) with `mortis-merge::finalize`
+  (`read_preserved_libs_summary_in_root`, `find_cfg_updates_in_root`).
 - **Live TTY dashboards (`mortis/src/weave_dash.rs`, `mortis/src/sync/dash.rs`)**:
   Render vertical-tree status displays (`Progress`, `Fetch`, `Build`, `Merge`
   for `weave`/`prune`; active repo stages for `sync`) wrapped in single-buffer
@@ -434,22 +443,30 @@ harnesses (`scripts/portage-parity.py`, `scripts/release-smoke.py`):
   --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc
   --workspace --no-deps --locked`, `cargo test --workspace --locked`,
   `cargo build --release --locked`, `py_compile` across all Python helpers and
-  scripts, and `scripts/check-cooldown.py` (with a daily UTC cache bucket so
-  `.cooldown-cache.json` refreshes cleanly across runs).
-- **`.github/workflows/portage-parity.yml`** (weekly `schedule` Mondays 03:00
-  UTC, `workflow_dispatch`, and `push` to `main` touching `Cargo.toml`,
-  `Cargo.lock`, `crates/**`, or the parity harness): runs inside official
+  scripts, Python unit tests (`test_*.py`), `scripts/check-cooldown.py` (with a
+  daily UTC cache bucket so `.cooldown-cache.json` refreshes cleanly across
+  runs), and `rustsec/audit-check` advisory scanning against `Cargo.lock`.
+- **`.github/workflows/portage-parity.yml`** (daily `schedule` `0 3 * * *`
+  at 03:00 UTC, `workflow_dispatch`, `push` to `main`, and path-filtered
+  `pull_request` touching `Cargo.toml`, `Cargo.lock`, `crates/**`,
+  `scripts/*.py`, or the workflow): runs inside official
   **`gentoo/stage3:latest`** containers, builds `mortis --release --locked`,
-  syncs `::gentoo` via `emerge-webrsync --quiet`, and executes
-  `scripts/portage-parity.py --suite all --strict-overlays` so upstream Portage
-  changes are caught automatically.
+  syncs `::gentoo` via `emerge-webrsync --quiet`, runs the 5 Portage-gated
+  Rust test suites (`probe`, `mortis-exec`, and `mortis-store` hydrator /
+  set-plugin tests), and executes fast PR parity (`matrix`, `overlays-config`,
+  and offline `merge`) on pull requests or the full `--suite all
+  --strict-overlays`, 16-package `--suite binhost-merge`, full-tree
+  parse/SAT audits, and `~amd64` Portage watch on `main` / daily schedules.
 - **`.github/workflows/release.yml`** (`v*` tags & `workflow_dispatch`): builds
   statically linked `x86_64-unknown-linux-musl` (`ubuntu-latest`) and
   `aarch64-unknown-linux-musl` (`ubuntu-24.04-arm`) binaries, checks static
   linkage (`file` / `readelf`), runs `scripts/release-smoke.py` natively on
   each built binary against a synthetic Portage root (`resolve --json`,
-  `search`, `doctor --json`, `deps`, `why`, `files`, `belongs`), and packages
-  the stripped release archives with completions and `SHA256SUMS`.
+  `weave --dry-run`, `prune --dry-run`, `search`, `show`, `use`, `doctor
+  --json`, `deps`, `why`, `files`, `belongs`, `completions`, `--deselect -p`),
+  packages the stripped release archives with completions and `SHA256SUMS`, and
+  publishes SLSA build provenance via `actions/attest-build-provenance` for all
+  release artifacts.
 
 ### Running Differential Parity Locally
 

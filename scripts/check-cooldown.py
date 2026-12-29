@@ -14,10 +14,13 @@ Exit status: 0 = all clean, 1 = violations, 2 = usage/network/parse error.
 import argparse
 import datetime as dt
 import json
+import os
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -33,14 +36,59 @@ def parse_time(text):
     return dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def registry_packages(lock_path):
+def workspace_member_names(manifest_path):
+    """Return the set of `[package].name` values declared by root/workspace members."""
+    manifest_path = Path(manifest_path)
+    root_dir = manifest_path.parent
+    with open(manifest_path, "rb") as f:
+        manifest = tomllib.load(f)
+
+    names = set()
+    root_pkg = manifest.get("package")
+    if isinstance(root_pkg, dict) and root_pkg.get("name"):
+        names.add(root_pkg["name"])
+
+    ws = manifest.get("workspace")
+    if not isinstance(ws, dict):
+        return names
+
+    excluded = set()
+    for pat in ws.get("exclude", []):
+        matches = list(root_dir.glob(pat)) or ([root_dir / pat] if (root_dir / pat).exists() else [])
+        for m in matches:
+            excluded.add(m.resolve())
+
+    for pat in ws.get("members", []):
+        matches = list(root_dir.glob(pat)) or ([root_dir / pat] if (root_dir / pat).exists() else [])
+        for m in matches:
+            resolved = m.resolve()
+            if resolved in excluded:
+                continue
+            member_toml = resolved / "Cargo.toml"
+            if not member_toml.is_file():
+                continue
+            with open(member_toml, "rb") as mf:
+                member_data = tomllib.load(mf)
+            pkg = member_data.get("package")
+            if isinstance(pkg, dict) and pkg.get("name"):
+                names.add(pkg["name"])
+    return names
+
+
+def registry_packages(lock_path, manifest_path=None):
+    lock_path = Path(lock_path)
+    manifest = Path(manifest_path) if manifest_path is not None else (lock_path.parent / "Cargo.toml")
+    member_names = workspace_member_names(manifest)
     with open(lock_path, "rb") as f:
         lock = tomllib.load(f)
     packages, foreign = [], []
     for pkg in lock.get("package", []):
         source = pkg.get("source")
         if source is None:
-            continue  # workspace / path member
+            if pkg["name"] in member_names:
+                continue  # verified workspace member
+            foreign.append(f"{pkg['name']} {pkg['version']} (path dependency outside workspace)")
+            continue
         if source in CRATES_IO:
             packages.append((pkg["name"], pkg["version"]))
         else:
@@ -67,7 +115,10 @@ class Client:
         if hit and self.now - parse_time(hit["checked_at"]) < self.max_age:
             return hit
         request = urllib.request.Request(
-            API.format(name=name, version=version),
+            API.format(
+                name=urllib.parse.quote(name, safe=""),
+                version=urllib.parse.quote(version, safe=""),
+            ),
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         )
         for attempt in range(4):
@@ -96,8 +147,27 @@ class Client:
         return entry
 
     def save(self):
-        if self.cache_path:
-            self.cache_path.write_text(json.dumps(self.cache, indent=1, sort_keys=True) + "\n")
+        if not self.cache_path:
+            return
+        payload = json.dumps(self.cache, indent=1, sort_keys=True) + "\n"
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.cache_path.name}.",
+            suffix=".tmp",
+            dir=str(self.cache_path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, self.cache_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def main():
