@@ -18,7 +18,8 @@ use mortis_fetch::{
 };
 use mortis_kernel::Capabilities;
 use mortis_plan::{Distfile, FetchReport, Outcome, Restrict};
-use mortis_store::digest::HashAlgo;
+use mortis_store::config::DEFAULT_FETCH_RESUME_MIN_SIZE;
+use mortis_store::digest::{ChecksumFilter, HashAlgo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Recorded {
@@ -173,7 +174,12 @@ fn run_mock(
         .build()
         .unwrap();
     let report = rt
-        .block_on(Engine::new(transport, opts).run(&m, &caps))
+        .block_on(
+            Engine::new(transport, opts)
+                .with_resume_min_size(DEFAULT_FETCH_RESUME_MIN_SIZE)
+                .with_checksum_filter(ChecksumFilter::default())
+                .run(&m, &caps),
+        )
         .unwrap();
     let events = recorder.0.lock().unwrap().clone();
     (report, events)

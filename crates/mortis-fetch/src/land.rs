@@ -19,12 +19,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mortis_plan::{Digests, ItemKind};
 use mortis_store::StoreError;
-use mortis_store::digest::{DigestPolicy, MultiHasher};
+use mortis_store::config::{DEFAULT_FETCH_RESUME_MIN_SIZE, parse_fetch_resume_min_size};
+use mortis_store::digest::{ChecksumFilter, DigestPolicy, MultiHasher};
 
 use crate::effect::{FetchEffect, validate_relative_normal_path, validate_root};
 
 /// Portage's default `PORTAGE_FETCH_RESUME_MIN_SIZE`.
-pub(crate) const RESUME_MIN_SIZE: u64 = 350 * 1024;
+pub(crate) const RESUME_MIN_SIZE: u64 = DEFAULT_FETCH_RESUME_MIN_SIZE;
+
+/// Resolves `PORTAGE_FETCH_RESUME_MIN_SIZE` from the process environment
+/// (defaulting to [`RESUME_MIN_SIZE`] when unset, empty, or invalid).
+pub(crate) fn resume_min_size_from_env() -> u64 {
+    std::env::var_os("PORTAGE_FETCH_RESUME_MIN_SIZE")
+        .and_then(|v| v.into_string().ok())
+        .and_then(|s| parse_fetch_resume_min_size(&s))
+        .unwrap_or(RESUME_MIN_SIZE)
+}
 
 /// Architecture-specific Linux `O_NOFOLLOW` flag for `OpenOptionsExt::custom_flags`.
 #[cfg(any(
@@ -289,13 +299,15 @@ pub(crate) fn open_temp_file(path: &Path, resume: bool) -> io::Result<(File, Fil
     Ok((file, id))
 }
 
-/// Verifies `size` and `digests` directly on an open regular `file` handle.
+/// Verifies `size` and `digests` directly on an open regular `file` handle,
+/// honoring `checksum_filter` while preserving the [`DigestPolicy::StrongRequired`] floor.
 pub(crate) fn verify_open_file(
     file: &mut File,
     path: &Path,
     size: Option<u64>,
     digests: &Digests,
     policy: DigestPolicy,
+    checksum_filter: &ChecksumFilter,
 ) -> Result<(), StoreError> {
     let io_err = |source| StoreError::Io {
         path: path.to_owned(),
@@ -312,7 +324,7 @@ pub(crate) fn verify_open_file(
         });
     }
     file.seek(SeekFrom::Start(0)).map_err(io_err)?;
-    let mut hasher = MultiHasher::for_digests(digests);
+    let mut hasher = MultiHasher::for_digests_filtered(digests, checksum_filter, policy);
     let mut buf = vec![0u8; 1 << 16];
     loop {
         match file.read(&mut buf) {
@@ -328,7 +340,12 @@ pub(crate) fn verify_open_file(
 /// Inspects `effect`'s final and temp paths without following symlinks or
 /// blocking on FIFOs. With `mutate`, unusable regular temp files are removed
 /// (never in dry runs).
-pub(crate) fn inspect(effect: &FetchEffect, mutate: bool) -> io::Result<Local> {
+pub(crate) fn inspect(
+    effect: &FetchEffect,
+    mutate: bool,
+    resume_min_size: u64,
+    checksum_filter: &ChecksumFilter,
+) -> io::Result<Local> {
     verify_containment(&effect.root, &effect.dest)?;
     let corrupt = match fs::symlink_metadata(&effect.dest) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -357,6 +374,7 @@ pub(crate) fn inspect(effect: &FetchEffect, mutate: bool) -> io::Result<Local> {
                 effect.size,
                 &effect.digests,
                 effect.digest_policy(),
+                checksum_filter,
             ) {
                 Ok(()) => return Ok(Local::Present { file, id }),
                 Err(StoreError::Io { source, .. }) => return Err(source),
@@ -386,7 +404,7 @@ pub(crate) fn inspect(effect: &FetchEffect, mutate: bool) -> io::Result<Local> {
     };
     let resumable = effect.kind == ItemKind::Distfile
         && effect.size.is_some_and(|size| len < size)
-        && len >= RESUME_MIN_SIZE;
+        && len >= resume_min_size;
     let resume = if resumable { len } else { 0 };
     if mutate && len > 0 && !resumable {
         remove_if_exists(&temp)?;
@@ -544,6 +562,13 @@ fn apply_publish_permissions(file: &File) -> io::Result<()> {
 }
 
 fn portage_gid() -> Option<u32> {
+    if let Some(custom) = std::env::var_os("PORTAGE_GRPNAME")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "portage")
+    {
+        return mortis_store::user_db::lookup_gid(Path::new("/"), &custom);
+    }
     static GID: OnceLock<Option<u32>> = OnceLock::new();
     *GID.get_or_init(|| mortis_store::user_db::lookup_gid(Path::new("/"), "portage"))
 }
@@ -580,13 +605,17 @@ mod tests {
         }
     }
 
+    fn inspect_default(e: &FetchEffect, mutate: bool) -> io::Result<Local> {
+        inspect(e, mutate, RESUME_MIN_SIZE, &ChecksumFilter::default())
+    }
+
     #[test]
     fn partial_resume_rules_follow_portage() {
         let dir = scratch("resume");
         let e = effect(&dir, ItemKind::Distfile, 1 << 20);
         let temp = e.temp_path();
         fs::write(&temp, vec![b'x'; 400 * 1024]).unwrap();
-        let resume = |m| match inspect(&e, m).unwrap() {
+        let resume = |m| match inspect_default(&e, m).unwrap() {
             Local::Missing { resume, .. } => resume,
             Local::Present { .. } => panic!("not present"),
         };
@@ -594,13 +623,18 @@ mod tests {
         fs::write(&temp, vec![b'x'; 1000]).unwrap();
         assert_eq!(resume(false), 0, "below RESUME_MIN restarts");
         assert!(temp.exists(), "dry inspection never deletes");
+        // Custom PORTAGE_FETCH_RESUME_MIN_SIZE = 512 bytes resumes 1000-byte temp.
+        assert!(matches!(
+            inspect(&e, false, 512, &ChecksumFilter::default()).unwrap(),
+            Local::Missing { resume: 1000, .. }
+        ));
         assert_eq!(resume(true), 0);
         assert!(!temp.exists());
 
         let b = effect(&dir, ItemKind::Binpkg, 1 << 20);
         fs::write(b.temp_path(), vec![b'x'; 400 * 1024]).unwrap();
         assert!(matches!(
-            inspect(&b, true).unwrap(),
+            inspect_default(&b, true).unwrap(),
             Local::Missing {
                 resume: 0,
                 corrupt: false
@@ -616,7 +650,7 @@ mod tests {
         let e = effect(&dir, ItemKind::Distfile, 3);
         fs::write(&e.dest, b"bad!").unwrap();
         assert!(matches!(
-            inspect(&e, true).unwrap(),
+            inspect_default(&e, true).unwrap(),
             Local::Missing { corrupt: true, .. }
         ));
         let aside = set_aside(&e.dest).unwrap();
@@ -672,7 +706,7 @@ mod tests {
         let _ = fs::remove_file(&temp);
         let target = dir.join("outside-target");
         symlink(&target, &temp).unwrap();
-        assert!(inspect(&e, true).is_err());
+        assert!(inspect_default(&e, true).is_err());
         assert!(open_temp_file(&temp, false).is_err());
         assert!(
             !target.exists(),
@@ -681,7 +715,7 @@ mod tests {
 
         let _ = fs::remove_file(&temp);
         symlink(&target, &e.dest).unwrap();
-        assert!(inspect(&e, true).is_err());
+        assert!(inspect_default(&e, true).is_err());
         assert!(touch(&e.dest, 1_700_000_000, None).is_err());
         assert!(!target.exists());
 

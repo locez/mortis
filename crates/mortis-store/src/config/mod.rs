@@ -2,20 +2,33 @@
 //! `repos.conf` / `binrepos.conf`, license groups, mirrors, and package sets.
 
 pub(crate) mod parse;
+mod paths;
+mod pkg_env;
 mod profile;
+pub(crate) mod python;
 mod repos;
 mod set_plugin;
 mod sets;
 mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::StoreError;
 
 pub use parse::{PreservedLib, parse_logical_lines};
-use parse::{
-    grab_file, is_env_blacklisted, is_host_portage_var, parse_shell_file, walk_config_files,
+use parse::{grab_file, is_env_blacklisted, is_host_portage_var};
+pub(crate) use paths::join_under;
+use paths::{
+    add_portdir_to_expand_map, build_builtin_expand_map, join_eroot, load_env_files,
+    load_make_conf, load_make_globals, load_token_map, normalize_root_path, resolve_eprefix,
+    resolve_eprefix_layered, resolve_global_config, resolve_gpg_dir,
+};
+use pkg_env::promote_global_package_env;
+pub use pkg_env::{
+    DEFAULT_FETCH_RESUME_MIN_SIZE, GLOBAL_ONLY_VARS, is_global_only_var,
+    parse_fetch_resume_min_size,
 };
 use profile::{
     collect_package_provided, collect_profile_only_vars, load_profiles, load_repo_profile_rules,
@@ -53,6 +66,8 @@ pub struct LoadOptions {
     /// Configuration root (`PORTAGE_CONFIGROOT`), default `/`.
     pub config_root: PathBuf,
     /// Target filesystem root (`ROOT` for VDB and `/var/lib/portage`), default `/`.
+    /// When left empty (see [`LoadOptions::with_unset_root`]), `PortageConfig::load`
+    /// honors `ROOT` from `make.conf` if set, falling back to `/`.
     pub root: PathBuf,
     /// Explicit repository location overrides (`repo_name -> location`).
     pub repo_overrides: Vec<(String, PathBuf)>,
@@ -76,22 +91,41 @@ impl LoadOptions {
     /// (`USE`, `ACCEPT_KEYWORDS`, `ACCEPT_LICENSE`, `FEATURES`, `INSTALL_MASK`,
     /// `PKG_INSTALL_MASK`, `DISTDIR`, `PKGDIR`, `PORTAGE_BINHOST`,
     /// `EMERGE_DEFAULT_OPTS`, `EPREFIX`, `PORTAGE_REPOSITORIES`,
-    /// `PORTAGE_RSYNC_EXTRA_OPTS`, plus arbitrary `USE_EXPAND` variables such
-    /// as `INPUT_DEVICES`, `LLVM_TARGETS`, `GRUB_PLATFORMS`, `VIDEO_CARDS`,
-    /// `PYTHON_TARGETS`, etc.), while excluding Portage's internal env
-    /// blacklist and ambient OS/session variables.
+    /// `PORTAGE_RSYNC_EXTRA_OPTS`, `CARGO_BUILD_JOBS`, plus arbitrary
+    /// `USE_EXPAND` variables such as `INPUT_DEVICES`, `LLVM_TARGETS`,
+    /// `GRUB_PLATFORMS`, `VIDEO_CARDS`, `PYTHON_TARGETS`, etc.), while
+    /// excluding Portage's internal env blacklist, ambient OS/session
+    /// variables, and safely skipping any non-UTF-8 entries via `vars_os()`.
     pub fn with_host_env(self) -> Self {
-        self.with_env_pairs(std::env::vars())
+        self.with_env_pairs(std::env::vars_os())
     }
 
-    pub(crate) fn with_env_pairs(
-        mut self,
-        pairs: impl IntoIterator<Item = (String, String)>,
-    ) -> Self {
-        for (key, val) in pairs {
-            if is_host_portage_var(&key) {
-                self.env_overrides.insert(key, val);
+    /// Marks `ROOT` as not explicitly supplied via CLI or environment, allowing
+    /// `make.conf`'s `ROOT` variable to take effect (falling back to `/` when
+    /// unset in `make.conf`).
+    pub fn with_unset_root(mut self) -> Self {
+        self.root = PathBuf::new();
+        self
+    }
+
+    pub(crate) fn with_env_pairs<K, V>(mut self, pairs: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        for (raw_key, raw_val) in pairs {
+            let key_os = raw_key.into();
+            let Some(key) = key_os.to_str() else {
+                continue;
+            };
+            if !is_host_portage_var(key) {
+                continue;
             }
+            let val_os = raw_val.into();
+            let Some(val) = val_os.to_str() else {
+                continue;
+            };
+            self.env_overrides.insert(key.to_owned(), val.to_owned());
         }
         self
     }
@@ -441,18 +475,86 @@ pub struct PortageConfig {
 impl PortageConfig {
     /// Loads a full Portage configuration rooted at `opts.config_root` / `opts.root`.
     pub fn load(opts: &LoadOptions) -> Result<Self, StoreError> {
-        let mut warnings = Vec::new();
-        let etc_portage = join_under(&opts.config_root, "etc/portage");
+        for var in ["DISTDIR", "PKGDIR", "PORTAGE_TMPDIR"] {
+            if opts
+                .env_overrides
+                .get(var)
+                .is_some_and(|v| v.trim().is_empty())
+            {
+                return Err(StoreError::Parse {
+                    what: format!("environment variable {var}"),
+                    line: None,
+                    reason: format!("{var} is explicitly set to empty"),
+                });
+            }
+        }
 
-        let make_globals = load_make_globals(
-            &opts.config_root,
+        let mut warnings = Vec::new();
+        let config_root = normalize_root_path(&opts.config_root);
+        let etc_portage = join_under(&config_root, "etc/portage");
+
+        let (root_explicit, initial_root) = if !opts.root.as_os_str().is_empty() {
+            (true, normalize_root_path(&opts.root))
+        } else if let Some(raw) = opts.env_overrides.get("ROOT") {
+            (true, normalize_root_path(Path::new(raw.trim())))
+        } else {
+            (false, PathBuf::from("/"))
+        };
+
+        let env_eprefix = resolve_eprefix(&opts.env_overrides, &BTreeMap::new());
+        let prelim_expand = build_builtin_expand_map(
+            &config_root,
+            &initial_root,
+            &env_eprefix,
+            &opts.env_overrides,
+        );
+        let (mut make_globals, used_local_make_globals) = load_make_globals(
+            &config_root,
             Path::new("/usr/share/portage/config/make.globals"),
+            &prelim_expand,
         )?;
 
         let prelim_eprefix = resolve_eprefix(&opts.env_overrides, &make_globals);
-        let prelim_eroot = join_eroot(&opts.root, &prelim_eprefix);
+        let effective_root = if root_explicit {
+            initial_root.clone()
+        } else {
+            let mut peek_scope = prelim_expand.clone();
+            peek_scope.extend(make_globals.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let peek_conf = load_make_conf(&config_root, &etc_portage, &peek_scope)?;
+            match peek_conf
+                .get("ROOT")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => normalize_root_path(Path::new(raw)),
+                None => initial_root.clone(),
+            }
+        };
+
+        let mut base_expand = build_builtin_expand_map(
+            &config_root,
+            &effective_root,
+            &prelim_eprefix,
+            &opts.env_overrides,
+        );
+        if effective_root != initial_root || prelim_eprefix != env_eprefix {
+            let (reloaded, _) = load_make_globals(
+                &config_root,
+                Path::new("/usr/share/portage/config/make.globals"),
+                &base_expand,
+            )?;
+            make_globals = reloaded;
+        }
+
+        let effective_opts = LoadOptions {
+            config_root: config_root.clone(),
+            root: effective_root.clone(),
+            repo_overrides: opts.repo_overrides.clone(),
+            env_overrides: opts.env_overrides.clone(),
+        };
+        let prelim_eroot = join_eroot(&effective_root, &prelim_eprefix);
         let loaded_repos = load_repos_conf(
-            opts,
+            &effective_opts,
             &etc_portage,
             Path::new("/usr/share/portage/config/repos.conf"),
             &prelim_eprefix,
@@ -463,38 +565,79 @@ impl PortageConfig {
         )?;
         let main_repo = loaded_repos.main_repo;
         let mut repos = loaded_repos.repos;
-        let profiles = load_profiles(opts, &etc_portage, &repos, &make_globals, &mut warnings)?;
+        add_portdir_to_expand_map(&mut base_expand, &main_repo, &repos);
+
+        let mut globals_expand = base_expand.clone();
+        globals_expand.extend(make_globals.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+        let profiles = load_profiles(
+            &effective_opts,
+            &etc_portage,
+            &repos,
+            &globals_expand,
+            &mut warnings,
+        )?;
         let profile_only_vars = collect_profile_only_vars(&make_globals, &profiles);
 
         // Stack non-`USE` `INCREMENTALS` across `make.globals` and cascading
-        // profiles so `make.conf` expansions like `FEATURES="${FEATURES} test"`
-        // see the full stacked profile defaults (Portage `config.py`).
-        let mut defaults_scope =
-            merge_effective_vars(&make_globals, &profiles, &BTreeMap::new(), &BTreeMap::new());
+        // profiles on top of built-in location/repo vars so `make.conf`
+        // expansions like `DISTDIR="${EPREFIX}/..."` and `FEATURES="${FEATURES} test"`
+        // see both built-ins and stacked profile defaults (Portage `config.py`).
+        let mut defaults_scope = base_expand.clone();
+        defaults_scope.extend(merge_effective_vars(
+            &make_globals,
+            &profiles,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        ));
         // Prevent `USE="${USE} ..."` in make.conf from pulling a child
         // profile's `-*` into the conf layer and wiping parent/pkginternal USE.
         defaults_scope.remove("USE");
-        let mut make_conf = load_make_conf(&opts.config_root, &etc_portage, &defaults_scope)?;
+        let mut make_conf = load_make_conf(&config_root, &etc_portage, &defaults_scope)?;
         // Per Portage `config.py:722-754`, strip `__*` local vars, blacklisted
         // vars, and `PROFILE_ONLY_VARIABLES` from user `make.conf` and `env`.
         make_conf.retain(|k, _| {
             !k.starts_with("__") && !profile_only_vars.contains(k) && !is_env_blacklisted(k)
         });
-        let from_conf = resolve_eprefix(&opts.env_overrides, &make_conf);
-        let eprefix = if from_conf.is_empty() {
-            resolve_eprefix(&opts.env_overrides, &make_globals)
-        } else {
-            from_conf
+
+        // Load `package.env` + `/etc/portage/env/*` before `merge_effective_vars`
+        // so exact `*/*` entries are promoted into `make_conf` (`conf` layer,
+        // Portage `config.py:884-908`).
+        let mut user_package_env = parse_pair_rules(&etc_portage.join("package.env"), true)?;
+        let build_env_file_scope = |mc: &BTreeMap<String, String>| {
+            let mut scope = base_expand.clone();
+            scope.extend(merge_effective_vars(
+                &make_globals,
+                &profiles,
+                mc,
+                &BTreeMap::new(),
+            ));
+            if let Some(u) = mc.get("USE") {
+                scope.insert("USE".to_owned(), u.clone());
+            } else {
+                scope.remove("USE");
+            }
+            scope
         };
+        let env_file_scope = build_env_file_scope(&make_conf);
+        let mut env_files = load_env_files(
+            &etc_portage.join("env"),
+            &env_file_scope,
+            &profile_only_vars,
+        )?;
+        if promote_global_package_env(&mut user_package_env, &env_files, &mut make_conf)
+            && !user_package_env.is_empty()
+        {
+            let refreshed = build_env_file_scope(&make_conf);
+            env_files = load_env_files(&etc_portage.join("env"), &refreshed, &profile_only_vars)?;
+        }
+
+        let eprefix =
+            resolve_eprefix_layered(&opts.env_overrides, &make_conf, &profiles, &make_globals);
         let mut env_overrides = opts.env_overrides.clone();
         env_overrides.retain(|k, _| !profile_only_vars.contains(k) && !is_env_blacklisted(k));
 
         let mut vars = merge_effective_vars(&make_globals, &profiles, &make_conf, &env_overrides);
-        let eprefix = if !eprefix.is_empty() {
-            eprefix
-        } else {
-            resolve_eprefix(&opts.env_overrides, &vars)
-        };
         if !eprefix.is_empty() {
             vars.insert("EPREFIX".to_owned(), eprefix.clone());
         }
@@ -504,9 +647,9 @@ impl PortageConfig {
             vars.get("PORTAGE_RSYNC_EXTRA_OPTS").map(String::as_str),
             &mut warnings,
         );
-        let eroot = join_eroot(&opts.root, &eprefix);
+        let eroot = join_eroot(&effective_root, &eprefix);
         let binrepos = load_binrepos_conf(
-            opts,
+            &effective_opts,
             &etc_portage,
             Path::new("/usr/share/portage/config/binrepos.conf"),
             &eprefix,
@@ -523,7 +666,7 @@ impl PortageConfig {
         for repo in &repos {
             repo_rules.push(load_repo_profile_rules(
                 repo,
-                &make_globals,
+                &globals_expand,
                 &profile_only_vars,
                 &mut warnings,
             )?);
@@ -567,22 +710,6 @@ impl PortageConfig {
             parse_pair_rules(&etc_portage.join("package.properties"), true)?;
         let user_package_accept_restrict =
             parse_pair_rules(&etc_portage.join("package.accept_restrict"), true)?;
-        let user_package_env = parse_pair_rules(&etc_portage.join("package.env"), true)?;
-        // Per Portage `config.py:2295`, expand `/etc/portage/env/*` against a
-        // pre-`env_overrides` scope (`globals + make.defaults + make.conf`) and
-        // strip `PROFILE_ONLY_VARIABLES` and blacklisted vars.
-        let mut env_file_scope =
-            merge_effective_vars(&make_globals, &profiles, &make_conf, &BTreeMap::new());
-        if let Some(u) = make_conf.get("USE") {
-            env_file_scope.insert("USE".to_owned(), u.clone());
-        } else {
-            env_file_scope.remove("USE");
-        }
-        let env_files = load_env_files(
-            &etc_portage.join("env"),
-            &env_file_scope,
-            &profile_only_vars,
-        )?;
 
         let mut custom_mirrors = BTreeMap::new();
         load_token_map(&etc_portage.join("mirrors"), &mut custom_mirrors)?;
@@ -614,15 +741,15 @@ impl PortageConfig {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("/var/cache/binpkgs"),
         );
-        let gpg_dir = vars
-            .get("BINPKG_GPG_VERIFY_GPG_HOME")
-            .or_else(|| vars.get("PORTAGE_GPG_DIR"))
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                let d = etc_portage.join("gnupg");
-                d.is_dir().then_some(d)
-            });
+        let gpg_dir = resolve_gpg_dir(
+            &config_root,
+            &etc_portage,
+            &env_overrides,
+            &make_conf,
+            &profiles,
+            &make_globals,
+            used_local_make_globals,
+        );
         let features = vars
             .get("FEATURES")
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
@@ -633,8 +760,8 @@ impl PortageConfig {
             .unwrap_or_default();
         let package_provided = collect_package_provided(&profiles);
         let sets = load_sets(
-            &opts.config_root,
-            &opts.root,
+            &config_root,
+            &effective_root,
             &eprefix,
             &eroot,
             &etc_portage,
@@ -644,8 +771,8 @@ impl PortageConfig {
         )?;
 
         Ok(Self {
-            config_root: opts.config_root.clone(),
-            root: opts.root.clone(),
+            config_root,
+            root: effective_root,
             eprefix,
             main_repo,
             repos,
@@ -738,23 +865,53 @@ pub fn load_sync_repos(
     opts: &LoadOptions,
 ) -> Result<(String, Vec<RepoConfig>, Vec<String>), StoreError> {
     let mut warnings = Vec::new();
-    let etc_portage = join_under(&opts.config_root, "etc/portage");
-    let make_globals = load_make_globals(
-        &opts.config_root,
+    let config_root = normalize_root_path(&opts.config_root);
+    let etc_portage = join_under(&config_root, "etc/portage");
+    let root_explicit =
+        !opts.root.as_os_str().is_empty() || opts.env_overrides.contains_key("ROOT");
+    let initial_root = if !opts.root.as_os_str().is_empty() {
+        normalize_root_path(&opts.root)
+    } else if let Some(raw) = opts.env_overrides.get("ROOT") {
+        normalize_root_path(Path::new(raw.trim()))
+    } else {
+        PathBuf::from("/")
+    };
+    let env_eprefix = resolve_eprefix(&opts.env_overrides, &BTreeMap::new());
+    let prelim_expand = build_builtin_expand_map(
+        &config_root,
+        &initial_root,
+        &env_eprefix,
+        &opts.env_overrides,
+    );
+    let (make_globals, _) = load_make_globals(
+        &config_root,
         Path::new("/usr/share/portage/config/make.globals"),
+        &prelim_expand,
     )
     .unwrap_or_default();
-    let make_conf =
-        load_make_conf(&opts.config_root, &etc_portage, &make_globals).unwrap_or_default();
-    let eprefix = {
-        let from_conf = resolve_eprefix(&opts.env_overrides, &make_conf);
-        if !from_conf.is_empty() {
-            from_conf
-        } else {
-            resolve_eprefix(&opts.env_overrides, &make_globals)
+    let mut conf_scope = prelim_expand;
+    conf_scope.extend(make_globals.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let make_conf = load_make_conf(&config_root, &etc_portage, &conf_scope).unwrap_or_default();
+    let effective_root = if root_explicit {
+        initial_root
+    } else {
+        match make_conf
+            .get("ROOT")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => normalize_root_path(Path::new(raw)),
+            None => initial_root,
         }
     };
-    let eroot = join_eroot(&opts.root, &eprefix);
+    let eprefix = resolve_eprefix_layered(&opts.env_overrides, &make_conf, &[], &make_globals);
+    let eroot = join_eroot(&effective_root, &eprefix);
+    let effective_opts = LoadOptions {
+        config_root,
+        root: effective_root,
+        repo_overrides: opts.repo_overrides.clone(),
+        env_overrides: opts.env_overrides.clone(),
+    };
     let rsync_extra = opts
         .env_overrides
         .get("PORTAGE_RSYNC_EXTRA_OPTS")
@@ -762,7 +919,7 @@ pub fn load_sync_repos(
         .or_else(|| make_globals.get("PORTAGE_RSYNC_EXTRA_OPTS"))
         .map(String::as_str);
     let loaded = load_repos_conf(
-        opts,
+        &effective_opts,
         &etc_portage,
         Path::new("/usr/share/portage/config/repos.conf"),
         &eprefix,
@@ -772,126 +929,6 @@ pub fn load_sync_repos(
         &mut warnings,
     )?;
     Ok((loaded.main_repo, loaded.repos, warnings))
-}
-
-/// Joins a root-relative path (without leading `/`) under `root`.
-pub(crate) fn join_under(root: &Path, rel: &str) -> PathBuf {
-    root.join(rel.trim_start_matches('/'))
-}
-
-fn resolve_eprefix(
-    env_overrides: &BTreeMap<String, String>,
-    vars: &BTreeMap<String, String>,
-) -> String {
-    let raw = env_overrides
-        .get("PORTAGE_OVERRIDE_EPREFIX")
-        .or_else(|| env_overrides.get("EPREFIX"))
-        .or_else(|| vars.get("EPREFIX"))
-        .map(String::as_str)
-        .unwrap_or("");
-    let trimmed = raw.trim().trim_matches('/');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("/{trimmed}")
-    }
-}
-
-fn join_eroot(root: &Path, eprefix: &str) -> PathBuf {
-    let trimmed = eprefix.trim().trim_matches('/');
-    if trimmed.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(trimmed)
-    }
-}
-
-/// Resolves a global Portage config entry under `<config_root>/<rel>`, falling
-/// back to `host_fallback` (`/usr/share/portage/config/...`) when absent —
-/// matching Portage's `LocationsManager.global_config_path`.
-pub(super) fn resolve_global_config(
-    config_root: &Path,
-    rel: &str,
-    host_fallback: &Path,
-) -> Option<PathBuf> {
-    let local = join_under(config_root, rel);
-    if local.exists() {
-        Some(local)
-    } else if host_fallback.exists() {
-        Some(host_fallback.to_path_buf())
-    } else {
-        None
-    }
-}
-
-fn load_make_globals(
-    config_root: &Path,
-    host_fallback: &Path,
-) -> Result<BTreeMap<String, String>, StoreError> {
-    match resolve_global_config(
-        config_root,
-        "usr/share/portage/config/make.globals",
-        host_fallback,
-    )
-    .filter(|p| p.is_file())
-    {
-        Some(p) => parse_shell_file(&p, &BTreeMap::new()),
-        None => Ok(BTreeMap::new()),
-    }
-}
-
-fn load_make_conf(
-    config_root: &Path,
-    etc_portage: &Path,
-    base: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, StoreError> {
-    let mut scope = base.clone();
-    let mut conf = BTreeMap::new();
-    for candidate in [
-        join_under(config_root, "etc/make.conf"),
-        etc_portage.join("make.conf"),
-    ] {
-        for file in walk_config_files(&candidate)? {
-            let parsed = parse_shell_file(&file, &scope)?;
-            for (k, v) in parsed {
-                scope.insert(k.clone(), v.clone());
-                conf.insert(k, v);
-            }
-        }
-    }
-    Ok(conf)
-}
-
-fn load_env_files(
-    env_dir: &Path,
-    base: &BTreeMap<String, String>,
-    profile_only_vars: &BTreeSet<String>,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, StoreError> {
-    let mut out = BTreeMap::new();
-    for file in walk_config_files(env_dir)? {
-        if let Ok(rel) = file.strip_prefix(env_dir) {
-            let key = rel.to_string_lossy().into_owned();
-            let mut vars = parse_shell_file(&file, base)?;
-            vars.retain(|k, _| !profile_only_vars.contains(k) && !is_env_blacklisted(k));
-            out.insert(key, vars);
-        }
-    }
-    Ok(out)
-}
-
-fn load_token_map(path: &Path, out: &mut BTreeMap<String, Vec<String>>) -> Result<(), StoreError> {
-    for line in grab_file(path, false)? {
-        let mut parts = line.split_whitespace();
-        if let Some(key) = parts.next() {
-            let entry = out.entry(key.to_owned()).or_default();
-            for val in parts {
-                if !entry.iter().any(|v| v == val) {
-                    entry.push(val.to_owned());
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

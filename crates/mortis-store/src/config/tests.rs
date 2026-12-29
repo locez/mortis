@@ -291,14 +291,16 @@ fn host_env_forwards_merge_vars_and_make_globals_falls_back() {
         "FEATURES=\"binpkg-docompress binpkg-dostrip\"\n",
     );
     let cfg_root = tmp.0.join("isolated");
-    let inherited = load_make_globals(&cfg_root, &fallback).unwrap();
+    let (inherited, is_local) = load_make_globals(&cfg_root, &fallback, &BTreeMap::new()).unwrap();
+    assert!(!is_local);
     assert_eq!(inherited["FEATURES"], "binpkg-docompress binpkg-dostrip");
 
     tmp.write(
         "isolated/usr/share/portage/config/make.globals",
         "FEATURES=\"custom-only\"\n",
     );
-    let local = load_make_globals(&cfg_root, &fallback).unwrap();
+    let (local, is_local) = load_make_globals(&cfg_root, &fallback, &BTreeMap::new()).unwrap();
+    assert!(is_local);
     assert_eq!(local["FEATURES"], "custom-only");
 }
 
@@ -848,7 +850,6 @@ fn eprefix_env_overrides_and_portage_repositories_unification() {
         repo_dir.display()
     );
     let env = BTreeMap::from([
-        ("EPREFIX", "/ignored-when-override-set"),
         ("PORTAGE_OVERRIDE_EPREFIX", "/opt/pfx/"),
         ("PORTAGE_REPOSITORIES", repos_ini.as_str()),
         ("PYTHON_TARGETS", "python3_13"),
@@ -902,12 +903,17 @@ fn eprefix_env_overrides_and_portage_repositories_unification() {
         Some(tmp.0.join("opt/pfx/var/cache/binhost/def").as_path())
     );
 
-    // Clearing override falls back to EPREFIX.
-    opts.env_overrides.remove("PORTAGE_OVERRIDE_EPREFIX");
+    // Explicit `EPREFIX` beats `PORTAGE_OVERRIDE_EPREFIX` (Portage 3.0.83 E2-05).
     opts.env_overrides.insert("EPREFIX".into(), "/alt".into());
     let cfg2 = PortageConfig::load(&opts).unwrap();
     assert_eq!(cfg2.eprefix, "/alt");
     assert_eq!(cfg2.eroot(), tmp.0.join("alt"));
+
+    // Explicit empty `EPREFIX=""` overrides `PORTAGE_OVERRIDE_EPREFIX` to unprefixed `/`.
+    opts.env_overrides.insert("EPREFIX".into(), String::new());
+    let cfg3 = PortageConfig::load(&opts).unwrap();
+    assert_eq!(cfg3.eprefix, "");
+    assert_eq!(cfg3.eroot(), tmp.0);
 }
 
 #[test]

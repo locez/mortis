@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use mortis_kernel::{Capabilities, Effect, Journal};
 use mortis_plan::{FetchManifest, FetchReport, ItemKind, ItemReport, Outcome, SignaturePolicy};
-use mortis_store::digest::{DigestPolicy, HashAlgo, has_strong_digest};
+use mortis_store::digest::{ChecksumFilter, DigestPolicy, HashAlgo, has_strong_digest};
 use mortis_store::gpkg::verify_gpkg;
 use mortis_store::lock::LockGuard;
 use mortis_store::signature::SignatureVerifier;
@@ -62,12 +62,16 @@ impl Default for EngineOptions {
 pub struct Engine<T> {
     transport: Arc<T>,
     options: EngineOptions,
+    resume_min_size: Option<u64>,
+    checksum_filter: Option<ChecksumFilter>,
 }
 
 /// Per-run state shared by item tasks.
 pub(crate) struct Shared<T> {
     pub(crate) transport: Arc<T>,
     pub(crate) options: EngineOptions,
+    pub(crate) resume_min_size: u64,
+    pub(crate) checksum_filter: ChecksumFilter,
     pub(crate) hosts: HostLimits,
     pub(crate) layouts: MirrorLayouts,
     events: Option<Arc<dyn EventSink>>,
@@ -80,6 +84,8 @@ impl<T> Shared<T> {
         Self {
             hosts: HostLimits::new(options.per_host),
             layouts: MirrorLayouts::default(),
+            resume_min_size: land::RESUME_MIN_SIZE,
+            checksum_filter: ChecksumFilter::default(),
             transport,
             options,
             events: None,
@@ -104,7 +110,23 @@ impl<T: Transport + 'static> Engine<T> {
         Self {
             transport: Arc::new(transport),
             options,
+            resume_min_size: None,
+            checksum_filter: None,
         }
+    }
+
+    /// Overrides `PORTAGE_FETCH_RESUME_MIN_SIZE` (bytes) for partial distfile
+    /// resumption instead of reading only the process environment.
+    pub fn with_resume_min_size(mut self, bytes: u64) -> Self {
+        self.resume_min_size = Some(bytes);
+        self
+    }
+
+    /// Overrides `PORTAGE_CHECKSUM_FILTER` instead of reading only the process
+    /// environment (retaining the [`DigestPolicy::StrongRequired`] floor).
+    pub fn with_checksum_filter(mut self, filter: ChecksumFilter) -> Self {
+        self.checksum_filter = Some(filter);
+        self
     }
 
     /// Runs the manifest. Optional capabilities read from `caps`:
@@ -119,9 +141,18 @@ impl<T: Transport + 'static> Engine<T> {
         caps: &Capabilities,
     ) -> Result<FetchReport, FetchPlanError> {
         let effects = effect::plan(manifest, &self.options.allowed_pkgdirs)?.into_effects();
+        let resume_min_size = self
+            .resume_min_size
+            .unwrap_or_else(land::resume_min_size_from_env);
+        let checksum_filter = self
+            .checksum_filter
+            .clone()
+            .unwrap_or_else(checksum_filter_from_env);
         let shared = Arc::new(Shared {
             transport: Arc::clone(&self.transport),
             options: self.options.clone(),
+            resume_min_size,
+            checksum_filter,
             hosts: HostLimits::new(self.options.per_host),
             layouts: MirrorLayouts::default(),
             events: caps.optional::<Arc<dyn EventSink>>().cloned(),
@@ -267,16 +298,25 @@ async fn blocking<R: Send + 'static>(
         .map_err(io::Error::other)?
 }
 
-async fn inspect(effect: &FetchEffect, mutate: bool) -> io::Result<Local> {
+fn checksum_filter_from_env() -> ChecksumFilter {
+    std::env::var_os("PORTAGE_CHECKSUM_FILTER")
+        .and_then(|v| v.into_string().ok())
+        .map(|s| ChecksumFilter::parse(&s))
+        .unwrap_or_default()
+}
+
+async fn inspect<T>(shared: &Shared<T>, effect: &FetchEffect, mutate: bool) -> io::Result<Local> {
     let effect = effect.clone();
-    blocking(move || land::inspect(&effect, mutate)).await
+    let resume_min = shared.resume_min_size;
+    let filter = shared.checksum_filter.clone();
+    blocking(move || land::inspect(&effect, mutate, resume_min, &filter)).await
 }
 
 async fn dry_run<T: Transport + 'static>(
     shared: &Arc<Shared<T>>,
     effect: &FetchEffect,
 ) -> io::Result<Verdict> {
-    let (resume, corrupt) = match inspect(effect, false).await? {
+    let (resume, corrupt) = match inspect(shared, effect, false).await? {
         Local::Present { file, .. } => {
             return match check_signature(shared, effect, &file).await {
                 Ok(()) => Ok((Outcome::Present, None, None)),
@@ -371,7 +411,7 @@ async fn fetch_locked<T: Transport + 'static>(
     effect: &FetchEffect,
     meter: &Arc<Meter>,
 ) -> io::Result<Verdict> {
-    let (resume, corrupt) = match inspect(effect, true).await? {
+    let (resume, corrupt) = match inspect(shared, effect, true).await? {
         Local::Present { file, id } => {
             if let Err(reason) = check_signature(shared, effect, &file).await {
                 return Ok((Outcome::Invalid, None, Some(reason)));

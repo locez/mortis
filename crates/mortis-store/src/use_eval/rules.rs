@@ -91,7 +91,7 @@ struct IndexedRule<T> {
 /// O(1)-lookup rule table partitioned by exact `Cpn` vs wildcard patterns,
 /// returning matches in original file/cascade sequence order.
 #[derive(Debug, Clone)]
-pub(super) struct RuleTable<T> {
+pub(crate) struct RuleTable<T> {
     by_cpn: HashMap<Cpn, Vec<IndexedRule<T>>>,
     wildcards: Vec<IndexedRule<T>>,
     next_seq: usize,
@@ -112,7 +112,7 @@ impl<T> RuleTable<T> {
         self.by_cpn.is_empty() && self.wildcards.is_empty()
     }
 
-    pub(super) fn push(&mut self, pattern: PackagePattern, value: T) {
+    pub(crate) fn push(&mut self, pattern: PackagePattern, value: T) {
         let seq = self.next_seq;
         self.next_seq += 1;
         let rule = IndexedRule {
@@ -128,16 +128,25 @@ impl<T> RuleTable<T> {
     }
 
     pub(super) fn matches<'a>(&'a self, pkg: &PkgMeta<'_>) -> Vec<&'a T> {
+        self.matches_cpv(pkg.cpv, Some(pkg.slot), pkg.repo)
+    }
+
+    pub(crate) fn matches_cpv<'a>(
+        &'a self,
+        cpv: &mortis_pms::Cpv,
+        slot: Option<&mortis_pms::Slot>,
+        repo: Option<&str>,
+    ) -> Vec<&'a T> {
         let mut hits: Vec<&'a IndexedRule<T>> = Vec::new();
-        if let Some(list) = self.by_cpn.get(&pkg.cpv.cpn()) {
+        if let Some(list) = self.by_cpn.get(&cpv.cpn()) {
             for r in list {
-                if r.pattern.matches_pkg(pkg.cpv, Some(pkg.slot), pkg.repo) {
+                if r.pattern.matches_pkg(cpv, slot, repo) {
                     hits.push(r);
                 }
             }
         }
         for r in &self.wildcards {
-            if r.pattern.matches_pkg(pkg.cpv, Some(pkg.slot), pkg.repo) {
+            if r.pattern.matches_pkg(cpv, slot, repo) {
                 hits.push(r);
             }
         }
@@ -153,7 +162,7 @@ impl<T> RuleTable<T> {
         while !hits.is_empty() {
             let mut best_idx = 0usize;
             for idx in 1..hits.len() {
-                if is_more_specific(hits[idx], hits[best_idx], &pkg.cpv.version) {
+                if is_more_specific(hits[idx], hits[best_idx], &cpv.version) {
                     best_idx = idx;
                 }
             }
@@ -574,7 +583,7 @@ pub(super) fn apply_use_tokens(
     }
 }
 
-pub(super) fn apply_simple_incremental<'a>(
+pub(crate) fn apply_simple_incremental<'a>(
     set: &mut BTreeSet<String>,
     tokens: impl Iterator<Item = &'a str>,
 ) {

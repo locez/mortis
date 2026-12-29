@@ -1,6 +1,8 @@
 //! HTTP proxy configuration (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`)
 //! and HTTP/1.1 `CONNECT` tunnel negotiation.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -45,61 +47,142 @@ impl fmt::Debug for ProxyEndpoint {
     }
 }
 
-/// Snapshot of standard proxy environment variables.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ProxyConfig {
-    pub(crate) http: Option<String>,
-    pub(crate) https: Option<String>,
-    pub(crate) all: Option<String>,
-    pub(crate) no_proxy: Option<String>,
+/// Tri-state proxy variable slot distinguishing unset (fall through to next
+/// source / `ALL_PROXY`), explicitly disabled (`""`, stop lookup and connect
+/// direct), configured URL, and invalid non-UTF-8 value (stop lookup and fail
+/// closed rather than silently falling through to uppercase / `make.conf`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum ProxySlot {
+    #[default]
+    Unset,
+    Disabled,
+    Url(String),
+    Invalid,
+}
+
+impl ProxySlot {
+    fn from_os(val: OsString, lossy_non_utf8: bool) -> Self {
+        if val.is_empty() {
+            return Self::Disabled;
+        }
+        match val.into_string() {
+            Ok(s) => Self::from_str_val(&s),
+            Err(raw) => {
+                if lossy_non_utf8 {
+                    Self::from_str_val(&raw.to_string_lossy())
+                } else {
+                    Self::Invalid
+                }
+            }
+        }
+    }
+
+    fn from_str_val(val: &str) -> Self {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            Self::Disabled
+        } else {
+            Self::Url(trimmed.to_owned())
+        }
+    }
+}
+
+/// Snapshot of standard proxy variables (`http_proxy`, `https_proxy`,
+/// `all_proxy`, `no_proxy` and uppercase variants) from process environment
+/// and/or Portage `make.conf`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyConfig {
+    http: ProxySlot,
+    https: ProxySlot,
+    all: ProxySlot,
+    no_proxy: ProxySlot,
 }
 
 impl ProxyConfig {
     /// Reads `http_proxy`/`HTTP_PROXY`, `https_proxy`/`HTTPS_PROXY`,
     /// `all_proxy`/`ALL_PROXY`, and `no_proxy`/`NO_PROXY` from the process
-    /// environment (lowercase takes precedence over uppercase).
-    pub(crate) fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+    /// environment using `std::env::var_os` (lowercase takes precedence over
+    /// uppercase; explicit empty lowercase disables proxying and suppresses
+    /// uppercase and `ALL_PROXY` fallbacks).
+    pub fn from_env() -> Self {
+        Self::from_os_lookup(|k| std::env::var_os(k))
     }
 
-    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let pick = |names: &[&str]| {
-            names.iter().find_map(|name| {
-                lookup(name)
-                    .map(|v| v.trim().to_owned())
-                    .filter(|v| !v.is_empty())
-            })
+    /// Reads proxy settings with process environment taking precedence over
+    /// Portage `make.conf` (`env lower -> env upper -> make.conf lower ->
+    /// make.conf upper`). Explicit empty values terminate lookup and suppress
+    /// lower-precedence sources and `ALL_PROXY` fallbacks.
+    pub fn from_env_and_make_conf(make_conf: &BTreeMap<String, String>) -> Self {
+        Self::from_env_and_make_conf_with(|k| std::env::var_os(k), make_conf)
+    }
+
+    pub(crate) fn from_env_and_make_conf_with(
+        env_lookup: impl Fn(&str) -> Option<OsString>,
+        make_conf: &BTreeMap<String, String>,
+    ) -> Self {
+        let pick = |names: &[&str], lossy: bool| -> ProxySlot {
+            for &name in names {
+                if let Some(v) = env_lookup(name) {
+                    return ProxySlot::from_os(v, lossy);
+                }
+            }
+            for &name in names {
+                if let Some(v) = make_conf.get(name) {
+                    return ProxySlot::from_str_val(v);
+                }
+            }
+            ProxySlot::Unset
         };
         Self {
-            http: pick(&["http_proxy", "HTTP_PROXY"]),
-            https: pick(&["https_proxy", "HTTPS_PROXY"]),
-            all: pick(&["all_proxy", "ALL_PROXY"]),
-            no_proxy: pick(&["no_proxy", "NO_PROXY"]),
+            http: pick(&["http_proxy", "HTTP_PROXY"], false),
+            https: pick(&["https_proxy", "HTTPS_PROXY"], false),
+            all: pick(&["all_proxy", "ALL_PROXY"], false),
+            no_proxy: pick(&["no_proxy", "NO_PROXY"], true),
         }
     }
 
+    pub(crate) fn from_os_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        Self::from_env_and_make_conf_with(lookup, &BTreeMap::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self::from_os_lookup(|k| lookup(k).map(OsString::from))
+    }
+
     /// Selects and parses the proxy to use for `(target_https, target_host,
-    /// target_port)`, honoring `NO_PROXY`.
+    /// target_port)`, honoring `NO_PROXY` and explicit empty-override
+    /// disabling (`Disabled` suppresses `ALL_PROXY` fallback).
     pub(crate) fn resolve(
         &self,
         target_https: bool,
         target_host: &str,
         target_port: u16,
     ) -> Result<Option<ProxyEndpoint>, TransportError> {
-        if let Some(no_proxy) = &self.no_proxy
+        if let ProxySlot::Url(no_proxy) = &self.no_proxy
             && no_proxy_matches(no_proxy, target_host, target_port)
         {
             return Ok(None);
         }
-        let raw = if target_https {
-            self.https.as_deref().or(self.all.as_deref())
+        let primary = if target_https {
+            &self.https
         } else {
-            self.http.as_deref().or(self.all.as_deref())
+            &self.http
         };
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        parse_proxy_url(raw).map(Some)
+        match primary {
+            ProxySlot::Disabled => Ok(None),
+            ProxySlot::Url(raw) => parse_proxy_url(raw).map(Some),
+            ProxySlot::Invalid => Err(TransportError::Unsupported(
+                "proxy environment variable contains invalid UTF-8".into(),
+            )),
+            ProxySlot::Unset => match &self.all {
+                ProxySlot::Url(raw) => parse_proxy_url(raw).map(Some),
+                ProxySlot::Invalid => Err(TransportError::Unsupported(
+                    "ALL_PROXY environment variable contains invalid UTF-8".into(),
+                )),
+                ProxySlot::Unset | ProxySlot::Disabled => Ok(None),
+            },
+        }
     }
 }
 
@@ -179,7 +262,9 @@ pub(crate) fn no_proxy_matches(list: &str, target_host: &str, target_port: u16) 
             }
             continue;
         }
-        let (pattern_host, pattern_port) = split_host_port(entry);
+        let Some((pattern_host, pattern_port)) = split_host_port(entry) else {
+            continue;
+        };
         if let Some(p) = pattern_port
             && p != target_port
         {
@@ -219,22 +304,28 @@ fn normalize_host(host: &str) -> &str {
         .trim_end_matches('.')
 }
 
-fn split_host_port(entry: &str) -> (&str, Option<u16>) {
+fn split_host_port(entry: &str) -> Option<(&str, Option<u16>)> {
     if let Some(rest) = entry.strip_prefix('[') {
-        if let Some((host, after)) = rest.split_once(']') {
-            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            return (host, port);
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
         }
-        return (entry, None);
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if entry.contains(']') {
+        return None;
     }
     // Bare IPv6 address (contains multiple colons) has no port suffix.
-    if entry.bytes().filter(|&b| b == b':').count() == 1
-        && let Some((host, port_str)) = entry.split_once(':')
-        && let Ok(port) = port_str.parse::<u16>()
-    {
-        return (host, Some(port));
+    if entry.bytes().filter(|&b| b == b':').count() == 1 {
+        let (host, port_str) = entry.split_once(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
     }
-    (entry, None)
+    Some((entry, None))
 }
 
 fn cidr_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
@@ -472,5 +563,128 @@ mod tests {
         assert!(err407.to_string().contains("407"));
         let err403 = parse_connect_response(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap_err();
         assert!(err403.to_string().contains("403"));
+    }
+
+    #[test]
+    fn e2_08_e2_03_e1_01_proxy_empty_override_make_conf_and_non_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        // 1. Explicit empty lowercase `http_proxy=""` suppresses `HTTP_PROXY`,
+        //    `make.conf`, AND `ALL_PROXY` fallbacks (`E2-08`).
+        let make_conf = BTreeMap::from([
+            ("http_proxy".into(), "http://conf-http:8080".into()),
+            ("https_proxy".into(), "http://conf-https:8443".into()),
+            ("all_proxy".into(), "http://conf-all:9000".into()),
+            ("no_proxy".into(), "conf-bypass.example".into()),
+        ]);
+        let env = HashMap::from([
+            ("HTTP_PROXY", OsString::from("http://upper-http:8080")),
+            ("http_proxy", OsString::from("")),
+            ("HTTPS_PROXY", OsString::from("http://upper-https:8443")),
+            ("https_proxy", OsString::from("   ")),
+            ("ALL_PROXY", OsString::from("http://env-all:9999")),
+            ("NO_PROXY", OsString::from("127.0.0.1")),
+            ("no_proxy", OsString::from("")),
+        ]);
+        let cfg = ProxyConfig::from_env_and_make_conf_with(|k| env.get(k).cloned(), &make_conf);
+        assert!(cfg.resolve(false, "example.org", 80).unwrap().is_none());
+        assert!(cfg.resolve(true, "example.org", 443).unwrap().is_none());
+        // `no_proxy=""` cleared `NO_PROXY` and `make.conf` `no_proxy`.
+        assert_eq!(cfg.no_proxy, ProxySlot::Disabled);
+
+        // 2. When env is unset, `make.conf` proxies apply (`E2-03`), and explicit
+        //    empty `https_proxy=""` in `make.conf` suppresses `all_proxy` for HTTPS
+        //    while unset `http_proxy` still uses `all_proxy`.
+        let conf_only = ProxyConfig::from_env_and_make_conf_with(|_| None, &make_conf);
+        let p_http = conf_only
+            .resolve(false, "example.org", 80)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p_http.host, "conf-http");
+        assert_eq!(p_http.port, 8080);
+        assert!(
+            conf_only
+                .resolve(false, "conf-bypass.example", 80)
+                .unwrap()
+                .is_none()
+        );
+
+        let conf_mixed = BTreeMap::from([
+            ("https_proxy".into(), String::new()),
+            ("all_proxy".into(), "http://conf-all:9000".into()),
+        ]);
+        let mixed = ProxyConfig::from_env_and_make_conf_with(|_| None, &conf_mixed);
+        assert_eq!(
+            mixed
+                .resolve(false, "example.org", 80)
+                .unwrap()
+                .unwrap()
+                .host,
+            "conf-all"
+        );
+        assert!(mixed.resolve(true, "example.org", 443).unwrap().is_none());
+
+        // 3. Process env uppercase `HTTP_PROXY` beats `make.conf` lowercase `http_proxy`.
+        let env_upper = HashMap::from([("HTTP_PROXY", OsString::from("http://env-upper:3128"))]);
+        let upper_wins =
+            ProxyConfig::from_env_and_make_conf_with(|k| env_upper.get(k).cloned(), &make_conf);
+        assert_eq!(
+            upper_wins
+                .resolve(false, "example.org", 80)
+                .unwrap()
+                .unwrap()
+                .host,
+            "env-upper"
+        );
+
+        // 4. Non-UTF-8 `http_proxy` terminates lookup and fails closed instead of
+        //    silently falling through to `HTTP_PROXY` or `ALL_PROXY` (`E1-01`).
+        let bad_env = HashMap::from([
+            (
+                "http_proxy",
+                OsString::from_vec(b"http://\xff\xfe:8080".to_vec()),
+            ),
+            ("HTTP_PROXY", OsString::from("http://upper:8080")),
+            ("ALL_PROXY", OsString::from("http://all:8080")),
+        ]);
+        let bad_cfg = ProxyConfig::from_os_lookup(|k| bad_env.get(k).cloned());
+        let err = bad_cfg.resolve(false, "example.org", 80).unwrap_err();
+        assert!(
+            matches!(err, TransportError::Unsupported(_)),
+            "expected Unsupported for non-UTF-8 http_proxy, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn e2_14_malformed_bracketed_ipv6_and_port_entries_do_not_bypass_proxy() {
+        for bad in [
+            "[::1]:badport",
+            "[::1]:99999",
+            "[::1]:",
+            "[::1]extra",
+            "[::1",
+            "[]:8080",
+            "example.com:badport",
+            "example.com:99999",
+            "example.com:",
+        ] {
+            assert!(
+                !no_proxy_matches(bad, "::1", 443),
+                "malformed NO_PROXY entry {bad:?} must NOT bypass ::1"
+            );
+            assert!(
+                !no_proxy_matches(bad, "example.com", 443),
+                "malformed NO_PROXY entry {bad:?} must NOT bypass example.com"
+            );
+        }
+        assert!(no_proxy_matches("[::1]", "::1", 443));
+        assert!(no_proxy_matches("[::1]:8443", "::1", 8443));
+        assert!(!no_proxy_matches("[::1]:8443", "::1", 443));
+        // Valid sibling entry after malformed entry still works.
+        assert!(no_proxy_matches(
+            "[::1]:badport,example.com",
+            "example.com",
+            443
+        ));
     }
 }

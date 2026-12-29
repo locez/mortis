@@ -123,6 +123,93 @@ pub enum DigestPolicy {
     AllowLegacyWeak,
 }
 
+/// Parsed `PORTAGE_CHECKSUM_FILTER` selector (`portage/checksum.py::_hash_filter`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChecksumFilter {
+    tokens_rev: Vec<String>,
+}
+
+impl ChecksumFilter {
+    /// Parses a `PORTAGE_CHECKSUM_FILTER` token string (e.g. `"* -sha512"`,
+    /// `"-* blake2b sha256"`). Empty input or a list ending in `"*"` is
+    /// transparent (accepts all algorithms).
+    pub fn parse(raw: &str) -> Self {
+        let mut tokens: Vec<String> = raw
+            .split_whitespace()
+            .map(|t| t.to_ascii_uppercase())
+            .collect();
+        if tokens.last().is_some_and(|t| t == "*") {
+            tokens.clear();
+        }
+        tokens.reverse();
+        Self { tokens_rev: tokens }
+    }
+
+    /// Returns `true` when this filter accepts every algorithm unchanged.
+    pub fn is_transparent(&self) -> bool {
+        self.tokens_rev.is_empty()
+    }
+
+    /// Returns `true` when `algo` passes the filter tokens.
+    pub fn allows(&self, algo: HashAlgo) -> bool {
+        if self.tokens_rev.is_empty() {
+            return true;
+        }
+        let name = algo.portage_name();
+        for tok in &self.tokens_rev {
+            if tok == "*" || tok == name {
+                return true;
+            }
+            if let Some(neg) = tok.strip_prefix('-')
+                && (neg == "*" || neg == name)
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Filters `expected` digests per Portage `_apply_hash_filter`:
+    /// - preserves at least one supported digest whenever `expected` has any,
+    /// - enforces the [`DigestPolicy::StrongRequired`] floor by preserving the
+    ///   strongest available strong digest whenever `expected` contains a
+    ///   strong digest (so `PORTAGE_CHECKSUM_FILTER="-* md5"` can never weaken
+    ///   verification below a strong digest).
+    pub fn apply(&self, expected: &Digests, policy: DigestPolicy) -> Digests {
+        if self.is_transparent() {
+            return expected.clone();
+        }
+        let supported: Vec<HashAlgo> = HashAlgo::ALL
+            .into_iter()
+            .filter(|a| expected.contains_key(a.portage_name()))
+            .collect();
+        if supported.is_empty() {
+            return expected.clone();
+        }
+        let mut kept: Vec<HashAlgo> = supported
+            .iter()
+            .copied()
+            .filter(|&a| self.allows(a))
+            .collect();
+        if policy == DigestPolicy::StrongRequired
+            && !kept.iter().any(|a| a.is_strong())
+            && let Some(&strongest) = supported.iter().find(|a| a.is_strong())
+        {
+            kept.push(strongest);
+        }
+        if kept.is_empty() {
+            kept.push(supported[0]);
+        }
+        kept.into_iter()
+            .map(|a| {
+                let name = a.portage_name().to_owned();
+                let val = expected[&name].clone();
+                (name, val)
+            })
+            .collect()
+    }
+}
+
 /// Returns `true` when `digests` contains at least one strong digest algorithm
 /// (`BLAKE2B`, `SHA512`, or `SHA256`).
 pub fn has_strong_digest(digests: &Digests) -> bool {
@@ -149,6 +236,21 @@ impl MultiHasher {
             .map(|algo| (algo, State::new(algo)))
             .collect();
         Self { states, size: 0 }
+    }
+
+    /// Hasher for `expected` after applying `filter` under `policy`
+    /// (`PORTAGE_CHECKSUM_FILTER`), preserving the [`DigestPolicy::StrongRequired`]
+    /// floor.
+    pub fn for_digests_filtered(
+        expected: &Digests,
+        filter: &ChecksumFilter,
+        policy: DigestPolicy,
+    ) -> Self {
+        if filter.is_transparent() {
+            return Self::for_digests(expected);
+        }
+        let filtered = filter.apply(expected, policy);
+        Self::for_digests(&filtered)
     }
 
     /// Feeds bytes.

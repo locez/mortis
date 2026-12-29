@@ -14,11 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{
-    HttpReply, MockServer, MockVerifier, TempDir, binpkg, build_gpkg, dist, fast_opts, manifest,
-    run_async,
+    HttpReply, MockServer, MockVerifier, TempDir, binpkg, build_gpkg, direct_engine, dist,
+    fast_opts, manifest, run_async,
 };
-use mortis_fetch::http::HttpTransport;
-use mortis_fetch::{Engine, FetchPlanError};
+use mortis_fetch::FetchPlanError;
 use mortis_kernel::Capabilities;
 use mortis_plan::{FetchManifest, Outcome, Restrict, SCHEMA_VERSION, Settings, SignaturePolicy};
 use mortis_store::StoreError;
@@ -47,7 +46,7 @@ fn s01_rejects_traversal_absolute_and_dot_paths_before_any_fs_write() {
         let writable_outside = dir.path().join("outside-pwn");
         let writable_outside_str = writable_outside.to_string_lossy().into_owned();
 
-        let engine = Engine::new(HttpTransport::new(), fast_opts());
+        let engine = direct_engine(fast_opts());
 
         for bad_dist in [
             "/etc/cron.d/pwn",
@@ -161,7 +160,7 @@ fn s01_rejects_symlink_directory_escape_under_pkgdir() {
                 SignaturePolicy::Ignore,
             )],
         );
-        let report = Engine::new(HttpTransport::new(), fast_opts())
+        let report = direct_engine(fast_opts())
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -268,7 +267,7 @@ fn s02_rejects_dangling_and_live_symlinks_in_distdir_and_pkgdir() {
         // Both dry-run and real run must fail closed on symlinks.
         let mut dry = fast_opts();
         dry.dry_run = true;
-        let dry_report = Engine::new(HttpTransport::new(), dry)
+        let dry_report = direct_engine(dry)
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -284,7 +283,7 @@ fn s02_rejects_dangling_and_live_symlinks_in_distdir_and_pkgdir() {
             }
         }
 
-        let report = Engine::new(HttpTransport::new(), fast_opts())
+        let report = direct_engine(fast_opts())
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -387,7 +386,7 @@ fn s02_rejects_fifos_in_distdir_and_pkgdir_without_blocking() {
 
         let report = tokio::time::timeout(
             Duration::from_secs(5),
-            Engine::new(HttpTransport::new(), fast_opts()).run(&m, &Capabilities::default()),
+            direct_engine(fast_opts()).run(&m, &Capabilities::default()),
         )
         .await
         .expect("FIFO handling must never block")
@@ -463,10 +462,7 @@ fn s05_signature_required_fails_closed_for_non_gpkg_before_fs_or_network() {
         for dry_run in [true, false] {
             let mut opts = fast_opts();
             opts.dry_run = dry_run;
-            let report = Engine::new(HttpTransport::new(), opts)
-                .run(&m, &caps)
-                .await
-                .unwrap();
+            let report = direct_engine(opts).run(&m, &caps).await.unwrap();
             for item in &report.items {
                 assert_eq!(
                     item.outcome,
@@ -541,10 +537,7 @@ fn s05_detects_temp_file_swap_between_signature_verify_and_land() {
             )],
         );
 
-        let report = Engine::new(HttpTransport::new(), fast_opts())
-            .run(&m, &caps)
-            .await
-            .unwrap();
+        let report = direct_engine(fast_opts()).run(&m, &caps).await.unwrap();
         assert!(
             verifier.swapped.load(Ordering::SeqCst),
             "verifier hook must have run and swapped the temp file on disk"
@@ -584,7 +577,7 @@ fn s01_binpkg_base_dir_requires_allowed_pkgdirs_and_enforces_containment() {
         let m_untrusted = manifest(&dir, vec![], vec![], vec![untrusted_bp]);
 
         // Empty allowed_pkgdirs (e.g. untrusted `--plan` JSON) MUST fail closed before I/O.
-        let err = Engine::new(HttpTransport::new(), fast_opts())
+        let err = direct_engine(fast_opts())
             .run(&m_untrusted, &Capabilities::default())
             .await
             .unwrap_err();
@@ -593,7 +586,7 @@ fn s01_binpkg_base_dir_requires_allowed_pkgdirs_and_enforces_containment() {
         // Non-matching allowed_pkgdirs MUST also fail closed.
         let mut opts = fast_opts();
         opts.allowed_pkgdirs = vec![trusted_cache.clone()];
-        let err2 = Engine::new(HttpTransport::new(), opts.clone())
+        let err2 = direct_engine(opts.clone())
             .run(&m_untrusted, &Capabilities::default())
             .await
             .unwrap_err();
@@ -614,7 +607,7 @@ fn s01_binpkg_base_dir_requires_allowed_pkgdirs_and_enforces_containment() {
         );
         trusted_bp.base_dir = Some(trusted_cache.clone());
         let m_trusted = manifest(&dir, vec![], vec![], vec![trusted_bp]);
-        let report = Engine::new(HttpTransport::new(), opts.clone())
+        let report = direct_engine(opts.clone())
             .run(&m_trusted, &Capabilities::default())
             .await
             .unwrap();
@@ -639,7 +632,7 @@ fn s01_binpkg_base_dir_requires_allowed_pkgdirs_and_enforces_containment() {
         );
         esc_bp.base_dir = Some(trusted_cache);
         let m_esc = manifest(&dir, vec![], vec![], vec![esc_bp]);
-        let rep_esc = Engine::new(HttpTransport::new(), opts)
+        let rep_esc = direct_engine(opts)
             .run(&m_esc, &Capabilities::default())
             .await
             .unwrap();
@@ -678,7 +671,7 @@ fn s10_distfiles_require_strong_digest_while_legacy_binpkgs_allow_sha1() {
             ],
             vec![],
         );
-        let engine = Engine::new(HttpTransport::new(), fast_opts());
+        let engine = direct_engine(fast_opts());
         let r_dist = engine.run(&m_dist, &Capabilities::default()).await.unwrap();
         for item in &r_dist.items {
             assert_eq!(item.outcome, Outcome::Failed, "{item:?}");

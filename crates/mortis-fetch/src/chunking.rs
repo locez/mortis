@@ -128,11 +128,22 @@ pub(crate) async fn download<T: Transport + 'static>(
             }
         }
         meter.finish(&effect.name, shared.sink());
-        let (path, digests, policy) =
-            (temp.clone(), effect.digests.clone(), effect.digest_policy());
+        let (path, digests, policy, filter) = (
+            temp.clone(),
+            effect.digests.clone(),
+            effect.digest_policy(),
+            shared.checksum_filter.clone(),
+        );
         let verified = tokio::task::spawn_blocking(move || {
-            verify_open_file(&mut master_file, &path, Some(size), &digests, policy)
-                .map(|()| master_file)
+            verify_open_file(
+                &mut master_file,
+                &path,
+                Some(size),
+                &digests,
+                policy,
+                &filter,
+            )
+            .map(|()| master_file)
         })
         .await
         .map_err(io::Error::other)?;

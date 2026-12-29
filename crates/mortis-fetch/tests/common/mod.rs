@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mortis_fetch::{EngineOptions, Event, EventSink};
+use mortis_fetch::http::HttpTransport;
+use mortis_fetch::{Engine, EngineOptions, Event, EventSink, ProxyConfig};
 use mortis_plan::{
     Binpkg, Digests, Distfile, FetchManifest, Restrict, SCHEMA_VERSION, Settings, SignaturePolicy,
 };
 use mortis_store::StoreError;
-use mortis_store::digest::HashAlgo;
+use mortis_store::config::DEFAULT_FETCH_RESUME_MIN_SIZE;
+use mortis_store::digest::{ChecksumFilter, HashAlgo};
 use mortis_store::signature::SignatureVerifier;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -359,6 +361,17 @@ pub(crate) fn fast_opts() -> EngineOptions {
         dry_run: false,
         allowed_pkgdirs: Vec::new(),
     }
+}
+
+/// Hermetic local-server engine immune to ambient `http_proxy` /
+/// `PORTAGE_FETCH_RESUME_MIN_SIZE` / `PORTAGE_CHECKSUM_FILTER` env vars.
+pub(crate) fn direct_engine(opts: EngineOptions) -> Engine<HttpTransport> {
+    Engine::new(
+        HttpTransport::new().with_proxy(ProxyConfig::default()),
+        opts,
+    )
+    .with_resume_min_size(DEFAULT_FETCH_RESUME_MIN_SIZE)
+    .with_checksum_filter(ChecksumFilter::default())
 }
 
 pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {

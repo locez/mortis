@@ -12,13 +12,27 @@ use super::parse::{merge_ini, parse_kv_file, read_lossy, split_quoted_tokens, wa
 use super::profile::stack_incremental;
 use super::{BinrepoConfig, LoadOptions, RepoConfig, join_under, resolve_global_config};
 
-fn with_trailing_slash(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if s.ends_with('/') {
-        s.into_owned()
-    } else {
-        format!("{s}/")
+pub(super) fn with_trailing_slash(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_owned();
     }
+    let mut out = String::with_capacity(trimmed.len() + 1);
+    let mut prev_slash = false;
+    for ch in trimmed.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out.push('/');
+    out
 }
 
 const MAX_INTERP_DEPTH: usize = 10;
@@ -141,11 +155,7 @@ pub(super) fn load_repos_conf(
     warnings: &mut Vec<String>,
 ) -> Result<LoadedRepos, StoreError> {
     let mut ini = BTreeMap::new();
-    if let Some(env_repos) = opts
-        .env_overrides
-        .get("PORTAGE_REPOSITORIES")
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(env_repos) = opts.env_overrides.get("PORTAGE_REPOSITORIES") {
         merge_ini(env_repos, &mut ini);
     } else {
         let mut user_ini = BTreeMap::new();

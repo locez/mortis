@@ -19,10 +19,12 @@ mod land;
 mod limiter;
 mod mirrors;
 mod proxy;
+mod tls;
 pub mod transport;
 
 pub use download::MAX_UNBOUNDED_DOWNLOAD_BYTES;
 pub use effect::FetchPlanError;
 pub use engine::{Engine, EngineOptions};
 pub use events::{Event, EventSink};
+pub use proxy::ProxyConfig;
 pub use transport::{Body, ByteRange, ContentRange, Request, Response, Transport, TransportError};

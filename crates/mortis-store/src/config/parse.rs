@@ -90,6 +90,10 @@ pub(crate) fn is_env_blacklisted(key: &str) -> bool {
 }
 
 fn is_non_portage_host_env(key: &str) -> bool {
+    // Respect explicit user parallelism cap for Rust/Cargo builds (`E2-10`).
+    if key == "CARGO_BUILD_JOBS" {
+        return false;
+    }
     const EXACT: &[&str] = &[
         "ALL_PROXY",
         "CI",

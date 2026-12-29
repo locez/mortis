@@ -7,9 +7,9 @@ mod common;
 use std::fs;
 use std::sync::Arc;
 
-use common::{HttpReply, MockServer, TempDir, dist, fast_opts, manifest, pattern, run_async};
-use mortis_fetch::Engine;
-use mortis_fetch::http::HttpTransport;
+use common::{
+    HttpReply, MockServer, TempDir, direct_engine, dist, fast_opts, manifest, pattern, run_async,
+};
 use mortis_kernel::Capabilities;
 use mortis_plan::{Outcome, Restrict};
 
@@ -41,7 +41,7 @@ fn bad_hash_failover_promotes_primaryuri_and_never_leaves_corrupt_final() {
             )],
             vec![],
         );
-        let engine = Engine::new(HttpTransport::new(), fast_opts());
+        let engine = direct_engine(fast_opts());
         let report = engine.run(&m, &Capabilities::default()).await.unwrap();
         assert_eq!(report.items[0].outcome, Outcome::Fetched);
         assert_eq!(
@@ -116,7 +116,7 @@ fn mid_transfer_kill_leaves_no_corrupt_final_and_resumes_with_range() {
         );
         let mut no_retry = fast_opts();
         no_retry.retries = 0;
-        let r1 = Engine::new(HttpTransport::new(), no_retry)
+        let r1 = direct_engine(no_retry)
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -130,7 +130,7 @@ fn mid_transfer_kill_leaves_no_corrupt_final_and_resumes_with_range() {
         );
 
         // Next run resumes the partial .__download__ via Range and lands cleanly.
-        let r2 = Engine::new(HttpTransport::new(), fast_opts())
+        let r2 = direct_engine(fast_opts())
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -167,7 +167,7 @@ fn resume_handles_200_instead_of_206_and_416_fallback() {
             )],
             vec![],
         );
-        let r = Engine::new(HttpTransport::new(), fast_opts())
+        let r = direct_engine(fast_opts())
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -203,7 +203,7 @@ fn resume_handles_200_instead_of_206_and_416_fallback() {
         );
         let mut opts = fast_opts();
         opts.retries = 0;
-        let r2 = Engine::new(HttpTransport::new(), opts)
+        let r2 = direct_engine(opts)
             .run(&m2, &Capabilities::default())
             .await
             .unwrap();
@@ -243,7 +243,7 @@ fn corrupt_partial_prefix_restarts_from_zero_and_truncated_206_falls_back() {
             )],
             vec![],
         );
-        let r1 = Engine::new(HttpTransport::new(), fast_opts())
+        let r1 = direct_engine(fast_opts())
             .run(&m1, &Capabilities::default())
             .await
             .unwrap();
@@ -295,7 +295,7 @@ fn corrupt_partial_prefix_restarts_from_zero_and_truncated_206_falls_back() {
         );
         let mut no_retry = fast_opts();
         no_retry.retries = 0;
-        let r2 = Engine::new(HttpTransport::new(), no_retry)
+        let r2 = direct_engine(no_retry)
             .run(&m2, &Capabilities::default())
             .await
             .unwrap();
@@ -330,7 +330,7 @@ fn large_file_chunks_with_strong_etag_and_falls_back_on_200_or_weak_etag() {
             )],
             vec![],
         );
-        let r_a = Engine::new(HttpTransport::new(), fast_opts())
+        let r_a = direct_engine(fast_opts())
             .run(&m_a, &Capabilities::default())
             .await
             .unwrap();
@@ -373,7 +373,7 @@ fn large_file_chunks_with_strong_etag_and_falls_back_on_200_or_weak_etag() {
             )],
             vec![],
         );
-        let r_b = Engine::new(HttpTransport::new(), fast_opts())
+        let r_b = direct_engine(fast_opts())
             .run(&m_b, &Capabilities::default())
             .await
             .unwrap();
@@ -401,7 +401,7 @@ fn large_file_chunks_with_strong_etag_and_falls_back_on_200_or_weak_etag() {
             )],
             vec![],
         );
-        let r_c = Engine::new(HttpTransport::new(), fast_opts())
+        let r_c = direct_engine(fast_opts())
             .run(&m_c, &Capabilities::default())
             .await
             .unwrap();
@@ -442,7 +442,7 @@ fn attempt_zero_mid_cut_resumed_into_changed_remote_retries_from_zero() {
         );
         let mut opts = fast_opts();
         opts.retries = 1;
-        let report = Engine::new(HttpTransport::new(), opts)
+        let report = direct_engine(opts)
             .run(&m, &Capabilities::default())
             .await
             .unwrap();

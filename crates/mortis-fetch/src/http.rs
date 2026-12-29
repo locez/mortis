@@ -5,6 +5,7 @@
 //! redirect handling up to [`MAX_REDIRECTS`] while blocking HTTPS -> HTTP
 //! downgrades.
 
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::auth::{credentials_from_uri, default_netrc_path, lookup_netrc, redact_url};
 use crate::proxy::{ProxyConfig, ProxyScheme, establish_connect_tunnel};
+use crate::tls::load_root_certs_from_env;
 use crate::transport::{Body, ContentRange, Request, Response, Transport, TransportError};
 
 /// Redirect hops followed before giving up.
@@ -37,8 +39,8 @@ const USER_AGENT: &str = concat!("mortis/", env!("CARGO_PKG_VERSION"));
 #[derive(Clone)]
 pub struct HttpTransport {
     tls: TlsConnector,
-    #[cfg(test)]
-    proxy_override: Option<ProxyConfig>,
+    tls_root_error: Option<String>,
+    proxy: Option<ProxyConfig>,
     #[cfg(test)]
     netrc_override: Option<PathBuf>,
 }
@@ -91,11 +93,36 @@ struct AuthState {
 }
 
 impl HttpTransport {
-    /// Builds a transport trusting the system certificate store. Unreadable
-    /// certificates are skipped; with no roots, HTTPS handshakes fail cleanly.
+    /// Builds a transport trusting the system certificate store (or valid
+    /// non-empty `SSL_CERT_FILE` / `SSL_CERT_DIR`). Empty `SSL_CERT_FILE=""` /
+    /// `SSL_CERT_DIR=""` fall back to platform roots; if an explicit non-empty
+    /// `SSL_CERT_*` yields zero usable certificates, HTTPS connections surface
+    /// an explicit diagnostic error rather than an opaque `UnknownIssuer`.
     pub fn new() -> Self {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let (roots, tls_root_error) = load_root_certs_from_env();
+        Self::from_roots(roots, tls_root_error)
+    }
+
+    /// Builds a transport with proxy settings resolved from process
+    /// environment over Portage `make.conf` (`E2-03`).
+    pub fn from_make_conf(make_conf: &BTreeMap<String, String>) -> Self {
+        Self::new().with_proxy(ProxyConfig::from_env_and_make_conf(make_conf))
+    }
+
+    /// Configures an explicit [`ProxyConfig`] for this transport instead of
+    /// reading only the process environment per request.
+    pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    /// Returns any TLS root-certificate loading diagnostic captured when an
+    /// explicit non-empty `SSL_CERT_FILE` / `SSL_CERT_DIR` yielded zero roots.
+    pub fn tls_root_diagnostic(&self) -> Option<&str> {
+        self.tls_root_error.as_deref()
+    }
+
+    fn from_roots(roots: rustls::RootCertStore, tls_root_error: Option<String>) -> Self {
         // Hard rule #3 mandates rustls with `ring` (no aws-lc-rs/cmake);
         // rustls 0.23.48 deprecated `ring::default_provider` for lacking PQ.
         #[allow(deprecated)]
@@ -108,8 +135,8 @@ impl HttpTransport {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Self {
             tls: TlsConnector::from(Arc::new(config)),
-            #[cfg(test)]
-            proxy_override: None,
+            tls_root_error,
+            proxy: None,
             #[cfg(test)]
             netrc_override: None,
         }
@@ -118,14 +145,13 @@ impl HttpTransport {
     #[cfg(test)]
     fn with_test_config(proxy: Option<ProxyConfig>, netrc: Option<PathBuf>) -> Self {
         let mut t = Self::new();
-        t.proxy_override = proxy;
+        t.proxy = proxy;
         t.netrc_override = netrc;
         t
     }
 
     fn proxy_config(&self) -> ProxyConfig {
-        #[cfg(test)]
-        if let Some(cfg) = &self.proxy_override {
+        if let Some(cfg) = &self.proxy {
             return cfg.clone();
         }
         ProxyConfig::from_env()
@@ -192,6 +218,9 @@ impl HttpTransport {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if let Some(diag) = &self.tls_root_error {
+            return Err(TransportError::Network(diag.clone()));
+        }
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| TransportError::Unsupported(redacted_url.to_owned()))?;
         timeout(CONNECT_TIMEOUT, self.tls.connect(name, stream))
@@ -664,12 +693,11 @@ mod tests {
             )
             .await;
 
-            let cfg = ProxyConfig {
-                http: Some(format!("http://puser:ppass@{proxy_addr}")),
-                https: None,
-                all: None,
-                no_proxy: Some(format!("127.0.0.1:{}", direct_addr.port())),
-            };
+            let cfg = ProxyConfig::from_lookup(|k| match k {
+                "http_proxy" => Some(format!("http://puser:ppass@{proxy_addr}")),
+                "no_proxy" => Some(format!("127.0.0.1:{}", direct_addr.port())),
+                _ => None,
+            });
             let transport = HttpTransport::with_test_config(Some(cfg), None);
 
             // 1. Proxied HTTP request: absolute-form target (without userinfo@),
@@ -741,12 +769,9 @@ mod tests {
                 (head, tls_hdr)
             });
 
-            let cfg = ProxyConfig {
-                http: None,
-                https: Some(format!("http://puser:psecret@{proxy_addr}")),
-                all: None,
-                no_proxy: None,
-            };
+            let cfg = ProxyConfig::from_lookup(|k| {
+                (k == "https_proxy").then(|| format!("http://puser:psecret@{proxy_addr}"))
+            });
             let transport = HttpTransport::with_test_config(Some(cfg), None);
             let err = transport
                 .get(&Request::get("https://origin.invalid:8443/a.gpkg.tar"))
@@ -773,12 +798,9 @@ mod tests {
             // Case B: Proxy rejects CONNECT with 407 -> error never leaks proxy secret.
             let (addr407, task407) =
                 spawn_one_shot(b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n").await;
-            let cfg407 = ProxyConfig {
-                http: None,
-                https: Some(format!("http://puser:psecret@{addr407}")),
-                all: None,
-                no_proxy: None,
-            };
+            let cfg407 = ProxyConfig::from_lookup(|k| {
+                (k == "https_proxy").then(|| format!("http://puser:psecret@{addr407}"))
+            });
             let t407 = HttpTransport::with_test_config(Some(cfg407), None);
             let err407 = t407
                 .get(&Request::get("https://origin.invalid/a.gpkg.tar"))

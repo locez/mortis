@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mortis_plan::{Digests, ItemKind};
-use mortis_store::digest::{DigestPolicy, MultiHasher};
+use mortis_store::digest::{ChecksumFilter, DigestPolicy, MultiHasher};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
@@ -19,9 +19,7 @@ use crate::chunking::{self, Chunked};
 use crate::effect::{Candidate, FetchEffect};
 use crate::engine::Shared;
 use crate::events::{Event, Meter};
-use crate::land::{
-    RESUME_MIN_SIZE, ensure_contained_parent_dirs, open_temp_file, remove_if_exists,
-};
+use crate::land::{ensure_contained_parent_dirs, open_temp_file, remove_if_exists};
 use crate::transport::{Body, ByteRange, Request, Response, Transport};
 
 /// Checksum failures after which upstream URIs are tried next (`fetch.py`
@@ -110,7 +108,11 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
             .ok()
             .filter(|m| m.file_type().is_file())
             .map_or(0, |m| m.len());
-        resume = if resumable(effect, len) { len } else { 0 };
+        resume = if resumable(effect, len, shared.resume_min_size) {
+            len
+        } else {
+            0
+        };
         if checksum_failures >= CHECKSUM_FAILURE_MAX_TRIES {
             break;
         }
@@ -135,10 +137,10 @@ pub(crate) async fn fetch_candidates<T: Transport + 'static>(
     })
 }
 
-/// Portage resumes a distfile temp only when `RESUME_MIN_SIZE ≤ len < size`.
-pub(crate) fn resumable(effect: &FetchEffect, len: u64) -> bool {
+/// Portage resumes a distfile temp only when `resume_min_size ≤ len < size`.
+pub(crate) fn resumable(effect: &FetchEffect, len: u64, resume_min_size: u64) -> bool {
     effect.kind == ItemKind::Distfile
-        && len >= RESUME_MIN_SIZE
+        && len >= resume_min_size
         && effect.size.is_some_and(|size| len < size)
 }
 
@@ -153,7 +155,15 @@ async fn fetch_url<T: Transport + 'static>(
     let temp = effect.temp_path();
     let safe_url = redact_url(url);
     let host = shared.hosts.for_url(url);
-    let mut sink = Sink::open(&effect.root, &temp, resume, &effect.digests).await?;
+    let mut sink = Sink::open(
+        &effect.root,
+        &temp,
+        resume,
+        &effect.digests,
+        &shared.checksum_filter,
+        effect.digest_policy(),
+    )
+    .await?;
     let mut resumed_prefix = resume > 0;
     let mut use_range = true;
     let mut failures = 0;
@@ -205,7 +215,15 @@ async fn fetch_url<T: Transport + 'static>(
                 match chunking::download(shared, effect, url, r, permit, meter).await? {
                     Chunked::Done(file) => return Ok(file),
                     Chunked::Fallback(reason) => {
-                        sink = Sink::open(&effect.root, &temp, 0, &effect.digests).await?;
+                        sink = Sink::open(
+                            &effect.root,
+                            &temp,
+                            0,
+                            &effect.digests,
+                            &shared.checksum_filter,
+                            effect.digest_policy(),
+                        )
+                        .await?;
                         resumed_prefix = false;
                         use_range = false;
                         // A refused range is a protocol answer, not a failure.
@@ -429,13 +447,22 @@ struct Sink {
     file: BufWriter<File>,
     hasher: MultiHasher,
     digests: Digests,
+    checksum_filter: ChecksumFilter,
+    policy: DigestPolicy,
     len: u64,
 }
 
 impl Sink {
     /// Opens `path` fresh (`0600`), or continues a `resume`-byte prefix (hashed
     /// first), using `O_NOFOLLOW | O_NONBLOCK` + `fstat(S_ISREG)`.
-    async fn open(root: &Path, path: &Path, resume: u64, digests: &Digests) -> io::Result<Self> {
+    async fn open(
+        root: &Path,
+        path: &Path,
+        resume: u64,
+        digests: &Digests,
+        checksum_filter: &ChecksumFilter,
+        policy: DigestPolicy,
+    ) -> io::Result<Self> {
         let (root_owned, path_owned) = (root.to_owned(), path.to_owned());
         let std_file = tokio::task::spawn_blocking(move || {
             ensure_contained_parent_dirs(&root_owned, &path_owned)?;
@@ -444,7 +471,7 @@ impl Sink {
         .await
         .map_err(io::Error::other)??;
         let mut file = File::from_std(std_file);
-        let mut hasher = MultiHasher::for_digests(digests);
+        let mut hasher = MultiHasher::for_digests_filtered(digests, checksum_filter, policy);
         let mut len = 0;
         if resume > 0 {
             let mut buf = vec![0u8; 1 << 16];
@@ -462,6 +489,8 @@ impl Sink {
             file: BufWriter::with_capacity(WRITE_BUFFER, file),
             hasher,
             digests: digests.clone(),
+            checksum_filter: checksum_filter.clone(),
+            policy,
             len,
         })
     }
@@ -484,7 +513,8 @@ impl Sink {
         let file = self.file.get_mut();
         file.set_len(0).await?;
         file.seek(SeekFrom::Start(0)).await?;
-        self.hasher = MultiHasher::for_digests(&self.digests);
+        self.hasher =
+            MultiHasher::for_digests_filtered(&self.digests, &self.checksum_filter, self.policy);
         self.len = 0;
         Ok(())
     }
@@ -500,7 +530,10 @@ impl Sink {
         policy: DigestPolicy,
     ) -> Result<(), AttemptError> {
         self.file.flush().await?;
-        let hasher = std::mem::replace(&mut self.hasher, MultiHasher::for_digests(&self.digests));
+        let hasher = std::mem::replace(
+            &mut self.hasher,
+            MultiHasher::for_digests_filtered(&self.digests, &self.checksum_filter, self.policy),
+        );
         hasher
             .verify_with_policy(size, digests, policy)
             .map_err(|e| AttemptError::Checksum(format!("{}: {e}", self.path.display())))
@@ -567,7 +600,16 @@ mod tests {
             };
             let shared = Shared::for_test(Arc::new(DummyTransport), EngineOptions::default());
             let meter = Meter::default();
-            let mut sink = Sink::open(&dir, &temp, 0, &digests).await.unwrap();
+            let mut sink = Sink::open(
+                &dir,
+                &temp,
+                0,
+                &digests,
+                &ChecksumFilter::default(),
+                DigestPolicy::StrongRequired,
+            )
+            .await
+            .unwrap();
             let body = VecBody(VecDeque::from([
                 Bytes::from(vec![b'a'; 600]),
                 Bytes::from(vec![b'b'; 600]),

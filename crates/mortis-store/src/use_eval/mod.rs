@@ -2,7 +2,7 @@
 //! / `package.use.*`, `REQUIRED_USE`, `ACCEPT_LICENSE`, `ACCEPT_KEYWORDS`,
 //! `package.mask`/`unmask`, and `package.env` evaluation.
 
-mod rules;
+pub(crate) mod rules;
 mod visibility;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -126,8 +126,10 @@ pub struct UseEvaluator {
     make_conf: BTreeMap<String, String>,
     conf_global_package_use: Vec<Vec<String>>,
     env_overrides: BTreeMap<String, String>,
-    global_features: BTreeSet<String>,
-    allow_test: Vec<String>,
+    pre_env_features: BTreeSet<String>,
+    env_features: Vec<String>,
+    pre_env_allow_test: Vec<String>,
+    env_allow_test: Option<Vec<String>>,
     defaults_accept_keywords: Vec<String>,
     global_accept_keywords: Vec<String>,
     env_accept_keywords: Vec<String>,
@@ -469,6 +471,22 @@ impl UseEvaluator {
             build_accept("ACCEPT_PROPERTIES", "*", conf_global_properties);
         let global_accept_restrict = build_accept("ACCEPT_RESTRICT", "*", conf_global_restrict);
 
+        let pre_env_vars = config.pre_env_vars();
+        let pre_env_features = config.pre_env_features();
+        let env_features = config
+            .env_overrides
+            .get("FEATURES")
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let pre_env_allow_test = pre_env_vars
+            .get("ALLOW_TEST")
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let env_allow_test = config
+            .env_overrides
+            .get("ALLOW_TEST")
+            .map(|s| s.split_whitespace().map(str::to_owned).collect());
+
         Self {
             arch,
             use_order,
@@ -481,8 +499,10 @@ impl UseEvaluator {
             make_conf: config.make_conf.clone(),
             conf_global_package_use,
             env_overrides: config.env_overrides.clone(),
-            global_features: config.features.clone(),
-            allow_test: split_var("ALLOW_TEST"),
+            pre_env_features,
+            env_features,
+            pre_env_allow_test,
+            env_allow_test,
             defaults_accept_keywords,
             global_accept_keywords,
             env_accept_keywords,
@@ -513,14 +533,19 @@ impl UseEvaluator {
         &self.profile_iuse_effective
     }
 
-    /// Effective `FEATURES` for `pkg` (global `FEATURES` stacked with matching
-    /// `/etc/portage/package.env` + `env/*` `FEATURES`).
+    /// Effective `FEATURES` for `pkg` with Portage `env > pkg > conf`
+    /// precedence (pre-env `FEATURES` stacked with matching
+    /// `/etc/portage/package.env` `FEATURES`, then process-env `FEATURES`
+    /// re-applied last).
     pub fn pkg_features(&self, pkg: &PkgMeta<'_>) -> BTreeSet<String> {
-        let mut features = self.global_features.clone();
+        let mut features = self.pre_env_features.clone();
         for vars in self.matching_env_maps(pkg) {
             if let Some(f) = vars.get("FEATURES") {
                 apply_simple_incremental(&mut features, f.split_whitespace());
             }
+        }
+        if !self.env_features.is_empty() {
+            apply_simple_incremental(&mut features, self.env_features.iter().map(String::as_str));
         }
         features
     }
@@ -903,11 +928,14 @@ impl UseEvaluator {
         iuse_effective: &BTreeSet<String>,
         env_maps: &[&BTreeMap<String, String>],
     ) -> bool {
-        let mut allow_test = self.allow_test.clone();
+        let mut allow_test = self.pre_env_allow_test.clone();
         for map in env_maps {
             if let Some(raw) = map.get("ALLOW_TEST") {
                 allow_test = raw.split_whitespace().map(str::to_owned).collect();
             }
+        }
+        if let Some(env_at) = &self.env_allow_test {
+            allow_test = env_at.clone();
         }
         if pkg.restrict.trim().is_empty() || allow_test.iter().any(|x| x == "all") {
             return false;

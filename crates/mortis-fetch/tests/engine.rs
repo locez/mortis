@@ -12,11 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use common::{
-    EventLog, HttpReply, MockServer, MockVerifier, TempDir, build_gpkg, dist, fast_opts, manifest,
-    pack_gpkg_tar, pattern, run_async,
+    EventLog, HttpReply, MockServer, MockVerifier, TempDir, build_gpkg, direct_engine, dist,
+    fast_opts, manifest, pack_gpkg_tar, pattern, run_async,
 };
-use mortis_fetch::http::HttpTransport;
-use mortis_fetch::{Engine, EngineOptions, EventSink};
+use mortis_fetch::{EngineOptions, EventSink};
 use mortis_kernel::Capabilities;
 use mortis_plan::{Binpkg, ItemKind, Outcome, Restrict, SignaturePolicy};
 use mortis_store::digest::HashAlgo;
@@ -62,7 +61,7 @@ fn mirror_layout_is_cached_once_and_present_files_are_skipped() {
         caps.provide(Arc::clone(&log) as Arc<dyn EventSink>)
             .unwrap();
 
-        let engine = Engine::new(HttpTransport::new(), fast_opts());
+        let engine = direct_engine(fast_opts());
         let report = engine.run(&m, &caps).await.unwrap();
         assert!(report.is_success());
         assert_eq!(report.items.len(), 2);
@@ -138,7 +137,7 @@ fn per_host_cap_and_redirect_with_chunked_body() {
             dry_run: false,
             ..EngineOptions::default()
         };
-        let report = Engine::new(HttpTransport::new(), opts)
+        let report = direct_engine(opts)
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -208,7 +207,7 @@ fn restrict_flags_throttling_and_dry_run_behave_like_portage() {
         );
         let mut dry = fast_opts();
         dry.dry_run = true;
-        let rd = Engine::new(HttpTransport::new(), dry)
+        let rd = direct_engine(dry)
             .run(&m_dry, &Capabilities::default())
             .await
             .unwrap();
@@ -258,7 +257,7 @@ fn restrict_flags_throttling_and_dry_run_behave_like_portage() {
             ],
             vec![],
         );
-        let r = Engine::new(HttpTransport::new(), fast_opts())
+        let r = direct_engine(fast_opts())
             .run(&m, &Capabilities::default())
             .await
             .unwrap();
@@ -381,7 +380,7 @@ fn binpkg_mtime_sha1_and_signature_policy_without_verifier() {
                 ),
             ],
         );
-        let engine = Engine::new(HttpTransport::new(), fast_opts());
+        let engine = direct_engine(fast_opts());
         let r = engine.run(&m, &Capabilities::default()).await.unwrap();
         let item = |name: &str| r.items.iter().find(|i| i.name == name).unwrap();
         let a = item("dev-libs/a-1");
@@ -419,7 +418,7 @@ fn binpkg_mtime_sha1_and_signature_policy_without_verifier() {
         let mut dry = fast_opts();
         dry.dry_run = true;
         let m_pre = manifest(&dir, vec![], vec![], vec![m.binpkgs[5].clone()]);
-        let r_dry = Engine::new(HttpTransport::new(), dry)
+        let r_dry = direct_engine(dry)
             .run(&m_pre, &Capabilities::default())
             .await
             .unwrap();
@@ -545,10 +544,7 @@ fn binpkg_gpkg_signature_policies_with_verifier() {
         let mut caps = Capabilities::default();
         caps.provide(Arc::new(MockVerifier) as Arc<dyn SignatureVerifier>)
             .unwrap();
-        let report = Engine::new(HttpTransport::new(), fast_opts())
-            .run(&m, &caps)
-            .await
-            .unwrap();
+        let report = direct_engine(fast_opts()).run(&m, &caps).await.unwrap();
         let out = |name: &str| report.items.iter().find(|i| i.name == name).unwrap();
         assert_eq!(out("x/req-good-1").outcome, Outcome::Fetched);
         assert_eq!(out("x/req-bad-1").outcome, Outcome::Invalid);
@@ -623,10 +619,7 @@ fn large_signed_gpkg_manifest_over_64k_is_verified_and_fails_closed() {
         let mut caps = Capabilities::default();
         caps.provide(Arc::new(MockVerifier) as Arc<dyn SignatureVerifier>)
             .unwrap();
-        let r1 = Engine::new(HttpTransport::new(), fast_opts())
-            .run(&m1, &caps)
-            .await
-            .unwrap();
+        let r1 = direct_engine(fast_opts()).run(&m1, &caps).await.unwrap();
         let out1 = |name: &str| r1.items.iter().find(|i| i.name == name).unwrap();
         assert_eq!(out1("x/big-good-1").outcome, Outcome::Fetched);
         assert_eq!(out1("x/big-bad-1").outcome, Outcome::Invalid);
@@ -645,7 +638,7 @@ fn large_signed_gpkg_manifest_over_64k_is_verified_and_fails_closed() {
                 &big_good,
             )],
         );
-        let r2 = Engine::new(HttpTransport::new(), fast_opts())
+        let r2 = direct_engine(fast_opts())
             .run(&m2, &Capabilities::default())
             .await
             .unwrap();
@@ -700,10 +693,7 @@ fn query_only_redirect_with_fragment_and_userinfo_auth_redact_credentials() {
         caps.provide(Arc::clone(&log) as Arc<dyn EventSink>)
             .unwrap();
 
-        let report = Engine::new(HttpTransport::new(), fast_opts())
-            .run(&m, &caps)
-            .await
-            .unwrap();
+        let report = direct_engine(fast_opts()).run(&m, &caps).await.unwrap();
         let ok = report
             .items
             .iter()

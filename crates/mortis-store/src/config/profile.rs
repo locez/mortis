@@ -19,7 +19,7 @@ pub(super) fn load_profiles(
     opts: &LoadOptions,
     etc_portage: &Path,
     repos: &[RepoConfig],
-    make_globals: &BTreeMap<String, String>,
+    base_expand_map: &BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<ProfileNode>, StoreError> {
     let primary = etc_portage.join("make.profile");
@@ -34,7 +34,7 @@ pub(super) fn load_profiles(
 
     let mut nodes = Vec::new();
     let mut in_stack = BTreeSet::new();
-    let mut expand_map = make_globals.clone();
+    let mut expand_map = base_expand_map.clone();
     if let Some(dir) = start {
         visit_profile(
             &dir,
@@ -326,7 +326,7 @@ fn read_profile_node(
 
 pub(super) fn load_repo_profile_rules(
     repo: &RepoConfig,
-    make_globals: &BTreeMap<String, String>,
+    base_expand_map: &BTreeMap<String, String>,
     profile_only_vars: &BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Result<RepoProfileRules, StoreError> {
@@ -364,8 +364,8 @@ pub(super) fn load_repo_profile_rules(
     let portage1_dirs = eapi_num.is_some_and(|n| n >= 7) || repo_has_portage1_dirs(repo);
 
     // Per Portage `config.py:806-822`, load `<repo>/profiles/make.defaults`
-    // expanded against `make.globals`, stripping blacklisted/profile-only vars.
-    let mut scope = make_globals.clone();
+    // expanded against built-ins + `make.globals`, stripping blacklisted/profile-only vars.
+    let mut scope = base_expand_map.clone();
     let mut make_defaults = BTreeMap::new();
     let md_path = p.join("make.defaults");
     let md_files = if portage1_dirs {
@@ -435,13 +435,31 @@ pub(super) fn load_repo_profile_rules(
     })
 }
 
-/// Computes effective `PROFILE_ONLY_VARIABLES` stacked from `make.globals`
-/// and cascading profile `make.defaults` (`config.py:725-754`).
+/// Portage standard `PROFILE_ONLY_VARIABLES` baseline (`profiles/base/make.defaults`
+/// & `profiles/arch/base/make.defaults`), protecting fixture profiles from ambient
+/// host `ARCH`/`ELIBC`/`KERNEL` overrides even when `make.globals` is absent/minimal.
+const DEFAULT_PROFILE_ONLY_VARIABLES: [&str; 9] = [
+    "ARCH",
+    "ELIBC",
+    "IUSE_IMPLICIT",
+    "KERNEL",
+    "USE_EXPAND_IMPLICIT",
+    "USE_EXPAND_UNPREFIXED",
+    "USE_EXPAND_VALUES_ARCH",
+    "USE_EXPAND_VALUES_ELIBC",
+    "USE_EXPAND_VALUES_KERNEL",
+];
+
+/// Computes effective `PROFILE_ONLY_VARIABLES` stacked from the Portage baseline,
+/// `make.globals`, and cascading profile `make.defaults` (`config.py:725-754`).
 pub(super) fn collect_profile_only_vars(
     globals: &BTreeMap<String, String>,
     profiles: &[ProfileNode],
 ) -> BTreeSet<String> {
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<String> = DEFAULT_PROFILE_ONLY_VARIABLES
+        .iter()
+        .map(|&s| s.to_owned())
+        .collect();
     if let Some(v) = globals.get("PROFILE_ONLY_VARIABLES") {
         tokens.extend(v.split_whitespace().map(str::to_owned));
     }

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::parse::JsonCursor;
+use super::python::{apply_portage_root_env, python_helper_command};
 
 /// Cordis seam for expanding plugin-backed Portage package sets on demand
 /// (for example `@smart-live-rebuild` or `@security`).
@@ -21,6 +22,19 @@ pub trait SetPluginExpander: Send + Sync + std::fmt::Debug {
         root: &Path,
         set_name: &str,
     ) -> Result<Vec<String>, String>;
+
+    /// Like [`Self::expand_set`], explicitly propagating Gentoo Prefix
+    /// `eprefix` (`EPREFIX`) when non-empty.
+    fn expand_set_in_prefix(
+        &self,
+        config_root: &Path,
+        root: &Path,
+        eprefix: &str,
+        set_name: &str,
+    ) -> Result<Vec<String>, String> {
+        let _ = eprefix;
+        self.expand_set(config_root, root, set_name)
+    }
 }
 
 /// Production [`SetPluginExpander`] backed by an on-demand `python3`
@@ -76,11 +90,29 @@ except Exception as exc:
     emit({"error": err})
 "#;
 
-impl SetPluginExpander for PortageSetExpander {
-    fn expand_set(
-        &self,
+pub(crate) fn build_set_plugin_command(
+    config_root: &Path,
+    root: &Path,
+    eprefix: Option<&str>,
+    name: &str,
+) -> Command {
+    let mut cmd = python_helper_command(eprefix.unwrap_or(""));
+    cmd.args(["-c", EXPAND_SET_PY, name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("PYTHON_COLORS", "0")
+        .env("NO_COLOR", "1")
+        .env("NOCOLOR", "true");
+    apply_portage_root_env(&mut cmd, config_root, root, eprefix, None);
+    cmd
+}
+
+impl PortageSetExpander {
+    fn run_expand(
         config_root: &Path,
         root: &Path,
+        eprefix: Option<&str>,
         set_name: &str,
     ) -> Result<Vec<String>, String> {
         let name = set_name.trim().trim_start_matches('@');
@@ -88,25 +120,7 @@ impl SetPluginExpander for PortageSetExpander {
             return Err("empty package set name".to_owned());
         }
 
-        let mut cmd = Command::new("python3");
-        cmd.args(["-c", EXPAND_SET_PY, name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("PYTHON_COLORS", "0")
-            .env("NO_COLOR", "1")
-            .env("NOCOLOR", "true");
-
-        if !config_root.as_os_str().is_empty() && config_root != Path::new("/") {
-            cmd.env("PORTAGE_CONFIGROOT", config_root);
-        } else {
-            cmd.env_remove("PORTAGE_CONFIGROOT");
-        }
-        if !root.as_os_str().is_empty() && root != Path::new("/") {
-            cmd.env("ROOT", root);
-        } else {
-            cmd.env_remove("ROOT");
-        }
+        let mut cmd = build_set_plugin_command(config_root, root, eprefix, name);
 
         let output = cmd
             .output()
@@ -133,6 +147,27 @@ impl SetPluginExpander for PortageSetExpander {
                 output.status
             ))
         }
+    }
+}
+
+impl SetPluginExpander for PortageSetExpander {
+    fn expand_set(
+        &self,
+        config_root: &Path,
+        root: &Path,
+        set_name: &str,
+    ) -> Result<Vec<String>, String> {
+        Self::run_expand(config_root, root, None, set_name)
+    }
+
+    fn expand_set_in_prefix(
+        &self,
+        config_root: &Path,
+        root: &Path,
+        eprefix: &str,
+        set_name: &str,
+    ) -> Result<Vec<String>, String> {
+        Self::run_expand(config_root, root, Some(eprefix), set_name)
     }
 }
 
@@ -234,8 +269,14 @@ mod tests {
 
     #[test]
     fn real_portage_set_expander_handles_known_and_unknown_sets() {
-        let has_portage = Command::new("python3")
+        let has_portage = python_helper_command("")
             .args(["-c", "import portage"])
+            .env("PORTAGE_CONFIGROOT", "/")
+            .env("ROOT", "/")
+            .env("SYSROOT", "/")
+            .env_remove("PORTAGE_OVERRIDE_EPREFIX")
+            .env_remove("PORTAGE_REPOSITORIES")
+            .env_remove("EPREFIX")
             .status()
             .is_ok_and(|s| s.success());
         if !has_portage {
@@ -243,17 +284,30 @@ mod tests {
         }
 
         // Known built-in set succeeds cleanly without ANSI escapes.
-        let atoms = PortageSetExpander
-            .expand_set(Path::new("/"), Path::new("/"), "@live-rebuild")
-            .unwrap();
+        // Scrub ambient PORTAGE_OVERRIDE_EPREFIX / PORTAGE_REPOSITORIES / EPREFIX
+        // when running inside an ebuild src_test environment targeting host `/`.
+        let run_clean = |set_name: &str| {
+            let mut cmd = build_set_plugin_command(
+                Path::new("/"),
+                Path::new("/"),
+                Some(""),
+                set_name.trim_start_matches('@'),
+            );
+            cmd.env_remove("PORTAGE_OVERRIDE_EPREFIX")
+                .env_remove("PORTAGE_REPOSITORIES")
+                .env_remove("DISTDIR")
+                .env_remove("PKGDIR")
+                .env_remove("PORTAGE_TMPDIR");
+            let out = cmd.output().unwrap();
+            parse_plugin_json(&String::from_utf8_lossy(&out.stdout))
+        };
+        let atoms = run_clean("@live-rebuild").unwrap();
         for atom in &atoms {
             assert!(!atom.contains('\x1b'), "ANSI escape in atom: {atom:?}");
         }
 
         // Unknown set returns a clean PackageSetNotFound error without ANSI escapes.
-        let err = PortageSetExpander
-            .expand_set(Path::new("/"), Path::new("/"), "mortis-nonexistent-set-xyz")
-            .unwrap_err();
+        let err = run_clean("mortis-nonexistent-set-xyz").unwrap_err();
         assert!(err.contains("PackageSetNotFound"), "{err}");
         assert!(!err.contains('\x1b'), "ANSI escape in error: {err:?}");
     }

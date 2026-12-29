@@ -2,13 +2,14 @@
 //! Portage's `portdb.aux_get` in a single batched subprocess.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use mortis_pms::Cpv;
 
 use crate::StoreError;
 use crate::config::PortageConfig;
+use crate::config::python::{apply_portage_root_env, python_helper_command};
 
 use super::{RepoPkg, UncachedEbuild, parse_md5_cache_entry};
 
@@ -307,24 +308,27 @@ impl EbuildHydrator for PortageHydrator {
 }
 
 fn build_hydrate_command(config: &PortageConfig) -> Command {
-    let mut cmd = Command::new("python3");
+    let mut cmd = python_helper_command(&config.eprefix);
     cmd.args(["-c", HYDRATE_PY])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if !config.config_root.as_os_str().is_empty() && config.config_root != Path::new("/") {
-        cmd.env("PORTAGE_CONFIGROOT", &config.config_root);
+    let eprefix_opt = if !config.eprefix.is_empty() {
+        Some(config.eprefix.as_str())
+    } else if config.env_overrides.contains_key("EPREFIX") {
+        Some("")
     } else {
-        cmd.env_remove("PORTAGE_CONFIGROOT");
-    }
-    if !config.root.as_os_str().is_empty() && config.root != Path::new("/") {
-        cmd.env("ROOT", &config.root);
-    } else {
-        cmd.env_remove("ROOT");
-    }
-    if !config.eprefix.is_empty() {
-        cmd.env("EPREFIX", &config.eprefix);
-    } else {
+        None
+    };
+    let explicit_sysroot = config.env_overrides.get("SYSROOT").map(String::as_str);
+    apply_portage_root_env(
+        &mut cmd,
+        &config.config_root,
+        &config.root,
+        eprefix_opt,
+        explicit_sysroot,
+    );
+    if eprefix_opt.is_none() {
         cmd.env_remove("EPREFIX");
     }
     // Only forward `PORTAGE_OVERRIDE_EPREFIX` when explicitly set in the caller
@@ -483,14 +487,26 @@ mod tests {
             Some(&Some("/custom/pfx".into()))
         );
 
-        // Empty eprefix + absent override removes both.
+        // Empty eprefix + absent override removes both, sets explicit `/` roots
+        // and `SYSROOT=/`, runs `-I -X utf8`, and sets `current_dir("/")`.
         let empty = PortageConfig::default();
+        let cmd = build_hydrate_command(&empty);
         let env_map = envs(&empty);
         assert_eq!(env_map.get("EPREFIX"), Some(&None));
         assert_eq!(env_map.get("PORTAGE_OVERRIDE_EPREFIX"), Some(&None));
+        assert_eq!(env_map.get("PORTAGE_CONFIGROOT"), Some(&Some("/".into())));
+        assert_eq!(env_map.get("ROOT"), Some(&Some("/".into())));
+        assert_eq!(env_map.get("SYSROOT"), Some(&Some("/".into())));
+        assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new("/")));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(
-            build_hydrate_command(&empty).get_program(),
-            OsStr::new("python3")
+            &args[..4],
+            &[
+                OsStr::new("-I"),
+                OsStr::new("-X"),
+                OsStr::new("utf8"),
+                OsStr::new("-c")
+            ]
         );
     }
 }
