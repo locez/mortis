@@ -148,7 +148,7 @@ fn tar_and_pax_parse_ustar_base256_uid_gid_mtime_and_pax_fields() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        (e1.uid, e1.gid, e1.uname.as_str(), e1.gname.as_str()),
+        (e1.uid, e1.gid, e1.uname.as_ref(), e1.gname.as_ref()),
         (0, 42, "root", "shadow")
     );
 
@@ -156,7 +156,7 @@ fn tar_and_pax_parse_ustar_base256_uid_gid_mtime_and_pax_fields() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        (e2.uid, e2.gid, e2.uname.as_str(), e2.gname.as_str()),
+        (e2.uid, e2.gid, e2.uname.as_ref(), e2.gname.as_ref()),
         (10_000_000, 20_000_000, "", "")
     );
     assert_eq!(e2.mtime, UNIX_EPOCH + Duration::from_secs(future_secs));
@@ -170,7 +170,7 @@ fn tar_and_pax_parse_ustar_base256_uid_gid_mtime_and_pax_fields() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        (e3.uid, e3.gid, e3.uname.as_str(), e3.gname.as_str()),
+        (e3.uid, e3.gid, e3.uname.as_ref(), e3.gname.as_ref()),
         (250, 10, "portage", "wheel")
     );
 
@@ -210,7 +210,9 @@ fn extract_tar_enforces_entry_count_total_bytes_and_ext_header_limits() {
             max_entries: 3,
             max_total_bytes: 1024 * 1024,
             max_xattr_bytes: 64 * 1024,
+            max_owner_bytes: 64 * 1024,
         },
+        false,
     )
     .unwrap_err();
     assert!(
@@ -241,7 +243,9 @@ fn extract_tar_enforces_entry_count_total_bytes_and_ext_header_limits() {
             max_entries: 100,
             max_total_bytes: 2048,
             max_xattr_bytes: 64 * 1024,
+            max_owner_bytes: 64 * 1024,
         },
+        false,
     )
     .unwrap_err();
     assert!(
@@ -265,6 +269,7 @@ fn extract_tar_enforces_entry_count_total_bytes_and_ext_header_limits() {
         &tmp,
         ExtractPolicy::Full,
         ExtractPolicy::Full.default_limits(),
+        false,
     )
     .unwrap_err();
     assert!(
@@ -297,7 +302,8 @@ fn reapply_image_ownership_reresolves_changed_etc_group_and_keeps_sgid() {
     ));
     stream.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
     let mut cur = Cursor::new(stream);
-    let (_, owners) = extract_tar_impl(&mut cur, &img, None, &root, ExtractPolicy::Full).unwrap();
+    let (_, owners) =
+        extract_tar_impl(&mut cur, &img, None, &root, ExtractPolicy::Full, true).unwrap();
     assert_eq!(owners.len(), 1);
     assert_eq!((owners[0].resolved_uid, owners[0].resolved_gid), (0, 42));
 
@@ -351,7 +357,9 @@ fn m03_control_headers_pax_xattr_amplification_metadata_skip_and_hardlink_budget
             max_entries: 100,
             max_total_bytes: 4096,
             max_xattr_bytes: 64 * 1024,
+            max_owner_bytes: 64 * 1024,
         },
+        false,
     )
     .unwrap_err();
     assert!(
@@ -386,7 +394,9 @@ fn m03_control_headers_pax_xattr_amplification_metadata_skip_and_hardlink_budget
             max_entries: 100,
             max_total_bytes: 1024 * 1024,
             max_xattr_bytes: 1024,
+            max_owner_bytes: 64 * 1024,
         },
+        false,
     )
     .unwrap_err();
     assert!(
@@ -400,6 +410,7 @@ fn m03_control_headers_pax_xattr_amplification_metadata_skip_and_hardlink_budget
         &tmp,
         ExtractPolicy::MetadataOnly,
         ExtractPolicy::MetadataOnly.default_limits(),
+        false,
     )
     .unwrap();
     assert!(
@@ -444,7 +455,9 @@ fn m03_control_headers_pax_xattr_amplification_metadata_skip_and_hardlink_budget
             max_entries: 100,
             max_total_bytes: 1024 * 1024,
             max_xattr_bytes: 1024,
+            max_owner_bytes: 64 * 1024,
         },
+        false,
     )
     .unwrap_err();
     assert!(
@@ -487,6 +500,7 @@ fn m12_hardlink_sibling_inherits_primary_owner_when_primary_is_masked_before_rea
         None,
         &root,
         ExtractPolicy::Full,
+        true,
     )
     .unwrap();
     assert_eq!(owners.len(), 2);
@@ -504,6 +518,127 @@ fn m12_hardlink_sibling_inherits_primary_owner_when_primary_is_masked_before_rea
             & 0o7777,
         0o2755,
         "SGID bit must survive re-resolution on surviving hardlink sibling"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn owner_budget_arc_sharing_linkpath_skip_and_trailing_zero_budget() {
+    let tmp = mk_tmp("owner-budget");
+
+    // 1. `next_tar_entry` skips `global_pax.linkpath` on `b'0'` regular files.
+    let mut link_skip = Vec::new();
+    link_skip.extend_from_slice(&mk_pax(b'g', &[("linkpath", "ignored-on-reg")]));
+    link_skip.extend_from_slice(&mk_hdr("p", b'0', b"0000000\0", b"0000000\0", "", "", 0));
+    link_skip.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+    let mut gpax = PaxState::default();
+    let mut b =
+        TarReadBudget::from_policy(ExtractPolicy::Full, ExtractPolicy::Full.default_limits());
+    let first = next_tar_entry(&mut Cursor::new(&link_skip), &mut gpax, &mut b)
+        .unwrap()
+        .unwrap();
+    assert!(first.linkpath.is_empty());
+
+    // 2. `b'g'` uname shares a single `Arc<str>` allocation across entries & hardlinks,
+    //    `collect_owners = false` returns empty owners, and `max_owner_bytes` caps
+    //    both primary entries and hardlink siblings when `collect_owners = true`.
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&mk_pax(b'g', &[("uname", "portage"), ("gname", "portage")]));
+    stream.extend_from_slice(&mk_hdr("p", b'0', b"0000000\0", b"0000000\0", "", "", 0));
+    for i in 0..4 {
+        let mut h = mk_hdr(
+            &format!("h{i}"),
+            b'1',
+            b"0000000\0",
+            b"0000000\0",
+            "",
+            "",
+            0,
+        );
+        h[157] = b'p';
+        finalize_hdr(&mut h);
+        stream.extend_from_slice(&h);
+    }
+    stream.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+
+    // `collect_owners = false` collects zero owner entries even with `b'g'` uname.
+    let (_, no_owners) = extract_tar_impl(
+        &mut Cursor::new(&stream),
+        &tmp.join("no-owners"),
+        None,
+        &tmp,
+        ExtractPolicy::Full,
+        false,
+    )
+    .unwrap();
+    assert!(no_owners.is_empty());
+
+    // `collect_owners = true` shares `Arc<str>` across primary & hardlink siblings.
+    let (_, owners) = extract_tar_impl(
+        &mut Cursor::new(&stream),
+        &tmp.join("arc-owners"),
+        None,
+        &tmp,
+        ExtractPolicy::Full,
+        true,
+    )
+    .unwrap();
+    assert_eq!(owners.len(), 5);
+    assert!(
+        owners
+            .iter()
+            .all(|o| Arc::ptr_eq(&o.uname, &owners[0].uname))
+    );
+    assert!(
+        owners
+            .iter()
+            .all(|o| Arc::ptr_eq(&o.gname, &owners[0].gname))
+    );
+
+    // Tight `max_owner_bytes` rejects hardlink owner amplification cleanly.
+    let err = extract_tar_with_limits(
+        &mut Cursor::new(&stream),
+        &tmp.join("tight-owners"),
+        None,
+        &tmp,
+        ExtractPolicy::Full,
+        ExtractLimits {
+            max_entries: 100,
+            max_total_bytes: 1024 * 1024,
+            max_xattr_bytes: 64 * 1024,
+            max_owner_bytes: 120,
+        },
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, MergeError::Archive(ref m) if m.contains("owner metadata memory limit")),
+        "expected owner memory limit error, got {err:?}"
+    );
+
+    // 2. Trailing zero-block bomb after first EOF zero block is bounded by `max_total_bytes`.
+    let mut trail_bomb = Vec::new();
+    trail_bomb.extend_from_slice(&mk_hdr("ok", b'0', b"0000000\0", b"0000000\0", "", "", 0));
+    trail_bomb.extend_from_slice(&[0u8; TAR_BLOCK * 10]);
+    let err_trail = extract_tar_with_limits(
+        &mut Cursor::new(&trail_bomb),
+        &tmp.join("trail-bomb"),
+        None,
+        &tmp,
+        ExtractPolicy::Full,
+        ExtractLimits {
+            max_entries: 100,
+            max_total_bytes: 2048,
+            max_xattr_bytes: 64 * 1024,
+            max_owner_bytes: 64 * 1024,
+        },
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_trail, MergeError::Archive(ref m) if m.contains("size limit")),
+        "expected trailing zero bomb size limit error, got {err_trail:?}"
     );
 
     let _ = fs::remove_dir_all(&tmp);

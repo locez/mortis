@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 #[cfg(test)]
 use std::time::{Duration, UNIX_EPOCH};
@@ -16,7 +17,7 @@ use crate::root_path::{normalize_lexical, resolve_in_root_rel};
 
 use super::pax::{
     ExtractLimits, ExtractPolicy, TAR_BLOCK, TarReadBudget, XATTR_ENTRY_OVERHEAD, discard_exact,
-    next_tar_entry, xattr_entry_cost,
+    next_tar_entry, owner_entry_cost, xattr_entry_cost,
 };
 #[cfg(test)]
 use super::pax::{MAX_EXT_HEADERS_PER_ENTRY, PaxState};
@@ -38,8 +39,8 @@ pub(crate) struct ExtractedOwnerEntry {
     pub(crate) rel_path: PathBuf,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
-    pub(crate) uname: String,
-    pub(crate) gname: String,
+    pub(crate) uname: Arc<str>,
+    pub(crate) gname: Arc<str>,
     pub(crate) resolved_uid: u32,
     pub(crate) resolved_gid: u32,
 }
@@ -156,6 +157,7 @@ pub(super) fn extract_tar_impl(
     strip_prefix: Option<&str>,
     root: &Path,
     policy: ExtractPolicy,
+    collect_owners: bool,
 ) -> Result<TarExtractOutput, MergeError> {
     extract_tar_with_limits(
         reader,
@@ -164,6 +166,7 @@ pub(super) fn extract_tar_impl(
         root,
         policy,
         policy.default_limits(),
+        collect_owners,
     )
 }
 
@@ -174,6 +177,7 @@ fn extract_tar_with_limits(
     root: &Path,
     policy: ExtractPolicy,
     limits: ExtractLimits,
+    collect_owners: bool,
 ) -> Result<TarExtractOutput, MergeError> {
     fs::create_dir_all(dest_dir).at(dest_dir)?;
     let real_root = fs::canonicalize(dest_dir).at(dest_dir)?;
@@ -189,7 +193,7 @@ fn extract_tar_with_limits(
     let mut hardlink_parent: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut hardlink_groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut deferred_dirs: Vec<(PathBuf, u32, u32, u32, SystemTime)> = Vec::new();
+    let mut deferred_dirs: BTreeMap<PathBuf, (u32, u32, u32, SystemTime)> = BTreeMap::new();
     let mut entry_count = 0usize;
     let mut budget = TarReadBudget::from_policy(policy, limits);
 
@@ -259,7 +263,7 @@ fn extract_tar_with_limits(
                 if parent_safe_real {
                     verified_dirs.insert(rel.clone());
                 }
-                deferred_dirs.push((canon_rel, entry.mode, uid, gid, entry.mtime));
+                deferred_dirs.insert(canon_rel, (entry.mode, uid, gid, entry.mtime));
             }
             b'0' | 0 => {
                 let mut file = OpenOptions::new()
@@ -281,7 +285,7 @@ fn extract_tar_with_limits(
                 if entry.linkpath.is_empty() || entry.linkpath.contains(['\0', '\n', '\r']) {
                     return Err(arch("invalid symlink target"));
                 }
-                symlink(&entry.linkpath, &dest).at(&dest)?;
+                symlink(&*entry.linkpath, &dest).at(&dest)?;
                 crate::sys_unix::lchown_best_effort(&dest, uid, gid)?;
                 crate::sys_unix::set_mtime_nofollow(&dest, entry.mtime)?;
             }
@@ -318,10 +322,14 @@ fn extract_tar_with_limits(
             }
             other => return Err(arch(format!("unsupported tar typeflag 0x{other:02x}"))),
         }
-        if policy == ExtractPolicy::Full
+        if collect_owners
+            && policy == ExtractPolicy::Full
             && entry.typeflag != b'1'
             && (!entry.uname.is_empty() || !entry.gname.is_empty())
         {
+            let cost =
+                owner_entry_cost(rel.as_os_str().len(), entry.uname.len(), entry.gname.len())?;
+            budget.charge_owner_cost(cost)?;
             owner_entries.push(ExtractedOwnerEntry {
                 rel_path: rel.clone(),
                 uid: entry.uid,
@@ -340,10 +348,22 @@ fn extract_tar_with_limits(
         }
         extracted.insert(rel);
     }
+    // Drain remaining trailing zero blocks to true stream EOF (bounded by
+    // `TarReadBudget`) so streaming decompressors (gzip/bzip2/xz/zstd) always
+    // verify end-of-stream checksums/footers and reject truncated trailers or
+    // trailing garbage even when an archive exceeds `IO_BUF_CAP` (128 KiB).
+    loop {
+        match br.read(&mut copy_buf) {
+            Ok(0) => break,
+            Ok(n) => budget.charge_bytes(n as u64)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(arch(format!("tar trailer: {e}"))),
+        }
+    }
     // Record `b'1'` hardlink siblings in `owner_entries` using the primary's
     // owner metadata so Phase 2 `reapply_image_ownership` still re-resolves
     // surviving aliases if `INSTALL_MASK` deleted the primary (`M-12`).
-    if policy == ExtractPolicy::Full && !hardlink_groups.is_empty() {
+    if collect_owners && policy == ExtractPolicy::Full && !hardlink_groups.is_empty() {
         let primary_by_path: HashMap<PathBuf, usize> = owner_entries
             .iter()
             .enumerate()
@@ -354,6 +374,12 @@ fn extract_tar_with_limits(
                 let primary = owner_entries[idx].clone();
                 for member in members {
                     if member != root_member {
+                        let cost = owner_entry_cost(
+                            member.as_os_str().len(),
+                            primary.uname.len(),
+                            primary.gname.len(),
+                        )?;
+                        budget.charge_owner_cost(cost)?;
                         let mut sibling = primary.clone();
                         sibling.rel_path = member.clone();
                         owner_entries.push(sibling);
@@ -406,8 +432,9 @@ fn extract_tar_with_limits(
             xattr_map.insert(member.clone(), combined.clone());
         }
     }
-    deferred_dirs.sort_by_key(|a| Reverse(a.0.components().count()));
-    for (canon_rel, mode, uid, gid, mtime) in deferred_dirs {
+    let mut deferred: Vec<_> = deferred_dirs.into_iter().collect();
+    deferred.sort_by_key(|(canon_rel, _)| Reverse(canon_rel.components().count()));
+    for (canon_rel, (mode, uid, gid, mtime)) in deferred {
         let dir_file = crate::sys_unix::open_dir_confined_nofollow(&real_root, &canon_rel)?;
         let display_path = real_root.join(&canon_rel);
         let _ = dir_file.set_modified(mtime);
@@ -439,33 +466,35 @@ fn check_relocated_symlink(
         canon_parent.join(&target)
     };
     let norm = normalize_lexical(&relocated);
-    if !norm.starts_with(real_root) {
+    let rel_norm = norm
+        .strip_prefix(real_root)
+        .map_err(|_| arch("hardlink relocated symlink escape"))?;
+    // Walk component-by-component from `real_root` so dangling or cyclic
+    // symlinks inside `real_root` fail closed instead of being skipped.
+    let mut cur = real_root.to_path_buf();
+    for comp in rel_norm.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let canon = fs::canonicalize(&cur)
+                    .map_err(|_| arch("hardlink relocated symlink escape"))?;
+                if !canon.starts_with(real_root) {
+                    return Err(arch("hardlink relocated symlink escape"));
+                }
+                cur = canon;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return Err(arch("hardlink relocated symlink escape")),
+        }
+    }
+    if !cur.starts_with(real_root) {
         return Err(arch("hardlink relocated symlink escape"));
     }
-    // Resolve the longest existing prefix to catch symlinks inside `real_root`
-    // that bounce outside `real_root` (even if the final leaf does not exist).
-    let mut existing = norm.as_path();
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(canon) = fs::canonicalize(existing) {
-            let mut full = canon;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
-            }
-            if !normalize_lexical(&full).starts_with(real_root) {
-                return Err(arch("hardlink relocated symlink escape"));
-            }
-            return Ok(());
-        }
-        let Some(name) = existing.file_name() else {
-            return Err(arch("hardlink relocated symlink escape"));
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return Err(arch("hardlink relocated symlink escape"));
-        };
-        existing = parent;
-    }
+    Ok(())
 }
 
 fn resolve_hardlink_root(rel: &Path, parents: &HashMap<PathBuf, PathBuf>) -> PathBuf {
@@ -488,7 +517,7 @@ fn copy_exact(
     rel: &Path,
 ) -> Result<(), MergeError> {
     while rem > 0 {
-        let want = (rem as usize).min(buf.len());
+        let want = rem.min(buf.len() as u64) as usize;
         let n = match reader.read(&mut buf[..want]) {
             Ok(0) => return Err(arch(format!("truncated tar entry '{}'", rel.display()))),
             Ok(n) => n,

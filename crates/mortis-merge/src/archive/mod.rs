@@ -106,7 +106,15 @@ pub fn decompress_reader<'a>(
 /// Extracts a tar stream (ustar/GNU/PAX incl. `SCHILY.xattr.*`, ownership,
 /// hardlinks, symlinks, modes, mtimes) into `dest_dir`, rejecting path traversal.
 pub fn extract_tar_to_dir(reader: &mut dyn Read, dest_dir: &Path) -> Result<(), MergeError> {
-    extract_tar_impl(reader, dest_dir, None, Path::new("/"), ExtractPolicy::Full).map(|_| ())
+    extract_tar_impl(
+        reader,
+        dest_dir,
+        None,
+        Path::new("/"),
+        ExtractPolicy::Full,
+        false,
+    )
+    .map(|_| ())
 }
 
 /// Extracts a tar stream into `dest_dir` and returns any extracted
@@ -115,8 +123,15 @@ pub fn extract_tar_with_xattrs(
     reader: &mut dyn Read,
     dest_dir: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
-    extract_tar_impl(reader, dest_dir, None, Path::new("/"), ExtractPolicy::Full)
-        .map(|(xattrs, _)| xattrs)
+    extract_tar_impl(
+        reader,
+        dest_dir,
+        None,
+        Path::new("/"),
+        ExtractPolicy::Full,
+        false,
+    )
+    .map(|(xattrs, _)| xattrs)
 }
 
 /// Like [`extract_tar_with_xattrs`], resolving `uname`/`gname` ownership
@@ -126,7 +141,8 @@ pub fn extract_tar_with_xattrs_for_root(
     dest_dir: &Path,
     root: &Path,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, Vec<u8>>>, MergeError> {
-    extract_tar_impl(reader, dest_dir, None, root, ExtractPolicy::Full).map(|(xattrs, _)| xattrs)
+    extract_tar_impl(reader, dest_dir, None, root, ExtractPolicy::Full, false)
+        .map(|(xattrs, _)| xattrs)
 }
 
 /// Extracts a `.gpkg.tar` archive into `work_dir` in a single sequential pass
@@ -159,14 +175,24 @@ pub fn extract_binpkg_from_file(
     work_dir: &Path,
     root: &Path,
 ) -> Result<ExtractedBinpkg, MergeError> {
-    extract_binpkg_from_file_with_owners(file, pkg_path, work_dir, root).map(|(ext, _)| ext)
+    extract_binpkg_from_file_inner(file, pkg_path, work_dir, root, false).map(|(ext, _)| ext)
 }
 
 pub(crate) fn extract_binpkg_from_file_with_owners(
+    file: File,
+    pkg_path: &Path,
+    work_dir: &Path,
+    root: &Path,
+) -> Result<(ExtractedBinpkg, Vec<ExtractedOwnerEntry>), MergeError> {
+    extract_binpkg_from_file_inner(file, pkg_path, work_dir, root, true)
+}
+
+fn extract_binpkg_from_file_inner(
     mut file: File,
     pkg_path: &Path,
     work_dir: &Path,
     root: &Path,
+    collect_owners: bool,
 ) -> Result<(ExtractedBinpkg, Vec<ExtractedOwnerEntry>), MergeError> {
     let (metadata_dir, image_dir) = (work_dir.join("build-info"), work_dir.join("image"));
     fs::create_dir_all(&metadata_dir).at(&metadata_dir)?;
@@ -188,8 +214,15 @@ pub(crate) fn extract_binpkg_from_file_with_owners(
             return Err(arch("unsupported legacy .tbz2/xpak format (use .gpkg.tar)"));
         }
     }
-    let (prefix, binpkg_md5, image_xattrs, image_owners) =
-        extract_gpkg_single_pass(file, pkg_path, file_len, &metadata_dir, &image_dir, root)?;
+    let (prefix, binpkg_md5, image_xattrs, image_owners) = extract_gpkg_single_pass(
+        file,
+        pkg_path,
+        file_len,
+        &metadata_dir,
+        &image_dir,
+        root,
+        collect_owners,
+    )?;
     ensure_category_and_pf(&metadata_dir, pkg_path, &prefix)?;
     Ok((
         ExtractedBinpkg {
@@ -370,6 +403,7 @@ fn extract_gpkg_single_pass(
     metadata_dir: &Path,
     image_dir: &Path,
     root: &Path,
+    collect_owners: bool,
 ) -> Result<(String, String, XattrMap, Vec<ExtractedOwnerEntry>), MergeError> {
     let (prefix, expected) = index_gpkg_manifest(&mut file, pkg_path, file_len)?;
     file.seek(SeekFrom::Start(0)).at(pkg_path)?;
@@ -446,8 +480,16 @@ fn extract_gpkg_single_pass(
                 inner: prefixed,
                 hasher: MultiHasher::for_digests(digests),
             };
-            let extract_res = decompress_reader(comp, Box::new(&mut hashed))
-                .and_then(|mut dec| extract_tar_impl(&mut dec, dest, Some(strip), root, policy));
+            let extract_res = decompress_reader(comp, Box::new(&mut hashed)).and_then(|mut dec| {
+                extract_tar_impl(
+                    &mut dec,
+                    dest,
+                    Some(strip),
+                    root,
+                    policy,
+                    collect_owners && keep_xattrs,
+                )
+            });
             // Always drain remaining member bytes and verify digest FIRST so a
             // tampered archive reports a clean digest mismatch.
             io::copy(&mut hashed, &mut io::sink()).at(pkg_path)?;
