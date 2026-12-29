@@ -592,8 +592,14 @@ impl<'a> PortageProvider<'a> {
     }
 
     /// Ranking between two visible non-VDB candidates (lower `Ordering` = preferred).
-    /// D-13 binpkg tie-breakers: `(binpkg_use_mismatch asc, repo_priority desc,
-    /// build_time desc, build_id desc, is_remote asc)`.
+    ///
+    /// Binpkg tie-breakers follow Portage 3.0.83 (`dbapi._cmp_cpv` + `bintree.py`):
+    /// - Under explicit `--binpkg-respect-use=n`, USE mismatch is ignored and
+    ///   newest `build_time` wins, with local `$PKGDIR` shadowing identical
+    ///   remote copies (`bintree.py:392`).
+    /// - Otherwise (`--binpkg-respect-use=y` or default `auto`), prefer closer
+    ///   USE match, higher remote `binrepos.conf` priority, newest `build_time`,
+    ///   highest `build_id`, and local `$PKGDIR` over an identical remote copy.
     pub(super) fn cmp_replacement(
         &self,
         a: &CandidateMeta,
@@ -606,12 +612,20 @@ impl<'a> PortageProvider<'a> {
             .then_with(|| b.is_binpkg.cmp(&a.is_binpkg))
             .then_with(|| {
                 if a.is_binpkg && b.is_binpkg {
-                    a.binpkg_use_mismatch
-                        .cmp(&b.binpkg_use_mismatch)
-                        .then_with(|| b.repo_priority.cmp(&a.repo_priority))
-                        .then_with(|| b.build_time.cmp(&a.build_time))
-                        .then_with(|| b.build_id.cmp(&a.build_id))
-                        .then_with(|| a.is_remote.cmp(&b.is_remote))
+                    if self.request.binpkg_respect_use == Some(false) {
+                        b.build_time
+                            .cmp(&a.build_time)
+                            .then_with(|| a.is_remote.cmp(&b.is_remote))
+                            .then_with(|| b.repo_priority.cmp(&a.repo_priority))
+                            .then_with(|| b.build_id.cmp(&a.build_id))
+                    } else {
+                        a.binpkg_use_mismatch
+                            .cmp(&b.binpkg_use_mismatch)
+                            .then_with(|| b.repo_priority.cmp(&a.repo_priority))
+                            .then_with(|| b.build_time.cmp(&a.build_time))
+                            .then_with(|| b.build_id.cmp(&a.build_id))
+                            .then_with(|| a.is_remote.cmp(&b.is_remote))
+                    }
                 } else {
                     std::cmp::Ordering::Equal
                 }

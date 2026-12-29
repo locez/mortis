@@ -536,7 +536,7 @@ fn d08_slot_implicit_vs_explicit_same_subslot_equivalence() {
 
 #[test]
 fn d13_binpkg_tie_breaker_ordering() {
-    // 1. Newer remote binpkg beats stale local binpkg of same version.
+    // 1. Newer remote binpkg beats stale local binpkg of same version (`build_time desc`).
     let mut eco = EcoBuilder::new();
     eco.repo("app-misc/pkg-1.0");
     eco.binpkg("app-misc/pkg-1.0", 1).build_time(100);
@@ -552,7 +552,9 @@ fn d13_binpkg_tie_breaker_ordering() {
     assert_eq!(plan.actions[0].build_id, Some(2));
     assert!(plan.actions[0].is_remote_binpkg);
 
-    // 2. Exact USE match beats mismatched USE under --binpkg-respect-use=n even with older build_time.
+    // 2. Portage 3.0.83 parity: under `--binpkg-respect-use=n`, newest `build_time`
+    //    wins even if its USE differs from config; under `--binpkg-respect-use=y`,
+    //    the mismatched newer binpkg is excluded so the older matching binpkg wins.
     let mut eco_use = EcoBuilder::new();
     eco_use.make_use("ssl");
     eco_use.repo("app-misc/pkg-1.0").iuse("ssl");
@@ -566,14 +568,23 @@ fn d13_binpkg_tie_breaker_ordering() {
         .iuse("ssl")
         .build_time(500)
         .remote("main", "https://binhost.example", None);
-    let mut ru = req(&["app-misc/pkg"]);
-    ru.getbinpkg = true;
-    ru.binpkg_respect_use = Some(false);
-    let plan_use = Engine::resolve_loaded(&eco_use.build(), &ru);
-    assert!(plan_use.is_resolved(), "{:?}", plan_use.conflict);
-    assert_eq!(plan_use.actions[0].build_id, Some(1));
+    let built_use = eco_use.build();
+    let mut ru_n = req(&["app-misc/pkg"]);
+    ru_n.getbinpkg = true;
+    ru_n.binpkg_respect_use = Some(false);
+    let plan_use_n = Engine::resolve_loaded(&built_use, &ru_n);
+    assert!(plan_use_n.is_resolved(), "{:?}", plan_use_n.conflict);
+    assert_eq!(plan_use_n.actions[0].build_id, Some(2));
 
-    // 3. Higher binhost priority beats lower priority; identical local copy beats remote.
+    let mut ru_y = req(&["app-misc/pkg"]);
+    ru_y.getbinpkg = true;
+    ru_y.binpkg_respect_use = Some(true);
+    let plan_use_y = Engine::resolve_loaded(&built_use, &ru_y);
+    assert!(plan_use_y.is_resolved(), "{:?}", plan_use_y.conflict);
+    assert_eq!(plan_use_y.actions[0].build_id, Some(1));
+
+    // 3. Newer `build_time` beats older higher-priority binhost; equal `(build_time, build_id)`
+    //    breaks ties by higher binhost priority; identical local copy beats remote.
     let mut eco_prio = EcoBuilder::new();
     eco_prio.config.binrepos.push(BinrepoConfig {
         name: "low".into(),
@@ -593,12 +604,12 @@ fn d13_binpkg_tie_breaker_ordering() {
     });
     eco_prio.repo("app-misc/pkg-1.0");
     eco_prio
-        .binpkg("app-misc/pkg-1.0", 1)
-        .build_time(999)
+        .binpkg("app-misc/pkg-1.0", 2)
+        .build_time(500)
         .remote("low", "https://low.example", None);
     eco_prio
         .binpkg("app-misc/pkg-1.0", 2)
-        .build_time(100)
+        .build_time(500)
         .remote("high", "https://high.example", None);
     let plan_prio = Engine::resolve_loaded(&eco_prio.build(), &r);
     assert!(plan_prio.is_resolved(), "{:?}", plan_prio.conflict);
