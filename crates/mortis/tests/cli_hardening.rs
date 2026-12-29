@@ -689,3 +689,39 @@ fn empty_plan_ask_fail_fast_custom_set_post_weave_and_json_purity() {
     assert_eq!(events[1]["event"], "hook_error");
     assert_eq!(events[1]["hook"], "post-abort");
 }
+
+#[test]
+fn config_preserves_emerge_arguments_and_status_and_rejects_pretend() {
+    let fx = CliFixture::with_portage("hardening", "config");
+    fx.write_script(
+        "bin/emerge",
+        r#"#!/bin/sh
+test -z "$PYTHONPATH" || exit 99
+printf '%s\n' "$@"
+exit 37
+"#,
+    );
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .env("PATH", fx.dir.join("bin"))
+            .env("PYTHONPATH", "/ignored")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[
+        "-av",
+        "--config",
+        "--ignore-default-opts",
+        "=app-misc/demo-1",
+    ]);
+    assert_eq!(out.status.code(), Some(37));
+    assert_eq!(
+        out.stdout,
+        b"--config\n--ask=y\n--verbose=y\n--ignore-default-opts\n=app-misc/demo-1\n"
+    );
+    let out = run(&["config", "--pretend", "demo"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--pretend"));
+}

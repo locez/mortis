@@ -250,6 +250,8 @@ pub(crate) enum Command {
     Weave(WeaveArgs),
     /// `mortis prune ...` / `mortis -c ...` / `mortis --depclean ...`
     Prune(PruneArgs),
+    /// Validated arguments for an interactive `emerge --config` invocation.
+    Config(Vec<OsString>),
     /// Standalone `mortis --deselect [OPTIONS] <atoms...>`
     Deselect(DeselectArgs),
     /// `mortis search ...` / `mortis -s` / `-S` / `-I` / `--upgradable` / `--overlay` / `--repo`
@@ -487,6 +489,9 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     if first == "upgrade" {
         return parse_weave(lexopt::Parser::from_args(raw.into_iter().skip(1)), true);
     }
+    if first == "config" {
+        return parse_config(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
     if first == "prune" {
         return prune::parse_prune(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
@@ -524,6 +529,9 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
         return extra::parse_complete(raw.into_iter().skip(1));
     }
     if first.to_str().is_some_and(|s| s.starts_with('-')) {
+        if prune::scan_flag(raw.iter().map(|s| s.to_str()), |tok| tok == "--config") {
+            return parse_config(lexopt::Parser::from_args(raw));
+        }
         // Top-level emerge/eix muscle memory:
         // 1. `-c`/`--depclean` -> `prune`
         // 2. standalone `--deselect` -> `deselect`
@@ -550,6 +558,67 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
         return parse_weave(lexopt::Parser::from_args(raw), false);
     }
     Err(extra::unknown_bare_error(first))
+}
+
+/// Keep action selection in Mortis and installed-atom resolution in Portage.
+/// Rebuild argv from allowed options so a target can never change the action.
+fn parse_config(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
+    let mut args = Vec::<OsString>::new();
+    let mut target = None;
+    let mut color = ColorChoice::Auto;
+    while let Some(arg) = parser.next()? {
+        match arg {
+            Long("config") => {}
+            Short('h') | Long("help") => return Ok(Command::Help(Some(HelpTopic::Config), color)),
+            Short('V') | Long("version") => return Ok(Command::Version),
+            Short('p') | Long("pretend" | "dry-run") => {
+                return Err("emerge --config does not support --pretend or --dry-run".into());
+            }
+            Short('a') => args.push("--ask=y".into()),
+            Short('y') | Long("yes") => args.push("--ask=n".into()),
+            Short('v') => args.push("--verbose=y".into()),
+            Short('q') => args.push("--quiet=y".into()),
+            Long(name @ ("ask" | "verbose" | "quiet")) => {
+                let name = name.to_owned();
+                let value = if opt_yes_no(&mut parser, &name)? {
+                    "y"
+                } else {
+                    "n"
+                };
+                args.push(format!("--{name}={value}").into());
+            }
+            Long("ignore-default-opts") => args.push("--ignore-default-opts".into()),
+            Long("color") => color = parse_color(&parser.value()?)?,
+            Long(name @ ("root" | "config-root")) => {
+                let name = name.to_owned();
+                let raw = parser.value()?;
+                if raw.is_empty() || raw.as_encoded_bytes().starts_with(b"-") {
+                    return Err(format!("expected a path for --{name}").into());
+                }
+                let mut opt = OsString::from(format!("--{name}="));
+                opt.push(crate::startup::parse_cli_root_path(raw));
+                args.push(opt);
+            }
+            Value(value) => {
+                if target.is_some()
+                    || value.is_empty()
+                    || value.as_encoded_bytes().starts_with(b"-")
+                    || value.as_encoded_bytes().starts_with(b"@")
+                {
+                    return Err("--config requires exactly one installed package atom".into());
+                }
+                target = Some(value);
+            }
+            _ => return Err(arg.unexpected()),
+        }
+    }
+    match color {
+        ColorChoice::Always => args.push("--color=y".into()),
+        ColorChoice::Never => args.push("--color=n".into()),
+        ColorChoice::Auto => {}
+    }
+    args.push(target.ok_or("--config requires exactly one installed package atom")?);
+    Ok(Command::Config(args))
 }
 
 fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {

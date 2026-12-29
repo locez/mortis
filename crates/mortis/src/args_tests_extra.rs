@@ -551,3 +551,60 @@ fn d14_changed_deps_complete_graph_and_selective_cli_flags() {
     assert_eq!(r1.request.selective, Some(true));
     assert!(r1.explicit.selective);
 }
+
+#[test]
+fn config_validates_one_installed_target_and_only_config_options() {
+    let want = Command::Config(
+        ["--ask=y", "--verbose=y", "=app-misc/demo-1:0"]
+            .map(OsString::from)
+            .to_vec(),
+    );
+    for line in [
+        "config -av =app-misc/demo-1:0",
+        "-av --config =app-misc/demo-1:0",
+        "--config --ask=yes --verbose=y =app-misc/demo-1:0",
+    ] {
+        assert_eq!(parse_line(line).unwrap(), want);
+    }
+    assert_eq!(
+        parse_line("--config -h").unwrap(),
+        Command::Help(Some(HelpTopic::Config), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("config --config-root /etc/test --root=/tmp/root -y --color=never demo")
+            .unwrap(),
+        Command::Config(
+            [
+                "--config-root=/etc/test",
+                "--root=/tmp/root",
+                "--ask=n",
+                "--color=n",
+                "demo"
+            ]
+            .map(OsString::from)
+            .to_vec()
+        )
+    );
+    for line in [
+        "config",
+        "--config @world",
+        "config demo demo",
+        "-ap --config demo",
+        "config --dry-run demo",
+        "--sync --config demo",
+        "--config -c demo",
+        "config -- --unmerge",
+        "config --root --pretend demo",
+        "config --ask=bad demo",
+    ] {
+        assert!(parse_line(line).is_err(), "{line}");
+    }
+    assert!(matches!(
+        parse_line("-p --config-root /tmp/demo demo"),
+        Ok(Command::Weave(_))
+    ));
+    assert!(matches!(
+        parse_line("-p -- --config"),
+        Ok(Command::Weave(_))
+    ));
+}

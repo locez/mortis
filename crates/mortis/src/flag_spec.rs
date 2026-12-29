@@ -34,13 +34,14 @@ pub(crate) const BELONGS: u32 = 1 << 13;
 pub(crate) const USE: u32 = 1 << 14;
 pub(crate) const DOCTOR: u32 = 1 << 15;
 pub(crate) const DEPS: u32 = 1 << 16;
+pub(crate) const CONFIG: u32 = 1 << 17;
 
 pub(crate) const QUERY: u32 = SEARCH | WHY | SHOW | DEPS;
 pub(crate) const SOLVER: u32 = RESOLVE | WEAVE | UPGRADE | FETCH;
 pub(crate) const EXEC: u32 = WEAVE | UPGRADE;
 pub(crate) const ALL_OUTPUT: u32 =
     SOLVER | FETCH_OWNED | PRUNE | DESELECT | QUERY | SYNC | FILES | BELONGS | USE | DOCTOR;
-pub(crate) const COMMON: u32 = ALL_OUTPUT | COMPLETIONS;
+pub(crate) const COMMON: u32 = ALL_OUTPUT | CONFIG | COMPLETIONS;
 
 /// Help output topic (`None` = top-level `mortis --help`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,8 @@ pub(crate) enum HelpTopic {
     Weave,
     /// `mortis prune --help`
     Prune,
+    /// `mortis config --help`
+    Config,
     /// `mortis --deselect --help`
     Deselect,
     /// `mortis resolve --help`
@@ -86,6 +89,7 @@ impl HelpTopic {
             Self::Upgrade => UPGRADE,
             Self::Weave => WEAVE,
             Self::Prune => PRUNE,
+            Self::Config => CONFIG,
             Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
@@ -311,14 +315,14 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     opt_yn(
         Some('a'),
         "ask",
-        EXEC | PRUNE | DESELECT,
+        EXEC | PRUNE | DESELECT | CONFIG,
         Com,
-        "Show preview and prompt before merging/unmerging",
+        "Prompt before merging, unmerging or configuring",
     ),
     bare(
         Some('y'),
         "yes",
-        EXEC | PRUNE | DESELECT,
+        EXEC | PRUNE | DESELECT | CONFIG,
         Com,
         "Skip confirmation prompt (overrides EMERGE_DEFAULT_OPTS --ask)",
     ),
@@ -439,6 +443,13 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SYNC,
         Com,
         "Concurrent repository syncs [bare: CPUs; default: 4]",
+    ),
+    bare(
+        None,
+        "config",
+        CONFIG,
+        Com,
+        "Run pkg_config via emerge for one installed package",
     ),
     // --- Prune & exclude common options ---
     bare(
@@ -564,17 +575,23 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     opt_yn(
         Some('v'),
         "verbose",
-        ALL_OUTPUT,
+        ALL_OUTPUT | CONFIG,
         Com,
         "Verbose output (full USE flags, detailed chains)",
     ),
-    opt_yn(Some('q'), "quiet", ALL_OUTPUT, Com, "Quiet/compact output"),
+    opt_yn(
+        Some('q'),
+        "quiet",
+        ALL_OUTPUT | CONFIG,
+        Com,
+        "Quiet/compact output",
+    ),
     flag(
         None,
         "color",
         Some("=y|n|auto"),
         ValueKind::Choices(COLOR_VALUES),
-        ALL_OUTPUT,
+        ALL_OUTPUT | CONFIG,
         Com,
         "Color output (auto, y/always, n/never) [inherits EMERGE_DEFAULT_OPTS]",
     ),
@@ -826,16 +843,20 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     bare(
         None,
         "ignore-default-opts",
-        ALL_OUTPUT,
+        ALL_OUTPUT | CONFIG,
         Adv,
         "Ignore EMERGE_DEFAULT_OPTS from make.conf / env",
     ),
     dir_flag(
         "config-root",
-        ALL_OUTPUT,
+        ALL_OUTPUT | CONFIG,
         "Alternate PORTAGE_CONFIGROOT directory",
     ),
-    dir_flag("root", ALL_OUTPUT, "Alternate target ROOT (VDB + world)"),
+    dir_flag(
+        "root",
+        ALL_OUTPUT | CONFIG,
+        "Alternate target ROOT (VDB + world)",
+    ),
     flag(
         None,
         "repo-override",

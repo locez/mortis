@@ -100,6 +100,20 @@ fn main() -> ExitCode {
             };
             res.unwrap_or_else(|err| report_error(&err, json_err, color))
         }
+        Ok(Command::Config(args)) => {
+            use std::os::unix::process::CommandExt;
+
+            // pkg_config can prompt on the controlling terminal. Replace Mortis
+            // so emerge keeps the foreground process group and owns the exit status.
+            let mut cmd = tokio::process::Command::new("emerge");
+            mortis_exec::portage_merge::scrub_portage_subprocess_env(&mut cmd);
+            let err = cmd.arg("--config").args(args).as_std_mut().exec();
+            report_error(
+                &format!("cannot execute emerge --config: {err}"),
+                false,
+                sniffed_color,
+            )
+        }
         Ok(Command::Prune(args)) => {
             let (json_err, color) = (args.output != Output::Human, args.color);
             cmd_prune::prune_cmd(args).unwrap_or_else(|err| report_error(&err, json_err, color))

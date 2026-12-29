@@ -54,6 +54,13 @@ pub(crate) fn render_help_with(topic: Option<HelpTopic>, style: Style) -> String
                     style.paint("1", "mortis")
                 );
             }
+            if t == HelpTopic::Config {
+                let _ = writeln!(
+                    out,
+                    "       {} --config [OPTIONS] <atom>",
+                    style.paint("1", "mortis")
+                );
+            }
             if t == HelpTopic::Sync {
                 let _ = writeln!(
                     out,
@@ -112,6 +119,10 @@ fn render_top_level(out: &mut String, style: Style) {
         (
             "-pc / -ac [targets]",
             "Preview / interactive depclean (-> prune)",
+        ),
+        (
+            "--config <atom>",
+            "Configure an installed package (-> config)",
         ),
         (
             "--deselect <atoms...>",

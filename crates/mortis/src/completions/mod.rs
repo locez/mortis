@@ -23,12 +23,13 @@ use crate::args::{
     has_standalone_sync_str, has_top_level_search_trigger_str,
 };
 use crate::flag_spec::{
-    self, BELONGS, BOOL_YN_VALUES, COMPLETIONS, DEPS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, PRUNE,
-    RESOLVE, SEARCH, SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY,
+    self, BELONGS, BOOL_YN_VALUES, COMPLETIONS, CONFIG, DEPS, DESELECT, DOCTOR, FETCH, FILES,
+    FLAGS, PRUNE, RESOLVE, SEARCH, SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind,
+    WEAVE, WHY,
 };
 use crate::startup::normalize_root_opt;
 
-const TOP_LEVEL_FLAG_SCOPE: u32 = WEAVE | PRUNE | DESELECT | SEARCH | SYNC;
+const TOP_LEVEL_FLAG_SCOPE: u32 = WEAVE | PRUNE | CONFIG | DESELECT | SEARCH | SYNC;
 
 /// Single completion candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +108,7 @@ enum Context {
     Weave,
     Upgrade,
     Prune,
+    Config,
     Deselect,
     Resolve,
     Fetch,
@@ -128,6 +130,7 @@ impl Context {
             Self::Root | Self::Weave => WEAVE,
             Self::Upgrade => UPGRADE,
             Self::Prune => PRUNE,
+            Self::Config => CONFIG,
             Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
             Self::Fetch => FETCH,
@@ -249,6 +252,7 @@ pub(crate) fn complete_words(
         Context::Weave
         | Context::Upgrade
         | Context::Prune
+        | Context::Config
         | Context::Deselect
         | Context::Resolve
         | Context::Fetch
@@ -288,7 +292,7 @@ pub(crate) fn complete_words(
     //    - `sync`: configured repos
     //    - `--deselect`: `@world`
     //    - `weave` / `upgrade` with `--resume`: takes no package targets
-    //    - `prune` / `files` / `why` (without `-a`) / `search -I|-u|--installed|--upgradable`: VDB-only
+    //    - `prune` / `config` / `files` / `why` (without `-a`) / `search -I|-u|--installed|--upgradable`: VDB-only
     //    - `belongs` / `use` / `doctor`: defer to shell files (`belongs`) or no package atoms
     //    - `upgrade` / `show` / `deps` / `why -a`: installed-prioritized repo atoms
     //    - others: repo atoms
@@ -296,7 +300,7 @@ pub(crate) fn complete_words(
         Context::Sync => spec::complete_sync_repos(&config_root, &root, &repo_overrides, cur),
         Context::Deselect => spec::complete_world_atoms(&root, cur),
         Context::Weave | Context::Upgrade if has_resume_flag(sub_args) => Vec::new(),
-        Context::Prune | Context::Files => atoms::complete_vdb_atoms(&root, cur),
+        Context::Prune | Context::Config | Context::Files => atoms::complete_vdb_atoms(&root, cur),
         Context::Why if why_args_all_packages(sub_args) => {
             atoms::complete_repo_atoms(&config_root, &root, &repo_overrides, cur, true)
         }
@@ -382,6 +386,7 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
     match first {
         "upgrade" => (Context::Upgrade, &prev[1..]),
         "weave" => (Context::Weave, &prev[1..]),
+        "config" => (Context::Config, &prev[1..]),
         "prune" => (Context::Prune, &prev[1..]),
         "resolve" => (Context::Resolve, &prev[1..]),
         "fetch" => (Context::Fetch, &prev[1..]),
@@ -396,7 +401,11 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         "doctor" => (Context::Doctor, &prev[1..]),
         "completions" => (Context::Completions, &prev[1..]),
         s if s.starts_with('-') => {
-            if has_depclean_flag_str(prev) {
+            if crate::args::prune::scan_flag(prev.iter().map(|s| Some(s.as_str())), |tok| {
+                tok == "--config"
+            }) {
+                (Context::Config, prev)
+            } else if has_depclean_flag_str(prev) {
                 (Context::Prune, prev)
             } else if has_standalone_deselect_str(prev) {
                 (Context::Deselect, prev)

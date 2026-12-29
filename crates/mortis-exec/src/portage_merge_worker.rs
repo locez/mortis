@@ -56,9 +56,9 @@ const PORTAGE_SHELL_SANDBOX_SCRUB: &[&str] = &[
 ];
 
 /// Scrubs ambient Python, shell, sandbox, Make, and `BASH_FUNC_*` variables
-/// from `cmd` before spawning Portage subprocesses (`MergeWorker` and
+/// from `cmd` before spawning Portage subprocesses (`MergeWorker`, `emerge --config` and
 /// `PortageBuildRunner`).
-pub(crate) fn scrub_portage_subprocess_env(cmd: &mut Command) {
+pub fn scrub_portage_subprocess_env(cmd: &mut Command) {
     for key in PYTHON_ENV_SCRUB {
         cmd.env_remove(key);
     }

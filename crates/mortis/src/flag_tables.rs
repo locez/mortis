@@ -32,6 +32,12 @@ pub(crate) const SUBCOMMANDS: &[SubcommandSpec] = &[
         "Resolve, prefetch, parallel-build, and serially merge",
     ),
     sub(
+        "config",
+        HelpTopic::Config,
+        "config [OPTIONS] <atom>",
+        "Run an installed package's pkg_config via emerge",
+    ),
+    sub(
         "prune",
         HelpTopic::Prune,
         "prune [OPTIONS] [targets...]",
