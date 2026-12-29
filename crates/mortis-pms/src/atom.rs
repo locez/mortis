@@ -293,17 +293,19 @@ impl DepAtom {
 }
 
 pub(crate) fn parse_eapi_version(eapi: &str) -> Result<u32, ParseError> {
-    let trimmed = eapi.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ParseError::new(eapi, "unsupported EAPI"));
+    match eapi.trim_ascii() {
+        "0" => Ok(0),
+        "1" => Ok(1),
+        "2" => Ok(2),
+        "3" => Ok(3),
+        "4" => Ok(4),
+        "5" => Ok(5),
+        "6" => Ok(6),
+        "7" => Ok(7),
+        "8" => Ok(8),
+        "9" => Ok(9),
+        _ => Err(ParseError::new(eapi, "unsupported EAPI")),
     }
-    let ver: u32 = trimmed
-        .parse()
-        .map_err(|_| ParseError::new(eapi, "unsupported EAPI"))?;
-    if ver > 9 {
-        return Err(ParseError::new(eapi, "unsupported EAPI"));
-    }
-    Ok(ver)
 }
 
 pub(crate) fn matches_ver_op(op: VerOp, target: &Version, candidate: &Version) -> bool {
@@ -651,8 +653,20 @@ mod tests {
 
         assert!(plain.validate_eapi("0").is_ok());
         assert!(plain.validate_eapi("8").is_ok());
+        assert!(plain.validate_eapi(" 8\n").is_ok());
         assert!(plain.validate_eapi("9").is_ok());
-        for bad_eapi in ["", "10", "foo", "-1", "8-r1"] {
+        for bad_eapi in [
+            "",
+            "00",
+            "08",
+            "0000000008",
+            "\u{00a0}8",
+            "\u{2003}8\u{2003}",
+            "10",
+            "foo",
+            "-1",
+            "8-r1",
+        ] {
             assert!(plain.validate_eapi(bad_eapi).is_err(), "{bad_eapi:?}");
         }
 

@@ -26,7 +26,8 @@ fn real_gentoo_nested_depend_expressions() {
         virtual/pkgconfig::gentoo
     ";
 
-    let DepExpr::AllOf(top) = parse_dep_expr(dep).unwrap() else {
+    let dep_expr = parse_dep_expr(dep).unwrap();
+    let DepExpr::AllOf(top) = &dep_expr else {
         panic!("expected top-level AllOf");
     };
     assert_eq!(top.len(), 5);
@@ -152,7 +153,8 @@ fn real_gentoo_src_uri_patterns() {
         !minimal? ( mirror+https://cdn.example/extras.tar.zst )
         proprietary-blob-1.0_(linux64).bin
     ";
-    let DepExpr::AllOf(items) = parse_src_uri(src).unwrap() else {
+    let src_expr = parse_src_uri(src).unwrap();
+    let DepExpr::AllOf(items) = &src_expr else {
         panic!("expected AllOf");
     };
     assert_eq!(items.len(), 5);
@@ -258,7 +260,8 @@ fn real_gentoo_required_use_and_license() {
     assert!(!parsed.evaluate(false, &mut |f| vulkan_headless.contains(f)));
 
     let lic = "GPL-2+ LGPL-2.1+ || ( MPL-2.0 MIT Apache-2.0 ) bindist? ( !free? ( all-rights-reserved ) )";
-    let DepExpr::AllOf(lic_items) = parse_license(lic).unwrap() else {
+    let lic_expr = parse_license(lic).unwrap();
+    let DepExpr::AllOf(lic_items) = &lic_expr else {
         panic!("expected AllOf");
     };
     assert_eq!(lic_items.len(), 4);

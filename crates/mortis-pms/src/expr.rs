@@ -1,7 +1,9 @@
-//! Recursive-descent parsers and AST types for PMS §8.2 expressions:
-//! `*DEPEND`, `SRC_URI`, `LICENSE`, and `REQUIRED_USE`.
+//! Iterative parsers and AST types for PMS §8.2 expressions:
+//! `*DEPEND`, `SRC_URI`, `LICENSE`, `RESTRICT`/`PROPERTIES`, and `REQUIRED_USE`.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::slice;
 
 use crate::atom::parse_eapi_version;
 use crate::cpv::{valid_license_name, valid_restrict_or_property, valid_use_flag};
@@ -12,7 +14,7 @@ const MAX_NESTING_DEPTH: usize = 256;
 /// Generic PMS dependency expression AST for `*DEPEND`, `SRC_URI`, and `LICENSE`.
 ///
 /// Top-level parsers always return `DepExpr::AllOf(items)`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Eq)]
 pub enum DepExpr<T> {
     /// A single leaf item (`DepAtom`, `SrcUriEntry`, or license name).
     Item(T),
@@ -31,21 +33,179 @@ pub enum DepExpr<T> {
     },
 }
 
+/// Shared iterative tree cloner (`O(1)` call stack) for recursive AST enums.
+fn clone_tree_iter<'a, Node>(
+    root: &'a Node,
+    mut start: impl FnMut(&'a Node) -> Result<Node, (Node, slice::Iter<'a, Node>)>,
+    mut push_child: impl FnMut(&mut Node, Node),
+) -> Node {
+    let mut frames: Vec<(Node, slice::Iter<'a, Node>)> = Vec::new();
+    let mut cur: Option<&'a Node> = Some(root);
+    let mut built: Option<Node> = None;
+
+    loop {
+        if let Some(node) = cur.take() {
+            match start(node) {
+                Ok(leaf) => built = Some(leaf),
+                Err(frame) => frames.push(frame),
+            }
+            continue;
+        }
+        if let Some(val) = built.take() {
+            let Some((frame, _)) = frames.last_mut() else {
+                return val;
+            };
+            push_child(frame, val);
+        }
+        let Some((_, iter)) = frames.last_mut() else {
+            unreachable!("root clone always produces a value");
+        };
+        if let Some(next) = iter.next() {
+            cur = Some(next);
+        } else {
+            let (frame, _) = frames.pop().expect("frame exists");
+            built = Some(frame);
+        }
+    }
+}
+
+impl<T> DepExpr<T> {
+    fn push_child(&mut self, child: Self) {
+        match self {
+            Self::AllOf(v) | Self::AnyOf(v) | Self::UseCond { body: v, .. } => v.push(child),
+            Self::Item(_) => unreachable!("leaf cannot hold children"),
+        }
+    }
+
+    fn take_children(&mut self) -> Vec<Self> {
+        match self {
+            Self::Item(_) => Vec::new(),
+            Self::AllOf(v) | Self::AnyOf(v) | Self::UseCond { body: v, .. } => std::mem::take(v),
+        }
+    }
+
+    fn try_for_each_item<E>(&self, mut f: impl FnMut(&T) -> Result<(), E>) -> Result<(), E> {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Item(item) => f(item)?,
+                Self::AllOf(items) | Self::AnyOf(items) | Self::UseCond { body: items, .. } => {
+                    stack.extend(items.iter().rev());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T> Drop for DepExpr<T> {
+    fn drop(&mut self) {
+        let mut stack = self.take_children();
+        while let Some(mut node) = stack.pop() {
+            stack.extend(node.take_children());
+        }
+    }
+}
+
+impl<T: Clone> Clone for DepExpr<T> {
+    fn clone(&self) -> Self {
+        clone_tree_iter(
+            self,
+            |node| match node {
+                Self::Item(item) => Ok(Self::Item(item.clone())),
+                Self::AllOf(v) => Err((Self::AllOf(Vec::with_capacity(v.len())), v.iter())),
+                Self::AnyOf(v) => Err((Self::AnyOf(Vec::with_capacity(v.len())), v.iter())),
+                Self::UseCond {
+                    flag,
+                    negated,
+                    body,
+                } => Err((
+                    Self::UseCond {
+                        flag: flag.clone(),
+                        negated: *negated,
+                        body: Vec::with_capacity(body.len()),
+                    },
+                    body.iter(),
+                )),
+            },
+            Self::push_child,
+        )
+    }
+}
+
+impl<T: PartialEq> PartialEq for DepExpr<T> {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Item(x), Self::Item(y)) if x == y => {}
+                (Self::AllOf(xs), Self::AllOf(ys)) | (Self::AnyOf(xs), Self::AnyOf(ys))
+                    if xs.len() == ys.len() =>
+                {
+                    stack.extend(xs.iter().zip(ys));
+                }
+                (
+                    Self::UseCond {
+                        flag: f1,
+                        negated: n1,
+                        body: b1,
+                    },
+                    Self::UseCond {
+                        flag: f2,
+                        negated: n2,
+                        body: b2,
+                    },
+                ) if f1 == f2 && n1 == n2 && b1.len() == b2.len() => {
+                    stack.extend(b1.iter().zip(b2));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl<T: Hash> Hash for DepExpr<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Item(item) => {
+                    0u8.hash(state);
+                    item.hash(state);
+                }
+                Self::AllOf(items) => {
+                    1u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+                Self::AnyOf(items) => {
+                    2u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+                Self::UseCond {
+                    flag,
+                    negated,
+                    body,
+                } => {
+                    3u8.hash(state);
+                    flag.hash(state);
+                    negated.hash(state);
+                    body.len().hash(state);
+                    stack.extend(body.iter().rev());
+                }
+            }
+        }
+    }
+}
+
 impl DepExpr<DepAtom> {
     /// Validates that every [`DepAtom`] in this expression uses only syntax
     /// permitted in `eapi` (0–9).
     pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
         let ver = parse_eapi_version(eapi)?;
-        self.validate_atoms_eapi_num(ver)
-    }
-
-    fn validate_atoms_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
-        match self {
-            Self::Item(atom) => atom.validate_eapi_num(ver),
-            Self::AllOf(items) | Self::AnyOf(items) | Self::UseCond { body: items, .. } => items
-                .iter()
-                .try_for_each(|e| e.validate_atoms_eapi_num(ver)),
-        }
+        self.try_for_each_item(|atom| atom.validate_eapi_num(ver))
     }
 }
 
@@ -54,16 +214,7 @@ impl DepExpr<SrcUriEntry> {
     /// permitted in `eapi` (0–9).
     pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
         let ver = parse_eapi_version(eapi)?;
-        self.validate_src_uri_eapi_num(ver)
-    }
-
-    fn validate_src_uri_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
-        match self {
-            Self::Item(entry) => entry.validate_eapi_num(ver),
-            Self::AllOf(items) | Self::AnyOf(items) | Self::UseCond { body: items, .. } => items
-                .iter()
-                .try_for_each(|e| e.validate_src_uri_eapi_num(ver)),
-        }
+        self.try_for_each_item(|entry| entry.validate_eapi_num(ver))
     }
 }
 
@@ -135,10 +286,10 @@ impl fmt::Display for SrcUriEntry {
     }
 }
 
-/// AST for PMS `REQUIRED_USE` constraints (EAPI 4–8).
+/// AST for PMS `REQUIRED_USE` constraints (EAPI 4–9).
 ///
 /// [`parse_required_use`] always returns `RequiredUseExpr::AllOf(items)` at the top level.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Eq)]
 pub enum RequiredUseExpr {
     /// A single USE flag literal: `flag` (`negated: false`) or `!flag` (`negated: true`).
     Flag {
@@ -166,7 +317,82 @@ pub enum RequiredUseExpr {
     },
 }
 
+enum EvalState {
+    AllOf { any_active: bool, all_ok: bool },
+    AnyOf { any_active: bool, any_ok: bool },
+    ExactlyOneOf { any_active: bool, true_count: usize },
+    AtMostOneOf { true_count: usize },
+    UseCond { all_ok: bool },
+}
+
+impl EvalState {
+    fn feed(&mut self, ok: bool) {
+        match self {
+            Self::AllOf { any_active, all_ok } => {
+                *any_active = true;
+                *all_ok &= ok;
+            }
+            Self::AnyOf { any_active, any_ok } => {
+                *any_active = true;
+                *any_ok |= ok;
+            }
+            Self::ExactlyOneOf {
+                any_active,
+                true_count,
+            } => {
+                *any_active = true;
+                *true_count += usize::from(ok);
+            }
+            Self::AtMostOneOf { true_count } => *true_count += usize::from(ok),
+            Self::UseCond { all_ok } => *all_ok &= ok,
+        }
+    }
+
+    fn finish(self, empty_groups_always_true: bool) -> Option<bool> {
+        match self {
+            Self::AllOf { any_active, all_ok } => any_active.then_some(all_ok),
+            Self::AnyOf { any_active, any_ok } => Some(if any_active {
+                any_ok
+            } else {
+                empty_groups_always_true
+            }),
+            Self::ExactlyOneOf {
+                any_active,
+                true_count,
+            } => Some(if any_active {
+                true_count == 1
+            } else {
+                empty_groups_always_true
+            }),
+            Self::AtMostOneOf { true_count } => Some(true_count <= 1),
+            Self::UseCond { all_ok } => Some(all_ok),
+        }
+    }
+}
+
 impl RequiredUseExpr {
+    fn push_child(&mut self, child: Self) {
+        match self {
+            Self::AllOf(v)
+            | Self::AnyOf(v)
+            | Self::ExactlyOneOf(v)
+            | Self::AtMostOneOf(v)
+            | Self::UseCond { body: v, .. } => v.push(child),
+            Self::Flag { .. } => unreachable!("leaf cannot hold children"),
+        }
+    }
+
+    fn take_children(&mut self) -> Vec<Self> {
+        match self {
+            Self::Flag { .. } => Vec::new(),
+            Self::AllOf(v)
+            | Self::AnyOf(v)
+            | Self::ExactlyOneOf(v)
+            | Self::AtMostOneOf(v)
+            | Self::UseCond { body: v, .. } => std::mem::take(v),
+        }
+    }
+
     /// Validates that this `REQUIRED_USE` expression uses only PMS syntax
     /// permitted in `eapi` (0–9): non-empty requires EAPI 4+, `??` requires EAPI 5+.
     pub fn validate_eapi(&self, eapi: &str) -> Result<(), ParseError> {
@@ -180,28 +406,26 @@ impl RequiredUseExpr {
                 "REQUIRED_USE requires EAPI 4 or newer",
             ));
         }
-        self.validate_eapi_num(ver)
-    }
-
-    fn validate_eapi_num(&self, ver: u32) -> Result<(), ParseError> {
-        match self {
-            Self::Flag { .. } => Ok(()),
-            Self::AtMostOneOf(items) => {
-                if ver < 5 {
-                    return Err(ParseError::new(
-                        "??",
-                        "REQUIRED_USE '??' requires EAPI 5 or newer",
-                    ));
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Flag { .. } => {}
+                Self::AtMostOneOf(items) => {
+                    if ver < 5 {
+                        return Err(ParseError::new(
+                            "??",
+                            "REQUIRED_USE '??' requires EAPI 5 or newer",
+                        ));
+                    }
+                    stack.extend(items.iter().rev());
                 }
-                items.iter().try_for_each(|e| e.validate_eapi_num(ver))
-            }
-            Self::AllOf(items)
-            | Self::AnyOf(items)
-            | Self::ExactlyOneOf(items)
-            | Self::UseCond { body: items, .. } => {
-                items.iter().try_for_each(|e| e.validate_eapi_num(ver))
+                Self::AllOf(items)
+                | Self::AnyOf(items)
+                | Self::ExactlyOneOf(items)
+                | Self::UseCond { body: items, .. } => stack.extend(items.iter().rev()),
             }
         }
+        Ok(())
     }
 
     /// Evaluates whether the flag set defined by `is_enabled` satisfies this expression.
@@ -213,91 +437,206 @@ impl RequiredUseExpr {
     where
         F: FnMut(&str) -> bool,
     {
-        self.eval_opt(empty_groups_always_true, is_enabled)
-            .unwrap_or(true)
-    }
+        let mut stack: Vec<(EvalState, slice::Iter<'_, Self>)> = Vec::new();
+        let mut cur: Option<&Self> = Some(self);
+        let mut child_res: Option<Option<bool>> = None;
 
-    fn eval_opt<F>(&self, empty_groups_always_true: bool, is_enabled: &mut F) -> Option<bool>
-    where
-        F: FnMut(&str) -> bool,
-    {
-        match self {
-            Self::Flag { name, negated } => Some(is_enabled(name) != *negated),
-            Self::AllOf(items) => {
-                let mut any_active = false;
-                let mut all_ok = true;
-                for e in items {
-                    if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
-                        any_active = true;
-                        if !ok {
-                            all_ok = false;
+        loop {
+            if let Some(node) = cur.take() {
+                match node {
+                    Self::Flag { name, negated } => {
+                        child_res = Some(Some(is_enabled(name) != *negated));
+                    }
+                    Self::AllOf(v) => stack.push((
+                        EvalState::AllOf {
+                            any_active: false,
+                            all_ok: true,
+                        },
+                        v.iter(),
+                    )),
+                    Self::AnyOf(v) => stack.push((
+                        EvalState::AnyOf {
+                            any_active: false,
+                            any_ok: false,
+                        },
+                        v.iter(),
+                    )),
+                    Self::ExactlyOneOf(v) => stack.push((
+                        EvalState::ExactlyOneOf {
+                            any_active: false,
+                            true_count: 0,
+                        },
+                        v.iter(),
+                    )),
+                    Self::AtMostOneOf(v) => {
+                        stack.push((EvalState::AtMostOneOf { true_count: 0 }, v.iter()));
+                    }
+                    Self::UseCond {
+                        flag,
+                        negated,
+                        body,
+                    } => {
+                        if is_enabled(flag) != *negated {
+                            // Active `flag? ( ... )` evaluates vacuously `true` if its body
+                            // contains only inactive conditionals (Portage `check_required_use`).
+                            stack.push((EvalState::UseCond { all_ok: true }, body.iter()));
+                        } else {
+                            // Inactive conditional is elided from parent `||`, `^^`, `??` groups.
+                            child_res = Some(None);
                         }
                     }
                 }
-                any_active.then_some(all_ok)
+                continue;
             }
-            Self::AnyOf(items) => {
-                let mut any_active = false;
-                let mut any_ok = false;
-                for e in items {
-                    if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
-                        any_active = true;
-                        any_ok |= ok;
-                    }
+            if let Some(res) = child_res.take() {
+                let Some((state, _)) = stack.last_mut() else {
+                    return res.unwrap_or(true);
+                };
+                if let Some(ok) = res {
+                    state.feed(ok);
                 }
-                Some(if any_active {
-                    any_ok
-                } else {
-                    empty_groups_always_true
-                })
             }
-            Self::ExactlyOneOf(items) => {
-                let mut any_active = false;
-                let mut true_count = 0usize;
-                for e in items {
-                    if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled) {
-                        any_active = true;
-                        if ok {
-                            true_count += 1;
-                        }
-                    }
+            let Some((_, iter)) = stack.last_mut() else {
+                unreachable!("root evaluation always produces a result");
+            };
+            if let Some(next) = iter.next() {
+                cur = Some(next);
+            } else {
+                let (state, _) = stack.pop().expect("top frame exists");
+                child_res = Some(state.finish(empty_groups_always_true));
+            }
+        }
+    }
+}
+
+impl Drop for RequiredUseExpr {
+    fn drop(&mut self) {
+        let mut stack = self.take_children();
+        while let Some(mut node) = stack.pop() {
+            stack.extend(node.take_children());
+        }
+    }
+}
+
+impl Clone for RequiredUseExpr {
+    fn clone(&self) -> Self {
+        clone_tree_iter(
+            self,
+            |node| match node {
+                Self::Flag { name, negated } => Ok(Self::Flag {
+                    name: name.clone(),
+                    negated: *negated,
+                }),
+                Self::AllOf(v) => Err((Self::AllOf(Vec::with_capacity(v.len())), v.iter())),
+                Self::AnyOf(v) => Err((Self::AnyOf(Vec::with_capacity(v.len())), v.iter())),
+                Self::ExactlyOneOf(v) => {
+                    Err((Self::ExactlyOneOf(Vec::with_capacity(v.len())), v.iter()))
                 }
-                Some(if any_active {
-                    true_count == 1
-                } else {
-                    empty_groups_always_true
-                })
-            }
-            Self::AtMostOneOf(items) => {
-                let mut true_count = 0usize;
-                for e in items {
-                    if e.eval_opt(empty_groups_always_true, is_enabled) == Some(true) {
-                        true_count += 1;
-                    }
+                Self::AtMostOneOf(v) => {
+                    Err((Self::AtMostOneOf(Vec::with_capacity(v.len())), v.iter()))
                 }
-                Some(true_count <= 1)
+                Self::UseCond {
+                    flag,
+                    negated,
+                    body,
+                } => Err((
+                    Self::UseCond {
+                        flag: flag.clone(),
+                        negated: *negated,
+                        body: Vec::with_capacity(body.len()),
+                    },
+                    body.iter(),
+                )),
+            },
+            Self::push_child,
+        )
+    }
+}
+
+impl PartialEq for RequiredUseExpr {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (
+                    Self::Flag {
+                        name: n1,
+                        negated: g1,
+                    },
+                    Self::Flag {
+                        name: n2,
+                        negated: g2,
+                    },
+                ) if n1 == n2 && g1 == g2 => {}
+                (Self::AllOf(xs), Self::AllOf(ys))
+                | (Self::AnyOf(xs), Self::AnyOf(ys))
+                | (Self::ExactlyOneOf(xs), Self::ExactlyOneOf(ys))
+                | (Self::AtMostOneOf(xs), Self::AtMostOneOf(ys))
+                    if xs.len() == ys.len() =>
+                {
+                    stack.extend(xs.iter().zip(ys));
+                }
+                (
+                    Self::UseCond {
+                        flag: f1,
+                        negated: n1,
+                        body: b1,
+                    },
+                    Self::UseCond {
+                        flag: f2,
+                        negated: n2,
+                        body: b2,
+                    },
+                ) if f1 == f2 && n1 == n2 && b1.len() == b2.len() => {
+                    stack.extend(b1.iter().zip(b2));
+                }
+                _ => return false,
             }
-            Self::UseCond {
-                flag,
-                negated,
-                body,
-            } => {
-                if is_enabled(flag) != *negated {
-                    let mut all_ok = true;
-                    for e in body {
-                        if let Some(ok) = e.eval_opt(empty_groups_always_true, is_enabled)
-                            && !ok
-                        {
-                            all_ok = false;
-                        }
-                    }
-                    // Active `flag? ( ... )` always evaluates (vacuously `true` if its
-                    // body only contained inactive nested conditionals), matching Portage
-                    // `check_required_use` (`is_satisfied("flag?", []) == True`).
-                    Some(all_ok)
-                } else {
-                    // Inactive conditional is elided from parent `||`, `^^`, `??` groups.
-                    None
+        }
+        true
+    }
+}
+
+impl Hash for RequiredUseExpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Flag { name, negated } => {
+                    0u8.hash(state);
+                    name.hash(state);
+                    negated.hash(state);
+                }
+                Self::AllOf(items) => {
+                    1u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+                Self::AnyOf(items) => {
+                    2u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+                Self::ExactlyOneOf(items) => {
+                    3u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+                Self::AtMostOneOf(items) => {
+                    4u8.hash(state);
+                    items.len().hash(state);
+                    stack.extend(items.iter().rev());
+                }
+                Self::UseCond {
+                    flag,
+                    negated,
+                    body,
+                } => {
+                    5u8.hash(state);
+                    flag.hash(state);
+                    negated.hash(state);
+                    body.len().hash(state);
+                    stack.extend(body.iter().rev());
                 }
             }
         }
@@ -341,6 +680,14 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn push_bounded<N>(stack: &mut Vec<N>, cur: &Cursor<'_>, frame: N) -> Result<(), ParseError> {
+    if stack.len() > MAX_NESTING_DEPTH {
+        return Err(cur.err("expression nesting too deep"));
+    }
+    stack.push(frame);
+    Ok(())
+}
+
 fn parse_use_cond(tok: &str, full: &str) -> Result<(String, bool), ParseError> {
     let body = tok
         .strip_suffix('?')
@@ -355,69 +702,75 @@ fn parse_use_cond(tok: &str, full: &str) -> Result<(String, bool), ParseError> {
     Ok((flag.to_owned(), negated))
 }
 
-fn parse_dep_group<T, F>(
-    cur: &mut Cursor<'_>,
+fn parse_dep_expr_inner<T, F>(
+    input: &str,
     allow_any_of: bool,
     is_src_uri: bool,
-    depth: usize,
-    parse_leaf: &mut F,
-) -> Result<Vec<DepExpr<T>>, ParseError>
+    mut parse_leaf: F,
+) -> Result<DepExpr<T>, ParseError>
 where
     F: FnMut(&mut Cursor<'_>, &str) -> Result<T, ParseError>,
 {
-    if depth > MAX_NESTING_DEPTH {
-        return Err(cur.err("expression nesting too deep"));
-    }
-    let mut out = Vec::new();
-    while let Some(tok) = cur.peek() {
+    let mut cur = Cursor::new(input);
+    let mut stack = vec![DepExpr::AllOf(Vec::new())];
+
+    while let Some(tok) = cur.next() {
         if tok == ")" {
-            if depth == 0 {
+            if stack.len() == 1 {
                 return Err(cur.err("unmatched ')'"));
             }
-            cur.next();
-            return Ok(out);
-        }
-        cur.next();
-        if tok == "(" {
-            let body = parse_dep_group(cur, allow_any_of, is_src_uri, depth + 1, parse_leaf)?;
-            out.push(DepExpr::AllOf(body));
+            let finished = stack.pop().expect("len > 1");
+            stack.last_mut().expect("root frame").push_child(finished);
+        } else if tok == "(" {
+            push_bounded(&mut stack, &cur, DepExpr::AllOf(Vec::new()))?;
         } else if tok == "||" {
             if !allow_any_of {
                 return Err(cur.err("'||' is not allowed in this expression"));
             }
             cur.expect_open_paren()?;
-            let body = parse_dep_group(cur, allow_any_of, is_src_uri, depth + 1, parse_leaf)?;
-            out.push(DepExpr::AnyOf(body));
+            push_bounded(&mut stack, &cur, DepExpr::AnyOf(Vec::new()))?;
         } else if tok.ends_with('?') && !(is_src_uri && tok.contains("://")) {
             let (flag, negated) = parse_use_cond(tok, cur.input)?;
             cur.expect_open_paren()?;
-            let body = parse_dep_group(cur, allow_any_of, is_src_uri, depth + 1, parse_leaf)?;
-            out.push(DepExpr::UseCond {
-                flag,
-                negated,
-                body,
-            });
+            push_bounded(
+                &mut stack,
+                &cur,
+                DepExpr::UseCond {
+                    flag,
+                    negated,
+                    body: Vec::new(),
+                },
+            )?;
         } else {
-            out.push(DepExpr::Item(parse_leaf(cur, tok)?));
+            let item = parse_leaf(&mut cur, tok)?;
+            stack
+                .last_mut()
+                .expect("root frame")
+                .push_child(DepExpr::Item(item));
         }
     }
-    if depth != 0 {
+    if stack.len() != 1 {
         return Err(cur.err("unclosed '('"));
     }
-    Ok(out)
+    Ok(stack.pop().expect("root frame"))
 }
 
 /// Parses a Portage `*DEPEND` string (`DEPEND`, `RDEPEND`, `BDEPEND`, `IDEPEND`, `PDEPEND`).
 pub fn parse_dep_expr(input: &str) -> Result<DepExpr<DepAtom>, ParseError> {
-    let mut cur = Cursor::new(input);
-    let items = parse_dep_group(&mut cur, true, false, 0, &mut |c, tok| {
+    parse_dep_expr_inner(input, true, false, |c, tok| {
         if matches!(tok, "^^" | "??" | "->") {
             return Err(c.err("unexpected operator in dependency string"));
         }
         tok.parse::<DepAtom>()
             .map_err(|_| c.err("invalid dependency atom"))
-    })?;
-    Ok(DepExpr::AllOf(items))
+    })
+}
+
+/// RFC 3986 §3.1 URI scheme: `[A-Za-z][A-Za-z0-9+.-]*`.
+fn valid_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 fn valid_src_uri_filename(name: &str) -> bool {
@@ -426,20 +779,23 @@ fn valid_src_uri_filename(name: &str) -> bool {
         && name != ".."
         && !name.contains('/')
         && !name.contains('\\')
-        && !name.contains('\0')
+        && !name.bytes().any(|b| b.is_ascii_control())
 }
 
 /// Parses a Portage `SRC_URI` string (supporting `->` renames, `mirror://`,
 /// EAPI 8 `fetch+`/`mirror+` prefixes, bare filenames, and USE conditionals).
 ///
-/// Rejects unsafe local distfile filenames (`.`, `..`, empty, or containing
-/// `/`, `\`, or NUL) in `->` renames, trailing URL path segments, and bare
-/// filenames.
+/// Rejects invalid URI schemes, stacked `fetch+`/`mirror+` prefixes, ASCII
+/// control bytes, and unsafe local distfile filenames (`.`, `..`, empty, or
+/// containing `/`, `\`, or control bytes) in `->` renames, trailing URL path
+/// segments, and bare filenames.
 pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
-    let mut cur = Cursor::new(input);
-    let items = parse_dep_group(&mut cur, false, true, 0, &mut |c, tok| {
+    parse_dep_expr_inner(input, false, true, |c, tok| {
         if matches!(tok, "->" | "^^" | "??") {
             return Err(c.err("unexpected operator in SRC_URI"));
+        }
+        if tok.bytes().any(|b| b.is_ascii_control()) {
+            return Err(c.err("invalid control byte in SRC_URI"));
         }
         let (restrict, url) = if let Some(rest) = tok.strip_prefix("fetch+")
             && rest.contains("://")
@@ -452,8 +808,14 @@ pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
         } else {
             (None, tok)
         };
-        if url.contains('\0') {
-            return Err(c.err("invalid NUL byte in SRC_URI"));
+        if let Some((scheme, _)) = url.split_once("://") {
+            if !valid_uri_scheme(scheme) {
+                return Err(c.err("invalid URI scheme in SRC_URI"));
+            }
+            if restrict.is_some() && (scheme.starts_with("fetch+") || scheme.starts_with("mirror+"))
+            {
+                return Err(c.err("duplicate fetch+/mirror+ prefix in SRC_URI"));
+            }
         }
         let rename = if c.peek() == Some("->") {
             // PMS §8.2.5: `-> filename` rename is only valid on a URI containing `://`.
@@ -465,7 +827,7 @@ pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
                 .next()
                 .ok_or_else(|| c.err("missing filename after '->'"))?;
             if !valid_src_uri_filename(target)
-                || matches!(target, "(" | ")" | "->" | "||")
+                || matches!(target, "(" | ")" | "->" | "||" | "^^" | "??")
                 || target.ends_with('?')
             {
                 return Err(c.err("invalid rename filename after '->'"));
@@ -487,27 +849,23 @@ pub fn parse_src_uri(input: &str) -> Result<DepExpr<SrcUriEntry>, ParseError> {
             rename,
             restrict,
         })
-    })?;
-    Ok(DepExpr::AllOf(items))
+    })
 }
 
 /// Parses a Portage `LICENSE` string (`all-of`, `||`, and USE conditionals).
 pub fn parse_license(input: &str) -> Result<DepExpr<String>, ParseError> {
-    let mut cur = Cursor::new(input);
-    let items = parse_dep_group(&mut cur, true, false, 0, &mut |c, tok| {
+    parse_dep_expr_inner(input, true, false, |c, tok| {
         if !valid_license_name(tok) {
             return Err(c.err("invalid license name"));
         }
         Ok(tok.to_owned())
-    })?;
-    Ok(DepExpr::AllOf(items))
+    })
 }
 
 /// Parses a Portage `RESTRICT` or `PROPERTIES` string (`all-of` and USE
 /// conditionals per PMS §8.2, explicitly rejecting `|| ( ... )`).
 pub fn parse_restrict_or_properties(input: &str) -> Result<DepExpr<String>, ParseError> {
-    let mut cur = Cursor::new(input);
-    let items = parse_dep_group(&mut cur, false, false, 0, &mut |c, tok| {
+    parse_dep_expr_inner(input, false, false, |c, tok| {
         if matches!(tok, "^^" | "??" | "->") {
             return Err(c.err("unexpected operator in RESTRICT/PROPERTIES"));
         }
@@ -515,58 +873,48 @@ pub fn parse_restrict_or_properties(input: &str) -> Result<DepExpr<String>, Pars
             return Err(c.err("invalid RESTRICT/PROPERTIES token"));
         }
         Ok(tok.to_owned())
-    })?;
-    Ok(DepExpr::AllOf(items))
+    })
 }
 
-fn parse_req_use_group(
-    cur: &mut Cursor<'_>,
-    depth: usize,
-) -> Result<Vec<RequiredUseExpr>, ParseError> {
-    if depth > MAX_NESTING_DEPTH {
-        return Err(cur.err("expression nesting too deep"));
-    }
-    let mut out = Vec::new();
-    while let Some(tok) = cur.peek() {
-        if tok == ")" {
-            if depth == 0 {
-                return Err(cur.err("unmatched ')'"));
-            }
-            cur.next();
-            return Ok(out);
-        }
-        cur.next();
+/// Parses a Portage `REQUIRED_USE` string (`||`, `^^`, `??`, `( ... )`, `flag?`, `!flag?`, `flag`, `!flag`).
+pub fn parse_required_use(input: &str) -> Result<RequiredUseExpr, ParseError> {
+    let mut cur = Cursor::new(input);
+    let mut stack = vec![RequiredUseExpr::AllOf(Vec::new())];
+
+    while let Some(tok) = cur.next() {
         match tok {
-            "(" => {
-                out.push(RequiredUseExpr::AllOf(parse_req_use_group(cur, depth + 1)?));
+            ")" => {
+                if stack.len() == 1 {
+                    return Err(cur.err("unmatched ')'"));
+                }
+                let finished = stack.pop().expect("len > 1");
+                stack.last_mut().expect("root frame").push_child(finished);
             }
+            "(" => push_bounded(&mut stack, &cur, RequiredUseExpr::AllOf(Vec::new()))?,
             "||" => {
                 cur.expect_open_paren()?;
-                out.push(RequiredUseExpr::AnyOf(parse_req_use_group(cur, depth + 1)?));
+                push_bounded(&mut stack, &cur, RequiredUseExpr::AnyOf(Vec::new()))?;
             }
             "^^" => {
                 cur.expect_open_paren()?;
-                out.push(RequiredUseExpr::ExactlyOneOf(parse_req_use_group(
-                    cur,
-                    depth + 1,
-                )?));
+                push_bounded(&mut stack, &cur, RequiredUseExpr::ExactlyOneOf(Vec::new()))?;
             }
             "??" => {
                 cur.expect_open_paren()?;
-                out.push(RequiredUseExpr::AtMostOneOf(parse_req_use_group(
-                    cur,
-                    depth + 1,
-                )?));
+                push_bounded(&mut stack, &cur, RequiredUseExpr::AtMostOneOf(Vec::new()))?;
             }
             _ if tok.ends_with('?') => {
                 let (flag, negated) = parse_use_cond(tok, cur.input)?;
                 cur.expect_open_paren()?;
-                let body = parse_req_use_group(cur, depth + 1)?;
-                out.push(RequiredUseExpr::UseCond {
-                    flag,
-                    negated,
-                    body,
-                });
+                push_bounded(
+                    &mut stack,
+                    &cur,
+                    RequiredUseExpr::UseCond {
+                        flag,
+                        negated,
+                        body: Vec::new(),
+                    },
+                )?;
             }
             _ => {
                 let (negated, name) = match tok.strip_prefix('!') {
@@ -576,269 +924,22 @@ fn parse_req_use_group(
                 if !valid_use_flag(name) {
                     return Err(cur.err("invalid USE flag in REQUIRED_USE"));
                 }
-                out.push(RequiredUseExpr::Flag {
-                    name: name.to_owned(),
-                    negated,
-                });
+                stack
+                    .last_mut()
+                    .expect("root frame")
+                    .push_child(RequiredUseExpr::Flag {
+                        name: name.to_owned(),
+                        negated,
+                    });
             }
         }
     }
-    if depth != 0 {
+    if stack.len() != 1 {
         return Err(cur.err("unclosed '('"));
     }
-    Ok(out)
-}
-
-/// Parses a Portage `REQUIRED_USE` string (`||`, `^^`, `??`, `( ... )`, `flag?`, `!flag?`, `flag`, `!flag`).
-pub fn parse_required_use(input: &str) -> Result<RequiredUseExpr, ParseError> {
-    let mut cur = Cursor::new(input);
-    Ok(RequiredUseExpr::AllOf(parse_req_use_group(&mut cur, 0)?))
+    Ok(stack.pop().expect("root frame"))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn parses_nested_dep_expr() {
-        let expr = parse_dep_expr(
-            "|| ( ( dev-libs/a[x=] dev-libs/b:= ) dev-libs/c[-y(+)] ) foo? ( !bar? ( !!<sys-libs/glibc-2.34 ) )",
-        )
-        .unwrap();
-        let DepExpr::AllOf(top) = expr else {
-            panic!("expected top AllOf");
-        };
-        assert_eq!(top.len(), 2);
-        let DepExpr::AnyOf(alts) = &top[0] else {
-            panic!("expected AnyOf");
-        };
-        assert_eq!(alts.len(), 2);
-        assert!(matches!(&alts[0], DepExpr::AllOf(v) if v.len() == 2));
-        assert!(matches!(&alts[1], DepExpr::Item(a) if a.cpn.package == "c"));
-        let DepExpr::UseCond {
-            flag,
-            negated,
-            body,
-        } = &top[1]
-        else {
-            panic!("expected UseCond");
-        };
-        assert_eq!(flag, "foo");
-        assert!(!negated);
-        assert!(matches!(
-            &body[0],
-            DepExpr::UseCond { flag, negated: true, body } if flag == "bar" && body.len() == 1
-        ));
-    }
-
-    #[test]
-    fn parses_src_uri_with_arrows_mirrors_and_restricts() {
-        let s = "
-            https://example.com/v1.0.tar.gz -> foo-1.0.tar.gz
-            mirror://gnu/gcc/gcc-14.2.0.tar.xz
-            doc? ( fetch+https://example.com/manual.pdf -> foo-manual.pdf )
-            !minimal? ( mirror+http://example.com/data.bin )
-            setup_game_1.9_(28044).exe
-        ";
-        let DepExpr::AllOf(top) = parse_src_uri(s).unwrap() else {
-            panic!("expected AllOf");
-        };
-        assert_eq!(top.len(), 5);
-        assert_eq!(
-            top[0],
-            DepExpr::Item(SrcUriEntry {
-                url: "https://example.com/v1.0.tar.gz".into(),
-                rename: Some("foo-1.0.tar.gz".into()),
-                restrict: None,
-            })
-        );
-        let DepExpr::Item(e1) = &top[1] else {
-            panic!("expected Item");
-        };
-        assert_eq!(e1.filename(), "gcc-14.2.0.tar.xz");
-        let DepExpr::UseCond { flag, body, .. } = &top[2] else {
-            panic!("expected UseCond");
-        };
-        assert_eq!(flag, "doc");
-        assert_eq!(
-            body[0],
-            DepExpr::Item(SrcUriEntry {
-                url: "https://example.com/manual.pdf".into(),
-                rename: Some("foo-manual.pdf".into()),
-                restrict: Some(SrcUriRestrict::Fetch),
-            })
-        );
-        let DepExpr::Item(bare) = &top[4] else {
-            panic!("expected bare item");
-        };
-        assert_eq!(bare.filename(), "setup_game_1.9_(28044).exe");
-
-        assert!(parse_src_uri("|| ( https://a/b )").is_err());
-        assert!(parse_src_uri("https://a/b ->").is_err());
-        assert!(parse_src_uri("https://a/b -> sub/file").is_err());
-        assert!(parse_src_uri("-> foo.tar.gz").is_err());
-        assert!(parse_src_uri("bare-file.tar.gz -> renamed.tar.gz").is_err());
-        // S-01: unsafe rename, trailing URL segment, or bare filename traversal.
-        for bad in [
-            "https://a/b -> .",
-            "https://a/b -> ..",
-            "https://a/b -> a\\b",
-            "https://a/b -> a\0b",
-            "https://a/.",
-            "https://a/..",
-            "https://a/",
-            "https://example.com",
-            "https://a/b\\c",
-            "https://a/b\0c",
-            "https://a/b\0c -> safe.tar.gz",
-            ".",
-            "..",
-            "../escape.tar.gz",
-            "sub/file.tar.gz",
-            "sub\\file.tar.gz",
-            "bad\0file.tar.gz",
-        ] {
-            assert!(parse_src_uri(bad).is_err(), "expected err for {bad:?}");
-        }
-        // Trailing slash / non-filename URL IS allowed when renamed to a safe filename.
-        let renamed = parse_src_uri("https://example.com/download/ -> safe-1.0.tar.gz").unwrap();
-        let DepExpr::AllOf(items) = renamed else {
-            panic!("expected AllOf");
-        };
-        assert_eq!(items.len(), 1);
-        assert!(matches!(&items[0], DepExpr::Item(e) if e.filename() == "safe-1.0.tar.gz"));
-    }
-
-    #[test]
-    fn parses_restrict_or_properties_and_rejects_any_of() {
-        let DepExpr::AllOf(top) = parse_restrict_or_properties(
-            "mirror !test? ( test ) ( network-sandbox preserve-libs ) live? ( test_network )",
-        )
-        .unwrap() else {
-            panic!("expected AllOf");
-        };
-        assert_eq!(top.len(), 4);
-        assert_eq!(top[0], DepExpr::Item("mirror".into()));
-        assert!(matches!(
-            &top[1],
-            DepExpr::UseCond { flag, negated: true, body }
-            if flag == "test" && body == &[DepExpr::Item("test".into())]
-        ));
-        assert!(matches!(&top[2], DepExpr::AllOf(v) if v.len() == 2));
-        assert!(parse_restrict_or_properties("").unwrap() == DepExpr::AllOf(Vec::new()));
-
-        for bad in [
-            "|| ( mirror fetch )",
-            "foo? ( || ( test strip ) )",
-            "^^ ( test strip )",
-            "?? ( test strip )",
-            "foo -> bar",
-            "-test",
-            "!test",
-            "test?",
-            "( mirror",
-            "mirror )",
-        ] {
-            assert!(
-                parse_restrict_or_properties(bad).is_err(),
-                "expected err for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn expr_eapi_validation_gates_dep_src_uri_and_required_use() {
-        let dep = parse_dep_expr("foo? ( dev-libs/a:0/1=[ssl(+)] )").unwrap();
-        assert!(dep.validate_eapi("4").is_err());
-        assert!(dep.validate_eapi("5").is_ok());
-
-        let src_rename = parse_src_uri("https://example.com/a -> b.tar.gz").unwrap();
-        assert!(src_rename.validate_eapi("1").is_err());
-        assert!(src_rename.validate_eapi("2").is_ok());
-
-        let src_fetch = parse_src_uri("fetch+https://example.com/a.tar.gz").unwrap();
-        assert!(src_fetch.validate_eapi("7").is_err());
-        assert!(src_fetch.validate_eapi("8").is_ok());
-
-        let empty_ru = parse_required_use("").unwrap();
-        assert!(empty_ru.validate_eapi("0").is_ok());
-        assert!(empty_ru.validate_eapi("99").is_err());
-
-        let ru_xor = parse_required_use("^^ ( a b )").unwrap();
-        assert!(ru_xor.validate_eapi("3").is_err());
-        assert!(ru_xor.validate_eapi("4").is_ok());
-
-        let ru_amo = parse_required_use("foo? ( ?? ( a b ) )").unwrap();
-        assert!(ru_amo.validate_eapi("4").is_err());
-        assert!(ru_amo.validate_eapi("5").is_ok());
-    }
-
-    #[test]
-    fn parses_license_and_rejects_bad() {
-        let DepExpr::AllOf(top) =
-            parse_license("GPL-2+ || ( MIT Apache-2.0 ) extra? ( LGPL-2.1 )").unwrap()
-        else {
-            panic!("expected AllOf");
-        };
-        assert_eq!(top.len(), 3);
-        assert_eq!(top[0], DepExpr::Item("GPL-2+".into()));
-        assert!(matches!(&top[1], DepExpr::AnyOf(v) if v.len() == 2));
-        assert!(parse_license("^^ ( MIT BSD )").is_err());
-        assert!(parse_license("-INVALID").is_err());
-    }
-
-    #[test]
-    fn parses_and_evaluates_required_use() {
-        let req = parse_required_use(
-            "^^ ( python_single_target_3_12 python_single_target_3_13 ) ?? ( a b ) foo? ( || ( c !d ) )",
-        )
-        .unwrap();
-        let eval = |flags: &[&str]| {
-            let set: HashSet<&str> = flags.iter().copied().collect();
-            req.evaluate(false, &mut |f| set.contains(f))
-        };
-        assert!(eval(&["python_single_target_3_13"]));
-        assert!(!eval(&[]));
-        assert!(!eval(&[
-            "python_single_target_3_12",
-            "python_single_target_3_13"
-        ]));
-        assert!(!eval(&["python_single_target_3_13", "a", "b"]));
-        assert!(eval(&["python_single_target_3_13", "foo", "c", "d"]));
-        assert!(!eval(&["python_single_target_3_13", "foo", "d"]));
-        assert!(eval(&["python_single_target_3_13", "foo"])); // !d holds
-
-        let empty_or = parse_required_use("|| ( )").unwrap();
-        assert!(empty_or.evaluate(true, &mut |_| false));
-        assert!(!empty_or.evaluate(false, &mut |_| false));
-
-        // Active `foo? ( bar? ( a ) )` with `foo` ON and `bar` OFF evaluates to `true`
-        // (vacuous active conditional, NOT elided), matching Portage `check_required_use`.
-        let xor_nested = parse_required_use("^^ ( foo? ( bar? ( a ) ) b )").unwrap();
-        let any_nested = parse_required_use("|| ( foo? ( bar? ( a ) ) )").unwrap();
-        let amo_nested = parse_required_use("?? ( foo? ( bar? ( a ) ) b )").unwrap();
-        for empty_true in [true, false] {
-            let foo_b = |f: &str| matches!(f, "foo" | "b");
-            let foo_only = |f: &str| f == "foo";
-            let none = |_: &str| false;
-            assert!(!xor_nested.evaluate(empty_true, &mut |f| foo_b(f)));
-            assert!(xor_nested.evaluate(empty_true, &mut |f| foo_only(f)));
-            assert!(!xor_nested.evaluate(empty_true, &mut |f| none(f)));
-            assert!(any_nested.evaluate(empty_true, &mut |f| foo_only(f)));
-            assert_eq!(
-                any_nested.evaluate(empty_true, &mut |f| none(f)),
-                empty_true
-            );
-            assert!(!amo_nested.evaluate(empty_true, &mut |f| foo_b(f)));
-            assert!(amo_nested.evaluate(empty_true, &mut |f| foo_only(f)));
-            assert!(amo_nested.evaluate(empty_true, &mut |f| none(f)));
-        }
-
-        for bad in [
-            "(", ")", "|| foo", "^^ ( a", "foo? bar", "!? ( a )", "!!foo", "_bad",
-        ] {
-            assert!(parse_required_use(bad).is_err(), "{bad:?}");
-        }
-    }
-}
+#[path = "expr_tests.rs"]
+mod tests;

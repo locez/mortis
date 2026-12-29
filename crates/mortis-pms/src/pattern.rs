@@ -148,37 +148,36 @@ fn valid_wildcard_pkg(s: &str) -> bool {
 
 fn valid_version_substring(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with('-')
+        && !s.ends_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// Non-backtracking `*`-only glob matcher.
+/// Linear-time `O(|pattern| + |text|)` `*`-only glob matcher.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0, 0);
-    let mut star_pi = None;
-    let mut star_ti = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
+    let mut parts = pattern.split('*');
+    let first = parts.next().expect("split yields at least one part");
+    let Some(last) = parts.next_back() else {
+        return pattern == text;
+    };
+    let Some(mut rem) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some(stripped) = rem.strip_suffix(last) else {
+        return false;
+    };
+    rem = stripped;
+    for chunk in parts {
+        if chunk.is_empty() {
+            continue;
         }
+        let Some(idx) = rem.find(chunk) else {
+            return false;
+        };
+        rem = &rem[idx + chunk.len()..];
     }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
+    true
 }
 
 fn strip_ver_op(s: &str) -> (Option<VerOp>, &str) {
@@ -233,8 +232,35 @@ impl FromStr for PackagePattern {
             return Err(err("invalid wildcard category"));
         }
 
-        if let Some(mut op) = op_opt {
-            // Check `=cat/pkg-*needle*` version substring pattern (allowing `.` and `-`).
+        if let Some(op) = op_opt {
+            // 1. Try versioned category/package wildcard first (`>=kde-plasma/*-6.0`,
+            //    `=dev-qt/*-6.8*`, `=dev-qt/qt-*-6.8*`, `~kde-frameworks/*-6.5.0`) so
+            //    a `-*` inside the package glob is not misread as `=cat/pkg-*needle*`.
+            let (eff_op, pf) = if op == VerOp::Eq
+                && let Some(stripped) = tail.strip_suffix('*')
+            {
+                (VerOp::EqGlob, stripped)
+            } else {
+                (op, tail)
+            };
+            if let Some((pkg, ver_str)) = split_pf(pf)
+                && (cat.contains('*') || pkg.contains('*'))
+                && valid_wildcard_pkg(pkg)
+                && let Ok(ver) = ver_str.parse::<Version>()
+            {
+                if eff_op == VerOp::Tilde && ver.revision().is_some() {
+                    return Err(err("tilde operator forbids a revision"));
+                }
+                return Ok(Self::Wildcard {
+                    category: cat.to_owned(),
+                    package: pkg.to_owned(),
+                    version_substring: Some(encode_ver_op(eff_op, &ver)),
+                    slot,
+                    repo,
+                });
+            }
+
+            // 2. Fall back to `=cat/pkg-*needle*` version substring pattern.
             if op == VerOp::Eq
                 && let Some(before_end_star) = tail.strip_suffix('*')
                 && let Some((pkg, inner)) = before_end_star.rsplit_once("-*")
@@ -250,35 +276,7 @@ impl FromStr for PackagePattern {
                 });
             }
 
-            // Versioned category/package wildcard (`>=kde-plasma/*-6.0`, `=dev-qt/*-6.8*`,
-            // `~kde-frameworks/*-6.5.0`).
-            let mut pf = tail;
-            if op == VerOp::Eq
-                && let Some(stripped) = pf.strip_suffix('*')
-            {
-                op = VerOp::EqGlob;
-                pf = stripped;
-            }
-            let (pkg, ver_str) = split_pf(pf).ok_or(err("missing version in wildcard pattern"))?;
-            if !cat.contains('*') && !pkg.contains('*') {
-                return Err(err("invalid package atom"));
-            }
-            if !valid_wildcard_pkg(pkg) {
-                return Err(err("invalid wildcard package"));
-            }
-            let ver: Version = ver_str
-                .parse()
-                .map_err(|_| err("invalid wildcard version"))?;
-            if op == VerOp::Tilde && ver.revision().is_some() {
-                return Err(err("tilde operator forbids a revision"));
-            }
-            return Ok(Self::Wildcard {
-                category: cat.to_owned(),
-                package: pkg.to_owned(),
-                version_substring: Some(encode_ver_op(op, &ver)),
-                slot,
-                repo,
-            });
+            return Err(err("invalid wildcard version pattern"));
         }
 
         if !cat.contains('*') && !tail.contains('*') {
@@ -414,8 +412,38 @@ mod tests {
             "!*/*",
             "~kde-frameworks/*-6.5.0-r1",
             "=dev-lang/python-**",
+            "=dev-lang/python-*-foo*",
         ] {
             assert!(bad.parse::<PackagePattern>().is_err(), "{bad:?}");
         }
+
+        // Hyphen-star package globs with `=ver*` must parse as EqGlob, not version_substring.
+        let p_qt_dash: PackagePattern = "=dev-qt/qt-*-6.8*".parse().unwrap();
+        assert_eq!(p_qt_dash.to_string(), "=dev-qt/qt-*-6.8*");
+        assert!(p_qt_dash.matches_pkg(&"dev-qt/qt-base-6.8.1".parse().unwrap(), None, None));
+        assert!(!p_qt_dash.matches_pkg(&"dev-qt/qt-base-6.80.0".parse().unwrap(), None, None));
+
+        let p_qt_mid: PackagePattern = "=dev-qt/qt-*base-6.8*".parse().unwrap();
+        assert_eq!(p_qt_mid.to_string(), "=dev-qt/qt-*base-6.8*");
+        assert!(p_qt_mid.matches_pkg(&"dev-qt/qt-foo-base-6.8.1".parse().unwrap(), None, None));
+
+        // Wildcard package combined with version substring still works.
+        let p_both: PackagePattern = "=dev-lang/python-*-*3.13*".parse().unwrap();
+        assert_eq!(p_both.to_string(), "=dev-lang/python-*-*3.13*");
+        assert!(p_both.matches_pkg(&"dev-lang/python-exec-3.13.2".parse().unwrap(), None, None));
+    }
+
+    #[test]
+    fn glob_match_edge_cases() {
+        assert!(glob_match("", ""));
+        assert!(!glob_match("", "a"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("**", "abc"));
+        assert!(!glob_match("a*a", "a"));
+        assert!(glob_match("a*a", "aa"));
+        assert!(glob_match("*a*b*", "xxayybzz"));
+        assert!(!glob_match("*a*b*", "xxbyyazz"));
+        assert!(glob_match("dev-*", "dev-libs"));
+        assert!(!glob_match("dev-*", "sys-libs"));
     }
 }
