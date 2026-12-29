@@ -199,6 +199,15 @@ impl SyntheticPortage {
         fs::write(mask_file, cur).unwrap();
     }
 
+    pub(super) fn load_opts(&self) -> mortis_store::config::LoadOptions {
+        mortis_store::config::LoadOptions {
+            config_root: self.root().to_path_buf(),
+            root: self.root().to_path_buf(),
+            repo_overrides: vec![("test".into(), self.repo_dir.clone())],
+            env_overrides: std::collections::BTreeMap::new(),
+        }
+    }
+
     pub(super) fn solver_and_data(&self) -> (SolverEngine, SolverData, HookContext) {
         let cfg = SolverConfig {
             config_root: self.root().to_path_buf(),
@@ -206,7 +215,8 @@ impl SyntheticPortage {
             repo_overrides: vec![("test".into(), self.repo_dir.clone())],
         };
         let solver = SolverEngine::new(cfg);
-        let (data, _) = solver.load_data().unwrap();
+        let portage_cfg = mortis_store::config::PortageConfig::load(&self.load_opts()).unwrap();
+        let (data, _) = SolverEngine::load_data_with_config(portage_cfg).unwrap();
         let ctx =
             HookContext::with_cwd_and_sudo("weave", self.root(), self.root(), Path::new("/"), None);
         (solver, data, ctx)

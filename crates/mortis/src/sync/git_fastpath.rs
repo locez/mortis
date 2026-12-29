@@ -12,7 +12,7 @@ use mortis_store::config::RepoConfig;
 use super::engine::{BackendOutcome, StageReporter};
 use super::git::{git_repo_prefix, repo_git_envs, run_repo_git};
 use super::git_verify::validate_git_operand;
-use super::proc::{CmdOutput, SyncCtx, SyncUserSpec};
+use super::proc::{CmdOutput, SyncCtx, SyncUserSpec, ToolEnv};
 
 /// Retry backoff delays for transient `git clone` / `git fetch` / `git ls-remote`
 /// network errors (up to 2 retries = 3 attempts total).
@@ -202,7 +202,7 @@ pub(super) async fn run_git_with_retry(
     let mut attempt = 0;
     loop {
         let out = ctx
-            .run_command("git", args, envs, sync_user, false)
+            .run_command("git", args, envs, sync_user, ToolEnv::Git)
             .await
             .map_err(|e| e.format_message())?;
         if out.success || out.cancelled || attempt >= retry_delays.len() {

@@ -13,6 +13,7 @@ pub(crate) use atoms::{split_atom_op, split_pf};
 pub(crate) use spec::cmp_pms_version;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,7 @@ use crate::flag_spec::{
     self, BELONGS, BOOL_YN_VALUES, COMPLETIONS, DEPS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, PRUNE,
     RESOLVE, SEARCH, SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY,
 };
+use crate::startup::normalize_root_opt;
 
 const TOP_LEVEL_FLAG_SCOPE: u32 = WEAVE | PRUNE | DESELECT | SEARCH | SYNC;
 
@@ -62,13 +64,15 @@ pub(crate) fn script(shell: Shell) -> &'static str {
 
 /// Runs hidden `mortis __complete <shell> [words...]` and prints candidates.
 pub(crate) fn run_complete(shell: Shell, words: &[String]) -> u8 {
-    let env_cr = std::env::var_os("PORTAGE_CONFIGROOT")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("PORTAGE_OVERRIDE_EPREFIX").filter(|v| !v.is_empty()))
-        .map(PathBuf::from);
-    let env_root = std::env::var_os("ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let env_cr = normalize_root_opt(std::env::var_os("PORTAGE_CONFIGROOT").as_deref(), &cwd)
+        .or_else(|| {
+            normalize_root_opt(
+                std::env::var_os("PORTAGE_OVERRIDE_EPREFIX").as_deref(),
+                &cwd,
+            )
+        });
+    let env_root = normalize_root_opt(std::env::var_os("ROOT").as_deref(), &cwd);
     let items = complete_words(words, env_cr.as_deref(), env_root.as_deref());
     let mut out = io::stdout().lock();
     let _ = write!(out, "{}", format_candidates(shell, &items));
@@ -415,24 +419,28 @@ fn extract_paths(
     env_config_root: Option<&Path>,
     env_root: Option<&Path>,
 ) -> (PathBuf, PathBuf, Vec<(String, PathBuf)>) {
-    let mut config_root = env_config_root.map(Path::to_path_buf);
-    let mut root = env_root.map(Path::to_path_buf);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let mut config_root =
+        env_config_root.and_then(|p| normalize_root_opt(Some(p.as_os_str()), &cwd));
+    let mut root = env_root.and_then(|p| normalize_root_opt(Some(p.as_os_str()), &cwd));
     let mut overrides = Vec::new();
     let mut i = 0;
     while i < prev.len() {
         let tok = prev[i].as_str();
         if let Some(val) = tok.strip_prefix("--config-root=") {
-            if !val.is_empty() {
-                config_root = Some(PathBuf::from(val));
-            }
+            config_root = Some(
+                normalize_root_opt(Some(OsStr::new(val)), &cwd)
+                    .unwrap_or_else(|| PathBuf::from("/")),
+            );
         } else if tok == "--config-root" {
-            read_flag_path(prev, &mut i, &mut config_root);
+            read_flag_path(prev, &mut i, &mut config_root, &cwd);
         } else if let Some(val) = tok.strip_prefix("--root=") {
-            if !val.is_empty() {
-                root = Some(PathBuf::from(val));
-            }
+            root = Some(
+                normalize_root_opt(Some(OsStr::new(val)), &cwd)
+                    .unwrap_or_else(|| PathBuf::from("/")),
+            );
         } else if tok == "--root" {
-            read_flag_path(prev, &mut i, &mut root);
+            read_flag_path(prev, &mut i, &mut root, &cwd);
         } else if let Some(val) = tok.strip_prefix("--repo-override=") {
             push_repo_override(val, &mut overrides);
         } else if tok == "--repo-override"
@@ -450,14 +458,19 @@ fn extract_paths(
     )
 }
 
-fn read_flag_path(prev: &[String], i: &mut usize, slot: &mut Option<PathBuf>) {
+fn read_flag_path(prev: &[String], i: &mut usize, slot: &mut Option<PathBuf>, cwd: &Path) {
     if prev.get(*i + 1).map(String::as_str) == Some("=") {
         if let Some(val) = prev.get(*i + 2) {
-            *slot = Some(PathBuf::from(val));
+            *slot = Some(
+                normalize_root_opt(Some(OsStr::new(val)), cwd)
+                    .unwrap_or_else(|| PathBuf::from("/")),
+            );
             *i += 2;
         }
     } else if let Some(next) = prev.get(*i + 1) {
-        *slot = Some(PathBuf::from(next));
+        *slot = Some(
+            normalize_root_opt(Some(OsStr::new(next)), cwd).unwrap_or_else(|| PathBuf::from("/")),
+        );
         *i += 1;
     }
 }

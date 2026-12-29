@@ -171,3 +171,135 @@ fn cli_sync_honors_portage_repositories_env_var() {
     assert_eq!(doc["repos"][0]["status"], "updated");
     assert!(loc.join(".git").is_dir());
 }
+
+#[test]
+fn e1_03_git_dir_cannot_bypass_verify_commit_or_corrupt_other_repo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Skip gracefully if `gpg` is absent on the host.
+    if !Command::new("gpg")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return;
+    }
+
+    let fx = CliFixture::bare_sync("e1-03-git-dir-bypass");
+    let gnupg = fx.dir.join("gnupg");
+    fs::create_dir_all(&gnupg).unwrap();
+    fs::set_permissions(&gnupg, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Generate a throwaway OpenPGP keypair and export the public key.
+    let gen_out = Command::new("gpg")
+        .args([
+            "--batch",
+            "--no-tty",
+            "--homedir",
+            gnupg.to_str().unwrap(),
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            "Mortis E103 <e103@example.invalid>",
+            "default",
+            "default",
+            "never",
+        ])
+        .env("GNUPGHOME", &gnupg)
+        .output()
+        .unwrap();
+    assert!(
+        gen_out.status.success(),
+        "gpg keygen failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let pubkey_out = Command::new("gpg")
+        .args([
+            "--batch",
+            "--no-tty",
+            "--homedir",
+            gnupg.to_str().unwrap(),
+            "--armor",
+            "--export",
+            "e103@example.invalid",
+        ])
+        .env("GNUPGHOME", &gnupg)
+        .output()
+        .unwrap();
+    assert!(pubkey_out.status.success());
+    let key_file = fx.dir.join("release.asc");
+    fs::write(&key_file, &pubkey_out.stdout).unwrap();
+
+    // Create a validly signed repo (`signed_repo`) and an unsigned repo (`unsigned`).
+    let (_, signed_work) = fx.init_bare_git_repo("signed");
+    fs::write(signed_work.join("precious.txt"), "do-not-delete\n").unwrap();
+    let sign_commit = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Mortis E103",
+            "-c",
+            "user.email=e103@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-S",
+            "-m",
+            "signed tip",
+        ])
+        .current_dir(&signed_work)
+        .env("GNUPGHOME", &gnupg)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        sign_commit.status.success(),
+        "signed commit failed: {}",
+        String::from_utf8_lossy(&sign_commit.stderr)
+    );
+
+    let (unsigned_uri, _) = fx.init_bare_git_repo("unsigned");
+    let unsigned_loc = fx.dir.join("repos/unsigned");
+    fx.write_repos_conf(&format!(
+        "[DEFAULT]\nmain-repo = unsigned\n\n\
+         [unsigned]\nlocation = {}\nsync-type = git\nsync-uri = {unsigned_uri}\n\
+         volatile = no\nsync-git-verify-commit-signature = yes\n\
+         sync-openpgp-key-path = {}\n",
+        unsigned_loc.display(),
+        key_file.display(),
+    ));
+
+    // Poison GIT_DIR / GIT_WORK_TREE with `signed_work` (whose HEAD IS validly signed)
+    // AND inject GIT_CONFIG_COUNT trying to hijack gpg.program + core.autocrlf!
+    let signed_git_dir = signed_work.join(".git");
+    let out = fx.run_rooted(
+        "sync",
+        &["--json"],
+        &[
+            ("GIT_DIR", signed_git_dir.to_str().unwrap()),
+            ("GIT_WORK_TREE", signed_work.to_str().unwrap()),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "gpg.program"),
+            ("GIT_CONFIG_VALUE_0", "/bin/true"),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "GIT_DIR / GIT_CONFIG_COUNT must NOT bypass verify-commit!\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_single_json(&out.stdout);
+    assert_eq!(doc["repos"][0]["status"], "failed");
+    assert!(
+        !unsigned_loc.exists(),
+        "unverified clone must not remain on disk"
+    );
+    // Also prove untracked file in `signed_work` was NEVER touched/cleaned!
+    assert_eq!(
+        fs::read_to_string(signed_work.join("precious.txt")).unwrap(),
+        "do-not-delete\n",
+        "ambient GIT_DIR/GIT_WORK_TREE must never corrupt another repo"
+    );
+}

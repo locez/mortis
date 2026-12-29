@@ -18,8 +18,8 @@ use mortis_store::config::RepoConfig;
 use super::engine::{BackendOutcome, StageReporter};
 use super::git::effective_volatile;
 use super::proc::{
-    SyncCtx, SyncUserSpec, TempDirGuard, resolve_effective_sync_user, resolve_repo_owner_sync_user,
-    resolve_verify_sync_user,
+    SyncCtx, SyncUserSpec, TempDirGuard, ToolEnv, resolve_effective_sync_user,
+    resolve_repo_owner_sync_user, resolve_verify_sync_user,
 };
 use super::resolve_openpgp_key_path;
 
@@ -774,7 +774,7 @@ async fn sync_rsync_direct(
     let args = build_rsync_args(repo, uri, &dest_dir, link_dest.as_deref(), volatile);
     let envs = [("LC_ALL", OsString::from("C"))];
     let out = match ctx
-        .run_command("rsync", &args, &envs, exec_user, false)
+        .run_command("rsync", &args, &envs, exec_user, ToolEnv::Rsync)
         .await
     {
         Ok(o) => o,
@@ -830,7 +830,13 @@ async fn run_gemato_verify(
     let args = build_gemato_verify_args(target_dir, key_path);
     let envs = [("LC_ALL", OsString::from("C"))];
     let out = ctx
-        .run_command("gemato", &args, &envs, verify_user.as_ref(), false)
+        .run_command(
+            "gemato",
+            &args,
+            &envs,
+            verify_user.as_ref(),
+            ToolEnv::Gemato,
+        )
         .await
         .map_err(|e| {
             if e.is_not_found() {
@@ -866,7 +872,10 @@ pub(crate) async fn sync_emaint(
     stage.set("emaint sync");
     let args = build_emaint_args(&repo.name);
     let envs = [("LC_ALL", OsString::from("C"))];
-    let out = match ctx.run_command("emaint", &args, &envs, None, true).await {
+    let out = match ctx
+        .run_command("emaint", &args, &envs, None, ToolEnv::Emaint)
+        .await
+    {
         Ok(o) => o,
         Err(err) => return BackendOutcome::failed(err.format_message()),
     };

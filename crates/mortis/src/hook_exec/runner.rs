@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -249,6 +250,53 @@ pub(crate) fn verify_hook_executable(
     Ok(resolved)
 }
 
+/// Shell execution-hijack env vars scrubbed unconditionally before spawning
+/// any lifecycle hook (E3-03).
+const HOOK_SHELL_SCRUB_VARS: &[&str] =
+    &["BASH_ENV", "ENV", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS"];
+
+/// Linker and language-runtime injection env vars additionally scrubbed when
+/// spawning verified hooks under `euid == 0` (E3-03, preserving `docs/HOOKS.md`
+/// §2.5 root-safety boundary).
+const HOOK_ROOT_SCRUB_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "NODE_OPTIONS",
+];
+
+/// Applies E3-03 environment hygiene to a lifecycle hook command:
+/// - Unconditionally removes shell startup/parsing hijack vars and all
+///   `BASH_FUNC_*` exported shell functions (via `vars_os`, safe on non-UTF-8).
+/// - When `effective_root` is true, removes dynamic-linker and interpreter
+///   preload/injection vars.
+/// - Aligns `ROOT` and `PORTAGE_CONFIGROOT` with the resolved `HookContext`
+///   roots so CLI `--root`/`--config-root` overrides never conflict with
+///   inherited shell values.
+pub(crate) fn sanitize_hook_cmd_env(cmd: &mut Command, ctx: &HookContext, effective_root: bool) {
+    for var in HOOK_SHELL_SCRUB_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, _) in std::env::vars_os() {
+        if k.as_bytes().starts_with(b"BASH_FUNC_") {
+            cmd.env_remove(&k);
+        }
+    }
+    if effective_root {
+        for var in HOOK_ROOT_SCRUB_VARS {
+            cmd.env_remove(var);
+        }
+    }
+    cmd.env("ROOT", ctx.root_str())
+        .env("PORTAGE_CONFIGROOT", ctx.config_root_str());
+}
+
 /// Executes a single lifecycle hook directly via `execve` with full pipe
 /// concurrency, `1 MiB` stdout cap, `64 KiB` stderr capture+drain, timeout,
 /// and synchronous `SIGINT`/`SIGTERM` process-group forwarding.
@@ -264,13 +312,13 @@ pub(crate) fn invoke_hook_bytes(
         json_payload.push(b'\n');
     }
 
-    let exec_path =
-        verify_hook_executable(hook.argv0(), is_effective_root()).map_err(|reason| {
-            InvokeError::Failed(InvokeFailure {
-                reason,
-                stderr_text: String::new(),
-            })
-        })?;
+    let effective_root = is_effective_root();
+    let exec_path = verify_hook_executable(hook.argv0(), effective_root).map_err(|reason| {
+        InvokeError::Failed(InvokeFailure {
+            reason,
+            stderr_text: String::new(),
+        })
+    })?;
 
     let (event_tx, event_rx) = mpsc::channel::<SupervisorEvent>();
     let _signal_guard = start_cancel_listener(cancel_source, event_tx.clone());
@@ -281,8 +329,9 @@ pub(crate) fn invoke_hook_bytes(
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("MORTIS_HOOK_NAME", &hook.name)
+        .stderr(Stdio::piped());
+    sanitize_hook_cmd_env(&mut cmd, ctx, effective_root);
+    cmd.env("MORTIS_HOOK_NAME", &hook.name)
         .env("MORTIS_HOOK_EVENT", event.as_str())
         .env("MORTIS_HOOK_SCHEMA", HOOK_SCHEMA_VERSION.to_string())
         .env("MORTIS_ROOT", ctx.root_str())

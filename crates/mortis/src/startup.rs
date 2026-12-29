@@ -2,7 +2,7 @@
 //! lifecycle hooks, probe target extraction, and Tokio signal helpers.
 
 use std::collections::hash_map::RandomState;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{self, ErrorKind, Write};
@@ -16,7 +16,7 @@ use std::thread;
 use mortis_plan::{ExecReport, ExecSummary, SCHEMA_VERSION};
 use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
 use mortis_store::config::PortageConfig;
-use mortis_store::hooks::{HookDiscovery, is_effective_root};
+use mortis_store::hooks::{HookDiscovery, is_effective_root, normalize_abs_path};
 use mortis_store::user_db::lookup_gid;
 
 use crate::args::prune::{FlagTokenScanner, ScannedToken};
@@ -25,29 +25,78 @@ use crate::hook_exec::{HookContext, HookRunError, PostHookOutcome, PreResolveOut
 use crate::output::{ColorChoice, Style};
 use crate::{hook_exec, prompt, weave_out, wiring};
 
+/// Shared E2-07 root-path normalizer for CLI `--root`/`--config-root` and env
+/// `ROOT`/`PORTAGE_CONFIGROOT`/`PORTAGE_OVERRIDE_EPREFIX`:
+/// - Trims surrounding whitespace (when UTF-8); returns `None` if empty so
+///   callers can fall back cleanly instead of targeting CWD (`PathBuf::from("")`).
+/// - Lexically absolutizes relative paths against `cwd` and collapses `///`,
+///   `.`, and `..` via [`normalize_abs_path`].
+pub(crate) fn normalize_root_opt(raw: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+    let raw = raw?;
+    let trimmed: &OsStr = match raw.to_str() {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            OsStr::new(t)
+        }
+        None => {
+            if raw.is_empty() {
+                return None;
+            }
+            raw
+        }
+    };
+    Some(normalize_abs_path(Path::new(trimmed), cwd))
+}
+
+/// Normalizes an explicit CLI `--root` / `--config-root` argument value using
+/// the process CWD, mapping empty or whitespace-only values to `"/"` so
+/// `--root ""` / `--config-root "   "` never target relative CWD (E2-07).
+pub(crate) fn parse_cli_root_path(raw: OsString) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    normalize_root_opt(Some(raw.as_os_str()), &cwd).unwrap_or_else(|| PathBuf::from("/"))
+}
+
 /// Resolves [`SolverConfig`] from explicit CLI overrides, falling back to
 /// non-empty `PORTAGE_CONFIGROOT` (then `PORTAGE_OVERRIDE_EPREFIX`, matching
 /// Portage `LocationsManager.__init__`) and `ROOT` process env vars, then `/`.
+/// All paths are normalized through [`normalize_root_opt`] (E2-07).
 pub(crate) fn solver_config(paths: &NativePaths) -> SolverConfig {
-    solver_config_with(paths, |k| std::env::var_os(k))
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    solver_config_with_cwd(paths, &cwd, |k| std::env::var_os(k))
 }
 
+#[cfg(test)]
 pub(crate) fn solver_config_with(
     paths: &NativePaths,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> SolverConfig {
-    let non_empty = |var: &str| env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let config_root = paths
-        .config_root
-        .clone()
-        .or_else(|| non_empty("PORTAGE_CONFIGROOT"))
-        .or_else(|| non_empty("PORTAGE_OVERRIDE_EPREFIX"))
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let root = paths
-        .root
-        .clone()
-        .or_else(|| non_empty("ROOT"))
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    solver_config_with_cwd(paths, &cwd, env)
+}
+
+pub(crate) fn solver_config_with_cwd(
+    paths: &NativePaths,
+    cwd: &Path,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> SolverConfig {
+    let env_norm = |var: &str| normalize_root_opt(env(var).as_deref(), cwd);
+    let config_root = match paths.config_root.as_deref() {
+        Some(p) => {
+            normalize_root_opt(Some(p.as_os_str()), cwd).unwrap_or_else(|| PathBuf::from("/"))
+        }
+        None => env_norm("PORTAGE_CONFIGROOT")
+            .or_else(|| env_norm("PORTAGE_OVERRIDE_EPREFIX"))
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+    let root = match paths.root.as_deref() {
+        Some(p) => {
+            normalize_root_opt(Some(p.as_os_str()), cwd).unwrap_or_else(|| PathBuf::from("/"))
+        }
+        None => env_norm("ROOT").unwrap_or_else(|| PathBuf::from("/")),
+    };
     SolverConfig {
         config_root,
         root,
@@ -533,7 +582,7 @@ pub(crate) fn probe_targets(emerge_args: &[OsString]) -> Vec<String> {
 
 /// Extracts `--config-root` and `--root` overrides placed inside raw `emerge`
 /// arguments passed to `mortis fetch --solver=portage` so `pre-resolve` hooks
-/// target the same roots as `probe.py`.
+/// target the same normalized roots as `probe.py`.
 pub(crate) fn probe_root_overrides(emerge_args: &[OsString]) -> (Option<PathBuf>, Option<PathBuf>) {
     let mut config_root = None;
     let mut root = None;
@@ -543,13 +592,11 @@ pub(crate) fn probe_root_overrides(emerge_args: &[OsString]) -> (Option<PathBuf>
     for raw in emerge_args {
         let tok = raw.to_str();
         if let Some(which) = expecting.take() {
-            if !raw.is_empty() {
-                let path = PathBuf::from(raw);
-                if which == "config-root" {
-                    config_root = Some(path);
-                } else {
-                    root = Some(path);
-                }
+            let path = parse_cli_root_path(raw.clone());
+            if which == "config-root" {
+                config_root = Some(path);
+            } else {
+                root = Some(path);
             }
             let _ = scanner.classify(tok);
             continue;
@@ -559,15 +606,11 @@ pub(crate) fn probe_root_overrides(emerge_args: &[OsString]) -> (Option<PathBuf>
             ScannedToken::Flag => {
                 if let Some(s) = tok {
                     if let Some(val) = s.strip_prefix("--config-root=") {
-                        if !val.is_empty() {
-                            config_root = Some(PathBuf::from(val));
-                        }
+                        config_root = Some(parse_cli_root_path(OsString::from(val)));
                     } else if s == "--config-root" {
                         expecting = Some("config-root");
                     } else if let Some(val) = s.strip_prefix("--root=") {
-                        if !val.is_empty() {
-                            root = Some(PathBuf::from(val));
-                        }
+                        root = Some(parse_cli_root_path(OsString::from(val)));
                     } else if s == "--root" {
                         expecting = Some("root");
                     }

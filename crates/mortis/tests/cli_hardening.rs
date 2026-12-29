@@ -317,7 +317,9 @@ if rc not in (130, -signal.SIGINT):
     sys.exit(4)
 "#;
 
-    let out = Command::new("python3")
+    let mut py_cmd = Command::new("python3");
+    common::scrub_portage_env(&mut py_cmd);
+    let out = py_cmd
         .args(["-c", py, BIN, fx.root_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

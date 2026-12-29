@@ -11,6 +11,8 @@ use mortis_plan::{
     ConfigChange, ConflictReport, ResolvePlan, ResolveRequest, normalize_config_changes,
 };
 use mortis_solver::{Engine as SolverEngine, SolverData};
+#[cfg(test)]
+use mortis_store::config::{LoadOptions, PortageConfig};
 use mortis_store::hooks::HookDiscovery;
 use serde_json::json;
 
@@ -99,6 +101,8 @@ pub(crate) struct AutounmaskIo<'a> {
     pub(crate) stderr: &'a mut dyn Write,
     pub(crate) err_style: Style,
     pub(crate) limits: ExecLimits,
+    #[cfg(test)]
+    pub(crate) reload_load_opts: Option<LoadOptions>,
 }
 
 /// Semantic unit key for stagnation detection across re-solve rounds (ignoring
@@ -169,6 +173,8 @@ pub(crate) fn resolve_with_autounmask(
         stderr: &mut stderr,
         err_style: Style::for_stderr(color),
         limits: ExecLimits::DEFAULT,
+        #[cfg(test)]
+        reload_load_opts: None,
     };
     resolve_with_autounmask_io(
         solver,
@@ -376,9 +382,7 @@ pub(crate) fn resolve_with_autounmask_io(
                     }
                 }
 
-                let reload_ms = solver
-                    .reload_config(data)
-                    .map_err(|e| format!("reload config after autounmask: {e}"))?;
+                let reload_ms = reload_autounmask_config(solver, data, io_ctx)?;
                 total_load_ms = total_load_ms.saturating_add(reload_ms);
                 plan = solver.resolve_with_hydration(data, &effective_req, total_load_ms);
 
@@ -415,6 +419,25 @@ pub(crate) fn resolve_with_autounmask_io(
     attach_applied(&mut plan, &cumulative_changes);
     emit_unsat(&plan, output, verbosity, io_ctx)?;
     Ok(AutounmaskOutcome::Stop { exit_code: 1 })
+}
+
+fn reload_autounmask_config(
+    solver: &SolverEngine,
+    data: &mut SolverData,
+    io_ctx: &AutounmaskIo<'_>,
+) -> Result<u64, String> {
+    #[cfg(test)]
+    if let Some(ref load_opts) = io_ctx.reload_load_opts {
+        let t0 = std::time::Instant::now();
+        data.config = PortageConfig::load(load_opts)
+            .map_err(|e| format!("reload config after autounmask: {e}"))?;
+        return Ok(t0.elapsed().as_millis() as u64);
+    }
+    #[cfg(not(test))]
+    let _ = io_ctx;
+    solver
+        .reload_config(data)
+        .map_err(|e| format!("reload config after autounmask: {e}"))
 }
 
 fn attach_applied(plan: &mut ResolvePlan, cumulative: &[ConfigChange]) {

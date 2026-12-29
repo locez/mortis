@@ -14,7 +14,7 @@ use mortis_store::digest::HashAlgo;
 
 use super::diff::capture_pre_sync_baseline;
 use super::engine::{SyncRunOutcome, execute_sync};
-use super::proc::{ActiveProcessRegistry, SyncCtx};
+use super::proc::{ActiveProcessRegistry, SyncCtx, ToolEnv};
 use super::rsync::analyze_rsync_excludes;
 use super::tests::{SyncFixture, run_git_ok};
 
@@ -471,13 +471,14 @@ fn sync_ctx_propagates_eprefix_and_baseline_reads_prefixed_edb_dep() {
             config_root: fx.root.clone(),
             root: fx.root.clone(),
             eprefix: eprefix.to_owned(),
+            proxy_envs: Vec::new(),
             procs: Arc::new(ActiveProcessRegistry::new()),
             path_override: None,
             command_timeout: None,
         };
         let args: Vec<OsString> = vec!["-c".into(), "printf '%s' \"$EPREFIX\"".into()];
         let out = ctx
-            .run_command("/bin/sh", &args, &[], None, true)
+            .run_command("/bin/sh", &args, &[], None, ToolEnv::Hook)
             .await
             .unwrap();
         assert!(out.success);

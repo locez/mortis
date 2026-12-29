@@ -4,17 +4,17 @@
 
 use std::process::{Command, Output, Stdio};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 const EXPECTED_PLAIN: &str = concat!("mortis ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn run_version(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut cmd);
     cmd.args(args)
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR_FORCE")
         .env_remove("TERM")
         .env_remove("COLUMNS")
-        .env_remove("EMERGE_DEFAULT_OPTS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

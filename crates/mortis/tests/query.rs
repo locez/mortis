@@ -8,6 +8,8 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 
 struct TempDir(PathBuf);
@@ -29,8 +31,8 @@ impl Drop for TempDir {
 
 fn run_with_cache(args: &[&str], no_repo_cache: bool) -> Output {
     let mut cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut cmd);
     cmd.args(args)
-        .env_remove("EMERGE_DEFAULT_OPTS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

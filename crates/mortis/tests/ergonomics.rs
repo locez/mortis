@@ -8,6 +8,8 @@ use std::process::{Command, Output, Stdio};
 
 use mortis_plan::{DepcleanPlan, ExecReport, FetchManifest, ResolvePlan};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 
 struct TempDir(PathBuf);
@@ -75,9 +77,9 @@ fn setup_fixture(tag: &str, default_opts: &str, world: &[&str]) -> TempDir {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .env_remove("EMERGE_DEFAULT_OPTS")
+    let mut cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut cmd);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -277,7 +279,9 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
     assert!(!String::from_utf8_lossy(&no_color.stdout).contains('\x1b'));
 
     // 7. `CLICOLOR_FORCE=1` enables color on piped stdout under Auto; `NO_COLOR=1` and `TERM=dumb` override it.
-    let clicolor = Command::new(BIN)
+    let mut clicolor_cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut clicolor_cmd);
+    let clicolor = clicolor_cmd
         .args([
             "resolve",
             "--ignore-default-opts",
@@ -289,8 +293,6 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
             &repo_ov,
             "dev-libs/delta",
         ])
-        .env_remove("EMERGE_DEFAULT_OPTS")
-        .env_remove("NO_COLOR")
         .env("TERM", "xterm-256color")
         .env("CLICOLOR_FORCE", "1")
         .stdin(Stdio::null())
@@ -302,7 +304,9 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
         "expected ANSI under CLICOLOR_FORCE=1"
     );
 
-    let clicolor_blocked = Command::new(BIN)
+    let mut clicolor_blocked_cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut clicolor_blocked_cmd);
+    let clicolor_blocked = clicolor_blocked_cmd
         .args([
             "resolve",
             "--ignore-default-opts",
@@ -314,7 +318,6 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
             &repo_ov,
             "dev-libs/delta",
         ])
-        .env_remove("EMERGE_DEFAULT_OPTS")
         .env("TERM", "xterm-256color")
         .env("NO_COLOR", "1")
         .env("CLICOLOR_FORCE", "1")
@@ -324,7 +327,9 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
     assert_eq!(clicolor_blocked.status.code(), Some(0));
     assert!(!String::from_utf8_lossy(&clicolor_blocked.stdout).contains('\x1b'));
 
-    let dumb_blocked = Command::new(BIN)
+    let mut dumb_blocked_cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut dumb_blocked_cmd);
+    let dumb_blocked = dumb_blocked_cmd
         .args([
             "resolve",
             "--ignore-default-opts",
@@ -336,8 +341,6 @@ fn emerge_default_opts_inheritance_suppression_and_ignore() {
             &repo_ov,
             "dev-libs/delta",
         ])
-        .env_remove("EMERGE_DEFAULT_OPTS")
-        .env_remove("NO_COLOR")
         .env("TERM", "dumb")
         .env("CLICOLOR_FORCE", "1")
         .stdin(Stdio::null())
@@ -865,8 +868,8 @@ fn color_never_and_no_color_emit_zero_ansi_on_help_and_parse_errors() {
     // forgotten `ColorChoice::Auto` or ignored `--color=never` leaks `\x1b` immediately.
     let run_forced_tty = |args: &[&str], no_color: Option<&str>| {
         let mut cmd = Command::new(BIN);
+        common::scrub_portage_env(&mut cmd);
         cmd.args(args)
-            .env_remove("EMERGE_DEFAULT_OPTS")
             .env("TERM", "xterm-256color")
             .env("CLICOLOR_FORCE", "1")
             .stdin(Stdio::null())

@@ -38,6 +38,7 @@ fn run_case(
         stderr: &mut stderr,
         err_style: PLAIN,
         limits: ExecLimits::DEFAULT,
+        reload_load_opts: Some(portage.load_opts()),
     };
     let res = resolve_with_autounmask_io(
         &solver,
@@ -741,6 +742,7 @@ fn autounmask_ask_prompt_wait_excluded_from_load_ms() {
         stderr: &mut stderr,
         err_style: PLAIN,
         limits: ExecLimits::DEFAULT,
+        reload_load_opts: Some(portage.load_opts()),
     };
     let res = resolve_with_autounmask_io(
         &solver,

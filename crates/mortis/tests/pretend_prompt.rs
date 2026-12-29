@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 
 const PTY_HARNESS: &str = r#"
@@ -212,15 +214,13 @@ fn run_pty(
 ) -> PtyResult {
     let replies_json = serde_json::to_string(replies).unwrap();
     let mut cmd = Command::new("python3");
+    common::scrub_portage_env(&mut cmd);
     cmd.arg("-c")
         .arg(PTY_HARNESS)
         .arg(mode)
         .arg(&replies_json)
         .arg(BIN)
         .args(args)
-        .env_remove("EMERGE_DEFAULT_OPTS")
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR_FORCE")
         .env("TERM", "xterm-256color")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

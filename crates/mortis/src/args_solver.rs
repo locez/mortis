@@ -269,8 +269,10 @@ pub(crate) fn parse_solver_tokens(
                 autounmask.license = opt_yes_no(&mut parser, "autounmask-license")?;
                 explicit.autounmask_license = true;
             }
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("repo-override") => {
                 paths
                     .repo_overrides

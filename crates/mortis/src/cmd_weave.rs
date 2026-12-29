@@ -115,6 +115,8 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
             json: false,
             verbosity: a.verbosity,
             color: a.color,
+            #[cfg(test)]
+            ignore_host_env: false,
         })?;
         Ok((code != 0).then_some(code))
     })? {

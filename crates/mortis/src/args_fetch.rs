@@ -247,8 +247,10 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             Long("per-host") => args.per_host = count(&mut parser, "per-host")?,
             Long("distdir") => args.distdir = Some(parser.value()?.into()),
             Long("pkgdir") => args.pkgdir = Some(parser.value()?.into()),
-            Long("config-root") => args.config_root = Some(parser.value()?.into()),
-            Long("root") => args.root = Some(parser.value()?.into()),
+            Long("config-root") => {
+                args.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => args.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("repo-override") => {
                 repo_overrides.push(parse_repo_override(parser.value()?)?);
             }

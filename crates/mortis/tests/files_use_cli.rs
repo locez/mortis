@@ -7,6 +7,8 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 const SAMPLE_MD5: &str = "0123456789abcdef0123456789abcdef";
 
@@ -34,11 +36,8 @@ impl Drop for TempDir {
 
 fn run_with_env(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut cmd);
     cmd.args(args)
-        .env_remove("EMERGE_DEFAULT_OPTS")
-        .env_remove("USE")
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR_FORCE")
         .env_remove("TERM")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

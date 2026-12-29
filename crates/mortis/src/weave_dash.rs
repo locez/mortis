@@ -32,7 +32,7 @@ pub(crate) const MAX_FETCH_SHOWN: usize = 6;
 /// Drop rate display to 0 if no progress arrived for this long.
 const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Queries terminal width (`COLUMNS` override -> stderr `TIOCGWINSZ` -> 100).
+/// Queries terminal width (live TTY stderr `TIOCGWINSZ` -> trimmed `COLUMNS` -> 100).
 pub(crate) fn term_cols() -> usize {
     term_cols_with(
         std::env::var("COLUMNS").ok().as_deref(),
@@ -40,12 +40,15 @@ pub(crate) fn term_cols() -> usize {
     )
 }
 
-/// Pure terminal width resolution (`COLUMNS` -> `TIOCGWINSZ` -> fallback 100).
+/// Pure terminal width resolution (`TIOCGWINSZ` -> trimmed `COLUMNS` -> fallback 100).
 pub(crate) fn term_cols_with(env_columns: Option<&str>, ioctl_cols: Option<usize>) -> usize {
-    env_columns
-        .and_then(|v| v.parse::<usize>().ok())
+    ioctl_cols
         .filter(|&c| c > 0)
-        .or_else(|| ioctl_cols.filter(|&c| c > 0))
+        .or_else(|| {
+            env_columns
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&c| c > 0)
+        })
         .map_or(DEFAULT_COLS, |c| c.clamp(MIN_COLS, MAX_COLS))
 }
 

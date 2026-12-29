@@ -7,6 +7,8 @@
 //! - S-08: `postsync.d` root-safety verification and `rsync`
 //!   `relocate_excluded_entries` intermediate-symlink rejection
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -14,13 +16,17 @@ use std::process::Command;
 
 use mortis_plan::RepoSyncStatus;
 
-use super::engine::{SyncEmergeLogger, SyncRunOutcome, execute_sync};
+use super::engine::{SyncEmergeLogger, SyncRunOutcome, execute_sync, resolve_fallback_eprefix};
 use super::git_fastpath::{build_git_ls_remote_args, parse_tracking_remote_ref};
 use super::git_verify::{
     GIT_SECURITY_CONFIG, build_git_repo_prefix, build_git_verify_commit_args, validate_git_operand,
     verified_repo_owner_uid,
 };
 use super::postsync::discover_executable_scripts_with;
+use super::proc::{
+    SyncUserSpec, ToolEnv, apply_portage_root_env, apply_sync_user_drop, apply_tool_env,
+    collect_make_conf_proxy_envs, current_effective_uid, select_temp_base_for_user,
+};
 use super::rsync::relocate_excluded_entries;
 use super::tests::{SyncFixture, run_git_ok};
 
@@ -391,4 +397,332 @@ fn s08_rsync_relocate_excluded_entries_rejects_intermediate_symlinks() {
         "local\n"
     );
     assert!(!Path::new(&target.join("sub/local.dat")).exists());
+}
+
+#[test]
+fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
+    let run_sh = |mut cmd: Command, vars: &[&str]| -> Vec<String> {
+        let script = vars
+            .iter()
+            .map(|v| format!("printf '%s\\n' \"${{{v}:-<unset>}}\""))
+            .collect::<Vec<_>>()
+            .join("; ");
+        cmd.args(["-c", &script]);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // 1. ToolEnv::Git scrubs all 11 E1-03 repo overrides, E1-05 config/exec/askpass/gpg vars,
+    //    and pins GIT_CONFIG_GLOBAL=/dev/null.
+    let git_vars = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SHALLOW_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_GRAFT_FILE",
+        "GIT_SUPER_PREFIX",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "SSH_ASKPASS_REQUIRE",
+        "GIT_SSL_NO_VERIFY",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GPG_TTY",
+        "GPG_AGENT_INFO",
+        "PINENTRY_USER_DATA",
+        "GIT_CONFIG_GLOBAL",
+    ];
+    let mut git_cmd = Command::new("/bin/sh");
+    for v in git_vars {
+        git_cmd.env(v, "poisoned");
+    }
+    apply_tool_env(&mut git_cmd, ToolEnv::Git);
+    let got_git = run_sh(git_cmd, &git_vars);
+    for (var, val) in git_vars.iter().zip(got_git.iter()) {
+        if *var == "GIT_CONFIG_GLOBAL" {
+            assert_eq!(val, "/dev/null");
+        } else {
+            assert_eq!(val, "<unset>", "ToolEnv::Git failed to scrub {var}");
+        }
+    }
+    for required in [
+        ("gpg.openpgp.program", "gpg"),
+        ("core.autocrlf", "false"),
+        ("core.eol", "lf"),
+        ("submodule.recurse", "false"),
+        ("init.templateDir", ""),
+    ] {
+        assert!(
+            GIT_SECURITY_CONFIG.contains(&required),
+            "missing {required:?} in GIT_SECURITY_CONFIG"
+        );
+    }
+
+    // 2. ToolEnv::Rsync scrubs RSYNC_CONNECT_PROG/ICONV/PROTECT_ARGS while preserving RSYNC_PROXY.
+    let rsync_vars = [
+        "RSYNC_CONNECT_PROG",
+        "RSYNC_ICONV",
+        "RSYNC_PROTECT_ARGS",
+        "RSYNC_PROXY",
+    ];
+    let mut rsync_cmd = Command::new("/bin/sh");
+    for v in rsync_vars {
+        rsync_cmd.env(v, "val");
+    }
+    apply_tool_env(&mut rsync_cmd, ToolEnv::Rsync);
+    assert_eq!(
+        run_sh(rsync_cmd, &rsync_vars),
+        vec!["<unset>", "<unset>", "<unset>", "val"]
+    );
+
+    // 3. ToolEnv::Gemato & ToolEnv::Emaint scrub Python & GPG hijack vars and pin safe Python flags.
+    let py_gpg_vars = [
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONSTARTUP",
+        "PYTHONINSPECT",
+        "PYTHONWARNINGS",
+        "PYTHONIOENCODING",
+        "PYTHONVERBOSE",
+        "PYTHONPROFILEIMPORTTIME",
+        "PYTHONDEVMODE",
+        "PYTHONBREAKPOINT",
+        "GNUPG",
+        "GNUPGCONF",
+        "GNUPGHOME",
+        "GPG_TTY",
+        "GPG_AGENT_INFO",
+        "PINENTRY_USER_DATA",
+        "PYTHONNOUSERSITE",
+        "PYTHONDONTWRITEBYTECODE",
+    ];
+    for tool in [ToolEnv::Gemato, ToolEnv::Emaint] {
+        let mut cmd = Command::new("/bin/sh");
+        for v in py_gpg_vars {
+            cmd.env(v, "poisoned");
+        }
+        apply_tool_env(&mut cmd, tool);
+        let got = run_sh(cmd, &py_gpg_vars);
+        for (var, val) in py_gpg_vars.iter().zip(got.iter()) {
+            if *var == "PYTHONNOUSERSITE" || *var == "PYTHONDONTWRITEBYTECODE" {
+                assert_eq!(val, "1", "{tool:?} must pin {var}=1");
+            } else {
+                assert_eq!(val, "<unset>", "{tool:?} failed to scrub {var}");
+            }
+        }
+    }
+
+    // 4. apply_sync_user_drop scrubs all privilege-drop hijack vars (E1-05/06/07/12).
+    let drop_vars = [
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GPG_AGENT_INFO",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+        "RSYNC_RSH",
+        "RSYNC_PASSWORD",
+    ];
+    let drop_spec = SyncUserSpec {
+        uid: 250,
+        gid: 250,
+        username: Some("portage".to_owned()),
+        home: Some("/var/tmp/portage".to_owned()),
+        supplementary_gids: vec![250],
+    };
+    let mut drop_cmd = Command::new("/bin/sh");
+    for v in drop_vars {
+        drop_cmd.env(v, "poisoned");
+    }
+    apply_sync_user_drop(&mut drop_cmd, &drop_spec, 0, false);
+    let got_drop = run_sh(drop_cmd, &drop_vars);
+    for (var, val) in drop_vars.iter().zip(got_drop.iter()) {
+        assert_eq!(val, "<unset>", "apply_sync_user_drop failed to scrub {var}");
+    }
+
+    // 5. E1-07: non-traversable 0700 TMPDIR falls back to /tmp for another user.
+    let fx = SyncFixture::new("e1-07-tmpdir");
+    let priv_tmp = fx.path("priv-tmp");
+    let open_tmp = fx.path("open-tmp");
+    fs::create_dir_all(&priv_tmp).unwrap();
+    fs::create_dir_all(&open_tmp).unwrap();
+    fs::set_permissions(&priv_tmp, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&open_tmp, Permissions::from_mode(0o755)).unwrap();
+    let other_user = SyncUserSpec {
+        uid: current_effective_uid().saturating_add(1),
+        gid: 65534,
+        username: Some("nobody".to_owned()),
+        home: None,
+        supplementary_gids: vec![],
+    };
+    assert_eq!(
+        select_temp_base_for_user(&priv_tmp, Some(&other_user)),
+        PathBuf::from("/tmp")
+    );
+    assert_eq!(
+        select_temp_base_for_user(&open_tmp, Some(&other_user)),
+        open_tmp
+    );
+
+    // 6. E1-12: apply_portage_root_env pins explicit "/" and removes stale EPREFIX.
+    let root_vars = [
+        "PORTAGE_CONFIGROOT",
+        "ROOT",
+        "SYSROOT",
+        "EPREFIX",
+        "PORTAGE_OVERRIDE_EPREFIX",
+    ];
+    let mut root_cmd = Command::new("/bin/sh");
+    for v in root_vars {
+        root_cmd.env(v, "/ambient-leak");
+    }
+    apply_portage_root_env(&mut root_cmd, Path::new("/"), Path::new("/"), "");
+    assert_eq!(
+        run_sh(root_cmd, &root_vars),
+        vec!["/", "/", "/", "<unset>", "<unset>"]
+    );
+}
+
+#[test]
+fn e2_03_e2_05_make_conf_proxy_forwarding_and_eprefix_precedence() {
+    // 1. E2-03: collect_make_conf_proxy_envs forwards non-overridden slots and
+    //    respects both lowercase and uppercase process-env overrides per slot.
+    let make_conf = BTreeMap::from([
+        ("http_proxy".into(), "http://mc-http:8080".into()),
+        ("https_proxy".into(), "http://mc-https:8443".into()),
+        ("NO_PROXY".into(), "localhost,127.0.0.1".into()),
+        ("RSYNC_PROXY".into(), "rsync.proxy:8080".into()),
+        ("OTHER_VAR".into(), "ignored".into()),
+    ]);
+    let forwarded = collect_make_conf_proxy_envs(&make_conf, |k| k == "HTTP_PROXY");
+    assert_eq!(
+        forwarded,
+        vec![
+            ("https_proxy".into(), OsString::from("http://mc-https:8443")),
+            ("NO_PROXY".into(), OsString::from("localhost,127.0.0.1")),
+            ("RSYNC_PROXY".into(), OsString::from("rsync.proxy:8080")),
+        ]
+    );
+
+    // 2. E2-05: EPREFIX > non-empty PORTAGE_OVERRIDE_EPREFIX > make.conf EPREFIX,
+    //    preserving explicit empty EPREFIX="".
+    let mc_pfx = BTreeMap::from([("EPREFIX".into(), "/opt/makeconf".into())]);
+    assert_eq!(
+        resolve_fallback_eprefix(
+            &BTreeMap::from([
+                ("PORTAGE_OVERRIDE_EPREFIX".into(), "/tmp/ov".into()),
+                ("EPREFIX".into(), "/var/pfx".into()),
+            ]),
+            &mc_pfx
+        ),
+        "/var/pfx"
+    );
+    assert_eq!(
+        resolve_fallback_eprefix(
+            &BTreeMap::from([
+                ("PORTAGE_OVERRIDE_EPREFIX".into(), "/tmp/ov".into()),
+                ("EPREFIX".into(), String::new()),
+            ]),
+            &mc_pfx
+        ),
+        ""
+    );
+    assert_eq!(
+        resolve_fallback_eprefix(
+            &BTreeMap::from([
+                ("PORTAGE_OVERRIDE_EPREFIX".into(), String::new()),
+                ("EPREFIX".into(), "/var/pfx".into()),
+            ]),
+            &mc_pfx
+        ),
+        "/var/pfx"
+    );
+    assert_eq!(
+        resolve_fallback_eprefix(
+            &BTreeMap::from([("PORTAGE_OVERRIDE_EPREFIX".into(), String::new())]),
+            &mc_pfx
+        ),
+        "/opt/makeconf"
+    );
+    assert_eq!(
+        resolve_fallback_eprefix(
+            &BTreeMap::from([("PORTAGE_OVERRIDE_EPREFIX".into(), "/tmp/ov".into())]),
+            &mc_pfx
+        ),
+        "/tmp/ov"
+    );
+
+    // 3. End-to-end SyncCtx forwards make.conf proxy vars into mock `rsync`.
+    let fx = SyncFixture::new("e2-03-rsync-proxy");
+    let proxy_log = fx.path("proxy.log");
+    let repo_loc = fx.path("repos/px");
+    fs::create_dir_all(fx.path("etc/portage")).unwrap();
+    fs::write(
+        fx.path("etc/portage/make.conf"),
+        "RSYNC_PROXY=\"mc-rsync.invalid:8080\"\nhttps_proxy=\"http://mc-https.invalid:3128\"\n",
+    )
+    .unwrap();
+    fx.write_repos_conf(
+        "px.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = px\n\n[px]\nlocation = {}\nsync-type = rsync\n\
+             sync-uri = rsync://mirror.invalid/gentoo\nsync-rsync-verify-metamanifest = no\n",
+            repo_loc.display()
+        ),
+    );
+    fx.write_script(
+        "bin/rsync",
+        &format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$RSYNC_PROXY\" \"$https_proxy\" > '{}'\n\
+             echo 'Number of regular files transferred: 0'\n",
+            proxy_log.display()
+        ),
+        true,
+    );
+    let mut opts = fx.sync_opts();
+    opts.repos = vec!["px".to_owned()];
+    let SyncRunOutcome::Completed { report, .. } =
+        execute_sync(&opts, false, Some(fx.path("bin").into_os_string())).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(report.is_success(), "{report:?}");
+    let logged = fs::read_to_string(&proxy_log).unwrap();
+    if std::env::var_os("RSYNC_PROXY").is_none() {
+        assert!(logged.starts_with("mc-rsync.invalid:8080|"), "{logged:?}");
+    }
+    if std::env::var_os("https_proxy").is_none() && std::env::var_os("HTTPS_PROXY").is_none() {
+        assert!(
+            logged.trim_end().ends_with("|http://mc-https.invalid:3128"),
+            "{logged:?}"
+        );
+    }
 }

@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -12,6 +13,72 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 
 pub(crate) const BIN: &str = env!("CARGO_BIN_EXE_mortis");
+
+/// Outer Portage ebuild environment variables stripped from test subprocesses
+/// so `cargo test -p mortis` runs 100% hermetically inside `ebuild src_test`
+/// on any architecture without needing `export -n` workarounds.
+const PORTAGE_TEST_SCRUB_VARS: &[&str] = &[
+    "ABI",
+    "ACCEPT_KEYWORDS",
+    "ACCEPT_LICENSE",
+    "ACCEPT_PROPERTIES",
+    "ACCEPT_RESTRICT",
+    "ALLOW_TEST",
+    "ARCH",
+    "BINPKG_FORMAT",
+    "BINPKG_GPG_VERIFY_GPG_HOME",
+    "BROOT",
+    "CBUILD",
+    "CHOST",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "COLLISION_IGNORE",
+    "CONFIG_PROTECT",
+    "CONFIG_PROTECT_MASK",
+    "DEFAULT_ABI",
+    "DISTDIR",
+    "EBUILD_DEFAULT_OPTS",
+    "ELIBC",
+    "EMERGE_DEFAULT_OPTS",
+    "EPREFIX",
+    "EROOT",
+    "ESYSROOT",
+    "FEATURES",
+    "GENTOO_MIRRORS",
+    "GNUMAKEFLAGS",
+    "INSTALL_MASK",
+    "KERNEL",
+    "MAKEFLAGS",
+    "MAKEOPTS",
+    "MFLAGS",
+    "MORTIS_NO_HOOKS",
+    "MULTILIB_ABIS",
+    "NO_COLOR",
+    "NOCOLOR",
+    "NOCONFMEM",
+    "PKG_INSTALL_MASK",
+    "PKGDIR",
+    "PORTDIR",
+    "PORTDIR_OVERLAY",
+    "ROOT",
+    "SYSROOT",
+    "USE",
+    "USERLAND",
+];
+
+/// Strips ambient outer Portage / build / color env vars from `cmd` before
+/// applying test-specific `.env(...)` overrides.
+pub(crate) fn scrub_portage_env(cmd: &mut Command) {
+    for var in PORTAGE_TEST_SCRUB_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, _) in std::env::vars_os() {
+        let bytes = k.as_bytes();
+        if bytes.starts_with(b"PORTAGE_") || bytes.starts_with(b"SANDBOX_") {
+            cmd.env_remove(&k);
+        }
+    }
+}
 
 pub(crate) struct CliFixture {
     pub(crate) dir: PathBuf,
@@ -207,13 +274,8 @@ impl CliFixture {
 
     pub(crate) fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(BIN);
+        scrub_portage_env(&mut cmd);
         cmd.args(args)
-            .env_remove("EMERGE_DEFAULT_OPTS")
-            .env_remove("EPREFIX")
-            .env_remove("MORTIS_NO_HOOKS")
-            .env_remove("PORTAGE_CONFIGROOT")
-            .env_remove("PORTAGE_OVERRIDE_EPREFIX")
-            .env_remove("ROOT")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

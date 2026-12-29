@@ -346,4 +346,24 @@ fn o13_config_root_isolation_top_scope_and_use_flag_completion() {
             "expected wayland USE completion for {argv:?}, got {vals:?}"
         );
     }
+
+    // 4. E2-07: completions normalize trailing slashes, empty `--config-root ""`,
+    //    and relative roots without targeting CWD.
+    let slashed = format!("{}///", fx.0.display());
+    let hits_slashed = complete_words(
+        &vec_s(&["mortis", "use", "--config-root", &slashed, "way"]),
+        None,
+        None,
+    );
+    assert!(
+        values(&hits_slashed).iter().any(|v| v.ends_with("wayland")),
+        "slashed --config-root must resolve cleanly: {hits_slashed:?}"
+    );
+    let (cr_empty, root_empty, _) = extract_paths(
+        &vec_s(&["--config-root", "", "--root", "   "]),
+        Some(&fx.0),
+        Some(&fx.0),
+    );
+    assert_eq!(cr_empty, PathBuf::from("/"));
+    assert_eq!(root_empty, PathBuf::from("/"));
 }

@@ -16,7 +16,7 @@ use mortis_store::hooks::HookDiscovery;
 use super::events::{HookRunError, hooks_disabled_with, run_pre_resolve_with};
 use super::runner::{
     CancelSignal, CancelSource, ExecLimits, InvokeError, MAX_HOOK_STDERR_BYTES,
-    MAX_HOOK_STDOUT_BYTES, invoke_hook_bytes, verify_hook_executable,
+    MAX_HOOK_STDOUT_BYTES, invoke_hook_bytes, sanitize_hook_cmd_env, verify_hook_executable,
 };
 use super::tests_support::{PLAIN, TempTestDir, make_manifest, wait_for_pid_file, wait_until_dead};
 use super::{HookContext, resolve_sudo_user};
@@ -582,4 +582,96 @@ time.sleep(30)
         elapsed < Duration::from_secs(5),
         "supervisor hung waiting on setsid() grandchild pipes ({elapsed:?})"
     );
+}
+
+#[test]
+fn e3_03_hook_env_hygiene_scrubs_shell_and_root_vars_and_aligns_roots() {
+    use std::process::Command;
+
+    let tmp = TempTestDir::new("e3-03-env");
+    let evil_script = tmp.path().join("evil_bash_env.sh");
+    let pwn_marker = tmp.path().join("pwned");
+    fs::write(
+        &evil_script,
+        format!("touch '{}'; echo HIJACKED\n", pwn_marker.display()),
+    )
+    .unwrap();
+
+    let ctx = HookContext::with_cwd_and_sudo(
+        "weave",
+        Path::new("/mnt/target"),
+        Path::new("/mnt/cfg"),
+        Path::new("/"),
+        None,
+    );
+
+    // 1. Unconditional shell scrub blocks BASH_ENV execution on real /bin/bash
+    //    and aligns ROOT / PORTAGE_CONFIGROOT with HookContext.
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args([
+        "-c",
+        "printf '%s|%s|%s|%s|%s|%s|%s' \
+         \"${BASH_ENV:-<unset>}\" \"${ENV:-<unset>}\" \"${CDPATH:-<unset>}\" \
+         \"${SHELLOPTS:-<unset>}\" \"${BASHOPTS:-<unset>}\" \"$ROOT\" \"$PORTAGE_CONFIGROOT\"",
+    ])
+    .env("BASH_ENV", &evil_script)
+    .env("ENV", &evil_script)
+    .env("CDPATH", "/tmp")
+    .env("IFS", ":")
+    .env("SHELLOPTS", "xtrace")
+    .env("BASHOPTS", "extdebug")
+    .env("ROOT", "/wrong-root")
+    .env("PORTAGE_CONFIGROOT", "/wrong-cfg");
+    sanitize_hook_cmd_env(&mut cmd, &ctx, false);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success());
+    assert!(!pwn_marker.exists(), "BASH_ENV executed inside hook bash!");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = stdout.split('|').collect();
+    assert_eq!(parts[0], "<unset>", "BASH_ENV leaked: {stdout}");
+    assert_eq!(parts[1], "<unset>", "ENV leaked: {stdout}");
+    assert_eq!(parts[2], "<unset>", "CDPATH leaked: {stdout}");
+    assert_eq!(parts[5], "/mnt/target", "ROOT misaligned: {stdout}");
+    assert_eq!(
+        parts[6], "/mnt/cfg",
+        "PORTAGE_CONFIGROOT misaligned: {stdout}"
+    );
+
+    // 2. When effective_root == true, dynamic linker and interpreter preload
+    //    vars are also scrubbed cleanly while preserving PATH/HOME.
+    let root_vars = [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PERL5OPT",
+        "PERL5LIB",
+        "RUBYOPT",
+        "NODE_OPTIONS",
+    ];
+    let mut root_cmd = Command::new("/bin/sh");
+    let script = root_vars
+        .iter()
+        .map(|v| format!("printf '%s\\n' \"${{{v}:-<unset>}}\""))
+        .collect::<Vec<_>>()
+        .join("; ");
+    root_cmd.args(["-c", &script]);
+    for v in root_vars {
+        root_cmd.env(v, "poisoned");
+    }
+    sanitize_hook_cmd_env(&mut root_cmd, &ctx, true);
+    let root_out = root_cmd.output().unwrap();
+    assert!(root_out.status.success());
+    let lines: Vec<&str> = std::str::from_utf8(&root_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    for (var, val) in root_vars.iter().zip(lines.iter()) {
+        assert_eq!(
+            *val, "<unset>",
+            "sanitize_hook_cmd_env(root=true) failed to scrub {var}"
+        );
+    }
 }

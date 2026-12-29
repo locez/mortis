@@ -1,6 +1,6 @@
-//! Process execution helpers, `sync-user` privilege-drop resolution, active
-//! process-group tracking for `SIGINT`/`SIGTERM` cancellation, bounded stream
-//! capture & timeouts, `PATH` lookup, and atomic `0o700` temp-directory guards.
+//! Process execution helpers, active process-group tracking for
+//! `SIGINT`/`SIGTERM` cancellation, bounded stream capture & timeouts, `PATH`
+//! lookup, and atomic `0o700` temp-directory guards.
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
@@ -8,18 +8,31 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, chown};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mortis_store::hooks::{is_effective_root, kill_process_group};
-use mortis_store::user_db;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command as TokioCommand;
+
+pub(crate) use super::env::{
+    SyncUserSpec, ToolEnv, collect_make_conf_proxy_envs, current_effective_uid, portage_uid,
+    resolve_effective_sync_user, resolve_repo_owner_sync_user, resolve_verify_sync_user,
+};
+#[cfg(test)]
+pub(crate) use super::env::{
+    apply_portage_root_env, apply_sync_user_drop, apply_tool_env, parse_sync_user_from,
+    select_temp_base_for_user,
+};
+#[cfg(not(test))]
+use super::env::{
+    apply_portage_root_env, apply_sync_user_drop, apply_tool_env, select_temp_base_for_user,
+};
 
 /// Grace period between `SIGTERM` and `SIGKILL` when aborting active child
 /// process groups on signal receipt or timeout.
@@ -39,343 +52,6 @@ pub(crate) const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const DEFAULT_BACKEND_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Default per-command timeout for `repo.postsync.d/*` and `postsync.d/*` hooks.
 pub(crate) const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Resolved target account credentials for Portage `sync-user` privilege drop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SyncUserSpec {
-    /// Target user ID.
-    pub(crate) uid: u32,
-    /// Target primary group ID.
-    pub(crate) gid: u32,
-    /// Login username from `/etc/passwd`, when resolved.
-    pub(crate) username: Option<String>,
-    /// Home directory from `/etc/passwd`, when non-empty.
-    pub(crate) home: Option<String>,
-    /// Supplementary group IDs to install via `CommandExt::groups(...)`.
-    pub(crate) supplementary_gids: Vec<u32>,
-}
-
-/// Returns the current process's effective UID without `unsafe` syscalls.
-pub(crate) fn current_effective_uid() -> u32 {
-    if is_effective_root() {
-        return 0;
-    }
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(euid_str) = rest.split_whitespace().nth(1)
-                && let Ok(uid) = euid_str.parse::<u32>()
-            {
-                return uid;
-            }
-        }
-    }
-    fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX)
-}
-
-/// Parses a `sync-user` specifier (`"user"` or `"user:group"`, supporting
-/// both account names and numeric IDs) against `/etc/passwd` and `/etc/group`
-/// file contents using [`mortis_store::user_db`].
-pub(crate) fn parse_sync_user_from(
-    spec: &str,
-    passwd_contents: &str,
-    group_contents: &str,
-) -> Result<SyncUserSpec, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("empty sync-user specification".to_owned());
-    }
-    let mut parts = trimmed.split(':');
-    let user_tok = parts.next().unwrap_or("").trim();
-    let group_tok = parts.next().map(str::trim);
-    if parts.next().is_some() {
-        return Err(format!(
-            "invalid sync-user '{spec}': expected 'user' or 'user:group'"
-        ));
-    }
-    if user_tok.is_empty() {
-        return Err(format!("invalid sync-user '{spec}': missing username"));
-    }
-    if let Some(g) = group_tok
-        && g.is_empty()
-    {
-        return Err(format!("invalid sync-user '{spec}': empty group after ':'"));
-    }
-
-    let passwd_entries = user_db::parse_passwd(passwd_contents);
-    let numeric_uid = user_tok.parse::<u32>().ok();
-    let matched_user = passwd_entries
-        .iter()
-        .find(|e| e.name == user_tok)
-        .or_else(|| numeric_uid.and_then(|u| passwd_entries.iter().find(|e| e.uid == u)));
-
-    let (uid, primary_gid, username, home) = match matched_user {
-        Some(entry) => (
-            entry.uid,
-            Some(entry.gid),
-            Some(entry.name.clone()),
-            (!entry.home.is_empty()).then(|| entry.home.clone()),
-        ),
-        None => match numeric_uid {
-            Some(u) if group_tok.is_some() => (u, None, None, None),
-            _ => {
-                return Err(format!(
-                    "unknown sync-user '{user_tok}': not found in /etc/passwd"
-                ));
-            }
-        },
-    };
-
-    let group_entries = user_db::parse_group(group_contents);
-    let gid = match group_tok {
-        Some(g) => {
-            if let Some(found) = group_entries.iter().find(|e| e.name == g) {
-                found.gid
-            } else if let Ok(num) = g.parse::<u32>() {
-                num
-            } else {
-                return Err(format!(
-                    "unknown sync-user group '{g}': not found in /etc/group"
-                ));
-            }
-        }
-        None => primary_gid.ok_or_else(|| {
-            format!(
-                "unknown sync-user '{user_tok}': no matching entry in /etc/passwd to determine primary group"
-            )
-        })?,
-    };
-
-    let supplementary_gids = match &username {
-        Some(uname) => {
-            let mut gids = BTreeSet::from([gid]);
-            for grp in &group_entries {
-                if grp.members.iter().any(|m| m == uname) {
-                    gids.insert(grp.gid);
-                }
-            }
-            gids.into_iter().collect()
-        }
-        None => Vec::new(),
-    };
-
-    Ok(SyncUserSpec {
-        uid,
-        gid,
-        username,
-        home,
-        supplementary_gids,
-    })
-}
-
-/// Resolves the numeric UID of the system `portage` account from `/etc/passwd`,
-/// if present (cached across the process).
-pub(crate) fn portage_uid() -> Option<u32> {
-    static UID: OnceLock<Option<u32>> = OnceLock::new();
-    *UID.get_or_init(|| user_db::lookup_uid(Path::new("/"), "portage"))
-}
-
-/// Builds a [`SyncUserSpec`] for a known `(uid, gid)` pair using host
-/// `/etc/passwd` and `/etc/group` (via [`mortis_store::user_db`]).
-fn spec_from_uid_gid(uid: u32, gid: u32) -> SyncUserSpec {
-    let root = Path::new("/");
-    if let Some(entry) = user_db::lookup_user_by_uid(root, uid) {
-        let supplementary_gids = user_db::lookup_supplementary_gids(root, &entry.name, gid);
-        SyncUserSpec {
-            uid,
-            gid,
-            username: Some(entry.name),
-            home: (!entry.home.is_empty()).then_some(entry.home),
-            supplementary_gids,
-        }
-    } else {
-        SyncUserSpec {
-            uid,
-            gid,
-            username: None,
-            home: None,
-            supplementary_gids: Vec::new(),
-        }
-    }
-}
-
-/// Resolves `repo.sync_user` from host `/etc/passwd` and `/etc/group`
-/// (including supplementary GIDs via [`user_db::lookup_supplementary_gids`]),
-/// returning `Ok(None)` when not running as root or when `sync_user` is unset.
-pub(crate) fn resolve_effective_sync_user(
-    sync_user: Option<&str>,
-) -> Result<Option<SyncUserSpec>, String> {
-    let Some(spec) = sync_user.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if !is_effective_root() {
-        return Ok(None);
-    }
-    let passwd = fs::read_to_string("/etc/passwd")
-        .map_err(|e| format!("reading /etc/passwd for sync-user '{spec}': {e}"))?;
-    let group = if spec.contains(':') {
-        fs::read_to_string("/etc/group")
-            .map_err(|e| format!("reading /etc/group for sync-user '{spec}': {e}"))?
-    } else {
-        String::new()
-    };
-    let mut resolved = parse_sync_user_from(spec, &passwd, &group)?;
-    if let Some(ref uname) = resolved.username {
-        resolved.supplementary_gids =
-            user_db::lookup_supplementary_gids(Path::new("/"), uname, resolved.gid);
-    }
-    Ok(Some(resolved))
-}
-
-/// When running as root without an explicit `sync-user`, drops to the non-root
-/// owner of `location` (or `location/.git` if present and non-root-owned) so
-/// repo-scoped operations never execute as `uid 0` against untrusted repos.
-pub(crate) fn resolve_repo_owner_sync_user(location: &Path) -> Option<SyncUserSpec> {
-    if !is_effective_root() {
-        return None;
-    }
-    let git_dir = location.join(".git");
-    if let Ok(meta) = fs::symlink_metadata(&git_dir)
-        && meta.uid() != 0
-    {
-        return Some(spec_from_uid_gid(meta.uid(), meta.gid()));
-    }
-    let meta = fs::symlink_metadata(location).ok()?;
-    if meta.uid() != 0 {
-        return Some(spec_from_uid_gid(meta.uid(), meta.gid()));
-    }
-    None
-}
-
-/// Resolves the unprivileged execution account for read-only signature /
-/// MetaManifest verification (`git verify-commit`, `gpg`, `gemato verify`):
-///
-/// 1. Uses explicit `sync_user` when configured.
-/// 2. Otherwise, when running as root, drops to the repository's non-root
-///    owner if any, or to the `portage` account when the repository directory
-///    is readable/traversable by `portage`.
-pub(crate) fn resolve_verify_sync_user(
-    location: &Path,
-    sync_user: Option<&SyncUserSpec>,
-) -> Option<SyncUserSpec> {
-    if let Some(user) = sync_user {
-        return Some(user.clone());
-    }
-    if !is_effective_root() {
-        return None;
-    }
-    if let Some(owner) = resolve_repo_owner_sync_user(location) {
-        return Some(owner);
-    }
-    let portage = user_db::lookup_user_by_name(Path::new("/"), "portage")?;
-    for ancestor in location.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        let Ok(am) = fs::metadata(ancestor) else {
-            return None;
-        };
-        let am_mode = am.mode();
-        let traversable =
-            (am_mode & 0o001) != 0 || (am.gid() == portage.gid && (am_mode & 0o010) != 0);
-        if !traversable {
-            return None;
-        }
-    }
-    let meta = fs::metadata(location).ok()?;
-    let mode = meta.mode();
-    let readable =
-        (mode & 0o005) == 0o005 || (meta.gid() == portage.gid && (mode & 0o050) == 0o050);
-    if !readable {
-        return None;
-    }
-    let git_dir = location.join(".git");
-    if let Ok(gm) = fs::metadata(&git_dir) {
-        let gm_mode = gm.mode();
-        let git_ok =
-            (gm_mode & 0o005) == 0o005 || (gm.gid() == portage.gid && (gm_mode & 0o050) == 0o050);
-        if !git_ok {
-            return None;
-        }
-    }
-    Some(spec_from_uid_gid(portage.uid, portage.gid))
-}
-
-/// Sanitizes sensitive ambient environment variables when switching to `user`
-/// (`HOME`, `USER`, `LOGNAME`, and removing `SSH_AUTH_SOCK`/`XDG_*` whenever
-/// `user.uid != caller_euid`), and installs `uid`, `gid`, and supplementary
-/// `groups` when `drop_ids` is true (root execution).
-pub(crate) fn apply_sync_user_drop(
-    cmd: &mut StdCommand,
-    user: &SyncUserSpec,
-    caller_euid: u32,
-    drop_ids: bool,
-) {
-    if let Some(ref home) = user.home {
-        cmd.env("HOME", home);
-    } else if user.uid != caller_euid {
-        cmd.env_remove("HOME");
-    }
-    if let Some(ref uname) = user.username {
-        cmd.env("USER", uname).env("LOGNAME", uname);
-    } else if user.uid != caller_euid {
-        cmd.env_remove("USER").env_remove("LOGNAME");
-    }
-    if user.uid != caller_euid {
-        cmd.env_remove("SSH_AUTH_SOCK")
-            .env_remove("GNUPGHOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_CACHE_HOME");
-    }
-    if drop_ids {
-        configure_unix_privilege_drop(cmd, user.uid, user.gid, user.supplementary_gids.clone());
-    }
-}
-
-/// Installs an async-signal-safe `pre_exec` privilege drop in strict POSIX
-/// order (`setgroups` -> `setgid` -> `setuid`) while `CAP_SETGID`/`CAP_SETUID`
-/// are still held, replacing/clearing root's supplementary groups before
-/// dropping primary GID and UID.
-///
-/// Uses `pre_exec` rather than `CommandExt::groups` because `setgroups` on
-/// `std::os::unix::process::CommandExt` remains unstable (`#90747`) on Rust
-/// 1.99, and `CommandExt::uid`/`gid` run before `pre_exec`.
-#[allow(unsafe_code)]
-fn configure_unix_privilege_drop(cmd: &mut StdCommand, uid: u32, gid: u32, groups: Vec<u32>) {
-    unsafe extern "C" {
-        fn setgroups(size: usize, list: *const u32) -> std::ffi::c_int;
-        fn setgid(gid: u32) -> std::ffi::c_int;
-        fn setuid(uid: u32) -> std::ffi::c_int;
-    }
-
-    // SAFETY: `pre_exec` runs in the forked child immediately before `execve`
-    // and invokes only async-signal-safe POSIX syscalls (`setgroups`, `setgid`,
-    // `setuid`) using pre-allocated `groups` storage (zero heap allocation
-    // after `fork`). On Linux, `uid_t` and `gid_t` are `u32` and `size_t` is
-    // `usize`. Passing `ptr::null()` with `len == 0` clears supplementary
-    // groups per `setgroups(2)`. Any syscall error aborts before `execve`.
-    unsafe {
-        cmd.pre_exec(move || {
-            let ptr = if groups.is_empty() {
-                std::ptr::null()
-            } else {
-                groups.as_ptr()
-            };
-            if setgroups(groups.len(), ptr) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if setgid(gid) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if setuid(uid) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
 
 /// Tracks active child process groups spawned by `mortis sync` so `SIGINT` and
 /// `SIGTERM` terminate every in-flight `git`, `rsync`, `emaint`, `gemato`,
@@ -514,6 +190,8 @@ pub(crate) struct SyncCtx {
     pub(crate) root: PathBuf,
     /// Gentoo Prefix offset (`EPREFIX`), empty when unset.
     pub(crate) eprefix: String,
+    /// Non-overridden proxy env vars from `make.conf` forwarded to sync tools.
+    pub(crate) proxy_envs: Vec<(String, OsString)>,
     /// Shared active child process-group registry for signal safety.
     pub(crate) procs: Arc<ActiveProcessRegistry>,
     /// Optional `PATH` override (used by tests to inject mock tools without
@@ -534,21 +212,22 @@ impl SyncCtx {
     }
 
     /// Runs a command with [`DEFAULT_BACKEND_TIMEOUT`], bounded stdout/stderr
-    /// capture, process-group tracking, and optional privilege drop.
+    /// capture, process-group tracking, tool-specific env hardening, and
+    /// optional privilege drop.
     pub(crate) async fn run_command(
         &self,
         program: impl AsRef<OsStr>,
         args: &[OsString],
         envs: &[(&str, OsString)],
         sync_user: Option<&SyncUserSpec>,
-        pass_portage_roots: bool,
+        tool_env: ToolEnv,
     ) -> Result<CmdOutput, CmdSpawnError> {
         self.run_command_with_timeout(
             program,
             args,
             envs,
             sync_user,
-            pass_portage_roots,
+            tool_env,
             DEFAULT_BACKEND_TIMEOUT,
         )
         .await
@@ -557,14 +236,15 @@ impl SyncCtx {
     /// Runs a command in its own process group (`.process_group(0)`), tracking
     /// its PGID in `self.procs`, capturing bounded stdout/stderr (draining
     /// excess), enforcing `timeout` with `SIGTERM` -> `SIGKILL` escalation,
-    /// and optionally dropping privileges via `sync_user` when running as root.
+    /// applying [`ToolEnv`] hardening, and optionally dropping privileges via
+    /// `sync_user` when running as root.
     pub(crate) async fn run_command_with_timeout(
         &self,
         program: impl AsRef<OsStr>,
         args: &[OsString],
         envs: &[(&str, OsString)],
         sync_user: Option<&SyncUserSpec>,
-        pass_portage_roots: bool,
+        tool_env: ToolEnv,
         default_timeout: Duration,
     ) -> Result<CmdOutput, CmdSpawnError> {
         if self.procs.is_cancelled() {
@@ -585,13 +265,19 @@ impl SyncCtx {
         if let Some(path) = &self.path_override {
             std_cmd.env("PATH", path);
         }
-        if pass_portage_roots {
+        if tool_env.wants_portage_roots() {
             apply_portage_root_env(&mut std_cmd, &self.config_root, &self.root, &self.eprefix);
         }
         if is_effective_root()
             && let Some(user) = sync_user
         {
             apply_sync_user_drop(&mut std_cmd, user, 0, true);
+        }
+        apply_tool_env(&mut std_cmd, tool_env);
+        if tool_env.wants_proxy_envs() {
+            for (k, v) in &self.proxy_envs {
+                std_cmd.env(k, v);
+            }
         }
         for (k, v) in envs {
             std_cmd.env(k, v);
@@ -756,25 +442,6 @@ fn resolve_program_path(program: &OsStr, path_override: Option<&OsStr>) -> OsStr
     program.to_os_string()
 }
 
-/// Applies non-default `PORTAGE_CONFIGROOT`, `ROOT`, and `EPREFIX` environment
-/// variables to a child command.
-pub(crate) fn apply_portage_root_env(
-    cmd: &mut StdCommand,
-    config_root: &Path,
-    root: &Path,
-    eprefix: &str,
-) {
-    if config_root != Path::new("/") {
-        cmd.env("PORTAGE_CONFIGROOT", config_root);
-    }
-    if root != Path::new("/") {
-        cmd.env("ROOT", root);
-    }
-    if !eprefix.is_empty() {
-        cmd.env("EPREFIX", eprefix);
-    }
-}
-
 /// Pure `PATH` executable search helper.
 pub(crate) fn find_in_path_env(binary: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     if binary.is_empty() {
@@ -885,7 +552,16 @@ pub(crate) struct TempDirGuard {
 
 impl TempDirGuard {
     /// Creates a new uniquely named `0o700` directory atomically under
+    /// `std::env::temp_dir()` (or `/tmp` when `user` is `Some` and cannot
+    /// traverse `$TMPDIR`, E1-07).
+    pub(crate) fn create_for_user(prefix: &str, user: Option<&SyncUserSpec>) -> io::Result<Self> {
+        let base = select_temp_base_for_user(&std::env::temp_dir(), user);
+        Self::create_in_with_mode(&base, prefix, 0o700)
+    }
+
+    /// Creates a new uniquely named `0o700` directory atomically under
     /// `std::env::temp_dir()` (zero `0755 -> 0700` TOCTOU window).
+    #[cfg(test)]
     pub(crate) fn create(prefix: &str) -> io::Result<Self> {
         Self::create_in_with_mode(&std::env::temp_dir(), prefix, 0o700)
     }

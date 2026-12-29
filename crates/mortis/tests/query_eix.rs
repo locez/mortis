@@ -9,6 +9,8 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 
 struct EixFixture(PathBuf);
@@ -33,13 +35,11 @@ impl EixFixture {
 
     fn run_env(&self, extra: &[&str], envs: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(BIN);
+        common::scrub_portage_env(&mut cmd);
         let mut args: Vec<&str> = Vec::with_capacity(extra.len() + 4);
         args.extend_from_slice(extra);
         args.extend_from_slice(&["--config-root", self.root(), "--root", self.root()]);
         cmd.args(&args)
-            .env_remove("EMERGE_DEFAULT_OPTS")
-            .env_remove("NO_COLOR")
-            .env_remove("CLICOLOR_FORCE")
             .env_remove("MORTIS_NO_REPO_CACHE")
             .env("TERM", "xterm-256color")
             .stdin(Stdio::null())

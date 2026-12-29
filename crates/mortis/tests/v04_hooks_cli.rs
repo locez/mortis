@@ -629,3 +629,56 @@ fn cold_start_pre_resolve_wait_excluded_from_resolve_weave_and_prune_timings() {
         "prune elapsed_ms leaked cold-start wait: {prune_elapsed_ms} ms"
     );
 }
+
+#[test]
+fn e3_03_cli_hook_scrubs_bash_env_bash_func_and_aligns_roots() {
+    let fx = CliFixture::with_portage("v04-hooks", "e3-03-env");
+    fx.add_pkg("app-misc", "ok-1.0", "amd64", "MIT", "", "");
+
+    let evil_env = fx.dir.join("evil-bash-env.sh");
+    let pwn_marker = fx.dir.join("pwned");
+    fs::write(&evil_env, format!("touch '{}'\n", pwn_marker.display())).unwrap();
+    let capture_log = fx.dir.join("hook-env.txt");
+    let hook = fx.write_script(
+        "bin/check-env.bash",
+        &format!(
+            "#!/bin/bash\n\
+             cat >/dev/null\n\
+             FUNC_STATE=$(type -t evil_fn 2>/dev/null || echo unset)\n\
+             printf '%s|%s|%s|%s\\n' \"${{BASH_ENV:-unset}}\" \"$FUNC_STATE\" \"$ROOT\" \"$PORTAGE_CONFIGROOT\" > '{}'\n\
+             printf '{{\"ok\":true,\"changed\":false}}\\n'\n",
+            capture_log.display()
+        ),
+    );
+    fx.write_hook_conf(
+        "10-env.conf",
+        &format!(
+            "[hook]\nname = env-check\nevents = pre-resolve\ncommand = {}\n",
+            hook.display()
+        ),
+    );
+
+    let out = fx.run_rooted(
+        "resolve",
+        &["--json", "app-misc/ok"],
+        &[
+            ("BASH_ENV", evil_env.to_str().unwrap()),
+            ("BASH_FUNC_evil_fn%%", "() { touch /tmp/should-not-run; }"),
+            ("ROOT", "/wrong-ambient-root"),
+            ("PORTAGE_CONFIGROOT", "/wrong-ambient-cr"),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!pwn_marker.exists(), "BASH_ENV executed in hook!");
+    let captured = fs::read_to_string(&capture_log).unwrap();
+    assert_eq!(
+        captured.trim(),
+        format!("unset|unset|{}|{}", fx.root_str(), fx.root_str())
+    );
+}

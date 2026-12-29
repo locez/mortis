@@ -195,11 +195,16 @@ fn ansi_truncation_and_sync_in_place_redraw_protocol_are_flicker_and_vt100_safe(
     clear_dashboard(&mut buf, &mut s);
     assert!(buf.is_empty());
 
-    // `sudo` strips `COLUMNS`; fall back to stderr TIOCGWINSZ before default 100.
+    // Live TTY `TIOCGWINSZ` takes precedence over stale exported `COLUMNS`,
+    // while non-TTY falls back to trimmed `COLUMNS`, then default 100 (E1-13).
     assert_eq!(term_cols_with(None, Some(180)), 180);
-    assert_eq!(term_cols_with(Some("120"), Some(180)), 120);
+    assert_eq!(term_cols_with(Some("120"), Some(180)), 180);
+    assert_eq!(term_cols_with(Some("120"), None), 120);
+    assert_eq!(term_cols_with(Some("  132 \n"), None), 132);
     assert_eq!(term_cols_with(Some("bad"), Some(160)), 160);
     assert_eq!(term_cols_with(Some("0"), Some(160)), 160);
+    assert_eq!(term_cols_with(Some("bad"), None), 100);
+    assert_eq!(term_cols_with(Some("0"), None), 100);
     assert_eq!(term_cols_with(None, None), 100);
     assert_eq!(term_cols_with(None, Some(20)), 40);
     assert_eq!(term_cols_with(None, Some(999)), 400);

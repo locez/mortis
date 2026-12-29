@@ -30,7 +30,7 @@ use super::git_verify::{
     build_git_verify_commit_args, should_pass_safe_directory,
 };
 use super::proc::{
-    ActiveProcessRegistry, SyncCtx, SyncUserSpec, TempDirGuard, apply_sync_user_drop,
+    ActiveProcessRegistry, SyncCtx, SyncUserSpec, TempDirGuard, ToolEnv, apply_sync_user_drop,
     parse_sync_user_from,
 };
 use super::resolve_openpgp_key_path_with_default;
@@ -91,6 +91,7 @@ impl SyncFixture {
             json: false,
             verbosity: Verbosity::Normal,
             color: ColorChoice::Never,
+            ignore_host_env: true,
         }
     }
 
@@ -776,6 +777,7 @@ fn process_registry_gracefully_terminates_active_child_process_groups() {
             config_root: PathBuf::from("/"),
             root: PathBuf::from("/"),
             eprefix: String::new(),
+            proxy_envs: Vec::new(),
             procs: Arc::clone(&registry),
             path_override: None,
             command_timeout: None,
@@ -785,7 +787,7 @@ fn process_registry_gracefully_terminates_active_child_process_groups() {
         let child_task = tokio::spawn(async move {
             let args: Vec<OsString> = vec!["30".into()];
             ctx_child
-                .run_command("sleep", &args, &[], None, false)
+                .run_command("sleep", &args, &[], None, ToolEnv::Raw)
                 .await
                 .unwrap()
         });

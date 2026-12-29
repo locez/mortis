@@ -77,8 +77,7 @@ pub(crate) fn compute_post_sync_diff(
     before: &RepoIndex,
     load_opts: &LoadOptions,
 ) -> Option<SyncDiffSummary> {
-    let opts = load_opts.clone().with_host_env();
-    let config = PortageConfig::load(&opts).ok()?;
+    let config = PortageConfig::load(load_opts).ok()?;
 
     let eroot = config.eroot();
     let (after_res, vdb_res, bin_res, eval, world_index) = std::thread::scope(|s| {

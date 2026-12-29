@@ -3,9 +3,11 @@
 //! emerge arguments into a [`FetchManifest`], and that registers landed
 //! PKGDIR binpkgs in `$PKGDIR/Packages` through `bintree.inject()`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use mortis_plan::{FetchManifest, PlanError, PlanSource};
@@ -14,34 +16,186 @@ use serde_json::Value;
 /// The probe script (read-only Portage API client).
 const SCRIPT: &str = include_str!("probe.py");
 
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+/// Resolves the system `python3` executable for embedded Portage helpers:
+/// 1. `${EPREFIX}/usr/bin/python3` when `eprefix` is non-empty and executable.
+/// 2. `/usr/bin/python3` when executable.
+/// 3. `python3` in `path_env`, skipping empty segments and `${VIRTUAL_ENV}/bin`
+///    so an active developer virtualenv cannot shadow system Portage Python.
+/// 4. Fallback to `"python3"`.
+pub(crate) fn resolve_system_python_with(
+    eprefix: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    virtual_env: Option<&OsStr>,
+    is_exec: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(pfx) = eprefix
+        && !pfx.is_empty()
+    {
+        let pfx_trimmed = pfx.to_str().map_or(pfx, |s| OsStr::new(s.trim()));
+        if !pfx_trimmed.is_empty() && pfx_trimmed != OsStr::new("/") {
+            let candidate = Path::new(pfx_trimmed).join("usr/bin/python3");
+            if is_exec(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    let usr_bin = Path::new("/usr/bin/python3");
+    if is_exec(usr_bin) {
+        return usr_bin.to_path_buf();
+    }
+    let venv_bin = virtual_env
+        .filter(|v| !v.is_empty())
+        .map(|v| Path::new(v).join("bin"));
+    if let Some(path_env) = path_env {
+        for dir in std::env::split_paths(path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            if venv_bin.as_deref() == Some(dir.as_path()) {
+                continue;
+            }
+            let candidate = dir.join("python3");
+            if is_exec(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("python3")
+}
+
 /// Portage environment overrides shared by every probe invocation.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PortageEnv {
     /// `PORTAGE_CONFIGROOT`.
     pub(crate) config_root: Option<PathBuf>,
+    /// `ROOT`.
+    pub(crate) root: Option<PathBuf>,
     /// `DISTDIR`.
     pub(crate) distdir: Option<PathBuf>,
     /// `PKGDIR`.
     pub(crate) pkgdir: Option<PathBuf>,
     /// Extra environment (tests point `PORTAGE_OVERRIDE_EPREFIX` at fixtures).
     pub(crate) extra: Vec<(String, OsString)>,
+    /// Test-only: scrub ambient outer Portage ebuild env vars before applying overrides.
+    #[cfg(test)]
+    pub(crate) scrub_outer_portage_env: bool,
 }
 
 impl PortageEnv {
+    fn extra_last(&self, key: &str) -> Option<&OsStr> {
+        self.extra
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_os_str())
+    }
+
+    fn effective_eprefix(&self, inherit_ambient: bool) -> Option<OsString> {
+        if let Some(v) = self.extra_last("EPREFIX") {
+            return (!v.is_empty()).then(|| v.to_os_string());
+        }
+        if let Some(v) = self
+            .extra_last("PORTAGE_OVERRIDE_EPREFIX")
+            .filter(|v| !v.is_empty())
+        {
+            return Some(v.to_os_string());
+        }
+        if inherit_ambient {
+            if let Some(v) = std::env::var_os("EPREFIX") {
+                return (!v.is_empty()).then_some(v);
+            }
+            if let Some(v) = std::env::var_os("PORTAGE_OVERRIDE_EPREFIX").filter(|v| !v.is_empty())
+            {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn resolve_python(&self, inherit_ambient: bool) -> PathBuf {
+        let eprefix = self.effective_eprefix(inherit_ambient);
+        resolve_system_python_with(
+            eprefix.as_deref(),
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("VIRTUAL_ENV").as_deref(),
+            is_executable_file,
+        )
+    }
+
     /// Runs `probe.py <mode> <args>` feeding `stdin`; returns its JSON stdout.
     fn run(&self, mode: &str, args: &[OsString], stdin: &[u8]) -> Result<Value, PlanError> {
         let source =
             |what: &str, e: &dyn std::fmt::Display| PlanError::Source(format!("{what}: {e}"));
-        let mut cmd = Command::new("python3");
-        cmd.arg("-c").arg(SCRIPT).arg(mode).args(args);
-        cmd.stdin(Stdio::piped())
+        #[cfg(test)]
+        let inherit_ambient = !self.scrub_outer_portage_env;
+        #[cfg(not(test))]
+        let inherit_ambient = true;
+
+        let python = self.resolve_python(inherit_ambient);
+        let mut cmd = Command::new(&python);
+        cmd.args(["-I", "-X", "utf8", "-c", SCRIPT])
+            .arg(mode)
+            .args(args)
+            .current_dir("/")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let overrides = [
-            ("PORTAGE_CONFIGROOT", &self.config_root),
-            ("DISTDIR", &self.distdir),
-            ("PKGDIR", &self.pkgdir),
-        ];
+
+        #[cfg(test)]
+        if self.scrub_outer_portage_env {
+            tests::scrub_outer_portage_env(&mut cmd);
+        }
+
+        let non_empty_path = |v: Option<&OsStr>| -> Option<PathBuf> {
+            let v = v?;
+            let trimmed = v.to_str().map_or(v, |s| OsStr::new(s.trim()));
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        };
+        let eff_config_root = self
+            .config_root
+            .as_deref()
+            .and_then(|p| non_empty_path(Some(p.as_os_str())))
+            .or_else(|| non_empty_path(self.extra_last("PORTAGE_CONFIGROOT")))
+            .or_else(|| non_empty_path(self.extra_last("PORTAGE_OVERRIDE_EPREFIX")))
+            .or_else(|| {
+                inherit_ambient
+                    .then(|| non_empty_path(std::env::var_os("PORTAGE_CONFIGROOT").as_deref()))
+                    .flatten()
+            })
+            .or_else(|| {
+                inherit_ambient
+                    .then(|| {
+                        non_empty_path(std::env::var_os("PORTAGE_OVERRIDE_EPREFIX").as_deref())
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let eff_root = self
+            .root
+            .as_deref()
+            .and_then(|p| non_empty_path(Some(p.as_os_str())))
+            .or_else(|| non_empty_path(self.extra_last("ROOT")))
+            .or_else(|| {
+                inherit_ambient
+                    .then(|| non_empty_path(std::env::var_os("ROOT").as_deref()))
+                    .flatten()
+            })
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        cmd.env("PORTAGE_CONFIGROOT", &eff_config_root);
+        cmd.env("ROOT", &eff_root);
+        let has_sysroot_arg = args
+            .iter()
+            .any(|a| a == "--sysroot" || a.to_str().is_some_and(|s| s.starts_with("--sysroot=")));
+        if eff_root == Path::new("/") && !has_sysroot_arg && self.extra_last("SYSROOT").is_none() {
+            cmd.env("SYSROOT", "/");
+        }
+
+        let overrides = [("DISTDIR", &self.distdir), ("PKGDIR", &self.pkgdir)];
         for (var, value) in overrides {
             if let Some(value) = value {
                 cmd.env(var, value);
@@ -130,11 +284,82 @@ mod tests {
     //! (`tests/fixtures/portage`, EPREFIX-relocated); skipped when the
     //! host has no Portage Python API.
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
     use mortis_plan::SignaturePolicy;
 
     use super::*;
+
+    /// Outer Portage ebuild environment variables scrubbed in isolated unit
+    /// tests so `cargo test -p mortis` runs hermetically inside `ebuild src_test`
+    /// on any architecture without `export -n` workarounds.
+    const OUTER_PORTAGE_VARS: &[&str] = &[
+        "ABI",
+        "ACCEPT_KEYWORDS",
+        "ACCEPT_LICENSE",
+        "ACCEPT_PROPERTIES",
+        "ACCEPT_RESTRICT",
+        "ALLOW_TEST",
+        "ARCH",
+        "BINPKG_FORMAT",
+        "BINPKG_GPG_VERIFY_GPG_HOME",
+        "BROOT",
+        "CBUILD",
+        "CHOST",
+        "COLLISION_IGNORE",
+        "CONFIG_PROTECT",
+        "CONFIG_PROTECT_MASK",
+        "DEFAULT_ABI",
+        "DISTDIR",
+        "EBUILD_DEFAULT_OPTS",
+        "ELIBC",
+        "EMERGE_DEFAULT_OPTS",
+        "EPREFIX",
+        "EROOT",
+        "ESYSROOT",
+        "FEATURES",
+        "GENTOO_MIRRORS",
+        "GNUMAKEFLAGS",
+        "INSTALL_MASK",
+        "KERNEL",
+        "MAKEFLAGS",
+        "MAKEOPTS",
+        "MFLAGS",
+        "MORTIS_NO_HOOKS",
+        "MULTILIB_ABIS",
+        "NOCOLOR",
+        "NOCONFMEM",
+        "PKG_INSTALL_MASK",
+        "PKGDIR",
+        "PORTDIR",
+        "PORTDIR_OVERLAY",
+        "ROOT",
+        "SYSROOT",
+        "USE",
+        "USERLAND",
+    ];
+
+    pub(super) fn scrub_outer_portage_env(cmd: &mut Command) {
+        for var in OUTER_PORTAGE_VARS {
+            cmd.env_remove(var);
+        }
+        for (k, _) in std::env::vars_os() {
+            let bytes = k.as_bytes();
+            if bytes.starts_with(b"PORTAGE_") || bytes.starts_with(b"SANDBOX_") {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+
+    fn system_python() -> PathBuf {
+        resolve_system_python_with(
+            None,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("VIRTUAL_ENV").as_deref(),
+            is_executable_file,
+        )
+    }
 
     /// A temporary EPREFIX holding a copy of the fixture tree.
     struct Prefix(PathBuf);
@@ -160,8 +385,9 @@ mod tests {
 
     /// Builds the prefix, or `None` when Portage is unavailable.
     fn prefix(name: &str, binrepos: bool) -> Option<Prefix> {
-        let has_portage = Command::new("python3")
-            .args(["-c", "import portage"])
+        let has_portage = Command::new(system_python())
+            .args(["-I", "-X", "utf8", "-c", "import portage"])
+            .current_dir("/")
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
@@ -204,7 +430,10 @@ mod tests {
         args: &[&str],
         extra: &[(&str, String)],
     ) -> Result<FetchManifest, PlanError> {
-        let mut env = PortageEnv::default();
+        let mut env = PortageEnv {
+            scrub_outer_portage_env: true,
+            ..PortageEnv::default()
+        };
         env.extra
             .push(("PORTAGE_OVERRIDE_EPREFIX".into(), prefix.0.clone().into()));
         env.extra
@@ -485,7 +714,10 @@ with open(os.path.join(root, "binhost/Packages"), "w") as f:
         .unwrap();
         assert_eq!(unindexed.binpkgs.len(), 1);
 
-        let mut env = PortageEnv::default();
+        let mut env = PortageEnv {
+            scrub_outer_portage_env: true,
+            ..PortageEnv::default()
+        };
         env.extra
             .push(("PORTAGE_OVERRIDE_EPREFIX".into(), p.0.clone().into()));
         let entries = vec![(b.cpv.clone(), dest.clone())];
@@ -568,7 +800,8 @@ import os, pty, select, subprocess, sys
 script = sys.stdin.read()
 master, slave = pty.openpty()
 proc = subprocess.Popen(
-    [sys.executable, "-c", script, "plan", *sys.argv[1:]],
+    [sys.executable, "-I", "-X", "utf8", "-c", script, "plan", *sys.argv[1:]],
+    cwd="/",
     stdin=subprocess.DEVNULL,
     stdout=subprocess.PIPE,
     stderr=slave,
@@ -597,10 +830,15 @@ sys.stdout.buffer.write(b"".join(chunks))
 sys.exit(rc)
 "#;
         let run_pty = |args: &[&str], default_opts: &str| -> String {
-            let mut cmd = Command::new("python3");
-            cmd.args(["-c", pty_harness])
+            let mut cmd = Command::new(system_python());
+            scrub_outer_portage_env(&mut cmd);
+            cmd.args(["-I", "-X", "utf8", "-c", pty_harness])
                 .args(args)
+                .current_dir("/")
                 .env("PORTAGE_OVERRIDE_EPREFIX", &p.0)
+                .env("PORTAGE_CONFIGROOT", &p.0)
+                .env("ROOT", "/")
+                .env("SYSROOT", "/")
                 .env("TERM", "xterm-256color")
                 .env("NOCOLOR", "false")
                 .env("NO_COLOR", "")
@@ -632,6 +870,109 @@ sys.exit(rc)
         assert!(
             usage_err.contains("portage usage: invalid emerge arguments"),
             "{usage_err}"
+        );
+    }
+
+    #[test]
+    fn resolve_system_python_prefers_eprefix_then_usr_bin_and_skips_venv() {
+        let epfx_py = Path::new("/opt/gentoo/usr/bin/python3");
+        let sys_py = Path::new("/usr/bin/python3");
+        let venv_py = Path::new("/home/u/.venv/bin/python3");
+        let alt_py = Path::new("/opt/sys/bin/python3");
+
+        // 1. EPREFIX/usr/bin/python3 wins over /usr/bin/python3 when executable.
+        assert_eq!(
+            resolve_system_python_with(
+                Some(OsStr::new("/opt/gentoo")),
+                Some(OsStr::new("/home/u/.venv/bin:/opt/sys/bin")),
+                Some(OsStr::new("/home/u/.venv")),
+                |p| p == epfx_py || p == sys_py || p == venv_py,
+            ),
+            epfx_py
+        );
+        // 2. /usr/bin/python3 wins over active VIRTUAL_ENV in PATH.
+        assert_eq!(
+            resolve_system_python_with(
+                None,
+                Some(OsStr::new("/home/u/.venv/bin:/usr/bin")),
+                Some(OsStr::new("/home/u/.venv")),
+                |p| p == sys_py || p == venv_py,
+            ),
+            sys_py
+        );
+        // 3. Without /usr/bin/python3, skips empty PATH entries & VIRTUAL_ENV/bin.
+        assert_eq!(
+            resolve_system_python_with(
+                None,
+                Some(OsStr::new(":/home/u/.venv/bin:/opt/sys/bin")),
+                Some(OsStr::new("/home/u/.venv")),
+                |p| p == venv_py || p == alt_py,
+            ),
+            alt_py
+        );
+    }
+
+    #[test]
+    fn probe_isolates_python_env_sysroot_and_redirects_os_fd1() {
+        let Some(p) = prefix("env-hardening", false) else {
+            return;
+        };
+        // Poison PYTHONPATH with a malicious `portage.py` that prints to stdout and exits 42,
+        // plus PYTHONWARNINGS=error, PYTHONIOENCODING=ascii, PYTHONVERBOSE=1, LC_ALL=C,
+        // and cross-compile SYSROOT=/mnt/cross (E1-02 / E3-02 / E3-08).
+        let poison_dir = p.0.join("poison-py");
+        fs::create_dir_all(&poison_dir).unwrap();
+        fs::write(
+            poison_dir.join("portage.py"),
+            "print('HIJACKED_STDOUT'); raise SystemExit(42)\n",
+        )
+        .unwrap();
+        let m = probe(
+            &p,
+            &["-1", "app-misc/alpha"],
+            &[
+                ("PYTHONPATH", poison_dir.display().to_string()),
+                ("PYTHONUSERBASE", poison_dir.display().to_string()),
+                ("PYTHONWARNINGS", "error".to_owned()),
+                ("PYTHONIOENCODING", "ascii".to_owned()),
+                ("PYTHONVERBOSE", "1".to_owned()),
+                ("LC_ALL", "C".to_owned()),
+                ("SYSROOT", "/mnt/cross-invalid".to_owned()),
+            ],
+        )
+        .expect("probe must ignore poisoned PYTHON* env and pin SYSROOT=/ when ROOT=/");
+        assert!(
+            m.distfiles.iter().any(|d| d.filename == "alpha-1.0.tar.gz"),
+            "{:?}",
+            m.distfiles
+        );
+
+        // E3-11: verify probe.py's `_setup_io()` redirects OS fd 1 -> fd 2 so child
+        // subprocesses writing directly to OS fd 1 cannot corrupt JSON stdout.
+        let lib = SCRIPT.split("if __name__ ==").next().unwrap();
+        let fd_test = format!(
+            "{lib}\n\
+             import subprocess\n\
+             out = _setup_io()\n\
+             subprocess.run(['/bin/sh', '-c', 'printf SUBPROC_FD1_NOISE'], check=True)\n\
+             json.dump({{'ok': True}}, out)\n\
+             out.write('\\n'); out.flush(); out.close()\n"
+        );
+        let res = Command::new(system_python())
+            .args(["-I", "-X", "utf8", "-c", &fd_test])
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(res.status.success(), "{:?}", res.status);
+        let parsed: Value = serde_json::from_slice(&res.stdout)
+            .expect("stdout must contain pure JSON with zero subprocess fd-1 leakage");
+        assert_eq!(parsed["ok"], true);
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("SUBPROC_FD1_NOISE"),
+            "subprocess fd-1 output should land on stderr"
         );
     }
 }

@@ -1,6 +1,7 @@
 //! Output renderers for `mortis fetch`, shared ANSI `Style`/`ColorChoice`
-//! resolution (`NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, `--color`), and CLI
-//! error formatting. Human output goes to stderr so stdout stays machine-readable.
+//! resolution (`NO_COLOR`, `NOCOLOR`, `CLICOLOR`, `CLICOLOR_FORCE`,
+//! `TERM=dumb`, `--color`), and CLI error formatting. Human output goes to
+//! stderr so stdout stays machine-readable.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -26,11 +27,59 @@ const REDRAW: Duration = Duration::from_millis(100);
 /// Background ticker interval so transfer rates and ETAs stay smooth.
 const TICK: Duration = Duration::from_millis(250);
 
+/// Returns `true` when a Portage `NOCOLOR` value disables ANSI output
+/// (`"true"` or `"yes"`, case-insensitive, trimmed).
+pub(crate) fn is_portage_nocolor_true(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "true" | "yes")
+}
+
+/// Snapshot of terminal color environment variables for pure resolution.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ColorEnv<'a> {
+    pub(crate) no_color: Option<&'a OsStr>,
+    pub(crate) nocolor: Option<&'a OsStr>,
+    pub(crate) clicolor: Option<&'a OsStr>,
+    pub(crate) clicolor_force: Option<&'a OsStr>,
+    pub(crate) term: Option<&'a OsStr>,
+}
+
+/// Owned process environment snapshot converted to [`ColorEnv`].
+struct OwnedColorEnv {
+    no_color: Option<std::ffi::OsString>,
+    nocolor: Option<std::ffi::OsString>,
+    clicolor: Option<std::ffi::OsString>,
+    clicolor_force: Option<std::ffi::OsString>,
+    term: Option<std::ffi::OsString>,
+}
+
+impl OwnedColorEnv {
+    fn from_process() -> Self {
+        Self {
+            no_color: std::env::var_os("NO_COLOR"),
+            nocolor: std::env::var_os("NOCOLOR"),
+            clicolor: std::env::var_os("CLICOLOR"),
+            clicolor_force: std::env::var_os("CLICOLOR_FORCE"),
+            term: std::env::var_os("TERM"),
+        }
+    }
+
+    fn as_ref(&self) -> ColorEnv<'_> {
+        ColorEnv {
+            no_color: self.no_color.as_deref(),
+            nocolor: self.nocolor.as_deref(),
+            clicolor: self.clicolor.as_deref(),
+            clicolor_force: self.clicolor_force.as_deref(),
+            term: self.term.as_deref(),
+        }
+    }
+}
+
 /// Terminal color preference (`--color=y|n|auto|always|never`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ColorChoice {
     /// Emit ANSI colors when writing to a TTY or under `CLICOLOR_FORCE`
-    /// (respecting non-empty `NO_COLOR` & `TERM=dumb`).
+    /// (respecting non-empty `NO_COLOR`, `NOCOLOR=true|yes`, `CLICOLOR=0`,
+    /// & `TERM=dumb`).
     #[default]
     Auto,
     /// Always emit ANSI colors (`--color=y` / `--color=always`).
@@ -51,37 +100,40 @@ impl ColorChoice {
     }
 
     fn resolve(self, is_tty: bool) -> bool {
-        resolve_color(
-            self,
-            is_tty,
-            std::env::var_os("NO_COLOR").as_deref(),
-            std::env::var_os("CLICOLOR_FORCE").as_deref(),
-            std::env::var_os("TERM").as_deref(),
-        )
+        let env = OwnedColorEnv::from_process();
+        resolve_color(self, is_tty, &env.as_ref())
     }
 }
 
-/// Pure color-resolution logic (spec-compliant non-empty `NO_COLOR`,
-/// `TERM=dumb`, `--color=y|n|auto|always|never`, and `CLICOLOR_FORCE`).
-pub(crate) fn resolve_color(
-    choice: ColorChoice,
-    is_tty: bool,
-    no_color: Option<&OsStr>,
-    clicolor_force: Option<&OsStr>,
-    term: Option<&OsStr>,
-) -> bool {
+/// Pure color-resolution logic (spec-compliant non-empty `NO_COLOR`, Portage
+/// `NOCOLOR=true|yes`, `TERM=dumb`, `--color=y|n|auto|always|never`,
+/// `CLICOLOR_FORCE`, and `CLICOLOR=0`).
+pub(crate) fn resolve_color(choice: ColorChoice, is_tty: bool, env: &ColorEnv<'_>) -> bool {
     match choice {
         ColorChoice::Always => true,
         ColorChoice::Never => false,
         ColorChoice::Auto => {
-            if no_color.is_some_and(|v| !v.is_empty()) {
+            if env.no_color.is_some_and(|v| !v.is_empty()) {
                 return false;
             }
-            if term.is_some_and(|v| v == "dumb") {
+            if env
+                .nocolor
+                .and_then(OsStr::to_str)
+                .is_some_and(is_portage_nocolor_true)
+            {
                 return false;
             }
-            if clicolor_force.is_some_and(|v| !v.is_empty() && v != "0") {
+            if env.term.is_some_and(|v| v == "dumb") {
+                return false;
+            }
+            if env
+                .clicolor_force
+                .is_some_and(|v| !v.is_empty() && v != "0")
+            {
                 return true;
+            }
+            if env.clicolor.is_some_and(|v| v == "0") {
+                return false;
             }
             is_tty
         }
@@ -91,27 +143,15 @@ pub(crate) fn resolve_color(
 /// Pure check for whether interactive ANSI/cursor/OSC controls (live
 /// dashboard, spinner, `\r\x1b[K`, `OSC 9;4`, `OSC 0`) are permitted on a
 /// stream: requires a real non-`dumb` TTY AND color/ANSI not disabled
-/// (`--color=never` or non-empty `NO_COLOR` under `Auto`).
-pub(crate) fn interactive_ansi_with(
-    choice: ColorChoice,
-    is_tty: bool,
-    no_color: Option<&OsStr>,
-    clicolor_force: Option<&OsStr>,
-    term: Option<&OsStr>,
-) -> bool {
-    is_tty
-        && !term.is_some_and(|v| v == "dumb")
-        && resolve_color(choice, is_tty, no_color, clicolor_force, term)
+/// (`--color=never`, non-empty `NO_COLOR`, `NOCOLOR=true|yes`, or `CLICOLOR=0`
+/// under `Auto`).
+pub(crate) fn interactive_ansi_with(choice: ColorChoice, is_tty: bool, env: &ColorEnv<'_>) -> bool {
+    is_tty && !env.term.is_some_and(|v| v == "dumb") && resolve_color(choice, is_tty, env)
 }
 
 fn stream_interactive_ansi(choice: ColorChoice, is_tty: bool) -> bool {
-    interactive_ansi_with(
-        choice,
-        is_tty,
-        std::env::var_os("NO_COLOR").as_deref(),
-        std::env::var_os("CLICOLOR_FORCE").as_deref(),
-        std::env::var_os("TERM").as_deref(),
-    )
+    let env = OwnedColorEnv::from_process();
+    interactive_ansi_with(choice, is_tty, &env.as_ref())
 }
 
 /// Returns whether interactive ANSI controls are enabled on stdout.
@@ -618,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn color_resolution_honors_no_color_term_dumb_clicolor_force_and_choice() {
+    fn color_resolution_honors_no_color_nocolor_term_dumb_clicolor_and_choice() {
         fn s(v: &str) -> Option<&OsStr> {
             Some(OsStr::new(v))
         }
@@ -626,48 +666,138 @@ mod tests {
         assert!(resolve_color(
             ColorChoice::Always,
             false,
-            s("1"),
-            None,
-            s("dumb")
+            &ColorEnv {
+                no_color: s("1"),
+                nocolor: s("true"),
+                clicolor: s("0"),
+                term: s("dumb"),
+                ..ColorEnv::default()
+            }
         ));
         assert!(!resolve_color(
             ColorChoice::Never,
             true,
-            None,
-            s("1"),
-            s("xterm-256color")
+            &ColorEnv {
+                clicolor_force: s("1"),
+                term: s("xterm-256color"),
+                ..ColorEnv::default()
+            }
         ));
         // Empty NO_COLOR is ignored per spec; non-empty disables color.
-        assert!(resolve_color(ColorChoice::Auto, true, s(""), None, None));
+        assert!(resolve_color(
+            ColorChoice::Auto,
+            true,
+            &ColorEnv {
+                no_color: s(""),
+                ..ColorEnv::default()
+            }
+        ));
         assert!(!resolve_color(
             ColorChoice::Auto,
             true,
-            s("1"),
-            s("1"),
-            None
+            &ColorEnv {
+                no_color: s("1"),
+                clicolor_force: s("1"),
+                ..ColorEnv::default()
+            }
         ));
+        // Portage NOCOLOR=true|yes disables color under Auto (case-insensitive, trimmed).
+        for raw in ["true", "TRUE", "yes", " Yes "] {
+            assert!(!resolve_color(
+                ColorChoice::Auto,
+                true,
+                &ColorEnv {
+                    nocolor: s(raw),
+                    ..ColorEnv::default()
+                }
+            ));
+        }
+        for raw in ["false", "no", "0", ""] {
+            assert!(resolve_color(
+                ColorChoice::Auto,
+                true,
+                &ColorEnv {
+                    nocolor: s(raw),
+                    ..ColorEnv::default()
+                }
+            ));
+        }
         // TERM=dumb disables color under Auto.
         assert!(!resolve_color(
             ColorChoice::Auto,
             true,
-            None,
-            s("1"),
-            s("dumb")
+            &ColorEnv {
+                clicolor_force: s("1"),
+                term: s("dumb"),
+                ..ColorEnv::default()
+            }
+        ));
+        // CLICOLOR=0 disables color on TTY under Auto unless CLICOLOR_FORCE is active.
+        assert!(!resolve_color(
+            ColorChoice::Auto,
+            true,
+            &ColorEnv {
+                clicolor: s("0"),
+                ..ColorEnv::default()
+            }
+        ));
+        assert!(resolve_color(
+            ColorChoice::Auto,
+            true,
+            &ColorEnv {
+                clicolor: s("1"),
+                ..ColorEnv::default()
+            }
+        ));
+        assert!(resolve_color(
+            ColorChoice::Auto,
+            true,
+            &ColorEnv {
+                clicolor: s("0"),
+                clicolor_force: s("1"),
+                ..ColorEnv::default()
+            }
         ));
         // CLICOLOR_FORCE non-empty & != "0" enables color on non-TTY under Auto.
-        assert!(resolve_color(ColorChoice::Auto, false, None, s("1"), None));
         assert!(resolve_color(
             ColorChoice::Auto,
             false,
-            None,
-            s("yes"),
-            None
+            &ColorEnv {
+                clicolor_force: s("1"),
+                ..ColorEnv::default()
+            }
         ));
-        assert!(!resolve_color(ColorChoice::Auto, false, None, s("0"), None));
-        assert!(!resolve_color(ColorChoice::Auto, false, None, s(""), None));
+        assert!(resolve_color(
+            ColorChoice::Auto,
+            false,
+            &ColorEnv {
+                clicolor_force: s("yes"),
+                ..ColorEnv::default()
+            }
+        ));
+        assert!(!resolve_color(
+            ColorChoice::Auto,
+            false,
+            &ColorEnv {
+                clicolor_force: s("0"),
+                ..ColorEnv::default()
+            }
+        ));
+        assert!(!resolve_color(
+            ColorChoice::Auto,
+            false,
+            &ColorEnv {
+                clicolor_force: s(""),
+                ..ColorEnv::default()
+            }
+        ));
         // Normal TTY / piped fallback.
-        assert!(resolve_color(ColorChoice::Auto, true, None, None, None));
-        assert!(!resolve_color(ColorChoice::Auto, false, None, None, None));
+        assert!(resolve_color(ColorChoice::Auto, true, &ColorEnv::default()));
+        assert!(!resolve_color(
+            ColorChoice::Auto,
+            false,
+            &ColorEnv::default()
+        ));
     }
 
     #[test]
@@ -744,48 +874,68 @@ mod tests {
             Some(OsStr::new(v))
         }
         // Interactive ANSI/OSC/cursor controls strictly require non-dumb TTY + color enabled.
+        let xterm = ColorEnv {
+            term: s("xterm-256color"),
+            ..ColorEnv::default()
+        };
+        assert!(interactive_ansi_with(ColorChoice::Auto, true, &xterm));
         assert!(interactive_ansi_with(
             ColorChoice::Auto,
             true,
-            None,
-            None,
-            s("xterm-256color")
-        ));
-        assert!(interactive_ansi_with(
-            ColorChoice::Auto,
-            true,
-            s(""),
-            None,
-            s("xterm-256color")
+            &ColorEnv {
+                no_color: s(""),
+                ..xterm
+            }
         ));
         assert!(!interactive_ansi_with(
             ColorChoice::Never,
             true,
-            None,
-            s("1"),
-            s("xterm-256color")
+            &ColorEnv {
+                clicolor_force: s("1"),
+                ..xterm
+            }
         ));
         assert!(!interactive_ansi_with(
             ColorChoice::Auto,
             true,
-            s("1"),
-            s("1"),
-            s("xterm-256color")
+            &ColorEnv {
+                no_color: s("1"),
+                clicolor_force: s("1"),
+                ..xterm
+            }
+        ));
+        assert!(!interactive_ansi_with(
+            ColorChoice::Auto,
+            true,
+            &ColorEnv {
+                clicolor: s("0"),
+                ..xterm
+            }
+        ));
+        assert!(!interactive_ansi_with(
+            ColorChoice::Auto,
+            true,
+            &ColorEnv {
+                nocolor: s("yes"),
+                ..xterm
+            }
         ));
         assert!(!interactive_ansi_with(
             ColorChoice::Always,
             true,
-            None,
-            None,
-            s("dumb")
+            &ColorEnv {
+                term: s("dumb"),
+                ..ColorEnv::default()
+            }
         ));
         // Always permits SGR on pipes (`Style::new(true)`), NEVER cursor/OSC controls.
         assert!(!interactive_ansi_with(
             ColorChoice::Always,
             false,
-            None,
-            s("1"),
-            s("xterm-256color")
+            &ColorEnv {
+                clicolor_force: s("1"),
+                ..xterm
+            }
         ));
         assert!(ANSI.is_enabled() && !PLAIN.is_enabled());
 

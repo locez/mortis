@@ -4,7 +4,6 @@
 //! - `mortis show [OPTIONS] <pkg>`
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 
 use lexopt::prelude::*;
 
@@ -232,8 +231,10 @@ pub(crate) fn parse_search(
             Long("compact") => compact = true,
             Long("json") => json = true,
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("repo-override") => {
                 paths
                     .repo_overrides
@@ -310,8 +311,10 @@ pub(crate) fn parse_why(mut parser: lexopt::Parser) -> Result<Command, lexopt::E
             Short('a') | Long("all") => all_packages = true,
             Long("json") => json = true,
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("repo-override") => {
                 paths
                     .repo_overrides
@@ -370,8 +373,10 @@ pub(crate) fn parse_show(mut parser: lexopt::Parser) -> Result<Command, lexopt::
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Long("json") => json = true,
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("repo-override") => {
                 paths
                     .repo_overrides

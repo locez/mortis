@@ -187,9 +187,7 @@ fn print_stdout(text: &str) -> u8 {
 /// `EMERGE_DEFAULT_OPTS` and NEVER invokes `hooks.d/` (only `repo.postsync.d/*`).
 fn sync_cmd(mut args: SyncArgs) -> Result<u8, String> {
     let cfg = solver_config(&args.paths);
-    if !args.explicit.ignore_default_opts
-        && let Ok(config) = wiring::load_portage_config(&cfg)
-    {
+    if let Ok(config) = wiring::load_portage_config(&cfg) {
         default_opts::apply_display_defaults(
             &config,
             &mut args.verbosity,
@@ -257,13 +255,13 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
     };
     let mut env = PortageEnv {
         config_root,
+        root,
         distdir: args.distdir.clone(),
         pkgdir: args.pkgdir.clone(),
         extra: Vec::new(),
+        #[cfg(test)]
+        scrub_outer_portage_env: false,
     };
-    if let Some(root) = root {
-        env.extra.push(("ROOT".to_owned(), root.into()));
-    }
     let read_only = args.dry_run || args.emit_plan;
     let (mut manifest, allowed_pkgdirs) = match &args.plan {
         // `fetch --plan <file>` NEVER invokes lifecycle hooks (`docs/HOOKS.md` §2.4)
@@ -294,6 +292,8 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             )? {
                 return Ok(code);
             }
+            env.config_root = Some(cfg.config_root.clone());
+            env.root = Some(cfg.root.clone());
             let spin_ok = args.output == Output::Human
                 && !args.emit_plan
                 && args.verbosity != Verbosity::Quiet;
@@ -305,7 +305,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             .load()
             .map_err(format_plan_error);
             spin.stop();
-            let cfg_for_allow = if !args.no_hooks && !read_only {
+            let cfg_for_allow = if !hook_exec::hooks_disabled(args.no_hooks) && !read_only {
                 wiring::load_portage_config(&cfg).ok().or(loaded_cfg)
             } else {
                 loaded_cfg
@@ -325,6 +325,8 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             let baseline_verbosity = args.verbosity;
             let baseline_color = args.color;
             let cfg = solver_config(paths);
+            env.config_root = Some(cfg.config_root.clone());
+            env.root = Some(cfg.root.clone());
 
             let (config, (req, verbosity, color)) = match cold_start_readonly(
                 "fetch",

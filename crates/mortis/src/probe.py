@@ -54,6 +54,9 @@ def _apply_root_opts(opts):
     ):
         if opt in opts:
             os.environ[var] = opts[opt]
+    if "--sysroot" not in opts and os.environ.get("ROOT", "/").rstrip("/") in ("", "/"):
+        if os.environ.get("SYSROOT", "").rstrip("/") not in ("", "/"):
+            os.environ["SYSROOT"] = "/"
 
 
 def _load_config(args):
@@ -354,7 +357,12 @@ def _disable_color():
     structured JSON errors never contain escape sequences on interactive TTYs."""
     from portage.output import nocolor
 
+    # Under `python3 -I`, Python 3.14 `_colorize.can_colorize()` ignores
+    # `PYTHON_COLORS` (`sys.flags.ignore_environment`), so pin `NO_COLOR=1`
+    # and drop `FORCE_COLOR` as well.
     os.environ["PYTHON_COLORS"] = "0"
+    os.environ["NO_COLOR"] = "1"
+    os.environ.pop("FORCE_COLOR", None)
     nocolor()
 
 
@@ -431,9 +439,17 @@ def inject(entries, args=()):
     return {"injected": results}
 
 
+def _setup_io():
+    """Reserve original OS fd 1 strictly for final JSON response; redirect fd 1 -> fd 2
+    so child subprocesses spawned by Portage cannot corrupt JSON stdout."""
+    sys.stdout.flush()
+    out_fd = os.dup(1)
+    os.dup2(2, 1)
+    return os.fdopen(out_fd, "w", encoding="utf-8")
+
+
 def main(argv):
-    out = sys.stdout
-    sys.stdout = sys.stderr  # keep stdout a pure JSON channel
+    out = _setup_io()
     code = 0
     try:
         if argv[:1] == ["plan"]:
@@ -450,6 +466,7 @@ def main(argv):
     json.dump(result, out, sort_keys=True)
     out.write("\n")
     out.flush()
+    out.close()
     return code
 
 

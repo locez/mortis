@@ -360,7 +360,9 @@ fn ask_tree_pty_starts_in_tree_mode_and_toggles_t_and_v() {
     let fx = make_tree_fixture("ask-pty", "");
     let root = fx.root_str();
     let replies = serde_json::to_string(&["v\n", "t\n", "t\n", "n\n"]).unwrap();
-    let out = Command::new("python3")
+    let mut py_cmd = Command::new("python3");
+    common::scrub_portage_env(&mut py_cmd);
+    let out = py_cmd
         .arg("-c")
         .arg(ASK_PTY_HARNESS)
         .arg(&replies)
@@ -374,9 +376,6 @@ fn ask_tree_pty_starts_in_tree_mode_and_toggles_t_and_v() {
             root,
             "app-misc/app",
         ])
-        .env_remove("EMERGE_DEFAULT_OPTS")
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR_FORCE")
         .env("TERM", "xterm-256color")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

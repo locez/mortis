@@ -28,7 +28,7 @@ use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_
 use super::diff::{WARMED_SNAPSHOT_NOTE, capture_pre_sync_baseline, compute_post_sync_diff};
 use super::git::sync_git;
 use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
-use super::proc::{ActiveProcessRegistry, SyncCtx};
+use super::proc::{ActiveProcessRegistry, SyncCtx, collect_make_conf_proxy_envs};
 use super::rsync::{RsyncStrategy, select_rsync_strategy, sync_emaint, sync_rsync};
 use crate::args::Verbosity;
 use crate::output::Style;
@@ -431,13 +431,22 @@ pub(crate) enum SyncRunOutcome {
     },
 }
 
-fn fallback_eprefix_from_opts(load_opts: &LoadOptions) -> String {
-    let raw = load_opts
-        .env_overrides
+pub(super) fn resolve_fallback_eprefix(
+    env_overrides: &BTreeMap<String, String>,
+    make_conf: &BTreeMap<String, String>,
+) -> String {
+    let raw = if let Some(v) = env_overrides.get("EPREFIX") {
+        // Explicit `EPREFIX=""` targets unprefixed `/` even when
+        // `PORTAGE_OVERRIDE_EPREFIX` or `make.conf EPREFIX` is set (E2-05).
+        v.as_str()
+    } else if let Some(v) = env_overrides
         .get("PORTAGE_OVERRIDE_EPREFIX")
-        .or_else(|| load_opts.env_overrides.get("EPREFIX"))
-        .map(String::as_str)
-        .unwrap_or("");
+        .filter(|s| !s.trim().is_empty())
+    {
+        v.as_str()
+    } else {
+        make_conf.get("EPREFIX").map(String::as_str).unwrap_or("")
+    };
     let trimmed = raw.trim().trim_matches('/');
     if trimmed.is_empty() {
         String::new()
@@ -453,29 +462,40 @@ pub(crate) fn execute_sync(
     path_override: Option<OsString>,
 ) -> Result<SyncRunOutcome, String> {
     let t0 = Instant::now();
-    let load_opts = LoadOptions {
+    let base_opts = LoadOptions {
         config_root: opts.config_root.clone(),
         root: opts.root.clone(),
         repo_overrides: opts.repo_overrides.clone(),
         env_overrides: BTreeMap::new(),
-    }
-    .with_host_env();
+    };
+    #[cfg(test)]
+    let load_opts = if opts.ignore_host_env {
+        base_opts
+    } else {
+        base_opts.with_host_env()
+    };
+    #[cfg(not(test))]
+    let load_opts = base_opts.with_host_env();
     let (_, configured, mut warnings) = load_sync_repos(&load_opts).map_err(|e| e.to_string())?;
     let selected = select_repos(&configured, &opts.repos)?;
 
+    let empty_map = BTreeMap::new();
     let pre_cfg = PortageConfig::load(&load_opts).unwrap_or_else(|_| PortageConfig {
         config_root: load_opts.config_root.clone(),
         root: load_opts.root.clone(),
-        eprefix: fallback_eprefix_from_opts(&load_opts),
+        eprefix: resolve_fallback_eprefix(&load_opts.env_overrides, &empty_map),
         ..PortageConfig::default()
     });
-    let eprefix = pre_cfg.eprefix.clone();
+    let eprefix = resolve_fallback_eprefix(&load_opts.env_overrides, &pre_cfg.make_conf);
+    let proxy_envs =
+        collect_make_conf_proxy_envs(&pre_cfg.make_conf, |k| std::env::var_os(k).is_some());
 
     let procs = Arc::new(ActiveProcessRegistry::new());
     let ctx = SyncCtx {
         config_root: opts.config_root.clone(),
         root: opts.root.clone(),
         eprefix: eprefix.clone(),
+        proxy_envs,
         procs: Arc::clone(&procs),
         path_override,
         command_timeout: None,

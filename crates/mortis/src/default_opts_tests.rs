@@ -824,3 +824,47 @@ fn d14_and_o17_default_opts_cover_solver_modes_and_deps_with_bdeps() {
     apply_deps_defaults(&cfg, &mut overridden, &mut verbosity, &mut color, &explicit);
     assert!(!overridden);
 }
+
+#[test]
+fn e2_13_make_conf_nocolor_disables_auto_color_unless_overridden() {
+    let mut cfg = PortageConfig::default();
+    cfg.vars.insert("NOCOLOR".into(), "true".into());
+
+    let mut v = Verbosity::Normal;
+    let mut c = ColorChoice::Auto;
+    apply_display_defaults(&cfg, &mut v, &mut c, &ExplicitFlags::default());
+    assert_eq!(c, ColorChoice::Never);
+
+    // Explicit `--color=always` overrides make.conf NOCOLOR.
+    let mut c_explicit = ColorChoice::Always;
+    apply_display_defaults(
+        &cfg,
+        &mut v,
+        &mut c_explicit,
+        &ExplicitFlags {
+            color: true,
+            ..ExplicitFlags::default()
+        },
+    );
+    assert_eq!(c_explicit, ColorChoice::Always);
+
+    // `NOCOLOR=yes` also applies under `--ignore-default-opts` (not an EMERGE_DEFAULT_OPTS flag).
+    cfg.vars.insert("NOCOLOR".into(), "yes".into());
+    let mut c_ign = ColorChoice::Auto;
+    apply_display_defaults(
+        &cfg,
+        &mut v,
+        &mut c_ign,
+        &ExplicitFlags {
+            ignore_default_opts: true,
+            ..ExplicitFlags::default()
+        },
+    );
+    assert_eq!(c_ign, ColorChoice::Never);
+
+    // `NOCOLOR=false` keeps ColorChoice::Auto.
+    cfg.vars.insert("NOCOLOR".into(), "false".into());
+    let mut c_false = ColorChoice::Auto;
+    apply_display_defaults(&cfg, &mut v, &mut c_false, &ExplicitFlags::default());
+    assert_eq!(c_false, ColorChoice::Auto);
+}

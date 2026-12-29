@@ -13,7 +13,7 @@ use mortis_store::config::RepoConfig;
 use mortis_store::hooks::is_effective_root;
 
 use super::proc::{
-    SyncCtx, SyncUserSpec, TempDirGuard, current_effective_uid, resolve_verify_sync_user,
+    SyncCtx, SyncUserSpec, TempDirGuard, ToolEnv, current_effective_uid, resolve_verify_sync_user,
 };
 use super::resolve_openpgp_key_path;
 
@@ -24,18 +24,24 @@ const MAX_GIT_CONFIG_SCAN_BYTES: u64 = 256 * 1024;
 /// Security-critical Git `-c` config overrides pinned on every git command so
 /// an untrusted repository's `.git/config` can never execute arbitrary
 /// commands (via `gpg.program`, `core.fsmonitor`, hooks, SSH/proxy/askpass,
-/// credential helpers, `ext::` transport, or LFS filter drivers) or bypass
-/// OpenPGP signature verification.
-pub(crate) const GIT_SECURITY_CONFIG: [(&str, &str); 13] = [
+/// credential helpers, `ext::` transport, or LFS filter drivers), corrupt line
+/// endings (`core.autocrlf`), recurse into submodules, plant templates, or
+/// bypass OpenPGP signature verification.
+pub(crate) const GIT_SECURITY_CONFIG: [(&str, &str); 18] = [
     ("gpg.format", "openpgp"),
     ("gpg.program", "gpg"),
+    ("gpg.openpgp.program", "gpg"),
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
     ("core.sshCommand", "false"),
     ("core.gitProxy", ""),
     ("core.askPass", ""),
+    ("core.autocrlf", "false"),
+    ("core.eol", "lf"),
     ("credential.helper", ""),
     ("protocol.ext.allow", "never"),
+    ("submodule.recurse", "false"),
+    ("init.templateDir", ""),
     ("filter.lfs.smudge", ""),
     ("filter.lfs.clean", ""),
     ("filter.lfs.process", ""),
@@ -298,13 +304,17 @@ pub(super) async fn verify_commit_signature(
     let verify_user = resolve_verify_sync_user(repo_dir, sync_user);
     ensure_safe_root_git_repo(repo_dir, verify_user.as_ref())?;
 
-    let gnupg_dir = TempDirGuard::create("sync-gnupg")
+    let gnupg_dir = TempDirGuard::create_for_user("sync-gnupg", verify_user.as_ref())
         .map_err(|e| format!("failed to create temporary GNUPGHOME for verification: {e}"))?;
     let gpg_conf = gnupg_dir.path().join("gpg.conf");
-    // Ephemeral keyring contains only the pinned OpenPGP key file; trust it
-    // regardless of host `~/.gitconfig` `gpg.minTrustLevel`.
-    fs::write(&gpg_conf, "trust-model always\n")
-        .map_err(|e| format!("failed to write temporary gpg.conf: {e}"))?;
+    // Ephemeral keyring contains only the pinned OpenPGP key file; enforce
+    // non-interactive batch mode, forbid network key retrieval, and trust the
+    // pinned keyring regardless of host `~/.gitconfig` `gpg.minTrustLevel`.
+    fs::write(
+        &gpg_conf,
+        "batch\nno-tty\ntrust-model always\nauto-key-locate local\nno-auto-key-retrieve\n",
+    )
+    .map_err(|e| format!("failed to write temporary gpg.conf: {e}"))?;
     let _ = fs::set_permissions(&gpg_conf, fs::Permissions::from_mode(0o600));
     if let Some(ref user) = verify_user
         && is_effective_root()
@@ -335,7 +345,7 @@ pub(super) async fn verify_commit_signature(
             &import_args,
             &import_envs,
             verify_user.as_ref(),
-            false,
+            ToolEnv::Gpg,
         )
         .await
         .map_err(|e| {
@@ -365,7 +375,13 @@ pub(super) async fn verify_commit_signature(
     envs.push(("GNUPGHOME", homedir));
 
     let verify_out = ctx
-        .run_command("git", &verify_args, &envs, verify_user.as_ref(), false)
+        .run_command(
+            "git",
+            &verify_args,
+            &envs,
+            verify_user.as_ref(),
+            ToolEnv::Git,
+        )
         .await
         .map_err(|e| format!("git verify-commit failed: {}", e.format_message()))?;
     if verify_out.cancelled {

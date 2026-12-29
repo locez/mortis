@@ -6,6 +6,7 @@
 mod dash;
 mod diff;
 mod engine;
+mod env;
 mod git;
 mod git_fastpath;
 mod git_verify;
@@ -96,6 +97,9 @@ pub(crate) struct SyncOptions {
     pub(crate) verbosity: Verbosity,
     /// Terminal color and interactive ANSI preference (`--color`).
     pub(crate) color: ColorChoice,
+    /// Test-only: skip inheriting ambient host Portage env vars in unit tests.
+    #[cfg(test)]
+    pub(crate) ignore_host_env: bool,
 }
 
 impl Default for SyncOptions {
@@ -110,6 +114,8 @@ impl Default for SyncOptions {
             json: false,
             verbosity: Verbosity::Normal,
             color: ColorChoice::Auto,
+            #[cfg(test)]
+            ignore_host_env: false,
         }
     }
 }

@@ -3,7 +3,6 @@
 //! `args.rs` to keep every module compact.
 
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use mortis_store::fuzzy::suggest;
@@ -201,8 +200,12 @@ fn parse_common_query(
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Long("json") => opts.json = true,
             Long("ignore-default-opts") => opts.explicit.ignore_default_opts = true,
-            Long("config-root") => opts.paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => opts.paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                opts.paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => {
+                opts.paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
             Long("repo-override") if allow_repo_override => {
                 opts.paths
                     .repo_overrides
@@ -258,8 +261,10 @@ pub(crate) fn parse_deps(mut parser: lexopt::Parser) -> Result<Command, lexopt::
             }
             Long("json") => json = true,
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("repo-override") => {
                 paths
                     .repo_overrides

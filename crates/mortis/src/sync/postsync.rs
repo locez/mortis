@@ -13,7 +13,7 @@ use mortis_store::hooks::{
     HookSecurityError, is_effective_root, verify_root_safe_dir, verify_root_safe_target,
 };
 
-use super::proc::{DEFAULT_HOOK_TIMEOUT, SyncCtx};
+use super::proc::{DEFAULT_HOOK_TIMEOUT, SyncCtx, ToolEnv};
 
 /// Outcome of executing a post-sync script directory (`repo.postsync.d` or `postsync.d`).
 #[derive(Debug, Default)]
@@ -196,7 +196,14 @@ async fn run_discovered_scripts(
         on_start(&label);
 
         match ctx
-            .run_command_with_timeout(&script, args, &[], None, true, DEFAULT_HOOK_TIMEOUT)
+            .run_command_with_timeout(
+                &script,
+                args,
+                &[],
+                None,
+                ToolEnv::Hook,
+                DEFAULT_HOOK_TIMEOUT,
+            )
             .await
         {
             Ok(out) => {

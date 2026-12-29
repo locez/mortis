@@ -2,7 +2,6 @@
 //! `mortis --sync [OPTIONS] [repos...]`.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use mortis_solver::SolverConfig;
@@ -157,6 +156,8 @@ impl SyncArgs {
             json: self.json,
             verbosity: self.verbosity,
             color: self.color,
+            #[cfg(test)]
+            ignore_host_env: false,
         }
     }
 }
@@ -188,8 +189,10 @@ pub(crate) fn parse_sync(mut parser: lexopt::Parser) -> Result<Command, lexopt::
                 explicit.jobs = true;
             }
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("repo-override") => {
                 paths
                     .repo_overrides

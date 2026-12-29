@@ -11,12 +11,26 @@ use mortis_store::config::PortageConfig;
 
 use crate::args::{DeselectArgs, Output, PruneArgs, ResolveArgs, Verbosity, WeaveArgs};
 use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
-use crate::output::ColorChoice;
+use crate::output::{ColorChoice, is_portage_nocolor_true};
 
 #[path = "default_opts_tokens.rs"]
 mod tokens;
 
 pub(crate) use tokens::{ExplicitFlags, tokenize_default_opts};
+
+/// Applies `make.conf` / Portage `NOCOLOR=true|yes` (and non-empty `NO_COLOR`)
+/// when neither explicit CLI `--color` nor `EMERGE_DEFAULT_OPTS --color` was
+/// configured (E2-13).
+fn apply_config_nocolor(config: &PortageConfig, color: &mut ColorChoice, explicit: &ExplicitFlags) {
+    if explicit.color || *color != ColorChoice::Auto {
+        return;
+    }
+    if config.var("NO_COLOR").is_some_and(|v| !v.is_empty())
+        || config.var("NOCOLOR").is_some_and(is_portage_nocolor_true)
+    {
+        *color = ColorChoice::Never;
+    }
+}
 
 fn config_tokens(config: &PortageConfig) -> Vec<String> {
     if let Some(raw) = config.var("EMERGE_DEFAULT_OPTS") {
@@ -61,15 +75,15 @@ pub(crate) fn apply_display_defaults(
     color: &mut ColorChoice,
     explicit: &ExplicitFlags,
 ) {
-    if explicit.ignore_default_opts {
-        return;
+    if !explicit.ignore_default_opts {
+        let tokens = config_tokens(config);
+        let mut tmp_req = ResolveRequest::default();
+        let mut dst = ApplyTargets::new(&mut tmp_req);
+        dst.verbosity = Some(verbosity);
+        dst.color = Some(color);
+        apply_tokens(&tokens, &mut dst, Output::Human, explicit);
     }
-    let tokens = config_tokens(config);
-    let mut tmp_req = ResolveRequest::default();
-    let mut dst = ApplyTargets::new(&mut tmp_req);
-    dst.verbosity = Some(verbosity);
-    dst.color = Some(color);
-    apply_tokens(&tokens, &mut dst, Output::Human, explicit);
+    apply_config_nocolor(config, color, explicit);
 }
 
 /// Applies display + `--with-bdeps` defaults from `EMERGE_DEFAULT_OPTS` for
@@ -81,45 +95,45 @@ pub(crate) fn apply_deps_defaults(
     color: &mut ColorChoice,
     explicit: &ExplicitFlags,
 ) {
-    if explicit.ignore_default_opts {
-        return;
+    if !explicit.ignore_default_opts {
+        let tokens = config_tokens(config);
+        let mut tmp_req = ResolveRequest::default();
+        let mut dst = ApplyTargets::new(&mut tmp_req);
+        dst.verbosity = Some(verbosity);
+        dst.color = Some(color);
+        apply_tokens(&tokens, &mut dst, Output::Human, explicit);
+        if !explicit.with_bdeps
+            && let Some(b) = tmp_req.with_bdeps
+        {
+            *with_bdeps = b;
+        }
     }
-    let tokens = config_tokens(config);
-    let mut tmp_req = ResolveRequest::default();
-    let mut dst = ApplyTargets::new(&mut tmp_req);
-    dst.verbosity = Some(verbosity);
-    dst.color = Some(color);
-    apply_tokens(&tokens, &mut dst, Output::Human, explicit);
-    if !explicit.with_bdeps
-        && let Some(b) = tmp_req.with_bdeps
-    {
-        *with_bdeps = b;
-    }
+    apply_config_nocolor(config, color, explicit);
 }
 
 /// Applies `--ask`, `--verbose`/`--quiet`, and `--color` defaults from
 /// `EMERGE_DEFAULT_OPTS` for standalone `mortis --deselect`, suppressing
 /// inherited `--ask` under `--dry-run` or `--json`.
 pub(crate) fn apply_deselect_defaults(config: &PortageConfig, args: &mut DeselectArgs) {
-    if args.explicit.ignore_default_opts {
-        return;
+    if !args.explicit.ignore_default_opts {
+        let output = if args.json {
+            Output::Json
+        } else {
+            Output::Human
+        };
+        let tokens = config_tokens(config);
+        let mut tmp_req = ResolveRequest::default();
+        let mut dst = ApplyTargets::new(&mut tmp_req);
+        dst.pretend = Some(&mut args.dry_run);
+        dst.ask = Some(&mut args.ask);
+        dst.verbosity = Some(&mut args.verbosity);
+        dst.color = Some(&mut args.color);
+        apply_tokens(&tokens, &mut dst, output, &args.explicit);
+        if args.dry_run || output != Output::Human {
+            args.ask = false;
+        }
     }
-    let output = if args.json {
-        Output::Json
-    } else {
-        Output::Human
-    };
-    let tokens = config_tokens(config);
-    let mut tmp_req = ResolveRequest::default();
-    let mut dst = ApplyTargets::new(&mut tmp_req);
-    dst.pretend = Some(&mut args.dry_run);
-    dst.ask = Some(&mut args.ask);
-    dst.verbosity = Some(&mut args.verbosity);
-    dst.color = Some(&mut args.color);
-    apply_tokens(&tokens, &mut dst, output, &args.explicit);
-    if args.dry_run || output != Output::Human {
-        args.ask = false;
-    }
+    apply_config_nocolor(config, &mut args.color, &args.explicit);
 }
 
 /// Idempotently replays `EMERGE_DEFAULT_OPTS` onto a fresh clone of the
@@ -161,6 +175,7 @@ pub(crate) fn replay_weave_defaults(
         out.pretend = true;
         out.ask = false;
     }
+    apply_config_nocolor(config, &mut out.color, &out.explicit);
     out
 }
 
@@ -218,6 +233,7 @@ pub(crate) fn replay_prune_defaults(
         out.dry_run = true;
         out.ask = false;
     }
+    apply_config_nocolor(config, &mut out.color, &out.explicit);
     out
 }
 
@@ -236,6 +252,7 @@ pub(crate) fn replay_resolve_defaults(
         dst.color = Some(&mut out.color);
         apply_tokens(&tokens, &mut dst, Output::Human, &out.explicit);
     }
+    apply_config_nocolor(config, &mut out.color, &out.explicit);
     out
 }
 
@@ -259,6 +276,7 @@ pub(crate) fn replay_solver_defaults(
         dst.color = Some(&mut color);
         apply_tokens(&tokens, &mut dst, Output::Human, explicit);
     }
+    apply_config_nocolor(config, &mut color, explicit);
     (req, verbosity, color)
 }
 

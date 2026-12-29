@@ -16,6 +16,8 @@ use mortis_plan::{
 };
 use serde_json::{Value, json};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 
 struct TempDir(PathBuf);
@@ -103,10 +105,8 @@ impl Drop for Server {
 
 fn run(args: &[&str], stdin: Option<&[u8]>) -> Output {
     let mut cmd = Command::new(BIN);
-    cmd.args(args)
-        .env_remove("EMERGE_DEFAULT_OPTS")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    common::scrub_portage_env(&mut cmd);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -516,7 +516,9 @@ fn native_resolve_and_unsat_end_to_end() {
     assert!(unsat.conflict.is_some());
 
     // PORTAGE_CONFIGROOT and ROOT env vars work when CLI flags are omitted.
-    let env_run = Command::new(BIN)
+    let mut env_cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut env_cmd);
+    let env_run = env_cmd
         .args(["resolve", "--json", "dev-libs/delta"])
         .env("PORTAGE_CONFIGROOT", root)
         .env("ROOT", root)

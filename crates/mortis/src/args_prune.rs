@@ -2,7 +2,6 @@
 //! intentional refusal of unsafe `-C` / `--unmerge`.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use mortis_plan::DepcleanRequest;
@@ -320,8 +319,10 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                 explicit.with_bdeps = true;
             }
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("json") => set_output(&mut output, Output::Json)?,
             Long("ndjson") => set_output(&mut output, Output::Ndjson)?,
             Short('a') => {
@@ -418,8 +419,10 @@ pub(crate) fn parse_deselect(mut parser: lexopt::Parser) -> Result<Command, lexo
                 }
             }
             Long("ignore-default-opts") => explicit.ignore_default_opts = true,
-            Long("config-root") => paths.config_root = Some(PathBuf::from(parser.value()?)),
-            Long("root") => paths.root = Some(PathBuf::from(parser.value()?)),
+            Long("config-root") => {
+                paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))
+            }
+            Long("root") => paths.root = Some(crate::startup::parse_cli_root_path(parser.value()?)),
             Long("json") => json = true,
             Short('a') => {
                 ask = true;

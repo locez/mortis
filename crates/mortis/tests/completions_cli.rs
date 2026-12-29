@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_mortis");
 
 struct TempDir(PathBuf);
@@ -72,9 +74,9 @@ fn setup_fixture(tag: &str, world: &[&str]) -> TempDir {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .env_remove("EMERGE_DEFAULT_OPTS")
+    let mut cmd = Command::new(BIN);
+    common::scrub_portage_env(&mut cmd);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -232,7 +234,9 @@ done
             bin_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = Command::new("bash")
+        let mut bash_cmd = Command::new("bash");
+        common::scrub_portage_env(&mut bash_cmd);
+        let out = bash_cmd
             .arg("-c")
             .arg(script)
             .arg("bash")
@@ -240,7 +244,6 @@ done
             .env("PATH", path)
             .env("PORTAGE_CONFIGROOT", root)
             .env("ROOT", root)
-            .env_remove("EMERGE_DEFAULT_OPTS")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

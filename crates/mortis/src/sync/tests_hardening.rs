@@ -16,7 +16,9 @@ use mortis_store::lock::LockGuard;
 
 use super::diff::compute_post_sync_diff;
 use super::engine::{SyncRunOutcome, execute_sync};
-use super::proc::{ActiveProcessRegistry, MAX_CMD_OUTPUT_BYTES, SyncCtx, find_in_path_env};
+use super::proc::{
+    ActiveProcessRegistry, MAX_CMD_OUTPUT_BYTES, SyncCtx, ToolEnv, find_in_path_env,
+};
 use super::tests::{SyncFixture, run_git_ok, run_git_stdout};
 
 fn install_git_spy(fx: &SyncFixture, spy_log: &Path) -> OsString {
@@ -646,6 +648,10 @@ fn portage_lock_serial_repo_postsync_no_dup_global_emaint_and_emerge_log() {
         .args(["-C", "-f"])
         .arg(&emerge_log)
         .args(["-s", "-v"])
+        .env_remove("PORTAGE_CONFIGROOT")
+        .env_remove("PORTAGE_OVERRIDE_EPREFIX")
+        .env_remove("ROOT")
+        .env_remove("EPREFIX")
         .output()
         && q.status.success()
     {
@@ -703,6 +709,7 @@ fn proc_bounds_output_enforces_timeout_and_escalates_cancelled_register() {
             config_root: PathBuf::from("/"),
             root: PathBuf::from("/"),
             eprefix: String::new(),
+            proxy_envs: Vec::new(),
             procs: Arc::clone(&registry),
             path_override: None,
             command_timeout: Some(Duration::from_secs(10)),
@@ -714,7 +721,7 @@ fn proc_bounds_output_enforces_timeout_and_escalates_cancelled_register() {
             "dd if=/dev/zero bs=65536 count=48 2>/dev/null | tr '\\0' 'A'".into(),
         ];
         let out = ctx
-            .run_command("/bin/sh", &args, &[], None, false)
+            .run_command("/bin/sh", &args, &[], None, ToolEnv::Raw)
             .await
             .unwrap();
         assert!(out.success);
@@ -736,7 +743,7 @@ fn proc_bounds_output_enforces_timeout_and_escalates_cancelled_register() {
         let sleep_args: Vec<OsString> = vec!["30".into()];
         let timed = tokio::time::timeout(
             Duration::from_secs(3),
-            short_ctx.run_command("sleep", &sleep_args, &[], None, false),
+            short_ctx.run_command("sleep", &sleep_args, &[], None, ToolEnv::Raw),
         )
         .await
         .expect("timed-out child must be killed promptly")
@@ -755,6 +762,7 @@ fn proc_bounds_output_enforces_timeout_and_escalates_cancelled_register() {
             config_root: PathBuf::from("/"),
             root: PathBuf::from("/"),
             eprefix: String::new(),
+            proxy_envs: Vec::new(),
             procs: Arc::clone(&cancel_reg),
             path_override: None,
             command_timeout: Some(Duration::from_secs(10)),
@@ -762,7 +770,7 @@ fn proc_bounds_output_enforces_timeout_and_escalates_cancelled_register() {
         let trap_task = tokio::spawn(async move {
             let trap_args: Vec<OsString> = vec!["-c".into(), "trap '' TERM; sleep 30".into()];
             cancel_ctx
-                .run_command("/bin/sh", &trap_args, &[], None, false)
+                .run_command("/bin/sh", &trap_args, &[], None, ToolEnv::Raw)
                 .await
                 .unwrap()
         });

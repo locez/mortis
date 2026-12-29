@@ -210,3 +210,63 @@ fn term_signals_next_signal_drains_repeated_signals_without_exiting() {
         assert!(!hub.dispatch("SIGINT"));
     });
 }
+
+#[test]
+fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
+    let cwd = Path::new("/work/project");
+
+    // 1. Explicit CLI empty/whitespace `--root ""` / `--config-root "   "` maps to "/"
+    //    (never CWD) and overrides ambient env ROOT / PORTAGE_CONFIGROOT.
+    let cli_empty = NativePaths {
+        config_root: Some(PathBuf::from("   ")),
+        root: Some(PathBuf::from("")),
+        repo_overrides: Vec::new(),
+    };
+    let resolved = solver_config_with_cwd(&cli_empty, cwd, |k| match k {
+        "PORTAGE_CONFIGROOT" => Some(OsString::from("/env-cr")),
+        "ROOT" => Some(OsString::from("/env-root")),
+        _ => None,
+    });
+    assert_eq!(resolved.config_root, PathBuf::from("/"));
+    assert_eq!(resolved.root, PathBuf::from("/"));
+
+    // 2. Whitespace-only env vars fall back to "/".
+    let ws_env = solver_config_with_cwd(&NativePaths::default(), cwd, |k| match k {
+        "PORTAGE_CONFIGROOT" => Some(OsString::from("  \t ")),
+        "ROOT" => Some(OsString::from("   ")),
+        _ => None,
+    });
+    assert_eq!(ws_env.config_root, PathBuf::from("/"));
+    assert_eq!(ws_env.root, PathBuf::from("/"));
+
+    // 3. Relative paths are absolutized against cwd; `///`, `.`, `..` collapsed.
+    let rel_env = solver_config_with_cwd(&NativePaths::default(), cwd, |k| match k {
+        "PORTAGE_CONFIGROOT" => Some(OsString::from("sub/./cr/../cfg///")),
+        "ROOT" => Some(OsString::from("subroot///")),
+        _ => None,
+    });
+    assert_eq!(rel_env.config_root, PathBuf::from("/work/project/sub/cfg"));
+    assert_eq!(rel_env.root, PathBuf::from("/work/project/subroot"));
+
+    let slashed = solver_config_with_cwd(
+        &NativePaths {
+            config_root: Some(PathBuf::from("/mnt///cr/.//")),
+            root: Some(PathBuf::from("/mnt///target/..//alt///")),
+            repo_overrides: Vec::new(),
+        },
+        cwd,
+        |_| None,
+    );
+    assert_eq!(slashed.config_root, PathBuf::from("/mnt/cr"));
+    assert_eq!(slashed.root, PathBuf::from("/mnt/alt"));
+
+    // 4. `probe_root_overrides` normalizes `--root=""` and `--config-root /mnt///`.
+    let args: Vec<OsString> = ["--root=", "--config-root", "/mnt///cr/"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    assert_eq!(
+        probe_root_overrides(&args),
+        (Some(PathBuf::from("/mnt/cr")), Some(PathBuf::from("/")))
+    );
+}

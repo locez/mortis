@@ -25,8 +25,8 @@ use super::git_verify::{
 };
 pub(super) use super::git_verify::{git_repo_prefix, repo_git_envs};
 use super::proc::{
-    CmdOutput, SyncCtx, SyncUserSpec, TempDirGuard, portage_uid, resolve_effective_sync_user,
-    resolve_repo_owner_sync_user,
+    CmdOutput, SyncCtx, SyncUserSpec, TempDirGuard, ToolEnv, portage_uid,
+    resolve_effective_sync_user, resolve_repo_owner_sync_user,
 };
 use super::resolve_openpgp_key_path;
 
@@ -937,7 +937,7 @@ pub(super) async fn run_repo_git(
     let mut args = git_repo_prefix(location, sync_user);
     args.extend_from_slice(sub_args);
     let envs = repo_git_envs(location);
-    ctx.run_command("git", &args, &envs, sync_user, false)
+    ctx.run_command("git", &args, &envs, sync_user, ToolEnv::Git)
         .await
         .map_err(|e| e.format_message())
 }
