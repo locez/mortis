@@ -136,6 +136,7 @@ fn per_host_cap_and_redirect_with_chunked_body() {
             per_host: 2,
             retries: 1,
             dry_run: false,
+            ..EngineOptions::default()
         };
         let report = Engine::new(HttpTransport::new(), opts)
             .run(&m, &Capabilities::default())
@@ -318,6 +319,7 @@ fn binpkg_mtime_sha1_and_signature_policy_without_verifier() {
             binhost: "main".into(),
             uris: vec![srv.url(url)],
             path: PathBuf::from(path),
+            base_dir: None,
             size: Some(bytes.len() as u64),
             digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
             signature: sig,
@@ -465,6 +467,7 @@ fn binpkg_gpkg_signature_policies_with_verifier() {
             binhost: "main".into(),
             uris: vec![srv.url(url)],
             path: PathBuf::from(path),
+            base_dir: None,
             size: Some(bytes.len() as u64),
             digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
             signature: sig,
@@ -594,6 +597,7 @@ fn large_signed_gpkg_manifest_over_64k_is_verified_and_fails_closed() {
             binhost: "main".into(),
             uris: vec![srv.url(url)],
             path: PathBuf::from(path),
+            base_dir: None,
             size: Some(bytes.len() as u64),
             digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
             signature: SignaturePolicy::IfPresent,

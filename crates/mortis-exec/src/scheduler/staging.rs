@@ -72,11 +72,11 @@ impl BinpkgStager {
         let handle = self.set.spawn(async move {
             let t0 = Instant::now();
             let result = merger.prepare_binpkg(&task).await;
-            let _ = tx.send(LoopEvent::Staging(StagingTaskResult {
+            let _ = tx.send(LoopEvent::Staging(Box::new(StagingTaskResult {
                 index: idx,
                 result,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
-            }));
+            })));
         });
         self.id_to_idx.insert(handle.id(), idx);
         self.handles.insert(idx, handle);

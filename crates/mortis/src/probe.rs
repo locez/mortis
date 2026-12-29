@@ -329,11 +329,13 @@ mod tests {
             ("dev-libs/delta-1.0", Some(3), "testbin")
         );
         // binrepos.conf without PORTAGE_BINHOST: emerge caches in
-        // ${EPREFIX}/var/cache/binhost/<name>/<PATH>.
+        // ${EPREFIX}/var/cache/binhost/<name>/<PATH>, emitted as explicit
+        // `base_dir` plus strictly relative `path` (S-01).
         assert_eq!(
-            b.path,
-            p.0.join("var/cache/binhost/testbin/dev-libs/delta/delta-1.0-3.gpkg.tar")
+            b.base_dir.as_deref(),
+            Some(p.0.join("var/cache/binhost/testbin").as_path())
         );
+        assert_eq!(b.path, Path::new("dev-libs/delta/delta-1.0-3.gpkg.tar"));
         assert_eq!((b.size, b.mtime), (Some(4096), Some(1_765_000_100)));
         // The global binrepos.conf defaults verify-signature = true.
         assert_eq!(b.signature, SignaturePolicy::Required);
@@ -360,6 +362,7 @@ mod tests {
         )
         .unwrap();
         let b = &m.binpkgs[0];
+        assert_eq!(b.base_dir, None);
         assert_eq!(b.path, Path::new("dev-libs/delta/delta-1.0-3.gpkg.tar"));
         assert_eq!(b.signature, SignaturePolicy::IfPresent);
     }

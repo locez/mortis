@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mortis_merge::MergeConfig;
 use mortis_merge::finalize::{
     find_cfg_updates_in_root, read_preserved_libs_summary_in_root, regen_info_dirs,
-    update_world_locked,
+    update_world_locked_in_root,
 };
 use mortis_plan::{ActionKind, BlockerKind, DepEdgeKind, ElogEntry, PreservedLib, ResolvePlan};
 use mortis_pms::{Cpv, Slot};
@@ -282,8 +282,8 @@ pub(crate) fn finalize_wave_pure_rust(
     }
 
     let record_atoms = build_record_atoms(merged);
-    let world =
-        update_world_locked(&cfg.eroot, &record_atoms, deselect).map_err(|e| ExecError::Merge {
+    let world = update_world_locked_in_root(&cfg.root, &cfg.eroot, &record_atoms, deselect)
+        .map_err(|e| ExecError::Merge {
             cpv: "wave".to_owned(),
             message: format!("failed to update @world: {e}"),
         })?;

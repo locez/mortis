@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mortis_plan::{Digests, ItemKind};
 use mortis_store::StoreError;
-use mortis_store::digest::MultiHasher;
+use mortis_store::digest::{DigestPolicy, MultiHasher};
 
 use crate::effect::{FetchEffect, validate_relative_normal_path, validate_root};
 
@@ -295,6 +295,7 @@ pub(crate) fn verify_open_file(
     path: &Path,
     size: Option<u64>,
     digests: &Digests,
+    policy: DigestPolicy,
 ) -> Result<(), StoreError> {
     let io_err = |source| StoreError::Io {
         path: path.to_owned(),
@@ -321,7 +322,7 @@ pub(crate) fn verify_open_file(
             Err(e) => return Err(io_err(e)),
         }
     }
-    hasher.verify(size, digests)
+    hasher.verify_with_policy(size, digests, policy)
 }
 
 /// Inspects `effect`'s final and temp paths without following symlinks or
@@ -350,7 +351,13 @@ pub(crate) fn inspect(effect: &FetchEffect, mutate: bool) -> io::Result<Local> {
         }
         Ok(_) => {
             let (mut file, id) = open_regular_readonly(&effect.dest)?;
-            match verify_open_file(&mut file, &effect.dest, effect.size, &effect.digests) {
+            match verify_open_file(
+                &mut file,
+                &effect.dest,
+                effect.size,
+                &effect.digests,
+                effect.digest_policy(),
+            ) {
                 Ok(()) => return Ok(Local::Present { file, id }),
                 Err(StoreError::Io { source, .. }) => return Err(source),
                 Err(_) => true,

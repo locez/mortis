@@ -200,6 +200,12 @@ impl Scheduler {
             .optional::<Arc<dyn ActionFetcher>>()
             .cloned()
             .unwrap_or_else(|| {
+                let allowed_pkgdirs = data
+                    .config
+                    .binrepos
+                    .iter()
+                    .filter_map(|b| b.location.clone())
+                    .collect();
                 Arc::new(MortisFetcher::new(
                     HttpTransport::new(),
                     EngineOptions {
@@ -207,6 +213,7 @@ impl Scheduler {
                         per_host: self.options.per_host.max(1),
                         retries: 2,
                         dry_run: false,
+                        allowed_pkgdirs,
                     },
                 ))
             });
@@ -691,7 +698,7 @@ impl Scheduler {
                 }
             }
             for panic_res in stager.reap_completed() {
-                batch.push(LoopEvent::Staging(panic_res));
+                batch.push(LoopEvent::Staging(Box::new(panic_res)));
             }
             if merge_handle.as_ref().is_some_and(|(_, h)| h.is_finished())
                 && !batch.iter().any(|e| matches!(e, LoopEvent::MergeReady))
@@ -717,7 +724,7 @@ impl Scheduler {
                         handle_staging_result(
                             wave,
                             &mut state,
-                            res,
+                            *res,
                             svc.sink.as_deref(),
                             self.options.keep_going,
                             &mut fatal_stop,

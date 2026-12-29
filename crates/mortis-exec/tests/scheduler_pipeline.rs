@@ -237,6 +237,7 @@ fn bdepend_depend_and_binpkg_idepend_barriers_are_enforced() {
                 binhost: "local-unsigned".into(),
                 uris: vec![format!("{base}/app-misc/binapp-1.0.gpkg.tar")],
                 path: PathBuf::from("app-misc/binapp-1.0.gpkg.tar"),
+                base_dir: None,
                 size: Some(bin_bytes.len() as u64),
                 digests: digests_of(&bin_bytes),
                 signature: SignaturePolicy::Ignore,

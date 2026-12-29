@@ -265,9 +265,13 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
         env.extra.push(("ROOT".to_owned(), root.into()));
     }
     let read_only = args.dry_run || args.emit_plan;
-    let mut manifest = match &args.plan {
-        // `fetch --plan <file>` NEVER invokes lifecycle hooks (`docs/HOOKS.md` §2.4).
-        PlanInput::File(path) => FilePlan(path.clone()).load().map_err(format_plan_error)?,
+    let (mut manifest, allowed_pkgdirs) = match &args.plan {
+        // `fetch --plan <file>` NEVER invokes lifecycle hooks (`docs/HOOKS.md` §2.4)
+        // and never trusts arbitrary `base_dir` overrides from external plan JSON.
+        PlanInput::File(path) => (
+            FilePlan(path.clone()).load().map_err(format_plan_error)?,
+            Vec::new(),
+        ),
         PlanInput::Probe(emerge_args) => {
             let (probe_cr, probe_root) = probe_root_overrides(emerge_args);
             let cfg = solver_config(&NativePaths {
@@ -276,7 +280,8 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 repo_overrides: Vec::new(),
             });
             let targets = probe_targets(emerge_args);
-            let initial_config_ok = wiring::load_portage_config(&cfg).is_ok();
+            let loaded_cfg = wiring::load_portage_config(&cfg).ok();
+            let initial_config_ok = loaded_cfg.is_some();
             if let PreResolvePhase::Stop(code) = run_pre_resolve_phase(
                 "fetch",
                 &cfg,
@@ -300,7 +305,15 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             .load()
             .map_err(format_plan_error);
             spin.stop();
-            res?
+            let cfg_for_allow = if !args.no_hooks && !read_only {
+                wiring::load_portage_config(&cfg).ok().or(loaded_cfg)
+            } else {
+                loaded_cfg
+            };
+            let allowed_pkgdirs = cfg_for_allow
+                .map(|c| c.binrepos.into_iter().filter_map(|b| b.location).collect())
+                .unwrap_or_default();
+            (res?, allowed_pkgdirs)
         }
         PlanInput::Native {
             paths,
@@ -369,7 +382,15 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 }
                 return Ok(1);
             }
-            SolverEngine::build_manifest_for_plan(&data, &plan).map_err(format_plan_error)?
+            let allowed_pkgdirs = data
+                .config
+                .binrepos
+                .iter()
+                .filter_map(|b| b.location.clone())
+                .collect();
+            let manifest =
+                SolverEngine::build_manifest_for_plan(&data, &plan).map_err(format_plan_error)?;
+            (manifest, allowed_pkgdirs)
         }
     };
     if let Some(distdir) = args.distdir {
@@ -396,6 +417,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             per_host: args.per_host,
             retries: RETRIES,
             dry_run: args.dry_run,
+            allowed_pkgdirs,
         },
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -440,10 +462,10 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
     Ok(exit_code(&report, &rejected))
 }
 
-/// Binpkgs landed under PKGDIR (relative plan paths) must be added to
+/// Binpkgs landed under PKGDIR (`base_dir.is_none()`) must be added to
 /// `$PKGDIR/Packages`, as emerge does after its own fetch; otherwise
 /// FEATURES=pkgdir-index-trusted hides them and emerge re-downloads.
-/// binrepos.conf `location` caches (absolute paths) need no index.
+/// binrepos.conf `location` caches (`base_dir.is_some()`) need no index.
 fn register(
     env: &PortageEnv,
     emerge_args: &[OsString],
@@ -459,7 +481,7 @@ fn register(
     let entries: Vec<(String, PathBuf)> = manifest
         .binpkgs
         .iter()
-        .filter(|b| b.path.is_relative())
+        .filter(|b| b.base_dir.is_none())
         .map(|b| (b.cpv.clone(), manifest.settings.pkgdir.join(&b.path)))
         .filter(|(_, path)| landed(path))
         .collect();

@@ -387,11 +387,11 @@ fn build_fetch_units(
             .map(|node| node.index)
             .collect();
         for idx in matching {
-            let dest = if bp.path.is_absolute() {
-                bp.path.clone()
-            } else {
-                manifest.settings.pkgdir.join(&bp.path)
-            };
+            let dest = bp
+                .base_dir
+                .as_deref()
+                .unwrap_or(manifest.settings.pkgdir.as_path())
+                .join(&bp.path);
             pending[idx] += 1;
             units.push(FetchUnit {
                 id: format!("bin:{idx}:{}", bp.cpv),

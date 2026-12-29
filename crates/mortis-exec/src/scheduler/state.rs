@@ -95,7 +95,7 @@ pub(super) enum MergeTaskResult {
 #[derive(Debug)]
 pub(super) enum LoopEvent {
     Fetch(FetchTaskResult),
-    Staging(StagingTaskResult),
+    Staging(Box<StagingTaskResult>),
     Build(BuildTaskResult),
     MergeReady,
 }

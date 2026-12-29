@@ -61,9 +61,33 @@ impl FetchManifest {
                     b.path, b.cpv
                 )));
             }
+            if let Some(dir) = &b.base_dir
+                && !is_safe_base_dir(dir)
+            {
+                return Err(PlanError::Source(format!(
+                    "invalid binpkg base_dir {:?} for {}: must be a normalized absolute path without '.' or '..'",
+                    dir, b.cpv
+                )));
+            }
         }
         Ok(())
     }
+}
+
+fn is_safe_base_dir(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || !path.is_absolute() {
+        return false;
+    }
+    if bytes
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+    {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 
 fn is_safe_single_filename(name: &str) -> bool {
@@ -188,9 +212,16 @@ pub struct Binpkg {
     pub binhost: String,
     /// Absolute remote URLs in order.
     pub uris: Vec<String>,
-    /// Destination relative to `PKGDIR` (or binhost cache root); must consist
-    /// solely of normal path segments (no leading `/`, `.`, `..`, `\`, or NUL).
+    /// Destination relative to [`Self::base_dir`] (when set) or `PKGDIR`; must
+    /// consist solely of normal path segments (no leading `/`, `.`, `..`, `\`,
+    /// or NUL).
     pub path: PathBuf,
+    /// Optional binhost cache root from `binrepos.conf` `location`.
+    /// When `None`, [`Self::path`] is relative to `settings.pkgdir`.
+    /// Callers executing a manifest must authorize any `Some(dir)` against
+    /// trusted local `binrepos.conf` locations (fail-closed otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_dir: Option<PathBuf>,
     /// Expected size from the `Packages` index.
     #[serde(default)]
     pub size: Option<u64>,

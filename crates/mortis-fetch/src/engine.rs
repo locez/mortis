@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use mortis_kernel::{Capabilities, Effect, Journal};
 use mortis_plan::{FetchManifest, FetchReport, ItemKind, ItemReport, Outcome, SignaturePolicy};
-use mortis_store::digest::HashAlgo;
+use mortis_store::digest::{DigestPolicy, HashAlgo, has_strong_digest};
 use mortis_store::gpkg::verify_gpkg;
 use mortis_store::lock::LockGuard;
 use mortis_store::signature::SignatureVerifier;
@@ -39,6 +39,10 @@ pub struct EngineOptions {
     pub retries: u32,
     /// Plan and report without writing anything.
     pub dry_run: bool,
+    /// Trusted binhost cache roots (from local `binrepos.conf` `location`)
+    /// authorized for [`mortis_plan::Binpkg::base_dir`]. Empty by default so
+    /// untrusted `--plan` JSON cannot direct writes outside `settings.pkgdir`.
+    pub allowed_pkgdirs: Vec<PathBuf>,
 }
 
 impl Default for EngineOptions {
@@ -48,6 +52,7 @@ impl Default for EngineOptions {
             per_host: 3,
             retries: 2,
             dry_run: false,
+            allowed_pkgdirs: Vec::new(),
         }
     }
 }
@@ -113,7 +118,7 @@ impl<T: Transport + 'static> Engine<T> {
         manifest: &FetchManifest,
         caps: &Capabilities,
     ) -> Result<FetchReport, FetchPlanError> {
-        let effects = effect::plan(manifest)?.into_effects();
+        let effects = effect::plan(manifest, &self.options.allowed_pkgdirs)?.into_effects();
         let shared = Arc::new(Shared {
             transport: Arc::clone(&self.transport),
             options: self.options.clone(),
@@ -213,21 +218,33 @@ fn signature_precheck<T>(shared: &Shared<T>, effect: &FetchEffect) -> Option<Str
     None
 }
 
-/// Portage refuses to fetch what it cannot verify: distfiles need a supported
-/// digest (`fetch.py`), remote binpkgs SIZE plus a digest (`BinpkgVerifier`).
+/// Portage refuses to fetch what it cannot verify: distfiles need at least one
+/// strong digest (`BLAKE2B`/`SHA512`/`SHA256`), whereas legacy remote binpkgs
+/// require `SIZE` plus any supported digest (including legacy `SHA1`/`MD5`).
 fn unverifiable(effect: &FetchEffect) -> Option<String> {
-    let digest = effect
+    let any_supported = effect
         .digests
         .keys()
         .any(|k| HashAlgo::from_portage_name(k).is_some());
+    let digest = match effect.digest_policy() {
+        DigestPolicy::StrongRequired => has_strong_digest(&effect.digests),
+        DigestPolicy::AllowLegacyWeak => any_supported,
+    };
     let size = effect.kind == ItemKind::Distfile || effect.size.is_some();
     (!digest || !size).then(|| {
         let got: Vec<_> = effect.digests.keys().map(String::as_str).collect();
-        format!(
-            "insufficient data for checksum verification (size {:?}, digests [{}])",
-            effect.size,
-            got.join(" ")
-        )
+        if !digest && any_supported && effect.digest_policy() == DigestPolicy::StrongRequired {
+            format!(
+                "no strong cryptographic digest (require BLAKE2B, SHA512, or SHA256; got [{}])",
+                got.join(" ")
+            )
+        } else {
+            format!(
+                "insufficient data for checksum verification (size {:?}, digests [{}])",
+                effect.size,
+                got.join(" ")
+            )
+        }
     })
 }
 

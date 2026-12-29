@@ -299,14 +299,16 @@ def _binpkg(pkg):
     if location:
         # binrepos.conf `location`: download_required() checks SIZE and
         # _mtime_ of <location>/<PATH>; no index update is involved.
-        path = os.path.join(location, rel)
+        path = rel
+        base_dir = location
     else:
         # Relative to PKGDIR: the caller registers it with `inject`.
         path = os.path.relpath(_pkgdir_path(bintree, pkg.cpv, fmt, meta), bintree.pkgdir)
+        base_dir = None
     digests = bintree._get_digests(pkg)
     size = digests.pop("size", None)
     repo = meta["CPV"]._repoconfig
-    return {
+    entry = {
         "cpv": str(pkg.cpv),
         "build_id": pkg.cpv.build_id,
         "binhost": repo.name or repo.name_fallback,
@@ -317,6 +319,9 @@ def _binpkg(pkg):
         "digests": digests,
         "signature": _signature_policy(pkg.root_config.settings.features, repo),
     }
+    if base_dir is not None:
+        entry["base_dir"] = base_dir
+    return entry
 
 
 def _settings(cfg, warnings):

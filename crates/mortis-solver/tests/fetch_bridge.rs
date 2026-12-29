@@ -199,9 +199,10 @@ fn native_plan_source_fetch_manifest_parity() {
     assert_eq!(b.build_id, Some(3));
     assert_eq!(b.signature, SignaturePolicy::Required);
     assert_eq!(
-        b.path,
-        tmp.join("cache/binhost/testbin/dev-libs/delta/delta-1.0-3.gpkg.tar")
+        b.base_dir.as_deref(),
+        Some(tmp.join("cache/binhost/testbin").as_path())
     );
+    assert_eq!(b.path, Path::new("dev-libs/delta/delta-1.0-3.gpkg.tar"));
     assert_eq!(
         b.uris,
         ["https://binhost.example/amd64/dev-libs/delta/delta-1.0-3.gpkg.tar"]
@@ -272,6 +273,7 @@ fn portage_binhost_pkgdir_allocation_and_collisions() {
 
     // (a) Without binpkg-multi-instance: flat `<cpv>.gpkg.tar`.
     let m_flat = Engine::build_manifest_loaded(&make_data(false), &r).unwrap();
+    assert_eq!(m_flat.binpkgs[0].base_dir, None);
     assert_eq!(
         m_flat.binpkgs[0].path,
         Path::new("dev-libs/delta-1.0.gpkg.tar")

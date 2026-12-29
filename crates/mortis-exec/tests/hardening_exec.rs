@@ -812,15 +812,18 @@ fn vdb11_world_sets_recording_deselect_and_symlink_preservation() {
     fs::create_dir_all(root.join("var/lib/portage")).unwrap();
     fs::create_dir_all(&tmpdir).unwrap();
 
-    // Symlink BOTH world and world_sets to external target files!
-    let real_world = dir.join("linked-world");
-    let real_world_sets = dir.join("linked-world-sets");
+    // Symlink BOTH world and world_sets to ROOT-confined target files (testing
+    // both an absolute in-root symlink and a relative in-root symlink).
+    let linked_dir = root.join("etc/portage-linked");
+    fs::create_dir_all(&linked_dir).unwrap();
+    let real_world = linked_dir.join("linked-world");
+    let real_world_sets = linked_dir.join("linked-world-sets");
     fs::write(&real_world, "sys-apps/existing\n").unwrap();
     fs::write(&real_world_sets, "@old-set\n").unwrap();
     let world_link = root.join("var/lib/portage/world");
     let sets_link = root.join("var/lib/portage/world_sets");
-    symlink(&real_world, &world_link).unwrap();
-    symlink(&real_world_sets, &sets_link).unwrap();
+    symlink("/etc/portage-linked/linked-world", &world_link).unwrap();
+    symlink("../../../etc/portage-linked/linked-world-sets", &sets_link).unwrap();
 
     let p_foo = build_gpkg(
         &pkgs.join("app-misc/foo-1.0.gpkg.tar"),

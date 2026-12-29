@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mortis_plan::{Digests, ItemKind};
-use mortis_store::digest::MultiHasher;
+use mortis_store::digest::{DigestPolicy, MultiHasher};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
@@ -273,7 +273,10 @@ async fn fetch_url<T: Transport + 'static>(
                     Ok(()) => {
                         host.success();
                         drop(permit);
-                        match sink.verify(effect.size, &effect.digests).await {
+                        match sink
+                            .verify(effect.size, &effect.digests, effect.digest_policy())
+                            .await
+                        {
                             Ok(()) => return Ok(sink.into_std_file().await?),
                             Err(AttemptError::Checksum(_)) if resumed_prefix => {
                                 // Resumed prefix (from disk or an earlier cut attempt)
@@ -490,11 +493,16 @@ impl Sink {
         self.file.flush().await
     }
 
-    async fn verify(&mut self, size: Option<u64>, digests: &Digests) -> Result<(), AttemptError> {
+    async fn verify(
+        &mut self,
+        size: Option<u64>,
+        digests: &Digests,
+        policy: DigestPolicy,
+    ) -> Result<(), AttemptError> {
         self.file.flush().await?;
         let hasher = std::mem::replace(&mut self.hasher, MultiHasher::for_digests(&self.digests));
         hasher
-            .verify(size, digests)
+            .verify_with_policy(size, digests, policy)
             .map_err(|e| AttemptError::Checksum(format!("{}: {e}", self.path.display())))
     }
 }

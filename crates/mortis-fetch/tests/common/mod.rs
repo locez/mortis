@@ -357,6 +357,7 @@ pub(crate) fn fast_opts() -> EngineOptions {
         per_host: 3,
         retries: 2,
         dry_run: false,
+        allowed_pkgdirs: Vec::new(),
     }
 }
 
@@ -379,6 +380,7 @@ pub(crate) fn binpkg(
         binhost: "main".into(),
         uris: vec![url],
         path: PathBuf::from(path),
+        base_dir: None,
         size: Some(bytes.len() as u64),
         digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
         signature: sig,

@@ -152,7 +152,7 @@ fn run_mock(
         vec![Distfile {
             filename: name.to_owned(),
             size,
-            digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(data))]),
+            digests: BTreeMap::from([("SHA512".into(), HashAlgo::Sha512.hex_digest(data))]),
             uris,
             restrict: Restrict::default(),
             owners: vec!["app-misc/test-1".into()],
@@ -271,7 +271,7 @@ fn retry_events_carry_uri_and_reason_across_transient_and_mirror_failover() {
     assert_eq!(retries[1], (m1.as_str(), "HTTP 404"));
     assert_eq!(retries[2].0, m2.as_str());
     assert!(
-        retries[2].1.contains("SHA1"),
+        retries[2].1.contains("SHA512"),
         "checksum failover reason must identify mismatch: {}",
         retries[2].1
     );

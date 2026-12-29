@@ -173,6 +173,55 @@ fn fetch_manifest_rejects_unsafe_distfile_filenames_and_binpkg_paths() {
             "expected binpkg path rejection for {bad_bin:?}"
         );
     }
+
+    // Valid optional `base_dir` round-trips cleanly and omits when `None`.
+    let default_m =
+        FetchManifest::from_json(&base_manifest("a.tar.gz", "dev-libs/a/a-1.0-1.gpkg.tar"))
+            .unwrap();
+    assert_eq!(default_m.binpkgs[0].base_dir, None);
+    assert!(
+        !serde_json::to_string(&default_m)
+            .unwrap()
+            .contains("base_dir")
+    );
+
+    let with_base = |base_dir: &str| {
+        serde_json::json!({
+            "schema_version": 1,
+            "settings": {"distdir": "/var/cache/distfiles", "pkgdir": "/var/cache/binpkgs"},
+            "distfiles": [],
+            "binpkgs": [{
+                "cpv": "dev-libs/a-1.0",
+                "binhost": "main",
+                "uris": ["https://example.org/dev-libs/a/a-1.0-1.gpkg.tar"],
+                "path": "dev-libs/a/a-1.0-1.gpkg.tar",
+                "base_dir": base_dir
+            }]
+        })
+        .to_string()
+    };
+    let ok_base = FetchManifest::from_json(&with_base("/var/cache/binhost/main")).unwrap();
+    assert_eq!(
+        ok_base.binpkgs[0].base_dir.as_deref(),
+        Some(std::path::Path::new("/var/cache/binhost/main"))
+    );
+    for bad_base in [
+        "",
+        "relative/dir",
+        ".",
+        "..",
+        "/var/cache/../etc",
+        "/var/cache/./binhost",
+        "/var/cache/bad\0dir",
+    ] {
+        assert!(
+            matches!(
+                FetchManifest::from_json(&with_base(bad_base)),
+                Err(PlanError::Source(_))
+            ),
+            "expected binpkg base_dir rejection for {bad_base:?}"
+        );
+    }
 }
 
 #[test]

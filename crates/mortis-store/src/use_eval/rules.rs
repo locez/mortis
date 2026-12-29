@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mortis_pms::{Cpn, DepExpr, PackagePattern, VerOp, Version, parse_license};
+use mortis_pms::{Cpn, DepExpr, PackagePattern, VerOp, Version, parse_restrict_or_properties};
 
 use super::PkgMeta;
 use crate::StoreError;
@@ -634,9 +634,9 @@ pub(super) fn missing_keywords(pgroups: &BTreeSet<String>, mygroups: &[String]) 
 
 /// Evaluates a PMS `RESTRICT` or `PROPERTIES` expression under `use_flags`.
 ///
-/// Rejects `|| ( ... )` (`AnyOf`, forbidden in `RESTRICT` and `PROPERTIES` per
-/// PMS §8.2) and malformed expressions without falling back to whitespace
-/// splitting (which would leak tokens inside inactive USE conditionals).
+/// Delegates parsing to [`mortis_pms::parse_restrict_or_properties`] (which
+/// rejects `|| ( ... )` and malformed expressions per PMS §8.2 without any
+/// whitespace-splitting fallback).
 pub fn eval_token_expr(
     raw: &str,
     use_flags: &BTreeSet<String>,
@@ -644,13 +644,13 @@ pub fn eval_token_expr(
     if raw.trim().is_empty() {
         return Ok(BTreeSet::new());
     }
-    let expr = parse_license(raw).map_err(|e| StoreError::Parse {
+    let expr = parse_restrict_or_properties(raw).map_err(|e| StoreError::Parse {
         what: "RESTRICT/PROPERTIES".to_owned(),
         line: None,
         reason: e.to_string(),
     })?;
     let mut out = BTreeSet::new();
-    collect_active_tokens(&expr, use_flags, &mut out)?;
+    collect_active_tokens(&expr, use_flags, &mut out);
     Ok(out)
 }
 
@@ -658,43 +658,20 @@ pub(super) fn eval_string_expr(raw: &str, use_flags: &BTreeSet<String>) -> BTree
     eval_token_expr(raw, use_flags).unwrap_or_default()
 }
 
-fn validate_no_any_of(expr: &DepExpr<String>) -> Result<(), StoreError> {
-    match expr {
-        DepExpr::Item(_) => Ok(()),
-        DepExpr::AnyOf(_) => Err(StoreError::Parse {
-            what: "RESTRICT/PROPERTIES".to_owned(),
-            line: None,
-            reason: "'||' (any-of) is not allowed in RESTRICT or PROPERTIES".to_owned(),
-        }),
-        DepExpr::AllOf(items) | DepExpr::UseCond { body: items, .. } => {
-            for e in items {
-                validate_no_any_of(e)?;
-            }
-            Ok(())
-        }
-    }
-}
-
 fn collect_active_tokens(
     expr: &DepExpr<String>,
     use_flags: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
-) -> Result<(), StoreError> {
+) {
     match expr {
         DepExpr::Item(s) => {
             out.insert(s.clone());
-            Ok(())
         }
-        DepExpr::AnyOf(_) => Err(StoreError::Parse {
-            what: "RESTRICT/PROPERTIES".to_owned(),
-            line: None,
-            reason: "'||' (any-of) is not allowed in RESTRICT or PROPERTIES".to_owned(),
-        }),
+        DepExpr::AnyOf(_) => unreachable!("parse_restrict_or_properties rejects '||'"),
         DepExpr::AllOf(items) => {
             for e in items {
-                collect_active_tokens(e, use_flags, out)?;
+                collect_active_tokens(e, use_flags, out);
             }
-            Ok(())
         }
         DepExpr::UseCond {
             flag,
@@ -703,14 +680,9 @@ fn collect_active_tokens(
         } => {
             if use_flags.contains(flag) != *negated {
                 for e in body {
-                    collect_active_tokens(e, use_flags, out)?;
-                }
-            } else {
-                for e in body {
-                    validate_no_any_of(e)?;
+                    collect_active_tokens(e, use_flags, out);
                 }
             }
-            Ok(())
         }
     }
 }

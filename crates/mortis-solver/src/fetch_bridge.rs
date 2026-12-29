@@ -521,12 +521,12 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
         .as_deref()
         .and_then(|name| config.binrepos.iter().find(|b| b.name == name));
 
-    let dest_path = if let Some(loc) = binrepo.and_then(|b| b.location.as_ref()) {
-        // binrepos.conf `location`: absolute cache path `<location>/<PATH>`.
-        loc.join(&pkg.path)
+    let (dest_path, base_dir) = if let Some(loc) = binrepo.and_then(|b| b.location.as_ref()) {
+        // binrepos.conf `location`: relative `<PATH>` under explicit `base_dir`.
+        (pkg.path.clone(), Some(loc.clone()))
     } else {
         // PORTAGE_BINHOST: relative to PKGDIR (Portage `bintree._allocate_filename{,_multi}`).
-        allocate_pkgdir_path(config, pkg, &rel_str)
+        (allocate_pkgdir_path(config, pkg, &rel_str), None)
     };
 
     let signature = resolve_signature_policy(&config.features, pkg.verify_signature);
@@ -537,6 +537,7 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
         binhost: pkg.binhost.clone().unwrap_or_else(|| "binhost".to_owned()),
         uris: vec![remote_uri],
         path: dest_path,
+        base_dir,
         size: pkg.size,
         digests: pkg.digests.clone(),
         signature,

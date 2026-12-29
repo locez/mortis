@@ -561,3 +561,169 @@ fn s05_detects_temp_file_swap_between_signature_verify_and_land() {
         );
     });
 }
+
+#[test]
+fn s01_binpkg_base_dir_requires_allowed_pkgdirs_and_enforces_containment() {
+    run_async(async {
+        let payload = build_gpkg("loc-1-1", None);
+        let body = payload.clone();
+        let srv = MockServer::start(move |_, _| HttpReply::ok(body.clone())).await;
+
+        let dir = TempDir::new("s01-base-dir");
+        let trusted_cache = dir.path().join("binhost-cache");
+        let untrusted_cache = dir.path().join("untrusted-cache");
+
+        let mut untrusted_bp = binpkg(
+            "dev-libs/loc-1",
+            srv.url("/loc.gpkg.tar"),
+            "dev-libs/loc/loc-1-1.gpkg.tar",
+            &payload,
+            SignaturePolicy::Ignore,
+        );
+        untrusted_bp.base_dir = Some(untrusted_cache.clone());
+        let m_untrusted = manifest(&dir, vec![], vec![], vec![untrusted_bp]);
+
+        // Empty allowed_pkgdirs (e.g. untrusted `--plan` JSON) MUST fail closed before I/O.
+        let err = Engine::new(HttpTransport::new(), fast_opts())
+            .run(&m_untrusted, &Capabilities::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchPlanError::InvalidPath { .. }), "{err:?}");
+
+        // Non-matching allowed_pkgdirs MUST also fail closed.
+        let mut opts = fast_opts();
+        opts.allowed_pkgdirs = vec![trusted_cache.clone()];
+        let err2 = Engine::new(HttpTransport::new(), opts.clone())
+            .run(&m_untrusted, &Capabilities::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err2, FetchPlanError::InvalidPath { .. }),
+            "{err2:?}"
+        );
+        assert!(srv.requests().is_empty());
+        assert!(!untrusted_cache.exists());
+
+        // Authorized base_dir lands cleanly at <base_dir>/<path>.
+        let mut trusted_bp = binpkg(
+            "dev-libs/loc-1",
+            srv.url("/loc.gpkg.tar"),
+            "dev-libs/loc/loc-1-1.gpkg.tar",
+            &payload,
+            SignaturePolicy::Ignore,
+        );
+        trusted_bp.base_dir = Some(trusted_cache.clone());
+        let m_trusted = manifest(&dir, vec![], vec![], vec![trusted_bp]);
+        let report = Engine::new(HttpTransport::new(), opts.clone())
+            .run(&m_trusted, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(report.items[0].outcome, Outcome::Fetched);
+        assert_eq!(
+            report.items[0].path,
+            trusted_cache.join("dev-libs/loc/loc-1-1.gpkg.tar")
+        );
+        assert_eq!(fs::read(&report.items[0].path).unwrap(), payload);
+
+        // Symlink dir inside authorized base_dir still fails closed before HTTP.
+        let outside = dir.path().join("outside-loc");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, trusted_cache.join("esc-cat")).unwrap();
+        let before = srv.requests().len();
+        let mut esc_bp = binpkg(
+            "esc-cat/pwn-1",
+            srv.url("/loc.gpkg.tar"),
+            "esc-cat/pwn/pwn-1-1.gpkg.tar",
+            &payload,
+            SignaturePolicy::Ignore,
+        );
+        esc_bp.base_dir = Some(trusted_cache);
+        let m_esc = manifest(&dir, vec![], vec![], vec![esc_bp]);
+        let rep_esc = Engine::new(HttpTransport::new(), opts)
+            .run(&m_esc, &Capabilities::default())
+            .await
+            .unwrap();
+        assert_eq!(rep_esc.items[0].outcome, Outcome::Failed);
+        assert_eq!(srv.requests().len(), before);
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    });
+}
+
+#[test]
+fn s10_distfiles_require_strong_digest_while_legacy_binpkgs_allow_sha1() {
+    use mortis_plan::Distfile;
+    use mortis_store::digest::HashAlgo;
+    use std::collections::BTreeMap;
+
+    run_async(async {
+        let payload = b"weak-digest-test-payload".to_vec();
+        let body = payload.clone();
+        let srv = MockServer::start(move |_, _| HttpReply::ok(body.clone())).await;
+
+        let dir = TempDir::new("s10-digest-policy");
+        let weak_dist = |name: &str, algo: HashAlgo| Distfile {
+            filename: name.into(),
+            size: Some(payload.len() as u64),
+            digests: BTreeMap::from([(algo.portage_name().into(), algo.hex_digest(&payload))]),
+            uris: vec![srv.url("/dist")],
+            restrict: Restrict::default(),
+            owners: vec!["cat/pkg-1".into()],
+        };
+        let m_dist = manifest(
+            &dir,
+            vec![],
+            vec![
+                weak_dist("md5-only.tar.gz", HashAlgo::Md5),
+                weak_dist("sha1-only.tar.gz", HashAlgo::Sha1),
+            ],
+            vec![],
+        );
+        let engine = Engine::new(HttpTransport::new(), fast_opts());
+        let r_dist = engine.run(&m_dist, &Capabilities::default()).await.unwrap();
+        for item in &r_dist.items {
+            assert_eq!(item.outcome, Outcome::Failed, "{item:?}");
+            assert!(
+                item.message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("no strong cryptographic digest"),
+                "{:?}",
+                item.message
+            );
+        }
+        assert!(
+            srv.requests().is_empty(),
+            "weak-only distfiles must fail closed before network fetch"
+        );
+
+        // Legacy SHA1-only binpkg succeeds under AllowLegacyWeak, while bad SHA1 fails Invalid.
+        let mut bad_bp = binpkg(
+            "cat/bad-1",
+            srv.url("/bin"),
+            "cat/bad/bad-1.tbz2",
+            &payload,
+            SignaturePolicy::Ignore,
+        );
+        bad_bp.digests.insert("SHA1".into(), "00".repeat(20));
+        let m_bin = manifest(
+            &dir,
+            vec![],
+            vec![],
+            vec![
+                binpkg(
+                    "cat/ok-1",
+                    srv.url("/bin"),
+                    "cat/ok/ok-1.tbz2",
+                    &payload,
+                    SignaturePolicy::Ignore,
+                ),
+                bad_bp,
+            ],
+        );
+        let r_bin = engine.run(&m_bin, &Capabilities::default()).await.unwrap();
+        let ok = r_bin.items.iter().find(|i| i.name == "cat/ok-1").unwrap();
+        let bad = r_bin.items.iter().find(|i| i.name == "cat/bad-1").unwrap();
+        assert_eq!(ok.outcome, Outcome::Fetched);
+        assert_eq!(bad.outcome, Outcome::Invalid);
+    });
+}

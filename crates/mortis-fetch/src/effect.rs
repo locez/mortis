@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use mortis_kernel::{Effect, EffectCollision, EffectKey, EffectPlan};
 use mortis_plan::{Digests, FetchManifest, ItemKind, SignaturePolicy};
+use mortis_store::digest::DigestPolicy;
 
 /// Portage's in-progress suffix for distfiles (`fetch.py` `_download_suffix`).
 pub const DISTFILE_TEMP_SUFFIX: &str = ".__download__";
@@ -110,6 +111,16 @@ impl FetchEffect {
         match self.kind {
             ItemKind::Distfile => self.dest.clone(),
             ItemKind::Binpkg => self.temp_path(),
+        }
+    }
+
+    /// Digest strength policy for this item: distfiles enforce at least one
+    /// strong digest (`BLAKE2B`/`SHA512`/`SHA256`), whereas legacy binhost
+    /// `Packages` indexes may carry `SHA1`/`MD5` only.
+    pub(crate) fn digest_policy(&self) -> DigestPolicy {
+        match self.kind {
+            ItemKind::Distfile => DigestPolicy::StrongRequired,
+            ItemKind::Binpkg => DigestPolicy::AllowLegacyWeak,
         }
     }
 }
@@ -219,7 +230,33 @@ pub(crate) fn validate_relative_normal_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates an explicit `Binpkg.base_dir` root: non-empty, no NUL bytes,
+/// absolute, and containing no `.` or `..` segments.
+fn validate_base_dir(dir: &Path) -> Result<(), String> {
+    validate_root(dir)?;
+    if !dir.is_absolute() {
+        return Err("binpkg base_dir must be an absolute path".into());
+    }
+    if dir
+        .as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+        || dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("binpkg base_dir must not contain '.' or '..' components".into());
+    }
+    Ok(())
+}
+
 /// Builds the deterministic effect plan for `manifest`.
+///
+/// `allowed_pkgdirs` enumerates trusted `binrepos.conf` `location` roots that
+/// may be referenced by [`mortis_plan::Binpkg::base_dir`]; any `base_dir` not
+/// matching an entry in `allowed_pkgdirs` fails closed with
+/// [`FetchPlanError::InvalidPath`].
 ///
 /// Distfile order follows `fetch.py:1125-1192`: `local_mirrors` (always
 /// eligible, even under `RESTRICT=mirror`/`fetch`) followed by
@@ -227,7 +264,10 @@ pub(crate) fn validate_relative_normal_path(path: &Path) -> Result<(), String> {
 /// then `uris` — or `uris` first under `RESTRICT=primaryuri`. `uris` are
 /// taken verbatim: the plan source already applied Portage's per-URI rules
 /// (`mirror://` expansion, `fetch+`/`mirror+`).
-pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, FetchPlanError> {
+pub fn plan(
+    manifest: &FetchManifest,
+    allowed_pkgdirs: &[PathBuf],
+) -> Result<EffectPlan<FetchEffect>, FetchPlanError> {
     let settings = &manifest.settings;
     if !manifest.distfiles.is_empty() {
         validate_root(&settings.distdir).map_err(|reason| FetchPlanError::InvalidPath {
@@ -236,7 +276,7 @@ pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, FetchPl
             reason,
         })?;
     }
-    if !manifest.binpkgs.is_empty() {
+    if manifest.binpkgs.iter().any(|b| b.base_dir.is_none()) {
         validate_root(&settings.pkgdir).map_err(|reason| FetchPlanError::InvalidPath {
             item: "settings.pkgdir".into(),
             path: settings.pkgdir.clone(),
@@ -302,18 +342,36 @@ pub fn plan(manifest: &FetchManifest) -> Result<EffectPlan<FetchEffect>, FetchPl
             path: b.path.clone(),
             reason,
         })?;
-        let dest = settings.pkgdir.join(&b.path);
-        if !dest.starts_with(&settings.pkgdir) || dest == settings.pkgdir {
+        let root = match &b.base_dir {
+            Some(dir) => {
+                validate_base_dir(dir).map_err(|reason| FetchPlanError::InvalidPath {
+                    item: item.clone(),
+                    path: dir.clone(),
+                    reason,
+                })?;
+                if !allowed_pkgdirs.iter().any(|allowed| allowed == dir) {
+                    return Err(FetchPlanError::InvalidPath {
+                        item: item.clone(),
+                        path: dir.clone(),
+                        reason: "binpkg base_dir is not in allowed_pkgdirs".into(),
+                    });
+                }
+                dir
+            }
+            None => &settings.pkgdir,
+        };
+        let dest = root.join(&b.path);
+        if !dest.starts_with(root) || dest == *root {
             return Err(FetchPlanError::InvalidPath {
                 item,
                 path: dest,
-                reason: format!("escapes pkgdir {}", settings.pkgdir.display()),
+                reason: format!("escapes binpkg root {}", root.display()),
             });
         }
         let effect = FetchEffect {
             kind: ItemKind::Binpkg,
             name: b.cpv.clone(),
-            root: settings.pkgdir.clone(),
+            root: root.clone(),
             dest,
             candidates: b.uris.iter().cloned().map(Candidate::Direct).collect(),
             size: b.size,
@@ -345,7 +403,7 @@ mod tests {
     }
 
     fn candidates(restrict: &str) -> Vec<Candidate> {
-        let plan = plan(&manifest(restrict)).unwrap();
+        let plan = plan(&manifest(restrict), &[]).unwrap();
         plan.iter().next().unwrap().candidates.clone()
     }
 
@@ -368,7 +426,7 @@ mod tests {
 
     #[test]
     fn paths_suffixes_and_lock_targets() {
-        let plan = plan(&manifest("{}")).unwrap();
+        let plan = plan(&manifest("{}"), &[]).unwrap();
         let effects = plan.into_effects();
         let (dist, bin) = (&effects[0], &effects[1]);
         assert_eq!(dist.temp_path(), PathBuf::from("/d/a.tgz.__download__"));
@@ -387,12 +445,12 @@ mod tests {
         let mut dup = m.distfiles[0].clone();
         dup.owners = vec!["y/c-2".into()];
         m.distfiles.push(dup.clone());
-        let plan = plan(&m).unwrap();
+        let plan = plan(&m, &[]).unwrap();
         assert_eq!(plan.iter().next().unwrap().owners, ["x/a-1", "y/c-2"]);
 
         dup.digests.insert("BLAKE2B".into(), "ff".into());
         m.distfiles.push(dup);
-        let err = super::plan(&m).unwrap_err();
+        let err = super::plan(&m, &[]).unwrap_err();
         assert!(
             matches!(err, FetchPlanError::Collision(ref c) if c.first == "distfile a.tgz"),
             "{err:?}"
@@ -403,7 +461,7 @@ mod tests {
         b2.signature = SignaturePolicy::Required;
         mb.binpkgs.push(b2);
         assert!(matches!(
-            super::plan(&mb),
+            super::plan(&mb, &[]),
             Err(FetchPlanError::Collision(_))
         ));
 
@@ -412,7 +470,7 @@ mod tests {
         b3.mtime = Some(99);
         mb2.binpkgs.push(b3);
         assert!(matches!(
-            super::plan(&mb2),
+            super::plan(&mb2, &[]),
             Err(FetchPlanError::Collision(_))
         ));
     }
@@ -433,7 +491,10 @@ mod tests {
             let mut m = manifest("{}");
             m.distfiles[0].filename = bad_dist.into();
             assert!(
-                matches!(super::plan(&m), Err(FetchPlanError::InvalidPath { .. })),
+                matches!(
+                    super::plan(&m, &[]),
+                    Err(FetchPlanError::InvalidPath { .. })
+                ),
                 "distfile {bad_dist:?} must be rejected"
             );
         }
@@ -455,9 +516,35 @@ mod tests {
             let mut m = manifest("{}");
             m.binpkgs[0].path = PathBuf::from(bad_bin);
             assert!(
-                matches!(super::plan(&m), Err(FetchPlanError::InvalidPath { .. })),
+                matches!(
+                    super::plan(&m, &[]),
+                    Err(FetchPlanError::InvalidPath { .. })
+                ),
                 "binpkg path {bad_bin:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn binpkg_base_dir_requires_allowed_pkgdirs_entry() {
+        let mut m = manifest("{}");
+        let cache = PathBuf::from("/var/cache/binhost/testbin");
+        m.binpkgs[0].base_dir = Some(cache.clone());
+        assert!(matches!(
+            super::plan(&m, &[]),
+            Err(FetchPlanError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            super::plan(&m, &[PathBuf::from("/var/cache/binhost/other")]),
+            Err(FetchPlanError::InvalidPath { .. })
+        ));
+        let ok = super::plan(&m, std::slice::from_ref(&cache))
+            .unwrap()
+            .into_effects();
+        assert_eq!(ok[1].root, cache);
+        assert_eq!(
+            ok[1].dest,
+            PathBuf::from("/var/cache/binhost/testbin/x/b/b-1-1.gpkg.tar")
+        );
     }
 }
