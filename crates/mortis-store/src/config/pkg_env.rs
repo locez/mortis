@@ -59,27 +59,27 @@ pub fn parse_fetch_resume_min_size(raw: &str) -> Option<u64> {
     let last = compact.as_bytes()[compact.len() - 1];
     let (digits, shift) = if last.is_ascii_alphabetic() {
         let shift = match last.to_ascii_uppercase() {
-            b'K' => 10u32,
-            b'M' => 20,
-            b'G' => 30,
-            b'T' => 40,
-            b'P' => 50,
-            b'E' => 60,
-            b'Z' | b'Y' => return Some(u64::MAX),
+            b'K' => Some(10u32),
+            b'M' => Some(20),
+            b'G' => Some(30),
+            b'T' => Some(40),
+            b'P' => Some(50),
+            b'E' => Some(60),
+            b'Z' | b'Y' => None,
             _ => return None,
         };
         (&compact[..compact.len() - 1], shift)
     } else {
-        (compact.as_str(), 0u32)
+        (compact.as_str(), Some(0u32))
     };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let base = digits.parse::<u64>().ok()?;
-    if shift == 0 {
-        Some(base)
-    } else {
-        Some(base.saturating_mul(1u64 << shift))
+    match shift {
+        Some(0) => Some(base),
+        Some(s) => Some(base.saturating_mul(1u64 << s)),
+        None => Some(if base == 0 { 0 } else { u64::MAX }),
     }
 }
 

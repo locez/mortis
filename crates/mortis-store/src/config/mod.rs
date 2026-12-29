@@ -9,6 +9,7 @@ pub(crate) mod python;
 mod repos;
 mod set_plugin;
 mod sets;
+mod shell;
 mod updates;
 
 use std::collections::{BTreeMap, BTreeSet};

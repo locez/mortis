@@ -6,9 +6,10 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::StoreError;
 
-use super::parse::{grab_file, is_env_blacklisted, parse_shell_file, walk_config_files};
+use super::parse::{grab_file, is_env_blacklisted, walk_config_files};
 use super::pkg_env::is_global_only_var;
 use super::repos::with_trailing_slash;
+use super::shell::parse_shell_file;
 use super::{ProfileNode, RepoConfig};
 
 /// Joins a root-relative path (without leading `/`) under `root`.
@@ -263,11 +264,18 @@ pub(super) fn load_make_globals(
     host_fallback: &Path,
     expand_base: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, String>, bool), StoreError> {
+    let mut total_bytes = 0usize;
     let local = join_under(config_root, "usr/share/portage/config/make.globals");
     if local.is_file() {
-        Ok((parse_shell_file(&local, expand_base)?, true))
+        Ok((
+            parse_shell_file(&local, expand_base, &mut total_bytes)?,
+            true,
+        ))
     } else if host_fallback.is_file() {
-        Ok((parse_shell_file(host_fallback, expand_base)?, false))
+        Ok((
+            parse_shell_file(host_fallback, expand_base, &mut total_bytes)?,
+            false,
+        ))
     } else {
         Ok((BTreeMap::new(), false))
     }
@@ -280,12 +288,13 @@ pub(super) fn load_make_conf(
 ) -> Result<BTreeMap<String, String>, StoreError> {
     let mut scope = base.clone();
     let mut conf = BTreeMap::new();
+    let mut total_bytes = 0usize;
     for candidate in [
         join_under(config_root, "etc/make.conf"),
         etc_portage.join("make.conf"),
     ] {
         for file in walk_config_files(&candidate)? {
-            let parsed = parse_shell_file(&file, &scope)?;
+            let parsed = parse_shell_file(&file, &scope, &mut total_bytes)?;
             for (k, v) in parsed {
                 scope.insert(k.clone(), v.clone());
                 conf.insert(k, v);
@@ -301,10 +310,11 @@ pub(super) fn load_env_files(
     profile_only_vars: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, StoreError> {
     let mut out = BTreeMap::new();
+    let mut total_bytes = 0usize;
     for file in walk_config_files(env_dir)? {
         if let Ok(rel) = file.strip_prefix(env_dir) {
             let key = rel.to_string_lossy().into_owned();
-            let mut vars = parse_shell_file(&file, base)?;
+            let mut vars = parse_shell_file(&file, base, &mut total_bytes)?;
             vars.retain(|k, _| {
                 !profile_only_vars.contains(k) && !is_env_blacklisted(k) && !is_global_only_var(k)
             });

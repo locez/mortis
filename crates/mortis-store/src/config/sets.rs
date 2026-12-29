@@ -3,14 +3,14 @@
 //! zero-VDB set discovery for completions).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::StoreError;
 
 use super::parse::{
-    grab_file, merge_ini, parse_preserved_libs_json, read_lossy, walk_config_files,
+    MAX_CONFIG_FILE_BYTES, grab_file, merge_ini, parse_preserved_libs_json, read_lossy,
+    read_regular_file_capped, walk_config_files,
 };
 use super::repos::interp_ini_value;
 use super::{
@@ -19,6 +19,7 @@ use super::{
 
 const HOST_SETS_DIR: &str = "/usr/share/portage/config/sets";
 const DEFAULT_SET_CLASS: &str = "portage.sets.files.StaticFileSet";
+const MAX_SET_EXPAND_DEPTH: usize = 64;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_sets(
@@ -97,6 +98,7 @@ pub(super) fn load_sets(
             repos,
             &mut seen_sets,
             &mut world_sets_atoms,
+            0,
         );
     }
     let mut selected = selected_packages.clone();
@@ -108,22 +110,30 @@ pub(super) fn load_sets(
 
     let preserved_path = var_portage.join("preserved_libs_registry");
     let mut preserved_rebuild_error = None;
-    let preserved_rebuild = match fs::read_to_string(&preserved_path) {
-        Ok(text) => parse_preserved_libs_json(&text)?,
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+    let preserved_rebuild = match read_regular_file_capped(
+        &preserved_path,
+        MAX_CONFIG_FILE_BYTES,
+        "preserved_libs_registry",
+        |_| true,
+    ) {
+        Ok(Some(bytes)) => {
+            let text = String::from_utf8(bytes).map_err(|_| StoreError::Parse {
+                what: "preserved_libs_registry".to_owned(),
+                line: None,
+                reason: "invalid UTF-8".to_owned(),
+            })?;
+            parse_preserved_libs_json(&text)?
+        }
+        Ok(None) => Vec::new(),
+        Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::PermissionDenied => {
             preserved_rebuild_error = Some(format!(
-                "cannot read {}: {e} (run as root or join the 'portage' group to query @preserved-rebuild)",
+                "cannot read {}: {source} (run as root or join the 'portage' group to query @preserved-rebuild)",
                 preserved_path.display()
             ));
             Vec::new()
         }
-        Err(source) => {
-            return Err(StoreError::Io {
-                path: preserved_path,
-                source,
-            });
-        }
+        Err(e) => return Err(e),
     };
 
     Ok(PackageSets {
@@ -153,8 +163,9 @@ fn expand_world_set_atoms(
     repos: &[RepoConfig],
     seen_sets: &mut BTreeSet<String>,
     out: &mut Vec<String>,
+    depth: usize,
 ) {
-    if !seen_sets.insert(set_name.to_owned()) {
+    if depth >= MAX_SET_EXPAND_DEPTH || !seen_sets.insert(set_name.to_owned()) {
         return;
     }
     let entries: Option<Vec<String>> = custom.get(set_name).cloned().or_else(|| {
@@ -192,6 +203,7 @@ fn expand_world_set_atoms(
                     repos,
                     seen_sets,
                     out,
+                    depth + 1,
                 );
             } else if !out.contains(&raw) {
                 out.push(raw);
@@ -200,27 +212,34 @@ fn expand_world_set_atoms(
     }
 }
 
-/// Replaces `${repository:<name>}` placeholders per Portage `StaticFileSet`.
+/// Replaces `${repository:<name>}` placeholders per Portage `StaticFileSet`
+/// in a single left-to-right pass (never re-scanning replaced paths).
 fn substitute_repo_vars(raw: &str, repos: &[RepoConfig]) -> String {
-    let mut out = raw.to_owned();
-    while let Some(start) = out.find("${repository:") {
-        let rest = &out[start + "${repository:".len()..];
-        let Some(end_rel) = rest.find('}') else {
-            break;
+    const PREFIX: &str = "${repository:";
+    if !raw.contains(PREFIX) {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + PREFIX.len()..];
+        let Some(end_rel) = after_prefix.find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
         };
-        let repo_name = &rest[..end_rel];
-        let Some(repo) = repos
+        let repo_name = &after_prefix[..end_rel];
+        if let Some(repo) = repos
             .iter()
             .find(|r| r.name == repo_name || r.aliases.iter().any(|a| a == repo_name))
-        else {
-            break;
-        };
-        let replacement = repo.location.to_string_lossy().into_owned();
-        out.replace_range(
-            start..start + "${repository:".len() + end_rel + 1,
-            &replacement,
-        );
+        {
+            out.push_str(&repo.location.to_string_lossy());
+        } else {
+            out.push_str(&rest[start..start + PREFIX.len() + end_rel + 1]);
+        }
+        rest = &after_prefix[end_rel + 1..];
     }
+    out.push_str(rest);
     out
 }
 

@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 
 use crate::StoreError;
 
-use super::parse::{ENV_BLACKLIST, grab_file, parse_shell_file, read_lossy, walk_config_files};
+use super::parse::{ENV_BLACKLIST, grab_file, read_lossy, walk_config_files};
+use super::shell::parse_shell_file;
 use super::{
     DEFAULT_USE_ORDER, INCREMENTALS, LoadOptions, ProfileNode, RepoConfig, RepoProfileRules,
     join_under,
 };
 
 const MAX_PROFILE_NODES: usize = 1024;
+const MAX_PROFILE_DEPTH: usize = 128;
 
 pub(super) fn load_profiles(
     opts: &LoadOptions,
@@ -78,77 +80,115 @@ fn repo_has_portage1_dirs(repo: &RepoConfig) -> bool {
 }
 
 fn visit_profile(
-    dir: &Path,
+    root_dir: &Path,
     repos: &[RepoConfig],
-    is_user_profile: bool,
+    root_is_user_profile: bool,
     in_stack: &mut BTreeSet<PathBuf>,
     expand_map: &mut BTreeMap<String, String>,
     out: &mut Vec<ProfileNode>,
     warnings: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    if out.len() >= MAX_PROFILE_NODES {
-        warnings.push(format!(
-            "profile node limit ({MAX_PROFILE_NODES}) reached at {}",
-            dir.display()
-        ));
-        return Ok(());
-    }
-    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    // Per PMS §5.2.1 & Portage `LocationsManager._addProfile`, skip only active
-    // ancestor cycles (`in_stack`); diamond parents MUST re-apply in DFS order.
-    if !in_stack.insert(canon.clone()) {
-        warnings.push(format!(
-            "profile parent cycle ignored at {}",
-            canon.display()
-        ));
-        return Ok(());
+    enum Frame {
+        Enter(PathBuf, bool),
+        Exit(PathBuf, bool),
     }
 
-    let owning_repo = (!is_user_profile)
-        .then(|| find_owning_repo(&canon, repos))
-        .flatten();
-    let allow_parent_colon = is_user_profile
-        || owning_repo.is_none_or(|r| {
-            r.profile_formats.is_empty() || r.profile_formats.iter().any(|f| f == "portage-2")
-        });
-    let parent_file = canon.join("parent");
-    if parent_file.is_file() {
-        let parents = grab_file(&parent_file, false)?;
-        if parents.is_empty() {
-            in_stack.remove(&canon);
-            return Err(StoreError::Parse {
-                what: parent_file.display().to_string(),
-                line: None,
-                reason: "profile parent file is empty".to_owned(),
-            });
-        }
-        for raw in parents {
-            let parent_path =
-                resolve_parent_path(&canon, &raw, owning_repo, repos, allow_parent_colon);
-            match parent_path {
-                Some(p) if p.is_dir() => {
-                    visit_profile(&p, repos, false, in_stack, expand_map, out, warnings)?;
+    let mut stack = vec![Frame::Enter(root_dir.to_path_buf(), root_is_user_profile)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Exit(canon, is_user_profile) => {
+                in_stack.remove(&canon);
+                if out.len() >= MAX_PROFILE_NODES {
+                    warnings.push(format!(
+                        "profile node limit ({MAX_PROFILE_NODES}) reached at {}",
+                        canon.display()
+                    ));
+                    continue;
                 }
-                _ => {
-                    in_stack.remove(&canon);
-                    return Err(StoreError::Parse {
-                        what: parent_file.display().to_string(),
-                        line: None,
-                        reason: format!("profile parent not found: {raw:?}"),
+                out.push(read_profile_node(
+                    &canon,
+                    repos,
+                    is_user_profile,
+                    expand_map,
+                    warnings,
+                )?);
+            }
+            Frame::Enter(dir, is_user_profile) => {
+                if out.len() >= MAX_PROFILE_NODES {
+                    warnings.push(format!(
+                        "profile node limit ({MAX_PROFILE_NODES}) reached at {}",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                if in_stack.len() >= MAX_PROFILE_DEPTH {
+                    warnings.push(format!(
+                        "profile parent depth limit ({MAX_PROFILE_DEPTH}) reached at {}",
+                        dir.display()
+                    ));
+                    continue;
+                }
+                let canon = fs::canonicalize(&dir).unwrap_or(dir);
+                // Per PMS §5.2.1 & Portage `LocationsManager._addProfile`, skip
+                // only active ancestor cycles (`in_stack`); diamond parents MUST
+                // re-apply in DFS order.
+                if !in_stack.insert(canon.clone()) {
+                    warnings.push(format!(
+                        "profile parent cycle ignored at {}",
+                        canon.display()
+                    ));
+                    continue;
+                }
+
+                let owning_repo = (!is_user_profile)
+                    .then(|| find_owning_repo(&canon, repos))
+                    .flatten();
+                let allow_parent_colon = is_user_profile
+                    || owning_repo.is_none_or(|r| {
+                        r.profile_formats.is_empty()
+                            || r.profile_formats.iter().any(|f| f == "portage-2")
                     });
+                let parent_file = canon.join("parent");
+                let mut resolved_parents = Vec::new();
+                if parent_file.is_file() {
+                    let parents = grab_file(&parent_file, false)?;
+                    if parents.is_empty() {
+                        in_stack.clear();
+                        return Err(StoreError::Parse {
+                            what: parent_file.display().to_string(),
+                            line: None,
+                            reason: "profile parent file is empty".to_owned(),
+                        });
+                    }
+                    for raw in parents {
+                        let parent_path = resolve_parent_path(
+                            &canon,
+                            &raw,
+                            owning_repo,
+                            repos,
+                            allow_parent_colon,
+                        );
+                        match parent_path {
+                            Some(p) if p.is_dir() => resolved_parents.push(p),
+                            _ => {
+                                in_stack.clear();
+                                return Err(StoreError::Parse {
+                                    what: parent_file.display().to_string(),
+                                    line: None,
+                                    reason: format!("profile parent not found: {raw:?}"),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                stack.push(Frame::Exit(canon, is_user_profile));
+                for p in resolved_parents.into_iter().rev() {
+                    stack.push(Frame::Enter(p, false));
                 }
             }
         }
     }
-
-    in_stack.remove(&canon);
-    out.push(read_profile_node(
-        &canon,
-        repos,
-        is_user_profile,
-        expand_map,
-        warnings,
-    )?);
     Ok(())
 }
 
@@ -243,8 +283,9 @@ fn read_profile_node(
     } else {
         Vec::new()
     };
+    let mut total_bytes = 0usize;
     for file in md_files {
-        let parsed = parse_shell_file(&file, expand_map)?;
+        let parsed = parse_shell_file(&file, expand_map, &mut total_bytes)?;
         for (k, v) in parsed {
             expand_map.insert(k.clone(), v.clone());
             make_defaults.insert(k, v);
@@ -375,8 +416,9 @@ pub(super) fn load_repo_profile_rules(
     } else {
         Vec::new()
     };
+    let mut total_bytes = 0usize;
     for file in md_files {
-        let parsed = parse_shell_file(&file, &scope)?;
+        let parsed = parse_shell_file(&file, &scope, &mut total_bytes)?;
         for (k, v) in parsed {
             scope.insert(k.clone(), v.clone());
             if !profile_only_vars.contains(&k)
