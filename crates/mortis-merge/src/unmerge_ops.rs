@@ -83,6 +83,19 @@ impl ForeignVdbOwners {
             let norm = normalize_rel_path(entry.path());
             if matches!(entry, ContentsEntry::Dir { .. }) {
                 has_old_dirs = true;
+                // A `dir` CONTENTS entry backed by a live symlink on disk may
+                // be owned as a `sym` entry by another installed package (e.g.
+                // `baselayout`), so include it in non-dir owner pre-filtering.
+                if resolve_in_root_rel(root, &norm, false)
+                    .ok()
+                    .and_then(|p| fs::symlink_metadata(p).ok())
+                    .is_some_and(|m| m.file_type().is_symlink())
+                {
+                    if let Some(base) = Path::new(&norm).file_name() {
+                        old_file_basenames.insert(base.to_os_string());
+                    }
+                    old_file_paths.insert(norm);
+                }
             } else {
                 if matches!(entry, ContentsEntry::Sym { .. }) {
                     // Symlinks to directories need foreign directory ownership checks.
@@ -134,9 +147,16 @@ impl ForeignVdbOwners {
                     let line = raw.trim_end_matches('\r');
                     if let Some(dir_path) = line.strip_prefix("dir ") {
                         if has_old_dirs && !dir_path.is_empty() {
-                            foreign_dirs.insert(normalize_rel_path(dir_path));
+                            let norm = normalize_rel_path(dir_path);
+                            insert_ancestors(&mut foreign_dirs, &norm);
+                            foreign_dirs.insert(norm);
                         }
                     } else if let Some(rel) = parse_non_dir_contents_path(line) {
+                        if has_old_dirs {
+                            // Match Portage `dblink.getcontents()`: every entry
+                            // implicitly owns its ancestor directories.
+                            insert_ancestors(&mut foreign_dirs, &rel);
+                        }
                         let base_hit = Path::new(&rel)
                             .file_name()
                             .is_some_and(|b| old_file_basenames.contains(b));
@@ -233,19 +253,25 @@ pub(crate) fn unmerge_contents_diff_with_owners(
 ) -> Result<UnmergeReport, MergeError> {
     let root_norm = normalize_lexical(&config.root);
     let eroot_norm = normalize_lexical(&config.eroot);
-    let keep_paths: HashSet<String> = keep_contents
+    let mut keep_paths: HashSet<String> = HashSet::new();
+    let mut keep_dirs: HashSet<String> = HashSet::new();
+    for entry in keep_contents {
+        let norm = normalize_rel_path(entry.path());
+        insert_ancestors(&mut keep_dirs, &norm);
+        if matches!(entry, ContentsEntry::Dir { .. }) {
+            keep_dirs.insert(norm.clone());
+        }
+        keep_paths.insert(norm);
+    }
+    keep_paths.extend(keep_dirs.iter().cloned());
+    let keep_keys: HashSet<ParentKey> = keep_paths
         .iter()
-        .map(|e| normalize_rel_path(e.path()))
+        .filter_map(|p| parent_key_in_root(&root_norm, p))
         .collect();
-    let keep_keys: HashSet<ParentKey> = keep_contents
+    let keep_dir_inodes: HashSet<(u64, u64)> = keep_dirs
         .iter()
-        .filter_map(|e| parent_key_in_root(&root_norm, e.path()))
-        .collect();
-    let keep_dir_inodes: HashSet<(u64, u64)> = keep_contents
-        .iter()
-        .filter(|e| matches!(e, ContentsEntry::Dir { .. }))
-        .filter_map(|e| {
-            let resolved = resolve_in_root_rel(&root_norm, e.path(), true).ok()?;
+        .filter_map(|d| {
+            let resolved = resolve_in_root_rel(&root_norm, d, true).ok()?;
             fs::symlink_metadata(&resolved)
                 .ok()
                 .filter(|m| m.file_type().is_dir())
@@ -271,18 +297,23 @@ pub(crate) fn unmerge_contents_diff_with_owners(
     let mut deferred_dir_symlinks: Vec<(&ContentsEntry, String, PathBuf)> = Vec::new();
 
     for entry in old_contents {
-        if let ContentsEntry::Dir { path } = entry {
-            dirs.push(normalize_rel_path(path));
+        let norm_rel = normalize_rel_path(entry.path());
+        let is_dir_entry = matches!(entry, ContentsEntry::Dir { .. });
+        if is_dir_entry && is_eprefix_or_ancestor(&norm_rel, &eprefix) {
             continue;
         }
-        let norm_rel = normalize_rel_path(entry.path());
         let live = resolve_in_root_rel(&root_norm, &norm_rel, false)?;
-        if live == root_norm {
+        if live == root_norm || live == eroot_norm {
             continue;
         }
         let meta = match fs::symlink_metadata(&live) {
-            Ok(m) if !m.file_type().is_dir() => m,
-            Ok(_) => continue,
+            Ok(m) if is_dir_entry && m.file_type().is_dir() => {
+                dirs.push(norm_rel);
+                continue;
+            }
+            Ok(m) if is_dir_entry && !m.file_type().is_symlink() => continue,
+            Ok(m) if !is_dir_entry && m.file_type().is_dir() => continue,
+            Ok(m) => m,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 continue;
             }
@@ -292,10 +323,16 @@ pub(crate) fn unmerge_contents_diff_with_owners(
         // Honor `UNINSTALL_IGNORE` (default `/lib/modules/*`, `vartree.py:2990-3002`)
         // and unconditionally protect `/lib`, `/usr/lib`, `/usr/local/lib` symlinks
         // (bug #423127, `vartree.py:2996`).
+        let logical_live = join_logical_in_root(&root_norm, &norm_rel);
         let eroot_rel = strip_root_rel(&eroot_norm, &live);
-        if matches_uninstall_ignore(&config.features.uninstall_ignore, &eroot_rel, &norm_rel)
-            || (meta.file_type().is_symlink()
-                && matches!(eroot_rel.as_str(), "/lib" | "/usr/lib" | "/usr/local/lib"))
+        let logical_eroot_rel = strip_root_rel(&eroot_norm, &logical_live);
+        if matches_uninstall_ignore(
+            &config.features.uninstall_ignore,
+            &eroot_rel,
+            &logical_eroot_rel,
+            &norm_rel,
+        ) || (meta.file_type().is_symlink()
+            && is_protected_libdir_symlink(&eroot_rel, &logical_eroot_rel))
         {
             report.preserved_files.push(live);
             continue;
@@ -314,18 +351,19 @@ pub(crate) fn unmerge_contents_diff_with_owners(
             continue;
         }
 
-        let is_dir_symlink = meta.file_type().is_symlink()
-            && resolve_in_root_path(&root_norm, &live, true)
-                .ok()
-                .and_then(|resolved| fs::symlink_metadata(&resolved).ok())
-                .is_some_and(|rm| rm.file_type().is_dir());
-
-        // Defer directory symlinks until after file removal and bottom-up `rmdir`
-        // (bug #326685, `vartree.py:3090-3135, 3240-3325`): check VDB ownership of
-        // the symlink path itself `(parent_inode, basename)` (NEVER target dir
-        // inode or target non-emptiness), preserving only when another surviving
-        // package owns the symlink path itself.
-        if is_dir_symlink {
+        // Route `ContentsEntry::Dir` backed by a live symlink (`vartree.py:3077`:
+        // `file_type == "dir" and islink`) and `ContentsEntry::Sym` pointing to a
+        // directory through `deferred_dir_symlinks` (bug #326685, `vartree.py:3090-3135,
+        // 3240-3325`): check VDB ownership of the symlink path itself `(parent_inode,
+        // basename)` (NEVER target dir inode or target non-emptiness), preserving only
+        // when another surviving package owns the symlink path itself.
+        let defer_symlink = is_dir_entry
+            || (meta.file_type().is_symlink()
+                && resolve_in_root_path(&root_norm, &live, true)
+                    .ok()
+                    .and_then(|resolved| fs::symlink_metadata(&resolved).ok())
+                    .is_some_and(|rm| rm.file_type().is_dir()));
+        if defer_symlink {
             if foreign_owners.is_some_and(|fo| fo.owns_dir(&norm_rel, key.as_ref(), None)) {
                 report.preserved_files.push(live);
             } else {
@@ -334,7 +372,6 @@ pub(crate) fn unmerge_contents_diff_with_owners(
             continue;
         }
 
-        let logical_live = join_logical_in_root(&root_norm, &norm_rel);
         let force_orphan_unlink =
             config.features.unmerge_orphans && !is_protected(protect, &logical_live);
         if !force_orphan_unlink && !entry_matches_live_object(entry, &live, &meta)? {
@@ -391,12 +428,12 @@ pub(crate) fn unmerge_contents_diff_with_owners(
                     fo.owns_file(&norm_rel, key.as_ref())
                         || fo.owns_dir(&norm_rel, key.as_ref(), None)
                 });
-            let logical_live = join_logical_in_root(&root_norm, &norm_rel);
-            let force_orphan_unlink =
-                config.features.unmerge_orphans && !is_protected(protect, &logical_live);
-            if sym_path_owned
-                || (!force_orphan_unlink && !entry_matches_live_object(entry, &live, &meta)?)
-            {
+            // Match Portage `vartree.py:3055, 3066`: `unmerge-orphans` never bypasses
+            // `!mtime` on directory symlinks (`ContentsEntry::Sym`), while `dir`-typed
+            // symlinks (`ContentsEntry::Dir`) carry no mtime/target metadata to verify.
+            let integrity_ok = matches!(entry, ContentsEntry::Dir { .. })
+                || entry_matches_live_object(entry, &live, &meta)?;
+            if sym_path_owned || !integrity_ok {
                 report.preserved_files.push(live);
                 continue;
             }
@@ -480,8 +517,15 @@ fn prune_empty_dirs_bottom_up(
             continue;
         }
         let live = resolve_in_root_rel(root_norm, dir_path, false)?;
+        let logical_live = join_logical_in_root(root_norm, dir_path);
         let eroot_rel = strip_root_rel(eroot_norm, &live);
-        if matches_uninstall_ignore(&config.features.uninstall_ignore, &eroot_rel, dir_path) {
+        let logical_eroot_rel = strip_root_rel(eroot_norm, &logical_live);
+        if matches_uninstall_ignore(
+            &config.features.uninstall_ignore,
+            &eroot_rel,
+            &logical_eroot_rel,
+            dir_path,
+        ) {
             continue;
         }
         let key = parent_key_confined(&live);
@@ -513,10 +557,37 @@ fn prune_empty_dirs_bottom_up(
     Ok(())
 }
 
-fn matches_uninstall_ignore(patterns: &[String], eroot_rel: &str, norm_rel: &str) -> bool {
+fn insert_ancestors(set: &mut HashSet<String>, norm_rel: &str) {
+    let mut cur = Path::new(norm_rel).parent();
+    while let Some(p) = cur {
+        let s = p.to_string_lossy();
+        if s.is_empty() || s == "/" {
+            break;
+        }
+        if !set.insert(s.into_owned()) {
+            break;
+        }
+        cur = p.parent();
+    }
+}
+
+fn is_protected_libdir_symlink(eroot_rel: &str, logical_eroot_rel: &str) -> bool {
+    matches!(eroot_rel, "/lib" | "/usr/lib" | "/usr/local/lib")
+        || matches!(logical_eroot_rel, "/lib" | "/usr/lib" | "/usr/local/lib")
+}
+
+fn matches_uninstall_ignore(
+    patterns: &[String],
+    eroot_rel: &str,
+    logical_eroot_rel: &str,
+    norm_rel: &str,
+) -> bool {
     patterns.iter().any(|raw| {
         let pat = raw.trim();
-        !pat.is_empty() && (glob_matches(pat, eroot_rel) || glob_matches(pat, norm_rel))
+        !pat.is_empty()
+            && (glob_matches(pat, eroot_rel)
+                || glob_matches(pat, logical_eroot_rel)
+                || glob_matches(pat, norm_rel))
     })
 }
 

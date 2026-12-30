@@ -354,6 +354,211 @@ fn merge1_config_protect_symlinked_etc_subdir_merge_unmerge_collision_and_root_j
         b"user-edited\n",
         "unmerge-orphans must NEVER delete protected config behind symlinked /etc subdir"
     );
+    // Foreign co-owner `nginx-auto-1.0` still owns `/etc/nginx`, whereas unowned
+    // `/etc/abs` symlink is unlinked while `persist/abs/app.conf` survives.
+    assert!(
+        fs::symlink_metadata(fx.cfg.root.join("etc/nginx"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "foreign-owned /etc/nginx dir symlink must survive upgrade"
+    );
+    assert!(
+        fs::symlink_metadata(fx.cfg.root.join("etc/abs")).is_err(),
+        "unowned /etc/abs dir symlink must be unlinked on upgrade"
+    );
+    assert_eq!(
+        fs::read(fx.cfg.root.join("persist/abs/app.conf")).unwrap(),
+        b"abs-edited\n"
+    );
+}
+
+#[test]
+fn merge1_standalone_unmerge_unlinks_unowned_dir_symlink_and_preserves_protected_configs() {
+    let mut fx = Fx::new("merge1-unmerge-solo");
+    fx.cfg.config_protect = vec!["/etc".into()];
+
+    // Pre-existing relative `/etc/nginx -> ../persist/nginx` and ROOT-confined
+    // absolute `/etc/sub/abs -> /persist/abs` symlinks to real directories.
+    fs::create_dir_all(fx.cfg.root.join("etc/sub")).unwrap();
+    fs::create_dir_all(fx.cfg.root.join("persist/nginx")).unwrap();
+    fs::create_dir_all(fx.cfg.root.join("persist/abs")).unwrap();
+    symlink("../persist/nginx", fx.cfg.root.join("etc/nginx")).unwrap();
+    symlink("/persist/abs", fx.cfg.root.join("etc/sub/abs")).unwrap();
+
+    // Install v1, edit config, upgrade to v2 (creating `._cfg0000_nginx.conf`),
+    // then standalone-unmerge with NO surviving owner of `/etc/nginx` or `/etc/sub/abs`.
+    fx.merge("www-servers/nginx-demo-1.0", "0", |img| {
+        put(img, "/etc/nginx/nginx.conf", 0o644, b"v1-default\n");
+        put(img, "/etc/sub/abs/app.conf", 0o644, b"abs-v1\n");
+    })
+    .unwrap();
+    put(
+        &fx.cfg.root,
+        "/persist/nginx/nginx.conf",
+        0o644,
+        b"admin-edited\n",
+    );
+    fx.merge("www-servers/nginx-demo-2.0", "0", |img| {
+        put(img, "/etc/nginx/nginx.conf", 0o644, b"v2-default\n");
+        put(img, "/etc/sub/abs/app.conf", 0o644, b"abs-v2\n");
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read(fx.cfg.root.join("persist/nginx/._cfg0000_nginx.conf")).unwrap(),
+        b"v2-default\n"
+    );
+    assert!(
+        fs::symlink_metadata(fx.cfg.root.join("etc/nginx"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "keep_contents ownership on upgrade must preserve /etc/nginx dir symlink"
+    );
+
+    MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
+        .unmerge("www-servers/nginx-demo-2.0", "test")
+        .unwrap();
+
+    // Matches Portage 3.0.83 (`vartree.py:3077` -> `_unmerge_protected_symlinks`):
+    // unowned `dir`-typed symlinks are unlinked and empty parent `/etc/sub` is pruned,
+    // while `persist/nginx/{nginx.conf,._cfg0000_nginx.conf}` survive intact.
+    assert!(
+        fs::symlink_metadata(fx.cfg.root.join("etc/nginx")).is_err(),
+        "unowned /etc/nginx dir symlink must be unlinked on standalone unmerge"
+    );
+    assert!(
+        fs::symlink_metadata(fx.cfg.root.join("etc/sub/abs")).is_err(),
+        "unowned ROOT-confined absolute /etc/sub/abs dir symlink must be unlinked"
+    );
+    assert!(
+        !fx.cfg.root.join("etc/sub").exists(),
+        "empty parent dir /etc/sub must be pruned after unlinking dir symlink"
+    );
+    assert_eq!(
+        fs::read(fx.cfg.root.join("persist/nginx/nginx.conf")).unwrap(),
+        b"admin-edited\n"
+    );
+    assert_eq!(
+        fs::read(fx.cfg.root.join("persist/nginx/._cfg0000_nginx.conf")).unwrap(),
+        b"v2-default\n"
+    );
+    assert!(!fx.cfg.root.join("persist/abs/app.conf").exists());
+    assert!(fx.cfg.root.join("persist/abs").is_dir());
+}
+
+#[test]
+fn merge1_dir_symlink_unmerge_honors_foreign_owners_uninstall_ignore_and_libdir_protection() {
+    let mut fx = Fx::new("merge1-dirsym-prot");
+    fx.cfg.config_protect = vec!["/etc".into()];
+    // Custom `UNINSTALL_IGNORE` protects `/etc/ignored` (and tests that target-path
+    // `/persist/*` does NOT spuriously protect `/etc/targetonly`), while omitting
+    // `/lib`, `/usr/lib`, `/usr/local/lib` to prove hardcoded Portage protection!
+    fx.cfg.features.uninstall_ignore = vec!["/etc/ignored".into(), "/persist/*".into()];
+
+    for d in [
+        "etc",
+        "usr/lib64",
+        "usr/local/lib64",
+        "persist/foreign_dir",
+        "persist/foreign_implicit",
+        "persist/foreign_sym",
+        "persist/ignored",
+        "persist/targetonly",
+    ] {
+        fs::create_dir_all(fx.cfg.root.join(d)).unwrap();
+    }
+    symlink("../persist/foreign_dir", fx.cfg.root.join("etc/fdir")).unwrap();
+    symlink(
+        "../persist/foreign_implicit",
+        fx.cfg.root.join("etc/fimplicit"),
+    )
+    .unwrap();
+    symlink("../persist/foreign_sym", fx.cfg.root.join("etc/fsym")).unwrap();
+    symlink("../persist/ignored", fx.cfg.root.join("etc/ignored")).unwrap();
+    symlink("../persist/targetonly", fx.cfg.root.join("etc/targetonly")).unwrap();
+    symlink("usr/lib64", fx.cfg.root.join("lib")).unwrap();
+    symlink("lib64", fx.cfg.root.join("usr/lib")).unwrap();
+    symlink("lib64", fx.cfg.root.join("usr/local/lib")).unwrap();
+
+    // Surviving foreign owners:
+    // 1. Explicit `dir /etc/fdir` + file via `/etc/fdir/other.conf`.
+    fx.merge("app-misc/coowner-dir-1.0", "0", |img| {
+        put(img, "/etc/fdir/other.conf", 0o644, b"coowner\n");
+    })
+    .unwrap();
+    // 2. Implicit parent dir ONLY (`obj /etc/fimplicit/only.conf`, no `dir /etc/fimplicit` line).
+    fx.merge("app-misc/coowner-implicit-1.0", "0", |img| {
+        put(img, "/etc/fimplicit/only.conf", 0o644, b"implicit\n");
+    })
+    .unwrap();
+    let implicit_contents = fx
+        .cfg
+        .vdb_dir
+        .join("app-misc/coowner-implicit-1.0/CONTENTS");
+    let stripped: String = fs::read_to_string(&implicit_contents)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("dir "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&implicit_contents, stripped).unwrap();
+    // 3. Surviving `sym /etc/fsym -> ../persist/foreign_sym` (like `baselayout`).
+    fx.merge("sys-apps/layout-sym-1.0", "0", |img| {
+        fs::create_dir_all(img.join("etc")).unwrap();
+        symlink("../persist/foreign_sym", img.join("etc/fsym")).unwrap();
+    })
+    .unwrap();
+    // 4. Foreign package owning ONLY `/persist/targetonly/other.conf` (NOT via `/etc/targetonly`).
+    fx.merge("app-misc/target-only-1.0", "0", |img| {
+        put(img, "/persist/targetonly/other.conf", 0o644, b"target\n");
+    })
+    .unwrap();
+
+    // Target package installs files through every symlinked directory above.
+    fx.merge("www-servers/nginx-multi-1.0", "0", |img| {
+        put(img, "/etc/fdir/a.conf", 0o644, b"a\n");
+        put(img, "/etc/fimplicit/a.conf", 0o644, b"a\n");
+        put(img, "/etc/fsym/a.conf", 0o644, b"a\n");
+        put(img, "/etc/ignored/a.conf", 0o644, b"a\n");
+        put(img, "/etc/targetonly/a.conf", 0o644, b"a\n");
+        put(img, "/lib/a.dat", 0o644, b"a\n");
+        put(img, "/usr/lib/b.dat", 0o644, b"b\n");
+        put(img, "/usr/local/lib/c.dat", 0o644, b"c\n");
+    })
+    .unwrap();
+
+    MergeEngine::new(&fx.cfg, &NoopLifecycleHook)
+        .unmerge("www-servers/nginx-multi-1.0", "test")
+        .unwrap();
+
+    for must_keep in [
+        "etc/fdir",
+        "etc/fimplicit",
+        "etc/fsym",
+        "etc/ignored",
+        "lib",
+        "usr/lib",
+        "usr/local/lib",
+    ] {
+        assert!(
+            fs::symlink_metadata(fx.cfg.root.join(must_keep))
+                .unwrap_or_else(|e| panic!("expected protected symlink {must_keep}: {e}"))
+                .file_type()
+                .is_symlink(),
+            "protected directory symlink {must_keep} must survive unmerge"
+        );
+    }
+    // Foreign ownership of `/persist/targetonly` (not `/etc/targetonly`) and
+    // `UNINSTALL_IGNORE=/persist/*` MUST NOT prevent unlinking unowned `/etc/targetonly`.
+    assert!(
+        fs::symlink_metadata(fx.cfg.root.join("etc/targetonly")).is_err(),
+        "unowned /etc/targetonly symlink must be unlinked even when target dir is foreign-owned"
+    );
+    assert_eq!(
+        fs::read(fx.cfg.root.join("persist/targetonly/other.conf")).unwrap(),
+        b"target\n"
+    );
 }
 
 // ---------------------------------------------------------------------------

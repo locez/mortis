@@ -293,7 +293,11 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
     ];
     let preserve_paths = vec![PathBuf::from("/usr/lib64/libold.so.1")];
 
-    let cfg = test_config(&root);
+    let mut cfg = test_config(&root);
+    // Gentoo merged-usr profiles protect `/lib64` via `UNINSTALL_IGNORE`
+    // (`profiles/features/merged-usr/make.defaults`); Portage itself hardcodes
+    // only `/lib`, `/usr/lib`, and `/usr/local/lib` (`vartree.py:2996`).
+    cfg.features.uninstall_ignore.push("/lib64".into());
     let rep = unmerge_contents_diff(
         &cfg,
         &old_contents,
@@ -305,13 +309,13 @@ fn unmerge_diff_honors_merged_usr_keep_preserve_paths_and_bottom_up_rmdir() {
 
     // Merged-usr kept file must NOT be deleted!
     assert!(root.join("usr/lib64/libshared.so.2").exists());
-    // Preserved shared library must NOT be deleted and must be reported!
+    // Preserved shared library & UNINSTALL_IGNORE `/lib64` symlink must NOT be deleted!
     assert!(root.join("usr/lib64/libold.so.1").exists());
     assert_eq!(
         rep.preserved_files,
-        vec![root.join("usr/lib64/libold.so.1")]
+        vec![root.join("lib64"), root.join("usr/lib64/libold.so.1")]
     );
-    // /lib64 symlink must NEVER be removed even though old_contents had `dir /lib64`!
+    // /lib64 symlink must NEVER be removed when protected by merged-usr UNINSTALL_IGNORE!
     assert!(
         fs::symlink_metadata(root.join("lib64"))
             .unwrap()
