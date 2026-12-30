@@ -262,12 +262,22 @@ fn elf_parser_handles_overflow_offsets_riscv_f_and_300mib_sparse_binary() {
         assert_eq!(scan_elf_file(&p, "/usr/lib64/bad.so").unwrap(), None);
     }
 
-    // 2. RISC-V lp64f / ilp32f (with and without EF_RISCV_RVC bit 0x0001).
+    // 2. RISC-V e_flags parity with Portage `multilib_category.py:149-174` (`MERGE-13`):
+    //    require `EF_RISCV_RVC` (0x0001) and accept only `lp64`/`lp64d`/`ilp32`/`ilp32d`,
+    //    rejecting `lp64f`/`ilp32f` and binaries lacking `EF_RISCV_RVC`.
     for (is_64, flags, want) in [
-        (true, 0x0002, "riscv_lp64f"),
-        (true, 0x0003, "riscv_lp64f"),
-        (false, 0x0002, "riscv_ilp32f"),
-        (false, 0x0003, "riscv_ilp32f"),
+        (true, 0x0001, Some("riscv_lp64")),
+        (true, 0x0005, Some("riscv_lp64d")),
+        (false, 0x0001, Some("riscv_ilp32")),
+        (false, 0x0005, Some("riscv_ilp32d")),
+        (true, 0x0000, None),
+        (true, 0x0002, None),
+        (true, 0x0003, None),
+        (true, 0x0004, None),
+        (false, 0x0000, None),
+        (false, 0x0002, None),
+        (false, 0x0003, None),
+        (false, 0x0004, None),
     ] {
         let p = tmp.0.join(format!("rv-{is_64}-{flags}"));
         fs::write(
@@ -276,7 +286,11 @@ fn elf_parser_handles_overflow_offsets_riscv_f_and_300mib_sparse_binary() {
         )
         .unwrap();
         let entry = scan_elf_file(&p, "/usr/lib/librv.so.1").unwrap().unwrap();
-        assert_eq!(entry.multilib_category.as_deref(), Some(want));
+        assert_eq!(
+            entry.multilib_category.as_deref(),
+            want,
+            "is_64={is_64} flags={flags:#x}"
+        );
     }
 
     // 3. 300 MiB sparse ELF binary scanned via bounded seeks without reading 300 MiB into RAM!

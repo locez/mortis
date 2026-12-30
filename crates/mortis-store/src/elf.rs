@@ -795,15 +795,20 @@ fn compute_multilib_category(ei_class: u8, e_machine: u16, e_flags: u32) -> Opti
             _ if ei_class == ELFCLASS64 => "n64",
             _ => return None,
         },
-        "riscv" => match (ei_class, e_flags & 0x0006) {
-            (ELFCLASS64, 0x0000) => "lp64",
-            (ELFCLASS64, 0x0002) => "lp64f",
-            (ELFCLASS64, 0x0004) => "lp64d",
-            (ELFCLASS32, 0x0000) => "ilp32",
-            (ELFCLASS32, 0x0002) => "ilp32f",
-            (ELFCLASS32, 0x0004) => "ilp32d",
-            _ => return None,
-        },
+        "riscv" => {
+            // Match Portage `portage/dep/soname/multilib_category.py:149-174`:
+            // require `EF_RISCV_RVC` (0x0001) and accept only soft/double float
+            // ABIs (`lp64`/`lp64d`/`ilp32`/`ilp32d`), rejecting `lp64f`/`ilp32f`.
+            const EF_RISCV_RVC: u32 = 0x0001;
+            const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 0x0004;
+            match (ei_class, e_flags) {
+                (ELFCLASS64, EF_RISCV_RVC) => "lp64",
+                (ELFCLASS64, x) if x == (EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE) => "lp64d",
+                (ELFCLASS32, EF_RISCV_RVC) => "ilp32",
+                (ELFCLASS32, x) if x == (EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE) => "ilp32d",
+                _ => return None,
+            }
+        }
         _ if ei_class == ELFCLASS64 => "64",
         _ if ei_class == ELFCLASS32 && e_machine == 62 => "x32",
         _ if ei_class == ELFCLASS32 => "32",
@@ -841,5 +846,57 @@ mod tests {
         assert_eq!(read_cstr(b"a\0", 2, 16), None);
         let loads = [(0x1000, u64::MAX - 2, 0x100), (0x1000, 0x200, 0x100)];
         assert_eq!(vaddr_to_offset(&loads, 0x1010), Some((0x210, 0xf0)));
+    }
+
+    #[test]
+    fn merge13_riscv_multilib_category_matches_portage_e_flags() {
+        const EM_RISCV: u16 = 243;
+        const EF_RISCV_RVC: u32 = 0x0001;
+        const EF_RISCV_FLOAT_ABI_SINGLE: u32 = 0x0002;
+        const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 0x0004;
+
+        assert_eq!(
+            compute_multilib_category(ELFCLASS64, EM_RISCV, EF_RISCV_RVC).as_deref(),
+            Some("riscv_lp64")
+        );
+        assert_eq!(
+            compute_multilib_category(
+                ELFCLASS64,
+                EM_RISCV,
+                EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE
+            )
+            .as_deref(),
+            Some("riscv_lp64d")
+        );
+        assert_eq!(
+            compute_multilib_category(ELFCLASS32, EM_RISCV, EF_RISCV_RVC).as_deref(),
+            Some("riscv_ilp32")
+        );
+        assert_eq!(
+            compute_multilib_category(
+                ELFCLASS32,
+                EM_RISCV,
+                EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE
+            )
+            .as_deref(),
+            Some("riscv_ilp32d")
+        );
+
+        // Missing EF_RISCV_RVC or single-float ABI (lp64f/ilp32f) MUST return None.
+        for ei_class in [ELFCLASS64, ELFCLASS32] {
+            for flags in [
+                0,
+                EF_RISCV_FLOAT_ABI_SINGLE,
+                EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_SINGLE,
+                EF_RISCV_FLOAT_ABI_DOUBLE,
+                EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_SINGLE | EF_RISCV_FLOAT_ABI_DOUBLE,
+            ] {
+                assert_eq!(
+                    compute_multilib_category(ei_class, EM_RISCV, flags),
+                    None,
+                    "ei_class={ei_class} flags={flags:#x} must return None"
+                );
+            }
+        }
     }
 }

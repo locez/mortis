@@ -21,10 +21,16 @@ use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 use serde_json::{Map, Value};
 
+use crate::MergeError;
+use crate::root_path::resolve_state_path_in_root;
+use crate::safe_fs::read_regular_file_capped;
 use crate::sys_unix::{fsync_dir, portage_gid, random_u64};
 
 /// Preserved non-resume top-level keys in Portage's `_MTIMEDBKEYS`.
 const PRESERVED_KEYS: [&str; 5] = ["info", "ldpath", "starttime", "updates", "version"];
+
+/// Hard upper bound for `mtimedb` file reads (`SEC-9` OOM DoS guard).
+const MAX_MTIMEDB_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Monotonic suffix so sibling atomic temp files never collide within a process.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -140,7 +146,6 @@ impl ResumeList {
         let raw_mergelist = obj.get("mergelist")?.as_array()?;
         let mut mergelist = Vec::with_capacity(raw_mergelist.len());
         let mut preserved_tuples = Vec::new();
-        let mut saw_expected_root = false;
         for item in raw_mergelist {
             let Some(tuple) = item.as_array() else {
                 continue;
@@ -178,7 +183,6 @@ impl ResumeList {
                 ));
                 continue;
             }
-            saw_expected_root = true;
             if raw_type == "installed" {
                 preserved_tuples.push((
                     mergelist.len(),
@@ -201,7 +205,10 @@ impl ResumeList {
                 action: action.to_owned(),
             });
         }
-        if !saw_expected_root || (mergelist.is_empty() && preserved_tuples.is_empty()) {
+        // Match Portage `_emerge/actions.py:504-511` (`MERGE-12`): preserve
+        // cross-root resume lists even when only host `"/"` BDEPEND entries
+        // (or `allowed_roots` entries) remain.
+        if mergelist.is_empty() && preserved_tuples.is_empty() {
             return None;
         }
 
@@ -407,7 +414,7 @@ impl MtimeDb {
     /// paths in `allowed_roots` (matching Portage `_emerge/actions.py:504`
     /// `pkg_root in trees`).
     pub fn load_for_roots(eroot: &Path, allowed_roots: &[&Path]) -> Result<Self, StoreError> {
-        let path = Self::path_for(eroot);
+        let path = resolve_mtimedb_path(eroot)?;
         let _lock = acquire_best_effort_read_lock(&path)?;
         let extra_roots: Vec<String> = allowed_roots
             .iter()
@@ -419,7 +426,7 @@ impl MtimeDb {
     /// Like [`Self::load`], additionally returning a human-readable warning
     /// when a corrupt `mtimedb` file was recovered with Portage defaults.
     pub fn load_lenient(eroot: &Path) -> Result<(Self, Option<String>), StoreError> {
-        let path = Self::path_for(eroot);
+        let path = resolve_mtimedb_path(eroot)?;
         let _lock = acquire_best_effort_read_lock(&path)?;
         Self::load_lenient_unlocked(eroot, &[])
     }
@@ -428,8 +435,8 @@ impl MtimeDb {
         eroot: &Path,
         allowed_roots: &[String],
     ) -> Result<(Self, Option<String>), StoreError> {
-        let path = Self::path_for(eroot);
-        let bytes = match fs::read(&path) {
+        let path = resolve_mtimedb_path(eroot)?;
+        let bytes = match read_regular_file_capped(&path, MAX_MTIMEDB_BYTES) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Ok((Self::default(), None));
@@ -531,13 +538,14 @@ impl MtimeDb {
     /// format, `0644` permissions, best-effort `portage` group ownership, and
     /// parent-directory `fsync`.
     pub fn save(&self, eroot: &Path) -> Result<(), StoreError> {
-        let path = Self::path_for(eroot);
+        let path = resolve_mtimedb_path(eroot)?;
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
         fs::create_dir_all(parent).map_err(|source| StoreError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
         let _lock = acquire_write_lock(&path)?;
+        let path = resolve_mtimedb_path(eroot)?;
         self.save_unlocked(&path)
     }
 
@@ -565,13 +573,14 @@ impl MtimeDb {
     where
         F: FnOnce(&mut Self) -> R,
     {
-        let path = Self::path_for(eroot);
+        let path = resolve_mtimedb_path(eroot)?;
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
         fs::create_dir_all(parent).map_err(|source| StoreError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
         let _lock = acquire_write_lock(&path)?;
+        let path = resolve_mtimedb_path(eroot)?;
         let extra_roots: Vec<String> = allowed_roots
             .iter()
             .map(|p| Self::normalize_root_str(p))
@@ -808,6 +817,17 @@ impl MtimeDb {
         })?;
         Ok(buf)
     }
+}
+
+fn resolve_mtimedb_path(eroot: &Path) -> Result<PathBuf, StoreError> {
+    resolve_state_path_in_root(eroot, eroot, "var/cache/edb/mtimedb").map_err(|err| match err {
+        MergeError::Io { path, source } => StoreError::Io { path, source },
+        MergeError::Store(s) => s,
+        other => StoreError::Io {
+            path: MtimeDb::path_for(eroot),
+            source: io::Error::new(ErrorKind::PermissionDenied, other.to_string()),
+        },
+    })
 }
 
 fn default_preserved_keys() -> BTreeMap<String, Value> {

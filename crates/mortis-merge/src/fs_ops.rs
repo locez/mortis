@@ -11,18 +11,21 @@ mod attrs;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, Metadata};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use md5::{Digest, Md5};
 
 use crate::protect::{ConfMem, ConfigProtect, ProtectDecision};
 use crate::root_path::{
-    ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, parent_key_in_root,
-    resolve_in_root_path_budget, resolve_in_root_rel, symlink_target_exists,
+    ParentKey, join_logical_in_root, normalize_lexical, normalize_rel_path, parent_key_confined,
+    parent_key_in_root, resolve_in_root_path_budget, resolve_in_root_rel, symlink_target_exists,
+};
+use crate::safe_fs::{
+    is_rename_source_path_trusted, is_staging_dir_trusted_for_rename, open_regular_verified,
 };
 #[cfg(test)]
 use crate::sys_unix::{copy_file_sparse, read_xattrs, set_xattr_entries};
@@ -74,6 +77,7 @@ struct InstallCtx<'a> {
     confmem: &'a mut ConfMem,
     contents_stream: Option<&'a mut ContentsStream>,
     ignore_confmem: bool,
+    staging_trusted: bool,
     rewrite_d_prefixes: Vec<String>,
     old_by_path: HashMap<String, &'a ContentsEntry>,
     old_by_key: HashMap<ParentKey, &'a ContentsEntry>,
@@ -118,9 +122,10 @@ impl<'a> InstallCtx<'a> {
             &Path,
         ) -> Result<i64, MergeError>,
     ) -> Result<(Option<PathBuf>, i64), MergeError> {
+        let logical_dest = join_logical_in_root(&self.root_norm, real_dest);
         let dec = if self.protect.protect.is_empty()
             || skip
-            || !crate::protect::is_protected(self.protect, dest)
+            || !crate::protect::is_protected(self.protect, &logical_dest)
         {
             ProtectDecision::Overwrite
         } else {
@@ -238,7 +243,22 @@ pub fn compute_md5(path: &Path) -> Result<String, MergeError> {
 }
 
 fn compute_md5_with_buf(path: &Path, buf: &mut [u8]) -> Result<String, MergeError> {
-    let mut file = File::open(path).map_err(|e| io_err(path, e))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| io_err(path, e))?;
+    if !file
+        .metadata()
+        .map_err(|e| io_err(path, e))?
+        .file_type()
+        .is_file()
+    {
+        return Err(io_err(
+            path,
+            std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"),
+        ));
+    }
     let mut hasher = Md5::new();
     loop {
         let n = file.read(buf).map_err(|e| io_err(path, e))?;
@@ -316,6 +336,7 @@ pub(crate) fn install_image_tree_with_xattrs(
         }
     }
 
+    let staging_trusted = is_staging_dir_trusted_for_rename(image_dir);
     let old = old_contents.unwrap_or(&[]);
     let mut ctx = InstallCtx {
         config,
@@ -324,6 +345,7 @@ pub(crate) fn install_image_tree_with_xattrs(
         confmem,
         contents_stream,
         ignore_confmem: config.features.noconfmem || downgrade,
+        staging_trusted,
         rewrite_d_prefixes,
         old_by_path: old
             .iter()
@@ -378,12 +400,14 @@ pub(crate) fn install_image_tree_with_xattrs(
             }
         } else if ft.is_file() {
             let dest = ctx.ensure_parent_dest(&rel)?;
-            let md5 = compute_md5_with_buf(&src, &mut ctx.copy_buf)?;
+            let mut src_file = open_regular_verified(&src, meta.dev(), meta.ino())?;
+            let md5 = compute_md5_fd(&mut src_file, &src, &mut ctx.copy_buf)?;
             let is_keep = meta.len() == 0
                 && dest
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with(".keep"));
+            let staging_trusted = ctx.staging_trusted;
             let (prot, mtime_sec) = ctx.place_with_protect(
                 &dest,
                 &real_dest,
@@ -392,7 +416,35 @@ pub(crate) fn install_image_tree_with_xattrs(
                 is_keep,
                 &meta,
                 |hl, buf, notices, d| {
-                    install_regular(&src, d, &meta, xattrs, config, hl, buf, notices)
+                    // Match Portage `vartree.py:5845-5859`: when a regular file
+                    // (outside `CONFIG_PROTECT`) is blocked by an existing live
+                    // directory, merge it to `<dest>.backup.0000` with a notice.
+                    let actual_dest =
+                        if fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()) {
+                            let backup = next_backup_path(d);
+                            notices.push(format!(
+                                "Installation of a regular file is blocked by a directory: '{}'; merging as '{}'",
+                                d.display(),
+                                backup.display()
+                            ));
+                            backup
+                        } else {
+                            d.to_path_buf()
+                        };
+                    install_regular(
+                        image_dir,
+                        &mut src_file,
+                        &src,
+                        &actual_dest,
+                        &meta,
+                        &md5,
+                        staging_trusted,
+                        xattrs,
+                        config,
+                        hl,
+                        buf,
+                        notices,
+                    )
                 },
             )?;
             ctx.report.total_size = ctx.report.total_size.saturating_add(meta.len());
@@ -422,9 +474,11 @@ pub(crate) fn install_image_tree_with_xattrs(
         } else if ft.is_char_device() || ft.is_block_device() {
             let dest = ctx.ensure_parent_dest(&rel)?;
             install_device(
+                image_dir,
                 (&src, &meta, xattrs),
                 &dest,
                 config,
+                ctx.staging_trusted,
                 &mut ctx.report.notices,
             )?;
             ctx.record(ContentsEntry::Dev { path: real_dest }, None)?;
@@ -614,8 +668,7 @@ fn ensure_dest_dir(
 
     let cur = join_stack(&stack);
     if created_leaf && let Some((src, meta, xattrs)) = leaf_src {
-        apply_attrs(src, &cur, meta, xattrs, config, notices)?;
-        set_times_nofollow(&cur, meta)?;
+        apply_dir_attrs_nofollow(src, &cur, meta, xattrs, config, notices)?;
     }
     Ok((cur, created_leaf))
 }
@@ -646,9 +699,13 @@ fn next_backup_path(dest: &Path) -> PathBuf {
 
 #[allow(clippy::too_many_arguments)]
 fn install_regular(
+    image_dir: &Path,
+    src_file: &mut File,
     src: &Path,
     dest: &Path,
     meta: &Metadata,
+    expected_md5: &str,
+    staging_trusted: bool,
     extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
     config: &MergeConfig,
     hardlinks: &mut HashMap<(u64, u64), Vec<PathBuf>>,
@@ -657,6 +714,7 @@ fn install_regular(
 ) -> Result<i64, MergeError> {
     let key = (meta.dev(), meta.ino());
     let same_fs = is_same_fs(dest, meta);
+    let rename_trusted = is_rename_source_path_trusted(image_dir, src, meta, staging_trusted);
     let candidates = (meta.nlink() > 1).then(|| hardlinks.get(&key)).flatten();
     let existing_same_inode = candidates.is_some_and(|list| {
         list.iter().any(|p| {
@@ -665,11 +723,12 @@ fn install_regular(
     });
 
     // Fast path: O(1) same-FS atomic `rename(2)` (matching Portage `movefile.py`),
-    // preserving intra-package hardlinks without copying bytes. Falls back cleanly
-    // on `EXDEV` (cross-mount) or read-only source staging dirs (`EACCES`/`EPERM`).
-    if same_fs && (candidates.is_none() || existing_same_inode) {
+    // disabled when running as root on non-root-owned staging dirs (`SEC-4`) so
+    // concurrent `portage` processes cannot substitute symlinks or mutate files
+    // directly into live `ROOT`.
+    if same_fs && rename_trusted && (candidates.is_none() || existing_same_inode) {
         if candidates.is_none() {
-            apply_attrs_inplace(src, meta, extra_xattrs, config, notices)?;
+            apply_attrs_inplace_fd(src_file, src, meta, extra_xattrs, config, notices)?;
         }
         match fs::rename(src, dest) {
             Ok(()) => {
@@ -688,7 +747,7 @@ fn install_regular(
         }
     }
 
-    // Cross-FS (`EXDEV`) or read-only staging fallback: if `dest` already shares
+    // Cross-FS (`EXDEV`) or untrusted-staging fallback: if `dest` already shares
     // `(dev, ino)` with a previously placed candidate (e.g. merged-usr hardlink
     // alias resolving to the same destination), skip `hard_link` + `rename` so
     // POSIX same-inode `rename(2)` no-op never leaks `.mortis-tmp.*` (`M-04`).
@@ -703,8 +762,8 @@ fn install_regular(
     }
 
     // Try linking from any previously placed candidate (supporting multi-mount
-    // hardlink groups), otherwise copy into a `0600` `O_NOFOLLOW` temp file and
-    // atomically rename.
+    // hardlink groups), otherwise copy from verified `O_NOFOLLOW` `src_file`
+    // into a `0600` `O_NOFOLLOW` temp file and atomically rename.
     let linked_tmp = candidates.and_then(|list| {
         list.iter().find_map(|ex| {
             let (tmp, ()) = retry_temp_sibling(dest, "hardlink", |tmp| {
@@ -718,8 +777,18 @@ fn install_regular(
     let (tmp, journal, linked) = if let Some((tmp, journal)) = linked_tmp {
         (tmp, journal, true)
     } else {
-        let (tmp, journal) =
-            copy_to_secure_temp(src, dest, meta, extra_xattrs, config, copy_buf, notices)?;
+        let verify_md5 = (!rename_trusted).then_some(expected_md5);
+        let (tmp, journal) = copy_to_secure_temp_from_fd(
+            src_file,
+            src,
+            dest,
+            meta,
+            extra_xattrs,
+            config,
+            copy_buf,
+            notices,
+            verify_md5,
+        )?;
         (tmp, journal, false)
     };
     fs::rename(&tmp, dest).map_err(|e| io_err(dest, e))?;

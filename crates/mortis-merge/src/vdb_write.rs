@@ -17,6 +17,10 @@ use mortis_store::vdb::{VDB_CONSOLIDATED_FIELDS, read_vdb_consolidated_seed, rea
 
 use crate::MergeError;
 use crate::preserved::remove_dir_all_writable;
+use crate::root_path::resolve_state_path_in_root;
+use crate::safe_fs::read_regular_file_capped;
+
+const MAX_COUNTER_BYTES: u64 = 64 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -266,15 +270,32 @@ impl ContentsStream {
     }
 }
 
-/// Atomically increments `<eroot>/var/cache/edb/counter` (with VDB fallback).
+/// Atomically increments `<eroot>/var/cache/edb/counter` (with VDB fallback),
+/// strictly confining symlink traversal inside `eroot` and rejecting symlink
+/// leaves (`SEC-5`).
 pub fn next_counter(eroot: &Path, vdb_dir: &Path) -> Result<u64, MergeError> {
-    let edb_dir = eroot.join("var/cache/edb");
-    fs::create_dir_all(&edb_dir).map_err(|e| io_err(&edb_dir, e))?;
-    let counter_path = edb_dir.join("counter");
-    let _guard = LockGuard::acquire(&counter_path)?;
+    next_counter_in_root(eroot, eroot, vdb_dir)
+}
 
-    let mut max_seen: Option<u64> = match fs::read_to_string(&counter_path) {
-        Ok(text) => text.trim().parse::<u64>().ok(),
+/// Prefix-aware [`next_counter`] confining `var/cache/edb/counter` strictly
+/// inside `root` (`ROOT`) while targeting `eroot` (`ROOT + EPREFIX`, `SEC-5`).
+pub(crate) fn next_counter_in_root(
+    root: &Path,
+    eroot: &Path,
+    vdb_dir: &Path,
+) -> Result<u64, MergeError> {
+    let counter_path = resolve_state_path_in_root(root, eroot, "var/cache/edb/counter")?;
+    let edb_dir = counter_path.parent().unwrap_or(eroot);
+    fs::create_dir_all(edb_dir).map_err(|e| io_err(edb_dir, e))?;
+    let _guard = LockGuard::acquire(&counter_path)?;
+    // Re-verify under lock that the counter leaf was not swapped to a symlink.
+    let counter_path = resolve_state_path_in_root(root, eroot, "var/cache/edb/counter")?;
+
+    let mut max_seen: Option<u64> = match read_regular_file_capped(&counter_path, MAX_COUNTER_BYTES)
+    {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok()),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(io_err(&counter_path, e)),
     };
@@ -350,7 +371,22 @@ pub fn stage_vdb_dir(
     validate_single_segment(category, "category")?;
     validate_single_segment(pf, "PF")?;
 
+    if fs::symlink_metadata(vdb_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io_err(
+            vdb_dir,
+            std::io::Error::new(ErrorKind::PermissionDenied, "refusing symlink VDB dir"),
+        ));
+    }
     let cat_dir = vdb_dir.join(category);
+    if fs::symlink_metadata(&cat_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io_err(
+            &cat_dir,
+            std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing symlink VDB category dir",
+            ),
+        ));
+    }
     fs::create_dir_all(&cat_dir).map_err(|e| io_err(&cat_dir, e))?;
 
     let staging = cat_dir.join(format!("-MERGING-{pf}"));
@@ -405,6 +441,24 @@ pub(crate) fn commit_vdb_dir_with_notices(
             final_dir.display()
         ))
     })?;
+    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io_err(
+            parent,
+            std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing symlink VDB category dir",
+            ),
+        ));
+    }
+    if fs::symlink_metadata(final_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io_err(
+            final_dir,
+            std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing symlink VDB entry dir",
+            ),
+        ));
+    }
     fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
     fsync_dir_entries(staging_dir)?;
 

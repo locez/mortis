@@ -14,11 +14,13 @@ use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
 
 use crate::MergeError;
-use crate::root_path::{normalize_lexical, resolve_in_root_path, resolve_in_root_rel};
+use crate::root_path::{join_logical_in_root, normalize_lexical, resolve_in_root_path};
+use crate::safe_fs::read_regular_file_capped;
 use crate::vdb_write::ContentsEntry;
 
 /// Lowercase MD5 hex digest of a zero-byte file (used to exempt `.keep*` placeholders).
 const EMPTY_FILE_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const MAX_CONFMEM_BYTES: u64 = 32 * 1024 * 1024;
 static CONFMEM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Resolved `CONFIG_PROTECT` / `CONFIG_PROTECT_MASK` matcher (`ConfigProtect`).
@@ -73,11 +75,11 @@ impl ConfigProtect {
         };
         let protect = resolve_tokens(protect_list)
             .into_iter()
-            .filter_map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
+            .map(|p| join_logical_in_root(&root_norm, &prefix_token(&p)))
             .collect();
         let protect_mask = resolve_tokens(mask_list)
             .into_iter()
-            .filter_map(|p| resolve_protect_token(&root_norm, &prefix_token(&p)))
+            .map(|p| join_logical_in_root(&root_norm, &prefix_token(&p)))
             .collect();
         Self {
             root: root_norm,
@@ -121,19 +123,22 @@ impl ConfMem {
     /// table and the held [`LockGuard`] so callers can perform an atomic
     /// load-modify-store without lost updates.
     pub(crate) fn load_locked(path: &Path) -> Result<(Self, LockGuard), MergeError> {
+        reject_symlink_leaf(path)?;
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
         fs::create_dir_all(parent).map_err(|source| MergeError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
         let guard = LockGuard::acquire_direct(path)?;
+        reject_symlink_leaf(path)?;
         let loaded = Self::load_unlocked(path)?;
         Ok((loaded, guard))
     }
 
     pub(crate) fn load_unlocked(path: &Path) -> Result<Self, MergeError> {
-        let text = match fs::read_to_string(path) {
-            Ok(t) => t,
+        reject_symlink_leaf(path)?;
+        let bytes = match read_regular_file_capped(path, MAX_CONFMEM_BYTES) {
+            Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(source) => {
                 return Err(MergeError::Io {
@@ -142,6 +147,7 @@ impl ConfMem {
                 });
             }
         };
+        let text = String::from_utf8_lossy(&bytes);
         let mut entries = BTreeMap::new();
         for raw in text.lines() {
             let line = raw.trim();
@@ -177,6 +183,7 @@ impl ConfMem {
 
     /// Writes `confmem` atomically while the caller already holds the lock on `path`.
     pub(crate) fn store_unlocked(&self, path: &Path) -> Result<(), MergeError> {
+        reject_symlink_leaf(path)?;
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
         fs::create_dir_all(parent).map_err(|source| MergeError::Io {
             path: parent.to_path_buf(),
@@ -250,11 +257,11 @@ fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, Merge
 }
 
 /// Returns true if `dest` is covered by `CONFIG_PROTECT` and not masked by
-/// `CONFIG_PROTECT_MASK` (exact Portage `ConfigProtect.isprotected` longest-prefix rule,
-/// with `ROOT`-confined symlink resolution).
+/// `CONFIG_PROTECT_MASK` (exact Portage `ConfigProtect.isprotected` lexical
+/// longest-prefix rule, checking directory-ness strictly confined within `ROOT`).
 pub fn is_protected(protect: &ConfigProtect, dest: &Path) -> bool {
     let root_norm = normalize_lexical(&protect.root);
-    let Some(obj_path) = resolve_protect_dest(&root_norm, dest) else {
+    let Some(obj_path) = resolve_protect_lexical(&root_norm, dest) else {
         return false;
     };
     let obj = obj_path.to_string_lossy();
@@ -262,25 +269,25 @@ pub fn is_protected(protect: &ConfigProtect, dest: &Path) -> bool {
     let mut protected = 0usize;
 
     for ppath in &protect.protect {
-        let Some(p_norm) = resolve_protect_rule(&root_norm, ppath) else {
+        let Some(p_norm) = resolve_protect_lexical(&root_norm, ppath) else {
             continue;
         };
         let p_str = p_norm.to_string_lossy();
         if p_str.len() <= masked
             || p_str.len() <= protected
-            || !prefix_matches(&p_norm, &p_str, &obj)
+            || !prefix_matches(&root_norm, &p_norm, &p_str, &obj)
         {
             continue;
         }
         protected = p_str.len();
         for pmpath in &protect.protect_mask {
-            let Some(pm_norm) = resolve_protect_rule(&root_norm, pmpath) else {
+            let Some(pm_norm) = resolve_protect_lexical(&root_norm, pmpath) else {
                 continue;
             };
             let pm_str = pm_norm.to_string_lossy();
             if pm_str.len() >= protected
                 && pm_str.len() > masked
-                && prefix_matches(&pm_norm, &pm_str, &obj)
+                && prefix_matches(&root_norm, &pm_norm, &pm_str, &obj)
             {
                 masked = pm_str.len();
             }
@@ -290,6 +297,12 @@ pub fn is_protected(protect: &ConfigProtect, dest: &Path) -> bool {
 }
 
 /// Computes the Portage 3-way `CONFIG_PROTECT` decision (`vartree.py:5952`).
+///
+/// Evaluates [`is_protected`] on the logical root-prefixed path derived from
+/// `real_dest` (matching Portage `ConfigProtect`'s lexical path matching even
+/// through symlinked subdirectories like `/etc/nginx -> ../persist/nginx`),
+/// while performing all live filesystem inspection and `._cfgNNNN_` allocation
+/// strictly on the `ROOT`-confined physical path `dest`.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_protect(
     protect: &ConfigProtect,
@@ -312,11 +325,14 @@ pub fn decide_protect(
         return Ok(ProtectDecision::Overwrite);
     }
 
-    if !is_protected(protect, dest) {
+    let root_norm = normalize_lexical(&protect.root);
+    let logical_dest = join_logical_in_root(&root_norm, real_dest);
+    if !is_protected(protect, &logical_dest) {
         return Ok(ProtectDecision::Overwrite);
     }
 
-    let (dest_exists, dest_md5, dest_link) = inspect_live_dest(dest)?;
+    let phys_dest = resolve_in_root_path(&root_norm, dest, false)?;
+    let (dest_exists, dest_md5, dest_link) = inspect_live_dest(&phys_dest)?;
 
     let mut move_me = true;
     let mut protected = true;
@@ -379,8 +395,8 @@ pub fn decide_protect(
         Some(link) => Some(ProtectDedup::SymlinkTarget(link)),
         None => Some(ProtectDedup::FileMd5(src_md5)),
     };
-    let target = new_protect_filename_typed(dest, dedup, force)?;
-    if target == normalize_path(dest) {
+    let target = new_protect_filename_typed(&phys_dest, dedup, force)?;
+    if target == normalize_path(&phys_dest) {
         Ok(ProtectDecision::Overwrite)
     } else {
         Ok(ProtectDecision::Protect { dest: target })
@@ -518,7 +534,7 @@ fn inspect_live_dest(dest: &Path) -> Result<(bool, Option<String>, Option<String
     }
 }
 
-fn prefix_matches(prefix_path: &Path, prefix_str: &str, obj: &str) -> bool {
+fn prefix_matches(root_norm: &Path, prefix_path: &Path, prefix_str: &str, obj: &str) -> bool {
     if obj == prefix_str {
         return true;
     }
@@ -528,40 +544,51 @@ fn prefix_matches(prefix_path: &Path, prefix_str: &str, obj: &str) -> bool {
     if !obj.starts_with(prefix_str) || obj.as_bytes().get(prefix_str.len()) != Some(&b'/') {
         return false;
     }
-    // Directory prefixes (or not-yet-created future directories) match children
-    // strictly beneath `prefix/`; existing non-directory file entries require
-    // an exact path match (`ConfigProtect.isprotected`).
-    match fs::symlink_metadata(prefix_path) {
-        Ok(m) => m.file_type().is_dir(),
+    // Directory prefixes (including symlinks resolving strictly inside `root_norm`
+    // to a directory, or not-yet-created future directories) match children
+    // strictly beneath `prefix/`; existing non-directory file entries or dangling
+    // symlinks require an exact path match (`ConfigProtect.isprotected`).
+    is_dir_or_missing_in_root(root_norm, prefix_path)
+}
+
+fn is_dir_or_missing_in_root(root_norm: &Path, prefix_path: &Path) -> bool {
+    let Ok(non_follow) = resolve_in_root_path(root_norm, prefix_path, false) else {
+        return false;
+    };
+    match fs::symlink_metadata(&non_follow) {
+        Ok(m) if m.file_type().is_dir() => true,
+        Ok(m) if m.file_type().is_symlink() => resolve_in_root_path(root_norm, prefix_path, true)
+            .ok()
+            .and_then(|t| fs::symlink_metadata(&t).ok())
+            .is_some_and(|tm| tm.file_type().is_dir()),
+        Ok(_) => false,
         Err(e) if e.kind() == ErrorKind::NotFound => true,
         Err(_) => false,
     }
 }
 
-fn resolve_protect_token(root_norm: &Path, rel: &str) -> Option<PathBuf> {
-    let parent_resolved = resolve_in_root_rel(root_norm, rel, false).ok()?;
-    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink())
-        && let Ok(full) = resolve_in_root_rel(root_norm, rel, true)
-        && fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir())
-    {
-        return Some(full);
+fn resolve_protect_lexical(root_norm: &Path, path: &Path) -> Option<PathBuf> {
+    let norm = normalize_lexical(path);
+    if norm.starts_with(root_norm) {
+        Some(norm)
+    } else if !path.is_absolute() {
+        Some(join_logical_in_root(root_norm, &path.to_string_lossy()))
+    } else {
+        None
     }
-    Some(parent_resolved)
 }
 
-fn resolve_protect_rule(root_norm: &Path, rule_path: &Path) -> Option<PathBuf> {
-    let parent_resolved = resolve_in_root_path(root_norm, rule_path, false).ok()?;
-    if fs::symlink_metadata(&parent_resolved).is_ok_and(|m| m.file_type().is_symlink())
-        && let Ok(full) = resolve_in_root_path(root_norm, rule_path, true)
-        && fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_dir())
-    {
-        return Some(full);
+fn reject_symlink_leaf(path: &Path) -> Result<(), MergeError> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(MergeError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing symlink confmem leaf",
+            ),
+        });
     }
-    Some(parent_resolved)
-}
-
-fn resolve_protect_dest(root_norm: &Path, dest: &Path) -> Option<PathBuf> {
-    resolve_in_root_path(root_norm, dest, false).ok()
+    Ok(())
 }
 
 fn resolve_tokens(tokens: &[String]) -> Vec<String> {

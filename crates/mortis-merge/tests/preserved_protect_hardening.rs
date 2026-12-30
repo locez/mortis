@@ -406,11 +406,14 @@ fn config_protect_longest_prefix_ordering_symlinks_and_future_parents() {
     assert!(!is_protected(&cp, &root.join("etc/env.d/50other")));
     assert!(is_protected(&cp, &root.join("etc/other.conf")));
 
-    // 2. Merged-usr & ROOT-confined absolute symlink resolution:
-    assert!(is_protected(&cp, &root.join("usr/lib/foo.conf")));
+    // 2. Portage `ConfigProtect` lexical matching with `ROOT`-confined dir-ness check
+    //    (`MERGE-1`): logical paths under `/lib` and `/var/run` are protected (their
+    //    symlinks resolve to directories inside `root`), while unrelated paths outside
+    //    the declared prefixes (`/usr/lib`, `/run`) are NOT implicitly protected.
     assert!(is_protected(&cp, &root.join("lib/foo.conf")));
-    assert!(is_protected(&cp, &root.join("run/app.conf")));
+    assert!(!is_protected(&cp, &root.join("usr/lib/foo.conf")));
     assert!(is_protected(&cp, &root.join("var/run/app.conf")));
+    assert!(!is_protected(&cp, &root.join("run/app.conf")));
 
     // 3. Non-existent future parent directory rule is retained!
     assert!(is_protected(

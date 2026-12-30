@@ -239,6 +239,27 @@ pub(super) fn is_owned_by_replacing(
         .is_some_and(|v| v.iter().any(|c| replacing.contains(c.as_str())))
 }
 
+pub(super) fn is_dir_owned_by_replacing(
+    ownership: &VdbOwnership,
+    pkey: Option<&ParentFileKey>,
+    rel: &str,
+    replacing: &HashSet<&str>,
+) -> bool {
+    if let Some(k) = pkey
+        && ownership
+            .dir_by_key
+            .get(k)
+            .is_some_and(|v| v.iter().any(|c| replacing.contains(c.as_str())))
+    {
+        return true;
+    }
+    ownership
+        .dir_by_rel
+        .get(rel)
+        .is_some_and(|v| v.iter().any(|c| replacing.contains(c.as_str())))
+        || is_owned_by_replacing(ownership, pkey, rel, replacing)
+}
+
 pub(super) fn find_foreign_file_owner(
     ownership: &VdbOwnership,
     pkey: Option<&ParentFileKey>,

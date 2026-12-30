@@ -127,8 +127,10 @@ fn create_dir_mode_sets_0700_and_copy_file_sparse_preserves_holes() {
             features: crate::MergeFeatures::default(),
         };
         let meta = fs::symlink_metadata(&ro_src).unwrap();
+        let mut src_file = open_regular_verified(&ro_src, meta.dev(), meta.ino()).unwrap();
         let mut notices = Vec::new();
-        let (tmp, journal) = copy_to_secure_temp(
+        let (tmp, journal) = copy_to_secure_temp_from_fd(
+            &mut src_file,
             &ro_src,
             &ro_dst,
             &meta,
@@ -136,6 +138,7 @@ fn create_dir_mode_sets_0700_and_copy_file_sparse_preserves_holes() {
             &cfg,
             &mut buf,
             &mut notices,
+            None,
         )
         .unwrap();
         fs::rename(&tmp, &ro_dst).unwrap();
@@ -193,10 +196,16 @@ fn m04_cross_fs_merged_usr_hardlink_does_not_leak_tmp_file() {
     let cfg = test_cfg(&dir.join("root"));
     let mut buf = vec![0u8; 4096];
     let mut notices = Vec::new();
+    let mut src_file = open_regular_verified(&src2, meta.dev(), meta.ino()).unwrap();
+    let md5 = compute_md5_fd(&mut src_file, &src2, &mut buf).unwrap();
     install_regular(
+        src2.parent().unwrap(),
+        &mut src_file,
         &src2,
         &dest,
         &meta,
+        &md5,
+        true,
         None,
         &cfg,
         &mut hardlinks,

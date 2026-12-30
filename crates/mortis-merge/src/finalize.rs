@@ -4,15 +4,14 @@
 //! - [`read_preserved_libs_summary`]: structured `preserved_libs_registry` summary
 //! - [`regen_info_dirs`]: Portage-exact GNU info `dir` index regeneration
 
+#[path = "finalize_info.rs"]
+mod info;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::StoreError;
@@ -20,13 +19,20 @@ use mortis_store::lock::LockGuard;
 
 use crate::MergeError;
 use crate::elf::PreservedLibRegistry;
-use crate::root_path::{normalize_lexical, resolve_in_root_path, resolve_in_root_rel};
-use crate::sys_unix::{fsync_dir, is_writable, portage_gid, random_u64};
+use crate::root_path::{
+    normalize_lexical, resolve_in_root_path, resolve_in_root_rel, resolve_state_path_in_root,
+};
+use crate::safe_fs::read_regular_file_capped;
+use crate::sys_unix::{fsync_dir, portage_gid, random_u64};
+
+pub use info::regen_info_dirs;
+#[cfg(test)]
+use info::{
+    INSTALL_INFO_BIN, regen_info_dirs_with, resolve_install_info_bin_with, scrub_install_info_env,
+};
 
 static WORLD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-const INSTALL_INFO_BIN: &str = "/usr/bin/install-info";
-const DEFAULT_INFO_DIRS: &[&str] = &["/usr/share/info"];
-const INFO_DIR_EXTENSIONS: &[&str] = &["", ".gz", ".bz2", ".xz", ".lz", ".lz4", ".zst", ".lzma"];
+const MAX_PLIB_SUMMARY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Result of updating `<eroot>/var/lib/portage/world` via [`update_world_locked`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -284,9 +290,15 @@ pub fn find_cfg_updates_in_root(
         return Vec::new();
     }
     let effective_mask = effective_protect_tokens(config_protect_mask);
-    let root_base = fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical(root));
-    let eroot_base = fs::canonicalize(eroot).unwrap_or_else(|_| normalize_lexical(eroot));
-    let eprefix = eroot_base
+    // Confine `eroot` strictly inside `root` via `resolve_in_root_path` instead
+    // of host `fs::canonicalize` (`AGENTS.md §2`, `MERGE-11`) so `ROOT != /`
+    // absolute symlinks never escape onto host `/` or silently reset `eprefix`.
+    let root_base = normalize_lexical(root);
+    let eroot_norm = normalize_lexical(eroot);
+    let Ok(eroot_confined) = resolve_in_root_path(&root_base, &eroot_norm, true) else {
+        return Vec::new();
+    };
+    let eprefix = eroot_confined
         .strip_prefix(&root_base)
         .ok()
         .map(|p| p.to_string_lossy().trim_matches('/').to_owned())
@@ -384,21 +396,30 @@ pub fn find_cfg_updates_in_root(
 /// `eroot` (`ROOT=/`, `EPREFIX=/opt/gentoo`), automatically detects that
 /// registry paths already include `eroot` so `EPREFIX` is not doubled.
 pub fn read_preserved_libs_summary(eroot: &Path) -> Result<Vec<(String, Vec<String>)>, MergeError> {
-    let reg_path = eroot.join("var/lib/portage/preserved_libs_registry");
+    let reg_path =
+        resolve_state_path_in_root(eroot, eroot, "var/lib/portage/preserved_libs_registry")?;
     let effective_root = detect_preserved_root_for_eroot(eroot, &reg_path);
-    read_preserved_libs_summary_in_root(&effective_root, eroot)
+    read_preserved_libs_summary_from_path(&effective_root, &reg_path)
 }
 
 /// Prefix-aware [`read_preserved_libs_summary`] resolving tracked library paths
 /// relative to `root` (`ROOT`) while reading the registry from
 /// `<eroot>/var/lib/portage/preserved_libs_registry` (matching Portage
-/// `PreservedLibsRegistry(settings["ROOT"], ...)`).
+/// `PreservedLibsRegistry(settings["ROOT"], ...)`) strictly confined inside `root`.
 pub fn read_preserved_libs_summary_in_root(
     root: &Path,
     eroot: &Path,
 ) -> Result<Vec<(String, Vec<String>)>, MergeError> {
-    let reg_path = eroot.join("var/lib/portage/preserved_libs_registry");
-    let reg = PreservedLibRegistry::load(root, &reg_path)?;
+    let reg_path =
+        resolve_state_path_in_root(root, eroot, "var/lib/portage/preserved_libs_registry")?;
+    read_preserved_libs_summary_from_path(root, &reg_path)
+}
+
+fn read_preserved_libs_summary_from_path(
+    root: &Path,
+    reg_path: &Path,
+) -> Result<Vec<(String, Vec<String>)>, MergeError> {
+    let reg = PreservedLibRegistry::load(root, reg_path)?;
     let mut by_cpv: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in reg.entries.into_values() {
         let paths = by_cpv.entry(entry.cpv).or_default();
@@ -421,10 +442,13 @@ fn detect_preserved_root_for_eroot(eroot: &Path, reg_path: &Path) -> PathBuf {
         return eroot_norm;
     }
     let eroot_str = eroot_norm.to_string_lossy();
-    let Ok(raw) = fs::read_to_string(reg_path) else {
+    let Ok(bytes) = read_regular_file_capped(reg_path, MAX_PLIB_SUMMARY_BYTES) else {
         return eroot_norm;
     };
-    let Ok(parsed) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&raw) else {
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return eroot_norm;
+    };
+    let Ok(parsed) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw) else {
         return eroot_norm;
     };
     let mut saw_any = false;
@@ -453,149 +477,6 @@ fn detect_preserved_root_for_eroot(eroot: &Path, reg_path: &Path) -> PathBuf {
     } else {
         eroot_norm
     }
-}
-
-/// Regenerates GNU info `dir` directory indices under `eroot` matching Portage
-/// 3.0.83's `portage/util/_info_files.py::chk_updated_info_files`.
-///
-/// Defaults to `&["/usr/share/info"]` when `info_dirs` is empty and acts as a
-/// silent no-op when `install-info` is absent. Resolves host `install-info` via
-/// `/usr/bin/install-info` then `PATH` (skipping empty segments and checking
-/// execute bits, matching `_info_files.py:15` and avoiding cross-arch target
-/// binaries). Individual malformed info files are non-fatal, existing
-/// `dir<ext>` indices are backed up to `dir<ext>.old` (restored if no new `dir`
-/// is produced, then cleaned up), and directories containing `.keepinfodir*` or
-/// lacking write permission are skipped.
-pub fn regen_info_dirs(eroot: &Path, info_dirs: &[&str]) {
-    let path_env = std::env::var_os("PATH");
-    if let Some(bin) =
-        resolve_install_info_bin_with(Path::new(INSTALL_INFO_BIN), path_env.as_deref())
-    {
-        regen_info_dirs_with(eroot, info_dirs, &bin);
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-}
-
-fn resolve_install_info_bin_with(default_bin: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    if is_executable_file(default_bin) {
-        return Some(default_bin.to_path_buf());
-    }
-    if let Some(path_var) = path_env {
-        for dir in std::env::split_paths(path_var) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let cand = dir.join("install-info");
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_info: &Path) {
-    if !install_info.exists() {
-        return;
-    }
-    let dirs = if info_dirs.is_empty() {
-        DEFAULT_INFO_DIRS
-    } else {
-        info_dirs
-    };
-    let mut seen = HashSet::new();
-    for &raw_dir in dirs {
-        let dir = raw_dir.trim();
-        if dir.is_empty() {
-            continue;
-        }
-        let Ok(inforoot) = resolve_in_root_rel(eroot, dir, true) else {
-            continue;
-        };
-        if !seen.insert(inforoot.clone())
-            || !fs::symlink_metadata(&inforoot).is_ok_and(|m| m.file_type().is_dir())
-            || !is_writable(&inforoot)
-        {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&inforoot) else {
-            continue;
-        };
-        let mut names: Vec<OsString> = rd.flatten().map(|e| e.file_name()).collect();
-        if names
-            .iter()
-            .any(|n| n.as_bytes().starts_with(b".keepinfodir"))
-        {
-            continue;
-        }
-        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-
-        let dir_file = inforoot.join("dir");
-        let mut moved_old_dir = false;
-        let mut processed_count = 0usize;
-
-        for name in &names {
-            let bytes = name.as_bytes();
-            if bytes.starts_with(b".") || is_info_dir_index_name(bytes) {
-                continue;
-            }
-            let full = inforoot.join(name);
-            if full.is_dir() {
-                continue;
-            }
-            if processed_count == 0 {
-                for ext in INFO_DIR_EXTENSIONS {
-                    let src = inforoot.join(format!("dir{ext}"));
-                    let dst = inforoot.join(format!("dir{ext}.old"));
-                    if fs::rename(&src, &dst).is_ok() {
-                        moved_old_dir = true;
-                    }
-                }
-            }
-            processed_count += 1;
-            let mut dir_arg = OsString::from("--dir-file=");
-            dir_arg.push(&dir_file);
-            let mut cmd = Command::new(install_info);
-            cmd.arg(&dir_arg)
-                .arg(&full)
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .env("LANGUAGE", "C")
-                .current_dir("/")
-                .stdin(Stdio::null())
-                .process_group(0);
-            for attempt in 0..5 {
-                match cmd.output() {
-                    Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 4 => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    _ => break,
-                }
-            }
-        }
-
-        if moved_old_dir && !dir_file.exists() {
-            for ext in INFO_DIR_EXTENSIONS {
-                let bak = inforoot.join(format!("dir{ext}.old"));
-                let dst = inforoot.join(format!("dir{ext}"));
-                let _ = fs::rename(&bak, &dst);
-            }
-        }
-        for ext in INFO_DIR_EXTENSIONS {
-            let _ = fs::remove_file(inforoot.join(format!("dir{ext}.old")));
-        }
-    }
-}
-
-fn is_info_dir_index_name(name: &[u8]) -> bool {
-    let Some(rest) = name.strip_prefix(b"dir") else {
-        return false;
-    };
-    let rest = rest.strip_suffix(b".old").unwrap_or(rest);
-    INFO_DIR_EXTENSIONS.iter().any(|ext| rest == ext.as_bytes())
 }
 
 fn walk_cfg_dir(

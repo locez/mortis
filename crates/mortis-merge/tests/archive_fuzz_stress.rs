@@ -331,6 +331,9 @@ fn encode_codec(comp: Compression, raw: &[u8]) -> Vec<u8> {
         Compression::Bzip2 => encode_bz2(raw),
         Compression::Xz => encode_xz(raw),
         Compression::Zstd => encode_zst(raw),
+        Compression::Lz4 | Compression::Lzip | Compression::Lzop => {
+            unreachable!("unsupported codec is never encoded in fuzz harness")
+        }
     }
 }
 

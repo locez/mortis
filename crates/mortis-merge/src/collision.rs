@@ -16,14 +16,14 @@ use crate::elf::PreservedLibRegistry;
 use crate::fs_ops::compute_md5;
 use crate::protect::{ConfigProtect, is_protected};
 use crate::root_path::{
-    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
-    strip_root_rel,
+    join_logical_in_root, normalize_lexical, normalize_rel_path, resolve_in_root_path,
+    resolve_in_root_rel, strip_root_rel,
 };
 use crate::sys_unix::effective_xattrs;
 use crate::{MergeConfig, MergeError};
 use vdb::{
-    MergingRemnant, find_foreign_dir_owner, find_foreign_file_owner, is_owned_by_replacing,
-    load_merging_remnant, load_vdb_ownership, merging_remnant_matches_live,
+    MergingRemnant, find_foreign_dir_owner, find_foreign_file_owner, is_dir_owned_by_replacing,
+    is_owned_by_replacing, load_merging_remnant, load_vdb_ownership, merging_remnant_matches_live,
 };
 
 /// Active file collision policy derived from `FEATURES`.
@@ -247,6 +247,7 @@ fn check_collisions_inner(
     for (src_path, rel, kind) in image_items {
         let mut dest_path = resolve_in_root_rel(&root_norm, &rel, false)?;
         let mut eff_rel = rel.clone();
+        let mut logical_rel = rel.clone();
 
         let dest_meta = match fs::symlink_metadata(&dest_path) {
             Ok(m) => m,
@@ -256,11 +257,13 @@ fn check_collisions_inner(
                 // subdirectory (`vartree.py:4030`): stop at the FIRST non-dir /
                 // non-dir-symlink component so owned symlink-to-foreign-file ->
                 // dir upgrades check ownership on the symlink, not its target!
-                let Some((anc_path, anc_meta)) = find_first_non_dir_ancestor(&root_norm, &rel)?
+                let Some((anc_path, anc_logical_rel, anc_meta)) =
+                    find_first_non_dir_ancestor(&root_norm, &rel)?
                 else {
                     continue;
                 };
                 eff_rel = strip_root_rel(&root_norm, &anc_path);
+                logical_rel = anc_logical_rel;
                 dest_path = anc_path;
                 anc_meta
             }
@@ -271,6 +274,7 @@ fn check_collisions_inner(
                 });
             }
         };
+        let logical_dest = join_logical_in_root(&root_norm, &logical_rel);
 
         let dest_is_dir = dest_meta.file_type().is_dir();
         if kind == ImageKind::Dir {
@@ -318,34 +322,67 @@ fn check_collisions_inner(
             continue;
         }
 
-        // Incoming non-directory (regular file, symlink, FIFO) over a live directory:
-        // PMS explicitly bans symlinks over directories (`vartree.py:4059`),
-        // whereas a regular file over a directory under `CONFIG_PROTECT` is
-        // permitted by live Portage and routed to `._cfg0000_<name>` — EXCEPT
-        // zero-byte `.keep*` sentinel files which bypass `CONFIG_PROTECT` in
-        // `fs_ops` and would otherwise fail `EISDIR` mid-merge (`M-12`).
+        // Incoming non-directory (regular file, symlink, FIFO/device) over a live directory:
+        // - PMS explicitly bans symlinks over directories (`vartree.py:4056-4062`) and
+        //   special nodes (`OtherNonDir`) cannot be safely backed up over a directory.
+        // - Regular files replacing a directory follow normal ownership / `CONFIG_PROTECT`
+        //   / `COLLISION_IGNORE` rules (`vartree.py:4056-4094, 5845-5860`):
+        //   * Under `CONFIG_PROTECT` (excluding zero-byte `.keep*`), routed to `._cfg0000_`.
+        //   * Owned by replacing package, unowned under `ProtectOwned`/`None`, or
+        //     `COLLISION_IGNORE`: routed to `<path>.backup.0000` in `fs_ops`.
+        //   * Foreign-owned (or unowned under `CollisionProtect`): collision abort.
         if dest_is_dir {
-            let is_keep = kind == ImageKind::RegularFile
-                && dest_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(".keep"))
-                && fs::symlink_metadata(&src_path).is_ok_and(|m| m.len() == 0);
-            if kind == ImageKind::RegularFile && !is_keep && is_protected(&cfg_protect, &dest_path)
-            {
+            if kind != ImageKind::RegularFile {
+                if policy != CollisionPolicy::None || structural_when_none {
+                    let pkey = canonical_parent_key(&dest_path)?;
+                    let foreign =
+                        find_foreign_dir_owner(&ownership, pkey.as_ref(), &eff_rel, &replacing);
+                    if seen_collisions.insert(dest_path.clone()) {
+                        report.collisions.push(CollisionItem {
+                            path: dest_path,
+                            owner_cpv: foreign,
+                            preserved_lib_owner: None,
+                        });
+                    }
+                }
                 continue;
             }
-            if policy != CollisionPolicy::None || structural_when_none {
-                let pkey = canonical_parent_key(&dest_path)?;
-                let foreign =
-                    find_foreign_dir_owner(&ownership, pkey.as_ref(), &eff_rel, &replacing);
-                if seen_collisions.insert(dest_path.clone()) {
-                    report.collisions.push(CollisionItem {
-                        path: dest_path,
-                        owner_cpv: foreign,
-                        preserved_lib_owner: None,
-                    });
-                }
+            if policy == CollisionPolicy::None {
+                continue;
+            }
+            let pkey = canonical_parent_key(&dest_path)?;
+            if is_dir_owned_by_replacing(&ownership, pkey.as_ref(), &eff_rel, &replacing) {
+                continue;
+            }
+            let is_keep = dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".keep"))
+                && fs::symlink_metadata(&src_path).is_ok_and(|m| m.len() == 0);
+            if !is_keep && is_protected(&cfg_protect, &logical_dest) {
+                continue;
+            }
+            let eroot_rel = strip_root_rel(&eroot_norm, &dest_path);
+            let logical_eroot_rel = strip_root_rel(&eroot_norm, &logical_dest);
+            if ignore_patterns.iter().any(|pat| {
+                glob_matches(pat, &eroot_rel)
+                    || glob_matches(pat, &eff_rel)
+                    || glob_matches(pat, &logical_eroot_rel)
+            }) {
+                continue;
+            }
+            let foreign = find_foreign_dir_owner(&ownership, pkey.as_ref(), &eff_rel, &replacing);
+            let blocked = match policy {
+                CollisionPolicy::None => false,
+                CollisionPolicy::ProtectOwned => foreign.is_some(),
+                CollisionPolicy::CollisionProtect => true,
+            };
+            if blocked && seen_collisions.insert(dest_path.clone()) {
+                report.collisions.push(CollisionItem {
+                    path: dest_path,
+                    owner_cpv: foreign,
+                    preserved_lib_owner: None,
+                });
             }
             continue;
         }
@@ -376,8 +413,8 @@ fn check_collisions_inner(
             continue;
         }
 
-        // Skip CONFIG_PROTECT targets (handled safely via `._cfgNNNN_`, `vartree.py:4087`).
-        if is_protected(&cfg_protect, &dest_path) {
+        // Skip CONFIG_PROTECT targets (evaluated lexically on logical path, `vartree.py:4087`).
+        if is_protected(&cfg_protect, &logical_dest) {
             continue;
         }
 
@@ -594,12 +631,11 @@ fn image_entries_equivalent(
 
 /// Walks `rel` top-down inside `root_norm`, following symlinks ONLY when their
 /// confined target is a directory, and returns the FIRST ancestor component
-/// that blocks directory traversal (regular file, FIFO, or symlink pointing to
-/// a non-directory / missing target).
+/// that blocks directory traversal `(confined_path, logical_rel, metadata)`.
 fn find_first_non_dir_ancestor(
     root_norm: &Path,
     rel: &str,
-) -> Result<Option<(PathBuf, fs::Metadata)>, MergeError> {
+) -> Result<Option<(PathBuf, String, fs::Metadata)>, MergeError> {
     let mut cur = root_norm.to_path_buf();
     let comps: Vec<OsString> = Path::new(rel)
         .components()
@@ -611,8 +647,11 @@ fn find_first_non_dir_ancestor(
     if comps.len() <= 1 {
         return Ok(None);
     }
+    let mut logical = String::new();
     for seg in &comps[..comps.len() - 1] {
         cur.push(seg);
+        logical.push('/');
+        logical.push_str(&seg.to_string_lossy());
         match fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_dir() => {}
             Ok(m) if m.file_type().is_symlink() => {
@@ -621,10 +660,10 @@ fn find_first_non_dir_ancestor(
                 {
                     cur = resolved;
                 } else {
-                    return Ok(Some((cur, m)));
+                    return Ok(Some((cur, logical, m)));
                 }
             }
-            Ok(m) => return Ok(Some((cur, m))),
+            Ok(m) => return Ok(Some((cur, logical, m))),
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(MergeError::Io { path: cur, source }),
         }

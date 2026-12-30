@@ -2,11 +2,17 @@
 //! image filters matching Portage 3.0.83 `install_mask.py` and
 //! `misc-functions.sh:preinst_sfperms`.
 
-use std::fs::{self, Permissions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::ffi::{CString, OsStr};
+use std::io::ErrorKind;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::MergeError;
+use crate::safe_fs::{
+    dup_cloexec, fchmod_fd, fchmod_regular_at_nofollow, fstat_fd, fstatat_nofollow,
+    open_dir_nofollow, openat_dir_nofollow, read_dir_names_fd, unlinkat_entry,
+};
 use crate::sys_unix::fnmatch_bytes;
 
 #[derive(Debug, Clone)]
@@ -16,18 +22,20 @@ struct MaskRule {
     pattern: String,
 }
 
-/// Restores read-only directory modes bottom-up on scope exit (silently
-/// skipping directories that were successfully removed by `INSTALL_MASK`).
-struct DirModeRestore(Vec<(PathBuf, u32)>);
+/// Restores read-only directory modes bottom-up on scope exit via `fchmod(2)` on
+/// pinned `O_NOFOLLOW` directory descriptors (zero symlink-following `chmod`
+/// TOCTOU window, `SEC-4`).
+struct DirModeRestore(Vec<(OwnedFd, u32)>);
 
 impl DirModeRestore {
-    fn unlock_if_readonly(&mut self, dir: &Path) {
-        if let Ok(meta) = fs::symlink_metadata(dir) {
-            let mode = meta.mode() & 0o7777;
+    fn unlock_if_readonly(&mut self, dir_fd: &OwnedFd, path_ctx: &Path) {
+        if let Ok(st) = fstat_fd(dir_fd.as_raw_fd(), path_ctx) {
+            let mode = st.st_mode & 0o7777;
             if (mode & 0o200) == 0
-                && fs::set_permissions(dir, Permissions::from_mode(mode | 0o300)).is_ok()
+                && fchmod_fd(dir_fd.as_raw_fd(), mode | 0o300, path_ctx).is_ok()
+                && let Ok(dup) = dup_cloexec(dir_fd.as_raw_fd(), path_ctx)
             {
-                self.0.push((dir.to_path_buf(), mode));
+                self.0.push((dup, mode));
             }
         }
     }
@@ -35,15 +43,16 @@ impl DirModeRestore {
 
 impl Drop for DirModeRestore {
     fn drop(&mut self) {
-        for (dir, mode) in self.0.iter().rev() {
-            let _ = fs::set_permissions(dir, Permissions::from_mode(*mode));
+        for (fd, mode) in self.0.iter().rev() {
+            let _ = fchmod_fd(fd.as_raw_fd(), *mode, Path::new(""));
         }
     }
 }
 
 /// Removes files, symlinks, and empty directories under `${ED}` matching
 /// Portage `INSTALL_MASK` rules (path prefixes `/usr/share/doc`, globs `*.la`,
-/// and `-pattern` negations, evaluated in order).
+/// and `-pattern` negations, evaluated in order) using `openat(O_NOFOLLOW)` +
+/// `fchmod` + `unlinkat` (`SEC-4`).
 pub fn apply_install_mask(
     image_dir: &Path,
     eprefix: &str,
@@ -59,44 +68,72 @@ pub fn apply_install_mask(
     } else {
         image_dir.join(eprefix_clean)
     };
-    if !ed_dir.is_dir() {
-        return Ok(());
-    }
+    let ed_fd = match open_dir_nofollow(&ed_dir) {
+        Ok(fd) => fd,
+        Err(MergeError::Io { ref source, .. })
+            if matches!(
+                source.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
 
     let mut mode_guard = DirModeRestore(Vec::new());
-    mode_guard.unlock_if_readonly(&ed_dir);
-    let mut todo: Vec<(PathBuf, String)> = vec![(ed_dir.clone(), String::new())];
-    let mut dir_stack: Vec<(PathBuf, String)> = Vec::new();
-    while let Some((dir, rel_prefix)) = todo.pop() {
-        if !rel_prefix.is_empty() {
-            dir_stack.push((dir.clone(), rel_prefix.clone()));
-        }
-        let entries = fs::read_dir(&dir).map_err(|e| io_err(&dir, e))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| io_err(&dir, e))?;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
+    mode_guard.unlock_if_readonly(&ed_fd, &ed_dir);
+    let mut todo: Vec<(OwnedFd, PathBuf, String)> = vec![(
+        dup_cloexec(ed_fd.as_raw_fd(), &ed_dir)?,
+        ed_dir.clone(),
+        String::new(),
+    )];
+    let mut dir_stack: Vec<(OwnedFd, CString, PathBuf, String)> = Vec::new();
+
+    while let Some((dir_fd, dir_path, rel_prefix)) = todo.pop() {
+        let names = read_dir_names_fd(dir_fd.as_raw_fd(), &dir_path)?;
+        for name in names {
+            let child_path = dir_path.join(OsStr::from_bytes(name.as_bytes()));
+            let name_str = String::from_utf8_lossy(name.as_bytes());
             let rel = if rel_prefix.is_empty() {
-                name
+                name_str.into_owned()
             } else {
-                format!("{rel_prefix}/{name}")
+                format!("{rel_prefix}/{name_str}")
             };
-            let meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
-            if meta.file_type().is_dir() {
-                mode_guard.unlock_if_readonly(&path);
-                todo.push((path, rel));
+            let st = match fstatat_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
+                Ok(s) => s,
+                Err(MergeError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                match openat_dir_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
+                    Ok(sub_fd) => {
+                        mode_guard.unlock_if_readonly(&sub_fd, &child_path);
+                        let parent_dup = dup_cloexec(dir_fd.as_raw_fd(), &dir_path)?;
+                        dir_stack.push((parent_dup, name, child_path.clone(), rel.clone()));
+                        todo.push((sub_fd, child_path, rel));
+                    }
+                    Err(MergeError::Io { ref source, .. })
+                        if matches!(
+                            source.raw_os_error(),
+                            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
             } else if matches_rules(&rules, &rel, false) {
-                fs::remove_file(&path).map_err(|e| io_err(&path, e))?;
+                unlinkat_entry(dir_fd.as_raw_fd(), &name, false, &child_path)?;
             }
         }
     }
 
-    // Remove matched directories bottom-up (silently leaving non-empty dirs
-    // whose children were retained by a `-negation` rule).
-    while let Some((dir_path, rel)) = dir_stack.pop() {
+    // Remove matched directories bottom-up via `unlinkat(..., AT_REMOVEDIR)`
+    // (silently leaving non-empty dirs retained by a `-negation` rule).
+    while let Some((parent_fd, name, dir_path, rel)) = dir_stack.pop() {
         let dir_rel = format!("{rel}/");
         if matches_rules(&rules, &dir_rel, true) {
-            let _ = fs::remove_dir(&dir_path);
+            let _ = unlinkat_entry(parent_fd.as_raw_fd(), &name, true, &dir_path);
         }
     }
 
@@ -109,34 +146,68 @@ pub fn apply_install_mask(
                 "usr/share/doc" | "usr/share/man" | "usr/share/info"
             )
     }) {
-        let _ = fs::remove_dir(ed_dir.join("usr/share"));
+        let usr_c = CString::new("usr").unwrap();
+        let share_c = CString::new("share").unwrap();
+        let usr_path = ed_dir.join("usr");
+        if let Ok(usr_fd) = openat_dir_nofollow(ed_fd.as_raw_fd(), &usr_c, &usr_path) {
+            let _ = unlinkat_entry(usr_fd.as_raw_fd(), &share_c, true, &usr_path.join("share"));
+        }
     }
     Ok(())
 }
 
 /// Applies Portage `FEATURES=sfperms` (`preinst_sfperms`) on regular files under
-/// `image_dir`: strips `o+r` on setgid or setuid+setgid files (`& !0o004`), and
-/// strips `go+r` on setuid-only files (`& !0o044`).
+/// `image_dir` using `openat(O_NOFOLLOW)` + `fchmod(2)` (`SEC-4`): strips `o+r`
+/// on setgid or setuid+setgid files (`& !0o004`), and strips `go+r` on
+/// setuid-only files (`& !0o044`).
 pub fn apply_sfperms(image_dir: &Path) -> Result<(), MergeError> {
-    if !image_dir.is_dir() {
-        return Ok(());
-    }
-    let mut stack = vec![image_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| io_err(&dir, e))? {
-            let entry = entry.map_err(|e| io_err(&dir, e))?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                stack.push(path);
-            } else if ft.is_file() {
-                let mode = meta.mode() & 0o7777;
-                let masked = sfperms_mode(mode);
-                if masked != mode {
-                    fs::set_permissions(&path, Permissions::from_mode(masked))
-                        .map_err(|e| io_err(&path, e))?;
+    let root_fd = match open_dir_nofollow(image_dir) {
+        Ok(fd) => fd,
+        Err(MergeError::Io { ref source, .. })
+            if matches!(
+                source.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut stack = vec![(root_fd, image_dir.to_path_buf())];
+    while let Some((dir_fd, dir_path)) = stack.pop() {
+        for name in read_dir_names_fd(dir_fd.as_raw_fd(), &dir_path)? {
+            let child_path = dir_path.join(OsStr::from_bytes(name.as_bytes()));
+            let st = match fstatat_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
+                Ok(s) => s,
+                Err(MergeError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => {
+                    continue;
                 }
+                Err(e) => return Err(e),
+            };
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => {
+                    match openat_dir_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
+                        Ok(sub_fd) => stack.push((sub_fd, child_path)),
+                        Err(MergeError::Io { ref source, .. })
+                            if matches!(
+                                source.raw_os_error(),
+                                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                            ) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                libc::S_IFREG => {
+                    let mode = st.st_mode & 0o7777;
+                    if sfperms_mode(mode) != mode {
+                        fchmod_regular_at_nofollow(
+                            dir_fd.as_raw_fd(),
+                            &name,
+                            &child_path,
+                            sfperms_mode,
+                        )?;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -237,13 +308,6 @@ fn matches_rules(rules: &[MaskRule], rel: &str, is_dir: bool) -> bool {
         }
     }
     matched
-}
-
-fn io_err(path: &Path, source: std::io::Error) -> MergeError {
-    MergeError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
 }
 
 #[cfg(test)]

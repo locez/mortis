@@ -4,16 +4,19 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use md5::{Digest, Md5};
 use mortis_kernel::{EffectKey, Journal};
 
+use crate::safe_fs::{fchmod_fd, is_rename_source_path_trusted, open_dir_nofollow, read_xattrs_fd};
 use crate::sys_unix::{
-    copy_file_sparse, fchown_best_effort, lchown_best_effort, mknod_dev, partition_xattrs,
-    random_u64, read_xattrs, set_times_fd, set_times_nofollow, set_xattr_entries,
+    copy_file_sparse, fchown_best_effort, fnmatch_bytes, lchown_best_effort, mknod_dev,
+    partition_xattrs, random_u64, read_xattrs, set_times_fd, set_times_nofollow, set_xattr_entries,
     set_xattr_entries_fd, split_user_xattrs,
 };
 use crate::{MergeConfig, MergeError};
@@ -27,7 +30,9 @@ pub(super) type LeafAttr<'a> = (
     Option<&'a BTreeMap<String, Vec<u8>>>,
 );
 
-pub(super) fn copy_to_secure_temp(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_to_secure_temp_from_fd(
+    src_file: &mut File,
     src: &Path,
     dest: &Path,
     meta: &Metadata,
@@ -35,27 +40,43 @@ pub(super) fn copy_to_secure_temp(
     config: &MergeConfig,
     copy_buf: &mut [u8],
     notices: &mut Vec<String>,
+    verify_md5: Option<&str>,
 ) -> Result<(PathBuf, Journal), MergeError> {
-    let mut r = File::open(src).map_err(|e| io_err(src, e))?;
+    src_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| io_err(src, e))?;
     let (tmp, mut w) = retry_temp_sibling(dest, "file", |tmp| {
         OpenOptions::new()
+            .read(verify_md5.is_some())
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(tmp)
             .map_err(|e| io_err(tmp, e))
     })?;
     let journal = temp_file_journal(&tmp);
 
-    copy_file_sparse(&mut r, src, &mut w, &tmp, copy_buf)?;
+    copy_file_sparse(src_file, src, &mut w, &tmp, copy_buf)?;
+    if let Some(expected_md5) = verify_md5 {
+        let copied_md5 = compute_md5_fd(&mut w, &tmp, copy_buf)?;
+        if copied_md5 != expected_md5 {
+            return Err(io_err(
+                src,
+                io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "source file content mutated concurrently during merge copy",
+                ),
+            ));
+        }
+    }
 
     // Apply ownership -> `user.*` xattrs (while fd mode is `0600` writable) ->
     // final mode (after chown to keep SUID/SGID) -> non-`user.*` xattrs
     // (`security.capability`, POSIX ACLs after chmod) -> timestamps BEFORE `rename`.
     fchown_best_effort(&w, &tmp, meta.uid(), meta.gid())?;
-    let (user_xattrs, post_xattrs) = partition_xattrs(
-        src,
+    let (user_xattrs, post_xattrs) = partition_xattrs_fd(
+        src_file,
         extra_xattrs,
         config.features.xattr,
         &config.xattr_exclude,
@@ -71,6 +92,47 @@ pub(super) fn copy_to_secure_temp(
     set_times_fd(&w, &tmp, meta)?;
     drop(w);
     Ok((tmp, journal))
+}
+
+pub(super) fn compute_md5_fd(
+    file: &mut File,
+    path_ctx: &Path,
+    buf: &mut [u8],
+) -> Result<String, MergeError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| io_err(path_ctx, e))?;
+    let mut hasher = Md5::new();
+    loop {
+        let n = file.read(buf).map_err(|e| io_err(path_ctx, e))?;
+        if n == 0 {
+            return Ok(hex_lower(&hasher.finalize()));
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+fn partition_xattrs_fd(
+    src_file: &File,
+    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
+    enabled: bool,
+    exclude: &[String],
+) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+    if !enabled {
+        return Default::default();
+    }
+    let mut combined = BTreeMap::new();
+    if let Some(attrs) = extra_xattrs {
+        for (name, val) in attrs {
+            if !exclude
+                .iter()
+                .any(|pat| fnmatch_bytes(pat.as_bytes(), name.as_bytes()))
+            {
+                combined.insert(name.clone(), val.clone());
+            }
+        }
+    }
+    combined.extend(read_xattrs_fd(src_file, exclude));
+    split_user_xattrs(combined)
 }
 
 pub(super) fn retry_temp_sibling<T>(
@@ -115,15 +177,18 @@ pub(super) fn install_special_node(
 }
 
 pub(super) fn install_device(
+    image_dir: &Path,
     leaf @ (src, meta, _): LeafAttr<'_>,
     dest: &Path,
     config: &MergeConfig,
+    staging_trusted: bool,
     notices: &mut Vec<String>,
 ) -> Result<(), MergeError> {
     if fs::symlink_metadata(dest).is_ok() {
         return Ok(());
     }
-    if is_same_fs(dest, meta) && fs::rename(src, dest).is_ok() {
+    let rename_ok = is_rename_source_path_trusted(image_dir, src, meta, staging_trusted);
+    if rename_ok && is_same_fs(dest, meta) && fs::rename(src, dest).is_ok() {
         set_times_nofollow(dest, meta)?;
         return Ok(());
     }
@@ -159,11 +224,13 @@ pub(super) fn install_symlink(
     Ok(read_mtime_sec(dest, meta))
 }
 
-/// Applies only missing PAX xattrs (and mode if changed) directly on `path`
-/// prior to same-FS `rename`. Intentionally skips `lchown` because `path`
-/// already owns `meta.uid()`/`meta.gid()` and Linux `lchown(2)` strips
-/// `security.capability` (e.g. set by `pkg_preinst` / `fcaps.eclass`).
-pub(super) fn apply_attrs_inplace(
+/// Applies only missing PAX xattrs (and mode if changed) directly on an open
+/// verified regular-file descriptor `src_file` prior to same-FS `rename` (`SEC-4`).
+/// Uses `fchmod`/`flistxattr`/`fsetxattr` so symlinks are never followed, and
+/// skips `fchown` because `src_file` already owns `meta.uid()`/`meta.gid()` and
+/// Linux `chown(2)` strips `security.capability` (set by `pkg_preinst`/`fcaps`).
+pub(super) fn apply_attrs_inplace_fd(
+    src_file: &File,
     path: &Path,
     meta: &Metadata,
     extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
@@ -171,14 +238,11 @@ pub(super) fn apply_attrs_inplace(
     notices: &mut Vec<String>,
 ) -> Result<(), MergeError> {
     let target_mode = meta.mode() & 0o7777;
-    let mut mode_now = fs::symlink_metadata(path)
-        .map_err(|e| io_err(path, e))?
-        .mode()
-        & 0o7777;
+    let mut mode_now = src_file.metadata().map_err(|e| io_err(path, e))?.mode() & 0o7777;
     let (missing_user, missing_post) = if cfg.features.xattr
         && let Some(attrs) = extra_xattrs
     {
-        let live = read_xattrs(path, &cfg.xattr_exclude);
+        let live = read_xattrs_fd(src_file, &cfg.xattr_exclude);
         split_user_xattrs(
             attrs
                 .iter()
@@ -190,19 +254,42 @@ pub(super) fn apply_attrs_inplace(
     };
     if !missing_user.is_empty() {
         if (mode_now & 0o200) == 0 {
-            fs::set_permissions(path, Permissions::from_mode(mode_now | 0o200))
-                .map_err(|e| io_err(path, e))?;
+            fchmod_fd(src_file.as_raw_fd(), mode_now | 0o200, path)?;
             mode_now |= 0o200;
         }
-        set_xattr_entries(path, &missing_user, &cfg.xattr_exclude, notices)?;
+        set_xattr_entries_fd(src_file, path, &missing_user, &cfg.xattr_exclude, notices)?;
     }
     if mode_now != target_mode {
-        fs::set_permissions(path, Permissions::from_mode(target_mode))
-            .map_err(|e| io_err(path, e))?;
+        fchmod_fd(src_file.as_raw_fd(), target_mode, path)?;
     }
     if !missing_post.is_empty() {
-        set_xattr_entries(path, &missing_post, &cfg.xattr_exclude, notices)?;
+        set_xattr_entries_fd(src_file, path, &missing_post, &cfg.xattr_exclude, notices)?;
     }
+    Ok(())
+}
+
+/// Applies `fchown` -> `user.*` xattrs -> `fchmod` -> remaining xattrs ->
+/// `futimens` on a newly created directory via an `O_NOFOLLOW` directory fd (`SEC-4`).
+pub(super) fn apply_dir_attrs_nofollow(
+    src: &Path,
+    dest: &Path,
+    meta: &Metadata,
+    extra_xattrs: Option<&BTreeMap<String, Vec<u8>>>,
+    cfg: &MergeConfig,
+    notices: &mut Vec<String>,
+) -> Result<(), MergeError> {
+    let dir_file = File::from(open_dir_nofollow(dest)?);
+    fchown_best_effort(&dir_file, dest, meta.uid(), meta.gid())?;
+    let (user_xattrs, post_xattrs) =
+        partition_xattrs(src, extra_xattrs, cfg.features.xattr, &cfg.xattr_exclude);
+    if !user_xattrs.is_empty() {
+        set_xattr_entries_fd(&dir_file, dest, &user_xattrs, &cfg.xattr_exclude, notices)?;
+    }
+    fchmod_fd(dir_file.as_raw_fd(), meta.mode() & 0o7777, dest)?;
+    if !post_xattrs.is_empty() {
+        set_xattr_entries_fd(&dir_file, dest, &post_xattrs, &cfg.xattr_exclude, notices)?;
+    }
+    set_times_fd(&dir_file, dest, meta)?;
     Ok(())
 }
 
@@ -231,10 +318,10 @@ pub(super) fn apply_attrs(
     Ok(())
 }
 
-/// Immediately applies `lchown`, `user.*` xattrs, and writable target mode
+/// Immediately applies `fchown`, `user.*` xattrs, and writable target mode
 /// `((meta.mode() & 0o7777) | 0o200)` on a newly created read-only directory
-/// so an interrupted merge never leaves it stuck at `root:root 0700` (`M-08`).
-/// Returns deferred non-`user.*` xattrs for [`finalize_ro_dir_attrs`].
+/// via an `O_NOFOLLOW` directory fd so an interrupted merge never leaves it
+/// stuck at `root:root 0700` (`M-08`, `SEC-4`).
 pub(super) fn apply_ro_dir_initial_attrs(
     src: &Path,
     dest: &Path,
@@ -243,19 +330,20 @@ pub(super) fn apply_ro_dir_initial_attrs(
     cfg: &MergeConfig,
     notices: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>, MergeError> {
-    lchown_best_effort(dest, meta.uid(), meta.gid())?;
+    let dir_file = File::from(open_dir_nofollow(dest)?);
+    fchown_best_effort(&dir_file, dest, meta.uid(), meta.gid())?;
     let (user_xattrs, post_xattrs) =
         partition_xattrs(src, extra_xattrs, cfg.features.xattr, &cfg.xattr_exclude);
     if !user_xattrs.is_empty() {
-        set_xattr_entries(dest, &user_xattrs, &cfg.xattr_exclude, notices)?;
+        set_xattr_entries_fd(&dir_file, dest, &user_xattrs, &cfg.xattr_exclude, notices)?;
     }
-    fs::set_permissions(dest, Permissions::from_mode((meta.mode() & 0o7777) | 0o200))
-        .map_err(|e| io_err(dest, e))?;
+    fchmod_fd(dir_file.as_raw_fd(), (meta.mode() & 0o7777) | 0o200, dest)?;
     Ok(post_xattrs)
 }
 
-/// Finalizes a deferred read-only directory bottom-up after its children are
-/// installed: final read-only `chmod`, post-`chmod` xattrs, and timestamps (`M-08`).
+/// Finalizes a deferred read-only directory bottom-up via `O_NOFOLLOW` dir fd
+/// after its children are installed: final read-only `fchmod`, post-`chmod`
+/// xattrs, and `futimens` (`M-08`, `SEC-4`).
 pub(super) fn finalize_ro_dir_attrs(
     dest: &Path,
     meta: &Metadata,
@@ -263,12 +351,12 @@ pub(super) fn finalize_ro_dir_attrs(
     cfg: &MergeConfig,
     notices: &mut Vec<String>,
 ) -> Result<(), MergeError> {
-    fs::set_permissions(dest, Permissions::from_mode(meta.mode() & 0o7777))
-        .map_err(|e| io_err(dest, e))?;
+    let dir_file = File::from(open_dir_nofollow(dest)?);
+    fchmod_fd(dir_file.as_raw_fd(), meta.mode() & 0o7777, dest)?;
     if !post_xattrs.is_empty() {
-        set_xattr_entries(dest, post_xattrs, &cfg.xattr_exclude, notices)?;
+        set_xattr_entries_fd(&dir_file, dest, post_xattrs, &cfg.xattr_exclude, notices)?;
     }
-    set_times_nofollow(dest, meta)?;
+    set_times_fd(&dir_file, dest, meta)?;
     Ok(())
 }
 

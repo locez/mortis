@@ -1,3 +1,9 @@
+use std::ffi::OsStr;
+use std::os::unix::fs::symlink;
+use std::process::Command;
+
+use crate::sys_unix::is_writable;
+
 use super::*;
 
 fn mk_tmp(tag: &str) -> PathBuf {
@@ -277,5 +283,112 @@ fn e09_regen_info_dirs_spawns_install_info_in_own_process_group() {
         "install-info must not share the parent process group"
     );
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sec5_regen_info_dirs_rejects_symlink_dir_leaf_even_with_dir_old_blocker() {
+    let tmp = mk_tmp("info-sec5");
+    let eroot = tmp.join("eroot");
+    let info = eroot.join("usr/share/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("demo.info"), b"info").unwrap();
+
+    let victim = tmp.join("host-victim");
+    fs::write(&victim, b"untouched").unwrap();
+    symlink(&victim, info.join("dir")).unwrap();
+    // Guest pre-creates non-empty `dir.old/` directory so naive `rename("dir", "dir.old")` fails!
+    fs::create_dir_all(info.join("dir.old")).unwrap();
+    fs::write(info.join("dir.old/blocker"), b"x").unwrap();
+
+    let fake_bin = tmp.join("install-info");
+    let log = tmp.join("calls.log");
+    write_fake_install_info(&fake_bin, &log, true);
+
+    regen_info_dirs_with(&eroot, &[], &fake_bin);
+    assert!(
+        !log.exists(),
+        "install-info must never run when info/dir is a symlink"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+    // Also test symlink `dir` WITHOUT `dir.old`.
+    let _ = fs::remove_dir_all(info.join("dir.old"));
+    regen_info_dirs_with(&eroot, &[], &fake_bin);
+    assert!(!log.exists(), "install-info must skip symlink info/dir");
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sec6_install_info_scrubs_root_env_and_caps_runaway_pipe_output() {
+    let mut cmd = Command::new("/bin/true");
+    cmd.env("LD_PRELOAD", "/tmp/evil.so")
+        .env("LD_LIBRARY_PATH", "/tmp/evil")
+        .env("LD_AUDIT", "/tmp/audit.so")
+        .env("LD_CUSTOM_HIJACK", "1")
+        .env("BASH_FUNC_pwn%%", "() { :; }")
+        .env("BASH_ENV", "/tmp/evil.sh")
+        .env("ENV", "/tmp/evil.sh")
+        .env("IFS", "/")
+        .env("CDPATH", "/tmp")
+        .env("SHELLOPTS", "xtrace")
+        .env("BASHOPTS", "extdebug")
+        .env("PYTHONPATH", "/tmp/py")
+        .env("EPYTHON", "python3.14")
+        .env("PERL5OPT", "-Mstrict")
+        .env("RUBYOPT", "-rfoo");
+    scrub_install_info_env(&mut cmd, true);
+
+    let envs: BTreeMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+        .collect();
+    for removed in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "LD_CUSTOM_HIJACK",
+        "BASH_FUNC_pwn%%",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "CDPATH",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PYTHONPATH",
+        "EPYTHON",
+        "PERL5OPT",
+        "RUBYOPT",
+    ] {
+        assert_eq!(
+            envs.get(OsStr::new(removed)),
+            Some(&None),
+            "{removed} must be explicitly removed from install-info env"
+        );
+    }
+    assert_eq!(
+        envs.get(OsStr::new("LC_ALL")).and_then(|v| v.as_deref()),
+        Some(OsStr::new("C"))
+    );
+    assert_eq!(
+        envs.get(OsStr::new("PYTHONSAFEPATH"))
+            .and_then(|v| v.as_deref()),
+        Some(OsStr::new("1"))
+    );
+
+    // Bounded pipe drain terminates a runaway install-info emitting >2 MiB cleanly.
+    let tmp = mk_tmp("info-sec6-flood");
+    let eroot = tmp.join("eroot");
+    let info = eroot.join("usr/share/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("flood.info"), b"info").unwrap();
+
+    let flood_bin = tmp.join("flood-install-info");
+    fs::write(&flood_bin, "#!/bin/sh\nexec head -c 4194304 /dev/zero\n").unwrap();
+    fs::set_permissions(&flood_bin, Permissions::from_mode(0o755)).unwrap();
+
+    regen_info_dirs_with(&eroot, &[], &flood_bin);
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -17,8 +17,9 @@ use crate::fs_ops::{
 };
 use crate::protect::{ConfMem, ConfigProtect, is_protected};
 use crate::root_path::{
-    ParentKey, is_info_dir_path_with, normalize_lexical, normalize_rel_path, parent_key_confined,
-    parent_key_in_root, resolve_in_root_path, resolve_in_root_rel, strip_root_rel,
+    ParentKey, is_info_dir_path_with, join_logical_in_root, normalize_lexical, normalize_rel_path,
+    parent_key_confined, parent_key_in_root, resolve_in_root_path, resolve_in_root_rel,
+    strip_root_rel,
 };
 use crate::sys_unix::disarm_suid_nofollow;
 use crate::vdb_write::ContentsEntry;
@@ -313,28 +314,19 @@ pub(crate) fn unmerge_contents_diff_with_owners(
             continue;
         }
 
-        let dir_symlink_target = if meta.file_type().is_symlink() {
-            resolve_in_root_path(&root_norm, &live, true)
+        let is_dir_symlink = meta.file_type().is_symlink()
+            && resolve_in_root_path(&root_norm, &live, true)
                 .ok()
-                .and_then(|resolved| {
-                    fs::symlink_metadata(&resolved)
-                        .ok()
-                        .filter(|rm| rm.file_type().is_dir())
-                        .map(|rm| (rm.dev(), rm.ino()))
-                })
-        } else {
-            None
-        };
+                .and_then(|resolved| fs::symlink_metadata(&resolved).ok())
+                .is_some_and(|rm| rm.file_type().is_dir());
 
-        // Defer unowned directory symlinks until after file removal and
-        // bottom-up `rmdir` (bug #326685, `M-12`): preserve if target dir is
-        // owned by a surviving package or still non-empty after `rmdir`, and
-        // remove cleanly once target dir is gone or empty.
-        if let Some(target_ino) = dir_symlink_target {
-            if keep_dir_inodes.contains(&target_ino)
-                || foreign_owners
-                    .is_some_and(|fo| fo.owns_dir(&norm_rel, key.as_ref(), Some(target_ino)))
-            {
+        // Defer directory symlinks until after file removal and bottom-up `rmdir`
+        // (bug #326685, `vartree.py:3090-3135, 3240-3325`): check VDB ownership of
+        // the symlink path itself `(parent_inode, basename)` (NEVER target dir
+        // inode or target non-emptiness), preserving only when another surviving
+        // package owns the symlink path itself.
+        if is_dir_symlink {
+            if foreign_owners.is_some_and(|fo| fo.owns_dir(&norm_rel, key.as_ref(), None)) {
                 report.preserved_files.push(live);
             } else {
                 deferred_dir_symlinks.push((entry, norm_rel, live));
@@ -342,7 +334,9 @@ pub(crate) fn unmerge_contents_diff_with_owners(
             continue;
         }
 
-        let force_orphan_unlink = config.features.unmerge_orphans && !is_protected(protect, &live);
+        let logical_live = join_logical_in_root(&root_norm, &norm_rel);
+        let force_orphan_unlink =
+            config.features.unmerge_orphans && !is_protected(protect, &logical_live);
         if !force_orphan_unlink && !entry_matches_live_object(entry, &live, &meta)? {
             report.preserved_files.push(live);
             continue;
@@ -375,8 +369,9 @@ pub(crate) fn unmerge_contents_diff_with_owners(
         &mut report,
     )?;
 
-    // Re-check deferred directory symlinks now that owned files and empty
-    // subdirectories have been removed (`M-12`).
+    // Unlink deferred unowned directory symlinks now that owned files and empty
+    // subdirectories have been removed (`vartree.py:3240-3325`), checking ONLY
+    // ownership of the symlink path `(parent_inode, basename)` itself.
     if !deferred_dir_symlinks.is_empty() {
         deferred_dir_symlinks.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.1.cmp(&a.1)));
         let mut removed_any_dir_sym = false;
@@ -390,33 +385,40 @@ pub(crate) fn unmerge_contents_diff_with_owners(
                 Err(e) => return Err(io_err(&live, e)),
             };
             let key = parent_key_confined(&live);
-            let keep_dir_sym = match resolve_in_root_path(&root_norm, &live, true) {
-                Ok(target_abs) => match fs::symlink_metadata(&target_abs) {
-                    Ok(tm) if tm.file_type().is_dir() => {
-                        let target_ino = (tm.dev(), tm.ino());
-                        let owned = keep_dir_inodes.contains(&target_ino)
-                            || foreign_owners.is_some_and(|fo| {
-                                fo.owns_dir(&norm_rel, key.as_ref(), Some(target_ino))
-                            });
-                        let has_children =
-                            fs::read_dir(&target_abs).map_or(true, |mut rd| rd.next().is_some());
-                        owned || has_children
-                    }
-                    Ok(_) => false,
-                    Err(_) => false,
-                },
-                Err(_) => false,
-            };
-            if keep_dir_sym || !entry_matches_live_object(entry, &live, &meta)? {
+            let sym_path_owned = keep_paths.contains(&norm_rel)
+                || key.as_ref().is_some_and(|k| keep_keys.contains(k))
+                || foreign_owners.is_some_and(|fo| {
+                    fo.owns_file(&norm_rel, key.as_ref())
+                        || fo.owns_dir(&norm_rel, key.as_ref(), None)
+                });
+            let logical_live = join_logical_in_root(&root_norm, &norm_rel);
+            let force_orphan_unlink =
+                config.features.unmerge_orphans && !is_protected(protect, &logical_live);
+            if sym_path_owned
+                || (!force_orphan_unlink && !entry_matches_live_object(entry, &live, &meta)?)
+            {
                 report.preserved_files.push(live);
                 continue;
             }
             if unlink_unmerged_entry(&live, &norm_rel, &eprefix, config, &mut report)? {
                 removed_any_dir_sym = true;
+                // Match `vartree.py:3297-3306`: queue the unlinked symlink's ancestor
+                // directories for bottom-up empty-dir cleanup even if omitted from `dir` entries.
+                let mut parent = Path::new(&norm_rel).parent();
+                while let Some(p) = parent {
+                    let s = p.to_string_lossy();
+                    if s.is_empty() || s == "/" {
+                        break;
+                    }
+                    dirs.push(normalize_rel_path(&s));
+                    parent = p.parent();
+                }
             }
         }
         // Retry bottom-up `rmdir` if removing a directory symlink emptied its parent dir.
         if removed_any_dir_sym {
+            dirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+            dirs.dedup();
             prune_empty_dirs_bottom_up(
                 &dirs,
                 &root_norm,

@@ -45,6 +45,26 @@ pub enum Compression {
     Xz,
     /// zstd (`\x28\xb5\x2f\xfd` / skippable frames).
     Zstd,
+    /// lz4 (`\x04\x22\x4d\x18` or legacy `\x02\x21\x4c\x18`; delegated to Portage).
+    Lz4,
+    /// lzip (`LZIP`; delegated to Portage).
+    Lzip,
+    /// lzop (`\x89LZO\x00\r\n\x1a\n`; delegated to Portage).
+    Lzop,
+}
+
+impl Compression {
+    /// Returns the Portage compression identifier if this format is valid in
+    /// Portage (`compression_probe.py`) but not natively decompressed by
+    /// `mortis-merge`, enabling clean delegation to Portage.
+    pub fn unsupported_name(self) -> Option<&'static str> {
+        match self {
+            Self::Lz4 => Some("lz4"),
+            Self::Lzip => Some("lzip"),
+            Self::Lzop => Some("lzop"),
+            Self::None | Self::Gzip | Self::Bzip2 | Self::Xz | Self::Zstd => None,
+        }
+    }
 }
 
 /// Output of extracting a `.gpkg.tar` binary package into a staging work directory.
@@ -69,8 +89,89 @@ pub fn probe_compression(magic: &[u8]) -> Compression {
         }
         [b'B', b'Z', b'h', ..] => Compression::Bzip2,
         [0x1f, 0x8b, ..] => Compression::Gzip,
+        [0x04, 0x22, 0x4d, 0x18, ..] | [0x02, 0x21, 0x4c, 0x18, ..] => Compression::Lz4,
+        [b'L', b'Z', b'I', b'P', ..] => Compression::Lzip,
+        [0x89, b'L', b'Z', b'O', 0x00, 0x0d, 0x0a, 0x1a, 0x0a, ..] => Compression::Lzop,
         _ => Compression::None,
     }
+}
+
+/// Probes a `.gpkg.tar` binary package's inner `metadata.tar.*` and `image.tar.*`
+/// headers for valid Portage compression formats not handled natively (`"lz4"`,
+/// `"lzip"`, `"lzop"`). Returns `Ok(None)` for natively supported GPKGs and
+/// non-GPKG files (such as legacy `.tbz2`/xpak archives).
+pub fn detect_unsupported_gpkg_compression(
+    path: &Path,
+) -> Result<Option<&'static str>, MergeError> {
+    let mut file = File::open(path).at(path)?;
+    detect_unsupported_gpkg_compression_file(&mut file, path)
+}
+
+/// Like [`detect_unsupported_gpkg_compression`], probing an already-opened
+/// [`File`] descriptor and restoring its cursor to offset `0` before returning.
+pub fn detect_unsupported_gpkg_compression_file(
+    file: &mut File,
+    pkg_path: &Path,
+) -> Result<Option<&'static str>, MergeError> {
+    let res = probe_unsupported_gpkg_inner(file, pkg_path);
+    let _ = file.seek(SeekFrom::Start(0));
+    res
+}
+
+fn probe_unsupported_gpkg_inner(
+    file: &mut File,
+    pkg_path: &Path,
+) -> Result<Option<&'static str>, MergeError> {
+    let meta = file.metadata().at(pkg_path)?;
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let file_len = meta.len();
+    if file_len >= 16 {
+        let mut t = [0u8; 16];
+        file.seek(SeekFrom::End(-16)).at(pkg_path)?;
+        file.read_exact(&mut t).at(pkg_path)?;
+        if &t[..8] == b"XPAKSTOP" && &t[12..] == b"STOP" {
+            return Ok(None);
+        }
+    }
+    file.seek(SeekFrom::Start(0)).at(pkg_path)?;
+    let mut pax = PaxState::default();
+    let mut budget = TarReadBudget::outer(file_len);
+    let mut saw_gpkg = false;
+    while let Some(entry) = match next_tar_entry(file, &mut pax, &mut budget) {
+        Ok(e) => e,
+        Err(_) => return Ok(None),
+    } {
+        if !matches!(entry.typeflag, b'0' | 0) {
+            return Ok(None);
+        }
+        let offset = file.stream_position().at(pkg_path)?;
+        let Some(padded) = entry.size.checked_next_multiple_of(512) else {
+            return Ok(None);
+        };
+        let Some(next) = offset.checked_add(padded).filter(|&end| end <= file_len) else {
+            return Ok(None);
+        };
+        let Ok((_, base)) = split_gpkg_path(&entry.path) else {
+            return Ok(None);
+        };
+        if base == "gpkg-1" {
+            saw_gpkg = true;
+        }
+        if is_tar_stem(base, "metadata.tar") || is_tar_stem(base, "image.tar") {
+            let n = entry.size.min(16) as usize;
+            let mut magic = [0u8; 16];
+            file.read_exact(&mut magic[..n]).at(pkg_path)?;
+            if let Some(name) = probe_compression(&magic[..n]).unsupported_name()
+                && (saw_gpkg || base.starts_with("metadata.tar") || base.starts_with("image.tar"))
+            {
+                return Ok(Some(name));
+            }
+        }
+        file.seek(SeekFrom::Start(next)).at(pkg_path)?;
+    }
+    Ok(None)
 }
 
 /// Wraps `reader` in the buffered decompressor for `compression`.
@@ -100,6 +201,14 @@ pub fn decompress_reader<'a>(
             true,
             XZ_MEM_LIMIT_KB,
         ))),
+        Compression::Lz4 | Compression::Lzip | Compression::Lzop => {
+            Err(MergeError::UnsupportedCompression(
+                compression
+                    .unsupported_name()
+                    .unwrap_or("unknown")
+                    .to_owned(),
+            ))
+        }
     }
 }
 

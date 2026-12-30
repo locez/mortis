@@ -156,6 +156,71 @@ pub(crate) fn parent_key_confined(resolved: &Path) -> Option<ParentKey> {
     Some((meta.dev(), meta.ino(), basename))
 }
 
+/// Joins a root-relative path string lexically beneath `root_norm` WITHOUT
+/// resolving intermediate symlinks (matching Portage `ConfigProtect`'s lexical
+/// `normalize_path(os.path.join(myroot, ...))`).
+pub(crate) fn join_logical_in_root(root_norm: &Path, rel: &str) -> PathBuf {
+    let norm = normalize_rel_path(rel);
+    if norm == "/" {
+        root_norm.to_path_buf()
+    } else {
+        root_norm.join(norm.trim_start_matches('/'))
+    }
+}
+
+/// Resolves `rel_under_eroot` under `eroot` strictly confined inside `root`,
+/// failing closed if `eroot` escapes `root`, if symlink traversal exceeds
+/// [`MAX_SYMLINK_HOPS`], OR if the resolved final leaf itself is a symlink (`SEC-5`).
+pub(crate) fn resolve_state_path_in_root(
+    root: &Path,
+    eroot: &Path,
+    rel_under_eroot: &str,
+) -> Result<PathBuf, MergeError> {
+    let root_norm = normalize_lexical(root);
+    let eroot_norm = normalize_lexical(eroot);
+    if eroot_norm.strip_prefix(&root_norm).is_err() {
+        return Err(MergeError::InvalidInput(format!(
+            "eroot '{}' is not under root '{}'",
+            eroot_norm.display(),
+            root_norm.display()
+        )));
+    }
+    let candidate = eroot_norm.join(rel_under_eroot.trim_start_matches('/'));
+    let resolved = resolve_in_root_path(&root_norm, &candidate, false)?;
+    if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(MergeError::Io {
+            path: resolved,
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing symlink state leaf for '{rel_under_eroot}'"),
+            ),
+        });
+    }
+    Ok(resolved)
+}
+
+/// Resolves `vdb_dir` strictly inside `root` whenever `vdb_dir` lies under
+/// `root`, rejecting symlink leaves (`SEC-5`).
+pub(crate) fn resolve_vdb_dir_in_root(root: &Path, vdb_dir: &Path) -> Result<PathBuf, MergeError> {
+    let root_norm = normalize_lexical(root);
+    let vdb_norm = normalize_lexical(vdb_dir);
+    let resolved = if vdb_norm.starts_with(&root_norm) {
+        resolve_in_root_path(&root_norm, &vdb_norm, false)?
+    } else {
+        vdb_norm
+    };
+    if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(MergeError::Io {
+            path: resolved,
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing symlink VDB directory",
+            ),
+        });
+    }
+    Ok(resolved)
+}
+
 /// Strips `root` from a confined path and returns a clean leading-`/` string.
 pub(crate) fn strip_root_rel(root: &Path, abs: &Path) -> String {
     let root_norm = normalize_lexical(root);

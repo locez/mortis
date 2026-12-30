@@ -16,9 +16,11 @@ use serde_json::ser::PrettyFormatter;
 
 use crate::MergeError;
 use crate::root_path::{ParentKey, normalize_rel_path, parent_key_confined, resolve_in_root_rel};
+use crate::safe_fs::read_regular_file_capped;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) const MAX_SYMLINK_CHAIN_HOPS: usize = 16;
+const MAX_PLIB_REGISTRY_BYTES: u64 = 32 * 1024 * 1024;
 
 /// One package slot's preserved library record in `preserved_libs_registry`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,19 +55,22 @@ impl PreservedLibRegistry {
         root: &Path,
         registry_path: &Path,
     ) -> Result<(Self, LockGuard), MergeError> {
+        reject_symlink_leaf(registry_path)?;
         let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
         fs::create_dir_all(parent).map_err(|source| MergeError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
         let guard = LockGuard::acquire_direct(registry_path)?;
+        reject_symlink_leaf(registry_path)?;
         let reg = Self::load_unlocked(root, registry_path)?;
         Ok((reg, guard))
     }
 
     fn load_unlocked(root: &Path, registry_path: &Path) -> Result<Self, MergeError> {
-        let raw = match fs::read_to_string(registry_path) {
-            Ok(s) => s,
+        reject_symlink_leaf(registry_path)?;
+        let bytes = match read_regular_file_capped(registry_path, MAX_PLIB_REGISTRY_BYTES) {
+            Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(source) => {
                 return Err(MergeError::Io {
@@ -74,10 +79,13 @@ impl PreservedLibRegistry {
                 });
             }
         };
+        let raw = std::str::from_utf8(&bytes).map_err(|e| {
+            MergeError::Vdb(format!("invalid UTF-8 in preserved_libs_registry: {e}"))
+        })?;
         if raw.trim().is_empty() {
             return Ok(Self::default());
         }
-        let parsed: BTreeMap<String, serde_json::Value> = serde_json::from_str(&raw)
+        let parsed: BTreeMap<String, serde_json::Value> = serde_json::from_str(raw)
             .map_err(|e| MergeError::Vdb(format!("invalid preserved_libs_registry JSON: {e}")))?;
 
         let mut entries = BTreeMap::new();
@@ -180,6 +188,7 @@ impl PreservedLibRegistry {
 
     /// Writes `preserved_libs_registry` atomically while the caller holds its lock.
     pub(crate) fn store_unlocked(&self, registry_path: &Path) -> Result<(), MergeError> {
+        reject_symlink_leaf(registry_path)?;
         let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
         fs::create_dir_all(parent).map_err(|source| MergeError::Io {
             path: parent.to_path_buf(),
@@ -385,6 +394,19 @@ pub(super) fn resolve_symlink_rel(sym_path: &str, target: &str) -> String {
             .unwrap_or_else(|| "/".to_owned());
         normalize_rel_path(&format!("{parent}/{target}"))
     }
+}
+
+fn reject_symlink_leaf(path: &Path) -> Result<(), MergeError> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(MergeError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing symlink preserved_libs_registry leaf",
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, MergeError> {

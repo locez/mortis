@@ -451,7 +451,7 @@ fn rejects_stale_root_mismatch_and_invalid_resume_shapes() {
     let eroot = TempEroot::new("stale-root");
     let norm = MtimeDb::normalize_root_str(eroot.path());
 
-    // `resume` targets "/" (mismatches temp eroot) -> dropped;
+    // `resume` targets unrelated "/other/root/" (not in Portage `trees`) -> dropped;
     // `resume_backup` matches temp eroot -> retained.
     let payload = json!({
         "info": {},
@@ -462,7 +462,7 @@ fn rejects_stale_root_mismatch_and_invalid_resume_shapes() {
         "resume": {
             "favorites": ["@world"],
             "mergelist": [
-                ["ebuild", "/", "dev-libs/stale-1.0", "merge"]
+                ["ebuild", "/other/root/", "dev-libs/stale-1.0", "merge"]
             ],
             "myopts": { "--update": true }
         },

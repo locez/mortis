@@ -140,6 +140,7 @@ pub(crate) fn alloc_secure_staging_dir(
 pub struct PreparedBinpkg {
     cpv: String,
     slot: String,
+    repo: Option<String>,
     staging_dir: PathBuf,
     image_dir: PathBuf,
     build_info_dir: PathBuf,
@@ -285,7 +286,11 @@ pub fn prepare_binpkg_from_file(
     //   -> preinst -> sfperms (when !preinst) -> NEEDED.ELF.2 scan.
     // Defer `INSTALL_MASK` / `sfperms` / ELF prescan whenever any pre-mask hook
     // (`pkg_pretend`, `pkg_setup`, `instprep`) will run.
-    let has_bashrc = config.has_bashrc_for(&input.cpv, &slot);
+    let repo = input
+        .repo
+        .clone()
+        .or_else(|| read_trimmed(&extracted.metadata_dir.join("repository")));
+    let has_bashrc = config.has_bashrc_for(&input.cpv, &slot, repo.as_deref());
     let run_pretend = has_phase(&defined_phases, "pretend");
     let run_setup = has_phase(&defined_phases, "setup") || has_bashrc;
     let run_preinst = has_phase(&defined_phases, "preinst")
@@ -315,6 +320,7 @@ pub fn prepare_binpkg_from_file(
     Ok(PreparedBinpkg {
         cpv: input.cpv.clone(),
         slot,
+        repo,
         staging_dir,
         image_dir: extracted.image_dir,
         build_info_dir: extracted.metadata_dir,
@@ -342,6 +348,7 @@ pub fn commit_prepared_binpkg(
     let PreparedBinpkg {
         cpv,
         slot,
+        repo,
         staging_dir,
         image_dir,
         build_info_dir,
@@ -369,6 +376,7 @@ pub fn commit_prepared_binpkg(
         CoreMergeInput {
             cpv: &cpv,
             slot: &slot,
+            repo: repo.as_deref(),
             ebuild_path,
             build_dir: &staging_dir,
             image_dir: &image_dir,

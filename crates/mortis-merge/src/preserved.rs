@@ -2,9 +2,9 @@
 //! shared by [`crate::transaction`].
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use mortis_pms::Cpv;
@@ -194,7 +194,7 @@ pub(crate) fn commit_unmerge_vdb_and_preserved(
     counter: u64,
     preserve_strings: Vec<String>,
     report: &mut UnmergeReport,
-) -> Result<bool, MergeError> {
+) -> Result<(bool, bool), MergeError> {
     let (mut preserved_reg, reg_lock) = PreservedLibRegistry::load_locked(&config.root, reg_path)?;
     let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
 
@@ -225,7 +225,10 @@ pub(crate) fn commit_unmerge_vdb_and_preserved(
     {
         crate::sys_unix::fsync_dir(cat_dir).map_err(|e| io_err(cat_dir, e))?;
     }
-    Ok(report.touched_env_d && config.features.preserve_libs && has_entries)
+    // Match Portage `vartree.py:2355-2445, 3552-3570` (`MERGE-6`): still prune
+    // already-tracked unused preserved libs whenever `has_entries` is true even
+    // when `FEATURES=-preserve-libs`.
+    Ok((report.touched_env_d && has_entries, has_entries))
 }
 
 pub(crate) struct MergeCommitCtx<'a> {
@@ -558,24 +561,7 @@ pub(crate) fn read_vdb_contents(vdb_dir: &Path) -> Result<Vec<ContentsEntry>, Me
 }
 
 pub(crate) fn remove_dir_all_writable(dir: &Path) -> Result<(), MergeError> {
-    fn make_writable(p: &Path) {
-        let _ = fs::set_permissions(p, Permissions::from_mode(0o700));
-        if let Ok(rd) = fs::read_dir(p) {
-            for entry in rd.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    make_writable(&entry.path());
-                }
-            }
-        }
-    }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return Ok(());
-    };
-    if !meta.file_type().is_dir() {
-        return fs::remove_file(dir).map_err(|e| io_err(dir, e));
-    }
-    make_writable(dir);
-    fs::remove_dir_all(dir).map_err(|e| io_err(dir, e))
+    crate::safe_fs::remove_dir_all_writable_nofollow(dir)
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> MergeError {

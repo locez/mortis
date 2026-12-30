@@ -19,6 +19,7 @@ pub mod prepare;
 mod preserved;
 pub mod protect;
 mod root_path;
+mod safe_fs;
 mod sys_unix;
 pub mod transaction;
 mod unmerge_ops;
@@ -86,6 +87,9 @@ pub struct MergeFeatures {
     pub portage_bashrc: Option<PathBuf>,
     /// True when any active cascading profile defines `profile.bashrc`.
     pub profile_bashrc: bool,
+    /// Resolved cascading profile directories from [`PortageConfig::profiles`]
+    /// (including cross-repo `repo:path` parents and `/etc/portage/profile`).
+    pub profile_paths: Vec<PathBuf>,
 }
 
 impl MergeFeatures {
@@ -126,6 +130,7 @@ impl Default for MergeFeatures {
             infopath: Vec::new(),
             portage_bashrc: None,
             profile_bashrc: false,
+            profile_paths: Vec::new(),
         }
     }
 }
@@ -204,7 +209,7 @@ impl MergeConfig {
             .get("CONFIG_PROTECT_MASK")
             .map(|raw| resolve_incremental_tokens(raw))
             .unwrap_or_default();
-        let collision_ignore = config
+        let mut collision_ignore: Vec<String> = config
             .vars
             .get("COLLISION_IGNORE")
             .map(|raw| raw.split_whitespace().map(str::to_owned).collect())
@@ -217,6 +222,7 @@ impl MergeConfig {
 
         let has = |feat: &str| config.features.contains(feat);
         let (nodoc, noman, noinfo) = (has("nodoc"), has("noman"), has("noinfo"));
+        let packdebug = has("packdebug");
         let mut install_mask: Vec<String> = config
             .vars
             .get("INSTALL_MASK")
@@ -234,10 +240,22 @@ impl MergeConfig {
             }
         }
         let has_user_bashrc = config_root.join("etc/portage/bashrc").is_file();
-        let uninstall_ignore = match config.vars.get("UNINSTALL_IGNORE") {
+        let mut uninstall_ignore: Vec<String> = match config.vars.get("UNINSTALL_IGNORE") {
             Some(raw) => raw.split_whitespace().map(str::to_owned).collect(),
             None => vec!["/lib/modules/*".to_owned()],
         };
+        if packdebug {
+            // Match Portage `const.py:113` (`PACKDEBUG_PATH`) and
+            // `vartree.py:2878-2883, 3944-3953`: retain debug tarballs across
+            // unmerge/upgrade and ignore collisions with orphaned tarballs.
+            const PACKDEBUG_GLOB: &str = "/usr/lib/debug/.tarball/*";
+            if !uninstall_ignore.iter().any(|p| p == PACKDEBUG_GLOB) {
+                uninstall_ignore.push(PACKDEBUG_GLOB.to_owned());
+            }
+            if !collision_ignore.iter().any(|p| p == PACKDEBUG_GLOB) {
+                collision_ignore.push(PACKDEBUG_GLOB.to_owned());
+            }
+        }
         let mut infopath = Vec::new();
         for key in ["INFOPATH", "INFODIR"] {
             if let Some(raw) = config.vars.get(key) {
@@ -255,10 +273,10 @@ impl MergeConfig {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let profile_bashrc = config
-            .profiles
+        let profile_paths: Vec<PathBuf> = config.profiles.iter().map(|p| p.path.clone()).collect();
+        let profile_bashrc = profile_paths
             .iter()
-            .any(|p| p.path.join("profile.bashrc").is_file());
+            .any(|p| p.join("profile.bashrc").is_file());
 
         let features = MergeFeatures {
             preserve_libs: has("preserve-libs"),
@@ -290,6 +308,7 @@ impl MergeConfig {
             infopath,
             portage_bashrc,
             profile_bashrc,
+            profile_paths,
         };
 
         Self {
@@ -332,7 +351,7 @@ impl MergeConfig {
     /// `<config_root>/etc/portage/env/<cat>/` (`${PN}`, `${PN}:${SLOT%/*}`,
     /// `${P}`, `${PF}`, matching `ebuild.sh` `__source_env_files`) exists and
     /// must fire lifecycle hooks.
-    pub fn has_bashrc_for(&self, cpv: &str, slot: &str) -> bool {
+    pub fn has_bashrc_for(&self, cpv: &str, slot: &str, repo: Option<&str>) -> bool {
         if self.has_user_bashrc
             || self.features.profile_bashrc
             || self
@@ -347,7 +366,13 @@ impl MergeConfig {
             return false;
         };
         let parsed_slot = slot.parse::<mortis_pms::Slot>().ok();
-        if has_profile_or_package_bashrc(&self.config_root, &parsed, parsed_slot.as_ref()) {
+        if has_profile_or_package_bashrc(
+            &self.config_root,
+            &self.features.profile_paths,
+            &parsed,
+            parsed_slot.as_ref(),
+            repo,
+        ) {
             return true;
         }
         let env_cat = self
@@ -426,9 +451,25 @@ impl MergeConfig {
 
 fn has_profile_or_package_bashrc(
     config_root: &Path,
+    resolved_profiles: &[PathBuf],
     cpv: &mortis_pms::Cpv,
     slot: Option<&mortis_pms::Slot>,
+    repo: Option<&str>,
 ) -> bool {
+    // Prefer the resolved cascading profile stack from `PortageConfig`
+    // (which resolves cross-repo `repo:path` parents and `/etc/portage/profile`,
+    // matching Portage `config.py:922-944`). Fall back to walking `make.profile`
+    // when a caller constructed `MergeConfig` manually without `PortageConfig`.
+    if !resolved_profiles.is_empty() {
+        for dir in resolved_profiles {
+            if dir.join("profile.bashrc").is_file()
+                || matches_package_bashrc(&dir.join("package.bashrc"), cpv, slot, repo)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     let mut visited = std::collections::HashSet::new();
     let mut stack = Vec::new();
     for start in [
@@ -447,7 +488,7 @@ fn has_profile_or_package_bashrc(
         if canon.join("profile.bashrc").is_file() {
             return true;
         }
-        if matches_package_bashrc(&canon.join("package.bashrc"), cpv, slot) {
+        if matches_package_bashrc(&canon.join("package.bashrc"), cpv, slot, repo) {
             return true;
         }
         if let Ok(parent_txt) = std::fs::read_to_string(canon.join("parent")) {
@@ -470,17 +511,37 @@ fn matches_package_bashrc(
     path: &Path,
     cpv: &mortis_pms::Cpv,
     slot: Option<&mortis_pms::Slot>,
+    repo: Option<&str>,
 ) -> bool {
     let mut files = Vec::new();
     if path.is_file() {
         files.push(path.to_path_buf());
-    } else if path.is_dir()
-        && let Ok(rd) = std::fs::read_dir(path)
-    {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_file() {
-                files.push(p);
+    } else if path.is_dir() {
+        // Recursive walk matching Portage `grabdict_package(..., recursive=1)`.
+        let mut dirs = vec![path.to_path_buf()];
+        let mut visited_dirs = std::collections::HashSet::new();
+        while let Some(dir) = dirs.pop() {
+            let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !visited_dirs.insert(canon) {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for ent in entries {
+                let name = ent.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') || name_str.ends_with('~') || name_str == "CVS" {
+                    continue;
+                }
+                let p = ent.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.is_file() {
+                    files.push(p);
+                }
             }
         }
     }
@@ -501,7 +562,7 @@ fn matches_package_bashrc(
                 continue;
             }
             if let Ok(pat) = atom_str.parse::<mortis_pms::PackagePattern>()
-                && pat.matches_pkg(cpv, slot, None)
+                && pat.matches_pkg(cpv, slot, repo)
             {
                 return true;
             }
@@ -530,6 +591,9 @@ pub enum MergeError {
     Store(StoreError),
     /// Malformed or unsupported binary package archive or compression stream.
     Archive(String),
+    /// Binary package uses a valid Portage compression format not handled natively
+    /// (e.g. `lz4`, `lzip`, `lzop`), allowing callers to delegate to Portage.
+    UnsupportedCompression(String),
     /// Blocking file collision under `collision-protect` or `protect-owned`.
     Collision {
         /// Colliding paths reported to the user.
@@ -556,6 +620,9 @@ impl fmt::Display for MergeError {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Store(e) => write!(f, "store error: {e}"),
             Self::Archive(msg) => write!(f, "archive error: {msg}"),
+            Self::UnsupportedCompression(fmt) => {
+                write!(f, "unsupported binary package compression: {fmt}")
+            }
             Self::Collision { paths, message } => {
                 write!(f, "file collision ({} path(s)): {message}", paths.len())
             }
@@ -790,106 +857,5 @@ impl<'a> MergeEngine<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merge_config_derives_paths_incrementals_and_features() {
-        let mut cfg = PortageConfig {
-            config_root: PathBuf::from("/mnt/cfg"),
-            root: PathBuf::from("/mnt/root"),
-            ..PortageConfig::default()
-        };
-        cfg.vars.insert("PORTAGE_TMPDIR".into(), "/mnt/tmp".into());
-        cfg.vars.insert(
-            "CONFIG_PROTECT".into(),
-            "/etc /usr/share -/usr/share /var/lib".into(),
-        );
-        cfg.vars
-            .insert("CONFIG_PROTECT_MASK".into(), "/etc/env.d /etc/gconf".into());
-        cfg.vars.insert(
-            "COLLISION_IGNORE".into(),
-            "/lib/modules/* /usr/share/info/dir".into(),
-        );
-        cfg.vars.insert(
-            "PORTAGE_XATTR_EXCLUDE".into(),
-            "btrfs.* security.evm".into(),
-        );
-        cfg.vars.insert("INSTALL_MASK".into(), "*.la".into());
-        cfg.features.insert("preserve-libs".into());
-        cfg.features.insert("collision-protect".into());
-        cfg.features.insert("xattr".into());
-        cfg.features.insert("sfperms".into());
-        cfg.features.insert("nodoc".into());
-        cfg.features.insert("binpkg-docompress".into());
-
-        let m = MergeConfig::from_portage_config(&cfg);
-        assert_eq!(m.root, PathBuf::from("/mnt/root"));
-        assert_eq!(m.eroot, PathBuf::from("/mnt/root"));
-        assert_eq!(m.vdb_dir, PathBuf::from("/mnt/root/var/db/pkg"));
-        assert_eq!(m.tmpdir, PathBuf::from("/mnt/tmp"));
-        assert_eq!(m.config_protect, vec!["/etc", "/var/lib"]);
-        assert_eq!(m.config_protect_mask, vec!["/etc/env.d", "/etc/gconf"]);
-        assert_eq!(m.collision_ignore.len(), 2);
-        assert_eq!(m.xattr_exclude.len(), 2);
-        assert_eq!(m.install_mask, vec!["*.la", "/usr/share/doc"]);
-        assert!(!m.has_user_bashrc);
-        assert!(m.features.preserve_libs && m.features.collision_protect && m.features.xattr);
-        assert!(m.features.sfperms && m.features.nodoc && m.features.needs_instprep);
-        assert!(!m.features.protect_owned && !m.features.noconfmem && !m.features.noman);
-
-        // Per-package `/etc/portage/package.env` + `/etc/portage/env/<cat>/<pn>` bashrc.
-        let tmp = std::env::temp_dir().join(format!("mortis-penv-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("etc/portage/env/app-misc")).unwrap();
-        std::fs::write(
-            tmp.join("etc/portage/env/app-misc/foo"),
-            "post_pkg_preinst() { :; }\n",
-        )
-        .unwrap();
-        cfg.user_package_env
-            .push(("app-misc/foo".into(), vec!["extra.conf".into()]));
-        let mut ev = std::collections::BTreeMap::new();
-        ev.insert("INSTALL_MASK".into(), "/usr/share/drop".into());
-        ev.insert("FEATURES".into(), "-sfperms unmerge-orphans".into());
-        ev.insert("CONFIG_PROTECT".into(), "-* /forbidden".into());
-        cfg.env_files.insert("extra.conf".into(), ev);
-        let mut m2 = m.clone();
-        m2.config_root = tmp.clone();
-        m2.apply_package_env(&cfg, "app-misc/foo-1.0-r1", "0", None);
-        assert!(m2.install_mask.iter().any(|p| p == "/usr/share/drop"));
-        assert!(!m2.features.sfperms && m2.features.unmerge_orphans);
-        assert_eq!(
-            m2.config_protect,
-            vec!["/etc", "/var/lib"],
-            "CONFIG_PROTECT must ignore package.env (global_only_vars)"
-        );
-        assert!(m2.has_bashrc_for("app-misc/foo-1.0-r1", "0"));
-        assert!(!m2.has_bashrc_for("app-misc/other-1.0", "0"));
-
-        // Process env_overrides beat package.env (env > pkg > conf) and FEATURES="-*".
-        cfg.make_conf
-            .insert("INSTALL_MASK".into(), "/usr/share/conf".into());
-        cfg.make_conf
-            .insert("FEATURES".into(), "preserve-libs sfperms".into());
-        cfg.env_overrides
-            .insert("INSTALL_MASK".into(), String::new());
-        cfg.env_overrides
-            .insert("FEATURES".into(), "sfperms".into());
-        cfg.env_files
-            .get_mut("extra.conf")
-            .unwrap()
-            .insert("FEATURES".into(), "-* unmerge-orphans".into());
-        let mut m3 = m.clone();
-        m3.apply_package_env(&cfg, "app-misc/foo-1.0-r1", "0", None);
-        assert!(
-            m3.install_mask.is_empty(),
-            "env INSTALL_MASK=\"\" must clear package.env INSTALL_MASK"
-        );
-        assert!(
-            !m3.features.preserve_libs && m3.features.unmerge_orphans && m3.features.sfperms,
-            "FEATURES=\"-*\" clears pre-env then env_overrides re-applies sfperms"
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;

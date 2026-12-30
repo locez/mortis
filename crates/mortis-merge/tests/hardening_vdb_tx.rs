@@ -862,7 +862,7 @@ fn vdb2_suidctl_selinux_profile_bashrc_and_portage_bashrc_force_preinst() {
     let prof = fx2.cfg.config_root.join("etc/portage/make.profile");
     fs::create_dir_all(&prof).unwrap();
     fs::write(prof.join("profile.bashrc"), "post_pkg_postinst() { :; }\n").unwrap();
-    assert!(fx2.cfg.has_bashrc_for("app-misc/any-1.0", "0"));
+    assert!(fx2.cfg.has_bashrc_for("app-misc/any-1.0", "0", None));
     let hook2 = RecHook(Mutex::new(Vec::new()));
     let inp2 = fx2.stage("app-misc/any-1.0", "0", "-", |img, _| {
         put(img, "/usr/bin/a", 0o755, b"x");
@@ -879,15 +879,15 @@ fn vdb2_suidctl_selinux_profile_bashrc_and_portage_bashrc_force_preinst() {
     let prof3 = fx3.cfg.config_root.join("etc/portage/make.profile");
     fs::create_dir_all(&prof3).unwrap();
     fs::write(prof3.join("package.bashrc"), "app-misc/target custom.sh\n").unwrap();
-    assert!(fx3.cfg.has_bashrc_for("app-misc/target-1.0", "0"));
-    assert!(!fx3.cfg.has_bashrc_for("app-misc/other-1.0", "0"));
+    assert!(fx3.cfg.has_bashrc_for("app-misc/target-1.0", "0", None));
+    assert!(!fx3.cfg.has_bashrc_for("app-misc/other-1.0", "0", None));
 
     // 4. Custom PORTAGE_BASHRC
     let mut fx4 = Fx::new("vdb2-custom-bashrc");
     let custom = fx4.dir.join("my-portage-bashrc");
     fs::write(&custom, "pre_pkg_preinst() { :; }\n").unwrap();
     fx4.cfg = fx4.cfg.clone().with_portage_bashrc(Some(custom));
-    assert!(fx4.cfg.has_bashrc_for("app-misc/any-1.0", "0"));
+    assert!(fx4.cfg.has_bashrc_for("app-misc/any-1.0", "0", None));
 }
 
 // ---------------------------------------------------------------------------
