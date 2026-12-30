@@ -38,7 +38,7 @@ pub(crate) fn load_portage_config(cfg: &SolverConfig) -> Result<PortageConfig, S
 
 /// Loads repositories, VDB, and binpkgs in parallel using an already-loaded
 /// [`PortageConfig`], refreshing remote binhost `Packages` indexes first when
-/// `request.getbinpkg` (`-g`/`-G`) is active (`PAR-3`).
+/// `request.getbinpkg` (`-g`/`-G`) or `FEATURES="getbinpkg"` is active (`PAR-3`).
 pub(crate) fn load_solver_data_for_request(
     config: PortageConfig,
     request: &ResolveRequest,
@@ -46,7 +46,7 @@ pub(crate) fn load_solver_data_for_request(
     color: ColorChoice,
 ) -> Result<(SolverData, u64), String> {
     let mut in_memory = std::collections::BTreeMap::new();
-    if request.getbinpkg && !config.binrepos.is_empty() {
+    if (request.getbinpkg || config.features.contains("getbinpkg")) && !config.binrepos.is_empty() {
         let transport = HttpTransport::from_make_conf(&config.make_conf);
         let report = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -667,30 +667,40 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = Arc::clone(&hits);
         let srv = std::thread::spawn(move || {
-            if let Ok((mut sock, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf);
-                hits_bg.fetch_add(1, Ordering::SeqCst);
-                let _ = sock.write_all(reply.as_bytes());
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf);
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock.write_all(reply.as_bytes());
+                }
             }
         });
 
-        let mut cfg = PortageConfig {
-            root: dir.clone(),
-            pkgdir: dir.join("pkgdir"),
-            binrepos: vec![mortis_store::config::BinrepoConfig {
-                name: "loopback".into(),
-                sync_uri: format!("http://{addr}/amd64"),
+        let mk_cfg = |sub: &str, feat_getbinpkg: bool| {
+            let root = dir.join(sub);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut cfg = PortageConfig {
+                root: root.clone(),
+                pkgdir: root.join("pkgdir"),
+                binrepos: vec![mortis_store::config::BinrepoConfig {
+                    name: "loopback".into(),
+                    sync_uri: format!("http://{addr}/amd64"),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
+            };
+            if feat_getbinpkg {
+                cfg.features.insert("getbinpkg".into());
+            }
+            cfg.make_conf.insert("no_proxy".into(), "127.0.0.1".into());
+            cfg
         };
-        cfg.make_conf.insert("no_proxy".into(), "127.0.0.1".into());
 
-        // 1. Without `-g`/`-G`: must NOT hit network.
+        // 1. Without `-g`/`-G` and without `FEATURES="getbinpkg"`: must NOT hit network.
         let req_local = ResolveRequest::default();
         let (data_no_g, _) = load_solver_data_for_request(
-            cfg.clone(),
+            mk_cfg("no-g", false),
             &req_local,
             Verbosity::Quiet,
             ColorChoice::Never,
@@ -699,16 +709,35 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         assert!(data_no_g.binpkgs.is_empty());
 
-        // 2. With `-g`: refreshes `Packages` into `<eroot>/var/cache/edb/binhost/...` and loads it!
+        // 2. With `FEATURES="getbinpkg"` and `request.getbinpkg == false`: MUST refresh and load!
+        let (data_feat, _) = load_solver_data_for_request(
+            mk_cfg("feat-g", true),
+            &req_local,
+            Verbosity::Quiet,
+            ColorChoice::Never,
+        )
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(data_feat.binpkgs.len(), 1);
+        assert_eq!(
+            data_feat.binpkgs.packages[0].cpv.to_string(),
+            "app-misc/remote-demo-1.0"
+        );
+
+        // 3. With `-g` (`request.getbinpkg == true`): refreshes into `<eroot>/var/cache/edb/binhost/...` and loads it!
         let req_g = ResolveRequest {
             getbinpkg: true,
             ..ResolveRequest::default()
         };
-        let (data_g, _) =
-            load_solver_data_for_request(cfg, &req_g, Verbosity::Quiet, ColorChoice::Never)
-                .unwrap();
+        let (data_g, _) = load_solver_data_for_request(
+            mk_cfg("cli-g", false),
+            &req_g,
+            Verbosity::Quiet,
+            ColorChoice::Never,
+        )
+        .unwrap();
         srv.join().unwrap();
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(data_g.binpkgs.len(), 1);
         assert_eq!(
             data_g.binpkgs.packages[0].cpv.to_string(),
