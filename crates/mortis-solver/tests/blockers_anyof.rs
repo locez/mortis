@@ -498,3 +498,86 @@ fn any_of_prefers_in_graph_vdb_over_orphan_vdb_and_preserves_nested_blocker_tier
     );
     assert!(cpvs(&p_nblk).contains(&"app-misc/viable-y-1.0"));
 }
+
+fn overlapping_anyof_eco(bdepend: &str, enable_new: bool) -> EcoBuilder {
+    let mut eco = EcoBuilder::new();
+    eco.repo("app-misc/interp-1").slot("1");
+    eco.repo("app-misc/interp-2").slot("2");
+    eco.vdb("app-misc/interp-1").slot("1");
+
+    eco.repo("app-misc/module-1").iuse("+old -new");
+    if enable_new {
+        eco.vdb("app-misc/module-1")
+            .iuse("+old -new")
+            .use_flags(&["new"]);
+        eco.make_use("-old new");
+    } else {
+        eco.vdb("app-misc/module-1")
+            .iuse("+old -new")
+            .use_flags(&["old"]);
+        eco.make_use("old -new");
+    }
+
+    eco.repo("app-misc/consumer-1").bdepend(bdepend);
+    eco.vdb("app-misc/consumer-1").bdepend(bdepend);
+    eco
+}
+
+/// Regression for issue #13 (`docs/COMPATIBILITY.md` §5): overlapping
+/// `python-any-r1`-style `BDEPEND` `|| ( ... )` groups must reuse the installed
+/// slot under `-1` when it satisfies both groups instead of pulling an unused
+/// newer slot via Portage's `_overlap_dnf` + `minimize_slots` promotion quirk,
+/// while still installing the newer slot when USE requires it or under `-uD`.
+#[test]
+fn overlapping_anyof_reuses_installed_slot_without_update() {
+    let g1 = "|| ( app-misc/interp:2 app-misc/interp:1 )";
+    let g2 = "|| ( ( app-misc/interp:2 app-misc/module[new] ) ( app-misc/interp:1 app-misc/module[old] ) )";
+    let g1_then_g2 = format!("{g1} {g2}");
+    let g2_then_g1 = format!("{g2} {g1}");
+
+    // With `old` enabled and no `--update`, single groups and both overlapping
+    // orders must only rebuild `consumer-1` without installing `interp:2`.
+    for (label, bdepend) in [
+        ("first-alone", g1),
+        ("second-alone", g2),
+        ("g1-then-g2", g1_then_g2.as_str()),
+        ("g2-then-g1", g2_then_g1.as_str()),
+    ] {
+        let mut r = req(&["app-misc/consumer"]);
+        r.oneshot = true;
+        let plan = Engine::resolve_loaded(&overlapping_anyof_eco(bdepend, false).build(), &r);
+        assert!(plan.is_resolved(), "{label}: {:?}", plan.conflict);
+        assert_eq!(
+            cpvs(&plan),
+            ["app-misc/consumer-1"],
+            "{label}: must reuse installed interp:1 without pulling unused interp:2"
+        );
+    }
+
+    // With `new` enabled instead of `old`, both orders must install `interp:2` `[NS]`.
+    for (label, bdepend) in [
+        ("g1-then-g2-new", g1_then_g2.as_str()),
+        ("g2-then-g1-new", g2_then_g1.as_str()),
+    ] {
+        let mut r = req(&["app-misc/consumer"]);
+        r.oneshot = true;
+        let plan = Engine::resolve_loaded(&overlapping_anyof_eco(bdepend, true).build(), &r);
+        assert!(plan.is_resolved(), "{label}: {:?}", plan.conflict);
+        assert_eq!(
+            cpvs(&plan),
+            ["app-misc/interp-2", "app-misc/consumer-1"],
+            "{label}"
+        );
+        assert_eq!(plan.actions[0].change, ChangeKind::NewSlot, "{label}");
+    }
+
+    // With `-uD` (`want_update = true`), Portage parity stays intact and pulls `interp:2` `[NS]`.
+    let mut r_ud = req(&["app-misc/consumer"]);
+    r_ud.oneshot = true;
+    r_ud.update = true;
+    r_ud.deep = true;
+    let plan_ud = Engine::resolve_loaded(&overlapping_anyof_eco(&g1_then_g2, false).build(), &r_ud);
+    assert!(plan_ud.is_resolved(), "{:?}", plan_ud.conflict);
+    assert_eq!(cpvs(&plan_ud), ["app-misc/interp-2"]);
+    assert_eq!(plan_ud.actions[0].change, ChangeKind::NewSlot);
+}
