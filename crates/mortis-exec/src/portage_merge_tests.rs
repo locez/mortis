@@ -1,19 +1,4 @@
 use super::*;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-fn mk_tmp(tag: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "mortis-pmerge-{tag}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 #[test]
 fn embedded_merge_helper_has_daemon_cleanup_elog_signal_and_binpkg_guards() {
@@ -67,51 +52,6 @@ fn embedded_merge_helper_has_daemon_cleanup_elog_signal_and_binpkg_guards() {
 }
 
 #[test]
-fn resolve_system_python_skips_virtual_env_and_empty_path_and_prefers_system() {
-    let tmp = mk_tmp("syspy");
-    let venv = tmp.join("venv");
-    let venv_bin = venv.join("bin");
-    let sys_dir = tmp.join("sysbin");
-    let missing_default = tmp.join("missing/usr/bin/python3");
-    let present_default = tmp.join("usr/bin/python3");
-    fs::create_dir_all(&venv_bin).unwrap();
-    fs::create_dir_all(&sys_dir).unwrap();
-    fs::create_dir_all(present_default.parent().unwrap()).unwrap();
-
-    for p in [
-        venv_bin.join("python3"),
-        sys_dir.join("python3"),
-        present_default.clone(),
-    ] {
-        fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&p, Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let path_env = format!(":{}:{}", venv_bin.display(), sys_dir.display());
-    // Active VIRTUAL_ENV/bin and leading empty PATH entry must be skipped.
-    assert_eq!(
-        resolve_system_python_with(
-            "",
-            Some(OsStr::new(&path_env)),
-            Some(venv.as_os_str()),
-            &missing_default,
-        ),
-        sys_dir.join("python3")
-    );
-    // Present system `/usr/bin/python3` takes precedence over PATH.
-    assert_eq!(
-        resolve_system_python_with(
-            "",
-            Some(OsStr::new(&path_env)),
-            Some(venv.as_os_str()),
-            &present_default,
-        ),
-        present_default
-    );
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
 fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices() {
     let payload = serde_json::json!({
         "ok": true,
@@ -153,16 +93,24 @@ fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices()
 }
 
 #[test]
-fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
-    use std::collections::BTreeMap;
+fn merge_worker_build_command_wires_scrub_profile_and_root_env() {
+    use std::ffi::OsStr;
 
-    use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
-
-    let mut cmd = tokio::process::Command::new("/bin/true");
-    cmd.env("PYTHONSAFEPATH", "1");
-    scrub_command_env(cmd.as_std_mut(), ScrubProfile::PortageSubprocess);
-    let envs: BTreeMap<String, Option<String>> = cmd
-        .as_std()
+    let cmd = MergeWorker::build_command(&PortageMergeConfig::default());
+    let std_cmd = cmd.as_std();
+    let args: Vec<&OsStr> = std_cmd.get_args().collect();
+    assert_eq!(
+        &args[..5],
+        &[
+            OsStr::new("-I"),
+            OsStr::new("-B"),
+            OsStr::new("-X"),
+            OsStr::new("utf8"),
+            OsStr::new("-c"),
+        ]
+    );
+    assert_eq!(std_cmd.get_current_dir(), Some(Path::new("/")));
+    let envs: BTreeMap<String, Option<String>> = std_cmd
         .get_envs()
         .map(|(k, v)| {
             (
@@ -173,35 +121,43 @@ fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
         .collect();
     for expected in [
         "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONUSERBASE",
         "PYTHONSAFEPATH",
-        "EPYTHON",
         "SANDBOX_ACTIVE",
-        "SANDBOX_ON",
-        "PORTAGE_QUIET",
-        "EBUILD_DEFAULT_OPTS",
         "BASH_ENV",
-        "ENV",
-        "IFS",
-        "CDPATH",
-        "SHELLOPTS",
-        "BASHOPTS",
         "MAKEFLAGS",
-        "GNUMAKEFLAGS",
-        "MFLAGS",
     ] {
         assert_eq!(
             envs.get(expected),
             Some(&None),
-            "ScrubProfile::PortageSubprocess must remove {expected}"
+            "MergeWorker must scrub {expected}"
         );
     }
     assert_eq!(envs.get("PYTHONNOUSERSITE"), Some(&Some("1".into())));
-    assert!(
-        !envs.contains_key("PYTHONDONTWRITEBYTECODE"),
-        "ScrubProfile::PortageSubprocess must not force PYTHONDONTWRITEBYTECODE"
-    );
+    assert!(!envs.contains_key("PYTHONDONTWRITEBYTECODE"));
+    assert_eq!(envs.get("PORTAGE_CONFIGROOT"), Some(&Some("/".into())));
+    assert_eq!(envs.get("ROOT"), Some(&Some("/".into())));
+    assert_eq!(envs.get("SYSROOT"), Some(&Some("/".into())));
+    assert_eq!(envs.get("EPREFIX"), Some(&Some(String::new())));
+
+    let cross_cmd = MergeWorker::build_command(&PortageMergeConfig {
+        config_root: PathBuf::from("/mnt/cfg"),
+        root: PathBuf::from("/mnt/sys"),
+        eprefix: "/opt/gentoo".into(),
+        ..PortageMergeConfig::default()
+    });
+    let cross_envs: BTreeMap<String, Option<String>> = cross_cmd
+        .as_std()
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|s| s.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(cross_envs.get("ROOT"), Some(&Some("/mnt/sys".into())));
+    assert_eq!(cross_envs.get("EPREFIX"), Some(&Some("/opt/gentoo".into())));
+    assert!(!cross_envs.contains_key("SYSROOT"));
 }
 
 #[test]

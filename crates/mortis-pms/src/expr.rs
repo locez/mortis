@@ -767,13 +767,13 @@ pub fn parse_dep_expr(input: &str) -> Result<DepExpr<DepAtom>, ParseError> {
 }
 
 /// RFC 3986 §3.1 URI scheme: `[A-Za-z][A-Za-z0-9+.-]*`.
-fn valid_uri_scheme(scheme: &str) -> bool {
+pub(crate) fn valid_uri_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn valid_src_uri_filename(name: &str) -> bool {
+pub(crate) fn valid_src_uri_filename(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."

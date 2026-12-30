@@ -299,3 +299,60 @@ fn load_vdb_names_handles_missing_dir_skips_merging_and_reads_lazy_metadata() {
         (String::new(), String::new())
     );
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn read_vdb_field_in_root_enforces_format1_precedence_unnormalized_paths_and_nofollow() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempVdb::new("confined-field");
+    let root = tmp.0.join("guest");
+    let outside = tmp.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("host-provides"), "x86_64: libescape.so.1\n").unwrap();
+
+    // (a) Fresh `#format=1` metadata is authoritative even when PROVIDES is a symlink
+    //     or REQUIRES is omitted in metadata while a stale/symlink REQUIRES exists on disk.
+    let pkg_dir = root.join("var/db/pkg/dev-libs/foo-1.0");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    symlink(outside.join("host-provides"), pkg_dir.join("PROVIDES")).unwrap();
+    symlink(outside.join("host-provides"), pkg_dir.join("REQUIRES")).unwrap();
+    let meta_path = pkg_dir.join("metadata");
+    fs::write(&meta_path, "#format=1\nPROVIDES=x86_64: libmeta.so.1\n").unwrap();
+    let st = fs::metadata(&pkg_dir).unwrap();
+    let mtime_ns = dir_mtime_ns(&st);
+    fs::write(
+        &meta_path,
+        format!("#format=1\nPROVIDES=x86_64: libmeta.so.1\n#dir_mtime={mtime_ns}\n"),
+    )
+    .unwrap();
+
+    // (b) Unnormalized root & pkg_dir (trailing `/` and `.`) still resolve cleanly.
+    let unnorm_root = PathBuf::from(format!("{}/./", root.display()));
+    let unnorm_pkg = PathBuf::from(format!("{}/./var/db/pkg/dev-libs/foo-1.0/", root.display()));
+    assert_eq!(
+        read_vdb_field_in_root(&unnorm_root, &unnorm_pkg, "PROVIDES").as_deref(),
+        Some("x86_64: libmeta.so.1")
+    );
+    // Omitted consolidated key in fresh `#format=1` MUST return None (never fall back to symlink).
+    assert_eq!(
+        read_vdb_field_in_root(&unnorm_root, &unnorm_pkg, "REQUIRES"),
+        None
+    );
+
+    // (c) Stale metadata falls back to regular file only, rejecting symlinks, FIFOs, and dirs.
+    fs::write(
+        &meta_path,
+        "#format=1\nPROVIDES=x86_64: libstale.so.1\n#dir_mtime=1\n",
+    )
+    .unwrap();
+    assert_eq!(read_vdb_field_in_root(&root, &pkg_dir, "PROVIDES"), None);
+    let fifo = pkg_dir.join("FIFO_KEY");
+    let c_fifo = crate::sys::safe_fs::path_to_cstring(&fifo).unwrap();
+    // SAFETY: `c_fifo` is NUL-terminated and `0o600` is a valid POSIX FIFO mode.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(read_vdb_field_in_root(&root, &pkg_dir, "FIFO_KEY"), None);
+    fs::create_dir_all(pkg_dir.join("DIR_KEY")).unwrap();
+    assert_eq!(read_vdb_field_in_root(&root, &pkg_dir, "DIR_KEY"), None);
+    assert_eq!(read_vdb_field_in_root(&root, &pkg_dir, "../escape"), None);
+}

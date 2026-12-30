@@ -351,29 +351,35 @@ pub fn fchmod_regular_at_nofollow(
     name: &CStr,
     transform: impl FnOnce(u32) -> u32,
 ) -> io::Result<()> {
-    // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
-    let fd = unsafe {
-        libc::openat(
-            dir_fd,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let open_res = loop {
+        // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
+        if fd >= 0 {
+            break Ok(fd);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            break Err(err);
+        }
     };
-    if fd >= 0 {
-        // SAFETY: `fd` is a valid newly opened descriptor.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let st = fstat_fd(owned.as_raw_fd())?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    let err = match open_res {
+        Ok(fd) => {
+            // SAFETY: `fd` is a valid newly opened descriptor.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let st = fstat_fd(owned.as_raw_fd())?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Ok(());
+            }
+            let cur = st.st_mode & 0o7777;
+            let next = transform(cur) & 0o7777;
+            if next != cur {
+                fchmod_fd(owned.as_raw_fd(), next)?;
+            }
             return Ok(());
         }
-        let cur = st.st_mode & 0o7777;
-        let next = transform(cur) & 0o7777;
-        if next != cur {
-            fchmod_fd(owned.as_raw_fd(), next)?;
-        }
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
+        Err(err) => err,
+    };
     if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOENT)) {
         return Ok(());
     }

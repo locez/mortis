@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    DepAtom, DepExpr, SlotDep, Version, parse_dep_expr, parse_license, parse_restrict_or_properties,
+    DepAtom, DepExpr, SlotDep, Version, parse_dep_expr, parse_license,
+    parse_restrict_or_properties, parse_src_uri,
 };
 
 /// Deterministic SplitMix64 PRNG (zero external dependencies).
@@ -151,6 +152,39 @@ fn assert_misc_expr_sound(raw: &str, allow_any_of: bool, valid_flag: &impl Fn(&s
         assert!(
             oracle_misc_expr_ok(raw, allow_any_of, valid_flag),
             "soundness violation in fast_misc_expr_ok({raw:?}, allow_any_of={allow_any_of})"
+        );
+    }
+}
+
+fn oracle_src_uri_ok(raw: &str, eapi: &str, valid_flag: &impl Fn(&str) -> bool) -> bool {
+    let Ok(expr) = parse_src_uri(raw) else {
+        return false;
+    };
+    if expr.validate_eapi(eapi).is_err() {
+        return false;
+    }
+    let mut stack = vec![&expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            DepExpr::Item(_) => {}
+            DepExpr::AllOf(v) | DepExpr::AnyOf(v) => stack.extend(v.iter().rev()),
+            DepExpr::UseCond { flag, body, .. } => {
+                if !valid_flag(flag) {
+                    return false;
+                }
+                stack.extend(body.iter().rev());
+            }
+        }
+    }
+    true
+}
+
+fn assert_src_uri_sound(raw: &str, eapi_num: u32, valid_flag: &impl Fn(&str) -> bool) {
+    if fast_src_uri_ok(raw, eapi_num, valid_flag) {
+        let eapi = eapi_num.to_string();
+        assert!(
+            oracle_src_uri_ok(raw, &eapi, valid_flag),
+            "soundness violation in fast_src_uri_ok({raw:?}, eapi={eapi_num})"
         );
     }
 }
@@ -724,5 +758,145 @@ fn differential_fuzz_dep_atoms_and_exprs_and_misc() {
     assert_eq!(
         fast_misc_hits, valid_misc,
         "expected 100% fast-path hit rate on valid misc expressions"
+    );
+}
+
+#[test]
+fn src_uri_handcrafted_eapi_gating_and_differential_fuzz() {
+    let valid_flag = |f: &str| matches!(f, "foo" | "bar" | "doc" | "minimal");
+
+    for (raw, eapi_num, expected) in [
+        ("", 8, true),
+        ("   \t\n  ", 0, true),
+        ("https://example.com/a.tar.gz", 0, true),
+        ("mirror://gnu/gcc/gcc-14.2.0.tar.xz", 0, true),
+        ("bare-file_1.0.tar.gz", 0, true),
+        ("fetch+bare.tar.gz", 0, true),
+        ("foo? ( https://example.com/a.tar.gz )", 0, true),
+        ("!bar? ( ( bare.tar.gz ) )", 8, true),
+        ("foo? ( )", 8, true),
+        ("( )", 8, true),
+        // `->` rename requires EAPI >= 2 and URI with `://`:
+        ("https://example.com/v1.tar.gz -> foo-1.tar.gz", 1, false),
+        ("https://example.com/v1.tar.gz -> foo-1.tar.gz", 2, true),
+        ("https://example.com/download/ -> safe.tar.gz", 2, true),
+        ("https://example.com/download? -> query.tar.gz", 8, true),
+        ("bare.tar.gz -> renamed.tar.gz", 8, false),
+        // `fetch+` / `mirror+` require EAPI >= 8:
+        ("fetch+https://example.com/a.tar.gz", 7, false),
+        ("mirror+https://example.com/a.tar.gz", 7, false),
+        ("fetch+https://example.com/a.tar.gz", 8, true),
+        ("mirror+http://example.com/a.tar.gz -> b.tar.gz", 8, true),
+        ("fetch+https://example.com/a.tar.gz", 9, true),
+        // Unsupported EAPI > 9:
+        ("https://example.com/a.tar.gz", 10, false),
+        // Syntax / operator / filename / scheme / flag errors:
+        ("|| ( https://a/b.tar.gz )", 8, false),
+        ("^^ ( https://a/b.tar.gz )", 8, false),
+        ("?? ( https://a/b.tar.gz )", 8, false),
+        ("-> foo.tar.gz", 8, false),
+        ("https://a/b.tar.gz ->", 8, false),
+        ("https://a/b.tar.gz -> sub/file.tar.gz", 8, false),
+        ("https://a/b.tar.gz -> ..", 8, false),
+        ("https://a/b.tar.gz -> .", 8, false),
+        ("https://a/b.tar.gz -> (", 8, false),
+        ("https://a/b.tar.gz -> foo?", 8, false),
+        ("https://a/b.tar.gz -> a.tar.gz -> b.tar.gz", 8, false),
+        ("https://example.com", 8, false),
+        ("https://example.com/", 8, false),
+        ("https://example.com/..", 8, false),
+        ("123://example.com/a.tar.gz", 8, false),
+        ("://example.com/a.tar.gz", 8, false),
+        ("fetch+mirror+https://example.com/a.tar.gz", 8, false),
+        ("mirror+fetch+https://example.com/a.tar.gz", 8, false),
+        ("..", 8, false),
+        ("sub/file.tar.gz", 8, false),
+        ("sub\\file.tar.gz", 8, false),
+        ("https://a/b\x07c.tar.gz", 8, false),
+        ("undeclared? ( https://example.com/a.tar.gz )", 8, false),
+        ("foo? https://example.com/a.tar.gz", 8, false),
+        ("foo?", 8, false),
+        ("( https://example.com/a.tar.gz", 8, false),
+        ("https://example.com/a.tar.gz )", 8, false),
+    ] {
+        let eapi = eapi_num.to_string();
+        assert_eq!(
+            fast_src_uri_ok(raw, eapi_num, &valid_flag),
+            expected,
+            "fast_src_uri_ok({raw:?}, eapi={eapi_num})"
+        );
+        assert_eq!(
+            oracle_src_uri_ok(raw, &eapi, &valid_flag),
+            expected,
+            "oracle mismatch for {raw:?} eapi={eapi_num}"
+        );
+    }
+
+    // Non-ASCII conservatively returns false on fast path (fail-closed) while AST accepts UTF-8.
+    let utf8_uri = "https://example.com/café.tar.gz";
+    assert!(!fast_src_uri_ok(utf8_uri, 8, &valid_flag));
+    assert!(oracle_src_uri_ok(utf8_uri, "8", &valid_flag));
+
+    // Nesting depth matches MAX_NESTING_DEPTH exactly.
+    let at_limit = format!(
+        "{}https://example.com/a.tar.gz{}",
+        "foo? ( ".repeat(MAX_NESTING_DEPTH),
+        " )".repeat(MAX_NESTING_DEPTH)
+    );
+    let over_limit = format!(
+        "{}https://example.com/a.tar.gz{}",
+        "foo? ( ".repeat(MAX_NESTING_DEPTH + 1),
+        " )".repeat(MAX_NESTING_DEPTH + 1)
+    );
+    assert!(fast_src_uri_ok(&at_limit, 8, &valid_flag));
+    assert!(oracle_src_uri_ok(&at_limit, "8", &valid_flag));
+    assert!(!fast_src_uri_ok(&over_limit, 8, &valid_flag));
+    assert!(!oracle_src_uri_ok(&over_limit, "8", &valid_flag));
+
+    // Seeded differential fuzz over generated valid and mutated SRC_URI strings across EAPI 0-9.
+    let mut rng = Rng::new(0x5352_4355_5249_0001);
+    let entries = [
+        "https://example.com/pkg-1.0.tar.gz",
+        "mirror://gnu/foo/foo-2.tar.xz",
+        "https://example.com/dl/ -> renamed-1.0.tar.gz",
+        "https://example.com/get? -> query-1.0.tar.gz",
+        "fetch+https://example.com/manual.pdf -> manual-1.pdf",
+        "mirror+http://example.com/data.bin",
+        "bare_distfile-1.0.tar.bz2",
+    ];
+    let mut valid_count = 0usize;
+    let mut fast_hits = 0usize;
+    for i in 0..1_500 {
+        let eapi_num = (i % 10) as u32;
+        let eapi = eapi_num.to_string();
+        let e1 = *rng.pick(&entries);
+        let e2 = *rng.pick(&entries);
+        let expr = match i % 4 {
+            0 => format!("{e1} {e2}"),
+            1 => format!("foo? ( {e1} !bar? ( {e2} ) )"),
+            2 => format!("( {e1} ) doc? ( {e2} )"),
+            _ => format!("!minimal? ( ) {e1}"),
+        };
+        let oracle = oracle_src_uri_ok(&expr, &eapi, &valid_flag);
+        let fast = fast_src_uri_ok(&expr, eapi_num, &valid_flag);
+        assert_eq!(
+            fast, oracle,
+            "exact ASCII mismatch for eapi={eapi_num} expr={expr:?}"
+        );
+        if oracle {
+            valid_count += 1;
+            if fast {
+                fast_hits += 1;
+            }
+        }
+        let mutated = mutate(&mut rng, &expr);
+        for check_eapi in [0, 1, 2, 7, 8, 9, 10] {
+            assert_src_uri_sound(&mutated, check_eapi, &valid_flag);
+        }
+    }
+    assert!(valid_count > 0);
+    assert_eq!(
+        fast_hits, valid_count,
+        "expected 100% fast-path hit rate on valid ASCII SRC_URI expressions"
     );
 }

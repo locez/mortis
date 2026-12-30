@@ -336,6 +336,21 @@ pub(crate) fn run_ldconfig_best_effort(
     );
 }
 
+fn build_ldconfig_command(bin: &Path, target_eroot: Option<&Path>) -> Command {
+    let mut cmd = Command::new(bin);
+    scrub_command_env(&mut cmd, ScrubProfile::HostTool);
+    cmd.arg("-X");
+    if let Some(target) = target_eroot {
+        cmd.arg("-r").arg(target);
+    }
+    cmd.current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
 fn run_ldconfig_with_host(
     root: &Path,
     eroot: &Path,
@@ -349,17 +364,7 @@ fn run_ldconfig_with_host(
     else {
         return;
     };
-    let mut cmd = Command::new(&bin);
-    scrub_command_env(&mut cmd, ScrubProfile::PortageSubprocess);
-    cmd.arg("-X");
-    if let Some(target) = target_eroot {
-        cmd.arg("-r").arg(target);
-    }
-    cmd.current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+    let mut cmd = build_ldconfig_command(&bin, target_eroot.as_deref());
     for attempt in 0..5 {
         match cmd.status() {
             Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 4 => {

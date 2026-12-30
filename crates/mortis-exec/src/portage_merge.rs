@@ -13,8 +13,6 @@
 mod worker;
 
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -22,8 +20,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use mortis_plan::{ElogEntry, PreservedLib, ResolvePlan};
-#[cfg(test)]
-use mortis_store::config::resolve_system_python_with;
 use mortis_store::config::{PortageConfig, resolve_system_python};
 use mortis_store::sys::root_path::resolve_in_root_path;
 use tokio::sync::Mutex;

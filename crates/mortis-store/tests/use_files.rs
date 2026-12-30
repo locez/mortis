@@ -563,15 +563,83 @@ fn find_file_owners_respects_true_split_usr_and_missing_vdb() {
     symlink("/usr/bin", merged.0.join("usr/sbin")).unwrap();
     merged.write(
         "var/db/pkg/sys-apps/merged-1.0/CONTENTS",
-        &format!("obj /usr/bin/ip {SAMPLE_MD5} 100\n"),
+        &format!(
+            "obj /usr/bin/ip {SAMPLE_MD5} 100\n\
+             obj /sbin/ip-legacy {SAMPLE_MD5} 101\n\
+             obj /usr/sbin/ip-usrsbin {SAMPLE_MD5} 102\n"
+        ),
     );
     let mhits = find_file_owners(
         &merged.0,
-        &["/sbin/ip".to_owned(), "/usr/sbin/ip".to_owned()],
+        &[
+            "/sbin/ip".to_owned(),
+            "/usr/sbin/ip".to_owned(),
+            // Reverse queries on non-symlink `/usr/bin/*` rely strictly on
+            // `OwnerAliases::detect` grouping `<root>/sbin` and `<root>/usr/sbin`
+            // with `<root>/usr/bin` by confined in-root inode.
+            "/usr/bin/ip-legacy".to_owned(),
+            "/usr/bin/ip-usrsbin".to_owned(),
+        ],
     )
     .unwrap();
-    assert_eq!(mhits[0].1.len(), 1);
-    assert_eq!(mhits[0].1[0].cpv.to_string(), "sys-apps/merged-1.0");
-    assert_eq!(mhits[1].1.len(), 1);
-    assert_eq!(mhits[1].1[0].cpv.to_string(), "sys-apps/merged-1.0");
+    for (i, expected_path) in [
+        "/usr/bin/ip",
+        "/usr/bin/ip",
+        "/sbin/ip-legacy",
+        "/usr/sbin/ip-usrsbin",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            mhits[i].1.len(),
+            1,
+            "query {}: {:?}",
+            mhits[i].0,
+            mhits[i].1
+        );
+        assert_eq!(mhits[i].1[0].cpv.to_string(), "sys-apps/merged-1.0");
+        assert_eq!(mhits[i].1[0].entry.path, expected_path);
+    }
+
+    // Escaping symlink (`<root>/sbin -> <outside_host_dir>` pointing to a real host
+    // directory) MUST NOT resolve to or be grouped by the outside host inode.
+    let outside = TempRoot::new("owners-outside-host-dir");
+    fs::write(outside.0.join("host-only"), b"host").unwrap();
+    let escaped = TempRoot::new("owners-cross-root-escape");
+    fs::create_dir_all(escaped.0.join("usr/bin")).unwrap();
+    fs::create_dir_all(escaped.0.join("usr/sbin")).unwrap();
+    symlink(&outside.0, escaped.0.join("sbin")).unwrap();
+    symlink(&outside.0, escaped.0.join("bin")).unwrap();
+    escaped.write(
+        "var/db/pkg/sys-apps/escaped-1.0/CONTENTS",
+        &format!(
+            "obj /sbin/host-only {SAMPLE_MD5} 100\n\
+             obj /bin/bin-only {SAMPLE_MD5} 101\n"
+        ),
+    );
+    let ehits = find_file_owners(
+        &escaped.0,
+        &[
+            "/bin/host-only".to_owned(),
+            "/sbin/bin-only".to_owned(),
+            "/usr/bin/host-only".to_owned(),
+        ],
+    )
+    .unwrap();
+    assert!(
+        ehits[0].1.is_empty(),
+        "escaping <root>/sbin and <root>/bin symlinks must not group via host inode: {:?}",
+        ehits[0].1
+    );
+    assert!(
+        ehits[1].1.is_empty(),
+        "escaping <root>/bin and <root>/sbin symlinks must not group via host inode: {:?}",
+        ehits[1].1
+    );
+    assert!(
+        ehits[2].1.is_empty(),
+        "/usr/bin must not alias escaping <root>/sbin: {:?}",
+        ehits[2].1
+    );
 }

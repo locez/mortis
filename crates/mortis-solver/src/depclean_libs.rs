@@ -23,8 +23,11 @@ use mortis_store::elf::{
     NeededEntry, approx_multilib_category, normalize_elf_path, parse_needed_elf_2_lenient,
     scan_elf_file,
 };
-use mortis_store::sys::root_path::{resolve_in_root_path, resolve_in_root_rel};
-use mortis_store::vdb::{VdbIndex, read_vdb_field};
+use mortis_store::sys::root_path::{
+    resolve_in_root_non_symlink, resolve_in_root_path, resolve_in_root_rel,
+};
+use mortis_store::sys::safe_fs::read_regular_to_string_nofollow;
+use mortis_store::vdb::{MAX_VDB_FILE_BYTES, VdbIndex, read_vdb_field_in_root};
 
 use crate::depclean::{DepcleanCtx, RevSource};
 use crate::model::{DepClass, eval_token_expr};
@@ -707,33 +710,8 @@ fn confined_vdb_root(root: &Path, eroot: &Path) -> Option<PathBuf> {
 }
 
 fn read_confined_needed_elf_2(root: &Path, pkg_dir: &Path) -> Option<String> {
-    let path = resolve_in_root_path(root, &pkg_dir.join("NEEDED.ELF.2"), true).ok()?;
-    fs::read_to_string(path).ok()
-}
-
-fn read_confined_vdb_field(root: &Path, pkg_dir: &Path, key: &str) -> Option<String> {
-    // Reject symlinks escaping `root` on consolidated `metadata` or individual `key`.
-    let meta_path = pkg_dir.join("metadata");
-    let key_path = pkg_dir.join(key);
-    let meta_confined = resolve_in_root_path(root, &meta_path, true).ok();
-    let key_confined = resolve_in_root_path(root, &key_path, true).ok();
-    let meta_ok = meta_confined
-        .as_deref()
-        .is_some_and(|p| p == meta_path || fs::symlink_metadata(&meta_path).is_err());
-    let key_ok = key_confined
-        .as_deref()
-        .is_some_and(|p| p == key_path || fs::symlink_metadata(&key_path).is_err());
-    if meta_ok && key_ok {
-        return read_vdb_field(pkg_dir, key);
-    }
-    // If an entry is an in-root symlink (confined under `root`), read the
-    // confined key file directly without letting `read_vdb_field` follow any
-    // host-escaping symlink.
-    key_confined.and_then(|p| {
-        let s = fs::read_to_string(p).ok()?;
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    })
+    let path = resolve_in_root_non_symlink(root, &pkg_dir.join("NEEDED.ELF.2")).ok()?;
+    read_regular_to_string_nofollow(&path, MAX_VDB_FILE_BYTES).ok()
 }
 
 fn read_pkg_elf_objects(root: &Path, pkg_dir: &Path) -> PkgElfObjects {
@@ -742,14 +720,14 @@ fn read_pkg_elf_objects(root: &Path, pkg_dir: &Path) -> PkgElfObjects {
         info.needed_entries = parse_needed_elf_2_lenient(&raw);
         return info;
     }
-    // Lazily read `PROVIDES`/`REQUIRES` via `read_confined_vdb_field` (honoring both
+    // Lazily read `PROVIDES`/`REQUIRES` via `read_vdb_field_in_root` (honoring both
     // Portage 3.0.83 `#format=1` consolidated `metadata` and legacy individual
-    // files without escaping `ROOT`) only on the rare fallback when `NEEDED.ELF.2`
-    // is absent.
-    if let Some(raw) = read_confined_vdb_field(root, pkg_dir, "PROVIDES") {
+    // files without escaping `ROOT` or blocking on FIFOs) only on the rare
+    // fallback when `NEEDED.ELF.2` is absent.
+    if let Some(raw) = read_vdb_field_in_root(root, pkg_dir, "PROVIDES") {
         parse_soname_map(&raw, &mut info.fallback_provides);
     }
-    if let Some(raw) = read_confined_vdb_field(root, pkg_dir, "REQUIRES") {
+    if let Some(raw) = read_vdb_field_in_root(root, pkg_dir, "REQUIRES") {
         parse_soname_map(&raw, &mut info.fallback_needs);
     }
     info

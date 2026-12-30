@@ -16,6 +16,11 @@ use mortis_pms::{
 };
 
 use crate::config::join_under;
+use crate::sys::root_path::{resolve_in_root_non_symlink, resolve_in_root_path};
+use crate::sys::safe_fs::{
+    read_regular_file_capped as read_regular_file_nofollow_capped, read_regular_to_string_nofollow,
+    validate_single_normal_segment,
+};
 use crate::{StoreError, parse_iuse_lenient, parse_keywords_lenient, read_file_capped};
 
 pub use owners::{vdb_packages_owning, vdb_packages_owning_in_eroot};
@@ -23,7 +28,7 @@ pub use owners::{vdb_packages_owning, vdb_packages_owning_in_eroot};
 const METADATA_FORMAT_1: &str = "#format=1";
 const DIR_MTIME_PREFIX: &str = "#dir_mtime=";
 /// Upper bound for individual VDB metadata files read into memory (16 MiB).
-const MAX_VDB_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_VDB_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Exact 23 metadata keys consolidated into Portage 3.0.83 `#format=1`
 /// `metadata` (`portage/dbapi/vartree.py` `_METADATA_FILE_FIELDS`, ASCII-sorted).
@@ -92,6 +97,47 @@ pub fn read_vdb_field(pkg_dir: &Path, key: &str) -> Option<String> {
         }
     }
     read_opt_trimmed(&pkg_dir.join(key)).filter(|s| !s.is_empty())
+}
+
+/// Reads a single VDB metadata field `key` from `pkg_dir` strictly confined
+/// inside `root` without following final symlinks or blocking on FIFOs.
+///
+/// Handles unnormalized `root`/`pkg_dir` inputs and independently confines
+/// `pkg_dir/metadata` and `pkg_dir/<key>`. When `pkg_dir/metadata` is a
+/// confined non-symlink fresh `#format=1` file, it is authoritative for all
+/// [`VDB_CONSOLIDATED_FIELDS`] (never falling back to individual files even if
+/// `<key>` is absent or a symlink). Otherwise, reads confined non-symlink
+/// `pkg_dir/<key>` via [`read_regular_to_string_nofollow`] capped at
+/// [`MAX_VDB_FILE_BYTES`].
+pub fn read_vdb_field_in_root(root: &Path, pkg_dir: &Path, key: &str) -> Option<String> {
+    validate_single_normal_segment(key).ok()?;
+    let confined_pkg_dir = resolve_in_root_path(root, pkg_dir, true).ok()?;
+    let dir_st = fs::symlink_metadata(&confined_pkg_dir).ok()?;
+    if !dir_st.file_type().is_dir() {
+        return None;
+    }
+    let mtime_ns = dir_mtime_ns(&dir_st);
+    if let Ok(meta_path) = resolve_in_root_non_symlink(root, &confined_pkg_dir.join("metadata"))
+        && let Ok(bytes) = read_regular_file_nofollow_capped(&meta_path, MAX_VDB_FILE_BYTES)
+    {
+        let mut found: Option<String> = None;
+        if parse_consolidated_metadata_bytes(&bytes, mtime_ns, |k, v| {
+            if k == key {
+                found = Some(v.trim().to_owned());
+            }
+        }) {
+            if VDB_CONSOLIDATED_FIELDS.contains(&key) {
+                return found.filter(|s| !s.is_empty());
+            }
+            if let Some(val) = found.filter(|s| !s.is_empty()) {
+                return Some(val);
+            }
+        }
+    }
+    let key_path = resolve_in_root_non_symlink(root, &confined_pkg_dir.join(key)).ok()?;
+    let raw = read_regular_to_string_nofollow(&key_path, MAX_VDB_FILE_BYTES).ok()?;
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 /// Reads all `key=value` fields from an existing `#format=1` `metadata` file
@@ -675,12 +721,20 @@ fn read_vdb_pkg_at(
 fn parse_consolidated_metadata(
     path: &Path,
     dir_mtime_ns: i128,
-    mut on_field: impl FnMut(&str, &str),
+    on_field: impl FnMut(&str, &str),
 ) -> bool {
     let Ok(bytes) = read_file_capped(path, MAX_VDB_FILE_BYTES, "VDB metadata") else {
         return false;
     };
-    let text = String::from_utf8_lossy(&bytes);
+    parse_consolidated_metadata_bytes(&bytes, dir_mtime_ns, on_field)
+}
+
+fn parse_consolidated_metadata_bytes(
+    bytes: &[u8],
+    dir_mtime_ns: i128,
+    mut on_field: impl FnMut(&str, &str),
+) -> bool {
+    let text = String::from_utf8_lossy(bytes);
     let mut format_ok = false;
     let mut mtime_ok = false;
 

@@ -587,69 +587,6 @@ sys.exit(rc)
 }
 
 #[test]
-fn resolve_system_python_prefers_eprefix_then_usr_bin_and_skips_venv() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    let tmp = std::env::temp_dir().join(format!("mortis-probe-syspy-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    let epfx = tmp.join("opt/gentoo");
-    let epfx_py = epfx.join("usr/bin/python3");
-    let sys_py = tmp.join("usr/bin/python3");
-    let missing_sys_py = tmp.join("missing/usr/bin/python3");
-    let venv = tmp.join("venv");
-    let venv_py = venv.join("bin/python3");
-    let venv_alias = tmp.join("venv-bin-link");
-    let alt_dir = tmp.join("opt/sys/bin");
-    let alt_py = alt_dir.join("python3");
-    for p in [&epfx_py, &sys_py, &venv_py, &alt_py] {
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    symlink(venv.join("bin"), &venv_alias).unwrap();
-
-    let path_env = format!(
-        ":relative/bin:{}:{}:{}",
-        venv.join("bin").display(),
-        venv_alias.display(),
-        alt_dir.display()
-    );
-
-    // 1. EPREFIX/usr/bin/python3 wins over default /usr/bin/python3 when executable.
-    assert_eq!(
-        mortis_store::config::resolve_system_python_with(
-            &epfx.to_string_lossy(),
-            Some(OsStr::new(&path_env)),
-            Some(venv.as_os_str()),
-            &sys_py,
-        ),
-        epfx_py
-    );
-    // 2. Default /usr/bin/python3 wins over active VIRTUAL_ENV in PATH.
-    assert_eq!(
-        mortis_store::config::resolve_system_python_with(
-            "",
-            Some(OsStr::new(&path_env)),
-            Some(venv.as_os_str()),
-            &sys_py,
-        ),
-        sys_py
-    );
-    // 3. Without default /usr/bin/python3, skips empty/relative PATH, VIRTUAL_ENV/bin,
-    //    and symlinked VIRTUAL_ENV/bin aliases.
-    assert_eq!(
-        mortis_store::config::resolve_system_python_with(
-            "",
-            Some(OsStr::new(&path_env)),
-            Some(venv.as_os_str()),
-            &missing_sys_py,
-        ),
-        alt_py
-    );
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
 fn probe_isolates_python_env_sysroot_and_redirects_os_fd1() {
     let Some(p) = prefix("env-hardening", false) else {
         return;

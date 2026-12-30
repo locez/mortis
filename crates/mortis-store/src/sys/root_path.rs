@@ -26,9 +26,15 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push("/"),
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    out.push("..");
+                }
+            },
             Component::Normal(s) => out.push(s),
         }
     }
@@ -446,5 +452,30 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_lexical_preserves_leading_parent_dirs_on_relative_paths() {
+        for (input, expected) in [
+            ("../chroot", "../chroot"),
+            ("a/../../b", "../b"),
+            ("../../a/b/../c", "../../a/c"),
+            ("./../chroot/./sub/..", "../chroot"),
+            ("/../a", "/a"),
+            ("/../../..", "/"),
+            ("/a/b/../../..", "/"),
+            ("a/b/../c", "a/c"),
+            ("a/..", "."),
+            (".", "."),
+            ("", "."),
+            ("/", "/"),
+            ("/var//db/./pkg/", "/var/db/pkg"),
+        ] {
+            assert_eq!(
+                normalize_lexical(Path::new(input)),
+                PathBuf::from(expected),
+                "normalize_lexical({input:?})"
+            );
+        }
     }
 }

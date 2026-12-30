@@ -1,5 +1,5 @@
 //! Persistent embedded Python merge worker process, stderr ring buffer,
-//! system Python resolution, and JSON RPC response/crash decoding.
+//! `emerge` resolution, and JSON RPC response/crash decoding.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -282,11 +282,7 @@ impl MergeWorker {
         }
     }
 
-    pub(super) fn spawn(
-        config: &PortageMergeConfig,
-        subcommand: &str,
-        cpv_label: &str,
-    ) -> Result<Self, ExecError> {
+    pub(super) fn build_command(config: &PortageMergeConfig) -> Command {
         let python_bin = if config.python_bin == Path::new("python3") {
             resolve_system_python(&config.eprefix)
         } else {
@@ -320,6 +316,15 @@ impl MergeWorker {
         if is_root_slash(eff_root) {
             cmd.env("SYSROOT", "/");
         }
+        cmd
+    }
+
+    pub(super) fn spawn(
+        config: &PortageMergeConfig,
+        subcommand: &str,
+        cpv_label: &str,
+    ) -> Result<Self, ExecError> {
+        let mut cmd = Self::build_command(config);
 
         let mut child = {
             let mut attempt = 0u8;

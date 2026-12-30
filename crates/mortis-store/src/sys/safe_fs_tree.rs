@@ -80,18 +80,19 @@ pub fn open_dir_at_writable(parent_fd: RawFd, name: &CStr) -> io::Result<OwnedFd
     let dfd = match openat_dir_nofollow(parent_fd, name) {
         Ok(fd) => fd,
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            // SAFETY: `O_PATH | O_DIRECTORY | O_NOFOLLOW` pins the exact
-            // non-symlink directory inode without requiring read permission.
-            let raw_opath = unsafe {
-                libc::openat(
-                    parent_fd,
-                    name.as_ptr(),
-                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
+            let opath_flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let raw_opath = loop {
+                // SAFETY: `O_PATH | O_DIRECTORY | O_NOFOLLOW` pins the exact
+                // non-symlink directory inode without requiring read permission.
+                let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), opath_flags) };
+                if fd >= 0 {
+                    break fd;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
             };
-            if raw_opath < 0 {
-                return Err(io::Error::last_os_error());
-            }
             // SAFETY: `raw_opath >= 0` is a freshly opened owned descriptor.
             let opath = unsafe { OwnedFd::from_raw_fd(raw_opath) };
             let st = fstat_fd(opath.as_raw_fd())?;
@@ -109,15 +110,18 @@ pub fn open_dir_at_writable(parent_fd: RawFd, name: &CStr) -> io::Result<OwnedFd
             if unsafe { libc::chmod(proc_fd.as_ptr(), new_mode) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let raw_rd = unsafe {
-                libc::open(
-                    proc_fd.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
+            let rd_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+            let raw_rd = loop {
+                // SAFETY: `proc_fd` refers directly to the pinned `O_PATH` directory inode.
+                let fd = unsafe { libc::open(proc_fd.as_ptr(), rd_flags) };
+                if fd >= 0 {
+                    break fd;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
             };
-            if raw_rd < 0 {
-                return Err(io::Error::last_os_error());
-            }
             // SAFETY: `raw_rd >= 0` is a freshly opened owned descriptor.
             unsafe { OwnedFd::from_raw_fd(raw_rd) }
         }
@@ -347,9 +351,50 @@ pub fn ensure_real_dir_chain(base: &Path, rel: &Path) -> io::Result<PathBuf> {
     Ok(cur)
 }
 
+pub(super) fn enforce_private_dir_fd(dfd: RawFd, expected_euid: u32) -> io::Result<()> {
+    let st = fstat_fd(dfd)?;
+    if st.st_uid != expected_euid {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "private temp dir owned by uid {}, expected {expected_euid}",
+                st.st_uid
+            ),
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        fchmod_fd(dfd, 0o700)?;
+        let st_after = fstat_fd(dfd)?;
+        if st_after.st_uid != expected_euid || (st_after.st_mode & 0o077) != 0 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "private temp dir failed mode/ownership verification (uid={}, mode={:#o})",
+                    st_after.st_uid,
+                    st_after.st_mode & 0o7777
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Creates a private `0700` temporary directory owned by the current effective
 /// UID inside [`std::env::temp_dir()`] using a CSPRNG nonce.
+///
+/// Rejects empty prefixes, `"."`, or prefixes containing `'/'`, `'\0'`, or
+/// `".."` with [`ErrorKind::InvalidInput`], and fails closed on ownership or
+/// mode errors.
 pub fn create_private_temp_dir(prefix: &str) -> io::Result<PathBuf> {
+    if validate_single_normal_segment(prefix).is_err()
+        || prefix.contains('/')
+        || prefix.contains("..")
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid private temp dir prefix: {prefix:?}"),
+        ));
+    }
     let base = std::env::temp_dir();
     let pid = std::process::id();
     let euid = current_euid();
@@ -358,9 +403,11 @@ pub fn create_private_temp_dir(prefix: &str) -> io::Result<PathBuf> {
         match DirBuilder::new().mode(0o700).create(&cand) {
             Ok(()) => {
                 let dfd = open_dir_nofollow(&cand)?;
-                let st = fstat_fd(dfd.as_raw_fd())?;
-                if st.st_uid != euid || (st.st_mode & 0o077) != 0 {
-                    let _ = fchmod_fd(dfd.as_raw_fd(), 0o700);
+                if let Err(err) = enforce_private_dir_fd(dfd.as_raw_fd(), euid) {
+                    if fstat_fd(dfd.as_raw_fd()).is_ok_and(|st| st.st_uid == euid) {
+                        let _ = fs::remove_dir(&cand);
+                    }
+                    return Err(err);
                 }
                 return Ok(cand);
             }
@@ -470,6 +517,19 @@ fn fget_xattr_value_retry(fd: RawFd, np: *const libc::c_char) -> Option<Vec<u8>>
     None
 }
 
+fn is_clean_absolute_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if !path.is_absolute() || (bytes.len() > 1 && bytes.ends_with(b"/")) {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && !bytes
+            .split(|&b| b == b'/')
+            .any(|seg| seg == b"." || seg == b"..")
+}
+
 /// Returns `true` when `dir` is safe as a same-FS `rename(2)` source tree for
 /// the current effective UID.
 pub fn is_staging_dir_trusted_for_rename(dir: &Path) -> bool {
@@ -477,12 +537,16 @@ pub fn is_staging_dir_trusted_for_rename(dir: &Path) -> bool {
 }
 
 /// Returns `true` when `dir` is safe as a same-FS `rename(2)` source tree for
-/// `euid`. When `euid == 0`, requires `dir` to be a root-owned non-group/world-
-/// writable non-symlink directory and every ancestor up to `/` to be root-owned
+/// `euid`. When `euid == 0`, requires `dir` to be a clean absolute path (no
+/// relative paths, `.`, or `..`) pointing to a root-owned non-group/world-
+/// writable non-symlink directory whose every ancestor up to `/` is root-owned
 /// and either non-group/world-writable or sticky.
 pub fn is_staging_dir_trusted_for_rename_with_euid(dir: &Path, euid: u32) -> bool {
     if euid != 0 {
         return true;
+    }
+    if !is_clean_absolute_path(dir) {
+        return false;
     }
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
@@ -520,9 +584,10 @@ pub fn is_rename_source_path_trusted(
 }
 
 /// Returns `true` when a specific staged file `src` under `staging_dir` may
-/// safely use the same-FS `rename(2)` fast path under `euid`, verifying `src`
-/// and every directory between `src` and `staging_dir` are root-owned and
-/// non-group/world-writable when `euid == 0`.
+/// safely use the same-FS `rename(2)` fast path under `euid`, verifying clean
+/// absolute paths, `src` containment strictly beneath `staging_dir`, and that
+/// `src` plus every directory between `src` and `staging_dir` are root-owned
+/// and non-group/world-writable when `euid == 0`.
 pub fn is_rename_source_path_trusted_with_euid(
     euid: u32,
     staging_dir: &Path,
@@ -533,7 +598,13 @@ pub fn is_rename_source_path_trusted_with_euid(
     if euid != 0 {
         return true;
     }
-    if !staging_trusted || meta.uid() != 0 {
+    if !staging_trusted
+        || meta.uid() != 0
+        || !is_clean_absolute_path(staging_dir)
+        || !is_clean_absolute_path(src)
+        || !src.starts_with(staging_dir)
+        || src == staging_dir
+    {
         return false;
     }
     let Some(mut cur) = src.parent() else {

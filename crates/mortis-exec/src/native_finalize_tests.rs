@@ -385,14 +385,6 @@ fn ldconfig_prefers_host_binary_never_executes_guest_and_confines_root_sec5() {
         None
     );
 
-    // 5. `run_ldconfig_best_effort` source scrubs environment (`SEC-5`).
-    let src = include_str!("native_finalize.rs");
-    let fn_pos = src.find("pub(crate) fn run_ldconfig_best_effort").unwrap();
-    assert!(
-        src[fn_pos..fn_pos + 1200]
-            .contains("scrub_command_env(&mut cmd, ScrubProfile::PortageSubprocess)")
-    );
-
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -416,11 +408,44 @@ fn e09_sec5_run_ldconfig_with_host_isolates_pgrp_and_scrubs_env() {
         &format!(
             "#!/bin/sh\n\
              PGID=$(ps -o pgid= -p $$ | tr -d ' ')\n\
-             printf 'ARGS=%s\\nPID=%s\\nPGID=%s\\nBASH_ENV=%s\\nPYTHONPATH=%s\\n' \
-               \"$*\" \"$$\" \"$PGID\" \"${{BASH_ENV-__UNSET__}}\" \"${{PYTHONPATH-__UNSET__}}\" > \"{}\"\n",
+             printf 'ARGS=%s\\nPID=%s\\nPGID=%s\\nLC_ALL=%s\\nLANG=%s\\nLANGUAGE=%s\\nPYTHONNOUSERSITE=%s\\nBASH_ENV=%s\\nPYTHONPATH=%s\\nLD_PRELOAD=%s\\nLD_AUDIT=%s\\nGCONV_PATH=%s\\n' \
+               \"$*\" \"$$\" \"$PGID\" \
+               \"${{LC_ALL-__UNSET__}}\" \"${{LANG-__UNSET__}}\" \"${{LANGUAGE-__UNSET__}}\" \"${{PYTHONNOUSERSITE-__UNSET__}}\" \
+               \"${{BASH_ENV-__UNSET__}}\" \"${{PYTHONPATH-__UNSET__}}\" \
+               \"${{LD_PRELOAD-__UNSET__}}\" \"${{LD_AUDIT-__UNSET__}}\" \"${{GCONV_PATH-__UNSET__}}\" > \"{}\"\n",
             host_out.display()
         ),
     );
+
+    // Verify `build_ldconfig_command` wires `ScrubProfile::HostTool` (unconditional
+    // LD_PRELOAD/LD_AUDIT/GCONV_PATH/shell/Python removals + C locale pins).
+    let cmd = build_ldconfig_command(&host_ldc, Some(&root));
+    let envs: BTreeMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|s| s.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    for key in [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "GCONV_PATH",
+        "BASH_ENV",
+        "PYTHONPATH",
+    ] {
+        assert_eq!(
+            envs.get(key),
+            Some(&None),
+            "HostTool ldconfig command must unconditionally scrub {key}"
+        );
+    }
+    assert_eq!(envs.get("LC_ALL"), Some(&Some("C".into())));
+    assert_eq!(envs.get("LANG"), Some(&Some("C".into())));
+    assert_eq!(envs.get("LANGUAGE"), Some(&Some("C".into())));
+    assert_eq!(envs.get("PYTHONNOUSERSITE"), Some(&Some("1".into())));
 
     run_ldconfig_with_host(&root, &root, None, None, Some(OsStr::new("")), &host_ldc);
     assert!(!guest_out.exists(), "guest ldconfig must never execute");
@@ -435,8 +460,15 @@ fn e09_sec5_run_ldconfig_with_host_isolates_pgrp_and_scrubs_env() {
         .find_map(|l| l.strip_prefix("PGID="))
         .unwrap();
     assert_eq!(pid, pgid, "host ldconfig must run in its own process group");
+    assert!(dumped.contains("LC_ALL=C\n"), "{dumped}");
+    assert!(dumped.contains("LANG=C\n"), "{dumped}");
+    assert!(dumped.contains("LANGUAGE=C\n"), "{dumped}");
+    assert!(dumped.contains("PYTHONNOUSERSITE=1\n"), "{dumped}");
     assert!(dumped.contains("BASH_ENV=__UNSET__\n"), "{dumped}");
     assert!(dumped.contains("PYTHONPATH=__UNSET__\n"), "{dumped}");
+    assert!(dumped.contains("LD_PRELOAD=__UNSET__\n"), "{dumped}");
+    assert!(dumped.contains("LD_AUDIT=__UNSET__\n"), "{dumped}");
+    assert!(dumped.contains("GCONV_PATH=__UNSET__\n"), "{dumped}");
 
     // `resolve_info_dirs` must refuse symlinked `<root>/etc/profile.env` (`SEC-5`).
     let secret = tmp.join("host-profile.env");

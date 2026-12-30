@@ -1,22 +1,22 @@
-//! Zero-allocation linear fast-path validators for PMS EAPI 5–9 metadata
-//! expressions (`LICENSE`, `PROPERTIES`, `RESTRICT`, `*DEPEND`), dependency
+//! Zero-allocation linear fast-path validators for PMS metadata expressions
+//! (`LICENSE`, `PROPERTIES`, `RESTRICT`, `*DEPEND`, `SRC_URI`), dependency
 //! atoms, and package versions.
 //!
 //! # Soundness Invariant
 //!
 //! Every `fast_*_ok` function is **fail-closed**: returning `true` guarantees
-//! that the corresponding full AST parser in `mortis-pms` (plus EAPI 5–9
-//! checks, `!is_built` built-slot checks, and conditional USE flag checks)
-//! accepts the input. Any syntax anomaly, non-ASCII input, unsupported edge
-//! case, or undeclared conditional USE flag returns `false` so callers can
-//! fall back to the full AST parser for exact diagnostics.
+//! that the corresponding full AST parser in `mortis-pms` (plus EAPI checks,
+//! `!is_built` built-slot checks, and conditional USE flag checks) accepts the
+//! input. Any syntax anomaly, non-ASCII input, unsupported edge case, or
+//! undeclared conditional USE flag returns `false` so callers can fall back to
+//! the full AST parser for exact diagnostics.
 
 use crate::VerOp;
 use crate::cpv::{
     split_pf, valid_category, valid_license_name, valid_package_name, valid_restrict_or_property,
     valid_slot_name, valid_use_flag,
 };
-use crate::expr::MAX_NESTING_DEPTH;
+use crate::expr::{MAX_NESTING_DEPTH, valid_src_uri_filename, valid_uri_scheme};
 
 /// Maximum distinct USE dependency flags tracked on the stack inside a single
 /// `[...]` block before falling back to the full AST parser.
@@ -57,6 +57,102 @@ pub fn fast_dep_expr_ok(raw: &str, is_built: bool, valid_flag: &impl Fn(&str) ->
     fast_expr_ok(raw, true, valid_flag, |tok| {
         fast_dep_atom_ok(tok, is_built, valid_flag)
     })
+}
+
+/// Zero-allocation linear fast-path validator for `SRC_URI` (EAPI 0–9).
+///
+/// Returns `true` only when [`crate::parse_src_uri`] plus
+/// [`crate::DepExpr::validate_eapi`] (for `eapi_num`) and `valid_flag` on
+/// every USE conditional flag are guaranteed to accept `raw`.
+pub fn fast_src_uri_ok(raw: &str, eapi_num: u32, valid_flag: &impl Fn(&str) -> bool) -> bool {
+    if eapi_num > 9 || !raw.is_ascii() {
+        return false;
+    }
+    let mut depth: usize = 0;
+    let mut iter = raw.split_ascii_whitespace().peekable();
+    while let Some(tok) = iter.next() {
+        match tok {
+            ")" => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            "(" => {
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return false;
+                }
+            }
+            "||" | "->" | "^^" | "??" => return false,
+            _ if tok.ends_with('?') && !tok.contains("://") => {
+                let body = &tok[..tok.len() - 1];
+                let flag = body.strip_prefix('!').unwrap_or(body);
+                if !valid_use_flag(flag) || !valid_flag(flag) {
+                    return false;
+                }
+                if iter.next() != Some("(") {
+                    return false;
+                }
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return false;
+                }
+            }
+            _ => {
+                if tok.bytes().any(|b| b.is_ascii_control()) {
+                    return false;
+                }
+                let (has_restrict, url) = if let Some(rest) = tok.strip_prefix("fetch+")
+                    && rest.contains("://")
+                {
+                    (true, rest)
+                } else if let Some(rest) = tok.strip_prefix("mirror+")
+                    && rest.contains("://")
+                {
+                    (true, rest)
+                } else {
+                    (false, tok)
+                };
+                if has_restrict && eapi_num < 8 {
+                    return false;
+                }
+                if let Some((scheme, _)) = url.split_once("://") {
+                    if !valid_uri_scheme(scheme) {
+                        return false;
+                    }
+                    if has_restrict
+                        && (scheme.starts_with("fetch+") || scheme.starts_with("mirror+"))
+                    {
+                        return false;
+                    }
+                }
+                if iter.peek() == Some(&"->") {
+                    if eapi_num < 2 || !url.contains("://") {
+                        return false;
+                    }
+                    iter.next();
+                    let Some(target) = iter.next() else {
+                        return false;
+                    };
+                    if !valid_src_uri_filename(target)
+                        || matches!(target, "(" | ")" | "->" | "||" | "^^" | "??")
+                        || target.ends_with('?')
+                    {
+                        return false;
+                    }
+                } else if let Some((_, after_scheme)) = url.split_once("://") {
+                    let tail = after_scheme.rsplit_once('/').map(|(_, t)| t).unwrap_or("");
+                    if !valid_src_uri_filename(tail) {
+                        return false;
+                    }
+                } else if !valid_src_uri_filename(url) {
+                    return false;
+                }
+            }
+        }
+    }
+    depth == 0
 }
 
 /// Zero-allocation fast-path validator for a single EAPI 5–9 ebuild

@@ -15,8 +15,8 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mortis_store::sys::safe_fs::{
-    fchmod_fd, fstat_fd, is_effective_root, open_regular_nofollow, openat_dir_nofollow,
-    path_to_cstring, renameat2_exchange as sys_renameat2_exchange,
+    fchmod_fd, is_effective_root, open_nofollow, openat_dir_nofollow, path_to_cstring,
+    renameat2_exchange as sys_renameat2_exchange,
 };
 
 use crate::MergeError;
@@ -189,14 +189,16 @@ pub(crate) fn renameat2_exchange(a: &Path, b: &Path) -> Result<bool, MergeError>
 }
 
 /// Disarms a SUID/SGID regular file by opening with `O_RDONLY | O_NOFOLLOW |
-/// O_NONBLOCK | O_CLOEXEC`, verifying `S_ISREG` via `fstat(2)`, and calling
-/// `fchmod(fd, 0)` before unlink (eliminating symlink-following `chmod` races).
+/// O_NONBLOCK | O_CLOEXEC`, verifying `S_ISREG` and `0o6000` via a single
+/// `fstat(2)`, and calling `fchmod(fd, 0)` before unlink (eliminating
+/// symlink-following `chmod` races).
 pub(crate) fn disarm_suid_nofollow(path: &Path) {
-    let Ok(file) = open_regular_nofollow(path) else {
+    let Ok(file) = open_nofollow(path, libc::O_RDONLY | libc::O_NONBLOCK, 0) else {
         return;
     };
-    if let Ok(st) = fstat_fd(file.as_raw_fd())
-        && (st.st_mode & 0o6000) != 0
+    if let Ok(meta) = file.metadata()
+        && meta.file_type().is_file()
+        && (meta.mode() & 0o6000) != 0
     {
         let _ = fchmod_fd(file.as_raw_fd(), 0);
     }
@@ -773,6 +775,24 @@ mod tests {
             fs::symlink_metadata(&regular).unwrap().mode() & 0o7777,
             0o000,
             "disarm_suid_nofollow must zero mode on regular SGID file"
+        );
+        let plain = base.join("plain");
+        let sgid_dir = base.join("sgid-dir");
+        fs::write(&plain, b"plain").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::create_dir_all(&sgid_dir).unwrap();
+        fs::set_permissions(&sgid_dir, fs::Permissions::from_mode(0o2755)).unwrap();
+        super::disarm_suid_nofollow(&plain);
+        super::disarm_suid_nofollow(&sgid_dir);
+        assert_eq!(
+            fs::symlink_metadata(&plain).unwrap().mode() & 0o7777,
+            0o644,
+            "disarm_suid_nofollow must not alter non-SUID/SGID regular files"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&sgid_dir).unwrap().mode() & 0o7777,
+            0o2755,
+            "disarm_suid_nofollow must ignore SGID directories"
         );
         let _ = fs::set_permissions(&regular, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&base);

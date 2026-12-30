@@ -466,3 +466,112 @@ fn cross_root_vdb_and_needed_elf2_symlinks_cannot_escape_root() {
             .is_empty()
     );
 }
+
+#[test]
+fn vdb_elf_reader_honors_format1_precedence_unnormalized_paths_and_rejects_fifos() {
+    let tmp = TempRoot::new("vdb-format1-fifo");
+    let root = tmp.path().join("guest");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("host-needed.txt"),
+        "x86_64;/usr/bin/evil;;/usr/lib64;libescape.so.1;x86_64\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.join("host-provides.txt"),
+        "x86_64: libescape.so.1\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.join("host-requires.txt"),
+        "x86_64: libescape.so.2\n",
+    )
+    .unwrap();
+
+    // (a) Fresh `#format=1` metadata wins even when PROVIDES is a symlink and REQUIRES
+    //     is omitted from metadata (must NOT fall back to the symlinked REQUIRES file),
+    //     and works with unnormalized `root` / `pkg_dir` (trailing `/` and `.`).
+    let pkg_a = root.join("var/db/pkg/dev-libs/con-1.0");
+    fs::create_dir_all(&pkg_a).unwrap();
+    symlink(outside.join("host-provides.txt"), pkg_a.join("PROVIDES")).unwrap();
+    symlink(outside.join("host-requires.txt"), pkg_a.join("REQUIRES")).unwrap();
+    let meta_a = pkg_a.join("metadata");
+    fs::write(&meta_a, "#format=1\nPROVIDES=x86_64: libfrommeta.so.1\n").unwrap();
+    let st_a = fs::metadata(&pkg_a).unwrap();
+    let mtime_a = i128::from(st_a.mtime()) * 1_000_000_000 + i128::from(st_a.mtime_nsec());
+    fs::write(
+        &meta_a,
+        format!("#format=1\nPROVIDES=x86_64: libfrommeta.so.1\n#dir_mtime={mtime_a}\n"),
+    )
+    .unwrap();
+
+    // (b) Unnormalized `root` and `pkg_dir` (trailing `/` and `.`).
+    let unnorm_root = PathBuf::from(format!("{}/./", root.display()));
+    let unnorm_pkg_a = PathBuf::from(format!("{}/./var/db/pkg/dev-libs/con-1.0/", root.display()));
+    let objs_a = read_pkg_elf_objects(&unnorm_root, &unnorm_pkg_a);
+    assert!(objs_a.needed_entries.is_empty());
+    assert_eq!(
+        objs_a.fallback_provides,
+        BTreeSet::from([("x86_64".to_owned(), "libfrommeta.so.1".to_owned())])
+    );
+    assert!(
+        objs_a.fallback_needs.is_empty(),
+        "omitted REQUIRES in fresh #format=1 metadata must not fall back to symlink"
+    );
+
+    // Also verify unnormalized root/pkg_dir works when NEEDED.ELF.2 is a regular file.
+    let pkg_b = root.join("var/db/pkg/app-misc/normal-1.0");
+    fs::create_dir_all(&pkg_b).unwrap();
+    fs::write(
+        pkg_b.join("NEEDED.ELF.2"),
+        "x86_64;/usr/bin/app;;;libfrommeta.so.1;x86_64\n",
+    )
+    .unwrap();
+    let unnorm_pkg_b = PathBuf::from(format!(
+        "{}/./var/db/pkg/app-misc/normal-1.0/",
+        root.display()
+    ));
+    let objs_b = read_pkg_elf_objects(&unnorm_root, &unnorm_pkg_b);
+    assert_eq!(objs_b.needed_entries.len(), 1);
+    assert_eq!(objs_b.needed_entries[0].needed, vec!["libfrommeta.so.1"]);
+
+    // (c) Symlink, FIFO, and directory on NEEDED.ELF.2 or fallback PROVIDES/REQUIRES
+    //     neither hang nor escape ROOT.
+    let pkg_c = root.join("var/db/pkg/app-misc/hazards-1.0");
+    fs::create_dir_all(&pkg_c).unwrap();
+    let mkfifo = |p: &Path| {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    mkfifo(&pkg_c.join("NEEDED.ELF.2"));
+    mkfifo(&pkg_c.join("PROVIDES"));
+    fs::create_dir_all(pkg_c.join("REQUIRES")).unwrap();
+    let objs_c = read_pkg_elf_objects(&root, &pkg_c);
+    assert!(objs_c.needed_entries.is_empty());
+    assert!(objs_c.fallback_provides.is_empty());
+    assert!(objs_c.fallback_needs.is_empty());
+
+    // In-root symlink on NEEDED.ELF.2 and fallback PROVIDES is also refused by O_NOFOLLOW.
+    let pkg_d = root.join("var/db/pkg/app-misc/inroot-sym-1.0");
+    fs::create_dir_all(&pkg_d).unwrap();
+    fs::write(
+        root.join("var/db/pkg/secret-provides"),
+        "x86_64: libsecret.so.1\n",
+    )
+    .unwrap();
+    symlink(pkg_b.join("NEEDED.ELF.2"), pkg_d.join("NEEDED.ELF.2")).unwrap();
+    symlink(
+        root.join("var/db/pkg/secret-provides"),
+        pkg_d.join("PROVIDES"),
+    )
+    .unwrap();
+    let objs_d = read_pkg_elf_objects(&root, &pkg_d);
+    assert!(objs_d.needed_entries.is_empty());
+    assert!(objs_d.fallback_provides.is_empty());
+}

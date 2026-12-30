@@ -360,7 +360,7 @@ impl<'a> PortageProvider<'a> {
         ) {
             Some(tag)
         } else if let Some(tag) =
-            self.validate_src_uri_fast(&pkg.src_uri, eapi_num, &eff_use.iuse_effective)
+            self.validate_src_uri(&pkg.src_uri, &pkg.eapi, eapi_num, &eff_use.iuse_effective)
         {
             Some(tag)
         } else if !pkg.required_use.trim().is_empty() {

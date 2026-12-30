@@ -192,6 +192,91 @@ fn rename_source_trust_disables_root_rename_from_non_root_or_writable_staging() 
     fs::set_permissions(&img, Permissions::from_mode(0o775)).unwrap();
     assert!(!is_staging_dir_trusted_for_rename_with_euid(&img, 0));
 
+    // Relative paths and `.` / `..` components MUST fail closed under euid == 0,
+    // even when pointing at real root-owned `0755` directories such as `/usr`.
+    if let Ok(usr_bin_meta) = fs::symlink_metadata("/usr/bin")
+        && usr_bin_meta.uid() == 0
+        && (usr_bin_meta.mode() & 0o022) == 0
+        && is_staging_dir_trusted_for_rename_with_euid(Path::new("/usr"), 0)
+    {
+        assert!(is_rename_source_path_trusted_with_euid(
+            0,
+            Path::new("/usr"),
+            Path::new("/usr/bin"),
+            &usr_bin_meta,
+            true
+        ));
+        for bad_dir in [
+            Path::new("usr"),
+            Path::new("."),
+            Path::new("./usr"),
+            Path::new("//"),
+            Path::new("/usr/"),
+            Path::new("/usr/."),
+            Path::new("/usr/./bin"),
+            Path::new("/usr/bin/.."),
+        ] {
+            assert!(
+                !is_staging_dir_trusted_for_rename_with_euid(bad_dir, 0),
+                "expected euid=0 staging trust check to reject {}",
+                bad_dir.display()
+            );
+        }
+        for (bad_stage, bad_src) in [
+            (Path::new("/usr"), Path::new("usr/bin")),
+            (Path::new("usr"), Path::new("/usr/bin")),
+            (Path::new("/usr/"), Path::new("/usr/bin")),
+            (Path::new("/usr"), Path::new("/usr/bin/")),
+            (Path::new("/usr"), Path::new("/usr/./bin")),
+            (Path::new("/usr"), Path::new("/usr/bin/../bin")),
+            (Path::new("/usr/.."), Path::new("/usr/bin")),
+            (Path::new("/usr/share"), Path::new("/usr/bin")),
+            (Path::new("/usr/bin"), Path::new("/usr/bin")),
+        ] {
+            assert!(
+                !is_rename_source_path_trusted_with_euid(
+                    0,
+                    bad_stage,
+                    bad_src,
+                    &usr_bin_meta,
+                    true
+                ),
+                "expected euid=0 rename source trust check to reject stage={} src={}",
+                bad_stage.display(),
+                bad_src.display()
+            );
+        }
+
+        // Trailing-slash symlink bypass regression: POSIX `lstat("<link>/")` follows
+        // the symlink, so a non-root symlink `<temp_dir>/usr-link -> /usr` inside
+        // sticky `/tmp` MUST be rejected with trailing `/` for both staging and source.
+        let usr_link =
+            std::env::temp_dir().join(format!("mortis-safefs-usrlink-{}", std::process::id()));
+        let _ = fs::remove_file(&usr_link);
+        symlink("/usr", &usr_link).unwrap();
+        let link_with_slash = PathBuf::from(format!("{}/", usr_link.display()));
+        let link_child = usr_link.join("bin");
+        let stage_trusted = is_staging_dir_trusted_for_rename_with_euid(&link_with_slash, 0);
+        let src_trusted = is_rename_source_path_trusted_with_euid(
+            0,
+            &link_with_slash,
+            &link_child,
+            &usr_bin_meta,
+            true,
+        );
+        let _ = fs::remove_file(&usr_link);
+        assert!(
+            !stage_trusted,
+            "trailing-slash symlink {} must not be trusted under euid=0",
+            link_with_slash.display()
+        );
+        assert!(
+            !src_trusted,
+            "trailing-slash symlink staging dir {} must not be trusted for rename under euid=0",
+            link_with_slash.display()
+        );
+    }
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -247,13 +332,69 @@ fn dir_chain_helpers_renameat_noreplace_and_temp_dir() {
         OpenDirErr::NotFound
     ));
 
-    // `create_private_temp_dir` creates a 0700 directory.
+    // `create_private_temp_dir` creates a 0700 directory owned by current euid
+    // and rejects unsafe prefixes.
     let priv_dir = create_private_temp_dir("mortis-safefs-test").unwrap();
+    let priv_meta = fs::symlink_metadata(&priv_dir).unwrap();
+    assert_eq!(priv_meta.mode() & 0o777, 0o700);
+    assert_eq!(priv_meta.uid(), current_euid());
+    let _ = fs::remove_dir_all(&priv_dir);
+
+    for bad_prefix in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "foo/",
+        "foo/.",
+        "/abs",
+        "foo\0bar",
+        "a..b",
+        "../escape",
+    ] {
+        let err = create_private_temp_dir(bad_prefix).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidInput,
+            "prefix {bad_prefix:?} must be rejected with InvalidInput"
+        );
+    }
+
+    // `enforce_private_dir_fd` fails closed on mismatched uid, tightens overly
+    // permissive modes via `fchmod`, and propagates `fchmod` failures.
+    let check_dir = tmp.join("priv-check");
+    fs::create_dir(&check_dir).unwrap();
+    fs::set_permissions(&check_dir, Permissions::from_mode(0o755)).unwrap();
+    let check_fd = open_dir_nofollow(&check_dir).unwrap();
+    let uid_err =
+        tree::enforce_private_dir_fd(check_fd.as_raw_fd(), current_euid().wrapping_add(1))
+            .unwrap_err();
+    assert_eq!(uid_err.kind(), ErrorKind::PermissionDenied);
+    // Tightening 0o755 -> 0o700 succeeds for matching owner.
+    tree::enforce_private_dir_fd(check_fd.as_raw_fd(), current_euid()).unwrap();
     assert_eq!(
-        fs::symlink_metadata(&priv_dir).unwrap().mode() & 0o777,
+        fs::symlink_metadata(&check_dir).unwrap().mode() & 0o777,
         0o700
     );
-    let _ = fs::remove_dir_all(&priv_dir);
+    // When `fchmod` cannot modify the descriptor (e.g. an `O_PATH` fd on a 0755 dir),
+    // `enforce_private_dir_fd` propagates the error instead of succeeding.
+    fs::set_permissions(&check_dir, Permissions::from_mode(0o755)).unwrap();
+    let c_check = path_to_cstring(&check_dir).unwrap();
+    #[allow(unsafe_code)]
+    let opath_fd = {
+        // SAFETY: `c_check` is NUL-terminated; `O_PATH` yields a valid owned fd where
+        // `fstat` succeeds and `fchmod` fails with `EBADF`.
+        let raw = unsafe {
+            libc::open(
+                c_check.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw >= 0);
+        // SAFETY: `raw >= 0` is a freshly opened owned descriptor.
+        unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) }
+    };
+    assert!(tree::enforce_private_dir_fd(opath_fd.as_raw_fd(), current_euid()).is_err());
 
     let _ = fs::remove_dir_all(&tmp);
 }

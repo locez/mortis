@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use mortis_pms::validate::{fast_dep_expr_ok, fast_misc_expr_ok};
+use mortis_pms::validate::{fast_dep_expr_ok, fast_misc_expr_ok, fast_src_uri_ok};
 use mortis_pms::{
     DepAtom, DepExpr, IuseEntry, RequiredUseExpr, SlotDep, parse_dep_expr, parse_license,
-    parse_restrict_or_properties, valid_use_flag,
+    parse_restrict_or_properties, parse_src_uri,
 };
 
 use crate::model::ExclusionTag;
@@ -209,12 +209,15 @@ impl PortageProvider<'_> {
         None
     }
 
-    /// Zero-allocation linear validator for `SRC_URI` matching Portage
-    /// `use_reduce(..., is_src_uri=True)` (`_emerge/Package.py:409-422`) without
-    /// allocating `SrcUriEntry` structs for large Rust/Go crate lists.
-    pub(in crate::provider) fn validate_src_uri_fast(
+    /// Validates `SRC_URI` syntax, EAPI feature gates (`->` in EAPI 2+,
+    /// `fetch+`/`mirror+` in EAPI 8+), and conditional USE flags
+    /// (`_emerge/Package.py:409-422`) using the zero-allocation
+    /// [`fast_src_uri_ok`] linear fast path (falling back to [`parse_src_uri`]
+    /// only on non-ASCII or syntax/EAPI/flag errors for exact diagnostics).
+    pub(in crate::provider) fn validate_src_uri(
         &self,
         raw: &str,
+        eapi: &str,
         eapi_num: u32,
         iuse_effective: &BTreeSet<String>,
     ) -> Option<ExclusionTag> {
@@ -224,73 +227,26 @@ impl PortageProvider<'_> {
         let valid = |flag: &str| {
             iuse_effective.contains(flag) || (eapi_num < 5 && self.eapi_pre5_implicit_flag(flag))
         };
-        let err = |msg: String| Some(ExclusionTag::InvalidMetadata { detail: msg });
-        let mut depth: usize = 0;
-        let mut need_bracket = false;
-        let mut need_simple = false;
-        let mut prev_open = false;
-        for tok in raw.split_ascii_whitespace() {
-            match tok {
-                "(" => {
-                    if need_simple {
-                        return err("SRC_URI: expected filename after '->', got '('".into());
-                    }
-                    need_bracket = false;
-                    prev_open = true;
-                    depth += 1;
-                }
-                ")" => {
-                    if need_bracket || need_simple || depth == 0 || prev_open {
-                        return err("SRC_URI: malformed ')' group".into());
-                    }
-                    depth -= 1;
-                    prev_open = false;
-                }
-                "||" => return err("SRC_URI: '||' is not allowed in SRC_URI".into()),
-                "->" => {
-                    if need_bracket || need_simple {
-                        return err("SRC_URI: unexpected '->'".into());
-                    }
-                    if eapi_num < 2 {
-                        return err("SRC_URI: '->' rename requires EAPI 2 or newer".into());
-                    }
-                    need_simple = true;
-                    prev_open = false;
-                }
-                _ => {
-                    if need_bracket {
-                        return err(format!("SRC_URI: expected '(', got '{tok}'"));
-                    }
-                    if need_simple {
-                        if tok.contains('/') {
-                            return err(format!("SRC_URI: invalid rename filename '{tok}'"));
-                        }
-                        need_simple = false;
-                        prev_open = false;
-                    } else if tok.ends_with('?') && !tok.contains("://") {
-                        let body = &tok[..tok.len() - 1];
-                        let flag = body.strip_prefix('!').unwrap_or(body);
-                        if !valid_use_flag(flag) || !valid(flag) {
-                            return err(format!("SRC_URI: USE flag '{flag}' is not in IUSE"));
-                        }
-                        need_bracket = true;
-                        prev_open = false;
-                    } else {
-                        if eapi_num < 8
-                            && (tok.starts_with("fetch+") || tok.starts_with("mirror+"))
-                            && tok.contains("://")
-                        {
-                            return err(
-                                "SRC_URI: fetch+/mirror+ prefixes require EAPI 8 or newer".into()
-                            );
-                        }
-                        prev_open = false;
-                    }
-                }
-            }
+        if fast_src_uri_ok(raw, eapi_num, &valid) {
+            return None;
         }
-        if depth != 0 || need_bracket || need_simple {
-            return err("SRC_URI: unterminated group or '->'".into());
+        let expr = match parse_src_uri(raw) {
+            Ok(e) => e,
+            Err(e) => {
+                return Some(ExclusionTag::InvalidMetadata {
+                    detail: format!("SRC_URI: {e}"),
+                });
+            }
+        };
+        if let Err(e) = expr.validate_eapi(eapi) {
+            return Some(ExclusionTag::InvalidMetadata {
+                detail: format!("SRC_URI: {e}"),
+            });
+        }
+        if let Some(bad) = first_undeclared_cond_flag(&expr, &valid) {
+            return Some(ExclusionTag::InvalidMetadata {
+                detail: format!("SRC_URI: USE flag '{bad}' is not in IUSE"),
+            });
         }
         None
     }
