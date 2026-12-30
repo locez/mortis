@@ -9,6 +9,7 @@ mod exec;
 mod hooks;
 mod manifest;
 mod report;
+mod request;
 mod resolve;
 mod sync;
 
@@ -24,11 +25,12 @@ pub use hooks::{
 };
 pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
+pub use request::ResolveRequest;
 pub use resolve::{
     ActionKind, BlockerKind, ChangeKind, ConfigChange, ConfigFixHint, ConflictReason,
     ConflictReport, DepEdgeKind, KeywordTag, LicenseAlternative, NomergeDep, NomergeNode,
     NomergeTarget, PlannedAction, PlannedBlocker, PlannedDep, RebuildCause, ResolvePlan,
-    ResolveRequest, ResolveStats, ResolveStatus, SkippedUpdate, UseContradiction, UseFlagState,
+    ResolveStats, ResolveStatus, SkippedUpdate, UseContradiction, UseFlagState,
     normalize_config_changes,
 };
 pub use sync::{
