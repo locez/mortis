@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_plan::{Digests, ResolveRequest};
 use mortis_pms::{parse_iuse, parse_keywords};
 use mortis_store::cache::{RepoIndex, RepoPkg, parse_md5_cache_entry};
 use mortis_store::config::{PortageConfig, PortageSetExpander, ProfileNode};
-use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
-use mortis_store::vdb::VdbIndex;
+use mortis_store::packages::{BinpkgEntry, BinpkgIndex, UserPatchCache};
+use mortis_store::vdb::{VdbIndex, VdbPkg, load_vdb_pkg};
 
 use crate::SolverData;
 use crate::model::ExclusionTag;
@@ -53,6 +54,36 @@ fn make_binpkg(cpv: &str, build_id: Option<u64>, keywords: &str) -> BinpkgEntry 
 fn make_ebuild(cpv: &str) -> RepoPkg {
     let cpv: mortis_pms::Cpv = cpv.parse().unwrap();
     parse_md5_cache_entry(&cpv, "gentoo", "EAPI=8\nSLOT=0\nKEYWORDS=amd64\n").unwrap()
+}
+
+fn make_vdb_with_fields(cpv: &str, extra: &[(&str, &str)]) -> VdbPkg {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let cpv: mortis_pms::Cpv = cpv.parse().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "mortis-bm-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let dir = root.join("var/db/pkg").join(&cpv.category).join(cpv.pf());
+    std::fs::create_dir_all(&dir).unwrap();
+    for (k, v) in [
+        ("EAPI", "8\n"),
+        ("SLOT", "0\n"),
+        ("KEYWORDS", "amd64\n"),
+        ("LICENSE", "MIT\n"),
+        ("USE", "amd64\n"),
+        ("COUNTER", "1\n"),
+        ("BUILD_TIME", "1700000000\n"),
+        ("repository", "gentoo\n"),
+    ] {
+        std::fs::write(dir.join(k), v).unwrap();
+    }
+    for &(k, v) in extra {
+        std::fs::write(dir.join(k), format!("{v}\n")).unwrap();
+    }
+    let pkg = load_vdb_pkg(&root, &cpv).unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    pkg
 }
 
 fn base_config() -> PortageConfig {
@@ -233,4 +264,245 @@ fn m16_binpkg_allows_built_subslot_but_rejects_eapi0_iuse_default() {
         provider.cached_binpkg_meta(1).excluded,
         Some(ExclusionTag::InvalidMetadata { .. })
     ));
+}
+
+#[test]
+fn h7_check_binpkg_user_patches_handles_absent_matching_mismatched_and_disabled() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "mortis-h7-patches-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let empty_root = tmp.join("empty");
+    let patched_root = tmp.join("patched");
+    let patch_dir = patched_root.join("etc/portage/patches/app-misc/foo");
+    std::fs::create_dir_all(&empty_root).unwrap();
+    std::fs::create_dir_all(&patch_dir).unwrap();
+    std::fs::write(patch_dir.join("fix.patch"), "diff --git a/x b/x\n").unwrap();
+
+    let mut empty_cache = UserPatchCache::new(&empty_root);
+    let mut patch_cache = UserPatchCache::new(&patched_root);
+    let cpv: mortis_pms::Cpv = "app-misc/foo-1.0".parse().unwrap();
+    let expected_digest = patch_cache.digest(&cpv, "0").to_owned();
+    assert!(!expected_digest.is_empty());
+
+    let mut binpkgs = BinpkgIndex::from_packages(vec![
+        make_binpkg("app-misc/foo-1.0", Some(1), "amd64"),
+        make_binpkg("app-misc/foo-1.0", Some(2), "amd64"),
+        make_binpkg("app-misc/foo-1.0", Some(3), "amd64"),
+    ]);
+    // idx 0: no USER_PATCHES; idx 1: matching (uppercase hex); idx 2: stale digest
+    binpkgs.set_user_patches(1, expected_digest.to_ascii_uppercase());
+    binpkgs.set_user_patches(2, "deadbeef".into());
+
+    let data = SolverData {
+        config: base_config(),
+        vdb: VdbIndex::default(),
+        repos: RepoIndex::default(),
+        binpkgs,
+    };
+    let req = ResolveRequest {
+        usepkg: true,
+        ..Default::default()
+    };
+    let (filters, _) = ResolveFilters::from_request(&req).unwrap();
+    let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+
+    // Absent /etc/portage/patches: unpatched binpkg matches, patched binpkg excluded.
+    assert!(
+        provider
+            .check_binpkg_user_patches(0, &cpv, "0", &mut empty_cache, true)
+            .is_none()
+    );
+    assert!(matches!(
+        provider.check_binpkg_user_patches(1, &cpv, "0", &mut empty_cache, true),
+        Some(ExclusionTag::BinpkgExcluded { ref reason }) if reason.contains("none active locally")
+    ));
+
+    // Active patch: unpatched & wrong-digest binpkgs excluded; uppercase match accepted.
+    assert!(matches!(
+        provider.check_binpkg_user_patches(0, &cpv, "0", &mut patch_cache, true),
+        Some(ExclusionTag::BinpkgExcluded { ref reason })
+            if reason.contains("app-misc/foo/fix.patch")
+    ));
+    assert!(
+        provider
+            .check_binpkg_user_patches(1, &cpv, "0", &mut patch_cache, true)
+            .is_none()
+    );
+    assert!(matches!(
+        provider.check_binpkg_user_patches(2, &cpv, "0", &mut patch_cache, true),
+        Some(ExclusionTag::BinpkgExcluded { ref reason })
+            if reason.contains("differs from active patches")
+                && reason.contains("app-misc/foo/fix.patch")
+    ));
+
+    // `--binpkg-respect-user-patches=n` bypasses all mismatches.
+    assert!(
+        provider
+            .check_binpkg_user_patches(0, &cpv, "0", &mut patch_cache, false)
+            .is_none()
+    );
+    assert!(
+        provider
+            .check_binpkg_user_patches(2, &cpv, "0", &mut patch_cache, false)
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
+    let mut cfg = base_config();
+    cfg.vars
+        .insert("CHOST".into(), "x86_64-pc-linux-gnu".into());
+    let vdb = make_vdb_with_fields(
+        "app-misc/bar-2.0",
+        &[("CHOST", "aarch64-unknown-linux-gnu")],
+    );
+    let eb = make_ebuild("app-misc/bar-2.0");
+
+    let data = SolverData {
+        config: cfg.clone(),
+        vdb: VdbIndex::from_packages(vec![vdb]),
+        repos: RepoIndex::from_packages(vec![eb]),
+        binpkgs: BinpkgIndex::default(),
+    };
+    let req_pkgonly = ResolveRequest {
+        usepkg: true,
+        usepkgonly: true,
+        update: true,
+        ..Default::default()
+    };
+    let (filters, _) = ResolveFilters::from_request(&req_pkgonly).unwrap();
+    let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+    let provider = PortageProvider::new(&data, &req_pkgonly, filters, None, &mut set_cache);
+    let vm = provider.cached_vdb_meta(0);
+    assert!(provider.vdb_needs_visible_replacement(0, &vm, true));
+    assert!(!provider.vdb_needs_visible_replacement(0, &vm, false));
+
+    // Non-usepkgonly with visible equiv ebuild ignores VDB CHOST mask.
+    let req_src = ResolveRequest {
+        update: true,
+        ..Default::default()
+    };
+    let (f2, _) = ResolveFilters::from_request(&req_src).unwrap();
+    let provider_src = PortageProvider::new(&data, &req_src, f2, None, &mut set_cache);
+    let vm2 = provider_src.cached_vdb_meta(0);
+    assert!(!provider_src.vdb_needs_visible_replacement(0, &vm2, true));
+
+    // Explicit ACCEPT_CHOSTS pattern matching aarch64 accepts the VDB package.
+    cfg.vars.insert(
+        "ACCEPT_CHOSTS".into(),
+        "x86_64-pc-linux-gnu aarch64-.*".into(),
+    );
+    let data_acc = SolverData {
+        config: cfg,
+        ..data
+    };
+    let (f3, _) = ResolveFilters::from_request(&req_pkgonly).unwrap();
+    let provider_acc = PortageProvider::new(&data_acc, &req_pkgonly, f3, None, &mut set_cache);
+    let vm3 = provider_acc.cached_vdb_meta(0);
+    assert!(!provider_acc.vdb_needs_visible_replacement(0, &vm3, true));
+}
+
+#[test]
+fn m6_dynamic_deps_overlays_vdb_keywords_and_eapi_visibility() {
+    // 1. Live ebuild drops KEYWORDS from amd64 -> ~amd64 under --usepkgonly.
+    let vdb_kw = make_vdb_with_fields("app-misc/baz-2.0", &[("KEYWORDS", "amd64")]);
+    let mut eb_kw = make_ebuild("app-misc/baz-2.0");
+    eb_kw.keywords = parse_keywords("~amd64").unwrap();
+
+    // 2. Live ebuild bumps EAPI 6 -> 7 with empty `|| ( opt? ( MIT ) )` in LICENSE.
+    let vdb_lic = make_vdb_with_fields(
+        "app-misc/lic-1.0",
+        &[
+            ("EAPI", "6"),
+            ("IUSE", "opt"),
+            ("LICENSE", "|| ( opt? ( MIT ) )"),
+        ],
+    );
+    let mut eb_lic = make_ebuild("app-misc/lic-1.0");
+    eb_lic.eapi = "7".into();
+    eb_lic.iuse = parse_iuse("opt").unwrap();
+    eb_lic.license = "|| ( opt? ( MIT ) )".into();
+
+    let mut cfg = base_config();
+    // Explicit license list (like Gentoo `-* @FREE`) rejects EAPI 7+ `__const__/empty-any-of`
+    // while accepting EAPI 6 empty `|| ( )`.
+    cfg.vars.insert("ACCEPT_LICENSE".into(), "MIT".into());
+    let data = SolverData {
+        config: cfg,
+        vdb: VdbIndex::from_packages(vec![vdb_kw, vdb_lic]),
+        repos: RepoIndex::from_packages(vec![eb_kw, eb_lic]),
+        binpkgs: BinpkgIndex::default(),
+    };
+    let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+
+    for (dynamic_deps, expect_replace) in [(true, true), (false, false)] {
+        let req = ResolveRequest {
+            usepkg: true,
+            usepkgonly: true,
+            update: true,
+            dynamic_deps,
+            ..Default::default()
+        };
+        let (filters, _) = ResolveFilters::from_request(&req).unwrap();
+        let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+        let vm_kw = provider.cached_vdb_meta(0);
+        assert_eq!(
+            provider.vdb_needs_visible_replacement(0, &vm_kw, true),
+            expect_replace,
+            "keywords overlay with dynamic_deps={dynamic_deps}"
+        );
+        let vm_lic = provider.cached_vdb_meta(1);
+        assert_eq!(
+            provider.vdb_needs_visible_replacement(1, &vm_lic, false),
+            expect_replace,
+            "EAPI 6->7 LICENSE empty-any-of overlay with dynamic_deps={dynamic_deps}"
+        );
+    }
+}
+
+#[test]
+fn low_binpkg_changed_deps_respects_eapi_empty_any_of() {
+    let mut eb7 = make_ebuild("app-misc/e7-1.0");
+    eb7.eapi = "7".into();
+    eb7.iuse = parse_iuse("foo").unwrap();
+    let mut bin7 = make_binpkg("app-misc/e7-1.0", Some(1), "amd64");
+    bin7.eapi = "7".into();
+    bin7.iuse = parse_iuse("foo").unwrap();
+    bin7.rdepend = "|| ( foo? ( dev-libs/a ) )".into();
+
+    let mut eb6 = make_ebuild("app-misc/e6-1.0");
+    eb6.eapi = "6".into();
+    eb6.iuse = parse_iuse("foo").unwrap();
+    let mut bin6 = make_binpkg("app-misc/e6-1.0", Some(1), "amd64");
+    bin6.eapi = "6".into();
+    bin6.iuse = parse_iuse("foo").unwrap();
+    bin6.rdepend = "|| ( foo? ( dev-libs/a ) )".into();
+
+    let data = SolverData {
+        config: base_config(),
+        vdb: VdbIndex::default(),
+        repos: RepoIndex::from_packages(vec![eb7, eb6]),
+        binpkgs: BinpkgIndex::from_packages(vec![bin7, bin6]),
+    };
+    let req = ResolveRequest {
+        usepkg: true,
+        binpkg_changed_deps: Some(true),
+        ..Default::default()
+    };
+    let (filters, _) = ResolveFilters::from_request(&req).unwrap();
+    let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+
+    assert_eq!(
+        provider.cached_binpkg_meta(0).excluded,
+        Some(ExclusionTag::BinpkgChangedDeps)
+    );
+    assert_eq!(provider.cached_binpkg_meta(1).excluded, None);
 }

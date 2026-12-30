@@ -636,12 +636,16 @@ pub(crate) fn eval_token_expr(raw: &str, enabled: &BTreeSet<String>) -> BTreeSet
     mortis_store::use_eval::eval_token_expr(raw, enabled).unwrap_or_default()
 }
 
-/// Exact Portage `_changed_deps` comparison (`_emerge/depgraph.py`), evaluating
-/// both built binpkg and live ebuild `*DEPEND` strings under the binpkg's
-/// enabled `USE` flags, stripping bound `:=` slot/subslot info (`strip_slots`)
-/// and injected top-level `virtual/libc` providers (`strip_libc_deps`).
+/// Exact Portage `_changed_deps` comparison (`_emerge/depgraph.py:3218-3252`),
+/// evaluating both built and live ebuild `*DEPEND` strings under the built
+/// package's enabled `USE` flags with each side's own `EAPI`
+/// (`empty_groups_always_true` for EAPI < 7), stripping bound `:=` slot/subslot
+/// info (`strip_slots`) and injected top-level `virtual/libc` providers
+/// (`strip_libc_deps`).
 pub(crate) fn deps_changed_vs_ebuild(
     dep_pairs: &[(&str, &str)],
+    built_eapi: &str,
+    ebuild_eapi: &str,
     binpkg_use: &BTreeSet<String>,
     libc_cpns: &HashSet<Cpn>,
     updates: &IndexedUpdates,
@@ -654,8 +658,9 @@ pub(crate) fn deps_changed_vs_ebuild(
             continue;
         };
         rewrite_dep_expr(updates, &mut built_parsed);
-        let built_norm = normalize_changed_deps(&built_parsed, binpkg_use, libc_cpns);
-        let ebuild_norm = normalize_changed_deps(&ebuild_parsed, binpkg_use, libc_cpns);
+        let built_norm = normalize_changed_deps(&built_parsed, built_eapi, binpkg_use, libc_cpns);
+        let ebuild_norm =
+            normalize_changed_deps(&ebuild_parsed, ebuild_eapi, binpkg_use, libc_cpns);
         if built_norm != ebuild_norm {
             return true;
         }
@@ -665,10 +670,11 @@ pub(crate) fn deps_changed_vs_ebuild(
 
 fn normalize_changed_deps(
     expr: &DepExpr<DepAtom>,
+    eapi: &str,
     uselist: &BTreeSet<String>,
     libc_cpns: &HashSet<Cpn>,
 ) -> Vec<GroundedExpr> {
-    let mut reduced = ground_dep_expr(expr, uselist);
+    let mut reduced = ground_dep_expr_for_eapi(expr, uselist, eapi);
     // Portage `strip_libc_deps`: drop top-level atoms matching installed `virtual/libc` providers.
     if !libc_cpns.is_empty() {
         reduced.retain(|item| !matches!(item, GroundedExpr::Atom(a) if libc_cpns.contains(&a.cpn)));
@@ -695,5 +701,56 @@ fn normalize_changed_deps_tree(exprs: &mut [GroundedExpr]) {
                 normalize_changed_deps_tree(inner);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deps_changed_vs_ebuild_uses_eapi_aware_empty_any_of_grounding() {
+        let use_off = BTreeSet::new();
+        let libc = HashSet::new();
+        let updates = IndexedUpdates::default();
+        let empty_anyof = "|| ( foo? ( dev-libs/a ) )";
+
+        // EAPI 6 treats empty `|| ( )` as true (equivalent to empty deps).
+        assert!(!deps_changed_vs_ebuild(
+            &[(empty_anyof, "")],
+            "6",
+            "6",
+            &use_off,
+            &libc,
+            &updates,
+        ));
+        // EAPI 7+ reduces empty `|| ( )` to `__const__/empty-any-of`, which
+        // differs from empty deps (`""`) and from EAPI 6's `[]` reduction.
+        assert!(deps_changed_vs_ebuild(
+            &[(empty_anyof, "")],
+            "7",
+            "7",
+            &use_off,
+            &libc,
+            &updates,
+        ));
+        assert!(deps_changed_vs_ebuild(
+            &[(empty_anyof, empty_anyof)],
+            "6",
+            "7",
+            &use_off,
+            &libc,
+            &updates,
+        ));
+        // Same empty `|| ( )` in EAPI 7 and EAPI 8 both reduce to
+        // `__const__/empty-any-of` and compare equal.
+        assert!(!deps_changed_vs_ebuild(
+            &[(empty_anyof, empty_anyof)],
+            "7",
+            "8",
+            &use_off,
+            &libc,
+            &updates,
+        ));
     }
 }

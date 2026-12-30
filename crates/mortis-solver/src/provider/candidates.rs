@@ -235,22 +235,6 @@ impl<'a> PortageProvider<'a> {
         (eb_slot.slot != old_slot).then_some(eb_slot.slot)
     }
 
-    /// Checks whether `eapi` is globally supported (EAPI 0–9). Note that
-    /// `layout.conf` `eapis-banned` is QA-only in Portage (`repository/config.py:571`)
-    /// and never masks candidates in SAT.
-    pub(super) fn check_eapi_exclusion(&self, eapi: &str) -> Option<ExclusionTag> {
-        let supported = matches!(
-            eapi,
-            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-        );
-        if !supported {
-            return Some(ExclusionTag::InvalidMetadata {
-                detail: format!("EAPI {eapi} is not supported"),
-            });
-        }
-        None
-    }
-
     pub(crate) fn cached_vdb_meta(&self, vdb_idx: usize) -> Rc<CandidateMeta> {
         if let Some(m) = self.state.borrow().vdb_meta_cache.get(&vdb_idx) {
             return Rc::clone(m);
@@ -258,7 +242,12 @@ impl<'a> PortageProvider<'a> {
         let vdb = &self.data.vdb.packages[vdb_idx];
         let (eff_cpv, eff_slot) = self.updates.effective_vdb_cpv_slot(vdb);
         let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-        let eapi_num = vdb.eapi.parse::<u32>().unwrap_or(0);
+        let mut eapi_num = vdb.eapi.parse::<u32>().unwrap_or(0);
+        if eapi_num < 5
+            && let Some(sub) = self.dynamic_vdb_deps(vdb_idx)
+        {
+            eapi_num = sub.eapi.parse::<u32>().unwrap_or(eapi_num);
+        }
         // Portage `portage/dbapi/__init__.py:240-279`: SAT never reads on-disk
         // VDB `IUSE_EFFECTIVE`; EAPI >= 5 includes built `USE` in implicit IUSE.
         let mut raw_eff = self.evaluator.profile_iuse_effective().clone();
@@ -438,8 +427,9 @@ impl<'a> PortageProvider<'a> {
     }
 
     /// Returns `true` if installed `vdb_idx` has a same-version rebuild trigger
-    /// (`-N`/`-U`, `--changed-deps`, or `--changed-slot` sub-slot change) that
-    /// `top_meta` (`>= installed`) can satisfy.
+    /// (`-N`/`-U`, `--changed-deps`, `--changed-slot` sub-slot change, or
+    /// `FEATURES="buildpkg-proactive"`) that `top_meta` (`>= installed`) can
+    /// satisfy.
     fn has_same_ver_rebuild_trigger(
         &self,
         vdb_idx: usize,
@@ -452,7 +442,7 @@ impl<'a> PortageProvider<'a> {
             return false;
         }
         if self.request.newuse || self.request.changed_use {
-            // Wave 2: remove deprecated `CandidateMeta::norm_iuse` from `provider/mod.rs`.
+            // Wave 2 integrator cleanup: delete along with `CandidateMeta::norm_iuse` in `provider/mod.rs`.
             debug_assert!(vdb_meta.norm_iuse.is_empty());
             let cur_eff: Cow<'_, EffectiveUse> = if let Some(em) = equiv_cand {
                 Cow::Borrowed(&em.eff_use)
@@ -495,6 +485,9 @@ impl<'a> PortageProvider<'a> {
             && eb_slot.slot == vdb_meta.slot.slot
             && !eb_slot.same_effective(&vdb_meta.slot)
         {
+            return true;
+        }
+        if self.vdb_needs_proactive_buildpkg(vdb_meta) {
             return true;
         }
         false

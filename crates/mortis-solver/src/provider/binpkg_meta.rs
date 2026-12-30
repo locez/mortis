@@ -5,11 +5,12 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use mortis_pms::{
-    Cpn, Cpv, DepAtom, DepExpr, IuseEntry, RequiredUseExpr, SlotDep, parse_dep_expr, parse_license,
-    parse_restrict_or_properties, valid_use_flag,
-};
+use mortis_pms::{Cpn, Cpv};
+use mortis_store::packages::UserPatchCache;
 use mortis_store::use_eval::{EffectiveUse, PkgMeta};
+
+#[path = "binpkg_validate.rs"]
+mod validate;
 
 use super::exclude::chost_matches_pattern;
 use super::{CandidateMeta, PortageProvider};
@@ -38,271 +39,28 @@ impl PortageProvider<'_> {
         })
     }
 
-    /// Returns `true` when `flag` is an implicit pre-EAPI-5 flag (`ARCH`,
-    /// `USE_EXPAND` prefix, `USE_EXPAND_UNPREFIXED`, `build`, `bootstrap`,
-    /// `test`, or profile `IUSE_EFFECTIVE`). Only called on the rare EAPI < 5
-    /// path when `flag` is absent from `iuse_effective`.
-    pub(super) fn eapi_pre5_implicit_flag(&self, flag: &str) -> bool {
-        if self.evaluator.profile_iuse_effective().contains(flag)
-            || matches!(flag, "build" | "bootstrap" | "test")
+    /// Returns `true` when `chost` is empty or accepted by `self.accept_chosts`
+    /// (`portage/package/ebuild/config.py:_accept_chost`).
+    fn chost_is_accepted(&self, chost: &str) -> bool {
+        let chost = chost.trim();
+        self.accept_chosts.is_empty()
+            || chost.is_empty()
             || self
-                .data
-                .config
-                .var("ARCH")
-                .is_some_and(|a| a.trim() == flag)
-        {
-            return true;
-        }
-        if let Some(expand) = self.data.config.var("USE_EXPAND")
-            && expand.split_whitespace().any(|var| {
-                flag.len() > var.len() + 1
-                    && flag.as_bytes()[var.len()] == b'_'
-                    && flag[..var.len()].eq_ignore_ascii_case(var)
-            })
-        {
-            return true;
-        }
-        if let Some(unpref) = self.data.config.var("USE_EXPAND_UNPREFIXED")
-            && unpref.split_whitespace().any(|var| {
-                self.data
-                    .config
-                    .var(var)
-                    .is_some_and(|vals| vals.split_whitespace().any(|v| v == flag))
-            })
-        {
-            return true;
-        }
-        false
+                .accept_chosts
+                .iter()
+                .any(|pat| chost_matches_pattern(chost, pat))
     }
 
-    /// Matches Portage `_emerge/Package.py:163-168`: rejects `+`/`-` IUSE
-    /// defaults on EAPI 0 unbuilt/binary candidates.
-    pub(super) fn check_iuse_defaults_eapi(eapi: &str, iuse: &[IuseEntry]) -> Option<ExclusionTag> {
-        if eapi == "0" && iuse.iter().any(|e| e.default.is_some()) {
-            return Some(ExclusionTag::InvalidMetadata {
-                detail: "EAPI 0 does not allow IUSE defaults".to_owned(),
-            });
-        }
-        None
-    }
-
-    /// Validates `LICENSE`, `PROPERTIES`, and `RESTRICT` syntax and conditional
-    /// USE flags lazily per candidate (`_emerge/Package.py:389-395`).
-    pub(super) fn validate_misc_exprs(
-        &self,
-        eapi_num: u32,
-        iuse_effective: &BTreeSet<String>,
-        license: &str,
-        properties: &str,
-        restrict: &str,
-    ) -> Option<ExclusionTag> {
-        let valid = |flag: &str| {
-            iuse_effective.contains(flag) || (eapi_num < 5 && self.eapi_pre5_implicit_flag(flag))
-        };
-        for (field, raw, allow_any_of) in [
-            ("LICENSE", license, true),
-            ("PROPERTIES", properties, false),
-            ("RESTRICT", restrict, false),
-        ] {
-            if raw.trim().is_empty() {
-                continue;
-            }
-            let parsed = if allow_any_of {
-                parse_license(raw)
-            } else {
-                parse_restrict_or_properties(raw)
-            };
-            let expr = match parsed {
-                Ok(e) => e,
-                Err(e) => {
-                    return Some(ExclusionTag::InvalidMetadata {
-                        detail: format!("{field}: {e}"),
-                    });
-                }
-            };
-            if let Some(bad) = first_undeclared_cond_flag(&expr, &valid) {
-                return Some(ExclusionTag::InvalidMetadata {
-                    detail: format!("{field}: USE flag '{bad}' is not in IUSE"),
-                });
-            }
-        }
-        None
-    }
-
-    /// Validates `*DEPEND` syntax, EAPI atom rules, undeclared conditional USE
-    /// flags, and unbuilt `:slot/sub=` operators (`_emerge/Package.py:356-383`).
-    pub(super) fn validate_dep_fields(
-        &self,
-        eapi: &str,
-        eapi_num: u32,
-        is_built: bool,
-        iuse_effective: &BTreeSet<String>,
-        fields: [(&str, &str); 5],
-    ) -> Option<ExclusionTag> {
-        let valid = |flag: &str| {
-            iuse_effective.contains(flag) || (eapi_num < 5 && self.eapi_pre5_implicit_flag(flag))
-        };
-        for (field, raw) in fields {
-            if raw.trim().is_empty() {
-                continue;
-            }
-            let expr = match parse_dep_expr(raw) {
-                Ok(e) => e,
-                Err(e) => {
-                    return Some(ExclusionTag::InvalidMetadata {
-                        detail: format!("{field}: {e}"),
-                    });
-                }
-            };
-            if let Some(detail) = validate_dep_expr_nodes(&expr, eapi, is_built, &valid) {
-                return Some(ExclusionTag::InvalidMetadata {
-                    detail: format!("{field}: {detail}"),
-                });
-            }
-        }
-        None
-    }
-
-    /// Validates `REQUIRED_USE` EAPI support (`>= 4`, `?? >= 5`) and declared
-    /// flag references (`_emerge/Package.py:397-407`).
-    pub(super) fn validate_required_use_expr(
-        &self,
-        expr: &RequiredUseExpr,
-        eapi: &str,
-        eapi_num: u32,
-        iuse_effective: &BTreeSet<String>,
-    ) -> Option<ExclusionTag> {
-        if let Err(e) = expr.validate_eapi(eapi) {
-            return Some(ExclusionTag::InvalidMetadata {
-                detail: format!("REQUIRED_USE: {e}"),
-            });
-        }
-        let valid = |flag: &str| {
-            iuse_effective.contains(flag) || (eapi_num < 5 && self.eapi_pre5_implicit_flag(flag))
-        };
-        let mut stack = vec![expr];
-        while let Some(node) = stack.pop() {
-            match node {
-                RequiredUseExpr::Flag { name, .. } => {
-                    if !valid(name) {
-                        return Some(ExclusionTag::InvalidMetadata {
-                            detail: format!("REQUIRED_USE: USE flag '{name}' is not in IUSE"),
-                        });
-                    }
-                }
-                RequiredUseExpr::UseCond { flag, body, .. } => {
-                    if !valid(flag) {
-                        return Some(ExclusionTag::InvalidMetadata {
-                            detail: format!("REQUIRED_USE: USE flag '{flag}' is not in IUSE"),
-                        });
-                    }
-                    stack.extend(body.iter().rev());
-                }
-                RequiredUseExpr::AllOf(v)
-                | RequiredUseExpr::AnyOf(v)
-                | RequiredUseExpr::ExactlyOneOf(v)
-                | RequiredUseExpr::AtMostOneOf(v) => stack.extend(v.iter().rev()),
-            }
-        }
-        None
-    }
-
-    /// Zero-allocation linear validator for `SRC_URI` matching Portage
-    /// `use_reduce(..., is_src_uri=True)` (`_emerge/Package.py:409-422`) without
-    /// allocating `SrcUriEntry` structs for large Rust/Go crate lists.
-    pub(super) fn validate_src_uri_fast(
-        &self,
-        raw: &str,
-        eapi_num: u32,
-        iuse_effective: &BTreeSet<String>,
-    ) -> Option<ExclusionTag> {
-        if raw.trim().is_empty() {
-            return None;
-        }
-        let valid = |flag: &str| {
-            iuse_effective.contains(flag) || (eapi_num < 5 && self.eapi_pre5_implicit_flag(flag))
-        };
-        let err = |msg: String| Some(ExclusionTag::InvalidMetadata { detail: msg });
-        let mut depth: usize = 0;
-        let mut need_bracket = false;
-        let mut need_simple = false;
-        let mut prev_open = false;
-        for tok in raw.split_ascii_whitespace() {
-            match tok {
-                "(" => {
-                    if need_simple {
-                        return err("SRC_URI: expected filename after '->', got '('".into());
-                    }
-                    need_bracket = false;
-                    prev_open = true;
-                    depth += 1;
-                }
-                ")" => {
-                    if need_bracket || need_simple || depth == 0 || prev_open {
-                        return err("SRC_URI: malformed ')' group".into());
-                    }
-                    depth -= 1;
-                    prev_open = false;
-                }
-                "||" => return err("SRC_URI: '||' is not allowed in SRC_URI".into()),
-                "->" => {
-                    if need_bracket || need_simple {
-                        return err("SRC_URI: unexpected '->'".into());
-                    }
-                    if eapi_num < 2 {
-                        return err("SRC_URI: '->' rename requires EAPI 2 or newer".into());
-                    }
-                    need_simple = true;
-                    prev_open = false;
-                }
-                _ => {
-                    if need_bracket {
-                        return err(format!("SRC_URI: expected '(', got '{tok}'"));
-                    }
-                    if need_simple {
-                        if tok.contains('/') {
-                            return err(format!("SRC_URI: invalid rename filename '{tok}'"));
-                        }
-                        need_simple = false;
-                        prev_open = false;
-                    } else if tok.ends_with('?') && !tok.contains("://") {
-                        let body = &tok[..tok.len() - 1];
-                        let flag = body.strip_prefix('!').unwrap_or(body);
-                        if !valid_use_flag(flag) || !valid(flag) {
-                            return err(format!("SRC_URI: USE flag '{flag}' is not in IUSE"));
-                        }
-                        need_bracket = true;
-                        prev_open = false;
-                    } else {
-                        if eapi_num < 8
-                            && (tok.starts_with("fetch+") || tok.starts_with("mirror+"))
-                            && tok.contains("://")
-                        {
-                            return err(
-                                "SRC_URI: fetch+/mirror+ prefixes require EAPI 8 or newer".into()
-                            );
-                        }
-                        prev_open = false;
-                    }
-                }
-            }
-        }
-        if depth != 0 || need_bracket || need_simple {
-            return err("SRC_URI: unterminated group or '->'".into());
-        }
-        None
-    }
-
-    /// Evaluates Portage installed-package visibility (`_emerge/Package.py:498`,
+    /// Evaluates Portage installed-package visibility (`_emerge/Package.py:450-451, 498-518`,
     /// `_emerge/depgraph.py:8035-8076`) and returns `true` when installed
     /// `vdb_idx` should be replaced by a visible candidate (including a
     /// downgrade `[UD]`):
     /// - Always when `_pkg_visibility_check` fails (`package.mask`, unaccepted
-    ///   `LICENSE`, or unsupported EAPI).
+    ///   `LICENSE` honoring dynamic-deps overlaid `EAPI`, or unsupported EAPI).
     /// - Under `want_update` (`-u`): when `--usepkgonly` sees any VDB mask
-    ///   (`KEYWORDS`/`PROPERTIES`/`RESTRICT`), or otherwise when no visible
-    ///   equivalent repo ebuild exists (unless an identical visible binpkg is
-    ///   present under `-k`/`-g`).
+    ///   (`CHOST`, `KEYWORDS` honoring dynamic-deps overlay, `PROPERTIES`, or
+    ///   `RESTRICT`), or otherwise when no visible equivalent repo ebuild exists
+    ///   (unless an identical visible binpkg is present under `-k`/`-g`).
     pub(super) fn vdb_needs_visible_replacement(
         &self,
         vdb_idx: usize,
@@ -310,22 +68,33 @@ impl PortageProvider<'_> {
         want_update: bool,
     ) -> bool {
         let vdb = &self.data.vdb.packages[vdb_idx];
-        let pm = PkgMeta {
-            cpv: &vdb_meta.cpv,
-            slot: &vdb_meta.slot,
-            repo: vdb_meta.repo_opt(),
-            eapi: &vdb.eapi,
-            keywords: &vdb.keywords,
-            iuse: &vdb.iuse,
-            restrict: &vdb.restrict,
-            properties: &vdb.properties,
-            license: &vdb.license,
-            build_id: vdb.build_id,
-        };
+        if !crate::depclean_dynamic::eapi_is_supported(&vdb.eapi) {
+            return true;
+        }
+        let mut live_sub = vdb
+            .license
+            .contains("||")
+            .then(|| self.dynamic_vdb_deps(vdb_idx))
+            .flatten();
         let enabled = &vdb_meta.eff_use.enabled;
-        let hard_visible = crate::depclean_dynamic::eapi_is_supported(&vdb.eapi)
-            && self.evaluator.check_mask(&pm).is_none()
-            && self.evaluator.check_license(&pm, enabled).is_ok();
+        let hard_visible = {
+            let pm = PkgMeta {
+                cpv: &vdb_meta.cpv,
+                slot: &vdb_meta.slot,
+                repo: vdb_meta.repo_opt(),
+                eapi: live_sub
+                    .as_deref()
+                    .map_or(vdb.eapi.as_str(), |s| s.eapi.as_str()),
+                keywords: &vdb.keywords,
+                iuse: &vdb.iuse,
+                restrict: &vdb.restrict,
+                properties: &vdb.properties,
+                license: &vdb.license,
+                build_id: vdb.build_id,
+            };
+            self.evaluator.check_mask(&pm).is_none()
+                && self.evaluator.check_license(&pm, enabled).is_ok()
+        };
         if !hard_visible {
             return true;
         }
@@ -333,9 +102,31 @@ impl PortageProvider<'_> {
             return false;
         }
         if self.request.usepkgonly {
-            return self.evaluator.check_keywords(&pm).is_err()
-                || self.evaluator.check_properties(&pm, enabled).is_err()
-                || self.evaluator.check_restrict(&pm, enabled).is_err();
+            if !self.chost_is_accepted(&vdb.chost) {
+                return true;
+            }
+            if live_sub.is_none() {
+                live_sub = self.dynamic_vdb_deps(vdb_idx);
+            }
+            let (eff_eapi, eff_keywords) = match live_sub.as_deref() {
+                Some(sub) => (sub.eapi.as_str(), sub.keywords.as_slice()),
+                None => (vdb.eapi.as_str(), vdb.keywords.as_slice()),
+            };
+            let dyn_pm = PkgMeta {
+                cpv: &vdb_meta.cpv,
+                slot: &vdb_meta.slot,
+                repo: vdb_meta.repo_opt(),
+                eapi: eff_eapi,
+                keywords: eff_keywords,
+                iuse: &vdb.iuse,
+                restrict: &vdb.restrict,
+                properties: &vdb.properties,
+                license: &vdb.license,
+                build_id: vdb.build_id,
+            };
+            return self.evaluator.check_keywords(&dyn_pm).is_err()
+                || self.evaluator.check_properties(&dyn_pm, enabled).is_err()
+                || self.evaluator.check_restrict(&dyn_pm, enabled).is_err();
         }
         if self.binpkgs_enabled() && vdb_meta.build_time != 0 {
             let cpn = vdb_meta.cpv.cpn();
@@ -350,19 +141,16 @@ impl PortageProvider<'_> {
     }
 
     /// Portage `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:7427-7445`):
-    /// returns `true` when the built package (binpkg or installed VDB) has an
-    /// exact-CPV visible repository ebuild (checking its own repo first, then
-    /// any repo if absent there).
-    pub(super) fn has_visible_equiv_ebuild(
+    /// returns the repository index of an exact-CPV visible repository ebuild
+    /// (checking `pkg_repo` first, then any repo if absent there).
+    fn find_visible_equiv_ebuild(
         &self,
         eff_cpv: &Cpv,
         eff_cpn: &Cpn,
         pkg_repo: Option<&str>,
-    ) -> bool {
+    ) -> Option<usize> {
         self.record_missed_uncached(eff_cpn);
-        let Some(repo_idxs) = self.data.repos.by_cpn.get(eff_cpn) else {
-            return false;
-        };
+        let repo_idxs = self.data.repos.by_cpn.get(eff_cpn)?;
         let is_vis = |ri: usize| {
             !matches!(
                 self.cached_repo_meta(ri).excluded,
@@ -383,12 +171,219 @@ impl PortageProvider<'_> {
                 p.cpv == *eff_cpv && p.repo == repo
             })
         {
-            return is_vis(ri);
+            return is_vis(ri).then_some(ri);
         }
         repo_idxs
             .iter()
             .copied()
-            .any(|ri| self.data.repos.packages[ri].cpv == *eff_cpv && is_vis(ri))
+            .find(|&ri| self.data.repos.packages[ri].cpv == *eff_cpv && is_vis(ri))
+    }
+
+    /// Portage `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:7427-7445`):
+    /// returns `true` when the built package (binpkg or installed VDB) has an
+    /// exact-CPV visible repository ebuild (checking its own repo first, then
+    /// any repo if absent there).
+    pub(super) fn has_visible_equiv_ebuild(
+        &self,
+        eff_cpv: &Cpv,
+        eff_cpn: &Cpn,
+        pkg_repo: Option<&str>,
+    ) -> bool {
+        self.find_visible_equiv_ebuild(eff_cpv, eff_cpn, pkg_repo)
+            .is_some()
+    }
+
+    /// Matches Portage `_emerge/depgraph.py:8081-8116` (`FEATURES="buildpkg-proactive"`):
+    /// returns `true` when `FEATURES` enables `buildpkg-proactive`, `-u` is active
+    /// without `--usepkgonly`, the installed package's equivalent visible ebuild
+    /// wants a binary package (`buildpkg`, or `buildsyspkg` on `@system`, honoring
+    /// `buildpkg-live` and per-package `package.env` `FEATURES`), and no current
+    /// matching binary package exists for that exact CPV.
+    ///
+    /// Fast path: exits after one `BTreeSet::contains` lookup when
+    /// `buildpkg-proactive` is unset.
+    pub(super) fn vdb_needs_proactive_buildpkg(&self, vdb_meta: &CandidateMeta) -> bool {
+        if !self.request.update
+            || self.request.usepkgonly
+            || !self.data.config.features.contains("buildpkg-proactive")
+        {
+            return false;
+        }
+        let cpn = vdb_meta.cpv.cpn();
+        let Some(eb_idx) = self.find_visible_equiv_ebuild(&vdb_meta.cpv, &cpn, vdb_meta.repo_opt())
+        else {
+            return false;
+        };
+        let eb = &self.data.repos.packages[eb_idx];
+        let eb_meta = self.cached_repo_meta(eb_idx);
+        if !self.ebuild_wants_binpkg(eb, &eb_meta) {
+            return false;
+        }
+        // Wave 2 integrator hook (M10 `--buildpkg-exclude`):
+        // if self.filters.is_buildpkg_excluded(&eb.cpv, &eb.slot, Some(eb.repo.as_str())) {
+        //     return false;
+        // }
+        !self
+            .binpkg_indices_for_cpn(&cpn)
+            .iter()
+            .copied()
+            .any(|bi| self.binpkg_satisfies_proactive(bi, eb, &eb_meta))
+    }
+
+    /// Matches Portage `_emerge/Package.py:626-653` (`binpkg_wanted` / `syspkg_wanted`).
+    fn ebuild_wants_binpkg(
+        &self,
+        eb: &mortis_store::cache::RepoPkg,
+        eb_meta: &CandidateMeta,
+    ) -> bool {
+        let repo = Some(eb.repo.as_str());
+        let feats = self
+            .data
+            .config
+            .pkg_features_for(&eb.cpv, Some(&eb.slot), repo);
+        let wants = feats.contains("buildpkg")
+            || (feats.contains("buildsyspkg") && self.world.is_in_system(&eb.cpv, &eb.slot, repo));
+        if !wants {
+            return false;
+        }
+        feats.contains("buildpkg-live")
+            || !eval_token_expr(&eb.properties, &eb_meta.eff_use.enabled).contains("live")
+    }
+
+    /// Checks whether `binpkg_idx` already provides an up-to-date unmasked binary
+    /// package for `eb` under `FEATURES="buildpkg-proactive"`
+    /// (`_emerge/depgraph.py:8089-8116`).
+    fn binpkg_satisfies_proactive(
+        &self,
+        binpkg_idx: usize,
+        eb: &mortis_store::cache::RepoPkg,
+        eb_meta: &CandidateMeta,
+    ) -> bool {
+        let pkg = &self.data.binpkgs.packages[binpkg_idx];
+        if pkg.is_remote && !self.remote_binpkgs_enabled() {
+            return false;
+        }
+        let bm = self.cached_binpkg_meta(binpkg_idx);
+        if bm.cpv != eb.cpv {
+            return false;
+        }
+        if matches!(
+            bm.excluded,
+            Some(
+                ExclusionTag::InvalidMetadata { .. }
+                    | ExclusionTag::ChostMismatch { .. }
+                    | ExclusionTag::Masked { .. }
+                    | ExclusionTag::Keyword { .. }
+                    | ExclusionTag::License { .. }
+                    | ExclusionTag::Properties { .. }
+                    | ExclusionTag::Restrict { .. }
+                    | ExclusionTag::BinpkgUseMismatch { .. }
+                    | ExclusionTag::BinpkgChangedDeps
+            )
+        ) {
+            return false;
+        }
+        // Consumer-only filters (`--usepkg-exclude`, `--binpkg-respect-user-patches`)
+        // short-circuit `cached_binpkg_meta` before mask/USE/changed_deps checks;
+        // verify those directly so consumer filters neither hide masks nor cause
+        // infinite proactive rebuilds.
+        if bm.excluded.is_some() {
+            if self.should_check_binpkg_use() && bm.binpkg_use_mismatch > 0 {
+                return false;
+            }
+            if self.binpkg_changed_deps_enabled()
+                && self.binpkg_deps_differ(pkg, eb, &bm.eff_use.enabled)
+            {
+                return false;
+            }
+            if !self.chost_is_accepted(pkg.chost.as_deref().unwrap_or("")) {
+                return false;
+            }
+            let mut meta = PkgMeta::from(pkg);
+            meta.cpv = &bm.cpv;
+            meta.slot = &bm.slot;
+            let enabled = &bm.eff_use.enabled;
+            if self.evaluator.check_mask(&meta).is_some()
+                || self.evaluator.check_keywords(&meta).is_err()
+                || self.evaluator.check_license(&meta, enabled).is_err()
+                || self.evaluator.check_properties(&meta, enabled).is_err()
+                || self.evaluator.check_restrict(&meta, enabled).is_err()
+            {
+                return false;
+            }
+        }
+        if self.should_check_binpkg_use() && bm.repo != eb.repo {
+            let forced_or_masked: BTreeSet<String> = eb_meta
+                .eff_use
+                .forced
+                .union(&eb_meta.eff_use.masked)
+                .cloned()
+                .collect();
+            let newuse_mode =
+                self.request.newuse || (self.binpkg_respect_use() && !self.request.changed_use);
+            if !reinstall_for_flags(
+                newuse_mode,
+                &forced_or_masked,
+                &bm.eff_use.enabled,
+                &bm.eff_use.iuse,
+                &eb_meta.eff_use.enabled,
+                &eb_meta.eff_use.iuse,
+            )
+            .is_empty()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks `--binpkg-respect-user-patches` (Portage
+    /// `_emerge/depgraph.py:7862-7864, 7956-7965`): excludes `binpkg_idx` when
+    /// `respect_user_patches` is `true` and the binpkg's recorded `USER_PATCHES`
+    /// digest differs from `cache.digest(eff_cpv, eff_slot)`.
+    ///
+    /// Never borrows `self.state`, so callers in `cached_binpkg_meta` can pass
+    /// `&mut self.state.borrow_mut().user_patches` directly. When
+    /// `/etc/portage/patches` is absent/empty and the binpkg has no
+    /// `USER_PATCHES`, performs 0 syscalls and 0 heap allocations.
+    #[allow(dead_code)] // Wave 2 integrator hook: wired in `cached_binpkg_meta` with `ProviderState::user_patches` + `request.binpkg_respect_user_patches`.
+    pub(crate) fn check_binpkg_user_patches(
+        &self,
+        binpkg_idx: usize,
+        eff_cpv: &Cpv,
+        eff_slot: &str,
+        cache: &mut UserPatchCache,
+        respect_user_patches: bool,
+    ) -> Option<ExclusionTag> {
+        if !respect_user_patches {
+            return None;
+        }
+        let expected = cache.digest(eff_cpv, eff_slot);
+        let recorded = self.data.binpkgs.user_patches(binpkg_idx).trim();
+        if recorded.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+        let no_local_patches = expected.is_empty();
+        let reason = if no_local_patches {
+            "binpkg excluded by --binpkg-respect-user-patches (binpkg built with user patches, none active locally)".to_owned()
+        } else {
+            let files = cache.patch_files(eff_cpv, eff_slot);
+            if files.is_empty() {
+                "binpkg excluded by --binpkg-respect-user-patches (USER_PATCHES digest mismatch)"
+                    .to_owned()
+            } else if recorded.is_empty() {
+                format!(
+                    "binpkg excluded by --binpkg-respect-user-patches (active user patches: {})",
+                    files.join(", ")
+                )
+            } else {
+                format!(
+                    "binpkg excluded by --binpkg-respect-user-patches (USER_PATCHES digest differs from active patches: {})",
+                    files.join(", ")
+                )
+            }
+        };
+        Some(ExclusionTag::BinpkgExcluded { reason })
     }
 
     pub(crate) fn cached_binpkg_meta(&self, binpkg_idx: usize) -> Rc<CandidateMeta> {
@@ -492,16 +487,21 @@ impl PortageProvider<'_> {
             })
         {
             Some(tag)
-        } else if !self.accept_chosts.is_empty()
-            && let Some(chost) = pkg
-                .chost
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && !self
-                .accept_chosts
-                .iter()
-                .any(|pat| chost_matches_pattern(chost, pat))
+        // Wave 2 integrator hook (H7): uncomment once `ProviderState::user_patches`
+        // and `ResolveRequest::binpkg_respect_user_patches` land from `w2-cli-opts`:
+        // } else if let Some(tag) = self.check_binpkg_user_patches(
+        //     binpkg_idx,
+        //     &eff_cpv,
+        //     &eff_slot.slot,
+        //     &mut self.state.borrow_mut().user_patches,
+        //     self.request.binpkg_respect_user_patches.unwrap_or(true),
+        // ) {
+        //     Some(tag)
+        } else if let Some(chost) = pkg
+            .chost
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !self.chost_is_accepted(c))
         {
             Some(ExclusionTag::ChostMismatch {
                 chost: chost.to_owned(),
@@ -615,6 +615,7 @@ impl PortageProvider<'_> {
     fn built_deps_differ_from_ebuild(
         &self,
         built_repo: Option<&str>,
+        built_eapi: &str,
         built: [&str; 5],
         ebuild: &mortis_store::cache::RepoPkg,
         enabled: &BTreeSet<String>,
@@ -630,6 +631,8 @@ impl PortageProvider<'_> {
                     (built[3], &ebuild.pdepend),
                     (built[4], &ebuild.rdepend),
                 ],
+                built_eapi,
+                &ebuild.eapi,
                 enabled,
                 &self.libc_cpns,
                 updates,
@@ -641,6 +644,8 @@ impl PortageProvider<'_> {
                     (built[3], &ebuild.pdepend),
                     (built[4], &ebuild.rdepend),
                 ],
+                built_eapi,
+                &ebuild.eapi,
                 enabled,
                 &self.libc_cpns,
                 updates,
@@ -660,6 +665,7 @@ impl PortageProvider<'_> {
         // when `--with-bdeps=y` is explicitly requested.
         self.built_deps_differ_from_ebuild(
             (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
+            &pkg.eapi,
             [
                 &pkg.bdepend,
                 &pkg.depend,
@@ -684,6 +690,7 @@ impl PortageProvider<'_> {
         // `"y"` or `"auto"` (`include_vdb_bdeps()`).
         self.built_deps_differ_from_ebuild(
             (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+            &vdb.eapi,
             [
                 &vdb.bdepend,
                 &vdb.depend,
@@ -696,70 +703,6 @@ impl PortageProvider<'_> {
             self.include_vdb_bdeps(),
         )
     }
-}
-
-fn first_undeclared_cond_flag<'a, T>(
-    expr: &'a DepExpr<T>,
-    valid_flag: &impl Fn(&str) -> bool,
-) -> Option<&'a str> {
-    let mut stack = vec![expr];
-    while let Some(node) = stack.pop() {
-        match node {
-            DepExpr::Item(_) => {}
-            DepExpr::AllOf(v) | DepExpr::AnyOf(v) => stack.extend(v.iter().rev()),
-            DepExpr::UseCond { flag, body, .. } => {
-                if !valid_flag(flag) {
-                    return Some(flag.as_str());
-                }
-                stack.extend(body.iter().rev());
-            }
-        }
-    }
-    None
-}
-
-fn validate_dep_expr_nodes(
-    expr: &DepExpr<DepAtom>,
-    eapi: &str,
-    is_built: bool,
-    valid_flag: &impl Fn(&str) -> bool,
-) -> Option<String> {
-    let mut stack = vec![expr];
-    while let Some(node) = stack.pop() {
-        match node {
-            DepExpr::AllOf(v) | DepExpr::AnyOf(v) => stack.extend(v.iter().rev()),
-            DepExpr::UseCond { flag, body, .. } => {
-                if !valid_flag(flag) {
-                    return Some(format!("USE flag '{flag}' is not in IUSE"));
-                }
-                stack.extend(body.iter().rev());
-            }
-            DepExpr::Item(atom) => {
-                if let Err(e) = atom.validate_eapi(eapi) {
-                    return Some(e.to_string());
-                }
-                if !is_built
-                    && atom
-                        .slot
-                        .as_ref()
-                        .is_some_and(SlotDep::is_built_slot_operator)
-                {
-                    return Some(format!(
-                        "built slot operator not allowed in unbuilt ebuild: {atom}"
-                    ));
-                }
-                for u in &atom.use_deps {
-                    if u.is_conditional() && !valid_flag(&u.flag) {
-                        return Some(format!(
-                            "conditional USE flag '{}' in {atom} is not in IUSE",
-                            u.flag
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mortis_plan::{ActionKind, ResolveRequest};
+use mortis_plan::{ActionKind, ChangeKind, ResolveRequest};
 use mortis_pms::{parse_iuse, parse_keywords};
 use mortis_store::cache::{RepoIndex, RepoPkg, parse_md5_cache_entry};
 use mortis_store::config::{PortageConfig, PortageSetExpander, ProfileNode, RepoConfig};
@@ -333,4 +333,225 @@ fn changed_slot_checks_equiv_ebuild_not_stale_binpkg() {
     let plan = Engine::resolve_loaded(&data, &req);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+}
+
+#[test]
+fn m21_and_m6_usepkgonly_downgrades_chost_and_dynamic_keyword_mismatched_vdb() {
+    let mut cfg = base_config();
+    cfg.vars
+        .insert("CHOST".into(), "x86_64-pc-linux-gnu".into());
+
+    let mut vdb_chost = make_vdb("app-misc/bar-2.0", "gentoo");
+    vdb_chost.chost = "aarch64-unknown-linux-gnu".into();
+    let mut bin_chost = make_binpkg("app-misc/bar-1.0", 1, 200, "", &[]);
+    bin_chost.chost = Some("x86_64-pc-linux-gnu".into());
+
+    let vdb_kw = make_vdb("app-misc/baz-2.0", "gentoo");
+    let mut eb_kw_dropped = make_repo("app-misc/baz-2.0", "gentoo");
+    eb_kw_dropped.keywords = parse_keywords("~amd64").unwrap();
+    let bin_kw_old = make_binpkg("app-misc/baz-1.0", 1, 200, "", &[]);
+
+    let data = SolverData {
+        config: cfg,
+        vdb: VdbIndex::from_packages(vec![vdb_chost, vdb_kw]),
+        repos: RepoIndex::from_packages(vec![
+            make_repo("app-misc/bar-1.0", "gentoo"),
+            make_repo("app-misc/bar-2.0", "gentoo"),
+            make_repo("app-misc/baz-1.0", "gentoo"),
+            eb_kw_dropped,
+        ]),
+        binpkgs: BinpkgIndex::from_packages(vec![bin_chost, bin_kw_old]),
+    };
+
+    // M21: VDB CHOST mismatch downgrades to matching binpkg under `-u -K`.
+    let req_chost = ResolveRequest {
+        targets: vec!["app-misc/bar".into()],
+        update: true,
+        usepkg: true,
+        usepkgonly: true,
+        ..Default::default()
+    };
+    let plan_chost = Engine::resolve_loaded(&data, &req_chost);
+    assert!(plan_chost.is_resolved(), "{:?}", plan_chost.conflict);
+    assert_eq!(plan_chost.actions.len(), 1);
+    assert_eq!(plan_chost.actions[0].kind, ActionKind::Binpkg);
+    assert_eq!(plan_chost.actions[0].change, ChangeKind::Downgrade);
+    assert_eq!(plan_chost.actions[0].cpv, "app-misc/bar-1.0");
+
+    // M6: dynamic-deps=y sees live ~amd64 keyword drop and downgrades to baz-1.0.
+    let req_dyn_y = ResolveRequest {
+        targets: vec!["app-misc/baz".into()],
+        update: true,
+        usepkg: true,
+        usepkgonly: true,
+        dynamic_deps: true,
+        ..Default::default()
+    };
+    let plan_dyn_y = Engine::resolve_loaded(&data, &req_dyn_y);
+    assert!(plan_dyn_y.is_resolved(), "{:?}", plan_dyn_y.conflict);
+    assert_eq!(plan_dyn_y.actions.len(), 1);
+    assert_eq!(plan_dyn_y.actions[0].cpv, "app-misc/baz-1.0");
+    assert_eq!(plan_dyn_y.actions[0].change, ChangeKind::Downgrade);
+
+    // M6: dynamic-deps=n keeps installed baz-2.0 (VDB still has amd64).
+    let req_dyn_n = ResolveRequest {
+        dynamic_deps: false,
+        ..req_dyn_y
+    };
+    let plan_dyn_n = Engine::resolve_loaded(&data, &req_dyn_n);
+    assert!(plan_dyn_n.is_resolved(), "{:?}", plan_dyn_n.conflict);
+    assert!(plan_dyn_n.actions.is_empty(), "{:?}", plan_dyn_n.actions);
+}
+
+#[test]
+fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
+    let mut cfg = base_config();
+    cfg.features.insert("buildpkg".into());
+    cfg.features.insert("buildpkg-proactive".into());
+    cfg.make_conf.insert("USE".into(), "ssl".into());
+
+    let mut eb = make_repo("app-misc/foo-1.0", "gentoo");
+    eb.iuse = parse_iuse("ssl").unwrap();
+    let mut vdb = make_vdb("app-misc/foo-1.0", "gentoo");
+    vdb.iuse = parse_iuse("ssl").unwrap();
+    vdb.use_enabled = BTreeSet::from(["amd64".into(), "ssl".into()]);
+
+    let req_u = ResolveRequest {
+        targets: vec!["app-misc/foo".into()],
+        update: true,
+        ..Default::default()
+    };
+
+    // 1. No binpkg -> `-u` schedules `[ebuild R]`, `-n` does not.
+    let data_none = SolverData {
+        config: cfg.clone(),
+        vdb: VdbIndex::from_packages(vec![vdb.clone()]),
+        repos: RepoIndex::from_packages(vec![eb.clone()]),
+        binpkgs: BinpkgIndex::default(),
+    };
+    let plan_u = Engine::resolve_loaded(&data_none, &req_u);
+    assert!(plan_u.is_resolved(), "{:?}", plan_u.conflict);
+    assert_eq!(plan_u.actions.len(), 1);
+    assert_eq!(plan_u.actions[0].kind, ActionKind::Ebuild);
+    assert_eq!(plan_u.actions[0].change, ChangeKind::Reinstall);
+
+    let plan_n = Engine::resolve_loaded(
+        &data_none,
+        &ResolveRequest {
+            targets: vec!["app-misc/foo".into()],
+            noreplace: true,
+            ..Default::default()
+        },
+    );
+    assert!(plan_n.actions.is_empty(), "{:?}", plan_n.actions);
+
+    // 2. Matching local binpkg -> no rebuild (even with `--usepkg-exclude`).
+    let bin_ok = make_binpkg("app-misc/foo-1.0", 1, 200, "ssl", &["amd64", "ssl"]);
+    let data_ok = SolverData {
+        binpkgs: BinpkgIndex::from_packages(vec![bin_ok]),
+        ..data_none
+    };
+    let plan_ok = Engine::resolve_loaded(
+        &data_ok,
+        &ResolveRequest {
+            usepkg_exclude: vec!["app-misc/foo".into()],
+            ..req_u.clone()
+        },
+    );
+    assert!(plan_ok.actions.is_empty(), "{:?}", plan_ok.actions);
+
+    // 3. USE-mismatched local binpkg -> triggers `[ebuild R]`.
+    let bin_stale = make_binpkg("app-misc/foo-1.0", 1, 200, "ssl", &["amd64"]);
+    let data_stale = SolverData {
+        binpkgs: BinpkgIndex::from_packages(vec![bin_stale]),
+        ..data_ok
+    };
+    let plan_stale = Engine::resolve_loaded(&data_stale, &req_u);
+    assert_eq!(plan_stale.actions.len(), 1);
+    assert_eq!(plan_stale.actions[0].kind, ActionKind::Ebuild);
+
+    // 4. Remote-only binpkg: triggers rebuild without `-g`, satisfied with `-g`.
+    let mut bin_remote = make_binpkg("app-misc/foo-1.0", 1, 200, "ssl", &["amd64", "ssl"]);
+    bin_remote.is_remote = true;
+    let data_remote = SolverData {
+        binpkgs: BinpkgIndex::from_packages(vec![bin_remote]),
+        ..data_stale
+    };
+    assert_eq!(
+        Engine::resolve_loaded(&data_remote, &req_u).actions.len(),
+        1
+    );
+    assert!(
+        Engine::resolve_loaded(
+            &data_remote,
+            &ResolveRequest {
+                getbinpkg: true,
+                usepkg: true,
+                ..req_u.clone()
+            },
+        )
+        .actions
+        .is_empty()
+    );
+
+    // 5. `buildsyspkg` (without `buildpkg`) rebuilds `@system` only; live ebuild honors `buildpkg-live`.
+    let mut cfg_sys = base_config();
+    cfg_sys.features.insert("buildsyspkg".into());
+    cfg_sys.features.insert("buildpkg-proactive".into());
+    cfg_sys.sets.system = vec!["app-misc/sys".into()];
+    let mut eb_live = make_repo("app-misc/live-9999", "gentoo");
+    eb_live.properties = "live".into();
+    let vdb_live = make_vdb("app-misc/live-9999", "gentoo");
+    let data_sys = SolverData {
+        config: cfg_sys,
+        vdb: VdbIndex::from_packages(vec![
+            make_vdb("app-misc/sys-1.0", "gentoo"),
+            make_vdb("app-misc/nonsys-1.0", "gentoo"),
+            vdb_live,
+        ]),
+        repos: RepoIndex::from_packages(vec![
+            make_repo("app-misc/sys-1.0", "gentoo"),
+            make_repo("app-misc/nonsys-1.0", "gentoo"),
+            eb_live,
+        ]),
+        binpkgs: BinpkgIndex::default(),
+    };
+    let p_sys = Engine::resolve_loaded(
+        &data_sys,
+        &ResolveRequest {
+            targets: vec!["app-misc/sys".into(), "app-misc/nonsys".into()],
+            update: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(p_sys.actions.len(), 1);
+    assert_eq!(p_sys.actions[0].cpv, "app-misc/sys-1.0");
+
+    // Live package without `buildpkg-live` is skipped; with `buildpkg-live` it rebuilds.
+    let mut cfg_live = cfg;
+    let data_live = SolverData {
+        config: cfg_live.clone(),
+        ..data_sys
+    };
+    let req_live = ResolveRequest {
+        targets: vec!["app-misc/live".into()],
+        update: true,
+        ..Default::default()
+    };
+    assert!(
+        Engine::resolve_loaded(&data_live, &req_live)
+            .actions
+            .is_empty()
+    );
+    cfg_live.features.insert("buildpkg-live".into());
+    let data_live_on = SolverData {
+        config: cfg_live,
+        ..data_live
+    };
+    assert_eq!(
+        Engine::resolve_loaded(&data_live_on, &req_live)
+            .actions
+            .len(),
+        1
+    );
 }
