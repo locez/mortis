@@ -564,7 +564,7 @@ fn d06_same_slot_hard_blocker_and_build_time_soft_blocker_orientation() {
 }
 
 #[test]
-fn d07_single_installed_slot_upgraded_when_repo_adds_newer_slot() {
+fn d07_single_installed_slot_superseded_by_newer_slot_matches_portage() {
     let mut eco = EcoBuilder::new();
     eco.vdb("dev-lang/python-3.12.1").slot("3.12");
     eco.repo("dev-lang/python-3.12.5").slot("3.12");
@@ -576,15 +576,11 @@ fn d07_single_installed_slot_upgraded_when_repo_adds_newer_slot() {
     r.newuse = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
-    let list = cpvs(&plan);
-    assert!(
-        list.contains(&"dev-lang/python-3.12.5"),
-        "existing installed slot 3.12 must be upgraded alongside new slot 3.13: {list:?}"
-    );
-    assert!(
-        list.contains(&"dev-lang/python-3.13.0"),
-        "new slot 3.13 must also be installed: {list:?}"
-    );
+    // Portage 3.0.83 (`emerge -pvuDN @world`) installs ONLY the new slot
+    // `[NS] python-3.13.0:3.13` without wastefully upgrading superseded `:3.12`.
+    assert_eq!(cpvs(&plan), ["dev-lang/python-3.13.0"]);
+    assert_eq!(plan.actions[0].slot, "3.13");
+    assert_eq!(plan.actions[0].change, mortis_plan::ChangeKind::NewSlot);
 }
 
 #[test]

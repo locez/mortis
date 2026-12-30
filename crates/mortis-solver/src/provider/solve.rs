@@ -14,7 +14,7 @@ use resolvo::{
 use super::encode::expand_chosen_branch_item;
 use super::{CandidateMeta, PortageProvider, SolveOutcome, SolveOutput};
 use crate::intern::{SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, GroundedAtom};
+use crate::model::{DepClass, GroundedAtom, GroundedExpr};
 use crate::sets::SetExpansionCache;
 
 /// One tightenable unslotted/`*` multi-slot `Requirement::Union` candidate
@@ -39,6 +39,8 @@ impl PortageProvider<'_> {
     ) -> (SolveOutcome, BTreeSet<Cpn>) {
         let t_solve = std::time::Instant::now();
         let mut complete_graph_vdb_idxs: HashSet<usize> = self.complete_graph_vdb_idxs.clone();
+        let mut complete_graph_guard_exprs: HashMap<usize, Vec<(DepClass, GroundedExpr)>> =
+            self.complete_graph_guard_exprs.clone();
         let mut banned_unequiv_binpkg_idxs: HashSet<usize> =
             self.banned_unequiv_binpkg_idxs.clone();
         let mut provider = self;
@@ -112,13 +114,6 @@ impl PortageProvider<'_> {
                 &mut tried_groups,
                 &mut solution,
             );
-            prune_speculative_rebuilds(
-                &mut solver,
-                &effective_reqs,
-                &soft_reqs,
-                &mut pinned_constraints,
-                &mut solution,
-            );
             if tighten_multislot_unions(
                 &mut solver,
                 &mut effective_reqs,
@@ -134,14 +129,17 @@ impl PortageProvider<'_> {
                     &mut tried_groups,
                     &mut solution,
                 );
-                prune_speculative_rebuilds(
-                    &mut solver,
-                    &effective_reqs,
-                    &soft_reqs,
-                    &mut pinned_constraints,
-                    &mut solution,
-                );
             }
+            // Run speculative sub-slot rebuild pruning only AFTER multislot
+            // unions and post-multislot `|| ()` tightening have settled so
+            // consumers are never prematurely pinned to VDB.
+            prune_speculative_rebuilds(
+                &mut solver,
+                &effective_reqs,
+                &soft_reqs,
+                &mut pinned_constraints,
+                &mut solution,
+            );
 
             // Atom-scoped `_equiv_ebuild_visible` enforcement (`_emerge/depgraph.py:8059-8076`):
             // under `-k`/`-g` (`!usepkgonly`), a `binpkg_no_equiv_ebuild` candidate
@@ -159,6 +157,7 @@ impl PortageProvider<'_> {
                     banned_unequiv_binpkg_idxs.extend(unjustified_binpkgs);
                     provider = solver.provider().rebuild_with_passes(
                         complete_graph_vdb_idxs.clone(),
+                        complete_graph_guard_exprs.clone(),
                         banned_unequiv_binpkg_idxs.clone(),
                         set_cache,
                     );
@@ -207,9 +206,16 @@ impl PortageProvider<'_> {
                 all_missed.extend(solver.provider().take_missed_uncached());
                 if complete_graph_passes < MAX_COMPLETE_GRAPH_PASSES {
                     complete_graph_passes += 1;
-                    complete_graph_vdb_idxs.extend(newly_broken);
+                    for (vdb_idx, exprs) in newly_broken {
+                        complete_graph_vdb_idxs.insert(vdb_idx);
+                        complete_graph_guard_exprs
+                            .entry(vdb_idx)
+                            .or_default()
+                            .extend(exprs);
+                    }
                     provider = solver.provider().rebuild_with_passes(
                         complete_graph_vdb_idxs.clone(),
+                        complete_graph_guard_exprs.clone(),
                         banned_unequiv_binpkg_idxs.clone(),
                         set_cache,
                     );
@@ -217,7 +223,7 @@ impl PortageProvider<'_> {
                 }
                 let broken_cpvs: Vec<String> = newly_broken
                     .iter()
-                    .map(|&vi| solver.provider().data.vdb.packages[vi].cpv.to_string())
+                    .map(|(vi, _)| solver.provider().data.vdb.packages[*vi].cpv.to_string())
                     .collect();
                 let solve_ms = t_solve.elapsed().as_millis() as u64;
                 return (
@@ -250,6 +256,35 @@ impl PortageProvider<'_> {
 
             let solved = solver.provider().finalize_solution(solution);
             let solve_ms = t_solve.elapsed().as_millis() as u64;
+
+            // Post-selection `REQUIRED_USE` validation (Portage
+            // `_emerge/depgraph.py:3637-3668`): check selected source ebuilds
+            // after package selection and `|| ( ... )` choices settle.
+            let failing_required_use: Vec<(SolvableId, usize)> = solved
+                .selected
+                .iter()
+                .filter_map(|&sid| {
+                    let SolvableEntry::Ebuild { repo_idx, .. } =
+                        solver.provider().solvable_entry(sid)
+                    else {
+                        return None;
+                    };
+                    solved
+                        .metas
+                        .get(&sid)
+                        .is_some_and(|m| m.required_use_failure.is_some())
+                        .then_some((sid, repo_idx))
+                })
+                .collect();
+            if !failing_required_use.is_empty() {
+                let report = crate::conflict::build_required_use_conflict_report(
+                    solver.provider(),
+                    &solved,
+                    &failing_required_use,
+                );
+                all_missed.extend(solver.provider().take_missed_uncached());
+                return (Err((report, solve_ms, 0)), all_missed);
+            }
 
             let t_order = std::time::Instant::now();
             let ordered_res = match crate::dag::order_plan(solver.provider(), &solved) {
@@ -530,7 +565,8 @@ impl PortageProvider<'_> {
         }
 
         let slots = self.effective_slots_for_atom(atom, is_root);
-        let mut ranked: Vec<(bool, Version, String)> = Vec::new();
+        let prefer_installed = self.prefer_installed_slot(is_root);
+        let mut ranked: Vec<(bool, bool, Version, String)> = Vec::new();
         for s in slots {
             let best_non_vdb = self
                 .visible_repo_candidates(&atom.cpn, Some(&s))
@@ -538,23 +574,34 @@ impl PortageProvider<'_> {
                 .chain(self.visible_binpkg_candidates_for_atom(atom, Some(&s)))
                 .map(|(_, m)| m.cpv.version.clone())
                 .max();
-            let vdb_ver = self
+            let vdb_info = self
                 .canonical_vdb_idx_for_slot(&atom.cpn, &s)
                 .filter(|&vi| !self.is_vdb_force_rebuilt(vi))
-                .map(|vi| self.cached_vdb_meta(vi))
-                .filter(|vm| vm.matches_atom(atom))
-                .map(|vm| vm.cpv.version.clone());
-            let Some(best_ver) = best_non_vdb.into_iter().chain(vdb_ver).max() else {
+                .map(|vi| (vi, self.cached_vdb_meta(vi)))
+                .filter(|(_, vm)| vm.matches_atom(atom));
+            let vdb_visible = vdb_info.as_ref().is_some_and(|(vi, vm)| {
+                self.is_vdb_cli_excluded(*vi)
+                    || !self.vdb_needs_visible_replacement(*vi, vm, !prefer_installed)
+            });
+            let vdb_ver = vdb_info.map(|(_, vm)| vm.cpv.version.clone());
+            let slot_visible = best_non_vdb.is_some() || vdb_visible;
+            let best_ver = if best_non_vdb.is_some() && !vdb_visible {
+                best_non_vdb
+            } else {
+                best_non_vdb.into_iter().chain(vdb_ver).max()
+            };
+            let Some(best_ver) = best_ver else {
                 continue;
             };
-            ranked.push((changed_targets.contains(&s), best_ver, s));
+            ranked.push((changed_targets.contains(&s), slot_visible, best_ver, s));
         }
         ranked.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
         });
-        ranked.into_iter().map(|(_, _, s)| s).collect()
+        ranked.into_iter().map(|(_, _, _, s)| s).collect()
     }
 
     fn build_multislot_trial_req(

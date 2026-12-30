@@ -148,7 +148,7 @@ pub(crate) fn why_with_expander(
         ));
     }
 
-    let effective_vdb = apply_dynamic_deps(config, vdb);
+    let (effective_vdb, live_repo_map) = apply_dynamic_deps(config, vdb);
     let vdb = effective_vdb.as_ref();
     let updates = ScopedUpdates::from_config(config);
 
@@ -166,7 +166,7 @@ pub(crate) fn why_with_expander(
         }
     };
 
-    let mut ctx = DepcleanCtx::new(config, vdb, true);
+    let mut ctx = DepcleanCtx::new(config, vdb, true, Some(&live_repo_map));
     let empty_use = BTreeSet::new();
     let grounded = GroundedAtom::from_dep_atom(&atom, &empty_use);
     let mut hits = ctx.matching_vdb_indices(&grounded);

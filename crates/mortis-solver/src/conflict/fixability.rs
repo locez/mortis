@@ -271,9 +271,25 @@ impl GraphEval<'_> {
                     }
 
                     // 3. For non-excluded `Ebuild` / `Binpkg` solvables, probe unvisited
-                    //    direct conjunctive dependencies so Mixed UNSAT is caught even
+                    //    direct conjunctive dependencies (and any deferred REQUIRED_USE
+                    //    violation on the solvable itself) so Mixed UNSAT is caught even
                     //    when CDCL stopped on an earlier fixable dependency.
                     if let ConflictNode::Solvable(sid) = self.nodes[node] {
+                        if self
+                            .provider
+                            .solvable_meta(sid)
+                            .is_some_and(|m| m.required_use_failure.is_some())
+                        {
+                            conj_results.push(inspect_solvable_gaps(
+                                self.provider,
+                                sid,
+                                incoming_use_deps,
+                                None,
+                                None,
+                                None,
+                                self.allow_license,
+                            ));
+                        }
                         self.probe_solvable_sibling_deps(
                             sid,
                             &visited_atoms,
@@ -549,7 +565,7 @@ fn extract_req_use_deps(provider: &PortageProvider<'_>, req: Requirement) -> Vec
 /// proposed `ConfigChange::Use` flips: if applying the proposed flips breaks
 /// every matching candidate for a sibling atom, injects the conflicting USE
 /// requirement so `normalize_config_changes` reports a crisp `UseContradiction`.
-fn inject_sibling_use_contradictions(
+pub(super) fn inject_sibling_use_contradictions(
     provider: &PortageProvider<'_>,
     active_use_atoms: &[GroundedAtom],
     plan: &mut FixPlan,

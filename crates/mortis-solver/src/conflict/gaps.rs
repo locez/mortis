@@ -16,13 +16,13 @@ use crate::model::{ExclusionTag, GroundedAtom, GroundedUseDep};
 use crate::provider::PortageProvider;
 
 /// Tie-breaker ranking concrete candidates in the same slot (higher version,
-/// higher repo priority, then repository name in the requested order).
+/// higher repo priority, then lexically later repository name matching
+/// Portage `portage/repository/config.py:1210-1212`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CandidateSortKey {
     pub(super) version: mortis_pms::Version,
     pub(super) repo_priority: i32,
     pub(super) repo: String,
-    newrepo: bool,
 }
 
 impl CandidateSortKey {
@@ -32,13 +32,7 @@ impl CandidateSortKey {
             .version
             .cmp(&self.version)
             .then_with(|| other.repo_priority.cmp(&self.repo_priority))
-            .then_with(|| {
-                if self.newrepo {
-                    other.repo.cmp(&self.repo)
-                } else {
-                    self.repo.cmp(&other.repo)
-                }
-            })
+            .then_with(|| other.repo.cmp(&self.repo))
     }
 }
 
@@ -458,7 +452,6 @@ pub(super) fn inspect_repo_pkg_gaps(
         selected_candidate_rank: Some(CandidateSortKey {
             version: pkg.cpv.version.clone(),
             repo_priority: cm.repo_priority,
-            newrepo: provider.request.newrepo,
             repo: pkg.repo.clone(),
         }),
         ..Default::default()
@@ -705,7 +698,6 @@ pub(super) fn inspect_binpkg_gaps(
         selected_candidate_rank: Some(CandidateSortKey {
             version: eff_cpv.version.clone(),
             repo_priority: cm.repo_priority,
-            newrepo: provider.request.newrepo,
             repo: pkg.repo.clone(),
         }),
         ..Default::default()
@@ -790,7 +782,7 @@ pub(super) fn inspect_atom_candidates(
             .any(|(_, m)| m.matches_atom(atom))
         || provider
             .visible_repo_candidates(&atom.cpn, None)
-            .any(|(_, m)| m.matches_atom(atom));
+            .any(|(_, m)| m.required_use_failure.is_none() && m.matches_atom(atom));
 
     if has_visible {
         if !atom.use_deps.is_empty() {
@@ -898,7 +890,7 @@ fn probe_blocker_atom(
                     if cm.matches_atom(atom) {
                         return false;
                     }
-                    cm.excluded.is_none()
+                    (cm.excluded.is_none() && cm.required_use_failure.is_none())
                         || matches!(
                             inspect_repo_pkg_gaps(
                                 provider,
@@ -926,7 +918,7 @@ fn probe_blocker_atom(
                     if cm.slot.slot != m.slot.slot || cm.matches_atom(atom) {
                         return false;
                     }
-                    cm.excluded.is_none()
+                    (cm.excluded.is_none() && cm.required_use_failure.is_none())
                         || matches!(
                             inspect_binpkg_gaps(
                                 provider,

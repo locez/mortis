@@ -234,7 +234,8 @@ impl DependencyProvider for PortageProvider<'_> {
                             || vm.same_ver_rebuild_preferred
                             || vm.speculative_subslot_rebuild
                             || vm.upgrade_ver_preferred
-                            || vm.rebuilt_binpkg_preferred;
+                            || vm.rebuilt_binpkg_preferred
+                            || vm.masked_downgrade_preferred;
                         if !any_pref {
                             // No upgrade/rebuild requested: keep VDB first.
                             return if m.is_vdb { 0 } else { 1 };
@@ -244,7 +245,8 @@ impl DependencyProvider for PortageProvider<'_> {
                         }
                         // If the preferred switch fails SAT, no other origin
                         // or older version inherits its priority over the VDB.
-                        let beats_vdb = vm.repo_change_preferred == Some(sid)
+                        let beats_vdb = vm.masked_downgrade_preferred
+                            || vm.repo_change_preferred == Some(sid)
                             || ((vm.same_ver_rebuild_preferred || vm.speculative_subslot_rebuild)
                                 && m.cpv.version >= vm.cpv.version)
                             || (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
@@ -336,7 +338,23 @@ impl DependencyProvider for PortageProvider<'_> {
                 let vdb_updates = self.updates.for_repo(vdb_repo);
                 let cross_root = self.is_cross_root();
                 let mut typed = Vec::new();
-                if !self.request.deep {
+                if self.request.empty_tree
+                    && let Some(guard_exprs) = self.complete_graph_guard_exprs.get(&vdb_idx)
+                {
+                    // Kept VDB package pulled by `rdep_guard` under partial
+                    // `--emptytree`: encode only its broken runtime deps so
+                    // unrelated deps are not pulled into `--emptytree` rebuilds.
+                    for (class, expr) in guard_exprs {
+                        self.encode_grounded_exprs(
+                            std::slice::from_ref(expr),
+                            solvable,
+                            meta.as_deref(),
+                            &mut reqs,
+                            &mut constrains,
+                            Some((*class, &mut typed)),
+                        );
+                    }
+                } else if !self.request.deep {
                     // Non-deep cutoff: never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
                     // or VDB DEPEND/BDEPEND unless this VDB package was pulled in by
                     // the kept-VDB reverse-dependency integrity guard (`complete_if_new_ver`/
@@ -574,7 +592,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     }
                 }
                 if let Some(m) = meta.as_deref() {
-                    self.encode_reverse_vdb_blockers(m, &mut reqs);
+                    self.encode_reverse_vdb_blockers(solvable, m, &mut reqs);
                 }
                 self.state
                     .borrow_mut()
@@ -646,7 +664,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     }
                 }
                 if let Some(m) = meta.as_deref() {
-                    self.encode_reverse_vdb_blockers(m, &mut reqs);
+                    self.encode_reverse_vdb_blockers(solvable, m, &mut reqs);
                 }
                 self.state
                     .borrow_mut()

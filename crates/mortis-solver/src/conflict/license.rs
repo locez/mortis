@@ -552,20 +552,21 @@ fn eval_unsatisfied_opt(
             if state.contains(flag) == *negated {
                 return None;
             }
-            let mut any_active = false;
             for item in body {
                 let mut sub_flags = BTreeSet::new();
-                if let Some(ok) = eval_unsatisfied_opt(item, empty_true, state, &mut sub_flags) {
-                    any_active = true;
-                    if !ok {
-                        // Either deactivate the guard flag or fix the failing body clause.
-                        out.insert(flag.clone());
-                        out.extend(sub_flags);
-                        return Some(false);
-                    }
+                if let Some(ok) = eval_unsatisfied_opt(item, empty_true, state, &mut sub_flags)
+                    && !ok
+                {
+                    // Either deactivate the guard flag or fix the failing body clause.
+                    out.insert(flag.clone());
+                    out.extend(sub_flags);
+                    return Some(false);
                 }
             }
-            any_active.then_some(true)
+            // Active `flag? ( ... )` evaluates vacuously `true` if its body
+            // contains only inactive conditionals (mortis-pms/src/expr.rs:475,
+            // Portage `portage.dep.check_required_use`).
+            Some(true)
         }
         RequiredUseExpr::AnyOf(items) => {
             let mut any_active = false;

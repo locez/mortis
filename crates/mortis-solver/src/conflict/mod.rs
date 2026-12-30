@@ -10,6 +10,9 @@ mod fixability;
 mod format;
 mod gaps;
 mod license;
+mod required_use;
+
+pub(crate) use self::required_use::build_required_use_conflict_report;
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -39,18 +42,18 @@ use crate::provider::{CandidateMeta, PortageProvider};
 use crate::target::format_did_you_mean;
 
 #[derive(Default)]
-struct ConflictAcc {
-    reasons: BTreeSet<u8>,
-    hints: BTreeSet<String>,
-    config_fixes: BTreeSet<ConfigFixHint>,
-    summary_subjects: BTreeSet<String>,
-    saw_masked: bool,
-    saw_keyword: bool,
-    saw_license: bool,
-    saw_use: bool,
-    saw_slot: bool,
-    saw_blocker: bool,
-    saw_missing: bool,
+pub(super) struct ConflictAcc {
+    pub(super) reasons: BTreeSet<u8>,
+    pub(super) hints: BTreeSet<String>,
+    pub(super) config_fixes: BTreeSet<ConfigFixHint>,
+    pub(super) summary_subjects: BTreeSet<String>,
+    pub(super) saw_masked: bool,
+    pub(super) saw_keyword: bool,
+    pub(super) saw_license: bool,
+    pub(super) saw_use: bool,
+    pub(super) saw_slot: bool,
+    pub(super) saw_blocker: bool,
+    pub(super) saw_missing: bool,
 }
 
 impl ConflictAcc {
@@ -125,15 +128,6 @@ impl ConflictAcc {
                     "Accept RESTRICT [{}] in /etc/portage/package.accept_restrict or ACCEPT_RESTRICT",
                     missing.join(", ")
                 ));
-            }
-            ExclusionTag::RequiredUse { expr } => {
-                self.saw_use = true;
-                self.reasons.insert(4);
-                if meta.is_none() {
-                    self.hints.insert(format!(
-                        "Adjust USE flags in {FILE_USE} to satisfy REQUIRED_USE ({expr})"
-                    ));
-                }
             }
             ExclusionTag::BrootUnsatisfied {
                 dep_class,
@@ -551,13 +545,8 @@ pub(crate) fn build_conflict_report(
     // Run structured AND/OR fixability + single-pass multi-gap extraction.
     let summary_eval = evaluate_fixability(&graph, provider, root_reqs);
     let mut has_unfixable_conjunctive = summary_eval.has_unfixable_conjunctive;
-    let mut withheld_license_conflict = summary_eval.withheld_license_conflict;
-    let allow_license = provider.request.autounmask_license != Some(false);
-    let mut extra_withheld_licenses = Vec::new();
+    let withheld_license_conflict = summary_eval.withheld_license_conflict;
 
-    for hint in summary_eval.plan.extra_hints {
-        acc.hints.insert(hint);
-    }
     for hint in summary_eval.probed_missing_hints {
         acc.hints.insert(hint);
     }
@@ -571,38 +560,61 @@ pub(crate) fn build_conflict_report(
         acc.hints.insert(slot_hint);
     }
 
-    for fix in &summary_eval.plan.fixes {
+    let verbose_extra = if provider.request.verbose_conflicts {
+        format_verbose_conflict_details(&graph, provider, root_reqs)
+    } else {
+        String::new()
+    };
+    finalize_conflict_report(
+        provider,
+        acc,
+        summary_eval.plan,
+        &mut has_unfixable_conjunctive,
+        withheld_license_conflict,
+        &raw_explanation,
+        &verbose_extra,
+    )
+}
+
+fn finalize_conflict_report(
+    provider: &PortageProvider<'_>,
+    mut acc: ConflictAcc,
+    plan: gaps::FixPlan,
+    has_unfixable_conjunctive: &mut bool,
+    mut withheld_license_conflict: bool,
+    raw_explanation: &str,
+    verbose_extra: &str,
+) -> ConflictReport {
+    let allow_license = provider.request.autounmask_license != Some(false);
+    let mut extra_withheld_licenses = Vec::new();
+
+    for hint in plan.extra_hints {
+        acc.hints.insert(hint);
+    }
+    for fix in &plan.fixes {
         if let Some(subj) = &fix.summary_subject {
             acc.summary_subjects.insert(subj.clone());
         }
     }
 
-    let raw_changes: Vec<ConfigChange> = summary_eval
-        .plan
-        .fixes
-        .iter()
-        .map(|f| f.change.clone())
-        .collect();
+    let raw_changes: Vec<ConfigChange> = plan.fixes.iter().map(|f| f.change.clone()).collect();
 
     let config_changes = match normalize_config_changes(raw_changes) {
         Ok(normalized) => {
             if let Some(contradiction) = detect_cross_atom_use_contradiction(
                 provider,
-                &summary_eval.plan.fixes,
-                &summary_eval.plan.locked_use_constraints,
+                &plan.fixes,
+                &plan.locked_use_constraints,
                 &normalized,
             ) {
                 acc.hints.insert(contradiction.to_string());
                 acc.saw_use = true;
                 acc.reasons.insert(4);
-                has_unfixable_conjunctive = true;
+                *has_unfixable_conjunctive = true;
                 Vec::new()
-            } else if let Some(viol) = verify_merged_use_changes(
-                provider,
-                &summary_eval.plan.fixes,
-                &normalized,
-                allow_license,
-            ) {
+            } else if let Some(viol) =
+                verify_merged_use_changes(provider, &plan.fixes, &normalized, allow_license)
+            {
                 acc.hints.insert(viol.hint);
                 if viol.is_license {
                     acc.saw_license = true;
@@ -620,7 +632,7 @@ pub(crate) fn build_conflict_report(
                     acc.saw_use = true;
                     acc.reasons.insert(4);
                 }
-                has_unfixable_conjunctive = true;
+                *has_unfixable_conjunctive = true;
                 Vec::new()
             } else {
                 normalized
@@ -630,13 +642,13 @@ pub(crate) fn build_conflict_report(
             acc.hints.insert(contradiction.to_string());
             acc.saw_use = true;
             acc.reasons.insert(4);
-            has_unfixable_conjunctive = true;
+            *has_unfixable_conjunctive = true;
             Vec::new()
         }
     };
 
     if config_changes.is_empty() && !withheld_license_conflict {
-        has_unfixable_conjunctive = true;
+        *has_unfixable_conjunctive = true;
     }
 
     // Derive human-readable `config_fixes` and `hints` directly from structured
@@ -649,8 +661,7 @@ pub(crate) fn build_conflict_report(
         acc.config_fixes.insert(config_fix_from_change(change));
         acc.hints.insert(hint_from_change(change));
     }
-    for wl in summary_eval
-        .plan
+    for wl in plan
         .withheld_licenses
         .iter()
         .chain(extra_withheld_licenses.iter())
@@ -669,8 +680,7 @@ pub(crate) fn build_conflict_report(
         ));
     }
 
-    let license_alternatives: Vec<LicenseAlternative> = summary_eval
-        .plan
+    let license_alternatives: Vec<LicenseAlternative> = plan
         .license_alternatives
         .into_iter()
         .collect::<BTreeSet<_>>()
@@ -679,17 +689,14 @@ pub(crate) fn build_conflict_report(
 
     let reason = acc.primary_reason();
     let verbose = provider.request.verbose_conflicts;
-    let humanized = humanize_explanation(&raw_explanation);
+    let humanized = humanize_explanation(raw_explanation);
     let (summary, mut explanation) =
         summarize_and_dedup(reason, &acc.summary_subjects, &humanized, verbose);
-    if verbose {
-        let extra = format_verbose_conflict_details(&graph, provider, root_reqs);
-        if !extra.is_empty() {
-            if !explanation.is_empty() {
-                explanation.push_str("\n\n");
-            }
-            explanation.push_str(&extra);
+    if verbose && !verbose_extra.is_empty() {
+        if !explanation.is_empty() {
+            explanation.push_str("\n\n");
         }
+        explanation.push_str(verbose_extra);
     }
 
     ConflictReport {
@@ -699,7 +706,7 @@ pub(crate) fn build_conflict_report(
         hints: acc.hints.into_iter().collect(),
         config_fixes: acc.config_fixes.into_iter().collect(),
         config_changes,
-        has_unfixable_conjunctive,
+        has_unfixable_conjunctive: *has_unfixable_conjunctive,
         withheld_license_conflict,
         license_alternatives,
     }

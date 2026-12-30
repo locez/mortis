@@ -1,14 +1,16 @@
 //! Installed VDB reverse-blocker indexing and kept-VDB dependent lookup
 //! (split from `provider/encode.rs` to keep modules lean and cohesive).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Cpn, parse_dep_expr};
+use mortis_pms::{Blocker, Cpn, parse_dep_expr};
 use mortis_store::use_eval::UseEvaluator;
+use resolvo::{DenseIndex, SolvableId};
 
 use super::{CandidateMeta, PortageProvider, SolverData, VdbReverseBlocker};
 use crate::depclean_dynamic::eapi_is_supported;
-use crate::model::{GroundedExpr, ground_dep_expr};
+use crate::intern::SolvableEntry;
+use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
 use crate::updates::{ScopedUpdates, rewrite_dep_expr};
 
 impl PortageProvider<'_> {
@@ -20,11 +22,33 @@ impl PortageProvider<'_> {
     pub(super) fn vdb_required_by_kept_label(
         &self,
         vdb_idx: usize,
+        owner_sid: Option<SolvableId>,
         owner_meta: Option<&CandidateMeta>,
+    ) -> Option<String> {
+        let mut visiting = HashSet::new();
+        visiting.insert(vdb_idx);
+        let owner_blockers = owner_sid.map(|sid| self.owner_unconditional_blockers(sid));
+        self.vdb_required_by_kept_label_inner(
+            vdb_idx,
+            owner_meta,
+            owner_blockers.as_deref(),
+            &mut visiting,
+        )
+    }
+
+    fn vdb_required_by_kept_label_inner(
+        &self,
+        vdb_idx: usize,
+        owner_meta: Option<&CandidateMeta>,
+        owner_blockers: Option<&[GroundedAtom]>,
+        visiting: &mut HashSet<usize>,
     ) -> Option<String> {
         let dependents = self.cached_vdb_kept_dependents(vdb_idx);
         let owner_cpn = owner_meta.map(|om| om.cpv.cpn());
         for (kept_idx, needed_exprs) in dependents {
+            if visiting.contains(&kept_idx) {
+                continue;
+            }
             let kept_meta = self.cached_vdb_meta(kept_idx);
             if let (Some(om), Some(ocpn)) = (owner_meta, owner_cpn.as_ref()) {
                 if kept_meta.cpv.cpn() == *ocpn && kept_meta.slot.slot == om.slot.slot {
@@ -35,6 +59,41 @@ impl PortageProvider<'_> {
                         .any(|r| r.vdb_idx == kept_idx && om.matches_atom(&r.atom))
                 }) {
                     continue;
+                }
+                if let Some(blockers) = owner_blockers {
+                    let mut matching_soft: Option<&GroundedAtom> = None;
+                    let mut matching_hard = false;
+                    for b in blockers {
+                        if kept_meta.matches_atom(b) {
+                            if b.blocker == Blocker::Hard {
+                                matching_hard = true;
+                                break;
+                            }
+                            if matching_soft.is_none() {
+                                matching_soft = Some(b);
+                            }
+                        }
+                    }
+                    if !matching_hard
+                        && let Some(soft_atom) = matching_soft
+                        && self
+                            .vdb_protected_set_label_for_blocker(kept_idx, soft_atom, owner_meta)
+                            .is_none()
+                    {
+                        visiting.insert(kept_idx);
+                        let kept_is_protected = self
+                            .vdb_required_by_kept_label_inner(
+                                kept_idx,
+                                owner_meta,
+                                owner_blockers,
+                                visiting,
+                            )
+                            .is_some();
+                        visiting.remove(&kept_idx);
+                        if !kept_is_protected {
+                            continue;
+                        }
+                    }
                 }
             }
             if needed_exprs
@@ -48,6 +107,49 @@ impl PortageProvider<'_> {
             }
         }
         None
+    }
+
+    fn owner_unconditional_blockers(&self, owner_sid: SolvableId) -> Vec<GroundedAtom> {
+        let entry = self.state.borrow().arena.solvables[owner_sid.to_index()].clone();
+        let meta = self.state.borrow().meta.get(&owner_sid).cloned();
+        let cross_root = self.is_cross_root();
+        let (eapi, repo, fields): (&str, Option<&str>, Vec<&str>) = match entry {
+            SolvableEntry::Ebuild { repo_idx, .. } => {
+                let p = &self.data.repos.packages[repo_idx];
+                let mut f = vec![p.depend.as_str(), p.rdepend.as_str(), p.pdepend.as_str()];
+                if !cross_root {
+                    f.push(p.bdepend.as_str());
+                    f.push(p.idepend.as_str());
+                }
+                (&p.eapi, Some(p.repo.as_str()), f)
+            }
+            SolvableEntry::Binpkg { binpkg_idx, .. } => {
+                let p = &self.data.binpkgs.packages[binpkg_idx];
+                let mut f = vec![p.rdepend.as_str(), p.pdepend.as_str()];
+                if !cross_root {
+                    f.push(p.idepend.as_str());
+                }
+                (&p.eapi, (!p.repo.is_empty()).then_some(p.repo.as_str()), f)
+            }
+            _ => return Vec::new(),
+        };
+        let enabled = meta
+            .as_ref()
+            .map(|m| m.eff_use.enabled.clone())
+            .unwrap_or_default();
+        let updates = self.updates.for_repo(repo);
+        let mut out = Vec::new();
+        for raw in fields {
+            if !raw.contains('!') {
+                continue;
+            }
+            if let Ok(mut expr) = parse_dep_expr(raw) {
+                rewrite_dep_expr(updates, &mut expr);
+                let grounded = ground_dep_expr_for_eapi(&expr, &enabled, eapi);
+                collect_unconditional_blocker_atoms(&grounded, &mut out);
+            }
+        }
+        out
     }
 
     fn cached_vdb_kept_dependents(&self, vdb_idx: usize) -> Vec<(usize, Vec<GroundedExpr>)> {
@@ -232,6 +334,16 @@ pub(super) fn collect_vdb_reverse_blockers(
         }
     }
     by_cpn
+}
+
+fn collect_unconditional_blocker_atoms(exprs: &[GroundedExpr], out: &mut Vec<GroundedAtom>) {
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) if a.blocker.is_blocker() => out.push((**a).clone()),
+            GroundedExpr::AllOf(v) => collect_unconditional_blocker_atoms(v, out),
+            GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {}
+        }
+    }
 }
 
 fn collect_unconditional_vdb_blockers(

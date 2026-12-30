@@ -464,7 +464,8 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
     assert!(ok.is_resolved(), "{:?}", ok.conflict);
     assert_eq!(ok.actions[0].kind, ActionKind::Binpkg);
 
-    // Remote binhost priority takes precedence over newer build_time/build_id (bintree.py:1391).
+    // Newer `build_time` wins across remote binhosts (Portage `dbapi._cmp_cpv`),
+    // while equal `build_time` breaks ties by higher `binrepos.conf` priority.
     let mut eco3 = EcoBuilder::new();
     eco3.config
         .binrepos
@@ -486,6 +487,7 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
             verify_signature: None,
             frozen: false,
         });
+    let binrepos = eco3.config.binrepos.clone();
     eco3.binpkg("app-misc/prio-1.0", 9)
         .remote("low", "https://low.example", None);
     eco3.binpkg("app-misc/prio-1.0", 1)
@@ -495,7 +497,23 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
     let p_prio = Engine::resolve_loaded(&eco3.build(), &r_prio);
     assert!(p_prio.is_resolved(), "{:?}", p_prio.conflict);
     assert_eq!(p_prio.actions[0].kind, ActionKind::Binpkg);
-    assert_eq!(p_prio.actions[0].build_id, Some(1));
+    assert_eq!(p_prio.actions[0].build_id, Some(9));
+
+    // Equal `build_time`: higher remote binhost priority wins.
+    let mut eco3_eq = EcoBuilder::new();
+    eco3_eq.config.binrepos = binrepos;
+    eco3_eq
+        .binpkg("app-misc/prio-1.0", 9)
+        .build_time(1_700_000_500)
+        .remote("low", "https://low.example", None);
+    eco3_eq
+        .binpkg("app-misc/prio-1.0", 1)
+        .build_time(1_700_000_500)
+        .remote("high", "https://high.example", None);
+    let p_prio_eq = Engine::resolve_loaded(&eco3_eq.build(), &r_prio);
+    assert!(p_prio_eq.is_resolved(), "{:?}", p_prio_eq.conflict);
+    assert_eq!(p_prio_eq.actions[0].kind, ActionKind::Binpkg);
+    assert_eq!(p_prio_eq.actions[0].build_id, Some(1));
 }
 
 #[test]

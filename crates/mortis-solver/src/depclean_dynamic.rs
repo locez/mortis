@@ -1,37 +1,73 @@
 //! Dynamic dependency substitution for `depclean` and SAT (`--dynamic-deps=y`),
-//! matching Portage 3.0.83 `FakeVartree._apply_dynamic_deps` semantics.
+//! matching Portage 3.0.83 `FakeVartree._apply_dynamic_deps` semantics, plus
+//! VDB installed-package visibility evaluation (`_pkg_visibility_check` ->
+//! `not pkg.masks` -> `_equiv_ebuild_visible`).
 //!
 //! D-09: rewrites matching unbound `:=` / `:slot=` atoms inside parsed live
 //! `DepExpr`s in place to the VDB package's bound `:slot/subslot=` atom instead
-//! of keeping both unbound and bound atoms; only appends VDB bound atoms whose
-//! CPN has no matching `:=` atom in active live dependencies.
+//! of keeping both unbound and bound atoms; tracks matched bound atoms by
+//! `(Cpn, Slot, Subslot)` so second slots of the same CPN are always preserved.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, SlotDep, parse_dep_expr};
 use mortis_store::cache::{RepoPkg, load_repo_pkgs_for_vdb};
 use mortis_store::config::PortageConfig;
+use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::model::{GroundedExpr, ground_dep_expr};
 use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
 
-/// Substitutes live repository cache dependency strings (`DEPEND`, `RDEPEND`,
-/// `BDEPEND`, `IDEPEND`, `PDEPEND`) onto matching installed VDB packages while
-/// preserving built `:=` sub-slot operator atoms from VDB.
-///
-/// Returns [`Cow::Borrowed`] with zero cloning when no live repository entries
-/// match (e.g. synthetic fixtures without on-disk repo caches).
-pub(crate) fn apply_dynamic_deps<'a>(
-    config: &PortageConfig,
-    vdb: &'a VdbIndex,
-) -> Cow<'a, VdbIndex> {
-    if config.repos.is_empty() || vdb.packages.is_empty() {
-        return Cow::Borrowed(vdb);
+/// Precomputed Portage 3-tier installed-package visibility for VDB `depclean`
+/// (`_emerge/depgraph.py:8561-8595`, `_emerge/Package.py:498`,
+/// `_dep_check_composite_db._visible:12054-12072`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VdbVisibility {
+    /// Tier 1: `_pkg_visibility_check` for installed pkg (supported EAPI,
+    /// not in `package.mask`, `LICENSE` accepted).
+    pub(crate) hard_visible: bool,
+    /// Tier 2: `not pkg.masks` (`hard_visible` plus `KEYWORDS`, `PROPERTIES`,
+    /// `RESTRICT` accepted).
+    pub(crate) no_masks: bool,
+    /// Tier 3: `_equiv_ebuild_visible` (exact-CPV visible repo ebuild exists).
+    pub(crate) equiv_ebuild_visible: bool,
+}
+
+impl VdbVisibility {
+    /// Monotone 0..=3 rank matching `_select_pkg_from_installed`'s 3-tier filter
+    /// (`_pkg_visibility_check` -> `not pkg.masks` -> `_equiv_ebuild_visible`).
+    pub(crate) const fn rank_tier(self) -> u8 {
+        if !self.hard_visible {
+            0
+        } else if !self.no_masks {
+            1
+        } else if !self.equiv_ebuild_visible {
+            2
+        } else {
+            3
+        }
     }
 
-    let scoped = ScopedUpdates::from_config(config);
+    /// Matches `_dep_check_composite_db._visible` (`_emerge/depgraph.py:12054-12072`)
+    /// in `remove` (`depclean`) mode: visible when `not pkg.masks` or an
+    /// equivalent visible repo ebuild exists.
+    pub(crate) const fn is_anyof_visible(self) -> bool {
+        self.no_masks || (self.hard_visible && self.equiv_ebuild_visible)
+    }
+}
+
+/// Loads live repository entries matching each installed VDB package's
+/// `(effective_cpv, vdb.repo)` without scanning full repository trees.
+pub(crate) fn load_live_vdb_repo_pkgs(
+    config: &PortageConfig,
+    vdb: &VdbIndex,
+    scoped: &ScopedUpdates,
+) -> HashMap<usize, RepoPkg> {
+    if config.repos.is_empty() || vdb.packages.is_empty() {
+        return HashMap::new();
+    }
     let queries: Vec<(Cpv, String)> = vdb
         .packages
         .iter()
@@ -40,19 +76,142 @@ pub(crate) fn apply_dynamic_deps<'a>(
             (eff_cpv, p.repo.clone())
         })
         .collect();
-    let live_map = load_repo_pkgs_for_vdb(config, &queries);
+    load_repo_pkgs_for_vdb(config, &queries)
+}
+
+/// Substitutes live repository cache dependency strings (`DEPEND`, `RDEPEND`,
+/// `BDEPEND`, `IDEPEND`, `PDEPEND`) onto matching installed VDB packages while
+/// preserving built `:=` sub-slot operator atoms from VDB.
+///
+/// Returns `(effective_vdb, live_repo_map)` so callers can reuse `live_repo_map`
+/// for `_equiv_ebuild_visible` without re-reading `md5-cache`.
+pub(crate) fn apply_dynamic_deps<'a>(
+    config: &PortageConfig,
+    vdb: &'a VdbIndex,
+) -> (Cow<'a, VdbIndex>, HashMap<usize, RepoPkg>) {
+    if config.repos.is_empty() || vdb.packages.is_empty() {
+        return (Cow::Borrowed(vdb), HashMap::new());
+    }
+
+    let scoped = ScopedUpdates::from_config(config);
+    let live_map = load_live_vdb_repo_pkgs(config, vdb, &scoped);
     if live_map.is_empty() {
-        return Cow::Borrowed(vdb);
+        return (Cow::Borrowed(vdb), live_map);
     }
 
     let mut updated = vdb.clone();
-    for (idx, live) in live_map {
+    for (&idx, live) in &live_map {
         if let Some(vdb_pkg) = updated.packages.get_mut(idx) {
             let repo = (!vdb_pkg.repo.is_empty()).then_some(vdb_pkg.repo.as_str());
-            apply_live_pkg_deps(vdb_pkg, &live, scoped.for_repo(repo));
+            apply_live_pkg_deps(vdb_pkg, live, scoped.for_repo(repo));
         }
     }
-    Cow::Owned(updated)
+    (Cow::Owned(updated), live_map)
+}
+
+/// Evaluates Portage 3-tier installed-package visibility for every package in
+/// `vdb`, reusing `primary_live` (same-repo lookup) and falling back across
+/// other configured on-disk repos for `_equiv_ebuild_visible` when absent in
+/// the VDB package's original repo (`_emerge/depgraph.py:7427-7445`).
+pub(crate) fn evaluate_vdb_visibilities(
+    config: &PortageConfig,
+    vdb: &VdbIndex,
+    updates: &ScopedUpdates,
+    evaluator: &UseEvaluator,
+    enabled_uses: &[BTreeSet<String>],
+    primary_live: Option<&HashMap<usize, RepoPkg>>,
+) -> Vec<VdbVisibility> {
+    let has_on_disk_repos = config.repos.iter().any(|r| r.location.is_dir());
+    let owned_live = if primary_live.is_none() && has_on_disk_repos {
+        Some(load_live_vdb_repo_pkgs(config, vdb, updates))
+    } else {
+        None
+    };
+    let live_map = primary_live.or(owned_live.as_ref());
+
+    // Batch fallback queries across other repos only for VDB entries missing
+    // from their own repo (Portage `_equiv_ebuild_visible` PackageNotFound path).
+    let mut fallback_queries: Vec<(Cpv, String)> = Vec::new();
+    let mut fallback_owners: Vec<usize> = Vec::new();
+    if has_on_disk_repos {
+        for (idx, p) in vdb.packages.iter().enumerate() {
+            if live_map.is_some_and(|m| m.contains_key(&idx)) {
+                continue;
+            }
+            let (eff_cpv, _) = updates.effective_vdb_cpv_slot(p);
+            for repo in &config.repos {
+                if repo.name != p.repo && repo.location.is_dir() {
+                    fallback_queries.push((eff_cpv.clone(), repo.name.clone()));
+                    fallback_owners.push(idx);
+                }
+            }
+        }
+    }
+    let mut fallback_visible: HashSet<usize> = HashSet::new();
+    if !fallback_queries.is_empty() {
+        let fb_map = load_repo_pkgs_for_vdb(config, &fallback_queries);
+        for (q_idx, eb) in &fb_map {
+            let vdb_idx = fallback_owners[*q_idx];
+            if !fallback_visible.contains(&vdb_idx) && repo_pkg_is_visible(config, evaluator, eb) {
+                fallback_visible.insert(vdb_idx);
+            }
+        }
+    }
+
+    vdb.packages
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(p);
+            let pm = PkgMeta {
+                cpv: &eff_cpv,
+                slot: &eff_slot,
+                repo: (!p.repo.is_empty()).then_some(p.repo.as_str()),
+                eapi: &p.eapi,
+                keywords: &p.keywords,
+                iuse: &p.iuse,
+                restrict: &p.restrict,
+                properties: &p.properties,
+                license: &p.license,
+            };
+            let enabled = &enabled_uses[idx];
+            let hard_visible = eapi_is_supported(&p.eapi)
+                && evaluator.check_mask(&pm).is_none()
+                && evaluator.check_license(&pm, enabled).is_ok();
+            let no_masks = hard_visible
+                && evaluator.check_keywords(&pm).is_ok()
+                && evaluator.check_properties(&pm, enabled).is_ok()
+                && evaluator.check_restrict(&pm, enabled).is_ok();
+            let equiv_ebuild_visible = live_map.and_then(|m| m.get(&idx)).map_or_else(
+                || fallback_visible.contains(&idx),
+                |eb| repo_pkg_is_visible(config, evaluator, eb),
+            );
+            VdbVisibility {
+                hard_visible,
+                no_masks,
+                equiv_ebuild_visible,
+            }
+        })
+        .collect()
+}
+
+fn repo_pkg_is_visible(config: &PortageConfig, evaluator: &UseEvaluator, eb: &RepoPkg) -> bool {
+    if !eapi_is_supported(&eb.eapi)
+        || config
+            .repos
+            .iter()
+            .any(|r| r.name == eb.repo && r.eapis_banned.contains(&eb.eapi))
+    {
+        return false;
+    }
+    let pm = PkgMeta::from(eb);
+    if evaluator.check_mask(&pm).is_some() || evaluator.check_keywords(&pm).is_err() {
+        return false;
+    }
+    let eff = evaluator.eval_use(&pm);
+    evaluator.check_license(&pm, &eff.enabled).is_ok()
+        && evaluator.check_properties(&pm, &eff.enabled).is_ok()
+        && evaluator.check_restrict(&pm, &eff.enabled).is_ok()
 }
 
 /// Substituted dependency strings (`DEPEND`, `RDEPEND`, `BDEPEND`, `IDEPEND`,
@@ -280,7 +439,7 @@ fn merge_live_with_preserved(
         .iter()
         .flat_map(|p| p.bound_atoms.iter())
         .collect();
-    let mut matched_cpns: HashSet<Cpn> = HashSet::new();
+    let mut matched_bound: HashSet<(Cpn, String, String)> = HashSet::new();
     let mut rewrote_any = false;
 
     let base_live = if has_possible_slot_op(live, false)
@@ -290,7 +449,7 @@ fn merge_live_with_preserved(
             &mut parsed,
             enabled,
             &all_bound,
-            &mut matched_cpns,
+            &mut matched_bound,
             &mut rewrote_any,
         );
         if rewrote_any {
@@ -305,10 +464,9 @@ fn merge_live_with_preserved(
     let unmatched: Vec<&str> = preserved
         .iter()
         .filter(|entry| {
-            entry
-                .bound_atoms
-                .iter()
-                .any(|b| !matched_cpns.contains(&b.cpn))
+            entry.bound_atoms.iter().any(|b| {
+                !matched_bound.contains(&(b.cpn.clone(), b.slot.clone(), b.subslot.clone()))
+            })
         })
         .map(|entry| entry.formatted.as_str())
         .collect();
@@ -326,7 +484,7 @@ fn rewrite_unbound_slot_ops(
     expr: &mut DepExpr<DepAtom>,
     enabled: &BTreeSet<String>,
     bound: &[&BoundAtomRecord],
-    matched_cpns: &mut HashSet<Cpn>,
+    matched_bound: &mut HashSet<(Cpn, String, String)>,
     rewrote_any: &mut bool,
 ) {
     match expr {
@@ -336,12 +494,27 @@ fn rewrite_unbound_slot_ops(
             }
             match &atom.slot {
                 Some(SlotDep::Equal) => {
-                    if let Some(rec) = bound.iter().find(|b| b.cpn == atom.cpn) {
+                    let chosen = bound
+                        .iter()
+                        .find(|b| {
+                            b.cpn == atom.cpn
+                                && !matched_bound.contains(&(
+                                    b.cpn.clone(),
+                                    b.slot.clone(),
+                                    b.subslot.clone(),
+                                ))
+                        })
+                        .or_else(|| bound.iter().find(|b| b.cpn == atom.cpn));
+                    if let Some(rec) = chosen {
                         atom.slot = Some(SlotDep::SlotSubslotEqual(
                             rec.slot.clone(),
                             rec.subslot.clone(),
                         ));
-                        matched_cpns.insert(atom.cpn.clone());
+                        matched_bound.insert((
+                            atom.cpn.clone(),
+                            rec.slot.clone(),
+                            rec.subslot.clone(),
+                        ));
                         *rewrote_any = true;
                     }
                 }
@@ -354,7 +527,11 @@ fn rewrite_unbound_slot_ops(
                             rec.slot.clone(),
                             rec.subslot.clone(),
                         ));
-                        matched_cpns.insert(atom.cpn.clone());
+                        matched_bound.insert((
+                            atom.cpn.clone(),
+                            rec.slot.clone(),
+                            rec.subslot.clone(),
+                        ));
                         *rewrote_any = true;
                     }
                 }
@@ -363,14 +540,14 @@ fn rewrite_unbound_slot_ops(
                         .iter()
                         .any(|b| b.cpn == atom.cpn && b.slot == *s && b.subslot == *ss) =>
                 {
-                    matched_cpns.insert(atom.cpn.clone());
+                    matched_bound.insert((atom.cpn.clone(), s.clone(), ss.clone()));
                 }
                 _ => {}
             }
         }
         DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
             for item in items {
-                rewrite_unbound_slot_ops(item, enabled, bound, matched_cpns, rewrote_any);
+                rewrite_unbound_slot_ops(item, enabled, bound, matched_bound, rewrote_any);
             }
         }
         DepExpr::UseCond {
@@ -382,7 +559,7 @@ fn rewrite_unbound_slot_ops(
             // inactive live branches never swallow active VDB bound atoms.
             if enabled.contains(flag) != *negated {
                 for item in body {
-                    rewrite_unbound_slot_ops(item, enabled, bound, matched_cpns, rewrote_any);
+                    rewrite_unbound_slot_ops(item, enabled, bound, matched_bound, rewrote_any);
                 }
             }
         }

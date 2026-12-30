@@ -429,11 +429,6 @@ pub(crate) enum ExclusionTag {
         /// Unaccepted `RESTRICT` tokens.
         missing: Vec<String>,
     },
-    /// Violated `REQUIRED_USE` under fixed effective USE.
-    RequiredUse {
-        /// Raw `REQUIRED_USE` expression.
-        expr: String,
-    },
     /// Cross-root `BDEPEND` or `IDEPEND` is not satisfied in host `BROOT` VDB.
     BrootUnsatisfied {
         /// Dependency class (`"BDEPEND"` or `"IDEPEND"`).
@@ -567,9 +562,6 @@ impl fmt::Display for ExclusionTag {
             }
             Self::Restrict { missing } => {
                 write!(f, "unaccepted RESTRICT ({})", missing.join(", "))
-            }
-            Self::RequiredUse { expr } => {
-                write!(f, "REQUIRED_USE unsatisfied: {expr}")
             }
             Self::BrootUnsatisfied {
                 dep_class,

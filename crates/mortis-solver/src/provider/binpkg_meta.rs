@@ -13,14 +13,88 @@ use super::{CandidateMeta, PortageProvider};
 use crate::model::{ExclusionTag, deps_changed_vs_ebuild, eval_token_expr, reinstall_for_flags};
 
 impl PortageProvider<'_> {
+    /// Returns `true` when remote binary package `binpkg_idx` is shadowed by a
+    /// local `$PKGDIR` binary package with the same `(effective_cpv, build_id)`
+    /// (matching Portage `portage/dbapi/bintree.py:1833-1836`).
+    pub(super) fn is_shadowed_by_local_binpkg(&self, binpkg_idx: usize) -> bool {
+        let pkg = &self.data.binpkgs.packages[binpkg_idx];
+        if !pkg.is_remote {
+            return false;
+        }
+        let (eff_cpv, _) = self.updates.effective_binpkg_cpv_slot(pkg);
+        let eff_cpn = eff_cpv.cpn();
+        self.binpkg_indices_for_cpn(&eff_cpn).iter().any(|&other| {
+            let op = &self.data.binpkgs.packages[other];
+            !op.is_remote
+                && op.build_id == pkg.build_id
+                && self.updates.effective_binpkg_cpv_slot(op).0 == eff_cpv
+        })
+    }
+
+    /// Evaluates Portage installed-package visibility (`_emerge/Package.py:498`,
+    /// `_emerge/depgraph.py:8035-8076`) and returns `true` when installed
+    /// `vdb_idx` should be replaced by a visible candidate (including a
+    /// downgrade `[UD]`):
+    /// - Always when `_pkg_visibility_check` fails (`package.mask`, unaccepted
+    ///   `LICENSE`, or unsupported EAPI).
+    /// - Under `want_update` (`-u`): when `--usepkgonly` sees any VDB mask
+    ///   (`KEYWORDS`/`PROPERTIES`/`RESTRICT`), or otherwise when no visible
+    ///   equivalent repo ebuild exists (unless an identical visible binpkg is
+    ///   present under `-k`/`-g`).
+    pub(super) fn vdb_needs_visible_replacement(
+        &self,
+        vdb_idx: usize,
+        vdb_meta: &CandidateMeta,
+        want_update: bool,
+    ) -> bool {
+        let vdb = &self.data.vdb.packages[vdb_idx];
+        let pm = PkgMeta {
+            cpv: &vdb_meta.cpv,
+            slot: &vdb_meta.slot,
+            repo: vdb_meta.repo_opt(),
+            eapi: &vdb.eapi,
+            keywords: &vdb.keywords,
+            iuse: &vdb.iuse,
+            restrict: &vdb.restrict,
+            properties: &vdb.properties,
+            license: &vdb.license,
+        };
+        let enabled = &vdb_meta.eff_use.enabled;
+        let hard_visible = crate::depclean_dynamic::eapi_is_supported(&vdb.eapi)
+            && self.evaluator.check_mask(&pm).is_none()
+            && self.evaluator.check_license(&pm, enabled).is_ok();
+        if !hard_visible {
+            return true;
+        }
+        if !want_update {
+            return false;
+        }
+        if self.request.usepkgonly {
+            return self.evaluator.check_keywords(&pm).is_err()
+                || self.evaluator.check_properties(&pm, enabled).is_err()
+                || self.evaluator.check_restrict(&pm, enabled).is_err();
+        }
+        if self.binpkgs_enabled() && vdb_meta.build_time != 0 {
+            let cpn = vdb_meta.cpv.cpn();
+            let identical_bin = self
+                .visible_binpkg_candidates(&cpn, Some(&vdb_meta.slot.slot))
+                .any(|(_, bm)| bm.cpv == vdb_meta.cpv && bm.build_time == vdb_meta.build_time);
+            if identical_bin {
+                return false;
+            }
+        }
+        !self.has_visible_equiv_ebuild(&vdb_meta.cpv, &vdb_meta.cpv.cpn(), vdb_meta.repo_opt())
+    }
+
     /// Portage `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:7427-7445`):
-    /// returns `true` when the binpkg has an exact-CPV visible repository ebuild
-    /// (checking the binpkg's own repo first, then any repo if absent there).
-    fn has_visible_equiv_ebuild(
+    /// returns `true` when the built package (binpkg or installed VDB) has an
+    /// exact-CPV visible repository ebuild (checking its own repo first, then
+    /// any repo if absent there).
+    pub(super) fn has_visible_equiv_ebuild(
         &self,
         eff_cpv: &Cpv,
         eff_cpn: &Cpn,
-        binpkg_repo: Option<&str>,
+        pkg_repo: Option<&str>,
     ) -> bool {
         let Some(repo_idxs) = self.data.repos.by_cpn.get(eff_cpn) else {
             return false;
@@ -39,7 +113,7 @@ impl PortageProvider<'_> {
                 )
             )
         };
-        if let Some(repo) = binpkg_repo
+        if let Some(repo) = pkg_repo
             && let Some(&ri) = repo_idxs.iter().find(|&&ri| {
                 let p = &self.data.repos.packages[ri];
                 p.cpv == *eff_cpv && p.repo == repo
@@ -218,6 +292,7 @@ impl PortageProvider<'_> {
             },
             norm_iuse,
             excluded,
+            required_use_failure: None,
             is_vdb: false,
             is_binpkg: true,
             binpkg_no_equiv_ebuild,
@@ -226,6 +301,7 @@ impl PortageProvider<'_> {
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
+            masked_downgrade_preferred: false,
             repo_priority: prio,
             build_time: pkg.build_time,
             build_id: pkg.build_id,
@@ -245,9 +321,10 @@ impl PortageProvider<'_> {
         built: [&str; 5],
         ebuild: &mortis_store::cache::RepoPkg,
         enabled: &BTreeSet<String>,
+        check_bdeps: bool,
     ) -> bool {
         let updates = self.updates.for_repo(built_repo);
-        if self.request.with_bdeps == Some(true) {
+        if check_bdeps {
             deps_changed_vs_ebuild(
                 &[
                     (built[0], &ebuild.bdepend),
@@ -280,6 +357,10 @@ impl PortageProvider<'_> {
         ebuild: &mortis_store::cache::RepoPkg,
         enabled: &BTreeSet<String>,
     ) -> bool {
+        // Under `--usepkg`/`-k`/`-g` (including hypothetical `-k/-g` cycle-hint
+        // probes), Portage `create_depgraph_params.py:100-103` never sets
+        // `bdeps = "auto"`, so binpkg dep drift checks DEPEND/BDEPEND only
+        // when `--with-bdeps=y` is explicitly requested.
         self.built_deps_differ_from_ebuild(
             (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
             [
@@ -291,6 +372,7 @@ impl PortageProvider<'_> {
             ],
             ebuild,
             enabled,
+            self.request.with_bdeps == Some(true),
         )
     }
 
@@ -300,6 +382,9 @@ impl PortageProvider<'_> {
         ebuild: &mortis_store::cache::RepoPkg,
         enabled: &BTreeSet<String>,
     ) -> bool {
+        // Portage `_emerge/depgraph.py:3209-3212` + `create_depgraph_params.py:97-103`:
+        // `--changed-deps` checks DEPEND/BDEPEND whenever effective `bdeps` is
+        // `"y"` or `"auto"` (`include_vdb_bdeps()`).
         self.built_deps_differ_from_ebuild(
             (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
             [
@@ -311,6 +396,7 @@ impl PortageProvider<'_> {
             ],
             ebuild,
             enabled,
+            self.include_vdb_bdeps(),
         )
     }
 }

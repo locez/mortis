@@ -10,12 +10,13 @@ use mortis_plan::{
     SCHEMA_VERSION,
 };
 use mortis_pms::{Cpn, Cpv, DepAtom, Slot, parse_dep_expr};
+use mortis_store::cache::RepoPkg;
 use mortis_store::config::{PortageConfig, SetPluginExpander};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean_anyof::{all_selected_already_kept, format_any_of_expr, select_any_of_atoms};
-use crate::depclean_dynamic::apply_dynamic_deps;
+use crate::depclean_dynamic::{VdbVisibility, apply_dynamic_deps, evaluate_vdb_visibilities};
 use crate::depclean_order::order_removals;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::broot::is_cross_root;
@@ -66,6 +67,7 @@ pub(crate) struct DepcleanCtx<'a> {
     updates: ScopedUpdates,
     effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
     metas: Vec<VdbMeta>,
+    visibilities: Vec<VdbVisibility>,
     provided_cpvs: Vec<Cpv>,
     targeted_vdb: HashSet<usize>,
     kept: Vec<bool>,
@@ -98,17 +100,23 @@ pub(crate) fn compute_depclean(
         ));
     }
 
-    let effective_vdb = if req.dynamic_deps {
-        apply_dynamic_deps(config, vdb)
+    let (effective_vdb, live_repo_map) = if req.dynamic_deps {
+        let (ev, lm) = apply_dynamic_deps(config, vdb);
+        (ev, Some(lm))
     } else {
-        Cow::Borrowed(vdb)
+        (Cow::Borrowed(vdb), None)
     };
     let vdb = effective_vdb.as_ref();
 
     let mut warnings = config.warnings.clone();
     warnings.extend(vdb.warnings.iter().cloned());
 
-    let mut ctx = DepcleanCtx::new(config, vdb, req.with_bdeps.unwrap_or(true));
+    let mut ctx = DepcleanCtx::new(
+        config,
+        vdb,
+        req.with_bdeps.unwrap_or(true),
+        live_repo_map.as_ref(),
+    );
     let mut set_cache = SetExpansionCache::new(expander);
 
     let target_atoms = parse_atom_list(
@@ -324,14 +332,29 @@ pub(crate) fn compute_depclean(
 
 impl<'a> DepcleanCtx<'a> {
     /// Initializes a VDB-only reverse-dependency context for `depclean` or `why`.
-    pub(crate) fn new(config: &'a PortageConfig, vdb: &'a VdbIndex, with_bdeps: bool) -> Self {
-        let profile_iuse_eff = UseEvaluator::new(config).profile_iuse_effective().clone();
+    pub(crate) fn new(
+        config: &'a PortageConfig,
+        vdb: &'a VdbIndex,
+        with_bdeps: bool,
+        primary_live: Option<&HashMap<usize, RepoPkg>>,
+    ) -> Self {
+        let evaluator = UseEvaluator::new(config);
+        let profile_iuse_eff = evaluator.profile_iuse_effective();
         let metas: Vec<VdbMeta> = vdb
             .packages
             .iter()
-            .map(|p| build_vdb_meta(p, &profile_iuse_eff))
+            .map(|p| build_vdb_meta(p, profile_iuse_eff))
             .collect();
         let updates = ScopedUpdates::from_config(config);
+        let enabled_uses: Vec<BTreeSet<String>> = metas.iter().map(|m| m.enabled.clone()).collect();
+        let visibilities = evaluate_vdb_visibilities(
+            config,
+            vdb,
+            &updates,
+            &evaluator,
+            &enabled_uses,
+            primary_live,
+        );
         let global_updates = updates.for_repo(None);
         let provided_cpvs: Vec<Cpv> = config
             .package_provided
@@ -346,6 +369,7 @@ impl<'a> DepcleanCtx<'a> {
             updates,
             effective_by_cpn,
             metas,
+            visibilities,
             provided_cpvs,
             targeted_vdb: HashSet::new(),
             kept: vec![false; n],
@@ -569,8 +593,14 @@ impl<'a> DepcleanCtx<'a> {
         )
     }
 
+    /// Returns the precomputed Portage 3-tier visibility for `vdb.packages[idx]`.
+    pub(crate) fn vdb_visibility(&self, idx: usize) -> VdbVisibility {
+        self.visibilities[idx]
+    }
+
     /// Returns all installed VDB indices matching `atom`, sorted ascending by
-    /// `(version, counter)` so `.last()` matches Portage `vardb.match_pkgs(atom)[-1]`.
+    /// `(visibility_tier, version, counter)` so `.last()` matches Portage
+    /// `_select_pkg_from_installed` (`_emerge/depgraph.py:8561-8595`).
     pub(crate) fn matching_vdb_indices(&self, atom: &GroundedAtom) -> Vec<usize> {
         let idxs =
             vdb_indices_for_effective_cpn(self.vdb, self.effective_by_cpn.as_ref(), &atom.cpn);
@@ -585,9 +615,10 @@ impl<'a> DepcleanCtx<'a> {
         out.sort_by(|&a, &b| {
             let pa = &self.vdb.packages[a];
             let pb = &self.vdb.packages[b];
-            pa.cpv
-                .version
-                .cmp(&pb.cpv.version)
+            self.visibilities[a]
+                .rank_tier()
+                .cmp(&self.visibilities[b].rank_tier())
+                .then_with(|| pa.cpv.version.cmp(&pb.cpv.version))
                 .then_with(|| pa.counter.cmp(&pb.counter))
         });
         out

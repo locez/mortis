@@ -226,13 +226,14 @@ impl PortageProvider<'_> {
     }
 
     /// Ranks all sibling branches of one `|| ( ... )` group by Portage
-    /// `dep_zapdeps` precedence (`portage/dep/dep_check.py:378-380, 581-612,
-    /// 762-805`). When `want_update` applies (`-u` for root, `-uD` for deps,
-    /// non-`--emptytree`), already-in-graph (`tier <= 3`) and CPN-installed
-    /// viable non-blocking branches share the top cohort (`preferred_in_graph`
-    /// = `preferred_installed` = `preferred_any_slot`) and promote higher-version
-    /// multi-slot upgrades over lower-slot installed branches without ever
-    /// downgrading installed slots.
+    /// `dep_zapdeps` precedence (`portage/dep/dep_check.py:378-380, 581-617,
+    /// 694-703, 765-810`). Outside `--emptytree` (which preserves §5's
+    /// already-in-graph tier preference), already-in-graph (`tier <= 3`) and
+    /// CPN-installed viable non-blocking branches share the top cohort
+    /// (`preferred_in_graph` = `preferred_installed` = `preferred_any_slot`),
+    /// promoting installed-slot branches over new-slot branches when
+    /// `!want_update`, promoting higher-version same-CPN upgrades, and
+    /// preferring already-in-graph branches without downgrading.
     pub(super) fn rank_any_of_branches(
         &self,
         branches: &[(SolvableId, Option<SolvableId>, Vec<BranchItem>, usize)],
@@ -241,14 +242,8 @@ impl PortageProvider<'_> {
             return branches.iter().map(|b| b.0).collect();
         }
         let owner_sid = branches[0].1;
-        let want_update = !self.request.empty_tree
-            && if owner_sid.is_none() {
-                self.request.update
-            } else {
-                self.request.update && self.request.deep
-            };
-
-        if !want_update {
+        let is_root = owner_sid.is_none();
+        if self.request.empty_tree {
             let mut scored: Vec<((u8, usize), SolvableId)> = branches
                 .iter()
                 .map(|(sid, own, items, bidx)| (self.score_any_of_branch(*own, items, *bidx), *sid))
@@ -256,10 +251,16 @@ impl PortageProvider<'_> {
             scored.sort_by_key(|(score, _)| *score);
             return scored.into_iter().map(|(_, sid)| sid).collect();
         }
+        let want_update = if is_root {
+            self.request.update
+        } else {
+            self.request.update && self.request.deep
+        };
 
         struct CohortEntry {
             sid: SolvableId,
             all_in_graph: bool,
+            all_installed_slots: bool,
             cp_best_ver: HashMap<Cpn, Version>,
         }
 
@@ -271,11 +272,14 @@ impl PortageProvider<'_> {
             if tier <= 6 {
                 let mut cp_best_ver = HashMap::new();
                 let mut all_cpn_installed = true;
+                let mut all_installed_slots = true;
                 let mut saw_installed_cpn = false;
                 self.inspect_branch_cp_info(
                     items,
+                    is_root,
                     &mut cp_best_ver,
                     &mut all_cpn_installed,
+                    &mut all_installed_slots,
                     &mut saw_installed_cpn,
                 );
                 let in_cpn_cohort = tier <= 3 || (all_cpn_installed && saw_installed_cpn);
@@ -283,6 +287,7 @@ impl PortageProvider<'_> {
                     cohort.push(CohortEntry {
                         sid: *sid,
                         all_in_graph: matches!(tier, 0 | 2 | 3),
+                        all_installed_slots: all_cpn_installed && all_installed_slots,
                         cp_best_ver,
                     });
                     continue;
@@ -291,13 +296,17 @@ impl PortageProvider<'_> {
             rest.push(((tier, *bidx), *sid));
         }
 
-        // Portage `dep_check.py:762-805`: pairwise promotion within the
-        // CPN-installed cohort (preserving leftmost order when incomparable).
+        // Portage `dep_check.py:765-810`: pairwise promotion within the
+        // `preferred_in_graph`/`preferred_installed`/`preferred_any_slot` cohort.
         for idx in 1..cohort.len() {
             let mut promote_to = None;
             for j in 0..idx {
                 let c1 = &cohort[idx];
                 let c2 = &cohort[j];
+                if c1.all_installed_slots && !c2.all_installed_slots && !want_update {
+                    promote_to = Some(j);
+                    break;
+                }
                 let mut has_upgrade = false;
                 let mut has_downgrade = false;
                 for (cpn, v1) in &c1.cp_best_ver {
@@ -310,8 +319,10 @@ impl PortageProvider<'_> {
                     }
                 }
                 let prefer_upgrade = has_upgrade && !has_downgrade;
-                let prefer_in_graph =
-                    c1.all_in_graph && !c2.all_in_graph && !(has_downgrade && !has_upgrade);
+                let prefer_in_graph = c1.all_in_graph
+                    && !c2.all_in_graph
+                    && !(c2.all_installed_slots && !c1.all_installed_slots && !want_update)
+                    && !(has_downgrade && !has_upgrade);
                 if prefer_upgrade || prefer_in_graph {
                     promote_to = Some(j);
                     break;
@@ -334,8 +345,10 @@ impl PortageProvider<'_> {
     fn inspect_branch_cp_info(
         &self,
         items: &[BranchItem],
+        is_root: bool,
         cp_best_ver: &mut HashMap<Cpn, Version>,
         all_cpn_installed: &mut bool,
+        all_installed_slots: &mut bool,
         saw_installed_cpn: &mut bool,
     ) {
         for item in items {
@@ -348,9 +361,36 @@ impl PortageProvider<'_> {
                     if vdb_idxs.is_empty() {
                         if atom.cpn.category != "virtual" {
                             *all_cpn_installed = false;
+                            *all_installed_slots = false;
                         }
                     } else {
                         *saw_installed_cpn = true;
+                        if atom.cpn.category != "virtual" {
+                            let chosen_slot =
+                                if let Some(exact) = atom.slot.as_ref().and_then(SlotDep::slot) {
+                                    Some(exact.to_owned())
+                                } else {
+                                    self.matching_slots_for_cpn(
+                                        &atom.cpn,
+                                        atom.slot.as_ref(),
+                                        self.prefer_installed_slot(is_root),
+                                    )
+                                    .into_iter()
+                                    .find(|s| {
+                                        self.canonical_vdb_idx_for_slot(&atom.cpn, s).is_some_and(
+                                            |vi| {
+                                                !self.is_vdb_force_rebuilt(vi)
+                                                    && self.cached_vdb_meta(vi).matches_atom(atom)
+                                            },
+                                        ) || self.slot_has_visible_match(&atom.cpn, s, atom)
+                                    })
+                                };
+                            if !chosen_slot.is_some_and(|s| {
+                                self.canonical_vdb_idx_for_slot(&atom.cpn, &s).is_some()
+                            }) {
+                                *all_installed_slots = false;
+                            }
+                        }
                     }
                     let best_ver = self
                         .visible_repo_candidates(&atom.cpn, None)
@@ -386,8 +426,10 @@ impl PortageProvider<'_> {
                     {
                         self.inspect_branch_cp_info(
                             &best_items,
+                            is_root,
                             cp_best_ver,
                             all_cpn_installed,
+                            all_installed_slots,
                             saw_installed_cpn,
                         );
                     }
@@ -500,7 +542,11 @@ impl PortageProvider<'_> {
             }
             if !self.request.empty_tree {
                 let force_rebuild = is_preserved || (is_reinstall_target && !self.is_selective());
-                if !force_rebuild && !(want_check && (self.request.update || self.request.newrepo))
+                let masked_downgrade = want_check
+                    && self.vdb_needs_visible_replacement(*vdb_idx, vdb_meta, self.request.update);
+                if !force_rebuild
+                    && !masked_downgrade
+                    && !(want_check && (self.request.update || self.request.newrepo))
                 {
                     return Some(BfsCandidate::Vdb {
                         vdb_idx: *vdb_idx,
@@ -508,7 +554,7 @@ impl PortageProvider<'_> {
                     });
                 }
                 let best_repl = self.best_visible_bfs_replacement(cpn, slot, installed_repo);
-                if !force_rebuild {
+                if !force_rebuild && !masked_downgrade {
                     let upgrade = best_repl.as_ref().is_some_and(|r| {
                         (self.request.update && r.meta().cpv.version > vdb_meta.cpv.version)
                             || self.repo_change(vdb_meta, r.meta())

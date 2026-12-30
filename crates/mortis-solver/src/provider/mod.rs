@@ -40,7 +40,7 @@ use self::vdb_blockers::collect_vdb_reverse_blockers;
 use crate::depclean_dynamic::{SubstitutedDeps, substitute_live_pkg_deps};
 use crate::diagnostics::WorldMatcher;
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, ExclusionTag, GroundedAtom};
+use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr};
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, set_reinstalls_when_unselective};
 use crate::target::TargetError;
 use crate::updates::{
@@ -76,6 +76,9 @@ pub(crate) struct CandidateMeta {
     pub(crate) norm_iuse: BTreeSet<String>,
     /// Exclusion reason, if rejected upfront (`Candidates::excluded`).
     pub(crate) excluded: Option<ExclusionTag>,
+    /// Deferred `REQUIRED_USE` failure (checked post-selection per Portage
+    /// `_emerge/depgraph.py:3637-3645` rather than excluding candidates upfront).
+    pub(crate) required_use_failure: Option<String>,
     /// True if this is a VDB candidate.
     pub(crate) is_vdb: bool,
     /// True if this is a binary package candidate.
@@ -95,6 +98,10 @@ pub(crate) struct CandidateMeta {
     pub(crate) rebuilt_binpkg_preferred: bool,
     /// True if a strictly higher version is preferred over VDB (`-u`).
     pub(crate) upgrade_ver_preferred: bool,
+    /// True if installed VDB failed visibility (`package.mask`, `LICENSE`,
+    /// dropped `KEYWORDS`, or missing equiv ebuild under `-u`) and a visible
+    /// replacement (including a downgrade `[UD]`) is preferred over VDB.
+    pub(crate) masked_downgrade_preferred: bool,
     /// Repository priority (higher preferred).
     pub(crate) repo_priority: i32,
     /// `BUILD_TIME` (for binpkg tie-breaking).
@@ -218,6 +225,10 @@ pub(crate) struct PortageProvider<'a> {
     /// Installed VDB indices pulled into SAT by the post-solve kept-VDB
     /// reverse-dependency integrity guard (`complete_if_new_ver`/`complete_if_new_use`).
     pub(super) complete_graph_vdb_idxs: HashSet<usize>,
+    /// Specific broken runtime expressions per kept VDB guard (used under
+    /// `--emptytree` partial targets so protecting a kept consumer constrains
+    /// the broken dep without dragging unrelated deps into `--emptytree`).
+    pub(super) complete_graph_guard_exprs: HashMap<usize, Vec<(DepClass, GroundedExpr)>>,
     /// Binary packages (`binpkg_idx`) with `binpkg_no_equiv_ebuild == true`
     /// that were selected only by atoms with visible repo ebuilds and banned
     /// for re-solve so CDCL picks a valid fallback or emits the real conflict.
@@ -349,6 +360,7 @@ impl<'a> PortageProvider<'a> {
             binpkg_effective_by_cpn,
             accept_chosts,
             complete_graph_vdb_idxs: HashSet::new(),
+            complete_graph_guard_exprs: HashMap::new(),
             banned_unequiv_binpkg_idxs: HashSet::new(),
             state: RefCell::new(ProviderState {
                 arena,
@@ -408,6 +420,7 @@ impl<'a> PortageProvider<'a> {
     fn rebuild_with_passes(
         &self,
         complete_graph_vdb_idxs: HashSet<usize>,
+        complete_graph_guard_exprs: HashMap<usize, Vec<(DepClass, GroundedExpr)>>,
         banned_unequiv_binpkg_idxs: HashSet<usize>,
         set_cache: &mut SetExpansionCache<'_>,
     ) -> Self {
@@ -419,6 +432,7 @@ impl<'a> PortageProvider<'a> {
             set_cache,
         );
         next.complete_graph_vdb_idxs = complete_graph_vdb_idxs;
+        next.complete_graph_guard_exprs = complete_graph_guard_exprs;
         next.banned_unequiv_binpkg_idxs = banned_unequiv_binpkg_idxs;
         next
     }
@@ -548,17 +562,29 @@ impl<'a> PortageProvider<'a> {
 
         // Pull kept installed VDB packages discovered by the reverse-dependency
         // integrity guard (`complete_if_new_ver`/`complete_if_new_use`) into SAT.
+        // Under partial `--emptytree`, place guard slots ahead of targets so CDCL
+        // decides the kept VDB consumer first and holds back the target version
+        // rather than upgrading both (matching Portage `_complete_graph`).
         if !self.complete_graph_vdb_idxs.is_empty() {
             let mut sorted_vdb: Vec<usize> = self.complete_graph_vdb_idxs.iter().copied().collect();
             sorted_vdb.sort_unstable();
-            let mut st = self.state.borrow_mut();
-            for vdb_idx in sorted_vdb {
-                let (eff_cpv, eff_slot) = self
-                    .updates
-                    .effective_vdb_cpv_slot(&self.data.vdb.packages[vdb_idx]);
-                let name = st.arena.intern_pkg_slot(eff_cpv.cpn(), eff_slot.slot);
-                let vs = st.arena.intern_vs(VersionSetKey::AnyInSlot { name });
-                reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
+            let mut guard_reqs = Vec::with_capacity(sorted_vdb.len());
+            {
+                let mut st = self.state.borrow_mut();
+                for vdb_idx in sorted_vdb {
+                    let (eff_cpv, eff_slot) = self
+                        .updates
+                        .effective_vdb_cpv_slot(&self.data.vdb.packages[vdb_idx]);
+                    let name = st.arena.intern_pkg_slot(eff_cpv.cpn(), eff_slot.slot);
+                    let vs = st.arena.intern_vs(VersionSetKey::AnyInSlot { name });
+                    guard_reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
+                }
+            }
+            if self.request.empty_tree {
+                guard_reqs.extend(reqs);
+                reqs = guard_reqs;
+            } else {
+                reqs.extend(guard_reqs);
             }
         }
 

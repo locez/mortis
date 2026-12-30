@@ -12,6 +12,7 @@ use crate::model::{GroundedAtom, GroundedExpr};
 
 struct BranchChoice<'a> {
     atoms: Vec<&'a GroundedAtom>,
+    all_visible: bool,
     all_in_graph: bool,
     cp_map: HashMap<Cpn, usize>,
 }
@@ -49,19 +50,28 @@ pub(crate) fn select_any_of_atoms<'a>(
     let mut flat_branches = Vec::with_capacity(branches.len());
     flatten_any_of_branches(branches, &mut flat_branches);
 
-    let mut choices: Vec<BranchChoice<'a>> = Vec::with_capacity(flat_branches.len());
+    let mut visible_choices: Vec<BranchChoice<'a>> = Vec::with_capacity(flat_branches.len());
+    let mut masked_choices: Vec<BranchChoice<'a>> = Vec::new();
     for branch in flat_branches {
         let Some(atoms) = evaluate_expr(ctx, branch) else {
             continue;
         };
         if let Some(choice) = build_choice(ctx, atoms) {
-            choices.push(choice);
+            if choice.all_visible {
+                visible_choices.push(choice);
+            } else {
+                masked_choices.push(choice);
+            }
         }
     }
 
-    if choices.is_empty() {
+    let mut choices = if !visible_choices.is_empty() {
+        visible_choices
+    } else if !masked_choices.is_empty() {
+        masked_choices
+    } else {
         return None;
-    }
+    };
 
     rank_choices(ctx, &mut choices);
     Some(choices.swap_remove(0).atoms)
@@ -161,6 +171,7 @@ fn build_choice<'a>(
     ctx: &DepcleanCtx<'_>,
     atoms: Vec<&'a GroundedAtom>,
 ) -> Option<BranchChoice<'a>> {
+    let mut all_visible = true;
     let mut all_in_graph = true;
     let mut slot_atoms: HashMap<(Cpn, String), Vec<&'a GroundedAtom>> = HashMap::new();
     let mut cp_map: HashMap<Cpn, usize> = HashMap::new();
@@ -171,6 +182,9 @@ fn build_choice<'a>(
         }
         let matches = ctx.matching_vdb_indices(atom);
         let &avail_idx = matches.last()?;
+        if !ctx.vdb_visibility(avail_idx).is_anyof_visible() {
+            all_visible = false;
+        }
         if !matches.iter().any(|&idx| ctx.is_kept(idx)) {
             all_in_graph = false;
         }
@@ -211,6 +225,7 @@ fn build_choice<'a>(
 
     Some(BranchChoice {
         atoms,
+        all_visible,
         all_in_graph,
         cp_map,
     })

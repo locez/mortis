@@ -592,7 +592,9 @@ fn sat_8_multi_slot_world_installs_new_slot_and_unblocks_obsolete_slot() {
 
 #[test]
 fn sat_9_no_silent_downgrade_under_newuse_or_speculative_subslot() {
-    // (a) -uN with treecleaned foo-2.0 and only older foo-1.0 in repo must NOT downgrade.
+    // (a) Non-update `-N` with treecleaned foo-2.0 and only older foo-1.0 in repo
+    //     must NOT downgrade, whereas `-uN` matches Portage 3.0.83 `_equiv_ebuild_visible`
+    //     by downgrading treecleaned foo-2.0 -> visible foo-1.0 (`[ebuild UD]`).
     let mut eco = EcoBuilder::new();
     eco.vdb("app-misc/foo-2.0").iuse("ssl");
     eco.repo("app-misc/foo-1.0").iuse("ssl");
@@ -600,18 +602,25 @@ fn sat_9_no_silent_downgrade_under_newuse_or_speculative_subslot() {
     eco.world(&["app-misc/foo"]);
     let data = eco.build();
 
-    let mut r_un = req(&["@world"]);
-    r_un.update = true;
-    r_un.newuse = true;
-    let p_un = Engine::resolve_loaded(&data, &r_un);
-    assert!(p_un.is_resolved(), "{:?}", p_un.conflict);
+    let mut r_n = req(&["@world"]);
+    r_n.newuse = true;
+    let p_n = Engine::resolve_loaded(&data, &r_n);
+    assert!(p_n.is_resolved(), "{:?}", p_n.conflict);
     assert!(
-        p_un.actions.is_empty(),
-        "must not silently downgrade foo-2.0 -> foo-1.0 under -uN: {:?}",
-        cpvs(&p_un)
+        p_n.actions.is_empty(),
+        "must not silently downgrade foo-2.0 -> foo-1.0 under -N without -u: {:?}",
+        cpvs(&p_n)
     );
 
-    // (b) Speculative subslot rebuild when upstream liba is held back and only older foo-1.0 exists.
+    let mut r_un = r_n.clone();
+    r_un.update = true;
+    let p_un = Engine::resolve_loaded(&data, &r_un);
+    assert!(p_un.is_resolved(), "{:?}", p_un.conflict);
+    assert_eq!(cpvs(&p_un), ["app-misc/foo-1.0"]);
+    assert_eq!(p_un.actions[0].change, mortis_plan::ChangeKind::Downgrade);
+
+    // (b) Speculative subslot rebuild when upstream liba is held back and only older foo-1.0 exists
+    //     (without `-u`, or when foo-2.0 is still visible in repo): must not downgrade foo-2.0 -> foo-1.0.
     let mut eco2 = EcoBuilder::new();
     eco2.vdb("dev-libs/liba-1.0").slot("0/1");
     eco2.vdb("app-misc/pin-1.0").rdepend("=dev-libs/liba-1.0");
@@ -623,15 +632,15 @@ fn sat_9_no_silent_downgrade_under_newuse_or_speculative_subslot() {
     eco2.world(&["dev-libs/liba", "app-misc/pin", "app-misc/foo"]);
     let data2 = eco2.build();
 
-    let mut r_ud = req(&["@world"]);
-    r_ud.update = true;
-    r_ud.deep = true;
-    let p_ud = Engine::resolve_loaded(&data2, &r_ud);
-    assert!(p_ud.is_resolved(), "{:?}", p_ud.conflict);
+    let mut r_d = req(&["@world"]);
+    r_d.deep = true;
+    r_d.noreplace = true;
+    let p_d = Engine::resolve_loaded(&data2, &r_d);
+    assert!(p_d.is_resolved(), "{:?}", p_d.conflict);
     assert!(
-        p_ud.actions.is_empty(),
+        p_d.actions.is_empty(),
         "must not silently downgrade foo-2.0 -> foo-1.0 on held-back subslot: {:?}",
-        cpvs(&p_ud)
+        cpvs(&p_d)
     );
 }
 

@@ -142,10 +142,16 @@ impl PortageProvider<'_> {
         let mut ranked: Vec<SlotRank> = slots
             .into_iter()
             .map(|slot| {
-                let vdb_ver = self
+                let vdb_info = self
                     .canonical_vdb_idx_for_slot(cpn, &slot)
-                    .map(|vi| self.cached_vdb_meta(vi).cpv.version.clone());
-                let has_vdb = vdb_ver.is_some();
+                    .map(|vi| (vi, self.cached_vdb_meta(vi)));
+                let vdb_ver = vdb_info.as_ref().map(|(_, m)| m.cpv.version.clone());
+                let vdb_viable = vdb_info.as_ref().is_some_and(|(vi, m)| {
+                    !self.request.empty_tree
+                        && (self.is_vdb_cli_excluded(*vi)
+                            || !self.vdb_needs_visible_replacement(*vi, m, !prefer_installed_slot))
+                });
+                let has_vdb = vdb_viable;
                 let mut verified_non_vdb_max: Option<mortis_pms::Version> = None;
                 let mut unverified_binpkg_max: Option<mortis_pms::Version> = None;
                 for (_, m) in self
@@ -161,18 +167,17 @@ impl PortageProvider<'_> {
                         *slot_max = Some(m.cpv.version.clone());
                     }
                 }
-                let has_verified_viable =
-                    verified_non_vdb_max.is_some() || (has_vdb && !self.request.empty_tree);
+                let has_verified_viable = verified_non_vdb_max.is_some() || vdb_viable;
                 let has_viable = has_verified_viable || unverified_binpkg_max.is_some();
                 let non_vdb_max = if has_verified_viable {
                     verified_non_vdb_max
                 } else {
                     unverified_binpkg_max
                 };
-                let max_viable_ver = if self.request.empty_tree {
-                    non_vdb_max
-                } else {
+                let max_viable_ver = if vdb_viable {
                     non_vdb_max.into_iter().chain(vdb_ver.clone()).max()
+                } else {
+                    non_vdb_max
                 };
                 let max_any_ver = self
                     .data
@@ -291,18 +296,12 @@ impl PortageProvider<'_> {
                 return;
             }
 
-            // D-07: also emit soft requirements when `installed_match_count >= 1`
-            // and any installed matching slot differs from `ranked[0]` (e.g. only
-            // `python:3.12` installed while repo offers newer slot `python:3.13`),
-            // so the older installed slot still receives `-uDN`/`-e` upgrades.
-            let needs_installed_soft_reqs = !target_slots.is_empty()
-                && (installed_match_count > 1
-                    || (installed_match_count >= 1
-                        && ranked
-                            .first()
-                            .is_some_and(|top| target_slots.iter().any(|s| s != top))));
-
-            if needs_installed_soft_reqs {
+            // Only emit installed-slot soft requirements when multiple matching
+            // slots are already installed (`installed_match_count > 1`). When a
+            // single installed slot is superseded by a newly added repo slot
+            // under unslotted `@world`, match Portage 3.0.83 by installing only
+            // `[NS]` instead of wastefully upgrading the superseded older slot.
+            if installed_match_count > 1 && !target_slots.is_empty() {
                 // Hard requirement: at least one matching slot (ranked with
                 // newest visible slot first under `-u`, e.g. `gcc:15`).
                 let hard_req = self.encode_positive_atom(atom, true);
@@ -519,7 +518,9 @@ impl PortageProvider<'_> {
                 format!("protected by {set_label}")
             } else if atom.blocker == Blocker::Hard {
                 "hard blocker cannot auto-uninstall".to_owned()
-            } else if let Some(dep_reason) = self.vdb_required_by_kept_label(vdb_idx, owner_meta) {
+            } else if let Some(dep_reason) =
+                self.vdb_required_by_kept_label(vdb_idx, Some(owner_sid), owner_meta)
+            {
                 dep_reason
             } else {
                 continue;
@@ -547,6 +548,7 @@ impl PortageProvider<'_> {
     /// replace that VDB slot instead of failing later in Stage B.
     pub(super) fn encode_reverse_vdb_blockers(
         &self,
+        owner_sid: SolvableId,
         owner_meta: &CandidateMeta,
         reqs: &mut Vec<ConditionalRequirement>,
     ) {
@@ -571,7 +573,7 @@ impl PortageProvider<'_> {
             } else if rev.atom.blocker == Blocker::Hard {
                 "hard blocker cannot auto-uninstall".to_owned()
             } else if let Some(dep_reason) =
-                self.vdb_required_by_kept_label(rev.vdb_idx, Some(owner_meta))
+                self.vdb_required_by_kept_label(rev.vdb_idx, Some(owner_sid), Some(owner_meta))
             {
                 dep_reason
             } else {
@@ -680,7 +682,7 @@ impl PortageProvider<'_> {
     /// an unslotted `@world`/`@system` entry when another unblocked installed
     /// slot (or `owner_meta` itself) already satisfies every matching protected
     /// atom.
-    fn vdb_protected_set_label_for_blocker(
+    pub(super) fn vdb_protected_set_label_for_blocker(
         &self,
         vdb_idx: usize,
         blocker_atom: &GroundedAtom,

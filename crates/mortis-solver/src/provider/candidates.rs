@@ -52,7 +52,9 @@ impl<'a> PortageProvider<'a> {
                 return None;
             }
             let p = &self.data.binpkgs.packages[bi];
-            if p.is_remote && !self.remote_binpkgs_enabled() {
+            if p.is_remote
+                && (!self.remote_binpkgs_enabled() || self.is_shadowed_by_local_binpkg(bi))
+            {
                 return None;
             }
             let (_, eff_slot) = self.updates.effective_binpkg_cpv_slot(p);
@@ -212,47 +214,19 @@ impl<'a> PortageProvider<'a> {
     }
 
     /// Under `--changed-slot`, returns the target new main slot if installed
-    /// `vdb_idx`'s exact CPV (or latest visible replacement when no visible
-    /// `>= installed` candidate remains in the installed main slot) moved to a
-    /// different main slot.
+    /// `vdb_idx`'s exact equivalent CPV moved to a different main slot
+    /// (matching Portage `_emerge/depgraph.py:3262-3267`: `_equiv_ebuild(pkg)
+    /// is not None and (ebuild.slot, ebuild.sub_slot) != (pkg.slot, pkg.sub_slot)`).
     pub(super) fn changed_main_slot_for_vdb(&self, vdb_idx: usize) -> Option<String> {
         if !self.request.changed_slot || self.is_vdb_cli_excluded(vdb_idx) {
             return None;
         }
         let vdb_meta = self.cached_vdb_meta(vdb_idx);
-        let cpn = vdb_meta.cpv.cpn();
         let old_slot = vdb_meta.slot.slot.as_str();
-
-        // 1. Exact CPV moved to a different main slot (e.g. `foo-1.0:0` -> `foo-1.0:1`).
-        if let Some(eb_slot) = self.same_cpv_visible_slot(&vdb_meta.cpv, &vdb_meta.repo) {
-            return (eb_slot.slot != old_slot).then_some(eb_slot.slot);
-        }
-
-        // 2. Installed CPV was dropped from repo: only treat as a main-slot move
-        //    if the old slot has no visible `>= installed` candidate AND the
-        //    highest visible candidate across all slots is `>= installed` in a
-        //    different main slot.
-        let has_any_repo_vis = self.visible_repo_candidates(&cpn, None).next().is_some();
-        let old_slot_active = self
-            .visible_repo_candidates(&cpn, Some(old_slot))
-            .chain(
-                self.visible_binpkg_candidates(&cpn, Some(old_slot))
-                    .filter(|(_, m)| !has_any_repo_vis || !m.binpkg_no_equiv_ebuild),
-            )
-            .any(|(_, m)| m.cpv.version >= vdb_meta.cpv.version);
-        if old_slot_active {
-            return None;
-        }
-
-        let installed_repo = (!vdb_meta.repo.is_empty()).then_some(vdb_meta.repo.as_str());
-        let best = self
-            .visible_repo_candidates(&cpn, None)
-            .chain(self.visible_binpkg_candidates(&cpn, None))
-            .map(|(_, m)| m)
-            .min_by(|a, b| self.cmp_replacement(a, b, installed_repo))?;
-        (best.cpv.version >= vdb_meta.cpv.version && best.slot.slot != old_slot)
-            .then_some(best.slot.slot.clone())
+        let eb_slot = self.same_cpv_visible_slot(&vdb_meta.cpv, &vdb_meta.repo)?;
+        (eb_slot.slot != old_slot).then_some(eb_slot.slot)
     }
+
     /// Computes normalized explicit-plus-profile `IUSE` for `-N`/`-U` parity
     /// without triggering false rebuilds on retired legacy VDB implicit flags.
     pub(super) fn normalize_iuse(&self, explicit_iuse: &BTreeSet<String>) -> BTreeSet<String> {
@@ -326,6 +300,7 @@ impl<'a> PortageProvider<'a> {
             },
             norm_iuse,
             excluded: None,
+            required_use_failure: None,
             is_vdb: true,
             is_binpkg: false,
             binpkg_no_equiv_ebuild: false,
@@ -334,6 +309,7 @@ impl<'a> PortageProvider<'a> {
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
+            masked_downgrade_preferred: false,
             repo_priority: self.repo_priorities.get(&vdb.repo).copied().unwrap_or(0),
             build_time: vdb.build_time,
             build_id: vdb.build_id,
@@ -355,49 +331,58 @@ impl<'a> PortageProvider<'a> {
         let meta = PkgMeta::from(pkg);
         let eff_use = self.evaluator.eval_use(&meta);
         let norm_iuse = self.normalize_iuse(&eff_use.iuse);
-        let excluded = if let Some(tag) =
-            self.check_eapi_exclusion(&pkg.eapi, Some(pkg.repo.as_str()))
-        {
-            Some(tag)
-        } else if let Some(tag) = self
-            .filters
-            .check_repo_exclusion(&pkg.cpv, &pkg.slot, &pkg.repo)
-        {
-            Some(tag)
-        } else if self.request.usepkgonly {
-            Some(ExclusionTag::UsepkgOnly)
-        } else if let Some(mask) = self.evaluator.check_mask(&meta) {
-            Some(ExclusionTag::Masked { atom: mask.atom })
-        } else if let Err(kw) = self.evaluator.check_keywords(&meta) {
-            Some(ExclusionTag::Keyword {
-                missing: kw.missing_keywords,
-            })
-        } else if let Err(lic) = self.evaluator.check_license(&meta, &eff_use.enabled) {
-            Some(ExclusionTag::License {
-                missing: lic.missing_licenses,
-            })
-        } else if let Err(prop) = self.evaluator.check_properties(&meta, &eff_use.enabled) {
-            Some(ExclusionTag::Properties {
-                missing: prop.missing_properties,
-            })
-        } else if let Err(rest) = self.evaluator.check_restrict(&meta, &eff_use.enabled) {
-            Some(ExclusionTag::Restrict {
-                missing: rest.missing_restrict,
-            })
-        } else if !pkg.required_use.trim().is_empty() {
-            match pkg.parse_required_use() {
-                Ok(req_expr) => self
-                    .evaluator
-                    .check_required_use(&pkg.eapi, &req_expr, &pkg.required_use, &eff_use.enabled)
-                    .err()
-                    .map(|f| ExclusionTag::RequiredUse { expr: f.expr }),
-                Err(e) => Some(ExclusionTag::InvalidMetadata {
-                    detail: format!("REQUIRED_USE: {e}"),
-                }),
-            }
-        } else {
-            None
-        };
+        let mut required_use_failure = None;
+        let excluded =
+            if let Some(tag) = self.check_eapi_exclusion(&pkg.eapi, Some(pkg.repo.as_str())) {
+                Some(tag)
+            } else if let Some(tag) = self
+                .filters
+                .check_repo_exclusion(&pkg.cpv, &pkg.slot, &pkg.repo)
+            {
+                Some(tag)
+            } else if self.request.usepkgonly {
+                Some(ExclusionTag::UsepkgOnly)
+            } else if let Some(mask) = self.evaluator.check_mask(&meta) {
+                Some(ExclusionTag::Masked { atom: mask.atom })
+            } else if let Err(kw) = self.evaluator.check_keywords(&meta) {
+                Some(ExclusionTag::Keyword {
+                    missing: kw.missing_keywords,
+                })
+            } else if let Err(lic) = self.evaluator.check_license(&meta, &eff_use.enabled) {
+                Some(ExclusionTag::License {
+                    missing: lic.missing_licenses,
+                })
+            } else if let Err(prop) = self.evaluator.check_properties(&meta, &eff_use.enabled) {
+                Some(ExclusionTag::Properties {
+                    missing: prop.missing_properties,
+                })
+            } else if let Err(rest) = self.evaluator.check_restrict(&meta, &eff_use.enabled) {
+                Some(ExclusionTag::Restrict {
+                    missing: rest.missing_restrict,
+                })
+            } else if !pkg.required_use.trim().is_empty() {
+                match pkg.parse_required_use() {
+                    Ok(req_expr) => {
+                        // Defer REQUIRED_USE failures to post-selection checks
+                        // (Portage `_emerge/depgraph.py:3637-3645`) so they never
+                        // silently downgrade versions or skew `|| ()` choices.
+                        if let Err(f) = self.evaluator.check_required_use(
+                            &pkg.eapi,
+                            &req_expr,
+                            &pkg.required_use,
+                            &eff_use.enabled,
+                        ) {
+                            required_use_failure = Some(f.expr);
+                        }
+                        None
+                    }
+                    Err(e) => Some(ExclusionTag::InvalidMetadata {
+                        detail: format!("REQUIRED_USE: {e}"),
+                    }),
+                }
+            } else {
+                None
+            };
         let cm = Rc::new(CandidateMeta {
             cpv: pkg.cpv.clone(),
             slot: pkg.slot.clone(),
@@ -405,6 +390,7 @@ impl<'a> PortageProvider<'a> {
             eff_use,
             norm_iuse,
             excluded,
+            required_use_failure,
             is_vdb: false,
             is_binpkg: false,
             binpkg_no_equiv_ebuild: false,
@@ -413,6 +399,7 @@ impl<'a> PortageProvider<'a> {
             same_ver_rebuild_preferred: false,
             rebuilt_binpkg_preferred: false,
             upgrade_ver_preferred: false,
+            masked_downgrade_preferred: false,
             repo_priority: self.repo_priorities.get(&pkg.repo).copied().unwrap_or(0),
             build_time: 0,
             build_id: None,
@@ -561,8 +548,16 @@ impl<'a> PortageProvider<'a> {
                     && best_meta.is_binpkg
                     && best_meta.build_time != 0
                     && best_meta.build_time != vdb_meta.build_time;
+                let masked_downgrade = want_check
+                    && self.vdb_needs_visible_replacement(vdb_idx, &vdb_meta, self.request.update);
                 let repo_change = want_check && self.repo_change(&vdb_meta, &best_meta);
-                if force_replace || upgrade || same_ver_rebuild || repo_change || rebuilt_binpkg {
+                if force_replace
+                    || upgrade
+                    || masked_downgrade
+                    || same_ver_rebuild
+                    || repo_change
+                    || rebuilt_binpkg
+                {
                     Some(best_meta.slot.effective_subslot().to_owned())
                 } else {
                     Some(vdb_meta.slot.effective_subslot().to_owned())
@@ -623,7 +618,10 @@ impl<'a> PortageProvider<'a> {
                     continue;
                 }
                 let pkg = &self.data.binpkgs.packages[binpkg_idx];
-                if pkg.is_remote && !self.remote_binpkgs_enabled() {
+                if pkg.is_remote
+                    && (!self.remote_binpkgs_enabled()
+                        || self.is_shadowed_by_local_binpkg(binpkg_idx))
+                {
                     continue;
                 }
                 let (_, eff_slot) = self.updates.effective_binpkg_cpv_slot(pkg);
@@ -680,7 +678,10 @@ impl<'a> PortageProvider<'a> {
 
         let favored = if let Some((vdb_sid, vdb_idx, mut vdb_meta)) = vdb_info {
             let vdb_cli_excluded = self.is_vdb_cli_excluded(vdb_idx);
-            let vdb_excl = if vdb_cli_excluded {
+            let is_emptytree_guard = self.request.empty_tree
+                && self.complete_graph_vdb_idxs.contains(&vdb_idx)
+                && !is_root;
+            let vdb_excl = if vdb_cli_excluded || is_emptytree_guard {
                 None
             } else if self.request.empty_tree {
                 Some(ExclusionTag::ForceRebuild { why: "--emptytree" })
@@ -701,7 +702,7 @@ impl<'a> PortageProvider<'a> {
                 excluded.push((vdb_sid, s_id));
                 vdb_meta.excluded = Some(tag);
                 top_replacement.as_ref().map(|(s, _)| *s)
-            } else if vdb_cli_excluded || !has_replacement {
+            } else if vdb_cli_excluded || is_emptytree_guard || !has_replacement {
                 Some(vdb_sid)
             } else {
                 let (top_sid, top_meta) = top_replacement.as_ref().unwrap();
@@ -717,6 +718,8 @@ impl<'a> PortageProvider<'a> {
                 let higher_ver = want_check
                     && self.request.update
                     && top_meta.cpv.version > vdb_meta.cpv.version;
+                let masked_downgrade = want_check
+                    && self.vdb_needs_visible_replacement(vdb_idx, &vdb_meta, self.request.update);
                 // Modern Portage `depgraph.py`: rebuilt binaries do NOT require
                 // `built_pkg >= inst_pkg` (only no strictly higher visible ebuild,
                 // guaranteed by `top_meta.is_binpkg`) and are NOT disabled by
@@ -729,7 +732,12 @@ impl<'a> PortageProvider<'a> {
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
 
                 let repo_change = want_check && self.repo_change(&vdb_meta, top_meta);
-                if repo_change || (same_ver_rebuild && can_rebuild) {
+                if masked_downgrade {
+                    vdb_meta.masked_downgrade_preferred = true;
+                    vdb_meta.upgrade_ver_preferred = higher_ver;
+                    vdb_meta.rebuilt_binpkg_preferred = rebuilt_binpkg;
+                    Some(*top_sid)
+                } else if repo_change || (same_ver_rebuild && can_rebuild) {
                     vdb_meta.repo_change_preferred = repo_change.then_some(*top_sid);
                     vdb_meta.same_ver_rebuild_preferred = same_ver_rebuild && can_rebuild;
                     vdb_meta.upgrade_ver_preferred = higher_ver;
@@ -802,20 +810,16 @@ impl<'a> PortageProvider<'a> {
             .then_with(|| b.is_binpkg.cmp(&a.is_binpkg))
             .then_with(|| {
                 if a.is_binpkg && b.is_binpkg {
-                    if self.request.binpkg_respect_use == Some(false) {
-                        b.build_time
-                            .cmp(&a.build_time)
-                            .then_with(|| a.is_remote.cmp(&b.is_remote))
-                            .then_with(|| b.repo_priority.cmp(&a.repo_priority))
-                            .then_with(|| b.build_id.cmp(&a.build_id))
+                    let use_cmp = if self.request.binpkg_respect_use == Some(false) {
+                        std::cmp::Ordering::Equal
                     } else {
-                        a.binpkg_use_mismatch
-                            .cmp(&b.binpkg_use_mismatch)
-                            .then_with(|| b.repo_priority.cmp(&a.repo_priority))
-                            .then_with(|| b.build_time.cmp(&a.build_time))
-                            .then_with(|| b.build_id.cmp(&a.build_id))
-                            .then_with(|| a.is_remote.cmp(&b.is_remote))
-                    }
+                        a.binpkg_use_mismatch.cmp(&b.binpkg_use_mismatch)
+                    };
+                    use_cmp
+                        .then_with(|| b.build_time.cmp(&a.build_time))
+                        .then_with(|| a.is_remote.cmp(&b.is_remote))
+                        .then_with(|| b.repo_priority.cmp(&a.repo_priority))
+                        .then_with(|| b.build_id.cmp(&a.build_id))
                 } else {
                     std::cmp::Ordering::Equal
                 }
@@ -826,11 +830,7 @@ impl<'a> PortageProvider<'a> {
                 b_aff.cmp(&a_aff)
             })
             .then_with(|| b.repo_priority.cmp(&a.repo_priority))
-            .then_with(|| {
-                let main = self.data.config.main_repo.as_str();
-                (b.repo == main).cmp(&(a.repo == main))
-            })
-            .then_with(|| a.repo.cmp(&b.repo))
+            .then_with(|| b.repo.cmp(&a.repo))
     }
 
     /// Returns the highest-version non-excluded candidate CPV matching `atom`
@@ -904,12 +904,13 @@ impl<'a> PortageProvider<'a> {
         if self.is_vdb_cli_excluded(vdb_idx) {
             return false;
         }
-        if self.request.empty_tree {
-            return true;
-        }
         let vdb_meta = self.cached_vdb_meta(vdb_idx);
         let cpn = vdb_meta.cpv.cpn();
         let key = (cpn.clone(), vdb_meta.slot.slot.clone());
+        if self.request.empty_tree {
+            return !(self.complete_graph_vdb_idxs.contains(&vdb_idx)
+                && !self.root_target_slots.contains(&key));
+        }
         let needs_replace = self.preserved_slots.contains(&key)
             || (self.reinstall_target_slots.contains(&key) && !self.is_selective());
         if !needs_replace {

@@ -321,15 +321,28 @@ fn rebuilt_binaries_fallback_never_downgrades_to_ebuild_or_below_visible_ebuild(
         .remote("gentoobinhost", "https://binhost.example/amd64", None);
     let data = eco.build();
 
-    // Under `-uDNg --rebuilt-binaries --binpkg-changed-deps=n`:
+    // Without `-u` (`-DNg --rebuilt-binaries --binpkg-changed-deps=n`):
+    // treecleaned VDB 3.0.84-r1 is not downgraded by `_equiv_ebuild_visible`,
     // `top_meta` is binpkg 3.0.83-r2 (`rebuilt_binpkg_preferred = true`), which fails in SAT;
     // neither ebuild 3.0.83-r2 nor lower binpkg 3.0.82 (since visible ebuild 3.0.83-r2 > 3.0.82)
     // may beat installed VDB 3.0.84-r1.
     let mut r_soft = udng_request(false, Some(true));
+    r_soft.update = false;
     r_soft.binpkg_changed_deps = Some(false);
     let p_soft = Engine::resolve_loaded(&data, &r_soft);
     assert!(p_soft.is_resolved(), "{:?}", p_soft.conflict);
     assert!(p_soft.actions.is_empty(), "{:?}", cpvs(&p_soft));
+
+    // Under `-uDNg --rebuilt-binaries --binpkg-changed-deps=n` (WITH `-u`):
+    // `3.0.84-r1` has no visible equivalent repo ebuild (`_equiv_ebuild_visible == false`),
+    // so Portage 3.0.83 downgrades to visible ebuild `3.0.83-r2` (`[ebuild UD]`).
+    let mut r_soft_u = udng_request(false, Some(true));
+    r_soft_u.binpkg_changed_deps = Some(false);
+    let p_soft_u = Engine::resolve_loaded(&data, &r_soft_u);
+    assert!(p_soft_u.is_resolved(), "{:?}", p_soft_u.conflict);
+    assert_eq!(cpvs(&p_soft_u), ["sys-apps/portage-3.0.83-r2"]);
+    assert_eq!(p_soft_u.actions[0].kind, ActionKind::Ebuild);
+    assert_eq!(p_soft_u.actions[0].change, ChangeKind::Downgrade);
 
     // Under `-uDNG` (no visible source ebuilds): once binpkg 3.0.83-r2 fails in SAT,
     // binpkg 3.0.82 (bt=900 != 2000) cleanly replaces VDB 3.0.84-r1.

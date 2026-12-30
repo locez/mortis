@@ -81,13 +81,7 @@ pub(crate) fn compute_skipped_updates(
                     .version
                     .cmp(&bm.cpv.version)
                     .then_with(|| cm.repo_priority.cmp(&bm.repo_priority))
-                    .then_with(|| {
-                        if provider.request.newrepo {
-                            cm.repo.cmp(&bm.repo)
-                        } else {
-                            bm.repo.cmp(&cm.repo)
-                        }
-                    })
+                    .then_with(|| cm.repo.cmp(&bm.repo))
                     .is_gt()
             });
             if better {
@@ -742,7 +736,6 @@ fn format_short_exclusion(tag: &ExclusionTag, arch: Option<&str>) -> String {
         ExclusionTag::License { missing } => format!("{} license", missing.join(", ")),
         ExclusionTag::Properties { missing } => format!("PROPERTIES ({})", missing.join(", ")),
         ExclusionTag::Restrict { missing } => format!("RESTRICT ({})", missing.join(", ")),
-        ExclusionTag::RequiredUse { expr } => format!("REQUIRED_USE ({expr})"),
         ExclusionTag::BrootUnsatisfied {
             dep_class, expr, ..
         } => format!("missing BROOT {dep_class} ({expr})"),

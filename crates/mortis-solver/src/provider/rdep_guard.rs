@@ -18,7 +18,7 @@ use resolvo::{DenseIndex, SolvableId};
 use super::encode::expand_chosen_branch_item;
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::SolvableEntry;
-use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::updates::rewrite_dep_expr;
 
 struct SolutionSnapshot {
@@ -37,8 +37,17 @@ impl PortageProvider<'_> {
     /// - `Some(true)`: scans all kept VDB packages even without in-slot version/USE
     ///   changes (catching broken deps on new slots, reinstalls, or existing broken
     ///   runtime deps satisfiable by repositories).
-    pub(super) fn find_broken_kept_vdb_deps(&self, solution: &[SolvableId]) -> Vec<usize> {
-        if self.request.empty_tree || self.request.complete_graph == Some(false) {
+    pub(super) fn find_broken_kept_vdb_deps(
+        &self,
+        solution: &[SolvableId],
+    ) -> Vec<(usize, Vec<(DepClass, GroundedExpr)>)> {
+        let targets_cover_world = self.request.deep
+            && self
+                .request
+                .targets
+                .iter()
+                .any(|t| matches!(t.trim(), "@world" | "world"));
+        if self.request.complete_graph == Some(false) || targets_cover_world {
             return Vec::new();
         }
         let full_complete_graph = self.request.complete_graph == Some(true);
@@ -112,22 +121,26 @@ impl PortageProvider<'_> {
             };
             let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
             let kept_updates = self.updates.for_repo(kept_repo);
-            let fields: &[&str] = if cross_root {
-                &[rdepend, pdepend]
+            let fields: &[(DepClass, &str)] = if cross_root {
+                &[(DepClass::Rdepend, rdepend), (DepClass::Pdepend, pdepend)]
             } else {
-                &[rdepend, idepend, pdepend]
+                &[
+                    (DepClass::Rdepend, rdepend),
+                    (DepClass::Idepend, idepend),
+                    (DepClass::Pdepend, pdepend),
+                ]
             };
             if !full_complete_graph {
                 let mentions_changed = fields
                     .iter()
-                    .any(|raw| changed_pkgs.iter().any(|pkg| raw.contains(pkg.as_str())));
+                    .any(|(_, raw)| changed_pkgs.iter().any(|pkg| raw.contains(pkg.as_str())));
                 if !mentions_changed {
                     continue;
                 }
             }
 
-            let mut is_broken = false;
-            for raw in fields {
+            let mut broken_exprs: Vec<(DepClass, GroundedExpr)> = Vec::new();
+            for &(class, raw) in fields {
                 if raw.trim().is_empty() {
                     continue;
                 }
@@ -136,18 +149,17 @@ impl PortageProvider<'_> {
                 };
                 rewrite_dep_expr(kept_updates, &mut expr);
                 let grounded = ground_dep_expr(&expr, &kept_meta.eff_use.enabled);
-                if self.any_expr_broken_post_solve(
+                self.collect_broken_exprs_post_solve(
+                    class,
                     &grounded,
                     &merge_metas,
                     &replaced_slots,
                     full_complete_graph,
-                ) {
-                    is_broken = true;
-                    break;
-                }
+                    &mut broken_exprs,
+                );
             }
-            if is_broken {
-                broken.push(kept_idx);
+            if !broken_exprs.is_empty() {
+                broken.push((kept_idx, broken_exprs));
             }
         }
         broken
@@ -225,36 +237,37 @@ impl PortageProvider<'_> {
         })
     }
 
-    fn any_expr_broken_post_solve(
+    fn collect_broken_exprs_post_solve(
         &self,
+        class: DepClass,
         exprs: &[GroundedExpr],
         merge_metas: &[Rc<CandidateMeta>],
         replaced_slots: &HashSet<(Cpn, String)>,
         full_complete_graph: bool,
-    ) -> bool {
+        out: &mut Vec<(DepClass, GroundedExpr)>,
+    ) {
         for expr in exprs {
             match expr {
                 GroundedExpr::AllOf(inner) => {
-                    if self.any_expr_broken_post_solve(
+                    self.collect_broken_exprs_post_solve(
+                        class,
                         inner,
                         merge_metas,
                         replaced_slots,
                         full_complete_graph,
-                    ) {
-                        return true;
-                    }
+                        out,
+                    );
                 }
                 GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {
                     let needs_check = full_complete_graph || self.is_expr_satisfied_in_vdb(expr);
                     if needs_check
                         && !self.is_expr_satisfied_post_solve(expr, merge_metas, replaced_slots)
                     {
-                        return true;
+                        out.push((class, expr.clone()));
                     }
                 }
             }
         }
-        false
     }
 
     fn is_expr_satisfied_post_solve(
