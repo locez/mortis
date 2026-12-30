@@ -84,12 +84,26 @@ impl std::error::Error for ExecError {
     }
 }
 
+/// Combines a package's main `slot` and optional `subslot` into a full PMS
+/// `SLOT` string (`"slot/subslot"` when `subslot` is non-empty, or `"slot"`
+/// otherwise), preserving an already-qualified `"slot/subslot"` verbatim.
+pub(crate) fn full_slot(slot: &str, subslot: Option<&str>) -> String {
+    let slot = slot.trim();
+    if slot.is_empty() || slot.contains('/') {
+        return slot.to_owned();
+    }
+    match subslot.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) => format!("{slot}/{sub}"),
+        None => slot.to_owned(),
+    }
+}
+
 /// Source ebuild build input for [`BuildRunner`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildTask {
     /// Package `category/package-version`.
     pub cpv: String,
-    /// Target `SLOT`.
+    /// Target `SLOT` (including sub-slot when present, e.g. `"0/3"`).
     pub slot: String,
     /// Absolute `.ebuild` path.
     pub ebuild_path: PathBuf,
@@ -135,7 +149,7 @@ pub struct BuildEnv {
 pub struct StagedBuild {
     /// Package CPV.
     pub cpv: String,
-    /// Target `SLOT`.
+    /// Target `SLOT` (including sub-slot when present, e.g. `"0/3"`).
     pub slot: String,
     /// Absolute `.ebuild` path.
     pub ebuild_path: PathBuf,
@@ -154,14 +168,19 @@ pub struct StagedBuild {
 pub struct BinpkgMergeTask {
     /// Package CPV.
     pub cpv: String,
-    /// Target `SLOT`.
+    /// Target `SLOT` (including sub-slot when present, e.g. `"0/3"`).
     pub slot: String,
     /// Local path to the verified binary package archive.
     pub pkg_path: PathBuf,
     /// Binary package `BUILD_ID`, if known.
     pub build_id: Option<u64>,
-    /// Repository or binhost name.
+    /// Originating ebuild repository name (e.g. `"gentoo"`), used for
+    /// `package.env`, `package.bashrc`, and VDB `repository` metadata.
     pub repo: Option<String>,
+    /// Originating binhost section name (from `binrepos.conf` or
+    /// `PORTAGE_BINHOST` MD5 identifier), used for `verify-signature` policy
+    /// lookup.
+    pub binhost: Option<String>,
 }
 
 /// Result of merging or unmerging one ebuild or binpkg.

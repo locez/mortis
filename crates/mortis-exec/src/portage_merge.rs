@@ -624,7 +624,7 @@ impl MergeProvider for PortageMergeProvider {
             let t0 = Instant::now();
             self.note_pre_mutation();
             let verify_signature = task
-                .repo
+                .binhost
                 .as_deref()
                 .and_then(|r| self.config.binrepo_verify_signature.get(r).copied())
                 .flatten();
@@ -635,6 +635,7 @@ impl MergeProvider for PortageMergeProvider {
                 "pkg_path": task.pkg_path,
                 "build_id": task.build_id,
                 "repo": task.repo,
+                "binhost": task.binhost,
                 "verify_signature": verify_signature,
                 "soft_blockers": soft_blockers,
                 "config_root": self.config.config_root,

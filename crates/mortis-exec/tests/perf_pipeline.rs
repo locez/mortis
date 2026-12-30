@@ -758,6 +758,7 @@ fn real_portage_multi_binpkg_differential_parity() {
             pkg_path: p_legacy.clone(),
             build_id: None,
             repo: Some("gentoo".into()),
+            binhost: None,
         };
         runtime
             .block_on(setup_provider.merge_binpkg(&legacy_task))

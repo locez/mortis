@@ -192,7 +192,8 @@ fn verify_binpkg_signature_skips_prepass_when_disabled_or_unsigned() {
         slot: "0".into(),
         pkg_path: pkg,
         build_id: None,
-        repo: Some("local".into()),
+        repo: Some("gentoo".into()),
+        binhost: Some("local".into()),
     };
 
     // 1. Optional (`IfPresent`) with unsigned archive skips verify_gpkg completely.
@@ -290,6 +291,7 @@ fn verify_binpkg_signature_fails_closed_on_ifpresent_without_verifier_and_over_6
             pkg_path: pkg.clone(),
             build_id: None,
             repo: None,
+            binhost: None,
         };
         let err = p_no_verifier.open_and_verify_binpkg(&task).unwrap_err();
         assert!(
@@ -311,6 +313,7 @@ fn verify_binpkg_signature_fails_closed_on_ifpresent_without_verifier_and_over_6
         pkg_path: big_pkg,
         build_id: None,
         repo: None,
+        binhost: None,
     };
     assert!(p_with_verifier.open_and_verify_binpkg(&big_task).is_err());
     assert!(
@@ -455,6 +458,7 @@ fn prepare_binpkg_returns_none_for_tbz2_and_needs_instprep() {
         pkg_path: dir.join("old-1.0.tbz2"),
         build_id: None,
         repo: None,
+        binhost: None,
     };
     assert!(
         rt.block_on(p_normal.prepare_binpkg(&tbz2_task))
@@ -471,6 +475,7 @@ fn prepare_binpkg_returns_none_for_tbz2_and_needs_instprep() {
         pkg_path: dir.join("new-1.0.gpkg.tar"),
         build_id: None,
         repo: None,
+        binhost: None,
     };
     assert!(
         rt.block_on(p_instprep.prepare_binpkg(&gpkg_task))
@@ -503,6 +508,7 @@ fn e2_01_effective_sig_flags_respect_env_over_package_env_and_features_reset() {
         pkg_path: PathBuf::from("/tmp/demo-1.0.gpkg.tar"),
         build_id: None,
         repo: Some("gentoo".into()),
+        binhost: None,
     };
     let (req_sig, ign_sig) = provider.effective_sig_flags(&task);
     assert!(
@@ -660,6 +666,7 @@ fn merge10_lz4_lzip_lzop_gpkg_delegates_to_portage_preserving_soft_blockers() {
             pkg_path,
             build_id: Some(1),
             repo: Some("gentoo".into()),
+            binhost: None,
         };
 
         // 1. `prepare_binpkg` returns Ok(None) cleanly (never errors on unsupported compression).
@@ -728,6 +735,7 @@ fn merge10_lz4_lzip_lzop_gpkg_delegates_to_portage_preserving_soft_blockers() {
         pkg_path: ok_pkg,
         build_id: Some(1),
         repo: Some("gentoo".into()),
+        binhost: None,
     };
     let ok_provider = NativeMergeProvider::new(
         cfg,

@@ -219,12 +219,20 @@ impl HostProbe for StaticProbe {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedBinpkg {
+    pub cpv: String,
+    pub pkg_path: PathBuf,
+    pub repo: Option<String>,
+    pub binhost: Option<String>,
+}
+
 #[derive(Default)]
 pub struct TraceState {
     pub log: Mutex<Vec<String>>,
     pub pretend_calls: Mutex<Vec<String>>,
     pub build_envs: Mutex<HashMap<String, BuildEnv>>,
-    pub binpkg_merged: Mutex<Vec<(String, PathBuf, Option<String>)>>,
+    pub binpkg_merged: Mutex<Vec<RecordedBinpkg>>,
     pub finalized: Mutex<Vec<Vec<MergedSummary>>>,
     pub finalized_deselect: Mutex<Vec<Vec<String>>>,
     pub events: Mutex<Vec<String>>,
@@ -533,11 +541,16 @@ impl MergeProvider for MockMerger {
             self.trace
                 .max_active_merges
                 .fetch_max(conc, Ordering::SeqCst);
-            self.trace.binpkg_merged.lock().unwrap().push((
-                task.cpv.clone(),
-                task.pkg_path.clone(),
-                task.repo.clone(),
-            ));
+            self.trace
+                .binpkg_merged
+                .lock()
+                .unwrap()
+                .push(RecordedBinpkg {
+                    cpv: task.cpv.clone(),
+                    pkg_path: task.pkg_path.clone(),
+                    repo: task.repo.clone(),
+                    binhost: task.binhost.clone(),
+                });
             self.trace.push(format!("merge_binpkg:{}", task.cpv));
             if let Some(&d) = self.merge_delays.get(&task.cpv) {
                 tokio::time::sleep(d).await;

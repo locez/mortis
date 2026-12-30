@@ -195,6 +195,7 @@ fn s05_single_fd_verification_defeats_pkgdir_toctou_swap_and_rejects_symlinks() 
         pkg_path: sym_pkg,
         build_id: None,
         repo: None,
+        binhost: None,
     };
     assert!(rt().block_on(prov_sym.prepare_binpkg(&sym_task)).is_err());
     assert!(rt().block_on(prov_sym.merge_binpkg(&sym_task)).is_err());
@@ -235,6 +236,7 @@ fn s05_single_fd_verification_defeats_pkgdir_toctou_swap_and_rejects_symlinks() 
             pkg_path: pkg_path.clone(),
             build_id: None,
             repo: None,
+            binhost: None,
         };
         rt().block_on(async {
             if use_prepare {
@@ -1109,6 +1111,7 @@ with open(sys.argv[1], "wb") as f:
         pkg_path: allowed_pkg,
         build_id: None,
         repo: None,
+        binhost: None,
     }))
     .expect("package.env -binpkg-request-signature must allow unsigned gpkg after setcpv()");
     assert!(env_strict.root.join("usr/share/m13/ok.txt").is_file());
@@ -1120,6 +1123,7 @@ with open(sys.argv[1], "wb") as f:
             pkg_path: denied_pkg,
             build_id: None,
             repo: None,
+            binhost: None,
         }))
         .is_err(),
         "unsigned gpkg without package.env override must still be rejected"
@@ -1276,6 +1280,7 @@ fn m14_non_echo_elog_system_delegates_and_delegated_merge_checks_infopath_after(
                 pkg_path,
                 build_id: None,
                 repo: None,
+                binhost: None,
             })
             .await
             .unwrap();
@@ -1386,6 +1391,7 @@ with tempfile.TemporaryDirectory() as td:
                 pkg_path: pkg_path.clone(),
                 build_id: None,
                 repo: None,
+                binhost: None,
             })
             .await
             .expect("native merge_binpkg with all EAPI 8 hooks under LC_ALL=C.UTF-8");
@@ -1414,6 +1420,7 @@ with tempfile.TemporaryDirectory() as td:
                 pkg_path,
                 build_id: None,
                 repo: None,
+                binhost: None,
             })
             .await
             .expect("portage merge_binpkg under LC_ALL=C.UTF-8");

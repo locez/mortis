@@ -45,7 +45,7 @@ use crate::jobserver::FifoJobserver;
 use crate::plan_dag::{CompiledWave, compile_wave};
 use crate::seam::{
     ActionFetcher, BuildRunner, ExecError, ExecEvent, ExecEventSink, FinalizeOutcome,
-    MergeProvider, MortisFetcher, WorldDeselect, WorldTargets,
+    MergeProvider, MortisFetcher, WorldDeselect, WorldTargets, full_slot,
 };
 
 use fetch_bridge::{resolve_fetch_manifest, spawn_fetch_unit};
@@ -522,10 +522,11 @@ impl Scheduler {
 
                     for idx in candidates {
                         let node = &wave.nodes[idx];
+                        let pkg_slot = full_slot(&node.action.slot, node.action.subslot.as_deref());
                         let pkg_tmpdir = portage_tmpdir_override(
                             &data.config,
                             &node.action.cpv,
-                            &node.action.slot,
+                            &pkg_slot,
                             node.action.repo.as_deref(),
                         )
                         .unwrap_or_else(|| svc.admission.config().portage_tmpdir.clone());
@@ -539,7 +540,7 @@ impl Scheduler {
                             .and_then(scan_ebuild_checkreqs_memory);
                         let hint = PackageHint {
                             cpv: node.action.cpv.clone(),
-                            slot: node.action.slot.clone(),
+                            slot: pkg_slot.clone(),
                             repo: node.action.repo.clone(),
                             checkreqs_memory_bytes: checkreqs,
                         };
@@ -556,13 +557,13 @@ impl Scheduler {
                                 let caps_pkg = existing_caps_for_pkg(
                                     &data.config,
                                     &node.action.cpv,
-                                    &node.action.slot,
+                                    &pkg_slot,
                                     node.action.repo.as_deref(),
                                 );
                                 let merged_sandbox = sandbox_write_for_pkg_os(
                                     &data.config,
                                     &node.action.cpv,
-                                    &node.action.slot,
+                                    &pkg_slot,
                                     node.action.repo.as_deref(),
                                     existing_sandbox.as_deref(),
                                 );

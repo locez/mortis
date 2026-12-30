@@ -172,9 +172,15 @@ pub fn build_gpkg(
         ("IUSE", ""),
         ("repository", "gentoo"),
     ] {
+        if extra_meta.iter().any(|&(ek, _)| ek == k) {
+            continue;
+        }
         meta_tar.file(&format!("metadata/{k}"), 0o644, format!("{v}\n").as_bytes());
     }
     for &(k, v) in extra_meta {
+        if v.is_empty() {
+            continue;
+        }
         meta_tar.file(&format!("metadata/{k}"), 0o644, v.as_bytes());
     }
     meta_tar.file(

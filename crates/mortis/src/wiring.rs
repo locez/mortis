@@ -626,6 +626,7 @@ mod tests {
                 pkg_path: PathBuf::from("/nonexistent/hello-1.0.gpkg.tar"),
                 build_id: None,
                 repo: None,
+                binhost: None,
             }))
             .unwrap_err()
             .to_string();

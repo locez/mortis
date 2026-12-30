@@ -706,6 +706,7 @@ fn native_merge_registers_pkgdir_binpkg_for_portage_pkgdir_index_trusted() {
         pkg_path: pkg_path.clone(),
         build_id: Some(1),
         repo: Some("gentoo".into()),
+        binhost: None,
     };
     let prepared = runtime
         .block_on(provider.prepare_binpkg(&task))

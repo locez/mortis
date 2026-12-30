@@ -295,11 +295,12 @@ fn bdepend_depend_and_binpkg_idepend_barriers_are_enforced() {
     let merged_bins = trace.binpkg_merged.lock().unwrap();
     assert_eq!(merged_bins.len(), 1);
     assert_eq!(
-        merged_bins[0].1,
+        merged_bins[0].pkg_path,
         dir.join("binpkgs/app-misc/binapp-1.0.gpkg.tar")
     );
-    // BinpkgMergeTask.repo must carry binhost ("local-unsigned"), not ebuild repo ("gentoo").
-    assert_eq!(merged_bins[0].2.as_deref(), Some("local-unsigned"));
+    // BinpkgMergeTask.repo must carry ebuild repo ("gentoo"), while binhost carries ("local-unsigned").
+    assert_eq!(merged_bins[0].repo.as_deref(), Some("gentoo"));
+    assert_eq!(merged_bins[0].binhost.as_deref(), Some("local-unsigned"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

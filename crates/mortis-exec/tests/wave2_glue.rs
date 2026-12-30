@@ -102,6 +102,7 @@ fn fs11_scheduler_wires_soft_blockers_and_slotmove_move_replacing_cpvs() {
             pkg_path: p.clone(),
             build_id: None,
             repo: None,
+            binhost: None,
         }))
         .unwrap();
     }
@@ -229,6 +230,7 @@ fn fs11_scheduler_wires_soft_blockers_and_slotmove_move_replacing_cpvs() {
         pkg_path: slot_v3,
         build_id: None,
         repo: None,
+        binhost: None,
     }))
     .unwrap();
     assert_eq!(fs::read(root.join("usr/bin/slotted")).unwrap(), b"v3");
@@ -297,6 +299,7 @@ fn vdb2_unmerge_backup_and_downgrade_backup_delegate_to_portage_daemon() {
         pkg_path: v1.clone(),
         build_id: None,
         repo: None,
+        binhost: None,
     };
     let task_v2 = BinpkgMergeTask {
         cpv: "app-misc/demo-2.0".into(),
@@ -304,6 +307,7 @@ fn vdb2_unmerge_backup_and_downgrade_backup_delegate_to_portage_daemon() {
         pkg_path: v2.clone(),
         build_id: None,
         repo: None,
+        binhost: None,
     };
     assert!(
         rt.block_on(prov_upgrade.prepare_binpkg(&task_v1))

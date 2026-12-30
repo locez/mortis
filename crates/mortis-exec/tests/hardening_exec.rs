@@ -74,14 +74,15 @@ fn binpkg_task(
     cpv: &str,
     pkg_path: PathBuf,
     build_id: Option<u64>,
-    repo: Option<&str>,
+    binhost: Option<&str>,
 ) -> BinpkgMergeTask {
     BinpkgMergeTask {
         cpv: cpv.to_owned(),
         slot: "0".into(),
         pkg_path,
         build_id,
-        repo: repo.map(str::to_owned),
+        repo: None,
+        binhost: binhost.map(str::to_owned),
     }
 }
 
@@ -353,6 +354,7 @@ fn vdb4_eprefix_preserved_libs_and_info_dirs_do_not_double_eprefix() {
         pkg_path: info_pkg,
         build_id: None,
         repo: None,
+        binhost: None,
     }))
     .unwrap();
 
@@ -440,6 +442,7 @@ fn vdb5_and_vdb10_pkgdir_index_consolidated_metadata_sha1_gz_cleanup_and_fail_cl
         pkg_path: pkg1.clone(),
         build_id: Some(2),
         repo: Some("gentoo".into()),
+        binhost: None,
     }))
     .unwrap();
 
@@ -494,6 +497,7 @@ fn vdb5_and_vdb10_pkgdir_index_consolidated_metadata_sha1_gz_cleanup_and_fail_cl
         pkg_path: pkg2.clone(),
         build_id: Some(1),
         repo: None,
+        binhost: None,
     }))
     .unwrap();
     assert_eq!(
@@ -518,6 +522,7 @@ fn vdb5_and_vdb10_pkgdir_index_consolidated_metadata_sha1_gz_cleanup_and_fail_cl
         pkg_path: pkg3,
         build_id: Some(1),
         repo: None,
+        binhost: None,
     }))
     .unwrap();
     assert_eq!(
@@ -609,6 +614,7 @@ fn vdb7_native_merge_flushes_env_update_and_ldconfig_mid_wave() {
         pkg_path: p_lib,
         build_id: None,
         repo: None,
+        binhost: None,
     }))
     .unwrap();
     assert!(
@@ -644,6 +650,7 @@ fn vdb7_native_merge_flushes_env_update_and_ldconfig_mid_wave() {
         pkg_path: p_envd,
         build_id: None,
         repo: None,
+        binhost: None,
     }))
     .unwrap();
     let mid_cmds: Vec<String> = fs::read_to_string(&daemon_log)

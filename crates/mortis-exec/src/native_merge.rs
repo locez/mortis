@@ -276,7 +276,7 @@ impl NativeMergeProvider {
     fn open_and_verify_binpkg(&self, task: &BinpkgMergeTask) -> Result<(File, bool), ExecError> {
         let (req_sig, ign_sig) = self.effective_sig_flags(task);
         let repo_policy = task
-            .repo
+            .binhost
             .as_deref()
             .and_then(|r| self.binrepo_verify_signature.get(r).copied())
             .flatten();
@@ -538,11 +538,15 @@ impl MergeProvider for NativeMergeProvider {
                 .clone()
                 .unwrap_or_else(|| build_dir.join("image"));
             let build_info_dir = build_dir.join("build-info");
+            let eff_slot = read_vdb_field(&build_info_dir, "SLOT")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| staged.slot.clone());
             let repo = read_vdb_field(&build_info_dir, "repository");
-            let cfg = self.merge_config_for(&staged.cpv, &staged.slot, repo.as_deref());
+            let cfg = self.merge_config_for(&staged.cpv, &eff_slot, repo.as_deref());
             let (soft_blockers, replacing_cpvs) =
-                self.merge_hints_for(&cfg, &staged.cpv, &staged.slot);
-            if should_delegate_backup_merge(&cfg, &staged.cpv, &staged.slot, &replacing_cpvs) {
+                self.merge_hints_for(&cfg, &staged.cpv, &eff_slot);
+            if should_delegate_backup_merge(&cfg, &staged.cpv, &eff_slot, &replacing_cpvs) {
                 self.wave_flags.mark_daemon_started();
                 let res = self.portage_daemon.merge_ebuild(staged).await;
                 if res.is_ok() {
@@ -552,7 +556,7 @@ impl MergeProvider for NativeMergeProvider {
             }
             let input = StagedMergeInput {
                 cpv: staged.cpv.clone(),
-                slot: staged.slot.clone(),
+                slot: eff_slot.clone(),
                 ebuild_path: Some(staged.ebuild_path.clone()),
                 build_dir: build_dir.clone(),
                 image_dir,
@@ -561,13 +565,12 @@ impl MergeProvider for NativeMergeProvider {
             };
             let cfg_for_flush = cfg.clone();
             let (eff_elog_system, eff_elog_classes) =
-                self.effective_elog_settings(&staged.cpv, &staged.slot, repo.as_deref());
+                self.effective_elog_settings(&staged.cpv, &eff_slot, repo.as_deref());
             let (keepwork, keeptemp) = self
                 .portage_config
                 .as_ref()
                 .map(|pcfg| {
-                    let feats =
-                        pcfg.resolve_pkg_features(&staged.cpv, &staged.slot, repo.as_deref());
+                    let feats = pcfg.resolve_pkg_features(&staged.cpv, &eff_slot, repo.as_deref());
                     (feats.contains("keepwork"), feats.contains("keeptemp"))
                 })
                 .unwrap_or((false, false));
@@ -575,7 +578,7 @@ impl MergeProvider for NativeMergeProvider {
             let elog_system_fallback = eff_elog_system.clone();
             let elog_classes_fallback = eff_elog_classes.clone();
             let wave_flags = Arc::clone(&self.wave_flags);
-            let (hook, env_flushed) = self.make_hook(staged.slot.clone());
+            let (hook, env_flushed) = self.make_hook(eff_slot.clone());
             let cpv = staged.cpv.clone();
             let cpv_for_elog = staged.cpv.clone();
             let build_dir_for_post = build_dir.clone();
@@ -619,7 +622,7 @@ impl MergeProvider for NativeMergeProvider {
                     .portage_daemon
                     .elog_process(
                         &staged.cpv,
-                        &staged.slot,
+                        &eff_slot,
                         repo.as_deref(),
                         &build_dir_for_post,
                         staged.log_path.as_deref(),

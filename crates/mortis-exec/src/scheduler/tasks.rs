@@ -24,7 +24,7 @@ use crate::plan_dag::{CompiledWave, ExecNode};
 use crate::runner_env::pkg_test_allowed;
 use crate::seam::{
     BinpkgMergeTask, BuildTask, ExecError, ExecEvent, ExecEventSink, MergeProvider, MergedSummary,
-    StagedBuild,
+    StagedBuild, full_slot,
 };
 
 use super::state::{ActionPhase, LoopEvent, MergeTaskResult, WaveState, emit};
@@ -109,7 +109,7 @@ pub(super) fn spawn_merge_or_unmerge(
         ActionKind::Ebuild => {
             let staged = state.staged[idx].clone().unwrap_or_else(|| StagedBuild {
                 cpv: node.action.cpv.clone(),
-                slot: node.action.slot.clone(),
+                slot: full_slot(&node.action.slot, node.action.subslot.as_deref()),
                 ebuild_path: node.action.ebuild_path.clone().unwrap_or_default(),
                 image_dir: None,
                 build_dir: None,
@@ -187,10 +187,15 @@ pub(super) fn binpkg_task_for(
     let node = &wave.nodes[idx];
     BinpkgMergeTask {
         cpv: node.action.cpv.clone(),
-        slot: node.action.slot.clone(),
+        slot: full_slot(&node.action.slot, node.action.subslot.as_deref()),
         pkg_path: state.binpkg_paths[idx].clone().unwrap_or_default(),
         build_id: node.action.build_id,
-        repo: node.binhost.clone().or_else(|| node.action.repo.clone()),
+        repo: node.action.repo.clone(),
+        binhost: node
+            .binhost
+            .clone()
+            .or_else(|| node.action.binhost.clone())
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -232,7 +237,7 @@ pub(super) fn build_task_for(node: &ExecNode, data: &SolverData, run_tests: bool
     let eff_run_tests = should_run_tests_for_action(&node.action, data, run_tests);
     BuildTask {
         cpv: node.action.cpv.clone(),
-        slot: node.action.slot.clone(),
+        slot: full_slot(&node.action.slot, node.action.subslot.as_deref()),
         ebuild_path: node.action.ebuild_path.clone().unwrap_or_default(),
         repo: node.action.repo.clone(),
         defined_phases: node.action.defined_phases.clone(),
@@ -253,9 +258,10 @@ pub(super) fn should_run_tests_for_action(
     data: &SolverData,
     run_tests: bool,
 ) -> bool {
+    let pkg_slot = full_slot(&action.slot, action.subslot.as_deref());
     let pkg_features =
         data.config
-            .resolve_pkg_features(&action.cpv, &action.slot, action.repo.as_deref());
+            .resolve_pkg_features(&action.cpv, &pkg_slot, action.repo.as_deref());
     let feat_test = if data.config.features.contains("test") && !pkg_features.contains("test") {
         false
     } else {
@@ -284,7 +290,7 @@ pub(super) fn should_run_tests_for_action(
         return pkg_test_allowed(
             &data.config,
             &action.cpv,
-            &action.slot,
+            &pkg_slot,
             action.repo.as_deref(),
             &meta.eapi,
             &meta.keywords,
@@ -405,7 +411,9 @@ fn is_world_candidate_set(target: &str) -> bool {
 
 fn matching_world_atom(action: &PlannedAction, targets: &[String]) -> Option<String> {
     let cpv: Cpv = action.cpv.parse().ok()?;
-    let slot = action.slot.parse::<Slot>().ok();
+    let slot = full_slot(&action.slot, action.subslot.as_deref())
+        .parse::<Slot>()
+        .ok();
     for target in targets {
         let trimmed = target.trim();
         if trimmed.is_empty() || trimmed.starts_with('@') || matches!(trimmed, "world" | "system") {
@@ -812,5 +820,26 @@ mod tests {
             masked: false,
         });
         assert!(build_task_for(&mk_node(cond_act), &data, false).is_live);
+    }
+
+    #[test]
+    fn env1_full_slot_and_world_atom_preserve_subslot() {
+        assert_eq!(full_slot("0", Some("3")), "0/3");
+        assert_eq!(full_slot("0", Some("0")), "0/0");
+        assert_eq!(full_slot("0", None), "0");
+        assert_eq!(full_slot("0", Some("")), "0");
+        assert_eq!(full_slot("0/3", Some("3")), "0/3");
+        assert_eq!(full_slot("0/3", None), "0/3");
+        assert_eq!(full_slot("", Some("3")), "");
+
+        let mut act3 = sample_action("cat/sub-1.0", "0", Some("gentoo"));
+        act3.subslot = Some("3".into());
+        let mut act4 = sample_action("cat/sub-2.0", "0", Some("gentoo"));
+        act4.subslot = Some("4".into());
+        assert_eq!(
+            matching_world_atom(&act3, &["cat/sub:0/3".into()]).as_deref(),
+            Some("cat/sub:0")
+        );
+        assert_eq!(matching_world_atom(&act4, &["cat/sub:0/3".into()]), None);
     }
 }

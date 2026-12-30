@@ -62,7 +62,8 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
             slot: "0".into(),
             pkg_path: dir.join("bin-1.0.gpkg.tar"),
             build_id: Some(1),
-            repo: Some("local-unsigned".into()),
+            repo: Some("gentoo".into()),
+            binhost: Some("local-unsigned".into()),
         }))
         .unwrap();
     let out2 = runtime
@@ -126,6 +127,8 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
         "expected 4 ops + quit + fin + quit: {lines:?}"
     );
     assert_eq!(lines[0]["cmd"], "merge-binpkg");
+    assert_eq!(lines[0]["repo"], "gentoo");
+    assert_eq!(lines[0]["binhost"], "local-unsigned");
     assert_eq!(lines[0]["verify_signature"], serde_json::Value::Bool(false));
     assert_eq!(lines[1]["cmd"], "merge-ebuild");
     assert_eq!(lines[2]["cmd"], "unmerge");
