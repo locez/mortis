@@ -9,22 +9,25 @@ applies — never `ebuild merge`/`qmerge`) and persistent lifecycle hook
 helper.
 
 Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
-`emerge` can inspect, resume, or take over at any time (see
-[docs/COMPATIBILITY.md](COMPATIBILITY.md) for user-facing compatibility
-guarantees, default options, and deliberate differences from `emerge`, and
-[docs/HOOKS.md](HOOKS.md) for the external lifecycle hooks and `config-writer`
-wire protocol).
+`emerge` can inspect, resume, or take over at any time. Companion references:
+[docs/SEMANTICS.md](SEMANTICS.md) (canonical resolver & execution rule tables,
+`RuleId`s, and Portage subsystem ownership map),
+[docs/COMPATIBILITY.md](COMPATIBILITY.md) (user-facing compatibility guarantees,
+default options, and §5 intentional rejections), [docs/HOOKS.md](HOOKS.md)
+(external lifecycle hooks and `config-writer` wire protocol), and
+[docs/DESIGN-V05.md](DESIGN-V05.md) (phased v0.5 anti-rot refactoring blueprint).
 
 ## 1. Crate DAG & Layer Boundaries
 
-Dependencies flow strictly downward (`L0 -> L1 -> L2 -> L3 -> L4`). Crates
-within the same layer never import each other (`mortis-fetch`,
-`mortis-solver`, and `mortis-merge` stay decoupled at L2).
+The workspace stays strictly at **9 crates** with dependencies flowing strictly
+downward (`L0 -> L1 -> L2 -> L3 -> L4`). Crates within the same layer never
+import each other (`mortis-fetch`, `mortis-solver`, and `mortis-merge` stay
+decoupled at L2).
 
 | Layer | Crate | Responsibility |
 | --- | --- | --- |
-| L0 | `mortis-kernel` | Domain-free Cordis primitives (`EffectPlan`, `Journal`, `Capabilities` + `Fiber` + `weave`). Zero external deps. |
-| L0 | `mortis-pms` | Pure-Rust PMS EAPI 0–8 grammar, AST, and version ordering (`Version`, `Cpv`, `Cpn`, `Slot`, `SlotDep`, `UseDep`, `DepAtom`, `PackagePattern`, `DepExpr`, `RequiredUseExpr`, `Keyword`, `IuseEntry`). Zero external deps. |
+| L0 | `mortis-kernel` | Domain-free Cordis primitives (`EffectPlan`, `Journal`, `Capabilities` + `Fiber` + `weave`; planned compile-time `DurableTx` typestate). Zero external deps. |
+| L0 | `mortis-pms` | Pure-Rust PMS EAPI 0–9 grammar, AST, and version ordering (`Version`, `Cpv`, `Cpn`, `Slot`, `SlotDep`, `UseDep`, `DepAtom`, `PackagePattern`, `DepExpr`, `RequiredUseExpr`, `Keyword`, `IuseEntry`). Zero external deps. |
 | L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest` (incl. exclude/include/live filter fields), `ResolvePlan`, `ConflictReport`, `ConfigChange`, `LicenseAlternative`, `DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport` (incl. additive `SyncDiffSummary`, `SyncUpgradableEntry`, `SyncRemovedInstalled`), and lifecycle hook envelopes (`HookEvent`, `HookOnError`, `PreResolveRequest`, `ConfigWriterRequest`, `PostWeaveRequest`, `PostPruneRequest`, `PostDeselectRequest`, `HookResponse`); `PlanSource` & `Resolver` seams. |
 | L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader with columnar binary snapshots and targeted diff/hydration (`cache::{mod,scan,snapshot,diff,hydrate}`), parallel & single-package VDB reader (`vdb::{mod,owners}`), VDB `CONTENTS` parser & parallel reverse-owner lookup (`contents`), `profiles/use*.desc` reader (`use_desc`), `USE_ORDER` & visibility evaluator (`use_eval`), `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
@@ -82,13 +85,19 @@ flowchart TD
 ## 2. Cordis Primitives & Seams
 
 `mortis-kernel` keeps orchestration modular, testable, and free of hidden
-global state using four primitives:
+global state using four primitives (currently covering pre-I/O spatial planning,
+ephemeral LIFO cleanup, and CLI DI wiring, while durable on-disk crash-safety
+is owned by `mortis-merge`'s two-phase VDB/preserved-libs transactions; a
+minimal compile-time `DurableTx` typestate in `mortis-kernel` is planned to
+enforce lock-order & hook invariants statically — see
+[docs/SEMANTICS.md](SEMANTICS.md#1-end-to-end-spatiotemporal-pipeline--transaction-boundary)
+and [docs/DESIGN-V05.md](DESIGN-V05.md)):
 
 | Primitive | Kernel API | Role in `mortis` |
 | --- | --- | --- |
-| Keyed typed effects | `Effect`, `EffectKey`, `EffectPlan::insert` | Canonical key-ordered planning shared verbatim by `--dry-run` and real execution. Identical effects absorb metadata (e.g. unioning distfile owners); conflicting content on the same key fails fast with `EffectCollision` before any I/O (used in `mortis-fetch`, `mortis-solver`'s `FetchPlanner`, and `mortis-exec`'s DAG planner). |
-| Revertible apply | `Journal::{record, commit, rollback}` | LIFO undo on failure: restores a set-aside destination file in `mortis-fetch` if no verified replacement lands, and cleans up the temporary Linux FIFO jobserver pipe in `mortis-exec` on drop or abort. |
-| Reactive coeffects | `Capabilities::{provide, inject, optional}`, `CapId`, `Fiber`, `weave` | Typed `TypeId` capability context wired by fibers in deterministic, input-order-independent provider-first order (rejecting missing required providers, duplicates, and cycles up front). Optional capabilities degrade cleanly when absent (`SignatureVerifier`, `EventSink`, `ExecEventSink`, `EmergeLog`, `ActionFetcher`, `WorldTargets`). |
+| Keyed typed effects | `Effect`, `EffectKey`, `EffectPlan::insert` | Canonical key-ordered pre-I/O deduplication and collision detection shared verbatim by `--dry-run` and real execution. Identical effects absorb metadata (e.g. unioning distfile owners); conflicting content on the same key fails fast with `EffectCollision` before any I/O (`mortis-fetch`, `mortis-solver`'s `FetchPlanner`, and `mortis-exec`'s `plan_dag`). |
+| Ephemeral revertible cleanup | `Journal::{record, commit, rollback}` | LIFO undo on failure for non-durable resources: restores a set-aside destination file in `mortis-fetch` if no verified replacement lands, unlinks temporary staging files in `mortis-merge`, and cleans up the temporary Linux FIFO jobserver pipe in `mortis-exec` on drop or abort. |
+| Reactive coeffects | `Capabilities::{provide, inject, optional}`, `CapId`, `Fiber`, `weave` | Typed `TypeId` capability context wired by fibers in `mortis/src/wiring.rs` in deterministic, input-order-independent provider-first order (rejecting missing required providers, duplicates, and cycles up front). Optional capabilities degrade cleanly when absent (`SignatureVerifier`, `EventSink`, `ExecEventSink`, `EmergeLog`, `ActionFetcher`, `WorldTargets`). |
 | Three-role seams | Boundary traits | `PlanSource` (`NativePlanSource` / Portage probe / JSON file), `Resolver` (`mortis-solver::Engine` / mock), `Transport` (`HttpTransport` / mock), `SignatureVerifier` (`PgpVerifier` / mock), `EventSink` & `ExecEventSink` (TTY / plain / NDJSON / silent), `BuildRunner` & `MergeProvider` (`NativeMergeProvider` / `PortageMergeProvider` / mocks), `LifecycleHook` (persistent `merge_helper.py` `run-phase` / `NoopLifecycleHook`), `HostProbe` (`/proc` + `statvfs` / mock). |
 
 ## 3. Portage 3.0.83 On-Disk Compatibility Contracts
@@ -169,7 +178,7 @@ All disk formats and lookup precedence rules mirror Portage 3.0.83:
   `<root>/var/cache/edb/binhost/<host>/<url_path_trimmed>/Packages` (falling
   back to `<location>/Packages`). Reads trusted public keys from GnuPG
   `pubring.kbx` (keybox blob type 2, stripping embedded GnuPG `Packet::Trust`
-  packets so signing subkeys are preserved by `pgp` 0.22) with legacy
+  packets so signing subkeys are preserved by `pgp`) with legacy
   `pubring.gpg` fallback. Verifies `gpkg-1` outer ustar/GNU/PAX containers via
   inline clearsigned `Manifest` + single-pass streaming per-member `.sig` and
   `MultiHasher` size+digest checks, returning typed `StoreError::Unsigned` when
@@ -197,16 +206,18 @@ All disk formats and lookup precedence rules mirror Portage 3.0.83:
 ## 4. PMS & `resolvo` SAT Solver Invariants (`mortis-solver`)
 
 Dependency resolution runs in two stages: **Stage A** (`resolvo` lazy CDCL
-solving) and **Stage B** (5-class DAG ordering & cycle breaking), enforcing
+solving) and **Stage B** (5-class DAG ordering & cycle breaking), governed by
+the canonical rule tables in [docs/SEMANTICS.md](SEMANTICS.md) and enforcing
 five PMS invariants unconditionally:
 
-1. **Fixed USE & upfront visibility / filter evaluation (`provider/candidates.rs`, `provider/exclude.rs`)**:
+1. **Fixed USE, upfront visibility filtering & deferred post-selection `REQUIRED_USE` (`provider/candidates.rs`, `provider/exclude.rs`, `provider/solve.rs`)**:
    USE flags are never free SAT variables. Effective USE per candidate is
    precomputed via exact PMS `USE_ORDER` (`package.env` applied before
    `package.use`, process `env` overriding both), dynamic `USE_EXPAND*`, and
-   normalized `IUSE_EFFECTIVE`. Candidates failing `REQUIRED_USE`,
-   `package.mask`/`unmask`, `ACCEPT_KEYWORDS` (`#`/`*`/`~` status),
-   `ACCEPT_LICENSE` (`@GROUP` expansion), `--binpkg-respect-use` (matching
+   normalized `IUSE_EFFECTIVE`. Candidates failing `package.mask`/`unmask`,
+   `ACCEPT_KEYWORDS` (`#`/`*`/`~` status), `ACCEPT_LICENSE` (`@GROUP`
+   expansion), `ACCEPT_PROPERTIES`/`ACCEPT_RESTRICT`, `CHOST`, metadata syntax
+   (including malformed `REQUIRED_USE`), `--binpkg-respect-use` (matching
    Portage `"auto"` semantics so mismatched GPKGs never pull unintended trees),
    or CLI package/binpkg filters (`provider/exclude.rs`: `FilterPattern` /
    `ResolveFilters`, handling `--exclude`, `--usepkg-{exclude,include}`,
@@ -215,7 +226,11 @@ five PMS invariants unconditionally:
    `ExclusionTag::{CliExclude, BinpkgExcluded}`) are recorded in
    `Candidates::excluded` with structured `ExclusionTag` so `resolvo::Conflict`
    translates directly into actionable `ConflictReport` trees (treating CLI
-   exclusions as unfixable under `--autounmask-write`).
+   exclusions as unfixable under `--autounmask-write`). By contrast, runtime
+   `REQUIRED_USE` satisfaction on source ebuilds is **deferred until after
+   package selection and `|| ( ... )` choices settle** (`provider/solve.rs` ->
+   `conflict/required_use.rs`), matching Portage so a failing `REQUIRED_USE`
+   never silently downgrades versions or distorts disjunction choices.
 2. **`NameId = (Cpn, Slot)` & multi-variant `SolvableId`**:
    Solvable names are keyed by `(cat/pkg, SLOT)` with `allow_multiple = false`,
    allowing multi-slot packages (`python:3.12` + `3.13`, `gcc:14` + `15`,
