@@ -126,10 +126,13 @@ def _write_binpkg_catalog(base_dir: Path, arch: str, chost: str, specs: list[dic
         cp = _cpv_to_cp(cpv)
         pf = cpv.split("/", 1)[1]
         bid = str(sp.get("BUILD_ID", 1))
-        rel = Path(cp) / f"{pf}-{bid}.gpkg.tar"
+        ext = sp.get("EXT", ".gpkg.tar")
+        rel = Path(cp) / f"{pf}-{bid}{ext}"
         dest = base_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        payload = f"synthetic-gpkg:{cpv}:{bid}\n".encode()
+        payload = sp.get("PAYLOAD")
+        if payload is None:
+            payload = f"synthetic-gpkg:{cpv}:{bid}\n".encode()
         dest.write_bytes(payload)
         st = dest.stat()
         d = {
@@ -151,11 +154,11 @@ def _write_binpkg_catalog(base_dir: Path, arch: str, chost: str, specs: list[dic
             "PDEPEND": sp.get("PDEPEND", ""),
             "IDEPEND": sp.get("IDEPEND", ""),
             "PROPERTIES": sp.get("PROPERTIES", ""),
-            "PATH": rel.as_posix(),
+            "PATH": "" if sp.get("OMIT_PATH") else rel.as_posix(),
             "SIZE": str(st.st_size),
             "MD5": hashlib.md5(payload).hexdigest(),
             "SHA1": hashlib.sha1(payload).hexdigest(),
-            "MTIME": str(int(st.st_mtime)),
+            "MTIME": str(sp.get("MTIME", int(st.st_mtime))),
         }
         blocks.append("\n".join(f"{k}: {v}" for k, v in d.items() if v != "" or k in ("USE", "IUSE")))
     (base_dir / "Packages").write_text(
@@ -865,6 +868,8 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str
             lambda: _run_bdeps_auto_m98(mortis_bin, base, arch, chost, clean_env, nonroot),
             # Atom-scoped _equiv_ebuild_visible, AnyOf same-CPN slot upgrades, & binpkg --with-bdeps=y (M99a–c).
             lambda: _run_binpkg_bdeps_and_anyof_m99(mortis_bin, base, arch, chost, clean_env, nonroot),
+            # Wave 1 SAT parity regressions: H1/M19, H3, H4, H6, M3, M6 (M100a–f).
+            lambda: _run_wave1_sat_parity_m100(mortis_bin, base, arch, chost, clean_env, nonroot),
         ]
         for res in run_parallel_buffered(sub_tasks, jobs):
             failures.extend(res)
@@ -1932,6 +1937,10 @@ def _run_exact_sat_case(
     failures: list[str],
     *,
     want_cpvs: set[str] | None,
+    want_kinds: dict[str, str] | None = None,
+    want_enabled: dict[str, set[str]] | None = None,
+    want_disabled: dict[str, set[str]] | None = None,
+    check_warn_substr: str | None = None,
 ):
     em_env = {**base_clean, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(eprefix)}
     e_cmd = ["emerge", "-pv", "--color=n", "--ignore-default-opts", *flags]
@@ -1943,12 +1952,7 @@ def _run_exact_sat_case(
     pm = run_cmd(m_cmd, env=em_env)
     t_m = time.monotonic() - t1
     if want_cpvs is None:
-        m_unsat = pm.returncode == 1
-        if m_unsat:
-            try:
-                m_unsat = json.loads(pm.stdout).get("status") == "unsat"
-            except Exception:
-                m_unsat = False
+        m_unsat = pm.returncode == 1 and verify_mortis_unsat_json(name, pm) is None
         if pe.returncode == 0 or not m_unsat:
             msg = (
                 f"[{name}] expected UNSAT: emerge={pe.returncode} mortis={pm.returncode} "
@@ -1975,6 +1979,23 @@ def _run_exact_sat_case(
         diffs.append(f"emerge={sorted(e_map)} want={sorted(want_cpvs)}")
     if set(m_map) != want_cpvs:
         diffs.append(f"mortis={sorted(m_map)} want={sorted(want_cpvs)}")
+    for cpv, kind in (want_kinds or {}).items():
+        if m_map.get(cpv, {}).get("kind") != kind:
+            diffs.append(f"{cpv} kind={m_map.get(cpv, {}).get('kind')} want={kind}")
+    for cpv, en in (want_enabled or {}).items():
+        if m_map.get(cpv, {}).get("enabled") != en:
+            diffs.append(f"{cpv} enabled={sorted(m_map.get(cpv, {}).get('enabled', ()))} want={sorted(en)}")
+    for cpv, dis in (want_disabled or {}).items():
+        if m_map.get(cpv, {}).get("disabled") != dis:
+            diffs.append(f"{cpv} disabled={sorted(m_map.get(cpv, {}).get('disabled', ()))} want={sorted(dis)}")
+    if check_warn_substr:
+        e_all = pe.stdout + pe.stderr
+        m_doc = json.loads(pm.stdout)
+        m_warns = "\n".join(str(w) for w in m_doc.get("warnings", [])) + "\n" + pm.stderr
+        if check_warn_substr not in e_all:
+            diffs.append(f"emerge missing warning {check_warn_substr!r}")
+        if check_warn_substr not in m_warns:
+            diffs.append(f"mortis missing warning {check_warn_substr!r}")
     if diffs:
         msg = f"[{name}] {'; '.join(diffs)}"
         print(f"  [FAIL] {msg}")
@@ -2268,5 +2289,301 @@ def _run_binpkg_bdeps_and_anyof_m99(
         ep99c, ["-uDNk", "--binpkg-changed-deps=n", "--dynamic-deps=n", "@world"],
         want_cpvs={"app-misc/bin-cons-2.0"},
     )
+
+    return failures
+
+
+def _run_wave1_sat_parity_m100(
+    mortis_bin: Path,
+    base: Path,
+    arch: str,
+    chost: str,
+    clean_env: dict,
+    nonroot: dict,
+) -> list[str]:
+    """Wave 1 Portage 3.0.83 parity regressions (H1/M19, H3, H4, H6, M3, M6)."""
+    print("=== Tier 3e-5: Wave 1 SAT/Binpkg/VDB Parity Regressions (M100a–f) ===")
+    sbase = base / "sat_m100"
+    shutil.rmtree(sbase, ignore_errors=True)
+    failures: list[str] = []
+    base_clean = {k: v for k, v in clean_env.items() if k != "EMERGE_DEFAULT_OPTS"}
+
+    def _run_m100_sat(name: str, eprefix: Path, flags: list[str], **kw):
+        _run_exact_sat_case(mortis_bin, name, eprefix, flags, base_clean, nonroot, failures, **kw)
+
+    # --- M100a (H1 + M19): Unsigned remote Packages index under default verify-signature = true ---
+    # Default /usr/share/portage/config/binrepos.conf sets `[DEFAULT] verify-signature = true`.
+    # Both Portage and mortis must load `.gpkg.tar` entries from an unsigned remote `Packages`
+    # index while rejecting `.tbz2` (XPAK) and PATH-less legacy entries under `gpkg_only`.
+    h1_bh_dir = sbase / "m100a_binhost"
+    h1_bh_dir.mkdir(parents=True, exist_ok=True)
+    _write_binpkg_catalog(
+        h1_bh_dir,
+        arch,
+        chost,
+        [
+            {"CPV": "app-misc/h1-gpkg-1.0", "REPO": "safety", "KEYWORDS": arch, "EXT": ".gpkg.tar"},
+            {"CPV": "app-misc/h1-xpak-1.0", "REPO": "safety", "KEYWORDS": arch, "EXT": ".tbz2"},
+            {"CPV": "app-misc/h1-nopath-1.0", "REPO": "safety", "KEYWORDS": arch, "EXT": ".tbz2", "OMIT_PATH": True},
+        ],
+    )
+
+    # --- M100d (H6) & M100e (M3) shared remote binhost ---
+    h6_bh_dir = sbase / "m100de_binhost"
+    h6_bh_dir.mkdir(parents=True, exist_ok=True)
+    _write_binpkg_catalog(
+        h6_bh_dir,
+        arch,
+        chost,
+        [
+            # H6: same (CPV, BUILD_ID=1) as local PKGDIR, but different BUILD_TIME, SIZE, MTIME, and USE
+            {
+                "CPV": "app-misc/shadow-bin-1.0",
+                "BUILD_ID": 1,
+                "BUILD_TIME": 1700000200,
+                "MTIME": 1700000200,
+                "REPO": "safety",
+                "KEYWORDS": arch,
+                "IUSE": "+feat",
+                "USE": "feat",
+                "PAYLOAD": b"remote-binpkg-distinct-size-and-payload-for-h6\n",
+            },
+            # M3 remote: older BUILD_ID=1 matches USE="feat"; newer BUILD_ID=2 has USE=""
+            {
+                "CPV": "app-misc/rank-rbin-1.0",
+                "BUILD_ID": 1,
+                "BUILD_TIME": 1700000100,
+                "REPO": "safety",
+                "KEYWORDS": arch,
+                "IUSE": "feat",
+                "USE": "feat",
+            },
+            {
+                "CPV": "app-misc/rank-rbin-1.0",
+                "BUILD_ID": 2,
+                "BUILD_TIME": 1700000500,
+                "REPO": "safety",
+                "KEYWORDS": arch,
+                "IUSE": "feat",
+                "USE": "",
+            },
+        ],
+    )
+
+    class _DispatchHandler(http.server.SimpleHTTPRequestHandler):
+        def translate_path(self, path):
+            clean = path.split("?", 1)[0].split("#", 1)[0]
+            if clean.startswith("/h1/"):
+                rel = clean[len("/h1/"):].lstrip("/")
+                return str(h1_bh_dir / rel)
+            if clean.startswith("/h6/"):
+                rel = clean[len("/h6/"):].lstrip("/")
+                return str(h6_bh_dir / rel)
+            return str(sbase / "__nonexistent__")
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DispatchHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        # M100a fixture (NOTE: NO -binpkg-request-signature, NO binpkg-ignore-signature, NO verify-signature = false!)
+        ep100a, repo100a, pkg100a = _init_safety_root(sbase / "m100a", arch, chost)
+        (ep100a / "etc/portage/make.conf").write_text(
+            f'PORTAGE_TMPDIR="{ep100a}/var/tmp"\n'
+            f'PKGDIR="{pkg100a}"\n'
+            f'DISTDIR="{ep100a}/distfiles"\n'
+            f'ACCEPT_KEYWORDS="{arch}"\n'
+            'ACCEPT_LICENSE="*"\n'
+            'FEATURES="-sandbox -usersandbox -userpriv -fakeroot -ipc-sandbox -network-sandbox '
+            '-pid-sandbox -mount-sandbox -news"\n'
+        )
+        (ep100a / "etc/portage/binrepos.conf").mkdir(parents=True, exist_ok=True)
+        (ep100a / "etc/portage/binrepos.conf/test.conf").write_text(
+            f"[test-h1]\npriority = 10\nsync-uri = http://127.0.0.1:{port}/h1/\n"
+        )
+        (ep100a / "var/cache/edb/binhost/127.0.0.1").mkdir(parents=True, exist_ok=True)
+        for pf in ("h1-gpkg-1.0", "h1-xpak-1.0", "h1-nopath-1.0"):
+            _write_ebuild_and_cache(repo100a, "app-misc", pf)
+
+        _run_m100_sat(
+            "M100a1-h1-unsigned-index-default-verify-sig-gpkg-vs-xpak-g",
+            ep100a, ["-1g", "--dynamic-deps=n", "app-misc/h1-gpkg", "app-misc/h1-xpak", "app-misc/h1-nopath"],
+            want_cpvs={"app-misc/h1-gpkg-1.0", "app-misc/h1-xpak-1.0", "app-misc/h1-nopath-1.0"},
+            want_kinds={
+                "app-misc/h1-gpkg-1.0": "binary",
+                "app-misc/h1-xpak-1.0": "ebuild",
+                "app-misc/h1-nopath-1.0": "ebuild",
+            },
+        )
+        _run_m100_sat(
+            "M100a2-h1-unsigned-index-default-verify-sig-gpkg-G",
+            ep100a, ["-1G", "--dynamic-deps=n", "app-misc/h1-gpkg"],
+            want_cpvs={"app-misc/h1-gpkg-1.0"},
+            want_kinds={"app-misc/h1-gpkg-1.0": "binary"},
+        )
+        _run_m100_sat(
+            "M100a3-h1-unsigned-index-xpak-rejected-G-unsat",
+            ep100a, ["-1G", "--dynamic-deps=n", "app-misc/h1-xpak"],
+            want_cpvs=None,
+        )
+        _run_m100_sat(
+            "M100a4-m19-pathless-xpak-rejected-G-unsat",
+            ep100a, ["-1G", "--dynamic-deps=n", "app-misc/h1-nopath"],
+            want_cpvs=None,
+        )
+
+        # --- M100b (H3): Default --rebuild-if-new-slot=y rebuilding := consumer onto new main slot ---
+        ep100b, repo100b, _ = _init_safety_root(sbase / "m100b", arch, chost)
+        _write_ebuild_and_cache(repo100b, "dev-libs", "ns-lib-1.0", slot="1/1")
+        _write_ebuild_and_cache(repo100b, "dev-libs", "ns-lib-2.0", slot="2/2")
+        _write_ebuild_and_cache(repo100b, "app-misc", "ns-consumer-1.0", rdepend="dev-libs/ns-lib:=")
+        _write_ebuild_and_cache(repo100b, "app-misc", "ns-capped-1.0", rdepend="<dev-libs/ns-lib-2:=")
+        write_synthetic_vdb(ep100b, "dev-libs", "ns-lib-1.0", slot="1/1", repo="safety", counter=1, with_bin=False)
+        write_synthetic_vdb(
+            ep100b, "app-misc", "ns-consumer-1.0",
+            rdepend="dev-libs/ns-lib:1/1=", repo="safety", counter=2, with_bin=False,
+        )
+        write_synthetic_vdb(
+            ep100b, "app-misc", "ns-capped-1.0",
+            rdepend="dev-libs/ns-lib:1/1=", repo="safety", counter=3, with_bin=False,
+        )
+        (ep100b / "var/lib/portage/world").write_text("app-misc/ns-consumer\n")
+        _run_m100_sat(
+            "M100b1-h3-default-rebuild-if-new-slot-rebuilds-consumer",
+            ep100b, ["-uDN", "@world"],
+            want_cpvs={"dev-libs/ns-lib-2.0", "app-misc/ns-consumer-1.0"},
+        )
+        (ep100b / "var/lib/portage/world").write_text("app-misc/ns-capped\n")
+        _run_m100_sat(
+            "M100b2-h3-capped-slot-operator-stays-on-old-slot",
+            ep100b, ["-uDN", "@world"],
+            want_cpvs=set(),
+        )
+
+        # --- M100c (H4): Stale/missing atom in /var/lib/portage/world warns & continues ---
+        ep100c, repo100c, _ = _init_safety_root(sbase / "m100c", arch, chost)
+        _write_ebuild_and_cache(repo100c, "app-misc", "live-world-pkg-1.0")
+        _write_ebuild_and_cache(repo100c, "app-misc", "live-world-pkg-2.0")
+        write_synthetic_vdb(ep100c, "app-misc", "live-world-pkg-1.0", repo="safety", counter=1, with_bin=False)
+        (ep100c / "var/lib/portage/world").write_text("app-misc/vanished-world-atom\napp-misc/live-world-pkg\n")
+        _run_m100_sat(
+            "M100c-h4-stale-world-atom-warns-and-continues",
+            ep100c, ["-uDN", "@world"],
+            want_cpvs={"app-misc/live-world-pkg-2.0"},
+            check_warn_substr="app-misc/vanished-world-atom",
+        )
+
+        # --- M100d (H6) & M100e (M3): 5-tuple binpkg shadowing & -K/-G BUILD_TIME ranking ---
+        ep100de, repo100de, pkg100de = _init_safety_root(
+            sbase / "m100de",
+            arch,
+            chost,
+            extra_make=f'PORTAGE_BINHOST="http://127.0.0.1:{port}/h6/"\nUSE="feat"\n',
+        )
+        (ep100de / "var/cache/edb/binhost/127.0.0.1").mkdir(parents=True, exist_ok=True)
+        _write_ebuild_and_cache(repo100de, "app-misc", "shadow-bin-1.0", iuse="+feat")
+        _write_ebuild_and_cache(repo100de, "app-misc", "rank-lbin-1.0", iuse="feat")
+        _write_ebuild_and_cache(repo100de, "app-misc", "rank-rbin-1.0", iuse="feat")
+        _write_binpkg_catalog(
+            pkg100de,
+            arch,
+            chost,
+            [
+                # H6 local: same (CPV, BUILD_ID=1) as remote, but older BUILD_TIME, shorter SIZE, USE=""
+                {
+                    "CPV": "app-misc/shadow-bin-1.0",
+                    "BUILD_ID": 1,
+                    "BUILD_TIME": 1700000100,
+                    "MTIME": 1700000100,
+                    "REPO": "safety",
+                    "KEYWORDS": arch,
+                    "IUSE": "+feat",
+                    "USE": "",
+                    "PAYLOAD": b"local-short\n",
+                },
+                # M3 local: older BUILD_ID=1 matches USE="feat"; newer BUILD_ID=2 has USE=""
+                {
+                    "CPV": "app-misc/rank-lbin-1.0",
+                    "BUILD_ID": 1,
+                    "BUILD_TIME": 1700000100,
+                    "REPO": "safety",
+                    "KEYWORDS": arch,
+                    "IUSE": "feat",
+                    "USE": "feat",
+                },
+                {
+                    "CPV": "app-misc/rank-lbin-1.0",
+                    "BUILD_ID": 2,
+                    "BUILD_TIME": 1700000500,
+                    "REPO": "safety",
+                    "KEYWORDS": arch,
+                    "IUSE": "feat",
+                    "USE": "",
+                },
+            ],
+        )
+        _run_m100_sat(
+            "M100d1-h6-local-same-buildid-diff-tuple-uses-remote-g",
+            ep100de, ["-1g", "--binpkg-respect-use=y", "--dynamic-deps=n", "app-misc/shadow-bin"],
+            want_cpvs={"app-misc/shadow-bin-1.0"},
+            want_kinds={"app-misc/shadow-bin-1.0": "binary"},
+            want_enabled={"app-misc/shadow-bin-1.0": {"feat"}},
+        )
+        _run_m100_sat(
+            "M100d2-h6-local-same-buildid-diff-tuple-uses-remote-G",
+            ep100de, ["-1G", "--binpkg-respect-use=y", "--dynamic-deps=n", "app-misc/shadow-bin"],
+            want_cpvs={"app-misc/shadow-bin-1.0"},
+            want_kinds={"app-misc/shadow-bin-1.0": "binary"},
+            want_enabled={"app-misc/shadow-bin-1.0": {"feat"}},
+        )
+        _run_m100_sat(
+            "M100e1-m3-usepkgonly-K-newer-build-time-beats-use-match",
+            ep100de, ["-1K", "--dynamic-deps=n", "app-misc/rank-lbin"],
+            want_cpvs={"app-misc/rank-lbin-1.0"},
+            want_kinds={"app-misc/rank-lbin-1.0": "binary"},
+            want_enabled={"app-misc/rank-lbin-1.0": set()},
+            want_disabled={"app-misc/rank-lbin-1.0": {"feat"}},
+        )
+        _run_m100_sat(
+            "M100e2-m3-getbinpkgonly-G-newer-build-time-beats-use-match",
+            ep100de, ["-1G", "--dynamic-deps=n", "app-misc/rank-rbin"],
+            want_cpvs={"app-misc/rank-rbin-1.0"},
+            want_kinds={"app-misc/rank-rbin-1.0": "binary"},
+            want_enabled={"app-misc/rank-rbin-1.0": set()},
+            want_disabled={"app-misc/rank-rbin-1.0": {"feat"}},
+        )
+
+        # --- M100f (M6): --dynamic-deps=y overlaying KEYWORDS from live ebuild ---
+        ep100f, repo100f, _ = _init_safety_root(sbase / "m100f", arch, chost)
+        _write_ebuild_and_cache(repo100f, "dev-libs", "kw-dyn-1.0", slot="1", keywords=arch)
+        _write_ebuild_and_cache(repo100f, "dev-libs", "kw-dyn-2.0", slot="2", keywords=f"~{arch}")
+        _write_ebuild_and_cache(repo100f, "app-misc", "kw-user-1.0", rdepend="|| ( dev-libs/kw-dyn:2 dev-libs/kw-dyn:1 )")
+        write_synthetic_vdb(ep100f, "dev-libs", "kw-dyn-1.0", slot="1", repo="safety", counter=1, with_bin=False)
+        write_synthetic_vdb(ep100f, "dev-libs", "kw-dyn-2.0", slot="2", repo="safety", counter=2, with_bin=False)
+        write_synthetic_vdb(
+            ep100f, "app-misc", "kw-user-1.0",
+            rdepend="|| ( dev-libs/kw-dyn:2 dev-libs/kw-dyn:1 )", repo="safety", counter=3, with_bin=False,
+        )
+        (ep100f / "var/lib/portage/world").write_text("app-misc/kw-user\n")
+        failures.extend(
+            _compare_depclean_case(
+                "M100f1-m6-dynamic-deps-y-overlays-live-keywords-depclean",
+                ep100f, mortis_bin, ["--dynamic-deps=y"], base_clean, nonroot,
+                expected_remove={"dev-libs/kw-dyn-2.0"},
+            )
+        )
+        failures.extend(
+            _compare_depclean_case(
+                "M100f2-m6-dynamic-deps-n-keeps-vdb-keywords-depclean",
+                ep100f, mortis_bin, ["--dynamic-deps=n"], base_clean, nonroot,
+                expected_remove={"dev-libs/kw-dyn-1.0"},
+            )
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
     return failures

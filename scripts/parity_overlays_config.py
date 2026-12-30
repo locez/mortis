@@ -4,19 +4,23 @@
 Differential parity suite comparing `mortis` against real host Portage 3.0.83
 (`emerge -pv` / `emerge -pc`) inside isolated disposable `PORTAGE_OVERRIDE_EPREFIX`
 roots across:
-- O01–O05: Multi-repo & overlay stacking (repo-scoped `package.mask`/`unmask` & `-atom`,
+- O01–O07: Multi-repo & overlay stacking (repo-scoped `package.mask`/`unmask` & `-atom`,
            `<repo>/profiles/make.defaults`, omitted vs empty vs 2-hop `masters`,
            `eclass-overrides`, stale/partial `metadata/md5-cache` + edited/added/deleted
            `.ebuild`/`.eclass` + `/var/cache/edb/dep` fallback + `--repo-override`,
            `repos.conf` `%(EPREFIX)s` interpolation, `layout.conf` `repo-name`, `aliases`,
-           same-CPV priority shadowing).
-- C01–C08: Rich `/etc/portage` layering (`ordered_by_atom_specificity` & `*/*`-last across
+           same-CPV priority shadowing, overlay priority overriding installed-repo affinity
+           on `-u` (`O06`), `profiles/categories` + `/etc/portage/categories` incl. `-cat` (`O07`)).
+- C01–C15: Rich `/etc/portage` layering (`ordered_by_atom_specificity` & `*/*`-last across
            `package.{use,accept_keywords,license,env}`, dotfiles/`*~` ignored, user
            `package.mask` `-atom`, `/etc/portage/profile/package.unmask`,
            `PROFILE_ONLY_VARIABLES`, arbitrary process-env `USE_EXPAND` (`INPUT_DEVICES`,
            `LLVM_TARGETS`), env `ACCEPT_KEYWORDS="-~arch"`, `<profile>/package.keywords`,
            legacy `/etc/portage/package.keywords`, `/etc/portage/license_groups`,
-           `profile-formats = profile-license`, `/etc/portage/env/*` pre-env scope).
+           `profile-formats = profile-license`, `/etc/portage/env/*` pre-env scope,
+           child/user `profiles/packages` & `package.provided` `-*` resets (`C13`),
+           `repos.conf` `usepkg-exclude` CLI override & `usepkg-include` global whitelist (`C14`),
+           in-memory `profiles/updates` rewrite on `/etc/portage/package.{use,mask}` (`C15`)).
 - S01–S07: Package sets & `world_sets` (`/etc/portage/sets/*`, `sets.conf` `StaticFileSet`/
            `VariableSet`/`OwnerSet`, `world_sets`, `@preserved-rebuild`, `@live-rebuild`,
            `@golang-rebuild`, `@rust-rebuild`, `@module-rebuild`).
@@ -45,6 +49,7 @@ from parity_extra import (
 from parity_matrix import (
     _host_arch,
     _mirror_portage_share,
+    _write_binpkg_catalog,
     _write_ebuild_and_cache,
 )
 
@@ -1081,6 +1086,286 @@ def _run_autounmask_overlay_interop(mortis_bin: Path, base: Path, arch: str, cho
     return compare_sat_case("A01-overlay-autounmask-to-emerge", e_cmd, m_res_cmd, emerge_env=em_env, mortis_env=em_env, check_repo=True)
 
 
+# ---------------------------------------------------------------------------
+# Section 5: Wave 1 Overlays, Categories, Profile Resets, Repo Filters & Updates
+# (O06–O07, C13–C15: H2, H8, H12, M4, Cross-cutting #1)
+# ---------------------------------------------------------------------------
+
+
+def _run_wave1_overlays_config_cases(
+    mortis_bin: Path, base: Path, arch: str, chost: str, clean_env: dict, nonroot: dict
+) -> list[str]:
+    print("=== Tier 3f-6: Wave 1 Overlays/Categories/Profile-Reset/M4/Updates Parity (O06–O07, C13–C15) ===")
+    failures: list[str] = []
+    sub = base / "wave1_ov_cfg"
+    shutil.rmtree(sub, ignore_errors=True)
+
+    # --- O06 (H2): Overlay higher priority overrides installed-repo affinity on -u ---
+    sub_h2 = sub / "h2_prio"
+    main_h2 = sub_h2 / "main"
+    ov_h2 = sub_h2 / "ov"
+    _init_repo_dir(main_h2, "h2-main", masters="")
+    prof_h2 = main_h2 / "profiles/default"
+    prof_h2.mkdir(parents=True, exist_ok=True)
+    (prof_h2 / "eapi").write_text("8\n")
+    (prof_h2 / "make.defaults").write_text(f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\nUSE=""\n')
+    _write_ebuild_and_cache(main_h2, "app-misc", "prio-up-1.0", keywords=arch)
+    _write_ebuild_and_cache(main_h2, "app-misc", "prio-up-2.0", keywords=arch)
+
+    _init_repo_dir(ov_h2, "h2-ov", masters="h2-main")
+    _write_ebuild_and_cache(ov_h2, "app-misc", "prio-up-2.0", keywords=arch)
+
+    ep_h2 = sub_h2 / "eprefix"
+    repos_h2 = (
+        "[DEFAULT]\nmain-repo = h2-main\n\n"
+        f"[h2-main]\nlocation = {main_h2}\n\n"
+        f"[h2-ov]\nlocation = {ov_h2}\npriority = 50\n"
+    )
+    _init_eprefix(ep_h2, repos_h2, prof_h2, arch, chost)
+    write_synthetic_vdb(ep_h2, "app-misc", "prio-up-1.0", repo="h2-main", counter=1, with_bin=False)
+    (ep_h2 / "var/lib/portage/world").write_text("app-misc/prio-up\n")
+    for name, flags in (
+        ("O06a-h2-overlay-priority-overrides-installed-repo-u1", ["-u1", "--dynamic-deps=n", "app-misc/prio-up"]),
+        ("O06b-h2-overlay-priority-overrides-installed-repo-world", ["-uDN", "--dynamic-deps=n", "@world"]),
+    ):
+        failures.extend(_sat_pair(mortis_bin, ep_h2, name, flags, clean_env=clean_env, nonroot=nonroot))
+    pm_h2 = run_cmd(
+        [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", "-u1", "--dynamic-deps=n", "app-misc/prio-up"],
+        env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep_h2)},
+    )
+    m_h2 = parse_mortis_resolve(pm_h2.stdout) if pm_h2.returncode == 0 else {}
+    if m_h2.get("app-misc/prio-up-2.0", {}).get("repo") != "h2-ov":
+        msg = f"[O06-nonvacuous] expected app-misc/prio-up-2.0::h2-ov, got {m_h2!r}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+
+    # --- O07 (H8): profiles/categories + /etc/portage/categories (including -cat exclusion) ---
+    sub_h8 = sub / "h8_cats"
+    repo_h8 = sub_h8 / "repo"
+    _init_repo_dir(repo_h8, "h8-repo", masters="", categories="app-misc\nx-excluded\n")
+    prof_h8 = repo_h8 / "profiles/default"
+    prof_h8.mkdir(parents=True, exist_ok=True)
+    (prof_h8 / "eapi").write_text("8\n")
+    (prof_h8 / "make.defaults").write_text(f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\nUSE=""\n')
+    _write_ebuild_and_cache(repo_h8, "app-misc", "cat-ok-1.0", keywords=arch)
+    _write_ebuild_and_cache(repo_h8, "x-unlisted", "cat-hide-1.0", keywords=arch)
+    _write_ebuild_and_cache(repo_h8, "x-user-added", "cat-add-1.0", keywords=arch)
+    _write_ebuild_and_cache(repo_h8, "x-excluded", "cat-drop-1.0", keywords=arch)
+
+    ep_h8 = sub_h8 / "eprefix"
+    repos_h8 = f"[DEFAULT]\nmain-repo = h8-repo\n\n[h8-repo]\nlocation = {repo_h8}\n"
+    _init_eprefix(ep_h8, repos_h8, prof_h8, arch, chost)
+    (ep_h8 / "etc/portage/categories").write_text("x-user-added\n-x-excluded\n")
+    for name, flags in (
+        ("O07a-h8-profiles-categories-listed-visible", ["-1", "--dynamic-deps=n", "app-misc/cat-ok"]),
+        ("O07b-h8-unlisted-category-hidden", ["-1", "--dynamic-deps=n", "x-unlisted/cat-hide"]),
+        ("O07c-h8-etc-portage-categories-adds-category", ["-1", "--dynamic-deps=n", "x-user-added/cat-add"]),
+        ("O07d-h8-etc-portage-categories-minus-excludes", ["-1", "--dynamic-deps=n", "x-excluded/cat-drop"]),
+    ):
+        failures.extend(_sat_pair(mortis_bin, ep_h8, name, flags, clean_env=clean_env, nonroot=nonroot))
+
+    # --- C13 (H12): Bare -* reset in child & user profiles/packages and package.provided ---
+    sub_h12 = sub / "h12_reset"
+    repo_h12 = sub_h12 / "repo"
+    _init_repo_dir(
+        repo_h12, "h12-repo", masters="",
+        layout_extra="profile-formats = portage-2 profile-set\n",
+    )
+    prof_parent = repo_h12 / "profiles/parent-p"
+    prof_child = repo_h12 / "profiles/child-p"
+    prof_parent.mkdir(parents=True, exist_ok=True)
+    prof_child.mkdir(parents=True, exist_ok=True)
+    (prof_parent / "eapi").write_text("6\n")
+    (prof_parent / "make.defaults").write_text(f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\nUSE=""\n')
+    (prof_parent / "packages").write_text("*app-misc/parent-sys\napp-misc/parent-prof\n")
+    (prof_parent / "package.provided").write_text("dev-libs/parent-prov-1.0\n")
+
+    (prof_child / "eapi").write_text("6\n")
+    (prof_child / "parent").write_text("../parent-p\n")
+    (prof_child / "packages").write_text("-*\n*app-misc/child-sys\napp-misc/child-prof\n")
+    (prof_child / "package.provided").write_text("-*\ndev-libs/child-prov-1.0\n")
+
+    for cat, pf, kw in (
+        ("app-misc", "parent-sys-1.0", {}),
+        ("app-misc", "parent-prof-1.0", {}),
+        ("app-misc", "child-sys-1.0", {}),
+        ("app-misc", "child-prof-1.0", {}),
+        ("app-misc", "user-sys-1.0", {}),
+        ("app-misc", "user-prof-1.0", {}),
+        ("dev-libs", "parent-prov-1.0", {}),
+        ("dev-libs", "child-prov-1.0", {}),
+        ("app-misc", "prov-consumer-1.0", {"rdepend": "dev-libs/parent-prov dev-libs/child-prov"}),
+    ):
+        _write_ebuild_and_cache(repo_h12, cat, pf, keywords=arch, **kw)
+
+    ep_h12 = sub_h12 / "eprefix"
+    repos_h12 = f"[DEFAULT]\nmain-repo = h12-repo\n\n[h12-repo]\nlocation = {repo_h12}\n"
+    _init_eprefix(ep_h12, repos_h12, prof_child, arch, chost)
+    for name, flags in (
+        ("C13a-h12-child-packages-reset-system", ["-1", "--dynamic-deps=n", "@system"]),
+        ("C13b-h12-child-packages-reset-profile", ["-1", "--dynamic-deps=n", "@profile"]),
+        ("C13c-h12-child-package-provided-reset", ["-1", "--dynamic-deps=n", "app-misc/prov-consumer"]),
+    ):
+        failures.extend(_sat_pair(mortis_bin, ep_h12, name, flags, clean_env=clean_env, nonroot=nonroot))
+
+    # User /etc/portage/profile/packages -* reset clears child @system/@profile too.
+    (ep_h12 / "etc/portage/profile").mkdir(parents=True, exist_ok=True)
+    (ep_h12 / "etc/portage/profile/packages").write_text("-*\n*app-misc/user-sys\napp-misc/user-prof\n")
+    for name, flags in (
+        ("C13d1-h12-user-profile-packages-reset-system", ["-1", "--dynamic-deps=n", "@system"]),
+        ("C13d2-h12-user-profile-packages-reset-profile", ["-1", "--dynamic-deps=n", "@profile"]),
+    ):
+        failures.extend(_sat_pair(mortis_bin, ep_h12, name, flags, clean_env=clean_env, nonroot=nonroot))
+
+    # --- C14 (M4): repos.conf usepkg-exclude CLI override & usepkg-include global whitelist ---
+    sub_m4 = sub / "m4_usepkg"
+    m4_main = sub_m4 / "main"
+    m4_ov = sub_m4 / "ov"
+    pkg_m4 = sub_m4 / "pkgdir"
+    _init_repo_dir(m4_main, "m4-main", masters="")
+    prof_m4 = m4_main / "profiles/default"
+    prof_m4.mkdir(parents=True, exist_ok=True)
+    (prof_m4 / "eapi").write_text("8\n")
+    (prof_m4 / "make.defaults").write_text(f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\nUSE=""\n')
+    _write_ebuild_and_cache(m4_main, "app-misc", "m4-ex-1.0", keywords=arch)
+    _write_ebuild_and_cache(m4_main, "app-misc", "m4-inc-1.0", keywords=arch)
+
+    _init_repo_dir(m4_ov, "m4-ov", masters="m4-main")
+    _write_ebuild_and_cache(m4_ov, "app-misc", "m4-other-1.0", keywords=arch)
+
+    _write_binpkg_catalog(
+        pkg_m4,
+        arch,
+        chost,
+        [
+            {"CPV": "app-misc/m4-ex-1.0", "REPO": "m4-main", "KEYWORDS": arch},
+            {"CPV": "app-misc/m4-inc-1.0", "REPO": "m4-main", "KEYWORDS": arch},
+            {"CPV": "app-misc/m4-other-1.0", "REPO": "m4-ov", "KEYWORDS": arch},
+        ],
+    )
+    m4_make_extra = (
+        f'PKGDIR="{pkg_m4}"\n'
+        'FEATURES="${FEATURES} -binpkg-request-signature binpkg-ignore-signature"\n'
+    )
+
+    ep_m4a = sub_m4 / "eprefix_a"
+    repos_m4a = (
+        "[DEFAULT]\nmain-repo = m4-main\n\n"
+        f"[m4-main]\nlocation = {m4_main}\nusepkg-exclude = app-misc/m4-ex\n\n"
+        f"[m4-ov]\nlocation = {m4_ov}\npriority = 50\n"
+    )
+    _init_eprefix(ep_m4a, repos_m4a, prof_m4, arch, chost, make_conf_extra=m4_make_extra)
+    failures.extend(
+        _sat_pair(
+            mortis_bin, ep_m4a,
+            "C14a-m4-cli-usepkg-include-overrides-repo-usepkg-exclude",
+            ["-1k", "--binpkg-respect-use=n", "--dynamic-deps=n", "--usepkg-include", "app-misc/m4-ex", "app-misc/m4-ex"],
+            clean_env=clean_env, nonroot=nonroot,
+        )
+    )
+
+    ep_m4b = sub_m4 / "eprefix_b"
+    repos_m4b = (
+        "[DEFAULT]\nmain-repo = m4-main\n\n"
+        f"[m4-main]\nlocation = {m4_main}\nusepkg-include = app-misc/m4-inc\n\n"
+        f"[m4-ov]\nlocation = {m4_ov}\npriority = 50\n"
+    )
+    _init_eprefix(ep_m4b, repos_m4b, prof_m4, arch, chost, make_conf_extra=m4_make_extra)
+    failures.extend(
+        _sat_pair(
+            mortis_bin, ep_m4b,
+            "C14b-m4-repo-usepkg-include-global-whitelist-restricts-other-repo",
+            ["-1k", "--binpkg-respect-use=n", "--dynamic-deps=n", "app-misc/m4-inc", "app-misc/m4-other"],
+            clean_env=clean_env, nonroot=nonroot,
+        )
+    )
+    pm_m4b = run_cmd(
+        [
+            str(mortis_bin), "resolve", "--ignore-default-opts", "--json",
+            "-1k", "--binpkg-respect-use=n", "--dynamic-deps=n", "app-misc/m4-inc", "app-misc/m4-other",
+        ],
+        env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep_m4b)},
+    )
+    m_m4b = parse_mortis_resolve(pm_m4b.stdout) if pm_m4b.returncode == 0 else {}
+    if (
+        m_m4b.get("app-misc/m4-inc-1.0", {}).get("kind") != "binary"
+        or m_m4b.get("app-misc/m4-other-1.0", {}).get("kind") != "ebuild"
+    ):
+        msg = f"[C14b-nonvacuous] expected m4-inc=binary and m4-other=ebuild, got {m_m4b!r}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+
+    # --- C15 (Cross-cutting #1): profiles/updates move rewrites /etc/portage/package.{use,mask} in-memory ---
+    # Compare mortis (untouched /etc/portage/package.*) directly against real Portage 3.0.83 after
+    # Portage's own `portage.update.update_config_files` rewrites a copy of the eprefix on disk.
+    sub_c15 = sub / "c15_updates"
+    repo_c15 = sub_c15 / "repo"
+    _init_repo_dir(repo_c15, "upd-repo", masters="")
+    prof_c15 = repo_c15 / "profiles/default"
+    prof_c15.mkdir(parents=True, exist_ok=True)
+    (prof_c15 / "eapi").write_text("8\n")
+    (prof_c15 / "make.defaults").write_text(f'ARCH="{arch}"\nACCEPT_KEYWORDS="{arch}"\nCHOST="{chost}"\nUSE=""\n')
+    upd_dir = repo_c15 / "profiles/updates"
+    upd_dir.mkdir(parents=True, exist_ok=True)
+    (upd_dir / "1Q-2026").write_text("move app-misc/upd-old app-misc/upd-new\n")
+    _write_ebuild_and_cache(repo_c15, "app-misc", "upd-new-1.0", iuse="feat", keywords=arch)
+    _write_ebuild_and_cache(repo_c15, "app-misc", "upd-new-2.0", iuse="feat", keywords=arch)
+
+    ep_c15_m = sub_c15 / "eprefix_mortis"
+    repos_c15 = f"[DEFAULT]\nmain-repo = upd-repo\n\n[upd-repo]\nlocation = {repo_c15}\n"
+    _init_eprefix(ep_c15_m, repos_c15, prof_c15, arch, chost)
+    orig_pkg_use = "app-misc/upd-old feat\n"
+    orig_pkg_mask = ">=app-misc/upd-old-2.0\n"
+    (ep_c15_m / "etc/portage/package.use").write_text(orig_pkg_use)
+    (ep_c15_m / "etc/portage/package.mask").write_text(orig_pkg_mask)
+
+    ep_c15_e = sub_c15 / "eprefix_portage"
+    shutil.copytree(ep_c15_m, ep_c15_e, symlinks=True)
+    py_upd = (
+        "import pathlib, sys, portage.update as pu\n"
+        "ep, upd_file = sys.argv[1], sys.argv[2]\n"
+        "cmds, errs = pu.parse_updates(pathlib.Path(upd_file).read_text())\n"
+        "assert not errs, errs\n"
+        "pu.update_config_files(ep, [], [], {'upd-repo': cmds})\n"
+    )
+    p_upd = run_cmd(["python3", "-c", py_upd, str(ep_c15_e), str(upd_dir / "1Q-2026")], env={**clean_env, **nonroot})
+    if p_upd.returncode != 0:
+        msg = f"[C15-portage-update-config-files] failed rc={p_upd.returncode}: {p_upd.stderr[:300]}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+    else:
+        c15_flags = ["-1", "--dynamic-deps=n", "app-misc/upd-new"]
+        failures.extend(
+            compare_sat_case(
+                "C15-crosscut1-profiles-updates-inmemory-package-use-and-mask",
+                ["emerge", "-pv", "--color=n", "--ignore-default-opts", *c15_flags],
+                [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *c15_flags],
+                emerge_env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep_c15_e)},
+                mortis_env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep_c15_m)},
+                check_repo=True,
+            )
+        )
+        pm_c15 = run_cmd(
+            [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", *c15_flags],
+            env={**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep_c15_m)},
+        )
+        m_c15 = parse_mortis_resolve(pm_c15.stdout) if pm_c15.returncode == 0 else {}
+        if (
+            set(m_c15) != {"app-misc/upd-new-1.0"}
+            or m_c15["app-misc/upd-new-1.0"]["enabled"] != {"feat"}
+            or (ep_c15_m / "etc/portage/package.use").read_text() != orig_pkg_use
+            or (ep_c15_m / "etc/portage/package.mask").read_text() != orig_pkg_mask
+        ):
+            msg = (
+                f"[C15-nonvacuous] expected app-misc/upd-new-1.0 with USE=feat and untouched disk configs, "
+                f"got actions={m_c15!r}"
+            )
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+
+    return failures
+
+
 def run_overlays_config_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str]:
     t0 = time.monotonic()
     base = workdir / "overlays_config"
@@ -1095,6 +1380,7 @@ def run_overlays_config_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) ->
         lambda: _run_wave13_config_and_env_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
         lambda: _run_sets_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
         lambda: _run_autounmask_overlay_interop(mortis_bin, base, arch, chost, clean_env, nonroot),
+        lambda: _run_wave1_overlays_config_cases(mortis_bin, base, arch, chost, clean_env, nonroot),
     ]
     failures: list[str] = []
     for res in run_parallel_buffered(tasks, jobs):

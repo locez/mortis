@@ -5,7 +5,7 @@ Covers EAPI-specific semantics across PMS EAPIs 5–9:
 - M78: `LICENSE` USE-conditional elision inside `|| ( )` & empty `|| ( )` (`libmicrohttpd` pattern)
 - M79: `REQUIRED_USE` (`||`, `^^`, `??`) with nested USE-conds & EAPI 6 vs EAPI 8 empty-group rules
 - M80: EAPI 7+ empty `|| ( )` after USE reduction in `*DEPEND` (`__const__/empty-any-of`) vs EAPI 6
-- M81: Unsupported EAPI (`EAPI=10`) & `layout.conf` `eapis-banned` candidate masking
+- M81: Unsupported EAPI (`EAPI=10`) exclusion & `layout.conf` `eapis-banned` QA-only parity (M5)
 - M82: `RESTRICT="test"` + `PROPERTIES="test_network"` + `FEATURES=test` vs explicit `USE=test` & `ALLOW_TEST`
 - M83: EAPI 2/4 USE dependencies (`[f]`, `[-f]`, `[f?]`, `[!f?]`, `[f=]`, `[!f=]`, `[f(+)]`, `[f(-)]`)
 - M84: `profiles/updates` (`move` + `slotmove`) VDB/atom rewriting
@@ -254,8 +254,9 @@ def run_eapi_parity_cases(mortis_bin: Path, workdir: Path, arch: str, chost: str
     run_sat("M79e-requse-eapi8-empty-or-reject", ["=app-misc/eapi-req-empty8-1.0"], {"USE": ""})
     # M80
     run_sat("M80-eapi8-empty-anyof-rdepend-reject", ["=app-misc/eapi-dep-empty8-1.0"], {"USE": ""})
-    # M81
-    run_sat("M81-banned-eapi6-and-unsupported-eapi10", ["app-misc/eapi-ver-filter"])
+    # M81 (incl. M5: eapis-banned is QA-only in Portage 3.0.83, NOT a hard SAT exclusion)
+    run_sat("M81a-unsupported-eapi10-excluded", ["app-misc/eapi-ver-filter"])
+    run_sat("M81b-m5-eapis-banned-qa-only-still-selectable", ["=app-misc/eapi-ver-filter-1.0"])
     # M82 (exact USE comparison vs Portage setcpv)
     for label, extra in (
         ("M82a-restrict-test-features-only", {"FEATURES": "test"}),
