@@ -338,6 +338,7 @@ pub(crate) fn manifest(
             local_mirrors: Vec::new(),
             mirrors,
             gpg_dir: None,
+            ro_distdirs: Vec::new(),
         },
         distfiles,
         binpkgs,
@@ -406,6 +407,7 @@ pub(crate) fn binpkg(
         digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
         signature: sig,
         mtime: None,
+        cross_origin: false,
     }
 }
 

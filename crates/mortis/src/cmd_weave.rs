@@ -136,7 +136,8 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
         args.output == Output::Human && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (mut data, load_ms) = wiring::load_solver_data(config)?;
+    let (mut data, load_ms) =
+        wiring::load_solver_data_for_request(config, &args.request, args.verbosity, args.color)?;
     let solver = SolverEngine::new(cfg);
 
     let plan = match resolve_weave_plan(

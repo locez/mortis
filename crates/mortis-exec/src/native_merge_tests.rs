@@ -514,3 +514,245 @@ fn e2_01_effective_sig_flags_respect_env_over_package_env_and_features_reset() {
         "package.env FEATURES=\"-*\" must clear pre-env binpkg-ignore-signature"
     );
 }
+
+#[test]
+fn merge10_lz4_lzip_lzop_gpkg_delegates_to_portage_preserving_soft_blockers() {
+    use mortis_plan::{
+        ActionKind, BlockerKind, ChangeKind, PlannedAction, PlannedBlocker, ResolvePlan,
+        ResolveStats, ResolveStatus, SCHEMA_VERSION,
+    };
+
+    let dir = mk_tmp("merge10-comp-delegate");
+    let rpc_log = dir.join("daemon-rpc.log");
+    let fake_py = dir.join("fake-py.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         while IFS= read -r line; do\n\
+           printf '%s\\n' \"$line\" >> '{}'\n\
+           case \"$line\" in\n\
+             *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+             *) printf '{{\"ok\":true,\"notices\":[],\"protected_files\":[],\"preserved_libs\":[]}}\\n' ;;\n\
+           esac\n\
+         done\n",
+        rpc_log.display()
+    );
+    fs::write(&fake_py, script).unwrap();
+    fs::set_permissions(&fake_py, Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = MergeConfig::from_portage_config(&PortageConfig::default());
+    cfg.features = mortis_merge::MergeFeatures::default();
+    cfg.root = dir.join("root");
+    cfg.eroot = cfg.root.clone();
+    cfg.config_root = cfg.root.clone();
+    cfg.vdb_dir = cfg.root.join("var/db/pkg");
+    cfg.tmpdir = dir.join("tmp");
+    fs::create_dir_all(&cfg.vdb_dir).unwrap();
+    fs::create_dir_all(&cfg.tmpdir).unwrap();
+
+    let daemon = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: cfg.config_root.clone(),
+        root: cfg.root.clone(),
+        eprefix: String::new(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let provider = NativeMergeProvider::new(cfg.clone(), daemon, None, BTreeMap::new(), false);
+
+    // Configure wave plan with a resolved soft blocker for all 3 packages so we verify
+    // `soft_blockers` survives delegation into `merge_helper.py`!
+    let mk_action = |cpv: &str| PlannedAction {
+        kind: ActionKind::Binpkg,
+        change: ChangeKind::New,
+        cpv: cpv.into(),
+        old_cpv: None,
+        old_repo: None,
+        slot: "0".into(),
+        subslot: None,
+        repo: Some("gentoo".into()),
+        binhost: None,
+        is_remote_binpkg: false,
+        build_id: Some(1),
+        use_flags: Vec::new(),
+        download_size: 0,
+        keyword_tag: None,
+        in_world: false,
+        in_system: false,
+        defined_phases: Vec::new(),
+        ebuild_path: None,
+        deps: Vec::new(),
+    };
+    let plan = ResolvePlan {
+        schema_version: SCHEMA_VERSION,
+        status: ResolveStatus::Resolved,
+        actions: vec![
+            mk_action("app-misc/comp-lz4-1.0"),
+            mk_action("app-misc/comp-lzip-1.0"),
+            mk_action("app-misc/comp-lzop-1.0"),
+        ],
+        nomerge_nodes: Vec::new(),
+        blockers: vec![
+            PlannedBlocker {
+                kind: BlockerKind::Soft,
+                atom: "!app-misc/old-conflict".into(),
+                owner: "app-misc/comp-lz4-1.0".into(),
+                blocked: vec!["app-misc/old-conflict-0.9".into()],
+                resolved: true,
+            },
+            PlannedBlocker {
+                kind: BlockerKind::Soft,
+                atom: "!app-misc/old-conflict".into(),
+                owner: "app-misc/comp-lzip-1.0".into(),
+                blocked: vec!["app-misc/old-conflict-0.9".into()],
+                resolved: true,
+            },
+            PlannedBlocker {
+                kind: BlockerKind::Soft,
+                atom: "!app-misc/old-conflict".into(),
+                owner: "app-misc/comp-lzop-1.0".into(),
+                blocked: vec!["app-misc/old-conflict-0.9".into()],
+                resolved: true,
+            },
+        ],
+        warnings: Vec::new(),
+        conflict: None,
+        stats: ResolveStats::default(),
+        skipped_updates: Vec::new(),
+        rebuild_causes: Vec::new(),
+        use_expand: Vec::new(),
+        use_expand_hidden: Vec::new(),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
+    };
+    provider.configure_wave_plan(&plan);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let cases: [(&str, &str, &[u8]); 3] = [
+        (
+            "app-misc/comp-lz4-1.0",
+            "lz4",
+            b"\x04\x22\x4d\x18payload-lz4",
+        ),
+        ("app-misc/comp-lzip-1.0", "lz", b"LZIP\x01payload-lzip"),
+        (
+            "app-misc/comp-lzop-1.0",
+            "lzo",
+            b"\x89LZO\x00\x0d\x0a\x1a\x0apayload-lzop",
+        ),
+    ];
+
+    for (cpv, ext, magic) in cases {
+        let stem = cpv.split('/').nth(1).unwrap();
+        let pkg_path = dir.join(format!("{stem}-1.gpkg.tar"));
+        let outer = build_raw_outer_tar(&[
+            (&format!("{stem}-1/gpkg-1"), b""),
+            (&format!("{stem}-1/metadata.tar"), &build_raw_outer_tar(&[])),
+            (&format!("{stem}-1/image.tar.{ext}"), magic),
+        ]);
+        fs::write(&pkg_path, outer).unwrap();
+
+        let task = BinpkgMergeTask {
+            cpv: cpv.into(),
+            slot: "0".into(),
+            pkg_path,
+            build_id: Some(1),
+            repo: Some("gentoo".into()),
+        };
+
+        // 1. `prepare_binpkg` returns Ok(None) cleanly (never errors on unsupported compression).
+        assert!(
+            rt.block_on(provider.prepare_binpkg(&task))
+                .unwrap()
+                .is_none(),
+            "{cpv} ({ext}) must skip native prepare_binpkg"
+        );
+
+        // 2. `merge_binpkg` delegates to Portage daemon cleanly instead of failing native extraction.
+        let outcome = rt.block_on(provider.merge_binpkg(&task)).unwrap();
+        assert!(outcome.notices.is_empty());
+    }
+
+    // 3. Verify all 3 delegations sent `merge_binpkg` RPC with `soft_blockers` preserved!
+    let log_text = fs::read_to_string(&rpc_log).unwrap();
+    for (cpv, _, _) in cases {
+        let line = log_text
+            .lines()
+            .find(|l| l.contains("\"cmd\":\"merge-binpkg\"") && l.contains(cpv))
+            .unwrap_or_else(|| panic!("missing delegated merge-binpkg RPC for {cpv}:\n{log_text}"));
+        assert!(
+            line.contains("app-misc/old-conflict-0.9"),
+            "soft_blockers must be preserved on delegated merge_binpkg for {cpv}: {line}"
+        );
+    }
+
+    // 4. Control: valid uncompressed GPKG still merges natively after fd rewind (no extra RPC!).
+    let ok_stem = "native-ok-1.0-1";
+    let meta_tar = build_raw_outer_tar(&[
+        ("metadata/CATEGORY", b"app-misc\n"),
+        ("metadata/PF", b"native-ok-1.0\n"),
+        ("metadata/SLOT", b"0\n"),
+        ("metadata/EAPI", b"8\n"),
+        ("metadata/DEFINED_PHASES", b"-\n"),
+    ]);
+    let img_tar = build_raw_outer_tar(&[("image/usr/share/ok.txt", b"native-rewind-ok\n")]);
+    let mut ok_manifest = String::new();
+    for (name, data) in [
+        ("gpkg-1", &b""[..]),
+        ("metadata.tar", &meta_tar[..]),
+        ("image.tar", &img_tar[..]),
+    ] {
+        let b2 = mortis_store::digest::HashAlgo::Blake2b.hex_digest(data);
+        let s512 = mortis_store::digest::HashAlgo::Sha512.hex_digest(data);
+        ok_manifest.push_str(&format!(
+            "DATA {name} {} BLAKE2B {b2} SHA512 {s512}\n",
+            data.len()
+        ));
+    }
+    let ok_pkg = dir.join("native-ok-1.0-1.gpkg.tar");
+    fs::write(
+        &ok_pkg,
+        build_raw_outer_tar(&[
+            (&format!("{ok_stem}/gpkg-1"), b""),
+            (&format!("{ok_stem}/metadata.tar"), &meta_tar),
+            (&format!("{ok_stem}/image.tar"), &img_tar),
+            (&format!("{ok_stem}/Manifest"), ok_manifest.as_bytes()),
+        ]),
+    )
+    .unwrap();
+    let ok_task = BinpkgMergeTask {
+        cpv: "app-misc/native-ok-1.0".into(),
+        slot: "0".into(),
+        pkg_path: ok_pkg,
+        build_id: Some(1),
+        repo: Some("gentoo".into()),
+    };
+    let ok_provider = NativeMergeProvider::new(
+        cfg,
+        PortageMergeProvider::new(PortageMergeConfig {
+            python_bin: PathBuf::from("/nonexistent/must-not-spawn-python"),
+            config_root: dir.join("root"),
+            root: dir.join("root"),
+            eprefix: String::new(),
+            binrepo_verify_signature: BTreeMap::new(),
+        }),
+        None,
+        BTreeMap::new(),
+        false,
+    );
+    assert!(
+        rt.block_on(ok_provider.prepare_binpkg(&ok_task))
+            .unwrap()
+            .is_some(),
+        "valid uncompressed GPKG must succeed native prepare_binpkg after fd rewind"
+    );
+    rt.block_on(ok_provider.merge_binpkg(&ok_task)).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("root/usr/share/ok.txt")).unwrap(),
+        "native-rewind-ok\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

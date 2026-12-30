@@ -26,6 +26,7 @@ use crate::events::{Event, EventSink, Meter};
 use crate::land::{self, Local};
 use crate::limiter::HostLimits;
 use crate::mirrors::MirrorLayouts;
+use crate::ro_distdirs;
 use crate::transport::Transport;
 
 /// Engine tuning.
@@ -72,6 +73,7 @@ pub(crate) struct Shared<T> {
     pub(crate) options: EngineOptions,
     pub(crate) resume_min_size: u64,
     pub(crate) checksum_filter: ChecksumFilter,
+    pub(crate) ro_distdirs: Vec<PathBuf>,
     pub(crate) hosts: HostLimits,
     pub(crate) layouts: MirrorLayouts,
     events: Option<Arc<dyn EventSink>>,
@@ -86,6 +88,7 @@ impl<T> Shared<T> {
             layouts: MirrorLayouts::default(),
             resume_min_size: land::RESUME_MIN_SIZE,
             checksum_filter: ChecksumFilter::default(),
+            ro_distdirs: Vec::new(),
             transport,
             options,
             events: None,
@@ -153,6 +156,7 @@ impl<T: Transport + 'static> Engine<T> {
             options: self.options.clone(),
             resume_min_size,
             checksum_filter,
+            ro_distdirs: manifest.settings.ro_distdirs.clone(),
             hosts: HostLimits::new(self.options.per_host),
             layouts: MirrorLayouts::default(),
             events: caps.optional::<Arc<dyn EventSink>>().cloned(),
@@ -309,7 +313,27 @@ async fn inspect<T>(shared: &Shared<T>, effect: &FetchEffect, mutate: bool) -> i
     let effect = effect.clone();
     let resume_min = shared.resume_min_size;
     let filter = shared.checksum_filter.clone();
-    blocking(move || land::inspect(&effect, mutate, resume_min, &filter)).await
+    let ro_distdirs = shared.ro_distdirs.clone();
+    blocking(move || land::inspect(&effect, mutate, resume_min, &filter, &ro_distdirs)).await
+}
+
+async fn search_ro_distdirs<T>(
+    shared: &Shared<T>,
+    effect: &FetchEffect,
+) -> io::Result<Option<PathBuf>> {
+    if effect.kind != ItemKind::Distfile || shared.ro_distdirs.is_empty() {
+        return Ok(None);
+    }
+    let ro_distdirs = shared.ro_distdirs.clone();
+    let name = effect.name.clone();
+    let size = effect.size;
+    let digests = effect.digests.clone();
+    let policy = effect.digest_policy();
+    let filter = shared.checksum_filter.clone();
+    blocking(move || {
+        ro_distdirs::find_verified_ro_distfile(&ro_distdirs, &name, size, &digests, policy, &filter)
+    })
+    .await
 }
 
 async fn dry_run<T: Transport + 'static>(
@@ -325,6 +349,13 @@ async fn dry_run<T: Transport + 'static>(
         }
         Local::Missing { resume, corrupt } => (resume, corrupt),
     };
+    if let Some(ro_source) = search_ro_distdirs(shared, effect).await? {
+        return Ok((
+            Outcome::Planned,
+            Some(ro_source.display().to_string()),
+            Some("would symlink from PORTAGE_RO_DISTDIRS".to_owned()),
+        ));
+    }
     let Some(first) = effect.candidates.first() else {
         return Ok(no_candidates(effect));
     };
@@ -425,6 +456,13 @@ async fn fetch_locked<T: Transport + 'static>(
         }
         Local::Missing { resume, corrupt } => (resume, corrupt),
     };
+    // Search PORTAGE_RO_DISTDIRS before hitting HTTP or failing RESTRICT="fetch" (PAR-11).
+    if let Some(ro_source) = search_ro_distdirs(shared, effect).await? {
+        let (root, dest) = (effect.root.clone(), effect.dest.clone());
+        let src = ro_source.clone();
+        blocking(move || ro_distdirs::symlink_ro_distfile(&root, &dest, &src, corrupt)).await?;
+        return Ok((Outcome::Present, None, None));
+    }
     if effect.candidates.is_empty() {
         return Ok(no_candidates(effect));
     }

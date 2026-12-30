@@ -323,6 +323,7 @@ fn binpkg_mtime_sha1_and_signature_policy_without_verifier() {
             digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
             signature: sig,
             mtime: Some(1_700_000_123),
+            cross_origin: false,
         };
 
         let dir = TempDir::new("binpkg");
@@ -471,6 +472,7 @@ fn binpkg_gpkg_signature_policies_with_verifier() {
             digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
             signature: sig,
             mtime: None,
+            cross_origin: false,
         };
         let dir = TempDir::new("gpkg-sig");
         // Pre-seed an unsigned gpkg to verify `Present` + `Required` also fails as Invalid.
@@ -598,6 +600,7 @@ fn large_signed_gpkg_manifest_over_64k_is_verified_and_fails_closed() {
             digests: BTreeMap::from([("SHA1".into(), HashAlgo::Sha1.hex_digest(bytes))]),
             signature: SignaturePolicy::IfPresent,
             mtime: None,
+            cross_origin: false,
         };
 
         // With verifier: valid >64 KiB signed Manifest succeeds; forged signature fails.

@@ -111,6 +111,7 @@ fn ok_resp(body: StepBody, content_length: Option<u64>) -> Response<StepBody> {
         content_range: None,
         accept_ranges: false,
         etag: None,
+        last_modified: None,
         retry_after: None,
         body,
     }
@@ -123,6 +124,7 @@ fn status_resp(status: u16, retry_after: Option<Duration>) -> Response<StepBody>
         content_range: None,
         accept_ranges: false,
         etag: None,
+        last_modified: None,
         retry_after,
         body: StepBody::immediate(Vec::new()),
     }
@@ -338,6 +340,7 @@ fn started_total_and_progress_reflect_resumed_offset_and_inferred_lengths() {
                 }),
                 accept_ranges: true,
                 etag: None,
+                last_modified: None,
                 retry_after: None,
                 body: StepBody::immediate(tail.clone()),
             })
@@ -395,6 +398,7 @@ fn started_total_and_progress_reflect_resumed_offset_and_inferred_lengths() {
                     }),
                     accept_ranges: true,
                     etag: None,
+                    last_modified: None,
                     retry_after: None,
                     body: StepBody::immediate(part2.clone()),
                 })
@@ -491,6 +495,7 @@ fn chunked_range_transient_retry_emits_retry_and_final_progress() {
                 }),
                 accept_ranges: true,
                 etag: Some("\"v1\"".into()),
+                last_modified: None,
                 retry_after: None,
                 body: StepBody::immediate(slice),
             })

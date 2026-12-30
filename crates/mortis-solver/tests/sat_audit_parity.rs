@@ -498,6 +498,7 @@ fn sat8_local_pkgdir_shadows_remote_and_build_time_beats_binrepo_priority() {
         priority: 10,
         verify_signature: None,
         frozen: false,
+        ..Default::default()
     });
     eco.repo("app-misc/foo-1.0");
     // Local $PKGDIR build_id=1 (newer build_time=200) vs remote priority=10 build_id=1 & 2 (older 100).
@@ -527,6 +528,7 @@ fn sat8_local_pkgdir_shadows_remote_and_build_time_beats_binrepo_priority() {
         priority: 50,
         verify_signature: None,
         frozen: false,
+        ..Default::default()
     });
     eco_dup.repo("app-misc/foo-1.0");
     eco_dup

@@ -438,6 +438,7 @@ fn scheduler_never_hangs_when_fetch_build_or_merge_task_panics() {
                 mirrors: Vec::new(),
                 local_mirrors: Vec::new(),
                 gpg_dir: None,
+                ro_distdirs: Vec::new(),
             },
             distfiles: vec![Distfile {
                 filename: "panic.tar.xz".into(),

@@ -349,6 +349,9 @@ def _settings(cfg, warnings):
         "mirrors": urls(settings.get("GENTOO_MIRRORS", "").split()),
         # gpkg.py verifies binpkg signatures against this GnuPG home.
         "gpg_dir": settings.get("BINPKG_GPG_VERIFY_GPG_HOME") or None,
+        "ro_distdirs": [
+            x for x in shlex.split(settings.get("PORTAGE_RO_DISTDIRS", "")) if x
+        ],
     }
 
 

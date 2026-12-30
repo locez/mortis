@@ -476,6 +476,7 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
             priority: 5,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
     eco3.config
         .binrepos
@@ -486,6 +487,7 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
             priority: 20,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
     let binrepos = eco3.config.binrepos.clone();
     eco3.binpkg("app-misc/prio-1.0", 9)
@@ -753,6 +755,7 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
             priority: 10,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
     // Headless server profile: `-X -selinux -nginx`.
     eco.vdb("sys-apps/dbus-1.16.0").iuse("X selinux");

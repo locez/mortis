@@ -188,6 +188,7 @@ impl EcoBuilder {
             digests,
             path: PathBuf::from(rel),
             base_uri: None,
+            cross_origin_uri: false,
             binhost: None,
             is_remote: false,
             verify_signature: None,

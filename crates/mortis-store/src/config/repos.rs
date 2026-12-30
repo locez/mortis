@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::StoreError;
 use crate::digest::HashAlgo;
+use crate::packages::is_valid_binrepo_filter_atom;
 
 use super::parse::{merge_ini, parse_kv_file, read_lossy, split_quoted_tokens, walk_config_files};
 use super::profile::stack_incremental;
@@ -817,23 +818,23 @@ pub(super) fn load_binrepos_conf(
                 &opts.config_root,
             )
         };
-        let Some(uri) = map
-            .get("sync-uri")
-            .filter(|s| !s.is_empty())
+        let Some(uri) = get_ini_opt(&map, &defaults, "sync-uri")
             .map(|s| interp(s).trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
         else {
             warnings.push(format!("binrepo '{name}' missing sync-uri"));
             continue;
         };
         seen_uris.insert(uri.clone());
-        let priority = map
-            .get("priority")
-            .and_then(|s| s.parse().ok())
+        let priority = get_ini_opt(&map, &defaults, "priority")
+            .and_then(|s| interp(s).trim().parse().ok())
             .unwrap_or(0);
-        let location = map
-            .get("location")
-            .filter(|s| !s.is_empty())
-            .map(|s| PathBuf::from(interp(s)));
+        let location = get_ini_opt(&map, &defaults, "location")
+            .map(interp)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let (getbinpkg_exclude, getbinpkg_include) =
+            parse_binrepo_filter_lists(&name, &map, &defaults, &interp, warnings);
         repos.push(BinrepoConfig {
             name,
             sync_uri: uri,
@@ -841,6 +842,8 @@ pub(super) fn load_binrepos_conf(
             priority,
             verify_signature: opt_bool(&map, "verify-signature"),
             frozen: opt_bool(&map, "frozen").unwrap_or(false),
+            getbinpkg_exclude,
+            getbinpkg_include,
         });
     }
 
@@ -861,6 +864,8 @@ pub(super) fn load_binrepos_conf(
                 // PORTAGE_BINHOST entries never inherit [DEFAULT] verify-signature.
                 verify_signature: None,
                 frozen: false,
+                getbinpkg_exclude: Vec::new(),
+                getbinpkg_include: Vec::new(),
             });
         }
     }
@@ -880,4 +885,59 @@ pub(super) fn load_binrepos_conf(
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(repos)
+}
+
+/// Parses, validates, deduplicates, and cancels exact overlaps between
+/// `getbinpkg-exclude` and `getbinpkg-include` for one binrepo section
+/// (matching Portage `portage/binrepo/config.py:42-77`).
+fn parse_binrepo_filter_lists(
+    name: &str,
+    ini: &BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+    interp: &impl Fn(&str) -> String,
+    warnings: &mut Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut parse_list = |key: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut bad = Vec::new();
+        if let Some(raw) = get_ini_opt(ini, defaults, key) {
+            for tok in interp(raw).split_whitespace() {
+                if !is_valid_binrepo_filter_atom(tok) {
+                    bad.push(tok.to_owned());
+                    continue;
+                }
+                if seen.insert(tok.to_owned()) {
+                    out.push(tok.to_owned());
+                }
+            }
+        }
+        if !bad.is_empty() {
+            warnings.push(format!(
+                "binrepo '{name}' has invalid atoms in {key} ({}); ignoring invalid entries",
+                bad.join(" ")
+            ));
+        }
+        out
+    };
+    let mut exclude = parse_list("getbinpkg-exclude");
+    let mut include = parse_list("getbinpkg-include");
+    if !exclude.is_empty() && !include.is_empty() {
+        let inc_set: BTreeSet<&str> = include.iter().map(String::as_str).collect();
+        let overlap: Vec<String> = exclude
+            .iter()
+            .filter(|a| inc_set.contains(a.as_str()))
+            .cloned()
+            .collect();
+        if !overlap.is_empty() {
+            warnings.push(format!(
+                "binrepo '{name}' has overlapping entries in getbinpkg-exclude and getbinpkg-include ({}); ignoring overlapping entries in both",
+                overlap.join(" ")
+            ));
+            let ov_set: BTreeSet<&str> = overlap.iter().map(String::as_str).collect();
+            exclude.retain(|a| !ov_set.contains(a.as_str()));
+            include.retain(|a| !ov_set.contains(a.as_str()));
+        }
+    }
+    (exclude, include)
 }

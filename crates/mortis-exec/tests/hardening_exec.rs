@@ -202,6 +202,7 @@ fn vdb1_xpak_rejected_under_signature_policy_and_package_env_in_native_and_porta
         priority: 10,
         verify_signature: Some(true),
         frozen: false,
+        ..Default::default()
     });
     let p_repo = make_native(&cfg_repo);
     let err = rt

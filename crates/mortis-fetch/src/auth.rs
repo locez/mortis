@@ -4,12 +4,12 @@
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use hyper::Uri;
 
-use crate::land::O_NONBLOCK;
+use crate::land::{O_NOFOLLOW, O_NONBLOCK, current_effective_uid};
 
 /// Maximum `.netrc` file size read into memory (1 MiB).
 const MAX_NETRC_BYTES: u64 = 1024 * 1024;
@@ -81,10 +81,14 @@ pub(crate) fn default_netrc_path() -> Option<PathBuf> {
 }
 
 /// Looks up credentials for `host` in `path` (defaulting to `~/.netrc` when
-/// `None`). Refuses files that are not regular files, exceed
-/// [`MAX_NETRC_BYTES`], or grant any group/other permission bits (requiring
-/// `0600` or stricter).
+/// `None`). Opens with `O_NOFOLLOW | O_NONBLOCK` and refuses files that are
+/// not regular files, exceed [`MAX_NETRC_BYTES`], are not owned by the current
+/// effective UID, or grant any group/other permission bits (`0600` or stricter).
 pub(crate) fn lookup_netrc(host: &str, path: Option<&Path>) -> Option<Credentials> {
+    lookup_netrc_for_uid(host, path, current_effective_uid())
+}
+
+fn lookup_netrc_for_uid(host: &str, path: Option<&Path>, euid: u32) -> Option<Credentials> {
     let owned;
     let path = match path {
         Some(p) => p,
@@ -95,11 +99,14 @@ pub(crate) fn lookup_netrc(host: &str, path: Option<&Path>) -> Option<Credential
     };
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NONBLOCK)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_NETRC_BYTES {
+        return None;
+    }
+    if meta.uid() != euid {
         return None;
     }
     // Enforce `0600` (or stricter, e.g. `0400`): reject any group/other bits.
@@ -410,6 +417,55 @@ default login fallback password defpass
         let creds = lookup_netrc("priv.example", Some(&path)).unwrap();
         assert_eq!(creds.user, "bob");
         assert_eq!(creds.pass, "s3cr3t");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec11_netrc_rejects_symlinks_foreign_uid_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("mortis-netrc-sec11-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("real.netrc");
+        fs::write(&real, "machine priv.example login bob password s3cr3t\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. Symlink to an otherwise valid 0600 file MUST be rejected (O_NOFOLLOW).
+        let link = dir.join("link.netrc");
+        symlink(&real, &link).unwrap();
+        assert!(
+            lookup_netrc("priv.example", Some(&link)).is_none(),
+            "symlink .netrc must be rejected via O_NOFOLLOW"
+        );
+
+        // 2. Foreign UID owner on a valid 0600 regular file MUST be rejected.
+        let my_uid = current_effective_uid();
+        assert!(
+            lookup_netrc_for_uid("priv.example", Some(&real), my_uid).is_some(),
+            "matching euid must succeed"
+        );
+        assert!(
+            lookup_netrc_for_uid("priv.example", Some(&real), my_uid.wrapping_add(1)).is_none(),
+            "foreign UID .netrc must be rejected"
+        );
+
+        // 3. FIFO must be rejected without blocking (O_NONBLOCK + is_file()).
+        let fifo = dir.join("fifo.netrc");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::set_permissions(&fifo, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            lookup_netrc("priv.example", Some(&fifo)).is_none(),
+            "FIFO .netrc must be rejected without blocking"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

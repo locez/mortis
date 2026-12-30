@@ -364,7 +364,8 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
         args.output == Output::Human && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (mut data, load_ms) = wiring::load_solver_data(config)?;
+    let (mut data, load_ms) =
+        wiring::load_solver_data_for_request(config, &args.request, args.verbosity, args.color)?;
     let solver = SolverEngine::new(cfg);
 
     let expected_root = MtimeDb::normalize_root_str(&eroot);

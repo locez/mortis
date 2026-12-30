@@ -735,6 +735,7 @@ fn e11_aborts_skipped_fetch_and_preserves_elogs_across_respawn_and_failed_hook()
             mirrors: Vec::new(),
             local_mirrors: Vec::new(),
             gpg_dir: None,
+            ro_distdirs: Vec::new(),
         },
         distfiles: vec![Distfile {
             filename: "slow-fetch-1.0.tar.xz".into(),

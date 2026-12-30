@@ -37,6 +37,11 @@ pub struct Request {
     pub range: Option<ByteRange>,
     /// `If-Range` validator (a strong ETag) guarding `range`.
     pub if_range: Option<String>,
+    /// Optional `If-Modified-Since` HTTP-date header (e.g. remote `Packages` refresh).
+    pub if_modified_since: Option<String>,
+    /// Suppresses `.netrc` and `Authorization` attachment when the target origin
+    /// came from an untrusted cross-origin redirect or binhost `URI:` header (`SEC-7`).
+    pub cross_origin: bool,
 }
 
 impl Request {
@@ -46,7 +51,21 @@ impl Request {
             url: url.into(),
             range: None,
             if_range: None,
+            if_modified_since: None,
+            cross_origin: false,
         }
+    }
+
+    /// Attaches an `If-Modified-Since` header value.
+    pub fn with_if_modified_since(mut self, value: impl Into<String>) -> Self {
+        self.if_modified_since = Some(value.into());
+        self
+    }
+
+    /// Marks this request as cross-origin, suppressing `.netrc` / `Authorization`.
+    pub fn with_cross_origin(mut self, cross_origin: bool) -> Self {
+        self.cross_origin = cross_origin;
+        self
     }
 }
 
@@ -88,6 +107,8 @@ pub struct Response<B> {
     pub accept_ranges: bool,
     /// `ETag`, verbatim (weak validators keep their `W/` prefix).
     pub etag: Option<String>,
+    /// `Last-Modified` header, verbatim.
+    pub last_modified: Option<String>,
     /// `Retry-After` (delta-seconds form only).
     pub retry_after: Option<Duration>,
     /// Body stream.
@@ -183,6 +204,7 @@ mod tests {
             content_range: None,
             accept_ranges: true,
             etag: Some("W/\"x\"".into()),
+            last_modified: None,
             retry_after: None,
             body: (),
         };

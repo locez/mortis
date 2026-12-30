@@ -5,7 +5,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{EcoBuilder, req};
 use mortis_plan::{ActionKind, PlanSource, SignaturePolicy};
@@ -64,6 +64,7 @@ fn native_plan_source_fetch_manifest_parity() {
         priority: 10,
         verify_signature: Some(true),
         frozen: false,
+        ..Default::default()
     });
 
     eco.repo("app-misc/alpha-1.0")
@@ -260,6 +261,7 @@ fn portage_binhost_pkgdir_allocation_and_collisions() {
             priority: 10,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
         eco.binpkg("dev-libs/delta-1.0", 3).remote(
             "hostbin",
@@ -315,6 +317,7 @@ fn portage_binhost_pkgdir_allocation_and_collisions() {
         priority: 10,
         verify_signature: None,
         frozen: false,
+        ..Default::default()
     });
     let mut bm = eco_idem.binpkg("dev-libs/delta-1.0", 3);
     bm.remote("hostbin", "https://binhost.example/amd64", None);
@@ -368,4 +371,74 @@ fn write_disk_fixture(base: &Path) {
         "DIST diskpkg-1.0.tar.xz 1234 BLAKE2B 1234abcd SHA512 5678ef01\n",
     )
     .unwrap();
+}
+
+#[test]
+fn sec7_fetch_bridge_propagates_cross_origin_and_rejects_downgrade_and_par11_ro_distdirs() {
+    let mut eco = EcoBuilder::new();
+    eco.config.ro_distdirs = vec![
+        PathBuf::from("/mnt/ro-dist1"),
+        PathBuf::from("/mnt/ro-dist2"),
+    ];
+    eco.config.binrepos.push(BinrepoConfig {
+        name: "same".into(),
+        sync_uri: "https://binhost.example/amd64".into(),
+        priority: 10,
+        ..Default::default()
+    });
+    eco.config.binrepos.push(BinrepoConfig {
+        name: "cross".into(),
+        sync_uri: "https://binhost.example/amd64".into(),
+        priority: 10,
+        ..Default::default()
+    });
+    eco.config.binrepos.push(BinrepoConfig {
+        name: "downgrade".into(),
+        sync_uri: "https://secure.example/amd64".into(),
+        priority: 10,
+        ..Default::default()
+    });
+
+    eco.binpkg("app-misc/same-1.0", 1)
+        .remote("same", "https://binhost.example:443/subpath", None);
+    eco.binpkg("app-misc/cross-1.0", 1)
+        .remote("cross", "https://cdn.other.example/amd64", None);
+    eco.binpkg("app-misc/down-1.0", 1)
+        .remote("downgrade", "http://secure.example/amd64", None);
+
+    let data = eco.build();
+    let mut r_ok = req(&["app-misc/same", "app-misc/cross"]);
+    r_ok.getbinpkg = true;
+    let m = Engine::build_manifest_loaded(&data, &r_ok).unwrap();
+    assert_eq!(
+        m.settings.ro_distdirs,
+        vec![
+            PathBuf::from("/mnt/ro-dist1"),
+            PathBuf::from("/mnt/ro-dist2"),
+        ]
+    );
+    let b_same = m
+        .binpkgs
+        .iter()
+        .find(|b| b.cpv == "app-misc/same-1.0")
+        .unwrap();
+    let b_cross = m
+        .binpkgs
+        .iter()
+        .find(|b| b.cpv == "app-misc/cross-1.0")
+        .unwrap();
+    assert!(
+        !b_same.cross_origin,
+        "same origin must not set cross_origin"
+    );
+    assert!(
+        b_cross.cross_origin,
+        "different host URI must set cross_origin"
+    );
+
+    // HTTPS -> HTTP downgrade in remote binpkg base_uri fails closed in fetch_bridge.
+    let mut r_down = req(&["app-misc/down"]);
+    r_down.getbinpkg = true;
+    let err = Engine::build_manifest_loaded(&data, &r_down).unwrap_err();
+    assert!(err.to_string().contains("downgrade"), "{err}");
 }

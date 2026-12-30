@@ -35,7 +35,7 @@ mod updates;
 mod why;
 mod why_all;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -48,7 +48,7 @@ use mortis_plan::{
 use mortis_pms::Cpn;
 use mortis_store::cache::{EbuildHydrator, PortageHydrator, load_repos};
 use mortis_store::config::{LoadOptions, PortageConfig, PortageSetExpander, SetPluginExpander};
-use mortis_store::packages::load_binpkgs;
+use mortis_store::packages::load_binpkgs_with_overrides;
 use mortis_store::vdb::{VdbIndex, load_vdb};
 
 pub use deps_tree::{DepsTreeNode, DepsTreeOptions, DepsTreeReport, deps_tree};
@@ -158,11 +158,23 @@ impl Engine {
     /// Loads repositories, VDB, and binary package indexes in parallel using an
     /// already-loaded [`PortageConfig`], returning `(SolverData, load_ms)`.
     pub fn load_data_with_config(config: PortageConfig) -> Result<(SolverData, u64), PlanError> {
+        Self::load_data_with_binhost_overrides(config, &BTreeMap::new())
+    }
+
+    /// Like [`Self::load_data_with_config`], injecting optional in-memory
+    /// refreshed binhost `Packages` index bytes (used when the on-disk
+    /// `<eroot>/var/cache/edb/binhost` cache is read-only) and deferring
+    /// per-binrepo `getbinpkg-{exclude,include}` filtering to `ResolveFilters`
+    /// so CLI overrides follow Portage `bintree.py:1398-1433`.
+    pub fn load_data_with_binhost_overrides(
+        config: PortageConfig,
+        binhost_overrides: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(SolverData, u64), PlanError> {
         let t0 = Instant::now();
         let (repos_res, vdb_res, binpkgs_res) = std::thread::scope(|s| {
             let h_repos = s.spawn(|| load_repos(&config));
             let h_vdb = s.spawn(|| load_vdb(&config.eroot()));
-            let h_bin = s.spawn(|| load_binpkgs(&config));
+            let h_bin = s.spawn(|| load_binpkgs_with_overrides(&config, binhost_overrides, false));
             (
                 h_repos.join().expect("repo loader thread panicked"),
                 h_vdb.join().expect("vdb loader thread panicked"),

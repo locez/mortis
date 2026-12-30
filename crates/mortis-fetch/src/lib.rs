@@ -9,6 +9,7 @@
 //! destination path, planned through the kernel `EffectPlan`.
 
 mod auth;
+pub mod binhost;
 mod chunking;
 mod download;
 pub mod effect;
@@ -19,9 +20,13 @@ mod land;
 mod limiter;
 mod mirrors;
 mod proxy;
+mod ro_distdirs;
 mod tls;
 pub mod transport;
 
+pub use binhost::{
+    BinhostRefreshOptions, BinhostRefreshOutcome, BinhostRefreshReport, refresh_binhost_indexes,
+};
 pub use download::MAX_UNBOUNDED_DOWNLOAD_BYTES;
 pub use effect::FetchPlanError;
 pub use engine::{Engine, EngineOptions};

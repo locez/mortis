@@ -471,6 +471,7 @@ fn planned_action_populates_binhost_and_is_remote_binpkg_provenance() {
             priority: 10,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
     eco.vdb("app-misc/blocked-1.0");
     eco.repo("app-misc/src-only-1.0");

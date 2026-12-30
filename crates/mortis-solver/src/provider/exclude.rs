@@ -298,6 +298,15 @@ struct RepoBinpkgFilters {
     usepkg_include: FilterSet,
 }
 
+/// Per-binrepo `binrepos.conf` `getbinpkg-exclude` / `getbinpkg-include`
+/// filter pair merged with CLI `--getbinpkg-*` overrides (`PAR-2`,
+/// matching Portage `portage/dbapi/bintree.py:1398-1433`).
+#[derive(Debug, Default, Clone)]
+struct BinrepoFilters {
+    getbinpkg_exclude: FilterSet,
+    getbinpkg_include: FilterSet,
+}
+
 /// Compiled Portage 3.0.83 exclude/include filters for one [`ResolveRequest`].
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ResolveFilters {
@@ -308,6 +317,7 @@ pub(crate) struct ResolveFilters {
     getbinpkg_include: FilterSet,
     usepkg_exclude_live: bool,
     repo_binpkg: HashMap<String, RepoBinpkgFilters>,
+    binrepo_filters: HashMap<String, BinrepoFilters>,
 }
 
 impl ResolveFilters {
@@ -355,13 +365,16 @@ impl ResolveFilters {
                 getbinpkg_include,
                 usepkg_exclude_live,
                 repo_binpkg: HashMap::new(),
+                binrepo_filters: HashMap::new(),
             },
             warnings,
         ))
     }
 
     /// Attaches per-repository `repos.conf` `usepkg-exclude` / `usepkg-include`
-    /// rules (P-07), resolving repo aliases and cancelling exact overlaps.
+    /// rules (P-07) and per-binrepo `binrepos.conf` `getbinpkg-exclude` /
+    /// `getbinpkg-include` rules merged with CLI `--getbinpkg-*` overrides
+    /// (`PAR-2`, `portage/dbapi/bintree.py:1398-1433`).
     pub(crate) fn with_repo_config(
         mut self,
         config: &PortageConfig,
@@ -388,6 +401,55 @@ impl ResolveFilters {
                 self.repo_binpkg.insert(alias.clone(), entry.clone());
             }
             self.repo_binpkg.insert(repo.name.clone(), entry);
+        }
+
+        let cli_excl_pats: HashSet<FilterPattern> = self
+            .getbinpkg_exclude
+            .entries
+            .iter()
+            .map(|e| e.pattern.clone())
+            .collect();
+        let cli_incl_pats: HashSet<FilterPattern> = self
+            .getbinpkg_include
+            .entries
+            .iter()
+            .map(|e| e.pattern.clone())
+            .collect();
+        for binrepo in &config.binrepos {
+            if binrepo.getbinpkg_exclude.is_empty() && binrepo.getbinpkg_include.is_empty() {
+                continue;
+            }
+            let excl_flag = format!("binrepos.conf [{}] getbinpkg-exclude", binrepo.name);
+            let incl_flag = format!("binrepos.conf [{}] getbinpkg-include", binrepo.name);
+            let excl = parse_repo_filter_set(&binrepo.getbinpkg_exclude, &excl_flag, warnings);
+            let incl = parse_repo_filter_set(&binrepo.getbinpkg_include, &incl_flag, warnings);
+            let (repo_excl, repo_incl) =
+                cancel_exact_overlaps(excl, incl, &excl_flag, &incl_flag, warnings);
+
+            // Portage `bintree.py:1405-1433`: merge binrepo + CLI lists, then
+            // `--getbinpkg-include` overrides binrepo `getbinpkg-exclude` and
+            // `--getbinpkg-exclude` overrides binrepo `getbinpkg-include`.
+            let mut merged_excl: Vec<CompiledFilter> = repo_excl
+                .entries
+                .into_iter()
+                .filter(|e| !cli_incl_pats.contains(&e.pattern))
+                .collect();
+            merged_excl.extend(self.getbinpkg_exclude.entries.iter().cloned());
+
+            let mut merged_incl: Vec<CompiledFilter> = repo_incl
+                .entries
+                .into_iter()
+                .filter(|e| !cli_excl_pats.contains(&e.pattern))
+                .collect();
+            merged_incl.extend(self.getbinpkg_include.entries.iter().cloned());
+
+            self.binrepo_filters.insert(
+                binrepo.name.clone(),
+                BinrepoFilters {
+                    getbinpkg_exclude: FilterSet::from_entries(merged_excl),
+                    getbinpkg_include: FilterSet::from_entries(merged_incl),
+                },
+            );
         }
         self
     }
@@ -427,6 +489,7 @@ impl ResolveFilters {
         cpv: &Cpv,
         slot: &Slot,
         repo: Option<&str>,
+        binhost: Option<&str>,
         is_remote: bool,
         is_live: bool,
     ) -> Option<ExclusionTag> {
@@ -436,19 +499,42 @@ impl ResolveFilters {
             });
         }
         if is_remote {
-            if let Some(pat) = self.getbinpkg_exclude.matches(cpv, Some(slot), repo) {
+            let (g_excl, g_incl) = binhost
+                .and_then(|bh| self.binrepo_filters.get(bh))
+                .map_or((&self.getbinpkg_exclude, &self.getbinpkg_include), |bf| {
+                    (&bf.getbinpkg_exclude, &bf.getbinpkg_include)
+                });
+            if let Some(pat) = g_excl.matches(cpv, Some(slot), repo) {
+                let source = if binhost.is_some_and(|bh| self.binrepo_filters.contains_key(bh))
+                    && self
+                        .getbinpkg_exclude
+                        .matches(cpv, Some(slot), repo)
+                        .is_none()
+                {
+                    format!(
+                        "binrepos.conf [{}] getbinpkg-exclude",
+                        binhost.unwrap_or("")
+                    )
+                } else {
+                    "--getbinpkg-exclude".to_owned()
+                };
                 return Some(ExclusionTag::BinpkgExcluded {
-                    reason: format!("remote binpkg excluded by --getbinpkg-exclude '{pat}'"),
+                    reason: format!("remote binpkg excluded by {source} '{pat}'"),
                 });
             }
-            if !self.getbinpkg_include.is_empty()
-                && self
-                    .getbinpkg_include
-                    .matches(cpv, Some(slot), repo)
-                    .is_none()
-            {
+            if !g_incl.is_empty() && g_incl.matches(cpv, Some(slot), repo).is_none() {
+                let source = if binhost.is_some_and(|bh| self.binrepo_filters.contains_key(bh))
+                    && self.getbinpkg_include.is_empty()
+                {
+                    format!(
+                        "binrepos.conf [{}] getbinpkg-include",
+                        binhost.unwrap_or("")
+                    )
+                } else {
+                    "--getbinpkg-include".to_owned()
+                };
                 return Some(ExclusionTag::BinpkgExcluded {
-                    reason: "remote binpkg not matched by --getbinpkg-include".to_owned(),
+                    reason: format!("remote binpkg not matched by {source}"),
                 });
             }
         }

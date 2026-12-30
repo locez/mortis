@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{PlanError, SCHEMA_VERSION};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Digest values keyed by Portage hash name (`BLAKE2B`, `SHA512`, `SHA1`,
 /// `MD5`, ...), lowercase hex.
 pub type Digests = BTreeMap<String, String>;
@@ -46,6 +50,14 @@ impl FetchManifest {
     /// non-empty relative path consisting strictly of [`Component::Normal`]
     /// segments.
     pub fn validate(&self) -> Result<(), PlanError> {
+        for dir in &self.settings.ro_distdirs {
+            let bytes = dir.as_os_str().as_encoded_bytes();
+            if bytes.is_empty() || bytes.contains(&0) {
+                return Err(PlanError::Source(format!(
+                    "invalid ro_distdirs entry {dir:?}: must be non-empty without NUL bytes"
+                )));
+            }
+        }
         for d in &self.distfiles {
             if !is_safe_single_filename(&d.filename) {
                 return Err(PlanError::Source(format!(
@@ -148,6 +160,10 @@ pub struct Settings {
     /// GnuPG home holding trusted binpkg signing keys (`PORTAGE_GPG_DIR`-like).
     #[serde(default)]
     pub gpg_dir: Option<PathBuf>,
+    /// Read-only distfile search directories (`PORTAGE_RO_DISTDIRS`), in
+    /// preference order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ro_distdirs: Vec<PathBuf>,
 }
 
 /// `RESTRICT` flags relevant to fetching.
@@ -235,4 +251,9 @@ pub struct Binpkg {
     /// it for Portage to reuse the local copy.
     #[serde(default)]
     pub mtime: Option<i64>,
+    /// True when the remote download URI came from a `Packages` `URI:` header
+    /// whose origin `(scheme, host, port)` differs from the binhost's configured
+    /// `sync-uri`, suppressing `.netrc` / `Authorization` attachment.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cross_origin: bool,
 }

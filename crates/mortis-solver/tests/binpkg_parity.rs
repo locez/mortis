@@ -18,6 +18,7 @@ fn rebuilt_binaries_data() -> mortis_solver::SolverData {
             priority: 10,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
 
     // (1) Same-version package with NEWER binpkg BUILD_TIME (1_700_000_500 vs 1_700_000_000).
@@ -224,6 +225,7 @@ fn binhost_downgrade_eco(repo_versions: &[&str], binpkg_build_time: u64) -> EcoB
             priority: 10,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
     eco.vdb("sys-apps/portage-3.0.84-r1").build_time(2000);
     for ver in repo_versions {
@@ -366,6 +368,7 @@ fn preferred_visible_subslot_respects_vdb_and_noreplace_allows_rebuilt_binaries(
             priority: 10,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
     eco.vdb("dev-libs/libx86emu-3.7")
         .slot("0/3.7")
@@ -456,6 +459,7 @@ fn automake_ahead_ci_eco(with_tilde_repo_ebuilds: bool, world: &[&str]) -> EcoBu
             priority: 10,
             verify_signature: None,
             frozen: false,
+            ..Default::default()
         });
     // Installed VDB + stable repo snapshot (older than live binhost).
     eco.vdb("dev-build/automake-wrapper-20260920");

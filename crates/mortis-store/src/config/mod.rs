@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::StoreError;
 
 pub use parse::{PreservedLib, parse_logical_lines};
-use parse::{grab_file, is_env_blacklisted, is_host_portage_var};
+use parse::{grab_file, is_env_blacklisted, is_host_portage_var, parse_ro_distdirs};
 pub(crate) use paths::join_under;
 use paths::{
     add_portdir_to_expand_map, build_builtin_expand_map, join_eroot, load_env_files,
@@ -223,7 +223,7 @@ impl Default for RepoConfig {
 }
 
 /// One binary package host from `binrepos.conf` or `PORTAGE_BINHOST`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BinrepoConfig {
     /// Binhost name (section name or MD5 of `sync_uri`).
     pub name: String,
@@ -238,6 +238,10 @@ pub struct BinrepoConfig {
     pub verify_signature: Option<bool>,
     /// Whether remote index refresh is frozen.
     pub frozen: bool,
+    /// Package atoms excluded from remote binpkg usage for this binrepo (`getbinpkg-exclude`).
+    pub getbinpkg_exclude: Vec<String>,
+    /// Package atoms explicitly included for remote binpkg usage for this binrepo (`getbinpkg-include`).
+    pub getbinpkg_include: Vec<String>,
 }
 
 /// One directory in the cascading `make.profile` DAG (or `/etc/portage/profile`).
@@ -456,6 +460,8 @@ pub struct PortageConfig {
     pub gentoo_mirrors: Vec<String>,
     /// `DISTDIR`.
     pub distdir: PathBuf,
+    /// Read-only distfile search directories (`PORTAGE_RO_DISTDIRS`).
+    pub ro_distdirs: Vec<PathBuf>,
     /// `PKGDIR`.
     pub pkgdir: PathBuf,
     /// GnuPG home (`BINPKG_GPG_VERIFY_GPG_HOME` / `PORTAGE_GPG_DIR`).
@@ -739,6 +745,10 @@ impl PortageConfig {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("/var/cache/distfiles"),
         );
+        let ro_distdirs = vars
+            .get("PORTAGE_RO_DISTDIRS")
+            .map(|s| parse_ro_distdirs(s))
+            .unwrap_or_default();
         let pkgdir = PathBuf::from(
             vars.get("PKGDIR")
                 .map(String::as_str)
@@ -804,6 +814,7 @@ impl PortageConfig {
             local_mirrors,
             gentoo_mirrors,
             distdir,
+            ro_distdirs,
             pkgdir,
             gpg_dir,
             features,
@@ -858,6 +869,19 @@ impl PortageConfig {
     /// Looks up a variable in the merged configuration map.
     pub fn var(&self, name: &str) -> Option<&str> {
         self.vars.get(name).map(String::as_str)
+    }
+
+    /// Returns effective `PORTAGE_RO_DISTDIRS` paths (preferring populated
+    /// [`Self::ro_distdirs`] and falling back to parsing `vars["PORTAGE_RO_DISTDIRS"]`
+    /// for synthetic configs).
+    pub fn effective_ro_distdirs(&self) -> Vec<PathBuf> {
+        if !self.ro_distdirs.is_empty() {
+            return self.ro_distdirs.clone();
+        }
+        self.vars
+            .get("PORTAGE_RO_DISTDIRS")
+            .map(|s| parse_ro_distdirs(s))
+            .unwrap_or_default()
     }
 }
 

@@ -203,6 +203,26 @@ pub(crate) fn is_host_portage_var(key: &str) -> bool {
     valid_upper && !is_env_blacklisted(key) && !is_non_portage_host_env(key)
 }
 
+/// Parses `PORTAGE_RO_DISTDIRS` via quote-aware splitting (matching Portage's
+/// `shlex.split(mysettings.get("PORTAGE_RO_DISTDIRS", ""))` in `fetch.py:1055`),
+/// falling back to whitespace splitting on unmatched quotes and ignoring empty
+/// or NUL-containing entries.
+pub(crate) fn parse_ro_distdirs(raw: &str) -> Vec<PathBuf> {
+    let tokens = split_quoted_tokens(raw)
+        .unwrap_or_else(|_| raw.split_whitespace().map(str::to_owned).collect());
+    let mut out = Vec::new();
+    for tok in tokens {
+        if tok.is_empty() || tok.contains('\0') {
+            continue;
+        }
+        let path = PathBuf::from(tok);
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Splits a quote-aware token string (`'...'`, `"..."` with `\"`/`\\`, and
 /// outside-quote backslash escapes) into arguments or paths without invoking a
 /// shell. Used by both `repos.conf` extra-opts fields and hook manifests

@@ -110,6 +110,7 @@ pub(crate) async fn download<T: Transport + 'static>(
                 temp: temp.clone(),
                 expected_id,
                 name: effect.name.clone(),
+                cross_origin: effect.cross_origin,
                 meter: Arc::clone(meter),
             };
             set.spawn(job.run(start, end, first.take()));
@@ -169,6 +170,7 @@ struct RangeJob<T> {
     temp: PathBuf,
     expected_id: FileId,
     name: String,
+    cross_origin: bool,
     meter: Arc<Meter>,
 }
 
@@ -243,6 +245,8 @@ impl<T: Transport + 'static> RangeJob<T> {
                 end: Some(end),
             }),
             if_range: Some(self.etag.clone()),
+            if_modified_since: None,
+            cross_origin: self.cross_origin,
         };
         match self.shared.transport.get(&request).await {
             Err(e) => Err(RangeRequestError::Retry(e.to_string())),

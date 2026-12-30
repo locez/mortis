@@ -673,6 +673,7 @@ fn d13_binpkg_tie_breaker_ordering() {
         location: None,
         verify_signature: None,
         frozen: false,
+        ..Default::default()
     });
     eco_prio.config.binrepos.push(BinrepoConfig {
         name: "high".into(),
@@ -681,6 +682,7 @@ fn d13_binpkg_tie_breaker_ordering() {
         location: None,
         verify_signature: None,
         frozen: false,
+        ..Default::default()
     });
     eco_prio.repo("app-misc/pkg-1.0");
     eco_prio

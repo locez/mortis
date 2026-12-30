@@ -757,6 +757,7 @@ fn load_binpkgs_reads_edb_binhost_under_eprefix() {
         priority: 10,
         verify_signature: None,
         frozen: false,
+        ..Default::default()
     });
 
     let idx = load_binpkgs(&cfg).unwrap();

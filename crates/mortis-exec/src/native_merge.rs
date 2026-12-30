@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -432,8 +433,14 @@ impl MergeProvider for NativeMergeProvider {
             let task_owned = task.clone();
             let cpv = task.cpv.clone();
             tokio::task::spawn_blocking(move || {
-                let (file, is_xpak) = this.open_and_verify_binpkg(&task_owned)?;
-                if is_xpak {
+                let (mut file, is_xpak) = this.open_and_verify_binpkg(&task_owned)?;
+                if is_xpak
+                    || gpkg_needs_portage_compression(
+                        &mut file,
+                        &task_owned.pkg_path,
+                        &task_owned.cpv,
+                    )?
+                {
                     return Ok(None);
                 }
                 let input = binpkg_input(&task_owned);
@@ -664,14 +671,24 @@ impl MergeProvider for NativeMergeProvider {
             let delegate_backup =
                 should_delegate_backup_merge(&cfg, &task.cpv, &task.slot, &replacing_cpvs);
 
-            // Open `&task.pkg_path` ONCE (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`) and
-            // enforce OpenPGP signature policy on that exact fd (`S-05`) before
-            // either delegating legacy xpak/backup merges or extracting natively.
+            // Open `&task.pkg_path` ONCE (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`),
+            // enforce OpenPGP signature policy on that exact fd (`S-05`), and
+            // probe for inner GPKG compression (`lz4`/`lzip`/`lzop`, `MERGE-10`)
+            // before either delegating to Portage or extracting natively.
             let this_verify = self.clone();
             let task_verify = task.clone();
             let cpv_verify = task.cpv.clone();
-            let (file, is_xpak) = tokio::task::spawn_blocking(move || {
-                this_verify.open_and_verify_binpkg(&task_verify)
+            let (file, delegate_format) = tokio::task::spawn_blocking(move || {
+                let (mut file, is_xpak) = this_verify.open_and_verify_binpkg(&task_verify)?;
+                if is_xpak {
+                    return Ok((file, true));
+                }
+                let unsupported = gpkg_needs_portage_compression(
+                    &mut file,
+                    &task_verify.pkg_path,
+                    &task_verify.cpv,
+                )?;
+                Ok::<_, ExecError>((file, unsupported))
             })
             .await
             .map_err(|e| ExecError::Merge {
@@ -679,7 +696,7 @@ impl MergeProvider for NativeMergeProvider {
                 message: format!("binpkg verification task panicked: {e}"),
             })??;
 
-            if is_xpak || delegate_backup {
+            if delegate_format || delegate_backup {
                 drop(file);
                 self.wave_flags.mark_daemon_started();
                 let res = self.portage_daemon.merge_binpkg(task).await;
@@ -907,3 +924,26 @@ impl MergeProvider for NativeMergeProvider {
 #[cfg(test)]
 #[path = "native_merge_tests.rs"]
 mod tests;
+
+/// Probes an already-opened GPKG descriptor for inner `metadata.tar.*` /
+/// `image.tar.*` compression formats not natively decompressed by `mortis-merge`
+/// (`lz4`/`lzip`/`lzop`, `MERGE-10`) and rewinds the fd cleanly back to offset 0.
+fn gpkg_needs_portage_compression(
+    file: &mut File,
+    pkg_path: &Path,
+    cpv: &str,
+) -> Result<bool, ExecError> {
+    let unsupported = mortis_merge::archive::detect_unsupported_gpkg_compression_file(
+        file, pkg_path,
+    )
+    .map_err(|e| ExecError::Merge {
+        cpv: cpv.to_owned(),
+        message: e.to_string(),
+    })?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| ExecError::Merge {
+            cpv: cpv.to_owned(),
+            message: format!("failed to rewind binpkg '{}': {e}", pkg_path.display()),
+        })?;
+    Ok(unsupported.is_some())
+}

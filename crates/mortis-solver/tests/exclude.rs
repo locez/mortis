@@ -559,6 +559,81 @@ fn getbinpkg_exclude_and_include_gate_remote_binpkgs_only() {
 }
 
 #[test]
+fn par2_binrepos_conf_getbinpkg_exclude_include_and_cli_overrides() {
+    let mut eco = EcoBuilder::new();
+    eco.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "host-excl".into(),
+            sync_uri: "https://excl.example/amd64".into(),
+            priority: 20,
+            getbinpkg_exclude: vec!["sys-kernel/*".into()],
+            ..Default::default()
+        });
+    eco.config
+        .binrepos
+        .push(mortis_store::config::BinrepoConfig {
+            name: "host-incl".into(),
+            sync_uri: "https://incl.example/amd64".into(),
+            priority: 10,
+            getbinpkg_include: vec!["dev-libs/*".into()],
+            ..Default::default()
+        });
+
+    eco.repo("sys-kernel/gentoo-kernel-6.12.0");
+    eco.binpkg("sys-kernel/gentoo-kernel-6.12.0", 1).remote(
+        "host-excl",
+        "https://excl.example/amd64",
+        None,
+    );
+    eco.repo("dev-libs/libfoo-1.0");
+    eco.binpkg("dev-libs/libfoo-1.0", 1)
+        .remote("host-incl", "https://incl.example/amd64", None);
+    eco.repo("app-misc/other-1.0");
+    eco.binpkg("app-misc/other-1.0", 1)
+        .remote("host-incl", "https://incl.example/amd64", None);
+    let data = eco.build();
+
+    // 1. No CLI flags: host-excl excludes sys-kernel/* -> source ebuild;
+    //    host-incl includes only dev-libs/* -> libfoo uses remote binpkg, other falls back to ebuild.
+    let mut r1 = req(&[
+        "sys-kernel/gentoo-kernel",
+        "dev-libs/libfoo",
+        "app-misc/other",
+    ]);
+    r1.getbinpkg = true;
+    let p1 = Engine::resolve_loaded(&data, &r1);
+    assert!(p1.is_resolved(), "{:?}", p1.conflict);
+    assert_eq!(
+        kind_of(&p1, "sys-kernel/gentoo-kernel-6.12.0"),
+        ActionKind::Ebuild
+    );
+    assert_eq!(kind_of(&p1, "dev-libs/libfoo-1.0"), ActionKind::Binpkg);
+    assert_eq!(kind_of(&p1, "app-misc/other-1.0"), ActionKind::Ebuild);
+
+    // 2. CLI `--getbinpkg-include sys-kernel/*` overrides binrepos.conf `getbinpkg-exclude = sys-kernel/*`
+    //    (Portage bintree.py:1408-1419).
+    let mut r2 = req(&["sys-kernel/gentoo-kernel"]);
+    r2.getbinpkg = true;
+    r2.getbinpkg_include = vec!["sys-kernel/*".into()];
+    let p2 = Engine::resolve_loaded(&data, &r2);
+    assert!(p2.is_resolved(), "{:?}", p2.conflict);
+    assert_eq!(
+        kind_of(&p2, "sys-kernel/gentoo-kernel-6.12.0"),
+        ActionKind::Binpkg
+    );
+
+    // 3. CLI `--getbinpkg-exclude dev-libs/*` overrides binrepos.conf `getbinpkg-include = dev-libs/*`
+    //    (Portage bintree.py:1421-1433).
+    let mut r3 = req(&["dev-libs/libfoo"]);
+    r3.getbinpkg = true;
+    r3.getbinpkg_exclude = vec!["dev-libs/*".into()];
+    let p3 = Engine::resolve_loaded(&data, &r3);
+    assert!(p3.is_resolved(), "{:?}", p3.conflict);
+    assert_eq!(kind_of(&p3, "dev-libs/libfoo-1.0"), ActionKind::Ebuild);
+}
+
+#[test]
 fn usepkg_exclude_live_respects_properties_and_portage_default() {
     let mut eco = EcoBuilder::new();
     eco.repo("app-misc/live-9999").properties("live");

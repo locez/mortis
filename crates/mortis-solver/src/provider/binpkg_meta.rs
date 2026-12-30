@@ -204,12 +204,20 @@ impl PortageProvider<'_> {
             Some(tag)
         } else if let Some(tag) = self
             .filters
-            .check_binpkg_exclusion(&eff_cpv, &eff_slot, binpkg_repo, pkg.is_remote, is_live)
+            .check_binpkg_exclusion(
+                &eff_cpv,
+                &eff_slot,
+                binpkg_repo,
+                pkg.binhost.as_deref(),
+                pkg.is_remote,
+                is_live,
+            )
             .or_else(|| {
                 self.filters.check_binpkg_exclusion(
                     &pkg.cpv,
                     &pkg.slot,
                     binpkg_repo,
+                    pkg.binhost.as_deref(),
                     pkg.is_remote,
                     is_live,
                 )

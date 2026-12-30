@@ -499,3 +499,205 @@ fn low_speed_detector_aborts_trickle_and_burst_then_trickle_without_false_ttfb_a
         srv.abort();
     });
 }
+
+#[test]
+fn sec7_loopback_https_cross_origin_suppresses_netrc_while_same_origin_sends_it() {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    run_rt(async {
+        let dir = std::env::temp_dir().join(format!("mortis-sec7-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ca_cert_pem = dir.join("ca.pem");
+        let ca_key_pem = dir.join("ca.key");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_ext = dir.join("leaf.ext");
+        let cert_pem = dir.join("cert.pem");
+        let key_pem = dir.join("key.pem");
+        let run_ssl = |args: &[&str]| {
+            let st = Command::new("openssl")
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn openssl");
+            assert!(st.success(), "openssl failed for args: {args:?}");
+        };
+        run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-keyout",
+            ca_key_pem.to_str().unwrap(),
+            "-out",
+            ca_cert_pem.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=mortis-test-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ]);
+        run_ssl(&[
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-keyout",
+            key_pem.to_str().unwrap(),
+            "-out",
+            leaf_csr.to_str().unwrap(),
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ]);
+        std::fs::write(
+            &leaf_ext,
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+        )
+        .unwrap();
+        run_ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            leaf_csr.to_str().unwrap(),
+            "-CA",
+            ca_cert_pem.to_str().unwrap(),
+            "-CAkey",
+            ca_key_pem.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            cert_pem.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            leaf_ext.to_str().unwrap(),
+        ]);
+
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert_pem)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&ca_cert_pem)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let key = PrivateKeyDer::from_pem_file(&key_pem).unwrap();
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(ca_certs);
+
+        let netrc = dir.join(".netrc");
+        std::fs::write(
+            &netrc,
+            "machine 127.0.0.1 login binuser password binsecret\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&netrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heads_bg = Arc::clone(&heads);
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tls.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                heads_bg
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8(buf).unwrap());
+                let _ = tls
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let transport = HttpTransport::with_test_roots_and_netrc(roots, Some(netrc));
+
+        // 1. Same-origin HTTPS binhost URI (cross_origin = false): MUST attach .netrc Authorization.
+        let r_same = transport
+            .get(&Request::get(format!("https://{addr}/same.gpkg.tar")))
+            .await
+            .unwrap();
+        assert_eq!(r_same.status, 200);
+
+        // 2. Cross-origin HTTPS URI (cross_origin = true): MUST NOT attach .netrc Authorization.
+        let r_cross = transport
+            .get(&Request::get(format!("https://{addr}/cross.gpkg.tar")).with_cross_origin(true))
+            .await
+            .unwrap();
+        assert_eq!(r_cross.status, 200);
+
+        // 3. Cross-origin HTTPS URI even with embedded userinfo@: MUST NOT attach Authorization.
+        let r_cross_ui = transport
+            .get(
+                &Request::get(format!("https://evil:pass@{addr}/cross-ui.gpkg.tar"))
+                    .with_cross_origin(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_cross_ui.status, 200);
+
+        srv.await.unwrap();
+        let captured = heads.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(
+            captured[0]
+                .to_ascii_lowercase()
+                .contains("authorization: basic ymludxnlcjpiaw5zzwnyzxq="),
+            "same-origin HTTPS must send .netrc Authorization:\n{}",
+            captured[0]
+        );
+        assert!(
+            !captured[1].to_ascii_lowercase().contains("authorization:"),
+            "cross-origin URI must NOT send .netrc Authorization:\n{}",
+            captured[1]
+        );
+        assert!(
+            !captured[2].to_ascii_lowercase().contains("authorization:"),
+            "cross-origin URI must NOT send embedded userinfo@ Authorization:\n{}",
+            captured[2]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

@@ -199,6 +199,8 @@ async fn fetch_url<T: Transport + 'static>(
             url: url.to_owned(),
             range,
             if_range,
+            if_modified_since: None,
+            cross_origin: effect.cross_origin,
         };
         let reason = match shared.transport.get(&request).await {
             Err(TransportError::Unsupported(u)) => {
@@ -608,6 +610,7 @@ mod tests {
             fetch_restricted: false,
             signature: SignaturePolicy::Ignore,
             mtime: None,
+            cross_origin: false,
             owners: Vec::new(),
         }
     }

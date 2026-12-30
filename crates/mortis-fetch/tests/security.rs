@@ -67,6 +67,7 @@ fn s01_rejects_traversal_absolute_and_dot_paths_before_any_fs_write() {
                     mirrors: vec![],
                     local_mirrors: vec![],
                     gpg_dir: None,
+                    ro_distdirs: vec![],
                 },
                 distfiles: vec![dist(
                     bad_dist,
@@ -103,6 +104,7 @@ fn s01_rejects_traversal_absolute_and_dot_paths_before_any_fs_write() {
                     mirrors: vec![],
                     local_mirrors: vec![],
                     gpg_dir: None,
+                    ro_distdirs: vec![],
                 },
                 distfiles: vec![],
                 binpkgs: vec![binpkg(
@@ -421,6 +423,7 @@ fn s05_signature_required_fails_closed_for_non_gpkg_before_fs_or_network() {
                 mirrors: vec![],
                 local_mirrors: vec![],
                 gpg_dir: None,
+                ro_distdirs: vec![],
             },
             distfiles: vec![],
             binpkgs: vec![

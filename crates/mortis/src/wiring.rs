@@ -10,10 +10,10 @@ use mortis_exec::{
     BuildRunner, EmergeLog, ExecEventSink, MergeProvider, NativeMergeProvider, PortageBuildRunner,
     PortageMergeConfig, PortageMergeProvider, PortageRunnerConfig, WorldDeselect, WorldTargets,
 };
-use mortis_fetch::EventSink;
+use mortis_fetch::http::HttpTransport;
+use mortis_fetch::{BinhostRefreshOptions, EventSink, refresh_binhost_indexes};
 use mortis_kernel::{CapId, Capabilities, Fiber, weave};
-use mortis_plan::FetchManifest;
-use mortis_plan::SignaturePolicy;
+use mortis_plan::{FetchManifest, ResolveRequest, SignaturePolicy};
 use mortis_solver::{Engine as SolverEngine, SolverConfig, SolverData};
 use mortis_store::config::PortageConfig;
 use mortis_store::keyring::load_keyblocks;
@@ -37,11 +37,41 @@ pub(crate) fn load_portage_config(cfg: &SolverConfig) -> Result<PortageConfig, S
 }
 
 /// Loads repositories, VDB, and binpkgs in parallel using an already-loaded
-/// [`PortageConfig`], returning `(SolverData, load_ms)` measured strictly over
-/// index loading (excluding any preceding interactive prompt, `--sync`, or
-/// `pre-resolve` hook wait).
-pub(crate) fn load_solver_data(config: PortageConfig) -> Result<(SolverData, u64), String> {
-    SolverEngine::load_data_with_config(config).map_err(output::format_plan_error)
+/// [`PortageConfig`], refreshing remote binhost `Packages` indexes first when
+/// `request.getbinpkg` (`-g`/`-G`) is active (`PAR-3`).
+pub(crate) fn load_solver_data_for_request(
+    config: PortageConfig,
+    request: &ResolveRequest,
+    verbosity: Verbosity,
+    color: ColorChoice,
+) -> Result<(SolverData, u64), String> {
+    let mut in_memory = std::collections::BTreeMap::new();
+    if request.getbinpkg && !config.binrepos.is_empty() {
+        let transport = HttpTransport::from_make_conf(&config.make_conf);
+        let report = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(refresh_binhost_indexes(
+                &transport,
+                &config,
+                &BinhostRefreshOptions::default(),
+            )),
+            Err(err) => mortis_fetch::BinhostRefreshReport {
+                warnings: vec![format!("binhost refresh runtime failed: {err}")],
+                ..Default::default()
+            },
+        };
+        if verbosity != Verbosity::Quiet {
+            let warn = Style::for_stderr(color).paint("33;1", "warning:");
+            for msg in &report.warnings {
+                eprintln!("mortis: {warn} {msg}");
+            }
+        }
+        in_memory = report.in_memory_indexes;
+    }
+    SolverEngine::load_data_with_binhost_overrides(config, &in_memory)
+        .map_err(output::format_plan_error)
 }
 
 /// Builds the fetch engine's capability context from the plan and output mode.
@@ -603,5 +633,88 @@ mod tests {
             !bin_err.contains("no OpenPGP keyring loaded"),
             "NativeMergeProvider did not receive optional SignatureVerifier: {bin_err}"
         );
+    }
+
+    #[test]
+    fn par3_cli_wiring_refreshes_remote_binhost_only_when_getbinpkg_active() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("mortis-wiring-par3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let body = concat!(
+            "VERSION: 0\n",
+            "TIMESTAMP: 1700000000\n",
+            "TTL: 3600\n\n",
+            "CPV: app-misc/remote-demo-1.0\n",
+            "SLOT: 0\n",
+            "EAPI: 8\n",
+            "KEYWORDS: amd64\n",
+            "LICENSE: MIT\n",
+            "SIZE: 64\n",
+            "SHA512: aaaa\n",
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(reply.as_bytes());
+            }
+        });
+
+        let mut cfg = PortageConfig {
+            root: dir.clone(),
+            pkgdir: dir.join("pkgdir"),
+            binrepos: vec![mortis_store::config::BinrepoConfig {
+                name: "loopback".into(),
+                sync_uri: format!("http://{addr}/amd64"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg.make_conf.insert("no_proxy".into(), "127.0.0.1".into());
+
+        // 1. Without `-g`/`-G`: must NOT hit network.
+        let req_local = ResolveRequest::default();
+        let (data_no_g, _) = load_solver_data_for_request(
+            cfg.clone(),
+            &req_local,
+            Verbosity::Quiet,
+            ColorChoice::Never,
+        )
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(data_no_g.binpkgs.is_empty());
+
+        // 2. With `-g`: refreshes `Packages` into `<eroot>/var/cache/edb/binhost/...` and loads it!
+        let req_g = ResolveRequest {
+            getbinpkg: true,
+            ..ResolveRequest::default()
+        };
+        let (data_g, _) =
+            load_solver_data_for_request(cfg, &req_g, Verbosity::Quiet, ColorChoice::Never)
+                .unwrap();
+        srv.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(data_g.binpkgs.len(), 1);
+        assert_eq!(
+            data_g.binpkgs.packages[0].cpv.to_string(),
+            "app-misc/remote-demo-1.0"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

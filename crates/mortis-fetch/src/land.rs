@@ -254,7 +254,7 @@ fn create_private_temp(path: &Path) -> io::Result<(File, FileId)> {
     Ok((file, file_id(&meta)))
 }
 
-fn current_effective_uid() -> u32 {
+pub(crate) fn current_effective_uid() -> u32 {
     if mortis_store::hooks::is_effective_root() {
         return 0;
     }
@@ -365,21 +365,55 @@ pub(crate) fn verify_open_file(
 }
 
 /// Inspects `effect`'s final and temp paths without following symlinks or
-/// blocking on FIFOs. With `mutate`, unusable regular temp files are removed
+/// blocking on FIFOs (except verified distfile symlinks pointing inside a
+/// configured `PORTAGE_RO_DISTDIRS` directory, `PAR-11`). With `mutate`,
+/// unusable regular temp files (and stale RO distfile symlinks) are removed
 /// (never in dry runs).
 pub(crate) fn inspect(
     effect: &FetchEffect,
     mutate: bool,
     resume_min_size: u64,
     checksum_filter: &ChecksumFilter,
+    ro_distdirs: &[PathBuf],
 ) -> io::Result<Local> {
     verify_containment(&effect.root, &effect.dest)?;
     let corrupt = match fs::symlink_metadata(&effect.dest) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(invalid_input(format!(
-                "refusing symlink at destination: {}",
-                effect.dest.display()
-            )));
+            let link_target = fs::read_link(&effect.dest)?;
+            if effect.kind == ItemKind::Distfile
+                && !ro_distdirs.is_empty()
+                && crate::ro_distdirs::is_contained_in_ro_distdirs(&link_target, ro_distdirs)
+            {
+                let verified =
+                    open_regular_readonly(&link_target)
+                        .ok()
+                        .and_then(|(mut file, id)| {
+                            verify_open_file(
+                                &mut file,
+                                &link_target,
+                                effect.size,
+                                &effect.digests,
+                                effect.digest_policy(),
+                                checksum_filter,
+                            )
+                            .ok()
+                            .map(|()| (file, id))
+                        });
+                if let Some((file, id)) = verified {
+                    return Ok(Local::Present { file, id });
+                }
+                if mutate {
+                    remove_if_exists(&effect.dest)?;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                return Err(invalid_input(format!(
+                    "refusing symlink at destination: {}",
+                    effect.dest.display()
+                )));
+            }
         }
         Ok(meta) if meta.is_dir() => {
             return Err(io::Error::other(format!(
@@ -628,12 +662,13 @@ mod tests {
             fetch_restricted: false,
             signature: SignaturePolicy::Ignore,
             mtime: None,
+            cross_origin: false,
             owners: vec![],
         }
     }
 
     fn inspect_default(e: &FetchEffect, mutate: bool) -> io::Result<Local> {
-        inspect(e, mutate, RESUME_MIN_SIZE, &ChecksumFilter::default())
+        inspect(e, mutate, RESUME_MIN_SIZE, &ChecksumFilter::default(), &[])
     }
 
     #[test]
@@ -652,7 +687,7 @@ mod tests {
         assert!(temp.exists(), "dry inspection never deletes");
         // Custom PORTAGE_FETCH_RESUME_MIN_SIZE = 512 bytes resumes 1000-byte temp.
         assert!(matches!(
-            inspect(&e, false, 512, &ChecksumFilter::default()).unwrap(),
+            inspect(&e, false, 512, &ChecksumFilter::default(), &[]).unwrap(),
             Local::Missing { resume: 1000, .. }
         ));
         assert_eq!(resume(true), 0);

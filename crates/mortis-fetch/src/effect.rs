@@ -89,6 +89,9 @@ pub struct FetchEffect {
     pub signature: SignaturePolicy,
     /// Modification time to apply after landing (binpkg `_mtime_`).
     pub mtime: Option<i64>,
+    /// Suppresses `.netrc` / `Authorization` attachment for cross-origin
+    /// binhost `Packages` `URI:` overrides (`SEC-7`).
+    pub cross_origin: bool,
     /// Referencing CPVs.
     pub owners: Vec<String>,
 }
@@ -141,6 +144,7 @@ impl Effect for FetchEffect {
 
     fn absorb(&mut self, duplicate: Self) {
         self.fetch_restricted &= duplicate.fetch_restricted;
+        self.cross_origin |= duplicate.cross_origin;
         for owner in duplicate.owners {
             if !self.owners.contains(&owner) {
                 self.owners.push(owner);
@@ -331,6 +335,7 @@ pub fn plan(
             fetch_restricted: d.restrict.fetch,
             signature: SignaturePolicy::Ignore,
             mtime: None,
+            cross_origin: false,
             owners: d.owners.clone(),
         };
         plan.insert(&item, effect)?;
@@ -379,6 +384,7 @@ pub fn plan(
             fetch_restricted: false,
             signature: b.signature,
             mtime: b.mtime,
+            cross_origin: b.cross_origin,
             owners: vec![b.cpv.clone()],
         };
         plan.insert(&item, effect)?;

@@ -231,6 +231,7 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
                 priority: 10,
                 verify_signature: Some(true),
                 frozen: false,
+                ..Default::default()
             },
             BinrepoConfig {
                 name: "tampered".into(),
@@ -239,6 +240,7 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
                 priority: 5,
                 verify_signature: None,
                 frozen: false,
+                ..Default::default()
             },
             BinrepoConfig {
                 name: "unsigned-req".into(),
@@ -247,6 +249,7 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
                 priority: 5,
                 verify_signature: Some(true),
                 frozen: false,
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -335,6 +338,7 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
             priority: 10,
             verify_signature: Some(true),
             frozen: false,
+            ..Default::default()
         }],
         ..Default::default()
     };

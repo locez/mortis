@@ -20,7 +20,7 @@ use mortis_pms::{Cpn, Cpv, DepExpr, SrcUriEntry, SrcUriRestrict};
 use mortis_store::cache::RepoPkg;
 use mortis_store::config::{BinrepoConfig, PortageConfig};
 use mortis_store::manifest::parse_manifest;
-use mortis_store::packages::BinpkgEntry;
+use mortis_store::packages::{BinpkgEntry, validate_remote_packages_uri};
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 
 use crate::dag::OrderedPlan;
@@ -384,6 +384,7 @@ fn build_settings(config: &PortageConfig) -> Settings {
         mirrors: filter_urls(&config.gentoo_mirrors),
         local_mirrors: filter_urls(&config.local_mirrors),
         gpg_dir: config.gpg_dir.clone(),
+        ro_distdirs: config.effective_ro_distdirs(),
     }
 }
 
@@ -558,21 +559,25 @@ fn expand_file_uris(
 }
 
 fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binpkg, PlanError> {
-    let base_uri = pkg
+    let raw_base_uri = pkg
         .base_uri
         .as_deref()
         .ok_or_else(|| PlanError::Source(format!("remote binpkg {} missing base URI", pkg.cpv)))?;
-    let rel_str = pkg.path.to_string_lossy();
-    let remote_uri = format!(
-        "{}/{}",
-        base_uri.trim_end_matches('/'),
-        rel_str.trim_start_matches('/')
-    );
-
     let binrepo: Option<&BinrepoConfig> = pkg
         .binhost
         .as_deref()
         .and_then(|name| config.binrepos.iter().find(|b| b.name == name));
+    let sync_uri = binrepo.map(|b| b.sync_uri.as_str());
+    let (validated_base_uri, uri_cross_origin) =
+        validate_remote_packages_uri(raw_base_uri, sync_uri).map_err(|e| {
+            PlanError::Source(format!("invalid remote binpkg URI for {}: {e}", pkg.cpv))
+        })?;
+    let rel_str = pkg.path.to_string_lossy();
+    let remote_uri = format!(
+        "{}/{}",
+        validated_base_uri.trim_end_matches('/'),
+        rel_str.trim_start_matches('/')
+    );
 
     let (dest_path, base_dir) = if let Some(loc) = binrepo.and_then(|b| b.location.as_ref()) {
         // binrepos.conf `location`: relative `<PATH>` under explicit `base_dir`.
@@ -595,6 +600,7 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
         digests: pkg.digests.clone(),
         signature,
         mtime: pkg.mtime,
+        cross_origin: pkg.cross_origin_uri || uri_cross_origin,
     })
 }
 

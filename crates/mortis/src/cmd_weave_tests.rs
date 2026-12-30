@@ -559,6 +559,7 @@ fn run_scheduler_promotes_failed_cpv_on_finalize_wave_err_and_unregisters_signal
             mirrors: Vec::new(),
             local_mirrors: Vec::new(),
             gpg_dir: None,
+            ro_distdirs: Vec::new(),
         },
         distfiles: Vec::new(),
         binpkgs: Vec::new(),

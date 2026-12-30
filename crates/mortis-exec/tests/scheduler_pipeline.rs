@@ -51,6 +51,7 @@ fn pipelined_fetch_overlaps_with_build_and_merge() {
                 mirrors: Vec::new(),
                 local_mirrors: Vec::new(),
                 gpg_dir: None,
+                ro_distdirs: Vec::new(),
             },
             distfiles: vec![
                 Distfile {
@@ -229,6 +230,7 @@ fn bdepend_depend_and_binpkg_idepend_barriers_are_enforced() {
                 mirrors: Vec::new(),
                 local_mirrors: Vec::new(),
                 gpg_dir: None,
+                ro_distdirs: Vec::new(),
             },
             distfiles: Vec::new(),
             binpkgs: vec![Binpkg {
@@ -242,6 +244,7 @@ fn bdepend_depend_and_binpkg_idepend_barriers_are_enforced() {
                 digests: digests_of(&bin_bytes),
                 signature: SignaturePolicy::Ignore,
                 mtime: None,
+                cross_origin: false,
             }],
         };
 

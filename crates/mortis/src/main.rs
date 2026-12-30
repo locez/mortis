@@ -283,7 +283,8 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (mut data, load_ms) = wiring::load_solver_data(config)?;
+    let (mut data, load_ms) =
+        wiring::load_solver_data_for_request(config, &args.request, args.verbosity, args.color)?;
     spin.set_message("Resolving dependencies...");
     let mut plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
     spin.stop();
@@ -402,7 +403,8 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 && !args.emit_plan
                 && args.verbosity != Verbosity::Quiet;
             let mut spin = Spinner::start("Loading repositories...", spin_ok, args.color);
-            let (mut data, load_ms) = wiring::load_solver_data(config)?;
+            let (mut data, load_ms) =
+                wiring::load_solver_data_for_request(config, &req, args.verbosity, args.color)?;
             spin.set_message("Resolving dependencies...");
             let solver = SolverEngine::new(cfg);
             let plan = solver.resolve_with_hydration(&mut data, &req, load_ms);

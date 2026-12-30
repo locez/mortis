@@ -168,6 +168,14 @@ impl HttpTransport {
         t
     }
 
+    #[cfg(test)]
+    fn with_test_roots_and_netrc(roots: rustls::RootCertStore, netrc: Option<PathBuf>) -> Self {
+        let mut t = Self::from_roots(roots, None);
+        t.proxy = Some(ProxyConfig::default());
+        t.netrc_override = netrc;
+        t
+    }
+
     fn redirect_chain_timeout(&self) -> Duration {
         #[cfg(test)]
         if let Some(d) = self.redirect_timeout_override {
@@ -219,26 +227,26 @@ impl HttpTransport {
             }
             Some(_) => {}
         }
+        // Once a request has crossed an origin boundary (either via redirect or
+        // via a cross-origin binhost `Packages` `URI:` header, `SEC-7`), never
+        // attach `Authorization` or consult `.netrc`.
+        if state.cross_origin {
+            return None;
+        }
         if let Some(creds) = credentials_from_uri(uri) {
             let header = creds.basic_header_value();
-            if !state.cross_origin
-                && let Some(orig) = origin
-            {
+            if let Some(orig) = origin {
                 state.origin_auth = Some((orig, header.clone()));
             }
             return Some(header);
         }
-        if !state.cross_origin
-            && let (Some(cur), Some((orig, header))) = (&origin, state.origin_auth.as_ref())
+        if let (Some(cur), Some((orig, header))) = (&origin, state.origin_auth.as_ref())
             && cur == orig
         {
             return Some(header.clone());
         }
         // `.netrc` Basic auth is strictly restricted to HTTPS requests that
         // have never crossed an origin boundary.
-        if state.cross_origin {
-            return None;
-        }
         let orig = origin.filter(|o| o.https)?;
         let host = orig.host.clone();
         let netrc_path = self.netrc_path()?;
@@ -411,6 +419,9 @@ where
     }
     if let Some(pauth) = proxy_authorization {
         builder = builder.header(header::PROXY_AUTHORIZATION, pauth);
+    }
+    if let Some(ims) = &request.if_modified_since {
+        builder = builder.header(header::IF_MODIFIED_SINCE, ims);
     }
     if let Some(range) = request.range {
         builder = builder.header(header::RANGE, range.to_string());
@@ -654,7 +665,10 @@ impl Body for HttpBody {
 impl HttpTransport {
     async fn get_inner(&self, request: &Request) -> Result<Response<HttpBody>, TransportError> {
         let mut url = strip_fragment(&request.url).to_owned();
-        let mut auth_state = AuthState::default();
+        let mut auth_state = AuthState {
+            cross_origin: request.cross_origin,
+            ..AuthState::default()
+        };
         for _ in 0..=MAX_REDIRECTS {
             let uri: Uri = url
                 .parse()
@@ -680,6 +694,7 @@ impl HttpTransport {
                 accept_ranges: header_str(headers, header::ACCEPT_RANGES)
                     .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("bytes"))),
                 etag: header_str(headers, header::ETAG).map(str::to_owned),
+                last_modified: header_str(headers, header::LAST_MODIFIED).map(str::to_owned),
                 retry_after: header_str(headers, header::RETRY_AFTER)
                     .and_then(|v| v.trim().parse().ok())
                     .map(Duration::from_secs),

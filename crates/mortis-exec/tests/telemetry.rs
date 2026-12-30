@@ -136,6 +136,7 @@ fn fetch_retry_forwards_mortis_fetch_failover_to_exec_event() {
                 mirrors: Vec::new(),
                 local_mirrors: Vec::new(),
                 gpg_dir: None,
+                ro_distdirs: Vec::new(),
             },
             distfiles: vec![Distfile {
                 filename: "pkg.tar.gz".into(),

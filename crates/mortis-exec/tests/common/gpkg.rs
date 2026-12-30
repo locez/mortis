@@ -300,6 +300,7 @@ pub fn local_binpkg_entry(cpv: &str, slot: &str, path: PathBuf) -> BinpkgEntry {
         digests: BTreeMap::new(),
         path,
         base_uri: None,
+        cross_origin_uri: false,
         binhost: None,
         is_remote: false,
         verify_signature: None,
