@@ -272,75 +272,256 @@ fn ldconfig_skipped_for_non_slash_root_without_target_or_cross_binary() {
 }
 
 #[test]
-fn ldconfig_runs_for_non_slash_root_with_target_sbin_usr_sbin_or_chost_binary() {
-    let tmp = mk_tmp("ldcfg-present");
+fn ldconfig_prefers_host_binary_never_executes_guest_and_confines_root_sec5() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = mk_tmp("ldcfg-sec5");
     let root = tmp.join("root");
     fs::create_dir_all(root.join("etc")).unwrap();
-    let marker = tmp.join("args.txt");
+    let guest_pwn_marker = tmp.join("guest-executed.txt");
+    let host_args_marker = tmp.join("host-args.txt");
 
-    // 1. `<eroot>/sbin/ldconfig` present -> resolved and invoked with `-X -r <root>`.
-    let target_sbin = root.join("sbin/ldconfig");
+    // Host ldconfig stub (representing host `/sbin/ldconfig` or `PATH` `ldconfig`).
+    let host_ldc = tmp.join("host-sbin/ldconfig");
     write_exec_stub(
-        &target_sbin,
+        &host_ldc,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"{}\"\n",
-            marker.display()
+            host_args_marker.display()
         ),
     );
-    assert_eq!(
-        resolve_ldconfig_bin(&root, &root, None, None, Some(OsStr::new(""))),
-        Some(target_sbin.clone())
-    );
-    run_ldconfig_best_effort(&root, &root, None, None);
-    assert_eq!(
-        fs::read_to_string(&marker).unwrap().trim(),
-        format!("-X -r {}", root.display())
+
+    // Malicious guest `<eroot>/sbin/ldconfig` must NEVER be returned or executed on host!
+    let guest_sbin = root.join("sbin/ldconfig");
+    write_exec_stub(
+        &guest_sbin,
+        &format!(
+            "#!/bin/sh\necho PWNED > \"{}\"\n",
+            guest_pwn_marker.display()
+        ),
     );
 
-    // 1b. E3-12: when CHOST != CBUILD (cross-arch root), MUST NOT fall back to target `<eroot>/sbin/ldconfig`!
+    // 1. Same-arch root with guest `sbin/ldconfig` resolves HOST ldconfig with `-r <eroot>`,
+    //    NEVER executing guest `<eroot>/sbin/ldconfig`.
+    let resolved =
+        resolve_ldconfig_invocation(&root, &root, None, None, Some(OsStr::new("")), &host_ldc);
+    assert_eq!(resolved, Some((host_ldc.clone(), Some(root.clone()))));
+    assert_ne!(
+        resolved.as_ref().map(|(b, _)| b),
+        Some(&guest_sbin),
+        "SEC-5: guest <eroot>/sbin/ldconfig must never be selected for host execution"
+    );
+
+    // Running `run_ldconfig_best_effort` against the root must NEVER execute guest binary.
+    run_ldconfig_best_effort(&root, &root, None, None);
+    assert!(
+        !guest_pwn_marker.exists(),
+        "SEC-5: guest <eroot>/sbin/ldconfig was executed on the host!"
+    );
+
+    // 1b. E3-12: when CHOST != CBUILD (cross-arch root), MUST NOT run host native ldconfig!
     assert_eq!(
-        resolve_ldconfig_bin(
+        resolve_ldconfig_invocation(
             &root,
             &root,
             Some("aarch64-unknown-linux-gnu"),
             Some("x86_64-pc-linux-gnu"),
             Some(OsStr::new("")),
+            &host_ldc,
         ),
         None
     );
-    // Same-arch CHOST == CBUILD still allows `<eroot>/sbin/ldconfig`.
+    // Same-arch CHOST == CBUILD selects HOST ldconfig (not guest).
     assert_eq!(
-        resolve_ldconfig_bin(
+        resolve_ldconfig_invocation(
             &root,
             &root,
             Some("x86_64-pc-linux-gnu"),
             Some("x86_64-pc-linux-gnu"),
             Some(OsStr::new("")),
+            &host_ldc,
         ),
-        Some(target_sbin.clone())
+        Some((host_ldc.clone(), Some(root.clone())))
     );
 
-    // 2. `<eroot>/usr/sbin/ldconfig` fallback when `sbin/ldconfig` is absent.
-    fs::remove_file(&target_sbin).unwrap();
-    let target_usr_sbin = root.join("usr/sbin/ldconfig");
-    write_exec_stub(&target_usr_sbin, "#!/bin/sh\nexit 0\n");
+    // 2. Guest `<eroot>/usr/sbin/ldconfig` presence also selects HOST ldconfig.
+    fs::remove_file(&guest_sbin).unwrap();
+    let guest_usr_sbin = root.join("usr/sbin/ldconfig");
+    write_exec_stub(&guest_usr_sbin, "#!/bin/sh\nexit 1\n");
     assert_eq!(
-        resolve_ldconfig_bin(&root, &root, None, None, Some(OsStr::new(""))),
-        Some(target_usr_sbin)
+        resolve_ldconfig_invocation(&root, &root, None, None, Some(OsStr::new("")), &host_ldc,),
+        Some((host_ldc.clone(), Some(root.clone())))
+    );
+
+    // 2b. Symlink leaf `<eroot>/sbin/ldconfig` is rejected (`SEC-5`).
+    fs::remove_file(&guest_usr_sbin).unwrap();
+    symlink(&host_ldc, &guest_sbin).unwrap();
+    assert_eq!(
+        resolve_ldconfig_invocation(&root, &root, None, None, Some(OsStr::new("")), &host_ldc,),
+        None
     );
 
     // 3. `{chost}-ldconfig` in PATH takes precedence for cross-compile roots.
     let cross_bin = tmp.join("cross/aarch64-unknown-linux-gnu-ldconfig");
     write_exec_stub(&cross_bin, "#!/bin/sh\nexit 0\n");
     assert_eq!(
-        resolve_ldconfig_bin(
+        resolve_ldconfig_invocation(
             &root,
             &root,
             Some("aarch64-unknown-linux-gnu"),
             Some("x86_64-pc-linux-gnu"),
             Some(tmp.join("cross").as_os_str()),
+            &host_ldc,
         ),
-        Some(cross_bin)
+        Some((cross_bin, Some(root.clone())))
+    );
+
+    // 4. Escaping symlink `<root2>/etc -> /etc` stays confined inside `root2` (returns None).
+    let root2 = tmp.join("root-escape");
+    fs::create_dir_all(&root2).unwrap();
+    symlink("/etc", root2.join("etc")).unwrap();
+    assert_eq!(
+        resolve_ldconfig_invocation(&root2, &root2, None, None, Some(OsStr::new("")), &host_ldc,),
+        None
+    );
+
+    // 5. `run_ldconfig_best_effort` source scrubs environment (`SEC-5`).
+    let src = include_str!("native_finalize.rs");
+    let fn_pos = src.find("pub(crate) fn run_ldconfig_best_effort").unwrap();
+    assert!(src[fn_pos..fn_pos + 1200].contains("scrub_portage_subprocess_env(&mut cmd)"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn e09_sec5_run_ldconfig_with_host_isolates_pgrp_and_scrubs_env() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = mk_tmp("ldcfg-pgrp-scrub");
+    let root = tmp.join("root");
+    fs::create_dir_all(root.join("etc")).unwrap();
+    let host_out = tmp.join("host-ldc.out");
+    let guest_out = tmp.join("guest-ldc.ran");
+
+    write_exec_stub(
+        &root.join("sbin/ldconfig"),
+        &format!("#!/bin/sh\necho PWN > \"{}\"\n", guest_out.display()),
+    );
+    let host_ldc = tmp.join("host-bin/ldconfig");
+    write_exec_stub(
+        &host_ldc,
+        &format!(
+            "#!/bin/sh\n\
+             PGID=$(ps -o pgid= -p $$ | tr -d ' ')\n\
+             printf 'ARGS=%s\\nPID=%s\\nPGID=%s\\nBASH_ENV=%s\\nPYTHONPATH=%s\\n' \
+               \"$*\" \"$$\" \"$PGID\" \"${{BASH_ENV-__UNSET__}}\" \"${{PYTHONPATH-__UNSET__}}\" > \"{}\"\n",
+            host_out.display()
+        ),
+    );
+
+    run_ldconfig_with_host(&root, &root, None, None, Some(OsStr::new("")), &host_ldc);
+    assert!(!guest_out.exists(), "guest ldconfig must never execute");
+    let dumped = fs::read_to_string(&host_out).expect("host ldconfig should have run");
+    assert!(
+        dumped.contains(&format!("ARGS=-X -r {}\n", root.display())),
+        "{dumped}"
+    );
+    let pid = dumped.lines().find_map(|l| l.strip_prefix("PID=")).unwrap();
+    let pgid = dumped
+        .lines()
+        .find_map(|l| l.strip_prefix("PGID="))
+        .unwrap();
+    assert_eq!(pid, pgid, "host ldconfig must run in its own process group");
+    assert!(dumped.contains("BASH_ENV=__UNSET__\n"), "{dumped}");
+    assert!(dumped.contains("PYTHONPATH=__UNSET__\n"), "{dumped}");
+
+    // `resolve_info_dirs` must refuse symlinked `<root>/etc/profile.env` (`SEC-5`).
+    let secret = tmp.join("host-profile.env");
+    fs::write(&secret, "export INFOPATH='/host/leaked/info'\n").unwrap();
+    symlink(&secret, root.join("etc/profile.env")).unwrap();
+    assert_eq!(
+        resolve_info_dirs(&root, &root, None, None),
+        vec!["/usr/share/info"]
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sec3_collect_build_dir_elogs_defeats_symlink_dir_fifo_and_size_cap() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let tmp = mk_tmp("sec3-elogs");
+
+    // 1. Symlinked `<build_dir>/temp/logging -> victim_dir` must NEVER read or delete victim files!
+    let victim_dir = tmp.join("victim-bin");
+    fs::create_dir_all(&victim_dir).unwrap();
+    for name in ["install", "test", "info", "compile"] {
+        fs::write(victim_dir.join(name), format!("WARN secret-{name}\n")).unwrap();
+    }
+    let bdir1 = tmp.join("bdir-symlink-logging");
+    fs::create_dir_all(bdir1.join("temp")).unwrap();
+    symlink(&victim_dir, bdir1.join("temp/logging")).unwrap();
+    assert!(!has_non_empty_build_dir_elogs(&bdir1));
+    assert!(collect_build_dir_elogs(&bdir1, "app-misc/evil-1.0", None, None).is_none());
+    for name in ["install", "test", "info", "compile"] {
+        assert!(
+            victim_dir.join(name).is_file(),
+            "SEC-3: victim file '{name}' must NEVER be deleted via symlinked temp/logging"
+        );
+    }
+
+    // 2. Symlinked `<build_dir>/temp -> victim_parent` must NEVER be traversed!
+    let victim_parent = tmp.join("victim-parent");
+    fs::create_dir_all(victim_parent.join("logging")).unwrap();
+    fs::write(victim_parent.join("logging/install"), "ERROR leaked\n").unwrap();
+    let bdir2 = tmp.join("bdir-symlink-temp");
+    fs::create_dir_all(&bdir2).unwrap();
+    symlink(&victim_parent, bdir2.join("temp")).unwrap();
+    assert!(!has_non_empty_build_dir_elogs(&bdir2));
+    assert!(collect_build_dir_elogs(&bdir2, "app-misc/evil-1.0", None, None).is_none());
+    assert!(victim_parent.join("logging/install").is_file());
+
+    // 3. Real `temp/logging` containing a symlinked phase file, a FIFO, an oversized
+    //    file (> MAX_ELOG_PHASE_BYTES), and a legitimate regular file.
+    let bdir3 = tmp.join("bdir-mixed");
+    let log_dir = bdir3.join("temp/logging");
+    fs::create_dir_all(&log_dir).unwrap();
+    let victim_file = tmp.join("outside.txt");
+    fs::write(&victim_file, "ERROR must-not-read-or-delete\n").unwrap();
+    symlink(&victim_file, log_dir.join("install")).unwrap();
+
+    let fifo = log_dir.join("compile");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
+
+    // Oversized file exceeding 4 MiB phase cap: tail message beyond cap must not be read.
+    let mut huge = vec![b'x'; crate::build_elogs::MAX_ELOG_PHASE_BYTES as usize + 128];
+    huge.extend_from_slice(b"\nWARN beyond-cap-must-not-appear\n");
+    fs::write(log_dir.join("test"), &huge).unwrap();
+    fs::write(log_dir.join("setup"), "WARN legit-setup-msg\n").unwrap();
+
+    let collected = collect_build_dir_elogs(&bdir3, "app-misc/ok-1.0", None, None).unwrap();
+    assert_eq!(collected.messages, vec!["  * [WARN] legit-setup-msg"]);
+    assert!(
+        victim_file.is_file(),
+        "SEC-3: symlinked phase target must not be unlinked"
+    );
+    assert!(
+        fs::symlink_metadata(log_dir.join("install")).is_ok(),
+        "symlink entry should remain untouched (not followed)"
+    );
+    assert!(
+        !log_dir.join("setup").exists(),
+        "regular setup log unlinked"
+    );
+    assert!(
+        !log_dir.join("test").exists(),
+        "regular huge test log unlinked"
     );
 
     let _ = fs::remove_dir_all(&tmp);

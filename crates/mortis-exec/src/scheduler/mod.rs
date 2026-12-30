@@ -39,6 +39,7 @@ use crate::admission::{
     HostMetrics, HostProbe, LinuxHostProbe, PackageHint, existing_caps_for_pkg,
     portage_tmpdir_override, sandbox_write_for_pkg_os, scan_ebuild_checkreqs_memory,
 };
+use crate::build_elogs::merge_elogs;
 use crate::emerge_log::{EmergeLog, format_wave_args};
 use crate::jobserver::FifoJobserver;
 use crate::plan_dag::{CompiledWave, compile_wave};
@@ -307,12 +308,21 @@ impl Scheduler {
             if let Some(log) = &svc.emerge_log {
                 log.log_wave_end_async(false).await;
             }
+            let elogs = merge_elogs(
+                svc.runner
+                    .drain_elogs()
+                    .into_iter()
+                    .chain(svc.merger.drain_elogs()),
+            );
             return Ok(state.into_report(
                 wave,
                 true,
                 wave_start,
                 svc.sink.as_deref(),
-                FinalizeOutcome::default(),
+                FinalizeOutcome {
+                    elogs,
+                    ..FinalizeOutcome::default()
+                },
             ));
         }
 
@@ -872,6 +882,10 @@ impl Scheduler {
         };
         match finalize_res {
             Ok(mut finalize) => {
+                let runner_elogs = svc.runner.drain_elogs();
+                if !runner_elogs.is_empty() {
+                    finalize.elogs = merge_elogs(runner_elogs.into_iter().chain(finalize.elogs));
+                }
                 if deselect.is_empty() {
                     finalize.deselected_world.clear();
                 }

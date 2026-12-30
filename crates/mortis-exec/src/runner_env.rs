@@ -4,18 +4,29 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
+use mortis_plan::ElogEntry;
 use mortis_pms::{Cpv, IuseEntry, Keyword, Slot, parse_iuse};
 use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator, eval_token_expr};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::safe_fs::read_regular_to_string_nofollow;
+use crate::build_elogs::{
+    collect_build_dir_elogs, has_non_echo_elog_modules, has_non_empty_build_dir_elogs,
+};
+use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
+use crate::safe_fs::{
+    ensure_real_dir_chain, read_regular_to_string_nofollow, remove_path_nofollow,
+    verify_existing_real_dir_chain, verify_real_dir,
+};
+use crate::seam::BuildTask;
 
 /// Upper bound when reading small `build-info/` control files (`S-06`).
 pub(crate) const MAX_BUILD_INFO_BYTES: u64 = 1024 * 1024;
@@ -250,90 +261,414 @@ pub(crate) struct ScannedEbuildTestMeta {
     pub(crate) keywords: Vec<Keyword>,
 }
 
+#[derive(Clone, Copy)]
+enum ScannedVar {
+    Eapi,
+    Iuse,
+    Restrict,
+    Properties,
+    Keywords,
+}
+
+#[derive(Default)]
+struct RawScannedFields {
+    eapi: String,
+    iuse_raw: String,
+    restrict: String,
+    properties: String,
+    keywords_raw: String,
+}
+
+impl RawScannedFields {
+    fn assign(&mut self, var: ScannedVar, append: bool, val: &str) {
+        match var {
+            ScannedVar::Eapi => self.eapi = val.trim().to_owned(),
+            ScannedVar::Iuse => push_scanned_field(&mut self.iuse_raw, append, val),
+            ScannedVar::Restrict => push_scanned_field(&mut self.restrict, append, val),
+            ScannedVar::Properties => push_scanned_field(&mut self.properties, append, val),
+            ScannedVar::Keywords => push_scanned_field(&mut self.keywords_raw, append, val),
+        }
+    }
+}
+
+fn push_scanned_field(dst: &mut String, append: bool, val: &str) {
+    let trimmed = val.trim();
+    if append {
+        if !dst.is_empty() && !trimmed.is_empty() {
+            dst.push(' ');
+        }
+    } else {
+        dst.clear();
+    }
+    dst.push_str(trimmed);
+}
+
+fn match_var_assignment(line: &str) -> Option<(ScannedVar, bool, &str)> {
+    const VARS: &[(&str, ScannedVar)] = &[
+        ("EAPI", ScannedVar::Eapi),
+        ("IUSE", ScannedVar::Iuse),
+        ("RESTRICT", ScannedVar::Restrict),
+        ("PROPERTIES", ScannedVar::Properties),
+        ("KEYWORDS", ScannedVar::Keywords),
+    ];
+    for &(name, var) in VARS {
+        if let Some(after) = line.strip_prefix(name) {
+            if let Some(rest) = after.strip_prefix("+=") {
+                return Some((var, true, rest));
+            }
+            if let Some(rest) = after.strip_prefix('=') {
+                return Some((var, false, rest));
+            }
+        }
+    }
+    None
+}
+
+fn find_closing_quote(s: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if quote == '"' && escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == '"' && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 pub(crate) fn scan_ebuild_test_meta(ebuild_path: &Path) -> Option<ScannedEbuildTestMeta> {
     let text = fs::read_to_string(ebuild_path).ok()?;
-    let mut eapi = "0".to_owned();
-    let mut iuse_raw = String::new();
-    let mut restrict = String::new();
-    let mut properties = String::new();
-    let mut keywords_raw = String::new();
+    let mut fields = RawScannedFields {
+        eapi: "0".to_owned(),
+        ..RawScannedFields::default()
+    };
+
+    // Active multiline quoted assignment: `(var, quote_char, append, accumulated_value)`.
+    let mut multiline_quote: Option<(ScannedVar, char, bool, String)> = None;
+    // Active unquoted backslash-continued assignment: `(var, append, accumulated_value)`.
+    let mut multiline_bs: Option<(ScannedVar, bool, String)> = None;
 
     for raw_line in text.lines() {
+        if let Some((var, quote, append, mut acc)) = multiline_quote.take() {
+            if let Some(end) = find_closing_quote(raw_line, quote) {
+                let piece = raw_line[..end].trim();
+                if !piece.is_empty() {
+                    if !acc.is_empty() {
+                        acc.push(' ');
+                    }
+                    acc.push_str(piece);
+                }
+                fields.assign(var, append, &acc);
+            } else {
+                let piece = raw_line.trim();
+                if !piece.is_empty() {
+                    if !acc.is_empty() {
+                        acc.push(' ');
+                    }
+                    acc.push_str(piece);
+                }
+                multiline_quote = Some((var, quote, append, acc));
+            }
+            continue;
+        }
+
+        if let Some((var, append, mut acc)) = multiline_bs.take() {
+            let trimmed = raw_line.trim();
+            if let Some(before_bs) = trimmed.strip_suffix('\\') {
+                let piece = before_bs.trim();
+                if !piece.is_empty() {
+                    if !acc.is_empty() {
+                        acc.push(' ');
+                    }
+                    acc.push_str(piece);
+                }
+                multiline_bs = Some((var, append, acc));
+            } else {
+                let piece = trimmed.split('#').next().unwrap_or(trimmed).trim();
+                if !piece.is_empty() {
+                    if !acc.is_empty() {
+                        acc.push(' ');
+                    }
+                    acc.push_str(piece);
+                }
+                fields.assign(var, append, &acc);
+            }
+            continue;
+        }
+
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(v) = extract_shell_var(line, "EAPI") {
-            eapi = v;
-        } else if let Some((append, v)) = extract_shell_var_or_append(line, "IUSE") {
-            if append && !iuse_raw.is_empty() {
-                iuse_raw.push(' ');
-            } else if !append {
-                iuse_raw.clear();
+        let Some((var, append, rhs_raw)) = match_var_assignment(line) else {
+            continue;
+        };
+        let rhs = rhs_raw.trim();
+        if let Some(quote) = rhs.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let inner = &rhs[quote.len_utf8()..];
+            if let Some(end) = find_closing_quote(inner, quote) {
+                fields.assign(var, append, &inner[..end]);
+            } else {
+                multiline_quote = Some((var, quote, append, inner.trim().to_owned()));
             }
-            iuse_raw.push_str(&v);
-        } else if let Some((append, v)) = extract_shell_var_or_append(line, "RESTRICT") {
-            if append && !restrict.is_empty() {
-                restrict.push(' ');
-            } else if !append {
-                restrict.clear();
-            }
-            restrict.push_str(&v);
-        } else if let Some((append, v)) = extract_shell_var_or_append(line, "PROPERTIES") {
-            if append && !properties.is_empty() {
-                properties.push(' ');
-            } else if !append {
-                properties.clear();
-            }
-            properties.push_str(&v);
-        } else if let Some(v) = extract_shell_var(line, "KEYWORDS") {
-            keywords_raw = v;
+        } else if let Some(before_bs) = rhs.strip_suffix('\\') {
+            multiline_bs = Some((var, append, before_bs.trim().to_owned()));
+        } else {
+            let val = rhs.split('#').next().unwrap_or(rhs).trim();
+            fields.assign(var, append, val);
         }
     }
 
-    let iuse = parse_iuse(&iuse_raw).unwrap_or_default();
-    let keywords = keywords_raw
+    let iuse = parse_iuse(&fields.iuse_raw).unwrap_or_default();
+    let keywords = fields
+        .keywords_raw
         .split_whitespace()
         .filter_map(|t| t.parse::<Keyword>().ok())
         .collect();
     Some(ScannedEbuildTestMeta {
-        eapi,
+        eapi: fields.eapi,
         iuse,
-        restrict,
-        properties,
+        restrict: fields.restrict,
+        properties: fields.properties,
         keywords,
     })
 }
 
-fn extract_shell_var(line: &str, name: &str) -> Option<String> {
-    let rest = line.strip_prefix(name)?.strip_prefix('=')?;
-    Some(unquote_shell_rhs(rest))
+/// Collects and dispatches `<build_dir>/temp/logging/*` messages immediately
+/// after `pkg_pretend` or on failed source builds (before `fail-clean`) (`PAR-6`).
+///
+/// - When `PORTAGE_ELOG_SYSTEM` configures non-`echo` modules (`save`,
+///   `save_summary`, `mail`, `syslog`, etc.), delegates to a lazily initialized
+///   `merge_helper.py` daemon's `elog-process` RPC so persistent plugins run
+///   AND drains `mod_echo` entries into `elogs_buf` (falling back to pure-Rust
+///   SEC-3 `collect_build_dir_elogs` if daemon dispatch fails).
+/// - When only `echo` (or unset) is configured, runs pure-Rust SEC-3
+///   `collect_build_dir_elogs` with zero Python startup.
+pub(crate) async fn dispatch_build_dir_elogs(
+    portage_config: Option<&PortageConfig>,
+    task: &BuildTask,
+    build_dir: &Path,
+    log_path: Option<&Path>,
+    elog_daemon: &StdMutex<Option<PortageMergeProvider>>,
+    elogs_buf: &StdMutex<Vec<ElogEntry>>,
+) {
+    let bdir_check = build_dir.to_path_buf();
+    let has_elogs = tokio::task::spawn_blocking(move || has_non_empty_build_dir_elogs(&bdir_check))
+        .await
+        .unwrap_or(false);
+    if !has_elogs {
+        return;
+    }
+
+    let (elog_system, elog_classes) = match portage_config {
+        Some(cfg) => (
+            cfg.resolve_pkg_var(
+                "PORTAGE_ELOG_SYSTEM",
+                &task.cpv,
+                &task.slot,
+                task.repo.as_deref(),
+            )
+            .or_else(|| cfg.vars.get("PORTAGE_ELOG_SYSTEM").cloned()),
+            cfg.resolve_pkg_var(
+                "PORTAGE_ELOG_CLASSES",
+                &task.cpv,
+                &task.slot,
+                task.repo.as_deref(),
+            )
+            .or_else(|| cfg.vars.get("PORTAGE_ELOG_CLASSES").cloned()),
+        ),
+        None => (None, None),
+    };
+
+    if has_non_echo_elog_modules(elog_system.as_deref())
+        && let Some(cfg) = portage_config
+    {
+        let daemon = elog_daemon.lock().ok().map(|mut guard| {
+            guard
+                .get_or_insert_with(|| {
+                    PortageMergeProvider::new(PortageMergeConfig::from_config(cfg))
+                })
+                .clone()
+        });
+        if let Some(daemon) = daemon
+            && daemon
+                .elog_process(
+                    &task.cpv,
+                    &task.slot,
+                    task.repo.as_deref(),
+                    build_dir,
+                    log_path,
+                )
+                .await
+                .is_ok()
+        {
+            let entries = daemon.take_elogs();
+            if !entries.is_empty()
+                && let Ok(mut buf) = elogs_buf.lock()
+            {
+                buf.extend(entries);
+            }
+            return;
+        }
+    }
+
+    let bdir = build_dir.to_path_buf();
+    let cpv = task.cpv.clone();
+    let entry = tokio::task::spawn_blocking(move || {
+        collect_build_dir_elogs(&bdir, &cpv, elog_system.as_deref(), elog_classes.as_deref())
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(entry) = entry
+        && let Ok(mut buf) = elogs_buf.lock()
+    {
+        buf.push(entry);
+    }
 }
 
-fn extract_shell_var_or_append(line: &str, name: &str) -> Option<(bool, String)> {
-    let after = line.strip_prefix(name)?;
-    if let Some(rest) = after.strip_prefix("+=") {
-        Some((true, unquote_shell_rhs(rest)))
-    } else {
-        after
-            .strip_prefix('=')
-            .map(|rest| (false, unquote_shell_rhs(rest)))
+/// RAII guard terminating an entire child process group (`-pgid`) if a build
+/// future is dropped before `child.wait()` finishes (fatal failure,
+/// `--keep-going` dependent cancellation, or `SIGINT`/`SIGTERM`), preventing
+/// orphan `sandbox`/`cargo`/`ninja` descendants from outliving `mortis`.
+pub(crate) struct ProcessGroupGuard {
+    pgid: libc::pid_t,
+    pub(crate) armed: bool,
+}
+
+impl ProcessGroupGuard {
+    pub(crate) fn new(pid: u32) -> Option<Self> {
+        let pgid = libc::pid_t::try_from(pid).ok()?;
+        (pgid > 1).then_some(Self { pgid, armed: true })
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
-fn unquote_shell_rhs(raw: &str) -> String {
-    let t = raw.trim();
-    if let Some(inner) = t.strip_prefix('"')
-        && let Some(end) = inner.find('"')
-    {
-        return inner[..end].to_owned();
+impl Drop for ProcessGroupGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.armed || self.pgid <= 1 {
+            return;
+        }
+        // SAFETY: `self.pgid > 1`, so `-self.pgid <= -2` (never 0 or -1) and
+        // targets strictly the child process group created via `.process_group(0)`
+        // before the direct child is reaped (disarmed immediately after
+        // `child.wait().await` returns).
+        unsafe {
+            libc::kill(-self.pgid, libc::SIGKILL);
+        }
     }
-    if let Some(inner) = t.strip_prefix('\'')
-        && let Some(end) = inner.find('\'')
-    {
-        return inner[..end].to_owned();
+}
+
+/// Drop guard that restores `image.mortis-orig` back to `image` after applying
+/// `PKG_INSTALL_MASK` to a temporary copy for the `package` phase (matching
+/// `_emerge/PackagePhase.py` while leaving the unmasked `${D}` intact for merge).
+pub(crate) struct RestoreImageGuard {
+    pub(crate) image_dir: PathBuf,
+    pub(crate) orig_dir: PathBuf,
+    pub(crate) eprefix_rel: PathBuf,
+    pub(crate) preserve_packdebug_tarball: bool,
+    pub(crate) active: bool,
+}
+
+impl RestoreImageGuard {
+    pub(crate) fn restore_now(&mut self) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        if self.preserve_packdebug_tarball
+            && verify_real_dir(&self.image_dir).is_ok()
+            && verify_real_dir(&self.orig_dir).is_ok()
+        {
+            let tarball_rel = self.eprefix_rel.join("usr/lib/debug/.tarball");
+            let debug_rel = self.eprefix_rel.join("usr/lib/debug");
+            if let Ok(Some(src_tarball)) =
+                verify_existing_real_dir_chain(&self.image_dir, &tarball_rel)
+                && let Ok(dst_debug) = ensure_real_dir_chain(&self.orig_dir, &debug_rel)
+            {
+                let dst_tarball = dst_debug.join(".tarball");
+                let _ = remove_path_nofollow(&dst_tarball);
+                let _ = fs::rename(&src_tarball, &dst_tarball);
+            }
+        }
+        let _ = remove_path_nofollow(&self.image_dir);
+        fs::rename(&self.orig_dir, &self.image_dir)
     }
-    t.split('#').next().unwrap_or(t).trim().to_owned()
+}
+
+impl Drop for RestoreImageGuard {
+    fn drop(&mut self) {
+        let _ = self.restore_now();
+    }
+}
+
+/// RAII cleanup guard for private temporary staging directories created during
+/// `FEATURES=packdebug` tarball assembly. Declared BEFORE the child command's
+/// [`ProcessGroupGuard`] so abort kills `tar` first, then cleans up.
+pub(crate) struct StageDirCleanupGuard {
+    path: PathBuf,
+}
+
+impl StageDirCleanupGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for StageDirCleanupGuard {
+    fn drop(&mut self) {
+        let _ = remove_path_nofollow(&self.path);
+    }
+}
+
+/// Runs `cmd` in an isolated process group with `.kill_on_drop(true)` and
+/// [`ProcessGroupGuard`] so future cancellation never orphans descendants (`O-03`).
+pub(crate) async fn run_command_pgrp_status(cmd: &mut Command) -> io::Result<ExitStatus> {
+    cmd.process_group(0).kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+    let status = child.wait().await;
+    if let Some(guard) = pg_guard.as_mut() {
+        guard.disarm();
+    }
+    status
+}
+
+/// Like [`run_command_pgrp_status`], capturing bounded stderr while `child` runs.
+pub(crate) async fn run_command_pgrp_stderr(
+    cmd: &mut Command,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    cmd.stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let stderr_task = child.stderr.take().map(|s| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = s.take(64 * 1024).read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+    let status = child.wait().await;
+    if let Some(guard) = pg_guard.as_mut() {
+        guard.disarm();
+    }
+    let stderr_bytes = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok((status?, stderr_bytes))
 }
 
 /// Backfills `build-info/BUILD_ID` from `$PKGDIR/Packages` when `ebuild package`

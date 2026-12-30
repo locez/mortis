@@ -11,33 +11,38 @@
 //! Serialized merge types ([`PortageMergeConfig`], [`PortageMergeProvider`])
 //! live in [`crate::portage_merge`] and are re-exported here for convenience.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use mortis_plan::ElogEntry;
 use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::admission::portage_tmpdir_for_pkg;
+use crate::build_elogs::{merge_elogs, unlink_pretend_elog_nofollow};
 pub use crate::build_log::{FAILURE_LOG_TAIL_LINES, append_log_note, read_log_tail};
 use crate::build_log::{PhaseWatcherGuard, extract_failure_details, format_build_failure};
 use crate::portage_merge::scrub_portage_subprocess_env;
 pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use crate::runner_env::{
-    MAX_BUILD_INFO_BYTES, apply_ionice_best_effort, backfill_build_id_from_pkgdir,
-    parse_portage_niceness, pkg_test_allowed, scan_ebuild_test_meta, target_nice_priority,
+    MAX_BUILD_INFO_BYTES, ProcessGroupGuard, RestoreImageGuard, StageDirCleanupGuard,
+    apply_ionice_best_effort, backfill_build_id_from_pkgdir, dispatch_build_dir_elogs,
+    parse_portage_niceness, pkg_test_allowed, run_command_pgrp_status, run_command_pgrp_stderr,
+    scan_ebuild_test_meta, target_nice_priority,
 };
 use crate::safe_fs::{
-    ensure_real_dir_chain, ensure_safe_log_dir, is_root_slash, random_u64,
-    read_regular_to_string_nofollow, remove_dir_all_writable, remove_path_nofollow,
-    sanitize_eprefix, validate_build_id, verify_existing_real_dir_chain, verify_real_dir,
+    clean_build_dir_for_features, create_private_temp_dir, ensure_safe_log_dir,
+    install_packdebug_tarball_nofollow, is_root_slash, random_u64, read_regular_to_string_nofollow,
+    remove_path_nofollow, sanitize_eprefix, validate_build_id, verify_existing_real_dir_chain,
+    verify_real_dir,
 };
 use crate::seam::{
     BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError, ExecEventSink,
@@ -48,42 +53,6 @@ static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum attempts to create a unique random-nonce log file (`S-03`).
 const LOG_CREATE_ATTEMPTS: usize = 32;
-
-/// RAII guard terminating an entire child process group (`-pgid`) if a build
-/// future is dropped before `child.wait()` finishes (fatal failure,
-/// `--keep-going` dependent cancellation, or `SIGINT`/`SIGTERM`), preventing
-/// orphan `sandbox`/`cargo`/`ninja` descendants from outliving `mortis`.
-struct ProcessGroupGuard {
-    pgid: libc::pid_t,
-    armed: bool,
-}
-
-impl ProcessGroupGuard {
-    fn new(pid: u32) -> Option<Self> {
-        let pgid = libc::pid_t::try_from(pid).ok()?;
-        (pgid > 1).then_some(Self { pgid, armed: true })
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        if !self.armed || self.pgid <= 1 {
-            return;
-        }
-        // SAFETY: `self.pgid > 1`, so `-self.pgid <= -2` (never 0 or -1) and
-        // targets strictly the child process group created via `.process_group(0)`
-        // before the direct child is reaped (disarmed immediately after
-        // `child.wait().await` returns).
-        unsafe {
-            libc::kill(-self.pgid, libc::SIGKILL);
-        }
-    }
-}
 
 /// Configuration for [`PortageBuildRunner`].
 #[derive(Debug, Clone)]
@@ -139,12 +108,20 @@ impl PortageRunnerConfig {
 #[derive(Debug, Clone)]
 pub struct PortageBuildRunner {
     config: PortageRunnerConfig,
+    elogs: Arc<StdMutex<Vec<ElogEntry>>>,
+    pretended_cpvs: Arc<StdMutex<BTreeSet<String>>>,
+    elog_daemon: Arc<StdMutex<Option<PortageMergeProvider>>>,
 }
 
 impl PortageBuildRunner {
     /// Creates a runner from explicit [`PortageRunnerConfig`].
     pub fn new(config: PortageRunnerConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            elogs: Arc::new(StdMutex::new(Vec::new())),
+            pretended_cpvs: Arc::new(StdMutex::new(BTreeSet::new())),
+            elog_daemon: Arc::new(StdMutex::new(None)),
+        }
     }
 
     /// Creates a runner from a loaded [`PortageConfig`].
@@ -389,28 +366,32 @@ impl PortageBuildRunner {
 
     /// Returns `true` when `FEATURES=buildpkg` (or `FEATURES=buildsyspkg` for
     /// `@system` packages, in strict Portage `env > pkg > conf` order honoring
-    /// `FEATURES="-*"`) requires running Portage's `package` phase.
+    /// `FEATURES="-*"`) requires running Portage's `package` phase, gated on
+    /// `FEATURES="buildpkg-live"` for live (`PROPERTIES="live"`) packages (`PAR-7`).
     fn should_build_pkg(&self, task: &BuildTask) -> bool {
         let Some(cfg) = self.config.portage_config.as_ref() else {
             return false;
         };
         let feats = cfg.resolve_pkg_features(&task.cpv, &task.slot, task.repo.as_deref());
-        feats.contains("buildpkg") || (feats.contains("buildsyspkg") && task.in_system)
+        (feats.contains("buildpkg-live") || !task.is_live)
+            && (feats.contains("buildpkg") || (feats.contains("buildsyspkg") && task.in_system))
     }
 
-    /// Returns `true` when `FEATURES=fail-clean` is active and `noclean` is not
-    /// (in strict `env > pkg > conf` order honoring `FEATURES="-*"`) (`E3-10`).
-    fn should_fail_clean(&self, task: &BuildTask) -> bool {
-        let Some(cfg) = self.config.portage_config.as_ref() else {
-            return false;
-        };
+    /// Resolves `(keepwork, keeptemp)` when `FEATURES=fail-clean` is active and
+    /// `noclean` is not (in strict `env > pkg > conf` order) (`E3-10`, `PAR-5`).
+    fn effective_fail_clean_mode(&self, task: &BuildTask) -> Option<(bool, bool)> {
+        let cfg = self.config.portage_config.as_ref()?;
         let feats = cfg.resolve_pkg_features(&task.cpv, &task.slot, task.repo.as_deref());
-        feats.contains("fail-clean") && !feats.contains("noclean")
+        if !feats.contains("fail-clean") || feats.contains("noclean") {
+            return None;
+        }
+        Some((feats.contains("keepwork"), feats.contains("keeptemp")))
     }
 
-    /// Resolves whether `"test"` should be passed to `ebuild` (`E2-01`/`E3-06`).
-    /// Never passes `"test"` when `USE=-test`, `use.mask`, or `RESTRICT=test`
-    /// disabled tests (preventing `ebuild(1)` `EBUILD_FORCE_TEST=1` override).
+    /// Resolves whether `"test"` should be passed to `ebuild` (`E2-01`/`E3-06`/`PAR-4`).
+    /// Trusts hydrated / `md5-cache` metadata when `task.test_meta_precomputed`
+    /// is set by `Scheduler`, falling back to `scan_ebuild_test_meta` only for
+    /// standalone callers without precomputed metadata.
     fn should_run_tests(&self, task: &BuildTask) -> bool {
         if !task.run_tests {
             return false;
@@ -427,6 +408,9 @@ impl PortageBuildRunner {
                 .any(|m| m.contains_key("FEATURES"));
         if has_feat_cfg && !feats.contains("test") {
             return false;
+        }
+        if task.test_meta_precomputed {
+            return true;
         }
         if let Some(meta) = scan_ebuild_test_meta(&task.ebuild_path) {
             return pkg_test_allowed(
@@ -445,16 +429,49 @@ impl PortageBuildRunner {
         true
     }
 
-    async fn cleanup_failed_build_dir(&self, task: &BuildTask) {
-        if !self.should_fail_clean(task) {
+    async fn collect_elogs_for_task(&self, task: &BuildTask, log_path: Option<&Path>) {
+        let (Some(bdir), _) = self.staged_paths(task) else {
+            return;
+        };
+        dispatch_build_dir_elogs(
+            self.config.portage_config.as_ref(),
+            task,
+            &bdir,
+            log_path,
+            &self.elog_daemon,
+            &self.elogs,
+        )
+        .await;
+    }
+
+    async fn drop_duplicate_pretend_elog_if_seen(&self, task: &BuildTask) {
+        let already_pretended = self
+            .pretended_cpvs
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&task.cpv));
+        if !already_pretended {
             return;
         }
         let (Some(bdir), _) = self.staged_paths(task) else {
             return;
         };
         let _ = tokio::task::spawn_blocking(move || {
+            unlink_pretend_elog_nofollow(&bdir);
+        })
+        .await;
+    }
+
+    async fn cleanup_failed_build_dir(&self, task: &BuildTask) {
+        let Some((keepwork, keeptemp)) = self.effective_fail_clean_mode(task) else {
+            return;
+        };
+        let (Some(bdir), _) = self.staged_paths(task) else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
             if verify_real_dir(&bdir).is_ok() {
-                let _ = remove_dir_all_writable(&bdir);
+                let _ = clean_build_dir_for_features(&bdir, keepwork, keeptemp);
             }
         })
         .await;
@@ -490,10 +507,19 @@ impl BuildRunner for PortageBuildRunner {
             if !task.defined_phases.iter().any(|p| p == "pretend") {
                 return Ok(());
             }
-            let _ = self
+            let res = self
                 .run_ebuild_logged(task, "pretend", &["pretend"], &BuildEnv::default(), None)
-                .await?;
-            Ok(())
+                .await;
+            let log_path = match &res {
+                Ok(p) => Some(p.as_path()),
+                Err(ExecError::Build(fail)) => fail.log_path.as_deref(),
+                Err(_) => None,
+            };
+            self.collect_elogs_for_task(task, log_path).await;
+            if let Ok(mut seen) = self.pretended_cpvs.lock() {
+                seen.insert(task.cpv.clone());
+            }
+            res.map(|_| ())
         })
     }
 
@@ -515,6 +541,12 @@ impl BuildRunner for PortageBuildRunner {
             {
                 Ok(p) => p,
                 Err(err) => {
+                    let fail_log = match &err {
+                        ExecError::Build(fail) => fail.log_path.as_deref(),
+                        _ => None,
+                    };
+                    self.drop_duplicate_pretend_elog_if_seen(task).await;
+                    self.collect_elogs_for_task(task, fail_log).await;
                     self.cleanup_failed_build_dir(task).await;
                     return Err(err);
                 }
@@ -528,6 +560,12 @@ impl BuildRunner for PortageBuildRunner {
                         .run_package_phase_with_mask(task, opts, bdir, idir, pcfg)
                         .await
                     {
+                        let fail_log = match &err {
+                            ExecError::Build(fail) => fail.log_path.as_deref(),
+                            _ => Some(log_path.as_path()),
+                        };
+                        self.drop_duplicate_pretend_elog_if_seen(task).await;
+                        self.collect_elogs_for_task(task, fail_log).await;
                         self.cleanup_failed_build_dir(task).await;
                         return Err(err);
                     }
@@ -539,6 +577,7 @@ impl BuildRunner for PortageBuildRunner {
                     );
                 }
             }
+            self.drop_duplicate_pretend_elog_if_seen(task).await;
             Ok(StagedBuild {
                 cpv: task.cpv.clone(),
                 slot: task.slot.clone(),
@@ -559,113 +598,15 @@ impl BuildRunner for PortageBuildRunner {
             Ok(())
         })
     }
-}
 
-/// Drop guard that restores `image.mortis-orig` back to `image` after applying
-/// `PKG_INSTALL_MASK` to a temporary copy for the `package` phase (matching
-/// `_emerge/PackagePhase.py` while leaving the unmasked `${D}` intact for merge).
-struct RestoreImageGuard {
-    image_dir: PathBuf,
-    orig_dir: PathBuf,
-    eprefix_rel: PathBuf,
-    preserve_packdebug_tarball: bool,
-    active: bool,
-}
-
-impl RestoreImageGuard {
-    fn restore_now(&mut self) -> io::Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        self.active = false;
-        if self.preserve_packdebug_tarball
-            && verify_real_dir(&self.image_dir).is_ok()
-            && verify_real_dir(&self.orig_dir).is_ok()
-        {
-            let tarball_rel = self.eprefix_rel.join("usr/lib/debug/.tarball");
-            let debug_rel = self.eprefix_rel.join("usr/lib/debug");
-            if let Ok(Some(src_tarball)) =
-                verify_existing_real_dir_chain(&self.image_dir, &tarball_rel)
-                && let Ok(dst_debug) = ensure_real_dir_chain(&self.orig_dir, &debug_rel)
-            {
-                let dst_tarball = dst_debug.join(".tarball");
-                let _ = remove_path_nofollow(&dst_tarball);
-                let _ = fs::rename(&src_tarball, &dst_tarball);
-            }
-        }
-        let _ = remove_path_nofollow(&self.image_dir);
-        fs::rename(&self.orig_dir, &self.image_dir)
+    fn drain_elogs(&self) -> Vec<ElogEntry> {
+        let raw = self
+            .elogs
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        merge_elogs(raw)
     }
-}
-
-impl Drop for RestoreImageGuard {
-    fn drop(&mut self) {
-        let _ = self.restore_now();
-    }
-}
-
-/// RAII cleanup guard for temporary staging directories created during
-/// `FEATURES=packdebug` tarball assembly. Declared BEFORE the child command's
-/// [`ProcessGroupGuard`] so abort kills `tar` first, then cleans up.
-struct StageDirCleanupGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl StageDirCleanupGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for StageDirCleanupGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = remove_path_nofollow(&self.path);
-        }
-    }
-}
-
-/// Runs `cmd` in an isolated process group with `.kill_on_drop(true)` and
-/// [`ProcessGroupGuard`] so future cancellation never orphans descendants (`O-03`).
-async fn run_command_pgrp_status(cmd: &mut Command) -> io::Result<ExitStatus> {
-    cmd.process_group(0).kill_on_drop(true);
-    let mut child = cmd.spawn()?;
-    let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
-    let status = child.wait().await;
-    if let Some(guard) = pg_guard.as_mut() {
-        guard.disarm();
-    }
-    status
-}
-
-/// Like [`run_command_pgrp_status`], capturing bounded stderr while `child` runs.
-async fn run_command_pgrp_stderr(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>)> {
-    cmd.stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
-    let mut child = cmd.spawn()?;
-    let stderr_task = child.stderr.take().map(|s| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = s.take(64 * 1024).read_to_end(&mut buf).await;
-            buf
-        })
-    });
-    let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
-    let status = child.wait().await;
-    if let Some(guard) = pg_guard.as_mut() {
-        guard.disarm();
-    }
-    let stderr_bytes = match stderr_task {
-        Some(handle) => handle.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    Ok((status?, stderr_bytes))
 }
 
 impl PortageBuildRunner {
@@ -848,21 +789,25 @@ async fn ensure_packdebug_tarball(
         return Ok(());
     };
 
-    let temp_dir = ensure_real_dir_chain(build_dir, Path::new("temp")).map_err(ExecError::Io)?;
-    let stage_dir = temp_dir.join(".tarball");
-    remove_path_nofollow(&stage_dir).map_err(ExecError::Io)?;
-    let rel_parent = ensure_real_dir_chain(
-        &temp_dir,
-        &Path::new(".tarball").join(&cpv.category).join(&cpv.package),
-    )
-    .map_err(ExecError::Io)?;
+    // Stage `tar` output inside a private `0700` euid-owned directory outside
+    // `portage`-owned `PORTAGE_BUILDDIR`, pass `--force-local` + `--`, and
+    // install into `<ed_dir>/usr/lib/debug/.tarball` strictly via `openat`
+    // (`O_NOFOLLOW`) + `renameat` (`SEC-4`).
+    let stage_root = create_private_temp_dir("mortis-packdebug").map_err(ExecError::Io)?;
     // Declared BEFORE spawning `tar` so `tar`'s `ProcessGroupGuard` drops first
-    // on abort, then `stage_guard` removes `temp/.tarball` (`O-03`).
-    let mut stage_guard = StageDirCleanupGuard::new(stage_dir.clone());
-    let tarfile = rel_parent.join(format!("{}-{build_id}-debug.tar.xz", cpv.pf()));
+    // on abort, then `stage_guard` removes the private staging directory (`O-03`).
+    let _stage_guard = StageDirCleanupGuard::new(stage_root.clone());
+    let tar_name = format!("{}-{build_id}-debug.tar.xz", cpv.pf());
+    let tarfile = stage_root.join(&tar_name);
 
     let mut cmd = Command::new("tar");
-    cmd.arg("-cJf").arg(&tarfile).arg("-C").arg(&ed_dir);
+    scrub_portage_subprocess_env(cmd.as_std_mut());
+    cmd.arg("--force-local")
+        .arg("-cJf")
+        .arg(&tarfile)
+        .arg("-C")
+        .arg(&ed_dir)
+        .arg("--");
     if has_src_debug {
         cmd.arg("./usr/src/debug");
     }
@@ -890,21 +835,8 @@ async fn ensure_packdebug_tarball(
         });
     }
 
-    let debug_root =
-        ensure_real_dir_chain(&ed_dir, Path::new("usr/lib/debug")).map_err(ExecError::Io)?;
-    let dst_tarball_dir = debug_root.join(".tarball");
-    if let Ok(meta) = fs::symlink_metadata(&dst_tarball_dir) {
-        return Err(ExecError::Io(io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!(
-                "refusing to overwrite existing .tarball ({:?}): {}",
-                meta.file_type(),
-                dst_tarball_dir.display()
-            ),
-        )));
-    }
-    fs::rename(&stage_dir, &dst_tarball_dir).map_err(ExecError::Io)?;
-    stage_guard.disarm();
+    install_packdebug_tarball_nofollow(&ed_dir, &cpv.category, &cpv.package, &tar_name, &tarfile)
+        .map_err(ExecError::Io)?;
     Ok(())
 }
 

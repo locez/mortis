@@ -623,23 +623,19 @@ sys.stdout.write(buf.getvalue())
 }
 
 #[test]
-fn e09_ldconfig_runs_in_isolated_process_group() {
+fn e09_ldconfig_runs_host_binary_and_never_executes_guest_binary() {
     let dir = temp_dir("e09-ldconfig-pgrp");
     let root = dir.join("root");
-    let pgid_log = dir.join("ldconfig.pgid");
+    let guest_marker = dir.join("guest-ldconfig.ran");
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(root.join("sbin")).unwrap();
     write_exec(
         &root.join("sbin/ldconfig"),
-        &format!(
-            "#!/bin/sh\n\
-             PGID=$(ps -o pgid= -p $$ | tr -d ' ')\n\
-             printf '%s %s\\n' \"$$\" \"$PGID\" > \"{}\"\n",
-            pgid_log.display()
-        ),
+        &format!("#!/bin/sh\necho PWNED > \"{}\"\n", guest_marker.display()),
     );
-    // Trigger pure-Rust NativeMergeProvider::finalize_wave via a minimal shared-lib merge?
-    // Even simpler: merge a tiny staged build containing a .so file using NativeMergeProvider!
+    // Merge a tiny staged build containing a .so file using NativeMergeProvider:
+    // host `/sbin/ldconfig -X -r <root>` runs in its own process group without
+    // ever executing the guest `<root>/sbin/ldconfig` binary (`E-09`, `SEC-5`).
     let build_dir = dir.join("work/libdemo-1.0");
     let image_dir = build_dir.join("image");
     let bi = build_dir.join("build-info");
@@ -682,14 +678,16 @@ fn e09_ldconfig_runs_in_isolated_process_group() {
     }))
     .unwrap();
 
-    let recorded = fs::read_to_string(&pgid_log).expect("fake ldconfig should have run");
-    let mut parts = recorded.split_whitespace();
-    let pid = parts.next().unwrap();
-    let pgid = parts.next().unwrap();
-    assert_eq!(
-        pid, pgid,
-        "ldconfig must run in its own process group (pid={pid}, pgid={pgid})"
+    assert!(
+        !guest_marker.exists(),
+        "SEC-5: guest <root>/sbin/ldconfig must NEVER be executed on host"
     );
+    if Path::new("/sbin/ldconfig").is_file() {
+        assert!(
+            root.join("etc/ld.so.cache").is_file(),
+            "host /sbin/ldconfig -X -r <root> should have updated guest ld.so.cache"
+        );
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

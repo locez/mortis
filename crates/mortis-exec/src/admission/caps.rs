@@ -250,47 +250,18 @@ pub fn scan_ebuild_checkreqs_memory(ebuild_path: &Path) -> Option<u64> {
     None
 }
 
-/// Extracts an explicit `-jN`, `-j N`, `--jobs=N`, or `--jobs N` value from
-/// `MAKEOPTS` or `NINJAOPTS` (last occurrence wins, matching GNU Make / Ninja;
-/// bare `-j` / `--jobs` without a numeric argument clears any earlier cap).
+/// Extracts an explicit `-jN`, `-j N`, `--jobs=N`, `--jobs N`, or packed short
+/// flag (`-kj4`, `-kwj4`, `-kj 4`) value from `MAKEOPTS` or `NINJAOPTS` (last
+/// occurrence before `--` wins, matching GNU Make / Ninja; bare `-j` / `--jobs`
+/// / `-kj` without a numeric argument clears any earlier cap) (`PAR-10`).
 pub fn parse_jobs_flag(flags: &str) -> Option<usize> {
-    let tokens: Vec<&str> = flags.split_whitespace().collect();
-    let mut found = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        if tok == "-j" || tok == "--jobs" {
-            if let Some(next) = tokens.get(i + 1)
-                && let Ok(n) = next.parse::<usize>()
-                && n > 0
-            {
-                found = Some(n);
-                i += 2;
-                continue;
-            }
-            found = None;
-        } else if tok == "--jobs=" {
-            found = None;
-        } else if let Some(rest) = tok.strip_prefix("-j") {
-            if let Ok(n) = rest.parse::<usize>()
-                && n > 0
-            {
-                found = Some(n);
-            }
-        } else if let Some(rest) = tok.strip_prefix("--jobs=")
-            && let Ok(n) = rest.parse::<usize>()
-            && n > 0
-        {
-            found = Some(n);
-        }
-        i += 1;
-    }
-    found
+    parse_and_strip_job_tokens(flags, false, false).1
 }
 
-/// Strips `-j`, `-jN`, `-j N`, `--jobs`, `--jobs=`, `--jobs=N`, and `--jobs N`
-/// tokens from `MAKEOPTS` or `NINJAOPTS` while preserving unrelated flags
-/// (`-l`, `--load-average`, `-O`, etc.).
+/// Strips `-j`, `-jN`, `-j N`, `--jobs`, `--jobs=`, `--jobs=N`, `--jobs N`,
+/// and packed short `-j` clusters (`-kj4`, `-kwj4`, `-kj 4`, `-kj`) before `--`
+/// from `MAKEOPTS` or `NINJAOPTS` while preserving unrelated flags (`-l`,
+/// `--load-average`, `-O`, `-k`, and everything after `--`) (`PAR-10`).
 pub fn strip_jobs_flag(flags: &str) -> String {
     strip_jobs_tokens(flags).join(" ")
 }
@@ -301,41 +272,147 @@ pub(super) fn apply_jobs_flag(existing: Option<&str>, k: usize) -> String {
         return k_flag;
     };
     let mut out = strip_jobs_tokens(raw);
-    out.push(&k_flag);
+    if let Some(dd_pos) = out.iter().position(|t| t == "--") {
+        out.insert(dd_pos, k_flag);
+    } else {
+        out.push(k_flag);
+    }
     out.join(" ")
 }
 
-pub(crate) fn strip_jobs_tokens(raw: &str) -> Vec<&str> {
+pub(crate) fn strip_jobs_tokens(raw: &str) -> Vec<String> {
+    parse_and_strip_job_tokens(raw, false, false).0
+}
+
+/// Unified job-flag parser and stripper shared by `MAKEOPTS`/`NINJAOPTS`
+/// (`admission/caps.rs`) and `MAKEFLAGS` (`jobserver.rs`) (`PAR-10`).
+///
+/// Honors `--` option termination, standalone `-j`/`--jobs`, packed short-flag
+/// clusters containing `j` (e.g. `-kj4`, `-kwj4`, `-kj 4`, `-kj`, plus Make's
+/// dashless first short-flag word `kwj4`/`kj` when `allow_dashless` is `true`),
+/// and optional `--jobserver-{auth,fds,style}` stripping when
+/// `strip_jobserver_flags` is `true`.
+pub(crate) fn parse_and_strip_job_tokens(
+    raw: &str,
+    allow_dashless: bool,
+    strip_jobserver_flags: bool,
+) -> (Vec<String>, Option<usize>) {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     let mut out = Vec::with_capacity(tokens.len());
+    let mut found: Option<usize> = None;
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < tokens.len() {
         let tok = tokens[i];
-        if tok == "-j" || tok == "--jobs" {
-            if tokens
-                .get(i + 1)
-                .is_some_and(|next| next.parse::<usize>().is_ok())
-            {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        } else if tok == "--jobs="
-            || tok
-                .strip_prefix("-j")
-                .is_some_and(|r| r.parse::<usize>().is_ok())
-            || tok
-                .strip_prefix("--jobs=")
-                .is_some_and(|r| r.parse::<usize>().is_ok())
-        {
+        if tok == "--" {
+            after_double_dash = true;
+            out.push(tok.to_owned());
             i += 1;
             continue;
         }
-        out.push(tok);
+        if after_double_dash {
+            out.push(tok.to_owned());
+            i += 1;
+            continue;
+        }
+        if tok == "-j" || tok == "--jobs" {
+            if let Some(next) = tokens.get(i + 1)
+                && let Ok(n) = next.parse::<usize>()
+            {
+                found = (n > 0).then_some(n);
+                i += 2;
+            } else {
+                found = None;
+                i += 1;
+            }
+            continue;
+        }
+        if tok == "--jobs=" {
+            found = None;
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--jobs=")
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            if n > 0 {
+                found = Some(n);
+            }
+            i += 1;
+            continue;
+        }
+        if strip_jobserver_flags {
+            if tok == "--jobserver-style" {
+                i += if tokens.get(i + 1).is_some() { 2 } else { 1 };
+                continue;
+            }
+            if tok.starts_with("--jobserver-auth=")
+                || tok.starts_with("--jobserver-fds=")
+                || tok.starts_with("--jobserver-style=")
+            {
+                i += 1;
+                continue;
+            }
+        }
+        if let Some((stripped, after)) = parse_packed_short_j(tok, allow_dashless && i == 0) {
+            if !stripped.is_empty() {
+                out.push(stripped);
+            }
+            if !after.is_empty() {
+                if let Ok(n) = after.parse::<usize>()
+                    && n > 0
+                {
+                    found = Some(n);
+                }
+                i += 1;
+            } else if let Some(next) = tokens.get(i + 1)
+                && let Ok(n) = next.parse::<usize>()
+            {
+                found = (n > 0).then_some(n);
+                i += 2;
+            } else {
+                found = None;
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tok.to_owned());
         i += 1;
     }
-    out
+    (out, found)
+}
+
+/// Parses a short-flag token containing `j` (standalone `-j4` or packed `-kj4`,
+/// `-kwj4`, `-kj`, or dashless `kwj4`/`kj` when `allow_dashless` is `true`).
+/// Returns `Some((remaining_flags_token, inline_digits))`.
+fn parse_packed_short_j(tok: &str, allow_dashless: bool) -> Option<(String, &str)> {
+    if tok.contains('=') || tok.starts_with("--") {
+        return None;
+    }
+    let (prefix, flags) = if let Some(rest) = tok.strip_prefix('-') {
+        ("-", rest)
+    } else if allow_dashless
+        && tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && tok.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        ("", tok)
+    } else {
+        return None;
+    };
+    let j_pos = flags.find('j')?;
+    let before = &flags[..j_pos];
+    let after = &flags[j_pos + 1..];
+    if !before.bytes().all(|b| b.is_ascii_alphabetic())
+        || !after.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let stripped = if before.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{before}")
+    };
+    Some((stripped, after))
 }
 
 #[cfg(test)]
@@ -408,5 +485,60 @@ mod tests {
             merged.as_bytes(),
             b"/tmp/dir\xff\xfe:/dev/shm:/var/cache/pkg"
         );
+    }
+
+    #[test]
+    fn par10_packed_short_flags_and_double_dash_in_makeopts_and_ninjaopts() {
+        use crate::admission::{AdmissionConfig, AdmissionController};
+        use crate::jobserver::FifoJobserver;
+
+        // Packed short flags (`-kj4`, `-kwj4`, `-kj 4`, bare `-kj`) and `--` terminator.
+        assert_eq!(parse_jobs_flag("-kj4"), Some(4));
+        assert_eq!(parse_jobs_flag("-kwj4 -l8"), Some(4));
+        assert_eq!(parse_jobs_flag("-kj 6 -Otarget"), Some(6));
+        assert_eq!(parse_jobs_flag("-j8 -kj"), None);
+        assert_eq!(parse_jobs_flag("-kj4 -- -j16"), Some(4));
+        assert_eq!(parse_jobs_flag("-k -- -j16 -kj8"), None);
+        assert_eq!(parse_jobs_flag("-Ojob -k0"), None);
+
+        assert_eq!(strip_jobs_flag("-kj4 -l8"), "-k -l8");
+        assert_eq!(strip_jobs_flag("-kwj4 -- -j16 -kj8"), "-kw -- -j16 -kj8");
+        assert_eq!(strip_jobs_flag("-kj 6 -Otarget"), "-k -Otarget");
+        assert_eq!(strip_jobs_flag("-kj -l8"), "-k -l8");
+        assert_eq!(strip_jobs_flag("-Ojob -j4"), "-Ojob");
+
+        // `apply_jobs_flag` inserts `-j<k>` BEFORE `--` so Make/Ninja parse it as an option.
+        assert_eq!(
+            apply_jobs_flag(Some("-kj8 -l12 -- FOO=bar -j99"), 4),
+            "-k -l12 -j4 -- FOO=bar -j99"
+        );
+
+        // Full `AdmissionController::build_env_os` with `MAKEOPTS="-kj16 -l8"` and
+        // FIFO jobserver attaches FIFO and strips `-kj16` -> `-k` (preventing GNU Make
+        // "warning: -j16 forced in submake: resetting jobserver mode").
+        let mut cfg = PortageConfig::default();
+        cfg.make_conf
+            .insert("MAKEOPTS".into(), "-kj16 -l8 -- TARGET=all".into());
+        cfg.make_conf.insert("NINJAOPTS".into(), "-kj16 -v".into());
+        let caps = existing_caps_for_pkg(&cfg, "app-misc/demo-1.0", "0", None);
+        assert_eq!(caps.make_jobs, Some(16));
+        assert_eq!(caps.ninja_jobs, Some(16));
+
+        let js = FifoJobserver::new(16).unwrap();
+        let ctrl = AdmissionController::new(AdmissionConfig::default());
+        let env = ctrl.build_env_os(16, Some(16), &caps, Some(&js), None);
+        assert!(env.jobserver_fifo.is_some());
+        let makeopts = env
+            .env_vars
+            .iter()
+            .find(|(k, _)| k == "MAKEOPTS")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(makeopts, Some("-k -l8 -- TARGET=all"));
+        let ninjaopts = env
+            .env_vars
+            .iter()
+            .find(|(k, _)| k == "NINJAOPTS")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(ninjaopts, Some("-k -v"));
     }
 }

@@ -20,13 +20,18 @@ JSON-RPC pipes and stdout remains strictly machine-readable JSON.
 """
 
 import bz2
+import errno
 import json
 import os
-import shutil
 import signal
 import stat
 import sys
 import tempfile
+
+_MAX_ENV_BYTES = 64 * 1024 * 1024
+_MAX_META_BYTES = 4 * 1024 * 1024
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_PATH = getattr(os, "O_PATH", 0)
 
 _bintree_populated = False
 _INITIAL_PORTDIR_OVERLAY = os.environ.get("PORTDIR_OVERLAY")
@@ -116,38 +121,320 @@ def _emit(out_stream, payload):
     out_stream.flush()
 
 
-def _make_writable_and_retry(func, path, _exc):
+def _open_dir_nofollow(path, dir_fd=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
+    return os.open(path, flags, dir_fd=dir_fd)
+
+
+def _open_dir_writable_at(parent_fd, name):
     try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        dfd = _open_dir_nofollow(name, dir_fd=parent_fd)
+    except PermissionError:
+        if not _O_PATH:
+            raise
+        opath = os.open(
+            name,
+            _O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC,
+            dir_fd=parent_fd,
+        )
+        try:
+            st = os.fstat(opath)
+            if not stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.ENOTDIR, "refusing non-directory", name)
+            proc_fd = f"/proc/self/fd/{opath}"
+            os.chmod(proc_fd, stat.S_IMODE(st.st_mode) | 0o700)
+            dfd = os.open(proc_fd, os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC)
+        finally:
+            os.close(opath)
+    try:
+        st = os.fstat(dfd)
+        if (st.st_mode & 0o700) != 0o700:
+            try:
+                os.fchmod(dfd, stat.S_IMODE(st.st_mode) | 0o700)
+            except OSError:
+                pass
+    except OSError:
+        os.close(dfd)
+        raise
+    return dfd
+
+
+def _ensure_parent_writable_fd(parent_fd):
+    try:
+        st = os.fstat(parent_fd)
+        os.fchmod(parent_fd, stat.S_IMODE(st.st_mode) | 0o700)
     except OSError:
         pass
+
+
+def _remove_entry_at_nofollow(parent_fd, name):
     try:
-        if not os.path.islink(path):
-            st = os.lstat(path)
-            mode = st.st_mode | stat.S_IWUSR
-            if stat.S_ISDIR(st.st_mode):
-                mode |= stat.S_IRUSR | stat.S_IXUSR
-            os.chmod(path, mode)
-    except OSError:
-        pass
-    func(path)
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            _ensure_parent_writable_fd(parent_fd)
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+        return
+
+    dfd = _open_dir_writable_at(parent_fd, name)
+    try:
+        with os.scandir(dfd) as it:
+            child_names = [entry.name for entry in it]
+        for child in child_names:
+            _remove_entry_at_nofollow(dfd, child)
+    finally:
+        os.close(dfd)
+
+    try:
+        os.rmdir(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _ensure_parent_writable_fd(parent_fd)
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
 
 
 def _rmtree_force(path, ignore_errors=False):
-    if not os.path.isdir(path):
-        return
-    kw = (
-        {"onexc": _make_writable_and_retry}
-        if sys.version_info >= (3, 12)
-        else {"onerror": _make_writable_and_retry}
-    )
     try:
-        shutil.rmtree(path, **kw)
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        if ignore_errors:
+            return
+        raise
+    if stat.S_ISLNK(st.st_mode):
+        if not ignore_errors:
+            raise OSError(errno.ELOOP, "refusing to remove symlink directory", path)
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        return
+
+    norm = os.path.normpath(path)
+    parent, leaf = os.path.split(norm)
+    if not leaf or leaf in (".", ".."):
+        if not ignore_errors:
+            raise OSError(errno.EINVAL, "refusing root or relative directory", path)
+        return
+    parent_fd = None
+    try:
+        parent_fd = os.open(
+            parent or ".", os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC
+        )
+        _remove_entry_at_nofollow(parent_fd, leaf)
     except OSError:
         if not ignore_errors:
             raise
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _write_file_nofollow(dir_fd, name, data, create_only=False):
+    """Writes `data` into `name` inside `dir_fd` without following symlinks,
+    blocking on FIFOs, or truncating non-regular/hardlinked files (`SEC-2`).
+    """
+    payload = data.encode("utf-8") if isinstance(data, str) else data
+    base_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC
+    if create_only:
+        try:
+            fd = os.open(name, base_flags | os.O_EXCL, 0o644, dir_fd=dir_fd)
+        except FileExistsError:
+            st = os.lstat(name, dir_fd=dir_fd)
+            if not stat.S_ISREG(st.st_mode):
+                err = errno.ELOOP if stat.S_ISLNK(st.st_mode) else errno.EPERM
+                raise OSError(err, f"refusing non-regular file: {name}")
+            return
+    else:
+        fd = os.open(name, base_flags, 0o644, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise OSError(
+                    errno.EPERM,
+                    f"refusing non-regular or hardlinked file: {name}",
+                )
+            os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+    with os.fdopen(fd, "wb") as fp:
+        fp.write(payload)
+
+
+def _read_file_nofollow_capped(dir_fd, name, max_bytes=_MAX_META_BYTES):
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC,
+        dir_fd=dir_fd,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EPERM, f"refusing non-regular file: {name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"file '{name}' exceeds {max_bytes}-byte limit")
+    return data
+
+
+def _open_regular_file_nofollow_at(dir_fd, name):
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC,
+        dir_fd=dir_fd,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EPERM, f"refusing non-regular file: {name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _extract_phase_environment(eff_build_dir, vdb_dir, is_rm, max_bytes=_MAX_ENV_BYTES):
+    """Safely extracts `environment.bz2` into `<eff_build_dir>/temp/environment`
+    strictly via `dir_fd` (`O_DIRECTORY | O_NOFOLLOW`), rejecting symlinks and
+    capping decompressed bytes (`SEC-2`).
+    """
+    bdir_fd = _open_dir_nofollow(eff_build_dir)
+    temp_fd = None
+    src_fd = None
+    try:
+        temp_fd = _open_dir_nofollow("temp", dir_fd=bdir_fd)
+        try:
+            st = os.lstat("environment", dir_fd=temp_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISREG(st.st_mode):
+                return
+            err = errno.ELOOP if stat.S_ISLNK(st.st_mode) else errno.EPERM
+            raise OSError(err, "refusing non-regular temp/environment")
+
+        if not is_rm:
+            try:
+                bi_fd = _open_dir_nofollow("build-info", dir_fd=bdir_fd)
+            except FileNotFoundError:
+                bi_fd = None
+            if bi_fd is not None:
+                try:
+                    src_fd = _open_regular_file_nofollow_at(bi_fd, "environment.bz2")
+                except FileNotFoundError:
+                    src_fd = None
+                finally:
+                    os.close(bi_fd)
+
+        if src_fd is None and vdb_dir:
+            try:
+                vdb_fd = _open_dir_nofollow(vdb_dir)
+            except FileNotFoundError:
+                vdb_fd = None
+            if vdb_fd is not None:
+                try:
+                    src_fd = _open_regular_file_nofollow_at(vdb_fd, "environment.bz2")
+                except FileNotFoundError:
+                    src_fd = None
+                finally:
+                    os.close(vdb_fd)
+
+        if src_fd is None:
+            return
+
+        dst_fd = os.open(
+            "environment",
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | os.O_NOFOLLOW
+            | os.O_NONBLOCK
+            | _O_CLOEXEC,
+            0o644,
+            dir_fd=temp_fd,
+        )
+        created_env = True
+        try:
+            with os.fdopen(src_fd, "rb") as raw_src, os.fdopen(dst_fd, "wb") as dst_f:
+                src_fd = None
+                dst_fd = None
+                with bz2.BZ2File(raw_src, "rb") as src_f:
+                    total = 0
+                    while True:
+                        chunk = src_f.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(
+                                f"environment.bz2 exceeds {max_bytes}-byte limit"
+                            )
+                        dst_f.write(chunk)
+            _write_file_nofollow(temp_fd, "environment.raw", b"", create_only=False)
+        except BaseException:
+            if dst_fd is not None:
+                os.close(dst_fd)
+            if created_env:
+                try:
+                    os.unlink("environment", dir_fd=temp_fd)
+                except OSError:
+                    pass
+            raise
+    finally:
+        if src_fd is not None:
+            os.close(src_fd)
+        if temp_fd is not None:
+            os.close(temp_fd)
+        os.close(bdir_fd)
+
+
+def _make_blockers_finder(portage, settings, trees, vardb, raw_blockers):
+    """Builds the `blockers=` callable expected by `portage.merge` /
+    `MergeProcess` (`vartree.py:2087, 4705-4720, 5181-5187`), returning
+    installed `Package` objects (carrying `.cpv` and `.slot_atom`) (`MERGE-7`).
+    """
+    if not raw_blockers:
+        return None
+    cpvs = [str(item).strip() for item in raw_blockers if str(item).strip()]
+    if not cpvs:
+        return None
+
+    def _find_blockers():
+        _clear_vardb_cache(vardb)
+        found = []
+        for b_cpv in cpvs:
+            if not vardb.cpv_exists(b_cpv):
+                continue
+            try:
+                (b_slot,) = vardb.aux_get(b_cpv, ["SLOT"])
+            except Exception:
+                b_slot = "0"
+            b_meta = _normalize_metadata(
+                portage, b_cpv, {"SLOT": (b_slot or "0").strip() or "0"}
+            )
+            found.append(
+                _make_pkg(portage, settings, trees, vardb, b_cpv, b_meta, "installed")
+            )
+        return found
+
+    return _find_blockers
 
 
 def _apply_roots(req):
@@ -352,6 +639,9 @@ def _cmd_merge_ebuild(portage, req):
         _set_replacing_versions(portage, settings, vartree.dbapi, cpv_in, req.get("slot"))
 
         ldpath_mtimes = {}
+        blockers_finder = _make_blockers_finder(
+            portage, settings, trees, vartree.dbapi, req.get("soft_blockers")
+        )
         ret = portage.merge(
             cat,
             pf,
@@ -363,6 +653,7 @@ def _cmd_merge_ebuild(portage, req):
             mydbapi=portdb,
             vartree=vartree,
             prev_mtimes=ldpath_mtimes,
+            blockers=blockers_finder,
         )
         notices = []
         if ret in (os.EX_OK, portage.const.RETURNCODE_POSTINST_FAILURE):
@@ -374,7 +665,11 @@ def _cmd_merge_ebuild(portage, req):
             return True, notices, None
         if ret != os.EX_OK:
             return False, notices, f"portage.merge returned exit code {ret}"
-        if "noclean" not in settings.features and os.path.isdir(build_dir):
+        if (
+            "noclean" not in settings.features
+            and not os.path.islink(build_dir)
+            and os.path.isdir(build_dir)
+        ):
             portage.doebuild(
                 ebuild,
                 "clean",
@@ -382,7 +677,12 @@ def _cmd_merge_ebuild(portage, req):
                 tree="porttree",
                 vartree=vartree,
             )
-            if os.path.isdir(build_dir):
+            if (
+                "keepwork" not in settings.features
+                and "keeptemp" not in settings.features
+                and not os.path.islink(build_dir)
+                and os.path.isdir(build_dir)
+            ):
                 _rmtree_force(build_dir, ignore_errors=True)
         return True, notices, None
     finally:
@@ -508,7 +808,7 @@ def _cmd_merge_binpkg(portage, req):
     build_dir = EbuildBuildDir(scheduler=scheduler, settings=settings)
     loop.run_until_complete(build_dir.async_lock())
     try:
-        if os.path.isdir(dir_path):
+        if os.path.lexists(dir_path):
             _rmtree_force(dir_path)
         for d in (dir_path, image_dir, infloc):
             portage.util.ensure_dirs(
@@ -541,20 +841,32 @@ def _cmd_merge_binpkg(portage, req):
             except Exception:
                 pass
 
-        for key, val in (("CATEGORY", cat), ("PF", pf)):
-            p = os.path.join(infloc, key)
-            if not os.path.exists(p):
-                with open(p, "w", encoding="utf-8") as f:
-                    f.write(f"{val}\n")
-        if req.get("build_id") is not None:
-            bid_path = os.path.join(infloc, "BUILD_ID")
-            if not os.path.exists(bid_path):
-                with open(bid_path, "w", encoding="utf-8") as f:
-                    f.write(f"{req['build_id']}\n")
-
         md5sum = portage.checksum.perform_md5(pkg_path)
-        with open(os.path.join(infloc, "BINPKGMD5"), "w", encoding="utf-8") as f:
-            f.write(f"{md5sum}\n")
+        defined_phases = set(str(metadata.get("DEFINED_PHASES", "")).split())
+        dir_fd = _open_dir_nofollow(dir_path)
+        try:
+            infloc_fd = _open_dir_nofollow("build-info", dir_fd=dir_fd)
+            try:
+                for key, val in (("CATEGORY", cat), ("PF", pf)):
+                    _write_file_nofollow(infloc_fd, key, f"{val}\n", create_only=True)
+                if req.get("build_id") is not None:
+                    _write_file_nofollow(
+                        infloc_fd, "BUILD_ID", f"{req['build_id']}\n", create_only=True
+                    )
+                _write_file_nofollow(
+                    infloc_fd, "BINPKGMD5", f"{md5sum}\n", create_only=False
+                )
+                try:
+                    dp_bytes = _read_file_nofollow_capped(infloc_fd, "DEFINED_PHASES")
+                    defined_phases.update(
+                        dp_bytes.decode("utf-8", errors="replace").split()
+                    )
+                except (OSError, ValueError):
+                    pass
+            finally:
+                os.close(infloc_fd)
+        finally:
+            os.close(dir_fd)
 
         _set_replacing_versions(
             portage, settings, vartree.dbapi, cpv_in, req.get("slot")
@@ -566,15 +878,6 @@ def _cmd_merge_binpkg(portage, req):
         env_ext.start()
         if env_ext.wait() != os.EX_OK:
             return False, [], f"failed to extract environment for {cpv_in}"
-
-        defined_phases = set(str(metadata.get("DEFINED_PHASES", "")).split())
-        dp_path = os.path.join(infloc, "DEFINED_PHASES")
-        if os.path.isfile(dp_path):
-            try:
-                with open(dp_path, "r", encoding="utf-8", errors="replace") as f:
-                    defined_phases.update(f.read().split())
-            except OSError:
-                pass
 
         if "pretend" in defined_phases:
             pretend = EbuildPhase(
@@ -629,6 +932,9 @@ def _cmd_merge_binpkg(portage, req):
                 return False, [], f"instprep failed for binary {cpv_in}"
 
         ldpath_mtimes = {}
+        blockers_finder = _make_blockers_finder(
+            portage, settings, trees, vartree.dbapi, req.get("soft_blockers")
+        )
         ret = portage.merge(
             cat,
             pf,
@@ -640,6 +946,7 @@ def _cmd_merge_binpkg(portage, req):
             mydbapi=bintree.dbapi,
             vartree=vartree,
             prev_mtimes=ldpath_mtimes,
+            blockers=blockers_finder,
             scheduler=scheduler,
         )
         notices = []
@@ -765,28 +1072,36 @@ def _read_metadata_dir(portage, meta_dir, cpv_in):
     from _emerge.Package import Package
 
     raw = {}
-    if meta_dir and os.path.isdir(meta_dir):
-        consolidated = None
-        consolidated_fields, reader = _get_consolidated_vdb_reader()
-        meta_file = os.path.join(meta_dir, "metadata")
-        if reader is not None and os.path.isfile(meta_file):
+    if meta_dir:
+        try:
+            meta_fd = _open_dir_nofollow(meta_dir)
+        except OSError:
+            meta_fd = None
+        if meta_fd is not None:
             try:
-                consolidated = reader(meta_file)
-            except Exception:
                 consolidated = None
-        for key in Package.metadata_keys:
-            if consolidated is not None and key in consolidated_fields:
-                val = str(consolidated.get(key, "")).strip()
-                if val:
-                    raw[key] = val
-                continue
-            path = os.path.join(meta_dir, key)
-            if os.path.isfile(path):
-                try:
-                    with open(path, "r", encoding="utf-8", errors="replace") as f:
-                        raw[key] = f.read().strip()
-                except OSError:
-                    pass
+                consolidated_fields, reader = _get_consolidated_vdb_reader()
+                meta_file = os.path.join(meta_dir, "metadata")
+                if reader is not None:
+                    try:
+                        st = os.lstat("metadata", dir_fd=meta_fd)
+                        if stat.S_ISREG(st.st_mode):
+                            consolidated = reader(meta_file)
+                    except Exception:
+                        consolidated = None
+                for key in Package.metadata_keys:
+                    if consolidated is not None and key in consolidated_fields:
+                        val = str(consolidated.get(key, "")).strip()
+                        if val:
+                            raw[key] = val
+                        continue
+                    try:
+                        data = _read_file_nofollow_capped(meta_fd, key)
+                        raw[key] = data.decode("utf-8", errors="replace").strip()
+                    except (OSError, ValueError):
+                        pass
+            finally:
+                os.close(meta_fd)
     return _normalize_metadata(portage, cpv_in, raw)
 
 
@@ -897,33 +1212,14 @@ def _cmd_run_phase(portage, req):
             settings.backup_changes("PORTAGE_UPDATE_ENV")
 
         scheduler = SchedulerInterface(loop)
-        env_dest = os.path.join(settings["T"], "environment")
-        if not os.path.isfile(env_dest):
-            cands = (vdb_dir,) if is_rm else (os.path.join(eff_build_dir, "build-info"), vdb_dir)
-            env_bz2 = next(
-                (
-                    os.path.join(d, "environment.bz2")
-                    for d in cands
-                    if d and os.path.isfile(os.path.join(d, "environment.bz2"))
-                ),
-                None,
+        try:
+            _extract_phase_environment(eff_build_dir, vdb_dir, is_rm)
+        except (OSError, EOFError, ValueError) as exc:
+            return (
+                False,
+                [],
+                f"failed to extract environment for {phase} ({cpv_in}): {exc}",
             )
-            if env_bz2:
-                try:
-                    with bz2.open(env_bz2, "rb") as src_f, open(env_dest, "wb") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f, length=65536)
-                    with open(env_dest + ".raw", "wb"):
-                        pass
-                except OSError as exc:
-                    try:
-                        os.unlink(env_dest)
-                    except OSError:
-                        pass
-                    return (
-                        False,
-                        [],
-                        f"failed to extract environment for {phase} ({cpv_in}): {exc}",
-                    )
 
         task = EbuildPhase(background=False, phase=phase, scheduler=scheduler, settings=settings)
         task.start()
@@ -952,8 +1248,23 @@ def _cmd_elog_process(portage, req):
 
     cpv_in = req["cpv"]
     build_dir = req.get("build_dir")
-    if not build_dir or not os.path.isdir(build_dir):
+    if not build_dir:
         return True, [], None
+    try:
+        bdir_fd = _open_dir_nofollow(build_dir)
+    except FileNotFoundError:
+        return True, [], None
+    try:
+        temp_fd = _open_dir_nofollow("temp", dir_fd=bdir_fd)
+        try:
+            log_fd = _open_dir_nofollow("logging", dir_fd=temp_fd)
+            os.close(log_fd)
+        finally:
+            os.close(temp_fd)
+    except FileNotFoundError:
+        return True, [], None
+    finally:
+        os.close(bdir_fd)
 
     eroot = portage.settings["EROOT"]
     trees = portage.db[eroot]
@@ -961,12 +1272,14 @@ def _cmd_elog_process(portage, req):
     _clear_vardb_cache(vardb)
     settings = portage.config(clone=portage.settings)
     meta_dir = os.path.join(build_dir, "build-info")
-    if not os.path.isdir(meta_dir):
+    if not os.path.isdir(meta_dir) or os.path.islink(meta_dir):
         cat, pf = portage.catsplit(cpv_in)
         meta_dir = os.path.join(eroot, portage.const.VDB_PATH, cat, pf)
     metadata = _read_metadata_dir(portage, meta_dir, cpv_in)
     if req.get("slot") and not metadata.get("SLOT"):
         metadata["SLOT"] = req["slot"]
+    if req.get("repo") and not metadata.get("repository"):
+        metadata["repository"] = req["repo"]
     try:
         settings.setcpv(
             _make_pkg(portage, settings, trees, vardb, cpv_in, metadata, "installed")

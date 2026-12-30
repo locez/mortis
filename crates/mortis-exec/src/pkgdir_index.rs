@@ -22,7 +22,7 @@ use mortis_store::vdb::{VDB_CONSOLIDATED_FIELDS, read_vdb_field, read_vdb_fields
 use sha1::Sha1;
 
 use crate::jobserver::{is_root_euid, lookup_portage_ids};
-use crate::safe_fs::open_regular_nofollow;
+use crate::safe_fs::{open_regular_nofollow, random_u64};
 
 /// Chunk size for streaming binary package hashing (`S-12`: avoids multi-GiB RAM spikes).
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -293,15 +293,33 @@ fn hash_pkg_streaming(path: &Path, compute_md5: bool) -> io::Result<(String, Opt
     Ok((sha1_hex, md5_hex))
 }
 
+fn packages_tmp_name(pid: u32, seq: u64, nonce: u64) -> String {
+    format!(".Packages.mortis.{pid}.{seq}.{nonce:016x}")
+}
+
 fn write_packages_atomic(pkgdir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = pkgdir.join(format!(".Packages.mortis.{}.{seq}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&tmp)?;
+    let pid = std::process::id();
+    let (tmp, mut file) = 'create: {
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = pkgdir.join(packages_tmp_name(pid, seq, random_u64()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&tmp)
+            {
+                Ok(file) => break 'create (tmp, file),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "exhausted unique temporary Packages index filename attempts",
+        ));
+    };
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&tmp);
@@ -473,6 +491,32 @@ mod tests {
         let sym = dir.join("link.gpkg.tar");
         symlink(&pkg_path, &sym).unwrap();
         assert!(hash_pkg_streaming(&sym, true).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec12_packages_tmp_name_uses_random_nonce_and_survives_predictable_precreation() {
+        let dir = mk_tmp("sec12-nonce");
+        let target = dir.join("Packages");
+
+        let n1 = packages_tmp_name(1234, 0, random_u64());
+        let n2 = packages_tmp_name(1234, 0, random_u64());
+        assert!(n1.starts_with(".Packages.mortis.1234.0."));
+        assert_eq!(n1.rsplit('.').next().unwrap().len(), 16);
+        assert_ne!(n1, n2, "consecutive nonces must carry random entropy");
+
+        // Pre-create old predictable `.Packages.mortis.<pid>.<seq>` path; atomic write must succeed.
+        let next_seq = TMP_SEQ.load(Ordering::Relaxed);
+        let predictable = dir.join(format!(
+            ".Packages.mortis.{}.{next_seq}",
+            std::process::id()
+        ));
+        fs::write(&predictable, b"squatted").unwrap();
+
+        write_packages_atomic(&dir, &target, b"VERSION: 0\n\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"VERSION: 0\n\n");
+        assert_eq!(fs::read(&predictable).unwrap(), b"squatted");
 
         let _ = fs::remove_dir_all(&dir);
     }

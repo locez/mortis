@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,7 +26,7 @@ use mortis_merge::finalize::{
     find_cfg_updates_in_root, read_preserved_libs_summary_in_root, regen_info_dirs,
     update_world_locked_in_root,
 };
-use mortis_merge::{BinpkgMergeInput, MergeConfig, MergeResult};
+use mortis_merge::{BinpkgMergeInput, MergeConfig, MergeResult, resolve_in_root_path};
 use mortis_plan::{ActionKind, BlockerKind, DepEdgeKind, ElogEntry, PreservedLib, ResolvePlan};
 use mortis_pms::{Cpv, Slot};
 use mortis_store::StoreError;
@@ -34,33 +35,15 @@ use mortis_store::gpkg::{gpkg_has_signature, verify_gpkg};
 use mortis_store::signature::SignatureVerifier;
 use mortis_store::vdb::read_vdb_field;
 
-use crate::safe_fs::{is_executable_file, is_root_slash, open_regular_nofollow};
+pub(crate) use crate::build_elogs::{
+    collect_build_dir_elogs, has_non_echo_elog_modules, has_non_empty_build_dir_elogs, merge_elogs,
+};
+use crate::portage_merge::scrub_portage_subprocess_env;
+use crate::runner_env::MAX_BUILD_INFO_BYTES;
+use crate::safe_fs::{
+    is_executable_file, is_root_slash, open_regular_nofollow, read_regular_to_string_nofollow,
+};
 use crate::seam::{BinpkgMergeTask, ExecError, FinalizeOutcome, MergeOutcome, MergedSummary};
-
-/// Canonical Portage ebuild phase ordering (`portage.const.EBUILD_PHASES`) used
-/// when draining `<build_dir>/temp/logging/<phase>` on zero-hook source builds.
-const EBUILD_PHASES: &[&str] = &[
-    "pretend",
-    "setup",
-    "unpack",
-    "prepare",
-    "configure",
-    "compile",
-    "test",
-    "install",
-    "instprep",
-    "preinst",
-    "postinst",
-    "prerm",
-    "postrm",
-    "config",
-    "info",
-    "nofetch",
-    "other",
-];
-
-/// Valid Portage elog message levels (`portage.elog.messages._log_levels`).
-const VALID_ELOG_LEVELS: &[&str] = &["INFO", "WARN", "ERROR", "LOG", "QA"];
 
 /// Atomically captured snapshot of per-wave flags returned by [`WaveFlags::take_all`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -70,29 +53,6 @@ pub(crate) struct WaveFlagsSnapshot {
     pub(crate) touched_shared_libs: bool,
     pub(crate) touched_info_dir: bool,
     pub(crate) elogs: Vec<ElogEntry>,
-}
-
-/// Groups `ElogEntry` blocks by `cpv` preserving first-seen package order and
-/// dropping empty entries (matching live Portage `mod_echo` grouping).
-pub(crate) fn merge_elogs(entries: impl IntoIterator<Item = ElogEntry>) -> Vec<ElogEntry> {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_cpv: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for entry in entries {
-        if entry.messages.is_empty() {
-            continue;
-        }
-        if !by_cpv.contains_key(&entry.cpv) {
-            order.push(entry.cpv.clone());
-        }
-        by_cpv.entry(entry.cpv).or_default().extend(entry.messages);
-    }
-    order
-        .into_iter()
-        .filter_map(|cpv| {
-            let messages = by_cpv.remove(&cpv)?;
-            (!messages.is_empty()).then_some(ElogEntry { cpv, messages })
-        })
-        .collect()
 }
 
 /// Per-wave atomic state shared across clones of [`crate::NativeMergeProvider`].
@@ -161,142 +121,6 @@ impl WaveFlags {
     }
 }
 
-/// Returns `true` when `PORTAGE_ELOG_SYSTEM` specifies any module other than
-/// `echo` (e.g. `save`, `save_summary`, `mail`, `mail_summary`, `syslog`,
-/// `custom`), requiring Portage's `elog_process` to persist/dispatch logs (`M-14`).
-pub(crate) fn has_non_echo_elog_modules(elog_system: Option<&str>) -> bool {
-    let Some(raw) = elog_system.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    raw.split_whitespace().any(|tok| {
-        let module = tok.split(':').next().unwrap_or("").trim();
-        !module.is_empty() && module != "echo"
-    })
-}
-
-/// Returns `true` when `<build_dir>/temp/logging/` contains at least one
-/// non-empty Portage phase log file (`M-14`).
-pub(crate) fn has_non_empty_build_dir_elogs(build_dir: &Path) -> bool {
-    let logging_dir = build_dir.join("temp/logging");
-    if !logging_dir.is_dir() {
-        return false;
-    }
-    EBUILD_PHASES.iter().any(|&phase| {
-        fs::symlink_metadata(logging_dir.join(phase))
-            .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
-    })
-}
-
-/// Resolves the active uppercase elog class set for Portage's `echo` module
-/// from `(PORTAGE_ELOG_SYSTEM, PORTAGE_ELOG_CLASSES)` (`E2-12`).
-///
-/// - Explicit `PORTAGE_ELOG_SYSTEM=""` (or a value with no `echo` module) returns `None`.
-/// - Per-module `echo:warn,error` overrides `PORTAGE_ELOG_CLASSES`.
-/// - Explicit `PORTAGE_ELOG_CLASSES=""` yields an empty set (emits nothing), NOT
-///   the unset default `LOG WARN ERROR`.
-/// - Unset `PORTAGE_ELOG_SYSTEM` (`None`) preserves default `echo` behavior.
-pub(crate) fn resolve_echo_elog_classes(
-    elog_system: Option<&str>,
-    elog_classes: Option<&str>,
-) -> Option<BTreeSet<String>> {
-    if let Some(sys_raw) = elog_system {
-        let mut has_echo = false;
-        let mut echo_levels = BTreeSet::new();
-        for tok in sys_raw.split_whitespace() {
-            let (module_raw, levels_raw) = match tok.split_once(':') {
-                Some((m, lvls)) => (m, Some(lvls)),
-                None => (tok, None),
-            };
-            if module_raw.trim().replace('-', "_") == "echo" {
-                has_echo = true;
-                if let Some(lvls) = levels_raw {
-                    for lvl in lvls.split(',') {
-                        let t = lvl.trim();
-                        if !t.is_empty() {
-                            echo_levels.insert(t.to_ascii_uppercase());
-                        }
-                    }
-                }
-            }
-        }
-        if !has_echo {
-            return None;
-        }
-        if !echo_levels.is_empty() {
-            return Some(echo_levels);
-        }
-    }
-
-    Some(match elog_classes {
-        Some(raw) => raw
-            .split_whitespace()
-            .map(|tok| tok.to_ascii_uppercase())
-            .collect(),
-        None => ["LOG", "WARN", "ERROR"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-    })
-}
-
-/// Collects build-phase `elog`/`ewarn`/`eerror`/`eqawarn`/`einfo` messages from
-/// `<build_dir>/temp/logging/<phase>` before `build_dir` cleanup on zero-hook
-/// source builds (matching Portage's `collect_ebuild_messages` + `mod_echo`).
-///
-/// Unlinks processed phase log files so they cannot be emitted twice.
-pub(crate) fn collect_build_dir_elogs(
-    build_dir: &Path,
-    cpv: &str,
-    elog_system: Option<&str>,
-    elog_classes: Option<&str>,
-) -> Option<ElogEntry> {
-    let logging_dir = build_dir.join("temp/logging");
-    if !logging_dir.is_dir() {
-        return None;
-    }
-
-    let allowed = resolve_echo_elog_classes(elog_system, elog_classes);
-    let allow_all = allowed.as_ref().is_some_and(|s| s.contains("*"));
-
-    let mut messages = Vec::new();
-    for &phase in EBUILD_PHASES {
-        let path = logging_dir.join(phase);
-        if !path.is_file() {
-            continue;
-        }
-        if let Some(allowed_set) = allowed.as_ref()
-            && (allow_all || !allowed_set.is_empty())
-            && let Ok(bytes) = fs::read(&path)
-        {
-            let text = String::from_utf8_lossy(&bytes);
-            for line in text.split('\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                let Some((level, body)) = line.split_once(' ') else {
-                    continue;
-                };
-                if !VALID_ELOG_LEVELS.contains(&level) {
-                    continue;
-                }
-                if !allow_all && !allowed_set.contains(level) {
-                    continue;
-                }
-                let trimmed = body.trim();
-                if !trimmed.is_empty() {
-                    messages.push(format!("  * [{level}] {trimmed}"));
-                }
-            }
-        }
-        let _ = fs::remove_file(&path);
-    }
-
-    (!messages.is_empty()).then(|| ElogEntry {
-        cpv: cpv.to_owned(),
-        messages,
-    })
-}
-
 /// Resolves GNU info directories from `config_infopath`/`config_infodir` and
 /// `<eroot>/etc/profile.env` (`INFOPATH` + `INFODIR`), stripping any leading
 /// `EPREFIX` (`eroot.strip_prefix(root)`) so callers targeting `eroot` never
@@ -328,7 +152,10 @@ pub(crate) fn resolve_info_dirs(
     if let Some(raw) = config_infodir {
         push_colon_list(raw);
     }
-    if let Ok(profile_env) = fs::read_to_string(eroot.join("etc/profile.env")) {
+    if let Ok(profile_path) = resolve_in_root_path(root, &eroot.join("etc/profile.env"), false)
+        && let Ok(profile_env) =
+            read_regular_to_string_nofollow(&profile_path, MAX_BUILD_INFO_BYTES)
+    {
         for key in ["INFOPATH", "INFODIR"] {
             if let Some(val) = parse_profile_env_var(&profile_env, key) {
                 push_colon_list(&val);
@@ -479,14 +306,18 @@ pub(crate) fn build_record_atoms(merged: &[MergedSummary]) -> Vec<String> {
     atoms
 }
 
-/// Runs `ldconfig -X` directly (matching Portage 3.0.83's
-/// `portage/util/env_update.py::_env_update`) when shared libraries changed
-/// during the wave:
-/// - `ROOT == /`: invokes `/sbin/ldconfig -X` (falling back to `ldconfig` in `PATH`).
-/// - `ROOT != /`: invokes `{chost}-ldconfig -X -r <root>` from `PATH` when present;
-///   only falls back to `<eroot>/sbin/ldconfig` / `<eroot>/usr/sbin/ldconfig` when
-///   `CHOST == CBUILD` (or either is unset, never executing cross-arch target
-///   binaries (`E3-12`)), skipping cleanly on glibc-less isolated roots.
+/// Runs host `ldconfig -X` directly (matching Portage 3.0.83's
+/// `portage/util/env_update.py::_env_update` while eliminating container-to-host
+/// execution of guest binaries, `SEC-5`) when shared libraries changed:
+/// - `ROOT == /` (unprefixed): invokes host `/sbin/ldconfig -X` (falling back
+///   to `ldconfig` in `PATH`) with a scrubbed subprocess environment.
+/// - `ROOT != /` (or prefixed `EROOT`): confines `eroot` and its `etc` /
+///   `sbin/ldconfig` checks via [`resolve_in_root_path`]; invokes host
+///   `{chost}-ldconfig -X -r <eroot>` from `PATH` when present, or host
+///   `/sbin/ldconfig -X -r <eroot>` (falling back to host `ldconfig` in `PATH`)
+///   when `CHOST == CBUILD` (or either is unset) and the guest root carries a
+///   non-symlink executable `ldconfig` (skipping glibc-less isolated roots and
+///   NEVER executing guest `<eroot>/sbin/ldconfig` on the host).
 pub(crate) fn run_ldconfig_best_effort(
     root: &Path,
     eroot: &Path,
@@ -494,13 +325,34 @@ pub(crate) fn run_ldconfig_best_effort(
     cbuild: Option<&str>,
 ) {
     let path_env = std::env::var_os("PATH");
-    let Some(bin) = resolve_ldconfig_bin(root, eroot, chost, cbuild, path_env.as_deref()) else {
+    run_ldconfig_with_host(
+        root,
+        eroot,
+        chost,
+        cbuild,
+        path_env.as_deref(),
+        Path::new("/sbin/ldconfig"),
+    );
+}
+
+fn run_ldconfig_with_host(
+    root: &Path,
+    eroot: &Path,
+    chost: Option<&str>,
+    cbuild: Option<&str>,
+    path_env: Option<&OsStr>,
+    host_sbin: &Path,
+) {
+    let Some((bin, target_eroot)) =
+        resolve_ldconfig_invocation(root, eroot, chost, cbuild, path_env, host_sbin)
+    else {
         return;
     };
     let mut cmd = Command::new(&bin);
+    scrub_portage_subprocess_env(&mut cmd);
     cmd.arg("-X");
-    if !is_root_slash(root) {
-        cmd.arg("-r").arg(root);
+    if let Some(target) = target_eroot {
+        cmd.arg("-r").arg(target);
     }
     cmd.current_dir("/")
         .stdin(Stdio::null())
@@ -517,22 +369,49 @@ pub(crate) fn run_ldconfig_best_effort(
     }
 }
 
-fn resolve_ldconfig_bin(
+fn is_confined_real_dir(root: &Path, path: &Path) -> bool {
+    resolve_in_root_path(root, path, false)
+        .ok()
+        .and_then(|p| fs::symlink_metadata(p).ok())
+        .is_some_and(|m| m.file_type().is_dir())
+}
+
+fn has_confined_guest_ldconfig(root: &Path, eroot: &Path) -> bool {
+    ["sbin/ldconfig", "usr/sbin/ldconfig"].iter().any(|rel| {
+        resolve_in_root_path(root, &eroot.join(rel), false)
+            .ok()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .is_some_and(|m| m.file_type().is_file() && (m.permissions().mode() & 0o111) != 0)
+    })
+}
+
+fn resolve_host_ldconfig(host_sbin: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if is_executable_file(host_sbin) {
+        return Some(host_sbin.to_path_buf());
+    }
+    find_executable_in_path("ldconfig", path_env)
+}
+
+fn resolve_ldconfig_invocation(
     root: &Path,
     eroot: &Path,
     chost: Option<&str>,
     cbuild: Option<&str>,
     path_env: Option<&OsStr>,
-) -> Option<PathBuf> {
-    if is_root_slash(root) {
-        let sbin = PathBuf::from("/sbin/ldconfig");
-        if is_executable_file(&sbin) {
-            return Some(sbin);
-        }
-        return find_executable_in_path("ldconfig", path_env);
+    host_sbin: &Path,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    if is_root_slash(root) && is_root_slash(eroot) {
+        return resolve_host_ldconfig(host_sbin, path_env).map(|bin| (bin, None));
     }
 
-    if !root.join("etc").is_dir() && !eroot.join("etc").is_dir() {
+    let confined_eroot = resolve_in_root_path(root, eroot, false).ok()?;
+    if fs::symlink_metadata(&confined_eroot).is_ok_and(|m| !m.file_type().is_dir()) {
+        return None;
+    }
+
+    if !is_confined_real_dir(root, &root.join("etc"))
+        && !is_confined_real_dir(root, &confined_eroot.join("etc"))
+    {
         return None;
     }
 
@@ -543,21 +422,37 @@ fn resolve_ldconfig_bin(
     if let Some(chost) = chost
         && let Some(cross) = find_executable_in_path(&format!("{chost}-ldconfig"), path_env)
     {
-        return Some(cross);
+        return Some((cross, Some(confined_eroot)));
     }
 
     if is_cross {
         return None;
     }
 
-    for rel in ["sbin/ldconfig", "usr/sbin/ldconfig"] {
-        let cand = eroot.join(rel);
-        if is_executable_file(&cand) {
-            return Some(cand);
-        }
+    if !has_confined_guest_ldconfig(root, &confined_eroot) {
+        return None;
     }
 
-    None
+    resolve_host_ldconfig(host_sbin, path_env).map(|bin| (bin, Some(confined_eroot)))
+}
+
+#[cfg(test)]
+fn resolve_ldconfig_bin(
+    root: &Path,
+    eroot: &Path,
+    chost: Option<&str>,
+    cbuild: Option<&str>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    resolve_ldconfig_invocation(
+        root,
+        eroot,
+        chost,
+        cbuild,
+        path_env,
+        Path::new("/sbin/ldconfig"),
+    )
+    .map(|(bin, _)| bin)
 }
 
 fn find_executable_in_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {

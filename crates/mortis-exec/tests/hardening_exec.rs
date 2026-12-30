@@ -581,14 +581,15 @@ fn vdb7_native_merge_flushes_env_update_and_ldconfig_mid_wave() {
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(&tmpdir).unwrap();
 
-    // Part A: Shared-library merge runs target `<eroot>/sbin/ldconfig` IMMEDIATELY
-    // during merge (BEFORE finalize_wave is called) with ZERO Python!
-    let ldconfig_log = dir.join("ldconfig.log");
+    // Part A: Shared-library merge runs HOST `/sbin/ldconfig -X -r <root>`
+    // IMMEDIATELY during merge (BEFORE finalize_wave is called) with ZERO Python,
+    // and NEVER executes the guest `<eroot>/sbin/ldconfig` binary (`VDB-7`, `SEC-5`).
+    let guest_pwn_log = dir.join("guest-ldconfig-must-not-run.log");
     write_exec_stub(
         &root.join("sbin/ldconfig"),
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
-            ldconfig_log.display()
+            "#!/bin/sh\necho GUEST_RAN > \"{}\"\n",
+            guest_pwn_log.display()
         ),
     );
     let lib_bytes = build_elf64_le(3, Some("libmid.so.1"), &[]);
@@ -610,13 +611,15 @@ fn vdb7_native_merge_flushes_env_update_and_ldconfig_mid_wave() {
     }))
     .unwrap();
     assert!(
-        ldconfig_log.is_file(),
-        "ldconfig must flush immediately on shared-lib merge before finalize_wave"
+        !guest_pwn_log.exists(),
+        "SEC-5: guest <eroot>/sbin/ldconfig must NEVER be executed on host"
     );
-    assert_eq!(
-        fs::read_to_string(&ldconfig_log).unwrap().trim(),
-        format!("-X -r {}", root.display())
-    );
+    if Path::new("/sbin/ldconfig").is_file() {
+        assert!(
+            root.join("etc/ld.so.cache").is_file(),
+            "host ldconfig must flush immediately on shared-lib merge before finalize_wave"
+        );
+    }
 
     // Part B: Merging `/etc/env.d/` flushes `env-update` immediately BEFORE the
     // second package in the same wave merges!
@@ -718,9 +721,7 @@ fn vdb8_packdebug_preserves_tarball_and_honors_package_env() {
             ebuild_path: dir.join("dbgdemo-1.0.ebuild"),
             repo: Some("gentoo".into()),
             defined_phases: vec!["install".into()],
-            run_tests: false,
-            replacing_versions: Vec::new(),
-            in_system: false,
+            ..BuildTask::default()
         };
         let staged = rt()
             .block_on(runner.build(&task, &BuildEnv::default(), None))

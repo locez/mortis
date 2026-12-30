@@ -12,6 +12,8 @@ use mortis_plan::{
 };
 use mortis_pms::{Cpv, DepAtom, PackagePattern, Slot, SlotDep};
 use mortis_solver::SolverData;
+use mortis_store::cache::RepoPkg;
+use mortis_store::use_eval::eval_token_expr;
 use mortis_store::vdb::VdbIndex;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -192,7 +194,41 @@ pub(super) fn binpkg_task_for(
     }
 }
 
+fn find_repo_pkg<'a>(action: &PlannedAction, data: &'a SolverData) -> Option<&'a RepoPkg> {
+    let cpv = action.cpv.parse::<Cpv>().ok()?;
+    let idxs = data.repos.by_cpn.get(&cpv.cpn())?;
+    idxs.iter()
+        .filter_map(|&i| data.repos.packages.get(i))
+        .find(|p| {
+            p.cpv == cpv
+                && action
+                    .repo
+                    .as_deref()
+                    .is_none_or(|r| r.is_empty() || p.repo == r)
+        })
+}
+
+fn is_live_for_action(action: &PlannedAction, meta: Option<&RepoPkg>) -> bool {
+    let Some(meta) = meta else {
+        return false;
+    };
+    if meta.properties.trim().is_empty() {
+        return false;
+    }
+    let enabled_use: BTreeSet<String> = action
+        .use_flags
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| f.name.clone())
+        .collect();
+    match eval_token_expr(&meta.properties, &enabled_use) {
+        Ok(props) => props.contains("live"),
+        Err(_) => meta.properties.split_whitespace().any(|t| t == "live"),
+    }
+}
+
 pub(super) fn build_task_for(node: &ExecNode, data: &SolverData, run_tests: bool) -> BuildTask {
+    let repo_meta = find_repo_pkg(&node.action, data);
     let eff_run_tests = should_run_tests_for_action(&node.action, data, run_tests);
     BuildTask {
         cpv: node.action.cpv.clone(),
@@ -201,8 +237,10 @@ pub(super) fn build_task_for(node: &ExecNode, data: &SolverData, run_tests: bool
         repo: node.action.repo.clone(),
         defined_phases: node.action.defined_phases.clone(),
         run_tests: eff_run_tests,
+        test_meta_precomputed: repo_meta.is_some(),
         replacing_versions: replacing_versions_for(&node.action, &data.vdb),
         in_system: node.action.in_system,
+        is_live: is_live_for_action(&node.action, repo_meta),
     }
 }
 
@@ -242,19 +280,7 @@ pub(super) fn should_run_tests_for_action(
             .collect()
     });
 
-    if let Ok(cpv) = action.cpv.parse::<Cpv>()
-        && let Some(idxs) = data.repos.by_cpn.get(&cpv.cpn())
-        && let Some(meta) = idxs
-            .iter()
-            .filter_map(|&i| data.repos.packages.get(i))
-            .find(|p| {
-                p.cpv == cpv
-                    && action
-                        .repo
-                        .as_deref()
-                        .is_none_or(|r| r.is_empty() || p.repo == r)
-            })
-    {
+    if let Some(meta) = find_repo_pkg(action, data) {
         return pkg_test_allowed(
             &data.config,
             &action.cpv,
@@ -678,5 +704,113 @@ mod tests {
         // 4. Package lacking IUSE=test and RESTRICT=test -> runs test phase under FEATURES=test.
         let plain = sample_action("app-misc/plain-1.0", "0", Some("gentoo"));
         assert!(should_run_tests_for_action(&plain, &data, true));
+    }
+
+    #[test]
+    fn par4_par7_build_task_for_propagates_precomputed_test_meta_and_is_live() {
+        use mortis_plan::UseFlagState;
+        use mortis_pms::parse_iuse;
+        use mortis_store::cache::{RepoIndex, RepoPkg};
+        use mortis_store::config::PortageConfig;
+        use mortis_store::packages::BinpkgIndex;
+
+        let mut cfg = PortageConfig::default();
+        cfg.make_conf.insert("FEATURES".into(), "test".into());
+        cfg.features.insert("test".into());
+
+        let mk_pkg = |cpv_s: &str, iuse_s: &str, restrict_s: &str, props_s: &str| {
+            let cpv: Cpv = cpv_s.parse().unwrap();
+            RepoPkg {
+                cpn: cpv.cpn(),
+                cpv,
+                repo: "gentoo".into(),
+                eapi: "8".into(),
+                slot: Slot {
+                    slot: "0".into(),
+                    subslot: None,
+                },
+                keywords: Vec::new(),
+                iuse: parse_iuse(iuse_s).unwrap(),
+                depend: String::new(),
+                rdepend: String::new(),
+                bdepend: String::new(),
+                idepend: String::new(),
+                pdepend: String::new(),
+                src_uri: String::new(),
+                license: String::new(),
+                description: String::new(),
+                homepage: String::new(),
+                required_use: String::new(),
+                restrict: restrict_s.into(),
+                properties: props_s.into(),
+                defined_phases: vec!["compile".into(), "test".into(), "install".into()],
+            }
+        };
+
+        let data = SolverData {
+            config: cfg,
+            repos: RepoIndex::from_packages(vec![
+                mk_pkg(
+                    "gnome-base/dconf-0.49.0",
+                    "gtk-doc test",
+                    "!test? ( test )",
+                    "",
+                ),
+                mk_pkg("app-misc/live-9999", "", "", "live"),
+                mk_pkg("app-misc/condlive-1.0", "git", "", "git? ( live )"),
+            ]),
+            vdb: VdbIndex::default(),
+            binpkgs: BinpkgIndex::default(),
+        };
+
+        let mk_node = |action: PlannedAction| ExecNode {
+            index: 0,
+            action,
+            barrier: false,
+            build_prereqs: BTreeSet::new(),
+            merge_prereqs: BTreeSet::new(),
+            hard_blocker_owners: BTreeSet::new(),
+            dependents: BTreeSet::new(),
+            local_binpkg_path: None,
+            binhost: None,
+        };
+
+        // PAR-4: hydrated `dconf` with eclass `IUSE=test` sets `run_tests=true, test_meta_precomputed=true`.
+        let mut dconf_act = sample_action("gnome-base/dconf-0.49.0", "0", Some("gentoo"));
+        dconf_act.use_flags.push(UseFlagState {
+            name: "test".into(),
+            enabled: true,
+            changed: false,
+            added: false,
+            removed: false,
+            forced: false,
+            masked: false,
+        });
+        let dconf_task = build_task_for(&mk_node(dconf_act), &data, true);
+        assert!(dconf_task.run_tests);
+        assert!(dconf_task.test_meta_precomputed);
+        assert!(!dconf_task.is_live);
+
+        // PAR-7: `PROPERTIES="live"` sets `is_live = true`.
+        let live_task = build_task_for(
+            &mk_node(sample_action("app-misc/live-9999", "0", Some("gentoo"))),
+            &data,
+            false,
+        );
+        assert!(live_task.is_live);
+
+        // PAR-7: USE-conditional `PROPERTIES="git? ( live )"` respects enabled USE flags.
+        let mut cond_act = sample_action("app-misc/condlive-1.0", "0", Some("gentoo"));
+        assert!(!build_task_for(&mk_node(cond_act.clone()), &data, false).is_live);
+        cond_act.use_flags.push(UseFlagState {
+            name: "git".into(),
+            enabled: true,
+            changed: false,
+            added: false,
+            removed: false,
+            forced: false,
+            masked: false,
+        });
+        assert!(build_task_for(&mk_node(cond_act), &data, false).is_live);
     }
 }

@@ -21,11 +21,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use mortis_plan::{ElogEntry, PreservedLib};
+use mortis_merge::resolve_in_root_path;
+use mortis_plan::{ElogEntry, PreservedLib, ResolvePlan};
 use mortis_store::config::PortageConfig;
 use tokio::sync::Mutex;
 
-use crate::native_finalize::{build_record_atoms, merge_elogs};
+use crate::native_finalize::{build_record_atoms, extract_wave_merge_context, merge_elogs};
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
     MergedSummary, StagedBuild,
@@ -110,6 +111,7 @@ struct WaveMutationState {
     had_mutation: bool,
     pre_info_mtime: Option<Option<(i64, i64)>>,
     elogs: Vec<ElogEntry>,
+    soft_blockers: BTreeMap<String, Vec<String>>,
 }
 
 fn dir_mtime_ns(path: &Path) -> Option<(i64, i64)> {
@@ -179,12 +181,21 @@ impl PortageMergeProvider {
         merge_elogs(raw)
     }
 
+    fn soft_blockers_for(&self, cpv: &str) -> Vec<String> {
+        self.wave_state
+            .lock()
+            .ok()
+            .and_then(|st| st.soft_blockers.get(cpv).cloned())
+            .unwrap_or_default()
+    }
+
     fn take_mutation_flags(&self) -> (bool, Option<Option<(i64, i64)>>) {
         self.wave_state
             .lock()
             .map(|mut st| {
                 let had = std::mem::take(&mut st.had_mutation);
                 let mtime = st.pre_info_mtime.take();
+                st.soft_blockers.clear();
                 (had, mtime)
             })
             .unwrap_or_default()
@@ -367,18 +378,20 @@ impl PortageMergeProvider {
     }
 
     /// Runs `portage.elog.elog_process` over the warm persistent daemon for a
-    /// natively merged source build when `PORTAGE_ELOG_SYSTEM` includes
-    /// non-`echo` modules (`save`, `save_summary`, `mail`, `syslog`, etc.) (`M-14`).
+    /// source build when `PORTAGE_ELOG_SYSTEM` includes non-`echo` modules
+    /// (`save`, `save_summary`, `mail`, `syslog`, etc.) (`M-14`, `PAR-6`).
     pub(crate) async fn elog_process(
         &self,
         cpv: &str,
         slot: &str,
+        repo: Option<&str>,
         build_dir: &Path,
         log_path: Option<&Path>,
     ) -> Result<Vec<String>, ExecError> {
         let payload = serde_json::json!({
             "cpv": cpv,
             "slot": slot,
+            "repo": repo,
             "build_dir": build_dir,
             "log_path": log_path,
             "config_root": self.config.config_root,
@@ -563,6 +576,13 @@ impl PortageMergeProvider {
 }
 
 impl MergeProvider for PortageMergeProvider {
+    fn configure_wave_plan(&self, plan: &ResolvePlan) {
+        let ctx = extract_wave_merge_context(plan);
+        if let Ok(mut st) = self.wave_state.lock() {
+            st.soft_blockers = ctx.soft_blockers;
+        }
+    }
+
     fn merge_ebuild<'a>(
         &'a self,
         staged: &'a StagedBuild,
@@ -570,6 +590,7 @@ impl MergeProvider for PortageMergeProvider {
         Box::pin(async move {
             let t0 = Instant::now();
             self.note_pre_mutation();
+            let soft_blockers = self.soft_blockers_for(&staged.cpv);
             let payload = serde_json::json!({
                 "cpv": staged.cpv,
                 "slot": staged.slot,
@@ -577,6 +598,7 @@ impl MergeProvider for PortageMergeProvider {
                 "image_dir": staged.image_dir,
                 "build_dir": staged.build_dir,
                 "log_path": staged.log_path,
+                "soft_blockers": soft_blockers,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
                 "eprefix": self.config.eprefix,
@@ -606,6 +628,7 @@ impl MergeProvider for PortageMergeProvider {
                 .as_deref()
                 .and_then(|r| self.config.binrepo_verify_signature.get(r).copied())
                 .flatten();
+            let soft_blockers = self.soft_blockers_for(&task.cpv);
             let payload = serde_json::json!({
                 "cpv": task.cpv,
                 "slot": task.slot,
@@ -613,6 +636,7 @@ impl MergeProvider for PortageMergeProvider {
                 "build_id": task.build_id,
                 "repo": task.repo,
                 "verify_signature": verify_signature,
+                "soft_blockers": soft_blockers,
                 "config_root": self.config.config_root,
                 "root": self.config.root,
                 "eprefix": self.config.eprefix,
@@ -672,15 +696,29 @@ impl MergeProvider for PortageMergeProvider {
                     resp.infopath.as_deref(),
                     resp.infodir.as_deref(),
                 );
-                let default_info = eroot.join("usr/share/info");
+                let eff_root = if self.config.root.as_os_str().is_empty() {
+                    Path::new("/")
+                } else {
+                    self.config.root.as_path()
+                };
+                let default_info =
+                    resolve_in_root_path(eff_root, &eroot.join("usr/share/info"), false)
+                        .unwrap_or_else(|_| eroot.join("usr/share/info"));
                 let has_extra_dir = info_dirs.iter().any(|d| {
-                    let p = eroot.join(d.trim_start_matches('/'));
-                    p != default_info && p.is_dir()
+                    let raw = eroot.join(d.trim_start_matches('/'));
+                    resolve_in_root_path(eff_root, &raw, false)
+                        .ok()
+                        .is_some_and(|p| {
+                            p != default_info
+                                && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir())
+                        })
                 });
+                let default_is_dir =
+                    fs::symlink_metadata(&default_info).is_ok_and(|m| m.file_type().is_dir());
                 let should_regen = has_extra_dir
-                    || (default_info.is_dir()
+                    || (default_is_dir
                         && (eroot != self.config.eroot()
-                            || !default_info.join("dir").exists()
+                            || fs::symlink_metadata(default_info.join("dir")).is_err()
                             || pre_info_mtime
                                 .is_none_or(|pre| pre != dir_mtime_ns(&default_info))));
                 if should_regen {

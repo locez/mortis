@@ -10,7 +10,6 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,8 +46,12 @@ fn zero_python_finalize_wave_succeeds_for_hookless_binpkg_wave() {
     // Pre-existing user-edited config file to trigger CONFIG_PROTECT (`._cfg0000_demo.conf`).
     fs::write(root.join("etc/demo.conf"), b"user-edited=1\n").unwrap();
     if Path::new("/sbin/ldconfig").is_file() {
+        use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(root.join("sbin")).unwrap();
-        symlink("/sbin/ldconfig", root.join("sbin/ldconfig")).unwrap();
+        let guest_ldc = root.join("sbin/ldconfig");
+        // Regular executable marker (never executed on host; triggers host `/sbin/ldconfig -X -r`).
+        fs::write(&guest_ldc, b"#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(&guest_ldc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     let lib_v1 = build_elf64_le(3, Some("libzdemo.so.1"), &[]);

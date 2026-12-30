@@ -635,9 +635,8 @@ fn buildpkg_and_buildsyspkg_invoke_package_phase_and_sandbox_write_preserved() {
         ebuild_path: dir.join("coreutils-9.5.ebuild"),
         repo: Some("gentoo".into()),
         defined_phases: vec!["install".into()],
-        run_tests: false,
-        replacing_versions: Vec::new(),
         in_system: true,
+        ..BuildTask::default()
     };
     let runtime = rt();
     runtime

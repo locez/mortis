@@ -27,9 +27,7 @@ fn make_fake_runner(label: &str, script: &str) -> (PathBuf, PortageBuildRunner, 
         ebuild_path: dir.join("demo-1.0.ebuild"),
         repo: Some("gentoo".into()),
         defined_phases: vec!["compile".into(), "install".into()],
-        run_tests: false,
-        replacing_versions: Vec::new(),
-        in_system: false,
+        ..BuildTask::default()
     };
     (dir, runner, task)
 }
@@ -66,9 +64,7 @@ fn should_build_pkg_honors_buildpkg_buildsyspkg_and_package_env() {
         ebuild_path: PathBuf::from("/tmp/coreutils-9.5.ebuild"),
         repo: Some("gentoo".into()),
         defined_phases: vec!["compile".into(), "install".into()],
-        run_tests: false,
-        replacing_versions: Vec::new(),
-        in_system: false,
+        ..BuildTask::default()
     };
     assert!(!runner.should_build_pkg(&task));
     task.in_system = true;
@@ -630,9 +626,7 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
         ebuild_path: base.join("demo-1.0.ebuild"),
         repo: Some("gentoo".into()),
         defined_phases: vec!["compile".into(), "install".into()],
-        run_tests: false,
-        replacing_versions: Vec::new(),
-        in_system: false,
+        ..BuildTask::default()
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -715,9 +709,7 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
         ebuild_path: base.join("failpkg-1.0.ebuild"),
         repo: Some("gentoo".into()),
         defined_phases: vec!["compile".into()],
-        run_tests: false,
-        replacing_versions: Vec::new(),
-        in_system: false,
+        ..BuildTask::default()
     };
     assert!(
         rt.block_on(fc_runner.build(&fc_task, &BuildEnv::default(), None))
@@ -775,8 +767,7 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
         repo: Some("gentoo".into()),
         defined_phases: vec!["compile".into(), "test".into(), "install".into()],
         run_tests: true,
-        replacing_versions: Vec::new(),
-        in_system: false,
+        ..BuildTask::default()
     };
     assert!(
         !trunner.should_run_tests(&mk_t("app-misc/iuse-test-1.0", &eb_iuse)),
@@ -811,6 +802,148 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
     assert!(src.contains(".env_remove(\"XZ_OPT\")"));
     assert!(src.contains(".env_remove(\"XZ_DEFAULTS\")"));
     assert!(src.contains(".env(\"LC_ALL\", \"C\")"));
+    assert!(src.contains(".arg(\"--force-local\")"));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn par4_par7_sec4_precomputed_test_meta_multiline_iuse_buildpkg_live_and_packdebug_hardening() {
+    let dir = std::env::temp_dir().join(format!(
+        "mortis-runner-w4-{}-{}",
+        std::process::id(),
+        LOG_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. PAR-4: ebuild inherits `IUSE="test"` from eclass (`virtualx`), so raw `.ebuild`
+    //    omits `test` while declaring `RESTRICT="!test? ( test )"`. With `test_meta_precomputed = true`
+    //    (from Scheduler's md5-cache metadata), `should_run_tests` MUST trust `task.run_tests`.
+    let dconf_eb = dir.join("dconf-0.49.0.ebuild");
+    fs::write(
+        &dconf_eb,
+        "EAPI=8\ninherit virtualx\nIUSE=\"gtk-doc\"\nRESTRICT=\"!test? ( test )\"\nSLOT=\"0\"\n",
+    )
+    .unwrap();
+    let mut tcfg = PortageConfig::default();
+    tcfg.make_conf.insert("FEATURES".into(), "test".into());
+    tcfg.features.insert("test".into());
+    let trunner = PortageBuildRunner::from_config(&tcfg);
+    let precomputed_task = BuildTask {
+        cpv: "gnome-base/dconf-0.49.0".into(),
+        slot: "0".into(),
+        ebuild_path: dconf_eb,
+        repo: Some("gentoo".into()),
+        defined_phases: vec!["compile".into(), "test".into(), "install".into()],
+        run_tests: true,
+        test_meta_precomputed: true,
+        ..BuildTask::default()
+    };
+    assert!(
+        trunner.should_run_tests(&precomputed_task),
+        "PAR-4: precomputed md5-cache test decision must not be overridden by raw ebuild scan"
+    );
+
+    // 1b. PAR-4 fallback: standalone caller (`test_meta_precomputed: false`) with multiline IUSE.
+    let multi_eb = dir.join("multi-1.0.ebuild");
+    fs::write(
+        &multi_eb,
+        "EAPI=8\nIUSE=\"\n\tgtk-doc\n\ttest\n\tdebug\n\"\nRESTRICT=\"\n\t!test? ( test )\n\"\nSLOT=\"0\"\n",
+    )
+    .unwrap();
+    let scanned = scan_ebuild_test_meta(&multi_eb).expect("multiline ebuild scanned");
+    assert!(
+        scanned.iuse.iter().any(|e| e.flag == "test"),
+        "PAR-4: multiline IUSE must include test: {:?}",
+        scanned.iuse
+    );
+    let fallback_task = BuildTask {
+        cpv: "app-misc/multi-1.0".into(),
+        slot: "0".into(),
+        ebuild_path: multi_eb,
+        repo: Some("gentoo".into()),
+        defined_phases: vec!["compile".into(), "test".into(), "install".into()],
+        run_tests: true,
+        test_meta_precomputed: false,
+        ..BuildTask::default()
+    };
+    assert!(
+        trunner.should_run_tests(&fallback_task),
+        "PAR-4: multiline IUSE=test fallback must allow src_test under FEATURES=test"
+    );
+
+    // 2. PAR-7: `FEATURES="-buildpkg-live"` disables binpkg creation for `is_live` ebuilds.
+    let mut live_task = BuildTask {
+        cpv: "app-misc/livepkg-9999".into(),
+        slot: "0".into(),
+        ebuild_path: dir.join("livepkg-9999.ebuild"),
+        repo: Some("gentoo".into()),
+        defined_phases: vec!["compile".into(), "install".into()],
+        in_system: true,
+        is_live: true,
+        ..BuildTask::default()
+    };
+    let mut bcfg = PortageConfig::default();
+    bcfg.features.insert("buildpkg".into());
+    // Without `buildpkg-live`, live package skips packaging.
+    assert!(!PortageBuildRunner::from_config(&bcfg).should_build_pkg(&live_task));
+    // With `buildpkg-live`, live package builds binpkg.
+    bcfg.features.insert("buildpkg-live".into());
+    assert!(PortageBuildRunner::from_config(&bcfg).should_build_pkg(&live_task));
+    // `package.env` `FEATURES="-buildpkg-live"` disables it per package.
+    bcfg.user_package_env
+        .push(("app-misc/livepkg".into(), vec!["nolive.conf".into()]));
+    bcfg.env_files.insert(
+        "nolive.conf".into(),
+        std::collections::BTreeMap::from([("FEATURES".into(), "-buildpkg-live".into())]),
+    );
+    assert!(!PortageBuildRunner::from_config(&bcfg).should_build_pkg(&live_task));
+    // `buildsyspkg` without `buildpkg-live` also skips live `@system` packages.
+    let mut scfg = PortageConfig::default();
+    scfg.features.insert("buildsyspkg".into());
+    assert!(!PortageBuildRunner::from_config(&scfg).should_build_pkg(&live_task));
+    // Non-live package still builds binpkg without `buildpkg-live`.
+    live_task.is_live = false;
+    assert!(PortageBuildRunner::from_config(&scfg).should_build_pkg(&live_task));
+
+    // 3. SEC-4: `ensure_packdebug_tarball` stages outside `PORTAGE_BUILDDIR`, resists
+    //    planted `temp/.tarball` symlink, and handles colons in `PORTAGE_BUILDDIR` (`--force-local`).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let victim_dir = dir.join("victim-dir");
+    fs::create_dir_all(&victim_dir).unwrap();
+    let bdir = dir.join("host:colon/app-misc/dbg-1.0");
+    let image_dir = bdir.join("image");
+    let binfo = bdir.join("build-info");
+    fs::create_dir_all(image_dir.join("usr/lib/debug")).unwrap();
+    fs::create_dir_all(bdir.join("temp")).unwrap();
+    fs::create_dir_all(&binfo).unwrap();
+    fs::write(image_dir.join("usr/lib/debug/app.debug"), b"debug-syms").unwrap();
+    fs::write(binfo.join("BUILD_ID"), "42\n").unwrap();
+    // Attacker plants `temp/.tarball -> victim_dir` inside portage-owned build_dir!
+    symlink(&victim_dir, bdir.join("temp/.tarball")).unwrap();
+
+    rt.block_on(ensure_packdebug_tarball(
+        &bdir,
+        &image_dir,
+        &binfo,
+        Path::new(""),
+        "app-misc/dbg-1.0",
+    ))
+    .expect("packdebug should stage in private 0700 dir and succeed");
+    assert!(
+        fs::read_dir(&victim_dir).unwrap().next().is_none(),
+        "SEC-4: planted temp/.tarball symlink target must remain untouched"
+    );
+    assert!(
+        image_dir
+            .join("usr/lib/debug/.tarball/app-misc/dbg/dbg-1.0-42-debug.tar.xz")
+            .is_file(),
+        "packdebug tarball must be installed into image/usr/lib/debug/.tarball"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

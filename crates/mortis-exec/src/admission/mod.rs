@@ -24,12 +24,12 @@ use crate::jobserver::FifoJobserver;
 use crate::seam::BuildEnv;
 
 use caps::apply_jobs_flag;
-pub(crate) use caps::sandbox_write_for_pkg_os;
 pub use caps::{
     ExistingCaps, existing_caps_for_pkg, is_mega_package, parse_checkreqs_memory, parse_jobs_flag,
     portage_tmpdir_for_pkg, portage_tmpdir_override, sandbox_write_for_pkg,
     scan_ebuild_checkreqs_memory, strip_jobs_flag,
 };
+pub(crate) use caps::{parse_and_strip_job_tokens, sandbox_write_for_pkg_os};
 pub use probe::{
     CpuStatSample, HostLoadSampler, HostMetrics, HostProbe, LinuxHostProbe, LiveHostLoad,
     MemSnapshot, PsiSnapshot, TmpdirSnapshot, is_tmpfs_in_mounts, parse_cpu_stat, parse_loadavg,

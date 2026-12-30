@@ -85,7 +85,7 @@ impl std::error::Error for ExecError {
 }
 
 /// Source ebuild build input for [`BuildRunner`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildTask {
     /// Package `category/package-version`.
     pub cpv: String,
@@ -99,10 +99,18 @@ pub struct BuildTask {
     pub defined_phases: Vec<String>,
     /// Whether `src_test` should run for this package.
     pub run_tests: bool,
+    /// True when [`Self::run_tests`] was already computed from hydrated /
+    /// `md5-cache` metadata (including eclass `IUSE`/`RESTRICT`/`PROPERTIES`),
+    /// so [`BuildRunner`] must trust it instead of re-parsing the raw `.ebuild`
+    /// (`PAR-4`).
+    pub test_meta_precomputed: bool,
     /// Installed versions in the same `(category/package, base_slot)` (`REPLACING_VERSIONS`).
     pub replacing_versions: Vec<String>,
     /// True when this package belongs to `@system` (used for `FEATURES=buildsyspkg`).
     pub in_system: bool,
+    /// True when effective `PROPERTIES` contains `"live"` (used to enforce
+    /// `FEATURES="-buildpkg-live"`, `PAR-7`).
+    pub is_live: bool,
 }
 
 /// Per-job environment overrides computed by the admission controller and FIFO
@@ -232,6 +240,13 @@ pub trait BuildRunner: Send + Sync {
 
     /// Cleans temporary build state for `task`.
     fn clean<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>>;
+
+    /// Drains any `elog`/`ewarn`/`eerror` entries collected by this runner
+    /// (e.g. immediately after `pkg_pretend` or on failed source builds before
+    /// `fail-clean`, `PAR-6`).
+    fn drain_elogs(&self) -> Vec<ElogEntry> {
+        Vec::new()
+    }
 }
 
 /// Seam: serialized merge/unmerge/wave-finalization provider (Portage `dblink`

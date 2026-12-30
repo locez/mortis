@@ -25,6 +25,7 @@
 //!   serialized merge orchestrator sharing its planner with `--dry-run`.
 
 pub mod admission;
+mod build_elogs;
 pub mod build_log;
 pub mod emerge_log;
 pub mod jobserver;

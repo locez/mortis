@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use mortis_merge::{
     LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseRequest, PreparedBinpkg,
-    StagedMergeInput,
+    StagedMergeInput, resolve_in_root_path,
 };
 use mortis_plan::ResolvePlan;
 use mortis_store::config::PortageConfig;
@@ -28,7 +28,7 @@ use crate::native_finalize::{
 };
 use crate::pkgdir_index::register_pkgdir_binpkg;
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
-use crate::safe_fs::remove_dir_all_writable;
+use crate::safe_fs::clean_build_dir_for_features;
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
     MergedSummary, StagedBuild,
@@ -231,7 +231,10 @@ impl NativeMergeProvider {
             } else {
                 cfg.eroot.join(rel)
             };
-            cand.is_dir()
+            resolve_in_root_path(&cfg.root, &cand, false)
+                .ok()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .is_some_and(|m| m.file_type().is_dir())
         });
         if any_info_dir {
             self.wave_flags.record_touch(false, false, true);
@@ -402,6 +405,10 @@ impl MergeProvider for NativeMergeProvider {
         if let Ok(mut slot) = self.wave_context.lock() {
             *slot = ctx;
         }
+        // Forward planned soft blockers to the delegated Portage daemon so
+        // `unmerge-backup`, `downgrade-backup`, and legacy `.tbz2`/`.xpak`
+        // merges pass `blockers=` to `portage.merge` (`MERGE-7`).
+        self.portage_daemon.configure_wave_plan(plan);
     }
 
     fn supports_parallel_binpkg_staging(&self) -> bool {
@@ -548,6 +555,15 @@ impl MergeProvider for NativeMergeProvider {
             let cfg_for_flush = cfg.clone();
             let (eff_elog_system, eff_elog_classes) =
                 self.effective_elog_settings(&staged.cpv, &staged.slot, repo.as_deref());
+            let (keepwork, keeptemp) = self
+                .portage_config
+                .as_ref()
+                .map(|pcfg| {
+                    let feats =
+                        pcfg.resolve_pkg_features(&staged.cpv, &staged.slot, repo.as_deref());
+                    (feats.contains("keepwork"), feats.contains("keeptemp"))
+                })
+                .unwrap_or((false, false));
             let has_non_echo_elog = has_non_echo_elog_modules(eff_elog_system.as_deref());
             let elog_system_fallback = eff_elog_system.clone();
             let elog_classes_fallback = eff_elog_classes.clone();
@@ -574,8 +590,8 @@ impl MergeProvider for NativeMergeProvider {
                     ) {
                         wave_flags.record_elog(entry);
                     }
-                    if !cfg.features.noclean && build_dir.is_dir() {
-                        let _ = remove_dir_all_writable(&build_dir);
+                    if !cfg.features.noclean {
+                        let _ = clean_build_dir_for_features(&build_dir, keepwork, keeptemp);
                     }
                 }
                 Ok::<_, MergeError>((out, defer_elog))
@@ -597,6 +613,7 @@ impl MergeProvider for NativeMergeProvider {
                     .elog_process(
                         &staged.cpv,
                         &staged.slot,
+                        repo.as_deref(),
                         &build_dir_for_post,
                         staged.log_path.as_deref(),
                     )
@@ -616,10 +633,10 @@ impl MergeProvider for NativeMergeProvider {
                         }
                     }
                 }
-                if !cfg_for_flush.features.noclean && build_dir_for_post.is_dir() {
+                if !cfg_for_flush.features.noclean {
                     let bd = build_dir_for_post;
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = remove_dir_all_writable(&bd);
+                        let _ = clean_build_dir_for_features(&bd, keepwork, keeptemp);
                     })
                     .await;
                 }

@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::safe_fs::open_regular_nofollow;
 use crate::seam::{ExecEvent, ExecEventSink};
 
 /// Number of trailing log lines scanned for failure headlines and daemon stderr tails.
@@ -84,9 +85,17 @@ async fn watch_build_phases(
 
     loop {
         ticker.tick().await;
-        let Ok(mut file) = tokio::fs::File::open(&log_path).await else {
+        let Ok(mut file) = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&log_path)
+            .await
+        else {
             continue;
         };
+        if !file.metadata().await.is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
         if file.seek(SeekFrom::Start(offset)).await.is_err() {
             continue;
         }
@@ -217,17 +226,7 @@ pub(crate) fn extract_failure_details(
 }
 
 fn open_log_for_read(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "build log path is not a regular file",
-        ));
-    }
-    Ok(file)
+    open_regular_nofollow(path)
 }
 
 fn scan_last_phase_streaming(file: &mut File) -> Option<&'static str> {
@@ -600,6 +599,75 @@ mod tests {
         symlink(&target, &link).unwrap();
         append_log_note(&link, "SHOULD NOT APPEND");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "SAFE\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec13_watch_build_phases_and_readers_refuse_fifos_and_symlinks() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::sync::Mutex;
+
+        struct Collector(Mutex<Vec<String>>);
+        impl ExecEventSink for Collector {
+            fn event(&self, event: &ExecEvent<'_>) {
+                if let ExecEvent::BuildPhase { phase, .. } = event {
+                    self.0.lock().unwrap().push((*phase).to_owned());
+                }
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("mortis-buildlog-sec13-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Readerless FIFO must NOT stall `watch_build_phases`, `extract_failure_details`, or `read_log_tail`.
+        let fifo = dir.join("build.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+
+        assert_eq!(extract_failure_details(&fifo, "build"), (None, None));
+        assert_eq!(read_log_tail(&fifo, 10), "");
+
+        // 2. Symlink to a real log containing phase banners must NOT be followed.
+        let real_log = dir.join("real.log");
+        std::fs::write(&real_log, ">>> Compiling source in /work ...\n").unwrap();
+        let sym_log = dir.join("build.sym");
+        symlink(&real_log, &sym_log).unwrap();
+
+        assert_eq!(extract_failure_details(&sym_log, "build"), (None, None));
+        assert_eq!(read_log_tail(&sym_log, 10), "");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for candidate in [&fifo, &sym_log] {
+                let collector = Arc::new(Collector(Mutex::new(Vec::new())));
+                let handle = tokio::spawn(watch_build_phases(
+                    "app-misc/demo-1.0".to_owned(),
+                    candidate.clone(),
+                    Arc::clone(&collector) as Arc<dyn ExecEventSink>,
+                    Duration::from_millis(15),
+                ));
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(500), handle)
+                    .await
+                    .expect("SEC-13: watcher must not block a Tokio worker thread on FIFO/symlink");
+                assert!(
+                    collector.0.lock().unwrap().is_empty(),
+                    "SEC-13: watcher must not emit phases from {}",
+                    candidate.display()
+                );
+            }
+        });
 
         let _ = std::fs::remove_dir_all(&dir);
     }

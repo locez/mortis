@@ -24,11 +24,13 @@ use mortis_store::config::PortageConfig;
 use mortis_store::lock::LockGuard;
 
 use crate::jobserver::{is_root_euid, lookup_portage_ids};
+use crate::safe_fs::{ensure_real_dir_chain, is_root_slash};
 
 /// Portage-compatible append-only `emerge.log` writer.
 #[derive(Debug)]
 pub struct EmergeLog {
     path: PathBuf,
+    root: Option<PathBuf>,
     lock: Mutex<()>,
 }
 
@@ -37,26 +39,41 @@ impl EmergeLog {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            root: None,
             lock: Mutex::new(()),
         }
     }
 
     /// Resolves `<EMERGE_LOG_DIR>/emerge.log` from `config` (defaulting to
     /// `<EROOT>/var/log/emerge.log`, i.e. `/var/log/emerge.log` for `EROOT=/`).
+    ///
+    /// When `EMERGE_LOG_DIR` is unset and `ROOT != /`, writes are strictly
+    /// confined inside `ROOT` via [`mortis_merge::resolve_in_root_path`] (`SEC-5`).
     pub fn from_config(config: &PortageConfig) -> Self {
+        if let Some(dir) = config
+            .var("EMERGE_LOG_DIR")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return Self::open(dir.join("emerge.log"));
+        }
         let eroot = config.eroot();
         let base = if eroot.as_os_str().is_empty() {
             Path::new("/")
         } else {
             eroot.as_path()
         };
-        let dir = config
-            .var("EMERGE_LOG_DIR")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| base.join("var/log"));
-        Self::open(dir.join("emerge.log"))
+        let eff_root = if config.root.as_os_str().is_empty() {
+            PathBuf::from("/")
+        } else {
+            config.root.clone()
+        };
+        Self {
+            path: base.join("var/log/emerge.log"),
+            root: (!is_root_slash(&eff_root)).then_some(eff_root),
+            lock: Mutex::new(()),
+        }
     }
 
     /// Target `emerge.log` path.
@@ -199,12 +216,33 @@ impl EmergeLog {
         let Ok(_guard) = self.lock.lock() else {
             return;
         };
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-            && fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
+        let target_path = if let Some(root) = self.root.as_deref() {
+            let Ok(resolved) = mortis_merge::resolve_in_root_path(root, &self.path, false) else {
+                return;
+            };
+            if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+                return;
+            }
+            let Ok(root_norm) = mortis_merge::resolve_in_root_path(root, root, false) else {
+                return;
+            };
+            if let Some(parent) = resolved.parent()
+                && let Ok(rel_parent) = parent.strip_prefix(&root_norm)
+                && !rel_parent.as_os_str().is_empty()
+                && ensure_real_dir_chain(&root_norm, rel_parent).is_err()
+            {
+                return;
+            }
+            resolved
+        } else {
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+                && fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
+            self.path.clone()
+        };
         // Open/create BEFORE `LockGuard::acquire_direct` so we atomically detect
         // whether we created the regular inode (`O_CREAT | O_EXCL | O_NOFOLLOW |
         // O_NONBLOCK`) and apply `fchown`/`fchmod` ONLY to newly created regular
@@ -216,7 +254,7 @@ impl EmergeLog {
             let _ = writeln!(buf, "{ts}: {msg}");
         }
         for _ in 0..4 {
-            let Ok((mut file, created)) = open_or_create_log_nofollow(&self.path) else {
+            let Ok((mut file, created)) = open_or_create_log_nofollow(&target_path) else {
                 return;
             };
             let Ok(ours) = file.metadata() else {
@@ -228,10 +266,10 @@ impl EmergeLog {
                 }
                 let _ = file.set_permissions(Permissions::from_mode(0o660));
             }
-            let Ok(_portage_lock) = LockGuard::acquire_direct(&self.path) else {
+            let Ok(_portage_lock) = LockGuard::acquire_direct(&target_path) else {
                 return;
             };
-            match fs::symlink_metadata(&self.path) {
+            match fs::symlink_metadata(&target_path) {
                 Ok(live)
                     if live.file_type().is_file()
                         && live.dev() == ours.dev()
@@ -607,6 +645,56 @@ mod tests {
         assert!(body.starts_with("prior-line\n"));
         assert!(body.contains("Started emerge on:"));
         assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec5_emerge_log_from_config_confines_root_and_rejects_symlink_leaves() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("mortis-emerge-sec5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("guest-root");
+        let outside = dir.join("host-outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Absolute symlink `<root>/var -> <outside>` MUST stay confined inside `<root>`
+        //    (resolving `<root>/<outside>/log/emerge.log`, NEVER touching `<outside>/log`).
+        symlink(&outside, root.join("var")).unwrap();
+        let cfg = PortageConfig {
+            root: root.clone(),
+            ..PortageConfig::default()
+        };
+        EmergeLog::from_config(&cfg).log_wave_start_at(1_735_000_000, "--jobs=1");
+        assert!(
+            !outside.join("log").exists(),
+            "SEC-5: EmergeLog escaped ROOT via absolute <root>/var symlink!"
+        );
+
+        // 2. Symlink leaf `<root2>/var/log/emerge.log -> <outside>/victim` MUST be refused.
+        let root2 = dir.join("guest-root-leaf");
+        let victim = outside.join("victim.log");
+        fs::write(&victim, "UNTOUCHED\n").unwrap();
+        fs::create_dir_all(root2.join("var/log")).unwrap();
+        symlink(&victim, root2.join("var/log/emerge.log")).unwrap();
+        let cfg2 = PortageConfig {
+            root: root2.clone(),
+            ..PortageConfig::default()
+        };
+        EmergeLog::from_config(&cfg2).log_wave_start_at(1_735_000_000, "--jobs=1");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED\n");
+
+        // 3. Symlink loop `<root3>/var -> /var` MUST fail closed cleanly.
+        let root3 = dir.join("guest-root-loop");
+        fs::create_dir_all(&root3).unwrap();
+        symlink("/var", root3.join("var")).unwrap();
+        let cfg3 = PortageConfig {
+            root: root3.clone(),
+            ..PortageConfig::default()
+        };
+        EmergeLog::from_config(&cfg3).log_wave_start_at(1_735_000_000, "--jobs=1");
 
         let _ = fs::remove_dir_all(&dir);
     }
