@@ -1,6 +1,7 @@
 //! Parallel ebuild repository metadata loader (`metadata/md5-cache` with
 //! `/var/cache/edb/dep` freshness checking and lazy overlay hydration).
 
+pub mod categories;
 pub mod diff;
 mod freshness;
 pub mod hydrate;
@@ -8,8 +9,9 @@ mod scan;
 mod snapshot;
 mod snapshot_bin;
 mod snapshot_codec;
+mod vdb_lookup;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mortis_pms::{
@@ -20,15 +22,17 @@ use mortis_pms::{
 use crate::StoreError;
 use crate::config::{PortageConfig, RepoConfig};
 
+pub use categories::load_configured_categories;
 pub use diff::{RepoTreeDiff, diff_repo_indexes, load_repos_cached_summary, load_repos_for_cpns};
 pub use freshness::StaleValidationSummary;
 pub use hydrate::{EbuildHydrator, HydrateOutput, PortageHydrator};
 pub use scan::parse_md5_cache_entry;
 
+use categories::{filter_cpns_by_categories, filter_packages_by_categories};
 use freshness::{DepOverlayFilter, overlay_dep_cache_for_repos};
 use scan::{
-    CategoryWork, ScanMode, list_subdirs, pregen_md5_cache_dir, resolve_dep_cache_roots,
-    resolve_eclass_dirs, run_parallel_scan, use_fast_md5_cache,
+    CategoryWork, ScanMode, list_subdirs, pregen_md5_cache_dir, repo_has_on_disk_tree,
+    resolve_dep_cache_roots, resolve_eclass_dirs, run_parallel_scan, use_fast_md5_cache,
 };
 
 /// Metadata of a single ebuild loaded from `md5-cache`, `/var/cache/edb/dep`,
@@ -152,10 +156,15 @@ pub struct RepoIndex {
     pub uncached_by_cpn: HashMap<Cpn, Vec<UncachedEbuild>>,
     /// Non-fatal warnings encountered while scanning caches.
     pub warnings: Vec<String>,
-    /// CPNs whose cached `_md5_` digests have already been verified against disk.
+    /// CPNs whose cached `_md5_`/`_eclasses_` freshness, ghost deletions, and
+    /// newly added `.ebuild` files have already been verified against disk.
     validated_cpns: HashSet<Cpn>,
     /// Monotone hint: `true` if at least one entry carries `ebuild_md5: Some(_)`.
     has_md5_entries: bool,
+    /// Fast-path `md5-cache` repositories that have an on-disk `.ebuild` tree
+    /// (not synthetic `md5-cache`-only fixtures), enabling lazy per-CPN
+    /// discovery of newly added `.ebuild` files and ghost removal.
+    pub(super) fast_tree_repos: Vec<String>,
 }
 
 impl PartialEq for RepoIndex {
@@ -209,7 +218,27 @@ impl RepoIndex {
             warnings: Vec::new(),
             validated_cpns: HashSet::new(),
             has_md5_entries,
+            fast_tree_repos: Vec::new(),
         }
+    }
+
+    /// Removes packages at `to_remove` indices and rebuilds `by_cpn` cleanly.
+    pub(super) fn remove_indices(&mut self, to_remove: &HashSet<usize>) {
+        if to_remove.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        self.packages.retain(|_| {
+            let keep = !to_remove.contains(&idx);
+            idx += 1;
+            keep
+        });
+        let est_cpns = (self.packages.len() * 3).div_ceil(5);
+        let mut by_cpn: HashMap<Cpn, Vec<usize>> = HashMap::with_capacity(est_cpns);
+        for (i, pkg) in self.packages.iter().enumerate() {
+            by_cpn.entry(pkg.cpn.clone()).or_default().push(i);
+        }
+        self.by_cpn = by_cpn;
     }
 
     /// Iterates over all repository packages matching `cpn`.
@@ -271,17 +300,23 @@ impl RepoIndex {
         out
     }
 
-    /// Whether at least one loaded entry carries a recorded `_md5_=` digest
-    /// eligible for lazy on-disk freshness verification.
+    /// Whether at least one loaded entry carries a recorded `_md5_=` digest or
+    /// a fast-path repository has an on-disk tree eligible for lazy freshness
+    /// verification and newly added `.ebuild` discovery.
     pub fn has_md5_entries(&self) -> bool {
-        self.has_md5_entries
+        self.has_md5_entries || !self.fast_tree_repos.is_empty()
     }
 
-    /// Whether `cpn` has cached packages with `_md5_=` digests that have not
-    /// yet been validated against on-disk `.ebuild` files.
+    /// Whether `cpn` has cached packages or fast-path on-disk repositories
+    /// that have not yet been validated against disk.
     pub fn has_unvalidated_md5(&self, cpn: &Cpn) -> bool {
+        if self.validated_cpns.contains(cpn) {
+            return false;
+        }
+        if !self.fast_tree_repos.is_empty() {
+            return true;
+        }
         self.has_md5_entries
-            && !self.validated_cpns.contains(cpn)
             && self
                 .by_cpn
                 .get(cpn)
@@ -473,6 +508,7 @@ fn load_repos_inner(
     config: &PortageConfig,
     mode: LoadMode<'_>,
 ) -> Result<(RepoIndex, Vec<Cpn>), StoreError> {
+    let allowed_categories: Option<BTreeSet<String>> = load_configured_categories(config)?;
     let cache_enabled =
         !snapshot::repo_cache_disabled() && !config.config_root.as_os_str().is_empty();
     let mut work = Vec::new();
@@ -482,10 +518,14 @@ fn load_repos_inner(
     let mut pending_snapshots: Vec<Option<snapshot::RepoFingerprint>> =
         vec![None; config.repos.len()];
     let mut fast_repo_orders: Vec<usize> = Vec::new();
+    let mut fast_tree_repos: Vec<String> = Vec::new();
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        if use_fast_md5_cache(config, repo) {
+        if use_fast_md5_cache(config, repo, allowed_categories.as_ref()) {
             fast_repo_orders.push(repo_order);
+            if repo_has_on_disk_tree(repo) {
+                fast_tree_repos.push(repo.name.clone());
+            }
             let md5_cache = repo.location.join("metadata/md5-cache");
             if cache_enabled {
                 let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
@@ -528,6 +568,12 @@ fn load_repos_inner(
             } else {
                 let cats = list_subdirs(&md5_cache, false)?;
                 for (category, cat_cache_dir) in cats {
+                    if allowed_categories
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(&category))
+                    {
+                        continue;
+                    }
                     work.push(CategoryWork {
                         repo_order,
                         repo_name: repo.name.clone(),
@@ -546,11 +592,17 @@ fn load_repos_inner(
             ));
             continue;
         }
-        let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let dep_cache_roots = resolve_dep_cache_roots(config, repo);
         let pregen_md5_cache = pregen_md5_cache_dir(repo);
         let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         let cats = list_subdirs(&repo.location, true)?;
         for (category, cat_dir) in cats {
+            if allowed_categories
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&category))
+            {
+                continue;
+            }
             work.push(CategoryWork {
                 repo_order,
                 repo_name: repo.name.clone(),
@@ -689,9 +741,15 @@ fn load_repos_inner(
         }
     }
 
+    filter_packages_by_categories(&mut packages, allowed_categories.as_ref());
+    if matches!(mode, LoadMode::Query { .. }) {
+        filter_cpns_by_categories(&mut all_cpns, allowed_categories.as_ref());
+    }
+
     let mut index = RepoIndex::from_packages(packages);
     index.uncached_by_cpn = uncached_by_cpn;
     index.warnings = warnings;
+    index.fast_tree_repos = fast_tree_repos;
 
     if !fast_repo_orders.is_empty() {
         let (filter, extra_cpns) = match mode {
@@ -707,7 +765,14 @@ fn load_repos_inner(
                 Some(&mut all_cpns),
             ),
         };
-        overlay_dep_cache_for_repos(config, &fast_repo_orders, filter, &mut index, extra_cpns);
+        overlay_dep_cache_for_repos(
+            config,
+            &fast_repo_orders,
+            filter,
+            allowed_categories.as_ref(),
+            &mut index,
+            extra_cpns,
+        );
     }
 
     if matches!(mode, LoadMode::Query { .. }) {
@@ -789,5 +854,5 @@ pub fn load_repo_pkgs_for_vdb(
     queries: &[(Cpv, String)],
     hydrator: Option<&dyn EbuildHydrator>,
 ) -> HashMap<usize, RepoPkg> {
-    freshness::load_repo_pkgs_for_vdb(config, queries, hydrator)
+    vdb_lookup::load_repo_pkgs_for_vdb(config, queries, hydrator)
 }

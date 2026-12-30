@@ -255,13 +255,14 @@ pub(super) fn load_repos_conf(
         let user_main = user_ini
             .get("DEFAULT")
             .and_then(|d| d.get("main-repo"))
-            .filter(|s| !s.is_empty())
-            .map(String::as_str)
-            .unwrap_or("gentoo");
-        let user_defines_main = user_ini
-            .get(user_main)
-            .and_then(|m| m.get("location"))
-            .is_some_and(|s| !s.is_empty());
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let user_defines_main = user_main.is_some_and(|main| {
+            user_ini
+                .get(main)
+                .and_then(|m| m.get("location"))
+                .is_some_and(|s| !s.trim().is_empty())
+        });
 
         let local_global = join_under(&opts.config_root, "usr/share/portage/config/repos.conf");
         let global = if local_global.exists() {
@@ -288,11 +289,13 @@ pub(super) fn load_repos_conf(
             .entry("sync-rsync-extra-opts".to_owned())
             .or_insert_with(|| extra.to_owned());
     }
+    // Per Portage `repository/config.py:1177-1193`, leave `main_repo` empty
+    // when `[DEFAULT] main-repo` is unset (no hardcoded `"gentoo"` fallback).
     let main_repo = defaults
         .get("main-repo")
-        .cloned()
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "gentoo".to_owned());
+        .unwrap_or_default();
 
     let overrides: BTreeMap<&str, &PathBuf> = opts
         .repo_overrides
@@ -453,7 +456,8 @@ pub(super) fn load_repos_conf(
         });
     }
     let main_repo = alias_to_canon.get(&main_repo).cloned().unwrap_or(main_repo);
-    let has_main = repos_by_name.contains_key(&main_repo);
+    let has_main = !main_repo.is_empty() && repos_by_name.contains_key(&main_repo);
+    let main_repo = if has_main { main_repo } else { String::new() };
     let mut explicit_rsync_opts = BTreeSet::new();
     let mut repos: Vec<RepoConfig> = repos_by_name
         .into_values()
@@ -462,9 +466,9 @@ pub(super) fn load_repos_conf(
                 explicit_rsync_opts.insert(built.repo.name.clone());
             }
             // Assign default priority AFTER final `repo.name` resolution
-            // (Portage `repository/config.py:1180-1182`).
+            // (Portage `repository/config.py:1180-1193`).
             if built.explicit_priority.is_none() {
-                built.repo.priority = if built.repo.name == main_repo {
+                built.repo.priority = if has_main && built.repo.name == main_repo {
                     -1000
                 } else {
                     0
@@ -952,3 +956,7 @@ fn parse_binrepo_filter_lists(
     }
     (exclude, include)
 }
+
+#[cfg(test)]
+#[path = "repos_tests.rs"]
+mod tests;

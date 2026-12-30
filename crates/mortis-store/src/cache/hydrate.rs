@@ -387,6 +387,15 @@ fn build_hydrate_command(config: &PortageConfig) -> Command {
     } else {
         cmd.env_remove("PORTAGE_REPOSITORIES");
     }
+    if let Some(depcachedir) = config
+        .env_overrides
+        .get("PORTAGE_DEPCACHEDIR")
+        .or_else(|| config.vars.get("PORTAGE_DEPCACHEDIR"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        cmd.env("PORTAGE_DEPCACHEDIR", depcachedir);
+    }
     cmd
 }
 
@@ -515,14 +524,20 @@ mod tests {
         assert_eq!(env_map.get("PORTAGE_OVERRIDE_EPREFIX"), Some(&None));
         assert_eq!(env_map.get("ROOT"), Some(&Some("/tmp/pfx-root".into())));
 
-        // Explicit PORTAGE_OVERRIDE_EPREFIX in caller env_overrides IS forwarded.
+        // Explicit PORTAGE_OVERRIDE_EPREFIX and PORTAGE_DEPCACHEDIR in caller env_overrides ARE forwarded.
         cfg.env_overrides
             .insert("PORTAGE_OVERRIDE_EPREFIX".into(), "/custom/pfx".into());
+        cfg.env_overrides
+            .insert("PORTAGE_DEPCACHEDIR".into(), "/custom/depcache".into());
         let env_map = envs(&cfg);
         assert_eq!(env_map.get("EPREFIX"), Some(&Some("/opt/gentoo".into())));
         assert_eq!(
             env_map.get("PORTAGE_OVERRIDE_EPREFIX"),
             Some(&Some("/custom/pfx".into()))
+        );
+        assert_eq!(
+            env_map.get("PORTAGE_DEPCACHEDIR"),
+            Some(&Some("/custom/depcache".into()))
         );
 
         // Empty eprefix + absent override removes both, sets explicit `/` roots

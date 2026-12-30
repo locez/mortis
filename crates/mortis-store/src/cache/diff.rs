@@ -12,10 +12,12 @@ use mortis_pms::{Cpn, Cpv};
 use crate::StoreError;
 use crate::config::PortageConfig;
 
+use super::categories::{filter_packages_by_categories, load_configured_categories};
 use super::freshness::{DepOverlayFilter, overlay_dep_cache_for_repos};
 use super::scan::{
     CategoryWork, ScanMode, list_subdirs, parse_md5_cache_entry, pregen_md5_cache_dir,
-    resolve_dep_cache_roots, resolve_eclass_dirs, run_parallel_scan, use_fast_md5_cache,
+    repo_has_on_disk_tree, resolve_dep_cache_roots, resolve_eclass_dirs, run_parallel_scan,
+    use_fast_md5_cache,
 };
 use super::{RepoIndex, RepoPkg, UncachedEbuild, snapshot};
 
@@ -153,16 +155,21 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
         return None;
     }
 
+    let allowed_categories = load_configured_categories(config).ok()?;
     let mut cached_repos: Vec<Option<snapshot::SnapshotPayload>> =
         (0..config.repos.len()).map(|_| None).collect();
     let mut overlay_work = Vec::new();
     let mut warnings = Vec::new();
     let mut loaded_snapshot = false;
     let mut fast_repo_orders = Vec::new();
+    let mut fast_tree_repos = Vec::new();
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        if use_fast_md5_cache(config, repo) {
+        if use_fast_md5_cache(config, repo, allowed_categories.as_ref()) {
             fast_repo_orders.push(repo_order);
+            if repo_has_on_disk_tree(repo) {
+                fast_tree_repos.push(repo.name.clone());
+            }
             let md5_cache = repo.location.join("metadata/md5-cache");
             let fp = snapshot::compute_fingerprint(repo, &md5_cache).ok()?;
             let payload =
@@ -179,11 +186,17 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
             ));
             continue;
         }
-        let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let dep_cache_roots = resolve_dep_cache_roots(config, repo);
         let pregen_md5_cache = pregen_md5_cache_dir(repo);
         let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         let cats = list_subdirs(&repo.location, true).ok()?;
         for (category, cat_dir) in cats {
+            if allowed_categories
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&category))
+            {
+                continue;
+            }
             overlay_work.push(CategoryWork {
                 repo_order,
                 repo_name: repo.name.clone(),
@@ -232,14 +245,17 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
         }
     }
 
+    filter_packages_by_categories(&mut packages, allowed_categories.as_ref());
     let mut index = RepoIndex::from_packages(packages);
     index.uncached_by_cpn = uncached_by_cpn;
     index.warnings = warnings;
+    index.fast_tree_repos = fast_tree_repos;
     if !fast_repo_orders.is_empty() {
         overlay_dep_cache_for_repos(
             config,
             &fast_repo_orders,
             DepOverlayFilter::All,
+            allowed_categories.as_ref(),
             &mut index,
             None,
         );
@@ -259,6 +275,18 @@ pub fn load_repos_for_cpns(
     cpns: &HashSet<Cpn>,
 ) -> Result<RepoIndex, StoreError> {
     if cpns.is_empty() || config.repos.is_empty() {
+        return Ok(RepoIndex::default());
+    }
+
+    let allowed_categories = load_configured_categories(config)?;
+    let filtered_cpns_owned: Option<HashSet<Cpn>> = allowed_categories.as_ref().map(|allowed| {
+        cpns.iter()
+            .filter(|c| allowed.contains(&c.category))
+            .cloned()
+            .collect()
+    });
+    let cpns = filtered_cpns_owned.as_ref().unwrap_or(cpns);
+    if cpns.is_empty() {
         return Ok(RepoIndex::default());
     }
 
@@ -282,10 +310,14 @@ pub fn load_repos_for_cpns(
     let mut overlay_work = Vec::new();
     let mut warnings = Vec::new();
     let mut fast_repo_orders = Vec::new();
+    let mut fast_tree_repos = Vec::new();
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        if use_fast_md5_cache(config, repo) {
+        if use_fast_md5_cache(config, repo, allowed_categories.as_ref()) {
             fast_repo_orders.push(repo_order);
+            if repo_has_on_disk_tree(repo) {
+                fast_tree_repos.push(repo.name.clone());
+            }
             let md5_cache = repo.location.join("metadata/md5-cache");
             if cache_enabled {
                 let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
@@ -307,7 +339,7 @@ pub fn load_repos_for_cpns(
             ));
             continue;
         }
-        let dep_cache_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+        let dep_cache_roots = resolve_dep_cache_roots(config, repo);
         let pregen_md5_cache = pregen_md5_cache_dir(repo);
         let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
         for &category in cpns_by_cat.keys() {
@@ -366,11 +398,13 @@ pub fn load_repos_for_cpns(
     let mut index = RepoIndex::from_packages(packages);
     index.uncached_by_cpn = uncached_by_cpn;
     index.warnings = warnings;
+    index.fast_tree_repos = fast_tree_repos;
     if !fast_repo_orders.is_empty() {
         overlay_dep_cache_for_repos(
             config,
             &fast_repo_orders,
             DepOverlayFilter::Cpns(cpns),
+            allowed_categories.as_ref(),
             &mut index,
             None,
         );

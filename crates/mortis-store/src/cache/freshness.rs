@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use mortis_pms::{Cpn, Cpv};
 
@@ -13,11 +14,13 @@ use crate::config::{PortageConfig, RepoConfig};
 use crate::digest::md5_digest;
 use crate::{StoreError, read_file_capped};
 
+use super::categories::load_configured_categories;
 use super::hydrate::EbuildHydrator;
 use super::scan::{
-    EclassMeta, MAX_CACHE_FILE_BYTES, is_cache_fresh, is_entry_file, list_subdirs,
-    lookup_eclass_meta, parse_md5_cache_entry, pregen_md5_cache_dir, resolve_dep_cache_roots,
-    resolve_eclass_dirs, use_fast_md5_cache,
+    EclassMeta, MAX_CACHE_FILE_BYTES, extract_md5_and_eclasses, is_cache_fresh, is_entry_file,
+    list_subdirs, lookup_eclass_meta, parse_md5_cache_entry, pregen_md5_cache_dir,
+    repo_tree_presence, resolve_dep_cache_roots, resolve_eclass_dirs, use_fast_md5_cache,
+    validate_eclasses_raw,
 };
 use super::{RepoIndex, RepoPkg, UncachedEbuild, matches_query};
 
@@ -25,30 +28,38 @@ use super::{RepoIndex, RepoPkg, UncachedEbuild, matches_query};
 /// threads during [`validate_stale_ebuilds_for_cpns`].
 const PARALLEL_HASH_THRESHOLD: usize = 16;
 
-/// Summary of lazy `_md5_` freshness validation across a batch of `Cpn`s.
+/// Summary of lazy `_md5_`/`_eclasses_` freshness validation, ghost deletion,
+/// and newly added `.ebuild` discovery across a batch of `Cpn`s.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StaleValidationSummary {
-    /// Entries refreshed in place from a fresh `/var/cache/edb/dep` file
-    /// (zero subprocesses).
+    /// Entries refreshed in place (or newly discovered and loaded) from a
+    /// fresh `/var/cache/edb/dep` file (zero subprocesses).
     pub refreshed_from_dep_cache: usize,
-    /// Stale entries enqueued into [`RepoIndex::uncached_by_cpn`] (or sent to
-    /// [`EbuildHydrator`] by [`RepoIndex::refresh_stale_ebuilds_for_cpns`]).
+    /// Stale or newly added entries enqueued into [`RepoIndex::uncached_by_cpn`]
+    /// (or sent to [`EbuildHydrator`] by [`RepoIndex::refresh_stale_ebuilds_for_cpns`]).
     pub enqueued_for_hydration: usize,
-    /// Entries successfully hydrated and replaced in place by
+    /// Entries successfully hydrated and replaced/inserted in place by
     /// [`RepoIndex::refresh_stale_ebuilds_for_cpns`].
     pub hydrated: usize,
+    /// Ghost `md5-cache` entries whose on-disk `.ebuild` file was deleted and
+    /// removed from [`RepoIndex`].
+    pub removed_ghosts: usize,
 }
 
 impl StaleValidationSummary {
-    /// Returns `true` when at least one cached entry in the index was replaced
-    /// in place (from `/var/cache/edb/dep` or hydration).
+    /// Returns `true` when at least one cached entry in the index was updated,
+    /// added, or removed in place.
     pub const fn any_updated(self) -> bool {
-        self.refreshed_from_dep_cache > 0 || self.hydrated > 0
+        self.refreshed_from_dep_cache > 0 || self.hydrated > 0 || self.removed_ghosts > 0
     }
 
-    /// Returns `true` when at least one stale entry was detected.
+    /// Returns `true` when at least one stale, deleted, or newly added entry
+    /// was detected.
     pub const fn any_stale(self) -> bool {
-        self.refreshed_from_dep_cache > 0 || self.enqueued_for_hydration > 0 || self.hydrated > 0
+        self.refreshed_from_dep_cache > 0
+            || self.enqueued_for_hydration > 0
+            || self.hydrated > 0
+            || self.removed_ghosts > 0
     }
 }
 
@@ -72,6 +83,7 @@ pub(super) fn overlay_dep_cache_for_repos(
     config: &PortageConfig,
     fast_repo_orders: &[usize],
     filter: DepOverlayFilter<'_>,
+    allowed_categories: Option<&BTreeSet<String>>,
     index: &mut RepoIndex,
     mut extra_cpns: Option<&mut Vec<Cpn>>,
 ) {
@@ -83,6 +95,7 @@ pub(super) fn overlay_dep_cache_for_repos(
             config,
             repo,
             filter,
+            allowed_categories,
             &mut index.warnings,
             extra_cpns.as_deref_mut(),
         );
@@ -96,13 +109,14 @@ fn collect_fresh_dep_cache_overrides(
     config: &PortageConfig,
     repo: &RepoConfig,
     filter: DepOverlayFilter<'_>,
+    allowed_categories: Option<&BTreeSet<String>>,
     warnings: &mut Vec<String>,
     mut extra_cpns: Option<&mut Vec<Cpn>>,
 ) -> Vec<RepoPkg> {
     if !repo.location.is_dir() {
         return Vec::new();
     }
-    let dep_roots = resolve_dep_cache_roots(&config.eroot(), repo);
+    let dep_roots = resolve_dep_cache_roots(config, repo);
     if dep_roots.is_empty() {
         return Vec::new();
     }
@@ -118,7 +132,7 @@ fn collect_fresh_dep_cache_overrides(
     let mut out = Vec::new();
 
     for dep_root in &dep_roots {
-        let cat_dirs: Vec<(String, PathBuf)> = match &filter_cats {
+        let mut cat_dirs: Vec<(String, PathBuf)> = match &filter_cats {
             Some(wanted) => wanted
                 .iter()
                 .filter_map(|&cat| {
@@ -131,6 +145,9 @@ fn collect_fresh_dep_cache_overrides(
                 Err(_) => continue,
             },
         };
+        if let Some(allowed) = allowed_categories {
+            cat_dirs.retain(|(cat, _)| allowed.contains(cat));
+        }
 
         for (category, cat_dep_dir) in cat_dirs {
             let Ok(entries) = fs::read_dir(&cat_dep_dir) else {
@@ -215,27 +232,158 @@ fn collect_fresh_dep_cache_overrides(
     out
 }
 
+struct RepoCheckInfo {
+    name: String,
+    location: PathBuf,
+    md5_cache: Option<PathBuf>,
+    dep_roots: Vec<PathBuf>,
+    eclass_dirs: Vec<PathBuf>,
+    has_cat_dirs: bool,
+    has_any_ebuild: bool,
+    is_fast_tree: bool,
+}
+
+impl RepoCheckInfo {
+    fn treats_missing_as_ghost(&self, expected_md5: Option<[u8; 16]>) -> bool {
+        self.has_any_ebuild || (self.has_cat_dirs && expected_md5.is_some())
+    }
+}
+
 struct CheckWork {
     pkg_idx: usize,
-    expected_md5: [u8; 16],
+    repo_idx: usize,
+    expected_md5: Option<[u8; 16]>,
+    category: String,
+    pf: String,
     ebuild_path: PathBuf,
 }
 
-fn check_work_batch(work: &[CheckWork]) -> Vec<(usize, PathBuf)> {
-    let check_one = |item: &CheckWork| -> Option<(usize, PathBuf)> {
+enum CheckOutcome {
+    Stale(usize, usize, PathBuf),
+    Ghost(usize),
+}
+
+type EclassCacheMap = HashMap<(usize, String), Option<EclassMeta>>;
+type SharedEclassCache = RwLock<EclassCacheMap>;
+
+fn lookup_eclass_two_level(
+    local: &mut EclassCacheMap,
+    shared: Option<&SharedEclassCache>,
+    repo_idx: usize,
+    name: &str,
+    eclass_dirs: &[PathBuf],
+) -> Option<EclassMeta> {
+    let key = (repo_idx, name.to_owned());
+    if let Some(hit) = local.get(&key) {
+        return hit.clone();
+    }
+    if let Some(shared) = shared {
+        if let Ok(guard) = shared.read()
+            && let Some(hit) = guard.get(&key)
+        {
+            local.insert(key, hit.clone());
+            return hit.clone();
+        }
+        let mut scratch = HashMap::new();
+        let computed = lookup_eclass_meta(&mut scratch, key.clone(), name, eclass_dirs);
+        if let Ok(mut guard) = shared.write() {
+            guard.insert(key.clone(), computed.clone());
+        }
+        local.insert(key, computed.clone());
+        return computed;
+    }
+    lookup_eclass_meta(local, key, name, eclass_dirs)
+}
+
+fn eclasses_fresh_for_cached(
+    item: &CheckWork,
+    info: &RepoCheckInfo,
+    local_cache: &mut EclassCacheMap,
+    shared_cache: Option<&SharedEclassCache>,
+) -> bool {
+    let mut validate_text = |text: &str| -> Option<bool> {
+        let (file_md5, raw_eclasses) = extract_md5_and_eclasses(text);
+        if let Some(expected) = item.expected_md5
+            && file_md5 != Some(expected)
+        {
+            return None;
+        }
+        let Some(raw) = raw_eclasses else {
+            return Some(true);
+        };
+        Some(validate_eclasses_raw(raw, &info.eclass_dirs, |name| {
+            lookup_eclass_two_level(
+                local_cache,
+                shared_cache,
+                item.repo_idx,
+                name,
+                &info.eclass_dirs,
+            )
+        }))
+    };
+
+    if let Some(ref md5_cache) = info.md5_cache {
+        let mc_path = md5_cache.join(&item.category).join(&item.pf);
+        if let Ok(bytes) = read_file_capped(&mc_path, MAX_CACHE_FILE_BYTES, "md5-cache") {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(fresh) = validate_text(&text) {
+                return fresh;
+            }
+        }
+    }
+    for dep_root in &info.dep_roots {
+        let dep_path = dep_root.join(&item.category).join(&item.pf);
+        if let Ok(bytes) = read_file_capped(&dep_path, MAX_CACHE_FILE_BYTES, "dep-cache") {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(fresh) = validate_text(&text) {
+                return fresh;
+            }
+        }
+    }
+    true
+}
+
+fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<CheckOutcome> {
+    let check_one = |item: &CheckWork,
+                     local_cache: &mut EclassCacheMap,
+                     shared_cache: Option<&SharedEclassCache>| {
+        let info = &repo_infos[item.repo_idx];
         let bytes = match read_file_capped(&item.ebuild_path, MAX_CACHE_FILE_BYTES, "ebuild") {
             Ok(b) => b,
             Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                // Preserve synthetic md5-cache-only test repositories (no `.ebuild` files on disk).
-                return None;
+                // Remove ghost entries on real on-disk trees while preserving
+                // synthetic `md5-cache`-only / `Manifest`-only test fixtures.
+                return info
+                    .treats_missing_as_ghost(item.expected_md5)
+                    .then_some(CheckOutcome::Ghost(item.pkg_idx));
             }
             Err(_) => return None,
         };
-        (md5_digest(&bytes) != item.expected_md5).then(|| (item.pkg_idx, item.ebuild_path.clone()))
+        if let Some(expected_md5) = item.expected_md5
+            && md5_digest(&bytes) != expected_md5
+        {
+            return Some(CheckOutcome::Stale(
+                item.pkg_idx,
+                item.repo_idx,
+                item.ebuild_path.clone(),
+            ));
+        }
+        if !eclasses_fresh_for_cached(item, info, local_cache, shared_cache) {
+            return Some(CheckOutcome::Stale(
+                item.pkg_idx,
+                item.repo_idx,
+                item.ebuild_path.clone(),
+            ));
+        }
+        None
     };
 
     if work.len() < PARALLEL_HASH_THRESHOLD {
-        return work.iter().filter_map(check_one).collect();
+        let mut local_cache = HashMap::new();
+        return work
+            .iter()
+            .filter_map(|item| check_one(item, &mut local_cache, None))
+            .collect();
     }
 
     let threads = std::thread::available_parallelism()
@@ -243,34 +391,127 @@ fn check_work_batch(work: &[CheckWork]) -> Vec<(usize, PathBuf)> {
         .unwrap_or(1)
         .min(work.len());
     if threads <= 1 {
-        return work.iter().filter_map(check_one).collect();
+        let mut local_cache = HashMap::new();
+        return work
+            .iter()
+            .filter_map(|item| check_one(item, &mut local_cache, None))
+            .collect();
     }
 
+    let shared_cache: SharedEclassCache = RwLock::new(HashMap::new());
     let chunk_size = work.len().div_ceil(threads);
-    let mut parts: Vec<Vec<(usize, PathBuf)>> = vec![Vec::new(); threads];
+    let mut parts: Vec<Vec<CheckOutcome>> = (0..threads).map(|_| Vec::new()).collect();
     std::thread::scope(|s| {
+        let shared = &shared_cache;
         for (slot, slice) in parts.iter_mut().zip(work.chunks(chunk_size)) {
             s.spawn(move || {
+                let mut local_cache = HashMap::new();
                 for item in slice {
-                    if let Some(hit) = check_one(item) {
+                    if let Some(hit) = check_one(item, &mut local_cache, Some(shared)) {
                         slot.push(hit);
                     }
                 }
             });
         }
     });
-    let mut stale: Vec<(usize, PathBuf)> = parts.into_iter().flatten().collect();
-    stale.sort_by_key(|(pkg_idx, _)| *pkg_idx);
-    stale
+    let mut outcomes: Vec<CheckOutcome> = parts.into_iter().flatten().collect();
+    outcomes.sort_by_key(|o| match o {
+        CheckOutcome::Stale(idx, _, _) | CheckOutcome::Ghost(idx) => *idx,
+    });
+    outcomes
 }
 
-struct RepoFreshnessCtx {
-    dep_roots: Vec<PathBuf>,
-    eclass_dirs: Vec<PathBuf>,
-    eclass_cache: HashMap<String, Option<EclassMeta>>,
+fn discover_new_ebuilds_for_cpns(
+    index: &RepoIndex,
+    cpns: &[Cpn],
+    repo_infos: &[RepoCheckInfo],
+    allowed_categories: Option<&BTreeSet<String>>,
+) -> Vec<(usize, Cpv, PathBuf)> {
+    let fast_indices: Vec<usize> = repo_infos
+        .iter()
+        .enumerate()
+        .filter_map(|(i, info)| info.is_fast_tree.then_some(i))
+        .collect();
+    if fast_indices.is_empty() || cpns.is_empty() {
+        return Vec::new();
+    }
+
+    let scan_one_cpn = |cpn: &Cpn, out: &mut Vec<(usize, Cpv, PathBuf)>| {
+        if allowed_categories.is_some_and(|allowed| !allowed.contains(&cpn.category)) {
+            return;
+        }
+        for &repo_idx in &fast_indices {
+            let info = &repo_infos[repo_idx];
+            let pkg_dir = info.location.join(&cpn.category).join(&cpn.package);
+            let Ok(rd) = fs::read_dir(&pkg_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let fname = entry.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') || !is_entry_file(&entry) {
+                    continue;
+                }
+                let Some(pf) = name.strip_suffix(".ebuild") else {
+                    continue;
+                };
+                let Ok(cpv) = format!("{}/{pf}", cpn.category).parse::<Cpv>() else {
+                    continue;
+                };
+                if cpv.package != cpn.package {
+                    continue;
+                }
+                let known_pkg = index.by_cpn.get(cpn).is_some_and(|idxs| {
+                    idxs.iter().any(|&i| {
+                        let p = &index.packages[i];
+                        p.repo == info.name && p.cpv == cpv
+                    })
+                });
+                if known_pkg {
+                    continue;
+                }
+                let known_uncached = index
+                    .uncached_by_cpn
+                    .get(cpn)
+                    .is_some_and(|items| items.iter().any(|u| u.repo == info.name && u.cpv == cpv));
+                if !known_uncached {
+                    out.push((repo_idx, cpv, entry.path()));
+                }
+            }
+        }
+    };
+
+    let mut discovered = if cpns.len() < PARALLEL_HASH_THRESHOLD {
+        let mut out = Vec::new();
+        for cpn in cpns {
+            scan_one_cpn(cpn, &mut out);
+        }
+        out
+    } else {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(cpns.len());
+        let chunk_size = cpns.len().div_ceil(threads);
+        let mut parts: Vec<Vec<(usize, Cpv, PathBuf)>> = vec![Vec::new(); threads];
+        std::thread::scope(|s| {
+            for (slot, slice) in parts.iter_mut().zip(cpns.chunks(chunk_size)) {
+                s.spawn(move || {
+                    for cpn in slice {
+                        scan_one_cpn(cpn, slot);
+                    }
+                });
+            }
+        });
+        parts.into_iter().flatten().collect()
+    };
+    discovered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    discovered
 }
 
-fn try_fresh_from_roots<'a>(
+pub(super) fn try_fresh_from_roots<'a>(
     roots: impl IntoIterator<Item = &'a Path>,
     cpv: &Cpv,
     repo_name: &str,
@@ -295,110 +536,183 @@ fn try_fresh_from_roots<'a>(
     None
 }
 
-/// Core lazy `_md5_` validator returning `(summary, newly_stale_uncached)`.
+/// Core lazy `_md5_`/`_eclasses_` validator, deleted-`.ebuild` ghost remover,
+/// and per-CPN newly added `.ebuild` discoverer returning
+/// `(summary, newly_stale_or_added_uncached)`.
 fn validate_stale_inner(
     index: &mut RepoIndex,
     config: &PortageConfig,
     cpns: &[Cpn],
 ) -> (StaleValidationSummary, Vec<UncachedEbuild>) {
     let mut summary = StaleValidationSummary::default();
-    if cpns.is_empty() || config.repos.is_empty() || !index.has_md5_entries {
+    if cpns.is_empty()
+        || config.repos.is_empty()
+        || (!index.has_md5_entries && index.fast_tree_repos.is_empty())
+    {
         return (summary, Vec::new());
     }
 
-    let repo_by_name: HashMap<&str, &RepoConfig> = config
-        .repos
-        .iter()
-        .filter(|r| r.location.is_dir())
-        .map(|r| (r.name.as_str(), r))
-        .collect();
-    if repo_by_name.is_empty() {
+    let allowed_categories = load_configured_categories(config).ok().flatten();
+    let mut repo_infos = Vec::new();
+    let mut repo_idx_by_name: HashMap<&str, usize> = HashMap::new();
+    for repo in &config.repos {
+        if !repo.location.is_dir() {
+            continue;
+        }
+        let (has_cat_dirs, has_any_ebuild) = repo_tree_presence(repo);
+        let is_fast_tree =
+            has_any_ebuild && use_fast_md5_cache(config, repo, allowed_categories.as_ref());
+        let idx = repo_infos.len();
+        repo_idx_by_name.insert(repo.name.as_str(), idx);
+        repo_infos.push(RepoCheckInfo {
+            name: repo.name.clone(),
+            location: repo.location.clone(),
+            md5_cache: pregen_md5_cache_dir(repo),
+            dep_roots: resolve_dep_cache_roots(config, repo),
+            eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
+            has_cat_dirs,
+            has_any_ebuild,
+            is_fast_tree,
+        });
+    }
+    if repo_infos.is_empty() {
         return (summary, Vec::new());
     }
 
+    let mut unvalidated_cpns = Vec::new();
     let mut work = Vec::new();
     for cpn in cpns {
         if !index.validated_cpns.insert(cpn.clone()) {
             continue;
         }
+        unvalidated_cpns.push(cpn.clone());
         let Some(idxs) = index.by_cpn.get(cpn) else {
             continue;
         };
         for &pkg_idx in idxs {
             let pkg = &index.packages[pkg_idx];
-            let Some(expected_md5) = pkg.ebuild_md5 else {
+            let Some(&repo_idx) = repo_idx_by_name.get(pkg.repo.as_str()) else {
                 continue;
             };
-            let Some(&repo) = repo_by_name.get(pkg.repo.as_str()) else {
+            let info = &repo_infos[repo_idx];
+            if pkg.ebuild_md5.is_none() && !info.has_any_ebuild {
                 continue;
-            };
-            let ebuild_path = repo
+            }
+            let pf = pkg.cpv.pf();
+            let ebuild_path = info
                 .location
                 .join(&pkg.cpv.category)
                 .join(&pkg.cpv.package)
-                .join(format!("{}.ebuild", pkg.cpv.pf()));
+                .join(format!("{pf}.ebuild"));
             work.push(CheckWork {
                 pkg_idx,
-                expected_md5,
+                repo_idx,
+                expected_md5: pkg.ebuild_md5,
+                category: pkg.cpv.category.clone(),
+                pf,
                 ebuild_path,
             });
         }
     }
-
-    if work.is_empty() {
+    if unvalidated_cpns.is_empty() {
         return (summary, Vec::new());
     }
 
-    let stale = check_work_batch(&work);
-    if stale.is_empty() {
+    let outcomes = check_work_batch(&work, &repo_infos);
+    let discovered = discover_new_ebuilds_for_cpns(
+        index,
+        &unvalidated_cpns,
+        &repo_infos,
+        allowed_categories.as_ref(),
+    );
+
+    if outcomes.is_empty() && discovered.is_empty() {
         return (summary, Vec::new());
     }
 
-    let eroot = config.eroot();
-    let mut repo_ctx: HashMap<String, RepoFreshnessCtx> = HashMap::new();
+    let mut eclass_cache: HashMap<(usize, String), Option<EclassMeta>> = HashMap::new();
+    let mut ghost_indices: HashSet<usize> = HashSet::new();
     let mut need_hydrate = Vec::new();
 
-    for (pkg_idx, ebuild_path) in stale {
-        let repo_name = index.packages[pkg_idx].repo.clone();
-        let cpv = index.packages[pkg_idx].cpv.clone();
-        let Some(&repo_cfg) = repo_by_name.get(repo_name.as_str()) else {
-            continue;
-        };
-        let ctx = repo_ctx
-            .entry(repo_name.clone())
-            .or_insert_with(|| RepoFreshnessCtx {
-                dep_roots: resolve_dep_cache_roots(&eroot, repo_cfg),
-                eclass_dirs: resolve_eclass_dirs(repo_cfg, &config.repos),
-                eclass_cache: HashMap::new(),
-            });
+    // 1. Apply in-place replacements for stale entries while `pkg_idx` is still valid.
+    for outcome in outcomes {
+        match outcome {
+            CheckOutcome::Ghost(pkg_idx) => {
+                ghost_indices.insert(pkg_idx);
+            }
+            CheckOutcome::Stale(pkg_idx, repo_idx, ebuild_path) => {
+                let info = &repo_infos[repo_idx];
+                let cpv = index.packages[pkg_idx].cpv.clone();
+                if let Some(fresh_pkg) = try_fresh_from_roots(
+                    info.dep_roots.iter().map(PathBuf::as_path),
+                    &cpv,
+                    &info.name,
+                    &ebuild_path,
+                    &info.eclass_dirs,
+                    |name| {
+                        lookup_eclass_meta(
+                            &mut eclass_cache,
+                            (repo_idx, name.to_owned()),
+                            name,
+                            &info.eclass_dirs,
+                        )
+                    },
+                ) {
+                    if fresh_pkg.ebuild_md5.is_some() {
+                        index.has_md5_entries = true;
+                    }
+                    index.packages[pkg_idx] = fresh_pkg;
+                    summary.refreshed_from_dep_cache += 1;
+                    continue;
+                }
+                need_hydrate.push(UncachedEbuild {
+                    repo: info.name.clone(),
+                    repo_location: info.location.clone(),
+                    cpv,
+                    ebuild_path,
+                });
+            }
+        }
+    }
+
+    // 2. Remove deleted `.ebuild` ghosts and rebuild `by_cpn` cleanly.
+    if !ghost_indices.is_empty() {
+        summary.removed_ghosts = ghost_indices.len();
+        index.remove_indices(&ghost_indices);
+    }
+
+    // 3. Load fresh `/var/cache/edb/dep` entries or enqueue newly discovered `.ebuild`s.
+    let mut newly_fresh = Vec::new();
+    for (repo_idx, cpv, ebuild_path) in discovered {
+        let info = &repo_infos[repo_idx];
         if let Some(fresh_pkg) = try_fresh_from_roots(
-            ctx.dep_roots.iter().map(PathBuf::as_path),
+            info.dep_roots.iter().map(PathBuf::as_path),
             &cpv,
-            &repo_name,
+            &info.name,
             &ebuild_path,
-            &ctx.eclass_dirs,
+            &info.eclass_dirs,
             |name| {
                 lookup_eclass_meta(
-                    &mut ctx.eclass_cache,
-                    name.to_owned(),
+                    &mut eclass_cache,
+                    (repo_idx, name.to_owned()),
                     name,
-                    &ctx.eclass_dirs,
+                    &info.eclass_dirs,
                 )
             },
         ) {
-            if fresh_pkg.ebuild_md5.is_some() {
-                index.has_md5_entries = true;
-            }
-            index.packages[pkg_idx] = fresh_pkg;
+            newly_fresh.push(fresh_pkg);
             summary.refreshed_from_dep_cache += 1;
             continue;
         }
         need_hydrate.push(UncachedEbuild {
-            repo: repo_name,
-            repo_location: repo_cfg.location.clone(),
+            repo: info.name.clone(),
+            repo_location: info.location.clone(),
             cpv,
             ebuild_path,
         });
+    }
+    if !newly_fresh.is_empty() {
+        index.insert_packages(newly_fresh);
     }
 
     summary.enqueued_for_hydration = need_hydrate.len();
@@ -455,247 +769,6 @@ pub(super) fn refresh_stale_ebuilds_for_cpns(
     summary
 }
 
-enum VdbRepoRoot {
-    FastMd5Cache {
-        md5_cache: PathBuf,
-        dep_roots: Vec<PathBuf>,
-        eclass_dirs: Vec<PathBuf>,
-    },
-    Overlay {
-        dep_roots: Vec<PathBuf>,
-        pregen_md5_cache: Option<PathBuf>,
-        eclass_dirs: Vec<PathBuf>,
-    },
-}
-
-enum VdbLookupOutcome {
-    Fresh(Box<RepoPkg>),
-    Stale(UncachedEbuild),
-    Missing,
-}
-
-fn lookup_vdb_query(
-    repo_map: &HashMap<&str, (&RepoConfig, VdbRepoRoot)>,
-    cpv: &Cpv,
-    repo_name: &str,
-    eclass_cache: &mut HashMap<(String, String), Option<EclassMeta>>,
-) -> VdbLookupOutcome {
-    if repo_name.is_empty() {
-        return VdbLookupOutcome::Missing;
-    }
-    let Some(&(repo, ref root)) = repo_map.get(repo_name) else {
-        return VdbLookupOutcome::Missing;
-    };
-    let pf = cpv.pf();
-    let ebuild_path = repo
-        .location
-        .join(&cpv.category)
-        .join(&cpv.package)
-        .join(format!("{pf}.ebuild"));
-
-    match root {
-        VdbRepoRoot::FastMd5Cache {
-            md5_cache,
-            dep_roots,
-            eclass_dirs,
-        } => {
-            if !dep_roots.is_empty()
-                && ebuild_path.is_file()
-                && let Some(pkg) = try_fresh_from_roots(
-                    dep_roots.iter().map(PathBuf::as_path),
-                    cpv,
-                    repo_name,
-                    &ebuild_path,
-                    eclass_dirs,
-                    |name| {
-                        lookup_eclass_meta(
-                            eclass_cache,
-                            (repo_name.to_owned(), name.to_owned()),
-                            name,
-                            eclass_dirs,
-                        )
-                    },
-                )
-            {
-                return VdbLookupOutcome::Fresh(Box::new(pkg));
-            }
-
-            let cache_path = md5_cache.join(&cpv.category).join(&pf);
-            if let Ok(bytes) = read_file_capped(&cache_path, MAX_CACHE_FILE_BYTES, "md5-cache")
-                && let Ok(pkg) =
-                    parse_md5_cache_entry(cpv, repo_name, &String::from_utf8_lossy(&bytes))
-            {
-                let Some(expected_md5) = pkg.ebuild_md5 else {
-                    return VdbLookupOutcome::Fresh(Box::new(pkg));
-                };
-                return match read_file_capped(&ebuild_path, MAX_CACHE_FILE_BYTES, "ebuild") {
-                    Ok(eb_bytes) if md5_digest(&eb_bytes) == expected_md5 => {
-                        VdbLookupOutcome::Fresh(Box::new(pkg))
-                    }
-                    Ok(_) => VdbLookupOutcome::Stale(UncachedEbuild {
-                        repo: repo_name.to_owned(),
-                        repo_location: repo.location.clone(),
-                        cpv: cpv.clone(),
-                        ebuild_path,
-                    }),
-                    // Synthetic md5-cache-only repo or unreadable file: preserve cached metadata.
-                    Err(_) => VdbLookupOutcome::Fresh(Box::new(pkg)),
-                };
-            }
-
-            if ebuild_path.is_file() {
-                VdbLookupOutcome::Stale(UncachedEbuild {
-                    repo: repo_name.to_owned(),
-                    repo_location: repo.location.clone(),
-                    cpv: cpv.clone(),
-                    ebuild_path,
-                })
-            } else {
-                VdbLookupOutcome::Missing
-            }
-        }
-        VdbRepoRoot::Overlay {
-            dep_roots,
-            pregen_md5_cache,
-            eclass_dirs,
-        } => {
-            if !ebuild_path.is_file() {
-                return VdbLookupOutcome::Missing;
-            }
-            if let Some(pkg) = try_fresh_from_roots(
-                dep_roots
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .chain(pregen_md5_cache.as_deref()),
-                cpv,
-                repo_name,
-                &ebuild_path,
-                eclass_dirs,
-                |name| {
-                    lookup_eclass_meta(
-                        eclass_cache,
-                        (repo_name.to_owned(), name.to_owned()),
-                        name,
-                        eclass_dirs,
-                    )
-                },
-            ) {
-                return VdbLookupOutcome::Fresh(Box::new(pkg));
-            }
-            VdbLookupOutcome::Stale(UncachedEbuild {
-                repo: repo_name.to_owned(),
-                repo_location: repo.location.clone(),
-                cpv: cpv.clone(),
-                ebuild_path,
-            })
-        }
-    }
-}
-
-/// Loads live repository metadata only for the specific `(cpv, repo_name)`
-/// queries (e.g. installed VDB packages for `depclean --dynamic-deps=y`) in
-/// parallel without walking full repository trees.
-///
-/// Validates `_md5_` freshness on fast `md5-cache` repositories (checking
-/// `/var/cache/edb/dep` first), and when `hydrator` is `Some`, hydrates any
-/// stale or uncached on-disk `.ebuild`s in a single batched call.
-pub(super) fn load_repo_pkgs_for_vdb(
-    config: &PortageConfig,
-    queries: &[(Cpv, String)],
-    hydrator: Option<&dyn EbuildHydrator>,
-) -> HashMap<usize, RepoPkg> {
-    if queries.is_empty() || config.repos.is_empty() {
-        return HashMap::new();
-    }
-
-    let eroot = config.eroot();
-    let repo_map: HashMap<&str, (&RepoConfig, VdbRepoRoot)> = config
-        .repos
-        .iter()
-        .filter_map(|repo| {
-            let root = if use_fast_md5_cache(config, repo) {
-                VdbRepoRoot::FastMd5Cache {
-                    md5_cache: repo.location.join("metadata/md5-cache"),
-                    dep_roots: resolve_dep_cache_roots(&eroot, repo),
-                    eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
-                }
-            } else if repo.location.is_dir() {
-                let dep_roots = resolve_dep_cache_roots(&eroot, repo);
-                let pregen_md5_cache = pregen_md5_cache_dir(repo);
-                if dep_roots.is_empty() && pregen_md5_cache.is_none() && hydrator.is_none() {
-                    return None;
-                }
-                VdbRepoRoot::Overlay {
-                    dep_roots,
-                    pregen_md5_cache,
-                    eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
-                }
-            } else {
-                return None;
-            };
-            Some((repo.name.as_str(), (repo, root)))
-        })
-        .collect();
-    if repo_map.is_empty() {
-        return HashMap::new();
-    }
-
-    let threads = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(queries.len());
-    let chunk_size = queries.len().div_ceil(threads);
-    let mut fresh_parts: Vec<Vec<(usize, RepoPkg)>> = vec![Vec::new(); threads];
-    let mut stale_parts: Vec<Vec<(usize, UncachedEbuild)>> = vec![Vec::new(); threads];
-
-    std::thread::scope(|s| {
-        for (chunk_idx, ((fresh_slot, stale_slot), slice)) in fresh_parts
-            .iter_mut()
-            .zip(stale_parts.iter_mut())
-            .zip(queries.chunks(chunk_size))
-            .enumerate()
-        {
-            let base = chunk_idx * chunk_size;
-            let repo_map = &repo_map;
-            s.spawn(move || {
-                let mut eclass_md5_cache = HashMap::new();
-                for (offset, (cpv, repo_name)) in slice.iter().enumerate() {
-                    match lookup_vdb_query(repo_map, cpv, repo_name, &mut eclass_md5_cache) {
-                        VdbLookupOutcome::Fresh(pkg) => fresh_slot.push((base + offset, *pkg)),
-                        VdbLookupOutcome::Stale(item) => stale_slot.push((base + offset, item)),
-                        VdbLookupOutcome::Missing => {}
-                    }
-                }
-            });
-        }
-    });
-
-    let mut hits: HashMap<usize, RepoPkg> = fresh_parts.into_iter().flatten().collect();
-    let stale_items: Vec<(usize, UncachedEbuild)> = stale_parts.into_iter().flatten().collect();
-    if stale_items.is_empty() {
-        return hits;
-    }
-
-    if let Some(hydrator) = hydrator {
-        let mut seen = HashSet::new();
-        let batch: Vec<UncachedEbuild> = stale_items
-            .iter()
-            .filter(|(_, item)| seen.insert((item.repo.clone(), item.cpv.clone())))
-            .map(|(_, item)| item.clone())
-            .collect();
-        if let Ok(out) = hydrator.hydrate(config, &batch) {
-            let hydrated_map: HashMap<(String, Cpv), RepoPkg> = out
-                .packages
-                .into_iter()
-                .map(|p| ((p.repo.clone(), p.cpv.clone()), p))
-                .collect();
-            for (q_idx, item) in stale_items {
-                if let Some(pkg) = hydrated_map.get(&(item.repo, item.cpv)) {
-                    hits.insert(q_idx, pkg.clone());
-                }
-            }
-        }
-    }
-
-    hits
-}
+#[cfg(test)]
+#[path = "freshness_tests.rs"]
+mod tests;
