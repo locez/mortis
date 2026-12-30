@@ -336,6 +336,7 @@ pub(crate) struct ResolveFilters {
     usepkg_include: FilterSet,
     getbinpkg_exclude: FilterSet,
     getbinpkg_include: FilterSet,
+    buildpkg_exclude: FilterSet,
     usepkg_exclude_live: bool,
     binrepo_filters: HashMap<String, BinrepoFilters>,
 }
@@ -355,6 +356,8 @@ impl ResolveFilters {
             FilterSet::from_raw_list(&request.getbinpkg_exclude, "--getbinpkg-exclude")?;
         let getbinpkg_include =
             FilterSet::from_raw_list(&request.getbinpkg_include, "--getbinpkg-include")?;
+        let buildpkg_exclude =
+            FilterSet::from_raw_list(&request.buildpkg_exclude, "--buildpkg-exclude")?;
 
         let mut warnings = Vec::new();
         let (usepkg_exclude, usepkg_include) = cancel_exact_overlaps(
@@ -383,6 +386,7 @@ impl ResolveFilters {
                 usepkg_include,
                 getbinpkg_exclude,
                 getbinpkg_include,
+                buildpkg_exclude,
                 usepkg_exclude_live,
                 binrepo_filters: HashMap::new(),
             },
@@ -519,6 +523,13 @@ impl ResolveFilters {
         repo: Option<&str>,
     ) -> Option<&str> {
         self.exclude.matches(cpv, slot, repo)
+    }
+
+    /// Returns `true` if `(cpv, slot, repo)` matches `--buildpkg-exclude`.
+    pub(crate) fn is_buildpkg_excluded(&self, cpv: &Cpv, slot: &Slot, repo: Option<&str>) -> bool {
+        self.buildpkg_exclude
+            .matches(cpv, Some(slot), repo)
+            .is_some()
     }
 
     /// Evaluates CLI filter exclusions for a repository source ebuild.

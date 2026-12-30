@@ -395,3 +395,56 @@ fn h13_cross_root_eapi6_depend_consistency_in_skipped_and_nomerge() {
         "eapi6-root DEPEND targets BROOT and must not bridge to target ROOT: {nomerge_cpvs:?}"
     );
 }
+
+#[test]
+fn h7_binpkg_respect_user_patches_end_to_end() {
+    let tmp = TempFsRoot::new("h7-user-patches-e2e");
+    let patch_dir = tmp.path().join("etc/portage/patches/app-misc/foo");
+    std::fs::create_dir_all(&patch_dir).unwrap();
+    std::fs::write(patch_dir.join("01-fix.patch"), "diff --git a/a b/a\n").unwrap();
+
+    let mut eco = EcoBuilder::new();
+    eco.config.config_root = tmp.path().to_path_buf();
+    eco.repo("app-misc/foo-1.0");
+    eco.binpkg("app-misc/foo-1.0", 1);
+    let data = eco.build();
+
+    // 1. Default (`--binpkg-respect-user-patches=y`): unpatched binpkg is excluded; `-1k` falls back to ebuild.
+    let mut r_k = req(&["app-misc/foo"]);
+    r_k.usepkg = true;
+    let plan_k = Engine::resolve_loaded(&data, &r_k);
+    assert!(plan_k.is_resolved(), "{:?}", plan_k.conflict);
+    assert_eq!(plan_k.actions.len(), 1);
+    assert_eq!(plan_k.actions[0].kind, ActionKind::Ebuild);
+
+    // 2. Under `-1K` (`usepkgonly`), unpatched binpkg causes UNSAT citing `--binpkg-respect-user-patches`.
+    let mut r_only = r_k.clone();
+    r_only.usepkgonly = true;
+    let plan_unsat = Engine::resolve_loaded(&data, &r_only);
+    assert_eq!(plan_unsat.status, ResolveStatus::Unsat);
+    let conflict_txt = format!("{:?}", plan_unsat.conflict);
+    assert!(
+        conflict_txt.contains("binpkg-respect-user-patches"),
+        "expected user-patches exclusion reason, got: {conflict_txt}"
+    );
+
+    // 3. Explicit `--binpkg-respect-user-patches=n`: unpatched binpkg IS selected.
+    let mut r_off = r_k.clone();
+    r_off.binpkg_respect_user_patches = Some(false);
+    let plan_off = Engine::resolve_loaded(&data, &r_off);
+    assert!(plan_off.is_resolved(), "{:?}", plan_off.conflict);
+    assert_eq!(plan_off.actions.len(), 1);
+    assert_eq!(plan_off.actions[0].kind, ActionKind::Binpkg);
+
+    // 4. Matching `USER_PATCHES` digest accepts the binpkg even with default `=y`.
+    let mut cache = mortis_store::packages::UserPatchCache::from_config(&data.config);
+    let cpv: mortis_pms::Cpv = "app-misc/foo-1.0".parse().unwrap();
+    let expected = cache.digest(&cpv, "0").to_owned();
+    assert!(!expected.is_empty());
+    let mut data_matched = data;
+    data_matched.binpkgs.set_user_patches(0, expected);
+    let plan_ok = Engine::resolve_loaded(&data_matched, &r_k);
+    assert!(plan_ok.is_resolved(), "{:?}", plan_ok.conflict);
+    assert_eq!(plan_ok.actions.len(), 1);
+    assert_eq!(plan_ok.actions[0].kind, ActionKind::Binpkg);
+}

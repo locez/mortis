@@ -150,8 +150,19 @@ def _portage_eval_profile(cfg_dir: Path, empty_root: Path, cpns: list[str]) -> t
     return out, profile_iuse_eff, profile_implicit_enabled, probe_sentinels, probe_all_enabled
 
 
-def _write_iuse_eff_probe_overlay(probe_repo: Path, flags: list[str], arch: str) -> dict[str, str]:
-    """Create a tiny overlay probing profile-implicit IUSE_EFFECTIVE flags via RDEPEND."""
+def _write_iuse_eff_probe_overlay(
+    probe_repo: Path,
+    valid_flags: list[str],
+    neg_sentinels: list[str],
+    arch: str,
+) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Create a tiny overlay probing profile-implicit IUSE_EFFECTIVE flags via RDEPEND.
+
+    - `app-misc/iuse-eff-probe` references every flag in Portage's `profile_iuse_eff`
+      (must resolve cleanly under EAPI 8 metadata validation and enable the exact subset).
+    - One `app-misc/iuse-eff-neg-<idx>` ebuild per non-implicit sentinel references that
+      undeclared flag (must be rejected as `invalid metadata` matching Portage 3.0.83).
+    """
     shutil.rmtree(probe_repo, ignore_errors=True)
     (probe_repo / "profiles").mkdir(parents=True, exist_ok=True)
     (probe_repo / "metadata/md5-cache/app-misc").mkdir(parents=True, exist_ok=True)
@@ -193,14 +204,22 @@ def _write_iuse_eff_probe_overlay(probe_repo: Path, flags: list[str], arch: str)
 
     dep_to_flag: dict[str, str] = {}
     rdep_terms = []
-    for idx, flag in enumerate(flags):
+    for idx, flag in enumerate(valid_flags):
         safe = re.sub(r"[^a-zA-Z0-9+_-]", "_", flag)
         pn = f"probe-flag-{idx:03d}-{safe}"
         _emit(pn)
         dep_to_flag[f"app-misc/{pn}-1.0"] = flag
         rdep_terms.append(f"{flag}? ( app-misc/{pn} )")
     _emit("iuse-eff-probe", " ".join(rdep_terms))
-    return dep_to_flag
+
+    _emit("probe-neg-dep")
+    neg_targets: list[tuple[str, str]] = []
+    for idx, flag in enumerate(neg_sentinels):
+        pn = f"iuse-eff-neg-{idx:02d}-pkg"
+        _emit(pn, f"{flag}? ( app-misc/probe-neg-dep )")
+        neg_targets.append((flag, f"app-misc/{pn}"))
+
+    return dep_to_flag, neg_targets
 
 
 def _normalize_vis(v: str) -> str:
@@ -359,7 +378,10 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> lis
         # 3. Verify profile-implicit IUSE_EFFECTIVE flags (default values + exact membership
         #    with sentinel rejection) end-to-end against Portage's settings._iuse_effective.
         probe_repo = base / f"probe_repo_{label}"
-        dep_to_flag = _write_iuse_eff_probe_overlay(probe_repo, probe_sentinels, arch)
+        neg_sentinels = sorted(set(probe_sentinels) - set(profile_iuse_eff))
+        dep_to_flag, neg_targets = _write_iuse_eff_probe_overlay(
+            probe_repo, profile_iuse_eff, neg_sentinels, arch
+        )
         probe_cfg = base / f"cfg_probe_{label}"
         (probe_cfg / "etc/portage/repos.conf").mkdir(parents=True, exist_ok=True)
         os.symlink(prof_dir, probe_cfg / "etc/portage/make.profile")
@@ -372,17 +394,21 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> lis
         p_gdir = probe_cfg / "usr/share/portage/config"
         p_gdir.mkdir(parents=True, exist_ok=True)
         os.symlink("/usr/share/portage/config/make.globals", p_gdir / "make.globals")
-        probe_cmd = [
+        probe_base_cmd = [
             str(mortis_bin), "resolve", "--json", "--ignore-default-opts",
             "--config-root", str(probe_cfg), "--root", str(empty_root),
-            "-1", "--dynamic-deps=n", "app-misc/iuse-eff-probe",
+            "-1", "--dynamic-deps=n",
         ]
         probe_specs = (
             ("default", env, profile_implicit_enabled),
             ("membership", {**env, "USE": " ".join(probe_sentinels)}, probe_all_enabled),
         )
         probe_results = _map_queries(
-            lambda item: (item[0], item[2], run_cmd(probe_cmd, env=item[1], check=False)),
+            lambda item: (
+                item[0],
+                item[2],
+                run_cmd([*probe_base_cmd, "app-misc/iuse-eff-probe"], env=item[1], check=False),
+            ),
             probe_specs,
         )
         for probe_tag, expected_flags, p_res in probe_results:
@@ -395,6 +421,21 @@ def run_tree_parity_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> lis
                     only_p = sorted(set(expected_flags) - set(m_implicit_en))
                     only_m = sorted(set(m_implicit_en) - set(expected_flags))
                     prof_diffs.append(f"profile IUSE_EFFECTIVE({probe_tag}) diff: only_portage={only_p} only_mortis={only_m}")
+
+        neg_env = {**env, "USE": " ".join(probe_sentinels)}
+        neg_results = _map_queries(
+            lambda item: (
+                item[0],
+                run_cmd([*probe_base_cmd, item[1]], env=neg_env, check=False),
+            ),
+            neg_targets,
+        )
+        for flag, n_res in neg_results:
+            out_txt = (n_res.stdout or "") + (n_res.stderr or "")
+            if n_res.returncode == 0 or "invalid metadata" not in out_txt:
+                prof_diffs.append(
+                    f"profile IUSE_EFFECTIVE sentinel '{flag}' was not rejected as invalid metadata (rc={n_res.returncode}): {out_txt.strip()[:200]}"
+                )
 
         dt = time.monotonic() - t0
         lines: list[str] = []

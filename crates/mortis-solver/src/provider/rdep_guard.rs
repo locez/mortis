@@ -342,7 +342,6 @@ mod tests {
                 forced: BTreeSet::new(),
                 masked: BTreeSet::new(),
             },
-            norm_iuse: BTreeSet::new(),
             excluded: None,
             required_use_failure: None,
             is_vdb: false,

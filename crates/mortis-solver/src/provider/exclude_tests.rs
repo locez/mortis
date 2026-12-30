@@ -110,3 +110,20 @@ fn m4_cli_and_multi_repo_usepkg_include_form_union() {
     assert!(is_excluded(&f, "app-misc/b-1.0", "gentoo"));
     assert!(is_excluded(&f, "app-misc/c-1.0", "gentoo"));
 }
+
+#[test]
+fn m10_buildpkg_exclude_matches_atoms_and_wildcards() {
+    let req = ResolveRequest {
+        buildpkg_exclude: vec!["app-misc/foo".into(), "dev-libs/*::overlay".into()],
+        ..Default::default()
+    };
+    let (f, _) = ResolveFilters::from_request(&req).unwrap();
+    let slot: Slot = "0".parse().unwrap();
+    let foo: Cpv = "app-misc/foo-1.0".parse().unwrap();
+    let bar: Cpv = "app-misc/bar-1.0".parse().unwrap();
+    let lib: Cpv = "dev-libs/baz-2.0".parse().unwrap();
+    assert!(f.is_buildpkg_excluded(&foo, &slot, Some("gentoo")));
+    assert!(!f.is_buildpkg_excluded(&bar, &slot, Some("gentoo")));
+    assert!(f.is_buildpkg_excluded(&lib, &slot, Some("overlay")));
+    assert!(!f.is_buildpkg_excluded(&lib, &slot, Some("gentoo")));
+}

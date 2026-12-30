@@ -27,7 +27,7 @@ pub use paths::load_sync_repos;
 use paths::{
     add_portdir_to_expand_map, build_builtin_expand_map, eval_single_env_files, join_eroot,
     load_arch_list, load_env_file_sources, load_make_conf, load_make_globals, load_token_map,
-    normalize_root_path, resolve_eprefix, resolve_global_config, resolve_gpg_dir,
+    normalize_root_path, resolve_eprefix, resolve_gpg_dir,
 };
 pub(crate) use pkg_env::eval_env_file_sequence;
 pub use pkg_env::{

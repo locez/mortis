@@ -136,7 +136,7 @@ impl<'a> PortageProvider<'a> {
             || self
                 .visible_repo_candidates(&atom.cpn, Some(&binary.slot.slot))
                 .filter(|(_, m)| m.cpv == binary.cpv && m.matches_atom(atom))
-                .min_by(|(_, a), (_, b)| self.cmp_replacement(a, b, None))
+                .min_by(|(_, a), (_, b)| self.cmp_replacement(a, b))
                 .is_none_or(|(_, m)| m.repo == binary.repo)
     }
 
@@ -173,7 +173,7 @@ impl<'a> PortageProvider<'a> {
         self.visible_repo_candidates(&atom.cpn, None)
             .map(|(_, m)| m)
             .filter(|m| m.matches_atom(atom))
-            .min_by(|a, b| self.cmp_replacement(a, b, None))
+            .min_by(|a, b| self.cmp_replacement(a, b))
     }
 
     /// Returns `true` if `slot` has at least one visible non-VDB candidate
@@ -275,7 +275,6 @@ impl<'a> PortageProvider<'a> {
                 forced: BTreeSet::new(),
                 masked: BTreeSet::new(),
             },
-            norm_iuse: BTreeSet::new(),
             excluded: None,
             required_use_failure: None,
             is_vdb: true,
@@ -401,7 +400,6 @@ impl<'a> PortageProvider<'a> {
             slot: pkg.slot.clone(),
             repo: pkg.repo.clone(),
             eff_use,
-            norm_iuse: BTreeSet::new(),
             excluded,
             required_use_failure,
             is_vdb: false,
@@ -442,8 +440,6 @@ impl<'a> PortageProvider<'a> {
             return false;
         }
         if self.request.newuse || self.request.changed_use {
-            // Wave 2 integrator cleanup: delete along with `CandidateMeta::norm_iuse` in `provider/mod.rs`.
-            debug_assert!(vdb_meta.norm_iuse.is_empty());
             let cur_eff: Cow<'_, EffectiveUse> = if let Some(em) = equiv_cand {
                 Cow::Borrowed(&em.eff_use)
             } else {
@@ -516,7 +512,6 @@ impl<'a> PortageProvider<'a> {
             return res;
         }
 
-        let installed_repo = vdb_info.as_ref().map(|(_, m)| m.repo.as_str());
         let mut best: Option<Rc<CandidateMeta>> = None;
         let mut equiv_cand: Option<Rc<CandidateMeta>> = None;
         for (_, m) in self
@@ -533,7 +528,7 @@ impl<'a> PortageProvider<'a> {
             }
             if best
                 .as_ref()
-                .is_none_or(|cur| self.cmp_replacement(&m, cur, installed_repo).is_lt())
+                .is_none_or(|cur| self.cmp_replacement(&m, cur).is_lt())
             {
                 best = Some(m);
             }
@@ -564,8 +559,7 @@ impl<'a> PortageProvider<'a> {
                 // has a strictly higher version (`highest_visible_ebuild <= best`).
                 let rebuilt_binpkg = self.rebuilt_binaries_enabled()
                     && best_meta.is_binpkg
-                    && best_meta.build_time != 0
-                    && best_meta.build_time != vdb_meta.build_time;
+                    && self.binpkg_matches_rebuilt_time(best_meta.build_time, vdb_meta.build_time);
                 let masked_downgrade = want_check
                     && self.vdb_needs_visible_replacement(vdb_idx, &vdb_meta, self.request.update);
                 let repo_change = want_check && self.repo_change(&vdb_meta, &best_meta);
@@ -690,8 +684,7 @@ impl<'a> PortageProvider<'a> {
         let want_check = is_root || self.request.deep;
         let has_replacement = !visible_non_vdb.is_empty();
 
-        let installed_repo = vdb_info.as_ref().map(|(_, _, m)| m.repo.as_str());
-        visible_non_vdb.sort_by(|a, b| self.cmp_replacement(&a.1, &b.1, installed_repo));
+        visible_non_vdb.sort_by(|a, b| self.cmp_replacement(&a.1, &b.1));
         let top_replacement = visible_non_vdb.first().map(|(s, m)| (*s, Rc::clone(m)));
 
         let favored = if let Some((vdb_sid, vdb_idx, mut vdb_meta)) = vdb_info {
@@ -745,8 +738,7 @@ impl<'a> PortageProvider<'a> {
                 let rebuilt_binpkg = want_check
                     && self.rebuilt_binaries_enabled()
                     && top_meta.is_binpkg
-                    && top_meta.build_time != 0
-                    && top_meta.build_time != vdb_meta.build_time;
+                    && self.binpkg_matches_rebuilt_time(top_meta.build_time, vdb_meta.build_time);
                 let stale_subslot = self.vdb_has_pending_subslot_upgrade(vdb_idx);
 
                 let repo_change = want_check && self.repo_change(&vdb_meta, top_meta);
@@ -794,6 +786,15 @@ impl<'a> PortageProvider<'a> {
         }
     }
 
+    /// Portage `--rebuilt-binaries` + `--rebuilt-binaries-timestamp` comparison
+    /// (`_emerge/depgraph.py:8471-8486`).
+    pub(super) fn binpkg_matches_rebuilt_time(&self, binpkg_bt: u64, vdb_bt: u64) -> bool {
+        match self.request.rebuilt_binaries_timestamp {
+            Some(ts) => binpkg_bt != 0 && binpkg_bt > vdb_bt && binpkg_bt >= ts,
+            None => binpkg_bt != 0 && binpkg_bt != vdb_bt,
+        }
+    }
+
     /// Ranking between two visible non-VDB candidates (lower `Ordering` = preferred).
     ///
     /// Follows Portage 3.0.83 `(version, repo_priority, repo)` DESC without
@@ -807,7 +808,6 @@ impl<'a> PortageProvider<'a> {
         &self,
         a: &CandidateMeta,
         b: &CandidateMeta,
-        _installed_repo: Option<&str>,
     ) -> std::cmp::Ordering {
         a.binpkg_no_equiv_ebuild
             .cmp(&b.binpkg_no_equiv_ebuild)

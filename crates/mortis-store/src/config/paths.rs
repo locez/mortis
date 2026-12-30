@@ -212,16 +212,6 @@ pub(super) fn resolve_gpg_dir(
     }
 }
 
-/// Resolves a global Portage config entry under `<config_root>/<rel>`,
-/// falling back to `host_fallback` (`/usr/share/portage/config/...`) when absent.
-pub(super) fn resolve_global_config(
-    config_root: &Path,
-    rel: &str,
-    host_fallback: &Path,
-) -> Option<PathBuf> {
-    resolve_global_config_with_prefix(config_root, rel, host_fallback, None)
-}
-
 /// Resolves a global Portage config entry in Portage precedence order:
 /// `<config_root>/<rel>` -> `<PORTAGE_OVERRIDE_EPREFIX>/<rel>` -> `host_fallback`
 /// (`LocationsManager.py:413-417`, `_sets/__init__.py:345-349`).

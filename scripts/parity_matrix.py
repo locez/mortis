@@ -870,6 +870,8 @@ def run_matrix_suite(mortis_bin: Path, workdir: Path, jobs: int = 1) -> list[str
             lambda: _run_binpkg_bdeps_and_anyof_m99(mortis_bin, base, arch, chost, clean_env, nonroot),
             # Wave 1 SAT parity regressions: H1/M19, H3, H4, H6, M3, M6 (M100a–f).
             lambda: _run_wave1_sat_parity_m100(mortis_bin, base, arch, chost, clean_env, nonroot),
+            # Wave 2 SAT parity regressions: H5, H7, M7, M10 (M101a–d).
+            lambda: _run_wave2_sat_parity_m101(mortis_bin, base, arch, chost, clean_env, nonroot),
         ]
         for res in run_parallel_buffered(sub_tasks, jobs):
             failures.extend(res)
@@ -2581,6 +2583,185 @@ def _run_wave1_sat_parity_m100(
                 ep100f, mortis_bin, ["--dynamic-deps=n"], base_clean, nonroot,
                 expected_remove={"dev-libs/kw-dyn-1.0"},
             )
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    return failures
+
+
+def _run_wave2_sat_parity_m101(
+    mortis_bin: Path,
+    base: Path,
+    arch: str,
+    chost: str,
+    clean_env: dict,
+    nonroot: dict,
+) -> list[str]:
+    """Wave 2 Portage 3.0.83 parity regressions (H5, H7, M7, M10)."""
+    print("=== Tier 3e-6: Wave 2 SAT/CLI/Binpkg Parity Regressions (M101a–d) ===")
+    sbase = base / "sat_m101"
+    shutil.rmtree(sbase, ignore_errors=True)
+    failures: list[str] = []
+    base_clean = {k: v for k, v in clean_env.items() if k != "EMERGE_DEFAULT_OPTS"}
+
+    def _run_m101_sat(name: str, eprefix: Path, flags: list[str], **kw):
+        _run_exact_sat_case(mortis_bin, name, eprefix, flags, base_clean, nonroot, failures, **kw)
+
+    # --- M101a (H5): --getbinpkg=n disables FEATURES="getbinpkg" ---
+    h5_bh_dir = sbase / "m101a_binhost"
+    h5_bh_dir.mkdir(parents=True, exist_ok=True)
+    _write_binpkg_catalog(
+        h5_bh_dir,
+        arch,
+        chost,
+        [{"CPV": "app-misc/h5-pkg-1.0", "REPO": "safety", "KEYWORDS": arch}],
+    )
+
+    class _H5Handler(http.server.SimpleHTTPRequestHandler):
+        def translate_path(self, path):
+            rel = path.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+            return str(h5_bh_dir / rel)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H5Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        ep101a, repo101a, _ = _init_safety_root(
+            sbase / "m101a",
+            arch,
+            chost,
+            extra_make=f'PORTAGE_BINHOST="http://127.0.0.1:{port}/"\n',
+            features_extra="getbinpkg",
+        )
+        (ep101a / "var/cache/edb/binhost/127.0.0.1").mkdir(parents=True, exist_ok=True)
+        _write_ebuild_and_cache(repo101a, "app-misc", "h5-pkg-1.0")
+
+        _run_m101_sat(
+            "M101a1-h5-features-getbinpkg-uses-remote-binpkg",
+            ep101a, ["-1", "--dynamic-deps=n", "app-misc/h5-pkg"],
+            want_cpvs={"app-misc/h5-pkg-1.0"},
+            want_kinds={"app-misc/h5-pkg-1.0": "binary"},
+        )
+        _run_m101_sat(
+            "M101a2-h5-getbinpkg-n-disables-features-getbinpkg",
+            ep101a, ["-1", "--getbinpkg=n", "--dynamic-deps=n", "app-misc/h5-pkg"],
+            want_cpvs={"app-misc/h5-pkg-1.0"},
+            want_kinds={"app-misc/h5-pkg-1.0": "ebuild"},
+        )
+        _run_m101_sat(
+            "M101a3-h5-usepkg-n-does-not-disable-features-getbinpkg",
+            ep101a, ["-1", "--usepkg=n", "--dynamic-deps=n", "app-misc/h5-pkg"],
+            want_cpvs={"app-misc/h5-pkg-1.0"},
+            want_kinds={"app-misc/h5-pkg-1.0": "binary"},
+        )
+
+        # --- M101b (H7): /etc/portage/patches + --binpkg-respect-user-patches=y|n ---
+        ep101b, repo101b, pkg101b = _init_safety_root(sbase / "m101b", arch, chost)
+        _write_ebuild_and_cache(repo101b, "app-misc", "h7-pkg-1.0")
+        _write_binpkg_catalog(
+            pkg101b,
+            arch,
+            chost,
+            [{"CPV": "app-misc/h7-pkg-1.0", "REPO": "safety", "KEYWORDS": arch}],
+        )
+        patch_dir = ep101b / "etc/portage/patches/app-misc/h7-pkg"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        (patch_dir / "01-local.patch").write_text("diff --git a/x b/x\n")
+
+        _run_m101_sat(
+            "M101b1-h7-default-user-patches-falls-back-to-ebuild",
+            ep101b, ["-1k", "--dynamic-deps=n", "app-misc/h7-pkg"],
+            want_cpvs={"app-misc/h7-pkg-1.0"},
+            want_kinds={"app-misc/h7-pkg-1.0": "ebuild"},
+        )
+        _run_m101_sat(
+            "M101b2-h7-binpkg-respect-user-patches-n-uses-binpkg",
+            ep101b, ["-1k", "--binpkg-respect-user-patches=n", "--dynamic-deps=n", "app-misc/h7-pkg"],
+            want_cpvs={"app-misc/h7-pkg-1.0"},
+            want_kinds={"app-misc/h7-pkg-1.0": "binary"},
+        )
+        _run_m101_sat(
+            "M101b3-h7-usepkgonly-with-user-patches-unsat",
+            ep101b, ["-1K", "--dynamic-deps=n", "app-misc/h7-pkg"],
+            want_cpvs=None,
+        )
+
+        # --- M101c (M7): finite --deep=1 and --ignore-built-slot-operator-deps=y ---
+        ep101c, repo101c, _ = _init_safety_root(sbase / "m101c", arch, chost)
+        _write_ebuild_and_cache(repo101c, "app-misc", "d-leaf-1.0")
+        _write_ebuild_and_cache(repo101c, "app-misc", "d-leaf-2.0")
+        _write_ebuild_and_cache(repo101c, "app-misc", "d-mid-1.0", rdepend="app-misc/d-leaf")
+        _write_ebuild_and_cache(repo101c, "app-misc", "d-top-1.0", rdepend="app-misc/d-mid")
+        write_synthetic_vdb(ep101c, "app-misc", "d-leaf-1.0", repo="safety", counter=1, with_bin=False)
+        write_synthetic_vdb(ep101c, "app-misc", "d-mid-1.0", rdepend="app-misc/d-leaf", repo="safety", counter=2, with_bin=False)
+        write_synthetic_vdb(ep101c, "app-misc", "d-top-1.0", rdepend="app-misc/d-mid", repo="safety", counter=3, with_bin=False)
+        _run_m101_sat(
+            "M101c1-m7-finite-deep-1-skips-depth-2-leaf",
+            ep101c, ["-u", "--deep=1", "app-misc/d-top"],
+            want_cpvs=set(),
+        )
+        _run_m101_sat(
+            "M101c2-m7-finite-deep-2-upgrades-depth-2-leaf",
+            ep101c, ["-u", "--deep=2", "app-misc/d-top"],
+            want_cpvs={"app-misc/d-leaf-2.0"},
+        )
+
+        _write_ebuild_and_cache(repo101c, "dev-libs", "so-lib-1.0", slot="0/1")
+        _write_ebuild_and_cache(repo101c, "dev-libs", "so-lib-2.0", slot="0/2")
+        _write_ebuild_and_cache(repo101c, "app-misc", "so-app-1.0", rdepend="dev-libs/so-lib:=")
+        write_synthetic_vdb(ep101c, "dev-libs", "so-lib-1.0", slot="0/1", repo="safety", counter=4, with_bin=False)
+        write_synthetic_vdb(
+            ep101c, "app-misc", "so-app-1.0",
+            rdepend="dev-libs/so-lib:0/1=", repo="safety", counter=5, with_bin=False,
+        )
+        (ep101c / "var/lib/portage/world").write_text("app-misc/so-app\n")
+        _run_m101_sat(
+            "M101c3-m7-default-subslot-rebuilds-consumer",
+            ep101c, ["-uD", "@world"],
+            want_cpvs={"dev-libs/so-lib-2.0", "app-misc/so-app-1.0"},
+        )
+        _run_m101_sat(
+            "M101c4-m7-ignore-built-slot-operator-deps-skips-rebuild",
+            ep101c, ["-uD", "--ignore-built-slot-operator-deps=y", "@world"],
+            want_cpvs={"dev-libs/so-lib-2.0"},
+        )
+
+        # --- M101d (M10): FEATURES="buildpkg buildpkg-proactive" + --buildpkg-exclude ---
+        ep101d, repo101d, pkg101d = _init_safety_root(
+            sbase / "m101d",
+            arch,
+            chost,
+            features_extra="buildpkg buildpkg-proactive",
+        )
+        _write_ebuild_and_cache(repo101d, "app-misc", "pro-pkg-1.0")
+        write_synthetic_vdb(ep101d, "app-misc", "pro-pkg-1.0", repo="safety", counter=1, with_bin=False)
+        _run_m101_sat(
+            "M101d1-m10-buildpkg-proactive-rebuilds-without-binpkg",
+            ep101d, ["-u", "app-misc/pro-pkg"],
+            want_cpvs={"app-misc/pro-pkg-1.0"},
+            want_kinds={"app-misc/pro-pkg-1.0": "ebuild"},
+        )
+        _run_m101_sat(
+            "M101d2-m10-buildpkg-proactive-honors-buildpkg-exclude",
+            ep101d, ["-u", "--buildpkg-exclude", "app-misc/pro-pkg", "app-misc/pro-pkg"],
+            want_cpvs=set(),
+        )
+        _write_binpkg_catalog(
+            pkg101d,
+            arch,
+            chost,
+            [{"CPV": "app-misc/pro-pkg-1.0", "REPO": "safety", "KEYWORDS": arch}],
+        )
+        _run_m101_sat(
+            "M101d3-m10-buildpkg-proactive-skips-when-binpkg-exists",
+            ep101d, ["-u", "app-misc/pro-pkg"],
+            want_cpvs=set(),
         )
     finally:
         srv.shutdown()

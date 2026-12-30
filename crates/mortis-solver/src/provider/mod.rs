@@ -73,8 +73,6 @@ pub(crate) struct CandidateMeta {
     pub(crate) repo: String,
     /// Fixed effective USE flags (`enabled`, `iuse`, `iuse_effective`, `forced`, `masked`).
     pub(crate) eff_use: EffectiveUse,
-    /// Explicit `IUSE` normalized against current profile `IUSE_EFFECTIVE` (for `-N`/`-U`).
-    pub(crate) norm_iuse: BTreeSet<String>,
     /// Exclusion reason, if rejected upfront (`Candidates::excluded`).
     pub(crate) excluded: Option<ExclusionTag>,
     /// Deferred `REQUIRED_USE` failure (checked post-selection per Portage
@@ -180,9 +178,6 @@ pub(super) struct ProviderState {
     pub(super) new_slot_pinned_cache: HashMap<(Cpn, String, String), bool>,
     /// `/etc/portage/patches` digests for `--binpkg-respect-user-patches`
     /// (`None` when binpkgs are off or `--binpkg-respect-user-patches=n`).
-    // Read by the `binpkg_meta.rs` H7 check (w2-solver-binpkg); drop this
-    // `allow` when that hook lands at Wave 2 integration.
-    #[allow(dead_code)]
     pub(super) user_patches: Option<UserPatchCache>,
     /// Lazily computed finite `--deep=<N>` BFS depths of `(Cpn, Slot)` keys
     /// (only populated when `request.deep_limit` is set).

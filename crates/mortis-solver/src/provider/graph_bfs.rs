@@ -535,7 +535,6 @@ impl PortageProvider<'_> {
         let vdb_opt = self
             .canonical_vdb_idx_for_slot(cpn, slot)
             .map(|vi| (vi, self.cached_vdb_meta(vi)));
-        let installed_repo = vdb_opt.as_ref().map(|(_, m)| m.repo.as_str());
 
         let slot_key = (cpn.clone(), slot.to_owned());
         let is_root = self.root_target_slots.contains(&slot_key);
@@ -563,7 +562,7 @@ impl PortageProvider<'_> {
                         meta: Rc::clone(vdb_meta),
                     });
                 }
-                let best_repl = self.best_visible_bfs_replacement(cpn, slot, installed_repo);
+                let best_repl = self.best_visible_bfs_replacement(cpn, slot);
                 if !force_rebuild && !masked_downgrade {
                     let upgrade = best_repl.as_ref().is_some_and(|r| {
                         (self.request.update && r.meta().cpv.version > vdb_meta.cpv.version)
@@ -585,15 +584,10 @@ impl PortageProvider<'_> {
             }
         }
 
-        self.best_visible_bfs_replacement(cpn, slot, installed_repo)
+        self.best_visible_bfs_replacement(cpn, slot)
     }
 
-    fn best_visible_bfs_replacement(
-        &self,
-        cpn: &Cpn,
-        slot: &str,
-        installed_repo: Option<&str>,
-    ) -> Option<BfsCandidate> {
+    fn best_visible_bfs_replacement(&self, cpn: &Cpn, slot: &str) -> Option<BfsCandidate> {
         let mut best: Option<BfsCandidate> = None;
         let candidates = self
             .visible_binpkg_candidates(cpn, Some(slot))
@@ -603,10 +597,10 @@ impl PortageProvider<'_> {
                     .map(|(repo_idx, meta)| BfsCandidate::Ebuild { repo_idx, meta }),
             );
         for cand in candidates {
-            if best.as_ref().is_none_or(|cur| {
-                self.cmp_replacement(cand.meta(), cur.meta(), installed_repo)
-                    .is_lt()
-            }) {
+            if best
+                .as_ref()
+                .is_none_or(|cur| self.cmp_replacement(cand.meta(), cur.meta()).is_lt())
+            {
                 best = Some(cand);
             }
         }

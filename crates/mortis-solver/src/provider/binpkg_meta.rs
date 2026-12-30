@@ -219,10 +219,12 @@ impl PortageProvider<'_> {
         if !self.ebuild_wants_binpkg(eb, &eb_meta) {
             return false;
         }
-        // Wave 2 integrator hook (M10 `--buildpkg-exclude`):
-        // if self.filters.is_buildpkg_excluded(&eb.cpv, &eb.slot, Some(eb.repo.as_str())) {
-        //     return false;
-        // }
+        if self
+            .filters
+            .is_buildpkg_excluded(&eb.cpv, &eb.slot, Some(eb.repo.as_str()))
+        {
+            return false;
+        }
         !self
             .binpkg_indices_for_cpn(&cpn)
             .iter()
@@ -346,7 +348,6 @@ impl PortageProvider<'_> {
     /// `&mut self.state.borrow_mut().user_patches` directly. When
     /// `/etc/portage/patches` is absent/empty and the binpkg has no
     /// `USER_PATCHES`, performs 0 syscalls and 0 heap allocations.
-    #[allow(dead_code)] // Wave 2 integrator hook: wired in `cached_binpkg_meta` with `ProviderState::user_patches` + `request.binpkg_respect_user_patches`.
     pub(crate) fn check_binpkg_user_patches(
         &self,
         binpkg_idx: usize,
@@ -487,16 +488,22 @@ impl PortageProvider<'_> {
             })
         {
             Some(tag)
-        // Wave 2 integrator hook (H7): uncomment once `ProviderState::user_patches`
-        // and `ResolveRequest::binpkg_respect_user_patches` land from `w2-cli-opts`:
-        // } else if let Some(tag) = self.check_binpkg_user_patches(
-        //     binpkg_idx,
-        //     &eff_cpv,
-        //     &eff_slot.slot,
-        //     &mut self.state.borrow_mut().user_patches,
-        //     self.request.binpkg_respect_user_patches.unwrap_or(true),
-        // ) {
-        //     Some(tag)
+        } else if let Some(tag) = self
+            .state
+            .borrow_mut()
+            .user_patches
+            .as_mut()
+            .and_then(|cache| {
+                self.check_binpkg_user_patches(
+                    binpkg_idx,
+                    &eff_cpv,
+                    &eff_slot.slot,
+                    cache,
+                    self.request.binpkg_respect_user_patches.unwrap_or(true),
+                )
+            })
+        {
+            Some(tag)
         } else if let Some(chost) = pkg
             .chost
             .as_deref()
@@ -587,7 +594,6 @@ impl PortageProvider<'_> {
                 forced: desired.forced,
                 masked: desired.masked,
             },
-            norm_iuse: BTreeSet::new(),
             excluded,
             required_use_failure: None,
             is_vdb: false,

@@ -82,7 +82,6 @@ impl PortageProvider<'_> {
     fn best_parent_replacement(&self, parent_meta: &CandidateMeta) -> Option<ReplacementParent> {
         let parent_cpn = parent_meta.cpv.cpn();
         let parent_slot = parent_meta.slot.slot.as_str();
-        let installed_repo = Some(parent_meta.repo.as_str());
         let mut best: Option<ReplacementParent> = None;
 
         for (ri, m) in self.visible_repo_candidates(&parent_cpn, Some(parent_slot)) {
@@ -91,7 +90,7 @@ impl PortageProvider<'_> {
             }
             if best
                 .as_ref()
-                .is_none_or(|cur| self.cmp_replacement(&m, cur.meta(), installed_repo).is_lt())
+                .is_none_or(|cur| self.cmp_replacement(&m, cur.meta()).is_lt())
             {
                 best = Some(ReplacementParent::Ebuild(ri, m));
             }
@@ -102,7 +101,7 @@ impl PortageProvider<'_> {
             }
             if best
                 .as_ref()
-                .is_none_or(|cur| self.cmp_replacement(&m, cur.meta(), installed_repo).is_lt())
+                .is_none_or(|cur| self.cmp_replacement(&m, cur.meta()).is_lt())
             {
                 best = Some(ReplacementParent::Binpkg(bi, m));
             }
@@ -124,7 +123,7 @@ impl PortageProvider<'_> {
             if m.cpv.version > *min_exclusive_ver
                 && best
                     .as_ref()
-                    .is_none_or(|cur| self.cmp_replacement(&m, cur, None).is_lt())
+                    .is_none_or(|cur| self.cmp_replacement(&m, cur).is_lt())
             {
                 best = Some(m);
             }

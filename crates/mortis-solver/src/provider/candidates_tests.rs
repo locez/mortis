@@ -445,6 +445,20 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
     );
     assert!(plan_n.actions.is_empty(), "{:?}", plan_n.actions);
 
+    // 1b. `--buildpkg-exclude` suppresses proactive rebuilds for matching atoms.
+    let plan_excl = Engine::resolve_loaded(
+        &data_none,
+        &ResolveRequest {
+            buildpkg_exclude: vec!["app-misc/foo".into()],
+            ..req_u.clone()
+        },
+    );
+    assert!(
+        plan_excl.actions.is_empty(),
+        "expected --buildpkg-exclude to skip proactive rebuild, got: {:?}",
+        plan_excl.actions
+    );
+
     // 2. Matching local binpkg -> no rebuild (even with `--usepkg-exclude`).
     let bin_ok = make_binpkg("app-misc/foo-1.0", 1, 200, "ssl", &["amd64", "ssl"]);
     let data_ok = SolverData {
@@ -554,4 +568,41 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
             .len(),
         1
     );
+}
+
+#[test]
+fn rebuilt_binaries_timestamp_gates_replacement() {
+    let mut vdb = make_vdb("app-misc/foo-1.0", "gentoo");
+    vdb.build_time = 200;
+
+    let run = |bin_bt: u64, ts: Option<u64>| {
+        let bin = make_binpkg("app-misc/foo-1.0", 1, bin_bt, "", &["amd64"]);
+        let data = SolverData {
+            config: base_config(),
+            vdb: VdbIndex::from_packages(vec![vdb.clone()]),
+            repos: RepoIndex::from_packages(vec![make_repo("app-misc/foo-1.0", "gentoo")]),
+            binpkgs: BinpkgIndex::from_packages(vec![bin]),
+        };
+        let req = ResolveRequest {
+            targets: vec!["app-misc/foo".into()],
+            update: true,
+            deep: true,
+            usepkg: true,
+            usepkgonly: true,
+            rebuilt_binaries: Some(true),
+            rebuilt_binaries_timestamp: ts,
+            ..Default::default()
+        };
+        Engine::resolve_loaded(&data, &req).actions
+    };
+
+    // Unset timestamp: any non-zero `bt != vdb_bt` (even older 150) triggers replacement.
+    assert_eq!(run(150, None).len(), 1);
+    assert!(run(200, None).is_empty());
+
+    // Set timestamp: requires `bt > vdb_bt && bt >= ts`.
+    assert!(run(150, Some(100)).is_empty());
+    assert!(run(250, Some(260)).is_empty());
+    assert_eq!(run(260, Some(260)).len(), 1);
+    assert_eq!(run(300, Some(260)).len(), 1);
 }

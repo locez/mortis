@@ -168,7 +168,7 @@ impl FlagTokenScanner {
             return ScannedToken::DoubleDash;
         }
         if tok.starts_with('-') {
-            if matches!(tok, "-j" | "--jobs") {
+            if matches!(tok, "-j" | "--jobs" | "-D" | "--deep") {
                 self.pending = PendingValue::Digits;
             } else if tok == "--autounmask-continue" {
                 self.pending = PendingValue::AutounmaskContinue;
@@ -256,6 +256,10 @@ fn takes_optional_yes_no(tok: &str) -> bool {
             | "--changed-deps"
             | "--complete-graph"
             | "--selective"
+            | "--select"
+            | "--rebuild-if-new-slot"
+            | "--binpkg-respect-user-patches"
+            | "--ignore-built-slot-operator-deps"
     )
 }
 
@@ -272,11 +276,14 @@ fn takes_separate_value(tok: &str) -> bool {
             | "--usepkg-include"
             | "--getbinpkg-exclude"
             | "--getbinpkg-include"
+            | "--buildpkg-exclude"
             | "--dynamic-deps"
             | "--merge"
             | "--color"
             | "--with-bdeps"
+            | "--with-bdeps-auto"
             | "--binpkg-respect-use"
+            | "--rebuilt-binaries-timestamp"
             | "--fetch-jobs"
             | "--per-host"
             | "--backtrack"

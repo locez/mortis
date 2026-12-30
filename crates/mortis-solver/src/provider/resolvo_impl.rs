@@ -229,7 +229,6 @@ impl DependencyProvider for PortageProvider<'_> {
                         })
                     })
                 });
-                let installed_repo = vdb_meta_opt.map(|m| m.repo.as_str());
                 let highest_visible_ebuild_ver = if !self.request.usepkgonly
                     && vdb_meta_opt.is_some_and(|vm| vm.rebuilt_binpkg_preferred)
                 {
@@ -280,15 +279,14 @@ impl DependencyProvider for PortageProvider<'_> {
                             || (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
                             || (vm.rebuilt_binpkg_preferred
                                 && m.is_binpkg
-                                && m.build_time != 0
-                                && m.build_time != vm.build_time
+                                && self.binpkg_matches_rebuilt_time(m.build_time, vm.build_time)
                                 && highest_visible_ebuild_ver
                                     .is_none_or(|ev| m.cpv.version >= *ev));
                         if beats_vdb { 0 } else { 2 }
                     };
                     bucket(*a, ma)
                         .cmp(&bucket(*b, mb))
-                        .then_with(|| self.cmp_replacement(ma, mb, installed_repo))
+                        .then_with(|| self.cmp_replacement(ma, mb))
                 });
             }
         }

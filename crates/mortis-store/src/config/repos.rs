@@ -11,21 +11,7 @@ use crate::packages::is_valid_binrepo_filter_atom;
 use super::parse::{merge_ini, parse_kv_file, read_lossy, split_quoted_tokens, walk_config_files};
 use super::paths::resolve_global_config_with_prefix;
 use super::profile::stack_incremental;
-use super::{BinrepoConfig, LoadOptions, RepoConfig, join_under, resolve_global_config};
-
-fn resolve_global_repo_config(
-    config_root: &Path,
-    rel: &str,
-    host_fallback: &Path,
-    override_eprefix: Option<&str>,
-) -> Option<PathBuf> {
-    match override_eprefix {
-        Some(_) => {
-            resolve_global_config_with_prefix(config_root, rel, host_fallback, override_eprefix)
-        }
-        None => resolve_global_config(config_root, rel, host_fallback),
-    }
-}
+use super::{BinrepoConfig, LoadOptions, RepoConfig, join_under};
 
 fn cancel_overlapping_filters(
     kind: &str,
@@ -128,7 +114,7 @@ pub(super) fn load_repos_conf(
         let global = if local_global.exists() {
             Some(local_global)
         } else if !user_defines_main {
-            resolve_global_repo_config(
+            resolve_global_config_with_prefix(
                 &opts.config_root,
                 "usr/share/portage/config/repos.conf",
                 host_fallback,
@@ -659,7 +645,7 @@ pub(super) fn load_binrepos_conf(
         .env_overrides
         .get("PORTAGE_OVERRIDE_EPREFIX")
         .map(String::as_str);
-    let global = resolve_global_repo_config(
+    let global = resolve_global_config_with_prefix(
         &opts.config_root,
         "usr/share/portage/config/binrepos.conf",
         host_fallback,
