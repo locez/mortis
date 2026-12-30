@@ -11,14 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mortis_plan::{ResolveRequest, ResolveStatus};
 use mortis_store::cache::load_repos;
 use mortis_store::config::{
-    ConfiguredSet, PortageConfig, RepoConfig, RepoUpdates, SetPluginExpander,
+    ConfiguredSet, PortageConfig, RepoConfig, RepoUpdates, SetExpandContext, SetPluginExpander,
+    StaticSetMeta,
 };
 use mortis_store::digest::HashAlgo;
 use mortis_store::vdb::{VdbIndex, load_vdb};
 
 use crate::{Engine, SolverData};
 
-use super::{ExpandedSet, SetExpansionCache, expand_set};
+use super::{ExpandedSet, SetExpansionCache, expand_set, known_set_names};
 
 struct TempDir(PathBuf);
 
@@ -51,10 +52,21 @@ impl Drop for TempDir {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordedContextCall {
+    config_root: PathBuf,
+    root: PathBuf,
+    eprefix: String,
+    env_overrides: BTreeMap<String, String>,
+    getbinpkgs: bool,
+    set_name: String,
+}
+
 #[derive(Debug, Default)]
 struct RecordingExpander {
-    calls: Mutex<Vec<(PathBuf, PathBuf, String, String)>>,
+    calls: Mutex<Vec<RecordedContextCall>>,
     result: Vec<String>,
+    error: Option<String>,
 }
 
 impl RecordingExpander {
@@ -62,10 +74,19 @@ impl RecordingExpander {
         Self {
             calls: Mutex::new(Vec::new()),
             result: atoms.iter().map(|s| (*s).to_owned()).collect(),
+            error: None,
         }
     }
 
-    fn calls(&self) -> Vec<(PathBuf, PathBuf, String, String)> {
+    fn with_error(msg: &str) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Vec::new(),
+            error: Some(msg.to_owned()),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedContextCall> {
         self.calls.lock().unwrap().clone()
     }
 }
@@ -77,22 +98,35 @@ impl SetPluginExpander for RecordingExpander {
         _root: &Path,
         _set_name: &str,
     ) -> Result<Vec<String>, String> {
-        panic!("expected expand_set_in_prefix to be called instead of expand_set");
+        panic!("expected expand_set_with_context to be called instead of expand_set");
     }
 
     fn expand_set_in_prefix(
         &self,
-        config_root: &Path,
-        root: &Path,
-        eprefix: &str,
+        _config_root: &Path,
+        _root: &Path,
+        _eprefix: &str,
+        _set_name: &str,
+    ) -> Result<Vec<String>, String> {
+        panic!("expected expand_set_with_context to be called instead of expand_set_in_prefix");
+    }
+
+    fn expand_set_with_context(
+        &self,
+        ctx: &SetExpandContext<'_>,
         set_name: &str,
     ) -> Result<Vec<String>, String> {
-        self.calls.lock().unwrap().push((
-            config_root.to_path_buf(),
-            root.to_path_buf(),
-            eprefix.to_owned(),
-            set_name.to_owned(),
-        ));
+        self.calls.lock().unwrap().push(RecordedContextCall {
+            config_root: ctx.config_root.to_path_buf(),
+            root: ctx.root.to_path_buf(),
+            eprefix: ctx.eprefix.to_owned(),
+            env_overrides: ctx.env_overrides.clone(),
+            getbinpkgs: ctx.getbinpkgs,
+            set_name: set_name.to_owned(),
+        });
+        if let Some(err) = &self.error {
+            return Err(err.clone());
+        }
         Ok(self.result.clone())
     }
 }
@@ -369,13 +403,16 @@ fn static_file_set_greedy_expands_matching_vdb_slots_and_preserves_atom() {
 }
 
 #[test]
-fn plugin_set_expansion_propagates_eprefix_to_expand_set_in_prefix() {
+fn plugin_set_expansion_propagates_full_context_to_expand_set_with_context() {
     let mut cfg = PortageConfig {
         config_root: PathBuf::from("/mnt/cfg"),
         root: PathBuf::from("/mnt/root"),
         eprefix: "/opt/gentoo".into(),
         ..Default::default()
     };
+    cfg.env_overrides
+        .insert("PKGDIR".into(), "/var/cache/custom-binpkgs".into());
+    cfg.features.insert("getbinpkg".into());
     cfg.sets.configured_sets.insert(
         "security".into(),
         ConfiguredSet {
@@ -390,12 +427,17 @@ fn plugin_set_expansion_propagates_eprefix_to_expand_set_in_prefix() {
     assert_eq!(atoms, ["app-misc/vuln:0"]);
     assert_eq!(
         exp.calls(),
-        [(
-            PathBuf::from("/mnt/cfg"),
-            PathBuf::from("/mnt/root"),
-            "/opt/gentoo".to_owned(),
-            "security".to_owned(),
-        )]
+        [RecordedContextCall {
+            config_root: PathBuf::from("/mnt/cfg"),
+            root: PathBuf::from("/mnt/root"),
+            eprefix: "/opt/gentoo".to_owned(),
+            env_overrides: BTreeMap::from([(
+                "PKGDIR".to_owned(),
+                "/var/cache/custom-binpkgs".to_owned(),
+            )]),
+            getbinpkgs: true,
+            set_name: "security".to_owned(),
+        }]
     );
 }
 
@@ -542,4 +584,229 @@ fn greedy_static_set_honors_moves_and_end_to_end_multi_slot_solve() {
             .any(|h| h.contains("--deselect @ghost-set")),
         "{conflict:?}"
     );
+}
+
+#[test]
+fn custom_userset_honors_custom_set_meta_greedy_without_plugin() {
+    let tmp = TempDir::new("userset-greedy");
+    write_vdb_pkg(&tmp, "dev-lang/python-3.12.1", "3.12", "gentoo", &[], &[]);
+    write_vdb_pkg(&tmp, "dev-lang/python-3.13.2", "3.13", "gentoo", &[], &[]);
+    let vdb = load_vdb(&tmp.0).unwrap();
+
+    let mut cfg = PortageConfig {
+        root: tmp.0.clone(),
+        ..Default::default()
+    };
+    cfg.sets
+        .custom
+        .insert("py-tools".into(), vec!["dev-lang/python".into()]);
+    cfg.sets.custom_set_meta.insert(
+        "py-tools".into(),
+        StaticSetMeta {
+            path: tmp.0.join("etc/portage/sets/py-tools"),
+            greedy: true,
+            world_candidate: true,
+            creator: "usersets".into(),
+        },
+    );
+
+    let exp = RecordingExpander::default();
+    let atoms = expand_atoms(&cfg, &vdb, &exp, "py-tools", false).unwrap();
+    assert_eq!(
+        atoms,
+        [
+            "dev-lang/python:3.12",
+            "dev-lang/python:3.13",
+            "dev-lang/python",
+        ]
+    );
+    assert!(exp.calls().is_empty());
+}
+
+#[test]
+fn config_file_set_single_and_multiset_expand_natively_matching_keylist_loader() {
+    let tmp = TempDir::new("config-file-set");
+    tmp.write(
+        "etc/portage/package.use/01-main",
+        concat!(
+            "# comment line\n",
+            "app-misc/foo bar baz\n",
+            ">=dev-libs/bar-1.0:2 ssl\n",
+            "*/* CPU_FLAGS_X86: avx2\n",
+            "app-misc/repo-qualified::gentoo foo\n",
+            "!app-misc/blocked foo\n",
+            "@other-set foo\n",
+        ),
+    );
+    // Dotfiles, backup `*~` files, and `CVS/` dirs must be skipped.
+    tmp.write("etc/portage/package.use/.hidden", "app-misc/hidden foo\n");
+    tmp.write("etc/portage/package.use/old~", "app-misc/backup foo\n");
+    tmp.write("etc/portage/package.use/CVS/entries", "app-misc/cvs foo\n");
+    tmp.write(
+        "etc/portage/package.mask",
+        "app-misc/masked-pkg\n-app-misc/unmasked-line\n",
+    );
+    let single_file = tmp.write("custom/single.use", "dev-libs/single-pkg debug\n");
+
+    let mut cfg = PortageConfig {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    };
+    cfg.sets.configured_sets.insert(
+        "single-cfg".into(),
+        static_set(
+            "portage.sets.files.ConfigFileSet",
+            &[("filename", &single_file.to_string_lossy())],
+        ),
+    );
+    cfg.sets.multiset_configs.insert(
+        "cfg-multi".into(),
+        static_set("portage.sets.files.ConfigFileSet", &[]),
+    );
+
+    let vdb = VdbIndex::default();
+    let exp = RecordingExpander::default();
+
+    assert_eq!(
+        expand_atoms(&cfg, &vdb, &exp, "single-cfg", false).unwrap(),
+        ["dev-libs/single-pkg"]
+    );
+    assert_eq!(
+        expand_atoms(&cfg, &vdb, &exp, "sets/package_use", false).unwrap(),
+        ["app-misc/foo", ">=dev-libs/bar-1.0:2"]
+    );
+    assert_eq!(
+        expand_atoms(&cfg, &vdb, &exp, "sets/package_mask", false).unwrap(),
+        ["app-misc/masked-pkg"]
+    );
+    // Missing package.keywords file expands cleanly to empty.
+    assert!(
+        expand_atoms(&cfg, &vdb, &exp, "sets/package_keywords", false)
+            .unwrap()
+            .is_empty()
+    );
+    let known = known_set_names(&cfg);
+    for expected in [
+        "sets/package_use",
+        "sets/package_mask",
+        "sets/package_unmask",
+        "sets/package_keywords",
+    ] {
+        assert!(known.contains(expected), "missing {expected} in {known:?}");
+    }
+    assert!(exp.calls().is_empty());
+}
+
+#[test]
+fn category_set_vartree_native_and_porttree_plugin_fallback_with_known_names() {
+    let tmp = TempDir::new("category-set");
+    let repo_dir = tmp.0.join("repos/gentoo");
+    tmp.write(
+        "repos/gentoo/profiles/categories",
+        "app-misc\ndev-libs\nsys-apps\n",
+    );
+    write_vdb_pkg(&tmp, "app-misc/beta-1.0", "0", "gentoo", &[], &[]);
+    write_vdb_pkg(&tmp, "app-misc/alpha-2.0", "2", "gentoo", &[], &[]);
+    write_vdb_pkg(&tmp, "dev-libs/other-1.0", "0", "gentoo", &[], &[]);
+    let vdb = load_vdb(&tmp.0).unwrap();
+
+    let mut cfg = PortageConfig {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        repos: vec![RepoConfig {
+            name: "gentoo".into(),
+            location: repo_dir,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cfg.sets.multiset_configs.insert(
+        "installed-cats".into(),
+        static_set(
+            "portage.sets.dbapi.CategorySet",
+            &[
+                ("repository", "vartree"),
+                ("name_pattern", "installed/$category"),
+            ],
+        ),
+    );
+    cfg.sets.multiset_configs.insert(
+        "port-cats".into(),
+        static_set(
+            "portage.sets.dbapi.CategorySet",
+            &[("categories", "sys-apps")],
+        ),
+    );
+    cfg.sets.configured_sets.insert(
+        "bad-cat".into(),
+        static_set(
+            "portage.sets.dbapi.CategorySet",
+            &[("category", "no-such-cat"), ("repository", "vartree")],
+        ),
+    );
+
+    let known = known_set_names(&cfg);
+    assert!(known.contains("installed/app-misc"));
+    assert!(known.contains("installed/dev-libs"));
+    assert!(known.contains("sys-apps/*"));
+    assert!(!known.contains("app-misc/*"));
+
+    // `repository = vartree` runs natively in pure Rust with zero plugin spawns.
+    let exp_v = RecordingExpander::default();
+    assert_eq!(
+        expand_atoms(&cfg, &vdb, &exp_v, "installed/app-misc", false).unwrap(),
+        ["app-misc/alpha", "app-misc/beta"]
+    );
+    assert!(exp_v.calls().is_empty());
+
+    // Invalid category fails cleanly without calling plugin.
+    let bad = expand_atoms(&cfg, &vdb, &exp_v, "bad-cat", false).unwrap_err();
+    assert!(bad.summary.contains("no-such-cat"), "{bad:?}");
+    assert!(exp_v.calls().is_empty());
+
+    // `repository = porttree` delegates lazily to SetPluginExpander.
+    let exp_p = RecordingExpander::with_atoms(&["sys-apps/coreutils"]);
+    assert_eq!(
+        expand_atoms(&cfg, &vdb, &exp_p, "sys-apps/*", false).unwrap(),
+        ["sys-apps/coreutils"]
+    );
+    assert_eq!(exp_p.calls().len(), 1);
+    assert_eq!(exp_p.calls()[0].set_name, "sys-apps/*");
+}
+
+#[test]
+fn third_party_multiset_plugin_fallback_and_not_found_fallthrough() {
+    let mut cfg = PortageConfig::default();
+    cfg.sets.multiset_configs.insert(
+        "custom-multi".into(),
+        static_set(
+            "thirdparty.sets.DynamicMultiSet",
+            &[("name_pattern", "ext-$name")],
+        ),
+    );
+    let vdb = VdbIndex::default();
+
+    // Matching `name_pattern` delegates to plugin expander.
+    let exp_ok = RecordingExpander::with_atoms(&["app-misc/from-plugin"]);
+    assert_eq!(
+        expand_atoms(&cfg, &vdb, &exp_ok, "ext-alpha", false).unwrap(),
+        ["app-misc/from-plugin"]
+    );
+    assert_eq!(exp_ok.calls().len(), 1);
+
+    // Non-matching set name fails immediately as unknown with ZERO plugin calls.
+    let exp_unused = RecordingExpander::with_atoms(&["app-misc/should-not-run"]);
+    let err = expand_atoms(&cfg, &vdb, &exp_unused, "unrelated-typo", false).unwrap_err();
+    assert!(
+        err.summary
+            .contains("unknown package set '@unrelated-typo'")
+    );
+    assert!(exp_unused.calls().is_empty());
+
+    // Plugin `PackageSetNotFound` falls through cleanly to unknown package set.
+    let exp_not_found = RecordingExpander::with_error("PackageSetNotFound: ext-missing");
+    let nf = expand_atoms(&cfg, &vdb, &exp_not_found, "ext-missing", false).unwrap_err();
+    assert!(nf.summary.contains("unknown package set '@ext-missing'"));
+    assert_eq!(exp_not_found.calls().len(), 1);
 }

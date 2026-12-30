@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mortis_kernel::{Effect, EffectKey, EffectPlan};
 use mortis_plan::{
@@ -20,7 +20,7 @@ use mortis_pms::{Cpn, Cpv, DepExpr, SrcUriEntry, SrcUriRestrict};
 use mortis_store::cache::RepoPkg;
 use mortis_store::config::{BinrepoConfig, PortageConfig};
 use mortis_store::manifest::parse_manifest;
-use mortis_store::packages::{BinpkgEntry, validate_remote_packages_uri};
+use mortis_store::packages::{BinpkgEntry, parse_local_binhost_path, validate_remote_packages_uri};
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 
 use crate::dag::OrderedPlan;
@@ -573,11 +573,27 @@ fn build_remote_binpkg(config: &PortageConfig, pkg: &BinpkgEntry) -> Result<Binp
             PlanError::Source(format!("invalid remote binpkg URI for {}: {e}", pkg.cpv))
         })?;
     let rel_str = pkg.path.to_string_lossy();
-    let remote_uri = format!(
-        "{}/{}",
-        validated_base_uri.trim_end_matches('/'),
-        rel_str.trim_start_matches('/')
-    );
+    let remote_uri = if let Some(local_base) = parse_local_binhost_path(&validated_base_uri) {
+        if pkg.path.as_os_str().is_empty()
+            || !pkg
+                .path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(PlanError::Source(format!(
+                "invalid local binpkg relative path for {}: {}",
+                pkg.cpv,
+                pkg.path.display()
+            )));
+        }
+        format!("file://{}", local_base.join(&pkg.path).display())
+    } else {
+        format!(
+            "{}/{}",
+            validated_base_uri.trim_end_matches('/'),
+            rel_str.trim_start_matches('/')
+        )
+    };
 
     let (dest_path, base_dir) = if let Some(loc) = binrepo.and_then(|b| b.location.as_ref()) {
         // binrepos.conf `location`: relative `<PATH>` under explicit `base_dir`.
@@ -701,5 +717,108 @@ fn resolve_signature_policy(
             Some(false) => SignaturePolicy::Ignore,
             None => SignaturePolicy::IfPresent,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_binpkg(binhost: &str, base_uri: &str, path: &str) -> BinpkgEntry {
+        BinpkgEntry {
+            cpv: "app-misc/demo-1.0".parse().unwrap(),
+            cpn: "app-misc/demo".parse().unwrap(),
+            slot: "0".parse().unwrap(),
+            build_id: Some(1),
+            build_time: 1_700_000_000,
+            mtime: Some(1_700_000_000),
+            size: Some(42),
+            digests: Digests::new(),
+            path: PathBuf::from(path),
+            base_uri: Some(base_uri.into()),
+            cross_origin_uri: false,
+            binhost: Some(binhost.into()),
+            is_remote: true,
+            verify_signature: None,
+            chost: None,
+            repo: "gentoo".into(),
+            eapi: "8".into(),
+            keywords: Vec::new(),
+            iuse: Vec::new(),
+            iuse_effective: None,
+            use_enabled: BTreeSet::new(),
+            rdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            depend: String::new(),
+            bdepend: String::new(),
+            license: "MIT".into(),
+            restrict: String::new(),
+            properties: String::new(),
+            defined_phases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_file_and_bare_path_binhosts_normalize_to_file_uri_and_reject_traversal() {
+        let mut cfg = PortageConfig {
+            pkgdir: PathBuf::from("/var/cache/binpkgs"),
+            ..Default::default()
+        };
+        cfg.binrepos.push(BinrepoConfig {
+            name: "local-uri".into(),
+            sync_uri: "file:///srv/binhost".into(),
+            ..Default::default()
+        });
+        cfg.binrepos.push(BinrepoConfig {
+            name: "local-bare".into(),
+            sync_uri: "/mnt/shared-binhost".into(),
+            ..Default::default()
+        });
+        cfg.binrepos.push(BinrepoConfig {
+            name: "https-repo".into(),
+            sync_uri: "https://binhost.example/pkgs".into(),
+            ..Default::default()
+        });
+
+        let p_file = sample_binpkg(
+            "local-uri",
+            "file:///srv/binhost",
+            "app-misc/demo/demo-1.0-1.gpkg.tar",
+        );
+        let b_file = build_remote_binpkg(&cfg, &p_file).unwrap();
+        assert_eq!(
+            b_file.uris,
+            ["file:///srv/binhost/app-misc/demo/demo-1.0-1.gpkg.tar"]
+        );
+        assert!(!b_file.cross_origin);
+
+        let p_bare = sample_binpkg(
+            "local-bare",
+            "/mnt/shared-binhost",
+            "app-misc/demo/demo-1.0-1.gpkg.tar",
+        );
+        let b_bare = build_remote_binpkg(&cfg, &p_bare).unwrap();
+        assert_eq!(
+            b_bare.uris,
+            ["file:///mnt/shared-binhost/app-misc/demo/demo-1.0-1.gpkg.tar"]
+        );
+        assert!(!b_bare.cross_origin);
+
+        // Traversal in local binpkg relative PATH fails closed.
+        let p_trav = sample_binpkg("local-uri", "file:///srv/binhost", "../../etc/passwd");
+        let err = build_remote_binpkg(&cfg, &p_trav).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid local binpkg relative path")
+        );
+
+        // SEC-7: HTTP(S) binhost index cannot redirect to file://.
+        let p_sec7 = sample_binpkg(
+            "https-repo",
+            "file:///etc",
+            "app-misc/demo/demo-1.0-1.gpkg.tar",
+        );
+        assert!(build_remote_binpkg(&cfg, &p_sec7).is_err());
     }
 }

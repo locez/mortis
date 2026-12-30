@@ -497,3 +497,116 @@ fn use_order_globals_and_repo_make_defaults_non_use_vars() {
     assert!(!eval_override.eval_use(&rm).enabled.contains("test"));
     assert!(eval_override.eval_use(&rm).enabled.contains("my_exp_foo"));
 }
+
+#[test]
+fn repo_profile_eapi_atom_validation_ignores_higher_eapi_atoms() {
+    let mut cfg = base_cfg();
+    cfg.repos.push(RepoConfig {
+        name: "eapi4".into(),
+        priority: 10,
+        ..Default::default()
+    });
+    cfg.repos.push(RepoConfig {
+        name: "eapi5".into(),
+        priority: 20,
+        ..Default::default()
+    });
+
+    // EAPI 0 repo: `:slot` and `[use]` in `profiles/package.mask` and
+    // `profiles/package.use` MUST be ignored, while plain atoms still apply.
+    cfg.repo_rules.push(RepoProfileRules {
+        repo: "gentoo".into(),
+        eapi: "0".into(),
+        package_mask: vec![
+            "dev-libs/slot-only:0".into(),
+            "dev-libs/use-only[foo]".into(),
+            "dev-libs/plain-masked".into(),
+        ],
+        package_use: vec![
+            ("dev-libs/slot-only:0".into(), vec!["u0".into()]),
+            ("dev-libs/plain-masked".into(), vec!["uplain".into()]),
+        ],
+        ..Default::default()
+    });
+
+    // EAPI 4 repo: plain `:slot` and `[use(+)]` apply; sub-slots / `:=` are ignored.
+    cfg.repo_rules.push(RepoProfileRules {
+        repo: "eapi4".into(),
+        eapi: "4".into(),
+        package_mask: vec![
+            "dev-libs/subslot-a:0/1".into(),
+            "dev-libs/slot-ok:0".into(),
+            "dev-libs/use-def[foo(+)]".into(),
+        ],
+        package_use_force: vec![
+            ("dev-libs/subslot-a:=".into(), vec!["fsub".into()]),
+            ("dev-libs/subslot-a:0".into(), vec!["fslot".into()]),
+        ],
+        ..Default::default()
+    });
+
+    // EAPI 5 repo: sub-slots and slot operators apply.
+    cfg.repo_rules.push(RepoProfileRules {
+        repo: "eapi5".into(),
+        eapi: "5".into(),
+        package_mask: vec!["dev-libs/subslot-a:0/1".into()],
+        ..Default::default()
+    });
+
+    let eval = UseEvaluator::new(&cfg);
+
+    let g_slot = TestPkg::new("dev-libs/slot-only-1.0", "0", "gentoo", "amd64", "u0");
+    assert!(
+        eval.check_mask(&g_slot.meta()).is_none(),
+        "EAPI 0 repo profiles/package.mask must ignore :slot"
+    );
+    assert!(
+        !eval.eval_use(&g_slot.meta()).enabled.contains("u0"),
+        "EAPI 0 repo profiles/package.use must ignore :slot"
+    );
+
+    let g_use = TestPkg::new("dev-libs/use-only-1.0", "0", "gentoo", "amd64", "foo");
+    assert!(
+        eval.check_mask(&g_use.meta()).is_none(),
+        "EAPI 0 repo profiles/package.mask must ignore [use]"
+    );
+
+    let g_plain = TestPkg::new(
+        "dev-libs/plain-masked-1.0",
+        "0",
+        "gentoo",
+        "amd64",
+        "uplain",
+    );
+    assert!(eval.check_mask(&g_plain.meta()).is_some());
+    assert!(eval.eval_use(&g_plain.meta()).enabled.contains("uplain"));
+
+    let e4_sub = TestPkg::new(
+        "dev-libs/subslot-a-1.0",
+        "0/1",
+        "eapi4",
+        "amd64",
+        "fsub fslot",
+    );
+    assert!(
+        eval.check_mask(&e4_sub.meta()).is_none(),
+        "EAPI 4 repo profiles/package.mask must ignore :0/1"
+    );
+    let e4_eff = eval.eval_use(&e4_sub.meta());
+    assert!(
+        !e4_eff.enabled.contains("fsub"),
+        "EAPI 4 repo profiles/package.use.force must ignore :="
+    );
+    assert!(e4_eff.enabled.contains("fslot"), "EAPI 4 allows plain :0");
+
+    let e4_slot = TestPkg::new("dev-libs/slot-ok-1.0", "0", "eapi4", "amd64", "");
+    assert!(eval.check_mask(&e4_slot.meta()).is_some());
+    let e4_def = TestPkg::new("dev-libs/use-def-1.0", "0", "eapi4", "amd64", "foo");
+    assert!(eval.check_mask(&e4_def.meta()).is_some());
+
+    let e5_sub = TestPkg::new("dev-libs/subslot-a-1.0", "0/1", "eapi5", "amd64", "");
+    assert!(
+        eval.check_mask(&e5_sub.meta()).is_some(),
+        "EAPI 5 repo profiles/package.mask allows :0/1"
+    );
+}

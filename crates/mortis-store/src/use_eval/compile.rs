@@ -94,10 +94,8 @@ fn node_verify_eapi(node: &ProfileNode) -> Option<&str> {
     (!node.user_config && !node.eapi.is_empty()).then_some(node.eapi.as_str())
 }
 
-fn repo_verify_eapi(_rr: &RepoProfileRules) -> Option<&str> {
-    // Wave 2 hook: once `RepoProfileRules.eapi` is added by `w-etc-config`,
-    // return `(!rr.eapi.is_empty()).then_some(rr.eapi.as_str())`.
-    None
+fn repo_verify_eapi(rr: &RepoProfileRules) -> Option<&str> {
+    rr.effective_eapi()
 }
 
 pub(super) fn repo_format_flags(config: &PortageConfig, rr: &RepoProfileRules) -> (bool, bool) {

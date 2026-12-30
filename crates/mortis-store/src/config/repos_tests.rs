@@ -168,3 +168,100 @@ fn config_root_gentoo_override_without_default_inherits_host_global_defaults() {
     assert_eq!(g.priority, -1000);
     assert_eq!(g.sync_type.as_deref(), Some("rsync"));
 }
+
+#[test]
+fn global_repos_and_binrepos_check_override_eprefix_before_host() {
+    let tmp = TempDir::new("m15-override-eprefix");
+    let cfg_root = tmp.0.join("alt-cfg");
+    let prefix_root = tmp.0.join("prefix");
+    let prefix_repo = tmp.0.join("repos/prefix-gentoo");
+    let host_repo = tmp.0.join("repos/host-gentoo");
+    fs::create_dir_all(&cfg_root).unwrap();
+    fs::create_dir_all(&prefix_repo).unwrap();
+    fs::create_dir_all(&host_repo).unwrap();
+
+    tmp.write(
+        "host/repos.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = gentoo\n[gentoo]\nlocation = {}\nsync-type = rsync\n",
+            host_repo.display()
+        ),
+    );
+    tmp.write(
+        "prefix/usr/share/portage/config/repos.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = gentoo\n[gentoo]\nlocation = {}\nsync-type = git\n",
+            prefix_repo.display()
+        ),
+    );
+    tmp.write(
+        "host/binrepos.conf",
+        "[DEFAULT]\nverify-signature = true\n[hostbin]\nsync-uri = https://host.example/pkgs\n",
+    );
+    tmp.write(
+        "prefix/usr/share/portage/config/binrepos.conf",
+        "[DEFAULT]\nverify-signature = false\n[prefixbin]\nsync-uri = https://prefix.example/pkgs\n",
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PORTAGE_OVERRIDE_EPREFIX".to_owned(),
+        prefix_root.to_string_lossy().into_owned(),
+    );
+    let opts = LoadOptions {
+        config_root: cfg_root.clone(),
+        root: tmp.0.clone(),
+        env_overrides: env,
+        ..Default::default()
+    };
+    let mut warnings = Vec::new();
+
+    let loaded = load_repos_conf(
+        &opts,
+        &cfg_root.join("etc/portage"),
+        &tmp.0.join("host/repos.conf"),
+        &prefix_root.to_string_lossy(),
+        &opts.root,
+        None,
+        false,
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(loaded.main_repo, "gentoo");
+    assert_eq!(loaded.repos.len(), 1);
+    assert_eq!(loaded.repos[0].location, prefix_repo);
+    assert_eq!(loaded.repos[0].sync_type.as_deref(), Some("git"));
+
+    let binrepos = load_binrepos_conf(
+        &opts,
+        &cfg_root.join("etc/portage"),
+        &tmp.0.join("host/binrepos.conf"),
+        &prefix_root.to_string_lossy(),
+        &opts.root,
+        &BTreeMap::new(),
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(binrepos.len(), 1);
+    assert_eq!(binrepos[0].name, "prefixbin");
+    assert_eq!(binrepos[0].verify_signature, Some(false));
+
+    // Local `<config_root>/usr/share/portage/config/*` still takes priority over
+    // `<PORTAGE_OVERRIDE_EPREFIX>/usr/share/portage/config/*`.
+    tmp.write(
+        "alt-cfg/usr/share/portage/config/binrepos.conf",
+        "[localbin]\nsync-uri = https://local.example/pkgs\n",
+    );
+    let local_binrepos = load_binrepos_conf(
+        &opts,
+        &cfg_root.join("etc/portage"),
+        &tmp.0.join("host/binrepos.conf"),
+        &prefix_root.to_string_lossy(),
+        &opts.root,
+        &BTreeMap::new(),
+        &mut warnings,
+    )
+    .unwrap();
+    assert_eq!(local_binrepos.len(), 1);
+    assert_eq!(local_binrepos[0].name, "localbin");
+}

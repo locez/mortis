@@ -19,18 +19,26 @@
 //!   plugin at most once (and zero times for native sets).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use mortis_pms::{Cpn, DepAtom};
-use mortis_store::config::{ConfiguredSet, PortageConfig, SetPluginExpander};
+use mortis_store::config::{ConfiguredSet, PortageConfig, SetExpandContext, SetPluginExpander};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg, vdb_packages_owning_in_eroot};
+
+#[path = "sets_multiset.rs"]
+mod multiset;
 
 use crate::model::GroundedAtom;
 use crate::sets_var::{eval_variable_set, vdb_slot_atom};
 use crate::target::{TargetError, format_set_did_you_mean};
 use crate::updates::ScopedUpdates;
+
+use self::multiset::{
+    MultisetMatch, canonical_set_class, collect_multiset_known_names, expand_category_set_single,
+    expand_config_file_set_single, find_third_party_multiset_class, is_plugin_set_not_found,
+    read_grab_lines, split_shell_words, try_expand_native_multiset,
+};
 
 const CORE_BUILTINS: [&str; 8] = [
     "installed",
@@ -107,8 +115,9 @@ impl<'a> SetExpansionCache<'a> {
         let Some(expander) = self.expander else {
             return Ok(Vec::new());
         };
-        let res =
-            expander.expand_set_in_prefix(&config.config_root, &config.root, &config.eprefix, name);
+        let mut ctx = SetExpandContext::from_config(config);
+        ctx.getbinpkgs = config.features.contains("getbinpkg");
+        let res = expander.expand_set_with_context(&ctx, name);
         self.plugin_results.insert(name.to_owned(), res.clone());
         res
     }
@@ -172,6 +181,7 @@ pub(crate) fn known_set_names(config: &PortageConfig) -> BTreeSet<String> {
     for s in config.sets.custom.keys() {
         names.insert(s.clone());
     }
+    collect_multiset_known_names(config, &mut names);
     names
 }
 
@@ -303,6 +313,10 @@ fn expand_set_inner(
     }
 
     if let Some(entries) = sets.custom.get(name) {
+        let greedy = sets
+            .custom_set_meta
+            .get(name)
+            .is_some_and(|meta| meta.greedy);
         return expand_raw_entries(
             config,
             updates,
@@ -312,9 +326,19 @@ fn expand_set_inner(
             visited,
             cache,
             strict,
-            false,
+            greedy,
             out,
         );
+    }
+
+    match try_expand_native_multiset(config, updates, vdb, name, out)? {
+        MultisetMatch::Expanded => return Ok(()),
+        MultisetMatch::DelegatePlugin { class } => {
+            return expand_via_plugin(
+                config, updates, vdb, name, &class, visited, cache, strict, out,
+            );
+        }
+        MultisetMatch::NoMatch => {}
     }
 
     if let Some(default_cfg) = builtin_default_configured_set(name) {
@@ -329,6 +353,27 @@ fn expand_set_inner(
             strict,
             out,
         );
+    }
+
+    if let Some(plugin_class) = find_third_party_multiset_class(config, name) {
+        match cache.expand_plugin(config, name) {
+            Ok(raw_atoms) => {
+                return expand_raw_entries(
+                    config,
+                    updates,
+                    vdb,
+                    &format!("@{name}"),
+                    raw_atoms.iter().map(String::as_str),
+                    visited,
+                    cache,
+                    strict,
+                    false,
+                    out,
+                );
+            }
+            Err(detail) if is_plugin_set_not_found(&detail) => {}
+            Err(detail) => return Err(plugin_expand_error(name, plugin_class, detail)),
+        }
     }
 
     let mut hints = Vec::new();
@@ -383,11 +428,7 @@ fn expand_configured_set(
     strict: bool,
     out: &mut ExpandedSet,
 ) -> Result<(), TargetError> {
-    let canonical_class = cfg
-        .class
-        .strip_prefix("portage.sets.")
-        .or_else(|| cfg.class.strip_prefix("portage._sets."))
-        .unwrap_or(cfg.class.as_str());
+    let canonical_class = canonical_set_class(&cfg.class);
     match canonical_class {
         "dbapi.OwnerSet" => {
             if let Some(files_raw) = cfg.fields.get("files") {
@@ -408,6 +449,16 @@ fn expand_configured_set(
                 for atom in atoms {
                     out.push_atom(atom);
                 }
+                return Ok(());
+            }
+        }
+        "dbapi.CategorySet" => {
+            if expand_category_set_single(config, updates, vdb, name, cfg, out)? {
+                return Ok(());
+            }
+        }
+        "files.ConfigFileSet" => {
+            if expand_config_file_set_single(config, updates, vdb, name, cfg, out)? {
                 return Ok(());
             }
         }
@@ -487,20 +538,26 @@ fn expand_configured_set(
 
     // On-demand external plugin fallback (e.g. `@smart-live-rebuild`,
     // `@security`, or any custom Python Portage set class).
-    let raw_atoms = cache.expand_plugin(config, name).map_err(|detail| {
-        let mut hints = Vec::new();
-        if detail.contains("ModuleNotFoundError") || detail.contains("ImportError") {
-            hints.push(format!(
-                "Ensure the Portage set plugin providing '{}' for '@{name}' is installed",
-                cfg.class
-            ));
-        }
-        TargetError {
-            summary: format!("failed to expand package set '@{name}'"),
-            explanation: detail,
-            hints,
-        }
-    })?;
+    expand_via_plugin(
+        config, updates, vdb, name, &cfg.class, visited, cache, strict, out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_via_plugin(
+    config: &PortageConfig,
+    updates: &ScopedUpdates,
+    vdb: &VdbIndex,
+    name: &str,
+    class: &str,
+    visited: &mut HashSet<String>,
+    cache: &mut SetExpansionCache<'_>,
+    strict: bool,
+    out: &mut ExpandedSet,
+) -> Result<(), TargetError> {
+    let raw_atoms = cache
+        .expand_plugin(config, name)
+        .map_err(|detail| plugin_expand_error(name, class, detail))?;
     expand_raw_entries(
         config,
         updates,
@@ -513,6 +570,20 @@ fn expand_configured_set(
         false,
         out,
     )
+}
+
+fn plugin_expand_error(name: &str, class: &str, detail: String) -> TargetError {
+    let mut hints = Vec::new();
+    if detail.contains("ModuleNotFoundError") || detail.contains("ImportError") {
+        hints.push(format!(
+            "Ensure the Portage set plugin providing '{class}' for '@{name}' is installed"
+        ));
+    }
+    TargetError {
+        summary: format!("failed to expand package set '@{name}'"),
+        explanation: detail,
+        hints,
+    }
 }
 
 fn set_error(summary: String) -> TargetError {
@@ -829,88 +900,6 @@ fn selected_package_atoms(config: &PortageConfig) -> Vec<String> {
         }
     }
     selected_only_atoms(config)
-}
-
-fn read_grab_lines(path: &Path) -> Vec<String> {
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut toks = Vec::new();
-        for tok in trimmed.split_whitespace() {
-            if tok.starts_with('#') {
-                break;
-            }
-            toks.push(tok);
-        }
-        if !toks.is_empty() {
-            out.push(toks.join(" "));
-        }
-    }
-    out
-}
-
-/// Splits a shell-quoted `sets.conf` value (`files`, `exclude-files`) mirroring
-/// Python `shlex.split`.
-fn split_shell_words(raw: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    let mut chars = raw.chars();
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if ch == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(ch);
-                }
-            }
-            Some('"') => match ch {
-                '"' => quote = None,
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    }
-                }
-                _ => cur.push(ch),
-            },
-            _ => match ch {
-                c if c.is_whitespace() => {
-                    if in_word {
-                        words.push(std::mem::take(&mut cur));
-                        in_word = false;
-                    }
-                }
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    in_word = true;
-                }
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                        in_word = true;
-                    }
-                }
-                _ => {
-                    cur.push(ch);
-                    in_word = true;
-                }
-            },
-        }
-    }
-    if in_word {
-        words.push(cur);
-    }
-    words
 }
 
 #[cfg(test)]

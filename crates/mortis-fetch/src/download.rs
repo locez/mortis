@@ -5,12 +5,14 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use mortis_plan::{Digests, ItemKind};
 use mortis_store::digest::{ChecksumFilter, DigestPolicy, MultiHasher};
+use mortis_store::packages::parse_local_binhost_path;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
@@ -19,7 +21,7 @@ use crate::chunking::{self, Chunked};
 use crate::effect::{Candidate, FetchEffect};
 use crate::engine::Shared;
 use crate::events::{Event, Meter};
-use crate::land::{ensure_contained_parent_dirs, open_temp_file, remove_if_exists};
+use crate::land::{O_NONBLOCK, ensure_contained_parent_dirs, open_temp_file, remove_if_exists};
 use crate::transport::{Body, ByteRange, Request, Response, Transport, TransportError};
 
 /// Checksum failures after which upstream URIs are tried next (`fetch.py`
@@ -152,8 +154,13 @@ async fn fetch_url<T: Transport + 'static>(
     resume: u64,
     meter: &Arc<Meter>,
 ) -> Result<std::fs::File, AttemptError> {
-    let temp = effect.temp_path();
     let safe_url = redact_url(url);
+    if effect.kind == ItemKind::Binpkg
+        && let Some(local_src) = parse_local_binhost_path(url)
+    {
+        return fetch_local_binpkg(shared, effect, &local_src, &safe_url, meter).await;
+    }
+    let temp = effect.temp_path();
     let host = shared.hosts.for_url(url);
     let mut sink = Sink::open(
         &effect.root,
@@ -386,6 +393,111 @@ async fn fetch_url<T: Transport + 'static>(
         });
         tokio::time::sleep(Duration::from_millis(250) * failures).await;
     }
+}
+
+/// Copies a local `file://` or bare-path binhost archive into the private
+/// binpkg temp file while streaming single-pass SIZE + digest verification.
+async fn fetch_local_binpkg<T: Transport + 'static>(
+    shared: &Arc<Shared<T>>,
+    effect: &FetchEffect,
+    local_src: &Path,
+    safe_url: &str,
+    meter: &Arc<Meter>,
+) -> Result<std::fs::File, AttemptError> {
+    if local_src
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AttemptError::Transfer(format!(
+            "refusing local binhost path with '..': {}",
+            local_src.display()
+        )));
+    }
+    let src_owned = local_src.to_owned();
+    let (std_src, src_len) =
+        tokio::task::spawn_blocking(move || -> io::Result<(std::fs::File, u64)> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&src_owned)?;
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "local binhost archive is not a regular file",
+                ));
+            }
+            Ok((file, meta.len()))
+        })
+        .await
+        .map_err(|e| AttemptError::Transfer(e.to_string()))?
+        .map_err(|e| {
+            AttemptError::Transfer(format!("local binhost {}: {e}", local_src.display()))
+        })?;
+
+    if let Some(want) = effect.size {
+        if src_len != want {
+            return Err(AttemptError::Checksum(format!(
+                "SIZE mismatch: expected {want}, got {src_len}"
+            )));
+        }
+    } else if src_len > MAX_UNBOUNDED_DOWNLOAD_BYTES {
+        return Err(AttemptError::Checksum(format!(
+            "local binhost file exceeds safety limit of {MAX_UNBOUNDED_DOWNLOAD_BYTES} bytes (got {src_len})"
+        )));
+    }
+
+    let temp = effect.temp_path();
+    let mut sink = Sink::open(
+        &effect.root,
+        &temp,
+        0,
+        &effect.digests,
+        &shared.checksum_filter,
+        effect.digest_policy(),
+    )
+    .await?;
+    shared.emit(&Event::Started {
+        name: &effect.name,
+        uri: safe_url,
+        total: Some(src_len),
+    });
+    meter.set_position(0, &effect.name, shared.sink());
+
+    let mut reader = File::from_std(std_src);
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = reader.read(&mut buf).await.map_err(|e| {
+            AttemptError::Transfer(format!("local binhost {}: {e}", local_src.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let next_len = sink.len.checked_add(n as u64);
+        if let Some(size) = effect.size {
+            if next_len.is_none_or(|len| len > size) {
+                return Err(AttemptError::Checksum("more data than SIZE".into()));
+            }
+        } else if next_len.is_none_or(|len| len > MAX_UNBOUNDED_DOWNLOAD_BYTES) {
+            return Err(AttemptError::Checksum(format!(
+                "download exceeds safety limit of {MAX_UNBOUNDED_DOWNLOAD_BYTES} bytes"
+            )));
+        }
+        sink.write(&buf[..n]).await?;
+        meter.add(n as u64, &effect.name, shared.sink());
+    }
+    if let Some(size) = effect.size
+        && sink.len != size
+    {
+        return Err(AttemptError::Checksum(format!(
+            "SIZE mismatch: expected {size}, got {}",
+            sink.len
+        )));
+    }
+    meter.finish(&effect.name, shared.sink());
+    sink.verify(effect.size, &effect.digests, effect.digest_policy())
+        .await?;
+    Ok(sink.into_std_file().await?)
 }
 
 /// Full file length derived from HTTP `200`/`206` headers (including any
@@ -699,6 +811,126 @@ mod tests {
                 started.elapsed() < Duration::from_millis(200),
                 "TransportError::Unsupported must not sleep for retry backoff"
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn local_binpkg_copies_verified_file_and_bare_paths_without_transport() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("mortis-dl-local-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let src_dir = dir.join("binhost/app-misc/demo");
+            let pkgdir = dir.join("pkgdir");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::create_dir_all(&pkgdir).unwrap();
+
+            let payload = b"synthetic-gpkg-archive-bytes";
+            let src_file = src_dir.join("demo-1.0-1.gpkg.tar");
+            std::fs::write(&src_file, payload).unwrap();
+
+            let mut digests = Digests::new();
+            digests.insert("SHA512".into(), HashAlgo::Sha512.hex_digest(payload));
+            let binpkg_effect = FetchEffect {
+                kind: ItemKind::Binpkg,
+                name: "app-misc/demo-1.0".into(),
+                root: pkgdir.clone(),
+                dest: pkgdir.join("app-misc/demo/demo-1.0-1.gpkg.tar"),
+                candidates: Vec::new(),
+                size: Some(payload.len() as u64),
+                digests: digests.clone(),
+                fetch_restricted: false,
+                signature: SignaturePolicy::Ignore,
+                mtime: None,
+                cross_origin: false,
+                owners: Vec::new(),
+            };
+
+            let transport = Arc::new(DummyTransport(AtomicUsize::new(0)));
+            let shared = Arc::new(Shared::for_test(
+                Arc::clone(&transport),
+                EngineOptions::default(),
+            ));
+            let meter = Arc::new(Meter::default());
+
+            // Both `file:///...` and bare `/...` copy directly with 0 transport calls.
+            for uri in [
+                format!("file://{}", src_file.display()),
+                src_file.to_string_lossy().into_owned(),
+            ] {
+                let file = fetch_url(&shared, &binpkg_effect, &uri, 0, &meter)
+                    .await
+                    .unwrap_or_else(|e| panic!("expected local copy ok for {uri}: {e:?}"));
+                drop(file);
+                assert_eq!(
+                    std::fs::read(binpkg_effect.temp_path()).unwrap(),
+                    payload,
+                    "copied bytes mismatch for {uri}"
+                );
+                let _ = std::fs::remove_file(binpkg_effect.temp_path());
+            }
+            assert_eq!(
+                transport.0.load(Ordering::SeqCst),
+                0,
+                "local binpkg copy must never call HTTP transport"
+            );
+
+            // Corrupt digest fails with AttemptError::Checksum.
+            let mut bad_effect = binpkg_effect.clone();
+            bad_effect
+                .digests
+                .insert("SHA512".into(), HashAlgo::Sha512.hex_digest(b"different"));
+            let file_uri = format!("file://{}", src_file.display());
+            let err = fetch_url(&shared, &bad_effect, &file_uri, 0, &meter)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AttemptError::Checksum(_)),
+                "expected Checksum error, got {err:?}"
+            );
+
+            // Size mismatch fails with AttemptError::Checksum.
+            let mut wrong_size = binpkg_effect.clone();
+            wrong_size.size = Some((payload.len() as u64) + 1);
+            let err = fetch_url(&shared, &wrong_size, &file_uri, 0, &meter)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AttemptError::Checksum(_)),
+                "expected Checksum error on size mismatch, got {err:?}"
+            );
+
+            // Missing source file and `..` traversal fail with AttemptError::Transfer.
+            let missing_uri = format!("file://{}/missing.gpkg.tar", src_dir.display());
+            let err = fetch_url(&shared, &binpkg_effect, &missing_uri, 0, &meter)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AttemptError::Transfer(_)));
+
+            let trav_uri = format!("file://{}/../demo/demo-1.0-1.gpkg.tar", src_dir.display());
+            let err = fetch_url(&shared, &binpkg_effect, &trav_uri, 0, &meter)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AttemptError::Transfer(_)));
+            assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+
+            // Security boundary: ItemKind::Distfile MUST NOT use local file:// copy.
+            let mut dist_effect = test_effect(&pkgdir, "demo.tar", Some(payload.len() as u64));
+            dist_effect.digests = digests;
+            let err = fetch_url(&shared, &dist_effect, &file_uri, 0, &meter)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AttemptError::Transfer(_)));
+            assert_eq!(
+                transport.0.load(Ordering::SeqCst),
+                1,
+                "distfile file:// must still go through transport and fail unsupported"
+            );
+
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
