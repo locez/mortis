@@ -30,23 +30,27 @@ CLI + EMERGE_DEFAULT_OPTS            (ResolveSnapshot, SolveIntent) [planned]   
  -> `pre-resolve` hooks               -> Layer 4: Post-select validation            (4-gate admission + FIFO)
  -> explicit cache/binhost refresh    -> Stage B: 5-class DAG + Tarjan SCC       -> Serialized MergeTransaction
  -> outer NeedsHydration /            -> ResolveOutcome::{Ready, NeedsHydration,    Stage -> Unlocked/Locked Windows
-    fixable-Conflict autounmask loop     Conflict} [planned]                        (Hooks unlocked; LockScope<RANK>
+    fixable-Conflict autounmask loop     Conflict} [planned]                        (Hooks unlocked; LockScope<'s, RANK>
     (<= 8 `--autounmask-write` rounds)                                               confmem->plib->vdb + 2-Phase Commit)
                                                                                  -> MtimeDb -> finalize_wave + `post-*`
 ```
 
-- **`ResolveSnapshot` IR `[planned]`:** Hard read-only boundary between Phase 0
-  and Phase 1 — zero hidden write-on-read cache mutations (`repo-index-*.bin`,
-  binhost HTTP refresh) during resolution, enabling deterministic offline
-  `--dump-snapshot` / `mortis replay`.
+- **`ResolveSnapshot` IR & `SolveIntent` `[planned]`:** Hard read-only boundary
+  between Phase 0 and Phase 1 (`SolveIntent = Resolve(ResolveRequest) |
+  Depclean(DepcleanRequest)`) — zero hidden write-on-read cache mutations
+  (`repo-index-*.bin`, binhost HTTP refresh) during resolution, enabling
+  deterministic offline `--dump-snapshot` / `mortis replay`.
 - **`mortis-kernel` Cordis boundary:** `[current]` provides spatial pre-I/O
-  `EffectPlan` collision checks (`fetch_bridge`, `mortis-fetch`, `plan_dag`),
-  ephemeral LIFO `Journal` cleanup (staging temp files, FIFO pipe), and CLI
+  `EffectPlan` collision checks (`mortis-solver/src/fetch_bridge.rs`,
+  `mortis-fetch/src/effect.rs`, `mortis-exec/src/plan_dag.rs`), ephemeral LIFO
+  `Journal` cleanup (staging temp files, FIFO pipe), and CLI
   `Capabilities`/`weave` DI. Durable on-disk crash-safety lives in
   `mortis-merge`'s two-phase transactions. `[planned]` Cordis Option B adds a
   minimal (<200L) domain-free compile-time typestate in `mortis-kernel` —
-  repeatable unlocked/locked windows (`DurableTx<Unlocked>` + monotonic
-  `LockScope<MAX_RANK>` + `DirectLock::commit_and_unlock`) matching
+  repeatable unlocked/locked windows (`DurableTx<Ctx>` + invariant HRTB
+  `'s`-branded `LockScope<'s, MAX_RANK>` with conditional
+  `lock_direct_if`/`advance::<R>()` + data-owning `DirectLock<'s, T, G, R>`
+  with `commit_and_unlock`/`unchanged_unlock`) matching
   `mortis-merge/src/transaction.rs` to enforce `AGENTS.md` §3 lock ordering
   (`confmem -> preserved_libs_registry -> vdb_dir`), atomic rename immediately
   before direct-lock release, and unlocked lifecycle hooks.
@@ -61,27 +65,28 @@ with `env.d` intentionally no-op per `COMPATIBILITY.md` §5):
 
 | RuleId | Contract | Status & Owner |
 | --- | --- | --- |
-| `PROJ-01` | Chronological per-repo `profiles/updates` (`move`/`slotmove`) rewritten in-memory across VDB, binpkgs, user/profile `package.*`, targets, blockers, and `mortis-merge` replacing CPVs (preserving `physical_cpv` for disk lookups). | `[current]` `store/config/updates.rs`, `store/use_eval/updates.rs`, `solver/updates.rs`; `[planned]` unified at gate projection |
-| `PROJ-02` | `--dynamic-deps=y` (default): overlay live repo `*DEPEND`, `EAPI`, and `KEYWORDS` onto installed VDB packages while rewriting bound `:slot/subslot=` atoms **in-place** (never flattening `\|\| ( a:0/1= b )` disjunctions). | `[current]` `solver/depclean_dynamic.rs` |
-| `PROJ-03` | Recompute VDB/binpkg `iuse_effective = profile_iuse_effective ∪ explicit_IUSE ∪ (EAPI>=5 ? built_USE : ∅)`, ignoring stale on-disk `IUSE_EFFECTIVE`; pre-EAPI-5 implicit flags gated uniformly. | `[current]` `provider/candidates.rs`, `depclean_dynamic.rs`; `[planned]` single `PortageUniverse` helper |
-| `PROJ-04` | Cross-root (`ROOT != /`): load host `BROOT` VDB read-only per solve (zero process-global cache); honor `EPREFIX` / `PORTAGE_OVERRIDE_EPREFIX` `eroot()` consistently across store, solver, merge, and queries. | `[current]` `provider/broot.rs`, `store/config/paths.rs` |
-| `PROJ-05` | Single canonical `PortageUniverse` projection shared by SAT, `depclean`, `why`, `deps_tree`, and `doctor` (eliminating VDB-meta and visibility drift between SAT and `depclean`). | `[planned]` `mortis-solver/src/policy/` + `universe.rs` |
+| `PROJ-01` | Chronological per-repo `profiles/updates` (`move`/`slotmove`) rewritten in-memory across VDB, binpkgs, user/profile `package.*`, targets, blockers, and `mortis-merge` replacing CPVs (preserving `physical_cpv` for disk lookups). | `[current]` `mortis-store/src/config/updates.rs`, `mortis-store/src/use_eval/updates.rs`, `mortis-solver/src/updates.rs`; `[planned]` unified at gate projection |
+| `PROJ-02` | `--dynamic-deps=y` (default): overlay live repo `*DEPEND`, `EAPI`, and `KEYWORDS` onto installed VDB packages while rewriting bound `:slot/subslot=` atoms **in-place** (never flattening `\|\| ( a:0/1= b )` disjunctions). | `[current]` `mortis-solver/src/depclean_dynamic.rs` |
+| `PROJ-03` | Recompute VDB/binpkg `iuse_effective = profile_iuse_effective ∪ explicit_IUSE ∪ (EAPI>=5 ? built_USE : ∅)`, ignoring stale on-disk `IUSE_EFFECTIVE`; pre-EAPI-5 implicit flags gated uniformly. | `[current]` `mortis-solver/src/provider/candidates.rs`, `mortis-solver/src/depclean_dynamic.rs`; `[planned]` single `PortageUniverse` helper |
+| `PROJ-04` | Cross-root (`ROOT != /`): load host `BROOT` VDB read-only per solve (zero process-global cache); honor `EPREFIX` / `PORTAGE_OVERRIDE_EPREFIX` `eroot()` consistently across store, solver, merge, and queries. | `[current]` `mortis-solver/src/provider/broot.rs`, `mortis-store/src/config/paths.rs` |
+| `PROJ-05` | Single canonical `PortageUniverse` projection shared by SAT, `depclean`, `why`, `deps_tree`, and `doctor` (eliminating VDB-meta and visibility drift between SAT and `depclean`). | `[planned]` `mortis-solver/src/policy/` + `mortis-solver/src/universe.rs` |
 
 ## 3. Candidate Visibility & Eligibility Table (`VIS-*`)
 
 Evaluated lazily per touched candidate. `[current]` split across
-`provider/candidates.rs`, `binpkg_meta.rs`, `binpkg_validate.rs`, `exclude.rs`,
-and `depclean_dynamic.rs`; `[planned]` single pure `policy::eval_visibility()`
-(with fast PMS validators moved back into `mortis-pms`).
+`mortis-solver/src/provider/{candidates,binpkg_meta,binpkg_validate,exclude}.rs`
+and `mortis-solver/src/depclean_dynamic.rs`; `[planned]` single pure
+`policy::eval_visibility()` (with fast PMS validators moved back into
+`mortis-pms/src/validate.rs`).
 
 | RuleId | Applies To | Stage | Semantic Rule |
 | --- | --- | --- | --- |
 | `VIS-01` | Ebuild, Binpkg, VDB | `UpfrontExclude` | Supported EAPI `0–9` only (`layout.conf` `eapis-banned` is QA-only); EAPI 0 forbids `+`/`-` `IUSE` defaults. |
 | `VIS-02` | Ebuild, Binpkg | `UpfrontExclude` | CLI/repo filters (`--exclude`, `--usepkg-{exclude,include}`, `--getbinpkg-{exclude,include}`, `--usepkg-exclude-live`, `--usepkgonly`). Exact overlap cancels with warning; VDB exempt from `--exclude`. |
 | `VIS-03` | Ebuild, Binpkg, VDB | `UpfrontExclude` | `package.mask` / `package.unmask` (repo + profile + user cascade; `*/*` promotion). |
-| `VIS-04` | Ebuild, Binpkg, VDB (`-G -u`) | `UpfrontExclude` | `ACCEPT_KEYWORDS` / `package.accept_keywords` (binpkg uses own `KEYWORDS`; VDB checked under `--usepkgonly -u` with `PROJ-02` live overlay). |
+| `VIS-04` | Ebuild, Binpkg, VDB (SAT: `-G -u`; depclean: tier-2 `no_masks`) | `UpfrontExclude` | `ACCEPT_KEYWORDS` / `package.accept_keywords` (binpkg uses own `KEYWORDS`; VDB checked under `--usepkgonly -u` in SAT and tier-2 `no_masks` in `depclean`, with `PROJ-02` live overlay). |
 | `VIS-05` | Ebuild, Binpkg, VDB | `UpfrontExclude` | `ACCEPT_LICENSE` (`@GROUP` + `\|\|` choice), `ACCEPT_PROPERTIES`, `ACCEPT_RESTRICT`. |
-| `VIS-06` | Binpkg, VDB (`-G -u`) | `UpfrontExclude` | `CHOST` against `ACCEPT_CHOSTS` (default `[CHOST]`; VDB checked under `--usepkgonly -u`). |
+| `VIS-06` | Binpkg, VDB (SAT: `-G -u`; depclean: tier-2 `no_masks`) | `UpfrontExclude` | `CHOST` against `ACCEPT_CHOSTS` (default `[CHOST]`; VDB checked under `--usepkgonly -u` in SAT and tier-2 `no_masks` in `depclean`). |
 | `VIS-07` | Ebuild, Binpkg, VDB | `UpfrontExclude` | Lazy PMS syntax & `IUSE_EFFECTIVE` membership check on `*DEPEND`, `LICENSE`, `PROPERTIES`, `RESTRICT`, `SRC_URI`, `REQUIRED_USE`. |
 | `VIS-08` | Binpkg | `UpfrontExclude` | 5-tuple `(cpv, build_id, size, build_time, mtime)` local-shadows-remote; `--binpkg-respect-user-patches=y` SHA-256 check; `--changed-slot` slot drift; `--binpkg-respect-use` (`auto`); `--binpkg-changed-deps` (`auto`). |
 | `VIS-09` | Binpkg (`-k`/`-g`) | `PostSolveVerify` | Atom-scoped `_equiv_ebuild_visible`: a binpkg with `binpkg_no_equiv_ebuild` is legal **iff** justified by a well-founded chain via an active atom having zero matching visible repo ebuilds (`SOLVE-04`). |
@@ -90,19 +95,22 @@ and `depclean_dynamic.rs`; `[planned]` single pure `policy::eval_visibility()`
 ## 4. VDB Disposition & Ranking Contract (`TRG-*`, `RANK-*`)
 
 `[current]` spread across 6 preference fields on `CandidateMeta` (5 `bool`s +
-`repo_change_preferred: Option<SolvableId>`) and 3 call sites (`preferred_visible_subslot`,
-`build_pkg_slot_candidates`, `resolvo_impl.rs::sort_candidates`); `[planned]`
+`repo_change_preferred: Option<SolvableId>`) and 3 call sites
+(`mortis-solver/src/provider/candidates.rs::{preferred_visible_subslot, build_pkg_slot_candidates}`
+and `mortis-solver/src/provider/resolvo_impl.rs::sort_candidates`); `[planned]`
 single pure `policy::eval_vdb_disposition() -> VdbDisposition` + `#[derive(Ord)]`
 `CandidateRankKey` / `AnyOfBranchKey` (with `binpkg_no_equiv_ebuild` kept on
 binpkg candidates, never conflated with VDB disposition).
 
-**`VdbDisposition` Precedence (`ForceExclude` > `Keep` > `PreferReplacement`):**
-1. **`Keep` (hard shield):** CLI `--exclude` VDB exemption, partial `--emptytree`
-   kept-VDB guard (`is_emptytree_guard`), or no visible replacement exists.
-2. **`ForceExclude` (`ExclusionTag::ForceRebuild`):** `--emptytree`,
-   `@preserved-rebuild`, or explicit/rebuild-set target when `!is_selective()`.
-3. **`Keep` (scope cutoff):** Beyond finite `--deep=<N>` (except active `:=`
-   speculative triggers), or `!want_check` (`!is_root && !deep`) unless `TRG-09`.
+**`VdbDisposition` Precedence (`Keep` [hard shield] > `ForceExclude` > `Keep` [fallback / scope cutoff] > `PreferReplacement`):**
+1. **`Keep` (hard shield):** CLI `--exclude` VDB exemption or partial `--emptytree`
+   kept-VDB guard (`is_emptytree_guard`).
+2. **`ForceExclude` (`ExclusionTag::ForceRebuild`):** `--emptytree` unconditionally
+   (even when `!has_replacement`); `@preserved-rebuild` and unselective
+   explicit/rebuild-set targets (`!is_selective()`) only when `has_replacement`.
+3. **`Keep` (fallback / scope cutoff):** `!has_replacement`, beyond finite
+   `--deep=<N>` (except active `:=` speculative triggers), or `!want_check`
+   (`!is_root && !deep`) unless `TRG-09`.
 4. **`PreferReplacement`** (composable `VdbTriggers` + `exact_origin: Option<SolvableId>` +
    `speculative` flag — multiple triggers may fire simultaneously, e.g. `--newrepo -u`
    combines `TRG-02` + `TRG-07` so a higher version still beats VDB if the preferred
@@ -117,7 +125,7 @@ binpkg candidates, never conflated with VDB disposition).
 | `TRG-05` | Same-CPV slot/subslot change (`--changed-slot`) | `want_check`, live equiv ebuild `slot != installed` | `ver >= installed` (or new main slot) |
 | `TRG-06` | `FEATURES="buildpkg-proactive"` | `-u && !usepkgonly`, wants binpkg, not `--buildpkg-exclude`, no valid binpkg | `ver >= installed` |
 | `TRG-07` | Version upgrade (`-u`) | `want_check`, `top.ver > installed.ver` | `ver > installed` |
-| `TRG-08` | Rebuilt binary (`--rebuilt-binaries`) | `want_check` (`auto` on `-uDK`/`-uDG` unlimited `--deep`), same-slot only, `bt != 0 && bt != vdb_bt` (+ `>= timestamp`) | Matching binpkg (`ver >= highest_visible_ebuild`) |
+| `TRG-08` | Rebuilt binary (`--rebuilt-binaries`) | `want_check` (`auto` on `-uDK`/`-uDG` unlimited `--deep`), same-slot only: `bt != 0 && bt != vdb_bt` (no timestamp), or strictly `bt > vdb_bt && bt >= ts` with `--rebuilt-binaries-timestamp=<ts>` | Matching binpkg (`ver >= highest_visible_ebuild`) |
 | `TRG-09` | Speculative `:=` sub-slot / `--rebuild-if-new-slot=y` | Pending sub-slot shift or unpinned higher main slot under `-uD`; **speculative** (reverted by `SOLVE-03` if dep held back) | `ver >= installed` |
 
 - **`RANK-01` (Non-VDB replacement order, lower wins):**
@@ -136,13 +144,14 @@ binpkg candidates, never conflated with VDB disposition).
 ## 5. Dependency-Class Routing & Blocker Semantics (`DEP-*`, `BLK-*`)
 
 Single pure truth table `route_dep_class` (`[current]` distributed across
-`resolvo_impl.rs`, `broot.rs`, `depclean.rs`, `new_slot.rs`; `[planned]` one
-function in `mortis-solver/src/policy/`):
+`mortis-solver/src/provider/{resolvo_impl,broot,new_slot}.rs` and
+`mortis-solver/src/depclean.rs`; `[planned]` one function in
+`mortis-solver/src/policy/`):
 
 | RuleId | `SolvableKind` | `DepClass` | Condition | Routing |
 | --- | --- | --- | --- | --- |
-| `DEP-01` | `Ebuild` / `Binpkg` | `BDEPEND`, `IDEPEND` | `cross_root == true` | `CheckHostBroot` (`BrootUnsatisfied` if absent; `Binpkg` skips `BDEPEND` unless `with_bdeps`) |
-| `DEP-02` | `Ebuild` | `DEPEND` | `cross_root && EAPI < 7` | `CheckHostBroot` (EAPI 7+ stays on target `ROOT`; 3-root `ESYSROOT` deferred per §8) |
+| `DEP-01` | `Ebuild` / `Binpkg` | `BDEPEND`, `IDEPEND` | `cross_root == true` | `Ebuild`: `BDEPEND`, `IDEPEND` -> `CheckHostBroot` (`BrootUnsatisfied` if absent). `Binpkg`: `IDEPEND` -> `CheckHostBroot`; `BDEPEND` always `Drop` (even under `--with-bdeps=y`). |
+| `DEP-02` | `Ebuild` / `Binpkg` | `DEPEND` | `cross_root && EAPI < 7` | `Ebuild`: `CheckHostBroot`; `Binpkg`: `Drop` (EAPI 7+ stays on target `ROOT`; 3-root `ESYSROOT` is a deferred roadmap item per §8). |
 | `DEP-03` | `Ebuild` | All remaining active | Single-root or target-root | `FullRequire` (EAPI < 7 empty `\|\| ()` = true; EAPI 7+ = `__const__/empty-any-of`) |
 | `DEP-04` | `Binpkg` | `IDEPEND`, `RDEPEND`, `PDEPEND` | `!cross_root` (`IDEPEND`) / always (`R`,`P`) | `FullRequire` (`IDEPEND` is NEVER dropped for binpkgs) |
 | `DEP-05` | `Binpkg`, `Vdb` | `DEPEND`, `BDEPEND` | `include_vdb_bdeps` (`with_bdeps=y`, or `auto` on VDB when `!binpkgs && with_bdeps_auto!=n`) & target-root | `OptionalSatisfiable` (Portage `optional=True`: ignore build blockers, drop unresolvable historical deps) |
@@ -161,18 +170,24 @@ function in `mortis-solver/src/policy/`):
 (`NotSubslot` `And`/`Or`) for bound `:=` sub-slot consumers, (5) `ExclusionTag`
 interned to `StringId` for exact UNSAT conflict proofs.
 
-**Outer convergence topology:** `[current]` `provider/solve.rs` runs 7 steps with
-2 full `PortageProvider` + `SolverCache` rebuild loops (`rebuild_with_passes`).
-`[planned]` collapses this onto **ONE warm `Solver`** (exploiting `resolvo 0.13`
-preserving `SolverCache` across `Solver::solve` calls) stratified into 4 layers:
+**Outer convergence topology:** `[current]` `mortis-solver/src/provider/solve.rs`
+runs 7 steps with 2 full `PortageProvider` + `SolverCache` rebuild loops
+(`rebuild_with_passes`, recomputing `UseEvaluator`, `ScopedUpdates`,
+`subslot_bindings`, `WorldMatcher`, `vdb_reverse_blockers`, `BrootResolver`).
+`[planned]` splits immutable **`PortageUniverse`** from lightweight
+**`SolverSession`** (`Solver` + `ProviderState` caches) into 4 layers: Layers
+1–2 run on **ONE warm `Solver` / `SolverCache`**, while rare Layer-3 soundness
+verifiers keep `PortageUniverse` 100% warm and reset only `SolverSession`
+(avoiding `Root` `Constrains`/`and_results` autounmask poisoning and stale
+`SolverCache` `ForceRebuild`/`AnyOfGroup` state):
 
 | RuleId | Layer / Pass | Status & Bound | Semantic Invariant & Necessity |
 | --- | --- | --- | --- |
-| `SOLVE-01` | Layer 1: Base Sound Solve (`ChoiceGroup = AnyOf \| MultiSlotAtom`) | `[current]` `AnyOf` + `Union`; `[planned]` unified `ChoiceGroup` | Encodes update-scoped multi-slot atoms as `ChoiceGroup::MultiSlotAtom` so `DecideQueue` cannot short-circuit on an older installed slot (eliminates separate `tighten_multislot_unions` + second `tighten_any_of`). Non-update mode keeps `Requirement::Union`. |
-| `SOLVE-02` | Layer 2A: Unified Choice Tightening | `[current]` `tighten_any_of` (16×2) + `tighten_multislot_unions` (16); `[planned]` single `tighten_choices` (<=32) | Irreducible: CDCL is satisfiability, not lexicographic MaxSAT; pins `PinBranches` in ephemeral `opt_constraints` against VSIDS drift, guarding `owner_kept`. |
-| `SOLVE-03` | Layer 2B: Speculative Rebuild Pruning | `[current]` `prune_speculative_rebuilds` (<=4) | Irreducible 2-level objective: maximize upstream `:=`/new-slot upgrades first, then pin unneeded speculative rebuilds back to `Vdb` to prune dead `BDEPEND`/`DEPEND`. |
-| `SOLVE-04` | Layer 3A: Binpkg Justification Verifier (`VIS-09`) | `[current]` <=16 full rebuilds; `[planned]` incremental `ForbidSolvables` in `soundness_constraints` (0 rebuilds) | Well-founded reachability prevents cyclic self-justification and `{P: foo, Q: >=foo-2}` false UNSAT; adding a ban resets `opt_constraints` on the same warm `Solver`. |
-| `SOLVE-05` | Layer 3B: Kept-VDB `rdep_guard` (`complete_if_new_{ver,use,slot}`) | `[current]` <=8 full rebuilds (`ver`/`use`); `[planned]` incremental `AnyInSlot(K)` + `IF KeptVdb(K) => guard_deps` + `complete_if_new_slot` (D3) | Irreducible lazy non-deep closed-world soundness (`resolvo` has no `Condition::Not` to exempt soft-blocked orphans); cold reset needed *only* if `--emptytree` already cached `K`. |
+| `SOLVE-01` | Layer 1: Base Sound Solve (`ChoiceGroupKind::{AnyOf, MultiSlotAtom(GroundedAtom)}`) | `[current]` `AnyOf` + `Union`; `[planned]` unified `ChoiceGroup` | Encodes update-scoped multi-slot atoms (gated on `owner_meta` finite-`--deep` depth & `!highest_matching_vdb_excluded_slot`, keyed by `(owner_sid, GroundedAtom)`, displayed as `atom.to_string()`, `compare_candidates = false`) so `DecideQueue` cannot short-circuit on an older installed slot (eliminating separate `tighten_multislot_unions` + second `tighten_any_of`). Non-update mode keeps `Requirement::Union`. |
+| `SOLVE-02` | Layer 2A: Unified Choice Tightening | `[current]` `tighten_any_of` (16×2) + `tighten_multislot_unions` (16); `[planned]` single `tighten_choices` (<=32) | Irreducible: CDCL is satisfiability, not lexicographic MaxSAT; pins `PinBranches` in ephemeral `opt_constraints` on the warm `Solver`, guarding `owner_kept` and separating permanent `unsat_groups` from progress-cleared `evaded_groups`. |
+| `SOLVE-03` | Layer 2B: Speculative Rebuild Pruning | `[current]` `prune_speculative_rebuilds` (<=4) | Irreducible 2-level objective on the warm `Solver`: maximize upstream `:=`/new-slot upgrades first, then pin unneeded speculative rebuilds back to `Vdb` to prune dead `BDEPEND`/`DEPEND`. |
+| `SOLVE-04` | Layer 3A: Binpkg Justification Verifier (`VIS-09`) | `[current]` <=16 full rebuilds; `[planned]` warm `PortageUniverse` + fresh `SolverSession` (<=16) | Well-founded reachability prevents cyclic self-justification and `{P: foo, Q: >=foo-2}` false UNSAT; resetting only `SolverSession` keeps `Candidates`/`AnyOfGroup`/`ConflictGraph` clean for `--autounmask-write`. |
+| `SOLVE-05` | Layer 3B: Kept-VDB `rdep_guard` (`complete_if_new_{ver,use,slot}`) | `[current]` <=8 full rebuilds (`ver`/`use`); `[planned]` warm `PortageUniverse` + fresh `SolverSession` + `complete_if_new_slot` (D3) + partial-`--emptytree` per-expr dedup fix | Irreducible lazy non-deep closed-world soundness (`resolvo` has no `Condition::Not` to exempt soft-blocked orphans); keeping `Vdb(K)` deps inside `get_dependencies` preserves `or_results([Vdb(K), Ebuild(K)])` autounmask, `K` attribution, and `nomerge` edges (fixing `mortis-solver/src/provider/rdep_guard.rs` partial-`--emptytree` skip bug in Wave 3). |
 | `SOLVE-06` | Layer 4A: Post-Selection `REQUIRED_USE` + Phase-0 Autounmask | `[current]` 0 re-solves (`REQUIRED_USE`); <=8 Phase-0 config-write rounds | Validates `VIS-10` on final selected `Ebuild`s with parent USE locks; on `Conflict::is_purely_fixable()`, Phase 0 invokes `config-writer` / `zz-mortis` with Mixed-UNSAT & contradiction guards (`docs/HOOKS.md`). |
 | `SOLVE-07` | Layer 4B: `packages_with_invalid_use_config` Anti-Downgrade Guard (D1) | `[planned]` `[recommended]` (0 re-solves) | Keeps fixed-USE CDCL clean; post-SAT detects if a higher unbuilt ebuild failed *only* a user-adjustable USE-dep: under `--autounmask=y` refuses silent downgrade with `package.use` fix; under `--autounmask=n` keeps fixed-USE plan with loud `skipped_updates` warning. |
 
@@ -183,28 +198,29 @@ preserving `SolverCache` across `Solver::solve` calls) stratified into 4 layers:
 
 | RuleId | Contract | Status |
 | --- | --- | --- |
-| `DAG-01` | **6-tier `EdgeKind::relax_tier`:** Tier 1: `PDEPEND`, binpkg `BDEPEND`/`DEPEND`; Tier 2: `SoftBlocker`; Tier 3: VDB-sat `RDEPEND`; Tier 4: VDB-sat `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`; Tier 5: non-VDB-sat `RDEPEND`; Tier 6: non-VDB-sat binpkg `RDEPEND(:=)`. **Unbreakable (`None`):** `HardBlocker`, non-VDB-sat ebuild `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`. | `[current]` `dag/mod.rs` |
-| `DAG-02` | **Tarjan SCC + single-edge-per-SCC cut (D-15) + Kahn topo sort:** Emits strictly acyclic `PlannedDep` (`target_index < action_index`); prefers single minimum-tier edge cut per SCC. | `[current]` `dag/graph.rs` |
-| `DAG-03` | **Strict-cycle diagnostics:** On unbreakable build/hard-blocker cycles, emits `ConflictReason::Cycle` with graph-verified `USE="..." mortis weave -1` toggles (<=3) and `-k`/`-g` binpkg bootstrap hints. | `[current]` `dag/graph.rs` |
+| `DAG-01` | **6-tier `EdgeKind::relax_tier`:** Tier 1: `PDEPEND`, binpkg `BDEPEND`/`DEPEND`; Tier 2: `SoftBlocker`; Tier 3: VDB-sat `RDEPEND`; Tier 4: VDB-sat `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`; Tier 5: non-VDB-sat `RDEPEND`; Tier 6: non-VDB-sat binpkg `RDEPEND(:=)`. **Unbreakable (`None`):** `HardBlocker`, non-VDB-sat ebuild `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`. | `[current]` `mortis-solver/src/dag/mod.rs` |
+| `DAG-02` | **Tarjan SCC + single-edge-per-SCC cut (D-15) + Kahn topo sort:** Emits strictly acyclic `PlannedDep` (`target_index < action_index`); prefers single minimum-tier edge cut per SCC. | `[current]` `mortis-solver/src/dag/graph.rs` |
+| `DAG-03` | **Strict-cycle diagnostics:** On unbreakable build/hard-blocker cycles, emits `ConflictReason::Cycle` with graph-verified `USE="..." mortis weave -1` toggles (<=3) and `-k`/`-g` binpkg bootstrap hints. | `[current]` `mortis-solver/src/dag/graph.rs` |
 | `DAG-04` | **Hard-blocker & `merge-wait` execution invariant:** `HardBlocker` wires `Build(new) -> Uninstall(old) -> Merge(new)`; `merge-wait` drains `active_builds == 0` for `@system`, toolchain CPNs, and `HardBlocker` pairs. | `[current]` `mortis-exec/src/plan_dag.rs` |
-| `DAG-05` | **Bootstrap toolchain & Portage runtime shield (D2):** Merge `virtual/os-headers` -> `virtual/libc` ASAP with implicit buildtime edges for subsequent builds; make `sys-apps/portage` `RDEPEND`s unrelaxable (protects mid-wave `ebuild`/`merge_helper.py` execution). | `[planned]` `dag/graph.rs` (replaces 3-CPN tie-break) |
+| `DAG-05` | **Bootstrap toolchain & Portage runtime shield (D2):** Merge `virtual/os-headers` -> `virtual/libc` ASAP with implicit buildtime edges for subsequent builds; make `sys-apps/portage` `RDEPEND`s unrelaxable (protects mid-wave `ebuild`/`merge_helper.py` execution). | `[planned]` `mortis-solver/src/dag/graph.rs` (replaces 3-CPN tie-break) |
 
 ## 8. Portage Subsystem Ownership Map & No-Flag-Sprawl PR Gate
 
-| Portage Symbol | `RuleId` | Mortis Owner | Parity Suites (`scripts/`) |
+| Portage Symbol | `RuleId` | Mortis Owner | Parity & Test Suites |
 | --- | --- | --- | --- |
-| `create_depgraph_params`, `_frozen_depgraph_config` | `VIS-02` | `mortis-plan/request.rs`, `provider/exclude.rs` | `parity_matrix.py` (`M*`) |
-| `FakeVartree._apply_dynamic_deps`, `update_dbentry` | `PROJ-01..03` | `solver/updates.rs`, `depclean_dynamic.rs` (`[planned]` `PortageUniverse`) | `parity_matrix.py`, `parity_overlays_config.py` (`C15`) |
-| `Package._eval_visibility`, `depgraph._pkg_visibility_check`, `_equiv_ebuild_visible`, `_want_update_pkg`, `_reinstall_for_flags`, `_changed_deps` | `VIS-01..10`, `TRG-01..09`, `RANK-01` | `use_eval/`, `provider/{candidates,binpkg_meta,binpkg_validate}.rs` (`[planned]` `policy/`) | `parity_matrix.py` (`M100*`, `M101*`), `parity_eapi.py`, `parity_tree.py` |
-| `dep_zapdeps`, `_greedy_slots` | `RANK-02`, `SOLVE-01..02` | `provider/{encode,graph_bfs,solve}.rs` | `parity_matrix.py`, `blockers_anyof.rs` |
-| `_slot_operator_update_probe`, `_eliminate_rebuilds` | `TRG-09`, `SOLVE-03` | `provider/{subslot,new_slot,solve}.rs` | `parity_matrix.py` (`M100b`), `sat_audit_parity.rs` |
-| `_complete_graph` | `DEP-06`, `SOLVE-05` | `provider/rdep_guard.rs` | `parity_matrix.py`, `solver_hardening.rs` |
-| `_validate_blockers`, `BlockerDB` | `BLK-01..04` | `provider/{encode,vdb_blockers}.rs`, `dag/blocker_safety.rs` | `parity_matrix.py`, `blockers_anyof.rs` |
-| `_serialize_tasks`, `_implicit_libc_deps`, `circular_dependency` | `DAG-01..05` | `dag/{mod,graph}.rs`, `mortis-exec/plan_dag.rs` | `cycle_hints.rs`, `wave2_solver_dag.rs` |
-| `_display_autounmask`, `slot_collision` | `SOLVE-06..07` | `solver/conflict/`, `mortis/hook_exec/` | `autounmask.rs`, `parity_overlays_config.py` (`A01`) |
-| `dblink.treewalk`, `PreservedLibsRegistry`, `ConfMem` | §1 Phase 2 | `mortis-merge`, `mortis-exec/native_merge.rs` | `parity_merge_{torture,deep}.py`, `parity_binhost_merge.py` |
+| `create_depgraph_params`, `_frozen_depgraph_config` | `VIS-02` | `mortis-plan/src/request.rs`, `mortis-solver/src/provider/exclude.rs` | `scripts/parity_matrix.py` (`M*`) |
+| `FakeVartree._apply_dynamic_deps`, `update_dbentry` | `PROJ-01..03` | `mortis-solver/src/updates.rs`, `mortis-solver/src/depclean_dynamic.rs` (`[planned]` `PortageUniverse`) | `scripts/parity_matrix.py`, `scripts/parity_overlays_config.py` (`C15`) |
+| `Package._eval_visibility`, `depgraph._pkg_visibility_check`, `_equiv_ebuild_visible`, `_want_update_pkg`, `_reinstall_for_flags`, `_changed_deps` | `VIS-01..10`, `TRG-01..09`, `RANK-01` | `mortis-store/src/use_eval/`, `mortis-solver/src/provider/{candidates,binpkg_meta,binpkg_validate}.rs` (`[planned]` `mortis-solver/src/policy/`) | `scripts/parity_matrix.py` (`M100*`, `M101*`), `scripts/parity_eapi.py`, `scripts/parity_tree.py` |
+| `dep_zapdeps`, `_greedy_slots` | `RANK-02`, `SOLVE-01..02` | `mortis-solver/src/provider/{encode,graph_bfs,solve}.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/blockers_anyof.rs` |
+| `_slot_operator_update_probe`, `_eliminate_rebuilds` | `TRG-09`, `SOLVE-03` | `mortis-solver/src/provider/{subslot,new_slot,solve}.rs` | `scripts/parity_matrix.py` (`M100b`), `mortis-solver/tests/sat_audit_parity.rs` |
+| `_complete_graph` | `DEP-06`, `SOLVE-05` | `mortis-solver/src/provider/rdep_guard.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/solver_hardening.rs` |
+| `_validate_blockers`, `BlockerDB` | `BLK-01..04` | `mortis-solver/src/provider/{encode,vdb_blockers}.rs`, `mortis-solver/src/dag/blocker_safety.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/blockers_anyof.rs` |
+| `_serialize_tasks`, `_implicit_libc_deps`, `circular_dependency` | `DAG-01..05` | `mortis-solver/src/dag/{mod,graph}.rs`, `mortis-exec/src/plan_dag.rs` | `mortis-solver/tests/cycle_hints.rs`, `mortis-solver/tests/wave2_solver_dag.rs` |
+| `_display_autounmask`, `slot_collision` | `SOLVE-06..07` | `mortis-solver/src/conflict/`, `mortis/src/hook_exec/` | `mortis-solver/tests/autounmask.rs`, `scripts/parity_overlays_config.py` (`A01`) |
+| `dblink.treewalk`, `PreservedLibsRegistry`, `ConfMem` | §1 Phase 2 | `mortis-merge/src/`, `mortis-exec/src/native_merge.rs` | `scripts/parity_merge_{torture,deep}.py`, `scripts/parity_binhost_merge.py` |
 
-*(Intentionally omitted/rejected Portage internals — `Backtracker`, `_solve_non_slot_operator_slot_conflicts`, `FakeVartree` `\|\|` flattening, overlapping `\|\| ()` DNF `minimize_slots` quirk, 3-root `ESYSROOT` crossdev, `--ignore-soname-deps=n`, old-style `PROVIDE`, legacy CLI flags — are tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) §5 + `scripts/parity_non_goals.py`.)*
+- **Intentionally omitted / rejected Portage internals** (`Backtracker`, `_solve_non_slot_operator_slot_conflicts`, `FakeVartree` `\|\|` flattening, overlapping `\|\| ()` DNF `minimize_slots` quirk, old-style `PROVIDE` [D10], path-as-target [D9], and omitted legacy CLI flags [D8, incl. `--quickpkg-direct`]) are tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) §5 + `scripts/parity_non_goals.py`.
+- **Deferred future-roadmap items** (not §5 rejections): 3-root `ESYSROOT` / `--sysroot` crossdev multi-root orchestration (D5) and opt-in `--ignore-soname-deps=n` binhost ABI SAT (D7), tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) §5's operational roadmap.
 
 ### Mandatory "No-Flag-Sprawl" PR Review Gate
 
