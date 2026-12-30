@@ -16,9 +16,9 @@ use super::categories::load_configured_categories;
 use super::freshness::try_fresh_from_roots;
 use super::hydrate::EbuildHydrator;
 use super::scan::{
-    EclassMeta, MAX_CACHE_FILE_BYTES, extract_md5_and_eclasses, lookup_eclass_meta,
-    parse_md5_cache_entry, pregen_md5_cache_dir, repo_tree_presence, resolve_dep_cache_roots,
-    resolve_eclass_dirs, use_fast_md5_cache, validate_eclasses_raw,
+    EclassMeta, MAX_CACHE_FILE_BYTES, RepoFastDecision, extract_md5_and_eclasses_bytes,
+    inspect_repo_fast_path, lookup_eclass_meta, parse_md5_cache_entry, pregen_md5_cache_dir,
+    resolve_dep_cache_roots, resolve_eclass_dirs, validate_eclasses_raw,
 };
 use super::{RepoPkg, UncachedEbuild};
 
@@ -104,7 +104,7 @@ fn lookup_vdb_query(
                     if !treats_missing_as_ghost && pkg.ebuild_md5.is_none() {
                         return VdbLookupOutcome::Fresh(Box::new(pkg));
                     }
-                    let (_, raw_eclasses) = extract_md5_and_eclasses(&text);
+                    let (_, raw_eclasses) = extract_md5_and_eclasses_bytes(&bytes);
                     return match read_file_capped(&ebuild_path, MAX_CACHE_FILE_BYTES, "ebuild") {
                         Ok(eb_bytes) => {
                             let md5_ok = pkg
@@ -217,29 +217,32 @@ pub(super) fn load_repo_pkgs_for_vdb(
         .repos
         .iter()
         .filter_map(|repo| {
-            let root = if use_fast_md5_cache(config, repo, allowed_categories.as_ref()) {
-                let (has_cat_dirs, has_any_ebuild) = repo_tree_presence(repo);
-                VdbRepoRoot::FastMd5Cache {
-                    md5_cache: repo.location.join("metadata/md5-cache"),
-                    dep_roots: resolve_dep_cache_roots(config, repo),
-                    eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
-                    has_cat_dirs,
-                    has_any_ebuild,
-                }
-            } else if repo.location.is_dir() {
-                let dep_roots = resolve_dep_cache_roots(config, repo);
-                let pregen_md5_cache = pregen_md5_cache_dir(repo);
-                if dep_roots.is_empty() && pregen_md5_cache.is_none() && hydrator.is_none() {
-                    return None;
-                }
-                VdbRepoRoot::Overlay {
-                    dep_roots,
-                    pregen_md5_cache,
-                    eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
-                }
-            } else {
-                return None;
-            };
+            let root =
+                match inspect_repo_fast_path(config, repo, allowed_categories.as_ref(), false) {
+                    Ok(RepoFastDecision::Fast {
+                        md5_cache, meta, ..
+                    }) => VdbRepoRoot::FastMd5Cache {
+                        md5_cache,
+                        dep_roots: resolve_dep_cache_roots(config, repo),
+                        eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
+                        has_cat_dirs: meta.has_cat_dirs,
+                        has_any_ebuild: meta.has_any_ebuild,
+                    },
+                    Ok(RepoFastDecision::OverlayTree { .. }) => {
+                        let dep_roots = resolve_dep_cache_roots(config, repo);
+                        let pregen_md5_cache = pregen_md5_cache_dir(repo);
+                        if dep_roots.is_empty() && pregen_md5_cache.is_none() && hydrator.is_none()
+                        {
+                            return None;
+                        }
+                        VdbRepoRoot::Overlay {
+                            dep_roots,
+                            pregen_md5_cache,
+                            eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
+                        }
+                    }
+                    _ => return None,
+                };
             Some((repo.name.as_str(), (repo, root)))
         })
         .collect();

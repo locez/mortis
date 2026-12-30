@@ -155,8 +155,6 @@ impl EcoBuilder {
             iuse: Vec::new(),
             iuse_effective: None,
             chost: String::new(),
-            provides: String::new(),
-            requires: String::new(),
             counter: 1,
             build_time: 1_700_000_000,
             build_id: None,

@@ -367,9 +367,33 @@ fn compute_git_fingerprint(repo_location: &Path, is_volatile: bool) -> Option<Gi
     })
 }
 
+/// Result of [`compute_fingerprint_scan`], carrying the v2 snapshot
+/// fingerprint alongside the in-memory max mtime across `<repo>/eclass/`
+/// (eliminating duplicate `eclass/` directory walks on warm snapshot loads).
+#[derive(Debug, Clone)]
+pub(super) struct FingerprintScan {
+    pub(super) fp: RepoFingerprint,
+    pub(super) eclass_max_mtime_ns: Option<i128>,
+}
+
+impl RepoFingerprint {
+    /// Returns `metadata/timestamp.chk`'s mtime in nanoseconds since UNIX epoch,
+    /// reusing the already-statted `timestamp_chk` stamp (zero extra syscalls).
+    pub(super) fn timestamp_chk_mtime_ns(&self) -> Option<i128> {
+        self.timestamp_chk
+            .as_ref()
+            .map(|t| i128::from(t.stamp.mtime_sec) * 1_000_000_000 + i128::from(t.stamp.mtime_nsec))
+    }
+}
+
 fn scan_dir_files_stamp(dir_path: &Path, dir: DirStamp) -> CatStamp {
+    scan_dir_files_stamp_with_max_mtime(dir_path, dir).0
+}
+
+fn scan_dir_files_stamp_with_max_mtime(dir_path: &Path, dir: DirStamp) -> (CatStamp, i128) {
     let mut file_count = 0u64;
     let mut files_hash = 0u64;
+    let mut max_mtime_ns = i128::from(dir.mtime_sec) * 1_000_000_000 + i128::from(dir.mtime_nsec);
     if let Ok(rd) = fs::read_dir(dir_path) {
         for entry in rd.flatten() {
             let fname = entry.file_name();
@@ -380,6 +404,10 @@ fn scan_dir_files_stamp(dir_path: &Path, dir: DirStamp) -> CatStamp {
             let Ok(meta) = fs::metadata(entry.path()) else {
                 continue;
             };
+            let entry_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            if entry_ns > max_mtime_ns {
+                max_mtime_ns = entry_ns;
+            }
             if !meta.is_file() {
                 continue;
             }
@@ -394,11 +422,14 @@ fn scan_dir_files_stamp(dir_path: &Path, dir: DirStamp) -> CatStamp {
             files_hash = files_hash.wrapping_add(h);
         }
     }
-    CatStamp {
-        dir,
-        file_count,
-        files_hash,
-    }
+    (
+        CatStamp {
+            dir,
+            file_count,
+            files_hash,
+        },
+        max_mtime_ns,
+    )
 }
 
 /// Captures the full self-invalidating disk fingerprint for a repository with
@@ -410,6 +441,16 @@ pub(super) fn compute_fingerprint(
     repo: &RepoConfig,
     md5_cache: &Path,
 ) -> Result<RepoFingerprint, StoreError> {
+    Ok(compute_fingerprint_scan(repo, md5_cache)?.fp)
+}
+
+/// Like [`compute_fingerprint`], also returning the max mtime (in ns) across
+/// `<repo>/eclass/` and all non-dot entries inside it so fast-path freshness
+/// checks need zero redundant `eclass/` stats.
+pub(super) fn compute_fingerprint_scan(
+    repo: &RepoConfig,
+    md5_cache: &Path,
+) -> Result<FingerprintScan, StoreError> {
     let repo_root_meta = fs::metadata(&repo.location).map_err(|source| StoreError::Io {
         path: repo.location.clone(),
         source,
@@ -476,10 +517,14 @@ pub(super) fn compute_fingerprint(
     };
 
     let eclass_dir = repo.location.join("eclass");
-    let eclass_stamp = fs::metadata(&eclass_dir)
-        .ok()
-        .filter(fs::Metadata::is_dir)
-        .map(|m| scan_dir_files_stamp(&eclass_dir, dir_stamp(&m)));
+    let (eclass_stamp, eclass_max_mtime_ns) =
+        match fs::metadata(&eclass_dir).ok().filter(fs::Metadata::is_dir) {
+            Some(m) => {
+                let (st, max_ns) = scan_dir_files_stamp_with_max_mtime(&eclass_dir, dir_stamp(&m));
+                (Some(st), Some(max_ns))
+            }
+            None => (None, None),
+        };
 
     let metadata_dir = repo.location.join("metadata");
     let timestamp_chk =
@@ -487,16 +532,19 @@ pub(super) fn compute_fingerprint(
     let layout_conf = read_layout_stamp(&metadata_dir.join("layout.conf"));
     let git = compute_git_fingerprint(&repo.location, repo.volatile == Some(true));
 
-    Ok(RepoFingerprint {
-        repo_name: repo.name.clone(),
-        repo_location: repo.location.to_string_lossy().into_owned(),
-        timestamp_chk,
-        layout_conf,
-        git,
-        md5_cache_dir: dir_stamp(&md5_cache_meta),
-        md5_cache_categories,
-        eclass_stamp,
-        repo_root_dir: dir_stamp(&repo_root_meta),
+    Ok(FingerprintScan {
+        fp: RepoFingerprint {
+            repo_name: repo.name.clone(),
+            repo_location: repo.location.to_string_lossy().into_owned(),
+            timestamp_chk,
+            layout_conf,
+            git,
+            md5_cache_dir: dir_stamp(&md5_cache_meta),
+            md5_cache_categories,
+            eclass_stamp,
+            repo_root_dir: dir_stamp(&repo_root_meta),
+        },
+        eclass_max_mtime_ns,
     })
 }
 

@@ -54,8 +54,6 @@ fn dummy_vdb_pkg(cpv: &str, slot: &str) -> VdbPkg {
         iuse: Vec::new(),
         iuse_effective: None,
         chost: String::new(),
-        provides: String::new(),
-        requires: String::new(),
         counter: 1,
         build_time: 0,
         build_id: None,

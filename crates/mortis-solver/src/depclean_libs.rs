@@ -23,7 +23,7 @@ use mortis_store::elf::{
     NeededEntry, approx_multilib_category, normalize_elf_path, parse_needed_elf_2_lenient,
     scan_elf_file,
 };
-use mortis_store::vdb::{VdbIndex, VdbPkg};
+use mortis_store::vdb::{VdbIndex, read_vdb_field};
 
 use crate::depclean::{DepcleanCtx, RevSource};
 use crate::model::{DepClass, eval_token_expr};
@@ -86,7 +86,7 @@ pub(crate) fn protect_elf_lib_consumers(
         .map(|idx| {
             let pkg = ctx.vdb_pkg(idx);
             let pkg_dir = vdb_root.join(&pkg.cpv.category).join(pkg.cpv.pf());
-            read_pkg_elf_objects(&pkg_dir, pkg)
+            read_pkg_elf_objects(&pkg_dir)
         })
         .collect();
 
@@ -701,23 +701,19 @@ fn consumer_search_keys(
     keys
 }
 
-fn read_pkg_elf_objects(pkg_dir: &Path, pkg: &VdbPkg) -> PkgElfObjects {
+fn read_pkg_elf_objects(pkg_dir: &Path) -> PkgElfObjects {
     let mut info = PkgElfObjects::default();
     if let Ok(raw) = fs::read_to_string(pkg_dir.join("NEEDED.ELF.2")) {
         info.needed_entries = parse_needed_elf_2_lenient(&raw);
         return info;
     }
-    // Prefer `PROVIDES`/`REQUIRES` already retained on `VdbPkg` (from consolidated
-    // `#format=1` `metadata` or legacy individual files) with zero extra I/O,
-    // falling back to individual files only when empty on synthetic VDB fixtures.
-    if !pkg.provides.is_empty() {
-        parse_soname_map(&pkg.provides, &mut info.fallback_provides);
-    } else if let Ok(raw) = fs::read_to_string(pkg_dir.join("PROVIDES")) {
+    // Lazily read `PROVIDES`/`REQUIRES` via `read_vdb_field` (honoring both
+    // Portage 3.0.83 `#format=1` consolidated `metadata` and legacy individual
+    // files) only on the rare fallback when `NEEDED.ELF.2` is absent.
+    if let Some(raw) = read_vdb_field(pkg_dir, "PROVIDES") {
         parse_soname_map(&raw, &mut info.fallback_provides);
     }
-    if !pkg.requires.is_empty() {
-        parse_soname_map(&pkg.requires, &mut info.fallback_needs);
-    } else if let Ok(raw) = fs::read_to_string(pkg_dir.join("REQUIRES")) {
+    if let Some(raw) = read_vdb_field(pkg_dir, "REQUIRES") {
         parse_soname_map(&raw, &mut info.fallback_needs);
     }
     info

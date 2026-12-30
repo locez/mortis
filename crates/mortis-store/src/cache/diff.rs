@@ -15,9 +15,9 @@ use crate::config::PortageConfig;
 use super::categories::{filter_packages_by_categories, load_configured_categories};
 use super::freshness::{DepOverlayFilter, overlay_dep_cache_for_repos};
 use super::scan::{
-    CategoryWork, ScanMode, list_subdirs, parse_md5_cache_entry, pregen_md5_cache_dir,
-    repo_has_on_disk_tree, resolve_dep_cache_roots, resolve_eclass_dirs, run_parallel_scan,
-    use_fast_md5_cache,
+    CategoryWork, RepoFastDecision, RepoFreshnessMeta, ScanMode, inspect_repo_fast_path,
+    parse_md5_cache_entry, pregen_md5_cache_dir, resolve_dep_cache_roots, resolve_eclass_dirs,
+    run_parallel_scan,
 };
 use super::{RepoIndex, RepoPkg, UncachedEbuild, snapshot};
 
@@ -163,52 +163,72 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
     let mut loaded_snapshot = false;
     let mut fast_repo_orders = Vec::new();
     let mut fast_tree_repos = Vec::new();
+    let mut repo_freshness_meta: HashMap<String, RepoFreshnessMeta> = HashMap::new();
+    let mut needs_cat_filter = false;
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        if use_fast_md5_cache(config, repo, allowed_categories.as_ref()) {
-            fast_repo_orders.push(repo_order);
-            if repo_has_on_disk_tree(repo) {
-                fast_tree_repos.push(repo.name.clone());
+        match inspect_repo_fast_path(config, repo, allowed_categories.as_ref(), true).ok()? {
+            RepoFastDecision::Fast { fp, meta, .. } => {
+                fast_repo_orders.push(repo_order);
+                if meta.is_fast_tree {
+                    fast_tree_repos.push(repo.name.clone());
+                }
+                repo_freshness_meta.insert(repo.name.clone(), meta);
+                let fp = fp?;
+                if let Some(allowed) = allowed_categories.as_ref()
+                    && !fp
+                        .md5_cache_categories
+                        .iter()
+                        .all(|(cat, _)| allowed.contains(cat))
+                {
+                    needs_cat_filter = true;
+                }
+                let payload =
+                    snapshot::read_snapshot_summary(&config.config_root, &fp, &repo.location)?;
+                cached_repos[repo_order] = Some(payload);
+                loaded_snapshot = true;
             }
-            let md5_cache = repo.location.join("metadata/md5-cache");
-            let fp = snapshot::compute_fingerprint(repo, &md5_cache).ok()?;
-            let payload =
-                snapshot::read_snapshot_summary(&config.config_root, &fp, &repo.location)?;
-            cached_repos[repo_order] = Some(payload);
-            loaded_snapshot = true;
-            continue;
-        }
-        if !repo.location.is_dir() {
-            warnings.push(format!(
-                "repository '{}' location '{}' not found",
-                repo.name,
-                repo.location.display()
-            ));
-            continue;
-        }
-        let dep_cache_roots = resolve_dep_cache_roots(config, repo);
-        let pregen_md5_cache = pregen_md5_cache_dir(repo);
-        let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
-        let cats = list_subdirs(&repo.location, true).ok()?;
-        for (category, cat_dir) in cats {
-            if allowed_categories
-                .as_ref()
-                .is_some_and(|allowed| !allowed.contains(&category))
-            {
-                continue;
+            RepoFastDecision::Missing => {
+                warnings.push(format!(
+                    "repository '{}' location '{}' not found",
+                    repo.name,
+                    repo.location.display()
+                ));
             }
-            overlay_work.push(CategoryWork {
-                repo_order,
-                repo_name: repo.name.clone(),
-                category,
-                mode: ScanMode::OverlayTree {
-                    repo_location: repo.location.clone(),
-                    cat_dir,
-                    dep_cache_roots: dep_cache_roots.clone(),
-                    pregen_md5_cache: pregen_md5_cache.clone(),
-                    eclass_dirs: eclass_dirs.clone(),
-                },
-            });
+            RepoFastDecision::OverlayTree { repo_cats } => {
+                repo_freshness_meta.insert(
+                    repo.name.clone(),
+                    RepoFreshnessMeta {
+                        has_cat_dirs: !repo_cats.is_empty(),
+                        has_any_ebuild: true,
+                        is_fast_tree: false,
+                        ts_mtime_ns: None,
+                    },
+                );
+                let dep_cache_roots = resolve_dep_cache_roots(config, repo);
+                let pregen_md5_cache = pregen_md5_cache_dir(repo);
+                let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
+                for (category, cat_dir) in repo_cats {
+                    if allowed_categories
+                        .as_ref()
+                        .is_some_and(|allowed| !allowed.contains(&category))
+                    {
+                        continue;
+                    }
+                    overlay_work.push(CategoryWork {
+                        repo_order,
+                        repo_name: repo.name.clone(),
+                        category,
+                        mode: ScanMode::OverlayTree {
+                            repo_location: repo.location.clone(),
+                            cat_dir,
+                            dep_cache_roots: dep_cache_roots.clone(),
+                            pregen_md5_cache: pregen_md5_cache.clone(),
+                            eclass_dirs: eclass_dirs.clone(),
+                        },
+                    });
+                }
+            }
         }
     }
 
@@ -245,11 +265,15 @@ pub fn load_repos_cached_summary(config: &PortageConfig) -> Option<RepoIndex> {
         }
     }
 
-    filter_packages_by_categories(&mut packages, allowed_categories.as_ref());
+    if needs_cat_filter {
+        filter_packages_by_categories(&mut packages, allowed_categories.as_ref());
+    }
     let mut index = RepoIndex::from_packages(packages);
     index.uncached_by_cpn = uncached_by_cpn;
     index.warnings = warnings;
     index.fast_tree_repos = fast_tree_repos;
+    index.repo_freshness_meta = repo_freshness_meta;
+    index.allowed_categories = Some(allowed_categories.clone());
     if !fast_repo_orders.is_empty() {
         overlay_dep_cache_for_repos(
             config,
@@ -311,52 +335,70 @@ pub fn load_repos_for_cpns(
     let mut warnings = Vec::new();
     let mut fast_repo_orders = Vec::new();
     let mut fast_tree_repos = Vec::new();
+    let mut repo_freshness_meta: HashMap<String, RepoFreshnessMeta> = HashMap::new();
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
-        if use_fast_md5_cache(config, repo, allowed_categories.as_ref()) {
-            fast_repo_orders.push(repo_order);
-            if repo_has_on_disk_tree(repo) {
-                fast_tree_repos.push(repo.name.clone());
-            }
-            let md5_cache = repo.location.join("metadata/md5-cache");
-            if cache_enabled {
-                let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
-                if let Some(payload) =
-                    snapshot::read_snapshot_for_cpns(&config.config_root, &fp, &repo.location, cpns)
+        match inspect_repo_fast_path(config, repo, allowed_categories.as_ref(), cache_enabled)? {
+            RepoFastDecision::Fast {
+                md5_cache,
+                fp,
+                meta,
+            } => {
+                fast_repo_orders.push(repo_order);
+                if meta.is_fast_tree {
+                    fast_tree_repos.push(repo.name.clone());
+                }
+                repo_freshness_meta.insert(repo.name.clone(), meta);
+                if let Some(fp) = fp
+                    && let Some(payload) = snapshot::read_snapshot_for_cpns(
+                        &config.config_root,
+                        &fp,
+                        &repo.location,
+                        cpns,
+                    )
                 {
                     cached_repos[repo_order] = Some(payload);
                     continue;
                 }
+                fallback_md5[repo_order] = Some(md5_cache);
             }
-            fallback_md5[repo_order] = Some(md5_cache);
-            continue;
-        }
-        if !repo.location.is_dir() {
-            warnings.push(format!(
-                "repository '{}' location '{}' not found",
-                repo.name,
-                repo.location.display()
-            ));
-            continue;
-        }
-        let dep_cache_roots = resolve_dep_cache_roots(config, repo);
-        let pregen_md5_cache = pregen_md5_cache_dir(repo);
-        let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
-        for &category in cpns_by_cat.keys() {
-            let cat_dir = repo.location.join(category);
-            if cat_dir.is_dir() {
-                overlay_work.push(CategoryWork {
-                    repo_order,
-                    repo_name: repo.name.clone(),
-                    category: category.to_owned(),
-                    mode: ScanMode::OverlayTree {
-                        repo_location: repo.location.clone(),
-                        cat_dir,
-                        dep_cache_roots: dep_cache_roots.clone(),
-                        pregen_md5_cache: pregen_md5_cache.clone(),
-                        eclass_dirs: eclass_dirs.clone(),
+            RepoFastDecision::Missing => {
+                warnings.push(format!(
+                    "repository '{}' location '{}' not found",
+                    repo.name,
+                    repo.location.display()
+                ));
+            }
+            RepoFastDecision::OverlayTree { repo_cats } => {
+                repo_freshness_meta.insert(
+                    repo.name.clone(),
+                    RepoFreshnessMeta {
+                        has_cat_dirs: !repo_cats.is_empty(),
+                        has_any_ebuild: true,
+                        is_fast_tree: false,
+                        ts_mtime_ns: None,
                     },
-                });
+                );
+                let dep_cache_roots = resolve_dep_cache_roots(config, repo);
+                let pregen_md5_cache = pregen_md5_cache_dir(repo);
+                let eclass_dirs = resolve_eclass_dirs(repo, &config.repos);
+                for &category in cpns_by_cat.keys() {
+                    let cat_dir = repo.location.join(category);
+                    if cat_dir.is_dir() {
+                        overlay_work.push(CategoryWork {
+                            repo_order,
+                            repo_name: repo.name.clone(),
+                            category: category.to_owned(),
+                            mode: ScanMode::OverlayTree {
+                                repo_location: repo.location.clone(),
+                                cat_dir,
+                                dep_cache_roots: dep_cache_roots.clone(),
+                                pregen_md5_cache: pregen_md5_cache.clone(),
+                                eclass_dirs: eclass_dirs.clone(),
+                            },
+                        });
+                    }
+                }
             }
         }
     }
@@ -399,6 +441,8 @@ pub fn load_repos_for_cpns(
     index.uncached_by_cpn = uncached_by_cpn;
     index.warnings = warnings;
     index.fast_tree_repos = fast_tree_repos;
+    index.repo_freshness_meta = repo_freshness_meta;
+    index.allowed_categories = Some(allowed_categories.clone());
     if !fast_repo_orders.is_empty() {
         overlay_dep_cache_for_repos(
             config,

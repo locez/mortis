@@ -36,12 +36,21 @@ pub(super) fn load_profiles(
         None
     };
 
+    let canon_repos: Vec<(PathBuf, &RepoConfig)> = repos
+        .iter()
+        .map(|r| {
+            let loc = fs::canonicalize(&r.location).unwrap_or_else(|_| r.location.clone());
+            (loc, r)
+        })
+        .collect();
+
     let mut nodes = Vec::new();
     let mut in_stack = BTreeSet::new();
     if let Some(dir) = start {
         visit_profile(
             &dir,
             repos,
+            &canon_repos,
             false,
             &mut in_stack,
             expand_map,
@@ -56,9 +65,7 @@ pub(super) fn load_profiles(
     let user_profile = etc_portage.join("profile");
     if !nodes.is_empty() && user_profile.is_dir() {
         let canon = fs::canonicalize(&user_profile).unwrap_or(user_profile);
-        nodes.push(read_profile_node(
-            &canon, repos, true, expand_map, warnings,
-        )?);
+        nodes.push(read_profile_node(&canon, None, true, expand_map, warnings)?);
     }
     Ok(nodes)
 }
@@ -78,24 +85,26 @@ fn repo_has_portage1_dirs(repo: &RepoConfig) -> bool {
             .any(|f| matches!(f.as_str(), "portage-1" | "portage-2" | "portage-1-compat"))
 }
 
-fn visit_profile(
+#[allow(clippy::too_many_arguments)]
+fn visit_profile<'a>(
     root_dir: &Path,
-    repos: &[RepoConfig],
+    repos: &'a [RepoConfig],
+    canon_repos: &[(PathBuf, &'a RepoConfig)],
     root_is_user_profile: bool,
     in_stack: &mut BTreeSet<PathBuf>,
     expand_map: &mut BTreeMap<String, String>,
     out: &mut Vec<ProfileNode>,
     warnings: &mut Vec<String>,
 ) -> Result<(), StoreError> {
-    enum Frame {
+    enum Frame<'a> {
         Enter(PathBuf, bool),
-        Exit(PathBuf, bool),
+        Exit(PathBuf, Option<&'a RepoConfig>, bool),
     }
 
     let mut stack = vec![Frame::Enter(root_dir.to_path_buf(), root_is_user_profile)];
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Exit(canon, is_user_profile) => {
+            Frame::Exit(canon, owning_repo, is_user_profile) => {
                 in_stack.remove(&canon);
                 if out.len() >= MAX_PROFILE_NODES {
                     warnings.push(format!(
@@ -106,7 +115,7 @@ fn visit_profile(
                 }
                 out.push(read_profile_node(
                     &canon,
-                    repos,
+                    owning_repo,
                     is_user_profile,
                     expand_map,
                     warnings,
@@ -140,7 +149,7 @@ fn visit_profile(
                 }
 
                 let owning_repo = (!is_user_profile)
-                    .then(|| find_owning_repo(&canon, repos))
+                    .then(|| find_owning_repo(&canon, canon_repos))
                     .flatten();
                 // Per Portage `repository/config.py:1660-1665` &
                 // `LocationsManager.py:47, 207, 259-261`: when a profile lies
@@ -184,7 +193,7 @@ fn visit_profile(
                     }
                 }
 
-                stack.push(Frame::Exit(canon, is_user_profile));
+                stack.push(Frame::Exit(canon, owning_repo, is_user_profile));
                 for p in resolved_parents.into_iter().rev() {
                     stack.push(Frame::Enter(p, false));
                 }
@@ -194,13 +203,13 @@ fn visit_profile(
     Ok(())
 }
 
-fn find_owning_repo<'a>(path: &Path, repos: &'a [RepoConfig]) -> Option<&'a RepoConfig> {
-    repos
+fn find_owning_repo<'a>(
+    path: &Path,
+    canon_repos: &[(PathBuf, &'a RepoConfig)],
+) -> Option<&'a RepoConfig> {
+    canon_repos
         .iter()
-        .filter_map(|r| {
-            let loc = fs::canonicalize(&r.location).unwrap_or_else(|_| r.location.clone());
-            path.starts_with(&loc).then_some((loc.as_os_str().len(), r))
-        })
+        .filter_map(|(loc, r)| path.starts_with(loc).then_some((loc.as_os_str().len(), *r)))
         .max_by_key(|(len, _)| *len)
         .map(|(_, r)| r)
 }
@@ -230,14 +239,11 @@ fn resolve_parent_path(
 
 fn read_profile_node(
     dir: &Path,
-    repos: &[RepoConfig],
+    owning_repo: Option<&RepoConfig>,
     is_user_profile: bool,
     expand_map: &mut BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<ProfileNode, StoreError> {
-    let owning_repo = (!is_user_profile)
-        .then(|| find_owning_repo(dir, repos))
-        .flatten();
     let eapi_file = dir.join("eapi");
     let has_eapi_file = eapi_file.is_file();
     // Per Portage `LocationsManager.py:178-188` & `util/__init__.py:456-493`:

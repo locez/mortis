@@ -12,15 +12,15 @@ use mortis_pms::{Cpn, Cpv};
 
 use crate::config::{PortageConfig, RepoConfig};
 use crate::digest::md5_digest;
-use crate::{StoreError, read_file_capped};
+use crate::read_file_capped;
 
 use super::categories::load_configured_categories;
 use super::hydrate::EbuildHydrator;
 use super::scan::{
-    EclassMeta, MAX_CACHE_FILE_BYTES, extract_md5_and_eclasses, is_cache_fresh, is_entry_file,
-    list_subdirs, lookup_eclass_meta, parse_md5_cache_entry, pregen_md5_cache_dir,
-    repo_tree_presence, resolve_dep_cache_roots, resolve_eclass_dirs, use_fast_md5_cache,
-    validate_eclasses_raw,
+    EclassMeta, MAX_CACHE_FILE_BYTES, RepoFastDecision, compute_eclass_meta,
+    extract_md5_and_eclasses_bytes, inspect_repo_fast_path, is_cache_fresh, is_entry_file,
+    list_subdirs, lookup_eclass_meta, meta_mtime_ns, parse_md5_cache_entry, pregen_md5_cache_dir,
+    resolve_dep_cache_roots, resolve_eclass_dirs, validate_eclasses_raw,
 };
 use super::{RepoIndex, RepoPkg, UncachedEbuild, matches_query};
 
@@ -241,6 +241,7 @@ struct RepoCheckInfo {
     has_cat_dirs: bool,
     has_any_ebuild: bool,
     is_fast_tree: bool,
+    ts_mtime_ns: Option<i128>,
 }
 
 impl RepoCheckInfo {
@@ -263,46 +264,65 @@ enum CheckOutcome {
     Ghost(usize),
 }
 
-type EclassCacheMap = HashMap<(usize, String), Option<EclassMeta>>;
-type SharedEclassCache = RwLock<EclassCacheMap>;
+type LocalEclassCache = Vec<HashMap<String, Option<EclassMeta>>>;
+type SharedEclassCache = RwLock<HashMap<(usize, String), Option<EclassMeta>>>;
+
+fn read_file_into_buf(path: &Path, max_bytes: u64, buf: &mut Vec<u8>) -> Result<(), ErrorKind> {
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|e| e.kind())?;
+    let meta = file.metadata().map_err(|e| e.kind())?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(ErrorKind::InvalidData);
+    }
+    buf.clear();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(buf).map_err(|e| e.kind())?;
+    if buf.len() as u64 > max_bytes {
+        buf.clear();
+        return Err(ErrorKind::InvalidData);
+    }
+    Ok(())
+}
 
 fn lookup_eclass_two_level(
-    local: &mut EclassCacheMap,
+    local: &mut LocalEclassCache,
     shared: Option<&SharedEclassCache>,
     repo_idx: usize,
     name: &str,
     eclass_dirs: &[PathBuf],
 ) -> Option<EclassMeta> {
-    let key = (repo_idx, name.to_owned());
-    if let Some(hit) = local.get(&key) {
-        return hit.clone();
+    if let Some(&hit) = local[repo_idx].get(name) {
+        return hit;
     }
     if let Some(shared) = shared {
+        let key = (repo_idx, name.to_owned());
         if let Ok(guard) = shared.read()
-            && let Some(hit) = guard.get(&key)
+            && let Some(&hit) = guard.get(&key)
         {
-            local.insert(key, hit.clone());
-            return hit.clone();
+            local[repo_idx].insert(key.1, hit);
+            return hit;
         }
-        let mut scratch = HashMap::new();
-        let computed = lookup_eclass_meta(&mut scratch, key.clone(), name, eclass_dirs);
+        let computed = compute_eclass_meta(name, eclass_dirs);
         if let Ok(mut guard) = shared.write() {
-            guard.insert(key.clone(), computed.clone());
+            guard.insert(key.clone(), computed);
         }
-        local.insert(key, computed.clone());
+        local[repo_idx].insert(key.1, computed);
         return computed;
     }
-    lookup_eclass_meta(local, key, name, eclass_dirs)
+    let computed = compute_eclass_meta(name, eclass_dirs);
+    local[repo_idx].insert(name.to_owned(), computed);
+    computed
 }
 
 fn eclasses_fresh_for_cached(
     item: &CheckWork,
     info: &RepoCheckInfo,
-    local_cache: &mut EclassCacheMap,
+    mc_buf: &mut Vec<u8>,
+    local_cache: &mut LocalEclassCache,
     shared_cache: Option<&SharedEclassCache>,
 ) -> bool {
-    let mut validate_text = |text: &str| -> Option<bool> {
-        let (file_md5, raw_eclasses) = extract_md5_and_eclasses(text);
+    let mut validate_bytes = |bytes: &[u8]| -> Option<bool> {
+        let (file_md5, raw_eclasses) = extract_md5_and_eclasses_bytes(bytes);
         if let Some(expected) = item.expected_md5
             && file_md5 != Some(expected)
         {
@@ -324,33 +344,34 @@ fn eclasses_fresh_for_cached(
 
     if let Some(ref md5_cache) = info.md5_cache {
         let mc_path = md5_cache.join(&item.category).join(&item.pf);
-        if let Ok(bytes) = read_file_capped(&mc_path, MAX_CACHE_FILE_BYTES, "md5-cache") {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(fresh) = validate_text(&text) {
-                return fresh;
-            }
+        if read_file_into_buf(&mc_path, MAX_CACHE_FILE_BYTES, mc_buf).is_ok()
+            && let Some(fresh) = validate_bytes(mc_buf)
+        {
+            return fresh;
         }
     }
     for dep_root in &info.dep_roots {
         let dep_path = dep_root.join(&item.category).join(&item.pf);
-        if let Ok(bytes) = read_file_capped(&dep_path, MAX_CACHE_FILE_BYTES, "dep-cache") {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(fresh) = validate_text(&text) {
-                return fresh;
-            }
+        if read_file_into_buf(&dep_path, MAX_CACHE_FILE_BYTES, mc_buf).is_ok()
+            && let Some(fresh) = validate_bytes(mc_buf)
+        {
+            return fresh;
         }
     }
     true
 }
 
 fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<CheckOutcome> {
+    let n_repos = repo_infos.len();
     let check_one = |item: &CheckWork,
-                     local_cache: &mut EclassCacheMap,
+                     eb_buf: &mut Vec<u8>,
+                     mc_buf: &mut Vec<u8>,
+                     local_cache: &mut LocalEclassCache,
                      shared_cache: Option<&SharedEclassCache>| {
         let info = &repo_infos[item.repo_idx];
-        let bytes = match read_file_capped(&item.ebuild_path, MAX_CACHE_FILE_BYTES, "ebuild") {
-            Ok(b) => b,
-            Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+        match read_file_into_buf(&item.ebuild_path, MAX_CACHE_FILE_BYTES, eb_buf) {
+            Ok(()) => {}
+            Err(ErrorKind::NotFound) => {
                 // Remove ghost entries on real on-disk trees while preserving
                 // synthetic `md5-cache`-only / `Manifest`-only test fixtures.
                 return info
@@ -358,9 +379,9 @@ fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<Che
                     .then_some(CheckOutcome::Ghost(item.pkg_idx));
             }
             Err(_) => return None,
-        };
+        }
         if let Some(expected_md5) = item.expected_md5
-            && md5_digest(&bytes) != expected_md5
+            && md5_digest(eb_buf) != expected_md5
         {
             return Some(CheckOutcome::Stale(
                 item.pkg_idx,
@@ -368,7 +389,7 @@ fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<Che
                 item.ebuild_path.clone(),
             ));
         }
-        if !eclasses_fresh_for_cached(item, info, local_cache, shared_cache) {
+        if !eclasses_fresh_for_cached(item, info, mc_buf, local_cache, shared_cache) {
             return Some(CheckOutcome::Stale(
                 item.pkg_idx,
                 item.repo_idx,
@@ -379,10 +400,12 @@ fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<Che
     };
 
     if work.len() < PARALLEL_HASH_THRESHOLD {
-        let mut local_cache = HashMap::new();
+        let mut local_cache: LocalEclassCache = (0..n_repos).map(|_| HashMap::new()).collect();
+        let mut eb_buf = Vec::with_capacity(8192);
+        let mut mc_buf = Vec::with_capacity(4096);
         return work
             .iter()
-            .filter_map(|item| check_one(item, &mut local_cache, None))
+            .filter_map(|item| check_one(item, &mut eb_buf, &mut mc_buf, &mut local_cache, None))
             .collect();
     }
 
@@ -391,10 +414,12 @@ fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<Che
         .unwrap_or(1)
         .min(work.len());
     if threads <= 1 {
-        let mut local_cache = HashMap::new();
+        let mut local_cache: LocalEclassCache = (0..n_repos).map(|_| HashMap::new()).collect();
+        let mut eb_buf = Vec::with_capacity(8192);
+        let mut mc_buf = Vec::with_capacity(4096);
         return work
             .iter()
-            .filter_map(|item| check_one(item, &mut local_cache, None))
+            .filter_map(|item| check_one(item, &mut eb_buf, &mut mc_buf, &mut local_cache, None))
             .collect();
     }
 
@@ -405,9 +430,18 @@ fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<Che
         let shared = &shared_cache;
         for (slot, slice) in parts.iter_mut().zip(work.chunks(chunk_size)) {
             s.spawn(move || {
-                let mut local_cache = HashMap::new();
+                let mut local_cache: LocalEclassCache =
+                    (0..n_repos).map(|_| HashMap::new()).collect();
+                let mut eb_buf = Vec::with_capacity(8192);
+                let mut mc_buf = Vec::with_capacity(4096);
                 for item in slice {
-                    if let Some(hit) = check_one(item, &mut local_cache, Some(shared)) {
+                    if let Some(hit) = check_one(
+                        item,
+                        &mut eb_buf,
+                        &mut mc_buf,
+                        &mut local_cache,
+                        Some(shared),
+                    ) {
                         slot.push(hit);
                     }
                 }
@@ -419,6 +453,16 @@ fn check_work_batch(work: &[CheckWork], repo_infos: &[RepoCheckInfo]) -> Vec<Che
         CheckOutcome::Stale(idx, _, _) | CheckOutcome::Ghost(idx) => *idx,
     });
     outcomes
+}
+
+fn cpv_matches_pf(cpv: &Cpv, pf: &str) -> bool {
+    let Some(ver_part) = pf
+        .strip_prefix(cpv.package.as_str())
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    ver_part == cpv.version.as_str()
 }
 
 fn discover_new_ebuilds_for_cpns(
@@ -440,9 +484,23 @@ fn discover_new_ebuilds_for_cpns(
         if allowed_categories.is_some_and(|allowed| !allowed.contains(&cpn.category)) {
             return;
         }
+        let existing_idxs = index.by_cpn.get(cpn).map(Vec::as_slice).unwrap_or(&[]);
         for &repo_idx in &fast_indices {
             let info = &repo_infos[repo_idx];
             let pkg_dir = info.location.join(&cpn.category).join(&cpn.package);
+            // POSIX directory mtime fast-path: adding/renaming any `.ebuild`
+            // inside `pkg_dir` updates `pkg_dir`'s mtime above `timestamp.chk`,
+            // so when `pkg_dir` is not newer than `timestamp.chk` and already
+            // has indexed packages we can skip `read_dir` completely.
+            if let Some(ts_ns) = info.ts_mtime_ns
+                && existing_idxs
+                    .iter()
+                    .any(|&i| index.packages[i].repo == info.name)
+                && let Ok(dir_meta) = fs::metadata(&pkg_dir)
+                && meta_mtime_ns(&dir_meta) <= ts_ns
+            {
+                continue;
+            }
             let Ok(rd) = fs::read_dir(&pkg_dir) else {
                 continue;
             };
@@ -457,19 +515,19 @@ fn discover_new_ebuilds_for_cpns(
                 let Some(pf) = name.strip_suffix(".ebuild") else {
                     continue;
                 };
+                // Zero-allocation short-circuit against already-indexed CPVs
+                // BEFORE formatting/parsing `Cpv`.
+                let known_pkg = existing_idxs.iter().any(|&i| {
+                    let p = &index.packages[i];
+                    p.repo == info.name && cpv_matches_pf(&p.cpv, pf)
+                });
+                if known_pkg {
+                    continue;
+                }
                 let Ok(cpv) = format!("{}/{pf}", cpn.category).parse::<Cpv>() else {
                     continue;
                 };
                 if cpv.package != cpn.package {
-                    continue;
-                }
-                let known_pkg = index.by_cpn.get(cpn).is_some_and(|idxs| {
-                    idxs.iter().any(|&i| {
-                        let p = &index.packages[i];
-                        p.repo == info.name && p.cpv == cpv
-                    })
-                });
-                if known_pkg {
                     continue;
                 }
                 let known_uncached = index
@@ -552,16 +610,38 @@ fn validate_stale_inner(
         return (summary, Vec::new());
     }
 
-    let allowed_categories = load_configured_categories(config).ok().flatten();
+    let allowed_categories = match &index.allowed_categories {
+        Some(cached) => cached.clone(),
+        None => load_configured_categories(config).ok().flatten(),
+    };
     let mut repo_infos = Vec::new();
     let mut repo_idx_by_name: HashMap<&str, usize> = HashMap::new();
     for repo in &config.repos {
         if !repo.location.is_dir() {
             continue;
         }
-        let (has_cat_dirs, has_any_ebuild) = repo_tree_presence(repo);
-        let is_fast_tree =
-            has_any_ebuild && use_fast_md5_cache(config, repo, allowed_categories.as_ref());
+        let (has_cat_dirs, has_any_ebuild, is_fast_tree, ts_mtime_ns) =
+            if let Some(&meta) = index.repo_freshness_meta.get(&repo.name) {
+                (
+                    meta.has_cat_dirs,
+                    meta.has_any_ebuild,
+                    meta.is_fast_tree,
+                    meta.ts_mtime_ns,
+                )
+            } else {
+                match inspect_repo_fast_path(config, repo, allowed_categories.as_ref(), false) {
+                    Ok(RepoFastDecision::Fast { meta, .. }) => (
+                        meta.has_cat_dirs,
+                        meta.has_any_ebuild,
+                        meta.is_fast_tree,
+                        meta.ts_mtime_ns,
+                    ),
+                    Ok(RepoFastDecision::OverlayTree { repo_cats }) => {
+                        (!repo_cats.is_empty(), true, false, None)
+                    }
+                    _ => (false, false, false, None),
+                }
+            };
         let idx = repo_infos.len();
         repo_idx_by_name.insert(repo.name.as_str(), idx);
         repo_infos.push(RepoCheckInfo {
@@ -573,6 +653,7 @@ fn validate_stale_inner(
             has_cat_dirs,
             has_any_ebuild,
             is_fast_tree,
+            ts_mtime_ns,
         });
     }
     if repo_infos.is_empty() {

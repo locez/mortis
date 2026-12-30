@@ -170,10 +170,6 @@ pub struct VdbPkg {
     /// Build target tuple (`CHOST`), retained from consolidated `metadata` or
     /// individual VDB file with zero extra I/O on the consolidated fast path.
     pub chost: String,
-    /// Shared-library `PROVIDES` (from consolidated `metadata` or individual file).
-    pub provides: String,
-    /// Shared-library `REQUIRES` (from consolidated `metadata` or individual file).
-    pub requires: String,
     /// VDB `COUNTER`.
     pub counter: u64,
     /// `BUILD_TIME` unix timestamp.
@@ -561,8 +557,11 @@ fn read_vdb_pkg_at(
     mtime_ns: i128,
     warnings: &mut Vec<String>,
 ) -> VdbPkg {
-    let mut fields = read_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns)
-        .unwrap_or_else(|| read_individual_fields(pkg_dir));
+    // Skip heavy ELF `PROVIDES`/`REQUIRES` soname lists during bulk VDB load
+    // (read lazily via `read_vdb_field` only on the rare `NEEDED.ELF.2`-less
+    // fallback in `depclean-lib-check`).
+    let mut fields = read_consolidated_metadata_for_pkg(&pkg_dir.join("metadata"), mtime_ns)
+        .unwrap_or_else(|| read_individual_fields_for_pkg(pkg_dir));
 
     let eapi = match fields.get("EAPI").map(|s| s.trim()).unwrap_or("") {
         "" => "0".to_owned(),
@@ -658,8 +657,6 @@ fn read_vdb_pkg_at(
         iuse,
         iuse_effective,
         chost: take_trimmed(&mut fields, "CHOST"),
-        provides: take_trimmed(&mut fields, "PROVIDES"),
-        requires: take_trimmed(&mut fields, "REQUIRES"),
         counter,
         build_time,
         build_id,
@@ -719,9 +716,35 @@ fn read_consolidated_metadata(path: &Path, dir_mtime_ns: i128) -> Option<BTreeMa
     .then_some(fields)
 }
 
+fn read_consolidated_metadata_for_pkg(
+    path: &Path,
+    dir_mtime_ns: i128,
+) -> Option<BTreeMap<String, String>> {
+    let mut fields = BTreeMap::new();
+    parse_consolidated_metadata(path, dir_mtime_ns, |k, v| {
+        if !matches!(k, "PROVIDES" | "REQUIRES") {
+            fields.insert(k.to_owned(), v.to_owned());
+        }
+    })
+    .then_some(fields)
+}
+
 fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for key in VDB_CONSOLIDATED_FIELDS {
+        if let Some(v) = read_opt_trimmed(&pkg_dir.join(key)) {
+            map.insert(key.to_owned(), v);
+        }
+    }
+    map
+}
+
+fn read_individual_fields_for_pkg(pkg_dir: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for key in VDB_CONSOLIDATED_FIELDS {
+        if matches!(key, "PROVIDES" | "REQUIRES") {
+            continue;
+        }
         if let Some(v) = read_opt_trimmed(&pkg_dir.join(key)) {
             map.insert(key.to_owned(), v);
         }

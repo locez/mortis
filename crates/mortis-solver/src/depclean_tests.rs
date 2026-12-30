@@ -89,8 +89,6 @@ fn mk_vdb(cpv_str: &str, slot: &str) -> VdbPkg {
         iuse: Vec::new(),
         iuse_effective: None,
         chost: String::new(),
-        provides: String::new(),
-        requires: String::new(),
         counter: 1,
         build_time: 1_700_000_000,
         build_id: None,
@@ -440,20 +438,36 @@ fn m9_canonical_vdb_idx_prefers_highest_counter_over_higher_version() {
 
 #[test]
 fn m2_depclean_lib_check_uses_vdb_provides_requires_without_individual_files() {
+    use std::os::unix::fs::MetadataExt;
+
     let tmp = TempDir::new("m2-vdb-provides");
-    // Create VDB root dir without individual NEEDED.ELF.2 / PROVIDES / REQUIRES files
-    // (simulating Portage 3.0.83 consolidated-only #format=1 metadata).
-    fs::create_dir_all(tmp.0.join("var/db/pkg/app-misc/app-1.0")).unwrap();
-    fs::create_dir_all(tmp.0.join("var/db/pkg/dev-libs/libfoo-1.0")).unwrap();
+    // Create Portage 3.0.83 consolidated-only `#format=1` metadata files
+    // without individual `NEEDED.ELF.2` / `PROVIDES` / `REQUIRES` files.
+    let write_consolidated = |rel: &str, body: &str| {
+        let dir = tmp.0.join("var/db/pkg").join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        let meta_path = dir.join("metadata");
+        // Write placeholder first so dir mtime settles, then re-stamp with exact dir_mtime.
+        fs::write(&meta_path, "").unwrap();
+        let st = fs::metadata(&dir).unwrap();
+        let ns = i128::from(st.mtime()) * 1_000_000_000 + i128::from(st.mtime_nsec());
+        fs::write(&meta_path, format!("#format=1\n#dir_mtime={ns}\n{body}")).unwrap();
+    };
+    write_consolidated(
+        "app-misc/app-1.0",
+        "EAPI=8\nSLOT=0\nREQUIRES=x86_64: libfoo.so.1\n",
+    );
+    write_consolidated(
+        "dev-libs/libfoo-1.0",
+        "EAPI=8\nSLOT=0\nPROVIDES=x86_64: libfoo.so.1\n",
+    );
 
     let mut cfg = mk_config();
     cfg.root = tmp.0.clone();
     cfg.sets.selected.push("app-misc/app".into());
 
-    let mut app = mk_vdb("app-misc/app-1.0", "0");
-    app.requires = "x86_64: libfoo.so.1".into();
-    let mut libfoo = mk_vdb("dev-libs/libfoo-1.0", "0");
-    libfoo.provides = "x86_64: libfoo.so.1".into();
+    let app = mk_vdb("app-misc/app-1.0", "0");
+    let libfoo = mk_vdb("dev-libs/libfoo-1.0", "0");
     let vdb = VdbIndex::from_packages(vec![app, libfoo]);
 
     let plan = compute_depclean(
@@ -469,7 +483,7 @@ fn m2_depclean_lib_check_uses_vdb_provides_requires_without_individual_files() {
     .unwrap();
     assert!(
         plan.remove.is_empty(),
-        "libfoo must be protected via VdbPkg.provides/requires without individual disk files; got {:?}",
+        "libfoo must be protected via consolidated #format=1 PROVIDES/REQUIRES without individual disk files; got {:?}",
         plan.remove
     );
     assert!(

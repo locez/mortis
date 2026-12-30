@@ -112,8 +112,14 @@ fn honors_fresh_metadata_and_falls_back_when_stale_or_absent() {
     assert_eq!(pam.slot.slot, "0");
     assert_eq!(pam.slot.subslot.as_deref(), Some("2"));
     assert_eq!(pam.chost, "x86_64-pc-linux-gnu");
-    assert_eq!(pam.provides, "x86_64: libpam.so.0");
-    assert_eq!(pam.requires, "x86_64: libc.so.6");
+    assert_eq!(
+        read_vdb_field(&fresh_dir, "PROVIDES").as_deref(),
+        Some("x86_64: libpam.so.0")
+    );
+    assert_eq!(
+        read_vdb_field(&fresh_dir, "REQUIRES").as_deref(),
+        Some("x86_64: libc.so.6")
+    );
     assert_eq!(pam.counter, 42);
     assert_eq!(pam.build_id, Some(3));
     assert_eq!(pam.size, 123_456);
@@ -129,9 +135,16 @@ fn honors_fresh_metadata_and_falls_back_when_stale_or_absent() {
 
     let stale = idx.find(&"dev-libs/stale-1.0".parse().unwrap()).unwrap();
     assert_eq!(stale.slot.subslot.as_deref(), Some("5"));
+    let stale_dir = tmp.0.join("var/db/pkg/dev-libs/stale-1.0");
     assert_eq!(stale.chost, "aarch64-unknown-linux-gnu");
-    assert_eq!(stale.provides, "arm_64: libstale.so.1");
-    assert_eq!(stale.requires, "arm_64: libc.so.6");
+    assert_eq!(
+        read_vdb_field(&stale_dir, "PROVIDES").as_deref(),
+        Some("arm_64: libstale.so.1")
+    );
+    assert_eq!(
+        read_vdb_field(&stale_dir, "REQUIRES").as_deref(),
+        Some("arm_64: libc.so.6")
+    );
     assert_eq!(stale.repo, "overlay");
     assert_eq!(stale.description, "Legacy standalone description");
     assert_eq!(stale.homepage, "https://example.invalid/stale");
@@ -140,8 +153,6 @@ fn honors_fresh_metadata_and_falls_back_when_stale_or_absent() {
 
     let minimal = idx.find(&"dev-libs/minimal-1.0".parse().unwrap()).unwrap();
     assert!(minimal.chost.is_empty());
-    assert!(minimal.provides.is_empty());
-    assert!(minimal.requires.is_empty());
     assert!(minimal.description.is_empty());
     assert!(minimal.homepage.is_empty());
     assert!(minimal.properties.is_empty());

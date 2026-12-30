@@ -36,8 +36,6 @@ fn mk_vdb(cpn: &str, cpv: &str, enabled: &[&str], iuse: &[&str]) -> mortis_store
         iuse: iuse.iter().map(|s| s.parse().unwrap()).collect(),
         iuse_effective: None,
         chost: String::new(),
-        provides: String::new(),
-        requires: String::new(),
         counter: 1,
         build_time: 0,
         build_id: None,

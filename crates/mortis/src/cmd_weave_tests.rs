@@ -71,8 +71,6 @@ fn vdb_pkg(cpv: &str, slot: &str, repo: &str) -> VdbPkg {
         iuse: Vec::new(),
         iuse_effective: None,
         chost: String::new(),
-        provides: String::new(),
-        requires: String::new(),
         counter: 0,
         build_time: 0,
         build_id: None,
