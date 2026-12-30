@@ -18,14 +18,16 @@
 //!   per resolve operation so Stage 1 hydration + Stage 2 resolution invoke a
 //!   plugin at most once (and zero times for native sets).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use mortis_pms::{Cpn, DepAtom};
 use mortis_store::config::{ConfiguredSet, PortageConfig, SetPluginExpander};
-use mortis_store::vdb::{VdbIndex, vdb_packages_owning_in_eroot};
+use mortis_store::use_eval::UseEvaluator;
+use mortis_store::vdb::{VdbIndex, VdbPkg, vdb_packages_owning_in_eroot};
 
+use crate::model::GroundedAtom;
 use crate::sets_var::{eval_variable_set, vdb_slot_atom};
 use crate::target::{TargetError, format_set_did_you_mean};
 use crate::updates::ScopedUpdates;
@@ -105,7 +107,8 @@ impl<'a> SetExpansionCache<'a> {
         let Some(expander) = self.expander else {
             return Ok(Vec::new());
         };
-        let res = expander.expand_set(&config.config_root, &config.root, name);
+        let res =
+            expander.expand_set_in_prefix(&config.config_root, &config.root, &config.eprefix, name);
         self.plugin_results.insert(name.to_owned(), res.clone());
         res
     }
@@ -206,11 +209,7 @@ fn expand_set_inner(
 ) -> Result<(), TargetError> {
     let name = name.trim().trim_start_matches('@');
     if name.is_empty() {
-        return Err(TargetError {
-            summary: "empty package set name '@'".to_owned(),
-            explanation: String::new(),
-            hints: Vec::new(),
-        });
+        return Err(set_error("empty package set name '@'".to_owned()));
     }
     if !visited.insert(name.to_owned()) {
         return Ok(());
@@ -313,6 +312,7 @@ fn expand_set_inner(
             visited,
             cache,
             strict,
+            false,
             out,
         );
     }
@@ -356,14 +356,16 @@ fn expand_world_sets(
         if ws_name.is_empty() {
             continue;
         }
-        match expand_set_inner(config, updates, vdb, ws_name, visited, cache, strict, out) {
-            Ok(()) => {}
-            Err(err) if !strict && err.summary.starts_with("unknown package set ") => {
-                out.push_warning(format!(
-                    "ignoring unknown package set '@{ws_name}' in world_sets"
+        if let Err(mut err) =
+            expand_set_inner(config, updates, vdb, ws_name, visited, cache, strict, out)
+        {
+            if err.summary == format!("unknown package set '@{ws_name}'") {
+                err.summary = format!("unknown package set '@{ws_name}' in world_sets");
+                err.hints.push(format!(
+                    "Use `mortis --deselect @{ws_name}` to remove this set from world_sets"
                 ));
             }
-            Err(err) => return Err(err),
+            return Err(err);
         }
     }
     Ok(())
@@ -381,8 +383,13 @@ fn expand_configured_set(
     strict: bool,
     out: &mut ExpandedSet,
 ) -> Result<(), TargetError> {
-    match cfg.class.as_str() {
-        "portage.sets.dbapi.OwnerSet" => {
+    let canonical_class = cfg
+        .class
+        .strip_prefix("portage.sets.")
+        .or_else(|| cfg.class.strip_prefix("portage._sets."))
+        .unwrap_or(cfg.class.as_str());
+    match canonical_class {
+        "dbapi.OwnerSet" => {
             if let Some(files_raw) = cfg.fields.get("files") {
                 let includes = split_shell_words(files_raw);
                 let excludes = cfg
@@ -396,7 +403,7 @@ fn expand_configured_set(
                 return Ok(());
             }
         }
-        "portage.sets.dbapi.VariableSet" => {
+        "dbapi.VariableSet" => {
             if let Some(atoms) = eval_variable_set(config, updates, cfg, vdb) {
                 for atom in atoms {
                     out.push_atom(atom);
@@ -404,7 +411,7 @@ fn expand_configured_set(
                 return Ok(());
             }
         }
-        "portage.sets.base.DummyPackageSet" => {
+        "base.DummyPackageSet" => {
             let pkgs = cfg.fields.get("packages").map(String::as_str).unwrap_or("");
             return expand_raw_entries(
                 config,
@@ -415,28 +422,33 @@ fn expand_configured_set(
                 visited,
                 cache,
                 strict,
+                false,
                 out,
             );
         }
-        "portage.sets.files.StaticFileSet" => {
-            if let Some(filename) = cfg.fields.get("filename")
-                && !filename.contains('%')
+        "files.StaticFileSet" => {
+            let greedy = parse_set_bool(cfg, name, "greedy", false)?;
+            let owned_lines;
+            let entries: Option<&[String]> = if let Some(raw_filename) = cfg.fields.get("filename")
             {
-                let resolved = resolve_static_file_path(config, Path::new(filename.trim()));
-                let lines = read_grab_lines(&resolved);
-                return expand_raw_entries(
-                    config,
-                    updates,
-                    vdb,
-                    &format!("@{name}"),
-                    lines.iter().map(String::as_str),
-                    visited,
-                    cache,
-                    strict,
-                    out,
-                );
-            }
-            if let Some(entries) = config.sets.custom.get(name) {
+                let raw_filename = raw_filename.trim();
+                if !raw_filename.is_empty() && !raw_filename.contains('%') {
+                    let (substituted, has_repo_var) =
+                        substitute_repo_vars(raw_filename, config, name)?;
+                    let resolved = if has_repo_var {
+                        PathBuf::from(substituted)
+                    } else {
+                        resolve_static_file_path(config, Path::new(&substituted))
+                    };
+                    owned_lines = read_grab_lines(&resolved);
+                    Some(&owned_lines)
+                } else {
+                    None
+                }
+            } else {
+                config.sets.custom.get(name).map(Vec::as_slice)
+            };
+            if let Some(entries) = entries {
                 return expand_raw_entries(
                     config,
                     updates,
@@ -446,75 +458,29 @@ fn expand_configured_set(
                     visited,
                     cache,
                     strict,
+                    greedy,
                     out,
                 );
             }
         }
-        "portage.sets.dbapi.EverythingSet" => {
-            for pkg in &vdb.packages {
-                if let Some(atom) = vdb_slot_atom(updates, pkg) {
-                    out.push_atom(atom);
-                }
-            }
-            return Ok(());
-        }
-        "portage.sets.profiles.PackagesSystemSet" => {
-            return push_raw_atoms(
-                updates,
-                vdb,
-                "@system",
-                config.sets.system.iter().map(String::as_str),
-                strict,
-                out,
-            );
-        }
-        "portage.sets.ProfilePackageSet.ProfilePackageSet" => {
-            return push_raw_atoms(
-                updates,
-                vdb,
-                "@profile",
-                config.sets.profile.iter().map(String::as_str),
-                strict,
-                out,
-            );
-        }
-        "portage.sets.files.WorldSelectedSet" => {
-            let pkg_atoms = selected_package_atoms(config);
-            push_raw_atoms(
-                updates,
-                vdb,
-                "@selected",
-                pkg_atoms.iter().map(String::as_str),
-                strict,
-                out,
-            )?;
-            return expand_world_sets(config, updates, vdb, visited, cache, strict, out);
-        }
-        "portage.sets.files.WorldSelectedPackagesSet" => {
-            let pkg_atoms = selected_package_atoms(config);
-            return push_raw_atoms(
-                updates,
-                vdb,
-                "@selected-packages",
-                pkg_atoms.iter().map(String::as_str),
-                strict,
-                out,
-            );
-        }
-        "portage.sets.files.WorldSelectedSetsSet" => {
-            return expand_world_sets(config, updates, vdb, visited, cache, true, out);
-        }
-        "portage.sets.libs.PreservedLibraryConsumerSet" => {
-            return expand_set_inner(
-                config,
-                updates,
-                vdb,
-                "preserved-rebuild",
-                visited,
-                cache,
-                strict,
-                out,
-            );
+        "dbapi.EverythingSet"
+        | "profiles.PackagesSystemSet"
+        | "ProfilePackageSet.ProfilePackageSet"
+        | "files.WorldSelectedSet"
+        | "files.WorldSelectedPackagesSet"
+        | "files.WorldSelectedSetsSet"
+        | "libs.PreservedLibraryConsumerSet" => {
+            let builtin = match canonical_class {
+                "dbapi.EverythingSet" => "installed",
+                "profiles.PackagesSystemSet" => "system",
+                "ProfilePackageSet.ProfilePackageSet" => "profile",
+                "files.WorldSelectedSet" => "selected",
+                "files.WorldSelectedPackagesSet" => "selected-packages",
+                "files.WorldSelectedSetsSet" => "selected-sets",
+                "libs.PreservedLibraryConsumerSet" => "preserved-rebuild",
+                _ => unreachable!(),
+            };
+            return expand_set_inner(config, updates, vdb, builtin, visited, cache, strict, out);
         }
         _ => {}
     }
@@ -535,31 +501,100 @@ fn expand_configured_set(
             hints,
         }
     })?;
+    expand_raw_entries(
+        config,
+        updates,
+        vdb,
+        &format!("@{name}"),
+        raw_atoms.iter().map(String::as_str),
+        visited,
+        cache,
+        strict,
+        false,
+        out,
+    )
+}
 
-    for raw in raw_atoms {
-        let t = raw.trim();
-        if t.is_empty() {
+fn set_error(summary: String) -> TargetError {
+    TargetError {
+        summary,
+        explanation: String::new(),
+        hints: Vec::new(),
+    }
+}
+
+/// Parses a boolean option from a `sets.conf` section matching Portage
+/// `portage._sets.get_boolean`.
+fn parse_set_bool(
+    cfg: &ConfiguredSet,
+    set_name: &str,
+    option: &str,
+    default: bool,
+) -> Result<bool, TargetError> {
+    let Some(raw) = cfg.fields.get(option) else {
+        return Ok(default);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "yes" | "on" | "true" => Ok(true),
+        "0" | "no" | "off" | "false" => Ok(false),
+        _ => Err(set_error(format!(
+            "invalid value '{}' for option '{option}' in package set '@{set_name}'",
+            raw.trim()
+        ))),
+    }
+}
+
+/// Replaces `${repository:<name>}` placeholders in a `StaticFileSet` path
+/// matching Portage `StaticFileSet.singleBuilder` (`portage/_sets/files.py`),
+/// preferring canonical repository names over aliases in a single non-re-scanning
+/// left-to-right pass.
+fn substitute_repo_vars(
+    raw: &str,
+    config: &PortageConfig,
+    set_name: &str,
+) -> Result<(String, bool), TargetError> {
+    const PREFIX: &str = "${repository:";
+    if !raw.contains(PREFIX) {
+        return Ok((raw.to_owned(), false));
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    let mut replaced = false;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + PREFIX.len()..];
+        let Some(end_rel) = after_prefix.find('}') else {
+            out.push_str(&rest[start..]);
+            return Ok((out, replaced));
+        };
+        let repo_name = &after_prefix[..end_rel];
+        if repo_name.is_empty() {
+            out.push_str(&rest[start..start + PREFIX.len() + 1]);
+            rest = &after_prefix[1..];
             continue;
         }
-        if let Some(sub) = t.strip_prefix('@') {
-            expand_set_inner(config, updates, vdb, sub, visited, cache, strict, out)?;
-        } else if let Ok(atom) = t.parse::<DepAtom>() {
-            out.push_atom(updates.rewrite_root_atom(vdb, &atom));
-        } else if strict {
-            return Err(TargetError {
-                summary: format!(
-                    "invalid or unsupported atom '{t}' returned by package set '@{name}'"
-                ),
-                explanation: String::new(),
-                hints: Vec::new(),
-            });
-        } else {
-            out.push_warning(format!(
-                "ignoring invalid atom '{t}' returned by package set '@{name}'"
-            ));
-        }
+        let loc = config
+            .repos
+            .iter()
+            .find(|r| r.name == repo_name && !r.location.as_os_str().is_empty())
+            .or_else(|| {
+                config.repos.iter().find(|r| {
+                    !r.location.as_os_str().is_empty()
+                        && r.aliases.iter().any(|a| a == repo_name)
+                })
+            })
+            .map(|r| r.location.as_path())
+            .ok_or_else(|| {
+                set_error(format!(
+                    "could not find repository '{repo_name}' referenced by package set '@{set_name}'"
+                ))
+            })?;
+        out.push_str(&loc.to_string_lossy());
+        replaced = true;
+        rest = &after_prefix[end_rel + 1..];
     }
-    Ok(())
+    out.push_str(rest);
+    Ok((out, replaced))
 }
 
 /// Anchors a `StaticFileSet` `filename` under `config.config_root` whenever
@@ -582,58 +617,50 @@ fn resolve_static_file_path(config: &PortageConfig, raw: &Path) -> PathBuf {
 /// Built-in default definitions mirroring `/usr/share/portage/config/sets/portage.conf`
 /// so native sets still work cleanly in minimal fixtures without `portage.conf`.
 fn builtin_default_configured_set(name: &str) -> Option<ConfiguredSet> {
-    let mut fields = BTreeMap::new();
-    match name {
-        "module-rebuild" => {
-            fields.insert("files".into(), "/lib/modules".into());
-            fields.insert("exclude-files".into(), "/usr/src/linux*".into());
-            Some(ConfiguredSet {
-                class: "portage.sets.dbapi.OwnerSet".into(),
-                fields,
-            })
-        }
-        "x11-module-rebuild" => {
-            fields.insert("files".into(), "/usr/lib*/xorg/modules".into());
-            fields.insert("exclude-files".into(), "/usr/bin/Xorg".into());
-            Some(ConfiguredSet {
-                class: "portage.sets.dbapi.OwnerSet".into(),
-                fields,
-            })
-        }
-        "live-rebuild" => {
-            fields.insert("variable".into(), "PROPERTIES".into());
-            fields.insert("includes".into(), "live".into());
-            Some(ConfiguredSet {
-                class: "portage.sets.dbapi.VariableSet".into(),
-                fields,
-            })
-        }
-        "golang-rebuild" => {
-            fields.insert("variable".into(), "BDEPEND".into());
-            fields.insert("includes".into(), "dev-lang/go".into());
-            fields.insert(
-                "excludes_output".into(),
-                "dev-lang/go dev-lang/go-bootstrap".into(),
-            );
-            Some(ConfiguredSet {
-                class: "portage.sets.dbapi.VariableSet".into(),
-                fields,
-            })
-        }
-        "rust-rebuild" => {
-            fields.insert("variable".into(), "BDEPEND".into());
-            fields.insert("includes".into(), "dev-lang/rust dev-lang/rust-bin".into());
-            fields.insert(
-                "excludes_output".into(),
-                "dev-lang/rust dev-lang/rust-bin".into(),
-            );
-            Some(ConfiguredSet {
-                class: "portage.sets.dbapi.VariableSet".into(),
-                fields,
-            })
-        }
-        _ => None,
-    }
+    let make = |class: &str, pairs: &[(&str, &str)]| ConfiguredSet {
+        class: class.to_owned(),
+        fields: pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    };
+    Some(match name {
+        "module-rebuild" => make(
+            "portage.sets.dbapi.OwnerSet",
+            &[
+                ("files", "/lib/modules"),
+                ("exclude-files", "/usr/src/linux*"),
+            ],
+        ),
+        "x11-module-rebuild" => make(
+            "portage.sets.dbapi.OwnerSet",
+            &[
+                ("files", "/usr/lib*/xorg/modules"),
+                ("exclude-files", "/usr/bin/Xorg"),
+            ],
+        ),
+        "live-rebuild" => make(
+            "portage.sets.dbapi.VariableSet",
+            &[("variable", "PROPERTIES"), ("includes", "live")],
+        ),
+        "golang-rebuild" => make(
+            "portage.sets.dbapi.VariableSet",
+            &[
+                ("variable", "BDEPEND"),
+                ("includes", "dev-lang/go"),
+                ("excludes_output", "dev-lang/go dev-lang/go-bootstrap"),
+            ],
+        ),
+        "rust-rebuild" => make(
+            "portage.sets.dbapi.VariableSet",
+            &[
+                ("variable", "BDEPEND"),
+                ("includes", "dev-lang/rust dev-lang/rust-bin"),
+                ("excludes_output", "dev-lang/rust dev-lang/rust-bin"),
+            ],
+        ),
+        _ => return None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -646,8 +673,10 @@ fn expand_raw_entries<'a>(
     visited: &mut HashSet<String>,
     cache: &mut SetExpansionCache<'_>,
     strict: bool,
+    greedy: bool,
     out: &mut ExpandedSet,
 ) -> Result<(), TargetError> {
+    let mut profile_iuse_eff: Option<BTreeSet<String>> = None;
     for raw in entries {
         let t = raw.trim();
         if t.is_empty() {
@@ -656,18 +685,83 @@ fn expand_raw_entries<'a>(
         if let Some(sub) = t.strip_prefix('@') {
             expand_set_inner(config, updates, vdb, sub, visited, cache, strict, out)?;
         } else if let Ok(atom) = t.parse::<DepAtom>() {
-            out.push_atom(updates.rewrite_root_atom(vdb, &atom));
+            let rewritten = updates.rewrite_root_atom(vdb, &atom);
+            if greedy {
+                push_greedy_vdb_slots(config, updates, vdb, &rewritten, &mut profile_iuse_eff, out);
+            }
+            out.push_atom(rewritten);
         } else if strict {
-            return Err(TargetError {
-                summary: format!("invalid or unrecognized entry '{t}' in {source_label}"),
-                explanation: String::new(),
-                hints: Vec::new(),
-            });
+            return Err(set_error(format!(
+                "invalid or unrecognized entry '{t}' in {source_label}"
+            )));
         } else {
             out.push_warning(format!("ignoring invalid entry '{t}' in {source_label}"));
         }
     }
     Ok(())
+}
+
+/// Expands all currently installed slots matching `atom` for `StaticFileSet`
+/// `greedy = true` (`portage/_sets/files.py:92-101`), emitting `<cp>:<slot>`
+/// per matching VDB package in O(matches) via `vdb.by_cpn` + move aliases.
+fn push_greedy_vdb_slots(
+    config: &PortageConfig,
+    updates: &ScopedUpdates,
+    vdb: &VdbIndex,
+    atom: &DepAtom,
+    profile_iuse_eff: &mut Option<BTreeSet<String>>,
+    out: &mut ExpandedSet,
+) {
+    let empty_use = BTreeSet::new();
+    let grounded =
+        (!atom.use_deps.is_empty()).then(|| GroundedAtom::from_dep_atom(atom, &empty_use));
+    if grounded.is_some() && profile_iuse_eff.is_none() {
+        *profile_iuse_eff = Some(UseEvaluator::new(config).profile_iuse_effective().clone());
+    }
+    for cpn in updates.reverse_move_aliases(&atom.cpn) {
+        for pkg in vdb.get(&cpn) {
+            let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(pkg);
+            let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+            if !atom.matches_pkg(&eff_cpv, Some(&eff_slot), pkg_repo) {
+                continue;
+            }
+            if let Some(g) = &grounded
+                && !vdb_matches_use_deps(pkg, g, profile_iuse_eff.as_ref().unwrap())
+            {
+                continue;
+            }
+            if let Some(slot_atom) = vdb_slot_atom(updates, pkg) {
+                out.push_atom(slot_atom);
+            }
+        }
+    }
+}
+
+fn vdb_matches_use_deps(
+    pkg: &VdbPkg,
+    atom: &GroundedAtom,
+    profile_iuse_eff: &BTreeSet<String>,
+) -> bool {
+    let explicit: BTreeSet<String> = pkg.iuse.iter().map(|e| e.flag.clone()).collect();
+    let mut iuse_eff = match &pkg.iuse_effective {
+        Some(s) => s.clone(),
+        None => {
+            let mut s = explicit.clone();
+            s.extend(profile_iuse_eff.iter().cloned());
+            if pkg.eapi.parse::<u32>().unwrap_or(0) >= 5 {
+                s.extend(pkg.use_enabled.iter().cloned());
+            }
+            s
+        }
+    };
+    iuse_eff.extend(explicit);
+    let enabled: BTreeSet<String> = pkg
+        .use_enabled
+        .iter()
+        .filter(|f| iuse_eff.contains(*f))
+        .cloned()
+        .collect();
+    atom.matches_use(&iuse_eff, &enabled)
 }
 
 fn push_raw_atoms<'a>(
@@ -686,11 +780,9 @@ fn push_raw_atoms<'a>(
         if let Ok(atom) = t.parse::<DepAtom>() {
             out.push_atom(updates.rewrite_root_atom(vdb, &atom));
         } else if strict {
-            return Err(TargetError {
-                summary: format!("invalid or unrecognized entry '{t}' in {source_label}"),
-                explanation: String::new(),
-                hints: Vec::new(),
-            });
+            return Err(set_error(format!(
+                "invalid or unrecognized entry '{t}' in {source_label}"
+            )));
         } else {
             out.push_warning(format!("ignoring invalid entry '{t}' in {source_label}"));
         }
@@ -820,3 +912,7 @@ fn split_shell_words(raw: &str) -> Vec<String> {
     }
     words
 }
+
+#[cfg(test)]
+#[path = "sets_tests.rs"]
+mod tests;
