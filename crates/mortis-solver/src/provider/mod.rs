@@ -23,7 +23,7 @@ use std::sync::Arc;
 use mortis_pms::{Cpn, Cpv, DepAtom, Slot, SlotDep};
 use mortis_store::cache::RepoIndex;
 use mortis_store::config::PortageConfig;
-use mortis_store::packages::BinpkgIndex;
+use mortis_store::packages::{BinpkgIndex, UserPatchCache, merge_packages_header_iuse_vars};
 use mortis_store::use_eval::{EffectiveUse, UseEvaluator};
 use mortis_store::vdb::VdbIndex;
 use resolvo::{
@@ -178,6 +178,15 @@ pub(super) struct ProviderState {
     /// `(dep_cpn, old_slot, new_slot)` (`true` = an in-scope installed consumer
     /// pins `old_slot`, suppressing speculative new-slot rebuilds).
     pub(super) new_slot_pinned_cache: HashMap<(Cpn, String, String), bool>,
+    /// `/etc/portage/patches` digests for `--binpkg-respect-user-patches`
+    /// (`None` when binpkgs are off or `--binpkg-respect-user-patches=n`).
+    // Read by the `binpkg_meta.rs` H7 check (w2-solver-binpkg); drop this
+    // `allow` when that hook lands at Wave 2 integration.
+    #[allow(dead_code)]
+    pub(super) user_patches: Option<UserPatchCache>,
+    /// Lazily computed finite `--deep=<N>` BFS depths of `(Cpn, Slot)` keys
+    /// (only populated when `request.deep_limit` is set).
+    pub(super) deep_limit_depths: Option<HashMap<(Cpn, String), usize>>,
 }
 
 /// Result of Stage A + Stage B resolution (`OrderedPlan` or `ConflictReport` plus timings).
@@ -240,7 +249,6 @@ pub(crate) struct PortageProvider<'a> {
     pub(super) banned_unequiv_binpkg_idxs: HashSet<usize>,
     /// Whether `--rebuild-if-new-slot` is active (Portage default `true`:
     /// `_emerge/create_depgraph_params.py:131-133`).
-    /// Wave 2 hook: initialize from `request.rebuild_if_new_slot.unwrap_or(true)`.
     pub(crate) rebuild_if_new_slot: bool,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
@@ -256,7 +264,21 @@ impl<'a> PortageProvider<'a> {
         broot_vdb: Option<Arc<VdbIndex>>,
         set_cache: &mut SetExpansionCache<'_>,
     ) -> Self {
-        let evaluator = UseEvaluator::new(&data.config);
+        // `--usepkgonly` propagates binhost `Packages` header implicit IUSE /
+        // `USE_EXPAND*` / `ARCH` into config defaults (Portage
+        // `actions.py:2990-2994`, `bintree.py:2340-2359` `_propagate_config`).
+        let (evaluator, host_arch) =
+            if request.usepkgonly && !data.binpkgs.propagated_header.is_empty() {
+                let mut config = data.config.clone();
+                merge_packages_header_iuse_vars(&data.binpkgs.propagated_header, &mut config.vars);
+                let arch = host_arch_from_config(&config).map(str::to_owned);
+                (UseEvaluator::new(&config), arch)
+            } else {
+                (
+                    UseEvaluator::new(&data.config),
+                    host_arch_from_config(&data.config).map(str::to_owned),
+                )
+            };
         let repo_priorities = data
             .config
             .repos
@@ -309,24 +331,28 @@ impl<'a> PortageProvider<'a> {
             .collect();
 
         let binpkgs_on = request.usepkg
-            || request.getbinpkg
             || request.usepkgonly
-            || data.config.features.contains("getbinpkg");
+            || request.remote_binpkgs_enabled(data.config.features.contains("getbinpkg"));
         let include_vdb_bdeps = request.with_bdeps.unwrap_or(!binpkgs_on);
         let cross_root = broot_vdb.is_some();
-        // Wave 2 hook: wire `request.rebuild_if_new_slot.unwrap_or(true)`.
-        let rebuild_if_new_slot = true;
+        let rebuild_if_new_slot = request.rebuild_if_new_slot.unwrap_or(true);
         let track_new_slots = rebuild_if_new_slot && request.update && request.deep;
-        let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(
-            data,
-            &updates,
-            &evaluator,
-            &provided_cpvs,
-            vdb_effective_by_cpn.as_ref(),
-            include_vdb_bdeps,
-            cross_root,
-            track_new_slots,
-        );
+        let (subslot_bindings, vdb_bindings_by_idx) = if request.ignore_built_slot_operator_deps {
+            Default::default()
+        } else {
+            collect_subslot_bindings(
+                data,
+                &updates,
+                &evaluator,
+                &provided_cpvs,
+                vdb_effective_by_cpn.as_ref(),
+                include_vdb_bdeps,
+                cross_root,
+                track_new_slots,
+            )
+        };
+        let user_patches = (binpkgs_on && request.binpkg_respect_user_patches != Some(false))
+            .then(|| UserPatchCache::from_config(&data.config));
         let world = WorldMatcher::from_config(
             &data.config,
             &updates,
@@ -346,7 +372,7 @@ impl<'a> PortageProvider<'a> {
             .as_ref()
             .map(|v| BrootResolver::new(broot_eroot(&data.config), Arc::clone(v), &updates));
         let mut arena = InternArena::default();
-        arena.host_arch = host_arch_from_config(&data.config).map(str::to_owned);
+        arena.host_arch = host_arch;
 
         Self {
             data,
@@ -393,6 +419,8 @@ impl<'a> PortageProvider<'a> {
                 vdb_kept_dependents_cache: HashMap::new(),
                 dynamic_vdb_deps_cache: HashMap::new(),
                 new_slot_pinned_cache: HashMap::new(),
+                user_patches,
+                deep_limit_depths: None,
             }),
         }
     }
@@ -803,14 +831,12 @@ impl<'a> PortageProvider<'a> {
     }
 
     pub(crate) fn binpkgs_enabled(&self) -> bool {
-        self.request.usepkg
-            || self.request.getbinpkg
-            || self.request.usepkgonly
-            || self.data.config.features.contains("getbinpkg")
+        self.request.usepkg || self.request.usepkgonly || self.remote_binpkgs_enabled()
     }
 
     pub(crate) fn remote_binpkgs_enabled(&self) -> bool {
-        self.request.getbinpkg || self.data.config.features.contains("getbinpkg")
+        self.request
+            .remote_binpkgs_enabled(self.data.config.features.contains("getbinpkg"))
     }
 
     pub(super) fn binpkg_respect_use(&self) -> bool {
@@ -827,11 +853,15 @@ impl<'a> PortageProvider<'a> {
 
     /// True when rebuilt binary packages (`BUILD_TIME != installed BUILD_TIME`)
     /// should replace installed packages (Portage `create_depgraph_params.py:178-186`:
-    /// explicit `--rebuilt-binaries=y`, or automatic under `-uDK`/`-uDG`).
+    /// explicit `--rebuilt-binaries=y`, or automatic under `-uDK`/`-uDG` with
+    /// unlimited `--deep`).
     pub(super) fn rebuilt_binaries_enabled(&self) -> bool {
-        self.request
-            .rebuilt_binaries
-            .unwrap_or(self.request.usepkgonly && self.request.update && self.request.deep)
+        self.request.rebuilt_binaries.unwrap_or(
+            self.request.usepkgonly
+                && self.request.update
+                && self.request.deep
+                && self.request.deep_limit.is_none(),
+        )
     }
 
     /// True when binary packages with outdated dependencies vs live ebuilds
@@ -867,4 +897,64 @@ pub(crate) fn host_arch_from_config(config: &PortageConfig) -> Option<&str> {
         .map(|t| t.trim_start_matches('~'))
         .filter(|t| !t.is_empty())
         .or(arch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sets::SetExpansionCache;
+
+    #[test]
+    fn h7_user_patch_cache_gating_and_digest() {
+        let dir =
+            std::env::temp_dir().join(format!("mortis-h7-provider-test-{}", std::process::id()));
+        let patch_dir = dir.join("etc/portage/patches/app-misc/foo");
+        std::fs::create_dir_all(&patch_dir).unwrap();
+        std::fs::write(patch_dir.join("01-fix.patch"), b"--- a\n+++ b\n").unwrap();
+
+        let data = SolverData {
+            config: PortageConfig {
+                config_root: dir.clone(),
+                ..Default::default()
+            },
+            repos: RepoIndex::from_packages(Vec::new()),
+            vdb: VdbIndex::from_packages(Vec::new()),
+            binpkgs: BinpkgIndex::from_packages(Vec::new()),
+        };
+        let cpv: Cpv = "app-misc/foo-1.0".parse().unwrap();
+        let filters = ResolveFilters::default();
+
+        // Binpkgs off -> None (zero syscalls).
+        let req_off = ResolveRequest::default();
+        let mut sc = SetExpansionCache::new(&mortis_store::config::PortageSetExpander);
+        let p_off = PortageProvider::new(&data, &req_off, filters.clone(), None, &mut sc);
+        assert!(p_off.state.borrow().user_patches.is_none());
+
+        // Binpkgs on + explicit `--binpkg-respect-user-patches=n` -> None (zero syscalls).
+        let req_no = ResolveRequest {
+            usepkg: true,
+            binpkg_respect_user_patches: Some(false),
+            ..Default::default()
+        };
+        let p_no = PortageProvider::new(&data, &req_no, filters.clone(), None, &mut sc);
+        assert!(p_no.state.borrow().user_patches.is_none());
+
+        // Binpkgs on + default (`None`) -> populated once and returns patch digest.
+        let req_on = ResolveRequest {
+            usepkg: true,
+            ..Default::default()
+        };
+        let p_on = PortageProvider::new(&data, &req_on, filters, None, &mut sc);
+        let digest = p_on
+            .state
+            .borrow_mut()
+            .user_patches
+            .as_mut()
+            .expect("user_patches populated when binpkgs enabled")
+            .digest(&cpv, "0")
+            .to_owned();
+        assert!(!digest.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

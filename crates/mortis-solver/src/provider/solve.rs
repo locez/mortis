@@ -469,6 +469,12 @@ impl PortageProvider<'_> {
             }
         }
         if tighten_dep {
+            let deep_limit = (!self.request.empty_tree)
+                .then_some(self.request.deep_limit)
+                .flatten();
+            if deep_limit.is_some() {
+                self.ensure_deep_limit_depths();
+            }
             let st = self.state.borrow();
             let mut flat = Vec::new();
             for &sid in solution {
@@ -477,6 +483,17 @@ impl PortageProvider<'_> {
                     SolvableEntry::AnyOfBranch { .. }
                 ) {
                     continue;
+                }
+                if let Some(limit) = deep_limit
+                    && let Some(m) = st.meta.get(&sid)
+                {
+                    let parent_depth = st
+                        .deep_limit_depths
+                        .as_ref()
+                        .and_then(|d| d.get(&(m.cpv.cpn(), m.slot.slot.clone())).copied());
+                    if !parent_depth.is_some_and(|d| d < limit) {
+                        continue;
+                    }
                 }
                 let Some(typed) = st.solvable_typed_deps.get(&sid) else {
                     continue;
@@ -565,7 +582,7 @@ impl PortageProvider<'_> {
         }
 
         let slots = self.effective_slots_for_atom(atom, is_root);
-        let prefer_installed = self.prefer_installed_slot(is_root);
+        let prefer_installed = self.prefer_installed_slot_for_cpn(is_root, &atom.cpn);
         let mut ranked: Vec<(bool, bool, Version, String)> = Vec::new();
         for s in slots {
             let best_non_vdb = self

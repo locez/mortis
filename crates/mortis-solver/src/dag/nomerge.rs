@@ -550,31 +550,34 @@ fn live_active_exprs_for_vdb(
     }
 
     let cross_root = provider.is_cross_root();
-    let mut fields: Vec<(&str, LiveExprFilter)> = if !provider.request.deep {
-        let mut f = vec![
-            (sub.rdepend.as_str(), LiveExprFilter::VdbSatisfied),
-            (sub.pdepend.as_str(), LiveExprFilter::VdbSatisfied),
-        ];
-        if !cross_root {
-            f.push((sub.idepend.as_str(), LiveExprFilter::VdbSatisfied));
-        }
-        f
-    } else {
-        let mut f = vec![
-            (sub.rdepend.as_str(), LiveExprFilter::All),
-            (sub.pdepend.as_str(), LiveExprFilter::All),
-        ];
-        if !cross_root {
-            f.push((sub.idepend.as_str(), LiveExprFilter::All));
-        }
-        if provider.include_vdb_bdeps() {
-            f.push((sub.depend.as_str(), LiveExprFilter::SatisfiableBdep));
+    let mut fields: Vec<(&str, LiveExprFilter)> =
+        if !provider.request.deep || !provider.vdb_within_deep_limit(vdb_idx) {
+            let mut f = vec![
+                (sub.rdepend.as_str(), LiveExprFilter::VdbSatisfied),
+                (sub.pdepend.as_str(), LiveExprFilter::VdbSatisfied),
+            ];
             if !cross_root {
-                f.push((sub.bdepend.as_str(), LiveExprFilter::SatisfiableBdep));
+                f.push((sub.idepend.as_str(), LiveExprFilter::VdbSatisfied));
             }
-        }
-        f
-    };
+            f
+        } else {
+            let mut f = vec![
+                (sub.rdepend.as_str(), LiveExprFilter::All),
+                (sub.pdepend.as_str(), LiveExprFilter::All),
+            ];
+            if !cross_root {
+                f.push((sub.idepend.as_str(), LiveExprFilter::All));
+            }
+            if provider.include_vdb_bdeps() {
+                if !provider.depend_targets_broot(&vdb.eapi) {
+                    f.push((sub.depend.as_str(), LiveExprFilter::SatisfiableBdep));
+                }
+                if !cross_root {
+                    f.push((sub.bdepend.as_str(), LiveExprFilter::SatisfiableBdep));
+                }
+            }
+            f
+        };
 
     let mut out = Vec::new();
     for (raw, filter) in fields.drain(..) {

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Blocker, Cpn, Cpv, SlotDep, Version, parse_dep_expr};
+use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, DepExpr, SlotDep, Version, parse_dep_expr};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 use resolvo::{
@@ -17,7 +17,8 @@ use super::{CandidateMeta, PortageProvider, SolverData};
 use crate::intern::VersionSetKey;
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
 use crate::updates::{
-    ScopedUpdates, canonical_vdb_idx, rewrite_dep_expr, vdb_indices_for_effective_cpn,
+    IndexedUpdates, ScopedUpdates, canonical_vdb_idx, rewrite_dep_expr,
+    vdb_indices_for_effective_cpn,
 };
 
 /// One concrete bound `:slot/subslot=` dependency atom on a target `(Cpn, Slot)`.
@@ -450,6 +451,21 @@ pub(super) fn built_vdb_use_sets(
 }
 
 impl PortageProvider<'_> {
+    /// Applies `profiles/updates` to a built (VDB/binpkg) dependency expression
+    /// and, under `--ignore-built-slot-operator-deps=y`, drops recorded built
+    /// `:slot/subslot=` parts (Portage `dep/_slot_operator.py:50-58`,
+    /// `depgraph.py:6048-6053`).
+    pub(super) fn rewrite_built_dep_expr(
+        &self,
+        updates: &IndexedUpdates,
+        expr: &mut DepExpr<DepAtom>,
+    ) {
+        rewrite_dep_expr(updates, expr);
+        if self.request.ignore_built_slot_operator_deps {
+            strip_built_slot_operator_deps(expr);
+        }
+    }
+
     /// Builds a lazy `resolvo::ConditionId` that fires iff every active branch
     /// of `binding` has at least one same-slot bound dep whose sub-slot changes.
     pub(super) fn build_binding_condition(
@@ -498,7 +514,10 @@ impl PortageProvider<'_> {
             return false;
         };
         let is_selective = self.is_selective();
-        let want_new_slot = self.rebuild_if_new_slot && self.request.update && self.request.deep;
+        let want_new_slot = self.rebuild_if_new_slot
+            && self.request.update
+            && self.request.deep
+            && self.vdb_within_deep_limit(vdb_idx);
         for &bi in binding_idxs {
             let b = &self.subslot_bindings[bi];
             if b.branches.is_empty() {
@@ -511,7 +530,8 @@ impl PortageProvider<'_> {
                         let dep_will_upgrade = self.request.empty_tree
                             || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
                             || ((self.request.update || self.request.newrepo)
-                                && (self.request.deep
+                                && ((self.request.deep
+                                    && self.slot_within_deep_limit(&dep.dep_cpn, &dep.dep_slot))
                                     || self.root_target_slots.contains(&dep_key)));
                         dep_will_upgrade
                             && self
@@ -732,6 +752,19 @@ impl PortageProvider<'_> {
                     }
                 }
             }
+        }
+    }
+}
+
+pub(super) fn strip_built_slot_operator_deps(expr: &mut DepExpr<DepAtom>) {
+    match expr {
+        DepExpr::Item(atom) => {
+            if matches!(atom.slot, Some(SlotDep::SlotSubslotEqual(..))) {
+                atom.slot = None;
+            }
+        }
+        DepExpr::AllOf(items) | DepExpr::AnyOf(items) | DepExpr::UseCond { body: items, .. } => {
+            items.iter_mut().for_each(strip_built_slot_operator_deps);
         }
     }
 }

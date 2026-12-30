@@ -91,6 +91,16 @@ impl PortageProvider<'_> {
         }
     }
 
+    pub(super) fn prefer_installed_slot_for_cpn(&self, is_root: bool, cpn: &Cpn) -> bool {
+        if is_root || self.request.deep_limit.is_none() {
+            return self.prefer_installed_slot(is_root);
+        }
+        if self.request.empty_tree {
+            return false;
+        }
+        !(self.request.update && self.request.deep && self.cpn_within_deep_limit(cpn))
+    }
+
     pub(super) fn matching_slots_for_cpn(
         &self,
         cpn: &Cpn,
@@ -358,14 +368,14 @@ impl PortageProvider<'_> {
         let mut slots = self.matching_slots_for_cpn(
             &atom.cpn,
             atom.slot.as_ref(),
-            self.prefer_installed_slot(is_root),
+            self.prefer_installed_slot_for_cpn(is_root, &atom.cpn),
         );
         // In selective mode the highest visible ebuild can pull in a new
         // slot only when it changes the installed package's origin.
         if self.request.newrepo
             && !self.request.update
             && !self.request.usepkgonly
-            && (is_root || self.request.deep)
+            && (is_root || (self.request.deep && self.cpn_within_deep_limit(&atom.cpn)))
             && slots.len() > 1
             && let Some(best) = self.best_newrepo_ebuild(atom)
             && let Some((vi, installed)) = self
@@ -384,7 +394,7 @@ impl PortageProvider<'_> {
         if self.request.changed_slot && atom.slot.as_ref().and_then(SlotDep::slot).is_none() {
             let mut drop_slots: HashSet<String> = HashSet::new();
             for s in &slots {
-                let in_scope = self.request.deep
+                let in_scope = (self.request.deep && self.slot_within_deep_limit(&atom.cpn, s))
                     || self
                         .root_target_slots
                         .contains(&(atom.cpn.clone(), s.clone()));

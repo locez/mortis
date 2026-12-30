@@ -129,7 +129,35 @@ impl DependencyProvider for PortageProvider<'_> {
                 if let Some(cached) = self.state.borrow().slot_candidates.get(&name).cloned() {
                     return Some(cached);
                 }
-                let built = self.build_pkg_slot_candidates(name, &cpn, &slot);
+                let mut built = self.build_pkg_slot_candidates(name, &cpn, &slot);
+                // Finite `--deep=<N>` (Portage `depgraph.py:3822, 7387-7402`):
+                // packages beyond depth N are still satisfied if pulled by a
+                // merging parent, but must not receive deep upgrade/rebuild
+                // preferences over an already-installed VDB candidate.
+                if self.request.deep_limit.is_some()
+                    && !self.request.empty_tree
+                    && !self.slot_within_deep_limit(&cpn, &slot)
+                {
+                    let mut st = self.state.borrow_mut();
+                    if let Some(vdb_sid) = built
+                        .candidates
+                        .iter()
+                        .copied()
+                        .find(|s| st.meta.get(s).is_some_and(|m| m.is_vdb))
+                        && let Some(m) = st.meta.get(&vdb_sid)
+                        && m.excluded.is_none()
+                        && !m.speculative_subslot_rebuild
+                    {
+                        let mut adjusted = (**m).clone();
+                        adjusted.upgrade_ver_preferred = false;
+                        adjusted.same_ver_rebuild_preferred = false;
+                        adjusted.repo_change_preferred = None;
+                        adjusted.masked_downgrade_preferred = false;
+                        adjusted.rebuilt_binpkg_preferred = false;
+                        st.meta.insert(vdb_sid, std::rc::Rc::new(adjusted));
+                        built.favored = Some(vdb_sid);
+                    }
+                }
                 self.state
                     .borrow_mut()
                     .slot_candidates
@@ -355,8 +383,11 @@ impl DependencyProvider for PortageProvider<'_> {
                             Some((*class, &mut typed)),
                         );
                     }
-                } else if !self.request.deep && !self.request.empty_tree {
-                    // Non-deep cutoff: never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
+                } else if (!self.request.deep || !self.vdb_within_deep_limit(vdb_idx))
+                    && !self.request.empty_tree
+                {
+                    // Non-deep cutoff (or beyond finite `--deep=<N>`, Portage
+                    // `depgraph.py:3834`): never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
                     // or VDB DEPEND/BDEPEND unless this VDB package was pulled in by
                     // the kept-VDB reverse-dependency integrity guard (`complete_if_new_ver`/
                     // `complete_if_new_use` / `--complete-graph`). Otherwise keep only tracked
@@ -419,7 +450,7 @@ impl DependencyProvider for PortageProvider<'_> {
                         if !full_vdb_sat && !want_bindings && !want_blockers {
                             continue;
                         }
-                        rewrite_dep_expr(vdb_updates, &mut expr);
+                        self.rewrite_built_dep_expr(vdb_updates, &mut expr);
                         let grounded = ground_dep_expr(&expr, &enabled);
                         if full_vdb_sat {
                             let filtered = if self.request.complete_graph == Some(true) {
@@ -503,7 +534,7 @@ impl DependencyProvider for PortageProvider<'_> {
                         if !active {
                             continue;
                         }
-                        rewrite_dep_expr(vdb_updates, &mut expr);
+                        self.rewrite_built_dep_expr(vdb_updates, &mut expr);
                         let grounded = ground_dep_expr(&expr, &enabled);
                         if optional_bdep {
                             let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
@@ -568,7 +599,7 @@ impl DependencyProvider for PortageProvider<'_> {
                     }
                     match parse_dep_expr(raw) {
                         Ok(mut expr) => {
-                            rewrite_dep_expr(pkg_updates, &mut expr);
+                            self.rewrite_built_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
                             if optional_bdep {
                                 let filtered = self.filter_satisfiable_bdep_exprs(&grounded);

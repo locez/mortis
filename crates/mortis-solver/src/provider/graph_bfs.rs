@@ -480,7 +480,7 @@ impl PortageProvider<'_> {
         let mut atoms = Vec::new();
         while let Some(cand) = queue.pop_front() {
             atoms.clear();
-            self.collect_bfs_unconditional_atoms(&cand, &mut atoms);
+            self.collect_bfs_unconditional_atoms(&cand, false, &mut atoms);
             for atom in &atoms {
                 if self.is_grounded_provided(atom) {
                     continue;
@@ -522,6 +522,16 @@ impl PortageProvider<'_> {
     }
 
     fn preferred_bfs_candidate(&self, cpn: &Cpn, slot: &str) -> Option<BfsCandidate> {
+        let within_deep = self.request.deep && self.slot_within_deep_limit(cpn, slot);
+        self.preferred_bfs_candidate_with_scope(cpn, slot, within_deep)
+    }
+
+    fn preferred_bfs_candidate_with_scope(
+        &self,
+        cpn: &Cpn,
+        slot: &str,
+        deep_in_scope: bool,
+    ) -> Option<BfsCandidate> {
         let vdb_opt = self
             .canonical_vdb_idx_for_slot(cpn, slot)
             .map(|vi| (vi, self.cached_vdb_meta(vi)));
@@ -531,7 +541,7 @@ impl PortageProvider<'_> {
         let is_root = self.root_target_slots.contains(&slot_key);
         let is_reinstall_target = self.reinstall_target_slots.contains(&slot_key);
         let is_preserved = self.preserved_slots.contains(&slot_key);
-        let want_check = is_root || self.request.deep;
+        let want_check = is_root || deep_in_scope;
 
         if let Some((vdb_idx, vdb_meta)) = &vdb_opt {
             if self.is_vdb_cli_excluded(*vdb_idx) {
@@ -603,10 +613,32 @@ impl PortageProvider<'_> {
         best
     }
 
-    fn collect_bfs_unconditional_atoms(&self, cand: &BfsCandidate, out: &mut Vec<GroundedAtom>) {
+    /// Collects positive atoms of `cand`'s active deps. `depth_scan` (finite
+    /// `--deep=<N>` depth BFS) also follows `|| ( ... )` alternatives and skips
+    /// the installed-package recursion gate.
+    fn collect_bfs_unconditional_atoms(
+        &self,
+        cand: &BfsCandidate,
+        depth_scan: bool,
+        out: &mut Vec<GroundedAtom>,
+    ) {
+        let cross_root = self.is_cross_root();
+        let enabled = &cand.meta().eff_use.enabled;
+        let strip_built_slots = self.request.ignore_built_slot_operator_deps
+            && matches!(cand, BfsCandidate::Vdb { .. } | BfsCandidate::Binpkg { .. });
+        let mut parse = |raw: &str, updates: &IndexedUpdates, out: &mut Vec<GroundedAtom>| {
+            parse_unconditional_atoms_into(
+                raw,
+                enabled,
+                updates,
+                depth_scan,
+                strip_built_slots,
+                out,
+            );
+        };
         match cand {
-            BfsCandidate::Vdb { vdb_idx, meta } => {
-                if !self.request.deep {
+            BfsCandidate::Vdb { vdb_idx, .. } => {
+                if !depth_scan && (!self.request.deep || !self.vdb_within_deep_limit(*vdb_idx)) {
                     return;
                 }
                 let vdb = &self.data.vdb.packages[*vdb_idx];
@@ -628,90 +660,63 @@ impl PortageProvider<'_> {
                     ),
                 };
                 let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-                let vdb_updates = self.updates.for_repo(vdb_repo);
-                let cross_root = self.is_cross_root();
-                for raw in [rdepend, pdepend] {
-                    parse_unconditional_atoms_into(
-                        raw,
-                        &meta.eff_use.enabled,
-                        Some(vdb_updates),
-                        out,
-                    );
-                }
+                let updates = self.updates.for_repo(vdb_repo);
+                parse(rdepend, updates, out);
+                parse(pdepend, updates, out);
                 if !cross_root {
-                    parse_unconditional_atoms_into(
-                        idepend,
-                        &meta.eff_use.enabled,
-                        Some(vdb_updates),
-                        out,
-                    );
+                    parse(idepend, updates, out);
                 }
                 if self.include_vdb_bdeps() {
+                    let depend = self.target_root_depend(depend, &vdb.eapi);
+                    self.collect_optional_bdep_atoms(depend, bdepend, &mut parse, updates, out);
+                }
+            }
+            BfsCandidate::Binpkg { binpkg_idx, .. } => {
+                let pkg = &self.data.binpkgs.packages[*binpkg_idx];
+                let updates = self
+                    .updates
+                    .for_repo((!pkg.repo.is_empty()).then_some(pkg.repo.as_str()));
+                parse(&pkg.rdepend, updates, out);
+                parse(&pkg.pdepend, updates, out);
+                if !cross_root {
+                    parse(&pkg.idepend, updates, out);
+                }
+                if self.include_vdb_bdeps() {
+                    let depend = self.target_root_depend(&pkg.depend, &pkg.eapi);
                     self.collect_optional_bdep_atoms(
                         depend,
-                        bdepend,
-                        &meta.eff_use.enabled,
-                        Some(vdb_updates),
+                        &pkg.bdepend,
+                        &mut parse,
+                        updates,
                         out,
                     );
                 }
             }
-            BfsCandidate::Binpkg { binpkg_idx, meta } => {
-                let pkg = &self.data.binpkgs.packages[*binpkg_idx];
-                let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-                let pkg_updates = self.updates.for_repo(pkg_repo);
-                for raw in [pkg.rdepend.as_str(), pkg.pdepend.as_str()] {
-                    parse_unconditional_atoms_into(
-                        raw,
-                        &meta.eff_use.enabled,
-                        Some(pkg_updates),
-                        out,
-                    );
-                }
-                if !self.is_cross_root() {
-                    parse_unconditional_atoms_into(
-                        pkg.idepend.as_str(),
-                        &meta.eff_use.enabled,
-                        Some(pkg_updates),
-                        out,
-                    );
-                }
-                if self.include_vdb_bdeps() {
-                    self.collect_optional_bdep_atoms(
-                        pkg.depend.as_str(),
-                        pkg.bdepend.as_str(),
-                        &meta.eff_use.enabled,
-                        Some(pkg_updates),
-                        out,
-                    );
-                }
-            }
-            BfsCandidate::Ebuild { repo_idx, meta } => {
+            BfsCandidate::Ebuild { repo_idx, .. } => {
                 let pkg = &self.data.repos.packages[*repo_idx];
-                let pkg_updates = self.updates.for_repo(Some(pkg.repo.as_str()));
-                for raw in [
-                    pkg.depend.as_str(),
-                    pkg.rdepend.as_str(),
-                    pkg.pdepend.as_str(),
-                ] {
-                    parse_unconditional_atoms_into(
-                        raw,
-                        &meta.eff_use.enabled,
-                        Some(pkg_updates),
-                        out,
-                    );
-                }
-                if !self.is_cross_root() {
-                    for raw in [pkg.bdepend.as_str(), pkg.idepend.as_str()] {
-                        parse_unconditional_atoms_into(
-                            raw,
-                            &meta.eff_use.enabled,
-                            Some(pkg_updates),
-                            out,
-                        );
-                    }
+                let updates = self.updates.for_repo(Some(pkg.repo.as_str()));
+                parse(
+                    self.target_root_depend(&pkg.depend, &pkg.eapi),
+                    updates,
+                    out,
+                );
+                parse(&pkg.rdepend, updates, out);
+                parse(&pkg.pdepend, updates, out);
+                if !cross_root {
+                    parse(&pkg.bdepend, updates, out);
+                    parse(&pkg.idepend, updates, out);
                 }
             }
+        }
+    }
+
+    /// `DEPEND` resolved in target `ROOT` (empty when EAPI 0–6 `DEPEND` routes
+    /// to host `BROOT` under cross-root, matching `resolvo_impl.rs`).
+    fn target_root_depend<'s>(&self, depend: &'s str, eapi: &str) -> &'s str {
+        if self.depend_targets_broot(eapi) {
+            ""
+        } else {
+            depend
         }
     }
 
@@ -719,14 +724,14 @@ impl PortageProvider<'_> {
         &self,
         depend: &str,
         bdepend: &str,
-        enabled: &BTreeSet<String>,
-        updates: Option<&IndexedUpdates>,
+        parse: &mut impl FnMut(&str, &IndexedUpdates, &mut Vec<GroundedAtom>),
+        updates: &IndexedUpdates,
         out: &mut Vec<GroundedAtom>,
     ) {
         let start = out.len();
-        parse_unconditional_atoms_into(depend, enabled, updates, out);
+        parse(depend, updates, out);
         if !self.is_cross_root() {
-            parse_unconditional_atoms_into(bdepend, enabled, updates, out);
+            parse(bdepend, updates, out);
         }
         let mut keep_idx = start;
         for i in start..out.len() {
@@ -739,19 +744,34 @@ impl PortageProvider<'_> {
     }
 
     fn best_bfs_slot_for_atom(&self, atom: &GroundedAtom) -> Option<String> {
+        self.best_bfs_slot_for_atom_with_scope(atom, None)
+    }
+
+    fn best_bfs_slot_for_atom_with_scope(
+        &self,
+        atom: &GroundedAtom,
+        deep_in_scope_override: Option<bool>,
+    ) -> Option<String> {
         if let Some(exact) = atom.slot.as_ref().and_then(SlotDep::slot) {
             return Some(exact.to_owned());
         }
         let slots = self.matching_slots_for_cpn(
             &atom.cpn,
             atom.slot.as_ref(),
-            self.prefer_installed_slot(false),
+            match deep_in_scope_override {
+                Some(in_scope) => !self.request.empty_tree && !(self.request.update && in_scope),
+                None => self.prefer_installed_slot(false),
+            },
         );
         if slots.len() <= 1 {
             return slots.into_iter().next();
         }
         for s in &slots {
-            if let Some(cand) = self.preferred_bfs_candidate(&atom.cpn, s)
+            let cand = match deep_in_scope_override {
+                Some(in_scope) => self.preferred_bfs_candidate_with_scope(&atom.cpn, s, in_scope),
+                None => self.preferred_bfs_candidate(&atom.cpn, s),
+            };
+            if let Some(cand) = cand
                 && cand.meta().matches_atom(atom)
             {
                 return Some(s.clone());
@@ -759,31 +779,149 @@ impl PortageProvider<'_> {
         }
         slots.into_iter().next()
     }
+
+    pub(super) fn ensure_deep_limit_depths(&self) {
+        let Some(limit) = self.request.deep_limit else {
+            return;
+        };
+        if self.state.borrow().deep_limit_depths.is_none() {
+            let depths = self.compute_deep_limit_depths(limit);
+            self.state.borrow_mut().deep_limit_depths = Some(depths);
+        }
+    }
+
+    /// Returns the BFS depth of `(cpn, slot)` when `deep_limit` is set and
+    /// `depth <= limit`.
+    pub(crate) fn deep_limit_slot_depth(&self, cpn: &Cpn, slot: &str) -> Option<usize> {
+        self.ensure_deep_limit_depths();
+        self.state
+            .borrow()
+            .deep_limit_depths
+            .as_ref()
+            .and_then(|m| m.get(&(cpn.clone(), slot.to_owned())).copied())
+    }
+
+    /// Whether `(cpn, slot)` is within finite `--deep=<N>` upgrade/check scope
+    /// (`depth <= N`; always `true` when `deep_limit` is unset or `--emptytree`).
+    pub(crate) fn slot_within_deep_limit(&self, cpn: &Cpn, slot: &str) -> bool {
+        if self.request.deep_limit.is_none() || self.request.empty_tree {
+            return true;
+        }
+        self.deep_limit_slot_depth(cpn, slot).is_some()
+    }
+
+    /// Whether any known slot of `cpn` is within finite `--deep=<N>` scope.
+    pub(crate) fn cpn_within_deep_limit(&self, cpn: &Cpn) -> bool {
+        if self.request.deep_limit.is_none() || self.request.empty_tree {
+            return true;
+        }
+        self.ensure_deep_limit_depths();
+        let st = self.state.borrow();
+        let Some(depths) = st.deep_limit_depths.as_ref() else {
+            return true;
+        };
+        st.known_slots.get(cpn).is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|s| depths.contains_key(&(cpn.clone(), s.clone())))
+        })
+    }
+
+    /// Whether installed VDB package `vdb_idx` recurses within finite
+    /// `--deep=<N>` (`true` when `deep_limit` is unset). Portage
+    /// `depgraph.py:3834, 7387-7402`: an installed package at depth `d` from
+    /// the arguments recurses only when `d + 1 <= N`.
+    pub(crate) fn vdb_within_deep_limit(&self, vdb_idx: usize) -> bool {
+        let Some(limit) = self.request.deep_limit else {
+            return true;
+        };
+        let (eff_cpv, eff_slot) = self
+            .updates
+            .effective_vdb_cpv_slot(&self.data.vdb.packages[vdb_idx]);
+        self.deep_limit_slot_depth(&eff_cpv.cpn(), &eff_slot.slot)
+            .is_some_and(|d| d < limit)
+    }
+
+    /// Breadth-first depths of `(Cpn, Slot)` keys reachable from root targets
+    /// (following every positive edge of each preferred candidate), recording
+    /// every key within `depth <= limit`.
+    fn compute_deep_limit_depths(&self, limit: usize) -> HashMap<(Cpn, String), usize> {
+        let mut depths: HashMap<(Cpn, String), usize> = HashMap::new();
+        let mut queue: VecDeque<((Cpn, String), usize)> = VecDeque::new();
+        let mut roots: Vec<(Cpn, String)> = self.root_target_slots.iter().cloned().collect();
+        roots.sort();
+        for key in roots {
+            depths.insert(key.clone(), 0);
+            if limit > 0 {
+                queue.push_back((key, 0));
+            }
+        }
+        let mut atoms = Vec::new();
+        while let Some((key, depth)) = queue.pop_front() {
+            if depth >= limit || depths.len() >= MAX_REQUIRED_GRAPH_SLOTS {
+                continue;
+            }
+            let Some(cand) = self.preferred_bfs_candidate_with_scope(&key.0, &key.1, true) else {
+                continue;
+            };
+            atoms.clear();
+            self.collect_bfs_unconditional_atoms(&cand, true, &mut atoms);
+            let next_depth = depth + 1;
+            for atom in &atoms {
+                if self.is_grounded_provided(atom) {
+                    continue;
+                }
+                let Some(slot) = self.best_bfs_slot_for_atom_with_scope(atom, Some(true)) else {
+                    continue;
+                };
+                let dep_key = (atom.cpn.clone(), slot);
+                if !depths.contains_key(&dep_key) {
+                    depths.insert(dep_key.clone(), next_depth);
+                    if next_depth < limit {
+                        queue.push_back((dep_key, next_depth));
+                    }
+                }
+            }
+        }
+        depths
+    }
 }
 
 fn parse_unconditional_atoms_into(
     raw: &str,
     enabled: &BTreeSet<String>,
-    updates: Option<&IndexedUpdates>,
+    updates: &IndexedUpdates,
+    any_of: bool,
+    strip_built_slots: bool,
     out: &mut Vec<GroundedAtom>,
 ) {
     if raw.trim().is_empty() {
         return;
     }
     if let Ok(mut expr) = parse_dep_expr(raw) {
-        if let Some(u) = updates {
-            rewrite_dep_expr(u, &mut expr);
+        rewrite_dep_expr(updates, &mut expr);
+        if strip_built_slots {
+            super::subslot::strip_built_slot_operator_deps(&mut expr);
         }
         let grounded = ground_dep_expr(&expr, enabled);
-        collect_unconditional_positive_atoms(&grounded, out);
+        collect_unconditional_positive_atoms(&grounded, any_of, out);
     }
 }
 
-fn collect_unconditional_positive_atoms(exprs: &[GroundedExpr], out: &mut Vec<GroundedAtom>) {
+/// Collects positive atoms outside `|| ( ... )` groups (or inside them too
+/// when `any_of` is set).
+fn collect_unconditional_positive_atoms(
+    exprs: &[GroundedExpr],
+    any_of: bool,
+    out: &mut Vec<GroundedAtom>,
+) {
     for expr in exprs {
         match expr {
             GroundedExpr::Atom(a) if !a.blocker.is_blocker() => out.push((**a).clone()),
-            GroundedExpr::AllOf(v) => collect_unconditional_positive_atoms(v, out),
+            GroundedExpr::AllOf(v) => collect_unconditional_positive_atoms(v, any_of, out),
+            GroundedExpr::AnyOf(v) if any_of => {
+                collect_unconditional_positive_atoms(v, any_of, out);
+            }
             GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {}
         }
     }

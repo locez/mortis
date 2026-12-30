@@ -50,7 +50,8 @@ pub(crate) fn compute_skipped_updates(
         let in_upgrade_scope = if cur_meta.is_vdb {
             cur_meta.upgrade_ver_preferred
         } else {
-            provider.request.deep || provider.root_target_slots.contains(key)
+            (provider.request.deep && provider.slot_within_deep_limit(&key.0, &key.1))
+                || provider.root_target_slots.contains(key)
         };
         if !in_upgrade_scope {
             continue;
@@ -149,7 +150,7 @@ fn diagnose_skipped_candidate(
     let dep_fields: [&str; 5] = if cross_root {
         [
             &cand_pkg.rdepend,
-            &cand_pkg.depend,
+            target_root_depend(provider, cand_pkg),
             "",
             "",
             &cand_pkg.pdepend,
@@ -368,7 +369,12 @@ fn inspect_single_atom(
                 });
             }
             let sub_fields: [&str; 4] = if cross_root {
-                [&dep_pkg.rdepend, &dep_pkg.depend, "", ""]
+                [
+                    &dep_pkg.rdepend,
+                    target_root_depend(provider, dep_pkg),
+                    "",
+                    "",
+                ]
             } else {
                 [
                     &dep_pkg.rdepend,
@@ -683,6 +689,19 @@ fn check_reverse_atom(
     None
 }
 
+/// Cross-root `DEPEND` resolved in target `ROOT` (empty when EAPI 0–6
+/// `DEPEND` routes to host `BROOT`, matching `resolvo_impl.rs`).
+fn target_root_depend<'p>(
+    provider: &PortageProvider<'_>,
+    pkg: &'p mortis_store::cache::RepoPkg,
+) -> &'p str {
+    if provider.depend_targets_broot(&pkg.eapi) {
+        ""
+    } else {
+        &pkg.depend
+    }
+}
+
 fn diagnose_broot_deps(
     provider: &PortageProvider<'_>,
     pkg: &mortis_store::cache::RepoPkg,
@@ -690,7 +709,17 @@ fn diagnose_broot_deps(
 ) -> Option<SkipDiagnosis> {
     let broot = provider.broot()?;
     let pkg_updates = provider.updates().for_repo(Some(&pkg.repo));
-    for (dep_class, raw) in [("BDEPEND", &pkg.bdepend), ("IDEPEND", &pkg.idepend)] {
+    // EAPI 0–6 `DEPEND` targets host `BROOT` under cross-root (no `BDEPEND`).
+    let depend = if provider.depend_targets_broot(&pkg.eapi) {
+        pkg.depend.as_str()
+    } else {
+        ""
+    };
+    for (dep_class, raw) in [
+        ("BDEPEND", pkg.bdepend.as_str()),
+        ("DEPEND", depend),
+        ("IDEPEND", pkg.idepend.as_str()),
+    ] {
         if raw.trim().is_empty() {
             continue;
         }

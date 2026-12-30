@@ -317,14 +317,21 @@ pub(crate) fn compute_rebuild_causes(
                 continue;
             }
             for dep in b.all_deps() {
-                let Some((_, _, dep_meta)) =
-                    solved_by_slot.get(&(dep.dep_cpn.clone(), dep.dep_slot.clone()))
-                else {
-                    continue;
-                };
-                let new_ss = dep_meta.slot.effective_subslot();
-                if new_ss != dep.bound_subslot {
-                    let trigger_slot = format!("{}/{new_ss}", dep_meta.slot.slot);
+                // Same-slot sub-slot change, or a newly selected higher-version
+                // main slot under `--rebuild-if-new-slot=y` (`[rR]` onto `:2`).
+                let same_slot = solved_by_slot
+                    .get(&(dep.dep_cpn.clone(), dep.dep_slot.clone()))
+                    .filter(|(_, _, m)| m.slot.effective_subslot() != dep.bound_subslot);
+                let new_slots = dep
+                    .higher_slots
+                    .iter()
+                    .filter_map(|ns| solved_by_slot.get(&(dep.dep_cpn.clone(), ns.clone())));
+                for (_, _, dep_meta) in same_slot.into_iter().chain(new_slots) {
+                    let trigger_slot = format!(
+                        "{}/{}",
+                        dep_meta.slot.slot,
+                        dep_meta.slot.effective_subslot()
+                    );
                     grouped
                         .entry((dep_meta.cpv.to_string(), trigger_slot))
                         .or_default()
