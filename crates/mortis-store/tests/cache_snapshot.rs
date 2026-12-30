@@ -522,7 +522,7 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
     let snap = fx.single_snapshot();
     let valid_bytes = fs::read(&snap).unwrap();
     let layout = parse_snapshot_layout(&valid_bytes);
-    assert_eq!(layout.version, 1);
+    assert_eq!(layout.version, 2);
 
     // Case 1: Truncated snapshot silently falls back to full scan and heals.
     fs::write(&snap, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
@@ -540,15 +540,18 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
         "Original cached description"
     );
 
-    // Case 2: Unsupported snapshot version (`version = 99`) is rejected cleanly and healed to `1`.
-    let mut unsupported_blob = b"MRTS".to_vec();
-    unsupported_blob.extend_from_slice(&99u32.to_le_bytes());
-    unsupported_blob.extend_from_slice(&[0u8; 160]);
-    fs::write(&snap, &unsupported_blob).unwrap();
-    let ino_ver = file_ino(&snap);
-    let _ = load_repos(&cfg).unwrap();
-    assert_ne!(file_ino(&snap), ino_ver);
-    assert_eq!(parse_snapshot_layout(&fs::read(&snap).unwrap()).version, 1);
+    // Case 2: Unsupported snapshot version (`version = 99`) and legacy `version = 1`
+    // are rejected cleanly and healed to `2`.
+    for bad_ver in [99u32, 1u32] {
+        let mut unsupported_blob = b"MRTS".to_vec();
+        unsupported_blob.extend_from_slice(&bad_ver.to_le_bytes());
+        unsupported_blob.extend_from_slice(&[0u8; 160]);
+        fs::write(&snap, &unsupported_blob).unwrap();
+        let ino_ver = file_ino(&snap);
+        let _ = load_repos(&cfg).unwrap();
+        assert_ne!(file_ino(&snap), ino_ver, "version={bad_ver} must heal");
+        assert_eq!(parse_snapshot_layout(&fs::read(&snap).unwrap()).version, 2);
+    }
 
     // Case 3: Single bit-flip in EACH distinct snapshot section (header, meta, hot TOC,
     // cold TOC, hot chunk, cold chunk) is caught by 64-bit checksum and heals.
@@ -628,7 +631,7 @@ fn multi_chunk_snapshot_full_summary_and_query_match_fresh_and_skip_cold_chunks(
     assert_eq!(cold, fresh);
     let snap = fx.single_snapshot();
     let layout = parse_snapshot_layout(&fs::read(&snap).unwrap());
-    assert_eq!(layout.version, 1);
+    assert_eq!(layout.version, 2);
     assert_eq!(layout.chunk_count, 16);
 
     // Warm full load exercises parallel 16-chunk decode and matches fresh 100%.

@@ -109,15 +109,24 @@ fn snapshot_codec_round_trips_sorted_multi_chunk_and_empty_repos() {
          SRC_URI=https://example.invalid/openssl.tar.gz\n\
          LICENSE=Apache-2.0\nDESCRIPTION=Crypto library — naïve UTF-8 ✓\n\
          HOMEPAGE=https://example.invalid/\nREQUIRED_USE=asm? ( !debug )\n\
-         RESTRICT=test\nPROPERTIES=live\nDEFINED_PHASES=compile configure install\n",
+         RESTRICT=test\nPROPERTIES=live\nDEFINED_PHASES=compile configure install\n\
+         _md5_=0123456789abcdef0123456789ABCDEF\n",
     )
     .unwrap();
+    assert_eq!(
+        pkg1.ebuild_md5,
+        Some([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ])
+    );
     let pkg2 = parse_md5_cache_entry(
         &"app-misc/minimal-1.0".parse().unwrap(),
         "test-repo",
         "SLOT=0\n",
     )
     .unwrap();
+    assert_eq!(pkg2.ebuild_md5, None);
     let warnings = vec!["non-fatal warning".to_owned()];
 
     let encoded = encode_snapshot(&fp, &[pkg1.clone(), pkg2.clone()], &warnings).unwrap();
@@ -163,6 +172,13 @@ fn decoder_rejects_truncation_bitflips_unsupported_version_trailing_bytes_and_hu
     let h = fast_hash64(&unsupported_ver[..HEADER_LEN - 8]);
     unsupported_ver[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&h.to_le_bytes());
     assert_eq!(decode_full_bytes(&unsupported_ver, &fp), None);
+
+    // Older v1 snapshot header must be cleanly rejected so callers regenerate v2.
+    let mut legacy_v1 = valid.clone();
+    legacy_v1[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let h1 = fast_hash64(&legacy_v1[..HEADER_LEN - 8]);
+    legacy_v1[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&h1.to_le_bytes());
+    assert_eq!(decode_full_bytes(&legacy_v1, &fp), None);
 
     let mut trailing = valid.clone();
     trailing.push(0x00);

@@ -489,7 +489,7 @@ fn cfg4_overlay_volatile_partial_md5_cache_validation_and_clean_main_fast_path()
         ("app-misc/ghost-1.0".parse().unwrap(), "ov".to_owned()),
         ("app-misc/ecstale-1.0".parse().unwrap(), "ov".to_owned()),
     ];
-    let vdb_hits = load_repo_pkgs_for_vdb(&cfg, &vdb_q);
+    let vdb_hits = load_repo_pkgs_for_vdb(&cfg, &vdb_q, None);
     assert!(vdb_hits.contains_key(&0));
     assert_eq!(vdb_hits[&1].description, "FROM_EDB");
     assert!(!vdb_hits.contains_key(&2));

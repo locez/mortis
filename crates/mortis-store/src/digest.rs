@@ -68,6 +68,12 @@ impl HashAlgo {
     }
 }
 
+/// Computes the raw 16-byte MD5 digest of `data` without heap allocation
+/// (used for fast `_md5_` ebuild freshness checks).
+pub fn md5_digest(data: &[u8]) -> [u8; 16] {
+    Md5::digest(data).into()
+}
+
 #[derive(Debug)]
 enum State {
     Blake2b(Blake2b512),

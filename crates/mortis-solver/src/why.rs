@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use mortis_plan::PlanError;
 use mortis_pms::Cpn;
+use mortis_store::cache::{EbuildHydrator, PortageHydrator};
 use mortis_store::config::{PortageConfig, PortageSetExpander, SetPluginExpander};
 use mortis_store::vdb::VdbIndex;
 use serde::Serialize;
@@ -131,7 +132,7 @@ pub struct WhyReport {
 /// `pkg:slot` (`python:3.13`), `cat/pkg:slot` (`dev-lang/python:3.13`),
 /// `pkg::repo` (`mortis-bin::locez`), or versioned atoms (`=dev-lang/python-3.13.2`).
 pub fn why(config: &PortageConfig, vdb: &VdbIndex, target: &str) -> Result<WhyReport, PlanError> {
-    why_with_expander(config, vdb, target, &PortageSetExpander)
+    why_with_expander(config, vdb, target, &PortageSetExpander, &PortageHydrator)
 }
 
 pub(crate) fn why_with_expander(
@@ -139,6 +140,7 @@ pub(crate) fn why_with_expander(
     vdb: &VdbIndex,
     target: &str,
     expander: &dyn SetPluginExpander,
+    hydrator: &dyn EbuildHydrator,
 ) -> Result<WhyReport, PlanError> {
     let t0 = Instant::now();
     let trimmed = target.trim();
@@ -148,7 +150,7 @@ pub(crate) fn why_with_expander(
         ));
     }
 
-    let (effective_vdb, live_repo_map) = apply_dynamic_deps(config, vdb);
+    let (effective_vdb, live_repo_map) = apply_dynamic_deps(config, vdb, hydrator);
     let vdb = effective_vdb.as_ref();
     let updates = ScopedUpdates::from_config(config);
 
@@ -166,7 +168,7 @@ pub(crate) fn why_with_expander(
         }
     };
 
-    let mut ctx = DepcleanCtx::new(config, vdb, true, Some(&live_repo_map));
+    let mut ctx = DepcleanCtx::new(config, vdb, true, Some(&live_repo_map), hydrator);
     let empty_use = BTreeSet::new();
     let grounded = GroundedAtom::from_dep_atom(&atom, &empty_use);
     let mut hits = ctx.matching_vdb_indices(&grounded);

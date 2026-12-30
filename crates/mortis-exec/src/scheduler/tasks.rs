@@ -674,6 +674,7 @@ mod tests {
                 restrict: restrict_s.into(),
                 properties: String::new(),
                 defined_phases: vec!["test".into()],
+                ebuild_md5: None,
             }
         };
         let data = SolverData {
@@ -752,6 +753,7 @@ mod tests {
                 restrict: restrict_s.into(),
                 properties: props_s.into(),
                 defined_phases: vec!["compile".into(), "test".into(), "install".into()],
+                ebuild_md5: None,
             }
         };
 

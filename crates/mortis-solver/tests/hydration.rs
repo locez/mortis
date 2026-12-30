@@ -120,6 +120,7 @@ fn overlay_pkg(cpv_str: &str, rdepend: &str) -> RepoPkg {
         defined_phases: Vec::new(),
         description: String::new(),
         homepage: String::new(),
+        ebuild_md5: None,
     }
 }
 

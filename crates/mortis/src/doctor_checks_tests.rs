@@ -80,6 +80,7 @@ fn check_redundant_accept_keywords_uses_evaluator_for_testing_live_default_and_p
         restrict: String::new(),
         properties: String::new(),
         defined_phases: Vec::new(),
+        ebuild_md5: None,
     };
 
     let testing = mk_pkg("app-misc/testing-1.0", "~amd64");

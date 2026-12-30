@@ -12,7 +12,7 @@ use mortis_solver::{
     SolverConfig, WhyAllDependent, WhyAllEdge, WhyAllReport, WhyChain, WhyReport, WhyTarget, why,
     why_all,
 };
-use mortis_store::cache::load_repos;
+use mortis_store::cache::{PortageHydrator, load_repos};
 use mortis_store::vdb::load_vdb;
 
 use super::card::default_repo_name;
@@ -72,13 +72,17 @@ fn run_why_all(
         args.color,
     );
     let eroot = config.eroot();
-    let (repos, vdb) = std::thread::scope(|s| -> Result<_, String> {
+    let (mut repos, vdb) = std::thread::scope(|s| -> Result<_, String> {
         let hr = s.spawn(|| load_repos(&config));
         let hv = s.spawn(|| load_vdb(&eroot));
         let repos = join_loader(hr, "repo")?.map_err(|e| format!("repos: {e}"))?;
         let vdb = join_loader(hv, "vdb")?.map_err(|e| format!("vdb: {e}"))?;
         Ok((repos, vdb))
     })?;
+    if !vdb.by_cpn.is_empty() && repos.has_md5_entries() {
+        let vdb_cpns: Vec<_> = vdb.by_cpn.keys().cloned().collect();
+        repos.refresh_stale_ebuilds_for_cpns(&config, &vdb_cpns, &PortageHydrator);
+    }
     let res = why_all(&config, &repos, &vdb, &args.target).map_err(format_plan_error);
     spin.stop();
     let mut report = res?;

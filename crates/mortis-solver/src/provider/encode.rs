@@ -66,7 +66,7 @@ impl PortageProvider<'_> {
     }
 
     pub(super) fn record_missed_uncached(&self, cpn: &Cpn) {
-        if self.data.repos.has_uncached(cpn) {
+        if self.data.repos.has_uncached(cpn) || self.data.repos.has_unvalidated_md5(cpn) {
             self.state
                 .borrow_mut()
                 .missed_uncached_cpns

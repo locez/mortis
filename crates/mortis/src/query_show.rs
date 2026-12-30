@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 
 use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
-use mortis_store::cache::{RepoPkg, UncachedEbuild, load_repos_for_query};
+use mortis_store::cache::{PortageHydrator, RepoPkg, UncachedEbuild, load_repos_for_query};
 use mortis_store::fuzzy::suggest_cpns;
 use mortis_store::packages::{BinpkgEntry, load_binpkgs};
 use mortis_store::use_desc::UseDescIndex;
@@ -179,7 +179,7 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
     let vdb = vdb_res.map_err(|e| format!("vdb: {e}"))?;
     let binpkgs = bin_res.map_err(|e| format!("binpkgs: {e}"))?;
     let all_repo_cpns = show_load.all_cpns;
-    let data = SolverData {
+    let mut data = SolverData {
         config,
         repos: show_load.index,
         vdb,
@@ -225,6 +225,12 @@ pub(crate) fn run_show(mut args: ShowArgs, cfg: SolverConfig) -> Result<u8, Stri
         }
         return Err(msg);
     };
+
+    data.repos.refresh_stale_ebuilds_for_cpns(
+        &data.config,
+        std::slice::from_ref(&cpn),
+        &PortageHydrator,
+    );
 
     let mut vdb_pkgs: Vec<&VdbPkg> = data
         .vdb

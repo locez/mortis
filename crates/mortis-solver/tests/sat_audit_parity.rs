@@ -42,9 +42,8 @@ fn write_md5_cache(repo: &std::path::Path, cat: &str, pf: &str, slot: &str, extr
     let eb_path = repo.join(cat).join(pn).join(format!("{pf}.ebuild"));
     let body = format!("EAPI=8\nSLOT=\"{slot}\"\nKEYWORDS=\"amd64\"\nLICENSE=\"MIT\"\n{extra}");
     write_file(&eb_path, &body);
-    let cache = format!(
-        "EAPI=8\nSLOT={slot}\nKEYWORDS=amd64\nLICENSE=MIT\n{extra}_md5_=00000000000000000000000000000000\n"
-    );
+    let md5 = mortis_store::digest::HashAlgo::Md5.hex_digest(body.as_bytes());
+    let cache = format!("EAPI=8\nSLOT={slot}\nKEYWORDS=amd64\nLICENSE=MIT\n{extra}_md5_={md5}\n");
     write_file(&repo.join("metadata/md5-cache").join(cat).join(pf), &cache);
 }
 

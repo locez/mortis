@@ -141,7 +141,14 @@ pub(crate) fn run_search(mut args: SearchArgs, cfg: SolverConfig) -> Result<u8, 
     let detailed = !args.compact
         && (args.verbosity == Verbosity::Verbose || (!hits.is_empty() && hits.len() < 5));
     if detailed && (args.json || args.verbosity != Verbosity::Quiet) {
-        hydrate_detailed_cards(&config, &repos, need_full_repos, &vdb, &binpkgs, &mut hits)?;
+        hydrate_detailed_cards(
+            &config,
+            &mut repos,
+            need_full_repos,
+            &vdb,
+            &binpkgs,
+            &mut hits,
+        )?;
     }
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -661,7 +668,7 @@ fn collect_search_hits(
 /// rendering detailed cards (`1..=4` hits in Normal mode or `-v`).
 fn hydrate_detailed_cards(
     config: &PortageConfig,
-    existing_repos: &RepoIndex,
+    existing_repos: &mut RepoIndex,
     already_full_repos: bool,
     vdb: &SearchVdb,
     binpkgs: &BinpkgIndex,
@@ -671,7 +678,7 @@ fn hydrate_detailed_cards(
         return Ok(());
     }
     let matched_cpns: HashSet<_> = hits.iter().filter_map(|h| h.cpn.parse().ok()).collect();
-    let (hydrated_repos, loaded_vdb) = std::thread::scope(|s| -> Result<_, String> {
+    let (mut hydrated_repos, loaded_vdb) = std::thread::scope(|s| -> Result<_, String> {
         let hr =
             (!already_full_repos).then(|| s.spawn(|| load_repos_for_cpns(config, &matched_cpns)));
         let hv = s.spawn(|| -> HashMap<String, Vec<VdbPkg>> {
@@ -698,7 +705,9 @@ fn hydrate_detailed_cards(
         let loaded = join_loader(hv, "vdb")?;
         Ok((r, loaded))
     })?;
-    let repos_ref = hydrated_repos.as_ref().unwrap_or(existing_repos);
+    let repos_ref = hydrated_repos.as_mut().unwrap_or(existing_repos);
+    let matched_vec: Vec<_> = matched_cpns.iter().cloned().collect();
+    repos_ref.refresh_stale_ebuilds_for_cpns(config, &matched_vec, &PortageHydrator);
     let eval = UseEvaluator::new(config);
 
     for hit in hits.iter_mut() {

@@ -550,7 +550,7 @@ fn overlay_dep_cache_validates_direct_master_eclasses_and_eprefix() {
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh.uncached_len(), 0);
     let q = vec![("app-misc/ec-pkg-1.0".parse().unwrap(), "overlay".to_owned())];
-    assert_eq!(load_repo_pkgs_for_vdb(&cfg, &q).len(), 1);
+    assert_eq!(load_repo_pkgs_for_vdb(&cfg, &q, None).len(), 1);
 
     // Matching 3-tuple eclass MD5 (`flat_hash` `/var/cache/edb/dep`: name \t dir \t md5) -> fresh!
     let gentoo_eclass_dir = tmp.0.join("repos/gentoo/eclass");
@@ -570,7 +570,7 @@ fn overlay_dep_cache_validates_direct_master_eclasses_and_eprefix() {
     let stale = load_repos(&cfg).unwrap();
     assert_eq!(stale.len(), 0);
     assert_eq!(stale.uncached_len(), 1);
-    assert!(load_repo_pkgs_for_vdb(&cfg, &q).is_empty());
+    assert!(load_repo_pkgs_for_vdb(&cfg, &q, None).is_empty());
 
     // Direct-only `masters` check: removing `gentoo` from `overlay.masters`
     // (leaving 2-hop `overlay -> mid -> gentoo`) means `overlay` cannot resolve

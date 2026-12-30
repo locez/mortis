@@ -97,6 +97,7 @@ impl PortageProvider<'_> {
         eff_cpn: &Cpn,
         pkg_repo: Option<&str>,
     ) -> bool {
+        self.record_missed_uncached(eff_cpn);
         let Some(repo_idxs) = self.data.repos.by_cpn.get(eff_cpn) else {
             return false;
         };
@@ -533,6 +534,7 @@ mod tests {
             description: String::new(),
             homepage: String::new(),
             defined_phases: Vec::new(),
+            ebuild_md5: None,
         };
         let data = SolverData {
             config: base_config(),

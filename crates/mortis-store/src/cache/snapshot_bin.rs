@@ -12,7 +12,7 @@ use super::snapshot::{
 };
 
 pub(super) const MAGIC: &[u8; 4] = b"MRTS";
-pub(super) const SNAPSHOT_VERSION: u32 = 1;
+pub(super) const SNAPSHOT_VERSION: u32 = 2;
 pub(super) const NUM_CHUNKS: usize = 16;
 pub(super) const MAX_CHUNKS: usize = 64;
 pub(super) const HEADER_LEN: usize = 104;
@@ -23,8 +23,8 @@ pub(super) const MAX_TOC_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum encoded hot record bytes: 4 non-empty 1B+ strings (cat, pkg, ver, slot)
 /// + subslot tag + keywords count + empty description.
 pub(super) const MIN_HOT_REC_BYTES: u64 = 11;
-/// Minimum encoded cold record bytes: eapi + iuse count + 11 empty strings + phases count.
-pub(super) const MIN_COLD_REC_BYTES: u64 = 14;
+/// Minimum encoded cold record bytes: eapi + iuse count + 11 empty strings + phases count + ebuild_md5 tag.
+pub(super) const MIN_COLD_REC_BYTES: u64 = 15;
 /// Minimum bytes per package in a hot chunk (4B offset entry + hot record).
 pub(super) const MIN_HOT_PKG_BYTES: u64 = 4 + MIN_HOT_REC_BYTES;
 /// Minimum bytes per package in a cold chunk (4B offset entry + cold record).
@@ -436,6 +436,9 @@ impl BinWriter {
         for phase in &pkg.defined_phases {
             self.write_str(phase);
         }
+        self.write_opt(pkg.ebuild_md5.as_ref(), |w, md5| {
+            w.buf.extend_from_slice(md5);
+        });
     }
 }
 
@@ -713,6 +716,7 @@ impl<'a> BinReader<'a> {
             restrict: String::new(),
             properties: String::new(),
             defined_phases: Vec::new(),
+            ebuild_md5: None,
         })
     }
 
@@ -746,6 +750,10 @@ impl<'a> BinReader<'a> {
         pkg.restrict = self.read_string()?;
         pkg.properties = self.read_string()?;
         pkg.defined_phases = self.read_vec(1, MAX_DEFINED_PHASES_PER_PKG, Self::read_string)?;
+        pkg.ebuild_md5 = self.read_opt(|r| {
+            let bytes: [u8; 16] = r.read_exact(16)?.try_into().ok()?;
+            Some(bytes)
+        })?;
         Some(())
     }
 }

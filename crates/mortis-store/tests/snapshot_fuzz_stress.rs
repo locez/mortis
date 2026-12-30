@@ -29,7 +29,7 @@ use mortis_store::hooks::is_effective_root;
 
 const HEADER_LEN: usize = 104;
 const MAGIC: &[u8; 4] = b"MRTS";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 
 const CHILD_CASE_ENV: &str = "MORTIS_SNAP_OOM_CHILD_CASE";
@@ -349,6 +349,7 @@ fn encode_cold_record(eapi: &str, iuse_flags: &[&str]) -> Vec<u8> {
         push_str(&mut b, "");
     }
     push_varuint(&mut b, 0);
+    b.push(0); // ebuild_md5: None
     b
 }
 

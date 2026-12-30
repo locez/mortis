@@ -20,7 +20,7 @@ use super::{RepoPkg, UncachedEbuild};
 const NON_CATEGORY_DIRS: [&str; 5] = ["metadata", "profiles", "eclass", "licenses", "scripts"];
 /// Upper bound for individual `md5-cache`, `/var/cache/edb/dep`, `.ebuild`, and
 /// `.eclass` files read into memory (16 MiB).
-const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) enum ScanMode {
     /// Fast path: `<repo>/metadata/md5-cache/<cat>/<pf>` (zero `.ebuild` walks).
@@ -51,15 +51,6 @@ pub(super) struct CatChunk {
     pub(super) uncached: Vec<UncachedEbuild>,
     pub(super) warnings: Vec<String>,
     pub(super) had_io_error: bool,
-}
-
-pub(super) enum RepoCacheRoot {
-    Md5Cache(PathBuf),
-    DepCache {
-        roots: Vec<PathBuf>,
-        pregen_md5_cache: Option<PathBuf>,
-        eclass_dirs: Vec<PathBuf>,
-    },
 }
 
 /// Returns `true` when `repo`'s `cache-formats` permits reading `md5-dict`
@@ -100,62 +91,6 @@ fn cat_has_ebuild(cat_dir: &Path) -> bool {
     false
 }
 
-fn dep_cache_newer_than(dep_roots: &[PathBuf], ref_mtime: Option<SystemTime>) -> bool {
-    let update_newest = |newest: &mut Option<SystemTime>, candidate: SystemTime| {
-        if newest.is_none_or(|cur| candidate > cur) {
-            *newest = Some(candidate);
-        }
-    };
-    for root in dep_roots {
-        let Ok(rd) = fs::read_dir(root) else {
-            continue;
-        };
-        let mut has_entries = false;
-        let mut newest = fs::metadata(root).and_then(|m| m.modified()).ok();
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|n| n.starts_with('.')) {
-                continue;
-            }
-            has_entries = true;
-            let path = entry.path();
-            if let Ok(meta) = fs::metadata(&path) {
-                if let Ok(m) = meta.modified() {
-                    update_newest(&mut newest, m);
-                    if ref_mtime.is_some_and(|ts_t| m > ts_t) {
-                        return true;
-                    }
-                }
-                if meta.is_dir()
-                    && let Ok(cat_rd) = fs::read_dir(&path)
-                {
-                    for file_entry in cat_rd.flatten() {
-                        let fname = file_entry.file_name();
-                        if fname.to_str().is_some_and(|n| n.starts_with('.')) {
-                            continue;
-                        }
-                        if let Ok(m) = fs::metadata(file_entry.path()).and_then(|m| m.modified()) {
-                            update_newest(&mut newest, m);
-                            if ref_mtime.is_some_and(|ts_t| m > ts_t) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !has_entries {
-            continue;
-        }
-        match (newest, ref_mtime) {
-            (_, None) => return true,
-            (Some(dep_t), Some(ts_t)) if dep_t > ts_t => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 fn eclass_dir_newer_than(eclass_dir: &Path, ref_mtime: SystemTime) -> bool {
     let Ok(dir_meta) = fs::metadata(eclass_dir) else {
         return false;
@@ -190,8 +125,9 @@ fn eclass_dir_newer_than(eclass_dir: &Path, ref_mtime: SystemTime) -> bool {
 /// Preserves the fast snapshot path for:
 /// - synthetic `md5-cache`-only repos with zero on-disk `.ebuild` files, and
 /// - clean non-volatile main repositories (`::gentoo`) without
-///   `eclass-overrides`, missing `md5-cache` categories, or newer
-///   `/var/cache/edb/dep` overrides.
+///   `eclass-overrides`, missing `md5-cache` categories, or newer `eclass/`
+///   edits (fresh `/var/cache/edb/dep` overrides are overlaid directly after
+///   snapshot read/write and per-CPN `_md5_` staleness is validated lazily).
 ///
 /// Overlays, volatile repositories, repositories with `eclass-overrides`, and
 /// repositories with partial/stale `md5-cache` or disallowed `cache-formats`
@@ -231,17 +167,6 @@ pub(super) fn use_fast_md5_cache(config: &PortageConfig, repo: &RepoConfig) -> b
     // freshness validation catches stale `md5-cache` entries.
     if let Some(ts_t) = ts_mtime
         && eclass_dir_newer_than(&repo.location.join("eclass"), ts_t)
-    {
-        return false;
-    }
-
-    // If `/var/cache/edb/dep/<repo>` was updated more recently than
-    // `metadata/timestamp.chk` (or `timestamp.chk` is absent), walk `.ebuild`s
-    // so fresh dep-cache entries override stale `md5-cache` entries.
-    let dep_roots = resolve_dep_cache_roots(&config.eroot(), repo);
-    if !dep_roots.is_empty()
-        && repo_cats.iter().any(|(_, dir)| cat_has_ebuild(dir))
-        && dep_cache_newer_than(&dep_roots, ts_mtime)
     {
         return false;
     }
@@ -337,63 +262,6 @@ pub(super) fn run_parallel_scan(work: &[CategoryWork]) -> Vec<CatChunk> {
     collected
 }
 
-pub(super) fn lookup_vdb_query(
-    repo_map: &HashMap<&str, (&RepoConfig, RepoCacheRoot)>,
-    cpv: &Cpv,
-    repo_name: &str,
-    eclass_cache: &mut HashMap<(String, String), Option<EclassMeta>>,
-) -> Option<RepoPkg> {
-    if repo_name.is_empty() {
-        return None;
-    }
-    let &(repo, ref cache_root) = repo_map.get(repo_name)?;
-    let pf = cpv.pf();
-    match cache_root {
-        RepoCacheRoot::Md5Cache(dir) => {
-            let bytes = read_file_capped(
-                &dir.join(&cpv.category).join(&pf),
-                MAX_CACHE_FILE_BYTES,
-                "md5-cache",
-            )
-            .ok()?;
-            parse_md5_cache_entry(cpv, repo_name, &String::from_utf8_lossy(&bytes)).ok()
-        }
-        RepoCacheRoot::DepCache {
-            roots,
-            pregen_md5_cache,
-            eclass_dirs,
-        } => {
-            let ebuild = repo
-                .location
-                .join(&cpv.category)
-                .join(&cpv.package)
-                .join(format!("{pf}.ebuild"));
-            if !ebuild.is_file() {
-                return None;
-            }
-            for root in roots.iter().chain(pregen_md5_cache.iter()) {
-                let cache_path = root.join(&cpv.category).join(&pf);
-                let Ok(bytes) = read_file_capped(&cache_path, MAX_CACHE_FILE_BYTES, "dep-cache")
-                else {
-                    continue;
-                };
-                let text = String::from_utf8_lossy(&bytes);
-                if is_cache_fresh(&cache_path, &text, &ebuild, eclass_dirs, |name| {
-                    lookup_eclass_meta(
-                        eclass_cache,
-                        (repo_name.to_owned(), name.to_owned()),
-                        name,
-                        eclass_dirs,
-                    )
-                }) {
-                    return parse_md5_cache_entry(cpv, repo_name, &text).ok();
-                }
-            }
-            None
-        }
-    }
-}
-
 pub(super) fn list_subdirs(
     dir: &Path,
     skip_non_categories: bool,
@@ -430,7 +298,7 @@ fn is_entry_dir(e: &fs::DirEntry) -> bool {
         .is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()))
 }
 
-fn is_entry_file(e: &fs::DirEntry) -> bool {
+pub(super) fn is_entry_file(e: &fs::DirEntry) -> bool {
     e.file_type()
         .is_ok_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file()))
 }
@@ -622,7 +490,7 @@ fn is_valid_eclass_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
-fn lookup_eclass_meta<K: Eq + std::hash::Hash>(
+pub(super) fn lookup_eclass_meta<K: Eq + std::hash::Hash>(
     cache: &mut HashMap<K, Option<EclassMeta>>,
     key: K,
     name: &str,
@@ -654,7 +522,7 @@ enum EclassCheck<'a> {
     Mtime(i64),
 }
 
-fn is_cache_fresh(
+pub(super) fn is_cache_fresh(
     cache_path: &Path,
     cache_text: &str,
     ebuild_path: &Path,
@@ -728,6 +596,28 @@ fn is_cache_fresh(
         }
     }
     true
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses a 32-hex-character MD5 digest (case-insensitive) into 16 raw bytes.
+pub(super) fn parse_md5_hex(s: &str) -> Option<[u8; 16]> {
+    let (pairs, rem) = s.as_bytes().as_chunks::<2>();
+    if pairs.len() != 16 || !rem.is_empty() {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *slot = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
+    }
+    Some(out)
 }
 
 fn is_md5_hex(s: &str) -> bool {
@@ -807,6 +697,7 @@ pub fn parse_md5_cache_entry(cpv: &Cpv, repo: &str, text: &str) -> Result<RepoPk
     let mut restrict = String::new();
     let mut properties = String::new();
     let mut defined_phases = Vec::new();
+    let mut ebuild_md5 = None;
 
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -836,6 +727,7 @@ pub fn parse_md5_cache_entry(cpv: &Cpv, repo: &str, text: &str) -> Result<RepoPk
                     .map(str::to_owned)
                     .collect();
             }
+            "_md5_" => ebuild_md5 = parse_md5_hex(v.trim()),
             _ => {}
         }
     }
@@ -872,5 +764,6 @@ pub fn parse_md5_cache_entry(cpv: &Cpv, repo: &str, text: &str) -> Result<RepoPk
         restrict,
         properties,
         defined_phases,
+        ebuild_md5,
     })
 }

@@ -2,13 +2,14 @@
 //! `/var/cache/edb/dep` freshness checking and lazy overlay hydration).
 
 pub mod diff;
+mod freshness;
 pub mod hydrate;
 mod scan;
 mod snapshot;
 mod snapshot_bin;
 mod snapshot_codec;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use mortis_pms::{
@@ -20,12 +21,14 @@ use crate::StoreError;
 use crate::config::{PortageConfig, RepoConfig};
 
 pub use diff::{RepoTreeDiff, diff_repo_indexes, load_repos_cached_summary, load_repos_for_cpns};
+pub use freshness::StaleValidationSummary;
 pub use hydrate::{EbuildHydrator, HydrateOutput, PortageHydrator};
 pub use scan::parse_md5_cache_entry;
 
+use freshness::{DepOverlayFilter, overlay_dep_cache_for_repos};
 use scan::{
-    CategoryWork, RepoCacheRoot, ScanMode, list_subdirs, lookup_vdb_query, pregen_md5_cache_dir,
-    resolve_dep_cache_roots, resolve_eclass_dirs, run_parallel_scan, use_fast_md5_cache,
+    CategoryWork, ScanMode, list_subdirs, pregen_md5_cache_dir, resolve_dep_cache_roots,
+    resolve_eclass_dirs, run_parallel_scan, use_fast_md5_cache,
 };
 
 /// Metadata of a single ebuild loaded from `md5-cache`, `/var/cache/edb/dep`,
@@ -77,6 +80,9 @@ pub struct RepoPkg {
     pub properties: String,
     /// `DEFINED_PHASES` tokens.
     pub defined_phases: Vec<String>,
+    /// Source `.ebuild` MD5 digest recorded by `_md5_=` in `metadata/md5-cache`
+    /// or `/var/cache/edb/dep`, if present.
+    pub ebuild_md5: Option<[u8; 16]>,
 }
 
 impl RepoPkg {
@@ -136,7 +142,7 @@ pub struct UncachedEbuild {
 }
 
 /// Indexed metadata of all ebuilds across configured repositories.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct RepoIndex {
     /// All loaded ebuilds in deterministic `(repo_order, cpn, cpv)` order.
     pub packages: Vec<RepoPkg>,
@@ -146,7 +152,22 @@ pub struct RepoIndex {
     pub uncached_by_cpn: HashMap<Cpn, Vec<UncachedEbuild>>,
     /// Non-fatal warnings encountered while scanning caches.
     pub warnings: Vec<String>,
+    /// CPNs whose cached `_md5_` digests have already been verified against disk.
+    validated_cpns: HashSet<Cpn>,
+    /// Monotone hint: `true` if at least one entry carries `ebuild_md5: Some(_)`.
+    has_md5_entries: bool,
 }
+
+impl PartialEq for RepoIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.packages == other.packages
+            && self.by_cpn == other.by_cpn
+            && self.uncached_by_cpn == other.uncached_by_cpn
+            && self.warnings == other.warnings
+    }
+}
+
+impl Eq for RepoIndex {}
 
 /// Result of a targeted single-package repository load (e.g. `mortis show`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -180,11 +201,14 @@ impl RepoIndex {
                 by_cpn.insert(cpn.clone(), (start..i).collect());
             }
         }
+        let has_md5_entries = packages.iter().any(|p| p.ebuild_md5.is_some());
         Self {
             packages,
             by_cpn,
             uncached_by_cpn: HashMap::new(),
             warnings: Vec::new(),
+            validated_cpns: HashSet::new(),
+            has_md5_entries,
         }
     }
 
@@ -247,10 +271,54 @@ impl RepoIndex {
         out
     }
 
+    /// Whether at least one loaded entry carries a recorded `_md5_=` digest
+    /// eligible for lazy on-disk freshness verification.
+    pub fn has_md5_entries(&self) -> bool {
+        self.has_md5_entries
+    }
+
+    /// Whether `cpn` has cached packages with `_md5_=` digests that have not
+    /// yet been validated against on-disk `.ebuild` files.
+    pub fn has_unvalidated_md5(&self, cpn: &Cpn) -> bool {
+        self.has_md5_entries
+            && !self.validated_cpns.contains(cpn)
+            && self
+                .by_cpn
+                .get(cpn)
+                .is_some_and(|idxs| idxs.iter().any(|&i| self.packages[i].ebuild_md5.is_some()))
+    }
+
+    /// Lazily checks `_md5_` freshness against on-disk `.ebuild` files for
+    /// unvalidated `cpns`, replacing stale entries in place from fresh
+    /// `/var/cache/edb/dep` or enqueuing them into [`Self::uncached_by_cpn`]
+    /// for hydration via [`EbuildHydrator`].
+    pub fn validate_stale_ebuilds_for_cpns(
+        &mut self,
+        config: &PortageConfig,
+        cpns: &[Cpn],
+    ) -> StaleValidationSummary {
+        freshness::validate_stale_ebuilds_for_cpns(self, config, cpns)
+    }
+
+    /// Lazily checks `_md5_` freshness for unvalidated `cpns` and immediately
+    /// hydrates ONLY newly detected stale entries via `hydrator` in place,
+    /// without disturbing pre-existing uncached overlay entries.
+    pub fn refresh_stale_ebuilds_for_cpns(
+        &mut self,
+        config: &PortageConfig,
+        cpns: &[Cpn],
+        hydrator: &dyn EbuildHydrator,
+    ) -> StaleValidationSummary {
+        freshness::refresh_stale_ebuilds_for_cpns(self, config, cpns, hydrator)
+    }
+
     /// Inserts hydrated or refreshed packages into the index, replacing any
     /// duplicate `(cpv, repo)` entry in place and keeping `by_cpn` up to date.
     pub fn insert_packages(&mut self, pkgs: Vec<RepoPkg>) {
         for pkg in pkgs {
+            if pkg.ebuild_md5.is_some() {
+                self.has_md5_entries = true;
+            }
             if let Some(existing_idx) = self.by_cpn.get(&pkg.cpn).and_then(|idxs| {
                 idxs.iter()
                     .copied()
@@ -413,9 +481,11 @@ fn load_repos_inner(
         (0..config.repos.len()).map(|_| None).collect();
     let mut pending_snapshots: Vec<Option<snapshot::RepoFingerprint>> =
         vec![None; config.repos.len()];
+    let mut fast_repo_orders: Vec<usize> = Vec::new();
 
     for (repo_order, repo) in config.repos.iter().enumerate() {
         if use_fast_md5_cache(config, repo) {
+            fast_repo_orders.push(repo_order);
             let md5_cache = repo.location.join("metadata/md5-cache");
             if cache_enabled {
                 let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
@@ -619,14 +689,32 @@ fn load_repos_inner(
         }
     }
 
+    let mut index = RepoIndex::from_packages(packages);
+    index.uncached_by_cpn = uncached_by_cpn;
+    index.warnings = warnings;
+
+    if !fast_repo_orders.is_empty() {
+        let (filter, extra_cpns) = match mode {
+            LoadMode::Full | LoadMode::Summary => (DepOverlayFilter::All, None),
+            LoadMode::Query {
+                exact_cpn,
+                bare_name,
+            } => (
+                DepOverlayFilter::Query {
+                    exact_cpn,
+                    bare_name,
+                },
+                Some(&mut all_cpns),
+            ),
+        };
+        overlay_dep_cache_for_repos(config, &fast_repo_orders, filter, &mut index, extra_cpns);
+    }
+
     if matches!(mode, LoadMode::Query { .. }) {
         all_cpns.sort();
         all_cpns.dedup();
     }
 
-    let mut index = RepoIndex::from_packages(packages);
-    index.uncached_by_cpn = uncached_by_cpn;
-    index.warnings = warnings;
     Ok((index, all_cpns))
 }
 
@@ -692,66 +780,14 @@ pub fn warm_repo_snapshot(config_root: &Path, repo: &RepoConfig) -> Result<bool,
 /// Loads live repository metadata only for the specific `(cpv, repo_name)`
 /// queries (e.g. installed VDB packages for `depclean --dynamic-deps=y`) in
 /// parallel without walking full repository trees.
+///
+/// Validates `_md5_` freshness on fast `md5-cache` repositories (checking
+/// `/var/cache/edb/dep` first), and when `hydrator` is `Some`, hydrates any
+/// stale or uncached on-disk `.ebuild`s in a single batched call.
 pub fn load_repo_pkgs_for_vdb(
     config: &PortageConfig,
     queries: &[(Cpv, String)],
+    hydrator: Option<&dyn EbuildHydrator>,
 ) -> HashMap<usize, RepoPkg> {
-    if queries.is_empty() || config.repos.is_empty() {
-        return HashMap::new();
-    }
-
-    let eroot = config.eroot();
-    let repo_map: HashMap<&str, (&RepoConfig, RepoCacheRoot)> = config
-        .repos
-        .iter()
-        .filter_map(|repo| {
-            let root = if use_fast_md5_cache(config, repo) {
-                RepoCacheRoot::Md5Cache(repo.location.join("metadata/md5-cache"))
-            } else if repo.location.is_dir() {
-                let dep = resolve_dep_cache_roots(&eroot, repo);
-                let pregen_md5_cache = pregen_md5_cache_dir(repo);
-                (!dep.is_empty() || pregen_md5_cache.is_some()).then(|| {
-                    RepoCacheRoot::DepCache {
-                        roots: dep,
-                        pregen_md5_cache,
-                        eclass_dirs: resolve_eclass_dirs(repo, &config.repos),
-                    }
-                })?
-            } else {
-                return None;
-            };
-            Some((repo.name.as_str(), (repo, root)))
-        })
-        .collect();
-    if repo_map.is_empty() {
-        return HashMap::new();
-    }
-
-    let threads = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(queries.len());
-    let chunk_size = queries.len().div_ceil(threads);
-    let mut parts: Vec<Vec<(usize, RepoPkg)>> = vec![Vec::new(); threads];
-
-    std::thread::scope(|s| {
-        for (chunk_idx, (slot, slice)) in
-            parts.iter_mut().zip(queries.chunks(chunk_size)).enumerate()
-        {
-            let base = chunk_idx * chunk_size;
-            let repo_map = &repo_map;
-            s.spawn(move || {
-                let mut eclass_md5_cache = HashMap::new();
-                for (offset, (cpv, repo_name)) in slice.iter().enumerate() {
-                    if let Some(pkg) =
-                        lookup_vdb_query(repo_map, cpv, repo_name, &mut eclass_md5_cache)
-                    {
-                        slot.push((base + offset, pkg));
-                    }
-                }
-            });
-        }
-    });
-
-    parts.into_iter().flatten().collect()
+    freshness::load_repo_pkgs_for_vdb(config, queries, hydrator)
 }

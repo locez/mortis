@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, SlotDep, parse_dep_expr};
-use mortis_store::cache::{RepoPkg, load_repo_pkgs_for_vdb};
+use mortis_store::cache::{EbuildHydrator, RepoPkg, load_repo_pkgs_for_vdb};
 use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
@@ -64,6 +64,7 @@ pub(crate) fn load_live_vdb_repo_pkgs(
     config: &PortageConfig,
     vdb: &VdbIndex,
     scoped: &ScopedUpdates,
+    hydrator: &dyn EbuildHydrator,
 ) -> HashMap<usize, RepoPkg> {
     if config.repos.is_empty() || vdb.packages.is_empty() {
         return HashMap::new();
@@ -76,7 +77,7 @@ pub(crate) fn load_live_vdb_repo_pkgs(
             (eff_cpv, p.repo.clone())
         })
         .collect();
-    load_repo_pkgs_for_vdb(config, &queries)
+    load_repo_pkgs_for_vdb(config, &queries, Some(hydrator))
 }
 
 /// Substitutes live repository cache dependency strings (`DEPEND`, `RDEPEND`,
@@ -88,13 +89,14 @@ pub(crate) fn load_live_vdb_repo_pkgs(
 pub(crate) fn apply_dynamic_deps<'a>(
     config: &PortageConfig,
     vdb: &'a VdbIndex,
+    hydrator: &dyn EbuildHydrator,
 ) -> (Cow<'a, VdbIndex>, HashMap<usize, RepoPkg>) {
     if config.repos.is_empty() || vdb.packages.is_empty() {
         return (Cow::Borrowed(vdb), HashMap::new());
     }
 
     let scoped = ScopedUpdates::from_config(config);
-    let live_map = load_live_vdb_repo_pkgs(config, vdb, &scoped);
+    let live_map = load_live_vdb_repo_pkgs(config, vdb, &scoped, hydrator);
     if live_map.is_empty() {
         return (Cow::Borrowed(vdb), live_map);
     }
@@ -120,10 +122,11 @@ pub(crate) fn evaluate_vdb_visibilities(
     evaluator: &UseEvaluator,
     enabled_uses: &[BTreeSet<String>],
     primary_live: Option<&HashMap<usize, RepoPkg>>,
+    hydrator: &dyn EbuildHydrator,
 ) -> Vec<VdbVisibility> {
     let has_on_disk_repos = config.repos.iter().any(|r| r.location.is_dir());
     let owned_live = if primary_live.is_none() && has_on_disk_repos {
-        Some(load_live_vdb_repo_pkgs(config, vdb, updates))
+        Some(load_live_vdb_repo_pkgs(config, vdb, updates, hydrator))
     } else {
         None
     };
@@ -149,7 +152,7 @@ pub(crate) fn evaluate_vdb_visibilities(
     }
     let mut fallback_visible: HashSet<usize> = HashSet::new();
     if !fallback_queries.is_empty() {
-        let fb_map = load_repo_pkgs_for_vdb(config, &fallback_queries);
+        let fb_map = load_repo_pkgs_for_vdb(config, &fallback_queries, Some(hydrator));
         for (q_idx, eb) in &fb_map {
             let vdb_idx = fallback_owners[*q_idx];
             if !fallback_visible.contains(&vdb_idx) && repo_pkg_is_visible(config, evaluator, eb) {

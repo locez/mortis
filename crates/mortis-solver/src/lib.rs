@@ -261,7 +261,7 @@ impl Engine {
         let mut set_cache = sets::SetExpansionCache::new(self.set_expander.as_ref());
         if provider::exclude::ResolveFilters::from_request(request).is_err()
             || request.targets.is_empty()
-            || data.repos.uncached_by_cpn.is_empty()
+            || (data.repos.uncached_by_cpn.is_empty() && !data.repos.has_md5_entries())
         {
             let (plan, ordered, _) = resolve_internal(data, request, load_ms, &mut set_cache);
             return (plan, ordered);
@@ -278,7 +278,7 @@ impl Engine {
                 resolve_internal(data, request, total_load_ms, &mut set_cache);
             if pass == hydrate::MAX_RESOLVE_HYDRATE_PASSES
                 || missed.is_empty()
-                || data.repos.uncached_by_cpn.is_empty()
+                || (data.repos.uncached_by_cpn.is_empty() && !data.repos.has_md5_entries())
             {
                 return (plan, ordered);
             }
@@ -287,7 +287,7 @@ impl Engine {
             let t_stage2 = Instant::now();
             let summary = hydrate::hydrate_closure(data, self.hydrator.as_ref(), missed);
             total_load_ms = total_load_ms.saturating_add(t_stage2.elapsed().as_millis() as u64);
-            if summary.inserted == 0 {
+            if summary.updated == 0 {
                 plan.stats.load_ms = total_load_ms;
                 if summary.added_warnings {
                     plan.warnings
@@ -352,7 +352,13 @@ impl Engine {
     pub fn depclean(&self, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError> {
         let t0 = Instant::now();
         let (config, vdb) = self.load_config_and_vdb()?;
-        let mut plan = depclean::compute_depclean(&config, &vdb, req, self.set_expander.as_ref())?;
+        let mut plan = depclean::compute_depclean(
+            &config,
+            &vdb,
+            req,
+            self.set_expander.as_ref(),
+            self.hydrator.as_ref(),
+        )?;
         plan.elapsed_ms = t0.elapsed().as_millis() as u64;
         Ok(plan)
     }
@@ -364,7 +370,7 @@ impl Engine {
         vdb: &VdbIndex,
         req: &DepcleanRequest,
     ) -> Result<DepcleanPlan, PlanError> {
-        depclean::compute_depclean(config, vdb, req, &PortageSetExpander)
+        depclean::compute_depclean(config, vdb, req, &PortageSetExpander, &PortageHydrator)
     }
 
     /// Traces why an installed `target` package is kept on this host by loading
@@ -373,7 +379,13 @@ impl Engine {
     pub fn why(&self, target: &str) -> Result<WhyReport, PlanError> {
         let t0 = Instant::now();
         let (config, vdb) = self.load_config_and_vdb()?;
-        let mut report = why::why_with_expander(&config, &vdb, target, self.set_expander.as_ref())?;
+        let mut report = why::why_with_expander(
+            &config,
+            &vdb,
+            target,
+            self.set_expander.as_ref(),
+            self.hydrator.as_ref(),
+        )?;
         report.elapsed_ms = t0.elapsed().as_millis() as u64;
         Ok(report)
     }

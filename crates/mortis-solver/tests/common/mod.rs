@@ -126,6 +126,7 @@ impl EcoBuilder {
             defined_phases: Vec::new(),
             description: String::new(),
             homepage: String::new(),
+            ebuild_md5: None,
         };
         self.repos.push(pkg);
         PkgMut(self.repos.last_mut().unwrap())

@@ -2,7 +2,7 @@
 //! decoders.
 //!
 //! File layout (all integers little-endian, zero gaps, zero overlaps):
-//! 1. **Fixed Header** (104 bytes): `magic = b"MRTS"`, `version = 1u32`,
+//! 1. **Fixed Header** (104 bytes): `magic = b"MRTS"`, `version = 2u32`,
 //!    `chunk_count`, `total_pkgs`, `total_file_len`, `meta`/`hot_toc`/`cold_toc`
 //!    `(offset, len, hash)` spans, and `header_hash`.
 //! 2. **Meta Section**: [`RepoFingerprint`] + `warnings: Vec<String>`.
@@ -17,7 +17,7 @@
 //! 6. **Cold Chunks `[0..chunk_count]`** (contiguous): per-chunk `u32` record
 //!    offset table + cold detail records (`eapi`, `iuse`, dependency strings,
 //!    `src_uri`, `license`, `homepage`, `required_use`, `restrict`,
-//!    `properties`, `defined_phases`).
+//!    `properties`, `defined_phases`, `ebuild_md5`).
 
 use mortis_pms::Cpn;
 

@@ -13,7 +13,7 @@ use std::time::Instant;
 use mortis_solver::{
     DepsTreeNode, DepsTreeOptions, DepsTreeReport, SolverConfig, SolverData, deps_tree,
 };
-use mortis_store::cache::load_repos;
+use mortis_store::cache::{PortageHydrator, load_repos};
 use mortis_store::packages::BinpkgIndex;
 use mortis_store::vdb::load_vdb;
 
@@ -75,7 +75,7 @@ pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, Stri
     })?;
 
     let default_repo = default_repo_name(&config);
-    let data = SolverData {
+    let mut data = SolverData {
         config,
         repos,
         vdb,
@@ -84,15 +84,28 @@ pub(crate) fn run_deps(mut args: DepsArgs, cfg: SolverConfig) -> Result<u8, Stri
     let (max_depth, default_depth_applied) =
         effective_max_depth(args.max_depth, args.json, args.verbosity);
     spin.set_message("Building dependency tree...");
-    let res = deps_tree(
-        &data,
-        &args.target,
-        DepsTreeOptions {
-            max_depth,
-            with_bdeps: args.with_bdeps,
-        },
-    )
-    .map_err(format_plan_error);
+    let tree_opts = DepsTreeOptions {
+        max_depth,
+        with_bdeps: args.with_bdeps,
+    };
+    let mut res = deps_tree(&data, &args.target, tree_opts).map_err(format_plan_error);
+    for _ in 0..4 {
+        let Ok(ref rep) = res else {
+            break;
+        };
+        let tree_cpns: Vec<_> = rep
+            .flat_cpns
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let stale =
+            data.repos
+                .refresh_stale_ebuilds_for_cpns(&data.config, &tree_cpns, &PortageHydrator);
+        if !stale.any_updated() {
+            break;
+        }
+        res = deps_tree(&data, &args.target, tree_opts).map_err(format_plan_error);
+    }
     spin.stop();
     let mut report = res?;
     report.elapsed_ms = t0.elapsed().as_millis() as u64;

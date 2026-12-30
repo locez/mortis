@@ -47,6 +47,7 @@ fn repo_pkg(cpv: &str, slot: &str, repo: &str) -> RepoPkg {
         restrict: String::new(),
         properties: String::new(),
         defined_phases: Vec::new(),
+        ebuild_md5: None,
     }
 }
 

@@ -601,7 +601,7 @@ fn snapshot_matches_no_repo_cache_for_search_and_show() {
         for snap in &snaps {
             let hdr = fs::read(snap).unwrap();
             assert!(
-                hdr.starts_with(b"MRTS\x01\x00\x00\x00"),
+                hdr.starts_with(b"MRTS\x02\x00\x00\x00"),
                 "unexpected snapshot header: {snap:?}"
             );
         }

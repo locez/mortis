@@ -458,7 +458,7 @@ fn load_repo_pkgs_for_vdb_hits_fresh_caches_and_skips_stale_ghost_or_unconfigure
 
     // Empty config.repos immediately returns an empty map.
     let empty_cfg = PortageConfig::default();
-    assert!(load_repo_pkgs_for_vdb(&empty_cfg, &queries).is_empty());
+    assert!(load_repo_pkgs_for_vdb(&empty_cfg, &queries, None).is_empty());
 
     let cfg = PortageConfig {
         root: tmp.0.clone(),
@@ -468,9 +468,9 @@ fn load_repo_pkgs_for_vdb_hits_fresh_caches_and_skips_stale_ghost_or_unconfigure
         ],
         ..Default::default()
     };
-    assert!(load_repo_pkgs_for_vdb(&cfg, &[]).is_empty());
+    assert!(load_repo_pkgs_for_vdb(&cfg, &[], None).is_empty());
 
-    let hits = load_repo_pkgs_for_vdb(&cfg, &queries);
+    let hits = load_repo_pkgs_for_vdb(&cfg, &queries, None);
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[&0].cpv.to_string(), "sys-libs/zlib-1.3.1");
     assert_eq!(hits[&0].rdepend, "virtual/libc");

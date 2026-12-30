@@ -10,7 +10,7 @@ use mortis_plan::{
     SCHEMA_VERSION,
 };
 use mortis_pms::{Cpn, Cpv, DepAtom, Slot, parse_dep_expr};
-use mortis_store::cache::RepoPkg;
+use mortis_store::cache::{EbuildHydrator, RepoPkg};
 use mortis_store::config::{PortageConfig, SetPluginExpander};
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
@@ -87,6 +87,7 @@ pub(crate) fn compute_depclean(
     vdb: &VdbIndex,
     req: &DepcleanRequest,
     expander: &dyn SetPluginExpander,
+    hydrator: &dyn EbuildHydrator,
 ) -> Result<DepcleanPlan, PlanError> {
     let t0 = Instant::now();
     if config.sets.system.is_empty()
@@ -101,7 +102,7 @@ pub(crate) fn compute_depclean(
     }
 
     let (effective_vdb, live_repo_map) = if req.dynamic_deps {
-        let (ev, lm) = apply_dynamic_deps(config, vdb);
+        let (ev, lm) = apply_dynamic_deps(config, vdb, hydrator);
         (ev, Some(lm))
     } else {
         (Cow::Borrowed(vdb), None)
@@ -116,6 +117,7 @@ pub(crate) fn compute_depclean(
         vdb,
         req.with_bdeps.unwrap_or(true),
         live_repo_map.as_ref(),
+        hydrator,
     );
     let mut set_cache = SetExpansionCache::new(expander);
 
@@ -337,6 +339,7 @@ impl<'a> DepcleanCtx<'a> {
         vdb: &'a VdbIndex,
         with_bdeps: bool,
         primary_live: Option<&HashMap<usize, RepoPkg>>,
+        hydrator: &dyn EbuildHydrator,
     ) -> Self {
         let evaluator = UseEvaluator::new(config);
         let profile_iuse_eff = evaluator.profile_iuse_effective();
@@ -354,6 +357,7 @@ impl<'a> DepcleanCtx<'a> {
             &evaluator,
             &enabled_uses,
             primary_live,
+            hydrator,
         );
         let global_updates = updates.for_repo(None);
         let provided_cpvs: Vec<Cpv> = config

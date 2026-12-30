@@ -138,6 +138,9 @@ impl PortageProvider<'_> {
                     continue;
                 }
             }
+            if self.request.dynamic_deps {
+                self.record_missed_uncached(&kept_cpn);
+            }
 
             let mut broken_exprs: Vec<(DepClass, GroundedExpr)> = Vec::new();
             for &(class, raw) in fields {
