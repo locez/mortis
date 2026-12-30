@@ -1053,14 +1053,19 @@ def _run_merge_torture_t12_t16(
     if (t13_nat / "opt/shared-empty").is_symlink() or (t13_nat / "opt/shared-empty").exists():
         fail("T13a-dir-symlink-foreign-and-uninstall-ignore", "empty unreferenced dir symlink opt/shared-empty was not removed")
 
-    # T13b: Conservative native safety (unowned file inside dir-symlink target preserves symlink without breaking users)
-    run_side("nat", "merge", ["=app-misc/torture-dirsym-unowned-1.0"], cfg_dir=t13_cfg, root=t13_nat)
-    (t13_nat / "opt/real-unowned/manual.txt").write_text("user-file\n")
-    run_side("nat", "unmerge", ["=app-misc/torture-dirsym-unowned-1.0"], cfg_dir=t13_cfg, root=t13_nat)
-    if not (t13_nat / "opt/shared-unowned").is_symlink() or not (t13_nat / "opt/real-unowned/manual.txt").is_file():
-        fail("T13b-dir-symlink-unowned-child-preserved", "native unmerge did not preserve opt/shared-unowned with unowned child")
-    else:
-        print("  [OK] T13b-dir-symlink-unowned-child-preserved: preserved dir symlink over non-empty unowned target")
+    # T13b: Unowned file inside dir-symlink target (bug #326685): Portage unlinks
+    # `/opt/shared-unowned` because no surviving package owns files installed via
+    # that symlink, while preserving `/opt/real-unowned/manual.txt`.
+    for side, r in (("ref", t13_ref), ("nat", t13_nat)):
+        run_side(side, "merge", ["=app-misc/torture-dirsym-unowned-1.0"], cfg_dir=t13_cfg, root=r)
+        (r / "opt/real-unowned/manual.txt").write_text("user-file\n")
+    for side, r in (("ref", t13_ref), ("nat", t13_nat)):
+        run_side(side, "unmerge", ["=app-misc/torture-dirsym-unowned-1.0"], cfg_dir=t13_cfg, root=r)
+    check_diff("T13b-dir-symlink-unowned-child-unlinked", t13_ref, t13_nat)
+    if (t13_nat / "opt/shared-unowned").is_symlink() or (t13_nat / "opt/shared-unowned").exists():
+        fail("T13b-dir-symlink-unowned-child-unlinked", "unreferenced dir symlink opt/shared-unowned was not unlinked")
+    elif not (t13_nat / "opt/real-unowned/manual.txt").is_file():
+        fail("T13b-dir-symlink-unowned-child-unlinked", "unowned child opt/real-unowned/manual.txt was not preserved")
 
     # =========================================================================
     # T14: Transitive preserved-libs + hardlinked SONAME + env.d LDPATH update before prune
